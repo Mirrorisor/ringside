@@ -63,6 +63,32 @@ The `devnet` feature gives curves 0.5 virtual SOL (so a curve sells out for ~1.5
 
 `bash scripts/mainnet.sh` builds without the devnet feature, stops on stack warnings, and prints the deploy and configuration steps. `client/scripts/init-mainnet.ts` sets the launch fees, creates the vault, sets the OI cap to 1.5% (the program's default is 1%, so the script's 1.5% is what runs on mainnet) and the 25% skew limit, and hands the manual SOL price authority to a key nobody holds. It also seeds the vault in the same run: right after the vault and treasury exist, and before the admin handover, the deployer wallet pays `SEED_DEPOSIT_USDC` (default 1000) with `deposit_to_treasury`, so the LP shares belong to the multisig and the vault is never empty for outsiders (see F9 in the security fixes). Fund the deployer's USDC account first; the script refuses to start without it, and skips the deposit if the vault already has shares. Do not announce the vault or open deposits before that step has printed. It must be run by the programs' upgrade authority (the deployer key, before the handover to the multisig), refuses to run against a devnet RPC, and aborts if Global or the vault already exist with any different field. Run it only after the audits.
 
+### Launch-day checklist
+
+**Decide before the audit build: program IDs.** Mainnet currently uses the same program IDs as devnet
+(`declare_id!` in both programs). The first deploy to an address needs only that program's keypair
+file, and these have lived on a development machine since devnet; anyone holding a copy could deploy
+to those addresses on mainnet first. Recommended: generate fresh program keypairs on a clean machine,
+build mainnet with those IDs, and freeze that commit for the auditors.
+
+Have ready:
+- **Deployer wallet:** about 15–20 SOL (both programs are ~1.5 MB; a deploy needs a temporary buffer
+  as well), plus at least `SEED_DEPOSIT_USDC` (default 1000) USDC for the seed deposit.
+- **Squads:** the multisig's *vault* address (not the multisig account).
+- **Fee and insurance recipients:** treasury- or multisig-controlled; they can never be changed.
+- **RPC and keepers:** a mainnet RPC; `PYTH_API_KEY`, `NETWORK=mainnet` and `ALERT_WEBHOOK_URL` for the
+  two keepers.
+- **The audited build hashes**, to compare with `sha256sum target/deploy/*.so` before deploying.
+
+Easy to miss:
+- **Admin handover is two-step.** `init-mainnet.ts` only *proposes* the multisig as admin of both
+  programs. The multisig must then sign `accept_authority` for each program in Squads; until it does,
+  the deployer key is still admin. This is separate from moving the upgrade authority (step 4 of
+  `scripts/mainnet.sh`).
+- **Order:** deploy, then `init-mainnet.ts` (dry run, then `CONFIRM=yes`) as the upgrade authority,
+  including the seed deposit. Only then move the upgrade authorities, accept the admin handover in
+  Squads, and start the keepers and relayer. Announce nothing before the seed deposit has printed.
+
 ## Operations
 
 - **Alerts.** The keeper posts to `ALERT_WEBHOOK_URL` (Slack or Discord) when the SOL price is over 90 s old, an order sits 30+ slots past its fill delay, a market goes reduce-only or into ADL, the keeper or relayer drops below 0.2 SOL, the loop fails 5 times in a row, a forfeit, migrate or graduate_market send for one account fails 3 times in a row, or a migrated curve's market is still tier 0 more than 10 minutes after the migration. Each alert fires once and again when it clears (repeated hourly while open). `GET :8789/health` returns 503 when the loop hasn't succeeded for a minute.
