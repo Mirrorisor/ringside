@@ -149,4 +149,11 @@ fi
 say "Creator-fee test (20% claimable, 80% locked until graduation, early forfeit refused)"
 ANCHOR_PROVIDER_URL=$RPC ANCHOR_WALLET=$WALLET npx tsx scripts/fee-lock-devnet.ts 2>&1 | sed -u -E 's/api-key=[A-Za-z0-9-]+/api-key=<redacted>/g' | tee "$LOG/fee-lock-test.log"
 say "Treasury sweep (protocol fees into treasury-owned vault liquidity)"
+# First sweep on this machine: start the forfeit scan at the current slot rather than reading the
+# launch program's whole history. Safe on devnet because no forfeit can predate the state file:
+# forfeits only exist 30 days after the 20/80 upgrade, and later runs resume from the saved state.
+if [ ! -f forfeit-state.json ] && [ -z "${FORFEIT_START_SIGNATURE:-}${FORFEIT_START_SLOT:-}" ]; then
+  export FORFEIT_START_SLOT=$(solana slot --url "$RPC")
+  echo "first sweep here: forfeit scan starts at slot $FORFEIT_START_SLOT"
+fi
 TREASURY_KEEP_USDC=${TREASURY_KEEP_USDC:-1000} ANCHOR_PROVIDER_URL=$RPC ANCHOR_WALLET=$WALLET npx tsx scripts/treasury.ts sweep 2>&1 | sed -u -E 's/api-key=[A-Za-z0-9-]+/api-key=<redacted>/g' | tee "$LOG/treasury.log"
