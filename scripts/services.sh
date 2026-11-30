@@ -127,8 +127,19 @@ case $CMD in
   *) echo "usage: services.sh [start|stop|status [service...]]" >&2; exit 2;;
 esac
 
-PERPS=$(solana address -k target/deploy/ringside_perps-keypair.json)
-USDC=$(node -p "require('./devnet-deployment.json').usdcMint")
+# PERPS_ENABLED=0 (launchpad-only): nothing perps-only starts. The keeper keeps migrate and the creator-fee forfeit crank
+# (no Pyth, orders, funding, liquidation, ADL); the relayer stays for launch metadata uploads and Rings; the sponsor
+# and copy services need no perps program (copy's perps leg is forced off); the sponsored-perp-order test is skipped.
+PERPS_ENABLED=${PERPS_ENABLED:-1}
+if [ "$PERPS_ENABLED" = 0 ]; then
+  PERPS=""; USDC=""
+  export PERPS_ENABLED=0 RINGSIDE_COPY_PERPS=0
+  unset PYTH_API_KEY
+  echo "▸ PERPS_ENABLED=0: launchpad-only (perps cranks and the perps order test are off)"
+else
+  PERPS=$(solana address -k target/deploy/ringside_perps-keypair.json)
+  USDC=$(node -p "require('./devnet-deployment.json').usdcMint")
+fi
 WALLET="$HOME/.config/solana/id.json"
 RELAYER_KP="$HOME/.config/solana/relayer.json"
 
@@ -159,19 +170,20 @@ npm run build --silent
 pkill -f "node dist/keeper.js" 2>/dev/null || true
 pkill -f "node dist/relayer.js" 2>/dev/null || true
 echo "▸ Starting keeper (logs: $LOG/keeper.log)"
-PYTH_API_KEY=${PYTH_API_KEY:-} PERPS_PROGRAM_ID=$PERPS RPC_URL=$RPC KEEPER_KEYPAIR=$WALLET USDC_MINT=$USDC KEEPER_INTERVAL_MS=3000 \
+PYTH_API_KEY=${PYTH_API_KEY:-} ${PERPS:+PERPS_PROGRAM_ID=$PERPS} RPC_URL=$RPC KEEPER_KEYPAIR=$WALLET ${USDC:+USDC_MINT=$USDC} KEEPER_INTERVAL_MS=3000 \
   ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-} KEEPER_HEALTH_PORT=8789 RELAYER_ADDRESS=$(solana-keygen pubkey "$RELAYER_KP" 2>/dev/null) \
   MONITOR_IGNORE_MARKETS=${MONITOR_IGNORE_MARKETS:-} \
   nohup node dist/keeper.js > "$LOG/keeper.log" 2>&1 &
 echo $! > "$LOG/keeper.pid"
 echo "▸ Starting relayer on :8787 (logs: $LOG/relayer.log)"
 PINATA_JWT=${PINATA_JWT:-} PUBLIC_URL=${PUBLIC_URL:-http://localhost:5173/relayer} METADATA_DIR=$HOME/ringside-metadata \
-  PERPS_PROGRAM_ID=$PERPS RPC_URL=$RPC RELAYER_KEYPAIR=$RELAYER_KP PORT=8787 \
+  ${PERPS:+PERPS_PROGRAM_ID=$PERPS} RPC_URL=$RPC RELAYER_KEYPAIR=$RELAYER_KP PORT=8787 \
   nohup node dist/relayer.js > "$LOG/relayer.log" 2>&1 &
 echo $! > "$LOG/relayer.pid"
 sleep 4
 curl -sf localhost:8787/health >/dev/null && echo "  relayer is up" || { echo "relayer did not start:"; cat "$LOG/relayer.log"; exit 1; }
 
+if [ "$PERPS_ENABLED" = 0 ]; then echo "  keeper (launch cranks only) and relayer running"; exit 0; fi
 if [ "${SKIP_TEST:-0}" = 1 ]; then echo "  keeper and relayer running"; exit 0; fi
 echo "▸ Running the sponsored-order test"
 ANCHOR_PROVIDER_URL=$RPC ANCHOR_WALLET=$WALLET RELAYER_URL=http://localhost:8787 \

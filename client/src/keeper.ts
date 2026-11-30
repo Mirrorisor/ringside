@@ -52,6 +52,7 @@ import { assertNetworkMatches, networkFromEnv, programIdsFromEnv } from "./progr
 import { detectCluster } from "./cluster.js";
 import { CREATOR_FEE_FORFEIT_SECONDS, LAUNCH_PROGRAM, type CurveState, decodeCurve, decodeFeeRecipient, CPMM_PROGRAM, canonicalPoolAddress, graduateMarketIx, launchPoolAddress, marketPoolAddress, migrateIx, priceAccounts, retireMarketIx } from "./graduation.js";
 import { installLogRedaction } from "./logredact.js";
+import { keeperSteps, perpsEnabled, type KeeperStep } from "./modes.js";
 
 export const PERPS_PROGRAM = address(programIdsFromEnv().perps);
 export const TOKEN_PROGRAM = address("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -178,6 +179,8 @@ export function forfeitTargets(curves: CurveState[], markets: Market[], nowSec: 
 type Rpc = ReturnType<typeof createSolanaRpc>;
 
 export class Keeper {
+  /** Steps this keeper runs; main() narrows it (launchpad-only: migrate, creator-fee forfeit, their alerts). */
+  steps: Set<KeeperStep> = keeperSteps({ perps: true, compoundEnv: process.env.COMPOUND_PROTOCOL_FEES, forfeitEnv: process.env.FORFEIT_CRANK });
   private vault!: Address;
   private vaultUsdc!: Address;
   private keeperUsdc!: Address;
@@ -215,6 +218,7 @@ export class Keeper {
   }
 
   async init() {
+    if (!this.steps.has("perpsAlerts")) return; // launchpad-only: no perps PDAs, no USDC account
     const enc = new TextEncoder();
     [this.vault] = await getProgramDerivedAddress({ programAddress: PERPS_PROGRAM, seeds: [enc.encode("vault")] });
     [this.vaultUsdc] = await getProgramDerivedAddress({ programAddress: PERPS_PROGRAM, seeds: [enc.encode("vault_usdc")] });
@@ -240,14 +244,15 @@ export class Keeper {
 
   /** One pass of the main loop. */
   async tick() {
-    if (this.pyth && Date.now() - this.lastPrice > PYTH_EVERY_MS) {
+    const on = (k: KeeperStep) => this.steps.has(k);
+    if (this.pyth && on("pyth") && Date.now() - this.lastPrice > PYTH_EVERY_MS) {
       this.lastPrice = Date.now();
       await this.guard("pyth", async () => {
         const src = await this.pyth!.refresh();
         if (src !== this.lastPythSource) console.log(`[keeper] SOL/USD source: ${src === "posted" ? "own verified Pyth update (Hermes)" : src === "sponsored" ? "Pyth sponsored feed" : "devnet fallback: last sponsored Pyth price, pushed by the price authority"}`);
         this.lastPythSource = src;
       });
-    } else if (this.testSolPriceE6 !== null && Date.now() - this.lastPrice > 60_000) {
+    } else if (on("pyth") && this.testSolPriceE6 !== null && Date.now() - this.lastPrice > 60_000) {
       this.lastPrice = Date.now();
       const data = new Uint8Array(16);
       data.set(IX.setSolPrice, 0);
@@ -257,15 +262,15 @@ export class Keeper {
       );
     }
     const slot = await this.rpc.getSlot({ commitment: "confirmed" }).send();
-    if (this.markets.size === 0 || Date.now() - this.lastCrank > CRANK_EVERY_MS) await this.refreshMarkets();
+    if (on("perpsAlerts") && (this.markets.size === 0 || Date.now() - this.lastCrank > CRANK_EVERY_MS)) await this.refreshMarkets();
 
     // 1. Fill orders whose delay has passed.
-    const orders = (await this.accounts(ACC.order)).map((a) => decodeOrder(a.key, a.data));
+    const orders = on("orders") ? (await this.accounts(ACC.order)).map((a) => decodeOrder(a.key, a.data)) : [];
     if (Date.now() - this.lastMonitor > MONITOR_EVERY_MS) {
       this.lastMonitor = Date.now();
       await this.checkHealth(slot, orders).catch((e) => console.warn(`[keeper] monitor: ${(e as Error).message}`));
     }
-    if (process.env.COMPOUND_PROTOCOL_FEES !== "0" && Date.now() - this.lastCompound > COMPOUND_EVERY_MS) {
+    if (on("compound") && Date.now() - this.lastCompound > COMPOUND_EVERY_MS) {
       this.lastCompound = Date.now();
       await this.guard("compound", () => this.compoundFees());
     }
@@ -276,7 +281,7 @@ export class Keeper {
     );
 
     // 2. Liquidations and ADL.
-    if (Date.now() - this.lastLiqScan > LIQ_SCAN_EVERY_MS) {
+    if (on("liquidate") && Date.now() - this.lastLiqScan > LIQ_SCAN_EVERY_MS) {
       this.lastLiqScan = Date.now();
       const positions = (await this.accounts(ACC.position))
         .map((a) => decodePosition(a.key, a.data))
@@ -292,7 +297,7 @@ export class Keeper {
       // the real mark; it can't list positions itself, so the keeper passes the next
       // ones as evidence it picked the top (ADL_EVIDENCE of them), and retries
       // without them if the estimate and the real mark disagree on the order.
-      for (const m of [...this.markets.values()].filter((x) => x.adlMode)) {
+      for (const m of on("adl") ? [...this.markets.values()].filter((x) => x.adlMode) : []) {
         const ranked = rankForAdl(positions.filter((p) => p.market === m.key), m.bandAnchorQ64);
         for (let i = 0; i < ranked.length; i++) {
           const p = ranked[i];
@@ -313,13 +318,13 @@ export class Keeper {
     }
 
     // 3b. Forfeit the locked creator fees of curves that never graduated (30 days; the program decides).
-    if (process.env.FORFEIT_CRANK !== "0" && Date.now() - this.lastForfeit > FORFEIT_EVERY_MS) {
+    if ((on("forfeitCurves") || on("forfeitMarkets")) && Date.now() - this.lastForfeit > FORFEIT_EVERY_MS) {
       this.lastForfeit = Date.now();
       await this.forfeit();
     }
 
     // 4. Retire dead launches so their Tier 0 slots free up (hourly; the program decides).
-    if (Date.now() - this.lastRetireScan > RETIRE_SCAN_EVERY_MS) {
+    if (on("retire") && Date.now() - this.lastRetireScan > RETIRE_SCAN_EVERY_MS) {
       this.lastRetireScan = Date.now();
       for (const m of [...this.markets.values()].filter((x) => x.tier === 0 && !x.reduceOnly && !this.retired.has(x.key))) {
         const ix = await retireMarketIx(this.signer.address, m.key, m.curve);
@@ -334,7 +339,7 @@ export class Keeper {
     }
 
     // 5. Funding and band crank.
-    if (Date.now() - this.lastCrank > CRANK_EVERY_MS) {
+    if (on("funding") && Date.now() - this.lastCrank > CRANK_EVERY_MS) {
       this.lastCrank = Date.now();
       for (const m of this.markets.values()) {
         await this.guard(`crank:${m.key}`, async () =>
@@ -417,14 +422,17 @@ export class Keeper {
   }
 
   private async checkHealth(slot: bigint, orders: OrderRequest[]) {
-    const v = await this.readVault();
-    const priceAge = Math.floor(Date.now() / 1000) - v.solUsdTs;
+    const perps = this.steps.has("perpsAlerts");
+    const v = perps ? await this.readVault() : null;
+    const priceAge = v ? Math.floor(Date.now() / 1000) - v.solUsdTs : 0;
     const lagging = orders.filter((o) => slot > o.requestSlot + FILL_DELAY_SLOTS + FILL_LAG_SLOTS);
     const balance = async (a: Address) => (await this.rpc.getBalance(a, { commitment: "confirmed" }).send()).value;
     const keeperSol = await balance(this.signer.address);
     const conditions: Condition[] = [
+      ...(perps ? [
       { key: "price", active: priceAge > STALE_PRICE_S, message: `SOL/USD in the vault is ${priceAge}s old (limit ${STALE_PRICE_S}s): new positions are blocked` },
       { key: "fills", active: lagging.length > 0, message: `${lagging.length} order(s) unfilled ${FILL_LAG_SLOTS}+ slots past their delay` },
+      ] : []),
       { key: "keeper-sol", active: keeperSol < LOW_SOL_LAMPORTS, message: `keeper ${this.signer.address} has ${Number(keeperSol) / 1e9} SOL` },
       { key: "loop", active: this.monitor.failures >= 5, message: `keeper loop failing: ${this.monitor.lastTickError}` },
     ];
@@ -432,13 +440,13 @@ export class Keeper {
       const r = await balance(this.relayerAddress);
       conditions.push({ key: "relayer-sol", active: r < LOW_SOL_LAMPORTS, message: `relayer ${this.relayerAddress} has ${Number(r) / 1e9} SOL` });
     }
-    for (const m of this.markets.values()) {
+    for (const m of perps ? this.markets.values() : []) {
       const quiet = this.quietMarkets.has(m.key) || this.retired.has(m.key);
       conditions.push({ key: `adl:${m.key}`, active: m.adlMode, message: `market ${m.key} spent its risk budget: reduce-only with ADL` });
       conditions.push({ key: `ro:${m.key}`, active: m.reduceOnly && !m.adlMode && !quiet, message: `market ${m.key} is reduce-only` });
     }
     const now = Date.now();
-    conditions.push(...tier0Conditions(stuckTier0([...this.markets.values()], this.migratedCurves, this.migratedAt, now), now));
+    if (perps) conditions.push(...tier0Conditions(stuckTier0([...this.markets.values()], this.migratedCurves, this.migratedAt, now), now));
     conditions.push(...crankConditions(this.crankFailures));
     await this.monitor.update(conditions);
     pruneCleared(this.crankFailures);
@@ -479,8 +487,8 @@ export class Keeper {
     // Keeper's clock, with a margin in forfeitTargets so it never sends early.
     const now = BigInt(Math.floor(Date.now() / 1000));
     const curves = await this.launchCurves();
-    await this.refreshMarkets();
-    const targets = forfeitTargets(curves, [...this.markets.values()], now);
+    if (this.steps.has("forfeitMarkets")) await this.refreshMarkets();
+    const targets = forfeitTargets(curves, this.steps.has("forfeitMarkets") ? [...this.markets.values()] : [], now);
     clearGone(this.crankFailures, "forfeit:", new Set([...targets.curves, ...targets.markets].map((t) => t.key as string)));
     if (targets.curves.length === 0 && targets.markets.length === 0) return;
     const [global] = await getProgramDerivedAddress({ programAddress: LAUNCH_PROGRAM, seeds: [new TextEncoder().encode("global")] });
@@ -518,7 +526,7 @@ export class Keeper {
     this.migratedCurves = migrated;
     clearGone(this.crankFailures, "graduate:", new Set([...this.markets.values()].filter((m) => m.tier === 0 && migrated.has(m.curve)).map((m) => m.key as string)));
     clearGone(this.crankFailures, "migrate:", new Set(decoded.filter((c) => c.complete && !c.migrated).map((c) => c.mint as string)));
-    for (const m of this.markets.values()) {
+    for (const m of this.steps.has("graduateMarket") ? this.markets.values() : []) {
       if (m.tier !== 0 || !migrated.has(m.curve)) continue;
       await this.tracked(`graduate:${m.key}`, async () => {
         // A curve that migrated before the launch program's pool PDA existed sits in Raydium's canonical pool.
@@ -634,8 +642,9 @@ async function main() {
   const keyFile = process.env.KEEPER_KEYPAIR;
   const usdc = process.env.USDC_MINT;
   const interval = Number(process.env.KEEPER_INTERVAL_MS ?? 400);
-  if (!rpcUrl || (!key && !keyFile) || !usdc) {
-    console.error("Set RPC_URL, USDC_MINT and KEEPER_KEY (base58) or KEEPER_KEYPAIR (Solana CLI JSON file)");
+  const noPerps = !perpsEnabled(process.env.PERPS_ENABLED, null).enabled;
+  if (!rpcUrl || (!key && !keyFile) || (!usdc && !noPerps)) {
+    console.error("Set RPC_URL, USDC_MINT (not needed with PERPS_ENABLED=0) and KEEPER_KEY (base58) or KEEPER_KEYPAIR (Solana CLI JSON file)");
     process.exit(1);
   }
   const rpc = createSolanaRpc(rpcUrl);
@@ -645,9 +654,19 @@ async function main() {
     ? Uint8Array.from(JSON.parse((await import("node:fs")).readFileSync(keyFile, "utf8")))
     : new Uint8Array(getBase58Encoder().encode(key!));
   const signerKp = await createKeyPairSignerFromBytes(secret);
-  const keeper = new Keeper(rpc, ws, signerKp, address(usdc));
+  // PERPS_ENABLED=0, or no perps program account on this cluster (one getAccountInfo at startup): launchpad-only.
+  // An RPC error here must not silently switch perps off, so only a confirmed null result counts as "missing".
+  let perpsExists: boolean | null = null;
+  if (!noPerps) {
+    try { perpsExists = (await rpc.getAccountInfo(PERPS_PROGRAM, { encoding: "base64" }).send()).value !== null; } catch { perpsExists = null; }
+  }
+  const mode = perpsEnabled(process.env.PERPS_ENABLED, perpsExists);
+  const keeper = new Keeper(rpc, ws, signerKp, address(usdc ?? "11111111111111111111111111111111"));
+  keeper.steps = keeperSteps({ perps: mode.enabled, compoundEnv: process.env.COMPOUND_PROTOCOL_FEES, forfeitEnv: process.env.FORFEIT_CRANK });
   await keeper.init();
-  if (process.env.TEST_SOL_PRICE_USD) {
+  if (!mode.enabled) {
+    console.log(`[keeper] perps cranks are OFF (${mode.reason}): only migrate and the creator-fee forfeit crank run`);
+  } else if (process.env.TEST_SOL_PRICE_USD) {
     keeper.testSolPriceE6 = BigInt(Math.round(Number(process.env.TEST_SOL_PRICE_USD) * 1e6));
     console.log(`[keeper] pushing a fixed SOL/USD of $${process.env.TEST_SOL_PRICE_USD} every minute`);
   } else {

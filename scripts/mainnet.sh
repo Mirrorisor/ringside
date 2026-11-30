@@ -8,6 +8,13 @@ set -euo pipefail
 export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
 cd "$(dirname "$0")/.."
 
+# LAUNCH_ONLY=1: launchpad-only release. Only ringside_launch is checked and deployed; the perps program is not.
+# The build still covers both programs (plain `anchor build`), so the audited launch .so is byte-for-byte what
+# the full release builds and nothing else changes; the perps .so is simply never deployed.
+LAUNCH_ONLY=${LAUNCH_ONLY:-0}
+case "$LAUNCH_ONLY" in 1|true|yes) PROGRAMS=(ringside_launch); MODE="launch-only";; *) PROGRAMS=(ringside_launch ringside_perps); MODE="full";; esac
+echo "▸ Release mode: $MODE (${PROGRAMS[*]})"
+
 echo "▸ Building for mainnet (no devnet feature)"
 anchor build > /tmp/ringside-mainnet-build.log 2>&1 || { tail -30 /tmp/ringside-mainnet-build.log; exit 1; }
 if grep -qi "stack offset" /tmp/ringside-mainnet-build.log; then
@@ -35,7 +42,7 @@ declare -A MAINNET_ID=(
   [ringside_launch]=93SNU1SHESDHoMkHqyd24wy7NMnRSxJvvpvHWj3UEf7w
   [ringside_perps]=FdgkU8W4pGfMHSxbL3ZAfAVmuKkP7vRogdZuF3NzRnLw
 )
-for p in ringside_launch ringside_perps; do
+for p in "${PROGRAMS[@]}"; do
   have=$(solana address -k "target/deploy/$p-keypair.json" 2>/dev/null || true)
   if [ "$have" != "${MAINNET_ID[$p]}" ]; then
     echo "✗ target/deploy/$p-keypair.json is '${have:-missing}', expected ${MAINNET_ID[$p]}."
@@ -44,10 +51,27 @@ for p in ringside_launch ringside_perps; do
     exit 1
   fi
 done
-for p in ringside_launch ringside_perps; do
+for p in "${PROGRAMS[@]}"; do
   printf "  %-16s %s  %s bytes\n" "$p" "$(solana address -k target/deploy/$p-keypair.json)" "$(stat -c%s target/deploy/$p.so)"
 done
 
+if [ "$MODE" = "launch-only" ]; then
+cat <<'MSG'
+
+✓ Mainnet build is clean (launch-only: ringside_perps is NOT deployed). Remaining steps:
+
+  1. Audit sign-off on exactly this build of the launch program (sha256sum target/deploy/ringside_launch.so).
+  2. Deploy with a funded deployer (the deployer key is the upgrade authority until step 4):
+       solana program deploy target/deploy/ringside_launch.so --program-id target/deploy/ringside_launch-keypair.json -u mainnet-beta
+  3. Configure FIRST (dry run, then CONFIRM=yes) with the deployer key; no USDC or perps IDL needed:
+       cd client && LAUNCH_ONLY=1 ANCHOR_PROVIDER_URL=<mainnet RPC> FEE_RECIPIENT=<treasury> INSURANCE_RECIPIENT=<insurance> \
+         MULTISIG=<SQUADS_VAULT> npx tsx scripts/init-mainnet.ts
+  4. Then move the upgrade authority to the Squads multisig:
+       solana program set-upgrade-authority <LAUNCH_PROGRAM_ID> --new-upgrade-authority <SQUADS_VAULT> -u mainnet-beta
+  5. Start the keeper with PERPS_ENABLED=0 (NETWORK=mainnet) and the relayer; build the app with VITE_PERPS=0 VITE_NETWORK=mainnet.
+MSG
+exit 0
+fi
 cat <<'MSG'
 
 ✓ Mainnet build is clean. Remaining steps (see the spec's Mainnet launch checklist):

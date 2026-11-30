@@ -29,6 +29,9 @@
  *     account is never silently trusted);
  *   - prints everything and waits for CONFIRM=yes before sending.
  *
+ * LAUNCH_ONLY=1 (launchpad-only release, perps program not deployed): only step 1 runs, plus the launch
+ * admin proposal. No perps IDL, keypair, upgrade-authority, USDC or vault checks; MULTISIG is still required.
+ *
  * Env: ANCHOR_PROVIDER_URL, ANCHOR_WALLET, FEE_RECIPIENT, INSURANCE_RECIPIENT,
  *      MIGRATION_AUTHORITY (optional, defaults to FEE_RECIPIENT), MULTISIG,
  *      SEED_DEPOSIT_USDC (optional, default 1000), CONFIRM=yes.
@@ -40,6 +43,7 @@ import anchor from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey, SystemProgram } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getAccount, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { programIds, withProgramAddress } from "../src/programids.js";
+import { initPlan } from "../src/modes.js";
 import { decideSeed, formatUsdc, parseSeedAmount } from "../src/seeddeposit.js";
 
 const { AnchorProvider, Program, Wallet, BN } = anchor;
@@ -108,8 +112,10 @@ async function main() {
     if (key.equals(NOBODY)) die(`${name} is the system program address: SOL sent there is lost, and it cannot be changed later`);
   }
   // The Squads vault: owns protocol-owned liquidity now, and is proposed as admin of both programs at the end.
-  let seedAmount: bigint;
-  try { seedAmount = parseSeedAmount(process.env.SEED_DEPOSIT_USDC); } catch (e: any) { return die(e.message); }
+  const plan = initPlan(process.env);
+  const full = !plan.launchOnly;
+  let seedAmount = 0n;
+  if (full) { try { seedAmount = parseSeedAmount(process.env.SEED_DEPOSIT_USDC); } catch (e: any) { return die(e.message); } }
   const multisig = new PublicKey(process.env.MULTISIG ?? die("set MULTISIG to the Squads vault address (not the multisig account)"));
   const walletPath = process.env.ANCHOR_WALLET ?? `${process.env.HOME}/.config/solana/id.json`;
   const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(walletPath, "utf8"))));
@@ -118,8 +124,9 @@ async function main() {
   }
   const connection = new Connection(url, "confirmed");
   const provider = new AnchorProvider(connection, new Wallet(payer), { commitment: "confirmed" });
-  const idls = { launch: JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_launch.json"), "utf8")), perps: JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_perps.json"), "utf8")) };
-  for (const [k, name] of [["launch", "ringside_launch"], ["perps", "ringside_perps"]] as const) {
+  const idls: Record<"launch" | "perps", any> = { launch: JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_launch.json"), "utf8")), perps: null };
+  if (full) idls.perps = JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_perps.json"), "utf8"));
+  for (const [k, name] of (full ? [["launch", "ringside_launch"], ["perps", "ringside_perps"]] : [["launch", "ringside_launch"]]) as ["launch" | "perps", string][]) {
     if (idls[k].address !== IDS[k]) die(`target/idl/${name}.json has address ${idls[k].address}, not the mainnet ID ${IDS[k]}: it is not the mainnet build (was it built with the devnet feature?)`);
     const kp = resolve(ROOT, `target/deploy/${name}-keypair.json`);
     if (existsSync(kp)) {
@@ -128,16 +135,16 @@ async function main() {
     }
   }
   const launch = new Program(withProgramAddress(idls.launch, IDS.launch), provider) as any;
-  const perps = new Program(withProgramAddress(idls.perps, IDS.perps), provider) as any;
+  const perps = full ? (new Program(withProgramAddress(idls.perps, IDS.perps), provider) as any) : null;
 
   const genesis = await connection.getGenesisHash();
   if (genesis !== "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d") die(`RPC genesis ${genesis} is not mainnet-beta`);
 
   const global = pda([Buffer.from("global")], launch.programId);
-  const vault = pda([Buffer.from("vault")], perps.programId);
-  const vaultUsdc = pda([Buffer.from("vault_usdc")], perps.programId);
+  const vault = perps ? pda([Buffer.from("vault")], perps.programId) : null!;
+  const vaultUsdc = perps ? pda([Buffer.from("vault_usdc")], perps.programId) : null!;
   const authorities: Record<string, PublicKey | null> = {};
-  for (const [name, id, state] of [["ringside_launch", launch.programId, global], ["ringside_perps", perps.programId, vault]] as const) {
+  for (const [name, id, state] of [["ringside_launch", launch.programId, global], ...(perps ? [["ringside_perps", perps.programId, vault] as const] : [])] as const) {
     const auth = await upgradeAuthority(connection, id);
     authorities[name] = auth;
     console.log(`${name} ${id.toBase58()} upgrade authority: ${auth?.toBase58() ?? "none (immutable)"}`);
@@ -147,30 +154,31 @@ async function main() {
     }
   }
   const launchProgramData = pda([launch.programId.toBuffer()], BPF_UPGRADEABLE);
-  const perpsProgramData = pda([perps.programId.toBuffer()], BPF_UPGRADEABLE);
+  const perpsProgramData = perps ? pda([perps.programId.toBuffer()], BPF_UPGRADEABLE) : null!;
   const p = MAINNET_PARAMS;
   // Seed deposit preflight: needs the USDC in this wallet before ANYTHING is sent, so a short wallet
   // cannot leave a half-initialized, empty vault behind.
   const myUsdc = getAssociatedTokenAddressSync(USDC_MAINNET, payer.publicKey);
-  const usdcBalance = await getAccount(connection, myUsdc).then((a) => a.amount, () => 0n);
-  const vaultInfo = await connection.getAccountInfo(vault);
+  const usdcBalance = full ? await getAccount(connection, myUsdc).then((a) => a.amount, () => 0n) : 0n;
+  const vaultInfo = full ? await connection.getAccountInfo(vault) : null;
   const sharesNow = vaultInfo ? BigInt((await perps.account.vault.fetch(vault)).totalShares.toString()) : null;
-  const seed = decideSeed(sharesNow, usdcBalance, seedAmount);
+  const seed = full ? decideSeed(sharesNow, usdcBalance, seedAmount) : ({ action: "skip", reason: "launch-only" } as const);
   if (seed.action === "insufficient") {
     die(`seed deposit: this wallet (${payer.publicKey.toBase58()}) holds ${formatUsdc(seed.have)} USDC in ${myUsdc.toBase58()} but ` +
       `needs ${formatUsdc(seed.need)} (SEED_DEPOSIT_USDC). Fund it with USDC, or set a smaller SEED_DEPOSIT_USDC, and re-run. Nothing was sent.`);
   }
   console.log(`
-Admin (this key):   ${payer.publicKey.toBase58()}
-Seed deposit:       ${seed.action === "skip" ? `skipped (${seed.reason})` : `${formatUsdc(seedAmount)} USDC from this wallet (has ${formatUsdc(usdcBalance)}), shares owned by the multisig`}`);
+Mode:               ${plan.label}${plan.launchOnly ? " (perps program not deployed: no vault, price authority, risk params, treasury, seed deposit or perps admin)" : ""}
+Admin (this key):   ${payer.publicKey.toBase58()}${full ? `
+Seed deposit:       ${seed.action === "skip" ? `skipped (${seed.reason})` : `${formatUsdc(seedAmount)} USDC from this wallet (has ${formatUsdc(usdcBalance)}), shares owned by the multisig`}` : ""}`);
   console.log(`Fee recipient:      ${fee.toBase58()}   (fixed for the life of the program: no setter)
 Insurance:          ${insurance.toBase58()}   (fixed: no setter)
 Migration auth:     ${migration.toBase58()}   (stored, unused by the program)
 Multisig (Squads):  ${multisig.toBase58()} (treasury now; admin once it accepts)
 Launch fee:         ${p.launchFeeLamports / LAMPORTS} SOL, graduation fee ${p.graduationFeeLamports / LAMPORTS} SOL
 Curve trade fees:   ${p.protocolFeeBps / 100}% protocol, ${p.creatorFeeBps / 100}% creator, ${p.insuranceFeeBps / 100}% insurance
-Vault:              USDC ${USDC_MAINNET.toBase58()}, SOL price authority ${NOBODY.toBase58()} (nobody: Pyth only)
-Risk:               OI cap ${p.tier0CapBps / 100}% of SOL behind the price, net exposure ${p.skewCapBps / 100}% of the cap`);
+${full ? `Vault:              USDC ${USDC_MAINNET.toBase58()}, SOL price authority ${NOBODY.toBase58()} (nobody: Pyth only)
+Risk:               OI cap ${p.tier0CapBps / 100}% of SOL behind the price, net exposure ${p.skewCapBps / 100}% of the cap` : `Steps:              ${plan.steps.join(", ")}`}`);
   if (process.env.CONFIRM !== "yes") die("dry run. Check the values above, then re-run with CONFIRM=yes");
 
   // Admin may already have moved to the multisig (the handover below), so either is fine for the admin field.
@@ -196,6 +204,7 @@ Risk:               OI cap ${p.tier0CapBps / 100}% of SOL behind the price, net 
     console.log("• global config exists and matches every field");
   }
 
+  if (perps) {
   if (!(await connection.getAccountInfo(vault))) {
     const sig = await perps.methods
       .initializeVault(NOBODY)
@@ -244,20 +253,23 @@ Risk:               OI cap ${p.tier0CapBps / 100}% of SOL behind the price, net 
       .rpc();
     console.log(`✓ seed deposit ${formatUsdc(seedAmount)} USDC, shares owned by the multisig ${sig}`);
   }
-  for (const [program, admin, name] of [[perps, vault, "perps vault"], [launch, global, "launch global config"]] as const) {
+  }
+  for (const [program, admin, name] of [...(perps ? [[perps, vault, "perps vault"] as const] : []), [launch, global, "launch global config"] as const]) {
     const current = program === perps ? (await perps.account.vault.fetch(vault)).authority : (await launch.account.global.fetch(global)).authority;
     if (!current.equals(payer.publicKey)) { console.log(`• ${name} admin is already ${current.toBase58()}`); continue; }
     const pending = pda([Buffer.from("pending_authority")], program.programId);
     await program.methods.proposeAuthority(multisig).accountsPartial({ authority: payer.publicKey, [program === perps ? "vault" : "global"]: admin, pending, systemProgram: SystemProgram.programId }).rpc();
     console.log(`✓ proposed the multisig as admin of the ${name}; approve accept_authority in Squads to finish`);
   }
-  for (const [name, id] of [["ringside_launch", launch.programId], ["ringside_perps", perps.programId]] as const) {
+  for (const [name, id] of [["ringside_launch", launch.programId], ...(perps ? [["ringside_perps", perps.programId] as const] : [])] as const) {
     const auth = await upgradeAuthority(connection, id);
     if (auth?.equals(payer.publicKey)) {
       console.log(`\n! ${name}'s upgrade authority is still this key. Move it to the multisig now:\n    solana program set-upgrade-authority ${id.toBase58()} --new-upgrade-authority ${multisig.toBase58()} -u mainnet-beta`);
     }
   }
-  console.log("\nDone (the vault is already seeded). Next: start two keepers with PYTH_API_KEY and NETWORK=mainnet, then the relayer.");
+  console.log(plan.launchOnly
+    ? "\nDone (launch-only). Next: start the keeper with PERPS_ENABLED=0 and NETWORK=mainnet, then the relayer."
+    : "\nDone (the vault is already seeded). Next: start two keepers with PYTH_API_KEY and NETWORK=mainnet, then the relayer.");
 }
 
 main().then(() => process.exit(0), (e) => die(e.message ?? String(e)));
