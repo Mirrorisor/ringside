@@ -167,7 +167,32 @@ Run: `SESSION_SECRET=... SOCIAL_DOMAIN=... node dist/social/main.js`. Binds to `
 | `SOCIAL_NONCE_BIND_IP` | on | no | `0` stops binding sign-in nonces to the requesting IP |
 | `SOCIAL_MAX_STREAMS` / `SOCIAL_MAX_STREAMS_PER_IP` | `2000` / `20` | no | Open notification streams, total and per IP |
 | `SOCIAL_TRUST_PROXY` | off | no | `1` keys clients by the last `X-Forwarded-For` entry |
+| `PAPER_ENABLED` | on | no | `0` turns the paper-perps simulation off (see "Paper perps" below) |
 | `SOCIAL_INTERNAL_SECRET` | unset (routes answer 404) | for the copy service (32+ bytes) | Enables `/internal/copy/*` for the separate copy process: loopback peers only, bearer secret, no CORS, refused with `Origin` or `X-Forwarded-For` |
+
+### Paper perps (`client/src/paper/`, inside the social service)
+
+A **simulation**: perps and an LP vault on every real launchpad token, traded with paper USDC, so we can measure real demand and the house edge with nothing at risk. There are no deposits, no withdrawals of anything real, no wallet signatures, no transactions and no prizes; "USDC" here is a number in the social SQLite database. It exists because the launchpad may ship on mainnet alone (see "Launchpad-only release") while `ringside_perps` stays unaudited. Every response and record carries `paper: true`.
+
+- **Engine** (`engine.ts`): a pure, deterministic TypeScript port of `programs/ringside_perps/src/lib.rs` (tiers, 5-minute TWAP mark clamped to the +-15% band, worst-of fills with an acceptable price, fees split 60% LPs / 10% creator / 10% insurance / 10% protocol / 10% keeper, funding, liquidation, OI/skew/account caps, per-market loss budget with reduce-only and ADL, insurance spend, LP shares with virtual offsets, 24 h withdrawal delay and window, lower-of pricing and the re-request cooldown). The header lists what is exact and what is simplified (no two-step orders or keeper timing; partial reduce is a paper extension).
+- **Prices** (`prices.ts`): the real curve accounts (TWAP accumulator) and, after graduation, the Raydium pool observations, read from `PAPER_RPC_URL` and cached and rate limited; SOL/USD from the sponsored Pyth feed, then Hermes (`PYTH_API_KEY`), then `PAPER_SOL_USD`. It only ever reads.
+- **API** (`routes.ts`, mounted by the social server, same sign-in, CORS, IP and per-user limits plus a write limit): `GET /paper/status`, `/paper/account`, `/paper/positions`, `/paper/markets[/:mint]`, `/paper/trades`, `/paper/vault`, `/paper/lp`, `/paper/leaderboard?metric=pnl|roi|winrate&window=24h|7d|all`, `/paper/stats` (per-market and overall long/short OI, net trader PnL, fees by recipient, vault PnL split into fees and trader losses, budget use, and a reconciliation of LP assets); `POST /paper/orders` (`open`, `increase`, `reduce`, `close`, filled at once at the engine's price; every order needs `acceptablePriceQ64`, or `referencePriceQ64` with `slippageBps`, default 100, at most 500), `/paper/topup`, `/paper/lp/deposit`, `/paper/lp/withdraw/request|cancel|complete`.
+- **Crank**: every `PAPER_CRANK_MS` it refreshes prices, accrues funding, rolls the band, liquidates, deleverages markets over budget (highest profit ratio first). It is idempotent and keeps no state outside SQLite, so a restart just carries on.
+- **Top-ups**: `PAPER_TOPUP_USDC` once per 24 h, only while the account is worth under `PAPER_TOPUP_BELOW_USDC`, at most `PAPER_TOPUP_MAX_TOTAL_USDC` per wallet. Leaderboards rank realised PnL of closed trades (return on the capital traded), which top-ups do not change. They are not Sybil-proof; with no prizes there is nothing to win.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PAPER_ENABLED` | on | `0` disables everything: every `/paper/*` answers 404, no crank, no paper code loaded |
+| `PAPER_START_USDC` | `10000` | Paper USDC a new account starts with |
+| `PAPER_TOPUP_USDC` / `PAPER_TOPUP_BELOW_USDC` / `PAPER_TOPUP_MAX_TOTAL_USDC` | `1000` / `1000` / `20000` | One top-up per 24 h; only below this total worth; lifetime cap per wallet |
+| `PAPER_VAULT_SEED_USDC` | `100000` | Paper USDC the treasury sentinel puts in the LP vault at first start |
+| `PAPER_MAX_POSITIONS` / `PAPER_MIN_SIZE_USDC` | `20` / `1` | Open positions per wallet; smallest order |
+| `PAPER_CRANK_MS` | `5000` | Crank interval |
+| `PAPER_RPC_URL` | public RPC of `NETWORK` | Where curves and pools are read; use a provider that allows `getProgramAccounts` |
+| `PAPER_RPC_MAX_RPS` / `PAPER_FULL_REFRESH_MS` / `PAPER_DISCOVERY_MS` | `8` / `60000` / `60000` | RPC call rate; how often every token is re-read (markets with positions are read every crank); how long the token list is reused |
+| `PAPER_SOL_USD` | unset | Fallback SOL/USD when Pyth and Hermes are unavailable (unset: opens pause until Pyth is fresh) |
+
+Tests: `test/paper-engine.test.mjs` (parity with the program), `test/paper-prices.test.mjs`, `test/paper-api.test.mjs` (temp DB, fake price source, no network).
 
 ### Gas sponsor (`client/src/sponsor.ts`)
 

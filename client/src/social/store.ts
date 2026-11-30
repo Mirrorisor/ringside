@@ -39,6 +39,11 @@ export class SocialStore implements SocialPort, RevocationPort {
 
   close() { this.db.close(); }
 
+  /** The open database, for the paper-perps store (src/paper/store.ts), which keeps its tables in the same file. */
+  get database(): DatabaseSync { return this.db; }
+  /** Runs `fn` in one write transaction (BEGIN IMMEDIATE ... COMMIT; rolls back if it throws). Not re-entrant. */
+  transaction<T>(fn: () => T): T { return this.tx(fn); }
+
   private tx<T>(fn: () => T): T {
     this.db.exec("BEGIN IMMEDIATE");
     try { const r = fn(); this.db.exec("COMMIT"); return r; } catch (e) { this.db.exec("ROLLBACK"); throw e; }

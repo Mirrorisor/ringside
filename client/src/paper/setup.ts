@@ -1,0 +1,59 @@
+/**
+ * Wires the paper-perps service into the social process (loaded only when PAPER_ENABLED is not 0, so a disabled paper API reads no
+ * paper environment and loads no Solana code).
+ *
+ *   PAPER_ENABLED            0 turns everything off: no routes (404), no crank, no tables touched. Default on.
+ *   PAPER_START_USDC         paper USDC a new account starts with (default 10000)
+ *   PAPER_TOPUP_USDC         one daily top-up (default 1000), only while the account is worth less than PAPER_TOPUP_BELOW_USDC (default 1000); PAPER_TOPUP_MAX_TOTAL_USDC lifetime cap (default 20000)
+ *   PAPER_VAULT_SEED_USDC    paper USDC the treasury puts into the LP vault at first start (default 100000)
+ *   PAPER_MAX_POSITIONS      open positions per wallet (default 20); PAPER_MIN_SIZE_USDC smallest order (default 1)
+ *   PAPER_CRANK_MS           crank interval (default 5000): marks, funding, liquidations, ADL
+ *   PAPER_RPC_URL            Solana RPC the real curves and pools are read from (default: the public RPC of NETWORK; use a provider that allows getProgramAccounts)
+ *   PAPER_RPC_MAX_RPS        RPC calls per second at most (default 8)
+ *   PAPER_FULL_REFRESH_MS    all tokens are re-read this often (default 60000); markets with positions every crank
+ *   PAPER_DISCOVERY_MS       how long the token list (getProgramAccounts) is reused (default 60000)
+ *   PAPER_SOL_USD            fallback SOL/USD when Pyth is unavailable (unset: no fallback, trading pauses until Pyth is fresh)
+ *   PYTH_API_KEY / HERMES_URL   optional, as the keeper: Hermes as the second SOL/USD source
+ *   NETWORK                  mainnet | devnet (program IDs, launch price)
+ */
+import { networkFromEnv } from "../programids.js";
+import { createPaperHandler, type PaperHandler } from "./routes.js";
+import { PaperService, USDC, type PaperConfig } from "./service.js";
+import { PaperStore } from "./store.js";
+import { PriceCache, RpcPriceSource, kitPaperRpc } from "./prices.js";
+import type { SocialStore } from "../social/store.js";
+
+export const paperEnabled = (env: Record<string, string | undefined> = process.env): boolean => env.PAPER_ENABLED !== "0";
+
+const num = (env: Record<string, string | undefined>, name: string, def: number): number => {
+  const v = env[name];
+  if (v === undefined || v === "") return def;
+  if (!/^\d{1,12}(\.\d{1,6})?$/.test(v)) throw new Error(`${name} must be a non-negative number`);
+  return Number(v);
+};
+const usdc = (n: number) => BigInt(Math.round(n * 1e6));
+
+export function paperConfigFromEnv(env: Record<string, string | undefined> = process.env): Partial<PaperConfig> {
+  const start = usdc(num(env, "PAPER_START_USDC", 10_000));
+  return {
+    startUsdc: start, topupBelowUsdc: usdc(num(env, "PAPER_TOPUP_BELOW_USDC", 1_000)),
+    topupUsdc: usdc(num(env, "PAPER_TOPUP_USDC", 1_000)), topupMaxTotalUsdc: usdc(num(env, "PAPER_TOPUP_MAX_TOTAL_USDC", 20_000)),
+    vaultSeedUsdc: usdc(num(env, "PAPER_VAULT_SEED_USDC", 100_000)), minSizeUsdc: usdc(num(env, "PAPER_MIN_SIZE_USDC", 1)), maxPositions: num(env, "PAPER_MAX_POSITIONS", 20),
+  };
+}
+export const DEFAULT_RPC = { mainnet: "https://api.mainnet-beta.solana.com", devnet: "https://api.devnet.solana.com" } as const;
+
+export async function startPaper(social: SocialStore, env: Record<string, string | undefined> = process.env, log: (m: string) => void = console.log): Promise<{ handler: PaperHandler; service: PaperService; stop: () => void }> {
+  const network = networkFromEnv(env);
+  const rpcUrl = env.PAPER_RPC_URL || DEFAULT_RPC[network];
+  const rpc = await kitPaperRpc(rpcUrl);
+  const source = new RpcPriceSource({
+    rpc, maxRps: num(env, "PAPER_RPC_MAX_RPS", 8), discoveryMs: num(env, "PAPER_DISCOVERY_MS", 60_000),
+    fallbackSolUsd: env.PAPER_SOL_USD ? Number(env.PAPER_SOL_USD) : undefined, pythApiKey: env.PYTH_API_KEY || undefined, hermesUrl: env.HERMES_URL || undefined,
+  });
+  const cache = new PriceCache(source, { fullRefreshMs: num(env, "PAPER_FULL_REFRESH_MS", 60_000) });
+  const service = new PaperService({ store: new PaperStore(social), cache, config: paperConfigFromEnv(env), network, log });
+  const stop = service.startCrank(Math.max(1_000, num(env, "PAPER_CRANK_MS", 5_000)));
+  log(`[paper] PAPER perps on (simulation only, no real money): ${network}, RPC ${new URL(rpcUrl).host}, start ${Number(service.cfg.startUsdc / USDC)} paper USDC`);
+  return { handler: createPaperHandler(service), service, stop };
+}
