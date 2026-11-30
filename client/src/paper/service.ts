@@ -1,0 +1,558 @@
+/**
+ * PAPER perps service: glue between the pure engine (engine.ts), the price cache (prices.ts) and the SQLite store (store.ts).
+ * Everything here is simulation: paper USDC accounts, a paper LP vault, instant fills at the engine's price. No wallet is ever
+ * asked to sign anything and nothing here sends a transaction. Every record returned carries `paper: true`.
+ */
+import * as E from "./engine.js";
+import { EngineError, type Clock, type Market, type Position, type PriceView, type Side, type Vault } from "./engine.js";
+import { initialPriceQ64, type CachedQuote, type PriceCache, type SolUsd } from "./prices.js";
+import { CLOSING, type AccountRow, type PaperStore, type PositionRow, type TradeKind, type TradeRow } from "./store.js";
+import { DEFAULT_SLIPPAGE_BPS, MAX_SLIPPAGE_BPS } from "../perps/math.js";
+
+import { PaperError } from "./errors.js";
+export { PaperError };
+const err = (status: number, code: string, message: string) => new PaperError(status, code, message);
+
+export const USDC = 1_000_000n;
+export interface PaperConfig {
+  /** PAPER_START_USDC */ startUsdc: bigint;
+  /** PAPER_TOPUP_USDC: one top-up */ topupUsdc: bigint;
+  /** Minimum seconds between top-ups (24 h). */ topupIntervalSec: number;
+  /** A top-up needs the account's total worth (cash + positions + LP) below this: a busted account only (default 10% of the start). */ topupBelowUsdc: bigint;
+  /** Lifetime top-ups per wallet. */ topupMaxTotalUsdc: bigint;
+  /** Paper USDC the treasury sentinel puts in the vault at first start (the real vault is seeded the same way). */ vaultSeedUsdc: bigint;
+  minSizeUsdc: bigint; maxPositions: number; leaderboardMinTrades: number;
+}
+export const DEFAULT_CONFIG: PaperConfig = {
+  startUsdc: 10_000n * USDC, topupUsdc: 1_000n * USDC, topupIntervalSec: 86_400, topupBelowUsdc: 1_000n * USDC, topupMaxTotalUsdc: 20_000n * USDC,
+  vaultSeedUsdc: 100_000n * USDC, minSizeUsdc: 1n * USDC, maxPositions: 20, leaderboardMinTrades: 3,
+};
+/** Owner of the vault's seed shares. Not a wallet (it cannot sign in), so nobody can withdraw it. */
+export const TREASURY = "paper-treasury";
+
+/** Decimal USDC string with 6 decimals. */
+export function usd(v: bigint): string {
+  const neg = v < 0n, a = neg ? -v : v;
+  return `${neg ? "-" : ""}${a / USDC}.${(a % USDC).toString().padStart(6, "0")}`;
+}
+/** Parses a positive USDC amount (number or decimal string, at most 6 decimals, at most 1e12). */
+export function parseUsdc(v: unknown, field: string, allowZero = false): bigint {
+  const s = typeof v === "number" && Number.isFinite(v) ? String(v) : typeof v === "string" ? v.trim() : "";
+  if (!/^\d{1,12}(\.\d{1,6})?$/.test(s)) throw err(400, "invalid_amount", `${field} must be a positive USDC amount with at most 6 decimals.`);
+  const [w, f = ""] = s.split(".");
+  const b = BigInt(w) * USDC + BigInt(f.padEnd(6, "0"));
+  if (b === 0n && !allowZero) throw err(400, "invalid_amount", `${field} must be greater than zero.`);
+  return b;
+}
+const priceSol = (q64: bigint): number => (Number(q64) / 2 ** 64) * 1e-3; // lamports per base unit -> SOL per token (6 decimals)
+const q64str = (q: bigint) => q.toString();
+
+export interface OrderRequest {
+  mint: string; side: Side; action: "open" | "increase" | "reduce" | "close";
+  collateral?: bigint; sizeUsd?: bigint;
+  acceptablePriceQ64?: bigint; referencePriceQ64?: bigint; slippageBps?: number;
+}
+
+/** What each EngineError means over HTTP: the order is refused (409), or the request itself is wrong (400). */
+const ENGINE_HTTP: Record<string, [number, string]> = {
+  Paused: [409, "paused"], ReduceOnly: [409, "reduce_only"], Leverage: [409, "leverage"], OiCap: [409, "oi_cap"], AccountCap: [409, "account_cap"],
+  SkewCap: [409, "skew_cap"], StaleSolPrice: [503, "sol_price_stale"], NoPosition: [404, "no_position"], Insolvent: [409, "insolvent"],
+  VaultBalance: [409, "vault_balance"], BadArgs: [400, "bad_args"], ZeroAmount: [400, "invalid_amount"], AcceptablePriceRequired: [400, "acceptable_price_required"],
+  WithdrawalLocked: [409, "withdrawal_locked"], WithdrawalExpired: [409, "withdrawal_expired"], WithdrawalCooldown: [409, "withdrawal_cooldown"],
+  VaultHasNoAssets: [409, "vault_has_no_assets"], Healthy: [409, "healthy"], NotAdl: [409, "not_adl"], NotProfitable: [409, "not_profitable"], AdlWrongTarget: [409, "adl_wrong_target"],
+};
+export function httpError(e: unknown): unknown {
+  if (e instanceof EngineError) { const [status, code] = ENGINE_HTTP[e.code] ?? [409, e.code.toLowerCase()]; return err(status, code, e.message === e.code ? `Refused: ${e.code}.` : e.message); }
+  return e;
+}
+
+export interface ServiceOptions {
+  store: PaperStore; cache: PriceCache; now?: () => number; config?: Partial<PaperConfig>;
+  /** The launch program's network, for the launch price a young curve's band anchors at. */
+  network?: "mainnet" | "devnet"; log?: (msg: string) => void;
+}
+export interface CrankReport { markets: number; liquidations: number; adls: number; errors: number; skipped: number }
+
+export class PaperService {
+  readonly cfg: PaperConfig;
+  private store: PaperStore; private cache: PriceCache; private now: () => number; private log: (m: string) => void;
+  private network: "mainnet" | "devnet" | undefined;
+  private cranking = false;
+  constructor(o: ServiceOptions) {
+    this.store = o.store; this.cache = o.cache; this.now = o.now ?? Date.now; this.network = o.network; this.log = o.log ?? (() => {});
+    this.cfg = { ...DEFAULT_CONFIG, ...o.config };
+    this.store.tx(() => this.vault()); // seeds the vault on first start
+  }
+  private sec = () => Math.floor(this.now() / 1000);
+  private clock = (slot: bigint): Clock => ({ slot, ts: BigInt(this.sec()) });
+
+  // ---- shared state loaders (call inside a transaction) ----
+  private vault(): Vault {
+    let v = this.store.getVault();
+    if (!v) {
+      v = E.newVault();
+      const lp = this.store.getLp(TREASURY);
+      E.lpDeposit(v, lp, this.cfg.vaultSeedUsdc);
+      this.store.putVault(v); this.store.putLp(lp);
+      this.addMeta("lp_deposited", this.cfg.vaultSeedUsdc);
+      this.store.addEvent(this.sec(), TREASURY, "seed", this.cfg.vaultSeedUsdc, "paper vault seed");
+    }
+    return v;
+  }
+  private addMeta(key: string, d: bigint) { this.store.setMeta(key, String(BigInt(this.store.getMeta(key) ?? "0") + d)); }
+  /** `refresh_sol_price`: only a newer price replaces the stored one. */
+  private applySol(v: Vault, sol: SolUsd | null) { if (sol && (v.solUsdE6 === 0n || sol.ts > v.solUsdTs)) { v.solUsdE6 = sol.e6; v.solUsdTs = sol.ts; } }
+  private account(wallet: string): AccountRow {
+    let a = this.store.getAccount(wallet);
+    if (!a) { a = { wallet, cash: this.cfg.startUsdc, startUsdc: this.cfg.startUsdc, topupsTotal: 0n, lastTopupTs: 0, createdAt: this.sec() }; this.store.putAccount(a); }
+    return a;
+  }
+  /** A market row for a quoted token, creating it as `create_market` would (and graduating it once its curve migrated). */
+  private market(q: CachedQuote, create: boolean): Market | null {
+    const t = q.quote;
+    let m = this.store.getMarket(t.mint);
+    const clock = this.clock(q.slot);
+    if (!m) {
+      if (!create) return null;
+      if (t.complete && !t.migrated) throw err(409, "curve_complete", "This token's curve sold out and has not migrated yet; there is no market to open.");
+      m = E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) });
+    }
+    if (m.tier === 0 && t.migrated) E.graduateMarket(m, t.virtualSol, t.virtualTokens, clock);
+    return m;
+  }
+
+  // ---- accounts ----
+  /** Everything about a wallet's paper account. */
+  /** Cash plus open positions' equity plus LP value, marked at the cache's prices. */
+  private worth(wallet: string, a: AccountRow, vault: Vault) {
+    const positions = this.store.positionsOf(wallet).map((r) => this.positionView(r, vault));
+    let posEquity = 0n, unrealized = 0n;
+    for (const p of positions) { posEquity += p.raw.equity; unrealized += p.raw.unrealized; }
+    const lp = this.lpView(wallet, vault);
+    const lpValue = lp.raw.value + lp.raw.pendingValue;
+    return { positions, posEquity, unrealized, lp, lpValue, equity: a.cash + posEquity + lpValue };
+  }
+  summary(wallet: string) {
+    return this.store.tx(() => {
+      const a = this.account(wallet);
+      const vault = this.vault();
+      const { positions, posEquity, unrealized, lp, lpValue, equity } = this.worth(wallet, a, vault);
+      return {
+        paper: true as const, wallet, cash: usd(a.cash), startUsdc: usd(a.startUsdc), topupsTotal: usd(a.topupsTotal),
+        positionsEquity: usd(posEquity), unrealizedPnl: usd(unrealized), lpValue: usd(lpValue), equity: usd(equity),
+        pnl: usd(equity - a.startUsdc - a.topupsTotal), topup: this.topupInfo(a, equity),
+        positions: positions.map((p) => p.view), lp: lp.view,
+      };
+    });
+  }
+  private topupInfo(a: AccountRow, equity: bigint) {
+    const next = a.lastTopupTs + this.cfg.topupIntervalSec;
+    const remaining = this.cfg.topupMaxTotalUsdc - a.topupsTotal;
+    const eligible = equity < this.cfg.topupBelowUsdc && remaining >= this.cfg.topupUsdc && this.sec() >= next;
+    return { amount: usd(this.cfg.topupUsdc), eligible, nextAt: a.lastTopupTs ? next : 0, remainingLifetime: usd(remaining > 0n ? remaining : 0n), belowCash: usd(this.cfg.topupBelowUsdc) };
+  }
+  /**
+   * The daily paper top-up. One per `topupIntervalSec`, only while the account's whole worth (cash, positions, LP) is below `topupBelowUsdc`, and at most `topupMaxTotalUsdc` over
+   * the wallet's life, so it keeps a busted account playing but cannot be farmed. Leaderboards rank realised PnL on traded capital,
+   * which a top-up does not change.
+   */
+  topup(wallet: string) {
+    return this.store.tx(() => {
+      const a = this.account(wallet), t = this.sec();
+      if (t < a.lastTopupTs + this.cfg.topupIntervalSec) throw err(429, "topup_too_soon", `One top-up per ${Math.round(this.cfg.topupIntervalSec / 3600)} h.`);
+      const equity = this.worth(wallet, a, this.vault()).equity;
+      if (equity >= this.cfg.topupBelowUsdc) throw err(409, "topup_not_needed", "Top-ups are for accounts worth less than the starting balance.");
+      if (a.topupsTotal + this.cfg.topupUsdc > this.cfg.topupMaxTotalUsdc) throw err(409, "topup_limit", "Lifetime top-up limit reached.");
+      a.cash += this.cfg.topupUsdc; a.topupsTotal += this.cfg.topupUsdc; a.lastTopupTs = t;
+      this.store.putAccount(a);
+      this.store.addEvent(t, wallet, "topup", this.cfg.topupUsdc);
+      return { paper: true as const, wallet, added: usd(this.cfg.topupUsdc), cash: usd(a.cash), topup: this.topupInfo(a, this.worth(wallet, a, this.vault()).equity) };
+    });
+  }
+
+  // ---- markets ----
+  /** Read-only market view for one quoted token. */
+  private marketView(q: CachedQuote, vault: Vault, m: Market | null) {
+    const t = q.quote, clock = this.clock(q.slot);
+    const tier = m?.tier ?? (t.migrated ? 1 : 0);
+    const mm = m ?? E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) });
+    mm.tier = tier;
+    if (!m && t.migrated) { mm.gradPriceQ64 = (t.virtualSol << 64n) / (t.virtualTokens || 1n); mm.bandAnchorQ64 = mm.gradPriceQ64; }
+    const qt = E.quote(vault, mm, t.view, clock);
+    const age = this.now() - q.fetchedMs;
+    const stale = age > this.cache.maxStaleMs;
+    const solFresh = vault.solUsdE6 > 0n && BigInt(this.sec()) - vault.solUsdTs <= 120n;
+    const reasons: string[] = [];
+    if (stale) reasons.push("prices_stale");
+    if (!solFresh) reasons.push("sol_price_stale");
+    if (t.complete && !t.migrated) reasons.push("curve_complete");
+    if (qt.warming) reasons.push("warming_up");
+    if (qt.clamped) reasons.push("mark_clamped");
+    if (qt.reduceOnly) reasons.push("reduce_only");
+    if (vault.paused) reasons.push("paused");
+    return {
+      paper: true as const, mint: t.mint, name: t.name, symbol: t.symbol, tier, creator: t.creator, curveComplete: t.complete, graduated: t.migrated,
+      markQ64: q64str(qt.mark), spotQ64: q64str(qt.spot), twapQ64: q64str(t.view.twap), priceSol: priceSol(qt.mark), spotSol: priceSol(qt.spot),
+      fillQ64: { openLong: q64str(qt.fill.openLong), openShort: q64str(qt.fill.openShort), closeLong: q64str(qt.fill.closeLong), closeShort: q64str(qt.fill.closeShort) },
+      limits: { maxLeverage: Number(E.tierParams(tier).maxLeverage), maintenanceBps: Number(E.tierParams(tier).maintenanceBps), feeBps: Number(E.tierParams(tier).feeBps),
+        oiCap: qt.cap === null ? null : usd(qt.cap), sideCap: qt.sideCap === null ? null : usd(qt.sideCap), accountCap: qt.accountCap === null ? null : usd(qt.accountCap), skewCap: qt.skewCap === null ? null : usd(qt.skewCap) },
+      oi: { long: usd(mm.oiLong), short: usd(mm.oiShort) }, fundingIndex: mm.fundingIndex.toString(),
+      budget: usd(qt.budget), budgetUsedBps: qt.budgetUsedBps, reduceOnly: qt.reduceOnly, adlMode: qt.adlMode,
+      tradable: reasons.filter((r) => r !== "reduce_only" && r !== "curve_complete").length === 0 && !qt.reduceOnly && !(t.complete && !t.migrated),
+      reasons, quoteAgeMs: age, slot: q.slot.toString(), solUsd: vault.solUsdE6 > 0n ? usd(vault.solUsdE6) : null,
+    };
+  }
+  markets(opts: { q?: string; limit?: number; offset?: number } = {}) {
+    const vault = this.store.tx(() => this.vault());
+    const needle = (opts.q ?? "").toLowerCase();
+    let list = this.cache.list().filter((c) => c.fetchedMs > -Infinity);
+    if (needle) list = list.filter((c) => c.quote.symbol.toLowerCase().includes(needle) || c.quote.name.toLowerCase().includes(needle) || c.quote.mint === opts.q);
+    list.sort((a, b) => (a.quote.view.solReserve === b.quote.view.solReserve ? (a.quote.mint < b.quote.mint ? -1 : 1) : a.quote.view.solReserve > b.quote.view.solReserve ? -1 : 1));
+    const total = list.length;
+    const page = list.slice(opts.offset ?? 0, (opts.offset ?? 0) + (opts.limit ?? 100));
+    return { paper: true as const, total, markets: page.map((c) => this.marketView(c, vault, this.store.getMarket(c.quote.mint))) };
+  }
+  async marketDetail(mint: string) {
+    const q = await this.cache.fresh(mint) ?? this.cache.get(mint);
+    if (!q || q.fetchedMs === -Infinity) throw err(404, "unknown_market", "Unknown token.");
+    return this.store.tx(() => { const vault = this.vault(); this.applySol(vault, null); return this.marketView(q, vault, this.store.getMarket(mint)); });
+  }
+
+  // ---- positions ----
+  private positionView(r: PositionRow, vault: Vault) {
+    const p = r.pos;
+    const c = this.cache.get(p.mint);
+    const m = this.store.getMarket(p.mint);
+    let mark = p.entryPriceQ64, stale = true, liqPx: bigint | null = null, tier = 0;
+    let funding = 0n;
+    if (m) {
+      tier = m.tier; funding = E.fundingOwed(p, m.fundingIndex);
+      if (c && c.fetchedMs > -Infinity) { mark = E.quote(vault, m, c.quote.view, this.clock(c.slot)).mark; stale = this.now() - c.fetchedMs > this.cache.maxStaleMs; }
+      liqPx = E.liquidationPriceQ64(p, m);
+    }
+    const unrealized = E.pnl(p, mark);
+    const equity = p.collateral + unrealized - funding;
+    return {
+      raw: { equity: equity > 0n ? equity : 0n, unrealized: unrealized - funding },
+      view: {
+        paper: true as const, mint: p.mint, symbol: c?.quote.symbol ?? "", side: p.side === 0 ? "long" : "short", tier,
+        sizeUsd: usd(p.sizeUsd), collateral: usd(p.collateral), leverage: p.collateral > 0n ? Number((p.sizeUsd * 100n) / p.collateral) / 100 : 0,
+        entryQ64: q64str(p.entryPriceQ64), markQ64: q64str(mark), entrySol: priceSol(p.entryPriceQ64), markSol: priceSol(mark), markStale: stale,
+        unrealizedPnl: usd(unrealized), fundingOwed: usd(funding), equity: usd(equity), liquidationQ64: liqPx === null ? null : q64str(liqPx), liquidationSol: liqPx === null ? null : priceSol(liqPx),
+        basis: usd(r.basis), openedSlot: p.openedSlot.toString(),
+      },
+    };
+  }
+
+  // ---- orders ----
+  /**
+   * One paper order, filled at once at the engine's price. Refused (HTTP 4xx) with the program's reason when a rule fails; a price outside the
+   * acceptable bound is a normal outcome: `status: "rejected"` and nothing is taken, like execute_order's refund.
+   */
+  async order(wallet: string, req: OrderRequest) {
+    const q = await this.cache.fresh(req.mint);
+    if (!q || q.fetchedMs === -Infinity) {
+      throw this.cache.get(req.mint) ? err(503, "prices_stale", "Prices are not fresh enough to trade; try again shortly.") : err(404, "unknown_market", "Unknown token.");
+    }
+    const sol = await this.cache.solUsd();
+    try { return this.store.tx(() => this.orderTx(wallet, req, q, sol)); } catch (e) { throw httpError(e); }
+  }
+  private acceptable(req: OrderRequest, opening: boolean, side: Side): bigint {
+    if (req.acceptablePriceQ64 !== undefined) { if (req.acceptablePriceQ64 <= 0n) throw err(400, "acceptable_price_required", "acceptablePriceQ64 must be positive."); return req.acceptablePriceQ64; }
+    if (req.referencePriceQ64 === undefined) throw err(400, "acceptable_price_required", "Every order needs acceptablePriceQ64, or referencePriceQ64 with slippageBps.");
+    const bps = req.slippageBps ?? DEFAULT_SLIPPAGE_BPS;
+    if (!Number.isInteger(bps) || bps < 0 || bps > MAX_SLIPPAGE_BPS) throw err(400, "invalid_slippage", `slippageBps must be an integer from 0 to ${MAX_SLIPPAGE_BPS}.`);
+    if (req.referencePriceQ64 <= 0n) throw err(400, "acceptable_price_required", "referencePriceQ64 must be positive.");
+    return E.acceptableFrom(side, opening, req.referencePriceQ64, bps);
+  }
+  private orderTx(wallet: string, req: OrderRequest, q: CachedQuote, sol: SolUsd | null) {
+    const vault = this.vault();
+    this.applySol(vault, sol);
+    const closing = req.action === "close" || req.action === "reduce";
+    const market = this.market(q, !closing);
+    if (!market) throw err(404, "no_position", "No open position in this market.");
+    const t = q.quote, clock = this.clock(q.slot);
+    const acct = this.account(wallet);
+    const row = this.store.getPosition(wallet, req.mint, req.side);
+    const pos: Position = row?.pos ?? E.emptyPosition(wallet, req.mint, req.side);
+    const ctx = { vault, market, pos, view: t.view, clock, curveComplete: t.complete && !t.migrated };
+    let basis = row?.basis ?? 0n;
+    const acc = this.acceptable(req, !closing, req.side);
+    let res: E.FillResult;
+    let collateralIn = 0n;
+    if (!closing) {
+      const collateral = req.collateral ?? 0n, size = req.sizeUsd ?? 0n;
+      if (size < this.cfg.minSizeUsdc) throw err(400, "size_too_small", `Minimum size is ${usd(this.cfg.minSizeUsdc)} USDC.`);
+      if (collateral <= 0n) throw err(400, "invalid_amount", "collateral must be greater than zero.");
+      if (collateral > acct.cash) throw err(409, "insufficient_cash", "Not enough paper USDC.");
+      if (!row && this.store.positionCount(wallet) >= this.cfg.maxPositions) throw err(409, "too_many_positions", `At most ${this.cfg.maxPositions} open positions.`);
+      collateralIn = collateral;
+      res = E.increasePosition(ctx, { side: req.side, collateral, sizeUsd: size, acceptablePriceQ64: acc });
+    } else {
+      if (!row) throw err(404, "no_position", "No open position in this market.");
+      res = req.action === "close" ? E.closePosition(ctx, { acceptablePriceQ64: acc }) : E.reducePosition(ctx, { sizeUsd: req.sizeUsd ?? 0n, acceptablePriceQ64: acc });
+    }
+    const t0 = this.sec();
+    this.store.putVault(vault);
+    this.store.putMarket(market, t0);
+    if (res.status === "rejected") {
+      return { paper: true as const, status: "rejected" as const, reason: res.reason === "price" ? "price_out_of_bounds" : "market_warming_up", markQ64: q64str(res.mark), fillQ64: q64str(res.px), acceptablePriceQ64: q64str(acc) };
+    }
+    let pnl = 0n, basisReleased = 0n;
+    if (!closing) { acct.cash -= collateralIn; basis += collateralIn; }
+    else {
+      const full = pos.sizeUsd === 0n;
+      basisReleased = full ? basis : (basis * res.sizeUsd) / (res.sizeUsd + pos.sizeUsd);
+      basis -= basisReleased;
+      acct.cash += res.payout;
+      pnl = res.payout - basisReleased;
+    }
+    this.store.putAccount(acct);
+    this.store.putPosition(pos, basis);
+    const tradeId = this.store.addTrade({ ts: t0, wallet, mint: req.mint, kind: res.kind as TradeKind, side: req.side, sizeUsd: res.sizeUsd, collateral: closing ? res.collateralReleased : collateralIn, px: res.px, mark: res.mark, fee: res.fee, payout: res.payout, pnl, basis: basisReleased });
+    return {
+      paper: true as const, status: "filled" as const, tradeId, kind: res.kind, fillQ64: q64str(res.px), markQ64: q64str(res.mark), fillSol: priceSol(res.px),
+      sizeUsd: usd(res.sizeUsd), fee: usd(res.fee), payout: usd(res.payout), realizedPnl: usd(pnl), cash: usd(acct.cash),
+      position: pos.sizeUsd > 0n ? this.positionView({ pos, basis }, vault).view : null,
+    };
+  }
+
+  trades(wallet: string, limit: number, before: number | null) {
+    const r = this.store.trades(wallet, limit, before);
+    return { paper: true as const, trades: r.items.map((t) => this.tradeView(t)), next: r.next };
+  }
+  private tradeView(t: TradeRow) {
+    return { paper: true as const, id: t.id, ts: t.ts, mint: t.mint, kind: t.kind, side: t.side === 0 ? "long" : "short", sizeUsd: usd(t.sizeUsd), collateral: usd(t.collateral),
+      fillQ64: q64str(t.px), markQ64: q64str(t.mark), fee: usd(t.fee), payout: usd(t.payout), pnl: usd(t.pnl), basis: usd(t.basis) };
+  }
+
+  // ---- LP ----
+  private lpView(wallet: string, vault: Vault) {
+    const lp = this.store.getLp(wallet), req = this.store.getWithdrawal(wallet);
+    const assets = E.lpAssets(vault), now = BigInt(this.sec());
+    const value = E.assetsForShares(lp.shares, assets, vault.totalShares);
+    const status = E.withdrawalStatus(req, now);
+    let pendingValue = 0n, claimable = 0n;
+    if (req && req.shares > 0n) {
+      const cur = E.assetsForShares(req.shares, assets, vault.totalShares);
+      const then = req.requestTotalShares > 0n ? E.assetsForShares(req.shares, req.requestAssets, req.requestTotalShares) : cur;
+      claimable = then < cur ? then : cur; pendingValue = cur;
+    }
+    const cool = req && req.shares === 0n ? Number(req.cancelTs) + Number(E.WITHDRAWAL_RECANCEL_COOLDOWN) : 0;
+    return {
+      raw: { value, pendingValue },
+      view: {
+        paper: true as const, shares: lp.shares.toString(), value: usd(value),
+        withdrawal: req && req.shares > 0n ? { shares: req.shares.toString(), status, unlockAt: Number(req.unlockTs), expiresAt: Number(req.unlockTs + E.WITHDRAWAL_WINDOW_SECONDS), claimableNow: status === "claimable" ? usd(claimable) : null, valueIfPaidNow: usd(claimable) } : null,
+        requestCooldownUntil: cool > this.sec() ? cool : null,
+      },
+    };
+  }
+  /** The vault: paper LP assets, share price, and what backs them. */
+  vaultView() { return this.store.tx(() => this.vaultViewOf(this.vault())); }
+  private vaultViewOf(v: Vault) {
+    {
+      return {
+        paper: true as const, lpAssets: usd(E.lpAssets(v)), totalShares: v.totalShares.toString(), sharePrice: usd(E.sharePrice(v)), traderCollateral: usd(v.traderCollateral),
+        reserved: usd(v.reserved), protocolFees: usd(v.protocolFees), keeperPaid: usd(v.keeperPaid), balance: usd(v.balance), paused: v.paused,
+        solUsd: v.solUsdE6 > 0n ? usd(v.solUsdE6) : null, solUsdAgeSec: v.solUsdE6 > 0n ? this.sec() - Number(v.solUsdTs) : null, lpHolders: this.store.lpHolders(),
+      };
+    }
+  }
+  lp(wallet: string) { return this.store.tx(() => { const v = this.vault(); return { ...this.lpView(wallet, v).view, vault: this.vaultViewOf(v) }; }); }
+  lpDeposit(wallet: string, amount: bigint) {
+    try {
+      return this.store.tx(() => {
+        const v = this.vault(), a = this.account(wallet), lp = this.store.getLp(wallet);
+        if (amount > a.cash) throw err(409, "insufficient_cash", "Not enough paper USDC.");
+        const shares = E.lpDeposit(v, lp, amount);
+        a.cash -= amount;
+        this.store.putVault(v); this.store.putLp(lp); this.store.putAccount(a);
+        this.addMeta("lp_deposited", amount);
+        this.store.addEvent(this.sec(), wallet, "lp_deposit", amount, `${shares} shares`);
+        return { paper: true as const, shares: shares.toString(), cash: usd(a.cash), lp: this.lpView(wallet, v).view };
+      });
+    } catch (e) { throw httpError(e); }
+  }
+  lpRequest(wallet: string, shares: bigint | "all") {
+    try {
+      return this.store.tx(() => {
+        const v = this.vault(), lp = this.store.getLp(wallet), req = this.store.getWithdrawal(wallet) ?? E.newWithdrawal(wallet);
+        const n = shares === "all" ? lp.shares : shares;
+        E.requestWithdrawal(v, lp, req, BigInt(this.sec()), n);
+        this.store.putLp(lp); this.store.putWithdrawal(req);
+        this.store.addEvent(this.sec(), wallet, "lp_request", 0n, `${n} shares`);
+        return { paper: true as const, lp: this.lpView(wallet, v).view };
+      });
+    } catch (e) { throw httpError(e); }
+  }
+  lpCancel(wallet: string) {
+    try {
+      return this.store.tx(() => {
+        const v = this.vault(), lp = this.store.getLp(wallet), req = this.store.getWithdrawal(wallet);
+        if (!req) throw err(404, "no_withdrawal", "No withdrawal request.");
+        E.cancelWithdrawal(lp, req, BigInt(this.sec()));
+        this.store.putLp(lp); this.store.putWithdrawal(req);
+        this.store.addEvent(this.sec(), wallet, "lp_cancel", 0n);
+        return { paper: true as const, lp: this.lpView(wallet, v).view };
+      });
+    } catch (e) { throw httpError(e); }
+  }
+  lpComplete(wallet: string) {
+    try {
+      return this.store.tx(() => {
+        const v = this.vault(), req = this.store.getWithdrawal(wallet), a = this.account(wallet);
+        if (!req || req.shares === 0n) throw err(404, "no_withdrawal", "No withdrawal request.");
+        const amount = E.completeWithdrawal(v, req, BigInt(this.sec()));
+        a.cash += amount;
+        this.store.putVault(v); this.store.putAccount(a); this.store.deleteWithdrawal(wallet);
+        this.addMeta("lp_withdrawn", amount);
+        this.store.addEvent(this.sec(), wallet, "lp_withdraw", amount);
+        return { paper: true as const, paid: usd(amount), cash: usd(a.cash), lp: this.lpView(wallet, v).view };
+      });
+    } catch (e) { throw httpError(e); }
+  }
+
+  // ---- crank ----
+  /**
+   * One pass: refresh prices, then for every market with open positions accrue funding, roll the band, liquidate what is under maintenance
+   * and, in ADL mode, deleverage the most profitable positions first. Idempotent (a second pass at the same time does nothing) and safe to
+   * stop at any point: all state is in SQLite and each market commits in its own transaction.
+   */
+  async crank(): Promise<CrankReport> {
+    const report: CrankReport = { markets: 0, liquidations: 0, adls: 0, errors: 0, skipped: 0 };
+    const watch = this.store.tx(() => this.store.exposedMints());
+    await this.cache.refresh(watch);
+    const sol = await this.cache.solUsd();
+    this.store.tx(() => { const v = this.vault(); this.applySol(v, sol); this.store.putVault(v); });
+    for (const mint of watch) {
+      const q = this.cache.get(mint);
+      if (!q || q.fetchedMs === -Infinity || this.now() - q.fetchedMs > this.cache.maxStaleMs) { report.skipped++; continue; }
+      try { this.store.tx(() => this.crankMarket(q, report)); report.markets++; } catch (e) { report.errors++; this.log(`[paper] crank ${mint}: ${(e as Error).message}`); }
+    }
+    this.store.setMeta("last_crank", String(this.now()));
+    return report;
+  }
+  private crankMarket(q: CachedQuote, report: CrankReport) {
+    const vault = this.vault();
+    const market = this.market(q, false);
+    if (!market) return;
+    const view = q.quote.view, clock = this.clock(q.slot), t0 = this.sec();
+    E.crankMarket(vault, market, view, clock);
+    const rows = new Map(this.store.positionsIn(market.mint).map((r) => [`${r.pos.owner}:${r.pos.side}`, r]));
+    const ctx = (p: Position) => ({ vault, market, pos: p, view, clock, curveComplete: q.quote.complete && !q.quote.migrated });
+    const settle = (r: PositionRow, f: E.Fill) => {
+      const acct = this.account(r.pos.owner);
+      acct.cash += f.payout;
+      this.store.putAccount(acct);
+      this.store.addTrade({ ts: t0, wallet: r.pos.owner, mint: market.mint, kind: f.kind as TradeKind, side: r.pos.side, sizeUsd: f.sizeUsd, collateral: f.collateralReleased, px: f.px, mark: f.mark, fee: 0n, payout: f.payout, pnl: f.payout - r.basis, basis: r.basis });
+      this.store.putPosition(r.pos, 0n);
+      rows.delete(`${r.pos.owner}:${r.pos.side}`);
+    };
+    // Liquidations, at the mark the program would compute next (anchor already rolled above).
+    for (const r of [...rows.values()]) {
+      const mark = E.quote(vault, market, view, clock).mark;
+      if (!E.health(r.pos, market, mark).liquidatable) continue;
+      try { settle(r, E.liquidate(ctx(r.pos))); report.liquidations++; } catch (e) { if (!(e instanceof EngineError && e.code === "Healthy")) throw e; }
+    }
+    // ADL: most profitable first, until the market is back under its budget (the call itself re-checks it).
+    for (let i = 0; i < 500 && market.adlMode; i++) {
+      const mark = E.quote(vault, market, view, clock).mark;
+      const ranked = E.adlRanking([...rows.values()].map((r) => r.pos), market, mark);
+      if (!ranked.length) break;
+      const target = rows.get(`${ranked[0].owner}:${ranked[0].side}`)!;
+      const f = E.autoDeleverage(ctx(target.pos), ranked.slice(1));
+      if (!f) break;
+      settle(target, f); report.adls++;
+    }
+    this.store.putVault(vault);
+    this.store.putMarket(market, t0);
+  }
+  /** Starts the crank loop (never overlapping itself). Returns a stop function. */
+  startCrank(everyMs: number, onError: (e: Error) => void = (e) => this.log(`[paper] crank failed: ${e.message}`)): () => void {
+    let stopped = false;
+    const tick = async () => {
+      if (stopped || this.cranking) return;
+      this.cranking = true;
+      try { await this.crank(); } catch (e) { onError(e as Error); } finally { this.cranking = false; }
+    };
+    const h = setInterval(tick, everyMs);
+    h.unref();
+    void tick();
+    return () => { stopped = true; clearInterval(h); };
+  }
+
+  // ---- leaderboards ----
+  leaderboard(metric: "pnl" | "roi" | "winrate", window: "24h" | "7d" | "all", limit: number, me?: string) {
+    const since = window === "all" ? 0 : this.sec() - (window === "24h" ? 86_400 : 7 * 86_400);
+    const row = (r: { wallet: string; displayName: string; pnl: bigint; basis: bigint; trades: number; wins: number }, rank?: number) => ({
+      paper: true as const, rank, wallet: r.wallet, displayName: r.displayName, pnl: usd(r.pnl), roiBps: r.basis > 0n ? Number((r.pnl * 10_000n) / r.basis) : 0,
+      winRate: r.trades ? r.wins / r.trades : 0, trades: r.trades, wins: r.wins, volumeBasis: usd(r.basis),
+    });
+    const rows = this.store.leaderboard(since, this.cfg.leaderboardMinTrades, metric, limit);
+    return {
+      paper: true as const, metric, window, minTrades: this.cfg.leaderboardMinTrades, note: "Realised results of closed paper trades (net of fees and funding); open positions are not counted.",
+      leaders: rows.map((r, i) => row(r, i + 1)), me: me ? row(this.store.walletStats(me, since)) : undefined,
+    };
+  }
+
+  // ---- analytics ----
+  /**
+   * The numbers this exists to produce: per market and overall, long/short OI, net trader PnL, fee income, the vault's PnL split into fees and
+   * trader losses, and how much of each market's loss budget is used.
+   */
+  stats() {
+    return this.store.tx(() => {
+      const vault = this.vault();
+      const totals = this.store.tradeTotals();
+      const positions = this.store.allPositions();
+      const sum = { oiLong: 0n, oiShort: 0n, feesTotal: 0n, feesLp: 0n, feesProtocol: 0n, feesKeeper: 0n, feesCreator: 0n, feesInsurance: 0n, traderRealized: 0n, fundingOnIncrease: 0n, insuranceSpent: 0n,
+        badDebt: 0n, unrealized: 0n, volume: 0n, trades: 0, liquidations: 0, adls: 0, insuranceBalance: 0n, traderNetPnl: 0n };
+      const markets = this.store.allMarkets().map((m) => {
+        const L = m.ledger;
+        const c = this.cache.get(m.mint);
+        let unrealized = 0n, mark: bigint | null = null;
+        const mine = positions.filter((r) => r.pos.mint === m.mint);
+        if (c && c.fetchedMs > -Infinity) {
+          mark = E.quote(vault, m, c.quote.view, this.clock(c.slot)).mark;
+          for (const r of mine) unrealized += E.pnl(r.pos, mark) - E.fundingOwed(r.pos, m.fundingIndex);
+        }
+        const budget = E.marketBudget(m, E.lpAssets(vault));
+        const vaultPnl = L.feesLp + L.fundingOnIncrease - L.traderRealized + L.insuranceSpent;
+        const tt = totals.get(m.mint) ?? { trades: 0, traders: 0, volume: 0n };
+        sum.oiLong += m.oiLong; sum.oiShort += m.oiShort; sum.feesTotal += L.feesTotal; sum.feesLp += L.feesLp; sum.feesProtocol += L.feesProtocol; sum.feesKeeper += L.feesKeeper;
+        sum.feesCreator += L.feesCreator; sum.feesInsurance += L.feesInsurance; sum.traderRealized += L.traderRealized; sum.fundingOnIncrease += L.fundingOnIncrease; sum.insuranceSpent += L.insuranceSpent;
+        sum.badDebt += L.badDebt; sum.unrealized += unrealized; sum.volume += tt.volume; sum.trades += tt.trades; sum.liquidations += L.liquidations; sum.adls += L.adls;
+        sum.insuranceBalance += m.insurance; sum.traderNetPnl += m.traderNetPnl;
+        return {
+          paper: true as const, mint: m.mint, tier: m.tier, symbol: c?.quote.symbol ?? "", reduceOnly: m.reduceOnly, adlMode: m.adlMode,
+          oiLong: usd(m.oiLong), oiShort: usd(m.oiShort), openPositions: mine.length, traders: tt.traders, trades: tt.trades, volume: usd(tt.volume),
+          netTraderPnl: usd(m.traderNetPnl), traderRealizedPnl: usd(L.traderRealized), unrealizedTraderPnl: usd(unrealized), unrealizedNote: "at the current mark, not in LP assets",
+          fees: { total: usd(L.feesTotal), lps: usd(L.feesLp), protocol: usd(L.feesProtocol), keeper: usd(L.feesKeeper), creator: usd(L.feesCreator), insurance: usd(L.feesInsurance) },
+          vaultPnl: { total: usd(vaultPnl), fromFees: usd(L.feesLp), fromFunding: usd(L.fundingOnIncrease), fromTraderLosses: usd(-L.traderRealized), insuranceSpent: usd(L.insuranceSpent) },
+          insurance: usd(m.insurance), badDebt: usd(L.badDebt), liquidations: L.liquidations, adls: L.adls,
+          budget: usd(budget), budgetUsedBps: budget > 0n ? Number((m.traderNetPnl * 10_000n) / budget) : m.traderNetPnl > 0n ? 99_999 : 0, markQ64: mark === null ? null : q64str(mark),
+        };
+      });
+      const vaultPnl = sum.feesLp + sum.fundingOnIncrease - sum.traderRealized + sum.insuranceSpent;
+      const dep = BigInt(this.store.getMeta("lp_deposited") ?? "0"), wd = BigInt(this.store.getMeta("lp_withdrawn") ?? "0");
+      const day = this.sec() - 86_400, week = this.sec() - 7 * 86_400;
+      return {
+        paper: true as const, asOf: this.sec(),
+        overall: {
+          markets: markets.length, openPositions: positions.length, accounts: this.store.accountCount(), activeTraders24h: this.store.activeTraders(day), activeTraders7d: this.store.activeTraders(week),
+          oiLong: usd(sum.oiLong), oiShort: usd(sum.oiShort), trades: sum.trades, volume: usd(sum.volume),
+          netTraderPnl: usd(sum.traderNetPnl), traderRealizedPnl: usd(sum.traderRealized), unrealizedTraderPnl: usd(sum.unrealized),
+          fees: { total: usd(sum.feesTotal), lps: usd(sum.feesLp), protocol: usd(sum.feesProtocol), keeper: usd(sum.feesKeeper), creator: usd(sum.feesCreator), insurance: usd(sum.feesInsurance) },
+          vaultPnl: { total: usd(vaultPnl), fromFees: usd(sum.feesLp), fromFunding: usd(sum.fundingOnIncrease), fromTraderLosses: usd(-sum.traderRealized), insuranceSpent: usd(sum.insuranceSpent) },
+          insurance: usd(sum.insuranceBalance), badDebt: usd(sum.badDebt), liquidations: sum.liquidations, adls: sum.adls,
+          marketsReduceOnly: markets.filter((m) => m.reduceOnly).length, marketsInAdl: markets.filter((m) => m.adlMode).length,
+        },
+        vault: { ...this.vaultViewOf(vault), reconciliation: { lpAssets: usd(E.lpAssets(vault)), deposits: usd(dep), withdrawals: usd(wd), vaultPnl: usd(vaultPnl), difference: usd(E.lpAssets(vault) - (dep - wd + vaultPnl)) } },
+        markets,
+      };
+    });
+  }
+  lastCrankMs(): number | null { const v = this.store.getMeta("last_crank"); return v ? Number(v) : null; }
+}
+export { CLOSING };

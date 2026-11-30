@@ -16,6 +16,7 @@
  *   GET /notifications?limit&before                -> {notifications, next}
  *   GET /notifications/stream                      Server-Sent Events (Authorization: Bearer)
  *   GET /health
+ *   /paper/...                                     PAPER perps (simulation only, no real money); see src/paper/routes.ts. 404 when PAPER_ENABLED=0.
  *
  * Internal, for the separate copy process (only when SOCIAL_INTERNAL_SECRET is set; otherwise 404):
  *   GET  /internal/copy/settings?leader=<wallet>   -> {settings: CopySettings[]}   enabled settings of current followers
@@ -30,6 +31,8 @@ import { hmacSessionAuth, createSessionToken, MIN_SECRET_BYTES, type Authenticat
 import type { CopySettings, RiskFlag } from "./ports.js";
 import { buildMessage, decodeSignature, isWallet, newNonce, nonceOf, verifyEd25519 } from "./siws.js";
 import { RISK_FLAGS, type SocialStore, type StoredNotification } from "./store.js";
+import { PaperError } from "../paper/errors.js";
+import type { PaperHandler } from "../paper/routes.js";
 
 export const LAMPORTS_PER_SOL = 1_000_000_000;
 export const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
@@ -75,6 +78,13 @@ export interface SocialOptions {
   maxStreamsPerIp?: number;
   /** SOCIAL_INTERNAL_SECRET: enables the /internal/copy/* routes for the copy process. At least 32 bytes; must differ from `secret`. */
   internalSecret?: string;
+  /**
+   * The paper-perps API (src/paper/routes.ts). Unset means PAPER_ENABLED=0: every /paper path answers 404 before any other check.
+   * Paper routes use the same IP and per-user limits and sign-in as every other route, plus a write limit of their own.
+   */
+  paper?: PaperHandler;
+  /** Per-user limit on paper writes (orders, LP, top-ups). Default 30 per minute. */
+  paperWriteRateLimit?: { windowMs: number; max: number } | false;
 }
 
 class HttpError extends Error {
@@ -134,6 +144,7 @@ export function createSocialServer(opts: SocialOptions): Server {
   const maxStreams = opts.maxStreams ?? MAX_STREAMS_TOTAL;
   const maxStreamsPerIp = opts.maxStreamsPerIp ?? MAX_STREAMS_PER_IP;
   const userRl = mk(opts.userRateLimit, { windowMs: 60_000, max: 120 });
+  const paperWriteRl = mk(opts.paperWriteRateLimit, { windowMs: 60_000, max: 30 });
   const ipOf = (req: IncomingMessage) => {
     const xff = opts.trustProxy ? String(req.headers["x-forwarded-for"] ?? "").split(",").pop()!.trim() : "";
     return clientKey(xff || req.socket.remoteAddress || "unknown");
@@ -378,6 +389,8 @@ export function createSocialServer(opts: SocialOptions): Server {
       } : {});
     }
     if (path === "/health" && method === "GET") return send(res, 200, { ok: true });
+    // PAPER_ENABLED=0 (no handler): the paper API does not exist.
+    if ((path === "/paper" || path.startsWith("/paper/")) && !opts.paper) throw new HttpError(404, "not_found", "Not found.");
 
     const ip = ipOf(req);
     const wait = (path.startsWith("/auth/") ? authRl?.take(`a|${ip}`) : 0) || ipRl?.take(ip) || 0;
@@ -393,6 +406,14 @@ export function createSocialServer(opts: SocialOptions): Server {
     if (!me || !isWallet(me)) throw new HttpError(401, "unauthorized", "Sign in required.");
     const uwait = userRl?.take(me) ?? 0;
     if (uwait) return send(res, 429, { error: { code: "rate_limited", message: "Too many requests." } }, { "retry-after": String(uwait) });
+
+    if (opts.paper && path.startsWith("/paper/")) {
+      const mine = me;
+      return opts.paper({
+        req, res, me: mine, path, method, url, readJson: () => readJson(req), send: (status, body) => send(res, status, body),
+        limitWrite: () => paperWriteRl?.take(`pw|${mine}`) ?? 0,
+      });
+    }
 
     if (path === "/auth/logout") {
       if (method !== "POST") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
@@ -464,9 +485,11 @@ export function createSocialServer(opts: SocialOptions): Server {
   }, (req, res) => {
     route(req, res).catch((e) => {
       if (res.headersSent) return res.destroy();
-      if (e instanceof HttpError) return send(res, e.status, { error: { code: e.code, message: e.message } });
+      const paperPath = typeof req.url === "string" && (req.url === "/paper" || req.url.startsWith("/paper/") || req.url.startsWith("/paper?"));
+      if (e instanceof PaperError) return send(res, e.status, { paper: true, error: { code: e.code, message: e.message } }, e.status === 429 ? { "retry-after": "60" } : {});
+      if (e instanceof HttpError) return send(res, e.status, paperPath ? { paper: true, error: { code: e.code, message: e.message } } : { error: { code: e.code, message: e.message } });
       console.error(`[social] ${(e as Error).stack ?? e}`);
-      send(res, 500, { error: { code: "internal_error", message: "Internal error." } });
+      send(res, 500, paperPath ? { paper: true, error: { code: "internal_error", message: "Internal error." } } : { error: { code: "internal_error", message: "Internal error." } });
     });
   });
   server.setTimeout(requestTimeoutMs, (sock) => sock.destroy());

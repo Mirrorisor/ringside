@@ -16,6 +16,7 @@
  *   SOCIAL_INTERNAL_SECRET    at least 32 bytes, different from SESSION_SECRET; enables the loopback-only /internal/copy/* routes
  *                             that the separate copy process uses as its SocialPort (unset: those routes answer 404)
  *   SOCIAL_TRUST_PROXY=1      key clients by the last X-Forwarded-For entry
+ *   PAPER_ENABLED=0           turn the paper-perps simulation off (default on); its other variables (PAPER_*) are listed in src/paper/setup.ts
  */
 import { MIN_SECRET_BYTES } from "../session.js";
 import { createSocialServer, LAMPORTS_PER_SOL, DEFAULT_MAX_BODY_BYTES } from "./server.js";
@@ -42,7 +43,14 @@ const limit = (name: string, def: number) => { const max = num(name, def); retur
 
 const dbPath = process.env.SOCIAL_DB ?? "./social.db";
 const store = new SocialStore(dbPath, num("SOCIAL_MAX_FOLLOWS", 500));
+// PAPER perps (simulation only): off with PAPER_ENABLED=0, which loads none of it.
+let stopPaper = () => {};
+let paper: Awaited<ReturnType<typeof import("../paper/setup.js").startPaper>> | undefined;
+if (process.env.PAPER_ENABLED !== "0") {
+  try { paper = await (await import("../paper/setup.js")).startPaper(store); stopPaper = paper.stop; } catch (e) { console.error(`[paper] not started: ${(e as Error).message}`); }
+}
 const server = createSocialServer({
+  paper: paper?.handler,
   store, secret, domain,
   corsOrigins: (process.env.SOCIAL_CORS_ORIGIN ?? "").split(",").map((s) => s.trim()).filter(Boolean),
   maxTradeLamports: Math.round(num("SOCIAL_MAX_TRADE_SOL", 5) * LAMPORTS_PER_SOL),
@@ -59,6 +67,6 @@ const server = createSocialServer({
 });
 server.listen(port, process.env.SOCIAL_HOST ?? "127.0.0.1", () => console.log(`[social] listening on :${port}, db ${dbPath}`));
 
-const shutdown = () => { server.close(() => { store.close(); process.exit(0); }); server.closeAllConnections(); };
+const shutdown = () => { stopPaper(); server.close(() => { store.close(); process.exit(0); }); server.closeAllConnections(); };
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
