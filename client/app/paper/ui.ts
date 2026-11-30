@@ -2,14 +2,14 @@ import { clear, h as hh, shortAddr } from "../social/dom";
 import { signIn, signedIn, type Signer } from "../social/auth";
 import { PaperApiError, paperApi } from "./api";
 import {
-  bpsPct, fmtDuration, fmtPct, fmtSigned, fmtSol, fmtUsd, parseUsdc, previewOpen, q64ToSolPerToken, slippageBps, tierFeeBps, tierMaxLeverage, usdcToString,
+  bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtSigned, fmtSol, fmtUsd, parseUsdc, previewOpen, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, usdcToString,
 } from "../../src/paper/view";
 
 type Kid = Node | string | number | null | undefined | false;
 const h = (tag: string, attrs?: Parameters<typeof hh>[1], ...kids: Kid[]) => hh(tag, attrs ?? null, ...kids);
 // PAPER perps screens. Everything is built with the dom.ts `h` helper (text nodes only), so server strings (token names, display names) can never inject markup.
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
-const errMsg = (e: unknown) => (e instanceof PaperApiError ? e.message : (e as Error)?.message ?? "Something went wrong.");
+const errMsg = (e: unknown) => (e instanceof PaperApiError ? refusalWords(e.code) ?? e.message : (e as Error)?.message ?? "Something went wrong.");
 const asArr = (v: unknown): Json[] => (Array.isArray(v) ? (v as Json[]) : []);
 const str = (v: unknown): string => (typeof v === "string" ? v : typeof v === "number" ? String(v) : "");
 const cls = (s: string | number) => (Number(s) > 0 ? "up" : Number(s) < 0 ? "down" : "");
@@ -65,6 +65,8 @@ export function createPaperUi(deps: PaperDeps) {
   const slip = h("input", { id: "pSlip", class: "num", inputmode: "decimal", value: "1", oninput: () => drawTicket() }) as HTMLInputElement;
   const pv = { size: h("span"), fee: h("span"), px: h("span"), liq: h("span"), eff: h("span") };
   const mktNote = h("p", { class: "muted", style: "margin:6px 0 0" });
+  const roomNote = h("p", { class: "muted", style: "margin:6px 0 0" });
+  const capNote = h("p", { class: "muted", style: "margin:6px 0 0;font-size:12px", hidden: true });
   const openB = h("button", { class: "long", style: "width:100%", onclick: () => void submit("open") }, "Open long") as HTMLButtonElement;
   const closeB = h("button", { style: "width:100%;margin-top:8px", onclick: () => void submit("close") }, "Close") as HTMLButtonElement;
   form.append(
@@ -78,7 +80,7 @@ export function createPaperUi(deps: PaperDeps) {
       h("div", null, h("span", null, "Fill price (engine price, SOL per token)"), pv.px),
       h("div", null, h("span", null, "Liquidation price (SOL per token)"), pv.liq),
       h("div", null, h("span", null, "Leverage after fee"), pv.eff)),
-    mktNote, openB, closeB, msg,
+    roomNote, capNote, mktNote, openB, closeB, msg,
     h("p", { class: "note" }, "Simulated fills at the engine's price, with no wallet signature or transaction. Orders outside your slippage limit are refused and nothing is taken."));
   ticket.append(
     h("div", { class: "phead" }, h("h3", null, "Paper perp"), paperBadge()),
@@ -113,7 +115,7 @@ export function createPaperUi(deps: PaperDeps) {
     const pos = mySide();
     openB.textContent = `${pos ? "Increase" : "Open"} paper ${side}`;
     closeB.hidden = !pos; closeB.textContent = `Close paper ${side}`;
-    if (!m) { for (const e of Object.values(pv)) e.textContent = "–"; mktNote.textContent = marketMint ? "Loading the paper market…" : "Pick a market."; openB.disabled = true; return; }
+    if (!m) { for (const e of Object.values(pv)) e.textContent = "–"; roomNote.textContent = ""; capNote.hidden = true; mktNote.textContent = marketMint ? "Loading the paper market…" : "Pick a market."; openB.disabled = true; return; }
     const tier = Number(m.tier ?? 0), maxL = tierMaxLeverage(tier);
     lev.max = String(maxL); if (Number(lev.value) > maxL) lev.value = String(maxL);
     levMax.textContent = `Tier ${tier} max ${maxL}x · fee ${bpsPct(tierFeeBps(tier))}`;
@@ -128,7 +130,14 @@ export function createPaperUi(deps: PaperDeps) {
     pv.eff.textContent = p.ok ? `${p.leverage.toFixed(2)}x` : "–";
     const reasons = asArr(m.reasons as unknown).length ? (m.reasons as string[]).filter((r) => r !== "mark_clamped").join(", ") : "";
     mktNote.textContent = m.tradable ? (m.reduceOnly ? "Reduce-only." : "") : `Not tradable now: ${reasons.replace(/_/g, " ") || "market unavailable"}.`;
-    openB.disabled = busy || !p.ok || !m.tradable || (c ?? 0n) <= 0n;
+    const room = (m.room?.[side] ?? null) as { maxSizeUsd: string; limit: string } | null;
+    const over = p.ok && exceedsRoom(p.sizeUsd, room);
+    roomNote.textContent = roomText(room);
+    roomNote.className = over ? "err" : "muted";
+    const cm = Number(m.capMult ?? 1);
+    capNote.hidden = !(cm > 1); capNote.textContent = cm > 1 ? `caps ×${cm} (devnet test)` : "";
+    openB.disabled = busy || !p.ok || !m.tradable || (c ?? 0n) <= 0n || over;
+    openB.title = over ? roomText(room) : "";
     closeB.disabled = busy;
     if (!p.ok && p.reason && (c ?? 0n) > 0n) setMsgIfIdle(p.reason);
   }

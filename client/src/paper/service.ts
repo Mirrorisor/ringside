@@ -22,10 +22,11 @@ export interface PaperConfig {
   /** Lifetime top-ups per wallet. */ topupMaxTotalUsdc: bigint;
   /** Paper USDC the treasury sentinel puts in the vault at first start (the real vault is seeded the same way). */ vaultSeedUsdc: bigint;
   minSizeUsdc: bigint; maxPositions: number; leaderboardMinTrades: number;
+  /** PAPER_CAP_MULT: multiplies the market OI cap in PAPER only (devnet testing; setup.ts refuses > 1 on mainnet). */ capMult: number;
 }
 export const DEFAULT_CONFIG: PaperConfig = {
   startUsdc: 10_000n * USDC, topupUsdc: 1_000n * USDC, topupIntervalSec: 86_400, topupBelowUsdc: 1_000n * USDC, topupMaxTotalUsdc: 20_000n * USDC,
-  vaultSeedUsdc: 100_000n * USDC, minSizeUsdc: 1n * USDC, maxPositions: 20, leaderboardMinTrades: 3,
+  vaultSeedUsdc: 100_000n * USDC, minSizeUsdc: 1n * USDC, maxPositions: 20, leaderboardMinTrades: 3, capMult: 1,
 };
 /** Owner of the vault's seed shares. Not a wallet (it cannot sign in), so nobody can withdraw it. */
 export const TREASURY = "paper-treasury";
@@ -83,6 +84,8 @@ export class PaperService {
     this.cfg = { ...DEFAULT_CONFIG, ...o.config };
     this.store.tx(() => this.vault()); // seeds the vault on first start
   }
+  /** PAPER_CAP_MULT as the engine's bigint multiplier. */
+  capMult = (): bigint => BigInt(this.cfg.capMult);
   private sec = () => Math.floor(this.now() / 1000);
   private clock = (slot: bigint): Clock => ({ slot, ts: BigInt(this.sec()) });
 
@@ -172,13 +175,13 @@ export class PaperService {
 
   // ---- markets ----
   /** Read-only market view for one quoted token. */
-  private marketView(q: CachedQuote, vault: Vault, m: Market | null) {
+  private marketView(q: CachedQuote, vault: Vault, m: Market | null, wallet?: string) {
     const t = q.quote, clock = this.clock(q.slot);
     const tier = m?.tier ?? (t.migrated ? 1 : 0);
     const mm = m ?? E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) });
     mm.tier = tier;
     if (!m && t.migrated) { mm.gradPriceQ64 = (t.virtualSol << 64n) / (t.virtualTokens || 1n); mm.bandAnchorQ64 = mm.gradPriceQ64; }
-    const qt = E.quote(vault, mm, t.view, clock);
+    const qt = E.quote(vault, mm, t.view, clock, this.capMult());
     const age = this.now() - q.fetchedMs;
     const stale = age > this.cache.maxStaleMs;
     const solFresh = vault.solUsdE6 > 0n && BigInt(this.sec()) - vault.solUsdTs <= 120n;
@@ -199,6 +202,8 @@ export class PaperService {
       oi: { long: usd(mm.oiLong), short: usd(mm.oiShort) }, fundingIndex: mm.fundingIndex.toString(),
       budget: usd(qt.budget), budgetUsedBps: qt.budgetUsedBps, reduceOnly: qt.reduceOnly, adlMode: qt.adlMode,
       tradable: reasons.filter((r) => r !== "reduce_only" && r !== "curve_complete").length === 0 && !qt.reduceOnly && !(t.complete && !t.migrated),
+      capMult: this.cfg.capMult,
+      ...(wallet ? { room: this.roomView(wallet, t, vault, mm, clock) } : {}),
       reasons, quoteAgeMs: age, slot: q.slot.toString(), solUsd: vault.solUsdE6 > 0n ? usd(vault.solUsdE6) : null,
     };
   }
@@ -212,10 +217,19 @@ export class PaperService {
     const page = list.slice(opts.offset ?? 0, (opts.offset ?? 0) + (opts.limit ?? 100));
     return { paper: true as const, total, markets: page.map((c) => this.marketView(c, vault, this.store.getMarket(c.quote.mint))) };
   }
-  async marketDetail(mint: string) {
+  /** What `wallet` can still open on each side here (engine `openRoom`), sizes as USDC strings. */
+  private roomView(wallet: string, t: CachedQuote["quote"], vault: Vault, mm: Market, clock: Clock) {
+    const one = (side: Side) => {
+      const row = this.store.getPosition(wallet, t.mint, side);
+      const r = E.openRoom(vault, mm, t.view, clock, side, row?.pos.sizeUsd ?? 0n, { curveComplete: t.complete && !t.migrated, capMult: this.capMult() });
+      return { maxSizeUsd: usd(r.maxSizeUsd), limit: r.limit };
+    };
+    return { long: one(0), short: one(1) };
+  }
+  async marketDetail(mint: string, wallet?: string) {
     const q = await this.cache.fresh(mint) ?? this.cache.get(mint);
     if (!q || q.fetchedMs === -Infinity) throw err(404, "unknown_market", "Unknown token.");
-    return this.store.tx(() => { const vault = this.vault(); this.applySol(vault, null); return this.marketView(q, vault, this.store.getMarket(mint)); });
+    return this.store.tx(() => { const vault = this.vault(); this.applySol(vault, null); return this.marketView(q, vault, this.store.getMarket(mint), wallet); });
   }
 
   // ---- positions ----
@@ -275,7 +289,7 @@ export class PaperService {
     const acct = this.account(wallet);
     const row = this.store.getPosition(wallet, req.mint, req.side);
     const pos: Position = row?.pos ?? E.emptyPosition(wallet, req.mint, req.side);
-    const ctx = { vault, market, pos, view: t.view, clock, curveComplete: t.complete && !t.migrated };
+    const ctx = { vault, market, pos, view: t.view, clock, curveComplete: t.complete && !t.migrated, capMult: this.capMult() };
     let basis = row?.basis ?? 0n;
     const acc = this.acceptable(req, !closing, req.side);
     let res: E.FillResult;
@@ -438,9 +452,9 @@ export class PaperService {
     const market = this.market(q, false);
     if (!market) return;
     const view = q.quote.view, clock = this.clock(q.slot), t0 = this.sec();
-    E.crankMarket(vault, market, view, clock);
+    E.crankMarket(vault, market, view, clock, this.capMult());
     const rows = new Map(this.store.positionsIn(market.mint).map((r) => [`${r.pos.owner}:${r.pos.side}`, r]));
-    const ctx = (p: Position) => ({ vault, market, pos: p, view, clock, curveComplete: q.quote.complete && !q.quote.migrated });
+    const ctx = (p: Position) => ({ vault, market, pos: p, view, clock, curveComplete: q.quote.complete && !q.quote.migrated, capMult: this.capMult() });
     const settle = (r: PositionRow, f: E.Fill) => {
       const acct = this.account(r.pos.owner);
       acct.cash += f.payout;
