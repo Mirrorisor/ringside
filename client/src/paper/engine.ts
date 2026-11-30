@@ -199,16 +199,16 @@ export function pnl(p: Position, mark: bigint): bigint {
 export const fundingOwed = (p: Position, index: bigint): bigint => fundingOwedMath(p.side, p.sizeUsd, p.fundingSnapshot, index);
 const risk = (v: Vault) => ({ solUsdE6: v.solUsdE6, solUsdTs: v.solUsdTs, tier0CapBps: v.tier0CapBps, skewCapBps: v.skewCapBps });
 /** `oi_cap`; throws StaleSolPrice like the program. */
-export function marketOiCap(m: Market, v: Vault, solReserve: bigint, now: bigint): bigint {
+export function marketOiCap(m: Market, v: Vault, solReserve: bigint, now: bigint, capMult: bigint = 1n): bigint {
   const c = oiCap(risk(v), solReserve, m.oiCapOverride, Number(now));
   need(c !== null, "StaleSolPrice");
-  return c as bigint;
+  return (c as bigint) * capMult; // capMult is the devnet-only PAPER_CAP_MULT test knob (1 = the program's rule)
 }
 /** `accrue_funding`. A stale SOL price falls back to the larger side so funding stays bounded. */
-export function accrueFunding(m: Market, v: Vault, solReserve: bigint, now: bigint): void {
+export function accrueFunding(m: Market, v: Vault, solReserve: bigint, now: bigint, capMult: bigint = 1n): void {
   const dt = now - m.lastFundingTs;
   if (dt <= 0n) return;
-  let cap = oiCap(risk(v), solReserve, m.oiCapOverride, Number(now)) ?? 0n;
+  let cap = (oiCap(risk(v), solReserve, m.oiCapOverride, Number(now)) ?? 0n) * capMult;
   const big = m.oiLong > m.oiShort ? m.oiLong : m.oiShort;
   if (big > cap) cap = big;
   if (cap < 1n) cap = 1n;
@@ -321,13 +321,13 @@ export interface Fill {
 export interface Rejected { status: "rejected"; reason: typeof REJECT_PRICE | typeof REJECT_WARMUP; mark: bigint; px: bigint }
 export type FillResult = Fill | Rejected;
 
-export interface OrderCtx { vault: Vault; market: Market; pos: Position; view: PriceView; clock: Clock; /** the curve's `complete` flag (ignored at tier >= 1) */ curveComplete?: boolean }
+export interface OrderCtx { vault: Vault; market: Market; pos: Position; view: PriceView; clock: Clock; /** the curve's `complete` flag (ignored at tier >= 1) */ curveComplete?: boolean; /** PAPER_CAP_MULT (default 1) */ capMult?: bigint }
 const within = (opening: boolean, isLong: boolean, px: bigint, acceptable: bigint) => (opening === isLong ? px <= acceptable : px >= acceptable);
 
 /** Accrues funding and returns the mark, as the start of `execute_order` / `liquidate` do. */
-export function crankMarket(vault: Vault, market: Market, view: PriceView, clock: Clock): { mark: bigint; clamped: boolean } {
+export function crankMarket(vault: Vault, market: Market, view: PriceView, clock: Clock, capMult: bigint = 1n): { mark: bigint; clamped: boolean } {
   return atomic([market], ([m]) => {
-    accrueFunding(m, vault, view.solReserve, clock.ts);
+    accrueFunding(m, vault, view.solReserve, clock.ts, capMult);
     const [mark, clamped] = markPrice(m, view, clock.slot);
     return { mark, clamped };
   });
@@ -348,7 +348,7 @@ export function increasePosition(ctx: OrderCtx, o: { side: Side; collateral: big
   return atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]) => {
     const { view, clock } = ctx;
     const lpValue = lpAssets(vault); // execute_order reads it before touching anything
-    accrueFunding(market, vault, view.solReserve, clock.ts);
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult);
     const [mark, clamped] = markPrice(market, view, clock.slot);
     const tp = tierParams(market.tier);
     const isLong = o.side === SIDE_LONG;
@@ -373,7 +373,7 @@ export function increasePosition(ctx: OrderCtx, o: { side: Side; collateral: big
     const newCollateral = pos.collateral + o.collateral - fee;
     const newSize = pos.sizeUsd + o.sizeUsd;
     need(newCollateral * tp.maxLeverage >= newSize, "Leverage");
-    const cap = marketOiCap(market, vault, view.solReserve, clock.ts);
+    const cap = marketOiCap(market, vault, view.solReserve, clock.ts, ctx.capMult);
     const sideOi = isLong ? market.oiLong : market.oiShort;
     need(sideOi + o.sizeUsd <= cap * GROSS_CAP_MULT, "OiCap");
     need(newSize * BPS <= cap * MAX_ACCOUNT_SHARE_BPS, "AccountCap");
@@ -403,7 +403,7 @@ export function closePosition(ctx: OrderCtx, o: { acceptablePriceQ64: bigint }):
   return atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]) => {
     const { view, clock } = ctx;
     const lpValue = lpAssets(vault);
-    accrueFunding(market, vault, view.solReserve, clock.ts);
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult);
     const [mark] = markPrice(market, view, clock.slot);
     const tp = tierParams(market.tier);
     const isLong = pos.side === SIDE_LONG;
@@ -442,7 +442,7 @@ export function reducePosition(ctx: OrderCtx, o: { sizeUsd: bigint; acceptablePr
   return atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]) => {
     const { view, clock } = ctx;
     const lpValue = lpAssets(vault);
-    accrueFunding(market, vault, view.solReserve, clock.ts);
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult);
     const [mark] = markPrice(market, view, clock.slot);
     const tp = tierParams(market.tier);
     const isLong = pos.side === SIDE_LONG;
@@ -501,7 +501,7 @@ export function liquidate(ctx: OrderCtx): Fill {
   return atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]) => {
     const { view, clock } = ctx;
     const lpValue = lpAssets(vault);
-    accrueFunding(market, vault, view.solReserve, clock.ts);
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult);
     const [mark] = markPrice(market, view, clock.slot);
     const h = health(pos, market, mark);
     need(h.equity < h.maintenance, "Healthy");
@@ -555,7 +555,7 @@ export function autoDeleverage(ctx: OrderCtx, others: Position[] = []): Fill | n
     coverWithInsurance(vault, market);
     checkBudget(market, lpValue);
     if (!market.adlMode) return null;
-    accrueFunding(market, vault, view.solReserve, clock.ts);
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult);
     const [mark] = markPrice(market, view, clock.slot);
     need(pos.sizeUsd > 0n && pnl(pos, mark) > 0n, "NotProfitable");
     const target = profitRatio(pos, mark, market.fundingIndex);
@@ -641,10 +641,11 @@ export interface Quote {
   budget: bigint; budgetUsedBps: number; tier: number; reduceOnly: boolean; adlMode: boolean;
 }
 /** Read-only quote: runs mark_price on a copy so it never rolls the real anchor. */
-export function quote(vault: Vault, market: Market, view: PriceView, clock: Clock): Quote {
+export function quote(vault: Vault, market: Market, view: PriceView, clock: Clock, capMult: bigint = 1n): Quote {
   const m = structuredClone(market);
   const [mark, clamped] = markPrice(m, view, clock.slot);
-  const c = oiCap(risk(vault), view.solReserve, market.oiCapOverride, Number(clock.ts));
+  const c0 = oiCap(risk(vault), view.solReserve, market.oiCapOverride, Number(clock.ts));
+  const c = c0 === null ? null : c0 * capMult;
   const budget = marketBudget(market, lpAssets(vault));
   return {
     mark, spot: view.spot, clamped, warming: view.warming,
@@ -665,3 +666,34 @@ export function acceptableFrom(side: Side, opening: boolean, referenceQ64: bigin
 /** JSON with bigints (stored in SQLite): bigint <-> "bi:123". */
 export const toJson = (v: unknown): string => JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? `bi:${x}` : x));
 export const fromJson = <T>(s: string): T => JSON.parse(s, (_k, x) => (typeof x === "string" && /^bi:-?\d+$/.test(x) ? BigInt(x.slice(3)) : x)) as T;
+
+// ---- room left -----------------------------------------------------------------------------------------------------
+export type RoomLimit = "oi" | "account" | "skew" | "reduce_only" | "paused" | "warming" | "price";
+export interface Room { maxSizeUsd: bigint; limit: RoomLimit }
+/**
+ * The largest size (USDC base units) `owner`'s position on `side` can grow by right now: the minimum of the three cap rooms that
+ * `increasePosition` checks (side OI, the account's share, skew), with the binding one named (ties go to the check that runs first, so
+ * `maxSizeUsd + 1` is refused with exactly this limit). 0 with the blocking reason while paused, reduce-only, clamped, warming or without a
+ * fresh SOL price. Collateral and leverage are separate (the Leverage check) and not included. `posSizeUsd` is the account's current size on this side.
+ */
+export function openRoom(vault: Vault, market: Market, view: PriceView, clock: Clock, side: Side, posSizeUsd: bigint, o: { curveComplete?: boolean; capMult?: bigint } = {}): Room {
+  const none = (limit: RoomLimit): Room => ({ maxSizeUsd: 0n, limit });
+  if (vault.paused) return none("paused");
+  if (market.reduceOnly) return none("reduce_only");
+  const [, clamped] = markPrice(structuredClone(market), view, clock.slot);
+  if (view.warming) return none("warming");
+  if (clamped || (market.tier < 1 && o.curveComplete)) return none("reduce_only");
+  const c0 = oiCap(risk(vault), view.solReserve, market.oiCapOverride, Number(clock.ts));
+  if (c0 === null) return none("price");
+  const cap = c0 * (o.capMult ?? 1n);
+  const isLong = side === SIDE_LONG;
+  const net = market.oiLong - market.oiShort;
+  const parts: [bigint, RoomLimit][] = [
+    [cap * GROSS_CAP_MULT - (isLong ? market.oiLong : market.oiShort), "oi"],
+    [(cap * MAX_ACCOUNT_SHARE_BPS) / BPS - posSizeUsd, "account"],
+    [(cap * BigInt(vault.skewCapBps)) / BPS - (isLong ? net : -net), "skew"],
+  ];
+  let best = parts[0];
+  for (const p of parts) if (p[0] < best[0]) best = p;
+  return { maxSizeUsd: best[0] > 0n ? best[0] : 0n, limit: best[1] };
+}

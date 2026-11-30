@@ -122,4 +122,29 @@ export function fmtDuration(sec: number): string {
   if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
   return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
 }
+
+// ---- room left / refusals -----------------------------------------------------------------------------------------
+/** Plain-words name of the limit that binds an open (engine `openRoom` limit codes). */
+const LIMIT_WORDS: Record<string, string> = { oi: "market cap", account: "your share", skew: "skew", reduce_only: "reduce-only", paused: "paused", warming: "warming up", price: "price unavailable" };
+export const limitWords = (limit: string): string => LIMIT_WORDS[limit] ?? limit;
+/** "Max you can open here: $12.50 (limit: your share)". `maxSizeUsd` is the API's USDC string. */
+export function roomText(room: { maxSizeUsd: string; limit: string } | null | undefined): string {
+  if (!room) return "";
+  return `Max you can open here: $${fmtUsd(room.maxSizeUsd)} (limit: ${limitWords(room.limit)})`;
+}
+/** True when `sizeUsd` (base units) is above the room; false when there is no room info. */
+export function exceedsRoom(sizeUsd: bigint, room: { maxSizeUsd: string } | null | undefined): boolean {
+  if (!room) return false;
+  const max = parseUsdc(room.maxSizeUsd) ?? 0n; // "0.000000" parses to null = no room
+  return sizeUsd > max;
+}
+/** Server refusal codes (API error `code`) to plain words; null when not one of the cap refusals. */
+export function refusalWords(code: string | undefined): string | null {
+  switch (code) {
+    case "oi_cap": return "Above this market's open-interest cap";
+    case "account_cap": return "Above your share of this market's cap";
+    case "skew_cap": return "Too one-sided right now";
+    default: return null;
+  }
+}
 export { BPS };

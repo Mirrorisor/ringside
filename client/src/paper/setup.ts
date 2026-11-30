@@ -14,6 +14,7 @@
  *   PAPER_DISCOVERY_MS       how long the token list (getProgramAccounts) is reused (default 60000)
  *   PAPER_SOL_USD            fallback SOL/USD when Pyth is unavailable (unset: no fallback, trading pauses until Pyth is fresh)
  *   PYTH_API_KEY / HERMES_URL   optional, as the keeper: Hermes as the second SOL/USD source
+ *   PAPER_CAP_MULT           integer >= 1 (default 1): multiplies every market's OI cap in PAPER only, to test realistic sizes on devnet's tiny curves. Refused on mainnet.
  *   NETWORK                  mainnet | devnet (program IDs, launch price)
  */
 import { networkFromEnv } from "../programids.js";
@@ -33,6 +34,16 @@ const num = (env: Record<string, string | undefined>, name: string, def: number)
 };
 const usdc = (n: number) => BigInt(Math.round(n * 1e6));
 
+/** PAPER_CAP_MULT: a positive integer, default 1; anything above 1 is refused on mainnet. */
+export function capMultFromEnv(env: Record<string, string | undefined>, network: "mainnet" | "devnet"): number {
+  const v = env.PAPER_CAP_MULT;
+  if (v === undefined || v === "") return 1;
+  if (!/^[1-9]\d{0,5}$/.test(v)) throw new Error("PAPER_CAP_MULT must be a positive integer (default 1)");
+  const n = Number(v);
+  if (n > 1 && network === "mainnet") throw new Error(`PAPER_CAP_MULT=${n} is refused on mainnet: the cap multiplier is a devnet-only test knob (unset it or use 1)`);
+  return n;
+}
+
 export function paperConfigFromEnv(env: Record<string, string | undefined> = process.env): Partial<PaperConfig> {
   const start = usdc(num(env, "PAPER_START_USDC", 10_000));
   return {
@@ -45,6 +56,7 @@ export const DEFAULT_RPC = { mainnet: "https://api.mainnet-beta.solana.com", dev
 
 export async function startPaper(social: SocialStore, env: Record<string, string | undefined> = process.env, log: (m: string) => void = console.log): Promise<{ handler: PaperHandler; service: PaperService; stop: () => void }> {
   const network = networkFromEnv(env);
+  const capMult = capMultFromEnv(env, network); // throws before anything starts
   const rpcUrl = env.PAPER_RPC_URL || DEFAULT_RPC[network];
   const rpc = await kitPaperRpc(rpcUrl);
   const source = new RpcPriceSource({
@@ -52,8 +64,8 @@ export async function startPaper(social: SocialStore, env: Record<string, string
     fallbackSolUsd: env.PAPER_SOL_USD ? Number(env.PAPER_SOL_USD) : undefined, pythApiKey: env.PYTH_API_KEY || undefined, hermesUrl: env.HERMES_URL || undefined,
   });
   const cache = new PriceCache(source, { fullRefreshMs: num(env, "PAPER_FULL_REFRESH_MS", 60_000) });
-  const service = new PaperService({ store: new PaperStore(social), cache, config: paperConfigFromEnv(env), network, log });
+  const service = new PaperService({ store: new PaperStore(social), cache, config: { ...paperConfigFromEnv(env), capMult }, network, log });
   const stop = service.startCrank(Math.max(1_000, num(env, "PAPER_CRANK_MS", 5_000)));
-  log(`[paper] PAPER perps on (simulation only, no real money): ${network}, RPC ${new URL(rpcUrl).host}, start ${Number(service.cfg.startUsdc / USDC)} paper USDC`);
+  log(`[paper] PAPER perps on (simulation only, no real money): ${network}, RPC ${new URL(rpcUrl).host}, start ${Number(service.cfg.startUsdc / USDC)} paper USDC${capMult > 1 ? `, caps x${capMult} (devnet test)` : ""}`);
   return { handler: createPaperHandler(service), service, stop };
 }

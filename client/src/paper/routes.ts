@@ -2,11 +2,11 @@
  * HTTP routes of the PAPER perps API (mounted by the social server under /paper). Every body is JSON and carries `paper: true`.
  * Sign-in, rate limits and CORS are the social server's own (this handler runs after them, for an authenticated wallet).
  *
- *   GET  /paper/status                       crank health
+ *   GET  /paper/status                       crank health, capMult (PAPER_CAP_MULT)
  *   GET  /paper/account                      cash, equity, PnL, positions, LP, top-up state
  *   POST /paper/topup                        daily top-up (capped, see PAPER_TOPUP_*)
  *   GET  /paper/markets?q&limit&offset       every launch token with its paper market state and quotes
- *   GET  /paper/markets/:mint
+ *   GET  /paper/markets/:mint                adds room: {long, short: {maxSizeUsd, limit}} for the caller
  *   POST /paper/orders                       {mint, side: long|short, action: open|increase|reduce|close, collateral, size, acceptablePriceQ64 | referencePriceQ64 + slippageBps}
  *   GET  /paper/positions
  *   GET  /paper/trades?limit&before          the caller's trade log
@@ -76,7 +76,7 @@ export function createPaperHandler(svc: PaperService): PaperHandler {
     };
     const ok = (body: unknown) => c.send(200, body);
 
-    if (path === "/paper/status") { need("GET"); return ok({ paper: true, enabled: true, lastCrankMs: svc.lastCrankMs() }); }
+    if (path === "/paper/status") { need("GET"); return ok({ paper: true, enabled: true, lastCrankMs: svc.lastCrankMs(), capMult: svc.cfg.capMult }); }
     if (path === "/paper/account") { need("GET"); return ok(svc.summary(me)); }
     if (path === "/paper/positions") { need("GET"); return ok({ paper: true, positions: svc.summary(me).positions }); }
     if (path === "/paper/topup") { need("POST"); write(); return ok(svc.topup(me)); }
@@ -88,7 +88,7 @@ export function createPaperHandler(svc: PaperService): PaperHandler {
     if (m) {
       need("GET");
       if (!isWallet(m[1])) throw bad("invalid_mint", "mint must be a token address.");
-      return ok(await svc.marketDetail(m[1]));
+      return ok(await svc.marketDetail(m[1], me));
     }
     if (path === "/paper/orders") { need("POST"); write(); return ok(await svc.order(me, parseOrder(await c.readJson()))); }
     if (path === "/paper/trades") {

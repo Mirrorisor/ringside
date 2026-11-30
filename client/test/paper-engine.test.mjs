@@ -512,3 +512,65 @@ test("JSON round trip keeps bigints", () => {
   const back = E.fromJson(E.toJson(w.market));
   assert.deepEqual(back, w.market);
 });
+
+// ---- room left (openRoom) and the devnet cap multiplier ----
+const LIMIT_CODE = { oi: "OiCap", account: "AccountCap", skew: "SkewCap" };
+/** The reported room is exactly where the engine's refusals start: room succeeds, room+1 is refused with the reported limit. */
+function checkRoom(w, owner, side, expectLimit, expectMax, capMult = 1n) {
+  const p0 = w.pos ?? pos(side, owner);
+  const room = E.openRoom(w.vault, w.market, view(Q(100)), clock(), side, p0.sizeUsd, { capMult });
+  assert.equal(room.limit, expectLimit);
+  assert.equal(room.maxSizeUsd, expectMax);
+  const go = (ww, size) => E.increasePosition(ctx(ww, structuredClone(p0), view(Q(100)), clock(), { capMult }), { side, collateral: size / 5n + 1n, sizeUsd: size, acceptablePriceQ64: side === 0 ? 1n << 120n : 1n });
+  assert.equal(go(structuredClone(w), room.maxSizeUsd).status, "filled");
+  assert.equal(code(() => go(structuredClone(w), room.maxSizeUsd + 1n)), LIMIT_CODE[expectLimit]);
+}
+test("openRoom: account share binds on an empty market; also for an existing position (whole position counts)", () => {
+  const w = world({ market: { tier: 2 } }); // cap 3000: account 600, skew 750, side 6000
+  checkRoom(w, "a", 0, "account", USD(600));
+  checkRoom(w, "a", 1, "account", USD(600));
+  const p = pos(0, "a");
+  open(w, p, { collateral: USD(100), size: USD(400) });
+  checkRoom({ ...w, pos: p }, "a", 0, "account", USD(200));
+});
+test("openRoom: skew binds once the book leans, and widens for the other side", () => {
+  const w = world({ market: { tier: 2 } });
+  open(w, pos(0, "a"), { collateral: USD(120), size: USD(600) });
+  checkRoom(w, "b", 0, "skew", USD(150)); // net 600 of 750
+  checkRoom(w, "b", 1, "account", USD(600)); // shorting reduces the skew: skew room 1350, account 600
+  open(w, pos(1, "s"), { collateral: USD(10), size: USD(50) }); // net 550
+  checkRoom(w, "b", 0, "skew", USD(200));
+  // already beyond the skew cap (a mark-only change cannot do it, but a lower cap can): no room on the heavy side
+  w.vault.skewCapBps = 1000; // skew cap 10% of 3000 = 300 < net 550
+  assert.equal(E.openRoom(w.vault, w.market, view(Q(100)), clock(), 0, 0n).maxSizeUsd, 0n);
+});
+test("openRoom: market OI cap binds near the 2x side cap (ties report the first check, OiCap)", () => {
+  const w = world({ market: { tier: 2 } });
+  for (let i = 0; i < 9; i++) { open(w, pos(0, `l${i}`), { collateral: USD(120), size: USD(600) }); open(w, pos(1, `s${i}`), { collateral: USD(120), size: USD(600), acc: 1n }); }
+  open(w, pos(0, "l9"), { collateral: USD(60), size: USD(300) }); open(w, pos(1, "s9"), { collateral: USD(60), size: USD(300), acc: 1n });
+  assert.equal(w.market.oiLong, USD(5700));
+  checkRoom(w, "c", 0, "oi", USD(300));
+  checkRoom(w, "c", 1, "oi", USD(300));
+});
+test("openRoom: 0 when paused, reduce-only, warming, clamped or without a SOL price", () => {
+  const room = (w, v = view(Q(100)), c = clock()) => E.openRoom(w.vault, w.market, v, c, 0, 0n);
+  const w = world({ market: { tier: 2 } });
+  assert.deepEqual(room(w), { maxSizeUsd: USD(600), limit: "account" });
+  const pw = world({ market: { tier: 2 } }); pw.vault.paused = true;
+  assert.deepEqual(room(pw), { maxSizeUsd: 0n, limit: "paused" });
+  assert.deepEqual(room(world({ market: { tier: 2, reduceOnly: true } })), { maxSizeUsd: 0n, limit: "reduce_only" });
+  assert.deepEqual(room(w, view(Q(100), Q(100), { warming: true })), { maxSizeUsd: 0n, limit: "warming" });
+  assert.deepEqual(room(w, view(Q(100)), clock(10_000n, T0 + 100_000n)), { maxSizeUsd: 0n, limit: "price" });
+  assert.equal(E.openRoom(w.vault, w.market, view(Q(100)), clock(), 0, 0n, { curveComplete: true }).limit, "account"); // tier >= 1 ignores curve-complete
+  const t0 = world();
+  assert.equal(E.openRoom(t0.vault, t0.market, view(Q(100)), clock(), 0, 0n, { curveComplete: true }).limit, "reduce_only");
+});
+test("PAPER_CAP_MULT: capMult scales the OI cap, room and refusals (engine default 1 is the program's rule)", () => {
+  const w = world({ market: { tier: 2 } });
+  assert.equal(E.marketOiCap(w.market, w.vault, SOL_RESERVE, T0), USD(3000));
+  assert.equal(E.marketOiCap(w.market, w.vault, SOL_RESERVE, T0, 10n), USD(30_000));
+  assert.equal(E.quote(w.vault, w.market, view(Q(100)), clock(), 10n).cap, USD(30_000));
+  assert.equal(E.quote(w.vault, w.market, view(Q(100)), clock()).accountCap, USD(600));
+  checkRoom(w, "a", 0, "account", USD(6000), 10n);
+  assert.equal(code(() => open(w, pos(0, "a"), { collateral: USD(200), size: USD(601) })), "AccountCap"); // without the multiplier
+});

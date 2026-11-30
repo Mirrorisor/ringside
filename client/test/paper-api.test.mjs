@@ -507,3 +507,48 @@ test("environment: PAPER_ENABLED defaults on and 0 turns it off; amounts parse; 
   assert.throws(() => paperConfigFromEnv({ PAPER_START_USDC: "-5" }), /PAPER_START_USDC/);
   assert.throws(() => paperConfigFromEnv({ PAPER_START_USDC: "lots" }), /PAPER_START_USDC/);
 });
+
+test("GET /paper/markets/:mint returns the caller's room per side; room+1 is refused with that limit", async () => {
+  const w = await setup();
+  const u = await w.login();
+  await w.svc.crank(); // the crank is what puts the fresh SOL price into the vault
+  const room = async () => (await w.call("GET", `/paper/markets/${w.mint}`, { token: u.token })).json;
+  let m = await room();
+  assert.equal(m.capMult, 1);
+  assert.deepEqual(m.room, { long: { maxSizeUsd: "600.000000", limit: "account" }, short: { maxSizeUsd: "600.000000", limit: "account" } }); // cap $3,000, 20% share
+  const over = await w.order(u, long("400", "600.000001"));
+  assert.equal(over.status, 409); assert.equal(code(over), "account_cap");
+  const ok = await w.order(u, long("200", "300"));
+  assert.equal(ok.json.status, "filled", JSON.stringify(ok.json));
+  m = await room();
+  assert.deepEqual(m.room.long, { maxSizeUsd: "300.000000", limit: "account" }); // the whole position counts
+  assert.equal((await w.order(u, long("200", "300.000001"))).json.error.code, "account_cap");
+  assert.equal((await w.order(u, long("200", "300"))).json.status, "filled");
+  // another account sees its own room: skew now binds on the long side (net $600 of $750)
+  const v = await w.login();
+  m = (await w.call("GET", `/paper/markets/${w.mint}`, { token: v.token })).json;
+  assert.deepEqual(m.room.long, { maxSizeUsd: "150.000000", limit: "skew" });
+  assert.equal(m.room.short.maxSizeUsd, "600.000000");
+  assert.equal((await w.order(v, long("200", "150.000001"))).json.error.code, "skew_cap");
+  w.close();
+});
+
+test("PAPER_CAP_MULT scales the caps in the API and shows in /paper/status; refused on mainnet", async () => {
+  const w = await setup({ config: { capMult: 10 } });
+  const u = await w.login();
+  await w.svc.crank();
+  assert.equal((await w.call("GET", "/paper/status", { token: u.token })).json.capMult, 10);
+  const m = (await w.call("GET", `/paper/markets/${w.mint}`, { token: u.token })).json;
+  assert.equal(m.capMult, 10);
+  assert.equal(m.limits.oiCap, "30000.000000");
+  assert.equal(m.room.long.maxSizeUsd, "6000.000000");
+  assert.equal((await w.order(u, long("3100", "6000"))).json.status, "filled");
+  assert.equal((await w.order(u, long("1", "1"))).json.error.code, "account_cap");
+  w.close();
+  const { capMultFromEnv } = await import("../dist/paper/setup.js");
+  assert.equal(capMultFromEnv({}, "mainnet"), 1);
+  assert.equal(capMultFromEnv({ PAPER_CAP_MULT: "1" }, "mainnet"), 1);
+  assert.equal(capMultFromEnv({ PAPER_CAP_MULT: "25" }, "devnet"), 25);
+  assert.throws(() => capMultFromEnv({ PAPER_CAP_MULT: "2" }, "mainnet"), /refused on mainnet/);
+  for (const bad of ["0", "-1", "1.5", "abc", "1e3"]) assert.throws(() => capMultFromEnv({ PAPER_CAP_MULT: bad }, "devnet"), /positive integer/);
+});

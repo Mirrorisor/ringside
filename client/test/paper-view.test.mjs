@@ -77,3 +77,17 @@ test("durations and percents", () => {
   assert.equal(V.bpsPct(2500), "25.00%");
   assert.equal(V.bpsPct(undefined), "–");
 });
+
+test("room text, over-room check and refusal wording", () => {
+  assert.equal(V.roomText({ maxSizeUsd: "12.5", limit: "account" }), "Max you can open here: $12.50 (limit: your share)");
+  assert.match(V.roomText({ maxSizeUsd: "0.000000", limit: "oi" }), /\$0\.00 \(limit: market cap\)/);
+  assert.equal(V.roomText(null), "");
+  assert.equal(V.exceedsRoom(12_500_001n, { maxSizeUsd: "12.500000" }), true);
+  assert.equal(V.exceedsRoom(12_500_000n, { maxSizeUsd: "12.500000" }), false);
+  assert.equal(V.exceedsRoom(1n, { maxSizeUsd: "0.000000" }), true);
+  assert.equal(V.exceedsRoom(5n, null), false);
+  assert.equal(V.refusalWords("oi_cap"), "Above this market's open-interest cap");
+  assert.equal(V.refusalWords("account_cap"), "Above your share of this market's cap");
+  assert.equal(V.refusalWords("skew_cap"), "Too one-sided right now");
+  assert.equal(V.refusalWords("leverage"), null);
+});
