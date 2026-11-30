@@ -94,6 +94,19 @@ Easy to miss:
   including the seed deposit. Only then move the upgrade authorities, accept the admin handover in
   Squads, and start the keepers and relayer. Announce nothing before the seed deposit has printed.
 
+### Launchpad-only release
+
+The launch program can go to mainnet without the perps program. Four switches, each defaulting to the full release (perps on). In this mode `ringside_perps` is **not deployed** and nothing below touches it; neither Rust program changes.
+
+| Where | Switch | Effect |
+| --- | --- | --- |
+| `scripts/mainnet.sh` | `LAUNCH_ONLY=1` | Checks the keypair of `ringside_launch` only and prints the deploy steps for it only. It still runs a plain `anchor build` for both programs, so the audited launch binary is the same one the full release builds. |
+| `client/scripts/init-mainnet.ts` | `LAUNCH_ONLY=1` | Runs `initialize_global` (with its checks and the comparison with an existing account) and proposes the multisig as launch admin. Skips the vault, price authority, risk params, `set_treasury`, seed deposit, perps admin proposal, perps IDL/keypair checks and the deployer USDC preflight. The dry run says `launch-only`. `MULTISIG` is still required. |
+| `client/src/keeper.ts` | `PERPS_ENABLED=0` | Keeps migrate, the creator-fee forfeit crank and their alerts (keeper SOL, relayer SOL, loop, crank failures). Skips orders, funding, liquidation, ADL, `graduate_market`, Pyth, `compound_protocol_fees`, perps forfeits and perps alerts, and logs one line saying so. It also turns itself off when the perps program account does not exist on the cluster (one `getAccountInfo` at startup; an RPC error does not count as "missing"). `USDC_MINT` is not needed. `scripts/services.sh` honours the same variable. |
+| `client/app` | `VITE_PERPS=0` at build time, or `?perps=0` | Hides the perp ticket, positions, market limits, vault/LP and perps columns and the USDC creator-fee row and claim; "Launch" is a plain `create_token`; the perps IDL is never loaded and no perps PDA is derived. A `VITE_PERPS=0` build is final (the IDL is not in the bundle and a link cannot re-enable perps). Spot curve and pool trading, launch, creator SOL fees and the social layer stay. Market caps show in SOL, since SOL/USD comes from the perps vault. |
+
+Launch-only build: `VITE_PERPS=0 VITE_NETWORK=mainnet npx vite build`; keeper: `PERPS_ENABLED=0 NETWORK=mainnet`. The relayer and sponsor allowlists still name the perps program ID; with no program deployed there that is inert, and spot and launch transactions are unaffected. The copy engine keeps perps copying off (it already is on mainnet).
+
 ## Operations
 
 - **Alerts.** The keeper posts to `ALERT_WEBHOOK_URL` (Slack or Discord) when the SOL price is over 90 s old, an order sits 30+ slots past its fill delay, a market goes reduce-only or into ADL, the keeper or relayer drops below 0.2 SOL, the loop fails 5 times in a row, a forfeit, migrate or graduate_market send for one account fails 3 times in a row, or a migrated curve's market is still tier 0 more than 10 minutes after the migration. Each alert fires once and again when it clears (repeated hourly while open). `GET :8789/health` returns 503 when the loop hasn't succeeded for a minute.

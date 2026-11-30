@@ -12,7 +12,6 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { mountSocial } from "./social/screens";
 import { backendBase, devOverride } from "./social/config";
 import launchIdl from "../../target/idl/ringside_launch.json";
-import perpsIdl from "../../target/idl/ringside_perps.json";
 import { feeView, type FeeInput } from "../src/creatorfees";
 import {
   DEFAULT_SLIPPAGE_BPS, GROSS_CAP_MULT, MAX_SLIPPAGE_BPS, acceptablePrice, buildOrderInstruction, decodeMarket, decodePosition, decodeVault, marketPda, netOfFees,
@@ -30,6 +29,14 @@ const params = new URLSearchParams(location.search);
 const env = (import.meta as unknown as { env: Record<string, string | undefined> }).env ?? {};
 const NETWORK = (params.get("network") ?? env.VITE_NETWORK ?? "devnet") === "mainnet" ? "mainnet" : "devnet";
 const MAINNET = NETWORK === "mainnet";
+// Launchpad-only release: ?perps=0 (or VITE_PERPS=0 at build time) hides every perps screen, makes "launch" a plain
+// create_token, and never loads the perps IDL or derives a perps PDA. Spot, launch, creator SOL fees and social stay.
+// A build with VITE_PERPS=0 is final (a link cannot turn perps back on, and the perps IDL is not even in the bundle);
+// otherwise ?perps=0 turns it off per page load, like ?network=.
+// @ts-ignore Vite replaces import.meta.env.VITE_PERPS at build time (kept literal so the perps chunk can be dropped)
+const PERPS_BUILT = import.meta.env.VITE_PERPS !== "0";
+const PERPS = PERPS_BUILT && (params.get("perps") ?? "1") !== "0";
+if (!PERPS) document.documentElement.classList.add("no-perps");
 const NET = MAINNET
   ? { rpc: env.VITE_RPC, cpmm: "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C", ammConfig: "D4FPEruKEHrG5TenZ2mpDGEfu1iUvTiqBxvpU8HLBvC2", cluster: "", chain: "solana:mainnet" }
   : { rpc: "https://api.devnet.solana.com", cpmm: "DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb", ammConfig: "5MxLgy9oPdTC3YgkiePHqr3EoCRD9uLVYRQS2ANAs7wy", cluster: "?cluster=devnet", chain: "solana:devnet" };
@@ -110,7 +117,7 @@ async function connectWallet() {
   void tick();
   void loadMine().catch(() => {});
 }
-const trader = loadKey("ringside.devnet.trading");
+const trader = PERPS ? loadKey("ringside.devnet.trading") : Keypair.generate(); // launch-only: unused, never stored
 
 const connection = new Connection(RPC, { commitment: "confirmed" });
 const signerWallet = {
@@ -138,14 +145,24 @@ const provider = new AnchorProvider(connection, signerWallet as never, { commitm
 // The committed IDLs are the mainnet build: take each program address from the chosen network, not from the IDL.
 const IDS = programIds(NETWORK);
 const launch = new Program(withProgramAddress(launchIdl as Idl, IDS.launch), provider) as any;
-const perps = new Program(withProgramAddress(perpsIdl as Idl, IDS.perps), provider) as any;
+// The perps program, IDL and PDAs exist only when PERPS: loadPerps() imports the IDL on demand (a separate chunk).
+let perpsIdl: Idl | null = null;
+let perps: any = null;
+let VAULT!: PublicKey, VAULT_USDC!: PublicKey;
+let perpsCoder!: ReturnType<typeof perpsCoders>;
+async function loadPerps() {
+  if (!PERPS || !PERPS_BUILT) return;
+  perpsIdl = (await import("../../target/idl/ringside_perps.json")).default as unknown as Idl;
+  perps = new Program(withProgramAddress(perpsIdl, IDS.perps), provider) as any;
+  VAULT = vaultPda(perps.programId);
+  VAULT_USDC = vaultUsdcPda(perps.programId);
+  perpsCoder = perpsCoders(perpsIdl);
+}
+const perpsReady = loadPerps();
 
 const pda = (seeds: (Buffer | Uint8Array)[], program: PublicKey) => PublicKey.findProgramAddressSync(seeds, program)[0];
 const enc = (s: string) => Buffer.from(s);
 const GLOBAL = pda([enc("global")], launch.programId);
-const VAULT = vaultPda(perps.programId);
-const VAULT_USDC = vaultUsdcPda(perps.programId);
-const perpsCoder = perpsCoders(perpsIdl as Idl);
 
 // ---------------------------------------------------------------------------
 // State
@@ -304,6 +321,7 @@ async function loadMine() {
   const out: { curve: any; market: any | null }[] = [];
   for (let i = 0; i < mine.length; i += 100) {
     const chunk = mine.slice(i, i + 100);
+    if (!PERPS) { chunk.forEach((c) => out.push({ curve: c, market: null })); continue; }
     const infos = await connection.getMultipleAccountsInfo(chunk.map((c) => marketPda(perps.programId, c.mint)));
     chunk.forEach((c, j) => out.push({ curve: c, market: infos[j] ? decodeMarket(perpsCoder, infos[j]!.data) : null }));
   }
@@ -311,7 +329,44 @@ async function loadMine() {
   renderMine();
 }
 
+/** Raydium pool of a graduated token (vault balances net of fees, observation state); null while on the curve. */
+async function loadPool(mint: PublicKey, marketData: Buffer | null) {
+  st.pool = null;
+  if (st.curve?.migrated) {
+    const addr = await resolvePool(mint, marketData);
+    const k = poolKeys(mint, addr);
+    const [tv, sv, ob, ps] = await connection.getMultipleAccountsInfo([k.tokenVault, k.solVault, k.observation, k.pool]);
+    if (tv && sv && ob && ps && ps.data.length >= 413) {
+      // Raydium prices (and the perps program marks) from vault balances net of accrued protocol, fund and creator fees.
+      st.pool = {
+        addr, obs: ob.data,
+        tokens: netOfFees(BigInt(tokenAmount(tv.data)), poolFeeTotal(ps.data, !k.tokenIs0)),
+        sol: netOfFees(BigInt(tokenAmount(sv.data)), poolFeeTotal(ps.data, k.tokenIs0)),
+      };
+    }
+  }
+}
+
+/** Launchpad-only tick: the launch global config, the selected curve, the wallet's balances and the pool. No perps accounts. */
+async function tickSpot() {
+  if (!st.global) st.global = await launch.account.global.fetch(GLOBAL);
+  const mint = st.selected;
+  const keys: PublicKey[] = [wallet.publicKey, trader.publicKey];
+  if (mint) keys.push(pda([enc("curve"), mint.toBuffer()], launch.programId), getAssociatedTokenAddressSync(mint, wallet.publicKey));
+  const [infos, slot] = await Promise.all([connection.getMultipleAccountsInfo(keys), connection.getSlot("confirmed")]);
+  st.slot = BigInt(slot);
+  st.walletSol = (infos[0]?.lamports ?? 0) / LAMPORTS_PER_SOL;
+  if (mint) {
+    st.curve = infos[2] ? launch.coder.accounts.decode("curve", infos[2].data) : null;
+    st.walletTokens = tokenAmount(infos[3]?.data) / 1e6;
+    await loadPool(mint, null);
+  }
+  render();
+}
+
 async function tick() {
+  await perpsReady;
+  if (!PERPS) return tickSpot();
   if (!st.global) st.global = await launch.account.global.fetch(GLOBAL);
   const mint = st.selected;
   const keys: PublicKey[] = [VAULT, wallet.publicKey, trader.publicKey, VAULT_USDC];
@@ -348,20 +403,7 @@ async function tick() {
       1: p1 ? decodePosition(perpsCoder, p1.data) : null,
     };
     st.orders = { 0: !!o0, 1: !!o1 };
-    st.pool = null;
-    if (st.curve?.migrated) {
-      const addr = await resolvePool(mint, mI?.data ?? null);
-      const k = poolKeys(mint, addr);
-      const [tv, sv, ob, ps] = await connection.getMultipleAccountsInfo([k.tokenVault, k.solVault, k.observation, k.pool]);
-      if (tv && sv && ob && ps && ps.data.length >= 413) {
-        // Raydium prices (and the perps program marks) from vault balances net of accrued protocol, fund and creator fees.
-        st.pool = {
-          addr, obs: ob.data,
-          tokens: netOfFees(BigInt(tokenAmount(tv.data)), poolFeeTotal(ps.data, !k.tokenIs0)),
-          sol: netOfFees(BigInt(tokenAmount(sv.data)), poolFeeTotal(ps.data, k.tokenIs0)),
-        };
-      }
-    }
+    await loadPool(mint, mI?.data ?? null);
     if (st.curve && st.market) {
       const { mark, anchor } = markQ(st.market, st.curve, st.slot);
       st.hist.push({
@@ -392,10 +434,12 @@ function renderMarkets() {
   setHtml($("markets"), st.curves.length
     ? st.curves.map((r) => {
         const c = r.acc, sold = progress(c);
+        // Launch-only has no SOL/USD source (it comes from the perps vault): show the cap in SOL.
         const mcap = qToSolPerToken(spotQ(c)) * 1e9 * solUsd;
+        const capText = PERPS ? usd(mcap) : `${(qToSolPerToken(spotQ(c)) * 1e9).toFixed(1)} SOL`;
         return `<button class="mk" data-mint="${esc(c.mint.toBase58())}" aria-current="${st.selected?.equals(c.mint) ?? false}">
           <div><b>${esc(c.name)}</b> <span class="muted">$${esc(c.symbol)}</span><div class="bar" style="margin-top:6px;width:120px"><i style="width:${sold}%"></i></div></div>
-          <div style="text-align:right"><b>${c.migrated ? "Raydium" : usd(mcap)}</b><div class="muted">${c.migrated ? "graduated" : c.complete ? "graduating…" : "perps · tier 0"}</div></div></button>`;
+          <div style="text-align:right"><b>${c.migrated ? "Raydium" : capText}</b><div class="muted">${c.migrated ? "graduated" : c.complete ? "graduating…" : PERPS ? "perps · tier 0" : "bonding curve"}</div></div></button>`;
       }).join("")
     : `<span class="muted">No tokens yet. Launch the first one.</span>`);
 }
@@ -440,12 +484,14 @@ function render() {
   renderMine();
   $("wAddr").textContent = short(wallet.publicKey);
   $("wSol").textContent = `${st.walletSol.toFixed(3)} SOL`;
+  const solUsd = st.vault ? Number(st.vault.solUsdE6) / USDC : 0;
+  if (PERPS) {
   $("tAddr").textContent = short(trader.publicKey);
   $("tUsdc").textContent = usd(st.traderUsdc);
   $("tSol").textContent = `${st.traderSol} lamports`;
-  const solUsd = st.vault ? Number(st.vault.solUsdE6) / USDC : 0;
   $("solPx").textContent = st.vault ? `${usd(solUsd)} (${Math.round(Date.now() / 1000 - Number(st.vault.solUsdTs))}s old)` : "–";
-  if (st.vault) {
+  }
+  if (PERPS && st.vault) {
     // LP money = vault balance minus trader collateral and reserved fees/insurance (mirrors lp_assets()).
     const lp = st.vaultUsdc - Number(st.vault.traderCollateral) / USDC - Number(st.vault.reserved) / USDC;
     $("vTvl").textContent = `${usd(lp)} (of ${usd(st.vaultUsdc)} held)`;
@@ -455,11 +501,13 @@ function render() {
   if (!c) return;
   $("tName").textContent = `${c.name} · $${c.symbol}`;
   void showTokenImage(c.uri);
-  const stage = c.migrated ? (m && m.tier >= 1 ? " · graduated: spot and perps price from Raydium" : " · graduated, moving perps to the pool price…") : c.complete ? " · sold out, graduating to Raydium…" : "";
-  $("tSub").textContent = `Mint ${short(c.mint)} · ${m ? `perp market tier ${m.tier}${m.reduceOnly ? " · reduce-only" : ""}` : "no perp market yet"}${stage}`;
+  const stage = !PERPS
+    ? (c.migrated ? " · graduated to Raydium" : c.complete ? " · sold out, graduating to Raydium…" : "")
+    : c.migrated ? (m && m.tier >= 1 ? " · graduated: spot and perps price from Raydium" : " · graduated, moving perps to the pool price…") : c.complete ? " · sold out, graduating to Raydium…" : "";
+  $("tSub").textContent = `Mint ${short(c.mint)}${PERPS ? ` · ${m ? `perp market tier ${m.tier}${m.reduceOnly ? " · reduce-only" : ""}` : "no perp market yet"}` : ""}${stage}`;
   const spot = qToSolPerToken(spotNow());
   $("sSpot").textContent = `${spot.toExponential(3)} SOL`;
-  $("sCap").textContent = usd(spot * 1e9 * solUsd);
+  $("sCap").textContent = PERPS ? usd(spot * 1e9 * solUsd) : `${(spot * 1e9).toFixed(1)} SOL`;
   const sold = progress(c);
   $("sProg").textContent = c.migrated && st.pool
     ? `pool: ${(Number(st.pool.sol) / LAMPORTS_PER_SOL).toFixed(3)} SOL`
@@ -477,10 +525,8 @@ function render() {
       $("skew").textContent = `${usd(oiL - oiS)} / ±${usd(k.skew)}`;
     }
   }
-  drawChart();
   renderFees();
-  renderTicket(mk);
-  renderPositions(mk);
+  if (PERPS) { drawChart(); renderTicket(mk); renderPositions(mk); }
   $("sHeld").textContent = `${st.walletTokens.toLocaleString()} ${c.symbol}`;
   const sol = parseFloat(($("solIn") as HTMLInputElement).value) || 0;
   const [x, y] = c.migrated && st.pool ? [st.pool.sol, st.pool.tokens] : [big(c.virtualSol), big(c.virtualTokens)];
@@ -695,10 +741,12 @@ async function launchToken(e: Event) {
       })
       .signers([mint]).rpc();
     log(`Launched $${symbol}`, sig);
-    const sig2 = await perps.methods.createMarket()
-      .accountsPartial({ payer: wallet.publicKey, curve, market: marketPda(perps.programId, mint.publicKey), systemProgram: SystemProgram.programId })
-      .rpc();
-    log(`Opened the $${symbol} perp market`, sig2);
+    if (PERPS) {
+      const sig2 = await perps.methods.createMarket()
+        .accountsPartial({ payer: wallet.publicKey, curve, market: marketPda(perps.programId, mint.publicKey), systemProgram: SystemProgram.programId })
+        .rpc();
+      log(`Opened the $${symbol} perp market`, sig2);
+    }
     st.selected = mint.publicKey;
     st.hist = [];
     (e.target as HTMLFormElement).reset();
@@ -800,7 +848,7 @@ async function sponsoredOrder(side: number, kind: number, collateral: number, si
   const reference = fillPriceQ(side, kind === 1, markQ(st.market, st.curve, st.slot));
   const bps = slippageBps();
   const ix = buildOrderInstruction({
-    idl: perpsIdl as Idl, action: kind ? "close" : "open", trader: trader.publicKey, payer: relayer, mint, side: side as 0 | 1, usdcMint: st.usdcMint!,
+    idl: perpsIdl!, action: kind ? "close" : "open", trader: trader.publicKey, payer: relayer, mint, side: side as 0 | 1, usdcMint: st.usdcMint!,
     collateral: BigInt(Math.round(collateral * USDC)), sizeUsd: BigInt(Math.round(size * USDC)), coders: perpsCoder,
     referencePriceQ64: reference, slippageBps: bps,
   });
@@ -841,8 +889,9 @@ async function openPosition() {
 async function claimFees(mint: PublicKey, stream: "sol" | "usdc") {
   await guarded(`Claim ${stream === "sol" ? "SOL" : "USDC"} fees`, async () => {
     const curve = pda([enc("curve"), mint.toBuffer()], launch.programId);
-    const market = marketPda(perps.programId, mint);
-    const [cI, mI] = await connection.getMultipleAccountsInfo([curve, market]);
+    if (stream === "usdc" && !PERPS) throw new Error("Perps are not part of this release.");
+    const market = PERPS ? marketPda(perps.programId, mint) : null;
+    const [cI, mI] = await connection.getMultipleAccountsInfo(market ? [curve, market] : [curve]);
     if (!cI) throw new Error("Curve not found.");
     const c = launch.coder.accounts.decode("curve", cI.data);
     if (!c.creator.equals(wallet.publicKey)) throw new Error("Only the creator's wallet can claim.");
@@ -873,7 +922,7 @@ $("faucet").addEventListener("click", faucet);
 $("launch").addEventListener("submit", launchToken);
 $("buy").addEventListener("click", buy);
 $("sell").addEventListener("click", sellAll);
-$("open").addEventListener("click", openPosition);
+if (PERPS) $("open").addEventListener("click", openPosition);
 $("pos").addEventListener("click", (e) => {
   const side = (e.target as HTMLElement).closest("[data-close]")?.getAttribute("data-close");
   if (side !== null && side !== undefined) guarded("Close", () => sponsoredOrder(Number(side), 1, 0, 0));
@@ -914,8 +963,9 @@ $("mSpot").addEventListener("click", () => setMode("spot"));
 const setSide = (s: 0 | 1) => { st.side = s; $("sLong").setAttribute("aria-pressed", String(s === 0)); $("sShort").setAttribute("aria-pressed", String(s === 1)); render(); };
 $("sLong").addEventListener("click", () => setSide(0));
 $("sShort").addEventListener("click", () => setSide(1));
-for (const id of ["col", "lev", "solIn", "slip"]) $(id).addEventListener("input", () => render());
-new ResizeObserver(() => drawChart()).observe($("chart"));
+for (const id of PERPS ? ["col", "lev", "solIn", "slip"] : ["solIn"]) $(id).addEventListener("input", () => render());
+if (PERPS) new ResizeObserver(() => drawChart()).observe($("chart"));
+else setMode("spot");
 
 async function loop() {
   let n = 0;
@@ -930,8 +980,10 @@ async function loop() {
     await sleep(TICK_MS);
   }
 }
-log(`Devnet wallet ${short(wallet.publicKey)} and trading account ${short(trader.publicKey)} live in this browser only. Connect a wallet to sign with your own.`);
-$("backup").addEventListener("click", backupTradingKey);
+log(PERPS
+  ? `Devnet wallet ${short(wallet.publicKey)} and trading account ${short(trader.publicKey)} live in this browser only. Connect a wallet to sign with your own.`
+  : `Devnet wallet ${short(wallet.publicKey)} lives in this browser only. Connect a wallet to sign with your own.`);
+if (PERPS) $("backup").addEventListener("click", backupTradingKey);
 if (MAINNET) { ($("faucet") as HTMLElement).hidden = true; log("Mainnet: connect your wallet to launch or trade. Back up the trading key before depositing."); }
 $("connect").addEventListener("click", () => void connectWallet().catch((e) => log(`Wallet: ${(e as Error).message}`)));
 loop();
@@ -945,12 +997,13 @@ const social = mountSocial($("social"), $("tabs"), {
   /** Read-only creator-fee card on the token risk page. */
   async tokenExtra(mint) {
     const key = new PublicKey(mint);
-    const [cI, mI] = await connection.getMultipleAccountsInfo([pda([enc("curve"), key.toBuffer()], launch.programId), marketPda(perps.programId, key)]);
+    await perpsReady;
+    const [cI, mI] = await connection.getMultipleAccountsInfo([pda([enc("curve"), key.toBuffer()], launch.programId), ...(PERPS ? [marketPda(perps.programId, key)] : [])]);
     if (!cI) return null;
     const c = launch.coder.accounts.decode("curve", cI.data);
     const card = document.createElement("div");
     card.className = "card";
-    card.innerHTML = `<h3>Creator fees</h3><div class="fees" style="margin-top:8px">${feesHtml(c, mI ? decodeMarket(perpsCoder, mI.data) : null, false)}</div>`;
+    card.innerHTML = `<h3>Creator fees</h3><div class="fees" style="margin-top:8px">${feesHtml(c, PERPS && mI ? decodeMarket(perpsCoder, mI.data) : null, false)}</div>`;
     return card;
   },
   explorer: (sig) => `https://explorer.solana.com/tx/${encodeURIComponent(sig)}${NET.cluster}`,
