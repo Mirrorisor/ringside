@@ -170,15 +170,17 @@ npm run build --silent
 pkill -f "node dist/keeper.js" 2>/dev/null || true
 pkill -f "node dist/relayer.js" 2>/dev/null || true
 echo "▸ Starting keeper (logs: $LOG/keeper.log)"
-PYTH_API_KEY=${PYTH_API_KEY:-} ${PERPS:+PERPS_PROGRAM_ID=$PERPS} RPC_URL=$RPC KEEPER_KEYPAIR=$WALLET ${USDC:+USDC_MINT=$USDC} KEEPER_INTERVAL_MS=3000 \
+# Optional settings go through `env` (a prefix like ${X:+NAME=v} is not an assignment to bash). Secrets
+# (RPC_URL carries the Helius key) stay real prefix assignments, so they are never in any process's argv.
+PYTH_API_KEY=${PYTH_API_KEY:-} RPC_URL=$RPC KEEPER_KEYPAIR=$WALLET KEEPER_INTERVAL_MS=3000 \
   ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-} KEEPER_HEALTH_PORT=8789 RELAYER_ADDRESS=$(solana-keygen pubkey "$RELAYER_KP" 2>/dev/null) \
   MONITOR_IGNORE_MARKETS=${MONITOR_IGNORE_MARKETS:-} \
-  nohup node dist/keeper.js > "$LOG/keeper.log" 2>&1 &
+  nohup env ${PERPS:+PERPS_PROGRAM_ID=$PERPS} ${USDC:+USDC_MINT=$USDC} node dist/keeper.js > "$LOG/keeper.log" 2>&1 &
 echo $! > "$LOG/keeper.pid"
 echo "▸ Starting relayer on :8787 (logs: $LOG/relayer.log)"
 PINATA_JWT=${PINATA_JWT:-} PUBLIC_URL=${PUBLIC_URL:-http://localhost:5173/relayer} METADATA_DIR=$HOME/ringside-metadata \
-  ${PERPS:+PERPS_PROGRAM_ID=$PERPS} RPC_URL=$RPC RELAYER_KEYPAIR=$RELAYER_KP PORT=8787 \
-  nohup node dist/relayer.js > "$LOG/relayer.log" 2>&1 &
+  RPC_URL=$RPC RELAYER_KEYPAIR=$RELAYER_KP PORT=8787 \
+  nohup env ${PERPS:+PERPS_PROGRAM_ID=$PERPS} node dist/relayer.js > "$LOG/relayer.log" 2>&1 &
 echo $! > "$LOG/relayer.pid"
 sleep 4
 curl -sf localhost:8787/health >/dev/null && echo "  relayer is up" || { echo "relayer did not start:"; cat "$LOG/relayer.log"; exit 1; }
