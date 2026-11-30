@@ -83,7 +83,7 @@ start_svc() {
   echo "▸ Starting $svc on :$(svc_port "$svc") (logs: $LOG/$svc.log)"
   case $svc in
     indexer) (cd client; INDEXER_PORT=$INDEXER_PORT nohup node "$(svc_entry indexer)" > "$LOG/indexer.log" 2>&1 & echo $! > "$LOG/indexer.pid");;
-    social)  (cd client; SOCIAL_PORT=$SOCIAL_PORT nohup node "$(svc_entry social)" > "$LOG/social.log" 2>&1 & echo $! > "$LOG/social.pid");;
+    social)  (cd client; PAPER_RPC_URL="${PAPER_RPC_URL:-$RPC}" SOCIAL_PORT=$SOCIAL_PORT nohup node "$(svc_entry social)" > "$LOG/social.log" 2>&1 & echo $! > "$LOG/social.pid");;
     sponsor) (cd client; RPC_URL=$RPC SPONSOR_PORT=$SPONSOR_PORT nohup node "$(svc_entry sponsor)" > "$LOG/sponsor.log" 2>&1 & echo $! > "$LOG/sponsor.pid");;
     copy)    (cd client; COPY_PORT=$COPY_PORT SOCIAL_PORT=$SOCIAL_PORT nohup node "$(svc_entry copy)" > "$LOG/copy.log" 2>&1 & echo $! > "$LOG/copy.pid");;
   esac
