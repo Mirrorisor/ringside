@@ -275,7 +275,7 @@ export function createPaperUi(deps: PaperDeps) {
   return {
     ticket, posCard, tabView, refresh, mintChanged,
     start() { loop(); },
-    setVisible(v: boolean) { visible = v; if (v) { drawTicket(); void refresh(); } },
+    setVisible(v: boolean) { visible = v; ticket.hidden = !v; if (v) { drawTicket(); void refresh(); } },
     get visible() { return visible; },
   };
 }
