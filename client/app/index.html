@@ -75,6 +75,10 @@ select{width:100%;min-height:42px;font-size:16px;border:1px solid var(--line);bo
 .ml{border-top:1px solid var(--line);padding:10px 0}.ml:first-child{border-top:0}
 .no-perps [data-perps]{display:none!important}
 html:not(.no-perps) [data-perps-off]{display:none!important}
+html:not(.paper) [data-paper]{display:none!important}
+.pbadge{display:inline-block;font-size:11px;font-weight:700;letter-spacing:.03em;border:1px solid var(--short);color:var(--short);border-radius:99px;padding:1px 8px;white-space:nowrap}
+.phead{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}.phead h3{margin:0}
+.scroll{overflow-x:auto}.seg.three{grid-template-columns:repeat(3,1fr)}
 .fees{display:grid;gap:8px}.fees .btns{display:grid;gap:6px}.fees .btns button{width:100%}
 @media(max-width:1100px){main{grid-template-columns:minmax(0,1fr)}}
 </style>
@@ -136,12 +140,14 @@ html:not(.no-perps) [data-perps-off]{display:none!important}
       <table style="margin-top:8px"><thead><tr><th>Side</th><th class="n">Size</th><th class="n">Collateral</th><th class="n">Entry</th><th class="n">PnL (est.)</th><th></th></tr></thead><tbody id="pos"></tbody></table>
       <p class="muted" id="posEmpty">No open positions in this market.</p>
     </div>
+    <div data-paper class="card" id="paperPosHost"></div>
     <div class="card"><h3>Activity</h3><div class="log" id="log" style="margin-top:8px"></div></div>
   </div>
 
   <div class="stack">
     <div class="card">
-      <div data-perps class="seg" role="group" aria-label="Order type"><button id="mPerp" aria-pressed="true">Perp</button><button id="mSpot" aria-pressed="false">Spot</button></div>
+      <div data-perps class="seg" id="modeSeg" role="group" aria-label="Order type"><button id="mPerp" data-mode="perp" aria-pressed="true">Perp</button><button id="mSpot" data-mode="spot" aria-pressed="false">Spot</button><button data-paper data-mode="paper" id="mPaper" aria-pressed="false">Paper perp</button></div>
+      <div data-perps-off data-paper class="seg" role="group" aria-label="Order type"><button data-mode="spot" aria-pressed="true">Spot</button><button data-mode="paper" aria-pressed="false">Paper perp</button></div>
       <div data-perps id="perpBox">
         <div class="seg" style="margin-top:10px" role="group" aria-label="Side"><button id="sLong" aria-pressed="true">Long</button><button id="sShort" aria-pressed="false">Short</button></div>
         <label for="col">Collateral (USDC)</label><input id="col" class="num" inputmode="decimal" value="2.6">
@@ -158,6 +164,7 @@ html:not(.no-perps) [data-perps-off]{display:none!important}
         <p class="muted" id="pWhy" style="min-height:20px;margin:6px 0 0"></p>
         <p class="note">Sent through the relayer, which pays the fees and rent. A keeper fills it at least 2 slots later.</p>
       </div>
+      <div data-paper id="paperBox" hidden></div>
       <div id="spotBox" hidden>
         <label for="solIn">Buy with (SOL)</label><input id="solIn" class="num" inputmode="decimal" value="0.05">
         <div class="rows"><div><span>You get (est.)</span><span id="sOut">–</span></div><div><span>You hold</span><span id="sHeld">–</span></div></div>

@@ -1,0 +1,79 @@
+// Pure view helpers of the paper screens. Run: npx tsc --outDir dist && node --test test/paper-view.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as V from "../dist/paper/view.js";
+import * as E from "../dist/paper/engine.js";
+
+const Q = V.Q64;
+test("q64 <-> SOL per token round trip", () => {
+  const q = V.solPerTokenToQ64(0.000000028);
+  assert.ok(Math.abs(V.q64ToSolPerToken(q) / 0.000000028 - 1) < 1e-9);
+  assert.equal(V.q64ToSolPerToken(Q), 1e-3);
+  assert.equal(V.q64ToSolPerToken(Q.toString()), 1e-3);
+  assert.ok(Number.isNaN(V.q64ToSolPerToken("abc")));
+  assert.ok(Number.isNaN(V.q64ToSolPerToken(null)));
+  assert.throws(() => V.solPerTokenToQ64(0));
+  assert.throws(() => V.solPerTokenToQ64(NaN));
+});
+test("usdc parse and format", () => {
+  assert.equal(V.parseUsdc("12.5"), 12_500_000n);
+  assert.equal(V.parseUsdc(" 0.000001 "), 1n);
+  for (const bad of ["", "0", "-1", "1.1234567", "1e3", "abc", "1,5"]) assert.equal(V.parseUsdc(bad), null, bad);
+  assert.equal(V.usdcToString(12_500_000n), "12.50");
+  assert.equal(V.usdcToString(-1n), "-0.000001");
+  assert.equal(V.fmtUsd("1234.5"), "1,234.50");
+  assert.equal(V.fmtUsd(null), "–");
+  assert.equal(V.fmtSigned("-3"), "−3.00");
+  assert.equal(V.fmtSigned("2"), "+2.00");
+});
+test("slippage: default 1%, clamped to 5%", () => {
+  assert.equal(V.slippageBps("1"), 100);
+  assert.equal(V.slippageBps("0.5"), 50);
+  assert.equal(V.slippageBps("9"), 500);
+  assert.equal(V.slippageBps("x"), 100);
+  assert.equal(V.slippageBps("0"), 100);
+  assert.equal(V.slippageBps("0.001"), 1);
+});
+test("preview matches the engine: fee, leverage cap, liquidation price", () => {
+  const fill = 123_456_789_012_345n;
+  for (const tier of [0, 1, 2]) for (const side of ["long", "short"]) {
+    const tp = E.tierParams(tier);
+    const col = 100n * V.USDC;
+    const p = V.previewOpen({ side, tier, collateral: col, leverageX100: Number(tp.maxLeverage) * 100, fillQ64: fill });
+    assert.ok(p.ok);
+    assert.equal(p.fee, E.mulBps(p.sizeUsd, tp.feeBps));
+    assert.ok((col - p.fee) * tp.maxLeverage >= p.sizeUsd, "leverage check on net collateral");
+    assert.equal(p.maxSizeUsd, p.sizeUsd, "max leverage asks for the maximum");
+    const pos = { owner: "x", mint: "m", side: side === "long" ? 0 : 1, collateral: col - p.fee, sizeUsd: p.sizeUsd, entryPriceQ64: fill, fundingSnapshot: 0n, openedSlot: 0n };
+    const mkt = { tier, fundingIndex: 0n };
+    assert.equal(p.liquidationQ64, E.liquidationPriceQ64(pos, mkt));
+    // At the liquidation price the position is exactly at maintenance (within rounding).
+    const h = E.health(pos, mkt, p.liquidationQ64);
+    assert.ok(h.equity - h.maintenance <= 2n && h.equity - h.maintenance >= -2n * p.sizeUsd / 1_000_000n - 2n);
+    if (side === "long") assert.ok(p.liquidationQ64 < fill); else assert.ok(p.liquidationQ64 > fill);
+  }
+});
+test("preview clamps size to the tier and rejects bad input", () => {
+  const p = V.previewOpen({ side: "long", tier: 0, collateral: 10n * V.USDC, leverageX100: 1000, fillQ64: Q });
+  assert.ok(p.ok);
+  assert.ok(p.sizeUsd <= 20n * V.USDC);
+  assert.equal(p.sizeUsd, p.maxSizeUsd);
+  const low = V.previewOpen({ side: "short", tier: 1, collateral: 10n * V.USDC, leverageX100: 100, fillQ64: Q });
+  assert.equal(low.sizeUsd, 10n * V.USDC);
+  assert.equal(low.fee, 15_000n);
+  assert.equal(V.previewOpen({ side: "long", tier: 0, collateral: 0n, leverageX100: 100, fillQ64: Q }).ok, false);
+  assert.equal(V.previewOpen({ side: "long", tier: 0, collateral: 1n, leverageX100: 50, fillQ64: Q }).ok, false);
+  assert.equal(V.previewOpen({ side: "long", tier: 0, collateral: 1n, leverageX100: 100, fillQ64: 0n }).ok, false);
+});
+test("liquidation price with funding owed moves toward entry", () => {
+  const base = { side: 0, collateral: 50n * V.USDC, sizeUsd: 100n * V.USDC, entryPriceQ64: Q };
+  const a = V.liquidationPrice({ ...base, fundingOwed: 0n }, 1), b = V.liquidationPrice({ ...base, fundingOwed: 5n * V.USDC }, 1);
+  assert.ok(b > a && b < Q);
+  assert.equal(V.liquidationPrice({ ...base, sizeUsd: 0n, fundingOwed: 0n }, 1), null);
+});
+test("durations and percents", () => {
+  assert.equal(V.fmtDuration(59), "59s");
+  assert.equal(V.fmtDuration(3 * 3600 + 300), "3h 5m");
+  assert.equal(V.bpsPct(2500), "25.00%");
+  assert.equal(V.bpsPct(undefined), "–");
+});

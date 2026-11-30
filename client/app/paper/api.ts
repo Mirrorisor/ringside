@@ -1,0 +1,64 @@
+import { SOCIAL } from "../social/config";
+import { clearToken, getToken } from "../social/auth";
+
+/** Client of the social server's /paper API (simulation only). Error bodies are `{ paper, error: { code, message } }`. */
+export class PaperApiError extends Error {
+  constructor(message: string, public status: number, public code?: string) { super(message); }
+}
+type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+async function call(path: string, opts: { method?: string; body?: unknown } = {}): Promise<Json> {
+  const headers: Record<string, string> = {};
+  if (opts.body !== undefined) headers["content-type"] = "application/json";
+  const token = getToken("social");
+  if (token) headers.authorization = `Bearer ${token}`;
+  let res: Response;
+  try {
+    res = await fetch(`${SOCIAL}/paper${path}`, { method: opts.method ?? "GET", headers, signal: AbortSignal.timeout(20_000), body: opts.body === undefined ? undefined : JSON.stringify(opts.body) });
+  } catch { throw new PaperApiError("Paper service unreachable. Check your connection and try again.", 0); }
+  const text = await res.text();
+  let data: Json = {};
+  try { data = text ? JSON.parse(text) : {}; } catch { /* non-JSON */ }
+  if (res.status === 401) clearToken();
+  if (!res.ok) {
+    const e = data?.error;
+    const msg = typeof e?.message === "string" ? e.message : typeof e === "string" ? e : `Request failed (${res.status})`;
+    throw new PaperApiError(msg, res.status, typeof e?.code === "string" ? e.code : undefined);
+  }
+  return data;
+}
+const enc = encodeURIComponent;
+const post = (path: string, body: unknown = {}) => call(path, { method: "POST", body });
+
+export const paperApi = {
+  status: () => call("/status"),
+  account: () => call("/account"),
+  market: (mint: string) => call(`/markets/${enc(mint)}`),
+  /** `body` is one order: {mint, side, action, collateral?, size?, referencePriceQ64, slippageBps}. The server refuses unknown fields. */
+  order: (body: Record<string, unknown>) => post("/orders", body),
+  topup: () => post("/topup"),
+  lp: () => call("/lp"),
+  lpDeposit: (amount: string) => post("/lp/deposit", { amount }),
+  lpRequest: (shares: string) => post("/lp/withdraw/request", { shares }),
+  lpCancel: () => post("/lp/withdraw/cancel"),
+  lpComplete: () => post("/lp/withdraw/complete"),
+  leaderboard: (metric: string, window: string) => call(`/leaderboard?metric=${enc(metric)}&window=${enc(window)}&limit=50`),
+  stats: () => call("/stats"),
+};
+
+/**
+ * Is the paper API there? Every /paper route needs a sign-in, but a server with PAPER_ENABLED=0 answers 404 before checking it.
+ * So: 404 = off; 401 = on (and we are not signed in); 200 with enabled = on. Anything else (network, 5xx) = off.
+ */
+export async function probePaper(): Promise<boolean> {
+  try {
+    const headers: Record<string, string> = {};
+    const token = getToken("social");
+    if (token) headers.authorization = `Bearer ${token}`;
+    const res = await fetch(`${SOCIAL}/paper/status`, { headers, signal: AbortSignal.timeout(8_000) });
+    if (res.status === 401) return true;
+    if (!res.ok) return false;
+    const d = (await res.json()) as Json;
+    return d?.enabled === true;
+  } catch { return false; }
+}

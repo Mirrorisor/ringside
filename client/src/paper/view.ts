@@ -1,0 +1,125 @@
+/**
+ * Pure helpers for the PAPER perps screens (no DOM, no I/O). Prices are Q64 lamports per base unit as in engine.ts;
+ * the preview mirrors engine.ts `increasePosition` (fee = size x tier fee, collateral net of fee, leverage check on the net,
+ * entry = the worst-of fill) and `liquidationPriceQ64` (funding zero for a new position). Everything here is display only:
+ * the server's engine is the authority and re-checks every order.
+ */
+import { BPS, maxSizeForCollateral, mulBps, tierParams } from "../perps/math.js";
+
+export const Q64 = 1n << 64n;
+export const USDC = 1_000_000n;
+export const MAX_SLIPPAGE_BPS = 500, DEFAULT_SLIPPAGE_BPS = 100;
+/** A token has 6 decimals and a lamport is 1e-9 SOL, so SOL per whole token = (lamports per base unit) x 1e-3. */
+const SOL_PER_Q64_UNIT = 1e-3;
+
+/** Q64 price (decimal string or bigint) to SOL per token. Non-numeric input gives NaN. */
+export function q64ToSolPerToken(q: string | bigint | null | undefined): number {
+  if (q === null || q === undefined) return NaN;
+  try { return (Number(BigInt(q)) / Number(Q64)) * SOL_PER_Q64_UNIT; } catch { return NaN; }
+}
+/** SOL per token to Q64 (floor). Throws on a non-positive or non-finite price. */
+export function solPerTokenToQ64(sol: number): bigint {
+  if (!Number.isFinite(sol) || sol <= 0) throw new RangeError("price must be positive");
+  // Scale in two steps so the float never exceeds 2^53 before the bigint multiply.
+  const perUnit = sol / SOL_PER_Q64_UNIT;
+  const mant = 1e12;
+  return (BigInt(Math.round(perUnit * mant)) * Q64) / BigInt(mant);
+}
+
+/** "12.5" -> 12_500_000n; null when not a positive amount with at most 6 decimals. */
+export function parseUsdc(s: string): bigint | null {
+  const t = s.trim();
+  if (!/^\d{1,12}(\.\d{1,6})?$/.test(t)) return null;
+  const [w, f = ""] = t.split(".");
+  const v = BigInt(w) * USDC + BigInt(f.padEnd(6, "0"));
+  return v > 0n ? v : null;
+}
+/** Base units to a plain decimal string, trailing zeros trimmed to 2 dp minimum. */
+export function usdcToString(v: bigint): string {
+  const neg = v < 0n, a = neg ? -v : v;
+  let f = (a % USDC).toString().padStart(6, "0").replace(/0+$/, "");
+  if (f.length < 2) f = f.padEnd(2, "0");
+  return `${neg ? "-" : ""}${a / USDC}.${f}`;
+}
+
+/** Slippage percent typed by the user ("1", "0.5") to bps: default 100, at least 1, at most 500. */
+export function slippageBps(pct: string | number): number {
+  const n = typeof pct === "number" ? pct : Number(pct);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_SLIPPAGE_BPS;
+  return Math.min(Math.max(Math.round(n * 100), 1), MAX_SLIPPAGE_BPS);
+}
+
+export interface Preview {
+  ok: boolean; reason?: string;
+  sizeUsd: bigint; fee: bigint; netCollateral: bigint; leverage: number; maxSizeUsd: bigint;
+  entryQ64: bigint; liquidationQ64: bigint | null;
+  /** Distance from entry to liquidation, in percent. */
+  liquidationDistancePct: number | null;
+}
+/**
+ * Preview of opening a position. `leverageX100` is the requested leverage times 100 (an integer, e.g. 150 = 1.5x); the size is
+ * clamped to what the tier allows after the fee, exactly like the engine's leverage check.
+ */
+export function previewOpen(a: { side: "long" | "short"; tier: number; collateral: bigint; leverageX100: number; fillQ64: bigint }): Preview {
+  const empty = (reason: string): Preview => ({ ok: false, reason, sizeUsd: 0n, fee: 0n, netCollateral: 0n, leverage: 0, maxSizeUsd: 0n, entryQ64: a.fillQ64, liquidationQ64: null, liquidationDistancePct: null });
+  if (a.collateral <= 0n) return empty("Enter paper collateral.");
+  if (!Number.isInteger(a.leverageX100) || a.leverageX100 < 100) return empty("Leverage must be at least 1x.");
+  if (a.fillQ64 <= 0n) return empty("No price yet.");
+  const tp = tierParams(a.tier);
+  const maxSizeUsd = maxSizeForCollateral(a.tier, a.collateral);
+  let sizeUsd = (a.collateral * BigInt(a.leverageX100)) / 100n;
+  if (sizeUsd > maxSizeUsd) sizeUsd = maxSizeUsd;
+  if (sizeUsd <= 0n) return empty("Size is too small.");
+  const fee = mulBps(sizeUsd, tp.feeBps);
+  const netCollateral = a.collateral - fee;
+  if (netCollateral <= 0n) return empty("The fee exceeds the collateral.");
+  const pos = { side: a.side === "long" ? 0 : 1, collateral: netCollateral, sizeUsd, entryPriceQ64: a.fillQ64, fundingOwed: 0n };
+  const liquidationQ64 = liquidationPrice(pos, a.tier);
+  const dist = liquidationQ64 === null ? null : (Math.abs(Number(liquidationQ64 - a.fillQ64)) / Number(a.fillQ64)) * 100;
+  return { ok: true, sizeUsd, fee, netCollateral, leverage: Number((sizeUsd * 100n) / netCollateral) / 100, maxSizeUsd, entryQ64: a.fillQ64, liquidationQ64, liquidationDistancePct: dist };
+}
+
+/** Same formula as engine.ts `liquidationPriceQ64`: the mark where equity equals maintenance. `fundingOwed` is what the position owes now. */
+export function liquidationPrice(p: { side: 0 | 1 | number; collateral: bigint; sizeUsd: bigint; entryPriceQ64: bigint; fundingOwed: bigint }, tier: number): bigint | null {
+  if (p.sizeUsd === 0n) return null;
+  const m = mulBps(p.sizeUsd, tierParams(tier).maintenanceBps);
+  const slack = p.collateral - p.fundingOwed - m;
+  const delta = (p.entryPriceQ64 * slack) / p.sizeUsd;
+  const px = p.side === 0 ? p.entryPriceQ64 - delta : p.entryPriceQ64 + delta;
+  return px > 0n ? px : 0n;
+}
+
+/** Max leverage of a tier as a number (2, 5 or 10). */
+export const tierMaxLeverage = (tier: number): number => Number(tierParams(tier).maxLeverage);
+export const tierFeeBps = (tier: number): number => Number(tierParams(tier).feeBps);
+
+// ---- formatting ---------------------------------------------------------------------------------------------------
+const n = (s: string | number | null | undefined): number => (s === null || s === undefined || s === "" ? NaN : Number(s));
+/** "1234.5" -> "1,234.50"; non-numbers show a dash. */
+export function fmtUsd(s: string | number | null | undefined, d = 2): string {
+  const v = n(s);
+  return Number.isFinite(v) ? v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }) : "–";
+}
+/** Signed: "+1.50" / "−1.50" (true minus sign). */
+export function fmtSigned(s: string | number | null | undefined, d = 2): string {
+  const v = n(s);
+  if (!Number.isFinite(v)) return "–";
+  return (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+}
+/** Token price in SOL: significant digits for tiny numbers. */
+export function fmtSol(v: number): string {
+  if (!Number.isFinite(v) || v <= 0) return "–";
+  return v >= 0.01 ? v.toFixed(4) : v.toPrecision(4).replace(/e([+-])(\d+)$/, "e$1$2");
+}
+export const fmtPct = (v: number | null | undefined, d = 2): string => (v === null || v === undefined || !Number.isFinite(v) ? "–" : `${v.toFixed(d)}%`);
+/** Basis points to percent text: 2500 -> "25.00%". */
+export const bpsPct = (bps: number | null | undefined): string => (bps === null || bps === undefined || !Number.isFinite(bps) ? "–" : `${(bps / 100).toFixed(2)}%`);
+/** "in 3h 5m", "2m 10s". */
+export function fmtDuration(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+}
+export { BPS };

@@ -8,7 +8,7 @@ import type { CopyIntent, CopySettings, LeaderRow, RiskFlag, TokenFlags, Trade, 
 export interface Env { signer: Signer; mainnet: boolean; explorer: (sig: string) => string; /** Read-only extra card for a token (creator fees), or null when the token is not found. */ tokenExtra?: (mint: string) => Promise<HTMLElement | null> }
 
 type View =
-  | { t: "feed" } | { t: "leaders" } | { t: "inbox" }
+  | { t: "feed" } | { t: "leaders" } | { t: "inbox" } | { t: "paper" }
   | { t: "wallet"; addr: string } | { t: "token"; mint: string } | { t: "settings"; addr: string };
 
 const errMsg = (e: unknown) => (e instanceof ApiError ? e.message : (e as Error)?.message ?? "Something went wrong.");
@@ -20,6 +20,7 @@ export function mountSocial(root: HTMLElement, tabs: HTMLElement, env: Env, onTa
   let pendingCount = 0;
   let renderId = 0;
   const badge = h("b", { class: "badge", hidden: true });
+  let paperRender: ((box: HTMLElement, live: () => boolean, again: () => void) => Promise<void>) | null = null;
 
   const tabDefs: [string, string][] = [["trade", "Trade"], ["feed", "Feed"], ["leaders", "Leaders"], ["inbox", "Copy"]];
   for (const [id, label] of tabDefs) {
@@ -32,7 +33,7 @@ export function mountSocial(root: HTMLElement, tabs: HTMLElement, env: Env, onTa
     window.clearTimeout(timer);
     if (!v) { root.hidden = true; onTab("trade"); markTab("trade"); return; }
     view = v; root.hidden = false; onTab("social");
-    markTab(v.t === "feed" || v.t === "leaders" || v.t === "inbox" ? v.t : "");
+    markTab(v.t === "feed" || v.t === "leaders" || v.t === "inbox" || v.t === "paper" ? v.t : "");
     void render();
   }
 
@@ -68,6 +69,7 @@ export function mountSocial(root: HTMLElement, tabs: HTMLElement, env: Env, onTa
       case "feed": return guard(feedView(box, live));
       case "leaders": return guard(leadersView(box, live));
       case "inbox": return guard(inboxView(box, live));
+      case "paper": return paperRender ? guard(paperRender(box, live, refresh)) : undefined;
       case "wallet": return guard(walletView(box, view.addr, live));
       case "token": return guard(tokenView(box, view.mint, live));
       case "settings": return guard(settingsView(box, view.addr, live));
@@ -431,5 +433,10 @@ export function mountSocial(root: HTMLElement, tabs: HTMLElement, env: Env, onTa
   streamNotifications(() => { void pollPending(); if (!root.hidden && view.t === "feed") refresh(); });
   void pollPending();
 
-  return { go };
+  /** Adds the top-level "Paper" tab (paper perps simulation). Only called when paper mode is on. */
+  function addPaperTab(r: (box: HTMLElement, live: () => boolean, again: () => void) => Promise<void>) {
+    paperRender = r;
+    tabs.append(h("button", { "data-tab": "paper", "aria-pressed": "false", onclick: () => go({ t: "paper" }) }, "Paper"));
+  }
+  return { go, addPaperTab };
 }
