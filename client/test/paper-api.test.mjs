@@ -552,3 +552,14 @@ test("PAPER_CAP_MULT scales the caps in the API and shows in /paper/status; refu
   assert.throws(() => capMultFromEnv({ PAPER_CAP_MULT: "2" }, "mainnet"), /refused on mainnet/);
   for (const bad of ["0", "-1", "1.5", "abc", "1e3"]) assert.throws(() => capMultFromEnv({ PAPER_CAP_MULT: bad }, "devnet"), /positive integer/);
 });
+
+test("PAPER_CAP_MULT > 1 needs an RPC proven to be devnet; NETWORK must match the RPC", async () => {
+  const { paperClusterError } = await import("../dist/paper/setup.js");
+  assert.equal(paperClusterError("devnet", "devnet", 100), null);
+  assert.equal(paperClusterError(undefined, "devnet", 100), null);
+  assert.match(paperClusterError(undefined, "mainnet", 100), /provably devnet/); // NETWORK unset on a mainnet RPC
+  assert.match(paperClusterError("devnet", "unknown", 100), /provably devnet/); // fail closed
+  assert.match(paperClusterError("devnet", "mainnet", 1), /RPC serves mainnet/);
+  assert.equal(paperClusterError("mainnet", "mainnet", 1), null);
+  assert.equal(paperClusterError(undefined, "unknown", 1), null);
+});

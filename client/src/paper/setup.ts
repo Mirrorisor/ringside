@@ -18,6 +18,7 @@
  *   NETWORK                  mainnet | devnet (program IDs, launch price)
  */
 import { networkFromEnv } from "../programids.js";
+import { detectCluster, resolveNetwork, type Cluster } from "../cluster.js";
 import { createPaperHandler, type PaperHandler } from "./routes.js";
 import { PaperService, USDC, type PaperConfig } from "./service.js";
 import { PaperStore } from "./store.js";
@@ -44,6 +45,17 @@ export function capMultFromEnv(env: Record<string, string | undefined>, network:
   return n;
 }
 
+/**
+ * Checks the RPC's real cluster (genesis hash) against NETWORK, and keeps PAPER_CAP_MULT > 1 to an RPC proven to be devnet
+ * (fails closed: an unknown cluster with a multiplier is refused). Returns an error message, or null when fine.
+ */
+export function paperClusterError(declared: string | undefined, detected: Cluster, capMult: number): string | null {
+  const r = resolveNetwork(declared, detected);
+  if (r.error) return `paper: ${r.error}`;
+  if (capMult > 1 && detected !== "devnet") return `PAPER_CAP_MULT=${capMult} needs an RPC that is provably devnet; this one is ${detected}`;
+  return null;
+}
+
 export function paperConfigFromEnv(env: Record<string, string | undefined> = process.env): Partial<PaperConfig> {
   const start = usdc(num(env, "PAPER_START_USDC", 10_000));
   return {
@@ -59,6 +71,10 @@ export async function startPaper(social: SocialStore, env: Record<string, string
   const capMult = capMultFromEnv(env, network); // throws before anything starts
   const rpcUrl = env.PAPER_RPC_URL || DEFAULT_RPC[network];
   const rpc = await kitPaperRpc(rpcUrl);
+  const { createSolanaRpc } = await import("@solana/kit");
+  const detected = await detectCluster(async () => String(await createSolanaRpc(rpcUrl).getGenesisHash().send()));
+  const clusterErr = paperClusterError(env.NETWORK, detected, capMult);
+  if (clusterErr) throw new Error(clusterErr);
   const source = new RpcPriceSource({
     rpc, maxRps: num(env, "PAPER_RPC_MAX_RPS", 8), discoveryMs: num(env, "PAPER_DISCOVERY_MS", 60_000),
     fallbackSolUsd: env.PAPER_SOL_USD ? Number(env.PAPER_SOL_USD) : undefined, pythApiKey: env.PYTH_API_KEY || undefined, hermesUrl: env.HERMES_URL || undefined,
