@@ -6,12 +6,16 @@ resolution = true
 skip-lint = false
 
 [programs.localnet]
-ringside_launch = "AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH"
-ringside_perps = "DsZ69w3q25nRmAzJCRBMLbwZWN6NyVbYipTWsCAUsg1F"
+ringside_launch = "93SNU1SHESDHoMkHqyd24wy7NMnRSxJvvpvHWj3UEf7w"
+ringside_perps = "FdgkU8W4pGfMHSxbL3ZAfAVmuKkP7vRogdZuF3NzRnLw"
 
 [programs.devnet]
 ringside_launch = "AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH"
 ringside_perps = "DsZ69w3q25nRmAzJCRBMLbwZWN6NyVbYipTWsCAUsg1F"
+
+[programs.mainnet]
+ringside_launch = "93SNU1SHESDHoMkHqyd24wy7NMnRSxJvvpvHWj3UEf7w"
+ringside_perps = "FdgkU8W4pGfMHSxbL3ZAfAVmuKkP7vRogdZuF3NzRnLw"
 
 [provider]
 cluster = "devnet"

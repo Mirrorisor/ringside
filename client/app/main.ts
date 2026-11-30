@@ -19,6 +19,7 @@ import {
   oiCap, orderPda as perpsOrderPda, perpsCoders, poolFeeTotal, poolTwapObs, POOL_TWAP_SECONDS, positionPda as perpsPositionPda, slippageBpsFromPercent, tierParams, vaultPda,
   vaultUsdcPda,
 } from "../src/perps/index";
+import { programIds, withProgramAddress } from "../src/programids";
 
 // ---------------------------------------------------------------------------
 // Config. Devnet by default; ?network=mainnet (or VITE_NETWORK=mainnet at build
@@ -134,8 +135,10 @@ const signerWallet = {
   },
 };
 const provider = new AnchorProvider(connection, signerWallet as never, { commitment: "confirmed" });
-const launch = new Program(launchIdl as Idl, provider) as any;
-const perps = new Program(perpsIdl as Idl, provider) as any;
+// The committed IDLs are the mainnet build: take each program address from the chosen network, not from the IDL.
+const IDS = programIds(NETWORK);
+const launch = new Program(withProgramAddress(launchIdl as Idl, IDS.launch), provider) as any;
+const perps = new Program(withProgramAddress(perpsIdl as Idl, IDS.perps), provider) as any;
 
 const pda = (seeds: (Buffer | Uint8Array)[], program: PublicKey) => PublicKey.findProgramAddressSync(seeds, program)[0];
 const enc = (s: string) => Buffer.from(s);

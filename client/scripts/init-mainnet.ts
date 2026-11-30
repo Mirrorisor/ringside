@@ -34,15 +34,18 @@
  *      SEED_DEPOSIT_USDC (optional, default 1000), CONFIRM=yes.
  * Idempotent: steps already done on chain are skipped.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import anchor from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey, SystemProgram } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getAccount, getAssociatedTokenAddressSync } from "@solana/spl-token";
+import { programIds, withProgramAddress } from "../src/programids.js";
 import { decideSeed, formatUsdc, parseSeedAmount } from "../src/seeddeposit.js";
 
 const { AnchorProvider, Program, Wallet, BN } = anchor;
 const ROOT = resolve(import.meta.dirname, "../..");
+/** Mainnet-only: the IDs are fixed here; the IDL and any target/deploy keypair must agree with them. */
+const IDS = programIds("mainnet");
 const USDC_MAINNET = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
 const NOBODY = new PublicKey("11111111111111111111111111111111");
 const BPF_UPGRADEABLE = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
@@ -115,8 +118,17 @@ async function main() {
   }
   const connection = new Connection(url, "confirmed");
   const provider = new AnchorProvider(connection, new Wallet(payer), { commitment: "confirmed" });
-  const launch = new Program(JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_launch.json"), "utf8")), provider) as any;
-  const perps = new Program(JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_perps.json"), "utf8")), provider) as any;
+  const idls = { launch: JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_launch.json"), "utf8")), perps: JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_perps.json"), "utf8")) };
+  for (const [k, name] of [["launch", "ringside_launch"], ["perps", "ringside_perps"]] as const) {
+    if (idls[k].address !== IDS[k]) die(`target/idl/${name}.json has address ${idls[k].address}, not the mainnet ID ${IDS[k]}: it is not the mainnet build (was it built with the devnet feature?)`);
+    const kp = resolve(ROOT, `target/deploy/${name}-keypair.json`);
+    if (existsSync(kp)) {
+      const have = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(kp, "utf8")))).publicKey.toBase58();
+      if (have !== IDS[k]) die(`target/deploy/${name}-keypair.json is ${have}, not the mainnet ID ${IDS[k]}`);
+    }
+  }
+  const launch = new Program(withProgramAddress(idls.launch, IDS.launch), provider) as any;
+  const perps = new Program(withProgramAddress(idls.perps, IDS.perps), provider) as any;
 
   const genesis = await connection.getGenesisHash();
   if (genesis !== "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d") die(`RPC genesis ${genesis} is not mainnet-beta`);

@@ -8,8 +8,10 @@ import {
   NO_START_MESSAGE, limitToSlot, parseStart, seedState,
 } from "../dist/forfeits.js";
 
-const LAUNCH = "AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH";
-const PERPS = "DsZ69w3q25nRmAzJCRBMLbwZWN6NyVbYipTWsCAUsg1F";
+import { PROGRAM_IDS } from "../dist/programids.js";
+
+const LAUNCH = PROGRAM_IDS.devnet.launch;
+const PERPS = PROGRAM_IDS.devnet.perps;
 const SOL = 1_000_000_000n;
 const mintBytes = (n) => Buffer.alloc(32, n);
 const eventLine = (mint, amount, disc = FORFEIT_EVENT_DISC) => {
@@ -24,6 +26,16 @@ const tx = (signature, logs, err = null) => ({ signature, err, logs });
 
 test("discriminator is sha256('event:CreatorFeesForfeited')[..8]", () => {
   assert.deepEqual(FORFEIT_EVENT_DISC, createHash("sha256").update("event:CreatorFeesForfeited").digest().subarray(0, 8));
+});
+
+test("only that network's launch program counts, on devnet and on mainnet", () => {
+  for (const net of ["devnet", "mainnet"]) {
+    const other = net === "devnet" ? "mainnet" : "devnet";
+    const { launch, perps } = PROGRAM_IDS[net];
+    assert.equal(parseForfeitEvents(okLogs(1, 5n, launch), launch).events.length, 1, net);
+    assert.equal(parseForfeitEvents(okLogs(1, 5n, perps), launch).events.length, 0, `${net}: perps ignored`);
+    assert.equal(parseForfeitEvents(okLogs(1, 5n, PROGRAM_IDS[other].launch), launch).events.length, 0, `${net}: the ${other} program is ignored`);
+  }
 });
 
 test("decodes mint and amount from a real-format Program data line", () => {

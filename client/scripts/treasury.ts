@@ -55,11 +55,15 @@ import {
   sendAndConfirmTransaction,
 } from "@solana/web3.js";
 import { decodeFeeRecipient } from "../src/graduation.js";
+import { assertNetworkMatches, networkFromEnv, programIdsFromEnv } from "../src/programids.js";
+import { clusterOf } from "../src/cluster.js";
 import { applyScan, emptyState, limitToSlot, parseStart, parseState, seedState, pendingLamports, planConversion, recordDeposit, recordSwap, summaryLine, type ForfeitState, type ScannedTx } from "../src/forfeits.js";
 import { TOKEN_PROGRAM_ID, createAssociatedTokenAccountIdempotentInstruction, getAccount, getAssociatedTokenAddressSync } from "@solana/spl-token";
 
-const LAUNCH = new PublicKey("AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH");
-const PERPS = new PublicKey("DsZ69w3q25nRmAzJCRBMLbwZWN6NyVbYipTWsCAUsg1F");
+// Program IDs follow NETWORK (unset = devnet); guardNetwork() below refuses an RPC serving the other cluster.
+const IDS = programIdsFromEnv();
+const LAUNCH = new PublicKey(IDS.launch);
+const PERPS = new PublicKey(IDS.perps);
 const USDC_MAINNET = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const disc = (name: string) => createHash("sha256").update(`global:${name}`).digest().subarray(0, 8);
 const pda = (seeds: (Buffer | Uint8Array)[], p: PublicKey) => PublicKey.findProgramAddressSync(seeds, p)[0];
@@ -76,6 +80,9 @@ if (!(cmd === "sweep" || (cmd === "forfeits" && args.length === 0) || (["set-tre
 }
 const url = process.env.ANCHOR_PROVIDER_URL ?? "https://api.devnet.solana.com";
 const conn = new Connection(url, "confirmed");
+async function guardNetwork() {
+  assertNetworkMatches(networkFromEnv(), clusterOf(await conn.getGenesisHash().catch(() => undefined)), "treasury");
+}
 const treasury = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(process.env.ANCHOR_WALLET ?? `${process.env.HOME}/.config/solana/id.json`, "utf8"))));
 const VAULT = pda([Buffer.from("vault")], PERPS);
 const VAULT_USDC = pda([Buffer.from("vault_usdc")], PERPS);
@@ -321,4 +328,4 @@ async function limits(mintArg: string, capUsd: string, reduceOnly: string) {
   console.log(`✓ ${mint}: OI cap override ${capUsd === "0" ? "none" : `$${capUsd}`}, reduce-only ${reduceOnly === "1"}`);
 }
 
-(cmd === "sweep" ? sweep() : cmd === "forfeits" ? forfeitsCmd() : cmd === "set-treasury" ? setTreasury(args[0]) : cmd === "handover" ? handover(args[0]) : limits(args[0], args[1], args[2])).then(() => process.exit(0), (e) => { console.error(e.message ?? e); process.exit(1); });
+guardNetwork().then(() => (cmd === "sweep" ? sweep() : cmd === "forfeits" ? forfeitsCmd() : cmd === "set-treasury" ? setTreasury(args[0]) : cmd === "handover" ? handover(args[0]) : limits(args[0], args[1], args[2]))).then(() => process.exit(0), (e) => { console.error(e.message ?? e); process.exit(1); });

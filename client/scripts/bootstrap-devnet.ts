@@ -29,6 +29,10 @@ import {
   mintTo,
   getAccount,
 } from "@solana/spl-token";
+import { programIds, withProgramAddress } from "../src/programids.js";
+
+/** devnet-only script: the committed IDL is the mainnet build, so its address is overridden. */
+const IDS = programIds("devnet");
 
 const { AnchorProvider, Program, Wallet, BN } = anchor;
 const ROOT = resolve(import.meta.dirname, "../..");
@@ -63,8 +67,8 @@ async function main() {
 
   const launchIdl = JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_launch.json"), "utf8"));
   const perpsIdl = JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_perps.json"), "utf8"));
-  const launch = new Program(launchIdl, provider) as any;
-  const perps = new Program(perpsIdl, provider) as any;
+  const launch = new Program(withProgramAddress(launchIdl, IDS.launch), provider) as any;
+  const perps = new Program(withProgramAddress(perpsIdl, IDS.perps), provider) as any;
   const me = payer.publicKey;
   const state: Record<string, string> = existsSync(STATE) ? JSON.parse(readFileSync(STATE, "utf8")) : {};
   const save = () => writeFileSync(STATE, JSON.stringify(state, null, 2));

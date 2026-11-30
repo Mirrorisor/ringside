@@ -15,11 +15,14 @@ import {
   type Instruction,
 } from "@solana/kit";
 import { createHash } from "node:crypto";
+import { networkFromEnv, programIdsFromEnv } from "./programids.js";
 
-const MAINNET = (process.env.NETWORK ?? "devnet") === "mainnet";
+export const NETWORK = networkFromEnv();
+const MAINNET = NETWORK === "mainnet";
+const IDS = programIdsFromEnv();
 
-export const LAUNCH_PROGRAM = address(process.env.LAUNCH_PROGRAM_ID ?? "AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH");
-export const PERPS_PROGRAM = address(process.env.PERPS_PROGRAM_ID ?? "DsZ69w3q25nRmAzJCRBMLbwZWN6NyVbYipTWsCAUsg1F");
+export const LAUNCH_PROGRAM = address(IDS.launch);
+export const PERPS_PROGRAM = address(IDS.perps);
 export const CPMM_PROGRAM = address(MAINNET ? "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C" : "DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb");
 export const AMM_CONFIG = address(MAINNET ? "D4FPEruKEHrG5TenZ2mpDGEfu1iUvTiqBxvpU8HLBvC2" : "5MxLgy9oPdTC3YgkiePHqr3EoCRD9uLVYRQS2ANAs7wy");
 export const CREATE_POOL_FEE = address(MAINNET ? "DNXgeM9EiiaAbaWvwjHj9fQQLAX5ZsfHyvmYUNRAdNC8" : "3oE58BKVt8KuYkGxx8zBojugnymWmBiyafWgMrnb6eYy");
