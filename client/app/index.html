@@ -74,6 +74,7 @@ select{width:100%;min-height:42px;font-size:16px;border:1px solid var(--line);bo
 .rows2{display:grid;gap:6px;font-size:14px}.rows2>div{display:flex;justify-content:space-between;gap:12px}.rows2 span{color:var(--soft)}.rows2 b{text-align:right}
 .ml{border-top:1px solid var(--line);padding:10px 0}.ml:first-child{border-top:0}
 .no-perps [data-perps]{display:none!important}
+html:not(.no-perps) [data-perps-off]{display:none!important}
 .fees{display:grid;gap:8px}.fees .btns{display:grid;gap:6px}.fees .btns button{width:100%}
 @media(max-width:1100px){main{grid-template-columns:minmax(0,1fr)}}
 </style>
@@ -101,7 +102,7 @@ select{width:100%;min-height:42px;font-size:16px;border:1px solid var(--line);bo
         <label for="lDesc">Description (optional)</label><textarea id="lDesc" maxlength="500" rows="2"></textarea>
         <label for="lImg">Image (PNG, JPEG, GIF or WebP, up to 1 MB)</label><input id="lImg" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
         <label for="lDev">Dev buy (SOL, locked 7 days)</label><input id="lDev" class="num" inputmode="decimal" value="0.05">
-        <button class="primary" style="width:100%;margin-top:12px">Launch with perps</button>
+        <button class="primary" style="width:100%;margin-top:12px"><span data-perps>Launch with perps</span><span data-perps-off>Launch</span></button>
       </form>
     </div>
     <div class="card">
@@ -123,7 +124,7 @@ select{width:100%;min-height:42px;font-size:16px;border:1px solid var(--line);bo
         <div class="stat"><span class="muted">Market cap</span><b id="sCap">–</b></div>
       </div>
       <div data-perps class="fig" id="chart"></div>
-      <p class="muted" style="margin:6px 0 0">Grey = curve spot · dark = mark · red = ±15% band. Plotted from when you opened this page.</p>
+      <p class="muted" style="margin:6px 0 0"><span data-perps>Grey = curve spot · dark = mark · red = ±15% band. </span>Plotted from when you opened this page.</p>
       <div style="margin-top:12px"><div class="rows" style="margin:0 0 6px"><div><span>Bonding curve → graduation</span><span id="sProg">–</span></div></div><div class="bar"><i id="sProgBar" style="width:0"></i></div></div>
     </div>
     <div class="card">

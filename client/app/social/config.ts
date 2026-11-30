@@ -5,7 +5,10 @@ import { parseFeeAccounts } from "../../src/trade/jupiter";
 // Dev builds (import.meta.env.DEV) accept a query override (?indexer=, ?social=, ?sponsor=, ?copy=, ?relayer=, ...)
 // only for origins on a build-time allowlist: env VITE_ALLOWED_BACKENDS (comma-separated origins),
 // plus this page's origin and localhost. A link can never point a production app at another backend.
-const meta = import.meta as unknown as { env: { DEV?: boolean; VITE_ALLOWED_BACKENDS?: string; VITE_FEE_WALLET?: string; VITE_JUPITER_FEE_ACCOUNTS?: string; VITE_SPONSOR_ADDRESS?: string } };
+// Read `import.meta.env` literally: Vite only substitutes that exact expression at build time. Through an
+// alias (`const m = import.meta; m.env`) a production build leaves it undefined and the page throws.
+type ViteEnv = { DEV?: boolean; VITE_ALLOWED_BACKENDS?: string; VITE_FEE_WALLET?: string; VITE_JUPITER_FEE_ACCOUNTS?: string; VITE_SPONSOR_ADDRESS?: string };
+const meta: { env: ViteEnv } = { env: ((import.meta as unknown as { env?: ViteEnv }).env ?? {}) };
 const params = new URLSearchParams(location.search);
 
 export const backendBase = (param: string, path: string): string =>
