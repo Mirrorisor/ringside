@@ -65,11 +65,16 @@ The `devnet` feature gives curves 0.5 virtual SOL (so a curve sells out for ~1.5
 
 ### Launch-day checklist
 
-**Decide before the audit build: program IDs.** Mainnet currently uses the same program IDs as devnet
-(`declare_id!` in both programs). The first deploy to an address needs only that program's keypair
-file, and these have lived on a development machine since devnet; anyone holding a copy could deploy
-to those addresses on mainnet first. Recommended: generate fresh program keypairs on a clean machine,
-build mainnet with those IDs, and freeze that commit for the auditors.
+**Program IDs (decided).** Mainnet has its own program IDs, separate from devnet's: fresh keypairs were
+generated offline on 2026-11-30. `ringside_launch` is `93SNU1SHESDHoMkHqyd24wy7NMnRSxJvvpvHWj3UEf7w` and
+`ringside_perps` is `FdgkU8W4pGfMHSxbL3ZAfAVmuKkP7vRogdZuF3NzRnLw` (the default `declare_id!` in both
+programs, `[programs.mainnet]` and `[programs.localnet]` in `Anchor.toml`). Devnet keeps its original IDs
+(`AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH` and `DsZ69w3q25nRmAzJCRBMLbwZWN6NyVbYipTWsCAUsg1F`), selected by
+the `devnet` feature. The keypair files stay offline: copy them from the offline backup into
+`target/deploy/ringside_launch-keypair.json` and `target/deploy/ringside_perps-keypair.json` only for the
+mainnet deploy, never commit them, and remove them afterwards. `scripts/mainnet.sh` refuses to continue
+unless both match. The committed IDLs are the mainnet build, so on devnet the client takes the addresses from
+`client/src/programids.ts` (the `NETWORK` env var, or `?network=` in the app), never from the IDL.
 
 Have ready:
 - **Deployer wallet:** about 15–20 SOL (both programs are ~1.5 MB; a deploy needs a temporary buffer

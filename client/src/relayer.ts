@@ -44,12 +44,13 @@ import {
 import { bigintJson, clientIp, decodeWire, quoteAndSimulate, refuse, rpcRetry, type Accepted, type Ix, type Refusal, type SimulationRpc } from "./txpolicy.js";
 import { createHash } from "node:crypto";
 import { detectCluster, resolveNetwork } from "./cluster.js";
+import { assertNetworkMatches, networkFromEnv, programIdsFromEnv } from "./programids.js";
 import { installLogRedaction } from "./logredact.js";
 
 export const PROGRAMS = {
   shieldedPool: address("ring1GaLCuJnkUMVkX2JeZLTTX17wKsV4fZmPVzXANW"),
   userRegistry: address("regy3WAeRXMYuMYxr5iK3Bf9Arr3PcxGxyzAddbiqDQ"),
-  perps: address(process.env.PERPS_PROGRAM_ID ?? "DsZ69w3q25nRmAzJCRBMLbwZWN6NyVbYipTWsCAUsg1F"),
+  perps: address(programIdsFromEnv().perps),
   token: address("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
   ata: address("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"),
   computeBudget: address("ComputeBudget111111111111111111111111111111"),
@@ -360,6 +361,7 @@ async function main() {
     process.exit(1);
   }
   if (net.warning) console.warn(`[relayer] WARNING: ${net.warning}`);
+  try { assertNetworkMatches(networkFromEnv(), net.network, "relayer"); } catch (e: any) { console.error(`[relayer] ${e.message} Refusing to start.`); process.exit(1); }
   const isMainnet = net.network === "mainnet";
   if (isMainnet && !SCREENING_URL) console.warn("[relayer] WARNING: mainnet without SCREENING_URL — sponsored accounts are not screened");
   const relayer = new Relayer(rpc as unknown as RelayerRpc, signer, {

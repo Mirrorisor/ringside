@@ -48,10 +48,12 @@ import { createHash } from "node:crypto";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import { PythPoster } from "./pyth.js";
 import { Monitor, FILL_LAG_SLOTS, LOW_SOL_LAMPORTS, STALE_PRICE_S, clearGone, crankConditions, pruneCleared, recordAttempt, stuckTier0, tier0Conditions, type Condition, type Failures } from "./monitor.js";
+import { assertNetworkMatches, networkFromEnv, programIdsFromEnv } from "./programids.js";
+import { detectCluster } from "./cluster.js";
 import { CREATOR_FEE_FORFEIT_SECONDS, LAUNCH_PROGRAM, type CurveState, decodeCurve, decodeFeeRecipient, CPMM_PROGRAM, canonicalPoolAddress, graduateMarketIx, launchPoolAddress, marketPoolAddress, migrateIx, priceAccounts, retireMarketIx } from "./graduation.js";
 import { installLogRedaction } from "./logredact.js";
 
-export const PERPS_PROGRAM = address(process.env.PERPS_PROGRAM_ID ?? "DsZ69w3q25nRmAzJCRBMLbwZWN6NyVbYipTWsCAUsg1F");
+export const PERPS_PROGRAM = address(programIdsFromEnv().perps);
 export const TOKEN_PROGRAM = address("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 export const ATA_PROGRAM = address("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 export const FILL_DELAY_SLOTS = 2n;
@@ -637,6 +639,7 @@ async function main() {
     process.exit(1);
   }
   const rpc = createSolanaRpc(rpcUrl);
+  try { assertNetworkMatches(networkFromEnv(), await detectCluster(() => rpc.getGenesisHash().send()), "keeper"); } catch (e: any) { console.error(`[keeper] ${e.message}`); process.exit(1); }
   const ws = createSolanaRpcSubscriptions(rpcUrl.replace(/^http/, "ws"));
   const secret = keyFile
     ? Uint8Array.from(JSON.parse((await import("node:fs")).readFileSync(keyFile, "utf8")))

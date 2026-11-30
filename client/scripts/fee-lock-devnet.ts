@@ -23,6 +23,10 @@ import { resolve } from "node:path";
 import anchor from "@coral-xyz/anchor";
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
 import { ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from "@solana/spl-token";
+import { programIds, withProgramAddress } from "../src/programids.js";
+
+/** devnet-only script: the committed IDL is the mainnet build, so its address is overridden. */
+const IDS = programIds("devnet");
 
 const { AnchorProvider, Program, Wallet, BN } = anchor;
 const ROOT = resolve(import.meta.dirname, "../..");
@@ -61,7 +65,7 @@ async function main() {
   const connection = new Connection(RPC_URL, { commitment: "confirmed" });
   const provider = new AnchorProvider(connection, new Wallet(payer), { commitment: "confirmed" });
   const idl = JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_launch.json"), "utf8"));
-  const launch = new Program(idl, provider) as any;
+  const launch = new Program(withProgramAddress(idl, IDS.launch), provider) as any;
   const global = pda([enc("global")], launch.programId);
   const g = await launch.account.global.fetch(global);
   console.log(`  creator ${payer.publicKey.toBase58()}, launch program ${launch.programId.toBase58()}`);

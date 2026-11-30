@@ -14,7 +14,11 @@ use anchor_lang::prelude::*;
 use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
 use ringside_launch::{raydium, Curve};
 
+// Devnet keeps its original program ID; every other build (mainnet, native tests) uses the mainnet one.
+#[cfg(feature = "devnet")]
 declare_id!("DsZ69w3q25nRmAzJCRBMLbwZWN6NyVbYipTWsCAUsg1F");
+#[cfg(not(feature = "devnet"))]
+declare_id!("FdgkU8W4pGfMHSxbL3ZAfAVmuKkP7vRogdZuF3NzRnLw");
 
 pub const BPS: u128 = 10_000;
 pub const TWAP_WINDOW_SLOTS: u64 = 750; // ~5 minutes

@@ -68,6 +68,7 @@ import {
   type SimulationRpc,
 } from "./txpolicy.js";
 import { detectCluster } from "./cluster.js";
+import { assertNetworkMatches, networkFromEnv } from "./programids.js";
 import { installLogRedaction } from "./logredact.js";
 
 export type { Accepted, Refusal };
@@ -729,6 +730,9 @@ async function main() {
     console.error(USAGE);
     process.exit(1);
   }
+
+  // The program IDs were resolved from NETWORK at import: the RPC must serve that cluster.
+  try { assertNetworkMatches(networkFromEnv(), await detectCluster(() => createSolanaRpc(RPC_URL).getGenesisHash().send()), "sponsor"); } catch (e: any) { console.error(`[sponsor] ${e.message}`); process.exit(1); }
 
   // Authentication: required, unless anonymous mode is switched on for devnet.
   let authenticate: Authenticator | undefined;

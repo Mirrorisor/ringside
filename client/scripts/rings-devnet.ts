@@ -20,6 +20,10 @@ import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transa
 import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync, getOrCreateAssociatedTokenAccount, mintTo, getAccount } from "@solana/spl-token";
 import { address } from "@solana/kit";
 import { connect, loadShieldedUser, relayerInfo, shieldIn, fundTradingAccount, shieldOut } from "../src/rings.js";
+import { programIds, withProgramAddress } from "../src/programids.js";
+
+/** devnet-only script: the committed IDL is the mainnet build, so its address is overridden. */
+const IDS = programIds("devnet");
 
 const { AnchorProvider, Program, Wallet, BN } = anchor;
 const ROOT = resolve(import.meta.dirname, "../..");
@@ -43,7 +47,7 @@ async function main() {
   const connection = new Connection(rpcUrl, "confirmed");
   const wallet = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(process.env.ANCHOR_WALLET!, "utf8"))));
   const provider = new AnchorProvider(connection, new Wallet(wallet), { commitment: "confirmed" });
-  const perps = new Program(JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_perps.json"), "utf8")), provider) as any;
+  const perps = new Program(withProgramAddress(JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_perps.json"), "utf8")), IDS.perps), provider) as any;
   const state = JSON.parse(readFileSync(resolve(ROOT, "devnet-deployment.json"), "utf8"));
   const usdcMint = new PublicKey(state.usdcMint);
   const mint = new PublicKey(state.lastMint);

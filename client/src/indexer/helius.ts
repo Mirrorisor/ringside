@@ -15,10 +15,11 @@
  * `normalizeTransaction` maps the latter onto the former, so everything
  * below, including the trader attribution rules, is shared.
  */
+import { programIdsFromEnv } from "../programids.js";
 import { LAMPORTS_PER_SOL, SOL_MINT, USDC_MINT } from "./types.js";
 import type { HeliusEnhancedTransaction, HeliusInstruction, HeliusParsedEvent, HeliusParsedInstruction, HeliusSwapEvent, Launch, ParsedTx, Quote, SolTransfer, Trade } from "./types.js";
 
-export const RINGSIDE_LAUNCH_PROGRAM = "AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH";
+export const RINGSIDE_LAUNCH_PROGRAM = programIdsFromEnv().launch;
 
 const ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const SIGNATURE_RE = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;

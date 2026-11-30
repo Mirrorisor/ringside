@@ -29,6 +29,21 @@ then
   echo "✗ The launch program still references Raydium's DEVNET program. Was the devnet feature left on?"
   exit 1
 fi
+# The mainnet program IDs. The keypair files live offline: copy them from the offline backup into target/deploy/
+# (never commit them) only for the mainnet deploy; the deploy commands below use them.
+declare -A MAINNET_ID=(
+  [ringside_launch]=93SNU1SHESDHoMkHqyd24wy7NMnRSxJvvpvHWj3UEf7w
+  [ringside_perps]=FdgkU8W4pGfMHSxbL3ZAfAVmuKkP7vRogdZuF3NzRnLw
+)
+for p in ringside_launch ringside_perps; do
+  have=$(solana address -k "target/deploy/$p-keypair.json" 2>/dev/null || true)
+  if [ "$have" != "${MAINNET_ID[$p]}" ]; then
+    echo "✗ target/deploy/$p-keypair.json is '${have:-missing}', expected ${MAINNET_ID[$p]}."
+    echo "  Copy the offline backups to target/deploy/ringside_launch-keypair.json and target/deploy/ringside_perps-keypair.json"
+    echo "  (never commit them), then re-run. anchor build creates a random keypair when none exists: delete that one first."
+    exit 1
+  fi
+done
 for p in ringside_launch ringside_perps; do
   printf "  %-16s %s  %s bytes\n" "$p" "$(solana address -k target/deploy/$p-keypair.json)" "$(stat -c%s target/deploy/$p.so)"
 done

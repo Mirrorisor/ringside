@@ -9,7 +9,11 @@ use anchor_lang::system_program;
 use anchor_spl::associated_token::AssociatedToken;
 use anchor_spl::token::{self, Mint, SetAuthority, Token, TokenAccount, Transfer};
 
+// Devnet keeps its original program ID; every other build (mainnet, native tests) uses the mainnet one.
+#[cfg(feature = "devnet")]
 declare_id!("AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH");
+#[cfg(not(feature = "devnet"))]
+declare_id!("93SNU1SHESDHoMkHqyd24wy7NMnRSxJvvpvHWj3UEf7w");
 
 pub const DECIMALS: u8 = 6;
 pub const ONE_TOKEN: u64 = 1_000_000;

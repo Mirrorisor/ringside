@@ -17,6 +17,7 @@ import { createSolanaRpc, fetchAddressesForLookupTables } from "@solana/kit";
 import { SqliteStore } from "../indexer/store.js";
 import { readFileSync } from "node:fs";
 import { hmacSessionAuth } from "../session.js";
+import { programIdsFromEnv, withProgramAddress } from "../programids.js";
 import { Jupiter, parseFeeAccounts } from "../trade/jupiter.js";
 import { type BuildDeps, cachedGenesisHash, cachedMintDecimals, meteoraPort, pumpPort } from "./build.js";
 import { confirmPending, rpcTxPort } from "./confirm.js";
@@ -57,7 +58,7 @@ export function startCopyService(social: SocialPort, indexer: SqliteStore, env: 
       return a ? { owner: a.owner.toBase58(), data: a.data } : null;
     }),
     // Perps: off unless RINGSIDE_COPY_PERPS=1; needs RINGSIDE_PERPS_IDL (path to target/idl/ringside_perps.json).
-    perps: perpsGateFromEnv(env) && env.RINGSIDE_PERPS_IDL ? perpsDeps(env.RINGSIDE_PERPS_IDL, rpcUrl) : undefined,
+    perps: perpsGateFromEnv(env) && env.RINGSIDE_PERPS_IDL ? perpsDeps(env.RINGSIDE_PERPS_IDL, rpcUrl, env) : undefined,
   };
   const tx = rpcTxPort(rpc as never);
   const sweep = setInterval(() => { confirmPending({ store, tx }).catch((e) => console.error(`[copy] confirm sweep: ${(e as Error).message}`)); }, 15_000);
@@ -76,8 +77,9 @@ export function startCopyService(social: SocialPort, indexer: SqliteStore, env: 
   return { server, store, engine };
 }
 
-function perpsDeps(idlPath: string, rpcUrl: string): NonNullable<BuildDeps["perps"]> {
-  const idl = JSON.parse(readFileSync(idlPath, "utf8"));
+function perpsDeps(idlPath: string, rpcUrl: string, env: NodeJS.ProcessEnv): NonNullable<BuildDeps["perps"]> {
+  // The committed IDL is the mainnet build: take the address from NETWORK, not from the file.
+  const idl = withProgramAddress(JSON.parse(readFileSync(idlPath, "utf8")), programIdsFromEnv(env).perps);
   const conn = new Connection(rpcUrl, "confirmed");
   return { idl, port: rpcPerpsPort(conn, idl), rpcUrl, enabled: true, genesisHash: cachedGenesisHash(() => conn.getGenesisHash()) };
 }

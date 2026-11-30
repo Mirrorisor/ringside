@@ -16,6 +16,10 @@ import anchor from "@coral-xyz/anchor";
 import { acceptablePrice } from "../src/perps/order.js";
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getOrCreateAssociatedTokenAccount, mintTo, getAccount } from "@solana/spl-token";
+import { programIds, withProgramAddress } from "../src/programids.js";
+
+/** devnet-only script: the committed IDL is the mainnet build, so its address is overridden. */
+const IDS = programIds("devnet");
 
 const { AnchorProvider, Program, Wallet, BN } = anchor;
 const ROOT = resolve(import.meta.dirname, "../..");
@@ -30,7 +34,7 @@ async function main() {
   const wallet = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(process.env.ANCHOR_WALLET!, "utf8"))));
   const connection = new Connection(url, { commitment: "confirmed" });
   const provider = new AnchorProvider(connection, new Wallet(wallet), { commitment: "confirmed" });
-  const perps = new Program(JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_perps.json"), "utf8")), provider) as any;
+  const perps = new Program(withProgramAddress(JSON.parse(readFileSync(resolve(ROOT, "target/idl/ringside_perps.json"), "utf8")), IDS.perps), provider) as any;
   const state = JSON.parse(readFileSync(resolve(ROOT, "devnet-deployment.json"), "utf8"));
   const usdcMint = new PublicKey(state.usdcMint);
   const mint = new PublicKey(state.lastMint);

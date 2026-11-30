@@ -25,9 +25,12 @@ import { readFileSync } from "node:fs";
 import {
   Connection, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction, sendAndConfirmTransaction,
 } from "@solana/web3.js";
+import { assertNetworkMatches, networkFromEnv, programIds, type Network } from "../src/programids.js";
+import { clusterOf } from "../src/cluster.js";
 
-const LAUNCH = new PublicKey("AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH");
-const PERPS = new PublicKey("DsZ69w3q25nRmAzJCRBMLbwZWN6NyVbYipTWsCAUsg1F");
+/** Set in main() from the RPC's genesis hash (NETWORK may name the cluster when the RPC cannot be identified). */
+let LAUNCH!: PublicKey;
+let PERPS!: PublicKey;
 /** 8 + INIT_SPACE (Curve with creator_fees_locked, Market with pool, grad_price_q64, vol_snap_slot, vol_snap_fees). Rust unit tests pin these numbers: keep them in step. */
 const CURVE_LEN = 1219;
 const MARKET_LEN = 292;
@@ -89,6 +92,13 @@ async function resizeAll(label: string, program: PublicKey, accountName: string,
 }
 
 async function main() {
+  const detected = clusterOf(await conn.getGenesisHash().catch(() => undefined));
+  const network: Network = detected !== "unknown" ? detected : networkFromEnv();
+  if (process.env.NETWORK) assertNetworkMatches(networkFromEnv(), detected, "resize-accounts"); // the RPC decides; a contradicting NETWORK is an error
+  const ids = programIds(network);
+  LAUNCH = new PublicKey(ids.launch);
+  PERPS = new PublicKey(ids.perps);
+  console.log(`network ${network}${detected === "unknown" ? " (from NETWORK; RPC cluster not identified)" : ""}`);
   console.log(`payer ${payer.publicKey.toBase58()}`);
   const left =
     (await resizeAll("curves", LAUNCH, "Curve", "resize_curve", CURVE_LEN)) +

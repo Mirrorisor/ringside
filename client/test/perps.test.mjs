@@ -11,6 +11,7 @@ import {
   BPS, DEFAULT_SLIPPAGE_BPS, GROSS_CAP_MULT, MAX_SLIPPAGE_BPS, acceptablePrice, netOfFees, poolFeeTotal, poolTwapObs, poolTwapX32, slippageBpsFromPercent, buildOrderInstruction, caps, checkIncreaseCaps, curvePda, decodeMarket, decodePerpEvents, decodePosition,
   decodeVault, fundingOwed, marketPda, projectedFundingIndex, maxSizeForCollateral, oiCap, orderPda, perpsCoders, positionPda, tierParams, vaultPda, vaultUsdcPda,
 } from "../dist/perps/index.js";
+import { PROGRAM_IDS, programIds, withProgramAddress } from "../dist/programids.js";
 import { buildIntent, BuildError, cachedGenesisHash, cachedMintDecimals } from "../dist/copy/build.js";
 import { describeBuilt } from "../dist/appcheck.js";
 import { createCopyEngine } from "../dist/copy/engine.js";
@@ -19,10 +20,12 @@ import { decodePerpEvents as copyDecode } from "../dist/copy/perps.js";
 
 const IDL_PATH = join(import.meta.dirname, "../../target/idl/ringside_perps.json");
 const HAVE_IDL = existsSync(IDL_PATH);
-const idl = HAVE_IDL ? JSON.parse(readFileSync(IDL_PATH, "utf8")) : null;
+// The committed IDL is the mainnet build and the regenerated one differs from the old devnet file: pin the address explicitly.
+const rawIdl = HAVE_IDL ? JSON.parse(readFileSync(IDL_PATH, "utf8")) : null;
+const idl = HAVE_IDL ? withProgramAddress(rawIdl, PROGRAM_IDS.devnet.perps) : null;
 const opts = { skip: HAVE_IDL ? false : "target/idl/ringside_perps.json is not present (gitignored; build or copy it in)" };
 
-const PERPS = new PublicKey("DsZ69w3q25nRmAzJCRBMLbwZWN6NyVbYipTWsCAUsg1F");
+const PERPS = new PublicKey(PROGRAM_IDS.devnet.perps);
 const k = (n) => new PublicKey(Uint8Array.from({ length: 32 }, (_, i) => (i === 0 ? n : 7)));
 const MINT = k(1), TRADER = k(2), USDC_MINT = k(3), RELAYER = k(4);
 const seedsPda = (seeds, p = PERPS) => PublicKey.findProgramAddressSync(seeds, p)[0];
@@ -41,6 +44,19 @@ test("PDAs use the program's seeds (lib.rs SEED_* and the Accounts structs)", ()
   assert.notEqual(positionPda(PERPS, TRADER, market, 0).toBase58(), positionPda(PERPS, TRADER, market, 1).toBase58());
   const LAUNCH = k(9);
   assert.equal(curvePda(LAUNCH, MINT).toBase58(), seedsPda([Buffer.from("curve"), MINT.toBuffer()], LAUNCH).toBase58());
+});
+
+test("PDAs and the order instruction follow the network's program ID (devnet and mainnet)", opts, () => {
+  assert.notEqual(PROGRAM_IDS.devnet.perps, PROGRAM_IDS.mainnet.perps);
+  for (const net of ["devnet", "mainnet"]) {
+    const perps = new PublicKey(programIds(net).perps);
+    assert.equal(vaultPda(perps).toBase58(), seedsPda([Buffer.from("vault")], perps).toBase58());
+    assert.equal(marketPda(perps, MINT).toBase58(), seedsPda([Buffer.from("market"), MINT.toBuffer()], perps).toBase58());
+    const ix = buildOrderInstruction({ idl: withProgramAddress(rawIdl, perps.toBase58()), action: "open", trader: TRADER, payer: RELAYER, mint: MINT, side: 1, usdcMint: USDC_MINT, collateral: 5_000_000n, sizeUsd: 20_000_000n, acceptablePriceQ64: 1n });
+    assert.equal(ix.programId.toBase58(), perps.toBase58(), `${net} order targets that network's program`);
+    assert.equal(ix.keys[4].pubkey.toBase58(), marketPda(perps, MINT).toBase58(), `${net} market PDA`);
+  }
+  assert.notEqual(marketPda(new PublicKey(PROGRAM_IDS.devnet.perps), MINT).toBase58(), marketPda(new PublicKey(PROGRAM_IDS.mainnet.perps), MINT).toBase58());
 });
 
 // ---- tiers and caps --------------------------------------------------------------------------
