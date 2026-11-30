@@ -189,7 +189,7 @@ A **simulation**: perps and an LP vault on every real launchpad token, traded wi
 | `PAPER_MAX_POSITIONS` / `PAPER_MIN_SIZE_USDC` | `20` / `1` | Open positions per wallet; smallest order |
 | `PAPER_CRANK_MS` | `5000` | Crank interval |
 | `PAPER_RPC_URL` | public RPC of `NETWORK` | Where curves and pools are read; use a provider that allows `getProgramAccounts` |
-| `PAPER_CAP_MULT` | `1` | Integer. Multiplies every market's open-interest cap in PAPER only, so devnet's tiny curves (0.5 virtual SOL, caps of a few dollars) accept realistic sizes. The social service refuses to start with a value above 1 on mainnet. Shown in `/paper/status` and as a "caps ×N (devnet test)" note on the ticket. `GET /paper/markets/:mint` returns `room` (the largest size you can open per side and which limit binds: market cap, your share, skew). |
+| `PAPER_CAP_MULT` | `1` | Integer. Multiplies every market's open-interest cap in PAPER only, so devnet's tiny curves (0.5 virtual SOL, caps of a few dollars) accept realistic sizes. The social service refuses to start with a value above 1 unless `PAPER_RPC_URL` is proven to be devnet by its genesis hash, and refuses any `NETWORK` that disagrees with the RPC. Shown in `/paper/status` and as a "caps ×N (devnet test)" note on the ticket. `GET /paper/markets/:mint` returns `room` (the largest size you can open per side and which limit binds: market cap, your share, skew). |
 | `PAPER_RPC_MAX_RPS` / `PAPER_FULL_REFRESH_MS` / `PAPER_DISCOVERY_MS` | `8` / `60000` / `60000` | RPC call rate; how often every token is re-read (markets with positions are read every crank); how long the token list is reused |
 | `PAPER_SOL_USD` | unset | Fallback SOL/USD when Pyth and Hermes are unavailable (unset: opens pause until Pyth is fresh) |
 
