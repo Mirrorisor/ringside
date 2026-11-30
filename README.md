@@ -52,6 +52,18 @@ anchor build -- --features devnet                  # SBF build (Anchor 0.31.1); 
 
 The `devnet` feature gives curves 0.5 virtual SOL (so a curve sells out for ~1.5 SOL), uses Raydium's devnet program and config, and allows larger caps for testing. Build without it for mainnet.
 
+## Memecoin backtest
+
+Replays real memecoin minute candles through the paper perps engine (`client/src/paper/engine.ts`) to see what the caps allow: position sizes over a coin's life, how often the +-15% band clamps or a market goes reduce-only or warming, liquidations and ADL, and LP vault P&L and worst drawdown against simple trader strategies (momentum, dip-buyer, shorter-of-pumps, random). Run from `~/ringside/client` (WSL):
+
+```sh
+npx tsx scripts/memecoin-fetch.ts --pools 30 --hours 72 --out memecoins.json                      # needs internet; GeckoTerminal free API, ~2.1 s per call
+npx tsx scripts/memecoin-backtest.ts --in memecoins.json --cap-mult 1 --report backtest-report.md  # offline; also try --cap-mult 60
+npx tsx scripts/memecoin-backtest.ts --synthetic 20                                                # smoke run on generated pump-and-dump data
+```
+
+The fetcher was written without internet access and has only been tested against hand-written fixtures of GeckoTerminal's documented v2 response shape; if it fails, the error names the missing field. Only SOL-quoted pools are kept. Pass `--sol-usd` (the fetch prints the SOL price it saw) to size the caps at that price. The backtest uses one fresh vault per coin; its header in `client/src/paper/backtest.ts` lists the modelling and its limits. Output is a per-coin table, a totals section and the markdown report.
+
 ## Devnet
 
 - `bash scripts/devnet.sh` — first-time setup: toolchain, wallet, build, deploy, smoke test.
