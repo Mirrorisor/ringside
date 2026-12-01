@@ -6,7 +6,7 @@
  * sign-in message (a free signature). Markets and prices come from the social backend's /social/paper API.
  */
 import "./polyfills";
-import { createPaperUi } from "./paper/ui";
+import { createPaperUi, icon, paperBadge } from "./paper/ui";
 import { probePaper } from "./paper/api";
 import { clearToken, type Signer } from "./social/auth";
 import { clear, h, shortAddr } from "./social/dom";
@@ -53,14 +53,16 @@ const signer: Signer = {
 // ---------------------------------------------------------------------------
 // Page
 // ---------------------------------------------------------------------------
-const paperUi = createPaperUi({ signer, getMint: () => null });
+const paperUi = createPaperUi({ signer, getMint: () => null, onChange: () => paintBadge() });
 $("paperBox").append(paperUi.ticket);
 $("paperPosHost").append(paperUi.posCard);
 
 const connectBtn = $("connect") as HTMLButtonElement;
-const prompt = h("div", { class: "card", id: "connectPrompt" });
+$("hdrPill").append(paperBadge());
+const prompt = h("div", { class: "card connect", id: "connectPrompt" });
 $("paperBox").before(prompt);
-let view: "trade" | "paper" = "trade";
+type View = "trade" | "positions" | "leaders" | "vault";
+let view: View = "trade";
 let renderId = 0;
 
 function drawPrompt(msg = "") {
@@ -68,9 +70,9 @@ function drawPrompt(msg = "") {
   prompt.hidden = !!external;
   if (external) return;
   const wallets = usable();
-  prompt.append(h("h3", null, "Paper perps"),
-    h("p", { class: "muted" }, "Trade simulated perpetuals on real memecoin pools with paper USDC. Connect a Solana wallet and sign one free message to sign in. No transaction is ever sent and nothing real is at stake."));
-  for (const w of wallets) prompt.append(h("button", { class: "primary", style: "width:100%;margin-top:8px", onclick: () => void connect(w) }, `Connect ${w.name}`));
+  prompt.append(h("h3", null, "Connect a wallet to start paper trading"),
+    h("p", { class: "muted" }, "Trade simulated perpetuals on real memecoin pools and majors with paper USDC. You sign one free message to sign in. No transaction is ever sent and nothing real is at stake."));
+  for (const w of wallets) prompt.append(h("button", { class: "primary wide", style: "margin-top:12px", onclick: () => void connect(w) }, `Connect ${w.name}`));
   if (!wallets.length && !mwaPending) prompt.append(noWalletHelp());
   if (msg) prompt.append(h("p", { class: "err", role: "alert" }, msg));
 }
@@ -78,18 +80,17 @@ function drawPrompt(msg = "") {
 // ---------------------------------------------------------------------------
 // No wallet found: on a phone, open the page inside a wallet app; on a desktop, install an extension.
 // ---------------------------------------------------------------------------
-const linkStyle = "display:block;box-sizing:border-box;width:100%;margin-top:8px;min-height:42px;line-height:40px;text-align:center;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:inherit;font-weight:600;text-decoration:none";
 const WORKS_WITH = "Works with Phantom, Solflare, Backpack, Jupiter, OKX and any Wallet Standard wallet.";
 
 function noWalletHelp(): HTMLElement {
   const box = h("div", { id: "noWallet", style: "margin-top:8px" });
   if (isMobileUA(navigator.userAgent)) {
     box.append(h("p", { style: "margin:0 0 4px" }, "Open this page in your wallet app:"));
-    for (const l of openInLinks(location)) box.append(h("a", { class: "open-in", style: linkStyle, href: l.href, rel: "noopener noreferrer" }, `Open in ${l.name}`));
+    for (const l of openInLinks(location)) box.append(h("a", { class: "open-in btn wide", href: l.href, rel: "noopener noreferrer" }, `Open in ${l.name}`));
     box.append(jupiterRow());
   } else {
     box.append(h("p", { style: "margin:0 0 4px" }, "Install a Solana wallet extension, then refresh:"));
-    for (const l of INSTALL_LINKS) box.append(h("a", { class: "install", style: linkStyle, href: l.href, target: "_blank", rel: "noopener noreferrer" }, l.name));
+    for (const l of INSTALL_LINKS) box.append(h("a", { class: "install btn wide", href: l.href, target: "_blank", rel: "noopener noreferrer" }, l.name));
   }
   box.append(h("p", { class: "muted", style: "margin:10px 0 0" }, WORKS_WITH));
   return box;
@@ -100,7 +101,7 @@ function jupiterRow(): HTMLElement {
   const addr = pageUrl(location);
   const input = h("input", { type: "text", readonly: true, value: addr, "aria-label": "This page's address", style: "margin-top:6px" }) as HTMLInputElement;
   const note = h("span", { class: "muted", role: "status" });
-  const copy = h("button", { style: "width:100%;margin-top:6px", onclick: () => void copyAddr(addr, input, note) }, "Copy link");
+  const copy = h("button", { class: "wide", style: "margin-top:6px", onclick: () => void copyAddr(addr, input, note) }, "Copy link");
   return h("div", { id: "jupiterRow", style: "margin-top:12px" },
     h("b", null, "Jupiter Mobile"),
     h("p", { class: "muted", style: "margin:2px 0 0" }, "Open Jupiter Mobile → globe icon → paste this address"),
@@ -158,10 +159,11 @@ function disconnect() {
 }
 function afterWalletChange() {
   connectBtn.textContent = external ? `${shortAddr(external.account.address)} · disconnect` : "Connect wallet";
+  paintBadge();
   drawPrompt();
   paperUi.setVisible(!!external);
   void paperUi.refresh();
-  if (view === "paper") void renderPaperTab();
+  if (view === "leaders" || view === "vault") void renderPaperTab();
 }
 connectBtn.addEventListener("click", () => {
   if (external) return disconnect();
@@ -170,15 +172,22 @@ connectBtn.addEventListener("click", () => {
   else { show("trade"); drawPrompt(); }
 });
 
-// Tabs: the trade ticket and the Paper screens (vault, leaderboard, stats). The Feed, Leaders and Copy tabs do not exist here.
+// Tabs: Trade, Positions, Leaders, Vault. A fixed bar at the bottom on phones, a row at the top on desktop (where positions sit beside the ticket).
 const tabs = $("tabs");
-for (const [id, label] of [["trade", "Trade"], ["paper", "Leaderboard & vault"]] as const) tabs.append(h("button", { "data-tab": id, "aria-pressed": "false", onclick: () => show(id) }, label));
-function show(v: "trade" | "paper") {
+const TABS: [View, string][] = [["trade", "Trade"], ["positions", "Positions"], ["leaders", "Leaders"], ["vault", "Vault"]];
+const posBadge = h("span", { class: "badge", hidden: true });
+for (const [id, label] of TABS) tabs.append(h("button", { "data-tab": id, "aria-pressed": "false", onclick: () => show(id) }, icon(id, 22), h("span", null, label), id === "positions" ? posBadge : null));
+function paintBadge() { const n = paperUi.positionCount; posBadge.textContent = String(n); posBadge.hidden = !n; }
+function show(v: View) {
   view = v;
-  ($("trade") as HTMLElement).hidden = v !== "trade";
-  ($("social") as HTMLElement).hidden = v !== "paper";
+  const onTrade = v === "trade" || v === "positions";
+  const trade = $("trade") as HTMLElement;
+  trade.hidden = !onTrade; trade.setAttribute("data-view", v);
+  ($("social") as HTMLElement).hidden = onTrade;
   for (const b of Array.from(tabs.children)) b.setAttribute("aria-pressed", String(b.getAttribute("data-tab") === v));
-  if (v === "paper") void renderPaperTab();
+  document.documentElement.setAttribute("data-view", v);
+  window.scrollTo?.(0, 0);
+  if (!onTrade) void renderPaperTab();
 }
 async function renderPaperTab() {
   const box = $("social"), id = ++renderId;
@@ -186,7 +195,7 @@ async function renderPaperTab() {
   if (!external) { box.append(h("div", { class: "card" }, h("p", { class: "muted" }, "Connect a wallet to see the paper leaderboard and vault."))); return; }
   const inner = h("div", { class: "pane" });
   box.append(inner);
-  try { await paperUi.tabView(inner, () => id === renderId, () => { clear(inner); void renderPaperTab(); }); }
+  try { await paperUi.tabView(inner, () => id === renderId, () => { clear(inner); void renderPaperTab(); }, view === "vault" ? "vault" : "leaders"); }
   catch (e) { if (id === renderId) inner.append(h("p", { class: "err", role: "alert" }, (e as Error).message || "Could not load paper data.")); }
 }
 

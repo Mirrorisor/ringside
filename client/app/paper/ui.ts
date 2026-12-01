@@ -2,7 +2,7 @@ import { clear, h as hh, shortAddr } from "../social/dom";
 import { signIn, signedIn, type Signer } from "../social/auth";
 import { PaperApiError, paperApi } from "./api";
 import {
-  bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtPrice, fmtSol, fmtUsd, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, unitLabel, usdcToString, type PriceUnit,
+  bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtPrice, fmtUsd, levelFromPct, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, unitLabel, usdcToString, type PriceUnit,
 } from "../../src/paper/view";
 import { triggerProblem } from "../../src/paper/triggers";
 import { cardFileName, drawPnlCard, xIntentUrl, type CardCanvas, type PnlCardInput } from "../../src/paper/pnlcard";
@@ -15,17 +15,38 @@ const errMsg = (e: unknown) => (e instanceof PaperApiError ? (e.code === "levera
 const asArr = (v: unknown): Json[] => (Array.isArray(v) ? (v as Json[]) : []);
 const str = (v: unknown): string => (typeof v === "string" ? v : typeof v === "number" ? String(v) : "");
 const cls = (s: string | number) => (Number(s) > 0 ? "up" : Number(s) < 0 ? "down" : "");
+const mono = (t: string | number, c = "") => h("span", { class: `mono ${c}`.trim() }, t);
 
+/** The PAPER label: a compact pill. The long wording is hidden on phones (the header pill is always visible there). */
 export const BADGE_TEXT = "PAPER — simulated, no real money";
-export const paperBadge = () => h("span", { class: "pbadge", title: "Paper trading only. No deposits, no prizes." }, BADGE_TEXT);
+export const paperBadge = () => h("span", { class: "pbadge", title: "Paper trading only. No deposits, no prizes." }, h("span", null, "PAPER"), h("span", { class: "pb-l" }, "\u00a0— simulated, no real money"));
+
+// ---- small SVG icons (built with createElementNS; no innerHTML) --------------------------------------------------------
+const ICONS = {
+  trade: "M3 17l6-6 4 4 8-8M15 7h6v6", positions: "M12 3l9 5-9 5-9-5 9-5zM3 13l9 5 9-5", leaders: "M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0V4zM7 6H4v2a3 3 0 0 0 3 3M17 6h3v2a3 3 0 0 1-3 3",
+  vault: "M3 20h18M5 10v10M19 10v10M9 14v6M15 14v6M12 3l9 5H3l9-5z", back: "M15 5l-7 7 7 7", close: "M6 6l12 12M18 6L6 18", chev: "M6 9l6 6 6-6", search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-5-5",
+} as const;
+export function icon(name: keyof typeof ICONS, size = 22): SVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const s = document.createElementNS(ns, "svg");
+  for (const [k, v] of Object.entries({ viewBox: "0 0 24 24", width: String(size), height: String(size), fill: "none", stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true", focusable: "false" })) s.setAttribute(k, v);
+  const p = document.createElementNS(ns, "path"); p.setAttribute("d", ICONS[name]); s.append(p);
+  return s;
+}
+/** A generated token avatar: a colour from the symbol and its first letters. (Markets carry no image metadata.) */
+export function tokenAvatar(symbol: string, size = 40): HTMLElement {
+  let hash = 0; for (const c of symbol) hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
+  const hue = hash % 360;
+  return h("span", { class: "tav", "aria-hidden": "true", style: `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.38)}px;background:hsl(${hue} 55% 22%);color:hsl(${hue} 95% 82%);border-color:hsl(${hue} 55% 34%)` }, (symbol.replace(/[^A-Za-z0-9]/g, "").slice(0, 2) || "?").toUpperCase());
+}
 
 export const venueName = (v: unknown): string => (v === "pumpswap" ? "PumpSwap" : v === "raydium-cpswap" ? "Raydium CP-Swap" : str(v));
 /** Small tag for an external market ("external · PumpSwap"); null for a Ringside launch. */
-export const externalTag = (m: Json | null | undefined): HTMLElement | null => (m?.external === true ? h("span", { class: "pbadge", style: "margin-left:6px;font-size:10px;padding:0 6px", title: "A real pool's price, not a Ringside launch" }, `external · ${venueName(m.venue)}`) : null);
+export const externalTag = (m: Json | null | undefined): HTMLElement | null => (m?.external === true ? h("span", { class: "pbadge tag2", title: "A real pool's price, not a Ringside launch" }, `external · ${venueName(m.venue)}`) : null);
 /** The sentence the ticket shows for an external market. */
 export const externalNote = (m: Json | null | undefined): string => (m?.external === true ? `Simulated on a real ${venueName(m.venue)} pool's price; not a Ringside launch.` : "");
 /** Tag for a Hyperliquid market. */
-export const hlTag = (m: Json | null | undefined): HTMLElement | null => (m?.hyperliquid === true ? h("span", { class: "pbadge", style: "margin-left:6px;font-size:10px;padding:0 6px", title: "Hyperliquid's price, not a Ringside launch" }, "Hyperliquid") : null);
+export const hlTag = (m: Json | null | undefined): HTMLElement | null => (m?.hyperliquid === true ? h("span", { class: "pbadge tag2", title: "Hyperliquid's price, not a Ringside launch" }, "Hyperliquid") : null);
 /** The tag for an external pool market or a Hyperliquid market; null for a Ringside launch. */
 export const marketTag = (m: Json | null | undefined): HTMLElement | null => hlTag(m) ?? externalTag(m);
 /** The sentence the ticket shows for a market that is not a Ringside launch. */
@@ -36,6 +57,56 @@ const decOf = (m: Json | null | undefined): PriceUnit => (m?.quote === "usd" ? "
 const marketMaxLeverage = (m: Json): number => { const v = Number(m.limits?.maxLeverage); return Number.isFinite(v) && v >= 1 ? v : tierMaxLeverage(Number(m.tier ?? 0)); };
 /** A price in the unit of `m`, ready to show. */
 const px = (q: unknown, m: Json | null | undefined): string => fmtPrice(q64ToSolPerToken(str(q), decOf(m)), decOf(m));
+/** A headline price: "$65,000.00" for a USD market, "0.0004123 SOL" for a token priced in SOL. */
+const headPx = (q: unknown, m: Json | null | undefined): string => { const t = px(q, m); return t === "–" ? t : decOf(m) === "usd" ? `$${t}` : `${t} SOL`; };
+const symOf = (m: Json | null | undefined): string => (m ? str(m.symbol) || shortAddr(str(m.mint)) : "");
+const pctText = (v: number, d = 2): string => (Number.isFinite(v) ? `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(d)}%` : "–");
+
+// ---- price samples (the paper API has no price history: the page keeps the marks it polls, so charts fill in while it is open) ----
+interface Sample { t: number; v: number }
+const SAMPLES = new Map<string, Sample[]>();
+const MAX_SAMPLES = 2000;
+function noteMarket(m: Json | null | undefined) {
+  if (!m || !m.markQ64) return;
+  const v = q64ToSolPerToken(str(m.markQ64), decOf(m));
+  if (!(v > 0)) return;
+  const k = str(m.mint), a = SAMPLES.get(k) ?? [], now = Date.now();
+  if (a.length && now - a[a.length - 1].t < 1_000) a[a.length - 1] = { t: now, v }; else a.push({ t: now, v });
+  if (a.length > MAX_SAMPLES) a.splice(0, a.length - MAX_SAMPLES);
+  SAMPLES.set(k, a);
+}
+const TFS = [["5m", "5m", 300_000], ["1h", "1h", 3_600_000], ["all", "Since open", Infinity]] as const;
+type Tf = (typeof TFS)[number][0];
+const window_ = (mint: string, tf: Tf): Sample[] => { const span = TFS.find((x) => x[0] === tf)![2], a = SAMPLES.get(mint) ?? [], from = Date.now() - span; return a.filter((s) => s.t >= from); };
+/** Percent change across the samples (first to last); NaN with fewer than two. */
+const changeOf = (a: Sample[]): number => (a.length >= 2 && a[0].v > 0 ? ((a[a.length - 1].v / a[0].v) - 1) * 100 : NaN);
+
+/** Line + area chart on a canvas (no chart library). Green when the window is up, red when down. */
+function drawChart(cv: HTMLCanvasElement, pts: Sample[]) {
+  const w = cv.clientWidth, ht = cv.clientHeight;
+  if (!w || !ht) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  cv.width = Math.round(w * dpr); cv.height = Math.round(ht * dpr);
+  const g = cv.getContext("2d");
+  if (!g) return;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, ht);
+  if (pts.length < 2) return;
+  const vs = pts.map((p) => p.v); let lo = Math.min(...vs), hi = Math.max(...vs);
+  if (hi - lo < hi * 1e-6) { lo -= hi * 0.002; hi += hi * 0.002; }
+  const padT = 14, padB = 14, t0 = pts[0].t, t1 = pts[pts.length - 1].t, span = Math.max(1, t1 - t0);
+  const X = (t: number) => ((t - t0) / span) * (w - 8) + 2, Y = (v: number) => padT + (1 - (v - lo) / (hi - lo)) * (ht - padT - padB);
+  const up = pts[pts.length - 1].v >= pts[0].v, col = up ? "57,255,136" : "255,77,109";
+  g.strokeStyle = "rgba(255,255,255,.07)"; g.lineWidth = 1; g.setLineDash([3, 5]);
+  g.beginPath(); g.moveTo(0, Y(pts[0].v)); g.lineTo(w, Y(pts[0].v)); g.stroke(); g.setLineDash([]);
+  const grad = g.createLinearGradient(0, 0, 0, ht); grad.addColorStop(0, `rgba(${col},.28)`); grad.addColorStop(1, `rgba(${col},0)`);
+  g.beginPath(); pts.forEach((p, i) => (i ? g.lineTo(X(p.t), Y(p.v)) : g.moveTo(X(p.t), Y(p.v))));
+  g.lineTo(X(t1), ht); g.lineTo(X(t0), ht); g.closePath(); g.fillStyle = grad; g.fill();
+  g.beginPath(); pts.forEach((p, i) => (i ? g.lineTo(X(p.t), Y(p.v)) : g.moveTo(X(p.t), Y(p.v))));
+  g.strokeStyle = `rgb(${col})`; g.lineWidth = 2; g.lineJoin = "round"; g.stroke();
+  const lx = X(t1), ly = Y(pts[pts.length - 1].v);
+  g.beginPath(); g.arc(lx, ly, 6, 0, Math.PI * 2); g.fillStyle = `rgba(${col},.25)`; g.fill();
+  g.beginPath(); g.arc(lx, ly, 3, 0, Math.PI * 2); g.fillStyle = `rgb(${col})`; g.fill();
+}
 
 export interface PaperDeps { signer: Signer; getMint: () => string | null; onChange?: () => void }
 
@@ -43,135 +114,255 @@ export interface PaperDeps { signer: Signer; getMint: () => string | null; onCha
 function gate(box: HTMLElement, signer: Signer, again: () => void): boolean {
   if (signedIn(signer)) return true;
   const out = h("p", { class: "err", role: "alert" });
-  const btn = h("button", { class: "primary", onclick: async () => {
+  const btn = h("button", { class: "primary", style: "width:100%", onclick: async () => {
     (btn as HTMLButtonElement).disabled = true; out.textContent = "";
     try { await signIn(signer); again(); } catch (e) { out.textContent = errMsg(e); (btn as HTMLButtonElement).disabled = false; }
   } }, `Sign in as ${shortAddr(signer.address())}`);
-  box.append(h("div", null, h("p", { class: "muted" }, "Sign in with your wallet to use paper trading. It is a free signature; no transaction is sent and nothing real is at stake."), btn, out));
+  box.append(h("div", { class: "gate pt-card" }, h("h3", null, "Sign in to start paper trading"), h("p", { class: "muted" }, "It is one free signature from your wallet. No transaction is sent and nothing real is at stake."), btn, out));
   return false;
 }
 
-function table(headers: string[], rows: (string | number | HTMLElement | null)[][], numFrom = 1): HTMLElement {
-  return h("div", { class: "scroll" }, h("table", null,
-    h("thead", null, h("tr", null, ...headers.map((t, i) => h("th", { class: i >= numFrom ? "n" : "" }, t)))),
-    h("tbody", null, ...rows.map((r) => h("tr", null, ...r.map((c, i) => h("td", { class: i >= numFrom ? "n" : "" }, c)))))));
-}
-const kv = (rows: [string, string | HTMLElement][]) => h("div", { class: "rows" }, ...rows.map(([k, v]) => h("div", null, h("span", null, k), h("span", null, v))));
+const kv = (rows: [string, string | HTMLElement][]) => h("div", { class: "rows" }, ...rows.map(([k, v]) => h("div", null, h("span", null, k), h("span", { class: "mono" }, v))));
 
-/** The paper ticket (Paper perp tab), the positions panel and the account strip, plus the top-level Paper tab. */
+/** The paper ticket, the positions panel and the account strip, plus the leaderboard / vault screens. */
 export function createPaperUi(deps: PaperDeps) {
   const { signer } = deps;
   let account: Json | null = null;
   let market: Json | null = null;
   let marketMint: string | null = null;
-  /** A market picked from the search box (a Ringside launch or an external pool); cleared when the main token selection changes. */
+  /** The market row last tapped, shown in the header while the full market loads. */
+  let hint: Json | null = null;
+  /** A market picked from the list (a Ringside launch, an external pool or a Hyperliquid coin); cleared when the main token selection changes. */
   let picked: string | null = null;
   let lastMain: string | null = deps.getMint();
   const currentMint = (): string | null => picked ?? deps.getMint();
   let side: "long" | "short" = "long";
   let orderType: "market" | "limit" = "market";
-  /** The caller's open limit orders, and the stop-loss / take-profit being edited per position (kept across the 5 s redraws). */
+  let tf: Tf = "all";
+  /** The caller's open limit orders. */
   let orders: Json[] = [];
   let closedTrades: Json[] = [];
-  const editState = new Map<string, { sl: string; tp: string }>();
-  let editingKey: string | null = null;
   let busy = false;
-  let timer: number | undefined;
+  let timer: number | undefined, mTimer: number | undefined;
   let visible = false;
+  let lastPx = new Map<string, number>();
+
+  // ---- toast ----------------------------------------------------------------------------------------------------
+  let toastEl: HTMLElement | null = null, toastTimer: number | undefined;
+  function toast(text: string, bad = false) {
+    toastEl?.remove(); window.clearTimeout(toastTimer);
+    toastEl = h("div", { class: `toast${bad ? " bad" : ""}`, role: bad ? "alert" : "status", "data-toast": "" }, text);
+    document.body.append(toastEl);
+    toastTimer = window.setTimeout(() => { toastEl?.remove(); toastEl = null; }, 4_000);
+  }
 
   // ---- ticket ---------------------------------------------------------------------------------------------------
   const ticket = h("div", { id: "paperTicket", hidden: true });
-  const msg = h("p", { class: "muted", style: "min-height:20px;margin:6px 0 0", role: "status" });
-  const setMsg = (t: string, bad = false) => { msg.textContent = t; msg.className = bad ? "err" : "muted"; };
+  const msg = h("p", { class: "muted msg", role: "status" });
+  const setMsg = (t: string, bad = false) => { msg.textContent = t; msg.className = bad ? "err msg" : "muted msg"; };
+  /** Outcome of an action. Successes also pop a toast; failures from outside the ticket (positions tab) do too, since the inline text is not on screen there. */
+  const notify = (t: string, bad = false, fromTicket = false) => { setMsg(t, bad); if (!bad || !fromTicket) toast(t, bad); };
   const gateBox = h("div");
   const form = h("div", { hidden: true });
-  const acct = h("div", { class: "rows" });
-  const longB = h("button", { "aria-pressed": "true", onclick: () => { side = "long"; drawTicket(); } }, "Long");
-  const shortB = h("button", { "aria-pressed": "false", onclick: () => { side = "short"; drawTicket(); } }, "Short");
+
+  // market header + chart
+  const mhAv = h("span", { class: "mh-av" }), mhSym = h("span", { class: "mh-symt" }), mhTags = h("span", { class: "mh-tags" });
+  const mhPrice = h("div", { class: "mh-price mono", id: "pPrice" }, "–"), mhChg = h("span", { class: "chg mono" }, "–");
+  const backB = h("button", { class: "iconbtn", "aria-label": "Back to the market list", onclick: () => goHome() }, icon("back"));
+  const marketBtn = h("button", { id: "pMarketBtn", class: "mh-sym", "aria-haspopup": "dialog", "aria-label": "Switch market", onclick: () => openSheet() },
+    mhAv, h("span", { class: "mh-col" }, h("span", { class: "mh-line" }, mhSym, icon("chev", 18)), mhTags));
+  const marketHead = h("div", { class: "pt-card mh" }, h("div", { class: "mh-top" }, backB, marketBtn),
+    h("div", { class: "mh-px" }, mhPrice, h("div", { class: "mh-chg" }, mhChg, h("span", { class: "k" }, "since open"))));
+  const cv = h("canvas", { class: "chart-cv", role: "img", "aria-label": "Recent price chart" }) as HTMLCanvasElement;
+  const chartNote = h("p", { class: "chart-note muted" }, "The chart fills in while this page is open.");
+  const chartHL = h("div", { class: "chart-hl mono" });
+  const tfBtns = TFS.map(([id, label]) => h("button", { class: "chip sm", "aria-pressed": String(id === tf), "data-tf": id, onclick: () => { tf = id; drawChartNow(); } }, label));
+  const chartCard = h("div", { class: "pt-card chart" }, h("div", { class: "chart-box" }, cv, chartNote), h("div", { class: "chart-foot" }, chartHL, h("div", { class: "chips tight" }, ...tfBtns)));
+  function drawChartNow() {
+    for (const b of tfBtns) b.setAttribute("aria-pressed", String(b.getAttribute("data-tf") === tf));
+    const mint = marketMint, pts = mint ? window_(mint, tf) : [];
+    drawChart(cv, pts);
+    chartNote.hidden = pts.length >= 2;
+    if (pts.length >= 2) {
+      const d = decOf(market ?? hint), vs = pts.map((p) => p.v);
+      chartHL.textContent = `L ${fmtPrice(Math.min(...vs), d)} · H ${fmtPrice(Math.max(...vs), d)}`;
+    } else chartHL.textContent = "";
+  }
+
+  // account strip
+  const acctTicket = h("div", { class: "strip" }), acctHome = h("div", { class: "strip" }), acctPos = h("div", { class: "strip" }), topupBox = h("div");
+  const stripCell = (k: string, v: string | HTMLElement, hook: string) => h("div", { class: "cell", "data-acct": hook }, h("span", { class: "k" }, k), h("span", { class: "mono v" }, v));
+  function drawAccount() {
+    for (const box of [acctTicket, acctHome, acctPos]) {
+      clear(box);
+      if (!account) { box.append(stripCell("Equity", "–", "equity"), stripCell("Cash", "–", "cash"), stripCell("Unrealised", "–", "upnl")); continue; }
+      const upnl = asArr(account.positions).reduce((s, p) => s + Number(p.unrealizedPnl || 0), 0);
+      box.append(stripCell("Equity", fmtUsd(account.equity), "equity"), stripCell("Cash", fmtUsd(account.cash), "cash"), stripCell("Unrealised", h("span", { class: cls(upnl) }, fmtSigned(upnl)), "upnl"));
+    }
+    clear(topupBox);
+    if (account) topupBox.append(topupRow(account.topup ?? {}));
+  }
+  function topupRow(t: Json): HTMLElement {
+    if (!t.eligible) return h("p", { class: "muted small hide-m" }, t.nextAt && t.nextAt * 1000 > Date.now() ? `Top-up available again in ${fmtDuration(t.nextAt - Date.now() / 1000)} once your account is worth under ${fmtUsd(t.belowCash, 0)} USDC.` : `Free top-up (${fmtUsd(t.amount, 0)} paper USDC) unlocks when your account is worth under ${fmtUsd(t.belowCash, 0)} USDC.`);
+    return h("div", { class: "topup pt-card" }, h("span", null, `Busted? Free top-up of ${fmtUsd(t.amount, 0)} paper USDC`), h("button", { class: "primary", onclick: async () => {
+      try { await paperApi.topup(); notify("Paper top-up added."); await refresh(); } catch (e) { notify(errMsg(e), true); }
+    } }, "Top up"));
+  }
+
+  // ticket form
+  const longB = h("button", { class: "sb sbl", "aria-pressed": "true", onclick: () => { side = "long"; drawTicket(); } }, "Long");
+  const shortB = h("button", { class: "sb sbs", "aria-pressed": "false", onclick: () => { side = "short"; drawTicket(); } }, "Short");
   const mktB = h("button", { "aria-pressed": "true", onclick: () => { orderType = "market"; drawTicket(); } }, "Market");
   const limB = h("button", { "aria-pressed": "false", onclick: () => { orderType = "limit"; drawTicket(); } }, "Limit");
-  /** The unit of the current market's prices, kept in every label that names one (SOL per token, or USD per coin on Hyperliquid). */
-  const unitL = h("span", null, "SOL per token"), unitSl = h("span", null, "SOL per token"), unitTp = h("span", null, "SOL per token"), unitFill = h("span", null, "SOL per token"), unitLiq = h("span", null, "SOL per token");
   const limPx = h("input", { id: "pLim", class: "num", inputmode: "decimal", placeholder: "SOL per token", "aria-label": "Limit price", oninput: () => drawTicket() }) as HTMLInputElement;
-  const limWrap = h("div", { hidden: true }, h("label", { for: "pLim" }, "Limit price (", unitL, ")"), limPx,
-    h("p", { class: "muted", style: "margin:4px 0 0;font-size:12px" }, "Rests until the mark crosses it (a long buys at or below, a short sells at or above). Collateral is reserved now; it returns if you cancel or after 7 days."));
+  const limWrap = h("div", { class: "fld", hidden: true }, h("label", { for: "pLim" }, "Limit price"), limPx,
+    h("p", { class: "muted small" }, "Rests until the mark crosses it (a long buys at or below, a short sells at or above). Collateral is reserved now; it returns if you cancel or after 7 days."));
+  const col = h("input", { id: "pCol", class: "num", inputmode: "decimal", value: "100", autocomplete: "off", "aria-label": "Amount in USDC", oninput: () => drawTicket() }) as HTMLInputElement;
+  const colChips = h("div", { class: "chips five" });
+  const lev = h("input", { id: "pLev", type: "range", min: "1", max: "2", step: "0.1", value: "1", "aria-label": "Leverage", oninput: () => drawTicket() }) as HTMLInputElement;
+  const levV = h("b", { class: "levv mono" }, "1.0x"), levMax = h("span", { class: "muted small" });
+  const levTicks = h("div", { class: "ticks", "aria-hidden": "true" }), levChips = h("div", { class: "chips four" });
+  let levKey = "";
+  const slip = h("input", { id: "pSlip", class: "num", inputmode: "decimal", value: "1", "aria-label": "Slippage percent", oninput: () => drawTicket() }) as HTMLInputElement;
   const slIn = h("input", { id: "pSl", class: "num", inputmode: "decimal", placeholder: "optional", "aria-label": "Stop-loss price", oninput: () => drawTicket() }) as HTMLInputElement;
   const tpIn = h("input", { id: "pTp", class: "num", inputmode: "decimal", placeholder: "optional", "aria-label": "Take-profit price", oninput: () => drawTicket() }) as HTMLInputElement;
   const slPct = h("span", { class: "muted" }), tpPct = h("span", { class: "muted" });
-  const trigNote = h("p", { class: "muted", style: "margin:4px 0 0;font-size:12px", role: "status" });
-  const col = h("input", { id: "pCol", class: "num", inputmode: "decimal", value: "100", oninput: () => drawTicket() }) as HTMLInputElement;
-  const lev = h("input", { id: "pLev", type: "range", min: "1", max: "2", step: "0.1", value: "1", style: "padding:0", oninput: () => drawTicket() }) as HTMLInputElement;
-  const levV = h("b", null, "1.0x");
-  const levMax = h("span");
-  const slip = h("input", { id: "pSlip", class: "num", inputmode: "decimal", value: "1", oninput: () => drawTicket() }) as HTMLInputElement;
-  const pv = { size: h("span"), fee: h("span"), px: h("span"), liq: h("span"), eff: h("span") };
-  const mktNote = h("p", { class: "muted", style: "margin:6px 0 0" });
-  const extNote = h("p", { class: "muted", style: "margin:6px 0 0;font-size:12px", hidden: true });
-  const mktName = h("p", { style: "margin:0 0 6px;font-weight:600" });
-  // Search every paper market (Ringside launches and external pools) by mint or symbol.
-  const search = h("input", { id: "pSearch", class: "num", placeholder: "Search paper markets: mint or symbol", "aria-label": "Search paper markets by mint or symbol", autocomplete: "off", oninput: () => queueSearch() }) as HTMLInputElement;
-  const results = h("div", { class: "rows", role: "list" });
-  let searchTimer: number | undefined, searchSeq = 0;
-  function queueSearch() {
-    window.clearTimeout(searchTimer);
-    searchTimer = window.setTimeout(() => void runSearch(), 300);
-  }
+  const trigNote = h("p", { class: "muted small", role: "status" });
+  const unitNote = h("p", { class: "muted small unitnote" });
+  const pv = { size: h("span", { class: "mono" }), fee: h("span", { class: "mono" }), px: h("span", { class: "mono" }), liq: h("span", { class: "mono" }) };
+  const mktNote = h("p", { class: "muted small" }), extNote = h("p", { class: "muted small", hidden: true }), roomNote = h("p", { class: "muted small" }), capNote = h("p", { class: "muted small", hidden: true });
+  const det = (title: string, ...kids: Kid[]) => h("details", { class: "p-det" }, h("summary", null, h("span", null, title), icon("chev", 18)), h("div", { class: "p-det-body" }, ...kids));
+  const trigDet = det("Take profit / Stop loss",
+    h("div", { class: "fld" }, h("label", { for: "pTp" }, "Take-profit price ", tpPct), tpIn), h("div", { class: "fld" }, h("label", { for: "pSl" }, "Stop-loss price ", slPct), slIn), trigNote);
+  const advDet = det("Slippage", h("div", { class: "fld" }, h("label", { for: "pSlip" }, "Max slippage (%, default 1, max 5)"), slip));
+  const openB = h("button", { id: "pAction", class: "cta ctal", onclick: () => void submit("open") }, "Long") as HTMLButtonElement;
+  const closeB = h("button", { class: "closeb", onclick: () => void submit("close") }, "Close") as HTMLButtonElement;
+  const actionBar = h("div", { class: "actionbar" }, msg, openB);
+
+  // market list (home screen, and the full-screen sheet): search, filter chips, rows
+  const search = h("input", { id: "pSearch", type: "search", placeholder: "Search by symbol or mint", "aria-label": "Search paper markets by mint or symbol", autocomplete: "off", autocapitalize: "off", spellcheck: "false", oninput: () => { drawList(); queueSearch(); } }) as HTMLInputElement;
+  const CHIPS = [["all", "All"], ["meme", "Memecoins"], ["major", "Majors"], ["ringside", "Ringside"]] as const;
+  type Chip = (typeof CHIPS)[number][0];
+  let chip: Chip = "all";
+  const chipBtns = CHIPS.map(([id, label]) => h("button", { class: "chip", "aria-pressed": String(id === chip), "data-chip": id, onclick: () => { chip = id; for (const b of chipBtns) b.setAttribute("aria-pressed", String(b.getAttribute("data-chip") === chip)); void runSearch(); } }, label));
+  const results = h("div", { class: "mrows", role: "list" });
+  const listNote = h("p", { class: "muted small mnote" }, "% change is since you opened this page.");
+  const listView = h("div", { class: "mlist" }, h("div", { class: "msearch" }, h("div", { class: "sfield" }, icon("search", 18), search), h("div", { class: "chips scrollless" }, ...chipBtns)), results, listNote);
+  const homeSlot = h("div", { class: "home" }, acctHome, h("div", { class: "home-h" }, h("h2", null, "Markets"), h("span", { class: "muted small" }, "Paper perps")), listView);
+  let searchTimer: number | undefined, searchSeq = 0, lastList: Json[] = [], rowEls = new Map<string, { price: HTMLElement; chg: HTMLElement }>(), lastKeys = "";
+  function queueSearch() { window.clearTimeout(searchTimer); searchTimer = window.setTimeout(() => void runSearch(), 250); }
+  const chipOk = (m: Json): boolean => (chip === "all" ? true : chip === "major" ? m.hyperliquid === true : chip === "meme" ? m.hyperliquid !== true : m.hyperliquid !== true && m.external !== true);
   async function runSearch() {
     const q = search.value.trim(), seq = ++searchSeq;
-    clear(results);
-    if (!q || !signedIn(signer)) return;
+    if (!signedIn(signer)) return;
     let list: Json[] = [];
-    try { list = asArr((await paperApi.markets(q)).markets); } catch (e) { results.append(h("p", { class: "err" }, errMsg(e))); return; }
+    try { list = asArr((await paperApi.markets(q || (chip === "major" ? "hl" : ""), 80)).markets); }
+    catch (e) { if (seq === searchSeq) { clear(results); lastKeys = ""; results.append(h("p", { class: "err" }, errMsg(e))); } return; }
     if (seq !== searchSeq) return;
-    if (!list.length) { results.append(h("p", { class: "muted" }, "No paper market matches.")); return; }
-    for (const m of list.slice(0, 12)) {
-      results.append(h("div", { role: "listitem" },
-        h("button", { class: "lnk", onclick: () => { picked = str(m.mint); search.value = ""; clear(results); market = null; marketMint = picked; drawTicket(); void refresh(); } },
-          `${str(m.symbol) || shortAddr(str(m.mint))} `, h("span", { class: "muted" }, str(m.name) && str(m.name) !== str(m.symbol) ? str(m.name) : shortAddr(str(m.mint))), marketTag(m)),
-        h("span", { class: "muted" }, m.tradable ? `tier ${str(m.tier)}` : "not tradable now")));
+    for (const m of list) noteMarket(m);
+    lastList = list; drawList();
+  }
+  function rowSub(m: Json): string {
+    if (m.hyperliquid === true) { const oi = Number(m.hl?.openInterestUsd), v = Number(m.hl?.dayNtlVlm); return Number.isFinite(v) && v > 0 ? `Vol ${compact(v)} · OI ${compact(oi)}` : `OI ${compact(oi)}`; }
+    const oi = Number(m.oi?.long || 0) + Number(m.oi?.short || 0);
+    return m.tradable ? (oi > 0 ? `OI $${compact(oi)} · tier ${str(m.tier)}` : `Tier ${str(m.tier)} · max ${marketMaxLeverage(m)}x`) : "Not tradable now";
+  }
+  const compact = (v: number): string => (!Number.isFinite(v) ? "–" : v >= 1e9 ? `${(v / 1e9).toFixed(1)}B` : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}K` : v.toFixed(0));
+  function chgNode(mint: string, el: HTMLElement) {
+    const a = SAMPLES.get(mint) ?? [], v = changeOf(a);
+    el.textContent = pctText(v); el.className = `chg mono ${Number.isFinite(v) ? (Math.abs(v) < 0.005 ? "" : v > 0 ? "up" : "down") : ""}`.trim();
+  }
+  function drawList() {
+    const q = search.value.trim().toLowerCase(); // narrow at once while the server search is on its way
+    const list = lastList.filter(chipOk).filter((m) => !q || symOf(m).toLowerCase().includes(q) || str(m.name).toLowerCase().includes(q) || str(m.mint).toLowerCase() === q || (m.hyperliquid === true && (q === "hl" || q === "hyperliquid")));
+    const keys = list.map((m) => str(m.mint)).join(",") + `|${chip}|${q}`;
+    if (keys === lastKeys) { // same rows: update prices in place so a tap is never lost to a redraw
+      for (const m of list) paint(m);
+      return;
+    }
+    lastKeys = keys; clear(results); rowEls = new Map();
+    if (!list.length) { results.append(h("p", { class: "muted empty" }, "No paper market matches.")); return; }
+    for (const m of list) {
+      const price = h("span", { class: "mono rp" }), chg = h("span", { class: "chg mono" });
+      rowEls.set(str(m.mint), { price, chg });
+      results.append(h("div", { role: "listitem" }, h("button", { class: "mrow", onclick: () => pickMarket(m) },
+        tokenAvatar(symOf(m), 40),
+        h("span", { class: "mr-l" }, h("span", { class: "mr-t" }, h("b", null, symOf(m)), marketTag(m)), h("span", { class: "muted small mr-s" }, rowSub(m))),
+        h("span", { class: "mr-r" }, price, chg))));
+      paint(m, true);
     }
   }
-  const roomNote = h("p", { class: "muted", style: "margin:6px 0 0" });
-  const capNote = h("p", { class: "muted", style: "margin:6px 0 0;font-size:12px", hidden: true });
-  const openB = h("button", { class: "long", style: "width:100%", onclick: () => void submit("open") }, "Open long") as HTMLButtonElement;
-  const closeB = h("button", { style: "width:100%;margin-top:8px", onclick: () => void submit("close") }, "Close") as HTMLButtonElement;
-  form.append(
-    search, results, mktName,
-    h("div", { class: "seg", role: "group", "aria-label": "Side" }, longB, shortB),
-    h("div", { class: "seg", role: "group", "aria-label": "Order type", style: "margin-top:6px" }, mktB, limB), limWrap,
-    h("label", { for: "pCol" }, "Paper collateral (USDC)"), col,
-    h("label", { for: "pLev" }, "Leverage ", levV, " · ", levMax), lev,
-    h("label", { for: "pSlip" }, "Slippage (%, default 1, max 5)"), slip,
-    h("label", { for: "pSl" }, "Stop-loss (", unitSl, ") ", slPct), slIn,
-    h("label", { for: "pTp" }, "Take-profit (", unitTp, ") ", tpPct), tpIn, trigNote,
-    h("div", { class: "rows" },
-      h("div", null, h("span", null, "Size"), pv.size),
-      h("div", null, h("span", null, "Fee"), pv.fee),
-      h("div", null, h("span", null, "Fill price (engine price, ", unitFill, ")"), pv.px),
-      h("div", null, h("span", null, "Liquidation price (", unitLiq, ")"), pv.liq),
-      h("div", null, h("span", null, "Leverage after fee"), pv.eff)),
-    roomNote, capNote, extNote, mktNote, openB, closeB, msg,
-    h("p", { class: "note" }, "Simulated fills at the engine's price, with no wallet signature or transaction. Orders outside your slippage limit are refused and nothing is taken."));
-  ticket.append(
-    h("div", { class: "phead" }, h("h3", null, "Paper perp"), paperBadge()),
-    acct, gateBox, form);
+  function paint(m: Json, first = false) {
+    const e = rowEls.get(str(m.mint)); if (!e) return;
+    e.price.textContent = headPx(m.markQ64, m);
+    const v = q64ToSolPerToken(str(m.markQ64), decOf(m)), prev = lastPx.get(str(m.mint));
+    if (!first && prev !== undefined && v !== prev) flash(e.price, v > prev);
+    lastPx.set(str(m.mint), v);
+    chgNode(str(m.mint), e.chg);
+  }
+  function flash(el: HTMLElement, upward: boolean) { el.classList.remove("flash-up", "flash-down"); void el.offsetWidth; el.classList.add(upward ? "flash-up" : "flash-down"); }
+
+  function pickMarket(m: Json) {
+    picked = str(m.mint); hint = m; market = null; marketMint = picked; side = side || "long";
+    search.value = "";
+    closeSheet(false); drawTicket(); void refresh(); window.scrollTo?.(0, 0);
+  }
+  function goHome() { picked = null; hint = null; market = null; marketMint = deps.getMint(); closeSheet(false); drawTicket(); if (!marketMint) void runSearch(); window.scrollTo?.(0, 0); }
+
+  // full-screen market sheet
+  let sheetOpener: HTMLElement | null = null;
+  const sheetBody = h("div", { class: "msheet-body" });
+  const sheetEl = h("div", { class: "msheet", role: "dialog", "aria-modal": "true", "aria-label": "Choose a market", hidden: true },
+    h("div", { class: "msheet-h" }, h("h3", null, "Markets"), h("button", { class: "iconbtn", "aria-label": "Close", onclick: () => closeSheet() }, icon("close"))), sheetBody);
+  sheetEl.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeSheet(); });
+  function openSheet() {
+    sheetOpener = document.activeElement as HTMLElement | null;
+    sheetBody.append(listView); sheetEl.hidden = false; document.body.classList.add("noscroll");
+    void runSearch(); search.focus();
+  }
+  function closeSheet(restoreFocus = true) {
+    if (sheetEl.hidden) return;
+    sheetEl.hidden = true; document.body.classList.remove("noscroll"); homeSlot.append(listView);
+    if (restoreFocus) sheetOpener?.focus?.();
+  }
+
+  const marketView = h("div", { class: "mview" },
+    marketHead, chartCard, acctTicket, topupBox,
+    h("div", { class: "pt-card tk" },
+      h("div", { class: "sides", role: "group", "aria-label": "Side" }, longB, shortB),
+      h("div", { class: "p-seg", role: "group", "aria-label": "Order type" }, mktB, limB), limWrap,
+      h("div", { class: "fld" }, h("label", { for: "pCol" }, "Amount"), h("div", { class: "amt" }, col, h("span", { class: "suf" }, "USDC")), colChips),
+      h("div", { class: "fld" }, h("div", { class: "levhead" }, h("label", { for: "pLev" }, "Leverage"), levV), lev, levTicks, levChips, levMax),
+      trigDet, advDet,
+      unitNote,
+      h("div", { class: "rows sum" },
+        h("div", null, h("span", null, "Size"), pv.size),
+        h("div", null, h("span", null, "Est. entry"), pv.px),
+        h("div", null, h("span", null, "Liq. price"), pv.liq),
+        h("div", null, h("span", null, "Fee"), pv.fee)),
+      roomNote, capNote, extNote, mktNote, closeB,
+      h("p", { class: "note" }, "Simulated fills at the engine's price, with no wallet signature or transaction. Orders outside your slippage limit are refused and nothing is taken.")),
+    actionBar);
+  form.append(homeSlot, marketView);
+  ticket.append(gateBox, form, sheetEl);
+  window.addEventListener("resize", () => { if (visible) drawChartNow(); });
 
   const mySide = () => asArr(account?.positions).find((p) => p.mint === marketMint && p.side === side) ?? null;
+  const levLabel = () => `${+Number(lev.value).toFixed(1)}x`;
 
-  function drawAccount() {
-    clear(acct);
-    if (!account) return;
-    const t = account.topup ?? {};
-    acct.append(h("div", null, h("span", null, "Paper cash"), h("b", null, `${fmtUsd(account.cash)} USDC`)),
-      h("div", null, h("span", null, "Paper equity · PnL"), h("span", null, `${fmtUsd(account.equity)} · `, h("b", { class: cls(account.pnl) }, fmtSigned(account.pnl)))));
-    acct.append(topupRow(t));
-  }
-  function topupRow(t: Json): HTMLElement {
-    if (!t.eligible) return h("div", { class: "muted", style: "display:block;font-size:13px" },
-      t.nextAt && t.nextAt * 1000 > Date.now() ? `Top-up available again in ${fmtDuration(t.nextAt - Date.now() / 1000)} once your account is worth under ${fmtUsd(t.belowCash, 0)} USDC.` : `Top-up (${fmtUsd(t.amount, 0)} paper USDC) unlocks when your account is worth under ${fmtUsd(t.belowCash, 0)} USDC.`);
-    return h("div", null, h("span", null, `Busted? Free top-up of ${fmtUsd(t.amount, 0)} paper USDC`), h("button", { onclick: async () => {
-      try { await paperApi.topup(); setMsg("Paper top-up added."); await refresh(); } catch (e) { setMsg(errMsg(e), true); }
-    } }, "Top up"));
+  function drawHeader() {
+    const m = market ?? hint;
+    clear(mhAv); clear(mhSym); clear(mhTags);
+    if (!m) return;
+    mhAv.append(tokenAvatar(symOf(m), 44)); mhSym.textContent = symOf(m);
+    const tag = marketTag(m); if (tag) mhTags.append(tag);
+    if (str(m.name) && str(m.name) !== str(m.symbol)) mhTags.append(h("span", { class: "muted small nm" }, str(m.name)));
+    mhPrice.textContent = headPx(m.markQ64, m);
+    const v = q64ToSolPerToken(str(m.markQ64), decOf(m)), prev = lastPx.get(`h:${str(m.mint)}`);
+    if (prev !== undefined && v !== prev) flash(mhPrice, v > prev);
+    lastPx.set(`h:${str(m.mint)}`, v);
+    chgNode(str(m.mint), mhChg);
+    backB.hidden = !!deps.getMint();
   }
 
   function drawTicket() {
@@ -180,23 +371,31 @@ export function createPaperUi(deps: PaperDeps) {
     const ok = gate(gateBox, signer, () => { void refresh(); drawTicket(); });
     form.hidden = !ok; gateBox.hidden = ok;
     if (!ok) return;
+    const showHome = !marketMint;
+    homeSlot.hidden = !showHome; marketView.hidden = showHome;
+    if (showHome) { if (sheetEl.hidden && listView.parentElement !== homeSlot) homeSlot.append(listView); return; }
     const m = market;
-    mktName.textContent = m ? str(m.symbol) || shortAddr(str(m.mint)) : ""; const tag = marketTag(m); if (tag) mktName.append(tag);
+    drawHeader(); drawChartNow();
     extNote.hidden = !m || (m.external !== true && m.hyperliquid !== true); extNote.textContent = marketNote(m);
-    const ul = unitLabel(decOf(m));
-    for (const e of [unitL, unitSl, unitTp, unitFill, unitLiq]) e.textContent = ul;
+    const ul = unitLabel(decOf(m ?? hint));
+    unitNote.textContent = `Prices in ${ul}.`;
     limPx.placeholder = ul; slIn.setAttribute("aria-label", `Stop-loss price (${ul})`); tpIn.setAttribute("aria-label", `Take-profit price (${ul})`); limPx.setAttribute("aria-label", `Limit price (${ul})`);
-    openB.className = side === "long" ? "long" : "short";
+    for (const e of limWrap.querySelectorAll("label")) e.textContent = `Limit price (${ul})`;
+    openB.className = `cta ${side === "long" ? "ctal" : "ctas"}`;
     mktB.setAttribute("aria-pressed", String(orderType === "market")); limB.setAttribute("aria-pressed", String(orderType === "limit"));
     limWrap.hidden = orderType !== "limit"; slip.disabled = orderType === "limit";
     const pos = mySide();
-    openB.textContent = orderType === "limit" ? `Place limit paper ${side}` : `${pos ? "Increase" : "Open"} paper ${side}`;
-    closeB.hidden = !pos; closeB.textContent = `Close paper ${side}`;
-    if (!m) { for (const e of Object.values(pv)) e.textContent = "–"; roomNote.textContent = ""; capNote.hidden = true; mktNote.textContent = marketMint ? "Loading the paper market…" : "Pick a market."; openB.disabled = true; return; }
+    const verb = side === "long" ? "Long" : "Short";
+    openB.textContent = orderType === "limit" ? `Limit ${side} ${symOf(m ?? hint)} ${levLabel()}` : `${pos ? `Increase ${side}` : verb} ${symOf(m ?? hint)} ${levLabel()}`;
+    closeB.hidden = !pos; closeB.textContent = `Close ${side} ${symOf(m ?? hint)}`;
+    drawColChips();
+    if (!m) { for (const e of Object.values(pv)) e.textContent = "–"; roomNote.textContent = ""; capNote.hidden = true; mktNote.textContent = "Loading the paper market…"; openB.disabled = true; return; }
     const tier = Number(m.tier ?? 0), maxL = marketMaxLeverage(m);
     lev.max = String(maxL); if (Number(lev.value) > maxL) lev.value = String(maxL);
     levMax.textContent = `${m.hyperliquid === true ? "Hyperliquid" : `Tier ${tier}`} max ${maxL}x · fee ${bpsPct(tierFeeBps(tier))}`;
-    levV.textContent = `${Number(lev.value).toFixed(1)}x`;
+    levV.textContent = levLabel();
+    drawLevScale(maxL);
+    openB.textContent = orderType === "limit" ? `Limit ${side} ${symOf(m)} ${levLabel()}` : `${pos ? `Increase ${side}` : verb} ${symOf(m)} ${levLabel()}`;
     const dec = decOf(m);
     const limitQ = orderType === "limit" ? parsePriceInput(limPx.value, dec) : null;
     const marketFill = BigInt(str(side === "long" ? m.fillQ64?.openLong : m.fillQ64?.openShort) || "0");
@@ -205,18 +404,18 @@ export function createPaperUi(deps: PaperDeps) {
     const p = previewOpen({ side, tier, collateral: c ?? 0n, leverageX100: Math.round(Number(lev.value) * 100), fillQ64: fill, maxLeverage: maxL });
     const tg = triggerState(m, dec, limitQ);
     slPct.textContent = tg.slText; tpPct.textContent = tg.tpText;
-    trigNote.textContent = tg.problem; trigNote.className = tg.problem ? "err" : "muted";
+    trigNote.textContent = tg.problem; trigNote.className = tg.problem ? "err small" : "muted small";
+    if (tg.problem) (trigDet as HTMLDetailsElement).open = true;
     pv.px.textContent = fill > 0n ? fmtPrice(q64ToSolPerToken(fill, dec), dec) : "–";
     pv.size.textContent = p.ok ? `${fmtUsd(usdcToString(p.sizeUsd))} USDC` : "–";
     pv.fee.textContent = p.ok ? `${fmtUsd(usdcToString(p.fee))} USDC` : "–";
     pv.liq.textContent = p.ok && p.liquidationQ64 !== null ? `${fmtPrice(q64ToSolPerToken(p.liquidationQ64, dec), dec)} (${fmtPct(p.liquidationDistancePct, 1)} away)` : "–";
-    pv.eff.textContent = p.ok ? `${p.leverage.toFixed(2)}x` : "–";
     const reasons = asArr(m.reasons as unknown).length ? (m.reasons as string[]).filter((r) => r !== "mark_clamped").join(", ") : "";
     mktNote.textContent = m.tradable ? (m.reduceOnly ? "Reduce-only." : "") : `Not tradable now: ${reasons.replace(/_/g, " ") || "market unavailable"}.`;
     const room = (m.room?.[side] ?? null) as { maxSizeUsd: string; limit: string } | null;
     const over = p.ok && exceedsRoom(p.sizeUsd, room);
-    roomNote.textContent = roomText(room);
-    roomNote.className = over ? "err" : "muted";
+    roomNote.textContent = over ? roomText(room) : "";
+    roomNote.className = over ? "err small" : "muted small";
     const cm = Number(m.capMult ?? 1), cs = Number(m.capScale ?? 1);
     const notes = [cs > 1 ? `Paper caps ×${cs}, scaled to your paper balance (same proportions as real trading)` : "", cm > 1 ? `×${cm} devnet test` : ""].filter(Boolean);
     capNote.hidden = notes.length === 0; capNote.textContent = notes.join(" · ");
@@ -224,6 +423,33 @@ export function createPaperUi(deps: PaperDeps) {
     openB.title = over ? roomText(room) : "";
     closeB.disabled = busy;
     if (!p.ok && p.reason && (c ?? 0n) > 0n) setMsgIfIdle(p.reason);
+  }
+  /** Quick amounts: 10 / 50 / 100 / 500 USDC and Max (all the paper cash). */
+  let chipCash = NaN;
+  function drawColChips() {
+    const cash = account ? Math.floor(Number(account.cash) * 100) / 100 : NaN;
+    if (cash === chipCash && colChips.childElementCount) { for (const b of Array.from(colChips.children)) b.classList.toggle("on", b.getAttribute("data-amt") === col.value.trim()); return; }
+    chipCash = cash; clear(colChips);
+    for (const a of [10, 50, 100, 500, "max"] as const) {
+      const val = a === "max" ? (Number.isFinite(cash) ? String(cash) : "") : String(a);
+      const b = h("button", { class: "chip", "data-amt": val, disabled: !Number.isFinite(cash) || (a !== "max" && a > cash) || (a === "max" && cash <= 0), onclick: () => { col.value = val; drawTicket(); } }, a === "max" ? "Max" : String(a));
+      b.classList.toggle("on", val === col.value.trim()); colChips.append(b);
+    }
+  }
+  /** Tick labels under the slider and preset chips (2x 5x 10x 20x, capped by the market's max). */
+  function drawLevScale(maxL: number) {
+    const key = String(maxL);
+    if (key !== levKey) {
+      levKey = key; clear(levTicks); clear(levChips);
+      const presets = [2, 5, 10, 20].filter((x) => x <= maxL);
+      // tick labels never closer than 13% of the track, so "1x" and "2x" do not collide on a 20x market
+      const stops: number[] = [];
+      for (const v of [1, ...presets.filter((x) => x < maxL), maxL]) { const f = maxL > 1 ? (v - 1) / (maxL - 1) : 0, last = stops.length ? (stops[stops.length - 1] - 1) / (maxL - 1) : -1; if (f - last >= 0.13) stops.push(v); else if (v === maxL) { stops.pop(); stops.push(v); } }
+      for (const v of stops) { const f = maxL > 1 ? (v - 1) / (maxL - 1) : 0; levTicks.append(h("span", { style: `left:calc(${(f * 100).toFixed(2)}% + ${((0.5 - f) * 22).toFixed(1)}px)` }, `${v}x`)); }
+      for (const v of Array.from(new Set([...presets, ...(presets.includes(maxL) ? [] : [maxL])]))) levChips.append(h("button", { class: "chip", "data-lev": String(v), onclick: () => { lev.value = String(v); drawTicket(); } }, presets.includes(v) ? `${v}x` : `Max ${v}x`));
+    }
+    for (const b of Array.from(levChips.children)) b.classList.toggle("on", Math.abs(Number(b.getAttribute("data-lev")) - Number(lev.value)) < 0.05);
+    const f = maxL > 1 ? (Number(lev.value) - 1) / (maxL - 1) : 0; lev.style.setProperty("--fill", `${(f * 100).toFixed(1)}%`);
   }
   /** The ticket's stop-loss / take-profit inputs: parsed levels, "% from entry" text, and the first problem against the mark (and the limit price). */
   function triggerState(m: Json, dec: PriceUnit, limitQ: bigint | null) {
@@ -238,7 +464,7 @@ export function createPaperUi(deps: PaperDeps) {
     else if (tp !== null && triggerProblem(sd, "tp", tp, refs)) problem = `Take-profit ${triggerProblem(sd, "tp", tp, refs)}.`;
     return { sl, tp, problem, slText: sl !== null && entry ? fmtPctFrom(sl, entry) && `(${fmtPctFrom(sl, entry)} from entry)` : "", tpText: tp !== null && entry ? fmtPctFrom(tp, entry) && `(${fmtPctFrom(tp, entry)} from entry)` : "" };
   }
-  const setMsgIfIdle = (t: string) => { if (!busy && msg.className === "muted") msg.textContent = t; };
+  const setMsgIfIdle = (t: string) => { if (!busy && msg.className.startsWith("muted")) msg.textContent = t; };
 
   async function submit(action: "open" | "close") {
     const m = market, mint = marketMint;
@@ -265,9 +491,9 @@ export function createPaperUi(deps: PaperDeps) {
         if (tg.tp !== null) body.takeProfitQ64 = tg.tp.toString();
       }
       const r = await paperApi.order(body);
-      if (r.status === "placed") { setMsg(`Limit order placed (paper): ${fmtUsd(r.order?.sizeUsd)} USDC ${side}. ${fmtUsd(r.order?.collateral)} USDC is reserved until it fills, you cancel it or it expires.`); slIn.value = ""; tpIn.value = ""; }
+      if (r.status === "placed") { notify(`Limit order placed (paper): ${fmtUsd(r.order?.sizeUsd)} USDC ${side}. ${fmtUsd(r.order?.collateral)} USDC is reserved until it fills, you cancel it or it expires.`); slIn.value = ""; tpIn.value = ""; }
       else if (r.status === "rejected") setMsg(r.reason === "price_out_of_bounds" ? "The price moved outside your slippage limit. Nothing was taken; try again." : "This market is warming up. Nothing was taken.", true);
-      else { if (!closing) { slIn.value = ""; tpIn.value = ""; } setMsg(closing ? `Closed (paper). Realised ${fmtSigned(r.realizedPnl)} USDC, fee ${fmtUsd(r.fee)}.` : `Filled (paper): ${fmtUsd(r.sizeUsd)} USDC ${side} at ${px(r.fillQ64, m)}${decOf(m) === "usd" ? " USD" : " SOL"}, fee ${fmtUsd(r.fee)}.${r.triggerNote ? ` (${str(r.triggerNote)})` : ""}`); }
+      else { if (!closing) { slIn.value = ""; tpIn.value = ""; } notify(closing ? `Closed (paper). Realised ${fmtSigned(r.realizedPnl)} USDC, fee ${fmtUsd(r.fee)}.` : `Filled (paper): ${fmtUsd(r.sizeUsd)} USDC ${side} at ${px(r.fillQ64, m)}${decOf(m) === "usd" ? " USD" : " SOL"}, fee ${fmtUsd(r.fee)}.${r.triggerNote ? ` (${str(r.triggerNote)})` : ""}`); }
     } catch (e) { setMsg(errMsg(e), true); }
     busy = false;
     await refresh();
@@ -275,66 +501,75 @@ export function createPaperUi(deps: PaperDeps) {
 
   // ---- positions panel ------------------------------------------------------------------------------------------
   const posCard = h("div", { id: "paperPos" });
-  const posKey = (p: Json) => `${str(p.mint)}:${str(p.side)}`;
+  const posBody = h("div", { class: "pbody" });
+  const sheetHost = h("div");
+  posCard.append(posBody, sheetHost);
+  const sideBadge = (s: string, lev?: number) => h("span", { class: `sbadge ${s === "long" ? "long" : "short"}` }, lev !== undefined ? `${s} ${+lev.toFixed(1)}x` : s);
+  const cell = (k: string, v: string | HTMLElement, hook?: string) => h("div", { class: "kc", "data-k": hook }, h("span", { class: "k" }, k), h("span", { class: "mono v" }, v));
   /** One level cell: price, % from entry, and why it is retrying if the last attempt was refused. */
-  const levelCell = (q: unknown, p: Json): (HTMLElement | string)[] => (q ? [px(q, p), h("span", { class: "muted" }, ` ${fmtPctFrom(str(q), str(p.entryQ64))}`)] : ["–"]);
-  function triggerEditor(p: Json): HTMLElement {
-    const key = posKey(p), dec = decOf(p);
-    const st = editState.get(key) ?? { sl: p.stopLossQ64 ? String(dec === "usd" ? p.stopLossUsd : p.stopLossSol) : "", tp: p.takeProfitQ64 ? String(dec === "usd" ? p.takeProfitUsd : p.takeProfitSol) : "" };
-    editState.set(key, st);
-    const note = h("span", { class: "muted", role: "status" });
-    const slI = h("input", { class: "num", inputmode: "decimal", placeholder: "stop-loss", "aria-label": `Stop-loss price (${unitLabel(dec)})`, value: st.sl, oninput: (e: Event) => { st.sl = (e.target as HTMLInputElement).value; hint(); } }) as HTMLInputElement;
-    const tpI = h("input", { class: "num", inputmode: "decimal", placeholder: "take-profit", "aria-label": `Take-profit price (${unitLabel(dec)})`, value: st.tp, oninput: (e: Event) => { st.tp = (e.target as HTMLInputElement).value; hint(); } }) as HTMLInputElement;
-    const sd = p.side === "long" ? 0 : 1, mark = BigInt(str(p.markQ64) || "0");
+  const levelCell = (q: unknown, p: Json): (HTMLElement | string)[] => (q ? [px(q, p), h("span", { class: "muted pc" }, ` ${fmtPctFrom(str(q), str(p.entryQ64))}`)] : ["–"]);
+  function positionCardEl(p: Json): HTMLElement {
+    const pnl = Number(p.unrealizedPnl), basis = Number(p.basis), roi = basis > 0 ? (pnl / basis) * 100 : NaN;
+    const refusal = p.triggerRefusal ? h("p", { class: "err small" }, `SL/TP not filled: ${orderReasonWords(str(p.triggerRefusal.reason))}`) : null;
+    return h("div", { class: "pcard pt-card", "data-pos": `${str(p.mint)}:${str(p.side)}` },
+      h("div", { class: "pc-h" }, tokenAvatar(symOf(p), 36), h("div", { class: "pc-t" }, h("b", null, symOf(p)), marketTag(p)), sideBadge(str(p.side), Number(p.leverage))),
+      h("div", { class: "pc-pnl" }, h("span", { class: `mono big ${cls(pnl)}` }, `${fmtSigned(p.unrealizedPnl)} USDC`), h("span", { class: `mono ${cls(pnl)}` }, Number.isFinite(roi) ? pctText(roi, 1) : "")),
+      h("div", { class: "kgrid" }, cell("Size", fmtUsd(p.sizeUsd)), cell("Margin", fmtUsd(p.collateral)), cell("Liq.", p.liquidationQ64 ? px(p.liquidationQ64, p) : "–", "liq"),
+        cell("Entry", px(p.entryQ64, p)), cell("Mark", px(p.markQ64, p)), cell("Equity", fmtUsd(p.equity))),
+      h("div", { class: "kgrid two" }, cell("Take profit", h("span", null, ...levelCell(p.takeProfitQ64, p)), "tp"), cell("Stop loss", h("span", null, ...levelCell(p.stopLossQ64, p)), "sl")),
+      refusal,
+      h("div", { class: "pc-a" }, h("button", { class: "closeb", onclick: () => void closePos(p) }, "Close"), h("button", { onclick: () => openTpsl(p) }, "TP/SL"), h("button", { onclick: () => openCard(positionCard(p)) }, "Share")));
+  }
+  function orderCardEl(o: Json): HTMLElement {
+    const now = Date.now() / 1000;
+    return h("div", { class: "ocard pt-card" },
+      h("div", { class: "pc-h" }, tokenAvatar(symOf(o), 36), h("div", { class: "pc-t" }, h("b", null, symOf(o)), marketTag(o)), h("span", { class: "sbadge " + (o.side === "long" ? "long" : "short") }, `limit ${str(o.side)}`)),
+      h("div", { class: "kgrid" }, cell("Limit", px(o.limitQ64, o)), cell("Size", fmtUsd(o.sizeUsd)), cell("Margin", fmtUsd(o.collateral)), cell("Expires", `in ${fmtDuration(Number(o.expiresTs) - now)}`), cell("Status", orderReasonWords(o.reason ? str(o.reason) : null))),
+      h("div", { class: "pc-a one" }, h("button", { onclick: () => void cancelOrder(o) }, "Cancel")));
+  }
+
+  /** The stop-loss / take-profit editor: ONE bottom sheet for the whole page, kept outside the 5 s redraws so typing is never interrupted. */
+  function openTpsl(p: Json) {
+    clear(sheetHost);
+    const dec = decOf(p), entry = BigInt(str(p.entryQ64) || "0"), mark = BigInt(str(p.markQ64) || "0"), sd = p.side === "long" ? 0 : 1, long = p.side === "long";
+    const opener = document.activeElement as HTMLElement | null;
+    const st = { sl: p.stopLossQ64 ? String(dec === "usd" ? p.stopLossUsd : p.stopLossSol) : "", tp: p.takeProfitQ64 ? String(dec === "usd" ? p.takeProfitUsd : p.takeProfitSol) : "" };
+    const note = h("p", { class: "muted small", role: "status" });
+    const fmtIn = (q: bigint) => String(Number(q64ToSolPerToken(q, dec).toPrecision(8)));
+    const slI = h("input", { class: "num", inputmode: "decimal", placeholder: "optional", "aria-label": `Stop-loss price (${unitLabel(dec)})`, value: st.sl, oninput: () => { st.sl = slI.value; hint(); } }) as HTMLInputElement;
+    const tpI = h("input", { class: "num", inputmode: "decimal", placeholder: "optional", "aria-label": `Take-profit price (${unitLabel(dec)})`, value: st.tp, oninput: () => { st.tp = tpI.value; hint(); } }) as HTMLInputElement;
+    const chips = (target: HTMLInputElement, pcts: number[], key: "sl" | "tp") => h("div", { class: "chips four" }, ...pcts.map((pc) => h("button", { class: "chip", onclick: () => { const q = levelFromPct(entry, pc); if (q) { target.value = fmtIn(q); st[key] = target.value; hint(); } } }, `${pc > 0 ? "+" : "−"}${Math.abs(pc)}%`)));
     function hint() {
       const sl = parsePriceInput(st.sl, dec), tp = parsePriceInput(st.tp, dec);
       const bad = st.sl.trim() && !sl ? "Stop-loss is not a valid price." : st.tp.trim() && !tp ? "Take-profit is not a valid price."
         : sl && triggerProblem(sd, "sl", sl, [mark]) ? `Stop-loss ${triggerProblem(sd, "sl", sl, [mark])}.` : tp && triggerProblem(sd, "tp", tp, [mark]) ? `Take-profit ${triggerProblem(sd, "tp", tp, [mark])}.` : "";
-      note.className = bad ? "err" : "muted";
-      note.textContent = bad || [sl ? `SL ${fmtPctFrom(sl, str(p.entryQ64))} from entry` : "", tp ? `TP ${fmtPctFrom(tp, str(p.entryQ64))} from entry` : ""].filter(Boolean).join(" · ");
+      note.className = bad ? "err small" : "muted small";
+      note.textContent = bad || [tp ? `TP ${fmtPctFrom(tp, str(p.entryQ64))} from entry` : "", sl ? `SL ${fmtPctFrom(sl, str(p.entryQ64))} from entry` : ""].filter(Boolean).join(" · ");
     }
+    const close = () => { clear(sheetHost); document.body.classList.remove("noscroll"); opener?.focus?.(); };
     const save = async () => {
       const sl = parsePriceInput(st.sl, dec), tp = parsePriceInput(st.tp, dec);
-      try {
-        await paperApi.setTriggers(str(p.mint), str(p.side), { stopLossQ64: sl === null ? null : sl.toString(), takeProfitQ64: tp === null ? null : tp.toString() });
-        editState.delete(key); editingKey = null; setMsg("Stop-loss / take-profit saved (paper).");
-      } catch (e) { note.className = "err"; note.textContent = errMsg(e); return; }
+      try { await paperApi.setTriggers(str(p.mint), str(p.side), { stopLossQ64: sl === null ? null : sl.toString(), takeProfitQ64: tp === null ? null : tp.toString() }); }
+      catch (e) { note.className = "err small"; note.textContent = errMsg(e); return; }
+      close(); notify("Stop-loss / take-profit saved (paper).");
       await refresh();
     };
     hint();
-    return h("div", { class: "two", style: "align-items:center;gap:6px;flex-wrap:wrap" }, slI, tpI, h("button", { class: "primary", onclick: () => void save() }, "Save"),
-      h("button", { onclick: () => { editState.delete(key); editingKey = null; drawPositions(); } }, "Cancel"), note);
+    const sheet = h("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": `TP/SL for ${symOf(p)} ${str(p.side)}` },
+      h("div", { class: "sheet-grab", "aria-hidden": "true" }),
+      h("div", { class: "sheet-h" }, h("h3", null, `TP/SL · ${symOf(p)} ${str(p.side)}`), h("button", { class: "iconbtn", "aria-label": "Close", onclick: close }, icon("close"))),
+      h("p", { class: "muted small" }, `Entry ${px(p.entryQ64, p)} · Mark ${px(p.markQ64, p)} (${unitLabel(dec)})`),
+      h("div", { class: "fld" }, h("label", null, "Take profit"), tpI, chips(tpI, long ? [10, 25, 50, 100] : [-10, -25, -50, -75], "tp")),
+      h("div", { class: "fld" }, h("label", null, "Stop loss"), slI, chips(slI, long ? [-10, -25, -50, -75] : [10, 25, 50, 100], "sl")),
+      note,
+      h("div", { class: "sheet-a" }, h("button", { class: "primary", onclick: () => void save() }, "Save"), h("button", { onclick: close }, "Cancel")));
+    const back = h("div", { class: "sheet-back", onclick: close });
+    sheetHost.append(back, sheet);
+    sheet.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") close(); });
+    document.body.classList.add("noscroll");
+    tpI.focus();
   }
-  function posTable(list: Json[], withToken: boolean): HTMLElement {
-    if (!list.length) return h("p", { class: "muted" }, "No open paper positions.");
-    const headers = [withToken ? "Token" : "Side", "Size", "Collateral", "Entry", "PnL", "Liq.", "SL", "TP"];
-    return h("div", { class: "scroll" }, h("table", null,
-      h("thead", null, h("tr", null, ...headers.map((t, i) => h("th", { class: i ? "n" : "" }, t)), h("th"))),
-      h("tbody", null, ...list.flatMap((p) => {
-        const pnl = Number(p.unrealizedPnl), key = posKey(p);
-        const refusal = p.triggerRefusal ? h("div", { class: "err", style: "font-size:12px" }, `SL/TP not filled: ${orderReasonWords(str(p.triggerRefusal.reason))}`) : null;
-        const rows: HTMLElement[] = [h("tr", null,
-          h("td", null, withToken ? `${str(p.symbol) || shortAddr(str(p.mint))} ` : "", withToken ? marketTag(p) : null, h("b", { class: p.side === "long" ? "up" : "down" }, `${str(p.side)} ${Number(p.leverage).toFixed(1)}x`), refusal),
-          h("td", { class: "n" }, fmtUsd(p.sizeUsd)), h("td", { class: "n" }, fmtUsd(p.collateral)), h("td", { class: "n" }, px(p.entryQ64, p)),
-          h("td", { class: `n ${cls(pnl)}` }, fmtSigned(p.unrealizedPnl)), h("td", { class: "n" }, p.liquidationQ64 ? px(p.liquidationQ64, p) : "–"),
-          h("td", { class: "n" }, ...levelCell(p.stopLossQ64, p)), h("td", { class: "n" }, ...levelCell(p.takeProfitQ64, p)),
-          h("td", null, h("button", { onclick: () => void closePos(p) }, "Close"), " ", h("button", { "aria-expanded": String(editingKey === key), onclick: () => { editingKey = editingKey === key ? null : key; drawPositions(); } }, "SL/TP"), " ", h("button", { onclick: () => openCard(positionCard(p)) }, "Share")))];
-        if (editingKey === key) rows.push(h("tr", null, h("td", { colspan: "10" }, triggerEditor(p))));
-        return rows;
-      }))));
-  }
-  /** Open limit orders with their last refusal and a cancel button. */
-  function ordersTable(): HTMLElement {
-    if (!orders.length) return h("p", { class: "muted" }, "No open limit orders.");
-    const now = Date.now() / 1000;
-    return h("div", { class: "scroll" }, h("table", null,
-      h("thead", null, h("tr", null, ...["Order", "Limit", "Size", "Collateral", "Expires", "Status"].map((t, i) => h("th", { class: i ? "n" : "" }, t)), h("th"))),
-      h("tbody", null, ...orders.map((o) => h("tr", null,
-        h("td", null, `${str(o.symbol) || shortAddr(str(o.mint))} `, marketTag(o), h("b", { class: o.side === "long" ? "up" : "down" }, str(o.side))),
-        h("td", { class: "n" }, px(o.limitQ64, o)), h("td", { class: "n" }, fmtUsd(o.sizeUsd)), h("td", { class: "n" }, fmtUsd(o.collateral)),
-        h("td", { class: "n" }, `in ${fmtDuration(Number(o.expiresTs) - now)}`), h("td", { class: "n" }, orderReasonWords(o.reason ? str(o.reason) : null)),
-        h("td", null, h("button", { onclick: () => void cancelOrder(o) }, "Cancel")))))));
-  }
+
   // ---- shareable PnL card (client-side canvas, nothing leaves the browser) ---------------------------------------
   const num = (v: unknown): number => Number(v);
   function positionCard(p: Json): PnlCardInput {
@@ -347,13 +582,15 @@ export function createPaperUi(deps: PaperDeps) {
     return { symbol: str(t.symbol) || shortAddr(str(t.mint)), side: t.side === "short" ? "short" : "long", leverage: col > 0 ? num(t.sizeUsd) / col : NaN, roiPct: basis > 0 ? (num(t.pnl) / basis) * 100 : NaN, pnlUsd: num(t.pnl),
       entry: t.entryQ64 ? q64ToSolPerToken(str(t.entryQ64), dec) : null, exit: q64ToSolPerToken(str(t.fillQ64), dec), quote: t.quote === "usd" ? "usd" : "sol", status: "closed", wallet: signer.address(), ts: num(t.ts) };
   }
-  function closedTable(): HTMLElement {
+  function closedList(): HTMLElement {
     if (!closedTrades.length) return h("p", { class: "muted" }, "No closed paper trades yet.");
-    return table(["Closed", "Token", "Result", "ROI", ""], closedTrades.map((t) => {
+    return h("div", { class: "tlist pt-card" }, ...closedTrades.map((t) => {
       const basis = num(t.basis);
-      return [fmtAgo(num(t.ts)), `${str(t.symbol) || shortAddr(str(t.mint))} ${str(t.side)}${t.kind === "liquidation" ? " (liquidated)" : t.kind === "adl" ? " (ADL)" : ""}${t.trigger ? ` · ${str(t.trigger)}` : ""}`,
-        h("b", { class: cls(t.pnl) }, `${fmtSigned(t.pnl)} USDC`), basis > 0 ? fmtPct((num(t.pnl) / basis) * 100, 1) : "–", h("button", { onclick: () => openCard(tradeCard(t)) }, "Share")];
-    }), 2);
+      return h("div", { class: "tcard" },
+        h("div", { class: "tc-l" }, h("b", null, `${str(t.symbol) || shortAddr(str(t.mint))} ${str(t.side)}${t.kind === "liquidation" ? " (liquidated)" : t.kind === "adl" ? " (ADL)" : ""}${t.trigger ? ` · ${str(t.trigger)}` : ""}`), h("span", { class: "muted small" }, fmtAgo(num(t.ts)))),
+        h("div", { class: "tc-r" }, h("b", { class: `mono ${cls(t.pnl)}` }, `${fmtSigned(t.pnl)} USDC`), h("span", { class: `mono small ${cls(t.pnl)}` }, basis > 0 ? pctText((num(t.pnl) / basis) * 100, 1) : "–")),
+        h("button", { class: "sharesm", "aria-label": "Share this trade", onclick: () => openCard(tradeCard(t)) }, "Share"));
+    }));
   }
   const fmtAgo = (ts: number): string => `${fmtDuration(Math.max(0, Date.now() / 1000 - ts))} ago`;
   /** A modal with the card on a 1200x630 canvas: download, copy (where the browser allows it) and a share-to-X link whose text we generate. */
@@ -361,10 +598,9 @@ export function createPaperUi(deps: PaperDeps) {
     const opener = document.activeElement as HTMLElement | null;
     const input: PnlCardInput = { ...base };
     const canvas = document.createElement("canvas");
-    canvas.setAttribute("role", "img"); canvas.setAttribute("aria-label", "Paper trade PnL card preview");
-    canvas.style.cssText = "width:100%;max-width:600px;height:auto;border-radius:12px;display:block";
+    canvas.setAttribute("role", "img"); canvas.setAttribute("aria-label", "Paper trade PnL card preview"); canvas.className = "cardcv";
     const nameIn = h("input", { class: "num", placeholder: "Name on the card (optional)", maxlength: "24", "aria-label": "Name on the card", oninput: () => redraw() }) as HTMLInputElement;
-    const note = h("p", { class: "muted", role: "status", style: "margin:6px 0 0" });
+    const note = h("p", { class: "muted small", role: "status" });
     const xLink = h("a", { class: "btn", target: "_blank", rel: "noopener noreferrer" }, "Share on X");
     const toBlob = () => new Promise<Blob | null>((res) => canvas.toBlob((b) => res(b), "image/png"));
     function redraw() {
@@ -387,21 +623,20 @@ export function createPaperUi(deps: PaperDeps) {
       if (!b) { note.textContent = "Could not make the image."; return; }
       try { await navigator.clipboard.write([new ClipboardItem({ "image/png": b })]); note.textContent = "Image copied."; } catch { note.textContent = "Your browser blocked copying the image; use Download."; }
     } }, "Copy image") : null;
-    const close = () => { window.removeEventListener("keydown", onKey); overlay.remove(); opener?.focus?.(); };
+    const close = () => { window.removeEventListener("keydown", onKey); overlay.remove(); document.body.classList.remove("noscroll"); opener?.focus?.(); };
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
     const closeB = h("button", { onclick: close }, "Close");
-    const overlay = h("div", { role: "dialog", "aria-modal": "true", "aria-label": "Share your paper PnL card", style: "position:fixed;inset:0;z-index:1000;background:#000a;display:flex;align-items:center;justify-content:center;padding:12px;overflow:auto",
-      onclick: (e: MouseEvent) => { if (e.target === overlay) close(); } },
-      h("div", { class: "card", style: "max-width:640px;width:100%" }, h("div", { class: "phead" }, h("h3", null, "Share your PnL card"), paperBadge()), canvas,
-        h("div", { style: "margin:10px 0 0" }, nameIn), h("div", { class: "two", style: "margin-top:8px;gap:6px;flex-wrap:wrap" }, dl, copy, xLink, closeB), note,
+    const overlay = h("div", { class: "modal-back", role: "dialog", "aria-modal": "true", "aria-label": "Share your paper PnL card", onclick: (e: MouseEvent) => { if (e.target === overlay) close(); } },
+      h("div", { class: "modal" }, h("div", { class: "sheet-h" }, h("h3", null, "Share your PnL card"), paperBadge()), canvas,
+        h("div", { class: "fld" }, nameIn), h("div", { class: "mbtns" }, dl, copy, xLink, closeB), note,
         h("p", { class: "note" }, "The card is drawn in your browser and says it is a simulated paper trade. Nothing is uploaded; the X link opens a post with text we wrote, and you choose whether to attach the image.")));
-    document.body.append(overlay);
+    document.body.append(overlay); document.body.classList.add("noscroll");
     window.addEventListener("keydown", onKey);
     redraw();
     closeB.focus();
   }
   async function cancelOrder(o: Json) {
-    try { await paperApi.cancelOrder(Number(o.id)); setMsg("Limit order cancelled; the collateral is back in your paper cash."); } catch (e) { setMsg(errMsg(e), true); }
+    try { await paperApi.cancelOrder(Number(o.id)); notify("Limit order cancelled; the collateral is back in your paper cash."); } catch (e) { notify(errMsg(e), true); }
     await refresh();
   }
   async function closePos(p: Json) {
@@ -409,33 +644,44 @@ export function createPaperUi(deps: PaperDeps) {
       const m = await paperApi.market(str(p.mint));
       const fill = str(p.side === "long" ? m.fillQ64?.closeLong : m.fillQ64?.closeShort);
       const r = await paperApi.order({ mint: p.mint, side: p.side, action: "close", referencePriceQ64: fill, slippageBps: slippageBps(slip.value) });
-      setMsg(r.status === "rejected" ? "The price moved outside your slippage limit. Nothing was taken." : `Closed (paper). Realised ${fmtSigned(r.realizedPnl)} USDC.`, r.status === "rejected");
-    } catch (e) { setMsg(errMsg(e), true); }
+      notify(r.status === "rejected" ? "The price moved outside your slippage limit. Nothing was taken." : `Closed (paper). Realised ${fmtSigned(r.realizedPnl)} USDC.`, r.status === "rejected");
+    } catch (e) { notify(errMsg(e), true); }
     await refresh();
   }
   function drawPositions() {
-    clear(posCard);
-    posCard.append(h("div", { class: "phead" }, h("h3", null, "Paper positions"), paperBadge()));
-    if (!signedIn(signer) || !account) { posCard.append(h("p", { class: "muted" }, "Sign in (Paper perp tab) to see your paper positions.")); return; }
-    const all = asArr(account.positions);
-    const here = all.filter((p) => p.mint === marketMint);
-    posCard.append(h("div", { class: "rows2" }, h("div", null, h("span", null, "Paper cash"), h("b", null, `${fmtUsd(account.cash)} USDC`)), h("div", null, h("span", null, "Positions equity"), h("b", null, `${fmtUsd(account.positionsEquity)} USDC`))),
-      h("h4", null, "Selected token"), posTable(here, false), h("h4", null, `All paper positions (${all.length})`), posTable(all, true),
-      h("h4", null, `Open limit orders (${orders.length})`), ordersTable(),
-      h("h4", null, "Recent closed trades"), closedTable());
+    clear(posBody);
+    const all = asArr(account?.positions);
+    deps.onChange?.();
+    if (!signedIn(signer) || !account) { posBody.append(h("div", { class: "pt-card" }, h("p", { class: "muted" }, "Connect a wallet to see your paper positions."))); return; }
+    // the market on screen first
+    const sorted = [...all].sort((a, b) => Number(b.mint === marketMint) - Number(a.mint === marketMint));
+    posBody.append(acctPos,
+      h("h4", null, `Open positions (${all.length})`), ...(sorted.length ? sorted.map(positionCardEl) : [h("p", { class: "muted empty" }, "No open paper positions.")]),
+      h("h4", null, `Open limit orders (${orders.length})`), ...(orders.length ? orders.map(orderCardEl) : [h("p", { class: "muted empty" }, "No open limit orders.")]),
+      h("h4", null, "Recent closed trades"), closedList());
   }
 
   // ---- data loop ------------------------------------------------------------------------------------------------
   async function refresh() {
-    if (!signedIn(signer)) { account = null; orders = []; closedTrades = []; market = null; drawTicket(); drawPositions(); return; }
+    if (!signedIn(signer)) { account = null; orders = []; closedTrades = []; market = null; drawAccount(); drawTicket(); drawPositions(); return; }
     try {
       account = await paperApi.account();
       orders = asArr((await paperApi.orders().catch(() => ({ orders: [] }))).orders);
       closedTrades = asArr((await paperApi.trades(40).catch(() => ({ trades: [] }))).trades).filter((t) => t.kind === "close" || t.kind === "reduce" || t.kind === "liquidation" || t.kind === "adl").slice(0, 10);
       const mint = currentMint(); marketMint = mint;
       market = mint ? await paperApi.market(mint).catch(() => null) : null;
+      noteMarket(market);
+      if (!mint && visible && !document.hidden) void runSearch();
     } catch (e) { setMsgIfIdle(errMsg(e)); }
     drawAccount(); drawTicket(); drawPositions();
+  }
+  /** A lighter 3 s poll of just the open market, so its price and chart move between the 5 s full refreshes. */
+  async function pollMarket() {
+    const mint = marketMint;
+    if (!visible || document.hidden || !mint || !signedIn(signer) || busy) return;
+    const m = await paperApi.market(mint).catch(() => null);
+    if (!m || mint !== marketMint || busy) return;
+    market = m; noteMarket(m); drawTicket();
   }
   function loop() {
     window.clearTimeout(timer);
@@ -448,89 +694,106 @@ export function createPaperUi(deps: PaperDeps) {
     const m = currentMint();
     if (m !== marketMint) { marketMint = m; market = null; drawTicket(); drawPositions(); void refresh(); } };
 
-  // ---- Paper tab (vault, leaderboard, stats) --------------------------------------------------------------------
+  // ---- Leaders / Vault / stats ----------------------------------------------------------------------------------
   let lbMetric = "pnl", lbSeason = "current";
-  async function tabView(box: HTMLElement, live: () => boolean, again: () => void) {
-    box.append(h("div", { class: "sh" }, h("h2", null, "Paper"), paperBadge()),
-      h("p", { class: "warn" }, "Paper trading only. No deposits, no prizes."));
+  /** `section` picks one screen ("leaders" or "vault", which also holds the stats); with none, all of them are stacked (the full app's Paper tab). */
+  async function tabView(box: HTMLElement, live: () => boolean, again: () => void, section?: "leaders" | "vault") {
+    if (!section) box.append(h("div", { class: "sh" }, h("h2", null, "Paper"), paperBadge()), h("p", { class: "warn" }, "Paper trading only. No deposits, no prizes."));
     if (!gate(box, signer, again)) return;
-    const out = h("p", { class: "muted", role: "status" });
-    const act = (f: () => Promise<unknown>, ok: string) => async () => { try { await f(); out.className = "muted"; out.textContent = ok; } catch (e) { out.className = "err"; out.textContent = errMsg(e); } if (live()) { clear(box); again(); } };
-    const [lp, stats, board, acc, seasons] = await Promise.all([paperApi.lp(), paperApi.stats(), paperApi.leaderboard(lbMetric, lbSeason).catch(() => paperApi.leaderboard(lbMetric, "all")), paperApi.account(), paperApi.seasons().catch(() => ({}) as Json)]);
+    const out = h("p", { class: "muted small", role: "status" });
+    const act = (f: () => Promise<unknown>, ok: string) => async () => { try { await f(); out.className = "muted small"; out.textContent = ok; toast(ok); } catch (e) { out.className = "err small"; out.textContent = errMsg(e); } if (live()) { clear(box); again(); } };
+    const wantLb = section !== "vault", wantVault = section !== "leaders";
+    const [lp, stats, board, acc, seasons] = await Promise.all([
+      wantVault ? paperApi.lp() : Promise.resolve({} as Json), wantVault ? paperApi.stats() : Promise.resolve({} as Json),
+      wantLb ? paperApi.leaderboard(lbMetric, lbSeason).catch(() => paperApi.leaderboard(lbMetric, "all")) : Promise.resolve({} as Json),
+      paperApi.account(), wantLb ? paperApi.seasons().catch(() => ({}) as Json) : Promise.resolve({} as Json)]);
     if (!live()) return;
-    const v: Json = lp.vault ?? {}, w: Json | null = lp.withdrawal ?? null;
-    box.append(h("div", { class: "row" }, h("span", { class: "grow muted" }, `Paper cash: ${fmtUsd(acc.cash)} USDC · equity ${fmtUsd(acc.equity)} USDC`), h("button", { onclick: () => { clear(box); again(); } }, "Refresh")), out);
+    if (wantVault) box.append(h("div", { class: "strip pt-card flat" }, stripCell("Equity", fmtUsd(acc.equity), "equity"), stripCell("Cash", fmtUsd(acc.cash), "cash"), stripCell("PnL", h("span", { class: cls(acc.pnl) }, fmtSigned(acc.pnl)), "pnl")));
+    box.append(out);
 
-    // Vault
-    const dep = h("input", { class: "num", inputmode: "decimal", placeholder: "Paper USDC", "aria-label": "Deposit amount (paper USDC)" }) as HTMLInputElement;
-    const sh = (() => { try { return BigInt(str(lp.shares) || "0"); } catch { return 0n; } })();
-    const pct = (p: bigint) => h("button", { disabled: sh === 0n || !!w, onclick: act(() => paperApi.lpRequest(p === 100n ? "all" : ((sh * p) / 100n).toString()), "Withdrawal requested (paper).") }, `${p}%`);
-    const wBox = h("div");
-    if (w) {
-      const now = Date.now() / 1000, status = str(w.status);
-      const line = status === "locked" ? `Locked: claimable in ${fmtDuration(w.unlockAt - now)}, then for ${fmtDuration(w.expiresAt - w.unlockAt)}.`
-        : status === "claimable" ? `Claimable now for ${fmtDuration(w.expiresAt - now)}: you receive ${fmtUsd(w.claimableNow ?? w.valueIfPaidNow)} paper USDC.`
-        : "The claim window passed. Cancel the request to get your shares back.";
-      wBox.append(h("p", null, `Withdrawal of ${Number(w.shares).toLocaleString("en-US")} shares. ${line}`),
-        h("div", { class: "two" }, h("button", { class: "primary", disabled: status !== "claimable", onclick: act(() => paperApi.lpComplete(), "Withdrawal completed (paper).") }, "Complete withdrawal"),
-          h("button", { onclick: act(() => paperApi.lpCancel(), "Withdrawal cancelled.") }, "Cancel request")));
-    } else if (lp.requestCooldownUntil) wBox.append(h("p", { class: "muted" }, `You cancelled a request: wait ${fmtDuration(lp.requestCooldownUntil - Date.now() / 1000)} before requesting again.`));
-    box.append(h("div", { class: "card" }, h("div", { class: "phead" }, h("h3", null, "Paper vault"), paperBadge()),
-      kv([["LP assets", `${fmtUsd(v.lpAssets)} USDC`], ["Total shares", Number(v.totalShares).toLocaleString("en-US")], ["Share price (per 1,000,000,000 shares)", `${fmtUsd(v.sharePrice, 4)} USDC`],
-        ["Trader collateral held", `${fmtUsd(v.traderCollateral)} USDC`], ["LP holders", String(v.lpHolders ?? "–")], ["My LP shares", sh.toLocaleString("en-US")], ["My LP value", `${fmtUsd(lp.value)} USDC`]]),
-      h("h4", null, "Deposit paper USDC"),
-      h("div", { class: "two" }, dep, h("button", { class: "primary", onclick: act(async () => { const a = parseUsdc(dep.value); if (!a) throw new Error("Enter a paper USDC amount."); await paperApi.lpDeposit(usdcToString(a)); }, "Deposited (paper).") }, "Deposit")),
-      h("h4", null, "Withdraw"), wBox,
-      w ? null : h("div", { class: "two", style: "grid-template-columns:repeat(4,1fr)" }, pct(25n), pct(50n), pct(75n), pct(100n)),
-      h("p", { class: "note" }, "How withdrawals work: request a withdrawal, wait 24 hours, then you have a 24-hour window to complete it. You are paid the lower of the share value at the request and at completion, so you share any loss in between. If you cancel a request you cannot make a new one for 24 hours. Vault profit comes from fees, funding and trader losses; it is all simulated.")));
+    if (wantVault) {
+      const v: Json = lp.vault ?? {}, w: Json | null = lp.withdrawal ?? null;
+      const dep = h("input", { class: "num", inputmode: "decimal", placeholder: "Paper USDC", "aria-label": "Deposit amount (paper USDC)" }) as HTMLInputElement;
+      const sh = (() => { try { return BigInt(str(lp.shares) || "0"); } catch { return 0n; } })();
+      const pct = (p: bigint) => h("button", { class: "chip", disabled: sh === 0n || !!w, onclick: act(() => paperApi.lpRequest(p === 100n ? "all" : ((sh * p) / 100n).toString()), "Withdrawal requested (paper).") }, `${p}%`);
+      const wBox = h("div");
+      if (w) {
+        const now = Date.now() / 1000, status = str(w.status);
+        const line = status === "locked" ? `Locked: claimable in ${fmtDuration(w.unlockAt - now)}, then for ${fmtDuration(w.expiresAt - w.unlockAt)}.`
+          : status === "claimable" ? `Claimable now for ${fmtDuration(w.expiresAt - now)}: you receive ${fmtUsd(w.claimableNow ?? w.valueIfPaidNow)} paper USDC.`
+          : "The claim window passed. Cancel the request to get your shares back.";
+        wBox.append(h("p", null, `Withdrawal of ${Number(w.shares).toLocaleString("en-US")} shares. ${line}`),
+          h("div", { class: "two" }, h("button", { class: "primary", disabled: status !== "claimable", onclick: act(() => paperApi.lpComplete(), "Withdrawal completed (paper).") }, "Complete withdrawal"),
+            h("button", { onclick: act(() => paperApi.lpCancel(), "Withdrawal cancelled.") }, "Cancel request")));
+      } else if (lp.requestCooldownUntil) wBox.append(h("p", { class: "muted" }, `You cancelled a request: wait ${fmtDuration(lp.requestCooldownUntil - Date.now() / 1000)} before requesting again.`));
+      box.append(h("div", { class: "card pt-card" }, h("div", { class: "phead" }, h("h3", null, "Paper vault"), paperBadge()),
+        h("div", { class: "strip flat" }, stripCell("My value", `${fmtUsd(lp.value)} USDC`, "lpvalue"), stripCell("My shares", sh.toLocaleString("en-US"), "lpshares"), stripCell("LP assets", fmtUsd(v.lpAssets), "lpassets")),
+        kv([["Share price (per 1B shares)", `${fmtUsd(v.sharePrice, 4)} USDC`], ["Total shares", Number(v.totalShares).toLocaleString("en-US")], ["Trader collateral held", `${fmtUsd(v.traderCollateral)} USDC`], ["LP holders", String(v.lpHolders ?? "–")]]),
+        h("h4", null, "Deposit paper USDC"),
+        h("div", { class: "amt" }, dep, h("span", { class: "suf" }, "USDC")),
+        h("button", { class: "primary wide", onclick: act(async () => { const a = parseUsdc(dep.value); if (!a) throw new Error("Enter a paper USDC amount."); await paperApi.lpDeposit(usdcToString(a)); }, "Deposited (paper).") }, "Deposit"),
+        h("h4", null, "Withdraw"), wBox,
+        w ? null : h("div", { class: "chips four" }, pct(25n), pct(50n), pct(75n), pct(100n)),
+        h("p", { class: "note" }, "How withdrawals work: request a withdrawal, wait 24 hours, then you have a 24-hour window to complete it. You are paid the lower of the share value at the request and at completion, so you share any loss in between. If you cancel a request you cannot make a new one for 24 hours. Vault profit comes from fees, funding and trader losses; it is all simulated.")));
+    }
 
-    // Leaderboard
-    const seg = (opts: string[], cur: string, set: (s: string) => void, labels: Record<string, string> = {}) => h("div", { class: "seg3", style: `grid-template-columns:repeat(${opts.length},1fr)` }, ...opts.map((o) => h("button", { "aria-pressed": String(o === cur), onclick: () => { set(o); clear(box); again(); } }, labels[o] ?? o)));
-    // Season switcher: the current season, the last few finished ones, and all time. The countdown ticks while the tab is shown.
-    const past = asArr(seasons.past).slice(0, 3), curS: Json | null = seasons.current ?? null;
-    const seasonOpts = ["current", ...past.map((s) => String(s.index)), "all"];
-    const seasonLabels: Record<string, string> = { current: curS ? `Season ${curS.index}` : "Current", all: "All time", ...Object.fromEntries(past.map((s) => [String(s.index), `Season ${s.index}`])) };
-    if (!seasonOpts.includes(lbSeason)) lbSeason = "current";
-    const countdown = h("p", { class: "muted", style: "margin:6px 0", role: "timer" });
-    const endTs = Number(board.endTs ?? 0), startTs = Number(board.startTs ?? seasons.upcoming?.startTs ?? 0);
-    const paintCountdown = () => {
-      const now = Date.now() / 1000;
-      countdown.textContent = board.season === "all" ? "All time: every closed paper trade counts."
-        : board.upcoming || (board.season === "current" && !curS) ? `The first season starts in ${fmtDuration(startTs - now)}.`
-        : board.current && endTs > now ? `Season ${board.season} ends in ${fmtDuration(endTs - now)}. Accounts are not reset; seasons only scope this board.`
-        : board.season !== undefined ? `Season ${board.season} has ended (trades closed ${new Date(Number(board.startTs) * 1000).toISOString().slice(0, 10)} to ${new Date((endTs - 1) * 1000).toISOString().slice(0, 10)}).` : "";
-    };
-    paintCountdown();
-    const cdTimer = window.setInterval(() => { if (!live() || !countdown.isConnected) window.clearInterval(cdTimer); else paintCountdown(); }, 1000);
-    const rows = asArr(board.leaders);
-    const lbRow = (r: Json, i: number | string) => [String(i), str(r.displayName) || shortAddr(str(r.wallet)), h("b", { class: cls(r.pnl) }, fmtSigned(r.pnl)), bpsPct(r.roiBps), fmtPct(Number(r.winRate) * 100, 0), String(r.trades)];
-    box.append(h("div", { class: "card" }, h("div", { class: "phead" }, h("h3", null, "Paper leaderboard"), paperBadge()),
-      seg(["pnl", "roi", "winrate"], lbMetric, (s) => { lbMetric = s; }), seg(seasonOpts, lbSeason, (s) => { lbSeason = s; }, seasonLabels), countdown,
-      rows.length ? table(["#", "Trader", "Realised PnL", "ROI", "Win rate", "Trades"], rows.map((r) => lbRow(r, r.rank)), 2) : h("p", { class: "muted" }, `No ranked paper traders yet (minimum ${board.minTrades ?? 3} closed trades).`),
-      board.me ? h("p", { class: "muted" }, "You: ", `${fmtSigned(board.me.pnl)} USDC · ${board.me.trades} trades`) : null,
-      h("p", { class: "note" }, str(board.note))));
+    if (wantLb) {
+      const seg = (opts: string[], cur: string, set: (s: string) => void, labels: Record<string, string> = {}) => h("div", { class: "chips" }, ...opts.map((o) => h("button", { class: "chip", "aria-pressed": String(o === cur), onclick: () => { set(o); clear(box); again(); } }, labels[o] ?? o)));
+      // Season switcher: the current season, the last few finished ones, and all time. The countdown ticks while the tab is shown.
+      const past = asArr(seasons.past).slice(0, 3), curS: Json | null = seasons.current ?? null;
+      const seasonOpts = ["current", ...past.map((s) => String(s.index)), "all"];
+      const seasonLabels: Record<string, string> = { current: curS ? `Season ${curS.index}` : "Current", all: "All time", ...Object.fromEntries(past.map((s) => [String(s.index), `Season ${s.index}`])) };
+      if (!seasonOpts.includes(lbSeason)) lbSeason = "current";
+      const countdown = h("p", { class: "pill-timer", role: "timer" });
+      const endTs = Number(board.endTs ?? 0), startTs = Number(board.startTs ?? seasons.upcoming?.startTs ?? 0);
+      const paintCountdown = () => {
+        const now = Date.now() / 1000;
+        countdown.textContent = board.season === "all" ? "All time: every closed paper trade counts."
+          : board.upcoming || (board.season === "current" && !curS) ? `The first season starts in ${fmtDuration(startTs - now)}.`
+          : board.current && endTs > now ? `Season ${board.season} ends in ${fmtDuration(endTs - now)}`
+          : board.season !== undefined ? `Season ${board.season} has ended (trades closed ${new Date(Number(board.startTs) * 1000).toISOString().slice(0, 10)} to ${new Date((endTs - 1) * 1000).toISOString().slice(0, 10)}).` : "";
+      };
+      paintCountdown();
+      const cdTimer = window.setInterval(() => { if (!live() || !countdown.isConnected) window.clearInterval(cdTimer); else paintCountdown(); }, 1000);
+      const rows = asArr(board.leaders);
+      const rowEl = (r: Json) => {
+        const name = str(r.displayName) || shortAddr(str(r.wallet)), roi = Number(r.roiBps) / 100, mine = !!board.me && r.wallet === signer.address();
+        return h("div", { class: `lrow${mine ? " mine" : ""}${Number(r.rank) <= 3 ? ` top${r.rank}` : ""}` },
+          h("span", { class: "lrank mono" }, String(r.rank)), tokenAvatar(name, 38),
+          h("span", { class: "ln" }, h("b", null, name), h("span", { class: "muted small" }, `Win ${fmtPct(Number(r.winRate) * 100, 0)} · ${r.trades} trades`)),
+          h("span", { class: "lr" }, h("b", { class: `mono big ${cls(roi)}` }, pctText(roi, 1)), h("span", { class: `mono small ${cls(r.pnl)}` }, `${fmtSigned(r.pnl)} USDC`)));
+      };
+      const me = board.me as Json | undefined, myRank = me ? rows.find((r) => r.wallet === signer.address())?.rank : undefined;
+      box.append(h("div", { class: "card pt-card lb" }, h("div", { class: "phead" }, h("h3", null, "Paper leaderboard"), paperBadge()),
+        countdown, seg(["pnl", "roi", "winrate"], lbMetric, (s) => { lbMetric = s; }, { pnl: "PnL", roi: "ROI", winrate: "Win rate" }), seg(seasonOpts, lbSeason, (s) => { lbSeason = s; }, seasonLabels),
+        h("p", { class: "muted small" }, board.season !== "all" && board.current ? "Accounts are not reset; seasons only scope this board." : ""),
+        rows.length ? h("div", { class: "lrows" }, ...rows.map(rowEl)) : h("p", { class: "muted empty" }, `No ranked paper traders yet (minimum ${board.minTrades ?? 3} closed trades).`),
+        h("p", { class: "note" }, str(board.note))));
+      if (me) box.append(h("div", { class: "me-pin" }, h("span", { class: "k" }, "You"), h("b", { class: "mono" }, myRank ? `#${myRank}` : "Unranked"), h("span", { class: "grow" }), h("b", { class: `mono ${cls(Number(me.roiBps))}` }, pctText(Number(me.roiBps) / 100, 1)), h("span", { class: `mono small ${cls(me.pnl)}` }, `${fmtSigned(me.pnl)} USDC · ${me.trades} trades`)));
+    }
 
-    // Stats
-    const o: Json = stats.overall ?? {};
-    const mk = asArr(stats.markets);
-    box.append(h("div", { class: "card" }, h("div", { class: "phead" }, h("h3", null, "Paper stats"), paperBadge()),
-      kv([["Open interest long / short", `${fmtUsd(o.oiLong)} / ${fmtUsd(o.oiShort)} USDC`], ["Net trader PnL (realised)", h("b", { class: cls(o.traderRealizedPnl) }, `${fmtSigned(o.traderRealizedPnl)} USDC`)],
-        ["Vault PnL", h("b", { class: cls(o.vaultPnl?.total) }, `${fmtSigned(o.vaultPnl?.total)} USDC`)], ["… from fees", `${fmtSigned(o.vaultPnl?.fromFees)} USDC`],
-        ["… from trader losses", `${fmtSigned(o.vaultPnl?.fromTraderLosses)} USDC`], ["… from funding", `${fmtSigned(o.vaultPnl?.fromFunding)} USDC`],
-        ["Volume · trades", `${fmtUsd(o.volume, 0)} USDC · ${o.trades ?? 0}`], ["Active traders 24h / 7d", `${o.activeTraders24h ?? 0} / ${o.activeTraders7d ?? 0}`],
-        ["Liquidations · ADLs", `${o.liquidations ?? 0} · ${o.adls ?? 0}`]]),
-      h("h4", null, "Per market"),
-      mk.length ? table(["Market", "Tier", "Long OI", "Short OI", "Net trader PnL", "Vault PnL", "Fees", "Trader losses", "Funding", "Budget used"],
-        mk.map((m) => [str(m.symbol) || shortAddr(str(m.mint)), String(m.tier), fmtUsd(m.oiLong), fmtUsd(m.oiShort), fmtSigned(m.netTraderPnl), fmtSigned(m.vaultPnl?.total), fmtSigned(m.vaultPnl?.fromFees),
-          fmtSigned(m.vaultPnl?.fromTraderLosses), fmtSigned(m.vaultPnl?.fromFunding), `${bpsPct(m.budgetUsedBps)}${m.adlMode ? " ADL" : m.reduceOnly ? " reduce-only" : ""}`]), 1)
-        : h("p", { class: "muted" }, "No paper markets have traded yet."),
-      h("p", { class: "note" }, "Net trader PnL is realised and net of fees and funding. Budget used is net trader profit as a share of the market's loss budget; at 100% the market goes reduce-only.")));
+    if (wantVault) {
+      const o: Json = stats.overall ?? {};
+      const mk = asArr(stats.markets);
+      box.append(h("div", { class: "card pt-card" }, h("div", { class: "phead" }, h("h3", null, "Paper stats"), paperBadge()),
+        kv([["Open interest long / short", `${fmtUsd(o.oiLong)} / ${fmtUsd(o.oiShort)} USDC`], ["Net trader PnL (realised)", h("b", { class: cls(o.traderRealizedPnl) }, `${fmtSigned(o.traderRealizedPnl)} USDC`)],
+          ["Vault PnL", h("b", { class: cls(o.vaultPnl?.total) }, `${fmtSigned(o.vaultPnl?.total)} USDC`)], ["… from fees", `${fmtSigned(o.vaultPnl?.fromFees)} USDC`],
+          ["… from trader losses", `${fmtSigned(o.vaultPnl?.fromTraderLosses)} USDC`], ["… from funding", `${fmtSigned(o.vaultPnl?.fromFunding)} USDC`],
+          ["Volume · trades", `${fmtUsd(o.volume, 0)} USDC · ${o.trades ?? 0}`], ["Active traders 24h / 7d", `${o.activeTraders24h ?? 0} / ${o.activeTraders7d ?? 0}`],
+          ["Liquidations · ADLs", `${o.liquidations ?? 0} · ${o.adls ?? 0}`]]),
+        h("h4", null, "Per market"),
+        ...(mk.length ? mk.map((m) => h("details", { class: "p-det mstat" }, h("summary", null, h("span", null, `${str(m.symbol) || shortAddr(str(m.mint))} · tier ${m.tier}`), h("span", { class: `mono small ${cls(m.netTraderPnl)}` }, fmtSigned(m.netTraderPnl))),
+          h("div", { class: "p-det-body" }, kv([["Long / short OI", `${fmtUsd(m.oiLong)} / ${fmtUsd(m.oiShort)}`], ["Net trader PnL", fmtSigned(m.netTraderPnl)], ["Vault PnL", fmtSigned(m.vaultPnl?.total)], ["Fees", fmtSigned(m.vaultPnl?.fromFees)],
+            ["Trader losses", fmtSigned(m.vaultPnl?.fromTraderLosses)], ["Funding", fmtSigned(m.vaultPnl?.fromFunding)], ["Budget used", `${bpsPct(m.budgetUsedBps)}${m.adlMode ? " ADL" : m.reduceOnly ? " reduce-only" : ""}`]])))) : [h("p", { class: "muted" }, "No paper markets have traded yet.")]),
+        h("p", { class: "note" }, "Net trader PnL is realised and net of fees and funding. Budget used is net trader profit as a share of the market's loss budget; at 100% the market goes reduce-only.")));
+    }
   }
 
   return {
     ticket, posCard, tabView, refresh, mintChanged,
-    start() { loop(); },
-    setVisible(v: boolean) { visible = v; ticket.hidden = !v; if (v) { drawTicket(); void refresh(); } },
+    start() { loop(); window.clearInterval(mTimer); mTimer = window.setInterval(() => void pollMarket(), 3_000); },
+    setVisible(v: boolean) { visible = v; ticket.hidden = !v; if (v) { drawAccount(); drawTicket(); void refresh(); } },
     get visible() { return visible; },
+    get positionCount() { return asArr(account?.positions).length; },
   };
 }
