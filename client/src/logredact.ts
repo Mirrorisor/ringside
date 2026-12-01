@@ -18,13 +18,17 @@ export function secretValues(env: NodeJS.ProcessEnv): string[] {
     const v = raw.trim();
     if (v.length < MIN_LEN || /^\d+$/.test(v) || v === "true" || v === "false") continue;
     out.add(v);
-    // For URLs also mask the parts that tend to hold the key on their own.
-    try {
-      const u = new URL(v);
-      for (const p of u.searchParams.values()) if (p.length >= MIN_LEN) out.add(p);
-      for (const seg of u.pathname.split("/")) if (seg.length >= 16) out.add(seg);
-      if (u.password.length >= MIN_LEN) out.add(u.password);
-    } catch { /* not a URL */ }
+    // A comma list (PAPER_RPC_URLS) is masked entry by entry too. For URLs also mask the parts that tend to hold the key on their own.
+    for (const part of v.includes(",") ? v.split(",").map((x) => x.trim()) : [v]) {
+      if (part.length < MIN_LEN) continue;
+      out.add(part);
+      try {
+        const u = new URL(part);
+        for (const p of u.searchParams.values()) if (p.length >= MIN_LEN) out.add(p);
+        for (const seg of u.pathname.split("/")) if (seg.length >= 16) out.add(seg);
+        if (u.password.length >= MIN_LEN) out.add(u.password);
+      } catch { /* not a URL */ }
+    }
   }
   return [...out].sort((a, b) => b.length - a.length);
 }

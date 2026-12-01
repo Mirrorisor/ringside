@@ -166,6 +166,10 @@ export interface PaperRpc {
   getMultiple(keys: string[]): Promise<(Uint8Array | null)[]>;
   /** Like `getMultiple` but with each account's owner program (external pools are only trusted when owned by the venue's program). */
   getMultipleInfo?(keys: string[]): Promise<({ data: Uint8Array; owner: string } | null)[]>;
+  /** Optional: the cluster's genesis hash (startup cluster check). */
+  getGenesisHash?(): Promise<string>;
+  /** Optional: whether an account exists on chain (getAccountInfo is not null). */
+  accountExists?(key: string): Promise<boolean>;
 }
 /** The real RPC (@solana/kit). Only used when PAPER_RPC_URL is configured; tests never reach it. */
 export async function kitPaperRpc(url: string): Promise<PaperRpc> {
@@ -176,6 +180,8 @@ export async function kitPaperRpc(url: string): Promise<PaperRpc> {
   const b64 = (a: { data: [string, string] } | null) => (a ? new Uint8Array(Buffer.from(a.data[0], "base64")) : null);
   return {
     async getSlot() { return BigInt(await rpc.getSlot({ commitment: "confirmed" }).send()); },
+    async getGenesisHash() { return String(await rpc.getGenesisHash().send()); },
+    async accountExists(key) { return (await rpc.getAccountInfo(key as never, { encoding: "base64", commitment: "confirmed" }).send()).value !== null; },
     async getCurves() {
       const res = (await rpc.getProgramAccounts(LAUNCH_PROGRAM, { encoding: "base64", filters: [{ memcmp: { offset: 0n, bytes: curveDisc as never, encoding: "base58" } }] }).send()) as unknown as { pubkey: string; account: { data: [string, string] } }[];
       return res.map((a) => ({ key: a.pubkey, data: b64(a.account)! }));
@@ -233,6 +239,10 @@ export interface RpcSourceOptions {
   fetchHermes?: () => Promise<{ e6: bigint; ts: bigint } | null>;
   /** Share one limiter with other sources on the same RPC (default: a private one). */
   limiter?: RateLimiter;
+  /** Mainnet only: whether the Ringside launch program exists on chain. When it does not, curve discovery (getProgramAccounts) is skipped and re-checked every `launchRecheckMs`. */
+  launchProgramExists?: () => Promise<boolean>;
+  launchRecheckMs?: number;
+  log?: (m: string) => void;
 }
 export class RpcPriceSource implements PriceSource {
   private nowMs: () => number;
@@ -244,8 +254,25 @@ export class RpcPriceSource implements PriceSource {
   /** Serialises RPC calls and spaces them by 1000 / maxRps ms. */
   private limited<T>(fn: () => Promise<T>): Promise<T> { return this.lim.run(fn); }
 
+  private launchAbsent: { checkedAt: number } | null = null;
+  private launchLogged = false;
+  /** True when the launch program is known to be missing (checked at most hourly while missing; a failed check counts as present). */
+  private async launchMissing(now: number): Promise<boolean> {
+    const check = this.o.launchProgramExists;
+    if (!check) return false;
+    if (this.launchAbsent && now - this.launchAbsent.checkedAt < (this.o.launchRecheckMs ?? 3_600_000)) return true;
+    if (!this.launchAbsent && this.curves) return false; // already found once
+    let exists = true;
+    try { exists = await this.limited(check); } catch { exists = true; }
+    if (exists) { this.launchAbsent = null; return false; }
+    this.launchAbsent = { checkedAt: now };
+    if (!this.launchLogged) { this.launchLogged = true; this.o.log?.("[paper] the Ringside launch program does not exist on this cluster: skipping curve discovery (getProgramAccounts), re-checking hourly"); }
+    return true;
+  }
+
   private async loadCurves(force = false): Promise<CurveFull[]> {
     const now = this.nowMs();
+    if (await this.launchMissing(now)) { this.curves = { at: now, list: [], keys: new Map() }; return []; }
     if (!force && this.curves && now - this.curves.at < (this.o.discoveryMs ?? 60_000)) return this.curves.list;
     const raw = await this.limited(() => this.o.rpc.getCurves());
     const list: CurveFull[] = [], keys = new Map<string, string>();

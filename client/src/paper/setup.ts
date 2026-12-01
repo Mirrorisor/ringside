@@ -12,7 +12,9 @@
  *   PAPER_SEASON_START       ISO date (UTC) of season 0 (default 2026-01-05); PAPER_SEASON_DAYS season length in days (default 14). Seasons only scope the leaderboard
  *   PAPER_CRANK_MS           crank interval (default 5000): marks, funding, liquidations, ADL
  *   PAPER_RPC_URL            Solana RPC the real curves and pools are read from (default: the public RPC of NETWORK; use a provider that allows getProgramAccounts)
- *   PAPER_RPC_MAX_RPS        RPC calls per second at most (default 8)
+ *   PAPER_RPC_URLS           comma list of several RPC providers (one account each; merged with PAPER_RPC_URL, deduplicated, https only): reads are spread round-robin,
+ *                            a failing provider is parked in a cooldown, getProgramAccounts skips providers that refuse it (see multirpc.ts). Every provider must pass the genesis-hash check.
+ *   PAPER_RPC_MAX_RPS        RPC calls per second at most, per provider (default 8): one number for all, or a comma list matching the URLs
  *   PAPER_FULL_REFRESH_MS    all tokens are re-read this often (default 60000); markets with positions every crank
  *   PAPER_DISCOVERY_MS       how long the token list (getProgramAccounts) is reused (default 60000)
  *   PAPER_SOL_USD            fallback SOL/USD when Pyth is unavailable (unset: no fallback, trading pauses until Pyth is fresh)
@@ -32,6 +34,8 @@ import { createPaperHandler, type PaperHandler } from "./routes.js";
 import { PaperService, USDC, DEFAULT_CONFIG, capScaleFor, type PaperConfig } from "./service.js";
 import { PaperStore } from "./store.js";
 import { parseSeasonDays, parseSeasonStart } from "./seasons.js";
+import { LAUNCH_PROGRAM } from "../graduation.js";
+import { MultiRpc, PassThroughLimiter, hostOf, rpcEntriesFromEnv, vetProviders } from "./multirpc.js";
 import { PriceCache, RpcPriceSource, RateLimiter, kitPaperRpc, type PaperRpc, type PriceSource } from "./prices.js";
 import { CompositePriceSource, ExternalPriceSource, discoverExternalPools, externalConfigFromEnv, externalGate } from "./external.js";
 import { withHyperliquid } from "./hyperliquid.js";
@@ -104,16 +108,20 @@ export function externalSource(ringside: PriceSource, rpc: PaperRpc, limiter: Ra
 export async function startPaper(social: SocialStore, env: Record<string, string | undefined> = process.env, log: (m: string) => void = console.log): Promise<{ handler: PaperHandler; service: PaperService; stop: () => void }> {
   const network = networkFromEnv(env);
   const capMult = capMultFromEnv(env, network); // throws before anything starts
-  const rpcUrl = env.PAPER_RPC_URL || DEFAULT_RPC[network];
-  const rpc = await kitPaperRpc(rpcUrl);
-  const { createSolanaRpc } = await import("@solana/kit");
-  const detected = await detectCluster(async () => String(await createSolanaRpc(rpcUrl).getGenesisHash().send()));
+  const entries = rpcEntriesFromEnv(env, DEFAULT_RPC[network]);
+  const probes = await Promise.all(entries.map((e) => kitPaperRpc(e.url)));
+  const vet = await vetProviders(entries, env.NETWORK, (_e, i) => probes[i].getGenesisHash!(), log);
+  const detected = vet.detected;
   const clusterErr = paperClusterError(env.NETWORK, detected, capMult);
   if (clusterErr) throw new Error(clusterErr);
-  const maxRps = num(env, "PAPER_RPC_MAX_RPS", 8);
-  const limiter = new RateLimiter(() => maxRps);
+  const kept = vet.kept.map((e) => ({ ...e, rpc: probes[entries.indexOf(e)] }));
+  const multi = new MultiRpc(kept, { log });
+  const rpc: PaperRpc = multi;
+  const stopReport = multi.startReporting();
+  const maxRps = Math.min(...kept.map((k) => k.maxRps));
+  const limiter = new PassThroughLimiter(); // each provider has its own RateLimiter inside MultiRpc
   const ringside = new RpcPriceSource({
-    rpc, maxRps, limiter, discoveryMs: num(env, "PAPER_DISCOVERY_MS", 60_000),
+    rpc, maxRps, limiter, log, launchProgramExists: network === "mainnet" ? () => multi.accountExists(LAUNCH_PROGRAM) : undefined, discoveryMs: num(env, "PAPER_DISCOVERY_MS", 60_000),
     fallbackSolUsd: env.PAPER_SOL_USD ? Number(env.PAPER_SOL_USD) : undefined, pythApiKey: env.PYTH_API_KEY || undefined, hermesUrl: env.HERMES_URL || undefined,
   });
   // Hyperliquid markets (PAPER_HYPERLIQUID, default on) are separate from Solana: they run on any NETWORK and do not need the RPC to be mainnet.
@@ -121,8 +129,9 @@ export async function startPaper(social: SocialStore, env: Record<string, string
   const cache = new PriceCache(source, { fullRefreshMs: num(env, "PAPER_FULL_REFRESH_MS", 60_000) });
   const cfg = paperConfigFromEnv(env);
   const capScale = capScaleFor(cfg.startUsdc ?? DEFAULT_CONFIG.startUsdc);
-  const service = new PaperService({ store: new PaperStore(social), cache, config: { ...cfg, capMult, capScale }, network, log });
-  const stop = service.startCrank(Math.max(1_000, num(env, "PAPER_CRANK_MS", 5_000)));
-  log(`[paper] PAPER perps on (simulation only, no real money): ${network}, RPC ${new URL(rpcUrl).host}, start ${Number(service.cfg.startUsdc / USDC)} paper USDC${capScale > 1 ? `, caps x${capScale} for the balance` : ""}${capMult > 1 ? `, x${capMult} devnet test` : ""}`);
+  const service = new PaperService({ store: new PaperStore(social), cache, config: { ...cfg, capMult, capScale }, network, log, rpcStatus: () => multi.status() });
+  const stopCrank = service.startCrank(Math.max(1_000, num(env, "PAPER_CRANK_MS", 5_000)));
+  const stop = () => { stopCrank(); stopReport(); };
+  log(`[paper] PAPER perps on (simulation only, no real money): ${network}, RPC ${kept.map((k, i) => `#${i + 1} ${hostOf(k.url)}`).join(", ")}, start ${Number(service.cfg.startUsdc / USDC)} paper USDC${capScale > 1 ? `, caps x${capScale} for the balance` : ""}${capMult > 1 ? `, x${capMult} devnet test` : ""}`);
   return { handler: createPaperHandler(service), service, stop };
 }
