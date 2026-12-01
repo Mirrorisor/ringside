@@ -19,7 +19,7 @@ import { HyperliquidPriceSource, WithHyperliquid, hlConfigFromEnv } from "../../
 import { LEGACY, fakeSource, b58, Q } from "../paper-harness.mjs";
 
 const CLIENT = fileURLToPath(new URL("../..", import.meta.url));
-const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".json": "application/json", ".map": "application/json" };
+const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".json": "application/json", ".map": "application/json" };
 
 /** Builds the paper-only app (VITE_PAPER_ONLY=1) into a fresh temp dir. Never touches client/dist-app. */
 export function buildPaperApp() {

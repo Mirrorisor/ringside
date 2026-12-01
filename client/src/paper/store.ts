@@ -214,6 +214,12 @@ export class PaperStore implements HistoryStore, TokenInfoStore {
   ordersOf(wallet: string, all: boolean, limit = 50): LimitOrderRow[] {
     return (this.db.prepare(`SELECT * FROM paper_orders WHERE wallet = ? ${all ? "" : "AND status = 'open'"} ORDER BY id DESC LIMIT ?`).all(wallet, limit) as Record<string, unknown>[]).map(this.orderRow);
   }
+  /** Collateral reserved by a wallet's open limit orders (it left `cash` when the order was placed and returns on cancel or expiry; on a fill it becomes the position's collateral). */
+  openOrderCollateral(wallet: string): bigint {
+    let sum = 0n;
+    for (const r of this.db.prepare("SELECT collateral FROM paper_orders WHERE wallet = ? AND status = 'open'").all(wallet) as { collateral: string }[]) sum += big(r.collateral);
+    return sum;
+  }
   openOrderCount(wallet: string): number { return n((this.db.prepare("SELECT COUNT(*) AS c FROM paper_orders WHERE wallet = ? AND status = 'open'").get(wallet) as { c: number }).c); }
   /** Open orders on a market, oldest first (the order the crank tries them in). */
   openOrdersIn(mint: string): LimitOrderRow[] { return (this.db.prepare("SELECT * FROM paper_orders WHERE mint = ? AND status = 'open' ORDER BY id").all(mint) as Record<string, unknown>[]).map(this.orderRow); }

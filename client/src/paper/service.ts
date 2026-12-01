@@ -196,23 +196,28 @@ export class PaperService {
 
   // ---- accounts ----
   /** Everything about a wallet's paper account. */
-  /** Cash plus open positions' equity plus LP value, marked at the cache's prices. */
+  /**
+   * The account's whole worth: cash, plus open positions' equity, plus LP value, plus the collateral that open limit orders have reserved (it left cash when the
+   * order was placed but is still the trader's: it comes back on cancel or expiry and becomes the position's collateral on a fill), marked at the cache's prices.
+   * Placing or cancelling an order therefore never moves equity, PnL or top-up eligibility. Realised-PnL leaderboards do not use this number.
+   */
   private worth(wallet: string, a: AccountRow, vault: Vault) {
     const positions = this.store.positionsOf(wallet).map((r) => this.positionView(r, vault));
     let posEquity = 0n, unrealized = 0n;
     for (const p of positions) { posEquity += p.raw.equity; unrealized += p.raw.unrealized; }
     const lp = this.lpView(wallet, vault);
     const lpValue = lp.raw.value + lp.raw.pendingValue;
-    return { positions, posEquity, unrealized, lp, lpValue, equity: a.cash + posEquity + lpValue };
+    const inOrders = this.store.openOrderCollateral(wallet);
+    return { positions, posEquity, unrealized, lp, lpValue, inOrders, equity: a.cash + posEquity + lpValue + inOrders };
   }
   summary(wallet: string) {
     return this.store.tx(() => {
       const a = this.account(wallet);
       const vault = this.vault();
-      const { positions, posEquity, unrealized, lp, lpValue, equity } = this.worth(wallet, a, vault);
+      const { positions, posEquity, unrealized, lp, lpValue, inOrders, equity } = this.worth(wallet, a, vault);
       return {
         paper: true as const, wallet, cash: usd(a.cash), startUsdc: usd(a.startUsdc), topupsTotal: usd(a.topupsTotal),
-        positionsEquity: usd(posEquity), unrealizedPnl: usd(unrealized), lpValue: usd(lpValue), equity: usd(equity),
+        positionsEquity: usd(posEquity), unrealizedPnl: usd(unrealized), lpValue: usd(lpValue), openOrdersCash: usd(inOrders), equity: usd(equity),
         pnl: usd(equity - a.startUsdc - a.topupsTotal), topup: this.topupInfo(a, equity),
         positions: positions.map((p) => p.view), lp: lp.view,
       };

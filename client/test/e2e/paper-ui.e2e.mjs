@@ -75,7 +75,7 @@ test("loads: paper-only banner, no launch / spot / real-perps UI, no console err
   await page.getByRole("button", { name: "Connect wallet" }).waitFor();
   await page.getByRole("heading", { name: "Connect a wallet to start paper trading" }).waitFor();
   assert.equal(await page.getByText("Paper perp tab").count(), 0, "no stale \"(Paper perp tab)\" copy");
-  assert.deepEqual(s.external.filter((u) => !/fonts\.(googleapis|gstatic)\.com|^https:\/\/img\.ringside\.test\//.test(u)), [], "no request leaves the page's own origin except the font stylesheet and token logos (<img> only)");
+  assert.deepEqual(s.external.filter((u) => !/^https:\/\/img\.ringside\.test\//.test(u)), [], "no request leaves the page's own origin except token logos (<img> only): fonts are self-hosted");
   await finish();
 });
 
@@ -196,11 +196,19 @@ test("limit order: shows under open orders with cash reserved; cancel restores t
   assert.match(rowText, /BTC/); assert.match(rowText, /60,000\.00/); assert.match(rowText, /2,500\.00/);
   const cash = Number((await cashText()).match(/([\d,]+\.\d\d)/)[1].replace(/,/g, ""));
   assert.ok(cash <= 9_750 && cash > 9_700, `250 USDC collateral (plus fee) reserved, cash is ${cash}`);
+  // the account value still counts the reserved cash and says so
+  const eq = page.locator("[data-acct=equity]").filter({ visible: true }).first(); // the strip that is on screen at this width
+  await eq.locator("[data-open-orders]").waitFor({ timeout: TMO });
+  const eqText = await eq.innerText();
+  assert.match(eqText, /10,000\.00/, `equity is unchanged by the reservation: ${eqText}`);
+  const note = (await eq.locator("[data-open-orders]").innerText()).match(/^incl\. \$([\d,]+\.\d\d) in open orders$/);
+  assert.ok(note && Math.abs(Number(note[1].replace(/,/g, "")) - (10_000 - cash)) < 0.01, `the note names the reserved cash: ${note?.[0]}`);
   await page.locator("#paperPos").getByRole("button", { name: "Cancel", exact: true }).click();
   await status(/Limit order cancelled/);
   await page.getByRole("heading", { name: "Open limit orders (0)" }).waitFor({ timeout: TMO });
   await page.getByText("No open limit orders.").waitFor();
   assert.match(await cashText(), /10,000\.00/);
+  assert.equal(await page.locator("[data-acct=equity] [data-open-orders]").count(), 0, "no note once nothing is reserved");
   await finish();
 });
 
@@ -920,5 +928,28 @@ test("admin: an admin wallet sees the Admin entry; the page has KPI tiles, chart
   // Escape closes it and the page is usable again
   await page.keyboard.press("Escape");
   await page.locator("#adminPage").waitFor({ state: "detached", timeout: TMO });
+  await finish();
+});
+
+// -------------------------------------------------------------------------------------------------------------------
+// Self-hosted fonts: no request to any Google host, the woff2 files come from our own origin and are really used.
+test("fonts: Inter is served from our own origin (woff2 under /assets) and no request goes to a Google host", async () => {
+  const { page } = s;
+  const seen = [];
+  page.on("response", (r) => seen.push({ url: r.url(), status: r.status(), type: r.headers()["content-type"] ?? "" }));
+  await signIn();
+  await page.evaluate(() => document.fonts.ready);
+  const own = new URL(stack.url).origin;
+  const all = seen.map((x) => x.url);
+  assert.deepEqual(all.filter((u) => /google|gstatic|fonts\./i.test(new URL(u).host)), [], "no request to a Google (or any font) host");
+  assert.deepEqual(s.external.filter((u) => !/^https:\/\/img\.ringside\.test\//.test(u)), [], "nothing leaves our origin but token logos");
+  const woff = seen.filter((x) => /\.woff2$/.test(new URL(x.url).pathname));
+  assert.ok(woff.some((x) => x.url.startsWith(`${own}/assets/inter-latin-400-normal`) && x.status === 200 && /font\/woff2/.test(x.type)), `Inter 400 comes from /assets on our origin: ${JSON.stringify(woff)}`);
+  assert.ok(woff.every((x) => x.url.startsWith(own)), "every font file is same-origin");
+  const faces = await page.evaluate(() => [...document.fonts].filter((f) => f.status === "loaded").map((f) => `${f.family} ${f.weight}`));
+  assert.ok(faces.some((f) => /Inter 400/.test(f)) && faces.some((f) => /Inter 600/.test(f)), `Inter 400 and 600 are loaded: ${JSON.stringify(faces)}`);
+  assert.equal(await page.evaluate(() => document.fonts.check("400 16px Inter")), true);
+  const html = await (await fetch(stack.url)).text();
+  assert.equal(/googleapis|gstatic/.test(html), false, "the page markup names no Google host");
   await finish();
 });

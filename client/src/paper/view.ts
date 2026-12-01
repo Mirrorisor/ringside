@@ -126,6 +126,16 @@ export function fmtUsd(s: string | number | null | undefined, d = 2): string {
   const v = n(s);
   return Number.isFinite(v) ? v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }) : "–";
 }
+/**
+ * How the account's value is shown. `equity` is the server's total (cash + positions + LP + the collateral reserved by open limit orders); `openOrders` is that last
+ * part, so the screen can say "incl. $X in open orders" next to it. Nothing is added here: the total has one source, the server. The note is null with no open orders
+ * (or a dust amount that would read as $0.00).
+ */
+export function accountValueView(acc: { equity?: unknown; openOrdersCash?: unknown } | null | undefined): { equity: string | null; openOrders: number; note: string | null } {
+  const eq = n(acc?.equity as string | number | null | undefined), oo = n(acc?.openOrdersCash as string | number | null | undefined);
+  const orders = Number.isFinite(oo) && oo >= 0.005 ? oo : 0;
+  return { equity: Number.isFinite(eq) ? fmtUsd(eq) : null, openOrders: orders, note: orders > 0 ? `incl. $${fmtUsd(orders)} in open orders` : null };
+}
 /** Signed: "+1.50" / "−1.50" (true minus sign). */
 export function fmtSigned(s: string | number | null | undefined, d = 2): string {
   const v = n(s);

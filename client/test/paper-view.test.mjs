@@ -119,3 +119,14 @@ test("previewOpen: the majors tier (3, Hyperliquid) previews 20x, not the progra
   assert.ok(p.leverage > 19.9 && p.leverage <= 20.01, `leverage ${p.leverage}`);
   assert.equal(V.previewOpen({ side: "long", tier: 3, collateral: col, leverageX100: 2000, fillQ64: Q, maxLeverage: 5 }).sizeUsd < 500n * V.USDC, true);
 });
+
+test("accountValueView: the server's total with an 'incl. $X in open orders' note only when orders hold cash", () => {
+  assert.deepEqual(V.accountValueView({ equity: "10000.000000", openOrdersCash: "0.000000" }), { equity: "10,000.00", openOrders: 0, note: null });
+  assert.deepEqual(V.accountValueView({ equity: "10250.5", openOrdersCash: "200.250000" }), { equity: "10,250.50", openOrders: 200.25, note: "incl. $200.25 in open orders" });
+  assert.equal(V.accountValueView({ equity: "1234567.891", openOrdersCash: "1500" }).note, "incl. $1,500.00 in open orders");
+  assert.equal(V.accountValueView({ equity: "50", openOrdersCash: "0.001" }).note, null, "dust that would read $0.00 is not announced");
+  // an older answer without the field, a missing account and garbage never throw and never invent a note
+  assert.deepEqual(V.accountValueView({ equity: "12" }), { equity: "12.00", openOrders: 0, note: null });
+  assert.deepEqual(V.accountValueView(null), { equity: null, openOrders: 0, note: null });
+  assert.deepEqual(V.accountValueView({ equity: "abc", openOrdersCash: "-5" }), { equity: null, openOrders: 0, note: null });
+});

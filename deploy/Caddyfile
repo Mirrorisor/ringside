@@ -11,9 +11,8 @@
 		Cross-Origin-Opener-Policy "same-origin"
 		# Mobile Wallet Adapter (Android Chrome) talks to the wallet over ws://localhost:<port>; http://localhost (port 80 only) is the one-off fetch
 		# the library makes to trigger Chrome's local-network permission prompt. No remote/reflector host is configured, so no wss: host is allowed.
-		# What the app needs: its own script and API (same origin), inline <style> and the Google Fonts stylesheet,
-		# the font files, and https avatar images. It never calls an RPC or any other host from the browser.
-		Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' ws://localhost:* http://localhost; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
+		# What the app needs: its own script, styles, fonts (self-hosted woff2 under /assets) and API (same origin), inline <style>, and https avatar images. It never calls an RPC or any other host from the browser.
+		Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' ws://localhost:* http://localhost; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
 		-Server
 	}
 

@@ -2,7 +2,7 @@ import { clear, h as hh, shortAddr } from "../social/dom";
 import { signIn, signedIn, type Signer } from "../social/auth";
 import { PaperApiError, paperApi } from "./api";
 import {
-  bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtPrice, fmtUsd, levelFromPct, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, unitLabel, usdcToString, type PriceUnit,
+  accountValueView, bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtPrice, fmtUsd, levelFromPct, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, unitLabel, usdcToString, type PriceUnit,
 } from "../../src/paper/view";
 import { triggerProblem } from "../../src/paper/triggers";
 import { INVITE_LEAD, inviteIntentUrl } from "../../src/growth/refcode";
@@ -222,14 +222,15 @@ export function createPaperUi(deps: PaperDeps) {
 
   // account strip
   const acctTicket = h("div", { class: "strip" }), acctHome = h("div", { class: "strip" }), acctPos = h("div", { class: "strip" }), topupBox = h("div");
-  const stripCell = (k: string, v: string | HTMLElement, hook: string) => h("div", { class: "cell", "data-acct": hook }, h("span", { class: "k" }, k), h("span", { class: "mono v" }, v));
+  const stripCell = (k: string, v: string | HTMLElement, hook: string, sub?: string | null) => h("div", { class: "cell", "data-acct": hook }, h("span", { class: "k" }, k), h("span", { class: "mono v" }, v), sub ? h("span", { class: "sub", "data-open-orders": "" }, sub) : null);
   function drawAccount() {
     for (const box of [acctTicket, acctHome, acctPos]) {
       clear(box);
       box.hidden = !signedIn(signer); // the signed-out preview has no account to show
       if (!account) { box.append(stripCell("Equity", "–", "equity"), stripCell("Cash", "–", "cash"), stripCell("Unrealised", "–", "upnl")); continue; }
       const upnl = asArr(account.positions).reduce((s, p) => s + Number(p.unrealizedPnl || 0), 0);
-      box.append(stripCell("Equity", fmtUsd(account.equity), "equity"), stripCell("Cash", fmtUsd(account.cash), "cash"), stripCell("Unrealised", h("span", { class: cls(upnl) }, fmtSigned(upnl)), "upnl"));
+      const av = accountValueView(account);
+      box.append(stripCell("Equity", av.equity ?? "–", "equity", av.note), stripCell("Cash", fmtUsd(account.cash), "cash"), stripCell("Unrealised", h("span", { class: cls(upnl) }, fmtSigned(upnl)), "upnl"));
     }
     clear(topupBox);
     if (account) topupBox.append(topupRow(account.topup ?? {}));
@@ -968,7 +969,7 @@ export function createPaperUi(deps: PaperDeps) {
       wantLb && !(anon && lbMetric === "invites") ? paperApi.leaderboard(lbMetric, lbSeason).catch(() => paperApi.leaderboard(lbMetric, "all")) : Promise.resolve({} as Json),
       anon ? Promise.resolve({} as Json) : paperApi.account(), wantLb ? paperApi.seasons().catch(() => ({}) as Json) : Promise.resolve({} as Json)]);
     if (!live()) return;
-    if (wantVault && !anon) box.append(h("div", { class: "strip pt-card flat" }, stripCell("Equity", fmtUsd(acc.equity), "equity"), stripCell("Cash", fmtUsd(acc.cash), "cash"), stripCell("PnL", h("span", { class: cls(acc.pnl) }, fmtSigned(acc.pnl)), "pnl")));
+    if (wantVault && !anon) box.append(h("div", { class: "strip pt-card flat" }, stripCell("Equity", accountValueView(acc).equity ?? "–", "equity", accountValueView(acc).note), stripCell("Cash", fmtUsd(acc.cash), "cash"), stripCell("PnL", h("span", { class: cls(acc.pnl) }, fmtSigned(acc.pnl)), "pnl")));
     box.append(out);
     if (wantLb && !anon) box.append(inviteCard());
 

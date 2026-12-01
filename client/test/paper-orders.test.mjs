@@ -423,3 +423,51 @@ test("migration: a database already at schema 2 (trigger column, no entry price)
   assert.equal(a.getMeta("schema"), "4");
   social.close();
 });
+
+test("account value includes the cash reserved by open limit orders: placing and cancelling never move equity, PnL or the top-up test; the realised-PnL leaderboard ignores it", async () => {
+  const w = await setup({ config: { topupBelowUsdc: 1_200_000_000n } }); // a top-up needs a worth under $1,200
+  const u = await w.login();
+  const acct = async () => (await w.call("GET", "/paper/account", { token: u.token })).json;
+  const a0 = await acct();
+  assert.equal(Number(a0.openOrdersCash), 0); assert.equal(Number(a0.equity), Number(a0.cash));
+  const r = await limit(w, u, { collateral: "100", size: "150" });
+  assert.equal(r.status, 200);
+  let a = await acct();
+  assert.equal(Number(a.cash), Number(a0.cash) - 100, "the order's collateral left cash");
+  assert.equal(Number(a.openOrdersCash), 100, "and is reported as cash in open orders");
+  assert.equal(Number(a.equity), Number(a0.equity), "equity still counts it");
+  assert.equal(Number(a.pnl), Number(a0.pnl), "PnL does not show the reservation as a loss");
+  assert.equal(Number(a.equity), Number(a.cash) + Number(a.positionsEquity) + Number(a.lpValue) + Number(a.openOrdersCash));
+  // the top-up test sees the whole worth: with $900 cash and $100 reserved the worth is $1,000, under the $1,200 line
+  const ps = w.svc.store;
+  ps.putAccount({ ...ps.getAccount(u.wallet), cash: 900_000_000n });
+  a = await acct();
+  assert.equal(Number(a.equity), 1000); assert.equal(a.topup.eligible, true, "a worth of $1,000 is under the $1,200 line");
+  ps.putAccount({ ...ps.getAccount(u.wallet), cash: 1_150_000_000n }); // cash 1,150 + 100 reserved = 1,250, over the line (cash alone would qualify)
+  a = await acct();
+  assert.equal(Number(a.equity), 1250); assert.equal(a.topup.eligible, false, "the reserved cash counts towards the worth");
+  assert.equal(code(await w.call("POST", "/paper/topup", { token: u.token, body: {} })), "topup_not_needed");
+  // realised-PnL ranking: no closed trade, so the wallet is not ranked and its realised numbers are zero whatever is reserved
+  const lb = (await w.call("GET", "/paper/leaderboard?metric=pnl&season=all", { token: u.token })).json;
+  assert.equal(lb.leaders.length, 0); assert.equal(Number(lb.me.pnl), 0); assert.equal(lb.me.trades, 0);
+  // cancel: the money is back in cash and equity is unchanged by it
+  const before = Number((await acct()).equity);
+  const id = (await w.call("GET", "/paper/orders", { token: u.token })).json.orders[0].id;
+  assert.equal((await w.call("DELETE", `/paper/orders/${id}`, { token: u.token })).status, 200);
+  a = await acct();
+  assert.equal(Number(a.openOrdersCash), 0); assert.equal(Number(a.equity), before);
+  w.close();
+});
+
+test("a filled limit order moves its reservation into the position: equity is cash + position, openOrdersCash is 0 again", async () => {
+  const w = await setup();
+  const u = await w.login();
+  const a0 = (await w.call("GET", "/paper/account", { token: u.token })).json;
+  await limit(w, u, { collateral: "100", size: "150" });
+  w.fake.price(w.mint, Q(94)); await tick(w);
+  const a = (await w.call("GET", "/paper/account", { token: u.token })).json;
+  assert.equal(Number(a.openOrdersCash), 0); assert.equal(a.positions.length, 1);
+  assert.equal(Number(a.equity), Number(a.cash) + Number(a.positionsEquity) + Number(a.lpValue));
+  assert.ok(Math.abs(Number(a.equity) - Number(a0.equity)) < 5, "only fees and the price move change it");
+  w.close();
+});
