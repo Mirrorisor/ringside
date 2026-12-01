@@ -76,6 +76,13 @@ select{width:100%;min-height:42px;font-size:16px;border:1px solid var(--line);bo
 .no-perps [data-perps]{display:none!important}
 html:not(.no-perps) [data-perps-off]{display:none!important}
 html:not(.paper) [data-paper]{display:none!important}
+html:not(.paper-only) .ponly{display:none!important}
+.paper-only [data-launch],.paper-only [data-launch-off]{display:none!important}
+.ponly{background:var(--ink);color:var(--bg);text-align:center;font-size:13px;font-weight:600;padding:6px 12px}
+.paper-only #trade{grid-template-columns:minmax(0,1fr) 380px}
+.paper-only #trade>.stack:first-child{display:none}
+.paper-only #trade>.stack:last-child{order:-1}
+@media(max-width:1100px){.paper-only #trade{grid-template-columns:minmax(0,1fr)}}
 .pbadge{display:inline-block;font-size:11px;font-weight:700;letter-spacing:.03em;border:1px solid var(--short);color:var(--short);border-radius:99px;padding:1px 8px;white-space:nowrap}
 .phead{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}.phead h3{margin:0}
 .scroll{overflow-x:auto}.seg.three{grid-template-columns:repeat(3,1fr)}
@@ -84,21 +91,22 @@ html:not(.paper) [data-paper]{display:none!important}
 </style>
 </head>
 <body>
+<div class="ponly" role="note">Paper trading only · Ringside launchpad coming soon</div>
 <header class="top">
-  <h1>Ringside <span class="muted" style="font-family:Inter;font-weight:500">devnet</span></h1>
+  <h1>Ringside <span class="muted" style="font-family:Inter;font-weight:500"><span data-launch-off>devnet</span></span></h1>
   <div class="wallet">
-    <span class="pill" title="Browser devnet wallet: launches tokens and buys on the curve">Wallet <b id="wAddr">…</b> · <b id="wSol">…</b></span>
+    <span data-launch class="pill" title="Browser devnet wallet: launches tokens and buys on the curve">Wallet <b id="wAddr">…</b> · <b id="wSol">…</b></span>
     <span data-perps class="pill shield" title="Private trading account: trades perps through the relayer and never holds SOL">Trading acct <b id="tAddr">…</b> · <b id="tUsdc">…</b> · <b id="tSol">…</b></span>
     <button data-perps id="backup" title="Download the trading account's key; it holds your margin and lives only in this browser">Back up trading key</button>
     <button id="connect" title="Phantom, Backpack, Solflare or any Wallet Standard wallet">Connect wallet</button>
-    <button id="faucet">Get test funds</button>
+    <button data-launch id="faucet">Get test funds</button>
   </div>
 </header>
 <nav class="tabs" id="tabs" aria-label="Sections"></nav>
 <section id="social" hidden></section>
 <main id="trade">
   <div class="stack">
-    <div class="card">
+    <div data-launch class="card">
       <h3>Launch a token</h3>
       <form id="launch">
         <label for="lName">Name</label><input id="lName" maxlength="32" required>
@@ -109,18 +117,18 @@ html:not(.paper) [data-paper]{display:none!important}
         <button class="primary" style="width:100%;margin-top:12px"><span data-perps>Launch with perps</span><span data-perps-off>Launch</span></button>
       </form>
     </div>
-    <div class="card">
+    <div data-launch class="card">
       <h3>Markets</h3>
       <div class="list" id="markets" style="margin-top:10px"><span class="muted">Loading from devnet…</span></div>
     </div>
-    <div class="card" id="mineCard" hidden>
+    <div data-launch class="card" id="mineCard" hidden>
       <h3>My launches</h3>
       <div id="mine" style="margin-top:6px"></div>
     </div>
   </div>
 
   <div class="stack">
-    <div class="card">
+    <div data-launch class="card">
       <div class="head">
         <img id="tImg" alt="" hidden style="width:56px;height:56px;border-radius:12px;object-fit:cover;margin-right:12px;vertical-align:middle"><div><h2 id="tName">Pick a market</h2><span class="muted" id="tSub"></span></div>
         <div data-perps class="stat"><span class="muted">Mark (TWAP, banded)</span><b id="sMark">–</b></div>
@@ -131,7 +139,7 @@ html:not(.paper) [data-paper]{display:none!important}
       <p class="muted" style="margin:6px 0 0"><span data-perps>Grey = curve spot · dark = mark · red = ±15% band. </span>Plotted from when you opened this page.</p>
       <div style="margin-top:12px"><div class="rows" style="margin:0 0 6px"><div><span>Bonding curve → graduation</span><span id="sProg">–</span></div></div><div class="bar"><i id="sProgBar" style="width:0"></i></div></div>
     </div>
-    <div class="card">
+    <div data-launch class="card">
       <h3>Creator fees</h3>
       <div class="fees" id="feesBody" style="margin-top:8px"><span class="muted">Pick a market.</span></div>
     </div>
@@ -141,13 +149,13 @@ html:not(.paper) [data-paper]{display:none!important}
       <p class="muted" id="posEmpty">No open positions in this market.</p>
     </div>
     <div data-paper class="card" id="paperPosHost"></div>
-    <div class="card"><h3>Activity</h3><div class="log" id="log" style="margin-top:8px"></div></div>
+    <div data-launch class="card"><h3>Activity</h3><div class="log" id="log" style="margin-top:8px"></div></div>
   </div>
 
   <div class="stack">
     <div class="card">
-      <div data-perps class="seg" id="modeSeg" role="group" aria-label="Order type"><button id="mPerp" data-mode="perp" aria-pressed="true">Perp</button><button id="mSpot" data-mode="spot" aria-pressed="false">Spot</button><button data-paper data-mode="paper" id="mPaper" aria-pressed="false">Paper perp</button></div>
-      <div data-perps-off data-paper class="seg" role="group" aria-label="Order type"><button data-mode="spot" aria-pressed="true">Spot</button><button data-mode="paper" aria-pressed="false">Paper perp</button></div>
+      <div data-perps data-launch class="seg" id="modeSeg" role="group" aria-label="Order type"><button id="mPerp" data-mode="perp" aria-pressed="true">Perp</button><button id="mSpot" data-mode="spot" aria-pressed="false">Spot</button><button data-paper data-mode="paper" id="mPaper" aria-pressed="false">Paper perp</button></div>
+      <div data-perps-off data-paper data-launch class="seg" role="group" aria-label="Order type"><button data-mode="spot" aria-pressed="true">Spot</button><button data-mode="paper" aria-pressed="false">Paper perp</button></div>
       <div data-perps id="perpBox">
         <div class="seg" style="margin-top:10px" role="group" aria-label="Side"><button id="sLong" aria-pressed="true">Long</button><button id="sShort" aria-pressed="false">Short</button></div>
         <label for="col">Collateral (USDC)</label><input id="col" class="num" inputmode="decimal" value="2.6">
@@ -165,7 +173,7 @@ html:not(.paper) [data-paper]{display:none!important}
         <p class="note">Sent through the relayer, which pays the fees and rent. A keeper fills it at least 2 slots later.</p>
       </div>
       <div data-paper id="paperBox" hidden></div>
-      <div id="spotBox" hidden>
+      <div data-launch id="spotBox" hidden>
         <label for="solIn">Buy with (SOL)</label><input id="solIn" class="num" inputmode="decimal" value="0.05">
         <div class="rows"><div><span>You get (est.)</span><span id="sOut">–</span></div><div><span>You hold</span><span id="sHeld">–</span></div></div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px"><button class="long" id="buy">Buy</button><button class="short" id="sell">Sell all</button></div>

@@ -1,4 +1,4 @@
-import { COPY, INDEXER, SOCIAL, SPONSOR } from "./config";
+import { COPY, INDEXER, SOCIAL, SPONSOR, guardTx } from "./config";
 import { getToken, clearToken, type Aud, type Tokens } from "./auth";
 import type { CopyIntent, CopySettings, LeaderRow, TokenFlags, Trade, Window, WalletStats } from "./types";
 
@@ -84,15 +84,17 @@ export const copy = {
     list(await call(COPY, "/intents?status=pending", { auth: "copy" }), "intents") as CopyIntent[],
   /** Unsigned transaction (base64) plus any extra fields the engine returns (e.g. fees). */
   build: async (id: string) => {
+    guardTx("building a copy trade");
     const d = obj(await call(COPY, `/intents/${enc(id)}/build`, { method: "POST", auth: "copy" }));
     if (typeof d.transaction !== "string") throw new ApiError("The copy engine returned no transaction.", 0);
     return d as { transaction: string } & Record<string, unknown>;
   },
-  sent: (id: string, signature: string) => call(COPY, `/intents/${enc(id)}/sent`, { method: "POST", body: { signature }, auth: "copy" }),
+  sent: (id: string, signature: string) => (guardTx("reporting a copy trade"), call(COPY, `/intents/${enc(id)}/sent`, { method: "POST", body: { signature }, auth: "copy" })),
 };
 
 // --- Sponsor ------------------------------------------------------------------
 export async function sponsorSend(transaction: string): Promise<{ signature: string; spentLamports?: string }> {
+  guardTx("sending a sponsored transaction");
   const d = obj(await call(SPONSOR, "/sponsor", { method: "POST", body: { transaction }, auth: "sponsor" }));
   if (typeof d.signature !== "string") throw new ApiError("The sponsor returned no signature.", 0);
   return { signature: d.signature, spentLamports: d.spentLamports === undefined ? undefined : String(d.spentLamports) };

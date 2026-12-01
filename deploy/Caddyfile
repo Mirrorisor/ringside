@@ -1,0 +1,37 @@
+# Ringside web: HTTPS (automatic Let's Encrypt certificate), the static paper-only app, and the /social/* API.
+# APP_DOMAIN comes from the environment (docker-compose.yml passes it from .env).
+{$APP_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		# What the app needs: its own script and API (same origin), inline <style> and the Google Fonts stylesheet,
+		# the font files, and https avatar images. It never calls an RPC or any other host from the browser.
+		Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
+		-Server
+	}
+
+	# The API. The built app bundles its own modules, so (unlike the dev server) every /social/* path is an API path.
+	# Same rewrite as the dev proxy in client/vite.config.ts: /social/paper/status -> /paper/status.
+	handle /social/* {
+		uri strip_prefix /social
+		reverse_proxy social:8791 {
+			# Server-sent events (notifications) must not be buffered.
+			flush_interval -1
+		}
+	}
+
+	handle {
+		root * /srv
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		@html not path /assets/*
+		header @html Cache-Control "no-cache"
+		try_files {path} /index.html
+		file_server
+	}
+}

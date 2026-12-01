@@ -1,0 +1,49 @@
+# Ringside production images (build context = the repository root; see docker-compose.yml).
+#   social  the backend: social API + paper perps (node:sqlite database in /data), runs as the non-root `node` user
+#   web     Caddy with the static paper-only app baked in (TLS, security headers, /social/* reverse proxy)
+# Node 22: the backend uses node:sqlite, which is built in from 22.13 (CI uses 22 too).
+
+# ---- build: compile the backend and the web app --------------------------------------------------------------------
+FROM node:22-bookworm-slim AS build
+# A 1 GB droplet builds slowly but fits with the swapfile that setup.sh adds.
+ENV NODE_OPTIONS=--max-old-space-size=1024
+WORKDIR /repo/client
+COPY client/package.json client/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY client/ ./
+# The app imports the committed IDLs by relative path (../../target/idl).
+COPY target/idl /repo/target/idl
+# Paper-only web app (no launch, spot, real perps or transactions) on mainnet. No RPC URL is baked in: the browser never calls an RPC.
+RUN npx tsc --outDir dist \
+ && VITE_PAPER_ONLY=1 VITE_NETWORK=mainnet npx vite build \
+ && test -f /repo/client/dist-app/index.html
+
+# ---- production dependencies only -----------------------------------------------------------------------------------
+FROM node:22-bookworm-slim AS prod-deps
+WORKDIR /app
+COPY client/package.json client/package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
+
+# ---- social: the backend ---------------------------------------------------------------------------------------------
+FROM node:22-bookworm-slim AS social
+ENV NODE_ENV=production \
+    SOCIAL_HOST=0.0.0.0 \
+    SOCIAL_PORT=8791 \
+    SOCIAL_DB=/data/social.db
+WORKDIR /app
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=build /repo/client/package.json ./package.json
+COPY --from=build /repo/client/dist ./dist
+# The SQLite database lives in the /data volume, owned by the unprivileged `node` user (uid 1000).
+RUN mkdir -p /data && chown node:node /data
+VOLUME /data
+USER node
+EXPOSE 8791
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.SOCIAL_PORT||8791)+'/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+CMD ["node", "dist/social/main.js"]
+
+# ---- web: Caddy + the built app ------------------------------------------------------------------------------------
+FROM caddy:2 AS web
+COPY --from=build /repo/client/dist-app /srv
+COPY deploy/Caddyfile /etc/caddy/Caddyfile
