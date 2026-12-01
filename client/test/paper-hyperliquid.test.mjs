@@ -345,21 +345,23 @@ test("caps: the engine enforces them (account cap, then side cap) and openRoom n
   r.close();
 });
 
-test("leverage: min(tier 1's 5x, Hyperliquid's maxLeverage)", async () => {
+test("leverage: min(the paper majors tier's 20x, Hyperliquid's maxLeverage)", async () => {
   const r = rig();
   await r.warm();
-  assert.equal((await view(r, "BTC")).limits.maxLeverage, 5, "HL allows 40x but the tier allows 5x");
+  assert.equal((await view(r, "BTC")).limits.maxLeverage, 20, "HL allows 40x but the majors tier allows 20x");
   assert.equal((await view(r, "DOGE")).limits.maxLeverage, 3, "HL allows 3x: lower than the tier");
-  assert.equal((await view(r, "WIF")).limits.maxLeverage, 5);
-  assert.equal((await view(r, "BTC")).tier, 1);
+  assert.equal((await view(r, "WIF")).limits.maxLeverage, 5, "HL allows 5x");
+  assert.equal((await view(r, "BTC")).limits.maintenanceBps, 250);
+  assert.equal((await view(r, "BTC")).tier, 3);
+  assert.equal(E.effectiveMaxLeverage(3, { maxLeverage: 40n }), 20n); assert.equal(E.effectiveMaxLeverage(3, { maxLeverage: 3n }), 3n);
   assert.equal(E.effectiveMaxLeverage(1, { maxLeverage: 40n }), 5n); assert.equal(E.effectiveMaxLeverage(1, { maxLeverage: 3n }), 3n);
   assert.equal(E.effectiveMaxLeverage(1, { maxLeverage: 0n }), 5n); assert.equal(E.effectiveMaxLeverage(1, {}), 5n); assert.equal(E.effectiveMaxLeverage(2, undefined), 10n);
   // DOGE: 4x refused, 3x accepted
   await assert.rejects(openReq(r, 0, 1000, 4000, {}, "DOGE"), (e) => e.code === "leverage");
   assert.equal((await openReq(r, 0, 1000, 2900, {}, "DOGE")()).status, "filled");
-  // BTC: 6x refused, 4.9x accepted
-  await assert.rejects(openReq(r, 0, 1000, 6000)(), (e) => e.code === "leverage");
-  assert.equal((await openReq(r, 0, 1000, 4900)()).status, "filled");
+  // BTC: 21x refused, 19x accepted
+  await assert.rejects(openReq(r, 0, 1000, 21000)(), (e) => e.code === "leverage");
+  assert.equal((await openReq(r, 0, 1000, 19000)()).status, "filled");
   // a resting limit order is checked the same way
   const lim = (size) => r.svc.order("wallet-b", { mint: "hl:DOGE", side: 0, action: "open", type: "limit", collateral: U(1000), sizeUsd: U(size), limitPriceQ64: decimalToQ64("0.1") });
   await assert.rejects(lim(4000), (e) => e.code === "leverage" && /3x/.test(e.message));
@@ -373,7 +375,7 @@ test("fees: no creator, so the creator share goes to the LP vault", async () => 
   await openReq(r, 0, 1000, 4000)();
   const m = r.svc.stats().markets.find((x) => x.mint === "hl:BTC");
   assert.equal(m.creatorFeesToLp, true); assert.equal(m.fees.creator, "0.000000"); assert.equal(m.hyperliquid, true);
-  assert.equal(m.fees.lps, "4.200000", "70% of the 4000 x 15 bps = 6.00 fee: the 60% LP share plus the creator's 10%");
+  assert.equal(m.fees.lps, "1.400000", "70% of the 4000 x 5 bps = 2.00 fee (majors tier): the 60% LP share plus the creator's 10%");
   const d = await view(r, "BTC");
   assert.equal(d.creatorFeesToLp, true); assert.equal(d.creator, "");
   r.close();

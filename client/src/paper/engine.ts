@@ -37,9 +37,10 @@
  *   8. The vault must hold the cash it pays (like a token transfer); an insolvent vault makes a payout throw
  *      `VaultBalance` rather than create money.
  */
-import { BPS, FUNDING_BASE_PER_HOUR, FUNDING_MAX_PER_HOUR, FUNDING_SCALE, GROSS_CAP_MULT, MAX_ACCOUNT_SHARE_BPS, BAND_BPS, TWAP_WINDOW_SLOTS, SIDE_LONG, SIDE_SHORT, mulBps, oiCap, fundingOwed as fundingOwedMath, tierParams } from "../perps/math.js";
+import { BPS, FUNDING_BASE_PER_HOUR, FUNDING_MAX_PER_HOUR, FUNDING_SCALE, GROSS_CAP_MULT, MAX_ACCOUNT_SHARE_BPS, BAND_BPS, TWAP_WINDOW_SLOTS, SIDE_LONG, SIDE_SHORT, mulBps, oiCap, fundingOwed as fundingOwedMath } from "../perps/math.js";
+import { paperTierParams as tierParams, TIER_MAJORS } from "./tiers.js";
 
-export { BPS, SIDE_LONG, SIDE_SHORT, tierParams, mulBps };
+export { BPS, SIDE_LONG, SIDE_SHORT, tierParams, mulBps, TIER_MAJORS };
 
 // ---- constants from lib.rs ---------------------------------------------------------------------------------------
 export const LIQ_REWARD_BPS = 100n;
