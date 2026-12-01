@@ -78,7 +78,7 @@ const symOf = (m: Json | null | undefined): string => (m ? str(m.symbol) || shor
 const pctText = (v: number, d = 2): string => (Number.isFinite(v) ? `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(d)}%` : "–");
 
 // ---- chart data: the server keeps the candles (1-minute for 24 h, 15-minute for 7 d); the page only draws them ----
-interface Sample { t: number; v: number }
+export interface Sample { t: number; v: number }
 const TFS = [["5m", "5m", 300_000], ["1h", "1h", 3_600_000], ["6h", "6h", 21_600_000], ["24h", "24h", 86_400_000], ["7d", "7d", 604_800_000]] as const;
 type Tf = (typeof TFS)[number][0];
 const tfMs = (tf: Tf): number => TFS.find((x) => x[0] === tf)![2];
@@ -104,7 +104,7 @@ const money = (v: unknown): string => { const n = typeof v === "number" ? v : Na
 const sinceText = (t: number, spanMs: number): string => { const d = new Date(t); return spanMs > 86_400_000 ? d.toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" }); };
 
 /** Line + area chart on a canvas (no chart library). Green when the window is up, red when down. */
-function drawChart(cv: HTMLCanvasElement, pts: Sample[]) {
+export function drawChart(cv: HTMLCanvasElement, pts: Sample[]) {
   const w = cv.clientWidth, ht = cv.clientHeight;
   if (!w || !ht) return;
   const dpr = Math.min(window.devicePixelRatio || 1, 3);

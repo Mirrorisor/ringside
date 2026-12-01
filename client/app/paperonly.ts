@@ -7,7 +7,8 @@
  */
 import "./polyfills";
 import { createPaperUi, icon, paperBadge } from "./paper/ui";
-import { probePaper } from "./paper/api";
+import { probePaper, paperApi } from "./paper/api";
+import { openAdmin } from "./paper/admin";
 import { clearToken, signedIn, type Signer } from "./social/auth";
 import { captureRefFromUrl, pendingRef } from "./social/ref";
 import { withRef } from "../src/growth/refcode";
@@ -187,7 +188,17 @@ const tabs = $("tabs");
 const TABS: [View, string][] = [["trade", "Trade"], ["positions", "Positions"], ["leaders", "Leaders"], ["vault", "Vault"]];
 const posBadge = h("span", { class: "badge", hidden: true });
 for (const [id, label] of TABS) tabs.append(h("button", { "data-tab": id, "aria-pressed": "false", onclick: () => show(id) }, icon(id, 22), h("span", null, label), id === "positions" ? posBadge : null));
-function paintBadge() { const n = paperUi.positionCount; posBadge.textContent = String(n); posBadge.hidden = !n; acctBtn.hidden = !(external && signedIn(signer)); }
+function paintBadge() {
+  const n = paperUi.positionCount; posBadge.textContent = String(n); posBadge.hidden = !n; acctBtn.hidden = !(external && signedIn(signer));
+  if (!acctBtn.hidden && external) probeAdmin(external.account.address);
+}
+// One quiet probe per session and wallet: GET /paper/admin/stats answers 200 to an admin wallet and 403 to everyone else. Only a 200 adds the Admin entry to the account menu.
+let adminFor: string | null = null, isAdmin = false, adminProbe: Promise<void> = Promise.resolve();
+function probeAdmin(addr: string) {
+  if (adminFor === addr) return;
+  adminFor = addr; isAdmin = false;
+  adminProbe = paperApi.adminStats().then(() => { isAdmin = adminFor === addr; }, () => { isAdmin = false; });
+}
 
 // Account menu (signed in): the wallet, the invite card and disconnect, in a bottom sheet.
 const acctBtn = $("acctBtn") as HTMLButtonElement;
@@ -195,7 +206,9 @@ acctBtn.append(icon("user", 20));
 const acctHost = h("div", null);
 document.body.append(acctHost);
 function closeAcct() { clear(acctHost); document.body.classList.remove("noscroll"); acctBtn.focus(); }
-acctBtn.addEventListener("click", () => {
+acctBtn.addEventListener("click", async () => {
+  if (!external) return;
+  await adminProbe; // the quiet admin probe has answered (it usually has long ago), so the menu knows whether to offer the Admin entry
   if (!external) return;
   const x = h("button", { class: "iconbtn", "aria-label": "Close", onclick: closeAcct }, icon("close"));
   const sheet = h("div", { class: "sheet acct-sheet", id: "acctSheet", role: "dialog", "aria-modal": "true", "aria-label": "Account" },
@@ -203,6 +216,7 @@ acctBtn.addEventListener("click", () => {
     h("div", { class: "sheet-h" }, h("h3", null, "Account"), x),
     h("p", { class: "muted small mono" }, `${external.wallet.name} · ${shortAddr(external.account.address)}`),
     paperUi.inviteCard(),
+    isAdmin ? h("button", { class: "wide", id: "acctAdmin", onclick: () => { closeAcct(); openAdminPage(); } }, "Admin statistics") : null,
     h("button", { class: "wide", onclick: () => { closeAcct(); disconnect(); } }, "Disconnect"));
   sheet.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeAcct(); });
   clear(acctHost);
@@ -210,6 +224,9 @@ acctBtn.addEventListener("click", () => {
   document.body.classList.add("noscroll");
   x.focus();
 });
+const adminHost = h("div", null);
+document.body.append(adminHost);
+function openAdminPage() { openAdmin(adminHost, () => paperApi.adminStats(), () => acctBtn.focus()); }
 function show(v: View) {
   view = v;
   const onTrade = v === "trade" || v === "positions";

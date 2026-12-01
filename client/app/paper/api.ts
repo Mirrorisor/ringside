@@ -63,6 +63,8 @@ export const paperApi = {
   challengeHistory: (days = 7) => call(`/challenge/history?days=${days}`),
   /** The ready-to-post winner text for a finished day. Admin wallets only: everyone else gets 403. */
   challengePost: (date: string) => call(`/challenge/post?date=${enc(date)}`),
+  /** Aggregate admin statistics (our own database only). Admin wallets only: everyone else gets 403, so the page probes it once and quietly. */
+  adminStats: () => call("/admin/stats"),
 };
 
 /**
