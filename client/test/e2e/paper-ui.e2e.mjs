@@ -31,32 +31,32 @@ async function signIn() {
   await open();
   await page.getByRole("button", { name: "Connect wallet" }).click();
   await page.getByRole("button", { name: /^Sign in as/ }).click();
-  await page.getByText("Paper cash", { exact: true }).first().waitFor({ timeout: TMO });
+  await page.locator("#paperTicket [data-acct=cash]").first().getByText(/\d/).waitFor({ timeout: TMO });
 }
 async function pick(query, label) {
   const { page } = s;
+  if (!(await page.locator("#pSearch").isVisible())) await page.locator("#pMarketBtn").click(); // on a market screen the symbol opens the market sheet
   await page.locator("#pSearch").fill(query);
   const hit = page.locator("#paperBox [role=listitem] button", { hasText: label });
   await hit.first().waitFor({ timeout: TMO });
   const text = await page.locator("#paperBox [role=list]").innerText();
   await hit.first().click();
-  await page.locator("#paperTicket p", { hasText: /^(Simulated on|Pick a market)/ }).first().waitFor({ timeout: TMO }).catch(() => {});
-  await page.locator("#paperTicket").getByText("max", { exact: false }).first().waitFor({ timeout: TMO });
+  await page.locator("#paperTicket .mview").getByText(/(Tier \d|Hyperliquid) max \d+x/).first().waitFor({ timeout: TMO });
   return text;
 }
 const setLev = (x) => s.page.locator("#pLev").evaluate((el, v) => { el.value = String(v); el.dispatchEvent(new Event("input", { bubbles: true })); }, x);
 const status = (re) => s.page.locator("#paperTicket [role=status]", { hasText: re }).first().waitFor({ timeout: TMO });
 const posText = () => s.page.locator("#paperPos").innerText();
-const cashText = async () => (await s.page.locator("#paperTicket .rows div", { hasText: "Paper cash" }).first().innerText());
+const cashText = async () => (await s.page.locator("#paperTicket [data-acct=cash] .v").first().innerText());
 async function openBtc(collateral = "100", lev = 20, side = "long") {
   await pick("BTC", "BTC");
   await s.page.locator("#pCol").fill(collateral);
   if (side === "short") await s.page.getByRole("button", { name: "Short", exact: true }).click();
   await setLev(lev);
-  await s.page.getByRole("button", { name: new RegExp(`^Open paper ${side}$`) }).click();
+  await s.page.getByRole("button", { name: new RegExp(`^${side === "long" ? "Long" : "Short"} BTC ${lev}x$`) }).click();
   await status(/Filled \(paper\)/);
 }
-const openPositionRow = () => s.page.locator("#paperPos tbody tr", { hasText: "BTC" }).first();
+const openPositionRow = () => s.page.locator("#paperPos .pcard", { hasText: "BTC" }).first();
 
 // -------------------------------------------------------------------------------------------------------------------
 test("loads: paper-only banner, no launch / spot / real-perps UI, no console errors", async () => {
@@ -73,7 +73,8 @@ test("loads: paper-only banner, no launch / spot / real-perps UI, no console err
     assert.equal(await page.getByText(t, { exact: true }).filter({ visible: true }).count(), 0, `"${t}" must not be visible`);
   }
   await page.getByRole("button", { name: "Connect wallet" }).waitFor();
-  await page.getByRole("heading", { name: "Paper perps" }).waitFor();
+  await page.getByRole("heading", { name: "Connect a wallet to start paper trading" }).waitFor();
+  assert.equal(await page.getByText("Paper perp tab").count(), 0, "no stale \"(Paper perp tab)\" copy");
   assert.deepEqual(s.external.filter((u) => !/fonts\.(googleapis|gstatic)\.com/.test(u)), [], "no request leaves the page's own origin except the font stylesheet");
   await finish();
 });
@@ -82,11 +83,11 @@ test("sign in: the wallet signs one message and the paper account shows $10,000"
   await signIn();
   const calls = await s.walletCalls();
   assert.equal(calls.signMessage, 1);
-  await s.page.getByText("10,000.00 USDC").first().waitFor({ timeout: TMO });
-  assert.match(await cashText(), /10,000\.00 USDC/);
+  await s.page.locator("#paperTicket [data-acct=cash]").getByText("10,000.00").first().waitFor({ timeout: TMO });
+  assert.match(await cashText(), /10,000\.00/);
   // the session survives a reload without another signature
   await s.page.reload();
-  await s.page.getByText("10,000.00 USDC").first().waitFor({ timeout: TMO });
+  await s.page.locator("#paperTicket [data-acct=cash]").getByText("10,000.00").first().waitFor({ timeout: TMO });
   assert.equal((await s.walletCalls()).signMessage, 0, "after a reload the stored session is reused");
   await finish();
 });
@@ -99,27 +100,26 @@ test("market search: Ringside, external pool and Hyperliquid markets, with tags 
   const ring = await pick("RING", "RING");
   assert.match(ring, /RING/); assert.doesNotMatch(ring, /external|Hyperliquid/);
   assert.equal(await page.locator("#paperTicket p", { hasText: /^Simulated on/ }).count(), 0, "a Ringside launch has no external note");
-  assert.match(await ticket.innerText(), /Liquidation price \(SOL per token\)/);
-  assert.match(await ticket.innerText(), /Fill price \(engine price, SOL per token\)/);
+  assert.match(await ticket.innerText(), /Prices in SOL per token/);
   assert.match(await ticket.innerText(), /Tier \d max/);
 
   const ext = await pick("POOLY", "POOLY");
   assert.match(ext, /external · PumpSwap/);
   await ticket.getByText("Simulated on a real PumpSwap pool's price; not a Ringside launch.").waitFor({ timeout: TMO });
-  assert.match(await ticket.innerText(), /Liquidation price \(SOL per token\)/);
+  assert.match(await ticket.innerText(), /Prices in SOL per token/);
   assert.match(await ticket.locator("#pLim").getAttribute("placeholder") ?? "", /SOL per token/);
 
   const hl = await pick("BTC", "BTC");
   assert.match(hl, /Hyperliquid/);
   await ticket.getByText("Simulated on Hyperliquid's price; not a Ringside launch.").waitFor({ timeout: TMO });
   const t = await ticket.innerText();
-  assert.match(t, /Liquidation price \(USD per coin\)/); assert.match(t, /Fill price \(engine price, USD per coin\)/);
+  assert.match(t, /Prices in USD per coin/); assert.match(t, /Liq\. price/i);
   assert.match(t, /Hyperliquid max 20x/);
   assert.doesNotMatch(t, /SOL per token/);
   assert.match(await ticket.locator("#pSl").getAttribute("aria-label") ?? "", /USD per coin/);
   // the fill price is a dollar figure near $65,000
-  await ticket.locator(".rows div", { hasText: "Fill price" }).first().waitFor();
-  assert.match(await ticket.locator(".rows div", { hasText: "Fill price" }).first().innerText(), /65,000\.00/);
+  await ticket.locator(".rows div", { hasText: "Est. entry" }).first().waitFor();
+  assert.match(await ticket.locator(".rows div", { hasText: "Est. entry" }).first().innerText(), /65,000\.00/);
   await finish();
 });
 
@@ -130,10 +130,11 @@ test("hl:BTC long at 20x fills with a USD liquidation price; 21x is refused with
   assert.match(await page.locator("#paperTicket [role=status]", { hasText: /Filled/ }).first().innerText(), /Filled \(paper\): 1,9\d\d\.\d\d USDC long at 65,000\.00 USD/);
   const row = openPositionRow();
   await row.waitFor({ timeout: TMO });
-  const cells = (await row.locator("td").allInnerTexts());
-  assert.match(cells[0], /BTC/); assert.match(cells[0], /Hyperliquid/); assert.match(cells[0], /long 20\.0x/);
-  assert.match(cells[5], /^6\d,\d{3}\.\d\d$/, `liquidation price is in USD, got ${cells[5]}`);
-  assert.ok(Number(cells[5].replace(/[$,]/g, "")) < 65_000, "a long's liquidation price is below the entry");
+  const head = await row.textContent();
+  assert.match(head, /BTC/); assert.match(head, /Hyperliquid/); assert.match(head, /long 20x/);
+  const liq = (await row.locator("[data-k=liq] .v").innerText()).trim();
+  assert.match(liq, /^6\d,\d{3}\.\d\d$/, `liquidation price is in USD, got ${liq}`);
+  assert.ok(Number(liq.replace(/[$,]/g, "")) < 65_000, "a long's liquidation price is below the entry");
 
   // the slider cannot go past the market's limit...
   await setLev(21);
@@ -143,7 +144,7 @@ test("hl:BTC long at 20x fills with a USD liquidation price; 21x is refused with
     const b = route.request().postDataJSON();
     await route.continue({ postData: JSON.stringify({ ...b, side: "short", collateral: "100", size: "2100" }) });
   });
-  await page.getByRole("button", { name: /^Increase paper long$/ }).click();
+  await page.getByRole("button", { name: /^Increase long BTC 20x$/ }).click();
   await status(/Above this market's maximum leverage/);
   assert.match(await page.locator("#paperTicket p.err").first().innerText(), /Lower the leverage/);
   await page.unroute("**/social/paper/orders");
@@ -155,13 +156,18 @@ test("SL/TP on an open position; the price crosses the TP; after a crank it clos
   await signIn();
   await openBtc("100", 20);
   const row = openPositionRow();
-  await row.getByRole("button", { name: "SL/TP", exact: true }).click();
-  await page.getByLabel(/^Stop-loss price \(USD per coin\)$/).first().fill("60000");
-  await page.getByLabel(/^Take-profit price \(USD per coin\)$/).first().fill("66000");
-  await page.locator("#paperPos").getByRole("button", { name: "Save", exact: true }).first().click();
+  await row.getByRole("button", { name: "TP/SL", exact: true }).click();
+  const dlg = page.getByRole("dialog", { name: /^TP\/SL for/ });
+  assert.equal(await page.getByRole("dialog", { name: /^TP\/SL for/ }).count(), 1, "exactly one TP/SL editor is open");
+  await dlg.getByLabel(/^Stop-loss price \(USD per coin\)$/).fill("60000");
+  await dlg.getByLabel(/^Take-profit price \(USD per coin\)$/).fill("66000");
+  await page.waitForTimeout(6_000); // a refresh redraws the positions; the editor and what was typed survive it
+  assert.equal(await dlg.getByLabel(/^Stop-loss price/).inputValue(), "60000");
+  await dlg.getByRole("button", { name: "Save", exact: true }).click();
   await status(/Stop-loss \/ take-profit saved/);
-  await openPositionRow().locator("td").nth(6).filter({ hasText: "60,000.00" }).waitFor({ timeout: TMO });
-  await openPositionRow().locator("td").nth(7).filter({ hasText: "66,000.00" }).waitFor({ timeout: TMO });
+  await dlg.waitFor({ state: "detached" });
+  await openPositionRow().locator("[data-k=sl]").filter({ hasText: "60,000.00" }).waitFor({ timeout: TMO });
+  await openPositionRow().locator("[data-k=tp]").filter({ hasText: "66,000.00" }).waitFor({ timeout: TMO });
 
   stack.hl.set("BTC", "67000.0");
   let fired = 0;
@@ -170,7 +176,7 @@ test("SL/TP on an open position; the price crosses the TP; after a crank it clos
   await page.getByText("No closed paper trades yet.").waitFor({ state: "detached", timeout: 12_000 });
   await page.locator("#paperPos").getByText(/BTC long · tp/).waitFor({ timeout: 12_000 });
   assert.match(await posText(), /\+\d[\d,]*\.\d\d USDC/);
-  assert.equal(await page.locator("#paperPos tbody tr", { hasText: "20.0x" }).count(), 0, "no open position is left");
+  assert.equal(await page.locator("#paperPos .pcard").count(), 0, "no open position is left");
   await finish();
 });
 const walletOf = async () => s.wallet;
@@ -183,18 +189,18 @@ test("limit order: shows under open orders with cash reserved; cancel restores t
   await page.locator("#pLim").fill("60000");
   await page.locator("#pCol").fill("250");
   await setLev(10);
-  await page.getByRole("button", { name: /^Place limit paper long$/ }).click();
+  await page.getByRole("button", { name: /^Limit long BTC 10x$/ }).click();
   await status(/Limit order placed \(paper\)/);
   await page.getByRole("heading", { name: "Open limit orders (1)" }).waitFor({ timeout: TMO });
-  const rowText = await page.locator("#paperPos table", { hasText: "Limit" }).locator("tbody tr").first().innerText();
+  const rowText = await page.locator("#paperPos .ocard").first().innerText();
   assert.match(rowText, /BTC/); assert.match(rowText, /60,000\.00/); assert.match(rowText, /2,500\.00/);
-  const cash = Number((await cashText()).match(/([\d,]+\.\d\d) USDC/)[1].replace(/,/g, ""));
+  const cash = Number((await cashText()).match(/([\d,]+\.\d\d)/)[1].replace(/,/g, ""));
   assert.ok(cash <= 9_750 && cash > 9_700, `250 USDC collateral (plus fee) reserved, cash is ${cash}`);
   await page.locator("#paperPos").getByRole("button", { name: "Cancel", exact: true }).click();
   await status(/Limit order cancelled/);
   await page.getByRole("heading", { name: "Open limit orders (0)" }).waitFor({ timeout: TMO });
   await page.getByText("No open limit orders.").waitFor();
-  assert.match(await cashText(), /10,000\.00 USDC/);
+  assert.match(await cashText(), /10,000\.00/);
   await finish();
 });
 
@@ -206,7 +212,7 @@ test("PnL card: the canvas renders, says PAPER TRADE, and can be downloaded", as
   await status(/Closed \(paper\)/);
   await page.locator("#paperPos").getByText(/BTC long/).first().waitFor({ timeout: TMO });
   await page.evaluate(() => { window.__cardText = []; });
-  const share = page.locator("#paperPos tbody").last().getByRole("button", { name: "Share" });
+  const share = page.locator("#paperPos .tcard").first().getByRole("button", { name: "Share this trade" });
   await share.click();
   const dlg = page.getByRole("dialog", { name: "Share your paper PnL card" });
   await dlg.waitFor();
@@ -238,14 +244,15 @@ test("leaderboard: season switcher and countdown render; the wallet shows up onc
   await openBtc("100", 5); // one closed trade is below the minimum of 2
   await page.locator("#paperPos").getByRole("button", { name: "Close", exact: true }).first().click();
   await status(/Closed \(paper\)/);
-  await page.getByRole("button", { name: "Leaderboard & vault" }).click();
+  await page.getByRole("button", { name: "Leaders", exact: true }).click();
   const lb = page.locator("#social .card", { hasText: "Paper leaderboard" });
   await lb.waitFor({ timeout: TMO });
   await lb.getByText(/No ranked paper traders yet \(minimum 2 closed trades\)/).waitFor();
   assert.equal(await lb.getByRole("button", { name: /^Season \d+$/ }).first().getAttribute("aria-pressed"), "true");
   await lb.getByRole("button", { name: "All time" }).waitFor();
   const cd = lb.getByRole("timer");
-  assert.match(await cd.innerText(), /^Season \d+ ends in .+Accounts are not reset/);
+  assert.match(await cd.innerText(), /^Season \d+ ends in /);
+  await lb.getByText("Accounts are not reset; seasons only scope this board.").waitFor();
   const before = await cd.innerText();
   await lb.getByRole("button", { name: "All time" }).click();
   await page.locator("#social .card", { hasText: "Paper leaderboard" }).getByRole("timer", { hasText: "All time: every closed paper trade counts." }).waitFor({ timeout: TMO });
@@ -254,16 +261,17 @@ test("leaderboard: season switcher and countdown render; the wallet shows up onc
   await page.locator("#paperPos").getByRole("button", { name: "Close", exact: true }).first().click();
   await page.locator("#paperPos").getByText(/Closed \(paper\)|BTC long/).first().waitFor();
   await page.waitForFunction(() => document.querySelectorAll("#paperPos h4").length > 0);
-  await page.getByRole("button", { name: "Leaderboard & vault" }).click();
+  await page.getByRole("button", { name: "Leaders", exact: true }).click();
   const lb2 = page.locator("#social .card", { hasText: "Paper leaderboard" });
   await lb2.waitFor({ timeout: TMO });
-  await lb2.locator("tbody tr").first().waitFor({ timeout: TMO });
+  await lb2.locator(".lrow").first().waitFor({ timeout: TMO });
   const short = `${s.wallet.slice(0, 4)}…${s.wallet.slice(-4)}`;
-  const row = await lb2.locator("tbody tr").first().innerText();
+  const row = await lb2.locator(".lrow").first().innerText();
   assert.ok(row.includes(short) || row.includes(s.wallet.slice(0, 4)), `leaderboard row ${JSON.stringify(row)} names this wallet (${short})`);
-  assert.match(row, /\b2\s*$/);
+  assert.match(row, /\b2 trades/);
+  await page.locator("#social .me-pin").waitFor(); // your own rank is pinned
   await lb2.getByRole("button", { name: "ROI" }).click();
-  await page.locator("#social .card", { hasText: "Paper leaderboard" }).locator("tbody tr").first().waitFor({ timeout: TMO });
+  await page.locator("#social .card", { hasText: "Paper leaderboard" }).locator(".lrow").first().waitFor({ timeout: TMO });
   void before;
   await finish();
 });
@@ -284,7 +292,7 @@ test("transaction guard: nothing in a full session ever asks the wallet to sign 
   await openBtc("100", 20);
   await s.page.locator("#paperPos").getByRole("button", { name: "Close", exact: true }).first().click();
   await status(/Closed \(paper\)/);
-  await s.page.getByRole("button", { name: "Leaderboard & vault" }).click();
+  await s.page.getByRole("button", { name: "Vault", exact: true }).click();
   await s.page.getByRole("heading", { name: "Paper vault" }).waitFor({ timeout: TMO });
   await s.page.getByRole("button", { name: /disconnect/ }).click();
   const c = await s.walletCalls();
@@ -360,5 +368,113 @@ test("Android Chrome: Mobile Wallet Adapter registers as a wallet that can sign 
   await page.goto(stack.url);
   await page.getByRole("button", { name: "Connect Mobile Wallet Adapter" }).waitFor({ timeout: TMO });
   assert.equal(await page.locator("#noWallet").count(), 0);
+  await finish();
+});
+
+// -------------------------------------------------------------------------------------------------------------------
+// Phone layout (390x844, touch, iPhone UA): no horizontal overflow in any state, the primary action and the tab bar always reachable.
+test("phone 390px: no horizontal overflow in any state, primary action and tab bar stay on screen", async () => {
+  await s.ctx.close();
+  s = await newSession(browser, stack, newWallet(), { userAgent: UA_IPHONE, viewport: { width: 390, height: 844 }, isMobile: true });
+  const { page } = s;
+  const overflow = async (state) => {
+    await page.waitForTimeout(250);
+    const m = await page.evaluate(() => ({ sw: document.scrollingElement.scrollWidth, iw: window.innerWidth }));
+    assert.ok(m.sw <= m.iw, `${state}: horizontal overflow (scrollWidth ${m.sw} > innerWidth ${m.iw})`);
+  };
+  const onScreen = async (loc, what) => {
+    const b = await loc.boundingBox();
+    assert.ok(b && b.y >= 0 && b.y + b.height <= 844 + 0.5 && b.x >= 0 && b.x + b.width <= 390 + 0.5, `${what} is not fully on screen: ${JSON.stringify(b)}`);
+  };
+  const tabBtn = (n) => page.getByRole("button", { name: n, exact: true });
+  await open();
+  const viewport = await page.evaluate(() => document.querySelector("meta[name=viewport]").content);
+  assert.match(viewport, /width=device-width/); assert.match(viewport, /initial-scale=1/); assert.match(viewport, /viewport-fit=cover/);
+  await page.getByRole("heading", { name: "Connect a wallet to start paper trading" }).waitFor({ timeout: TMO });
+  await overflow("signed out");
+  await page.getByRole("button", { name: "Connect wallet" }).click();
+  await page.getByRole("button", { name: /^Sign in as/ }).click();
+  await page.locator("#paperTicket [data-acct=cash]").first().getByText(/\d/).waitFor({ timeout: TMO }).catch(() => {});
+  // home: the market list is the landing screen
+  await page.locator("#pSearch").waitFor({ timeout: TMO });
+  await page.locator("#paperBox .mrow").first().waitFor({ timeout: TMO });
+  await overflow("home / market list");
+  for (const chip of ["All", "Memecoins", "Majors", "Ringside"]) await page.getByRole("button", { name: chip, exact: true }).waitFor();
+  const rowH = await page.locator("#paperBox .mrow").first().evaluate((e) => e.getBoundingClientRect().height);
+  assert.ok(rowH >= 44, `market rows are tap-sized (${rowH}px)`);
+  // the bottom tab bar is fixed, on screen and respects the safe area
+  const bar = page.locator("#tabs");
+  assert.equal(await bar.evaluate((e) => getComputedStyle(e).position), "fixed");
+  await onScreen(bar, "tab bar");
+  for (const n of ["Trade", "Positions", "Leaders", "Vault"]) await onScreen(tabBtn(n), `tab ${n}`);
+  assert.equal(await tabBtn("Trade").getAttribute("aria-pressed"), "true");
+  // market screen with the sticky action button
+  await pick("BTC", "BTC");
+  await overflow("market screen");
+  await page.locator("#pPrice").getByText(/\$65,000/).waitFor({ timeout: TMO });
+  await page.locator(".chart-cv").waitFor();
+  await page.locator("#pCol").fill("250");
+  await page.locator("[data-lev='10']").click();
+  const act = page.locator("#pAction");
+  await act.waitFor();
+  await onScreen(act, "primary action");
+  assert.match(await act.innerText(), /^Long BTC 10x$/);
+  assert.equal(await act.evaluate((e) => getComputedStyle(e.parentElement).position), "fixed", "the action bar is fixed on a phone");
+  await page.getByText("Take profit / Stop loss").click();
+  await page.locator("#pTp").fill("70000");
+  await overflow("ticket filled, TP/SL open");
+  await page.mouse.wheel(0, 3000);
+  await onScreen(act, "primary action after scrolling");
+  // market sheet
+  await page.locator("#pMarketBtn").click();
+  await page.getByRole("dialog", { name: "Choose a market" }).waitFor();
+  await overflow("market sheet");
+  await page.locator("#pSearch").fill("PO");
+  await page.locator("#paperBox [role=listitem] button", { hasText: "POOLY" }).first().waitFor({ timeout: TMO });
+  await overflow("market sheet, search results");
+  await page.getByRole("dialog", { name: "Choose a market" }).getByRole("button", { name: "Close" }).click();
+  await page.getByRole("dialog", { name: "Choose a market" }).waitFor({ state: "detached" }).catch(() => {});
+  // positions, orders, closed trades
+  const w = s.wallet, svc = stack.svc;
+  const mk = (q) => svc.markets({ q }).markets[0];
+  const btc = mk("BTC"), eth = mk("ETH"), ring = mk("RING");
+  await svc.order(w, { mint: btc.mint, side: 0, action: "open", collateral: 150_000_000n, sizeUsd: 900_000_000n, referencePriceQ64: BigInt(btc.fillQ64.openLong), slippageBps: 100 });
+  await svc.order(w, { mint: eth.mint, side: 1, action: "open", collateral: 100_000_000n, sizeUsd: 300_000_000n, referencePriceQ64: BigInt(eth.fillQ64.openShort), slippageBps: 100 });
+  await svc.setTriggers(w, btc.mint, 0, { stopLossQ64: BigInt(btc.markQ64) * 9n / 10n, takeProfitQ64: BigInt(btc.markQ64) * 12n / 10n });
+  await svc.order(w, { mint: btc.mint, side: 0, action: "increase", type: "limit", collateral: 50_000_000n, sizeUsd: 250_000_000n, limitPriceQ64: BigInt(btc.markQ64) * 9n / 10n });
+  for (let i = 0; i < 2; i++) {
+    await svc.order(w, { mint: ring.mint, side: 0, action: "open", collateral: 20_000_000n, sizeUsd: 30_000_000n, referencePriceQ64: BigInt(mk("RING").fillQ64.openLong), slippageBps: 100 });
+    await svc.order(w, { mint: ring.mint, side: 0, action: "close", referencePriceQ64: BigInt(mk("RING").fillQ64.closeLong), slippageBps: 100 });
+  }
+  await tabBtn("Positions").click();
+  await page.locator("#paperPos .pcard").first().waitFor({ timeout: 12_000 });
+  assert.equal(await page.locator("#paperPos table").count(), 0, "no tables on a phone");
+  await page.locator("#paperPos .ocard").first().waitFor({ timeout: 12_000 });
+  await overflow("positions and orders");
+  assert.equal(await page.locator("#pAction").isVisible(), false, "the trade button is not shown on the positions tab");
+  await page.locator("#paperPos").getByRole("button", { name: "TP/SL", exact: true }).first().click();
+  const editor = page.getByRole("dialog", { name: /^TP\/SL for/ });
+  await editor.waitFor();
+  assert.equal(await page.getByRole("dialog", { name: /^TP\/SL for/ }).count(), 1, "one TP/SL editor");
+  await onScreen(editor.getByRole("button", { name: "Save", exact: true }), "TP/SL Save");
+  await overflow("TP/SL sheet");
+  await editor.getByRole("button", { name: "Cancel", exact: true }).click();
+  await editor.waitFor({ state: "detached" });
+  await page.locator("#paperPos").getByRole("button", { name: "Share" }).first().click();
+  const card = page.getByRole("dialog", { name: "Share your paper PnL card" });
+  await card.waitFor();
+  await overflow("PnL card modal");
+  await page.keyboard.press("Escape");
+  await card.waitFor({ state: "detached" });
+  await tabBtn("Leaders").click();
+  await page.locator("#social .lrow").first().waitFor({ timeout: TMO });
+  await overflow("leaders");
+  await onScreen(page.locator("#social .me-pin"), "own rank");
+  await tabBtn("Vault").click();
+  await page.getByRole("heading", { name: "Paper vault" }).waitFor({ timeout: TMO });
+  await overflow("vault");
+  await page.getByRole("heading", { name: "Paper stats" }).scrollIntoViewIfNeeded();
+  await overflow("vault, stats");
+  assert.equal(await page.locator("#social table").count(), 0, "no tables on a phone");
   await finish();
 });
