@@ -150,6 +150,7 @@ export class PaperService {
     const m = E.createMarket({ mint: t.mint, curve: t.curve, creator: "", clock, anchorQ64: px });
     E.graduateMarket(m, px, 1n << 64n, clock); // tier 1, gradPrice = band anchor = px
     if (t.quote === "usd") m.quote = "usd"; // Hyperliquid: the Q64 price is USD per coin, the engine's maths do not care
+    if (t.hl) m.tier = E.TIER_MAJORS; // paper-only majors tier: up to 20x (and never above Hyperliquid's own limit), maintenance 2.5%
     if (t.hl?.delisted) m.reduceOnly = true;
     return m;
   }
@@ -222,7 +223,7 @@ export class PaperService {
   private marketView(q: CachedQuote, vault: Vault, m: Market | null, wallet?: string) {
     const t = q.quote, clock = this.clock(q.slot);
     const dec = t.external?.decimals ?? 6, quote = quoteOf(t, m);
-    const tier = m?.tier ?? (t.migrated || t.external || t.hl ? 1 : 0);
+    const tier = m?.tier ?? (t.hl ? E.TIER_MAJORS : t.migrated || t.external ? 1 : 0);
     const mm = m ?? (t.external || t.hl ? this.externalMarket(t, q.slot) : E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) }));
     mm.tier = tier;
     if (t.hl?.delisted) mm.reduceOnly = true;

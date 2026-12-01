@@ -4,7 +4,8 @@
  * entry = the worst-of fill) and `liquidationPriceQ64` (funding zero for a new position). Everything here is display only:
  * the server's engine is the authority and re-checks every order.
  */
-import { BPS, maxSizeForCollateral, mulBps, tierParams } from "../perps/math.js";
+import { BPS, maxSizeForCollateral, mulBps } from "../perps/math.js";
+import { paperTierParams as tierParams } from "./tiers.js";
 
 export const Q64 = 1n << 64n;
 export const USDC = 1_000_000n;

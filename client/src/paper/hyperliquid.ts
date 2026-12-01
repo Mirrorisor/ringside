@@ -19,7 +19,7 @@
  *             2 poll intervals throws the history away and it warms up again; a quote older than 30 s is no longer served. Same rules as external.ts.
  *   Caps      per-side OI cap = Hyperliquid's openInterest x markPx x PAPER_HL_CAP_BPS_OF_OI / 10000 (default 10 bps), handed to the engine as
  *             `PriceView.capUsd` (the engine multiplies by capScale x PAPER_CAP_MULT as for every market, and is otherwise unchanged).
- *   Leverage  tier 1 like a graduated pool market (max 5x, maintenance 8%), further limited to Hyperliquid's maxLeverage (`PriceView.maxLeverage`).
+ *   Leverage  paper-only majors tier 3 (tiers.ts: max 20x, maintenance 2.5%, fee 0.05%), further limited to Hyperliquid's maxLeverage (`PriceView.maxLeverage`).
  *   Listing   always BTC, ETH, SOL; then the top coins by dayNtlVlm above PAPER_HL_MIN_VOLUME_USD, up to PAPER_HL_MAX in total. Markets are
  *             added and never dropped; a coin Hyperliquid marks isDelisted becomes reduce-only.
  */
