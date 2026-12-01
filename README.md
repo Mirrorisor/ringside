@@ -244,6 +244,28 @@ Paper traders can also trade **real, existing Solana memecoins**, not only Rings
 
 Warnings: this is a **simulation** and says so everywhere; real memecoin pools are thin and can be manipulated, so the paper results are a demand signal, not a prediction of live performance. Discovery adds pools but never removes one that has been added (a pool with open paper positions must not vanish). Tests: `test/paper-external.test.mjs` (hand-built account buffers, no network).
 
+#### Hyperliquid markets (BTC, ETH, SOL and liquid memecoins)
+
+Paper traders can also trade **Hyperliquid's main perp markets**: BTC, ETH, SOL and the liquid memecoins listed there, next to the Ringside and external Solana markets (`hyperliquid.ts`). Simulation only: nothing is traded on Hyperliquid, no wallet signs anything, no account or key is involved. Market ids are `hl:<NAME>` (NAME is validated as `[A-Za-z0-9]{1,20}` at the parser and in the routes); the API marks them `hyperliquid: true` and `quote: "usd"`, and the ticket tags them "Hyperliquid" and says "Simulated on Hyperliquid's price; not a Ringside launch." They work on any `NETWORK` (they do not touch Solana) and need no SOL/USD price.
+
+- **Data**: the prices come from Hyperliquid's public API (`POST https://api.hyperliquid.xyz/info {"type":"metaAndAssetCtxs"}`), **off-chain and trusted for paper only**: there is no on-chain proof as for the pool markets. One request per `PAPER_HL_POLL_MS` (default 5 s, made server-side with a 5 s timeout and a size cap) covers every market. The parser is written to the documented shape (a 2-element array: the meta `universe` and the asset contexts aligned with it by index, numbers as strings) and refuses anything else with a clear error; one malformed entry is skipped, not believed. Fixtures of that shape are in `test/paper-hyperliquid.test.mjs`; the real API was not reachable while this was built, so re-check the shape against a live answer before relying on it.
+- **Listing**: BTC, ETH and SOL always, then the coins with the highest 24 h volume (`dayNtlVlm`) above `PAPER_HL_MIN_VOLUME_USD`, up to `PAPER_HL_MAX` in total; delisted coins are skipped. As with external markets, listings are added and never dropped. A coin Hyperliquid later marks `isDelisted` becomes reduce-only (closes work, opens are refused).
+- **Units** (why the USD PnL is exact): the engine's PnL is `notional x (mark / entry - 1)`, with funding, caps and fees in USDC and leverage and liquidation as ratios, so it does not care what the price is quoted in. A Hyperliquid mark is therefore stored as **USD per coin in Q64** (`markPx << 64`, exact for the decimal string) and the market carries `quote: "usd"`. Nothing is converted through SOL/USD, so there is no SOL-price noise in a trade: a 10% move is exactly 10% of the size. Everything that shows a price reads the quote: API fields are `*Usd` (`priceUsd`, `entryUsd`, `markUsd`, `liquidationUsd`, `stopLossUsd`, `takeProfitUsd`, `fillUsd`, `limitUsd`; their `*Sol` twins are `null`), stop-loss, take-profit and limit prices are entered in USD, and PnL cards show USD prices ("USD per coin").
+- **Price and TWAP**: spot is `markPx`. The mark is the service's own 300 s TWAP of its samples (the sampler shared with external markets, `twap.ts`). A market is `warming` (no new opens) until 300 s of samples exist, and warms up again after a failed request, an unparseable answer or a gap of more than 2 poll intervals; a quote older than 30 s is not served. A failing API never breaks the crank. The engine's +-15% band around the TWAP is unchanged.
+- **Caps and leverage**: per-side OI cap = Hyperliquid's `openInterest` x `markPx` x `PAPER_HL_CAP_BPS_OF_OI` / 10,000 (default 10 bps = 0.1%), then times the balance scale (`capScale`) and `PAPER_CAP_MULT`, as for every market. It reaches the engine as `PriceView.capUsd` (the engine's other rules are unchanged: the gross side cap is still 2x this cap, an account may hold 20% of it, skew 25%). A paper-only majors tier 3 (`client/src/paper/tiers.ts`; the on-chain program has no such tier): up to 20x, 2.5% maintenance (half the 5% initial margin at 20x), 5 bps fee, 3% loss budget. Max leverage = min(20x, Hyperliquid's `maxLeverage`) (`PriceView.maxLeverage`), so BTC is 20x and a coin Hyperliquid caps at 3x is 3x.
+- **Fees**: no creator, so the creator share goes to the LP vault (the `creatorFeesToLp` option of external markets).
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PAPER_HYPERLIQUID` | on | `0` turns Hyperliquid markets off (nothing is fetched, no `hl:` market exists) |
+| `HL_API_URL` | `https://api.hyperliquid.xyz/info` | API endpoint (https; http only for localhost) |
+| `PAPER_HL_POLL_MS` | `5000` | One request per interval (1000 to 600000); also the interval the warming and staleness rules count in |
+| `PAPER_HL_MIN_VOLUME_USD` | `1000000` | 24 h notional volume a coin needs to be listed (BTC, ETH, SOL are always listed) |
+| `PAPER_HL_MAX` | `30` | Most markets in total (3 to 200) |
+| `PAPER_HL_CAP_BPS_OF_OI` | `10` | Per-side OI cap as basis points of Hyperliquid's open interest in USD (1 to 10000) |
+
+`GET /paper/status` reports `hyperliquid` (poll health and per-market state). Tests: `test/paper-hyperliquid.test.mjs` (fixtures only, no network).
+
 Tests: `test/paper-engine.test.mjs` (parity with the program), `test/paper-prices.test.mjs`, `test/paper-api.test.mjs` (temp DB, fake price source, no network).
 
 ### Gas sponsor (`client/src/sponsor.ts`)

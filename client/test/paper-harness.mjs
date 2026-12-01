@@ -46,7 +46,7 @@ export async function setup(o = {}) {
   const fake = fakeSource(now);
   const mint = newUser().wallet;
   fake.add(mint, { symbol: "ABC" });
-  const cache = new PriceCache(fake.source, { nowMs: now, ttlMs: o.ttlMs ?? 4_000, maxStaleMs: o.maxStaleMs ?? 30_000, fullRefreshMs: 1 });
+  const cache = new PriceCache(o.wrapSource ? o.wrapSource(fake.source, now) : fake.source, { nowMs: now, ttlMs: o.ttlMs ?? 4_000, maxStaleMs: o.maxStaleMs ?? 30_000, fullRefreshMs: 1 });
   const svc = new PaperService({ store: new PaperStore(store), cache, now, network: "devnet", config: { ...LEGACY, leaderboardMinTrades: 1, ...o.config } });
   await cache.refresh([]);
   const server = createSocialServer({

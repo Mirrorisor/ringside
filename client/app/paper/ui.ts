@@ -2,7 +2,7 @@ import { clear, h as hh, shortAddr } from "../social/dom";
 import { signIn, signedIn, type Signer } from "../social/auth";
 import { PaperApiError, paperApi } from "./api";
 import {
-  bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtSol, fmtUsd, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, usdcToString,
+  bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtPrice, fmtSol, fmtUsd, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, unitLabel, usdcToString, type PriceUnit,
 } from "../../src/paper/view";
 import { triggerProblem } from "../../src/paper/triggers";
 import { cardFileName, drawPnlCard, xIntentUrl, type CardCanvas, type PnlCardInput } from "../../src/paper/pnlcard";
@@ -24,7 +24,18 @@ export const venueName = (v: unknown): string => (v === "pumpswap" ? "PumpSwap" 
 export const externalTag = (m: Json | null | undefined): HTMLElement | null => (m?.external === true ? h("span", { class: "pbadge", style: "margin-left:6px;font-size:10px;padding:0 6px", title: "A real pool's price, not a Ringside launch" }, `external · ${venueName(m.venue)}`) : null);
 /** The sentence the ticket shows for an external market. */
 export const externalNote = (m: Json | null | undefined): string => (m?.external === true ? `Simulated on a real ${venueName(m.venue)} pool's price; not a Ringside launch.` : "");
-const decOf = (m: Json | null | undefined): number => (m?.external === true && Number.isInteger(m.decimals) ? Number(m.decimals) : 6);
+/** Tag for a Hyperliquid market. */
+export const hlTag = (m: Json | null | undefined): HTMLElement | null => (m?.hyperliquid === true ? h("span", { class: "pbadge", style: "margin-left:6px;font-size:10px;padding:0 6px", title: "Hyperliquid's price, not a Ringside launch" }, "Hyperliquid") : null);
+/** The tag for an external pool market or a Hyperliquid market; null for a Ringside launch. */
+export const marketTag = (m: Json | null | undefined): HTMLElement | null => hlTag(m) ?? externalTag(m);
+/** The sentence the ticket shows for a market that is not a Ringside launch. */
+export const marketNote = (m: Json | null | undefined): string => (m?.hyperliquid === true ? "Simulated on Hyperliquid's price; not a Ringside launch." : externalNote(m));
+/** The unit of a market's / position's / order's Q64 prices: "usd" (USD per coin, Hyperliquid) or the token's decimals (SOL per token). Anything unrecognised reads as a 6-decimal SOL price. */
+const decOf = (m: Json | null | undefined): PriceUnit => (m?.quote === "usd" ? "usd" : m?.external === true && Number.isInteger(m.decimals) ? Number(m.decimals) : 6);
+/** The market's max leverage as the server computed it (the tier's, lowered to Hyperliquid's own limit where that is lower). */
+const marketMaxLeverage = (m: Json): number => { const v = Number(m.limits?.maxLeverage); return Number.isFinite(v) && v >= 1 ? v : tierMaxLeverage(Number(m.tier ?? 0)); };
+/** A price in the unit of `m`, ready to show. */
+const px = (q: unknown, m: Json | null | undefined): string => fmtPrice(q64ToSolPerToken(str(q), decOf(m)), decOf(m));
 
 export interface PaperDeps { signer: Signer; getMint: () => string | null; onChange?: () => void }
 
@@ -79,11 +90,13 @@ export function createPaperUi(deps: PaperDeps) {
   const shortB = h("button", { "aria-pressed": "false", onclick: () => { side = "short"; drawTicket(); } }, "Short");
   const mktB = h("button", { "aria-pressed": "true", onclick: () => { orderType = "market"; drawTicket(); } }, "Market");
   const limB = h("button", { "aria-pressed": "false", onclick: () => { orderType = "limit"; drawTicket(); } }, "Limit");
-  const limPx = h("input", { id: "pLim", class: "num", inputmode: "decimal", placeholder: "SOL per token", "aria-label": "Limit price (SOL per token)", oninput: () => drawTicket() }) as HTMLInputElement;
-  const limWrap = h("div", { hidden: true }, h("label", { for: "pLim" }, "Limit price (SOL per token)"), limPx,
+  /** The unit of the current market's prices, kept in every label that names one (SOL per token, or USD per coin on Hyperliquid). */
+  const unitL = h("span", null, "SOL per token"), unitSl = h("span", null, "SOL per token"), unitTp = h("span", null, "SOL per token"), unitFill = h("span", null, "SOL per token"), unitLiq = h("span", null, "SOL per token");
+  const limPx = h("input", { id: "pLim", class: "num", inputmode: "decimal", placeholder: "SOL per token", "aria-label": "Limit price", oninput: () => drawTicket() }) as HTMLInputElement;
+  const limWrap = h("div", { hidden: true }, h("label", { for: "pLim" }, "Limit price (", unitL, ")"), limPx,
     h("p", { class: "muted", style: "margin:4px 0 0;font-size:12px" }, "Rests until the mark crosses it (a long buys at or below, a short sells at or above). Collateral is reserved now; it returns if you cancel or after 7 days."));
-  const slIn = h("input", { id: "pSl", class: "num", inputmode: "decimal", placeholder: "optional", "aria-label": "Stop-loss price (SOL per token)", oninput: () => drawTicket() }) as HTMLInputElement;
-  const tpIn = h("input", { id: "pTp", class: "num", inputmode: "decimal", placeholder: "optional", "aria-label": "Take-profit price (SOL per token)", oninput: () => drawTicket() }) as HTMLInputElement;
+  const slIn = h("input", { id: "pSl", class: "num", inputmode: "decimal", placeholder: "optional", "aria-label": "Stop-loss price", oninput: () => drawTicket() }) as HTMLInputElement;
+  const tpIn = h("input", { id: "pTp", class: "num", inputmode: "decimal", placeholder: "optional", "aria-label": "Take-profit price", oninput: () => drawTicket() }) as HTMLInputElement;
   const slPct = h("span", { class: "muted" }), tpPct = h("span", { class: "muted" });
   const trigNote = h("p", { class: "muted", style: "margin:4px 0 0;font-size:12px", role: "status" });
   const col = h("input", { id: "pCol", class: "num", inputmode: "decimal", value: "100", oninput: () => drawTicket() }) as HTMLInputElement;
@@ -114,7 +127,7 @@ export function createPaperUi(deps: PaperDeps) {
     for (const m of list.slice(0, 12)) {
       results.append(h("div", { role: "listitem" },
         h("button", { class: "lnk", onclick: () => { picked = str(m.mint); search.value = ""; clear(results); market = null; marketMint = picked; drawTicket(); void refresh(); } },
-          `${str(m.symbol) || shortAddr(str(m.mint))} `, h("span", { class: "muted" }, str(m.name) && str(m.name) !== str(m.symbol) ? str(m.name) : shortAddr(str(m.mint))), externalTag(m)),
+          `${str(m.symbol) || shortAddr(str(m.mint))} `, h("span", { class: "muted" }, str(m.name) && str(m.name) !== str(m.symbol) ? str(m.name) : shortAddr(str(m.mint))), marketTag(m)),
         h("span", { class: "muted" }, m.tradable ? `tier ${str(m.tier)}` : "not tradable now")));
     }
   }
@@ -129,13 +142,13 @@ export function createPaperUi(deps: PaperDeps) {
     h("label", { for: "pCol" }, "Paper collateral (USDC)"), col,
     h("label", { for: "pLev" }, "Leverage ", levV, " · ", levMax), lev,
     h("label", { for: "pSlip" }, "Slippage (%, default 1, max 5)"), slip,
-    h("label", { for: "pSl" }, "Stop-loss (SOL per token) ", slPct), slIn,
-    h("label", { for: "pTp" }, "Take-profit (SOL per token) ", tpPct), tpIn, trigNote,
+    h("label", { for: "pSl" }, "Stop-loss (", unitSl, ") ", slPct), slIn,
+    h("label", { for: "pTp" }, "Take-profit (", unitTp, ") ", tpPct), tpIn, trigNote,
     h("div", { class: "rows" },
       h("div", null, h("span", null, "Size"), pv.size),
       h("div", null, h("span", null, "Fee"), pv.fee),
-      h("div", null, h("span", null, "Fill price (engine price, SOL per token)"), pv.px),
-      h("div", null, h("span", null, "Liquidation price (SOL per token)"), pv.liq),
+      h("div", null, h("span", null, "Fill price (engine price, ", unitFill, ")"), pv.px),
+      h("div", null, h("span", null, "Liquidation price (", unitLiq, ")"), pv.liq),
       h("div", null, h("span", null, "Leverage after fee"), pv.eff)),
     roomNote, capNote, extNote, mktNote, openB, closeB, msg,
     h("p", { class: "note" }, "Simulated fills at the engine's price, with no wallet signature or transaction. Orders outside your slippage limit are refused and nothing is taken."));
@@ -168,8 +181,11 @@ export function createPaperUi(deps: PaperDeps) {
     form.hidden = !ok; gateBox.hidden = ok;
     if (!ok) return;
     const m = market;
-    mktName.textContent = m ? str(m.symbol) || shortAddr(str(m.mint)) : ""; const tag = externalTag(m); if (tag) mktName.append(tag);
-    extNote.hidden = m?.external !== true; extNote.textContent = externalNote(m);
+    mktName.textContent = m ? str(m.symbol) || shortAddr(str(m.mint)) : ""; const tag = marketTag(m); if (tag) mktName.append(tag);
+    extNote.hidden = !m || (m.external !== true && m.hyperliquid !== true); extNote.textContent = marketNote(m);
+    const ul = unitLabel(decOf(m));
+    for (const e of [unitL, unitSl, unitTp, unitFill, unitLiq]) e.textContent = ul;
+    limPx.placeholder = ul; slIn.setAttribute("aria-label", `Stop-loss price (${ul})`); tpIn.setAttribute("aria-label", `Take-profit price (${ul})`); limPx.setAttribute("aria-label", `Limit price (${ul})`);
     openB.className = side === "long" ? "long" : "short";
     mktB.setAttribute("aria-pressed", String(orderType === "market")); limB.setAttribute("aria-pressed", String(orderType === "limit"));
     limWrap.hidden = orderType !== "limit"; slip.disabled = orderType === "limit";
@@ -177,23 +193,23 @@ export function createPaperUi(deps: PaperDeps) {
     openB.textContent = orderType === "limit" ? `Place limit paper ${side}` : `${pos ? "Increase" : "Open"} paper ${side}`;
     closeB.hidden = !pos; closeB.textContent = `Close paper ${side}`;
     if (!m) { for (const e of Object.values(pv)) e.textContent = "–"; roomNote.textContent = ""; capNote.hidden = true; mktNote.textContent = marketMint ? "Loading the paper market…" : "Pick a market."; openB.disabled = true; return; }
-    const tier = Number(m.tier ?? 0), maxL = tierMaxLeverage(tier);
+    const tier = Number(m.tier ?? 0), maxL = marketMaxLeverage(m);
     lev.max = String(maxL); if (Number(lev.value) > maxL) lev.value = String(maxL);
-    levMax.textContent = `Tier ${tier} max ${maxL}x · fee ${bpsPct(tierFeeBps(tier))}`;
+    levMax.textContent = `${m.hyperliquid === true ? "Hyperliquid" : `Tier ${tier}`} max ${maxL}x · fee ${bpsPct(tierFeeBps(tier))}`;
     levV.textContent = `${Number(lev.value).toFixed(1)}x`;
     const dec = decOf(m);
     const limitQ = orderType === "limit" ? parsePriceInput(limPx.value, dec) : null;
     const marketFill = BigInt(str(side === "long" ? m.fillQ64?.openLong : m.fillQ64?.openShort) || "0");
     const fill = orderType === "limit" ? limitQ ?? 0n : marketFill; // a limit order is previewed at its limit price
     const c = parseUsdc(col.value);
-    const p = previewOpen({ side, tier, collateral: c ?? 0n, leverageX100: Math.round(Number(lev.value) * 100), fillQ64: fill });
+    const p = previewOpen({ side, tier, collateral: c ?? 0n, leverageX100: Math.round(Number(lev.value) * 100), fillQ64: fill, maxLeverage: maxL });
     const tg = triggerState(m, dec, limitQ);
     slPct.textContent = tg.slText; tpPct.textContent = tg.tpText;
     trigNote.textContent = tg.problem; trigNote.className = tg.problem ? "err" : "muted";
-    pv.px.textContent = fill > 0n ? fmtSol(q64ToSolPerToken(fill, dec)) : "–";
+    pv.px.textContent = fill > 0n ? fmtPrice(q64ToSolPerToken(fill, dec), dec) : "–";
     pv.size.textContent = p.ok ? `${fmtUsd(usdcToString(p.sizeUsd))} USDC` : "–";
     pv.fee.textContent = p.ok ? `${fmtUsd(usdcToString(p.fee))} USDC` : "–";
-    pv.liq.textContent = p.ok && p.liquidationQ64 !== null ? `${fmtSol(q64ToSolPerToken(p.liquidationQ64, dec))} (${fmtPct(p.liquidationDistancePct, 1)} away)` : "–";
+    pv.liq.textContent = p.ok && p.liquidationQ64 !== null ? `${fmtPrice(q64ToSolPerToken(p.liquidationQ64, dec), dec)} (${fmtPct(p.liquidationDistancePct, 1)} away)` : "–";
     pv.eff.textContent = p.ok ? `${p.leverage.toFixed(2)}x` : "–";
     const reasons = asArr(m.reasons as unknown).length ? (m.reasons as string[]).filter((r) => r !== "mark_clamped").join(", ") : "";
     mktNote.textContent = m.tradable ? (m.reduceOnly ? "Reduce-only." : "") : `Not tradable now: ${reasons.replace(/_/g, " ") || "market unavailable"}.`;
@@ -210,7 +226,7 @@ export function createPaperUi(deps: PaperDeps) {
     if (!p.ok && p.reason && (c ?? 0n) > 0n) setMsgIfIdle(p.reason);
   }
   /** The ticket's stop-loss / take-profit inputs: parsed levels, "% from entry" text, and the first problem against the mark (and the limit price). */
-  function triggerState(m: Json, dec: number, limitQ: bigint | null) {
+  function triggerState(m: Json, dec: PriceUnit, limitQ: bigint | null) {
     const sl = parsePriceInput(slIn.value, dec), tp = parsePriceInput(tpIn.value, dec);
     const mark = BigInt(str(m.markQ64) || "0"), entry = orderType === "limit" ? limitQ : BigInt(str(side === "long" ? m.fillQ64?.openLong : m.fillQ64?.openShort) || "0");
     const refs = [mark, ...(orderType === "limit" && limitQ ? [limitQ] : [])].filter((x) => x > 0n);
@@ -234,13 +250,13 @@ export function createPaperUi(deps: PaperDeps) {
       const fill = BigInt(str(closing ? (side === "long" ? m.fillQ64?.closeLong : m.fillQ64?.closeShort) : (side === "long" ? m.fillQ64?.openLong : m.fillQ64?.openShort)) || "0");
       const limitMode = !closing && orderType === "limit";
       const limitQ = limitMode ? parsePriceInput(limPx.value, decOf(m)) : null;
-      if (limitMode && limitQ === null) throw new Error("Enter a limit price (SOL per token).");
+      if (limitMode && limitQ === null) throw new Error(`Enter a limit price (${unitLabel(decOf(m))}).`);
       const body: Record<string, unknown> = limitMode
         ? { mint, side, action: pos ? "increase" : "open", type: "limit", limitPriceQ64: limitQ!.toString() }
         : { mint, side, action: closing ? "close" : pos ? "increase" : "open", referencePriceQ64: fill.toString(), slippageBps: slippageBps(slip.value) };
       if (!closing) {
         const c = parseUsdc(col.value);
-        const p = previewOpen({ side, tier: Number(m.tier ?? 0), collateral: c ?? 0n, leverageX100: Math.round(Number(lev.value) * 100), fillQ64: limitMode ? limitQ! : fill });
+        const p = previewOpen({ side, tier: Number(m.tier ?? 0), collateral: c ?? 0n, leverageX100: Math.round(Number(lev.value) * 100), fillQ64: limitMode ? limitQ! : fill, maxLeverage: marketMaxLeverage(m) });
         if (!c || !p.ok) throw new Error(p.reason ?? "Enter paper collateral.");
         body.collateral = usdcToString(c); body.size = usdcToString(p.sizeUsd);
         const tg = triggerState(m, decOf(m), limitQ);
@@ -251,7 +267,7 @@ export function createPaperUi(deps: PaperDeps) {
       const r = await paperApi.order(body);
       if (r.status === "placed") { setMsg(`Limit order placed (paper): ${fmtUsd(r.order?.sizeUsd)} USDC ${side}. ${fmtUsd(r.order?.collateral)} USDC is reserved until it fills, you cancel it or it expires.`); slIn.value = ""; tpIn.value = ""; }
       else if (r.status === "rejected") setMsg(r.reason === "price_out_of_bounds" ? "The price moved outside your slippage limit. Nothing was taken; try again." : "This market is warming up. Nothing was taken.", true);
-      else { if (!closing) { slIn.value = ""; tpIn.value = ""; } setMsg(closing ? `Closed (paper). Realised ${fmtSigned(r.realizedPnl)} USDC, fee ${fmtUsd(r.fee)}.` : `Filled (paper): ${fmtUsd(r.sizeUsd)} USDC ${side} at ${fmtSol(q64ToSolPerToken(str(r.fillQ64), decOf(m)))} SOL, fee ${fmtUsd(r.fee)}.${r.triggerNote ? ` (${str(r.triggerNote)})` : ""}`); }
+      else { if (!closing) { slIn.value = ""; tpIn.value = ""; } setMsg(closing ? `Closed (paper). Realised ${fmtSigned(r.realizedPnl)} USDC, fee ${fmtUsd(r.fee)}.` : `Filled (paper): ${fmtUsd(r.sizeUsd)} USDC ${side} at ${px(r.fillQ64, m)}${decOf(m) === "usd" ? " USD" : " SOL"}, fee ${fmtUsd(r.fee)}.${r.triggerNote ? ` (${str(r.triggerNote)})` : ""}`); }
     } catch (e) { setMsg(errMsg(e), true); }
     busy = false;
     await refresh();
@@ -261,14 +277,14 @@ export function createPaperUi(deps: PaperDeps) {
   const posCard = h("div", { id: "paperPos" });
   const posKey = (p: Json) => `${str(p.mint)}:${str(p.side)}`;
   /** One level cell: price, % from entry, and why it is retrying if the last attempt was refused. */
-  const levelCell = (q: unknown, p: Json): (HTMLElement | string)[] => (q ? [fmtSol(q64ToSolPerToken(str(q), decOf(p))), h("span", { class: "muted" }, ` ${fmtPctFrom(str(q), str(p.entryQ64))}`)] : ["–"]);
+  const levelCell = (q: unknown, p: Json): (HTMLElement | string)[] => (q ? [px(q, p), h("span", { class: "muted" }, ` ${fmtPctFrom(str(q), str(p.entryQ64))}`)] : ["–"]);
   function triggerEditor(p: Json): HTMLElement {
     const key = posKey(p), dec = decOf(p);
-    const st = editState.get(key) ?? { sl: p.stopLossQ64 ? String(p.stopLossSol) : "", tp: p.takeProfitQ64 ? String(p.takeProfitSol) : "" };
+    const st = editState.get(key) ?? { sl: p.stopLossQ64 ? String(dec === "usd" ? p.stopLossUsd : p.stopLossSol) : "", tp: p.takeProfitQ64 ? String(dec === "usd" ? p.takeProfitUsd : p.takeProfitSol) : "" };
     editState.set(key, st);
     const note = h("span", { class: "muted", role: "status" });
-    const slI = h("input", { class: "num", inputmode: "decimal", placeholder: "stop-loss", "aria-label": "Stop-loss price (SOL per token)", value: st.sl, oninput: (e: Event) => { st.sl = (e.target as HTMLInputElement).value; hint(); } }) as HTMLInputElement;
-    const tpI = h("input", { class: "num", inputmode: "decimal", placeholder: "take-profit", "aria-label": "Take-profit price (SOL per token)", value: st.tp, oninput: (e: Event) => { st.tp = (e.target as HTMLInputElement).value; hint(); } }) as HTMLInputElement;
+    const slI = h("input", { class: "num", inputmode: "decimal", placeholder: "stop-loss", "aria-label": `Stop-loss price (${unitLabel(dec)})`, value: st.sl, oninput: (e: Event) => { st.sl = (e.target as HTMLInputElement).value; hint(); } }) as HTMLInputElement;
+    const tpI = h("input", { class: "num", inputmode: "decimal", placeholder: "take-profit", "aria-label": `Take-profit price (${unitLabel(dec)})`, value: st.tp, oninput: (e: Event) => { st.tp = (e.target as HTMLInputElement).value; hint(); } }) as HTMLInputElement;
     const sd = p.side === "long" ? 0 : 1, mark = BigInt(str(p.markQ64) || "0");
     function hint() {
       const sl = parsePriceInput(st.sl, dec), tp = parsePriceInput(st.tp, dec);
@@ -298,9 +314,9 @@ export function createPaperUi(deps: PaperDeps) {
         const pnl = Number(p.unrealizedPnl), key = posKey(p);
         const refusal = p.triggerRefusal ? h("div", { class: "err", style: "font-size:12px" }, `SL/TP not filled: ${orderReasonWords(str(p.triggerRefusal.reason))}`) : null;
         const rows: HTMLElement[] = [h("tr", null,
-          h("td", null, withToken ? `${str(p.symbol) || shortAddr(str(p.mint))} ` : "", withToken ? externalTag(p) : null, h("b", { class: p.side === "long" ? "up" : "down" }, `${str(p.side)} ${Number(p.leverage).toFixed(1)}x`), refusal),
-          h("td", { class: "n" }, fmtUsd(p.sizeUsd)), h("td", { class: "n" }, fmtUsd(p.collateral)), h("td", { class: "n" }, fmtSol(q64ToSolPerToken(str(p.entryQ64), decOf(p)))),
-          h("td", { class: `n ${cls(pnl)}` }, fmtSigned(p.unrealizedPnl)), h("td", { class: "n" }, p.liquidationQ64 ? fmtSol(q64ToSolPerToken(str(p.liquidationQ64), decOf(p))) : "–"),
+          h("td", null, withToken ? `${str(p.symbol) || shortAddr(str(p.mint))} ` : "", withToken ? marketTag(p) : null, h("b", { class: p.side === "long" ? "up" : "down" }, `${str(p.side)} ${Number(p.leverage).toFixed(1)}x`), refusal),
+          h("td", { class: "n" }, fmtUsd(p.sizeUsd)), h("td", { class: "n" }, fmtUsd(p.collateral)), h("td", { class: "n" }, px(p.entryQ64, p)),
+          h("td", { class: `n ${cls(pnl)}` }, fmtSigned(p.unrealizedPnl)), h("td", { class: "n" }, p.liquidationQ64 ? px(p.liquidationQ64, p) : "–"),
           h("td", { class: "n" }, ...levelCell(p.stopLossQ64, p)), h("td", { class: "n" }, ...levelCell(p.takeProfitQ64, p)),
           h("td", null, h("button", { onclick: () => void closePos(p) }, "Close"), " ", h("button", { "aria-expanded": String(editingKey === key), onclick: () => { editingKey = editingKey === key ? null : key; drawPositions(); } }, "SL/TP"), " ", h("button", { onclick: () => openCard(positionCard(p)) }, "Share")))];
         if (editingKey === key) rows.push(h("tr", null, h("td", { colspan: "10" }, triggerEditor(p))));
@@ -314,8 +330,8 @@ export function createPaperUi(deps: PaperDeps) {
     return h("div", { class: "scroll" }, h("table", null,
       h("thead", null, h("tr", null, ...["Order", "Limit", "Size", "Collateral", "Expires", "Status"].map((t, i) => h("th", { class: i ? "n" : "" }, t)), h("th"))),
       h("tbody", null, ...orders.map((o) => h("tr", null,
-        h("td", null, `${str(o.symbol) || shortAddr(str(o.mint))} `, externalTag(o), h("b", { class: o.side === "long" ? "up" : "down" }, str(o.side))),
-        h("td", { class: "n" }, fmtSol(q64ToSolPerToken(str(o.limitQ64), decOf(o)))), h("td", { class: "n" }, fmtUsd(o.sizeUsd)), h("td", { class: "n" }, fmtUsd(o.collateral)),
+        h("td", null, `${str(o.symbol) || shortAddr(str(o.mint))} `, marketTag(o), h("b", { class: o.side === "long" ? "up" : "down" }, str(o.side))),
+        h("td", { class: "n" }, px(o.limitQ64, o)), h("td", { class: "n" }, fmtUsd(o.sizeUsd)), h("td", { class: "n" }, fmtUsd(o.collateral)),
         h("td", { class: "n" }, `in ${fmtDuration(Number(o.expiresTs) - now)}`), h("td", { class: "n" }, orderReasonWords(o.reason ? str(o.reason) : null)),
         h("td", null, h("button", { onclick: () => void cancelOrder(o) }, "Cancel")))))));
   }
@@ -324,12 +340,12 @@ export function createPaperUi(deps: PaperDeps) {
   function positionCard(p: Json): PnlCardInput {
     const basis = num(p.basis), pnl = num(p.unrealizedPnl);
     return { symbol: str(p.symbol) || shortAddr(str(p.mint)), side: p.side === "short" ? "short" : "long", leverage: num(p.leverage), roiPct: basis > 0 ? (pnl / basis) * 100 : NaN, pnlUsd: pnl,
-      entry: q64ToSolPerToken(str(p.entryQ64), decOf(p)), exit: q64ToSolPerToken(str(p.markQ64), decOf(p)), status: "open", wallet: signer.address(), ts: Math.floor(Date.now() / 1000) };
+      entry: q64ToSolPerToken(str(p.entryQ64), decOf(p)), exit: q64ToSolPerToken(str(p.markQ64), decOf(p)), quote: p.quote === "usd" ? "usd" : "sol", status: "open", wallet: signer.address(), ts: Math.floor(Date.now() / 1000) };
   }
   function tradeCard(t: Json): PnlCardInput {
-    const basis = num(t.basis), col = num(t.collateral), dec = Number.isInteger(t.decimals) ? Number(t.decimals) : 6;
+    const basis = num(t.basis), col = num(t.collateral), dec: PriceUnit = t.quote === "usd" ? "usd" : Number.isInteger(t.decimals) ? Number(t.decimals) : 6;
     return { symbol: str(t.symbol) || shortAddr(str(t.mint)), side: t.side === "short" ? "short" : "long", leverage: col > 0 ? num(t.sizeUsd) / col : NaN, roiPct: basis > 0 ? (num(t.pnl) / basis) * 100 : NaN, pnlUsd: num(t.pnl),
-      entry: t.entryQ64 ? q64ToSolPerToken(str(t.entryQ64), dec) : null, exit: q64ToSolPerToken(str(t.fillQ64), dec), status: "closed", wallet: signer.address(), ts: num(t.ts) };
+      entry: t.entryQ64 ? q64ToSolPerToken(str(t.entryQ64), dec) : null, exit: q64ToSolPerToken(str(t.fillQ64), dec), quote: t.quote === "usd" ? "usd" : "sol", status: "closed", wallet: signer.address(), ts: num(t.ts) };
   }
   function closedTable(): HTMLElement {
     if (!closedTrades.length) return h("p", { class: "muted" }, "No closed paper trades yet.");
