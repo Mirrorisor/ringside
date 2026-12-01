@@ -50,10 +50,11 @@ const WALLET_SCRIPT = (address) => `(() => {
 })();`;
 
 /** A fresh browser context + page with a new test wallet, console / network watchers and no internet (fonts are stubbed). */
-export async function newSession(browser, stack, w) {
-  const ctx = await browser.newContext({ viewport: { width: 1280, height: 1000 }, acceptDownloads: true });
+export async function newSession(browser, stack, w, opts = {}) {
+  // opts.noWallet: inject no wallet at all. opts.userAgent / opts.viewport / opts.isMobile / opts.hasTouch emulate a phone.
+  const ctx = await browser.newContext({ viewport: opts.viewport ?? { width: 1280, height: 1000 }, acceptDownloads: true, ...(opts.userAgent ? { userAgent: opts.userAgent } : {}), ...(opts.isMobile ? { isMobile: true, hasTouch: true } : {}) });
   await ctx.exposeFunction("__e2eSign", (b64) => w.sign(Buffer.from(b64, "base64")).toString("base64"));
-  await ctx.addInitScript(WALLET_SCRIPT(w.wallet));
+  await ctx.addInitScript(opts.noWallet ? "window.__walletCalls = { signMessage: 0, signTransaction: 0, signAllTransactions: 0, signAndSendTransaction: 0 };" : WALLET_SCRIPT(w.wallet));
   const page = await ctx.newPage();
   const errors = [], external = [];
   // The app's reachability probe (GET /paper/status) is allowed to get a 401 before sign-in; the browser logs that as a console error.

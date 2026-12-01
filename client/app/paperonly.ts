@@ -11,6 +11,7 @@ import { probePaper } from "./paper/api";
 import { clearToken, type Signer } from "./social/auth";
 import { clear, h, shortAddr } from "./social/dom";
 import { guardTx } from "./social/config";
+import { INSTALL_LINKS, canUseMwa, isMobileUA, openInLinks, pageUrl } from "../src/walletlinks";
 
 const $ = (id: string) => document.getElementById(id)!;
 const root = document.documentElement;
@@ -24,9 +25,12 @@ type StdAccount = { address: string };
 type StdWallet = { name: string; features: Record<string, any>; chains: string[] }; // eslint-disable-line @typescript-eslint/no-explicit-any
 let external: { wallet: StdWallet; account: StdAccount } | null = null;
 const registered: StdWallet[] = [];
+let mwaPending = false; // true while the Android Mobile Wallet Adapter module is loading
 const LAST = "ringside.paperonly.wallet";
 const register = (...ws: StdWallet[]) => {
-  for (const w of ws) if (!registered.includes(w)) { registered.push(w); void silentReconnect(w); }
+  let added = false;
+  for (const w of ws) if (!registered.includes(w)) { registered.push(w); added = true; void silentReconnect(w); }
+  if (added && !external) drawPrompt(); // a wallet that registers late replaces the "no wallet" help
   return () => {};
 };
 const usable = () => registered.filter((w) => "standard:connect" in w.features && "solana:signMessage" in w.features && w.chains.some((c) => c.startsWith("solana:")));
@@ -66,9 +70,71 @@ function drawPrompt(msg = "") {
   const wallets = usable();
   prompt.append(h("h3", null, "Paper perps"),
     h("p", { class: "muted" }, "Trade simulated perpetuals on real memecoin pools with paper USDC. Connect a Solana wallet and sign one free message to sign in. No transaction is ever sent and nothing real is at stake."));
-  if (!wallets.length) prompt.append(h("p", { class: "err", role: "alert" }, "No Solana wallet found. Install Phantom, Backpack or Solflare (on a phone, open this page in the wallet's own browser)."));
   for (const w of wallets) prompt.append(h("button", { class: "primary", style: "width:100%;margin-top:8px", onclick: () => void connect(w) }, `Connect ${w.name}`));
+  if (!wallets.length && !mwaPending) prompt.append(noWalletHelp());
   if (msg) prompt.append(h("p", { class: "err", role: "alert" }, msg));
+}
+
+// ---------------------------------------------------------------------------
+// No wallet found: on a phone, open the page inside a wallet app; on a desktop, install an extension.
+// ---------------------------------------------------------------------------
+const linkStyle = "display:block;box-sizing:border-box;width:100%;margin-top:8px;min-height:42px;line-height:40px;text-align:center;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:inherit;font-weight:600;text-decoration:none";
+const WORKS_WITH = "Works with Phantom, Solflare, Backpack, Jupiter, OKX and any Wallet Standard wallet.";
+
+function noWalletHelp(): HTMLElement {
+  const box = h("div", { id: "noWallet", style: "margin-top:8px" });
+  if (isMobileUA(navigator.userAgent)) {
+    box.append(h("p", { style: "margin:0 0 4px" }, "Open this page in your wallet app:"));
+    for (const l of openInLinks(location)) box.append(h("a", { class: "open-in", style: linkStyle, href: l.href, rel: "noopener noreferrer" }, `Open in ${l.name}`));
+    box.append(jupiterRow());
+  } else {
+    box.append(h("p", { style: "margin:0 0 4px" }, "Install a Solana wallet extension, then refresh:"));
+    for (const l of INSTALL_LINKS) box.append(h("a", { class: "install", style: linkStyle, href: l.href, target: "_blank", rel: "noopener noreferrer" }, l.name));
+  }
+  box.append(h("p", { class: "muted", style: "margin:10px 0 0" }, WORKS_WITH));
+  return box;
+}
+
+/** Jupiter Mobile has no browse deeplink: copy the address and paste it into its in-app browser. */
+function jupiterRow(): HTMLElement {
+  const addr = pageUrl(location);
+  const input = h("input", { type: "text", readonly: true, value: addr, "aria-label": "This page's address", style: "margin-top:6px" }) as HTMLInputElement;
+  const note = h("span", { class: "muted", role: "status" });
+  const copy = h("button", { style: "width:100%;margin-top:6px", onclick: () => void copyAddr(addr, input, note) }, "Copy link");
+  return h("div", { id: "jupiterRow", style: "margin-top:12px" },
+    h("b", null, "Jupiter Mobile"),
+    h("p", { class: "muted", style: "margin:2px 0 0" }, "Open Jupiter Mobile → globe icon → paste this address"),
+    input, copy, note);
+}
+async function copyAddr(text: string, input: HTMLInputElement, note: HTMLElement) {
+  try {
+    await navigator.clipboard.writeText(text);
+    note.textContent = "Copied.";
+    return;
+  } catch { /* no clipboard permission or insecure context: fall back to selecting the field */ }
+  input.focus(); input.select(); input.setSelectionRange(0, text.length);
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { /* ignore */ }
+  note.textContent = ok ? "Copied." : "Address selected. Press and hold, then copy.";
+}
+
+// Android Chrome: Solana Mobile Wallet Adapter shows up as a Wallet Standard wallet, so Jupiter Mobile, Phantom, Solflare and
+// other MWA wallets installed on the phone can connect from plain Chrome. It talks to the wallet over a local ws://localhost
+// socket (remote / reflector association is not configured). Loaded on demand so other browsers never download it.
+async function registerMobileWalletAdapter() {
+  if (!canUseMwa(navigator.userAgent)) return; // not Android Chrome, or already inside a wallet's in-app browser / a WebView
+  mwaPending = true;
+  try {
+    const m = await import("@solana-mobile/wallet-standard-mobile");
+    m.registerMwa({
+      appIdentity: { name: "Ringside", uri: location.origin, icon: "icon.svg" }, // relative to uri
+      chains: ["solana:mainnet"],
+      authorizationCache: m.createDefaultAuthorizationCache(),
+      chainSelector: m.createDefaultChainSelector(),
+      onWalletNotFound: m.createDefaultWalletNotFoundHandler(),
+    });
+  } catch { /* unsupported environment: the open-in-wallet buttons remain */ }
+  finally { mwaPending = false; if (!external) drawPrompt(); }
 }
 
 async function connect(w: StdWallet, silent = false) {
@@ -130,6 +196,8 @@ afterWalletChange();
 // Last, so the page above exists before any wallet can register and reconnect.
 window.addEventListener("wallet-standard:register-wallet", (e: Event) => (e as CustomEvent).detail?.({ register }));
 window.dispatchEvent(new CustomEvent("wallet-standard:app-ready", { detail: { register } }));
+
+void registerMobileWalletAdapter();
 
 paperUi.start();
 void probePaper().then((ok) => {
