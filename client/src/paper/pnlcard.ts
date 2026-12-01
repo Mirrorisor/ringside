@@ -24,6 +24,7 @@ export interface PnlCardInput {
   /** realised (closed) or unrealised (open) result in paper USDC */ pnlUsd: number;
   /** entry price, SOL per token */ entry: number | null; /** exit price (closed) or the current mark (open), SOL per token */ exit: number | null;
   status: "closed" | "open";
+  /** The unit of entry / exit: "sol" (SOL per token, the default) or "usd" (USD per coin: a Hyperliquid market) */ quote?: "sol" | "usd";
   name?: string; wallet?: string; /** unix seconds, for the date line */ ts?: number;
 }
 
@@ -41,7 +42,13 @@ export function sanitizeText(v: unknown, max: number): string {
 const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
 export const fmtSigned = (n: number, d = 2): string => (finite(n) ? `${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d })}` : "–");
 /** SOL per token with significant digits for tiny prices. */
-export const fmtPrice = (n: number | null): string => (finite(n) && n > 0 ? (n >= 0.01 ? n.toFixed(4) : n.toPrecision(4)) : "–");
+export const fmtPrice = (n: number | null, quote: "sol" | "usd" = "sol"): string => {
+  if (!(finite(n) && n > 0)) return "–";
+  if (quote === "usd") return n >= 1_000 ? `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : n >= 1 ? `$${n.toFixed(4)}` : `$${n.toPrecision(4)}`;
+  return n >= 0.01 ? n.toFixed(4) : n.toPrecision(4);
+};
+/** The caption under the entry / exit prices. */
+export const priceUnit = (i: { quote?: "sol" | "usd" }): string => (i.quote === "usd" ? "USD per coin" : "SOL per token");
 export const shortWallet = (w: string): string => { const s = sanitizeText(w, 64); return s.length > 10 ? `${s.slice(0, 4)}…${s.slice(-4)}` : s; };
 const dateLine = (ts?: number): string => (finite(ts) && ts > 0 ? new Date(ts * 1000).toISOString().slice(0, 10) : "");
 
@@ -55,7 +62,7 @@ export function cardText(i: PnlCardInput) {
     symbol, side, lev,
     roi: finite(i.roiPct) ? `${fmtSigned(i.roiPct)}%` : "–",
     pnl: `${fmtSigned(i.pnlUsd)} paper USDC`,
-    entry: fmtPrice(i.entry), exit: fmtPrice(i.exit), exitLabel: i.status === "open" ? "Mark" : "Exit", state: i.status === "open" ? "OPEN POSITION" : "CLOSED TRADE",
+    entry: fmtPrice(i.entry, i.quote), exit: fmtPrice(i.exit, i.quote), unit: priceUnit(i), exitLabel: i.status === "open" ? "Mark" : "Exit", state: i.status === "open" ? "OPEN POSITION" : "CLOSED TRADE",
     who, date: dateLine(i.ts),
   };
 }
@@ -96,7 +103,7 @@ export function drawPnlCard(canvas: CardCanvas, input: PnlCardInput): boolean {
   text(t.pnl, 90, 410, 40, c, { weight: 600, maxPx: 1000 });
   text(`Entry  ${t.entry}`, 90, 475, 30, "#c9d1e0", { maxPx: 460 });
   text(`${t.exitLabel}  ${t.exit}`, 600, 475, 30, "#c9d1e0", { maxPx: 460 });
-  text("SOL per token", 1110, 475, 22, "#8b95a9", { align: "right", maxPx: 260 });
+  text(t.unit, 1110, 475, 22, "#8b95a9", { align: "right", maxPx: 260 });
   // footer
   text(t.who, 60, 565, 30, "#f2f5fb", { weight: 600, maxPx: 560 });
   if (t.date) text(t.date, 1140, 565, 26, "#8b95a9", { align: "right", maxPx: 220 });

@@ -13,19 +13,28 @@ export const MAX_SLIPPAGE_BPS = 500, DEFAULT_SLIPPAGE_BPS = 100;
 const SOL_PER_Q64_UNIT = 1e-3;
 
 /** Q64 price (decimal string or bigint) to SOL per token. Non-numeric input gives NaN. */
-export function q64ToSolPerToken(q: string | bigint | null | undefined, decimals = 6): number {
+/**
+ * The unit a market's Q64 prices are in: a token's decimals (the price is lamports per base unit, shown as SOL per token) or "usd" (a Hyperliquid
+ * market: the Q64 is USD per coin already, so no scale applies). Every price helper below takes it where it used to take `decimals`.
+ */
+export type PriceUnit = number | "usd";
+const unitScale = (u: PriceUnit): number => (u === "usd" ? 1 : u === 6 ? SOL_PER_Q64_UNIT : 10 ** (u - 9));
+const unitOk = (u: PriceUnit): boolean => u === "usd" || (Number.isInteger(u) && u >= 0 && u <= 18);
+/** "SOL per token" or "USD per coin", for labels. */
+export const unitLabel = (u: PriceUnit): string => (u === "usd" ? "USD per coin" : "SOL per token");
+export function q64ToSolPerToken(q: string | bigint | null | undefined, decimals: PriceUnit = 6): number {
   if (q === null || q === undefined) return NaN;
-  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) return NaN;
-  // External markets can have other decimals: SOL per whole token = lamports per base unit x 10^decimals / 1e9.
-  const scale = decimals === 6 ? SOL_PER_Q64_UNIT : 10 ** (decimals - 9);
+  if (!unitOk(decimals)) return NaN;
+  // External markets can have other decimals: SOL per whole token = lamports per base unit x 10^decimals / 1e9. A usd unit has no scale.
+  const scale = unitScale(decimals);
   try { return (Number(BigInt(q)) / Number(Q64)) * scale; } catch { return NaN; }
 }
 /** SOL per token to Q64 (floor). Throws on a non-positive or non-finite price. `decimals` is the token's (6 for a Ringside launch). */
-export function solPerTokenToQ64(sol: number, decimals = 6): bigint {
+export function solPerTokenToQ64(sol: number, decimals: PriceUnit = 6): bigint {
   if (!Number.isFinite(sol) || sol <= 0) throw new RangeError("price must be positive");
-  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) throw new RangeError("bad decimals");
+  if (!unitOk(decimals)) throw new RangeError("bad decimals");
   // Scale in two steps so the float never exceeds 2^53 before the bigint multiply.
-  const perUnit = sol / (decimals === 6 ? SOL_PER_Q64_UNIT : 10 ** (decimals - 9));
+  const perUnit = sol / unitScale(decimals);
   const mant = 1e12;
   return (BigInt(Math.round(perUnit * mant)) * Q64) / BigInt(mant);
 }
@@ -64,13 +73,13 @@ export interface Preview {
  * Preview of opening a position. `leverageX100` is the requested leverage times 100 (an integer, e.g. 150 = 1.5x); the size is
  * clamped to what the tier allows after the fee, exactly like the engine's leverage check.
  */
-export function previewOpen(a: { side: "long" | "short"; tier: number; collateral: bigint; leverageX100: number; fillQ64: bigint }): Preview {
+export function previewOpen(a: { side: "long" | "short"; tier: number; collateral: bigint; leverageX100: number; fillQ64: bigint; /** the market's own limit when lower than the tier's (Hyperliquid) */ maxLeverage?: number }): Preview {
   const empty = (reason: string): Preview => ({ ok: false, reason, sizeUsd: 0n, fee: 0n, netCollateral: 0n, leverage: 0, maxSizeUsd: 0n, entryQ64: a.fillQ64, liquidationQ64: null, liquidationDistancePct: null });
   if (a.collateral <= 0n) return empty("Enter paper collateral.");
   if (!Number.isInteger(a.leverageX100) || a.leverageX100 < 100) return empty("Leverage must be at least 1x.");
   if (a.fillQ64 <= 0n) return empty("No price yet.");
   const tp = tierParams(a.tier);
-  const maxSizeUsd = maxSizeForCollateral(a.tier, a.collateral);
+  const maxSizeUsd = maxSizeForCollateral(a.tier, a.collateral, 0n, 0n, 0n, a.maxLeverage !== undefined && Number.isInteger(a.maxLeverage) && a.maxLeverage >= 1 ? BigInt(a.maxLeverage) : undefined);
   let sizeUsd = (a.collateral * BigInt(a.leverageX100)) / 100n;
   if (sizeUsd > maxSizeUsd) sizeUsd = maxSizeUsd;
   if (sizeUsd <= 0n) return empty("Size is too small.");
@@ -109,6 +118,14 @@ export function fmtSigned(s: string | number | null | undefined, d = 2): string 
   const v = n(s);
   if (!Number.isFinite(v)) return "–";
   return (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+}
+/** A price in the market's unit: SOL per token as `fmtSol`, USD per coin with thousands separators and enough digits for small coins. */
+export function fmtPrice(v: number, unit: PriceUnit = 6): string {
+  if (unit !== "usd") return fmtSol(v);
+  if (!Number.isFinite(v) || v <= 0) return "–";
+  if (v >= 1_000) return v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (v >= 1) return v.toFixed(4);
+  return v.toPrecision(4).replace(/e([+-])(\d+)$/, "e$1$2");
 }
 /** Token price in SOL: significant digits for tiny numbers. */
 export function fmtSol(v: number): string {
@@ -172,7 +189,7 @@ export { BPS };
 
 // ---- stop-loss / take-profit / limit inputs ------------------------------------------------------------------------
 /** A price typed as SOL per token ("0.00037", "3.7e-4") to Q64; null when empty or not a positive number. */
-export function parsePriceInput(text: string, decimals = 6): bigint | null {
+export function parsePriceInput(text: string, decimals: PriceUnit = 6): bigint | null {
   const t = text.trim();
   if (!t || !/^\d*\.?\d+(e[+-]?\d{1,2})?$/i.test(t)) return null;
   const v = Number(t);

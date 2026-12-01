@@ -31,7 +31,9 @@
  *     Vault balances are taken net of the accrued fees, as `poolView` does. Status bit 2 set = swaps disabled.
  */
 import { createHash } from "node:crypto";
-import { poolFeeTotal, netOfFees, POOL_TWAP_SECONDS } from "../perps/pool.js";
+import { poolFeeTotal, netOfFees } from "../perps/pool.js";
+import { TwapRing, TWAP_WINDOW_MS as WINDOW_MS } from "./twap.js";
+export { TwapRing };
 import { RateLimiter, b58, type ExternalInfo, type PaperRpc, type PriceSource, type SolUsd, type TokenQuote } from "./prices.js";
 import type { PriceView } from "./engine.js";
 import type { Cluster } from "../cluster.js";
@@ -52,7 +54,6 @@ export const CPSWAP_POOL_DISC = disc("PoolState");
 /** Hard bounds. */
 export const MAX_POOLS = 200;
 const RESOLVE_RETRY_MS = 5 * 60_000, MIN_SAMPLE_GAP_MS = 1_000, CHUNK_POOLS = 30, STALE_QUOTE_MS = 30_000;
-const WINDOW_MS = Number(POOL_TWAP_SECONDS) * 1000;
 
 export class PoolReject extends Error {
   constructor(public code: string, detail?: string) { super(detail ? `${code}: ${detail}` : code); }
@@ -136,48 +137,6 @@ export function spotFromReserves(solReserve: bigint, tokenReserve: bigint): bigi
   if (solReserve <= 0n || tokenReserve <= 0n) return null;
   const q = (solReserve << 64n) / tokenReserve;
   return q > 0n && q < 1n << 120n ? q : null;
-}
-
-// ---- TWAP ring ---------------------------------------------------------------------------------------------------
-/**
- * Time-weighted average of the service's own samples over the last `windowMs`. Each sample's price holds until the next one (never
- * extended past the newest sample). `coveredMs` is how much of the window the history spans; the market is warming until it is full.
- * Samples closer together than `minGapMs` are dropped, so API-driven reads cannot flood it.
- */
-export class TwapRing {
-  private t: number[] = [];
-  private p: bigint[] = [];
-  constructor(readonly windowMs: number = WINDOW_MS, readonly minGapMs: number = MIN_SAMPLE_GAP_MS) {}
-  get length() { return this.t.length; }
-  get lastMs(): number | null { return this.t.length ? this.t[this.t.length - 1] : null; }
-  clear() { this.t = []; this.p = []; }
-  add(tMs: number, priceQ64: bigint): boolean {
-    const last = this.lastMs;
-    if (last !== null && tMs - last < this.minGapMs) return false;
-    if (priceQ64 <= 0n) return false;
-    this.t.push(tMs); this.p.push(priceQ64);
-    // Keep one sample at or before the window start (it prices the start of the window); drop everything older.
-    const start = tMs - this.windowMs;
-    let keep = 0;
-    for (let i = 0; i < this.t.length; i++) if (this.t[i] <= start) keep = i;
-    if (keep > 0) { this.t.splice(0, keep); this.p.splice(0, keep); }
-    if (this.t.length > 2_000) { this.t.splice(0, this.t.length - 2_000); this.p.splice(0, this.p.length - 2_000); }
-    return true;
-  }
-  /** `[twap, coveredMs]` over the window ending at the newest sample, or null when empty. */
-  twap(): [bigint, number] | null {
-    const n = this.t.length;
-    if (!n) return null;
-    const end = this.t[n - 1], start = end - this.windowMs;
-    const from = Math.max(this.t[0], start);
-    if (end === from) return [this.p[n - 1], 0];
-    let sum = 0n;
-    for (let i = 0; i < n - 1; i++) {
-      const a = Math.max(this.t[i], from), b = this.t[i + 1];
-      if (b > a) sum += this.p[i] * BigInt(b - a);
-    }
-    return [sum / BigInt(end - from), end - from];
-  }
 }
 
 // ---- config + discovery ------------------------------------------------------------------------------------------
