@@ -25,7 +25,7 @@ export interface PaperConfig {
   /** PAPER_CAP_MULT: multiplies the market OI cap in PAPER only (devnet testing; setup.ts refuses > 1 on mainnet). */ capMult: number;
 }
 export const DEFAULT_CONFIG: PaperConfig = {
-  startUsdc: 10_000n * USDC, topupUsdc: 1_000n * USDC, topupIntervalSec: 86_400, topupBelowUsdc: 1_000n * USDC, topupMaxTotalUsdc: 20_000n * USDC,
+  startUsdc: 500n * USDC, topupUsdc: 50n * USDC, topupIntervalSec: 86_400, topupBelowUsdc: 50n * USDC, topupMaxTotalUsdc: 1_000n * USDC,
   vaultSeedUsdc: 100_000n * USDC, minSizeUsdc: 1n * USDC, maxPositions: 20, leaderboardMinTrades: 3, capMult: 1,
 };
 /** Owner of the vault's seed shares. Not a wallet (it cannot sign in), so nobody can withdraw it. */

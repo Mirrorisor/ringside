@@ -195,8 +195,8 @@ A **simulation**: perps and an LP vault on every real launchpad token, traded wi
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PAPER_ENABLED` | on | `0` disables everything: every `/paper/*` answers 404, no crank, no paper code loaded |
-| `PAPER_START_USDC` | `10000` | Paper USDC a new account starts with |
-| `PAPER_TOPUP_USDC` / `PAPER_TOPUP_BELOW_USDC` / `PAPER_TOPUP_MAX_TOTAL_USDC` | `1000` / `1000` / `20000` | One top-up per 24 h; only below this total worth; lifetime cap per wallet |
+| `PAPER_START_USDC` | `500` | Paper USDC a new account starts with. Small on purpose: caps are the real program's (1% of a coin's curve SOL per side, 20% of that per account), so a fresh mainnet coin allows only about $9 per position at $150 SOL, and a $500 account keeps positions proportional. |
+| `PAPER_TOPUP_USDC` / `PAPER_TOPUP_BELOW_USDC` / `PAPER_TOPUP_MAX_TOTAL_USDC` | `50` / `50` / `1000` | One top-up per 24 h; only below this total worth; lifetime cap per wallet |
 | `PAPER_VAULT_SEED_USDC` | `100000` | Paper USDC the treasury sentinel puts in the LP vault at first start |
 | `PAPER_MAX_POSITIONS` / `PAPER_MIN_SIZE_USDC` | `20` / `1` | Open positions per wallet; smallest order |
 | `PAPER_CRANK_MS` | `5000` | Crank interval |
