@@ -3,8 +3,8 @@
  * paper environment and loads no Solana code).
  *
  *   PAPER_ENABLED            0 turns everything off: no routes (404), no crank, no tables touched. Default on.
- *   PAPER_START_USDC         paper USDC a new account starts with (default 500)
- *   PAPER_TOPUP_USDC         one daily top-up (default 50), only while the account is worth less than PAPER_TOPUP_BELOW_USDC (default 50); PAPER_TOPUP_MAX_TOTAL_USDC lifetime cap (default 1000)
+ *   PAPER_START_USDC         paper USDC a new account starts with (default 10000); caps are scaled by start / 500 (x20 at 10000) so the balance keeps the real program's proportions
+ *   PAPER_TOPUP_USDC         one daily top-up (default 1000), only while the account is worth less than PAPER_TOPUP_BELOW_USDC (default 1000); PAPER_TOPUP_MAX_TOTAL_USDC lifetime cap (default 20000)
  *   PAPER_VAULT_SEED_USDC    paper USDC the treasury puts into the LP vault at first start (default 100000)
  *   PAPER_MAX_POSITIONS      open positions per wallet (default 20); PAPER_MIN_SIZE_USDC smallest order (default 1)
  *   PAPER_CRANK_MS           crank interval (default 5000): marks, funding, liquidations, ADL
@@ -20,7 +20,7 @@
 import { networkFromEnv } from "../programids.js";
 import { detectCluster, resolveNetwork, type Cluster } from "../cluster.js";
 import { createPaperHandler, type PaperHandler } from "./routes.js";
-import { PaperService, USDC, type PaperConfig } from "./service.js";
+import { PaperService, USDC, DEFAULT_CONFIG, capScaleFor, type PaperConfig } from "./service.js";
 import { PaperStore } from "./store.js";
 import { PriceCache, RpcPriceSource, kitPaperRpc } from "./prices.js";
 import type { SocialStore } from "../social/store.js";
@@ -57,10 +57,10 @@ export function paperClusterError(declared: string | undefined, detected: Cluste
 }
 
 export function paperConfigFromEnv(env: Record<string, string | undefined> = process.env): Partial<PaperConfig> {
-  const start = usdc(num(env, "PAPER_START_USDC", 500));
+  const start = usdc(num(env, "PAPER_START_USDC", 10_000));
   return {
-    startUsdc: start, topupBelowUsdc: usdc(num(env, "PAPER_TOPUP_BELOW_USDC", 50)),
-    topupUsdc: usdc(num(env, "PAPER_TOPUP_USDC", 50)), topupMaxTotalUsdc: usdc(num(env, "PAPER_TOPUP_MAX_TOTAL_USDC", 1_000)),
+    startUsdc: start, topupBelowUsdc: usdc(num(env, "PAPER_TOPUP_BELOW_USDC", 1_000)),
+    topupUsdc: usdc(num(env, "PAPER_TOPUP_USDC", 1_000)), topupMaxTotalUsdc: usdc(num(env, "PAPER_TOPUP_MAX_TOTAL_USDC", 20_000)),
     vaultSeedUsdc: usdc(num(env, "PAPER_VAULT_SEED_USDC", 100_000)), minSizeUsdc: usdc(num(env, "PAPER_MIN_SIZE_USDC", 1)), maxPositions: num(env, "PAPER_MAX_POSITIONS", 20),
   };
 }
@@ -80,8 +80,10 @@ export async function startPaper(social: SocialStore, env: Record<string, string
     fallbackSolUsd: env.PAPER_SOL_USD ? Number(env.PAPER_SOL_USD) : undefined, pythApiKey: env.PYTH_API_KEY || undefined, hermesUrl: env.HERMES_URL || undefined,
   });
   const cache = new PriceCache(source, { fullRefreshMs: num(env, "PAPER_FULL_REFRESH_MS", 60_000) });
-  const service = new PaperService({ store: new PaperStore(social), cache, config: { ...paperConfigFromEnv(env), capMult }, network, log });
+  const cfg = paperConfigFromEnv(env);
+  const capScale = capScaleFor(cfg.startUsdc ?? DEFAULT_CONFIG.startUsdc);
+  const service = new PaperService({ store: new PaperStore(social), cache, config: { ...cfg, capMult, capScale }, network, log });
   const stop = service.startCrank(Math.max(1_000, num(env, "PAPER_CRANK_MS", 5_000)));
-  log(`[paper] PAPER perps on (simulation only, no real money): ${network}, RPC ${new URL(rpcUrl).host}, start ${Number(service.cfg.startUsdc / USDC)} paper USDC${capMult > 1 ? `, caps x${capMult} (devnet test)` : ""}`);
+  log(`[paper] PAPER perps on (simulation only, no real money): ${network}, RPC ${new URL(rpcUrl).host}, start ${Number(service.cfg.startUsdc / USDC)} paper USDC${capScale > 1 ? `, caps x${capScale} for the balance` : ""}${capMult > 1 ? `, x${capMult} devnet test` : ""}`);
   return { handler: createPaperHandler(service), service, stop };
 }

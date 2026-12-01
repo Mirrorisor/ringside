@@ -134,8 +134,9 @@ export function createPaperUi(deps: PaperDeps) {
     const over = p.ok && exceedsRoom(p.sizeUsd, room);
     roomNote.textContent = roomText(room);
     roomNote.className = over ? "err" : "muted";
-    const cm = Number(m.capMult ?? 1);
-    capNote.hidden = !(cm > 1); capNote.textContent = cm > 1 ? `caps ×${cm} (devnet test)` : "";
+    const cm = Number(m.capMult ?? 1), cs = Number(m.capScale ?? 1);
+    const notes = [cs > 1 ? `Paper caps ×${cs}, scaled to your paper balance (same proportions as real trading)` : "", cm > 1 ? `×${cm} devnet test` : ""].filter(Boolean);
+    capNote.hidden = notes.length === 0; capNote.textContent = notes.join(" · ");
     openB.disabled = busy || !p.ok || !m.tradable || (c ?? 0n) <= 0n || over;
     openB.title = over ? roomText(room) : "";
     closeB.disabled = busy;
