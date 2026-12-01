@@ -170,8 +170,12 @@ export function externalGate(cfg: ExternalConfig, detected: Cluster): { enabled:
 }
 
 export interface DiscoveredPool { pool: string; venue: Venue; mint: string; symbol: string; name: string; liquidityUsd: number }
-/** GeckoTerminal dex ids, in order of preference; for a venue with several candidates the first that answers (not 404) is remembered. */
-const GECKO_DEXES: { dex: string[]; venue: Venue }[] = [{ dex: ["pumpswap"], venue: "pumpswap" }, { dex: ["raydium-cpmm", "raydium_cpmm", "raydium-cp-swap"], venue: "raydium-cpswap" }];
+/**
+ * GeckoTerminal dex ids, in order of preference; for a venue with several candidates the first that answers (not 404) is remembered.
+ * GeckoTerminal has no separate CP-Swap id (its Solana list has "raydium", "raydium-clmm", "raydium-launchlab"): "raydium" mixes AMM v4
+ * and CP-Swap pools, and the on-chain owner check keeps only CP-Swap ones (the rest are dropped).
+ */
+const GECKO_DEXES: { dex: string[]; venue: Venue }[] = [{ dex: ["pumpswap"], venue: "pumpswap" }, { dex: ["raydium"], venue: "raydium-cpswap" }];
 const geckoDexFound = new Map<Venue, string>();
 const clean = (s: unknown, max: number): string => (typeof s === "string" ? s.replace(/[^\p{L}\p{N} ._$-]/gu, "").trim().slice(0, max) : "");
 /**
@@ -269,8 +273,12 @@ export interface ExternalOptions {
   /** A quote older than this is no longer served (default 30 s, like PriceCache.maxStaleMs). */
   staleMs?: number;
 }
+const PERMANENT_REJECTS = new Set(["wrong_owner", "quote_not_sol", "bad_pool_data", "pool_missing", "duplicate_mint", "no_decimals"]);
 export class ExternalPriceSource {
   private pools = new Map<string, PoolState>();
+  /** Discovered pools dropped for good (not a venue we read, not SOL-quoted, ...): never re-added by later discoveries. */
+  private dropped = new Set<string>();
+  private configured = new Set<string>();
   private byMint = new Map<string, string>();
   private nowMs: () => number;
   private chain: Promise<unknown> = Promise.resolve();
@@ -284,6 +292,8 @@ export class ExternalPriceSource {
     let n = 0;
     for (const p of list) {
       if (!isPoolAddress(p.pool) || this.pools.has(p.pool) || this.pools.size >= MAX_POOLS) continue;
+      if (!force && this.dropped.has(p.pool)) continue;
+      if (force) this.configured.add(p.pool);
       if (!force && this.pools.size >= (this.o.max ?? 50)) break;
       this.pools.set(p.pool, { pool: p.pool, label: p.symbol ? { symbol: clean(p.symbol, 12), name: clean(p.name ?? p.symbol, 32) } : undefined, ring: new TwapRing(), lastAttemptMs: -Infinity, status: { state: "pending" } });
       n++;
@@ -334,7 +344,17 @@ export class ExternalPriceSource {
       });
     }
   }
-  private reject(s: PoolState, code: string, now: number, detail?: string) { s.rejected = { code, atMs: now }; this.fail(s, code, detail); }
+  private reject(s: PoolState, code: string, now: number, detail?: string) {
+    s.rejected = { code, atMs: now };
+    // A discovered pool that can never work here (e.g. GeckoTerminal's "raydium" list mixes AMM v4 pools in with CP-Swap ones) is dropped, so it
+    // does not hold one of the `max` slots. Configured pools stay and keep retrying; a pool that was never resolved has no market or positions.
+    if (!s.meta && !this.configured.has(s.pool) && PERMANENT_REJECTS.has(code)) {
+      this.pools.delete(s.pool); this.dropped.add(s.pool);
+      this.log(`[paper] external pool ${s.pool.slice(0, 8)}…: dropped (${code}${detail ? `: ${detail}` : ""})`);
+      return;
+    }
+    this.fail(s, code, detail);
+  }
   private checkVault(a: { data: Uint8Array; owner: string }, mint: string) {
     if (!TOKEN_PROGRAMS.has(a.owner)) throw new PoolReject("bad_vault", "vault is not owned by a token program");
     if (decodeTokenAccount(a.data).mint !== mint) throw new PoolReject("vault_mismatch", "vault holds another mint");
