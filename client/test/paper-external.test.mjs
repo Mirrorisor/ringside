@@ -97,7 +97,9 @@ test("PumpSwap decoder refuses bad accounts", () => {
   assert.throws(() => decodePumpSwapPool(Buffer.alloc(300)), /not a PumpSwap pool/);
   assert.throws(() => decodePumpSwapPool(pumpPool({ baseMint: bm, baseVault: bv, quoteVault: qv, disc: new Uint8Array(8) })), /not a PumpSwap pool/);
   assert.throws(() => decodePumpSwapPool(pumpPool({ baseMint: bm, baseVault: bv, quoteVault: qv, len: 100 })), /not a PumpSwap pool/);
-  assert.throws(() => decodePumpSwapPool(pumpPool({ baseMint: bm, baseVault: bv, quoteVault: qv, virt: 5n * SOL })), /virtual/);
+  // Pools with virtual quote reserves are normal (pump-swap-sdk prices them on vault + virtual_quote_reserves): decoded, not refused.
+  assert.equal(decodePumpSwapPool(pumpPool({ baseMint: bm, baseVault: bv, quoteVault: qv, virt: 5n * SOL })).quotePriceAdjust, 5n * SOL);
+  assert.equal(decodePumpSwapPool(pumpPool({ baseMint: bm, baseVault: bv, quoteVault: qv, virt: -2n * SOL })).quotePriceAdjust, -2n * SOL);
   assert.throws(() => decodePumpSwapPool(pumpPool({ baseMint: bm, baseVault: "11111111111111111111111111111111", quoteVault: qv })), /not a valid key/);
 });
 test("CP-Swap decoder orients the SOL side as quote, in either token order", () => {
@@ -302,12 +304,14 @@ test("discoverExternalPools: both venues, spaced requests, one per mint, capped,
     pumpswap: gecko("pumpswap", [{ pool: a, mint: shared, name: "AAA / SOL", liq: "100000" }, { pool: b, mint: key(), name: "BBB / SOL", liq: "300000" }]),
     "raydium-cp-swap": gecko("raydium-cp-swap", [{ pool: c, mint: shared, name: "AAA / SOL", liq: "200000" }, { pool: d, mint: key(), name: "DDD / SOL", liq: "70000" }]),
   };
-  const fetchJson = async (u) => { urls.push(u); return pages[u.split("/dexes/")[1].split("/")[0]]; };
+  const fetchJson = async (u) => { urls.push(u); const p = pages[u.split("/dexes/")[1].split("/")[0]]; if (!p) throw new Error("GeckoTerminal answered 404"); return p; };
   const out = await discoverExternalPools({ minLiqUsd: 50_000, max: 3, fetchJson, sleep: async (ms) => { sleeps.push(ms); } });
   assert.deepEqual(urls, [
     "https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page=1",
+    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/raydium-cpmm/pools?page=1", // 404: the next candidate id is tried
+    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/raydium_cpmm/pools?page=1",
     "https://api.geckoterminal.com/api/v2/networks/solana/dexes/raydium-cp-swap/pools?page=1"]);
-  assert.deepEqual(sleeps, [2100]);
+  assert.deepEqual(sleeps, [2100, 2100, 2100]);
   assert.deepEqual(out.map((p) => p.pool), [b, c, d]); // by liquidity, the shared mint only once (its better pool)
   assert.deepEqual(out.map((p) => p.venue), ["pumpswap", "raydium-cpswap", "raydium-cpswap"]);
   assert.equal((await discoverExternalPools({ minLiqUsd: 0, max: 1, fetchJson, sleep: async () => {} })).length, 1);
@@ -481,4 +485,16 @@ test("a Ringside launch wins over an external pool for the same mint", async () 
   assert.equal(all.length, 1); assert.equal(all[0].symbol, "RSD"); assert.equal(all[0].external, undefined);
   const r = await comp.read([p.mint]);
   assert.equal(r.quotes.length, 1); assert.equal(r.quotes[0].symbol, "RSD");
+});
+
+test("PumpSwap: price on vault + virtual_quote_reserves, caps on vault - protocol_fees - creator_fees (pump-swap-sdk semantics)", async () => {
+  const { decodePumpSwapPool } = await import("../dist/paper/external.js");
+  const bm = key(), bv = key(), qv = key();
+  const d = pumpPool({ baseMint: bm, baseVault: bv, quoteVault: qv, virt: 30n * SOL });
+  d.writeBigUInt64LE(2n * SOL, 271); d.writeBigUInt64LE(1n * SOL, 279);
+  const dp = decodePumpSwapPool(d);
+  assert.equal(dp.quotePriceAdjust, 30n * SOL);
+  assert.equal(dp.quoteFees, 3n * SOL);
+  const short = decodePumpSwapPool(pumpPool({ baseMint: bm, baseVault: bv, quoteVault: qv, len: 270 }));
+  assert.equal(short.quoteFees, 0n); assert.equal(short.quotePriceAdjust, 0n);
 });
