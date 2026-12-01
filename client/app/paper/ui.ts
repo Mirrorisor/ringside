@@ -17,6 +17,13 @@ const cls = (s: string | number) => (Number(s) > 0 ? "up" : Number(s) < 0 ? "dow
 export const BADGE_TEXT = "PAPER — simulated, no real money";
 export const paperBadge = () => h("span", { class: "pbadge", title: "Paper trading only. No deposits, no prizes." }, BADGE_TEXT);
 
+export const venueName = (v: unknown): string => (v === "pumpswap" ? "PumpSwap" : v === "raydium-cpswap" ? "Raydium CP-Swap" : str(v));
+/** Small tag for an external market ("external · PumpSwap"); null for a Ringside launch. */
+export const externalTag = (m: Json | null | undefined): HTMLElement | null => (m?.external === true ? h("span", { class: "pbadge", style: "margin-left:6px;font-size:10px;padding:0 6px", title: "A real pool's price, not a Ringside launch" }, `external · ${venueName(m.venue)}`) : null);
+/** The sentence the ticket shows for an external market. */
+export const externalNote = (m: Json | null | undefined): string => (m?.external === true ? `Simulated on a real ${venueName(m.venue)} pool's price; not a Ringside launch.` : "");
+const decOf = (m: Json | null | undefined): number => (m?.external === true && Number.isInteger(m.decimals) ? Number(m.decimals) : 6);
+
 export interface PaperDeps { signer: Signer; getMint: () => string | null; onChange?: () => void }
 
 /** Sign-in prompt for the paper screens (reuses the social session; a free signature, no transaction). */
@@ -44,6 +51,10 @@ export function createPaperUi(deps: PaperDeps) {
   let account: Json | null = null;
   let market: Json | null = null;
   let marketMint: string | null = null;
+  /** A market picked from the search box (a Ringside launch or an external pool); cleared when the main token selection changes. */
+  let picked: string | null = null;
+  let lastMain: string | null = deps.getMint();
+  const currentMint = (): string | null => picked ?? deps.getMint();
   let side: "long" | "short" = "long";
   let busy = false;
   let timer: number | undefined;
@@ -65,11 +76,37 @@ export function createPaperUi(deps: PaperDeps) {
   const slip = h("input", { id: "pSlip", class: "num", inputmode: "decimal", value: "1", oninput: () => drawTicket() }) as HTMLInputElement;
   const pv = { size: h("span"), fee: h("span"), px: h("span"), liq: h("span"), eff: h("span") };
   const mktNote = h("p", { class: "muted", style: "margin:6px 0 0" });
+  const extNote = h("p", { class: "muted", style: "margin:6px 0 0;font-size:12px", hidden: true });
+  const mktName = h("p", { style: "margin:0 0 6px;font-weight:600" });
+  // Search every paper market (Ringside launches and external pools) by mint or symbol.
+  const search = h("input", { id: "pSearch", class: "num", placeholder: "Search paper markets: mint or symbol", "aria-label": "Search paper markets by mint or symbol", autocomplete: "off", oninput: () => queueSearch() }) as HTMLInputElement;
+  const results = h("div", { class: "rows", role: "list" });
+  let searchTimer: number | undefined, searchSeq = 0;
+  function queueSearch() {
+    window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(() => void runSearch(), 300);
+  }
+  async function runSearch() {
+    const q = search.value.trim(), seq = ++searchSeq;
+    clear(results);
+    if (!q || !signedIn(signer)) return;
+    let list: Json[] = [];
+    try { list = asArr((await paperApi.markets(q)).markets); } catch (e) { results.append(h("p", { class: "err" }, errMsg(e))); return; }
+    if (seq !== searchSeq) return;
+    if (!list.length) { results.append(h("p", { class: "muted" }, "No paper market matches.")); return; }
+    for (const m of list.slice(0, 12)) {
+      results.append(h("div", { role: "listitem" },
+        h("button", { class: "lnk", onclick: () => { picked = str(m.mint); search.value = ""; clear(results); market = null; marketMint = picked; drawTicket(); void refresh(); } },
+          `${str(m.symbol) || shortAddr(str(m.mint))} `, h("span", { class: "muted" }, str(m.name) && str(m.name) !== str(m.symbol) ? str(m.name) : shortAddr(str(m.mint))), externalTag(m)),
+        h("span", { class: "muted" }, m.tradable ? `tier ${str(m.tier)}` : "not tradable now")));
+    }
+  }
   const roomNote = h("p", { class: "muted", style: "margin:6px 0 0" });
   const capNote = h("p", { class: "muted", style: "margin:6px 0 0;font-size:12px", hidden: true });
   const openB = h("button", { class: "long", style: "width:100%", onclick: () => void submit("open") }, "Open long") as HTMLButtonElement;
   const closeB = h("button", { style: "width:100%;margin-top:8px", onclick: () => void submit("close") }, "Close") as HTMLButtonElement;
   form.append(
+    search, results, mktName,
     h("div", { class: "seg", role: "group", "aria-label": "Side" }, longB, shortB),
     h("label", { for: "pCol" }, "Paper collateral (USDC)"), col,
     h("label", { for: "pLev" }, "Leverage ", levV, " · ", levMax), lev,
@@ -80,7 +117,7 @@ export function createPaperUi(deps: PaperDeps) {
       h("div", null, h("span", null, "Fill price (engine price, SOL per token)"), pv.px),
       h("div", null, h("span", null, "Liquidation price (SOL per token)"), pv.liq),
       h("div", null, h("span", null, "Leverage after fee"), pv.eff)),
-    roomNote, capNote, mktNote, openB, closeB, msg,
+    roomNote, capNote, extNote, mktNote, openB, closeB, msg,
     h("p", { class: "note" }, "Simulated fills at the engine's price, with no wallet signature or transaction. Orders outside your slippage limit are refused and nothing is taken."));
   ticket.append(
     h("div", { class: "phead" }, h("h3", null, "Paper perp"), paperBadge()),
@@ -111,6 +148,8 @@ export function createPaperUi(deps: PaperDeps) {
     form.hidden = !ok; gateBox.hidden = ok;
     if (!ok) return;
     const m = market;
+    mktName.textContent = m ? str(m.symbol) || shortAddr(str(m.mint)) : ""; const tag = externalTag(m); if (tag) mktName.append(tag);
+    extNote.hidden = m?.external !== true; extNote.textContent = externalNote(m);
     openB.className = side === "long" ? "long" : "short";
     const pos = mySide();
     openB.textContent = `${pos ? "Increase" : "Open"} paper ${side}`;
@@ -123,10 +162,11 @@ export function createPaperUi(deps: PaperDeps) {
     const fill = BigInt(str(side === "long" ? m.fillQ64?.openLong : m.fillQ64?.openShort) || "0");
     const c = parseUsdc(col.value);
     const p = previewOpen({ side, tier, collateral: c ?? 0n, leverageX100: Math.round(Number(lev.value) * 100), fillQ64: fill });
-    pv.px.textContent = fill > 0n ? fmtSol(q64ToSolPerToken(fill)) : "–";
+    const dec = decOf(m);
+    pv.px.textContent = fill > 0n ? fmtSol(q64ToSolPerToken(fill, dec)) : "–";
     pv.size.textContent = p.ok ? `${fmtUsd(usdcToString(p.sizeUsd))} USDC` : "–";
     pv.fee.textContent = p.ok ? `${fmtUsd(usdcToString(p.fee))} USDC` : "–";
-    pv.liq.textContent = p.ok && p.liquidationQ64 !== null ? `${fmtSol(q64ToSolPerToken(p.liquidationQ64))} (${fmtPct(p.liquidationDistancePct, 1)} away)` : "–";
+    pv.liq.textContent = p.ok && p.liquidationQ64 !== null ? `${fmtSol(q64ToSolPerToken(p.liquidationQ64, dec))} (${fmtPct(p.liquidationDistancePct, 1)} away)` : "–";
     pv.eff.textContent = p.ok ? `${p.leverage.toFixed(2)}x` : "–";
     const reasons = asArr(m.reasons as unknown).length ? (m.reasons as string[]).filter((r) => r !== "mark_clamped").join(", ") : "";
     mktNote.textContent = m.tradable ? (m.reduceOnly ? "Reduce-only." : "") : `Not tradable now: ${reasons.replace(/_/g, " ") || "market unavailable"}.`;
@@ -161,7 +201,7 @@ export function createPaperUi(deps: PaperDeps) {
       }
       const r = await paperApi.order(body);
       if (r.status === "rejected") setMsg(r.reason === "price_out_of_bounds" ? "The price moved outside your slippage limit. Nothing was taken; try again." : "This market is warming up. Nothing was taken.", true);
-      else setMsg(closing ? `Closed (paper). Realised ${fmtSigned(r.realizedPnl)} USDC, fee ${fmtUsd(r.fee)}.` : `Filled (paper): ${fmtUsd(r.sizeUsd)} USDC ${side} at ${fmtSol(q64ToSolPerToken(str(r.fillQ64)))} SOL, fee ${fmtUsd(r.fee)}.`);
+      else setMsg(closing ? `Closed (paper). Realised ${fmtSigned(r.realizedPnl)} USDC, fee ${fmtUsd(r.fee)}.` : `Filled (paper): ${fmtUsd(r.sizeUsd)} USDC ${side} at ${fmtSol(q64ToSolPerToken(str(r.fillQ64), decOf(m)))} SOL, fee ${fmtUsd(r.fee)}.`);
     } catch (e) { setMsg(errMsg(e), true); }
     busy = false;
     await refresh();
@@ -177,9 +217,9 @@ export function createPaperUi(deps: PaperDeps) {
       h("tbody", null, ...list.map((p) => {
         const pnl = Number(p.unrealizedPnl);
         return h("tr", null,
-          h("td", null, withToken ? `${str(p.symbol) || shortAddr(str(p.mint))} ` : "", h("b", { class: p.side === "long" ? "up" : "down" }, `${str(p.side)} ${Number(p.leverage).toFixed(1)}x`)),
-          h("td", { class: "n" }, fmtUsd(p.sizeUsd)), h("td", { class: "n" }, fmtUsd(p.collateral)), h("td", { class: "n" }, fmtSol(q64ToSolPerToken(str(p.entryQ64)))),
-          h("td", { class: `n ${cls(pnl)}` }, fmtSigned(p.unrealizedPnl)), h("td", { class: "n" }, p.liquidationQ64 ? fmtSol(q64ToSolPerToken(str(p.liquidationQ64))) : "–"),
+          h("td", null, withToken ? `${str(p.symbol) || shortAddr(str(p.mint))} ` : "", withToken ? externalTag(p) : null, h("b", { class: p.side === "long" ? "up" : "down" }, `${str(p.side)} ${Number(p.leverage).toFixed(1)}x`)),
+          h("td", { class: "n" }, fmtUsd(p.sizeUsd)), h("td", { class: "n" }, fmtUsd(p.collateral)), h("td", { class: "n" }, fmtSol(q64ToSolPerToken(str(p.entryQ64), decOf(p)))),
+          h("td", { class: `n ${cls(pnl)}` }, fmtSigned(p.unrealizedPnl)), h("td", { class: "n" }, p.liquidationQ64 ? fmtSol(q64ToSolPerToken(str(p.liquidationQ64), decOf(p))) : "–"),
           h("td", null, h("button", { onclick: () => void closePos(p) }, "Close")));
       }))));
   }
@@ -207,7 +247,7 @@ export function createPaperUi(deps: PaperDeps) {
     if (!signedIn(signer)) { account = null; market = null; drawTicket(); drawPositions(); return; }
     try {
       account = await paperApi.account();
-      const mint = deps.getMint(); marketMint = mint;
+      const mint = currentMint(); marketMint = mint;
       market = mint ? await paperApi.market(mint).catch(() => null) : null;
     } catch (e) { setMsgIfIdle(errMsg(e)); }
     drawAccount(); drawTicket(); drawPositions();
@@ -217,7 +257,11 @@ export function createPaperUi(deps: PaperDeps) {
     if (document.documentElement.classList.contains("paper") && !document.hidden) void refresh();
     timer = window.setTimeout(loop, 5_000);
   }
-  const mintChanged = () => { const m = deps.getMint(); if (m !== marketMint) { marketMint = m; market = null; drawTicket(); drawPositions(); void refresh(); } };
+  const mintChanged = () => {
+    const main = deps.getMint();
+    if (main !== lastMain) { lastMain = main; picked = null; }
+    const m = currentMint();
+    if (m !== marketMint) { marketMint = m; market = null; drawTicket(); drawPositions(); void refresh(); } };
 
   // ---- Paper tab (vault, leaderboard, stats) --------------------------------------------------------------------
   let lbMetric = "pnl", lbWindow = "7d";

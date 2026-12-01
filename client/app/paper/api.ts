@@ -34,6 +34,8 @@ export const paperApi = {
   status: () => call("/status"),
   account: () => call("/account"),
   market: (mint: string) => call(`/markets/${enc(mint)}`),
+  /** Search every paper market (Ringside launches and external pools) by mint, symbol or name. */
+  markets: (q: string) => call(`/markets?limit=12&q=${enc(q)}`),
   /** `body` is one order: {mint, side, action, collateral?, size?, referencePriceQ64, slippageBps}. The server refuses unknown fields. */
   order: (body: Record<string, unknown>) => post("/orders", body),
   topup: () => post("/topup"),

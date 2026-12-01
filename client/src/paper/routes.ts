@@ -2,10 +2,10 @@
  * HTTP routes of the PAPER perps API (mounted by the social server under /paper). Every body is JSON and carries `paper: true`.
  * Sign-in, rate limits and CORS are the social server's own (this handler runs after them, for an authenticated wallet).
  *
- *   GET  /paper/status                       crank health, capMult (PAPER_CAP_MULT)
+ *   GET  /paper/status                       crank health, capMult (PAPER_CAP_MULT), external: per-pool health of the external markets (null when off)
  *   GET  /paper/account                      cash, equity, PnL, positions, LP, top-up state
  *   POST /paper/topup                        daily top-up (capped, see PAPER_TOPUP_*)
- *   GET  /paper/markets?q&limit&offset       every launch token with its paper market state and quotes
+ *   GET  /paper/markets?q&limit&offset       every launch token and every external market (external: true, venue) with its paper market state and quotes; q matches mint, symbol or name
  *   GET  /paper/markets/:mint                adds room: {long, short: {maxSizeUsd, limit}} for the caller
  *   POST /paper/orders                       {mint, side: long|short, action: open|increase|reduce|close, collateral, size, acceptablePriceQ64 | referencePriceQ64 + slippageBps}
  *   GET  /paper/positions
@@ -76,7 +76,7 @@ export function createPaperHandler(svc: PaperService): PaperHandler {
     };
     const ok = (body: unknown) => c.send(200, body);
 
-    if (path === "/paper/status") { need("GET"); return ok({ paper: true, enabled: true, lastCrankMs: svc.lastCrankMs(), capMult: svc.cfg.capMult }); }
+    if (path === "/paper/status") { need("GET"); return ok({ paper: true, enabled: true, lastCrankMs: svc.lastCrankMs(), capMult: svc.cfg.capMult, external: svc.externalStatus() }); }
     if (path === "/paper/account") { need("GET"); return ok(svc.summary(me)); }
     if (path === "/paper/positions") { need("GET"); return ok({ paper: true, positions: svc.summary(me).positions }); }
     if (path === "/paper/topup") { need("POST"); write(); return ok(svc.topup(me)); }
