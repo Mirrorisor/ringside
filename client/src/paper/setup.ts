@@ -23,7 +23,7 @@
  *   NETWORK                  mainnet | devnet (program IDs, launch price)
  *   PAPER_EXTERNAL_POOLS     comma list of PumpSwap / Raydium CP-Swap pool addresses: EXTERNAL markets on real memecoins, priced from the chain (see external.ts)
  *   PAPER_EXTERNAL_DISCOVERY 1: also list the top SOL-quoted pools from GeckoTerminal's free API (it only picks WHICH pools; prices always come from the RPC)
- *   PAPER_EXTERNAL_MIN_LIQ_USD  smallest pool liquidity discovery accepts (default 50000); PAPER_EXTERNAL_MAX  most external pools (default 50, at most 200)
+ *   PAPER_EXTERNAL_MIN_LIQ_USD  smallest pool liquidity discovery accepts (default 50000); PAPER_EXTERNAL_MIN_VOLUME_USD smallest 24h volume (default 100000); PAPER_EXTERNAL_MAX  most external pools (default 50, at most 200)
  *   PAPER_HYPERLIQUID        0 turns the Hyperliquid markets off (default on): BTC, ETH, SOL and liquid memecoins priced from Hyperliquid's API (see hyperliquid.ts); HL_API_URL overrides the endpoint
  *   PAPER_HL_POLL_MS (5000)  PAPER_HL_MIN_VOLUME_USD (1000000)  PAPER_HL_MAX (30, BTC/ETH/SOL always)  PAPER_HL_CAP_BPS_OF_OI (10 = 0.1% of Hyperliquid's open interest per side)
  *   External markets run only on an RPC proven to be mainnet by its genesis hash; otherwise they are disabled with one log line.
@@ -93,15 +93,32 @@ export function paperConfigFromEnv(env: Record<string, string | undefined> = pro
 export const DEFAULT_RPC = { mainnet: "https://api.mainnet-beta.solana.com", devnet: "https://api.devnet.solana.com" } as const;
 
 /** Wraps the Ringside source with the external one when it is configured AND the RPC is proven mainnet; otherwise logs once and returns it unchanged. */
-export function externalSource(ringside: PriceSource, rpc: PaperRpc, limiter: RateLimiter, env: Record<string, string | undefined>, detected: Cluster, crankMs: number, log: (m: string) => void): PriceSource {
+/**
+ * Pools of external markets someone is still exposed to (open position, resting limit order or SL/TP trigger), read from the store: an
+ * external market's `curve` is its pool address. The price source forgets discovered pools on restart, so these are re-added as pinned pools
+ * (never dropped, outside the discovery cap); otherwise a position in a coin that drops out of discovery could never be priced or closed.
+ */
+export function exposedExternalPools(store: Pick<PaperStore, "exposedMints" | "openOrderMints" | "triggerMints" | "getMarket">): string[] {
+  const mints = new Set([...store.exposedMints(), ...store.openOrderMints(), ...store.triggerMints()]);
+  const out: string[] = [];
+  for (const mint of mints) {
+    if (mint.startsWith("hl:")) continue; // Hyperliquid markets have no pool
+    const m = store.getMarket(mint);
+    if (m && m.tier >= 1 && !m.creator && typeof m.curve === "string" && m.curve.length >= 32) out.push(m.curve);
+  }
+  return out;
+}
+
+export function externalSource(ringside: PriceSource, rpc: PaperRpc, limiter: RateLimiter, env: Record<string, string | undefined>, detected: Cluster, crankMs: number, log: (m: string) => void, pinned: string[] = []): PriceSource {
   const cfg = externalConfigFromEnv(env, log);
   const gate = externalGate(cfg, detected);
   if (!gate.enabled) { if (gate.reason) log(gate.reason); return ringside; }
   const ext = new ExternalPriceSource({
     rpc, limiter, crankMs: Math.max(1_000, crankMs), max: cfg.max, log,
-    discover: cfg.discovery ? () => discoverExternalPools({ minLiqUsd: cfg.minLiqUsd, max: cfg.max, log }) : undefined,
+    discover: cfg.discovery ? () => discoverExternalPools({ minLiqUsd: cfg.minLiqUsd, minVolumeUsd: num(env, "PAPER_EXTERNAL_MIN_VOLUME_USD", 100_000), max: cfg.max, log }) : undefined,
   });
   ext.addPools(cfg.pools.map((pool) => ({ pool })), true);
+  if (pinned.length) { const n = ext.addPools(pinned.map((pool) => ({ pool })), true); log(`[paper] external: ${n} pool(s) re-added because someone still holds a position, order or trigger there`); }
   log(`[paper] EXTERNAL markets on (simulation, real pool prices read over RPC): ${cfg.pools.length} configured pool(s)${cfg.discovery ? `, discovery on (min liquidity $${cfg.minLiqUsd}, max ${cfg.max})` : ""}`);
   return new CompositePriceSource(ringside, ext, log);
 }
@@ -126,11 +143,12 @@ export async function startPaper(social: SocialStore, env: Record<string, string
     fallbackSolUsd: env.PAPER_SOL_USD ? Number(env.PAPER_SOL_USD) : undefined, pythApiKey: env.PYTH_API_KEY || undefined, hermesUrl: env.HERMES_URL || undefined,
   });
   // Hyperliquid markets (PAPER_HYPERLIQUID, default on) are separate from Solana: they run on any NETWORK and do not need the RPC to be mainnet.
-  const source = withHyperliquid(externalSource(ringside, rpc, limiter, env, detected, num(env, "PAPER_CRANK_MS", 5_000), log), env, log);
+  const store = new PaperStore(social);
+  const source = withHyperliquid(externalSource(ringside, rpc, limiter, env, detected, num(env, "PAPER_CRANK_MS", 5_000), log, exposedExternalPools(store)), env, log);
   const cache = new PriceCache(source, { fullRefreshMs: num(env, "PAPER_FULL_REFRESH_MS", 60_000) });
   const cfg = paperConfigFromEnv(env);
   const capScale = capScaleFor(cfg.startUsdc ?? DEFAULT_CONFIG.startUsdc);
-  const store = new PaperStore(social), hlCfg = hlConfigFromEnv(env);
+  const hlCfg = hlConfigFromEnv(env);
   // Token logos / descriptions / market cap (GeckoTerminal, mainnet tokens only) and Hyperliquid history backfill: display data, each switchable off.
   const tokenInfo = network === "mainnet" && env.PAPER_TOKEN_INFO !== "0" ? new TokenInfoService({ store, log }) : undefined;
   const hlBackfill = hlCfg.enabled && env.PAPER_HL_BACKFILL !== "0" ? { apiUrl: hlCfg.apiUrl, log } : undefined;

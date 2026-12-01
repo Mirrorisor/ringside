@@ -110,10 +110,11 @@ export class Referrals {
 
   // ---- claim ----
   /** Links `me` to the owner of `rawCode` when every rule holds; otherwise does nothing. Never reveals which rule failed. */
-  claim(me: string, rawCode: unknown): boolean {
+  /** `atMs`: the sign-in's own time when claimed during sign-in (so the window check uses the same clock reading that recorded first_seen). */
+  claim(me: string, rawCode: unknown, atMs?: number): boolean {
     const code = normalizeCode(rawCode);
     if (!code || !isWallet(me)) return false;
-    const nowSec = Math.floor(this.now() / 1000);
+    const nowSec = Math.floor((atMs ?? this.now()) / 1000);
     return this.social.transaction(() => {
       const referrer = this.walletOf(code);
       if (!referrer || referrer === me) return false;

@@ -307,8 +307,8 @@ test("discoverExternalPools: both venues, spaced requests, one per mint, capped,
   const fetchJson = async (u) => { urls.push(u); const p = pages[u.split("/dexes/")[1].split("/")[0]]; if (!p) throw new Error("GeckoTerminal answered 404"); return p; };
   const out = await discoverExternalPools({ minLiqUsd: 50_000, max: 3, fetchJson, sleep: async (ms) => { sleeps.push(ms); } });
   assert.deepEqual(urls, [
-    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page=1",
-    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/raydium/pools?page=1"]);
+    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page=1&sort=h24_volume_usd_desc",
+    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/raydium/pools?page=1&sort=h24_volume_usd_desc"]);
   assert.deepEqual(sleeps, [2100]);
   assert.deepEqual(out.map((p) => p.pool), [b, c, d]); // by liquidity, the shared mint only once (its better pool)
   assert.deepEqual(out.map((p) => p.venue), ["pumpswap", "raydium-cpswap", "raydium-cpswap"]);
@@ -509,4 +509,24 @@ test("a DISCOVERED pool that can never work is dropped (frees its slot, not re-a
   assert.equal(statusOf(src, good.pool).state, "warming");
   assert.equal(statusOf(src, conf.pool).reason, "wrong_owner");
   assert.equal(src.addPools([{ pool: amm.pool }]), 0, "a later discovery does not bring it back");
+});
+
+test("discovery ranks by 24h volume, needs minVolumeUsd, and keeps one market per symbol (copycats reuse tickers)", async () => {
+  const { discoverExternalPools } = await import("../dist/paper/external.js");
+  const [p1, p2, p3, p4] = Array.from({ length: 4 }, key);
+  const page = { data: [
+    { attributes: { address: p1, name: "ABR / SOL", reserve_in_usd: "900000", volume_usd: { h24: "150000" } }, relationships: { base_token: { data: { id: "solana_" + key() } }, quote_token: { data: { id: "solana_" + WSOL } }, dex: { data: { id: "pumpswap" } } } },
+    { attributes: { address: p2, name: "ABR / SOL", reserve_in_usd: "300000", volume_usd: { h24: "4000000" } }, relationships: { base_token: { data: { id: "solana_" + key() } }, quote_token: { data: { id: "solana_" + WSOL } }, dex: { data: { id: "pumpswap" } } } },
+    { attributes: { address: p3, name: "LOW / SOL", reserve_in_usd: "500000", volume_usd: { h24: "5000" } }, relationships: { base_token: { data: { id: "solana_" + key() } }, quote_token: { data: { id: "solana_" + WSOL } }, dex: { data: { id: "pumpswap" } } } },
+    { attributes: { address: p4, name: "GOOD / SOL", reserve_in_usd: "200000", volume_usd: { h24: "800000" } }, relationships: { base_token: { data: { id: "solana_" + key() } }, quote_token: { data: { id: "solana_" + WSOL } }, dex: { data: { id: "pumpswap" } } } },
+  ] };
+  const out = await discoverExternalPools({ minLiqUsd: 50_000, minVolumeUsd: 100_000, max: 10, sleep: async () => {}, fetchJson: async (u) => (u.includes("pumpswap") ? page : { data: [] }) });
+  assert.deepEqual(out.map((p) => p.pool), [p2, p4], "the busier ABR wins, LOW is under the volume floor");
+});
+test("exposedExternalPools: pools of external markets with positions, orders or triggers; never Hyperliquid or Ringside curves", async () => {
+  const { exposedExternalPools } = await import("../dist/paper/setup.js");
+  const poolA = key(), poolB = key(), curve = key();
+  const markets = { mA: { tier: 1, creator: "", curve: poolA }, mB: { tier: 1, creator: "", curve: poolB }, ring: { tier: 1, creator: key(), curve }, "hl:BTC": { tier: 3, creator: "", curve: "x" } };
+  const store = { exposedMints: () => ["mA", "ring", "hl:BTC"], openOrderMints: () => ["mB"], triggerMints: () => ["mA"], getMarket: (m) => markets[m] ?? null };
+  assert.deepEqual(exposedExternalPools(store).sort(), [poolA, poolB].sort());
 });
