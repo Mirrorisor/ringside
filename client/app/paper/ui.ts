@@ -34,10 +34,23 @@ export function icon(name: keyof typeof ICONS, size = 22): SVGElement {
   return s;
 }
 /** A generated token avatar: a colour from the symbol and its first letters. (Markets carry no image metadata.) */
-export function tokenAvatar(symbol: string, size = 40): HTMLElement {
+export function tokenAvatar(symbol: string, size = 40, imageUrl?: unknown): HTMLElement {
   let hash = 0; for (const c of symbol) hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
   const hue = hash % 360;
-  return h("span", { class: "tav", "aria-hidden": "true", style: `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.38)}px;background:hsl(${hue} 55% 22%);color:hsl(${hue} 95% 82%);border-color:hsl(${hue} 55% 34%)` }, (symbol.replace(/[^A-Za-z0-9]/g, "").slice(0, 2) || "?").toUpperCase());
+  const av = h("span", { class: "tav", "aria-hidden": "true", style: `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.38)}px;background:hsl(${hue} 55% 22%);color:hsl(${hue} 95% 82%);border-color:hsl(${hue} 55% 34%)` }, (symbol.replace(/[^A-Za-z0-9]/g, "").slice(0, 2) || "?").toUpperCase());
+  const src = httpsOnly(imageUrl);
+  if (src) { // the token's logo, round, over the letters; if it does not load the letters stay (the URL is only ever an <img src>)
+    const img = h("img", { class: "tav-img", alt: "", width: size, height: size, referrerpolicy: "no-referrer", loading: "lazy", decoding: "async" }) as HTMLImageElement;
+    img.addEventListener("error", () => img.remove());
+    img.src = src;
+    av.append(img);
+  }
+  return av;
+}
+/** An https URL as the browser writes it, or null (anything else is never put in an href or src). */
+function httpsOnly(v: unknown): string | null {
+  if (typeof v !== "string" || v.length > 300) return null;
+  try { const u = new URL(v); return u.protocol === "https:" && !u.username && !u.password ? u.href : null; } catch { return null; }
 }
 
 export const venueName = (v: unknown): string => (v === "pumpswap" ? "PumpSwap" : v === "raydium-cpswap" ? "Raydium CP-Swap" : str(v));
@@ -62,24 +75,31 @@ const headPx = (q: unknown, m: Json | null | undefined): string => { const t = p
 const symOf = (m: Json | null | undefined): string => (m ? str(m.symbol) || shortAddr(str(m.mint)) : "");
 const pctText = (v: number, d = 2): string => (Number.isFinite(v) ? `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(d)}%` : "–");
 
-// ---- price samples (the paper API has no price history: the page keeps the marks it polls, so charts fill in while it is open) ----
+// ---- chart data: the server keeps the candles (1-minute for 24 h, 15-minute for 7 d); the page only draws them ----
 interface Sample { t: number; v: number }
-const SAMPLES = new Map<string, Sample[]>();
-const MAX_SAMPLES = 2000;
-function noteMarket(m: Json | null | undefined) {
-  if (!m || !m.markQ64) return;
-  const v = q64ToSolPerToken(str(m.markQ64), decOf(m));
-  if (!(v > 0)) return;
-  const k = str(m.mint), a = SAMPLES.get(k) ?? [], now = Date.now();
-  if (a.length && now - a[a.length - 1].t < 1_000) a[a.length - 1] = { t: now, v }; else a.push({ t: now, v });
-  if (a.length > MAX_SAMPLES) a.splice(0, a.length - MAX_SAMPLES);
-  SAMPLES.set(k, a);
-}
-const TFS = [["5m", "5m", 300_000], ["1h", "1h", 3_600_000], ["all", "Since open", Infinity]] as const;
+const TFS = [["5m", "5m", 300_000], ["1h", "1h", 3_600_000], ["6h", "6h", 21_600_000], ["24h", "24h", 86_400_000], ["7d", "7d", 604_800_000]] as const;
 type Tf = (typeof TFS)[number][0];
-const window_ = (mint: string, tf: Tf): Sample[] => { const span = TFS.find((x) => x[0] === tf)![2], a = SAMPLES.get(mint) ?? [], from = Date.now() - span; return a.filter((s) => s.t >= from); };
-/** Percent change across the samples (first to last); NaN with fewer than two. */
+const tfMs = (tf: Tf): number => TFS.find((x) => x[0] === tf)![2];
+/** The closes of the server's candles `[tMs, o, h, l, c]` as chart points, in the market's price unit. */
+function candlePts(cs: unknown, m: Json | null | undefined): Sample[] {
+  const out: Sample[] = [];
+  if (!Array.isArray(cs)) return out;
+  for (const c of cs) {
+    if (!Array.isArray(c) || c.length < 5) continue;
+    const t = Number(c[0]), v = q64ToSolPerToken(str(c[4]), decOf(m));
+    if (Number.isFinite(t) && v > 0) out.push({ t, v });
+  }
+  return out;
+}
+/** Percent change across the points (first to last); NaN with fewer than two. */
 const changeOf = (a: Sample[]): number => (a.length >= 2 && a[0].v > 0 ? ((a[a.length - 1].v / a[0].v) - 1) * 100 : NaN);
+/** A server fraction string ("0.012345") as a percent number; NaN when null. */
+const fracPct = (v: unknown): number => (typeof v === "string" && v !== "" ? Number(v) * 100 : NaN);
+const chgText = (v: number): string => (Number.isFinite(v) ? `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(2)}%` : "—");
+const chgClass = (v: number): string => (Number.isFinite(v) && Math.abs(v) >= 0.005 ? (v > 0 ? "up" : "down") : "");
+/** A compact dollar figure: $1.2M, $340K, $12. "—" when unknown. */
+const money = (v: unknown): string => { const n = typeof v === "number" ? v : NaN; return !Number.isFinite(n) ? "—" : n >= 1e9 ? `$${(n / 1e9).toFixed(2)}B` : n >= 1e6 ? `$${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `$${(n / 1e3).toFixed(1)}K` : `$${n.toFixed(0)}`; };
+const sinceText = (t: number, spanMs: number): string => { const d = new Date(t); return spanMs > 86_400_000 ? d.toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" }); };
 
 /** Line + area chart on a canvas (no chart library). Green when the window is up, red when down. */
 function drawChart(cv: HTMLCanvasElement, pts: Sample[]) {
@@ -108,7 +128,7 @@ function drawChart(cv: HTMLCanvasElement, pts: Sample[]) {
   g.beginPath(); g.arc(lx, ly, 3, 0, Math.PI * 2); g.fillStyle = `rgb(${col})`; g.fill();
 }
 
-export interface PaperDeps { signer: Signer; getMint: () => string | null; onChange?: () => void }
+export interface PaperDeps { signer: Signer; getMint: () => string | null; onChange?: () => void; /** Opens the wallet connect flow (the signed-out ticket button). */ onConnect?: () => void; /** Called when the screen changes between the market list (true) and a market (false). */ onScreen?: (home: boolean) => void }
 
 /** Sign-in prompt for the paper screens (reuses the social session; a free signature, no transaction). */
 function gate(box: HTMLElement, signer: Signer, again: () => void): boolean {
@@ -138,7 +158,9 @@ export function createPaperUi(deps: PaperDeps) {
   const currentMint = (): string | null => picked ?? deps.getMint();
   let side: "long" | "short" = "long";
   let orderType: "market" | "limit" = "market";
-  let tf: Tf = "all";
+  let tf: Tf = "24h";
+  /** The candles last loaded for the chart: which market, which range, when. */
+  let chart: { mint: string; tf: Tf; at: number; candles: unknown } | null = null;
   /** The caller's open limit orders. */
   let orders: Json[] = [];
   let closedTrades: Json[] = [];
@@ -167,25 +189,32 @@ export function createPaperUi(deps: PaperDeps) {
 
   // market header + chart
   const mhAv = h("span", { class: "mh-av" }), mhSym = h("span", { class: "mh-symt" }), mhTags = h("span", { class: "mh-tags" });
-  const mhPrice = h("div", { class: "mh-price mono", id: "pPrice" }, "–"), mhChg = h("span", { class: "chg mono" }, "–");
+  const mhPrice = h("div", { class: "mh-price mono", id: "pPrice" }, "–"), mhChg = h("span", { class: "chg mono", id: "pChg" }, "—"), mhChgK = h("span", { class: "k" }, "");
   const backB = h("button", { class: "iconbtn", "aria-label": "Back to the market list", onclick: () => goHome() }, icon("back"));
   const marketBtn = h("button", { id: "pMarketBtn", class: "mh-sym", "aria-haspopup": "dialog", "aria-label": "Switch market", onclick: () => openSheet() },
     mhAv, h("span", { class: "mh-col" }, h("span", { class: "mh-line" }, mhSym, icon("chev", 18)), mhTags));
   const marketHead = h("div", { class: "pt-card mh" }, h("div", { class: "mh-top" }, backB, marketBtn),
-    h("div", { class: "mh-px" }, mhPrice, h("div", { class: "mh-chg" }, mhChg, h("span", { class: "k" }, "since open"))));
+    h("div", { class: "mh-px" }, mhPrice, h("div", { class: "mh-chg" }, mhChg, mhChgK)));
   const cv = h("canvas", { class: "chart-cv", role: "img", "aria-label": "Recent price chart" }) as HTMLCanvasElement;
-  const chartNote = h("p", { class: "chart-note muted" }, "The chart fills in while this page is open.");
-  const chartHL = h("div", { class: "chart-hl mono" });
-  const tfBtns = TFS.map(([id, label]) => h("button", { class: "chip sm", "aria-pressed": String(id === tf), "data-tf": id, onclick: () => { tf = id; drawChartNow(); } }, label));
-  const chartCard = h("div", { class: "pt-card chart" }, h("div", { class: "chart-box" }, cv, chartNote), h("div", { class: "chart-foot" }, chartHL, h("div", { class: "chips tight" }, ...tfBtns)));
+  const chartNote = h("p", { class: "chart-note muted" }, "Loading price history…");
+  const chartHL = h("div", { class: "chart-hl mono" }), chartSince = h("div", { class: "chart-since muted", id: "pSince" });
+  const tfBtns = TFS.map(([id, label]) => h("button", { class: "chip sm", "aria-pressed": String(id === tf), "data-tf": id, onclick: () => { tf = id; drawChartNow(); drawHeader(); void pollMarket(true); } }, label));
+  const chartCard = h("div", { class: "pt-card chart" }, h("div", { class: "chart-box" }, cv, chartNote), h("div", { class: "chart-foot" }, h("div", { class: "chart-meta" }, chartHL, chartSince), h("div", { class: "chips tight tfs", role: "group", "aria-label": "Chart range" }, ...tfBtns)));
   function drawChartNow() {
     for (const b of tfBtns) b.setAttribute("aria-pressed", String(b.getAttribute("data-tf") === tf));
-    const mint = marketMint, pts = mint ? window_(mint, tf) : [];
+    const mint = marketMint, m = market ?? hint, have = !!chart && chart.mint === mint && chart.tf === tf;
+    const pts = have ? candlePts(chart!.candles, m) : [];
+    const live = market?.markQ64 ? q64ToSolPerToken(str(market.markQ64), decOf(market)) : 0;
+    if (pts.length && live > 0) pts.push({ t: Math.max(Date.now(), pts[pts.length - 1].t + 1), v: live }); // the line ends at the live mark
     drawChart(cv, pts);
     chartNote.hidden = pts.length >= 2;
+    chartNote.textContent = have ? "Price history is still building for this market." : "Loading price history…";
+    chartSince.textContent = "";
     if (pts.length >= 2) {
-      const d = decOf(market ?? hint), vs = pts.map((p) => p.v);
-      chartHL.textContent = `L ${fmtPrice(Math.min(...vs), d)} · H ${fmtPrice(Math.max(...vs), d)}`;
+      const d = decOf(m), cs = (chart!.candles as unknown[][]).map((c) => [q64ToSolPerToken(str(c[3]), d), q64ToSolPerToken(str(c[2]), d)]);
+      chartHL.textContent = `L ${fmtPrice(Math.min(...cs.map((c) => c[0])), d)} · H ${fmtPrice(Math.max(...cs.map((c) => c[1])), d)}`;
+      const first = pts[0].t, span = tfMs(tf);
+      if (first > Date.now() - span * 0.9) chartSince.textContent = `History since ${sinceText(first, span)}`; // Solana pools build their history from the server's own samples
     } else chartHL.textContent = "";
   }
 
@@ -195,6 +224,7 @@ export function createPaperUi(deps: PaperDeps) {
   function drawAccount() {
     for (const box of [acctTicket, acctHome, acctPos]) {
       clear(box);
+      box.hidden = !signedIn(signer); // the signed-out preview has no account to show
       if (!account) { box.append(stripCell("Equity", "–", "equity"), stripCell("Cash", "–", "cash"), stripCell("Unrealised", "–", "upnl")); continue; }
       const upnl = asArr(account.positions).reduce((s, p) => s + Number(p.unrealizedPnl || 0), 0);
       box.append(stripCell("Equity", fmtUsd(account.equity), "equity"), stripCell("Cash", fmtUsd(account.cash), "cash"), stripCell("Unrealised", h("span", { class: cls(upnl) }, fmtSigned(upnl)), "upnl"));
@@ -235,7 +265,7 @@ export function createPaperUi(deps: PaperDeps) {
   const trigDet = det("Take profit / Stop loss",
     h("div", { class: "fld" }, h("label", { for: "pTp" }, "Take-profit price ", tpPct), tpIn), h("div", { class: "fld" }, h("label", { for: "pSl" }, "Stop-loss price ", slPct), slIn), trigNote);
   const advDet = det("Slippage", h("div", { class: "fld" }, h("label", { for: "pSlip" }, "Max slippage (%, default 1, max 5)"), slip));
-  const openB = h("button", { id: "pAction", class: "cta ctal", onclick: () => void submit("open") }, "Long") as HTMLButtonElement;
+  const openB = h("button", { id: "pAction", class: "cta ctal", onclick: () => (signedIn(signer) ? void submit("open") : void needWallet()) }, "Long") as HTMLButtonElement;
   const closeB = h("button", { class: "closeb", onclick: () => void submit("close") }, "Close") as HTMLButtonElement;
   const actionBar = h("div", { class: "actionbar" }, msg, openB);
 
@@ -246,36 +276,41 @@ export function createPaperUi(deps: PaperDeps) {
   let chip: Chip = "all";
   const chipBtns = CHIPS.map(([id, label]) => h("button", { class: "chip", "aria-pressed": String(id === chip), "data-chip": id, onclick: () => { chip = id; for (const b of chipBtns) b.setAttribute("aria-pressed", String(b.getAttribute("data-chip") === chip)); void runSearch(); } }, label));
   const results = h("div", { class: "mrows", role: "list" });
-  const listNote = h("p", { class: "muted small mnote" }, "% change is since you opened this page.");
-  const listView = h("div", { class: "mlist" }, h("div", { class: "msearch" }, h("div", { class: "sfield" }, icon("search", 18), search), h("div", { class: "chips scrollless" }, ...chipBtns)), results, listNote);
+  const listView = h("div", { class: "mlist" }, h("div", { class: "msearch" }, h("div", { class: "sfield" }, icon("search", 18), search), h("div", { class: "chips scrollless" }, ...chipBtns)), results);
   const homeSlot = h("div", { class: "home" }, acctHome, h("div", { class: "home-h" }, h("h2", null, "Markets"), h("span", { class: "muted small" }, "Paper perps")), listView);
   let searchTimer: number | undefined, searchSeq = 0, lastList: Json[] = [], rowEls = new Map<string, { price: HTMLElement; chg: HTMLElement }>(), lastKeys = "";
   function queueSearch() { window.clearTimeout(searchTimer); searchTimer = window.setTimeout(() => void runSearch(), 250); }
   const chipOk = (m: Json): boolean => (chip === "all" ? true : chip === "major" ? m.hyperliquid === true : chip === "meme" ? m.hyperliquid !== true : m.hyperliquid !== true && m.external !== true);
   async function runSearch() {
     const q = search.value.trim(), seq = ++searchSeq;
-    if (!signedIn(signer)) return;
     let list: Json[] = [];
     try { list = asArr((await paperApi.markets(q || (chip === "major" ? "hl" : ""), 80)).markets); }
     catch (e) { if (seq === searchSeq) { clear(results); lastKeys = ""; results.append(h("p", { class: "err" }, errMsg(e))); } return; }
     if (seq !== searchSeq) return;
-    for (const m of list) noteMarket(m);
     lastList = list; drawList();
   }
   function rowSub(m: Json): string {
-    if (m.hyperliquid === true) { const oi = Number(m.hl?.openInterestUsd), v = Number(m.hl?.dayNtlVlm); return Number.isFinite(v) && v > 0 ? `Vol ${compact(v)} · OI ${compact(oi)}` : `OI ${compact(oi)}`; }
+    const vol = Number(m.volume24hUsd), cap = Number(m.marketCapUsd), parts: string[] = [];
+    if (m.hyperliquid === true) { const oi = Number(m.hl?.openInterestUsd); parts.push(Number.isFinite(vol) && vol > 0 ? `Vol ${money(vol)}` : "", Number.isFinite(oi) ? `OI ${money(oi)}` : ""); }
+    else {
+      if (Number.isFinite(cap) && m.marketCapUsd !== null) parts.push(`${m.marketCapKind === "fdv" ? "FDV" : "MC"} ${money(cap)}`);
+      if (Number.isFinite(vol) && m.volume24hUsd !== null) parts.push(`Vol ${money(vol)}`);
+      const liq = Number(m.liquidityUsd);
+      if (!parts.length && Number.isFinite(liq) && m.liquidityUsd !== null) parts.push(`Liq ${money(liq)}`);
+    }
+    const out = parts.filter(Boolean).join(" · ");
+    if (out) return out;
     const oi = Number(m.oi?.long || 0) + Number(m.oi?.short || 0);
     return m.tradable ? (oi > 0 ? `OI $${compact(oi)} · tier ${str(m.tier)}` : `Tier ${str(m.tier)} · max ${marketMaxLeverage(m)}x`) : "Not tradable now";
   }
   const compact = (v: number): string => (!Number.isFinite(v) ? "–" : v >= 1e9 ? `${(v / 1e9).toFixed(1)}B` : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}K` : v.toFixed(0));
-  function chgNode(mint: string, el: HTMLElement) {
-    const a = SAMPLES.get(mint) ?? [], v = changeOf(a);
-    el.textContent = pctText(v); el.className = `chg mono ${Number.isFinite(v) ? (Math.abs(v) < 0.005 ? "" : v > 0 ? "up" : "down") : ""}`.trim();
-  }
+  /** The change a list row shows: 24 h, else 1 h, else a dash. */
+  const rowChange = (m: Json): number => { const d = fracPct(m.change24h); return Number.isFinite(d) ? d : fracPct(m.change1h); };
+  function chgNode(m: Json, el: HTMLElement) { const v = rowChange(m); el.textContent = chgText(v); el.className = `chg mono ${chgClass(v)}`.trim(); }
   function drawList() {
     const q = search.value.trim().toLowerCase(); // narrow at once while the server search is on its way
     const list = lastList.filter(chipOk).filter((m) => !q || symOf(m).toLowerCase().includes(q) || str(m.name).toLowerCase().includes(q) || str(m.mint).toLowerCase() === q || (m.hyperliquid === true && (q === "hl" || q === "hyperliquid")));
-    const keys = list.map((m) => str(m.mint)).join(",") + `|${chip}|${q}`;
+    const keys = list.map((m) => `${str(m.mint)}:${str(m.imageUrl)}`).join(",") + `|${chip}|${q}`;
     if (keys === lastKeys) { // same rows: update prices in place so a tap is never lost to a redraw
       for (const m of list) paint(m);
       return;
@@ -286,8 +321,8 @@ export function createPaperUi(deps: PaperDeps) {
       const price = h("span", { class: "mono rp" }), chg = h("span", { class: "chg mono" });
       rowEls.set(str(m.mint), { price, chg });
       results.append(h("div", { role: "listitem" }, h("button", { class: "mrow", onclick: () => pickMarket(m) },
-        tokenAvatar(symOf(m), 40),
-        h("span", { class: "mr-l" }, h("span", { class: "mr-t" }, h("b", null, symOf(m)), marketTag(m)), h("span", { class: "muted small mr-s" }, rowSub(m))),
+        tokenAvatar(symOf(m), 44, m.imageUrl),
+        h("span", { class: "mr-l" }, h("span", { class: "mr-t" }, h("b", null, symOf(m)), str(m.name) && str(m.name) !== symOf(m) ? h("span", { class: "muted small mr-n" }, str(m.name)) : null, marketTag(m)), h("span", { class: "muted small mr-s" }, rowSub(m))),
         h("span", { class: "mr-r" }, price, chg))));
       paint(m, true);
     }
@@ -298,16 +333,16 @@ export function createPaperUi(deps: PaperDeps) {
     const v = q64ToSolPerToken(str(m.markQ64), decOf(m)), prev = lastPx.get(str(m.mint));
     if (!first && prev !== undefined && v !== prev) flash(e.price, v > prev);
     lastPx.set(str(m.mint), v);
-    chgNode(str(m.mint), e.chg);
+    chgNode(m, e.chg);
   }
   function flash(el: HTMLElement, upward: boolean) { el.classList.remove("flash-up", "flash-down"); void el.offsetWidth; el.classList.add(upward ? "flash-up" : "flash-down"); }
 
   function pickMarket(m: Json) {
-    picked = str(m.mint); hint = m; market = null; marketMint = picked; side = side || "long";
+    picked = str(m.mint); hint = m; market = null; chart = null; marketMint = picked; side = side || "long";
     search.value = "";
     closeSheet(false); drawTicket(); void refresh(); window.scrollTo?.(0, 0);
   }
-  function goHome() { picked = null; hint = null; market = null; marketMint = deps.getMint(); closeSheet(false); drawTicket(); if (!marketMint) void runSearch(); window.scrollTo?.(0, 0); }
+  function goHome() { picked = null; hint = null; market = null; chart = null; marketMint = deps.getMint(); closeSheet(false); drawTicket(); if (!marketMint) void runSearch(); window.scrollTo?.(0, 0); }
 
   // full-screen market sheet
   let sheetOpener: HTMLElement | null = null;
@@ -326,9 +361,13 @@ export function createPaperUi(deps: PaperDeps) {
     if (restoreFocus) sheetOpener?.focus?.();
   }
 
-  const marketView = h("div", { class: "mview" },
-    marketHead, chartCard, acctTicket, topupBox,
-    h("div", { class: "pt-card tk" },
+  const aboutDesc = h("p", { class: "about-desc", id: "pAboutDesc" });
+  const aboutMore = h("button", { class: "linkbtn", hidden: true, "aria-expanded": "false", onclick: () => { aboutOpen = !aboutOpen; drawAbout(); } }, "Show more");
+  const aboutLinks = h("div", { class: "chips links" }), aboutStats = h("div", { class: "rows about-stats" });
+  const aboutTitle = h("h3", null, "About");
+  const aboutCard = h("div", { class: "pt-card about", id: "pAbout", hidden: true }, aboutTitle, aboutDesc, aboutMore, aboutLinks, aboutStats);
+  let aboutOpen = false, aboutMint = "";
+  const tkCard = h("div", { class: "pt-card tk" },
       h("div", { class: "sides", role: "group", "aria-label": "Side" }, longB, shortB),
       h("div", { class: "p-seg", role: "group", "aria-label": "Order type" }, mktB, limB), limWrap,
       h("div", { class: "fld" }, h("label", { for: "pCol" }, "Amount"), h("div", { class: "amt" }, col, h("span", { class: "suf" }, "USDC")), colChips),
@@ -341,8 +380,8 @@ export function createPaperUi(deps: PaperDeps) {
         h("div", null, h("span", null, "Liq. price"), pv.liq),
         h("div", null, h("span", null, "Fee"), pv.fee)),
       roomNote, capNote, extNote, mktNote, closeB,
-      h("p", { class: "note" }, "Simulated fills at the engine's price, with no wallet signature or transaction. Orders outside your slippage limit are refused and nothing is taken.")),
-    actionBar);
+      h("p", { class: "note" }, "Simulated fills at the engine's price, with no wallet signature or transaction. Orders outside your slippage limit are refused and nothing is taken."));
+  const marketView = h("div", { class: "mview" }, marketHead, chartCard, aboutCard, acctTicket, topupBox, tkCard, actionBar);
   form.append(homeSlot, marketView);
   ticket.append(gateBox, form, sheetEl);
   window.addEventListener("resize", () => { if (visible) drawChartNow(); });
@@ -350,32 +389,91 @@ export function createPaperUi(deps: PaperDeps) {
   const mySide = () => asArr(account?.positions).find((p) => p.mint === marketMint && p.side === side) ?? null;
   const levLabel = () => `${+Number(lev.value).toFixed(1)}x`;
 
+  /** The change the header shows for the chart's range: the server's 1 h / 24 h figures, else first to last close of the candles on screen. */
+  function headerChange(m: Json): number {
+    const server = tf === "1h" ? fracPct(m.change1h) : tf === "24h" ? fracPct(m.change24h) : NaN;
+    if (Number.isFinite(server)) return server;
+    return chart && chart.mint === str(m.mint) && chart.tf === tf ? changeOf(candlePts(chart.candles, m)) : NaN;
+  }
   function drawHeader() {
     const m = market ?? hint;
     clear(mhAv); clear(mhSym); clear(mhTags);
     if (!m) return;
-    mhAv.append(tokenAvatar(symOf(m), 44)); mhSym.textContent = symOf(m);
+    mhAv.append(tokenAvatar(symOf(m), 56, m.imageUrl)); mhSym.textContent = symOf(m);
+    if (str(m.name) && str(m.name) !== str(m.symbol)) mhTags.append(h("span", { class: "mh-name" }, str(m.name)));
     const tag = marketTag(m); if (tag) mhTags.append(tag);
-    if (str(m.name) && str(m.name) !== str(m.symbol)) mhTags.append(h("span", { class: "muted small nm" }, str(m.name)));
     mhPrice.textContent = headPx(m.markQ64, m);
     const v = q64ToSolPerToken(str(m.markQ64), decOf(m)), prev = lastPx.get(`h:${str(m.mint)}`);
     if (prev !== undefined && v !== prev) flash(mhPrice, v > prev);
     lastPx.set(`h:${str(m.mint)}`, v);
-    chgNode(str(m.mint), mhChg);
+    const c = headerChange(m);
+    mhChg.textContent = chgText(c); mhChg.className = `chg mono ${chgClass(c)}`.trim(); mhChgK.textContent = tf;
     backB.hidden = !!deps.getMint();
+  }
+
+  // ---- About: description, links and stats of the market on screen (all public data) ----
+  const HANDLE = /^[A-Za-z0-9_]{1,32}$/;
+  const linkChip = (href: string, label: string) => h("a", { class: "chip lnk", href, target: "_blank", rel: "noopener noreferrer nofollow" }, label);
+  function drawAbout() {
+    const m = market;
+    aboutCard.hidden = !m;
+    if (!m) return;
+    if (aboutMint !== str(m.mint)) { aboutMint = str(m.mint); aboutOpen = false; }
+    const info: Json = m.info ?? {};
+    aboutTitle.textContent = `About ${str(m.name) || symOf(m)}`;
+    const desc = str(info.description) || (m.hyperliquid === true ? `${str(m.name) || symOf(m)} perpetual, priced from Hyperliquid.` : "No description for this token yet.");
+    aboutDesc.textContent = desc; aboutDesc.className = `about-desc${aboutOpen ? " open" : ""}${str(info.description) ? "" : " muted"}`;
+    const long = desc.length > 140 && !!str(info.description);
+    aboutMore.hidden = !long; aboutMore.textContent = aboutOpen ? "Show less" : "Show more"; aboutMore.setAttribute("aria-expanded", String(aboutOpen));
+    clear(aboutLinks);
+    for (const w of Array.isArray(info.websites) ? (info.websites as unknown[]) : []) { const u = httpsOnly(w); if (u) aboutLinks.append(linkChip(u, aboutLinks.childElementCount ? `Site ${aboutLinks.childElementCount + 1}` : "Website")); if (aboutLinks.childElementCount >= 2) break; }
+    if (typeof info.twitter === "string" && HANDLE.test(info.twitter)) aboutLinks.append(linkChip(`https://x.com/${info.twitter}`, "X"));
+    if (typeof info.telegram === "string" && HANDLE.test(info.telegram)) aboutLinks.append(linkChip(`https://t.me/${info.telegram}`, "Telegram"));
+    const dc = httpsOnly(info.discord); if (dc && /^(discord\.gg|discord\.com|www\.discord\.com)$/.test(new URL(dc).hostname)) aboutLinks.append(linkChip(dc, "Discord"));
+    aboutLinks.hidden = !aboutLinks.childElementCount;
+    clear(aboutStats);
+    const row = (k: string, v: string) => aboutStats.append(h("div", null, h("span", null, k), h("span", { class: "mono", "data-stat": k }, v)));
+    if (m.hyperliquid !== true) row(m.marketCapKind === "fdv" ? "FDV" : "Market cap", m.marketCapUsd === null || m.marketCapUsd === undefined ? "—" : money(Number(m.marketCapUsd)));
+    row("24h volume", m.volume24hUsd === null || m.volume24hUsd === undefined ? "—" : money(Number(m.volume24hUsd)));
+    if (m.hyperliquid !== true) row("Liquidity (pool SOL)", m.liquidityUsd === null || m.liquidityUsd === undefined ? "—" : money(Number(m.liquidityUsd)));
+    row("Paper open interest", `${money(Number(m.oi?.long ?? 0))} long / ${money(Number(m.oi?.short ?? 0))} short`);
+    row("Max leverage", `${marketMaxLeverage(m)}x`);
+  }
+
+  /** The signed-out ticket's button: connect a wallet, or (wallet connected, no session yet) sign in. */
+  async function needWallet() {
+    if (signer.address()) { try { await signIn(signer); await refresh(); } catch (e) { setMsg(errMsg(e), true); } return; }
+    deps.onConnect?.();
   }
 
   function drawTicket() {
     longB.setAttribute("aria-pressed", String(side === "long")); shortB.setAttribute("aria-pressed", String(side === "short"));
     clear(gateBox);
-    const ok = gate(gateBox, signer, () => { void refresh(); drawTicket(); });
-    form.hidden = !ok; gateBox.hidden = ok;
-    if (!ok) return;
+    const ok = signedIn(signer);
+    // Signed out the page is a read-only preview: the market list, price, chart and About are public; the ticket is shown but locked.
+    // A wallet that is connected but has no session yet gets the sign-in card above it.
+    if (!ok && signer.address()) gate(gateBox, signer, () => { void refresh(); drawTicket(); });
+    gateBox.hidden = !gateBox.childElementCount;
+    form.hidden = false;
+    try { drawTicketBody(); } finally { lockTicket(ok); }
+  }
+  const PREVIEW_NOTE = "Preview: connect a wallet to place paper trades.";
+  /** Locks the ticket for a signed-out visitor: its fields are inert and the primary button says what to do instead. */
+  function lockTicket(ok: boolean) {
+    tkCard.toggleAttribute("inert", !ok); tkCard.classList.toggle("locked", !ok);
+    if (ok) { if (msg.textContent === PREVIEW_NOTE) msg.textContent = ""; return; }
+    closeB.hidden = true;
+    openB.disabled = false; openB.className = "cta ctal"; openB.title = "";
+    openB.textContent = signer.address() ? "Sign in to trade" : "Connect wallet to trade";
+    msg.className = "muted msg"; msg.textContent = PREVIEW_NOTE;
+  }
+  function drawTicketBody() {
     const showHome = !marketMint;
+    deps.onScreen?.(showHome);
     homeSlot.hidden = !showHome; marketView.hidden = showHome;
     if (showHome) { if (sheetEl.hidden && listView.parentElement !== homeSlot) homeSlot.append(listView); return; }
     const m = market;
-    drawHeader(); drawChartNow();
+    drawHeader(); drawChartNow(); drawAbout();
     extNote.hidden = !m || (m.external !== true && m.hyperliquid !== true); extNote.textContent = marketNote(m);
     const ul = unitLabel(decOf(m ?? hint));
     unitNote.textContent = `Prices in ${ul}.`;
@@ -641,7 +739,7 @@ export function createPaperUi(deps: PaperDeps) {
   }
   async function closePos(p: Json) {
     try {
-      const m = await paperApi.market(str(p.mint));
+      const m = await paperApi.market(str(p.mint), "5m");
       const fill = str(p.side === "long" ? m.fillQ64?.closeLong : m.fillQ64?.closeShort);
       const r = await paperApi.order({ mint: p.mint, side: p.side, action: "close", referencePriceQ64: fill, slippageBps: slippageBps(slip.value) });
       notify(r.status === "rejected" ? "The price moved outside your slippage limit. Nothing was taken." : `Closed (paper). Realised ${fmtSigned(r.realizedPnl)} USDC.`, r.status === "rejected");
@@ -652,7 +750,11 @@ export function createPaperUi(deps: PaperDeps) {
     clear(posBody);
     const all = asArr(account?.positions);
     deps.onChange?.();
-    if (!signedIn(signer) || !account) { posBody.append(h("div", { class: "pt-card" }, h("p", { class: "muted" }, "Connect a wallet to see your paper positions."))); return; }
+    if (!signedIn(signer) || !account) {
+      posBody.append(h("div", { class: "pt-card connect-card", id: "posConnect" }, h("h3", null, "Your paper positions"), h("p", { class: "muted" }, "Connect a wallet to open paper positions and see them here. You can browse every market without one."),
+        h("button", { class: "primary wide", onclick: () => void needWallet() }, signer.address() ? "Sign in" : "Connect to trade")));
+      return;
+    }
     // the market on screen first
     const sorted = [...all].sort((a, b) => Number(b.mint === marketMint) - Number(a.mint === marketMint));
     posBody.append(acctPos,
@@ -662,26 +764,37 @@ export function createPaperUi(deps: PaperDeps) {
   }
 
   // ---- data loop ------------------------------------------------------------------------------------------------
+  /** The market on screen from the server, with the candles of the chart's range. A 6 h / 24 h / 7 d chart re-reads its (big) candle list only every 30 s; between those the 3 s poll asks for the small 5 m answer, which carries the live price. */
+  async function fetchMarket(mint: string, force = false): Promise<Json | null> {
+    const want = tf, big = want === "6h" || want === "24h" || want === "7d";
+    const stale = force || !chart || chart.mint !== mint || chart.tf !== want || Date.now() - chart.at > 30_000;
+    const range: Tf = big && !stale ? "5m" : want;
+    const m = await paperApi.market(mint, range).catch(() => null);
+    if (m && range === want && mint === marketMint) chart = { mint, tf: want, at: Date.now(), candles: m.candles };
+    return m;
+  }
   async function refresh() {
-    if (!signedIn(signer)) { account = null; orders = []; closedTrades = []; market = null; drawAccount(); drawTicket(); drawPositions(); return; }
+    const ok = signedIn(signer);
+    if (!ok) { account = null; orders = []; closedTrades = []; }
     try {
-      account = await paperApi.account();
-      orders = asArr((await paperApi.orders().catch(() => ({ orders: [] }))).orders);
-      closedTrades = asArr((await paperApi.trades(40).catch(() => ({ trades: [] }))).trades).filter((t) => t.kind === "close" || t.kind === "reduce" || t.kind === "liquidation" || t.kind === "adl").slice(0, 10);
+      if (ok) {
+        account = await paperApi.account();
+        orders = asArr((await paperApi.orders().catch(() => ({ orders: [] }))).orders);
+        closedTrades = asArr((await paperApi.trades(40).catch(() => ({ trades: [] }))).trades).filter((t) => t.kind === "close" || t.kind === "reduce" || t.kind === "liquidation" || t.kind === "adl").slice(0, 10);
+      }
       const mint = currentMint(); marketMint = mint;
-      market = mint ? await paperApi.market(mint).catch(() => null) : null;
-      noteMarket(market);
+      market = mint ? await fetchMarket(mint) : null;
       if (!mint && visible && !document.hidden) void runSearch();
     } catch (e) { setMsgIfIdle(errMsg(e)); }
     drawAccount(); drawTicket(); drawPositions();
   }
   /** A lighter 3 s poll of just the open market, so its price and chart move between the 5 s full refreshes. */
-  async function pollMarket() {
+  async function pollMarket(force = false) {
     const mint = marketMint;
-    if (!visible || document.hidden || !mint || !signedIn(signer) || busy) return;
-    const m = await paperApi.market(mint).catch(() => null);
+    if (!visible || document.hidden || !mint || busy) return;
+    const m = await fetchMarket(mint, force);
     if (!m || mint !== marketMint || busy) return;
-    market = m; noteMarket(m); drawTicket();
+    market = m; drawTicket();
   }
   function loop() {
     window.clearTimeout(timer);
@@ -692,23 +805,32 @@ export function createPaperUi(deps: PaperDeps) {
     const main = deps.getMint();
     if (main !== lastMain) { lastMain = main; picked = null; }
     const m = currentMint();
-    if (m !== marketMint) { marketMint = m; market = null; drawTicket(); drawPositions(); void refresh(); } };
+    if (m !== marketMint) { marketMint = m; market = null; chart = null; drawTicket(); drawPositions(); void refresh(); } };
 
   // ---- Leaders / Vault / stats ----------------------------------------------------------------------------------
   let lbMetric = "pnl", lbSeason = "current";
   /** `section` picks one screen ("leaders" or "vault", which also holds the stats); with none, all of them are stacked (the full app's Paper tab). */
   async function tabView(box: HTMLElement, live: () => boolean, again: () => void, section?: "leaders" | "vault") {
     if (!section) box.append(h("div", { class: "sh" }, h("h2", null, "Paper"), paperBadge()), h("p", { class: "warn" }, "Paper trading only. No deposits, no prizes."));
-    if (!gate(box, signer, again)) return;
+    // The leaderboard is public: signed out, the Leaders screen shows it without an account. The vault needs a wallet.
+    const anon = !signedIn(signer) && section === "leaders";
+    if (!anon) {
+      if (section === "vault" && !signedIn(signer) && !signer.address()) {
+        box.append(h("div", { class: "card pt-card connect-card", id: "vaultConnect" }, h("h3", null, "Paper vault"), h("p", { class: "muted" }, "Connect a wallet to deposit paper USDC into the vault and see its stats."),
+          h("button", { class: "primary wide", onclick: () => void needWallet() }, "Connect wallet")));
+        return;
+      }
+      if (!gate(box, signer, again)) return;
+    }
     const out = h("p", { class: "muted small", role: "status" });
     const act = (f: () => Promise<unknown>, ok: string) => async () => { try { await f(); out.className = "muted small"; out.textContent = ok; toast(ok); } catch (e) { out.className = "err small"; out.textContent = errMsg(e); } if (live()) { clear(box); again(); } };
     const wantLb = section !== "vault", wantVault = section !== "leaders";
     const [lp, stats, board, acc, seasons] = await Promise.all([
       wantVault ? paperApi.lp() : Promise.resolve({} as Json), wantVault ? paperApi.stats() : Promise.resolve({} as Json),
       wantLb ? paperApi.leaderboard(lbMetric, lbSeason).catch(() => paperApi.leaderboard(lbMetric, "all")) : Promise.resolve({} as Json),
-      paperApi.account(), wantLb ? paperApi.seasons().catch(() => ({}) as Json) : Promise.resolve({} as Json)]);
+      anon ? Promise.resolve({} as Json) : paperApi.account(), wantLb ? paperApi.seasons().catch(() => ({}) as Json) : Promise.resolve({} as Json)]);
     if (!live()) return;
-    if (wantVault) box.append(h("div", { class: "strip pt-card flat" }, stripCell("Equity", fmtUsd(acc.equity), "equity"), stripCell("Cash", fmtUsd(acc.cash), "cash"), stripCell("PnL", h("span", { class: cls(acc.pnl) }, fmtSigned(acc.pnl)), "pnl")));
+    if (wantVault && !anon) box.append(h("div", { class: "strip pt-card flat" }, stripCell("Equity", fmtUsd(acc.equity), "equity"), stripCell("Cash", fmtUsd(acc.cash), "cash"), stripCell("PnL", h("span", { class: cls(acc.pnl) }, fmtSigned(acc.pnl)), "pnl")));
     box.append(out);
 
     if (wantVault) {

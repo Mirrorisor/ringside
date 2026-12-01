@@ -75,7 +75,7 @@ test("loads: paper-only banner, no launch / spot / real-perps UI, no console err
   await page.getByRole("button", { name: "Connect wallet" }).waitFor();
   await page.getByRole("heading", { name: "Connect a wallet to start paper trading" }).waitFor();
   assert.equal(await page.getByText("Paper perp tab").count(), 0, "no stale \"(Paper perp tab)\" copy");
-  assert.deepEqual(s.external.filter((u) => !/fonts\.(googleapis|gstatic)\.com/.test(u)), [], "no request leaves the page's own origin except the font stylesheet");
+  assert.deepEqual(s.external.filter((u) => !/fonts\.(googleapis|gstatic)\.com|^https:\/\/img\.ringside\.test\//.test(u)), [], "no request leaves the page's own origin except the font stylesheet and token logos (<img> only)");
   await finish();
 });
 
@@ -373,6 +373,115 @@ test("Android Chrome: Mobile Wallet Adapter registers as a wallet that can sign 
 
 // -------------------------------------------------------------------------------------------------------------------
 // Phone layout (390x844, touch, iPhone UA): no horizontal overflow in any state, the primary action and the tab bar always reachable.
+test("signed out: markets with prices, a chart and an About card; the ticket is locked and says Connect wallet to trade", async () => {
+  const { page } = s;
+  // the logo host answers with a real (tiny) image; every other host is stubbed by the session
+  await page.route("https://img.ringside.test/**", (r) => r.fulfill({ status: 200, contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#c64"/></svg>' }));
+  await open();
+  // the public list: real rows with a name, market cap / volume, a price and a change (a dash while there is no history)
+  const rows = page.locator("#paperBox [role=listitem] button.mrow");
+  await rows.first().waitFor({ timeout: TMO });
+  const txt = await page.locator("#paperBox [role=list]").innerText();
+  for (const t of ["RING", "Ringside Cat", "POOLY", "BTC", "ETH"]) assert.match(txt, new RegExp(t));
+  assert.match(txt, /MC \$3\.90M/); assert.match(txt, /Vol \$310\.5K/); assert.match(txt, /Vol \$2\.00B/);
+  const ringRow = rows.filter({ hasText: "RING" }).first();
+  await ringRow.locator(".rp").getByText(/SOL$/).waitFor({ timeout: TMO });
+  assert.match(await rows.filter({ hasText: "BTC" }).first().locator(".rp").innerText(), /^\$65,000\.00$/);
+  // 24 h change: Hyperliquid's own (mark against prevDayPx; the fixture's prevDayPx equals the mark), a dash where there is no history yet
+  assert.match(await rows.filter({ hasText: "BTC" }).first().locator(".chg").innerText(), /^(0\.00%|\+0\.00%|—|[+−]\d)/);
+  assert.equal((await ringRow.locator(".chg").innerText()).trim(), "—");
+  assert.equal(await page.locator("#paperBox .mrow .strip, #paperBox .home > .strip:not([hidden])").count(), 0, "no account strip when signed out");
+  // token logos are <img> with a no-referrer policy, lazy, and fall back to the letters when they fail to load
+  const img = ringRow.locator("img.tav-img");
+  assert.equal(await img.count(), 1); assert.equal(await img.getAttribute("referrerpolicy"), "no-referrer"); assert.equal(await img.getAttribute("loading"), "lazy"); assert.equal(await img.getAttribute("decoding"), "async");
+  assert.match(await img.getAttribute("src"), /^https:\/\/img\.ringside\.test\//);
+  await img.evaluate((i) => i.dispatchEvent(new Event("error")));
+  assert.equal(await ringRow.locator("img.tav-img").count(), 0, "a logo that fails to load is removed: the letter avatar stays");
+  assert.equal(await rows.filter({ hasText: "POOLY" }).first().locator("img").count(), 0, "no logo, no <img>");
+
+  // a market screen: price, change, chart with 5 ranges, About
+  await rows.filter({ hasText: "RING" }).first().click();
+  await page.locator("#pPrice").getByText(/SOL$/).waitFor({ timeout: TMO });
+  assert.deepEqual(await page.locator(".tfs button").allInnerTexts(), ["5m", "1h", "6h", "24h", "7d"]);
+  assert.equal(await page.locator(".tfs button[aria-pressed=true]").innerText(), "24h");
+  await page.locator(".chart-cv").waitFor();
+  const about = page.locator("#pAbout");
+  await about.waitFor({ state: "visible", timeout: TMO });
+  assert.match(await about.innerText(), /About Ringside Cat/); assert.match(await about.innerText(), /mascot of the Ringside launchpad/);
+  assert.equal(await page.locator("#pAboutDesc").evaluate((e) => getComputedStyle(e).webkitLineClamp), "3", "collapsed to 3 lines");
+  await page.getByRole("button", { name: "Show more" }).click();
+  assert.equal(await page.locator("#pAboutDesc").evaluate((e) => getComputedStyle(e).display), "block");
+  await page.getByRole("button", { name: "Show less" }).waitFor();
+  const links = about.locator("a.lnk");
+  assert.deepEqual(await links.allInnerTexts(), ["Website", "X", "Telegram", "Discord"]);
+  for (const a of await links.all()) { assert.equal(await a.getAttribute("target"), "_blank"); assert.equal(await a.getAttribute("rel"), "noopener noreferrer nofollow"); assert.match(await a.getAttribute("href"), /^https:\/\//); }
+  assert.equal(await links.nth(1).getAttribute("href"), "https://x.com/ringsidecat"); assert.equal(await links.nth(2).getAttribute("href"), "https://t.me/ringsidecat_chat");
+  const st = await about.locator(".about-stats").innerText();
+  assert.match(st, /Market cap\s*\$3\.90M/); assert.match(st, /24h volume\s*\$310\.5K/); assert.match(st, /Liquidity \(pool SOL\)\s*\$/); assert.match(st, /Paper open interest/); assert.match(st, /Max leverage\s*\d+x/);
+  // the 5 m / 24 h chips load server candles; a Solana pool's history is short, and the page says since when
+  await page.locator(".tfs button", { hasText: "7d" }).click();
+  await page.locator("#pSince").getByText(/^History since /).waitFor({ timeout: TMO });
+
+  // the ticket is visible but locked; its button says what to do
+  const cta = page.locator("#pAction");
+  assert.equal((await cta.innerText()).trim(), "Connect wallet to trade");
+  assert.equal(await cta.isEnabled(), true);
+  assert.equal(await page.locator("#paperTicket .tk").evaluate((e) => e.hasAttribute("inert")), true, "the ticket form is inert");
+  assert.equal(await page.locator("#pCol").isVisible(), true);
+  // a Hyperliquid market has a real 7 d chart at once (backfilled), a name and no market cap row
+  await page.locator("#pMarketBtn").click();
+  await page.locator("#pSearch").fill("BTC");
+  await page.locator("#paperBox [role=listitem] button", { hasText: "BTC" }).first().click();
+  await page.locator("#pAbout").getByText(/About Bitcoin/).waitFor({ timeout: TMO });
+  await page.locator(".tfs button", { hasText: "7d" }).click();
+  await page.waitForTimeout(800);
+  assert.equal(await page.locator("#pSince").innerText(), "", "majors have the whole range, no 'history since'");
+  assert.doesNotMatch(await page.locator("#pAbout .about-stats").innerText(), /Market cap/);
+  const png = await page.locator(".chart-cv").evaluate((c) => { const g = c.getContext("2d"), d = g.getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++; return n; });
+  assert.ok(png > 800, `the chart drew a line and area (${png} painted pixels)`);
+  assert.match(await page.locator("#pChg").innerText(), /^[+−]?\d+\.\d\d%$/);
+  // the Connect button runs the connect flow (the one test wallet connects at once), then asks for the free signature
+  assert.equal((await s.walletCalls()).signMessage, 0, "nothing was signed while browsing");
+  await cta.click();
+  await page.getByRole("button", { name: /^Sign in as/ }).waitFor({ timeout: TMO });
+  assert.equal((await s.walletCalls()).signMessage, 0, "connecting is not signing");
+  await page.getByRole("button", { name: /^Sign in as/ }).click();
+  await page.locator("#paperTicket .mview [data-acct=cash]").first().getByText(/\d/).waitFor({ timeout: TMO });
+  await page.locator("#pAction", { hasText: /^(Long|Increase long) BTC/ }).waitFor({ timeout: TMO });
+  assert.equal(await page.locator("#paperTicket .tk").evaluate((e) => e.hasAttribute("inert")), false, "unlocked once signed in");
+  await finish();
+});
+
+test("signed out: Positions asks to connect, Leaders shows the public board, Vault asks to connect; the public API needs no token", async () => {
+  await s.ctx.close();
+  s = await newSession(browser, stack, newWallet(), { userAgent: UA_IPHONE, viewport: { width: 390, height: 844 }, isMobile: true });
+  const { page } = s;
+  // a player with 2 closed trades, so the public leaderboard has a row
+  const mk = (q) => stack.svc.markets({ q }).markets[0], w = newWallet().wallet;
+  for (let i = 0; i < 2; i++) {
+    await stack.svc.order(w, { mint: mk("RING").mint, side: 0, action: "open", collateral: 20_000_000n, sizeUsd: 30_000_000n, referencePriceQ64: BigInt(mk("RING").fillQ64.openLong), slippageBps: 100 });
+    await stack.svc.order(w, { mint: mk("RING").mint, side: 0, action: "close", referencePriceQ64: BigInt(mk("RING").fillQ64.closeLong), slippageBps: 100 });
+  }
+  const reqs = [];
+  page.on("request", (r) => { if (/\/social\/paper\//.test(r.url())) reqs.push(r); });
+  await open();
+  await page.locator("#paperBox .mrow").first().waitFor({ timeout: TMO });
+  await page.getByRole("button", { name: "Positions", exact: true }).click();
+  await page.locator("#posConnect").getByText(/Connect a wallet to open paper positions/).waitFor({ timeout: TMO });
+  await page.getByRole("button", { name: "Leaders", exact: true }).click();
+  await page.locator("#social .lrow").first().waitFor({ timeout: TMO });
+  assert.match(await page.locator("#social").innerText(), /Paper leaderboard/);
+  assert.equal(await page.locator("#social .me-pin").count(), 0);
+  await page.getByRole("button", { name: "Vault", exact: true }).click();
+  await page.locator("#vaultConnect").getByText(/Connect a wallet to deposit paper USDC/).waitFor({ timeout: TMO });
+  await page.locator("#vaultConnect").getByRole("button", { name: "Connect wallet" }).click();
+  await page.getByRole("button", { name: /^Sign in as/ }).waitFor({ timeout: TMO }).catch(() => {});
+  const paths = [...new Set(reqs.map((r) => new URL(r.url()).pathname.replace(/\/markets\/[^/]+$/, "/markets/:id")))].sort();
+  assert.ok(paths.every((p) => /\/paper\/(status|markets|markets\/:id|leaderboard|seasons|account|orders|trades|lp|stats)$/.test(p)), paths.join(", "));
+  assert.ok(reqs.filter((r) => /\/paper\/(markets|leaderboard|seasons)/.test(r.url())).every((r) => !r.headers().authorization), "the public calls carry no token");
+  await finish();
+});
+
 test("phone 390px: no horizontal overflow in any state, primary action and tab bar stay on screen", async () => {
   await s.ctx.close();
   s = await newSession(browser, stack, newWallet(), { userAgent: UA_IPHONE, viewport: { width: 390, height: 844 }, isMobile: true });
@@ -392,7 +501,21 @@ test("phone 390px: no horizontal overflow in any state, primary action and tab b
   assert.match(viewport, /width=device-width/); assert.match(viewport, /initial-scale=1/); assert.match(viewport, /viewport-fit=cover/);
   await page.getByRole("heading", { name: "Connect a wallet to start paper trading" }).waitFor({ timeout: TMO });
   await overflow("signed out");
-  await page.getByRole("button", { name: "Connect wallet" }).click();
+  await page.locator("#paperBox .mrow").first().waitFor({ timeout: TMO });
+  await overflow("signed out, market list");
+  await page.locator("#paperBox [role=listitem] button", { hasText: "RING" }).first().click();
+  await page.locator("#pAbout").waitFor({ state: "visible", timeout: TMO });
+  await overflow("signed out, market screen with About");
+  await page.locator("#pAbout .about-desc").scrollIntoViewIfNeeded();
+  await page.getByRole("button", { name: "Show more" }).click();
+  await overflow("signed out, About expanded");
+  const cta = page.locator("#pAction");
+  await onScreen(cta, "Connect wallet to trade");
+  await page.locator("#pMarketBtn").click(); // back to the list through the sheet
+  await page.getByRole("dialog", { name: "Choose a market" }).getByRole("button", { name: "Close" }).click();
+  await page.locator("[aria-label='Back to the market list']").click();
+  await page.locator("#paperBox .mrow").first().waitFor({ timeout: TMO });
+  await page.getByRole("button", { name: "Connect wallet", exact: true }).click();
   await page.getByRole("button", { name: /^Sign in as/ }).click();
   await page.locator("#paperTicket [data-acct=cash]").first().getByText(/\d/).waitFor({ timeout: TMO }).catch(() => {});
   // home: the market list is the landing screen

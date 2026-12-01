@@ -5,6 +5,9 @@
  */
 import * as E from "./engine.js";
 import { EngineError, type Clock, type Market, type Position, type PriceView, type Side, type Vault } from "./engine.js";
+import { backfillHl, type BackfillOptions } from "./hlbackfill.js";
+import { HL_SOLANA_MINTS, hlDisplayName, type TokenInfoService } from "./tokeninfo.js";
+import { PriceHistory, fraction, DAY_MS, MINUTE_MS, type Candle } from "./history.js";
 import { initialPriceQ64, type CachedQuote, type PriceCache, type SolUsd } from "./prices.js";
 import { CLOSING, type AccountRow, type LimitOrderRow, type PaperStore, type PositionRow, type TradeKind, type TradeRow, type TradeTrigger } from "./store.js";
 import { DEFAULT_SEASON_DAYS, defaultSeasonConfig, listSeasons, resolveSeason, seasonWindow, type SeasonConfig } from "./seasons.js";
@@ -75,6 +78,11 @@ const priceUsd = (q64: bigint): number => Number(q64) / 2 ** 64;
 const pf = (name: string, q: bigint | null, quote: Quote, dec = 6): Record<string, number | null> =>
   quote === "usd" ? { [`${name}Sol`]: null, [`${name}Usd`]: q === null ? null : priceUsd(q) } : { [`${name}Sol`]: q === null ? null : priceSol(q, dec) };
 
+/** Most markets in the anonymous list snapshot. */
+const PUBLIC_MARKETS = 1_000;
+export const HISTORY_RANGES = { "5m": 5 * MINUTE_MS, "1h": 60 * MINUTE_MS, "6h": 6 * 60 * MINUTE_MS, "24h": DAY_MS, "7d": 7 * DAY_MS } as const;
+export type HistoryRange = keyof typeof HISTORY_RANGES;
+
 export interface OrderRequest {
   mint: string; side: Side; action: "open" | "increase" | "reduce" | "close";
   collateral?: bigint; sizeUsd?: bigint;
@@ -103,6 +111,12 @@ export interface ServiceOptions {
   network?: "mainnet" | "devnet"; log?: (msg: string) => void;
   /** Per-provider RPC health for /paper/status. */
   rpcStatus?: () => unknown;
+  /** Price history knobs (history.ts): how often changed candles are written to SQLite (default 60 s), and the market bound (default 200). */
+  history?: { flushMs?: number; maxMarkets?: number };
+  /** Logos, descriptions, links, market cap and volume from GeckoTerminal (tokeninfo.ts); omitted: markets carry none of it. */
+  tokenInfo?: TokenInfoService;
+  /** Backfill Hyperliquid markets' history from HL's candleSnapshot, once each per start (hlbackfill.ts); omitted: off. */
+  hlBackfill?: BackfillOptions;
 }
 export interface CrankReport { markets: number; liquidations: number; adls: number; errors: number; skipped: number; triggers: number; limitFills: number; expired: number }
 
@@ -112,9 +126,17 @@ export class PaperService {
   private network: "mainnet" | "devnet" | undefined;
   private cranking = false;
   private rpcStatusFn: (() => unknown) | undefined;
+  /** 1-minute mark candles per market (24 h), see history.ts. */
+  readonly history: PriceHistory;
+  /** Per market, the quote fetch that was last recorded (one history tick per fresh quote). */
+  private recorded = new Map<string, number>();
+  private tokenInfo: TokenInfoService | undefined; private hlBackfill: BackfillOptions | undefined;
+  private backfilled = new Set<string>(); private backfilling = false;
   constructor(o: ServiceOptions) {
-    this.store = o.store; this.cache = o.cache; this.now = o.now ?? Date.now; this.network = o.network; this.log = o.log ?? (() => {}); this.rpcStatusFn = o.rpcStatus;
+    this.store = o.store; this.cache = o.cache; this.now = o.now ?? Date.now; this.network = o.network; this.log = o.log ?? (() => {}); this.rpcStatusFn = o.rpcStatus; this.tokenInfo = o.tokenInfo; this.hlBackfill = o.hlBackfill;
     this.cfg = { ...DEFAULT_CONFIG, ...o.config };
+    this.history = new PriceHistory({ store: o.store, now: () => this.now(), flushMs: o.history?.flushMs, maxMarkets: o.history?.maxMarkets, log: this.log });
+    try { this.history.load(); } catch (e) { this.log(`[paper] price history not loaded: ${(e as Error).message}`); }
     this.store.tx(() => this.vault()); // seeds the vault on first start
   }
   /** PAPER_CAP_MULT as the engine's bigint multiplier. */
@@ -222,15 +244,47 @@ export class PaperService {
   }
 
   // ---- markets ----
-  /** Read-only market view for one quoted token. */
-  private marketView(q: CachedQuote, vault: Vault, m: Market | null, wallet?: string) {
+  /** The market a read-only view prices from: the stored one, or a fresh one shaped like what the first trade would create. */
+  private priceMarket(q: CachedQuote, m: Market | null): Market {
     const t = q.quote, clock = this.clock(q.slot);
-    const dec = t.external?.decimals ?? 6, quote = quoteOf(t, m);
     const tier = m?.tier ?? (t.hl ? E.TIER_MAJORS : t.migrated || t.external ? 1 : 0);
     const mm = m ?? (t.external || t.hl ? this.externalMarket(t, q.slot) : E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) }));
     mm.tier = tier;
     if (t.hl?.delisted) mm.reduceOnly = true;
     if (!m && t.migrated) { mm.gradPriceQ64 = (t.virtualSol << 64n) / (t.virtualTokens || 1n); mm.bandAnchorQ64 = mm.gradPriceQ64; }
+    return mm;
+  }
+  /** The mint whose GeckoTerminal data a market shows: itself for a Solana token, the Solana-native coin's mint for a Hyperliquid one (SOL, JUP, ...), else none. */
+  private infoMint(t: CachedQuote["quote"]): string | null { return t.hl ? HL_SOLANA_MINTS[t.hl.name] ?? null : t.mint; }
+  /** Display data (all public, none of it prices anything): name, logo, market cap, 24 h volume, liquidity. */
+  private display(t: CachedQuote["quote"], vault: Vault) {
+    const im = this.infoMint(t), e = im ? this.tokenInfo?.peek(im) : null, info = e?.info ?? null, mk = e?.market ?? null;
+    const cap = mk?.marketCapUsd ?? mk?.fdvUsd ?? null;
+    const liq = !t.hl && t.view.solReserve > 0n && vault.solUsdE6 > 0n ? Number(t.view.solReserve) * Number(vault.solUsdE6) / 1e15 : null;
+    return {
+      name: t.hl ? hlDisplayName(t.hl.name) : t.name || info?.name || t.symbol, imageUrl: info?.imageUrl ?? null,
+      marketCapUsd: t.hl ? null : cap, marketCapKind: t.hl || cap === null ? null : mk?.marketCapUsd != null ? "mcap" as const : "fdv" as const,
+      volume24hUsd: t.hl ? t.hl.dayNtlVlm : mk?.volume24hUsd ?? null, liquidityUsd: liq,
+    };
+  }
+  /** Queues the display data of these markets for the rate-limited fetcher (never waits for it). */
+  private touchInfo(ts: CachedQuote["quote"][], urgent = false) {
+    if (this.tokenInfo) this.tokenInfo.touch(ts.map((t) => this.infoMint(t)).filter((m): m is string => !!m), urgent);
+  }
+  /** 1 h and 24 h change of the mark as fraction strings (null: not enough history yet). A Hyperliquid market's 24 h change is its mark against HL's own prevDayPx. */
+  private changes(t: CachedQuote["quote"], mark: bigint): { change1h: string | null; change24h: string | null } {
+    const now = this.now();
+    const prev = t.hl?.prevDayPxQ64;
+    return {
+      change1h: this.history.change(t.mint, 60 * MINUTE_MS, mark, now),
+      change24h: prev && prev > 0n ? fraction(mark, prev) : this.history.change(t.mint, DAY_MS, mark, now),
+    };
+  }
+  /** Read-only market view for one quoted token. */
+  private marketView(q: CachedQuote, vault: Vault, m: Market | null, wallet?: string) {
+    const t = q.quote, clock = this.clock(q.slot);
+    const dec = t.external?.decimals ?? 6, quote = quoteOf(t, m);
+    const mm = this.priceMarket(q, m), tier = mm.tier;
     const qt = E.quote(vault, mm, t.view, clock, this.capMult());
     const age = this.now() - q.fetchedMs;
     const stale = age > this.cache.maxStaleMs;
@@ -244,7 +298,7 @@ export class PaperService {
     if (qt.reduceOnly) reasons.push("reduce_only");
     if (vault.paused) reasons.push("paused");
     return {
-      paper: true as const, mint: t.mint, name: t.name, symbol: t.symbol, tier, creator: t.creator, curveComplete: t.complete, graduated: t.migrated,
+      paper: true as const, mint: t.mint, ...this.display(t, vault), symbol: t.symbol, tier, creator: t.creator, curveComplete: t.complete, graduated: t.migrated,
       markQ64: q64str(qt.mark), spotQ64: q64str(qt.spot), twapQ64: q64str(t.view.twap), ...pf("price", qt.mark, quote, dec), ...pf("spot", qt.spot, quote, dec), quote,
       fillQ64: { openLong: q64str(qt.fill.openLong), openShort: q64str(qt.fill.openShort), closeLong: q64str(qt.fill.closeLong), closeShort: q64str(qt.fill.closeShort) },
       limits: { maxLeverage: Number(E.effectiveMaxLeverage(tier, t.view)), maintenanceBps: Number(E.tierParams(tier).maintenanceBps), feeBps: Number(E.tierParams(tier).feeBps),
@@ -257,19 +311,41 @@ export class PaperService {
       ...(t.external ? { external: true as const, venue: t.external.venue, pool: t.external.pool, decimals: t.external.decimals } : {}),
       ...(t.hl ? { hyperliquid: true as const, hl: { name: t.hl.name, maxLeverage: t.hl.maxLeverage, delisted: t.hl.delisted, openInterestUsd: usd(t.hl.oiUsd), dayNtlVlm: t.hl.dayNtlVlm } } : {}),
       ...(wallet ? { room: this.roomView(wallet, t, vault, mm, clock) } : {}),
+      ...this.changes(t, qt.mark),
       reasons, quoteAgeMs: age, slot: q.slot.toString(), solUsd: vault.solUsdE6 > 0n ? usd(vault.solUsdE6) : null,
     };
   }
+  /** The listed markets, most liquid first (`q` matches mint, symbol or name). */
+  private listed(q?: string): CachedQuote[] {
+    const needle = (q ?? "").toLowerCase();
+    let list = this.cache.list().filter((c) => c.fetchedMs > -Infinity);
+    if (needle) list = list.filter((c) => c.quote.symbol.toLowerCase().includes(needle) || c.quote.name.toLowerCase().includes(needle) || c.quote.mint === q || (!!c.quote.hl && (needle === "hyperliquid" || needle === "hl")));
+    list.sort((a, b) => (a.quote.view.solReserve === b.quote.view.solReserve ? (a.quote.mint < b.quote.mint ? -1 : 1) : a.quote.view.solReserve > b.quote.view.solReserve ? -1 : 1));
+    return list;
+  }
   markets(opts: { q?: string; limit?: number; offset?: number } = {}) {
     const vault = this.store.tx(() => this.vault());
-    const needle = (opts.q ?? "").toLowerCase();
-    let list = this.cache.list().filter((c) => c.fetchedMs > -Infinity);
-    if (needle) list = list.filter((c) => c.quote.symbol.toLowerCase().includes(needle) || c.quote.name.toLowerCase().includes(needle) || c.quote.mint === opts.q || (!!c.quote.hl && (needle === "hyperliquid" || needle === "hl")));
-    list.sort((a, b) => (a.quote.view.solReserve === b.quote.view.solReserve ? (a.quote.mint < b.quote.mint ? -1 : 1) : a.quote.view.solReserve > b.quote.view.solReserve ? -1 : 1));
-    const total = list.length;
+    const list = this.listed(opts.q), total = list.length;
     const page = list.slice(opts.offset ?? 0, (opts.offset ?? 0) + (opts.limit ?? 100));
+    this.touchInfo(page.map((c) => c.quote));
     return { paper: true as const, total, markets: page.map((c) => this.marketView(c, vault, this.store.getMarket(c.quote.mint))) };
   }
+  /** Fields of a market view that are not for anonymous callers: engine internals and per-user data (`room` is only ever added for a signed-in wallet). */
+  private static PRIVATE_FIELDS = ["room", "creator", "pool", "slot", "solUsd", "budget", "budgetUsedBps", "fundingIndex", "creatorFeesAccrued", "creatorFeesToLp", "capMult", "capScale"] as const;
+  static publicView<T extends Record<string, unknown>>(v: T): Omit<T, (typeof PaperService.PRIVATE_FIELDS)[number]> {
+    const o: Record<string, unknown> = { ...v };
+    for (const k of PaperService.PRIVATE_FIELDS) delete o[k];
+    return o as never;
+  }
+  /** Every listed market (up to PUBLIC_MARKETS), most liquid first, as public rows: one build serves any number of anonymous list requests (routes.ts caches it for a few seconds). */
+  publicSnapshot(): { total: number; rows: ReturnType<typeof PaperService.publicView>[] } {
+    const vault = this.store.tx(() => this.vault());
+    const list = this.listed();
+    this.touchInfo(list.slice(0, PUBLIC_MARKETS).map((c) => c.quote));
+    return { total: list.length, rows: list.slice(0, PUBLIC_MARKETS).map((c) => PaperService.publicView(this.marketView(c, vault, this.store.getMarket(c.quote.mint)))) };
+  }
+  /** Is this a listed market with a price read? (Anonymous detail never makes the cache read an unknown address.) */
+  hasMarket(mint: string): boolean { const c = this.cache.get(mint); return !!c && c.fetchedMs > -Infinity; }
   /** What `wallet` can still open on each side here (engine `openRoom`), sizes as USDC strings. */
   private roomView(wallet: string, t: CachedQuote["quote"], vault: Vault, mm: Market, clock: Clock) {
     const one = (side: Side) => {
@@ -279,11 +355,50 @@ export class PaperService {
     };
     return { long: one(0), short: one(1) };
   }
-  async marketDetail(mint: string, wallet?: string) {
+  /** One market with its 1-minute candles of the last `range` (1h default, or 24h): `candles: [[tMs, open, high, low, close], ...]`, prices Q64 strings in the market's own unit. */
+  async marketDetail(mint: string, wallet?: string, range: HistoryRange = "1h") {
     const q = await this.cache.fresh(mint) ?? this.cache.get(mint);
     if (!q || q.fetchedMs === -Infinity) throw err(404, "unknown_market", "Unknown token.");
-    return this.store.tx(() => { const vault = this.vault(); this.applySol(vault, null); return this.marketView(q, vault, this.store.getMarket(mint), wallet); });
+    const view = this.store.tx(() => { const vault = this.vault(); this.applySol(vault, null); return this.marketView(q, vault, this.store.getMarket(mint), wallet); });
+    if (q.quote.hl?.prevDayPxQ64) this.history.setBase(mint, q.quote.hl.prevDayPxQ64);
+    this.touchInfo([q.quote], true);
+    const inf = this.tokenInfo?.peek(this.infoMint(q.quote) ?? "")?.info ?? null;
+    const cs: Candle[] = this.history.candles(mint, HISTORY_RANGES[range], this.now());
+    return { ...view, info: { description: inf?.description ?? "", websites: inf?.websites ?? [], twitter: inf?.twitter ?? null, telegram: inf?.telegram ?? null, discord: inf?.discord ?? null },
+      range, candleMinutes: HISTORY_RANGES[range] > DAY_MS ? 15 : 1, candles: cs.map((c) => [c.t, q64str(c.o), q64str(c.h), q64str(c.l), q64str(c.c)] as [number, string, string, string, string]) };
   }
+  /** Records each market's mark once per fresh quote (called by the crank) and flushes changed candles to SQLite when due. Never throws. */
+  private recordHistory() {
+    try {
+      const now = this.now(), vault = this.store.tx(() => this.vault());
+      for (const c of this.cache.list()) {
+        const mint = c.quote.mint;
+        if (c.fetchedMs === -Infinity || now - c.fetchedMs > this.cache.maxStaleMs || this.recorded.get(mint) === c.fetchedMs) continue;
+        try {
+          const mark = E.quote(vault, this.priceMarket(c, this.store.getMarket(mint)), c.quote.view, this.clock(c.slot), this.capMult()).mark;
+          this.history.record(mint, mark, Math.min(c.fetchedMs, now));
+          this.recorded.set(mint, c.fetchedMs);
+          if (c.quote.hl?.prevDayPxQ64) this.history.setBase(mint, c.quote.hl.prevDayPxQ64);
+        } catch { /* one market that cannot be priced is skipped */ }
+      }
+      this.history.flush(now);
+      this.startBackfill();
+    } catch (e) { this.log(`[paper] price history: ${(e as Error).message}`); }
+  }
+  /** Backfills every Hyperliquid market not yet done this run, in the background, one request at a time (hlbackfill.ts). */
+  private startBackfill() {
+    const o = this.hlBackfill;
+    if (!o || this.backfilling) return;
+    const mints = this.cache.list().filter((c) => c.quote.hl && !this.backfilled.has(c.quote.mint)).map((c) => c.quote.mint);
+    if (!mints.length) return;
+    for (const m of mints) this.backfilled.add(m);
+    this.backfilling = true;
+    backfillHl(this.history, mints, { ...o, nowMs: o.nowMs ?? (() => this.now()), log: o.log ?? this.log }).catch(() => 0).finally(() => { this.backfilling = false; });
+  }
+  /** Resolves when a running backfill is done (tests). */
+  async backfillIdle(): Promise<void> { while (this.backfilling) await new Promise((r) => setTimeout(r, 5)); }
+  /** Writes every candle that is not stored yet (the crank does it every minute; call it when stopping). */
+  flushHistory() { try { this.history.flush(this.now(), true); } catch (e) { this.log(`[paper] price history flush: ${(e as Error).message}`); } }
 
   // ---- positions ----
   private positionView(r: PositionRow, vault: Vault) {
@@ -639,7 +754,8 @@ export class PaperService {
   async crank(): Promise<CrankReport> {
     const report: CrankReport = { markets: 0, liquidations: 0, adls: 0, errors: 0, skipped: 0, triggers: 0, limitFills: 0, expired: 0 };
     const watch = this.store.tx(() => { report.expired = this.expireDue(); return [...new Set([...this.store.exposedMints(), ...this.store.openOrderMints()])].sort(); });
-    await this.cache.refresh(watch);
+    // Hyperliquid quotes come from the poll already in memory (no request), so they are re-read every crank: that is what gives their history a tick a crank.
+    await this.cache.refresh([...watch, ...this.cache.list().filter((c) => c.quote.hl).map((c) => c.quote.mint)]);
     const sol = await this.cache.solUsd();
     this.store.tx(() => { const v = this.vault(); this.applySol(v, sol); this.store.putVault(v); });
     for (const mint of watch) {
@@ -647,6 +763,7 @@ export class PaperService {
       if (!q || q.fetchedMs === -Infinity || this.now() - q.fetchedMs > this.cache.maxStaleMs) { report.skipped++; continue; }
       try { this.store.tx(() => this.crankMarket(q, report)); report.markets++; } catch (e) { report.errors++; this.log(`[paper] crank ${mint}: ${(e as Error).message}`); }
     }
+    this.recordHistory();
     this.store.setMeta("last_crank", String(this.now()));
     return report;
   }

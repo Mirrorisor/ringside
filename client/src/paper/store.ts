@@ -7,6 +7,8 @@
  */
 import type { DatabaseSync } from "node:sqlite";
 import type { SocialStore } from "../social/store.js";
+import type { Entry as TokenInfoEntry, TokenInfoStore } from "./tokeninfo.js";
+import type { HistoryStore, Res, StoredCandle } from "./history.js";
 import { fromJson, toJson, type LpAccount, type Market, type Position, type Side, type Vault, type Withdrawal } from "./engine.js";
 
 export interface AccountRow { wallet: string; cash: bigint; startUsdc: bigint; topupsTotal: bigint; lastTopupTs: number; createdAt: number }
@@ -34,7 +36,7 @@ export const CLOSING: readonly TradeKind[] = ["reduce", "close", "liquidation", 
 const n = (v: unknown) => Number(v);
 const big = (v: unknown) => BigInt(v as number | string);
 
-export class PaperStore {
+export class PaperStore implements HistoryStore, TokenInfoStore {
   private db: DatabaseSync;
   constructor(private social: SocialStore) {
     this.db = social.database;
@@ -69,6 +71,9 @@ export class PaperStore {
         reason TEXT, reason_ts INTEGER NOT NULL DEFAULT 0, closed_ts INTEGER NOT NULL DEFAULT 0, trade_id INTEGER);
       CREATE INDEX IF NOT EXISTS paper_orders_wallet ON paper_orders (wallet, status, id);
       CREATE INDEX IF NOT EXISTS paper_orders_mint ON paper_orders (mint, status, id);
+      CREATE TABLE IF NOT EXISTS paper_candles (mint TEXT NOT NULL, res INTEGER NOT NULL, t INTEGER NOT NULL, ohlc BLOB NOT NULL, PRIMARY KEY (mint, res, t)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS paper_tokeninfo (mint TEXT PRIMARY KEY, info TEXT, info_at INTEGER NOT NULL DEFAULT 0, mkt TEXT, mkt_at INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS paper_candles_t ON paper_candles (res, t);
     `);
     this.migrate();
   }
@@ -86,7 +91,42 @@ export class PaperStore {
       if (!cols.some((c) => c.name === "entry_px")) this.db.exec("ALTER TABLE paper_trades ADD COLUMN entry_px TEXT");
       this.setMeta("schema", "3");
     }
+    // v4: paper_candles (1-minute price history, history.ts), a new table created above with IF NOT EXISTS: nothing to alter on an existing DB.
+    if (v < 4) this.setMeta("schema", "4");
   }
+
+  // ---- token info cache (TokenInfoStore): display data from GeckoTerminal, JSON text; unreadable rows are skipped ----
+  loadTokenInfo(): ({ mint: string } & TokenInfoEntry)[] {
+    const rows = this.db.prepare("SELECT mint, info, info_at, mkt, mkt_at FROM paper_tokeninfo ORDER BY info_at DESC LIMIT 2000").all() as Record<string, unknown>[];
+    const out: ({ mint: string } & TokenInfoEntry)[] = [];
+    for (const r of rows) {
+      try { out.push({ mint: String(r.mint), info: r.info ? JSON.parse(String(r.info)) : null, infoAt: n(r.info_at), mkt: r.mkt ? JSON.parse(String(r.mkt)) : null, mktAt: n(r.mkt_at) }); } catch { /* skip */ }
+    }
+    return out;
+  }
+  saveTokenInfo(mint: string, e: TokenInfoEntry) {
+    this.db.prepare(`INSERT INTO paper_tokeninfo (mint, info, info_at, mkt, mkt_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (mint) DO UPDATE SET info = excluded.info, info_at = excluded.info_at, mkt = excluded.mkt, mkt_at = excluded.mkt_at`).run(mint, e.info ? JSON.stringify(e.info) : null, e.infoAt, e.mkt ? JSON.stringify(e.mkt) : null, e.mktAt);
+  }
+
+  // ---- price history (HistoryStore): 1-minute candles, each row a 64-byte blob of four big-endian u128 (open, high, low, close in Q64) ----
+  loadCandles(since1Ms: number, since15Ms: number): StoredCandle[] {
+    const rows = this.db.prepare("SELECT mint, res, t, ohlc FROM paper_candles WHERE (res = 1 AND t >= ?) OR (res = 15 AND t >= ?) ORDER BY mint, res, t").all(since1Ms, since15Ms) as { mint: string; res: number; t: number; ohlc: Uint8Array }[];
+    const out: StoredCandle[] = [];
+    for (const r of rows) {
+      if (r.ohlc.length !== 64 || (r.res !== 1 && r.res !== 15)) continue;
+      const b = Buffer.from(r.ohlc.buffer, r.ohlc.byteOffset, r.ohlc.length), q = (i: number) => BigInt("0x" + b.toString("hex", i * 16, i * 16 + 16));
+      out.push({ mint: String(r.mint), res: r.res as Res, candle: { t: n(r.t), o: q(0), h: q(1), l: q(2), c: q(3) } });
+    }
+    return out;
+  }
+  saveCandles(rows: StoredCandle[]) {
+    const st = this.db.prepare("INSERT INTO paper_candles (mint, res, t, ohlc) VALUES (?, ?, ?, ?) ON CONFLICT (mint, res, t) DO UPDATE SET ohlc = excluded.ohlc");
+    const hex = (v: bigint) => v.toString(16).padStart(32, "0");
+    this.tx(() => { for (const { mint, res, candle: c } of rows) st.run(mint, res, c.t, Buffer.from(hex(c.o) + hex(c.h) + hex(c.l) + hex(c.c), "hex")); });
+  }
+  pruneCandles(before1Ms: number, before15Ms: number) { this.db.prepare("DELETE FROM paper_candles WHERE (res = 1 AND t < ?) OR (res = 15 AND t < ?)").run(before1Ms, before15Ms); }
+  dropCandleMints(mints: string[]) { const st = this.db.prepare("DELETE FROM paper_candles WHERE mint = ?"); this.tx(() => { for (const m of mints) st.run(m); }); }
 
   tx<T>(fn: () => T): T { return this.social.transaction(fn); }
 

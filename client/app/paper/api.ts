@@ -33,7 +33,8 @@ const post = (path: string, body: unknown = {}) => call(path, { method: "POST", 
 export const paperApi = {
   status: () => call("/status"),
   account: () => call("/account"),
-  market: (mint: string) => call(`/markets/${enc(mint)}`),
+  /** One market with its candles for `range` (5m, 1h, 6h, 24h or 7d; 1-minute candles up to 24h, 15-minute ones for 7d). Public: works without a sign-in. */
+  market: (mint: string, range = "1h") => call(`/markets/${enc(mint)}?range=${enc(range)}`),
   /** Search every paper market (Ringside launches and external pools) by mint, symbol or name. */
   markets: (q: string, limit = 12) => call(`/markets?limit=${limit}&q=${enc(q)}`),
   /** `body` is one order: {mint, side, action, collateral?, size?, referencePriceQ64, slippageBps}. The server refuses unknown fields. */

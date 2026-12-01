@@ -2,11 +2,20 @@
  * HTTP routes of the PAPER perps API (mounted by the social server under /paper). Every body is JSON and carries `paper: true`.
  * Sign-in, rate limits and CORS are the social server's own (this handler runs after them, for an authenticated wallet).
  *
+ * PUBLIC (no sign-in; the social server's per-IP limit still applies): the read-only market preview, see `isPublicPaperRoute`:
+ *   GET /paper/markets, GET /paper/markets/:id, GET /paper/seasons, GET /paper/leaderboard.
+ * An anonymous caller gets the public view of a market (no `room`, no creator wallet, no vault budget / engine internals) and no `me` on the
+ * leaderboard. Anonymous answers are built from a shared snapshot cached for PAPER_PUBLIC_CACHE_MS (default 4 s), so any amount of anonymous
+ * traffic costs one build per interval: no RPC or DB work per request. Everything else (account, orders, positions, trades, LP, vault,
+ * stats, status, every write) answers 401 without a sign-in.
+ *
  *   GET  /paper/status                       crank health, capMult (PAPER_CAP_MULT), rpc: per-provider RPC health (hostnames only; null when not configured), external: per-pool health of the external markets (null when off), hyperliquid: health of the Hyperliquid markets (null when off)
  *   GET  /paper/account                      cash, equity, PnL, positions, LP, top-up state
  *   POST /paper/topup                        daily top-up (capped, see PAPER_TOPUP_*)
  *   GET  /paper/markets?q&limit&offset       every launch token and every external market (external: true, venue) with its paper market state and quotes; q matches mint, symbol or name
- *   GET  /paper/markets/:mint                adds room: {long, short: {maxSizeUsd, limit}} for the caller
+ *                                            rows carry change1h / change24h (fraction strings, null while the history is too short)
+ *   GET  /paper/markets/:mint?range=1h|24h   adds room: {long, short: {maxSizeUsd, limit}} for a signed-in caller, and candles: [[tMs, open, high, low, close], ...]
+ *                                            (1-minute candles of the last 1h (default) or 24h, at most 1,440; prices Q64 strings in the market's unit)
  *   POST /paper/orders                       {mint, side: long|short, action: open|increase|reduce|close, collateral, size, acceptablePriceQ64 | referencePriceQ64 + slippageBps,
  *                                             stopLossQ64?, takeProfitQ64?}; or a limit order {type: "limit", action: open|increase, collateral, size, limitPriceQ64, expiresInSec?, stopLossQ64?, takeProfitQ64?}
  *   GET  /paper/positions
@@ -31,10 +40,30 @@ import { isHlMint } from "./hyperliquid.js";
 /** A path segment, percent-decoded once (`hl%3ABTC` -> `hl:BTC`); a malformed escape stays as it is and then fails validation. */
 const seg = (s: string): string => { try { return decodeURIComponent(s); } catch { return s; } };
 const isMint = (s: unknown): s is string => isWallet(s) || isHlMint(s);
-import { PaperError, parseUsdc, type OrderRequest, type PaperService } from "./service.js";
+import { HISTORY_RANGES, PaperError, PaperService, parseUsdc, type HistoryRange, type OrderRequest } from "./service.js";
+
+/** The routes anyone may GET without signing in (the signed-out preview). Everything else needs a wallet. */
+export const isPublicPaperRoute = (method: string, path: string): boolean =>
+  method === "GET" && (path === "/paper/markets" || path === "/paper/seasons" || path === "/paper/leaderboard" || /^\/paper\/markets\/[^/]+$/.test(path));
+
+/** A small answer cache: one build per key per `ttlMs`, concurrent callers share it, and it never holds more than `max` keys. */
+class TtlCache {
+  private m = new Map<string, { at: number; v: Promise<unknown> }>();
+  constructor(private ttlMs: number, private nowMs: () => number, private max = 512) {}
+  get<T>(key: string, make: () => T | Promise<T>): Promise<T> {
+    const now = this.nowMs(), hit = this.m.get(key);
+    if (hit && now - hit.at < this.ttlMs) return hit.v as Promise<T>;
+    const v = Promise.resolve().then(make);
+    v.catch(() => { if (this.m.get(key)?.v === v) this.m.delete(key); }); // a failure is not cached
+    this.m.delete(key); this.m.set(key, { at: now, v });
+    while (this.m.size > this.max) this.m.delete(this.m.keys().next().value as string);
+    return v;
+  }
+}
+export interface PaperHandlerOptions { /** how long an anonymous answer is reused (default PAPER_PUBLIC_CACHE_MS or 4000; 0 turns the cache off) */ publicCacheMs?: number; nowMs?: () => number }
 
 export interface PaperContext {
-  req: IncomingMessage; res: ServerResponse; me: string; path: string; method: string; url: URL;
+  req: IncomingMessage; res: ServerResponse; /** the signed-in wallet; null for an anonymous call to a public route */ me: string | null; path: string; method: string; url: URL;
   readJson: () => Promise<Record<string, unknown>>;
   send: (status: number, body: unknown) => void;
   /** Seconds to wait when the caller is over the write limit, else 0. */
@@ -90,9 +119,24 @@ export function parseOrder(b: Record<string, unknown>): OrderRequest {
   return o;
 }
 
-export function createPaperHandler(svc: PaperService): PaperHandler {
+const parseRange = (v: string | null): HistoryRange => {
+  if (v === null || v === "") return "1h";
+  if (!Object.prototype.hasOwnProperty.call(HISTORY_RANGES, v)) throw bad("invalid_param", "range must be 1h or 24h.");
+  return v as HistoryRange;
+};
+/** Does a market row match the search text (symbol, name, exact mint, or "hl" / "hyperliquid" for the Hyperliquid markets)? */
+const rowMatches = (r: Record<string, unknown>, q: string): boolean => {
+  const needle = q.toLowerCase();
+  return String(r.symbol ?? "").toLowerCase().includes(needle) || String(r.name ?? "").toLowerCase().includes(needle) || r.mint === q || (r.hyperliquid === true && (needle === "hyperliquid" || needle === "hl"));
+};
+
+export function createPaperHandler(svc: PaperService, ho: PaperHandlerOptions = {}): PaperHandler {
+  const envMs = Number(process.env.PAPER_PUBLIC_CACHE_MS);
+  const pub = new TtlCache(ho.publicCacheMs ?? (Number.isInteger(envMs) && envMs >= 0 && process.env.PAPER_PUBLIC_CACHE_MS ? envMs : 4_000), ho.nowMs ?? Date.now);
   return async (c) => {
-    const { path, method, me, url } = c;
+    const { path, method, url } = c;
+    if (!c.me && !isPublicPaperRoute(method, path)) throw new PaperError(401, "unauthorized", "Sign in required.");
+    const me = c.me as string; // non-null on every route below that is not public; the public ones check `c.me` themselves
     const need = (m: string) => { if (method !== m) throw methodNotAllowed(); };
     const write = () => {
       const wait = c.limitWrite();
@@ -118,14 +162,23 @@ export function createPaperHandler(svc: PaperService): PaperHandler {
     if (path === "/paper/topup") { need("POST"); write(); return ok(svc.topup(me)); }
     if (path === "/paper/markets") {
       need("GET");
-      return ok(svc.markets({ q: url.searchParams.get("q") ?? undefined, limit: intParam(url.searchParams.get("limit"), 100, 1, 500, "limit"), offset: intParam(url.searchParams.get("offset"), 0, 0, 1_000_000, "offset") }));
+      const q = url.searchParams.get("q") ?? undefined, limit = intParam(url.searchParams.get("limit"), 100, 1, 500, "limit"), offset = intParam(url.searchParams.get("offset"), 0, 0, 1_000_000, "offset");
+      if (q !== undefined && q.length > 64) throw bad("invalid_param", "q is at most 64 characters.");
+      if (c.me) return ok(svc.markets({ q, limit, offset }));
+      // anonymous: filter and page the shared snapshot (built at most once per interval), never the service
+      const snap = await pub.get("markets", () => svc.publicSnapshot());
+      const rows = q ? snap.rows.filter((r) => rowMatches(r as Record<string, unknown>, q)) : snap.rows;
+      return ok({ paper: true, total: q ? rows.length : snap.total, markets: rows.slice(offset, offset + limit) });
     }
     let m = /^\/paper\/markets\/([^/]+)$/.exec(path);
     if (m) {
       need("GET");
       const mmint = seg(m[1]);
       if (!isMint(mmint)) throw bad("invalid_mint", "mint must be a token address.");
-      return ok(await svc.marketDetail(mmint, me));
+      const range = parseRange(url.searchParams.get("range"));
+      if (c.me) return ok(await svc.marketDetail(mmint, me, range));
+      if (!svc.hasMarket(mmint)) throw new PaperError(404, "unknown_market", "Unknown token."); // an address the service has never listed costs nothing (no RPC read)
+      return ok(await pub.get(`market|${mmint}|${range}`, async () => PaperService.publicView(await svc.marketDetail(mmint, undefined, range))));
     }
     if (path === "/paper/orders") {
       if (method === "GET") {
@@ -163,7 +216,11 @@ export function createPaperHandler(svc: PaperService): PaperHandler {
       if (metric !== "pnl" && metric !== "roi" && metric !== "winrate") throw bad("invalid_param", "metric must be pnl, roi or winrate.");
       if (window !== null && window !== "24h" && window !== "7d" && window !== "all") throw bad("invalid_param", "window must be 24h, 7d or all.");
       if (season !== null && !/^(current|all|\d{1,6})$/.test(season)) throw bad("invalid_param", "season must be current, all, or a season index.");
-      return ok(svc.leaderboard(metric, season === null ? window : null, intParam(url.searchParams.get("limit"), 25, 1, 100, "limit"), me, season ?? undefined));
+      const limit = intParam(url.searchParams.get("limit"), 25, 1, 100, "limit");
+      if (c.me) return ok(svc.leaderboard(metric, season === null ? window : null, limit, me, season ?? undefined));
+      // anonymous: the top 100 of each board is built once per interval and sliced to the asked size (a public board has no `me`)
+      const board = await pub.get(`board|${metric}|${season === null ? `w:${window ?? ""}` : `s:${season}`}`, () => svc.leaderboard(metric, season === null ? window : null, 100, undefined, season ?? undefined));
+      return ok({ ...board, leaders: board.leaders.slice(0, limit) });
     }
     if (path === "/paper/seasons") { need("GET"); return ok(svc.seasons()); }
     if (path === "/paper/stats") { need("GET"); return ok(svc.stats()); }

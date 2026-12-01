@@ -101,8 +101,8 @@ test("PAPER_ENABLED=0 (no handler): every /paper path is 404, signed in or not",
 
 test("sign-in is required for every paper route; every response says paper: true", async () => {
   const w = await setup();
-  for (const [m, p] of [["GET", "/paper/account"], ["GET", "/paper/status"], ["GET", "/paper/markets"], ["POST", "/paper/orders"], ["GET", "/paper/positions"], ["GET", "/paper/trades"], ["GET", "/paper/vault"],
-    ["GET", "/paper/lp"], ["POST", "/paper/lp/deposit"], ["GET", "/paper/leaderboard"], ["GET", "/paper/stats"], ["POST", "/paper/topup"]]) {
+  for (const [m, p] of [["GET", "/paper/account"], ["GET", "/paper/status"], ["POST", "/paper/orders"], ["GET", "/paper/positions"], ["GET", "/paper/trades"], ["GET", "/paper/vault"],
+    ["GET", "/paper/lp"], ["POST", "/paper/lp/deposit"], ["GET", "/paper/stats"], ["POST", "/paper/topup"]]) {
     const r = await w.call(m, p, { body: m === "POST" ? {} : undefined });
     assert.equal(r.status, 401, `${m} ${p}`);
   }
