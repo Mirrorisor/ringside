@@ -79,6 +79,7 @@ html:not(.paper) [data-paper]{display:none!important}
 html:not(.paper-only) .ponly{display:none!important}
 .paper-only [data-launch],.paper-only [data-launch-off]{display:none!important}
 .ponly{background:var(--ink);color:var(--bg);text-align:center;font-size:13px;font-weight:600;padding:6px 12px}
+.ponly a{color:inherit;text-decoration:underline}
 .paper-only #trade{grid-template-columns:minmax(0,1fr) 380px}
 .paper-only #trade>.stack:first-child{display:none}
 .paper-only #trade>.stack:last-child{order:-1}
@@ -91,7 +92,7 @@ html:not(.paper-only) .ponly{display:none!important}
 </style>
 </head>
 <body>
-<div class="ponly" role="note">Paper trading only · Ringside launchpad coming soon</div>
+<div class="ponly" role="note">Paper trading only · Ringside launchpad coming soon · <a href="https://x.com/perpsringside" target="_blank" rel="noopener noreferrer">@perpsringside</a></div>
 <header class="top">
   <h1>Ringside <span class="muted" style="font-family:Inter;font-weight:500"><span data-launch-off>devnet</span></span></h1>
   <div class="wallet">
