@@ -98,8 +98,10 @@ export function checkIncreaseCaps(
  * Returns the largest new order size (USDC base units) that passes for `collateral` added to a position
  * of `existingCollateral`/`existingSize`, or 0n.
  */
-export function maxSizeForCollateral(tier: number, collateral: bigint, existingCollateral = 0n, existingSize = 0n, fundingOwed = 0n): bigint {
-  const { maxLeverage, feeBps } = tierParams(tier);
+export function maxSizeForCollateral(tier: number, collateral: bigint, existingCollateral = 0n, existingSize = 0n, fundingOwed = 0n, leverageLimit?: bigint): bigint {
+  const { maxLeverage: tierLev, feeBps } = tierParams(tier);
+  // PAPER: a market may lower the tier's limit (Hyperliquid's maxLeverage); it can never raise it.
+  const maxLeverage = leverageLimit !== undefined && leverageLimit >= 1n && leverageLimit < tierLev ? leverageLimit : tierLev;
   // The program realises funding into the existing collateral first (lib.rs:402-406); a negative result fails the fill.
   if (existingSize > 0n) {
     existingCollateral -= fundingOwed;

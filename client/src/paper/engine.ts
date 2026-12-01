@@ -37,9 +37,10 @@
  *   8. The vault must hold the cash it pays (like a token transfer); an insolvent vault makes a payout throw
  *      `VaultBalance` rather than create money.
  */
-import { BPS, FUNDING_BASE_PER_HOUR, FUNDING_MAX_PER_HOUR, FUNDING_SCALE, GROSS_CAP_MULT, MAX_ACCOUNT_SHARE_BPS, BAND_BPS, TWAP_WINDOW_SLOTS, SIDE_LONG, SIDE_SHORT, mulBps, oiCap, fundingOwed as fundingOwedMath, tierParams } from "../perps/math.js";
+import { BPS, FUNDING_BASE_PER_HOUR, FUNDING_MAX_PER_HOUR, FUNDING_SCALE, GROSS_CAP_MULT, MAX_ACCOUNT_SHARE_BPS, BAND_BPS, TWAP_WINDOW_SLOTS, SIDE_LONG, SIDE_SHORT, mulBps, oiCap, fundingOwed as fundingOwedMath } from "../perps/math.js";
+import { paperTierParams as tierParams, TIER_MAJORS } from "./tiers.js";
 
-export { BPS, SIDE_LONG, SIDE_SHORT, tierParams, mulBps };
+export { BPS, SIDE_LONG, SIDE_SHORT, tierParams, mulBps, TIER_MAJORS };
 
 // ---- constants from lib.rs ---------------------------------------------------------------------------------------
 export const LIQ_REWARD_BPS = 100n;
@@ -108,6 +109,8 @@ export interface Market {
   traderNetPnl: bigint; insurance: bigint; creatorFees: bigint; creatorFeesLocked: bigint;
   gradPriceQ64: bigint; reduceOnly: boolean; adlMode: boolean;
   ledger: Ledger;
+  /** PAPER: "usd" when the market's Q64 prices are USD per coin (Hyperliquid), absent for the SOL-per-token markets. Informational: the maths below never reads it. */
+  quote?: "usd";
 }
 export interface Position {
   owner: string; mint: string; side: Side; collateral: bigint; sizeUsd: bigint; entryPriceQ64: bigint;
@@ -118,6 +121,13 @@ export interface PriceView {
   /** SOL behind the price in lamports (virtual curve SOL at tier 0, the pool's SOL after graduation). */
   solReserve: bigint;
   warming: boolean;
+  /**
+   * PAPER: a per-side OI cap in USDC base units that replaces `solReserve x SOL/USD x tier0_cap_bps` (Hyperliquid markets have no SOL reserve,
+   * and their cap must not depend on the SOL price). Still multiplied by `capMult` and still lowered by `oiCapOverride`. Absent: the program's rule.
+   */
+  capUsd?: bigint;
+  /** PAPER: a lower leverage limit than the tier's (Hyperliquid's own maxLeverage). The effective limit is min(tier, this). */
+  maxLeverage?: bigint;
 }
 export interface LpAccount { owner: string; shares: bigint }
 export interface Withdrawal { owner: string; shares: bigint; unlockTs: bigint; requestAssets: bigint; requestTotalShares: bigint; cancelTs: bigint }
@@ -200,16 +210,26 @@ export function pnl(p: Position, mark: bigint): bigint {
 export const fundingOwed = (p: Position, index: bigint): bigint => fundingOwedMath(p.side, p.sizeUsd, p.fundingSnapshot, index);
 const risk = (v: Vault) => ({ solUsdE6: v.solUsdE6, solUsdTs: v.solUsdTs, tier0CapBps: v.tier0CapBps, skewCapBps: v.skewCapBps });
 /** `oi_cap`; throws StaleSolPrice like the program. */
-export function marketOiCap(m: Market, v: Vault, solReserve: bigint, now: bigint, capMult: bigint = 1n): bigint {
-  const c = oiCap(risk(v), solReserve, m.oiCapOverride, Number(now));
+export function marketOiCap(m: Market, v: Vault, solReserve: bigint, now: bigint, capMult: bigint = 1n, capUsd?: bigint): bigint {
+  const c = baseCap(m, v, solReserve, now, capUsd);
   need(c !== null, "StaleSolPrice");
   return (c as bigint) * capMult; // capMult is the devnet-only PAPER_CAP_MULT test knob (1 = the program's rule)
 }
+/** The unscaled per-side cap: `oi_cap`, or the view's own `capUsd` (no SOL price involved) lowered by `oiCapOverride` the same way. */
+function baseCap(m: Market, v: Vault, solReserve: bigint, now: bigint, capUsd?: bigint): bigint | null {
+  if (capUsd === undefined) return oiCap(risk(v), solReserve, m.oiCapOverride, Number(now));
+  return m.oiCapOverride > 0n && m.oiCapOverride < capUsd ? m.oiCapOverride : capUsd;
+}
+/** Effective max leverage: the tier's, lowered by the view's `maxLeverage` when it has one (never raised, never below 1). */
+export function effectiveMaxLeverage(tier: number, view?: { maxLeverage?: bigint }): bigint {
+  const t = tierParams(tier).maxLeverage, v = view?.maxLeverage;
+  return v !== undefined && v >= 1n && v < t ? v : t;
+}
 /** `accrue_funding`. A stale SOL price falls back to the larger side so funding stays bounded. */
-export function accrueFunding(m: Market, v: Vault, solReserve: bigint, now: bigint, capMult: bigint = 1n): void {
+export function accrueFunding(m: Market, v: Vault, solReserve: bigint, now: bigint, capMult: bigint = 1n, capUsd?: bigint): void {
   const dt = now - m.lastFundingTs;
   if (dt <= 0n) return;
-  let cap = (oiCap(risk(v), solReserve, m.oiCapOverride, Number(now)) ?? 0n) * capMult;
+  let cap = (baseCap(m, v, solReserve, now, capUsd) ?? 0n) * capMult;
   const big = m.oiLong > m.oiShort ? m.oiLong : m.oiShort;
   if (big > cap) cap = big;
   if (cap < 1n) cap = 1n;
@@ -332,7 +352,7 @@ const within = (opening: boolean, isLong: boolean, px: bigint, acceptable: bigin
 /** Accrues funding and returns the mark, as the start of `execute_order` / `liquidate` do. */
 export function crankMarket(vault: Vault, market: Market, view: PriceView, clock: Clock, capMult: bigint = 1n): { mark: bigint; clamped: boolean } {
   return atomic([market], ([m]) => {
-    accrueFunding(m, vault, view.solReserve, clock.ts, capMult);
+    accrueFunding(m, vault, view.solReserve, clock.ts, capMult, view.capUsd);
     const [mark, clamped] = markPrice(m, view, clock.slot);
     return { mark, clamped };
   });
@@ -353,7 +373,7 @@ export function increasePosition(ctx: OrderCtx, o: { side: Side; collateral: big
   return atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]) => {
     const { view, clock } = ctx;
     const lpValue = lpAssets(vault); // execute_order reads it before touching anything
-    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult);
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd);
     const [mark, clamped] = markPrice(market, view, clock.slot);
     const tp = tierParams(market.tier);
     const isLong = o.side === SIDE_LONG;
@@ -377,8 +397,8 @@ export function increasePosition(ctx: OrderCtx, o: { side: Side; collateral: big
     need(pos.collateral + o.collateral >= fee, "Insolvent", "fee exceeds the collateral");
     const newCollateral = pos.collateral + o.collateral - fee;
     const newSize = pos.sizeUsd + o.sizeUsd;
-    need(newCollateral * tp.maxLeverage >= newSize, "Leverage");
-    const cap = marketOiCap(market, vault, view.solReserve, clock.ts, ctx.capMult);
+    need(newCollateral * effectiveMaxLeverage(market.tier, view) >= newSize, "Leverage");
+    const cap = marketOiCap(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd);
     const sideOi = isLong ? market.oiLong : market.oiShort;
     need(sideOi + o.sizeUsd <= cap * GROSS_CAP_MULT, "OiCap");
     need(newSize * BPS <= cap * MAX_ACCOUNT_SHARE_BPS, "AccountCap");
@@ -408,7 +428,7 @@ export function closePosition(ctx: OrderCtx, o: { acceptablePriceQ64: bigint }):
   return atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]) => {
     const { view, clock } = ctx;
     const lpValue = lpAssets(vault);
-    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult);
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd);
     const [mark] = markPrice(market, view, clock.slot);
     const tp = tierParams(market.tier);
     const isLong = pos.side === SIDE_LONG;
@@ -447,7 +467,7 @@ export function reducePosition(ctx: OrderCtx, o: { sizeUsd: bigint; acceptablePr
   return atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]) => {
     const { view, clock } = ctx;
     const lpValue = lpAssets(vault);
-    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult);
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd);
     const [mark] = markPrice(market, view, clock.slot);
     const tp = tierParams(market.tier);
     const isLong = pos.side === SIDE_LONG;
@@ -506,7 +526,7 @@ export function liquidate(ctx: OrderCtx): Fill {
   return atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]) => {
     const { view, clock } = ctx;
     const lpValue = lpAssets(vault);
-    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult);
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd);
     const [mark] = markPrice(market, view, clock.slot);
     const h = health(pos, market, mark);
     need(h.equity < h.maintenance, "Healthy");
@@ -560,7 +580,7 @@ export function autoDeleverage(ctx: OrderCtx, others: Position[] = []): Fill | n
     coverWithInsurance(vault, market);
     checkBudget(market, lpValue);
     if (!market.adlMode) return null;
-    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult);
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd);
     const [mark] = markPrice(market, view, clock.slot);
     need(pos.sizeUsd > 0n && pnl(pos, mark) > 0n, "NotProfitable");
     const target = profitRatio(pos, mark, market.fundingIndex);
@@ -649,7 +669,7 @@ export interface Quote {
 export function quote(vault: Vault, market: Market, view: PriceView, clock: Clock, capMult: bigint = 1n): Quote {
   const m = structuredClone(market);
   const [mark, clamped] = markPrice(m, view, clock.slot);
-  const c0 = oiCap(risk(vault), view.solReserve, market.oiCapOverride, Number(clock.ts));
+  const c0 = baseCap(market, vault, view.solReserve, clock.ts, view.capUsd);
   const c = c0 === null ? null : c0 * capMult;
   const budget = marketBudget(market, lpAssets(vault));
   return {
@@ -688,7 +708,7 @@ export function openRoom(vault: Vault, market: Market, view: PriceView, clock: C
   const [, clamped] = markPrice(structuredClone(market), view, clock.slot);
   if (view.warming) return none("warming");
   if (clamped || (market.tier < 1 && o.curveComplete)) return none("reduce_only");
-  const c0 = oiCap(risk(vault), view.solReserve, market.oiCapOverride, Number(clock.ts));
+  const c0 = baseCap(market, vault, view.solReserve, clock.ts, view.capUsd);
   if (c0 === null) return none("price");
   const cap = c0 * (o.capMult ?? 1n);
   const isLong = side === SIDE_LONG;

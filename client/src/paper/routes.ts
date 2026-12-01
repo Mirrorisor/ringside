@@ -2,7 +2,7 @@
  * HTTP routes of the PAPER perps API (mounted by the social server under /paper). Every body is JSON and carries `paper: true`.
  * Sign-in, rate limits and CORS are the social server's own (this handler runs after them, for an authenticated wallet).
  *
- *   GET  /paper/status                       crank health, capMult (PAPER_CAP_MULT), external: per-pool health of the external markets (null when off)
+ *   GET  /paper/status                       crank health, capMult (PAPER_CAP_MULT), external: per-pool health of the external markets (null when off), hyperliquid: health of the Hyperliquid markets (null when off)
  *   GET  /paper/account                      cash, equity, PnL, positions, LP, top-up state
  *   POST /paper/topup                        daily top-up (capped, see PAPER_TOPUP_*)
  *   GET  /paper/markets?q&limit&offset       every launch token and every external market (external: true, venue) with its paper market state and quotes; q matches mint, symbol or name
@@ -26,6 +26,11 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isWallet } from "../social/siws.js";
+import { isHlMint } from "./hyperliquid.js";
+/** A paper market id: a Solana token address, or `hl:<NAME>` (a Hyperliquid market). */
+/** A path segment, percent-decoded once (`hl%3ABTC` -> `hl:BTC`); a malformed escape stays as it is and then fails validation. */
+const seg = (s: string): string => { try { return decodeURIComponent(s); } catch { return s; } };
+const isMint = (s: unknown): s is string => isWallet(s) || isHlMint(s);
 import { PaperError, parseUsdc, type OrderRequest, type PaperService } from "./service.js";
 
 export interface PaperContext {
@@ -53,7 +58,7 @@ const level = (v: unknown, field: string): bigint | null => (v === null || v ===
 
 export function parseOrder(b: Record<string, unknown>): OrderRequest {
   for (const k of Object.keys(b)) if (!KNOWN.includes(k)) throw bad("unknown_field", `Unknown field: ${k.slice(0, 40)}`);
-  if (!isWallet(b.mint)) throw bad("invalid_mint", "mint must be a token address.");
+  if (!isMint(b.mint)) throw bad("invalid_mint", "mint must be a token address.");
   if (b.side !== "long" && b.side !== "short") throw bad("invalid_side", "side must be long or short.");
   if (b.action !== "open" && b.action !== "increase" && b.action !== "reduce" && b.action !== "close") throw bad("invalid_action", "action must be open, increase, reduce or close.");
   const o: OrderRequest = { mint: b.mint, side: b.side === "long" ? 0 : 1, action: b.action };
@@ -95,17 +100,18 @@ export function createPaperHandler(svc: PaperService): PaperHandler {
     };
     const ok = (body: unknown) => c.send(200, body);
 
-    if (path === "/paper/status") { need("GET"); return ok({ paper: true, enabled: true, lastCrankMs: svc.lastCrankMs(), capMult: svc.cfg.capMult, external: svc.externalStatus() }); }
+    if (path === "/paper/status") { need("GET"); return ok({ paper: true, enabled: true, lastCrankMs: svc.lastCrankMs(), capMult: svc.cfg.capMult, external: svc.externalStatus(), hyperliquid: svc.hyperliquidStatus() }); }
     if (path === "/paper/account") { need("GET"); return ok(svc.summary(me)); }
     if (path === "/paper/positions") { need("GET"); return ok({ paper: true, positions: svc.summary(me).positions }); }
     let pm = /^\/paper\/positions\/([^/]+)\/(long|short)$/.exec(path);
     if (pm) {
       need("PATCH"); write();
-      if (!isWallet(pm[1])) throw bad("invalid_mint", "mint must be a token address.");
+      const pmint = seg(pm[1]);
+      if (!isMint(pmint)) throw bad("invalid_mint", "mint must be a token address.");
       const b = await c.readJson();
       for (const k of Object.keys(b)) if (k !== "stopLossQ64" && k !== "takeProfitQ64") throw bad("unknown_field", `Unknown field: ${k.slice(0, 40)}`);
       if (b.stopLossQ64 === undefined && b.takeProfitQ64 === undefined) throw bad("invalid_trigger", "Give stopLossQ64 and/or takeProfitQ64 (null clears one).");
-      return ok(await svc.setTriggers(me, pm[1], pm[2] === "long" ? 0 : 1, {
+      return ok(await svc.setTriggers(me, pmint, pm[2] === "long" ? 0 : 1, {
         ...(b.stopLossQ64 !== undefined ? { stopLossQ64: level(b.stopLossQ64, "stopLossQ64") } : {}), ...(b.takeProfitQ64 !== undefined ? { takeProfitQ64: level(b.takeProfitQ64, "takeProfitQ64") } : {}),
       }));
     }
@@ -117,8 +123,9 @@ export function createPaperHandler(svc: PaperService): PaperHandler {
     let m = /^\/paper\/markets\/([^/]+)$/.exec(path);
     if (m) {
       need("GET");
-      if (!isWallet(m[1])) throw bad("invalid_mint", "mint must be a token address.");
-      return ok(await svc.marketDetail(m[1], me));
+      const mmint = seg(m[1]);
+      if (!isMint(mmint)) throw bad("invalid_mint", "mint must be a token address.");
+      return ok(await svc.marketDetail(mmint, me));
     }
     if (path === "/paper/orders") {
       if (method === "GET") {
