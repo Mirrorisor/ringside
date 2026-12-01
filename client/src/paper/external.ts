@@ -30,6 +30,8 @@
  *     open_time @373 | recent_epoch @381 | creator_fee_on @389 | enable_creator_fee @390 | padding @391 | creator_fees_token_0/1 @397/@405 (413 bytes).
  *     Vault balances are taken net of the accrued fees, as `poolView` does. Status bit 2 set = swaps disabled.
  */
+import { pickPools, PRODUCTION_DEXES } from "./poolpick.js";
+export { pickPools };
 import { createHash } from "node:crypto";
 import { poolFeeTotal, netOfFees } from "../perps/pool.js";
 import { TwapRing, TWAP_WINDOW_MS as WINDOW_MS } from "./twap.js";
@@ -175,7 +177,7 @@ export interface DiscoveredPool { pool: string; venue: Venue; mint: string; symb
  * GeckoTerminal has no separate CP-Swap id (its Solana list has "raydium", "raydium-clmm", "raydium-launchlab"): "raydium" mixes AMM v4
  * and CP-Swap pools, and the on-chain owner check keeps only CP-Swap ones (the rest are dropped).
  */
-const GECKO_DEXES: { dex: string[]; venue: Venue }[] = [{ dex: ["pumpswap"], venue: "pumpswap" }, { dex: ["raydium"], venue: "raydium-cpswap" }];
+const GECKO_DEXES: { dex: string[]; venue: Venue }[] = [{ dex: [PRODUCTION_DEXES[0]], venue: "pumpswap" }, { dex: [PRODUCTION_DEXES[1]], venue: "raydium-cpswap" }];
 const geckoDexFound = new Map<Venue, string>();
 const clean = (s: unknown, max: number): string => (typeof s === "string" ? s.replace(/[^\p{L}\p{N} ._$-]/gu, "").trim().slice(0, max) : "");
 /**
@@ -242,19 +244,7 @@ export async function discoverExternalPools(o: { minLiqUsd: number; max: number;
       }
     }
   }
-  // Real trading first: most 24h volume first (GeckoTerminal's default order is by trade count, which bots and copycats inflate). One market per
-  // SYMBOL: copycat tokens reuse a popular ticker, and the one with the most volume is almost always the real one.
-  const minVol = o.minVolumeUsd ?? 0;
-  all.sort((a, b) => b.volume24hUsd - a.volume24hUsd || b.liquidityUsd - a.liquidityUsd);
-  const seenMint = new Set<string>(), seenPool = new Set<string>(), seenSym = new Set<string>(), out: DiscoveredPool[] = [];
-  for (const p of all) {
-    if (out.length >= Math.min(o.max, MAX_POOLS)) break;
-    if (p.volume24hUsd < minVol) continue;
-    const sym = p.symbol.toUpperCase();
-    if (seenMint.has(p.mint) || seenPool.has(p.pool) || seenSym.has(sym)) continue;
-    seenMint.add(p.mint); seenPool.add(p.pool); seenSym.add(sym); out.push(p);
-  }
-  return out;
+  return pickPools(all, { max: Math.min(o.max, MAX_POOLS), minVolumeUsd: o.minVolumeUsd });
 }
 
 // ---- the price source --------------------------------------------------------------------------------------------
