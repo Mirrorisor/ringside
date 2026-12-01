@@ -226,7 +226,7 @@ export class HyperliquidPriceSource {
     const warming = !tw || tw[1] < TWAP_WINDOW_MS || age > 2 * this.pollMs || s.status.state === "unavailable";
     const a = l.asset, capUsd = (a.oiUsd * BigInt(this.o.cfg.capBpsOfOi)) / 10_000n;
     const twap = tw ? tw[0] : l.twap;
-    const hl: HlInfo = { name: a.name, maxLeverage: a.maxLeverage, delisted: s.delisted, oiUsd: a.oiUsd, capUsd, dayNtlVlm: a.dayNtlVlm };
+    const hl: HlInfo = { name: a.name, maxLeverage: a.maxLeverage, delisted: s.delisted, oiUsd: a.oiUsd, capUsd, dayNtlVlm: a.dayNtlVlm, prevDayPxQ64: a.prevDayPxQ64 };
     const mint = hlMintOf(a.name);
     return {
       mint, curve: mint, creator: "", name: a.name, symbol: a.name, createdSlot: 0n, createdTs: 0n, complete: false, migrated: false,

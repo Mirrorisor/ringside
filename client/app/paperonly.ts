@@ -53,7 +53,7 @@ const signer: Signer = {
 // ---------------------------------------------------------------------------
 // Page
 // ---------------------------------------------------------------------------
-const paperUi = createPaperUi({ signer, getMint: () => null, onChange: () => paintBadge() });
+const paperUi = createPaperUi({ signer, getMint: () => null, onChange: () => paintBadge(), onConnect: () => startConnect(), onScreen: (home) => prompt.classList.toggle("on-market", !home) });
 $("paperBox").append(paperUi.ticket);
 $("paperPosHost").append(paperUi.posCard);
 
@@ -161,15 +161,19 @@ function afterWalletChange() {
   connectBtn.textContent = external ? `${shortAddr(external.account.address)} · disconnect` : "Connect wallet";
   paintBadge();
   drawPrompt();
-  paperUi.setVisible(!!external);
+  paperUi.setVisible(true); // signed out it is the read-only market preview
   void paperUi.refresh();
   if (view === "leaders" || view === "vault") void renderPaperTab();
 }
-connectBtn.addEventListener("click", () => {
-  if (external) return disconnect();
+/** Connect flow: one wallet connects at once; several (or none) show the wallet options card. Used by the header button and the signed-out ticket button. */
+function startConnect() {
   const w = usable();
   if (w.length === 1) void connect(w[0]);
-  else { show("trade"); drawPrompt(); }
+  else { show("trade"); drawPrompt(); prompt.classList.remove("on-market"); prompt.scrollIntoView?.({ block: "start", behavior: "smooth" }); }
+}
+connectBtn.addEventListener("click", () => {
+  if (external) return disconnect();
+  startConnect();
 });
 
 // Tabs: Trade, Positions, Leaders, Vault. A fixed bar at the bottom on phones, a row at the top on desktop (where positions sit beside the ticket).
@@ -192,7 +196,6 @@ function show(v: View) {
 async function renderPaperTab() {
   const box = $("social"), id = ++renderId;
   clear(box);
-  if (!external) { box.append(h("div", { class: "card" }, h("p", { class: "muted" }, "Connect a wallet to see the paper leaderboard and vault."))); return; }
   const inner = h("div", { class: "pane" });
   box.append(inner);
   try { await paperUi.tabView(inner, () => id === renderId, () => { clear(inner); void renderPaperTab(); }, view === "vault" ? "vault" : "leaders"); }

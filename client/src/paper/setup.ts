@@ -38,7 +38,8 @@ import { LAUNCH_PROGRAM } from "../graduation.js";
 import { MultiRpc, PassThroughLimiter, hostOf, rpcEntriesFromEnv, vetProviders } from "./multirpc.js";
 import { PriceCache, RpcPriceSource, RateLimiter, kitPaperRpc, type PaperRpc, type PriceSource } from "./prices.js";
 import { CompositePriceSource, ExternalPriceSource, discoverExternalPools, externalConfigFromEnv, externalGate } from "./external.js";
-import { withHyperliquid } from "./hyperliquid.js";
+import { hlConfigFromEnv, withHyperliquid } from "./hyperliquid.js";
+import { TokenInfoService } from "./tokeninfo.js";
 import type { SocialStore } from "../social/store.js";
 
 export const paperEnabled = (env: Record<string, string | undefined> = process.env): boolean => env.PAPER_ENABLED !== "0";
@@ -129,9 +130,13 @@ export async function startPaper(social: SocialStore, env: Record<string, string
   const cache = new PriceCache(source, { fullRefreshMs: num(env, "PAPER_FULL_REFRESH_MS", 60_000) });
   const cfg = paperConfigFromEnv(env);
   const capScale = capScaleFor(cfg.startUsdc ?? DEFAULT_CONFIG.startUsdc);
-  const service = new PaperService({ store: new PaperStore(social), cache, config: { ...cfg, capMult, capScale }, network, log, rpcStatus: () => multi.status() });
+  const store = new PaperStore(social), hlCfg = hlConfigFromEnv(env);
+  // Token logos / descriptions / market cap (GeckoTerminal, mainnet tokens only) and Hyperliquid history backfill: display data, each switchable off.
+  const tokenInfo = network === "mainnet" && env.PAPER_TOKEN_INFO !== "0" ? new TokenInfoService({ store, log }) : undefined;
+  const hlBackfill = hlCfg.enabled && env.PAPER_HL_BACKFILL !== "0" ? { apiUrl: hlCfg.apiUrl, log } : undefined;
+  const service = new PaperService({ store, tokenInfo, hlBackfill, cache, config: { ...cfg, capMult, capScale }, network, log, rpcStatus: () => multi.status() });
   const stopCrank = service.startCrank(Math.max(1_000, num(env, "PAPER_CRANK_MS", 5_000)));
-  const stop = () => { stopCrank(); stopReport(); };
+  const stop = () => { stopCrank(); stopReport(); service.flushHistory(); };
   log(`[paper] PAPER perps on (simulation only, no real money): ${network}, RPC ${kept.map((k, i) => `#${i + 1} ${hostOf(k.url)}`).join(", ")}, start ${Number(service.cfg.startUsdc / USDC)} paper USDC${capScale > 1 ? `, caps x${capScale} for the balance` : ""}${capMult > 1 ? `, x${capMult} devnet test` : ""}`);
   return { handler: createPaperHandler(service), service, stop };
 }

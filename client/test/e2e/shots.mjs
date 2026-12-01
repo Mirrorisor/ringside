@@ -22,9 +22,27 @@ async function tour(tag, dev) {
   const tab = async (re) => { const b = page.getByRole("button", { name: re }).last(); await b.click(); await page.waitForTimeout(500); };
   const sw = (st) => { const m = stack.svc.markets({ q: st }).markets[0]; return m; };
   try {
+    // the logo host answers with a small picture (a round orange badge), so the list and header show a real token image
+    await page.route("https://img.ringside.test/**", (r) => r.fulfill({ status: 200, contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#f59e0b"/><circle cx="32" cy="36" r="18" fill="#fde68a"/><path d="M16 20l8 10M48 20l-8 10" stroke="#78350f" stroke-width="5" stroke-linecap="round"/><circle cx="26" cy="34" r="3" fill="#78350f"/><circle cx="38" cy="34" r="3" fill="#78350f"/></svg>' }));
     await page.goto(stack.url);
     await page.waitForTimeout(800);
     await shot("01-signed-out");
+    // v2: the public preview, no wallet connected: market list with logos, a memecoin market screen (About card), a major with a 24 h chart
+    await page.locator("#paperBox .mrow").first().waitFor({ timeout: 15000 });
+    await page.waitForTimeout(600);
+    await shot("00-signed-out-home"); await page.evaluate(() => window.scrollTo(0, 0)); await shotV("00-signed-out-home");
+    await page.locator("#paperBox [role=listitem] button", { hasText: "RING" }).first().click();
+    await page.locator("#pAbout").waitFor({ state: "visible", timeout: 15000 });
+    await page.waitForTimeout(600);
+    await shot("00a-signed-out-market-memecoin"); await page.evaluate(() => window.scrollTo(0, 0)); await shotV("00a-signed-out-market-memecoin");
+    await page.getByRole("button", { name: "Show more" }).click().catch(() => {}); await page.waitForTimeout(300); await shot("00b-signed-out-about-expanded");
+    await page.locator("[aria-label='Back to the market list']").click();
+    await page.locator("#paperBox .mrow").first().waitFor({ timeout: 15000 });
+    await page.locator("#paperBox [role=listitem] button", { hasText: "BTC" }).first().click();
+    await page.locator("#pAbout").waitFor({ state: "visible", timeout: 15000 });
+    await page.waitForTimeout(900);
+    await shot("00c-signed-out-market-major-24h"); await page.evaluate(() => window.scrollTo(0, 0)); await shotV("00c-signed-out-market-major-24h");
+    await page.locator("[aria-label='Back to the market list']").click();
     await page.getByRole("button", { name: "Connect wallet" }).first().click();
     await page.getByRole("button", { name: /^Sign in as/ }).click();
     await page.locator("#paperTicket [data-acct=cash]").getByText(/10,000\.00/).first().waitFor({ timeout: 15000 });

@@ -130,7 +130,8 @@ test("GET /paper/seasons: current with countdown, past list, note; before the st
   assert.equal(r.json.current.index, 3); assert.equal(r.json.current.endTs, startSec + 4 * DAY); assert.ok(r.json.current.secondsLeft > 0);
   assert.deepEqual(r.json.past.map((s) => s.index), [2, 1, 0]); assert.equal(r.json.days, 1);
   assert.equal((await w.call("POST", "/paper/seasons", { token: u.token, body: {} })).status, 405);
-  assert.equal((await w.call("GET", "/paper/seasons")).status, 401);
+  assert.equal((await w.call("GET", "/paper/seasons")).status, 200); // public: the signed-out preview shows the countdown
+  assert.equal((await w.call("POST", "/paper/seasons", { body: {} })).status, 401);
   const w2 = await setup({ config: { seasonStartSec: Math.floor(T0 / 1000) + 3600, seasonDays: 14 } });
   const u2 = await w2.login();
   const e = (await w2.call("GET", "/paper/seasons", { token: u2.token })).json;

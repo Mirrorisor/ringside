@@ -32,7 +32,7 @@ import type { CopySettings, RiskFlag } from "./ports.js";
 import { buildMessage, decodeSignature, isWallet, newNonce, nonceOf, verifyEd25519 } from "./siws.js";
 import { RISK_FLAGS, type SocialStore, type StoredNotification } from "./store.js";
 import { PaperError } from "../paper/errors.js";
-import type { PaperHandler } from "../paper/routes.js";
+import { isPublicPaperRoute, type PaperHandler } from "../paper/routes.js";
 
 export const LAMPORTS_PER_SOL = 1_000_000_000;
 export const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
@@ -401,6 +401,18 @@ export function createSocialServer(opts: SocialOptions): Server {
       return path === "/auth/nonce" ? nonce(req, res, ip) : verify(req, res, ip);
     }
 
+    // The read-only market preview (paper routes.ts `isPublicPaperRoute`) is open to anyone, under the per-IP limit above. A valid session still
+    // identifies the caller there (per-wallet extras such as `room`); a missing, expired or bad one is simply anonymous.
+    if (opts.paper && isPublicPaperRoute(method, path)) {
+      let who: string | null = null;
+      try { const a = await authenticate(req); if (a?.userId && isWallet(a.userId)) who = a.userId; } catch { /* anonymous */ }
+      if (who) { const w = userRl?.take(who) ?? 0; if (w) return send(res, 429, { error: { code: "rate_limited", message: "Too many requests." } }, { "retry-after": String(w) }); }
+      const mine = who;
+      return opts.paper({
+        req, res, me: mine, path, method, url, readJson: () => readJson(req), send: (status, body) => send(res, status, body),
+        limitWrite: () => (mine ? paperWriteRl?.take(`pw|${mine}`) ?? 0 : 0),
+      });
+    }
     const auth = await authenticate(req);
     const me = auth?.userId;
     if (!me || !isWallet(me)) throw new HttpError(401, "unauthorized", "Sign in required.");

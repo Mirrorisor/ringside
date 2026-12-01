@@ -49,6 +49,7 @@ export interface HlInfo {
   /** Delisted on HL: the market only reduces. */ delisted: boolean;
   /** HL open interest in USD (6 dp base units) at markPx, and the unscaled per-side cap derived from it. */ oiUsd: bigint; capUsd: bigint;
   /** HL's 24 h notional volume, USD (display only). */ dayNtlVlm: number;
+  /** HL's prevDayPx (its price 24 h ago) as USD per coin, Q64: the real 24 h change is markPx against it. Null when HL gave none. */ prevDayPxQ64?: bigint | null;
 }
 export interface ExternalInfo { venue: "pumpswap" | "raydium-cpswap"; pool: string; /** token decimals (the engine prices lamports per base unit) */ decimals: number }
 export interface SolUsd { e6: bigint; ts: bigint; source: "pyth" | "hermes" | "fallback" }

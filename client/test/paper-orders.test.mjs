@@ -364,7 +364,7 @@ test("migration: an existing database without the trade trigger column is upgrad
   const a = new PaperStore(social);
   const cols = db.prepare("PRAGMA table_info(paper_trades)").all().map((c) => c.name);
   assert.ok(cols.includes("fill_trigger"));
-  assert.equal(a.getMeta("schema"), "3");
+  assert.equal(a.getMeta("schema"), "4");
   assert.ok(cols.includes("entry_px"));
   const old = a.trades("w", 10, null).items[0];
   assert.equal(old.trigger, null); assert.equal(old.pnl, 1n);
@@ -420,6 +420,6 @@ test("migration: a database already at schema 2 (trigger column, no entry price)
   assert.ok(db.prepare("PRAGMA table_info(paper_trades)").all().some((c) => c.name === "entry_px"));
   const old = a.trades("w", 10, null).items[0];
   assert.equal(old.trigger, "sl"); assert.equal(old.entryPx, null);
-  assert.equal(a.getMeta("schema"), "3");
+  assert.equal(a.getMeta("schema"), "4");
   social.close();
 });

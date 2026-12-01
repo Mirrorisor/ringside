@@ -13,6 +13,7 @@ import { PaperStore } from "../../dist/paper/store.js";
 import { PaperService } from "../../dist/paper/service.js";
 import { createPaperHandler } from "../../dist/paper/routes.js";
 import { PriceCache } from "../../dist/paper/prices.js";
+import { TokenInfoService } from "../../dist/paper/tokeninfo.js";
 import { HyperliquidPriceSource, WithHyperliquid, hlConfigFromEnv } from "../../dist/paper/hyperliquid.js";
 import { LEGACY, fakeSource, b58, Q } from "../paper-harness.mjs";
 
@@ -54,8 +55,30 @@ export async function startStack(app, o = {}) {
   const hlState = { BTC: "65000.0", ETH: "3200.5", fail: false };
   const fetchJson = async () => { if (hlState.fail) throw new Error("hl down"); return hlDoc([{ name: "BTC", lev: 40, mark: hlState.BTC, oi: "100000000" }, { name: "ETH", lev: 25, mark: hlState.ETH, oi: "800000" }]); };
   const hl = new HyperliquidPriceSource({ cfg: hlConfigFromEnv({}), fetchJson, nowMs: now });
+  // Token info fixtures (GeckoTerminal's JSON:API shape): RING has a logo, a long description and every link; POOLY has none of them.
+  const gt = (mint, isInfo) => {
+    const a = mint === mints.ringside
+      ? { address: mint, name: "Ringside Cat", symbol: "RING", image_url: "https://img.ringside.test/ring.png", description: "Ringside Cat is the mascot of the Ringside launchpad: a scrappy tabby who never skips a round. Holders get bragging rights, a seat ringside and absolutely no promises. Fully community driven, fair launched on a bonding curve, no team allocation.", websites: ["https://cat.ringside.test/"], twitter_handle: "ringsidecat", telegram_handle: "ringsidecat_chat", discord_url: "https://discord.gg/ringside", gt_score: 70 }
+      : { address: mint, name: "Pool Frog", symbol: "POOLY", image_url: null, description: "A frog that lives in a PumpSwap pool.", websites: [], twitter_handle: null, telegram_handle: null, discord_url: null, gt_score: 40 };
+    return isInfo ? { data: { id: `solana_${mint}`, type: "token", attributes: a } }
+      : { data: { id: `solana_${mint}`, type: "token", attributes: { address: mint, fdv_usd: mint === mints.ringside ? "4200000" : "880000", market_cap_usd: mint === mints.ringside ? "3900000" : null, volume_usd: { h24: mint === mints.ringside ? "310500" : "52000" }, total_supply: "1000000000", price_usd: "0.0042" } } };
+  };
+  const tokenInfo = new TokenInfoService({ fetchJson: async (url) => { const rest = url.split("/tokens/")[1]; return gt(rest.replace("/info", ""), rest.endsWith("/info")); }, sleep: async () => {}, nowMs: now, gapMs: 0 });
+  // Hyperliquid candle backfill fixture: a gentle random walk that ends at the current mark, so majors have a full 24 h and 7 d chart at once.
+  const walk = (coin, interval, start, end) => {
+    const step = interval === "1m" ? 60_000 : 900_000, base = coin === "BTC" ? 65_000 : 3_200, out = [];
+    let seed = coin.charCodeAt(0) * 7 + (interval === "1m" ? 1 : 3);
+    const n = Math.floor((end - start) / step);
+    for (let i = 0; i < n; i++) {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      const wave = Math.sin((i / n) * 6.5) * 0.03 + Math.sin((i / n) * 21) * 0.008 + ((seed % 1000) / 1000 - 0.5) * 0.004, c = base * (1 + wave * (interval === "1m" ? 0.5 : 1));
+      out.push({ t: Math.ceil(start / step) * step + i * step, T: 0, s: coin, i: interval, o: String(c.toFixed(2)), h: String((c * 1.001).toFixed(2)), l: String((c * 0.999).toFixed(2)), c: String(c.toFixed(2)), v: "1", n: 1 });
+    }
+    return out;
+  };
+  const hlPost = async (_u, body) => { const { req } = JSON.parse(body); return walk(req.coin, req.interval, req.startTime, req.endTime); };
   const cache = new PriceCache(new WithHyperliquid(fake.source, hl), { nowMs: now, ttlMs: 4_000, maxStaleMs: 30_000, fullRefreshMs: 1 });
-  const svc = new PaperService({ store: new PaperStore(store), cache, now, network: "devnet", config: { ...LEGACY, leaderboardMinTrades: 2, ...o.config } });
+  const svc = new PaperService({ store: new PaperStore(store), cache, now, network: "devnet", tokenInfo, hlBackfill: { apiUrl: "https://hl.test/info", post: hlPost, sleep: async () => {}, gapMs: 0 }, config: { ...LEGACY, leaderboardMinTrades: 2, ...o.config } });
   await cache.refresh([]);
 
   // static server + /social/* proxy, filled in below (the social server needs the page's host as its sign-in domain)
@@ -79,9 +102,10 @@ export async function startStack(app, o = {}) {
   await new Promise((r) => social.listen(0, "127.0.0.1", r));
 
   const crank = async (n = 1, ms = 5_000) => { for (let i = 0; i < n; i++) { t += ms; fake.slot += BigInt(Math.round(ms / 400)); await svc.crank(); } };
-  await crank(63); // Hyperliquid's TWAP needs ~5 minutes of samples before a market is tradable
+  await svc.crank(); svc.markets({}); await tokenInfo.idle();
+  await crank(63); await svc.backfillIdle(); // Hyperliquid's TWAP needs ~5 minutes of samples before a market is tradable
   return {
-    url: `http://${host}/`, host, svc, fake, crank, now,
+    url: `http://${host}/`, host, svc, fake, crank, now, tokenInfo,
     hl: { set: (name, mark) => { hlState[name] = mark; } },
     mints,
     async close() { web.closeAllConnections(); web.close(); social.closeAllConnections(); social.close(); store.close(); },
