@@ -22,7 +22,7 @@
  *       pool_base_token_account @139 | pool_quote_token_account @171 | lp_supply u64 @203 | coin_creator @211 |
  *       is_mayhem_mode bool @243 | is_cashback_coin bool @244 | virtual_quote_reserves i128 @245 | creator_fee_bps u64 @261 | ...
  *     (every pubkey is 32 bytes, no padding; the first 8 bytes are the Anchor discriminator). Older pools are shorter than 261
- *     bytes; a pool with a non-zero `virtual_quote_reserves` ("boost" pool) is refused because its price is not reserve / reserve.
+ *     bytes; PumpSwap prices on vault + `virtual_quote_reserves` and counts vault - protocol_fees - creator_fees as liquidity (pump-swap-sdk semantics).
  *   Raydium CP-Swap `PoolState` (raydium-cp-swap, the layout graduation.ts and perps/pool.ts already rely on): disc 8 | amm_config @8 |
  *     pool_creator @40 | token_0_vault @72 | token_1_vault @104 | lp_mint @136 | token_0_mint @168 | token_1_mint @200 |
  *     token_0_program @232 | token_1_program @264 | observation_key @296 | auth_bump @328 | status @329 | lp_mint_decimals @330 |
@@ -91,19 +91,27 @@ export interface DecodedPool {
   baseMint: string; quoteMint: string; baseVault: string; quoteVault: string;
   /** Decimals stored in the pool state itself (CP-Swap), null where the pool does not hold them (PumpSwap). */
   baseDecimals: number | null; quoteDecimals: number | null;
-  /** Fees accrued inside each vault (CP-Swap), subtracted from the balance. 0 for PumpSwap. */
+  /** Fees accrued inside each vault, subtracted from the balance to get the liquidity (CP-Swap: protocol + fund + creator fees; PumpSwap: protocol_fees + creator_fees). */
   baseFees: bigint; quoteFees: bigint;
+  /**
+   * Signed amount added to the quote vault balance to PRICE the pool (PumpSwap `virtual_quote_reserves`, i128; 0 for CP-Swap). Per pump.fun's
+   * pump-swap-sdk (types/sdk.ts, Pool.protocolFees): "vault balance + virtualQuoteReserves still prices the pool, but only
+   * vault balance - protocolFees - creatorFees is liquidity".
+   */
+  quotePriceAdjust: bigint;
 }
 export function decodePumpSwapPool(d: Uint8Array): DecodedPool {
   if (d.length < 203 || !hasDisc(d, PUMPSWAP_POOL_DISC)) throw new PoolReject("bad_pool_data", "not a PumpSwap pool account");
   const baseMint = keyAt(d, 43, "base_mint"), quoteMint = keyAt(d, 75, "quote_mint");
   const baseVault = keyAt(d, 139, "pool_base_token_account"), quoteVault = keyAt(d, 171, "pool_quote_token_account");
-  if (d.length >= 261) {
-    const v = dv(d);
-    const virt = v.getBigUint64(245, true) | (v.getBigInt64(245 + 8, true) << 64n); // i128 little endian
-    if (virt !== 0n) throw new PoolReject("virtual_reserves", "pool has virtual quote reserves (boost pool)");
-  }
-  return { venue: "pumpswap", baseMint, quoteMint, baseVault, quoteVault, baseDecimals: null, quoteDecimals: null, baseFees: 0n, quoteFees: 0n };
+  // Layout (pump-swap-sdk 2.2.0 IDL): ... coin_creator @211 | is_mayhem_mode @243 | is_cashback_coin @244 | virtual_quote_reserves i128 @245 |
+  // creator_fee_bps u64 @261 | can_edit_creator_fee @269 | is_holder_reward @270 | protocol_fees u64 @271 | creator_fees u64 @279. Older, shorter
+  // accounts have zeros for the fields they lack.
+  let virt = 0n, quoteFees = 0n;
+  const v = dv(d);
+  if (d.length >= 261) virt = v.getBigUint64(245, true) | (v.getBigInt64(245 + 8, true) << 64n); // i128 little endian
+  if (d.length >= 287) quoteFees = v.getBigUint64(271, true) + v.getBigUint64(279, true);
+  return { venue: "pumpswap", baseMint, quoteMint, baseVault, quoteVault, baseDecimals: null, quoteDecimals: null, baseFees: 0n, quoteFees, quotePriceAdjust: virt };
 }
 /** Decodes a CP-Swap pool and orients it so the wrapped-SOL side is the quote. */
 export function decodeCpSwapPool(d: Uint8Array): DecodedPool {
@@ -112,8 +120,8 @@ export function decodeCpSwapPool(d: Uint8Array): DecodedPool {
   if ((d[329] & 4) !== 0) throw new PoolReject("swap_disabled", "pool status disables swaps");
   const dec0 = d[331], dec1 = d[332];
   const f0 = poolFeeTotal(d, false), f1 = poolFeeTotal(d, true);
-  if (m1 === WSOL && m0 !== WSOL) return { venue: "raydium-cpswap", baseMint: m0, quoteMint: m1, baseVault: v0, quoteVault: v1, baseDecimals: dec0, quoteDecimals: dec1, baseFees: f0, quoteFees: f1 };
-  if (m0 === WSOL && m1 !== WSOL) return { venue: "raydium-cpswap", baseMint: m1, quoteMint: m0, baseVault: v1, quoteVault: v0, baseDecimals: dec1, quoteDecimals: dec0, baseFees: f1, quoteFees: f0 };
+  if (m1 === WSOL && m0 !== WSOL) return { venue: "raydium-cpswap", baseMint: m0, quoteMint: m1, baseVault: v0, quoteVault: v1, baseDecimals: dec0, quoteDecimals: dec1, baseFees: f0, quoteFees: f1, quotePriceAdjust: 0n };
+  if (m0 === WSOL && m1 !== WSOL) return { venue: "raydium-cpswap", baseMint: m1, quoteMint: m0, baseVault: v1, quoteVault: v0, baseDecimals: dec1, quoteDecimals: dec0, baseFees: f1, quoteFees: f0, quotePriceAdjust: 0n };
   throw new PoolReject("quote_not_sol", "neither side of the pool is wrapped SOL");
 }
 /** SPL token account (also Token-2022's base layout): mint @0, amount @64, state @108. */
@@ -162,7 +170,9 @@ export function externalGate(cfg: ExternalConfig, detected: Cluster): { enabled:
 }
 
 export interface DiscoveredPool { pool: string; venue: Venue; mint: string; symbol: string; name: string; liquidityUsd: number }
-const GECKO_DEXES: { dex: string; venue: Venue }[] = [{ dex: "pumpswap", venue: "pumpswap" }, { dex: "raydium-cp-swap", venue: "raydium-cpswap" }];
+/** GeckoTerminal dex ids, in order of preference; for a venue with several candidates the first that answers (not 404) is remembered. */
+const GECKO_DEXES: { dex: string[]; venue: Venue }[] = [{ dex: ["pumpswap"], venue: "pumpswap" }, { dex: ["raydium-cpmm", "raydium_cpmm", "raydium-cp-swap"], venue: "raydium-cpswap" }];
+const geckoDexFound = new Map<Venue, string>();
 const clean = (s: unknown, max: number): string => (typeof s === "string" ? s.replace(/[^\p{L}\p{N} ._$-]/gu, "").trim().slice(0, max) : "");
 /**
  * Parses one GeckoTerminal v2 `/networks/solana/dexes/{dex}/pools` page. Keeps SOL-quoted pools of this dex with at least `minLiqUsd` of
@@ -172,7 +182,7 @@ const clean = (s: unknown, max: number): string => (typeof s === "string" ? s.re
 export function parseGeckoPools(json: unknown, venue: Venue, minLiqUsd: number): DiscoveredPool[] {
   const data = (json as { data?: unknown } | null)?.data;
   if (!Array.isArray(data)) return [];
-  const dexId = GECKO_DEXES.find((d) => d.venue === venue)!.dex;
+  const dexIds = GECKO_DEXES.find((d) => d.venue === venue)!.dex;
   const out: DiscoveredPool[] = [];
   for (const e of data.slice(0, 100)) {
     try {
@@ -180,7 +190,7 @@ export function parseGeckoPools(json: unknown, venue: Venue, minLiqUsd: number):
       const rel = (e as { relationships?: Record<string, { data?: { id?: unknown } }> }).relationships ?? {};
       const id = (r: string) => { const v = rel[r]?.data?.id; return typeof v === "string" && v.startsWith("solana_") ? v.slice(7) : null; };
       const dex = rel.dex?.data?.id;
-      if (typeof dex === "string" && dex !== dexId) continue;
+      if (typeof dex === "string" && !dexIds.includes(dex)) continue;
       if (id("quote_token") !== WSOL) continue;
       const mint = id("base_token"), pool = a.address;
       if (!isPoolAddress(pool) || !isPoolAddress(mint) || mint === WSOL) continue;
@@ -210,11 +220,22 @@ export const fetchJsonDefault: FetchJson = async (url) => {
 export async function discoverExternalPools(o: { minLiqUsd: number; max: number; fetchJson?: FetchJson; sleep?: (ms: number) => Promise<void>; gapMs?: number; log?: (m: string) => void }): Promise<DiscoveredPool[]> {
   const fetchJson = o.fetchJson ?? fetchJsonDefault, sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))), gap = o.gapMs ?? 2_100;
   const all: DiscoveredPool[] = [];
-  for (let i = 0; i < GECKO_DEXES.length; i++) {
-    const { dex, venue } = GECKO_DEXES[i];
-    if (i > 0) await sleep(gap);
-    try { all.push(...parseGeckoPools(await fetchJson(`https://api.geckoterminal.com/api/v2/networks/solana/dexes/${dex}/pools?page=1`), venue, o.minLiqUsd)); }
-    catch (e) { o.log?.(`[paper] external discovery (${dex}) failed: ${(e as Error).message}`); }
+  let calls = 0;
+  for (const { dex, venue } of GECKO_DEXES) {
+    const known = geckoDexFound.get(venue);
+    for (const id of known ? [known] : dex) {
+      if (calls++ > 0) await sleep(gap);
+      try {
+        all.push(...parseGeckoPools(await fetchJson(`https://api.geckoterminal.com/api/v2/networks/solana/dexes/${id}/pools?page=1`), venue, o.minLiqUsd));
+        geckoDexFound.set(venue, id);
+        break;
+      } catch (e) {
+        const msg = (e as Error).message;
+        if (/\b404\b/.test(msg) && !known && id !== dex[dex.length - 1]) continue; // unknown id: try the next candidate
+        o.log?.(`[paper] external discovery (${id}) failed: ${msg}`);
+        break;
+      }
+    }
   }
   all.sort((a, b) => b.liquidityUsd - a.liquidityUsd);
   const seenMint = new Set<string>(), seenPool = new Set<string>(), out: DiscoveredPool[] = [];
@@ -361,8 +382,11 @@ export class ExternalPriceSource {
     if (dp.venue !== m.venue || dp.baseMint !== m.baseMint || dp.baseVault !== m.baseVault || dp.quoteVault !== m.quoteVault) throw new PoolReject("pool_changed", "pool no longer matches what was verified");
     if (!bv || !qv) throw new PoolReject("vault_missing", "a vault account does not exist");
     this.checkVault(bv, m.baseMint); this.checkVault(qv, m.quoteMint);
-    const tokens = netOfFees(decodeTokenAccount(bv.data).amount, dp.baseFees), sol = netOfFees(decodeTokenAccount(qv.data).amount, dp.quoteFees);
-    const spot = spotFromReserves(sol, tokens);
+    const qBal = decodeTokenAccount(qv.data).amount;
+    const tokens = netOfFees(decodeTokenAccount(bv.data).amount, dp.baseFees), sol = netOfFees(qBal, dp.quoteFees); // sol: real liquidity (caps)
+    const priceSol = dp.quotePriceAdjust === 0n ? sol : qBal + dp.quotePriceAdjust; // PumpSwap prices on vault + virtual_quote_reserves
+    if (priceSol <= 0n) throw new PoolReject("empty_pool", "the pool's pricing reserve is not positive");
+    const spot = spotFromReserves(priceSol, tokens);
     if (spot === null) throw new PoolReject("empty_pool", "a reserve is empty");
     const last = s.ring.lastMs;
     if (last !== null && t - last > 2 * this.crankMs) s.ring.clear(); // a gap in the history: warm up again
