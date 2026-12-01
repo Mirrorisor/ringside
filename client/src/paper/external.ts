@@ -169,7 +169,7 @@ export function externalGate(cfg: ExternalConfig, detected: Cluster): { enabled:
   return { enabled: true };
 }
 
-export interface DiscoveredPool { pool: string; venue: Venue; mint: string; symbol: string; name: string; liquidityUsd: number }
+export interface DiscoveredPool { pool: string; venue: Venue; mint: string; symbol: string; name: string; liquidityUsd: number; volume24hUsd: number }
 /**
  * GeckoTerminal dex ids, in order of preference; for a venue with several candidates the first that answers (not 404) is remembered.
  * GeckoTerminal has no separate CP-Swap id (its Solana list has "raydium", "raydium-clmm", "raydium-launchlab"): "raydium" mixes AMM v4
@@ -202,7 +202,8 @@ export function parseGeckoPools(json: unknown, venue: Venue, minLiqUsd: number):
       if (!Number.isFinite(liq) || liq < minLiqUsd) continue;
       const base = typeof a.name === "string" ? a.name.split(" / ")[0] : ""; // "BONK / SOL" -> the base token's label
       const symbol = clean(base, 12) || (mint as string).slice(0, 4);
-      out.push({ pool: pool as string, venue, mint: mint as string, symbol, name: clean(base, 32) || symbol, liquidityUsd: liq });
+      const vol = Number((a.volume_usd as { h24?: unknown } | undefined)?.h24);
+      out.push({ pool: pool as string, venue, mint: mint as string, symbol, name: clean(base, 32) || symbol, liquidityUsd: liq, volume24hUsd: Number.isFinite(vol) && vol > 0 ? vol : 0 });
     } catch { /* one malformed entry is skipped */ }
   }
   return out;
@@ -221,7 +222,7 @@ export const fetchJsonDefault: FetchJson = async (url) => {
  * The top SOL-quoted pools of both venues, by liquidity, one per mint, at most `max`. GeckoTerminal's free tier allows about 30 requests a
  * minute: the two page-1 requests are spaced by `gapMs` (2.1 s). A failing dex is skipped (logged), never fatal.
  */
-export async function discoverExternalPools(o: { minLiqUsd: number; max: number; fetchJson?: FetchJson; sleep?: (ms: number) => Promise<void>; gapMs?: number; log?: (m: string) => void }): Promise<DiscoveredPool[]> {
+export async function discoverExternalPools(o: { minLiqUsd: number; max: number; minVolumeUsd?: number; fetchJson?: FetchJson; sleep?: (ms: number) => Promise<void>; gapMs?: number; log?: (m: string) => void }): Promise<DiscoveredPool[]> {
   const fetchJson = o.fetchJson ?? fetchJsonDefault, sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))), gap = o.gapMs ?? 2_100;
   const all: DiscoveredPool[] = [];
   let calls = 0;
@@ -230,7 +231,7 @@ export async function discoverExternalPools(o: { minLiqUsd: number; max: number;
     for (const id of known ? [known] : dex) {
       if (calls++ > 0) await sleep(gap);
       try {
-        all.push(...parseGeckoPools(await fetchJson(`https://api.geckoterminal.com/api/v2/networks/solana/dexes/${id}/pools?page=1`), venue, o.minLiqUsd));
+        all.push(...parseGeckoPools(await fetchJson(`https://api.geckoterminal.com/api/v2/networks/solana/dexes/${id}/pools?page=1&sort=h24_volume_usd_desc`), venue, o.minLiqUsd));
         geckoDexFound.set(venue, id);
         break;
       } catch (e) {
@@ -241,12 +242,17 @@ export async function discoverExternalPools(o: { minLiqUsd: number; max: number;
       }
     }
   }
-  all.sort((a, b) => b.liquidityUsd - a.liquidityUsd);
-  const seenMint = new Set<string>(), seenPool = new Set<string>(), out: DiscoveredPool[] = [];
+  // Real trading first: most 24h volume first (GeckoTerminal's default order is by trade count, which bots and copycats inflate). One market per
+  // SYMBOL: copycat tokens reuse a popular ticker, and the one with the most volume is almost always the real one.
+  const minVol = o.minVolumeUsd ?? 0;
+  all.sort((a, b) => b.volume24hUsd - a.volume24hUsd || b.liquidityUsd - a.liquidityUsd);
+  const seenMint = new Set<string>(), seenPool = new Set<string>(), seenSym = new Set<string>(), out: DiscoveredPool[] = [];
   for (const p of all) {
     if (out.length >= Math.min(o.max, MAX_POOLS)) break;
-    if (seenMint.has(p.mint) || seenPool.has(p.pool)) continue;
-    seenMint.add(p.mint); seenPool.add(p.pool); out.push(p);
+    if (p.volume24hUsd < minVol) continue;
+    const sym = p.symbol.toUpperCase();
+    if (seenMint.has(p.mint) || seenPool.has(p.pool) || seenSym.has(sym)) continue;
+    seenMint.add(p.mint); seenPool.add(p.pool); seenSym.add(sym); out.push(p);
   }
   return out;
 }

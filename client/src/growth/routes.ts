@@ -134,7 +134,7 @@ export function createGrowth(o: GrowthOptions): Growth {
     signedIn(e) {
       try {
         referrals.recordSignIn(e.wallet, e.ip, e.nowMs);
-        if (e.ref !== undefined) referrals.claim(e.wallet, e.ref);
+        if (e.ref !== undefined) referrals.claim(e.wallet, e.ref, e.nowMs);
       } catch (err) { console.error(`[growth] sign-in hook: ${(err as Error).message}`); }
     },
   };
