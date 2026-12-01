@@ -5,6 +5,7 @@ import {
   bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtSol, fmtUsd, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, usdcToString,
 } from "../../src/paper/view";
 import { triggerProblem } from "../../src/paper/triggers";
+import { cardFileName, drawPnlCard, xIntentUrl, type CardCanvas, type PnlCardInput } from "../../src/paper/pnlcard";
 
 type Kid = Node | string | number | null | undefined | false;
 const h = (tag: string, attrs?: Parameters<typeof hh>[1], ...kids: Kid[]) => hh(tag, attrs ?? null, ...kids);
@@ -60,6 +61,7 @@ export function createPaperUi(deps: PaperDeps) {
   let orderType: "market" | "limit" = "market";
   /** The caller's open limit orders, and the stop-loss / take-profit being edited per position (kept across the 5 s redraws). */
   let orders: Json[] = [];
+  let closedTrades: Json[] = [];
   const editState = new Map<string, { sl: string; tp: string }>();
   let editingKey: string | null = null;
   let busy = false;
@@ -300,7 +302,7 @@ export function createPaperUi(deps: PaperDeps) {
           h("td", { class: "n" }, fmtUsd(p.sizeUsd)), h("td", { class: "n" }, fmtUsd(p.collateral)), h("td", { class: "n" }, fmtSol(q64ToSolPerToken(str(p.entryQ64), decOf(p)))),
           h("td", { class: `n ${cls(pnl)}` }, fmtSigned(p.unrealizedPnl)), h("td", { class: "n" }, p.liquidationQ64 ? fmtSol(q64ToSolPerToken(str(p.liquidationQ64), decOf(p))) : "–"),
           h("td", { class: "n" }, ...levelCell(p.stopLossQ64, p)), h("td", { class: "n" }, ...levelCell(p.takeProfitQ64, p)),
-          h("td", null, h("button", { onclick: () => void closePos(p) }, "Close"), " ", h("button", { "aria-expanded": String(editingKey === key), onclick: () => { editingKey = editingKey === key ? null : key; drawPositions(); } }, "SL/TP")))];
+          h("td", null, h("button", { onclick: () => void closePos(p) }, "Close"), " ", h("button", { "aria-expanded": String(editingKey === key), onclick: () => { editingKey = editingKey === key ? null : key; drawPositions(); } }, "SL/TP"), " ", h("button", { onclick: () => openCard(positionCard(p)) }, "Share")))];
         if (editingKey === key) rows.push(h("tr", null, h("td", { colspan: "10" }, triggerEditor(p))));
         return rows;
       }))));
@@ -316,6 +318,71 @@ export function createPaperUi(deps: PaperDeps) {
         h("td", { class: "n" }, fmtSol(q64ToSolPerToken(str(o.limitQ64), decOf(o)))), h("td", { class: "n" }, fmtUsd(o.sizeUsd)), h("td", { class: "n" }, fmtUsd(o.collateral)),
         h("td", { class: "n" }, `in ${fmtDuration(Number(o.expiresTs) - now)}`), h("td", { class: "n" }, orderReasonWords(o.reason ? str(o.reason) : null)),
         h("td", null, h("button", { onclick: () => void cancelOrder(o) }, "Cancel")))))));
+  }
+  // ---- shareable PnL card (client-side canvas, nothing leaves the browser) ---------------------------------------
+  const num = (v: unknown): number => Number(v);
+  function positionCard(p: Json): PnlCardInput {
+    const basis = num(p.basis), pnl = num(p.unrealizedPnl);
+    return { symbol: str(p.symbol) || shortAddr(str(p.mint)), side: p.side === "short" ? "short" : "long", leverage: num(p.leverage), roiPct: basis > 0 ? (pnl / basis) * 100 : NaN, pnlUsd: pnl,
+      entry: q64ToSolPerToken(str(p.entryQ64), decOf(p)), exit: q64ToSolPerToken(str(p.markQ64), decOf(p)), status: "open", wallet: signer.address(), ts: Math.floor(Date.now() / 1000) };
+  }
+  function tradeCard(t: Json): PnlCardInput {
+    const basis = num(t.basis), col = num(t.collateral), dec = Number.isInteger(t.decimals) ? Number(t.decimals) : 6;
+    return { symbol: str(t.symbol) || shortAddr(str(t.mint)), side: t.side === "short" ? "short" : "long", leverage: col > 0 ? num(t.sizeUsd) / col : NaN, roiPct: basis > 0 ? (num(t.pnl) / basis) * 100 : NaN, pnlUsd: num(t.pnl),
+      entry: t.entryQ64 ? q64ToSolPerToken(str(t.entryQ64), dec) : null, exit: q64ToSolPerToken(str(t.fillQ64), dec), status: "closed", wallet: signer.address(), ts: num(t.ts) };
+  }
+  function closedTable(): HTMLElement {
+    if (!closedTrades.length) return h("p", { class: "muted" }, "No closed paper trades yet.");
+    return table(["Closed", "Token", "Result", "ROI", ""], closedTrades.map((t) => {
+      const basis = num(t.basis);
+      return [fmtAgo(num(t.ts)), `${str(t.symbol) || shortAddr(str(t.mint))} ${str(t.side)}${t.kind === "liquidation" ? " (liquidated)" : t.kind === "adl" ? " (ADL)" : ""}${t.trigger ? ` · ${str(t.trigger)}` : ""}`,
+        h("b", { class: cls(t.pnl) }, `${fmtSigned(t.pnl)} USDC`), basis > 0 ? fmtPct((num(t.pnl) / basis) * 100, 1) : "–", h("button", { onclick: () => openCard(tradeCard(t)) }, "Share")];
+    }), 2);
+  }
+  const fmtAgo = (ts: number): string => `${fmtDuration(Math.max(0, Date.now() / 1000 - ts))} ago`;
+  /** A modal with the card on a 1200x630 canvas: download, copy (where the browser allows it) and a share-to-X link whose text we generate. */
+  function openCard(base: PnlCardInput) {
+    const opener = document.activeElement as HTMLElement | null;
+    const input: PnlCardInput = { ...base };
+    const canvas = document.createElement("canvas");
+    canvas.setAttribute("role", "img"); canvas.setAttribute("aria-label", "Paper trade PnL card preview");
+    canvas.style.cssText = "width:100%;max-width:600px;height:auto;border-radius:12px;display:block";
+    const nameIn = h("input", { class: "num", placeholder: "Name on the card (optional)", maxlength: "24", "aria-label": "Name on the card", oninput: () => redraw() }) as HTMLInputElement;
+    const note = h("p", { class: "muted", role: "status", style: "margin:6px 0 0" });
+    const xLink = h("a", { class: "btn", target: "_blank", rel: "noopener noreferrer" }, "Share on X");
+    const toBlob = () => new Promise<Blob | null>((res) => canvas.toBlob((b) => res(b), "image/png"));
+    function redraw() {
+      input.name = nameIn.value;
+      if (!drawPnlCard(canvas as unknown as CardCanvas, input)) { note.textContent = "This browser cannot draw the card."; return; }
+      xLink.setAttribute("href", xIntentUrl(input));
+    }
+    const dl = h("button", { class: "primary", onclick: async () => {
+      const b = await toBlob();
+      if (!b) { note.textContent = "Could not make the image."; return; }
+      const url = URL.createObjectURL(b);
+      const a = h("a", { href: url, download: cardFileName(input) });
+      document.body.append(a); (a as HTMLAnchorElement).click(); a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      note.textContent = "Downloaded.";
+    } }, "Download PNG");
+    const canCopy = typeof navigator !== "undefined" && !!navigator.clipboard && typeof navigator.clipboard.write === "function" && typeof ClipboardItem !== "undefined";
+    const copy = canCopy ? h("button", { onclick: async () => {
+      const b = await toBlob();
+      if (!b) { note.textContent = "Could not make the image."; return; }
+      try { await navigator.clipboard.write([new ClipboardItem({ "image/png": b })]); note.textContent = "Image copied."; } catch { note.textContent = "Your browser blocked copying the image; use Download."; }
+    } }, "Copy image") : null;
+    const close = () => { window.removeEventListener("keydown", onKey); overlay.remove(); opener?.focus?.(); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    const closeB = h("button", { onclick: close }, "Close");
+    const overlay = h("div", { role: "dialog", "aria-modal": "true", "aria-label": "Share your paper PnL card", style: "position:fixed;inset:0;z-index:1000;background:#000a;display:flex;align-items:center;justify-content:center;padding:12px;overflow:auto",
+      onclick: (e: MouseEvent) => { if (e.target === overlay) close(); } },
+      h("div", { class: "card", style: "max-width:640px;width:100%" }, h("div", { class: "phead" }, h("h3", null, "Share your PnL card"), paperBadge()), canvas,
+        h("div", { style: "margin:10px 0 0" }, nameIn), h("div", { class: "two", style: "margin-top:8px;gap:6px;flex-wrap:wrap" }, dl, copy, xLink, closeB), note,
+        h("p", { class: "note" }, "The card is drawn in your browser and says it is a simulated paper trade. Nothing is uploaded; the X link opens a post with text we wrote, and you choose whether to attach the image.")));
+    document.body.append(overlay);
+    window.addEventListener("keydown", onKey);
+    redraw();
+    closeB.focus();
   }
   async function cancelOrder(o: Json) {
     try { await paperApi.cancelOrder(Number(o.id)); setMsg("Limit order cancelled; the collateral is back in your paper cash."); } catch (e) { setMsg(errMsg(e), true); }
@@ -338,15 +405,17 @@ export function createPaperUi(deps: PaperDeps) {
     const here = all.filter((p) => p.mint === marketMint);
     posCard.append(h("div", { class: "rows2" }, h("div", null, h("span", null, "Paper cash"), h("b", null, `${fmtUsd(account.cash)} USDC`)), h("div", null, h("span", null, "Positions equity"), h("b", null, `${fmtUsd(account.positionsEquity)} USDC`))),
       h("h4", null, "Selected token"), posTable(here, false), h("h4", null, `All paper positions (${all.length})`), posTable(all, true),
-      h("h4", null, `Open limit orders (${orders.length})`), ordersTable());
+      h("h4", null, `Open limit orders (${orders.length})`), ordersTable(),
+      h("h4", null, "Recent closed trades"), closedTable());
   }
 
   // ---- data loop ------------------------------------------------------------------------------------------------
   async function refresh() {
-    if (!signedIn(signer)) { account = null; orders = []; market = null; drawTicket(); drawPositions(); return; }
+    if (!signedIn(signer)) { account = null; orders = []; closedTrades = []; market = null; drawTicket(); drawPositions(); return; }
     try {
       account = await paperApi.account();
       orders = asArr((await paperApi.orders().catch(() => ({ orders: [] }))).orders);
+      closedTrades = asArr((await paperApi.trades(40).catch(() => ({ trades: [] }))).trades).filter((t) => t.kind === "close" || t.kind === "reduce" || t.kind === "liquidation" || t.kind === "adl").slice(0, 10);
       const mint = currentMint(); marketMint = mint;
       market = mint ? await paperApi.market(mint).catch(() => null) : null;
     } catch (e) { setMsgIfIdle(errMsg(e)); }
@@ -364,14 +433,14 @@ export function createPaperUi(deps: PaperDeps) {
     if (m !== marketMint) { marketMint = m; market = null; drawTicket(); drawPositions(); void refresh(); } };
 
   // ---- Paper tab (vault, leaderboard, stats) --------------------------------------------------------------------
-  let lbMetric = "pnl", lbWindow = "7d";
+  let lbMetric = "pnl", lbSeason = "current";
   async function tabView(box: HTMLElement, live: () => boolean, again: () => void) {
     box.append(h("div", { class: "sh" }, h("h2", null, "Paper"), paperBadge()),
       h("p", { class: "warn" }, "Paper trading only. No deposits, no prizes."));
     if (!gate(box, signer, again)) return;
     const out = h("p", { class: "muted", role: "status" });
     const act = (f: () => Promise<unknown>, ok: string) => async () => { try { await f(); out.className = "muted"; out.textContent = ok; } catch (e) { out.className = "err"; out.textContent = errMsg(e); } if (live()) { clear(box); again(); } };
-    const [lp, stats, board, acc] = await Promise.all([paperApi.lp(), paperApi.stats(), paperApi.leaderboard(lbMetric, lbWindow), paperApi.account()]);
+    const [lp, stats, board, acc, seasons] = await Promise.all([paperApi.lp(), paperApi.stats(), paperApi.leaderboard(lbMetric, lbSeason).catch(() => paperApi.leaderboard(lbMetric, "all")), paperApi.account(), paperApi.seasons().catch(() => ({}) as Json)]);
     if (!live()) return;
     const v: Json = lp.vault ?? {}, w: Json | null = lp.withdrawal ?? null;
     box.append(h("div", { class: "row" }, h("span", { class: "grow muted" }, `Paper cash: ${fmtUsd(acc.cash)} USDC · equity ${fmtUsd(acc.equity)} USDC`), h("button", { onclick: () => { clear(box); again(); } }, "Refresh")), out);
@@ -400,11 +469,27 @@ export function createPaperUi(deps: PaperDeps) {
       h("p", { class: "note" }, "How withdrawals work: request a withdrawal, wait 24 hours, then you have a 24-hour window to complete it. You are paid the lower of the share value at the request and at completion, so you share any loss in between. If you cancel a request you cannot make a new one for 24 hours. Vault profit comes from fees, funding and trader losses; it is all simulated.")));
 
     // Leaderboard
-    const seg = (opts: string[], cur: string, set: (s: string) => void) => h("div", { class: "seg3", style: `grid-template-columns:repeat(${opts.length},1fr)` }, ...opts.map((o) => h("button", { "aria-pressed": String(o === cur), onclick: () => { set(o); clear(box); again(); } }, o)));
+    const seg = (opts: string[], cur: string, set: (s: string) => void, labels: Record<string, string> = {}) => h("div", { class: "seg3", style: `grid-template-columns:repeat(${opts.length},1fr)` }, ...opts.map((o) => h("button", { "aria-pressed": String(o === cur), onclick: () => { set(o); clear(box); again(); } }, labels[o] ?? o)));
+    // Season switcher: the current season, the last few finished ones, and all time. The countdown ticks while the tab is shown.
+    const past = asArr(seasons.past).slice(0, 3), curS: Json | null = seasons.current ?? null;
+    const seasonOpts = ["current", ...past.map((s) => String(s.index)), "all"];
+    const seasonLabels: Record<string, string> = { current: curS ? `Season ${curS.index}` : "Current", all: "All time", ...Object.fromEntries(past.map((s) => [String(s.index), `Season ${s.index}`])) };
+    if (!seasonOpts.includes(lbSeason)) lbSeason = "current";
+    const countdown = h("p", { class: "muted", style: "margin:6px 0", role: "timer" });
+    const endTs = Number(board.endTs ?? 0), startTs = Number(board.startTs ?? seasons.upcoming?.startTs ?? 0);
+    const paintCountdown = () => {
+      const now = Date.now() / 1000;
+      countdown.textContent = board.season === "all" ? "All time: every closed paper trade counts."
+        : board.upcoming || (board.season === "current" && !curS) ? `The first season starts in ${fmtDuration(startTs - now)}.`
+        : board.current && endTs > now ? `Season ${board.season} ends in ${fmtDuration(endTs - now)}. Accounts are not reset; seasons only scope this board.`
+        : board.season !== undefined ? `Season ${board.season} has ended (trades closed ${new Date(Number(board.startTs) * 1000).toISOString().slice(0, 10)} to ${new Date((endTs - 1) * 1000).toISOString().slice(0, 10)}).` : "";
+    };
+    paintCountdown();
+    const cdTimer = window.setInterval(() => { if (!live() || !countdown.isConnected) window.clearInterval(cdTimer); else paintCountdown(); }, 1000);
     const rows = asArr(board.leaders);
     const lbRow = (r: Json, i: number | string) => [String(i), str(r.displayName) || shortAddr(str(r.wallet)), h("b", { class: cls(r.pnl) }, fmtSigned(r.pnl)), bpsPct(r.roiBps), fmtPct(Number(r.winRate) * 100, 0), String(r.trades)];
     box.append(h("div", { class: "card" }, h("div", { class: "phead" }, h("h3", null, "Paper leaderboard"), paperBadge()),
-      seg(["pnl", "roi", "winrate"], lbMetric, (s) => { lbMetric = s; }), seg(["24h", "7d", "all"], lbWindow, (s) => { lbWindow = s; }),
+      seg(["pnl", "roi", "winrate"], lbMetric, (s) => { lbMetric = s; }), seg(seasonOpts, lbSeason, (s) => { lbSeason = s; }, seasonLabels), countdown,
       rows.length ? table(["#", "Trader", "Realised PnL", "ROI", "Win rate", "Trades"], rows.map((r) => lbRow(r, r.rank)), 2) : h("p", { class: "muted" }, `No ranked paper traders yet (minimum ${board.minTrades ?? 3} closed trades).`),
       board.me ? h("p", { class: "muted" }, "You: ", `${fmtSigned(board.me.pnl)} USDC · ${board.me.trades} trades`) : null,
       h("p", { class: "note" }, str(board.note))));

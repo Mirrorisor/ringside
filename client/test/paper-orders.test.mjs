@@ -364,7 +364,8 @@ test("migration: an existing database without the trade trigger column is upgrad
   const a = new PaperStore(social);
   const cols = db.prepare("PRAGMA table_info(paper_trades)").all().map((c) => c.name);
   assert.ok(cols.includes("fill_trigger"));
-  assert.equal(a.getMeta("schema"), "2");
+  assert.equal(a.getMeta("schema"), "3");
+  assert.ok(cols.includes("entry_px"));
   const old = a.trades("w", 10, null).items[0];
   assert.equal(old.trigger, null); assert.equal(old.pnl, 1n);
   const id = a.addTrade({ ts: 2, wallet: "w", mint: "m", kind: "close", side: 0, sizeUsd: 1n, collateral: 1n, px: 1n, mark: 1n, fee: 0n, payout: 1n, pnl: 0n, basis: 1n, trigger: "tp" });
@@ -405,4 +406,20 @@ test("trigger slippage is configurable: with 0 bps a gap past the level is refus
   assert.equal((await pos(w, u)).length, 1);
   assert.equal((await pos(w, u))[0].triggerRefusal.reason, "price_out_of_bounds");
   w.close();
+});
+
+test("migration: a database already at schema 2 (trigger column, no entry price) gains the entry column", () => {
+  const social = new SocialStore(":memory:");
+  const db = social.database;
+  db.exec(`CREATE TABLE paper_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE paper_trades (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, wallet TEXT NOT NULL, mint TEXT NOT NULL, kind TEXT NOT NULL, side INTEGER NOT NULL,
+      size INTEGER NOT NULL, collateral INTEGER NOT NULL, px TEXT NOT NULL, mark TEXT NOT NULL, fee INTEGER NOT NULL, payout INTEGER NOT NULL, pnl INTEGER NOT NULL, basis INTEGER NOT NULL, fill_trigger TEXT);
+    INSERT INTO paper_meta (key, value) VALUES ('schema', '2');
+    INSERT INTO paper_trades (ts, wallet, mint, kind, side, size, collateral, px, mark, fee, payout, pnl, basis, fill_trigger) VALUES (1, 'w', 'm', 'close', 0, 5, 3, '7', '7', 0, 3, 1, 2, 'sl');`);
+  const a = new PaperStore(social);
+  assert.ok(db.prepare("PRAGMA table_info(paper_trades)").all().some((c) => c.name === "entry_px"));
+  const old = a.trades("w", 10, null).items[0];
+  assert.equal(old.trigger, "sl"); assert.equal(old.entryPx, null);
+  assert.equal(a.getMeta("schema"), "3");
+  social.close();
 });

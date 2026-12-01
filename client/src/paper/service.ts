@@ -7,6 +7,7 @@ import * as E from "./engine.js";
 import { EngineError, type Clock, type Market, type Position, type PriceView, type Side, type Vault } from "./engine.js";
 import { initialPriceQ64, type CachedQuote, type PriceCache, type SolUsd } from "./prices.js";
 import { CLOSING, type AccountRow, type LimitOrderRow, type PaperStore, type PositionRow, type TradeKind, type TradeRow, type TradeTrigger } from "./store.js";
+import { DEFAULT_SEASON_DAYS, defaultSeasonConfig, listSeasons, resolveSeason, seasonWindow, type SeasonConfig } from "./seasons.js";
 import { limitCrossed, triggerHit, triggerProblem, type TriggerKind } from "./triggers.js";
 import { DEFAULT_SLIPPAGE_BPS, MAX_SLIPPAGE_BPS } from "../perps/math.js";
 
@@ -28,11 +29,13 @@ export interface PaperConfig {
   /** PAPER_TRIGGER_SLIPPAGE_BPS: slippage allowed around a stop-loss / take-profit price when it closes the position (default 300) */ triggerSlippageBps: number;
   /** Most open limit orders per wallet (10) */ maxOpenOrders: number;
   /** PAPER_ORDER_EXPIRY_SEC: default life of a limit order (7 days) */ orderExpirySec: number;
+  /** PAPER_SEASON_START (unix seconds of season 0) and PAPER_SEASON_DAYS: leaderboard seasons (see seasons.ts) */ seasonStartSec: number; seasonDays: number;
 }
 export const DEFAULT_CONFIG: PaperConfig = {
   startUsdc: 10_000n * USDC, topupUsdc: 1_000n * USDC, topupIntervalSec: 86_400, topupBelowUsdc: 1_000n * USDC, topupMaxTotalUsdc: 20_000n * USDC,
   vaultSeedUsdc: 100_000n * USDC, minSizeUsdc: 1n * USDC, maxPositions: 20, leaderboardMinTrades: 3, capMult: 1, capScale: 1,
   triggerSlippageBps: 300, maxOpenOrders: 10, orderExpirySec: 7 * 86_400,
+  seasonStartSec: defaultSeasonConfig().startSec, seasonDays: DEFAULT_SEASON_DAYS,
 };
 /** Owner of the vault's seed shares. Not a wallet (it cannot sign in), so nobody can withdraw it. */
 /** The account size that real caps are proportioned for: a fresh mainnet coin allows about $9 per position at $150 SOL. */
@@ -336,6 +339,7 @@ export class PaperService {
     const pos: Position = row?.pos ?? E.emptyPosition(wallet, req.mint, req.side);
     const ctx = { vault, market, pos, view: t.view, clock, curveComplete: t.complete && !t.migrated, capMult: this.capMult(), creatorFeesToLp: !!t.external };
     let basis = row?.basis ?? 0n;
+    const entryBefore = pos.entryPriceQ64; // the engine resets / averages the position in place
     const acc = o.acc ?? this.acceptable(req, !closing, req.side);
     let res: E.FillResult;
     let collateralIn = 0n;
@@ -386,7 +390,7 @@ export class PaperService {
       const cur = this.store.getTriggers(wallet, req.mint, req.side);
       this.store.putTriggers(wallet, req.mint, req.side, sl ?? cur?.stopLossQ64 ?? null, tp ?? cur?.takeProfitQ64 ?? null);
     }
-    const tradeId = this.store.addTrade({ ts: t0, wallet, mint: req.mint, kind: res.kind as TradeKind, side: req.side, sizeUsd: res.sizeUsd, collateral: closing ? res.collateralReleased : collateralIn, px: res.px, mark: res.mark, fee: res.fee, payout: res.payout, pnl, basis: basisReleased, trigger: o.trigger ?? null });
+    const tradeId = this.store.addTrade({ ts: t0, wallet, mint: req.mint, kind: res.kind as TradeKind, side: req.side, sizeUsd: res.sizeUsd, collateral: closing ? res.collateralReleased : collateralIn, px: res.px, mark: res.mark, fee: res.fee, payout: res.payout, pnl, basis: basisReleased, trigger: o.trigger ?? null, entryPx: closing ? entryBefore : pos.entryPriceQ64 });
     return {
       paper: true as const, status: "filled" as const, tradeId, kind: res.kind, fillQ64: q64str(res.px), markQ64: q64str(res.mark), fillSol: priceSol(res.px, q.quote.external?.decimals),
       sizeUsd: usd(res.sizeUsd), fee: usd(res.fee), payout: usd(res.payout), realizedPnl: usd(pnl), cash: usd(acct.cash), trigger: o.trigger ?? null,
@@ -510,8 +514,9 @@ export class PaperService {
     return { paper: true as const, trades: r.items.map((t) => this.tradeView(t)), next: r.next };
   }
   private tradeView(t: TradeRow) {
-    return { paper: true as const, id: t.id, ts: t.ts, mint: t.mint, kind: t.kind, side: t.side === 0 ? "long" : "short", sizeUsd: usd(t.sizeUsd), collateral: usd(t.collateral),
-      fillQ64: q64str(t.px), markQ64: q64str(t.mark), fee: usd(t.fee), payout: usd(t.payout), pnl: usd(t.pnl), basis: usd(t.basis), trigger: t.trigger ?? null };
+    const c = this.cache.get(t.mint);
+    return { paper: true as const, id: t.id, ts: t.ts, mint: t.mint, symbol: c?.quote.symbol ?? "", decimals: c?.quote.external?.decimals ?? 6, kind: t.kind, side: t.side === 0 ? "long" : "short", sizeUsd: usd(t.sizeUsd), collateral: usd(t.collateral),
+      fillQ64: q64str(t.px), markQ64: q64str(t.mark), fee: usd(t.fee), payout: usd(t.payout), pnl: usd(t.pnl), basis: usd(t.basis), trigger: t.trigger ?? null, entryQ64: t.entryPx == null ? null : q64str(t.entryPx) };
   }
 
   // ---- LP ----
@@ -631,11 +636,11 @@ export class PaperService {
     E.crankMarket(vault, market, view, clock, this.capMult());
     const rows = new Map(this.store.positionsIn(market.mint).map((r) => [`${r.pos.owner}:${r.pos.side}`, r]));
     const ctx = (p: Position) => ({ vault, market, pos: p, view, clock, curveComplete: q.quote.complete && !q.quote.migrated, capMult: this.capMult(), creatorFeesToLp: !!q.quote.external });
-    const settle = (r: PositionRow, f: E.Fill) => {
+    const settle = (r: PositionRow, f: E.Fill, entryPx: bigint) => {
       const acct = this.account(r.pos.owner);
       acct.cash += f.payout;
       this.store.putAccount(acct);
-      this.store.addTrade({ ts: t0, wallet: r.pos.owner, mint: market.mint, kind: f.kind as TradeKind, side: r.pos.side, sizeUsd: f.sizeUsd, collateral: f.collateralReleased, px: f.px, mark: f.mark, fee: 0n, payout: f.payout, pnl: f.payout - r.basis, basis: r.basis });
+      this.store.addTrade({ ts: t0, wallet: r.pos.owner, mint: market.mint, kind: f.kind as TradeKind, side: r.pos.side, sizeUsd: f.sizeUsd, collateral: f.collateralReleased, px: f.px, mark: f.mark, fee: 0n, payout: f.payout, pnl: f.payout - r.basis, basis: r.basis, entryPx });
       this.store.putPosition(r.pos, 0n);
       rows.delete(`${r.pos.owner}:${r.pos.side}`);
     };
@@ -643,7 +648,7 @@ export class PaperService {
     for (const r of [...rows.values()]) {
       const mark = E.quote(vault, market, view, clock).mark;
       if (!E.health(r.pos, market, mark).liquidatable) continue;
-      try { settle(r, E.liquidate(ctx(r.pos))); report.liquidations++; } catch (e) { if (!(e instanceof EngineError && e.code === "Healthy")) throw e; }
+      try { const entry = r.pos.entryPriceQ64; settle(r, E.liquidate(ctx(r.pos)), entry); report.liquidations++; } catch (e) { if (!(e instanceof EngineError && e.code === "Healthy")) throw e; }
     }
     // ADL: most profitable first, until the market is back under its budget (the call itself re-checks it).
     for (let i = 0; i < 500 && market.adlMode; i++) {
@@ -651,9 +656,10 @@ export class PaperService {
       const ranked = E.adlRanking([...rows.values()].map((r) => r.pos), market, mark);
       if (!ranked.length) break;
       const target = rows.get(`${ranked[0].owner}:${ranked[0].side}`)!;
+      const entry = target.pos.entryPriceQ64;
       const f = E.autoDeleverage(ctx(target.pos), ranked.slice(1));
       if (!f) break;
-      settle(target, f); report.adls++;
+      settle(target, f, entry); report.adls++;
     }
     // Stop-loss / take-profit on what survived liquidation, oldest position first. A refused close keeps the level armed and records why.
     const reasonOf = (e: unknown): string => { const h = httpError(e); return h instanceof PaperError ? h.code : "error"; };
@@ -703,17 +709,39 @@ export class PaperService {
     return () => { stopped = true; clearInterval(h); };
   }
 
-  // ---- leaderboards ----
-  leaderboard(metric: "pnl" | "roi" | "winrate", window: "24h" | "7d" | "all", limit: number, me?: string) {
-    const since = window === "all" ? 0 : this.sec() - (window === "24h" ? 86_400 : 7 * 86_400);
+  // ---- seasons and leaderboards ----
+  private seasonCfg = (): SeasonConfig => ({ startSec: this.cfg.seasonStartSec, days: this.cfg.seasonDays });
+  /** The current season (with its countdown) and the past ones, computed from PAPER_SEASON_START / PAPER_SEASON_DAYS. */
+  seasons() {
+    const c = this.seasonCfg(), now = this.sec(), l = listSeasons(c, now);
+    return { paper: true as const, now, startsAt: c.startSec, days: c.days, current: l.current, upcoming: l.upcoming, past: l.past, pastTotal: l.pastTotal,
+      note: "Seasons are time windows that only scope the leaderboard; accounts are never reset." };
+  }
+  /**
+   * `season`: "current" (default when no `window` is given), a past season's index, or "all". It ranks trades closed inside that window; the legacy
+   * `window` (24h / 7d / all) is used only when `season` is not given.
+   */
+  leaderboard(metric: "pnl" | "roi" | "winrate", window: "24h" | "7d" | "all" | null, limit: number, me?: string, season?: string) {
+    const now = this.sec();
+    let since = 0, until = Number.MAX_SAFE_INTEGER, scope: Record<string, unknown>, upcoming = false;
+    if (season !== undefined || window === null) {
+      const w = resolveSeason(this.seasonCfg(), now, season ?? "current");
+      if (w === undefined) throw err(400, "invalid_param", "season must be current, all, or the index of a season that has started.");
+      if (w === "upcoming") { upcoming = true; const s0 = seasonWindow(this.seasonCfg(), 0); since = s0.startTs; until = s0.startTs; scope = { season: "current", upcoming: s0 }; }
+      else if (w === null) scope = { season: "all" };
+      else { since = w.startTs; until = w.endTs; scope = { season: w.index, startTs: w.startTs, endTs: w.endTs, current: now < w.endTs, secondsLeft: Math.max(0, w.endTs - now) }; }
+    } else {
+      since = window === "all" ? 0 : now - (window === "24h" ? 86_400 : 7 * 86_400);
+      scope = { window };
+    }
     const row = (r: { wallet: string; displayName: string; pnl: bigint; basis: bigint; trades: number; wins: number }, rank?: number) => ({
       paper: true as const, rank, wallet: r.wallet, displayName: r.displayName, pnl: usd(r.pnl), roiBps: r.basis > 0n ? Number((r.pnl * 10_000n) / r.basis) : 0,
       winRate: r.trades ? r.wins / r.trades : 0, trades: r.trades, wins: r.wins, volumeBasis: usd(r.basis),
     });
-    const rows = this.store.leaderboard(since, this.cfg.leaderboardMinTrades, metric, limit);
+    const rows = upcoming ? [] : this.store.leaderboard(since, this.cfg.leaderboardMinTrades, metric, limit, until);
     return {
-      paper: true as const, metric, window, minTrades: this.cfg.leaderboardMinTrades, note: "Realised results of closed paper trades (net of fees and funding); open positions are not counted.",
-      leaders: rows.map((r, i) => row(r, i + 1)), me: me ? row(this.store.walletStats(me, since)) : undefined,
+      paper: true as const, metric, ...scope, minTrades: this.cfg.leaderboardMinTrades, note: "Realised results of closed paper trades (net of fees and funding); open positions are not counted.",
+      leaders: rows.map((r, i) => row(r, i + 1)), me: me ? row(this.store.walletStats(me, since, until)) : undefined,
     };
   }
 
