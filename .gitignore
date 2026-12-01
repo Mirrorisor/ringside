@@ -11,6 +11,7 @@ client/dist/
 # Secrets and keys: never commit
 .env
 .env.*
+!.env.example
 *.key
 *keypair*.json
 id.json

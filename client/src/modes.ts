@@ -16,6 +16,23 @@ export function flag(v: string | undefined, def: boolean): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// Web app: paper-only mode
+// ---------------------------------------------------------------------------
+
+/** VITE_PAPER_ONLY=1 at build time: the app opens into paper perps only (no launch, spot, real perps or wallet transactions). Default off. */
+export function paperOnly(envValue: string | undefined): boolean {
+  return flag(envValue, false);
+}
+
+/**
+ * Called before anything builds, signs or submits a transaction. In paper-only mode it always throws,
+ * so no code path can move real funds even if a screen were reachable by mistake.
+ */
+export function assertTransactionsAllowed(paperOnlyMode: boolean, what = "transaction"): void {
+  if (paperOnlyMode) throw new Error(`Paper trading only: ${what} is disabled. Nothing real can be sent from this app yet.`);
+}
+
+// ---------------------------------------------------------------------------
 // init-mainnet.ts
 // ---------------------------------------------------------------------------
 

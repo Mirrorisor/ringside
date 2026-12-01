@@ -1,4 +1,4 @@
-import { defineConfig } from "vite";
+import { defineConfig, loadEnv, type Plugin } from "vite";
 import { existsSync, readFileSync } from "node:fs";
 
 // Helius key stays on this machine: the dev server adds it to proxied requests,
@@ -12,7 +12,21 @@ const withKey = (path: string) => {
   return p + (p.includes("?") ? "&" : "?") + `api-key=${heliusKey}`;
 };
 
+// VITE_PAPER_ONLY=1 builds the paper-only app: index.html loads app/paperonly.ts (paper perps, wallet-signature sign-in, no
+// launch / spot / real perps / transaction code) instead of app/main.ts, so none of that code is in the bundle.
+const paperOnlyEntry = (): Plugin => ({
+  name: "ringside-paper-only-entry",
+  transformIndexHtml: {
+    order: "pre",
+    handler(html) {
+      const on = /^(1|true|yes|on)$/i.test((process.env.VITE_PAPER_ONLY ?? loadEnv(process.env.NODE_ENV ?? "production", process.cwd(), "VITE_").VITE_PAPER_ONLY ?? "").trim());
+      return on ? html.replace('src="./main.ts"', 'src="./paperonly.ts"') : html;
+    },
+  },
+});
+
 export default defineConfig({
+  plugins: [paperOnlyEntry()],
   root: "app",
   resolve: { preserveSymlinks: true },
   server: {

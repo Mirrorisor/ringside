@@ -1,0 +1,58 @@
+# Ringside, paper-only. Run from this directory: docker compose up -d --build
+# Only Caddy is published (80/443); the social service is reachable only on the compose network.
+name: ringside
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  social:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: social
+    image: ringside-social:local
+    env_file: .env
+    environment:
+      # Fixed by the image layout, not by .env.
+      SOCIAL_HOST: "0.0.0.0"
+      SOCIAL_PORT: "8791"
+      SOCIAL_DB: /data/social.db
+      # Caddy is the only thing in front: key clients by the address it appends to X-Forwarded-For.
+      SOCIAL_TRUST_PROXY: "1"
+      # The sign-in message names this domain; it must be the domain people visit.
+      SOCIAL_DOMAIN: ${SOCIAL_DOMAIN:-${APP_DOMAIN}}
+    volumes:
+      - ringside-data:/data
+    expose:
+      - "8791"
+    restart: unless-stopped
+    logging: *logging
+
+  caddy:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: web
+    image: ringside-web:local
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?set APP_DOMAIN in deploy/.env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - social
+    restart: unless-stopped
+    logging: *logging
+
+volumes:
+  ringside-data:
+  caddy_data:
+  caddy_config:

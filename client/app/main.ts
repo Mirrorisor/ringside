@@ -11,7 +11,7 @@ import { TransactionInstruction } from "@solana/web3.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { mountSocial } from "./social/screens";
 import type { Signer } from "./social/auth";
-import { backendBase, devOverride } from "./social/config";
+import { backendBase, devOverride, guardTx } from "./social/config";
 import { createPaperUi } from "./paper/ui";
 import { probePaper } from "./paper/api";
 import launchIdl from "../../target/idl/ringside_launch.json";
@@ -128,6 +128,7 @@ const signerWallet = {
     return wallet.publicKey;
   },
   async signTransaction<T extends Transaction | VersionedTransaction>(tx: T): Promise<T> {
+    guardTx("signing a transaction"); // throws in a paper-only build (which never loads this file anyway)
     if (!external) {
       if (MAINNET) throw new Error("Connect a wallet first: on mainnet only your own wallet signs.");
       if (tx instanceof VersionedTransaction) tx.sign([localWallet]); else tx.partialSign(localWallet);
@@ -867,6 +868,7 @@ async function sponsoredOrder(side: number, kind: number, collateral: number, si
         BigInt(info.feeRecovery.minAmount),
       ));
     }
+    guardTx("a relayed order");
     tx.partialSign(trader);
     const r = await fetch(`${RELAYER}/v1/sponsor`, { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ transaction: tx.serialize({ requireAllSignatures: false }).toString("base64") }) });

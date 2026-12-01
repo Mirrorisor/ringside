@@ -1,0 +1,13 @@
+.git
+**/node_modules
+client/dist
+client/dist-app
+client/*.db
+programs
+sim
+tests
+tests-graduation
+docs
+target/*
+!target/idl
+deploy/.env
