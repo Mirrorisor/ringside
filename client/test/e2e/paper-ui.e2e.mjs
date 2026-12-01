@@ -862,3 +862,63 @@ test("phone 390px: no horizontal overflow in the banner, challenge sheet, invite
   assert.ok(hdr.sw <= hdr.cw, `header fits at 390px ${JSON.stringify(hdr)}`);
   await finish();
 });
+
+// -------------------------------------------------------------------------------------------------------------------
+// Admin statistics: the account menu offers the page only to an admin wallet (the quiet probe answers 200); nobody else ever sees it.
+test("admin: a non-admin wallet has no Admin entry, and the stats route answers 403 to it", async () => {
+  const { page } = s;
+  await signIn();
+  await page.locator("#acctBtn").click();
+  await page.locator("#acctSheet [data-invite] input").waitFor({ timeout: TMO });
+  assert.equal(await page.getByRole("button", { name: "Admin statistics" }).count(), 0, "a non-admin sees no Admin entry");
+  assert.equal(await page.locator("#adminPage").count(), 0);
+  const me = await apiLogin(newWallet());
+  assert.equal((await fetch(`${stack.url}social/paper/admin/stats`, { headers: { authorization: `Bearer ${me.token}` } })).status, 403);
+  assert.equal((await fetch(`${stack.url}social/paper/admin/stats`)).status, 401);
+  await finish();
+});
+
+test("admin: an admin wallet sees the Admin entry; the page has KPI tiles, charts on canvas, top markets and fits a 390px phone", async () => {
+  const w = newWallet();
+  await s.ctx.close(); await stack.close();
+  stack = await startStack(app, { adminWallets: [w.wallet] });
+  s = await newSession(browser, stack, w, PHONE_SESSION);
+  // activity today and yesterday, from other wallets: signs-ins, closed trades on a major and a memecoin, a liquidation
+  const rivals = [newWallet().wallet, newWallet().wallet, newWallet().wallet];
+  rivals.forEach((r, i) => { stack.store.database.prepare("INSERT OR IGNORE INTO users (wallet, first_seen) VALUES (?, ?)").run(r, nowSec() - i * 86_400 * 2); });
+  winTrades(rivals[0], 40); winTrades(rivals[1], 25); winTrades(rivals[0], 10, nowSec() - 86_400);
+  stack.ps.addTrade({ ts: nowSec(), wallet: rivals[2], mint: "hl:ETH", kind: "liquidation", side: 0, sizeUsd: 300_000_000n, collateral: 30_000_000n, px: 1n, mark: 1n, fee: 0n, payout: 0n, pnl: -30_000_000n, basis: 30_000_000n });
+  const { page } = s;
+  await open();
+  await connectAndSignIn(page);
+  await page.locator("#acctBtn").click();
+  const entry = page.locator("#acctSheet").getByRole("button", { name: "Admin statistics" });
+  await entry.waitFor({ timeout: TMO });
+  await noOverflow(page, "account menu with the Admin entry");
+  await entry.click();
+  const adm = page.locator("#adminPage");
+  await adm.getByRole("heading", { name: "Admin" }).waitFor({ timeout: TMO });
+  await adm.locator("[data-kpi=tradesClosed]").waitFor({ timeout: TMO });
+  assert.equal(await adm.locator("[data-kpi]").count(), 7 + 3 + 4, "every KPI tile, the totals and the vault / invite tiles");
+  assert.match(await adm.locator("[data-kpi=tradesClosed]").innerText(), /Trades closed\s+9\s+yesterday 4 · \+125%/i, "today's 8 wins + 1 liquidation vs yesterday's 4");
+  assert.match(await adm.locator("[data-kpi=liquidations]").innerText(), /Liquidations\s+1\s+yesterday 0 · new/i);
+  assert.equal(await adm.locator("canvas.adm-cv").count(), 7);
+  // the canvases are drawn: some pixel of each is not transparent
+  const drawn = await adm.locator("canvas.adm-cv").evaluateAll((cs) => cs.map((c) => { const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) return true; return false; }));
+  assert.deepEqual(drawn, [true, true, true, true, true, true, true], "every chart has ink");
+  const rows = await adm.locator("[data-market]").allInnerTexts();
+  assert.ok(rows.length >= 2 && /BTC/.test(rows[0]) && /hyperliquid/.test(rows[0]), `top markets as cards: ${JSON.stringify(rows)}`);
+  assert.ok(await adm.locator("[data-trader]").count() >= 1);
+  assert.ok(await adm.locator("[data-oi]").count() === 3);
+  // nothing on the page looks like a full wallet address
+  assert.equal(/\b[1-9A-HJ-NP-Za-km-z]{32,44}\b/.test(await adm.innerText()), false);
+  await noOverflow(page, "admin page at 390px");
+  const box = await adm.evaluate((e) => ({ sw: e.scrollWidth, cw: e.clientWidth }));
+  assert.ok(box.sw <= box.cw, `the admin page itself does not scroll sideways ${JSON.stringify(box)}`);
+  for (const t of await adm.locator(".adm-tile, .adm-card, .adm-row").evaluateAll((els) => els.map((e) => { const r = e.getBoundingClientRect(); return [r.left, r.right]; }))) assert.ok(t[0] >= 0 && t[1] <= 390.5, `a block is inside the 390px screen: ${t}`);
+  await page.screenshot({ path: process.env.ADMIN_SHOT ?? "/tmp/admin-page.png", fullPage: false }).catch(() => {});
+  // Escape closes it and the page is usable again
+  await page.keyboard.press("Escape");
+  await page.locator("#adminPage").waitFor({ state: "detached", timeout: TMO });
+  await finish();
+});

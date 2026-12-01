@@ -7,6 +7,7 @@
  *   GET  /paper/challenge                    PUBLIC (sign-in optional, adds `me`): today's challenge and its top 10
  *   GET  /paper/challenge/history?days=7     PUBLIC: winners of the previous days (1 to 30)
  *   GET  /paper/challenge/post?date=YYYY-MM-DD   sign-in AND a wallet in PAPER_ADMIN_WALLETS: the X post text for a finished day's winner
+ *   GET  /paper/admin/stats                  sign-in AND a wallet in PAPER_ADMIN_WALLETS: aggregate counts from our own database (see adminstats.ts); cached 60 s
  * A `ref` field on POST /auth/verify is claimed through the same rules as /social/invite/claim (see referrals.ts). All of it is paper.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -15,6 +16,7 @@ import { isWallet } from "../social/siws.js";
 import { resolveSeason, seasonWindow, defaultSeasonConfig, type SeasonConfig } from "../paper/seasons.js";
 import { usd } from "../paper/service.js";
 import { Referrals, type ReferralOptions } from "./referrals.js";
+import { AdminStats } from "./adminstats.js";
 import { Challenges, addDays, parseTz, validDate } from "./challenge.js";
 
 export interface GrowthContext {
@@ -35,6 +37,7 @@ export interface GrowthOptions {
   /** PAPER_CHALLENGE_TZ (default Australia/Perth) */ tz?: string;
   /** PAPER_ADMIN_WALLETS */ adminWallets?: string[];
   /** The paper leaderboard's minimum closed trades (default 3) */ minTrades?: number;
+  /** How long /paper/admin/stats is reused (default 60 s) */ adminCacheMs?: number;
   season?: SeasonConfig; claimWindowSec?: number; dailyCap?: number; cacheMs?: number;
 }
 
@@ -60,6 +63,7 @@ export function createGrowth(o: GrowthOptions): Growth {
   const referrals = new Referrals(o.store, refOpts);
   const challenges = new Challenges(o.store.database, { tz: parseTz(o.tz), now, cacheMs: o.cacheMs });
   const admins = new Set(o.adminWallets ?? []);
+  const adminStats = new AdminStats(o.store.database, { tz: parseTz(o.tz), now, minTrades, cacheMs: o.adminCacheMs });
   const season = o.season ?? defaultSeasonConfig();
   const inviteUrl = (code: string) => `https://${o.domain}/?ref=${code}`;
 
@@ -109,6 +113,12 @@ export function createGrowth(o: GrowthOptions): Growth {
       if (path === "/paper/leaderboard") { need("GET"); return c.send(200, invitesBoard(signedIn(), url)); }
       if (path === "/paper/challenge") { need("GET"); return c.send(200, challenges.view(challenges.today(), me ?? undefined)); }
       if (path === "/paper/challenge/history") { need("GET"); return c.send(200, challenges.history(intParam(url.searchParams.get("days"), 7, 1, 30, "days"))); }
+      if (path === "/paper/admin/stats") {
+        need("GET");
+        const who = signedIn();
+        if (!admins.has(who)) throw new GrowthError(403, "forbidden", "Forbidden.");
+        return c.send(200, adminStats.view());
+      }
       if (path === "/paper/challenge/post") {
         need("GET");
         const who = signedIn();
@@ -128,7 +138,7 @@ export function createGrowth(o: GrowthOptions): Growth {
   };
 
   return {
-    owns: (path, url) => path === "/social/invite" || path === "/social/invite/claim" || path === "/paper/challenge" || path.startsWith("/paper/challenge/")
+    owns: (path, url) => path === "/social/invite" || path === "/social/invite/claim" || path === "/paper/admin/stats" || path === "/paper/challenge" || path.startsWith("/paper/challenge/")
       || (path === "/paper/leaderboard" && url.searchParams.get("metric") === "invites"),
     handle,
     signedIn(e) {

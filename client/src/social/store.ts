@@ -23,6 +23,7 @@ export class SocialStore implements SocialPort, RevocationPort {
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS nonces (nonce TEXT PRIMARY KEY, wallet TEXT NOT NULL, message TEXT NOT NULL, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, issued_at INTEGER NOT NULL DEFAULT 0, ip_hash TEXT NOT NULL DEFAULT '');
       CREATE TABLE IF NOT EXISTS users (wallet TEXT PRIMARY KEY, first_seen INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS users_first_seen ON users (first_seen);
       CREATE TABLE IF NOT EXISTS revocations (user TEXT PRIMARY KEY, before INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS profiles (wallet TEXT PRIMARY KEY, display_name TEXT NOT NULL, bio TEXT NOT NULL, avatar_url TEXT, public INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS follows (id INTEGER PRIMARY KEY AUTOINCREMENT, follower TEXT NOT NULL, leader TEXT NOT NULL, UNIQUE (follower, leader));

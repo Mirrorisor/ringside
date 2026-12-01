@@ -206,7 +206,7 @@ A **simulation**: perps and an LP vault on every real launchpad token, traded wi
 | `PAPER_MAX_POSITIONS` / `PAPER_MIN_SIZE_USDC` | `20` / `1` | Open positions per wallet; smallest order |
 | `PAPER_SEASON_START` / `PAPER_SEASON_DAYS` | `2026-01-05` / `14` | ISO date (UTC; a date-time with or without a zone also works) of season 0 and the season length in days (1 to 365). Seasons are computed from these two values and never stored |
 | `PAPER_CHALLENGE_TZ` | `Australia/Perth` | IANA time zone whose calendar days are the daily-challenge windows (local midnight to midnight). A bad name stops the service at start |
-| `PAPER_ADMIN_WALLETS` | none | Comma-separated wallets allowed to call `GET /paper/challenge/post`. Unset: nobody can |
+| `PAPER_ADMIN_WALLETS` | none | Comma-separated wallets allowed to call `GET /paper/challenge/post` and `GET /paper/admin/stats`. Unset: nobody can |
 | `PAPER_CRANK_MS` | `5000` | Crank interval |
 | `PAPER_PUBLIC_CACHE_MS` | `4000` | How long anonymous answers of the public preview routes are reused (0 = no cache) |
 | `PAPER_TOKEN_INFO` / `PAPER_HL_BACKFILL` | on / on | `0` turns off the GeckoTerminal token info (mainnet only) / the Hyperliquid candle backfill |
@@ -236,7 +236,8 @@ Code in `client/src/growth/` (`referrals.ts`, `challenge.ts`, `routes.ts`), moun
   - `GET /paper/challenge` (public; sign-in adds `me`): `{id, date, title, rule, metric, startsAt, endsAt, secondsLeft, leaders: [{rank, displayName, shortWallet, value, valueText, tradeId?}] (top 10), me?: {rank|null, ...}}`.
   - `GET /paper/challenge/history?days=7` (public, 1 to 30): winners of the previous days, most recent first.
   - `GET /paper/challenge/post?date=YYYY-MM-DD` (sign-in and a wallet in `PAPER_ADMIN_WALLETS`; 403 otherwise; 409 until the day has ended; 404 when nobody won): `{text, length, winner}`, a post under 280 characters, always marked "(paper)", whose only user-controlled part is the winner's display name with `@` mentions, `#` tags, links and control characters removed and cut to 20 characters (the short wallet if nothing is left).
-- Tests: `test/growth-invites.test.mjs`, `test/growth-challenge.test.mjs`.
+- **Admin statistics** (`adminstats.ts`, privacy first: our own SQLite only, no third-party script, cookie or per-visitor tracking): `GET /paper/admin/stats` (sign-in and a wallet in `PAPER_ADMIN_WALLETS`; 401 / 403 otherwise), cached 60 s. Aggregates only, no wallet address except a top-5 traders list shown the way the leaderboards show them (display name and short wallet; private profiles left out). Fields: `totals` (`signedInUsers`, `accounts`, `withTrade`, `withClosedTrades` at the leaderboard minimum); `daily` (the last 30 days in `PAPER_CHALLENGE_TZ`, oldest first: `signIns` by `users.first_seen`, `activeTraders` = wallets with an order or fill, `tradesOpened` (kind `open`), `tradesClosed` (close, reduce, liquidation, ADL), `volumeUsd`, `liquidations`, `challengeEntrants` = wallets with a closing fill); `topMarkets` (10 by paper volume over 7 days, with `type` ringside / external / hyperliquid); `topTraders` (5 by realised PnL over 7 days); `invites` (`linksCreated`, `claims`, `counted`, `active`); `vault` (`tvlUsd`, `lpPnlUsd` = LP assets minus net deposits, `lpHolders`); `openInterest` per market type. All range queries use an index (`paper_trades.ts`, `paper_orders.created_ts`, `users.first_seen`). The app's account menu shows an "Admin statistics" entry only when a quiet probe of this route answers 200 (once per session); the page has KPI tiles (today vs yesterday), canvas charts and cards.
+- Tests: `test/growth-invites.test.mjs`, `test/growth-challenge.test.mjs`, `test/growth-admin.test.mjs`.
 
 #### Stop-loss, take-profit and limit orders
 

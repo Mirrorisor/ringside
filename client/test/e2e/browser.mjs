@@ -50,7 +50,7 @@ const WALLET_SCRIPT = (address) => `(() => {
 })();`;
 
 // Expected, harmless failures the browser logs on its own: the reachability probe's 401 before sign-in, and the quiet admin probe's 403 for non-admin wallets.
-const quietExpected = (m) => (/status of 401/.test(m.text()) && /\/social\/paper\/status$/.test(m.location().url)) || (/status of 403/.test(m.text()) && /\/social\/paper\/challenge\/post/.test(m.location().url));
+const quietExpected = (m) => (/status of 401/.test(m.text()) && /\/social\/paper\/status$/.test(m.location().url)) || (/status of 403/.test(m.text()) && /\/social\/paper\/(challenge\/post|admin\/stats)/.test(m.location().url));
 
 /** A fresh browser context + page with a new test wallet, console / network watchers and no internet (fonts are stubbed). */
 export async function newSession(browser, stack, w, opts = {}) {

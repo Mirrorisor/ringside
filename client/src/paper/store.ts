@@ -71,6 +71,7 @@ export class PaperStore implements HistoryStore, TokenInfoStore {
         reason TEXT, reason_ts INTEGER NOT NULL DEFAULT 0, closed_ts INTEGER NOT NULL DEFAULT 0, trade_id INTEGER);
       CREATE INDEX IF NOT EXISTS paper_orders_wallet ON paper_orders (wallet, status, id);
       CREATE INDEX IF NOT EXISTS paper_orders_mint ON paper_orders (mint, status, id);
+      CREATE INDEX IF NOT EXISTS paper_orders_created ON paper_orders (created_ts);
       CREATE TABLE IF NOT EXISTS paper_candles (mint TEXT NOT NULL, res INTEGER NOT NULL, t INTEGER NOT NULL, ohlc BLOB NOT NULL, PRIMARY KEY (mint, res, t)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS paper_tokeninfo (mint TEXT PRIMARY KEY, info TEXT, info_at INTEGER NOT NULL DEFAULT 0, mkt TEXT, mkt_at INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS paper_candles_t ON paper_candles (res, t);
