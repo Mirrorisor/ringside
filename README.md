@@ -205,6 +205,24 @@ A **simulation**: perps and an LP vault on every real launchpad token, traded wi
 | `PAPER_RPC_MAX_RPS` / `PAPER_FULL_REFRESH_MS` / `PAPER_DISCOVERY_MS` | `8` / `60000` / `60000` | RPC call rate; how often every token is re-read (markets with positions are read every crank); how long the token list is reused |
 | `PAPER_SOL_USD` | unset | Fallback SOL/USD when Pyth and Hermes are unavailable (unset: opens pause until Pyth is fresh) |
 
+#### External markets (real memecoins)
+
+Paper traders can also trade **real, existing Solana memecoins**, not only Ringside launches. An external market is priced from a SOL-quoted constant-product pool on PumpSwap or Raydium CP-Swap, read over RPC (`external.ts`). It is a simulation like everything here: nothing is traded on those pools, no wallet signs anything, and the Ringside launchpad is not involved. API responses mark them `external: true` with `venue: "pumpswap" | "raydium-cpswap"`, and the UI tags them "external · PumpSwap" and says "Simulated on a real <venue> pool's price; not a Ringside launch."
+
+- **Prices come from the chain, never from an API.** The pool account gives the two vaults and mints; spot = SOL vault / token vault (net of a CP-Swap pool's accrued fees), `solReserve` = the pool's SOL balance. A pool is only believed when its account is owned by the venue's program, the quote is wrapped SOL, the vaults hold the right mints and the token's decimals can be read; otherwise it is marked unavailable with a reason (`/paper/status` lists them) and the other markets carry on.
+- **TWAP**: these pools have no oracle, so the service keeps its own 300 s time-weighted average of its samples (one per crank). A market is `warming` (no new opens) until 300 s of samples exist, and warms up again after a failed read or a gap of more than 2 crank intervals. The engine's +-15% band around the TWAP is unchanged.
+- **Caps and tier**: tier 1 (as a graduated Ringside coin). The open-interest cap is 1% of the **real pool's SOL reserve** (at the current SOL/USD) per side, times `capScale`. Thin pools therefore get small caps. No creator fees or forfeits exist for these markets (the engine still books the 10% creator share as reserved paper accounting; nothing is ever paid).
+- **Mainnet only**: external markets start only when the RPC is proven to be mainnet by its genesis hash; otherwise one line is logged and they stay off. A Ringside launch always wins over an external pool of the same mint.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PAPER_EXTERNAL_POOLS` | unset | Comma list of PumpSwap / Raydium CP-Swap pool addresses to offer (invalid entries are skipped with a log line) |
+| `PAPER_EXTERNAL_DISCOVERY` | off | `1`: also list the top SOL-quoted pools of both venues from GeckoTerminal's free API (page 1 per venue, at most 30 requests a minute, every 6 h). It only chooses WHICH pools; prices still come from the RPC |
+| `PAPER_EXTERNAL_MIN_LIQ_USD` | `50000` | Smallest pool liquidity discovery accepts |
+| `PAPER_EXTERNAL_MAX` | `50` | Most discovered pools tracked (at most 200); pools named in `PAPER_EXTERNAL_POOLS` always count |
+
+Warnings: this is a **simulation** and says so everywhere; real memecoin pools are thin and can be manipulated, so the paper results are a demand signal, not a prediction of live performance. Discovery adds pools but never removes one that has been added (a pool with open paper positions must not vanish). Tests: `test/paper-external.test.mjs` (hand-built account buffers, no network).
+
 Tests: `test/paper-engine.test.mjs` (parity with the program), `test/paper-prices.test.mjs`, `test/paper-api.test.mjs` (temp DB, fake price source, no network).
 
 ### Gas sponsor (`client/src/sponsor.ts`)

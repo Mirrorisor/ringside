@@ -16,13 +16,18 @@
  *   PYTH_API_KEY / HERMES_URL   optional, as the keeper: Hermes as the second SOL/USD source
  *   PAPER_CAP_MULT           integer >= 1 (default 1): multiplies every market's OI cap in PAPER only, to test realistic sizes on devnet's tiny curves. Refused on mainnet.
  *   NETWORK                  mainnet | devnet (program IDs, launch price)
+ *   PAPER_EXTERNAL_POOLS     comma list of PumpSwap / Raydium CP-Swap pool addresses: EXTERNAL markets on real memecoins, priced from the chain (see external.ts)
+ *   PAPER_EXTERNAL_DISCOVERY 1: also list the top SOL-quoted pools from GeckoTerminal's free API (it only picks WHICH pools; prices always come from the RPC)
+ *   PAPER_EXTERNAL_MIN_LIQ_USD  smallest pool liquidity discovery accepts (default 50000); PAPER_EXTERNAL_MAX  most external pools (default 50, at most 200)
+ *   External markets run only on an RPC proven to be mainnet by its genesis hash; otherwise they are disabled with one log line.
  */
 import { networkFromEnv } from "../programids.js";
 import { detectCluster, resolveNetwork, type Cluster } from "../cluster.js";
 import { createPaperHandler, type PaperHandler } from "./routes.js";
 import { PaperService, USDC, DEFAULT_CONFIG, capScaleFor, type PaperConfig } from "./service.js";
 import { PaperStore } from "./store.js";
-import { PriceCache, RpcPriceSource, kitPaperRpc } from "./prices.js";
+import { PriceCache, RpcPriceSource, RateLimiter, kitPaperRpc, type PaperRpc, type PriceSource } from "./prices.js";
+import { CompositePriceSource, ExternalPriceSource, discoverExternalPools, externalConfigFromEnv, externalGate } from "./external.js";
 import type { SocialStore } from "../social/store.js";
 
 export const paperEnabled = (env: Record<string, string | undefined> = process.env): boolean => env.PAPER_ENABLED !== "0";
@@ -66,6 +71,20 @@ export function paperConfigFromEnv(env: Record<string, string | undefined> = pro
 }
 export const DEFAULT_RPC = { mainnet: "https://api.mainnet-beta.solana.com", devnet: "https://api.devnet.solana.com" } as const;
 
+/** Wraps the Ringside source with the external one when it is configured AND the RPC is proven mainnet; otherwise logs once and returns it unchanged. */
+export function externalSource(ringside: PriceSource, rpc: PaperRpc, limiter: RateLimiter, env: Record<string, string | undefined>, detected: Cluster, crankMs: number, log: (m: string) => void): PriceSource {
+  const cfg = externalConfigFromEnv(env, log);
+  const gate = externalGate(cfg, detected);
+  if (!gate.enabled) { if (gate.reason) log(gate.reason); return ringside; }
+  const ext = new ExternalPriceSource({
+    rpc, limiter, crankMs: Math.max(1_000, crankMs), max: cfg.max, log,
+    discover: cfg.discovery ? () => discoverExternalPools({ minLiqUsd: cfg.minLiqUsd, max: cfg.max, log }) : undefined,
+  });
+  ext.addPools(cfg.pools.map((pool) => ({ pool })), true);
+  log(`[paper] EXTERNAL markets on (simulation, real pool prices read over RPC): ${cfg.pools.length} configured pool(s)${cfg.discovery ? `, discovery on (min liquidity $${cfg.minLiqUsd}, max ${cfg.max})` : ""}`);
+  return new CompositePriceSource(ringside, ext, log);
+}
+
 export async function startPaper(social: SocialStore, env: Record<string, string | undefined> = process.env, log: (m: string) => void = console.log): Promise<{ handler: PaperHandler; service: PaperService; stop: () => void }> {
   const network = networkFromEnv(env);
   const capMult = capMultFromEnv(env, network); // throws before anything starts
@@ -75,10 +94,13 @@ export async function startPaper(social: SocialStore, env: Record<string, string
   const detected = await detectCluster(async () => String(await createSolanaRpc(rpcUrl).getGenesisHash().send()));
   const clusterErr = paperClusterError(env.NETWORK, detected, capMult);
   if (clusterErr) throw new Error(clusterErr);
-  const source = new RpcPriceSource({
-    rpc, maxRps: num(env, "PAPER_RPC_MAX_RPS", 8), discoveryMs: num(env, "PAPER_DISCOVERY_MS", 60_000),
+  const maxRps = num(env, "PAPER_RPC_MAX_RPS", 8);
+  const limiter = new RateLimiter(() => maxRps);
+  const ringside = new RpcPriceSource({
+    rpc, maxRps, limiter, discoveryMs: num(env, "PAPER_DISCOVERY_MS", 60_000),
     fallbackSolUsd: env.PAPER_SOL_USD ? Number(env.PAPER_SOL_USD) : undefined, pythApiKey: env.PYTH_API_KEY || undefined, hermesUrl: env.HERMES_URL || undefined,
   });
+  const source = externalSource(ringside, rpc, limiter, env, detected, num(env, "PAPER_CRANK_MS", 5_000), log);
   const cache = new PriceCache(source, { fullRefreshMs: num(env, "PAPER_FULL_REFRESH_MS", 60_000) });
   const cfg = paperConfigFromEnv(env);
   const capScale = capScaleFor(cfg.startUsdc ?? DEFAULT_CONFIG.startUsdc);

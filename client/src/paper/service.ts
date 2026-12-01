@@ -50,7 +50,8 @@ export function parseUsdc(v: unknown, field: string, allowZero = false): bigint 
   if (b === 0n && !allowZero) throw err(400, "invalid_amount", `${field} must be greater than zero.`);
   return b;
 }
-const priceSol = (q64: bigint): number => (Number(q64) / 2 ** 64) * 1e-3; // lamports per base unit -> SOL per token (6 decimals)
+/** Lamports per base unit -> SOL per whole token (6 decimals unless the token says otherwise: external markets). */
+const priceSol = (q64: bigint, decimals = 6): number => (Number(q64) / 2 ** 64) * 10 ** (decimals - 9);
 const q64str = (q: bigint) => q.toString();
 
 export interface OrderRequest {
@@ -115,6 +116,17 @@ export class PaperService {
     if (!a) { a = { wallet, cash: this.cfg.startUsdc, startUsdc: this.cfg.startUsdc, topupsTotal: 0n, lastTopupTs: 0, createdAt: this.sec() }; this.store.putAccount(a); }
     return a;
   }
+  /**
+   * A market on a real external pool (external.ts): tier 1 like a graduated Ringside coin (`graduateMarket`), banded around the pool's own
+   * TWAP. No creator: nothing on chain to send creator fees or forfeits to, so the market has none (`creator` is empty).
+   */
+  private externalMarket(t: CachedQuote["quote"], slot: bigint): Market {
+    const clock = this.clock(slot);
+    const px = t.view.twap > 0n ? t.view.twap : t.view.spot;
+    const m = E.createMarket({ mint: t.mint, curve: t.curve, creator: "", clock, anchorQ64: px });
+    E.graduateMarket(m, px, 1n << 64n, clock); // tier 1, gradPrice = band anchor = px
+    return m;
+  }
   /** A market row for a quoted token, creating it as `create_market` would (and graduating it once its curve migrated). */
   private market(q: CachedQuote, create: boolean): Market | null {
     const t = q.quote;
@@ -123,7 +135,7 @@ export class PaperService {
     if (!m) {
       if (!create) return null;
       if (t.complete && !t.migrated) throw err(409, "curve_complete", "This token's curve sold out and has not migrated yet; there is no market to open.");
-      m = E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) });
+      m = t.external ? this.externalMarket(t, q.slot) : E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) });
     }
     if (m.tier === 0 && t.migrated) E.graduateMarket(m, t.virtualSol, t.virtualTokens, clock);
     return m;
@@ -182,8 +194,9 @@ export class PaperService {
   /** Read-only market view for one quoted token. */
   private marketView(q: CachedQuote, vault: Vault, m: Market | null, wallet?: string) {
     const t = q.quote, clock = this.clock(q.slot);
-    const tier = m?.tier ?? (t.migrated ? 1 : 0);
-    const mm = m ?? E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) });
+    const dec = t.external?.decimals ?? 6;
+    const tier = m?.tier ?? (t.migrated || t.external ? 1 : 0);
+    const mm = m ?? (t.external ? this.externalMarket(t, q.slot) : E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) }));
     mm.tier = tier;
     if (!m && t.migrated) { mm.gradPriceQ64 = (t.virtualSol << 64n) / (t.virtualTokens || 1n); mm.bandAnchorQ64 = mm.gradPriceQ64; }
     const qt = E.quote(vault, mm, t.view, clock, this.capMult());
@@ -200,7 +213,7 @@ export class PaperService {
     if (vault.paused) reasons.push("paused");
     return {
       paper: true as const, mint: t.mint, name: t.name, symbol: t.symbol, tier, creator: t.creator, curveComplete: t.complete, graduated: t.migrated,
-      markQ64: q64str(qt.mark), spotQ64: q64str(qt.spot), twapQ64: q64str(t.view.twap), priceSol: priceSol(qt.mark), spotSol: priceSol(qt.spot),
+      markQ64: q64str(qt.mark), spotQ64: q64str(qt.spot), twapQ64: q64str(t.view.twap), priceSol: priceSol(qt.mark, dec), spotSol: priceSol(qt.spot, dec),
       fillQ64: { openLong: q64str(qt.fill.openLong), openShort: q64str(qt.fill.openShort), closeLong: q64str(qt.fill.closeLong), closeShort: q64str(qt.fill.closeShort) },
       limits: { maxLeverage: Number(E.tierParams(tier).maxLeverage), maintenanceBps: Number(E.tierParams(tier).maintenanceBps), feeBps: Number(E.tierParams(tier).feeBps),
         oiCap: qt.cap === null ? null : usd(qt.cap), sideCap: qt.sideCap === null ? null : usd(qt.sideCap), accountCap: qt.accountCap === null ? null : usd(qt.accountCap), skewCap: qt.skewCap === null ? null : usd(qt.skewCap) },
@@ -208,6 +221,7 @@ export class PaperService {
       budget: usd(qt.budget), budgetUsedBps: qt.budgetUsedBps, reduceOnly: qt.reduceOnly, adlMode: qt.adlMode,
       tradable: reasons.filter((r) => r !== "reduce_only" && r !== "curve_complete").length === 0 && !qt.reduceOnly && !(t.complete && !t.migrated),
       capMult: this.cfg.capMult, capScale: this.cfg.capScale ?? 1,
+      ...(t.external ? { external: true as const, venue: t.external.venue, pool: t.external.pool, decimals: t.external.decimals } : {}),
       ...(wallet ? { room: this.roomView(wallet, t, vault, mm, clock) } : {}),
       reasons, quoteAgeMs: age, slot: q.slot.toString(), solUsd: vault.solUsdE6 > 0n ? usd(vault.solUsdE6) : null,
     };
@@ -243,6 +257,7 @@ export class PaperService {
     const c = this.cache.get(p.mint);
     const m = this.store.getMarket(p.mint);
     let mark = p.entryPriceQ64, stale = true, liqPx: bigint | null = null, tier = 0;
+    const ext = c?.quote.external, dec = ext?.decimals ?? 6;
     let funding = 0n;
     if (m) {
       tier = m.tier; funding = E.fundingOwed(p, m.fundingIndex);
@@ -256,9 +271,10 @@ export class PaperService {
       view: {
         paper: true as const, mint: p.mint, symbol: c?.quote.symbol ?? "", side: p.side === 0 ? "long" : "short", tier,
         sizeUsd: usd(p.sizeUsd), collateral: usd(p.collateral), leverage: p.collateral > 0n ? Number((p.sizeUsd * 100n) / p.collateral) / 100 : 0,
-        entryQ64: q64str(p.entryPriceQ64), markQ64: q64str(mark), entrySol: priceSol(p.entryPriceQ64), markSol: priceSol(mark), markStale: stale,
-        unrealizedPnl: usd(unrealized), fundingOwed: usd(funding), equity: usd(equity), liquidationQ64: liqPx === null ? null : q64str(liqPx), liquidationSol: liqPx === null ? null : priceSol(liqPx),
+        entryQ64: q64str(p.entryPriceQ64), markQ64: q64str(mark), entrySol: priceSol(p.entryPriceQ64, dec), markSol: priceSol(mark, dec), markStale: stale,
+        unrealizedPnl: usd(unrealized), fundingOwed: usd(funding), equity: usd(equity), liquidationQ64: liqPx === null ? null : q64str(liqPx), liquidationSol: liqPx === null ? null : priceSol(liqPx, dec),
         basis: usd(r.basis), openedSlot: p.openedSlot.toString(),
+        ...(ext ? { external: true as const, venue: ext.venue, decimals: ext.decimals } : {}),
       },
     };
   }
@@ -330,7 +346,7 @@ export class PaperService {
     this.store.putPosition(pos, basis);
     const tradeId = this.store.addTrade({ ts: t0, wallet, mint: req.mint, kind: res.kind as TradeKind, side: req.side, sizeUsd: res.sizeUsd, collateral: closing ? res.collateralReleased : collateralIn, px: res.px, mark: res.mark, fee: res.fee, payout: res.payout, pnl, basis: basisReleased });
     return {
-      paper: true as const, status: "filled" as const, tradeId, kind: res.kind, fillQ64: q64str(res.px), markQ64: q64str(res.mark), fillSol: priceSol(res.px),
+      paper: true as const, status: "filled" as const, tradeId, kind: res.kind, fillQ64: q64str(res.px), markQ64: q64str(res.mark), fillSol: priceSol(res.px, q.quote.external?.decimals),
       sizeUsd: usd(res.sizeUsd), fee: usd(res.fee), payout: usd(res.payout), realizedPnl: usd(pnl), cash: usd(acct.cash),
       position: pos.sizeUsd > 0n ? this.positionView({ pos, basis }, vault).view : null,
     };
@@ -544,7 +560,7 @@ export class PaperService {
         sum.badDebt += L.badDebt; sum.unrealized += unrealized; sum.volume += tt.volume; sum.trades += tt.trades; sum.liquidations += L.liquidations; sum.adls += L.adls;
         sum.insuranceBalance += m.insurance; sum.traderNetPnl += m.traderNetPnl;
         return {
-          paper: true as const, mint: m.mint, tier: m.tier, symbol: c?.quote.symbol ?? "", reduceOnly: m.reduceOnly, adlMode: m.adlMode,
+          paper: true as const, mint: m.mint, tier: m.tier, symbol: c?.quote.symbol ?? "", ...(c?.quote.external ? { external: true as const, venue: c.quote.external.venue } : {}), reduceOnly: m.reduceOnly, adlMode: m.adlMode,
           oiLong: usd(m.oiLong), oiShort: usd(m.oiShort), openPositions: mine.length, traders: tt.traders, trades: tt.trades, volume: usd(tt.volume),
           netTraderPnl: usd(m.traderNetPnl), traderRealizedPnl: usd(L.traderRealized), unrealizedTraderPnl: usd(unrealized), unrealizedNote: "at the current mark, not in LP assets",
           fees: { total: usd(L.feesTotal), lps: usd(L.feesLp), protocol: usd(L.feesProtocol), keeper: usd(L.feesKeeper), creator: usd(L.feesCreator), insurance: usd(L.feesInsurance) },
@@ -572,6 +588,8 @@ export class PaperService {
       };
     });
   }
+  /** Health of the external pools (null when external markets are off). */
+  externalStatus(): unknown { return this.cache.sourceStatus(); }
   lastCrankMs(): number | null { const v = this.store.getMeta("last_crank"); return v ? Number(v) : null; }
 }
 export { CLOSING };

@@ -35,7 +35,10 @@ export interface TokenQuote {
   view: PriceView;
   /** The curve's TWAP over the 750-slot window at the read slot (used to anchor a new market's band). */
   curveTwapQ64: bigint;
+  /** Set for an external market (a real pool that is not a Ringside launch, see external.ts). `curve` is then the pool address and `creator` is empty. */
+  external?: ExternalInfo;
 }
+export interface ExternalInfo { venue: "pumpswap" | "raydium-cpswap"; pool: string; /** token decimals (the engine prices lamports per base unit) */ decimals: number }
 export interface SolUsd { e6: bigint; ts: bigint; source: "pyth" | "hermes" | "fallback" }
 export interface PriceSource {
   /** Every launch token, with its curve state. May be cached by the source. */
@@ -43,6 +46,10 @@ export interface PriceSource {
   /** Fresh quotes for these mints and the slot they were read at. */
   read(mints: string[]): Promise<{ slot: bigint; quotes: TokenQuote[] }>;
   solUsd(): Promise<SolUsd | null>;
+  /** Optional: called by `PriceCache.refresh` on every crank (external sources sample their pools here). Errors are swallowed. */
+  tick?(): Promise<void>;
+  /** Optional: JSON-safe health of the source's external pools (served by /paper/status). */
+  status?(): unknown;
 }
 
 // ---- curve maths ------------------------------------------------------------------------------------------------
@@ -143,6 +150,8 @@ export interface PaperRpc {
   /** Every Curve account of the launch program. */
   getCurves(): Promise<{ key: string; data: Uint8Array }[]>;
   getMultiple(keys: string[]): Promise<(Uint8Array | null)[]>;
+  /** Like `getMultiple` but with each account's owner program (external pools are only trusted when owned by the venue's program). */
+  getMultipleInfo?(keys: string[]): Promise<({ data: Uint8Array; owner: string } | null)[]>;
 }
 /** The real RPC (@solana/kit). Only used when PAPER_RPC_URL is configured; tests never reach it. */
 export async function kitPaperRpc(url: string): Promise<PaperRpc> {
@@ -165,7 +174,34 @@ export async function kitPaperRpc(url: string): Promise<PaperRpc> {
       }
       return out;
     },
+    async getMultipleInfo(keys) {
+      const out: ({ data: Uint8Array; owner: string } | null)[] = [];
+      for (let i = 0; i < keys.length; i += 100) {
+        const r = await rpc.getMultipleAccounts(keys.slice(i, i + 100) as never, { encoding: "base64", commitment: "confirmed" }).send();
+        for (const a of r.value as unknown as ({ data: [string, string]; owner: string } | null)[]) out.push(a ? { data: b64(a)!, owner: String(a.owner) } : null);
+      }
+      return out;
+    },
   };
+}
+
+/** Serialises RPC calls and spaces them by 1000 / maxRps ms. Shared by every source that reads through one RPC. */
+export class RateLimiter {
+  private last = 0;
+  private chain: Promise<unknown> = Promise.resolve();
+  constructor(private maxRps: () => number, private nowMs: () => number = Date.now) {}
+  run<T>(fn: () => Promise<T>): Promise<T> {
+    const gap = 1000 / this.maxRps();
+    const run = async () => {
+      const wait = this.last + gap - this.nowMs();
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      this.last = this.nowMs();
+      return fn();
+    };
+    const p = this.chain.then(run, run);
+    this.chain = p.catch(() => undefined);
+    return p;
+  }
 }
 
 export interface RpcSourceOptions {
@@ -181,28 +217,18 @@ export interface RpcSourceOptions {
   solMaxAgeSec?: number;
   hermesUrl?: string; pythApiKey?: string;
   fetchHermes?: () => Promise<{ e6: bigint; ts: bigint } | null>;
+  /** Share one limiter with other sources on the same RPC (default: a private one). */
+  limiter?: RateLimiter;
 }
 export class RpcPriceSource implements PriceSource {
   private nowMs: () => number;
-  private last = 0;
   private curves: { at: number; list: CurveFull[]; keys: Map<string, string> } | null = null;
   private poolAddr = new Map<string, string>();
-  private chain: Promise<unknown> = Promise.resolve();
-  constructor(private o: RpcSourceOptions) { this.nowMs = o.nowMs ?? Date.now; }
+  private lim: RateLimiter;
+  constructor(private o: RpcSourceOptions) { this.nowMs = o.nowMs ?? Date.now; this.lim = o.limiter ?? new RateLimiter(() => this.o.maxRps ?? 8, this.nowMs); }
 
   /** Serialises RPC calls and spaces them by 1000 / maxRps ms. */
-  private limited<T>(fn: () => Promise<T>): Promise<T> {
-    const gap = 1000 / (this.o.maxRps ?? 8);
-    const run = async () => {
-      const wait = this.last + gap - this.nowMs();
-      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-      this.last = this.nowMs();
-      return fn();
-    };
-    const p = this.chain.then(run, run);
-    this.chain = p.catch(() => undefined);
-    return p;
-  }
+  private limited<T>(fn: () => Promise<T>): Promise<T> { return this.lim.run(fn); }
 
   private async loadCurves(force = false): Promise<CurveFull[]> {
     const now = this.nowMs();
@@ -326,6 +352,7 @@ export class PriceCache {
   async refresh(watch: string[] = []): Promise<void> {
     const now = this.nowMs();
     const full = now - this.lastFull >= (this.o.fullRefreshMs ?? 30_000);
+    if (this.src.tick) { try { await this.src.tick(); } catch { /* an external source that fails keeps its own status; the crank goes on */ } }
     let mints = [...new Set(watch)];
     if (full) {
       const all = await this.src.discover();
@@ -352,6 +379,8 @@ export class PriceCache {
     return n && this.nowMs() - n.fetchedMs <= this.maxStaleMs ? n : null;
   }
   get(mint: string): CachedQuote | undefined { return this.q.get(mint); }
+  /** Health of the source's external pools, when it has any (null otherwise). */
+  sourceStatus(): unknown { return this.src.status ? this.src.status() : null; }
   list(): CachedQuote[] { return [...this.q.values()]; }
   async solUsd(force = false): Promise<SolUsd | null> {
     const now = this.nowMs();

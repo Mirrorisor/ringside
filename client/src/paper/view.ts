@@ -9,13 +9,16 @@ import { BPS, maxSizeForCollateral, mulBps, tierParams } from "../perps/math.js"
 export const Q64 = 1n << 64n;
 export const USDC = 1_000_000n;
 export const MAX_SLIPPAGE_BPS = 500, DEFAULT_SLIPPAGE_BPS = 100;
-/** A token has 6 decimals and a lamport is 1e-9 SOL, so SOL per whole token = (lamports per base unit) x 1e-3. */
+/** A Ringside token has 6 decimals (an external one passes its own) and a lamport is 1e-9 SOL, so SOL per whole token = (lamports per base unit) x 1e-3. */
 const SOL_PER_Q64_UNIT = 1e-3;
 
 /** Q64 price (decimal string or bigint) to SOL per token. Non-numeric input gives NaN. */
-export function q64ToSolPerToken(q: string | bigint | null | undefined): number {
+export function q64ToSolPerToken(q: string | bigint | null | undefined, decimals = 6): number {
   if (q === null || q === undefined) return NaN;
-  try { return (Number(BigInt(q)) / Number(Q64)) * SOL_PER_Q64_UNIT; } catch { return NaN; }
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) return NaN;
+  // External markets can have other decimals: SOL per whole token = lamports per base unit x 10^decimals / 1e9.
+  const scale = decimals === 6 ? SOL_PER_Q64_UNIT : 10 ** (decimals - 9);
+  try { return (Number(BigInt(q)) / Number(Q64)) * scale; } catch { return NaN; }
 }
 /** SOL per token to Q64 (floor). Throws on a non-positive or non-finite price. */
 export function solPerTokenToQ64(sol: number): bigint {
