@@ -39,6 +39,12 @@ export const paperApi = {
   /** `body` is one order: {mint, side, action, collateral?, size?, referencePriceQ64, slippageBps}. The server refuses unknown fields. */
   order: (body: Record<string, unknown>) => post("/orders", body),
   topup: () => post("/topup"),
+  /** The caller's resting limit orders: open ones, or the last 50 of every status. */
+  orders: (all = false) => call(all ? "/orders?status=all" : "/orders"),
+  cancelOrder: (id: number) => call(`/orders/${enc(String(id))}`, { method: "DELETE" }),
+  /** Sets or clears a position's stop-loss / take-profit: {stopLossQ64?, takeProfitQ64?} Q64 strings, null clears. */
+  setTriggers: (mint: string, side: string, body: Record<string, string | null>) => call(`/positions/${enc(mint)}/${enc(side)}`, { method: "PATCH", body }),
+  trades: (limit = 50) => call(`/trades?limit=${limit}`),
   lp: () => call("/lp"),
   lpDeposit: (amount: string) => post("/lp/deposit", { amount }),
   lpRequest: (shares: string) => post("/lp/withdraw/request", { shares }),

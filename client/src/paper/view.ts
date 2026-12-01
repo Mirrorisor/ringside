@@ -20,11 +20,12 @@ export function q64ToSolPerToken(q: string | bigint | null | undefined, decimals
   const scale = decimals === 6 ? SOL_PER_Q64_UNIT : 10 ** (decimals - 9);
   try { return (Number(BigInt(q)) / Number(Q64)) * scale; } catch { return NaN; }
 }
-/** SOL per token to Q64 (floor). Throws on a non-positive or non-finite price. */
-export function solPerTokenToQ64(sol: number): bigint {
+/** SOL per token to Q64 (floor). Throws on a non-positive or non-finite price. `decimals` is the token's (6 for a Ringside launch). */
+export function solPerTokenToQ64(sol: number, decimals = 6): bigint {
   if (!Number.isFinite(sol) || sol <= 0) throw new RangeError("price must be positive");
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) throw new RangeError("bad decimals");
   // Scale in two steps so the float never exceeds 2^53 before the bigint multiply.
-  const perUnit = sol / SOL_PER_Q64_UNIT;
+  const perUnit = sol / (decimals === 6 ? SOL_PER_Q64_UNIT : 10 ** (decimals - 9));
   const mant = 1e12;
   return (BigInt(Math.round(perUnit * mant)) * Q64) / BigInt(mant);
 }
@@ -141,6 +142,23 @@ export function exceedsRoom(sizeUsd: bigint, room: { maxSizeUsd: string } | null
   const max = parseUsdc(room.maxSizeUsd) ?? 0n; // "0.000000" parses to null = no room
   return sizeUsd > max;
 }
+/** Why a resting order or a stop-loss / take-profit has not filled yet (the last refusal code the crank recorded), in plain words. */
+export function orderReasonWords(code: string | null | undefined): string {
+  switch (code) {
+    case null: case undefined: case "": return "waiting for the price";
+    case "price_out_of_bounds": return "price outside the allowed range, retrying";
+    case "market_warming_up": return "market warming up, retrying";
+    case "reduce_only": return "market is reduce-only, retrying";
+    case "oi_cap": case "account_cap": case "skew_cap": return `${refusalWords(code)?.toLowerCase()}, retrying`;
+    case "expired": return "expired";
+    case "paused": return "market paused, retrying";
+    case "insufficient_cash": return "not enough cash";
+    case "too_many_positions": return "too many open positions";
+    case "leverage": return "above the leverage limit";
+    case "sol_price_stale": return "SOL price stale, retrying";
+    default: return `${String(code).replace(/_/g, " ")}, retrying`;
+  }
+}
 /** Server refusal codes (API error `code`) to plain words; null when not one of the cap refusals. */
 export function refusalWords(code: string | undefined): string | null {
   switch (code) {
@@ -151,3 +169,33 @@ export function refusalWords(code: string | undefined): string | null {
   }
 }
 export { BPS };
+
+// ---- stop-loss / take-profit / limit inputs ------------------------------------------------------------------------
+/** A price typed as SOL per token ("0.00037", "3.7e-4") to Q64; null when empty or not a positive number. */
+export function parsePriceInput(text: string, decimals = 6): bigint | null {
+  const t = text.trim();
+  if (!t || !/^\d*\.?\d+(e[+-]?\d{1,2})?$/i.test(t)) return null;
+  const v = Number(t);
+  if (!Number.isFinite(v) || v <= 0) return null;
+  try { return solPerTokenToQ64(v, decimals); } catch { return null; }
+}
+/** Percent change of `priceQ64` from `refQ64` (entry or mark), e.g. -10 for 10% below; NaN without a reference. */
+export function pctFromRef(priceQ64: bigint | string | null | undefined, refQ64: bigint | string | null | undefined): number {
+  try {
+    if (priceQ64 === null || priceQ64 === undefined || refQ64 === null || refQ64 === undefined) return NaN;
+    const p = BigInt(priceQ64), r = BigInt(refQ64);
+    if (r <= 0n) return NaN;
+    return Number(((p - r) * 1_000_000n) / r) / 10_000; // basis-point-of-a-percent precision
+  } catch { return NaN; }
+}
+/** "+12.5%" / "−10.0%" from entry, or "" without a number. */
+export const fmtPctFrom = (priceQ64: bigint | string | null | undefined, refQ64: bigint | string | null | undefined): string => {
+  const v = pctFromRef(priceQ64, refQ64);
+  return Number.isFinite(v) ? `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(1)}%` : "";
+};
+/** The Q64 level `pct` percent from `refQ64` (negative: below); null for a non-finite pct or a non-positive result. */
+export function levelFromPct(refQ64: bigint, pct: number): bigint | null {
+  if (!Number.isFinite(pct) || refQ64 <= 0n) return null;
+  const v = (refQ64 * BigInt(Math.round((100 + pct) * 10_000))) / 1_000_000n;
+  return v > 0n ? v : null;
+}

@@ -7,8 +7,12 @@
  *   POST /paper/topup                        daily top-up (capped, see PAPER_TOPUP_*)
  *   GET  /paper/markets?q&limit&offset       every launch token and every external market (external: true, venue) with its paper market state and quotes; q matches mint, symbol or name
  *   GET  /paper/markets/:mint                adds room: {long, short: {maxSizeUsd, limit}} for the caller
- *   POST /paper/orders                       {mint, side: long|short, action: open|increase|reduce|close, collateral, size, acceptablePriceQ64 | referencePriceQ64 + slippageBps}
+ *   POST /paper/orders                       {mint, side: long|short, action: open|increase|reduce|close, collateral, size, acceptablePriceQ64 | referencePriceQ64 + slippageBps,
+ *                                             stopLossQ64?, takeProfitQ64?}; or a limit order {type: "limit", action: open|increase, collateral, size, limitPriceQ64, expiresInSec?, stopLossQ64?, takeProfitQ64?}
  *   GET  /paper/positions
+ *   PATCH /paper/positions/:mint/:side       {stopLossQ64?, takeProfitQ64?} Q64 levels (null clears; a long's SL below the mark, TP above; a short the reverse)
+ *   GET  /paper/orders?status=open|all       the caller's resting limit orders (open by default)
+ *   DELETE /paper/orders/:id                 cancel a limit order; its collateral returns to cash
  *   GET  /paper/trades?limit&before          the caller's trade log
  *   GET  /paper/vault                        the LP vault
  *   GET  /paper/lp                           the caller's LP position and withdrawal request
@@ -43,7 +47,8 @@ const intParam = (v: string | null, def: number, min: number, max: number, name:
   if (!/^\d{1,9}$/.test(v) || Number(v) < min) throw bad("invalid_param", `${name} must be an integer from ${min}.`);
   return Math.min(Number(v), max);
 };
-const KNOWN = ["mint", "side", "action", "collateral", "size", "acceptablePriceQ64", "referencePriceQ64", "slippageBps"];
+const KNOWN = ["mint", "side", "action", "collateral", "size", "acceptablePriceQ64", "referencePriceQ64", "slippageBps", "type", "limitPriceQ64", "expiresInSec", "stopLossQ64", "takeProfitQ64"];
+const level = (v: unknown, field: string): bigint | null => (v === null || v === undefined ? null : big(v, field));
 
 export function parseOrder(b: Record<string, unknown>): OrderRequest {
   for (const k of Object.keys(b)) if (!KNOWN.includes(k)) throw bad("unknown_field", `Unknown field: ${k.slice(0, 40)}`);
@@ -57,6 +62,19 @@ export function parseOrder(b: Record<string, unknown>): OrderRequest {
   } else if (b.action === "reduce") {
     o.sizeUsd = parseUsdc(b.size, "size");
   }
+  if (b.type !== undefined && b.type !== "market" && b.type !== "limit") throw bad("invalid_type", "type must be market or limit.");
+  if (b.type === "limit") {
+    if (b.action !== "open" && b.action !== "increase") throw bad("invalid_action", "A limit order opens or increases a position.");
+    o.type = "limit";
+    if (b.limitPriceQ64 === undefined) throw bad("invalid_price", "A limit order needs limitPriceQ64.");
+    o.limitPriceQ64 = big(b.limitPriceQ64, "limitPriceQ64");
+    if (b.expiresInSec !== undefined) {
+      if (typeof b.expiresInSec !== "number" || !Number.isInteger(b.expiresInSec)) throw bad("invalid_expiry", "expiresInSec must be an integer.");
+      o.expiresInSec = b.expiresInSec;
+    }
+  } else if (b.limitPriceQ64 !== undefined || b.expiresInSec !== undefined) throw bad("unknown_field", "limitPriceQ64 and expiresInSec are for type: \"limit\".");
+  if (b.stopLossQ64 !== undefined) o.stopLossQ64 = level(b.stopLossQ64, "stopLossQ64");
+  if (b.takeProfitQ64 !== undefined) o.takeProfitQ64 = level(b.takeProfitQ64, "takeProfitQ64");
   if (b.acceptablePriceQ64 !== undefined) o.acceptablePriceQ64 = big(b.acceptablePriceQ64, "acceptablePriceQ64");
   if (b.referencePriceQ64 !== undefined) o.referencePriceQ64 = big(b.referencePriceQ64, "referencePriceQ64");
   if (b.slippageBps !== undefined) {
@@ -79,6 +97,17 @@ export function createPaperHandler(svc: PaperService): PaperHandler {
     if (path === "/paper/status") { need("GET"); return ok({ paper: true, enabled: true, lastCrankMs: svc.lastCrankMs(), capMult: svc.cfg.capMult, external: svc.externalStatus() }); }
     if (path === "/paper/account") { need("GET"); return ok(svc.summary(me)); }
     if (path === "/paper/positions") { need("GET"); return ok({ paper: true, positions: svc.summary(me).positions }); }
+    let pm = /^\/paper\/positions\/([^/]+)\/(long|short)$/.exec(path);
+    if (pm) {
+      need("PATCH"); write();
+      if (!isWallet(pm[1])) throw bad("invalid_mint", "mint must be a token address.");
+      const b = await c.readJson();
+      for (const k of Object.keys(b)) if (k !== "stopLossQ64" && k !== "takeProfitQ64") throw bad("unknown_field", `Unknown field: ${k.slice(0, 40)}`);
+      if (b.stopLossQ64 === undefined && b.takeProfitQ64 === undefined) throw bad("invalid_trigger", "Give stopLossQ64 and/or takeProfitQ64 (null clears one).");
+      return ok(await svc.setTriggers(me, pm[1], pm[2] === "long" ? 0 : 1, {
+        ...(b.stopLossQ64 !== undefined ? { stopLossQ64: level(b.stopLossQ64, "stopLossQ64") } : {}), ...(b.takeProfitQ64 !== undefined ? { takeProfitQ64: level(b.takeProfitQ64, "takeProfitQ64") } : {}),
+      }));
+    }
     if (path === "/paper/topup") { need("POST"); write(); return ok(svc.topup(me)); }
     if (path === "/paper/markets") {
       need("GET");
@@ -90,7 +119,16 @@ export function createPaperHandler(svc: PaperService): PaperHandler {
       if (!isWallet(m[1])) throw bad("invalid_mint", "mint must be a token address.");
       return ok(await svc.marketDetail(m[1], me));
     }
-    if (path === "/paper/orders") { need("POST"); write(); return ok(await svc.order(me, parseOrder(await c.readJson()))); }
+    if (path === "/paper/orders") {
+      if (method === "GET") {
+        const st = url.searchParams.get("status") ?? "open";
+        if (st !== "open" && st !== "all") throw bad("invalid_param", "status must be open or all.");
+        return ok(svc.orders(me, st === "all"));
+      }
+      need("POST"); write(); return ok(await svc.order(me, parseOrder(await c.readJson())));
+    }
+    const om = /^\/paper\/orders\/(\d{1,12})$/.exec(path);
+    if (om) { need("DELETE"); write(); return ok(svc.cancelOrder(me, Number(om[1]))); }
     if (path === "/paper/trades") {
       need("GET");
       const before = url.searchParams.get("before");

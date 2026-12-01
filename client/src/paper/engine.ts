@@ -30,6 +30,7 @@
  *      like an increase does, then PnL, collateral, fee and OI are taken pro rata. Entry price is unchanged.
  *   5. No market limit (DEFAULT_MAX_LIVE_TIER0), no retirement, no admin tier promotion, no protocol-fee
  *      compounding, no creator fee claims; protocol, creator and insurance shares just accrue and are reported.
+ *      A market with no creator (external pool) gives the creator share to the LP vault (`OrderCtx.creatorFeesToLp`).
  *   6. The vault is seeded with paper USDC owned by a treasury sentinel (the real vault is seeded the same way,
  *      init-mainnet.ts SEED_DEPOSIT_USDC). Paper "USDC" is a number in a database.
  *   7. Position side is part of a position's identity as on chain (one position per owner, market and side).
@@ -252,22 +253,25 @@ const splitCreatorFee = (fee: bigint): [bigint, bigint] => { const early = (fee 
  * `distribute_fee`: 60% stays with LPs; protocol 20% (half of it to the keeper); creator 10% (20/80 early/locked);
  * insurance 10%. Integer divisions as in the program, so LPs also keep the rounding dust.
  */
-export function distributeFee(v: Vault, m: Market, fee: bigint): void {
+export function distributeFee(v: Vault, m: Market, fee: bigint, o: { creatorFeesToLp?: boolean } = {}): void {
   const protocol = (fee * 20n) / 100n;
   const keeper = protocol / 2n;
   const creator = fee / 10n;
   const insurance = fee / 10n;
-  const [early, locked] = splitCreatorFee(creator);
+  // PAPER: the default books the creator share into `reserved` and nothing ever pays it out (note 5). A market with no creator (an external
+  // pool) opts in explicitly with `creatorFeesToLp`: the share is not reserved or accrued, so it stays in the vault's LP assets.
+  const toLp = o.creatorFeesToLp === true;
+  const [early, locked] = toLp ? [0n, 0n] : splitCreatorFee(creator);
   v.protocolFees += protocol - keeper;
   m.creatorFees += early;
   m.creatorFeesLocked += locked;
   m.insurance += insurance;
-  v.reserved += protocol - keeper + creator + insurance;
+  v.reserved += protocol - keeper + (toLp ? 0n : creator) + insurance;
   pay(v, keeper);
   v.keeperPaid += keeper;
   const l = m.ledger;
-  l.feesTotal += fee; l.feesProtocol += protocol - keeper; l.feesKeeper += keeper; l.feesCreator += creator; l.feesInsurance += insurance;
-  l.feesLp += fee - protocol - creator - insurance;
+  l.feesTotal += fee; l.feesProtocol += protocol - keeper; l.feesKeeper += keeper; l.feesCreator += toLp ? 0n : creator; l.feesInsurance += insurance;
+  l.feesLp += fee - protocol - (toLp ? 0n : creator) - insurance;
 }
 
 /** `cover_with_insurance`: the market's insurance is spent against its net trader profit after every settlement. */
@@ -321,7 +325,8 @@ export interface Fill {
 export interface Rejected { status: "rejected"; reason: typeof REJECT_PRICE | typeof REJECT_WARMUP; mark: bigint; px: bigint }
 export type FillResult = Fill | Rejected;
 
-export interface OrderCtx { vault: Vault; market: Market; pos: Position; view: PriceView; clock: Clock; /** the curve's `complete` flag (ignored at tier >= 1) */ curveComplete?: boolean; /** PAPER_CAP_MULT (default 1) */ capMult?: bigint }
+export interface OrderCtx { vault: Vault; market: Market; pos: Position; view: PriceView; clock: Clock; /** the curve's `complete` flag (ignored at tier >= 1) */ curveComplete?: boolean; /** PAPER_CAP_MULT (default 1) */ capMult?: bigint;
+  /** PAPER: this market has no creator (an external pool), so the creator fee share goes to the LP vault (see `distributeFee`). Default false. */ creatorFeesToLp?: boolean }
 const within = (opening: boolean, isLong: boolean, px: bigint, acceptable: bigint) => (opening === isLong ? px <= acceptable : px >= acceptable);
 
 /** Accrues funding and returns the mark, as the start of `execute_order` / `liquidate` do. */
@@ -387,7 +392,7 @@ export function increasePosition(ctx: OrderCtx, o: { side: Side; collateral: big
     pos.openedSlot = clock.slot;
     if (isLong) market.oiLong += o.sizeUsd; else market.oiShort += o.sizeUsd;
     vault.traderCollateral -= fee;
-    distributeFee(vault, market, fee);
+    distributeFee(vault, market, fee, { creatorFeesToLp: ctx.creatorFeesToLp });
     market.ledger.opens += 1;
     market.ledger.volumeOpened += o.sizeUsd;
     coverWithInsurance(vault, market);
@@ -418,7 +423,7 @@ export function closePosition(ctx: OrderCtx, o: { acceptablePriceQ64: bigint }):
     market.traderNetPnl += realized;
     if (isLong) market.oiLong -= pos.sizeUsd; else market.oiShort -= pos.sizeUsd;
     const taken = collateral + realized; // >= 0: realised is floored at -collateral
-    distributeFee(vault, market, fee < taken ? fee : taken);
+    distributeFee(vault, market, fee < taken ? fee : taken, { creatorFeesToLp: ctx.creatorFeesToLp });
     pay(vault, payout);
     const l = market.ledger;
     l.traderRealized += realized; l.fundingSettled += funding; l.closes += 1; l.volumeClosed += size;
@@ -465,7 +470,7 @@ export function reducePosition(ctx: OrderCtx, o: { sizeUsd: bigint; acceptablePr
     vault.traderCollateral -= colR;
     market.traderNetPnl += realized;
     if (isLong) market.oiLong -= r; else market.oiShort -= r;
-    distributeFee(vault, market, fee < taken ? fee : taken);
+    distributeFee(vault, market, fee < taken ? fee : taken, { creatorFeesToLp: ctx.creatorFeesToLp });
     pay(vault, payout);
     pos.collateral -= colR;
     pos.sizeUsd -= r;

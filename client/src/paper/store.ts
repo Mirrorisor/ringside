@@ -16,6 +16,17 @@ export interface TradeRow {
   id: number; ts: number; wallet: string; mint: string; kind: TradeKind; side: Side;
   sizeUsd: bigint; collateral: bigint; px: bigint; mark: bigint; fee: bigint; payout: bigint;
   /** realised result of this event vs the basis released (0 for opens) */ pnl: bigint; basis: bigint;
+  /** set when a stop-loss, take-profit or limit order filled this trade */ trigger?: TradeTrigger | null;
+}
+/** What filled a trade: a stop-loss, a take-profit or a resting limit order (null: a normal order, liquidation or ADL). */
+export type TradeTrigger = "sl" | "tp" | "limit";
+export interface TriggerRow { owner: string; mint: string; side: Side; stopLossQ64: bigint | null; takeProfitQ64: bigint | null; lastRefusal: string | null; lastRefusalTs: number }
+export type OrderStatus = "open" | "filled" | "cancelled" | "expired";
+/** A resting limit order that opens or increases a position when the mark crosses `limitQ64`. `collateral` is reserved out of the wallet's cash while it is open. */
+export interface LimitOrderRow {
+  id: number; wallet: string; mint: string; side: Side; collateral: bigint; sizeUsd: bigint; limitQ64: bigint;
+  stopLossQ64: bigint | null; takeProfitQ64: bigint | null; createdTs: number; expiresTs: number; status: OrderStatus;
+  /** Why it has not filled yet (last refusal), or a note on how it ended. */ reason: string | null; reasonTs: number; closedTs: number; tradeId: number | null;
 }
 export const CLOSING: readonly TradeKind[] = ["reduce", "close", "liquidation", "adl"];
 
@@ -48,6 +59,15 @@ export class PaperStore {
       CREATE INDEX IF NOT EXISTS paper_trades_mint ON paper_trades (mint, id);
       CREATE TABLE IF NOT EXISTS paper_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, wallet TEXT NOT NULL, kind TEXT NOT NULL, amount TEXT NOT NULL, note TEXT NOT NULL DEFAULT '');
       CREATE INDEX IF NOT EXISTS paper_events_wallet ON paper_events (wallet, id);
+      CREATE TABLE IF NOT EXISTS paper_triggers (
+        owner TEXT NOT NULL, mint TEXT NOT NULL, side INTEGER NOT NULL, sl TEXT, tp TEXT, last_refusal TEXT, last_refusal_ts INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (owner, mint, side));
+      CREATE TABLE IF NOT EXISTS paper_orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, wallet TEXT NOT NULL, mint TEXT NOT NULL, side INTEGER NOT NULL, collateral TEXT NOT NULL, size TEXT NOT NULL,
+        limit_q64 TEXT NOT NULL, sl TEXT, tp TEXT, created_ts INTEGER NOT NULL, expires_ts INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'open',
+        reason TEXT, reason_ts INTEGER NOT NULL DEFAULT 0, closed_ts INTEGER NOT NULL DEFAULT 0, trade_id INTEGER);
+      CREATE INDEX IF NOT EXISTS paper_orders_wallet ON paper_orders (wallet, status, id);
+      CREATE INDEX IF NOT EXISTS paper_orders_mint ON paper_orders (mint, status, id);
     `);
     this.migrate();
   }
@@ -56,6 +76,13 @@ export class PaperStore {
   private migrate() {
     const v = Number(this.getMeta("schema") ?? "0");
     if (v < 1) this.setMeta("schema", "1");
+    // v2: which trigger filled a trade. `trigger` is an SQL keyword, so the column is `fill_trigger`. Guarded, so it is safe on a DB that already has it
+    // and on one created before it existed (old rows read as NULL = no trigger). paper_triggers and paper_orders are new tables (CREATE IF NOT EXISTS above).
+    if (v < 2) {
+      const cols = this.db.prepare("PRAGMA table_info(paper_trades)").all() as { name: string }[];
+      if (!cols.some((c) => c.name === "fill_trigger")) this.db.exec("ALTER TABLE paper_trades ADD COLUMN fill_trigger TEXT");
+      this.setMeta("schema", "2");
+    }
   }
 
   tx<T>(fn: () => T): T { return this.social.transaction(fn); }
@@ -95,7 +122,11 @@ export class PaperStore {
   }
   /** Stores an open position; a closed one (size 0) is deleted, since a position row exists only while it is open. */
   putPosition(pos: Position, basis: bigint) {
-    if (pos.sizeUsd === 0n) { this.db.prepare("DELETE FROM paper_positions WHERE owner = ? AND mint = ? AND side = ?").run(pos.owner, pos.mint, pos.side); return; }
+    if (pos.sizeUsd === 0n) {
+      this.db.prepare("DELETE FROM paper_positions WHERE owner = ? AND mint = ? AND side = ?").run(pos.owner, pos.mint, pos.side);
+      this.db.prepare("DELETE FROM paper_triggers WHERE owner = ? AND mint = ? AND side = ?").run(pos.owner, pos.mint, pos.side); // stop-loss / take-profit die with the position
+      return;
+    }
     this.db.prepare(`INSERT INTO paper_positions (owner, mint, side, json, basis) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT (owner, mint, side) DO UPDATE SET json = excluded.json, basis = excluded.basis`).run(pos.owner, pos.mint, pos.side, toJson(pos), String(basis));
   }
@@ -103,6 +134,57 @@ export class PaperStore {
   positionsIn(mint: string): PositionRow[] { return (this.db.prepare("SELECT json, basis FROM paper_positions WHERE mint = ? ORDER BY owner, side").all(mint) as { json: string; basis: string }[]).map(this.posRow); }
   allPositions(): PositionRow[] { return (this.db.prepare("SELECT json, basis FROM paper_positions ORDER BY mint, owner, side").all() as { json: string; basis: string }[]).map(this.posRow); }
   positionCount(owner: string): number { return n((this.db.prepare("SELECT COUNT(*) AS c FROM paper_positions WHERE owner = ?").get(owner) as { c: number }).c); }
+
+  // ---- stop-loss / take-profit ----
+  private trigRow = (r: Record<string, unknown>): TriggerRow => ({
+    owner: String(r.owner), mint: String(r.mint), side: n(r.side) as Side, stopLossQ64: r.sl === null ? null : big(r.sl), takeProfitQ64: r.tp === null ? null : big(r.tp),
+    lastRefusal: r.last_refusal === null ? null : String(r.last_refusal), lastRefusalTs: n(r.last_refusal_ts),
+  });
+  getTriggers(owner: string, mint: string, side: Side): TriggerRow | null {
+    const r = this.db.prepare("SELECT * FROM paper_triggers WHERE owner = ? AND mint = ? AND side = ?").get(owner, mint, side) as Record<string, unknown> | undefined;
+    return r ? this.trigRow(r) : null;
+  }
+  /** Sets the levels (null clears one). A row with both cleared is deleted. Changing the levels clears the last refusal. */
+  putTriggers(owner: string, mint: string, side: Side, sl: bigint | null, tp: bigint | null) {
+    if (sl === null && tp === null) { this.db.prepare("DELETE FROM paper_triggers WHERE owner = ? AND mint = ? AND side = ?").run(owner, mint, side); return; }
+    this.db.prepare(`INSERT INTO paper_triggers (owner, mint, side, sl, tp, last_refusal, last_refusal_ts) VALUES (?, ?, ?, ?, ?, NULL, 0)
+      ON CONFLICT (owner, mint, side) DO UPDATE SET sl = excluded.sl, tp = excluded.tp, last_refusal = NULL, last_refusal_ts = 0`).run(owner, mint, side, sl === null ? null : String(sl), tp === null ? null : String(tp));
+  }
+  setTriggerRefusal(owner: string, mint: string, side: Side, reason: string, ts: number) {
+    this.db.prepare("UPDATE paper_triggers SET last_refusal = ?, last_refusal_ts = ? WHERE owner = ? AND mint = ? AND side = ?").run(reason, ts, owner, mint, side);
+  }
+
+  // ---- limit orders ----
+  private orderRow = (r: Record<string, unknown>): LimitOrderRow => ({
+    id: n(r.id), wallet: String(r.wallet), mint: String(r.mint), side: n(r.side) as Side, collateral: big(r.collateral), sizeUsd: big(r.size), limitQ64: big(r.limit_q64),
+    stopLossQ64: r.sl === null ? null : big(r.sl), takeProfitQ64: r.tp === null ? null : big(r.tp), createdTs: n(r.created_ts), expiresTs: n(r.expires_ts),
+    status: String(r.status) as OrderStatus, reason: r.reason === null ? null : String(r.reason), reasonTs: n(r.reason_ts), closedTs: n(r.closed_ts), tradeId: r.trade_id === null ? null : n(r.trade_id),
+  });
+  addOrder(o: Omit<LimitOrderRow, "id" | "status" | "reason" | "reasonTs" | "closedTs" | "tradeId">): number {
+    const r = this.db.prepare(`INSERT INTO paper_orders (wallet, mint, side, collateral, size, limit_q64, sl, tp, created_ts, expires_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`)
+      .get(o.wallet, o.mint, o.side, String(o.collateral), String(o.sizeUsd), String(o.limitQ64), o.stopLossQ64 === null ? null : String(o.stopLossQ64), o.takeProfitQ64 === null ? null : String(o.takeProfitQ64), o.createdTs, o.expiresTs) as { id: number };
+    return r.id;
+  }
+  getOrder(id: number): LimitOrderRow | null { const r = this.db.prepare("SELECT * FROM paper_orders WHERE id = ?").get(id) as Record<string, unknown> | undefined; return r ? this.orderRow(r) : null; }
+  /** A wallet's orders, newest first; open ones only unless `all`. */
+  ordersOf(wallet: string, all: boolean, limit = 50): LimitOrderRow[] {
+    return (this.db.prepare(`SELECT * FROM paper_orders WHERE wallet = ? ${all ? "" : "AND status = 'open'"} ORDER BY id DESC LIMIT ?`).all(wallet, limit) as Record<string, unknown>[]).map(this.orderRow);
+  }
+  openOrderCount(wallet: string): number { return n((this.db.prepare("SELECT COUNT(*) AS c FROM paper_orders WHERE wallet = ? AND status = 'open'").get(wallet) as { c: number }).c); }
+  /** Open orders on a market, oldest first (the order the crank tries them in). */
+  openOrdersIn(mint: string): LimitOrderRow[] { return (this.db.prepare("SELECT * FROM paper_orders WHERE mint = ? AND status = 'open' ORDER BY id").all(mint) as Record<string, unknown>[]).map(this.orderRow); }
+  openOrderMints(): string[] { return (this.db.prepare("SELECT DISTINCT mint FROM paper_orders WHERE status = 'open' ORDER BY mint").all() as { mint: string }[]).map((r) => r.mint); }
+  /** Open orders past their expiry, oldest first. */
+  dueOrders(nowSec: number): LimitOrderRow[] { return (this.db.prepare("SELECT * FROM paper_orders WHERE status = 'open' AND expires_ts <= ? ORDER BY id").all(nowSec) as Record<string, unknown>[]).map(this.orderRow); }
+  setOrderReason(id: number, reason: string, ts: number) { this.db.prepare("UPDATE paper_orders SET reason = ?, reason_ts = ? WHERE id = ? AND status = 'open'").run(reason, ts, id); }
+  closeOrder(id: number, status: Exclude<OrderStatus, "open">, ts: number, reason: string | null, tradeId: number | null = null) {
+    this.db.prepare("UPDATE paper_orders SET status = ?, closed_ts = ?, reason = COALESCE(?, reason), trade_id = ? WHERE id = ? AND status = 'open'").run(status, ts, reason, tradeId, id);
+  }
+  /** Stop-loss / take-profit rows of a market's positions, as a map keyed "owner:side". */
+  triggersIn(mint: string): Map<string, TriggerRow> {
+    return new Map((this.db.prepare("SELECT * FROM paper_triggers WHERE mint = ?").all(mint) as Record<string, unknown>[]).map((r) => { const t = this.trigRow(r); return [`${t.owner}:${t.side}`, t] as const; }));
+  }
+  triggerMints(): string[] { return (this.db.prepare("SELECT DISTINCT mint FROM paper_triggers ORDER BY mint").all() as { mint: string }[]).map((r) => r.mint); }
 
   // ---- LP ----
   getLp(wallet: string): LpAccount { const r = this.db.prepare("SELECT shares FROM paper_lp WHERE wallet = ?").get(wallet) as { shares: string } | undefined; return { owner: wallet, shares: r ? big(r.shares) : 0n }; }
@@ -115,13 +197,13 @@ export class PaperStore {
 
   // ---- trade log, events ----
   addTrade(t: Omit<TradeRow, "id">): number {
-    const r = this.db.prepare(`INSERT INTO paper_trades (ts, wallet, mint, kind, side, size, collateral, px, mark, fee, payout, pnl, basis) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`)
-      .get(t.ts, t.wallet, t.mint, t.kind, t.side, Number(t.sizeUsd), Number(t.collateral), String(t.px), String(t.mark), Number(t.fee), Number(t.payout), Number(t.pnl), Number(t.basis)) as { id: number };
+    const r = this.db.prepare(`INSERT INTO paper_trades (ts, wallet, mint, kind, side, size, collateral, px, mark, fee, payout, pnl, basis, fill_trigger) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`)
+      .get(t.ts, t.wallet, t.mint, t.kind, t.side, Number(t.sizeUsd), Number(t.collateral), String(t.px), String(t.mark), Number(t.fee), Number(t.payout), Number(t.pnl), Number(t.basis), t.trigger ?? null) as { id: number };
     return r.id;
   }
   private tradeRow = (r: Record<string, unknown>): TradeRow => ({
     id: n(r.id), ts: n(r.ts), wallet: String(r.wallet), mint: String(r.mint), kind: r.kind as TradeKind, side: n(r.side) as Side, sizeUsd: big(r.size), collateral: big(r.collateral),
-    px: big(r.px), mark: big(r.mark), fee: big(r.fee), payout: big(r.payout), pnl: big(r.pnl), basis: big(r.basis),
+    px: big(r.px), mark: big(r.mark), fee: big(r.fee), payout: big(r.payout), pnl: big(r.pnl), basis: big(r.basis), trigger: (r.fill_trigger as TradeTrigger | null) ?? null,
   });
   trades(wallet: string, limit: number, before: number | null): { items: TradeRow[]; next: number | null } {
     const rows = this.db.prepare("SELECT * FROM paper_trades WHERE wallet = ? AND id < ? ORDER BY id DESC LIMIT ?").all(wallet, before ?? Number.MAX_SAFE_INTEGER, limit) as Record<string, unknown>[];

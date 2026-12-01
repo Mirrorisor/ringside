@@ -6,7 +6,8 @@
 import * as E from "./engine.js";
 import { EngineError, type Clock, type Market, type Position, type PriceView, type Side, type Vault } from "./engine.js";
 import { initialPriceQ64, type CachedQuote, type PriceCache, type SolUsd } from "./prices.js";
-import { CLOSING, type AccountRow, type PaperStore, type PositionRow, type TradeKind, type TradeRow } from "./store.js";
+import { CLOSING, type AccountRow, type LimitOrderRow, type PaperStore, type PositionRow, type TradeKind, type TradeRow, type TradeTrigger } from "./store.js";
+import { limitCrossed, triggerHit, triggerProblem, type TriggerKind } from "./triggers.js";
 import { DEFAULT_SLIPPAGE_BPS, MAX_SLIPPAGE_BPS } from "../perps/math.js";
 
 import { PaperError } from "./errors.js";
@@ -24,10 +25,14 @@ export interface PaperConfig {
   minSizeUsdc: bigint; maxPositions: number; leaderboardMinTrades: number;
   /** PAPER_CAP_MULT: multiplies the market OI cap in PAPER only (devnet testing; setup.ts refuses > 1 on mainnet). */ capMult: number;
   /** Balance scale: paper caps are multiplied by startUsdc / BASE_START_USDC so a bigger paper balance keeps the real program's proportions (see capScaleFor). */ capScale: number;
+  /** PAPER_TRIGGER_SLIPPAGE_BPS: slippage allowed around a stop-loss / take-profit price when it closes the position (default 300) */ triggerSlippageBps: number;
+  /** Most open limit orders per wallet (10) */ maxOpenOrders: number;
+  /** PAPER_ORDER_EXPIRY_SEC: default life of a limit order (7 days) */ orderExpirySec: number;
 }
 export const DEFAULT_CONFIG: PaperConfig = {
   startUsdc: 10_000n * USDC, topupUsdc: 1_000n * USDC, topupIntervalSec: 86_400, topupBelowUsdc: 1_000n * USDC, topupMaxTotalUsdc: 20_000n * USDC,
   vaultSeedUsdc: 100_000n * USDC, minSizeUsdc: 1n * USDC, maxPositions: 20, leaderboardMinTrades: 3, capMult: 1, capScale: 1,
+  triggerSlippageBps: 300, maxOpenOrders: 10, orderExpirySec: 7 * 86_400,
 };
 /** Owner of the vault's seed shares. Not a wallet (it cannot sign in), so nobody can withdraw it. */
 /** The account size that real caps are proportioned for: a fresh mainnet coin allows about $9 per position at $150 SOL. */
@@ -58,6 +63,9 @@ export interface OrderRequest {
   mint: string; side: Side; action: "open" | "increase" | "reduce" | "close";
   collateral?: bigint; sizeUsd?: bigint;
   acceptablePriceQ64?: bigint; referencePriceQ64?: bigint; slippageBps?: number;
+  /** "market" (default, fills at once) or "limit" (rests until the mark crosses `limitPriceQ64`; open / increase only) */ type?: "market" | "limit";
+  limitPriceQ64?: bigint; /** seconds a limit order lives (default PAPER_ORDER_EXPIRY_SEC) */ expiresInSec?: number;
+  /** Stop-loss / take-profit Q64 levels set with an open or increase (null / undefined: leave as is) */ stopLossQ64?: bigint | null; takeProfitQ64?: bigint | null;
 }
 
 /** What each EngineError means over HTTP: the order is refused (409), or the request itself is wrong (400). */
@@ -78,7 +86,7 @@ export interface ServiceOptions {
   /** The launch program's network, for the launch price a young curve's band anchors at. */
   network?: "mainnet" | "devnet"; log?: (msg: string) => void;
 }
-export interface CrankReport { markets: number; liquidations: number; adls: number; errors: number; skipped: number }
+export interface CrankReport { markets: number; liquidations: number; adls: number; errors: number; skipped: number; triggers: number; limitFills: number; expired: number }
 
 export class PaperService {
   readonly cfg: PaperConfig;
@@ -218,6 +226,7 @@ export class PaperService {
       limits: { maxLeverage: Number(E.tierParams(tier).maxLeverage), maintenanceBps: Number(E.tierParams(tier).maintenanceBps), feeBps: Number(E.tierParams(tier).feeBps),
         oiCap: qt.cap === null ? null : usd(qt.cap), sideCap: qt.sideCap === null ? null : usd(qt.sideCap), accountCap: qt.accountCap === null ? null : usd(qt.accountCap), skewCap: qt.skewCap === null ? null : usd(qt.skewCap) },
       oi: { long: usd(mm.oiLong), short: usd(mm.oiShort) }, fundingIndex: mm.fundingIndex.toString(),
+      creatorFeesAccrued: usd(mm.creatorFees + mm.creatorFeesLocked), creatorFeesToLp: !!t.external,
       budget: usd(qt.budget), budgetUsedBps: qt.budgetUsedBps, reduceOnly: qt.reduceOnly, adlMode: qt.adlMode,
       tradable: reasons.filter((r) => r !== "reduce_only" && r !== "curve_complete").length === 0 && !qt.reduceOnly && !(t.complete && !t.migrated),
       capMult: this.cfg.capMult, capScale: this.cfg.capScale ?? 1,
@@ -266,6 +275,7 @@ export class PaperService {
     }
     const unrealized = E.pnl(p, mark);
     const equity = p.collateral + unrealized - funding;
+    const trg = this.store.getTriggers(p.owner, p.mint, p.side);
     return {
       raw: { equity: equity > 0n ? equity : 0n, unrealized: unrealized - funding },
       view: {
@@ -274,6 +284,9 @@ export class PaperService {
         entryQ64: q64str(p.entryPriceQ64), markQ64: q64str(mark), entrySol: priceSol(p.entryPriceQ64, dec), markSol: priceSol(mark, dec), markStale: stale,
         unrealizedPnl: usd(unrealized), fundingOwed: usd(funding), equity: usd(equity), liquidationQ64: liqPx === null ? null : q64str(liqPx), liquidationSol: liqPx === null ? null : priceSol(liqPx, dec),
         basis: usd(r.basis), openedSlot: p.openedSlot.toString(),
+        stopLossQ64: trg?.stopLossQ64 == null ? null : q64str(trg.stopLossQ64), takeProfitQ64: trg?.takeProfitQ64 == null ? null : q64str(trg.takeProfitQ64),
+        stopLossSol: trg?.stopLossQ64 == null ? null : priceSol(trg.stopLossQ64, dec), takeProfitSol: trg?.takeProfitQ64 == null ? null : priceSol(trg.takeProfitQ64, dec),
+        triggerRefusal: trg?.lastRefusal ? { reason: trg.lastRefusal, ts: trg.lastRefusalTs } : null,
         ...(ext ? { external: true as const, venue: ext.venue, decimals: ext.decimals } : {}),
       },
     };
@@ -290,7 +303,7 @@ export class PaperService {
       throw this.cache.get(req.mint) ? err(503, "prices_stale", "Prices are not fresh enough to trade; try again shortly.") : err(404, "unknown_market", "Unknown token.");
     }
     const sol = await this.cache.solUsd();
-    try { return this.store.tx(() => this.orderTx(wallet, req, q, sol)); } catch (e) { throw httpError(e); }
+    try { return this.store.tx(() => (req.type === "limit" ? this.limitTx(wallet, req, q, sol) : this.orderTx(wallet, req, q, sol))); } catch (e) { throw httpError(e); }
   }
   private acceptable(req: OrderRequest, opening: boolean, side: Side): bigint {
     if (req.acceptablePriceQ64 !== undefined) { if (req.acceptablePriceQ64 <= 0n) throw err(400, "acceptable_price_required", "acceptablePriceQ64 must be positive."); return req.acceptablePriceQ64; }
@@ -304,24 +317,49 @@ export class PaperService {
     const vault = this.vault();
     this.applySol(vault, sol);
     const closing = req.action === "close" || req.action === "reduce";
+    if (closing && (req.stopLossQ64 != null || req.takeProfitQ64 != null)) throw err(400, "invalid_trigger", "Stop-loss and take-profit are set with an open or increase order, or later with PATCH /paper/positions/:mint/:side.");
     const market = this.market(q, !closing);
     if (!market) throw err(404, "no_position", "No open position in this market.");
+    return this.execOrder(vault, market, q, wallet, req, {});
+  }
+  /**
+   * The fill itself, shared by market orders, stop-loss / take-profit closes and limit-order fills (`o.trigger` says which, for the trade log).
+   * Every throw happens before the first store write (the engine call is atomic), so the crank can catch a refusal and carry on in the same transaction.
+   * `o.prepaid`: the collateral was already taken from cash when the limit order was placed. `o.softTriggers`: a stop-loss / take-profit that is no longer valid
+   * is skipped (reported in `triggerNote`) instead of refusing the fill. `o.acc` replaces the acceptable price derived from the request.
+   */
+  private execOrder(vault: Vault, market: Market, q: CachedQuote, wallet: string, req: OrderRequest, o: { trigger?: TradeTrigger; prepaid?: boolean; softTriggers?: boolean; acc?: bigint }) {
+    const closing = req.action === "close" || req.action === "reduce";
     const t = q.quote, clock = this.clock(q.slot);
     const acct = this.account(wallet);
     const row = this.store.getPosition(wallet, req.mint, req.side);
     const pos: Position = row?.pos ?? E.emptyPosition(wallet, req.mint, req.side);
-    const ctx = { vault, market, pos, view: t.view, clock, curveComplete: t.complete && !t.migrated, capMult: this.capMult() };
+    const ctx = { vault, market, pos, view: t.view, clock, curveComplete: t.complete && !t.migrated, capMult: this.capMult(), creatorFeesToLp: !!t.external };
     let basis = row?.basis ?? 0n;
-    const acc = this.acceptable(req, !closing, req.side);
+    const acc = o.acc ?? this.acceptable(req, !closing, req.side);
     let res: E.FillResult;
     let collateralIn = 0n;
+    let sl: bigint | null = null, tp: bigint | null = null;
+    const notes: string[] = [];
     if (!closing) {
       const collateral = req.collateral ?? 0n, size = req.sizeUsd ?? 0n;
       if (size < this.cfg.minSizeUsdc) throw err(400, "size_too_small", `Minimum size is ${usd(this.cfg.minSizeUsdc)} USDC.`);
       if (collateral <= 0n) throw err(400, "invalid_amount", "collateral must be greater than zero.");
-      if (collateral > acct.cash) throw err(409, "insufficient_cash", "Not enough paper USDC.");
+      if (!o.prepaid && collateral > acct.cash) throw err(409, "insufficient_cash", "Not enough paper USDC.");
       if (!row && this.store.positionCount(wallet) >= this.cfg.maxPositions) throw err(409, "too_many_positions", `At most ${this.cfg.maxPositions} open positions.`);
       collateralIn = collateral;
+      if (req.stopLossQ64 != null || req.takeProfitQ64 != null) {
+        const mark0 = E.quote(vault, market, t.view, clock, this.capMult()).mark;
+        const check = (kind: TriggerKind, v: bigint | null | undefined): bigint | null => {
+          if (v === null || v === undefined) return null;
+          const why = triggerProblem(req.side, kind, v, [mark0]);
+          if (why === null) return v;
+          if (!o.softTriggers) throw err(400, "invalid_trigger", `${kind === "sl" ? "stopLossQ64" : "takeProfitQ64"} ${why}.`);
+          notes.push(`${kind === "sl" ? "stop-loss" : "take-profit"} not set: the mark is already beyond it`);
+          return null;
+        };
+        sl = check("sl", req.stopLossQ64); tp = check("tp", req.takeProfitQ64);
+      }
       res = E.increasePosition(ctx, { side: req.side, collateral, sizeUsd: size, acceptablePriceQ64: acc });
     } else {
       if (!row) throw err(404, "no_position", "No open position in this market.");
@@ -334,7 +372,7 @@ export class PaperService {
       return { paper: true as const, status: "rejected" as const, reason: res.reason === "price" ? "price_out_of_bounds" : "market_warming_up", markQ64: q64str(res.mark), fillQ64: q64str(res.px), acceptablePriceQ64: q64str(acc) };
     }
     let pnl = 0n, basisReleased = 0n;
-    if (!closing) { acct.cash -= collateralIn; basis += collateralIn; }
+    if (!closing) { if (!o.prepaid) acct.cash -= collateralIn; basis += collateralIn; }
     else {
       const full = pos.sizeUsd === 0n;
       basisReleased = full ? basis : (basis * res.sizeUsd) / (res.sizeUsd + pos.sizeUsd);
@@ -344,12 +382,127 @@ export class PaperService {
     }
     this.store.putAccount(acct);
     this.store.putPosition(pos, basis);
-    const tradeId = this.store.addTrade({ ts: t0, wallet, mint: req.mint, kind: res.kind as TradeKind, side: req.side, sizeUsd: res.sizeUsd, collateral: closing ? res.collateralReleased : collateralIn, px: res.px, mark: res.mark, fee: res.fee, payout: res.payout, pnl, basis: basisReleased });
+    if (!closing && (sl !== null || tp !== null)) {
+      const cur = this.store.getTriggers(wallet, req.mint, req.side);
+      this.store.putTriggers(wallet, req.mint, req.side, sl ?? cur?.stopLossQ64 ?? null, tp ?? cur?.takeProfitQ64 ?? null);
+    }
+    const tradeId = this.store.addTrade({ ts: t0, wallet, mint: req.mint, kind: res.kind as TradeKind, side: req.side, sizeUsd: res.sizeUsd, collateral: closing ? res.collateralReleased : collateralIn, px: res.px, mark: res.mark, fee: res.fee, payout: res.payout, pnl, basis: basisReleased, trigger: o.trigger ?? null });
     return {
       paper: true as const, status: "filled" as const, tradeId, kind: res.kind, fillQ64: q64str(res.px), markQ64: q64str(res.mark), fillSol: priceSol(res.px, q.quote.external?.decimals),
-      sizeUsd: usd(res.sizeUsd), fee: usd(res.fee), payout: usd(res.payout), realizedPnl: usd(pnl), cash: usd(acct.cash),
+      sizeUsd: usd(res.sizeUsd), fee: usd(res.fee), payout: usd(res.payout), realizedPnl: usd(pnl), cash: usd(acct.cash), trigger: o.trigger ?? null,
+      ...(notes.length ? { triggerNote: notes.join("; ") } : {}),
       position: pos.sizeUsd > 0n ? this.positionView({ pos, basis }, vault).view : null,
     };
+  }
+
+  // ---- limit orders ----
+  private orderView(o: LimitOrderRow) {
+    const c = this.cache.get(o.mint), dec = c?.quote.external?.decimals ?? 6;
+    return {
+      paper: true as const, id: o.id, type: "limit" as const, mint: o.mint, symbol: c?.quote.symbol ?? "", side: o.side === 0 ? "long" : "short", status: o.status,
+      collateral: usd(o.collateral), sizeUsd: usd(o.sizeUsd), limitQ64: q64str(o.limitQ64), limitSol: priceSol(o.limitQ64, dec),
+      stopLossQ64: o.stopLossQ64 === null ? null : q64str(o.stopLossQ64), takeProfitQ64: o.takeProfitQ64 === null ? null : q64str(o.takeProfitQ64),
+      createdTs: o.createdTs, expiresTs: o.expiresTs, reason: o.reason, reasonTs: o.reasonTs, tradeId: o.tradeId,
+      ...(c?.quote.external ? { external: true as const, decimals: dec } : {}),
+    };
+  }
+  /** Places a resting limit order: opens or increases `side` when the mark crosses the limit (a long at or below it, a short at or above it). The collateral leaves cash now and returns on cancel or expiry. */
+  private limitTx(wallet: string, req: OrderRequest, q: CachedQuote, sol: SolUsd | null) {
+    this.expireDue();
+    if (req.action !== "open" && req.action !== "increase") throw err(400, "invalid_action", "A limit order opens or increases a position; use a market order to reduce or close.");
+    const limit = req.limitPriceQ64;
+    if (limit === undefined || limit <= 0n) throw err(400, "invalid_price", "A limit order needs limitPriceQ64.");
+    const collateral = req.collateral ?? 0n, size = req.sizeUsd ?? 0n;
+    if (size < this.cfg.minSizeUsdc) throw err(400, "size_too_small", `Minimum size is ${usd(this.cfg.minSizeUsdc)} USDC.`);
+    if (collateral <= 0n) throw err(400, "invalid_amount", "collateral must be greater than zero.");
+    const life = req.expiresInSec ?? this.cfg.orderExpirySec;
+    if (!Number.isInteger(life) || life < 60 || life > 30 * 86_400) throw err(400, "invalid_expiry", "expiresInSec must be an integer from 60 to 2592000.");
+    const vault = this.vault();
+    this.applySol(vault, sol);
+    const market = this.market(q, true);
+    if (!market) throw err(404, "unknown_market", "Unknown token.");
+    const t = q.quote, clock = this.clock(q.slot), acct = this.account(wallet);
+    if (this.store.openOrderCount(wallet) >= this.cfg.maxOpenOrders) throw err(409, "too_many_orders", `At most ${this.cfg.maxOpenOrders} open limit orders.`);
+    if (collateral > acct.cash) throw err(409, "insufficient_cash", "Not enough paper USDC.");
+    const row = this.store.getPosition(wallet, req.mint, req.side);
+    if (!row && this.store.positionCount(wallet) >= this.cfg.maxPositions) throw err(409, "too_many_positions", `At most ${this.cfg.maxPositions} open positions.`);
+    // Leverage as the engine will check it at the fill (fee comes out of the collateral).
+    const tp = E.tierParams(market.tier), fee = E.mulBps(size, tp.feeBps);
+    if (((row?.pos.collateral ?? 0n) + collateral - fee) * tp.maxLeverage < (row?.pos.sizeUsd ?? 0n) + size) throw err(409, "leverage", `Above the ${tp.maxLeverage}x leverage limit for this market.`);
+    const mark = E.quote(vault, market, t.view, clock, this.capMult()).mark;
+    const sl = req.stopLossQ64 ?? null, tpx = req.takeProfitQ64 ?? null;
+    for (const [kind, v] of [["sl", sl], ["tp", tpx]] as const) {
+      if (v === null) continue;
+      const why = triggerProblem(req.side, kind, v, [mark, limit]);
+      if (why !== null) throw err(400, "invalid_trigger", `${kind === "sl" ? "stopLossQ64" : "takeProfitQ64"} ${why}.`);
+    }
+    const now = this.sec();
+    acct.cash -= collateral;
+    this.store.putAccount(acct);
+    const id = this.store.addOrder({ wallet, mint: req.mint, side: req.side, collateral, sizeUsd: size, limitQ64: limit, stopLossQ64: sl, takeProfitQ64: tpx, createdTs: now, expiresTs: now + life });
+    this.store.addEvent(now, wallet, "limit_placed", collateral, `order #${id}`);
+    return { paper: true as const, status: "placed" as const, order: this.orderView(this.store.getOrder(id)!), cash: usd(acct.cash), markQ64: q64str(mark) };
+  }
+  /** The caller's limit orders, newest first (open ones, or the last 50 of every status with `all`). */
+  orders(wallet: string, all = false) {
+    return this.store.tx(() => {
+      this.expireDue();
+      return { paper: true as const, max: this.cfg.maxOpenOrders, expirySec: this.cfg.orderExpirySec, orders: this.store.ordersOf(wallet, all).map((o) => this.orderView(o)) };
+    });
+  }
+  cancelOrder(wallet: string, id: number) {
+    return this.store.tx(() => {
+      const o = this.store.getOrder(id);
+      if (!o || o.wallet !== wallet) throw err(404, "unknown_order", "Unknown order.");
+      if (o.status !== "open") throw err(409, "order_not_open", `This order is already ${o.status}.`);
+      const acct = this.account(wallet), now = this.sec();
+      acct.cash += o.collateral;
+      this.store.putAccount(acct);
+      this.store.closeOrder(id, "cancelled", now, null);
+      this.store.addEvent(now, wallet, "limit_cancelled", o.collateral, `order #${id}`);
+      return { paper: true as const, status: "cancelled" as const, order: this.orderView(this.store.getOrder(id)!), cash: usd(acct.cash) };
+    });
+  }
+  /** Expires every open limit order past its time and returns its collateral. Safe to call any time (inside a transaction). */
+  private expireDue(): number {
+    const now = this.sec();
+    let n = 0;
+    for (const o of this.store.dueOrders(now)) {
+      const acct = this.account(o.wallet);
+      acct.cash += o.collateral;
+      this.store.putAccount(acct);
+      this.store.closeOrder(o.id, "expired", now, "expired");
+      this.store.addEvent(now, o.wallet, "limit_expired", o.collateral, `order #${o.id}`);
+      n++;
+    }
+    return n;
+  }
+
+  // ---- stop-loss / take-profit ----
+  /** Sets or clears a position's stop-loss and take-profit (`undefined` leaves one alone, `null` clears it). A level is checked against the current mark for the position's side. */
+  async setTriggers(wallet: string, mint: string, side: Side, patch: { stopLossQ64?: bigint | null; takeProfitQ64?: bigint | null }) {
+    const q = await this.cache.fresh(mint);
+    if (!q || q.fetchedMs === -Infinity) throw this.cache.get(mint) ? err(503, "prices_stale", "Prices are not fresh enough to check the level; try again shortly.") : err(404, "unknown_market", "Unknown token.");
+    const sol = await this.cache.solUsd();
+    return this.store.tx(() => {
+      const row = this.store.getPosition(wallet, mint, side);
+      const market = this.store.getMarket(mint);
+      if (!row || !market) throw err(404, "no_position", "No open position in this market.");
+      const vault = this.vault();
+      this.applySol(vault, sol);
+      const mark = E.quote(vault, market, q.quote.view, this.clock(q.slot), this.capMult()).mark;
+      const cur = this.store.getTriggers(wallet, mint, side);
+      const next = (kind: TriggerKind, v: bigint | null | undefined, old: bigint | null): bigint | null => {
+        if (v === undefined) return old;
+        if (v === null) return null;
+        const why = triggerProblem(side, kind, v, [mark]);
+        if (why !== null) throw err(400, "invalid_trigger", `${kind === "sl" ? "stopLossQ64" : "takeProfitQ64"} ${why}.`);
+        return v;
+      };
+      const sl = next("sl", patch.stopLossQ64, cur?.stopLossQ64 ?? null), tp = next("tp", patch.takeProfitQ64, cur?.takeProfitQ64 ?? null);
+      this.store.putTriggers(wallet, mint, side, sl, tp);
+      return { paper: true as const, position: this.positionView(row, vault).view };
+    });
   }
 
   trades(wallet: string, limit: number, before: number | null) {
@@ -358,7 +511,7 @@ export class PaperService {
   }
   private tradeView(t: TradeRow) {
     return { paper: true as const, id: t.id, ts: t.ts, mint: t.mint, kind: t.kind, side: t.side === 0 ? "long" : "short", sizeUsd: usd(t.sizeUsd), collateral: usd(t.collateral),
-      fillQ64: q64str(t.px), markQ64: q64str(t.mark), fee: usd(t.fee), payout: usd(t.payout), pnl: usd(t.pnl), basis: usd(t.basis) };
+      fillQ64: q64str(t.px), markQ64: q64str(t.mark), fee: usd(t.fee), payout: usd(t.payout), pnl: usd(t.pnl), basis: usd(t.basis), trigger: t.trigger ?? null };
   }
 
   // ---- LP ----
@@ -455,8 +608,8 @@ export class PaperService {
    * stop at any point: all state is in SQLite and each market commits in its own transaction.
    */
   async crank(): Promise<CrankReport> {
-    const report: CrankReport = { markets: 0, liquidations: 0, adls: 0, errors: 0, skipped: 0 };
-    const watch = this.store.tx(() => this.store.exposedMints());
+    const report: CrankReport = { markets: 0, liquidations: 0, adls: 0, errors: 0, skipped: 0, triggers: 0, limitFills: 0, expired: 0 };
+    const watch = this.store.tx(() => { report.expired = this.expireDue(); return [...new Set([...this.store.exposedMints(), ...this.store.openOrderMints()])].sort(); });
     await this.cache.refresh(watch);
     const sol = await this.cache.solUsd();
     this.store.tx(() => { const v = this.vault(); this.applySol(v, sol); this.store.putVault(v); });
@@ -470,12 +623,14 @@ export class PaperService {
   }
   private crankMarket(q: CachedQuote, report: CrankReport) {
     const vault = this.vault();
-    const market = this.market(q, false);
+    const orders = this.store.openOrdersIn(q.quote.mint);
+    let market: Market | null = null;
+    try { market = this.market(q, orders.length > 0); } catch (e) { if (!(e instanceof PaperError)) throw e; for (const o of orders) this.store.setOrderReason(o.id, e.code, this.sec()); }
     if (!market) return;
     const view = q.quote.view, clock = this.clock(q.slot), t0 = this.sec();
     E.crankMarket(vault, market, view, clock, this.capMult());
     const rows = new Map(this.store.positionsIn(market.mint).map((r) => [`${r.pos.owner}:${r.pos.side}`, r]));
-    const ctx = (p: Position) => ({ vault, market, pos: p, view, clock, curveComplete: q.quote.complete && !q.quote.migrated, capMult: this.capMult() });
+    const ctx = (p: Position) => ({ vault, market, pos: p, view, clock, curveComplete: q.quote.complete && !q.quote.migrated, capMult: this.capMult(), creatorFeesToLp: !!q.quote.external });
     const settle = (r: PositionRow, f: E.Fill) => {
       const acct = this.account(r.pos.owner);
       acct.cash += f.payout;
@@ -499,6 +654,37 @@ export class PaperService {
       const f = E.autoDeleverage(ctx(target.pos), ranked.slice(1));
       if (!f) break;
       settle(target, f); report.adls++;
+    }
+    // Stop-loss / take-profit on what survived liquidation, oldest position first. A refused close keeps the level armed and records why.
+    const reasonOf = (e: unknown): string => { const h = httpError(e); return h instanceof PaperError ? h.code : "error"; };
+    const trigs = this.store.triggersIn(market.mint);
+    const armed = [...rows.values()].filter((r) => trigs.has(`${r.pos.owner}:${r.pos.side}`))
+      .sort((a, b) => (a.pos.openedSlot !== b.pos.openedSlot ? (a.pos.openedSlot < b.pos.openedSlot ? -1 : 1) : a.pos.owner < b.pos.owner ? -1 : a.pos.owner > b.pos.owner ? 1 : a.pos.side - b.pos.side));
+    for (const r of armed) {
+      const tr = trigs.get(`${r.pos.owner}:${r.pos.side}`)!;
+      const mark = E.quote(vault, market, view, clock, this.capMult()).mark;
+      const kind: TriggerKind | null = tr.stopLossQ64 !== null && triggerHit(r.pos.side, "sl", mark, tr.stopLossQ64) ? "sl" : tr.takeProfitQ64 !== null && triggerHit(r.pos.side, "tp", mark, tr.takeProfitQ64) ? "tp" : null;
+      if (!kind) continue;
+      const level = (kind === "sl" ? tr.stopLossQ64 : tr.takeProfitQ64)!;
+      const acc = E.acceptableFrom(r.pos.side, false, level, this.cfg.triggerSlippageBps);
+      try {
+        const res = this.execOrder(vault, market, q, r.pos.owner, { mint: market.mint, side: r.pos.side, action: "close" }, { trigger: kind, acc });
+        if (res.status === "filled") { rows.delete(`${r.pos.owner}:${r.pos.side}`); report.triggers++; }
+        else this.store.setTriggerRefusal(r.pos.owner, market.mint, r.pos.side, res.reason, t0);
+      } catch (e) { this.store.setTriggerRefusal(r.pos.owner, market.mint, r.pos.side, reasonOf(e), t0); }
+    }
+    // Resting limit orders, oldest first: fill only when the mark has crossed the limit and the engine's room, caps and price band allow it.
+    for (const o of orders) {
+      if (o.expiresTs <= t0) continue;
+      const mark = E.quote(vault, market, view, clock, this.capMult()).mark;
+      if (!limitCrossed(o.side, mark, o.limitQ64)) continue;
+      const have = this.store.getPosition(o.wallet, o.mint, o.side);
+      try {
+        const res = this.execOrder(vault, market, q, o.wallet, { mint: o.mint, side: o.side, action: have ? "increase" : "open", collateral: o.collateral, sizeUsd: o.sizeUsd, stopLossQ64: o.stopLossQ64, takeProfitQ64: o.takeProfitQ64 },
+          { trigger: "limit", prepaid: true, softTriggers: true, acc: o.limitQ64 });
+        if (res.status === "filled") { this.store.closeOrder(o.id, "filled", t0, res.triggerNote ?? null, res.tradeId); report.limitFills++; }
+        else this.store.setOrderReason(o.id, res.reason, t0);
+      } catch (e) { this.store.setOrderReason(o.id, reasonOf(e), t0); }
     }
     this.store.putVault(vault);
     this.store.putMarket(market, t0);
@@ -542,7 +728,7 @@ export class PaperService {
       const totals = this.store.tradeTotals();
       const positions = this.store.allPositions();
       const sum = { oiLong: 0n, oiShort: 0n, feesTotal: 0n, feesLp: 0n, feesProtocol: 0n, feesKeeper: 0n, feesCreator: 0n, feesInsurance: 0n, traderRealized: 0n, fundingOnIncrease: 0n, insuranceSpent: 0n,
-        badDebt: 0n, unrealized: 0n, volume: 0n, trades: 0, liquidations: 0, adls: 0, insuranceBalance: 0n, traderNetPnl: 0n };
+        badDebt: 0n, unrealized: 0n, volume: 0n, trades: 0, liquidations: 0, adls: 0, insuranceBalance: 0n, traderNetPnl: 0n, creatorAccrued: 0n };
       const markets = this.store.allMarkets().map((m) => {
         const L = m.ledger;
         const c = this.cache.get(m.mint);
@@ -558,12 +744,13 @@ export class PaperService {
         sum.oiLong += m.oiLong; sum.oiShort += m.oiShort; sum.feesTotal += L.feesTotal; sum.feesLp += L.feesLp; sum.feesProtocol += L.feesProtocol; sum.feesKeeper += L.feesKeeper;
         sum.feesCreator += L.feesCreator; sum.feesInsurance += L.feesInsurance; sum.traderRealized += L.traderRealized; sum.fundingOnIncrease += L.fundingOnIncrease; sum.insuranceSpent += L.insuranceSpent;
         sum.badDebt += L.badDebt; sum.unrealized += unrealized; sum.volume += tt.volume; sum.trades += tt.trades; sum.liquidations += L.liquidations; sum.adls += L.adls;
-        sum.insuranceBalance += m.insurance; sum.traderNetPnl += m.traderNetPnl;
+        sum.insuranceBalance += m.insurance; sum.traderNetPnl += m.traderNetPnl; sum.creatorAccrued += m.creatorFees + m.creatorFeesLocked;
         return {
           paper: true as const, mint: m.mint, tier: m.tier, symbol: c?.quote.symbol ?? "", ...(c?.quote.external ? { external: true as const, venue: c.quote.external.venue } : {}), reduceOnly: m.reduceOnly, adlMode: m.adlMode,
           oiLong: usd(m.oiLong), oiShort: usd(m.oiShort), openPositions: mine.length, traders: tt.traders, trades: tt.trades, volume: usd(tt.volume),
           netTraderPnl: usd(m.traderNetPnl), traderRealizedPnl: usd(L.traderRealized), unrealizedTraderPnl: usd(unrealized), unrealizedNote: "at the current mark, not in LP assets",
           fees: { total: usd(L.feesTotal), lps: usd(L.feesLp), protocol: usd(L.feesProtocol), keeper: usd(L.feesKeeper), creator: usd(L.feesCreator), insurance: usd(L.feesInsurance) },
+          creatorFeesAccrued: usd(m.creatorFees + m.creatorFeesLocked), creatorFeesToLp: !!c?.quote.external || m.creator === "",
           vaultPnl: { total: usd(vaultPnl), fromFees: usd(L.feesLp), fromFunding: usd(L.fundingOnIncrease), fromTraderLosses: usd(-L.traderRealized), insuranceSpent: usd(L.insuranceSpent) },
           insurance: usd(m.insurance), badDebt: usd(L.badDebt), liquidations: L.liquidations, adls: L.adls,
           budget: usd(budget), budgetUsedBps: budget > 0n ? Number((m.traderNetPnl * 10_000n) / budget) : m.traderNetPnl > 0n ? 99_999 : 0, markQ64: mark === null ? null : q64str(mark),
@@ -581,6 +768,7 @@ export class PaperService {
           fees: { total: usd(sum.feesTotal), lps: usd(sum.feesLp), protocol: usd(sum.feesProtocol), keeper: usd(sum.feesKeeper), creator: usd(sum.feesCreator), insurance: usd(sum.feesInsurance) },
           vaultPnl: { total: usd(vaultPnl), fromFees: usd(sum.feesLp), fromFunding: usd(sum.fundingOnIncrease), fromTraderLosses: usd(-sum.traderRealized), insuranceSpent: usd(sum.insuranceSpent) },
           insurance: usd(sum.insuranceBalance), badDebt: usd(sum.badDebt), liquidations: sum.liquidations, adls: sum.adls,
+          creatorFeesAccrued: usd(sum.creatorAccrued), creatorFeesNote: "Creator fees (10% of fees) are accrued for the token's creator and never paid out in paper, so they are reserved, not LP income. Markets with no creator (external pools) give that share to LPs instead.",
           marketsReduceOnly: markets.filter((m) => m.reduceOnly).length, marketsInAdl: markets.filter((m) => m.adlMode).length,
         },
         vault: { ...this.vaultViewOf(vault), reconciliation: { lpAssets: usd(E.lpAssets(vault)), deposits: usd(dep), withdrawals: usd(wd), vaultPnl: usd(vaultPnl), difference: usd(E.lpAssets(vault) - (dep - wd + vaultPnl)) } },
