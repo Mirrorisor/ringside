@@ -503,7 +503,7 @@ test("environment: PAPER_ENABLED defaults on and 0 turns it off; amounts parse; 
   assert.equal(paperEnabled({ PAPER_ENABLED: "1" }), true);
   assert.equal(paperEnabled({ PAPER_ENABLED: "0" }), false);
   const d = paperConfigFromEnv({});
-  assert.equal(d.startUsdc, USD(500)); assert.equal(d.topupUsdc, USD(50)); assert.equal(d.topupMaxTotalUsdc, USD(1_000)); assert.equal(d.vaultSeedUsdc, USD(100_000)); assert.equal(d.maxPositions, 20);
+  assert.equal(d.startUsdc, USD(10_000)); assert.equal(d.topupUsdc, USD(1_000)); assert.equal(d.vaultSeedUsdc, USD(100_000)); assert.equal(d.maxPositions, 20);
   const c = paperConfigFromEnv({ PAPER_START_USDC: "2500.5", PAPER_TOPUP_USDC: "250", PAPER_MAX_POSITIONS: "5" });
   assert.equal(c.startUsdc, USD(2_500.5)); assert.equal(c.topupUsdc, USD(250)); assert.equal(c.maxPositions, 5);
   assert.throws(() => paperConfigFromEnv({ PAPER_START_USDC: "-5" }), /PAPER_START_USDC/);
@@ -564,4 +564,15 @@ test("PAPER_CAP_MULT > 1 needs an RPC proven to be devnet; NETWORK must match th
   assert.match(paperClusterError("devnet", "mainnet", 1), /RPC serves mainnet/);
   assert.equal(paperClusterError("mainnet", "mainnet", 1), null);
   assert.equal(paperClusterError(undefined, "unknown", 1), null);
+});
+
+test("caps scale with the paper balance: $10,000 -> x20, $500 or less -> x1; capScale multiplies the room", async () => {
+  const { capScaleFor } = await import("../dist/paper/service.js");
+  assert.equal(capScaleFor(USD(10_000)), 20); assert.equal(capScaleFor(USD(500)), 1); assert.equal(capScaleFor(USD(100)), 1); assert.equal(capScaleFor(USD(1_250)), 2);
+  const a = await setup(); const b = await setup({ config: { capScale: 20 } });
+  const ua = await a.login(), ub = await b.login(); await a.svc.crank(); await b.svc.crank();
+  const ra = (await a.call("GET", `/paper/markets/${a.mint}`, { token: ua.token })).json, rb = (await b.call("GET", `/paper/markets/${b.mint}`, { token: ub.token })).json;
+  assert.equal(rb.capScale, 20);
+  assert.equal(Number(rb.room.long.maxSizeUsd), Number(ra.room.long.maxSizeUsd) * 20);
+  a.close(); b.close();
 });

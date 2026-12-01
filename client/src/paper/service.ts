@@ -23,12 +23,17 @@ export interface PaperConfig {
   /** Paper USDC the treasury sentinel puts in the vault at first start (the real vault is seeded the same way). */ vaultSeedUsdc: bigint;
   minSizeUsdc: bigint; maxPositions: number; leaderboardMinTrades: number;
   /** PAPER_CAP_MULT: multiplies the market OI cap in PAPER only (devnet testing; setup.ts refuses > 1 on mainnet). */ capMult: number;
+  /** Balance scale: paper caps are multiplied by startUsdc / BASE_START_USDC so a bigger paper balance keeps the real program's proportions (see capScaleFor). */ capScale: number;
 }
 export const DEFAULT_CONFIG: PaperConfig = {
-  startUsdc: 500n * USDC, topupUsdc: 50n * USDC, topupIntervalSec: 86_400, topupBelowUsdc: 50n * USDC, topupMaxTotalUsdc: 1_000n * USDC,
-  vaultSeedUsdc: 100_000n * USDC, minSizeUsdc: 1n * USDC, maxPositions: 20, leaderboardMinTrades: 3, capMult: 1,
+  startUsdc: 10_000n * USDC, topupUsdc: 1_000n * USDC, topupIntervalSec: 86_400, topupBelowUsdc: 1_000n * USDC, topupMaxTotalUsdc: 20_000n * USDC,
+  vaultSeedUsdc: 100_000n * USDC, minSizeUsdc: 1n * USDC, maxPositions: 20, leaderboardMinTrades: 3, capMult: 1, capScale: 1,
 };
 /** Owner of the vault's seed shares. Not a wallet (it cannot sign in), so nobody can withdraw it. */
+/** The account size that real caps are proportioned for: a fresh mainnet coin allows about $9 per position at $150 SOL. */
+export const BASE_START_USDC = 500n * USDC;
+/** Cap scale for a paper balance: startUsdc / $500, rounded down, at least 1 ($10,000 -> x20). */
+export const capScaleFor = (startUsdc: bigint): number => { const n = startUsdc / BASE_START_USDC; return n < 1n ? 1 : Number(n); };
 export const TREASURY = "paper-treasury";
 
 /** Decimal USDC string with 6 decimals. */
@@ -85,7 +90,7 @@ export class PaperService {
     this.store.tx(() => this.vault()); // seeds the vault on first start
   }
   /** PAPER_CAP_MULT as the engine's bigint multiplier. */
-  capMult = (): bigint => BigInt(this.cfg.capMult);
+  capMult = (): bigint => BigInt(this.cfg.capMult) * BigInt(this.cfg.capScale ?? 1);
   private sec = () => Math.floor(this.now() / 1000);
   private clock = (slot: bigint): Clock => ({ slot, ts: BigInt(this.sec()) });
 
@@ -202,7 +207,7 @@ export class PaperService {
       oi: { long: usd(mm.oiLong), short: usd(mm.oiShort) }, fundingIndex: mm.fundingIndex.toString(),
       budget: usd(qt.budget), budgetUsedBps: qt.budgetUsedBps, reduceOnly: qt.reduceOnly, adlMode: qt.adlMode,
       tradable: reasons.filter((r) => r !== "reduce_only" && r !== "curve_complete").length === 0 && !qt.reduceOnly && !(t.complete && !t.migrated),
-      capMult: this.cfg.capMult,
+      capMult: this.cfg.capMult, capScale: this.cfg.capScale ?? 1,
       ...(wallet ? { room: this.roomView(wallet, t, vault, mm, clock) } : {}),
       reasons, quoteAgeMs: age, slot: q.slot.toString(), solUsd: vault.solUsdE6 > 0n ? usd(vault.solUsdE6) : null,
     };

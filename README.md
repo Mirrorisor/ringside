@@ -195,13 +195,13 @@ A **simulation**: perps and an LP vault on every real launchpad token, traded wi
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PAPER_ENABLED` | on | `0` disables everything: every `/paper/*` answers 404, no crank, no paper code loaded |
-| `PAPER_START_USDC` | `500` | Paper USDC a new account starts with. Small on purpose: caps are the real program's (1% of a coin's curve SOL per side, 20% of that per account), so a fresh mainnet coin allows only about $9 per position at $150 SOL, and a $500 account keeps positions proportional. |
-| `PAPER_TOPUP_USDC` / `PAPER_TOPUP_BELOW_USDC` / `PAPER_TOPUP_MAX_TOTAL_USDC` | `50` / `50` / `1000` | One top-up per 24 h; only below this total worth; lifetime cap per wallet |
+| `PAPER_START_USDC` | `10000` | Paper USDC a new account starts with. Real caps (1% of a coin's curve SOL per side, 20% of that per account) allow about $9 per position on a fresh mainnet coin at $150 SOL, which fits a $500 account, so paper caps are multiplied by start / 500 (×20 at $10,000, never below ×1). Every size scales together, so the proportions match real trading. Shown on the ticket and as `capScale` in market responses. |
+| `PAPER_TOPUP_USDC` / `PAPER_TOPUP_BELOW_USDC` / `PAPER_TOPUP_MAX_TOTAL_USDC` | `1000` / `1000` / `20000` | One top-up per 24 h; only below this total worth; lifetime cap per wallet |
 | `PAPER_VAULT_SEED_USDC` | `100000` | Paper USDC the treasury sentinel puts in the LP vault at first start |
 | `PAPER_MAX_POSITIONS` / `PAPER_MIN_SIZE_USDC` | `20` / `1` | Open positions per wallet; smallest order |
 | `PAPER_CRANK_MS` | `5000` | Crank interval |
 | `PAPER_RPC_URL` | public RPC of `NETWORK` | Where curves and pools are read; use a provider that allows `getProgramAccounts` |
-| `PAPER_CAP_MULT` | `1` | Integer. Multiplies every market's open-interest cap in PAPER only, so devnet's tiny curves (0.5 virtual SOL, caps of a few dollars) accept realistic sizes. The social service refuses to start with a value above 1 unless `PAPER_RPC_URL` is proven to be devnet by its genesis hash, and refuses any `NETWORK` that disagrees with the RPC. Shown in `/paper/status` and as a "caps ×N (devnet test)" note on the ticket. `GET /paper/markets/:mint` returns `room` (the largest size you can open per side and which limit binds: market cap, your share, skew). |
+| `PAPER_CAP_MULT` | `1` | Integer. Multiplies every market's open-interest cap in PAPER only, so devnet's tiny curves (0.5 virtual SOL, caps of a few dollars) accept realistic sizes. The social service refuses to start with a value above 1 unless `PAPER_RPC_URL` is proven to be devnet by its genesis hash, and refuses any `NETWORK` that disagrees with the RPC. Applied on top of the balance scale. Shown in `/paper/status` and as a "×N devnet test" note on the ticket. `GET /paper/markets/:mint` returns `room` (the largest size you can open per side and which limit binds: market cap, your share, skew). |
 | `PAPER_RPC_MAX_RPS` / `PAPER_FULL_REFRESH_MS` / `PAPER_DISCOVERY_MS` | `8` / `60000` / `60000` | RPC call rate; how often every token is re-read (markets with positions are read every crank); how long the token list is reused |
 | `PAPER_SOL_USD` | unset | Fallback SOL/USD when Pyth and Hermes are unavailable (unset: opens pause until Pyth is fresh) |
 
