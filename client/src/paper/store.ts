@@ -17,6 +17,7 @@ export interface TradeRow {
   sizeUsd: bigint; collateral: bigint; px: bigint; mark: bigint; fee: bigint; payout: bigint;
   /** realised result of this event vs the basis released (0 for opens) */ pnl: bigint; basis: bigint;
   /** set when a stop-loss, take-profit or limit order filled this trade */ trigger?: TradeTrigger | null;
+  /** The position's entry price (Q64): before the close for closing trades, after the fill for opens; null on rows from before it was recorded */ entryPx?: bigint | null;
 }
 /** What filled a trade: a stop-loss, a take-profit or a resting limit order (null: a normal order, liquidation or ADL). */
 export type TradeTrigger = "sl" | "tp" | "limit";
@@ -76,12 +77,14 @@ export class PaperStore {
   private migrate() {
     const v = Number(this.getMeta("schema") ?? "0");
     if (v < 1) this.setMeta("schema", "1");
-    // v2: which trigger filled a trade. `trigger` is an SQL keyword, so the column is `fill_trigger`. Guarded, so it is safe on a DB that already has it
+    // v2/v3: which trigger filled a trade. `trigger` is an SQL keyword, so the column is `fill_trigger`. Guarded, so it is safe on a DB that already has it
     // and on one created before it existed (old rows read as NULL = no trigger). paper_triggers and paper_orders are new tables (CREATE IF NOT EXISTS above).
-    if (v < 2) {
+    // v3: the position's entry price on each trade (for PnL cards). Same guard; old rows read as NULL.
+    if (v < 3) {
       const cols = this.db.prepare("PRAGMA table_info(paper_trades)").all() as { name: string }[];
       if (!cols.some((c) => c.name === "fill_trigger")) this.db.exec("ALTER TABLE paper_trades ADD COLUMN fill_trigger TEXT");
-      this.setMeta("schema", "2");
+      if (!cols.some((c) => c.name === "entry_px")) this.db.exec("ALTER TABLE paper_trades ADD COLUMN entry_px TEXT");
+      this.setMeta("schema", "3");
     }
   }
 
@@ -197,13 +200,13 @@ export class PaperStore {
 
   // ---- trade log, events ----
   addTrade(t: Omit<TradeRow, "id">): number {
-    const r = this.db.prepare(`INSERT INTO paper_trades (ts, wallet, mint, kind, side, size, collateral, px, mark, fee, payout, pnl, basis, fill_trigger) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`)
-      .get(t.ts, t.wallet, t.mint, t.kind, t.side, Number(t.sizeUsd), Number(t.collateral), String(t.px), String(t.mark), Number(t.fee), Number(t.payout), Number(t.pnl), Number(t.basis), t.trigger ?? null) as { id: number };
+    const r = this.db.prepare(`INSERT INTO paper_trades (ts, wallet, mint, kind, side, size, collateral, px, mark, fee, payout, pnl, basis, fill_trigger, entry_px) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`)
+      .get(t.ts, t.wallet, t.mint, t.kind, t.side, Number(t.sizeUsd), Number(t.collateral), String(t.px), String(t.mark), Number(t.fee), Number(t.payout), Number(t.pnl), Number(t.basis), t.trigger ?? null, t.entryPx == null ? null : String(t.entryPx)) as { id: number };
     return r.id;
   }
   private tradeRow = (r: Record<string, unknown>): TradeRow => ({
     id: n(r.id), ts: n(r.ts), wallet: String(r.wallet), mint: String(r.mint), kind: r.kind as TradeKind, side: n(r.side) as Side, sizeUsd: big(r.size), collateral: big(r.collateral),
-    px: big(r.px), mark: big(r.mark), fee: big(r.fee), payout: big(r.payout), pnl: big(r.pnl), basis: big(r.basis), trigger: (r.fill_trigger as TradeTrigger | null) ?? null,
+    px: big(r.px), mark: big(r.mark), fee: big(r.fee), payout: big(r.payout), pnl: big(r.pnl), basis: big(r.basis), trigger: (r.fill_trigger as TradeTrigger | null) ?? null, entryPx: r.entry_px == null ? null : big(r.entry_px),
   });
   trades(wallet: string, limit: number, before: number | null): { items: TradeRow[]; next: number | null } {
     const rows = this.db.prepare("SELECT * FROM paper_trades WHERE wallet = ? AND id < ? ORDER BY id DESC LIMIT ?").all(wallet, before ?? Number.MAX_SAFE_INTEGER, limit) as Record<string, unknown>[];
@@ -216,22 +219,22 @@ export class PaperStore {
   }
 
   /**
-   * Leaderboard rows over closing events since `sinceSec` (0 = all time): realised PnL, return on closed capital, win rate.
+   * Leaderboard rows over closing events in [`sinceSec`, `untilSec`) (0 and no end = all time): realised PnL, return on closed capital, win rate.
    * Wallets whose profile is private are left out, like the social lists.
    */
-  leaderboard(sinceSec: number, minTrades: number, metric: "pnl" | "roi" | "winrate", limit: number): LeaderRow[] {
+  leaderboard(sinceSec: number, minTrades: number, metric: "pnl" | "roi" | "winrate", limit: number, untilSec = Number.MAX_SAFE_INTEGER): LeaderRow[] {
     const order = metric === "pnl" ? "pnl DESC" : metric === "roi" ? "(pnl * 1.0 / basis) DESC" : "(wins * 1.0 / trades) DESC, pnl DESC";
     const rows = this.db.prepare(`SELECT t.wallet AS wallet, SUM(t.pnl) AS pnl, SUM(t.basis) AS basis, COUNT(*) AS trades, SUM(CASE WHEN t.pnl > 0 THEN 1 ELSE 0 END) AS wins,
         COALESCE(p.display_name, '') AS display_name
       FROM paper_trades t LEFT JOIN profiles p ON p.wallet = t.wallet
-      WHERE t.kind IN ('reduce', 'close', 'liquidation', 'adl') AND t.ts >= ? AND COALESCE(p.public, 1) = 1
-      GROUP BY t.wallet HAVING COUNT(*) >= ? AND SUM(t.basis) > 0 ORDER BY ${order}, t.wallet LIMIT ?`).all(sinceSec, minTrades, limit) as Record<string, unknown>[];
+      WHERE t.kind IN ('reduce', 'close', 'liquidation', 'adl') AND t.ts >= ? AND t.ts < ? AND COALESCE(p.public, 1) = 1
+      GROUP BY t.wallet HAVING COUNT(*) >= ? AND SUM(t.basis) > 0 ORDER BY ${order}, t.wallet LIMIT ?`).all(sinceSec, untilSec, minTrades, limit) as Record<string, unknown>[];
     return rows.map((r) => ({ wallet: String(r.wallet), displayName: String(r.display_name), pnl: big(r.pnl), basis: big(r.basis), trades: n(r.trades), wins: n(r.wins) }));
   }
   /** One wallet's numbers for the same window (for "your rank"), even when private. */
-  walletStats(wallet: string, sinceSec: number): LeaderRow {
+  walletStats(wallet: string, sinceSec: number, untilSec = Number.MAX_SAFE_INTEGER): LeaderRow {
     const r = this.db.prepare(`SELECT COALESCE(SUM(pnl), 0) AS pnl, COALESCE(SUM(basis), 0) AS basis, COUNT(*) AS trades, COALESCE(SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), 0) AS wins
-      FROM paper_trades WHERE wallet = ? AND kind IN ('reduce', 'close', 'liquidation', 'adl') AND ts >= ?`).get(wallet, sinceSec) as Record<string, unknown>;
+      FROM paper_trades WHERE wallet = ? AND kind IN ('reduce', 'close', 'liquidation', 'adl') AND ts >= ? AND ts < ?`).get(wallet, sinceSec, untilSec) as Record<string, unknown>;
     return { wallet, displayName: "", pnl: big(r.pnl), basis: big(r.basis), trades: n(r.trades), wins: n(r.wins) };
   }
   /** Trade-log totals per market for analytics (volume and counts). */

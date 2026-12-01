@@ -11,6 +11,7 @@
  *                                             stopLossQ64?, takeProfitQ64?}; or a limit order {type: "limit", action: open|increase, collateral, size, limitPriceQ64, expiresInSec?, stopLossQ64?, takeProfitQ64?}
  *   GET  /paper/positions
  *   PATCH /paper/positions/:mint/:side       {stopLossQ64?, takeProfitQ64?} Q64 levels (null clears; a long's SL below the mark, TP above; a short the reverse)
+ *   GET  /paper/seasons                      the current season (with secondsLeft) and past ones: windows computed from PAPER_SEASON_START / PAPER_SEASON_DAYS
  *   GET  /paper/orders?status=open|all       the caller's resting limit orders (open by default)
  *   DELETE /paper/orders/:id                 cancel a limit order; its collateral returns to cash
  *   GET  /paper/trades?limit&before          the caller's trade log
@@ -20,7 +21,7 @@
  *   POST /paper/lp/withdraw/request {shares | "all"}
  *   POST /paper/lp/withdraw/cancel
  *   POST /paper/lp/withdraw/complete
- *   GET  /paper/leaderboard?metric=pnl|roi|winrate&window=24h|7d|all&limit
+ *   GET  /paper/leaderboard?metric=pnl|roi|winrate&season=current|<index>|all&limit    (legacy: window=24h|7d|all when no season is given)
  *   GET  /paper/stats                        analytics: per market and overall
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -151,11 +152,13 @@ export function createPaperHandler(svc: PaperService): PaperHandler {
     if (path === "/paper/lp/withdraw/complete") { need("POST"); write(); return ok(svc.lpComplete(me)); }
     if (path === "/paper/leaderboard") {
       need("GET");
-      const metric = url.searchParams.get("metric") ?? "pnl", window = url.searchParams.get("window") ?? "7d";
+      const metric = url.searchParams.get("metric") ?? "pnl", window = url.searchParams.get("window"), season = url.searchParams.get("season");
       if (metric !== "pnl" && metric !== "roi" && metric !== "winrate") throw bad("invalid_param", "metric must be pnl, roi or winrate.");
-      if (window !== "24h" && window !== "7d" && window !== "all") throw bad("invalid_param", "window must be 24h, 7d or all.");
-      return ok(svc.leaderboard(metric, window, intParam(url.searchParams.get("limit"), 25, 1, 100, "limit"), me));
+      if (window !== null && window !== "24h" && window !== "7d" && window !== "all") throw bad("invalid_param", "window must be 24h, 7d or all.");
+      if (season !== null && !/^(current|all|\d{1,6})$/.test(season)) throw bad("invalid_param", "season must be current, all, or a season index.");
+      return ok(svc.leaderboard(metric, season === null ? window : null, intParam(url.searchParams.get("limit"), 25, 1, 100, "limit"), me, season ?? undefined));
     }
+    if (path === "/paper/seasons") { need("GET"); return ok(svc.seasons()); }
     if (path === "/paper/stats") { need("GET"); return ok(svc.stats()); }
     throw new PaperError(404, "not_found", "Not found.");
   };

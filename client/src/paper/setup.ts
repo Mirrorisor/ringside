@@ -9,6 +9,7 @@
  *   PAPER_MAX_POSITIONS      open positions per wallet (default 20); PAPER_MIN_SIZE_USDC smallest order (default 1)
  *   PAPER_TRIGGER_SLIPPAGE_BPS  slippage allowed around a stop-loss / take-profit price when it closes the position (integer 0-5000, default 300)
  *   PAPER_ORDER_EXPIRY_SEC   default life of a resting limit order (default 604800 = 7 days)
+ *   PAPER_SEASON_START       ISO date (UTC) of season 0 (default 2026-01-05); PAPER_SEASON_DAYS season length in days (default 14). Seasons only scope the leaderboard
  *   PAPER_CRANK_MS           crank interval (default 5000): marks, funding, liquidations, ADL
  *   PAPER_RPC_URL            Solana RPC the real curves and pools are read from (default: the public RPC of NETWORK; use a provider that allows getProgramAccounts)
  *   PAPER_RPC_MAX_RPS        RPC calls per second at most (default 8)
@@ -28,6 +29,7 @@ import { detectCluster, resolveNetwork, type Cluster } from "../cluster.js";
 import { createPaperHandler, type PaperHandler } from "./routes.js";
 import { PaperService, USDC, DEFAULT_CONFIG, capScaleFor, type PaperConfig } from "./service.js";
 import { PaperStore } from "./store.js";
+import { parseSeasonDays, parseSeasonStart } from "./seasons.js";
 import { PriceCache, RpcPriceSource, RateLimiter, kitPaperRpc, type PaperRpc, type PriceSource } from "./prices.js";
 import { CompositePriceSource, ExternalPriceSource, discoverExternalPools, externalConfigFromEnv, externalGate } from "./external.js";
 import type { SocialStore } from "../social/store.js";
@@ -77,6 +79,7 @@ export function paperConfigFromEnv(env: Record<string, string | undefined> = pro
     topupUsdc: usdc(num(env, "PAPER_TOPUP_USDC", 1_000)), topupMaxTotalUsdc: usdc(num(env, "PAPER_TOPUP_MAX_TOTAL_USDC", 20_000)),
     vaultSeedUsdc: usdc(num(env, "PAPER_VAULT_SEED_USDC", 100_000)), minSizeUsdc: usdc(num(env, "PAPER_MIN_SIZE_USDC", 1)), maxPositions: num(env, "PAPER_MAX_POSITIONS", 20),
     triggerSlippageBps: intIn(env, "PAPER_TRIGGER_SLIPPAGE_BPS", 300, 0, 5_000), orderExpirySec: intIn(env, "PAPER_ORDER_EXPIRY_SEC", 7 * 86_400, 60, 30 * 86_400),
+    seasonStartSec: parseSeasonStart(env.PAPER_SEASON_START), seasonDays: parseSeasonDays(env.PAPER_SEASON_DAYS),
   };
 }
 export const DEFAULT_RPC = { mainnet: "https://api.mainnet-beta.solana.com", devnet: "https://api.devnet.solana.com" } as const;

@@ -50,7 +50,9 @@ export const paperApi = {
   lpRequest: (shares: string) => post("/lp/withdraw/request", { shares }),
   lpCancel: () => post("/lp/withdraw/cancel"),
   lpComplete: () => post("/lp/withdraw/complete"),
-  leaderboard: (metric: string, window: string) => call(`/leaderboard?metric=${enc(metric)}&window=${enc(window)}&limit=50`),
+  /** `season`: "current", a past season's index, or "all". */
+  leaderboard: (metric: string, season: string) => call(`/leaderboard?metric=${enc(metric)}&season=${enc(season)}&limit=50`),
+  seasons: () => call("/seasons"),
   stats: () => call("/stats"),
 };
 
