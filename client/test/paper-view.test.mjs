@@ -110,3 +110,12 @@ test("stop-loss / take-profit / limit inputs: SOL per token parses to Q64 for an
   assert.equal(V.levelFromPct(entry, -100), null); assert.equal(V.levelFromPct(entry, NaN), null);
   assert.equal(V.solPerTokenToQ64(0.00037, 6), V.solPerTokenToQ64(0.00037));
 });
+
+test("previewOpen: the majors tier (3, Hyperliquid) previews 20x, not the program's 10x clamp; a lower market limit still wins", () => {
+  const col = 100n * V.USDC;
+  const p = V.previewOpen({ side: "long", tier: 3, collateral: col, leverageX100: 2000, fillQ64: Q, maxLeverage: 20 });
+  assert.equal(p.ok, true);
+  assert.ok(p.sizeUsd > 1_970n * V.USDC && p.sizeUsd <= 2_000n * V.USDC, `size ${p.sizeUsd}`);
+  assert.ok(p.leverage > 19.9 && p.leverage <= 20.01, `leverage ${p.leverage}`);
+  assert.equal(V.previewOpen({ side: "long", tier: 3, collateral: col, leverageX100: 2000, fillQ64: Q, maxLeverage: 5 }).sizeUsd < 500n * V.USDC, true);
+});
