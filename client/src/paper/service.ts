@@ -101,6 +101,8 @@ export interface ServiceOptions {
   store: PaperStore; cache: PriceCache; now?: () => number; config?: Partial<PaperConfig>;
   /** The launch program's network, for the launch price a young curve's band anchors at. */
   network?: "mainnet" | "devnet"; log?: (msg: string) => void;
+  /** Per-provider RPC health for /paper/status. */
+  rpcStatus?: () => unknown;
 }
 export interface CrankReport { markets: number; liquidations: number; adls: number; errors: number; skipped: number; triggers: number; limitFills: number; expired: number }
 
@@ -109,8 +111,9 @@ export class PaperService {
   private store: PaperStore; private cache: PriceCache; private now: () => number; private log: (m: string) => void;
   private network: "mainnet" | "devnet" | undefined;
   private cranking = false;
+  private rpcStatusFn: (() => unknown) | undefined;
   constructor(o: ServiceOptions) {
-    this.store = o.store; this.cache = o.cache; this.now = o.now ?? Date.now; this.network = o.network; this.log = o.log ?? (() => {});
+    this.store = o.store; this.cache = o.cache; this.now = o.now ?? Date.now; this.network = o.network; this.log = o.log ?? (() => {}); this.rpcStatusFn = o.rpcStatus;
     this.cfg = { ...DEFAULT_CONFIG, ...o.config };
     this.store.tx(() => this.vault()); // seeds the vault on first start
   }
@@ -826,6 +829,8 @@ export class PaperService {
     });
   }
   /** Health of the external pools (null when external markets are off). */
+  /** Per-provider RPC health (hostnames only), or null when the source has no multi-provider RPC. */
+  rpcStatus(): unknown { return this.rpcStatusFn ? this.rpcStatusFn() : null; }
   externalStatus(): unknown { return this.cache.sourceStatus(); }
   /** Health of the Hyperliquid markets (null when they are off). */
   hyperliquidStatus(): unknown { return this.cache.hlStatus(); }
