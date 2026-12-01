@@ -33,6 +33,7 @@ import { buildMessage, decodeSignature, isWallet, newNonce, nonceOf, verifyEd255
 import { RISK_FLAGS, type SocialStore, type StoredNotification } from "./store.js";
 import { PaperError } from "../paper/errors.js";
 import type { PaperHandler } from "../paper/routes.js";
+import type { Growth } from "../growth/routes.js";
 
 export const LAMPORTS_PER_SOL = 1_000_000_000;
 export const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
@@ -85,6 +86,8 @@ export interface SocialOptions {
   paper?: PaperHandler;
   /** Per-user limit on paper writes (orders, LP, top-ups). Default 30 per minute. */
   paperWriteRateLimit?: { windowMs: number; max: number } | false;
+  /** Invite links and the daily challenge (src/growth/routes.ts). Unset: those routes do not exist. */
+  growth?: Growth;
 }
 
 class HttpError extends Error {
@@ -192,7 +195,7 @@ export function createSocialServer(opts: SocialOptions): Server {
   }
 
   async function verify(req: IncomingMessage, res: ServerResponse, ip: string) {
-    const { wallet, message, signature } = await readJson(req);
+    const { wallet, message, signature, ref } = await readJson(req);
     const fail = () => new HttpError(401, "invalid_signin", "Sign-in failed.");
     if (!isWallet(wallet) || typeof message !== "string" || message.length > 1024) throw fail();
     const sig = decodeSignature(signature);
@@ -205,6 +208,7 @@ export function createSocialServer(opts: SocialOptions): Server {
     if (!verifyEd25519(wallet, message, sig)) throw fail();
     const t = now();
     const firstSeen = store.recordSignIn(wallet, t);
+    opts.growth?.signedIn({ wallet, ip, nowMs: t, ref }); // optional invite code; never fails the sign-in
     const tokens = {
       social: createSessionToken(opts.secret, wallet, sessionTtl, t, "social"),
       copy: createSessionToken(opts.secret, wallet, sessionTtl, t, "copy"),
@@ -399,6 +403,15 @@ export function createSocialServer(opts: SocialOptions): Server {
     if (path === "/auth/nonce" || path === "/auth/verify") {
       if (method !== "POST") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
       return path === "/auth/nonce" ? nonce(req, res, ip) : verify(req, res, ip);
+    }
+
+    // Growth routes (invites, daily challenge): the module decides which need sign-in; the public ones are served here, before the sign-in check below.
+    if (opts.growth?.owns(path, url)) {
+      const a = await authenticate(req);
+      const who = a?.userId && isWallet(a.userId) ? a.userId : null;
+      const gwait = (who && userRl?.take(who)) || 0;
+      if (gwait) return send(res, 429, { error: { code: "rate_limited", message: "Too many requests." } }, { "retry-after": String(gwait) });
+      return opts.growth.handle({ req, res, me: who, path, method, url, readJson: () => readJson(req), send: (status, body) => send(res, status, body), limitWrite: () => paperWriteRl?.take(`pw|${who}`) ?? 0 });
     }
 
     const auth = await authenticate(req);

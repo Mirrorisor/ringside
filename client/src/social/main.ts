@@ -49,8 +49,11 @@ let paper: Awaited<ReturnType<typeof import("../paper/setup.js").startPaper>> | 
 if (process.env.PAPER_ENABLED !== "0") {
   try { paper = await (await import("../paper/setup.js")).startPaper(store); stopPaper = paper.stop; } catch (e) { console.error(`[paper] not started: ${(e as Error).message}`); }
 }
+const { createGrowth, growthEnv } = await import("../growth/routes.js");
 const server = createSocialServer({
   paper: paper?.handler,
+  growth: createGrowth({ store, secret, domain, ...growthEnv(process.env), minTrades: paper?.service.cfg.leaderboardMinTrades,
+    season: paper ? { startSec: paper.service.cfg.seasonStartSec, days: paper.service.cfg.seasonDays } : undefined }),
   store, secret, domain,
   corsOrigins: (process.env.SOCIAL_CORS_ORIGIN ?? "").split(",").map((s) => s.trim()).filter(Boolean),
   maxTradeLamports: Math.round(num("SOCIAL_MAX_TRADE_SOL", 5) * LAMPORTS_PER_SOL),
