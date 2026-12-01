@@ -34,6 +34,8 @@ WORKDIR /app
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=build /repo/client/package.json ./package.json
 COPY --from=build /repo/client/dist ./dist
+# dist also holds the memecoin backtest commands (dist/paper/cli/*.js, compiled by the same tsc step; they import nothing but node built-ins and dist itself).
+# They write to /data/backtest, see deploy/README.md "Memecoin backtest".
 # The SQLite database lives in the /data volume, owned by the unprivileged `node` user (uid 1000).
 RUN mkdir -p /data && chown node:node /data
 VOLUME /data

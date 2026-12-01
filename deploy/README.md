@@ -122,6 +122,38 @@ rm /tmp/restore.db
 
 Also enable DigitalOcean **Backups** on the droplet if you want whole-machine snapshots; the files above only cover the database.
 
+## 7. Memecoin backtest (on the droplet)
+
+The backtest replays real memecoin minute candles through the paper perps engine to show what the open-interest caps allow and how the LP vault fares. It runs inside the running `social` container: the image already holds the compiled code (`dist/paper/cli/`, built by the normal `tsc` step) and the container has internet. Results go to `/data/backtest/`, which is in the `ringside-data` volume, so they survive restarts and updates (and `docker compose exec` runs as the same non-root `node` user that owns `/data`). Run these from `/opt/ringside/ringside/deploy`.
+
+Fetch the data once. It picks pools the way production does (each dex's list sorted by 24 h volume, SOL-quoted, one pool per symbol so copycat tokens are dropped) and respects GeckoTerminal's free limit (one request every 2.1 s, about 28 a minute). 30 pools x 72 h is about 150 requests, so allow around 6 minutes:
+
+```bash
+docker compose exec social node dist/paper/cli/memecoin-fetch-cli.js --pools 30 --hours 72 --out /data/backtest/memecoins.json
+```
+
+If your console may disconnect, run it detached and follow the log instead:
+
+```bash
+docker compose exec -d social sh -c 'node dist/paper/cli/memecoin-fetch-cli.js --pools 30 --hours 72 --out /data/backtest/memecoins.json > /data/backtest/fetch.log 2>&1'
+docker compose exec social tail -n 5 /data/backtest/fetch.log      # "wrote N coins to ..." when it is done
+```
+
+Then run the backtest offline (a few seconds to a minute). `--cap-mult 1` is the real on-chain caps; `--cap-mult 20` is what paper production allows (caps are scaled by the start balance / 500, which is 20 at the default $10,000):
+
+```bash
+docker compose exec social node dist/paper/cli/memecoin-backtest-cli.js --in /data/backtest/memecoins.json --cap-mult 1 --report /data/backtest/bt-1x.md
+docker compose exec social node dist/paper/cli/memecoin-backtest-cli.js --in /data/backtest/memecoins.json --cap-mult 20 --report /data/backtest/bt-20x.md
+```
+
+Each run prints the per-coin table and totals, and writes the markdown report. Print a report again later with:
+
+```bash
+docker compose exec social cat /data/backtest/bt-20x.md
+```
+
+Notes: SOL/USD for the caps is the price the data was fetched at (override with `--sol-usd`). `--tier 3` runs the paper majors tier (20x). `--help` on either command lists every flag. Re-run the fetch for fresh data; delete old files with `docker compose exec social rm /data/backtest/memecoins.json`. The files hold only public market data.
+
 ## Notes
 
 - The browser never talks to Solana RPC in this mode: all RPC and Pyth calls happen on the server, so your Helius key never reaches visitors.

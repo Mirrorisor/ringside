@@ -42,6 +42,7 @@ export const stripNetwork = (id: unknown): string => (typeof id === "string" ? i
 export interface PoolInfo {
   pool: string; baseMint: string; quoteMint: string; symbol: string; name: string; dex: string;
   quoteIsSol: boolean; reserveUsd: number | null; solUsd: number | null; reserveSol: number | null;
+  /** 24 h volume in USD (attributes.volume_usd.h24); 0 when the listing has none */ volume24hUsd: number;
 }
 
 /**
@@ -73,7 +74,8 @@ export function parsePool(row: unknown, dexFallback = ""): PoolInfo {
   const dexId = isObj(row) && isObj(row.relationships) && isObj(row.relationships.dex) && isObj(row.relationships.dex.data) ? String(row.relationships.dex.data.id ?? "") : "";
   // reserve_in_usd covers both sides of the pool; on a constant-product pool the SOL side is half of it.
   const reserveSol = quoteIsSol && reserveUsd !== null && solUsd !== null && solUsd > 0 ? reserveUsd / 2 / solUsd : null;
-  return { pool: address, baseMint, quoteMint, symbol, name, dex: dexId || dexFallback, quoteIsSol, reserveUsd, solUsd, reserveSol };
+  const vol = isObj((attrs as Record<string, unknown>).volume_usd) ? num(((attrs as Record<string, unknown>).volume_usd as Record<string, unknown>).h24) : null;
+  return { pool: address, baseMint, quoteMint, symbol, name, dex: dexId || dexFallback, quoteIsSol, reserveUsd, solUsd, reserveSol, volume24hUsd: vol !== null && vol > 0 ? vol : 0 };
 }
 
 /**
