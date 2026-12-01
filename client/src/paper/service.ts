@@ -61,6 +61,19 @@ export function parseUsdc(v: unknown, field: string, allowZero = false): bigint 
 /** Lamports per base unit -> SOL per whole token (6 decimals unless the token says otherwise: external markets). */
 const priceSol = (q64: bigint, decimals = 6): number => (Number(q64) / 2 ** 64) * 10 ** (decimals - 9);
 const q64str = (q: bigint) => q.toString();
+/** How a market's Q64 prices read: lamports per base unit (SOL per token, the default) or USD per coin (Hyperliquid: `quote: "usd"`, see hyperliquid.ts). */
+type Quote = "sol" | "usd";
+const quoteOf = (t: { quote?: Quote } | null | undefined, m?: { quote?: Quote } | null): Quote => (t?.quote === "usd" || m?.quote === "usd" ? "usd" : "sol");
+/** A market with no creator (an external pool or Hyperliquid): the creator share of fees goes to the LP vault. */
+const noCreator = (t: CachedQuote["quote"]): boolean => !!t.external || !!t.hl;
+/** USD per coin from a Q64 USD price. */
+const priceUsd = (q64: bigint): number => Number(q64) / 2 ** 64;
+/**
+ * The human number(s) for a Q64 price: `<name>Sol` for a SOL-quoted market (as before), `<name>Usd` for a usd-quoted one (its `<name>Sol` is null,
+ * because a SOL figure would need the SOL price and would add noise to an exact USD price).
+ */
+const pf = (name: string, q: bigint | null, quote: Quote, dec = 6): Record<string, number | null> =>
+  quote === "usd" ? { [`${name}Sol`]: null, [`${name}Usd`]: q === null ? null : priceUsd(q) } : { [`${name}Sol`]: q === null ? null : priceSol(q, dec) };
 
 export interface OrderRequest {
   mint: string; side: Side; action: "open" | "increase" | "reduce" | "close";
@@ -136,6 +149,8 @@ export class PaperService {
     const px = t.view.twap > 0n ? t.view.twap : t.view.spot;
     const m = E.createMarket({ mint: t.mint, curve: t.curve, creator: "", clock, anchorQ64: px });
     E.graduateMarket(m, px, 1n << 64n, clock); // tier 1, gradPrice = band anchor = px
+    if (t.quote === "usd") m.quote = "usd"; // Hyperliquid: the Q64 price is USD per coin, the engine's maths do not care
+    if (t.hl?.delisted) m.reduceOnly = true;
     return m;
   }
   /** A market row for a quoted token, creating it as `create_market` would (and graduating it once its curve migrated). */
@@ -146,9 +161,10 @@ export class PaperService {
     if (!m) {
       if (!create) return null;
       if (t.complete && !t.migrated) throw err(409, "curve_complete", "This token's curve sold out and has not migrated yet; there is no market to open.");
-      m = t.external ? this.externalMarket(t, q.slot) : E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) });
+      m = t.external || t.hl ? this.externalMarket(t, q.slot) : E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) });
     }
     if (m.tier === 0 && t.migrated) E.graduateMarket(m, t.virtualSol, t.virtualTokens, clock);
+    if (t.hl?.delisted) m.reduceOnly = true; // Hyperliquid delisted the coin: this market only reduces from now on
     return m;
   }
 
@@ -205,10 +221,11 @@ export class PaperService {
   /** Read-only market view for one quoted token. */
   private marketView(q: CachedQuote, vault: Vault, m: Market | null, wallet?: string) {
     const t = q.quote, clock = this.clock(q.slot);
-    const dec = t.external?.decimals ?? 6;
-    const tier = m?.tier ?? (t.migrated || t.external ? 1 : 0);
-    const mm = m ?? (t.external ? this.externalMarket(t, q.slot) : E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) }));
+    const dec = t.external?.decimals ?? 6, quote = quoteOf(t, m);
+    const tier = m?.tier ?? (t.migrated || t.external || t.hl ? 1 : 0);
+    const mm = m ?? (t.external || t.hl ? this.externalMarket(t, q.slot) : E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) }));
     mm.tier = tier;
+    if (t.hl?.delisted) mm.reduceOnly = true;
     if (!m && t.migrated) { mm.gradPriceQ64 = (t.virtualSol << 64n) / (t.virtualTokens || 1n); mm.bandAnchorQ64 = mm.gradPriceQ64; }
     const qt = E.quote(vault, mm, t.view, clock, this.capMult());
     const age = this.now() - q.fetchedMs;
@@ -216,7 +233,7 @@ export class PaperService {
     const solFresh = vault.solUsdE6 > 0n && BigInt(this.sec()) - vault.solUsdTs <= 120n;
     const reasons: string[] = [];
     if (stale) reasons.push("prices_stale");
-    if (!solFresh) reasons.push("sol_price_stale");
+    if (!solFresh && !t.hl) reasons.push("sol_price_stale"); // a Hyperliquid market needs no SOL price: its cap and prices are USD
     if (t.complete && !t.migrated) reasons.push("curve_complete");
     if (qt.warming) reasons.push("warming_up");
     if (qt.clamped) reasons.push("mark_clamped");
@@ -224,16 +241,17 @@ export class PaperService {
     if (vault.paused) reasons.push("paused");
     return {
       paper: true as const, mint: t.mint, name: t.name, symbol: t.symbol, tier, creator: t.creator, curveComplete: t.complete, graduated: t.migrated,
-      markQ64: q64str(qt.mark), spotQ64: q64str(qt.spot), twapQ64: q64str(t.view.twap), priceSol: priceSol(qt.mark, dec), spotSol: priceSol(qt.spot, dec),
+      markQ64: q64str(qt.mark), spotQ64: q64str(qt.spot), twapQ64: q64str(t.view.twap), ...pf("price", qt.mark, quote, dec), ...pf("spot", qt.spot, quote, dec), quote,
       fillQ64: { openLong: q64str(qt.fill.openLong), openShort: q64str(qt.fill.openShort), closeLong: q64str(qt.fill.closeLong), closeShort: q64str(qt.fill.closeShort) },
-      limits: { maxLeverage: Number(E.tierParams(tier).maxLeverage), maintenanceBps: Number(E.tierParams(tier).maintenanceBps), feeBps: Number(E.tierParams(tier).feeBps),
+      limits: { maxLeverage: Number(E.effectiveMaxLeverage(tier, t.view)), maintenanceBps: Number(E.tierParams(tier).maintenanceBps), feeBps: Number(E.tierParams(tier).feeBps),
         oiCap: qt.cap === null ? null : usd(qt.cap), sideCap: qt.sideCap === null ? null : usd(qt.sideCap), accountCap: qt.accountCap === null ? null : usd(qt.accountCap), skewCap: qt.skewCap === null ? null : usd(qt.skewCap) },
       oi: { long: usd(mm.oiLong), short: usd(mm.oiShort) }, fundingIndex: mm.fundingIndex.toString(),
-      creatorFeesAccrued: usd(mm.creatorFees + mm.creatorFeesLocked), creatorFeesToLp: !!t.external,
+      creatorFeesAccrued: usd(mm.creatorFees + mm.creatorFeesLocked), creatorFeesToLp: noCreator(t),
       budget: usd(qt.budget), budgetUsedBps: qt.budgetUsedBps, reduceOnly: qt.reduceOnly, adlMode: qt.adlMode,
       tradable: reasons.filter((r) => r !== "reduce_only" && r !== "curve_complete").length === 0 && !qt.reduceOnly && !(t.complete && !t.migrated),
       capMult: this.cfg.capMult, capScale: this.cfg.capScale ?? 1,
       ...(t.external ? { external: true as const, venue: t.external.venue, pool: t.external.pool, decimals: t.external.decimals } : {}),
+      ...(t.hl ? { hyperliquid: true as const, hl: { name: t.hl.name, maxLeverage: t.hl.maxLeverage, delisted: t.hl.delisted, openInterestUsd: usd(t.hl.oiUsd), dayNtlVlm: t.hl.dayNtlVlm } } : {}),
       ...(wallet ? { room: this.roomView(wallet, t, vault, mm, clock) } : {}),
       reasons, quoteAgeMs: age, slot: q.slot.toString(), solUsd: vault.solUsdE6 > 0n ? usd(vault.solUsdE6) : null,
     };
@@ -242,7 +260,7 @@ export class PaperService {
     const vault = this.store.tx(() => this.vault());
     const needle = (opts.q ?? "").toLowerCase();
     let list = this.cache.list().filter((c) => c.fetchedMs > -Infinity);
-    if (needle) list = list.filter((c) => c.quote.symbol.toLowerCase().includes(needle) || c.quote.name.toLowerCase().includes(needle) || c.quote.mint === opts.q);
+    if (needle) list = list.filter((c) => c.quote.symbol.toLowerCase().includes(needle) || c.quote.name.toLowerCase().includes(needle) || c.quote.mint === opts.q || (!!c.quote.hl && (needle === "hyperliquid" || needle === "hl")));
     list.sort((a, b) => (a.quote.view.solReserve === b.quote.view.solReserve ? (a.quote.mint < b.quote.mint ? -1 : 1) : a.quote.view.solReserve > b.quote.view.solReserve ? -1 : 1));
     const total = list.length;
     const page = list.slice(opts.offset ?? 0, (opts.offset ?? 0) + (opts.limit ?? 100));
@@ -269,7 +287,7 @@ export class PaperService {
     const c = this.cache.get(p.mint);
     const m = this.store.getMarket(p.mint);
     let mark = p.entryPriceQ64, stale = true, liqPx: bigint | null = null, tier = 0;
-    const ext = c?.quote.external, dec = ext?.decimals ?? 6;
+    const ext = c?.quote.external, dec = ext?.decimals ?? 6, hl = c?.quote.hl, quote = quoteOf(c?.quote, m);
     let funding = 0n;
     if (m) {
       tier = m.tier; funding = E.fundingOwed(p, m.fundingIndex);
@@ -284,13 +302,14 @@ export class PaperService {
       view: {
         paper: true as const, mint: p.mint, symbol: c?.quote.symbol ?? "", side: p.side === 0 ? "long" : "short", tier,
         sizeUsd: usd(p.sizeUsd), collateral: usd(p.collateral), leverage: p.collateral > 0n ? Number((p.sizeUsd * 100n) / p.collateral) / 100 : 0,
-        entryQ64: q64str(p.entryPriceQ64), markQ64: q64str(mark), entrySol: priceSol(p.entryPriceQ64, dec), markSol: priceSol(mark, dec), markStale: stale,
-        unrealizedPnl: usd(unrealized), fundingOwed: usd(funding), equity: usd(equity), liquidationQ64: liqPx === null ? null : q64str(liqPx), liquidationSol: liqPx === null ? null : priceSol(liqPx, dec),
+        entryQ64: q64str(p.entryPriceQ64), markQ64: q64str(mark), ...pf("entry", p.entryPriceQ64, quote, dec), ...pf("mark", mark, quote, dec), quote, markStale: stale,
+        unrealizedPnl: usd(unrealized), fundingOwed: usd(funding), equity: usd(equity), liquidationQ64: liqPx === null ? null : q64str(liqPx), ...pf("liquidation", liqPx, quote, dec),
         basis: usd(r.basis), openedSlot: p.openedSlot.toString(),
         stopLossQ64: trg?.stopLossQ64 == null ? null : q64str(trg.stopLossQ64), takeProfitQ64: trg?.takeProfitQ64 == null ? null : q64str(trg.takeProfitQ64),
-        stopLossSol: trg?.stopLossQ64 == null ? null : priceSol(trg.stopLossQ64, dec), takeProfitSol: trg?.takeProfitQ64 == null ? null : priceSol(trg.takeProfitQ64, dec),
+        ...pf("stopLoss", trg?.stopLossQ64 ?? null, quote, dec), ...pf("takeProfit", trg?.takeProfitQ64 ?? null, quote, dec),
         triggerRefusal: trg?.lastRefusal ? { reason: trg.lastRefusal, ts: trg.lastRefusalTs } : null,
         ...(ext ? { external: true as const, venue: ext.venue, decimals: ext.decimals } : {}),
+        ...(hl ? { hyperliquid: true as const } : {}),
       },
     };
   }
@@ -337,7 +356,7 @@ export class PaperService {
     const acct = this.account(wallet);
     const row = this.store.getPosition(wallet, req.mint, req.side);
     const pos: Position = row?.pos ?? E.emptyPosition(wallet, req.mint, req.side);
-    const ctx = { vault, market, pos, view: t.view, clock, curveComplete: t.complete && !t.migrated, capMult: this.capMult(), creatorFeesToLp: !!t.external };
+    const ctx = { vault, market, pos, view: t.view, clock, curveComplete: t.complete && !t.migrated, capMult: this.capMult(), creatorFeesToLp: noCreator(t) };
     let basis = row?.basis ?? 0n;
     const entryBefore = pos.entryPriceQ64; // the engine resets / averages the position in place
     const acc = o.acc ?? this.acceptable(req, !closing, req.side);
@@ -392,7 +411,7 @@ export class PaperService {
     }
     const tradeId = this.store.addTrade({ ts: t0, wallet, mint: req.mint, kind: res.kind as TradeKind, side: req.side, sizeUsd: res.sizeUsd, collateral: closing ? res.collateralReleased : collateralIn, px: res.px, mark: res.mark, fee: res.fee, payout: res.payout, pnl, basis: basisReleased, trigger: o.trigger ?? null, entryPx: closing ? entryBefore : pos.entryPriceQ64 });
     return {
-      paper: true as const, status: "filled" as const, tradeId, kind: res.kind, fillQ64: q64str(res.px), markQ64: q64str(res.mark), fillSol: priceSol(res.px, q.quote.external?.decimals),
+      paper: true as const, status: "filled" as const, tradeId, kind: res.kind, fillQ64: q64str(res.px), markQ64: q64str(res.mark), ...pf("fill", res.px, quoteOf(q.quote, market), q.quote.external?.decimals), quote: quoteOf(q.quote, market),
       sizeUsd: usd(res.sizeUsd), fee: usd(res.fee), payout: usd(res.payout), realizedPnl: usd(pnl), cash: usd(acct.cash), trigger: o.trigger ?? null,
       ...(notes.length ? { triggerNote: notes.join("; ") } : {}),
       position: pos.sizeUsd > 0n ? this.positionView({ pos, basis }, vault).view : null,
@@ -401,13 +420,14 @@ export class PaperService {
 
   // ---- limit orders ----
   private orderView(o: LimitOrderRow) {
-    const c = this.cache.get(o.mint), dec = c?.quote.external?.decimals ?? 6;
+    const c = this.cache.get(o.mint), dec = c?.quote.external?.decimals ?? 6, quote = quoteOf(c?.quote, this.store.getMarket(o.mint));
     return {
       paper: true as const, id: o.id, type: "limit" as const, mint: o.mint, symbol: c?.quote.symbol ?? "", side: o.side === 0 ? "long" : "short", status: o.status,
-      collateral: usd(o.collateral), sizeUsd: usd(o.sizeUsd), limitQ64: q64str(o.limitQ64), limitSol: priceSol(o.limitQ64, dec),
+      collateral: usd(o.collateral), sizeUsd: usd(o.sizeUsd), limitQ64: q64str(o.limitQ64), ...pf("limit", o.limitQ64, quote, dec), quote,
       stopLossQ64: o.stopLossQ64 === null ? null : q64str(o.stopLossQ64), takeProfitQ64: o.takeProfitQ64 === null ? null : q64str(o.takeProfitQ64),
       createdTs: o.createdTs, expiresTs: o.expiresTs, reason: o.reason, reasonTs: o.reasonTs, tradeId: o.tradeId,
       ...(c?.quote.external ? { external: true as const, decimals: dec } : {}),
+      ...(c?.quote.hl ? { hyperliquid: true as const } : {}),
     };
   }
   /** Places a resting limit order: opens or increases `side` when the mark crosses the limit (a long at or below it, a short at or above it). The collateral leaves cash now and returns on cancel or expiry. */
@@ -431,8 +451,8 @@ export class PaperService {
     const row = this.store.getPosition(wallet, req.mint, req.side);
     if (!row && this.store.positionCount(wallet) >= this.cfg.maxPositions) throw err(409, "too_many_positions", `At most ${this.cfg.maxPositions} open positions.`);
     // Leverage as the engine will check it at the fill (fee comes out of the collateral).
-    const tp = E.tierParams(market.tier), fee = E.mulBps(size, tp.feeBps);
-    if (((row?.pos.collateral ?? 0n) + collateral - fee) * tp.maxLeverage < (row?.pos.sizeUsd ?? 0n) + size) throw err(409, "leverage", `Above the ${tp.maxLeverage}x leverage limit for this market.`);
+    const tp = E.tierParams(market.tier), fee = E.mulBps(size, tp.feeBps), maxLev = E.effectiveMaxLeverage(market.tier, t.view);
+    if (((row?.pos.collateral ?? 0n) + collateral - fee) * maxLev < (row?.pos.sizeUsd ?? 0n) + size) throw err(409, "leverage", `Above the ${maxLev}x leverage limit for this market.`);
     const mark = E.quote(vault, market, t.view, clock, this.capMult()).mark;
     const sl = req.stopLossQ64 ?? null, tpx = req.takeProfitQ64 ?? null;
     for (const [kind, v] of [["sl", sl], ["tp", tpx]] as const) {
@@ -515,7 +535,7 @@ export class PaperService {
   }
   private tradeView(t: TradeRow) {
     const c = this.cache.get(t.mint);
-    return { paper: true as const, id: t.id, ts: t.ts, mint: t.mint, symbol: c?.quote.symbol ?? "", decimals: c?.quote.external?.decimals ?? 6, kind: t.kind, side: t.side === 0 ? "long" : "short", sizeUsd: usd(t.sizeUsd), collateral: usd(t.collateral),
+    return { paper: true as const, id: t.id, ts: t.ts, mint: t.mint, symbol: c?.quote.symbol ?? "", decimals: c?.quote.external?.decimals ?? 6, quote: quoteOf(c?.quote, this.store.getMarket(t.mint)), kind: t.kind, side: t.side === 0 ? "long" : "short", sizeUsd: usd(t.sizeUsd), collateral: usd(t.collateral),
       fillQ64: q64str(t.px), markQ64: q64str(t.mark), fee: usd(t.fee), payout: usd(t.payout), pnl: usd(t.pnl), basis: usd(t.basis), trigger: t.trigger ?? null, entryQ64: t.entryPx == null ? null : q64str(t.entryPx) };
   }
 
@@ -635,7 +655,7 @@ export class PaperService {
     const view = q.quote.view, clock = this.clock(q.slot), t0 = this.sec();
     E.crankMarket(vault, market, view, clock, this.capMult());
     const rows = new Map(this.store.positionsIn(market.mint).map((r) => [`${r.pos.owner}:${r.pos.side}`, r]));
-    const ctx = (p: Position) => ({ vault, market, pos: p, view, clock, curveComplete: q.quote.complete && !q.quote.migrated, capMult: this.capMult(), creatorFeesToLp: !!q.quote.external });
+    const ctx = (p: Position) => ({ vault, market, pos: p, view, clock, curveComplete: q.quote.complete && !q.quote.migrated, capMult: this.capMult(), creatorFeesToLp: noCreator(q.quote) });
     const settle = (r: PositionRow, f: E.Fill, entryPx: bigint) => {
       const acct = this.account(r.pos.owner);
       acct.cash += f.payout;
@@ -774,11 +794,11 @@ export class PaperService {
         sum.badDebt += L.badDebt; sum.unrealized += unrealized; sum.volume += tt.volume; sum.trades += tt.trades; sum.liquidations += L.liquidations; sum.adls += L.adls;
         sum.insuranceBalance += m.insurance; sum.traderNetPnl += m.traderNetPnl; sum.creatorAccrued += m.creatorFees + m.creatorFeesLocked;
         return {
-          paper: true as const, mint: m.mint, tier: m.tier, symbol: c?.quote.symbol ?? "", ...(c?.quote.external ? { external: true as const, venue: c.quote.external.venue } : {}), reduceOnly: m.reduceOnly, adlMode: m.adlMode,
+          paper: true as const, mint: m.mint, tier: m.tier, symbol: c?.quote.symbol ?? "", ...(c?.quote.external ? { external: true as const, venue: c.quote.external.venue } : {}), ...(c?.quote.hl ? { hyperliquid: true as const, quote: "usd" as const } : {}), reduceOnly: m.reduceOnly, adlMode: m.adlMode,
           oiLong: usd(m.oiLong), oiShort: usd(m.oiShort), openPositions: mine.length, traders: tt.traders, trades: tt.trades, volume: usd(tt.volume),
           netTraderPnl: usd(m.traderNetPnl), traderRealizedPnl: usd(L.traderRealized), unrealizedTraderPnl: usd(unrealized), unrealizedNote: "at the current mark, not in LP assets",
           fees: { total: usd(L.feesTotal), lps: usd(L.feesLp), protocol: usd(L.feesProtocol), keeper: usd(L.feesKeeper), creator: usd(L.feesCreator), insurance: usd(L.feesInsurance) },
-          creatorFeesAccrued: usd(m.creatorFees + m.creatorFeesLocked), creatorFeesToLp: !!c?.quote.external || m.creator === "",
+          creatorFeesAccrued: usd(m.creatorFees + m.creatorFeesLocked), creatorFeesToLp: !!c?.quote.external || !!c?.quote.hl || m.creator === "",
           vaultPnl: { total: usd(vaultPnl), fromFees: usd(L.feesLp), fromFunding: usd(L.fundingOnIncrease), fromTraderLosses: usd(-L.traderRealized), insuranceSpent: usd(L.insuranceSpent) },
           insurance: usd(m.insurance), badDebt: usd(L.badDebt), liquidations: L.liquidations, adls: L.adls,
           budget: usd(budget), budgetUsedBps: budget > 0n ? Number((m.traderNetPnl * 10_000n) / budget) : m.traderNetPnl > 0n ? 99_999 : 0, markQ64: mark === null ? null : q64str(mark),
@@ -806,6 +826,8 @@ export class PaperService {
   }
   /** Health of the external pools (null when external markets are off). */
   externalStatus(): unknown { return this.cache.sourceStatus(); }
+  /** Health of the Hyperliquid markets (null when they are off). */
+  hyperliquidStatus(): unknown { return this.cache.hlStatus(); }
   lastCrankMs(): number | null { const v = this.store.getMeta("last_crank"); return v ? Number(v) : null; }
 }
 export { CLOSING };

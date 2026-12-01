@@ -37,6 +37,18 @@ export interface TokenQuote {
   curveTwapQ64: bigint;
   /** Set for an external market (a real pool that is not a Ringside launch, see external.ts). `curve` is then the pool address and `creator` is empty. */
   external?: ExternalInfo;
+  /** Set for a Hyperliquid market (hyperliquid.ts). Its Q64 prices are USD per coin, not lamports per base unit (`quote` is then "usd"). */
+  quote?: "sol" | "usd";
+  hl?: HlInfo;
+  /** A source with its own clock (Hyperliquid has no Solana slot) says which slot the quote belongs to; the cache then uses it instead of the read's slot. */
+  slot?: bigint;
+}
+export interface HlInfo {
+  /** HL's own name (BTC, kPEPE ...), already validated as [A-Za-z0-9]{1,20}. */ name: string;
+  /** HL's max leverage for the coin */ maxLeverage: number;
+  /** Delisted on HL: the market only reduces. */ delisted: boolean;
+  /** HL open interest in USD (6 dp base units) at markPx, and the unscaled per-side cap derived from it. */ oiUsd: bigint; capUsd: bigint;
+  /** HL's 24 h notional volume, USD (display only). */ dayNtlVlm: number;
 }
 export interface ExternalInfo { venue: "pumpswap" | "raydium-cpswap"; pool: string; /** token decimals (the engine prices lamports per base unit) */ decimals: number }
 export interface SolUsd { e6: bigint; ts: bigint; source: "pyth" | "hermes" | "fallback" }
@@ -50,6 +62,8 @@ export interface PriceSource {
   tick?(): Promise<void>;
   /** Optional: JSON-safe health of the source's external pools (served by /paper/status). */
   status?(): unknown;
+  /** Optional: JSON-safe health of the Hyperliquid source (served by /paper/status). */
+  hlStatus?(): unknown;
 }
 
 // ---- curve maths ------------------------------------------------------------------------------------------------
@@ -366,7 +380,7 @@ export class PriceCache {
   private async load(mints: string[]) {
     const { slot, quotes } = await this.src.read(mints);
     const at = this.nowMs();
-    for (const t of quotes) this.q.set(t.mint, { quote: t, slot, fetchedMs: at });
+    for (const t of quotes) this.q.set(t.mint, { quote: t, slot: t.slot ?? slot, fetchedMs: at });
   }
   /** The cached quote, re-read first when older than the TTL (concurrent callers share one read). */
   async fresh(mint: string): Promise<CachedQuote | null> {
@@ -381,6 +395,8 @@ export class PriceCache {
   get(mint: string): CachedQuote | undefined { return this.q.get(mint); }
   /** Health of the source's external pools, when it has any (null otherwise). */
   sourceStatus(): unknown { return this.src.status ? this.src.status() : null; }
+  /** Health of the Hyperliquid source (null when it is off). */
+  hlStatus(): unknown { return this.src.hlStatus ? this.src.hlStatus() : null; }
   list(): CachedQuote[] { return [...this.q.values()]; }
   async solUsd(force = false): Promise<SolUsd | null> {
     const now = this.nowMs();

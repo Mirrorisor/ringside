@@ -22,6 +22,8 @@
  *   PAPER_EXTERNAL_POOLS     comma list of PumpSwap / Raydium CP-Swap pool addresses: EXTERNAL markets on real memecoins, priced from the chain (see external.ts)
  *   PAPER_EXTERNAL_DISCOVERY 1: also list the top SOL-quoted pools from GeckoTerminal's free API (it only picks WHICH pools; prices always come from the RPC)
  *   PAPER_EXTERNAL_MIN_LIQ_USD  smallest pool liquidity discovery accepts (default 50000); PAPER_EXTERNAL_MAX  most external pools (default 50, at most 200)
+ *   PAPER_HYPERLIQUID        0 turns the Hyperliquid markets off (default on): BTC, ETH, SOL and liquid memecoins priced from Hyperliquid's API (see hyperliquid.ts); HL_API_URL overrides the endpoint
+ *   PAPER_HL_POLL_MS (5000)  PAPER_HL_MIN_VOLUME_USD (1000000)  PAPER_HL_MAX (30, BTC/ETH/SOL always)  PAPER_HL_CAP_BPS_OF_OI (10 = 0.1% of Hyperliquid's open interest per side)
  *   External markets run only on an RPC proven to be mainnet by its genesis hash; otherwise they are disabled with one log line.
  */
 import { networkFromEnv } from "../programids.js";
@@ -32,6 +34,7 @@ import { PaperStore } from "./store.js";
 import { parseSeasonDays, parseSeasonStart } from "./seasons.js";
 import { PriceCache, RpcPriceSource, RateLimiter, kitPaperRpc, type PaperRpc, type PriceSource } from "./prices.js";
 import { CompositePriceSource, ExternalPriceSource, discoverExternalPools, externalConfigFromEnv, externalGate } from "./external.js";
+import { withHyperliquid } from "./hyperliquid.js";
 import type { SocialStore } from "../social/store.js";
 
 export const paperEnabled = (env: Record<string, string | undefined> = process.env): boolean => env.PAPER_ENABLED !== "0";
@@ -113,7 +116,8 @@ export async function startPaper(social: SocialStore, env: Record<string, string
     rpc, maxRps, limiter, discoveryMs: num(env, "PAPER_DISCOVERY_MS", 60_000),
     fallbackSolUsd: env.PAPER_SOL_USD ? Number(env.PAPER_SOL_USD) : undefined, pythApiKey: env.PYTH_API_KEY || undefined, hermesUrl: env.HERMES_URL || undefined,
   });
-  const source = externalSource(ringside, rpc, limiter, env, detected, num(env, "PAPER_CRANK_MS", 5_000), log);
+  // Hyperliquid markets (PAPER_HYPERLIQUID, default on) are separate from Solana: they run on any NETWORK and do not need the RPC to be mainnet.
+  const source = withHyperliquid(externalSource(ringside, rpc, limiter, env, detected, num(env, "PAPER_CRANK_MS", 5_000), log), env, log);
   const cache = new PriceCache(source, { fullRefreshMs: num(env, "PAPER_FULL_REFRESH_MS", 60_000) });
   const cfg = paperConfigFromEnv(env);
   const capScale = capScaleFor(cfg.startUsdc ?? DEFAULT_CONFIG.startUsdc);
