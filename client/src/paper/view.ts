@@ -4,7 +4,7 @@
  * entry = the worst-of fill) and `liquidationPriceQ64` (funding zero for a new position). Everything here is display only:
  * the server's engine is the authority and re-checks every order.
  */
-import { BPS, maxSizeForCollateral, mulBps } from "../perps/math.js";
+import { BPS, mulBps } from "../perps/math.js";
 import { paperTierParams as tierParams } from "./tiers.js";
 
 export const Q64 = 1n << 64n;
@@ -71,6 +71,18 @@ export interface Preview {
   liquidationDistancePct: number | null;
 }
 /**
+ * The engine's leverage check, (collateral after fee) x max leverage >= size, solved for the largest size, with the PAPER tier's own
+ * leverage and fee (tier 3, the Hyperliquid majors, allows 20x; the program's maxSizeForCollateral clamps every tier above 2 to 10x).
+ */
+function maxSizeFor(tp: { maxLeverage: bigint; feeBps: bigint }, collateral: bigint, leverageLimit?: bigint): bigint {
+  const lev = leverageLimit !== undefined && leverageLimit >= 1n && leverageLimit < tp.maxLeverage ? leverageLimit : tp.maxLeverage;
+  const ok = (s: bigint) => (collateral - mulBps(s, tp.feeBps)) * lev >= s;
+  let s = collateral * lev * BPS > 0n ? (collateral * lev * BPS) / (BPS + lev * tp.feeBps) + lev + 1n : 0n;
+  while (s > 0n && !ok(s)) s--;
+  return s;
+}
+
+/**
  * Preview of opening a position. `leverageX100` is the requested leverage times 100 (an integer, e.g. 150 = 1.5x); the size is
  * clamped to what the tier allows after the fee, exactly like the engine's leverage check.
  */
@@ -80,7 +92,7 @@ export function previewOpen(a: { side: "long" | "short"; tier: number; collatera
   if (!Number.isInteger(a.leverageX100) || a.leverageX100 < 100) return empty("Leverage must be at least 1x.");
   if (a.fillQ64 <= 0n) return empty("No price yet.");
   const tp = tierParams(a.tier);
-  const maxSizeUsd = maxSizeForCollateral(a.tier, a.collateral, 0n, 0n, 0n, a.maxLeverage !== undefined && Number.isInteger(a.maxLeverage) && a.maxLeverage >= 1 ? BigInt(a.maxLeverage) : undefined);
+  const maxSizeUsd = maxSizeFor(tp, a.collateral, a.maxLeverage !== undefined && Number.isInteger(a.maxLeverage) && a.maxLeverage >= 1 ? BigInt(a.maxLeverage) : undefined);
   let sizeUsd = (a.collateral * BigInt(a.leverageX100)) / 100n;
   if (sizeUsd > maxSizeUsd) sizeUsd = maxSizeUsd;
   if (sizeUsd <= 0n) return empty("Size is too small.");

@@ -11,7 +11,7 @@ type Kid = Node | string | number | null | undefined | false;
 const h = (tag: string, attrs?: Parameters<typeof hh>[1], ...kids: Kid[]) => hh(tag, attrs ?? null, ...kids);
 // PAPER perps screens. Everything is built with the dom.ts `h` helper (text nodes only), so server strings (token names, display names) can never inject markup.
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
-const errMsg = (e: unknown) => (e instanceof PaperApiError ? refusalWords(e.code) ?? e.message : (e as Error)?.message ?? "Something went wrong.");
+const errMsg = (e: unknown) => (e instanceof PaperApiError ? (e.code === "leverage" ? "Above this market's maximum leverage. Lower the leverage and try again." : refusalWords(e.code) ?? e.message) : (e as Error)?.message ?? "Something went wrong.");
 const asArr = (v: unknown): Json[] => (Array.isArray(v) ? (v as Json[]) : []);
 const str = (v: unknown): string => (typeof v === "string" ? v : typeof v === "number" ? String(v) : "");
 const cls = (s: string | number) => (Number(s) > 0 ? "up" : Number(s) < 0 ? "down" : "");

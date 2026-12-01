@@ -34,3 +34,4 @@ __pycache__/
 *.pyc
 tests/target/
 forfeit-state.json
+client/test/e2e-artifacts/
