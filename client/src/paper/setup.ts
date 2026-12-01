@@ -7,6 +7,8 @@
  *   PAPER_TOPUP_USDC         one daily top-up (default 1000), only while the account is worth less than PAPER_TOPUP_BELOW_USDC (default 1000); PAPER_TOPUP_MAX_TOTAL_USDC lifetime cap (default 20000)
  *   PAPER_VAULT_SEED_USDC    paper USDC the treasury puts into the LP vault at first start (default 100000)
  *   PAPER_MAX_POSITIONS      open positions per wallet (default 20); PAPER_MIN_SIZE_USDC smallest order (default 1)
+ *   PAPER_TRIGGER_SLIPPAGE_BPS  slippage allowed around a stop-loss / take-profit price when it closes the position (integer 0-5000, default 300)
+ *   PAPER_ORDER_EXPIRY_SEC   default life of a resting limit order (default 604800 = 7 days)
  *   PAPER_CRANK_MS           crank interval (default 5000): marks, funding, liquidations, ADL
  *   PAPER_RPC_URL            Solana RPC the real curves and pools are read from (default: the public RPC of NETWORK; use a provider that allows getProgramAccounts)
  *   PAPER_RPC_MAX_RPS        RPC calls per second at most (default 8)
@@ -38,6 +40,13 @@ const num = (env: Record<string, string | undefined>, name: string, def: number)
   if (!/^\d{1,12}(\.\d{1,6})?$/.test(v)) throw new Error(`${name} must be a non-negative number`);
   return Number(v);
 };
+/** An integer environment value within [min, max]; anything else throws at start. */
+const intIn = (env: Record<string, string | undefined>, name: string, def: number, min: number, max: number): number => {
+  const v = env[name];
+  if (v === undefined || v === "") return def;
+  if (!/^\d{1,9}$/.test(v) || Number(v) < min || Number(v) > max) throw new Error(`${name} must be an integer from ${min} to ${max}`);
+  return Number(v);
+};
 const usdc = (n: number) => BigInt(Math.round(n * 1e6));
 
 /** PAPER_CAP_MULT: a positive integer, default 1; anything above 1 is refused on mainnet. */
@@ -67,6 +76,7 @@ export function paperConfigFromEnv(env: Record<string, string | undefined> = pro
     startUsdc: start, topupBelowUsdc: usdc(num(env, "PAPER_TOPUP_BELOW_USDC", 1_000)),
     topupUsdc: usdc(num(env, "PAPER_TOPUP_USDC", 1_000)), topupMaxTotalUsdc: usdc(num(env, "PAPER_TOPUP_MAX_TOTAL_USDC", 20_000)),
     vaultSeedUsdc: usdc(num(env, "PAPER_VAULT_SEED_USDC", 100_000)), minSizeUsdc: usdc(num(env, "PAPER_MIN_SIZE_USDC", 1)), maxPositions: num(env, "PAPER_MAX_POSITIONS", 20),
+    triggerSlippageBps: intIn(env, "PAPER_TRIGGER_SLIPPAGE_BPS", 300, 0, 5_000), orderExpirySec: intIn(env, "PAPER_ORDER_EXPIRY_SEC", 7 * 86_400, 60, 30 * 86_400),
   };
 }
 export const DEFAULT_RPC = { mainnet: "https://api.mainnet-beta.solana.com", devnet: "https://api.devnet.solana.com" } as const;

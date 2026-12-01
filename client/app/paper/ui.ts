@@ -2,8 +2,9 @@ import { clear, h as hh, shortAddr } from "../social/dom";
 import { signIn, signedIn, type Signer } from "../social/auth";
 import { PaperApiError, paperApi } from "./api";
 import {
-  bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtSigned, fmtSol, fmtUsd, parseUsdc, previewOpen, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, usdcToString,
+  bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtSol, fmtUsd, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, usdcToString,
 } from "../../src/paper/view";
+import { triggerProblem } from "../../src/paper/triggers";
 
 type Kid = Node | string | number | null | undefined | false;
 const h = (tag: string, attrs?: Parameters<typeof hh>[1], ...kids: Kid[]) => hh(tag, attrs ?? null, ...kids);
@@ -56,6 +57,11 @@ export function createPaperUi(deps: PaperDeps) {
   let lastMain: string | null = deps.getMint();
   const currentMint = (): string | null => picked ?? deps.getMint();
   let side: "long" | "short" = "long";
+  let orderType: "market" | "limit" = "market";
+  /** The caller's open limit orders, and the stop-loss / take-profit being edited per position (kept across the 5 s redraws). */
+  let orders: Json[] = [];
+  const editState = new Map<string, { sl: string; tp: string }>();
+  let editingKey: string | null = null;
   let busy = false;
   let timer: number | undefined;
   let visible = false;
@@ -69,6 +75,15 @@ export function createPaperUi(deps: PaperDeps) {
   const acct = h("div", { class: "rows" });
   const longB = h("button", { "aria-pressed": "true", onclick: () => { side = "long"; drawTicket(); } }, "Long");
   const shortB = h("button", { "aria-pressed": "false", onclick: () => { side = "short"; drawTicket(); } }, "Short");
+  const mktB = h("button", { "aria-pressed": "true", onclick: () => { orderType = "market"; drawTicket(); } }, "Market");
+  const limB = h("button", { "aria-pressed": "false", onclick: () => { orderType = "limit"; drawTicket(); } }, "Limit");
+  const limPx = h("input", { id: "pLim", class: "num", inputmode: "decimal", placeholder: "SOL per token", "aria-label": "Limit price (SOL per token)", oninput: () => drawTicket() }) as HTMLInputElement;
+  const limWrap = h("div", { hidden: true }, h("label", { for: "pLim" }, "Limit price (SOL per token)"), limPx,
+    h("p", { class: "muted", style: "margin:4px 0 0;font-size:12px" }, "Rests until the mark crosses it (a long buys at or below, a short sells at or above). Collateral is reserved now; it returns if you cancel or after 7 days."));
+  const slIn = h("input", { id: "pSl", class: "num", inputmode: "decimal", placeholder: "optional", "aria-label": "Stop-loss price (SOL per token)", oninput: () => drawTicket() }) as HTMLInputElement;
+  const tpIn = h("input", { id: "pTp", class: "num", inputmode: "decimal", placeholder: "optional", "aria-label": "Take-profit price (SOL per token)", oninput: () => drawTicket() }) as HTMLInputElement;
+  const slPct = h("span", { class: "muted" }), tpPct = h("span", { class: "muted" });
+  const trigNote = h("p", { class: "muted", style: "margin:4px 0 0;font-size:12px", role: "status" });
   const col = h("input", { id: "pCol", class: "num", inputmode: "decimal", value: "100", oninput: () => drawTicket() }) as HTMLInputElement;
   const lev = h("input", { id: "pLev", type: "range", min: "1", max: "2", step: "0.1", value: "1", style: "padding:0", oninput: () => drawTicket() }) as HTMLInputElement;
   const levV = h("b", null, "1.0x");
@@ -108,9 +123,12 @@ export function createPaperUi(deps: PaperDeps) {
   form.append(
     search, results, mktName,
     h("div", { class: "seg", role: "group", "aria-label": "Side" }, longB, shortB),
+    h("div", { class: "seg", role: "group", "aria-label": "Order type", style: "margin-top:6px" }, mktB, limB), limWrap,
     h("label", { for: "pCol" }, "Paper collateral (USDC)"), col,
     h("label", { for: "pLev" }, "Leverage ", levV, " · ", levMax), lev,
     h("label", { for: "pSlip" }, "Slippage (%, default 1, max 5)"), slip,
+    h("label", { for: "pSl" }, "Stop-loss (SOL per token) ", slPct), slIn,
+    h("label", { for: "pTp" }, "Take-profit (SOL per token) ", tpPct), tpIn, trigNote,
     h("div", { class: "rows" },
       h("div", null, h("span", null, "Size"), pv.size),
       h("div", null, h("span", null, "Fee"), pv.fee),
@@ -151,18 +169,25 @@ export function createPaperUi(deps: PaperDeps) {
     mktName.textContent = m ? str(m.symbol) || shortAddr(str(m.mint)) : ""; const tag = externalTag(m); if (tag) mktName.append(tag);
     extNote.hidden = m?.external !== true; extNote.textContent = externalNote(m);
     openB.className = side === "long" ? "long" : "short";
+    mktB.setAttribute("aria-pressed", String(orderType === "market")); limB.setAttribute("aria-pressed", String(orderType === "limit"));
+    limWrap.hidden = orderType !== "limit"; slip.disabled = orderType === "limit";
     const pos = mySide();
-    openB.textContent = `${pos ? "Increase" : "Open"} paper ${side}`;
+    openB.textContent = orderType === "limit" ? `Place limit paper ${side}` : `${pos ? "Increase" : "Open"} paper ${side}`;
     closeB.hidden = !pos; closeB.textContent = `Close paper ${side}`;
     if (!m) { for (const e of Object.values(pv)) e.textContent = "–"; roomNote.textContent = ""; capNote.hidden = true; mktNote.textContent = marketMint ? "Loading the paper market…" : "Pick a market."; openB.disabled = true; return; }
     const tier = Number(m.tier ?? 0), maxL = tierMaxLeverage(tier);
     lev.max = String(maxL); if (Number(lev.value) > maxL) lev.value = String(maxL);
     levMax.textContent = `Tier ${tier} max ${maxL}x · fee ${bpsPct(tierFeeBps(tier))}`;
     levV.textContent = `${Number(lev.value).toFixed(1)}x`;
-    const fill = BigInt(str(side === "long" ? m.fillQ64?.openLong : m.fillQ64?.openShort) || "0");
+    const dec = decOf(m);
+    const limitQ = orderType === "limit" ? parsePriceInput(limPx.value, dec) : null;
+    const marketFill = BigInt(str(side === "long" ? m.fillQ64?.openLong : m.fillQ64?.openShort) || "0");
+    const fill = orderType === "limit" ? limitQ ?? 0n : marketFill; // a limit order is previewed at its limit price
     const c = parseUsdc(col.value);
     const p = previewOpen({ side, tier, collateral: c ?? 0n, leverageX100: Math.round(Number(lev.value) * 100), fillQ64: fill });
-    const dec = decOf(m);
+    const tg = triggerState(m, dec, limitQ);
+    slPct.textContent = tg.slText; tpPct.textContent = tg.tpText;
+    trigNote.textContent = tg.problem; trigNote.className = tg.problem ? "err" : "muted";
     pv.px.textContent = fill > 0n ? fmtSol(q64ToSolPerToken(fill, dec)) : "–";
     pv.size.textContent = p.ok ? `${fmtUsd(usdcToString(p.sizeUsd))} USDC` : "–";
     pv.fee.textContent = p.ok ? `${fmtUsd(usdcToString(p.fee))} USDC` : "–";
@@ -177,10 +202,23 @@ export function createPaperUi(deps: PaperDeps) {
     const cm = Number(m.capMult ?? 1), cs = Number(m.capScale ?? 1);
     const notes = [cs > 1 ? `Paper caps ×${cs}, scaled to your paper balance (same proportions as real trading)` : "", cm > 1 ? `×${cm} devnet test` : ""].filter(Boolean);
     capNote.hidden = notes.length === 0; capNote.textContent = notes.join(" · ");
-    openB.disabled = busy || !p.ok || !m.tradable || (c ?? 0n) <= 0n || over;
+    openB.disabled = busy || !p.ok || !m.tradable || (c ?? 0n) <= 0n || over || !!tg.problem || (orderType === "limit" && limitQ === null);
     openB.title = over ? roomText(room) : "";
     closeB.disabled = busy;
     if (!p.ok && p.reason && (c ?? 0n) > 0n) setMsgIfIdle(p.reason);
+  }
+  /** The ticket's stop-loss / take-profit inputs: parsed levels, "% from entry" text, and the first problem against the mark (and the limit price). */
+  function triggerState(m: Json, dec: number, limitQ: bigint | null) {
+    const sl = parsePriceInput(slIn.value, dec), tp = parsePriceInput(tpIn.value, dec);
+    const mark = BigInt(str(m.markQ64) || "0"), entry = orderType === "limit" ? limitQ : BigInt(str(side === "long" ? m.fillQ64?.openLong : m.fillQ64?.openShort) || "0");
+    const refs = [mark, ...(orderType === "limit" && limitQ ? [limitQ] : [])].filter((x) => x > 0n);
+    const sd = side === "long" ? 0 : 1;
+    let problem = "";
+    if (slIn.value.trim() && sl === null) problem = "Stop-loss is not a valid price.";
+    else if (tpIn.value.trim() && tp === null) problem = "Take-profit is not a valid price.";
+    else if (sl !== null && triggerProblem(sd, "sl", sl, refs)) problem = `Stop-loss ${triggerProblem(sd, "sl", sl, refs)}.`;
+    else if (tp !== null && triggerProblem(sd, "tp", tp, refs)) problem = `Take-profit ${triggerProblem(sd, "tp", tp, refs)}.`;
+    return { sl, tp, problem, slText: sl !== null && entry ? fmtPctFrom(sl, entry) && `(${fmtPctFrom(sl, entry)} from entry)` : "", tpText: tp !== null && entry ? fmtPctFrom(tp, entry) && `(${fmtPctFrom(tp, entry)} from entry)` : "" };
   }
   const setMsgIfIdle = (t: string) => { if (!busy && msg.className === "muted") msg.textContent = t; };
 
@@ -192,16 +230,26 @@ export function createPaperUi(deps: PaperDeps) {
       const pos = mySide();
       const closing = action === "close";
       const fill = BigInt(str(closing ? (side === "long" ? m.fillQ64?.closeLong : m.fillQ64?.closeShort) : (side === "long" ? m.fillQ64?.openLong : m.fillQ64?.openShort)) || "0");
-      const body: Record<string, unknown> = { mint, side, action: closing ? "close" : pos ? "increase" : "open", referencePriceQ64: fill.toString(), slippageBps: slippageBps(slip.value) };
+      const limitMode = !closing && orderType === "limit";
+      const limitQ = limitMode ? parsePriceInput(limPx.value, decOf(m)) : null;
+      if (limitMode && limitQ === null) throw new Error("Enter a limit price (SOL per token).");
+      const body: Record<string, unknown> = limitMode
+        ? { mint, side, action: pos ? "increase" : "open", type: "limit", limitPriceQ64: limitQ!.toString() }
+        : { mint, side, action: closing ? "close" : pos ? "increase" : "open", referencePriceQ64: fill.toString(), slippageBps: slippageBps(slip.value) };
       if (!closing) {
         const c = parseUsdc(col.value);
-        const p = previewOpen({ side, tier: Number(m.tier ?? 0), collateral: c ?? 0n, leverageX100: Math.round(Number(lev.value) * 100), fillQ64: fill });
+        const p = previewOpen({ side, tier: Number(m.tier ?? 0), collateral: c ?? 0n, leverageX100: Math.round(Number(lev.value) * 100), fillQ64: limitMode ? limitQ! : fill });
         if (!c || !p.ok) throw new Error(p.reason ?? "Enter paper collateral.");
         body.collateral = usdcToString(c); body.size = usdcToString(p.sizeUsd);
+        const tg = triggerState(m, decOf(m), limitQ);
+        if (tg.problem) throw new Error(tg.problem);
+        if (tg.sl !== null) body.stopLossQ64 = tg.sl.toString();
+        if (tg.tp !== null) body.takeProfitQ64 = tg.tp.toString();
       }
       const r = await paperApi.order(body);
-      if (r.status === "rejected") setMsg(r.reason === "price_out_of_bounds" ? "The price moved outside your slippage limit. Nothing was taken; try again." : "This market is warming up. Nothing was taken.", true);
-      else setMsg(closing ? `Closed (paper). Realised ${fmtSigned(r.realizedPnl)} USDC, fee ${fmtUsd(r.fee)}.` : `Filled (paper): ${fmtUsd(r.sizeUsd)} USDC ${side} at ${fmtSol(q64ToSolPerToken(str(r.fillQ64), decOf(m)))} SOL, fee ${fmtUsd(r.fee)}.`);
+      if (r.status === "placed") { setMsg(`Limit order placed (paper): ${fmtUsd(r.order?.sizeUsd)} USDC ${side}. ${fmtUsd(r.order?.collateral)} USDC is reserved until it fills, you cancel it or it expires.`); slIn.value = ""; tpIn.value = ""; }
+      else if (r.status === "rejected") setMsg(r.reason === "price_out_of_bounds" ? "The price moved outside your slippage limit. Nothing was taken; try again." : "This market is warming up. Nothing was taken.", true);
+      else { if (!closing) { slIn.value = ""; tpIn.value = ""; } setMsg(closing ? `Closed (paper). Realised ${fmtSigned(r.realizedPnl)} USDC, fee ${fmtUsd(r.fee)}.` : `Filled (paper): ${fmtUsd(r.sizeUsd)} USDC ${side} at ${fmtSol(q64ToSolPerToken(str(r.fillQ64), decOf(m)))} SOL, fee ${fmtUsd(r.fee)}.${r.triggerNote ? ` (${str(r.triggerNote)})` : ""}`); }
     } catch (e) { setMsg(errMsg(e), true); }
     busy = false;
     await refresh();
@@ -209,19 +257,69 @@ export function createPaperUi(deps: PaperDeps) {
 
   // ---- positions panel ------------------------------------------------------------------------------------------
   const posCard = h("div", { id: "paperPos" });
+  const posKey = (p: Json) => `${str(p.mint)}:${str(p.side)}`;
+  /** One level cell: price, % from entry, and why it is retrying if the last attempt was refused. */
+  const levelCell = (q: unknown, p: Json): (HTMLElement | string)[] => (q ? [fmtSol(q64ToSolPerToken(str(q), decOf(p))), h("span", { class: "muted" }, ` ${fmtPctFrom(str(q), str(p.entryQ64))}`)] : ["–"]);
+  function triggerEditor(p: Json): HTMLElement {
+    const key = posKey(p), dec = decOf(p);
+    const st = editState.get(key) ?? { sl: p.stopLossQ64 ? String(p.stopLossSol) : "", tp: p.takeProfitQ64 ? String(p.takeProfitSol) : "" };
+    editState.set(key, st);
+    const note = h("span", { class: "muted", role: "status" });
+    const slI = h("input", { class: "num", inputmode: "decimal", placeholder: "stop-loss", "aria-label": "Stop-loss price (SOL per token)", value: st.sl, oninput: (e: Event) => { st.sl = (e.target as HTMLInputElement).value; hint(); } }) as HTMLInputElement;
+    const tpI = h("input", { class: "num", inputmode: "decimal", placeholder: "take-profit", "aria-label": "Take-profit price (SOL per token)", value: st.tp, oninput: (e: Event) => { st.tp = (e.target as HTMLInputElement).value; hint(); } }) as HTMLInputElement;
+    const sd = p.side === "long" ? 0 : 1, mark = BigInt(str(p.markQ64) || "0");
+    function hint() {
+      const sl = parsePriceInput(st.sl, dec), tp = parsePriceInput(st.tp, dec);
+      const bad = st.sl.trim() && !sl ? "Stop-loss is not a valid price." : st.tp.trim() && !tp ? "Take-profit is not a valid price."
+        : sl && triggerProblem(sd, "sl", sl, [mark]) ? `Stop-loss ${triggerProblem(sd, "sl", sl, [mark])}.` : tp && triggerProblem(sd, "tp", tp, [mark]) ? `Take-profit ${triggerProblem(sd, "tp", tp, [mark])}.` : "";
+      note.className = bad ? "err" : "muted";
+      note.textContent = bad || [sl ? `SL ${fmtPctFrom(sl, str(p.entryQ64))} from entry` : "", tp ? `TP ${fmtPctFrom(tp, str(p.entryQ64))} from entry` : ""].filter(Boolean).join(" · ");
+    }
+    const save = async () => {
+      const sl = parsePriceInput(st.sl, dec), tp = parsePriceInput(st.tp, dec);
+      try {
+        await paperApi.setTriggers(str(p.mint), str(p.side), { stopLossQ64: sl === null ? null : sl.toString(), takeProfitQ64: tp === null ? null : tp.toString() });
+        editState.delete(key); editingKey = null; setMsg("Stop-loss / take-profit saved (paper).");
+      } catch (e) { note.className = "err"; note.textContent = errMsg(e); return; }
+      await refresh();
+    };
+    hint();
+    return h("div", { class: "two", style: "align-items:center;gap:6px;flex-wrap:wrap" }, slI, tpI, h("button", { class: "primary", onclick: () => void save() }, "Save"),
+      h("button", { onclick: () => { editState.delete(key); editingKey = null; drawPositions(); } }, "Cancel"), note);
+  }
   function posTable(list: Json[], withToken: boolean): HTMLElement {
     if (!list.length) return h("p", { class: "muted" }, "No open paper positions.");
-    const headers = [withToken ? "Token" : "Side", "Size", "Collateral", "Entry", "PnL", "Liq."];
+    const headers = [withToken ? "Token" : "Side", "Size", "Collateral", "Entry", "PnL", "Liq.", "SL", "TP"];
     return h("div", { class: "scroll" }, h("table", null,
       h("thead", null, h("tr", null, ...headers.map((t, i) => h("th", { class: i ? "n" : "" }, t)), h("th"))),
-      h("tbody", null, ...list.map((p) => {
-        const pnl = Number(p.unrealizedPnl);
-        return h("tr", null,
-          h("td", null, withToken ? `${str(p.symbol) || shortAddr(str(p.mint))} ` : "", withToken ? externalTag(p) : null, h("b", { class: p.side === "long" ? "up" : "down" }, `${str(p.side)} ${Number(p.leverage).toFixed(1)}x`)),
+      h("tbody", null, ...list.flatMap((p) => {
+        const pnl = Number(p.unrealizedPnl), key = posKey(p);
+        const refusal = p.triggerRefusal ? h("div", { class: "err", style: "font-size:12px" }, `SL/TP not filled: ${orderReasonWords(str(p.triggerRefusal.reason))}`) : null;
+        const rows: HTMLElement[] = [h("tr", null,
+          h("td", null, withToken ? `${str(p.symbol) || shortAddr(str(p.mint))} ` : "", withToken ? externalTag(p) : null, h("b", { class: p.side === "long" ? "up" : "down" }, `${str(p.side)} ${Number(p.leverage).toFixed(1)}x`), refusal),
           h("td", { class: "n" }, fmtUsd(p.sizeUsd)), h("td", { class: "n" }, fmtUsd(p.collateral)), h("td", { class: "n" }, fmtSol(q64ToSolPerToken(str(p.entryQ64), decOf(p)))),
           h("td", { class: `n ${cls(pnl)}` }, fmtSigned(p.unrealizedPnl)), h("td", { class: "n" }, p.liquidationQ64 ? fmtSol(q64ToSolPerToken(str(p.liquidationQ64), decOf(p))) : "–"),
-          h("td", null, h("button", { onclick: () => void closePos(p) }, "Close")));
+          h("td", { class: "n" }, ...levelCell(p.stopLossQ64, p)), h("td", { class: "n" }, ...levelCell(p.takeProfitQ64, p)),
+          h("td", null, h("button", { onclick: () => void closePos(p) }, "Close"), " ", h("button", { "aria-expanded": String(editingKey === key), onclick: () => { editingKey = editingKey === key ? null : key; drawPositions(); } }, "SL/TP")))];
+        if (editingKey === key) rows.push(h("tr", null, h("td", { colspan: "10" }, triggerEditor(p))));
+        return rows;
       }))));
+  }
+  /** Open limit orders with their last refusal and a cancel button. */
+  function ordersTable(): HTMLElement {
+    if (!orders.length) return h("p", { class: "muted" }, "No open limit orders.");
+    const now = Date.now() / 1000;
+    return h("div", { class: "scroll" }, h("table", null,
+      h("thead", null, h("tr", null, ...["Order", "Limit", "Size", "Collateral", "Expires", "Status"].map((t, i) => h("th", { class: i ? "n" : "" }, t)), h("th"))),
+      h("tbody", null, ...orders.map((o) => h("tr", null,
+        h("td", null, `${str(o.symbol) || shortAddr(str(o.mint))} `, externalTag(o), h("b", { class: o.side === "long" ? "up" : "down" }, str(o.side))),
+        h("td", { class: "n" }, fmtSol(q64ToSolPerToken(str(o.limitQ64), decOf(o)))), h("td", { class: "n" }, fmtUsd(o.sizeUsd)), h("td", { class: "n" }, fmtUsd(o.collateral)),
+        h("td", { class: "n" }, `in ${fmtDuration(Number(o.expiresTs) - now)}`), h("td", { class: "n" }, orderReasonWords(o.reason ? str(o.reason) : null)),
+        h("td", null, h("button", { onclick: () => void cancelOrder(o) }, "Cancel")))))));
+  }
+  async function cancelOrder(o: Json) {
+    try { await paperApi.cancelOrder(Number(o.id)); setMsg("Limit order cancelled; the collateral is back in your paper cash."); } catch (e) { setMsg(errMsg(e), true); }
+    await refresh();
   }
   async function closePos(p: Json) {
     try {
@@ -239,14 +337,16 @@ export function createPaperUi(deps: PaperDeps) {
     const all = asArr(account.positions);
     const here = all.filter((p) => p.mint === marketMint);
     posCard.append(h("div", { class: "rows2" }, h("div", null, h("span", null, "Paper cash"), h("b", null, `${fmtUsd(account.cash)} USDC`)), h("div", null, h("span", null, "Positions equity"), h("b", null, `${fmtUsd(account.positionsEquity)} USDC`))),
-      h("h4", null, "Selected token"), posTable(here, false), h("h4", null, `All paper positions (${all.length})`), posTable(all, true));
+      h("h4", null, "Selected token"), posTable(here, false), h("h4", null, `All paper positions (${all.length})`), posTable(all, true),
+      h("h4", null, `Open limit orders (${orders.length})`), ordersTable());
   }
 
   // ---- data loop ------------------------------------------------------------------------------------------------
   async function refresh() {
-    if (!signedIn(signer)) { account = null; market = null; drawTicket(); drawPositions(); return; }
+    if (!signedIn(signer)) { account = null; orders = []; market = null; drawTicket(); drawPositions(); return; }
     try {
       account = await paperApi.account();
+      orders = asArr((await paperApi.orders().catch(() => ({ orders: [] }))).orders);
       const mint = currentMint(); marketMint = mint;
       market = mint ? await paperApi.market(mint).catch(() => null) : null;
     } catch (e) { setMsgIfIdle(errMsg(e)); }

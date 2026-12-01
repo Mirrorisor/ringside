@@ -91,3 +91,22 @@ test("room text, over-room check and refusal wording", () => {
   assert.equal(V.refusalWords("skew_cap"), "Too one-sided right now");
   assert.equal(V.refusalWords("leverage"), null);
 });
+
+test("stop-loss / take-profit / limit inputs: SOL per token parses to Q64 for any decimals and shows percent from entry", () => {
+  const q = V.parsePriceInput("0.00037");
+  assert.ok(q > 0n);
+  assert.ok(Math.abs(V.q64ToSolPerToken(q) - 0.00037) / 0.00037 < 1e-9);
+  const q9 = V.parsePriceInput("0.5", 9);
+  assert.ok(Math.abs(V.q64ToSolPerToken(q9, 9) - 0.5) < 1e-9);
+  for (const bad of ["", "abc", "0", "-1", "1,5", "1e999", " "]) assert.equal(V.parsePriceInput(bad), null, bad);
+  assert.ok(V.parsePriceInput("3.7e-4") > 0n);
+  const entry = 100n << 56n;
+  assert.equal(V.fmtPctFrom(90n << 56n, entry), "−10.0%");
+  assert.equal(V.fmtPctFrom((110n << 56n).toString(), entry.toString()), "+10.0%");
+  assert.equal(V.fmtPctFrom(entry, entry), "0.0%");
+  assert.equal(V.fmtPctFrom(null, entry), ""); assert.equal(V.fmtPctFrom(1n, 0n), "");
+  assert.equal(V.levelFromPct(entry, -10), 90n << 56n);
+  assert.equal(V.levelFromPct(entry, 25), 125n << 56n);
+  assert.equal(V.levelFromPct(entry, -100), null); assert.equal(V.levelFromPct(entry, NaN), null);
+  assert.equal(V.solPerTokenToQ64(0.00037, 6), V.solPerTokenToQ64(0.00037));
+});

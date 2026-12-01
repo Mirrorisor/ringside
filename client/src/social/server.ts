@@ -383,7 +383,7 @@ export function createSocialServer(opts: SocialOptions): Server {
     if (method === "OPTIONS") {
       const ok = typeof origin === "string" && origins.has(origin);
       return send(res, ok ? 204 : 403, ok ? "" : { error: { code: "cors_denied", message: "Origin not allowed." } }, ok ? {
-        "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
+        "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
         "access-control-allow-headers": "authorization, content-type, last-event-id",
         "access-control-max-age": "600",
       } : {});
