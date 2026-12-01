@@ -272,7 +272,13 @@ test("transaction guard: nothing in a full session ever asks the wallet to sign 
   // The bundle itself has no transaction-building code, and the fake wallet counts (and refuses) every transaction signing call.
   for (const f of readdirSync(join(app.dir, "assets")).filter((f) => f.endsWith(".js"))) {
     const js = readFileSync(join(app.dir, "assets", f), "utf8");
-    for (const bad of ["VersionedTransaction", "sendRawTransaction", "getLatestBlockhash", "signAndSendTransaction", "@coral-xyz/anchor"]) assert.equal(js.includes(bad), false, `${f} contains ${bad}`);
+    // The lazily loaded Mobile Wallet Adapter chunk names the wallet-standard feature "solana:signAndSendTransaction" (it advertises it
+    // to wallets); the app never calls it. Everything else, and every other chunk, must not contain even that name.
+    const mwa = js.includes("mobile-wallet-adapter");
+    for (const bad of ["VersionedTransaction", "sendRawTransaction", "getLatestBlockhash", "signAndSendTransaction", "@coral-xyz/anchor"]) {
+      if (mwa && bad === "signAndSendTransaction") continue;
+      assert.equal(js.includes(bad), false, `${f} contains ${bad}`);
+    }
   }
   await signIn();
   await openBtc("100", 20);
@@ -283,5 +289,76 @@ test("transaction guard: nothing in a full session ever asks the wallet to sign 
   await s.page.getByRole("button", { name: /disconnect/ }).click();
   const c = await s.walletCalls();
   assert.deepEqual(c, { signMessage: 1, signTransaction: 0, signAllTransactions: 0, signAndSendTransaction: 0 });
+  await finish();
+});
+
+// -------------------------------------------------------------------------------------------------------------------
+// No wallet detected
+const UA_ANDROID_CHROME = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+const UA_ANDROID_WEBVIEW = "Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/126.0.0.0 Mobile Safari/537.36";
+const UA_IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+const PHONE = { width: 390, height: 800 };
+async function noWalletSession(opts) { await s.ctx.close(); s = await newSession(browser, stack, newWallet(), { noWallet: true, ...opts }); }
+const hrefs = (sel) => s.page.locator(sel).evaluateAll((els) => els.map((e) => e.getAttribute("href")));
+
+test("no wallet on a desktop: install links, no Open-in buttons, no browse links", async () => {
+  await noWalletSession({});
+  const { page } = s;
+  await page.goto(stack.url);
+  const box = page.locator("#noWallet");
+  await box.getByText("Install a Solana wallet extension, then refresh:").waitFor({ timeout: TMO });
+  await box.getByText("Works with Phantom, Solflare, Backpack, Jupiter, OKX and any Wallet Standard wallet.").waitFor();
+  assert.deepEqual(await hrefs("#noWallet a.install"), ["https://phantom.com/", "https://solflare.com/", "https://backpack.app/", "https://jup.ag/mobile"]);
+  const rel = await page.locator("#noWallet a.install").evaluateAll((els) => els.map((e) => [e.getAttribute("rel"), e.getAttribute("target")]));
+  assert.deepEqual(rel, Array(4).fill(["noopener noreferrer", "_blank"]));
+  assert.equal(await page.locator("#noWallet a.open-in").count(), 0);
+  assert.equal(await page.getByText("No Solana wallet found").count(), 0);
+  assert.equal(await page.getByText("Open this page in your wallet app:").count(), 0);
+  await finish();
+});
+
+test("no wallet on a phone in a WebView: Open-in buttons with encoded hrefs, Jupiter row and a Copy link button", async () => {
+  await noWalletSession({ userAgent: UA_ANDROID_WEBVIEW, viewport: PHONE, isMobile: true });
+  const { page } = s;
+  await s.ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(stack.url).origin }).catch(() => {});
+  await page.goto(stack.url + "x/a%23b?q=1&ref=evil");
+  const box = page.locator("#noWallet");
+  await box.getByText("Open this page in your wallet app:").waitFor({ timeout: TMO });
+  const here = await page.evaluate(() => location.origin + location.pathname + location.search);
+  const origin = new URL(stack.url).origin;
+  assert.equal(here, `${origin}/x/a%23b?q=1&ref=evil`);
+  const enc = encodeURIComponent(here), ref = encodeURIComponent(origin);
+  assert.deepEqual(await hrefs("#noWallet a.open-in"), [
+    `https://phantom.app/ul/browse/${enc}?ref=${ref}`,
+    `https://solflare.com/ul/v1/browse/${enc}?ref=${ref}`,
+    `https://backpack.app/ul/v1/browse/${enc}?ref=${ref}`,
+  ]);
+  for (const name of ["Open in Phantom", "Open in Solflare", "Open in Backpack"]) await box.getByRole("link", { name }).waitFor();
+  assert.equal(await page.locator("#noWallet a.install").count(), 0);
+  const jup = page.locator("#jupiterRow");
+  await jup.getByText("Open Jupiter Mobile → globe icon → paste this address").waitFor();
+  assert.equal(await jup.locator("input").inputValue(), here);
+  assert.equal(await jup.locator("input").getAttribute("readonly"), "");
+  await jup.getByRole("button", { name: "Copy link" }).click();
+  await jup.getByRole("status").getByText(/^(Copied\.|Address selected)/).waitFor({ timeout: TMO });
+  await box.getByText("Works with Phantom, Solflare, Backpack, Jupiter, OKX and any Wallet Standard wallet.").waitFor();
+  await finish();
+});
+
+test("no wallet on an iPhone: Open-in buttons (Mobile Wallet Adapter is Android only)", async () => {
+  await noWalletSession({ userAgent: UA_IPHONE, viewport: PHONE, isMobile: true });
+  await s.page.goto(stack.url);
+  await s.page.locator("#noWallet a.open-in").first().waitFor({ timeout: TMO });
+  assert.equal(await s.page.locator("#noWallet a.open-in").count(), 3);
+  assert.equal(await s.page.getByRole("button", { name: /Mobile Wallet Adapter/ }).count(), 0);
+  await finish();
+});
+
+test("Android Chrome: Mobile Wallet Adapter registers as a wallet that can sign messages, so no dead end", async () => {
+  await noWalletSession({ userAgent: UA_ANDROID_CHROME, viewport: PHONE, isMobile: true });
+  const { page } = s;
+  await page.goto(stack.url);
+  await page.getByRole("button", { name: "Connect Mobile Wallet Adapter" }).waitFor({ timeout: TMO });
+  assert.equal(await page.locator("#noWallet").count(), 0);
   await finish();
 });
