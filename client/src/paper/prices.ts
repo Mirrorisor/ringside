@@ -386,14 +386,18 @@ export class PriceCache {
   private lastFull = -Infinity;
   private inflight = new Map<string, Promise<void>>();
   private nowMs: () => number;
-  constructor(private src: PriceSource, private o: PriceCacheOptions = {}) { this.nowMs = o.nowMs ?? Date.now; }
+  private startedMs: number;
+  constructor(private src: PriceSource, private o: PriceCacheOptions = {}) { this.nowMs = o.nowMs ?? Date.now; this.startedMs = this.nowMs(); }
   get ttlMs() { return this.o.ttlMs ?? 4_000; }
   get maxStaleMs() { return this.o.maxStaleMs ?? 30_000; }
 
   /** One crank's refresh: markets with positions (`watch`) always; the whole list when due. Errors are thrown after whatever succeeded is kept. */
   async refresh(watch: string[] = []): Promise<void> {
     const now = this.nowMs();
-    const full = now - this.lastFull >= (this.o.fullRefreshMs ?? 30_000);
+    // Right after start, sources are still resolving (external pools need a few reads before they list), so the whole list is refreshed every
+    // 30 s for the first 10 min, then at fullRefreshMs (which may be minutes, to save RPC credits).
+    const every = now - this.startedMs < 600_000 ? Math.min(30_000, this.o.fullRefreshMs ?? 30_000) : (this.o.fullRefreshMs ?? 30_000);
+    const full = now - this.lastFull >= every;
     if (this.src.tick) { try { await this.src.tick(); } catch { /* an external source that fails keeps its own status; the crank goes on */ } }
     let mints = [...new Set(watch)];
     if (full) {
