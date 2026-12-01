@@ -10,7 +10,7 @@
  * stats, status, every write) answers 401 without a sign-in.
  *
  *   GET  /paper/status                       crank health, capMult (PAPER_CAP_MULT), rpc: per-provider RPC health (hostnames only; null when not configured), external: per-pool health of the external markets (null when off), hyperliquid: health of the Hyperliquid markets (null when off)
- *   GET  /paper/account                      cash, equity, PnL, positions, LP, top-up state
+ *   GET  /paper/account                      cash, equity (cash + positions + LP + cash reserved by open limit orders, `openOrdersCash`), PnL, positions, LP, top-up state
  *   POST /paper/topup                        daily top-up (capped, see PAPER_TOPUP_*)
  *   GET  /paper/markets?q&limit&offset       every launch token and every external market (external: true, venue) with its paper market state and quotes; q matches mint, symbol or name
  *                                            rows carry change1h / change24h (fraction strings, null while the history is too short)
