@@ -235,3 +235,15 @@ test("b58 round trips with the web3.js encoding", () => {
   assert.equal(b58(new Uint8Array(k.toBytes())), k.toBase58());
   assert.equal(b58(new Uint8Array(32)), "11111111111111111111111111111111");
 });
+test("PriceCache: full list refresh every 30 s for the first 10 min after start, then at fullRefreshMs", async () => {
+  const { PriceCache } = await import("../dist/paper/prices.js");
+  let t = 1_000_000, discovers = 0;
+  const src = { discover: async () => { discovers++; return []; }, read: async () => ({ slot: 1n, quotes: [] }), solUsd: async () => null };
+  const c = new PriceCache(src, { nowMs: () => t, fullRefreshMs: 300_000 });
+  await c.refresh(); assert.equal(discovers, 1);
+  t += 15_000; await c.refresh(); assert.equal(discovers, 1);
+  t += 15_000; await c.refresh(); assert.equal(discovers, 2, "30 s later, still in the startup window");
+  t += 600_000; await c.refresh(); assert.equal(discovers, 3);
+  t += 60_000; await c.refresh(); assert.equal(discovers, 3, "after the window: back to fullRefreshMs");
+  t += 240_000; await c.refresh(); assert.equal(discovers, 4);
+});
