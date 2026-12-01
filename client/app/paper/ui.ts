@@ -5,6 +5,7 @@ import {
   bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtPrice, fmtUsd, levelFromPct, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, unitLabel, usdcToString, type PriceUnit,
 } from "../../src/paper/view";
 import { triggerProblem } from "../../src/paper/triggers";
+import { INVITE_LEAD, inviteIntentUrl } from "../../src/growth/refcode";
 import { cardFileName, drawPnlCard, xIntentUrl, type CardCanvas, type PnlCardInput } from "../../src/paper/pnlcard";
 
 type Kid = Node | string | number | null | undefined | false;
@@ -24,6 +25,7 @@ export const paperBadge = () => h("span", { class: "pbadge", title: "Paper tradi
 // ---- small SVG icons (built with createElementNS; no innerHTML) --------------------------------------------------------
 const ICONS = {
   trade: "M3 17l6-6 4 4 8-8M15 7h6v6", positions: "M12 3l9 5-9 5-9-5 9-5zM3 13l9 5 9-5", leaders: "M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0V4zM7 6H4v2a3 3 0 0 0 3 3M17 6h3v2a3 3 0 0 1-3 3",
+  trophy: "M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0V4zM7 6H4v2a3 3 0 0 0 3 3M17 6h3v2a3 3 0 0 1-3 3", next: "M9 5l7 7-7 7", user: "M17 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M10 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM21 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8", copy: "M9 9h11v11H9zM5 15V4h11", share: "M12 3v12M7 8l5-5 5 5M5 14v6h14v-6",
   vault: "M3 20h18M5 10v10M19 10v10M9 14v6M15 14v6M12 3l9 5H3l9-5z", back: "M15 5l-7 7 7 7", close: "M6 6l12 12M18 6L6 18", chev: "M6 9l6 6 6-6", search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-5-5",
 } as const;
 export function icon(name: keyof typeof ICONS, size = 22): SVGElement {
@@ -269,6 +271,140 @@ export function createPaperUi(deps: PaperDeps) {
   const closeB = h("button", { class: "closeb", onclick: () => void submit("close") }, "Close") as HTMLButtonElement;
   const actionBar = h("div", { class: "actionbar" }, msg, openB);
 
+  // ---- growth: invite card, daily challenge (banner on the market home + sheet) --------------------------------------
+  /** Copies with the async clipboard, else with a hidden textarea and execCommand (older browsers, insecure origins). */
+  async function copyText(text: string): Promise<boolean> {
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* no permission or no secure context: fall back */ }
+    const ta = h("textarea", { readonly: true, "aria-hidden": "true", tabindex: "-1", style: "position:fixed;left:-9999px;top:0;opacity:0" }) as HTMLTextAreaElement;
+    ta.value = text; document.body.append(ta); ta.select(); ta.setSelectionRange(0, text.length);
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch { /* ignore */ }
+    ta.remove();
+    return ok;
+  }
+  /** "Invite friends": the caller's link, Copy, Share, and the counts. Hides itself when the server has no invite API. */
+  function inviteCard(): HTMLElement {
+    let url = "";
+    const link = h("input", { class: "inv-link mono", readonly: true, value: "", placeholder: "Loading…", "aria-label": "Your invite link", onclick: (e: MouseEvent) => (e.target as HTMLInputElement).select() }) as HTMLInputElement;
+    const counts = h("p", { class: "inv-counts mono", "data-invite-counts": "" }, "Invited – · Active – (3+ trades)");
+    const note = h("p", { class: "muted small", role: "status" });
+    const copyB = h("button", { class: "inv-btn", disabled: true, onclick: async () => { note.textContent = (await copyText(url)) ? "Link copied." : "Press and hold the link to copy it."; } }, icon("copy", 18), "Copy") as HTMLButtonElement;
+    const shareB = h("button", { class: "inv-btn primary", disabled: true, onclick: async () => {
+      if (typeof navigator.share === "function") {
+        try { await navigator.share({ text: INVITE_LEAD, url }); return; } catch (e) { if ((e as Error)?.name === "AbortError") return; /* cannot share here: use the X link */ }
+      }
+      window.open(inviteIntentUrl(url), "_blank", "noopener,noreferrer");
+    } }, icon("share", 18), "Share") as HTMLButtonElement;
+    const card = h("div", { class: "pt-card inv", "data-invite": "" },
+      h("div", { class: "phead" }, h("h3", null, "Invite friends")),
+      h("p", { class: "muted small" }, "Share your link. It is free and paper only: nobody risks real money."),
+      link, h("div", { class: "two" }, copyB, shareB), counts, note);
+    void paperApi.invite().then((d) => {
+      url = str(d.url);
+      if (!url) { card.hidden = true; return; }
+      link.value = url; copyB.disabled = shareB.disabled = false;
+      counts.textContent = `Invited ${Number(d.invited) || 0} · Active ${Number(d.active) || 0} (${Number(d.minTrades) || 3}+ trades)`;
+    }).catch(() => { card.hidden = true; });
+    return card;
+  }
+
+  let chal: Json | null = null, chalHist: Json[] = [], chalWho: string | null = null, chalAdmin = false, probedFor: string | null = null;
+  const chalIc = h("span", { class: "chal-ic" }, icon("trophy", 20)), chalTitle = h("b", { class: "chal-title" }), chalCd = h("span", { class: "chal-cd muted small", role: "timer" });
+  const chalMe = h("span", { class: "chal-me mono", hidden: true }), chalGo = h("span", { class: "chal-go", "aria-hidden": "true" }, icon("next", 18));
+  const chalBanner = h("button", { class: "chal", id: "chalBanner", hidden: true, "aria-haspopup": "dialog", onclick: () => openChallenge() }, chalIc, h("span", { class: "chal-t" }, chalTitle, chalCd), chalMe, chalGo);
+  const chalHost = h("div");
+  /** "5h 12m", "12m", "<1m". */
+  const endsIn = (sec: number): string => { const m = Math.max(0, Math.floor(sec / 60)); return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : m > 0 ? `${m}m` : "<1m"; };
+  const chalLeft = (): number => (chal ? Math.max(0, Number(chal.endsAt) - Date.now() / 1000) : 0);
+  const chalRank = (): number | null => (signedIn(signer) && Number(chal?.me?.rank) > 0 ? Number(chal!.me.rank) : null);
+  function paintBanner() {
+    chalBanner.hidden = !chal;
+    if (!chal) return;
+    chalTitle.textContent = str(chal.title);
+    chalCd.textContent = chalLeft() > 0 ? `ends in ${endsIn(chalLeft())}` : "ended · new challenge soon";
+    const r = chalRank();
+    chalMe.hidden = r === null; chalMe.textContent = r === null ? "" : `#${r} you`; chalGo.hidden = r !== null;
+    chalBanner.setAttribute("aria-label", `Daily challenge: ${str(chal.title)}, ${chalCd.textContent}${r === null ? "" : `, you are number ${r}`}`);
+  }
+  async function loadChallenge() {
+    const who = chalWho;
+    try { const c = await paperApi.challenge(); if (who === chalWho) chal = c; } catch { if (who === chalWho) chal = null; } // no growth API on this server: no banner
+    paintBanner();
+    if (chalBody) paintChallenge();
+    if (who && probedFor !== who && chal) void probeAdmin(who);
+  }
+  /** One quiet probe per signed-in wallet: GET /paper/challenge/post answers 403 to everyone but the admin wallets. */
+  async function probeAdmin(who: string) {
+    probedFor = who; chalAdmin = false;
+    try {
+      const hist = asArr((await paperApi.challengeHistory(1)).history);
+      if (!hist[0]) return;
+      try { await paperApi.challengePost(str(hist[0].date)); chalAdmin = true; }
+      catch (e) { chalAdmin = e instanceof PaperApiError && e.status === 404; } // 404 "no winner" still proves an admin; 403 and anything else: not one
+    } catch { chalAdmin = false; }
+    if (chalBody) paintChallenge();
+  }
+  let chalBody: HTMLElement | null = null, chalNote: HTMLElement | null = null;
+  const dayLabel = (date: string, i: number) => (i === 0 ? "Yesterday" : new Date(`${date}T00:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" }));
+  function paintChallenge() {
+    const body = chalBody;
+    if (!body) return;
+    clear(body);
+    if (!chal) { body.append(h("p", { class: "muted empty" }, "Loading…")); return; }
+    const r = chalRank(), rows = asArr(chal.leaders).slice(0, 10), ok = signedIn(signer);
+    body.append(h("h4", { class: "chal-name" }, str(chal.title)),
+      h("p", { class: "pill-timer", role: "timer" }, chalLeft() > 0 ? `Ends in ${endsIn(chalLeft())}` : "This challenge has ended"),
+      h("p", { class: "muted small chal-rule" }, str(chal.rule)),
+      h("h4", null, "Top 10 today"),
+      rows.length ? h("div", { class: "lrows" }, ...rows.map((e) => {
+        const name = str(e.displayName) || str(e.shortWallet), mine = r !== null && Number(e.rank) === r;
+        return h("div", { class: `lrow${mine ? " mine" : ""}${Number(e.rank) <= 3 ? ` top${e.rank}` : ""}`, "data-chal-row": "" },
+          h("span", { class: "lrank mono" }, String(e.rank)), tokenAvatar(name, 38),
+          h("span", { class: "ln" }, h("b", null, mine ? `${name} (you)` : name)), h("span", { class: "lr" }, h("b", { class: "mono up" }, str(e.valueText))));
+      })) : h("p", { class: "muted empty" }, "Nobody has a winning trade yet today. Close one in profit to take the lead."));
+    body.append(ok
+      ? h("div", { class: "me-pin chal-pin", "data-chal-me": "" }, h("span", { class: "k" }, "You"), h("b", { class: "mono" }, r !== null ? `#${r}` : "Unranked"), h("span", { class: "grow" }),
+        r !== null ? h("b", { class: "mono up" }, str(chal.me?.valueText)) : h("span", { class: "muted small" }, "No qualifying trade yet"))
+      : h("div", { class: "me-pin chal-pin" }, h("button", { class: "primary wide", onclick: () => { closeChallenge(false); void needWallet(); } }, signer.address() ? "Sign in to compete" : "Connect wallet to compete")));
+    body.append(h("h4", null, "Yesterday's winners"),
+      chalHist.length ? h("div", { class: "lrows" }, ...chalHist.slice(0, 3).map((d, i) => {
+        const w = d.winner as Json | null, name = w ? str(w.displayName) || str(w.shortWallet) : "";
+        return h("div", { class: "hrow", "data-chal-day": "" },
+          h("span", { class: "muted small hday" }, dayLabel(str(d.date), i)),
+          h("span", { class: "hmain" }, h("b", null, w ? name : "No winner"), h("span", { class: "muted small" }, str(d.title))),
+          w ? h("b", { class: "mono up hval" }, str(w.valueText)) : null,
+          i === 0 && w && chalAdmin ? h("button", { class: "chip sm", "data-copy-post": "", onclick: () => void copyPost(str(d.date)) }, "Copy winner post") : null);
+      })) : h("p", { class: "muted empty" }, "No finished days yet."));
+    chalNote = h("p", { class: "muted small", role: "status" });
+    body.append(chalNote, h("p", { class: "note" }, str(chal.note)));
+  }
+  async function copyPost(date: string) {
+    try { const d = await paperApi.challengePost(date); const t = str(d.text); if (chalNote) chalNote.textContent = t && (await copyText(t)) ? "Winner post copied." : "Could not copy the post."; }
+    catch (e) { if (chalNote) chalNote.textContent = errMsg(e); }
+  }
+  let chalOpener: HTMLElement | null = null;
+  function closeChallenge(restoreFocus = true) {
+    if (!chalBody) return;
+    chalBody = null; chalNote = null; clear(chalHost); document.body.classList.remove("noscroll");
+    if (restoreFocus) chalOpener?.focus?.();
+  }
+  function openChallenge() {
+    closeChallenge(false);
+    chalOpener = document.activeElement as HTMLElement | null;
+    chalBody = h("div", { class: "chal-body" });
+    const closeB2 = h("button", { class: "iconbtn", "aria-label": "Close", onclick: () => closeChallenge() }, icon("close"));
+    const sheet = h("div", { class: "sheet chal-sheet", id: "chalSheet", role: "dialog", "aria-modal": "true", "aria-label": "Daily challenge" },
+      h("div", { class: "sheet-grab", "aria-hidden": "true" }),
+      h("div", { class: "sheet-h" }, h("h3", { class: "chal-h" }, icon("trophy", 20), "Daily challenge"), closeB2), chalBody);
+    chalHost.append(h("div", { class: "sheet-back", onclick: () => closeChallenge() }), sheet);
+    sheet.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeChallenge(); });
+    document.body.classList.add("noscroll");
+    paintChallenge();
+    closeB2.focus();
+    void Promise.all([loadChallenge(), paperApi.challengeHistory(7).then((d) => { chalHist = asArr(d.history); }).catch(() => { chalHist = []; })]).then(() => paintChallenge());
+  }
+  window.setInterval(() => { if (chal) paintBanner(); }, 20_000);
+
   // market list (home screen, and the full-screen sheet): search, filter chips, rows
   const search = h("input", { id: "pSearch", type: "search", placeholder: "Search by symbol or mint", "aria-label": "Search paper markets by mint or symbol", autocomplete: "off", autocapitalize: "off", spellcheck: "false", oninput: () => { drawList(); queueSearch(); } }) as HTMLInputElement;
   const CHIPS = [["all", "All"], ["meme", "Memecoins"], ["major", "Majors"], ["ringside", "Ringside"]] as const;
@@ -277,7 +413,7 @@ export function createPaperUi(deps: PaperDeps) {
   const chipBtns = CHIPS.map(([id, label]) => h("button", { class: "chip", "aria-pressed": String(id === chip), "data-chip": id, onclick: () => { chip = id; for (const b of chipBtns) b.setAttribute("aria-pressed", String(b.getAttribute("data-chip") === chip)); void runSearch(); } }, label));
   const results = h("div", { class: "mrows", role: "list" });
   const listView = h("div", { class: "mlist" }, h("div", { class: "msearch" }, h("div", { class: "sfield" }, icon("search", 18), search), h("div", { class: "chips scrollless" }, ...chipBtns)), results);
-  const homeSlot = h("div", { class: "home" }, acctHome, h("div", { class: "home-h" }, h("h2", null, "Markets"), h("span", { class: "muted small" }, "Paper perps")), listView);
+  const homeSlot = h("div", { class: "home" }, chalBanner, acctHome, h("div", { class: "home-h" }, h("h2", null, "Markets"), h("span", { class: "muted small" }, "Paper perps")), listView);
   let searchTimer: number | undefined, searchSeq = 0, lastList: Json[] = [], rowEls = new Map<string, { price: HTMLElement; chg: HTMLElement }>(), lastKeys = "";
   function queueSearch() { window.clearTimeout(searchTimer); searchTimer = window.setTimeout(() => void runSearch(), 250); }
   const chipOk = (m: Json): boolean => (chip === "all" ? true : chip === "major" ? m.hyperliquid === true : chip === "meme" ? m.hyperliquid !== true : m.hyperliquid !== true && m.external !== true);
@@ -383,7 +519,7 @@ export function createPaperUi(deps: PaperDeps) {
       h("p", { class: "note" }, "Simulated fills at the engine's price, with no wallet signature or transaction. Orders outside your slippage limit are refused and nothing is taken."));
   const marketView = h("div", { class: "mview" }, marketHead, chartCard, aboutCard, acctTicket, topupBox, tkCard, actionBar);
   form.append(homeSlot, marketView);
-  ticket.append(gateBox, form, sheetEl);
+  ticket.append(gateBox, form, sheetEl, chalHost);
   window.addEventListener("resize", () => { if (visible) drawChartNow(); });
 
   const mySide = () => asArr(account?.positions).find((p) => p.mint === marketMint && p.side === side) ?? null;
@@ -456,6 +592,8 @@ export function createPaperUi(deps: PaperDeps) {
     gateBox.hidden = !gateBox.childElementCount;
     form.hidden = false;
     try { drawTicketBody(); } finally { lockTicket(ok); }
+    const who = ok ? signer.address() : "";
+    if (who !== chalWho) { chalWho = who; void loadChallenge(); }
   }
   const PREVIEW_NOTE = "Preview: connect a wallet to place paper trades.";
   /** Locks the ticket for a signed-out visitor: its fields are inert and the primary button says what to do instead. */
@@ -827,11 +965,12 @@ export function createPaperUi(deps: PaperDeps) {
     const wantLb = section !== "vault", wantVault = section !== "leaders";
     const [lp, stats, board, acc, seasons] = await Promise.all([
       wantVault ? paperApi.lp() : Promise.resolve({} as Json), wantVault ? paperApi.stats() : Promise.resolve({} as Json),
-      wantLb ? paperApi.leaderboard(lbMetric, lbSeason).catch(() => paperApi.leaderboard(lbMetric, "all")) : Promise.resolve({} as Json),
+      wantLb && !(anon && lbMetric === "invites") ? paperApi.leaderboard(lbMetric, lbSeason).catch(() => paperApi.leaderboard(lbMetric, "all")) : Promise.resolve({} as Json),
       anon ? Promise.resolve({} as Json) : paperApi.account(), wantLb ? paperApi.seasons().catch(() => ({}) as Json) : Promise.resolve({} as Json)]);
     if (!live()) return;
     if (wantVault && !anon) box.append(h("div", { class: "strip pt-card flat" }, stripCell("Equity", fmtUsd(acc.equity), "equity"), stripCell("Cash", fmtUsd(acc.cash), "cash"), stripCell("PnL", h("span", { class: cls(acc.pnl) }, fmtSigned(acc.pnl)), "pnl")));
     box.append(out);
+    if (wantLb && !anon) box.append(inviteCard());
 
     if (wantVault) {
       const v: Json = lp.vault ?? {}, w: Json | null = lp.withdrawal ?? null;
@@ -878,8 +1017,13 @@ export function createPaperUi(deps: PaperDeps) {
       paintCountdown();
       const cdTimer = window.setInterval(() => { if (!live() || !countdown.isConnected) window.clearInterval(cdTimer); else paintCountdown(); }, 1000);
       const rows = asArr(board.leaders);
+      const invites = lbMetric === "invites";
       const rowEl = (r: Json) => {
         const name = str(r.displayName) || shortAddr(str(r.wallet)), roi = Number(r.roiBps) / 100, mine = !!board.me && r.wallet === signer.address();
+        if (invites) return h("div", { class: `lrow${mine ? " mine" : ""}${Number(r.rank) <= 3 ? ` top${r.rank}` : ""}`, "data-invite-row": "" },
+          h("span", { class: "lrank mono" }, String(r.rank)), tokenAvatar(name, 38),
+          h("span", { class: "ln" }, h("b", null, name), h("span", { class: "muted small" }, `${r.invited} invited`)),
+          h("span", { class: "lr" }, h("b", { class: "mono big up" }, `${r.activeInvites} active`), h("span", { class: `mono small ${cls(r.pnl)}` }, `${fmtSigned(r.pnl)} USDC`)));
         return h("div", { class: `lrow${mine ? " mine" : ""}${Number(r.rank) <= 3 ? ` top${r.rank}` : ""}` },
           h("span", { class: "lrank mono" }, String(r.rank)), tokenAvatar(name, 38),
           h("span", { class: "ln" }, h("b", null, name), h("span", { class: "muted small" }, `Win ${fmtPct(Number(r.winRate) * 100, 0)} · ${r.trades} trades`)),
@@ -887,11 +1031,13 @@ export function createPaperUi(deps: PaperDeps) {
       };
       const me = board.me as Json | undefined, myRank = me ? rows.find((r) => r.wallet === signer.address())?.rank : undefined;
       box.append(h("div", { class: "card pt-card lb" }, h("div", { class: "phead" }, h("h3", null, "Paper leaderboard"), paperBadge()),
-        countdown, seg(["pnl", "roi", "winrate"], lbMetric, (s) => { lbMetric = s; }, { pnl: "PnL", roi: "ROI", winrate: "Win rate" }), seg(seasonOpts, lbSeason, (s) => { lbSeason = s; }, seasonLabels),
+        countdown, seg(["pnl", "roi", "invites"], lbMetric, (s) => { lbMetric = s; }, { pnl: "PnL", roi: "ROI", invites: "Invites" }), seg(seasonOpts, lbSeason, (s) => { lbSeason = s; }, seasonLabels),
         h("p", { class: "muted small" }, board.season !== "all" && board.current ? "Accounts are not reset; seasons only scope this board." : ""),
-        rows.length ? h("div", { class: "lrows" }, ...rows.map(rowEl)) : h("p", { class: "muted empty" }, `No ranked paper traders yet (minimum ${board.minTrades ?? 3} closed trades).`),
+        anon && invites ? h("div", { class: "inv-gate", "data-invites-gate": "" }, h("p", { class: "muted" }, "The invites ranking is for signed-in players. Connect a wallet to see it and get your own invite link."), h("button", { class: "primary wide", onclick: () => void needWallet() }, signer.address() ? "Sign in" : "Connect wallet"))
+        : rows.length ? h("div", { class: "lrows" }, ...rows.map(rowEl)) : h("p", { class: "muted empty" }, invites ? `No ranked inviters yet. A friend counts once they have closed ${board.minTrades ?? 3} paper trades.` : `No ranked paper traders yet (minimum ${board.minTrades ?? 3} closed trades).`),
         h("p", { class: "note" }, str(board.note))));
-      if (me) box.append(h("div", { class: "me-pin" }, h("span", { class: "k" }, "You"), h("b", { class: "mono" }, myRank ? `#${myRank}` : "Unranked"), h("span", { class: "grow" }), h("b", { class: `mono ${cls(Number(me.roiBps))}` }, pctText(Number(me.roiBps) / 100, 1)), h("span", { class: `mono small ${cls(me.pnl)}` }, `${fmtSigned(me.pnl)} USDC · ${me.trades} trades`)));
+      if (me && invites) box.append(h("div", { class: "me-pin" }, h("span", { class: "k" }, "You"), h("b", { class: "mono" }, myRank ? `#${myRank}` : "Unranked"), h("span", { class: "grow" }), h("b", { class: "mono" }, `${me.activeInvites} active`), h("span", { class: "mono small muted" }, `${me.invited} invited`)));
+      else if (me) box.append(h("div", { class: "me-pin" }, h("span", { class: "k" }, "You"), h("b", { class: "mono" }, myRank ? `#${myRank}` : "Unranked"), h("span", { class: "grow" }), h("b", { class: `mono ${cls(Number(me.roiBps))}` }, pctText(Number(me.roiBps) / 100, 1)), h("span", { class: `mono small ${cls(me.pnl)}` }, `${fmtSigned(me.pnl)} USDC · ${me.trades} trades`)));
     }
 
     if (wantVault) {
@@ -912,7 +1058,7 @@ export function createPaperUi(deps: PaperDeps) {
   }
 
   return {
-    ticket, posCard, tabView, refresh, mintChanged,
+    ticket, posCard, tabView, refresh, mintChanged, inviteCard,
     start() { loop(); window.clearInterval(mTimer); mTimer = window.setInterval(() => void pollMarket(), 3_000); },
     setVisible(v: boolean) { visible = v; ticket.hidden = !v; if (v) { drawAccount(); drawTicket(); void refresh(); } },
     get visible() { return visible; },

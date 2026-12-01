@@ -8,10 +8,14 @@
 import "./polyfills";
 import { createPaperUi, icon, paperBadge } from "./paper/ui";
 import { probePaper } from "./paper/api";
-import { clearToken, type Signer } from "./social/auth";
+import { clearToken, signedIn, type Signer } from "./social/auth";
+import { captureRefFromUrl, pendingRef } from "./social/ref";
+import { withRef } from "../src/growth/refcode";
 import { clear, h, shortAddr } from "./social/dom";
 import { guardTx } from "./social/config";
 import { INSTALL_LINKS, canUseMwa, isMobileUA, openInLinks, pageUrl } from "../src/walletlinks";
+
+captureRefFromUrl(); // a ?ref= invite code is kept for the next sign-in and removed from the address bar; the page never shows whether it was valid
 
 const $ = (id: string) => document.getElementById(id)!;
 const root = document.documentElement;
@@ -80,13 +84,15 @@ function drawPrompt(msg = "") {
 // ---------------------------------------------------------------------------
 // No wallet found: on a phone, open the page inside a wallet app; on a desktop, install an extension.
 // ---------------------------------------------------------------------------
+/** The page address handed to a wallet app: the same page, plus a pending invite code (the wallet's in-app browser has its own storage). */
+const walletLoc = () => ({ origin: location.origin, pathname: location.pathname, search: withRef(location.search, pendingRef()) });
 const WORKS_WITH = "Works with Phantom, Solflare, Backpack, Jupiter, OKX and any Wallet Standard wallet.";
 
 function noWalletHelp(): HTMLElement {
   const box = h("div", { id: "noWallet", style: "margin-top:8px" });
   if (isMobileUA(navigator.userAgent)) {
     box.append(h("p", { style: "margin:0 0 4px" }, "Open this page in your wallet app:"));
-    for (const l of openInLinks(location)) box.append(h("a", { class: "open-in btn wide", href: l.href, rel: "noopener noreferrer" }, `Open in ${l.name}`));
+    for (const l of openInLinks(walletLoc())) box.append(h("a", { class: "open-in btn wide", href: l.href, rel: "noopener noreferrer" }, `Open in ${l.name}`));
     box.append(jupiterRow());
   } else {
     box.append(h("p", { style: "margin:0 0 4px" }, "Install a Solana wallet extension, then refresh:"));
@@ -98,7 +104,7 @@ function noWalletHelp(): HTMLElement {
 
 /** Jupiter Mobile has no browse deeplink: copy the address and paste it into its in-app browser. */
 function jupiterRow(): HTMLElement {
-  const addr = pageUrl(location);
+  const addr = pageUrl(walletLoc());
   const input = h("input", { type: "text", readonly: true, value: addr, "aria-label": "This page's address", style: "margin-top:6px" }) as HTMLInputElement;
   const note = h("span", { class: "muted", role: "status" });
   const copy = h("button", { class: "wide", style: "margin-top:6px", onclick: () => void copyAddr(addr, input, note) }, "Copy link");
@@ -181,7 +187,29 @@ const tabs = $("tabs");
 const TABS: [View, string][] = [["trade", "Trade"], ["positions", "Positions"], ["leaders", "Leaders"], ["vault", "Vault"]];
 const posBadge = h("span", { class: "badge", hidden: true });
 for (const [id, label] of TABS) tabs.append(h("button", { "data-tab": id, "aria-pressed": "false", onclick: () => show(id) }, icon(id, 22), h("span", null, label), id === "positions" ? posBadge : null));
-function paintBadge() { const n = paperUi.positionCount; posBadge.textContent = String(n); posBadge.hidden = !n; }
+function paintBadge() { const n = paperUi.positionCount; posBadge.textContent = String(n); posBadge.hidden = !n; acctBtn.hidden = !(external && signedIn(signer)); }
+
+// Account menu (signed in): the wallet, the invite card and disconnect, in a bottom sheet.
+const acctBtn = $("acctBtn") as HTMLButtonElement;
+acctBtn.append(icon("user", 20));
+const acctHost = h("div", null);
+document.body.append(acctHost);
+function closeAcct() { clear(acctHost); document.body.classList.remove("noscroll"); acctBtn.focus(); }
+acctBtn.addEventListener("click", () => {
+  if (!external) return;
+  const x = h("button", { class: "iconbtn", "aria-label": "Close", onclick: closeAcct }, icon("close"));
+  const sheet = h("div", { class: "sheet acct-sheet", id: "acctSheet", role: "dialog", "aria-modal": "true", "aria-label": "Account" },
+    h("div", { class: "sheet-grab", "aria-hidden": "true" }),
+    h("div", { class: "sheet-h" }, h("h3", null, "Account"), x),
+    h("p", { class: "muted small mono" }, `${external.wallet.name} · ${shortAddr(external.account.address)}`),
+    paperUi.inviteCard(),
+    h("button", { class: "wide", onclick: () => { closeAcct(); disconnect(); } }, "Disconnect"));
+  sheet.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeAcct(); });
+  clear(acctHost);
+  acctHost.append(h("div", { class: "sheet-back", onclick: closeAcct }), sheet);
+  document.body.classList.add("noscroll");
+  x.focus();
+});
 function show(v: View) {
   view = v;
   const onTrade = v === "trade" || v === "positions";

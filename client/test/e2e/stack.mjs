@@ -11,6 +11,7 @@ import { createSocialServer } from "../../dist/social/server.js";
 import { SocialStore } from "../../dist/social/store.js";
 import { PaperStore } from "../../dist/paper/store.js";
 import { PaperService } from "../../dist/paper/service.js";
+import { createGrowth } from "../../dist/growth/routes.js";
 import { createPaperHandler } from "../../dist/paper/routes.js";
 import { PriceCache } from "../../dist/paper/prices.js";
 import { TokenInfoService } from "../../dist/paper/tokeninfo.js";
@@ -98,14 +99,16 @@ export async function startStack(app, o = {}) {
   });
   await new Promise((r) => web.listen(0, "127.0.0.1", r));
   const host = `127.0.0.1:${web.address().port}`;
-  social = createSocialServer({ store, secret: "s".repeat(40), domain: host, now, ipRateLimit: false, authRateLimit: false, userRateLimit: false, paperWriteRateLimit: false, corsOrigins: [`http://${host}`], paper: createPaperHandler(svc) });
+  // Growth (invites, daily challenge) runs on the real clock: sessions and first_seen use it too. o.adminWallets feeds PAPER_ADMIN_WALLETS.
+  const growth = createGrowth({ store, secret: "s".repeat(40), domain: host, tz: o.tz, adminWallets: o.adminWallets ?? [] });
+  social = createSocialServer({ store, growth, secret: "s".repeat(40), domain: host, now, ipRateLimit: false, authRateLimit: false, userRateLimit: false, paperWriteRateLimit: false, corsOrigins: [`http://${host}`], paper: createPaperHandler(svc) });
   await new Promise((r) => social.listen(0, "127.0.0.1", r));
 
   const crank = async (n = 1, ms = 5_000) => { for (let i = 0; i < n; i++) { t += ms; fake.slot += BigInt(Math.round(ms / 400)); await svc.crank(); } };
   await svc.crank(); svc.markets({}); await tokenInfo.idle();
   await crank(63); await svc.backfillIdle(); // Hyperliquid's TWAP needs ~5 minutes of samples before a market is tradable
   return {
-    url: `http://${host}/`, host, svc, fake, crank, now, tokenInfo,
+    url: `http://${host}/`, host, svc, store, growth, ps: new PaperStore(store), fake, crank, now, tokenInfo,
     hl: { set: (name, mark) => { hlState[name] = mark; } },
     mints,
     async close() { web.closeAllConnections(); web.close(); social.closeAllConnections(); social.close(); store.close(); },

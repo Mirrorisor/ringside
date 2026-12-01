@@ -7,14 +7,14 @@ export class PaperApiError extends Error {
 }
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
-async function call(path: string, opts: { method?: string; body?: unknown } = {}): Promise<Json> {
+async function call(path: string, opts: { method?: string; body?: unknown; root?: string } = {}): Promise<Json> {
   const headers: Record<string, string> = {};
   if (opts.body !== undefined) headers["content-type"] = "application/json";
   const token = getToken("social");
   if (token) headers.authorization = `Bearer ${token}`;
   let res: Response;
   try {
-    res = await fetch(`${SOCIAL}/paper${path}`, { method: opts.method ?? "GET", headers, signal: AbortSignal.timeout(20_000), body: opts.body === undefined ? undefined : JSON.stringify(opts.body) });
+    res = await fetch(`${SOCIAL}${opts.root ?? "/paper"}${path}`, { method: opts.method ?? "GET", headers, signal: AbortSignal.timeout(20_000), body: opts.body === undefined ? undefined : JSON.stringify(opts.body) });
   } catch { throw new PaperApiError("Paper service unreachable. Check your connection and try again.", 0); }
   const text = await res.text();
   let data: Json = {};
@@ -55,6 +55,14 @@ export const paperApi = {
   leaderboard: (metric: string, season: string) => call(`/leaderboard?metric=${enc(metric)}&season=${enc(season)}&limit=50`),
   seasons: () => call("/seasons"),
   stats: () => call("/stats"),
+  /** Growth: the caller's invite link and counts (sign-in required). */
+  invite: () => call("/invite", { root: "/social" }),
+  /** Today's daily challenge with its top 10 (public; adds `me` when signed in). */
+  challenge: () => call("/challenge"),
+  /** Winners of the previous days, most recent first (public). */
+  challengeHistory: (days = 7) => call(`/challenge/history?days=${days}`),
+  /** The ready-to-post winner text for a finished day. Admin wallets only: everyone else gets 403. */
+  challengePost: (date: string) => call(`/challenge/post?date=${enc(date)}`),
 };
 
 /**

@@ -278,6 +278,29 @@ html.paper-only{color-scheme:dark;--bg:#0b0d10;--panel:#12161b;--ink:#eef1f4;--s
   .paper-only .pb-l,.paper-only .phead .pbadge,.paper-only .hide-m{display:none}
   .paper-only .ponly{font-size:11px;padding:5px 10px}
 }
+
+/* ---- growth: challenge banner and sheet, invite card, invites board ---- */
+.chal{display:flex;align-items:center;gap:12px;width:100%;min-height:56px;padding:8px 12px;margin:2px 0 10px;text-align:left;font-weight:400;border-radius:14px;border:1px solid color-mix(in srgb,#ffd166 30%,var(--line));background:linear-gradient(90deg,color-mix(in srgb,#ffd166 10%,var(--panel)),var(--panel))}
+.paper-only button.chal{background:linear-gradient(90deg,color-mix(in srgb,#ffd166 10%,var(--panel)),var(--panel));border-color:color-mix(in srgb,#ffd166 30%,var(--line));min-height:56px}
+.chal-ic{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;flex:none;border-radius:50%;background:#ffd16622;color:#ffd166}
+.chal-t{display:flex;flex-direction:column;min-width:0;flex:1}.chal-title{font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.chal-cd{white-space:nowrap}
+.chal-me{flex:none;font-weight:800;font-size:13px;color:var(--long);border:1px solid color-mix(in srgb,var(--long) 40%,transparent);background:color-mix(in srgb,var(--long) 10%,transparent);border-radius:999px;padding:2px 10px}
+.chal-go{flex:none;color:var(--soft);display:inline-flex}
+.chal-h{display:flex;align-items:center;gap:8px;color:#ffd166}.chal-h svg{flex:none}.chal-sheet .sheet-h h3{margin:0}.chal-sheet .sheet-h .iconbtn{margin-inline-start:auto}
+.chal-name{margin:0;font-size:16px;text-transform:none;letter-spacing:0;color:var(--ink)}.chal-rule{margin:0;line-height:1.45}.chal-body{display:grid;gap:10px}
+.chal-body h4{margin:6px 0 0}.chal-body .lrow{padding:8px 4px}
+.chal-pin,.paper-only .chal-pin{position:sticky;bottom:0;box-shadow:none;background:var(--panel)}.chal-pin button{width:100%}
+.hrow{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:8px;align-items:center;padding:10px 4px;border-bottom:1px solid var(--line)}
+.hrow .hmain{display:flex;flex-direction:column;min-width:0}.hrow .hmain b,.hrow .hmain span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hrow button{grid-column:1/-1;justify-self:start}
+.inv{display:grid;gap:10px;margin-bottom:12px}.inv h3{margin:0}.inv p{margin:0}
+.inv-link{width:100%;font-size:13px;min-height:44px}
+.inv-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px}
+.inv-counts{font-size:13px;color:var(--soft)}
+.inv-gate{display:grid;gap:10px;padding:8px 0}.inv-gate p{margin:0}
+#acctBtn{width:44px;padding:0;flex:none}
+.paper-only .acct-sheet{gap:12px}
+@media(max-width:480px){.paper-only #connect{max-width:calc(100vw - 210px)}}
 </style>
 </head>
 <body>
@@ -289,6 +312,7 @@ html.paper-only{color-scheme:dark;--bg:#0b0d10;--panel:#12161b;--ink:#eef1f4;--s
     <span data-launch class="pill" title="Browser devnet wallet: launches tokens and buys on the curve">Wallet <b id="wAddr">…</b> · <b id="wSol">…</b></span>
     <span data-perps class="pill shield" title="Private trading account: trades perps through the relayer and never holds SOL">Trading acct <b id="tAddr">…</b> · <b id="tUsdc">…</b> · <b id="tSol">…</b></span>
     <button data-perps id="backup" title="Download the trading account's key; it holds your margin and lives only in this browser">Back up trading key</button>
+    <button id="acctBtn" class="iconbtn" aria-label="Account and invites" aria-haspopup="dialog" hidden></button>
     <button id="connect" title="Phantom, Backpack, Solflare or any Wallet Standard wallet">Connect wallet</button>
     <button data-launch id="faucet">Get test funds</button>
   </div>
