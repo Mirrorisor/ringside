@@ -54,8 +54,8 @@ export const social = {
     if (typeof d.message !== "string") throw new ApiError("Unexpected sign-in response.", 0);
     return { nonce: String(d.nonce ?? ""), message: d.message };
   },
-  verify: async (wallet: string, message: string, signature: string) => {
-    const d = obj(await call(SOCIAL, "/auth/verify", { method: "POST", body: { wallet, message, signature } }));
+  verify: async (wallet: string, message: string, signature: string, ref?: string) => {
+    const d = obj(await call(SOCIAL, "/auth/verify", { method: "POST", body: { wallet, message, signature, ...(ref ? { ref } : {}) } }));
     const t = obj(d.tokens);
     if (typeof t.social !== "string" || typeof t.copy !== "string" || typeof t.sponsor !== "string") throw new ApiError("Sign-in was refused.", 0);
     return { social: t.social, copy: t.copy, sponsor: t.sponsor } as Tokens;

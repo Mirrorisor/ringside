@@ -49,6 +49,9 @@ const WALLET_SCRIPT = (address) => `(() => {
   CanvasRenderingContext2D.prototype.fillText = function (t, ...r) { window.__cardText.push(String(t)); return ft.call(this, t, ...r); };
 })();`;
 
+// Expected, harmless failures the browser logs on its own: the reachability probe's 401 before sign-in, and the quiet admin probe's 403 for non-admin wallets.
+const quietExpected = (m) => (/status of 401/.test(m.text()) && /\/social\/paper\/status$/.test(m.location().url)) || (/status of 403/.test(m.text()) && /\/social\/paper\/challenge\/post/.test(m.location().url));
+
 /** A fresh browser context + page with a new test wallet, console / network watchers and no internet (fonts are stubbed). */
 export async function newSession(browser, stack, w, opts = {}) {
   // opts.noWallet: inject no wallet at all. opts.userAgent / opts.viewport / opts.isMobile / opts.hasTouch emulate a phone.
@@ -58,7 +61,7 @@ export async function newSession(browser, stack, w, opts = {}) {
   const page = await ctx.newPage();
   const errors = [], external = [];
   // The app's reachability probe (GET /paper/status) is allowed to get a 401 before sign-in; the browser logs that as a console error.
-  page.on("console", (m) => { if ((m.type() === "error" || m.type() === "warning") && !(/status of 401/.test(m.text()) && /\/social\/paper\/status$/.test(m.location().url))) errors.push(`${m.type()}: ${m.text()}`); });
+  page.on("console", (m) => { if ((m.type() === "error" || m.type() === "warning") && !quietExpected(m)) errors.push(`${m.type()}: ${m.text()}`); });
   page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
   await page.route((u) => u.host !== stack.host, (route) => { external.push(route.request().url()); return route.fulfill({ status: 200, contentType: "text/css", body: "" }); });
   return { ctx, page, errors, external, wallet: w.wallet, walletCalls: () => page.evaluate(() => window.__walletCalls) };

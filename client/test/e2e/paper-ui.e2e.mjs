@@ -329,12 +329,12 @@ test("no wallet on a phone in a WebView: Open-in buttons with encoded hrefs, Jup
   await noWalletSession({ userAgent: UA_ANDROID_WEBVIEW, viewport: PHONE, isMobile: true });
   const { page } = s;
   await s.ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(stack.url).origin }).catch(() => {});
-  await page.goto(stack.url + "x/a%23b?q=1&ref=evil");
+  await page.goto(stack.url + "x/a%23b?q=1&xref=evil");
   const box = page.locator("#noWallet");
   await box.getByText("Open this page in your wallet app:").waitFor({ timeout: TMO });
   const here = await page.evaluate(() => location.origin + location.pathname + location.search);
   const origin = new URL(stack.url).origin;
-  assert.equal(here, `${origin}/x/a%23b?q=1&ref=evil`);
+  assert.equal(here, `${origin}/x/a%23b?q=1&xref=evil`);
   const enc = encodeURIComponent(here), ref = encodeURIComponent(origin);
   assert.deepEqual(await hrefs("#noWallet a.open-in"), [
     `https://phantom.app/ul/browse/${enc}?ref=${ref}`,
@@ -477,7 +477,7 @@ test("signed out: Positions asks to connect, Leaders shows the public board, Vau
   await page.locator("#vaultConnect").getByRole("button", { name: "Connect wallet" }).click();
   await page.getByRole("button", { name: /^Sign in as/ }).waitFor({ timeout: TMO }).catch(() => {});
   const paths = [...new Set(reqs.map((r) => new URL(r.url()).pathname.replace(/\/markets\/[^/]+$/, "/markets/:id")))].sort();
-  assert.ok(paths.every((p) => /\/paper\/(status|markets|markets\/:id|leaderboard|seasons|account|orders|trades|lp|stats)$/.test(p)), paths.join(", "));
+  assert.ok(paths.every((p) => /\/paper\/(status|markets|markets\/:id|leaderboard|seasons|account|orders|trades|lp|stats|challenge|challenge\/history)$/.test(p)), paths.join(", "));
   assert.ok(reqs.filter((r) => /\/paper\/(markets|leaderboard|seasons)/.test(r.url())).every((r) => !r.headers().authorization), "the public calls carry no token");
   await finish();
 });
@@ -599,5 +599,266 @@ test("phone 390px: no horizontal overflow in any state, primary action and tab b
   await page.getByRole("heading", { name: "Paper stats" }).scrollIntoViewIfNeeded();
   await overflow("vault, stats");
   assert.equal(await page.locator("#social table").count(), 0, "no tables on a phone");
+  await finish();
+});
+
+// -------------------------------------------------------------------------------------------------------------------
+// Growth: invite links and the daily challenge
+import { b58 } from "../paper-harness.mjs";
+const PHONE_SESSION = { userAgent: UA_IPHONE, viewport: { width: 390, height: 844 }, isMobile: true };
+/** A signed-in API client for a wallet, through the app's own /social proxy. */
+async function apiLogin(w) {
+  const post = (path, body) => fetch(`${stack.url}social${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json());
+  const n = await post("/auth/nonce", { wallet: w.wallet });
+  const v = await post("/auth/verify", { wallet: w.wallet, message: n.message, signature: b58(w.sign(n.message)) });
+  return { token: v.token, get: (path) => fetch(`${stack.url}social${path}`, { headers: { authorization: `Bearer ${v.token}` } }).then((r) => r.json()) };
+}
+const nowSec = () => Math.floor(Date.now() / 1000);
+/** Four winning closed trades for a wallet (BTC and a memecoin, long and short, 1x), so every challenge of the rotation ranks it. */
+function winTrades(wallet, pnl, ts = nowSec()) {
+  for (const [mint, side] of [["hl:BTC", 0], ["hl:BTC", 1], ["hl:DOGE", 0], ["hl:DOGE", 1]]) stack.ps.addTrade({ ts, wallet, mint, kind: "close", side, sizeUsd: 100_000_000n, collateral: 100_000_000n, px: 1n, mark: 1n, fee: 0n, payout: BigInt(100 + pnl) * 1_000_000n, pnl: BigInt(pnl) * 1_000_000n, basis: 100_000_000n });
+}
+const noOverflow = async (page, state) => {
+  await page.waitForTimeout(250);
+  const m = await page.evaluate(() => ({ sw: document.scrollingElement.scrollWidth, iw: window.innerWidth }));
+  assert.ok(m.sw <= m.iw, `${state}: horizontal overflow (scrollWidth ${m.sw} > innerWidth ${m.iw})`);
+};
+const connectAndSignIn = async (page) => {
+  await page.getByRole("button", { name: "Connect wallet", exact: true }).first().click();
+  await page.getByRole("button", { name: /^Sign in as/ }).click();
+  await page.locator("#paperTicket [data-acct=cash]").first().getByText(/\d/).waitFor({ timeout: TMO });
+};
+
+test("referral: ?ref= is kept, stripped from the address bar, sent on the first sign-in and creates the referral; the page never says whether it was valid", async () => {
+  const referrer = await apiLogin(newWallet());
+  const { code } = await referrer.get("/social/invite");
+  assert.match(code, /^[0-9A-Z]{8}$/);
+  const { page } = s;
+  await page.goto(`${stack.url}?ref=${code.toLowerCase()}&utm=1#top`);
+  await page.getByRole("button", { name: "Connect wallet" }).waitFor({ timeout: TMO });
+  assert.equal(await page.evaluate(() => location.search + location.hash), "?utm=1#top", "ref removed, the rest of the URL kept");
+  assert.equal(await page.evaluate(() => sessionStorage.getItem("ringside.ref")), code);
+  await page.reload(); // the address no longer carries it, the session does
+  await connectAndSignIn(page);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem("ringside.ref")), null, "used once, then forgotten");
+  assert.equal((await referrer.get("/social/invite")).invited, 1, "the server linked this wallet to the referrer");
+  assert.equal(await page.getByText(/referr|invalid code|invite code/i).count(), 0, "nothing on the page reveals the code's outcome");
+  await finish();
+});
+
+test("referral: a phone without a wallet gets open-in-wallet links that carry the invite code (the wallet's browser has its own storage)", async () => {
+  const referrer = await apiLogin(newWallet());
+  const { code } = await referrer.get("/social/invite");
+  await noWalletSession({ userAgent: UA_ANDROID_WEBVIEW, viewport: PHONE, isMobile: true });
+  await s.page.goto(`${stack.url}?ref=${code}`);
+  await s.page.locator("#noWallet").getByText("Open this page in your wallet app:").waitFor({ timeout: TMO });
+  assert.equal(await s.page.evaluate(() => location.search), "");
+  const links = await hrefs("#noWallet a.open-in");
+  const here = `${new URL(stack.url).origin}/?ref=${code}`;
+  assert.equal(links.length, 3);
+  for (const l of links) assert.ok(l.includes(encodeURIComponent(here)), l);
+  assert.equal(await s.page.locator("#jupiterRow input").inputValue(), here);
+  await finish();
+});
+
+test("referral: an invalid or unknown ?ref= is stripped silently and sign-in works as usual", async () => {
+  const { page } = s;
+  await page.goto(`${stack.url}?ref=not-a-code`);
+  await page.getByRole("button", { name: "Connect wallet" }).waitFor({ timeout: TMO });
+  assert.equal(await page.evaluate(() => location.search), "");
+  assert.equal(await page.evaluate(() => sessionStorage.getItem("ringside.ref")), null);
+  await page.goto(`${stack.url}?ref=ZZZZZZZZ`); // well-formed but nobody's
+  await page.getByRole("button", { name: "Connect wallet" }).waitFor({ timeout: TMO });
+  assert.equal(await page.evaluate(() => location.search), "");
+  await connectAndSignIn(page);
+  assert.equal(await page.getByText(/ZZZZZZZZ|invalid|unknown code/i).count(), 0);
+  await finish();
+});
+
+test("invite card: Leaders tab and account menu, Copy (clipboard and fallback), Share (system sheet or X intent), counts", async () => {
+  await s.ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(stack.url).origin });
+  const { page } = s;
+  await signIn();
+  await page.getByRole("button", { name: "Leaders", exact: true }).click();
+  const card = page.locator("#social [data-invite]");
+  await card.getByRole("heading", { name: "Invite friends" }).waitFor({ timeout: TMO });
+  const link = await card.locator("input").inputValue();
+  assert.match(link, /\/\?ref=[0-9A-Z]{8}$/);
+  assert.equal((await card.locator("[data-invite-counts]").innerText()).trim(), "Invited 0 · Active 0 (3+ trades)");
+  await card.getByRole("button", { name: "Copy" }).click();
+  await card.getByText("Link copied.").waitFor({ timeout: TMO });
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), link);
+  // fallback: the async clipboard is refused (insecure origin / no permission), the hidden-textarea path still copies
+  await page.evaluate(() => navigator.clipboard.writeText("something else"));
+  await page.evaluate(() => { navigator.clipboard.writeText = () => Promise.reject(new Error("denied")); });
+  await card.getByRole("button", { name: "Copy" }).click();
+  await page.waitForTimeout(400); // the fallback is synchronous after the rejected write
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), link, "execCommand fallback copied the link");
+  // Share without navigator.share: an X intent with our own text, URL-encoded, in a new window
+  await page.evaluate(() => { Object.defineProperty(navigator, "share", { value: undefined, configurable: true }); window.__opened = []; window.open = (...a) => { window.__opened.push(a); return null; }; });
+  await card.getByRole("button", { name: "Share" }).click();
+  const [[opened, , features]] = await page.evaluate(() => window.__opened);
+  const u = new URL(opened);
+  assert.equal(u.origin + u.pathname, "https://x.com/intent/post");
+  assert.equal(u.searchParams.get("text"), `Paper-trade memecoin perps with me on Ringside — free, no real money. ${link}`);
+  assert.match(opened, /text=Paper-trade%20memecoin/);
+  assert.match(features, /noopener/);
+  // Share with navigator.share: the system sheet gets our text and the link; cancelling it is silent
+  await page.evaluate(() => { window.__shared = []; Object.defineProperty(navigator, "share", { value: async (d) => { window.__shared.push(d); throw new DOMException("cancelled", "AbortError"); }, configurable: true }); window.__opened = []; });
+  await card.getByRole("button", { name: "Share" }).click();
+  await page.waitForFunction(() => window.__shared.length === 1);
+  assert.deepEqual(await page.evaluate(() => [window.__shared[0].url, window.__opened.length]), [link, 0]);
+  // the account menu holds the same card, and disconnect
+  await page.locator("#acctBtn").click();
+  const menu = page.locator("#acctSheet");
+  await menu.locator("[data-invite] input").waitFor({ timeout: TMO });
+  await page.waitForFunction(() => document.querySelector("#acctSheet [data-invite] input").value.length > 0);
+  assert.equal(await menu.locator("[data-invite] input").inputValue(), link);
+  await menu.getByRole("button", { name: "Disconnect" }).click();
+  await page.getByRole("button", { name: "Connect wallet" }).first().waitFor({ timeout: TMO });
+  assert.equal(await page.locator("#acctBtn").isVisible(), false);
+  await finish();
+});
+
+test("challenge banner: signed out it shows the title and a countdown; the sheet has the rule, top 10, yesterday's winners and a connect button", async () => {
+  const rivals = [newWallet().wallet, newWallet().wallet];
+  winTrades(rivals[0], 30); winTrades(rivals[1], 20); winTrades(rivals[0], 40, nowSec() - 86_400);
+  const { page } = s;
+  await open();
+  const banner = page.locator("#chalBanner");
+  await banner.waitFor({ state: "visible", timeout: TMO });
+  assert.equal(await banner.locator("svg").first().getAttribute("stroke"), "currentColor", "an inline stroke icon");
+  const cd = await banner.locator("[role=timer]").innerText();
+  assert.match(cd, /^ends in (\d+h \d+m|\d+m|<1m)$/);
+  assert.ok((await banner.locator(".chal-title").innerText()).length > 5);
+  assert.equal(await banner.locator(".chal-me").isVisible(), false);
+  await banner.click();
+  const sheet = page.locator("#chalSheet");
+  await sheet.getByRole("heading", { name: "Daily challenge" }).waitFor({ timeout: TMO });
+  await sheet.locator("[data-chal-row]").first().waitFor({ timeout: TMO });
+  assert.equal(await sheet.locator("[data-chal-row]").count(), 2);
+  assert.match(await sheet.locator(".chal-rule").innerText(), /Paper trading only/);
+  assert.match(await sheet.locator("[role=timer]").first().innerText(), /^Ends in /);
+  await sheet.getByRole("heading", { name: "Yesterday's winners" }).waitFor();
+  await sheet.locator("[data-chal-day]").first().getByText("Yesterday").waitFor({ timeout: TMO });
+  assert.match(await sheet.locator("[data-chal-day]").first().innerText(), /\+/);
+  assert.equal(await sheet.getByRole("button", { name: "Copy winner post" }).count(), 0);
+  await sheet.getByRole("button", { name: "Connect wallet to compete" }).waitFor();
+  await page.keyboard.press("Escape");
+  await sheet.waitFor({ state: "detached" });
+  await finish();
+});
+
+test("challenge banner: signed in it shows your rank, and the sheet pins it; non-admins never see the winner-post button", async () => {
+  const rivals = [newWallet().wallet, newWallet().wallet, newWallet().wallet];
+  winTrades(rivals[0], 50); winTrades(rivals[1], 40); winTrades(s.wallet, 30); winTrades(rivals[2], 10); winTrades(rivals[0], 60, nowSec() - 86_400);
+  const { page } = s;
+  await signIn();
+  const banner = page.locator("#chalBanner");
+  await banner.locator(".chal-me").getByText("#3 you").waitFor({ timeout: TMO });
+  assert.match(await banner.locator("[role=timer]").innerText(), /^ends in /);
+  await banner.click();
+  const sheet = page.locator("#chalSheet");
+  await sheet.locator("[data-chal-row]").nth(3).waitFor({ timeout: TMO });
+  assert.equal(await sheet.locator("[data-chal-row]").count(), 4);
+  assert.match(await sheet.locator("[data-chal-row].mine").innerText(), /^3\s+\S+[\s\S]*\(you\)/);
+  assert.match(await sheet.locator("[data-chal-me]").innerText(), /YOU\s+#3/);
+  assert.equal(await sheet.getByRole("button", { name: "Connect wallet to compete" }).count(), 0);
+  await sheet.locator("[data-chal-day]").first().waitFor({ timeout: TMO });
+  assert.equal(await sheet.getByRole("button", { name: "Copy winner post" }).count(), 0, "a non-admin sees nothing");
+  assert.equal(await sheet.getByText(/winner post/i).count(), 0);
+  await finish();
+});
+
+test("challenge: an admin wallet gets a Copy winner post button for yesterday, and it copies the post text", async () => {
+  const w = newWallet();
+  await s.ctx.close(); await stack.close();
+  stack = await startStack(app, { adminWallets: [w.wallet] });
+  s = await newSession(browser, stack, w);
+  await s.ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(stack.url).origin });
+  winTrades(newWallet().wallet, 25, nowSec() - 86_400);
+  const { page } = s;
+  await signIn();
+  await page.locator("#chalBanner").click();
+  const btn = page.locator("#chalSheet").getByRole("button", { name: "Copy winner post" });
+  await btn.waitFor({ timeout: TMO });
+  await btn.click();
+  await page.locator("#chalSheet").getByText("Winner post copied.").waitFor({ timeout: TMO });
+  const text = await page.evaluate(() => navigator.clipboard.readText());
+  assert.match(text, /^🏆 Ringside daily challenge — /);
+  assert.match(text, /Winner: .+ with \+/);
+  assert.ok(text.length < 280);
+  await finish();
+});
+
+test("leaders: PnL / ROI / Invites switcher; Invites asks signed-out visitors to connect, and ranks inviters once signed in", async () => {
+  const { page } = s;
+  await open();
+  await page.getByRole("button", { name: "Leaders", exact: true }).click();
+  const lb = page.locator("#social .card", { hasText: "Paper leaderboard" });
+  for (const n of ["PnL", "ROI", "Invites"]) await lb.getByRole("button", { name: n, exact: true }).waitFor({ timeout: TMO });
+  assert.equal(await lb.getByRole("button", { name: "Win rate" }).count(), 0);
+  assert.ok(await lb.getByRole("button", { name: /^Season \d+$|^Current$/ }).count() >= 1, "the season switcher stays");
+  assert.equal(await page.locator("#social [data-invite]").count(), 0, "no invite card signed out");
+  await lb.getByRole("button", { name: "Invites", exact: true }).click();
+  const gate = page.locator("#social [data-invites-gate]");
+  await gate.getByRole("button", { name: "Connect wallet" }).waitFor({ timeout: TMO });
+  assert.equal(await page.locator("#social .lrow").count(), 0);
+  // signed in: one referral that is counted and active (3 closed trades) makes this wallet's row
+  await page.getByRole("button", { name: "Trade", exact: true }).click();
+  await connectAndSignIn(page);
+  const friend = newWallet().wallet;
+  winTrades(friend, 5);
+  stack.store.database.prepare("INSERT INTO growth_referrals (referred, referrer, created_at, referred_first_seen, counted) VALUES (?, ?, ?, ?, 1)").run(friend, s.wallet, nowSec(), nowSec());
+  await page.getByRole("button", { name: "Leaders", exact: true }).click();
+  const lb2 = page.locator("#social .card", { hasText: "Paper leaderboard" });
+  await lb2.getByRole("button", { name: "Invites", exact: true }).click();
+  await lb2.getByRole("button", { name: "All time" }).click();
+  const row = page.locator("#social [data-invite-row]").first();
+  await row.waitFor({ timeout: TMO });
+  assert.match(await row.innerText(), /1 active/);
+  assert.match(await row.innerText(), /1 invited/);
+  assert.match(await page.locator("#social .me-pin").innerText(), /#1[\s\S]*1 active/);
+  await page.locator("#social [data-invite-counts]").getByText("Invited 1 · Active 1 (3+ trades)").waitFor({ timeout: TMO });
+  await finish();
+});
+
+test("phone 390px: no horizontal overflow in the banner, challenge sheet, invite card, account menu and invites tab", async () => {
+  await s.ctx.close();
+  s = await newSession(browser, stack, newWallet(), PHONE_SESSION);
+  winTrades(newWallet().wallet, 80); winTrades(newWallet().wallet, 20, nowSec() - 86_400);
+  const { page } = s;
+  await open();
+  await page.locator("#chalBanner").waitFor({ state: "visible", timeout: TMO });
+  await noOverflow(page, "home with the challenge banner, signed out");
+  await page.locator("#chalBanner").click();
+  await page.locator("#chalSheet [data-chal-row]").first().waitFor({ timeout: TMO });
+  await noOverflow(page, "challenge sheet, signed out");
+  const b = await page.locator("#chalSheet").boundingBox();
+  assert.ok(b.x >= 0 && b.x + b.width <= 390.5, `sheet fits the screen ${JSON.stringify(b)}`);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Leaders", exact: true }).click();
+  await page.getByRole("button", { name: "Invites", exact: true }).click();
+  await page.locator("[data-invites-gate]").waitFor({ timeout: TMO });
+  await noOverflow(page, "Invites tab, signed out");
+  await page.getByRole("button", { name: "Trade", exact: true }).click();
+  await connectAndSignIn(page);
+  await page.locator("#chalBanner .chal-cd").waitFor();
+  await noOverflow(page, "home with the banner, signed in");
+  await page.locator("#chalBanner").click();
+  await page.locator("#chalSheet [data-chal-me]").waitFor({ timeout: TMO });
+  await noOverflow(page, "challenge sheet, signed in");
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Leaders", exact: true }).click();
+  await page.locator("#social [data-invite-counts]").getByText(/^Invited 0/).waitFor({ timeout: TMO });
+  await noOverflow(page, "Leaders with the invite card");
+  await page.getByRole("button", { name: "Invites", exact: true }).click();
+  await page.locator("#social .lb").getByText(/No ranked inviters yet/).waitFor({ timeout: TMO });
+  await noOverflow(page, "Invites tab, signed in");
+  await page.locator("#acctBtn").click();
+  await page.locator("#acctSheet [data-invite] input").waitFor({ timeout: TMO });
+  await noOverflow(page, "account menu");
+  const hdr = await page.locator("header.top").evaluate((e) => ({ sw: e.scrollWidth, cw: e.clientWidth }));
+  assert.ok(hdr.sw <= hdr.cw, `header fits at 390px ${JSON.stringify(hdr)}`);
   await finish();
 });

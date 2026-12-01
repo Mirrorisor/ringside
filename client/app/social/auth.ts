@@ -1,4 +1,5 @@
 import { social } from "./api";
+import { forgetRef, pendingRef } from "./ref";
 import { checkSiwsMessage } from "../../src/appcheck";
 
 /** What main.ts gives us: the active signer (connected wallet, else the local devnet key). */
@@ -47,5 +48,6 @@ export async function signIn(s: Signer): Promise<void> {
   // Never sign a message another site could replay: it must name this site and this wallet, in the SIWS layout.
   checkSiwsMessage(message, { host: location.host, wallet });
   const sig = await s.signMessage(new TextEncoder().encode(message));
-  setTokens(await social.verify(wallet, message, b64(sig)), wallet);
+  setTokens(await social.verify(wallet, message, b64(sig), pendingRef() ?? undefined), wallet);
+  forgetRef(); // one attempt: the server only credits a wallet's first sign-in, and never says whether it did
 }
