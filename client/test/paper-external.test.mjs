@@ -302,21 +302,19 @@ test("discoverExternalPools: both venues, spaced requests, one per mint, capped,
   const [a, b, c, d] = Array.from({ length: 4 }, key);
   const pages = {
     pumpswap: gecko("pumpswap", [{ pool: a, mint: shared, name: "AAA / SOL", liq: "100000" }, { pool: b, mint: key(), name: "BBB / SOL", liq: "300000" }]),
-    "raydium-cp-swap": gecko("raydium-cp-swap", [{ pool: c, mint: shared, name: "AAA / SOL", liq: "200000" }, { pool: d, mint: key(), name: "DDD / SOL", liq: "70000" }]),
+    raydium: gecko("raydium", [{ pool: c, mint: shared, name: "AAA / SOL", liq: "200000" }, { pool: d, mint: key(), name: "DDD / SOL", liq: "70000" }]),
   };
   const fetchJson = async (u) => { urls.push(u); const p = pages[u.split("/dexes/")[1].split("/")[0]]; if (!p) throw new Error("GeckoTerminal answered 404"); return p; };
   const out = await discoverExternalPools({ minLiqUsd: 50_000, max: 3, fetchJson, sleep: async (ms) => { sleeps.push(ms); } });
   assert.deepEqual(urls, [
     "https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page=1",
-    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/raydium-cpmm/pools?page=1", // 404: the next candidate id is tried
-    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/raydium_cpmm/pools?page=1",
-    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/raydium-cp-swap/pools?page=1"]);
-  assert.deepEqual(sleeps, [2100, 2100, 2100]);
+    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/raydium/pools?page=1"]);
+  assert.deepEqual(sleeps, [2100]);
   assert.deepEqual(out.map((p) => p.pool), [b, c, d]); // by liquidity, the shared mint only once (its better pool)
   assert.deepEqual(out.map((p) => p.venue), ["pumpswap", "raydium-cpswap", "raydium-cpswap"]);
   assert.equal((await discoverExternalPools({ minLiqUsd: 0, max: 1, fetchJson, sleep: async () => {} })).length, 1);
   const logs = [];
-  const half = await discoverExternalPools({ minLiqUsd: 0, max: 10, sleep: async () => {}, log: (m) => logs.push(m), fetchJson: async (u) => { if (u.includes("pumpswap")) throw new Error("429"); return pages["raydium-cp-swap"]; } });
+  const half = await discoverExternalPools({ minLiqUsd: 0, max: 10, sleep: async () => {}, log: (m) => logs.push(m), fetchJson: async (u) => { if (u.includes("pumpswap")) throw new Error("429"); return pages.raydium; } });
   assert.equal(half.length, 2); assert.equal(logs.length, 1);
 });
 test("discovery only names pools: the source adds them, and prices still come from the RPC", async () => {
@@ -497,4 +495,18 @@ test("PumpSwap: price on vault + virtual_quote_reserves, caps on vault - protoco
   assert.equal(dp.quoteFees, 3n * SOL);
   const short = decodePumpSwapPool(pumpPool({ baseMint: bm, baseVault: bv, quoteVault: qv, len: 270 }));
   assert.equal(short.quoteFees, 0n); assert.equal(short.quotePriceAdjust, 0n);
+});
+test("a DISCOVERED pool that can never work is dropped (frees its slot, not re-added); a configured one stays and retries", async () => {
+  const w = world();
+  const good = w.pump(100n * SOL, 10n ** 12n);
+  const amm = w.pump(100n * SOL, 10n ** 12n); w.accounts.get(amm.pool).owner = key(); // e.g. a Raydium AMM v4 pool from GeckoTerminal's "raydium" list
+  const conf = w.pump(100n * SOL, 10n ** 12n); w.accounts.get(conf.pool).owner = key();
+  const src = w.source();
+  src.addPools([{ pool: conf.pool }], true);
+  assert.equal(src.addPools([{ pool: good.pool }, { pool: amm.pool }]), 2);
+  await w.run(src, 3);
+  assert.equal(src.poolCount(), 2); // amm dropped
+  assert.equal(statusOf(src, good.pool).state, "warming");
+  assert.equal(statusOf(src, conf.pool).reason, "wrong_owner");
+  assert.equal(src.addPools([{ pool: amm.pool }]), 0, "a later discovery does not bring it back");
 });
