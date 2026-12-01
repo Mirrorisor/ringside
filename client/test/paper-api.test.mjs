@@ -7,6 +7,8 @@ import { SocialStore } from "../dist/social/store.js";
 import { PaperStore } from "../dist/paper/store.js";
 import { PaperService, usd, parseUsdc } from "../dist/paper/service.js";
 import { createPaperHandler } from "../dist/paper/routes.js";
+// These tests were written for $10,000 accounts; pin those sizes so they do not depend on the production default ($500).
+const LEGACY = { startUsdc: 10_000_000_000n, topupUsdc: 1_000_000_000n, topupBelowUsdc: 1_000_000_000n, topupMaxTotalUsdc: 20_000_000_000n };
 import { PriceCache } from "../dist/paper/prices.js";
 
 const SECRET = "s".repeat(40), DOMAIN = "app.ringside.test";
@@ -46,7 +48,7 @@ async function setup(o = {}) {
   const mint = newUser().wallet;
   fake.add(mint, { symbol: "ABC" });
   const cache = new PriceCache(fake.source, { nowMs: now, ttlMs: o.ttlMs ?? 4_000, maxStaleMs: o.maxStaleMs ?? 30_000, fullRefreshMs: 1 });
-  const svc = new PaperService({ store: new PaperStore(store), cache, now, network: "devnet", config: { leaderboardMinTrades: 1, ...o.config } });
+  const svc = new PaperService({ store: new PaperStore(store), cache, now, network: "devnet", config: { ...LEGACY, leaderboardMinTrades: 1, ...o.config } });
   await cache.refresh([]);
   const server = createSocialServer({
     store, secret: SECRET, domain: DOMAIN, now,
@@ -470,7 +472,7 @@ test("restart safety: a new service on the same database carries on; the crank l
   await w.order(u, long("100", "150"));
   w.advance(1_800_000);
   await w.svc.crank();
-  const svc2 = new PaperService({ store: new PaperStore(w.store), cache: w.cache, now: w.now, network: "devnet", config: { leaderboardMinTrades: 1 } });
+  const svc2 = new PaperService({ store: new PaperStore(w.store), cache: w.cache, now: w.now, network: "devnet", config: { ...LEGACY, leaderboardMinTrades: 1 } });
   assert.equal(svc2.summary(u.wallet).positions.length, 1);
   assert.equal(svc2.vaultView().lpAssets.split(".")[0] >= "100000", true);
   const rep = await svc2.crank();
@@ -501,7 +503,7 @@ test("environment: PAPER_ENABLED defaults on and 0 turns it off; amounts parse; 
   assert.equal(paperEnabled({ PAPER_ENABLED: "1" }), true);
   assert.equal(paperEnabled({ PAPER_ENABLED: "0" }), false);
   const d = paperConfigFromEnv({});
-  assert.equal(d.startUsdc, USD(10_000)); assert.equal(d.topupUsdc, USD(1_000)); assert.equal(d.vaultSeedUsdc, USD(100_000)); assert.equal(d.maxPositions, 20);
+  assert.equal(d.startUsdc, USD(500)); assert.equal(d.topupUsdc, USD(50)); assert.equal(d.topupMaxTotalUsdc, USD(1_000)); assert.equal(d.vaultSeedUsdc, USD(100_000)); assert.equal(d.maxPositions, 20);
   const c = paperConfigFromEnv({ PAPER_START_USDC: "2500.5", PAPER_TOPUP_USDC: "250", PAPER_MAX_POSITIONS: "5" });
   assert.equal(c.startUsdc, USD(2_500.5)); assert.equal(c.topupUsdc, USD(250)); assert.equal(c.maxPositions, 5);
   assert.throws(() => paperConfigFromEnv({ PAPER_START_USDC: "-5" }), /PAPER_START_USDC/);

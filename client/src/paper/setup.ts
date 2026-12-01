@@ -3,8 +3,8 @@
  * paper environment and loads no Solana code).
  *
  *   PAPER_ENABLED            0 turns everything off: no routes (404), no crank, no tables touched. Default on.
- *   PAPER_START_USDC         paper USDC a new account starts with (default 10000)
- *   PAPER_TOPUP_USDC         one daily top-up (default 1000), only while the account is worth less than PAPER_TOPUP_BELOW_USDC (default 1000); PAPER_TOPUP_MAX_TOTAL_USDC lifetime cap (default 20000)
+ *   PAPER_START_USDC         paper USDC a new account starts with (default 500)
+ *   PAPER_TOPUP_USDC         one daily top-up (default 50), only while the account is worth less than PAPER_TOPUP_BELOW_USDC (default 50); PAPER_TOPUP_MAX_TOTAL_USDC lifetime cap (default 1000)
  *   PAPER_VAULT_SEED_USDC    paper USDC the treasury puts into the LP vault at first start (default 100000)
  *   PAPER_MAX_POSITIONS      open positions per wallet (default 20); PAPER_MIN_SIZE_USDC smallest order (default 1)
  *   PAPER_CRANK_MS           crank interval (default 5000): marks, funding, liquidations, ADL
@@ -57,10 +57,10 @@ export function paperClusterError(declared: string | undefined, detected: Cluste
 }
 
 export function paperConfigFromEnv(env: Record<string, string | undefined> = process.env): Partial<PaperConfig> {
-  const start = usdc(num(env, "PAPER_START_USDC", 10_000));
+  const start = usdc(num(env, "PAPER_START_USDC", 500));
   return {
-    startUsdc: start, topupBelowUsdc: usdc(num(env, "PAPER_TOPUP_BELOW_USDC", 1_000)),
-    topupUsdc: usdc(num(env, "PAPER_TOPUP_USDC", 1_000)), topupMaxTotalUsdc: usdc(num(env, "PAPER_TOPUP_MAX_TOTAL_USDC", 20_000)),
+    startUsdc: start, topupBelowUsdc: usdc(num(env, "PAPER_TOPUP_BELOW_USDC", 50)),
+    topupUsdc: usdc(num(env, "PAPER_TOPUP_USDC", 50)), topupMaxTotalUsdc: usdc(num(env, "PAPER_TOPUP_MAX_TOTAL_USDC", 1_000)),
     vaultSeedUsdc: usdc(num(env, "PAPER_VAULT_SEED_USDC", 100_000)), minSizeUsdc: usdc(num(env, "PAPER_MIN_SIZE_USDC", 1)), maxPositions: num(env, "PAPER_MAX_POSITIONS", 20),
   };
 }
