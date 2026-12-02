@@ -200,8 +200,10 @@ export function parseGeckoPools(json: unknown, venue: Venue, minLiqUsd: number):
       if (id("quote_token") !== WSOL) continue;
       const mint = id("base_token"), pool = a.address;
       if (!isPoolAddress(pool) || !isPoolAddress(mint) || mint === WSOL) continue;
-      const liq = Number(a.reserve_in_usd);
-      if (!Number.isFinite(liq) || liq < minLiqUsd) continue;
+      // GeckoTerminal reports reserve_in_usd = 0 for most busy PumpSwap pools (live data, 2 Dec 2026), so 0 / missing means UNKNOWN here: such a
+      // pool is kept, and its real liquidity is checked on chain once it is read (ExternalOptions.minLiqLamports). A known figure under the floor is skipped.
+      const liqRaw = Number(a.reserve_in_usd), liq = Number.isFinite(liqRaw) && liqRaw > 0 ? liqRaw : 0;
+      if (liq > 0 && liq < minLiqUsd) continue;
       const base = typeof a.name === "string" ? a.name.split(" / ")[0] : ""; // "BONK / SOL" -> the base token's label
       const symbol = clean(base, 12) || (mint as string).slice(0, 4);
       const vol = Number((a.volume_usd as { h24?: unknown } | undefined)?.h24);
@@ -234,7 +236,12 @@ export async function discoverExternalPools(o: { minLiqUsd: number; max: number;
     for (const id of known ? [known] : dex) {
       if (calls++ > 0) await sleep(gap);
       try {
-        all.push(...parseGeckoPools(await fetchJson(`https://api.geckoterminal.com/api/v2/networks/solana/dexes/${id}/pools?page=1&sort=h24_volume_usd_desc`), venue, o.minLiqUsd));
+        for (let page = 1; page <= DISCOVERY_PAGES; page++) {
+          if (page > 1) await sleep(gap);
+          const got = parseGeckoPools(await fetchJson(`https://api.geckoterminal.com/api/v2/networks/solana/dexes/${id}/pools?page=${page}&sort=h24_volume_usd_desc`), venue, o.minLiqUsd);
+          all.push(...got);
+          if (!got.length) break;
+        }
         geckoDexFound.set(venue, id);
         break;
       } catch (e) {
@@ -267,14 +274,22 @@ export interface ExternalOptions {
   log?: (m: string) => void;
   /** Re-run discovery this often (default 6 h). */
   discover?: () => Promise<DiscoveredPool[]>; discoveryMs?: number;
+  /** Smallest real SOL liquidity (lamports, read on chain) a DISCOVERED pool may have; configured and pinned pools are exempt. 0 = no floor. */
+  minLiqLamports?: bigint;
   /** A quote older than this is no longer served (default 30 s, like PriceCache.maxStaleMs). */
   staleMs?: number;
 }
+/** GeckoTerminal pages read per dex (20 pools each): copycats, wash-traded and illiquid pools are filtered out after, so one page is not enough. */
+const DISCOVERY_PAGES = 3;
+/** A discovered pool under the on-chain liquidity floor is not re-added for this long. */
+const LOW_LIQ_RETRY_MS = 6 * 3_600_000;
 const PERMANENT_REJECTS = new Set(["wrong_owner", "quote_not_sol", "bad_pool_data", "pool_missing", "duplicate_mint", "no_decimals"]);
 export class ExternalPriceSource {
   private pools = new Map<string, PoolState>();
   /** Discovered pools dropped for good (not a venue we read, not SOL-quoted, ...): never re-added by later discoveries. */
   private dropped = new Set<string>();
+  /** Discovered pools dropped for low on-chain liquidity, with when they may be re-added. */
+  private lowLiq = new Map<string, number>();
   private configured = new Set<string>();
   private byMint = new Map<string, string>();
   private nowMs: () => number;
@@ -290,6 +305,7 @@ export class ExternalPriceSource {
     for (const p of list) {
       if (!isPoolAddress(p.pool) || this.pools.has(p.pool) || this.pools.size >= MAX_POOLS) continue;
       if (!force && this.dropped.has(p.pool)) continue;
+      if (!force && (this.lowLiq.get(p.pool) ?? 0) > this.nowMs()) continue;
       if (force) this.configured.add(p.pool);
       if (!force && this.pools.size >= (this.o.max ?? 50)) break;
       this.pools.set(p.pool, { pool: p.pool, label: p.symbol ? { symbol: clean(p.symbol, 12), name: clean(p.name ?? p.symbol, 32) } : undefined, ring: new TwapRing(), lastAttemptMs: -Infinity, status: { state: "pending" }, ...(p.createdMs ? { createdMs: p.createdMs } : {}) });
@@ -389,7 +405,16 @@ export class ExternalPriceSource {
       let infos: ({ data: Uint8Array; owner: string } | null)[];
       try { infos = await this.read(chunk.flatMap((s) => [s.pool, s.meta!.baseVault, s.meta!.quoteVault])); } catch (e) { for (const s of chunk) this.fail(s, "rpc_error", (e as Error).message); continue; }
       chunk.forEach((s, k) => {
-        try { this.sampleOne(s, infos[k * 3], infos[k * 3 + 1], infos[k * 3 + 2], t); } catch (e) { this.fail(s, e instanceof PoolReject ? e.code : "bad_pool_data", (e as Error).message); }
+        try { this.sampleOne(s, infos[k * 3], infos[k * 3 + 1], infos[k * 3 + 2], t); } catch (e) {
+          if (e instanceof PoolReject && e.code === "low_liquidity" && !this.configured.has(s.pool)) {
+            // Too thin to trade against: free the slot, retry after LOW_LIQ_RETRY_MS, and run discovery again soon to fill it.
+            this.pools.delete(s.pool); this.lowLiq.set(s.pool, t + LOW_LIQ_RETRY_MS);
+            this.lastDiscovery = Math.min(this.lastDiscovery, t - (this.o.discoveryMs ?? 6 * 3_600_000) + 120_000);
+            this.log(`[paper] external pool ${s.pool.slice(0, 8)}…: dropped for now (${e.message})`);
+            return;
+          }
+          this.fail(s, e instanceof PoolReject ? e.code : "bad_pool_data", (e as Error).message);
+        }
       });
     }
   }
@@ -401,6 +426,8 @@ export class ExternalPriceSource {
     this.checkVault(bv, m.baseMint); this.checkVault(qv, m.quoteMint);
     const qBal = decodeTokenAccount(qv.data).amount;
     const tokens = netOfFees(decodeTokenAccount(bv.data).amount, dp.baseFees), sol = netOfFees(qBal, dp.quoteFees); // sol: real liquidity (caps)
+    const floor = this.o.minLiqLamports ?? 0n;
+    if (floor > 0n && sol < floor && !this.configured.has(s.pool)) throw new PoolReject("low_liquidity", `${Number(sol / 1_000_000n) / 1000} SOL of real liquidity, under the ${Number(floor / 1_000_000n) / 1000} SOL floor`);
     const priceSol = dp.quotePriceAdjust === 0n ? sol : qBal + dp.quotePriceAdjust; // PumpSwap prices on vault + virtual_quote_reserves
     if (priceSol <= 0n) throw new PoolReject("empty_pool", "the pool's pricing reserve is not positive");
     const spot = spotFromReserves(priceSol, tokens);
