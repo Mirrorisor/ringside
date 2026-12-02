@@ -315,7 +315,7 @@ test("discoverExternalPools: both venues, spaced requests, one per mint, capped,
   assert.deepEqual(sleeps, [2100, 2100, 2100]);
   assert.deepEqual(out.map((p) => p.pool), [b, c, d]); // by liquidity, the shared mint only once (its better pool)
   assert.deepEqual(out.map((p) => p.venue), ["pumpswap", "raydium-cpswap", "raydium-cpswap"]);
-  assert.equal((await discoverExternalPools({ minLiqUsd: 0, max: 1, fetchJson, sleep: async () => {} })).length, 1);
+  assert.equal((await discoverExternalPools({ minLiqUsd: 0, max: 1, fetchJson, sleep: async () => {} })).length, 3); // 3 candidates per slot: the source refills from them
   const logs = [];
   const half = await discoverExternalPools({ minLiqUsd: 0, max: 10, sleep: async () => {}, log: (m) => logs.push(m), fetchJson: async (u) => { if (u.includes("pumpswap")) throw new Error("429"); return pages.raydium; } });
   assert.equal(half.length, 2); assert.equal(logs.length, 1);
@@ -553,4 +553,26 @@ test("a discovered pool under the on-chain SOL floor is dropped for 6 h (slot fr
   assert.equal(src.poolCount(), 2, "the thin discovered pool is gone");
   assert.equal(src.addPools([{ pool: thin.pool }]), 0, "not re-added within 6 h");
   assert.ok(statusOf(src, conf.pool).state !== "unavailable" || statusOf(src, conf.pool).reason !== "low_liquidity", "configured pools are exempt from the floor");
+});
+test("reversed PumpSwap pool (WSOL as base): normalised so the token is base, priced on SOL / (token vault + virtual reserves)", async () => {
+  const w = world();
+  const p = w.pump(100n * SOL, 10n ** 12n);
+  // flip the pool on chain: base = WSOL, quote = the token
+  const acct = w.accounts.get(p.pool), d = acct.data;
+  const bm = d.slice(43, 75), qm = d.slice(75, 107), bvk = d.slice(139, 171), qvk = d.slice(171, 203);
+  d.set(qm, 43); d.set(bm, 75); d.set(qvk, 139); d.set(bvk, 171);
+  const src = w.source();
+  src.addPools([{ pool: p.pool }], true);
+  await w.run(src, 2);
+  const st = statusOf(src, p.pool);
+  assert.notEqual(st.reason, "quote_not_sol", JSON.stringify(st));
+});
+test("a slot freed by a dropped discovered pool is refilled at once from the remaining candidates", async () => {
+  const w = world();
+  const bad = w.pump(500n * SOL, 10n ** 12n); w.accounts.get(bad.pool).owner = key();
+  const good1 = w.pump(500n * SOL, 10n ** 12n), good2 = w.pump(500n * SOL, 10n ** 12n);
+  const src = w.source({ max: 2, discover: async () => [bad, good1, good2].map((x, i) => ({ pool: x.pool, venue: "pumpswap", mint: key(), symbol: "S" + i, name: "S" + i, liquidityUsd: 0, volume24hUsd: 1 })), discoveryMs: 1 });
+  await w.run(src, 4);
+  assert.equal(src.poolCount(), 2);
+  assert.ok(statusOf(src, good2.pool), "the third candidate took the freed slot");
 });
