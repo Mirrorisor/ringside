@@ -27,7 +27,7 @@ Get the code (public repo) and pick the deploy branch:
 
 ```bash
 mkdir -p /opt/ringside && cd /opt/ringside
-git clone -b p26/deploy https://github.com/Mirrorisor/ringside.git
+git clone https://github.com/Mirrorisor/ringside.git   # main is the deployed branch
 cd ringside/deploy
 ```
 
@@ -159,3 +159,9 @@ Notes: SOL/USD for the caps is the price the data was fetched at (override with 
 - The browser never talks to Solana RPC in this mode: all RPC and Pyth calls happen on the server, so your Helius key never reaches visitors.
 - Only ports 22, 80 and 443 are open. The backend is not reachable from the internet except through Caddy at `/social/*`.
 - To go back to a full app later, build without `VITE_PAPER_ONLY=1` (see `Dockerfile`); this kit is paper-only on purpose.
+
+### Switching an existing droplet from `p26/deploy` to `main`
+Droplets set up before 2 Dec 2026 track `p26/deploy`. `main` is now the deployed branch (identical content):
+```
+cd /opt/ringside/ringside && git fetch -q origin && git checkout main && git pull -q && cd deploy && bash update.sh
+```
