@@ -58,6 +58,11 @@ pub const LP_OI_CAP_BPS: u128 = 500;
 /// by a withdrawal, which sees one vault, so the check is vault-wide.) 40 Tier 0
 /// markets at the 1.25%-of-LP net limit each add up to exactly this.
 pub const MAX_NET_UTIL_BPS: u128 = 5_000;
+/// ADL requires the caller to pass every other open position of the market (so the
+/// ranking is proven, not trusted) while the market has at most this many; above it
+/// the old partial check applies, because that many accounts no longer fit in one
+/// transaction and ADL must stay possible in a crisis.
+pub const ADL_FULL_ORDER_MAX: u32 = 20;
 /// Upper bound for `set_risk_params`. Devnet curves are 60x smaller (0.5
 /// virtual SOL), so the devnet build allows a proportionally larger share.
 #[cfg(not(feature = "devnet"))]
@@ -655,18 +660,33 @@ pub mod ringside_perps {
         let view = price_view(market, &ctx.accounts.curve, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         accrue_funding(market, vault, view.sol_reserve, clock.unix_timestamp)?;
         let (mark, _) = mark_price(market, &view, clock.slot);
+        let pos_key = ctx.accounts.position.key();
         let pos = &mut ctx.accounts.position;
         require!(pos.size_usd > 0 && pnl(pos, mark) > 0, PerpsError::NotProfitable);
 
         let target = profit_ratio(pos, mark, market.funding_index);
         let skip = if market.tier == 0 { 0 } else { 4 };
+        // While the market has few enough open positions (and a trustworthy count: markets
+        // from before `open_positions` read 0) the caller must prove the ranking by passing
+        // EVERY other open position, each once: then the target really is the most profitable.
+        let enforce = market.open_positions > 0 && market.open_positions <= ADL_FULL_ORDER_MAX;
+        let mut seen: Vec<Pubkey> = Vec::new();
+        let mut open_others: u32 = 0;
         for info in ctx.remaining_accounts.iter().skip(skip) {
             require_keys_eq!(*info.owner, crate::ID, PerpsError::AdlWrongTarget);
             let other = Position::try_deserialize(&mut &info.try_borrow_data()?[..])?;
             require!(other.market == market.key(), PerpsError::AdlWrongTarget);
+            if enforce {
+                require!(*info.key != pos_key && !seen.contains(info.key), PerpsError::AdlWrongTarget);
+                seen.push(*info.key);
+            }
             if other.size_usd > 0 {
                 require!(profit_ratio(&other, mark, market.funding_index) <= target, PerpsError::AdlWrongTarget);
+                open_others += 1;
             }
+        }
+        if enforce {
+            require!(open_others + 1 == market.open_positions, PerpsError::AdlIncomplete);
         }
 
         // Fills at the worse of mark and spot for the trader, like any other close: at the
@@ -2282,6 +2302,8 @@ pub enum PerpsError {
     WithdrawalCooldown,
     #[msg("Net open interest would exceed the share of LP assets allowed to back it")]
     OiUtilization,
+    #[msg("ADL needs every other open position of the market passed, so the ranking can be checked")]
+    AdlIncomplete,
 }
 
 #[cfg(test)]
