@@ -180,6 +180,8 @@ pub mod ringside_perps {
         v.skew_cap_bps = DEFAULT_SKEW_CAP_BPS;
         v.paused = false;
         v.bump = ctx.bumps.vault;
+        v.net_oi_total = 0;
+        v.unrealised_profit = 0;
         Ok(())
     }
 
@@ -385,6 +387,10 @@ pub mod ringside_perps {
         m.grad_price_q64 = 0;
         m.vol_snap_slot = clock.slot;
         m.vol_snap_fees = curve.creator_fees_locked;
+        m.open_positions = 0;
+        m.units_long = 0;
+        m.units_short = 0;
+        m.upnl_snap = 0;
         m.reduce_only = false;
         m.adl_mode = false;
         m.bump = ctx.bumps.market;
@@ -912,6 +918,39 @@ pub mod ringside_perps {
         Ok(())
     }
 
+    /// Permissionless migration helper: grows a `Vault` created before the
+    /// `net_oi_total` / `unrealised_profit` counters existed. New bytes are zero.
+    /// No-op if already large enough. NOTE: the counters then start at 0, so
+    /// positions opened before the upgrade are not in them (see HARDENING.md).
+    pub fn resize_vault(ctx: Context<ResizeVault>) -> Result<()> {
+        let info = ctx.accounts.vault.to_account_info();
+        require_keys_eq!(*info.owner, crate::ID, anchor_lang::error::ErrorCode::AccountOwnedByWrongProgram);
+        {
+            let data = info.try_borrow_data()?;
+            require!(data.len() >= 8, anchor_lang::error::ErrorCode::AccountDiscriminatorNotFound);
+            require!(data[..8] == *Vault::DISCRIMINATOR, anchor_lang::error::ErrorCode::AccountDiscriminatorMismatch);
+        }
+        let (expected, _) = Pubkey::find_program_address(&[SEED_VAULT], &crate::ID);
+        require_keys_eq!(expected, info.key(), anchor_lang::error::ErrorCode::ConstraintSeeds);
+        let new_len = 8 + Vault::INIT_SPACE;
+        if info.data_len() >= new_len {
+            return Ok(());
+        }
+        let rent = Rent::get()?;
+        let needed = rent.minimum_balance(new_len).saturating_sub(rent.minimum_balance(info.data_len()));
+        if needed > 0 {
+            anchor_lang::system_program::transfer(
+                CpiContext::new(
+                    ctx.accounts.system_program.to_account_info(),
+                    anchor_lang::system_program::Transfer { from: ctx.accounts.payer.to_account_info(), to: info.clone() },
+                ),
+                needed,
+            )?;
+        }
+        info.resize(new_len)?;
+        Ok(())
+    }
+
     /// Permissionless migration helper: grows a `WithdrawalRequest` made before
     /// the request-time price fields existed. New bytes are zero, which reads as
     /// "no recorded price" (paid at the current one). No-op if already large enough.
@@ -1380,6 +1419,14 @@ pub struct Vault {
     pub skew_cap_bps: u16,
     pub paused: bool,
     pub bump: u8,
+    /// Sum over markets of |oi_long - oi_short|: the net exposure the vault
+    /// carries. APPENDED after `bump` (`resize_vault` grows older vaults; a
+    /// resized vault starts at 0, so positions opened before the upgrade are not
+    /// counted). Gates opens and LP withdrawals.
+    pub net_oi_total: u64,
+    /// Sum over markets of `Market.upnl_snap`: traders' unrealised profit the
+    /// vault would owe, deducted from LP assets. APPENDED after `net_oi_total`.
+    pub unrealised_profit: u64,
 }
 
 #[account]
@@ -1471,6 +1518,18 @@ pub struct Market {
     /// not started (the keeper's `crank_funding` starts it).
     pub vol_snap_slot: u64,
     pub vol_snap_fees: u64,
+    /// Open positions (size > 0) in this market. APPENDED after `vol_snap_fees`
+    /// (`resize_market` grows older markets; they start at 0 = unknown, which
+    /// disables the complete-ADL-ordering check).
+    pub open_positions: u32,
+    /// Sum of size / entry price (Q64.64 fixed point: (size << 64) / entry) over
+    /// open long / short positions. With `oi_*` this gives the market's aggregate
+    /// unrealised PnL at any mark in O(1). APPENDED after `open_positions`.
+    pub units_long: u128,
+    pub units_short: u128,
+    /// This market's last-computed unrealised trader profit (net of its
+    /// insurance), already included in `Vault.unrealised_profit`. APPENDED.
+    pub upnl_snap: u64,
 }
 
 #[account]
@@ -1920,6 +1979,17 @@ pub struct ResizeWithdrawal<'info> {
 }
 
 #[derive(Accounts)]
+pub struct ResizeVault<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    /// CHECK: owner, discriminator and PDA seeds are verified in the handler,
+    /// because an account too small for `Vault` cannot be deserialized.
+    #[account(mut)]
+    pub vault: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
 pub struct ResizeMarket<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
@@ -2144,7 +2214,7 @@ mod tests {
             oi_long: 0, oi_short: 0, oi_cap_override: 0, funding_index: 0, last_funding_ts: 0,
             band_anchor_q64: entry, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
             reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(),
-            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0,
+            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0,
         };
         let (payout, realized) = settle_close(&p, &m, entry / 10, 3_000_000).unwrap();
         assert_eq!(payout, 0);
@@ -2162,7 +2232,7 @@ mod tests {
         Vault {
             authority: Pubkey::default(), price_authority: Pubkey::default(), usdc_mint: Pubkey::default(), total_shares,
             trader_collateral: 0, reserved: 0, protocol_fees: 0, sol_usd_e6: 0, sol_usd_ts: 0, tier0_cap_bps: 0, skew_cap_bps: 0,
-            paused: false, bump: 0,
+            paused: false, bump: 0, net_oi_total: 0, unrealised_profit: 0,
         }
     }
 
@@ -2171,7 +2241,7 @@ mod tests {
             mint: Pubkey::default(), curve: Pubkey::default(), creator: Pubkey::default(), tier, created_slot: 0,
             oi_long: 0, oi_short: 0, oi_cap_override: 0, funding_index: 0, last_funding_ts: 0,
             band_anchor_q64: 0, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
-            reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(), grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0,
+            reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(), grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0,
         }
     }
 
@@ -2434,7 +2504,7 @@ mod oracle_tests {
             oi_long: 0, oi_short: 0, oi_cap_override: 0, funding_index: 0, last_funding_ts: 0,
             band_anchor_q64: 1, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
             reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(),
-            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0,
+            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0,
         };
         use ringside_launch::{Curve, Observation, OBSERVATIONS};
         let mut c = Curve {
@@ -2483,7 +2553,7 @@ mod layout_fixture {
         Market {
             mint: k(1), curve: k(2), creator: k(3), tier: 1, created_slot: 9, oi_long: 10, oi_short: 11, oi_cap_override: 12,
             funding_index: -13, last_funding_ts: 14, band_anchor_q64: 15u128 << 64, band_anchor_slot: 16, trader_net_pnl: -17,
-            insurance: 18, creator_fees: 19, reduce_only: true, adl_mode: true, bump: 254, creator_fees_locked: 20, pool: k(21), grad_price_q64: (22u128 << 64) + 1, vol_snap_slot: 23, vol_snap_fees: 24,
+            insurance: 18, creator_fees: 19, reduce_only: true, adl_mode: true, bump: 254, creator_fees_locked: 20, pool: k(21), grad_price_q64: (22u128 << 64) + 1, vol_snap_slot: 23, vol_snap_fees: 24, open_positions: 25, units_long: 26, units_short: 27, upnl_snap: 28,
         }.try_serialize(&mut out).unwrap();
         println!("MARKET {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
         let mut out = Vec::new();
@@ -2499,7 +2569,12 @@ mod layout_fixture {
     /// predate the `pool` field. Update both together.
     #[test]
     fn market_account_size_matches_resize_script() {
-        assert_eq!(8 + Market::INIT_SPACE, 292);
+        assert_eq!(8 + Market::INIT_SPACE, 336);
+    }
+    /// Same for `VAULT_LEN`.
+    #[test]
+    fn vault_account_size_matches_resize_script() {
+        assert_eq!(8 + Vault::INIT_SPACE, 174);
     }
     /// Same for `WITHDRAWAL_LEN` in `client/scripts/resize-accounts.ts`.
     #[test]
