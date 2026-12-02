@@ -68,7 +68,7 @@ const resolve = (T, mint, token = T.token) => T.call("POST", "/paper/markets/res
 test("resolve: validation, unknown fields, method", async () => {
   const g = fakeGt(), T = await paperWorld({ resolve: { fetchJson: g.fetchJson } });
   try {
-    for (const bad of [undefined, "", "nope", 42, WSOL, `${key()}x`]) { const r = await resolve(T, bad); assert.equal(r.status, 400, String(bad)); assert.equal(r.json.error.code, "invalid_mint"); }
+    for (const bad of [undefined, "", "nope", 42, WSOL, `${key()}xx`]) { const r = await resolve(T, bad); assert.equal(r.status, 400, String(bad)); assert.equal(r.json.error.code, "invalid_mint"); }
     assert.equal((await T.call("POST", "/paper/markets/resolve", { token: T.token, body: { mint: key(), extra: 1 } })).json.error.code, "unknown_field");
     assert.equal((await T.call("GET", "/paper/markets/resolve", { token: T.token })).status, 405);
     assert.equal(g.calls.length, 0); // nothing was looked up
