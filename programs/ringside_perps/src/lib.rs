@@ -44,6 +44,13 @@ pub const DEFAULT_SKEW_CAP_BPS: u16 = 2_500;
 /// vault risk. Replay on real launches (sim/gross_check.py): 2x doubles fees with
 /// unchanged tail losses; 3x worsened the worst case under heavy one-sided demand.
 pub const GROSS_CAP_MULT: u64 = 2;
+/// Each market's per-side open interest is also capped at this share of LP
+/// assets, whatever the pool behind it could support: the cap used to come only
+/// from the market's SOL reserve, so a deep pool and a small vault allowed
+/// positions far larger than the capital that pays them (review finding 1,
+/// confirmed by the fuzz harness). The skew cap (25% of this) then bounds the
+/// net exposure one market puts on LPs to 1.25% of LP assets per market.
+pub const LP_OI_CAP_BPS: u128 = 500;
 /// Upper bound for `set_risk_params`. Devnet curves are 60x smaller (0.5
 /// virtual SOL), so the devnet build allows a proportionally larger share.
 #[cfg(not(feature = "devnet"))]
@@ -528,7 +535,7 @@ pub mod ringside_perps {
             let new_size = pos.size_usd + order.size_usd;
             require!((new_collateral as u128) * tp.max_leverage >= new_size as u128, PerpsError::Leverage);
 
-            let cap = oi_cap(market, vault, view.sol_reserve, clock.unix_timestamp)?;
+            let cap = oi_cap(market, vault, view.sol_reserve, clock.unix_timestamp)?.min(lp_oi_cap(lp_value));
             let side_oi = if is_long { market.oi_long } else { market.oi_short };
             require!(side_oi + order.size_usd <= cap.saturating_mul(GROSS_CAP_MULT), PerpsError::OiCap);
             require!((new_size as u128) * BPS <= (cap as u128) * MAX_ACCOUNT_SHARE_BPS, PerpsError::AccountCap);
@@ -1228,6 +1235,11 @@ pub fn oi_cap(m: &Market, v: &Vault, sol_reserve: u64, now: i64) -> Result<u64> 
     let reserve_usd = (sol_reserve as u128) * (v.sol_usd_e6 as u128) / 1_000_000_000;
     let cap = (reserve_usd * v.tier0_cap_bps as u128 / BPS) as u64;
     Ok(if m.oi_cap_override > 0 { cap.min(m.oi_cap_override) } else { cap })
+}
+
+/// Per-side OI ceiling from LP capital: `LP_OI_CAP_BPS` of LP assets.
+pub fn lp_oi_cap(lp_value: u64) -> u64 {
+    (lp_value as u128 * LP_OI_CAP_BPS / BPS) as u64
 }
 
 /// Insurance is spent as soon as the market has a net loss to cover: after every
@@ -2219,6 +2231,13 @@ mod tests {
         let (payout, realized) = settle_close(&p, &m, entry / 10, 3_000_000).unwrap();
         assert_eq!(payout, 0);
         assert_eq!(realized, -500_000_000);
+    }
+
+    #[test]
+    fn lp_oi_cap_is_five_percent_of_lp_assets() {
+        assert_eq!(lp_oi_cap(1_000 * 1_000_000), 50 * 1_000_000);
+        assert_eq!(lp_oi_cap(0), 0);
+        assert_eq!(lp_oi_cap(u64::MAX), (u64::MAX as u128 * 500 / 10_000) as u64);
     }
 
     #[test]

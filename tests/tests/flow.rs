@@ -2914,3 +2914,57 @@ async fn resize_withdrawal_grows_an_old_request_and_it_is_paid_at_the_current_pr
     l.env.send(&[done, tweak], &[&lp]).await.unwrap();
     assert_eq!(l.env.token_balance(fx.lp_usdc).await - before, now_value);
 }
+
+
+// --- Hardening: OI cap sized from LP capital --------------------------------------
+
+/// Sets the vault's LP assets to exactly `target` by raising `reserved` (no USDC moves).
+async fn set_lp_assets(l: &mut Launched, fx: &PerpsFx, target: u64) {
+    let bal = l.env.token_balance(fx.vault_usdc).await;
+    edit::<perps::Vault>(&mut l.env, fx.vault, |v| v.reserved = bal - v.trader_collateral - target).await;
+}
+
+async fn second_trader(l: &mut Launched, fx: &PerpsFx, side: u8) -> (Keypair, Pubkey) {
+    let t = Keypair::new();
+    l.env.fund(t.pubkey(), SOL).await;
+    let usdc = l.env.usdc_account(&t.pubkey(), 100 * USDC).await;
+    let _ = (fx, side);
+    (t, usdc)
+}
+
+#[tokio::test]
+async fn hardening_oi_cap_follows_lp_capital_not_just_pool_reserve() {
+    // Same market, same $8 order from a second trader. With $10,000 of LP assets it fills (control);
+    // with $100 the LP-based cap ($5 per side) refuses it, although the pool-based cap ($45) would not.
+    for (lp_assets, should_fill) in [(10_000 * USDC, true), (100 * USDC, false)] {
+        let (mut l, fx) = perps_market().await;
+        let (sponsor, keeper) = (fx.sponsor.insecure_clone(), fx.keeper.insecure_clone());
+        let (t2, t2_usdc) = second_trader(&mut l, &fx, perps::SIDE_SHORT).await;
+        set_lp_assets(&mut l, &fx, lp_assets).await;
+        l.env.warp(1).await;
+        l.env.send(&[order_ix(&l, &fx, t2.pubkey(), t2_usdc, perps::SIDE_SHORT, perps::ORDER_INCREASE, 4_300_000, 8 * USDC)], &[&t2, &sponsor]).await.unwrap();
+        l.env.warp(5).await;
+        let res = l.env.send(&[execute_ix(&l, &fx, t2.pubkey(), t2_usdc, perps::SIDE_SHORT)], &[&keeper]).await;
+        if should_fill {
+            res.unwrap();
+            assert_eq!((l.env.get::<perps::Position>(pda_position(&t2.pubkey(), &fx.market, perps::SIDE_SHORT)).await).size_usd, 8 * USDC);
+        } else {
+            assert_eq!(custom_error(res.unwrap_err()), perr(perps::PerpsError::AccountCap), "20% of the LP-based cap is $1");
+            let m: perps::Market = l.env.get(fx.market).await;
+            assert_eq!(m.oi_short, 0, "nothing was opened");
+        }
+    }
+}
+
+#[tokio::test]
+async fn hardening_oi_cap_refuses_everything_once_lp_assets_are_gone() {
+    let (mut l, fx) = perps_market().await;
+    let (sponsor, keeper) = (fx.sponsor.insecure_clone(), fx.keeper.insecure_clone());
+    let (t2, t2_usdc) = second_trader(&mut l, &fx, perps::SIDE_SHORT).await;
+    set_lp_assets(&mut l, &fx, 0).await;
+    l.env.warp(1).await;
+    l.env.send(&[order_ix(&l, &fx, t2.pubkey(), t2_usdc, perps::SIDE_SHORT, perps::ORDER_INCREASE, 4 * USDC, 1 * USDC)], &[&t2, &sponsor]).await.unwrap();
+    l.env.warp(5).await;
+    let err = l.env.send(&[execute_ix(&l, &fx, t2.pubkey(), t2_usdc, perps::SIDE_SHORT)], &[&keeper]).await.unwrap_err();
+    assert_eq!(custom_error(err), perr(perps::PerpsError::OiCap));
+}
