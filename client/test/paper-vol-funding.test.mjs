@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import * as E from "../dist/paper/engine.js";
 import * as V from "../dist/paper/volrisk.js";
 import { defaultConfig, runBacktest, grokDataset, renderReport } from "../dist/paper/backtest.js";
-import { fundingLine, adlNote, refusalWords } from "../dist/paper/view.js";
+import { fundingLine, adlNote, delistNote, refusalWords } from "../dist/paper/view.js";
 import { parseLpCap } from "../dist/paper/setup.js";
 import { setup, long, code, Q } from "./paper-harness.mjs";
 
@@ -266,4 +266,8 @@ test("backtest: the toggles are honoured (vol-risk off ignores both; vol-funding
   assert.equal(noCap.lpCapTrips, 0);
   const a = runBacktest(ds, grokCfg({ volFunding: true, lpCap: { low: 0, high: 0 } })).results[0], b = runBacktest(ds, grokCfg({ volFunding: false, lpCap: { low: 0, high: 0 } })).results[0];
   assert.ok(a.fundingIncome >= b.fundingIncome);
+});
+test("delistNote: the trade-log line for a position settled because its market was delisted", () => {
+  assert.equal(delistNote("0.00012", false, "Market delisted (pool drained): your position was settled at the last valid pool price, no fee."), "Settled at 0.00012 SOL, the last valid pool price (no fee). Market delisted (pool drained): your position was settled at the last valid pool price, no fee.");
+  assert.match(delistNote("1.5", true), /^Settled at \$1\.5, the last valid pool price \(no fee\)\. The market was delisted\.$/);
 });
