@@ -3166,9 +3166,9 @@ async fn send_adl(l: &mut Launched, fx: &PerpsFx, pos: Pubkey, owner_usdc: Pubke
 // --- Hardening: liquidation sees a fast crash (bounded) ------------------------------
 
 /// Dumps half the trader's tokens on the curve: spot falls far below the lagging TWAP mark.
-async fn dump_spot(l: &mut Launched) -> u128 {
+async fn dump_spot(l: &mut Launched, divisor: u64) -> u128 {
     let trader = l.trader.insecure_clone();
-    let tokens = l.env.token_balance(get_associated_token_address(&trader.pubkey(), &l.mint)).await / 2;
+    let tokens = l.env.token_balance(get_associated_token_address(&trader.pubkey(), &l.mint)).await / divisor;
     l.env.warp(1).await;
     let ix = (l.sell_ix)(tokens);
     l.env.send(&[ix], &[&trader]).await.unwrap();
@@ -3193,7 +3193,7 @@ async fn hardening_liquidation_uses_spot_within_five_percent_of_the_mark() {
     let liq = position_ix(&l, &fx, fx.position, fx.trader_usdc, true);
     assert_eq!(custom_error(l.env.send(&[liq.clone()], &[&keeper]).await.unwrap_err()), healthy, "control: no dump, healthy");
     let entry = (l.env.get::<perps::Position>(fx.position).await).entry_price_q64;
-    let spot = dump_spot(&mut l).await;
+    let spot = dump_spot(&mut l, 2).await;
     assert!(spot < entry / 10 * 9, "spot fell more than 10% below entry: {spot} vs {entry}");
     l.env.warp(1).await;
     l.env.send(&[liq], &[&keeper]).await.unwrap();
@@ -3203,8 +3203,43 @@ async fn hardening_liquidation_uses_spot_within_five_percent_of_the_mark() {
     let (mut l, fx) = perps_market().await;
     let keeper = fx.keeper.insecure_clone();
     set_position_collateral(&mut l, &fx, 3_000_000).await;
-    dump_spot(&mut l).await;
+    dump_spot(&mut l, 2).await;
     l.env.warp(1).await;
     let err = l.env.send(&[position_ix(&l, &fx, fx.position, fx.trader_usdc, true)], &[&keeper]).await.unwrap_err();
     assert_eq!(custom_error(err), healthy, "a spot wick cannot liquidate beyond the 5% bound");
+}
+
+// --- Hardening: volatility guard on new risk (on-chain subset of the paper overlay) --
+
+#[tokio::test]
+async fn hardening_vol_guard_shrinks_caps_and_adds_fee_when_spot_leaves_the_twap() {
+    let (mut l, fx) = perps_market().await; // $8 long open
+    let (sponsor, keeper) = (fx.sponsor.insecure_clone(), fx.keeper.insecure_clone());
+    let entry = (l.env.get::<perps::Position>(fx.position).await).entry_price_q64;
+    let spot = dump_spot(&mut l, 1).await;
+    assert_eq!(perps::vol_level(entry, spot), 3, "spot is far under the TWAP: level 3 ({spot} vs {entry})");
+    // 1. A $8 open is refused: level 3 cuts the cap to 15% ($6.75), so the 20% account share is $1.35.
+    let (t2, usdc2) = second_trader(&mut l, &fx, perps::SIDE_SHORT).await;
+    l.env.warp(1).await;
+    l.env.send(&[order_ix(&l, &fx, t2.pubkey(), usdc2, perps::SIDE_SHORT, perps::ORDER_INCREASE, 4_300_000, 8 * USDC)], &[&t2, &sponsor]).await.unwrap();
+    l.env.warp(5).await;
+    let err = l.env.send(&[execute_ix(&l, &fx, t2.pubkey(), usdc2, perps::SIDE_SHORT)], &[&keeper]).await.unwrap_err();
+    assert_eq!(custom_error(err), perr(perps::PerpsError::AccountCap));
+    // 2. A $1 short fits, and pays the level-3 surcharge: 0.30% + 0.75% = 1.05% of $1.
+    let (t3, usdc3) = second_trader(&mut l, &fx, perps::SIDE_SHORT).await;
+    l.env.warp(1).await;
+    l.env.send(&[order_ix(&l, &fx, t3.pubkey(), usdc3, perps::SIDE_SHORT, perps::ORDER_INCREASE, 600_000, USDC)], &[&t3, &sponsor]).await.unwrap();
+    l.env.warp(5).await;
+    l.env.send(&[execute_ix(&l, &fx, t3.pubkey(), usdc3, perps::SIDE_SHORT)], &[&keeper]).await.unwrap();
+    let p: perps::Position = l.env.get(pda_position(&t3.pubkey(), &fx.market, perps::SIDE_SHORT)).await;
+    assert_eq!(p.collateral, 600_000 - 10_500, "fee charged with the surcharge");
+    // 3. Closing is never restricted or surcharged by the guard (normal 0.30% close fee on $8).
+    let trader = l.trader.insecure_clone();
+    let before = l.env.token_balance(fx.trader_usdc).await;
+    l.env.warp(1).await;
+    l.env.send(&[order_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG, perps::ORDER_CLOSE, 0, 0)], &[&trader, &sponsor]).await.unwrap();
+    l.env.warp(5).await;
+    l.env.send(&[execute_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG)], &[&keeper]).await.unwrap();
+    assert!(l.env.token_balance(fx.trader_usdc).await > before, "the long closed and was paid");
+    assert_eq!((l.env.get::<perps::Position>(fx.position).await).size_usd, 0);
 }

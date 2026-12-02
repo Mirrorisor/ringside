@@ -538,7 +538,10 @@ pub mod ringside_perps {
         if order.kind == ORDER_INCREASE {
             // A sold-out curve trades again once its market has graduated to the pool price.
             require!(!market.reduce_only && !clamped && (market.tier >= 1 || !ctx.accounts.curve.complete), PerpsError::ReduceOnly);
-            let fee = mul_bps(order.size_usd, tp.fee_bps);
+            // Volatility guard (see docs/vol-risk.md, on-chain subset): while spot is far from the TWAP,
+            // new risk gets smaller caps, lower leverage and a fee surcharge. Closes never do.
+            let vp = vol_params(vol_level(view.twap, view.spot));
+            let fee = mul_bps(order.size_usd, tp.fee_bps + vp.fee_surcharge_bps);
             // Realise funding into collateral before changing size.
             if pos.size_usd > 0 {
                 let owed = funding_owed(pos, market.funding_index);
@@ -547,15 +550,19 @@ pub mod ringside_perps {
             }
             let new_collateral = pos.collateral + order.collateral - fee;
             let new_size = pos.size_usd + order.size_usd;
-            require!((new_collateral as u128) * tp.max_leverage >= new_size as u128, PerpsError::Leverage);
+            require!((new_collateral as u128) * tp.max_leverage.min(vp.max_leverage) >= new_size as u128, PerpsError::Leverage);
 
             let cap = oi_cap(market, vault, view.sol_reserve, clock.unix_timestamp)?.min(lp_oi_cap(lp_value));
+            let cap = (cap as u128 * vp.cap_bps / BPS) as u64;
             let side_oi = if is_long { market.oi_long } else { market.oi_short };
             require!(side_oi + order.size_usd <= cap.saturating_mul(GROSS_CAP_MULT), PerpsError::OiCap);
             require!((new_size as u128) * BPS <= (cap as u128) * MAX_ACCOUNT_SHARE_BPS, PerpsError::AccountCap);
             let delta = if is_long { order.size_usd as i128 } else { -(order.size_usd as i128) };
             let net_after = market.oi_long as i128 - market.oi_short as i128 + delta;
-            require!(net_after.unsigned_abs() * BPS <= (cap as u128) * vault.skew_cap_bps as u128, PerpsError::SkewCap);
+            // An order that reduces the net exposure is never refused for it, even when a tightened
+            // cap (volatility guard, small vault) leaves the market above the skew limit.
+            let net_before = (market.oi_long as i128 - market.oi_short as i128).unsigned_abs();
+            require!(net_after.unsigned_abs() <= net_before || net_after.unsigned_abs() * BPS <= (cap as u128) * vault.skew_cap_bps as u128, PerpsError::SkewCap);
 
             let (old_size, old_entry, net0) = (pos.size_usd, pos.entry_price_q64, net_oi(market));
             pos.entry_price_q64 = if pos.size_usd == 0 {
@@ -1061,6 +1068,40 @@ pub const ORDER_CLOSE: u8 = 1;
 /// liquidate anyone.
 pub fn execution_price(mark: u128, spot: u128, is_long: bool, opening: bool) -> u128 {
     if is_long == opening { mark.max(spot) } else { mark.min(spot) }
+}
+
+/// On-chain subset of the paper engine's volatility overlay (docs/vol-risk.md). The paper
+/// engine measures 1-minute closes over 15/60 minutes; the program has no price history, so
+/// the level here comes from how far spot is from the 5-minute TWAP right now (stateless, no
+/// hysteresis, no market-age floor, no per-position maintenance floor, no ADL-clear override).
+/// Thresholds are roughly half the paper engine's move thresholds (a steady move of X% over the
+/// window puts spot about X/2 % from its average) and have NOT been backtested.
+pub fn vol_level(twap: u128, spot: u128) -> u8 {
+    let (hi, lo) = (twap.max(spot), twap.min(spot));
+    if lo == 0 {
+        return 3;
+    }
+    let beyond = |bps: u128| hi * BPS > lo * (BPS + bps);
+    if beyond(3_000) { 3 } else if beyond(1_500) { 2 } else if beyond(1_000) { 1 } else { 0 }
+}
+
+pub struct VolParams {
+    /// Multiplier on every OI cap, bps.
+    pub cap_bps: u128,
+    /// Upper bound on leverage for new or increased positions.
+    pub max_leverage: u128,
+    /// Extra open fee (through the usual fee split), bps.
+    pub fee_surcharge_bps: u128,
+}
+
+/// Same table as docs/vol-risk.md (levels L0-L3), minus the maintenance floor.
+pub fn vol_params(level: u8) -> VolParams {
+    match level {
+        0 => VolParams { cap_bps: 10_000, max_leverage: u128::MAX, fee_surcharge_bps: 0 },
+        1 => VolParams { cap_bps: 6_000, max_leverage: 5, fee_surcharge_bps: 10 },
+        2 => VolParams { cap_bps: 3_500, max_leverage: 3, fee_surcharge_bps: 30 },
+        _ => VolParams { cap_bps: 1_500, max_leverage: 2, fee_surcharge_bps: 75 },
+    }
 }
 
 /// How far (bps of the mark) spot may pull the price used for liquidation toward
@@ -2438,6 +2479,28 @@ mod tests {
         // spot == mark: unchanged
         assert_eq!(liquidation_price(true, m, m), m);
         assert_eq!(liquidation_price(false, m, m), m);
+    }
+
+    #[test]
+    fn vol_levels_follow_the_spot_to_twap_distance_both_ways() {
+        let t = 1_000_000u128;
+        assert_eq!(vol_level(t, t), 0);
+        assert_eq!(vol_level(t, 1_090_000), 0);
+        assert_eq!(vol_level(t, 1_110_000), 1);
+        assert_eq!(vol_level(t, 1_200_000), 2);
+        assert_eq!(vol_level(t, 1_400_000), 3);
+        // down moves count symmetrically: the distance is measured against the lower price
+        assert_eq!(vol_level(1_110_000, t), 1);
+        assert_eq!(vol_level(1_400_000, t), 3);
+        assert_eq!(vol_level(t, 0), 3);
+        let (l0, l3) = (vol_params(0), vol_params(3));
+        assert_eq!((l0.cap_bps, l0.fee_surcharge_bps), (10_000, 0));
+        assert_eq!((l3.cap_bps, l3.max_leverage, l3.fee_surcharge_bps), (1_500, 2, 75));
+        // tightening is monotone
+        for l in 0..3 {
+            let (a, b) = (vol_params(l), vol_params(l + 1));
+            assert!(b.cap_bps < a.cap_bps && b.max_leverage <= a.max_leverage && b.fee_surcharge_bps > a.fee_surcharge_bps);
+        }
     }
 
     #[test]
