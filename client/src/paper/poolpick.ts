@@ -30,7 +30,27 @@ export const NOT_MEMECOIN_MINTS = new Set([
 export const NOT_MEMECOIN_SYMBOLS = /^(\$)?(jitosol|msol|bsol|jupsol|inf|stsol|hsol|jsol|dsol|vsol|bonksol|picosol|lst|bnsol|hubsol|laine(sol)?|compasssol|strongsol|edgesol|usdc|usdt|pyusd|usd1|usds|usde|susde|fdusd|dai|eurc|usdg|wbtc|cbbtc|zbtc|tbtc|weth|eth|wsol|sol)$/i;
 export const isMemecoinCandidate = (mint: string, symbol: string): boolean => !NOT_MEMECOIN_MINTS.has(mint) && !NOT_MEMECOIN_SYMBOLS.test(symbol.trim());
 
-export function pickPools<T extends { pool: string; mint: string; symbol: string; volume24hUsd: number; liquidityUsd: number; trending?: boolean }>(all: readonly T[], o: { max: number; minVolumeUsd?: number; trendingFirst?: boolean }): T[] {
+/**
+ * LISTING SANITY (docs/delisting.md): what a pool must look like to be admitted, from GeckoTerminal's figures. Every check applies ONLY when its figure is known (a missing
+ * figure is never held against a pool; the on-chain checks in external.ts do not depend on GeckoTerminal). Defaults; `PAPER_EXTERNAL_MIN_POOL_AGE_HOURS`, `PAPER_EXTERNAL_MAX_TURNOVER`,
+ * `PAPER_EXTERNAL_MAX_DROP_PCT` override them.
+ */
+export interface ListingRules {
+  /** A pool younger than this is not admitted (pump-and-dump launches), by pool_created_at. */ minAgeMs: number;
+  /** 24 h volume / liquidity (USD) above this is wash trading or a pump-and-dump with no real depth. */ maxTurnover: number;
+  /** A 24 h price fall of more than this many percent is a rug or a crash: not admitted. */ maxDropPct: number;
+}
+export const LISTING_RULES: ListingRules = { minAgeMs: 3 * 3_600_000, maxTurnover: 100, maxDropPct: 80 };
+/** Why a pool must not be listed (null: it may be). */
+export function listingProblem(c: { createdMs?: number; volume24hUsd?: number; liquidityUsd?: number; priceChange24hPct?: number }, rules: ListingRules, nowMs: number): string | null {
+  if (rules.minAgeMs > 0 && c.createdMs !== undefined && nowMs - c.createdMs < rules.minAgeMs) return `too_new: the pool is ${Math.max(0, Math.round((nowMs - c.createdMs) / 60_000))} min old, the minimum is ${Math.round(rules.minAgeMs / 60_000)} min`;
+  const liq = c.liquidityUsd ?? 0, vol = c.volume24hUsd ?? 0;
+  if (rules.maxTurnover > 0 && liq > 0 && vol / liq > rules.maxTurnover) return `suspicious_volume: 24 h volume is ${Math.round(vol / liq)}x the pool's liquidity (max ${rules.maxTurnover}x)`;
+  if (rules.maxDropPct > 0 && c.priceChange24hPct !== undefined && c.priceChange24hPct <= -rules.maxDropPct) return `crashed: price down ${Math.abs(Math.round(c.priceChange24hPct))}% in 24 h (max ${rules.maxDropPct}%)`;
+  return null;
+}
+
+export function pickPools<T extends { pool: string; mint: string; symbol: string; volume24hUsd: number; liquidityUsd: number; trending?: boolean; createdMs?: number; priceChange24hPct?: number }>(all: readonly T[], o: { max: number; minVolumeUsd?: number; trendingFirst?: boolean; rules?: ListingRules; nowMs?: number }): T[] {
   const minVol = o.minVolumeUsd ?? 0;
   // trendingFirst: volumes within 10% of each other count as equal (the same log bucket), and among equals a trending pool ranks first.
   const bucket = (v: number) => (v > 0 ? Math.floor(Math.log(v) / Math.log(1.1)) : -1);
@@ -39,6 +59,7 @@ export function pickPools<T extends { pool: string; mint: string; symbol: string
   for (const p of sorted) {
     if (out.length >= o.max) break;
     if (p.volume24hUsd < minVol) continue;
+    if (o.rules && listingProblem(p, o.rules, o.nowMs ?? Date.now())) continue; // too new, wash volume, crashed
     if (!isMemecoinCandidate(p.mint, p.symbol)) continue; // staked SOL, stablecoins, wrapped majors
     const sym = p.symbol.toUpperCase();
     if (seenMint.has(p.mint) || seenPool.has(p.pool) || seenSym.has(sym)) continue;

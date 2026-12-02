@@ -266,6 +266,8 @@ test("discovery only names pools: the source adds them, and prices still come fr
   await src.tick(); await new Promise((r) => setTimeout(r, 10)); // discovery runs in the background
   assert.equal(src.poolCount(), 1);
   await w.run(src, 2);
+  assert.equal((await src.readAt([p.mint])).length, 0, "a discovered pool is not listed until its liquidity has held for 5 minutes");
+  await w.run(src, 62);
   const q = (await src.readAt([p.mint]))[0];
   assert.equal(q.symbol, "DISC"); assert.equal(q.view.solReserve, 100n * SOL);
 });

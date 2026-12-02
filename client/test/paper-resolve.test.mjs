@@ -267,3 +267,23 @@ test("resolve: a coin with almost no trading (24 h volume under the minimum) is 
     assert.equal(T.ext.addOnDemand({ pool: gone.pool }), "delisted");
   } finally { T.close(); }
 });
+
+test("resolve: a pool too new, with wash-trading volume or crashed 80%+ in 24 h is not admitted (each only when GeckoTerminal gives the figure)", async () => {
+  const g = fakeGt(), T = await paperWorld({ resolve: { fetchJson: g.fetchJson } });
+  try {
+    const w = T.w, attrs = (p, mint, a) => { const doc = gecko("x", [row(p, mint, "pumpswap", a.liq ?? "9000000")]); Object.assign(doc.data[0].attributes, a.attrs); return doc; };
+    const cases = [
+      ["too_new", { pool_created_at: new Date(w.now - 20 * 60_000).toISOString() }, /the pool is 20 min old/],
+      ["suspicious_volume", { volume_usd: { h24: "1000000000" } }, /volume is 111x/, "9000000"],
+      ["crashed", { price_change_percentage: { h24: "-92" } }, /price down 92%/],
+    ];
+    for (const [code, a, msg, liq] of cases) {
+      const p = w.pump(900n * SOL, 10n ** 12n); g.routes.set(`tokens/${p.mint}/pools?page=1`, attrs(p, p.mint, { attrs: a, liq }));
+      const r = await resolve(T, p.mint); assert.equal(r.status, 422, code); assert.equal(r.json.error.code, code); assert.match(r.json.error.message, /not admitted/); assert.match(r.json.error.message, msg);
+    }
+    assert.equal(T.ext.onDemandCount(), 0, "nothing was added");
+    // the same coin with sane figures (old, 3x turnover, flat) is added
+    const ok = w.pump(900n * SOL, 10n ** 12n); g.routes.set(`tokens/${ok.mint}/pools?page=1`, attrs(ok, ok.mint, { attrs: { pool_created_at: new Date(w.now - 2 * 86_400_000).toISOString(), volume_usd: { h24: "27000000" }, price_change_percentage: { h24: "-12" } } }));
+    assert.equal((await resolve(T, ok.mint)).json.added, true);
+  } finally { T.close(); }
+});

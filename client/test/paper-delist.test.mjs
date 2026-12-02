@@ -295,3 +295,83 @@ test("a held market with an unreadable pool is delisted after 15 minutes and set
     assert.equal(hooks.ext.isBlocked(p.pool), true); assert.equal(hooks.ext.poolCount(), 0, "neither configured nor pinned: the block wins");
   } finally { T.close(); }
 });
+
+// ---- admission: sustained liquidity, rug detection, listing sanity ----
+import { ADMIT_RULES, LISTING_RULES, listingProblem, pickPools, parseGeckoPools } from "../dist/paper/external.js";
+test("admission rules", () => {
+  assert.deepEqual(ADMIT_RULES, { sustainMs: 5 * MIN, liqDropPct: 80, liqDropWindowMs: 6 * HOUR });
+  assert.deepEqual(LISTING_RULES, { minAgeMs: 3 * HOUR, maxTurnover: 100, maxDropPct: 80 });
+});
+
+test("sustained liquidity: a DISCOVERED pool is listed only after 5 minutes at or over the floor on every read; one dip restarts the clock; a searched pool is listed at once but cannot trade until it has held that long", async () => {
+  const w = world(), a = w.pump(500n * SOL, 10n ** 12n), b = w.pump(500n * SOL, 10n ** 12n), c = w.pump(500n * SOL, 10n ** 12n), src = mk(w, { crankMs: MIN });
+  src.addPools([{ pool: a.pool, symbol: "STEADY" }, { pool: b.pool, symbol: "DIPPY" }]);
+  src.addOnDemand({ pool: c.pool, symbol: "SEARCHED" });
+  const names = () => src.discoverQuotes().map((q) => q.symbol).sort();
+  for (let i = 0; i < 4; i++) { w.setReserves(a, 500n * SOL, 10n ** 12n + BigInt(i)); w.setReserves(b, 500n * SOL, 10n ** 12n + BigInt(i)); await minutes(w, src, 1); }
+  assert.deepEqual(names(), ["SEARCHED"], "4 minutes: the discovered pools are not listed yet");
+  assert.equal(src.discoverQuotes()[0].view.warming, true, "a searched pool is listed but warming");
+  w.setReserves(b, 100n * SOL, 10n ** 12n); await minutes(w, src, 1); // DIPPY dips under the floor for one read
+  w.setReserves(b, 500n * SOL, 10n ** 12n + 9n); w.setReserves(a, 500n * SOL, 10n ** 12n + 9n);
+  await minutes(w, src, 2);
+  assert.deepEqual(names(), ["SEARCHED", "STEADY"], "STEADY has held 5+ minutes; DIPPY restarted its clock");
+  for (let i = 0; i < 6; i++) { w.setReserves(b, 500n * SOL, 10n ** 12n + BigInt(20 + i)); w.setReserves(a, 500n * SOL, 10n ** 12n + BigInt(20 + i)); w.setReserves(c, 500n * SOL, 10n ** 12n + BigInt(20 + i)); await minutes(w, src, 1); }
+  assert.deepEqual(names(), ["DIPPY", "SEARCHED", "STEADY"]);
+  assert.ok(src.discoverQuotes().every((q) => q.view.warming === false || q.symbol === "SEARCHED"));
+});
+
+test("a drained-then-refilled pool trick: liquidity pumped in for one read is not enough to be listed", async () => {
+  const w = world(), p = w.pump(100n * SOL, 10n ** 12n), src = mk(w, { crankMs: MIN });
+  src.addPools([{ pool: p.pool, symbol: "BAIT" }]);
+  await minutes(w, src, 1); w.setReserves(p, 900n * SOL, 10n ** 12n); await minutes(w, src, 1); // one deep read
+  w.setReserves(p, 100n * SOL, 10n ** 12n); await minutes(w, src, 8);
+  assert.equal(src.discoverQuotes().length, 0);
+  assert.equal(src.poolCount(), 0, "and it was never worth keeping");
+});
+
+test("rug in progress: real SOL down more than 80% from its peak within 6 h is treated as drained even when what is left is over the floor; a 70% fall is not", async () => {
+  const w = world(), p = w.pump(5_000n * SOL, 10n ** 12n), q = w.pump(5_000n * SOL, 10n ** 12n), src = mk(w);
+  src.addOnDemand({ pool: p.pool, symbol: "RUGGED" }); src.addOnDemand({ pool: q.pool, symbol: "DIPPED" });
+  await minutes(w, src, 6);
+  w.setReserves(q, 1_500n * SOL, 10n ** 12n); // -70%: fine
+  w.setReserves(p, 900n * SOL, 10n ** 12n);   // -82%: over the 300 SOL floor, but a rug
+  await minutes(w, src, 2);
+  assert.equal(statusOf(src, p.pool).reason, "liquidity_collapse"); assert.equal(statusOf(src, p.pool).state, "unavailable");
+  assert.notEqual(statusOf(src, q.pool).reason, "liquidity_collapse");
+  await minutes(w, src, 10);
+  const d = src.takeDelisted();
+  assert.deepEqual(d.map((x) => [x.symbol, x.reason]), [["RUGGED", "drained"]]); assert.match(d[0].detail, /fell from 5000 to 900 SOL/);
+  assert.ok(d[0].price.solLamports >= 5_000n * SOL, "settles at the price before the rug");
+  assert.equal(src.poolCount(), 1);
+});
+
+test("rug check is by window: a pool that fell 80% more than 6 h ago and stayed there is a different, smaller pool (peak forgotten)", async () => {
+  const w = world(), p = w.pump(5_000n * SOL, 10n ** 12n), src = mk(w, { crankMs: 10 * MIN, admit: { liqDropWindowMs: 6 * HOUR } });
+  src.addOnDemand({ pool: p.pool, symbol: "OLD" });
+  for (let i = 0; i < 2; i++) { w.setReserves(p, 5_000n * SOL, 10n ** 12n + BigInt(i)); await minutes(w, src, 1); }
+  w.setReserves(p, 900n * SOL, 10n ** 12n);
+  w.now += 7 * HOUR; await src.tick(); // first read after the window: the old peak is out of it
+  assert.notEqual(statusOf(src, p.pool)?.reason, "liquidity_collapse");
+});
+
+test("listingProblem / pickPools: too new, wash volume and crashed pools are refused; a missing figure is never held against a pool", () => {
+  const now = 1_800_000_000_000, r = LISTING_RULES;
+  assert.equal(listingProblem({}, r, now), null, "nothing known: fine");
+  assert.match(listingProblem({ createdMs: now - 30 * MIN }, r, now), /^too_new/);
+  assert.equal(listingProblem({ createdMs: now - 4 * HOUR }, r, now), null);
+  assert.match(listingProblem({ volume24hUsd: 900_000_000, liquidityUsd: 2_000_000 }, r, now), /^suspicious_volume: 24 h volume is 450x/);
+  assert.equal(listingProblem({ volume24hUsd: 900_000_000, liquidityUsd: 0 }, r, now), null, "liquidity unknown: not judged here (the chain decides)");
+  assert.equal(listingProblem({ volume24hUsd: 50_000_000, liquidityUsd: 1_000_000 }, r, now), null, "50x turnover is busy, not wash");
+  assert.match(listingProblem({ priceChange24hPct: -91 }, r, now), /^crashed: price down 91%/);
+  assert.equal(listingProblem({ priceChange24hPct: -60 }, r, now), null); assert.equal(listingProblem({ priceChange24hPct: 400 }, r, now), null);
+  assert.equal(listingProblem({ createdMs: now - 60_000, priceChange24hPct: -99 }, { minAgeMs: 0, maxTurnover: 0, maxDropPct: 0 }, now), null, "every check can be switched off with 0");
+  const row = (symbol, o) => ({ pool: key(), mint: key(), symbol, volume24hUsd: 1e6, liquidityUsd: 1e6, ...o });
+  const picked = pickPools([row("FINE", {}), row("NEW", { createdMs: now - 10 * MIN }), row("WASH", { volume24hUsd: 5e9 }), row("RUG", { priceChange24hPct: -95 }), row("UNK", { liquidityUsd: 0, volume24hUsd: 5e9 })], { max: 10, rules: r, nowMs: now });
+  assert.deepEqual(picked.map((x) => x.symbol).sort(), ["FINE", "UNK"]);
+  assert.equal(pickPools([row("NEW", { createdMs: now - 10 * MIN })], { max: 10 }).length, 1, "no rules, no filter (the backtest's fetcher)");
+});
+
+test("GeckoTerminal discovery carries price_change_percentage.h24", () => {
+  const p = key(), page = { data: [{ attributes: { address: p, name: "RUG / SOL", reserve_in_usd: "90000", volume_usd: { h24: "200000" }, price_change_percentage: { h24: "-93.5" } }, relationships: { base_token: { data: { id: "solana_" + key() } }, quote_token: { data: { id: "solana_" + "So11111111111111111111111111111111111111112" } }, dex: { data: { id: "pumpswap" } } } }] };
+  assert.equal(parseGeckoPools(page, "pumpswap", 0)[0].priceChange24hPct, -93.5);
+});

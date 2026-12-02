@@ -35,8 +35,9 @@
  *     open_time @373 | recent_epoch @381 | creator_fee_on @389 | enable_creator_fee @390 | padding @391 | creator_fees_token_0/1 @397/@405 (413 bytes).
  *     Vault balances are taken net of the accrued fees, as `poolView` does. Status bit 2 set = swaps disabled.
  */
-import { pickPools, PRODUCTION_DEXES } from "./poolpick.js";
-export { pickPools };
+import { pickPools, PRODUCTION_DEXES, LISTING_RULES, listingProblem, type ListingRules } from "./poolpick.js";
+export { pickPools, LISTING_RULES, listingProblem };
+export type { ListingRules };
 import { createHash } from "node:crypto";
 import { poolFeeTotal, netOfFees } from "../perps/pool.js";
 import { decodeRaydiumAmmV4Pool, decodeDammV2Pool, decodeDlmmPool, RAYDIUM_AMM_V4_PROGRAM, METEORA_DAMM_V2_PROGRAM, METEORA_DLMM_PROGRAM } from "./venues.js";
@@ -76,6 +77,13 @@ export const MAX_POOLS = 200;
  */
 export interface DelistRules { lowLiqMs: number; brokenMs: number; inactiveMs: number; minReads: number; blockMs: number }
 export const DELIST_RULES: DelistRules = { lowLiqMs: 10 * 60_000, brokenMs: 15 * 60_000, inactiveMs: 12 * 3_600_000, minReads: 3, blockMs: 24 * 3_600_000 };
+/**
+ * ADMISSION (docs/delisting.md): a pool is LISTED, and tradable, only after its real SOL has been at or over the floor on every read for `sustainMs` (3 reads at least): one good read
+ * proves nothing. And a pool whose real SOL fell by `liqDropPct` percent or more from its peak within `liqDropWindowMs` (peak seen by this process) is treated as drained, however
+ * much is left: that is a rug in progress. A pool somebody holds, and configured pools, are listed at once (they are not new to the platform), but still trade only once warm.
+ */
+export interface AdmitRules { sustainMs: number; liqDropPct: number; liqDropWindowMs: number }
+export const ADMIT_RULES: AdmitRules = { sustainMs: 5 * 60_000, liqDropPct: 80, liqDropWindowMs: 6 * 3_600_000 };
 /** A configured (operator-pinned) pool is exempt from the listing floor but not from draining: it is delisted under this fraction of the floor. */
 export const CONFIGURED_DRAIN_FRACTION = 10n;
 /** Pool-intrinsic reasons a read fails (the pool itself is wrong, not our connection): only these count towards `broken`. */
@@ -152,7 +160,7 @@ export function externalGate(cfg: ExternalConfig, detected: Cluster): { enabled:
   return { enabled: true };
 }
 
-export interface DiscoveredPool { pool: string; venue: Venue; mint: string; symbol: string; name: string; liquidityUsd: number; volume24hUsd: number; /** GeckoTerminal pool_created_at (ms), when given */ createdMs?: number; /** listed by GeckoTerminal's trending_pools */ trending?: boolean }
+export interface DiscoveredPool { pool: string; venue: Venue; mint: string; symbol: string; name: string; liquidityUsd: number; volume24hUsd: number; /** GeckoTerminal pool_created_at (ms), when given */ createdMs?: number; /** GeckoTerminal 24 h price change in percent, when given */ priceChange24hPct?: number; /** listed by GeckoTerminal's trending_pools */ trending?: boolean }
 /**
  * GeckoTerminal dex ids, in order of preference; for a venue with several candidates the first that answers (not 404) is remembered.
  * GeckoTerminal has no separate id for CP-Swap or AMM v4 (its Solana list has "raydium", "raydium-clmm", "raydium-launchlab"): "raydium" mixes
@@ -186,7 +194,8 @@ function geckoEntry(e: unknown, venue: Venue, minLiqUsd: number): DiscoveredPool
   const symbol = clean(base, 12) || (mint as string).slice(0, 4);
   const vol = Number((a.volume_usd as { h24?: unknown } | undefined)?.h24);
   const created = typeof a.pool_created_at === "string" ? Date.parse(a.pool_created_at) : NaN;
-  return { pool: pool as string, venue, mint: mint as string, symbol, name: clean(base, 32) || symbol, liquidityUsd: liq, volume24hUsd: Number.isFinite(vol) && vol > 0 ? vol : 0, ...(Number.isFinite(created) && created > 0 ? { createdMs: created } : {}) };
+  const chg = Number((a.price_change_percentage as { h24?: unknown } | undefined)?.h24);
+  return { pool: pool as string, venue, mint: mint as string, symbol, name: clean(base, 32) || symbol, liquidityUsd: liq, volume24hUsd: Number.isFinite(vol) && vol > 0 ? vol : 0, ...(Number.isFinite(created) && created > 0 ? { createdMs: created } : {}), ...(Number.isFinite(chg) ? { priceChange24hPct: chg } : {}) };
 }
 /**
  * Parses one GeckoTerminal v2 `/networks/solana/dexes/{dex}/pools` page. Keeps SOL-quoted pools of this dex with at least `minLiqUsd` of
@@ -251,7 +260,7 @@ function mergeDiscovered(all: DiscoveredPool[]): DiscoveredPool[] {
  * equal volume, see `pickPools`), one per mint and per symbol, at most 3 x `max`. Requests: DEX_PAGES per dex (4 dexes) + TRENDING_PAGES, never more
  * than MAX_GECKO_CALLS in total (an unknown dex id that 404s costs one call each), `gapMs` (2.1 s) apart. A failing dex is skipped (logged), never fatal.
  */
-export async function discoverExternalPools(o: { minLiqUsd: number; max: number; minVolumeUsd?: number; fetchJson?: FetchJson; sleep?: (ms: number) => Promise<void>; gapMs?: number; log?: (m: string) => void }): Promise<DiscoveredPool[]> {
+export async function discoverExternalPools(o: { minLiqUsd: number; max: number; minVolumeUsd?: number; rules?: ListingRules; nowMs?: () => number; fetchJson?: FetchJson; sleep?: (ms: number) => Promise<void>; gapMs?: number; log?: (m: string) => void }): Promise<DiscoveredPool[]> {
   const fetchJson = o.fetchJson ?? fetchJsonDefault, sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))), gap = o.gapMs ?? 2_100;
   const all: DiscoveredPool[] = [];
   let calls = 0;
@@ -290,7 +299,7 @@ export async function discoverExternalPools(o: { minLiqUsd: number; max: number;
       if (!got.length) break;
     }
   } catch (e) { o.log?.(`[paper] external discovery (trending) failed: ${(e as Error).message}`); }
-  return pickPools(mergeDiscovered(all), { max: Math.min(o.max * 3, MAX_POOLS), minVolumeUsd: o.minVolumeUsd, trendingFirst: true }); // 3x the slots: the source tracks at most `max` and refills from the rest as pools drop
+  return pickPools(mergeDiscovered(all), { max: Math.min(o.max * 3, MAX_POOLS), minVolumeUsd: o.minVolumeUsd, trendingFirst: true, rules: o.rules, nowMs: (o.nowMs ?? Date.now)() }); // 3x the slots: the source tracks at most `max` and refills from the rest as pools drop
 }
 
 // ---- the price source --------------------------------------------------------------------------------------------
@@ -305,6 +314,10 @@ interface PoolState {
   good?: { twap: bigint; spot: bigint; sol: bigint; tMs: number };
   /** The current run of unhealthy reads (see DelistRules): when it began and how many reads it has. A healthy read clears it. */
   bad?: { kind: "drained" | "broken"; t0: number; n: number };
+  /** The current run of healthy reads (liquidity over the limit, pool readable): when it began and how many reads. Reset by an unhealthy read; admission needs `AdmitRules.sustainMs` of it. */
+  healthy?: { t0: number; n: number };
+  /** Real SOL per minute (the largest read of each minute), newest last, for `AdmitRules.liqDropWindowMs`. */
+  liqHist?: [number, bigint][];
   /** The vault balances last seen and since when they have been the same (no swap). */
   activity?: { b: bigint; q: bigint; changedMs: number };
   lastAttemptMs: number;
@@ -333,6 +346,8 @@ export interface ExternalOptions {
   onDemandChange?: (list: OnDemandRecord[]) => void;
   /** Delisting timings (see DelistRules); omitted fields use DELIST_RULES. */
   delist?: Partial<DelistRules>;
+  /** Admission timings (see AdmitRules); omitted fields use ADMIT_RULES. */
+  admit?: Partial<AdmitRules>;
 }
 export interface OnDemandRecord { pool: string; symbol?: string; name?: string; createdMs?: number; usedMs: number }
 /** What `inspect` verified about a pool on chain. */
@@ -355,6 +370,7 @@ export class ExternalPriceSource {
   private blocked = new Map<string, number>();
   private delistedQ: DelistNotice[] = [];
   private get rules(): DelistRules { return { ...DELIST_RULES, ...this.o.delist }; }
+  private get admit(): AdmitRules { return { ...ADMIT_RULES, ...this.o.admit }; }
   private byMint = new Map<string, string>();
   private nowMs: () => number;
   private chain: Promise<unknown> = Promise.resolve();
@@ -546,7 +562,7 @@ export class ExternalPriceSource {
   /** What a failed read means (see DelistRules): a pool that was never listed and nobody holds is dropped at once; a listed or held one goes through the sustained-condition clock. */
   private onSampleError(s: PoolState, e: unknown, t: number, exposedNow: Set<string>) {
     const code = e instanceof PoolReject ? e.code : "bad_pool_data", msg = (e as Error).message;
-    const kind: "drained" | "broken" | null = code === "low_liquidity" ? "drained" : BROKEN_CODES.has(code) ? "broken" : null;
+    const kind: "drained" | "broken" | null = code === "low_liquidity" || code === "liquidity_collapse" ? "drained" : BROKEN_CODES.has(code) ? "broken" : null;
     if (kind === "drained" && !s.last && !this.configured.has(s.pool) && !exposedNow.has(s.meta?.baseMint ?? "")) {
       // Never listed (no price was ever served) and nobody is exposed: too thin to list. Free the slot, retry after LOW_LIQ_RETRY_MS, and run discovery again soon to fill it.
       this.drop(s.pool); this.lowLiq.set(s.pool, t + LOW_LIQ_RETRY_MS);
@@ -556,6 +572,7 @@ export class ExternalPriceSource {
       return;
     }
     this.fail(s, code, msg);
+    if (kind) s.healthy = undefined; // an unhealthy read restarts the admission clock
     if (!kind) return; // an RPC error or unreadable data says nothing about the pool: the clock neither runs nor resets
     if (!s.bad || s.bad.kind !== kind) s.bad = { kind, t0: t, n: 0 };
     s.bad.n++;
@@ -574,6 +591,15 @@ export class ExternalPriceSource {
     const netSol = netOfFees(qBal, dp.quoteFees);
     if (limit > 0n && netSol < limit) throw new PoolReject("low_liquidity", `${Number(netSol / 1_000_000n) / 1000} SOL of real liquidity, under the ${Number(limit / 1_000_000n) / 1000} SOL floor`);
     const { sol, tokens, spot } = this.readings(dp, bBal, qBal);
+    // A rug in progress: real SOL down by liqDropPct or more from its peak within the window (even when what is left is over the floor).
+    const ar = this.admit, hist = (s.liqHist ??= []), minute = Math.floor(t / 60_000);
+    while (hist.length && hist[0][0] < minute - Math.ceil(ar.liqDropWindowMs / 60_000)) hist.shift();
+    let peak = sol;
+    for (const [, v] of hist) if (v > peak) peak = v;
+    if (ar.liqDropPct > 0 && peak > 0n && sol * 100n < peak * BigInt(100 - ar.liqDropPct)) {
+      throw new PoolReject("liquidity_collapse", `real SOL fell from ${Number(peak / 1_000_000n) / 1000} to ${Number(sol / 1_000_000n) / 1000} SOL (more than ${ar.liqDropPct}% down) within ${Math.round(ar.liqDropWindowMs / 3_600_000)} h`);
+    }
+    if (hist.length && hist[hist.length - 1][0] === minute) { if (sol > hist[hist.length - 1][1]) hist[hist.length - 1][1] = sol; } else hist.push([minute, sol]);
     const last = s.ring.lastMs;
     if (last !== null && t - last > 2 * this.crankMs) s.ring.clear(); // a gap in the history: warm up again
     s.ring.add(t, spot);
@@ -582,19 +608,24 @@ export class ExternalPriceSource {
     s.status = { state: tw[1] >= WINDOW_MS ? "ok" : "warming" };
     // A healthy read: the unhealthy clock restarts, and this is now the price a delisting would settle at.
     s.bad = undefined;
+    s.healthy = s.healthy ? { t0: s.healthy.t0, n: s.healthy.n + 1 } : { t0: t, n: 1 };
     s.good = { twap: tw[0], spot, sol, tMs: t };
     // No swap at all for `inactiveMs` (the vault balances are exactly the same): a dead pool, whatever it still holds.
     if (!s.activity || s.activity.b !== bBal || s.activity.q !== qBal) s.activity = { b: bBal, q: qBal, changedMs: t };
     else if (t - s.activity.changedMs >= this.rules.inactiveMs) this.delist(s, "inactive", `no swap for ${Math.round((t - s.activity.changedMs) / 3_600_000)} h`, t);
   }
 
-  private quoteOf(s: PoolState, now: number): TokenQuote | null {
+  /** Real SOL at or over the limit on every read for `sustainMs`, over at least 3 reads (see AdmitRules). */
+  private sustained(s: PoolState, now: number): boolean { return !!s.healthy && s.healthy.n >= 3 && now - s.healthy.t0 >= this.admit.sustainMs; }
+  private quoteOf(s: PoolState, now: number, exposed: Set<string> = this.exposedMints()): TokenQuote | null {
     const m = s.meta, l = s.last;
     if (!m || !l || now - l.tMs > (this.o.staleMs ?? STALE_QUOTE_MS)) return null;
+    // A DISCOVERED pool is not listed until its liquidity has held for `sustainMs`; searched, configured and held pools are listed at once (but trade only when warm, below).
+    if (!this.sustained(s, now) && !this.configured.has(s.pool) && !this.onDemand.has(s.pool) && !exposed.has(m.baseMint)) return null;
     const tw = s.ring.twap();
     const age = now - l.tMs;
     // Warming until a full window of samples exists; also while the newest sample is over 2 crank intervals old or the last read failed.
-    const warming = !tw || tw[1] < WINDOW_MS || age > 2 * this.crankMs || s.status.state === "unavailable";
+    const warming = !tw || tw[1] < WINDOW_MS || age > 2 * this.crankMs || s.status.state === "unavailable" || !this.sustained(s, now);
     const view: PriceView = { twap: tw ? tw[0] : l.twap, spot: l.spot, solReserve: l.sol, warming };
     const sym = s.label?.symbol || m.baseMint.slice(0, 4), name = s.label?.name || sym;
     return {
@@ -604,7 +635,11 @@ export class ExternalPriceSource {
   }
 
   /** Seconds until a pool's TWAP window is full (0 when it is). */
-  private etaSec(s: PoolState): number { const tw = s.ring.twap(); return Math.max(0, Math.ceil((WINDOW_MS - (tw ? tw[1] : 0)) / 1000)); }
+  private etaSec(s: PoolState): number {
+    const tw = s.ring.twap(), now = this.nowMs();
+    const sus = s.healthy ? Math.max(0, this.admit.sustainMs - (now - s.healthy.t0)) : this.admit.sustainMs;
+    return Math.max(0, Math.ceil(Math.max(WINDOW_MS - (tw ? tw[1] : 0), sus) / 1000));
+  }
 
   // ---- on-demand pools: coins a user searched for ----------------------------------------------------------------
   /**
@@ -689,15 +724,16 @@ export class ExternalPriceSource {
 
   /** The pools that have a price now (as listed quotes). */
   discoverQuotes(): TokenQuote[] {
-    const now = this.nowMs();
-    return [...this.pools.values()].map((s) => this.quoteOf(s, now)).filter((q): q is TokenQuote => q !== null);
+    const now = this.nowMs(), ex = this.exposedMints();
+    return [...this.pools.values()].map((s) => this.quoteOf(s, now, ex)).filter((q): q is TokenQuote => q !== null);
   }
   /** Fresh quotes for the external pools among `mints`, sampled now (the caller supplies the slot). */
   async readAt(mints: string[]): Promise<TokenQuote[]> {
     const states = [...new Set(mints)].map((m) => this.byMint.get(m)).filter((p): p is string => !!p).map((p) => this.pools.get(p)!);
     if (states.length) await this.serial(() => this.sampleBatch(states));
     const now = this.nowMs();
-    return states.map((s) => this.quoteOf(s, now)).filter((q): q is TokenQuote => q !== null);
+    const ex = this.exposedMints();
+    return states.map((s) => this.quoteOf(s, now, ex)).filter((q): q is TokenQuote => q !== null);
   }
   /** One crank's sampling of every pool, and discovery when due. Never throws. */
   async tick(): Promise<void> {

@@ -40,6 +40,26 @@ refuse it. The block list is rebuilt at start from the `paper_delisted` table. A
 * A recently delisted pool: 422 `delisted` / `pool_unusable (delisted)`.
 * Restored pinned pools (someone still holds a position after a restart) are no longer "configured": they get the full floor like any other pool.
 
+## Admission: what a pool must prove before it is listed (and while it is)
+
+Added after the Jellykit case: coins with huge volume but no real liquidity (rugged, drained, pump-and-dump) must never be admitted. Every number is an env setting.
+
+| Check | Rule | Default | Env |
+| --- | --- | --- | --- |
+| Sustained real liquidity | a DISCOVERED pool is listed only once its real SOL (read on chain) was at or over the floor on EVERY read for this long, over at least 3 reads. One deep read proves nothing; a dip under the floor restarts the clock. A searched, configured or held pool is listed at once but cannot trade until it has held the same time (`warming` with an ETA) | 5 min | `PAPER_LIST_SUSTAIN_MIN` |
+| Rug in progress | real SOL down by this much from its peak seen within the window is treated as drained even when what is left is over the floor (then delisted by the 10-minute rule). A 70% fall is not a rug; 82% is. The peak is what this process has seen (it resets on restart) | 80 % within 6 h | `PAPER_EXTERNAL_MAX_DROP_PCT`, `PAPER_EXTERNAL_DROP_WINDOW_HOURS` |
+| Minimum pool age | a pool younger than this is not admitted (discovery and search), by GeckoTerminal's `pool_created_at` | 3 h | `PAPER_EXTERNAL_MIN_POOL_AGE_HOURS` |
+| Volume sanity | 24 h volume more than this many times the pool's liquidity (USD, GeckoTerminal) is wash trading or a pump with no depth | 100x | `PAPER_EXTERNAL_MAX_TURNOVER` |
+| 24 h crash | GeckoTerminal's 24 h price change at or under minus this percent: not admitted | 80 % | `PAPER_EXTERNAL_MAX_DROP_PCT` (same value as the rug check) |
+| Minimum trading | searched coins need this much 24 h volume (see Listing filters) | $1,000 | `PAPER_EXTERNAL_ONDEMAND_MIN_VOLUME_USD` |
+
+* Age, turnover and crash checks use GeckoTerminal's figures and apply ONLY when the figure is present (GeckoTerminal often reports 0 liquidity for busy PumpSwap pools, so a missing figure is never held against a pool);
+  the on-chain floor, the sustained-liquidity rule and the rug check do not depend on it. Set any of them to `0` to switch it off.
+* Holder counts: not used. Neither endpoint we call (pool lists, token pools) returns holder data and the app does not make a third request per coin; turnover and pool age stand in for it.
+* Refusals from search are 422 with the code `too_new`, `suspicious_volume`, `crashed`, `inactive`, `low_liquidity` or `delisted`.
+* Code: `poolpick.ts` (`listingProblem`, `LISTING_RULES`: shared by discovery and search, and by `pickPools`, which the memecoin backtest fetcher also calls without rules so the backtest is unchanged),
+  `external.ts` (`ADMIT_RULES`, `sustained`, the `liquidity_collapse` check in `sampleOne`), `resolve.ts`.
+
 ## What happens to the market, positions and orders
 
 1. The source removes the pool, queues a `DelistNotice` (mint, pool, symbol, decimals, reason, last healthy price) and the price cache forgets the quote at once.

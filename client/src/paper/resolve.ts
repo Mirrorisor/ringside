@@ -14,6 +14,7 @@
  */
 import { PaperError } from "./errors.js";
 import { PoolReject, WSOL, VENUE_LABEL, isPoolAddress } from "./poolbase.js";
+import { LISTING_RULES, listingProblem, type ListingRules } from "./poolpick.js";
 import { venueOfDex, type ExternalPriceSource, type FetchJson, type PoolInspection } from "./external.js";
 
 export type ResolveState = "warming" | "ready" | "preview";
@@ -28,6 +29,7 @@ export interface ResolverOptions {
   fetchJson: FetchJson;
   /** The real SOL a pool needs (lamports); default 300 SOL */ minLiqLamports?: bigint;
   /** Smallest 24 h volume (USD, from GeckoTerminal) a coin needs to be added; a coin with NO recent trading is a dead pool. Default 1000. A missing figure is not held against the coin. 0 = off. */ minVolumeUsd?: number;
+  /** Listing sanity (pool age, volume / liquidity, 24 h crash); default LISTING_RULES. Each check needs GeckoTerminal's figure and is skipped without it. */ rules?: Partial<ListingRules>;
   maxPerWalletPerHour?: number; lookupsPerWalletPerHour?: number; anonPerMin?: number; anonGlobalPerMin?: number;
   nowMs?: () => number; sleep?: (ms: number) => Promise<void>; gapMs?: number; log?: (m: string) => void;
 }
@@ -35,7 +37,7 @@ const HOUR = 3_600_000, MIN = 60_000;
 const REFUSAL_TTL_MS = 10 * MIN, PREVIEW_TTL_MS = 60_000, MAX_QUEUE = 8, MAX_INSPECT = 4;
 const GT = "https://api.geckoterminal.com/api/v2/networks/solana";
 
-interface Cand { pool: string; dex: string; venue: ReturnType<typeof venueOfDex>; liq: number; vol: number; /** GeckoTerminal gave a 24 h volume (0 is then a real 0, not a missing figure) */ volKnown: boolean; symbol: string; name: string; createdMs?: number }
+interface Cand { pool: string; dex: string; venue: ReturnType<typeof venueOfDex>; liq: number; vol: number; /** GeckoTerminal gave a 24 h volume (0 is then a real 0, not a missing figure) */ volKnown: boolean; /** GeckoTerminal 24 h price change, percent */ chg24?: number; symbol: string; name: string; createdMs?: number }
 const clean = (s: unknown, max: number): string => (typeof s === "string" ? s.replace(/[^\p{L}\p{N} ._$-]/gu, "").trim().slice(0, max) : "");
 const rel = (e: unknown, r: string): string | null => { const v = (e as { relationships?: Record<string, { data?: { id?: unknown } }> }).relationships?.[r]?.data?.id; return typeof v === "string" ? v : null; };
 const tokOf = (e: unknown, r: string): string | null => { const v = rel(e, r); return v && v.startsWith("solana_") ? v.slice(7) : null; };
@@ -55,7 +57,7 @@ export function parseTokenPools(json: unknown, mint: string): { sol: Cand[]; oth
       const liqRaw = Number(a.reserve_in_usd), volRaw = Number((a.volume_usd as { h24?: unknown } | undefined)?.h24);
       const created = typeof a.pool_created_at === "string" ? Date.parse(a.pool_created_at) : NaN;
       const sym = clean(typeof a.name === "string" ? a.name.split(" / ").find((x) => x.trim().toUpperCase() !== "SOL") ?? "" : "", 12);
-      sol.push({ pool: a.address as string, dex, venue: venueOfDex(dex), liq: Number.isFinite(liqRaw) && liqRaw > 0 ? liqRaw : 0, vol: Number.isFinite(volRaw) && volRaw > 0 ? volRaw : 0, volKnown: Number.isFinite(volRaw), symbol: sym || mint.slice(0, 4), name: sym || mint.slice(0, 4), ...(Number.isFinite(created) && created > 0 ? { createdMs: created } : {}) });
+      sol.push({ pool: a.address as string, dex, venue: venueOfDex(dex), liq: Number.isFinite(liqRaw) && liqRaw > 0 ? liqRaw : 0, vol: Number.isFinite(volRaw) && volRaw > 0 ? volRaw : 0, volKnown: Number.isFinite(volRaw), ...(Number.isFinite(Number((a.price_change_percentage as { h24?: unknown } | undefined)?.h24)) ? { chg24: Number((a.price_change_percentage as { h24?: unknown }).h24) } : {}), symbol: sym || mint.slice(0, 4), name: sym || mint.slice(0, 4), ...(Number.isFinite(created) && created > 0 ? { createdMs: created } : {}) });
     } catch { other++; }
   }
   return { sol, other };
@@ -77,7 +79,7 @@ const solText = (lamports: bigint) => `${Number(lamports / 1_000_000n) / 1000}`;
 
 export class MarketResolver {
   private nowMs: () => number; private sleep: (ms: number) => Promise<void>; private gap: number;
-  private minVol: number;
+  private minVol: number; private rules: ListingRules;
   private minLiq: bigint; private perWallet: number; private lookups: number; private anonPerMin: number; private anonGlobal: number;
   private adds = new Map<string, number[]>(); private looks = new Map<string, number[]>(); private anon = new Map<string, number[]>(); private anonAll = new Map<string, number[]>();
   private refusals = new Map<string, { until: number; err: PaperError }>();
@@ -86,7 +88,7 @@ export class MarketResolver {
   private queue: Promise<unknown> = Promise.resolve(); private queued = 0; private lastCall = -Infinity; private pausedUntil = 0;
   constructor(private o: ResolverOptions) {
     this.nowMs = o.nowMs ?? Date.now; this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))); this.gap = o.gapMs ?? 2_500;
-    this.minVol = o.minVolumeUsd ?? 1_000; this.minLiq = o.minLiqLamports ?? 300_000_000_000n; this.perWallet = o.maxPerWalletPerHour ?? 5; this.lookups = o.lookupsPerWalletPerHour ?? 30;
+    this.rules = { ...LISTING_RULES, ...o.rules }; this.minVol = o.minVolumeUsd ?? 1_000; this.minLiq = o.minLiqLamports ?? 300_000_000_000n; this.perWallet = o.maxPerWalletPerHour ?? 5; this.lookups = o.lookupsPerWalletPerHour ?? 30;
     this.anonPerMin = o.anonPerMin ?? 4; this.anonGlobal = o.anonGlobalPerMin ?? 20;
   }
   get minLiqSol(): number { return Number(this.minLiq / 1_000_000n) / 1000; }
@@ -211,6 +213,8 @@ export class MarketResolver {
     }
     if (best.i.solLamports < this.minLiq) throw refuse(422, "low_liquidity", `No SOL pool with at least ${this.minLiqSol} SOL (the deepest has ${solText(best.i.solLamports)} SOL).`);
     if (this.minVol > 0 && best.c.volKnown && best.c.vol < this.minVol) throw refuse(422, "inactive", `This coin has almost no trading (about $${Math.round(best.c.vol)} in 24 h, the minimum is $${this.minVol}).`);
+    const bad = listingProblem({ ...(best.c.createdMs !== undefined ? { createdMs: best.c.createdMs } : {}), ...(best.c.volKnown ? { volume24hUsd: best.c.vol } : {}), liquidityUsd: best.c.liq, ...(best.c.chg24 !== undefined ? { priceChange24hPct: best.c.chg24 } : {}) }, this.rules, this.nowMs());
+    if (bad) { const [code, why] = bad.split(": "); throw refuse(422, code, `This coin is not admitted (${why}).`); }
     return { r: this.shape(best.i, best.c.symbol, "preview", 300, false), c: best.c };
   }
 }
