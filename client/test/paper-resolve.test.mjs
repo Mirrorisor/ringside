@@ -200,7 +200,7 @@ test("anonymous resolve is a read-only PREVIEW under a stricter limit: nothing i
 });
 test("on-demand markets: evicted after 24 h without trades, pinned while anyone has exposure, a trade resets the clock, and they survive a restart", async () => {
   const g = fakeGt(); const saved = [];
-  const T = await paperWorld({ extOpts: { onDemandChange: (l) => saved.push(l) }, resolve: { fetchJson: g.fetchJson } });
+  const T = await paperWorld({ extOpts: { onDemandChange: (l) => saved.push(l), delist: { inactiveMs: 1e12 } }, resolve: { fetchJson: g.fetchJson } }); // (the fake pools never swap: switch the 12 h no-swap delisting off)
   try {
     const mk = () => { const p = T.w.cp(900n * SOL, 10n ** 12n); g.pools(p.mint, [row(p, p.mint, "raydium")]); return p; };
     const [idle, held, traded] = [mk(), mk(), mk()];
@@ -245,4 +245,25 @@ test("setup: externalSource hands back the resolver, restores saved on-demand po
   const off = { store }; externalSource(ringside, w.rpc, w.limiter, { PAPER_EXTERNAL_DISCOVERY: "1", PAPER_EXTERNAL_ONDEMAND_MAX: "0" }, "mainnet", 5000, () => {}, [], off);
   assert.equal(off.resolver, undefined);
   assert.throws(() => externalSource(ringside, w.rpc, w.limiter, { PAPER_EXTERNAL_DISCOVERY: "1", PAPER_EXTERNAL_ONDEMAND_MAX: "999" }, "mainnet", 5000, () => {}, [], {}), /PAPER_EXTERNAL_ONDEMAND_MAX/);
+});
+
+// ---- listing filters: dead coins are not added ----
+test("resolve: a coin with almost no trading (24 h volume under the minimum) is refused as inactive; a missing volume figure is not held against it; a blocked (delisted) pool is refused", async () => {
+  const g = fakeGt(), T = await paperWorld({ resolve: { fetchJson: g.fetchJson, minVolumeUsd: 1_000 } });
+  try {
+    const w = T.w;
+    const withVol = (doc, vol) => { doc.data[0].attributes.volume_usd = { h24: String(vol) }; return doc; };
+    const dead = w.pump(900n * SOL, 10n ** 12n); g.routes.set(`tokens/${dead.mint}/pools?page=1`, withVol(gecko("x", [row(dead, dead.mint, "pumpswap")]), 12));
+    let r = await resolve(T, dead.mint); assert.equal(r.status, 422); assert.equal(r.json.error.code, "inactive"); assert.match(r.json.error.message, /almost no trading/);
+    assert.equal(T.ext.onDemandCount(), 0, "nothing was added");
+    const busy = w.pump(900n * SOL, 10n ** 12n); g.routes.set(`tokens/${busy.mint}/pools?page=1`, withVol(gecko("x", [row(busy, busy.mint, "pumpswap")]), 250_000));
+    r = await resolve(T, busy.mint); assert.equal(r.json.added, true);
+    const unknown = w.pump(900n * SOL, 10n ** 12n); g.pools(unknown.mint, [row(unknown, unknown.mint, "pumpswap")]); // no volume figure at all
+    r = await resolve(T, unknown.mint); assert.equal(r.json.added, true);
+    // a pool delisted a moment ago is not offered again
+    const gone = w.pump(900n * SOL, 10n ** 12n); g.pools(gone.mint, [row(gone, gone.mint, "pumpswap")]);
+    T.ext.restoreBlocked([{ pool: gone.pool, untilMs: w.now + HOUR }]);
+    r = await resolve(T, gone.mint); assert.equal(r.status, 422); assert.equal(r.json.error.code, "pool_unusable"); assert.match(r.json.error.message, /delisted/);
+    assert.equal(T.ext.addOnDemand({ pool: gone.pool }), "delisted");
+  } finally { T.close(); }
 });

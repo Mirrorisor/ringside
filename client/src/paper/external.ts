@@ -47,6 +47,7 @@ import { VENUE_LABEL, PoolReject, WSOL, decodePubkey, isPoolAddress, keyAt, hasD
 export { PoolReject, decodePubkey, isPoolAddress, type DecodedPool };
 import { RateLimiter, b58, type PaperRpc, type PriceSource, type SolUsd, type TokenQuote } from "./prices.js";
 import type { PriceView } from "./engine.js";
+import type { DelistNotice } from "./prices.js";
 import type { Cluster } from "../cluster.js";
 
 export type { Venue };
@@ -64,6 +65,21 @@ export const CPSWAP_POOL_DISC = disc("PoolState");
 
 /** Hard bounds. */
 export const MAX_POOLS = 200;
+/**
+ * DELISTING (docs/delisting.md). A listed pool that stops being a market worth trading against is delisted: the market leaves the list, orders on it are refused and
+ * whatever is still open on it is settled (service.ts) at the last VALID pool price. Three reasons, each needing a SUSTAINED condition so one bad RPC read never delists:
+ *   drained    real SOL liquidity under the floor (`minLiqLamports`; configured pools: a tenth of it) on every read for `lowLiqMs`, over at least `minReads` reads in a row
+ *   broken     the pool cannot be priced (closed, emptied, swaps disabled, no longer the verified pool ...) on every read for `brokenMs`; RPC errors never count
+ *   inactive   the pool's vault balances did not change at all (no swap) for `inactiveMs`
+ * A good read (liquidity back over the floor, the pool readable) restarts the clock, so a pool hovering around the floor does not flap. A delisted pool is not listed again
+ * for `blockMs`; after that it must pass the normal listing checks (floor, discovery filters) like any new pool.
+ */
+export interface DelistRules { lowLiqMs: number; brokenMs: number; inactiveMs: number; minReads: number; blockMs: number }
+export const DELIST_RULES: DelistRules = { lowLiqMs: 10 * 60_000, brokenMs: 15 * 60_000, inactiveMs: 12 * 3_600_000, minReads: 3, blockMs: 24 * 3_600_000 };
+/** A configured (operator-pinned) pool is exempt from the listing floor but not from draining: it is delisted under this fraction of the floor. */
+export const CONFIGURED_DRAIN_FRACTION = 10n;
+/** Pool-intrinsic reasons a read fails (the pool itself is wrong, not our connection): only these count towards `broken`. */
+const BROKEN_CODES = new Set(["empty_pool", "vault_missing", "pool_missing", "pool_changed", "swap_disabled", "bad_vault", "vault_mismatch"]);
 const RESOLVE_RETRY_MS = 5 * 60_000, MIN_SAMPLE_GAP_MS = 1_000, CHUNK_POOLS = 30, STALE_QUOTE_MS = 30_000;
 
 // ---- decoders ----------------------------------------------------------------------------------------------------
@@ -285,6 +301,12 @@ interface PoolState {
   meta?: Meta; rejected?: { code: string; atMs: number };
   ring: TwapRing;
   last?: { twap: bigint; spot: bigint; sol: bigint; tokens: bigint; tMs: number };
+  /** The last read taken while the pool was healthy (liquidity over the limit): the price a delisting settles at. Kept when later reads fail. */
+  good?: { twap: bigint; spot: bigint; sol: bigint; tMs: number };
+  /** The current run of unhealthy reads (see DelistRules): when it began and how many reads it has. A healthy read clears it. */
+  bad?: { kind: "drained" | "broken"; t0: number; n: number };
+  /** The vault balances last seen and since when they have been the same (no swap). */
+  activity?: { b: bigint; q: bigint; changedMs: number };
   lastAttemptMs: number;
   status: { state: "pending" | "ok" | "warming" | "unavailable"; reason?: string };
 }
@@ -297,7 +319,7 @@ export interface ExternalOptions {
   log?: (m: string) => void;
   /** Re-run discovery this often (default 6 h). */
   discover?: () => Promise<DiscoveredPool[]>; discoveryMs?: number;
-  /** Smallest real SOL liquidity (lamports, read on chain) a DISCOVERED pool may have; configured and pinned pools are exempt. 0 = no floor. */
+  /** Smallest real SOL liquidity (lamports, read on chain) a pool may have to be listed AND to stay listed (a listed pool under it for `DelistRules.lowLiqMs` is delisted); configured pools are held to a tenth of it. 0 = no floor. */
   minLiqLamports?: bigint;
   /** A quote older than this is no longer served (default 30 s, like PriceCache.maxStaleMs). */
   staleMs?: number;
@@ -309,6 +331,8 @@ export interface ExternalOptions {
   exposure?: () => Iterable<string>;
   /** Called (at most once a minute) with the on-demand pools when they changed, so they can be saved and restored after a restart. */
   onDemandChange?: (list: OnDemandRecord[]) => void;
+  /** Delisting timings (see DelistRules); omitted fields use DELIST_RULES. */
+  delist?: Partial<DelistRules>;
 }
 export interface OnDemandRecord { pool: string; symbol?: string; name?: string; createdMs?: number; usedMs: number }
 /** What `inspect` verified about a pool on chain. */
@@ -327,6 +351,10 @@ export class ExternalPriceSource {
   private candidates: { pool: string; symbol?: string; name?: string; createdMs?: number }[] = [];
   private refill() { if (this.candidates.length) this.addPools(this.candidates); }
   private configured = new Set<string>();
+  /** Delisted pools and when they may be listed again; and the notices not yet taken. */
+  private blocked = new Map<string, number>();
+  private delistedQ: DelistNotice[] = [];
+  private get rules(): DelistRules { return { ...DELIST_RULES, ...this.o.delist }; }
   private byMint = new Map<string, string>();
   private nowMs: () => number;
   private chain: Promise<unknown> = Promise.resolve();
@@ -340,20 +368,47 @@ export class ExternalPriceSource {
   private log(m: string) { this.o.log?.(m); }
 
   /** Adds pools (validated, deduplicated, bounded). `force` skips the `max` cap (configured pools). Returns how many were added. */
-  addPools(list: { pool: string; symbol?: string; name?: string; createdMs?: number }[], force = false): number {
+  addPools(list: { pool: string; symbol?: string; name?: string; createdMs?: number }[], force = false, pinned = false): number {
     let n = 0;
     for (const p of list) {
       if (!isPoolAddress(p.pool) || this.pools.has(p.pool) || this.pools.size >= MAX_POOLS) continue;
+      if (this.isBlocked(p.pool)) continue; // delisted: not even a configured or pinned pool comes back before its block ends
       if (!force && this.dropped.has(p.pool)) continue;
       if (!force && (this.lowLiq.get(p.pool) ?? 0) > this.nowMs()) continue;
-      if (force) this.configured.add(p.pool);
+      if (force && !pinned) this.configured.add(p.pool);
       if (!force && this.pools.size - this.onDemand.size >= (this.o.max ?? 50)) break;
       this.pools.set(p.pool, { pool: p.pool, label: p.symbol ? { symbol: clean(p.symbol, 12), name: clean(p.name ?? p.symbol, 32) } : undefined, ring: new TwapRing(), lastAttemptMs: -Infinity, status: { state: "pending" }, ...(p.createdMs ? { createdMs: p.createdMs } : {}) });
       n++;
     }
     return n;
   }
+  /** Re-adds the pools somebody still holds a position, order or trigger in after a restart: outside the discovery cap, but NOT exempt from the liquidity floor (unlike configured pools). */
+  addPinned(list: { pool: string; symbol?: string; name?: string; createdMs?: number }[]): number { return this.addPools(list, true, true); }
   has(mint: string): boolean { return this.byMint.has(mint); }
+  /** True while a delisted pool is blocked from being listed again. */
+  isBlocked(pool: string): boolean { const u = this.blocked.get(pool); if (u === undefined) return false; if (u > this.nowMs()) return true; this.blocked.delete(pool); return false; }
+  /** Blocks pools delisted before a restart (saved by the service). */
+  restoreBlocked(list: { pool: string; untilMs: number }[]) { for (const b of list.slice(0, 1_000)) if (isPoolAddress(b.pool) && Number.isFinite(b.untilMs)) this.blocked.set(b.pool, b.untilMs); }
+  /** Markets delisted since the last call. */
+  takeDelisted(): DelistNotice[] { const d = this.delistedQ; this.delistedQ = []; return d; }
+  /**
+   * Delists a listed pool: removes it (market, mint index, on-demand record), blocks it for `blockMs` and queues the notice the cache and the service act on.
+   * The notice carries the last healthy price (if there ever was one in this process).
+   */
+  private delist(s: PoolState, reason: DelistNotice["reason"], detail: string, t: number) {
+    const m = s.meta;
+    this.drop(s.pool);
+    this.blocked.set(s.pool, t + this.rules.blockMs);
+    this.lowLiq.delete(s.pool);
+    if (m) {
+      const sym = s.label?.symbol || m.baseMint.slice(0, 4);
+      this.delistedQ.push({ mint: m.baseMint, pool: s.pool, symbol: sym, name: s.label?.name || sym, decimals: m.decimals, reason, detail, atMs: t,
+        ...(s.good ? { price: { twapQ64: s.good.twap, spotQ64: s.good.spot, atMs: s.good.tMs, solLamports: s.good.sol } } : {}) });
+    }
+    this.log(`[paper] external pool ${s.pool.slice(0, 8)}…: DELISTED (${reason}: ${detail})`);
+    this.lastDiscovery = Math.min(this.lastDiscovery, t - (this.o.discoveryMs ?? 6 * 3_600_000) + 120_000);
+    this.refill();
+  }
   poolCount(): number { return this.pools.size; }
   /** Removes a pool and everything that points at it (market, mint index, on-demand record). */
   private drop(pool: string) {
@@ -484,19 +539,28 @@ export class ExternalPriceSource {
       let infos: ({ data: Uint8Array; owner: string } | null)[];
       try { infos = await this.read(chunk.flatMap((s) => [s.pool, s.meta!.baseVault, s.meta!.quoteVault])); } catch (e) { for (const s of chunk) this.fail(s, "rpc_error", (e as Error).message); continue; }
       chunk.forEach((s, k) => {
-        try { this.sampleOne(s, infos[k * 3], infos[k * 3 + 1], infos[k * 3 + 2], t); } catch (e) {
-          if (e instanceof PoolReject && e.code === "low_liquidity" && !this.configured.has(s.pool) && !exposedNow.has(s.meta?.baseMint ?? "")) { // a pool somebody is exposed to is never dropped (it goes unavailable instead)
-            // Too thin to trade against: free the slot, retry after LOW_LIQ_RETRY_MS, and run discovery again soon to fill it.
-            this.drop(s.pool); this.lowLiq.set(s.pool, t + LOW_LIQ_RETRY_MS);
-            this.lastDiscovery = Math.min(this.lastDiscovery, t - (this.o.discoveryMs ?? 6 * 3_600_000) + 120_000);
-            this.log(`[paper] external pool ${s.pool.slice(0, 8)}…: dropped for now (${e.message})`);
-            this.refill();
-            return;
-          }
-          this.fail(s, e instanceof PoolReject ? e.code : "bad_pool_data", (e as Error).message);
-        }
+        try { this.sampleOne(s, infos[k * 3], infos[k * 3 + 1], infos[k * 3 + 2], t); } catch (e) { this.onSampleError(s, e, t, exposedNow); }
       });
     }
+  }
+  /** What a failed read means (see DelistRules): a pool that was never listed and nobody holds is dropped at once; a listed or held one goes through the sustained-condition clock. */
+  private onSampleError(s: PoolState, e: unknown, t: number, exposedNow: Set<string>) {
+    const code = e instanceof PoolReject ? e.code : "bad_pool_data", msg = (e as Error).message;
+    const kind: "drained" | "broken" | null = code === "low_liquidity" ? "drained" : BROKEN_CODES.has(code) ? "broken" : null;
+    if (kind === "drained" && !s.last && !this.configured.has(s.pool) && !exposedNow.has(s.meta?.baseMint ?? "")) {
+      // Never listed (no price was ever served) and nobody is exposed: too thin to list. Free the slot, retry after LOW_LIQ_RETRY_MS, and run discovery again soon to fill it.
+      this.drop(s.pool); this.lowLiq.set(s.pool, t + LOW_LIQ_RETRY_MS);
+      this.lastDiscovery = Math.min(this.lastDiscovery, t - (this.o.discoveryMs ?? 6 * 3_600_000) + 120_000);
+      this.log(`[paper] external pool ${s.pool.slice(0, 8)}…: not listed (${msg})`);
+      this.refill();
+      return;
+    }
+    this.fail(s, code, msg);
+    if (!kind) return; // an RPC error or unreadable data says nothing about the pool: the clock neither runs nor resets
+    if (!s.bad || s.bad.kind !== kind) s.bad = { kind, t0: t, n: 0 };
+    s.bad.n++;
+    const r = this.rules, need = kind === "drained" ? r.lowLiqMs : r.brokenMs;
+    if (t - s.bad.t0 >= need && s.bad.n >= r.minReads) this.delist(s, kind, msg, t);
   }
   private sampleOne(s: PoolState, pool: { data: Uint8Array; owner: string } | null, bv: { data: Uint8Array; owner: string } | null, qv: { data: Uint8Array; owner: string } | null, t: number) {
     const m = s.meta!;
@@ -506,8 +570,9 @@ export class ExternalPriceSource {
     this.checkVault(bv, m.baseMint); this.checkVault(qv, m.quoteMint);
     const qBal = decodeTokenAccount(qv.data).amount, bBal = decodeTokenAccount(bv.data).amount;
     const floor = this.o.minLiqLamports ?? 0n;
+    const limit = this.configured.has(s.pool) ? floor / CONFIGURED_DRAIN_FRACTION : floor; // configured pools: exempt from the listing floor, not from draining
     const netSol = netOfFees(qBal, dp.quoteFees);
-    if (floor > 0n && netSol < floor && !this.configured.has(s.pool)) throw new PoolReject("low_liquidity", `${Number(netSol / 1_000_000n) / 1000} SOL of real liquidity, under the ${Number(floor / 1_000_000n) / 1000} SOL floor`);
+    if (limit > 0n && netSol < limit) throw new PoolReject("low_liquidity", `${Number(netSol / 1_000_000n) / 1000} SOL of real liquidity, under the ${Number(limit / 1_000_000n) / 1000} SOL floor`);
     const { sol, tokens, spot } = this.readings(dp, bBal, qBal);
     const last = s.ring.lastMs;
     if (last !== null && t - last > 2 * this.crankMs) s.ring.clear(); // a gap in the history: warm up again
@@ -515,6 +580,12 @@ export class ExternalPriceSource {
     const tw = s.ring.twap() ?? [spot, 0];
     s.last = { twap: tw[0], spot, sol, tokens, tMs: t };
     s.status = { state: tw[1] >= WINDOW_MS ? "ok" : "warming" };
+    // A healthy read: the unhealthy clock restarts, and this is now the price a delisting would settle at.
+    s.bad = undefined;
+    s.good = { twap: tw[0], spot, sol, tMs: t };
+    // No swap at all for `inactiveMs` (the vault balances are exactly the same): a dead pool, whatever it still holds.
+    if (!s.activity || s.activity.b !== bBal || s.activity.q !== qBal) s.activity = { b: bBal, q: qBal, changedMs: t };
+    else if (t - s.activity.changedMs >= this.rules.inactiveMs) this.delist(s, "inactive", `no swap for ${Math.round((t - s.activity.changedMs) / 3_600_000)} h`, t);
   }
 
   private quoteOf(s: PoolState, now: number): TokenQuote | null {
@@ -558,8 +629,9 @@ export class ExternalPriceSource {
    * Starts tracking a pool a user asked for. "added": new; "exists": already tracked (an on-demand one is marked used now); "full": the cap of
    * on-demand pools is reached (nothing is evicted to make room). The pool is sampled by the next crank, or at once with `sampleNow`.
    */
-  addOnDemand(p: { pool: string; symbol?: string; name?: string; createdMs?: number }, usedMs = this.nowMs()): "added" | "exists" | "full" {
+  addOnDemand(p: { pool: string; symbol?: string; name?: string; createdMs?: number }, usedMs = this.nowMs()): "added" | "exists" | "full" | "delisted" {
     if (!isPoolAddress(p.pool)) return "full";
+    if (this.isBlocked(p.pool)) return "delisted";
     const have = this.pools.get(p.pool);
     if (have) { const r = this.onDemand.get(p.pool); if (r) { r.usedMs = usedMs; this.onDemandDirty = true; } return "exists"; }
     if (this.onDemand.size >= (this.o.onDemandMax ?? 100) || this.pools.size >= MAX_POOLS + (this.o.onDemandMax ?? 100)) return "full";
@@ -651,8 +723,10 @@ export class ExternalPriceSource {
       enabled: true as const, pools: [...this.pools.values()].slice(0, MAX_POOLS).map((s) => {
         const cov = s.ring.twap();
         return { pool: s.pool, onDemand: this.onDemand.has(s.pool), venue: s.meta?.venue ?? null, mint: s.meta?.baseMint ?? null, symbol: s.label?.symbol ?? null, state: s.status.state, reason: s.status.reason ?? null,
-          sampleAgeMs: s.last ? now - s.last.tMs : null, coveredSec: cov ? Math.floor(cov[1] / 1000) : 0 };
+          sampleAgeMs: s.last ? now - s.last.tMs : null, coveredSec: cov ? Math.floor(cov[1] / 1000) : 0,
+          ...(s.bad ? { unhealthy: s.bad.kind, unhealthyForSec: Math.floor((now - s.bad.t0) / 1000) } : {}) };
       }),
+      delistedBlocked: [...this.blocked.values()].filter((u) => u > now).length,
     };
   }
 }
@@ -682,4 +756,5 @@ export class CompositePriceSource implements PriceSource {
   async tick(): Promise<void> { await this.ext.tick(); }
   status() { return this.ext.status(); }
   evicted(): string[] { return this.ext.takeEvicted(); }
+  delisted(): DelistNotice[] { return this.ext.takeDelisted(); }
 }

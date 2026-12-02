@@ -13,7 +13,8 @@ import { fromJson, toJson, type LpAccount, type Market, type Position, type Side
 
 export interface AccountRow { wallet: string; cash: bigint; startUsdc: bigint; topupsTotal: bigint; lastTopupTs: number; createdAt: number }
 export interface PositionRow { pos: Position; /** cost basis: everything the trader posted into this position (collateral incl. fees), reduced pro rata as it closes */ basis: bigint }
-export type TradeKind = "open" | "increase" | "reduce" | "close" | "liquidation" | "adl";
+/** "delist": the market was delisted (pool drained, broken or dead) and the position was settled by the system at the last valid pool price (docs/delisting.md). */
+export type TradeKind = "open" | "increase" | "reduce" | "close" | "liquidation" | "adl" | "delist";
 export interface TradeRow {
   id: number; ts: number; wallet: string; mint: string; kind: TradeKind; side: Side;
   sizeUsd: bigint; collateral: bigint; px: bigint; mark: bigint; fee: bigint; payout: bigint;
@@ -31,7 +32,15 @@ export interface LimitOrderRow {
   stopLossQ64: bigint | null; takeProfitQ64: bigint | null; createdTs: number; expiresTs: number; status: OrderStatus;
   /** Why it has not filled yet (last refusal), or a note on how it ended. */ reason: string | null; reasonTs: number; closedTs: number; tradeId: number | null;
 }
-export const CLOSING: readonly TradeKind[] = ["reduce", "close", "liquidation", "adl"];
+export const CLOSING: readonly TradeKind[] = ["reduce", "close", "liquidation", "adl", "delist"];
+/** Why an external market was delisted (external.ts `DelistNotice`). */
+export type DelistReason = "drained" | "broken" | "inactive";
+/** A delisted market's record: kept forever so history, orders and the market page can explain what happened. */
+export interface DelistedRow {
+  mint: string; pool: string; symbol: string; name: string; decimals: number; reason: DelistReason; detail: string; ts: number;
+  /** The price (Q64 SOL per base unit) positions were settled at, and where it came from. */ priceQ64: bigint; priceSource: "twap" | "spot" | "anchor"; priceAtMs: number;
+  positions: number; orders: number;
+}
 
 const n = (v: unknown) => Number(v);
 const big = (v: unknown) => BigInt(v as number | string);
@@ -75,6 +84,9 @@ export class PaperStore implements HistoryStore, TokenInfoStore {
       CREATE TABLE IF NOT EXISTS paper_candles (mint TEXT NOT NULL, res INTEGER NOT NULL, t INTEGER NOT NULL, ohlc BLOB NOT NULL, PRIMARY KEY (mint, res, t)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS paper_tokeninfo (mint TEXT PRIMARY KEY, info TEXT, info_at INTEGER NOT NULL DEFAULT 0, mkt TEXT, mkt_at INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS paper_candles_t ON paper_candles (res, t);
+      CREATE TABLE IF NOT EXISTS paper_delisted (
+        mint TEXT PRIMARY KEY, pool TEXT NOT NULL, symbol TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', decimals INTEGER NOT NULL DEFAULT 6, reason TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+        ts INTEGER NOT NULL, price TEXT NOT NULL, price_source TEXT NOT NULL, price_at_ms INTEGER NOT NULL DEFAULT 0, positions INTEGER NOT NULL DEFAULT 0, orders INTEGER NOT NULL DEFAULT 0);
     `);
     this.migrate();
   }
@@ -245,6 +257,28 @@ export class PaperStore implements HistoryStore, TokenInfoStore {
   allWithdrawals(): Withdrawal[] { return (this.db.prepare("SELECT json FROM paper_withdrawals ORDER BY wallet").all() as { json: string }[]).map((r) => fromJson<Withdrawal>(r.json)); }
   lpHolders(): number { return n((this.db.prepare("SELECT COUNT(*) AS c FROM paper_lp WHERE CAST(shares AS INTEGER) > 0").get() as { c: number }).c); }
 
+  // ---- delisted markets (docs/delisting.md) ----
+  getDelisted(mint: string): DelistedRow | null { const r = this.db.prepare("SELECT * FROM paper_delisted WHERE mint = ?").get(mint) as Record<string, unknown> | undefined; return r ? this.delistedRow(r) : null; }
+  /** Newest first. */
+  delistedList(limit = 100): DelistedRow[] { return (this.db.prepare("SELECT * FROM paper_delisted ORDER BY ts DESC, mint LIMIT ?").all(limit) as Record<string, unknown>[]).map(this.delistedRow); }
+  /** Records a delisting (a market delisted again later, after a re-listing, replaces its record). */
+  putDelisted(d: DelistedRow) {
+    this.db.prepare(`INSERT INTO paper_delisted (mint, pool, symbol, name, decimals, reason, detail, ts, price, price_source, price_at_ms, positions, orders) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (mint) DO UPDATE SET pool = excluded.pool, symbol = excluded.symbol, name = excluded.name, decimals = excluded.decimals, reason = excluded.reason, detail = excluded.detail, ts = excluded.ts,
+      price = excluded.price, price_source = excluded.price_source, price_at_ms = excluded.price_at_ms, positions = excluded.positions, orders = excluded.orders`)
+      .run(d.mint, d.pool, d.symbol, d.name, d.decimals, d.reason, d.detail, d.ts, String(d.priceQ64), d.priceSource, d.priceAtMs, d.positions, d.orders);
+  }
+  /** A re-listed market (its pool recovered and passed the listing checks again) is no longer delisted; its record is kept in the trade log's notes only. */
+  clearDelisted(mint: string) { this.db.prepare("DELETE FROM paper_delisted WHERE mint = ?").run(mint); }
+  /** The caller's delisting settlements since `sinceSec`, newest first. */
+  delistSettlements(wallet: string, sinceSec: number): TradeRow[] {
+    return (this.db.prepare("SELECT * FROM paper_trades WHERE wallet = ? AND kind = 'delist' AND ts >= ? ORDER BY id DESC LIMIT 50").all(wallet, sinceSec) as Record<string, unknown>[]).map(this.tradeRow);
+  }
+  private delistedRow = (r: Record<string, unknown>): DelistedRow => ({
+    mint: String(r.mint), pool: String(r.pool), symbol: String(r.symbol), name: String(r.name), decimals: n(r.decimals), reason: r.reason as DelistReason, detail: String(r.detail), ts: n(r.ts),
+    priceQ64: big(r.price), priceSource: r.price_source as DelistedRow["priceSource"], priceAtMs: n(r.price_at_ms), positions: n(r.positions), orders: n(r.orders),
+  });
+
   // ---- trade log, events ----
   addTrade(t: Omit<TradeRow, "id">): number {
     const r = this.db.prepare(`INSERT INTO paper_trades (ts, wallet, mint, kind, side, size, collateral, px, mark, fee, payout, pnl, basis, fill_trigger, entry_px) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`)
@@ -274,14 +308,14 @@ export class PaperStore implements HistoryStore, TokenInfoStore {
     const rows = this.db.prepare(`SELECT t.wallet AS wallet, SUM(t.pnl) AS pnl, SUM(t.basis) AS basis, COUNT(*) AS trades, SUM(CASE WHEN t.pnl > 0 THEN 1 ELSE 0 END) AS wins,
         COALESCE(p.display_name, '') AS display_name
       FROM paper_trades t LEFT JOIN profiles p ON p.wallet = t.wallet
-      WHERE t.kind IN ('reduce', 'close', 'liquidation', 'adl') AND t.ts >= ? AND t.ts < ? AND COALESCE(p.public, 1) = 1
+      WHERE t.kind IN ('reduce', 'close', 'liquidation', 'adl', 'delist') AND t.ts >= ? AND t.ts < ? AND COALESCE(p.public, 1) = 1
       GROUP BY t.wallet HAVING COUNT(*) >= ? AND SUM(t.basis) > 0 ORDER BY ${order}, t.wallet LIMIT ?`).all(sinceSec, untilSec, minTrades, limit) as Record<string, unknown>[];
     return rows.map((r) => ({ wallet: String(r.wallet), displayName: String(r.display_name), pnl: big(r.pnl), basis: big(r.basis), trades: n(r.trades), wins: n(r.wins) }));
   }
   /** One wallet's numbers for the same window (for "your rank"), even when private. */
   walletStats(wallet: string, sinceSec: number, untilSec = Number.MAX_SAFE_INTEGER): LeaderRow {
     const r = this.db.prepare(`SELECT COALESCE(SUM(pnl), 0) AS pnl, COALESCE(SUM(basis), 0) AS basis, COUNT(*) AS trades, COALESCE(SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), 0) AS wins
-      FROM paper_trades WHERE wallet = ? AND kind IN ('reduce', 'close', 'liquidation', 'adl') AND ts >= ? AND ts < ?`).get(wallet, sinceSec, untilSec) as Record<string, unknown>;
+      FROM paper_trades WHERE wallet = ? AND kind IN ('reduce', 'close', 'liquidation', 'adl', 'delist') AND ts >= ? AND ts < ?`).get(wallet, sinceSec, untilSec) as Record<string, unknown>;
     return { wallet, displayName: "", pnl: big(r.pnl), basis: big(r.basis), trades: n(r.trades), wins: n(r.wins) };
   }
   /** Trade-log totals per market for analytics (volume and counts). */

@@ -10,8 +10,8 @@ import type { ResolveResult } from "./resolve.js";
 import { VENUE_LABEL } from "./poolbase.js";
 import { HL_SOLANA_MINTS, hlDisplayName, type TokenInfoService } from "./tokeninfo.js";
 import { PriceHistory, fraction, DAY_MS, MINUTE_MS, type Candle } from "./history.js";
-import { initialPriceQ64, type CachedQuote, type PriceCache, type SolUsd } from "./prices.js";
-import { CLOSING, type AccountRow, type LimitOrderRow, type PaperStore, type PositionRow, type TradeKind, type TradeRow, type TradeTrigger } from "./store.js";
+import { initialPriceQ64, type CachedQuote, type DelistNotice, type PriceCache, type SolUsd } from "./prices.js";
+import { CLOSING, type AccountRow, type DelistedRow, type LimitOrderRow, type PaperStore, type PositionRow, type TradeKind, type TradeRow, type TradeTrigger } from "./store.js";
 import { DEFAULT_SEASON_DAYS, defaultSeasonConfig, listSeasons, resolveSeason, seasonWindow, type SeasonConfig } from "./seasons.js";
 import { limitCrossed, triggerHit, triggerProblem, type TriggerKind } from "./triggers.js";
 import { HISTORY_MIN, LP_CAP_DEFAULT, RiskTracker, gridFromCandles, type LpCapConfig, type RiskAssessment } from "./volrisk.js";
@@ -128,6 +128,12 @@ export interface ServiceOptions {
   /** Called with a mint whenever an order on it is placed (on-demand markets count it as a trade, so they are not evicted as idle). */
   onTrade?: (mint: string) => void;
 }
+/** An external market not re-read for this long is not listed (its price is stale: the pool is gone, drained or unreadable); trading needs a quote under 30 s old anyway. */
+export const LIST_STALE_MS = 10 * 60_000;
+/** The words for each delisting reason, used by the API errors, the trade log note and the UI. */
+export const DELIST_TEXT: Record<DelistedRow["reason"], string> = { drained: "pool drained", broken: "pool unusable", inactive: "pool inactive" };
+const delistMessage = (d: Pick<DelistedRow, "symbol" | "reason" | "ts" | "priceQ64">): string =>
+  `${d.symbol || "This market"} was delisted (${DELIST_TEXT[d.reason]}) on ${new Date(d.ts * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC. Open positions were settled at the last valid pool price; no new orders are accepted.`;
 export interface CrankReport { markets: number; liquidations: number; adls: number; errors: number; skipped: number; triggers: number; limitFills: number; expired: number }
 
 export class PaperService {
@@ -389,7 +395,7 @@ export class PaperService {
   /** The listed markets, most liquid first (`q` matches mint, symbol or name). */
   private listed(q?: string): CachedQuote[] {
     const needle = (q ?? "").toLowerCase();
-    let list = this.cache.list().filter((c) => c.fetchedMs > -Infinity);
+    let list = this.cache.list().filter((c) => c.fetchedMs > -Infinity && !(c.quote.external && this.cache.ageMs(c) > LIST_STALE_MS)); // a pool not read for 10 minutes is not a market
     if (needle) list = list.filter((c) => c.quote.symbol.toLowerCase().includes(needle) || c.quote.name.toLowerCase().includes(needle) || c.quote.mint === q || (!!c.quote.hl && (needle === "hyperliquid" || needle === "hl")));
     list.sort((a, b) => (a.quote.view.solReserve === b.quote.view.solReserve ? (a.quote.mint < b.quote.mint ? -1 : 1) : a.quote.view.solReserve > b.quote.view.solReserve ? -1 : 1));
     return list;
@@ -416,7 +422,7 @@ export class PaperService {
     return { total: list.length, rows: list.slice(0, PUBLIC_MARKETS).map((c) => PaperService.publicView(this.marketView(c, vault, this.store.getMarket(c.quote.mint)))) };
   }
   /** Is this a listed market with a price read? (Anonymous detail never makes the cache read an unknown address.) */
-  hasMarket(mint: string): boolean { const c = this.cache.get(mint); return !!c && c.fetchedMs > -Infinity; }
+  hasMarket(mint: string): boolean { const c = this.cache.get(mint); return (!!c && c.fetchedMs > -Infinity) || this.store.getDelisted(mint) !== null; }
   /** What `wallet` can still open on each side here (engine `openRoom`), sizes as USDC strings. */
   private roomView(wallet: string, t: CachedQuote["quote"], vault: Vault, mm: Market, clock: Clock, view: PriceView) {
     const one = (side: Side) => {
@@ -429,7 +435,7 @@ export class PaperService {
   /** One market with its 1-minute candles of the last `range` (1h default, or 24h): `candles: [[tMs, open, high, low, close], ...]`, prices Q64 strings in the market's own unit. */
   async marketDetail(mint: string, wallet?: string, range: HistoryRange = "1h") {
     const q = await this.cache.fresh(mint) ?? this.cache.get(mint);
-    if (!q || q.fetchedMs === -Infinity) throw err(404, "unknown_market", "Unknown token.");
+    if (!q || q.fetchedMs === -Infinity) { const d = this.store.getDelisted(mint); throw d ? err(410, "market_delisted", delistMessage(d)) : err(404, "unknown_market", "Unknown token."); }
     const view = this.store.tx(() => { const vault = this.vault(); this.applySol(vault, null); return this.marketView(q, vault, this.store.getMarket(mint), wallet); });
     if (q.quote.hl?.prevDayPxQ64) this.history.setBase(mint, q.quote.hl.prevDayPxQ64);
     this.touchInfo([q.quote], true);
@@ -512,6 +518,12 @@ export class PaperService {
    * acceptable bound is a normal outcome: `status: "rejected"` and nothing is taken, like execute_order's refund.
    */
   async order(wallet: string, req: OrderRequest) {
+    // A delisted market takes no orders (it has no price), whatever the request: say why instead of "unknown market" or "prices are stale".
+    if (!this.cache.get(req.mint)) {
+      const d = this.store.getDelisted(req.mint);
+      if (d) throw err(409, "market_delisted", delistMessage(d));
+    }
+    if (this.cache.pendingDelists().some((d) => d.mint === req.mint)) throw err(409, "market_delisted", "This market is being delisted (its pool drained or stopped working); no new orders are accepted.");
     const q = await this.cache.fresh(req.mint);
     if (!q || q.fetchedMs === -Infinity) {
       throw this.cache.get(req.mint) ? err(503, "prices_stale", "Prices are not fresh enough to trade; try again shortly.") : err(404, "unknown_market", "Unknown token.");
@@ -752,7 +764,9 @@ export class PaperService {
   }
   private tradeView(t: TradeRow) {
     const c = this.cache.get(t.mint);
-    return { paper: true as const, id: t.id, ts: t.ts, mint: t.mint, symbol: c?.quote.symbol ?? "", decimals: c?.quote.external?.decimals ?? 6, quote: quoteOf(c?.quote, this.store.getMarket(t.mint)), kind: t.kind, side: t.side === 0 ? "long" : "short", sizeUsd: usd(t.sizeUsd), collateral: usd(t.collateral),
+    const dl = t.kind === "delist" && !c ? this.store.getDelisted(t.mint) : null; // a delisted market has left the cache: its symbol and decimals come from its delisting record
+    return { paper: true as const, id: t.id, ts: t.ts, mint: t.mint, symbol: c?.quote.symbol ?? dl?.symbol ?? "", decimals: c?.quote.external?.decimals ?? dl?.decimals ?? 6, quote: quoteOf(c?.quote, this.store.getMarket(t.mint)), kind: t.kind,
+      ...(t.kind === "delist" ? { note: `Market delisted${dl ? ` (${DELIST_TEXT[dl.reason]})` : ""}: your position was settled at the last valid pool price, no fee.` } : {}), side: t.side === 0 ? "long" : "short", sizeUsd: usd(t.sizeUsd), collateral: usd(t.collateral),
       fillQ64: q64str(t.px), markQ64: q64str(t.mark), fee: usd(t.fee), payout: usd(t.payout), pnl: usd(t.pnl), basis: usd(t.basis), trigger: t.trigger ?? null, entryQ64: t.entryPx == null ? null : q64str(t.entryPx) };
   }
 
@@ -856,6 +870,7 @@ export class PaperService {
     await this.cache.refresh([...watch, ...this.cache.list().filter((c) => c.quote.hl).map((c) => c.quote.mint)]);
     const sol = await this.cache.solUsd();
     this.store.tx(() => { const v = this.vault(); this.applySol(v, sol); this.store.putVault(v); });
+    this.settleDelisted();
     for (const mint of watch) {
       const q = this.cache.get(mint);
       if (!q || q.fetchedMs === -Infinity || this.now() - q.fetchedMs > this.cache.maxStaleMs) { report.skipped++; continue; }
@@ -864,6 +879,59 @@ export class PaperService {
     this.recordHistory();
     this.store.setMeta("last_crank", String(this.now()));
     return report;
+  }
+  /** Settles every market the price source delisted (docs/delisting.md). A failed one stays queued and is retried by the next crank. */
+  private settleDelisted() {
+    for (const n of this.cache.pendingDelists()) {
+      try { this.store.tx(() => this.delistMarket(n)); this.cache.delistDone(n.mint); } catch (e) { this.log(`[paper] delisting ${n.mint}: settlement failed, will retry: ${(e as Error).message}`); }
+    }
+  }
+  /**
+   * Delists a market: settles every open position on it at the last valid pool price (`DelistNotice.price`: the pool's TWAP at its last healthy read; when the
+   * source never had one, the market's own last band anchor), with no fee and a trade-log row of kind "delist"; cancels its resting orders and refunds their
+   * collateral; and records the delisting. One transaction, so it is all or nothing.
+   */
+  private delistMarket(n: DelistNotice) {
+    const now = this.sec();
+    const market = this.store.getMarket(n.mint), rows = this.store.positionsIn(n.mint), orders = this.store.openOrdersIn(n.mint);
+    let price = 0n, source: DelistedRow["priceSource"] = "twap", at = 0;
+    if (n.price && n.price.twapQ64 > 0n) { price = n.price.twapQ64; at = n.price.atMs; }
+    else if (n.price && n.price.spotQ64 > 0n) { price = n.price.spotQ64; source = "spot"; at = n.price.atMs; }
+    else if (market && market.bandAnchorQ64 > 0n) { price = market.bandAnchorQ64; source = "anchor"; }
+    if (rows.length && price === 0n) price = rows[0].pos.entryPriceQ64; // nothing better exists: settle flat at entry
+    if (rows.length && !market) throw new Error("positions without a market row");
+    const vault = this.vault();
+    for (const r of rows) {
+      const entry = r.pos.entryPriceQ64;
+      const f = E.delistSettle({ vault, market: market!, pos: r.pos, clock: this.clock(0n) }, price);
+      const acct = this.account(r.pos.owner);
+      acct.cash += f.payout;
+      this.store.putAccount(acct);
+      this.store.addTrade({ ts: now, wallet: r.pos.owner, mint: n.mint, kind: "delist", side: r.pos.side, sizeUsd: f.sizeUsd, collateral: f.collateralReleased, px: price, mark: price, fee: 0n, payout: f.payout, pnl: f.payout - r.basis, basis: r.basis, entryPx: entry });
+      this.store.putPosition(r.pos, 0n);
+    }
+    for (const o of orders) {
+      const acct = this.account(o.wallet);
+      acct.cash += o.collateral;
+      this.store.putAccount(acct);
+      this.store.closeOrder(o.id, "cancelled", now, "market_delisted");
+      this.store.addEvent(now, o.wallet, "limit_cancelled", o.collateral, `order #${o.id} (market delisted)`);
+    }
+    this.store.putVault(vault);
+    if (market) this.store.putMarket(market, now);
+    this.store.putDelisted({ mint: n.mint, pool: n.pool, symbol: n.symbol, name: n.name, decimals: n.decimals, reason: n.reason, detail: n.detail.slice(0, 200), ts: now, priceQ64: price, priceSource: source, priceAtMs: at, positions: rows.length, orders: orders.length });
+    this.log(`[paper] DELISTED ${n.symbol} ${n.mint} (${n.reason}: ${n.detail}); settled ${rows.length} position(s) at ${source} ${price}, cancelled ${orders.length} order(s)`);
+  }
+  /** The delisted markets (newest first) and, for a signed-in wallet, what was settled for it in the last 30 days. */
+  delisted(wallet?: string) {
+    const rows = this.store.delistedList(50);
+    const since = this.sec() - 30 * 86_400;
+    const mine = wallet ? this.store.delistSettlements(wallet, since) : [];
+    return {
+      paper: true as const,
+      markets: rows.map((d) => ({ mint: d.mint, symbol: d.symbol, name: d.name, reason: d.reason, reasonText: DELIST_TEXT[d.reason], ts: d.ts, settlementQ64: q64str(d.priceQ64), settlementSource: d.priceSource, decimals: d.decimals, message: delistMessage(d) })),
+      mine: mine.map((t) => ({ mint: t.mint, symbol: rows.find((d) => d.mint === t.mint)?.symbol ?? this.store.getDelisted(t.mint)?.symbol ?? "", side: t.side === 0 ? "long" : "short", ts: t.ts, payout: usd(t.payout), pnl: usd(t.pnl), settlementQ64: q64str(t.px) })),
+    };
   }
   private crankMarket(q: CachedQuote, report: CrankReport) {
     const vault = this.vault();

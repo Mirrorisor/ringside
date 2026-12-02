@@ -403,7 +403,7 @@ const resetPosition = (p: Position) => { p.sizeUsd = 0n; p.collateral = 0n; p.en
 // ---- trading -----------------------------------------------------------------------------------------------------
 export interface Fill {
   status: "filled";
-  kind: "open" | "increase" | "reduce" | "close" | "liquidation" | "adl";
+  kind: "open" | "increase" | "reduce" | "close" | "liquidation" | "adl" | "delist";
   mark: bigint; /** price the fill happened at (worst-of for orders, the mark for liquidation / ADL) */ px: bigint;
   /** Fee charged (0 for ADL and liquidation). */ fee: bigint;
   /** Paper USDC credited to the trader's cash. */ payout: bigint;
@@ -527,6 +527,38 @@ export function closePosition(ctx: OrderCtx, o: { acceptablePriceQ64: bigint }):
     coverWithInsurance(vault, market);
     checkBudget(market, lpValue, ctx.view.risk?.adlClearBps);
     return { status: "filled", kind: "close", mark, px, fee, payout, realized, collateralReleased: collateral, sizeUsd: size, fundingRealized: 0n } as Fill;
+  });
+}
+
+/**
+ * PAPER EXTENSION: settles a position when its market is DELISTED (the pool drained or died, docs/delisting.md) at `settleQ64`, a price the caller
+ * vouches for (the last valid pool price). No price band, no worst-of-spot and NO FEE: the trader did not choose to close, so nothing is charged. Funding is
+ * settled as of the market's last accrual (no accrual here: a drained pool's reserve would distort the rate). Equity is floored at zero like any close
+ * (a long never owes more than its collateral); the payout is capped at what the vault holds, which is zero extra risk in practice. Never throws for a
+ * healthy state, so the crank can always clear a delisted market.
+ */
+export function delistSettle(ctx: { vault: Vault; market: Market; pos: Position; clock: Clock }, settleQ64: bigint): Fill {
+  need(settleQ64 > 0n, "BadArgs", "settlement price must be positive");
+  need(ctx.pos.sizeUsd > 0n, "NoPosition");
+  return atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]) => {
+    const lpValue = lpAssets(vault);
+    const isLong = pos.side === SIDE_LONG;
+    const size = pos.sizeUsd, collateral = pos.collateral;
+    const funding = fundingOwed(pos, market.fundingIndex);
+    const gross = pnl(pos, settleQ64) - funding;
+    let [payout, realized] = settleClose(pos, market, settleQ64, 0n);
+    if (payout > vault.balance) payout = vault.balance;
+    vault.traderCollateral -= collateral;
+    market.traderNetPnl += realized;
+    if (isLong) market.oiLong -= size; else market.oiShort -= size;
+    pay(vault, payout);
+    const l = market.ledger;
+    l.traderRealized += realized; l.fundingSettled += funding; l.closes += 1; l.volumeClosed += size;
+    if (gross < -collateral) l.badDebt += -gross - collateral;
+    resetPosition(pos);
+    coverWithInsurance(vault, market);
+    checkBudget(market, lpValue);
+    return { status: "filled", kind: "delist", mark: settleQ64, px: settleQ64, fee: 0n, payout, realized, collateralReleased: collateral, sizeUsd: size, fundingRealized: 0n } as Fill;
   });
 }
 

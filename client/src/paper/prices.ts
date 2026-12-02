@@ -53,6 +53,15 @@ export interface HlInfo {
 }
 export interface ExternalInfo { venue: "pumpswap" | "raydium-cpswap" | "raydium-amm" | "meteora-damm2" | "meteora-dlmm"; pool: string; /** token decimals (the engine prices lamports per base unit) */ decimals: number; /** the pool's creation time (GeckoTerminal), when known */ createdMs?: number; /** seconds until the TWAP window is full, while the market is warming */ warmEtaSec?: number; /** added by a user's search (evicted after 24 h without trades) */ onDemand?: boolean }
 export interface SolUsd { e6: bigint; ts: bigint; source: "pyth" | "hermes" | "fallback" }
+/**
+ * An external market the source stopped listing for good-reason (docs/delisting.md): "drained" (real SOL liquidity under the floor for a sustained time),
+ * "broken" (the pool cannot be read: closed, emptied, swaps disabled ...) or "inactive" (no swap at all for hours). `price` is the last VALID pool price (a
+ * sample taken while the pool was healthy) positions are settled at; absent when the source never had one (a restart straight into a drained pool).
+ */
+export interface DelistNotice {
+  mint: string; pool: string; symbol: string; name: string; decimals: number; reason: "drained" | "broken" | "inactive"; detail: string; atMs: number;
+  price?: { twapQ64: bigint; spotQ64: bigint; atMs: number; solLamports: bigint };
+}
 export interface PriceSource {
   /** Every launch token, with its curve state. May be cached by the source. */
   discover(): Promise<TokenQuote[]>;
@@ -63,6 +72,8 @@ export interface PriceSource {
   tick?(): Promise<void>;
   /** Optional: mints whose pools the source dropped since the last call; the cache forgets them. */
   evicted?(): string[];
+  /** Optional: markets the source delisted since the last call (drained, broken or dead pools). The cache forgets them at once; the service settles what is still open on them. */
+  delisted?(): DelistNotice[];
   /** Optional: JSON-safe health of the source's external pools (served by /paper/status). */
   status?(): unknown;
   /** Optional: JSON-safe health of the Hyperliquid source (served by /paper/status). */
@@ -387,6 +398,8 @@ export class PriceCache {
   private sol: { at: number; v: SolUsd | null } | null = null;
   private lastFull = -Infinity;
   private inflight = new Map<string, Promise<void>>();
+  /** Delisted markets the service has not settled yet (kept here, not lost, if the crank stops half way). */
+  private delistedQ: DelistNotice[] = [];
   private nowMs: () => number;
   private startedMs: number;
   constructor(private src: PriceSource, private o: PriceCacheOptions = {}) { this.nowMs = o.nowMs ?? Date.now; this.startedMs = this.nowMs(); }
@@ -402,6 +415,7 @@ export class PriceCache {
     const full = now - this.lastFull >= every;
     if (this.src.tick) { try { await this.src.tick(); } catch { /* an external source that fails keeps its own status; the crank goes on */ } }
     if (this.src.evicted) { try { for (const m of this.src.evicted()) { if (!watch.includes(m)) this.q.delete(m); } } catch { /* ignore */ } }
+    if (this.src.delisted) { try { for (const d of this.src.delisted()) { this.q.delete(d.mint); this.delistedQ.push(d); } } catch { /* ignore */ } }
     let mints = [...new Set(watch)];
     if (full) {
       const all = await this.src.discover();
@@ -427,6 +441,11 @@ export class PriceCache {
     const n = this.q.get(mint);
     return n && this.nowMs() - n.fetchedMs <= this.maxStaleMs ? n : null;
   }
+  /** How long ago this quote was read, by the cache's own clock. */
+  ageMs(c: CachedQuote): number { return this.nowMs() - c.fetchedMs; }
+  /** The delisted markets reported by the source and not yet handed over (the service settles them, then calls `delistDone`). */
+  pendingDelists(): DelistNotice[] { return [...this.delistedQ]; }
+  delistDone(mint: string) { this.delistedQ = this.delistedQ.filter((d) => d.mint !== mint); }
   get(mint: string): CachedQuote | undefined { return this.q.get(mint); }
   /** Reads one mint now and keeps its quote (a market that was just added); throws when the source cannot read it. */
   async prime(mint: string): Promise<CachedQuote | null> { await this.load([mint]); return this.q.get(mint) ?? null; }

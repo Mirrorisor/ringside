@@ -26,6 +26,7 @@
  *   GET  /paper/seasons                      the current season (with secondsLeft) and past ones: windows computed from PAPER_SEASON_START / PAPER_SEASON_DAYS
  *   GET  /paper/orders?status=open|all       the caller's resting limit orders (open by default)
  *   DELETE /paper/orders/:id                 cancel a limit order; its collateral returns to cash
+ *   GET  /paper/delisted                     {markets: the 50 most recently delisted markets (drained / unusable / inactive pools), mine: what was settled for the caller in the last 30 days}; docs/delisting.md
  *   GET  /paper/trades?limit&before          the caller's trade log
  *   GET  /paper/vault                        the LP vault
  *   GET  /paper/lp                           the caller's LP position and withdrawal request
@@ -164,6 +165,7 @@ export function createPaperHandler(svc: PaperService, ho: PaperHandlerOptions = 
         ...(b.stopLossQ64 !== undefined ? { stopLossQ64: level(b.stopLossQ64, "stopLossQ64") } : {}), ...(b.takeProfitQ64 !== undefined ? { takeProfitQ64: level(b.takeProfitQ64, "takeProfitQ64") } : {}),
       }));
     }
+    if (path === "/paper/delisted") { need("GET"); return ok(svc.delisted(me)); }
     if (path === "/paper/topup") { need("POST"); write(); return ok(svc.topup(me)); }
     if (path === "/paper/markets/resolve") {
       need("POST");
