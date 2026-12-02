@@ -3162,3 +3162,49 @@ async fn send_adl(l: &mut Launched, fx: &PerpsFx, pos: Pubkey, owner_usdc: Pubke
     l.env.warp(1).await;
     l.env.send(&[ix], &[keeper]).await.map_err(custom_error)
 }
+
+// --- Hardening: liquidation sees a fast crash (bounded) ------------------------------
+
+/// Dumps half the trader's tokens on the curve: spot falls far below the lagging TWAP mark.
+async fn dump_spot(l: &mut Launched) -> u128 {
+    let trader = l.trader.insecure_clone();
+    let tokens = l.env.token_balance(get_associated_token_address(&trader.pubkey(), &l.mint)).await / 2;
+    l.env.warp(1).await;
+    let ix = (l.sell_ix)(tokens);
+    l.env.send(&[ix], &[&trader]).await.unwrap();
+    (l.env.get::<launch::Curve>(l.curve).await).last_price_q64
+}
+
+async fn set_position_collateral(l: &mut Launched, fx: &PerpsFx, collateral: u64) {
+    let old = (l.env.get::<perps::Position>(fx.position).await).collateral;
+    edit::<perps::Position>(&mut l.env, fx.position, |p| p.collateral = collateral).await;
+    edit::<perps::Vault>(&mut l.env, fx.vault, |v| v.trader_collateral = v.trader_collateral - old + collateral).await;
+}
+
+#[tokio::test]
+async fn hardening_liquidation_uses_spot_within_five_percent_of_the_mark() {
+    let healthy = perr(perps::PerpsError::Healthy);
+    // Maintenance on the $8 Tier 0 long is 20% = $1.60.
+    // (1) Equity $1.80 at the mark: healthy with no dump, liquidatable once spot is far below the mark.
+    let (mut l, fx) = perps_market().await;
+    let keeper = fx.keeper.insecure_clone();
+    set_position_collateral(&mut l, &fx, 1_800_000).await;
+    l.env.warp(1).await;
+    let liq = position_ix(&l, &fx, fx.position, fx.trader_usdc, true);
+    assert_eq!(custom_error(l.env.send(&[liq.clone()], &[&keeper]).await.unwrap_err()), healthy, "control: no dump, healthy");
+    let entry = (l.env.get::<perps::Position>(fx.position).await).entry_price_q64;
+    let spot = dump_spot(&mut l).await;
+    assert!(spot < entry / 10 * 9, "spot fell more than 10% below entry: {spot} vs {entry}");
+    l.env.warp(1).await;
+    l.env.send(&[liq], &[&keeper]).await.unwrap();
+    assert_eq!((l.env.get::<perps::Position>(fx.position).await).size_usd, 0, "liquidated on the pulled-in price");
+
+    // (2) Equity $3.00 at the mark: even a spot crash only counts for 5% (-$0.40), so still healthy.
+    let (mut l, fx) = perps_market().await;
+    let keeper = fx.keeper.insecure_clone();
+    set_position_collateral(&mut l, &fx, 3_000_000).await;
+    dump_spot(&mut l).await;
+    l.env.warp(1).await;
+    let err = l.env.send(&[position_ix(&l, &fx, fx.position, fx.trader_usdc, true)], &[&keeper]).await.unwrap_err();
+    assert_eq!(custom_error(err), healthy, "a spot wick cannot liquidate beyond the 5% bound");
+}

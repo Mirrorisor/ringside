@@ -610,7 +610,11 @@ pub mod ringside_perps {
         let pos = &mut ctx.accounts.position;
         require!(pos.size_usd > 0, PerpsError::NoPosition);
 
-        let equity = (pos.collateral as i128) + pnl(pos, mark) - funding_owed(pos, market.funding_index);
+        // Eligibility and settlement use the mark moved toward spot by at most LIQ_SPOT_PULL_BPS,
+        // so a crash faster than the 15%-per-window band is caught up to 5% early; a spot wick
+        // beyond that cannot liquidate anyone.
+        let lp = liquidation_price(pos.side == SIDE_LONG, mark, view.spot);
+        let equity = (pos.collateral as i128) + pnl(pos, lp) - funding_owed(pos, market.funding_index);
         let maintenance = (mul_bps(pos.size_usd, tp.maintenance_bps)) as i128;
         require!(equity < maintenance, PerpsError::Healthy);
 
@@ -628,7 +632,7 @@ pub mod ringside_perps {
         if pos.side == SIDE_LONG { market.oi_long -= pos.size_usd } else { market.oi_short -= pos.size_usd }
         sync_position(vault, market, pos.side, (pos.size_usd, pos.entry_price_q64), (0, 0), net0);
         pay_from_vault(vault, &ctx.accounts.vault_usdc, &ctx.accounts.keeper_usdc, &ctx.accounts.token_program, reward)?;
-        emit!(PositionClosed { owner: pos.owner, market: pos.market, side: pos.side, realized_pnl: -(pos.collateral as i64), payout: 0, mark_q64: mark, reason: 1 });
+        emit!(PositionClosed { owner: pos.owner, market: pos.market, side: pos.side, realized_pnl: -(pos.collateral as i64), payout: 0, mark_q64: lp, reason: 1 });
         reset_position(pos);
         cover_with_insurance(vault, market);
         refresh_upnl(vault, market, mark);
@@ -1057,6 +1061,21 @@ pub const ORDER_CLOSE: u8 = 1;
 /// liquidate anyone.
 pub fn execution_price(mark: u128, spot: u128, is_long: bool, opening: bool) -> u128 {
     if is_long == opening { mark.max(spot) } else { mark.min(spot) }
+}
+
+/// How far (bps of the mark) spot may pull the price used for liquidation toward
+/// the position's loss. The mark lags fast moves by design (15% band per window);
+/// this lets liquidations see a crash up to 5% sooner without letting a spot wick decide.
+pub const LIQ_SPOT_PULL_BPS: u128 = 500;
+
+/// Price a position is judged at for liquidation: the worse of mark and spot for it,
+/// but never more than `LIQ_SPOT_PULL_BPS` away from the mark.
+pub fn liquidation_price(is_long: bool, mark: u128, spot: u128) -> u128 {
+    if is_long {
+        mark.min(spot).max(mark * (BPS - LIQ_SPOT_PULL_BPS) / BPS)
+    } else {
+        mark.max(spot).min(mark * (BPS + LIQ_SPOT_PULL_BPS) / BPS)
+    }
 }
 
 /// Where a market's prices come from: its own bonding curve (Tier 0) or,
@@ -2403,6 +2422,22 @@ mod tests {
         assert!(net_within_lp(500, 1_000));
         assert!(!net_within_lp(501, 1_000));
         assert!(!net_within_lp(1, 0), "no LP assets: no open interest");
+    }
+
+    #[test]
+    fn liquidation_price_is_worse_of_mark_and_spot_within_five_percent_of_mark() {
+        let m = 1_000_000u128;
+        // long: lower is worse
+        assert_eq!(liquidation_price(true, m, 2 * m), m, "spot above mark never helps a liquidation");
+        assert_eq!(liquidation_price(true, m, 980_000), 980_000);
+        assert_eq!(liquidation_price(true, m, 100_000), 950_000, "a crash beyond 5% is bounded");
+        // short: higher is worse
+        assert_eq!(liquidation_price(false, m, m / 2), m);
+        assert_eq!(liquidation_price(false, m, 1_030_000), 1_030_000);
+        assert_eq!(liquidation_price(false, m, 9 * m), 1_050_000);
+        // spot == mark: unchanged
+        assert_eq!(liquidation_price(true, m, m), m);
+        assert_eq!(liquidation_price(false, m, m), m);
     }
 
     #[test]
