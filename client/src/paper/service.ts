@@ -6,6 +6,8 @@
 import * as E from "./engine.js";
 import { EngineError, type Clock, type Market, type Position, type PriceView, type Side, type Vault } from "./engine.js";
 import { backfillHl, type BackfillOptions } from "./hlbackfill.js";
+import type { ResolveResult } from "./resolve.js";
+import { VENUE_LABEL } from "./poolbase.js";
 import { HL_SOLANA_MINTS, hlDisplayName, type TokenInfoService } from "./tokeninfo.js";
 import { PriceHistory, fraction, DAY_MS, MINUTE_MS, type Candle } from "./history.js";
 import { initialPriceQ64, type CachedQuote, type PriceCache, type SolUsd } from "./prices.js";
@@ -121,6 +123,10 @@ export interface ServiceOptions {
   tokenInfo?: TokenInfoService;
   /** Backfill Hyperliquid markets' history from HL's candleSnapshot, once each per start (hlbackfill.ts); omitted: off. */
   hlBackfill?: BackfillOptions;
+  /** "Search any coin" (resolve.ts): finds, verifies and adds an external market; omitted: POST /paper/markets/resolve answers 404. */
+  resolver?: { resolve(mint: unknown, who: { wallet: string } | { ip: string }): Promise<ResolveResult> };
+  /** Called with a mint whenever an order on it is placed (on-demand markets count it as a trade, so they are not evicted as idle). */
+  onTrade?: (mint: string) => void;
 }
 export interface CrankReport { markets: number; liquidations: number; adls: number; errors: number; skipped: number; triggers: number; limitFills: number; expired: number }
 
@@ -137,9 +143,10 @@ export class PaperService {
   /** Volatility overlay: finished minutes' levels per market, and the last assessment per market (reused for a second, so one list request prices each market once). */
   private riskTracker = new RiskTracker(); private riskMemo = new Map<string, { at: number; a: RiskAssessment }>();
   private tokenInfo: TokenInfoService | undefined; private hlBackfill: BackfillOptions | undefined;
+  private resolver: ServiceOptions["resolver"]; private onTrade: ServiceOptions["onTrade"];
   private backfilled = new Set<string>(); private backfilling = false;
   constructor(o: ServiceOptions) {
-    this.store = o.store; this.cache = o.cache; this.now = o.now ?? Date.now; this.network = o.network; this.log = o.log ?? (() => {}); this.rpcStatusFn = o.rpcStatus; this.tokenInfo = o.tokenInfo; this.hlBackfill = o.hlBackfill;
+    this.store = o.store; this.cache = o.cache; this.now = o.now ?? Date.now; this.network = o.network; this.log = o.log ?? (() => {}); this.rpcStatusFn = o.rpcStatus; this.tokenInfo = o.tokenInfo; this.hlBackfill = o.hlBackfill; this.resolver = o.resolver; this.onTrade = o.onTrade;
     this.cfg = { ...DEFAULT_CONFIG, ...o.config };
     this.history = new PriceHistory({ store: o.store, now: () => this.now(), flushMs: o.history?.flushMs, maxMarkets: o.history?.maxMarkets, log: this.log });
     try { this.history.load(); } catch (e) { this.log(`[paper] price history not loaded: ${(e as Error).message}`); }
@@ -372,7 +379,7 @@ export class PaperService {
       budget: usd(qt.budget), budgetUsedBps: qt.budgetUsedBps, reduceOnly: qt.reduceOnly, adlMode: qt.adlMode,
       tradable: reasons.filter((r) => r !== "reduce_only" && r !== "curve_complete").length === 0 && !qt.reduceOnly && !(t.complete && !t.migrated),
       capMult: this.cfg.capMult, capScale: this.cfg.capScale ?? 1,
-      ...(t.external ? { external: true as const, venue: t.external.venue, pool: t.external.pool, decimals: t.external.decimals } : {}),
+      ...(t.external ? { external: true as const, venue: t.external.venue, pool: t.external.pool, decimals: t.external.decimals, ...(t.external.warmEtaSec !== undefined ? { warmEtaSec: t.external.warmEtaSec } : {}), ...(t.external.onDemand ? { onDemand: true as const } : {}) } : {}),
       ...(t.hl ? { hyperliquid: true as const, hl: { name: t.hl.name, maxLeverage: t.hl.maxLeverage, delisted: t.hl.delisted, openInterestUsd: usd(t.hl.oiUsd), dayNtlVlm: t.hl.dayNtlVlm } } : {}),
       ...(wallet ? { room: this.roomView(wallet, t, vault, mm, clock, view) } : {}),
       ...this.changes(t, qt.mark),
@@ -510,7 +517,25 @@ export class PaperService {
       throw this.cache.get(req.mint) ? err(503, "prices_stale", "Prices are not fresh enough to trade; try again shortly.") : err(404, "unknown_market", "Unknown token.");
     }
     const sol = await this.cache.solUsd();
-    try { return this.store.tx(() => (req.type === "limit" ? this.limitTx(wallet, req, q, sol) : this.orderTx(wallet, req, q, sol))); } catch (e) { throw httpError(e); }
+    let r;
+    try { r = this.store.tx(() => (req.type === "limit" ? this.limitTx(wallet, req, q, sol) : this.orderTx(wallet, req, q, sol))); } catch (e) { throw httpError(e); }
+    try { this.onTrade?.(req.mint); } catch { /* bookkeeping only */ }
+    return r;
+  }
+  /**
+   * "Search any coin" (resolve.ts). A market that is already listed answers at once (no lookup, no RPC); otherwise the resolver finds, verifies and (for a
+   * wallet) adds an on-demand external market, and its first quote is read now so the market can be opened straight away.
+   */
+  async resolveMarket(mint: unknown, who: { wallet: string } | { ip: string }): Promise<ResolveResult> {
+    if (!this.resolver) throw err(404, "not_available", "Adding coins is not available on this server.");
+    const c = typeof mint === "string" ? this.cache.get(mint) : undefined;
+    if (c && c.fetchedMs > -Infinity && !c.quote.hl) {
+      const e = c.quote.external, warming = c.quote.view.warming;
+      return { paper: true, mint: c.quote.mint, market: c.quote.mint, state: warming ? "warming" : "ready", etaSec: warming ? e?.warmEtaSec ?? 0 : 0, symbol: c.quote.symbol, venue: e?.venue ?? "ringside", venueLabel: e ? VENUE_LABEL[e.venue] : "Ringside", pool: e?.pool ?? c.quote.curve, solLiquidity: "", decimals: e?.decimals ?? 6, added: false };
+    }
+    const r = await this.resolver.resolve(mint, who);
+    if ("wallet" in who && r.state !== "preview") { try { await this.cache.prime(r.market); } catch (e) { this.log(`[paper] resolve: first read of ${r.market.slice(0, 8)}… failed: ${(e as Error).message}`); } }
+    return r;
   }
   private acceptable(req: OrderRequest, opening: boolean, side: Side): bigint {
     if (req.acceptablePriceQ64 !== undefined) { if (req.acceptablePriceQ64 <= 0n) throw err(400, "acceptable_price_required", "acceptablePriceQ64 must be positive."); return req.acceptablePriceQ64; }

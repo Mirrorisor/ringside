@@ -5,9 +5,10 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes, generateKeyPairSync, sign } from "node:crypto";
 import {
   decodePumpSwapPool, decodeCpSwapPool, decodeTokenAccount, decodeMintDecimals, spotFromReserves, TwapRing, ExternalPriceSource, CompositePriceSource, decodePubkey,
-  parseGeckoPools, discoverExternalPools, externalConfigFromEnv, externalGate, PUMPSWAP_PROGRAM, RAYDIUM_CPMM_MAINNET, WSOL, PUMPSWAP_POOL_DISC, CPSWAP_POOL_DISC,
+  parseGeckoPools, discoverExternalPools, resetGeckoDexMemory, externalConfigFromEnv, externalGate, PUMPSWAP_PROGRAM, RAYDIUM_CPMM_MAINNET, WSOL, PUMPSWAP_POOL_DISC, CPSWAP_POOL_DISC,
 } from "../dist/paper/external.js";
 import { PriceCache, RateLimiter, b58 } from "../dist/paper/prices.js";
+import { TOKEN, key, raw, SOL, pumpPool, cpPool, tokenAcct, mintAcct, world, statusOf, gecko, newUser, Q, paperWorld, ringsideToken } from "./external-harness.mjs";
 import { externalSource } from "../dist/paper/setup.js";
 import { PaperService } from "../dist/paper/service.js";
 import { PaperStore } from "../dist/paper/store.js";
@@ -16,69 +17,6 @@ import { createSocialServer } from "../dist/social/server.js";
 import { SocialStore } from "../dist/social/store.js";
 import { MAINNET_GENESIS_HASH } from "../dist/cluster.js";
 
-const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
-const key = () => { const b = randomBytes(32); b[0] = 1 + (b[0] % 200); return b58(b); };
-const raw = (k) => Buffer.from(decodePubkey(k));
-const SOL = 1_000_000_000n;
-
-// ---- account builders ----
-function pumpPool({ baseMint, quoteMint = WSOL, baseVault, quoteVault, virt = 0n, len = 300, disc = PUMPSWAP_POOL_DISC }) {
-  const d = Buffer.alloc(len);
-  Buffer.from(disc).copy(d, 0);
-  d[8] = 255; d.writeUInt16LE(7, 9);
-  raw(key()).copy(d, 11); // creator
-  raw(baseMint).copy(d, 43); raw(quoteMint).copy(d, 75); raw(key()).copy(d, 107);
-  raw(baseVault).copy(d, 139); raw(quoteVault).copy(d, 171);
-  if (len >= 243) { d.writeBigUInt64LE(123n, 203); raw(key()).copy(d, 211); }
-  if (len >= 261) { d.writeBigUInt64LE(virt & ((1n << 64n) - 1n), 245); d.writeBigInt64LE(virt >> 64n, 253); }
-  return d;
-}
-function cpPool({ mint0, mint1, vault0, vault1, dec0 = 6, dec1 = 9, status = 0, fees = [0n, 0n, 0n, 0n, 0n, 0n] }) {
-  const d = Buffer.alloc(413);
-  Buffer.from(CPSWAP_POOL_DISC).copy(d, 0);
-  raw(key()).copy(d, 8); raw(key()).copy(d, 40);
-  raw(vault0).copy(d, 72); raw(vault1).copy(d, 104); raw(key()).copy(d, 136); raw(mint0).copy(d, 168); raw(mint1).copy(d, 200);
-  d[329] = status; d[330] = 9; d[331] = dec0; d[332] = dec1;
-  // protocol0 @341 protocol1 @349 fund0 @357 fund1 @365 creator0 @397 creator1 @405
-  [341, 349, 357, 365, 397, 405].forEach((o, i) => d.writeBigUInt64LE(fees[i], o));
-  return d;
-}
-const tokenAcct = (mint, amount, state = 1) => { const d = Buffer.alloc(165); raw(mint).copy(d, 0); raw(key()).copy(d, 32); d.writeBigUInt64LE(amount, 64); d[108] = state; return d; };
-const mintAcct = (decimals, init = 1) => { const d = Buffer.alloc(82); d[44] = decimals; d[45] = init; return d; };
-
-/** A fake RPC over a map of accounts. */
-function world(startMs = 1_000_000_000) {
-  const w = { now: startMs, slot: 1_000_000n, accounts: new Map(), fail: false, calls: 0, keysRead: 0 };
-  w.set = (k, data, owner = TOKEN) => w.accounts.set(k, { data: new Uint8Array(data), owner });
-  w.rpc = {
-    async getSlot() { return w.slot; },
-    async getCurves() { return []; },
-    async getMultiple(keys) { return keys.map((k) => w.accounts.get(k)?.data ?? null); },
-    async getMultipleInfo(keys) { w.calls++; if (w.fail) throw new Error("rpc down"); w.keysRead += keys.length; return keys.map((k) => w.accounts.get(k) ?? null); },
-  };
-  w.limiter = new RateLimiter(() => 1_000_000, () => w.now);
-  /** A PumpSwap pool with `sol` lamports against `tokens` base units. */
-  w.pump = (sol, tokens, dec = 6, o = {}) => {
-    const p = { pool: key(), mint: key(), bv: key(), qv: key() };
-    w.set(p.pool, pumpPool({ baseMint: p.mint, baseVault: p.bv, quoteVault: p.qv, ...o }), PUMPSWAP_PROGRAM);
-    w.set(p.bv, tokenAcct(p.mint, tokens)); w.set(p.qv, tokenAcct(WSOL, sol)); w.set(p.mint, mintAcct(dec));
-    return p;
-  };
-  w.cp = (sol, tokens, dec = 6, { solIs0 = false, fees } = {}) => {
-    const p = { pool: key(), mint: key(), bv: key(), qv: key() };
-    const m = [p.mint, WSOL], v = [p.bv, p.qv];
-    if (solIs0) { m.reverse(); v.reverse(); }
-    w.set(p.pool, cpPool({ mint0: m[0], mint1: m[1], vault0: v[0], vault1: v[1], dec0: solIs0 ? 9 : dec, dec1: solIs0 ? dec : 9, fees }), RAYDIUM_CPMM_MAINNET);
-    w.set(p.bv, tokenAcct(p.mint, tokens)); w.set(p.qv, tokenAcct(WSOL, sol)); w.set(p.mint, mintAcct(dec));
-    return p;
-  };
-  w.setReserves = (p, sol, tokens) => { w.set(p.bv, tokenAcct(p.mint, tokens)); w.set(p.qv, tokenAcct(WSOL, sol)); };
-  w.source = (o = {}) => new ExternalPriceSource({ rpc: w.rpc, limiter: w.limiter, nowMs: () => w.now, crankMs: 5_000, ...o });
-  /** Advances the clock `n` crank intervals, ticking the source each time. */
-  w.run = async (src, n, ms = 5_000) => { for (let i = 0; i < n; i++) { w.now += ms; w.slot += BigInt(Math.round(ms / 400)); await src.tick(); } };
-  return w;
-}
-const statusOf = (src, pool) => src.status().pools.find((p) => p.pool === pool);
 
 // ---- decoders ----
 test("PumpSwap discriminator and layout follow the IDL", () => {
@@ -156,7 +94,7 @@ test("warming until 300 s of samples exist, then live; price and reserve come fr
   let [q] = await src.readAt([p.mint]);
   assert.equal(q.view.warming, true);
   assert.equal(q.view.spot, (100n * SOL << 64n) / (10n ** 12n)); assert.equal(q.view.solReserve, 100n * SOL);
-  assert.deepEqual(q.external, { venue: "pumpswap", pool: p.pool, decimals: 6 });
+  assert.deepEqual(q.external, { venue: "pumpswap", pool: p.pool, decimals: 6, warmEtaSec: 300 }); // a full window still to go
   assert.equal(q.creator, ""); assert.equal(q.symbol, "PUMP"); assert.equal(q.migrated, false);
   await w.run(src, 58); // 295 s
   assert.equal((await src.readAt([p.mint]))[0].view.warming, true);
@@ -276,8 +214,6 @@ test("duplicate mints keep the first pool; discovery fills only up to max", asyn
 });
 
 // ---- discovery ----
-const gecko = (dex, rows) => ({ data: rows.map((r) => ({ id: `solana_${r.pool}`, type: "pool", attributes: { address: r.pool, name: r.name, reserve_in_usd: r.liq }, relationships: {
-  base_token: { data: { id: `solana_${r.mint}`, type: "token" } }, quote_token: { data: { id: `solana_${r.quote ?? WSOL}`, type: "token" } }, dex: { data: { id: r.dex ?? dex, type: "dex" } } } })) });
 test("GeckoTerminal v2 pages parse; SOL-quoted, liquidity filtered, sanitised", () => {
   const [p1, p2, p3, p4, p5, m1, m2, m3, m4, m5, pNaN] = Array.from({ length: 11 }, key);
   const page = gecko("pumpswap", [
@@ -297,7 +233,8 @@ test("GeckoTerminal v2 pages parse; SOL-quoted, liquidity filtered, sanitised", 
   assert.deepEqual(parseGeckoPools(null, "pumpswap", 0), []); assert.deepEqual(parseGeckoPools({ data: "x" }, "pumpswap", 0), []);
   assert.equal(parseGeckoPools(page, "pumpswap", 0).length, 4); // p1, p2, p4 and the unknown-liquidity pool (p3 is not SOL-quoted, p5 is another dex, "bad" is malformed)
 });
-test("discoverExternalPools: both venues, spaced requests, one per mint, capped, a failing dex is skipped", async () => {
+test("discoverExternalPools: every venue, spaced requests, one per mint, capped, a failing dex is skipped", async () => {
+  resetGeckoDexMemory();
   const urls = [], sleeps = [];
   const shared = key();
   const [a, b, c, d] = Array.from({ length: 4 }, key);
@@ -305,19 +242,21 @@ test("discoverExternalPools: both venues, spaced requests, one per mint, capped,
     pumpswap: gecko("pumpswap", [{ pool: a, mint: shared, name: "AAA / SOL", liq: "100000" }, { pool: b, mint: key(), name: "BBB / SOL", liq: "300000" }]),
     raydium: gecko("raydium", [{ pool: c, mint: shared, name: "AAA / SOL", liq: "200000" }, { pool: d, mint: key(), name: "DDD / SOL", liq: "70000" }]),
   };
-  const fetchJson = async (u) => { urls.push(u); const p = pages[u.split("/dexes/")[1].split("/")[0]]; if (!p) throw new Error("GeckoTerminal answered 404"); return /page=1&/.test(u) ? p : { data: [] }; }; // one page each; page 2 is empty
+  const fetchJson = async (u) => { urls.push(u); const dex = u.split("/dexes/")[1]?.split("/")[0]; const p = pages[dex]; if (u.includes("trending_pools") || dex === "meteora" || dex === "meteora-damm-v2") return { data: [] }; if (!p) throw new Error("GeckoTerminal answered 404"); return /page=1&/.test(u) ? p : { data: [] }; }; // one page each; page 2 is empty
   const out = await discoverExternalPools({ minLiqUsd: 50_000, max: 3, fetchJson, sleep: async (ms) => { sleeps.push(ms); } });
+  const G = "https://api.geckoterminal.com/api/v2/networks/solana";
   assert.deepEqual(urls, [
-    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page=1&sort=h24_volume_usd_desc",
-    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page=2&sort=h24_volume_usd_desc", // empty: paging stops
-    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/raydium/pools?page=1&sort=h24_volume_usd_desc",
-    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/raydium/pools?page=2&sort=h24_volume_usd_desc"]);
-  assert.deepEqual(sleeps, [2100, 2100, 2100]);
-  assert.deepEqual(out.map((p) => p.pool), [b, c, d]); // by liquidity, the shared mint only once (its better pool)
-  assert.deepEqual(out.map((p) => p.venue), ["pumpswap", "raydium-cpswap", "raydium-cpswap"]);
+    `${G}/dexes/pumpswap/pools?page=1&sort=h24_volume_usd_desc`,
+    `${G}/dexes/pumpswap/pools?page=2&sort=h24_volume_usd_desc`, // empty: paging stops
+    `${G}/dexes/raydium/pools?page=1&sort=h24_volume_usd_desc`,
+    `${G}/dexes/raydium/pools?page=2&sort=h24_volume_usd_desc`,
+    `${G}/dexes/meteora/pools?page=1&sort=h24_volume_usd_desc`, `${G}/dexes/meteora-damm-v2/pools?page=1&sort=h24_volume_usd_desc`, `${G}/trending_pools?page=1`]);
+  assert.deepEqual(sleeps, Array(6).fill(2100));
+  assert.deepEqual(out.map((p) => p.pool).sort(), [b, c, d].sort()); // the shared mint only once (its better pool)
+  assert.equal(out[0].pool, b); // ranked by 24h volume, then liquidity
   assert.equal((await discoverExternalPools({ minLiqUsd: 0, max: 1, fetchJson, sleep: async () => {} })).length, 3); // 3 candidates per slot: the source refills from them
   const logs = [];
-  const half = await discoverExternalPools({ minLiqUsd: 0, max: 10, sleep: async () => {}, log: (m) => logs.push(m), fetchJson: async (u) => { if (u.includes("pumpswap")) throw new Error("429"); return pages.raydium; } });
+  const half = await discoverExternalPools({ minLiqUsd: 0, max: 10, sleep: async () => {}, log: (m) => logs.push(m), fetchJson: async (u) => { if (u.includes("pumpswap")) throw new Error("429"); return u.includes("/raydium/") ? pages.raydium : { data: [] }; } });
   assert.equal(half.length, 2); assert.equal(logs.length, 1);
 });
 test("discovery only names pools: the source adds them, and prices still come from the RPC", async () => {
@@ -335,7 +274,7 @@ test("discovery only names pools: the source adds them, and prices still come fr
 test("env config: valid addresses only, bounded; gate fails closed off mainnet", () => {
   const good = key(), logs = [];
   const c = externalConfigFromEnv({ PAPER_EXTERNAL_POOLS: ` ${good}, ${good},nope,${key()}`, PAPER_EXTERNAL_DISCOVERY: "1" }, (m) => logs.push(m));
-  assert.equal(c.pools.length, 2); assert.equal(c.discovery, true); assert.equal(c.minLiqUsd, 50_000); assert.equal(c.max, 50); assert.equal(logs.length, 1);
+  assert.equal(c.pools.length, 2); assert.equal(c.discovery, true); assert.equal(c.minLiqUsd, 50_000); assert.equal(c.max, 60); assert.equal(logs.length, 1);
   assert.equal(externalConfigFromEnv({ PAPER_EXTERNAL_MAX: "9999" }).max, 200);
   assert.throws(() => externalConfigFromEnv({ PAPER_EXTERNAL_MIN_LIQ_USD: "lots" }), /non-negative/);
   assert.deepEqual(externalGate(externalConfigFromEnv({}), "devnet"), { enabled: false }); // nothing configured: silent
@@ -356,41 +295,6 @@ test("setup wiring: external markets exist only on a proven-mainnet RPC; otherwi
 });
 
 // ---- through the service and the HTTP API ----
-const ALPHA = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-const newUser = () => { const { publicKey, privateKey } = generateKeyPairSync("ed25519"); return { wallet: b58(publicKey.export({ format: "der", type: "spki" }).subarray(-32)), signMsg: (m) => sign(null, Buffer.from(m), privateKey) }; };
-const Q = (n) => BigInt(n) << 56n;
-
-async function paperWorld({ pools = [], ringsideTokens = [] } = {}) {
-  const w = world(Date.now());
-  const ext = w.source();
-  const made = pools.map((f) => f(w));
-  ext.addPools(made.map((p) => ({ pool: p.pool, symbol: p.symbol })), true);
-  const tokens = new Map(ringsideTokens.map((t) => [t.mint, t]));
-  const primary = {
-    async discover() { return [...tokens.values()].map((t) => structuredClone(t)); },
-    async read(mints) { return { slot: w.slot, quotes: mints.map((m) => tokens.get(m)).filter(Boolean).map((t) => structuredClone(t)) }; },
-    async solUsd() { return { e6: 100_000_000n, ts: BigInt(Math.floor(w.now / 1000)), source: "fallback" }; },
-  };
-  const cache = new PriceCache(new CompositePriceSource(primary, ext), { nowMs: () => w.now, fullRefreshMs: 1 });
-  const store = new SocialStore(":memory:");
-  const svc = new PaperService({ store: new PaperStore(store), cache, now: () => w.now, network: "mainnet", config: { volRisk: false, startUsdc: 10_000_000_000n, topupBelowUsdc: 1_000_000_000n, topupUsdc: 1_000_000_000n, topupMaxTotalUsdc: 20_000_000_000n } });
-  const server = createSocialServer({ store, secret: "s".repeat(40), domain: "app.ringside.test", now: () => w.now, ipRateLimit: false, authRateLimit: false, userRateLimit: false, paperWriteRateLimit: false, corsOrigins: ["https://app.ringside.test"], paper: createPaperHandler(svc) });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  const call = async (method, path, { token, body } = {}) => {
-    const r = await fetch(base + path, { method, headers: { ...(body !== undefined ? { "content-type": "application/json" } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
-    const text = await r.text(); let json = null; try { json = JSON.parse(text); } catch {}
-    return { status: r.status, json };
-  };
-  const u = newUser();
-  const n = (await call("POST", "/auth/nonce", { body: { wallet: u.wallet } })).json;
-  const v = await call("POST", "/auth/verify", { body: { wallet: u.wallet, message: n.message, signature: b58(u.signMsg(n.message)) } });
-  const token = v.json.token;
-  const crank = async (n = 1, ms = 5_000) => { for (let i = 0; i < n; i++) { w.now += ms; w.slot += BigInt(Math.round(ms / 400)); await svc.crank(); } };
-  return { w, made, svc, cache, call, token, crank, close: () => { server.closeAllConnections(); server.close(); store.close(); } };
-}
-const ringsideToken = (mint) => ({ mint, curve: "curve-x", creator: "creator-wallet", name: "Ringside Coin", symbol: "RSD", createdSlot: 1n, createdTs: 0n, complete: false, migrated: false,
-  virtualSol: 3_000n * SOL, virtualTokens: 10n ** 12n, curveTwapQ64: Q(100), view: { twap: Q(100), spot: Q(100), solReserve: 3_000n * SOL, warming: false } });
 
 test("API: external markets are listed with venue, tier 1, caps from the pool's SOL reserve, room, search by mint and symbol, Ringside unchanged", async () => {
   const rsMint = key();

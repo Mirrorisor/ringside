@@ -12,9 +12,11 @@ export const PRODUCTION_DEXES: readonly string[] = ["pumpswap", "raydium"];
  * Also one per mint and per pool; pools under `minVolumeUsd` are dropped. Shared with the memecoin backtest's fetcher (memecoin-fetch.ts), so the backtest
  * studies the same selection production makes.
  */
-export function pickPools<T extends { pool: string; mint: string; symbol: string; volume24hUsd: number; liquidityUsd: number }>(all: readonly T[], o: { max: number; minVolumeUsd?: number }): T[] {
+export function pickPools<T extends { pool: string; mint: string; symbol: string; volume24hUsd: number; liquidityUsd: number; trending?: boolean }>(all: readonly T[], o: { max: number; minVolumeUsd?: number; trendingFirst?: boolean }): T[] {
   const minVol = o.minVolumeUsd ?? 0;
-  const sorted = [...all].sort((a, b) => b.volume24hUsd - a.volume24hUsd || b.liquidityUsd - a.liquidityUsd);
+  // trendingFirst: volumes within 10% of each other count as equal (the same log bucket), and among equals a trending pool ranks first.
+  const bucket = (v: number) => (v > 0 ? Math.floor(Math.log(v) / Math.log(1.1)) : -1);
+  const sorted = [...all].sort((a, b) => (o.trendingFirst ? bucket(b.volume24hUsd) - bucket(a.volume24hUsd) || Number(!!b.trending) - Number(!!a.trending) : 0) || b.volume24hUsd - a.volume24hUsd || b.liquidityUsd - a.liquidityUsd);
   const seenMint = new Set<string>(), seenPool = new Set<string>(), seenSym = new Set<string>(), out: T[] = [];
   for (const p of sorted) {
     if (out.length >= o.max) break;

@@ -283,6 +283,7 @@ export class WithHyperliquid implements PriceSource {
     await Promise.allSettled([this.primary.tick ? this.primary.tick() : Promise.resolve(), this.hl.tick()]);
   }
   status(): unknown { return this.primary.status ? this.primary.status() : null; }
+  evicted(): string[] { return this.primary.evicted ? this.primary.evicted() : []; }
   hlStatus(): unknown { return this.hl.status(); }
 }
 

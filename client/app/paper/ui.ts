@@ -5,6 +5,7 @@ import {
   accountValueView, bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtPrice, fmtUsd, levelFromPct, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, riskBadge, fundingLine, adlNote, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, unitLabel, usdcToString, type PriceUnit,
 } from "../../src/paper/view";
 import { triggerProblem } from "../../src/paper/triggers";
+import { parseMintInput } from "../../src/paper/mintparse";
 import { INVITE_LEAD, inviteIntentUrl } from "../../src/growth/refcode";
 import { aggregate, parseCandles, BUCKET_MS, type Bar } from "./chartdata";
 import { createChartView } from "./chartview";
@@ -58,7 +59,7 @@ function httpsOnly(v: unknown): string | null {
   try { const u = new URL(v); return u.protocol === "https:" && !u.username && !u.password ? u.href : null; } catch { return null; }
 }
 
-export const venueName = (v: unknown): string => (v === "pumpswap" ? "PumpSwap" : v === "raydium-cpswap" ? "Raydium CP-Swap" : str(v));
+export const venueName = (v: unknown): string => (v === "pumpswap" ? "PumpSwap" : v === "raydium-cpswap" ? "Raydium CP-Swap" : v === "raydium-amm" ? "Raydium AMM" : v === "meteora-damm2" ? "Meteora DAMM v2" : v === "meteora-dlmm" ? "Meteora DLMM" : str(v));
 /** Small tag for an external market ("external · PumpSwap"); null for a Ringside launch. */
 export const externalTag = (m: Json | null | undefined): HTMLElement | null => (m?.external === true ? h("span", { class: "pbadge tag2", title: "A real pool's price, not a Ringside launch" }, `external · ${venueName(m.venue)}`) : null);
 /** The sentence the ticket shows for an external market. */
@@ -302,7 +303,9 @@ export function createPaperUi(deps: PaperDeps) {
   const trigNote = h("p", { class: "muted small", role: "status" });
   const unitNote = h("p", { class: "muted small unitnote" });
   const pv = { size: h("span", { class: "mono" }), fee: h("span", { class: "mono" }), px: h("span", { class: "mono" }), liq: h("span", { class: "mono" }) };
-  const mktNote = h("p", { class: "muted small" }), extNote = h("p", { class: "muted small", hidden: true }), roomNote = h("p", { class: "muted small" }), capNote = h("p", { class: "muted small", hidden: true });
+  /** "Warming up: ready to trade in 4:12" for a market still collecting its 5 minutes of prices; null otherwise. */
+  const warmingNote = (m: Json): string | null => (m.__warmAt !== undefined && (Array.isArray(m.reasons) && m.reasons.includes("warming_up")) ? `Warming up (collecting prices): ready to trade in ${clock((Number(m.__warmAt) - Date.now()) / 1000)}.` : null);
+  const mktNote = h("p", { class: "muted small", id: "pMktNote" }), extNote = h("p", { class: "muted small", hidden: true }), roomNote = h("p", { class: "muted small" }), capNote = h("p", { class: "muted small", hidden: true });
   const det = (title: string, ...kids: Kid[]) => h("details", { class: "p-det" }, h("summary", null, h("span", null, title), icon("chev", 18)), h("div", { class: "p-det-body" }, ...kids));
   const trigDet = det("Take profit / Stop loss",
     h("div", { class: "fld" }, h("label", { for: "pTp" }, "Take-profit price ", tpPct), tpIn), h("div", { class: "fld" }, h("label", { for: "pSl" }, "Stop-loss price ", slPct), slIn), trigNote);
@@ -444,6 +447,7 @@ export function createPaperUi(deps: PaperDeps) {
     void Promise.all([loadChallenge(), paperApi.challengeHistory(7).then((d) => { chalHist = asArr(d.history); }).catch(() => { chalHist = []; })]).then(() => paintChallenge());
   }
   window.setInterval(() => { if (chal) paintBanner(); }, 20_000);
+  window.setInterval(() => { const n = market && !market.tradable ? warmingNote(market) : null; if (n && visible && !document.hidden) mktNote.textContent = n; }, 1_000); // the countdown of a warming market
 
   // market list (home screen, and the full-screen sheet): search, filter chips, rows
   const search = h("input", { id: "pSearch", type: "search", placeholder: "Search by symbol or mint", "aria-label": "Search paper markets by mint or symbol", autocomplete: "off", autocapitalize: "off", spellcheck: "false", oninput: () => { drawList(); queueSearch(); } }) as HTMLInputElement;
@@ -492,7 +496,9 @@ export function createPaperUi(deps: PaperDeps) {
       return;
     }
     lastKeys = keys; clear(results); rowEls = new Map();
-    if (!list.length) { results.append(h("p", { class: "muted empty" }, "No paper market matches.")); return; }
+    const wanted = parseMintInput(search.value);
+    if (wanted && !list.some((m) => str(m.mint) === wanted)) { results.append(addCoinCard(wanted)); if (!list.length) return; } // a pasted address / link that is not listed: offer to add it
+    else if (!list.length) { results.append(h("p", { class: "muted empty" }, "No paper market matches.")); return; }
     for (const m of list) {
       const price = h("span", { class: "mono rp" }), chg = h("span", { class: "chg mono" });
       rowEls.set(str(m.mint), { price, chg });
@@ -503,6 +509,25 @@ export function createPaperUi(deps: PaperDeps) {
       paint(m, true);
     }
   }
+  /** "Add this coin": resolves a pasted address (POST /paper/markets/resolve), then opens the market (warming, with a countdown) or says why not. */
+  function addCoinCard(mint: string): HTMLElement {
+    const ok = signedIn(signer);
+    const msg = h("p", { class: "muted small", id: "pAddMsg", role: "status" }, ok ? "Not in the list yet. We will look for its deepest SOL pool and check it on chain." : "Not in the list yet. We can check it for you; sign in to add it.");
+    const btn = h("button", { class: "chip addcoin-btn", id: "pAddBtn", type: "button", onclick: () => void go() }, ok ? "Add this coin" : "Check this coin") as HTMLButtonElement;
+    async function go() {
+      btn.disabled = true; msg.className = "muted small"; msg.textContent = "Looking it up…";
+      try {
+        const r = await paperApi.resolve(mint);
+        const who = `${str(r.symbol) || shortAddr(mint)} on ${venueName(r.venue)}`;
+        if (r.state === "preview") { msg.textContent = `Found ${who} with ${str(r.solLiquidity)} SOL of liquidity. Sign in to add it.`; btn.disabled = false; return; }
+        msg.textContent = r.state === "warming" ? `Added ${who}. Warming up: ready in ${clock(Number(r.etaSec))}.` : `Added ${who}.`;
+        const full = await paperApi.market(mint, "1h").catch(() => null);
+        pickMarket(full ?? { mint, symbol: r.symbol, external: true, venue: r.venue });
+      } catch (e) { msg.className = "err small"; msg.textContent = errMsg(e); btn.disabled = false; }
+    }
+    return h("div", { class: "addcoin", role: "listitem" }, h("b", null, shortAddr(mint)), msg, btn);
+  }
+  const clock = (sec: number): string => { const s2 = Math.max(0, Math.ceil(sec)); return `${Math.floor(s2 / 60)}:${String(s2 % 60).padStart(2, "0")}`; };
   function paint(m: Json, first = false) {
     const e = rowEls.get(str(m.mint)); if (!e) return;
     e.price.textContent = headPx(m.markQ64, m);
@@ -690,7 +715,8 @@ export function createPaperUi(deps: PaperDeps) {
     pv.fee.textContent = p.ok ? `${fmtUsd(usdcToString(p.fee))} USDC` : "–";
     pv.liq.textContent = p.ok && p.liquidationQ64 !== null ? `${fmtPrice(q64ToSolPerToken(p.liquidationQ64, dec), dec)} (${fmtPct(p.liquidationDistancePct, 1)} away)` : "–";
     const reasons = asArr(m.reasons as unknown).length ? (m.reasons as string[]).filter((r) => r !== "mark_clamped").join(", ") : "";
-    mktNote.textContent = m.tradable ? (m.reduceOnly ? "Reduce-only." : "") : `Not tradable now: ${reasons.replace(/_/g, " ") || "market unavailable"}.`;
+    if (m.warmEtaSec !== undefined && m.__warmAt === undefined) m.__warmAt = Date.now() + Number(m.warmEtaSec) * 1000; // anchors the countdown to when this answer arrived
+    mktNote.textContent = m.tradable ? (m.reduceOnly ? "Reduce-only." : "") : warmingNote(m) ?? `Not tradable now: ${reasons.replace(/_/g, " ") || "market unavailable"}.`;
     const room = (m.room?.[side] ?? null) as { maxSizeUsd: string; limit: string } | null;
     const over = p.ok && exceedsRoom(p.sizeUsd, room);
     roomNote.textContent = over ? roomText(room) : "";

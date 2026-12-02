@@ -17,6 +17,9 @@ import { PriceCache } from "../../dist/paper/prices.js";
 import { TokenInfoService } from "../../dist/paper/tokeninfo.js";
 import { HyperliquidPriceSource, WithHyperliquid, hlConfigFromEnv } from "../../dist/paper/hyperliquid.js";
 import { LEGACY, fakeSource, b58, Q } from "../paper-harness.mjs";
+import { CompositePriceSource } from "../../dist/paper/external.js";
+import { MarketResolver } from "../../dist/paper/resolve.js";
+import { world, key, gecko, SOL } from "../external-harness.mjs";
 
 const CLIENT = fileURLToPath(new URL("../..", import.meta.url));
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".json": "application/json", ".map": "application/json" };
@@ -94,8 +97,18 @@ export async function startStack(app, o = {}) {
     return out;
   };
   const hlPost = async (_u, body) => { const { req } = JSON.parse(body); return walk(req.coin, req.interval, req.startTime, req.endTime); };
-  const cache = new PriceCache(new WithHyperliquid(fake.source, hl), { nowMs: now, ttlMs: 4_000, maxStaleMs: 30_000, fullRefreshMs: 1 });
-  const svc = new PaperService({ store: new PaperStore(store), cache, now, network: "devnet", tokenInfo, hlBackfill: { apiUrl: "https://hl.test/info", post: hlPost, sleep: async () => {}, gapMs: 0 }, config: { ...LEGACY, leaderboardMinTrades: 2, ...o.config } });
+  // o.resolve: "search any coin" runs for real (MarketResolver + ExternalPriceSource) over a fake RPC world and a fake GeckoTerminal; `addCoin` puts a coin there.
+  const pstore = new PaperStore(store);
+  let ext, resolver, w, fakeGt;
+  if (o.resolve) {
+    w = world(t); Object.defineProperty(w, "now", { get: () => t, set: (v) => { t = v; }, configurable: true }); // one fake clock for the whole stack
+    ext = w.source({ nowMs: now, exposure: () => [...pstore.exposedMints(), ...pstore.openOrderMints(), ...pstore.triggerMints()] });
+    fakeGt = { calls: [], routes: new Map() };
+    fakeGt.fetchJson = async (u) => { fakeGt.calls.push(u); const r = fakeGt.routes.get(u.slice("https://api.geckoterminal.com/api/v2/networks/solana/".length)); if (r === undefined) throw new Error("GeckoTerminal answered 404"); return r; };
+    resolver = new MarketResolver({ ext, fetchJson: fakeGt.fetchJson, nowMs: now, sleep: async () => {}, ...(o.resolve === true ? {} : o.resolve) });
+  }
+  const cache = new PriceCache(new WithHyperliquid(ext ? new CompositePriceSource(fake.source, ext) : fake.source, hl), { nowMs: now, ttlMs: 4_000, maxStaleMs: 30_000, fullRefreshMs: 1 });
+  const svc = new PaperService({ store: pstore, cache, now, network: "devnet", tokenInfo, resolver, onTrade: ext ? (m) => ext.touch(m) : undefined, hlBackfill: { apiUrl: "https://hl.test/info", post: hlPost, sleep: async () => {}, gapMs: 0 }, config: { ...LEGACY, leaderboardMinTrades: 2, ...o.config } });
   await cache.refresh([]);
 
   // static server + /social/* proxy, filled in below (the social server needs the page's host as its sign-in domain)
@@ -130,7 +143,13 @@ export async function startStack(app, o = {}) {
   return {
     url: `http://${host}/`, host, svc, store, growth, ps: new PaperStore(store), fake, crank, now, tokenInfo,
     hl: { set: (name, mark) => { hlState[name] = mark; } },
-    mints,
+    mints, ext, gt: fakeGt, world: w,
+    /** A real-looking coin for the search: a Raydium CP-Swap pool with `sol` SOL on the fake chain, listed by the fake GeckoTerminal as "<symbol> / SOL". */
+    addCoin({ symbol, sol = 900n }) {
+      const p = w.cp(sol * SOL, 10n ** 12n, 6);
+      fakeGt.routes.set(`tokens/${p.mint}/pools?page=1`, gecko("raydium", [{ pool: p.pool, mint: p.mint, name: `${symbol} / SOL`, liq: "1000000", dex: "raydium" }]));
+      return { mint: p.mint, pool: p.pool, symbol };
+    },
     async close() { web.closeAllConnections(); web.close(); social.closeAllConnections(); social.close(); store.close(); },
   };
 }

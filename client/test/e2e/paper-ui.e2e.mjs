@@ -1169,3 +1169,104 @@ test("Advanced Charts: off by default on a phone (not even loaded), and the Pro 
   assert.equal(await page.evaluate(() => localStorage.getItem("ringside.pro-chart")), "1");
   await finish();
 });
+
+// ---- search any coin ----------------------------------------------------------------------------------------------
+/** Restarts the stack with "search any coin" over a fake chain and a fake GeckoTerminal (the default stack has no on-demand markets). */
+async function withResolve(sessionOpts = {}) {
+  await s.ctx.close(); await stack.close();
+  stack = await startStack(app, { resolve: true });
+  s = await newSession(browser, stack, newWallet(), sessionOpts);
+}
+const noOverflowCoin = async (state) => {
+  await s.page.waitForTimeout(250);
+  const m = await s.page.evaluate(() => ({ sw: document.scrollingElement.scrollWidth, iw: window.innerWidth }));
+  assert.ok(m.sw <= m.iw, `${state}: horizontal overflow (scrollWidth ${m.sw} > innerWidth ${m.iw})`);
+};
+test("add any coin: a pasted address offers 'Add this coin', which opens the market warming with a live countdown; it becomes tradable once warm", async () => {
+  await withResolve();
+  const { page } = s;
+  const coin = stack.addCoin({ symbol: "NEWC", sol: 900n });
+  await signIn();
+  await page.locator("#pSearch").fill(coin.mint);
+  await page.locator("#pAddBtn").waitFor({ timeout: TMO });
+  assert.equal((await page.locator("#pAddBtn").innerText()).trim(), "Add this coin");
+  assert.equal(await page.locator("#paperBox .mrow").count(), 0); // not listed yet
+  await page.locator("#pAddBtn").click();
+  await page.locator("#paperTicket .mview").getByText("NEWC").first().waitFor({ timeout: TMO });
+  const note = page.locator("#pMktNote");
+  await note.getByText(/Warming up.*ready to trade in \d+:\d\d/).waitFor({ timeout: TMO });
+  const first = await note.innerText();
+  await page.waitForTimeout(2300);
+  const later = await note.innerText();
+  assert.notEqual(first, later, "the countdown ticks");
+  const mins = (t) => { const m = /in (\d+):(\d\d)/.exec(t); return Number(m[1]) * 60 + Number(m[2]); };
+  assert.ok(mins(later) < mins(first), `${first} -> ${later}`);
+  assert.ok(mins(first) <= 300 && mins(first) >= 280);
+  assert.equal(await page.locator("#pAction").isDisabled(), true); // nothing can be opened while warming
+  // five minutes of prices later the market is live
+  await stack.crank(62);
+  await page.waitForFunction(() => !/Warming up/.test(document.querySelector("#pMktNote")?.textContent ?? ""), null, { timeout: TMO });
+  assert.equal(stack.gt.calls.length, 1); // one lookup
+  await finish();
+});
+test("add any coin: a pasted pump.fun / DexScreener link works too, a coin that is already listed is just opened, and refusals say why", async () => {
+  await withResolve();
+  const { page } = s;
+  const link = stack.addCoin({ symbol: "LINKY", sol: 900n }), thin = stack.addCoin({ symbol: "THINNY", sol: 120n });
+  await signIn();
+  await page.locator("#pSearch").fill(`https://pump.fun/coin/${link.mint}`);
+  await page.locator("#pAddBtn").click();
+  await page.locator("#paperTicket .mview").getByText("LINKY").first().waitFor({ timeout: TMO });
+  // searching the same coin again: it is listed now, so the row is shown and there is no add button
+  await page.locator("#pMarketBtn").click();
+  await page.locator("#pSearch").fill(link.mint);
+  await page.locator("#paperBox [role=listitem] button", { hasText: "LINKY" }).first().waitFor({ timeout: TMO });
+  assert.equal(await page.locator("#pAddBtn").count(), 0);
+  // a thin pool is refused with the reason; the button comes back
+  await page.locator("#pSearch").fill(`https://dexscreener.com/solana/${thin.mint}`);
+  await page.locator("#pAddBtn").waitFor({ timeout: TMO });
+  await page.locator("#pAddBtn").click();
+  await page.locator("#pAddMsg.err").getByText(/No SOL pool with at least 300 SOL/).waitFor({ timeout: TMO });
+  assert.equal(await page.locator("#pAddBtn").isEnabled(), true);
+  // a coin nobody has a pool for
+  await page.locator("#pSearch").fill(newWallet().wallet);
+  await page.locator("#pAddBtn").click();
+  await page.locator("#pAddMsg.err").getByText(/No SOL-quoted pool was found/).waitFor({ timeout: TMO });
+  // text that is no address does not offer anything
+  await page.locator("#pSearch").fill("not an address");
+  await page.getByText("No paper market matches.").waitFor({ timeout: TMO });
+  assert.equal(await page.locator("#pAddBtn").count(), 0);
+  await finish({ expect: /status of (422|429)|Failed to load resource/ });
+});
+test("add any coin, signed out: a read-only preview that says to sign in, and nothing is added", async () => {
+  await withResolve();
+  const { page } = s;
+  const coin = stack.addCoin({ symbol: "PEEK", sol: 900n });
+  await open();
+  await page.locator("#pSearch").fill(coin.mint);
+  assert.equal((await page.locator("#pAddBtn").innerText()).trim(), "Check this coin");
+  await page.locator("#pAddBtn").click();
+  await page.locator("#pAddMsg").getByText(/Found PEEK on Raydium CP-Swap with 900 SOL of liquidity\. Sign in to add it\./).waitFor({ timeout: TMO });
+  assert.equal(stack.ext.onDemandCount(), 0);
+  assert.equal(await page.locator("#paperTicket .mview").getByText("PEEK").count(), 0);
+  await finish({ expect: /Failed to load resource/ });
+});
+test("phone 390px: the add-coin card, its messages and a warming market fit without horizontal overflow", async () => {
+  await withResolve({ userAgent: UA_IPHONE, viewport: { width: 390, height: 844 }, isMobile: true });
+  const { page } = s;
+  const coin = stack.addCoin({ symbol: "PHONE", sol: 900n }), thin = stack.addCoin({ symbol: "TINY", sol: 50n });
+  await signIn();
+  await page.locator("#pSearch").fill(coin.mint);
+  await page.locator("#pAddBtn").waitFor({ timeout: TMO });
+  await noOverflowCoin("add card");
+  const b = await page.locator("#pAddBtn").boundingBox(); assert.ok(b && b.x >= 0 && b.x + b.width <= 390.5 && b.height >= 40, JSON.stringify(b));
+  await page.locator("#pSearch").fill(`https://gmgn.ai/sol/token/AbCdEf_${thin.mint}`);
+  await page.locator("#pAddBtn").click();
+  await page.locator("#pAddMsg.err").waitFor({ timeout: TMO });
+  await noOverflowCoin("refusal message");
+  await page.locator("#pSearch").fill(coin.mint);
+  await page.locator("#pAddBtn").click();
+  await page.locator("#pMktNote").getByText(/Warming up/).waitFor({ timeout: TMO });
+  await noOverflowCoin("warming market");
+  await finish({ expect: /status of (422|429)|Failed to load resource/ });
+});

@@ -22,9 +22,10 @@
  *   PYTH_API_KEY / HERMES_URL   optional, as the keeper: Hermes as the second SOL/USD source
  *   PAPER_CAP_MULT           integer >= 1 (default 1): multiplies every market's OI cap in PAPER only, to test realistic sizes on devnet's tiny curves. Refused on mainnet.
  *   NETWORK                  mainnet | devnet (program IDs, launch price)
- *   PAPER_EXTERNAL_POOLS     comma list of PumpSwap / Raydium CP-Swap pool addresses: EXTERNAL markets on real memecoins, priced from the chain (see external.ts)
+ *   PAPER_EXTERNAL_POOLS     comma list of pool addresses (PumpSwap, Raydium CP-Swap / AMM v4, Meteora DAMM v2 / DLMM): EXTERNAL markets on real memecoins, priced from the chain (see external.ts)
  *   PAPER_EXTERNAL_DISCOVERY 1: also list the top SOL-quoted pools from GeckoTerminal's free API (it only picks WHICH pools; prices always come from the RPC)
- *   PAPER_EXTERNAL_MIN_LIQ_USD  smallest pool liquidity discovery accepts (default 50000); PAPER_EXTERNAL_MIN_VOLUME_USD smallest 24h volume (default 100000); PAPER_EXTERNAL_MAX  most external pools (default 50, at most 200)
+ *   PAPER_EXTERNAL_MIN_LIQ_USD  smallest pool liquidity discovery accepts (default 50000); PAPER_EXTERNAL_MIN_VOLUME_USD smallest 24h volume (default 100000); PAPER_EXTERNAL_MAX  most discovered pools (default 60, at most 200)
+ *   PAPER_EXTERNAL_ONDEMAND_MAX  coins added by a user's search ("search any coin", resolve.ts) at once (default 100, 0 turns it off); PAPER_EXTERNAL_ONDEMAND_PER_WALLET_HOUR  new coins one wallet may add per hour (default 5)
  *   PAPER_HYPERLIQUID        0 turns the Hyperliquid markets off (default on): BTC, ETH, SOL and liquid memecoins priced from Hyperliquid's API (see hyperliquid.ts); HL_API_URL overrides the endpoint
  *   PAPER_HL_POLL_MS (5000)  PAPER_HL_MIN_VOLUME_USD (1000000)  PAPER_HL_MAX (30, BTC/ETH/SOL always)  PAPER_HL_CAP_BPS_OF_OI (10 = 0.1% of Hyperliquid's open interest per side)
  *   External markets run only on an RPC proven to be mainnet by its genesis hash; otherwise they are disabled with one log line.
@@ -38,7 +39,8 @@ import { parseSeasonDays, parseSeasonStart } from "./seasons.js";
 import { LAUNCH_PROGRAM } from "../graduation.js";
 import { MultiRpc, PassThroughLimiter, hostOf, rpcEntriesFromEnv, vetProviders } from "./multirpc.js";
 import { PriceCache, RpcPriceSource, RateLimiter, kitPaperRpc, type PaperRpc, type PriceSource } from "./prices.js";
-import { CompositePriceSource, ExternalPriceSource, discoverExternalPools, externalConfigFromEnv, externalGate } from "./external.js";
+import { CompositePriceSource, ExternalPriceSource, discoverExternalPools, externalConfigFromEnv, externalGate, fetchJsonDefault, isPoolAddress, type FetchJson, type OnDemandRecord } from "./external.js";
+import { MarketResolver } from "./resolve.js";
 import { hlConfigFromEnv, withHyperliquid } from "./hyperliquid.js";
 import { TokenInfoService } from "./tokeninfo.js";
 import type { SocialStore } from "../social/store.js";
@@ -119,18 +121,39 @@ export function exposedExternalPools(store: Pick<PaperStore, "exposedMints" | "o
   return out;
 }
 
-export function externalSource(ringside: PriceSource, rpc: PaperRpc, limiter: RateLimiter, env: Record<string, string | undefined>, detected: Cluster, crankMs: number, log: (m: string) => void, pinned: string[] = []): PriceSource {
+/** The saved on-demand pools (coins users searched for), validated; anything malformed is ignored. */
+export function parseOnDemandRecords(raw: string | null | undefined): OnDemandRecord[] {
+  if (!raw) return [];
+  try {
+    const v = JSON.parse(raw);
+    if (!Array.isArray(v)) return [];
+    return v.slice(0, 200).filter((r) => r && isPoolAddress(r.pool) && Number.isFinite(r.usedMs)).map((r) => ({ pool: r.pool as string, usedMs: Number(r.usedMs), ...(typeof r.symbol === "string" ? { symbol: r.symbol.slice(0, 12) } : {}), ...(typeof r.name === "string" ? { name: r.name.slice(0, 32) } : {}), ...(Number.isFinite(r.createdMs) ? { createdMs: Number(r.createdMs) } : {}) }));
+  } catch { return []; }
+}
+export const ONDEMAND_META_KEY = "external_ondemand";
+/** What `externalSource` can hand back besides the source: the pieces the service needs for "search any coin". */
+export interface ExternalHooks { ext?: ExternalPriceSource; resolver?: MarketResolver; store?: Pick<PaperStore, "exposedMints" | "openOrderMints" | "triggerMints" | "getMeta" | "setMeta">; fetchJson?: FetchJson; sleep?: (ms: number) => Promise<void> }
+
+export function externalSource(ringside: PriceSource, rpc: PaperRpc, limiter: RateLimiter, env: Record<string, string | undefined>, detected: Cluster, crankMs: number, log: (m: string) => void, pinned: string[] = [], hooks: ExternalHooks = {}): PriceSource {
   const cfg = externalConfigFromEnv(env, log);
   const gate = externalGate(cfg, detected);
   if (!gate.enabled) { if (gate.reason) log(gate.reason); return ringside; }
+  const minLiqLamports = BigInt(Math.round(num(env, "PAPER_EXTERNAL_MIN_LIQ_SOL", 300) * 1e9)); // real SOL in the pool, read on chain (GeckoTerminal's figure is often 0)
+  const onDemandMax = intIn(env, "PAPER_EXTERNAL_ONDEMAND_MAX", 100, 0, 200), st = hooks.store;
   const ext = new ExternalPriceSource({
-    rpc, limiter, crankMs: Math.max(1_000, crankMs), max: cfg.max, log,
-    minLiqLamports: BigInt(Math.round(num(env, "PAPER_EXTERNAL_MIN_LIQ_SOL", 300) * 1e9)), // real SOL in the pool, read on chain (GeckoTerminal's figure is often 0)
+    rpc, limiter, crankMs: Math.max(1_000, crankMs), max: cfg.max, log, minLiqLamports, onDemandMax,
+    exposure: st ? () => [...st.exposedMints(), ...st.openOrderMints(), ...st.triggerMints()] : undefined,
+    onDemandChange: st ? (list) => st.setMeta(ONDEMAND_META_KEY, JSON.stringify(list)) : undefined,
     discover: cfg.discovery ? () => discoverExternalPools({ minLiqUsd: cfg.minLiqUsd, minVolumeUsd: num(env, "PAPER_EXTERNAL_MIN_VOLUME_USD", 100_000), max: cfg.max, log }) : undefined,
   });
   ext.addPools(cfg.pools.map((pool) => ({ pool })), true);
   if (pinned.length) { const n = ext.addPools(pinned.map((pool) => ({ pool })), true); log(`[paper] external: ${n} pool(s) re-added because someone still holds a position, order or trigger there`); }
-  log(`[paper] EXTERNAL markets on (simulation, real pool prices read over RPC): ${cfg.pools.length} configured pool(s)${cfg.discovery ? `, discovery on (min liquidity $${cfg.minLiqUsd}, max ${cfg.max})` : ""}`);
+  if (onDemandMax > 0) {
+    if (st) { const n = ext.restoreOnDemand(parseOnDemandRecords(st.getMeta(ONDEMAND_META_KEY))); if (n) log(`[paper] external: ${n} on-demand pool(s) restored`); }
+    hooks.resolver = new MarketResolver({ ext, fetchJson: hooks.fetchJson ?? fetchJsonDefault, sleep: hooks.sleep, minLiqLamports, maxPerWalletPerHour: intIn(env, "PAPER_EXTERNAL_ONDEMAND_PER_WALLET_HOUR", 5, 1, 1000), log });
+  }
+  hooks.ext = ext;
+  log(`[paper] EXTERNAL markets on (simulation, real pool prices read over RPC): ${cfg.pools.length} configured pool(s)${cfg.discovery ? `, discovery on (min liquidity $${cfg.minLiqUsd}, max ${cfg.max})` : ""}${onDemandMax > 0 ? `, search-any-coin on (up to ${onDemandMax})` : ""}`);
   return new CompositePriceSource(ringside, ext, log);
 }
 
@@ -155,7 +178,8 @@ export async function startPaper(social: SocialStore, env: Record<string, string
   });
   // Hyperliquid markets (PAPER_HYPERLIQUID, default on) are separate from Solana: they run on any NETWORK and do not need the RPC to be mainnet.
   const store = new PaperStore(social);
-  const source = withHyperliquid(externalSource(ringside, rpc, limiter, env, detected, num(env, "PAPER_CRANK_MS", 5_000), log, exposedExternalPools(store)), env, log);
+  const hooks: ExternalHooks = { store };
+  const source = withHyperliquid(externalSource(ringside, rpc, limiter, env, detected, num(env, "PAPER_CRANK_MS", 5_000), log, exposedExternalPools(store), hooks), env, log);
   const cache = new PriceCache(source, { fullRefreshMs: num(env, "PAPER_FULL_REFRESH_MS", 60_000) });
   const cfg = paperConfigFromEnv(env);
   const capScale = capScaleFor(cfg.startUsdc ?? DEFAULT_CONFIG.startUsdc);
@@ -163,7 +187,7 @@ export async function startPaper(social: SocialStore, env: Record<string, string
   // Token logos / descriptions / market cap (GeckoTerminal, mainnet tokens only) and Hyperliquid history backfill: display data, each switchable off.
   const tokenInfo = network === "mainnet" && env.PAPER_TOKEN_INFO !== "0" ? new TokenInfoService({ store, log }) : undefined;
   const hlBackfill = hlCfg.enabled && env.PAPER_HL_BACKFILL !== "0" ? { apiUrl: hlCfg.apiUrl, log } : undefined;
-  const service = new PaperService({ store, tokenInfo, hlBackfill, cache, config: { ...cfg, capMult, capScale }, network, log, rpcStatus: () => multi.status() });
+  const service = new PaperService({ store, tokenInfo, hlBackfill, cache, resolver: hooks.resolver, onTrade: hooks.ext ? (m) => hooks.ext!.touch(m) : undefined, config: { ...cfg, capMult, capScale }, network, log, rpcStatus: () => multi.status() });
   const stopCrank = service.startCrank(Math.max(1_000, num(env, "PAPER_CRANK_MS", 5_000)));
   const stop = () => { stopCrank(); stopReport(); service.flushHistory(); };
   log(`[paper] PAPER perps on (simulation only, no real money): ${network}, RPC ${kept.map((k, i) => `#${i + 1} ${hostOf(k.url)}`).join(", ")}, start ${Number(service.cfg.startUsdc / USDC)} paper USDC${capScale > 1 ? `, caps x${capScale} for the balance` : ""}${capMult > 1 ? `, x${capMult} devnet test` : ""}`);

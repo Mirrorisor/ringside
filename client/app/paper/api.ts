@@ -37,6 +37,8 @@ export const paperApi = {
   market: (mint: string, range = "1h") => call(`/markets/${enc(mint)}?range=${enc(range)}`),
   /** Search every paper market (Ringside launches and external pools) by mint, symbol or name. */
   markets: (q: string, limit = 12) => call(`/markets?limit=${limit}&q=${enc(q)}`),
+  /** Search any coin: finds the deepest SOL pool of a token, checks it on chain and (signed in) adds it as a market; anonymous callers get a preview. Works without a sign-in. */
+  resolve: (mint: string) => post("/markets/resolve", { mint }),
   /** `body` is one order: {mint, side, action, collateral?, size?, referencePriceQ64, slippageBps}. The server refuses unknown fields. */
   order: (body: Record<string, unknown>) => post("/orders", body),
   topup: () => post("/topup"),
