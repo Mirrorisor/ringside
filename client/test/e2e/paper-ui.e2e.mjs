@@ -1236,7 +1236,7 @@ test("add any coin: a pasted pump.fun / DexScreener link works too, a coin that 
   await page.locator("#pAddMsg.err").getByText(/No SOL-quoted pool was found/).waitFor({ timeout: TMO });
   // text that is no address does not offer anything
   await page.locator("#pSearch").fill("not an address");
-  await page.getByText("No paper market matches.").waitFor({ timeout: TMO });
+  await page.getByText(/No paper market matches/).waitFor({ timeout: TMO });
   assert.equal(await page.locator("#pAddBtn").count(), 0);
   await finish({ expect: /status of (422|429)|Failed to load resource/ });
 });

@@ -205,7 +205,7 @@ export function createPaperUi(deps: PaperDeps) {
     mhAv, h("span", { class: "mh-col" }, h("span", { class: "mh-line" }, mhSym, icon("chev", 18)), mhTags));
   const marketHead = h("div", { class: "pt-card mh" }, h("div", { class: "mh-top" }, backB, marketBtn),
     h("div", { class: "mh-px" }, mhPrice, h("div", { class: "mh-chg" }, mhChg, mhChgK)),
-    h("p", { class: "muted small mh-help" }, "This is the ", withTip("mark price", "mark"), ", not the ", withTip("spot price", "spot"), ". Fills use a ", withTip("worse-of price", "fill"), " within a ", withTip("±15% TWAP band", "twap"), "."));
+    h("div", { class: "muted small mh-help", "aria-label": "How prices work" }, withTip("Mark price", "mark"), withTip("Spot", "spot"), withTip("Worse-of fill", "fill"), withTip("TWAP ±15%", "twap")));
   const chartNote = h("p", { class: "chart-note muted" }, "Loading price history…");
   const chartHL = h("div", { class: "chart-hl mono" }), chartSince = h("div", { class: "chart-since muted", id: "pSince" });
   const tfBtns = TFS.map(([id, label]) => h("button", { class: "chip sm", "aria-pressed": String(id === tf), "data-tf": id, onclick: () => { tf = id; drawChartNow(); drawHeader(); void pollMarket(true); } }, label));
@@ -468,7 +468,7 @@ export function createPaperUi(deps: PaperDeps) {
   const featBox = h("section", { class: "feat", id: "pFeatured", "aria-labelledby": "pFeatT" }, h("div", { class: "home-h" }, h("h2", { id: "pFeatT" }, "Top markets to try"), h("span", { class: "muted small" }, "Tap one to see it live")), featGrid);
   featGrid.append(...[0, 1, 2].map(() => h("div", { class: "skel feat-skel", "aria-hidden": "true" })));
   const homeFoot = h("p", { class: "note home-foot" }, h("b", null, "Paper mode. "), PAPER_FOOTER);
-  const homeSlot = h("div", { class: "home" }, chalBanner, acctHome, onboard, featBox, h("div", { class: "home-h" }, h("h2", null, "All markets"), h("span", { class: "muted small hh-r" }, howLink, h("span", null, "Paper perps"))), listView, glossaryCard(), homeFoot);
+  const homeSlot = h("div", { class: "home" }, chalBanner, acctHome, featBox, onboard, h("div", { class: "home-h" }, h("h2", null, "All markets"), h("span", { class: "muted small hh-r" }, howLink, h("span", null, "Paper perps"))), listView, glossaryCard(), homeFoot);
   let searchTimer: number | undefined, searchSeq = 0, lastList: Json[] = [], rowEls = new Map<string, { price: HTMLElement; chg: HTMLElement }>(), lastKeys = "";
   function queueSearch() { window.clearTimeout(searchTimer); searchTimer = window.setTimeout(() => void runSearch(), 250); }
   const chipOk = (m: Json): boolean => (chip === "all" ? true : chip === "major" ? m.hyperliquid === true : chip === "meme" ? m.hyperliquid !== true : m.hyperliquid !== true && m.external !== true);
@@ -496,7 +496,7 @@ export function createPaperUi(deps: PaperDeps) {
     clear(featGrid);
     for (const m of f) {
       const v = rowChange(m);
-      featGrid.append(featuredCard({ symbol: symOf(m), sub: leverageSummary(m, tierMaxLeverage), price: headPx(m.markQ64, m), change: chgText(v), changeClass: chgClass(v), avatar: tokenAvatar(symOf(m), 36, m.imageUrl), tag: marketTag(m) }, () => pickMarket(m)));
+      featGrid.append(featuredCard({ symbol: symOf(m), sub: leverageSummary(m, tierMaxLeverage), price: headPx(m.markQ64, m), change: Number.isFinite(v) ? chgText(v) : "no 24h data", changeClass: Number.isFinite(v) ? chgClass(v) : "nodata", avatar: tokenAvatar(symOf(m), 36, m.imageUrl), tag: marketTag(m) }, () => pickMarket(m)));
     }
   }
   function rowSub(m: Json): string {
@@ -1113,7 +1113,7 @@ export function createPaperUi(deps: PaperDeps) {
             h("button", { onclick: act(() => paperApi.lpCancel(), "Withdrawal cancelled.") }, "Cancel request")));
       } else if (lp.requestCooldownUntil) wBox.append(h("p", { class: "muted" }, `You cancelled a request: wait ${fmtDuration(lp.requestCooldownUntil - Date.now() / 1000)} before requesting again.`));
       box.append(h("div", { class: "card pt-card" }, h("div", { class: "phead" }, h("h3", { class: "tipline" }, "Paper vault", tip("vault")), paperBadge()),
-        h("p", { class: "risk-box", id: "vaultRisk", role: "note" }, h("b", null, "Risk. "), VAULT_RISK.replace(/^Risk: /, "")),
+        h("p", { class: "risk-box", id: "vaultRisk", role: "note" }, h("b", null, "Risk. "), VAULT_RISK.replace(/^Risk: v/, "V")),
         h("div", { class: "strip flat" }, stripCell("My value", `${fmtUsd(lp.value)} USDC`, "lpvalue"), stripCell("My shares", sh.toLocaleString("en-US"), "lpshares"), stripCell("LP assets", fmtUsd(v.lpAssets), "lpassets")),
         kv([["Share price (per 1B shares)", `${fmtUsd(v.sharePrice, 4)} USDC`], ["Total shares", Number(v.totalShares).toLocaleString("en-US")], ["Trader collateral held", `${fmtUsd(v.traderCollateral)} USDC`], ["LP holders", String(v.lpHolders ?? "–")]]),
         h("h4", null, "Deposit paper USDC"),
