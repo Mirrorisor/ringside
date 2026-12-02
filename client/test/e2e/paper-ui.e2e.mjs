@@ -26,6 +26,8 @@ async function finish(opts = {}) {
 }
 
 const open = () => s.page.goto(stack.url);
+/** Painted (non-transparent) pixels over all canvases of the Lightweight chart. */
+const chartInk = (page) => page.locator(".chart-lw canvas").evaluateAll((cs) => cs.reduce((n, c) => { const o = document.createElement("canvas"); o.width = c.width; o.height = c.height; const g = o.getContext("2d", { willReadFrequently: true }); g.drawImage(c, 0, 0); const d = g.getImageData(0, 0, c.width, c.height).data; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++; return n; }, 0));
 async function signIn() {
   const { page } = s;
   await open();
@@ -412,7 +414,7 @@ test("signed out: markets with prices, a chart and an About card; the ticket is 
   await page.locator("#pPrice").getByText(/SOL$/).waitFor({ timeout: TMO });
   assert.deepEqual(await page.locator(".tfs button").allInnerTexts(), ["5m", "1h", "6h", "24h", "7d"]);
   assert.equal(await page.locator(".tfs button[aria-pressed=true]").innerText(), "24h");
-  await page.locator(".chart-cv").waitFor();
+  await page.locator(".chart-lw canvas").first().waitFor();
   const about = page.locator("#pAbout");
   await about.waitFor({ state: "visible", timeout: TMO });
   assert.match(await about.innerText(), /About Ringside Cat/); assert.match(await about.innerText(), /mascot of the Ringside launchpad/);
@@ -445,8 +447,8 @@ test("signed out: markets with prices, a chart and an About card; the ticket is 
   await page.waitForTimeout(800);
   assert.equal(await page.locator("#pSince").innerText(), "", "majors have the whole range, no 'history since'");
   assert.doesNotMatch(await page.locator("#pAbout .about-stats").innerText(), /Market cap/);
-  const png = await page.locator(".chart-cv").evaluate((c) => { const g = c.getContext("2d"), d = g.getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++; return n; });
-  assert.ok(png > 800, `the chart drew a line and area (${png} painted pixels)`);
+  const png = await chartInk(page);
+  assert.ok(png > 800, `the chart drew candles (${png} painted pixels)`);
   assert.match(await page.locator("#pChg").innerText(), /^[+−]?\d+\.\d\d%$/);
   // the Connect button runs the connect flow (the one test wallet connects at once), then asks for the free signature
   assert.equal((await s.walletCalls()).signMessage, 0, "nothing was signed while browsing");
@@ -543,7 +545,8 @@ test("phone 390px: no horizontal overflow in any state, primary action and tab b
   await pick("BTC", "BTC");
   await overflow("market screen");
   await page.locator("#pPrice").getByText(/\$65,000/).waitFor({ timeout: TMO });
-  await page.locator(".chart-cv").waitFor();
+  await page.locator(".chart-lw canvas").first().waitFor();
+  await overflow("market screen with the chart");
   await page.locator("#pCol").fill("250");
   await page.locator("[data-lev='10']").click();
   const act = page.locator("#pAction");
@@ -1023,5 +1026,146 @@ test("volatility overlay on a phone (390px): the badge and its reasons fit, no h
   const b = await badge.boundingBox();
   assert.ok(b && b.x >= 0 && b.x + b.width <= 390.5, `badge fits the screen ${JSON.stringify(b)}`);
   assert.ok(await page.locator("#pLev").getAttribute("max") === "3");
+  await finish();
+});
+
+// ---- charts: TradingView Lightweight Charts, and the Advanced Charts loader (against a fake library) --------------------------------------------
+test("market chart: Lightweight Charts canvas with an OHLC readout, range chips change the data request, candles / line toggle, TradingView attribution", async () => {
+  const { page } = s;
+  const reqs = [];
+  page.on("request", (r) => { const m = /\/paper\/markets\/[^/?]+\?range=(\w+)/.exec(r.url()); if (m) reqs.push(m[1]); });
+  await open();
+  await page.locator("#paperBox .mrow").first().waitFor({ timeout: TMO });
+  await page.locator("#paperBox [role=listitem] button", { hasText: "BTC" }).first().click();
+  await page.locator(".chart-lw canvas").first().waitFor({ timeout: TMO });
+  await page.waitForFunction(() => /O .*H .*L .*C /.test(document.querySelector(".chart-legend")?.textContent ?? ""), null, { timeout: TMO });
+  assert.ok(await chartInk(page) > 800, "candles are drawn");
+  assert.equal(await page.locator(".chart-cv:not([hidden])").count(), 0, "the hand-drawn fallback is not shown");
+  assert.equal(await page.locator("#pProBtn").isVisible(), false, "no Pro chart toggle without the library");
+  assert.equal(await page.locator(".chart-lw a[href*='tradingview.com']").count() > 0, true, "the TradingView attribution link stays on");
+  const legend = await page.locator(".chart-legend").textContent();
+  assert.match(legend, /O 6\d,?\d{3}\.\d\d H .* L .* C .*[+−]\d+\.\d\d%/, "USD with 2 decimals for BTC");
+  // the crosshair readout follows the pointer
+  const box = await page.locator(".chart-lw").boundingBox();
+  await page.mouse.move(box.x + box.width * 0.4, box.y + box.height * 0.5);
+  await page.waitForTimeout(200);
+  assert.match(await page.locator(".chart-legend").textContent(), /O .*H .*L .*C /);
+  // ranges: each chip asks the server for its own range
+  assert.ok(reqs.includes("24h"), `the 24h chart asked for 24h: ${reqs}`);
+  for (const [chip, range] of [["1h", "1h"], ["6h", "6h"], ["7d", "7d"]]) {
+    await page.locator(".tfs button", { hasText: chip }).click();
+    await page.waitForFunction((r) => performance.getEntriesByType("resource").some((e) => e.name.includes(`range=${r}`)), range, { timeout: TMO });
+    assert.equal(await page.locator(".tfs button[aria-pressed=true]").innerText(), chip);
+    await page.waitForFunction(() => document.querySelector(".chart-note")?.hidden === true, null, { timeout: TMO });
+  }
+  assert.ok(await chartInk(page) > 800, "the 7 d chart is drawn");
+  // line / candles
+  assert.equal(await page.locator("[data-mode=candles]").getAttribute("aria-pressed"), "true");
+  await page.locator("[data-mode=line]").click();
+  assert.equal(await page.locator("[data-mode=line]").getAttribute("aria-pressed"), "true");
+  assert.equal(await page.evaluate(() => localStorage.getItem("ringside.chart-mode")), "line");
+  await page.waitForTimeout(200);
+  assert.ok(await chartInk(page) > 800, "the line is drawn");
+  await page.reload();
+  await page.locator("#paperBox .mrow").first().waitFor({ timeout: TMO });
+  await page.locator("#paperBox [role=listitem] button", { hasText: "BTC" }).first().click();
+  await page.locator("[data-mode=line][aria-pressed=true]").waitFor({ timeout: TMO });
+  await finish();
+});
+
+test("market chart: a Solana market is charted in USD, with the precision a tiny price needs", async () => {
+  const { page } = s;
+  await open();
+  await page.locator("#paperBox .mrow").first().waitFor({ timeout: TMO });
+  await page.locator("#paperBox [role=listitem] button", { hasText: "RING" }).first().click();
+  await page.locator("#pPrice").getByText(/SOL$/).waitFor({ timeout: TMO });
+  await page.waitForFunction(() => /O .*H .*L .*C /.test(document.querySelector(".chart-legend")?.textContent ?? ""), null, { timeout: TMO });
+  const hl = await page.locator(".chart-hl").innerText().catch(() => "");
+  const lg = await page.locator(".chart-legend").textContent();
+  assert.match(lg, /O \d+\.\d{4,} H/, `a sub-dollar USD price has 4+ decimals: ${lg}`);
+  assert.ok(!hl || /USD$/.test(hl), `the range line names the unit: ${hl}`);
+  await finish();
+});
+
+test("phone 390px: the chart fits, no horizontal overflow, chips and toggles reachable", async () => {
+  await s.ctx.close();
+  s = await newSession(browser, stack, newWallet(), { userAgent: UA_IPHONE, viewport: { width: 390, height: 844 }, isMobile: true });
+  const { page } = s;
+  await open();
+  await page.locator("#paperBox .mrow").first().waitFor({ timeout: TMO });
+  await page.locator("#paperBox [role=listitem] button", { hasText: "BTC" }).first().click();
+  await page.locator(".chart-lw canvas").first().waitFor({ timeout: TMO });
+  await page.waitForTimeout(500);
+  const m = await page.evaluate(() => { const c = document.querySelector(".chart-stage").getBoundingClientRect(), cv = document.querySelector(".chart-lw canvas").getBoundingClientRect(); return { sw: document.scrollingElement.scrollWidth, iw: window.innerWidth, stage: c.width, cv: cv.width, right: c.right }; });
+  assert.ok(m.sw <= m.iw, `overflow ${m.sw} > ${m.iw}`);
+  assert.ok(m.cv <= m.stage + 1 && m.right <= m.iw, "the chart stays inside the card");
+  for (const sel of [".tfs button:last-child", "[data-mode=line]"]) { const b = await page.locator(sel).boundingBox(); assert.ok(b.x >= 0 && b.x + b.width <= m.iw, `${sel} on screen`); }
+  assert.equal(await page.locator("#pProBtn").isVisible(), false);
+  await finish();
+});
+
+test("Advanced Charts: the loader prefers the library when it is on our origin; it gets our datafeed, whose getBars returns our candles", async () => {
+  await s.ctx.close(); await stack.close();
+  stack = await startStack(app, { proStub: true });
+  s = await newSession(browser, stack, newWallet());
+  const { page } = s;
+  const heads = [];
+  page.on("request", (r) => { if (r.url().includes("/charting_library/")) heads.push(`${r.method()} ${new URL(r.url()).pathname}`); });
+  await open();
+  await page.locator("#paperBox .mrow").first().waitFor({ timeout: TMO });
+  await page.locator("#paperBox [role=listitem] button", { hasText: "BTC" }).first().click();
+  await page.locator("#tv-stub").waitFor({ timeout: TMO });
+  await page.waitForFunction(() => window.__tvStub?.bars, null, { timeout: TMO });
+  assert.deepEqual(heads.slice(0, 2), ["HEAD /charting_library/charting_library.standalone.js", "GET /charting_library/charting_library.standalone.js"], "probe with HEAD, then load the script");
+  const st = await page.evaluate(() => window.__tvStub);
+  assert.equal(st.error, null); assert.equal(st.constructed, 1);
+  assert.equal(st.options.library_path, "/charting_library/"); assert.equal(st.options.theme, "dark"); assert.equal(st.options.locale, "en"); assert.equal(st.options.timezone, "Etc/UTC");
+  assert.ok(st.options.disabled_features.includes("header_symbol_search"));
+  assert.deepEqual(st.options.datafeed, ["getBars", "onReady", "resolveSymbol", "searchSymbols", "subscribeBars", "unsubscribeBars"]);
+  assert.deepEqual(st.ready.supported_resolutions, ["1", "5", "15", "60", "240", "1D"]);
+  assert.equal(st.info.timezone, "Etc/UTC"); assert.equal(st.info.session, "24x7"); assert.equal(st.info.has_intraday, true); assert.equal(st.info.pricescale, 100); assert.equal(st.info.name, "BTC");
+  assert.equal(st.options.symbol, st.info.ticker);
+  // getBars returned exactly the server's 1-minute candles of the last 24 h, in USD
+  const api = await (await fetch(`${stack.url}social/paper/markets/${st.info.ticker}?range=24h`)).json();
+  const want = api.candles.map((c) => [c[0], Number(BigInt(c[4])) / 2 ** 64]);
+  assert.ok(want.length > 100, "the fixture has candles");
+  assert.equal(st.bars.length, want.length);
+  assert.deepEqual(st.bars.map((b) => b.time), want.map((c) => c[0]));
+  for (let i = 0; i < want.length; i += 37) assert.ok(Math.abs(st.bars[i].close - want[i][1]) < 1e-6 * want[i][1], `close of bar ${i}`);
+  assert.ok(st.bars.every((b, i) => i === 0 || b.time > st.bars[i - 1].time), "ascending, no duplicates");
+  // the Pro toggle appears (on by default on a desktop), the Lightweight chart is not drawn, and turning it off switches
+  assert.equal(await page.locator("#pProBtn").getAttribute("aria-pressed"), "true");
+  assert.equal(await page.locator(".chart-lw canvas").count(), 0, "no Lightweight chart while Pro is on");
+  assert.equal(await page.locator(".chart.pro .tfs").isHidden(), true);
+  await page.locator("#pProBtn").click();
+  await page.locator(".chart-lw canvas").first().waitFor({ timeout: TMO });
+  assert.equal(await page.evaluate(() => localStorage.getItem("ringside.pro-chart")), "0");
+  assert.equal(await page.locator("#tv-stub").count(), 0, "the widget was removed");
+  assert.equal((await page.evaluate(() => window.__tvStub.removed)), 1);
+  await page.reload();
+  await page.locator("#paperBox .mrow").first().waitFor({ timeout: TMO });
+  await page.locator("#paperBox [role=listitem] button", { hasText: "BTC" }).first().click();
+  await page.locator(".chart-lw canvas").first().waitFor({ timeout: TMO });
+  assert.equal(await page.locator("#pProBtn").getAttribute("aria-pressed"), "false", "the choice is remembered");
+  await finish();
+});
+
+test("Advanced Charts: off by default on a phone (not even loaded), and the Pro chart button turns it on", async () => {
+  await s.ctx.close(); await stack.close();
+  stack = await startStack(app, { proStub: true });
+  s = await newSession(browser, stack, newWallet(), { userAgent: UA_IPHONE, viewport: { width: 390, height: 844 }, isMobile: true });
+  const { page } = s;
+  await open();
+  await page.locator("#paperBox .mrow").first().waitFor({ timeout: TMO });
+  await page.locator("#paperBox [role=listitem] button", { hasText: "BTC" }).first().click();
+  await page.locator(".chart-lw canvas").first().waitFor({ timeout: TMO });
+  await page.locator("#pProBtn").waitFor({ timeout: TMO });
+  assert.equal(await page.locator("#pProBtn").getAttribute("aria-pressed"), "false");
+  assert.equal(await page.evaluate(() => window.__tvStub?.constructed ?? 0), 0, "not even loaded");
+  const m = await page.evaluate(() => ({ sw: document.scrollingElement.scrollWidth, iw: window.innerWidth }));
+  assert.ok(m.sw <= m.iw, "no overflow with the toggle");
+  await page.locator("#pProBtn").click();
+  await page.locator("#tv-stub").waitFor({ timeout: TMO });
+  assert.equal(await page.evaluate(() => localStorage.getItem("ringside.pro-chart")), "1");
   await finish();
 });

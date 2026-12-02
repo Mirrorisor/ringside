@@ -428,7 +428,9 @@ export class PaperService {
     this.touchInfo([q.quote], true);
     const inf = this.tokenInfo?.peek(this.infoMint(q.quote) ?? "")?.info ?? null;
     const cs: Candle[] = this.history.candles(mint, HISTORY_RANGES[range], this.now());
-    return { ...view, info: { description: inf?.description ?? "", websites: inf?.websites ?? [], twitter: inf?.twitter ?? null, telegram: inf?.telegram ?? null, discord: inf?.discord ?? null },
+    // solUsdPx: SOL/USD for the chart, which shows a Solana market's price in USD (null when there is no SOL price yet; public, unlike the engine's `solUsd` string)
+    const solUsdPx = Number(view.solUsd) > 0 ? Number(view.solUsd) : null;
+    return { ...view, solUsdPx, info: { description: inf?.description ?? "", websites: inf?.websites ?? [], twitter: inf?.twitter ?? null, telegram: inf?.telegram ?? null, discord: inf?.discord ?? null },
       range, candleMinutes: HISTORY_RANGES[range] > DAY_MS ? 15 : 1, candles: cs.map((c) => [c.t, q64str(c.o), q64str(c.h), q64str(c.l), q64str(c.c)] as [number, string, string, string, string]) };
   }
   /** Records each market's mark once per fresh quote (called by the crank) and flushes changed candles to SQLite when due. Never throws. */

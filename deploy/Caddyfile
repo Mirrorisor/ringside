@@ -12,6 +12,10 @@
 		# Mobile Wallet Adapter (Android Chrome) talks to the wallet over ws://localhost:<port>; http://localhost (port 80 only) is the one-off fetch
 		# the library makes to trigger Chrome's local-network permission prompt. No remote/reflector host is configured, so no wss: host is allowed.
 		# What the app needs: its own script, styles, fonts (self-hosted woff2 under /assets) and API (same origin), inline <style>, and https avatar images. It never calls an RPC or any other host from the browser.
+		# TradingView Advanced Charts (optional, proprietary, see deploy/README.md "TradingView Advanced Charts"): its files are served from our own origin, so the
+		# policy below is enough for Lightweight Charts and the app. Whether Advanced Charts needs more (an iframe of its own, workers, eval) is untested until the
+		# library is on the droplet: after copying it, try the commented line below in place of the one under it and read the browser console for violations.
+		# Content-Security-Policy "default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https:; connect-src 'self' ws://localhost:* http://localhost; worker-src 'self' blob:; frame-src 'self'; child-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
 		Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' ws://localhost:* http://localhost; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
 		-Server
 	}
@@ -24,6 +28,14 @@
 			# Server-sent events (notifications) must not be buffered.
 			flush_interval -1
 		}
+	}
+
+	# TradingView Advanced Charts: files the operator copied to /opt/ringside/charting_library on the host (mounted read-only at /srv/charting_library, see
+	# docker-compose.yml). No try_files here: a missing file is a real 404 (not the app's index.html), which is how the app knows to use Lightweight Charts.
+	handle /charting_library/* {
+		root * /srv
+		header Cache-Control "public, max-age=3600"
+		file_server
 	}
 
 	handle {

@@ -28,8 +28,11 @@ const paperOnlyEntry = (): Plugin => ({
 export default defineConfig({
   plugins: [paperOnlyEntry()],
   root: "app",
-  // WALLET_DEPS: a separate npm install (dir holding node_modules/) used when @solana-mobile/wallet-standard-mobile is not in client/node_modules.
-  resolve: { preserveSymlinks: true, alias: process.env.WALLET_DEPS ? { "@solana-mobile/wallet-standard-mobile": `${process.env.WALLET_DEPS}/node_modules/@solana-mobile/wallet-standard-mobile/lib/esm/index.browser.js` } : {} },
+  // WALLET_DEPS: a separate npm install (dir holding node_modules/) used when @solana-mobile/wallet-standard-mobile or lightweight-charts is not in client/node_modules.
+  resolve: { preserveSymlinks: true, alias: process.env.WALLET_DEPS ? {
+    "@solana-mobile/wallet-standard-mobile": `${process.env.WALLET_DEPS}/node_modules/@solana-mobile/wallet-standard-mobile/lib/esm/index.browser.js`,
+    "lightweight-charts": `${process.env.WALLET_DEPS}/node_modules/lightweight-charts/dist/lightweight-charts.production.mjs`,
+  } : {} },
   server: {
     // app/ is linked to the Windows Documents copy; poll so edits there reload the page.
     watch: { usePolling: true, interval: 1000 },

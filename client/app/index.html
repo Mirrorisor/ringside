@@ -155,9 +155,15 @@ a.btn{display:flex;align-items:center;justify-content:center;min-height:44px;bor
 .mh-px{display:flex;justify-content:space-between;align-items:flex-end;gap:8px;margin-top:6px}
 .mh-price{font-size:30px;font-weight:700;line-height:1.1;overflow-wrap:anywhere}.mh-chg{display:flex;flex-direction:column;align-items:flex-end;gap:2px}
 .chg{font-size:15px;font-weight:700}
-.chart{padding:10px 10px 8px}.chart-box{position:relative;height:170px}.chart-cv{width:100%;height:100%;display:block}
+.chart{padding:10px 10px 8px;min-width:0}.chart-box{position:relative;min-width:0}
+.chart-stage{position:relative;width:100%;height:260px;overflow:hidden;border-radius:10px;background:#0b0d10}
+.chart-lw,.chart-pro{position:absolute;inset:0;min-width:0}.chart-cv{position:absolute;inset:0;width:100%;height:100%;display:block}
+.chart-legend{position:absolute;left:8px;top:6px;z-index:3;pointer-events:none;display:flex;flex-wrap:wrap;gap:0 5px;max-width:calc(100% - 16px);font-size:11px}.chart-legend .lg-k{color:var(--soft)}
+.chart-bar{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;justify-content:space-between;min-width:0}.chart-ctl{display:flex;gap:6px;flex-wrap:wrap}.chips.modes{gap:6px}
+.chart.pro .chart-stage{height:440px}.chart.pro .tfs,.chart.pro .modes,.chart.pro .chart-note,.chart.pro .chart-hl{display:none}
+@media(min-width:900px){.chart-stage{height:340px}.chart.pro .chart-stage{height:540px}}
 .chart-note{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;margin:0;font-size:13px}
-.chart-foot{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px}.chart-hl{font-size:11px;color:var(--soft)}
+.chart-foot{display:flex;flex-direction:column;gap:6px;margin-top:6px;min-width:0}.chart-hl{font-size:11px;color:var(--soft)}
 /* account strip */
 .strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:14px;overflow:hidden}
 .strip .cell{background:var(--panel);padding:10px 12px;display:flex;flex-direction:column;gap:2px}.strip .v{font-size:13px;font-weight:600;overflow-wrap:anywhere}

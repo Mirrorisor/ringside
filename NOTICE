@@ -1,0 +1,14 @@
+Ringside
+Third-party notices
+
+Lightweight Charts (lightweight-charts)
+  Copyright (c) TradingView, Inc.
+  Licensed under the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
+  https://github.com/tradingview/lightweight-charts
+  The market chart is built with it. As the license's NOTICE requires, the chart shows the "TradingView" attribution logo and link; it must stay on
+  (the `attributionLogo` option is left at its default, on). This product includes software developed at TradingView, Inc. (https://www.tradingview.com/).
+
+TradingView Advanced Charts (charting_library)
+  NOT part of this repository and not redistributable. It is a proprietary library, licensed to the operator separately by TradingView, Inc.; its files
+  are copied to the server by hand (deploy/README.md, "TradingView Advanced Charts") and are never committed. The app only loads it when it is present.
+  Its license requires the TradingView logo / attribution to stay visible.
