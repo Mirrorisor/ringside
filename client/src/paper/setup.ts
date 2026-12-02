@@ -27,7 +27,7 @@
  *   PAPER_EXTERNAL_MIN_LIQ_USD  smallest pool liquidity discovery accepts (default 50000); PAPER_EXTERNAL_MIN_VOLUME_USD smallest 24h volume (default 100000); PAPER_EXTERNAL_MAX  most discovered pools (default 60, at most 200)
  *   PAPER_EXTERNAL_ONDEMAND_MAX  coins added by a user's search ("search any coin", resolve.ts) at once (default 100, 0 turns it off); PAPER_EXTERNAL_ONDEMAND_PER_WALLET_HOUR  new coins one wallet may add per hour (default 5)
  *   PAPER_DELIST_LOW_LIQ_MIN (10)  PAPER_DELIST_BROKEN_MIN (15)  PAPER_DELIST_INACTIVE_HOURS (12)  PAPER_DELIST_BLOCK_HOURS (24)  how long an external pool must stay under the liquidity floor / unreadable / without a swap
- *                            before it is delisted (its positions settled at the last valid pool price), and how long it then stays off the list (docs/delisting.md)
+ *                            before it is delisted (its open positions voided: zero PnL, margin and fees returned), and how long it then stays off the list (docs/delisting.md)
  *   PAPER_EXTERNAL_ONDEMAND_MIN_VOLUME_USD  smallest 24 h volume a searched coin needs to be added (default 1000; 0 = off)
  *   PAPER_LIST_SUSTAIN_MIN (5)  a discovered pool is listed (and any pool tradable) only after its real SOL stayed at or over the floor on every read for this long (3 reads at least)
  *   PAPER_EXTERNAL_MAX_DROP_PCT (80)  PAPER_EXTERNAL_DROP_WINDOW_HOURS (6)  real SOL down this much from its peak within the window = a rug in progress (delisted as drained); also refuses pools whose 24 h price fell this much

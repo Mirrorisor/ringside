@@ -26,7 +26,7 @@
  *   GET  /paper/seasons                      the current season (with secondsLeft) and past ones: windows computed from PAPER_SEASON_START / PAPER_SEASON_DAYS
  *   GET  /paper/orders?status=open|all       the caller's resting limit orders (open by default)
  *   DELETE /paper/orders/:id                 cancel a limit order; its collateral returns to cash
- *   GET  /paper/delisted                     {markets: the 50 most recently delisted markets (drained / unusable / inactive pools), mine: what was settled for the caller in the last 30 days}; docs/delisting.md
+ *   GET  /paper/delisted                     {markets: the 50 most recently delisted markets (drained / unusable / inactive pools), mine: the caller's positions that were VOIDED in the last 30 days (zero PnL, margin and fees returned)}; docs/delisting.md
  *   GET  /paper/trades?limit&before          the caller's trade log
  *   GET  /paper/vault                        the LP vault
  *   GET  /paper/lp                           the caller's LP position and withdrawal request

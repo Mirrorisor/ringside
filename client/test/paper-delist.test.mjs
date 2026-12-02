@@ -1,5 +1,5 @@
 // Delisting of drained / broken / dead external pools (docs/delisting.md): the timing rules (sustained, no flapping, RPC errors never count), the listing
-// filters, the settlement of open positions at the last valid pool price, refused orders, the API and the persisted block list. No network.
+// filters, the VOIDING of open positions (zero PnL, margin and fees returned), refused orders, the API and the persisted block list. No network.
 // Run: npx tsc --outDir dist && node --test test/paper-delist.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -39,10 +39,9 @@ test("listing filter: a thin pool is never listed, never delisted either (no mar
   assert.equal(src.addPools([{ pool: thin.pool }]), 0);
 });
 
-test("drained: a listed pool under the floor is DELISTED only after 10 minutes of it, at the last healthy price, and is blocked for a day", async () => {
+test("drained: a listed pool under the floor is DELISTED only after 10 minutes of it, and is blocked for a day", async () => {
   const w = world(), p = w.pump(500n * SOL, 10n ** 12n), src = mk(w);
   await listed(w, src, p);
-  const goodPx = src.discoverQuotes()[0].view.twap;
   w.setReserves(p, 2n * SOL, 10n ** 12n); // the rug: all but 2 SOL leaves the pool in one go (price collapses 250x)
   await minutes(w, src, 9);
   assert.equal(src.poolCount(), 1, "9 minutes under the floor is not enough");
@@ -52,9 +51,7 @@ test("drained: a listed pool under the floor is DELISTED only after 10 minutes o
   assert.equal(src.poolCount(), 0, "delisted");
   const [n, ...rest] = src.takeDelisted();
   assert.equal(rest.length, 0); assert.equal(n.reason, "drained"); assert.equal(n.pool, p.pool); assert.equal(n.mint, p.mint); assert.equal(n.symbol, "JELLY"); assert.equal(n.decimals, 6);
-  assert.equal(n.price.twapQ64 > 0n, true);
-  assert.ok(n.price.twapQ64 > goodPx / 2n && n.price.twapQ64 < goodPx * 2n, "settles at the pre-drain price, not the rugged 2 SOL one");
-  assert.ok(n.price.solLamports >= 500n * SOL);
+  assert.equal("price" in n, false, "a dead pool's price is not carried: positions are voided, not settled");
   assert.equal(src.discoverQuotes().length, 0, "no longer listed");
   // blocked: not by discovery, not forced, not pinned, not on demand, not restored
   assert.equal(src.isBlocked(p.pool), true);
@@ -135,7 +132,6 @@ test("inactive: no swap at all for 12 hours delists a pool whatever it holds; an
   await minutes(w, src, 70, { jitter: false });
   const [n] = src.takeDelisted();
   assert.equal(n.reason, "inactive"); assert.match(n.detail, /no swap for 12 h/); assert.equal(src.poolCount(), 0);
-  assert.ok(n.price.twapQ64 > 0n, "an inactive pool still has a valid price to settle at");
 });
 
 test("configured pools are exempt from the listing floor but are delisted when drained to a tenth of it; a pinned pool (a held position after a restart) gets the full floor", async () => {
@@ -150,7 +146,7 @@ test("configured pools are exempt from the listing floor but are delisted when d
   assert.deepEqual(got.sort(), [["CONF", "drained"], ["PIN", "drained"]]);
 });
 
-test("a pool somebody holds is not dropped at once when drained (it goes through the clock) and is delisted without a price if it was never healthy in this process", async () => {
+test("a pool somebody holds is not dropped at once when drained (it goes through the clock) and is delisted even if it was never healthy in this process", async () => {
   const w = world(), p = w.pump(5n * SOL, 10n ** 12n); // restarted straight into an already drained pool
   const src = mk(w, { exposure: () => [p.mint] });
   src.addPinned([{ pool: p.pool, symbol: "HELD" }]);
@@ -158,32 +154,46 @@ test("a pool somebody holds is not dropped at once when drained (it goes through
   assert.equal(src.poolCount(), 1, "held, so not dropped on the first read like an unheld thin pool");
   await minutes(w, src, 7);
   const [n] = src.takeDelisted();
-  assert.equal(n.reason, "drained"); assert.equal(n.price, undefined);
+  assert.equal(n.reason, "drained"); assert.equal("price" in n, false);
 });
 
 // ---- the engine's settlement ----
-test("engine delistSettle: closes at the given price with no fee and no band; a loser is floored at zero; OI and trader collateral are released", () => {
+test("engine voidPosition: zero PnL, margin and fees returned, no price, OI and trader collateral released, LP's trading books untouched", () => {
   const clock = { slot: 1000n, ts: 1000n };
   const vault = E.newVault({ solUsdE6: 100_000_000n, solUsdTs: 1000n });
   E.lpDeposit(vault, { owner: "lp", shares: 0n }, 100_000n * 1_000_000n);
   const px = 100n << 64n;
   const market = E.createMarket({ mint: "m", curve: "c", creator: "", clock, anchorQ64: px }); E.graduateMarket(market, px, 1n << 64n, clock);
   const view = { twap: px, spot: px, solReserve: 10_000n * SOL, warming: false };
-  const open = (owner, side) => { const pos = E.emptyPosition(owner, "m", side); const r = E.increasePosition({ vault, market, pos, view, clock }, { side, collateral: 100n * 1_000_000n, sizeUsd: 200n * 1_000_000n, acceptablePriceQ64: side === 0 ? px * 2n : 1n }); assert.equal(r.status, "filled"); return pos; };
-  const long = open("a", 0), short = open("b", 1);
-  const balBefore = vault.balance, colLong = long.collateral, colShort = short.collateral; // the open fee came out of the collateral already
-  const f = E.delistSettle({ vault, market, pos: long, clock }, px * 12n / 10n); // +20% on a 200 USDC position: +40 USDC
-  assert.equal(f.kind, "delist"); assert.equal(f.fee, 0n); assert.equal(f.px, px * 12n / 10n);
-  assert.equal(f.payout, colLong + 40_000_000n); assert.equal(long.sizeUsd, 0n);
-  assert.equal(vault.balance, balBefore - f.payout);
-  const g = E.delistSettle({ vault, market, pos: short, clock }, px * 12n / 10n); // the short lost 40 of its 100
-  assert.equal(g.payout, colShort - 40_000_000n); assert.equal(g.fee, 0n);
+  const posted = 100n * 1_000_000n;
+  const open = (owner, side) => { const pos = E.emptyPosition(owner, "m", side); const r = E.increasePosition({ vault, market, pos, view, clock }, { side, collateral: posted, sizeUsd: 200n * 1_000_000n, acceptablePriceQ64: side === 0 ? px * 2n : 1n }, ); return { pos, fee: r.fee }; };
+  const lpBefore = E.lpAssets(vault);
+  const L = open("a", 0), S = open("b", 1);
+  assert.ok(L.fee > 0n && L.pos.collateral === posted - L.fee, "the open fee came out of the margin");
+  // the market then moves a lot (the price a rug leaves behind): the position's worth at that price must not matter
+  const colL = L.pos.collateral;
+  const f = E.voidPosition({ vault, market, pos: L.pos, clock }, posted);
+  assert.equal(f.kind, "void"); assert.equal(f.fee, 0n); assert.equal(f.realized, 0n);
+  assert.equal(f.payout, posted, "margin AND the fee come back: exactly what was put in");
+  assert.equal(f.refunded, L.fee); assert.equal(f.collateralReleased, colL);
+  assert.equal(L.pos.sizeUsd, 0n);
+  const g = E.voidPosition({ vault, market, pos: S.pos, clock }, posted);
+  assert.equal(g.payout, posted); assert.equal(g.refunded, S.fee);
   assert.equal(market.oiLong, 0n); assert.equal(market.oiShort, 0n); assert.equal(vault.traderCollateral, 0n);
-  // a wipe-out is floored at zero (equity never negative), the shortfall booked as bad debt
-  const loser = open("c", 0);
-  const h = E.delistSettle({ vault, market, pos: loser, clock }, px / 10n); assert.equal(h.payout, 0n); assert.ok(market.ledger.badDebt > 0n);
-  assert.throws(() => E.delistSettle({ vault, market, pos: loser, clock }, px), /NoPosition/);
-  assert.throws(() => E.delistSettle({ vault, market, pos: open("d", 0), clock }, 0n), /BadArgs|positive/);
+  // the books: no trading result moved (traderNetPnl, realised, bad debt), the fee buckets are reversed; the LPs are out at most the keeper's tenth of the fees
+  assert.equal(market.traderNetPnl, 0n); assert.equal(market.ledger.traderRealized, 0n); assert.equal(market.ledger.badDebt, 0n);
+  assert.equal(market.ledger.voids, 2); assert.equal(market.ledger.voidRefunds, L.fee + S.fee);
+  assert.equal(market.insurance, 0n, "the insurance share of the fees went back"); assert.equal(vault.protocolFees, 0n); assert.equal(vault.reserved, 0n);
+  const lpLoss = lpBefore - E.lpAssets(vault);
+  assert.ok(lpLoss >= 0n && lpLoss <= (L.fee + S.fee) / 10n + 4n, `LPs lose only the keeper's tenth (${lpLoss} of ${L.fee + S.fee})`);
+  // a position whose funding was a credit (basis under its margin) is paid exactly its basis: still zero PnL
+  const T = open("c", 0);
+  const colT = T.pos.collateral;
+  const h = E.voidPosition({ vault, market, pos: T.pos, clock }, colT - 1_000n); assert.equal(h.payout, colT - 1_000n); assert.equal(h.refunded, 0n);
+  // a refund the vault cannot cover is cut to what it has (never creates money)
+  const U = open("d", 0); vault.balance -= E.lpAssets(vault); // the LPs are gone
+  const k = E.voidPosition({ vault, market, pos: U.pos, clock }, posted); assert.ok(k.refunded < U.fee && k.payout < posted, "only the reserved shares could be given back");
+  assert.throws(() => E.voidPosition({ vault, market, pos: U.pos, clock }, posted), /NoPosition/);
 });
 
 // ---- the service, end to end ----
@@ -193,62 +203,100 @@ async function warmUpWithPositions() {
   const T = await paperWorld({ pools: [(w) => w.pump(2_000n * SOL, 10n ** 12n)], extOpts: { minLiqLamports: FLOOR, ...SMALL } });
   const p = T.made[0], mint = p.mint;
   await T.crank(62);
+  const cash0 = (await T.call("GET", "/paper/account", { token: T.token })).json.cash, lp0 = E.lpAssets(T.pstore.getVault());
   const long = await order(T, mint), short = await order(T, mint, { side: "short", acceptablePriceQ64: "1" });
   assert.equal(long.json.status, "filled", JSON.stringify(long.json)); assert.equal(short.json.status, "filled", JSON.stringify(short.json));
-  return { T, p, mint };
+  return { T, p, mint, cash0, lp0 };
 }
-test("a drained market: positions are settled at the last valid price with a visible 'delist' row and no fee, resting orders refunded, the market vanishes and refuses orders", async () => {
-  const { T, p, mint } = await warmUpWithPositions();
+test("a drained market: positions are VOIDED (zero PnL, margin and fees returned, LP vault untouched by trading), with a visible 'voided: pool drained' row; resting orders refunded; the market vanishes and refuses orders", async () => {
+  const { T, p, mint, cash0, lp0 } = await warmUpWithPositions();
   try {
     // a resting limit order too (a buy far below the market: it stays open)
     const lim = await T.call("POST", "/paper/orders", { token: T.token, body: { mint, type: "limit", side: "long", action: "open", collateral: "50", size: "100", limitPriceQ64: "1" } });
     assert.equal(lim.status, 200, JSON.stringify(lim.json));
     const before = (await T.call("GET", "/paper/account", { token: T.token })).json;
     assert.equal(before.positions.length, 2);
+    assert.ok(Number(before.cash) < Number(cash0), "margin, fees and the resting order's collateral are out of cash");
     const listedBefore = (await T.call("GET", "/paper/markets", { token: T.token })).json.markets.find((m) => m.mint === mint);
     assert.ok(listedBefore);
-    // the price moves up 10% (reserves: less SOL per token... keep SOL deep), then the pool is drained
-    T.w.setReserves(p, 2_200n * SOL, 10n ** 12n); await T.crank(6);
-    const goodSpot = T.cache.get(mint).quote.view.twap;
+    // the price moves a lot (the long would be well in profit, the short deep in the red), then the pool is rugged
+    T.w.setReserves(p, 2_600n * SOL, 10n ** 12n); await T.crank(6);
     T.w.setReserves(p, 1n * SOL, 10n ** 12n); // rugged: 1 SOL left
     await T.crank(9, MIN);
     assert.equal((await T.call("GET", "/paper/account", { token: T.token })).json.positions.length, 2, "9 minutes: still open");
     await T.crank(3, MIN);
     const after = (await T.call("GET", "/paper/account", { token: T.token })).json;
-    assert.equal(after.positions.length, 0, "settled");
-    // trade log: two delist rows, no fee, at a pre-drain price
-    const trades = (await T.call("GET", "/paper/trades?limit=10", { token: T.token })).json.trades.filter((t) => t.kind === "delist");
-    assert.equal(trades.length, 2);
-    for (const t of trades) { assert.equal(Number(t.fee), 0); assert.match(t.note, /delisted \(pool drained\)/); assert.equal(t.symbol, mint.slice(0, 4), "symbol and decimals come from the delisting record"); assert.equal(t.decimals, 6); }
-    const px = BigInt(trades[0].fillQ64); assert.equal(BigInt(trades[1].fillQ64), px);
-    assert.ok(px > goodSpot / 2n && px < goodSpot * 2n, "the pre-drain TWAP, not the rugged price");
-    const long = trades.find((t) => t.side === "long"), short = trades.find((t) => t.side === "short");
-    assert.ok(Number(long.pnl) > Number(short.pnl), "a long gained, a short lost, at the settlement price");
-    // the resting order was cancelled and refunded
+    assert.equal(after.positions.length, 0, "voided");
+    // the trade log: two void rows, no fee, zero PnL, everything that was put in comes back, whatever the price did
+    const trades = (await T.call("GET", "/paper/trades?limit=10", { token: T.token })).json.trades.filter((t) => t.kind === "void");
+    assert.equal(trades.length, 2); assert.equal((await T.call("GET", "/paper/trades?limit=10", { token: T.token })).json.trades.some((t) => t.kind === "delist"), false);
+    for (const t of trades) {
+      assert.equal(Number(t.fee), 0); assert.equal(Number(t.pnl), 0, "exactly zero PnL"); assert.equal(Number(t.payout), 100, "the whole 100 USDC posted comes back, the fee included"); assert.equal(Number(t.basis), 100);
+      assert.ok(Number(t.collateral) < 100, "the margin alone is less: the open fee comes on top"); assert.equal(t.voidReason, "pool drained");
+      assert.match(t.note, /^Voided: pool drained\. .*zero profit or loss.*margin .*and the fees you paid/); assert.equal(t.symbol, mint.slice(0, 4), "symbol and decimals come from the delisting record"); assert.equal(t.decimals, 6);
+      assert.equal(t.fillQ64, t.entryQ64, "no price: shown at the entry price");
+    }
+    assert.deepEqual(trades.map((t) => t.side).sort(), ["long", "short"]);
+    // the resting order was cancelled and refunded: ALL the paper money is back
     const orders = (await T.call("GET", "/paper/orders?status=all", { token: T.token })).json.orders;
     assert.equal(orders.find((o) => o.status === "cancelled") !== undefined, true);
     assert.equal(orders.some((o) => o.status === "open"), false);
-    const settledCash = Number(after.cash);
-    assert.ok(settledCash > Number(before.cash), "collateral came back to cash");
+    assert.equal(after.cash, cash0, "cash is exactly what it was before the first order");
+    // the LP vault: no trader gain or loss touched it, only the keeper's tenth of the fees is gone
+    const vault = T.pstore.getVault(), lp1 = E.lpAssets(vault);
+    const fees = BigInt(Math.round(trades.reduce((a, t) => a + (Number(t.payout) - Number(t.collateral)) * 1e6, 0)));
+    assert.ok(fees > 0n && lp0 - lp1 >= 0n && lp0 - lp1 <= fees / 10n + 4n, `LP assets moved by ${lp0 - lp1} of ${fees} fees: at most the keeper's tenth, which was paid to a sink`);
+    assert.equal(vault.traderCollateral, 0n); assert.equal(T.pstore.getMarket(mint).traderNetPnl, 0n); assert.equal(T.pstore.getMarket(mint).ledger.badDebt, 0n);
+    assert.equal(T.pstore.getMarket(mint).ledger.voids, 2);
     // gone from the list, the market page says 410 delisted, orders are refused with the reason
     assert.equal((await T.call("GET", "/paper/markets", { token: T.token })).json.markets.some((m) => m.mint === mint), false);
     assert.equal((await T.call("GET", "/paper/markets", {})).json.markets.some((m) => m.mint === mint), false, "also the anonymous list");
-    let r = await T.call("GET", `/paper/markets/${mint}`, { token: T.token }); assert.equal(r.status, 410); assert.equal(r.json.error.code, "market_delisted"); assert.match(r.json.error.message, /pool drained/);
+    let r = await T.call("GET", `/paper/markets/${mint}`, { token: T.token }); assert.equal(r.status, 410); assert.equal(r.json.error.code, "market_delisted"); assert.match(r.json.error.message, /pool drained/); assert.match(r.json.error.message, /voided/);
     r = await T.call("GET", `/paper/markets/${mint}`, {}); assert.equal(r.status, 410);
     for (const body of [{}, { side: "short", acceptablePriceQ64: "1" }, { action: "close" }, { type: "limit", limitPriceQ64: "1" }]) {
       r = await order(T, mint, body); assert.equal(r.status, 409, JSON.stringify(body)); assert.equal(r.json.error.code, "market_delisted");
     }
-    // the delisted list: the market, and what was settled for me
+    // the delisted list: the market, and my voided positions (no settlement price anywhere)
     const d = (await T.call("GET", "/paper/delisted", { token: T.token })).json;
     assert.equal(d.markets.length, 1); assert.equal(d.markets[0].mint, mint); assert.equal(d.markets[0].reason, "drained"); assert.equal(d.markets[0].reasonText, "pool drained");
+    assert.equal(d.markets[0].positionsVoided, 2); assert.equal(d.markets[0].ordersCancelled, 1); assert.match(d.markets[0].message, /voided/);
+    assert.equal("settlementQ64" in d.markets[0], false); assert.equal("settlementSource" in d.markets[0], false);
     assert.equal(d.mine.length, 2); assert.deepEqual(d.mine.map((m) => m.side).sort(), ["long", "short"]);
+    for (const m of d.mine) { assert.equal(m.voided, true); assert.equal(m.kind, "void"); assert.equal(m.reason, "drained"); assert.equal(Number(m.pnl), 0); assert.equal(Number(m.payout), 100); assert.ok(Number(m.feesRefunded) > 0); assert.equal("settlementQ64" in m, false); }
     assert.equal((await T.call("GET", "/paper/delisted", {})).status, 401, "signed in only");
+    // not on the leaderboard as a trade (a void is not a result)
+    assert.equal(T.pstore.leaderboard(0, 1, "pnl", 10).length, 0, "voids count as no trade at all");
     // the books balance: nothing left open on the market, trader collateral released
     const m = T.pstore.getMarket(mint); assert.equal(m.oiLong, 0n); assert.equal(m.oiShort, 0n);
-    assert.equal(T.pstore.positionsIn(mint).length, 0); assert.equal(T.pstore.getVault().traderCollateral, 0n);
+    assert.equal(T.pstore.positionsIn(mint).length, 0);
     // and the pool cannot come back
     assert.equal(T.ext.isBlocked(p.pool), true);
     await T.crank(5, MIN); assert.equal(T.ext.poolCount(), 0);
+  } finally { T.close(); }
+});
+
+test("restart path: a position left on a market that already has a delisting record (a crash between steps) is voided by the next crank, margin and fees returned", async () => {
+  const { T, p, mint, cash0 } = await warmUpWithPositions();
+  try {
+    const rows = T.pstore.positionsIn(mint), vault = T.pstore.getVault(), market = T.pstore.getMarket(mint);
+    const left = structuredClone(rows.find((r) => r.pos.side === 0)); // what the crash would have left behind, as if its void never committed
+    T.w.accounts.delete(p.pool); await T.crank(16, MIN); // the normal path voids both and records the delisting
+    assert.equal(T.pstore.positionsIn(mint).length, 0);
+    const acct = (await T.call("GET", "/paper/account", { token: T.token })).json;
+    assert.equal(acct.cash, cash0);
+    // put one position back as it was, with the books consistent (OI, trader collateral, the fees it paid are LP assets again)
+    const v2 = T.pstore.getVault(), m2 = T.pstore.getMarket(mint);
+    v2.traderCollateral += left.pos.collateral; v2.balance += left.pos.collateral; m2.oiLong += left.pos.sizeUsd;
+    T.pstore.putVault(v2); T.pstore.putMarket(m2, 1); T.pstore.putPosition(left.pos, left.basis);
+    assert.equal((await T.call("GET", "/paper/account", { token: T.token })).json.positions.length, 1);
+    await T.crank(2, MIN); // a crank with no live quote for the market: the safety net runs
+    const after = (await T.call("GET", "/paper/account", { token: T.token })).json;
+    assert.equal(after.positions.length, 0);
+    const voids = (await T.call("GET", "/paper/trades?limit=20", { token: T.token })).json.trades.filter((t) => t.kind === "void");
+    assert.equal(voids.length, 3); assert.ok(voids.every((t) => Number(t.pnl) === 0));
+    assert.equal(T.pstore.getVault().traderCollateral, 0n); assert.equal(T.pstore.getMarket(mint).oiLong, 0n);
+    assert.equal(Number(after.cash) - Number(acct.cash), Number(left.basis) / 1e6, "the basis came back, not a penny more");
+    void vault; void market;
   } finally { T.close(); }
 });
 
@@ -280,13 +328,13 @@ test("a stale market is not listed: an external pool not read for 10 minutes dro
   } finally { T.close(); }
 });
 
-test("a held market with an unreadable pool is delisted after 15 minutes and settled at the last good price; the delisting survives a restart (block list from the store)", async () => {
+test("a held market with an unreadable pool is delisted after 15 minutes and its positions are voided; the delisting survives a restart (block list from the store)", async () => {
   const { T, p, mint } = await warmUpWithPositions();
   try {
     T.w.accounts.delete(p.pool);
     await T.crank(16, MIN);
     assert.equal((await T.call("GET", "/paper/account", { token: T.token })).json.positions.length, 0);
-    const rec = T.pstore.getDelisted(mint); assert.equal(rec.reason, "broken"); assert.equal(rec.priceSource, "twap"); assert.equal(rec.positions, 2); assert.equal(rec.pool, p.pool);
+    const rec = T.pstore.getDelisted(mint); assert.equal(rec.reason, "broken"); assert.equal("priceSource" in rec, false); assert.equal(rec.positions, 2); assert.equal(rec.pool, p.pool);
     // a restart: setup re-reads the saved block list before it re-adds anything
     const { externalSource } = await import("../dist/paper/setup.js");
     const hooks = { store: { exposedMints: () => [], openOrderMints: () => [], triggerMints: () => [], getMeta: () => null, setMeta: () => {}, delistedList: (n) => T.pstore.delistedList(n) } };
@@ -341,7 +389,6 @@ test("rug in progress: real SOL down more than 80% from its peak within 6 h is t
   await minutes(w, src, 10);
   const d = src.takeDelisted();
   assert.deepEqual(d.map((x) => [x.symbol, x.reason]), [["RUGGED", "drained"]]); assert.match(d[0].detail, /fell from 5000 to 900 SOL/);
-  assert.ok(d[0].price.solLamports >= 5_000n * SOL, "settles at the price before the rug");
   assert.equal(src.poolCount(), 1);
 });
 

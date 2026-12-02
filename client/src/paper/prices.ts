@@ -55,12 +55,11 @@ export interface ExternalInfo { venue: "pumpswap" | "raydium-cpswap" | "raydium-
 export interface SolUsd { e6: bigint; ts: bigint; source: "pyth" | "hermes" | "fallback" }
 /**
  * An external market the source stopped listing for good-reason (docs/delisting.md): "drained" (real SOL liquidity under the floor for a sustained time),
- * "broken" (the pool cannot be read: closed, emptied, swaps disabled ...) or "inactive" (no swap at all for hours). `price` is the last VALID pool price (a
- * sample taken while the pool was healthy) positions are settled at; absent when the source never had one (a restart straight into a drained pool).
+ * "broken" (the pool cannot be read: closed, emptied, swaps disabled ...) or "inactive" (no swap at all for hours). Open positions on it are VOIDED (no price is
+ * needed or carried: nothing about a dead pool's price is trusted).
  */
 export interface DelistNotice {
   mint: string; pool: string; symbol: string; name: string; decimals: number; reason: "drained" | "broken" | "inactive"; detail: string; atMs: number;
-  price?: { twapQ64: bigint; spotQ64: bigint; atMs: number; solLamports: bigint };
 }
 export interface PriceSource {
   /** Every launch token, with its curve state. May be cached by the source. */

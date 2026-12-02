@@ -132,8 +132,11 @@ export interface ServiceOptions {
 export const LIST_STALE_MS = 10 * 60_000;
 /** The words for each delisting reason, used by the API errors, the trade log note and the UI. */
 export const DELIST_TEXT: Record<DelistedRow["reason"], string> = { drained: "pool drained", broken: "pool unusable", inactive: "pool inactive" };
-const delistMessage = (d: Pick<DelistedRow, "symbol" | "reason" | "ts" | "priceQ64">): string =>
-  `${d.symbol || "This market"} was delisted (${DELIST_TEXT[d.reason]}) on ${new Date(d.ts * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC. Open positions were settled at the last valid pool price; no new orders are accepted.`;
+const delistMessage = (d: Pick<DelistedRow, "symbol" | "reason" | "ts">): string =>
+  `${d.symbol || "This market"} was delisted (${DELIST_TEXT[d.reason]}) on ${new Date(d.ts * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC. Open positions were voided (closed at zero profit or loss, margin and fees returned); no new orders are accepted.`;
+/** The trade-log note of a voided position: what happened and what came back. */
+const voidNote = (reason: string, margin: bigint, refunded: bigint): string =>
+  `Voided: ${reason}. Your position was closed with zero profit or loss and your margin (${usd(margin)} USDC)${refunded > 0n ? ` and the fees you paid (${usd(refunded)} USDC)` : ""} returned. It was not traded at any price.`;
 export interface CrankReport { markets: number; liquidations: number; adls: number; errors: number; skipped: number; triggers: number; limitFills: number; expired: number }
 
 export class PaperService {
@@ -764,9 +767,9 @@ export class PaperService {
   }
   private tradeView(t: TradeRow) {
     const c = this.cache.get(t.mint);
-    const dl = t.kind === "delist" && !c ? this.store.getDelisted(t.mint) : null; // a delisted market has left the cache: its symbol and decimals come from its delisting record
+    const dl = t.kind === "void" ? this.store.getDelisted(t.mint) : null; // a delisted market has left the cache: its symbol and decimals come from its delisting record
     return { paper: true as const, id: t.id, ts: t.ts, mint: t.mint, symbol: c?.quote.symbol ?? dl?.symbol ?? "", decimals: c?.quote.external?.decimals ?? dl?.decimals ?? 6, quote: quoteOf(c?.quote, this.store.getMarket(t.mint)), kind: t.kind,
-      ...(t.kind === "delist" ? { note: `Market delisted${dl ? ` (${DELIST_TEXT[dl.reason]})` : ""}: your position was settled at the last valid pool price, no fee.` } : {}), side: t.side === 0 ? "long" : "short", sizeUsd: usd(t.sizeUsd), collateral: usd(t.collateral),
+      ...(t.kind === "void" ? { voidReason: dl ? DELIST_TEXT[dl.reason] : "market delisted", note: voidNote(dl ? DELIST_TEXT[dl.reason] : "market delisted", t.collateral, t.payout - t.collateral) } : {}), side: t.side === 0 ? "long" : "short", sizeUsd: usd(t.sizeUsd), collateral: usd(t.collateral),
       fillQ64: q64str(t.px), markQ64: q64str(t.mark), fee: usd(t.fee), payout: usd(t.payout), pnl: usd(t.pnl), basis: usd(t.basis), trigger: t.trigger ?? null, entryQ64: t.entryPx == null ? null : q64str(t.entryPx) };
   }
 
@@ -880,35 +883,39 @@ export class PaperService {
     this.store.setMeta("last_crank", String(this.now()));
     return report;
   }
-  /** Settles every market the price source delisted (docs/delisting.md). A failed one stays queued and is retried by the next crank. */
+  /** Delists every market the price source dropped (docs/delisting.md). A failed one stays queued and is retried by the next crank. */
   private settleDelisted() {
     for (const n of this.cache.pendingDelists()) {
-      try { this.store.tx(() => this.delistMarket(n)); this.cache.delistDone(n.mint); } catch (e) { this.log(`[paper] delisting ${n.mint}: settlement failed, will retry: ${(e as Error).message}`); }
+      try { this.store.tx(() => this.delistMarket(n)); this.cache.delistDone(n.mint); } catch (e) { this.log(`[paper] delisting ${n.mint}: void failed, will retry: ${(e as Error).message}`); }
+    }
+    // Safety net (a restart, a crash between steps): a position left on a market that has a delisting record and no live quote is voided too.
+    for (const mint of this.store.exposedMints()) {
+      const d = this.cache.get(mint) ? null : this.store.getDelisted(mint);
+      if (!d) continue;
+      try { this.store.tx(() => this.delistMarket({ mint, pool: d.pool, symbol: d.symbol, name: d.name, decimals: d.decimals, reason: d.reason, detail: d.detail, atMs: d.ts * 1000 })); } catch (e) { this.log(`[paper] voiding leftovers on ${mint}: failed, will retry: ${(e as Error).message}`); }
     }
   }
   /**
-   * Delists a market: settles every open position on it at the last valid pool price (`DelistNotice.price`: the pool's TWAP at its last healthy read; when the
-   * source never had one, the market's own last band anchor), with no fee and a trade-log row of kind "delist"; cancels its resting orders and refunds their
-   * collateral; and records the delisting. One transaction, so it is all or nothing.
+   * Delists a market whose pool has no liquidity: VOIDS every open position on it (`E.voidPosition`: closed with exactly zero PnL, the margin and the fees and
+   * funding paid on it returned, no price used) with a trade-log row of kind "void"; cancels its resting orders and refunds their collateral; and records the
+   * delisting. One transaction, so it is all or nothing.
    */
   private delistMarket(n: DelistNotice) {
     const now = this.sec();
     const market = this.store.getMarket(n.mint), rows = this.store.positionsIn(n.mint), orders = this.store.openOrdersIn(n.mint);
-    let price = 0n, source: DelistedRow["priceSource"] = "twap", at = 0;
-    if (n.price && n.price.twapQ64 > 0n) { price = n.price.twapQ64; at = n.price.atMs; }
-    else if (n.price && n.price.spotQ64 > 0n) { price = n.price.spotQ64; source = "spot"; at = n.price.atMs; }
-    else if (market && market.bandAnchorQ64 > 0n) { price = market.bandAnchorQ64; source = "anchor"; }
-    if (rows.length && price === 0n) price = rows[0].pos.entryPriceQ64; // nothing better exists: settle flat at entry
     if (rows.length && !market) throw new Error("positions without a market row");
     const vault = this.vault();
+    let refundedTotal = 0n;
     for (const r of rows) {
       const entry = r.pos.entryPriceQ64;
-      const f = E.delistSettle({ vault, market: market!, pos: r.pos, clock: this.clock(0n) }, price);
+      const f = E.voidPosition({ vault, market: market!, pos: r.pos, clock: this.clock(0n), creatorFeesToLp: market!.creator === "" }, r.basis);
       const acct = this.account(r.pos.owner);
       acct.cash += f.payout;
       this.store.putAccount(acct);
-      this.store.addTrade({ ts: now, wallet: r.pos.owner, mint: n.mint, kind: "delist", side: r.pos.side, sizeUsd: f.sizeUsd, collateral: f.collateralReleased, px: price, mark: price, fee: 0n, payout: f.payout, pnl: f.payout - r.basis, basis: r.basis, entryPx: entry });
+      refundedTotal += f.refunded ?? 0n;
+      this.store.addTrade({ ts: now, wallet: r.pos.owner, mint: n.mint, kind: "void", side: r.pos.side, sizeUsd: f.sizeUsd, collateral: f.collateralReleased, px: entry, mark: entry, fee: 0n, payout: f.payout, pnl: f.payout - r.basis, basis: r.basis, entryPx: entry });
       this.store.putPosition(r.pos, 0n);
+      this.store.putTriggers(r.pos.owner, n.mint, r.pos.side, null, null);
     }
     for (const o of orders) {
       const acct = this.account(o.wallet);
@@ -919,18 +926,18 @@ export class PaperService {
     }
     this.store.putVault(vault);
     if (market) this.store.putMarket(market, now);
-    this.store.putDelisted({ mint: n.mint, pool: n.pool, symbol: n.symbol, name: n.name, decimals: n.decimals, reason: n.reason, detail: n.detail.slice(0, 200), ts: now, priceQ64: price, priceSource: source, priceAtMs: at, positions: rows.length, orders: orders.length });
-    this.log(`[paper] DELISTED ${n.symbol} ${n.mint} (${n.reason}: ${n.detail}); settled ${rows.length} position(s) at ${source} ${price}, cancelled ${orders.length} order(s)`);
+    this.store.putDelisted({ mint: n.mint, pool: n.pool, symbol: n.symbol, name: n.name, decimals: n.decimals, reason: n.reason, detail: n.detail.slice(0, 200), ts: now, positions: rows.length, orders: orders.length });
+    this.log(`[paper] DELISTED ${n.symbol} ${n.mint} (${n.reason}: ${n.detail}); voided ${rows.length} position(s) (fees returned ${refundedTotal}), cancelled ${orders.length} order(s)`);
   }
-  /** The delisted markets (newest first) and, for a signed-in wallet, what was settled for it in the last 30 days. */
+  /** The delisted markets (newest first) and, for a signed-in wallet, the positions of theirs that were voided in the last 30 days. */
   delisted(wallet?: string) {
     const rows = this.store.delistedList(50);
     const since = this.sec() - 30 * 86_400;
-    const mine = wallet ? this.store.delistSettlements(wallet, since) : [];
+    const mine = wallet ? this.store.voidedPositions(wallet, since) : [];
     return {
       paper: true as const,
-      markets: rows.map((d) => ({ mint: d.mint, symbol: d.symbol, name: d.name, reason: d.reason, reasonText: DELIST_TEXT[d.reason], ts: d.ts, settlementQ64: q64str(d.priceQ64), settlementSource: d.priceSource, decimals: d.decimals, message: delistMessage(d) })),
-      mine: mine.map((t) => ({ mint: t.mint, symbol: rows.find((d) => d.mint === t.mint)?.symbol ?? this.store.getDelisted(t.mint)?.symbol ?? "", side: t.side === 0 ? "long" : "short", ts: t.ts, payout: usd(t.payout), pnl: usd(t.pnl), settlementQ64: q64str(t.px) })),
+      markets: rows.map((d) => ({ mint: d.mint, symbol: d.symbol, name: d.name, reason: d.reason, reasonText: DELIST_TEXT[d.reason], ts: d.ts, positionsVoided: d.positions, ordersCancelled: d.orders, decimals: d.decimals, message: delistMessage(d) })),
+      mine: mine.map((t) => ({ mint: t.mint, symbol: rows.find((d) => d.mint === t.mint)?.symbol ?? this.store.getDelisted(t.mint)?.symbol ?? "", side: t.side === 0 ? "long" : "short", ts: t.ts, kind: "void" as const, voided: true as const, reason: rows.find((d) => d.mint === t.mint)?.reason ?? this.store.getDelisted(t.mint)?.reason ?? null, marginReturned: usd(t.collateral), feesRefunded: usd(t.payout - t.collateral), payout: usd(t.payout), pnl: usd(t.pnl), sizeUsd: usd(t.sizeUsd) })),
     };
   }
   private crankMarket(q: CachedQuote, report: CrankReport) {

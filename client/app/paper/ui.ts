@@ -2,7 +2,7 @@ import { clear, h as hh, shortAddr } from "../social/dom";
 import { signIn, signedIn, type Signer } from "../social/auth";
 import { PaperApiError, paperApi } from "./api";
 import {
-  accountValueView, bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtPrice, fmtUsd, levelFromPct, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, riskBadge, fundingLine, adlNote, delistNote, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, unitLabel, usdcToString, type PriceUnit,
+  accountValueView, bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtPrice, fmtUsd, levelFromPct, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, riskBadge, fundingLine, adlNote, voidNote, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, unitLabel, usdcToString, type PriceUnit,
 } from "../../src/paper/view";
 import { triggerProblem } from "../../src/paper/triggers";
 import { parseMintInput } from "../../src/paper/mintparse";
@@ -947,9 +947,9 @@ export function createPaperUi(deps: PaperDeps) {
     return h("div", { class: "tlist pt-card" }, ...closedTrades.map((t) => {
       const basis = num(t.basis);
       return h("div", { class: "tcard" },
-        h("div", { class: "tc-l" }, h("b", null, `${str(t.symbol) || shortAddr(str(t.mint))} ${str(t.side)}${t.kind === "liquidation" ? " (liquidated)" : t.kind === "adl" ? " (ADL)" : t.kind === "delist" ? " (delisted)" : ""}${t.trigger ? ` · ${str(t.trigger)}` : ""}`), h("span", { class: "muted small" }, fmtAgo(num(t.ts))),
+        h("div", { class: "tc-l" }, h("b", null, `${str(t.symbol) || shortAddr(str(t.mint))} ${str(t.side)}${t.kind === "liquidation" ? " (liquidated)" : t.kind === "adl" ? " (ADL)" : t.kind === "void" ? ` (voided: ${str(t.voidReason) || "market delisted"})` : ""}${t.trigger ? ` · ${str(t.trigger)}` : ""}`), h("span", { class: "muted small" }, fmtAgo(num(t.ts))),
           t.kind === "adl" ? h("span", { class: "muted small adl-note" }, adlNote(px(t.fillQ64, t), t.quote === "usd")) : null,
-          t.kind === "delist" ? h("span", { class: "muted small adl-note" }, delistNote(px(t.fillQ64, t), t.quote === "usd", str(t.note))) : null),
+          t.kind === "void" ? h("span", { class: "muted small adl-note" }, voidNote(str(t.note))) : null),
         h("div", { class: "tc-r" }, h("b", { class: `mono ${cls(t.pnl)}` }, `${fmtSigned(t.pnl)} USDC`), h("span", { class: `mono small ${cls(t.pnl)}` }, basis > 0 ? pctText((num(t.pnl) / basis) * 100, 1) : "–")),
         h("button", { class: "sharesm", "aria-label": "Share this trade", onclick: () => openCard(tradeCard(t)) }, "Share"));
     }));
@@ -1046,7 +1046,7 @@ export function createPaperUi(deps: PaperDeps) {
       if (ok) {
         account = await paperApi.account();
         orders = asArr((await paperApi.orders().catch(() => ({ orders: [] }))).orders);
-        closedTrades = asArr((await paperApi.trades(40).catch(() => ({ trades: [] }))).trades).filter((t) => t.kind === "close" || t.kind === "reduce" || t.kind === "liquidation" || t.kind === "adl" || t.kind === "delist").slice(0, 10);
+        closedTrades = asArr((await paperApi.trades(40).catch(() => ({ trades: [] }))).trades).filter((t) => t.kind === "close" || t.kind === "reduce" || t.kind === "liquidation" || t.kind === "adl" || t.kind === "void").slice(0, 10);
       }
       const mint = currentMint(); marketMint = mint;
       market = mint ? await fetchMarket(mint) : null;

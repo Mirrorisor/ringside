@@ -68,7 +68,7 @@ export const CPSWAP_POOL_DISC = disc("PoolState");
 export const MAX_POOLS = 200;
 /**
  * DELISTING (docs/delisting.md). A listed pool that stops being a market worth trading against is delisted: the market leaves the list, orders on it are refused and
- * whatever is still open on it is settled (service.ts) at the last VALID pool price. Three reasons, each needing a SUSTAINED condition so one bad RPC read never delists:
+ * every open position on it is VOIDED (service.ts: zero PnL, margin and fees returned, no price used). Three reasons, each needing a SUSTAINED condition so one bad RPC read never delists:
  *   drained    real SOL liquidity under the floor (`minLiqLamports`; configured pools: a tenth of it) on every read for `lowLiqMs`, over at least `minReads` reads in a row
  *   broken     the pool cannot be priced (closed, emptied, swaps disabled, no longer the verified pool ...) on every read for `brokenMs`; RPC errors never count
  *   inactive   the pool's vault balances did not change at all (no swap) for `inactiveMs`
@@ -310,8 +310,6 @@ interface PoolState {
   meta?: Meta; rejected?: { code: string; atMs: number };
   ring: TwapRing;
   last?: { twap: bigint; spot: bigint; sol: bigint; tokens: bigint; tMs: number };
-  /** The last read taken while the pool was healthy (liquidity over the limit): the price a delisting settles at. Kept when later reads fail. */
-  good?: { twap: bigint; spot: bigint; sol: bigint; tMs: number };
   /** The current run of unhealthy reads (see DelistRules): when it began and how many reads it has. A healthy read clears it. */
   bad?: { kind: "drained" | "broken"; t0: number; n: number };
   /** The current run of healthy reads (liquidity over the limit, pool readable): when it began and how many reads. Reset by an unhealthy read; admission needs `AdmitRules.sustainMs` of it. */
@@ -418,8 +416,7 @@ export class ExternalPriceSource {
     this.lowLiq.delete(s.pool);
     if (m) {
       const sym = s.label?.symbol || m.baseMint.slice(0, 4);
-      this.delistedQ.push({ mint: m.baseMint, pool: s.pool, symbol: sym, name: s.label?.name || sym, decimals: m.decimals, reason, detail, atMs: t,
-        ...(s.good ? { price: { twapQ64: s.good.twap, spotQ64: s.good.spot, atMs: s.good.tMs, solLamports: s.good.sol } } : {}) });
+      this.delistedQ.push({ mint: m.baseMint, pool: s.pool, symbol: sym, name: s.label?.name || sym, decimals: m.decimals, reason, detail, atMs: t });
     }
     this.log(`[paper] external pool ${s.pool.slice(0, 8)}…: DELISTED (${reason}: ${detail})`);
     this.lastDiscovery = Math.min(this.lastDiscovery, t - (this.o.discoveryMs ?? 6 * 3_600_000) + 120_000);
@@ -606,10 +603,9 @@ export class ExternalPriceSource {
     const tw = s.ring.twap() ?? [spot, 0];
     s.last = { twap: tw[0], spot, sol, tokens, tMs: t };
     s.status = { state: tw[1] >= WINDOW_MS ? "ok" : "warming" };
-    // A healthy read: the unhealthy clock restarts, and this is now the price a delisting would settle at.
+    // A healthy read: the unhealthy clock restarts.
     s.bad = undefined;
     s.healthy = s.healthy ? { t0: s.healthy.t0, n: s.healthy.n + 1 } : { t0: t, n: 1 };
-    s.good = { twap: tw[0], spot, sol, tMs: t };
     // No swap at all for `inactiveMs` (the vault balances are exactly the same): a dead pool, whatever it still holds.
     if (!s.activity || s.activity.b !== bBal || s.activity.q !== qBal) s.activity = { b: bBal, q: qBal, changedMs: t };
     else if (t - s.activity.changedMs >= this.rules.inactiveMs) this.delist(s, "inactive", `no swap for ${Math.round((t - s.activity.changedMs) / 3_600_000)} h`, t);

@@ -25,7 +25,7 @@ No flapping:
 * A single healthy read (liquidity back over the floor, the pool readable again, a balance change) restarts the clock. A pool hovering around the floor
   (299 / 301 SOL), or one that dips for 9 minutes at a time, is never delisted. Tests: `no flapping`, `one bad read is not enough`.
 * RPC errors and unreadable data say nothing about the pool: they neither advance nor reset the clock, so an RPC outage cannot delist anything.
-  Instead a market whose price has not been read for 10 minutes (`LIST_STALE_MS`, `service.ts`) is simply hidden from the list until it is read again (positions stay open, nothing is settled).
+  Instead a market whose price has not been read for 10 minutes (`LIST_STALE_MS`, `service.ts`) is simply hidden from the list until it is read again (positions stay open, nothing is voided).
 * The three-reads minimum means one slow crank cannot delist on a single sample.
 
 A delisted pool is BLOCKED for 24 h (`PAPER_DELIST_BLOCK_HOURS`): discovery, configured / pinned re-adds after a restart, "search any coin" and on-demand restores all
@@ -65,29 +65,34 @@ Added after the Jellykit case: coins with huge volume but no real liquidity (rug
 1. The source removes the pool, queues a `DelistNotice` (mint, pool, symbol, decimals, reason, last healthy price) and the price cache forgets the quote at once.
    The market disappears from `GET /paper/markets` (signed in and anonymous) and from the UI market list.
 2. The crank (`PaperService.delistMarket`, one SQLite transaction) then:
-   * settles EVERY open position on the market with `engine.delistSettle` at the settlement price below, **no fee**, no band, no worst-of-spot. Equity is floored at zero (a loser
-     never owes more than its collateral; any excess loss is booked as bad debt like in any close). Funding is settled as of the market's last accrual (a drained pool's reserve would distort the rate).
-     Payout is capped at what the vault holds. Each settlement is a trade-log row of kind `delist` (fill price = settlement price, fee 0, PnL vs basis) so it shows in history and the closed-trades list ("(delisted)" and the note);
+   * VOIDS EVERY open position on the market with `engine.voidPosition` (see "Voiding" below): closed with exactly zero PnL, the margin and the fees paid on it returned, no price used. Each void is a
+     trade-log row of kind `void` (fee 0, PnL 0, payout = everything the trader put in) shown in history and the closed-trades list as "(voided: pool drained)" with a note;
    * cancels every resting limit order on it and refunds the reserved collateral (order status `cancelled`, reason `market_delisted`);
-   * stores a `paper_delisted` record (reason, detail, settlement price and its source, how many positions and orders), kept for ever so history can still show the coin's symbol and decimals.
-3. If the transaction fails the notice stays queued and the next crank retries it. A restart in between re-adds the pool as pinned (positions still exist) and the clock runs again.
+   * stores a `paper_delisted` record (reason, detail, how many positions voided and orders cancelled), kept for ever so history can still show the coin's symbol and decimals.
+3. If the transaction fails the notice stays queued and the next crank retries it. A restart in between re-adds the pool as pinned (positions still exist) and the clock runs again. If a position is ever found on a market that already has a delisting record and no live quote (a crash between steps), the next crank voids it too.
 4. New orders on a delisted market (market or limit, any side, even a close) are refused: `409 market_delisted`. `GET /paper/markets/:mint` answers `410 market_delisted` with the reason.
-   `GET /paper/delisted` (signed in) lists the 50 latest delisted markets and what was settled for the caller in the last 30 days. The UI shows the reason in place of the ticket.
+   `GET /paper/delisted` (signed in) lists the 50 latest delisted markets (reason, positions voided, orders cancelled) and the caller's own voided positions of the last 30 days (`voided: true`, margin returned, fees refunded, PnL 0). The UI shows the reason in place of the ticket.
 
-## Settlement price (the choice)
+## Voiding (the choice)
 
-The price is the pool's own **5-minute TWAP at the last healthy read** (liquidity over the floor, pool readable), i.e. the last valid pool price BEFORE the drain.
-Not the frozen price, not the drained pool's price, not the engine's band-limited mark (which lags a fast move by design and would be an artificial price for a rugged coin),
-and not a live upstream quote: no external service is called at settlement, so it is deterministic, testable and cannot be gamed through a third-party feed.
-If the source never had a healthy read in this process (a restart straight into a drained pool), the fallback is the spot of the last read, then the market's last band
-anchor (the last mark the engine persisted), then flat at the position's entry. `priceSource` in the record says which one was used (`twap`, `spot`, `anchor`).
+A pool that was delisted for having no liquidity has no price anyone can trust: its last print may be a rug's, a frozen quote or an average of both, and any settlement price would pay
+some traders for a result nothing real backed. So nothing is settled at a price. **Every open position on the market is voided**: it is closed with exactly zero PnL, and the trader gets back everything
+they put into it (`basis`: the margin plus the open fees, and any funding they paid when they added to it). No price, no band, no fee, no funding charge. Longs and shorts are treated alike.
+Resting limit orders are cancelled and their collateral refunded, as before. The trade log row is `kind: "void"`, fill price shown as the entry price, `pnl` 0, with the note
+"Voided: pool drained. Your position was closed with zero profit or loss and your margin (X USDC) and the fees you paid (Y USDC) returned. It was not traded at any price." (`pool unusable` / `pool inactive` for the other reasons).
 
-Trade-off, stated plainly: after a rug the real token is worth ~0, so a long settled at the pre-drain price is paid more than a real holder would get, and a short is paid less. The paper LP vault
-takes that difference. This is the safest honest choice for a paper product (traders did nothing wrong and cannot exit a market with no price); if abuse of it ever shows
-(opening longs on a pool that is about to be drained), tighten the opening checks, not the settlement.
+How the vault books it (`voidPosition`, `engine.ts`):
+
+* the margin leaves `traderCollateral`; open interest is released; no trading result moves (`traderNetPnl`, realised PnL, bad debt, the loss budget are untouched), so the LP vault is never charged a trader's gain or credited a trader's loss;
+* the fees and funding returned (`basis - margin`) reverse `distributeFee`: the protocol and insurance shares (and the creator share on a market that has a creator) go back out of their buckets, capped at what is there; the rest is paid out of the LP vault's own assets, never more than it has.
+  The LPs therefore give back the fees they earned on that position and are out only the keeper's tenth, which `distributeFee` pays to a sink and cannot be recovered. Recorded per market in the ledger as `voids` and `voidRefunds`;
+* "if feasible": if the LP vault could not cover the whole fee refund (it has been withdrawn), the refund is cut to what it holds, PnL is then slightly negative, and money is never created;
+* a trader who was paid funding (so their basis is under their margin) is paid exactly their basis: PnL is still zero.
+
+The earlier design (settle at the pool's TWAP, falling back to last spot, the band anchor, then the entry price) was removed: no settlement price is stored or served any more.
 
 ## Not covered
 
 * The on-chain `ringside_perps` program is unchanged: this is paper-only.
 * Hyperliquid markets are not affected (they already have their own delisting: reduce-only).
-* Leaderboards count a `delist` settlement as a closing trade; the growth challenge, referral and admin statistics do not (a forced settlement is not a trade the user chose).
+* A `void` is not a trade for leaderboards, win rate, the growth challenge, referrals or admin statistics (it is in the closed-trades history only).
