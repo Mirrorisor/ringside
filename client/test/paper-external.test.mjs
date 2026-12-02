@@ -530,3 +530,12 @@ test("exposedExternalPools: pools of external markets with positions, orders or 
   const store = { exposedMints: () => ["mA", "ring", "hl:BTC"], openOrderMints: () => ["mB"], triggerMints: () => ["mA"], getMarket: (m) => markets[m] ?? null };
   assert.deepEqual(exposedExternalPools(store).sort(), [poolA, poolB].sort());
 });
+test("discovery carries GeckoTerminal pool_created_at as createdMs (used for the volatility age floor)", async () => {
+  const { parseGeckoPools } = await import("../dist/paper/external.js");
+  const p = key();
+  const page = { data: [{ attributes: { address: p, name: "AGE / SOL", reserve_in_usd: "90000", volume_usd: { h24: "200000" }, pool_created_at: "2026-11-30T10:00:00Z" }, relationships: { base_token: { data: { id: "solana_" + key() } }, quote_token: { data: { id: "solana_" + WSOL } }, dex: { data: { id: "pumpswap" } } } }] };
+  const [r] = parseGeckoPools(page, "pumpswap", 0);
+  assert.equal(r.createdMs, Date.parse("2026-11-30T10:00:00Z"));
+  const bad = parseGeckoPools({ data: [{ ...page.data[0], attributes: { ...page.data[0].attributes, pool_created_at: "nope" } }] }, "pumpswap", 0);
+  assert.equal(bad[0].createdMs, undefined);
+});

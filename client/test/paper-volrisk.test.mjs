@@ -316,8 +316,17 @@ test("API: PAPER_VOL_RISK=0 (volRisk: false) leaves every limit as before, whate
   assert.equal(r.status, 200); assert.equal(r.json.fee, "0.600000", "400 x 15 bps");
   w.close();
 });
-test("API: a young pool is at least L2 for 2 hours (from its first recorded candle), L1 until 24 h", async () => {
+test("API: pool age comes from the pool's REAL creation time, never from when we started recording it", async () => {
+  // recorded for only 40 min but created long ago (createdTs unknown/0, not external): no age floor, level 0
+  const old = await volWorld();
+  seed(old, old.mint, [[40, Q(100)], [30, Q(100)], [0, Q(100)]]);
+  assert.equal((await old.call("GET", `/paper/markets/${old.mint}`)).json.risk.level, 0, "a newly tracked pool is not 'young'");
+  old.close();
+  // an external pool whose GeckoTerminal creation time is 40 min ago: at least L2
   const w = await volWorld();
+  const t = w.fake.tokens.get(w.mint);
+  t.external = { venue: "pumpswap", pool: t.curve, decimals: 6, createdMs: w.now() - 40 * 60_000 };
+  await w.cache.refresh([w.mint]);
   seed(w, w.mint, [[40, Q(100)], [30, Q(100)], [0, Q(100)]]);
   const m = (await w.call("GET", `/paper/markets/${w.mint}`)).json;
   assert.equal(m.risk.level, 2); assert.ok(m.risk.reasons.some((r) => /pool is 40 min old/.test(r)), m.risk.reasons.join("|"));

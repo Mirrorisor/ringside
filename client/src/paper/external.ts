@@ -171,7 +171,7 @@ export function externalGate(cfg: ExternalConfig, detected: Cluster): { enabled:
   return { enabled: true };
 }
 
-export interface DiscoveredPool { pool: string; venue: Venue; mint: string; symbol: string; name: string; liquidityUsd: number; volume24hUsd: number }
+export interface DiscoveredPool { pool: string; venue: Venue; mint: string; symbol: string; name: string; liquidityUsd: number; volume24hUsd: number; /** GeckoTerminal pool_created_at (ms), when given */ createdMs?: number }
 /**
  * GeckoTerminal dex ids, in order of preference; for a venue with several candidates the first that answers (not 404) is remembered.
  * GeckoTerminal has no separate CP-Swap id (its Solana list has "raydium", "raydium-clmm", "raydium-launchlab"): "raydium" mixes AMM v4
@@ -205,7 +205,8 @@ export function parseGeckoPools(json: unknown, venue: Venue, minLiqUsd: number):
       const base = typeof a.name === "string" ? a.name.split(" / ")[0] : ""; // "BONK / SOL" -> the base token's label
       const symbol = clean(base, 12) || (mint as string).slice(0, 4);
       const vol = Number((a.volume_usd as { h24?: unknown } | undefined)?.h24);
-      out.push({ pool: pool as string, venue, mint: mint as string, symbol, name: clean(base, 32) || symbol, liquidityUsd: liq, volume24hUsd: Number.isFinite(vol) && vol > 0 ? vol : 0 });
+      const created = typeof a.pool_created_at === "string" ? Date.parse(a.pool_created_at) : NaN;
+      out.push({ pool: pool as string, venue, mint: mint as string, symbol, name: clean(base, 32) || symbol, liquidityUsd: liq, volume24hUsd: Number.isFinite(vol) && vol > 0 ? vol : 0, ...(Number.isFinite(created) && created > 0 ? { createdMs: created } : {}) });
     } catch { /* one malformed entry is skipped */ }
   }
   return out;
@@ -250,7 +251,7 @@ export async function discoverExternalPools(o: { minLiqUsd: number; max: number;
 // ---- the price source --------------------------------------------------------------------------------------------
 interface Meta { venue: Venue; baseMint: string; quoteMint: string; baseVault: string; quoteVault: string; decimals: number }
 interface PoolState {
-  pool: string; label?: { symbol: string; name: string };
+  pool: string; label?: { symbol: string; name: string }; createdMs?: number;
   meta?: Meta; rejected?: { code: string; atMs: number };
   ring: TwapRing;
   last?: { twap: bigint; spot: bigint; sol: bigint; tokens: bigint; tMs: number };
@@ -284,14 +285,14 @@ export class ExternalPriceSource {
   private log(m: string) { this.o.log?.(m); }
 
   /** Adds pools (validated, deduplicated, bounded). `force` skips the `max` cap (configured pools). Returns how many were added. */
-  addPools(list: { pool: string; symbol?: string; name?: string }[], force = false): number {
+  addPools(list: { pool: string; symbol?: string; name?: string; createdMs?: number }[], force = false): number {
     let n = 0;
     for (const p of list) {
       if (!isPoolAddress(p.pool) || this.pools.has(p.pool) || this.pools.size >= MAX_POOLS) continue;
       if (!force && this.dropped.has(p.pool)) continue;
       if (force) this.configured.add(p.pool);
       if (!force && this.pools.size >= (this.o.max ?? 50)) break;
-      this.pools.set(p.pool, { pool: p.pool, label: p.symbol ? { symbol: clean(p.symbol, 12), name: clean(p.name ?? p.symbol, 32) } : undefined, ring: new TwapRing(), lastAttemptMs: -Infinity, status: { state: "pending" } });
+      this.pools.set(p.pool, { pool: p.pool, label: p.symbol ? { symbol: clean(p.symbol, 12), name: clean(p.name ?? p.symbol, 32) } : undefined, ring: new TwapRing(), lastAttemptMs: -Infinity, status: { state: "pending" }, ...(p.createdMs ? { createdMs: p.createdMs } : {}) });
       n++;
     }
     return n;
@@ -423,7 +424,7 @@ export class ExternalPriceSource {
     const sym = s.label?.symbol || m.baseMint.slice(0, 4), name = s.label?.name || sym;
     return {
       mint: m.baseMint, curve: s.pool, creator: "", name, symbol: sym, createdSlot: 0n, createdTs: 0n, complete: false, migrated: false,
-      virtualSol: l.sol, virtualTokens: l.tokens, view, curveTwapQ64: view.twap, external: { venue: m.venue, pool: s.pool, decimals: m.decimals },
+      virtualSol: l.sol, virtualTokens: l.tokens, view, curveTwapQ64: view.twap, external: { venue: m.venue, pool: s.pool, decimals: m.decimals, ...(s.createdMs ? { createdMs: s.createdMs } : {}) },
     };
   }
 
@@ -450,7 +451,7 @@ export class ExternalPriceSource {
     if (!this.o.discover || this.discovering || now - this.lastDiscovery < (this.o.discoveryMs ?? 6 * 3_600_000)) return;
     this.discovering = true; this.lastDiscovery = now;
     void this.o.discover().then((list) => {
-      const n = this.addPools(list.map((d) => ({ pool: d.pool, symbol: d.symbol, name: d.name })));
+      const n = this.addPools(list.map((d) => ({ pool: d.pool, symbol: d.symbol, name: d.name, createdMs: d.createdMs })));
       this.log(`[paper] external discovery: ${list.length} candidate pool(s), ${n} added (${this.pools.size} tracked)`);
     }).catch((e) => this.log(`[paper] external discovery failed: ${(e as Error).message}`)).finally(() => { this.discovering = false; });
   }

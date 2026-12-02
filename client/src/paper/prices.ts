@@ -51,7 +51,7 @@ export interface HlInfo {
   /** HL's 24 h notional volume, USD (display only). */ dayNtlVlm: number;
   /** HL's prevDayPx (its price 24 h ago) as USD per coin, Q64: the real 24 h change is markPx against it. Null when HL gave none. */ prevDayPxQ64?: bigint | null;
 }
-export interface ExternalInfo { venue: "pumpswap" | "raydium-cpswap"; pool: string; /** token decimals (the engine prices lamports per base unit) */ decimals: number }
+export interface ExternalInfo { venue: "pumpswap" | "raydium-cpswap"; pool: string; /** token decimals (the engine prices lamports per base unit) */ decimals: number; /** the pool's creation time (GeckoTerminal), when known */ createdMs?: number }
 export interface SolUsd { e6: bigint; ts: bigint; source: "pyth" | "hermes" | "fallback" }
 export interface PriceSource {
   /** Every launch token, with its curve state. May be cached by the source. */
