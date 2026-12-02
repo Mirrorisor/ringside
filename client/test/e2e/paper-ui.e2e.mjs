@@ -983,7 +983,7 @@ test("volatility overlay: a +80% hour shows the badge with its reasons, the leve
   await badge.locator("summary").click();
   const why = await badge.locator("li").allInnerTexts();
   assert.ok(why.some((r) => /^\+\d+% in the last hour$/.test(r)), why.join(" | "));
-  assert.ok(why.some((r) => /^pool is .* old/.test(r)), why.join(" | "));
+  assert.ok(!why.some((r) => /^pool is .* old/.test(r)), "no age reason: the fixture pool has no known creation time (age comes from GeckoTerminal pool_created_at, never from our first candle)");
   assert.equal(await page.locator("#pLev").getAttribute("max"), "3", "the slider's top is the overlay's max leverage");
   const fund = page.locator("#pFunding");
   await fund.waitFor({ state: "visible", timeout: TMO });
