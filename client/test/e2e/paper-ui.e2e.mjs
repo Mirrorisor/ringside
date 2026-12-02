@@ -399,7 +399,8 @@ test("signed out: markets with prices, a chart and an About card; the ticket is 
   assert.match(await rows.filter({ hasText: "BTC" }).first().locator(".rp").innerText(), /^\$65,000\.00$/);
   // 24 h change: Hyperliquid's own (mark against prevDayPx; the fixture's prevDayPx equals the mark), a dash where there is no history yet
   assert.match(await rows.filter({ hasText: "BTC" }).first().locator(".chg").innerText(), /^(0\.00%|\+0\.00%|—|[+−]\d)/);
-  assert.equal((await ringRow.locator(".chg").innerText()).trim(), "—");
+  assert.equal((await ringRow.locator(".chg").innerText()).trim(), "no 24h data", "a plain phrase, not a bare dash");
+  assert.match(await ringRow.locator(".chg").getAttribute("title"), /not collected enough price history/);
   assert.equal(await page.locator("#paperBox .mrow .strip, #paperBox .home > .strip:not([hidden])").count(), 0, "no account strip when signed out");
   // token logos are <img> with a no-referrer policy, lazy, and fall back to the letters when they fail to load
   const img = ringRow.locator("img.tav-img");
@@ -436,7 +437,8 @@ test("signed out: markets with prices, a chart and an About card; the ticket is 
   const cta = page.locator("#pAction");
   assert.equal((await cta.innerText()).trim(), "Connect wallet to trade");
   assert.equal(await cta.isEnabled(), true);
-  assert.equal(await page.locator("#paperTicket .tk").evaluate((e) => e.hasAttribute("inert")), true, "the ticket form is inert");
+  assert.equal(await page.locator("#pCol").evaluate((e) => e.hasAttribute("inert")), true, "the ticket form is inert");
+  assert.equal(await page.locator("#paperTicket .tk .tip").first().evaluate((e) => e.hasAttribute("inert")), false, "the (i) help buttons stay usable signed out");
   assert.equal(await page.locator("#pCol").isVisible(), true);
   // a Hyperliquid market has a real 7 d chart at once (backfilled), a name and no market cap row
   await page.locator("#pMarketBtn").click();
@@ -458,7 +460,7 @@ test("signed out: markets with prices, a chart and an About card; the ticket is 
   await page.getByRole("button", { name: /^Sign in as/ }).click();
   await page.locator("#paperTicket .mview [data-acct=cash]").first().getByText(/\d/).waitFor({ timeout: TMO });
   await page.locator("#pAction", { hasText: /^(Long|Increase long) BTC/ }).waitFor({ timeout: TMO });
-  assert.equal(await page.locator("#paperTicket .tk").evaluate((e) => e.hasAttribute("inert")), false, "unlocked once signed in");
+  assert.equal(await page.locator("#pCol").evaluate((e) => e.hasAttribute("inert")), false, "unlocked once signed in");
   await finish();
 });
 
@@ -1234,7 +1236,7 @@ test("add any coin: a pasted pump.fun / DexScreener link works too, a coin that 
   await page.locator("#pAddMsg.err").getByText(/No SOL-quoted pool was found/).waitFor({ timeout: TMO });
   // text that is no address does not offer anything
   await page.locator("#pSearch").fill("not an address");
-  await page.getByText("No paper market matches.").waitFor({ timeout: TMO });
+  await page.getByText(/No paper market matches/).waitFor({ timeout: TMO });
   assert.equal(await page.locator("#pAddBtn").count(), 0);
   await finish({ expect: /status of (422|429)|Failed to load resource/ });
 });
@@ -1269,4 +1271,80 @@ test("phone 390px: the add-coin card, its messages and a warming market fit with
   await page.locator("#pMktNote").getByText(/Warming up/).waitFor({ timeout: TMO });
   await noOverflowCoin("warming market");
   await finish({ expect: /status of (422|429)|Failed to load resource/ });
+});
+
+// ---- polish: first screen, walkthrough, (i) tips, risk wording ----
+test("first screen: top markets show real prices at once, the walkthrough shows, can be dismissed and stays dismissed after a reload", async () => {
+  const { page } = s;
+  await open();
+  await page.locator("#pFeatured .feat-card").first().waitFor({ timeout: TMO });
+  const cards = page.locator("#pFeatured .feat-card");
+  assert.ok((await cards.count()) >= 2 && (await cards.count()) <= 3, "two or three top markets");
+  const t = await page.locator("#pFeatured").innerText();
+  assert.match(t, /(Tier \d|Major) · up to \d+x/, "each card says its leverage limit in words");
+  assert.match(t, /\$?[\d,.]+/);
+  assert.equal(await page.locator("#pFeatured .skel").count(), 0, "no placeholders left once loaded");
+  // the walkthrough: three numbered steps
+  assert.equal(await page.locator("#pOnboard").isVisible(), true);
+  assert.equal(await page.locator("#pOnboard li").count(), 3);
+  assert.equal(await page.locator("#pHow").isVisible(), false);
+  // a card opens the market
+  await cards.first().click();
+  await page.locator("#pPrice").waitFor({ timeout: TMO });
+  await page.locator("#pPrice").evaluate((e) => new Promise((ok) => { const f = () => (/\d/.test(e.textContent ?? "") ? ok() : setTimeout(f, 50)); f(); }));
+  await page.getByRole("button", { name: "Back to the market list" }).click();
+  // dismiss, then reload: remembered
+  await page.locator("#pOnboardX").click();
+  assert.equal(await page.locator("#pOnboard").isVisible(), false);
+  assert.equal(await page.locator("#pHow").isVisible(), true, "a How it works link brings it back");
+  await page.reload();
+  await page.locator("#pFeatured .feat-card").first().waitFor({ timeout: TMO });
+  assert.equal(await page.locator("#pOnboard").isVisible(), false, "dismissal is remembered");
+  await page.locator("#pHow").click();
+  assert.equal(await page.locator("#pOnboard").isVisible(), true);
+  await finish();
+});
+
+test("(i) tips: open by click with the plain-language text, close with Escape or a tap elsewhere; usable on the locked signed-out ticket", async () => {
+  const { page } = s;
+  await open();
+  await page.locator("#paperBox .mrow").first().waitFor({ timeout: TMO });
+  await page.locator("#paperBox .mrow", { hasText: "RING" }).first().click();
+  await page.locator("#pLev").waitFor({ timeout: TMO });
+  await page.locator("#paperBox details.p-det").evaluateAll((ds) => ds.forEach((d) => { d.open = true; })); // the slippage tip lives in a collapsed section
+  for (const [id, re] of [["leverage", /multiplies your position size/], ["fee", /0\.30% in Tier 0/], ["liquidation", /closed automatically/], ["slippage", /refused|nothing is taken/], ["fill", /worse of the mark and the spot/], ["twap", /15%/], ["mark", /smoothed/], ["spot", /Latest price|latest price/], ["tier", /Tier 0[^.]*at most 2x/]]) {
+    const b = page.locator(`#paperBox .tip[data-tip=${id}]`).first();
+    await b.scrollIntoViewIfNeeded();
+    await b.click();
+    assert.equal(await b.getAttribute("aria-expanded"), "true", id);
+    const pop = page.locator(`.tip-pop#tip-${id}`);
+    assert.match(await pop.innerText(), re, id);
+    assert.equal(await pop.evaluate((e) => { const r = e.getBoundingClientRect(); return r.left >= 0 && r.right <= document.documentElement.clientWidth; }), true, `${id} popover stays on screen`);
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator(".tip-pop").count(), 0, `${id} closes on Escape`);
+  }
+  await page.locator("#paperBox .tip[data-tip=leverage]").first().click();
+  await page.locator("h1, #hdrPill").first().click({ force: true });
+  assert.equal(await page.locator(".tip-pop").count(), 0, "a tap elsewhere closes it");
+  // the controls stay locked; the help does not
+  assert.equal(await page.locator("#pCol").evaluate((e) => e.hasAttribute("inert")), true);
+  // paper wording is everywhere: header label and the glossary
+  assert.match(await page.locator("#hdrPill .pbadge").first().getAttribute("title"), /no devnet or mainnet/);
+  await finish();
+});
+
+test("risk wording: the vault says depositors can lose money; the glossary lists every term", async () => {
+  const { page } = s;
+  await open();
+  await page.locator("#pGlossary").waitFor({ timeout: TMO });
+  await page.locator("#pGlossary summary").click();
+  for (const w of ["Paper trading", "Risk tier", "Leverage", "Mark price", "Spot price", "Fill price (worse-of)", "TWAP band (±15%)", "Open fee", "Slippage / price limit", "Liquidation", "Auto-deleveraging (ADL)", "Bonding-curve graduation", "Vault and LP risk"]) {
+    assert.equal(await page.locator("#pGlossary dt", { hasText: w }).count(), 1, w);
+  }
+  assert.match(await page.locator(".home-foot").innerText(), /nothing here moves real funds/);
+  await signIn();
+  await page.getByRole("button", { name: "Vault", exact: true }).click();
+  await page.locator("#vaultRisk").waitFor({ timeout: TMO });
+  assert.match(await page.locator("#vaultRisk").innerText(), /can lose money/);
+  await finish();
 });
