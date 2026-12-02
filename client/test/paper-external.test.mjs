@@ -480,3 +480,12 @@ test("a slot freed by a dropped discovered pool is refilled at once from the rem
   assert.equal(src.poolCount(), 2);
   assert.ok(statusOf(src, good2.pool), "the third candidate took the freed slot");
 });
+test("discovery skips staked SOL, stablecoins and wrapped majors (by mint and by ticker)", async () => {
+  const { pickPools, isMemecoinCandidate } = await import("../dist/paper/poolpick.js");
+  assert.equal(isMemecoinCandidate("J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn", "JitoSOL"), false);
+  assert.equal(isMemecoinCandidate(key(), "jitoSOL"), false, "a copy with the same ticker");
+  assert.equal(isMemecoinCandidate(key(), "USDC"), false);
+  assert.equal(isMemecoinCandidate(key(), "$WIF"), true); assert.equal(isMemecoinCandidate(key(), "Fartcoin"), true); assert.equal(isMemecoinCandidate(key(), "SOLANA CAT"), true);
+  const row = (symbol, v) => ({ pool: key(), mint: key(), symbol, volume24hUsd: v, liquidityUsd: 1 });
+  assert.deepEqual(pickPools([row("JitoSOL", 9e9), row("BOME", 5e6), row("USDT", 9e9)], { max: 10 }).map((p) => p.symbol), ["BOME"]);
+});
