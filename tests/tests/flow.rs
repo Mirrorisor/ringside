@@ -3065,3 +3065,38 @@ async fn hardening_opens_that_add_net_exposure_stop_at_the_vault_wide_limit() {
         }
     }
 }
+
+// --- Hardening: ADL fills at the worse of mark and spot ----------------------------
+
+#[tokio::test]
+async fn hardening_adl_fills_at_the_worse_of_mark_and_spot_not_the_raw_mark() {
+    // Fuzz finding: in ADL mode a winning long could exit at a stale mark above spot (no worse-of, no delay).
+    let mut payouts = Vec::new();
+    for dump_spot in [false, true] {
+        let (mut l, fx) = perps_market().await;
+        let (keeper, trader) = (fx.keeper.insecure_clone(), l.trader.insecure_clone());
+        make_winner(&mut l, &fx).await;
+        into_adl(&mut l, &fx, 30 * USDC as i128).await; // over the $25 budget
+        if dump_spot {
+            // The curve's spot falls well below its (5-minute) TWAP, so below the mark.
+            let tokens = l.env.token_balance(get_associated_token_address(&trader.pubkey(), &l.mint)).await / 2;
+            l.env.warp(1).await;
+            let ix = (l.sell_ix)(tokens);
+            l.env.send(&[ix], &[&trader]).await.unwrap();
+        }
+        let c: launch::Curve = l.env.get(l.curve).await;
+        let pos: perps::Position = l.env.get(fx.position).await;
+        let before = l.env.token_balance(fx.trader_usdc).await;
+        l.env.warp(1).await;
+        l.env.send(&[position_ix(&l, &fx, fx.position, fx.trader_usdc, false)], &[&keeper]).await.unwrap();
+        let payout = l.env.token_balance(fx.trader_usdc).await - before;
+        if dump_spot {
+            // equity at spot: collateral + size * (spot - entry) / entry
+            let pnl_at_spot = (pos.size_usd as i128) * (c.last_price_q64 as i128 - pos.entry_price_q64 as i128) / pos.entry_price_q64 as i128;
+            let expect = pos.collateral as i128 + pnl_at_spot;
+            assert!((payout as i128 - expect).abs() < 20_000, "paid at spot: {payout} vs {expect}");
+        }
+        payouts.push(payout);
+    }
+    assert!(payouts[1] + USDC / 2 < payouts[0], "dumped spot pays less than the stale mark would have: {payouts:?}");
+}
