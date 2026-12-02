@@ -31,9 +31,10 @@ import { clusterOf } from "../src/cluster.js";
 /** Set in main() from the RPC's genesis hash (NETWORK may name the cluster when the RPC cannot be identified). */
 let LAUNCH!: PublicKey;
 let PERPS!: PublicKey;
-/** 8 + INIT_SPACE (Curve with creator_fees_locked, Market with pool, grad_price_q64, vol_snap_slot, vol_snap_fees). Rust unit tests pin these numbers: keep them in step. */
+/** 8 + INIT_SPACE (Curve with creator_fees_locked, Market with pool, grad_price_q64, vol_snap_slot, vol_snap_fees, open_positions, units_*, upnl_snap; Vault with net_oi_total, unrealised_profit). Rust unit tests pin these numbers: keep them in step. */
 const CURVE_LEN = 1219;
-const MARKET_LEN = 292;
+const MARKET_LEN = 336;
+const VAULT_LEN = 174;
 const WITHDRAWAL_LEN = 81;
 const PER_TX = 4;
 
@@ -102,6 +103,7 @@ async function main() {
   console.log(`payer ${payer.publicKey.toBase58()}`);
   const left =
     (await resizeAll("curves", LAUNCH, "Curve", "resize_curve", CURVE_LEN)) +
+    (await resizeAll("vault", PERPS, "Vault", "resize_vault", VAULT_LEN)) +
     (await resizeAll("markets", PERPS, "Market", "resize_market", MARKET_LEN)) +
     (await resizeAll("withdrawal requests", PERPS, "WithdrawalRequest", "resize_withdrawal", WITHDRAWAL_LEN));
   if (left > 0) throw new Error(`${left} account(s) are still the old size; re-run, or check the programs are upgraded`);
