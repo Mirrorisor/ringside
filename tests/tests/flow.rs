@@ -3017,3 +3017,51 @@ async fn hardening_lp_share_price_includes_unrealised_trader_profit() {
     let (v2, m2): (perps::Vault, perps::Market) = (l.env.get(fx.vault).await, l.env.get(fx.market).await);
     assert_eq!((v2.unrealised_profit, v2.net_oi_total, m2.upnl_snap, m2.open_positions, m2.units_long, m2.oi_long), (0, 0, 0, 0, 0, 0));
 }
+
+// --- Hardening: LP withdrawals and opens respect open interest ---------------------
+
+#[tokio::test]
+async fn hardening_lp_cannot_withdraw_the_capital_behind_open_interest() {
+    let (mut l, fx) = perps_market().await; // $8 net long open, LP assets about $10,000
+    let lp = fx.lp.insecure_clone();
+    let all = (l.env.get::<perps::LpAccount>(fx.lp_acc).await).shares;
+    // (fuzz scenario s3: the only LP withdraws 100% with open interest.)
+    l.env.send(&[request_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), all)], &[&lp]).await.unwrap();
+    l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
+    l.env.warp(2).await;
+    let err = l.env.send(&[complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc)], &[&lp]).await.unwrap_err();
+    assert_eq!(custom_error(err), perr(perps::PerpsError::OiUtilization));
+    assert_eq!((l.env.get::<perps::Vault>(fx.vault).await).total_shares, all, "nothing left the vault");
+
+    // Cancel and ask for a part that leaves enough LP capital ($8 of net OI needs >= $16): it pays.
+    l.env.send(&[cancel_withdrawal_ix(lp.pubkey())], &[&lp]).await.unwrap();
+    l.env.advance_clock(perps::WITHDRAWAL_RECANCEL_COOLDOWN + 1).await;
+    let part = all - all / 500; // leaves about $20
+    l.env.send(&[request_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), part)], &[&lp]).await.unwrap();
+    l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
+    l.env.warp(2).await;
+    let before = l.env.token_balance(fx.lp_usdc).await;
+    l.env.send(&[complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc)], &[&lp]).await.unwrap();
+    assert!(l.env.token_balance(fx.lp_usdc).await - before > 9_900 * USDC);
+}
+
+#[tokio::test]
+async fn hardening_opens_that_add_net_exposure_stop_at_the_vault_wide_limit() {
+    let (mut l, fx) = perps_market().await;
+    let (sponsor, keeper) = (fx.sponsor.insecure_clone(), fx.keeper.insecure_clone());
+    // Pretend other markets already carry $5,000 of net OI against ~$10,000 of LP assets (exactly 50%).
+    edit::<perps::Vault>(&mut l.env, fx.vault, |v| v.net_oi_total = 5_000 * USDC).await;
+    // A second long adds net exposure: refused. A short reduces it: allowed.
+    for (side, ok) in [(perps::SIDE_LONG, false), (perps::SIDE_SHORT, true)] {
+        let (t, usdc) = second_trader(&mut l, &fx, side).await;
+        l.env.warp(1).await;
+        l.env.send(&[order_ix(&l, &fx, t.pubkey(), usdc, side, perps::ORDER_INCREASE, 1_100_000, 2 * USDC)], &[&t, &sponsor]).await.unwrap();
+        l.env.warp(5).await;
+        let res = l.env.send(&[execute_ix(&l, &fx, t.pubkey(), usdc, side)], &[&keeper]).await;
+        if ok {
+            res.unwrap();
+        } else {
+            assert_eq!(custom_error(res.unwrap_err()), perr(perps::PerpsError::OiUtilization));
+        }
+    }
+}
