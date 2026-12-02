@@ -10,6 +10,7 @@
  *   PAPER_TRIGGER_SLIPPAGE_BPS  slippage allowed around a stop-loss / take-profit price when it closes the position (integer 0-5000, default 300)
  *   PAPER_ORDER_EXPIRY_SEC   default life of a resting limit order (default 604800 = 7 days)
  *   PAPER_SEASON_START       ISO date (UTC) of season 0 (default 2026-01-05); PAPER_SEASON_DAYS season length in days (default 14). Seasons only scope the leaderboard
+ *   PAPER_VOL_RISK           0 turns the volatility risk overlay off (default on): caps, max leverage, open fees and margins tighten when a coin moves fast (volrisk.ts, docs/vol-risk.md)
  *   PAPER_CRANK_MS           crank interval (default 5000): marks, funding, liquidations, ADL
  *   PAPER_RPC_URL            Solana RPC the real curves and pools are read from (default: the public RPC of NETWORK; use a provider that allows getProgramAccounts)
  *   PAPER_RPC_URLS           comma list of several RPC providers (one account each; merged with PAPER_RPC_URL, deduplicated, https only): reads are spread round-robin,
@@ -88,6 +89,7 @@ export function paperConfigFromEnv(env: Record<string, string | undefined> = pro
     vaultSeedUsdc: usdc(num(env, "PAPER_VAULT_SEED_USDC", 100_000)), minSizeUsdc: usdc(num(env, "PAPER_MIN_SIZE_USDC", 1)), maxPositions: num(env, "PAPER_MAX_POSITIONS", 20),
     triggerSlippageBps: intIn(env, "PAPER_TRIGGER_SLIPPAGE_BPS", 300, 0, 5_000), orderExpirySec: intIn(env, "PAPER_ORDER_EXPIRY_SEC", 7 * 86_400, 60, 30 * 86_400),
     seasonStartSec: parseSeasonStart(env.PAPER_SEASON_START), seasonDays: parseSeasonDays(env.PAPER_SEASON_DAYS),
+    volRisk: env.PAPER_VOL_RISK !== "0",
   };
 }
 export const DEFAULT_RPC = { mainnet: "https://api.mainnet-beta.solana.com", devnet: "https://api.devnet.solana.com" } as const;

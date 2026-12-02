@@ -20,8 +20,9 @@
  * vault shared by many markets would give; traders' own trades do not move the replayed price.
  */
 import * as E from "./engine.js";
-import { tierParams, mulBps } from "./engine.js";
+import { mulBps } from "./engine.js";
 import { validateDataset, type CoinData, type Dataset } from "./memecoin-data.js";
+import { RiskTracker, type RiskLevel } from "./volrisk.js";
 
 export type StrategyName = "momentum" | "dip" | "shorter" | "random";
 export const STRATEGIES: StrategyName[] = ["momentum", "dip", "shorter", "random"];
@@ -30,10 +31,14 @@ export interface BacktestConfig {
   solUsd: number; vaultUsdc: number; capMult: number; tier: number;
   tradersPerStrategy: number; traderCashUsd: number; traderBudgetUsd: number; leverage: number;
   seed: number; reserveModel: "flat" | "sqrt"; slotsPerMinute: number; strategies: StrategyName[];
+  /** The volatility risk overlay (volrisk.ts) on the replay, fed exactly as the live service feeds it (only data up to the current minute). Default true. */
+  volRisk: boolean;
+  /** Where a pool's age starts for the overlay's new-pool rule: "auto" (default) = at its first candle when that is later than the dataset's first candle (a pool born inside the window), else unknown/old; "fresh" = every coin at its first candle; "old" = never new. */
+  poolAge: "auto" | "fresh" | "old";
 }
 export const defaultConfig = (): BacktestConfig => ({
   solUsd: 150, vaultUsdc: 100_000, capMult: 1, tier: 1, tradersPerStrategy: 3, traderCashUsd: 50_000, traderBudgetUsd: 5_000, leverage: 3,
-  seed: 1, reserveModel: "sqrt", slotsPerMinute: 150, strategies: [...STRATEGIES],
+  seed: 1, reserveModel: "sqrt", slotsPerMinute: 150, strategies: [...STRATEGIES], volRisk: true, poolAge: "auto",
 });
 
 // ---- deterministic randomness -----------------------------------------------------------------------------------------
@@ -73,6 +78,39 @@ export function syntheticDataset(n: number, seed = 1, hours = 72): Dataset {
   return validateDataset({ version: 1, source: "synthetic", fetchedAt: new Date(1_800_000_000_000).toISOString(), solUsd: null, coins });
 }
 
+/**
+ * Deterministic scenario for the volatility overlay: `pumps` parabolic coins (x10 and x20 inside 3-6 hours, an accelerating ramp with violent
+ * minutes at the top, then a crash to 10-30% of the peak within an hour or two) among `normals` ordinary coins (about 0.4% a minute, no trend,
+ * the odd 3-6% jump). Every coin trades every minute; pools are older than the window (so the new-pool rule plays no part).
+ */
+export function parabolicDataset(seed = 1, hours = 72, pumps = 4, normals = 8): Dataset {
+  const r = mulberry32(seed), coins: CoinData[] = [], t0 = 1_800_000_000 - hours * 3600, n = hours * 60;
+  const mk = (k: number, kind: "pump" | "normal", mult: number): CoinData => {
+    let p = 3e-8 * Math.exp(gauss(r) * 0.3);
+    const pumpAt = 24 * 60 + Math.floor(r() * 12 * 60), pumpLen = Math.floor((3 + r() * 3) * 60), crashLen = Math.floor(60 + r() * 60), crashTo = 0.1 + r() * 0.2;
+    const sigma = kind === "pump" ? 0.004 : 0.003 + r() * 0.002, candles: CoinData["candles"] = [];
+    for (let i = 0; i < n; i++) {
+      let drift = 0, sig = sigma;
+      if (kind === "pump") {
+        if (i >= pumpAt && i < pumpAt + pumpLen) { const u = (i - pumpAt) / pumpLen; drift = (Math.log(mult) * 3 * u * u) / pumpLen; sig = sigma + 0.03 * u * u; } // accelerating: x^2 ramp
+        else if (i >= pumpAt + pumpLen && i < pumpAt + pumpLen + crashLen) { drift = Math.log(crashTo) / crashLen; sig = 0.03; }
+      }
+      let ret = drift + sig * gauss(r) - sig * sig / 2;
+      if (kind === "normal" && r() < 0.002) ret += (r() < 0.5 ? -1 : 1) * (0.03 + r() * 0.03);
+      if (kind === "pump" && i >= pumpAt + pumpLen * 0.6 && i < pumpAt + pumpLen && r() < 0.03) ret += 0.04 + r() * 0.08; // violent minutes at the top
+      const o = p;
+      p = Math.max(p * Math.exp(ret), 1e-12);
+      const hi = Math.max(o, p) * (1 + Math.abs(gauss(r)) * sig / 2), lo = Math.min(o, p) * (1 - Math.abs(gauss(r)) * sig / 2);
+      candles.push([t0 + i * 60, o, hi, Math.max(lo, 1e-12), p, 5_000 + r() * 20_000]);
+    }
+    const sym = kind === "pump" ? `PUMP${mult}x${k}` : `NORM${k}`;
+    return { pool: sym.padEnd(8, "x"), mint: `PARMINT${k}`, symbol: sym, dex: "synthetic", quote: "SOL", reserveSol: 600 + r() * 600, candles };
+  };
+  for (let k = 0; k < pumps; k++) coins.push(mk(k, "pump", k % 2 === 0 ? 10 : 20));
+  for (let k = 0; k < normals; k++) coins.push(mk(pumps + k, "normal", 1));
+  return validateDataset({ version: 1, source: "synthetic-parabolic", fetchedAt: new Date(1_800_000_000_000).toISOString(), solUsd: null, coins });
+}
+
 // ---- conversions ------------------------------------------------------------------------------------------------------
 const usdc = (n: number): bigint => BigInt(Math.round(n * 1e6));
 export const usdN = (b: bigint): number => Number(b) / 1e6;
@@ -92,6 +130,8 @@ export interface CoinResult {
   limitMinutes: Record<string, number>;
   pctClamped: number; pctReduceOnly: number; pctAdl: number; pctWarming: number; pctBlocked: number;
   opens: number; refused: Record<string, number>; downsized: Record<string, number>; openSizes: number[];
+  /** Volatility overlay: minutes at risk level 0..3, the level at each minute, the open-fee surcharge charged (all of it, USD; the LPs get 60%), entries the overlay shrank or refused, and the refused ones. */
+  riskMinutes: [number, number, number, number]; riskLevels: number[]; surchargeIncome: number; opensCut: number; opensRefusedByOverlay: number;
   closes: number; liquidations: number; adls: number; unclosed: number;
   traderPnl: number; pnlByStrategy: Record<string, number>; opensByStrategy: Record<string, number>;
   lpPnl: number; lpMtmMin: number; lpMaxDrawdown: number; lpMaxDrawdownPct: number; lpSeed: number;
@@ -132,7 +172,7 @@ function exitSignal(t: Trader, c: number[], i: number): boolean {
   }
 }
 
-export function runCoin(coin: CoinData, cfg: BacktestConfig, coinIndex = 0): CoinResult {
+export function runCoin(coin: CoinData, cfg: BacktestConfig, coinIndex = 0, /** unix seconds the pool was first seen, for the overlay's new-pool rule; null/undefined = unknown (old) unless cfg.poolAge is "fresh" */ birthSec?: number | null): CoinResult {
   // ---- minute grid (forward filled; `real` marks minutes that had a candle)
   const t0 = Math.floor(coin.candles[0][0] / 60) * 60, tN = Math.floor(coin.candles[coin.candles.length - 1][0] / 60) * 60;
   const n = (tN - t0) / 60 + 1;
@@ -149,11 +189,22 @@ export function runCoin(coin: CoinData, cfg: BacktestConfig, coinIndex = 0): Coi
     return BigInt(Math.max(1, Math.round(sol * 1e9)));
   };
   let lastReal = -1000, lastTwap = priceQ64(c[0]);
+  // ---- volatility overlay: closes[j] = the mark at the end of minute j (final), closes[i] = the live spot while minute i is being processed
+  const riskCloses: bigint[] = [], tracker = new RiskTracker();
+  const born = cfg.poolAge === "fresh" ? t0 : cfg.poolAge === "old" ? null : birthSec ?? null;
+  let level: RiskLevel = 0;
   const viewAt = (i: number): E.PriceView => {
     if (real[i]) lastReal = i;
     const warming = i < 5 || i - lastReal > 5;
     if (!warming) { let s = 0; for (let j = i - 4; j <= i; j++) s += c[j]; lastTwap = priceQ64(s / 5); }
     return { twap: lastTwap, spot: priceQ64(c[i]), solReserve: reserveLamports(i), warming };
+  };
+  const withRisk = (v: E.PriceView, i: number): E.PriceView => {
+    if (!cfg.volRisk) return v;
+    riskCloses[i] = v.spot;
+    const a = tracker.assess(coin.pool, i, { closes: riskCloses, ageMin: born === null ? null : (t0 + i * 60 - born) / 60, tier: market.tier });
+    level = a.level;
+    return a.override ? { ...v, risk: a.override } : v;
   };
   const clockAt = (i: number): E.Clock => ({ slot: 1_000_000n + BigInt(i * cfg.slotsPerMinute), ts: BigInt(t0 + i * 60) });
 
@@ -167,8 +218,6 @@ export function runCoin(coin: CoinData, cfg: BacktestConfig, coinIndex = 0): Coi
   const market = E.createMarket({ mint: coin.mint, curve: coin.pool, creator: "creator", clock: clock0, anchorQ64: priceQ64(c[0]) });
   E.graduateMarket(market, BigInt(Math.max(1, Math.round(c[0] * 1e18))), Q_SCALE, clock0);
   if (cfg.tier > 1) market.tier = cfg.tier;
-  const tp = tierParams(market.tier);
-  const lev = BigInt(Math.max(1, Math.min(cfg.leverage, Number(tp.maxLeverage))));
 
   const traders: Trader[] = [];
   cfg.strategies.forEach((s, si) => { for (let k = 0; k < cfg.tradersPerStrategy; k++) {
@@ -180,7 +229,7 @@ export function runCoin(coin: CoinData, cfg: BacktestConfig, coinIndex = 0): Coi
   const res: CoinResult = {
     symbol: coin.symbol, pool: coin.pool, minutes: n, realMinutes: real.filter(Boolean).length, peakMultiple: Math.max(...c) / c[0], endVsStart: c[n - 1] / c[0],
     reserveSolMedian: 0, rooms: [], roomMedian: 0, roomP90: 0, roomMax: 0, pctOpenable: 0, limitMinutes: {}, pctClamped: 0, pctReduceOnly: 0, pctAdl: 0, pctWarming: 0, pctBlocked: 0,
-    opens: 0, refused: {}, downsized: {}, openSizes: [], closes: 0, liquidations: 0, adls: 0, unclosed: 0, traderPnl: 0, pnlByStrategy: {}, opensByStrategy: {},
+    opens: 0, refused: {}, downsized: {}, openSizes: [], riskMinutes: [0, 0, 0, 0], riskLevels: [], surchargeIncome: 0, opensCut: 0, opensRefusedByOverlay: 0, closes: 0, liquidations: 0, adls: 0, unclosed: 0, traderPnl: 0, pnlByStrategy: {}, opensByStrategy: {},
     lpPnl: 0, lpMtmMin: 0, lpMaxDrawdown: 0, lpMaxDrawdownPct: 0, lpSeed: usdN(lpSeed), insuranceSpent: 0, insuranceBalance: 0, badDebt: 0, feesLp: 0, keeperPaid: 0,
     checks: { moneyConserved: false, lpIdentity: false, collateralZero: false, reservedMatches: false }, openLog: [],
   };
@@ -201,13 +250,23 @@ export function runCoin(coin: CoinData, cfg: BacktestConfig, coinIndex = 0): Coi
   const tryOpen = (t: Trader, side: 0 | 1, view: E.PriceView, clock: E.Clock, i: number) => {
     const room = E.openRoom(vault, market, view, clock, side, 0n, { capMult });
     const reason = refusalName[room.limit];
-    if (room.maxSizeUsd < minSize) { bump(res.refused, reason); return; }
     const want = usdc(cfg.traderBudgetUsd);
+    // The trader's leverage and the fee come from the market as the engine will check them now (the overlay can lower the leverage and add a surcharge).
+    const effMax = E.effectiveMaxLeverage(market.tier, view);
+    const lev = BigInt(Math.max(1, Math.min(cfg.leverage, Number(effMax))));
+    const feeBps = E.openFeeBps(market.tier, view);
+    if (view.risk) { // what the same entry would have got without the overlay
+      const plain = { ...view, risk: undefined } as E.PriceView, roomNo = E.openRoom(vault, market, plain, clock, side, 0n, { capMult });
+      const levNo = BigInt(Math.max(1, Math.min(cfg.leverage, Number(E.effectiveMaxLeverage(market.tier, plain)))));
+      const cut = (roomNo.maxSizeUsd < want ? roomNo.maxSizeUsd : want) > (room.maxSizeUsd < want ? room.maxSizeUsd : want) || levNo > lev;
+      if (cut) { res.opensCut++; if (room.maxSizeUsd < minSize && roomNo.maxSizeUsd >= minSize) res.opensRefusedByOverlay++; }
+    }
+    if (room.maxSizeUsd < minSize) { bump(res.refused, reason); return; }
     let size = room.maxSizeUsd < want ? room.maxSizeUsd : want;
     if (room.maxSizeUsd < want) bump(res.downsized, reason);
-    const collFor = (s: bigint) => (s + lev - 1n) / lev + mulBps(s, tp.feeBps);
+    const collFor = (s: bigint) => (s + lev - 1n) / lev + mulBps(s, feeBps);
     if (collFor(size) > t.cash) {
-      size = ((t.cash - 1n) * 10_000n * lev) / (10_000n + lev * tp.feeBps);
+      size = ((t.cash - 1n) * 10_000n * lev) / (10_000n + lev * feeBps);
       while (size > 0n && collFor(size) > t.cash) size -= size / 1000n + 1n;
       if (size < minSize) { bump(res.refused, "NoCash"); return; }
     }
@@ -223,7 +282,8 @@ export function runCoin(coin: CoinData, cfg: BacktestConfig, coinIndex = 0): Coi
   };
 
   for (let i = 0; i < n; i++) {
-    const view = viewAt(i), clock = clockAt(i);
+    const view = withRisk(viewAt(i), i), clock = clockAt(i);
+    res.riskMinutes[level]++; res.riskLevels.push(level);
     vault.solUsdTs = clock.ts; // the keeper refreshes the SOL price every minute
     reserves.push(Number(view.solReserve) / 1e9);
     E.crankMarket(vault, market, view, clock, capMult);
@@ -264,13 +324,14 @@ export function runCoin(coin: CoinData, cfg: BacktestConfig, coinIndex = 0): Coi
     let unreal = 0n;
     for (const t of live()) { const p = t.pos!; const u = E.pnl(p, mark) - E.fundingOwed(p, market.fundingIndex); unreal += u > -p.collateral ? u : -p.collateral; }
     const lpv = usdN(E.lpAssets(vault) - unreal);
+    if (cfg.volRisk) riskCloses[i] = mark; // the minute's close is the mark (what history.ts records), final from here on
     peakLp = Math.max(peakLp, lpv);
     res.lpMtmMin = i === 0 ? lpv : Math.min(res.lpMtmMin, lpv);
     if (peakLp - lpv > res.lpMaxDrawdown) { res.lpMaxDrawdown = peakLp - lpv; res.lpMaxDrawdownPct = (100 * (peakLp - lpv)) / peakLp; }
   }
 
   // ---- close everything at the last minute, then settle the books
-  const viewEnd = viewAt(n - 1), clockEnd = clockAt(n - 1);
+  const viewEnd = { ...viewAt(n - 1), risk: undefined } as E.PriceView, clockEnd = clockAt(n - 1);
   for (const t of live()) { if (!closeTrader(t, viewEnd, clockEnd, n - 1)) res.unclosed++; }
   const L = market.ledger;
   res.closes = L.closes; res.liquidations = L.liquidations; res.adls = L.adls;
@@ -282,7 +343,7 @@ export function runCoin(coin: CoinData, cfg: BacktestConfig, coinIndex = 0): Coi
   for (const t of traders) bump(res.pnlByStrategy, t.strategy, usdN(t.cash - t.start));
   res.traderPnl = usdN(traders.reduce((a, t) => a + t.cash - t.start, 0n));
   res.lpPnl = usdN(E.lpAssets(vault) - lpSeed);
-  res.insuranceSpent = usdN(L.insuranceSpent); res.insuranceBalance = usdN(market.insurance); res.badDebt = usdN(L.badDebt); res.feesLp = usdN(L.feesLp); res.keeperPaid = usdN(vault.keeperPaid);
+  res.insuranceSpent = usdN(L.insuranceSpent); res.insuranceBalance = usdN(market.insurance); res.badDebt = usdN(L.badDebt); res.feesLp = usdN(L.feesLp); res.surchargeIncome = usdN(L.feesSurcharge ?? 0n); res.keeperPaid = usdN(vault.keeperPaid);
   // Invariants. Paper money: trader cash + vault balance + keeper payouts is the seed plus the traders' starting cash, exactly.
   const cash = traders.reduce((a, t) => a + t.cash, 0n);
   res.checks.moneyConserved = res.unclosed > 0 ? true : cash + vault.balance + vault.keeperPaid === traderStart + usdc(cfg.vaultUsdc);
@@ -301,6 +362,8 @@ export interface Totals {
   traderPnl: number; pnlByStrategy: Record<string, number>; opensByStrategy: Record<string, number>;
   lpPnl: number; lpPnlMedian: number; lpWorstDrawdown: number; lpWorstDrawdownPct: number; lpWorstCoin: string; lpLosingCoins: number;
   insuranceSpent: number; badDebt: number; feesLp: number; allChecksPass: boolean;
+  /** Volatility overlay: coin-minutes at risk level 0..3 (percent of all minutes), the surcharge charged, entries cut and refused by it. */
+  riskPct: [number, number, number, number]; surchargeIncome: number; opensCut: number; opensRefusedByOverlay: number;
 }
 export function totals(rs: CoinResult[]): Totals {
   const sum = (f: (r: CoinResult) => number) => rs.reduce((a, r) => a + f(r), 0);
@@ -317,11 +380,15 @@ export function totals(rs: CoinResult[]): Totals {
     lpPnl: sum((r) => r.lpPnl), lpPnlMedian: q(sortedCopy(rs.map((r) => r.lpPnl)), 0.5), lpWorstDrawdown: worst?.lpMaxDrawdown ?? 0, lpWorstDrawdownPct: worst?.lpMaxDrawdownPct ?? 0, lpWorstCoin: worst?.symbol ?? "-",
     lpLosingCoins: rs.filter((r) => r.lpPnl < 0).length, insuranceSpent: sum((r) => r.insuranceSpent), badDebt: sum((r) => r.badDebt), feesLp: sum((r) => r.feesLp),
     allChecksPass: rs.every((r) => Object.values(r.checks).every(Boolean)),
+    riskPct: [0, 1, 2, 3].map((l) => (minutes ? (100 * sum((r) => r.riskMinutes[l])) / minutes : 0)) as [number, number, number, number],
+    surchargeIncome: sum((r) => r.surchargeIncome), opensCut: sum((r) => r.opensCut), opensRefusedByOverlay: sum((r) => r.opensRefusedByOverlay),
   };
 }
 
 export function runBacktest(ds: Dataset, cfg: BacktestConfig, onCoin?: (r: CoinResult, i: number) => void): { results: CoinResult[]; totals: Totals } {
-  const results = ds.coins.map((c, i) => { const r = runCoin(c, cfg, i); onCoin?.(r, i); return r; });
+  // A pool born inside the window (its first candle after the dataset's first) has a known age for the overlay's new-pool rule; the others are older than the window.
+  const first = ds.coins.map((c) => c.candles[0][0]), windowStart = first.length ? Math.min(...first) : 0;
+  const results = ds.coins.map((c, i) => { const r = runCoin(c, cfg, i, c.candles[0][0] > windowStart + 1_800 ? c.candles[0][0] : null); onCoin?.(r, i); return r; });
   return { results, totals: totals(results) };
 }
 
@@ -338,7 +405,8 @@ export function renderReport(results: CoinResult[], t: Totals, cfg: BacktestConf
   const rows = results.map(coinRow);
   const widths = COLS.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
   const line = (r: string[]) => r.map((x, i) => (i === 0 ? x.padEnd(widths[i]) : x.padStart(widths[i]))).join("  ");
-  const params = `SOL/USD ${cfg.solUsd}, vault seed ${money(cfg.vaultUsdc)} per coin, cap-mult ${cfg.capMult}, tier ${cfg.tier}, ${cfg.tradersPerStrategy} traders x ${cfg.strategies.join("/")} with ${money(cfg.traderCashUsd)} cash and a ${money(cfg.traderBudgetUsd)} size budget, ${cfg.leverage}x, reserve model ${cfg.reserveModel}, seed ${cfg.seed}`;
+  const params = `SOL/USD ${cfg.solUsd}, vault seed ${money(cfg.vaultUsdc)} per coin, cap-mult ${cfg.capMult}, tier ${cfg.tier}, ${cfg.tradersPerStrategy} traders x ${cfg.strategies.join("/")} with ${money(cfg.traderCashUsd)} cash and a ${money(cfg.traderBudgetUsd)} size budget, ${cfg.leverage}x, vol-risk overlay ${cfg.volRisk ? "on" : "off"}, reserve model ${cfg.reserveModel}, seed ${cfg.seed}`;
+  const cfgOverlay = cfg.volRisk;
   const totalLines: [string, string][] = [
     ["Coins / minutes replayed", `${t.coins} / ${t.minutes.toLocaleString("en-US")}`],
     ["Max openable size, all coin-minutes (median / p90 / max)", `${money(t.roomMedian)} / ${money(t.roomP90)} / ${money(t.roomMax)}`],
@@ -357,6 +425,8 @@ export function renderReport(results: CoinResult[], t: Totals, cfg: BacktestConf
     ["LP vault PnL (sum over coins; median coin)", `${money(t.lpPnl)} (${money(t.lpPnlMedian)}); losing on ${t.lpLosingCoins} of ${t.coins} coins`],
     ["LP worst drawdown (mark-to-market)", `${money(t.lpWorstDrawdown)} = ${pc(t.lpWorstDrawdownPct)} of peak, on ${t.lpWorstCoin}`],
     ["Insurance spent / bad debt absorbed by LPs / LP fee income", `${money(t.insuranceSpent)} / ${money(t.badDebt)} / ${money(t.feesLp)}`],
+    ["Volatility overlay (minutes at risk level 0 / 1 / 2 / 3)", cfgOverlay ? t.riskPct.map(pc).join(" / ") : "off"],
+    ["Overlay: open-fee surcharge charged (LPs get 60%) / entries cut / entries refused by it", cfgOverlay ? `${money(t.surchargeIncome)} / ${t.opensCut} / ${t.opensRefusedByOverlay}` : "off"],
     ["Engine invariants (money conserved, LP identity, ...) on every coin", t.allChecksPass ? "pass" : "FAIL"],
   ];
   const kw = Math.max(...totalLines.map(([k]) => k.length));
