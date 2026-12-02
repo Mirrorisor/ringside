@@ -1,0 +1,67 @@
+# Hardening and local run (branch `harden-and-run`)
+
+Local work only: nothing was pushed, no PR opened, no devnet/mainnet/DigitalOcean contact. Base: `f649f11`. Commits are authored `Grok Bot <grokbot@users.noreply.local>` (repo-local git config; no identity was configured on the box). Re-author before publishing.
+
+Inputs: `/workspace/ringside-review/REVIEW.md` (findings 1-9) and `/workspace/ringside-fuzz/FUZZ-REPORT.md` (confirmed 1, 2, 3, 5 plus a NEW self-ADL bug; 4 = Low).
+
+## Fixes, one commit each
+
+| # | Fix | Commit | Status |
+|---|-----|--------|--------|
+| prep | Append `Vault.net_oi_total/unrealised_profit`, `Market.open_positions/units_long/units_short/upnl_snap`; `resize_vault`; resize script updated (market 336 B, vault 174 B) | `2a8dadb` | done |
+| a | OI cap = min(pool cap, 5% of LP assets) (`LP_OI_CAP_BPS`) | `68a449e` | done |
+| d | LP assets deduct traders' unrealised profit (O(1) per-market aggregates) | `4977d25` | done, debit side only (see gaps) |
+| e | LP withdrawal refused if remaining LP assets < 2x vault net OI (`OiUtilization`); opens that add net exposure obey the same vault-wide limit | `a9c11ab` | done |
+| ADL-self | ADL fills at worse of mark/spot (fuzz: self-ADL +$360) | `cd668ba` | done; ADL stays fee-free |
+| f | ADL must pass every other open position (<=20 open positions), no duplicates (`AdlIncomplete`) | `476c62c` | done, partial above 20 |
+| c | Liquidation judged at worse of mark/spot, bounded to 5% from the mark | `8704835` | done (bounded safeguard, not a circuit breaker) |
+| b | Stateless on-chain subset of the vol overlay (caps x1/.6/.35/.15, leverage tier/5/3/2, fee +0/10/30/75 bps) on opens only; reducing orders bypass the skew cap | `7cca3f3` | partial, gap documented in `docs/vol-risk.md` |
+| client | Keeper passes the full ADL set, vault writable in crank; IDL regenerated | `294d6c3` | done |
+| g | Tier 0 slot spam, oracle staleness | not done | see below |
+
+## Tests (all green at the branch tip)
+- `cargo test -p ringside_perps -p ringside_launch`: 12 launch + 30 perps unit (was 23; +7: LP cap, aggregates == per-position sum, insurance offset, net utilisation, liquidation price bounds, vol levels, vault size pin).
+- `cd tests && cargo test` (solana-program-test, native): 48 (was 39; +9 `hardening_*` flow tests: OI cap at LP $10k/$100/$0, NAV drops by unrealised profit then zeroes on close, full LP exit refused and partial exit pays, opens at vault-wide limit, ADL worse-of (fails on the old code: 12.27 vs 9.93 USDC), ADL ordering proof incl. no-others/partial/duplicate/self padding, liquidation bound both ways, vol guard).
+- `cd tests-graduation && cargo test`: 16 pass (unchanged).
+- `cd client && npx tsc --noEmit && npm test`: clean, 749 pass.
+- Fuzz scenarios mapped to regression tests: s1 -> OI cap tests; s3 -> `hardening_lp_cannot_withdraw...`; s5 ordering + self-ADL -> the two ADL tests; (2) NAV -> `hardening_lp_share_price...`. I did not re-run the fuzz harness itself against the new code (it is a verbatim copy of the old lib.rs, so it would need re-copying).
+
+## Honest gaps and design notes
+- (d) Unrealised trader LOSSES are not credited, so the "depositor buys cheap while traders are underwater" direction of finding 4 is only bounded (by the new OI caps, roughly <=5% of LP), not removed. Snapshots refresh on fills, liquidations, ADL and `crank_funding`; a market nobody touches or cranks is stale until the keeper cranks it. Aggregates ignore funding and net winners and losers within a side.
+- (e) The check is vault-wide (net OI total vs LP assets), not per market: a withdrawal cannot enumerate markets. It is only enforced at withdrawal completion.
+- (f) Above 20 open positions in a market (tx size) or on a market resized from before the counter (count 0), the old partial check applies.
+- **Migration:** upgrading a deployed vault/markets needs `resize_vault` / `resize_market` (`client/scripts/resize-accounts.ts` does both), but the new counters start at 0, so positions open at upgrade time are NOT in `net_oi_total`, `units_*`, `open_positions` or the unrealised profit. On devnet: close all positions first, or redeploy fresh state. Do not upgrade a mainnet vault with open interest without a one-off resync.
+- (c) The fuzz run rated this finding Low (lag alone costs the vault nothing; it is a free option). A real circuit breaker was not added.
+- (b) The level is read from spot vs TWAP, not 1-minute history; no hysteresis, age floor, maintenance floor, risk-scaled funding. Thresholds are not backtested. The on-chain layout has no per-position maintenance field, so the maintenance floor needs another migration.
+- (g) NOT done. Oracle staleness: the keeper pushes SOL/USD every 60 s and the check is 120 s; tightening to 60 s would make opens fail between pushes. Tier 0 slot spam: a minimum-curve-liquidity gate in `create_market` would need buys added to ~6 test fixtures; admin already has `admin_retire_market` and `set_market_limit`. Neither was cheap and safe, so they are left.
+- Not audited. Native tests mock Metaplex; the local-validator run uses `local-e2e/mock-metaplex` (a copy of that mock), not the real program. ADL (with its `Vec`) was exercised natively, not on the validator.
+- `anchor build` rewrites `target/idl/*.json` with different formatting; `local-e2e/run.sh` restores the committed IDL. IDL semantics were checked equal.
+
+## Toolchain (Ubuntu 22.04/24.04, as on the box: Debian 13, x86_64)
+```
+sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev libudev-dev bzip2 curl git
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y        # box has rustc 1.96.0; repo needs >= 1.84
+curl -sSfL https://release.anza.xyz/stable/install -o agave-install.sh && sh agave-install.sh v2.3.13
+export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"       # solana-cli 2.3.13 (Agave); cargo build-sbf pulls platform-tools v1.48 on first use
+cargo install anchor-cli --version 0.31.1 --locked                              # Anchor.toml pins 0.31.1; ~8 min
+# Node 20+ for the client:  (cd client && npm ci)
+```
+`bzip2` is required (platform-tools is a .tar.bz2); without it `cargo build-sbf` fails at "tar (child): bzip2: Cannot exec".
+
+## Build and run
+```
+anchor build                      # SBF .so in target/deploy (ringside_launch 593,120 B, ringside_perps ~897 kB); -> OK
+# NOT `cargo build-sbf` at the workspace root: feature unification (perps depends on launch with `cpi`) strips launch's entrypoint (896-byte .so).
+# Per program it is fine: cargo build-sbf --manifest-path programs/ringside_perps/Cargo.toml
+local-e2e/run.sh                  # builds, starts solana-test-validator on 127.0.0.1:8899 with both programs (upgradeable, authority = local wallet) + mock Metaplex, runs client/scripts/e2e-local.ts
+```
+Result of `local-e2e/run.sh` on this box (SBF programs on a real local validator): **E2E OK**. Flow: init launch config -> test USDC -> vault + $5,000 LP -> launch token (0.1 SOL dev buy) -> buy -> `create_market` -> a $20 long refused with `AccountCap` and refunded after expiry -> $5 long filled (`open_positions` 1, `net_oi_total` $5) -> `crank_funding` with writable vault (snapshot = vault total) -> `resize_vault` no-op -> `request_withdrawal` (completion is 24 h away on this build) -> close ($2.57 back of $2.60 collateral after fees) -> all aggregates back to 0. Log: `/workspace/ringside-work-tools/e2e-run.log`.
+
+Run the test suites:
+```
+cargo test -p ringside_perps -p ringside_launch
+(cd tests && cargo test)
+(cd tests-graduation && cargo test)
+(cd client && npx tsc --noEmit && npm test)
+```
+(Earlier, before `libssl-dev` was installed, `OPENSSL_NO_VENDOR=1` plus lib/include dirs was needed; with libssl-dev installed no env vars are needed.)
