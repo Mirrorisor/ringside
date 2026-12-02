@@ -14,7 +14,7 @@ Inputs: `/workspace/ringside-review/REVIEW.md` (findings 1-9) and `/workspace/ri
 | e | LP withdrawal refused if remaining LP assets < 2x vault net OI (`OiUtilization`); opens that add net exposure obey the same vault-wide limit | `a9c11ab` | done |
 | ADL-self | ADL fills at worse of mark/spot (fuzz: self-ADL +$360) | `cd668ba` | done; ADL stays fee-free |
 | f | ADL must pass every other open position (<=20 open positions), no duplicates (`AdlIncomplete`) | `476c62c` | done, partial above 20 |
-| c | Liquidation judged at worse of mark/spot, bounded to 5% from the mark | `8704835` | done (bounded safeguard, not a circuit breaker) |
+| c | Liquidation judged at worse of mark/spot, bounded to 5% from the mark | `8704835` | SUPERSEDED: spot removed from liquidation, see "Security review fixes" below |
 | b | Stateless on-chain subset of the vol overlay (caps x1/.6/.35/.15, leverage tier/5/3/2, fee +0/10/30/75 bps) on opens only; reducing orders bypass the skew cap | `7cca3f3` | partial, gap documented in `docs/vol-risk.md` |
 | client | Keeper passes the full ADL set, vault writable in crank; IDL regenerated | `294d6c3` | done |
 | g | Tier 0 slot spam, oracle staleness | not done | see below |
@@ -65,3 +65,23 @@ cargo test -p ringside_perps -p ringside_launch
 (cd client && npx tsc --noEmit && npm test)
 ```
 (Earlier, before `libssl-dev` was installed, `OPENSSL_NO_VENDOR=1` plus lib/include dirs was needed; with libssl-dev installed no env vars are needed.)
+
+## Security review fixes (branch `grok/security-fixes`)
+
+Review of the merged hardening found three issues. One commit each.
+
+### 1. MEDIUM: liquidation no longer reads spot (option a: mark only)
+
+`liquidate` used `liquidation_price(is_long, mark, view.spot)`: the worse of mark and spot, up to 5% from the mark. Spot is the pool/curve price of the same slot, so an
+attacker could swap to move it, liquidate positions within 5% of maintenance for the keeper reward, and swap back, paying only swap fees. Now eligibility, the settlement
+price and the `PositionClosed` price are all the MARK (5-minute TWAP clamped to the 15% band), as before the `8704835` change. `liquidation_price` and `LIQ_SPOT_PULL_BPS` are deleted.
+
+Why mark-only and not a "spot must be beyond the mark for N slots" field (1b) or a short TWAP (1c): a stored "deviated since slot" can be set in one transaction by an attacker and
+survives the swap back, so it needs an extra "still deviating" proof the program cannot get without history; the pool exposes only its 5-minute observation window. Mark-only has no
+new state and no new attack surface.
+
+Trade-off (accepted): the "catch a crash up to 5% early" safeguard is gone. A crash faster than the mark's 15%-per-window band is liquidated late, so some bad debt can reach the
+insurance and the vault. The remaining defences are unchanged: the per-market loss budget with ADL, insurance, OI caps, and the volatility guard on new risk (finding 3).
+
+Test: `hardening_same_slot_spot_move_cannot_liquidate_a_healthy_position` (native flow): a position with equity above maintenance at the mark cannot be liquidated by a sell
+on the curve in the SAME transaction, nor by a deep dump already landed; a position under water at the mark is still liquidated. It fails on the previous code.

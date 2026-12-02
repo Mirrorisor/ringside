@@ -617,10 +617,10 @@ pub mod ringside_perps {
         let pos = &mut ctx.accounts.position;
         require!(pos.size_usd > 0, PerpsError::NoPosition);
 
-        // Eligibility and settlement use the mark moved toward spot by at most LIQ_SPOT_PULL_BPS,
-        // so a crash faster than the 15%-per-window band is caught up to 5% early; a spot wick
-        // beyond that cannot liquidate anyone.
-        let lp = liquidation_price(pos.side == SIDE_LONG, mark, view.spot);
+        // Eligibility and settlement use the MARK only. The pool/curve spot can be moved inside
+        // one transaction (swap, liquidate, swap back), so it must never decide a liquidation:
+        // the mark is a 5-minute TWAP clamped to the 15% band, which a single slot cannot move.
+        let lp = mark;
         let equity = (pos.collateral as i128) + pnl(pos, lp) - funding_owed(pos, market.funding_index);
         let maintenance = (mul_bps(pos.size_usd, tp.maintenance_bps)) as i128;
         require!(equity < maintenance, PerpsError::Healthy);
@@ -1064,8 +1064,9 @@ pub const ORDER_CLOSE: u8 = 1;
 /// lets anyone who watches spot trade against a price they already know is
 /// stale. The risk model found that this lag alone made the vault lose money at
 /// every cap. Opening fills at the worse of mark and spot for the trader,
-/// closing too. Liquidations and ADL still use the mark, so a spot wick cannot
-/// liquidate anyone.
+/// closing too. Liquidations and ADL use the mark only (never spot): spot can be
+/// moved within one transaction, so letting it decide a liquidation would let an
+/// attacker liquidate healthy positions and swap back.
 pub fn execution_price(mark: u128, spot: u128, is_long: bool, opening: bool) -> u128 {
     if is_long == opening { mark.max(spot) } else { mark.min(spot) }
 }
@@ -1101,21 +1102,6 @@ pub fn vol_params(level: u8) -> VolParams {
         1 => VolParams { cap_bps: 6_000, max_leverage: 5, fee_surcharge_bps: 10 },
         2 => VolParams { cap_bps: 3_500, max_leverage: 3, fee_surcharge_bps: 30 },
         _ => VolParams { cap_bps: 1_500, max_leverage: 2, fee_surcharge_bps: 75 },
-    }
-}
-
-/// How far (bps of the mark) spot may pull the price used for liquidation toward
-/// the position's loss. The mark lags fast moves by design (15% band per window);
-/// this lets liquidations see a crash up to 5% sooner without letting a spot wick decide.
-pub const LIQ_SPOT_PULL_BPS: u128 = 500;
-
-/// Price a position is judged at for liquidation: the worse of mark and spot for it,
-/// but never more than `LIQ_SPOT_PULL_BPS` away from the mark.
-pub fn liquidation_price(is_long: bool, mark: u128, spot: u128) -> u128 {
-    if is_long {
-        mark.min(spot).max(mark * (BPS - LIQ_SPOT_PULL_BPS) / BPS)
-    } else {
-        mark.max(spot).min(mark * (BPS + LIQ_SPOT_PULL_BPS) / BPS)
     }
 }
 
@@ -2463,22 +2449,6 @@ mod tests {
         assert!(net_within_lp(500, 1_000));
         assert!(!net_within_lp(501, 1_000));
         assert!(!net_within_lp(1, 0), "no LP assets: no open interest");
-    }
-
-    #[test]
-    fn liquidation_price_is_worse_of_mark_and_spot_within_five_percent_of_mark() {
-        let m = 1_000_000u128;
-        // long: lower is worse
-        assert_eq!(liquidation_price(true, m, 2 * m), m, "spot above mark never helps a liquidation");
-        assert_eq!(liquidation_price(true, m, 980_000), 980_000);
-        assert_eq!(liquidation_price(true, m, 100_000), 950_000, "a crash beyond 5% is bounded");
-        // short: higher is worse
-        assert_eq!(liquidation_price(false, m, m / 2), m);
-        assert_eq!(liquidation_price(false, m, 1_030_000), 1_030_000);
-        assert_eq!(liquidation_price(false, m, 9 * m), 1_050_000);
-        // spot == mark: unchanged
-        assert_eq!(liquidation_price(true, m, m), m);
-        assert_eq!(liquidation_price(false, m, m), m);
     }
 
     #[test]

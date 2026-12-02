@@ -3182,31 +3182,39 @@ async fn set_position_collateral(l: &mut Launched, fx: &PerpsFx, collateral: u64
 }
 
 #[tokio::test]
-async fn hardening_liquidation_uses_spot_within_five_percent_of_the_mark() {
+async fn hardening_same_slot_spot_move_cannot_liquidate_a_healthy_position() {
     let healthy = perr(perps::PerpsError::Healthy);
-    // Maintenance on the $8 Tier 0 long is 20% = $1.60.
-    // (1) Equity $1.80 at the mark: healthy with no dump, liquidatable once spot is far below the mark.
+    // Maintenance on the $8 Tier 0 long is 20% = $1.60. Equity $1.80 at the mark: healthy.
     let (mut l, fx) = perps_market().await;
     let keeper = fx.keeper.insecure_clone();
+    let trader = l.trader.insecure_clone();
     set_position_collateral(&mut l, &fx, 1_800_000).await;
     l.env.warp(1).await;
     let liq = position_ix(&l, &fx, fx.position, fx.trader_usdc, true);
-    assert_eq!(custom_error(l.env.send(&[liq.clone()], &[&keeper]).await.unwrap_err()), healthy, "control: no dump, healthy");
-    let entry = (l.env.get::<perps::Position>(fx.position).await).entry_price_q64;
-    let spot = dump_spot(&mut l, 2).await;
-    assert!(spot < entry / 10 * 9, "spot fell more than 10% below entry: {spot} vs {entry}");
-    l.env.warp(1).await;
-    l.env.send(&[liq], &[&keeper]).await.unwrap();
-    assert_eq!((l.env.get::<perps::Position>(fx.position).await).size_usd, 0, "liquidated on the pulled-in price");
+    assert_eq!(custom_error(l.env.send(&[liq.clone()], &[&keeper]).await.unwrap_err()), healthy, "control: healthy at the mark");
 
-    // (2) Equity $3.00 at the mark: even a spot crash only counts for 5% (-$0.40), so still healthy.
+    // The attack: dump the token on the curve and liquidate in the SAME transaction (swap, liquidate; the swap back would follow).
+    let entry = (l.env.get::<perps::Position>(fx.position).await).entry_price_q64;
+    let tokens = l.env.token_balance(get_associated_token_address(&trader.pubkey(), &l.mint)).await;
+    l.env.warp(1).await;
+    let dump = (l.sell_ix)(tokens);
+    let err = l.env.send(&[dump, liq.clone()], &[&trader, &keeper]).await.unwrap_err();
+    assert_eq!(custom_error(err), healthy, "a same-transaction spot dump cannot make a healthy position liquidatable");
+    assert_eq!((l.env.get::<perps::Position>(fx.position).await).size_usd, 8 * USDC);
+
+    // Same with the dump already landed earlier in the slot, however deep it is (spot far under entry).
+    let spot = dump_spot(&mut l, 1).await;
+    assert!(spot < entry / 10 * 9, "spot is more than 10% below entry: {spot} vs {entry}");
+    let err = l.env.send(&[liq], &[&keeper]).await.unwrap_err();
+    assert_eq!(custom_error(err), healthy, "the mark, not spot, decides");
+
+    // Control: a position that really is under water at the mark is still liquidated.
     let (mut l, fx) = perps_market().await;
     let keeper = fx.keeper.insecure_clone();
-    set_position_collateral(&mut l, &fx, 3_000_000).await;
-    dump_spot(&mut l, 2).await;
+    set_position_collateral(&mut l, &fx, 1_000_000).await;
     l.env.warp(1).await;
-    let err = l.env.send(&[position_ix(&l, &fx, fx.position, fx.trader_usdc, true)], &[&keeper]).await.unwrap_err();
-    assert_eq!(custom_error(err), healthy, "a spot wick cannot liquidate beyond the 5% bound");
+    l.env.send(&[position_ix(&l, &fx, fx.position, fx.trader_usdc, true)], &[&keeper]).await.unwrap();
+    assert_eq!((l.env.get::<perps::Position>(fx.position).await).size_usd, 0);
 }
 
 // --- Hardening: volatility guard on new risk (on-chain subset of the paper overlay) --
