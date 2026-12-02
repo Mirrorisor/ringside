@@ -51,7 +51,7 @@ export interface HlInfo {
   /** HL's 24 h notional volume, USD (display only). */ dayNtlVlm: number;
   /** HL's prevDayPx (its price 24 h ago) as USD per coin, Q64: the real 24 h change is markPx against it. Null when HL gave none. */ prevDayPxQ64?: bigint | null;
 }
-export interface ExternalInfo { venue: "pumpswap" | "raydium-cpswap"; pool: string; /** token decimals (the engine prices lamports per base unit) */ decimals: number; /** the pool's creation time (GeckoTerminal), when known */ createdMs?: number }
+export interface ExternalInfo { venue: "pumpswap" | "raydium-cpswap" | "raydium-amm" | "meteora-damm2" | "meteora-dlmm"; pool: string; /** token decimals (the engine prices lamports per base unit) */ decimals: number; /** the pool's creation time (GeckoTerminal), when known */ createdMs?: number; /** seconds until the TWAP window is full, while the market is warming */ warmEtaSec?: number; /** added by a user's search (evicted after 24 h without trades) */ onDemand?: boolean }
 export interface SolUsd { e6: bigint; ts: bigint; source: "pyth" | "hermes" | "fallback" }
 export interface PriceSource {
   /** Every launch token, with its curve state. May be cached by the source. */
@@ -61,6 +61,8 @@ export interface PriceSource {
   solUsd(): Promise<SolUsd | null>;
   /** Optional: called by `PriceCache.refresh` on every crank (external sources sample their pools here). Errors are swallowed. */
   tick?(): Promise<void>;
+  /** Optional: mints whose pools the source dropped since the last call; the cache forgets them. */
+  evicted?(): string[];
   /** Optional: JSON-safe health of the source's external pools (served by /paper/status). */
   status?(): unknown;
   /** Optional: JSON-safe health of the Hyperliquid source (served by /paper/status). */
@@ -399,6 +401,7 @@ export class PriceCache {
     const every = now - this.startedMs < 600_000 ? Math.min(30_000, this.o.fullRefreshMs ?? 30_000) : (this.o.fullRefreshMs ?? 30_000);
     const full = now - this.lastFull >= every;
     if (this.src.tick) { try { await this.src.tick(); } catch { /* an external source that fails keeps its own status; the crank goes on */ } }
+    if (this.src.evicted) { try { for (const m of this.src.evicted()) { if (!watch.includes(m)) this.q.delete(m); } } catch { /* ignore */ } }
     let mints = [...new Set(watch)];
     if (full) {
       const all = await this.src.discover();
@@ -425,6 +428,8 @@ export class PriceCache {
     return n && this.nowMs() - n.fetchedMs <= this.maxStaleMs ? n : null;
   }
   get(mint: string): CachedQuote | undefined { return this.q.get(mint); }
+  /** Reads one mint now and keeps its quote (a market that was just added); throws when the source cannot read it. */
+  async prime(mint: string): Promise<CachedQuote | null> { await this.load([mint]); return this.q.get(mint) ?? null; }
   /** Health of the source's external pools, when it has any (null otherwise). */
   sourceStatus(): unknown { return this.src.status ? this.src.status() : null; }
   /** Health of the Hyperliquid source (null when it is off). */

@@ -9,6 +9,9 @@
  * traffic costs one build per interval: no RPC or DB work per request. Everything else (account, orders, positions, trades, LP, vault,
  * stats, status, every write) answers 401 without a sign-in.
  *
+ *   POST /paper/markets/resolve {mint}       SEARCH ANY COIN (resolve.ts): finds the deepest SOL pool of the token on a supported venue, verifies it on chain and adds it as an
+ *                                            on-demand external market (signed in), or only previews it (anonymous, stricter limit). Answers {market, state: warming|ready|preview,
+ *                                            etaSec, venue, pool, solLiquidity, added} or a refusal (422 no_sol_pool / unsupported_venue / low_liquidity / pool_unusable, 429 add_limit, 503 on_demand_full)
  *   GET  /paper/status                       crank health, capMult (PAPER_CAP_MULT), rpc: per-provider RPC health (hostnames only; null when not configured), external: per-pool health of the external markets (null when off), hyperliquid: health of the Hyperliquid markets (null when off)
  *   GET  /paper/account                      cash, equity (cash + positions + LP + cash reserved by open limit orders, `openOrdersCash`), PnL, positions, LP, top-up state
  *   POST /paper/topup                        daily top-up (capped, see PAPER_TOPUP_*)
@@ -44,7 +47,8 @@ import { HISTORY_RANGES, PaperError, PaperService, parseUsdc, type HistoryRange,
 
 /** The routes anyone may GET without signing in (the signed-out preview). Everything else needs a wallet. */
 export const isPublicPaperRoute = (method: string, path: string): boolean =>
-  method === "GET" && (path === "/paper/markets" || path === "/paper/seasons" || path === "/paper/leaderboard" || /^\/paper\/markets\/[^/]+$/.test(path));
+  (method === "GET" && (path === "/paper/markets" || path === "/paper/seasons" || path === "/paper/leaderboard" || /^\/paper\/markets\/[^/]+$/.test(path)))
+  || (method === "POST" && path === "/paper/markets/resolve"); // anonymous: a read-only preview under a stricter limit
 
 /** A small answer cache: one build per key per `ttlMs`, concurrent callers share it, and it never holds more than `max` keys. */
 class TtlCache {
@@ -64,6 +68,7 @@ export interface PaperHandlerOptions { /** how long an anonymous answer is reuse
 
 export interface PaperContext {
   req: IncomingMessage; res: ServerResponse; /** the signed-in wallet; null for an anonymous call to a public route */ me: string | null; path: string; method: string; url: URL;
+  /** the caller's address as the social server sees it (the per-IP limits' key); anonymous resolve previews are limited by it */ ip?: string;
   readJson: () => Promise<Record<string, unknown>>;
   send: (status: number, body: unknown) => void;
   /** Seconds to wait when the caller is over the write limit, else 0. */
@@ -160,6 +165,14 @@ export function createPaperHandler(svc: PaperService, ho: PaperHandlerOptions = 
       }));
     }
     if (path === "/paper/topup") { need("POST"); write(); return ok(svc.topup(me)); }
+    if (path === "/paper/markets/resolve") {
+      need("POST");
+      if (c.me) write();
+      const b = await c.readJson();
+      for (const k of Object.keys(b)) if (k !== "mint") throw bad("unknown_field", `Unknown field: ${k.slice(0, 40)}`);
+      if (typeof b.mint !== "string" || !isWallet(b.mint)) throw bad("invalid_mint", "mint must be a Solana token address.");
+      return ok(await svc.resolveMarket(b.mint, c.me ? { wallet: me } : { ip: c.ip ?? "unknown" }));
+    }
     if (path === "/paper/markets") {
       need("GET");
       const q = url.searchParams.get("q") ?? undefined, limit = intParam(url.searchParams.get("limit"), 100, 1, 500, "limit"), offset = intParam(url.searchParams.get("offset"), 0, 0, 1_000_000, "offset");

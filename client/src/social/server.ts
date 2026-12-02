@@ -422,7 +422,7 @@ export function createSocialServer(opts: SocialOptions): Server {
       if (who) { const w = userRl?.take(who) ?? 0; if (w) return send(res, 429, { error: { code: "rate_limited", message: "Too many requests." } }, { "retry-after": String(w) }); }
       const mine = who;
       return opts.paper({
-        req, res, me: mine, path, method, url, readJson: () => readJson(req), send: (status, body) => send(res, status, body),
+        req, res, me: mine, path, method, url, ip, readJson: () => readJson(req), send: (status, body) => send(res, status, body),
         limitWrite: () => (mine ? paperWriteRl?.take(`pw|${mine}`) ?? 0 : 0),
       });
     }
@@ -435,7 +435,7 @@ export function createSocialServer(opts: SocialOptions): Server {
     if (opts.paper && path.startsWith("/paper/")) {
       const mine = me;
       return opts.paper({
-        req, res, me: mine, path, method, url, readJson: () => readJson(req), send: (status, body) => send(res, status, body),
+        req, res, me: mine, path, method, url, ip, readJson: () => readJson(req), send: (status, body) => send(res, status, body),
         limitWrite: () => paperWriteRl?.take(`pw|${mine}`) ?? 0,
       });
     }

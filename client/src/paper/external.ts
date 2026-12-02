@@ -1,6 +1,7 @@
 /**
- * EXTERNAL markets for PAPER perps: real, existing Solana memecoins priced from a real SOL-quoted constant-product pool on
- * PumpSwap (pump.fun's AMM) or Raydium CP-Swap, so paper traders have markets from day one and not only Ringside launches.
+ * EXTERNAL markets for PAPER perps: real, existing Solana memecoins priced from a real SOL-quoted pool on PumpSwap (pump.fun's AMM),
+ * Raydium CP-Swap or AMM v4, Meteora DAMM v2 or Meteora DLMM (decoders for the last three: venues.ts), so paper traders have markets from day
+ * one and not only Ringside launches.
  * Read-only: nothing here ever sends a transaction, and nothing is ever signed.
  *
  *   Pool selection   PAPER_EXTERNAL_POOLS (addresses) and, optionally, PAPER_EXTERNAL_DISCOVERY=1 (GeckoTerminal's free API names
@@ -8,11 +9,15 @@
  *   Price source     the pool account (which vaults and mints) and its two vault token accounts, read over the same RPC as everything
  *                    else with getMultipleAccounts: spot = SOL reserve / token reserve (Q64, lamports per base unit like the curve
  *                    and Raydium code in prices.ts), solReserve = the pool's SOL vault balance.
+ *                    Meteora DAMM v2 and DLMM do not price from their vault balances: the pool's own sqrt price / active bin gives the spot
+ *                    (`DecodedPool.spotQ64`), the SOL-side vault balance (less protocol fees) the liquidity. Raydium AMM v4 vaults are net of need_take_pnl.
+ *   On demand        `addOnDemand` / `inspect` / `sampleNow`: coins a user searched for (resolve.ts) are tracked beside the discovered ones, pinned while
+ *                    anyone has exposure and evicted after 24 h without trades.
  *   TWAP             these pools have no oracle, so the service keeps its own time-weighted average from its samples (`TwapRing`,
  *                    POOL_TWAP_SECONDS = 300 s like prices.ts). Until 300 s of samples exist the market is `warming`; a failed
  *                    read, or no sample for more than 2 crank intervals, throws the history away and it warms up again.
  *   Trust            an account is only believed when its owner is the venue's program (PumpSwap / Raydium CPMM), its discriminator
- *                    matches, every decoded pubkey is a well-formed non-zero key, the quote mint is wrapped SOL, the vaults are token
+ *                    matches (PumpSwap and DAMM v2 share one: only the owner tells them apart), every decoded pubkey is a well-formed non-zero key, the quote mint is wrapped SOL, the vaults are token
  *                    accounts of the right mint, and the base mint's decimals could be read. Anything else is marked unavailable.
  *
  * Layouts (verify against the sources again before trusting a new program version):
@@ -34,19 +39,23 @@ import { pickPools, PRODUCTION_DEXES } from "./poolpick.js";
 export { pickPools };
 import { createHash } from "node:crypto";
 import { poolFeeTotal, netOfFees } from "../perps/pool.js";
+import { decodeRaydiumAmmV4Pool, decodeDammV2Pool, decodeDlmmPool, RAYDIUM_AMM_V4_PROGRAM, METEORA_DAMM_V2_PROGRAM, METEORA_DLMM_PROGRAM } from "./venues.js";
+export { RAYDIUM_AMM_V4_PROGRAM, METEORA_DAMM_V2_PROGRAM, METEORA_DLMM_PROGRAM };
 import { TwapRing, TWAP_WINDOW_MS as WINDOW_MS } from "./twap.js";
 export { TwapRing };
-import { RateLimiter, b58, type ExternalInfo, type PaperRpc, type PriceSource, type SolUsd, type TokenQuote } from "./prices.js";
+import { VENUE_LABEL, PoolReject, WSOL, decodePubkey, isPoolAddress, keyAt, hasDisc, dv, type DecodedPool, type Venue } from "./poolbase.js";
+export { PoolReject, decodePubkey, isPoolAddress, type DecodedPool };
+import { RateLimiter, b58, type PaperRpc, type PriceSource, type SolUsd, type TokenQuote } from "./prices.js";
 import type { PriceView } from "./engine.js";
 import type { Cluster } from "../cluster.js";
 
-export type Venue = ExternalInfo["venue"];
-export const VENUE_LABEL: Record<Venue, string> = { pumpswap: "PumpSwap", "raydium-cpswap": "Raydium CP-Swap" };
+export type { Venue };
+export { VENUE_LABEL };
 
 export const PUMPSWAP_PROGRAM = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
 /** Raydium CP-Swap (CPMM) on mainnet. External markets never run on devnet, so graduation.ts's per-network constant is not used. */
 export const RAYDIUM_CPMM_MAINNET = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
-export const WSOL = "So11111111111111111111111111111111111111112";
+export { WSOL };
 const TOKEN_PROGRAMS = new Set(["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"]);
 const disc = (name: string) => new Uint8Array(createHash("sha256").update(`account:${name}`).digest().subarray(0, 8));
 /** Anchor discriminators: PumpSwap's comes from the IDL (and equals sha256("account:Pool")[..8]); CP-Swap's is sha256("account:PoolState")[..8]. */
@@ -57,53 +66,7 @@ export const CPSWAP_POOL_DISC = disc("PoolState");
 export const MAX_POOLS = 200;
 const RESOLVE_RETRY_MS = 5 * 60_000, MIN_SAMPLE_GAP_MS = 1_000, CHUNK_POOLS = 30, STALE_QUOTE_MS = 30_000;
 
-export class PoolReject extends Error {
-  constructor(public code: string, detail?: string) { super(detail ? `${code}: ${detail}` : code); }
-}
-
-// ---- base58 / key validation -------------------------------------------------------------------------------------
-const ALPHA = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-/** 32 bytes, or null when `s` is not base58 of exactly 32 bytes. */
-export function decodePubkey(s: unknown): Uint8Array | null {
-  if (typeof s !== "string" || s.length < 32 || s.length > 44) return null;
-  let n = 0n;
-  for (const c of s) { const i = ALPHA.indexOf(c); if (i < 0) return null; n = n * 58n + BigInt(i); }
-  const out = new Uint8Array(32);
-  for (let i = 31; i >= 0 && n > 0n; i--) { out[i] = Number(n & 0xffn); n >>= 8n; }
-  if (n > 0n) return null;
-  const zeros = s.length - s.replace(/^1+/, "").length;
-  let lead = 0; while (lead < 32 && out[lead] === 0) lead++;
-  return lead === zeros ? out : null; // the canonical encoding only (leading 1s match leading zero bytes)
-}
-export const isPoolAddress = (s: unknown): boolean => decodePubkey(s) !== null && s !== "11111111111111111111111111111111";
-/** A decoded pubkey: 32 bytes, not the all-zero default key. */
-function keyAt(d: Uint8Array, o: number, what: string): string {
-  const b = d.subarray(o, o + 32);
-  if (b.length !== 32 || b.every((x) => x === 0)) throw new PoolReject("bad_pool_data", `${what} is not a valid key`);
-  const s = b58(b);
-  if (!isPoolAddress(s)) throw new PoolReject("bad_pool_data", `${what} is not a valid key`);
-  return s;
-}
-const hasDisc = (d: Uint8Array, p: Uint8Array) => d.length >= 8 && p.every((x, i) => d[i] === x);
-const dv = (d: Uint8Array) => new DataView(d.buffer, d.byteOffset, d.byteLength);
-
 // ---- decoders ----------------------------------------------------------------------------------------------------
-export interface DecodedPool {
-  venue: Venue;
-  baseMint: string; quoteMint: string; baseVault: string; quoteVault: string;
-  /** Decimals stored in the pool state itself (CP-Swap), null where the pool does not hold them (PumpSwap). */
-  baseDecimals: number | null; quoteDecimals: number | null;
-  /** Fees accrued inside each vault, subtracted from the balance to get the liquidity (CP-Swap: protocol + fund + creator fees; PumpSwap: protocol_fees + creator_fees). */
-  baseFees: bigint; quoteFees: bigint;
-  /**
-   * Signed amount added to the quote vault balance to PRICE the pool (PumpSwap `virtual_quote_reserves`, i128; 0 for CP-Swap). Per pump.fun's
-   * pump-swap-sdk (types/sdk.ts, Pool.protocolFees): "vault balance + virtualQuoteReserves still prices the pool, but only
-   * vault balance - protocolFees - creatorFees is liquidity".
-   */
-  quotePriceAdjust: bigint;
-  /** Signed amount added to the TOKEN vault balance to price the pool: a reversed PumpSwap pool (WSOL as base) carries its virtual reserves on the token side. */
-  basePriceAdjust?: bigint;
-}
 export function decodePumpSwapPool(d: Uint8Array): DecodedPool {
   if (d.length < 203 || !hasDisc(d, PUMPSWAP_POOL_DISC)) throw new PoolReject("bad_pool_data", "not a PumpSwap pool account");
   const baseMint = keyAt(d, 43, "base_mint"), quoteMint = keyAt(d, 75, "quote_mint");
@@ -153,7 +116,7 @@ export function spotFromReserves(solReserve: bigint, tokenReserve: bigint): bigi
 
 // ---- config + discovery ------------------------------------------------------------------------------------------
 export interface ExternalConfig { pools: string[]; discovery: boolean; minLiqUsd: number; max: number }
-/** PAPER_EXTERNAL_POOLS (comma list), PAPER_EXTERNAL_DISCOVERY=1, PAPER_EXTERNAL_MIN_LIQ_USD (default 50000), PAPER_EXTERNAL_MAX (default 50, at most 200). */
+/** PAPER_EXTERNAL_POOLS (comma list), PAPER_EXTERNAL_DISCOVERY=1, PAPER_EXTERNAL_MIN_LIQ_USD (default 50000), PAPER_EXTERNAL_MAX (default 60, at most 200). */
 export function externalConfigFromEnv(env: Record<string, string | undefined>, log: (m: string) => void = () => {}): ExternalConfig {
   const pools: string[] = [];
   for (const raw of (env.PAPER_EXTERNAL_POOLS ?? "").split(/[,\s]+/)) {
@@ -163,7 +126,7 @@ export function externalConfigFromEnv(env: Record<string, string | undefined>, l
     if (!pools.includes(a) && pools.length < MAX_POOLS) pools.push(a);
   }
   const num = (name: string, def: number, re: RegExp) => { const v = env[name]; if (v === undefined || v === "") return def; if (!re.test(v)) throw new Error(`${name} must be a non-negative number`); return Number(v); };
-  const max = num("PAPER_EXTERNAL_MAX", 50, /^\d{1,6}$/);
+  const max = num("PAPER_EXTERNAL_MAX", 60, /^\d{1,6}$/);
   return { pools, discovery: env.PAPER_EXTERNAL_DISCOVERY === "1", minLiqUsd: num("PAPER_EXTERNAL_MIN_LIQ_USD", 50_000, /^\d{1,12}(\.\d{1,6})?$/), max: Math.min(Math.max(max, 1), MAX_POOLS) };
 }
 /** External markets are allowed only on an RPC proven to be mainnet by its genesis hash (fails closed on unknown). */
@@ -173,15 +136,42 @@ export function externalGate(cfg: ExternalConfig, detected: Cluster): { enabled:
   return { enabled: true };
 }
 
-export interface DiscoveredPool { pool: string; venue: Venue; mint: string; symbol: string; name: string; liquidityUsd: number; volume24hUsd: number; /** GeckoTerminal pool_created_at (ms), when given */ createdMs?: number }
+export interface DiscoveredPool { pool: string; venue: Venue; mint: string; symbol: string; name: string; liquidityUsd: number; volume24hUsd: number; /** GeckoTerminal pool_created_at (ms), when given */ createdMs?: number; /** listed by GeckoTerminal's trending_pools */ trending?: boolean }
 /**
  * GeckoTerminal dex ids, in order of preference; for a venue with several candidates the first that answers (not 404) is remembered.
- * GeckoTerminal has no separate CP-Swap id (its Solana list has "raydium", "raydium-clmm", "raydium-launchlab"): "raydium" mixes AMM v4
- * and CP-Swap pools, and the on-chain owner check keeps only CP-Swap ones (the rest are dropped).
+ * GeckoTerminal has no separate id for CP-Swap or AMM v4 (its Solana list has "raydium", "raydium-clmm", "raydium-launchlab"): "raydium" mixes
+ * AMM v4 and CP-Swap pools (the venue below is only a label; the on-chain owner check decides, and keeps those two, dropping the rest).
+ * "meteora" is DLMM and "meteora-damm-v2" DAMM v2 as far as is known; the second candidates are guesses that only get asked when the first 404s.
  */
-const GECKO_DEXES: { dex: string[]; venue: Venue }[] = [{ dex: [PRODUCTION_DEXES[0]], venue: "pumpswap" }, { dex: [PRODUCTION_DEXES[1]], venue: "raydium-cpswap" }];
+export const GECKO_DEXES: { dex: string[]; venue: Venue }[] = [
+  { dex: [PRODUCTION_DEXES[0]], venue: "pumpswap" }, { dex: [PRODUCTION_DEXES[1]], venue: "raydium-cpswap" },
+  { dex: ["meteora", "meteora-dlmm"], venue: "meteora-dlmm" }, { dex: ["meteora-damm-v2", "meteora-damm2"], venue: "meteora-damm2" },
+];
 const geckoDexFound = new Map<Venue, string>();
+/** Dex ids that answered 404, logged once per process. */
+const gecko404 = new Set<string>();
+/** Forgets what discovery learned about dex ids (tests). */
+export function resetGeckoDexMemory() { geckoDexFound.clear(); gecko404.clear(); }
+/** The venue GeckoTerminal's dex id stands for (any candidate id), or null for a dex we do not read. */
+export const venueOfDex = (dex: unknown): Venue | null => (typeof dex === "string" ? GECKO_DEXES.find((d) => d.dex.includes(dex))?.venue ?? null : null);
 const clean = (s: unknown, max: number): string => (typeof s === "string" ? s.replace(/[^\p{L}\p{N} ._$-]/gu, "").trim().slice(0, max) : "");
+const relId = (e: unknown, r: string): string | null => { const v = (e as { relationships?: Record<string, { data?: { id?: unknown } }> }).relationships?.[r]?.data?.id; return typeof v === "string" && v.startsWith("solana_") ? v.slice(7) : null; };
+/** One GeckoTerminal pool entry as a discovered pool, or null (not SOL-quoted, malformed, under the known-liquidity floor). Untrusted input. */
+function geckoEntry(e: unknown, venue: Venue, minLiqUsd: number): DiscoveredPool | null {
+  const a = (e as { attributes?: Record<string, unknown> }).attributes ?? {};
+  if (relId(e, "quote_token") !== WSOL) return null;
+  const mint = relId(e, "base_token"), pool = a.address;
+  if (!isPoolAddress(pool) || !isPoolAddress(mint) || mint === WSOL) return null;
+  // GeckoTerminal reports reserve_in_usd = 0 for most busy PumpSwap pools (live data, 2 Dec 2026), so 0 / missing means UNKNOWN here: such a
+  // pool is kept, and its real liquidity is checked on chain once it is read (ExternalOptions.minLiqLamports). A known figure under the floor is skipped.
+  const liqRaw = Number(a.reserve_in_usd), liq = Number.isFinite(liqRaw) && liqRaw > 0 ? liqRaw : 0;
+  if (liq > 0 && liq < minLiqUsd) return null;
+  const base = typeof a.name === "string" ? a.name.split(" / ")[0] : ""; // "BONK / SOL" -> the base token's label
+  const symbol = clean(base, 12) || (mint as string).slice(0, 4);
+  const vol = Number((a.volume_usd as { h24?: unknown } | undefined)?.h24);
+  const created = typeof a.pool_created_at === "string" ? Date.parse(a.pool_created_at) : NaN;
+  return { pool: pool as string, venue, mint: mint as string, symbol, name: clean(base, 32) || symbol, liquidityUsd: liq, volume24hUsd: Number.isFinite(vol) && vol > 0 ? vol : 0, ...(Number.isFinite(created) && created > 0 ? { createdMs: created } : {}) };
+}
 /**
  * Parses one GeckoTerminal v2 `/networks/solana/dexes/{dex}/pools` page. Keeps SOL-quoted pools of this dex with at least `minLiqUsd` of
  * liquidity (reserve_in_usd). Only names the pool and gives a label: the price always comes from the chain. Untrusted input: every
@@ -194,24 +184,27 @@ export function parseGeckoPools(json: unknown, venue: Venue, minLiqUsd: number):
   const out: DiscoveredPool[] = [];
   for (const e of data.slice(0, 100)) {
     try {
-      const a = (e as { attributes?: Record<string, unknown> }).attributes ?? {};
-      const rel = (e as { relationships?: Record<string, { data?: { id?: unknown } }> }).relationships ?? {};
-      const id = (r: string) => { const v = rel[r]?.data?.id; return typeof v === "string" && v.startsWith("solana_") ? v.slice(7) : null; };
-      const dex = rel.dex?.data?.id;
+      const dex = (e as { relationships?: Record<string, { data?: { id?: unknown } }> }).relationships?.dex?.data?.id;
       if (typeof dex === "string" && !dexIds.includes(dex)) continue;
-      if (id("quote_token") !== WSOL) continue;
-      const mint = id("base_token"), pool = a.address;
-      if (!isPoolAddress(pool) || !isPoolAddress(mint) || mint === WSOL) continue;
-      // GeckoTerminal reports reserve_in_usd = 0 for most busy PumpSwap pools (live data, 2 Dec 2026), so 0 / missing means UNKNOWN here: such a
-      // pool is kept, and its real liquidity is checked on chain once it is read (ExternalOptions.minLiqLamports). A known figure under the floor is skipped.
-      const liqRaw = Number(a.reserve_in_usd), liq = Number.isFinite(liqRaw) && liqRaw > 0 ? liqRaw : 0;
-      if (liq > 0 && liq < minLiqUsd) continue;
-      const base = typeof a.name === "string" ? a.name.split(" / ")[0] : ""; // "BONK / SOL" -> the base token's label
-      const symbol = clean(base, 12) || (mint as string).slice(0, 4);
-      const vol = Number((a.volume_usd as { h24?: unknown } | undefined)?.h24);
-      const created = typeof a.pool_created_at === "string" ? Date.parse(a.pool_created_at) : NaN;
-      out.push({ pool: pool as string, venue, mint: mint as string, symbol, name: clean(base, 32) || symbol, liquidityUsd: liq, volume24hUsd: Number.isFinite(vol) && vol > 0 ? vol : 0, ...(Number.isFinite(created) && created > 0 ? { createdMs: created } : {}) });
+      const p = geckoEntry(e, venue, minLiqUsd);
+      if (p) out.push(p);
     } catch { /* one malformed entry is skipped */ }
+  }
+  return out;
+}
+/** `/networks/solana/trending_pools` (same entry shape): the pools of the dexes we read, flagged `trending`. Each pool's venue label comes from its dex id. */
+export function parseGeckoTrending(json: unknown, minLiqUsd: number): DiscoveredPool[] {
+  const data = (json as { data?: unknown } | null)?.data;
+  if (!Array.isArray(data)) return [];
+  const out: DiscoveredPool[] = [];
+  for (const e of data.slice(0, 100)) {
+    try {
+      const dex = (e as { relationships?: Record<string, { data?: { id?: unknown } }> }).relationships?.dex?.data?.id;
+      const venue = venueOfDex(dex);
+      if (!venue) continue;
+      const p = geckoEntry(e, venue, minLiqUsd);
+      if (p) out.push({ ...p, trending: true });
+    } catch { /* skipped */ }
   }
   return out;
 }
@@ -225,22 +218,38 @@ export const fetchJsonDefault: FetchJson = async (url) => {
   if (text.length > 2_000_000) throw new Error("GeckoTerminal answer too large");
   return JSON.parse(text);
 };
+/** GeckoTerminal pages read per dex and of trending_pools (20 pools each) and the most requests one discovery makes (free tier: about 30 a minute, shared with token info). */
+const DEX_PAGES = 2, TRENDING_PAGES = 2, MAX_GECKO_CALLS = 12;
+/** Merges a pool listed twice (dex list + trending): the volume is the larger, trending sticks. */
+function mergeDiscovered(all: DiscoveredPool[]): DiscoveredPool[] {
+  const by = new Map<string, DiscoveredPool>();
+  for (const p of all) {
+    const o = by.get(p.pool);
+    if (!o) { by.set(p.pool, { ...p }); continue; }
+    o.trending = o.trending || p.trending || undefined; o.volume24hUsd = Math.max(o.volume24hUsd, p.volume24hUsd); o.liquidityUsd = Math.max(o.liquidityUsd, p.liquidityUsd);
+  }
+  return [...by.values()];
+}
 /**
- * The top SOL-quoted pools of both venues, by liquidity, one per mint, at most `max`. GeckoTerminal's free tier allows about 30 requests a
- * minute: the two page-1 requests are spaced by `gapMs` (2.1 s). A failing dex is skipped (logged), never fatal.
+ * The top SOL-quoted pools of every venue, merged with GeckoTerminal's trending pools, ranked by 24 h volume (trending first among pools of about
+ * equal volume, see `pickPools`), one per mint and per symbol, at most 3 x `max`. Requests: DEX_PAGES per dex (4 dexes) + TRENDING_PAGES, never more
+ * than MAX_GECKO_CALLS in total (an unknown dex id that 404s costs one call each), `gapMs` (2.1 s) apart. A failing dex is skipped (logged), never fatal.
  */
 export async function discoverExternalPools(o: { minLiqUsd: number; max: number; minVolumeUsd?: number; fetchJson?: FetchJson; sleep?: (ms: number) => Promise<void>; gapMs?: number; log?: (m: string) => void }): Promise<DiscoveredPool[]> {
   const fetchJson = o.fetchJson ?? fetchJsonDefault, sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))), gap = o.gapMs ?? 2_100;
   const all: DiscoveredPool[] = [];
   let calls = 0;
+  const get = async (url: string): Promise<unknown> => {
+    if (calls >= MAX_GECKO_CALLS) throw new Error("GeckoTerminal request budget for one discovery is used up");
+    if (calls++ > 0) await sleep(gap);
+    return fetchJson(url);
+  };
   for (const { dex, venue } of GECKO_DEXES) {
     const known = geckoDexFound.get(venue);
     for (const id of known ? [known] : dex) {
-      if (calls++ > 0) await sleep(gap);
       try {
-        for (let page = 1; page <= DISCOVERY_PAGES; page++) {
-          if (page > 1) await sleep(gap);
-          const got = parseGeckoPools(await fetchJson(`https://api.geckoterminal.com/api/v2/networks/solana/dexes/${id}/pools?page=${page}&sort=h24_volume_usd_desc`), venue, o.minLiqUsd);
+        for (let page = 1; page <= DEX_PAGES; page++) {
+          const got = parseGeckoPools(await get(`https://api.geckoterminal.com/api/v2/networks/solana/dexes/${id}/pools?page=${page}&sort=h24_volume_usd_desc`), venue, o.minLiqUsd);
           all.push(...got);
           if (!got.length) break;
         }
@@ -248,16 +257,28 @@ export async function discoverExternalPools(o: { minLiqUsd: number; max: number;
         break;
       } catch (e) {
         const msg = (e as Error).message;
-        if (/\b404\b/.test(msg) && !known && id !== dex[dex.length - 1]) continue; // unknown id: try the next candidate
+        if (/\b404\b/.test(msg) && !known) {
+          if (!gecko404.has(id)) { gecko404.add(id); o.log?.(`[paper] external discovery: GeckoTerminal has no dex id "${id}" (404)`); }
+          if (id !== dex[dex.length - 1]) continue; // unknown id: try the next candidate
+          break;
+        }
         o.log?.(`[paper] external discovery (${id}) failed: ${msg}`);
         break;
       }
     }
   }
-  return pickPools(all, { max: Math.min(o.max * 3, MAX_POOLS), minVolumeUsd: o.minVolumeUsd }); // 3x the slots: the source tracks at most `max` and refills from the rest as pools drop
+  try {
+    for (let page = 1; page <= TRENDING_PAGES; page++) {
+      const got = parseGeckoTrending(await get(`https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=${page}`), o.minLiqUsd);
+      all.push(...got);
+      if (!got.length) break;
+    }
+  } catch (e) { o.log?.(`[paper] external discovery (trending) failed: ${(e as Error).message}`); }
+  return pickPools(mergeDiscovered(all), { max: Math.min(o.max * 3, MAX_POOLS), minVolumeUsd: o.minVolumeUsd, trendingFirst: true }); // 3x the slots: the source tracks at most `max` and refills from the rest as pools drop
 }
 
 // ---- the price source --------------------------------------------------------------------------------------------
+type Acct = { data: Uint8Array; owner: string };
 interface Meta { venue: Venue; baseMint: string; quoteMint: string; baseVault: string; quoteVault: string; decimals: number }
 interface PoolState {
   pool: string; label?: { symbol: string; name: string }; createdMs?: number;
@@ -280,12 +301,22 @@ export interface ExternalOptions {
   minLiqLamports?: bigint;
   /** A quote older than this is no longer served (default 30 s, like PriceCache.maxStaleMs). */
   staleMs?: number;
+  /** Most on-demand pools (coins added by a user's search, see `addOnDemand`) at once (default 100); they do not use the `max` discovery slots. */
+  onDemandMax?: number;
+  /** An on-demand pool nobody is exposed to and nobody traded in for this long is evicted (default 24 h). */
+  onDemandIdleMs?: number;
+  /** The mints somebody is exposed to (open position, resting order or trigger): their pools are pinned and never dropped or evicted. */
+  exposure?: () => Iterable<string>;
+  /** Called (at most once a minute) with the on-demand pools when they changed, so they can be saved and restored after a restart. */
+  onDemandChange?: (list: OnDemandRecord[]) => void;
 }
-/** GeckoTerminal pages read per dex (20 pools each): copycats, wash-traded and illiquid pools are filtered out after, so one page is not enough. */
-const DISCOVERY_PAGES = 3;
+export interface OnDemandRecord { pool: string; symbol?: string; name?: string; createdMs?: number; usedMs: number }
+/** What `inspect` verified about a pool on chain. */
+export interface PoolInspection { pool: string; venue: Venue; baseMint: string; decimals: number; solLamports: bigint; tokenUnits: bigint; spotQ64: bigint }
 /** A discovered pool under the on-chain liquidity floor is not re-added for this long. */
 const LOW_LIQ_RETRY_MS = 6 * 3_600_000;
-const PERMANENT_REJECTS = new Set(["wrong_owner", "quote_not_sol", "bad_pool_data", "pool_missing", "duplicate_mint", "no_decimals"]);
+const SWEEP_MS = 60_000;
+const PERMANENT_REJECTS = new Set(["wrong_owner", "quote_not_sol", "bad_pool_data", "pool_missing", "duplicate_mint", "no_decimals", "swap_disabled"]);
 export class ExternalPriceSource {
   private pools = new Map<string, PoolState>();
   /** Discovered pools dropped for good (not a venue we read, not SOL-quoted, ...): never re-added by later discoveries. */
@@ -300,6 +331,10 @@ export class ExternalPriceSource {
   private nowMs: () => number;
   private chain: Promise<unknown> = Promise.resolve();
   private lastDiscovery = -Infinity; private discovering = false;
+  /** Pools a user's search added (pool -> state), the mints they dropped since the last `takeEvicted`, and housekeeping. */
+  private onDemand = new Map<string, { usedMs: number }>();
+  private evicted: string[] = [];
+  private lastSweep = -Infinity; private onDemandDirty = false;
   constructor(private o: ExternalOptions) { this.nowMs = o.nowMs ?? Date.now; }
   private get crankMs() { return this.o.crankMs ?? 5_000; }
   private log(m: string) { this.o.log?.(m); }
@@ -312,7 +347,7 @@ export class ExternalPriceSource {
       if (!force && this.dropped.has(p.pool)) continue;
       if (!force && (this.lowLiq.get(p.pool) ?? 0) > this.nowMs()) continue;
       if (force) this.configured.add(p.pool);
-      if (!force && this.pools.size >= (this.o.max ?? 50)) break;
+      if (!force && this.pools.size - this.onDemand.size >= (this.o.max ?? 50)) break;
       this.pools.set(p.pool, { pool: p.pool, label: p.symbol ? { symbol: clean(p.symbol, 12), name: clean(p.name ?? p.symbol, 32) } : undefined, ring: new TwapRing(), lastAttemptMs: -Infinity, status: { state: "pending" }, ...(p.createdMs ? { createdMs: p.createdMs } : {}) });
       n++;
     }
@@ -320,6 +355,14 @@ export class ExternalPriceSource {
   }
   has(mint: string): boolean { return this.byMint.has(mint); }
   poolCount(): number { return this.pools.size; }
+  /** Removes a pool and everything that points at it (market, mint index, on-demand record). */
+  private drop(pool: string) {
+    const s = this.pools.get(pool);
+    this.pools.delete(pool);
+    if (s?.meta && this.byMint.get(s.meta.baseMint) === pool) this.byMint.delete(s.meta.baseMint);
+    if (this.onDemand.delete(pool)) this.onDemandDirty = true;
+  }
+  private exposedMints(): Set<string> { try { return new Set(this.o.exposure?.() ?? []); } catch { return new Set(); } }
 
   /** Runs `fn` after every earlier sampling run, so a crank and an API read never interleave their RPC reads. */
   private serial<T>(fn: () => Promise<T>): Promise<T> { const p = this.chain.then(fn, fn); this.chain = p.catch(() => undefined); return p; }
@@ -345,13 +388,7 @@ export class ExternalPriceSource {
       try { accts = await this.read(next.flatMap(({ dp }) => [dp.baseVault, dp.quoteVault, dp.baseMint])); } catch (e) { for (const { s } of next) this.reject(s, "rpc_error", now, (e as Error).message); continue; }
       next.forEach(({ s, dp }, k) => {
         try {
-          const [bv, qv, mint] = [accts[k * 3], accts[k * 3 + 1], accts[k * 3 + 2]];
-          if (!bv || !qv || !mint) throw new PoolReject("vault_missing", "a vault or the base mint account does not exist");
-          if (!TOKEN_PROGRAMS.has(mint.owner)) throw new PoolReject("no_decimals", "base mint is not owned by a token program");
-          const decimals = decodeMintDecimals(mint.data);
-          if (dp.baseDecimals !== null && dp.baseDecimals !== decimals) throw new PoolReject("no_decimals", "pool and mint disagree about decimals");
-          this.checkVault(bv, dp.baseMint); this.checkVault(qv, dp.quoteMint);
-          if (dp.baseMint === dp.quoteMint || dp.baseVault === dp.quoteVault) throw new PoolReject("bad_pool_data", "pool sides coincide");
+          const decimals = this.checkStatic(dp, accts[k * 3], accts[k * 3 + 1], accts[k * 3 + 2]);
           s.meta = { venue: dp.venue, baseMint: dp.baseMint, quoteMint: dp.quoteMint, baseVault: dp.baseVault, quoteVault: dp.quoteVault, decimals };
           s.rejected = undefined;
           const owner = this.byMint.get(dp.baseMint);
@@ -362,12 +399,37 @@ export class ExternalPriceSource {
       });
     }
   }
+  /** The vaults and the base mint of a decoded pool, checked; returns the token's decimals. */
+  private checkStatic(dp: DecodedPool, bv: Acct | null, qv: Acct | null, mint: Acct | null): number {
+    if (!bv || !qv || !mint) throw new PoolReject("vault_missing", "a vault or the base mint account does not exist");
+    if (!TOKEN_PROGRAMS.has(mint.owner)) throw new PoolReject("no_decimals", "base mint is not owned by a token program");
+    const decimals = decodeMintDecimals(mint.data);
+    if (dp.baseDecimals !== null && dp.baseDecimals !== decimals) throw new PoolReject("no_decimals", "pool and mint disagree about decimals");
+    this.checkVault(bv, dp.baseMint); this.checkVault(qv, dp.quoteMint);
+    if (dp.baseMint === dp.quoteMint || dp.baseVault === dp.quoteVault) throw new PoolReject("bad_pool_data", "pool sides coincide");
+    return decimals;
+  }
+  /** What a decoded pool and its two vault balances say: real SOL liquidity, token reserve and the Q64 spot (lamports per raw token). */
+  private readings(dp: DecodedPool, bBal: bigint, qBal: bigint): { sol: bigint; tokens: bigint; spot: bigint } {
+    const tokens = netOfFees(bBal, dp.baseFees), sol = netOfFees(qBal, dp.quoteFees); // sol: real liquidity (caps)
+    if (dp.spotQ64 !== undefined) { // Meteora DAMM v2 / DLMM: the pool's own price, not its vault ratio
+      if (dp.spotQ64 <= 0n || sol <= 0n) throw new PoolReject("empty_pool", "the pool's price or SOL reserve is not positive");
+      return { sol, tokens, spot: dp.spotQ64 };
+    }
+    const priceSol = dp.quotePriceAdjust === 0n ? sol : qBal + dp.quotePriceAdjust; // PumpSwap prices on vault + virtual_quote_reserves
+    if (priceSol <= 0n) throw new PoolReject("empty_pool", "the pool's pricing reserve is not positive");
+    const priceTokens = dp.basePriceAdjust ? bBal + dp.basePriceAdjust : tokens; // a reversed PumpSwap pool: virtual reserves on the token side
+    if (priceTokens <= 0n) throw new PoolReject("empty_pool", "the pool's pricing reserve is not positive");
+    const spot = spotFromReserves(priceSol, priceTokens);
+    if (spot === null) throw new PoolReject("empty_pool", "a reserve is empty");
+    return { sol, tokens, spot };
+  }
   private reject(s: PoolState, code: string, now: number, detail?: string) {
     s.rejected = { code, atMs: now };
     // A discovered pool that can never work here (e.g. GeckoTerminal's "raydium" list mixes AMM v4 pools in with CP-Swap ones) is dropped, so it
     // does not hold one of the `max` slots. Configured pools stay and keep retrying; a pool that was never resolved has no market or positions.
     if (!s.meta && !this.configured.has(s.pool) && PERMANENT_REJECTS.has(code)) {
-      this.pools.delete(s.pool); this.dropped.add(s.pool);
+      this.drop(s.pool); this.dropped.add(s.pool);
       this.log(`[paper] external pool ${s.pool.slice(0, 8)}…: dropped (${code}${detail ? `: ${detail}` : ""})`);
       this.refill();
       return;
@@ -384,7 +446,10 @@ export class ExternalPriceSource {
     let dp: DecodedPool;
     if (a.owner === PUMPSWAP_PROGRAM) dp = decodePumpSwapPool(a.data);
     else if (a.owner === RAYDIUM_CPMM_MAINNET) dp = decodeCpSwapPool(a.data);
-    else throw new PoolReject("wrong_owner", "account is not owned by PumpSwap or Raydium CP-Swap");
+    else if (a.owner === RAYDIUM_AMM_V4_PROGRAM) dp = decodeRaydiumAmmV4Pool(a.data);
+    else if (a.owner === METEORA_DAMM_V2_PROGRAM) dp = decodeDammV2Pool(a.data);
+    else if (a.owner === METEORA_DLMM_PROGRAM) dp = decodeDlmmPool(a.data);
+    else throw new PoolReject("wrong_owner", "account is not owned by a supported venue (PumpSwap, Raydium CP-Swap / AMM v4, Meteora DAMM v2 / DLMM)");
     // Some PumpSwap pools hold WSOL as the BASE and the token as the quote (GeckoTerminal still lists them as "X / SOL"; the busiest new coins on
     // 2 Dec 2026 were all like this). Normalise them so "base" is always the token and "quote" always WSOL; their virtual reserves and fees are on the
     // token side then (pump-swap-sdk: virtual_quote_reserves and protocol/creator fees are in quote units).
@@ -415,13 +480,14 @@ export class ExternalPriceSource {
     const ready = due.filter((s) => s.meta);
     for (let i = 0; i < ready.length; i += CHUNK_POOLS) {
       const chunk = ready.slice(i, i + CHUNK_POOLS), t = this.nowMs();
+      const exposedNow = this.o.exposure ? this.exposedMints() : new Set<string>();
       let infos: ({ data: Uint8Array; owner: string } | null)[];
       try { infos = await this.read(chunk.flatMap((s) => [s.pool, s.meta!.baseVault, s.meta!.quoteVault])); } catch (e) { for (const s of chunk) this.fail(s, "rpc_error", (e as Error).message); continue; }
       chunk.forEach((s, k) => {
         try { this.sampleOne(s, infos[k * 3], infos[k * 3 + 1], infos[k * 3 + 2], t); } catch (e) {
-          if (e instanceof PoolReject && e.code === "low_liquidity" && !this.configured.has(s.pool)) {
+          if (e instanceof PoolReject && e.code === "low_liquidity" && !this.configured.has(s.pool) && !exposedNow.has(s.meta?.baseMint ?? "")) { // a pool somebody is exposed to is never dropped (it goes unavailable instead)
             // Too thin to trade against: free the slot, retry after LOW_LIQ_RETRY_MS, and run discovery again soon to fill it.
-            this.pools.delete(s.pool); this.lowLiq.set(s.pool, t + LOW_LIQ_RETRY_MS);
+            this.drop(s.pool); this.lowLiq.set(s.pool, t + LOW_LIQ_RETRY_MS);
             this.lastDiscovery = Math.min(this.lastDiscovery, t - (this.o.discoveryMs ?? 6 * 3_600_000) + 120_000);
             this.log(`[paper] external pool ${s.pool.slice(0, 8)}…: dropped for now (${e.message})`);
             this.refill();
@@ -439,15 +505,10 @@ export class ExternalPriceSource {
     if (!bv || !qv) throw new PoolReject("vault_missing", "a vault account does not exist");
     this.checkVault(bv, m.baseMint); this.checkVault(qv, m.quoteMint);
     const qBal = decodeTokenAccount(qv.data).amount, bBal = decodeTokenAccount(bv.data).amount;
-    const tokens = netOfFees(bBal, dp.baseFees), sol = netOfFees(qBal, dp.quoteFees); // sol: real liquidity (caps)
     const floor = this.o.minLiqLamports ?? 0n;
-    if (floor > 0n && sol < floor && !this.configured.has(s.pool)) throw new PoolReject("low_liquidity", `${Number(sol / 1_000_000n) / 1000} SOL of real liquidity, under the ${Number(floor / 1_000_000n) / 1000} SOL floor`);
-    const priceSol = dp.quotePriceAdjust === 0n ? sol : qBal + dp.quotePriceAdjust; // PumpSwap prices on vault + virtual_quote_reserves
-    if (priceSol <= 0n) throw new PoolReject("empty_pool", "the pool's pricing reserve is not positive");
-    const priceTokens = dp.basePriceAdjust ? bBal + dp.basePriceAdjust : tokens; // a reversed PumpSwap pool: virtual reserves on the token side
-    if (priceTokens <= 0n) throw new PoolReject("empty_pool", "the pool's pricing reserve is not positive");
-    const spot = spotFromReserves(priceSol, priceTokens);
-    if (spot === null) throw new PoolReject("empty_pool", "a reserve is empty");
+    const netSol = netOfFees(qBal, dp.quoteFees);
+    if (floor > 0n && netSol < floor && !this.configured.has(s.pool)) throw new PoolReject("low_liquidity", `${Number(netSol / 1_000_000n) / 1000} SOL of real liquidity, under the ${Number(floor / 1_000_000n) / 1000} SOL floor`);
+    const { sol, tokens, spot } = this.readings(dp, bBal, qBal);
     const last = s.ring.lastMs;
     if (last !== null && t - last > 2 * this.crankMs) s.ring.clear(); // a gap in the history: warm up again
     s.ring.add(t, spot);
@@ -467,8 +528,91 @@ export class ExternalPriceSource {
     const sym = s.label?.symbol || m.baseMint.slice(0, 4), name = s.label?.name || sym;
     return {
       mint: m.baseMint, curve: s.pool, creator: "", name, symbol: sym, createdSlot: 0n, createdTs: 0n, complete: false, migrated: false,
-      virtualSol: l.sol, virtualTokens: l.tokens, view, curveTwapQ64: view.twap, external: { venue: m.venue, pool: s.pool, decimals: m.decimals, ...(s.createdMs ? { createdMs: s.createdMs } : {}) },
+      virtualSol: l.sol, virtualTokens: l.tokens, view, curveTwapQ64: view.twap, external: { venue: m.venue, pool: s.pool, decimals: m.decimals, ...(s.createdMs ? { createdMs: s.createdMs } : {}), ...(warming ? { warmEtaSec: this.etaSec(s) } : {}), ...(this.onDemand.has(s.pool) ? { onDemand: true } : {}) },
     };
+  }
+
+  /** Seconds until a pool's TWAP window is full (0 when it is). */
+  private etaSec(s: PoolState): number { const tw = s.ring.twap(); return Math.max(0, Math.ceil((WINDOW_MS - (tw ? tw[1] : 0)) / 1000)); }
+
+  // ---- on-demand pools: coins a user searched for ----------------------------------------------------------------
+  /**
+   * Reads a pool once, with every check the tracked pools get, WITHOUT tracking it: the venue, the token, its decimals, the real SOL liquidity
+   * (vault balance net of fees) and the spot. Throws PoolReject for anything that cannot be trusted. Used by the resolve endpoint.
+   */
+  inspect(pool: string): Promise<PoolInspection> {
+    return this.serial(async () => {
+      if (!isPoolAddress(pool)) throw new PoolReject("bad_pool_data", "not a pool address");
+      const [pa] = await this.read([pool]);
+      const dp = this.decodeOwned(pa);
+      const [bv, qv, mint] = await this.read([dp.baseVault, dp.quoteVault, dp.baseMint]);
+      const decimals = this.checkStatic(dp, bv, qv, mint);
+      const r = this.readings(dp, decodeTokenAccount(bv!.data).amount, decodeTokenAccount(qv!.data).amount);
+      return { pool, venue: dp.venue, baseMint: dp.baseMint, decimals, solLamports: r.sol, tokenUnits: r.tokens, spotQ64: r.spot };
+    });
+  }
+  /** On-demand pools right now. */
+  onDemandCount(): number { return this.onDemand.size; }
+  isOnDemand(mint: string): boolean { const p = this.byMint.get(mint); return !!p && this.onDemand.has(p); }
+  /**
+   * Starts tracking a pool a user asked for. "added": new; "exists": already tracked (an on-demand one is marked used now); "full": the cap of
+   * on-demand pools is reached (nothing is evicted to make room). The pool is sampled by the next crank, or at once with `sampleNow`.
+   */
+  addOnDemand(p: { pool: string; symbol?: string; name?: string; createdMs?: number }, usedMs = this.nowMs()): "added" | "exists" | "full" {
+    if (!isPoolAddress(p.pool)) return "full";
+    const have = this.pools.get(p.pool);
+    if (have) { const r = this.onDemand.get(p.pool); if (r) { r.usedMs = usedMs; this.onDemandDirty = true; } return "exists"; }
+    if (this.onDemand.size >= (this.o.onDemandMax ?? 100) || this.pools.size >= MAX_POOLS + (this.o.onDemandMax ?? 100)) return "full";
+    this.dropped.delete(p.pool); this.lowLiq.delete(p.pool);
+    this.pools.set(p.pool, { pool: p.pool, label: p.symbol ? { symbol: clean(p.symbol, 12), name: clean(p.name ?? p.symbol, 32) } : undefined, ring: new TwapRing(), lastAttemptMs: -Infinity, status: { state: "pending" }, ...(p.createdMs ? { createdMs: p.createdMs } : {}) });
+    this.onDemand.set(p.pool, { usedMs }); this.onDemandDirty = true;
+    return "added";
+  }
+  /** Re-adds the on-demand pools saved before a restart (bounded, validated). */
+  restoreOnDemand(list: OnDemandRecord[]): number {
+    let n = 0;
+    for (const r of list.slice(0, this.o.onDemandMax ?? 100)) if (r && typeof r.usedMs === "number" && this.addOnDemand(r, r.usedMs) === "added") n++;
+    return n;
+  }
+  /** A trade or a search just used this market: it is not idle. */
+  touch(mint: string) { const p = this.byMint.get(mint); const r = p ? this.onDemand.get(p) : undefined; if (r) { r.usedMs = this.nowMs(); this.onDemandDirty = true; } }
+  /** Samples one pool now (resolving it first), like a crank would, and says where it stands. */
+  async sampleNow(pool: string): Promise<{ state: PoolState["status"]["state"]; reason: string | null; etaSec: number } | null> {
+    const s = this.pools.get(pool);
+    if (!s) return null;
+    s.lastAttemptMs = -Infinity;
+    await this.serial(() => this.sampleBatch([s]));
+    const live = this.pools.get(pool);
+    return live ? { state: live.status.state, reason: live.status.reason ?? null, etaSec: this.etaSec(live) } : null;
+  }
+  /** Where a tracked market stands (null when no pool serves this mint). */
+  stateOf(mint: string): { pool: string; state: PoolState["status"]["state"]; reason: string | null; etaSec: number; onDemand: boolean } | null {
+    const p = this.byMint.get(mint), s = p ? this.pools.get(p) : undefined;
+    return s ? { pool: s.pool, state: s.status.state, reason: s.status.reason ?? null, etaSec: this.etaSec(s), onDemand: this.onDemand.has(s.pool) } : null;
+  }
+  /** The mints of on-demand pools evicted since the last call (the price cache forgets them). */
+  takeEvicted(): string[] { const e = this.evicted; this.evicted = []; return e; }
+  /** Evicts idle on-demand pools and reports changes; once a minute. Pools with exposure are marked used, so they are never evicted. */
+  private sweep() {
+    const now = this.nowMs();
+    if (now - this.lastSweep < SWEEP_MS) return;
+    this.lastSweep = now;
+    if (this.onDemand.size) {
+      const exposed = this.exposedMints();
+      for (const [pool, rec] of [...this.onDemand]) {
+        const mint = this.pools.get(pool)?.meta?.baseMint;
+        if (mint && exposed.has(mint)) { rec.usedMs = now; continue; }
+        if (now - rec.usedMs > (this.o.onDemandIdleMs ?? 24 * 3_600_000)) {
+          this.drop(pool);
+          if (mint) this.evicted.push(mint);
+          this.log(`[paper] external pool ${pool.slice(0, 8)}…: on-demand pool evicted after ${Math.round((now - rec.usedMs) / 3_600_000)} h without trades`);
+        }
+      }
+    }
+    if (this.onDemandDirty && this.o.onDemandChange) {
+      this.onDemandDirty = false;
+      try { this.o.onDemandChange([...this.onDemand].map(([pool, r]) => { const s = this.pools.get(pool); return { pool, usedMs: r.usedMs, ...(s?.label ? { symbol: s.label.symbol, name: s.label.name } : {}), ...(s?.createdMs ? { createdMs: s.createdMs } : {}) }; })); } catch (e) { this.log(`[paper] external: saving on-demand pools failed: ${(e as Error).message}`); }
+    }
   }
 
   /** The pools that have a price now (as listed quotes). */
@@ -486,6 +630,7 @@ export class ExternalPriceSource {
   /** One crank's sampling of every pool, and discovery when due. Never throws. */
   async tick(): Promise<void> {
     this.maybeDiscover();
+    this.sweep();
     const states = [...this.pools.values()];
     if (states.length) await this.serial(() => this.sampleBatch(states)).catch((e) => this.log(`[paper] external sampling failed: ${(e as Error).message}`));
   }
@@ -505,7 +650,7 @@ export class ExternalPriceSource {
     return {
       enabled: true as const, pools: [...this.pools.values()].slice(0, MAX_POOLS).map((s) => {
         const cov = s.ring.twap();
-        return { pool: s.pool, venue: s.meta?.venue ?? null, mint: s.meta?.baseMint ?? null, symbol: s.label?.symbol ?? null, state: s.status.state, reason: s.status.reason ?? null,
+        return { pool: s.pool, onDemand: this.onDemand.has(s.pool), venue: s.meta?.venue ?? null, mint: s.meta?.baseMint ?? null, symbol: s.label?.symbol ?? null, state: s.status.state, reason: s.status.reason ?? null,
           sampleAgeMs: s.last ? now - s.last.tMs : null, coveredSec: cov ? Math.floor(cov[1] / 1000) : 0 };
       }),
     };
@@ -536,4 +681,5 @@ export class CompositePriceSource implements PriceSource {
   solUsd(): Promise<SolUsd | null> { return this.primary.solUsd(); }
   async tick(): Promise<void> { await this.ext.tick(); }
   status() { return this.ext.status(); }
+  evicted(): string[] { return this.ext.takeEvicted(); }
 }
