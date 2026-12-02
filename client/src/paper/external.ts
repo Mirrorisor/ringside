@@ -101,6 +101,8 @@ export interface DecodedPool {
    * vault balance - protocolFees - creatorFees is liquidity".
    */
   quotePriceAdjust: bigint;
+  /** Signed amount added to the TOKEN vault balance to price the pool: a reversed PumpSwap pool (WSOL as base) carries its virtual reserves on the token side. */
+  basePriceAdjust?: bigint;
 }
 export function decodePumpSwapPool(d: Uint8Array): DecodedPool {
   if (d.length < 203 || !hasDisc(d, PUMPSWAP_POOL_DISC)) throw new PoolReject("bad_pool_data", "not a PumpSwap pool account");
@@ -252,7 +254,7 @@ export async function discoverExternalPools(o: { minLiqUsd: number; max: number;
       }
     }
   }
-  return pickPools(all, { max: Math.min(o.max, MAX_POOLS), minVolumeUsd: o.minVolumeUsd });
+  return pickPools(all, { max: Math.min(o.max * 3, MAX_POOLS), minVolumeUsd: o.minVolumeUsd }); // 3x the slots: the source tracks at most `max` and refills from the rest as pools drop
 }
 
 // ---- the price source --------------------------------------------------------------------------------------------
@@ -290,6 +292,9 @@ export class ExternalPriceSource {
   private dropped = new Set<string>();
   /** Discovered pools dropped for low on-chain liquidity, with when they may be re-added. */
   private lowLiq = new Map<string, number>();
+  /** The last discovery's candidates, best first: a slot freed by a drop is refilled from here at once instead of at the next discovery. */
+  private candidates: { pool: string; symbol?: string; name?: string; createdMs?: number }[] = [];
+  private refill() { if (this.candidates.length) this.addPools(this.candidates); }
   private configured = new Set<string>();
   private byMint = new Map<string, string>();
   private nowMs: () => number;
@@ -364,6 +369,7 @@ export class ExternalPriceSource {
     if (!s.meta && !this.configured.has(s.pool) && PERMANENT_REJECTS.has(code)) {
       this.pools.delete(s.pool); this.dropped.add(s.pool);
       this.log(`[paper] external pool ${s.pool.slice(0, 8)}…: dropped (${code}${detail ? `: ${detail}` : ""})`);
+      this.refill();
       return;
     }
     this.fail(s, code, detail);
@@ -379,6 +385,13 @@ export class ExternalPriceSource {
     if (a.owner === PUMPSWAP_PROGRAM) dp = decodePumpSwapPool(a.data);
     else if (a.owner === RAYDIUM_CPMM_MAINNET) dp = decodeCpSwapPool(a.data);
     else throw new PoolReject("wrong_owner", "account is not owned by PumpSwap or Raydium CP-Swap");
+    // Some PumpSwap pools hold WSOL as the BASE and the token as the quote (GeckoTerminal still lists them as "X / SOL"; the busiest new coins on
+    // 2 Dec 2026 were all like this). Normalise them so "base" is always the token and "quote" always WSOL; their virtual reserves and fees are on the
+    // token side then (pump-swap-sdk: virtual_quote_reserves and protocol/creator fees are in quote units).
+    if (dp.venue === "pumpswap" && dp.baseMint === WSOL && dp.quoteMint !== WSOL) {
+      dp = { venue: dp.venue, baseMint: dp.quoteMint, quoteMint: WSOL, baseVault: dp.quoteVault, quoteVault: dp.baseVault, baseDecimals: dp.quoteDecimals, quoteDecimals: dp.baseDecimals,
+        baseFees: dp.quoteFees, quoteFees: dp.baseFees, quotePriceAdjust: 0n, basePriceAdjust: dp.quotePriceAdjust };
+    }
     if (dp.quoteMint !== WSOL) throw new PoolReject("quote_not_sol", "pool is not quoted in wrapped SOL");
     if (dp.baseMint === WSOL) throw new PoolReject("quote_not_sol", "base token is wrapped SOL");
     return dp;
@@ -411,6 +424,7 @@ export class ExternalPriceSource {
             this.pools.delete(s.pool); this.lowLiq.set(s.pool, t + LOW_LIQ_RETRY_MS);
             this.lastDiscovery = Math.min(this.lastDiscovery, t - (this.o.discoveryMs ?? 6 * 3_600_000) + 120_000);
             this.log(`[paper] external pool ${s.pool.slice(0, 8)}…: dropped for now (${e.message})`);
+            this.refill();
             return;
           }
           this.fail(s, e instanceof PoolReject ? e.code : "bad_pool_data", (e as Error).message);
@@ -424,13 +438,15 @@ export class ExternalPriceSource {
     if (dp.venue !== m.venue || dp.baseMint !== m.baseMint || dp.baseVault !== m.baseVault || dp.quoteVault !== m.quoteVault) throw new PoolReject("pool_changed", "pool no longer matches what was verified");
     if (!bv || !qv) throw new PoolReject("vault_missing", "a vault account does not exist");
     this.checkVault(bv, m.baseMint); this.checkVault(qv, m.quoteMint);
-    const qBal = decodeTokenAccount(qv.data).amount;
-    const tokens = netOfFees(decodeTokenAccount(bv.data).amount, dp.baseFees), sol = netOfFees(qBal, dp.quoteFees); // sol: real liquidity (caps)
+    const qBal = decodeTokenAccount(qv.data).amount, bBal = decodeTokenAccount(bv.data).amount;
+    const tokens = netOfFees(bBal, dp.baseFees), sol = netOfFees(qBal, dp.quoteFees); // sol: real liquidity (caps)
     const floor = this.o.minLiqLamports ?? 0n;
     if (floor > 0n && sol < floor && !this.configured.has(s.pool)) throw new PoolReject("low_liquidity", `${Number(sol / 1_000_000n) / 1000} SOL of real liquidity, under the ${Number(floor / 1_000_000n) / 1000} SOL floor`);
     const priceSol = dp.quotePriceAdjust === 0n ? sol : qBal + dp.quotePriceAdjust; // PumpSwap prices on vault + virtual_quote_reserves
     if (priceSol <= 0n) throw new PoolReject("empty_pool", "the pool's pricing reserve is not positive");
-    const spot = spotFromReserves(priceSol, tokens);
+    const priceTokens = dp.basePriceAdjust ? bBal + dp.basePriceAdjust : tokens; // a reversed PumpSwap pool: virtual reserves on the token side
+    if (priceTokens <= 0n) throw new PoolReject("empty_pool", "the pool's pricing reserve is not positive");
+    const spot = spotFromReserves(priceSol, priceTokens);
     if (spot === null) throw new PoolReject("empty_pool", "a reserve is empty");
     const last = s.ring.lastMs;
     if (last !== null && t - last > 2 * this.crankMs) s.ring.clear(); // a gap in the history: warm up again
@@ -478,7 +494,8 @@ export class ExternalPriceSource {
     if (!this.o.discover || this.discovering || now - this.lastDiscovery < (this.o.discoveryMs ?? 6 * 3_600_000)) return;
     this.discovering = true; this.lastDiscovery = now;
     void this.o.discover().then((list) => {
-      const n = this.addPools(list.map((d) => ({ pool: d.pool, symbol: d.symbol, name: d.name, createdMs: d.createdMs })));
+      this.candidates = list.map((d) => ({ pool: d.pool, symbol: d.symbol, name: d.name, createdMs: d.createdMs }));
+      const n = this.addPools(this.candidates);
       this.log(`[paper] external discovery: ${list.length} candidate pool(s), ${n} added (${this.pools.size} tracked)`);
     }).catch((e) => this.log(`[paper] external discovery failed: ${(e as Error).message}`)).finally(() => { this.discovering = false; });
   }
