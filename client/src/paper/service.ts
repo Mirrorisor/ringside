@@ -12,6 +12,7 @@ import { initialPriceQ64, type CachedQuote, type PriceCache, type SolUsd } from 
 import { CLOSING, type AccountRow, type LimitOrderRow, type PaperStore, type PositionRow, type TradeKind, type TradeRow, type TradeTrigger } from "./store.js";
 import { DEFAULT_SEASON_DAYS, defaultSeasonConfig, listSeasons, resolveSeason, seasonWindow, type SeasonConfig } from "./seasons.js";
 import { limitCrossed, triggerHit, triggerProblem, type TriggerKind } from "./triggers.js";
+import { HISTORY_MIN, RiskTracker, gridFromCandles, type RiskAssessment } from "./volrisk.js";
 import { DEFAULT_SLIPPAGE_BPS, MAX_SLIPPAGE_BPS } from "../perps/math.js";
 
 import { PaperError } from "./errors.js";
@@ -33,12 +34,13 @@ export interface PaperConfig {
   /** Most open limit orders per wallet (10) */ maxOpenOrders: number;
   /** PAPER_ORDER_EXPIRY_SEC: default life of a limit order (7 days) */ orderExpirySec: number;
   /** PAPER_SEASON_START (unix seconds of season 0) and PAPER_SEASON_DAYS: leaderboard seasons (see seasons.ts) */ seasonStartSec: number; seasonDays: number;
+  /** PAPER_VOL_RISK: the volatility risk overlay (volrisk.ts; 0 turns it off, default on) */ volRisk: boolean;
 }
 export const DEFAULT_CONFIG: PaperConfig = {
   startUsdc: 10_000n * USDC, topupUsdc: 1_000n * USDC, topupIntervalSec: 86_400, topupBelowUsdc: 1_000n * USDC, topupMaxTotalUsdc: 20_000n * USDC,
   vaultSeedUsdc: 100_000n * USDC, minSizeUsdc: 1n * USDC, maxPositions: 20, leaderboardMinTrades: 3, capMult: 1, capScale: 1,
   triggerSlippageBps: 300, maxOpenOrders: 10, orderExpirySec: 7 * 86_400,
-  seasonStartSec: defaultSeasonConfig().startSec, seasonDays: DEFAULT_SEASON_DAYS,
+  seasonStartSec: defaultSeasonConfig().startSec, seasonDays: DEFAULT_SEASON_DAYS, volRisk: true,
 };
 /** Owner of the vault's seed shares. Not a wallet (it cannot sign in), so nobody can withdraw it. */
 /** The account size that real caps are proportioned for: a fresh mainnet coin allows about $9 per position at $150 SOL. */
@@ -130,6 +132,8 @@ export class PaperService {
   readonly history: PriceHistory;
   /** Per market, the quote fetch that was last recorded (one history tick per fresh quote). */
   private recorded = new Map<string, number>();
+  /** Volatility overlay: finished minutes' levels per market, and the last assessment per market (reused for a second, so one list request prices each market once). */
+  private riskTracker = new RiskTracker(); private riskMemo = new Map<string, { at: number; a: RiskAssessment }>();
   private tokenInfo: TokenInfoService | undefined; private hlBackfill: BackfillOptions | undefined;
   private backfilled = new Set<string>(); private backfilling = false;
   constructor(o: ServiceOptions) {
@@ -248,6 +252,44 @@ export class PaperService {
     });
   }
 
+  // ---- volatility overlay ----
+  /**
+   * The risk assessment of a market now (null with PAPER_VOL_RISK=0): the 1-minute closes of its recorded mark (history.ts) up to the current minute, the live
+   * spot as the current minute's close, and the pool's age (a Ringside curve's own creation time; an external pool's first recorded candle; none for Hyperliquid).
+   * Nothing after "now" is read. See volrisk.ts and docs/vol-risk.md.
+   */
+  private assess(q: CachedQuote, tier: number): RiskAssessment | null {
+    if (!this.cfg.volRisk) return null;
+    const mint = q.quote.mint, now = this.now(), memo = this.riskMemo.get(mint);
+    if (memo && now - memo.at < 1_000 && now >= memo.at) return memo.a;
+    const nowMin = Math.floor(now / MINUTE_MS);
+    const cs = this.history.candles(mint, (HISTORY_MIN + 2) * MINUTE_MS, now).map((c) => ({ min: Math.floor(c.t / MINUTE_MS), close: c.c }));
+    const closes = gridFromCandles(cs, nowMin, HISTORY_MIN, q.quote.view.spot > 0n ? q.quote.view.spot : undefined);
+    const a = this.riskTracker.assess(mint, nowMin, { closes, ageMin: this.poolAgeMin(q, now), tier });
+    this.riskMemo.set(mint, { at: now, a });
+    return a;
+  }
+  private poolAgeMin(q: CachedQuote, now: number): number | null {
+    const t = q.quote;
+    if (t.hl) return null;
+    if (!t.external && t.createdTs > 0n) return Math.max(0, (now / 1000 - Number(t.createdTs)) / 60);
+    const first = this.history.firstT(t.mint, 1);
+    if (first === null) return null; // never recorded yet (the crank records every market within one tick, and a new pool is still warming up): age unknown
+    if (now - first >= DAY_MS - 60 * MINUTE_MS) { const f15 = this.history.firstT(t.mint, 15); return Math.max(0, (now - (f15 ?? first)) / 60_000); } // the 24 h ring is full: the 7 d ring knows the older start
+    return Math.max(0, (now - first) / 60_000);
+  }
+  /** The view the engine prices an order from: the cached one plus the overlay's override when the market is at risk level 1 or more. */
+  private viewOf(q: CachedQuote, tier: number): PriceView {
+    const a = this.assess(q, tier);
+    return a?.override ? { ...q.quote.view, risk: a.override } : q.quote.view;
+  }
+  /** Public `risk` block of a market: level, label, plain-words reasons and the limits it implies. */
+  private riskView(q: CachedQuote, tier: number) {
+    const a = this.assess(q, tier), o = a?.override;
+    return { level: a?.level ?? 0, label: a?.label ?? "Normal", reasons: a?.reasons ?? [], enabled: this.cfg.volRisk, maxLeverage: a?.maxLeverage ?? null, feeSurchargeBps: a?.feeSurchargeBps ?? 0, capBps: a?.capBps ?? 10_000,
+      maintenanceFloorBps: o ? Number(o.maintenanceFloorBps) : null, holdLeftMin: a?.holdLeftMin ?? 0 };
+  }
+
   // ---- markets ----
   /** The market a read-only view prices from: the stored one, or a fresh one shaped like what the first trade would create. */
   private priceMarket(q: CachedQuote, m: Market | null): Market {
@@ -290,7 +332,8 @@ export class PaperService {
     const t = q.quote, clock = this.clock(q.slot);
     const dec = t.external?.decimals ?? 6, quote = quoteOf(t, m);
     const mm = this.priceMarket(q, m), tier = mm.tier;
-    const qt = E.quote(vault, mm, t.view, clock, this.capMult());
+    const view = this.viewOf(q, tier);
+    const qt = E.quote(vault, mm, view, clock, this.capMult());
     const age = this.now() - q.fetchedMs;
     const stale = age > this.cache.maxStaleMs;
     const solFresh = vault.solUsdE6 > 0n && BigInt(this.sec()) - vault.solUsdTs <= 120n;
@@ -306,7 +349,9 @@ export class PaperService {
       paper: true as const, mint: t.mint, ...this.display(t, vault), symbol: t.symbol, tier, creator: t.creator, curveComplete: t.complete, graduated: t.migrated,
       markQ64: q64str(qt.mark), spotQ64: q64str(qt.spot), twapQ64: q64str(t.view.twap), ...pf("price", qt.mark, quote, dec), ...pf("spot", qt.spot, quote, dec), quote,
       fillQ64: { openLong: q64str(qt.fill.openLong), openShort: q64str(qt.fill.openShort), closeLong: q64str(qt.fill.closeLong), closeShort: q64str(qt.fill.closeShort) },
-      limits: { maxLeverage: Number(E.effectiveMaxLeverage(tier, t.view)), maintenanceBps: Number(E.tierParams(tier).maintenanceBps), feeBps: Number(E.tierParams(tier).feeBps),
+      risk: this.riskView(q, tier),
+      limits: { maxLeverage: Number(E.effectiveMaxLeverage(tier, view)), maintenanceBps: Number(E.tierParams(tier).maintenanceBps), feeBps: Number(E.tierParams(tier).feeBps),
+        feeSurchargeBps: Number(view.risk?.feeSurchargeBps ?? 0n), maintenanceFloorBps: Number(view.risk?.maintenanceFloorBps ?? E.tierParams(tier).maintenanceBps),
         oiCap: qt.cap === null ? null : usd(qt.cap), sideCap: qt.sideCap === null ? null : usd(qt.sideCap), accountCap: qt.accountCap === null ? null : usd(qt.accountCap), skewCap: qt.skewCap === null ? null : usd(qt.skewCap) },
       oi: { long: usd(mm.oiLong), short: usd(mm.oiShort) }, fundingIndex: mm.fundingIndex.toString(),
       creatorFeesAccrued: usd(mm.creatorFees + mm.creatorFeesLocked), creatorFeesToLp: noCreator(t),
@@ -315,7 +360,7 @@ export class PaperService {
       capMult: this.cfg.capMult, capScale: this.cfg.capScale ?? 1,
       ...(t.external ? { external: true as const, venue: t.external.venue, pool: t.external.pool, decimals: t.external.decimals } : {}),
       ...(t.hl ? { hyperliquid: true as const, hl: { name: t.hl.name, maxLeverage: t.hl.maxLeverage, delisted: t.hl.delisted, openInterestUsd: usd(t.hl.oiUsd), dayNtlVlm: t.hl.dayNtlVlm } } : {}),
-      ...(wallet ? { room: this.roomView(wallet, t, vault, mm, clock) } : {}),
+      ...(wallet ? { room: this.roomView(wallet, t, vault, mm, clock, view) } : {}),
       ...this.changes(t, qt.mark),
       reasons, quoteAgeMs: age, slot: q.slot.toString(), solUsd: vault.solUsdE6 > 0n ? usd(vault.solUsdE6) : null,
     };
@@ -352,10 +397,10 @@ export class PaperService {
   /** Is this a listed market with a price read? (Anonymous detail never makes the cache read an unknown address.) */
   hasMarket(mint: string): boolean { const c = this.cache.get(mint); return !!c && c.fetchedMs > -Infinity; }
   /** What `wallet` can still open on each side here (engine `openRoom`), sizes as USDC strings. */
-  private roomView(wallet: string, t: CachedQuote["quote"], vault: Vault, mm: Market, clock: Clock) {
+  private roomView(wallet: string, t: CachedQuote["quote"], vault: Vault, mm: Market, clock: Clock, view: PriceView) {
     const one = (side: Side) => {
       const row = this.store.getPosition(wallet, t.mint, side);
-      const r = E.openRoom(vault, mm, t.view, clock, side, row?.pos.sizeUsd ?? 0n, { curveComplete: t.complete && !t.migrated, capMult: this.capMult() });
+      const r = E.openRoom(vault, mm, view, clock, side, row?.pos.sizeUsd ?? 0n, { curveComplete: t.complete && !t.migrated, capMult: this.capMult() });
       return { maxSizeUsd: usd(r.maxSizeUsd), limit: r.limit };
     };
     return { long: one(0), short: one(1) };
@@ -480,7 +525,8 @@ export class PaperService {
     const acct = this.account(wallet);
     const row = this.store.getPosition(wallet, req.mint, req.side);
     const pos: Position = row?.pos ?? E.emptyPosition(wallet, req.mint, req.side);
-    const ctx = { vault, market, pos, view: t.view, clock, curveComplete: t.complete && !t.migrated, capMult: this.capMult(), creatorFeesToLp: noCreator(t) };
+    const view = this.viewOf(q, market.tier);
+    const ctx = { vault, market, pos, view, clock, curveComplete: t.complete && !t.migrated, capMult: this.capMult(), creatorFeesToLp: noCreator(t) };
     let basis = row?.basis ?? 0n;
     const entryBefore = pos.entryPriceQ64; // the engine resets / averages the position in place
     const acc = o.acc ?? this.acceptable(req, !closing, req.side);
@@ -496,7 +542,7 @@ export class PaperService {
       if (!row && this.store.positionCount(wallet) >= this.cfg.maxPositions) throw err(409, "too_many_positions", `At most ${this.cfg.maxPositions} open positions.`);
       collateralIn = collateral;
       if (req.stopLossQ64 != null || req.takeProfitQ64 != null) {
-        const mark0 = E.quote(vault, market, t.view, clock, this.capMult()).mark;
+        const mark0 = E.quote(vault, market, view, clock, this.capMult()).mark;
         const check = (kind: TriggerKind, v: bigint | null | undefined): bigint | null => {
           if (v === null || v === undefined) return null;
           const why = triggerProblem(req.side, kind, v, [mark0]);
@@ -507,7 +553,13 @@ export class PaperService {
         };
         sl = check("sl", req.stopLossQ64); tp = check("tp", req.takeProfitQ64);
       }
-      res = E.increasePosition(ctx, { side: req.side, collateral, sizeUsd: size, acceptablePriceQ64: acc });
+      try { res = E.increasePosition(ctx, { side: req.side, collateral, sizeUsd: size, acceptablePriceQ64: acc }); } catch (e) {
+        // say why when the overlay is what tightened the limit
+        if (e instanceof EngineError && view.risk && (e.code === "Leverage" || e.code === "OiCap" || e.code === "AccountCap" || e.code === "SkewCap")) {
+          throw new EngineError(e.code, `Refused: ${e.code}. Volatility limits are active on this market (risk level ${view.risk.level}: max ${view.risk.maxLeverage}x, caps at ${Number(view.risk.capBps) / 100}% of normal, open fee +${Number(view.risk.feeSurchargeBps) / 100}%).`);
+        }
+        throw e;
+      }
     } else {
       if (!row) throw err(404, "no_position", "No open position in this market.");
       res = req.action === "close" ? E.closePosition(ctx, { acceptablePriceQ64: acc }) : E.reducePosition(ctx, { sizeUsd: req.sizeUsd ?? 0n, acceptablePriceQ64: acc });
@@ -575,9 +627,9 @@ export class PaperService {
     const row = this.store.getPosition(wallet, req.mint, req.side);
     if (!row && this.store.positionCount(wallet) >= this.cfg.maxPositions) throw err(409, "too_many_positions", `At most ${this.cfg.maxPositions} open positions.`);
     // Leverage as the engine will check it at the fill (fee comes out of the collateral).
-    const tp = E.tierParams(market.tier), fee = E.mulBps(size, tp.feeBps), maxLev = E.effectiveMaxLeverage(market.tier, t.view);
+    const view = this.viewOf(q, market.tier), fee = E.mulBps(size, E.openFeeBps(market.tier, view)), maxLev = E.effectiveMaxLeverage(market.tier, view);
     if (((row?.pos.collateral ?? 0n) + collateral - fee) * maxLev < (row?.pos.sizeUsd ?? 0n) + size) throw err(409, "leverage", `Above the ${maxLev}x leverage limit for this market.`);
-    const mark = E.quote(vault, market, t.view, clock, this.capMult()).mark;
+    const mark = E.quote(vault, market, view, clock, this.capMult()).mark;
     const sl = req.stopLossQ64 ?? null, tpx = req.takeProfitQ64 ?? null;
     for (const [kind, v] of [["sl", sl], ["tp", tpx]] as const) {
       if (v === null) continue;
@@ -778,7 +830,7 @@ export class PaperService {
     let market: Market | null = null;
     try { market = this.market(q, orders.length > 0); } catch (e) { if (!(e instanceof PaperError)) throw e; for (const o of orders) this.store.setOrderReason(o.id, e.code, this.sec()); }
     if (!market) return;
-    const view = q.quote.view, clock = this.clock(q.slot), t0 = this.sec();
+    const view = this.viewOf(q, market.tier), clock = this.clock(q.slot), t0 = this.sec();
     E.crankMarket(vault, market, view, clock, this.capMult());
     const rows = new Map(this.store.positionsIn(market.mint).map((r) => [`${r.pos.owner}:${r.pos.side}`, r]));
     const ctx = (p: Position) => ({ vault, market, pos: p, view, clock, curveComplete: q.quote.complete && !q.quote.migrated, capMult: this.capMult(), creatorFeesToLp: noCreator(q.quote) });

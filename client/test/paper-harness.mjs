@@ -7,7 +7,7 @@ import { PaperStore } from "../dist/paper/store.js";
 import { PaperService, usd, parseUsdc } from "../dist/paper/service.js";
 import { createPaperHandler } from "../dist/paper/routes.js";
 // These tests were written for $10,000 accounts; pin those sizes so they do not depend on the production default ($500).
-export const LEGACY = { startUsdc: 10_000_000_000n, topupUsdc: 1_000_000_000n, topupBelowUsdc: 1_000_000_000n, topupMaxTotalUsdc: 20_000_000_000n };
+export const LEGACY = { startUsdc: 10_000_000_000n, topupUsdc: 1_000_000_000n, topupBelowUsdc: 1_000_000_000n, topupMaxTotalUsdc: 20_000_000_000n, volRisk: false };
 import { PriceCache } from "../dist/paper/prices.js";
 
 const SECRET = "s".repeat(40), DOMAIN = "app.ringside.test";

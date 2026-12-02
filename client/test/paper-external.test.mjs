@@ -370,7 +370,7 @@ async function paperWorld({ pools = [], ringsideTokens = [] } = {}) {
   };
   const cache = new PriceCache(new CompositePriceSource(primary, ext), { nowMs: () => w.now, fullRefreshMs: 1 });
   const store = new SocialStore(":memory:");
-  const svc = new PaperService({ store: new PaperStore(store), cache, now: () => w.now, network: "mainnet", config: { startUsdc: 10_000_000_000n, topupBelowUsdc: 1_000_000_000n, topupUsdc: 1_000_000_000n, topupMaxTotalUsdc: 20_000_000_000n } });
+  const svc = new PaperService({ store: new PaperStore(store), cache, now: () => w.now, network: "mainnet", config: { volRisk: false, startUsdc: 10_000_000_000n, topupBelowUsdc: 1_000_000_000n, topupUsdc: 1_000_000_000n, topupMaxTotalUsdc: 20_000_000_000n } });
   const server = createSocialServer({ store, secret: "s".repeat(40), domain: "app.ringside.test", now: () => w.now, ipRateLimit: false, authRateLimit: false, userRateLimit: false, paperWriteRateLimit: false, corsOrigins: ["https://app.ringside.test"], paper: createPaperHandler(svc) });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${server.address().port}`;

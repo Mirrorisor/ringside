@@ -953,3 +953,70 @@ test("fonts: Inter is served from our own origin (woff2 under /assets) and no re
   assert.equal(/googleapis|gstatic/.test(html), false, "the page markup names no Google host");
   await finish();
 });
+
+// -------------------------------------------------------------------------------------------------------------------
+// Volatility risk overlay (PAPER_VOL_RISK on): a market that rose ~80% in the last hour shows the badge, the slider stops at the overlay's max leverage, and the
+// whole ticket fits a 390px phone. The page is the real app; the history of POOLY (an external pool, tier 1: normally 5x) is backfilled with the ramp.
+const Qx = (x) => (BigInt(Math.round(x * 1e6)) * (1n << 56n)) / 1_000_000n;
+async function volatileStack(session = {}) {
+  await s.ctx.close(); await stack.close();
+  stack = await startStack(app, { config: { volRisk: true } });
+  const now = stack.now(), mint = stack.mints.external, first = stack.svc.history.firstT(mint, 1), cs = [];
+  for (let t = Math.floor((now - 180 * 60_000) / 60_000) * 60_000; t < first; t += 60_000) {
+    const ago = (now - t) / 60_000, x = ago >= 66 ? 55 : 55 + (45 * (66 - ago)) / 60; // flat at 55, then a ramp to 100 six minutes ago
+    cs.push({ t, o: Qx(x), h: Qx(x), l: Qx(x), c: Qx(x) });
+  }
+  assert.ok(stack.svc.history.backfill(mint, 1, cs) > 100);
+  s = await newSession(browser, stack, newWallet(), session);
+}
+test("volatility overlay: a +80% hour shows the badge with its reasons, the leverage slider stops at 3x and the preview uses the higher maintenance", async () => {
+  await volatileStack();
+  const { page } = s;
+  await signIn();
+  await pick("POOLY", "POOLY");
+  const badge = page.locator("#pRisk");
+  await badge.waitFor({ state: "visible", timeout: TMO });
+  assert.equal((await badge.locator("summary").innerText()).replace(/^\W+/, ""), "Volatile · max 3x · fees +0.30%");
+  await badge.locator("summary").click();
+  const why = await badge.locator("li").allInnerTexts();
+  assert.ok(why.some((r) => /^\+\d+% in the last hour$/.test(r)), why.join(" | "));
+  assert.ok(why.some((r) => /^pool is .* old/.test(r)), why.join(" | "));
+  assert.equal(await page.locator("#pLev").getAttribute("max"), "3", "the slider's top is the overlay's max leverage");
+  await setLev(5);
+  assert.equal(await page.locator("#pLev").inputValue(), "3");
+  assert.match(await page.locator("#paperTicket .mview").innerText(), /Tier 1 max 3x · fee 0\.45%/);
+  await page.locator("#pCol").fill("60"); // 3x = ~178, under the overlay's account cap of $210
+  const sum = page.locator("#paperTicket .rows.sum");
+  await page.waitForFunction(() => /\((22|23)\.\d% away\)/.test(document.querySelector("#paperTicket .rows.sum")?.textContent ?? ""), null, { timeout: TMO }); // 1/3 - 10.5% maintenance
+  assert.match(await sum.innerText(), /0\.80 USDC/, "fee = 178 x 0.45%");
+  await page.getByRole("button", { name: /^Long POOLY 3x$/ }).click();
+  await status(/Filled \(paper\)/);
+  // a calm market (BTC, a major) has no badge, and the list tags only the volatile one
+  await pick("BTC", "BTC");
+  await page.locator("#pPrice").getByText(/\$65,000/).waitFor({ timeout: TMO });
+  await page.locator("#pRisk").waitFor({ state: "hidden", timeout: TMO });
+  await page.locator("#pMarketBtn").click();
+  await page.locator("#pSearch").fill("POOLY");
+  assert.ok(await page.locator("#paperBox .vtag", { hasText: "Volatile" }).first().isVisible());
+  await finish();
+});
+test("volatility overlay on a phone (390px): the badge and its reasons fit, no horizontal overflow", async () => {
+  await volatileStack({ userAgent: UA_IPHONE, viewport: { width: 390, height: 844 }, isMobile: true });
+  const { page } = s;
+  const overflow = async (state) => { await page.waitForTimeout(250); const m = await page.evaluate(() => ({ sw: document.scrollingElement.scrollWidth, iw: window.innerWidth })); assert.ok(m.sw <= m.iw, `${state}: horizontal overflow (${m.sw} > ${m.iw})`); };
+  await open();
+  await page.getByRole("button", { name: "Connect wallet", exact: true }).click();
+  await page.getByRole("button", { name: /^Sign in as/ }).click();
+  await page.locator("#pSearch").waitFor({ timeout: TMO });
+  await page.locator("#paperBox .mrow").first().waitFor({ timeout: TMO });
+  await overflow("market list with a Volatile tag");
+  await page.locator("#paperBox [role=listitem] button", { hasText: "POOLY" }).first().click();
+  const badge = page.locator("#pRisk");
+  await badge.waitFor({ state: "visible", timeout: TMO });
+  await badge.locator("summary").click();
+  await overflow("ticket with the risk badge open");
+  const b = await badge.boundingBox();
+  assert.ok(b && b.x >= 0 && b.x + b.width <= 390.5, `badge fits the screen ${JSON.stringify(b)}`);
+  assert.ok(await page.locator("#pLev").getAttribute("max") === "3");
+  await finish();
+});

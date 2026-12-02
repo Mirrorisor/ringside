@@ -2,7 +2,7 @@ import { clear, h as hh, shortAddr } from "../social/dom";
 import { signIn, signedIn, type Signer } from "../social/auth";
 import { PaperApiError, paperApi } from "./api";
 import {
-  accountValueView, bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtPrice, fmtUsd, levelFromPct, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, unitLabel, usdcToString, type PriceUnit,
+  accountValueView, bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtPrice, fmtUsd, levelFromPct, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, riskBadge, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, unitLabel, usdcToString, type PriceUnit,
 } from "../../src/paper/view";
 import { triggerProblem } from "../../src/paper/triggers";
 import { INVITE_LEAD, inviteIntentUrl } from "../../src/growth/refcode";
@@ -63,6 +63,8 @@ export const externalNote = (m: Json | null | undefined): string => (m?.external
 /** Tag for a Hyperliquid market. */
 export const hlTag = (m: Json | null | undefined): HTMLElement | null => (m?.hyperliquid === true ? h("span", { class: "pbadge tag2", title: "Hyperliquid's price, not a Ringside launch" }, "Hyperliquid") : null);
 /** The tag for an external pool market or a Hyperliquid market; null for a Ringside launch. */
+/** A small "Volatile" tag on a market whose volatility overlay is on (risk level 1 or more); the position and order cards do not carry a `risk`, so they get none. */
+export const riskTag = (m: Json | null | undefined): HTMLElement | null => { const b = riskBadge(m?.risk as never); return b ? h("span", { class: `pbadge tag2 vtag vr${b.level}`, title: b.text }, str((m?.risk as Json).label)) : null; };
 export const marketTag = (m: Json | null | undefined): HTMLElement | null => hlTag(m) ?? externalTag(m);
 /** The sentence the ticket shows for a market that is not a Ringside launch. */
 export const marketNote = (m: Json | null | undefined): string => (m?.hyperliquid === true ? "Simulated on Hyperliquid's price; not a Ringside launch." : externalNote(m));
@@ -254,6 +256,9 @@ export function createPaperUi(deps: PaperDeps) {
   const colChips = h("div", { class: "chips five" });
   const lev = h("input", { id: "pLev", type: "range", min: "1", max: "2", step: "0.1", value: "1", "aria-label": "Leverage", oninput: () => drawTicket() }) as HTMLInputElement;
   const levV = h("b", { class: "levv mono" }, "1.0x"), levMax = h("span", { class: "muted small" });
+  /** Volatility risk badge under the leverage slider: a compact line, expandable to the reasons (level 0: hidden). */
+  const riskSum = h("summary", { class: "vr-sum" }), riskList = h("ul", { class: "vr-why small" }), riskNote = h("p", { class: "muted small vr-note" });
+  const riskBox = h("details", { class: "vrisk", id: "pRisk", hidden: true }, riskSum, riskList, riskNote);
   const levTicks = h("div", { class: "ticks", "aria-hidden": "true" }), levChips = h("div", { class: "chips four" });
   let levKey = "";
   const slip = h("input", { id: "pSlip", class: "num", inputmode: "decimal", value: "1", "aria-label": "Slippage percent", oninput: () => drawTicket() }) as HTMLInputElement;
@@ -459,7 +464,7 @@ export function createPaperUi(deps: PaperDeps) {
       rowEls.set(str(m.mint), { price, chg });
       results.append(h("div", { role: "listitem" }, h("button", { class: "mrow", onclick: () => pickMarket(m) },
         tokenAvatar(symOf(m), 44, m.imageUrl),
-        h("span", { class: "mr-l" }, h("span", { class: "mr-t" }, h("b", null, symOf(m)), str(m.name) && str(m.name) !== symOf(m) ? h("span", { class: "muted small mr-n" }, str(m.name)) : null, marketTag(m)), h("span", { class: "muted small mr-s" }, rowSub(m))),
+        h("span", { class: "mr-l" }, h("span", { class: "mr-t" }, h("b", null, symOf(m)), str(m.name) && str(m.name) !== symOf(m) ? h("span", { class: "muted small mr-n" }, str(m.name)) : null, marketTag(m), riskTag(m)), h("span", { class: "muted small mr-s" }, rowSub(m))),
         h("span", { class: "mr-r" }, price, chg))));
       paint(m, true);
     }
@@ -508,7 +513,7 @@ export function createPaperUi(deps: PaperDeps) {
       h("div", { class: "sides", role: "group", "aria-label": "Side" }, longB, shortB),
       h("div", { class: "p-seg", role: "group", "aria-label": "Order type" }, mktB, limB), limWrap,
       h("div", { class: "fld" }, h("label", { for: "pCol" }, "Amount"), h("div", { class: "amt" }, col, h("span", { class: "suf" }, "USDC")), colChips),
-      h("div", { class: "fld" }, h("div", { class: "levhead" }, h("label", { for: "pLev" }, "Leverage"), levV), lev, levTicks, levChips, levMax),
+      h("div", { class: "fld" }, h("div", { class: "levhead" }, h("label", { for: "pLev" }, "Leverage"), levV), lev, levTicks, levChips, levMax, riskBox),
       trigDet, advDet,
       unitNote,
       h("div", { class: "rows sum" },
@@ -539,6 +544,7 @@ export function createPaperUi(deps: PaperDeps) {
     mhAv.append(tokenAvatar(symOf(m), 56, m.imageUrl)); mhSym.textContent = symOf(m);
     if (str(m.name) && str(m.name) !== str(m.symbol)) mhTags.append(h("span", { class: "mh-name" }, str(m.name)));
     const tag = marketTag(m); if (tag) mhTags.append(tag);
+    const rtag = riskTag(m); if (rtag) mhTags.append(rtag);
     mhPrice.textContent = headPx(m.markQ64, m);
     const v = q64ToSolPerToken(str(m.markQ64), decOf(m)), prev = lastPx.get(`h:${str(m.mint)}`);
     if (prev !== undefined && v !== prev) flash(mhPrice, v > prev);
@@ -629,7 +635,9 @@ export function createPaperUi(deps: PaperDeps) {
     if (!m) { for (const e of Object.values(pv)) e.textContent = "–"; roomNote.textContent = ""; capNote.hidden = true; mktNote.textContent = "Loading the paper market…"; openB.disabled = true; return; }
     const tier = Number(m.tier ?? 0), maxL = marketMaxLeverage(m);
     lev.max = String(maxL); if (Number(lev.value) > maxL) lev.value = String(maxL);
-    levMax.textContent = `${m.hyperliquid === true ? "Hyperliquid" : `Tier ${tier}`} max ${maxL}x · fee ${bpsPct(tierFeeBps(tier))}`;
+    const sur = Number(m.limits?.feeSurchargeBps) || 0, floorBps = Number(m.limits?.maintenanceFloorBps);
+    levMax.textContent = `${m.hyperliquid === true ? "Hyperliquid" : `Tier ${tier}`} max ${maxL}x · fee ${bpsPct(tierFeeBps(tier) + sur)}`;
+    drawRisk(m);
     levV.textContent = levLabel();
     drawLevScale(maxL);
     openB.textContent = orderType === "limit" ? `Limit ${side} ${symOf(m)} ${levLabel()}` : `${pos ? `Increase ${side}` : verb} ${symOf(m)} ${levLabel()}`;
@@ -638,7 +646,7 @@ export function createPaperUi(deps: PaperDeps) {
     const marketFill = BigInt(str(side === "long" ? m.fillQ64?.openLong : m.fillQ64?.openShort) || "0");
     const fill = orderType === "limit" ? limitQ ?? 0n : marketFill; // a limit order is previewed at its limit price
     const c = parseUsdc(col.value);
-    const p = previewOpen({ side, tier, collateral: c ?? 0n, leverageX100: Math.round(Number(lev.value) * 100), fillQ64: fill, maxLeverage: maxL });
+    const p = previewOpen({ side, tier, collateral: c ?? 0n, leverageX100: Math.round(Number(lev.value) * 100), fillQ64: fill, maxLeverage: maxL, feeSurchargeBps: sur, maintenanceFloorBps: Number.isFinite(floorBps) ? floorBps : undefined });
     const tg = triggerState(m, dec, limitQ);
     slPct.textContent = tg.slText; tpPct.textContent = tg.tpText;
     trigNote.textContent = tg.problem; trigNote.className = tg.problem ? "err small" : "muted small";
@@ -660,6 +668,18 @@ export function createPaperUi(deps: PaperDeps) {
     openB.title = over ? roomText(room) : "";
     closeB.disabled = busy;
     if (!p.ok && p.reason && (c ?? 0n) > 0n) setMsgIfIdle(p.reason);
+  }
+  /** The volatility badge: "Volatile · max 3x · fees +0.30%", opening to the reasons ("+64% in the last hour", "pool is 40 min old"). Hidden at level 0 and when the server has no `risk`. */
+  function drawRisk(m: Json) {
+    const b = riskBadge(m.risk as never);
+    riskBox.hidden = !b;
+    if (!b) return;
+    riskBox.className = `vrisk vr${b.level}`;
+    riskSum.textContent = b.text;
+    riskBox.title = b.reasons.join("; ") || b.text;
+    clear(riskList); for (const r of b.reasons) riskList.append(h("li", null, r));
+    const lim = m.limits as Json | undefined, cap = Number((m.risk as Json | undefined)?.capBps);
+    riskNote.textContent = `Open limits are tighter while this coin moves fast${Number.isFinite(cap) && cap < 10_000 ? ` (size caps at ${cap / 100}% of normal)` : ""}; closing is never limited or charged.${lim && Number(lim.maintenanceFloorBps) > Number(lim.maintenanceBps) ? ` New positions here liquidate at ${bpsPct(Number(lim.maintenanceFloorBps))} maintenance.` : ""}`;
   }
   /** Quick amounts: 10 / 50 / 100 / 500 USDC and Max (all the paper cash). */
   let chipCash = NaN;
@@ -719,7 +739,7 @@ export function createPaperUi(deps: PaperDeps) {
         : { mint, side, action: closing ? "close" : pos ? "increase" : "open", referencePriceQ64: fill.toString(), slippageBps: slippageBps(slip.value) };
       if (!closing) {
         const c = parseUsdc(col.value);
-        const p = previewOpen({ side, tier: Number(m.tier ?? 0), collateral: c ?? 0n, leverageX100: Math.round(Number(lev.value) * 100), fillQ64: limitMode ? limitQ! : fill, maxLeverage: marketMaxLeverage(m) });
+        const p = previewOpen({ side, tier: Number(m.tier ?? 0), collateral: c ?? 0n, leverageX100: Math.round(Number(lev.value) * 100), fillQ64: limitMode ? limitQ! : fill, maxLeverage: marketMaxLeverage(m), feeSurchargeBps: Number(m.limits?.feeSurchargeBps) || 0 });
         if (!c || !p.ok) throw new Error(p.reason ?? "Enter paper collateral.");
         body.collateral = usdcToString(c); body.size = usdcToString(p.sizeUsd);
         const tg = triggerState(m, decOf(m), limitQ);

@@ -86,12 +86,15 @@ function maxSizeFor(tp: { maxLeverage: bigint; feeBps: bigint }, collateral: big
  * Preview of opening a position. `leverageX100` is the requested leverage times 100 (an integer, e.g. 150 = 1.5x); the size is
  * clamped to what the tier allows after the fee, exactly like the engine's leverage check.
  */
-export function previewOpen(a: { side: "long" | "short"; tier: number; collateral: bigint; leverageX100: number; fillQ64: bigint; /** the market's own limit when lower than the tier's (Hyperliquid) */ maxLeverage?: number }): Preview {
+export function previewOpen(a: { side: "long" | "short"; tier: number; collateral: bigint; leverageX100: number; fillQ64: bigint; /** the market's own limit when lower than the tier's (Hyperliquid) */ maxLeverage?: number;
+  /** the volatility overlay's extra open fee (bps) and maintenance floor (bps of size, absolute): the server's `risk` limits; absent = no overlay */ feeSurchargeBps?: number; maintenanceFloorBps?: number }): Preview {
   const empty = (reason: string): Preview => ({ ok: false, reason, sizeUsd: 0n, fee: 0n, netCollateral: 0n, leverage: 0, maxSizeUsd: 0n, entryQ64: a.fillQ64, liquidationQ64: null, liquidationDistancePct: null });
   if (a.collateral <= 0n) return empty("Enter paper collateral.");
   if (!Number.isInteger(a.leverageX100) || a.leverageX100 < 100) return empty("Leverage must be at least 1x.");
   if (a.fillQ64 <= 0n) return empty("No price yet.");
-  const tp = tierParams(a.tier);
+  const base = tierParams(a.tier);
+  const sur = a.feeSurchargeBps !== undefined && Number.isInteger(a.feeSurchargeBps) && a.feeSurchargeBps > 0 ? BigInt(a.feeSurchargeBps) : 0n;
+  const tp = { ...base, feeBps: base.feeBps + sur };
   const maxSizeUsd = maxSizeFor(tp, a.collateral, a.maxLeverage !== undefined && Number.isInteger(a.maxLeverage) && a.maxLeverage >= 1 ? BigInt(a.maxLeverage) : undefined);
   let sizeUsd = (a.collateral * BigInt(a.leverageX100)) / 100n;
   if (sizeUsd > maxSizeUsd) sizeUsd = maxSizeUsd;
@@ -100,15 +103,16 @@ export function previewOpen(a: { side: "long" | "short"; tier: number; collatera
   const netCollateral = a.collateral - fee;
   if (netCollateral <= 0n) return empty("The fee exceeds the collateral.");
   const pos = { side: a.side === "long" ? 0 : 1, collateral: netCollateral, sizeUsd, entryPriceQ64: a.fillQ64, fundingOwed: 0n };
-  const liquidationQ64 = liquidationPrice(pos, a.tier);
+  const floor = a.maintenanceFloorBps !== undefined && Number.isInteger(a.maintenanceFloorBps) && BigInt(a.maintenanceFloorBps) > base.maintenanceBps ? BigInt(a.maintenanceFloorBps) : undefined;
+  const liquidationQ64 = liquidationPrice(pos, a.tier, floor);
   const dist = liquidationQ64 === null ? null : (Math.abs(Number(liquidationQ64 - a.fillQ64)) / Number(a.fillQ64)) * 100;
   return { ok: true, sizeUsd, fee, netCollateral, leverage: Number((sizeUsd * 100n) / netCollateral) / 100, maxSizeUsd, entryQ64: a.fillQ64, liquidationQ64, liquidationDistancePct: dist };
 }
 
 /** Same formula as engine.ts `liquidationPriceQ64`: the mark where equity equals maintenance. `fundingOwed` is what the position owes now. */
-export function liquidationPrice(p: { side: 0 | 1 | number; collateral: bigint; sizeUsd: bigint; entryPriceQ64: bigint; fundingOwed: bigint }, tier: number): bigint | null {
+export function liquidationPrice(p: { side: 0 | 1 | number; collateral: bigint; sizeUsd: bigint; entryPriceQ64: bigint; fundingOwed: bigint }, tier: number, maintenanceBps?: bigint): bigint | null {
   if (p.sizeUsd === 0n) return null;
-  const m = mulBps(p.sizeUsd, tierParams(tier).maintenanceBps);
+  const m = mulBps(p.sizeUsd, maintenanceBps ?? tierParams(tier).maintenanceBps); // the position's own maintenance when the volatility overlay raised it
   const slack = p.collateral - p.fundingOwed - m;
   const delta = (p.entryPriceQ64 * slack) / p.sizeUsd;
   const px = p.side === 0 ? p.entryPriceQ64 - delta : p.entryPriceQ64 + delta;
@@ -118,6 +122,18 @@ export function liquidationPrice(p: { side: 0 | 1 | number; collateral: bigint; 
 /** Max leverage of a tier as a number (2, 5 or 10). */
 export const tierMaxLeverage = (tier: number): number => Number(tierParams(tier).maxLeverage);
 export const tierFeeBps = (tier: number): number => Number(tierParams(tier).feeBps);
+
+// ---- volatility risk badge ----------------------------------------------------------------------------------------------
+export interface RiskInfo { level?: number; label?: string; reasons?: string[]; maxLeverage?: number | null; feeSurchargeBps?: number; capBps?: number }
+/** "Volatile · max 3x · fees +0.30%" for a market at risk level 1 or more (the server's `risk` block); null at level 0 or without one. The fee is the open-fee surcharge only. */
+export function riskBadge(r: RiskInfo | null | undefined): { text: string; level: number; reasons: string[] } | null {
+  const level = Number(r?.level);
+  if (!r || !Number.isFinite(level) || level < 1) return null;
+  const parts = [String(r.label || ["Normal", "Elevated", "Volatile", "Extreme"][Math.min(3, level)])];
+  if (typeof r.maxLeverage === "number" && r.maxLeverage >= 1) parts.push(`max ${r.maxLeverage}x`);
+  if (typeof r.feeSurchargeBps === "number" && r.feeSurchargeBps > 0) parts.push(`fees +${(r.feeSurchargeBps / 100).toFixed(2)}%`);
+  return { text: parts.join(" · "), level: Math.min(3, level), reasons: Array.isArray(r.reasons) ? r.reasons.filter((x) => typeof x === "string") : [] };
+}
 
 // ---- formatting ---------------------------------------------------------------------------------------------------
 const n = (s: string | number | null | undefined): number => (s === null || s === undefined || s === "" ? NaN : Number(s));

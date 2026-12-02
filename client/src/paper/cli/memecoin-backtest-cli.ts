@@ -30,11 +30,13 @@ reduce-only, liquidations and ADL, and LP vault PnL against simple trader strate
   --leverage L         (default 3; capped by the tier's maximum)
   --strategies a,b     of ${STRATEGIES.join(",")} (default all)
   --reserve-model m    sqrt (default) or flat      --seed S (default 1)
+  --vol-risk on|off    the volatility risk overlay (volrisk.ts, docs/vol-risk.md): caps, leverage, fees and margins tighten when a coin moves fast (default on)
+  --pool-age m         auto (default: a pool whose first candle is after the data's first is new from there), fresh (all coins new at their first candle) or old
   --help               this text
 
 Prints the per-coin table and totals to stdout and writes the markdown report. Exit code 2 if an engine invariant failed.`;
 
-const KNOWN = ["in", "synthetic", "hours", "cap-mult", "sol-usd", "vault-usdc", "tier", "traders", "trader-cash", "trader-budget", "leverage", "strategies", "reserve-model", "seed", "report"];
+const KNOWN = ["in", "synthetic", "hours", "cap-mult", "sol-usd", "vault-usdc", "tier", "traders", "trader-cash", "trader-budget", "leverage", "strategies", "reserve-model", "seed", "report", "vol-risk", "pool-age"];
 const stdio: Io = { out: (s) => console.log(s), err: (s) => console.error(s) };
 
 /** Returns the process exit code. */
@@ -56,6 +58,12 @@ export function runBacktestCli(argv: string[], io: Io = stdio): number {
     const rm = f.get("reserve-model") ?? "sqrt";
     if (rm !== "sqrt" && rm !== "flat") throw new Error("--reserve-model must be sqrt or flat");
     cfg.reserveModel = rm;
+    const vr = f.get("vol-risk") ?? "on";
+    if (vr !== "on" && vr !== "off") throw new Error("--vol-risk must be on or off");
+    cfg.volRisk = vr === "on";
+    const pa = f.get("pool-age") ?? "auto";
+    if (pa !== "auto" && pa !== "fresh" && pa !== "old") throw new Error("--pool-age must be auto, fresh or old");
+    cfg.poolAge = pa;
     if (f.has("strategies")) {
       const s = f.get("strategies")!.split(",").map((x) => x.trim()) as StrategyName[];
       const bad = s.find((x) => !STRATEGIES.includes(x));

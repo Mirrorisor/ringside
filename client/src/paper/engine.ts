@@ -17,6 +17,10 @@
  *   (24 h delay, 24 h window, lower-of pricing, 24 h re-request cooldown), graduate_market's state changes, and the
  *   warming rule (a graduated market without pool history is priced at its final curve price and refuses opens).
  *
+ * PAPER OVERLAY (not in the program): `PriceView.risk` (volrisk.ts, docs/vol-risk.md) tightens opens and increases when a coin moves fast: caps x capBps,
+ *   max leverage, an open-fee surcharge, a maintenance floor stored on the position (`Position.maintenanceBps`, new and increased positions only) and an earlier
+ *   ADL clear (`checkBudget`'s adlClearBps). Closes, reduces, liquidations and ADL are never blocked or charged; absent: the rules above, unchanged.
+ *
  * SIMPLIFIED (documented deviations; every one is conservative or irrelevant to a simulation):
  *   1. No two-step orders and no keeper. A paper order fills at once at the engine's price (FILL_DELAY_SLOTS and
  *      ORDER_EXPIRY_SLOTS do not exist). The acceptable-price check is kept: a price outside the bound rejects the
@@ -89,6 +93,8 @@ export interface Ledger {
   /** Funding that was part of closes / ADL (informational, already inside traderRealized). */
   fundingSettled: bigint;
   insuranceSpent: bigint;
+  /** PAPER (volatility overlay): the part of `feesTotal` that was the open-fee surcharge. Absent until a surcharge is charged. */
+  feesSurcharge?: bigint;
   /** Losses beyond a position's collateral that LPs absorbed. */
   badDebt: bigint;
   liqRewards: bigint; liqToInsurance: bigint;
@@ -115,6 +121,25 @@ export interface Market {
 export interface Position {
   owner: string; mint: string; side: Side; collateral: bigint; sizeUsd: bigint; entryPriceQ64: bigint;
   fundingSnapshot: bigint; openedSlot: bigint;
+  /** PAPER: maintenance margin (bps of size) this position was opened or last increased under, when the risk overlay raised it above the tier's. Absent: the tier's. Cleared when the position closes. */
+  maintenanceBps?: bigint;
+}
+/**
+ * PAPER volatility risk overlay (volrisk.ts, docs/vol-risk.md), carried on the PriceView. It acts on OPENS and INCREASES only; closes, reduces,
+ * liquidations and ADL ignore everything here except `adlClearBps`. Absent (or level 0): the program's rules, byte for byte.
+ */
+export interface RiskOverride {
+  level: number;
+  /** Multiplies oiCap / sideCap / accountCap / skewCap (10_000 = unchanged). */
+  capBps: bigint;
+  /** Max leverage for opens and increases: min(tier, view.maxLeverage, this). */
+  maxLeverage: bigint;
+  /** Added to the tier's open fee (bps of size); the whole fee goes through distributeFee's usual split. */
+  feeSurchargeBps: bigint;
+  /** Absolute maintenance margin (bps of size) a position opened or increased now gets at least; existing positions keep theirs until increased. */
+  maintenanceFloorBps: bigint;
+  /** ADL mode clears when net trader PnL is under this share of the budget (ADL_CLEAR_BPS = 8000 by default). */
+  adlClearBps: bigint;
 }
 export interface PriceView {
   twap: bigint; spot: bigint;
@@ -128,6 +153,8 @@ export interface PriceView {
   capUsd?: bigint;
   /** PAPER: a lower leverage limit than the tier's (Hyperliquid's own maxLeverage). The effective limit is min(tier, this). */
   maxLeverage?: bigint;
+  /** PAPER: the volatility risk overlay (see RiskOverride). */
+  risk?: RiskOverride;
 }
 export interface LpAccount { owner: string; shares: bigint }
 export interface Withdrawal { owner: string; shares: bigint; unlockTs: bigint; requestAssets: bigint; requestTotalShares: bigint; cancelTs: bigint }
@@ -176,7 +203,7 @@ export const warmupPrice = (m: Market): bigint => (m.gradPriceQ64 > 0n ? m.gradP
 function atomic<T extends object[], R>(ents: [...T], fn: (c: [...T]) => R): R {
   const copies = ents.map((e) => structuredClone(e)) as [...T];
   const r = fn(copies);
-  ents.forEach((e, i) => Object.assign(e, copies[i]));
+  ents.forEach((e, i) => { for (const k of Object.keys(e)) if (!(k in (copies[i] as object))) delete (e as Record<string, unknown>)[k]; Object.assign(e, copies[i]); }); // a key the function deleted (an optional field) is deleted on the original too
   return r;
 }
 
@@ -221,10 +248,24 @@ function baseCap(m: Market, v: Vault, solReserve: bigint, now: bigint, capUsd?: 
   return m.oiCapOverride > 0n && m.oiCapOverride < capUsd ? m.oiCapOverride : capUsd;
 }
 /** Effective max leverage: the tier's, lowered by the view's `maxLeverage` when it has one (never raised, never below 1). */
-export function effectiveMaxLeverage(tier: number, view?: { maxLeverage?: bigint }): bigint {
+export function effectiveMaxLeverage(tier: number, view?: { maxLeverage?: bigint; risk?: { maxLeverage: bigint } }): bigint {
   const t = tierParams(tier).maxLeverage, v = view?.maxLeverage;
-  return v !== undefined && v >= 1n && v < t ? v : t;
+  let eff = v !== undefined && v >= 1n && v < t ? v : t;
+  const r = view?.risk?.maxLeverage; // the overlay lowers it further, never raises it
+  if (r !== undefined && r >= 1n && r < eff) eff = r;
+  return eff;
 }
+/** The overlay's share of a cap (floor); the cap itself without an overlay. Applied to opens, increases, quotes and room, never to funding. */
+export const riskScaleCap = (cap: bigint, view?: { risk?: { capBps: bigint } }): bigint => (view?.risk && view.risk.capBps < BPS ? (cap * view.risk.capBps) / BPS : cap);
+/** Open fee in bps for this market and view: the tier's plus the overlay's surcharge. */
+export const openFeeBps = (tier: number, view?: { risk?: { feeSurchargeBps: bigint } }): bigint => tierParams(tier).feeBps + (view?.risk?.feeSurchargeBps ?? 0n);
+/** Maintenance (bps) a position gets when opened or increased under `view`: its current one (or the tier's), raised to the overlay's floor. */
+export const maintenanceFor = (tier: number, current: bigint | undefined, view?: { risk?: { maintenanceFloorBps: bigint } }): bigint => {
+  const base = current ?? tierParams(tier).maintenanceBps, f = view?.risk?.maintenanceFloorBps;
+  return f !== undefined && f > base ? f : base;
+};
+/** A position's maintenance in bps of size: the one it was opened under, else the tier's. */
+export const positionMaintenanceBps = (pos: Position, tier: number): bigint => pos.maintenanceBps ?? tierParams(tier).maintenanceBps;
 /** `accrue_funding`. A stale SOL price falls back to the larger side so funding stays bounded. */
 export function accrueFunding(m: Market, v: Vault, solReserve: bigint, now: bigint, capMult: bigint = 1n, capUsd?: bigint): void {
   const dt = now - m.lastFundingTs;
@@ -305,12 +346,12 @@ export function coverWithInsurance(v: Vault, m: Market): void {
 }
 
 /** `check_budget`: past the budget the market goes reduce-only and into ADL; ADL clears under 80% of the budget (reduce-only stays). */
-export function checkBudget(m: Market, lpValue: bigint): void {
+export function checkBudget(m: Market, lpValue: bigint, adlClearBps: bigint = ADL_CLEAR_BPS): void {
   const budget = (lpValue * tierParams(m.tier).budgetBps) / BPS;
   if (m.traderNetPnl > budget) {
     m.reduceOnly = true;
     if (!m.adlMode) m.adlMode = true;
-  } else if (m.adlMode && m.traderNetPnl * BPS <= budget * ADL_CLEAR_BPS) {
+  } else if (m.adlMode && m.traderNetPnl * BPS <= budget * adlClearBps) {
     m.adlMode = false;
   }
 }
@@ -328,7 +369,7 @@ export function settleClose(p: Position, m: Market, mark: bigint, fee: bigint): 
   const eq = p.collateral + realized - fee;
   return [eq > 0n ? eq : 0n, realized];
 }
-const resetPosition = (p: Position) => { p.sizeUsd = 0n; p.collateral = 0n; p.entryPriceQ64 = 0n; p.fundingSnapshot = 0n; };
+const resetPosition = (p: Position) => { p.sizeUsd = 0n; p.collateral = 0n; p.entryPriceQ64 = 0n; p.fundingSnapshot = 0n; delete p.maintenanceBps; };
 
 // ---- trading -----------------------------------------------------------------------------------------------------
 export interface Fill {
@@ -381,7 +422,8 @@ export function increasePosition(ctx: OrderCtx, o: { side: Side; collateral: big
     if (!within(true, isLong, px, o.acceptablePriceQ64)) return { status: "rejected", reason: REJECT_PRICE, mark, px } as Rejected;
     if (view.warming) return { status: "rejected", reason: REJECT_WARMUP, mark, px } as Rejected;
     need(!market.reduceOnly && !clamped && (market.tier >= 1 || !ctx.curveComplete), "ReduceOnly");
-    const fee = mulBps(o.sizeUsd, tp.feeBps);
+    const fee = mulBps(o.sizeUsd, openFeeBps(market.tier, view)); // PAPER overlay: + the volatility surcharge (view.risk); closes never pay it
+    const surcharge = view.risk && view.risk.feeSurchargeBps > 0n ? fee - mulBps(o.sizeUsd, tp.feeBps) : 0n;
     // Escrow, as request_order does.
     vault.balance += o.collateral;
     vault.traderCollateral += o.collateral;
@@ -398,7 +440,7 @@ export function increasePosition(ctx: OrderCtx, o: { side: Side; collateral: big
     const newCollateral = pos.collateral + o.collateral - fee;
     const newSize = pos.sizeUsd + o.sizeUsd;
     need(newCollateral * effectiveMaxLeverage(market.tier, view) >= newSize, "Leverage");
-    const cap = marketOiCap(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd);
+    const cap = riskScaleCap(marketOiCap(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd), view);
     const sideOi = isLong ? market.oiLong : market.oiShort;
     need(sideOi + o.sizeUsd <= cap * GROSS_CAP_MULT, "OiCap");
     need(newSize * BPS <= cap * MAX_ACCOUNT_SHARE_BPS, "AccountCap");
@@ -410,13 +452,15 @@ export function increasePosition(ctx: OrderCtx, o: { side: Side; collateral: big
     pos.collateral = newCollateral;
     pos.fundingSnapshot = market.fundingIndex;
     pos.openedSlot = clock.slot;
+    if (view.risk) { const mb = maintenanceFor(market.tier, pos.maintenanceBps, view); if (mb > tp.maintenanceBps) pos.maintenanceBps = mb; } // new and increased positions only
     if (isLong) market.oiLong += o.sizeUsd; else market.oiShort += o.sizeUsd;
     vault.traderCollateral -= fee;
     distributeFee(vault, market, fee, { creatorFeesToLp: ctx.creatorFeesToLp });
+    if (surcharge > 0n) market.ledger.feesSurcharge = (market.ledger.feesSurcharge ?? 0n) + surcharge;
     market.ledger.opens += 1;
     market.ledger.volumeOpened += o.sizeUsd;
     coverWithInsurance(vault, market);
-    checkBudget(market, lpValue);
+    checkBudget(market, lpValue, ctx.view.risk?.adlClearBps);
     return { status: "filled", kind: opening ? "open" : "increase", mark, px, fee, payout: 0n, realized: 0n, collateralReleased: 0n, sizeUsd: o.sizeUsd, fundingRealized } as Fill;
   });
 }
@@ -450,7 +494,7 @@ export function closePosition(ctx: OrderCtx, o: { acceptablePriceQ64: bigint }):
     if (gross < -collateral) l.badDebt += -gross - collateral;
     resetPosition(pos);
     coverWithInsurance(vault, market);
-    checkBudget(market, lpValue);
+    checkBudget(market, lpValue, ctx.view.risk?.adlClearBps);
     return { status: "filled", kind: "close", mark, px, fee, payout, realized, collateralReleased: collateral, sizeUsd: size, fundingRealized: 0n } as Fill;
   });
 }
@@ -498,7 +542,7 @@ export function reducePosition(ctx: OrderCtx, o: { sizeUsd: bigint; acceptablePr
     l.traderRealized += realized; l.closes += 1; l.volumeClosed += r;
     if (gross < -colR) l.badDebt += -gross - colR;
     coverWithInsurance(vault, market);
-    checkBudget(market, lpValue);
+    checkBudget(market, lpValue, ctx.view.risk?.adlClearBps);
     return { status: "filled", kind: "reduce", mark, px, fee, payout, realized, collateralReleased: colR, sizeUsd: r, fundingRealized: owed } as Fill;
   });
 }
@@ -506,13 +550,13 @@ export function reducePosition(ctx: OrderCtx, o: { sizeUsd: bigint; acceptablePr
 /** Margin state at `mark` with the market's current funding index: the `liquidate` test. */
 export function health(pos: Position, market: Market, mark: bigint) {
   const equity = pos.collateral + pnl(pos, mark) - fundingOwed(pos, market.fundingIndex);
-  const maintenance = mulBps(pos.sizeUsd, tierParams(market.tier).maintenanceBps);
+  const maintenance = mulBps(pos.sizeUsd, positionMaintenanceBps(pos, market.tier));
   return { equity, maintenance, liquidatable: pos.sizeUsd > 0n && equity < maintenance };
 }
 /** Price at which a position is liquidated (mark where equity == maintenance), as a Q64 price; null when it cannot be (size 0). Display helper, not in the program. */
 export function liquidationPriceQ64(pos: Position, market: Market): bigint | null {
   if (pos.sizeUsd === 0n) return null;
-  const m = mulBps(pos.sizeUsd, tierParams(market.tier).maintenanceBps);
+  const m = mulBps(pos.sizeUsd, positionMaintenanceBps(pos, market.tier));
   // collateral - funding + side * size * (p/e - 1) = m  =>  p = e * (1 + side * (m - collateral + funding) / size)
   const slack = pos.collateral - fundingOwed(pos, market.fundingIndex) - m;
   const delta = (pos.entryPriceQ64 * slack) / pos.sizeUsd;
@@ -550,7 +594,7 @@ export function liquidate(ctx: OrderCtx): Fill {
     if (gross < -collateral) l.badDebt += -gross - collateral;
     resetPosition(pos);
     coverWithInsurance(vault, market);
-    checkBudget(market, lpValue);
+    checkBudget(market, lpValue, ctx.view.risk?.adlClearBps);
     return { status: "filled", kind: "liquidation", mark, px: mark, fee: 0n, payout: 0n, realized: -collateral, collateralReleased: collateral, sizeUsd: size, fundingRealized: 0n } as Fill;
   });
 }
@@ -578,7 +622,7 @@ export function autoDeleverage(ctx: OrderCtx, others: Position[] = []): Fill | n
     const { view, clock } = ctx;
     const lpValue = lpAssets(vault);
     coverWithInsurance(vault, market);
-    checkBudget(market, lpValue);
+    checkBudget(market, lpValue, ctx.view.risk?.adlClearBps);
     if (!market.adlMode) return null;
     accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd);
     const [mark] = markPrice(market, view, clock.slot);
@@ -670,7 +714,7 @@ export function quote(vault: Vault, market: Market, view: PriceView, clock: Cloc
   const m = structuredClone(market);
   const [mark, clamped] = markPrice(m, view, clock.slot);
   const c0 = baseCap(market, vault, view.solReserve, clock.ts, view.capUsd);
-  const c = c0 === null ? null : c0 * capMult;
+  const c = c0 === null ? null : riskScaleCap(c0 * capMult, view);
   const budget = marketBudget(market, lpAssets(vault));
   return {
     mark, spot: view.spot, clamped, warming: view.warming,
@@ -710,7 +754,7 @@ export function openRoom(vault: Vault, market: Market, view: PriceView, clock: C
   if (clamped || (market.tier < 1 && o.curveComplete)) return none("reduce_only");
   const c0 = baseCap(market, vault, view.solReserve, clock.ts, view.capUsd);
   if (c0 === null) return none("price");
-  const cap = c0 * (o.capMult ?? 1n);
+  const cap = riskScaleCap(c0 * (o.capMult ?? 1n), view);
   const isLong = side === SIDE_LONG;
   const net = market.oiLong - market.oiShort;
   const parts: [bigint, RoomLimit][] = [
