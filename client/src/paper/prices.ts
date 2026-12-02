@@ -55,11 +55,11 @@ export interface ExternalInfo { venue: "pumpswap" | "raydium-cpswap" | "raydium-
 export interface SolUsd { e6: bigint; ts: bigint; source: "pyth" | "hermes" | "fallback" }
 /**
  * An external market the source stopped listing for good-reason (docs/delisting.md): "drained" (real SOL liquidity under the floor for a sustained time),
- * "broken" (the pool cannot be read: closed, emptied, swaps disabled ...) or "inactive" (no swap at all for hours). Open positions on it are VOIDED (no price is
+ * "broken" (the pool cannot be read: closed, emptied, swaps disabled ...), "inactive" (no swap at all for hours) or "unsafe" (the token's mint turned dangerous: a freeze or mint authority, a hook or delegate ... appeared, tokensafety.ts). Open positions on it are VOIDED (no price is
  * needed or carried: nothing about a dead pool's price is trusted).
  */
 export interface DelistNotice {
-  mint: string; pool: string; symbol: string; name: string; decimals: number; reason: "drained" | "broken" | "inactive"; detail: string; atMs: number;
+  mint: string; pool: string; symbol: string; name: string; decimals: number; reason: "drained" | "broken" | "inactive" | "unsafe"; detail: string; atMs: number;
 }
 export interface PriceSource {
   /** Every launch token, with its curve state. May be cached by the source. */
@@ -183,6 +183,8 @@ export interface PaperRpc {
   getGenesisHash?(): Promise<string>;
   /** Optional: whether an account exists on chain (getAccountInfo is not null). */
   accountExists?(key: string): Promise<boolean>;
+  /** Optional: the (up to 20) largest token accounts of a mint with their raw balances, largest first (holder concentration, tokensafety.ts). Without it the check is skipped. */
+  getTokenLargestAccounts?(mint: string): Promise<{ address: string; amount: bigint }[]>;
 }
 /** The real RPC (@solana/kit). Only used when PAPER_RPC_URL is configured; tests never reach it. */
 export async function kitPaperRpc(url: string): Promise<PaperRpc> {
@@ -195,6 +197,10 @@ export async function kitPaperRpc(url: string): Promise<PaperRpc> {
     async getSlot() { return BigInt(await rpc.getSlot({ commitment: "confirmed" }).send()); },
     async getGenesisHash() { return String(await rpc.getGenesisHash().send()); },
     async accountExists(key) { return (await rpc.getAccountInfo(key as never, { encoding: "base64", commitment: "confirmed" }).send()).value !== null; },
+    async getTokenLargestAccounts(mint) {
+      const r = (await rpc.getTokenLargestAccounts(mint as never, { commitment: "confirmed" }).send()) as unknown as { value: { address: string; amount: string }[] };
+      return r.value.slice(0, 20).map((a) => ({ address: String(a.address), amount: BigInt(a.amount) }));
+    },
     async getCurves() {
       const res = (await rpc.getProgramAccounts(LAUNCH_PROGRAM, { encoding: "base64", filters: [{ memcmp: { offset: 0n, bytes: curveDisc as never, encoding: "base58" } }] }).send()) as unknown as { pubkey: string; account: { data: [string, string] } }[];
       return res.map((a) => ({ key: a.pubkey, data: b64(a.account)! }));

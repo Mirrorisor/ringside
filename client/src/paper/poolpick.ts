@@ -39,18 +39,72 @@ export interface ListingRules {
   /** A pool younger than this is not admitted (pump-and-dump launches), by pool_created_at. */ minAgeMs: number;
   /** 24 h volume / liquidity (USD) above this is wash trading or a pump-and-dump with no real depth. */ maxTurnover: number;
   /** A 24 h price fall of more than this many percent is a rug or a crash: not admitted. */ maxDropPct: number;
+  /** TRADING-ACTIVITY checks (honeypot / wash-trading signatures): they only judge a pool with at least this many trades in 24 h (fewer proves nothing). 0 = all four off. */ activityMinTrades: number;
+  /** Fewer unique wallets than this made all those trades: a handful of wallets are printing the volume. 0 = off. */ minTraders: number;
+  /** Fewer SELLING wallets than this percent of the BUYING wallets: people buy but (almost) nobody can or does sell, the honeypot signature. 0 = off. */ minSellerPct: number;
+  /** More buy trades than this many times the sell trades (no sells at all counts as infinite): one-sided flow. 0 = off. */ maxBuySellRatio: number;
+  /** More trades per unique wallet than this: bots churning the same few wallets. 0 = off. */ maxTradesPerTrader: number;
+  /** 1 = refuse a token that reuses the name or ticker of a well-known one under a different mint (a copycat). */ blockImpersonators: number;
 }
-export const LISTING_RULES: ListingRules = { minAgeMs: 3 * 3_600_000, maxTurnover: 100, maxDropPct: 80 };
+export const LISTING_RULES: ListingRules = { minAgeMs: 3 * 3_600_000, maxTurnover: 100, maxDropPct: 80, activityMinTrades: 100, minTraders: 25, minSellerPct: 5, maxBuySellRatio: 10, maxTradesPerTrader: 50, blockImpersonators: 1 };
+/** GeckoTerminal's 24 h `transactions.h24` for a pool (all counts; `traders` = unique wallets that traded). */
+export interface Tx24 { buys: number; sells: number; buyers: number; sellers: number; traders: number }
+/** `transactions.h24` of a GeckoTerminal pool entry's attributes, or undefined when it is missing or not numbers. `unique_traders` is the wallets that traded (a buyer and seller counted once). */
+export function readTx24(a: Record<string, unknown>): Tx24 | undefined {
+  const t = (a.transactions as { h24?: Record<string, unknown> } | undefined)?.h24;
+  if (!t || typeof t !== "object") return undefined;
+  const n = (v: unknown) => (typeof v === "number" || typeof v === "string") && v !== "" && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : NaN;
+  const buys = n(t.buys), sells = n(t.sells), buyers = n(t.buyers), sellers = n(t.sellers), traders = n(t.unique_traders);
+  if (!Number.isFinite(buys) || !Number.isFinite(sells) || !Number.isFinite(buyers) || !Number.isFinite(sellers)) return undefined;
+  return { buys, sells, buyers, sellers, traders: Number.isFinite(traders) ? traders : 0 };
+}
+/**
+ * Well-known tokens whose ticker or name scam tokens reuse (matched on the ticker or name with case, `$` and punctuation removed). A token with one of these
+ * identities under any OTHER mint is a copycat. Mints checked against GeckoTerminal on 3 Dec 2026. Deliberately short: a long list needs an outside feed (docs/token-safety.md).
+ */
+export const KNOWN_TOKENS: readonly { ids: readonly string[]; mint: string }[] = [
+  { ids: ["sol", "wsol", "solana", "wrappedsol"], mint: "So11111111111111111111111111111111111111112" },
+  { ids: ["usdc", "usdcoin"], mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" },
+  { ids: ["usdt", "tether", "tetherusd"], mint: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB" },
+  { ids: ["bonk"], mint: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263" },
+  { ids: ["wif", "dogwifhat", "dogwifhatwif"], mint: "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm" },
+  { ids: ["jup", "jupiter"], mint: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN" },
+  { ids: ["jto", "jito"], mint: "jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL" },
+  { ids: ["pyth", "pythnetwork"], mint: "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3" },
+  { ids: ["ray", "raydium"], mint: "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R" },
+  { ids: ["orca"], mint: "orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE" },
+  { ids: ["popcat"], mint: "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr" },
+  { ids: ["mew", "catinadogsworld"], mint: "MEW1gQWJ3nEXg2qgERiKu7FAFj79PHvQVREQUzScPP5" },
+  { ids: ["trump", "officialtrump"], mint: "6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN" },
+  { ids: ["fartcoin"], mint: "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump" },
+  { ids: ["pengu", "pudgypenguins"], mint: "2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv" },
+];
+const idOf = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+/** The well-known token whose ticker or name `symbol` / `name` reuses under another mint (null: none, or it is that very mint). */
+export function impersonates(mint: string, symbol: string, name: string): string | null {
+  const ids = [idOf(symbol), idOf(name)].filter(Boolean);
+  for (const k of KNOWN_TOKENS) if (k.mint !== mint && ids.some((i) => k.ids.includes(i))) return k.ids[0].toUpperCase();
+  return null;
+}
 /** Why a pool must not be listed (null: it may be). */
-export function listingProblem(c: { createdMs?: number; volume24hUsd?: number; liquidityUsd?: number; priceChange24hPct?: number }, rules: ListingRules, nowMs: number): string | null {
+export function listingProblem(c: { createdMs?: number; volume24hUsd?: number; liquidityUsd?: number; priceChange24hPct?: number; tx24?: Tx24; mint?: string; symbol?: string; name?: string }, rules: ListingRules, nowMs: number): string | null {
+  if (rules.blockImpersonators > 0 && c.mint && (c.symbol || c.name)) { const k = impersonates(c.mint, c.symbol ?? "", c.name ?? ""); if (k) return `impersonator: reuses the name of ${k} under a different mint`; }
   if (rules.minAgeMs > 0 && c.createdMs !== undefined && nowMs - c.createdMs < rules.minAgeMs) return `too_new: the pool is ${Math.max(0, Math.round((nowMs - c.createdMs) / 60_000))} min old, the minimum is ${Math.round(rules.minAgeMs / 60_000)} min`;
   const liq = c.liquidityUsd ?? 0, vol = c.volume24hUsd ?? 0;
   if (rules.maxTurnover > 0 && liq > 0 && vol / liq > rules.maxTurnover) return `suspicious_volume: 24 h volume is ${Math.round(vol / liq)}x the pool's liquidity (max ${rules.maxTurnover}x)`;
   if (rules.maxDropPct > 0 && c.priceChange24hPct !== undefined && c.priceChange24hPct <= -rules.maxDropPct) return `crashed: price down ${Math.abs(Math.round(c.priceChange24hPct))}% in 24 h (max ${rules.maxDropPct}%)`;
+  const t = c.tx24;
+  if (t && rules.activityMinTrades > 0 && t.buys + t.sells >= rules.activityMinTrades) {
+    const trades = t.buys + t.sells;
+    if (rules.minSellerPct > 0 && t.buyers >= 20 && t.sellers * 100 < t.buyers * rules.minSellerPct) return `honeypot_signature: ${t.buyers} wallets bought but only ${t.sellers} sold (under ${rules.minSellerPct}%), people may not be able to sell`;
+    if (rules.maxBuySellRatio > 0 && t.buys > t.sells * rules.maxBuySellRatio) return `one_sided_flow: ${t.buys} buys against ${t.sells} sells (max ${rules.maxBuySellRatio}x)`;
+    if (rules.minTraders > 0 && t.traders > 0 && t.traders < rules.minTraders) return `few_traders: only ${t.traders} wallets made ${trades} trades in 24 h (min ${rules.minTraders})`;
+    if (rules.maxTradesPerTrader > 0 && t.traders > 0 && trades / t.traders > rules.maxTradesPerTrader) return `wash_trading: ${Math.round(trades / t.traders)} trades per wallet (max ${rules.maxTradesPerTrader})`;
+  }
   return null;
 }
 
-export function pickPools<T extends { pool: string; mint: string; symbol: string; volume24hUsd: number; liquidityUsd: number; trending?: boolean; createdMs?: number; priceChange24hPct?: number }>(all: readonly T[], o: { max: number; minVolumeUsd?: number; trendingFirst?: boolean; rules?: ListingRules; nowMs?: number }): T[] {
+export function pickPools<T extends { pool: string; mint: string; symbol: string; volume24hUsd: number; liquidityUsd: number; trending?: boolean; createdMs?: number; priceChange24hPct?: number; tx24?: Tx24; name?: string }>(all: readonly T[], o: { max: number; minVolumeUsd?: number; trendingFirst?: boolean; rules?: ListingRules; nowMs?: number }): T[] {
   const minVol = o.minVolumeUsd ?? 0;
   // trendingFirst: volumes within 10% of each other count as equal (the same log bucket), and among equals a trending pool ranks first.
   const bucket = (v: number) => (v > 0 ? Math.floor(Math.log(v) / Math.log(1.1)) : -1);

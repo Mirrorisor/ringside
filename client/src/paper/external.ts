@@ -35,9 +35,10 @@
  *     open_time @373 | recent_epoch @381 | creator_fee_on @389 | enable_creator_fee @390 | padding @391 | creator_fees_token_0/1 @397/@405 (413 bytes).
  *     Vault balances are taken net of the accrued fees, as `poolView` does. Status bit 2 set = swaps disabled.
  */
-import { pickPools, PRODUCTION_DEXES, LISTING_RULES, listingProblem, type ListingRules } from "./poolpick.js";
-export { pickPools, LISTING_RULES, listingProblem };
-export type { ListingRules };
+import { pickPools, PRODUCTION_DEXES, LISTING_RULES, listingProblem, readTx24, type ListingRules, type Tx24 } from "./poolpick.js";
+import { SAFETY_RULES, SYSTEM_PROGRAM, decodeMintSafety, holderProblem, mintProblem, scanHolders, type MintSafety, type SafetyRules } from "./tokensafety.js";
+export { pickPools, LISTING_RULES, listingProblem, SAFETY_RULES, decodeMintSafety, mintProblem, holderProblem, scanHolders };
+export type { ListingRules, SafetyRules, MintSafety, Tx24 };
 import { createHash } from "node:crypto";
 import { poolFeeTotal, netOfFees } from "../perps/pool.js";
 import { decodeRaydiumAmmV4Pool, decodeDammV2Pool, decodeDlmmPool, RAYDIUM_AMM_V4_PROGRAM, METEORA_DAMM_V2_PROGRAM, METEORA_DLMM_PROGRAM } from "./venues.js";
@@ -160,7 +161,7 @@ export function externalGate(cfg: ExternalConfig, detected: Cluster): { enabled:
   return { enabled: true };
 }
 
-export interface DiscoveredPool { pool: string; venue: Venue; mint: string; symbol: string; name: string; liquidityUsd: number; volume24hUsd: number; /** GeckoTerminal pool_created_at (ms), when given */ createdMs?: number; /** GeckoTerminal 24 h price change in percent, when given */ priceChange24hPct?: number; /** listed by GeckoTerminal's trending_pools */ trending?: boolean }
+export interface DiscoveredPool { pool: string; venue: Venue; mint: string; symbol: string; name: string; liquidityUsd: number; volume24hUsd: number; /** GeckoTerminal pool_created_at (ms), when given */ createdMs?: number; /** GeckoTerminal 24 h price change in percent, when given */ priceChange24hPct?: number; /** GeckoTerminal 24 h trade, buyer and seller counts, when given */ tx24?: Tx24; /** listed by GeckoTerminal's trending_pools */ trending?: boolean }
 /**
  * GeckoTerminal dex ids, in order of preference; for a venue with several candidates the first that answers (not 404) is remembered.
  * GeckoTerminal has no separate id for CP-Swap or AMM v4 (its Solana list has "raydium", "raydium-clmm", "raydium-launchlab"): "raydium" mixes
@@ -195,7 +196,7 @@ function geckoEntry(e: unknown, venue: Venue, minLiqUsd: number): DiscoveredPool
   const vol = Number((a.volume_usd as { h24?: unknown } | undefined)?.h24);
   const created = typeof a.pool_created_at === "string" ? Date.parse(a.pool_created_at) : NaN;
   const chg = Number((a.price_change_percentage as { h24?: unknown } | undefined)?.h24);
-  return { pool: pool as string, venue, mint: mint as string, symbol, name: clean(base, 32) || symbol, liquidityUsd: liq, volume24hUsd: Number.isFinite(vol) && vol > 0 ? vol : 0, ...(Number.isFinite(created) && created > 0 ? { createdMs: created } : {}), ...(Number.isFinite(chg) ? { priceChange24hPct: chg } : {}) };
+  return { pool: pool as string, venue, mint: mint as string, symbol, name: clean(base, 32) || symbol, liquidityUsd: liq, volume24hUsd: Number.isFinite(vol) && vol > 0 ? vol : 0, ...(Number.isFinite(created) && created > 0 ? { createdMs: created } : {}), ...(Number.isFinite(chg) ? { priceChange24hPct: chg } : {}), ...(readTx24(a) ? { tx24: readTx24(a)! } : {}) };
 }
 /**
  * Parses one GeckoTerminal v2 `/networks/solana/dexes/{dex}/pools` page. Keeps SOL-quoted pools of this dex with at least `minLiqUsd` of
@@ -304,7 +305,7 @@ export async function discoverExternalPools(o: { minLiqUsd: number; max: number;
 
 // ---- the price source --------------------------------------------------------------------------------------------
 type Acct = { data: Uint8Array; owner: string };
-interface Meta { venue: Venue; baseMint: string; quoteMint: string; baseVault: string; quoteVault: string; decimals: number }
+interface Meta { venue: Venue; baseMint: string; quoteMint: string; baseVault: string; quoteVault: string; decimals: number; /** the base mint's authorities and Token-2022 extensions as last read (tokensafety.ts) */ safety: MintSafety }
 interface PoolState {
   pool: string; label?: { symbol: string; name: string }; createdMs?: number;
   meta?: Meta; rejected?: { code: string; atMs: number };
@@ -318,6 +319,10 @@ interface PoolState {
   liqHist?: [number, bigint][];
   /** The vault balances last seen and since when they have been the same (no swap). */
   activity?: { b: bigint; q: bigint; changedMs: number };
+  /** Consecutive periodic mint re-reads that found the token unsafe (two delist the pool). */
+  unsafe?: { n: number; detail: string };
+  /** The holder scan ran (or was skipped or failed open): a discovered pool is not listed before it did. */
+  holdersDone?: boolean;
   lastAttemptMs: number;
   status: { state: "pending" | "ok" | "warming" | "unavailable"; reason?: string };
 }
@@ -346,6 +351,8 @@ export interface ExternalOptions {
   delist?: Partial<DelistRules>;
   /** Admission timings (see AdmitRules); omitted fields use ADMIT_RULES. */
   admit?: Partial<AdmitRules>;
+  /** Token-safety thresholds (tokensafety.ts `SAFETY_RULES`, set from PAPER_EXTERNAL_* in setup.ts). */
+  safety?: Partial<SafetyRules>;
 }
 export interface OnDemandRecord { pool: string; symbol?: string; name?: string; createdMs?: number; usedMs: number }
 /** What `inspect` verified about a pool on chain. */
@@ -353,7 +360,7 @@ export interface PoolInspection { pool: string; venue: Venue; baseMint: string; 
 /** A discovered pool under the on-chain liquidity floor is not re-added for this long. */
 const LOW_LIQ_RETRY_MS = 6 * 3_600_000;
 const SWEEP_MS = 60_000;
-const PERMANENT_REJECTS = new Set(["wrong_owner", "quote_not_sol", "bad_pool_data", "pool_missing", "duplicate_mint", "no_decimals", "swap_disabled"]);
+const PERMANENT_REJECTS = new Set(["wrong_owner", "quote_not_sol", "bad_pool_data", "pool_missing", "duplicate_mint", "no_decimals", "swap_disabled", "unsafe_token"]);
 export class ExternalPriceSource {
   private pools = new Map<string, PoolState>();
   /** Discovered pools dropped for good (not a venue we read, not SOL-quoted, ...): never re-added by later discoveries. */
@@ -369,6 +376,8 @@ export class ExternalPriceSource {
   private delistedQ: DelistNotice[] = [];
   private get rules(): DelistRules { return { ...DELIST_RULES, ...this.o.delist }; }
   private get admit(): AdmitRules { return { ...ADMIT_RULES, ...this.o.admit }; }
+  private get safety(): SafetyRules { return { ...SAFETY_RULES, ...this.o.safety }; }
+  private lastRecheck = 0;
   private byMint = new Map<string, string>();
   private nowMs: () => number;
   private chain: Promise<unknown> = Promise.resolve();
@@ -377,7 +386,7 @@ export class ExternalPriceSource {
   private onDemand = new Map<string, { usedMs: number }>();
   private evicted: string[] = [];
   private lastSweep = -Infinity; private onDemandDirty = false;
-  constructor(private o: ExternalOptions) { this.nowMs = o.nowMs ?? Date.now; }
+  constructor(private o: ExternalOptions) { this.nowMs = o.nowMs ?? Date.now; this.lastRecheck = this.nowMs(); }
   private get crankMs() { return this.o.crankMs ?? 5_000; }
   private log(m: string) { this.o.log?.(m); }
 
@@ -456,8 +465,8 @@ export class ExternalPriceSource {
       try { accts = await this.read(next.flatMap(({ dp }) => [dp.baseVault, dp.quoteVault, dp.baseMint])); } catch (e) { for (const { s } of next) this.reject(s, "rpc_error", now, (e as Error).message); continue; }
       next.forEach(({ s, dp }, k) => {
         try {
-          const decimals = this.checkStatic(dp, accts[k * 3], accts[k * 3 + 1], accts[k * 3 + 2]);
-          s.meta = { venue: dp.venue, baseMint: dp.baseMint, quoteMint: dp.quoteMint, baseVault: dp.baseVault, quoteVault: dp.quoteVault, decimals };
+          const { decimals, safety } = this.checkStatic(dp, accts[k * 3], accts[k * 3 + 1], accts[k * 3 + 2]);
+          s.meta = { venue: dp.venue, baseMint: dp.baseMint, quoteMint: dp.quoteMint, baseVault: dp.baseVault, quoteVault: dp.quoteVault, decimals, safety };
           s.rejected = undefined;
           const owner = this.byMint.get(dp.baseMint);
           if (owner && owner !== s.pool) { s.meta = undefined; throw new PoolReject("duplicate_mint", `mint already served by pool ${owner.slice(0, 8)}…`); }
@@ -467,15 +476,19 @@ export class ExternalPriceSource {
       });
     }
   }
-  /** The vaults and the base mint of a decoded pool, checked; returns the token's decimals. */
-  private checkStatic(dp: DecodedPool, bv: Acct | null, qv: Acct | null, mint: Acct | null): number {
+  /** The vaults and the base mint of a decoded pool, checked; returns the token's decimals and what its mint account says (refused when the token is unsafe). */
+  private checkStatic(dp: DecodedPool, bv: Acct | null, qv: Acct | null, mint: Acct | null): { decimals: number; safety: MintSafety } {
     if (!bv || !qv || !mint) throw new PoolReject("vault_missing", "a vault or the base mint account does not exist");
     if (!TOKEN_PROGRAMS.has(mint.owner)) throw new PoolReject("no_decimals", "base mint is not owned by a token program");
     const decimals = decodeMintDecimals(mint.data);
     if (dp.baseDecimals !== null && dp.baseDecimals !== decimals) throw new PoolReject("no_decimals", "pool and mint disagree about decimals");
     this.checkVault(bv, dp.baseMint); this.checkVault(qv, dp.quoteMint);
     if (dp.baseMint === dp.quoteMint || dp.baseVault === dp.quoteVault) throw new PoolReject("bad_pool_data", "pool sides coincide");
-    return decimals;
+    let safety: MintSafety;
+    try { safety = decodeMintSafety(mint.data, mint.owner); } catch (e) { throw new PoolReject("unsafe_token", `the token's mint account cannot be decoded (${(e as Error).message})`); } // fail-closed
+    const bad = mintProblem(safety, this.safety);
+    if (bad) throw new PoolReject("unsafe_token", bad);
+    return { decimals, safety };
   }
   /** What a decoded pool and its two vault balances say: real SOL liquidity, token reserve and the Q64 spot (lamports per raw token). */
   private readings(dp: DecodedPool, bBal: bigint, qBal: bigint): { sol: bigint; tokens: bigint; spot: bigint } {
@@ -554,6 +567,69 @@ export class ExternalPriceSource {
       chunk.forEach((s, k) => {
         try { this.sampleOne(s, infos[k * 3], infos[k * 3 + 1], infos[k * 3 + 2], t); } catch (e) { this.onSampleError(s, e, t, exposedNow); }
       });
+      await this.scanNewlyListable(chunk);
+    }
+  }
+  /**
+   * Holder concentration of a token (tokensafety.ts `scanHolders`): its largest token accounts, their owners, and which owners are real wallets (system-owned accounts:
+   * pool vaults, bonding curves and other programs' accounts are not holders). Throws PoolReject("concentrated_holders"); FAILS OPEN (returns) when the RPC adapter has
+   * no `getTokenLargestAccounts`, the call errors, or the token has no holders to judge: an RPC hiccup must not turn good coins away, and the hard checks (authorities) are fail-closed.
+   */
+  private async holderCheck(mint: string, baseVault: string, supply: bigint): Promise<void> {
+    const f = this.o.rpc.getTokenLargestAccounts, sr = this.safety;
+    if (!f || (sr.maxTopHolderPct <= 0 && sr.maxTop10Pct <= 0)) return;
+    let scan: ReturnType<typeof scanHolders>;
+    try {
+      const top = await this.o.limiter.run(() => f.call(this.o.rpc, mint));
+      if (!top.length) return;
+      const accts = await this.read(top.map((t) => t.address));
+      const owners = accts.map((a) => (a && a.data.length >= 64 ? b58(a.data.slice(32, 64)) : ""));
+      const uniq = [...new Set(owners.filter(Boolean))];
+      const infos = uniq.length ? await this.read(uniq) : [];
+      const wallets = new Set(uniq.filter((_, i) => infos[i]?.owner === SYSTEM_PROGRAM));
+      scan = scanHolders(top.map((t, i) => ({ address: t.address, amount: t.amount, owner: owners[i] })), supply, (o) => wallets.has(o), new Set([baseVault]));
+    } catch { return; }
+    const bad = scan ? holderProblem(scan, sr) : null;
+    if (bad) throw new PoolReject("concentrated_holders", bad);
+  }
+  /** Runs the holder scan once for each pool that has just earned its listing (liquidity sustained). A concentrated, unheld, unconfigured pool is dropped for good. */
+  private async scanNewlyListable(ready: PoolState[]) {
+    const t = this.nowMs();
+    for (const s of ready) {
+      if (s.holdersDone || !s.meta || !this.sustained(s, t)) continue;
+      s.holdersDone = true;
+      try { await this.holderCheck(s.meta.baseMint, s.meta.baseVault, s.meta.safety.supply); } catch (e) {
+        if (!(e instanceof PoolReject)) continue;
+        if (this.configured.has(s.pool) || this.onDemand.has(s.pool) || this.exposedMints().has(s.meta.baseMint)) { this.log(`[paper] external pool ${s.pool.slice(0, 8)}…: ${e.message} (kept: configured, searched or held)`); continue; }
+        this.drop(s.pool); this.dropped.add(s.pool);
+        this.log(`[paper] external pool ${s.pool.slice(0, 8)}…: not listed (${e.code}: ${e.message})`);
+        this.refill();
+      }
+    }
+  }
+  /**
+   * Reads the base mint of every pool again (once per `SafetyRules.recheckMs`): a token that turned dangerous (a freeze or mint authority appears, a hook, a delegate, a fee ...)
+   * is delisted, its positions voided, after TWO such reads in a row (so one odd read never delists). RPC errors change nothing (fail-open).
+   */
+  private async recheckMints() {
+    const sr = this.safety, now = this.nowMs();
+    if (sr.recheckMs <= 0 || now - this.lastRecheck < sr.recheckMs) return;
+    this.lastRecheck = now;
+    const states = [...this.pools.values()].filter((s) => s.meta);
+    for (let i = 0; i < states.length; i += CHUNK_POOLS) {
+      const chunk = states.slice(i, i + CHUNK_POOLS);
+      let infos: (Acct | null)[];
+      try { infos = await this.read(chunk.map((s) => s.meta!.baseMint)); } catch { continue; }
+      chunk.forEach((s, k) => {
+        const a = infos[k];
+        let bad: string | null;
+        if (!a) bad = "the token's mint account no longer exists";
+        else { try { s.meta!.safety = decodeMintSafety(a.data, a.owner); bad = mintProblem(s.meta!.safety, sr); } catch (e) { bad = `the token's mint account cannot be decoded (${(e as Error).message})`; } }
+        if (!bad) { s.unsafe = undefined; return; }
+        s.unsafe = { n: (s.unsafe?.n ?? 0) + 1, detail: bad };
+        this.log(`[paper] external pool ${s.pool.slice(0, 8)}…: token looks unsafe (${bad}), read ${s.unsafe.n}`);
+        if (s.unsafe.n >= 2) this.delist(s, "unsafe", bad, now);
+      });
     }
   }
   /** What a failed read means (see DelistRules): a pool that was never listed and nobody holds is dropped at once; a listed or held one goes through the sustained-condition clock. */
@@ -616,8 +692,8 @@ export class ExternalPriceSource {
   private quoteOf(s: PoolState, now: number, exposed: Set<string> = this.exposedMints()): TokenQuote | null {
     const m = s.meta, l = s.last;
     if (!m || !l || now - l.tMs > (this.o.staleMs ?? STALE_QUOTE_MS)) return null;
-    // A DISCOVERED pool is not listed until its liquidity has held for `sustainMs`; searched, configured and held pools are listed at once (but trade only when warm, below).
-    if (!this.sustained(s, now) && !this.configured.has(s.pool) && !this.onDemand.has(s.pool) && !exposed.has(m.baseMint)) return null;
+    // A DISCOVERED pool is not listed until its liquidity has held for `sustainMs` AND its holders were checked; searched, configured and held pools are listed at once (but trade only when warm, below).
+    if (!(this.sustained(s, now) && s.holdersDone) && !this.configured.has(s.pool) && !this.onDemand.has(s.pool) && !exposed.has(m.baseMint)) return null;
     const tw = s.ring.twap();
     const age = now - l.tMs;
     // Warming until a full window of samples exists; also while the newest sample is over 2 crank intervals old or the last read failed.
@@ -648,8 +724,9 @@ export class ExternalPriceSource {
       const [pa] = await this.read([pool]);
       const dp = this.decodeOwned(pa);
       const [bv, qv, mint] = await this.read([dp.baseVault, dp.quoteVault, dp.baseMint]);
-      const decimals = this.checkStatic(dp, bv, qv, mint);
+      const { decimals, safety } = this.checkStatic(dp, bv, qv, mint);
       const r = this.readings(dp, decodeTokenAccount(bv!.data).amount, decodeTokenAccount(qv!.data).amount);
+      await this.holderCheck(dp.baseMint, dp.baseVault, safety.supply); // throws PoolReject("concentrated_holders"); fails open when the chain cannot say
       return { pool, venue: dp.venue, baseMint: dp.baseMint, decimals, solLamports: r.sol, tokenUnits: r.tokens, spotQ64: r.spot };
     });
   }
@@ -735,6 +812,7 @@ export class ExternalPriceSource {
   async tick(): Promise<void> {
     this.maybeDiscover();
     this.sweep();
+    await this.serial(() => this.recheckMints()).catch((e) => this.log(`[paper] external mint re-check failed: ${(e as Error).message}`));
     const states = [...this.pools.values()];
     if (states.length) await this.serial(() => this.sampleBatch(states)).catch((e) => this.log(`[paper] external sampling failed: ${(e as Error).message}`));
   }

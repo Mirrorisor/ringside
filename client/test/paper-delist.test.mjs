@@ -348,7 +348,7 @@ test("a held market with an unreadable pool is delisted after 15 minutes and its
 import { ADMIT_RULES, LISTING_RULES, listingProblem, pickPools, parseGeckoPools } from "../dist/paper/external.js";
 test("admission rules", () => {
   assert.deepEqual(ADMIT_RULES, { sustainMs: 5 * MIN, liqDropPct: 80, liqDropWindowMs: 6 * HOUR });
-  assert.deepEqual(LISTING_RULES, { minAgeMs: 3 * HOUR, maxTurnover: 100, maxDropPct: 80 });
+  assert.deepEqual(LISTING_RULES, { minAgeMs: 3 * HOUR, maxTurnover: 100, maxDropPct: 80, activityMinTrades: 100, minTraders: 25, minSellerPct: 5, maxBuySellRatio: 10, maxTradesPerTrader: 50, blockImpersonators: 1 }); // the token-safety additions: docs/token-safety.md
 });
 
 test("sustained liquidity: a DISCOVERED pool is listed only after 5 minutes at or over the floor on every read; one dip restarts the clock; a searched pool is listed at once but cannot trade until it has held that long", async () => {

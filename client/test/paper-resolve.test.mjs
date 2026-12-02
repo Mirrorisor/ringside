@@ -7,7 +7,7 @@ import { parseMintInput, isSolanaAddress } from "../dist/paper/mintparse.js";
 import { parseTokenPools, tokenOfPoolDoc } from "../dist/paper/resolve.js";
 import { parseOnDemandRecords } from "../dist/paper/setup.js";
 import { WSOL } from "../dist/paper/external.js";
-import { key, SOL, gecko, paperWorld, ringsideToken } from "./external-harness.mjs";
+import { key, raw, SOL, gecko, paperWorld, ringsideToken } from "./external-harness.mjs";
 
 const HOUR = 3_600_000;
 // ---- parser ----
@@ -284,6 +284,31 @@ test("resolve: a pool too new, with wash-trading volume or crashed 80%+ in 24 h 
     assert.equal(T.ext.onDemandCount(), 0, "nothing was added");
     // the same coin with sane figures (old, 3x turnover, flat) is added
     const ok = w.pump(900n * SOL, 10n ** 12n); g.routes.set(`tokens/${ok.mint}/pools?page=1`, attrs(ok, ok.mint, { attrs: { pool_created_at: new Date(w.now - 2 * 86_400_000).toISOString(), volume_usd: { h24: "27000000" }, price_change_percentage: { h24: "-12" } } }));
+    assert.equal((await resolve(T, ok.mint)).json.added, true);
+  } finally { T.close(); }
+});
+
+test("resolve: a honeypot signature, an impersonator, an unsafe mint or a whale-held token is refused with its own code and reason (docs/token-safety.md)", async () => {
+  const g = fakeGt(), T = await paperWorld({ resolve: { fetchJson: g.fetchJson } });
+  try {
+    const w = T.w, old = new Date(w.now - 2 * 86_400_000).toISOString();
+    const attrs = (p, a) => { const doc = gecko("x", [row(p, p.mint, "pumpswap", "9000000")]); Object.assign(doc.data[0].attributes, { pool_created_at: old }, a); return doc; };
+    const cases = [
+      ["honeypot_signature", { transactions: { h24: { buys: 27618, sells: 13297, buyers: 2017, sellers: 11, unique_traders: 2017 } } }, /2017 wallets bought but only 11 sold/],
+      ["few_traders", { transactions: { h24: { buys: 400, sells: 380, buyers: 20, sellers: 20, unique_traders: 20 } } }, /only 20 wallets/],
+      ["impersonator", { name: "BONK / SOL" }, /reuses the name of BONK/],
+    ];
+    for (const [code, a, msg] of cases) {
+      const p = w.pump(900n * SOL, 10n ** 12n); g.routes.set(`tokens/${p.mint}/pools?page=1`, attrs(p, a));
+      const r = await resolve(T, p.mint); assert.equal(r.status, 422, code); assert.equal(r.json.error.code, code); assert.match(r.json.error.message, /not admitted/); assert.match(r.json.error.message, msg);
+    }
+    // on-chain: a freeze authority
+    const f = w.pump(900n * SOL, 10n ** 12n), d = Buffer.alloc(82); d.writeUInt32LE(1, 46); raw(key()).copy(d, 50); d[44] = 6; d[45] = 1; w.set(f.mint, d);
+    g.routes.set(`tokens/${f.mint}/pools?page=1`, attrs(f, {}));
+    const r = await resolve(T, f.mint); assert.equal(r.status, 422); assert.equal(r.json.error.code, "unsafe_token"); assert.match(r.json.error.message, /not admitted \(freeze authority is set/);
+    assert.equal(T.ext.onDemandCount(), 0, "nothing was added");
+    // a clean token with ordinary trading is added
+    const ok = w.pump(900n * SOL, 10n ** 12n); g.routes.set(`tokens/${ok.mint}/pools?page=1`, attrs(ok, { transactions: { h24: { buys: 5000, sells: 4000, buyers: 800, sellers: 450, unique_traders: 900 } } }));
     assert.equal((await resolve(T, ok.mint)).json.added, true);
   } finally { T.close(); }
 });

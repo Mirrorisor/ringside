@@ -75,12 +75,14 @@ export function dlmmPool({ xMint, yMint, xVault, yVault, active = 0, step = 25, 
 
 /** A fake RPC over a map of accounts. */
 export function world(startMs = 1_000_000_000) {
-  const w = { now: startMs, slot: 1_000_000n, accounts: new Map(), fail: false, calls: 0, keysRead: 0 };
+  const w = { now: startMs, slot: 1_000_000n, accounts: new Map(), largest: new Map(), fail: false, calls: 0, keysRead: 0 };
   w.set = (k, data, owner = TOKEN) => w.accounts.set(k, { data: new Uint8Array(data), owner });
   w.rpc = {
     async getSlot() { return w.slot; },
     async getCurves() { return []; },
     async getMultiple(keys) { return keys.map((k) => w.accounts.get(k)?.data ?? null); },
+    /** The largest token accounts a test registered with `w.largest.set(mint, [{ address, amount }])`; none registered = the chain cannot say (empty). */
+    async getTokenLargestAccounts(mint) { if (w.fail) throw new Error("rpc down"); return w.largest.get(mint) ?? []; },
     async getMultipleInfo(keys) { w.calls++; if (w.fail) throw new Error("rpc down"); w.keysRead += keys.length; return keys.map((k) => w.accounts.get(k) ?? null); },
   };
   w.limiter = new RateLimiter(() => 1_000_000, () => w.now);

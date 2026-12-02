@@ -14,7 +14,7 @@
  */
 import { PaperError } from "./errors.js";
 import { PoolReject, WSOL, VENUE_LABEL, isPoolAddress } from "./poolbase.js";
-import { LISTING_RULES, listingProblem, type ListingRules } from "./poolpick.js";
+import { LISTING_RULES, listingProblem, readTx24, type ListingRules, type Tx24 } from "./poolpick.js";
 import { venueOfDex, type ExternalPriceSource, type FetchJson, type PoolInspection } from "./external.js";
 
 export type ResolveState = "warming" | "ready" | "preview";
@@ -37,7 +37,7 @@ const HOUR = 3_600_000, MIN = 60_000;
 const REFUSAL_TTL_MS = 10 * MIN, PREVIEW_TTL_MS = 60_000, MAX_QUEUE = 8, MAX_INSPECT = 4;
 const GT = "https://api.geckoterminal.com/api/v2/networks/solana";
 
-interface Cand { pool: string; dex: string; venue: ReturnType<typeof venueOfDex>; liq: number; vol: number; /** GeckoTerminal gave a 24 h volume (0 is then a real 0, not a missing figure) */ volKnown: boolean; /** GeckoTerminal 24 h price change, percent */ chg24?: number; symbol: string; name: string; createdMs?: number }
+interface Cand { pool: string; dex: string; venue: ReturnType<typeof venueOfDex>; liq: number; vol: number; /** GeckoTerminal gave a 24 h volume (0 is then a real 0, not a missing figure) */ volKnown: boolean; /** GeckoTerminal 24 h price change, percent */ chg24?: number; /** GeckoTerminal 24 h trade, buyer and seller counts */ tx24?: Tx24; symbol: string; name: string; createdMs?: number }
 const clean = (s: unknown, max: number): string => (typeof s === "string" ? s.replace(/[^\p{L}\p{N} ._$-]/gu, "").trim().slice(0, max) : "");
 const rel = (e: unknown, r: string): string | null => { const v = (e as { relationships?: Record<string, { data?: { id?: unknown } }> }).relationships?.[r]?.data?.id; return typeof v === "string" ? v : null; };
 const tokOf = (e: unknown, r: string): string | null => { const v = rel(e, r); return v && v.startsWith("solana_") ? v.slice(7) : null; };
@@ -57,7 +57,7 @@ export function parseTokenPools(json: unknown, mint: string): { sol: Cand[]; oth
       const liqRaw = Number(a.reserve_in_usd), volRaw = Number((a.volume_usd as { h24?: unknown } | undefined)?.h24);
       const created = typeof a.pool_created_at === "string" ? Date.parse(a.pool_created_at) : NaN;
       const sym = clean(typeof a.name === "string" ? a.name.split(" / ").find((x) => x.trim().toUpperCase() !== "SOL") ?? "" : "", 12);
-      sol.push({ pool: a.address as string, dex, venue: venueOfDex(dex), liq: Number.isFinite(liqRaw) && liqRaw > 0 ? liqRaw : 0, vol: Number.isFinite(volRaw) && volRaw > 0 ? volRaw : 0, volKnown: Number.isFinite(volRaw), ...(Number.isFinite(Number((a.price_change_percentage as { h24?: unknown } | undefined)?.h24)) ? { chg24: Number((a.price_change_percentage as { h24?: unknown }).h24) } : {}), symbol: sym || mint.slice(0, 4), name: sym || mint.slice(0, 4), ...(Number.isFinite(created) && created > 0 ? { createdMs: created } : {}) });
+      sol.push({ pool: a.address as string, dex, venue: venueOfDex(dex), liq: Number.isFinite(liqRaw) && liqRaw > 0 ? liqRaw : 0, vol: Number.isFinite(volRaw) && volRaw > 0 ? volRaw : 0, volKnown: Number.isFinite(volRaw), ...(Number.isFinite(Number((a.price_change_percentage as { h24?: unknown } | undefined)?.h24)) ? { chg24: Number((a.price_change_percentage as { h24?: unknown }).h24) } : {}), symbol: sym || mint.slice(0, 4), name: sym || mint.slice(0, 4), ...(Number.isFinite(created) && created > 0 ? { createdMs: created } : {}), ...(readTx24(a) ? { tx24: readTx24(a)! } : {}) });
     } catch { other++; }
   }
   return { sol, other };
@@ -195,7 +195,7 @@ export class MarketResolver {
     const supported = parsed.sol.filter((c) => c.venue !== null).sort((a, b) => b.liq - a.liq || b.vol - a.vol).slice(0, MAX_INSPECT);
     const unsupportedNames = [...new Set(parsed.sol.filter((c) => c.venue === null).map((c) => c.dex || "unknown"))].slice(0, 3);
     if (!supported.length) throw refuse(422, "unsupported_venue", `Unsupported venue: ${unsupportedNames.join(", ")}.`);
-    let best: { i: PoolInspection; c: Cand } | null = null; let wrongOwner = false, lastReject = "";
+    let best: { i: PoolInspection; c: Cand } | null = null; let wrongOwner = false, lastReject = "", lastWhy = "";
     for (const c of supported) {
       if (this.o.ext.isBlocked(c.pool)) { lastReject = "delisted"; continue; } // delisted not long ago
       try {
@@ -203,17 +203,18 @@ export class MarketResolver {
         if (i.baseMint !== target) continue; // the pool is not about this token after all
         if (!best || i.solLamports > best.i.solLamports) best = { i, c };
       } catch (e) {
-        if (e instanceof PoolReject) { if (e.code === "wrong_owner") { wrongOwner = true; unsupportedNames.unshift(c.dex || "unknown"); } else lastReject = e.code; }
+        if (e instanceof PoolReject) { if (e.code === "wrong_owner") { wrongOwner = true; unsupportedNames.unshift(c.dex || "unknown"); } else { lastReject = e.code; lastWhy = e.message.replace(/^[a-z_]+: /, ""); } }
         else throw refuse(502, "rpc_error", "The chain could not be read right now; try again shortly.");
       }
     }
     if (!best) {
       if (wrongOwner && !lastReject) throw refuse(422, "unsupported_venue", `Unsupported venue: ${[...new Set(unsupportedNames)].slice(0, 3).join(", ")}.`);
+      if (lastReject === "unsafe_token" || lastReject === "concentrated_holders") throw refuse(422, lastReject, `This coin is not admitted (${lastWhy}).`); // a scam signature: say what it is
       throw refuse(422, "pool_unusable", `No pool of this coin can be priced safely${lastReject ? ` (${lastReject.replace(/_/g, " ")})` : ""}.`);
     }
     if (best.i.solLamports < this.minLiq) throw refuse(422, "low_liquidity", `No SOL pool with at least ${this.minLiqSol} SOL (the deepest has ${solText(best.i.solLamports)} SOL).`);
     if (this.minVol > 0 && best.c.volKnown && best.c.vol < this.minVol) throw refuse(422, "inactive", `This coin has almost no trading (about $${Math.round(best.c.vol)} in 24 h, the minimum is $${this.minVol}).`);
-    const bad = listingProblem({ ...(best.c.createdMs !== undefined ? { createdMs: best.c.createdMs } : {}), ...(best.c.volKnown ? { volume24hUsd: best.c.vol } : {}), liquidityUsd: best.c.liq, ...(best.c.chg24 !== undefined ? { priceChange24hPct: best.c.chg24 } : {}) }, this.rules, this.nowMs());
+    const bad = listingProblem({ ...(best.c.createdMs !== undefined ? { createdMs: best.c.createdMs } : {}), ...(best.c.volKnown ? { volume24hUsd: best.c.vol } : {}), liquidityUsd: best.c.liq, ...(best.c.chg24 !== undefined ? { priceChange24hPct: best.c.chg24 } : {}), ...(best.c.tx24 ? { tx24: best.c.tx24 } : {}), mint: best.i.baseMint, symbol: best.c.symbol, name: best.c.name }, this.rules, this.nowMs());
     if (bad) { const [code, why] = bad.split(": "); throw refuse(422, code, `This coin is not admitted (${why}).`); }
     return { r: this.shape(best.i, best.c.symbol, "preview", 300, false), c: best.c };
   }

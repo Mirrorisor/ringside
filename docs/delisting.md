@@ -12,13 +12,14 @@ nothing can price must not be on the platform, and nobody should stay stuck in i
 
 ## Rules (all in `DELIST_RULES`, `external.ts`; each can be set in the environment)
 
-A pool is delisted when ONE of these holds, each as a SUSTAINED condition:
+A pool is delisted when ONE of these holds (the first three as SUSTAINED conditions; the fourth, `unsafe`, after two mint re-reads in a row, see below):
 
 | Reason (`reason`) | Condition | Default | Env |
 | --- | --- | --- | --- |
 | `drained` | the pool's real SOL (vault balance net of fees) is under the liquidity floor on every read for this long, over at least 3 reads. Floor = `PAPER_EXTERNAL_MIN_LIQ_SOL` (300 SOL); a CONFIGURED pool (`PAPER_EXTERNAL_POOLS`) is exempt from the listing floor but is delisted under a tenth of it | 10 min | `PAPER_DELIST_LOW_LIQ_MIN` |
 | `broken` | the pool cannot be priced for a pool-side reason on every read for this long (account gone, vault missing, SOL reserve empty, swaps disabled, no longer the verified pool, over at least 3 reads) | 15 min | `PAPER_DELIST_BROKEN_MIN` |
 | `inactive` | the pool's two vault balances are EXACTLY unchanged (no swap at all) for this long | 12 h | `PAPER_DELIST_INACTIVE_HOURS` |
+| `unsafe` | the token's mint turned dangerous (freeze or mint authority, Token-2022 permanent delegate / hook / non-transferable / default-frozen / pausable, a transfer fee over the limit) on two mint re-reads in a row | re-read every 10 min | `PAPER_EXTERNAL_SAFETY_RECHECK_MIN` (0 = never), thresholds in docs/token-safety.md |
 
 No flapping:
 
@@ -60,6 +61,12 @@ Added after the Jellykit case: coins with huge volume but no real liquidity (rug
 * Code: `poolpick.ts` (`listingProblem`, `LISTING_RULES`: shared by discovery and search, and by `pickPools`, which the memecoin backtest fetcher also calls without rules so the backtest is unchanged),
   `external.ts` (`ADMIT_RULES`, `sustained`, the `liquidity_collapse` check in `sampleOne`), `resolve.ts`.
 
+## Token safety (scam tokens)
+
+Authorities and Token-2022 extensions on the mint, holder concentration, honeypot / wash-trading signatures in the trade statistics and impersonators are refused at admission, and every listed pool's mint is re-read every 10 minutes:
+a token that turns dangerous (a freeze or mint authority appears, a hook, a delegate, a fee ...) on **two reads in a row** is delisted with reason `unsafe` ("token unsafe") and its open positions are voided like any other delisting.
+All thresholds (`PAPER_EXTERNAL_BLOCK_FREEZE`, `_BLOCK_MINT_AUTH`, `_BLOCK_TOKEN2022_RISK`, `_MAX_TRANSFER_FEE_BPS`, `_MAX_TOP_HOLDER_PCT`, `_MAX_TOP10_PCT`, `_MIN_SELLER_PCT`, `_MAX_BUY_SELL_RATIO`, `_MIN_TRADERS`, `_MAX_TRADES_PER_TRADER`, `_ACTIVITY_MIN_TRADES`, `_BLOCK_IMPERSONATORS`, `_SAFETY_RECHECK_MIN`) and what is and is not feasible: **[docs/token-safety.md](token-safety.md)**.
+
 ## What happens to the market, positions and orders
 
 1. The source removes the pool, queues a `DelistNotice` (mint, pool, symbol, decimals, reason, last healthy price) and the price cache forgets the quote at once.
@@ -75,7 +82,7 @@ Added after the Jellykit case: coins with huge volume but no real liquidity (rug
 
 ## Voiding (the choice)
 
-A pool that was delisted for having no liquidity has no price anyone can trust: its last print may be a rug's, a frozen quote or an average of both, and any settlement price would pay
+A pool that was delisted for having no liquidity (or because its token turned unsafe: a freeze authority that can lock sellers out makes any exit price fiction) has no price anyone can trust: its last print may be a rug's, a frozen quote or an average of both, and any settlement price would pay
 some traders for a result nothing real backed. So nothing is settled at a price. **Every open position on the market is voided**: it is closed with exactly zero PnL, and the trader gets back everything
 they put into it (`basis`: the margin plus the open fees, and any funding they paid when they added to it). No price, no band, no fee, no funding charge. Longs and shorts are treated alike.
 Resting limit orders are cancelled and their collateral refunded, as before. The trade log row is `kind: "void"`, fill price shown as the entry price, `pnl` 0, with the note

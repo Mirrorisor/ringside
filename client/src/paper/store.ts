@@ -34,7 +34,7 @@ export interface LimitOrderRow {
 }
 export const CLOSING: readonly TradeKind[] = ["reduce", "close", "liquidation", "adl", "void"];
 /** Why an external market was delisted (external.ts `DelistNotice`). */
-export type DelistReason = "drained" | "broken" | "inactive";
+export type DelistReason = "drained" | "broken" | "inactive" | "unsafe";
 /** A delisted market's record: kept forever so history, orders and the market page can explain what happened. */
 export interface DelistedRow {
   mint: string; pool: string; symbol: string; name: string; decimals: number; reason: DelistReason; detail: string; ts: number;

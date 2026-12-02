@@ -131,7 +131,7 @@ export interface ServiceOptions {
 /** An external market not re-read for this long is not listed (its price is stale: the pool is gone, drained or unreadable); trading needs a quote under 30 s old anyway. */
 export const LIST_STALE_MS = 10 * 60_000;
 /** The words for each delisting reason, used by the API errors, the trade log note and the UI. */
-export const DELIST_TEXT: Record<DelistedRow["reason"], string> = { drained: "pool drained", broken: "pool unusable", inactive: "pool inactive" };
+export const DELIST_TEXT: Record<DelistedRow["reason"], string> = { drained: "pool drained", broken: "pool unusable", inactive: "pool inactive", unsafe: "token unsafe" };
 const delistMessage = (d: Pick<DelistedRow, "symbol" | "reason" | "ts">): string =>
   `${d.symbol || "This market"} was delisted (${DELIST_TEXT[d.reason]}) on ${new Date(d.ts * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC. Open positions were voided (closed at zero profit or loss, margin and fees returned); no new orders are accepted.`;
 /** The trade-log note of a voided position: what happened and what came back. */
