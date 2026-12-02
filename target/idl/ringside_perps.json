@@ -3401,6 +3401,21 @@
       "code": 6034,
       "name": "AdlIncomplete",
       "msg": "ADL needs every other open position of the market passed, so the ranking can be checked"
+    },
+    {
+      "code": 6035,
+      "name": "StaleSnapshot",
+      "msg": "A market with open interest has a stale unrealised-profit snapshot; crank it first"
+    },
+    {
+      "code": 6036,
+      "name": "MarketsMissing",
+      "msg": "Pass every market with open interest (once each) as remaining accounts"
+    },
+    {
+      "code": 6037,
+      "name": "BadMarketAccount",
+      "msg": "A remaining account is not a Ringside market, or is passed twice"
     }
   ],
   "types": [
@@ -3783,6 +3798,20 @@
               "insurance), already included in `Vault.unrealised_profit`. APPENDED."
             ],
             "type": "u64"
+          },
+          {
+            "name": "upnl_slot",
+            "docs": [
+              "Slot of the last `refresh_upnl` for this market. APPENDED after `upnl_snap`."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "oi_counted",
+            "docs": [
+              "True while this market is counted in `Vault.oi_markets` (it has open interest). APPENDED."
+            ],
+            "type": "bool"
           }
         ]
       }
@@ -4284,6 +4313,16 @@
               "vault would owe, deducted from LP assets. APPENDED after `net_oi_total`."
             ],
             "type": "u64"
+          },
+          {
+            "name": "oi_markets",
+            "docs": [
+              "Number of markets with open interest (each market's `oi_counted` flag). LP",
+              "deposits and withdrawals must be given exactly these markets (as remaining",
+              "accounts) so their `upnl_slot` freshness can be checked. APPENDED after",
+              "`unrealised_profit`; a resized vault starts at 0."
+            ],
+            "type": "u32"
           }
         ]
       }

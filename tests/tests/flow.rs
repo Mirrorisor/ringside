@@ -1562,12 +1562,12 @@ async fn perps_forfeit_after_30_days_moves_locked_into_protocol_fees_then_compou
     let payer = l.env.ctx.payer.pubkey();
     l.env
         .send(
-            &[Instruction {
+            &[with_market(Instruction {
                 program_id: perps::ID,
                 accounts: perps::accounts::CompoundProtocolFees { payer, vault: fx.vault, vault_usdc: fx.vault_usdc, treasury_config, treasury_lp, system_program: system_program::ID }
                     .to_account_metas(None),
                 data: perps::instruction::CompoundProtocolFees {}.data(),
-            }],
+            }, fx.market)],
             &[],
         )
         .await
@@ -1676,7 +1676,7 @@ async fn resize_market_grows_old_account_and_is_noop_on_new_one() {
 
     // Old layout (before `pool`, `grad_price_q64` and the volume window were appended): Market has no slack, so it no longer
     // deserializes until resized.
-    l.env.shrink_account(market, 64).await;
+    l.env.shrink_account(market, 73).await;
     let short = l.env.ctx.banks_client.get_account(market).await.unwrap().unwrap();
     assert!(perps::Market::try_deserialize(&mut short.data.as_slice()).is_err(), "old-size market cannot be read");
     l.env.warp(1).await;
@@ -1684,8 +1684,8 @@ async fn resize_market_grows_old_account_and_is_noop_on_new_one() {
     let grown = l.env.ctx.banks_client.get_account(market).await.unwrap().unwrap();
     assert_eq!(grown.data.len(), full_len);
     assert_eq!(grown.lamports, lamports_new, "payer funded the rent for the extra bytes");
-    assert_eq!(&grown.data[..full_len - 64], &short.data[..]);
-    assert_eq!(&grown.data[full_len - 64..], &[0u8; 64]);
+    assert_eq!(&grown.data[..full_len - 73], &short.data[..]);
+    assert_eq!(&grown.data[full_len - 73..], &[0u8; 73]);
     let after: perps::Market = l.env.get(market).await;
     assert_eq!(after.pool, Pubkey::default(), "new field reads zero: no stored pool");
     assert_eq!((after.grad_price_q64, after.vol_snap_slot, after.vol_snap_fees), (0, 0, 0), "the later fields read zero too");
@@ -1703,7 +1703,7 @@ async fn resize_market_grows_old_account_and_is_noop_on_new_one() {
     assert_eq!(custom_error(e), anchor_lang::error::ErrorCode::AccountDiscriminatorMismatch as u32);
     let fake = Pubkey::new_unique();
     let mut copy = l.env.ctx.banks_client.get_account(market).await.unwrap().unwrap();
-    copy.data.truncate(full_len - 64);
+    copy.data.truncate(full_len - 73);
     l.env.ctx.set_account(&fake, &solana_sdk::account::AccountSharedData::from(copy));
     let e = l.env.send(&[resize_market_ix(payer, fake)], &[]).await.unwrap_err();
     assert_eq!(custom_error(e), anchor_lang::error::ErrorCode::ConstraintSeeds as u32);
@@ -2329,6 +2329,12 @@ fn deposit_ix(vault: Pubkey, vault_usdc: Pubkey, owner: Pubkey, owner_usdc: Pubk
     }
 }
 
+/// Appends the market a LP deposit / withdrawal completion must be given (every market with open interest).
+fn with_market(mut ix: Instruction, market: Pubkey) -> Instruction {
+    ix.accounts.push(solana_sdk::instruction::AccountMeta::new_readonly(market, false));
+    ix
+}
+
 fn request_withdrawal_ix(vault: Pubkey, vault_usdc: Pubkey, owner: Pubkey, shares: u64) -> Instruction {
     Instruction {
         program_id: perps::ID,
@@ -2496,7 +2502,7 @@ async fn f2_expired_withdrawal_cannot_complete_and_re_request_restarts_the_delay
     let t0 = l.env.ctx.banks_client.get_sysvar::<solana_sdk::clock::Clock>().await.unwrap().unix_timestamp;
     l.env.send(&[request_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), a)], &[&lp]).await.unwrap();
     let unlock = t0 + perps::WITHDRAW_DELAY_SECONDS;
-    let done = complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc);
+    let done = with_market(complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc), fx.market);
 
     // Last second of the window still pays; the second after it is expired.
     l.env.set_time(unlock + perps::WITHDRAWAL_WINDOW_SECONDS + 1).await;
@@ -2547,7 +2553,7 @@ async fn f2_withdrawal_pays_the_lower_of_request_and_completion_price() {
     l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
     l.env.warp(2).await;
     let before = l.env.token_balance(fx.lp_usdc).await;
-    l.env.send(&[complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc)], &[&lp]).await.unwrap();
+    l.env.send(&[with_market(complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc), fx.market)], &[&lp]).await.unwrap();
     assert_eq!(l.env.token_balance(fx.lp_usdc).await - before, at_request, "paid at the request-time price");
 
     // Price falls after the request: the leaver takes the loss.
@@ -2564,7 +2570,7 @@ async fn f2_withdrawal_pays_the_lower_of_request_and_completion_price() {
     l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
     l.env.warp(2).await;
     let before = l.env.token_balance(fx.lp_usdc).await;
-    l.env.send(&[complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc)], &[&lp]).await.unwrap();
+    l.env.send(&[with_market(complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc), fx.market)], &[&lp]).await.unwrap();
     assert_eq!(l.env.token_balance(fx.lp_usdc).await - before, now_value, "paid at the completion price");
     let v: perps::Vault = l.env.get(fx.vault).await;
     assert_eq!(v.total_shares, v0.total_shares - shares);
@@ -2674,7 +2680,7 @@ async fn f5_pause_is_admin_only_blocks_opens_and_deposits_but_not_exits() {
     l.env.warp(1).await;
     let err = l.env.send(&[order_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG, perps::ORDER_INCREASE, 3 * USDC, 4 * USDC)], &[&trader, &sponsor]).await.unwrap_err();
     assert_eq!(custom_error(err), perr(perps::PerpsError::Paused));
-    let err = l.env.send(&[deposit_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc, USDC)], &[&lp]).await.unwrap_err();
+    let err = l.env.send(&[with_market(deposit_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc, USDC), fx.market)], &[&lp]).await.unwrap_err();
     assert_eq!(custom_error(err), perr(perps::PerpsError::Paused));
 
     // The queued increase is refunded when the keeper reaches it, not filled.
@@ -2697,7 +2703,7 @@ async fn f5_pause_is_admin_only_blocks_opens_and_deposits_but_not_exits() {
     l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
     l.env.warp(2).await;
     let lp_before = l.env.token_balance(fx.lp_usdc).await;
-    l.env.send(&[complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc)], &[&lp]).await.unwrap();
+    l.env.send(&[with_market(complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc), fx.market)], &[&lp]).await.unwrap();
     assert!(l.env.token_balance(fx.lp_usdc).await > lp_before);
 
     // Liquidation runs while paused: open a position first (unpause), break it, pause, liquidate.
@@ -2721,7 +2727,7 @@ async fn f5_pause_is_admin_only_blocks_opens_and_deposits_but_not_exits() {
     // Resuming reopens deposits.
     l.env.send(&[set_paused_ix(fx.vault, admin.pubkey(), false)], &[&admin]).await.unwrap();
     l.env.warp(1).await;
-    l.env.send(&[deposit_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc, USDC)], &[&lp]).await.unwrap();
+    l.env.send(&[with_market(deposit_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc, USDC), fx.market)], &[&lp]).await.unwrap();
 }
 
 #[tokio::test]
@@ -2807,7 +2813,7 @@ async fn f10_adl_mode_clears_once_the_market_recovers_and_not_before() {
 
     // LPs deposit: the budget grows ($40,000 more, budget $125), $24 is now under 80% of it.
     let big = l.env.usdc_account(&admin.pubkey(), 40_000 * USDC).await;
-    l.env.send(&[deposit_ix(fx.vault, fx.vault_usdc, admin.pubkey(), big, 40_000 * USDC)], &[&admin]).await.unwrap();
+    l.env.send(&[with_market(deposit_ix(fx.vault, fx.vault_usdc, admin.pubkey(), big, 40_000 * USDC), fx.market)], &[&admin]).await.unwrap();
     l.env.warp(1).await;
     l.env.send(&[adl.clone()], &[&keeper]).await.unwrap();
     let m: perps::Market = l.env.get(fx.market).await;
@@ -2899,7 +2905,7 @@ async fn resize_withdrawal_grows_an_old_request_and_it_is_paid_at_the_current_pr
     l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
     l.env.warp(2).await;
     l.env.shrink_account(request, 24).await;
-    let done = complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc);
+    let done = with_market(complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc), fx.market);
     assert!(l.env.send(&[done.clone()], &[&lp]).await.is_err(), "old-size request fails to load");
     // Only this program's withdrawal requests can be resized.
     assert!(l.env.send(&[resize(fx.market)], &[]).await.is_err());
@@ -3004,7 +3010,7 @@ async fn hardening_lp_share_price_includes_unrealised_trader_profit() {
 
     // A depositor now enters at the lower NAV: more shares per dollar than before the winner existed.
     let big = l.env.usdc_account(&admin.pubkey(), 1_000 * USDC).await;
-    l.env.send(&[deposit_ix(fx.vault, fx.vault_usdc, admin.pubkey(), big, 1_000 * USDC)], &[&admin]).await.unwrap();
+    l.env.send(&[with_market(deposit_ix(fx.vault, fx.vault_usdc, admin.pubkey(), big, 1_000 * USDC), fx.market)], &[&admin]).await.unwrap();
     let minted = (l.env.get::<perps::Vault>(fx.vault).await).total_shares - v1.total_shares;
     let fair_before = 1_000 * USDC as u128 * (v0.total_shares as u128 + perps::VIRTUAL_SHARES) / (perps::lp_assets(&v0, bal) as u128 + perps::VIRTUAL_ASSETS);
     assert!(minted as u128 > fair_before, "shares minted {minted} > {fair_before}: the depositor does not get the winner's profit for free");
@@ -3029,7 +3035,7 @@ async fn hardening_lp_cannot_withdraw_the_capital_behind_open_interest() {
     l.env.send(&[request_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), all)], &[&lp]).await.unwrap();
     l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
     l.env.warp(2).await;
-    let err = l.env.send(&[complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc)], &[&lp]).await.unwrap_err();
+    let err = l.env.send(&[with_market(complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc), fx.market)], &[&lp]).await.unwrap_err();
     assert_eq!(custom_error(err), perr(perps::PerpsError::OiUtilization));
     assert_eq!((l.env.get::<perps::Vault>(fx.vault).await).total_shares, all, "nothing left the vault");
 
@@ -3041,7 +3047,7 @@ async fn hardening_lp_cannot_withdraw_the_capital_behind_open_interest() {
     l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
     l.env.warp(2).await;
     let before = l.env.token_balance(fx.lp_usdc).await;
-    l.env.send(&[complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc)], &[&lp]).await.unwrap();
+    l.env.send(&[with_market(complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc), fx.market)], &[&lp]).await.unwrap();
     assert!(l.env.token_balance(fx.lp_usdc).await - before > 9_900 * USDC);
 }
 
@@ -3215,6 +3221,53 @@ async fn hardening_same_slot_spot_move_cannot_liquidate_a_healthy_position() {
     l.env.warp(1).await;
     l.env.send(&[position_ix(&l, &fx, fx.position, fx.trader_usdc, true)], &[&keeper]).await.unwrap();
     assert_eq!((l.env.get::<perps::Position>(fx.position).await).size_usd, 0);
+}
+
+// --- Hardening: LP pricing needs fresh unrealised-profit snapshots -----------------
+
+#[tokio::test]
+async fn hardening_stale_upnl_snapshot_blocks_lp_deposit_and_withdrawal_completion() {
+    let (mut l, fx) = perps_market().await; // $8 long open: market.upnl_slot was set by the fill
+    let (admin, lp) = (l.env.authority.insecure_clone(), fx.lp.insecure_clone());
+    let (missing, stale, bad) = (perr(perps::PerpsError::MarketsMissing), perr(perps::PerpsError::StaleSnapshot), perr(perps::PerpsError::BadMarketAccount));
+    let (v0, m0): (perps::Vault, perps::Market) = (l.env.get(fx.vault).await, l.env.get(fx.market).await);
+    assert_eq!((v0.oi_markets, m0.oi_counted), (1, true));
+    let big = l.env.usdc_account(&admin.pubkey(), 3_000 * USDC).await;
+    let dep = |markets: &[Pubkey]| {
+        let mut ix = deposit_ix(fx.vault, fx.vault_usdc, admin.pubkey(), big, 100 * USDC);
+        for m in markets { ix = with_market(ix, *m); }
+        ix
+    };
+
+    // The caller must name every market with open interest, once each, and only markets.
+    l.env.warp(1).await;
+    assert_eq!(custom_error(l.env.send(&[dep(&[])], &[&admin]).await.unwrap_err()), missing, "market omitted");
+    l.env.warp(1).await;
+    assert_eq!(custom_error(l.env.send(&[dep(&[fx.market, fx.market])], &[&admin]).await.unwrap_err()), bad, "same market twice");
+    l.env.warp(1).await;
+    assert_eq!(custom_error(l.env.send(&[dep(&[fx.vault])], &[&admin]).await.unwrap_err()), bad, "not a market");
+    l.env.warp(1).await;
+    l.env.send(&[dep(&[fx.market])], &[&admin]).await.unwrap(); // fresh: allowed
+
+    // The market moves in the traders' favour while the keeper is down: nothing refreshes the snapshot.
+    make_winner(&mut l, &fx).await;
+    let part = (l.env.get::<perps::LpAccount>(fx.lp_acc).await).shares / 100;
+    l.env.send(&[request_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), part)], &[&lp]).await.unwrap(); // the request itself is not gated
+    l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
+    l.env.warp(perps::UPNL_MAX_AGE_SLOTS + 50).await;
+    let nav_stale = lp_value_of(&mut l, &fx, 1_000_000_000).await;
+    let err = l.env.send(&[dep(&[fx.market])], &[&admin]).await.unwrap_err();
+    assert_eq!(custom_error(err), stale, "a deposit would be priced off a snapshot that is more than one window old");
+    let done = with_market(complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc), fx.market);
+    assert_eq!(custom_error(l.env.send(&[done.clone()], &[&lp]).await.unwrap_err()), stale, "and so would a withdrawal");
+
+    // A fresh crank makes both possible again, now at the true (lower) NAV.
+    l.env.send(&[crank_ix(&fx, l.curve)], &[]).await.unwrap();
+    assert!(lp_value_of(&mut l, &fx, 1_000_000_000).await < nav_stale, "the crank brought the winner's profit into the NAV");
+    l.env.warp(1).await;
+    l.env.send(&[dep(&[fx.market])], &[&admin]).await.unwrap();
+    l.env.warp(1).await;
+    l.env.send(&[done], &[&lp]).await.unwrap();
 }
 
 // --- Hardening: volatility guard on new risk (on-chain subset of the paper overlay) --

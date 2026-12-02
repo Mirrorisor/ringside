@@ -124,6 +124,8 @@ class Reader {
 export interface OrderRequest { key: Address; owner: Address; market: Address; side: number; kind: number; requestSlot: bigint; rentPayer: Address }
 export interface Position { key: Address; owner: Address; market: Address; side: number; collateral: bigint; sizeUsd: bigint; entryQ64: bigint }
 export interface Market { key: Address; mint: Address; curve: Address; tier: number; reduceOnly: boolean; adlMode: boolean; bandAnchorQ64: bigint; creatorFeesLocked: bigint;
+  /** True while the market has open interest (oi_long + oi_short > 0): LP pricing instructions must be given such markets. */
+  hasOi: boolean;
   /** The Raydium pool fixed at graduate_market; null when none is stored (Tier 0, graduated before the field, or not yet resized). */
   pool: Address | null }
 
@@ -142,19 +144,28 @@ export function decodePosition(key: Address, d: Uint8Array): Position {
   return { key, owner, market, side, collateral, sizeUsd, entryQ64: r.u128() };
 }
 
+/**
+ * The markets an LP deposit, a withdrawal completion, a treasury deposit or a fee compound must be given as
+ * (read-only) remaining accounts: EVERY market with open interest, once each. The program refuses the call when
+ * one is missing or when any has an unrealised-profit snapshot older than one TWAP window (the keeper's crank keeps them fresh).
+ */
+export function lpFreshnessAccounts(markets: Iterable<Market>): Address[] {
+  return [...markets].filter((m) => m.hasOi).map((m) => m.key);
+}
+
 export function decodeMarket(key: Address, d: Uint8Array): Market {
   const r = new Reader(d);
   const mint = r.pubkey(), curve = r.pubkey();
   r.pubkey(); // creator
   const tier = r.u8();
-  r.u64(); r.u64(); r.u64(); r.u64(); // created_slot, oi_long, oi_short, oi_cap_override
+  r.u64(); const oiLong = r.u64(), oiShort = r.u64(); r.u64(); // created_slot, oi_long, oi_short, oi_cap_override
   r.i128(); r.i64(); // funding_index, last_funding_ts
   const bandAnchorQ64 = r.u128();
   r.u64(); r.i128(); r.u64(); r.u64(); // band_anchor_slot, trader_net_pnl, insurance, creator_fees
   const reduceOnly = r.bool(), adlMode = r.bool();
   r.u8(); // bump
   const creatorFeesLocked = r.u64OrZero();
-  return { key, mint, curve, tier, reduceOnly, adlMode, bandAnchorQ64, creatorFeesLocked, pool: r.pubkeyOrNull() };
+  return { key, mint, curve, tier, reduceOnly, adlMode, bandAnchorQ64, creatorFeesLocked, hasOi: oiLong + oiShort > 0n, pool: r.pubkeyOrNull() };
 }
 
 /**
@@ -403,6 +414,7 @@ export class Keeper {
   private async compoundFees() {
     const v = await this.readVault();
     if (v.protocolFees < COMPOUND_MIN) return;
+    await this.refreshMarkets(); // the program prices the new shares off every market's unrealised-profit snapshot
     // The treasury is named by the admin (set_treasury); until then there's nothing to compound into.
     const [config] = await getProgramDerivedAddress({ programAddress: PERPS_PROGRAM, seeds: [new TextEncoder().encode("treasury")] });
     const cfg = await this.rpc.getAccountInfo(config, { encoding: "base64" }).send();
@@ -418,6 +430,7 @@ export class Keeper {
       accounts: [
         { address: this.signer.address, role: AccountRole.WRITABLE_SIGNER }, w(this.vault), ro(this.vaultUsdc), ro(config), w(treasuryLp),
         ro(address("11111111111111111111111111111111")),
+        ...lpFreshnessAccounts(this.markets.values()).map(ro),
       ],
       data: IX.compoundProtocolFees,
     });

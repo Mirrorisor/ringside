@@ -76,3 +76,14 @@ test("decoders read creator_fees_locked as the last field and treat missing byte
   m.fill(7, 228, 260);
   assert.equal(decodeMarket("m", new Uint8Array(m)).pool, getAddressDecoder().decode(new Uint8Array(32).fill(7)));
 });
+
+test("lpFreshnessAccounts: exactly the markets with open interest (LP pricing instructions must be given these)", async () => {
+  const { lpFreshnessAccounts } = await import("../dist/keeper.js");
+  const m = Buffer.alloc(260);
+  assert.equal(decodeMarket("m", new Uint8Array(m)).hasOi, false, "no open interest");
+  m.writeBigUInt64LE(5n, 8 + 32 * 3 + 1 + 8 + 8); // oi_short (after discriminator, mint, curve, creator, tier, created_slot, oi_long)
+  assert.equal(decodeMarket("m", new Uint8Array(m)).hasOi, true, "short side only still counts");
+  const list = [{ key: "a", hasOi: true }, { key: "b", hasOi: false }, { key: "c", hasOi: true }];
+  assert.deepEqual(lpFreshnessAccounts(list), ["a", "c"]);
+  assert.deepEqual(lpFreshnessAccounts([]), []);
+});

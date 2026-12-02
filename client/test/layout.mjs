@@ -14,7 +14,7 @@ eq(fx.ORDER.slice(0, 16), disc("OrderRequest"), "order disc");
 const m = decodeMarket("m", bytes(fx.MARKET));
 eq(m.creatorFeesLocked, 20n, "market creator_fees_locked");
 eq(m.pool, getAddressDecoder().decode(new Uint8Array(32).fill(21)), "market pool");
-eq(m.tier, 1, "tier"); eq(m.reduceOnly, true, "reduceOnly"); eq(m.adlMode, true, "adl"); eq(m.bandAnchorQ64, 15n << 64n, "anchor");
+eq(m.hasOi, true, "hasOi (fixture oi_long/oi_short are non-zero)"); eq(m.tier, 1, "tier"); eq(m.reduceOnly, true, "reduceOnly"); eq(m.adlMode, true, "adl"); eq(m.bandAnchorQ64, 15n << 64n, "anchor");
 const p = decodePosition("p", bytes(fx.POSITION));
 eq(p.side, 1, "side"); eq(p.collateral, 6n, "col"); eq(p.sizeUsd, 7n, "size"); eq(p.entryQ64, (8n << 64n) + 3n, "entry");
 const o = decodeOrder("o", bytes(fx.ORDER));

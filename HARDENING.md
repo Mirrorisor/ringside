@@ -85,3 +85,26 @@ insurance and the vault. The remaining defences are unchanged: the per-market lo
 
 Test: `hardening_same_slot_spot_move_cannot_liquidate_a_healthy_position` (native flow): a position with equity above maintenance at the mark cannot be liquidated by a sell
 on the curve in the SAME transaction, nor by a deep dump already landed; a position under water at the mark is still liquidated. It fails on the previous code.
+
+### 2. LOW: LP pricing refuses a stale unrealised-profit snapshot
+
+`Vault.unrealised_profit` is the sum of per-market `upnl_snap`, refreshed only when a market is traded, liquidated, ADL'd or cranked. With the keeper down while a market moves,
+`lp_assets` was wrong and shares were priced off it. Now:
+
+* `Market.upnl_slot` (set by every `refresh_upnl`), `Market.oi_counted` and `Vault.oi_markets` (number of markets with open interest, kept by `sync_position`) are appended.
+* `deposit_liquidity`, `withdraw_liquidity` (completion), `deposit_to_treasury` and `compound_protocol_fees` (every instruction that mints or redeems shares at the NAV)
+  take EVERY market with open interest as remaining accounts, once each (`check_upnl_fresh`). They fail with `MarketsMissing` (count differs from `Vault.oi_markets`), `BadMarketAccount`
+  (not a market, or duplicated) or `StaleSnapshot` (a market with open interest was last refreshed more than `UPNL_MAX_AGE_SLOTS` = 750 slots, one TWAP window, ago).
+  `request_withdrawal` is not gated: it only records a price, and completion pays the LOWER of that and the completion price.
+* Why remaining accounts and not a vault-level "oldest slot": the oldest of N snapshots cannot be maintained incrementally, and "the keeper cranks all markets in one transaction" cannot be checked on chain.
+* Keeper (`client/src/keeper.ts`): it already cranks every market about once a minute (5x inside the bound); `compoundFees` now passes `lpFreshnessAccounts(markets)`. Any UI or script that
+  deposits or completes a withdrawal must pass the same list (exported helper `lpFreshnessAccounts`). The bound is satisfied only while the keeper runs: with it down, LP deposits and withdrawals pause (exits are delayed, not lost; positions can still be closed).
+
+Migration: markets grow from 336 to 345 bytes, the vault from 174 to 178 (`resize_market`, `resize_vault`; `client/scripts/resize-accounts.ts` updated, Rust size pins updated, IDL regenerated).
+`oi_markets` starts at 0 on a resized vault, so a market that already holds open interest is not counted and would make every LP call fail with `MarketsMissing` (fails closed).
+As before: close positions (or redeploy) before upgrading a market that has open interest.
+Trade-off: the transaction carries one account per market with open interest (about 360 bytes of account data each is NOT in the tx; only a 32-byte key plus the loaded size); with many active markets use a lookup table.
+
+Tests: `hardening_stale_upnl_snapshot_blocks_lp_deposit_and_withdrawal_completion` (native flow: omitted / duplicated / non-market account refused, fresh allowed, a winner appears while the keeper is
+down and a deposit and a withdrawal completion are refused after one window, a crank makes both succeed at the lower NAV); Rust units for the `oi_markets` counter and `upnl_slot`;
+`lpFreshnessAccounts` and the `hasOi` decoder in the client tests.

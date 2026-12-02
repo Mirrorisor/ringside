@@ -276,6 +276,7 @@ pub mod ringside_perps {
     pub fn deposit_liquidity(ctx: Context<Liquidity>, amount: u64) -> Result<()> {
         require!(!ctx.accounts.vault.paused, PerpsError::Paused);
         require!(amount > 0, PerpsError::ZeroAmount);
+        check_upnl_fresh(&ctx.accounts.vault, ctx.remaining_accounts, Clock::get()?.slot)?;
         let assets = lp_assets(&ctx.accounts.vault, ctx.accounts.vault_usdc.amount);
         let v = &mut ctx.accounts.vault;
         let shares = shares_for(v, assets, amount)?;
@@ -355,6 +356,7 @@ pub mod ringside_perps {
         require!(now >= r.unlock_ts, PerpsError::WithdrawalLocked);
         require!(now <= r.unlock_ts.saturating_add(WITHDRAWAL_WINDOW_SECONDS), PerpsError::WithdrawalExpired);
         require!(shares > 0, PerpsError::ZeroAmount);
+        check_upnl_fresh(&ctx.accounts.vault, ctx.remaining_accounts, Clock::get()?.slot)?;
         let assets = lp_assets(&ctx.accounts.vault, ctx.accounts.vault_usdc.amount);
         let mut amount = assets_for_shares(shares, assets, ctx.accounts.vault.total_shares)?;
         if r.request_total_shares > 0 {
@@ -600,7 +602,7 @@ pub mod ringside_perps {
         }
 
         cover_with_insurance(vault, market);
-        refresh_upnl(vault, market, mark);
+        refresh_upnl(vault, market, mark, clock.slot);
         check_budget(market, lp_value);
         Ok(())
     }
@@ -642,7 +644,7 @@ pub mod ringside_perps {
         emit!(PositionClosed { owner: pos.owner, market: pos.market, side: pos.side, realized_pnl: -(pos.collateral as i64), payout: 0, mark_q64: lp, reason: 1 });
         reset_position(pos);
         cover_with_insurance(vault, market);
-        refresh_upnl(vault, market, mark);
+        refresh_upnl(vault, market, mark, clock.slot);
         check_budget(market, lp_value);
         Ok(())
     }
@@ -714,7 +716,7 @@ pub mod ringside_perps {
         emit!(PositionClosed { owner: pos.owner, market: pos.market, side: pos.side, realized_pnl: realized as i64, payout, mark_q64: px, reason: 2 });
         reset_position(pos);
         cover_with_insurance(vault, market);
-        refresh_upnl(vault, market, mark);
+        refresh_upnl(vault, market, mark, clock.slot);
         Ok(())
     }
 
@@ -725,7 +727,7 @@ pub mod ringside_perps {
         accrue_funding(&mut ctx.accounts.market, &ctx.accounts.vault, view.sol_reserve, clock.unix_timestamp)?;
         let (mark, _) = mark_price(&mut ctx.accounts.market, &view, clock.slot);
         // Keeps the vault's unrealised-profit deduction fresh for markets nobody trades in.
-        refresh_upnl(&mut ctx.accounts.vault, &mut ctx.accounts.market, mark);
+        refresh_upnl(&mut ctx.accounts.vault, &mut ctx.accounts.market, mark, clock.slot);
         if ctx.accounts.market.tier == 0 {
             roll_volume_window(&mut ctx.accounts.market, &ctx.accounts.curve, clock.slot);
         }
@@ -843,6 +845,7 @@ pub mod ringside_perps {
     /// reserved and start backing trades. The treasury takes fees as cash by
     /// claiming them first (claim_protocol_fees, admin only).
     pub fn compound_protocol_fees(ctx: Context<CompoundProtocolFees>) -> Result<()> {
+        check_upnl_fresh(&ctx.accounts.vault, ctx.remaining_accounts, Clock::get()?.slot)?;
         let assets = lp_assets(&ctx.accounts.vault, ctx.accounts.vault_usdc.amount);
         let v = &mut ctx.accounts.vault;
         let amount = v.protocol_fees;
@@ -875,6 +878,7 @@ pub mod ringside_perps {
     pub fn deposit_to_treasury(ctx: Context<DepositToTreasury>, amount: u64) -> Result<()> {
         require!(!ctx.accounts.vault.paused, PerpsError::Paused);
         require!(amount > 0, PerpsError::ZeroAmount);
+        check_upnl_fresh(&ctx.accounts.vault, ctx.remaining_accounts, Clock::get()?.slot)?;
         let assets = lp_assets(&ctx.accounts.vault, ctx.accounts.vault_usdc.amount);
         let v = &mut ctx.accounts.vault;
         let shares = shares_for(v, assets, amount)?;
@@ -1506,6 +1510,11 @@ pub fn sync_position(v: &mut Vault, m: &mut Market, side: u8, old: (u64, u128), 
         m.open_positions = m.open_positions.saturating_sub(1);
     }
     v.net_oi_total = v.net_oi_total.saturating_sub(net0).saturating_add(net_oi(m));
+    let active = m.oi_long > 0 || m.oi_short > 0;
+    if active != m.oi_counted {
+        m.oi_counted = active;
+        v.oi_markets = if active { v.oi_markets.saturating_add(1) } else { v.oi_markets.saturating_sub(1) };
+    }
 }
 
 /// Traders' unrealised profit on a market at `mark`, from the aggregates:
@@ -1521,10 +1530,37 @@ pub fn unrealised_profit_at(m: &Market, mark: u128) -> u64 {
 }
 
 /// Recomputes this market's contribution to `Vault.unrealised_profit`.
-pub fn refresh_upnl(v: &mut Vault, m: &mut Market, mark: u128) {
+pub fn refresh_upnl(v: &mut Vault, m: &mut Market, mark: u128, slot: u64) {
     let new = unrealised_profit_at(m, mark);
     v.unrealised_profit = v.unrealised_profit.saturating_sub(m.upnl_snap).saturating_add(new);
     m.upnl_snap = new;
+    m.upnl_slot = slot;
+}
+
+/// How old (slots) a market's unrealised-profit snapshot may be when LP shares are priced.
+/// One TWAP window (about 5 minutes); the keeper cranks every market about once a minute.
+pub const UPNL_MAX_AGE_SLOTS: u64 = TWAP_WINDOW_SLOTS;
+
+/// LP pricing guard. `Vault.unrealised_profit` is a sum of per-market snapshots that only move when
+/// the market is traded, liquidated, ADL'd or cranked, so a stalled keeper leaves it stale and shares
+/// would be priced off a wrong NAV. `rem` must be EVERY market with open interest (each once) and
+/// each must have been refreshed within `UPNL_MAX_AGE_SLOTS`. Markets without open interest may
+/// be passed and are ignored.
+pub fn check_upnl_fresh(v: &Vault, rem: &[AccountInfo], slot: u64) -> Result<()> {
+    let mut seen: Vec<Pubkey> = Vec::new();
+    let mut active: u32 = 0;
+    for info in rem {
+        require_keys_eq!(*info.owner, crate::ID, PerpsError::BadMarketAccount);
+        require!(!seen.contains(info.key), PerpsError::BadMarketAccount);
+        seen.push(*info.key);
+        let m = Market::try_deserialize(&mut &info.try_borrow_data()?[..]).map_err(|_| error!(PerpsError::BadMarketAccount))?;
+        if m.oi_long > 0 || m.oi_short > 0 {
+            active += 1;
+            require!(slot.saturating_sub(m.upnl_slot) <= UPNL_MAX_AGE_SLOTS, PerpsError::StaleSnapshot);
+        }
+    }
+    require!(active == v.oi_markets, PerpsError::MarketsMissing);
+    Ok(())
 }
 
 fn pay_from_vault<'info>(
@@ -1588,6 +1624,11 @@ pub struct Vault {
     /// Sum over markets of `Market.upnl_snap`: traders' unrealised profit the
     /// vault would owe, deducted from LP assets. APPENDED after `net_oi_total`.
     pub unrealised_profit: u64,
+    /// Number of markets with open interest (each market's `oi_counted` flag). LP
+    /// deposits and withdrawals must be given exactly these markets (as remaining
+    /// accounts) so their `upnl_slot` freshness can be checked. APPENDED after
+    /// `unrealised_profit`; a resized vault starts at 0.
+    pub oi_markets: u32,
 }
 
 #[account]
@@ -1691,6 +1732,10 @@ pub struct Market {
     /// This market's last-computed unrealised trader profit (net of its
     /// insurance), already included in `Vault.unrealised_profit`. APPENDED.
     pub upnl_snap: u64,
+    /// Slot of the last `refresh_upnl` for this market. APPENDED after `upnl_snap`.
+    pub upnl_slot: u64,
+    /// True while this market is counted in `Vault.oi_markets` (it has open interest). APPENDED.
+    pub oi_counted: bool,
 }
 
 #[account]
@@ -2350,6 +2395,12 @@ pub enum PerpsError {
     OiUtilization,
     #[msg("ADL needs every other open position of the market passed, so the ranking can be checked")]
     AdlIncomplete,
+    #[msg("A market with open interest has a stale unrealised-profit snapshot; crank it first")]
+    StaleSnapshot,
+    #[msg("Pass every market with open interest (once each) as remaining accounts")]
+    MarketsMissing,
+    #[msg("A remaining account is not a Ringside market, or is passed twice")]
+    BadMarketAccount,
 }
 
 #[cfg(test)]
@@ -2379,7 +2430,7 @@ mod tests {
             oi_long: 0, oi_short: 0, oi_cap_override: 0, funding_index: 0, last_funding_ts: 0,
             band_anchor_q64: entry, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
             reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(),
-            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0,
+            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false,
         };
         let (payout, realized) = settle_close(&p, &m, entry / 10, 3_000_000).unwrap();
         assert_eq!(payout, 0);
@@ -2435,12 +2486,42 @@ mod tests {
         m.insurance = 30_000_000;
         assert_eq!(unrealised_profit_at(&m, 2 * q), 70_000_000);
         assert_eq!(unrealised_profit_at(&m, q / 2), 0, "losses are not credited");
-        refresh_upnl(&mut v, &mut m, 2 * q);
+        refresh_upnl(&mut v, &mut m, 2 * q, 7);
         assert_eq!(v.unrealised_profit, 70_000_000);
         assert_eq!(lp_assets(&v, 1_000_000_000), 930_000_000);
         // a second refresh replaces the snapshot instead of adding to it
-        refresh_upnl(&mut v, &mut m, q);
+        refresh_upnl(&mut v, &mut m, q, 8);
         assert_eq!((v.unrealised_profit, m.upnl_snap), (0, 0));
+    }
+
+    #[test]
+    fn oi_markets_counts_each_market_once_while_it_has_open_interest() {
+        let q = 1u128 << 64;
+        let (mut v, mut m1, mut m2) = (vault(1), market(0), market(0));
+        let mut open = |v: &mut Vault, m: &mut Market, side: u8, size: u64| {
+            let net = net_oi(m);
+            if side == SIDE_LONG { m.oi_long += size } else { m.oi_short += size }
+            sync_position(v, m, side, (0, 0), (size, q), net);
+        };
+        open(&mut v, &mut m1, SIDE_LONG, 100);
+        open(&mut v, &mut m1, SIDE_SHORT, 50); // same market again: still one
+        assert_eq!((v.oi_markets, m1.oi_counted), (1, true));
+        open(&mut v, &mut m2, SIDE_SHORT, 10);
+        assert_eq!(v.oi_markets, 2);
+        let net = net_oi(&m1);
+        m1.oi_long = 0; m1.oi_short = 0;
+        sync_position(&mut v, &mut m1, SIDE_LONG, (100, q), (0, 0), net);
+        assert_eq!((v.oi_markets, m1.oi_counted), (1, false));
+    }
+
+    #[test]
+    fn refresh_upnl_records_the_slot_of_the_snapshot() {
+        let q = 1u128 << 64;
+        let (mut v, mut m) = (vault(1), market(0));
+        assert_eq!(m.upnl_slot, 0);
+        refresh_upnl(&mut v, &mut m, q, 12_345);
+        assert_eq!(m.upnl_slot, 12_345);
+        assert_eq!(UPNL_MAX_AGE_SLOTS, TWAP_WINDOW_SLOTS);
     }
 
     #[test]
@@ -2491,7 +2572,7 @@ mod tests {
         Vault {
             authority: Pubkey::default(), price_authority: Pubkey::default(), usdc_mint: Pubkey::default(), total_shares,
             trader_collateral: 0, reserved: 0, protocol_fees: 0, sol_usd_e6: 0, sol_usd_ts: 0, tier0_cap_bps: 0, skew_cap_bps: 0,
-            paused: false, bump: 0, net_oi_total: 0, unrealised_profit: 0,
+            paused: false, bump: 0, net_oi_total: 0, unrealised_profit: 0, oi_markets: 0,
         }
     }
 
@@ -2500,7 +2581,7 @@ mod tests {
             mint: Pubkey::default(), curve: Pubkey::default(), creator: Pubkey::default(), tier, created_slot: 0,
             oi_long: 0, oi_short: 0, oi_cap_override: 0, funding_index: 0, last_funding_ts: 0,
             band_anchor_q64: 0, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
-            reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(), grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0,
+            reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(), grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false,
         }
     }
 
@@ -2763,7 +2844,7 @@ mod oracle_tests {
             oi_long: 0, oi_short: 0, oi_cap_override: 0, funding_index: 0, last_funding_ts: 0,
             band_anchor_q64: 1, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
             reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(),
-            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0,
+            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false,
         };
         use ringside_launch::{Curve, Observation, OBSERVATIONS};
         let mut c = Curve {
@@ -2812,7 +2893,7 @@ mod layout_fixture {
         Market {
             mint: k(1), curve: k(2), creator: k(3), tier: 1, created_slot: 9, oi_long: 10, oi_short: 11, oi_cap_override: 12,
             funding_index: -13, last_funding_ts: 14, band_anchor_q64: 15u128 << 64, band_anchor_slot: 16, trader_net_pnl: -17,
-            insurance: 18, creator_fees: 19, reduce_only: true, adl_mode: true, bump: 254, creator_fees_locked: 20, pool: k(21), grad_price_q64: (22u128 << 64) + 1, vol_snap_slot: 23, vol_snap_fees: 24, open_positions: 25, units_long: 26, units_short: 27, upnl_snap: 28,
+            insurance: 18, creator_fees: 19, reduce_only: true, adl_mode: true, bump: 254, creator_fees_locked: 20, pool: k(21), grad_price_q64: (22u128 << 64) + 1, vol_snap_slot: 23, vol_snap_fees: 24, open_positions: 25, units_long: 26, units_short: 27, upnl_snap: 28, upnl_slot: 29, oi_counted: true,
         }.try_serialize(&mut out).unwrap();
         println!("MARKET {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
         let mut out = Vec::new();
@@ -2828,12 +2909,12 @@ mod layout_fixture {
     /// predate the `pool` field. Update both together.
     #[test]
     fn market_account_size_matches_resize_script() {
-        assert_eq!(8 + Market::INIT_SPACE, 336);
+        assert_eq!(8 + Market::INIT_SPACE, 345);
     }
     /// Same for `VAULT_LEN`.
     #[test]
     fn vault_account_size_matches_resize_script() {
-        assert_eq!(8 + Vault::INIT_SPACE, 174);
+        assert_eq!(8 + Vault::INIT_SPACE, 178);
     }
     /// Same for `WITHDRAWAL_LEN` in `client/scripts/resize-accounts.ts`.
     #[test]
