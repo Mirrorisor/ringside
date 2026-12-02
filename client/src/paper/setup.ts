@@ -125,6 +125,7 @@ export function externalSource(ringside: PriceSource, rpc: PaperRpc, limiter: Ra
   if (!gate.enabled) { if (gate.reason) log(gate.reason); return ringside; }
   const ext = new ExternalPriceSource({
     rpc, limiter, crankMs: Math.max(1_000, crankMs), max: cfg.max, log,
+    minLiqLamports: BigInt(Math.round(num(env, "PAPER_EXTERNAL_MIN_LIQ_SOL", 300) * 1e9)), // real SOL in the pool, read on chain (GeckoTerminal's figure is often 0)
     discover: cfg.discovery ? () => discoverExternalPools({ minLiqUsd: cfg.minLiqUsd, minVolumeUsd: num(env, "PAPER_EXTERNAL_MIN_VOLUME_USD", 100_000), max: cfg.max, log }) : undefined,
   });
   ext.addPools(cfg.pools.map((pool) => ({ pool })), true);

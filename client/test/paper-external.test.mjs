@@ -279,7 +279,7 @@ test("duplicate mints keep the first pool; discovery fills only up to max", asyn
 const gecko = (dex, rows) => ({ data: rows.map((r) => ({ id: `solana_${r.pool}`, type: "pool", attributes: { address: r.pool, name: r.name, reserve_in_usd: r.liq }, relationships: {
   base_token: { data: { id: `solana_${r.mint}`, type: "token" } }, quote_token: { data: { id: `solana_${r.quote ?? WSOL}`, type: "token" } }, dex: { data: { id: r.dex ?? dex, type: "dex" } } } })) });
 test("GeckoTerminal v2 pages parse; SOL-quoted, liquidity filtered, sanitised", () => {
-  const [p1, p2, p3, p4, p5, m1, m2, m3, m4, m5] = Array.from({ length: 10 }, key);
+  const [p1, p2, p3, p4, p5, m1, m2, m3, m4, m5, pNaN] = Array.from({ length: 11 }, key);
   const page = gecko("pumpswap", [
     { pool: p1, mint: m1, name: "BONK / SOL", liq: "250000.5" },
     { pool: p2, mint: m2, name: "LOW / SOL", liq: "49999" },
@@ -287,14 +287,15 @@ test("GeckoTerminal v2 pages parse; SOL-quoted, liquidity filtered, sanitised", 
     { pool: p4, mint: m4, name: "<img src=x onerror=1> / SOL", liq: "60000" },
     { pool: p5, mint: m5, name: "OTHER / SOL", liq: "60000", dex: "raydium" },
     { pool: "bad", mint: m5, name: "BAD / SOL", liq: "99999999" },
-    { pool: key(), mint: key(), name: "NaN / SOL", liq: "lots" },
+    { pool: pNaN, mint: key(), name: "NaN / SOL", liq: "lots" }, // unknown liquidity (GeckoTerminal often reports 0): kept, checked on chain later
   ]);
   const r = parseGeckoPools(page, "pumpswap", 50_000);
-  assert.deepEqual(r.map((x) => x.pool), [p1, p4]);
+  assert.deepEqual(r.map((x) => x.pool), [p1, p4, pNaN]);
+  assert.equal(r[2].liquidityUsd, 0);
   assert.equal(r[0].symbol, "BONK"); assert.equal(r[0].mint, m1); assert.equal(r[0].liquidityUsd, 250000.5);
   assert.ok(!/[<>=]/.test(r[1].symbol + r[1].name));
   assert.deepEqual(parseGeckoPools(null, "pumpswap", 0), []); assert.deepEqual(parseGeckoPools({ data: "x" }, "pumpswap", 0), []);
-  assert.equal(parseGeckoPools(page, "pumpswap", 0).length, 3); // p1, p2, p4 (p3 is not SOL-quoted, p5 is another dex, two entries are malformed)
+  assert.equal(parseGeckoPools(page, "pumpswap", 0).length, 4); // p1, p2, p4 and the unknown-liquidity pool (p3 is not SOL-quoted, p5 is another dex, "bad" is malformed)
 });
 test("discoverExternalPools: both venues, spaced requests, one per mint, capped, a failing dex is skipped", async () => {
   const urls = [], sleeps = [];
@@ -304,12 +305,14 @@ test("discoverExternalPools: both venues, spaced requests, one per mint, capped,
     pumpswap: gecko("pumpswap", [{ pool: a, mint: shared, name: "AAA / SOL", liq: "100000" }, { pool: b, mint: key(), name: "BBB / SOL", liq: "300000" }]),
     raydium: gecko("raydium", [{ pool: c, mint: shared, name: "AAA / SOL", liq: "200000" }, { pool: d, mint: key(), name: "DDD / SOL", liq: "70000" }]),
   };
-  const fetchJson = async (u) => { urls.push(u); const p = pages[u.split("/dexes/")[1].split("/")[0]]; if (!p) throw new Error("GeckoTerminal answered 404"); return p; };
+  const fetchJson = async (u) => { urls.push(u); const p = pages[u.split("/dexes/")[1].split("/")[0]]; if (!p) throw new Error("GeckoTerminal answered 404"); return /page=1&/.test(u) ? p : { data: [] }; }; // one page each; page 2 is empty
   const out = await discoverExternalPools({ minLiqUsd: 50_000, max: 3, fetchJson, sleep: async (ms) => { sleeps.push(ms); } });
   assert.deepEqual(urls, [
     "https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page=1&sort=h24_volume_usd_desc",
-    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/raydium/pools?page=1&sort=h24_volume_usd_desc"]);
-  assert.deepEqual(sleeps, [2100]);
+    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page=2&sort=h24_volume_usd_desc", // empty: paging stops
+    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/raydium/pools?page=1&sort=h24_volume_usd_desc",
+    "https://api.geckoterminal.com/api/v2/networks/solana/dexes/raydium/pools?page=2&sort=h24_volume_usd_desc"]);
+  assert.deepEqual(sleeps, [2100, 2100, 2100]);
   assert.deepEqual(out.map((p) => p.pool), [b, c, d]); // by liquidity, the shared mint only once (its better pool)
   assert.deepEqual(out.map((p) => p.venue), ["pumpswap", "raydium-cpswap", "raydium-cpswap"]);
   assert.equal((await discoverExternalPools({ minLiqUsd: 0, max: 1, fetchJson, sleep: async () => {} })).length, 1);
@@ -538,4 +541,16 @@ test("discovery carries GeckoTerminal pool_created_at as createdMs (used for the
   assert.equal(r.createdMs, Date.parse("2026-11-30T10:00:00Z"));
   const bad = parseGeckoPools({ data: [{ ...page.data[0], attributes: { ...page.data[0].attributes, pool_created_at: "nope" } }] }, "pumpswap", 0);
   assert.equal(bad[0].createdMs, undefined);
+});
+
+test("a discovered pool under the on-chain SOL floor is dropped for 6 h (slot freed, discovery re-run soon); configured pools are exempt", async () => {
+  const w = world();
+  const thin = w.pump(100n * SOL, 10n ** 12n), deep = w.pump(500n * SOL, 10n ** 12n), conf = w.pump(100n * SOL, 10n ** 12n);
+  const src = w.source({ minLiqLamports: 300n * SOL });
+  src.addPools([{ pool: conf.pool }], true);
+  src.addPools([{ pool: thin.pool }, { pool: deep.pool }]);
+  await w.run(src, 3);
+  assert.equal(src.poolCount(), 2, "the thin discovered pool is gone");
+  assert.equal(src.addPools([{ pool: thin.pool }]), 0, "not re-added within 6 h");
+  assert.ok(statusOf(src, conf.pool).state !== "unavailable" || statusOf(src, conf.pool).reason !== "low_liquidity", "configured pools are exempt from the floor");
 });
