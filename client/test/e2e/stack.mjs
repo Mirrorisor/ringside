@@ -34,13 +34,29 @@ export function newWallet() {
   return { wallet, sign: (bytes) => sign(null, Buffer.from(bytes), privateKey) };
 }
 
+/** A fake of TradingView's Advanced Charts (the real library is proprietary and never used in tests): records the widget options, then calls the datafeed the way the library does. */
+const PRO_STUB = `(() => {
+  const st = (window.__tvStub = { constructed: 0, removed: 0, options: null, ready: null, info: null, bars: null, meta: null, ticks: [], error: null, subscribed: 0 });
+  window.TradingView = { widget: function (opts) {
+    st.constructed++;
+    st.options = { symbol: opts.symbol, interval: opts.interval, library_path: opts.library_path, theme: opts.theme, locale: opts.locale, timezone: opts.timezone, disabled_features: opts.disabled_features, container: !!opts.container, datafeed: Object.keys(opts.datafeed).sort() };
+    const div = document.createElement("div"); div.id = "tv-stub"; div.textContent = "stub advanced chart"; opts.container.appendChild(div);
+    const df = opts.datafeed;
+    df.onReady((cfg) => { st.ready = cfg; df.resolveSymbol(opts.symbol, (info) => { st.info = info; const to = Math.floor(Date.now() / 1000);
+      df.getBars(info, "1", { from: to - 86400, to: to + 600, countBack: 2000, firstDataRequest: true }, (bars, meta) => { st.bars = bars; st.meta = meta; df.subscribeBars(info, "1", (b) => st.ticks.push(b), "stub-guid", () => {}); st.subscribed++; }, (e) => { st.error = String(e); });
+    }, (e) => { st.error = String(e); }); });
+    this.remove = () => { st.removed++; div.remove(); df.unsubscribeBars("stub-guid"); };
+  } };
+})();
+`;
+
 /** Hyperliquid fixture of the documented metaAndAssetCtxs shape. */
 const hlDoc = (entries) => [{ universe: entries.map((e) => ({ name: e.name, szDecimals: 3, maxLeverage: e.lev })) },
   entries.map((e) => ({ funding: "0.0000125", openInterest: e.oi, prevDayPx: e.mark, dayNtlVlm: "2000000000", premium: "0", oraclePx: e.mark, markPx: e.mark, midPx: e.mark, impactPxs: [e.mark, e.mark], dayBaseVlm: "1" }))];
 
 /**
  * @param app {dir} the built app
- * @param o {config} PaperConfig overrides
+ * @param o {config} PaperConfig overrides; o.proStub: serve the fake Advanced Charts library at /charting_library/charting_library.standalone.js
  * Returns { url, hl: {set(name, mark)}, fake, crank(n, ms), close() }.
  */
 export async function startStack(app, o = {}) {
@@ -90,6 +106,10 @@ export async function startStack(app, o = {}) {
       const p = http.request({ host: "127.0.0.1", port: social.address().port, method: req.method, path: u.pathname.slice("/social".length) + u.search, headers: { ...req.headers, host: `127.0.0.1:${social.address().port}` } }, (r) => { res.writeHead(r.statusCode, r.headers); r.pipe(res); });
       p.on("error", () => { res.writeHead(502); res.end(); });
       req.pipe(p); return;
+    }
+    if (u.pathname.startsWith("/charting_library/")) { // like Caddy: the library's files if they are there, else a plain 404 (never the app's index.html)
+      if (o.proStub && u.pathname === "/charting_library/charting_library.standalone.js") { res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache" }); res.end(req.method === "HEAD" ? undefined : PRO_STUB); } else { res.writeHead(404); res.end(); }
+      return;
     }
     let file = normalize(join(app.dir, decodeURIComponent(u.pathname)));
     if (!file.startsWith(app.dir + sep) && file !== app.dir) { res.writeHead(403); res.end(); return; }

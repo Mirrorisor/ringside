@@ -47,6 +47,8 @@ services:
     volumes:
       - caddy_data:/data
       - caddy_config:/config
+      # TradingView Advanced Charts (proprietary; never in the repo). A missing host directory is harmless: Docker creates it empty, Caddy answers 404, the app uses Lightweight Charts.
+      - /opt/ringside/charting_library:/srv/charting_library:ro
     depends_on:
       - social
     restart: unless-stopped

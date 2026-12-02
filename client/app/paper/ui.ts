@@ -6,6 +6,9 @@ import {
 } from "../../src/paper/view";
 import { triggerProblem } from "../../src/paper/triggers";
 import { INVITE_LEAD, inviteIntentUrl } from "../../src/growth/refcode";
+import { aggregate, parseCandles, BUCKET_MS, type Bar } from "./chartdata";
+import { createChartView } from "./chartview";
+import type { FeedSource } from "./tvdatafeed";
 import { cardFileName, drawPnlCard, xIntentUrl, type CardCanvas, type PnlCardInput } from "../../src/paper/pnlcard";
 
 type Kid = Node | string | number | null | undefined | false;
@@ -199,25 +202,54 @@ export function createPaperUi(deps: PaperDeps) {
     mhAv, h("span", { class: "mh-col" }, h("span", { class: "mh-line" }, mhSym, icon("chev", 18)), mhTags));
   const marketHead = h("div", { class: "pt-card mh" }, h("div", { class: "mh-top" }, backB, marketBtn),
     h("div", { class: "mh-px" }, mhPrice, h("div", { class: "mh-chg" }, mhChg, mhChgK)));
-  const cv = h("canvas", { class: "chart-cv", role: "img", "aria-label": "Recent price chart" }) as HTMLCanvasElement;
   const chartNote = h("p", { class: "chart-note muted" }, "Loading price history…");
   const chartHL = h("div", { class: "chart-hl mono" }), chartSince = h("div", { class: "chart-since muted", id: "pSince" });
   const tfBtns = TFS.map(([id, label]) => h("button", { class: "chip sm", "aria-pressed": String(id === tf), "data-tf": id, onclick: () => { tf = id; drawChartNow(); drawHeader(); void pollMarket(true); } }, label));
-  const chartCard = h("div", { class: "pt-card chart" }, h("div", { class: "chart-box" }, cv, chartNote), h("div", { class: "chart-foot" }, h("div", { class: "chart-meta" }, chartHL, chartSince), h("div", { class: "chips tight tfs", role: "group", "aria-label": "Chart range" }, ...tfBtns)));
+  const chartCard = h("div", { class: "pt-card chart" });
+  // What the chart shows: a Solana market's price in USD (SOL price x the server's SOL/USD), a Hyperliquid market's in USD as it is.
+  const usdPerSol = (m: Json | null | undefined): number => { const v = Number(m?.solUsdPx); return Number.isFinite(v) && v > 0 ? v : 0; };
+  const chartScale = (m: Json | null | undefined): number => (decOf(m) === "usd" ? 1 : usdPerSol(m) || 1);
+  const chartUnit = (m: Json | null | undefined): PriceUnit => (decOf(m) === "usd" || usdPerSol(m) > 0 ? "usd" : decOf(m));
+  const toChart = (m: Json | null | undefined) => (q: string) => q64ToSolPerToken(q, decOf(m)) * chartScale(m);
+  /** Candles of one base resolution for the Advanced Charts datafeed, re-read at most every 30 s. */
+  const feedCache = new Map<string, { at: number; bars: Promise<Bar[]> }>();
+  const feedSrc: FeedSource = {
+    describe: (t) => { const m = t === marketMint ? (market ?? hint) : null; if (!m) return null; return { name: symOf(m), description: str(m.name) || symOf(m), price: q64ToSolPerToken(str(m.markQ64), decOf(m)) * chartScale(m) }; },
+    search: () => [],
+    candles: (t, base) => {
+      const k = `${t}|${base}`, c = feedCache.get(k);
+      if (c && Date.now() - c.at < 30_000) return c.bars;
+      const bars = paperApi.market(t, base === 1 ? "24h" : "7d").then((m) => parseCandles(m.candles, toChart(m)));
+      bars.catch(() => feedCache.delete(k));
+      feedCache.set(k, { at: Date.now(), bars });
+      return bars;
+    },
+  };
+  const view = createChartView({ h, card: chartCard, feed: feedSrc, drawFallback: (cv, bars) => drawChart(cv, bars.map((b) => ({ t: b.time, v: b.close }))) });
+  chartCard.append(h("div", { class: "chart-box" }, view.box, chartNote), h("div", { class: "chart-foot" }, h("div", { class: "chart-meta" }, chartHL, chartSince),
+    h("div", { class: "chart-bar" }, view.controls, h("div", { class: "chips tight tfs", role: "group", "aria-label": "Chart range" }, ...tfBtns))));
+  let chartBars: Bar[] = [], chartKey = "";
   function drawChartNow() {
     for (const b of tfBtns) b.setAttribute("aria-pressed", String(b.getAttribute("data-tf") === tf));
-    const mint = marketMint, m = market ?? hint, have = !!chart && chart.mint === mint && chart.tf === tf;
-    const pts = have ? candlePts(chart!.candles, m) : [];
-    const live = market?.markQ64 ? q64ToSolPerToken(str(market.markQ64), decOf(market)) : 0;
-    if (pts.length && live > 0) pts.push({ t: Math.max(Date.now(), pts[pts.length - 1].t + 1), v: live }); // the line ends at the live mark
-    drawChart(cv, pts);
-    chartNote.hidden = pts.length >= 2;
+    const mint = marketMint, m = market ?? hint, have = !!chart && chart.mint === mint && chart.tf === tf && !!mint;
+    const k = chartScale(market ?? hint), shown = chartUnit(market ?? hint), bucket = BUCKET_MS[tf];
+    let liveOk = false;
+    if (!have) { chartBars = []; chartKey = ""; view.clear(); }
+    else {
+      // a young history is reloaded as it grows; an older one only follows the live price (so the user's zoom and scroll stay)
+      const n = Array.isArray(chart!.candles) ? chart!.candles.length : 0, key = `${mint}|${tf}|${k}|${n < 20 ? chart!.at : 0}`;
+      if (key !== chartKey) { chartKey = key; chartBars = aggregate(parseCandles(chart!.candles, toChart(m)), bucket); view.setData(key, mint!, chartBars.slice(), bucket); }
+      liveOk = !!market?.markQ64 && toChart(market)(str(market.markQ64)) > 0;
+      if (liveOk) view.live(mint!, toChart(market)(str(market!.markQ64)), Date.now());
+    }
+    view.redraw();
+    const enough = chartBars.length >= 2 || (chartBars.length === 1 && liveOk); // the chart's last point is the live price
+    chartNote.hidden = enough;
     chartNote.textContent = have ? "Price history is still building for this market." : "Loading price history…";
     chartSince.textContent = "";
-    if (pts.length >= 2) {
-      const d = decOf(m), cs = (chart!.candles as unknown[][]).map((c) => [q64ToSolPerToken(str(c[3]), d), q64ToSolPerToken(str(c[2]), d)]);
-      chartHL.textContent = `L ${fmtPrice(Math.min(...cs.map((c) => c[0])), d)} · H ${fmtPrice(Math.max(...cs.map((c) => c[1])), d)}`;
-      const first = pts[0].t, span = tfMs(tf);
+    if (enough) {
+      chartHL.textContent = `L ${fmtPrice(Math.min(...chartBars.map((b) => b.low)), shown)} · H ${fmtPrice(Math.max(...chartBars.map((b) => b.high)), shown)}${shown === "usd" ? " USD" : " SOL"}`;
+      const first = chartBars[0].time, span = tfMs(tf);
       if (first > Date.now() - span * 0.9) chartSince.textContent = `History since ${sinceText(first, span)}`; // Solana pools build their history from the server's own samples
     } else chartHL.textContent = "";
   }

@@ -154,6 +154,46 @@ docker compose exec social cat /data/backtest/bt-20x.md
 
 Notes: SOL/USD for the caps is the price the data was fetched at (override with `--sol-usd`). `--tier 3` runs the paper majors tier (20x). `--help` on either command lists every flag. Re-run the fetch for fresh data; delete old files with `docker compose exec social rm /data/backtest/memecoins.json`. The files hold only public market data.
 
+## 8. TradingView Advanced Charts (optional)
+
+The market screen always has a chart: **TradingView Lightweight Charts** (Apache-2.0, bundled, see `NOTICE`). If you are licensed for TradingView's **Advanced Charts** (the full-featured library: drawing tools, indicators), the app uses it too, on the same screen, behind a "Pro chart" button. It is on by default on desktop and off on phones (Lightweight is lighter there); the choice is kept in the browser (`localStorage`, key `ringside.pro-chart`).
+
+**The library is proprietary and not redistributable. Never commit any of its files to this (public) repository.** `.gitignore` lists `charting_library/`, `client/app/public/charting_library/` and `datafeeds/`, and a unit test fails if any tracked file is named `charting_library.*` or sits in such a folder. The app never bundles it: the files only ever exist on the droplet.
+
+How it is wired:
+- `docker-compose.yml` mounts the host directory `/opt/ringside/charting_library` read-only at `/srv/charting_library` in the caddy container, and the Caddyfile serves `/charting_library/*` from there with no single-page-app fallback. If the directory is empty or missing, Caddy answers 404 and the app uses Lightweight Charts, so nothing breaks (Docker creates a missing host directory empty).
+- In the browser, `app/paper/chartpro.ts` sends `HEAD /charting_library/charting_library.standalone.js`; only a JavaScript answer counts. Then it adds the script tag, and creates the widget with our datafeed (`app/paper/tvdatafeed.ts`, over `GET /paper/markets/:id` candles and the price polling; resolutions 1, 5, 15, 60, 240, 1D built from the server's 1-minute and 15-minute candles).
+
+### Install, after TradingView approves access
+On the droplet, either:
+```
+# A. clone the private repository TradingView gives you access to, with a GitHub deploy key (read-only) for it
+GIT_SSH_COMMAND='ssh -i /root/.ssh/tv_deploy_key -o IdentitiesOnly=yes' git clone --depth 1 git@github.com:tradingview/charting_library.git /opt/ringside/tv-src
+# B. or download the release ZIP they send, and unzip it into /opt/ringside/tv-src
+```
+then copy the library folder (the one that holds `charting_library.standalone.js`, `bundles/`, ...) and restart Caddy:
+```
+mkdir -p /opt/ringside/charting_library
+cp -a /opt/ringside/tv-src/charting_library/. /opt/ringside/charting_library/
+cd /opt/ringside/ringside/deploy && docker compose up -d caddy
+```
+(Keep `/opt/ringside/tv-src` outside `/opt/ringside/ringside`, the repository checkout, so it can never be added by accident.)
+
+### Verify
+```
+curl -sI https://app.ringsideperps.com/charting_library/charting_library.standalone.js   # 200, content-type: text/javascript
+curl -sI https://app.ringsideperps.com/charting_library/nope.js                          # 404 (not the app's HTML)
+```
+Open a market in the app: a "Pro chart" button appears under the chart; with it on, the chart has TradingView's toolbar. Open the browser console and look for Content-Security-Policy violations. Turning the button off, or removing the directory, goes back to Lightweight Charts.
+
+### Content-Security-Policy
+The app's policy (`deploy/Caddyfile`) is unchanged: scripts from `'self'` only, no `'unsafe-eval'`, inline styles allowed (they already were; Lightweight Charts sets styles from script and needs nothing more). The library is served from our own origin, so `script-src 'self'` loads it.
+
+What Advanced Charts itself needs under this policy has not been tested, because the files are not here yet; its documentation is the reference. From what it is, it may need: `frame-src 'self'` / `child-src 'self'` (the widget renders in an iframe of files under `/charting_library/`), `worker-src 'self' blob:` (web workers), `'unsafe-eval'` in `script-src` (some builds evaluate generated code), `font-src data:` and `img-src data: blob:` (already allowed). Rather than loosen the policy now for something unverified, the Caddyfile has the wider policy as a **commented line** right above the active one. After the library is installed: if the Pro chart does not start and the console shows CSP violations, swap which of the two lines is commented, `docker compose up -d caddy`, test, and trim the line to only the directives the console showed were needed. Do this only if the violations name them; `'unsafe-eval'` in particular weakens the XSS protection of the whole app, so prefer to leave it out if the library works without it.
+
+### Attribution
+TradingView's license requires its logo / attribution to stay visible. Lightweight Charts shows it in the chart's corner (`attributionLogo` is on; do not turn it off), and the Advanced Charts widget is created without disabling any logo feature. Do not hide either with CSS.
+
 ## Notes
 
 - The browser never talks to Solana RPC in this mode: all RPC and Pyth calls happen on the server, so your Helius key never reaches visitors.

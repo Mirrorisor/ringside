@@ -36,3 +36,11 @@ __pycache__/
 tests/target/
 forfeit-state.json
 client/test/e2e-artifacts/
+
+# TradingView Advanced Charts is proprietary and not redistributable: it must never be committed (a unit test also checks that nothing named charting_library.* is tracked)
+charting_library/
+**/charting_library/
+client/app/public/charting_library/
+datafeeds/
+**/datafeeds/udf/
+charting_library.*

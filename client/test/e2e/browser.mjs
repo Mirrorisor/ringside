@@ -49,8 +49,8 @@ const WALLET_SCRIPT = (address) => `(() => {
   CanvasRenderingContext2D.prototype.fillText = function (t, ...r) { window.__cardText.push(String(t)); return ft.call(this, t, ...r); };
 })();`;
 
-// Expected, harmless failures the browser logs on its own: the reachability probe's 401 before sign-in, and the quiet admin probe's 403 for non-admin wallets.
-const quietExpected = (m) => (/status of 401/.test(m.text()) && /\/social\/paper\/status$/.test(m.location().url)) || (/status of 403/.test(m.text()) && /\/social\/paper\/(challenge\/post|admin\/stats)/.test(m.location().url));
+// Expected, harmless failures the browser logs on its own: the probe for the optional Advanced Charts files (404 when they are not installed), the reachability probe's 401 before sign-in, and the quiet admin probe's 403 for non-admin wallets.
+const quietExpected = (m) => (/status of 404/.test(m.text()) && /\/charting_library\//.test(m.location().url)) || (/status of 401/.test(m.text()) && /\/social\/paper\/status$/.test(m.location().url)) || (/status of 403/.test(m.text()) && /\/social\/paper\/(challenge\/post|admin\/stats)/.test(m.location().url));
 
 /** A fresh browser context + page with a new test wallet, console / network watchers and no internet (fonts are stubbed). */
 export async function newSession(browser, stack, w, opts = {}) {
