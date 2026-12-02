@@ -540,9 +540,10 @@ pub mod ringside_perps {
         if order.kind == ORDER_INCREASE {
             // A sold-out curve trades again once its market has graduated to the pool price.
             require!(!market.reduce_only && !clamped && (market.tier >= 1 || !ctx.accounts.curve.complete), PerpsError::ReduceOnly);
-            // Volatility guard (see docs/vol-risk.md, on-chain subset): while spot is far from the TWAP,
+            // Volatility guard (see docs/vol-risk.md, on-chain subset): while the TWAP has moved far from its reference of 5-10 minutes ago,
             // new risk gets smaller caps, lower leverage and a fee surcharge. Closes never do.
-            let vp = vol_params(vol_level(view.twap, view.spot));
+            roll_vol_ref(market, view.twap, clock.slot);
+            let vp = vol_params(vol_level(view.twap, vol_baseline(market, view.twap)));
             let fee = mul_bps(order.size_usd, tp.fee_bps + vp.fee_surcharge_bps);
             // Realise funding into collateral before changing size.
             if pos.size_usd > 0 {
@@ -728,6 +729,7 @@ pub mod ringside_perps {
         let (mark, _) = mark_price(&mut ctx.accounts.market, &view, clock.slot);
         // Keeps the vault's unrealised-profit deduction fresh for markets nobody trades in.
         refresh_upnl(&mut ctx.accounts.vault, &mut ctx.accounts.market, mark, clock.slot);
+        roll_vol_ref(&mut ctx.accounts.market, view.twap, clock.slot);
         if ctx.accounts.market.tier == 0 {
             roll_volume_window(&mut ctx.accounts.market, &ctx.accounts.curve, clock.slot);
         }
@@ -1077,17 +1079,50 @@ pub fn execution_price(mark: u128, spot: u128, is_long: bool, opening: bool) -> 
 
 /// On-chain subset of the paper engine's volatility overlay (docs/vol-risk.md). The paper
 /// engine measures 1-minute closes over 15/60 minutes; the program has no price history, so
-/// the level here comes from how far spot is from the 5-minute TWAP right now (stateless, no
-/// hysteresis, no market-age floor, no per-position maintenance floor, no ADL-clear override).
-/// Thresholds are roughly half the paper engine's move thresholds (a steady move of X% over the
-/// window puts spot about X/2 % from its average) and have NOT been backtested.
-pub fn vol_level(twap: u128, spot: u128) -> u8 {
-    let (hi, lo) = (twap.max(spot), twap.min(spot));
+/// the level here comes from how far the current 5-minute TWAP has moved from the market's own
+/// reference TWAP one to two windows (5-10 minutes) ago (stateless apart from `roll_vol_ref`,
+/// no hysteresis, no market-age floor, no per-position maintenance floor, no ADL-clear override).
+/// Spot is NOT an input: it can be moved inside one transaction, so a spot-based level could be
+/// griefed (push a market to L3, cut other traders' caps and raise their fees, swap back). A TWAP
+/// cannot be moved in one slot. Thresholds are the same bps as before (now applied to a TWAP move,
+/// which is more sensitive than the old spot-to-TWAP distance) and have NOT been backtested.
+pub fn vol_level(twap: u128, baseline: u128) -> u8 {
+    let (hi, lo) = (twap.max(baseline), twap.min(baseline));
     if lo == 0 {
         return 3;
     }
     let beyond = |bps: u128| hi * BPS > lo * (BPS + bps);
     if beyond(3_000) { 3 } else if beyond(1_500) { 2 } else if beyond(1_000) { 1 } else { 0 }
+}
+
+/// How long (slots) a volatility reference is kept before it becomes the "previous" one: one TWAP window.
+pub const VOL_REF_SLOTS: u64 = TWAP_WINDOW_SLOTS;
+
+/// Keeps the market's volatility reference: the TWAP as of at most one window ago, and the one before it.
+/// Called from `execute_order` and `crank_funding`. A reference older than two windows is dropped (no
+/// look-back until the next full window), so an idle market never compares against an ancient price.
+pub fn roll_vol_ref(m: &mut Market, twap: u128, slot: u64) {
+    if twap == 0 {
+        return;
+    }
+    if m.vol_ref_slot == 0 {
+        m.vol_ref_q64 = twap;
+        m.vol_ref_slot = slot;
+        m.vol_prev_q64 = 0;
+        return;
+    }
+    let age = slot.saturating_sub(m.vol_ref_slot);
+    if age >= VOL_REF_SLOTS {
+        m.vol_prev_q64 = if age < 2 * VOL_REF_SLOTS { m.vol_ref_q64 } else { 0 };
+        m.vol_ref_q64 = twap;
+        m.vol_ref_slot = slot;
+    }
+}
+
+/// The TWAP the volatility level is measured against: the previous reference, else the current one
+/// (a market with no history yet reads level 0).
+pub fn vol_baseline(m: &Market, twap: u128) -> u128 {
+    if m.vol_prev_q64 > 0 { m.vol_prev_q64 } else if m.vol_ref_q64 > 0 { m.vol_ref_q64 } else { twap }
 }
 
 pub struct VolParams {
@@ -1736,6 +1771,13 @@ pub struct Market {
     pub upnl_slot: u64,
     /// True while this market is counted in `Vault.oi_markets` (it has open interest). APPENDED.
     pub oi_counted: bool,
+    /// Reference TWAP for the volatility level, and the slot it was taken. Rolled forward at most once per
+    /// `VOL_REF_SLOTS` (`roll_vol_ref`). APPENDED after `oi_counted`; zero = not started.
+    pub vol_ref_q64: u128,
+    pub vol_ref_slot: u64,
+    /// The reference before the last roll (0 when that is older than two windows). The level compares the
+    /// current TWAP with this, so it always looks back one to two windows. APPENDED.
+    pub vol_prev_q64: u128,
 }
 
 #[account]
@@ -2430,7 +2472,7 @@ mod tests {
             oi_long: 0, oi_short: 0, oi_cap_override: 0, funding_index: 0, last_funding_ts: 0,
             band_anchor_q64: entry, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
             reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(),
-            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false,
+            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false, vol_ref_q64: 0, vol_ref_slot: 0, vol_prev_q64: 0,
         };
         let (payout, realized) = settle_close(&p, &m, entry / 10, 3_000_000).unwrap();
         assert_eq!(payout, 0);
@@ -2533,7 +2575,33 @@ mod tests {
     }
 
     #[test]
-    fn vol_levels_follow_the_spot_to_twap_distance_both_ways() {
+    fn vol_reference_rolls_once_per_window_and_looks_back_one_to_two_windows() {
+        let mut m = market(0);
+        let w = VOL_REF_SLOTS;
+        assert_eq!(vol_baseline(&m, 500), 500, "no history: the baseline is the TWAP itself, level 0");
+        roll_vol_ref(&mut m, 1_000, 10);
+        assert_eq!((m.vol_ref_q64, m.vol_ref_slot, m.vol_prev_q64), (1_000, 10, 0));
+        assert_eq!(vol_level(1_000, vol_baseline(&m, 1_000)), 0);
+        // a price that moves inside the window does not touch the reference, and the spot-free level reads the
+        // distance to it (here the first reference is the baseline)
+        roll_vol_ref(&mut m, 1_400, 10 + w - 1);
+        assert_eq!((m.vol_ref_q64, m.vol_prev_q64), (1_000, 0));
+        assert_eq!(vol_level(1_400, vol_baseline(&m, 1_400)), 3);
+        // at one window the reference becomes the previous one, and the new TWAP the reference
+        roll_vol_ref(&mut m, 1_400, 10 + w);
+        assert_eq!((m.vol_ref_q64, m.vol_prev_q64, m.vol_ref_slot), (1_400, 1_000, 10 + w));
+        assert_eq!(vol_baseline(&m, 1_400), 1_000);
+        // after two idle windows the old reference is dropped instead of being compared against
+        roll_vol_ref(&mut m, 1_450, 10 + w + 2 * w);
+        assert_eq!((m.vol_ref_q64, m.vol_prev_q64), (1_450, 0));
+        assert_eq!(vol_level(1_450, vol_baseline(&m, 1_450)), 0);
+        // a zero TWAP never becomes a reference
+        roll_vol_ref(&mut m, 0, 10 + 10 * w);
+        assert_eq!(m.vol_ref_q64, 1_450);
+    }
+
+    #[test]
+    fn vol_levels_follow_the_twap_to_baseline_distance_both_ways() {
         let t = 1_000_000u128;
         assert_eq!(vol_level(t, t), 0);
         assert_eq!(vol_level(t, 1_090_000), 0);
@@ -2581,7 +2649,7 @@ mod tests {
             mint: Pubkey::default(), curve: Pubkey::default(), creator: Pubkey::default(), tier, created_slot: 0,
             oi_long: 0, oi_short: 0, oi_cap_override: 0, funding_index: 0, last_funding_ts: 0,
             band_anchor_q64: 0, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
-            reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(), grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false,
+            reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(), grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false, vol_ref_q64: 0, vol_ref_slot: 0, vol_prev_q64: 0,
         }
     }
 
@@ -2844,7 +2912,7 @@ mod oracle_tests {
             oi_long: 0, oi_short: 0, oi_cap_override: 0, funding_index: 0, last_funding_ts: 0,
             band_anchor_q64: 1, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
             reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(),
-            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false,
+            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false, vol_ref_q64: 0, vol_ref_slot: 0, vol_prev_q64: 0,
         };
         use ringside_launch::{Curve, Observation, OBSERVATIONS};
         let mut c = Curve {
@@ -2893,7 +2961,7 @@ mod layout_fixture {
         Market {
             mint: k(1), curve: k(2), creator: k(3), tier: 1, created_slot: 9, oi_long: 10, oi_short: 11, oi_cap_override: 12,
             funding_index: -13, last_funding_ts: 14, band_anchor_q64: 15u128 << 64, band_anchor_slot: 16, trader_net_pnl: -17,
-            insurance: 18, creator_fees: 19, reduce_only: true, adl_mode: true, bump: 254, creator_fees_locked: 20, pool: k(21), grad_price_q64: (22u128 << 64) + 1, vol_snap_slot: 23, vol_snap_fees: 24, open_positions: 25, units_long: 26, units_short: 27, upnl_snap: 28, upnl_slot: 29, oi_counted: true,
+            insurance: 18, creator_fees: 19, reduce_only: true, adl_mode: true, bump: 254, creator_fees_locked: 20, pool: k(21), grad_price_q64: (22u128 << 64) + 1, vol_snap_slot: 23, vol_snap_fees: 24, open_positions: 25, units_long: 26, units_short: 27, upnl_snap: 28, upnl_slot: 29, oi_counted: true, vol_ref_q64: 30, vol_ref_slot: 31, vol_prev_q64: 32,
         }.try_serialize(&mut out).unwrap();
         println!("MARKET {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
         let mut out = Vec::new();
@@ -2909,7 +2977,7 @@ mod layout_fixture {
     /// predate the `pool` field. Update both together.
     #[test]
     fn market_account_size_matches_resize_script() {
-        assert_eq!(8 + Market::INIT_SPACE, 345);
+        assert_eq!(8 + Market::INIT_SPACE, 385);
     }
     /// Same for `VAULT_LEN`.
     #[test]

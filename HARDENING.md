@@ -32,7 +32,7 @@ Inputs: `/workspace/ringside-review/REVIEW.md` (findings 1-9) and `/workspace/ri
 - (f) Above 20 open positions in a market (tx size) or on a market resized from before the counter (count 0), the old partial check applies.
 - **Migration:** upgrading a deployed vault/markets needs `resize_vault` / `resize_market` (`client/scripts/resize-accounts.ts` does both), but the new counters start at 0, so positions open at upgrade time are NOT in `net_oi_total`, `units_*`, `open_positions` or the unrealised profit. On devnet: close all positions first, or redeploy fresh state. Do not upgrade a mainnet vault with open interest without a one-off resync.
 - (c) The fuzz run rated this finding Low (lag alone costs the vault nothing; it is a free option). A real circuit breaker was not added.
-- (b) The level is read from spot vs TWAP, not 1-minute history; no hysteresis, age floor, maintenance floor, risk-scaled funding. Thresholds are not backtested. The on-chain layout has no per-position maintenance field, so the maintenance floor needs another migration.
+- (b) The level is read from the TWAP against its own reference 5-10 minutes back (no spot), not from 1-minute history; no hysteresis, age floor, maintenance floor, risk-scaled funding. Thresholds are not backtested. The on-chain layout has no per-position maintenance field, so the maintenance floor needs another migration.
 - (g) NOT done. Oracle staleness: the keeper pushes SOL/USD every 60 s and the check is 120 s; tightening to 60 s would make opens fail between pushes. Tier 0 slot spam: a minimum-curve-liquidity gate in `create_market` would need buys added to ~6 test fixtures; admin already has `admin_retire_market` and `set_market_limit`. Neither was cheap and safe, so they are left.
 - Not audited. Native tests mock Metaplex; the local-validator run uses `local-e2e/mock-metaplex` (a copy of that mock), not the real program. ADL (with its `Vec`) was exercised natively, not on the validator.
 - `anchor build` rewrites `target/idl/*.json` with different formatting; `local-e2e/run.sh` restores the committed IDL. IDL semantics were checked equal.
@@ -108,3 +108,23 @@ Trade-off: the transaction carries one account per market with open interest (ab
 Tests: `hardening_stale_upnl_snapshot_blocks_lp_deposit_and_withdrawal_completion` (native flow: omitted / duplicated / non-market account refused, fresh allowed, a winner appears while the keeper is
 down and a deposit and a withdrawal completion are refused after one window, a crank makes both succeed at the lower NAV); Rust units for the `oi_markets` counter and `upnl_slot`;
 `lpFreshnessAccounts` and the `hasOi` decoder in the client tests.
+
+### 3. LOW: the volatility level no longer reads spot (option c variant: TWAP against a TWAP reference)
+
+`vol_level(view.twap, view.spot)` let anyone push a market to L3 for one transaction (swap, fill, swap back), cutting other traders' caps and leverage and raising their open fee.
+Now the level is `vol_level(twap, baseline)`: `Market.vol_ref_q64/vol_ref_slot` keep the TWAP as of at most one window ago and `vol_prev_q64` the one before it (`roll_vol_ref`, run by
+`execute_order` and `crank_funding`, at most once per `VOL_REF_SLOTS` = 750 slots). The baseline is the previous reference (1-2 windows back), else the current one, so a market with no history reads L0
+and an idle market (> 2 windows) drops its stale reference instead of comparing against it. A TWAP cannot be moved in one slot, so a same-transaction spot move changes nothing.
+
+Why this and not "spot counts only after N slots" (1b): the "deviated since" marker would be set by the attacker's own transaction and survive the swap back, and the program cannot prove the deviation
+was continuous. The pool's own history is only the 5-minute observation window, so a separate "short-window TWAP" has nothing to read; the reference is stored on the market instead.
+
+Trade-offs: (a) fast-crash sensitivity of the guard is gone. A spot crash that the TWAP has not followed yet no longer tightens caps (opens still fill at the worse of mark and spot, and a market whose mark is
+clamped by the 15% band refuses new opens); with the band, L2 and L3 now almost coincide with that clamp and L1 (10-15% TWAP move) is where the guard acts alone. (b) The thresholds are the same bps applied to a
+TWAP move, which is more sensitive than the old spot-to-TWAP distance for a steady move (a 10% TWAP move now needs about a 10% move, was about 20%); not backtested. Raise them if memecoins trip L1 too often.
+
+Migration: market 345 to 385 bytes (`resize_market`, `MARKET_LEN` in the resize script, IDL regenerated). New fields read zero until the first order or crank starts the reference (level 0 meanwhile).
+
+Tests: `hardening_same_transaction_spot_move_cannot_change_the_vol_level` (native flow: the curve is dumped by more than 20% and a $8 open is filled in the SAME transaction: it is not capped and pays the normal 0.30%;
+it fails with `AccountCap` if the level reads spot) and `hardening_vol_guard_shrinks_caps_and_adds_fee_after_a_sustained_move` (a 10% fall held for more than a window: cap cut, +0.10% fee, closes untouched); Rust unit
+`vol_reference_rolls_once_per_window_and_looks_back_one_to_two_windows`.

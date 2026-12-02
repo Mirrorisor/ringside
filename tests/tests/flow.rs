@@ -1676,7 +1676,7 @@ async fn resize_market_grows_old_account_and_is_noop_on_new_one() {
 
     // Old layout (before `pool`, `grad_price_q64` and the volume window were appended): Market has no slack, so it no longer
     // deserializes until resized.
-    l.env.shrink_account(market, 73).await;
+    l.env.shrink_account(market, 113).await;
     let short = l.env.ctx.banks_client.get_account(market).await.unwrap().unwrap();
     assert!(perps::Market::try_deserialize(&mut short.data.as_slice()).is_err(), "old-size market cannot be read");
     l.env.warp(1).await;
@@ -1684,8 +1684,8 @@ async fn resize_market_grows_old_account_and_is_noop_on_new_one() {
     let grown = l.env.ctx.banks_client.get_account(market).await.unwrap().unwrap();
     assert_eq!(grown.data.len(), full_len);
     assert_eq!(grown.lamports, lamports_new, "payer funded the rent for the extra bytes");
-    assert_eq!(&grown.data[..full_len - 73], &short.data[..]);
-    assert_eq!(&grown.data[full_len - 73..], &[0u8; 73]);
+    assert_eq!(&grown.data[..full_len - 113], &short.data[..]);
+    assert_eq!(&grown.data[full_len - 113..], &[0u8; 113]);
     let after: perps::Market = l.env.get(market).await;
     assert_eq!(after.pool, Pubkey::default(), "new field reads zero: no stored pool");
     assert_eq!((after.grad_price_q64, after.vol_snap_slot, after.vol_snap_fees), (0, 0, 0), "the later fields read zero too");
@@ -1703,7 +1703,7 @@ async fn resize_market_grows_old_account_and_is_noop_on_new_one() {
     assert_eq!(custom_error(e), anchor_lang::error::ErrorCode::AccountDiscriminatorMismatch as u32);
     let fake = Pubkey::new_unique();
     let mut copy = l.env.ctx.banks_client.get_account(market).await.unwrap().unwrap();
-    copy.data.truncate(full_len - 73);
+    copy.data.truncate(full_len - 113);
     l.env.ctx.set_account(&fake, &solana_sdk::account::AccountSharedData::from(copy));
     let e = l.env.send(&[resize_market_ix(payer, fake)], &[]).await.unwrap_err();
     assert_eq!(custom_error(e), anchor_lang::error::ErrorCode::ConstraintSeeds as u32);
@@ -3273,34 +3273,66 @@ async fn hardening_stale_upnl_snapshot_blocks_lp_deposit_and_withdrawal_completi
 // --- Hardening: volatility guard on new risk (on-chain subset of the paper overlay) --
 
 #[tokio::test]
-async fn hardening_vol_guard_shrinks_caps_and_adds_fee_when_spot_leaves_the_twap() {
+async fn hardening_same_transaction_spot_move_cannot_change_the_vol_level() {
     let (mut l, fx) = perps_market().await; // $8 long open
-    let (sponsor, keeper) = (fx.sponsor.insecure_clone(), fx.keeper.insecure_clone());
-    let entry = (l.env.get::<perps::Position>(fx.position).await).entry_price_q64;
-    let spot = dump_spot(&mut l, 1).await;
-    assert_eq!(perps::vol_level(entry, spot), 3, "spot is far under the TWAP: level 3 ({spot} vs {entry})");
-    // 1. A $8 open is refused: level 3 cuts the cap to 15% ($6.75), so the 20% account share is $1.35.
+    let (sponsor, keeper, trader) = (fx.sponsor.insecure_clone(), fx.keeper.insecure_clone(), l.trader.insecure_clone());
+    let sell = |l: &Launched, tokens: u64| (l.sell_ix)(tokens);
+    // Start the market's volatility reference, then queue a second trader's $8 short (it needs the fill delay).
+    l.env.warp(1).await;
+    l.env.send(&[crank_ix(&fx, l.curve)], &[]).await.unwrap();
+    let m0: perps::Market = l.env.get(fx.market).await;
+    assert!(m0.vol_ref_slot > 0 && m0.vol_ref_q64 > 0, "the crank started the reference");
     let (t2, usdc2) = second_trader(&mut l, &fx, perps::SIDE_SHORT).await;
     l.env.warp(1).await;
     l.env.send(&[order_ix(&l, &fx, t2.pubkey(), usdc2, perps::SIDE_SHORT, perps::ORDER_INCREASE, 4_300_000, 8 * USDC)], &[&t2, &sponsor]).await.unwrap();
     l.env.warp(5).await;
+    // The grief: dump the whole curve and fill the order in the SAME transaction. With the old spot-based level this
+    // was level 3 (cap cut to 15%), and the $8 order failed with AccountCap; now the level is read from the TWAP.
+    let entry = (l.env.get::<perps::Position>(fx.position).await).entry_price_q64;
+    let tokens = l.env.token_balance(get_associated_token_address(&trader.pubkey(), &l.mint)).await;
+    let fill = execute_ix(&l, &fx, t2.pubkey(), usdc2, perps::SIDE_SHORT);
+    l.env.send(&[sell(&l, tokens), fill], &[&trader, &keeper]).await.unwrap();
+    let curve: launch::Curve = l.env.get(l.curve).await;
+    assert!(curve.last_price_q64 < entry / 10 * 8, "spot really fell more than 20% in that transaction (old level 2 or 3): {} vs {entry}", curve.last_price_q64);
+    let p: perps::Position = l.env.get(pda_position(&t2.pubkey(), &fx.market, perps::SIDE_SHORT)).await;
+    assert!(p.size_usd == 8 * USDC, "the $8 short was filled in full: no level-3 cap");
+    assert_eq!(p.collateral, 4_300_000 - 8 * USDC * 30 / 10_000, "and paid the normal 0.30% fee, no surcharge");
+}
+
+#[tokio::test]
+async fn hardening_vol_guard_shrinks_caps_and_adds_fee_after_a_sustained_move() {
+    let (mut l, fx) = perps_market().await; // $8 long open
+    let (sponsor, keeper) = (fx.sponsor.insecure_clone(), fx.keeper.insecure_clone());
+    l.env.warp(1).await;
+    l.env.send(&[crank_ix(&fx, l.curve)], &[]).await.unwrap(); // starts the reference at the pre-crash TWAP
+    let ref0 = (l.env.get::<perps::Market>(fx.market).await).vol_ref_q64;
+    // A 10% fall (spot at 0.90 of the entry): inside the 15% band, so opens are not refused as "clamped" and only the guard acts.
+    let spot = dump_spot(&mut l, 3).await;
+    assert!(spot < ref0 / 10 * 91 && spot > ref0 / 10 * 8, "spot about 10% down: {spot} vs {ref0}");
+    // The price stays down for more than one window: the TWAP follows it and the level reads the sustained move.
+    l.env.warp(perps::VOL_REF_SLOTS + 20).await;
+    let (t2, usdc2) = second_trader(&mut l, &fx, perps::SIDE_SHORT).await;
+    l.env.warp(1).await;
+    l.env.send(&[order_ix(&l, &fx, t2.pubkey(), usdc2, perps::SIDE_SHORT, perps::ORDER_INCREASE, 4_300_000, 8 * USDC)], &[&t2, &sponsor]).await.unwrap();
+    l.env.warp(5).await;
+    // 1. A $8 open is refused: level 1 cuts the cap to 60% ($27), so the 20% account share is $5.40.
     let err = l.env.send(&[execute_ix(&l, &fx, t2.pubkey(), usdc2, perps::SIDE_SHORT)], &[&keeper]).await.unwrap_err();
     assert_eq!(custom_error(err), perr(perps::PerpsError::AccountCap));
-    // 2. A $1 short fits, and pays the level-3 surcharge: 0.30% + 0.75% = 1.05% of $1.
+    // 2. A $4 short fits, and pays the level-1 surcharge: 0.30% + 0.10% = 0.40% of $4.
     let (t3, usdc3) = second_trader(&mut l, &fx, perps::SIDE_SHORT).await;
     l.env.warp(1).await;
-    l.env.send(&[order_ix(&l, &fx, t3.pubkey(), usdc3, perps::SIDE_SHORT, perps::ORDER_INCREASE, 600_000, USDC)], &[&t3, &sponsor]).await.unwrap();
+    l.env.send(&[order_ix(&l, &fx, t3.pubkey(), usdc3, perps::SIDE_SHORT, perps::ORDER_INCREASE, 2_300_000, 4 * USDC)], &[&t3, &sponsor]).await.unwrap();
     l.env.warp(5).await;
     l.env.send(&[execute_ix(&l, &fx, t3.pubkey(), usdc3, perps::SIDE_SHORT)], &[&keeper]).await.unwrap();
     let p: perps::Position = l.env.get(pda_position(&t3.pubkey(), &fx.market, perps::SIDE_SHORT)).await;
-    assert_eq!(p.collateral, 600_000 - 10_500, "fee charged with the surcharge");
-    // 3. Closing is never restricted or surcharged by the guard (normal 0.30% close fee on $8).
+    assert_eq!(p.collateral, 2_300_000 - 16_000, "fee charged with the surcharge");
+    let m1: perps::Market = l.env.get(fx.market).await;
+    assert_eq!(m1.vol_prev_q64, ref0, "the level was measured against the pre-crash reference, not against spot");
+    // 3. Closing is never restricted or surcharged by the guard.
     let trader = l.trader.insecure_clone();
-    let before = l.env.token_balance(fx.trader_usdc).await;
     l.env.warp(1).await;
     l.env.send(&[order_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG, perps::ORDER_CLOSE, 0, 0)], &[&trader, &sponsor]).await.unwrap();
     l.env.warp(5).await;
     l.env.send(&[execute_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG)], &[&keeper]).await.unwrap();
-    assert!(l.env.token_balance(fx.trader_usdc).await > before, "the long closed and was paid");
-    assert_eq!((l.env.get::<perps::Position>(fx.position).await).size_usd, 0);
+    assert_eq!((l.env.get::<perps::Position>(fx.position).await).size_usd, 0, "the long closed");
 }

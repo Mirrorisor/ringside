@@ -3812,6 +3812,26 @@
               "True while this market is counted in `Vault.oi_markets` (it has open interest). APPENDED."
             ],
             "type": "bool"
+          },
+          {
+            "name": "vol_ref_q64",
+            "docs": [
+              "Reference TWAP for the volatility level, and the slot it was taken. Rolled forward at most once per",
+              "`VOL_REF_SLOTS` (`roll_vol_ref`). APPENDED after `oi_counted`; zero = not started."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "vol_ref_slot",
+            "type": "u64"
+          },
+          {
+            "name": "vol_prev_q64",
+            "docs": [
+              "The reference before the last roll (0 when that is older than two windows). The level compares the",
+              "current TWAP with this, so it always looks back one to two windows. APPENDED."
+            ],
+            "type": "u128"
           }
         ]
       }

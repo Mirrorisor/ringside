@@ -158,9 +158,12 @@ Asserted in `test/paper-vol-funding.test.mjs` (12 holders of $600 x3 plus the de
 What is on-chain: the level table's cap multiplier (1 / 0.6 / 0.35 / 0.15), max leverage (tier / 5 / 3 / 2) and open-fee surcharge (0 / +10 / +30 / +75 bps, through the normal fee
 split) for NEW or INCREASED positions only. Closes, reduces, liquidations and ADL are never touched. An order that reduces a market's net exposure is not refused by the (tightened) skew cap.
 
-How the level is chosen (differs from the paper engine, because the program has no price history): `spot` vs the 5-minute TWAP right now. L1 beyond 10%, L2 beyond 15%, L3 beyond 30%
-(measured against the lower price, so up and down are symmetric). A market whose mark is clamped by the 15% band, or whose pool is warming, already refuses new opens.
+How the level is chosen (differs from the paper engine, because the program has no price history): the market keeps a reference TWAP (`Market.vol_ref_q64`, rolled at most once per
+5-minute window by `execute_order` and `crank_funding`) and the one before it (`vol_prev_q64`). The level is the distance between the current 5-minute TWAP and the previous reference
+(5 to 10 minutes back; the current reference while there is no previous one; no look-back after two idle windows): L1 beyond 10%, L2 beyond 15%, L3 beyond 30% (measured against the
+lower price, so up and down are symmetric). SPOT IS NOT AN INPUT: it can be moved inside one transaction, so a spot-based level could be griefed (push a market to L3, cut other traders'
+caps and raise their fees, swap back); the TWAP cannot be moved in one slot. A market whose mark is clamped by the 15% band, or whose pool is warming, already refuses new opens
+(so in practice L2/L3 coincide with that clamp and L1 is the band the guard adds on its own).
 
 Not on-chain (the documented gap): the 1-minute close history (`move15`/`move60`/`ewma1m`), the 30-minute hysteresis, the pool-age floor, the per-position maintenance floor,
-risk-scaled funding, the per-level ADL clear threshold and the per-market LP cap overlay. The on-chain thresholds are roughly half the paper moves and have not been backtested;
-because the level is read from spot, an attacker who can move spot can only tighten limits (never loosen them), at the cost of the trade that moves it.
+risk-scaled funding, the per-level ADL clear threshold and the per-market LP cap overlay. The on-chain thresholds are applied to a TWAP move (about the paper's move itself, so more sensitive than before) and have not been backtested.
