@@ -301,7 +301,10 @@ export class Keeper {
         const ranked = rankForAdl(positions.filter((p) => p.market === m.key), m.bandAnchorQ64);
         for (let i = 0; i < ranked.length; i++) {
           const p = ranked[i];
-          const evidence = ranked.slice(i + 1, i + 1 + ADL_EVIDENCE).map((x) => ro(x.key));
+          // Up to ADL_FULL_ORDER_MAX open positions the program wants EVERY other open position as proof of
+          // the ranking (AdlIncomplete otherwise); above that it accepts the next ADL_EVIDENCE.
+          const rest = ranked.slice(i + 1);
+          const evidence = (ranked.length - i <= ADL_FULL_ORDER_MAX ? rest : rest.slice(0, ADL_EVIDENCE)).map((x) => ro(x.key));
           let ix = await this.positionIx(IX.autoDeleverage, p, m);
           const withEvidence = { ...ix, accounts: [...(ix.accounts ?? []), ...evidence] };
           if (evidence.length && (await this.wouldSucceed(withEvidence))) ix = withEvidence;
@@ -345,7 +348,7 @@ export class Keeper {
         await this.guard(`crank:${m.key}`, async () =>
           this.sendIx({
             programAddress: PERPS_PROGRAM,
-            accounts: [ro(this.vault), w(m.key), ro(m.curve), ...(await this.poolTail(m))],
+            accounts: [w(this.vault), w(m.key), ro(m.curve), ...(await this.poolTail(m))], // vault is writable: the crank refreshes its unrealised-profit total
             data: IX.crankFunding,
           }),
         );
@@ -599,6 +602,8 @@ export function rankForAdl(positions: Position[], priceQ64: bigint): Position[] 
 
 /** How many lower-ranked positions the keeper passes with an ADL call. */
 const ADL_EVIDENCE = 8;
+/** Mirrors ADL_FULL_ORDER_MAX in programs/ringside_perps: up to this many open positions ADL needs all the others. */
+const ADL_FULL_ORDER_MAX = 20;
 
 export function estPnl(p: Position, priceQ64: bigint): bigint {
   if (p.entryQ64 === 0n) return 0n;

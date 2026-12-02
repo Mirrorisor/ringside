@@ -795,6 +795,7 @@
       "accounts": [
         {
           "name": "vault",
+          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -2116,6 +2117,44 @@
       "args": []
     },
     {
+      "name": "resize_vault",
+      "docs": [
+        "Permissionless migration helper: grows a `Vault` created before the",
+        "`net_oi_total` / `unrealised_profit` counters existed. New bytes are zero.",
+        "No-op if already large enough. NOTE: the counters then start at 0, so",
+        "positions opened before the upgrade are not in them (see HARDENING.md)."
+      ],
+      "discriminator": [
+        252,
+        157,
+        28,
+        248,
+        125,
+        252,
+        63,
+        121
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "vault",
+          "docs": [
+            "because an account too small for `Vault` cannot be deserialized."
+          ],
+          "writable": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "resize_withdrawal",
       "docs": [
         "Permissionless migration helper: grows a `WithdrawalRequest` made before",
@@ -3352,6 +3391,16 @@
       "code": 6032,
       "name": "WithdrawalCooldown",
       "msg": "Withdrawal re-request is on cooldown after a cancel or an expired request"
+    },
+    {
+      "code": 6033,
+      "name": "OiUtilization",
+      "msg": "Net open interest would exceed the share of LP assets allowed to back it"
+    },
+    {
+      "code": 6034,
+      "name": "AdlIncomplete",
+      "msg": "ADL needs every other open position of the market passed, so the ranking can be checked"
     }
   ],
   "types": [
@@ -3703,6 +3752,36 @@
           },
           {
             "name": "vol_snap_fees",
+            "type": "u64"
+          },
+          {
+            "name": "open_positions",
+            "docs": [
+              "Open positions (size > 0) in this market. APPENDED after `vol_snap_fees`",
+              "(`resize_market` grows older markets; they start at 0 = unknown, which",
+              "disables the complete-ADL-ordering check)."
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "units_long",
+            "docs": [
+              "Sum of size / entry price (Q64.64 fixed point: (size << 64) / entry) over",
+              "open long / short positions. With `oi_*` this gives the market's aggregate",
+              "unrealised PnL at any mark in O(1). APPENDED after `open_positions`."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "units_short",
+            "type": "u128"
+          },
+          {
+            "name": "upnl_snap",
+            "docs": [
+              "This market's last-computed unrealised trader profit (net of its",
+              "insurance), already included in `Vault.unrealised_profit`. APPENDED."
+            ],
             "type": "u64"
           }
         ]
@@ -4187,6 +4266,24 @@
           {
             "name": "bump",
             "type": "u8"
+          },
+          {
+            "name": "net_oi_total",
+            "docs": [
+              "Sum over markets of |oi_long - oi_short|: the net exposure the vault",
+              "carries. APPENDED after `bump` (`resize_vault` grows older vaults; a",
+              "resized vault starts at 0, so positions opened before the upgrade are not",
+              "counted). Gates opens and LP withdrawals."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "unrealised_profit",
+            "docs": [
+              "Sum over markets of `Market.upnl_snap`: traders' unrealised profit the",
+              "vault would owe, deducted from LP assets. APPENDED after `net_oi_total`."
+            ],
+            "type": "u64"
           }
         ]
       }
