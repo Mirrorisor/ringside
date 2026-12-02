@@ -51,6 +51,13 @@ pub const GROSS_CAP_MULT: u64 = 2;
 /// confirmed by the fuzz harness). The skew cap (25% of this) then bounds the
 /// net exposure one market puts on LPs to 1.25% of LP assets per market.
 pub const LP_OI_CAP_BPS: u128 = 500;
+/// The vault's net exposure across all markets (`Vault.net_oi_total`) may not
+/// exceed this share of LP assets: a new open that raises a market's net
+/// exposure is refused above it, and an LP withdrawal that would leave less LP
+/// capital than it requires is refused. (Per-market caps cannot be enumerated
+/// by a withdrawal, which sees one vault, so the check is vault-wide.) 40 Tier 0
+/// markets at the 1.25%-of-LP net limit each add up to exactly this.
+pub const MAX_NET_UTIL_BPS: u128 = 5_000;
 /// Upper bound for `set_risk_params`. Devnet curves are 60x smaller (0.5
 /// virtual SOL), so the devnet build allows a proportionally larger share.
 #[cfg(not(feature = "devnet"))]
@@ -348,6 +355,8 @@ pub mod ringside_perps {
         if r.request_total_shares > 0 {
             amount = amount.min(assets_for_shares(shares, r.request_assets, r.request_total_shares)?);
         }
+        // LPs can't leave the open interest unbacked: what remains must still cover it.
+        require!(net_within_lp(ctx.accounts.vault.net_oi_total, assets.saturating_sub(amount)), PerpsError::OiUtilization);
         ctx.accounts.vault.total_shares -= shares;
         pay_from_vault(&ctx.accounts.vault, &ctx.accounts.vault_usdc, &ctx.accounts.owner_usdc, &ctx.accounts.token_program, amount)?;
         Ok(())
@@ -556,6 +565,8 @@ pub mod ringside_perps {
             pos.opened_slot = clock.slot;
             if is_long { market.oi_long += order.size_usd } else { market.oi_short += order.size_usd }
             sync_position(vault, market, order.side, (old_size, old_entry), (pos.size_usd, pos.entry_price_q64), net0);
+            // Only an open that adds net exposure is gated; one that reduces it never is.
+            require!(net_oi(market) <= net0 || net_within_lp(vault.net_oi_total, lp_value), PerpsError::OiUtilization);
 
             vault.trader_collateral -= fee;
             distribute_fee(vault, market, fee, &ctx.accounts.vault_usdc, &ctx.accounts.keeper_usdc, &ctx.accounts.token_program)?;
@@ -1395,6 +1406,11 @@ pub fn lp_assets(v: &Vault, balance: u64) -> u64 {
         .saturating_sub(v.trader_collateral)
         .saturating_sub(v.reserved)
         .saturating_sub(v.unrealised_profit)
+}
+
+/// True when `net_oi_total` fits within `MAX_NET_UTIL_BPS` of `lp_value`.
+pub fn net_within_lp(net_oi_total: u64, lp_value: u64) -> bool {
+    (net_oi_total as u128) * BPS <= (lp_value as u128) * MAX_NET_UTIL_BPS
 }
 
 /// |oi_long - oi_short|: the net exposure the vault carries on this market.
@@ -2260,6 +2276,8 @@ pub enum PerpsError {
     AdlWrongTarget,
     #[msg("Withdrawal re-request is on cooldown after a cancel or an expired request")]
     WithdrawalCooldown,
+    #[msg("Net open interest would exceed the share of LP assets allowed to back it")]
+    OiUtilization,
 }
 
 #[cfg(test)]
@@ -2351,6 +2369,14 @@ mod tests {
         // a second refresh replaces the snapshot instead of adding to it
         refresh_upnl(&mut v, &mut m, q);
         assert_eq!((v.unrealised_profit, m.upnl_snap), (0, 0));
+    }
+
+    #[test]
+    fn net_utilisation_is_at_most_half_of_lp_assets() {
+        assert!(net_within_lp(0, 0));
+        assert!(net_within_lp(500, 1_000));
+        assert!(!net_within_lp(501, 1_000));
+        assert!(!net_within_lp(1, 0), "no LP assets: no open interest");
     }
 
     #[test]
