@@ -2968,3 +2968,52 @@ async fn hardening_oi_cap_refuses_everything_once_lp_assets_are_gone() {
     let err = l.env.send(&[execute_ix(&l, &fx, t2.pubkey(), t2_usdc, perps::SIDE_SHORT)], &[&keeper]).await.unwrap_err();
     assert_eq!(custom_error(err), perr(perps::PerpsError::OiCap));
 }
+
+// --- Hardening: unrealised trader profit in LP NAV ----------------------------------
+
+/// Makes the fixture's $8 long a +$8 winner consistently: entry halved and the market's
+/// size/entry aggregate doubled with it (what an on-chain price doubling would have produced).
+async fn make_winner(l: &mut Launched, fx: &PerpsFx) {
+    edit::<perps::Position>(&mut l.env, fx.position, |p| p.entry_price_q64 /= 2).await;
+    edit::<perps::Market>(&mut l.env, fx.market, |m| m.units_long *= 2).await;
+}
+
+#[tokio::test]
+async fn hardening_lp_share_price_includes_unrealised_trader_profit() {
+    let (mut l, fx) = perps_market().await;
+    let (admin, keeper, trader) = (l.env.authority.insecure_clone(), fx.keeper.insecure_clone(), l.trader.insecure_clone());
+    let m0: perps::Market = l.env.get(fx.market).await;
+    assert_eq!((m0.open_positions, m0.oi_long, m0.upnl_snap), (1, 8 * USDC, 0));
+    assert!(m0.units_long > 0);
+    let v0: perps::Vault = l.env.get(fx.vault).await;
+    assert_eq!((v0.net_oi_total, v0.unrealised_profit), (8 * USDC, 0));
+    let nav_before = lp_value_of(&mut l, &fx, 1_000_000_000).await;
+
+    make_winner(&mut l, &fx).await;
+    // Nothing is touched yet: the snapshot is stale, the NAV unchanged.
+    assert_eq!(lp_value_of(&mut l, &fx, 1_000_000_000).await, nav_before);
+    l.env.warp(1).await;
+    l.env.send(&[crank_ix(&fx, l.curve)], &[]).await.unwrap();
+    let (v1, m1): (perps::Vault, perps::Market) = (l.env.get(fx.vault).await, l.env.get(fx.market).await);
+    assert_eq!(v1.unrealised_profit, m1.upnl_snap);
+    assert!(m1.upnl_snap > 6 * USDC && m1.upnl_snap <= 8 * USDC, "about +$8 less insurance: {}", m1.upnl_snap);
+    let nav_after = lp_value_of(&mut l, &fx, 1_000_000_000).await;
+    assert!(nav_after < nav_before, "LP value per share fell by the winner's unrealised profit");
+    let bal = l.env.token_balance(fx.vault_usdc).await;
+    assert_eq!(perps::lp_assets(&v0, bal) - perps::lp_assets(&v1, bal), v1.unrealised_profit);
+
+    // A depositor now enters at the lower NAV: more shares per dollar than before the winner existed.
+    let big = l.env.usdc_account(&admin.pubkey(), 1_000 * USDC).await;
+    l.env.send(&[deposit_ix(fx.vault, fx.vault_usdc, admin.pubkey(), big, 1_000 * USDC)], &[&admin]).await.unwrap();
+    let minted = (l.env.get::<perps::Vault>(fx.vault).await).total_shares - v1.total_shares;
+    let fair_before = 1_000 * USDC as u128 * (v0.total_shares as u128 + perps::VIRTUAL_SHARES) / (perps::lp_assets(&v0, bal) as u128 + perps::VIRTUAL_ASSETS);
+    assert!(minted as u128 > fair_before, "shares minted {minted} > {fair_before}: the depositor does not get the winner's profit for free");
+
+    // Closing realises it: the snapshot and the aggregates go back to zero.
+    l.env.warp(1).await;
+    l.env.send(&[order_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG, perps::ORDER_CLOSE, 0, 0)], &[&trader, &fx.sponsor.insecure_clone()]).await.unwrap();
+    l.env.warp(5).await;
+    l.env.send(&[execute_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG)], &[&keeper]).await.unwrap();
+    let (v2, m2): (perps::Vault, perps::Market) = (l.env.get(fx.vault).await, l.env.get(fx.market).await);
+    assert_eq!((v2.unrealised_profit, v2.net_oi_total, m2.upnl_snap, m2.open_positions, m2.units_long, m2.oi_long), (0, 0, 0, 0, 0, 0));
+}
