@@ -2914,3 +2914,332 @@ async fn resize_withdrawal_grows_an_old_request_and_it_is_paid_at_the_current_pr
     l.env.send(&[done, tweak], &[&lp]).await.unwrap();
     assert_eq!(l.env.token_balance(fx.lp_usdc).await - before, now_value);
 }
+
+
+// --- Hardening: OI cap sized from LP capital --------------------------------------
+
+/// Sets the vault's LP assets to exactly `target` by raising `reserved` (no USDC moves).
+async fn set_lp_assets(l: &mut Launched, fx: &PerpsFx, target: u64) {
+    let bal = l.env.token_balance(fx.vault_usdc).await;
+    edit::<perps::Vault>(&mut l.env, fx.vault, |v| v.reserved = bal - v.trader_collateral - target).await;
+}
+
+async fn second_trader(l: &mut Launched, fx: &PerpsFx, side: u8) -> (Keypair, Pubkey) {
+    let t = Keypair::new();
+    l.env.fund(t.pubkey(), SOL).await;
+    let usdc = l.env.usdc_account(&t.pubkey(), 100 * USDC).await;
+    let _ = (fx, side);
+    (t, usdc)
+}
+
+#[tokio::test]
+async fn hardening_oi_cap_follows_lp_capital_not_just_pool_reserve() {
+    // Same market, same $8 order from a second trader. With $10,000 of LP assets it fills (control);
+    // with $100 the LP-based cap ($5 per side) refuses it, although the pool-based cap ($45) would not.
+    for (lp_assets, should_fill) in [(10_000 * USDC, true), (100 * USDC, false)] {
+        let (mut l, fx) = perps_market().await;
+        let (sponsor, keeper) = (fx.sponsor.insecure_clone(), fx.keeper.insecure_clone());
+        let (t2, t2_usdc) = second_trader(&mut l, &fx, perps::SIDE_SHORT).await;
+        set_lp_assets(&mut l, &fx, lp_assets).await;
+        l.env.warp(1).await;
+        l.env.send(&[order_ix(&l, &fx, t2.pubkey(), t2_usdc, perps::SIDE_SHORT, perps::ORDER_INCREASE, 4_300_000, 8 * USDC)], &[&t2, &sponsor]).await.unwrap();
+        l.env.warp(5).await;
+        let res = l.env.send(&[execute_ix(&l, &fx, t2.pubkey(), t2_usdc, perps::SIDE_SHORT)], &[&keeper]).await;
+        if should_fill {
+            res.unwrap();
+            assert_eq!((l.env.get::<perps::Position>(pda_position(&t2.pubkey(), &fx.market, perps::SIDE_SHORT)).await).size_usd, 8 * USDC);
+        } else {
+            assert_eq!(custom_error(res.unwrap_err()), perr(perps::PerpsError::AccountCap), "20% of the LP-based cap is $1");
+            let m: perps::Market = l.env.get(fx.market).await;
+            assert_eq!(m.oi_short, 0, "nothing was opened");
+        }
+    }
+}
+
+#[tokio::test]
+async fn hardening_oi_cap_refuses_everything_once_lp_assets_are_gone() {
+    let (mut l, fx) = perps_market().await;
+    let (sponsor, keeper) = (fx.sponsor.insecure_clone(), fx.keeper.insecure_clone());
+    let (t2, t2_usdc) = second_trader(&mut l, &fx, perps::SIDE_SHORT).await;
+    set_lp_assets(&mut l, &fx, 0).await;
+    l.env.warp(1).await;
+    l.env.send(&[order_ix(&l, &fx, t2.pubkey(), t2_usdc, perps::SIDE_SHORT, perps::ORDER_INCREASE, 4 * USDC, 1 * USDC)], &[&t2, &sponsor]).await.unwrap();
+    l.env.warp(5).await;
+    let err = l.env.send(&[execute_ix(&l, &fx, t2.pubkey(), t2_usdc, perps::SIDE_SHORT)], &[&keeper]).await.unwrap_err();
+    assert_eq!(custom_error(err), perr(perps::PerpsError::OiCap));
+}
+
+// --- Hardening: unrealised trader profit in LP NAV ----------------------------------
+
+/// Makes the fixture's $8 long a +$8 winner consistently: entry halved and the market's
+/// size/entry aggregate doubled with it (what an on-chain price doubling would have produced).
+async fn make_winner(l: &mut Launched, fx: &PerpsFx) {
+    edit::<perps::Position>(&mut l.env, fx.position, |p| p.entry_price_q64 /= 2).await;
+    edit::<perps::Market>(&mut l.env, fx.market, |m| m.units_long *= 2).await;
+}
+
+#[tokio::test]
+async fn hardening_lp_share_price_includes_unrealised_trader_profit() {
+    let (mut l, fx) = perps_market().await;
+    let (admin, keeper, trader) = (l.env.authority.insecure_clone(), fx.keeper.insecure_clone(), l.trader.insecure_clone());
+    let m0: perps::Market = l.env.get(fx.market).await;
+    assert_eq!((m0.open_positions, m0.oi_long, m0.upnl_snap), (1, 8 * USDC, 0));
+    assert!(m0.units_long > 0);
+    let v0: perps::Vault = l.env.get(fx.vault).await;
+    assert_eq!((v0.net_oi_total, v0.unrealised_profit), (8 * USDC, 0));
+    let nav_before = lp_value_of(&mut l, &fx, 1_000_000_000).await;
+
+    make_winner(&mut l, &fx).await;
+    // Nothing is touched yet: the snapshot is stale, the NAV unchanged.
+    assert_eq!(lp_value_of(&mut l, &fx, 1_000_000_000).await, nav_before);
+    l.env.warp(1).await;
+    l.env.send(&[crank_ix(&fx, l.curve)], &[]).await.unwrap();
+    let (v1, m1): (perps::Vault, perps::Market) = (l.env.get(fx.vault).await, l.env.get(fx.market).await);
+    assert_eq!(v1.unrealised_profit, m1.upnl_snap);
+    assert!(m1.upnl_snap > 6 * USDC && m1.upnl_snap <= 8 * USDC, "about +$8 less insurance: {}", m1.upnl_snap);
+    let nav_after = lp_value_of(&mut l, &fx, 1_000_000_000).await;
+    assert!(nav_after < nav_before, "LP value per share fell by the winner's unrealised profit");
+    let bal = l.env.token_balance(fx.vault_usdc).await;
+    assert_eq!(perps::lp_assets(&v0, bal) - perps::lp_assets(&v1, bal), v1.unrealised_profit);
+
+    // A depositor now enters at the lower NAV: more shares per dollar than before the winner existed.
+    let big = l.env.usdc_account(&admin.pubkey(), 1_000 * USDC).await;
+    l.env.send(&[deposit_ix(fx.vault, fx.vault_usdc, admin.pubkey(), big, 1_000 * USDC)], &[&admin]).await.unwrap();
+    let minted = (l.env.get::<perps::Vault>(fx.vault).await).total_shares - v1.total_shares;
+    let fair_before = 1_000 * USDC as u128 * (v0.total_shares as u128 + perps::VIRTUAL_SHARES) / (perps::lp_assets(&v0, bal) as u128 + perps::VIRTUAL_ASSETS);
+    assert!(minted as u128 > fair_before, "shares minted {minted} > {fair_before}: the depositor does not get the winner's profit for free");
+
+    // Closing realises it: the snapshot and the aggregates go back to zero.
+    l.env.warp(1).await;
+    l.env.send(&[order_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG, perps::ORDER_CLOSE, 0, 0)], &[&trader, &fx.sponsor.insecure_clone()]).await.unwrap();
+    l.env.warp(5).await;
+    l.env.send(&[execute_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG)], &[&keeper]).await.unwrap();
+    let (v2, m2): (perps::Vault, perps::Market) = (l.env.get(fx.vault).await, l.env.get(fx.market).await);
+    assert_eq!((v2.unrealised_profit, v2.net_oi_total, m2.upnl_snap, m2.open_positions, m2.units_long, m2.oi_long), (0, 0, 0, 0, 0, 0));
+}
+
+// --- Hardening: LP withdrawals and opens respect open interest ---------------------
+
+#[tokio::test]
+async fn hardening_lp_cannot_withdraw_the_capital_behind_open_interest() {
+    let (mut l, fx) = perps_market().await; // $8 net long open, LP assets about $10,000
+    let lp = fx.lp.insecure_clone();
+    let all = (l.env.get::<perps::LpAccount>(fx.lp_acc).await).shares;
+    // (fuzz scenario s3: the only LP withdraws 100% with open interest.)
+    l.env.send(&[request_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), all)], &[&lp]).await.unwrap();
+    l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
+    l.env.warp(2).await;
+    let err = l.env.send(&[complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc)], &[&lp]).await.unwrap_err();
+    assert_eq!(custom_error(err), perr(perps::PerpsError::OiUtilization));
+    assert_eq!((l.env.get::<perps::Vault>(fx.vault).await).total_shares, all, "nothing left the vault");
+
+    // Cancel and ask for a part that leaves enough LP capital ($8 of net OI needs >= $16): it pays.
+    l.env.send(&[cancel_withdrawal_ix(lp.pubkey())], &[&lp]).await.unwrap();
+    l.env.advance_clock(perps::WITHDRAWAL_RECANCEL_COOLDOWN + 1).await;
+    let part = all - all / 500; // leaves about $20
+    l.env.send(&[request_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), part)], &[&lp]).await.unwrap();
+    l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
+    l.env.warp(2).await;
+    let before = l.env.token_balance(fx.lp_usdc).await;
+    l.env.send(&[complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc)], &[&lp]).await.unwrap();
+    assert!(l.env.token_balance(fx.lp_usdc).await - before > 9_900 * USDC);
+}
+
+#[tokio::test]
+async fn hardening_opens_that_add_net_exposure_stop_at_the_vault_wide_limit() {
+    let (mut l, fx) = perps_market().await;
+    let (sponsor, keeper) = (fx.sponsor.insecure_clone(), fx.keeper.insecure_clone());
+    // Pretend other markets already carry $5,000 of net OI against ~$10,000 of LP assets (exactly 50%).
+    edit::<perps::Vault>(&mut l.env, fx.vault, |v| v.net_oi_total = 5_000 * USDC).await;
+    // A second long adds net exposure: refused. A short reduces it: allowed.
+    for (side, ok) in [(perps::SIDE_LONG, false), (perps::SIDE_SHORT, true)] {
+        let (t, usdc) = second_trader(&mut l, &fx, side).await;
+        l.env.warp(1).await;
+        l.env.send(&[order_ix(&l, &fx, t.pubkey(), usdc, side, perps::ORDER_INCREASE, 1_100_000, 2 * USDC)], &[&t, &sponsor]).await.unwrap();
+        l.env.warp(5).await;
+        let res = l.env.send(&[execute_ix(&l, &fx, t.pubkey(), usdc, side)], &[&keeper]).await;
+        if ok {
+            res.unwrap();
+        } else {
+            assert_eq!(custom_error(res.unwrap_err()), perr(perps::PerpsError::OiUtilization));
+        }
+    }
+}
+
+// --- Hardening: ADL fills at the worse of mark and spot ----------------------------
+
+#[tokio::test]
+async fn hardening_adl_fills_at_the_worse_of_mark_and_spot_not_the_raw_mark() {
+    // Fuzz finding: in ADL mode a winning long could exit at a stale mark above spot (no worse-of, no delay).
+    let mut payouts = Vec::new();
+    for dump_spot in [false, true] {
+        let (mut l, fx) = perps_market().await;
+        let (keeper, trader) = (fx.keeper.insecure_clone(), l.trader.insecure_clone());
+        make_winner(&mut l, &fx).await;
+        into_adl(&mut l, &fx, 30 * USDC as i128).await; // over the $25 budget
+        if dump_spot {
+            // The curve's spot falls well below its (5-minute) TWAP, so below the mark.
+            let tokens = l.env.token_balance(get_associated_token_address(&trader.pubkey(), &l.mint)).await / 2;
+            l.env.warp(1).await;
+            let ix = (l.sell_ix)(tokens);
+            l.env.send(&[ix], &[&trader]).await.unwrap();
+        }
+        let c: launch::Curve = l.env.get(l.curve).await;
+        let pos: perps::Position = l.env.get(fx.position).await;
+        let before = l.env.token_balance(fx.trader_usdc).await;
+        l.env.warp(1).await;
+        l.env.send(&[position_ix(&l, &fx, fx.position, fx.trader_usdc, false)], &[&keeper]).await.unwrap();
+        let payout = l.env.token_balance(fx.trader_usdc).await - before;
+        if dump_spot {
+            // equity at spot: collateral + size * (spot - entry) / entry
+            let pnl_at_spot = (pos.size_usd as i128) * (c.last_price_q64 as i128 - pos.entry_price_q64 as i128) / pos.entry_price_q64 as i128;
+            let expect = pos.collateral as i128 + pnl_at_spot;
+            assert!((payout as i128 - expect).abs() < 20_000, "paid at spot: {payout} vs {expect}");
+        }
+        payouts.push(payout);
+    }
+    assert!(payouts[1] + USDC / 2 < payouts[0], "dumped spot pays less than the stale mark would have: {payouts:?}");
+}
+
+// --- Hardening: ADL must prove its ordering -----------------------------------------
+
+#[tokio::test]
+async fn hardening_adl_requires_every_other_open_position_to_prove_the_ranking() {
+    let (mut l, fx) = perps_market().await; // trader: $8 long
+    let (keeper, sponsor) = (fx.keeper.insecure_clone(), fx.sponsor.insecure_clone());
+    let t2 = Keypair::new();
+    let t3 = Keypair::new();
+    for (t, side, coll, size) in [(&t2, perps::SIDE_SHORT, 4 * USDC, 6 * USDC), (&t3, perps::SIDE_LONG, 1_100_000, 2 * USDC)] {
+        l.env.fund(t.pubkey(), SOL).await;
+        let usdc = l.env.usdc_account(&t.pubkey(), 100 * USDC).await;
+        l.env.warp(1).await;
+        l.env.send(&[order_ix(&l, &fx, t.pubkey(), usdc, side, perps::ORDER_INCREASE, coll, size)], &[t, &sponsor]).await.unwrap();
+        l.env.warp(5).await;
+        l.env.send(&[execute_ix(&l, &fx, t.pubkey(), usdc, side)], &[&keeper]).await.unwrap();
+    }
+    let (p1, p2, p3) = (fx.position, pda_position(&t2.pubkey(), &fx.market, perps::SIDE_SHORT), pda_position(&t3.pubkey(), &fx.market, perps::SIDE_LONG));
+    let m: perps::Market = l.env.get(fx.market).await;
+    assert_eq!(m.open_positions, 3);
+    // Profit ratios: p1 (about +$8 on $4.3) > p2 (about +$1.2 on $4) > p3 (about +$0.2 on $1.1).
+    edit::<perps::Position>(&mut l.env, p1, |p| p.entry_price_q64 /= 2).await;
+    edit::<perps::Position>(&mut l.env, p2, |p| p.entry_price_q64 = p.entry_price_q64 * 125 / 100).await;
+    edit::<perps::Position>(&mut l.env, p3, |p| p.entry_price_q64 = p.entry_price_q64 * 9 / 10).await;
+    into_adl(&mut l, &fx, 30 * USDC as i128).await;
+
+    let usdc2 = get_associated_token_address(&t2.pubkey(), &l.env.usdc_mint.pubkey());
+    let usdc3 = get_associated_token_address(&t3.pubkey(), &l.env.usdc_mint.pubkey());
+    // The fuzz case: the lowest-ratio target with NO others passed used to succeed.
+    assert_eq!(send_adl(&mut l, &fx, p3, usdc3, &[], &keeper).await.unwrap_err(), perr(perps::PerpsError::AdlIncomplete));
+    // The best target with only one of the two others passed: incomplete.
+    assert_eq!(send_adl(&mut l, &fx, p1, fx.trader_usdc, &[p2], &keeper).await.unwrap_err(), perr(perps::PerpsError::AdlIncomplete));
+    // Everyone passed, but a better target exists.
+    assert_eq!(send_adl(&mut l, &fx, p3, usdc3, &[p1, p2], &keeper).await.unwrap_err(), perr(perps::PerpsError::AdlWrongTarget));
+    assert_eq!(send_adl(&mut l, &fx, p2, usdc2, &[p3, p1], &keeper).await.unwrap_err(), perr(perps::PerpsError::AdlWrongTarget));
+    // Padding with a duplicate (or the target itself) to fake completeness is refused.
+    assert_eq!(send_adl(&mut l, &fx, p1, fx.trader_usdc, &[p2, p2], &keeper).await.unwrap_err(), perr(perps::PerpsError::AdlWrongTarget));
+    assert_eq!(send_adl(&mut l, &fx, p1, fx.trader_usdc, &[p1, p2], &keeper).await.unwrap_err(), perr(perps::PerpsError::AdlWrongTarget));
+    assert_eq!((l.env.get::<perps::Market>(fx.market).await).open_positions, 3, "nothing was deleveraged");
+    // The right target with the full set goes through, and the count follows.
+    send_adl(&mut l, &fx, p1, fx.trader_usdc, &[p3, p2], &keeper).await.unwrap();
+    assert_eq!((l.env.get::<perps::Market>(fx.market).await).open_positions, 2);
+    // Next: p2 is best of two; only the single remaining other is required.
+    assert_eq!(send_adl(&mut l, &fx, p2, usdc2, &[], &keeper).await.unwrap_err(), perr(perps::PerpsError::AdlIncomplete));
+    send_adl(&mut l, &fx, p2, usdc2, &[p3], &keeper).await.unwrap();
+    // The last position: nothing to compare against.
+    send_adl(&mut l, &fx, p3, usdc3, &[], &keeper).await.unwrap();
+    let (m, v): (perps::Market, perps::Vault) = (l.env.get(fx.market).await, l.env.get(fx.vault).await);
+    assert_eq!((m.open_positions, m.oi_long, m.oi_short, v.net_oi_total), (0, 0, 0, 0));
+}
+
+fn adl_ix(l: &Launched, fx: &PerpsFx, pos: Pubkey, owner_usdc: Pubkey, others: &[Pubkey]) -> Instruction {
+    let mut ix = position_ix(l, fx, pos, owner_usdc, false);
+    ix.accounts.extend(others.iter().map(|k| solana_sdk::instruction::AccountMeta::new_readonly(*k, false)));
+    ix
+}
+
+async fn send_adl(l: &mut Launched, fx: &PerpsFx, pos: Pubkey, owner_usdc: Pubkey, others: &[Pubkey], keeper: &Keypair) -> Result<(), u32> {
+    let ix = adl_ix(l, fx, pos, owner_usdc, others);
+    l.env.warp(1).await;
+    l.env.send(&[ix], &[keeper]).await.map_err(custom_error)
+}
+
+// --- Hardening: liquidation sees a fast crash (bounded) ------------------------------
+
+/// Dumps half the trader's tokens on the curve: spot falls far below the lagging TWAP mark.
+async fn dump_spot(l: &mut Launched, divisor: u64) -> u128 {
+    let trader = l.trader.insecure_clone();
+    let tokens = l.env.token_balance(get_associated_token_address(&trader.pubkey(), &l.mint)).await / divisor;
+    l.env.warp(1).await;
+    let ix = (l.sell_ix)(tokens);
+    l.env.send(&[ix], &[&trader]).await.unwrap();
+    (l.env.get::<launch::Curve>(l.curve).await).last_price_q64
+}
+
+async fn set_position_collateral(l: &mut Launched, fx: &PerpsFx, collateral: u64) {
+    let old = (l.env.get::<perps::Position>(fx.position).await).collateral;
+    edit::<perps::Position>(&mut l.env, fx.position, |p| p.collateral = collateral).await;
+    edit::<perps::Vault>(&mut l.env, fx.vault, |v| v.trader_collateral = v.trader_collateral - old + collateral).await;
+}
+
+#[tokio::test]
+async fn hardening_liquidation_uses_spot_within_five_percent_of_the_mark() {
+    let healthy = perr(perps::PerpsError::Healthy);
+    // Maintenance on the $8 Tier 0 long is 20% = $1.60.
+    // (1) Equity $1.80 at the mark: healthy with no dump, liquidatable once spot is far below the mark.
+    let (mut l, fx) = perps_market().await;
+    let keeper = fx.keeper.insecure_clone();
+    set_position_collateral(&mut l, &fx, 1_800_000).await;
+    l.env.warp(1).await;
+    let liq = position_ix(&l, &fx, fx.position, fx.trader_usdc, true);
+    assert_eq!(custom_error(l.env.send(&[liq.clone()], &[&keeper]).await.unwrap_err()), healthy, "control: no dump, healthy");
+    let entry = (l.env.get::<perps::Position>(fx.position).await).entry_price_q64;
+    let spot = dump_spot(&mut l, 2).await;
+    assert!(spot < entry / 10 * 9, "spot fell more than 10% below entry: {spot} vs {entry}");
+    l.env.warp(1).await;
+    l.env.send(&[liq], &[&keeper]).await.unwrap();
+    assert_eq!((l.env.get::<perps::Position>(fx.position).await).size_usd, 0, "liquidated on the pulled-in price");
+
+    // (2) Equity $3.00 at the mark: even a spot crash only counts for 5% (-$0.40), so still healthy.
+    let (mut l, fx) = perps_market().await;
+    let keeper = fx.keeper.insecure_clone();
+    set_position_collateral(&mut l, &fx, 3_000_000).await;
+    dump_spot(&mut l, 2).await;
+    l.env.warp(1).await;
+    let err = l.env.send(&[position_ix(&l, &fx, fx.position, fx.trader_usdc, true)], &[&keeper]).await.unwrap_err();
+    assert_eq!(custom_error(err), healthy, "a spot wick cannot liquidate beyond the 5% bound");
+}
+
+// --- Hardening: volatility guard on new risk (on-chain subset of the paper overlay) --
+
+#[tokio::test]
+async fn hardening_vol_guard_shrinks_caps_and_adds_fee_when_spot_leaves_the_twap() {
+    let (mut l, fx) = perps_market().await; // $8 long open
+    let (sponsor, keeper) = (fx.sponsor.insecure_clone(), fx.keeper.insecure_clone());
+    let entry = (l.env.get::<perps::Position>(fx.position).await).entry_price_q64;
+    let spot = dump_spot(&mut l, 1).await;
+    assert_eq!(perps::vol_level(entry, spot), 3, "spot is far under the TWAP: level 3 ({spot} vs {entry})");
+    // 1. A $8 open is refused: level 3 cuts the cap to 15% ($6.75), so the 20% account share is $1.35.
+    let (t2, usdc2) = second_trader(&mut l, &fx, perps::SIDE_SHORT).await;
+    l.env.warp(1).await;
+    l.env.send(&[order_ix(&l, &fx, t2.pubkey(), usdc2, perps::SIDE_SHORT, perps::ORDER_INCREASE, 4_300_000, 8 * USDC)], &[&t2, &sponsor]).await.unwrap();
+    l.env.warp(5).await;
+    let err = l.env.send(&[execute_ix(&l, &fx, t2.pubkey(), usdc2, perps::SIDE_SHORT)], &[&keeper]).await.unwrap_err();
+    assert_eq!(custom_error(err), perr(perps::PerpsError::AccountCap));
+    // 2. A $1 short fits, and pays the level-3 surcharge: 0.30% + 0.75% = 1.05% of $1.
+    let (t3, usdc3) = second_trader(&mut l, &fx, perps::SIDE_SHORT).await;
+    l.env.warp(1).await;
+    l.env.send(&[order_ix(&l, &fx, t3.pubkey(), usdc3, perps::SIDE_SHORT, perps::ORDER_INCREASE, 600_000, USDC)], &[&t3, &sponsor]).await.unwrap();
+    l.env.warp(5).await;
+    l.env.send(&[execute_ix(&l, &fx, t3.pubkey(), usdc3, perps::SIDE_SHORT)], &[&keeper]).await.unwrap();
+    let p: perps::Position = l.env.get(pda_position(&t3.pubkey(), &fx.market, perps::SIDE_SHORT)).await;
+    assert_eq!(p.collateral, 600_000 - 10_500, "fee charged with the surcharge");
+    // 3. Closing is never restricted or surcharged by the guard (normal 0.30% close fee on $8).
+    let trader = l.trader.insecure_clone();
+    let before = l.env.token_balance(fx.trader_usdc).await;
+    l.env.warp(1).await;
+    l.env.send(&[order_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG, perps::ORDER_CLOSE, 0, 0)], &[&trader, &sponsor]).await.unwrap();
+    l.env.warp(5).await;
+    l.env.send(&[execute_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG)], &[&keeper]).await.unwrap();
+    assert!(l.env.token_balance(fx.trader_usdc).await > before, "the long closed and was paid");
+    assert_eq!((l.env.get::<perps::Position>(fx.position).await).size_usd, 0);
+}
