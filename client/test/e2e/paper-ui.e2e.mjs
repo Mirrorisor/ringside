@@ -982,6 +982,9 @@ test("volatility overlay: a +80% hour shows the badge with its reasons, the leve
   assert.ok(why.some((r) => /^\+\d+% in the last hour$/.test(r)), why.join(" | "));
   assert.ok(why.some((r) => /^pool is .* old/.test(r)), why.join(" | "));
   assert.equal(await page.locator("#pLev").getAttribute("max"), "3", "the slider's top is the overlay's max leverage");
+  const fund = page.locator("#pFunding");
+  await fund.waitFor({ state: "visible", timeout: TMO });
+  assert.equal((await fund.innerText()).trim(), "Funding: balanced, nobody pays", "no open interest yet");
   await setLev(5);
   assert.equal(await page.locator("#pLev").inputValue(), "3");
   assert.match(await page.locator("#paperTicket .mview").innerText(), /Tier 1 max 3x · fee 0\.45%/);
@@ -991,6 +994,8 @@ test("volatility overlay: a +80% hour shows the badge with its reasons, the leve
   assert.match(await sum.innerText(), /0\.80 USDC/, "fee = 178 x 0.45%");
   await page.getByRole("button", { name: /^Long POOLY 3x$/ }).click();
   await status(/Filled \(paper\)/);
+  // the funding line now names the payer and the volatility multiplier: "Funding: longs pay 0.0xx%/h (x.xx%/day) - volatile x8"
+  await page.waitForFunction(() => /^Funding: longs pay [\d.]+%\/h \([\d.]+%\/day\) \u2014 volatile \u00d78$/.test(document.querySelector("#pFunding")?.textContent?.trim() ?? ""), null, { timeout: TMO });
   // a calm market (BTC, a major) has no badge, and the list tags only the volatile one
   await pick("BTC", "BTC");
   await page.locator("#pPrice").getByText(/\$65,000/).waitFor({ timeout: TMO });

@@ -12,7 +12,7 @@ import { initialPriceQ64, type CachedQuote, type PriceCache, type SolUsd } from 
 import { CLOSING, type AccountRow, type LimitOrderRow, type PaperStore, type PositionRow, type TradeKind, type TradeRow, type TradeTrigger } from "./store.js";
 import { DEFAULT_SEASON_DAYS, defaultSeasonConfig, listSeasons, resolveSeason, seasonWindow, type SeasonConfig } from "./seasons.js";
 import { limitCrossed, triggerHit, triggerProblem, type TriggerKind } from "./triggers.js";
-import { HISTORY_MIN, RiskTracker, gridFromCandles, type RiskAssessment } from "./volrisk.js";
+import { HISTORY_MIN, LP_CAP_DEFAULT, RiskTracker, gridFromCandles, type LpCapConfig, type RiskAssessment } from "./volrisk.js";
 import { DEFAULT_SLIPPAGE_BPS, MAX_SLIPPAGE_BPS } from "../perps/math.js";
 
 import { PaperError } from "./errors.js";
@@ -35,12 +35,14 @@ export interface PaperConfig {
   /** PAPER_ORDER_EXPIRY_SEC: default life of a limit order (7 days) */ orderExpirySec: number;
   /** PAPER_SEASON_START (unix seconds of season 0) and PAPER_SEASON_DAYS: leaderboard seasons (see seasons.ts) */ seasonStartSec: number; seasonDays: number;
   /** PAPER_VOL_RISK: the volatility risk overlay (volrisk.ts; 0 turns it off, default on) */ volRisk: boolean;
+  /** PAPER_VOL_FUNDING: risk-scaled funding (the skew rate x the level's multiplier; engine `fundingRate`), default on, only with volRisk. */ volFunding: boolean;
+  /** PAPER_LP_CAP_BPS: the per-market LP exposure cap, bps of the LP value at risk level 0-1 / 2-3 (default 800 / 500; 0 = off), only with volRisk. */ lpCap: LpCapConfig;
 }
 export const DEFAULT_CONFIG: PaperConfig = {
   startUsdc: 10_000n * USDC, topupUsdc: 1_000n * USDC, topupIntervalSec: 86_400, topupBelowUsdc: 1_000n * USDC, topupMaxTotalUsdc: 20_000n * USDC,
   vaultSeedUsdc: 100_000n * USDC, minSizeUsdc: 1n * USDC, maxPositions: 20, leaderboardMinTrades: 3, capMult: 1, capScale: 1,
   triggerSlippageBps: 300, maxOpenOrders: 10, orderExpirySec: 7 * 86_400,
-  seasonStartSec: defaultSeasonConfig().startSec, seasonDays: DEFAULT_SEASON_DAYS, volRisk: true,
+  seasonStartSec: defaultSeasonConfig().startSec, seasonDays: DEFAULT_SEASON_DAYS, volRisk: true, volFunding: true, lpCap: { ...LP_CAP_DEFAULT },
 };
 /** Owner of the vault's seed shares. Not a wallet (it cannot sign in), so nobody can withdraw it. */
 /** The account size that real caps are proportioned for: a fresh mainnet coin allows about $9 per position at $150 SOL. */
@@ -100,7 +102,7 @@ const ENGINE_HTTP: Record<string, [number, string]> = {
   SkewCap: [409, "skew_cap"], StaleSolPrice: [503, "sol_price_stale"], NoPosition: [404, "no_position"], Insolvent: [409, "insolvent"],
   VaultBalance: [409, "vault_balance"], BadArgs: [400, "bad_args"], ZeroAmount: [400, "invalid_amount"], AcceptablePriceRequired: [400, "acceptable_price_required"],
   WithdrawalLocked: [409, "withdrawal_locked"], WithdrawalExpired: [409, "withdrawal_expired"], WithdrawalCooldown: [409, "withdrawal_cooldown"],
-  VaultHasNoAssets: [409, "vault_has_no_assets"], Healthy: [409, "healthy"], NotAdl: [409, "not_adl"], NotProfitable: [409, "not_profitable"], AdlWrongTarget: [409, "adl_wrong_target"],
+  VaultHasNoAssets: [409, "vault_has_no_assets"], Healthy: [409, "healthy"], NotAdl: [409, "not_adl"], NotProfitable: [409, "not_profitable"], AdlWrongTarget: [409, "adl_wrong_target"], LpCap: [409, "lp_cap"],
 };
 export function httpError(e: unknown): unknown {
   if (e instanceof EngineError) { const [status, code] = ENGINE_HTTP[e.code] ?? [409, e.code.toLowerCase()]; return err(status, code, e.message === e.code ? `Refused: ${e.code}.` : e.message); }
@@ -265,7 +267,7 @@ export class PaperService {
     const nowMin = Math.floor(now / MINUTE_MS);
     const cs = this.history.candles(mint, (HISTORY_MIN + 2) * MINUTE_MS, now).map((c) => ({ min: Math.floor(c.t / MINUTE_MS), close: c.c }));
     const closes = gridFromCandles(cs, nowMin, HISTORY_MIN, q.quote.view.spot > 0n ? q.quote.view.spot : undefined);
-    const a = this.riskTracker.assess(mint, nowMin, { closes, ageMin: this.poolAgeMin(q, now), tier });
+    const a = this.riskTracker.assess(mint, nowMin, { closes, ageMin: this.poolAgeMin(q, now), tier, lpCap: this.cfg.lpCap });
     this.riskMemo.set(mint, { at: now, a });
     return a;
   }
@@ -281,7 +283,17 @@ export class PaperService {
   /** The view the engine prices an order from: the cached one plus the overlay's override when the market is at risk level 1 or more. */
   private viewOf(q: CachedQuote, tier: number): PriceView {
     const a = this.assess(q, tier);
-    return a?.override ? { ...q.quote.view, risk: a.override } : q.quote.view;
+    if (!a) return q.quote.view;
+    let v: PriceView = a.override ? { ...q.quote.view, risk: a.override } : q.quote.view;
+    if (v.risk && !this.cfg.volFunding) v = { ...v, risk: { ...v.risk, fundingMult: 1n, fundingMaxPerHour: undefined } }; // PAPER_VOL_FUNDING=0: the plain skew funding
+    return a.lpCap ? { ...v, lpCap: a.lpCap } : v;
+  }
+  /** Public funding block of a market: the rate now (percent of notional per hour and per day; + = longs pay), who pays, and the volatility multiplier and per-hour cap in force. */
+  private fundingView(vault: Vault, mm: Market, view: PriceView, clock: Clock, level: number) {
+    const rate = E.fundingRate(mm, vault, view.solReserve, clock.ts, this.capMult(), view.capUsd, view.risk);
+    const perHour = Number(rate) / 1e10; // FUNDING_SCALE 1e12 -> percent
+    const mult = Number(view.risk?.fundingMult ?? 1n), max = Number(view.risk?.fundingMaxPerHour ?? 5_000_000_000n) / 1e10;
+    return { ratePerHourPct: perHour, ratePerDayPct: perHour * 24, payer: rate > 0n ? "longs" as const : rate < 0n ? "shorts" as const : null, mult, maxPerHourPct: max, level };
   }
   /** Public `risk` block of a market: level, label, plain-words reasons and the limits it implies. */
   private riskView(q: CachedQuote, tier: number) {
@@ -350,6 +362,8 @@ export class PaperService {
       markQ64: q64str(qt.mark), spotQ64: q64str(qt.spot), twapQ64: q64str(t.view.twap), ...pf("price", qt.mark, quote, dec), ...pf("spot", qt.spot, quote, dec), quote,
       fillQ64: { openLong: q64str(qt.fill.openLong), openShort: q64str(qt.fill.openShort), closeLong: q64str(qt.fill.closeLong), closeShort: q64str(qt.fill.closeShort) },
       risk: this.riskView(q, tier),
+      funding: this.fundingView(vault, mm, view, clock, this.assess(q, tier)?.level ?? 0),
+      lpCap: { capBps: view.lpCap ? Number(view.lpCap.capBps) : null, side: mm.lpCapSide === undefined ? null : mm.lpCapSide === 0 ? "long" as const : "short" as const },
       limits: { maxLeverage: Number(E.effectiveMaxLeverage(tier, view)), maintenanceBps: Number(E.tierParams(tier).maintenanceBps), feeBps: Number(E.tierParams(tier).feeBps),
         feeSurchargeBps: Number(view.risk?.feeSurchargeBps ?? 0n), maintenanceFloorBps: Number(view.risk?.maintenanceFloorBps ?? E.tierParams(tier).maintenanceBps),
         oiCap: qt.cap === null ? null : usd(qt.cap), sideCap: qt.sideCap === null ? null : usd(qt.sideCap), accountCap: qt.accountCap === null ? null : usd(qt.accountCap), skewCap: qt.skewCap === null ? null : usd(qt.skewCap) },
@@ -858,6 +872,20 @@ export class PaperService {
       const f = E.autoDeleverage(ctx(target.pos), ranked.slice(1));
       if (!f) break;
       settle(target, f, entry); report.adls++;
+    }
+    // LP exposure cap (PAPER, engine `checkLpCap`): when the LP's unrealised loss on this market is over its share of the vault, the crowded side is reduce-only and its most
+    // profitable positions are auto-deleveraged at the mark, one at a time (at most LP_CAP_MAX_STEPS a pass), until the loss is back under 80% of the limit. Same ADL close as the budget's.
+    for (let i = 0; i <= E.LP_CAP_MAX_STEPS; i++) {
+      const mark = E.quote(vault, market, view, clock).mark, ps = [...rows.values()].map((r) => r.pos);
+      if (!E.checkLpCap(market, ps, mark, E.lpAssets(vault), view.lpCap) || i === E.LP_CAP_MAX_STEPS) break;
+      const ranked = E.adlRanking(ps.filter((p) => p.side === market.lpCapSide), market, mark);
+      if (!ranked.length) break;
+      const target = rows.get(`${ranked[0].owner}:${ranked[0].side}`)!;
+      const entry = target.pos.entryPriceQ64;
+      const f = E.autoDeleverage(ctx(target.pos), ranked.slice(1));
+      if (!f) break;
+      settle(target, f, entry); report.adls++;
+      this.log(`[paper] ${market.mint} over its LP exposure limit: auto-deleveraged a ${f.sizeUsd} ${target.pos.side === 0 ? "long" : "short"} at the mark`);
     }
     // Stop-loss / take-profit on what survived liquidation, oldest position first. A refused close keeps the level armed and records why.
     const reasonOf = (e: unknown): string => { const h = httpError(e); return h instanceof PaperError ? h.code : "error"; };

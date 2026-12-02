@@ -159,11 +159,13 @@ test("opens: caps scale by capBps (room, quote and the checks agree), leverage i
   // an identical open without the overlay: no surcharge field, the tier fee only
   const w3 = world(1); const r3 = open(w3, pos(0), v, 80, 210);
   assert.equal(r3.fee, 315_000n); assert.equal("feesSurcharge" in w3.market.ledger, false);
-  // funding does not use the reduced cap
-  const f1 = world(1), f2 = world(1);
-  open(f1, pos(0), v, 80, 200); open(f2, pos(0), v, 80, 200);
-  E.crankMarket(f1.vault, f1.market, v, { slot: 11_000n, ts: T0 + 3600n }); E.crankMarket(f2.vault, f2.market, vr, { slot: 11_000n, ts: T0 + 3600n });
+  // funding does not use the reduced cap: with the funding multiplier switched off the index is the plain one; with it on it is exactly x8 (L2), see paper-vol-funding.test.mjs
+  const f1 = world(1), f2 = world(1), f3 = world(1);
+  open(f1, pos(0), v, 80, 200); open(f2, pos(0), v, 80, 200); open(f3, pos(0), v, 80, 200);
+  const noFund = view(100, { risk: { ...L2, fundingMult: 1n, fundingMaxPerHour: undefined } });
+  E.crankMarket(f1.vault, f1.market, v, { slot: 11_000n, ts: T0 + 3600n }); E.crankMarket(f2.vault, f2.market, noFund, { slot: 11_000n, ts: T0 + 3600n }); E.crankMarket(f3.vault, f3.market, vr, { slot: 11_000n, ts: T0 + 3600n });
   assert.equal(f1.market.fundingIndex, f2.market.fundingIndex);
+  assert.equal(f3.market.fundingIndex, 8n * f1.market.fundingIndex);
 });
 test("closes, reduces, liquidations and the warm-up refusal are untouched by the overlay: no surcharge, same payout, same fills", () => {
   const mk = () => { const w = world(1), p = pos(0); open(w, p, view(100), 100, 300); return { w, p }; };

@@ -22,10 +22,13 @@
 import * as E from "./engine.js";
 import { mulBps } from "./engine.js";
 import { validateDataset, type CoinData, type Dataset } from "./memecoin-data.js";
-import { RiskTracker, type RiskLevel } from "./volrisk.js";
+import { RiskTracker, kindOfTier, lpCapFor, fundingParams, LP_CAP_DEFAULT, type LpCapConfig, type RiskLevel } from "./volrisk.js";
 
-export type StrategyName = "momentum" | "dip" | "shorter" | "random";
+export type StrategyName = "momentum" | "dip" | "shorter" | "random" | "holder";
+/** The default strategies (the earlier results and tests are built on exactly these four). */
 export const STRATEGIES: StrategyName[] = ["momentum", "dip", "shorter", "random"];
+/** Opt-in: `holder` opens a long early (minute 30 + 5k for trader k, before any pump) and holds it until the price falls 30% from its peak or 40 h pass: the longs that "ride" a pump. */
+export const EXTRA_STRATEGIES: StrategyName[] = ["holder"];
 
 export interface BacktestConfig {
   solUsd: number; vaultUsdc: number; capMult: number; tier: number;
@@ -35,10 +38,14 @@ export interface BacktestConfig {
   volRisk: boolean;
   /** Where a pool's age starts for the overlay's new-pool rule: "auto" (default) = at its first candle when that is later than the dataset's first candle (a pool born inside the window), else unknown/old; "fresh" = every coin at its first candle; "old" = never new. */
   poolAge: "auto" | "fresh" | "old";
+  /** Risk-scaled funding (engine `fundingRate`: the skew rate x the level's multiplier, raised per-hour cap). Only with `volRisk` on (it needs the levels). Default true. */
+  volFunding: boolean;
+  /** Per-market LP exposure cap shares in bps (engine `checkLpCap`): `low` at L0-L1, `high` at L2-L3; 0 = off. Only with `volRisk` on. Default 800 / 500. */
+  lpCap: LpCapConfig;
 }
 export const defaultConfig = (): BacktestConfig => ({
   solUsd: 150, vaultUsdc: 100_000, capMult: 1, tier: 1, tradersPerStrategy: 3, traderCashUsd: 50_000, traderBudgetUsd: 5_000, leverage: 3,
-  seed: 1, reserveModel: "sqrt", slotsPerMinute: 150, strategies: [...STRATEGIES], volRisk: true, poolAge: "auto",
+  seed: 1, reserveModel: "sqrt", slotsPerMinute: 150, strategies: [...STRATEGIES], volRisk: true, poolAge: "auto", volFunding: true, lpCap: { ...LP_CAP_DEFAULT },
 });
 
 // ---- deterministic randomness -----------------------------------------------------------------------------------------
@@ -111,6 +118,28 @@ export function parabolicDataset(seed = 1, hours = 72, pumps = 4, normals = 8): 
   return validateDataset({ version: 1, source: "synthetic-parabolic", fetchedAt: new Date(1_800_000_000_000).toISOString(), solUsd: null, coins });
 }
 
+/**
+ * The "Grok AI" shape: ONE deep pool (65,775 SOL), calm for 24 h, then a x6.2 climb over 7 hours (a smooth, slightly accelerating trend with ordinary minute noise, no
+ * crash: the damage is longs opened BEFORE the pump riding it) and 3 h of plateau. Pair with the `holder` strategy.
+ */
+export function grokDataset(seed = 1, mult = 6.2, pumpHours = 7): Dataset {
+  const r = mulberry32(seed), t0 = 1_800_000_000 - 36 * 3600, n = 36 * 60, pumpAt = 24 * 60, pumpLen = pumpHours * 60, p0 = 4e-8;
+  let p = p0;
+  const raw: [number, number, number, number][] = [];
+  for (let i = 0; i < n; i++) {
+    let drift = 0;
+    if (i >= pumpAt && i < pumpAt + pumpLen) { const u = (i - pumpAt) / pumpLen; drift = (Math.log(mult) * 1.5 * Math.sqrt(u)) / pumpLen; } // d/du u^1.5 = 1.5 sqrt(u)
+    const sig = i >= pumpAt && i < pumpAt + pumpLen ? 0.006 : 0.002;
+    const ret = drift + sig * gauss(r) - (sig * sig) / 2, o = p;
+    p = Math.max(p * Math.exp(ret), 1e-12);
+    raw.push([o, Math.max(o, p) * (1 + Math.abs(gauss(r)) * sig / 2), Math.min(o, p) * (1 - Math.abs(gauss(r)) * sig / 2), p]);
+  }
+  // A power transform in log space puts the highest close at exactly `mult` x the start (the noise would otherwise move it by +-10%); order and shape are kept.
+  const k = Math.log(mult) / Math.log(Math.max(...raw.map((c) => c[3])) / p0), f = (x: number) => Math.max(p0 * Math.pow(x / p0, k), 1e-12);
+  const candles: CoinData["candles"] = raw.map(([o, h, l, c], i) => [t0 + i * 60, f(o), f(h), f(l), f(c), 20_000 + r() * 20_000]);
+  return validateDataset({ version: 1, source: "synthetic-grok", fetchedAt: new Date(1_800_000_000_000).toISOString(), solUsd: null, coins: [{ pool: "GROKAIxx", mint: "GROKMINT", symbol: "GROKAI", dex: "synthetic", quote: "SOL", reserveSol: 65_775, candles }] });
+}
+
 // ---- conversions ------------------------------------------------------------------------------------------------------
 const usdc = (n: number): bigint => BigInt(Math.round(n * 1e6));
 export const usdN = (b: bigint): number => Number(b) / 1e6;
@@ -133,6 +162,8 @@ export interface CoinResult {
   /** Volatility overlay: minutes at risk level 0..3, the level at each minute, the open-fee surcharge charged (all of it, USD; the LPs get 60%), entries the overlay shrank or refused, and the refused ones. */
   riskMinutes: [number, number, number, number]; riskLevels: number[]; surchargeIncome: number; opensCut: number; opensRefusedByOverlay: number;
   closes: number; liquidations: number; adls: number; unclosed: number;
+  /** ADL closes made by the LP exposure cap (inside `adls`), times the cap tripped, and the net funding the LP vault received (USD; funding the traders paid less what they received, incl. liquidated and ADL'd positions). */
+  lpCapAdls: number; lpCapTrips: number; fundingIncome: number;
   traderPnl: number; pnlByStrategy: Record<string, number>; opensByStrategy: Record<string, number>;
   lpPnl: number; lpMtmMin: number; lpMaxDrawdown: number; lpMaxDrawdownPct: number; lpSeed: number;
   insuranceSpent: number; insuranceBalance: number; badDebt: number; feesLp: number; keeperPaid: number;
@@ -146,7 +177,7 @@ interface Trader {
   pos: E.Position | null; entryMinute: number; entryPx: number; peak: number; holdFor: number; cooldownUntil: number; opens: number;
 }
 
-const refusalName: Record<E.RoomLimit, string> = { oi: "OiCap", account: "AccountCap", skew: "SkewCap", reduce_only: "ReduceOnly", paused: "Paused", warming: "Warmup", price: "StaleSolPrice" };
+const refusalName: Record<E.RoomLimit, string> = { oi: "OiCap", account: "AccountCap", skew: "SkewCap", reduce_only: "ReduceOnly", paused: "Paused", warming: "Warmup", price: "StaleSolPrice", lp_cap: "LpCap" };
 const q = (sorted: number[], f: number) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(f * sorted.length))] : 0);
 const sortedCopy = (a: number[]) => [...a].sort((x, y) => x - y);
 const bump = (m: Record<string, number>, k: string, by = 1) => { m[k] = (m[k] ?? 0) + by; };
@@ -159,6 +190,7 @@ function entrySignal(t: Trader, c: number[], i: number): 0 | 1 | null {
     case "dip": { const W = 60, lo = Math.max(0, i - W); let hi = 0; for (let j = lo; j <= i; j++) hi = Math.max(hi, c[j]); return i >= 20 && c[i] <= hi * (1 - 0.3 * (1 + 0.2 * k)) ? 0 : null; }
     case "shorter": { const W = 30, lo = Math.max(0, i - W); let mn = Infinity; for (let j = lo; j <= i; j++) mn = Math.min(mn, c[j]); return i >= 10 && c[i] / mn - 1 >= 0.6 * (1 + 0.25 * k) ? 1 : null; }
     case "random": return t.rng() < 0.004 ? (t.rng() < 0.5 ? 0 : 1) : null;
+    case "holder": return i === 30 + 5 * k ? 0 : null;
   }
 }
 function exitSignal(t: Trader, c: number[], i: number): boolean {
@@ -169,6 +201,7 @@ function exitSignal(t: Trader, c: number[], i: number): boolean {
     case "dip": return px >= t.entryPx * 1.15 || px <= t.entryPx * 0.85 || held > 240;
     case "shorter": return px <= t.entryPx * 0.8 || px >= t.entryPx * 1.25 || held > 180;
     case "random": return held >= t.holdFor;
+    case "holder": return px <= t.peak * 0.7 || held > 2400;
   }
 }
 
@@ -199,12 +232,16 @@ export function runCoin(coin: CoinData, cfg: BacktestConfig, coinIndex = 0, /** 
     if (!warming) { let s = 0; for (let j = i - 4; j <= i; j++) s += c[j]; lastTwap = priceQ64(s / 5); }
     return { twap: lastTwap, spot: priceQ64(c[i]), solReserve: reserveLamports(i), warming };
   };
+  const useFunding = cfg.volRisk && cfg.volFunding, useCap = cfg.volRisk && (cfg.lpCap.low > 0 || cfg.lpCap.high > 0);
   const withRisk = (v: E.PriceView, i: number): E.PriceView => {
     if (!cfg.volRisk) return v;
     riskCloses[i] = v.spot;
-    const a = tracker.assess(coin.pool, i, { closes: riskCloses, ageMin: born === null ? null : (t0 + i * 60 - born) / 60, tier: market.tier });
+    const a = tracker.assess(coin.pool, i, { closes: riskCloses, ageMin: born === null ? null : (t0 + i * 60 - born) / 60, tier: market.tier, lpCap: cfg.lpCap });
     level = a.level;
-    return a.override ? { ...v, risk: a.override } : v;
+    let out: E.PriceView = a.override ? { ...v, risk: a.override } : v;
+    if (out.risk && !useFunding) out = { ...out, risk: { ...out.risk, fundingMult: 1n, fundingMaxPerHour: undefined } };
+    if (useCap && a.lpCap) out = { ...out, lpCap: a.lpCap };
+    return out;
   };
   const clockAt = (i: number): E.Clock => ({ slot: 1_000_000n + BigInt(i * cfg.slotsPerMinute), ts: BigInt(t0 + i * 60) });
 
@@ -229,7 +266,7 @@ export function runCoin(coin: CoinData, cfg: BacktestConfig, coinIndex = 0, /** 
   const res: CoinResult = {
     symbol: coin.symbol, pool: coin.pool, minutes: n, realMinutes: real.filter(Boolean).length, peakMultiple: Math.max(...c) / c[0], endVsStart: c[n - 1] / c[0],
     reserveSolMedian: 0, rooms: [], roomMedian: 0, roomP90: 0, roomMax: 0, pctOpenable: 0, limitMinutes: {}, pctClamped: 0, pctReduceOnly: 0, pctAdl: 0, pctWarming: 0, pctBlocked: 0,
-    opens: 0, refused: {}, downsized: {}, openSizes: [], riskMinutes: [0, 0, 0, 0], riskLevels: [], surchargeIncome: 0, opensCut: 0, opensRefusedByOverlay: 0, closes: 0, liquidations: 0, adls: 0, unclosed: 0, traderPnl: 0, pnlByStrategy: {}, opensByStrategy: {},
+    opens: 0, refused: {}, downsized: {}, openSizes: [], riskMinutes: [0, 0, 0, 0], riskLevels: [], surchargeIncome: 0, opensCut: 0, opensRefusedByOverlay: 0, closes: 0, liquidations: 0, adls: 0, unclosed: 0, lpCapAdls: 0, lpCapTrips: 0, fundingIncome: 0, traderPnl: 0, pnlByStrategy: {}, opensByStrategy: {},
     lpPnl: 0, lpMtmMin: 0, lpMaxDrawdown: 0, lpMaxDrawdownPct: 0, lpSeed: usdN(lpSeed), insuranceSpent: 0, insuranceBalance: 0, badDebt: 0, feesLp: 0, keeperPaid: 0,
     checks: { moneyConserved: false, lpIdentity: false, collateralZero: false, reservedMatches: false }, openLog: [],
   };
@@ -237,14 +274,16 @@ export function runCoin(coin: CoinData, cfg: BacktestConfig, coinIndex = 0, /** 
   let clampedMin = 0, roMin = 0, adlMin = 0, warmMin = 0, blockedMin = 0, peakLp = usdN(lpSeed);
   const live = () => traders.filter((t) => t.pos && t.pos.sizeUsd > 0n);
 
+  let fundingNet = 0n; // funding the traders paid net (what the LP vault received), booked when a position leaves
   const ctxFor = (p: E.Position, view: E.PriceView, clock: E.Clock): E.OrderCtx => ({ vault, market, pos: p, view, clock, capMult });
   const minSize = usdc(1);
   const closeTrader = (t: Trader, view: E.PriceView, clock: E.Clock, i: number): boolean => {
     const p = t.pos!;
     try {
+      const fOwed = E.fundingOwed(p, market.fundingIndex);
       const r = E.closePosition(ctxFor(p, view, clock), { acceptablePriceQ64: p.side === 0 ? 1n : 1n << 120n });
       if (r.status !== "filled") return false;
-      t.cash += r.payout; t.pos = null; t.cooldownUntil = i + 30; return true;
+      fundingNet += fOwed; t.cash += r.payout; t.pos = null; t.cooldownUntil = i + 30; return true;
     } catch (e) { if (e instanceof E.EngineError) { bump(res.refused, `close:${e.code}`); return false; } throw e; }
   };
   const tryOpen = (t: Trader, side: 0 | 1, view: E.PriceView, clock: E.Clock, i: number) => {
@@ -291,14 +330,30 @@ export function runCoin(coin: CoinData, cfg: BacktestConfig, coinIndex = 0, /** 
     const mark0 = E.quote(vault, market, view, clock, capMult).mark;
     for (const t of live()) {
       if (!E.health(t.pos!, market, mark0).liquidatable) continue;
-      try { E.liquidate(ctxFor(t.pos!, view, clock)); t.pos = null; t.cooldownUntil = i + 30; } catch (e) { if (!(e instanceof E.EngineError && e.code === "Healthy")) throw e; }
+      try { const p0 = t.pos!, fOwed = E.fundingOwed(p0, market.fundingIndex); E.liquidate(ctxFor(p0, view, clock)); fundingNet += fOwed; t.pos = null; t.cooldownUntil = i + 30; } catch (e) { if (!(e instanceof E.EngineError && e.code === "Healthy")) throw e; }
     }
     for (let g = 0; g < 500 && market.adlMode; g++) {
       const ranked = E.adlRanking(live().map((t) => t.pos!), market, mark0);
       if (!ranked.length) break;
       const target = byOwner.get(ranked[0].owner)!;
+      const fOwed0 = E.fundingOwed(target.pos!, market.fundingIndex);
       const f = E.autoDeleverage(ctxFor(target.pos!, view, clock), ranked.slice(1));
       if (!f) break;
+      fundingNet += fOwed0;
+      target.cash += f.payout; target.pos = null; target.cooldownUntil = i + 30;
+    }
+    // LP exposure cap: the crowded side goes reduce-only and its most profitable positions are ADL'd in steps until the loss is back under the cap.
+    for (let g = 0; g < E.LP_CAP_MAX_STEPS + 1; g++) {
+      const mk = E.quote(vault, market, view, clock, capMult).mark;
+      const ps = live().map((t) => t.pos!);
+      if (!E.checkLpCap(market, ps, mk, E.lpAssets(vault), view.lpCap) || g === E.LP_CAP_MAX_STEPS) break;
+      const ranked = E.adlRanking(ps.filter((p) => p.side === market.lpCapSide), market, mk);
+      if (!ranked.length) break;
+      const target = byOwner.get(ranked[0].owner)!;
+      const fOwed = E.fundingOwed(target.pos!, market.fundingIndex);
+      const f = E.autoDeleverage(ctxFor(target.pos!, view, clock), ranked.slice(1));
+      if (!f) break;
+      fundingNet += fOwed;
       target.cash += f.payout; target.pos = null; target.cooldownUntil = i + 30;
     }
     // what a fresh account could open right now
@@ -331,10 +386,10 @@ export function runCoin(coin: CoinData, cfg: BacktestConfig, coinIndex = 0, /** 
   }
 
   // ---- close everything at the last minute, then settle the books
-  const viewEnd = { ...viewAt(n - 1), risk: undefined } as E.PriceView, clockEnd = clockAt(n - 1);
+  const viewEnd = { ...viewAt(n - 1), risk: undefined, lpCap: undefined } as E.PriceView, clockEnd = clockAt(n - 1);
   for (const t of live()) { if (!closeTrader(t, viewEnd, clockEnd, n - 1)) res.unclosed++; }
   const L = market.ledger;
-  res.closes = L.closes; res.liquidations = L.liquidations; res.adls = L.adls;
+  res.closes = L.closes; res.liquidations = L.liquidations; res.adls = L.adls; res.lpCapAdls = L.lpCapAdls ?? 0; res.lpCapTrips = L.lpCapTrips ?? 0; res.fundingIncome = usdN(fundingNet);
   res.reserveSolMedian = q(sortedCopy(reserves), 0.5);
   const rs = sortedCopy(res.rooms);
   res.roomMedian = q(rs, 0.5); res.roomP90 = q(rs, 0.9); res.roomMax = rs[rs.length - 1] ?? 0;
@@ -358,7 +413,7 @@ export interface Totals {
   coins: number; minutes: number; roomMedian: number; roomP90: number; roomMax: number; pctOpenable: number;
   pctClamped: number; pctReduceOnly: number; pctAdl: number; pctWarming: number; pctBlocked: number;
   limitMinutes: Record<string, number>; opens: number; refused: Record<string, number>; downsized: Record<string, number>; openSizeMedian: number; openSizeMax: number;
-  closes: number; liquidations: number; adls: number; unclosed: number;
+  closes: number; liquidations: number; adls: number; unclosed: number; lpCapAdls: number; lpCapTrips: number; fundingIncome: number;
   traderPnl: number; pnlByStrategy: Record<string, number>; opensByStrategy: Record<string, number>;
   lpPnl: number; lpPnlMedian: number; lpWorstDrawdown: number; lpWorstDrawdownPct: number; lpWorstCoin: string; lpLosingCoins: number;
   insuranceSpent: number; badDebt: number; feesLp: number; allChecksPass: boolean;
@@ -375,7 +430,7 @@ export function totals(rs: CoinResult[]): Totals {
     coins: rs.length, minutes, roomMedian: q(rooms, 0.5), roomP90: q(rooms, 0.9), roomMax: rooms[rooms.length - 1] ?? 0, pctOpenable: w((r) => r.pctOpenable),
     pctClamped: w((r) => r.pctClamped), pctReduceOnly: w((r) => r.pctReduceOnly), pctAdl: w((r) => r.pctAdl), pctWarming: w((r) => r.pctWarming), pctBlocked: w((r) => r.pctBlocked),
     limitMinutes: merge((r) => r.limitMinutes), opens: sum((r) => r.opens), refused: merge((r) => r.refused), downsized: merge((r) => r.downsized), openSizeMedian: q(sizes, 0.5), openSizeMax: sizes[sizes.length - 1] ?? 0,
-    closes: sum((r) => r.closes), liquidations: sum((r) => r.liquidations), adls: sum((r) => r.adls), unclosed: sum((r) => r.unclosed),
+    closes: sum((r) => r.closes), liquidations: sum((r) => r.liquidations), adls: sum((r) => r.adls), unclosed: sum((r) => r.unclosed), lpCapAdls: sum((r) => r.lpCapAdls), lpCapTrips: sum((r) => r.lpCapTrips), fundingIncome: sum((r) => r.fundingIncome),
     traderPnl: sum((r) => r.traderPnl), pnlByStrategy: merge((r) => r.pnlByStrategy), opensByStrategy: merge((r) => r.opensByStrategy),
     lpPnl: sum((r) => r.lpPnl), lpPnlMedian: q(sortedCopy(rs.map((r) => r.lpPnl)), 0.5), lpWorstDrawdown: worst?.lpMaxDrawdown ?? 0, lpWorstDrawdownPct: worst?.lpMaxDrawdownPct ?? 0, lpWorstCoin: worst?.symbol ?? "-",
     lpLosingCoins: rs.filter((r) => r.lpPnl < 0).length, insuranceSpent: sum((r) => r.insuranceSpent), badDebt: sum((r) => r.badDebt), feesLp: sum((r) => r.feesLp),
@@ -427,6 +482,7 @@ export function renderReport(results: CoinResult[], t: Totals, cfg: BacktestConf
     ["Insurance spent / bad debt absorbed by LPs / LP fee income", `${money(t.insuranceSpent)} / ${money(t.badDebt)} / ${money(t.feesLp)}`],
     ["Volatility overlay (minutes at risk level 0 / 1 / 2 / 3)", cfgOverlay ? t.riskPct.map(pc).join(" / ") : "off"],
     ["Overlay: open-fee surcharge charged (LPs get 60%) / entries cut / entries refused by it", cfgOverlay ? `${money(t.surchargeIncome)} / ${t.opensCut} / ${t.opensRefusedByOverlay}` : "off"],
+    ["Risk-scaled funding / LP exposure cap", cfg.volRisk ? `funding ${cfg.volFunding ? "on" : "off"}, cap ${cfg.lpCap.low}/${cfg.lpCap.high} bps; LP net funding income ${money(t.fundingIncome)}; cap tripped ${t.lpCapTrips}x, ${t.lpCapAdls} ADL closes` : "off"],
     ["Engine invariants (money conserved, LP identity, ...) on every coin", t.allChecksPass ? "pass" : "FAIL"],
   ];
   const kw = Math.max(...totalLines.map(([k]) => k.length));

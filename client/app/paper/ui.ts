@@ -2,7 +2,7 @@ import { clear, h as hh, shortAddr } from "../social/dom";
 import { signIn, signedIn, type Signer } from "../social/auth";
 import { PaperApiError, paperApi } from "./api";
 import {
-  accountValueView, bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtPrice, fmtUsd, levelFromPct, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, riskBadge, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, unitLabel, usdcToString, type PriceUnit,
+  accountValueView, bpsPct, exceedsRoom, fmtDuration, fmtPct, fmtPctFrom, fmtSigned, fmtPrice, fmtUsd, levelFromPct, orderReasonWords, parsePriceInput, parseUsdc, previewOpen, riskBadge, fundingLine, adlNote, q64ToSolPerToken, refusalWords, roomText, slippageBps, tierFeeBps, tierMaxLeverage, unitLabel, usdcToString, type PriceUnit,
 } from "../../src/paper/view";
 import { triggerProblem } from "../../src/paper/triggers";
 import { INVITE_LEAD, inviteIntentUrl } from "../../src/growth/refcode";
@@ -259,6 +259,8 @@ export function createPaperUi(deps: PaperDeps) {
   /** Volatility risk badge under the leverage slider: a compact line, expandable to the reasons (level 0: hidden). */
   const riskSum = h("summary", { class: "vr-sum" }), riskList = h("ul", { class: "vr-why small" }), riskNote = h("p", { class: "muted small vr-note" });
   const riskBox = h("details", { class: "vrisk", id: "pRisk", hidden: true }, riskSum, riskList, riskNote);
+  /** "Funding: longs pay 0.42%/h (10.08%/day) — volatile ×8": the market's funding now (server `funding` block), with the volatility multiplier while it applies. */
+  const fundLine = h("p", { class: "muted small fund-line", id: "pFunding", hidden: true });
   const levTicks = h("div", { class: "ticks", "aria-hidden": "true" }), levChips = h("div", { class: "chips four" });
   let levKey = "";
   const slip = h("input", { id: "pSlip", class: "num", inputmode: "decimal", value: "1", "aria-label": "Slippage percent", oninput: () => drawTicket() }) as HTMLInputElement;
@@ -513,7 +515,7 @@ export function createPaperUi(deps: PaperDeps) {
       h("div", { class: "sides", role: "group", "aria-label": "Side" }, longB, shortB),
       h("div", { class: "p-seg", role: "group", "aria-label": "Order type" }, mktB, limB), limWrap,
       h("div", { class: "fld" }, h("label", { for: "pCol" }, "Amount"), h("div", { class: "amt" }, col, h("span", { class: "suf" }, "USDC")), colChips),
-      h("div", { class: "fld" }, h("div", { class: "levhead" }, h("label", { for: "pLev" }, "Leverage"), levV), lev, levTicks, levChips, levMax, riskBox),
+      h("div", { class: "fld" }, h("div", { class: "levhead" }, h("label", { for: "pLev" }, "Leverage"), levV), lev, levTicks, levChips, levMax, riskBox, fundLine),
       trigDet, advDet,
       unitNote,
       h("div", { class: "rows sum" },
@@ -671,6 +673,9 @@ export function createPaperUi(deps: PaperDeps) {
   }
   /** The volatility badge: "Volatile · max 3x · fees +0.30%", opening to the reasons ("+64% in the last hour", "pool is 40 min old"). Hidden at level 0 and when the server has no `risk`. */
   function drawRisk(m: Json) {
+    const fl = fundingLine(m.funding as never, str((m.risk as Json | undefined)?.label));
+    fundLine.hidden = !fl;
+    if (fl && fundLine.textContent !== fl) fundLine.textContent = fl;
     const b = riskBadge(m.risk as never);
     riskBox.hidden = !b;
     if (!b) return;
@@ -765,6 +770,8 @@ export function createPaperUi(deps: PaperDeps) {
   const cell = (k: string, v: string | HTMLElement, hook?: string) => h("div", { class: "kc", "data-k": hook }, h("span", { class: "k" }, k), h("span", { class: "mono v" }, v));
   /** One level cell: price, % from entry, and why it is retrying if the last attempt was refused. */
   const levelCell = (q: unknown, p: Json): (HTMLElement | string)[] => (q ? [px(q, p), h("span", { class: "muted pc" }, ` ${fmtPctFrom(str(q), str(p.entryQ64))}`)] : ["–"]);
+  /** Funding accrued on a position since it was opened or last changed: "$1.20 paid" or "$0.40 received" (the API's `fundingOwed`: positive = the position pays). */
+  const fundingPaidText = (v: unknown): string => { const x = Number(v); return !Number.isFinite(x) ? "–" : x > 0 ? `${fmtUsd(x)} paid` : x < 0 ? `${fmtUsd(-x)} received` : "0.00"; };
   function positionCardEl(p: Json): HTMLElement {
     const pnl = Number(p.unrealizedPnl), basis = Number(p.basis), roi = basis > 0 ? (pnl / basis) * 100 : NaN;
     const refusal = p.triggerRefusal ? h("p", { class: "err small" }, `SL/TP not filled: ${orderReasonWords(str(p.triggerRefusal.reason))}`) : null;
@@ -773,6 +780,7 @@ export function createPaperUi(deps: PaperDeps) {
       h("div", { class: "pc-pnl" }, h("span", { class: `mono big ${cls(pnl)}` }, `${fmtSigned(p.unrealizedPnl)} USDC`), h("span", { class: `mono ${cls(pnl)}` }, Number.isFinite(roi) ? pctText(roi, 1) : "")),
       h("div", { class: "kgrid" }, cell("Size", fmtUsd(p.sizeUsd)), cell("Margin", fmtUsd(p.collateral)), cell("Liq.", p.liquidationQ64 ? px(p.liquidationQ64, p) : "–", "liq"),
         cell("Entry", px(p.entryQ64, p)), cell("Mark", px(p.markQ64, p)), cell("Equity", fmtUsd(p.equity))),
+      h("div", { class: "kgrid two" }, cell("Funding so far", fundingPaidText(p.fundingOwed), "fund")),
       h("div", { class: "kgrid two" }, cell("Take profit", h("span", null, ...levelCell(p.takeProfitQ64, p)), "tp"), cell("Stop loss", h("span", null, ...levelCell(p.stopLossQ64, p)), "sl")),
       refusal,
       h("div", { class: "pc-a" }, h("button", { class: "closeb", onclick: () => void closePos(p) }, "Close"), h("button", { onclick: () => openTpsl(p) }, "TP/SL"), h("button", { onclick: () => openCard(positionCard(p)) }, "Share")));
@@ -844,7 +852,8 @@ export function createPaperUi(deps: PaperDeps) {
     return h("div", { class: "tlist pt-card" }, ...closedTrades.map((t) => {
       const basis = num(t.basis);
       return h("div", { class: "tcard" },
-        h("div", { class: "tc-l" }, h("b", null, `${str(t.symbol) || shortAddr(str(t.mint))} ${str(t.side)}${t.kind === "liquidation" ? " (liquidated)" : t.kind === "adl" ? " (ADL)" : ""}${t.trigger ? ` · ${str(t.trigger)}` : ""}`), h("span", { class: "muted small" }, fmtAgo(num(t.ts)))),
+        h("div", { class: "tc-l" }, h("b", null, `${str(t.symbol) || shortAddr(str(t.mint))} ${str(t.side)}${t.kind === "liquidation" ? " (liquidated)" : t.kind === "adl" ? " (ADL)" : ""}${t.trigger ? ` · ${str(t.trigger)}` : ""}`), h("span", { class: "muted small" }, fmtAgo(num(t.ts))),
+          t.kind === "adl" ? h("span", { class: "muted small adl-note" }, adlNote(px(t.fillQ64, t), t.quote === "usd")) : null),
         h("div", { class: "tc-r" }, h("b", { class: `mono ${cls(t.pnl)}` }, `${fmtSigned(t.pnl)} USDC`), h("span", { class: `mono small ${cls(t.pnl)}` }, basis > 0 ? pctText((num(t.pnl) / basis) * 100, 1) : "–")),
         h("button", { class: "sharesm", "aria-label": "Share this trade", onclick: () => openCard(tradeCard(t)) }, "Share"));
     }));

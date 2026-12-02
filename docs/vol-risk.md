@@ -67,7 +67,7 @@ L3: caps 0.5, max leverage min(tier, 5), surcharge +15 bps, maintenance +150 bps
   A reduce keeps it.
 * ADL: `check_budget` clears ADL mode when `net trader pnl * 10000 <= budget * adlClearBps` (default constant `ADL_CLEAR_BPS = 8000` is unchanged; the view supplies the override).
   Trip condition (over budget -> reduce-only + ADL) is unchanged.
-* NEVER touched: closes, reduces (full and partial), liquidations, ADL closes, funding (the funding rate keeps using the unscaled cap), the band and the mark.
+* NEVER touched: closes, reduces (full and partial), liquidations, ADL closes, the band and the mark. Funding is touched only by the risk-scaled funding below (it still divides by the UNSCALED cap).
   They are never blocked and never pay the surcharge, in a reduce-only market too.
 * Quotes and room (`openRoom`, `quote`) apply the scaled caps, so the API's `limits.*Cap`, `limits.maxLeverage` and `room` reflect the overlay.
 
@@ -93,3 +93,62 @@ new from its first candle; others are older than the window.
 
 Synthetic check (`parabolicDataset(1)`: 4 parabolic pumps peaking at x12-x26 in 3-6 h then a crash, 8 normal coins, cap-mult 20, all four strategies): see `test/paper-volrisk.test.mjs`
 for the asserted numbers (bad debt down >= 60%, worst LP drawdown down >= 40%, normal coins' fee income within 10%).
+
+## Risk-scaled funding and the per-market LP exposure cap (paper; added after the Grok AI run)
+
+Why: on the real-data run the overlay cut bad debt from $20.7k to $3.3k at cap-mult 20, but the LP's worst drawdown stayed at 41% on "Grok AI" (a deep pool, ~65,775 SOL,
+6.2x over ~7 h). Longs opened BEFORE the pump rode it, and limits on new opens cannot touch open positions. Two mechanisms act on what is already open. Both need the
+overlay on (the levels); `PAPER_VOL_RISK=0` turns both off, `PAPER_VOL_FUNDING=0` only the funding, `PAPER_LP_CAP_BPS=0` only the cap. Neither is in the program yet.
+
+### 1. Risk-scaled funding
+
+The program's rate is `rate = FUNDING_BASE (0.05%/h) x (oiLong - oiShort) / cap`, clamped to +-FUNDING_MAX (0.5%/h), `cap` = the UNSCALED per-side OI cap (or the larger side if above it).
+The overlay multiplies it by the level's multiplier and clamps to the level's per-hour cap (stored on `RiskOverride.fundingMult` / `fundingMaxPerHour`):
+
+| | L0 | L1 | L2 | L3 |
+|---|---|---|---|---|
+| pools: multiplier | x1 | x3 | x8 | x20 |
+| pools: per-hour cap (% of notional) | 0.5% | 0.6% | 0.8% | 1.0% |
+| Hyperliquid majors: multiplier | x1 | x1 | x3 | x6 |
+| majors: per-hour cap | 0.5% | 0.5% | 0.6% | 0.8% |
+
+`rate = clamp(BASE x mult x (oiLong - oiShort) / cap, -capLevel, +capLevel)`; positive = longs pay. Because `cap` grows to the larger side, the skew share is at most 100%, so the
+largest natural rate is `mult x 0.05%/h` (L3: exactly the 1%/h cap, so the cap is a safety bound and a larger multiplier is the thing to change). It applies only while the level holds
+(volrisk's 30-minute hysteresis is the hold). Each accrual charges the whole interval since the last one at the rate of the level at THAT accrual (the crank runs every few seconds); a
+program should accrue on every crank and every order, as it does now. Majors: Hyperliquid's own funding is NOT used by the paper engine (`HlAsset.funding` is informational), so
+majors use the engine's skew funding with their milder table.
+
+Where the money goes: unchanged. `fundingIndex` only changes the amount; `funding_owed` is realised into collateral on increase / reduce and netted into the payout on close, liquidation
+and ADL. Longs pay `rate x oiLong`, shorts receive `rate x oiShort`, so the LP vault (the counterparty to the net skew) receives `rate x (oiLong - oiShort)` and every unit paid is
+received by someone (test: LP gain = fee share + net funding; traders' realised = -(net funding) at a flat price).
+
+Honest limit: the rate is normalised by the OI cap, not by the vault. For a deep pool the cap is far above what the vault can carry, so in the Grok-like run (12 longs of $600 x3
+against a cap of ~$2M) funding is a rounding error (the LP's funding income rises from $0.97 to $1.17 over the whole run). It bites on a one-sided book that is a large share of the cap. To make it
+matter at LP scale, normalise by `min(cap, k x LP value)` - a separate decision, not done here.
+
+### 2. Per-market LP exposure cap
+
+`lpExposure(positions, market, mark)`: the LP's mark-to-market on one market = the sum over open positions of PnL net of accrued funding, a loser floored at its collateral (what the traders
+would take out of the vault if all closed at the mark). `lossUsd > 0` = LP down. Trips when `lossUsd x 10000 > lpValue x capBps` with `lpValue = lp_assets(vault)`.
+Default `capBps`: 800 (8%) at L0-L1, 500 (5%) at L2-L3 (majors: 500 only at L3); configurable (`PAPER_LP_CAP_BPS="800,500"`, `L` or `L,H`, 0 = off; backtest `--lp-cap-bps`).
+
+When tripped (`checkLpCap`, run by the crank before ADL): `market.lpCapSide` = the side whose positions hold the larger unrealised gain (the crowded side). That side is reduce-only: opens and
+increases are refused (`LpCap`, API `lp_cap`, room limit `lp_cap`); the other side may open (it shrinks the skew); closes, reduces, liquidations never blocked. Its most profitable positions
+(`adlRanking`, the same profit-ratio order as the budget ADL) are closed one at a time through the EXISTING `autoDeleverage`: at the mark, no fee, no penalty, counted in
+`ledger.adls` (and `ledger.lpCapAdls`, `ledger.lpCapTrips`), at most 25 per crank pass, until the loss is under 80% of the limit (same hysteresis as the budget); then the flag clears.
+The fill gets `adlReason: "lp_cap"` and the store's trade row is `kind: "adl"`; the UI shows "Auto-deleveraged at $X (market over its risk limit)" for every ADL.
+Everything is keyed by `view.lpCap`: absent = the old path (the pinned digest test).
+
+Interaction with the per-market loss budget (`check_budget`, tier `budgetBps`, 80% clear): the budget looks at REALISED net trader PnL (`traderNetPnl`) and flips the whole market to
+reduce-only + ADL of any profitable position; the cap looks at OPEN mark-to-market and restricts one side. They share the ADL close. An ADL close realises the winner's profit into
+`traderNetPnl`, so cap ADLs push the budget up and can trip it (then the market is reduce-only both sides and `autoDeleverage` runs as the budget ADL; the first fill reports
+`lp_cap`, later ones may not). The cap therefore bounds the unrealised loss still riding on the market; what ADL already realised stays an LP loss, bounded by the budget.
+
+Porting: the program needs the MTM without a position scan: per side keep `S = sum(size / entry)` (Q64) next to `oi`; the side's MTM is `mark x S - oi` (sign by side), ignoring the collateral
+floor and funding (conservative: it overstates the LP's loss). The crank trips the flag and calls `auto_deleverage` for the top positions; `lp_cap_side: Option<u8>` on the market.
+
+### Backtest
+
+`--vol-funding on|off` (default on) and `--lp-cap-bps L[,H]` (default 800,500, 0 = off), both needing `--vol-risk on`. `--strategies holder` (opt-in) opens a long at minute 30+5k and keeps it
+(until -30% from its peak): the longs that ride a pump. `grokDataset()` = one coin, 65,775 SOL, calm for 24 h, x6.2 over 7 h. Report adds LP net funding income, cap trips and cap ADL closes.
+Asserted in `test/paper-vol-funding.test.mjs` (12 holders of $600 x3 plus the default momentum traders, cap-mult 20, $100k vault): cap + funding ON vs overlay only: LP max drawdown down >= 40%.
