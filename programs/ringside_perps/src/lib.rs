@@ -669,14 +669,18 @@ pub mod ringside_perps {
             }
         }
 
-        let (payout, realized) = settle_close(pos, market, mark, 0)?;
+        // Fills at the worse of mark and spot for the trader, like any other close: at the
+        // raw mark a trader could exit through ADL at a stale mark that is better than spot
+        // (fuzz: +$360 from LPs when spot was 25% under the mark) and skip the fill delay.
+        let px = execution_price(mark, view.spot, pos.side == SIDE_LONG, false);
+        let (payout, realized) = settle_close(pos, market, px, 0)?;
         vault.trader_collateral -= pos.collateral;
         market.trader_net_pnl += realized;
         let net0 = net_oi(market);
         if pos.side == SIDE_LONG { market.oi_long -= pos.size_usd } else { market.oi_short -= pos.size_usd }
         sync_position(vault, market, pos.side, (pos.size_usd, pos.entry_price_q64), (0, 0), net0);
         pay_from_vault(vault, &ctx.accounts.vault_usdc, &ctx.accounts.owner_usdc, &ctx.accounts.token_program, payout)?;
-        emit!(PositionClosed { owner: pos.owner, market: pos.market, side: pos.side, realized_pnl: realized as i64, payout, mark_q64: mark, reason: 2 });
+        emit!(PositionClosed { owner: pos.owner, market: pos.market, side: pos.side, realized_pnl: realized as i64, payout, mark_q64: px, reason: 2 });
         reset_position(pos);
         cover_with_insurance(vault, market);
         refresh_upnl(vault, market, mark);
