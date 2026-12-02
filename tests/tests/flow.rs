@@ -3100,3 +3100,65 @@ async fn hardening_adl_fills_at_the_worse_of_mark_and_spot_not_the_raw_mark() {
     }
     assert!(payouts[1] + USDC / 2 < payouts[0], "dumped spot pays less than the stale mark would have: {payouts:?}");
 }
+
+// --- Hardening: ADL must prove its ordering -----------------------------------------
+
+#[tokio::test]
+async fn hardening_adl_requires_every_other_open_position_to_prove_the_ranking() {
+    let (mut l, fx) = perps_market().await; // trader: $8 long
+    let (keeper, sponsor) = (fx.keeper.insecure_clone(), fx.sponsor.insecure_clone());
+    let t2 = Keypair::new();
+    let t3 = Keypair::new();
+    for (t, side, coll, size) in [(&t2, perps::SIDE_SHORT, 4 * USDC, 6 * USDC), (&t3, perps::SIDE_LONG, 1_100_000, 2 * USDC)] {
+        l.env.fund(t.pubkey(), SOL).await;
+        let usdc = l.env.usdc_account(&t.pubkey(), 100 * USDC).await;
+        l.env.warp(1).await;
+        l.env.send(&[order_ix(&l, &fx, t.pubkey(), usdc, side, perps::ORDER_INCREASE, coll, size)], &[t, &sponsor]).await.unwrap();
+        l.env.warp(5).await;
+        l.env.send(&[execute_ix(&l, &fx, t.pubkey(), usdc, side)], &[&keeper]).await.unwrap();
+    }
+    let (p1, p2, p3) = (fx.position, pda_position(&t2.pubkey(), &fx.market, perps::SIDE_SHORT), pda_position(&t3.pubkey(), &fx.market, perps::SIDE_LONG));
+    let m: perps::Market = l.env.get(fx.market).await;
+    assert_eq!(m.open_positions, 3);
+    // Profit ratios: p1 (about +$8 on $4.3) > p2 (about +$1.2 on $4) > p3 (about +$0.2 on $1.1).
+    edit::<perps::Position>(&mut l.env, p1, |p| p.entry_price_q64 /= 2).await;
+    edit::<perps::Position>(&mut l.env, p2, |p| p.entry_price_q64 = p.entry_price_q64 * 125 / 100).await;
+    edit::<perps::Position>(&mut l.env, p3, |p| p.entry_price_q64 = p.entry_price_q64 * 9 / 10).await;
+    into_adl(&mut l, &fx, 30 * USDC as i128).await;
+
+    let usdc2 = get_associated_token_address(&t2.pubkey(), &l.env.usdc_mint.pubkey());
+    let usdc3 = get_associated_token_address(&t3.pubkey(), &l.env.usdc_mint.pubkey());
+    // The fuzz case: the lowest-ratio target with NO others passed used to succeed.
+    assert_eq!(send_adl(&mut l, &fx, p3, usdc3, &[], &keeper).await.unwrap_err(), perr(perps::PerpsError::AdlIncomplete));
+    // The best target with only one of the two others passed: incomplete.
+    assert_eq!(send_adl(&mut l, &fx, p1, fx.trader_usdc, &[p2], &keeper).await.unwrap_err(), perr(perps::PerpsError::AdlIncomplete));
+    // Everyone passed, but a better target exists.
+    assert_eq!(send_adl(&mut l, &fx, p3, usdc3, &[p1, p2], &keeper).await.unwrap_err(), perr(perps::PerpsError::AdlWrongTarget));
+    assert_eq!(send_adl(&mut l, &fx, p2, usdc2, &[p3, p1], &keeper).await.unwrap_err(), perr(perps::PerpsError::AdlWrongTarget));
+    // Padding with a duplicate (or the target itself) to fake completeness is refused.
+    assert_eq!(send_adl(&mut l, &fx, p1, fx.trader_usdc, &[p2, p2], &keeper).await.unwrap_err(), perr(perps::PerpsError::AdlWrongTarget));
+    assert_eq!(send_adl(&mut l, &fx, p1, fx.trader_usdc, &[p1, p2], &keeper).await.unwrap_err(), perr(perps::PerpsError::AdlWrongTarget));
+    assert_eq!((l.env.get::<perps::Market>(fx.market).await).open_positions, 3, "nothing was deleveraged");
+    // The right target with the full set goes through, and the count follows.
+    send_adl(&mut l, &fx, p1, fx.trader_usdc, &[p3, p2], &keeper).await.unwrap();
+    assert_eq!((l.env.get::<perps::Market>(fx.market).await).open_positions, 2);
+    // Next: p2 is best of two; only the single remaining other is required.
+    assert_eq!(send_adl(&mut l, &fx, p2, usdc2, &[], &keeper).await.unwrap_err(), perr(perps::PerpsError::AdlIncomplete));
+    send_adl(&mut l, &fx, p2, usdc2, &[p3], &keeper).await.unwrap();
+    // The last position: nothing to compare against.
+    send_adl(&mut l, &fx, p3, usdc3, &[], &keeper).await.unwrap();
+    let (m, v): (perps::Market, perps::Vault) = (l.env.get(fx.market).await, l.env.get(fx.vault).await);
+    assert_eq!((m.open_positions, m.oi_long, m.oi_short, v.net_oi_total), (0, 0, 0, 0));
+}
+
+fn adl_ix(l: &Launched, fx: &PerpsFx, pos: Pubkey, owner_usdc: Pubkey, others: &[Pubkey]) -> Instruction {
+    let mut ix = position_ix(l, fx, pos, owner_usdc, false);
+    ix.accounts.extend(others.iter().map(|k| solana_sdk::instruction::AccountMeta::new_readonly(*k, false)));
+    ix
+}
+
+async fn send_adl(l: &mut Launched, fx: &PerpsFx, pos: Pubkey, owner_usdc: Pubkey, others: &[Pubkey], keeper: &Keypair) -> Result<(), u32> {
+    let ix = adl_ix(l, fx, pos, owner_usdc, others);
+    l.env.warp(1).await;
+    l.env.send(&[ix], &[keeper]).await.map_err(custom_error)
+}
