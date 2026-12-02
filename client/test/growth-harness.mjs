@@ -18,7 +18,9 @@ export async function growthServer(o = {}) {
   const store = new SocialStore(":memory:");
   const ps = new PaperStore(store); // creates the paper tables
   const clock = { ms: o.nowMs ?? Date.now() };
-  const growth = createGrowth({ store, secret: SECRET, domain: DOMAIN, now: () => clock.ms, ...o.growth });
+  // A fixed clock only when the test sets one: the server stamps first_seen with the real clock, so a frozen growth clock could read a claim as
+  // happening before the sign-in whenever a run crossed a second boundary (a 1-in-10 flake).
+  const growth = createGrowth({ store, secret: SECRET, domain: DOMAIN, now: () => (o.nowMs === undefined ? Date.now() : clock.ms), ...o.growth });
   const server = createSocialServer({
     store, secret: SECRET, domain: DOMAIN, ipRateLimit: false, authRateLimit: false, userRateLimit: false, paperWriteRateLimit: false,
     trustProxy: true, growth, paper: o.disabled ? undefined : async (c) => c.send(404, { paper: true, error: { code: "not_found", message: "Not found." } }),
