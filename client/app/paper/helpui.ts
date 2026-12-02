@@ -52,11 +52,10 @@ export function skeletonRows(n = 5): HTMLElement[] {
 /** The 3-step walkthrough card. `store` remembers the dismissal; `onDismiss` lets the page show its "How it works" link again. */
 export function onboardingCard(store: Storage | null, onDismiss: () => void): HTMLElement {
   const card = h("section", { class: "pt-card onboard", id: "pOnboard", "aria-labelledby": "pOnboardT" });
-  const close = h("button", { type: "button", class: "linkbtn", id: "pOnboardX", onclick: () => { dismissOnboarding(store); card.hidden = true; onDismiss(); } }, "Got it, hide this");
+  const close = h("button", { type: "button", class: "linkbtn", id: "pOnboardX", "aria-label": "Hide the walkthrough", onclick: () => { dismissOnboarding(store); card.hidden = true; onDismiss(); } }, "Hide");
   card.append(
-    h("h3", { id: "pOnboardT" }, "New here? Paper trade in 3 steps"),
-    h("ol", { class: "ob-steps" }, ...ONBOARD_STEPS.map((s, i) => h("li", null, h("span", { class: "ob-n", "aria-hidden": "true" }, String(i + 1)), h("span", null, h("b", null, s.title), h("span", { class: "muted small ob-b" }, s.body))))),
-    close);
+    h("div", { class: "ob-h" }, h("h3", { id: "pOnboardT" }, "New here? Paper trade in 3 steps"), close),
+    h("ol", { class: "ob-steps" }, ...ONBOARD_STEPS.map((s, i) => h("li", null, h("span", { class: "ob-n", "aria-hidden": "true" }, String(i + 1)), h("span", null, h("b", null, s.title), h("span", { class: "muted small ob-b" }, s.body))))));
   card.hidden = onboardingDismissed(store);
   return card;
 }
