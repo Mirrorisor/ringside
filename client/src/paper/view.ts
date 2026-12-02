@@ -135,6 +135,22 @@ export function riskBadge(r: RiskInfo | null | undefined): { text: string; level
   return { text: parts.join(" · "), level: Math.min(3, level), reasons: Array.isArray(r.reasons) ? r.reasons.filter((x) => typeof x === "string") : [] };
 }
 
+// ---- funding line / ADL note ------------------------------------------------------------------------------------------------
+export interface FundingInfo { ratePerHourPct?: number; ratePerDayPct?: number; payer?: "longs" | "shorts" | null; mult?: number; maxPerHourPct?: number; level?: number }
+const fundingPct = (x: number): string => (x >= 0.1 ? x.toFixed(2) : x >= 0.001 ? x.toFixed(3) : x.toFixed(4));
+/** "Funding: longs pay 0.42%/h (10.08%/day) - volatile x8" (the server's `funding` block and `risk.label`); null without a block. Balanced skew: "Funding: balanced, nobody pays". The suffix shows only while the volatility multiplier is above 1. */
+export function fundingLine(f: FundingInfo | null | undefined, riskLabel?: string): string | null {
+  if (!f || typeof f.ratePerHourPct !== "number" || !Number.isFinite(f.ratePerHourPct)) return null;
+  const hour = Math.abs(f.ratePerHourPct);
+  if (!f.payer || hour === 0) return "Funding: balanced, nobody pays";
+  const day = Math.abs(typeof f.ratePerDayPct === "number" ? f.ratePerDayPct : hour * 24);
+  const mult = Number(f.mult);
+  const tail = Number.isFinite(mult) && mult > 1 ? ` \u2014 ${(riskLabel || "volatile").toLowerCase()} \u00d7${mult}` : "";
+  return `Funding: ${f.payer} pay ${fundingPct(hour)}%/h (${day >= 10 ? day.toFixed(1) : day.toFixed(2)}%/day)${tail}`;
+}
+/** Trade log line for an auto-deleveraged position: the fill price is the mark. `usd` = the market is quoted in dollars (else the price is in SOL). */
+export const adlNote = (price: string, usd: boolean): string => `Auto-deleveraged at ${usd ? "$" : ""}${price}${usd ? "" : " SOL"} (market over its risk limit)`;
+
 // ---- formatting ---------------------------------------------------------------------------------------------------
 const n = (s: string | number | null | undefined): number => (s === null || s === undefined || s === "" ? NaN : Number(s));
 /** "1234.5" -> "1,234.50"; non-numbers show a dash. */
@@ -185,7 +201,7 @@ export function fmtDuration(sec: number): string {
 
 // ---- room left / refusals -----------------------------------------------------------------------------------------
 /** Plain-words name of the limit that binds an open (engine `openRoom` limit codes). */
-const LIMIT_WORDS: Record<string, string> = { oi: "market cap", account: "your share", skew: "skew", reduce_only: "reduce-only", paused: "paused", warming: "warming up", price: "price unavailable" };
+const LIMIT_WORDS: Record<string, string> = { oi: "market cap", account: "your share", skew: "skew", reduce_only: "reduce-only", paused: "paused", warming: "warming up", price: "price unavailable", lp_cap: "LP risk limit" };
 export const limitWords = (limit: string): string => LIMIT_WORDS[limit] ?? limit;
 /** "Max you can open here: $12.50 (limit: your share)". `maxSizeUsd` is the API's USDC string. */
 export function roomText(room: { maxSizeUsd: string; limit: string } | null | undefined): string {
@@ -205,6 +221,7 @@ export function orderReasonWords(code: string | null | undefined): string {
     case "price_out_of_bounds": return "price outside the allowed range, retrying";
     case "market_warming_up": return "market warming up, retrying";
     case "reduce_only": return "market is reduce-only, retrying";
+    case "lp_cap": return "this side is over the market's risk limit, retrying";
     case "oi_cap": case "account_cap": case "skew_cap": return `${refusalWords(code)?.toLowerCase()}, retrying`;
     case "expired": return "expired";
     case "paused": return "market paused, retrying";
@@ -221,6 +238,7 @@ export function refusalWords(code: string | undefined): string | null {
     case "oi_cap": return "Above this market's open-interest cap";
     case "account_cap": return "Above your share of this market's cap";
     case "skew_cap": return "Too one-sided right now";
+    case "lp_cap": return "This side is over the market's risk limit: you can only reduce here";
     default: return null;
   }
 }

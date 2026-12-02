@@ -27,9 +27,9 @@
  * level_t = max(raw move level over the 30 minutes t-29..t). Equivalent to "each level is held until 30 calm minutes have passed". The
  * age floor is applied on top, un-held (it must end exactly when the pool turns 2 h / 24 h old).
  */
-import { BPS, mulBps } from "../perps/math.js";
+import { BPS, FUNDING_MAX_PER_HOUR, mulBps } from "../perps/math.js";
 import { paperTierParams, TIER_MAJORS } from "./tiers.js";
-import type { RiskOverride } from "./engine.js";
+import type { LpCap, RiskOverride } from "./engine.js";
 
 export type RiskLevel = 0 | 1 | 2 | 3;
 export type RiskKind = "pool" | "majors";
@@ -48,20 +48,21 @@ export const MAJORS_THRESHOLDS = { l2Move60Pct: 15, l3Move60Pct: 30 } as const;
 export const RISK_LABELS = ["Normal", "Elevated", "Volatile", "Extreme"] as const;
 
 /** Per-level parameters. `capBps` scales oiCap/sideCap/accountCap/skewCap; the rest are as in `RiskOverride`. */
-interface LevelRow { capBps: bigint; maxLeverageCap: bigint; feeSurchargeBps: bigint; maintenanceAddBps: bigint; adlClearBps: bigint }
+interface LevelRow { capBps: bigint; maxLeverageCap: bigint; feeSurchargeBps: bigint; maintenanceAddBps: bigint; adlClearBps: bigint; fundingMult: bigint; fundingMaxPerHour: bigint }
+const LP_CAP_CLEAR_BPS = 8_000n; // engine.ts LP_CAP_CLEAR_BPS
 const ADL_CLEAR_DEFAULT = 8_000n; // engine.ts ADL_CLEAR_BPS; repeated here so this module has no runtime import of the engine
 export const POOL_LEVELS: readonly LevelRow[] = [
-  { capBps: 10_000n, maxLeverageCap: 1_000n, feeSurchargeBps: 0n, maintenanceAddBps: 0n, adlClearBps: ADL_CLEAR_DEFAULT },
-  { capBps: 6_000n, maxLeverageCap: 5n, feeSurchargeBps: 10n, maintenanceAddBps: 100n, adlClearBps: ADL_CLEAR_DEFAULT },
-  { capBps: 3_500n, maxLeverageCap: 3n, feeSurchargeBps: 30n, maintenanceAddBps: 250n, adlClearBps: ADL_CLEAR_DEFAULT },
-  { capBps: 1_500n, maxLeverageCap: 2n, feeSurchargeBps: 75n, maintenanceAddBps: 500n, adlClearBps: 6_000n },
+  { capBps: 10_000n, maxLeverageCap: 1_000n, feeSurchargeBps: 0n, maintenanceAddBps: 0n, adlClearBps: ADL_CLEAR_DEFAULT, fundingMult: 1n, fundingMaxPerHour: FUNDING_MAX_PER_HOUR },
+  { capBps: 6_000n, maxLeverageCap: 5n, feeSurchargeBps: 10n, maintenanceAddBps: 100n, adlClearBps: ADL_CLEAR_DEFAULT, fundingMult: 3n, fundingMaxPerHour: 6_000_000_000n },
+  { capBps: 3_500n, maxLeverageCap: 3n, feeSurchargeBps: 30n, maintenanceAddBps: 250n, adlClearBps: ADL_CLEAR_DEFAULT, fundingMult: 8n, fundingMaxPerHour: 8_000_000_000n },
+  { capBps: 1_500n, maxLeverageCap: 2n, feeSurchargeBps: 75n, maintenanceAddBps: 500n, adlClearBps: 6_000n, fundingMult: 20n, fundingMaxPerHour: 10_000_000_000n },
 ];
 /** Hyperliquid majors: the same structure, milder (L1 does not exist for them). */
 export const MAJORS_LEVELS: readonly LevelRow[] = [
   POOL_LEVELS[0],
   POOL_LEVELS[0],
-  { capBps: 8_000n, maxLeverageCap: 10n, feeSurchargeBps: 5n, maintenanceAddBps: 50n, adlClearBps: ADL_CLEAR_DEFAULT },
-  { capBps: 5_000n, maxLeverageCap: 5n, feeSurchargeBps: 15n, maintenanceAddBps: 150n, adlClearBps: 7_000n },
+  { capBps: 8_000n, maxLeverageCap: 10n, feeSurchargeBps: 5n, maintenanceAddBps: 50n, adlClearBps: ADL_CLEAR_DEFAULT, fundingMult: 3n, fundingMaxPerHour: 6_000_000_000n },
+  { capBps: 5_000n, maxLeverageCap: 5n, feeSurchargeBps: 15n, maintenanceAddBps: 150n, adlClearBps: 7_000n, fundingMult: 6n, fundingMaxPerHour: 8_000_000_000n },
 ];
 
 /** The engine override for `level` on a market of `tier`, or undefined at level 0 (the default path). */
@@ -70,8 +71,28 @@ export function riskOverride(level: RiskLevel, kind: RiskKind, tier: number): Ri
   const row = (kind === "majors" ? MAJORS_LEVELS : POOL_LEVELS)[level];
   const tp = paperTierParams(tier);
   const lev = tp.maxLeverage < row.maxLeverageCap ? tp.maxLeverage : row.maxLeverageCap;
-  return { level, capBps: row.capBps, maxLeverage: lev, feeSurchargeBps: row.feeSurchargeBps, maintenanceFloorBps: tp.maintenanceBps + row.maintenanceAddBps, adlClearBps: row.adlClearBps };
+  return { level, capBps: row.capBps, maxLeverage: lev, feeSurchargeBps: row.feeSurchargeBps, maintenanceFloorBps: tp.maintenanceBps + row.maintenanceAddBps, adlClearBps: row.adlClearBps, fundingMult: row.fundingMult, fundingMaxPerHour: row.fundingMaxPerHour };
 }
+/**
+ * LP exposure cap per level (share of the LP value, bps): the LP's unrealised loss on ONE market may reach this before the market's crowded side goes
+ * reduce-only and is ADL'd (engine.ts `checkLpCap`). Defaults: 8% at L0-L1, 5% at L2-L3 (pools); Hyperliquid majors 8% at L0-L2, 5% at L3 (their L2 is mild).
+ * `low` / `high` override the two values; 0 turns the cap off.
+ */
+export const LP_CAP_DEFAULT = { low: 800, high: 500 } as const;
+export interface LpCapConfig { low: number; high: number }
+export function lpCapFor(level: RiskLevel, kind: RiskKind, cfg: LpCapConfig = LP_CAP_DEFAULT): LpCap | undefined {
+  const highFrom = kind === "majors" ? 3 : 2;
+  const bps = level >= highFrom ? cfg.high : cfg.low;
+  return bps > 0 ? { capBps: BigInt(Math.round(bps)), clearBps: LP_CAP_CLEAR_BPS } : undefined;
+}
+/** Funding display for a level: the multiplier and the per-hour cap (percent of notional) the overlay applies (L0 = 1x, 0.5%/h). */
+export function fundingParams(level: RiskLevel, kind: RiskKind): { mult: number; maxPerHourPct: number } {
+  const row = (kind === "majors" ? MAJORS_LEVELS : POOL_LEVELS)[level];
+  return { mult: Number(row.fundingMult), maxPerHourPct: Number(row.fundingMaxPerHour) / 1e10 };
+}
+/** The view the engine prices from: `view` with the assessment's override and LP cap (nothing at level 0 without a cap). */
+export const viewWithRisk = <V extends object>(view: V, a: RiskAssessment | null | undefined): V => (a ? { ...view, ...(a.override ? { risk: a.override } : {}), ...(a.lpCap ? { lpCap: a.lpCap } : {}) } : view);
+
 /** Which rule set a tier uses: Hyperliquid majors (tier 3) or pools. */
 export const kindOfTier = (tier: number): RiskKind => (tier === TIER_MAJORS ? "majors" : "pool");
 
@@ -142,6 +163,8 @@ export interface RiskInput {
   /** Minutes since the pool was first seen (null: unknown, no age floor). Always null for majors. */
   ageMin: number | null;
   tier: number;
+  /** LP exposure cap shares (bps) by level; default LP_CAP_DEFAULT. */
+  lpCap?: LpCapConfig;
 }
 export interface RiskAssessment {
   level: RiskLevel; label: string; kind: RiskKind;
@@ -152,6 +175,10 @@ export interface RiskAssessment {
   /** Minutes the hold will keep the level if nothing worse happens (0 when not being held). */
   holdLeftMin: number;
   override: RiskOverride | undefined;
+  /** The LP exposure cap for the level (undefined when switched off). */
+  lpCap: LpCap | undefined;
+  /** Funding multiplier and per-hour cap (percent) at this level. */
+  fundingMult: number; fundingMaxPerHourPct: number;
   /** Summary of the override for display: max leverage, fee surcharge in bps, cap in bps. */
   maxLeverage: number | null; feeSurchargeBps: number; capBps: number;
 }
@@ -183,7 +210,7 @@ function finish(input: RiskInput, now: RawMoves, moveLevels: RiskLevel[]): RiskA
   const ov = riskOverride(level, kind, input.tier);
   return {
     level, label: RISK_LABELS[level], kind, rawLevel: now.level, reasons, move15Pct: now.move15Pct, move60Pct: now.move60Pct, ewmaPct: now.ewmaPct, ageMin: input.ageMin, holdLeftMin,
-    override: ov, maxLeverage: ov ? Number(ov.maxLeverage) : null, feeSurchargeBps: ov ? Number(ov.feeSurchargeBps) : 0, capBps: ov ? Number(ov.capBps) : 10_000,
+    override: ov, lpCap: lpCapFor(level, kind, input.lpCap), ...((f) => ({ fundingMult: f.mult, fundingMaxPerHourPct: f.maxPerHourPct }))(fundingParams(level, kind)), maxLeverage: ov ? Number(ov.maxLeverage) : null, feeSurchargeBps: ov ? Number(ov.feeSurchargeBps) : 0, capBps: ov ? Number(ov.capBps) : 10_000,
   };
 }
 

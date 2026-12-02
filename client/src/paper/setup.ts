@@ -89,8 +89,16 @@ export function paperConfigFromEnv(env: Record<string, string | undefined> = pro
     vaultSeedUsdc: usdc(num(env, "PAPER_VAULT_SEED_USDC", 100_000)), minSizeUsdc: usdc(num(env, "PAPER_MIN_SIZE_USDC", 1)), maxPositions: num(env, "PAPER_MAX_POSITIONS", 20),
     triggerSlippageBps: intIn(env, "PAPER_TRIGGER_SLIPPAGE_BPS", 300, 0, 5_000), orderExpirySec: intIn(env, "PAPER_ORDER_EXPIRY_SEC", 7 * 86_400, 60, 30 * 86_400),
     seasonStartSec: parseSeasonStart(env.PAPER_SEASON_START), seasonDays: parseSeasonDays(env.PAPER_SEASON_DAYS),
-    volRisk: env.PAPER_VOL_RISK !== "0",
+    volRisk: env.PAPER_VOL_RISK !== "0", volFunding: env.PAPER_VOL_FUNDING !== "0", lpCap: parseLpCap(env.PAPER_LP_CAP_BPS),
   };
+}
+/** PAPER_LP_CAP_BPS: "L" or "L,H" whole bps of the LP value (0 = off); anything else is the default 800,500. */
+export function parseLpCap(v: string | undefined): { low: number; high: number } {
+  const d = { low: 800, high: 500 };
+  if (v === undefined || v.trim() === "") return d;
+  const p = v.split(",").map((x) => x.trim());
+  if (p.length > 2 || p.some((x) => !/^\d{1,5}$/.test(x) || Number(x) > 10_000)) return d;
+  return { low: Number(p[0]), high: Number(p[1] ?? p[0]) };
 }
 export const DEFAULT_RPC = { mainnet: "https://api.mainnet-beta.solana.com", devnet: "https://api.devnet.solana.com" } as const;
 

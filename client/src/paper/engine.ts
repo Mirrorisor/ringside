@@ -19,7 +19,8 @@
  *
  * PAPER OVERLAY (not in the program): `PriceView.risk` (volrisk.ts, docs/vol-risk.md) tightens opens and increases when a coin moves fast: caps x capBps,
  *   max leverage, an open-fee surcharge, a maintenance floor stored on the position (`Position.maintenanceBps`, new and increased positions only) and an earlier
- *   ADL clear (`checkBudget`'s adlClearBps). Closes, reduces, liquidations and ADL are never blocked or charged; absent: the rules above, unchanged.
+ *   ADL clear (`checkBudget`'s adlClearBps), a funding multiplier and raised per-hour cap (`fundingRate`). Closes, reduces, liquidations and ADL are never blocked or charged; absent: the rules above, unchanged.
+ *   `PriceView.lpCap` (docs/vol-risk.md): per-market LP exposure cap (`checkLpCap`): over it, the crowded side is reduce-only and `autoDeleverage` runs on its most profitable positions.
  *
  * SIMPLIFIED (documented deviations; every one is conservative or irrelevant to a simulation):
  *   1. No two-step orders and no keeper. A paper order fills at once at the engine's price (FILL_DELAY_SLOTS and
@@ -63,7 +64,7 @@ export const DEFAULT_TIER0_CAP_BPS = 100, DEFAULT_SKEW_CAP_BPS = 2_500;
 export type EngineErrorCode =
   | "Paused" | "BadArgs" | "ZeroAmount" | "StaleSolPrice" | "ReduceOnly" | "Leverage" | "OiCap" | "AccountCap" | "SkewCap"
   | "NoPosition" | "Healthy" | "NotAdl" | "NotProfitable" | "Insolvent" | "WithdrawalLocked" | "WithdrawalExpired"
-  | "WithdrawalCooldown" | "VaultHasNoAssets" | "AdlWrongTarget" | "AcceptablePriceRequired" | "VaultBalance" | "CurveGraduated";
+  | "WithdrawalCooldown" | "VaultHasNoAssets" | "AdlWrongTarget" | "AcceptablePriceRequired" | "VaultBalance" | "CurveGraduated" | "LpCap";
 export class EngineError extends Error {
   constructor(public code: EngineErrorCode, message?: string) { super(message ?? code); this.name = "EngineError"; }
 }
@@ -95,6 +96,8 @@ export interface Ledger {
   insuranceSpent: bigint;
   /** PAPER (volatility overlay): the part of `feesTotal` that was the open-fee surcharge. Absent until a surcharge is charged. */
   feesSurcharge?: bigint;
+  /** PAPER (LP exposure cap): ADL closes caused by the cap, and how many times the cap tripped. Absent until it happens. */
+  lpCapAdls?: number; lpCapTrips?: number;
   /** Losses beyond a position's collateral that LPs absorbed. */
   badDebt: bigint;
   liqRewards: bigint; liqToInsurance: bigint;
@@ -114,6 +117,8 @@ export interface Market {
   bandAnchorQ64: bigint; bandAnchorSlot: bigint;
   traderNetPnl: bigint; insurance: bigint; creatorFees: bigint; creatorFeesLocked: bigint;
   gradPriceQ64: bigint; reduceOnly: boolean; adlMode: boolean;
+  /** PAPER (LP exposure cap): the crowded side that is reduce-only (no opens or increases) and open to ADL while the LP's unrealised loss on this market is over its cap. Absent: not tripped. */
+  lpCapSide?: Side;
   ledger: Ledger;
   /** PAPER: "usd" when the market's Q64 prices are USD per coin (Hyperliquid), absent for the SOL-per-token markets. Informational: the maths below never reads it. */
   quote?: "usd";
@@ -140,7 +145,13 @@ export interface RiskOverride {
   maintenanceFloorBps: bigint;
   /** ADL mode clears when net trader PnL is under this share of the budget (ADL_CLEAR_BPS = 8000 by default). */
   adlClearBps: bigint;
+  /** Funding multiplier (x the skew-based rate) while this level holds; absent = 1. */
+  fundingMult?: bigint;
+  /** Per-hour funding cap (FUNDING_SCALE units; 5_000_000_000 = 0.5%/h) at this level; absent = FUNDING_MAX_PER_HOUR. */
+  fundingMaxPerHour?: bigint;
 }
+/** PAPER LP exposure cap parameters carried on the view: trips when the LP's unrealised loss on the market exceeds `capBps` of the LP value, clears under `clearBps` of that limit. */
+export interface LpCap { capBps: bigint; clearBps: bigint }
 export interface PriceView {
   twap: bigint; spot: bigint;
   /** SOL behind the price in lamports (virtual curve SOL at tier 0, the pool's SOL after graduation). */
@@ -155,6 +166,8 @@ export interface PriceView {
   maxLeverage?: bigint;
   /** PAPER: the volatility risk overlay (see RiskOverride). */
   risk?: RiskOverride;
+  /** PAPER: the per-market LP exposure cap (see LpCap, `checkLpCap`). Absent: no cap (the default path). */
+  lpCap?: LpCap;
 }
 export interface LpAccount { owner: string; shares: bigint }
 export interface Withdrawal { owner: string; shares: bigint; unlockTs: bigint; requestAssets: bigint; requestTotalShares: bigint; cancelTs: bigint }
@@ -266,17 +279,33 @@ export const maintenanceFor = (tier: number, current: bigint | undefined, view?:
 };
 /** A position's maintenance in bps of size: the one it was opened under, else the tier's. */
 export const positionMaintenanceBps = (pos: Position, tier: number): bigint => pos.maintenanceBps ?? tierParams(tier).maintenanceBps;
-/** `accrue_funding`. A stale SOL price falls back to the larger side so funding stays bounded. */
-export function accrueFunding(m: Market, v: Vault, solReserve: bigint, now: bigint, capMult: bigint = 1n, capUsd?: bigint): void {
-  const dt = now - m.lastFundingTs;
-  if (dt <= 0n) return;
+/**
+ * The funding rate per hour (FUNDING_SCALE units, positive: longs pay) for the market's skew: `BASE x skew / cap`, times the overlay's funding multiplier,
+ * clamped to the level's per-hour cap. The cap is the UNSCALED one (the overlay's capBps does not enter), so the multiplier is the whole effect. Without
+ * `risk` it is the program's rule exactly. The LP vault is the counterparty of the net skew: longs pay `rate x oiLong`, shorts receive `rate x oiShort`
+ * and the vault receives the difference, so every unit paid is received by someone (traders settle through the vault balance).
+ */
+export function fundingRate(m: Market, v: Vault, solReserve: bigint, now: bigint, capMult: bigint = 1n, capUsd?: bigint, risk?: { fundingMult?: bigint; fundingMaxPerHour?: bigint }): bigint {
   let cap = (baseCap(m, v, solReserve, now, capUsd) ?? 0n) * capMult;
   const big = m.oiLong > m.oiShort ? m.oiLong : m.oiShort;
   if (big > cap) cap = big;
   if (cap < 1n) cap = 1n;
-  let rate = (FUNDING_BASE_PER_HOUR * (m.oiLong - m.oiShort)) / cap;
-  if (rate > FUNDING_MAX_PER_HOUR) rate = FUNDING_MAX_PER_HOUR;
-  if (rate < -FUNDING_MAX_PER_HOUR) rate = -FUNDING_MAX_PER_HOUR;
+  const mult = risk?.fundingMult !== undefined && risk.fundingMult > 1n ? risk.fundingMult : 1n;
+  const max = risk?.fundingMaxPerHour !== undefined && risk.fundingMaxPerHour > FUNDING_MAX_PER_HOUR ? risk.fundingMaxPerHour : FUNDING_MAX_PER_HOUR;
+  let rate = (FUNDING_BASE_PER_HOUR * mult * (m.oiLong - m.oiShort)) / cap;
+  if (rate > max) rate = max;
+  if (rate < -max) rate = -max;
+  return rate;
+}
+/**
+ * `accrue_funding`. A stale SOL price falls back to the larger side so funding stays bounded. PAPER: `risk` (the overlay) multiplies the rate and raises
+ * its cap while the level holds; the whole interval since the last accrual is charged at the rate of the level at THIS accrual (the crank runs every
+ * few seconds, so the error is one crank interval at most).
+ */
+export function accrueFunding(m: Market, v: Vault, solReserve: bigint, now: bigint, capMult: bigint = 1n, capUsd?: bigint, risk?: RiskOverride): void {
+  const dt = now - m.lastFundingTs;
+  if (dt <= 0n) return;
+  const rate = fundingRate(m, v, solReserve, now, capMult, capUsd, risk);
   m.fundingIndex += (rate * dt) / 3_600n;
   m.lastFundingTs = now;
 }
@@ -382,6 +411,7 @@ export interface Fill {
   /** Collateral that left the position (the whole collateral on a close). */ collateralReleased: bigint;
   /** Notional that was opened (increase) or closed. */ sizeUsd: bigint;
   /** Funding realised into collateral by an increase (positive: the trader paid). */ fundingRealized: bigint;
+  /** PAPER: "lp_cap" on an ADL fill caused by the LP exposure cap (absent: every other fill, incl. the loss-budget ADL). */ adlReason?: "lp_cap";
 }
 export interface Rejected { status: "rejected"; reason: typeof REJECT_PRICE | typeof REJECT_WARMUP; mark: bigint; px: bigint }
 export type FillResult = Fill | Rejected;
@@ -393,7 +423,7 @@ const within = (opening: boolean, isLong: boolean, px: bigint, acceptable: bigin
 /** Accrues funding and returns the mark, as the start of `execute_order` / `liquidate` do. */
 export function crankMarket(vault: Vault, market: Market, view: PriceView, clock: Clock, capMult: bigint = 1n): { mark: bigint; clamped: boolean } {
   return atomic([market], ([m]) => {
-    accrueFunding(m, vault, view.solReserve, clock.ts, capMult, view.capUsd);
+    accrueFunding(m, vault, view.solReserve, clock.ts, capMult, view.capUsd, view.risk);
     const [mark, clamped] = markPrice(m, view, clock.slot);
     return { mark, clamped };
   });
@@ -410,11 +440,12 @@ export function increasePosition(ctx: OrderCtx, o: { side: Side; collateral: big
   need(!ctx.vault.paused, "Paused");
   need(o.sizeUsd > 0n && o.collateral > 0n, "ZeroAmount");
   need(!ctx.market.reduceOnly, "ReduceOnly");
+  need(ctx.market.lpCapSide !== o.side, "LpCap", "the LP's exposure on this market is over its limit: this side can only reduce");
   need(ctx.pos.side === o.side && ctx.pos.owner !== "", "BadArgs", "side must match the position");
   return atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]) => {
     const { view, clock } = ctx;
     const lpValue = lpAssets(vault); // execute_order reads it before touching anything
-    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd);
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd, view.risk);
     const [mark, clamped] = markPrice(market, view, clock.slot);
     const tp = tierParams(market.tier);
     const isLong = o.side === SIDE_LONG;
@@ -472,7 +503,7 @@ export function closePosition(ctx: OrderCtx, o: { acceptablePriceQ64: bigint }):
   return atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]) => {
     const { view, clock } = ctx;
     const lpValue = lpAssets(vault);
-    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd);
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd, view.risk);
     const [mark] = markPrice(market, view, clock.slot);
     const tp = tierParams(market.tier);
     const isLong = pos.side === SIDE_LONG;
@@ -511,7 +542,7 @@ export function reducePosition(ctx: OrderCtx, o: { sizeUsd: bigint; acceptablePr
   return atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]) => {
     const { view, clock } = ctx;
     const lpValue = lpAssets(vault);
-    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd);
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd, view.risk);
     const [mark] = markPrice(market, view, clock.slot);
     const tp = tierParams(market.tier);
     const isLong = pos.side === SIDE_LONG;
@@ -570,7 +601,7 @@ export function liquidate(ctx: OrderCtx): Fill {
   return atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]) => {
     const { view, clock } = ctx;
     const lpValue = lpAssets(vault);
-    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd);
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd, view.risk);
     const [mark] = markPrice(market, view, clock.slot);
     const h = health(pos, market, mark);
     need(h.equity < h.maintenance, "Healthy");
@@ -617,14 +648,16 @@ export function adlRanking(positions: Position[], market: Market, mark: bigint):
  * higher profit ratio makes the call fail with AdlWrongTarget (the program checks the positions the caller passes).
  */
 export function autoDeleverage(ctx: OrderCtx, others: Position[] = []): Fill | null {
-  need(ctx.market.adlMode, "NotAdl");
+  need(ctx.market.adlMode || ctx.market.lpCapSide !== undefined, "NotAdl");
   const res = atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]): Fill | null => {
     const { view, clock } = ctx;
     const lpValue = lpAssets(vault);
     coverWithInsurance(vault, market);
     checkBudget(market, lpValue, ctx.view.risk?.adlClearBps);
-    if (!market.adlMode) return null;
-    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd);
+    // PAPER: ADL also runs for the crowded side of a market over its LP exposure cap (`checkLpCap`); the caller re-evaluates the cap between steps.
+    const byCap = !market.adlMode && market.lpCapSide !== undefined && market.lpCapSide === pos.side;
+    if (!market.adlMode && !byCap) return null;
+    accrueFunding(market, vault, view.solReserve, clock.ts, ctx.capMult, view.capUsd, view.risk);
     const [mark] = markPrice(market, view, clock.slot);
     need(pos.sizeUsd > 0n && pnl(pos, mark) > 0n, "NotProfitable");
     const target = profitRatio(pos, mark, market.fundingIndex);
@@ -638,11 +671,50 @@ export function autoDeleverage(ctx: OrderCtx, others: Position[] = []): Fill | n
     pay(vault, payout);
     const l = market.ledger;
     l.traderRealized += realized; l.fundingSettled += funding; l.adls += 1; l.volumeClosed += size;
+    if (byCap) l.lpCapAdls = (l.lpCapAdls ?? 0) + 1;
     resetPosition(pos);
     coverWithInsurance(vault, market);
-    return { status: "filled", kind: "adl", mark, px: mark, fee: 0n, payout, realized, collateralReleased: collateral, sizeUsd: size, fundingRealized: 0n };
+    return { status: "filled", kind: "adl", mark, px: mark, fee: 0n, payout, realized, collateralReleased: collateral, sizeUsd: size, fundingRealized: 0n, ...(byCap ? { adlReason: "lp_cap" as const } : {}) };
   });
   return res;
+}
+
+// ---- LP exposure cap (PAPER) ---------------------------------------------------------------------------------------
+/** Default share of the LP value one market's unrealised LP loss may reach, per risk level (bps): 8% at L0-L1, 5% at L2-L3. See volrisk.ts `lpCapFor`. */
+export const LP_CAP_CLEAR_BPS = 8_000n;
+/** Most ADL closes one crank pass makes for the cap (the next pass continues). */
+export const LP_CAP_MAX_STEPS = 25;
+/**
+ * The LP's mark-to-market on one market from the open positions: what the traders would take out of the vault if they all closed at `mark`
+ * (each position's PnL net of funding, a loser floored at its collateral), split by side. `lossUsd` > 0 means the LP is down (the traders are up).
+ */
+export function lpExposure(positions: Position[], market: Market, mark: bigint): { lossUsd: bigint; gainLong: bigint; gainShort: bigint } {
+  let gl = 0n, gs = 0n;
+  for (const p of positions) {
+    if (p.sizeUsd === 0n) continue;
+    let u = pnl(p, mark) - fundingOwed(p, market.fundingIndex);
+    if (u < -p.collateral) u = -p.collateral;
+    if (p.side === SIDE_LONG) gl += u; else gs += u;
+  }
+  return { lossUsd: gl + gs, gainLong: gl, gainShort: gs };
+}
+/**
+ * The cap check, run by the crank (and the backtest) before ADL. Trips when `lossUsd * 10000 > lpValue * capBps`: the crowded side (the side whose positions
+ * hold the larger unrealised gain) becomes reduce-only (`market.lpCapSide`: opens and increases refused with LpCap; closes, reduces, liquidations and the
+ * other side are never blocked) and its most profitable positions are open to `autoDeleverage`. Clears when the loss is back under `clearBps` of the limit
+ * (80%), like the budget's ADL. `view.lpCap` absent: untouched (and a stale `lpCapSide` is cleared). Returns whether it is tripped now.
+ */
+export function checkLpCap(market: Market, positions: Position[], mark: bigint, lpValue: bigint, cap?: LpCap): boolean {
+  if (!cap || cap.capBps <= 0n) { delete market.lpCapSide; return false; }
+  const ex = lpExposure(positions, market, mark);
+  const limit = lpValue * cap.capBps;
+  if (ex.lossUsd * BPS > limit) {
+    if (market.lpCapSide === undefined) market.ledger.lpCapTrips = (market.ledger.lpCapTrips ?? 0) + 1;
+    market.lpCapSide = ex.gainLong >= ex.gainShort ? SIDE_LONG : SIDE_SHORT;
+  } else if (market.lpCapSide !== undefined && ex.lossUsd * BPS * BPS <= limit * cap.clearBps) {
+    delete market.lpCapSide;
+  }
+  return market.lpCapSide !== undefined;
 }
 
 // ---- LP ----------------------------------------------------------------------------------------------------------
@@ -737,7 +809,7 @@ export const toJson = (v: unknown): string => JSON.stringify(v, (_k, x) => (type
 export const fromJson = <T>(s: string): T => JSON.parse(s, (_k, x) => (typeof x === "string" && /^bi:-?\d+$/.test(x) ? BigInt(x.slice(3)) : x)) as T;
 
 // ---- room left -----------------------------------------------------------------------------------------------------
-export type RoomLimit = "oi" | "account" | "skew" | "reduce_only" | "paused" | "warming" | "price";
+export type RoomLimit = "oi" | "account" | "skew" | "reduce_only" | "paused" | "warming" | "price" | "lp_cap";
 export interface Room { maxSizeUsd: bigint; limit: RoomLimit }
 /**
  * The largest size (USDC base units) `owner`'s position on `side` can grow by right now: the minimum of the three cap rooms that
@@ -749,6 +821,7 @@ export function openRoom(vault: Vault, market: Market, view: PriceView, clock: C
   const none = (limit: RoomLimit): Room => ({ maxSizeUsd: 0n, limit });
   if (vault.paused) return none("paused");
   if (market.reduceOnly) return none("reduce_only");
+  if (market.lpCapSide === side) return none("lp_cap");
   const [, clamped] = markPrice(structuredClone(market), view, clock.slot);
   if (view.warming) return none("warming");
   if (clamped || (market.tier < 1 && o.curveComplete)) return none("reduce_only");
