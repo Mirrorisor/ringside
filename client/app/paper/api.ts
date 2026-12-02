@@ -48,6 +48,8 @@ export const paperApi = {
   /** Sets or clears a position's stop-loss / take-profit: {stopLossQ64?, takeProfitQ64?} Q64 strings, null clears. */
   setTriggers: (mint: string, side: string, body: Record<string, string | null>) => call(`/positions/${enc(mint)}/${enc(side)}`, { method: "PATCH", body }),
   trades: (limit = 50) => call(`/trades?limit=${limit}`),
+  /** Markets delisted lately (drained / unusable / inactive pools) and the caller's voided positions (sign-in required). */
+  delisted: () => call("/delisted"),
   lp: () => call("/lp"),
   lpDeposit: (amount: string) => post("/lp/deposit", { amount }),
   lpRequest: (shares: string) => post("/lp/withdraw/request", { shares }),

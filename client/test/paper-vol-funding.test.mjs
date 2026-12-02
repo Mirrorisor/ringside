@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import * as E from "../dist/paper/engine.js";
 import * as V from "../dist/paper/volrisk.js";
 import { defaultConfig, runBacktest, grokDataset, renderReport } from "../dist/paper/backtest.js";
-import { fundingLine, adlNote, refusalWords } from "../dist/paper/view.js";
+import { fundingLine, adlNote, voidNote, refusalWords } from "../dist/paper/view.js";
 import { parseLpCap } from "../dist/paper/setup.js";
 import { setup, long, code, Q } from "./paper-harness.mjs";
 
@@ -266,4 +266,9 @@ test("backtest: the toggles are honoured (vol-risk off ignores both; vol-funding
   assert.equal(noCap.lpCapTrips, 0);
   const a = runBacktest(ds, grokCfg({ volFunding: true, lpCap: { low: 0, high: 0 } })).results[0], b = runBacktest(ds, grokCfg({ volFunding: false, lpCap: { low: 0, high: 0 } })).results[0];
   assert.ok(a.fundingIncome >= b.fundingIncome);
+});
+test("voidNote: the trade-log line for a position voided because its market was delisted (the server's note wins)", () => {
+  assert.equal(voidNote("Voided: pool drained. Closed at zero."), "Voided: pool drained. Closed at zero.");
+  assert.match(voidNote(), /^Voided: the market was delisted\. Closed with zero profit or loss, margin and fees returned\.$/);
+  assert.match(voidNote("  "), /^Voided: /);
 });

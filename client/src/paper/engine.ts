@@ -98,6 +98,8 @@ export interface Ledger {
   feesSurcharge?: bigint;
   /** PAPER (LP exposure cap): ADL closes caused by the cap, and how many times the cap tripped. Absent until it happens. */
   lpCapAdls?: number; lpCapTrips?: number;
+  /** PAPER (delisting): positions voided because the pool drained, and the fees and funding given back to their owners (paid out of LP assets). Absent until it happens. */
+  voids?: number; voidRefunds?: bigint;
   /** Losses beyond a position's collateral that LPs absorbed. */
   badDebt: bigint;
   liqRewards: bigint; liqToInsurance: bigint;
@@ -403,7 +405,7 @@ const resetPosition = (p: Position) => { p.sizeUsd = 0n; p.collateral = 0n; p.en
 // ---- trading -----------------------------------------------------------------------------------------------------
 export interface Fill {
   status: "filled";
-  kind: "open" | "increase" | "reduce" | "close" | "liquidation" | "adl";
+  kind: "open" | "increase" | "reduce" | "close" | "liquidation" | "adl" | "void";
   mark: bigint; /** price the fill happened at (worst-of for orders, the mark for liquidation / ADL) */ px: bigint;
   /** Fee charged (0 for ADL and liquidation). */ fee: bigint;
   /** Paper USDC credited to the trader's cash. */ payout: bigint;
@@ -411,6 +413,7 @@ export interface Fill {
   /** Collateral that left the position (the whole collateral on a close). */ collateralReleased: bigint;
   /** Notional that was opened (increase) or closed. */ sizeUsd: bigint;
   /** Funding realised into collateral by an increase (positive: the trader paid). */ fundingRealized: bigint;
+  /** PAPER: on a "void" fill, the fees and funding given back on top of the margin (taken from the LP vault's assets). */ refunded?: bigint;
   /** PAPER: "lp_cap" on an ADL fill caused by the LP exposure cap (absent: every other fill, incl. the loss-budget ADL). */ adlReason?: "lp_cap";
 }
 export interface Rejected { status: "rejected"; reason: typeof REJECT_PRICE | typeof REJECT_WARMUP; mark: bigint; px: bigint }
@@ -527,6 +530,49 @@ export function closePosition(ctx: OrderCtx, o: { acceptablePriceQ64: bigint }):
     coverWithInsurance(vault, market);
     checkBudget(market, lpValue, ctx.view.risk?.adlClearBps);
     return { status: "filled", kind: "close", mark, px, fee, payout, realized, collateralReleased: collateral, sizeUsd: size, fundingRealized: 0n } as Fill;
+  });
+}
+
+/**
+ * PAPER EXTENSION: VOIDS a position when its market is DELISTED for having no liquidity (the pool drained, broke or died, docs/delisting.md). A dead pool has
+ * no price anyone can trust, so nothing is settled at one: the position is closed with EXACTLY ZERO PnL. The trader gets back everything they put into it
+ * (`basis`: the margin plus the open fees and any funding they paid on it), at no price, no band, no fee and no funding charge; whatever price the pool showed
+ * (a rug's last print, a frozen price) decides nothing.
+ *
+ * The margin comes out of `traderCollateral` as always. The extra (`basis - collateral`: the fees and funding paid on this position) is given back by reversing
+ * `distributeFee`: the protocol and insurance shares leave their buckets (capped at what is there), the rest comes out of the LP vault's own assets (never more
+ * than it has, so a refund that cannot be covered is cut and PnL is then slightly negative). The keeper's tenth was paid to a sink and is the only part the LPs
+ * lose beyond their own fee income. No trading result moves: `traderNetPnl`, `traderRealized`, bad debt and the loss budget are untouched, so the LP vault is
+ * never charged a trader's gain or credited a trader's loss. A trader whose funding was a credit (basis under the margin) is paid the basis, so PnL is still zero.
+ * Never throws for a healthy state, so the crank can always clear a delisted market.
+ */
+export function voidPosition(ctx: { vault: Vault; market: Market; pos: Position; clock: Clock; /** as in `OrderCtx`: the creator share of fees went to the LP vault (an external pool), so there is none to reverse */ creatorFeesToLp?: boolean }, basis: bigint): Fill {
+  need(basis >= 0n, "BadArgs", "basis cannot be negative");
+  need(ctx.pos.sizeUsd > 0n, "NoPosition");
+  return atomic([ctx.vault, ctx.market, ctx.pos], ([vault, market, pos]) => {
+    const isLong = pos.side === SIDE_LONG;
+    const size = pos.sizeUsd, collateral = pos.collateral, entry = pos.entryPriceQ64;
+    const want = basis > collateral ? basis - collateral : 0n;
+    // reverse distributeFee's protocol (minus the keeper's half, already gone) and insurance shares, then the rest comes out of LP assets
+    const protocol = (want * 20n) / 100n;
+    const pBack = protocol - protocol / 2n < vault.protocolFees ? protocol - protocol / 2n : vault.protocolFees;
+    const iBack = want / 10n < market.insurance ? want / 10n : market.insurance;
+    vault.protocolFees -= pBack; market.insurance -= iBack; vault.reserved -= pBack + iBack;
+    if (ctx.creatorFeesToLp !== true) { // a launch token: the creator's tenth was reserved (early and locked parts), take it back too
+      const [early, locked] = splitCreatorFee(want / 10n);
+      const e = early < market.creatorFees ? early : market.creatorFees, k = locked < market.creatorFeesLocked ? locked : market.creatorFeesLocked;
+      market.creatorFees -= e; market.creatorFeesLocked -= k; vault.reserved -= e + k;
+    }
+    const room = lpAssets(vault);
+    const refunded = want < room ? want : room;
+    const payout = (basis > collateral ? collateral + refunded : basis);
+    vault.traderCollateral -= collateral;
+    pay(vault, payout);
+    if (isLong) market.oiLong -= size; else market.oiShort -= size;
+    const l = market.ledger;
+    l.voids = (l.voids ?? 0) + 1; l.voidRefunds = (l.voidRefunds ?? 0n) + refunded;
+    resetPosition(pos);
+    return { status: "filled", kind: "void", mark: entry, px: entry, fee: 0n, payout, realized: 0n, collateralReleased: collateral, sizeUsd: size, fundingRealized: 0n, refunded } as Fill;
   });
 }
 

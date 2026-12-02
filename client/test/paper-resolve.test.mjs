@@ -7,7 +7,7 @@ import { parseMintInput, isSolanaAddress } from "../dist/paper/mintparse.js";
 import { parseTokenPools, tokenOfPoolDoc } from "../dist/paper/resolve.js";
 import { parseOnDemandRecords } from "../dist/paper/setup.js";
 import { WSOL } from "../dist/paper/external.js";
-import { key, SOL, gecko, paperWorld, ringsideToken } from "./external-harness.mjs";
+import { key, raw, SOL, gecko, paperWorld, ringsideToken } from "./external-harness.mjs";
 
 const HOUR = 3_600_000;
 // ---- parser ----
@@ -68,7 +68,7 @@ const resolve = (T, mint, token = T.token) => T.call("POST", "/paper/markets/res
 test("resolve: validation, unknown fields, method", async () => {
   const g = fakeGt(), T = await paperWorld({ resolve: { fetchJson: g.fetchJson } });
   try {
-    for (const bad of [undefined, "", "nope", 42, WSOL, `${key()}x`]) { const r = await resolve(T, bad); assert.equal(r.status, 400, String(bad)); assert.equal(r.json.error.code, "invalid_mint"); }
+    for (const bad of [undefined, "", "nope", 42, WSOL, `${key()}xx`]) { const r = await resolve(T, bad); assert.equal(r.status, 400, String(bad)); assert.equal(r.json.error.code, "invalid_mint"); }
     assert.equal((await T.call("POST", "/paper/markets/resolve", { token: T.token, body: { mint: key(), extra: 1 } })).json.error.code, "unknown_field");
     assert.equal((await T.call("GET", "/paper/markets/resolve", { token: T.token })).status, 405);
     assert.equal(g.calls.length, 0); // nothing was looked up
@@ -200,7 +200,7 @@ test("anonymous resolve is a read-only PREVIEW under a stricter limit: nothing i
 });
 test("on-demand markets: evicted after 24 h without trades, pinned while anyone has exposure, a trade resets the clock, and they survive a restart", async () => {
   const g = fakeGt(); const saved = [];
-  const T = await paperWorld({ extOpts: { onDemandChange: (l) => saved.push(l) }, resolve: { fetchJson: g.fetchJson } });
+  const T = await paperWorld({ extOpts: { onDemandChange: (l) => saved.push(l), delist: { inactiveMs: 1e12 } }, resolve: { fetchJson: g.fetchJson } }); // (the fake pools never swap: switch the 12 h no-swap delisting off)
   try {
     const mk = () => { const p = T.w.cp(900n * SOL, 10n ** 12n); g.pools(p.mint, [row(p, p.mint, "raydium")]); return p; };
     const [idle, held, traded] = [mk(), mk(), mk()];
@@ -245,4 +245,70 @@ test("setup: externalSource hands back the resolver, restores saved on-demand po
   const off = { store }; externalSource(ringside, w.rpc, w.limiter, { PAPER_EXTERNAL_DISCOVERY: "1", PAPER_EXTERNAL_ONDEMAND_MAX: "0" }, "mainnet", 5000, () => {}, [], off);
   assert.equal(off.resolver, undefined);
   assert.throws(() => externalSource(ringside, w.rpc, w.limiter, { PAPER_EXTERNAL_DISCOVERY: "1", PAPER_EXTERNAL_ONDEMAND_MAX: "999" }, "mainnet", 5000, () => {}, [], {}), /PAPER_EXTERNAL_ONDEMAND_MAX/);
+});
+
+// ---- listing filters: dead coins are not added ----
+test("resolve: a coin with almost no trading (24 h volume under the minimum) is refused as inactive; a missing volume figure is not held against it; a blocked (delisted) pool is refused", async () => {
+  const g = fakeGt(), T = await paperWorld({ resolve: { fetchJson: g.fetchJson, minVolumeUsd: 1_000 } });
+  try {
+    const w = T.w;
+    const withVol = (doc, vol) => { doc.data[0].attributes.volume_usd = { h24: String(vol) }; return doc; };
+    const dead = w.pump(900n * SOL, 10n ** 12n); g.routes.set(`tokens/${dead.mint}/pools?page=1`, withVol(gecko("x", [row(dead, dead.mint, "pumpswap")]), 12));
+    let r = await resolve(T, dead.mint); assert.equal(r.status, 422); assert.equal(r.json.error.code, "inactive"); assert.match(r.json.error.message, /almost no trading/);
+    assert.equal(T.ext.onDemandCount(), 0, "nothing was added");
+    const busy = w.pump(900n * SOL, 10n ** 12n); g.routes.set(`tokens/${busy.mint}/pools?page=1`, withVol(gecko("x", [row(busy, busy.mint, "pumpswap")]), 250_000));
+    r = await resolve(T, busy.mint); assert.equal(r.json.added, true);
+    const unknown = w.pump(900n * SOL, 10n ** 12n); g.pools(unknown.mint, [row(unknown, unknown.mint, "pumpswap")]); // no volume figure at all
+    r = await resolve(T, unknown.mint); assert.equal(r.json.added, true);
+    // a pool delisted a moment ago is not offered again
+    const gone = w.pump(900n * SOL, 10n ** 12n); g.pools(gone.mint, [row(gone, gone.mint, "pumpswap")]);
+    T.ext.restoreBlocked([{ pool: gone.pool, untilMs: w.now + HOUR }]);
+    r = await resolve(T, gone.mint); assert.equal(r.status, 422); assert.equal(r.json.error.code, "pool_unusable"); assert.match(r.json.error.message, /delisted/);
+    assert.equal(T.ext.addOnDemand({ pool: gone.pool }), "delisted");
+  } finally { T.close(); }
+});
+
+test("resolve: a pool too new, with wash-trading volume or crashed 80%+ in 24 h is not admitted (each only when GeckoTerminal gives the figure)", async () => {
+  const g = fakeGt(), T = await paperWorld({ resolve: { fetchJson: g.fetchJson } });
+  try {
+    const w = T.w, attrs = (p, mint, a) => { const doc = gecko("x", [row(p, mint, "pumpswap", a.liq ?? "9000000")]); Object.assign(doc.data[0].attributes, a.attrs); return doc; };
+    const cases = [
+      ["too_new", { pool_created_at: new Date(w.now - 20 * 60_000).toISOString() }, /the pool is 20 min old/],
+      ["suspicious_volume", { volume_usd: { h24: "1000000000" } }, /volume is 111x/, "9000000"],
+      ["crashed", { price_change_percentage: { h24: "-92" } }, /price down 92%/],
+    ];
+    for (const [code, a, msg, liq] of cases) {
+      const p = w.pump(900n * SOL, 10n ** 12n); g.routes.set(`tokens/${p.mint}/pools?page=1`, attrs(p, p.mint, { attrs: a, liq }));
+      const r = await resolve(T, p.mint); assert.equal(r.status, 422, code); assert.equal(r.json.error.code, code); assert.match(r.json.error.message, /not admitted/); assert.match(r.json.error.message, msg);
+    }
+    assert.equal(T.ext.onDemandCount(), 0, "nothing was added");
+    // the same coin with sane figures (old, 3x turnover, flat) is added
+    const ok = w.pump(900n * SOL, 10n ** 12n); g.routes.set(`tokens/${ok.mint}/pools?page=1`, attrs(ok, ok.mint, { attrs: { pool_created_at: new Date(w.now - 2 * 86_400_000).toISOString(), volume_usd: { h24: "27000000" }, price_change_percentage: { h24: "-12" } } }));
+    assert.equal((await resolve(T, ok.mint)).json.added, true);
+  } finally { T.close(); }
+});
+
+test("resolve: a honeypot signature, an impersonator, an unsafe mint or a whale-held token is refused with its own code and reason (docs/token-safety.md)", async () => {
+  const g = fakeGt(), T = await paperWorld({ resolve: { fetchJson: g.fetchJson } });
+  try {
+    const w = T.w, old = new Date(w.now - 2 * 86_400_000).toISOString();
+    const attrs = (p, a) => { const doc = gecko("x", [row(p, p.mint, "pumpswap", "9000000")]); Object.assign(doc.data[0].attributes, { pool_created_at: old }, a); return doc; };
+    const cases = [
+      ["honeypot_signature", { transactions: { h24: { buys: 27618, sells: 13297, buyers: 2017, sellers: 11, unique_traders: 2017 } } }, /2017 wallets bought but only 11 sold/],
+      ["few_traders", { transactions: { h24: { buys: 400, sells: 380, buyers: 20, sellers: 20, unique_traders: 20 } } }, /only 20 wallets/],
+      ["impersonator", { name: "BONK / SOL" }, /reuses the name of BONK/],
+    ];
+    for (const [code, a, msg] of cases) {
+      const p = w.pump(900n * SOL, 10n ** 12n); g.routes.set(`tokens/${p.mint}/pools?page=1`, attrs(p, a));
+      const r = await resolve(T, p.mint); assert.equal(r.status, 422, code); assert.equal(r.json.error.code, code); assert.match(r.json.error.message, /not admitted/); assert.match(r.json.error.message, msg);
+    }
+    // on-chain: a freeze authority
+    const f = w.pump(900n * SOL, 10n ** 12n), d = Buffer.alloc(82); d.writeUInt32LE(1, 46); raw(key()).copy(d, 50); d[44] = 6; d[45] = 1; w.set(f.mint, d);
+    g.routes.set(`tokens/${f.mint}/pools?page=1`, attrs(f, {}));
+    const r = await resolve(T, f.mint); assert.equal(r.status, 422); assert.equal(r.json.error.code, "unsafe_token"); assert.match(r.json.error.message, /not admitted \(freeze authority is set/);
+    assert.equal(T.ext.onDemandCount(), 0, "nothing was added");
+    // a clean token with ordinary trading is added
+    const ok = w.pump(900n * SOL, 10n ** 12n); g.routes.set(`tokens/${ok.mint}/pools?page=1`, attrs(ok, { transactions: { h24: { buys: 5000, sells: 4000, buyers: 800, sellers: 450, unique_traders: 900 } } }));
+    assert.equal((await resolve(T, ok.mint)).json.added, true);
+  } finally { T.close(); }
 });

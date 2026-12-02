@@ -13,7 +13,8 @@ import { fromJson, toJson, type LpAccount, type Market, type Position, type Side
 
 export interface AccountRow { wallet: string; cash: bigint; startUsdc: bigint; topupsTotal: bigint; lastTopupTs: number; createdAt: number }
 export interface PositionRow { pos: Position; /** cost basis: everything the trader posted into this position (collateral incl. fees), reduced pro rata as it closes */ basis: bigint }
-export type TradeKind = "open" | "increase" | "reduce" | "close" | "liquidation" | "adl";
+/** "void": the market was delisted (pool drained, broken or dead) and the position was voided by the system: closed with zero PnL, margin and fees returned (docs/delisting.md). */
+export type TradeKind = "open" | "increase" | "reduce" | "close" | "liquidation" | "adl" | "void";
 export interface TradeRow {
   id: number; ts: number; wallet: string; mint: string; kind: TradeKind; side: Side;
   sizeUsd: bigint; collateral: bigint; px: bigint; mark: bigint; fee: bigint; payout: bigint;
@@ -31,7 +32,15 @@ export interface LimitOrderRow {
   stopLossQ64: bigint | null; takeProfitQ64: bigint | null; createdTs: number; expiresTs: number; status: OrderStatus;
   /** Why it has not filled yet (last refusal), or a note on how it ended. */ reason: string | null; reasonTs: number; closedTs: number; tradeId: number | null;
 }
-export const CLOSING: readonly TradeKind[] = ["reduce", "close", "liquidation", "adl"];
+export const CLOSING: readonly TradeKind[] = ["reduce", "close", "liquidation", "adl", "void"];
+/** Why an external market was delisted (external.ts `DelistNotice`). */
+export type DelistReason = "drained" | "broken" | "inactive" | "unsafe";
+/** A delisted market's record: kept forever so history, orders and the market page can explain what happened. */
+export interface DelistedRow {
+  mint: string; pool: string; symbol: string; name: string; decimals: number; reason: DelistReason; detail: string; ts: number;
+  /** How many positions were voided and orders refunded. */
+  positions: number; orders: number;
+}
 
 const n = (v: unknown) => Number(v);
 const big = (v: unknown) => BigInt(v as number | string);
@@ -75,6 +84,9 @@ export class PaperStore implements HistoryStore, TokenInfoStore {
       CREATE TABLE IF NOT EXISTS paper_candles (mint TEXT NOT NULL, res INTEGER NOT NULL, t INTEGER NOT NULL, ohlc BLOB NOT NULL, PRIMARY KEY (mint, res, t)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS paper_tokeninfo (mint TEXT PRIMARY KEY, info TEXT, info_at INTEGER NOT NULL DEFAULT 0, mkt TEXT, mkt_at INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS paper_candles_t ON paper_candles (res, t);
+      CREATE TABLE IF NOT EXISTS paper_delisted (
+        mint TEXT PRIMARY KEY, pool TEXT NOT NULL, symbol TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', decimals INTEGER NOT NULL DEFAULT 6, reason TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+        ts INTEGER NOT NULL, positions INTEGER NOT NULL DEFAULT 0, orders INTEGER NOT NULL DEFAULT 0);
     `);
     this.migrate();
   }
@@ -94,6 +106,9 @@ export class PaperStore implements HistoryStore, TokenInfoStore {
     }
     // v4: paper_candles (1-minute price history, history.ts), a new table created above with IF NOT EXISTS: nothing to alter on an existing DB.
     if (v < 4) this.setMeta("schema", "4");
+    // paper_delisted once carried the price positions were settled at (a design that never shipped: positions are voided now). Drop those columns on a DB that has them.
+    const dcols = this.db.prepare("PRAGMA table_info(paper_delisted)").all() as { name: string }[];
+    for (const c of ["price", "price_source", "price_at_ms"]) if (dcols.some((d) => d.name === c)) this.db.exec(`ALTER TABLE paper_delisted DROP COLUMN ${c}`);
   }
 
   // ---- token info cache (TokenInfoStore): display data from GeckoTerminal, JSON text; unreadable rows are skipped ----
@@ -244,6 +259,28 @@ export class PaperStore implements HistoryStore, TokenInfoStore {
   deleteWithdrawal(wallet: string) { this.db.prepare("DELETE FROM paper_withdrawals WHERE wallet = ?").run(wallet); }
   allWithdrawals(): Withdrawal[] { return (this.db.prepare("SELECT json FROM paper_withdrawals ORDER BY wallet").all() as { json: string }[]).map((r) => fromJson<Withdrawal>(r.json)); }
   lpHolders(): number { return n((this.db.prepare("SELECT COUNT(*) AS c FROM paper_lp WHERE CAST(shares AS INTEGER) > 0").get() as { c: number }).c); }
+
+  // ---- delisted markets (docs/delisting.md) ----
+  getDelisted(mint: string): DelistedRow | null { const r = this.db.prepare("SELECT * FROM paper_delisted WHERE mint = ?").get(mint) as Record<string, unknown> | undefined; return r ? this.delistedRow(r) : null; }
+  /** Newest first. */
+  delistedList(limit = 100): DelistedRow[] { return (this.db.prepare("SELECT * FROM paper_delisted ORDER BY ts DESC, mint LIMIT ?").all(limit) as Record<string, unknown>[]).map(this.delistedRow); }
+  /** Records a delisting (a market delisted again later, after a re-listing, replaces its record). */
+  putDelisted(d: DelistedRow) {
+    this.db.prepare(`INSERT INTO paper_delisted (mint, pool, symbol, name, decimals, reason, detail, ts, positions, orders) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (mint) DO UPDATE SET pool = excluded.pool, symbol = excluded.symbol, name = excluded.name, decimals = excluded.decimals, reason = excluded.reason, detail = excluded.detail, ts = excluded.ts,
+      positions = excluded.positions, orders = excluded.orders`)
+      .run(d.mint, d.pool, d.symbol, d.name, d.decimals, d.reason, d.detail, d.ts, d.positions, d.orders);
+  }
+  /** A re-listed market (its pool recovered and passed the listing checks again) is no longer delisted; its record is kept in the trade log's notes only. */
+  clearDelisted(mint: string) { this.db.prepare("DELETE FROM paper_delisted WHERE mint = ?").run(mint); }
+  /** The caller's voided positions since `sinceSec`, newest first. */
+  voidedPositions(wallet: string, sinceSec: number): TradeRow[] {
+    return (this.db.prepare("SELECT * FROM paper_trades WHERE wallet = ? AND kind = 'void' AND ts >= ? ORDER BY id DESC LIMIT 50").all(wallet, sinceSec) as Record<string, unknown>[]).map(this.tradeRow);
+  }
+  private delistedRow = (r: Record<string, unknown>): DelistedRow => ({
+    mint: String(r.mint), pool: String(r.pool), symbol: String(r.symbol), name: String(r.name), decimals: n(r.decimals), reason: r.reason as DelistReason, detail: String(r.detail), ts: n(r.ts),
+    positions: n(r.positions), orders: n(r.orders),
+  });
 
   // ---- trade log, events ----
   addTrade(t: Omit<TradeRow, "id">): number {

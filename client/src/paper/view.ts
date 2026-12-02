@@ -151,6 +151,9 @@ export function fundingLine(f: FundingInfo | null | undefined, riskLabel?: strin
 /** Trade log line for an auto-deleveraged position: the fill price is the mark. `usd` = the market is quoted in dollars (else the price is in SOL). */
 export const adlNote = (price: string, usd: boolean): string => `Auto-deleveraged at ${usd ? "$" : ""}${price}${usd ? "" : " SOL"} (market over its risk limit)`;
 
+/** Trade log line for a position voided because its market was delisted (pool drained, unusable or inactive): no price, zero profit or loss, margin and fees returned. The server's own note wins. */
+export const voidNote = (why?: string): string => why?.trim() || "Voided: the market was delisted. Closed with zero profit or loss, margin and fees returned.";
+
 // ---- formatting ---------------------------------------------------------------------------------------------------
 const n = (s: string | number | null | undefined): number => (s === null || s === undefined || s === "" ? NaN : Number(s));
 /** "1234.5" -> "1,234.50"; non-numbers show a dash. */

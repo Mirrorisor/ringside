@@ -24,7 +24,7 @@
  *             added and never dropped; a coin Hyperliquid marks isDelisted becomes reduce-only.
  */
 import { TwapRing, TWAP_WINDOW_MS } from "./twap.js";
-import type { HlInfo, PriceSource, SolUsd, TokenQuote } from "./prices.js";
+import type { DelistNotice, HlInfo, PriceSource, SolUsd, TokenQuote } from "./prices.js";
 
 export const HL_DEFAULT_URL = "https://api.hyperliquid.xyz/info";
 export const HL_ALWAYS = ["BTC", "ETH", "SOL"] as const;
@@ -284,6 +284,7 @@ export class WithHyperliquid implements PriceSource {
   }
   status(): unknown { return this.primary.status ? this.primary.status() : null; }
   evicted(): string[] { return this.primary.evicted ? this.primary.evicted() : []; }
+  delisted(): DelistNotice[] { return this.primary.delisted ? this.primary.delisted() : []; }
   hlStatus(): unknown { return this.hl.status(); }
 }
 

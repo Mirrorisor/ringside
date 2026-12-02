@@ -26,6 +26,19 @@
  *   PAPER_EXTERNAL_DISCOVERY 1: also list the top SOL-quoted pools from GeckoTerminal's free API (it only picks WHICH pools; prices always come from the RPC)
  *   PAPER_EXTERNAL_MIN_LIQ_USD  smallest pool liquidity discovery accepts (default 50000); PAPER_EXTERNAL_MIN_VOLUME_USD smallest 24h volume (default 100000); PAPER_EXTERNAL_MAX  most discovered pools (default 60, at most 200)
  *   PAPER_EXTERNAL_ONDEMAND_MAX  coins added by a user's search ("search any coin", resolve.ts) at once (default 100, 0 turns it off); PAPER_EXTERNAL_ONDEMAND_PER_WALLET_HOUR  new coins one wallet may add per hour (default 5)
+ *   PAPER_DELIST_LOW_LIQ_MIN (10)  PAPER_DELIST_BROKEN_MIN (15)  PAPER_DELIST_INACTIVE_HOURS (12)  PAPER_DELIST_BLOCK_HOURS (24)  how long an external pool must stay under the liquidity floor / unreadable / without a swap
+ *                            before it is delisted (its open positions voided: zero PnL, margin and fees returned), and how long it then stays off the list (docs/delisting.md)
+ *   PAPER_EXTERNAL_ONDEMAND_MIN_VOLUME_USD  smallest 24 h volume a searched coin needs to be added (default 1000; 0 = off)
+ *   PAPER_LIST_SUSTAIN_MIN (5)  a discovered pool is listed (and any pool tradable) only after its real SOL stayed at or over the floor on every read for this long (3 reads at least)
+ *   PAPER_EXTERNAL_MAX_DROP_PCT (80)  PAPER_EXTERNAL_DROP_WINDOW_HOURS (6)  real SOL down this much from its peak within the window = a rug in progress (delisted as drained); also refuses pools whose 24 h price fell this much
+ *   PAPER_EXTERNAL_MIN_POOL_AGE_HOURS (3)  PAPER_EXTERNAL_MAX_TURNOVER (100)  pools younger than this, or with 24 h volume over this many times their liquidity (GeckoTerminal's figures, when known), are not admitted (discovery and search)
+ *   TOKEN SAFETY (docs/token-safety.md; every one: 0 turns the check off):
+ *   PAPER_EXTERNAL_BLOCK_FREEZE (1)  PAPER_EXTERNAL_BLOCK_MINT_AUTH (1)  PAPER_EXTERNAL_BLOCK_TOKEN2022_RISK (1)  refuse a token whose mint has a freeze authority / a mint authority / a Token-2022 permanent delegate, transfer hook, non-transferable, default-frozen or pausable extension
+ *   PAPER_EXTERNAL_MAX_TRANSFER_FEE_BPS (100)  refuse a Token-2022 transfer fee above this (a sell tax)
+ *   PAPER_EXTERNAL_MAX_TOP_HOLDER_PCT (30)  PAPER_EXTERNAL_MAX_TOP10_PCT (80)  refuse a token where one real wallet / the ten largest hold more than this percent of the supply (pool vaults, programs, burn addresses excluded)
+ *   PAPER_EXTERNAL_SAFETY_RECHECK_MIN (10)  how often every listed pool's mint is read again; two unsafe reads in a row delist it (positions voided)
+ *   PAPER_EXTERNAL_ACTIVITY_MIN_TRADES (100)  PAPER_EXTERNAL_MIN_TRADERS (25)  PAPER_EXTERNAL_MIN_SELLER_PCT (5)  PAPER_EXTERNAL_MAX_BUY_SELL_RATIO (10)  PAPER_EXTERNAL_MAX_TRADES_PER_TRADER (50)  GeckoTerminal 24 h trading checks (honeypot / wash-trading signatures), only for pools with at least ACTIVITY_MIN_TRADES trades
+ *   PAPER_EXTERNAL_BLOCK_IMPERSONATORS (1)  refuse a token that reuses the name or ticker of a well-known one under another mint
  *   PAPER_HYPERLIQUID        0 turns the Hyperliquid markets off (default on): BTC, ETH, SOL and liquid memecoins priced from Hyperliquid's API (see hyperliquid.ts); HL_API_URL overrides the endpoint
  *   PAPER_HL_POLL_MS (5000)  PAPER_HL_MIN_VOLUME_USD (1000000)  PAPER_HL_MAX (30, BTC/ETH/SOL always)  PAPER_HL_CAP_BPS_OF_OI (10 = 0.1% of Hyperliquid's open interest per side)
  *   External markets run only on an RPC proven to be mainnet by its genesis hash; otherwise they are disabled with one log line.
@@ -39,7 +52,7 @@ import { parseSeasonDays, parseSeasonStart } from "./seasons.js";
 import { LAUNCH_PROGRAM } from "../graduation.js";
 import { MultiRpc, PassThroughLimiter, hostOf, rpcEntriesFromEnv, vetProviders } from "./multirpc.js";
 import { PriceCache, RpcPriceSource, RateLimiter, kitPaperRpc, type PaperRpc, type PriceSource } from "./prices.js";
-import { CompositePriceSource, ExternalPriceSource, discoverExternalPools, externalConfigFromEnv, externalGate, fetchJsonDefault, isPoolAddress, type FetchJson, type OnDemandRecord } from "./external.js";
+import { ADMIT_RULES, SAFETY_RULES, CompositePriceSource, DELIST_RULES, LISTING_RULES, ExternalPriceSource, discoverExternalPools, externalConfigFromEnv, externalGate, fetchJsonDefault, isPoolAddress, type FetchJson, type OnDemandRecord } from "./external.js";
 import { MarketResolver } from "./resolve.js";
 import { hlConfigFromEnv, withHyperliquid } from "./hyperliquid.js";
 import { TokenInfoService } from "./tokeninfo.js";
@@ -132,7 +145,7 @@ export function parseOnDemandRecords(raw: string | null | undefined): OnDemandRe
 }
 export const ONDEMAND_META_KEY = "external_ondemand";
 /** What `externalSource` can hand back besides the source: the pieces the service needs for "search any coin". */
-export interface ExternalHooks { ext?: ExternalPriceSource; resolver?: MarketResolver; store?: Pick<PaperStore, "exposedMints" | "openOrderMints" | "triggerMints" | "getMeta" | "setMeta">; fetchJson?: FetchJson; sleep?: (ms: number) => Promise<void> }
+export interface ExternalHooks { ext?: ExternalPriceSource; resolver?: MarketResolver; store?: Pick<PaperStore, "exposedMints" | "openOrderMints" | "triggerMints" | "getMeta" | "setMeta"> & Partial<Pick<PaperStore, "delistedList">>; fetchJson?: FetchJson; sleep?: (ms: number) => Promise<void> }
 
 export function externalSource(ringside: PriceSource, rpc: PaperRpc, limiter: RateLimiter, env: Record<string, string | undefined>, detected: Cluster, crankMs: number, log: (m: string) => void, pinned: string[] = [], hooks: ExternalHooks = {}): PriceSource {
   const cfg = externalConfigFromEnv(env, log);
@@ -140,17 +153,40 @@ export function externalSource(ringside: PriceSource, rpc: PaperRpc, limiter: Ra
   if (!gate.enabled) { if (gate.reason) log(gate.reason); return ringside; }
   const minLiqLamports = BigInt(Math.round(num(env, "PAPER_EXTERNAL_MIN_LIQ_SOL", 300) * 1e9)); // real SOL in the pool, read on chain (GeckoTerminal's figure is often 0)
   const onDemandMax = intIn(env, "PAPER_EXTERNAL_ONDEMAND_MAX", 100, 0, 200), st = hooks.store;
+  // Delisting (docs/delisting.md): how long a pool must stay drained / unreadable / without a swap before it is delisted, and how long it then stays off the list.
+  const delist = {
+    lowLiqMs: Math.max(60_000, num(env, "PAPER_DELIST_LOW_LIQ_MIN", DELIST_RULES.lowLiqMs / 60_000) * 60_000), brokenMs: Math.max(60_000, num(env, "PAPER_DELIST_BROKEN_MIN", DELIST_RULES.brokenMs / 60_000) * 60_000),
+    inactiveMs: Math.max(3_600_000, num(env, "PAPER_DELIST_INACTIVE_HOURS", DELIST_RULES.inactiveMs / 3_600_000) * 3_600_000), blockMs: Math.max(3_600_000, num(env, "PAPER_DELIST_BLOCK_HOURS", DELIST_RULES.blockMs / 3_600_000) * 3_600_000),
+  };
+  // Admission (docs/delisting.md): a discovered pool is listed only after its liquidity held for sustainMs; a fall of liqDropPct % from its peak within the window is a rug.
+  const admit = { sustainMs: Math.max(60_000, num(env, "PAPER_LIST_SUSTAIN_MIN", ADMIT_RULES.sustainMs / 60_000) * 60_000), liqDropPct: Math.min(99, Math.max(0, num(env, "PAPER_EXTERNAL_MAX_DROP_PCT", ADMIT_RULES.liqDropPct))),
+    liqDropWindowMs: Math.max(3_600_000, num(env, "PAPER_EXTERNAL_DROP_WINDOW_HOURS", ADMIT_RULES.liqDropWindowMs / 3_600_000) * 3_600_000) };
+  // Listing sanity from GeckoTerminal's figures (each skipped when the figure is missing): pool age, 24 h volume / liquidity, 24 h price crash.
+  const rules = { minAgeMs: Math.max(0, num(env, "PAPER_EXTERNAL_MIN_POOL_AGE_HOURS", LISTING_RULES.minAgeMs / 3_600_000) * 3_600_000), maxTurnover: Math.max(0, num(env, "PAPER_EXTERNAL_MAX_TURNOVER", LISTING_RULES.maxTurnover)), maxDropPct: Math.max(0, num(env, "PAPER_EXTERNAL_MAX_DROP_PCT", LISTING_RULES.maxDropPct)),
+    activityMinTrades: Math.max(0, num(env, "PAPER_EXTERNAL_ACTIVITY_MIN_TRADES", LISTING_RULES.activityMinTrades)), minTraders: Math.max(0, num(env, "PAPER_EXTERNAL_MIN_TRADERS", LISTING_RULES.minTraders)),
+    minSellerPct: Math.max(0, num(env, "PAPER_EXTERNAL_MIN_SELLER_PCT", LISTING_RULES.minSellerPct)), maxBuySellRatio: Math.max(0, num(env, "PAPER_EXTERNAL_MAX_BUY_SELL_RATIO", LISTING_RULES.maxBuySellRatio)),
+    maxTradesPerTrader: Math.max(0, num(env, "PAPER_EXTERNAL_MAX_TRADES_PER_TRADER", LISTING_RULES.maxTradesPerTrader)), blockImpersonators: Math.max(0, num(env, "PAPER_EXTERNAL_BLOCK_IMPERSONATORS", LISTING_RULES.blockImpersonators)) };
+  // Token safety (docs/token-safety.md): the mint's authorities and Token-2022 extensions, holder concentration, and how often listed pools are re-checked.
+  const safety = {
+    blockFreeze: Math.max(0, num(env, "PAPER_EXTERNAL_BLOCK_FREEZE", SAFETY_RULES.blockFreeze)), blockMintAuthority: Math.max(0, num(env, "PAPER_EXTERNAL_BLOCK_MINT_AUTH", SAFETY_RULES.blockMintAuthority)),
+    blockDangerousExtensions: Math.max(0, num(env, "PAPER_EXTERNAL_BLOCK_TOKEN2022_RISK", SAFETY_RULES.blockDangerousExtensions)), maxTransferFeeBps: Math.max(0, num(env, "PAPER_EXTERNAL_MAX_TRANSFER_FEE_BPS", SAFETY_RULES.maxTransferFeeBps)),
+    maxTopHolderPct: Math.max(0, num(env, "PAPER_EXTERNAL_MAX_TOP_HOLDER_PCT", SAFETY_RULES.maxTopHolderPct)), maxTop10Pct: Math.max(0, num(env, "PAPER_EXTERNAL_MAX_TOP10_PCT", SAFETY_RULES.maxTop10Pct)),
+    recheckMs: Math.max(0, num(env, "PAPER_EXTERNAL_SAFETY_RECHECK_MIN", SAFETY_RULES.recheckMs / 60_000)) * 60_000 };
   const ext = new ExternalPriceSource({
-    rpc, limiter, crankMs: Math.max(1_000, crankMs), max: cfg.max, log, minLiqLamports, onDemandMax,
+    delist, admit, safety, rpc, limiter, crankMs: Math.max(1_000, crankMs), max: cfg.max, log, minLiqLamports, onDemandMax,
     exposure: st ? () => [...st.exposedMints(), ...st.openOrderMints(), ...st.triggerMints()] : undefined,
     onDemandChange: st ? (list) => st.setMeta(ONDEMAND_META_KEY, JSON.stringify(list)) : undefined,
-    discover: cfg.discovery ? () => discoverExternalPools({ minLiqUsd: cfg.minLiqUsd, minVolumeUsd: num(env, "PAPER_EXTERNAL_MIN_VOLUME_USD", 100_000), max: cfg.max, log }) : undefined,
+    discover: cfg.discovery ? () => discoverExternalPools({ minLiqUsd: cfg.minLiqUsd, minVolumeUsd: num(env, "PAPER_EXTERNAL_MIN_VOLUME_USD", 100_000), max: cfg.max, rules, log }) : undefined,
   });
+  if (st?.delistedList) { // pools delisted in the last blockMs stay blocked across a restart
+    const blockMs = delist.blockMs;
+    ext.restoreBlocked(st.delistedList(500).map((d) => ({ pool: d.pool, untilMs: d.ts * 1000 + blockMs })).filter((b) => b.untilMs > Date.now()));
+  }
   ext.addPools(cfg.pools.map((pool) => ({ pool })), true);
-  if (pinned.length) { const n = ext.addPools(pinned.map((pool) => ({ pool })), true); log(`[paper] external: ${n} pool(s) re-added because someone still holds a position, order or trigger there`); }
+  if (pinned.length) { const n = ext.addPinned(pinned.map((pool) => ({ pool }))); log(`[paper] external: ${n} pool(s) re-added because someone still holds a position, order or trigger there`); }
   if (onDemandMax > 0) {
     if (st) { const n = ext.restoreOnDemand(parseOnDemandRecords(st.getMeta(ONDEMAND_META_KEY))); if (n) log(`[paper] external: ${n} on-demand pool(s) restored`); }
-    hooks.resolver = new MarketResolver({ ext, fetchJson: hooks.fetchJson ?? fetchJsonDefault, sleep: hooks.sleep, minLiqLamports, maxPerWalletPerHour: intIn(env, "PAPER_EXTERNAL_ONDEMAND_PER_WALLET_HOUR", 5, 1, 1000), log });
+    hooks.resolver = new MarketResolver({ ext, fetchJson: hooks.fetchJson ?? fetchJsonDefault, sleep: hooks.sleep, minLiqLamports, minVolumeUsd: num(env, "PAPER_EXTERNAL_ONDEMAND_MIN_VOLUME_USD", 1_000), rules, maxPerWalletPerHour: intIn(env, "PAPER_EXTERNAL_ONDEMAND_PER_WALLET_HOUR", 5, 1, 1000), log });
   }
   hooks.ext = ext;
   log(`[paper] EXTERNAL markets on (simulation, real pool prices read over RPC): ${cfg.pools.length} configured pool(s)${cfg.discovery ? `, discovery on (min liquidity $${cfg.minLiqUsd}, max ${cfg.max})` : ""}${onDemandMax > 0 ? `, search-any-coin on (up to ${onDemandMax})` : ""}`);
