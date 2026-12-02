@@ -257,7 +257,7 @@ export class PaperService {
   // ---- volatility overlay ----
   /**
    * The risk assessment of a market now (null with PAPER_VOL_RISK=0): the 1-minute closes of its recorded mark (history.ts) up to the current minute, the live
-   * spot as the current minute's close, and the pool's age (a Ringside curve's own creation time; an external pool's first recorded candle; none for Hyperliquid).
+   * spot as the current minute's close, and the pool's age (a Ringside curve's own creation time; an external pool's creation time from GeckoTerminal, if known; none for Hyperliquid).
    * Nothing after "now" is read. See volrisk.ts and docs/vol-risk.md.
    */
   private assess(q: CachedQuote, tier: number): RiskAssessment | null {
@@ -275,10 +275,10 @@ export class PaperService {
     const t = q.quote;
     if (t.hl) return null;
     if (!t.external && t.createdTs > 0n) return Math.max(0, (now / 1000 - Number(t.createdTs)) / 60);
-    const first = this.history.firstT(t.mint, 1);
-    if (first === null) return null; // never recorded yet (the crank records every market within one tick, and a new pool is still warming up): age unknown
-    if (now - first >= DAY_MS - 60 * MINUTE_MS) { const f15 = this.history.firstT(t.mint, 15); return Math.max(0, (now - (f15 ?? first)) / 60_000); } // the 24 h ring is full: the 7 d ring knows the older start
-    return Math.max(0, (now - first) / 60_000);
+    // An external pool's age is its REAL creation time (GeckoTerminal pool_created_at). Our own first recorded candle is not used: it is when WE
+    // started tracking the pool, which made every newly tracked (often long-established) coin look young for a day. Unknown: no age floor.
+    const c = t.external?.createdMs;
+    return c && c <= now ? (now - c) / 60_000 : null;
   }
   /** The view the engine prices an order from: the cached one plus the overlay's override when the market is at risk level 1 or more. */
   private viewOf(q: CachedQuote, tier: number): PriceView {
