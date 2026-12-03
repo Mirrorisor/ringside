@@ -64,6 +64,8 @@ struct Env {
     insurance: Pubkey,
     migration: Pubkey,
     usdc_mint: Keypair,
+    /// Slots the Clock sysvar runs ahead of the bank (`skip_clock_slots`).
+    slot_skew: u64,
 }
 
 async fn setup() -> Env {
@@ -81,7 +83,7 @@ async fn setup() -> Env {
         pt.add_account(program_data_of(id), program_data_account(Some(authority.pubkey())));
     }
     let ctx = pt.start_with_context().await;
-    Env { ctx, authority, fee_recipient, insurance, migration, usdc_mint: Keypair::new() }
+    Env { ctx, authority, fee_recipient, insurance, migration, usdc_mint: Keypair::new(), slot_skew: 0 }
 }
 
 impl Env {
@@ -107,6 +109,18 @@ impl Env {
     async fn warp(&mut self, slots: u64) {
         let now = self.ctx.banks_client.get_root_slot().await.unwrap();
         self.ctx.warp_to_slot(now + slots).unwrap();
+        if self.slot_skew > 0 {
+            let mut clock: solana_sdk::clock::Clock = self.ctx.banks_client.get_sysvar().await.unwrap();
+            clock.slot += self.slot_skew;
+            self.ctx.set_sysvar(&clock);
+        }
+    }
+
+    /// Runs the Clock sysvar's slot `slots` ahead from now on (every later `warp` keeps the skew). Cheaper than `warp` for
+    /// long jumps when many accounts have been written: the bank trips over open files.
+    async fn skip_clock_slots(&mut self, slots: u64) {
+        self.slot_skew += slots;
+        self.warp(1).await;
     }
 
     async fn advance_clock(&mut self, seconds: i64) {
@@ -1676,7 +1690,7 @@ async fn resize_market_grows_old_account_and_is_noop_on_new_one() {
 
     // Old layout (before `pool`, `grad_price_q64` and the volume window were appended): Market has no slack, so it no longer
     // deserializes until resized.
-    l.env.shrink_account(market, 113).await;
+    l.env.shrink_account(market, 121).await;
     let short = l.env.ctx.banks_client.get_account(market).await.unwrap().unwrap();
     assert!(perps::Market::try_deserialize(&mut short.data.as_slice()).is_err(), "old-size market cannot be read");
     l.env.warp(1).await;
@@ -1684,8 +1698,8 @@ async fn resize_market_grows_old_account_and_is_noop_on_new_one() {
     let grown = l.env.ctx.banks_client.get_account(market).await.unwrap().unwrap();
     assert_eq!(grown.data.len(), full_len);
     assert_eq!(grown.lamports, lamports_new, "payer funded the rent for the extra bytes");
-    assert_eq!(&grown.data[..full_len - 113], &short.data[..]);
-    assert_eq!(&grown.data[full_len - 113..], &[0u8; 113]);
+    assert_eq!(&grown.data[..full_len - 121], &short.data[..]);
+    assert_eq!(&grown.data[full_len - 121..], &[0u8; 121]);
     let after: perps::Market = l.env.get(market).await;
     assert_eq!(after.pool, Pubkey::default(), "new field reads zero: no stored pool");
     assert_eq!((after.grad_price_q64, after.vol_snap_slot, after.vol_snap_fees), (0, 0, 0), "the later fields read zero too");
@@ -1703,7 +1717,7 @@ async fn resize_market_grows_old_account_and_is_noop_on_new_one() {
     assert_eq!(custom_error(e), anchor_lang::error::ErrorCode::AccountDiscriminatorMismatch as u32);
     let fake = Pubkey::new_unique();
     let mut copy = l.env.ctx.banks_client.get_account(market).await.unwrap().unwrap();
-    copy.data.truncate(full_len - 113);
+    copy.data.truncate(full_len - 121);
     l.env.ctx.set_account(&fake, &solana_sdk::account::AccountSharedData::from(copy));
     let e = l.env.send(&[resize_market_ix(payer, fake)], &[]).await.unwrap_err();
     assert_eq!(custom_error(e), anchor_lang::error::ErrorCode::ConstraintSeeds as u32);
@@ -3229,7 +3243,7 @@ async fn hardening_same_slot_spot_move_cannot_liquidate_a_healthy_position() {
 async fn hardening_stale_upnl_snapshot_blocks_lp_deposit_and_withdrawal_completion() {
     let (mut l, fx) = perps_market().await; // $8 long open: market.upnl_slot was set by the fill
     let (admin, lp) = (l.env.authority.insecure_clone(), fx.lp.insecure_clone());
-    let (missing, stale, bad) = (perr(perps::PerpsError::MarketsMissing), perr(perps::PerpsError::StaleSnapshot), perr(perps::PerpsError::BadMarketAccount));
+    let (stale, bad) = (perr(perps::PerpsError::StaleSnapshot), perr(perps::PerpsError::BadMarketAccount));
     let (v0, m0): (perps::Vault, perps::Market) = (l.env.get(fx.vault).await, l.env.get(fx.market).await);
     assert_eq!((v0.oi_markets, m0.oi_counted), (1, true));
     let big = l.env.usdc_account(&admin.pubkey(), 3_000 * USDC).await;
@@ -3239,9 +3253,10 @@ async fn hardening_stale_upnl_snapshot_blocks_lp_deposit_and_withdrawal_completi
         ix
     };
 
-    // The caller must name every market with open interest, once each, and only markets.
+    // Without a checkpoint and without markets there is nothing to price off; with markets the caller
+    // must name every market with open interest, once each, and only markets.
     l.env.warp(1).await;
-    assert_eq!(custom_error(l.env.send(&[dep(&[])], &[&admin]).await.unwrap_err()), missing, "market omitted");
+    assert_eq!(custom_error(l.env.send(&[dep(&[])], &[&admin]).await.unwrap_err()), perr(perps::PerpsError::StaleCheckpoint), "no checkpoint, no markets");
     l.env.warp(1).await;
     assert_eq!(custom_error(l.env.send(&[dep(&[fx.market, fx.market])], &[&admin]).await.unwrap_err()), bad, "same market twice");
     l.env.warp(1).await;
@@ -3268,6 +3283,178 @@ async fn hardening_stale_upnl_snapshot_blocks_lp_deposit_and_withdrawal_completi
     l.env.send(&[dep(&[fx.market])], &[&admin]).await.unwrap();
     l.env.warp(1).await;
     l.env.send(&[done], &[&lp]).await.unwrap();
+}
+
+// --- Hardening: the unrealised-profit checkpoint (LP exits never need every market) ----
+
+/// `checkpoint_upnl` over `groups` of (market, curve) for Tier 0 markets.
+fn checkpoint_ix(vault: Pubkey, start: bool, groups: &[(Pubkey, Pubkey)]) -> Instruction {
+    let mut accounts = perps::accounts::CheckpointUpnl { vault }.to_account_metas(None);
+    for (m, c) in groups {
+        accounts.push(solana_sdk::instruction::AccountMeta::new(*m, false));
+        accounts.push(solana_sdk::instruction::AccountMeta::new_readonly(*c, false));
+    }
+    Instruction { program_id: perps::ID, accounts, data: perps::instruction::CheckpointUpnl { start }.data() }
+}
+
+/// Copies the market and its curve to `n - 1` new keys (each market with its own curve, as in life), so that
+/// `n` markets have open interest, and sets the vault's counter to match. Returns all (market, curve) pairs.
+async fn many_markets(l: &mut Launched, fx: &PerpsFx, n: usize) -> Vec<(Pubkey, Pubkey)> {
+    let mut out = vec![(fx.market, l.curve)];
+    let (market_acc, curve_acc) = (
+        l.env.ctx.banks_client.get_account(fx.market).await.unwrap().unwrap(),
+        l.env.ctx.banks_client.get_account(l.curve).await.unwrap().unwrap(),
+    );
+    for _ in 1..n {
+        let (mk, ck) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let mut m = market_acc.clone();
+        let mut mm = perps::Market::try_deserialize(&mut m.data.as_slice()).unwrap();
+        mm.curve = ck;
+        m.data.clear();
+        mm.try_serialize(&mut m.data).unwrap();
+        l.env.ctx.set_account(&mk, &solana_sdk::account::AccountSharedData::from(m));
+        l.env.ctx.set_account(&ck, &solana_sdk::account::AccountSharedData::from(curve_acc.clone()));
+        out.push((mk, ck));
+    }
+    edit::<perps::Vault>(&mut l.env, fx.vault, |v| v.oi_markets = n as u32).await;
+    out
+}
+
+async fn send_checkpoint(l: &mut Launched, fx: &PerpsFx, start: bool, groups: &[(Pubkey, Pubkey)]) -> Result<(), u32> {
+    l.env.warp(1).await;
+    l.env.send(&[checkpoint_ix(fx.vault, start, groups)], &[]).await.map_err(custom_error)
+}
+
+#[tokio::test]
+async fn checkpoint_lets_lps_exit_with_sixty_markets_open_and_refuses_a_stale_one() {
+    let (mut l, fx) = perps_market().await;
+    let lp = fx.lp.insecure_clone();
+    let markets = many_markets(&mut l, &fx, 60).await;
+    let stale = perr(perps::PerpsError::StaleCheckpoint);
+    let part = (l.env.get::<perps::LpAccount>(fx.lp_acc).await).shares / 100;
+    l.env.send(&[request_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), part)], &[&lp]).await.unwrap();
+    l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
+    let done = complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc);
+
+    // No checkpoint yet: the exit is refused, and nobody has to (or could) pass 60 markets.
+    l.env.warp(1).await;
+    assert_eq!(custom_error(l.env.send(&[done.clone()], &[&lp]).await.unwrap_err()), stale);
+
+    // Sweep in batches of ten (six transactions). Until the last one lands the exit stays refused.
+    for (i, batch) in markets.chunks(10).enumerate() {
+        send_checkpoint(&mut l, &fx, i == 0, batch).await.unwrap();
+        let v: perps::Vault = l.env.get(fx.vault).await;
+        assert_eq!(v.checkpoint_count as usize, (i + 1) * 10);
+        if i == 0 || i == 4 {
+            assert_eq!(v.upnl_checked_slot, 0);
+            l.env.warp(1).await;
+            assert_eq!(custom_error(l.env.send(&[done.clone()], &[&lp]).await.unwrap_err()), stale, "sweep incomplete after batch {i}");
+        }
+    }
+    let v: perps::Vault = l.env.get(fx.vault).await;
+    assert_eq!((v.upnl_checked_slot, v.oi_markets), (v.checkpoint_epoch_slot, 60));
+    for (m, _) in &markets {
+        let m: perps::Market = l.env.get(*m).await;
+        assert_eq!((m.checkpoint_epoch, m.upnl_slot >= v.checkpoint_epoch_slot), (v.checkpoint_epoch_slot, true));
+    }
+    l.env.warp(1).await;
+    let usdc_before = l.env.token_balance(fx.lp_usdc).await;
+    l.env.send(&[done.clone()], &[&lp]).await.unwrap();
+    assert!(l.env.token_balance(fx.lp_usdc).await > usdc_before, "the withdrawal was paid");
+
+    // A deposit works under the same checkpoint, with no market passed either.
+    let admin = l.env.authority.insecure_clone();
+    let big = l.env.usdc_account(&admin.pubkey(), 3_000 * USDC).await;
+    l.env.warp(1).await;
+    l.env.send(&[deposit_ix(fx.vault, fx.vault_usdc, admin.pubkey(), big, 100 * USDC)], &[&admin]).await.unwrap();
+}
+
+#[tokio::test]
+async fn checkpoint_older_than_one_window_is_refused_until_a_new_sweep_completes() {
+    let (mut l, fx) = perps_market().await;
+    let markets = many_markets(&mut l, &fx, 3).await;
+    let admin = l.env.authority.insecure_clone();
+    let big = l.env.usdc_account(&admin.pubkey(), 3_000 * USDC).await;
+    let dep = deposit_ix(fx.vault, fx.vault_usdc, admin.pubkey(), big, 100 * USDC);
+    send_checkpoint(&mut l, &fx, true, &markets).await.unwrap();
+    let epoch = (l.env.get::<perps::Vault>(fx.vault).await).checkpoint_epoch_slot;
+    l.env.warp(1).await;
+    l.env.send(&[dep.clone()], &[&admin]).await.unwrap(); // within the window
+    l.env.skip_clock_slots(perps::UPNL_MAX_AGE_SLOTS + 50).await;
+    assert_eq!(custom_error(l.env.send(&[dep.clone()], &[&admin]).await.unwrap_err()), perr(perps::PerpsError::StaleCheckpoint));
+    // The old sweep is past its age, so the next batch begins a new one even without `start`.
+    send_checkpoint(&mut l, &fx, false, &markets[..2]).await.unwrap();
+    let v: perps::Vault = l.env.get(fx.vault).await;
+    assert!(v.checkpoint_epoch_slot > epoch);
+    assert_eq!((v.checkpoint_count, v.upnl_checked_slot), (2, epoch), "partial: still the old, stale checkpoint");
+    l.env.warp(1).await;
+    assert_eq!(custom_error(l.env.send(&[dep.clone()], &[&admin]).await.unwrap_err()), perr(perps::PerpsError::StaleCheckpoint));
+    send_checkpoint(&mut l, &fx, false, &markets[2..]).await.unwrap();
+    l.env.warp(1).await;
+    l.env.send(&[dep], &[&admin]).await.unwrap();
+}
+
+#[tokio::test]
+async fn checkpoint_is_not_complete_while_a_market_that_gained_open_interest_mid_sweep_is_unrefreshed() {
+    let (mut l, fx) = perps_market().await;
+    let lp = fx.lp.insecure_clone();
+    let markets = many_markets(&mut l, &fx, 60).await;
+    let late = markets[3].0; // refreshed in the first batch while flat, then it opens
+    edit::<perps::Market>(&mut l.env, late, |m| { m.oi_long = 0; m.oi_counted = false; m.units_long = 0; m.open_positions = 0; }).await;
+    edit::<perps::Vault>(&mut l.env, fx.vault, |v| v.oi_markets = 59).await;
+    let part = (l.env.get::<perps::LpAccount>(fx.lp_acc).await).shares / 100;
+    l.env.send(&[request_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), part)], &[&lp]).await.unwrap();
+    l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
+    let done = complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc);
+
+    send_checkpoint(&mut l, &fx, true, &markets[..10]).await.unwrap();
+    assert_eq!((l.env.get::<perps::Vault>(fx.vault).await).checkpoint_count, 9, "the flat market is refreshed but not counted");
+    // The market opens (as an execute_order would: counted in oi_markets, snapshot refreshed at the open).
+    edit::<perps::Market>(&mut l.env, late, |m| { m.oi_long = 5 * USDC; m.oi_counted = true; }).await;
+    edit::<perps::Vault>(&mut l.env, fx.vault, |v| v.oi_markets = 60).await;
+    for batch in markets[10..].chunks(10) {
+        send_checkpoint(&mut l, &fx, false, batch).await.unwrap();
+    }
+    let v: perps::Vault = l.env.get(fx.vault).await;
+    assert_eq!((v.checkpoint_count, v.oi_markets, v.upnl_checked_slot), (59, 60, 0), "59 of 60 active markets refreshed: not complete");
+    l.env.warp(1).await;
+    assert_eq!(custom_error(l.env.send(&[done.clone()], &[&lp]).await.unwrap_err()), perr(perps::PerpsError::StaleCheckpoint));
+    // Refreshing it completes the sweep.
+    send_checkpoint(&mut l, &fx, false, &markets[3..4]).await.unwrap();
+    let v: perps::Vault = l.env.get(fx.vault).await;
+    assert_eq!((v.checkpoint_count, v.upnl_checked_slot == v.checkpoint_epoch_slot && v.upnl_checked_slot > 0), (60, true));
+    l.env.warp(1).await;
+    l.env.send(&[done], &[&lp]).await.unwrap();
+}
+
+#[tokio::test]
+async fn checkpoint_refuses_duplicates_and_accounts_that_are_not_ringside_markets() {
+    let (mut l, fx) = perps_market().await;
+    let markets = many_markets(&mut l, &fx, 3).await;
+    let bad = perr(perps::PerpsError::BadMarketAccount);
+    let usdc_mint = l.env.usdc_mint.pubkey();
+    let (m0, c0) = markets[0];
+    let (m1, c1) = markets[1];
+    let slot0 = (l.env.get::<perps::Vault>(fx.vault).await).checkpoint_epoch_slot;
+    assert_eq!(slot0, 0);
+    assert_eq!(send_checkpoint(&mut l, &fx, true, &[]).await.unwrap_err(), bad, "an empty batch");
+    assert_eq!(send_checkpoint(&mut l, &fx, true, &[(m0, c0), (m1, c1), (m0, c0)]).await.unwrap_err(), bad, "the same market twice");
+    assert_eq!(send_checkpoint(&mut l, &fx, true, &[(m0, c0), (m1, c0)]).await.unwrap_err(), bad, "a market with another market's curve");
+    assert_eq!(send_checkpoint(&mut l, &fx, true, &[(fx.vault, c0)]).await.unwrap_err(), bad, "a Ringside account that is not a market");
+    assert_eq!(send_checkpoint(&mut l, &fx, true, &[(usdc_mint, c0)]).await.unwrap_err(), bad, "an account of another program");
+    assert_eq!(send_checkpoint(&mut l, &fx, true, &[(fx.lp_usdc, c0)]).await.unwrap_err(), bad, "a token account");
+    assert_eq!(send_checkpoint(&mut l, &fx, true, &[(m0, fx.vault)]).await.unwrap_err(), bad, "a curve that is not a launch account");
+    // A read-only market cannot be refreshed.
+    let mut ix = checkpoint_ix(fx.vault, true, &[(m0, c0)]);
+    ix.accounts[1].is_writable = false;
+    l.env.warp(1).await;
+    assert_eq!(custom_error(l.env.send(&[ix], &[]).await.unwrap_err()), bad, "market passed read-only");
+    // A failed batch changes nothing, and a valid one still works afterwards.
+    let v: perps::Vault = l.env.get(fx.vault).await;
+    assert_eq!((v.checkpoint_epoch_slot, v.checkpoint_count, v.upnl_checked_slot), (0, 0, 0));
+    send_checkpoint(&mut l, &fx, true, &markets).await.unwrap();
+    let v: perps::Vault = l.env.get(fx.vault).await;
+    assert_eq!((v.checkpoint_count, v.oi_markets, v.upnl_checked_slot == v.checkpoint_epoch_slot), (3, 3, true));
 }
 
 // --- Hardening: volatility guard on new risk (on-chain subset of the paper overlay) --

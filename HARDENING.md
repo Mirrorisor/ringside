@@ -8,7 +8,7 @@ Inputs: `/workspace/ringside-review/REVIEW.md` (findings 1-9) and `/workspace/ri
 
 | # | Fix | Commit | Status |
 |---|-----|--------|--------|
-| prep | Append `Vault.net_oi_total/unrealised_profit`, `Market.open_positions/units_long/units_short/upnl_snap`; `resize_vault`; resize script updated (market 336 B, vault 174 B) | `2a8dadb` | done |
+| prep | Append `Vault.net_oi_total/unrealised_profit`, `Market.open_positions/units_long/units_short/upnl_snap`; `resize_vault`; resize script updated (market 336 B, vault 174 B; now 393 / 198, see finding 2) | `2a8dadb` | done |
 | a | OI cap = min(pool cap, 5% of LP assets) (`LP_OI_CAP_BPS`) | `68a449e` | done |
 | d | LP assets deduct traders' unrealised profit (O(1) per-market aggregates) | `4977d25` | done, debit side only (see gaps) |
 | e | LP withdrawal refused if remaining LP assets < 2x vault net OI (`OiUtilization`); opens that add net exposure obey the same vault-wide limit | `a9c11ab` | done |
@@ -92,22 +92,39 @@ on the curve in the SAME transaction, nor by a deep dump already landed; a posit
 `lp_assets` was wrong and shares were priced off it. Now:
 
 * `Market.upnl_slot` (set by every `refresh_upnl`), `Market.oi_counted` and `Vault.oi_markets` (number of markets with open interest, kept by `sync_position`) are appended.
-* `deposit_liquidity`, `withdraw_liquidity` (completion), `deposit_to_treasury` and `compound_protocol_fees` (every instruction that mints or redeems shares at the NAV)
-  take EVERY market with open interest as remaining accounts, once each (`check_upnl_fresh`). They fail with `MarketsMissing` (count differs from `Vault.oi_markets`), `BadMarketAccount`
-  (not a market, or duplicated) or `StaleSnapshot` (a market with open interest was last refreshed more than `UPNL_MAX_AGE_SLOTS` = 750 slots, one TWAP window, ago).
+* `deposit_liquidity`, `withdraw_liquidity` (completion), `deposit_to_treasury` and `compound_protocol_fees` (every instruction that mints or redeems shares at the NAV) require a fresh
+  CHECKPOINT: `slot - Vault.upnl_checked_slot <= UPNL_MAX_AGE_SLOTS` (750 slots, one TWAP window), else `StaleCheckpoint`. They are passed no markets. (A caller that passes every market with open
+  interest as remaining accounts still gets the older direct check, `check_upnl_fresh`: `MarketsMissing` / `BadMarketAccount` / `StaleSnapshot`. It is optional; nobody has to.)
   `request_withdrawal` is not gated: it only records a price, and completion pays the LOWER of that and the completion price.
-* Why remaining accounts and not a vault-level "oldest slot": the oldest of N snapshots cannot be maintained incrementally, and "the keeper cranks all markets in one transaction" cannot be checked on chain.
-* Keeper (`client/src/keeper.ts`): it already cranks every market about once a minute (5x inside the bound); `compoundFees` now passes `lpFreshnessAccounts(markets)`. Any UI or script that
-  deposits or completes a withdrawal must pass the same list (exported helper `lpFreshnessAccounts`). The bound is satisfied only while the keeper runs: with it down, LP deposits and withdrawals pause (exits are delayed, not lost; positions can still be closed).
+* Why a checkpoint and not "pass every market" (the first version of this fix): anyone can open dust positions in many markets, so the list of active markets outgrew a transaction and
+  blocked every LP exit. The checkpoint moves that work into batches over many transactions that anyone can send.
+* `checkpoint_upnl(start)` is permissionless. Its remaining accounts are one group per market (no market twice): `[market (writable), curve]`, plus the four pool accounts for a graduated
+  market, the same accounts `crank_funding` takes. Each market gets the full `crank_funding` refresh (shared `crank_market`: funding, band, TWAP mark, `refresh_upnl`, vol reference), so the
+  snapshot is real, not a slot stamp. Accounts are validated (Ringside-owned and decodable as a `Market`, writable, not repeated, curve matches, pool accounts checked as in `crank_funding`);
+  anything else is `BadMarketAccount` / `BadPool` and the whole batch reverts.
+* Sweep state: `Vault.checkpoint_epoch_slot` (start of the current sweep, 0 = none), `Vault.checkpoint_count`, `Vault.upnl_checked_slot` (start of the newest COMPLETE sweep) and
+  `Market.checkpoint_epoch` (the sweep that last counted the market). **Invariant:** `checkpoint_count` is the number of markets with `oi_counted` whose `checkpoint_epoch` equals the sweep's
+  epoch, i.e. that were refreshed by this sweep. A refresh counts a market once (only when it is active and its stamp differs); a market that loses its open interest is uncounted and its stamp
+  cleared in `sync_position`, so one that gains (or regains) open interest mid-sweep counts only after it is refreshed; a new sweep resets the count (epochs are distinct slots, so old stamps never
+  match). `Vault.oi_markets` is the number of `oi_counted` markets, so `checkpoint_count == oi_markets` means every active market was refreshed at or after the epoch, and only then
+  `upnl_checked_slot` moves to the epoch (the OLDEST refresh in the sweep; it never moves backwards). A market that opens after completion is refreshed by its opening fill. When in doubt the sweep
+  stays incomplete and the keeper (or anyone) runs another batch.
+* A new sweep starts when there is none, when the current one is older than `UPNL_MAX_AGE_SLOTS`, or on `start = true` once the current one is at least `SWEEP_RESTART_SLOTS` (187) old. The last rule is
+  anti-griefing: otherwise anyone could pass `start = true` every slot and keep resetting a sweep the keeper is half-way through. A restart in the epoch's own slot is a no-op.
+* Keeper (`client/src/keeper.ts`): every two minutes (inside half the window) `checkpointSweep` re-reads the markets, runs `checkpoint_upnl` over those with open interest in batches of at most
+  8 markets and 24 accounts (a Tier 0 market is 2 accounts, a graduated one 6; no lookup table needed), the first with `start = true`, requests 1.4M compute units per batch, and sweeps once more if a
+  market gained open interest meanwhile. `compoundFees` sweeps first when the checkpoint is stale. LP and treasury helpers pass no markets. The keeper's own per-market `crank_funding` stays (funding for
+  idle markets). With the keeper down the checkpoint expires after one window and LP deposits and withdrawal completions pause until someone sweeps (exits are delayed, not lost; positions can still be closed).
 
-Migration: markets grow from 336 to 345 bytes, the vault from 174 to 178 (`resize_market`, `resize_vault`; `client/scripts/resize-accounts.ts` updated, Rust size pins updated, IDL regenerated).
-`oi_markets` starts at 0 on a resized vault, so a market that already holds open interest is not counted and would make every LP call fail with `MarketsMissing` (fails closed).
-As before: close positions (or redeploy) before upgrading a market that has open interest.
-Trade-off: the transaction carries one account per market with open interest (about 360 bytes of account data each is NOT in the tx; only a 32-byte key plus the loaded size); with many active markets use a lookup table.
+Migration: markets grow to 393 bytes and the vault to 198 (`resize_market`, `resize_vault`; `client/scripts/resize-accounts.ts` and the Rust size pins updated, IDL regenerated). Every market must be
+resized before it can be swept (an undecodable market fails its batch). `oi_markets` starts at 0 on a resized vault, so a market that already holds open interest is not counted (fails closed for
+the direct check; the checkpoint counts only what `oi_markets` counts). As before: close positions (or redeploy) before upgrading a market that has open interest.
 
-Tests: `hardening_stale_upnl_snapshot_blocks_lp_deposit_and_withdrawal_completion` (native flow: omitted / duplicated / non-market account refused, fresh allowed, a winner appears while the keeper is
-down and a deposit and a withdrawal completion are refused after one window, a crank makes both succeed at the lower NAV); Rust units for the `oi_markets` counter and `upnl_slot`;
-`lpFreshnessAccounts` and the `hasOi` decoder in the client tests.
+Tests: native flow `checkpoint_lets_lps_exit_with_sixty_markets_open_and_refuses_a_stale_one` (60 markets with open interest: exit refused with no checkpoint and after 5 of 6 batches of ten, works after
+the sixth; deposit too), `checkpoint_older_than_one_window_is_refused_until_a_new_sweep_completes`, `checkpoint_is_not_complete_while_a_market_that_gained_open_interest_mid_sweep_is_unrefreshed`,
+`checkpoint_refuses_duplicates_and_accounts_that_are_not_ringside_markets` (empty batch, duplicate, wrong curve, vault / token / foreign accounts, read-only market; a failed batch changes nothing),
+and the older `hardening_stale_upnl_snapshot_blocks_lp_deposit_and_withdrawal_completion` (direct path). Rust units for the sweep (`sweep_begin/note/finish`: once-per-sweep counting, oldest refresh
+wins, OI lost or gained mid-sweep, restart rules) and the `oi_markets` counter; `checkpointBatches` and the vault layout offsets in the client tests.
 
 ### 3. LOW: the volatility level no longer reads spot (option c variant: TWAP against a TWAP reference)
 

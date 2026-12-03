@@ -31,10 +31,10 @@ import { clusterOf } from "../src/cluster.js";
 /** Set in main() from the RPC's genesis hash (NETWORK may name the cluster when the RPC cannot be identified). */
 let LAUNCH!: PublicKey;
 let PERPS!: PublicKey;
-/** 8 + INIT_SPACE (Curve with creator_fees_locked, Market with pool, grad_price_q64, vol_snap_slot, vol_snap_fees, open_positions, units_*, upnl_snap; Vault with net_oi_total, unrealised_profit, oi_markets; Market also upnl_slot, oi_counted, vol_ref_q64, vol_ref_slot, vol_prev_q64). Rust unit tests pin these numbers: keep them in step. */
+/** 8 + INIT_SPACE (Curve with creator_fees_locked, Market with pool, grad_price_q64, vol_snap_slot, vol_snap_fees, open_positions, units_*, upnl_snap; Vault with net_oi_total, unrealised_profit, oi_markets, checkpoint_epoch_slot, checkpoint_count, upnl_checked_slot; Market also upnl_slot, oi_counted, vol_ref_q64, vol_ref_slot, vol_prev_q64, checkpoint_epoch). Rust unit tests pin these numbers: keep them in step. */
 const CURVE_LEN = 1219;
-const MARKET_LEN = 385;
-const VAULT_LEN = 178;
+const MARKET_LEN = 393;
+const VAULT_LEN = 198;
 const WITHDRAWAL_LEN = 81;
 const PER_TX = 4;
 

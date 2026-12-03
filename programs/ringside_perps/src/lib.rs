@@ -276,7 +276,7 @@ pub mod ringside_perps {
     pub fn deposit_liquidity(ctx: Context<Liquidity>, amount: u64) -> Result<()> {
         require!(!ctx.accounts.vault.paused, PerpsError::Paused);
         require!(amount > 0, PerpsError::ZeroAmount);
-        check_upnl_fresh(&ctx.accounts.vault, ctx.remaining_accounts, Clock::get()?.slot)?;
+        require_upnl_checkpoint(&ctx.accounts.vault, ctx.remaining_accounts, Clock::get()?.slot)?;
         let assets = lp_assets(&ctx.accounts.vault, ctx.accounts.vault_usdc.amount);
         let v = &mut ctx.accounts.vault;
         let shares = shares_for(v, assets, amount)?;
@@ -356,7 +356,7 @@ pub mod ringside_perps {
         require!(now >= r.unlock_ts, PerpsError::WithdrawalLocked);
         require!(now <= r.unlock_ts.saturating_add(WITHDRAWAL_WINDOW_SECONDS), PerpsError::WithdrawalExpired);
         require!(shares > 0, PerpsError::ZeroAmount);
-        check_upnl_fresh(&ctx.accounts.vault, ctx.remaining_accounts, Clock::get()?.slot)?;
+        require_upnl_checkpoint(&ctx.accounts.vault, ctx.remaining_accounts, Clock::get()?.slot)?;
         let assets = lp_assets(&ctx.accounts.vault, ctx.accounts.vault_usdc.amount);
         let mut amount = assets_for_shares(shares, assets, ctx.accounts.vault.total_shares)?;
         if r.request_total_shares > 0 {
@@ -724,15 +724,31 @@ pub mod ringside_perps {
     /// Permissionless crank: accrues funding and rolls the band anchor.
     pub fn crank_funding(ctx: Context<CrankFunding>) -> Result<()> {
         let clock = Clock::get()?;
-        let view = price_view(&ctx.accounts.market, &ctx.accounts.curve, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
-        accrue_funding(&mut ctx.accounts.market, &ctx.accounts.vault, view.sol_reserve, clock.unix_timestamp)?;
-        let (mark, _) = mark_price(&mut ctx.accounts.market, &view, clock.slot);
-        // Keeps the vault's unrealised-profit deduction fresh for markets nobody trades in.
-        refresh_upnl(&mut ctx.accounts.vault, &mut ctx.accounts.market, mark, clock.slot);
-        roll_vol_ref(&mut ctx.accounts.market, view.twap, clock.slot);
-        if ctx.accounts.market.tier == 0 {
-            roll_volume_window(&mut ctx.accounts.market, &ctx.accounts.curve, clock.slot);
+        crank_market(&mut ctx.accounts.vault, &mut ctx.accounts.market, &ctx.accounts.curve, ctx.remaining_accounts, &clock)
+    }
+
+    /// Permissionless: one batch of the unrealised-profit CHECKPOINT (see `sweep_begin`). Remaining
+    /// accounts are one group per market, no market twice: `[market (writable), its curve]` for a
+    /// Tier 0 market, `[market (writable), curve, pool, observation, token vault, wSOL vault]` for a
+    /// graduated one (the same accounts `crank_funding` takes). Every market in the batch gets the full
+    /// `crank_funding` refresh (funding, band, TWAP mark, unrealised-profit snapshot), so the snapshot is
+    /// real. Markets with open interest are counted once per sweep; when all of them have been, the
+    /// vault's `upnl_checked_slot` moves to the sweep's start and LP deposits, withdrawal completions,
+    /// treasury deposits and fee compounds work for `UPNL_MAX_AGE_SLOTS` without being given any market.
+    /// `start` begins a new sweep (ignored while the current one is younger than `SWEEP_RESTART_SLOTS`,
+    /// so a griefer cannot keep resetting a sweep the keeper is part-way through).
+    pub fn checkpoint_upnl(ctx: Context<CheckpointUpnl>, start: bool) -> Result<()> {
+        let clock = Clock::get()?;
+        let rem = ctx.remaining_accounts;
+        require!(!rem.is_empty(), PerpsError::BadMarketAccount);
+        let v = &mut ctx.accounts.vault;
+        sweep_begin(v, clock.slot, start);
+        let mut seen: Vec<Pubkey> = Vec::with_capacity(rem.len() / 2);
+        let mut i = 0;
+        while i < rem.len() {
+            i += checkpoint_market(v, &rem[i..], &mut seen, &clock)?;
         }
+        sweep_finish(v);
         Ok(())
     }
 
@@ -847,7 +863,7 @@ pub mod ringside_perps {
     /// reserved and start backing trades. The treasury takes fees as cash by
     /// claiming them first (claim_protocol_fees, admin only).
     pub fn compound_protocol_fees(ctx: Context<CompoundProtocolFees>) -> Result<()> {
-        check_upnl_fresh(&ctx.accounts.vault, ctx.remaining_accounts, Clock::get()?.slot)?;
+        require_upnl_checkpoint(&ctx.accounts.vault, ctx.remaining_accounts, Clock::get()?.slot)?;
         let assets = lp_assets(&ctx.accounts.vault, ctx.accounts.vault_usdc.amount);
         let v = &mut ctx.accounts.vault;
         let amount = v.protocol_fees;
@@ -880,7 +896,7 @@ pub mod ringside_perps {
     pub fn deposit_to_treasury(ctx: Context<DepositToTreasury>, amount: u64) -> Result<()> {
         require!(!ctx.accounts.vault.paused, PerpsError::Paused);
         require!(amount > 0, PerpsError::ZeroAmount);
-        check_upnl_fresh(&ctx.accounts.vault, ctx.remaining_accounts, Clock::get()?.slot)?;
+        require_upnl_checkpoint(&ctx.accounts.vault, ctx.remaining_accounts, Clock::get()?.slot)?;
         let assets = lp_assets(&ctx.accounts.vault, ctx.accounts.vault_usdc.amount);
         let v = &mut ctx.accounts.vault;
         let shares = shares_for(v, assets, amount)?;
@@ -1549,6 +1565,14 @@ pub fn sync_position(v: &mut Vault, m: &mut Market, side: u8, old: (u64, u128), 
     if active != m.oi_counted {
         m.oi_counted = active;
         v.oi_markets = if active { v.oi_markets.saturating_add(1) } else { v.oi_markets.saturating_sub(1) };
+        if !active {
+            // Gone from the active set: it no longer counts toward the sweep, and if it regains open
+            // interest it must be refreshed again (sweep invariant, see `sweep_begin`).
+            if v.checkpoint_epoch_slot != 0 && m.checkpoint_epoch == v.checkpoint_epoch_slot {
+                v.checkpoint_count = v.checkpoint_count.saturating_sub(1);
+            }
+            m.checkpoint_epoch = 0;
+        }
     }
 }
 
@@ -1596,6 +1620,117 @@ pub fn check_upnl_fresh(v: &Vault, rem: &[AccountInfo], slot: u64) -> Result<()>
     }
     require!(active == v.oi_markets, PerpsError::MarketsMissing);
     Ok(())
+}
+
+/// What the LP-pricing instructions require. Without remaining accounts: no market has open
+/// interest, or the vault's checkpoint (`checkpoint_upnl`) is no older than `UPNL_MAX_AGE_SLOTS`.
+/// With remaining accounts: the older direct check (`check_upnl_fresh`), for callers that pass every
+/// active market and would rather not wait for a checkpoint. Nobody is ever forced to pass markets.
+pub fn require_upnl_checkpoint(v: &Vault, rem: &[AccountInfo], slot: u64) -> Result<()> {
+    if !rem.is_empty() {
+        return check_upnl_fresh(v, rem, slot);
+    }
+    if v.oi_markets == 0 {
+        return Ok(());
+    }
+    require!(checkpoint_fresh(v, slot), PerpsError::StaleCheckpoint);
+    Ok(())
+}
+
+pub fn checkpoint_fresh(v: &Vault, slot: u64) -> bool {
+    v.upnl_checked_slot > 0 && slot.saturating_sub(v.upnl_checked_slot) <= UPNL_MAX_AGE_SLOTS
+}
+
+/// A running sweep can be restarted (`start = true`) once it is this old.
+pub const SWEEP_RESTART_SLOTS: u64 = UPNL_MAX_AGE_SLOTS / 4;
+
+/// THE CHECKPOINT. LP pricing needs every market with open interest to have a recent unrealised-profit
+/// snapshot, but a transaction cannot carry every market (anyone can open dust in many), so the
+/// markets are refreshed in batches over several transactions (`checkpoint_upnl`) and the vault
+/// remembers the result.
+///
+/// A sweep starts at `checkpoint_epoch_slot` (the slot of its first batch). `Market.checkpoint_epoch`
+/// records which sweep last counted a market. INVARIANT, between instructions:
+///   `checkpoint_count` = number of markets with `oi_counted` whose `checkpoint_epoch` equals the
+///   sweep's epoch (so each was refreshed by this sweep, at a slot >= the epoch),
+/// kept by three rules: (1) the sweep counts a market only when it has open interest and its
+/// `checkpoint_epoch` differs, right after refreshing it (so no market counts twice); (2) a market
+/// that loses its open interest is uncounted and its `checkpoint_epoch` cleared (`sync_position`), so
+/// when it regains open interest, and a market that gains OI mid-sweep in the first place, has to be
+/// refreshed (again) to count; (3) a new sweep resets the count to 0, and as epochs are distinct
+/// slots no market's old stamp can equal the new epoch. `oi_markets` is the number of `oi_counted`
+/// markets, so `checkpoint_count == oi_markets` means every active market was refreshed at or after
+/// the epoch, and only then does `upnl_checked_slot` advance (to the epoch, the OLDEST refresh in the
+/// sweep). A market that opens after completion is refreshed by the opening trade itself.
+///
+/// Begins or continues a sweep at `slot`. A sweep older than `UPNL_MAX_AGE_SLOTS` (or none) is
+/// replaced; `start` replaces one that is at least `SWEEP_RESTART_SLOTS` old. A restart in the slot
+/// of the current epoch is a no-op.
+pub fn sweep_begin(v: &mut Vault, slot: u64, start: bool) {
+    let age = slot.saturating_sub(v.checkpoint_epoch_slot);
+    let none = v.checkpoint_epoch_slot == 0;
+    let replace = none || age > UPNL_MAX_AGE_SLOTS || (start && age >= SWEEP_RESTART_SLOTS);
+    if replace && v.checkpoint_epoch_slot != slot.max(1) {
+        v.checkpoint_epoch_slot = slot.max(1);
+        v.checkpoint_count = 0;
+    }
+}
+
+/// Call right after `m` was refreshed in the current sweep.
+pub fn sweep_note(v: &mut Vault, m: &mut Market) {
+    if m.oi_counted && m.checkpoint_epoch != v.checkpoint_epoch_slot {
+        m.checkpoint_epoch = v.checkpoint_epoch_slot;
+        v.checkpoint_count = v.checkpoint_count.saturating_add(1);
+    }
+}
+
+/// Moves `upnl_checked_slot` once every active market was counted by this sweep.
+pub fn sweep_finish(v: &mut Vault) {
+    if v.checkpoint_count == v.oi_markets {
+        v.upnl_checked_slot = v.upnl_checked_slot.max(v.checkpoint_epoch_slot);
+    }
+}
+
+/// The refresh `crank_funding` does, shared with the checkpoint.
+#[inline(never)]
+fn crank_market(v: &mut Vault, m: &mut Market, curve: &Curve, rem: &[AccountInfo], clock: &Clock) -> Result<()> {
+    let view = price_view(m, curve, rem, clock.slot, clock.unix_timestamp)?;
+    accrue_funding(m, v, view.sol_reserve, clock.unix_timestamp)?;
+    let (mark, _) = mark_price(m, &view, clock.slot);
+    // Keeps the vault's unrealised-profit deduction fresh for markets nobody trades in.
+    refresh_upnl(v, m, mark, clock.slot);
+    roll_vol_ref(m, view.twap, clock.slot);
+    if m.tier == 0 {
+        roll_volume_window(m, curve, clock.slot);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn load_curve(info: &AccountInfo) -> Result<Box<Curve>> {
+    require_keys_eq!(*info.owner, ringside_launch::ID, PerpsError::BadMarketAccount);
+    Ok(Box::new(Curve::try_deserialize(&mut &info.try_borrow_data()?[..]).map_err(|_| error!(PerpsError::BadMarketAccount))?))
+}
+
+/// One market group of a `checkpoint_upnl` batch at the start of `rem`: refreshes it, counts it and
+/// saves it. Returns how many accounts the group used.
+#[inline(never)]
+fn checkpoint_market(v: &mut Vault, rem: &[AccountInfo], seen: &mut Vec<Pubkey>, clock: &Clock) -> Result<usize> {
+    let info = &rem[0];
+    require_keys_eq!(*info.owner, crate::ID, PerpsError::BadMarketAccount);
+    require!(info.is_writable && !seen.contains(info.key), PerpsError::BadMarketAccount);
+    seen.push(*info.key);
+    let mut m = Box::new(Market::try_deserialize(&mut &info.try_borrow_data()?[..]).map_err(|_| error!(PerpsError::BadMarketAccount))?);
+    let curve_info = rem.get(1).ok_or(error!(PerpsError::BadMarketAccount))?;
+    require_keys_eq!(*curve_info.key, m.curve, PerpsError::BadMarketAccount);
+    let curve = load_curve(curve_info)?;
+    let used = if m.tier == 0 { 2 } else { 6 };
+    require!(rem.len() >= used, PerpsError::BadPool);
+    crank_market(v, &mut m, &curve, &rem[2..used], clock)?;
+    sweep_note(v, &mut m);
+    let mut data = info.try_borrow_mut_data()?;
+    m.try_serialize(&mut &mut data[..])?;
+    Ok(used)
 }
 
 fn pay_from_vault<'info>(
@@ -1664,6 +1799,14 @@ pub struct Vault {
     /// accounts) so their `upnl_slot` freshness can be checked. APPENDED after
     /// `unrealised_profit`; a resized vault starts at 0.
     pub oi_markets: u32,
+    /// Start slot of the current unrealised-profit sweep (`checkpoint_upnl`, see `sweep_begin`); 0 = none.
+    /// APPENDED after `oi_markets`.
+    pub checkpoint_epoch_slot: u64,
+    /// Markets with open interest counted by the current sweep. APPENDED.
+    pub checkpoint_count: u32,
+    /// Start of the newest COMPLETE sweep: every market with open interest was refreshed at or after
+    /// this slot. LP pricing needs it within `UPNL_MAX_AGE_SLOTS`. APPENDED.
+    pub upnl_checked_slot: u64,
 }
 
 #[account]
@@ -1778,6 +1921,9 @@ pub struct Market {
     /// The reference before the last roll (0 when that is older than two windows). The level compares the
     /// current TWAP with this, so it always looks back one to two windows. APPENDED.
     pub vol_prev_q64: u128,
+    /// Epoch of the checkpoint sweep that last counted this market (0 = none, or it left the active set
+    /// since). APPENDED after `vol_prev_q64`; `resize_market` grows older markets.
+    pub checkpoint_epoch: u64,
 }
 
 #[account]
@@ -2122,6 +2268,12 @@ pub struct CrankFunding<'info> {
 }
 
 #[derive(Accounts)]
+pub struct CheckpointUpnl<'info> {
+    #[account(mut, seeds = [SEED_VAULT], bump = vault.bump)]
+    pub vault: Box<Account<'info, Vault>>,
+}
+
+#[derive(Accounts)]
 pub struct AdminMarket<'info> {
     pub authority: Signer<'info>,
     #[account(seeds = [SEED_VAULT], bump = vault.bump, has_one = authority)]
@@ -2443,6 +2595,8 @@ pub enum PerpsError {
     MarketsMissing,
     #[msg("A remaining account is not a Ringside market, or is passed twice")]
     BadMarketAccount,
+    #[msg("The unrealised-profit checkpoint is stale: run checkpoint_upnl over every market with open interest first")]
+    StaleCheckpoint,
 }
 
 #[cfg(test)]
@@ -2472,7 +2626,7 @@ mod tests {
             oi_long: 0, oi_short: 0, oi_cap_override: 0, funding_index: 0, last_funding_ts: 0,
             band_anchor_q64: entry, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
             reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(),
-            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false, vol_ref_q64: 0, vol_ref_slot: 0, vol_prev_q64: 0,
+            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false, vol_ref_q64: 0, vol_ref_slot: 0, vol_prev_q64: 0, checkpoint_epoch: 0,
         };
         let (payout, realized) = settle_close(&p, &m, entry / 10, 3_000_000).unwrap();
         assert_eq!(payout, 0);
@@ -2554,6 +2708,108 @@ mod tests {
         m1.oi_long = 0; m1.oi_short = 0;
         sync_position(&mut v, &mut m1, SIDE_LONG, (100, q), (0, 0), net);
         assert_eq!((v.oi_markets, m1.oi_counted), (1, false));
+    }
+
+    /// Opens (side, size) on `m` the way a fill does.
+    fn open_oi(v: &mut Vault, m: &mut Market, size: u64) {
+        let net = net_oi(m);
+        m.oi_long += size;
+        sync_position(v, m, SIDE_LONG, (0, 0), (size, 1u128 << 64), net);
+    }
+    fn close_oi(v: &mut Vault, m: &mut Market) {
+        let (net, size) = (net_oi(m), m.oi_long);
+        m.oi_long = 0;
+        sync_position(v, m, SIDE_LONG, (size, 1u128 << 64), (0, 0), net);
+    }
+    /// One refresh-and-count, as `checkpoint_market` does after `crank_market`.
+    fn sweep_refresh(v: &mut Vault, m: &mut Market, slot: u64) {
+        refresh_upnl(v, m, 1u128 << 64, slot);
+        sweep_note(v, m);
+    }
+
+    #[test]
+    fn sweep_completes_only_when_every_active_market_was_refreshed_in_it() {
+        let (mut v, mut ms) = (vault(1), vec![market(0), market(0), market(0)]);
+        for m in ms.iter_mut() { open_oi(&mut v, m, 10); }
+        let mut idle = market(0); // no open interest: refreshed, never counted
+        assert_eq!(v.oi_markets, 3);
+        sweep_begin(&mut v, 1_000, true);
+        assert_eq!(v.checkpoint_epoch_slot, 1_000);
+        sweep_refresh(&mut v, &mut ms[0], 1_000);
+        sweep_refresh(&mut v, &mut idle, 1_000);
+        sweep_refresh(&mut v, &mut ms[1], 1_001);
+        sweep_refresh(&mut v, &mut ms[1], 1_002); // refreshed twice: counted once
+        sweep_finish(&mut v);
+        assert_eq!((v.checkpoint_count, v.upnl_checked_slot), (2, 0));
+        sweep_begin(&mut v, 1_003, false); // continues
+        sweep_refresh(&mut v, &mut ms[2], 1_003);
+        sweep_finish(&mut v);
+        assert_eq!((v.checkpoint_count, v.upnl_checked_slot), (3, 1_000), "the OLDEST refresh in the sweep");
+        assert!(checkpoint_fresh(&v, 1_000 + UPNL_MAX_AGE_SLOTS));
+        assert!(!checkpoint_fresh(&v, 1_001 + UPNL_MAX_AGE_SLOTS));
+        assert!(!checkpoint_fresh(&vault(1), 5), "never swept");
+    }
+
+    #[test]
+    fn a_market_that_loses_open_interest_mid_sweep_cannot_stand_in_for_one_not_yet_refreshed() {
+        let (mut v, mut a, mut b) = (vault(1), market(0), market(0));
+        open_oi(&mut v, &mut a, 10);
+        open_oi(&mut v, &mut b, 10);
+        sweep_begin(&mut v, 500, true);
+        sweep_refresh(&mut v, &mut a, 500);
+        close_oi(&mut v, &mut a); // oi_markets 2 -> 1, and a's count is withdrawn
+        assert_eq!((v.oi_markets, v.checkpoint_count, a.checkpoint_epoch), (1, 0, 0));
+        sweep_finish(&mut v);
+        assert_eq!(v.upnl_checked_slot, 0, "b was never refreshed: not complete");
+        // a reopens: it counts again only after another refresh.
+        open_oi(&mut v, &mut a, 5);
+        sweep_finish(&mut v);
+        assert_eq!((v.oi_markets, v.checkpoint_count, v.upnl_checked_slot), (2, 0, 0));
+        sweep_refresh(&mut v, &mut b, 501);
+        sweep_finish(&mut v);
+        assert_eq!(v.upnl_checked_slot, 0);
+        sweep_refresh(&mut v, &mut a, 502);
+        sweep_finish(&mut v);
+        assert_eq!((v.checkpoint_count, v.upnl_checked_slot), (2, 500));
+    }
+
+    #[test]
+    fn a_market_that_gains_open_interest_mid_sweep_must_be_refreshed_to_complete_it() {
+        let (mut v, mut a, mut late) = (vault(1), market(0), market(0));
+        open_oi(&mut v, &mut a, 10);
+        sweep_begin(&mut v, 700, true);
+        sweep_refresh(&mut v, &mut a, 700);
+        sweep_refresh(&mut v, &mut late, 700); // flat when refreshed: not counted
+        open_oi(&mut v, &mut late, 3);
+        sweep_finish(&mut v);
+        assert_eq!((v.oi_markets, v.checkpoint_count, v.upnl_checked_slot), (2, 1, 0));
+        sweep_refresh(&mut v, &mut late, 710);
+        sweep_finish(&mut v);
+        assert_eq!(v.upnl_checked_slot, 700);
+    }
+
+    #[test]
+    fn sweeps_restart_when_stale_or_asked_but_not_in_the_same_slot_or_too_soon() {
+        let mut v = vault(1);
+        let mut a = market(0);
+        open_oi(&mut v, &mut a, 10);
+        sweep_begin(&mut v, 100, false);
+        sweep_refresh(&mut v, &mut a, 100);
+        assert_eq!((v.checkpoint_epoch_slot, v.checkpoint_count), (100, 1));
+        sweep_begin(&mut v, 100, true); // same slot: no-op
+        sweep_begin(&mut v, 100 + SWEEP_RESTART_SLOTS - 1, true); // too young to restart
+        assert_eq!((v.checkpoint_epoch_slot, v.checkpoint_count), (100, 1));
+        sweep_begin(&mut v, 100 + SWEEP_RESTART_SLOTS, false); // not asked, not stale
+        assert_eq!(v.checkpoint_epoch_slot, 100);
+        sweep_begin(&mut v, 100 + SWEEP_RESTART_SLOTS, true);
+        assert_eq!((v.checkpoint_epoch_slot, v.checkpoint_count), (100 + SWEEP_RESTART_SLOTS, 0));
+        // The market must be counted again by the new sweep.
+        sweep_refresh(&mut v, &mut a, 100 + SWEEP_RESTART_SLOTS);
+        assert_eq!(v.checkpoint_count, 1);
+        sweep_begin(&mut v, 100 + SWEEP_RESTART_SLOTS + UPNL_MAX_AGE_SLOTS + 1, false); // older than the max age
+        assert_eq!(v.checkpoint_count, 0);
+        sweep_begin(&mut v, 0, false);
+        assert!(v.checkpoint_epoch_slot > 0, "epoch 0 means no sweep, so a real sweep never uses it");
     }
 
     #[test]
@@ -2640,7 +2896,7 @@ mod tests {
         Vault {
             authority: Pubkey::default(), price_authority: Pubkey::default(), usdc_mint: Pubkey::default(), total_shares,
             trader_collateral: 0, reserved: 0, protocol_fees: 0, sol_usd_e6: 0, sol_usd_ts: 0, tier0_cap_bps: 0, skew_cap_bps: 0,
-            paused: false, bump: 0, net_oi_total: 0, unrealised_profit: 0, oi_markets: 0,
+            paused: false, bump: 0, net_oi_total: 0, unrealised_profit: 0, oi_markets: 0, checkpoint_epoch_slot: 0, checkpoint_count: 0, upnl_checked_slot: 0,
         }
     }
 
@@ -2649,7 +2905,7 @@ mod tests {
             mint: Pubkey::default(), curve: Pubkey::default(), creator: Pubkey::default(), tier, created_slot: 0,
             oi_long: 0, oi_short: 0, oi_cap_override: 0, funding_index: 0, last_funding_ts: 0,
             band_anchor_q64: 0, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
-            reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(), grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false, vol_ref_q64: 0, vol_ref_slot: 0, vol_prev_q64: 0,
+            reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(), grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false, vol_ref_q64: 0, vol_ref_slot: 0, vol_prev_q64: 0, checkpoint_epoch: 0,
         }
     }
 
@@ -2912,7 +3168,7 @@ mod oracle_tests {
             oi_long: 0, oi_short: 0, oi_cap_override: 0, funding_index: 0, last_funding_ts: 0,
             band_anchor_q64: 1, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
             reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(),
-            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false, vol_ref_q64: 0, vol_ref_slot: 0, vol_prev_q64: 0,
+            grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false, vol_ref_q64: 0, vol_ref_slot: 0, vol_prev_q64: 0, checkpoint_epoch: 0,
         };
         use ringside_launch::{Curve, Observation, OBSERVATIONS};
         let mut c = Curve {
@@ -2961,9 +3217,16 @@ mod layout_fixture {
         Market {
             mint: k(1), curve: k(2), creator: k(3), tier: 1, created_slot: 9, oi_long: 10, oi_short: 11, oi_cap_override: 12,
             funding_index: -13, last_funding_ts: 14, band_anchor_q64: 15u128 << 64, band_anchor_slot: 16, trader_net_pnl: -17,
-            insurance: 18, creator_fees: 19, reduce_only: true, adl_mode: true, bump: 254, creator_fees_locked: 20, pool: k(21), grad_price_q64: (22u128 << 64) + 1, vol_snap_slot: 23, vol_snap_fees: 24, open_positions: 25, units_long: 26, units_short: 27, upnl_snap: 28, upnl_slot: 29, oi_counted: true, vol_ref_q64: 30, vol_ref_slot: 31, vol_prev_q64: 32,
+            insurance: 18, creator_fees: 19, reduce_only: true, adl_mode: true, bump: 254, creator_fees_locked: 20, pool: k(21), grad_price_q64: (22u128 << 64) + 1, vol_snap_slot: 23, vol_snap_fees: 24, open_positions: 25, units_long: 26, units_short: 27, upnl_snap: 28, upnl_slot: 29, oi_counted: true, vol_ref_q64: 30, vol_ref_slot: 31, vol_prev_q64: 32, checkpoint_epoch: 33,
         }.try_serialize(&mut out).unwrap();
         println!("MARKET {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let mut out = Vec::new();
+        Vault {
+            authority: k(1), price_authority: k(2), usdc_mint: k(3), total_shares: 4, trader_collateral: 5, reserved: 6, protocol_fees: 7, sol_usd_e6: 8, sol_usd_ts: 9,
+            tier0_cap_bps: 10, skew_cap_bps: 11, paused: false, bump: 255, net_oi_total: 12, unrealised_profit: 13, oi_markets: 14,
+            checkpoint_epoch_slot: 15, checkpoint_count: 16, upnl_checked_slot: 17,
+        }.try_serialize(&mut out).unwrap();
+        println!("VAULT {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
         let mut out = Vec::new();
         Position { owner: k(4), market: k(5), side: 1, collateral: 6, size_usd: 7, entry_price_q64: (8u128 << 64) + 3, funding_snapshot: -9, opened_slot: 10, bump: 255 }
             .try_serialize(&mut out).unwrap();
@@ -2977,12 +3240,12 @@ mod layout_fixture {
     /// predate the `pool` field. Update both together.
     #[test]
     fn market_account_size_matches_resize_script() {
-        assert_eq!(8 + Market::INIT_SPACE, 385);
+        assert_eq!(8 + Market::INIT_SPACE, 393);
     }
     /// Same for `VAULT_LEN`.
     #[test]
     fn vault_account_size_matches_resize_script() {
-        assert_eq!(8 + Vault::INIT_SPACE, 178);
+        assert_eq!(8 + Vault::INIT_SPACE, 198);
     }
     /// Same for `WITHDRAWAL_LEN` in `client/scripts/resize-accounts.ts`.
     #[test]

@@ -77,13 +77,24 @@ test("decoders read creator_fees_locked as the last field and treat missing byte
   assert.equal(decodeMarket("m", new Uint8Array(m)).pool, getAddressDecoder().decode(new Uint8Array(32).fill(7)));
 });
 
-test("lpFreshnessAccounts: exactly the markets with open interest (LP pricing instructions must be given these)", async () => {
-  const { lpFreshnessAccounts } = await import("../dist/keeper.js");
+test("checkpointBatches: only markets with open interest, in batches that fit a transaction", async () => {
+  const { checkpointBatches, CHECKPOINT_BATCH_MARKETS, CHECKPOINT_BATCH_ACCOUNTS } = await import("../dist/keeper.js");
   const m = Buffer.alloc(260);
   assert.equal(decodeMarket("m", new Uint8Array(m)).hasOi, false, "no open interest");
   m.writeBigUInt64LE(5n, 8 + 32 * 3 + 1 + 8 + 8); // oi_short (after discriminator, mint, curve, creator, tier, created_slot, oi_long)
   assert.equal(decodeMarket("m", new Uint8Array(m)).hasOi, true, "short side only still counts");
-  const list = [{ key: "a", hasOi: true }, { key: "b", hasOi: false }, { key: "c", hasOi: true }];
-  assert.deepEqual(lpFreshnessAccounts(list), ["a", "c"]);
-  assert.deepEqual(lpFreshnessAccounts([]), []);
+  const mk = (key, tier, hasOi = true) => ({ key, tier, hasOi });
+  assert.deepEqual(checkpointBatches([]), []);
+  assert.deepEqual(checkpointBatches([mk("a", 0, false)]), [], "idle markets are not swept");
+  // 60 Tier 0 markets with open interest: every one exactly once, none of the batches too big.
+  const sixty = Array.from({ length: 60 }, (_, i) => mk(`m${i}`, 0));
+  const b = checkpointBatches([...sixty, mk("idle", 0, false)]);
+  assert.deepEqual(b.flat().map((x) => x.key), sixty.map((x) => x.key));
+  assert.ok(b.every((x) => x.length <= CHECKPOINT_BATCH_MARKETS && x.length * 2 <= CHECKPOINT_BATCH_ACCOUNTS));
+  assert.equal(b.length, Math.ceil(60 / CHECKPOINT_BATCH_MARKETS));
+  // Graduated markets carry four more accounts each, so fewer fit.
+  const mixed = [mk("g1", 1), mk("g2", 1), mk("g3", 1), mk("g4", 1), mk("g5", 1), mk("t1", 0), mk("t2", 0)];
+  const mb = checkpointBatches(mixed);
+  assert.deepEqual(mb.map((x) => x.map((y) => y.key)), [["g1", "g2", "g3", "g4"], ["g5", "t1", "t2"]]);
+  assert.ok(mb.every((x) => x.reduce((n, y) => n + (y.tier === 0 ? 2 : 6), 0) <= CHECKPOINT_BATCH_ACCOUNTS));
 });

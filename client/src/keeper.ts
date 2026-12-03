@@ -65,6 +65,21 @@ const GRADUATION_SCAN_EVERY_MS = 20_000;
 const RETIRE_SCAN_EVERY_MS = 3_600_000;
 const MONITOR_EVERY_MS = 30_000;
 const COMPOUND_EVERY_MS = 3_600_000;
+/**
+ * The unrealised-profit checkpoint must be complete within UPNL_MAX_AGE_SLOTS (750 slots, about 5 minutes) for LP
+ * deposits, withdrawal completions, treasury deposits and fee compounds to work. A sweep every two minutes (300
+ * slots) stays well under half of that, leaving room for a failed pass or two.
+ */
+const CHECKPOINT_EVERY_MS = 120_000;
+/** Markets per checkpoint transaction. Each is a full crank (curve decode, TWAP, funding): 8 stay far below the compute limit. */
+export const CHECKPOINT_BATCH_MARKETS = 8;
+/** Accounts a batch may add to the fixed ones (vault, program, payer): a Tier 0 market takes 2, a graduated one 6, so 24 keep the transaction under 1232 bytes. */
+export const CHECKPOINT_BATCH_ACCOUNTS = 24;
+/** Mirrors UPNL_MAX_AGE_SLOTS in programs/ringside_perps (one TWAP window). */
+export const UPNL_MAX_AGE_SLOTS = 750n;
+/** The keeper treats the checkpoint as expired this many slots early (confirmation lag). */
+const CHECKPOINT_MARGIN_SLOTS = 50n;
+const CHECKPOINT_COMPUTE_UNITS = 1_400_000;
 const FORFEIT_EVERY_MS = Number(process.env.FORFEIT_EVERY_MS ?? 600_000);
 /** The keeper uses its own clock, so it waits this long past the 30 days to never send before the chain agrees. */
 export const FORFEIT_SAFETY_MARGIN_S = 60n;
@@ -87,6 +102,7 @@ const IX = {
   crankFunding: disc("global", "crank_funding"),
   setSolPrice: disc("global", "set_sol_price"),
   compoundProtocolFees: disc("global", "compound_protocol_fees"),
+  checkpointUpnl: disc("global", "checkpoint_upnl"),
   forfeitCreatorFees: disc("global", "forfeit_creator_fees"), // same name and 8 bytes in both programs
 };
 const ACC = {
@@ -124,7 +140,7 @@ class Reader {
 export interface OrderRequest { key: Address; owner: Address; market: Address; side: number; kind: number; requestSlot: bigint; rentPayer: Address }
 export interface Position { key: Address; owner: Address; market: Address; side: number; collateral: bigint; sizeUsd: bigint; entryQ64: bigint }
 export interface Market { key: Address; mint: Address; curve: Address; tier: number; reduceOnly: boolean; adlMode: boolean; bandAnchorQ64: bigint; creatorFeesLocked: bigint;
-  /** True while the market has open interest (oi_long + oi_short > 0): LP pricing instructions must be given such markets. */
+  /** True while the market has open interest (oi_long + oi_short > 0): the checkpoint sweep must refresh such markets. */
   hasOi: boolean;
   /** The Raydium pool fixed at graduate_market; null when none is stored (Tier 0, graduated before the field, or not yet resized). */
   pool: Address | null }
@@ -145,12 +161,21 @@ export function decodePosition(key: Address, d: Uint8Array): Position {
 }
 
 /**
- * The markets an LP deposit, a withdrawal completion, a treasury deposit or a fee compound must be given as
- * (read-only) remaining accounts: EVERY market with open interest, once each. The program refuses the call when
- * one is missing or when any has an unrealised-profit snapshot older than one TWAP window (the keeper's crank keeps them fresh).
+ * The batches of `checkpoint_upnl`: every market with open interest, at most CHECKPOINT_BATCH_MARKETS per
+ * transaction and CHECKPOINT_BATCH_ACCOUNTS accounts (a Tier 0 market is [market, curve], a graduated one adds its four
+ * pool accounts). The program counts only markets with open interest, so the others are left out. Pure.
  */
-export function lpFreshnessAccounts(markets: Iterable<Market>): Address[] {
-  return [...markets].filter((m) => m.hasOi).map((m) => m.key);
+export function checkpointBatches(markets: Iterable<Market>): Market[][] {
+  const batches: Market[][] = [];
+  let cur: Market[] = [], used = 0;
+  for (const m of [...markets].filter((x) => x.hasOi)) {
+    const n = m.tier === 0 ? 2 : 6;
+    if (cur.length >= CHECKPOINT_BATCH_MARKETS || used + n > CHECKPOINT_BATCH_ACCOUNTS) { batches.push(cur); cur = []; used = 0; }
+    cur.push(m);
+    used += n;
+  }
+  if (cur.length) batches.push(cur);
+  return batches;
 }
 
 export function decodeMarket(key: Address, d: Uint8Array): Market {
@@ -205,6 +230,7 @@ export class Keeper {
   private lastRetireScan = 0;
   private lastMonitor = 0;
   private lastCompound = 0;
+  private lastCheckpoint = 0;
   private lastForfeit = 0;
   private warnedNoTreasury = false;
   /** Consecutive send failures per "forfeit:<account>", "migrate:<mint>", "graduate:<market>"; see monitor.ts. */
@@ -365,6 +391,43 @@ export class Keeper {
         );
       }
     }
+
+    // 6. Unrealised-profit checkpoint, so LPs can deposit and withdraw without naming any market.
+    if (on("funding") && Date.now() - this.lastCheckpoint > CHECKPOINT_EVERY_MS) {
+      this.lastCheckpoint = Date.now();
+      await this.guard("checkpoint", async () => { await this.checkpointSweep(); });
+    }
+  }
+
+  /** Whether the vault's checkpoint is within the program's window; `complete` also wants it to be the newest sweep's. */
+  private async checkpointFresh(complete = false): Promise<boolean> {
+    const v = await this.readVault();
+    const slot = await this.rpc.getSlot({ commitment: "confirmed" }).send();
+    return v.upnlCheckedSlot > 0n && slot - v.upnlCheckedSlot <= UPNL_MAX_AGE_SLOTS - CHECKPOINT_MARGIN_SLOTS && (!complete || v.upnlCheckedSlot === v.checkpointEpoch);
+  }
+
+  /**
+   * One checkpoint sweep: `checkpoint_upnl` over every market with open interest in batches that fit a transaction,
+   * the first with start = true. A market that gained open interest while the sweep ran leaves it incomplete (the
+   * program never marks the checkpoint fresh then), so the markets are re-read and swept once more, continuing the
+   * same sweep. Returns whether the vault's checkpoint is complete.
+   */
+  private async checkpointSweep(): Promise<boolean> {
+    for (let pass = 0; pass < 2; pass++) {
+      await this.refreshMarkets();
+      const batches = checkpointBatches(this.markets.values());
+      for (const [i, batch] of batches.entries()) {
+        const data = new Uint8Array(9);
+        data.set(IX.checkpointUpnl, 0);
+        data[8] = pass === 0 && i === 0 ? 1 : 0; // start
+        const accounts: NonNullable<Instruction["accounts"]>[number][] = [w(this.vault)];
+        for (const m of batch) accounts.push(w(m.key), ro(m.curve), ...(await this.poolTail(m)));
+        await this.sendIx({ programAddress: PERPS_PROGRAM, accounts, data }, CHECKPOINT_COMPUTE_UNITS);
+      }
+      if (await this.checkpointFresh(true)) return true;
+    }
+    console.warn("[keeper] checkpoint sweep did not complete (markets changed during it); the next pass retries");
+    return false;
   }
 
   private async executeOrder(o: OrderRequest) {
@@ -407,6 +470,9 @@ export class Keeper {
       authority: getAddressDecoder().decode(d.subarray(8, 40)),
       protocolFees: v.getBigUint64(128, true),
       solUsdTs: Number(v.getBigInt64(144, true)),
+      /** checkpoint_epoch_slot (178) and upnl_checked_slot (190); both 0 on a vault not yet resized (resize-accounts.ts). */
+      checkpointEpoch: d.byteLength >= 198 ? v.getBigUint64(178, true) : 0n,
+      upnlCheckedSlot: d.byteLength >= 198 ? v.getBigUint64(190, true) : 0n,
     };
   }
 
@@ -414,7 +480,8 @@ export class Keeper {
   private async compoundFees() {
     const v = await this.readVault();
     if (v.protocolFees < COMPOUND_MIN) return;
-    await this.refreshMarkets(); // the program prices the new shares off every market's unrealised-profit snapshot
+    // The program prices the new shares off the unrealised-profit checkpoint: sweep first when it is stale.
+    if (!(await this.checkpointFresh()) && !(await this.checkpointSweep())) return;
     // The treasury is named by the admin (set_treasury); until then there's nothing to compound into.
     const [config] = await getProgramDerivedAddress({ programAddress: PERPS_PROGRAM, seeds: [new TextEncoder().encode("treasury")] });
     const cfg = await this.rpc.getAccountInfo(config, { encoding: "base64" }).send();
@@ -430,7 +497,6 @@ export class Keeper {
       accounts: [
         { address: this.signer.address, role: AccountRole.WRITABLE_SIGNER }, w(this.vault), ro(this.vaultUsdc), ro(config), w(treasuryLp),
         ro(address("11111111111111111111111111111111")),
-        ...lpFreshnessAccounts(this.markets.values()).map(ro),
       ],
       data: IX.compoundProtocolFees,
     });
