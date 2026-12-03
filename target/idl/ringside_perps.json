@@ -441,6 +441,57 @@
       "args": []
     },
     {
+      "name": "checkpoint_upnl",
+      "docs": [
+        "Permissionless: one batch of the unrealised-profit CHECKPOINT (see `sweep_begin`). Remaining",
+        "accounts are one group per market, no market twice: `[market (writable), its curve]` for a",
+        "Tier 0 market, `[market (writable), curve, pool, observation, token vault, wSOL vault]` for a",
+        "graduated one (the same accounts `crank_funding` takes). Every market in the batch gets the full",
+        "`crank_funding` refresh (funding, band, TWAP mark, unrealised-profit snapshot), so the snapshot is",
+        "real. Markets with open interest are counted once per sweep; when all of them have been, the",
+        "vault's `upnl_checked_slot` moves to the sweep's start and LP deposits, withdrawal completions,",
+        "treasury deposits and fee compounds work for `UPNL_MAX_AGE_SLOTS` without being given any market.",
+        "`start` begins a new sweep (ignored while the current one is younger than `SWEEP_RESTART_SLOTS`,",
+        "so a griefer cannot keep resetting a sweep the keeper is part-way through)."
+      ],
+      "discriminator": [
+        31,
+        19,
+        127,
+        182,
+        48,
+        125,
+        93,
+        101
+      ],
+      "accounts": [
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "start",
+          "type": "bool"
+        }
+      ]
+    },
+    {
       "name": "claim_creator_fees",
       "docs": [
         "Pays the creator `creator_fees` (the early 20%) at any time, plus",
@@ -3416,6 +3467,11 @@
       "code": 6037,
       "name": "BadMarketAccount",
       "msg": "A remaining account is not a Ringside market, or is passed twice"
+    },
+    {
+      "code": 6038,
+      "name": "StaleCheckpoint",
+      "msg": "The unrealised-profit checkpoint is stale: run checkpoint_upnl over every market with open interest first"
     }
   ],
   "types": [
@@ -3832,6 +3888,14 @@
               "current TWAP with this, so it always looks back one to two windows. APPENDED."
             ],
             "type": "u128"
+          },
+          {
+            "name": "checkpoint_epoch",
+            "docs": [
+              "Epoch of the checkpoint sweep that last counted this market (0 = none, or it left the active set",
+              "since). APPENDED after `vol_prev_q64`; `resize_market` grows older markets."
+            ],
+            "type": "u64"
           }
         ]
       }
@@ -4343,6 +4407,29 @@
               "`unrealised_profit`; a resized vault starts at 0."
             ],
             "type": "u32"
+          },
+          {
+            "name": "checkpoint_epoch_slot",
+            "docs": [
+              "Start slot of the current unrealised-profit sweep (`checkpoint_upnl`, see `sweep_begin`); 0 = none.",
+              "APPENDED after `oi_markets`."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "checkpoint_count",
+            "docs": [
+              "Markets with open interest counted by the current sweep. APPENDED."
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "upnl_checked_slot",
+            "docs": [
+              "Start of the newest COMPLETE sweep: every market with open interest was refreshed at or after",
+              "this slot. LP pricing needs it within `UPNL_MAX_AGE_SLOTS`. APPENDED."
+            ],
+            "type": "u64"
           }
         ]
       }
