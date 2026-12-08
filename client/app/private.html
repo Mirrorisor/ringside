@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en" class="paper-only">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0d10">
+<meta name="robots" content="noindex">
+<title>Ringside · private perps (preview)</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+/* Same self-hosted fonts and paper-only dark palette as index.html. */
+@font-face{font-family:Inter;font-style:normal;font-weight:400;font-display:swap;src:url(./fonts/inter-latin-400-normal.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:Inter;font-style:normal;font-weight:500;font-display:swap;src:url(./fonts/inter-latin-500-normal.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:Inter;font-style:normal;font-weight:600;font-display:swap;src:url(./fonts/inter-latin-600-normal.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:Archivo;font-style:normal;font-weight:600;font-display:swap;src:url(./fonts/archivo-latin-600-normal.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:Archivo;font-style:normal;font-weight:800;font-display:swap;src:url(./fonts/archivo-latin-800-normal.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+:root{color-scheme:dark;--bg:#0b0d10;--panel:#12161b;--ink:#eef1f4;--soft:#98a3ae;--line:#1c2026;--ring:#7fb2ff;--long:#39ff88;--short:#ff4d6d;--tint:#1a1f26;--onlong:#04170b;--onshort:#2a0610;--mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;--priv:#c49bff;--local:#ffd166}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+h1,h2,h3,h4{font-family:Archivo,Inter,sans-serif;margin:0;line-height:1.1}
+h1{font-size:20px;font-weight:800}h2{font-size:clamp(20px,2.4vw,26px);font-weight:800}h3{font-size:17px;font-weight:600}h4{font-size:14px;font-weight:600;margin:4px 0 8px}
+button,input{font:inherit;color:inherit}
+button{min-height:42px;border-radius:10px;border:1px solid var(--line);background:var(--panel);padding:0 14px;cursor:pointer;font-weight:600}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid var(--ring);outline-offset:2px}
+button.long{background:var(--long);color:var(--onlong);border-color:var(--long)}button.short{background:var(--short);color:var(--onshort);border-color:var(--short)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.wide{width:100%;margin-top:10px}
+input{width:100%;min-height:42px;font-size:16px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:0 12px}
+input.num{text-align:right}
+input[type=range]{padding:0;accent-color:var(--ink)}
+label{display:block;font-size:13px;color:var(--soft);margin:12px 0 4px}
+.top{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;padding:12px max(3vw,16px);border-bottom:1px solid var(--line);background:var(--panel)}
+.brand{display:flex;gap:10px;align-items:center}.brand img{width:28px;height:28px}
+.pill{display:inline-flex;gap:6px;align-items:center;border:1px solid var(--line);border-radius:999px;padding:5px 11px;font-size:12px;white-space:nowrap}
+.pill.shield{border-color:var(--priv);color:var(--priv)}.pill.warnpill{border-color:var(--short);color:var(--short)}
+.wallet{margin-inline-start:auto;display:flex;gap:8px;align-items:center}
+#banner .warn{margin:12px auto 0;max-width:1300px;padding:10px 14px;border:1px dashed #6b5a2a;border-radius:12px;color:#e8d9a8;font-size:13px;background:#17140b}
+main{max-width:1300px;margin:0 auto;padding:16px max(3vw,16px) 48px;display:grid;grid-template-columns:300px minmax(0,1fr) 340px;gap:16px}
+@media (max-width:1000px){main{grid-template-columns:1fr}main>.stack:nth-child(3){order:-2}main>.stack:nth-child(2){order:-1}}
+.stack{display:grid;gap:16px;align-content:start}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px}
+.muted{color:var(--soft);font-size:13px}.small{font-size:12px}.mono{font-family:var(--mono)}
+.note{font-size:12px;color:var(--soft);margin:10px 0 0}
+.err{color:var(--short);font-size:13px}
+.up{color:var(--long)}.down{color:var(--short)}
+.mhead{display:flex;gap:10px;align-items:center;justify-content:space-between;margin-bottom:10px}
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:var(--tint);padding:4px;border-radius:12px}
+.seg button{border:0;background:transparent;min-height:36px}
+.seg button[data-side="0"][aria-pressed=true]{background:var(--long);color:var(--onlong)}.seg button[data-side="1"][aria-pressed=true]{background:var(--short);color:var(--onshort)}
+.prows{display:grid;gap:6px;font-size:13px;margin-top:10px}
+.prow{display:flex;justify-content:space-between;gap:10px;align-items:center}
+.plabel{color:var(--soft);display:inline-flex;gap:6px;align-items:center}.pval{font-weight:600;white-space:nowrap}
+.ptag{display:inline-flex;gap:4px;align-items:center;font-size:10.5px;font-weight:600;letter-spacing:.02em;text-transform:uppercase;border-radius:999px;padding:1px 7px;border:1px solid}
+.ptag-public{color:var(--soft);border-color:#2a3038}
+.ptag-hidden,.ptag-revealed-on-liq{color:var(--priv);border-color:#4a3a66;background:#1a1426}
+.ptag-local{color:var(--local);border-color:#5c4b1e;background:#1b170b}
+.masked{letter-spacing:2px;color:var(--priv)}
+.pcard{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:10px}
+.pc-head{display:flex;gap:6px;align-items:baseline}.pc-head .state{margin-inline-start:auto;font-size:12px;color:var(--soft);text-transform:capitalize}
+.st-open{color:var(--long)!important}.st-rejected{color:var(--short)!important}.st-opening{color:var(--local)!important}
+details{margin-top:10px;font-size:13px}summary{cursor:pointer;color:var(--soft)}
+.vis-rows{display:grid;gap:8px}.vis-row{border-bottom:1px solid var(--line);padding-bottom:7px}.vis+.vis{margin-top:14px}
+#status{min-height:20px;margin:8px 0 0}
+#payload .mono div{overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><img src="icon.svg" alt=""><h1>Ringside</h1><span class="pill shield" title="Encrypted positions via Arcium MPC">Private perps</span></div>
+  <span id="modes" style="display:flex;gap:8px"></span>
+  <div class="wallet"><button id="connect">Connect wallet</button></div>
+</header>
+<div id="banner"></div>
+<main>
+  <div class="stack">
+    <section class="card" id="marketCard" aria-label="Market"></section>
+    <section class="card" id="visibility" aria-label="Who can see what"></section>
+  </div>
+  <div class="stack">
+    <section class="card" id="positions" aria-label="Your private positions"></section>
+  </div>
+  <div class="stack">
+    <section class="card" id="ticket" aria-label="Private order">
+      <div class="mhead"><h3>Private order</h3></div>
+      <div class="seg" role="group" aria-label="Side"><button data-side="0" aria-pressed="true">Long</button><button data-side="1" aria-pressed="false">Short</button></div>
+      <label for="col">Margin (USDC)</label><input id="col" class="num" inputmode="decimal" value="100">
+      <label for="lev">Leverage <b id="levV"></b></label><input type="range" id="lev" min="1" max="5" step="0.5" value="3">
+      <div id="preview"></div>
+      <button id="open" class="long wide">Connect wallet</button>
+      <p class="muted" id="why" style="min-height:20px;margin:6px 0 0"></p>
+      <div id="walletList"></div>
+      <p id="status" class="muted" role="status"></p>
+      <div id="payload"></div>
+    </section>
+  </div>
+</main>
+<script type="module" src="./private/main.ts"></script>
+</body>
+</html>
