@@ -8,11 +8,11 @@ harness is built so its encrypted engine can be plugged in later (see the last s
 cargo test --release                                     # all properties at default case counts
 PROPTEST_CASES=200000 cargo test --release --test engine_invariants
 PROPTEST_CASES=1000000 cargo test --release --test maths_props
-cargo test --release --test regressions -- --ignored     # known breaks (they fail until fixed)
+cargo test --release --test regressions -- --ignored     # breaks still open (F1 strict MTM, F4, F5)
 cargo test --release --test engine_invariants -- --ignored  # INV-1s mark-to-market probe
 cargo run --release --example stats -- 50000 150          # what the sequences exercised
 cargo run --release --example shrink_mtm -- 5000          # find + shrink an INV-1s break
-RINGSIDE_FUZZ_KNOWN_PANICS=1 cargo test --release         # also feed the known-panic inputs (F2/F3)
+RINGSIDE_FUZZ_SKIP_KNOWN_PANICS=1 cargo test --release    # skip the F2/F3 inputs (fixed; fed by default)
 ```
 
 Use `--release`. The crate keeps `overflow-checks = true` in both profiles, as the deployed program
@@ -73,6 +73,16 @@ x1.5, insurance +1).
   healthier or closed) for an engine that has them.
 
 ## Findings on main @ 9712bd8 (repros in `tests/regressions.rs`)
+
+Status (branch `grok/fix-f1-solvency`): **F1 (INV-1), F2 and F3 are fixed** and their repros run
+un-ignored. F1's strict mark-to-market form (`f1_mtm_shortfall_minimal`), F4 and F5 stay ignored. F1 fix:
+a settlement pays only from LP-owned funds (`lp_backed_payout`: vault balance less `trader_collateral`
+and `reserved`); any unpaid profit is booked as a shortfall (`Settlement.shortfall`, the `PayoutShortfall`
+event) and puts the market into ADL. ADL also starts when a market's unrealised profit exceeds the LP
+assets net of every open winner (solvency guard in `check_budget`, which `auto_deleverage` now checks
+itself). A withdrawal must leave enough LP behind every market (`lp_needed`), counting the open-time
+per-side cap, the realised budget and the unrealised profit. INV-2 compares `realized + shortfall` to
+the exact value.
 
 * **F1, INV-1, economic:** a winning close can be paid out of other traders' escrow and
   `reserved`. Nothing bounds *unrealised* profit by LP capital after the open:

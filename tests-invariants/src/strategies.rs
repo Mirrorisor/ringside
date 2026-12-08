@@ -115,13 +115,13 @@ pub fn init<E: PerpsEngine>(e: &mut E, setup: &Setup, l: &mut Ledger) {
     e.take_events();
 }
 
-/// Inputs that hit the two known execute_order panics (see tests/regressions.rs): an increase
-/// whose collateral is below its fee (`pos.collateral + order.collateral - fee` underflows,
-/// lib.rs:554), and a second fill on a dust position where both `(size << 64) / price` terms are 0
-/// (division by zero, lib.rs:575). Skipped by default so sequences keep exploring; set
-/// `RINGSIDE_FUZZ_KNOWN_PANICS=1` to include them.
+/// Inputs that hit the two execute_order panics found on main (see tests/regressions.rs): an increase
+/// whose collateral is below its fee (`pos.collateral + order.collateral - fee` underflowed), and a
+/// second fill on a dust position where both `(size << 64) / price` terms are 0 (division by zero).
+/// Both are fixed (F2 refunds, F3 takes the fill price), so these inputs are now fed by default; set
+/// `RINGSIDE_FUZZ_SKIP_KNOWN_PANICS=1` to skip them again (e.g. when fuzzing an engine without the fixes).
 pub fn known_panic(collateral: u64, size: u64, held_size: u64, px: u128) -> bool {
-    if std::env::var("RINGSIDE_FUZZ_KNOWN_PANICS").map_or(false, |v| v == "1") {
+    if !std::env::var("RINGSIDE_FUZZ_SKIP_KNOWN_PANICS").map_or(false, |v| v == "1") {
         return false;
     }
     let max_fee = ((size as u128) * 105 / 10_000) as u64; // tier fee <= 30 bps + vol surcharge <= 75 bps
