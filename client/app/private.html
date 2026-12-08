@@ -32,7 +32,7 @@ label{display:block;font-size:13px;color:var(--soft);margin:12px 0 4px}
 .top{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;padding:12px max(3vw,16px);border-bottom:1px solid var(--line);background:var(--panel)}
 .brand{display:flex;gap:10px;align-items:center}.brand img{width:28px;height:28px}
 .pill{display:inline-flex;gap:6px;align-items:center;border:1px solid var(--line);border-radius:999px;padding:5px 11px;font-size:12px;white-space:nowrap}
-.pill.shield{border-color:var(--priv);color:var(--priv)}.pill.warnpill{border-color:var(--short);color:var(--short)}
+.pill.shield{border-color:var(--priv);color:var(--priv)}.pill.warnpill{border-color:var(--short);color:var(--short)}.pill.warnpill-soft{border-color:#6b5a2a;color:#e8d9a8}
 .wallet{margin-inline-start:auto;display:flex;gap:8px;align-items:center}
 #banner .warn{margin:12px auto 0;max-width:1300px;padding:10px 14px;border:1px dashed #6b5a2a;border-radius:12px;color:#e8d9a8;font-size:13px;background:#17140b}
 main{max-width:1300px;margin:0 auto;padding:16px max(3vw,16px) 48px;display:grid;grid-template-columns:300px minmax(0,1fr) 340px;gap:16px}
@@ -61,6 +61,14 @@ main{max-width:1300px;margin:0 auto;padding:16px max(3vw,16px) 48px;display:grid
 details{margin-top:10px;font-size:13px}summary{cursor:pointer;color:var(--soft)}
 .vis-rows{display:grid;gap:8px}.vis-row{border-bottom:1px solid var(--line);padding-bottom:7px}.vis+.vis{margin-top:14px}
 #status{min-height:20px;margin:8px 0 0}
+.lowanon{border:1px solid var(--short);background:#2a0f16;color:#ffd0d8;border-radius:12px;padding:10px 12px;font-size:13px;margin:0 0 10px}
+.sigwarn{border:1px solid #5c4b1e;background:#1b170b;color:#f0dfae;border-radius:12px;padding:10px 12px;font-size:12.5px;margin:12px 0 0}
+.warn-inline{color:var(--local);font-size:12.5px;margin:8px 0 0}
+button.reveal{margin-top:10px}
+button.reveal:not(:disabled){border-color:var(--priv);color:var(--priv)}
+select{width:100%;min-height:42px;font-size:15px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:0 10px}
+.tk-sec{border-top:1px solid var(--line);margin-top:14px;padding-top:4px}.tk-sec:first-of-type{border-top:0;margin-top:0}
+.tk-sec h4{margin:10px 0 0}
 #payload .mono div{overflow-wrap:anywhere}
 </style>
 </head>
@@ -82,12 +90,23 @@ details{margin-top:10px;font-size:13px}summary{cursor:pointer;color:var(--soft)}
   <div class="stack">
     <section class="card" id="ticket" aria-label="Private order">
       <div class="mhead"><h3>Private order</h3></div>
-      <div class="seg" role="group" aria-label="Side"><button data-side="0" aria-pressed="true">Long</button><button data-side="1" aria-pressed="false">Short</button></div>
-      <label for="col">Margin (USDC)</label><input id="col" class="num" inputmode="decimal" value="100">
-      <label for="lev">Leverage <b id="levV"></b></label><input type="range" id="lev" min="1" max="5" step="0.5" value="3">
-      <div id="preview"></div>
-      <button id="open" class="long wide">Connect wallet</button>
-      <p class="muted" id="why" style="min-height:20px;margin:6px 0 0"></p>
+      <div id="ticketLow"></div>
+      <div class="tk-sec" id="acctSec">
+        <h4>1 · Private account</h4>
+        <label for="dep">Deposit (USDC, public)</label><input id="dep" class="num" inputmode="decimal" value="500">
+        <button id="createAcct" class="wide" disabled>Create private account</button>
+      </div>
+      <div class="tk-sec" id="orderSec">
+        <h4>2 · Order</h4>
+        <label for="acctSel">Account</label><select id="acctSel" disabled><option value="">No private account yet</option></select>
+        <div class="seg" role="group" aria-label="Side" style="margin-top:10px"><button data-side="0" aria-pressed="true">Long</button><button data-side="1" aria-pressed="false">Short</button></div>
+        <label for="col">Collateral (USDC)</label><input id="col" class="num" inputmode="decimal" value="100">
+        <label for="lev">Leverage <b id="levV"></b></label><input type="range" id="lev" min="1" max="5" step="0.5" value="3">
+        <div id="preview"></div>
+        <button id="open" class="long wide">Connect wallet</button>
+        <p class="muted" id="why" style="min-height:20px;margin:6px 0 0"></p>
+      </div>
+      <div id="sigHost"></div>
       <div id="walletList"></div>
       <p id="status" class="muted" role="status"></p>
       <div id="payload"></div>
