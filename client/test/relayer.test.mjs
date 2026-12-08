@@ -111,6 +111,15 @@ test("refuses other perps instructions and unknown programs", async () => {
   assert.equal((await relayer.sponsor(wire, "c")).code, "program");
 });
 
+test("sponsors claim_settlement (an ADL payout credited to a flat position, RT-02) but never with the relayer in it", async () => {
+  const { relayer, trader, R, T } = await setup();
+  const claim = (who) => ({ programAddress: PROGRAMS.perps, accounts: [meta(T, WS), meta(who, W)], data: disc("claim_settlement") });
+  let wire = await build({ feePayer: R, instructions: [claim(T)], signers: [trader] });
+  assert.equal((await relayer.sponsor(wire, "c")).ok, true);
+  wire = await build({ feePayer: R, instructions: [claim(R)], signers: [trader] });
+  assert.equal((await relayer.sponsor(wire, "c")).code, "relayer_position");
+});
+
 test("only CreateIdempotent is sponsored on the ATA program", async () => {
   const { relayer, trader, R, T } = await setup();
   const [ata, mint] = await someAddrs(2);

@@ -17,7 +17,7 @@ import { probePaper } from "./paper/api";
 import launchIdl from "../../target/idl/ringside_launch.json";
 import { feeView, type FeeInput } from "../src/creatorfees";
 import {
-  DEFAULT_SLIPPAGE_BPS, GROSS_CAP_MULT, MAX_SLIPPAGE_BPS, acceptablePrice, buildOrderInstruction, decodeMarket, decodePosition, decodeVault, marketPda, netOfFees,
+  DEFAULT_SLIPPAGE_BPS, GROSS_CAP_MULT, MAX_SLIPPAGE_BPS, acceptablePrice, buildClaimSettlementInstruction, buildOrderInstruction, decodeMarket, decodePosition, decodeVault, marketPda, netOfFees,
   oiCap, orderPda as perpsOrderPda, perpsCoders, poolFeeTotal, poolTwapObs, POOL_TWAP_SECONDS, positionPda as perpsPositionPda, slippageBpsFromPercent, tierParams, vaultPda,
   vaultUsdcPda,
 } from "../src/perps/index";
@@ -640,7 +640,24 @@ function renderPositions(mk: ReturnType<typeof markQ> | null) {
   for (const side of [0, 1]) {
     const p = st.positions[side];
     let row = body.querySelector<HTMLTableRowElement>(`tr[data-side="${side}"]`);
+    // A flat position holding collateral: an ADL payout the trading account's USDC account couldn't take (RT-02).
+    const credited = p && Number(p.sizeUsd) === 0 ? Number(p.collateral) / USDC : 0;
+    if (credited > 0) {
+      shown++;
+      if (row && row.dataset.kind !== "settle") { row.remove(); row = null; }
+      if (!row) {
+        row = document.createElement("tr");
+        row.dataset.side = String(side);
+        row.dataset.kind = "settle";
+        row.innerHTML = `<td class="${side ? "down" : "up"}">${side ? "Short" : "Long"}</td><td colspan="4" data-f="msg"></td><td class="n"><button data-settle="${side}">Claim</button></td>`;
+        body.appendChild(row);
+      }
+      row.querySelector<HTMLElement>('[data-f="msg"]')!.textContent = `ADL payout ${usd(credited)} waiting to be claimed`;
+      row.querySelector<HTMLButtonElement>("button")!.disabled = st.busy;
+      continue;
+    }
     if (!p || Number(p.sizeUsd) === 0) { row?.remove(); continue; }
+    if (row && row.dataset.kind === "settle") { row.remove(); row = null; }
     shown++;
     if (!row) {
       // Built once per open position; later ticks only update the text, so the Close button stays put.
@@ -858,9 +875,33 @@ async function sponsoredOrder(side: number, kind: number, collateral: number, si
     referencePriceQ64: reference, slippageBps: bps,
   });
   log(`${kind ? "Close" : "Open"} price limit ${qToSolPerToken(acceptablePrice(side as 0 | 1, kind ? "close" : "open", reference, bps)).toExponential(3)} SOL (${bps / 100}% slippage)`);
+  const body = await relay([ix], info, relayer, "a relayed order");
+  log(`Relayer sponsored ${kind ? "close" : "open"} order (paid ${(Number(body.spentLamports) / LAMPORTS_PER_SOL).toFixed(4)} SOL)`, body.signature);
+  for (let i = 0; i < 40; i++) {
+    await sleep(3_000);
+    if (!(await connection.getAccountInfo(orderPda(market, side)))) { log(`Keeper filled the ${kind ? "close" : "open"} order`); return; }
+  }
+  log("Still waiting for a keeper. Is it running?");
+}
+
+/** Takes an ADL payout credited to a flat position (claim_settlement), re-creating the USDC account first; sent via the relayer. */
+async function sponsoredClaim(side: 0 | 1) {
+  const mint = st.selected!;
+  const info = await (await fetch(`${RELAYER}/v1/info`)).json();
+  const relayer = new PublicKey(info.relayer);
+  const ixs = [
+    createAssociatedTokenAccountIdempotentInstruction(relayer, getAssociatedTokenAddressSync(st.usdcMint!, trader.publicKey), trader.publicKey, st.usdcMint!),
+    buildClaimSettlementInstruction({ idl: perpsIdl!, trader: trader.publicKey, mint, side, usdcMint: st.usdcMint!, coders: perpsCoder }),
+  ];
+  const body = await relay(ixs, info, relayer, "a relayed claim");
+  log("Claimed the ADL payout", body.signature);
+}
+
+/** Signs `ixs` with the trading account and sends them through the relayer (which pays the fee), retrying while it is busy. */
+async function relay(ixs: TransactionInstruction[], info: any, relayer: PublicKey, what: string): Promise<any> {
   let body: any;
   for (let attempt = 0; ; attempt++) {
-    const tx = new Transaction({ feePayer: relayer, recentBlockhash: (await connection.getLatestBlockhash()).blockhash }).add(ix);
+    const tx = new Transaction({ feePayer: relayer, recentBlockhash: (await connection.getLatestBlockhash()).blockhash }).add(...ixs);
     // The relayer may ask for a small USDC sponsorship fee to its treasury.
     if (info.feeRecovery && BigInt(info.feeRecovery.minAmount) > 0n) {
       tx.add(createTransferInstruction(
@@ -868,7 +909,7 @@ async function sponsoredOrder(side: number, kind: number, collateral: number, si
         BigInt(info.feeRecovery.minAmount),
       ));
     }
-    guardTx("a relayed order");
+    guardTx(what);
     tx.partialSign(trader);
     const r = await fetch(`${RELAYER}/v1/sponsor`, { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ transaction: tx.serialize({ requireAllSignatures: false }).toString("base64") }) });
@@ -877,12 +918,7 @@ async function sponsoredOrder(side: number, kind: number, collateral: number, si
     if (body.code !== "rpc_busy" || attempt >= 4) throw new Error(`relayer refused: ${body.code} ${body.message ?? ""}`);
     await sleep(8_000);
   }
-  log(`Relayer sponsored ${kind ? "close" : "open"} order (paid ${(Number(body.spentLamports) / LAMPORTS_PER_SOL).toFixed(4)} SOL)`, body.signature);
-  for (let i = 0; i < 40; i++) {
-    await sleep(3_000);
-    if (!(await connection.getAccountInfo(orderPda(market, side)))) { log(`Keeper filled the ${kind ? "close" : "open"} order`); return; }
-  }
-  log("Still waiting for a keeper. Is it running?");
+  return body;
 }
 
 async function openPosition() {
@@ -932,6 +968,8 @@ if (PERPS) $("open").addEventListener("click", openPosition);
 $("pos").addEventListener("click", (e) => {
   const side = (e.target as HTMLElement).closest("[data-close]")?.getAttribute("data-close");
   if (side !== null && side !== undefined) guarded("Close", () => sponsoredOrder(Number(side), 1, 0, 0));
+  const settle = (e.target as HTMLElement).closest("[data-settle]")?.getAttribute("data-settle");
+  if (settle !== null && settle !== undefined) guarded("Claim ADL payout", () => sponsoredClaim(Number(settle) as 0 | 1));
 });
 const onClaim = (e: Event) => {
   const b = (e.target as HTMLElement).closest<HTMLElement>("[data-claim]");
