@@ -314,7 +314,7 @@ async function handover(to: string) {
   for (const [program, admin] of [[PERPS, VAULT], [LAUNCH, global]] as const) {
     const pending = pda([Buffer.from("pending_authority")], program);
     await send(new TransactionInstruction({ programId: program, data: Buffer.concat([disc("propose_authority"), next.toBuffer()]),
-      keys: [w(treasury.publicKey, true), r(admin), w(pending), r(SystemProgram.programId)] }));
+      keys: [w(treasury.publicKey, true), r(admin), w(pending), r(SystemProgram.programId), w(treasury.publicKey, true)] }));
     console.log(`✓ proposed ${next.toBase58()} as admin of ${program.toBase58()}; it must now call accept_authority (pending ${pending.toBase58()})`);
   }
 }

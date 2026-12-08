@@ -2009,13 +2009,17 @@ pub struct PendingAuthority {
 
 #[derive(Accounts)]
 pub struct ProposeAuthority<'info> {
-    #[account(mut)]
     pub authority: Signer<'info>,
     #[account(seeds = [SEED_VAULT], bump = vault.bump, has_one = authority)]
     pub vault: Box<Account<'info, Vault>>,
-    #[account(init_if_needed, payer = authority, space = 8 + PendingAuthority::INIT_SPACE, seeds = [SEED_PENDING_AUTHORITY], bump)]
+    #[account(init_if_needed, payer = payer, space = 8 + PendingAuthority::INIT_SPACE, seeds = [SEED_PENDING_AUTHORITY], bump)]
     pub pending: Box<Account<'info, PendingAuthority>>,
     pub system_program: Program<'info, System>,
+    /// Pays rent for `pending`. Separate from `authority` so an admin that can sign but
+    /// can't pay (a PDA owned by another program, e.g. a Winternitz post-quantum vault,
+    /// whose account carries data) can still hand authority on. Grants no power.
+    #[account(mut)]
+    pub payer: Signer<'info>,
 }
 
 #[derive(Accounts)]

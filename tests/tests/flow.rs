@@ -801,7 +801,7 @@ async fn launch_trade_and_perps_end_to_end() {
     let (launch_pending, _) = Pubkey::find_program_address(&[launch::SEED_PENDING_AUTHORITY], &launch::ID);
     let propose_perps = |who: &Keypair| Instruction {
         program_id: perps::ID,
-        accounts: perps::accounts::ProposeAuthority { authority: who.pubkey(), vault, pending: perps_pending, system_program: system_program::ID }.to_account_metas(None),
+        accounts: perps::accounts::ProposeAuthority { authority: who.pubkey(), vault, pending: perps_pending, system_program: system_program::ID, payer: who.pubkey() }.to_account_metas(None),
         data: perps::instruction::ProposeAuthority { new_authority: multisig.pubkey() }.data(),
     };
     let accept_perps = |who: &Keypair| Instruction {
@@ -820,7 +820,7 @@ async fn launch_trade_and_perps_end_to_end() {
 
     let propose_launch = Instruction {
         program_id: launch::ID,
-        accounts: launch::accounts::ProposeAuthority { authority: authority.pubkey(), global, pending: launch_pending, system_program: system_program::ID }.to_account_metas(None),
+        accounts: launch::accounts::ProposeAuthority { authority: authority.pubkey(), global, pending: launch_pending, system_program: system_program::ID, payer: authority.pubkey() }.to_account_metas(None),
         data: launch::instruction::ProposeAuthority { new_authority: multisig.pubkey() }.data(),
     };
     env.send(&[propose_launch], &[&authority]).await.unwrap();
