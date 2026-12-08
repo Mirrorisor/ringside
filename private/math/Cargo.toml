@@ -1,0 +1,23 @@
+[package]
+name = "ringside_private_math"
+version = "0.1.0"
+edition = "2021"
+description = "Reference (plaintext) spec of the Ringside private-market maths. The Arcis circuits must match it bit for bit."
+license = "UNLICENSED"
+publish = false
+
+# Standalone: no Solana or Arcium deps, so CI can fuzz it on stable Rust in seconds.
+[workspace]
+
+[dependencies]
+sha3 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+proptest = "1.5"
+
+[profile.test]
+overflow-checks = true
+
+[profile.release]
+overflow-checks = true
+debug-assertions = true

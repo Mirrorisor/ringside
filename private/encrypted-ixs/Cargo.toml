@@ -1,0 +1,10 @@
+[package]
+name = "encrypted-ixs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+arcis = "0.16.0"
+
+[dev-dependencies]
+ringside_private_math = { path = "../math" }
