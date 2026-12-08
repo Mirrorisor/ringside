@@ -1,53 +1,59 @@
 /**
- * Local-only maths on the owner's own decrypted position. Same integer semantics as ringside_perps
- * (i128, truncating division) and the spike's `check_liquidation`. Nothing here is sent anywhere.
+ * Local-only maths on the owner's own REVEALED position. Transcribed from INTERFACE.md / ringside_private_math (`equity`,
+ * `is_liquidatable`), scaled units (S = 1e9 per micro-USDC), i128 semantics via bigint. Nothing here is sent anywhere.
+ * No DOM or browser globals.
  */
-import type { PositionPlaintext } from "./fields.js";
+import { BPS, S } from "./layout.js";
 
-export const BPS = 10_000n;
-export const FUNDING_SCALE = 1_000_000_000_000n;
-export const Q64 = 1n << 64n;
+/** What the maths needs: the revealed `collateral`/`pos` (scaled) and the PUBLIC `basis`. */
+export interface Pos { collateral: bigint; pos: bigint; basis: bigint }
+const abs = (x: bigint) => (x < 0n ? -x : x);
 
-export function pnl(p: PositionPlaintext, markQ64: bigint): bigint {
-  if (p.sizeUsd === 0n || p.entryPriceQ64 === 0n) return 0n;
-  const change = ((markQ64 - p.entryPriceQ64) * p.sizeUsd) / p.entryPriceQ64;
-  return p.side === 0 ? change : -change;
-}
-export function fundingOwed(p: PositionPlaintext, fundingIndex: bigint): bigint {
-  const owed = (p.sizeUsd * (fundingIndex - p.fundingSnapshot)) / FUNDING_SCALE;
-  return p.side === 0 ? owed : -owed;
-}
-export function equity(p: PositionPlaintext, markQ64: bigint, fundingIndex: bigint): bigint {
-  return p.collateral + pnl(p, markQ64) - fundingOwed(p, fundingIndex);
-}
-export function isLiquidatable(p: PositionPlaintext, markQ64: bigint, fundingIndex: bigint, maintenanceBps: bigint): boolean {
-  return p.sizeUsd > 0n && equity(p, markQ64, fundingIndex) < (p.sizeUsd * maintenanceBps) / BPS;
-}
+/** collateral + pos * ((mark − index) − basis), scaled units; negative = bad debt. */
+export const equity = (a: Pos, mark: bigint, index: bigint) => a.collateral + a.pos * ((mark - index) - a.basis);
+/** Unrealised PnL in micro-USDC (truncating). Funding is inside (mark − index). */
+export const pnlMicro = (a: Pos, mark: bigint, index: bigint) => (a.pos * ((mark - index) - a.basis)) / S;
+/** |pos| * mark / S, micro-USDC. */
+export const notionalMicro = (a: Pos, mark: bigint) => (abs(a.pos) * mark) / S;
+export const isLiquidatable = (a: Pos, mark: bigint, index: bigint, maintenanceBps: bigint) =>
+  a.pos !== 0n && equity(a, mark, index) * BPS < abs(a.pos) * mark * maintenanceBps;
+
 /**
- * The liquidation mark at the current funding index (Q64): for a long the highest mark that is liquidatable,
- * for a short the lowest. Null for a long that is not liquidatable even at a zero mark.
+ * The liquidation mark at the current funding index: for a long the highest liquidatable mark, for a short the lowest (scaled units per
+ * lot). null when there is no position, or a long that is not liquidatable even at mark 1. Exact (binary search on the same predicate
+ * as the circuit), because the condition is monotone in mark.
  */
-export function liquidationMarkQ64(p: PositionPlaintext, fundingIndex: bigint, maintenanceBps: bigint): bigint | null {
-  if (p.sizeUsd === 0n || p.entryPriceQ64 === 0n) return null;
-  const maint = (p.sizeUsd * maintenanceBps) / BPS;
-  const k = maint - p.collateral + fundingOwed(p, fundingIndex); // liquidatable iff pnl < k
-  // long: (m - e) * s / e < k  -> m < e + k*e/s ; short: (e - m) * s / e < k -> m > e - k*e/s
-  const d = (k * p.entryPriceQ64) / p.sizeUsd;
-  const liq = (x: bigint) => isLiquidatable(p, x, fundingIndex, maintenanceBps);
-  const abs = (x: bigint) => (x < 0n ? -x : x);
-  // exact boundary by binary search (truncating division makes the closed form off by up to entry/size units)
-  let lo = 0n, hi = p.entryPriceQ64 + 2n * abs(d) + 2n;
-  if (p.side === 0) {
-    if (!liq(0n)) return null;              // never liquidatable at any non-negative mark
+export function liquidationMark(a: Pos, index: bigint, maintenanceBps: bigint): bigint | null {
+  if (a.pos === 0n) return null;
+  const liq = (m: bigint) => isLiquidatable(a, m, index, maintenanceBps);
+  if (a.pos > 0n) {
+    if (!liq(1n)) return null;
+    let lo = 1n, hi = 2n;
     while (liq(hi)) hi *= 2n;
     while (hi - lo > 1n) { const mid = (lo + hi) / 2n; if (liq(mid)) lo = mid; else hi = mid; }
-    return lo;                               // highest mark that is liquidatable
+    return lo;
   }
+  let hi = 1n;
+  if (liq(1n)) return 1n;
   while (!liq(hi)) hi *= 2n;
-  if (liq(0n)) return 0n;
+  let lo = hi / 2n;
   while (hi - lo > 1n) { const mid = (lo + hi) / 2n; if (liq(mid)) hi = mid; else lo = mid; }
-  return hi;                                 // lowest mark that is liquidatable
+  return hi;
 }
-export const q64ToNumber = (q: bigint) => Number(q / (1n << 32n)) / 2 ** 32;
-export const numberToQ64 = (x: number) => BigInt(Math.round(x * 2 ** 32)) << 32n;
-export const usdc = (base: bigint) => Number(base) / 1e6;
+
+/**
+ * Order sizing for the ticket: lots for `collateralMicro` at `leverage` (e.g. 3.5), at `mark`, capped by the market's max leverage and
+ * max_qty. Guarantees qty*mark <= collateral*S*maxLeverage, the circuit's initial-margin test.
+ */
+export function sizeOrder(collateralMicro: bigint, leverage: number, mark: bigint, maxLeverage: bigint, maxQty: bigint): bigint {
+  if (collateralMicro <= 0n || mark <= 0n || !(leverage >= 1)) return 0n;
+  const levMilli = BigInt(Math.floor(leverage * 1000));
+  let q = (collateralMicro * S * levMilli) / (mark * 1000n);
+  const byLev = (collateralMicro * S * maxLeverage) / mark;
+  if (q > byLev) q = byLev;
+  if (q > maxQty) q = maxQty;
+  return q;
+}
+/** USDC per lot from the scaled mark (1 scaled unit = 1e-15 USDC). */
+export const markToUsdc = (mark: bigint) => Number(mark) / 1e15;
+export const microToUsdc = (m: bigint) => Number(m) / 1e6;
