@@ -74,7 +74,7 @@ Circuits use the mark, index and `vault_free` captured when the op is queued; ca
 | ix | signer | args | reveals | notes |
 |---|---|---|---|---|
 | `init_<circuit>_comp_def` ×9 | anyone | – | – | `init_book, init_account, deposit, withdraw, open_position, close_position, liquidate, refresh_view, lp_withdraw_check` |
-| `create_market` | authority | `id, max_leverage, max_qty, max_positions, maintenance_bps, liq_fee, partial_liq, deposit_unit, min_private_positions, timing{stall_slots, escape_after_slots, escape_window_slots, max_mark_age_slots, lp_cooldown_slots}` | – | `maintenance_bps * max_leverage < 10000` |
+| `create_market` | authority | `id, max_leverage, max_qty, max_positions, maintenance_bps, liq_fee, partial_liq, deposit_unit, min_private_positions, oi_insurance_mult_bps, timing{stall_slots, escape_after_slots, escape_window_slots, max_mark_age_slots, lp_cooldown_slots}` | – | `maintenance_bps * max_leverage < 10000` |
 | `init_book` | authority | – | – | |
 | `set_mark` | authority (oracle stand-in) | `mark, index` | – | bounds-checked |
 | `set_mode` | authority | `0 \| 1` | – | clear reduce-only |
@@ -83,7 +83,7 @@ Circuits use the mark, index and `vault_free` captured when the op is queued; ca
 | `open_account` | trader | `account_id, view_pubkey, amount` | – | first deposit |
 | `deposit` | owner | `amount` | – | |
 | `withdraw` | owner | `amount` | ok | then `claim` |
-| `open_position` | owner | `client_pubkey, client_nonce, order_ct: [[u8;32];4]` | ok | needs fresh mark, `n_open < max_positions` |
+| `open_position` | owner | `client_pubkey, client_nonce, order_ct: [[u8;32];4]` | ok | needs fresh mark, `n_open < max_positions`, `(n_open+1)*max_qty*mark <= lp_capital*S*oi_insurance_mult_bps/10000` (else `InsuranceCap`) |
 | `close_position` | owner | – | ok | |
 | `liquidate` | anyone | – | liquidated, full, fee_paid | one check per account per mark update; fee → `claim_reward` |
 | `refresh_view` | owner | `new_view_pubkey` | – | reveal-to-owner |
@@ -95,7 +95,10 @@ Circuits use the mark, index and `vault_free` captured when the op is queued; ca
 | `lp_escape_withdraw` | authority | – | – | after the window: vault minus payable claims |
 
 `ok` and the liquidation flags depend only on the caller's own account, the order and public inputs
-(no open-interest check inside MPC: the OI cap is the public `n_open < max_positions`).
+(no open-interest check inside MPC: the OI caps are public: `n_open < max_positions` and the
+worst-case notional `(n_open+1)*max_qty*mark` sized to the LP insurance capital, see `rules::oi_within_insurance`).
+
+**Devnet pilot only.** The spike found that one MPC node down stalls every op; this program is not for mainnet.
 
 ## Market flags for the UI
 - `mode`: 0 normal, 1 reduce-only (after a stall), 2 escape.

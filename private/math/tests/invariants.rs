@@ -472,3 +472,15 @@ fn reg_h4_escape_payout_bounded() {
     assert_eq!(escape_payout(50, 200, 100), 25);
     assert_eq!(escape_payout(u64::MAX, u64::MAX as u128 * 3, u64::MAX), u64::MAX / 3);
 }
+
+/// Spike verdict: OI caps sized to insurance, minimum positions before "private".
+#[test]
+fn reg_spike_oi_sized_to_insurance() {
+    // 1 USDC notional per position at mark 1e9 scaled/lot, qty 1e6 lots; insurance 10 USDC at 1x
+    assert!(rules::oi_within_insurance(9, 1_000_000, 1_000_000_000, 10_000_000, 10_000));
+    assert!(!rules::oi_within_insurance(10, 1_000_000, 1_000_000_000, 10_000_000, 10_000));
+    assert!(!rules::oi_within_insurance(0, 1, 1, 0, 10_000), "no insurance, no OI");
+    assert!(!rules::oi_within_insurance(u64::MAX, MAX_QTY, MAX_MARK, 1, 10_000), "overflow must refuse");
+    assert!(!rules::private_ok(2, 3));
+    assert!(rules::private_ok(3, 3));
+}

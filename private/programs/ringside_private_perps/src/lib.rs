@@ -1,4 +1,4 @@
-//! # ringside_private_perps
+//! # ringside_private_perps (DEVNET PILOT ONLY: not for mainnet, see docs/TRUST.md)
 //!
 //! A perps market whose positions are encrypted on chain and liquidated
 //! privately by the Arcium MPC cluster. See `private/INTERFACE.md`,
@@ -136,6 +136,7 @@ pub mod ringside_private_perps {
         partial_liq: bool,
         deposit_unit: u64,
         min_private_positions: u64,
+        oi_insurance_mult_bps: u64,
         timing: MarketTiming,
     ) -> Result<()> {
         let p = spec::Params { max_leverage, max_qty, max_positions, maintenance_bps, liq_fee, partial_liq };
@@ -155,6 +156,7 @@ pub mod ringside_private_perps {
         m.partial_liq = partial_liq;
         m.deposit_unit = deposit_unit;
         m.min_private_positions = min_private_positions;
+        m.oi_insurance_mult_bps = oi_insurance_mult_bps;
         m.timing = timing;
         m.bump = ctx.bumps.market;
         m.vault_bump = ctx.bumps.vault;
@@ -339,6 +341,7 @@ pub mod ringside_private_perps {
             require!(m.mode == MODE_NORMAL, PErr::ReduceOnly);
             require!(rules::mark_fresh(now, m.mark_slot, m.timing.max_mark_age_slots), PErr::StaleMark);
             require!(rules::open_allowed(m.n_open, m.max_positions), PErr::MarketFull);
+            require!(rules::oi_within_insurance(m.n_open, m.max_qty, m.mark, m.lp_capital, m.oi_insurance_mult_bps), PErr::InsuranceCap);
         }
         ctx.accounts.nonce_guard.bump = ctx.bumps.nonce_guard;
         let mkey = ctx.accounts.market.key();
@@ -818,7 +821,7 @@ fn next_seq(a: &mut PrivAccount) -> u64 {
     s
 }
 
-fn begin(m: &mut PrivMarket, kind: u8, account: Pubkey, comp: Pubkey) -> Result<()> {
+fn begin(m: &mut Account<'_, PrivMarket>, kind: u8, account: Pubkey, comp: Pubkey) -> Result<()> {
     require!(!m.busy, PErr::Busy);
     let now = Clock::get()?.slot;
     m.busy = true;
@@ -832,7 +835,7 @@ fn begin(m: &mut PrivMarket, kind: u8, account: Pubkey, comp: Pubkey) -> Result<
 
 /// Common callback prologue. Returns false (ignore, but succeed) for a callback
 /// that is not the market's pending computation: cancelled or duplicate.
-fn finish(m: &mut PrivMarket, comp: &Pubkey, account: Option<&Pubkey>) -> Result<bool> {
+fn finish(m: &mut Account<'_, PrivMarket>, comp: &Pubkey, account: Option<&Pubkey>) -> Result<bool> {
     if !m.busy || m.pending_comp != *comp || account.map_or(false, |k| *k != m.pending_account) {
         emit!(StaleCallback { market: m.key(), computation: *comp });
         return Ok(false);
@@ -843,19 +846,19 @@ fn finish(m: &mut PrivMarket, comp: &Pubkey, account: Option<&Pubkey>) -> Result
     Ok(true)
 }
 
-fn ok_event(m: &mut PrivMarket, account: Option<Pubkey>, kind: u8, ok: bool) {
+fn ok_event(m: &mut Account<'_, PrivMarket>, account: Option<Pubkey>, kind: u8, ok: bool) {
     let slot = Clock::get().map(|c| c.slot).unwrap_or_default();
     let latency_slots = slot.saturating_sub(m.pending_since_slot);
     m.last_callback_slot = slot;
     m.stalled_since = 0;
     m.ops_done += 1;
-    let private_ok = m.n_open >= m.min_private_positions;
+    let private_ok = rules::private_ok(m.n_open, m.min_private_positions);
     m.private_ok = private_ok;
     emit!(OpDone { market: m.key(), account: account.unwrap_or_default(), kind, ok, slot, latency_slots, private_ok });
 }
 
 /// Aborted computation (verify_output failed): state unchanged, op dropped.
-fn abort_event(m: &mut PrivMarket, account: Option<Pubkey>, kind: u8) {
+fn abort_event(m: &mut Account<'_, PrivMarket>, account: Option<Pubkey>, kind: u8) {
     let slot = Clock::get().map(|c| c.slot).unwrap_or_default();
     m.aborts += 1;
     emit!(OpAborted { market: m.key(), account: account.unwrap_or_default(), kind, slot });
@@ -940,6 +943,8 @@ pub struct PrivMarket {
     pub partial_liq: bool,
     pub deposit_unit: u64,
     pub min_private_positions: u64,
+    /// OI cap sized to the insurance fund: worst-case open notional <= lp_capital * this / 10000.
+    pub oi_insurance_mult_bps: u64,
     /// Public warning flag: false while fewer than `min_private_positions` are open
     /// (aggregates and timing then say a lot about individual positions).
     pub private_ok: bool,
@@ -1879,6 +1884,7 @@ pub enum PErr {
     #[msg("Market is not in escape mode")] NotEscape,
     #[msg("Mark is stale")] StaleMark,
     #[msg("Market has the maximum number of open positions")] MarketFull,
+    #[msg("Open interest would exceed the insurance-sized cap")] InsuranceCap,
     #[msg("No open position")] NoPosition,
     #[msg("Already checked at this mark")] CheckedAtThisMark,
     #[msg("LP withdrawal cooldown")] Cooldown,

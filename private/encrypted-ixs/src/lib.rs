@@ -550,4 +550,48 @@ mod tests {
         assert_eq!(from_cb(&gb.to_arcis()), wb);
         assert!(wb.sum_pos_basis < 0);
     }
+
+    /// Partial liquidation path (the random cases rarely land in its window):
+    /// the spec's partial-then-full scenario, step by step through the circuit.
+    #[test]
+    fn partial_then_full_matches_spec() {
+        let ix = get_instruction("liquidate");
+        let p = spec::Params { maintenance_bps: 500, liq_fee: 1, partial_liq: true, ..params(10) };
+        let mark = 1_000_000_000u128;
+        let (a, b) = spec::deposit(&spec::Account::default(), &spec::Book::default(), 20_000_000);
+        let o = spec::Order { side: 0, qty: 100_000_000, collateral: 10_000_000, binding: 0 };
+        let (a, b, ok) = spec::open(&a, &b, &o, 0, mark, 0, &p);
+        assert!(ok);
+        let mut cur = (a, b);
+        for (k, m) in [mark * 94 / 100, mark * 85 / 100].into_iter().enumerate() {
+            let (wa, wb, wout) = spec::liquidate(&cur.0, &cur.1, m, 0, 1_000_000_000, &p);
+            let (ga, gb, _gv, out): (Enc<Mxe, Account>, Enc<Mxe, Book>, Enc<Shared, Opening>, LiqPub) =
+                ix.eval(&(Mxe::get().from_arcis(to_c(&cur.0)), Mxe::get().from_arcis(to_cb(&cur.1)), view(), cur.0.basis, m, 0i128, 1_000_000_000u64, 500u64, 1u64, true, 3u128));
+            assert_eq!((from_c(&ga.to_arcis(), cur.0.basis), from_cb(&gb.to_arcis())), (wa, wb), "step {k}");
+            assert_eq!((out.liquidated, out.full, out.fee_paid), (wout.liquidated, wout.full, wout.fee_paid));
+            if k == 0 { assert!(out.liquidated && !out.full, "first step must be partial"); }
+            if k == 1 { assert!(out.liquidated && out.full); }
+            cur = (wa, wb);
+        }
+    }
+
+    /// Short-side partial liquidation (ceil-half of a negative position).
+    #[test]
+    fn partial_short_matches_spec() {
+        let ix = get_instruction("liquidate");
+        let p = spec::Params { maintenance_bps: 500, liq_fee: 0, partial_liq: true, ..params(10) };
+        let mark = 1_000_000_000u128;
+        let (a, b) = spec::deposit(&spec::Account::default(), &spec::Book::default(), 20_000_000);
+        let o = spec::Order { side: 1, qty: 100_000_001, collateral: 10_000_001, binding: 0 };
+        let (a, b, ok) = spec::open(&a, &b, &o, 0, mark, -7, &p);
+        assert!(ok);
+        let m = mark * 106 / 100;
+        let (wa, wb, wout) = spec::liquidate(&a, &b, m, -7, 1_000_000_000, &p);
+        assert!(wout.liquidated && !wout.full);
+        let (ga, gb, _gv, out): (Enc<Mxe, Account>, Enc<Mxe, Book>, Enc<Shared, Opening>, LiqPub) =
+            ix.eval(&(Mxe::get().from_arcis(to_c(&a)), Mxe::get().from_arcis(to_cb(&b)), view(), a.basis, m, -7i128, 1_000_000_000u64, 500u64, 0u64, true, 4u128));
+        assert_eq!((from_c(&ga.to_arcis(), a.basis), from_cb(&gb.to_arcis())), (wa, wb));
+        assert_eq!((out.liquidated, out.full, out.fee_paid), (wout.liquidated, wout.full, wout.fee_paid));
+        assert_eq!(wa.pos, -50_000_000);
+    }
 }

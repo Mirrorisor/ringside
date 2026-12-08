@@ -280,6 +280,26 @@ pub mod rules {
     pub fn open_allowed(n_open: u64, max_positions: u64) -> bool {
         n_open < max_positions
     }
+    /// OI cap sized to the insurance fund (spike verdict): the worst-case
+    /// notional of all open positions after this open, `(n_open+1) * max_qty * mark`
+    /// (scaled), must not exceed `insurance * S * mult_bps / 10_000`. All public,
+    /// so it reveals nothing about individual sizes. `insurance` is the LP's net
+    /// capital in micro-USDC (the pool's hidden PnL is not used).
+    pub fn oi_within_insurance(n_open: u64, max_qty: u64, mark: u128, insurance: i128, mult_bps: u64) -> bool {
+        if insurance <= 0 { return false; }
+        let worst = (n_open as u128 + 1).checked_mul(max_qty as u128).and_then(|x| x.checked_mul(mark));
+        let limit = (insurance as u128).checked_mul(super::S as u128).and_then(|x| x.checked_mul(mult_bps as u128)).map(|x| x / 10_000);
+        match (worst, limit) {
+            (Some(w), Some(l)) => w <= l,
+            (None, _) => false,
+            (Some(_), None) => true,
+        }
+    }
+    /// A market counts as private only with at least `min` open positions;
+    /// below that the program publishes `private_ok = false` as a warning.
+    pub fn private_ok(n_open: u64, min: u64) -> bool {
+        n_open >= min
+    }
     /// One liquidation check per account per mark update: repeated "healthy"
     /// answers cannot be farmed at one mark, and every answer is at a mark the
     /// whole market saw (the same bit an honest keeper scan would reveal).
