@@ -422,7 +422,7 @@ test("round trip: open with a USD stop-loss, the crank triggers it, the position
   assert.notEqual(r.svc.summary("wallet-a").cash, cash0);
   // the closed trade shows up on the leaderboard (USDC only, whatever the market's quote)
   const lb = r.svc.leaderboard("pnl", "all", 10, "wallet-a");
-  assert.equal(lb.leaders.length, 1); assert.equal(lb.leaders[0].wallet, "wallet-a"); assert.equal(lb.leaders[0].trades, 1); assert.ok(Number(lb.leaders[0].pnl) < 0);
+  assert.equal(lb.leaders.length, 1); assert.equal(lb.leaders[0].mine, true); assert.equal(lb.me.wallet, "wallet-a"); assert.equal(lb.leaders[0].wallet, undefined, "a private wallet is not on the public row"); assert.equal(lb.leaders[0].trades, 1); assert.ok(Number(lb.leaders[0].pnl) < 0);
   r.close();
 });
 

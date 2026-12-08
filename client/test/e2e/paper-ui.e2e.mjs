@@ -825,6 +825,7 @@ test("leaders: PnL / ROI / Invites switcher; Invites asks signed-out visitors to
   // signed in: one referral that is counted and active (3 closed trades) makes this wallet's row
   await page.getByRole("button", { name: "Trade", exact: true }).click();
   await connectAndSignIn(page);
+  stack.store.putProfile({ wallet: s.wallet, displayName: "", bio: "", avatarUrl: null, public: true, allowCopy: false, hideFromLeaderboard: false }); // the invites board lists opted-in wallets only
   const friend = newWallet().wallet;
   winTrades(friend, 5);
   stack.store.database.prepare("INSERT INTO growth_referrals (referred, referrer, created_at, referred_first_seen, counted) VALUES (?, ?, ?, ?, 1)").run(friend, s.wallet, nowSec(), nowSec());
