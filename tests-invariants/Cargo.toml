@@ -1,0 +1,32 @@
+[package]
+name = "ringside_invariants"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.84"
+publish = false
+description = "Property, invariant and stateful fuzz tests for the Ringside perps maths, behind a pluggable PerpsEngine trait"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+ringside_perps = { path = "../programs/ringside_perps", features = ["no-entrypoint", "fuzz-hooks"] }
+ringside_launch = { path = "../programs/ringside_launch", features = ["cpi"] }
+anchor-lang = "=0.31.1"
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
+proptest = "1.5"
+
+# Same overflow behaviour as the deployed program (`overflow-checks = true` in the root release profile).
+[profile.test]
+opt-level = 2
+overflow-checks = true
+debug-assertions = true
+
+[workspace]
+
+# `cargo test --release` builds tests with the release profile: keep overflow checks on there too.
+[profile.release]
+overflow-checks = true
+debug-assertions = true
