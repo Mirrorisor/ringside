@@ -5,7 +5,7 @@ use proptest::prelude::*;
 use crate::engine::*;
 use crate::invariants::{self, Ledger};
 
-pub const TRADERS: u32 = 5;
+pub const TRADERS: u32 = 12;
 pub const LP0: Actor = 100;
 pub const LPS: u32 = 3;
 pub const KEEPER: Actor = 200;
@@ -32,6 +32,13 @@ pub enum Op {
     LiquidatePartial { trader: u32, market: usize, side: u8 },
     Adl { trader: u32, market: usize, side: u8 },
     Reveal { trader: u32, market: usize, side: u8 },
+    /// Keeper sweep: try to liquidate every open position on the market.
+    LiqSweep { market: usize },
+    /// Keeper ADL loop: while the market is in ADL mode, deleverage the top-ranked profitable
+    /// position (at most `max` times).
+    AdlSweep { market: usize, max: u8 },
+    /// `hours` of time, cranking the market every hour (funding accrues on a skewed book).
+    FundingAccrue { market: usize, hours: u8 },
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +79,104 @@ pub fn op_strategy(n_markets: usize) -> impl Strategy<Value = Op> {
     ]
 }
 
+/// Op mixes for the campaign. `Mixed` is the original `op_strategy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Mixed,
+    /// Heavy LP deposit / withdrawal-request / withdrawal churn interleaved with trading and time.
+    LpChurn,
+    /// Skewed books held over long funding periods, with increases that realise funding.
+    Funding,
+    /// Liquidation cascades: many leveraged positions on one side, sharp adverse moves inside the
+    /// TWAP band, keeper liquidation and ADL sweeps after every window.
+    Cascade,
+    /// All of the above blocks mixed together.
+    Everything,
+}
+pub const PROFILES: [Profile; 5] = [Profile::Mixed, Profile::LpChurn, Profile::Funding, Profile::Cascade, Profile::Everything];
+
+fn single(n_markets: usize) -> BoxedStrategy<Vec<Op>> {
+    op_strategy(n_markets).prop_map(|o| vec![o]).boxed()
+}
+
+fn lp_ops(n_markets: usize) -> BoxedStrategy<Vec<Op>> {
+    let m = 0..n_markets;
+    prop_oneof![
+        3 => (0..LPS, log_u64(1_000_000, 2_000_000_000_000)).prop_map(|(lp, amount)| vec![Op::LpDeposit { lp, amount }]),
+        3 => (0..LPS, 1u8..=100).prop_map(|(lp, pct)| vec![Op::LpRequest { lp, pct }]),
+        3 => (0..LPS).prop_map(|lp| vec![Op::LpWithdraw { lp }]),
+        // A full cycle with trading time in between: deposit, request, > 24 h of funding, withdraw.
+        2 => (0..LPS, log_u64(1_000_000, 2_000_000_000_000), 1u8..=100, m, 25u8..40).prop_map(|(lp, amount, pct, market, hours)| vec![
+            Op::LpDeposit { lp, amount }, Op::LpRequest { lp, pct }, Op::FundingAccrue { market, hours }, Op::LpWithdraw { lp }
+        ]),
+    ]
+    .boxed()
+}
+
+fn funding_block(n_markets: usize) -> BoxedStrategy<Vec<Op>> {
+    (0..n_markets, 0u8..2, 2u32..TRADERS, log_u64(10_000_000, 5_000_000_000), 10u32..30, 1u8..60, prop::bool::ANY)
+        .prop_map(|(market, side, n, collateral, lev_x10, hours, close)| {
+            let mut v: Vec<Op> = (0..n).map(|t| Op::Open { trader: t, market, side, collateral: collateral / (1 + t as u64 % 3), lev_x10, fill: true }).collect();
+            v.push(Op::Open { trader: n % TRADERS, market, side: 1 - side, collateral: collateral / 4 + 1, lev_x10: 10, fill: true });
+            v.push(Op::FundingAccrue { market, hours });
+            // Increases realise the accrued funding into collateral.
+            v.push(Op::Open { trader: 0, market, side, collateral: collateral / 10 + 1_000_000, lev_x10: 10, fill: true });
+            v.push(Op::Open { trader: n % TRADERS, market, side: 1 - side, collateral: collateral / 10 + 1_000_000, lev_x10: 10, fill: true });
+            v.push(Op::LiqSweep { market });
+            if close {
+                v.extend((0..n).map(|t| Op::Close { trader: t, market, side, fill: true }));
+            }
+            v
+        })
+        .boxed()
+}
+
+fn cascade_block(n_markets: usize) -> BoxedStrategy<Vec<Op>> {
+    (0..n_markets, 0u8..2, 3u32..TRADERS, log_u64(10_000_000, 5_000_000_000), 12u32..100, 300i32..1_450, 1u8..8, prop::bool::weighted(0.3))
+        .prop_map(|(market, side, n, collateral, lev_x10, drop, windows, rebound)| {
+            let mut v: Vec<Op> = (0..n)
+                .map(|t| Op::Open { trader: t, market, side, collateral: collateral * (1 + t as u64 % 4) / 2 + 1, lev_x10: (lev_x10 - (t * 3).min(lev_x10 - 10)).max(10), fill: true })
+                .collect();
+            // Counterparties on the other side: they become ADL targets when the cascade pays them.
+            v.push(Op::Open { trader: n % TRADERS, market, side: 1 - side, collateral, lev_x10: 20, fill: true });
+            v.push(Op::Open { trader: (n + 1) % TRADERS, market, side: 1 - side, collateral: collateral / 2 + 1, lev_x10: 30, fill: true });
+            let adverse = if side == SIDE_LONG { -drop } else { drop };
+            for _ in 0..windows {
+                v.push(Op::Ramp { market, bps: adverse, windows: 1 });
+                v.push(Op::LiqSweep { market });
+                v.push(Op::AdlSweep { market, max: 4 });
+            }
+            if rebound {
+                v.push(Op::Ramp { market, bps: -adverse, windows: 2 });
+                v.push(Op::LiqSweep { market });
+            }
+            v.push(Op::Close { trader: n % TRADERS, market, side: 1 - side, fill: true });
+            v.push(Op::AdlSweep { market, max: 8 });
+            v
+        })
+        .boxed()
+}
+
+pub fn block_strategy(n_markets: usize, p: Profile) -> BoxedStrategy<Vec<Op>> {
+    let u = |v: Vec<(u32, BoxedStrategy<Vec<Op>>)>| proptest::strategy::Union::new_weighted(v).boxed();
+    match p {
+        Profile::Mixed => single(n_markets),
+        Profile::LpChurn => u(vec![(5, single(n_markets)), (4, lp_ops(n_markets)), (1, funding_block(n_markets))]),
+        Profile::Funding => u(vec![(4, single(n_markets)), (3, funding_block(n_markets)), (1, lp_ops(n_markets))]),
+        Profile::Cascade => u(vec![(3, single(n_markets)), (3, cascade_block(n_markets)), (1, lp_ops(n_markets))]),
+        Profile::Everything => u(vec![(6, single(n_markets)), (2, lp_ops(n_markets)), (2, funding_block(n_markets)), (2, cascade_block(n_markets))]),
+    }
+}
+
+/// A scenario made of blocks (single ops or composite cascades / LP cycles / funding periods),
+/// flattened. Shrinking removes whole blocks, then the op-deletion pass in `shrink` removes ops.
+pub fn profile_strategy(max_blocks: usize, p: Profile) -> impl Strategy<Value = (Setup, Vec<Op>)> {
+    setup_strategy().prop_flat_map(move |s| {
+        let n = s.markets.len();
+        (Just(s), prop::collection::vec(block_strategy(n, p), 1..max_blocks).prop_map(|b| b.into_iter().flatten().collect::<Vec<Op>>()))
+    })
+}
+
 pub fn scenario_strategy(max_ops: usize) -> impl Strategy<Value = (Setup, Vec<Op>)> {
     setup_strategy().prop_flat_map(move |s| {
         let n = s.markets.len();
@@ -93,6 +198,21 @@ fn bps(v: u128, b: i32) -> u128 {
 pub struct RunOpts {
     /// Fail on INV-1s (mark-to-market solvency) too, not only count it.
     pub strict_mtm: bool,
+    /// Count breaks classified as the known F1 (see `classify_known`) instead of failing, and keep
+    /// checking every other invariant for the rest of the run, so new breaks stand out.
+    pub tolerate_known: bool,
+}
+
+/// Classifies an INV-1 cash-solvency break as the known F1 (tests/regressions.rs): it happened in
+/// an op whose settlements paid traders more realised profit than the LP equity before the op,
+/// i.e. a winner was paid out of collateral/escrow/reserved because LP capital ran out. Anything
+/// else (including INV-1 breaks without such a payout) is a NEW break.
+pub fn classify_known(err: &str, before: &crate::engine::Snapshot, events: &[Event]) -> Option<&'static str> {
+    if !err.starts_with("INV-1 insolvent") {
+        return None;
+    }
+    let profit: i128 = events.iter().filter_map(|e| if let Event::Settled(s) = e { Some(s.realized.max(0)) } else { None }).sum();
+    (profit > invariants::lp_equity(before)).then_some("F1")
 }
 
 /// Builds the engine state for `setup` (markets, funded wallets, a first LP deposit).
@@ -137,6 +257,22 @@ fn fill_or_expire<E: PerpsEngine>(e: &mut E, trader: Actor, market: MarketId, si
         e.advance(ringside_perps::ORDER_EXPIRY_SLOTS);
         let _ = e.execute_order(KEEPER, trader, market, side);
     }
+}
+
+/// The open position with the highest profit ratio (PnL net of funding per collateral).
+fn best_adl_target<E: PerpsEngine>(e: &E, market: MarketId) -> Option<(Actor, u8)> {
+    let snap = e.snapshot();
+    let mk = &snap.markets[market];
+    snap.positions
+        .iter()
+        .filter(|p| p.market == market && p.size_usd > 0)
+        .map(|p| {
+            let eq = crate::exact::pnl(p.side, p.size_usd, p.entry_q64, mk.mark_q64)
+                .sub(&crate::exact::funding_owed(p.side, p.size_usd, mk.funding_index, p.funding_snapshot));
+            (eq.to_f64() / p.collateral.max(1) as f64, p.trader, p.side)
+        })
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(_, t, s)| (t, s))
 }
 
 /// Applies one op. Returns (LP USDC in, LP USDC out).
@@ -216,19 +352,7 @@ pub fn apply<E: PerpsEngine>(e: &mut E, op: &Op) -> (u64, u64) {
             // keeper does), otherwise the op's own (possibly wrong) target.
             let (mut t, mut sd) = (trader, side);
             if trader % 2 == 0 {
-                let snap = e.snapshot();
-                let mk = &snap.markets[market];
-                let best = snap
-                    .positions
-                    .iter()
-                    .filter(|p| p.market == market && p.size_usd > 0)
-                    .map(|p| {
-                        let eq = crate::exact::pnl(p.side, p.size_usd, p.entry_q64, mk.mark_q64)
-                            .sub(&crate::exact::funding_owed(p.side, p.size_usd, mk.funding_index, p.funding_snapshot));
-                        (eq.to_f64() / p.collateral.max(1) as f64, p.trader, p.side)
-                    })
-                    .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                if let Some((_, bt, bs)) = best {
+                if let Some((bt, bs)) = best_adl_target(e, market) {
                     (t, sd) = (bt, bs);
                 }
             }
@@ -236,6 +360,29 @@ pub fn apply<E: PerpsEngine>(e: &mut E, op: &Op) -> (u64, u64) {
         }
         Op::Reveal { trader, market, side } => {
             let _ = e.reveal(trader, market, side);
+        }
+        Op::LiqSweep { market } => {
+            let snap = e.snapshot();
+            for p in snap.positions.iter().filter(|p| p.market == market && p.size_usd > 0) {
+                let _ = e.liquidate(KEEPER, p.trader, market, p.side);
+            }
+        }
+        Op::AdlSweep { market, max } => {
+            for _ in 0..max {
+                if !e.snapshot().markets[market].adl_mode {
+                    break;
+                }
+                let Some((t, sd)) = best_adl_target(e, market) else { break };
+                if e.auto_deleverage(KEEPER, t, market, sd).is_err() {
+                    break;
+                }
+            }
+        }
+        Op::FundingAccrue { market, hours } => {
+            for _ in 0..hours {
+                e.advance(9_000);
+                let _ = e.crank(market);
+            }
         }
     }
     (0, 0)
@@ -253,7 +400,17 @@ pub fn run<E: PerpsEngine>(mut e: E, setup: &Setup, ops: &[Op], opts: &RunOpts) 
         l.lp_withdrawals += lp_out as u128;
         let events = e.take_events();
         let after = e.snapshot();
-        invariants::check_step(&before, &after, &events, lp_in, lp_out, &mut l).map_err(|m| format!("op #{i} {op:?}: {m}"))?;
+        l.ops_total += 1;
+        if let Err(m) = invariants::check_step(&before, &after, &events, lp_in, lp_out, &mut l) {
+            match (opts.tolerate_known, classify_known(&m, &before, &events)) {
+                (true, Some(tag)) => {
+                    *l.known.entry(tag).or_default() += 1;
+                    // Once insolvent the cash check would fire on every later op; keep all others.
+                    l.skip_inv1 = true;
+                }
+                _ => return Err(format!("op #{i} {op:?}: {m}")),
+            }
+        }
         let short = invariants::mtm_shortfall(&after);
         if short > 0 {
             l.insolvent_mtm_states += 1;

@@ -56,6 +56,28 @@ fn f1_winner_paid_from_other_traders_collateral() {
     assert!(r.is_ok(), "{}", r.unwrap_err());
 }
 
+/// The campaign classifier recognises the F1 repro as the known F1 (so it doesn't mask new breaks
+/// as "known" or report F1 as new). Not ignored: this passes on main.
+#[test]
+fn f1_repro_is_classified_as_known_f1() {
+    let setup = Setup { markets: vec![MarketCfg { tier: 1, price_q64: 281_474_976_710_656, sol_reserve: 10_000_000_000_000 }], lp_seed: 2_987_845_634 };
+    let ops = vec![
+        Op::LpDeposit { lp: 2, amount: 490_134_227_412 },
+        Op::LpRequest { lp: 2, pct: 93 },
+        Op::Advance(250_000),
+        Op::Open { trader: 0, market: 0, side: 0, collateral: 1_169_691_754, lev_x10: 20, fill: true },
+        Op::Ramp { market: 0, bps: 714, windows: 11 },
+        Op::LpWithdraw { lp: 2 },
+        Op::Ramp { market: 0, bps: 1_088, windows: 7 },
+        Op::Ramp { market: 0, bps: 937, windows: 8 },
+        Op::Ramp { market: 0, bps: 1_039, windows: 7 },
+        Op::Open { trader: 1, market: 0, side: 1, collateral: 5_000_000_000, lev_x10: 10, fill: false },
+        Op::Close { trader: 0, market: 0, side: 0, fill: true },
+    ];
+    let l = run(PlaintextEngine::new(), &setup, &ops, &RunOpts { tolerate_known: true, ..Default::default() }).expect("only the known F1 break");
+    assert_eq!(l.known.get("F1"), Some(&1));
+}
+
 /// F1, the fuzzer's shrunk form as found: the mark-to-market check (INV-1s: every position could
 /// close at the mark out of vault cash) fails first, before anyone closes.
 #[test]
@@ -73,7 +95,7 @@ fn f1_mtm_shortfall_minimal() {
         Op::Ramp { market: 0, bps: 937, windows: 8 },
         Op::Ramp { market: 0, bps: 1_039, windows: 7 },
     ];
-    let r = run(PlaintextEngine::new(), &setup, &ops, &RunOpts { strict_mtm: true });
+    let r = run(PlaintextEngine::new(), &setup, &ops, &RunOpts { strict_mtm: true, ..Default::default() });
     assert!(r.is_ok(), "{}", r.unwrap_err());
 }
 

@@ -52,6 +52,11 @@ pub struct Ledger {
     pub insurance_spends: u64,
     pub adl_mode_states: u64,
     pub ops: u64,
+    pub ops_total: u64,
+    /// Known-break hits tolerated by `RunOpts::tolerate_known` (tag -> count).
+    pub known: BTreeMap<&'static str, u64>,
+    /// Set after a tolerated F1 hit: INV-1 cash is no longer checked in this run.
+    pub skip_inv1: bool,
 }
 
 pub fn lp_equity(s: &Snapshot) -> i128 {
@@ -101,8 +106,8 @@ pub fn check_state(s: &Snapshot, l: &Ledger) -> Result<(), String> {
     if sh != s.total_shares as u128 {
         return Err(format!("INV-4 total_shares {} != LP + pending {sh}", s.total_shares));
     }
-    // INV-1 cash solvency.
-    if (s.vault_usdc as u128) < s.trader_collateral as u128 + s.reserved as u128 {
+    // INV-1 cash solvency (checked last, so a tolerated known F1 hit has passed everything else).
+    if !l.skip_inv1 && (s.vault_usdc as u128) < s.trader_collateral as u128 + s.reserved as u128 {
         return Err(format!(
             "INV-1 insolvent: vault_usdc {} < trader_collateral {} + reserved {} (short {})",
             s.vault_usdc,

@@ -13,7 +13,31 @@ cargo test --release --test engine_invariants -- --ignored  # INV-1s mark-to-mar
 cargo run --release --example stats -- 50000 150          # what the sequences exercised
 cargo run --release --example shrink_mtm -- 5000          # find + shrink an INV-1s break
 RINGSIDE_FUZZ_KNOWN_PANICS=1 cargo test --release         # also feed the known-panic inputs (F2/F3)
+# long multi-threaded campaign over every profile; new breaks are shrunk into <out>/new-break-*.txt
+# (anchor's emit! prints "data: ..." lines off-chain: filter them)
+cargo run --release --example campaign -- <scenarios> <threads> <max_blocks> <seed> <out> | grep -v '^data: '
 ```
+
+### Campaign profiles (`strategies::Profile`, `profile_strategy`)
+
+Scenarios are sequences of *blocks* (a single op or a composite), flattened into ops:
+
+* `Mixed`: the original single-op mix.
+* `LpChurn`: LP deposits, withdrawal requests and completions interleaved with trading, plus full
+  cycles (deposit, request, > 24 h of hourly funding cranks, withdraw).
+* `Funding`: skewed books held for 1-60 h with hourly cranks, then increases that realise funding
+  into collateral, a liquidation sweep and optional closes.
+* `Cascade`: 3-11 leveraged positions on one side plus counterparties, then 1-7 sharp adverse
+  windows inside the 15% band (3-14.5% each), each followed by a keeper liquidation sweep and an ADL
+  sweep. Optional rebound, then the counterparty closes and ADL runs again. Liquidations feed
+  insurance, and profitable closes feed the budget/ADL.
+* `Everything`: all of the above mixed.
+
+Known breaks don't hide new ones. F2/F3 inputs are kept out of the generators (`known_panic`). An
+INV-1 break in an op whose settlements paid out more realised profit than the LP equity before
+the op is classified as the known **F1** (`classify_known`): it is counted, INV-1 is no longer
+checked for that run, and every other invariant keeps being checked. Anything else fails and is
+shrunk.
 
 Use `--release`. The crate keeps `overflow-checks = true` in both profiles, as the deployed program
 does, so arithmetic overflow shows up as a panic the same way it aborts on-chain.

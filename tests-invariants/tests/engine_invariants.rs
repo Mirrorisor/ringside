@@ -22,9 +22,15 @@ pub fn sequences_hold_invariants<E: PerpsEngine>(make: fn() -> E, setup: &Setup,
     run(make(), setup, ops, &RunOpts::default()).map(|_| ()).map_err(TestCaseError::fail)
 }
 
+/// The same invariants over the campaign profiles (LP churn, funding, liquidation cascades, all),
+/// with known F1 hits counted rather than failing so a new break stands out.
+pub fn profile_sequences_hold_invariants<E: PerpsEngine>(make: fn() -> E, setup: &Setup, ops: &[Op]) -> Result<(), TestCaseError> {
+    run(make(), setup, ops, &RunOpts { tolerate_known: true, ..Default::default() }).map(|_| ()).map_err(TestCaseError::fail)
+}
+
 /// INV-1s: after every op, every position could be closed at the mark out of vault cash.
 pub fn sequences_stay_mtm_solvent<E: PerpsEngine>(make: fn() -> E, setup: &Setup, ops: &[Op]) -> Result<(), TestCaseError> {
-    run(make(), setup, ops, &RunOpts { strict_mtm: true }).map(|_| ()).map_err(TestCaseError::fail)
+    run(make(), setup, ops, &RunOpts { strict_mtm: true, ..Default::default() }).map(|_| ()).map_err(TestCaseError::fail)
 }
 
 /// INV-4: opening then closing at an unchanged price (no time for funding) never returns more than
@@ -120,6 +126,25 @@ macro_rules! engines {
                 #[test]
                 fn sequences_hold_invariants((setup, ops) in scenario_strategy(MAX_OPS)) {
                     super::sequences_hold_invariants(make, &setup, &ops)?;
+                }
+            }
+            proptest! {
+                #![proptest_config(cfg(500))]
+                #[test]
+                fn lp_churn_sequences((setup, ops) in profile_strategy(60, Profile::LpChurn)) {
+                    super::profile_sequences_hold_invariants(make, &setup, &ops)?;
+                }
+                #[test]
+                fn funding_sequences((setup, ops) in profile_strategy(40, Profile::Funding)) {
+                    super::profile_sequences_hold_invariants(make, &setup, &ops)?;
+                }
+                #[test]
+                fn cascade_sequences((setup, ops) in profile_strategy(30, Profile::Cascade)) {
+                    super::profile_sequences_hold_invariants(make, &setup, &ops)?;
+                }
+                #[test]
+                fn everything_sequences((setup, ops) in profile_strategy(60, Profile::Everything)) {
+                    super::profile_sequences_hold_invariants(make, &setup, &ops)?;
                 }
             }
             proptest! {

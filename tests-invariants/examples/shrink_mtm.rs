@@ -6,7 +6,7 @@ use ringside_invariants::plaintext::PlaintextEngine;
 use ringside_invariants::strategies::*;
 
 fn fails(s: &Setup, o: &[Op]) -> Option<String> {
-    run(PlaintextEngine::new(), s, o, &RunOpts { strict_mtm: true }).err()
+    run(PlaintextEngine::new(), s, o, &RunOpts { strict_mtm: true, ..Default::default() }).err()
 }
 
 fn main() {
