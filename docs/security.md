@@ -16,7 +16,7 @@ What Ringside controls, and its status:
 | SSH to the server | Keys only (no passwords). Key exchange is restricted to the post-quantum hybrid `sntrup761x25519-sha512@openssh.com`. Add `mlkem768x25519-sha256` once the server runs OpenSSH 9.9 or later. |
 | Server secrets | Session tokens, pseudonyms and IP hashes are HMAC-SHA256 with keys of at least 32 bytes (256 bits): `SESSION_SECRET`, `SOCIAL_INTERNAL_SECRET` and `PAPER_PSEUDONYM_SECRET`. Generate each with `openssl rand -hex 32`. |
 | Backups | Encrypted with `age` to a post-quantum hybrid recipient (ML-KEM-768 + X25519). The private key never lives on the server. |
-| Program admin and upgrade authority | Ed25519 keys today. The two-step `propose_authority`/`accept_authority` handover lets authority move to a multisig or a post-quantum signing vault (a PDA signer) without a program change. |
+| Program admin and upgrade authority | Ed25519 keys today. The two-step `propose_authority`/`accept_authority` handover lets authority move to a multisig. Since `propose_authority` has a separate rent `payer`, an admin that can sign through CPI but can't pay rent (a post-quantum Winternitz vault such as Blueshift's Winterwallet, a PDA owned by another program) can also hand authority on; before that change it was a one-way door. See [ADMIN-MULTISIG-RUNBOOK.md](ADMIN-MULTISIG-RUNBOOK.md). |
 
 What depends on Solana itself, and is still classical:
 
