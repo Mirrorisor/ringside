@@ -2603,6 +2603,23 @@ pub enum PerpsError {
     StaleCheckpoint,
 }
 
+/// Off-chain test hooks: thin public wrappers over the program's private pure helpers so the
+/// property/invariant harness in `tests-invariants/` exercises the real arithmetic instead of a
+/// copy. Compiled only with the `fuzz-hooks` feature, never in the SBF program.
+#[cfg(feature = "fuzz-hooks")]
+pub mod fuzz_hooks {
+    use super::*;
+    pub fn settle_close(p: &Position, m: &Market, mark: u128, fee: u64) -> Result<(u64, i128)> { super::settle_close(p, m, mark, fee) }
+    pub fn accrue_funding(m: &mut Market, v: &Vault, sol_reserve: u64, now: i64) -> Result<()> { super::accrue_funding(m, v, sol_reserve, now) }
+    pub fn cover_with_insurance(v: &mut Vault, m: &mut Market) { super::cover_with_insurance(v, m) }
+    pub fn check_budget(m: &mut Market, lp_value: u64) { super::check_budget(m, lp_value) }
+    pub fn profit_ratio(p: &Position, mark: u128, funding_index: i128) -> i128 { super::profit_ratio(p, mark, funding_index) }
+    pub fn shares_for(v: &Vault, assets: u64, amount: u64) -> Result<u64> { super::shares_for(v, assets, amount) }
+    pub fn mul_bps(amount: u64, bps: u128) -> u64 { super::mul_bps(amount, bps) }
+    pub fn apply_signed(value: u64, delta: i128) -> Result<u64> { super::apply_signed(value, delta) }
+    pub fn reset_position(p: &mut Position) { super::reset_position(p) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
