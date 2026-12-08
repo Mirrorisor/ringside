@@ -445,3 +445,123 @@ async fn graduation_clears_only_the_retirement_flag() {
     graduate_now(&mut f).await;
     assert!(!f.market_state().await.reduce_only, "a retired market that graduates trades again");
 }
+
+// ---------------------------------------------------------------------------
+// RT-01 regression (red-team PoC, grok/redteam-flash-lp-oi-cap): a graduated market's OI
+// caps were sized from the pool's INSTANTANEOUS wSOL balance. Raydium CPMM deposits and
+// withdrawals are permissionless, price-neutral and fee-free, and `execute_order` is
+// permissionless, so deposit -> fill own order -> withdraw in ONE transaction filled 3x the
+// per-account cap for free. Caps now use the pool's SOL at most at what the burned
+// graduation liquidity holds at the pool TWAP (`graduated_sol_reserve`), which no
+// transaction can move.
+// ---------------------------------------------------------------------------
+
+const MEMO_PROGRAM: Pubkey = solana_sdk::pubkey!("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+/// Raydium PoolState.lp_supply (u64 at byte 333).
+async fn pool_lp_supply(g: &mut G) -> u64 {
+    let a = g.f.ctx.banks_client.get_account(g.p.pool).await.unwrap().unwrap();
+    u64::from_le_bytes(a.data[333..341].try_into().unwrap())
+}
+
+impl G {
+    /// Price-neutral Raydium deposit of `lp` LP tokens (plus ATA setup), and the matching withdrawal.
+    fn lp_ixs(&self, lp: u64) -> (Vec<Instruction>, Instruction) {
+        let owner = self.buyer.pubkey();
+        let ata = |mint: &Pubkey| get_associated_token_address(&owner, mint);
+        let (a0, a1) = (ata(&self.p.t0), ata(&self.p.t1));
+        let owner_lp = ata(&self.p.lp_mint);
+        let mut ixs = vec![
+            spl_associated_token_account::instruction::create_associated_token_account_idempotent(&owner, &owner, &self.p.lp_mint, &spl_token::ID),
+            spl_associated_token_account::instruction::create_associated_token_account_idempotent(&owner, &owner, &spl_token::native_mint::ID, &spl_token::ID),
+        ];
+        ixs.push(Instruction {
+            program_id: raydium::CPMM_PROGRAM,
+            accounts: raydium_cp_swap::accounts::Deposit {
+                owner, authority: self.p.authority, pool_state: self.p.pool, owner_lp_token: owner_lp,
+                token_0_account: a0, token_1_account: a1, token_0_vault: self.p.vault0, token_1_vault: self.p.vault1,
+                token_program: spl_token::ID, token_program_2022: anchor_spl::token_2022::ID,
+                vault_0_mint: self.p.t0, vault_1_mint: self.p.t1, lp_mint: self.p.lp_mint,
+            }
+            .to_account_metas(None),
+            data: raydium_cp_swap::instruction::Deposit { lp_token_amount: lp, maximum_token_0_amount: u64::MAX, maximum_token_1_amount: u64::MAX }.data(),
+        });
+        let withdraw = Instruction {
+            program_id: raydium::CPMM_PROGRAM,
+            accounts: raydium_cp_swap::accounts::Withdraw {
+                owner, authority: self.p.authority, pool_state: self.p.pool, owner_lp_token: owner_lp,
+                token_0_account: a0, token_1_account: a1, token_0_vault: self.p.vault0, token_1_vault: self.p.vault1,
+                token_program: spl_token::ID, token_program_2022: anchor_spl::token_2022::ID,
+                vault_0_mint: self.p.t0, vault_1_mint: self.p.t1, lp_mint: self.p.lp_mint, memo_program: MEMO_PROGRAM,
+            }
+            .to_account_metas(None),
+            data: raydium_cp_swap::instruction::Withdraw { lp_token_amount: lp, minimum_token_0_amount: 0, minimum_token_1_amount: 0 }.data(),
+        };
+        (ixs, withdraw)
+    }
+}
+
+fn custom_error(e: solana_program_test::BanksClientError) -> u32 {
+    use solana_sdk::{instruction::InstructionError, transaction::TransactionError};
+    match e.unwrap() {
+        TransactionError::InstructionError(_, InstructionError::Custom(c)) => c,
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn rt01_flash_liquidity_does_not_inflate_tier1_caps_in_one_transaction() {
+    let mut g = graduated().await;
+    let t = trading(&mut g).await;
+    // Pool history so opens are allowed (same steps as opens_wait_for_pool_history_closes_do_not).
+    advance(&mut g.f, 10, 5).await;
+    g.dump(5_000_000).await;
+    advance(&mut g.f, 400, 400).await;
+    g.dump(1_000).await;
+    advance(&mut g.f, 5, 5).await;
+
+    let pool_sol = token_amount(&mut g.f.ctx, g.p.sol_vault).await;
+    // Devnet defaults: cap = pool SOL x $150 x 1%; one account <= 20% of it.
+    let cap = (pool_sol as u128 * 150_000_000 / 1_000_000_000 * 100 / 10_000) as u64;
+    let account_cap = cap / 5;
+    let size = account_cap * 3; // 3x what one account may hold on this pool
+
+    // 1. Plain attempt: refused (AccountCap), the whole fill reverts.
+    let tk = t.trader.insecure_clone();
+    let auth = g.f.authority.insecure_clone();
+    g.f.try_send(&[t.request(&g, perps::ORDER_INCREASE, size, size)], &[&tk]).await.unwrap();
+    advance(&mut g.f, 3, 1).await;
+    let plain = g.f.try_send(&[t.sol_price(&g), ComputeBudgetInstruction::set_compute_unit_limit(400_000), t.execute(&g, true)], &[&tk, &auth]).await;
+    assert_eq!(custom_error(plain.unwrap_err()), 6000 + perps::PerpsError::AccountCap as u32);
+    assert_eq!(t.position(&mut g).await.size_usd, 0);
+
+    // 2. The PoC: the same order wrapped in deposit (3x the pool's LP supply) / fill / withdraw.
+    let buyer = g.buyer.insecure_clone();
+    g.f.fund(buyer.pubkey(), 20 * SOL).await;
+    let wsol_ata = get_associated_token_address(&buyer.pubkey(), &spl_token::native_mint::ID);
+    g.f.try_send(&[
+        spl_associated_token_account::instruction::create_associated_token_account_idempotent(&buyer.pubkey(), &buyer.pubkey(), &spl_token::native_mint::ID, &spl_token::ID),
+        system_instruction::transfer(&buyer.pubkey(), &wsol_ata, 15 * SOL),
+        spl_token::instruction::sync_native(&spl_token::ID, &wsol_ata).unwrap(),
+    ], &[&buyer]).await.unwrap();
+    let lp_supply = pool_lp_supply(&mut g).await;
+    let (mut ixs, withdraw) = g.lp_ixs(lp_supply * 3);
+    ixs.insert(0, ComputeBudgetInstruction::set_compute_unit_limit(1_200_000));
+    ixs.push(t.sol_price(&g));
+    ixs.push(t.execute(&g, true));
+    ixs.push(withdraw.clone());
+    let flash = g.f.try_send(&ixs, &[&tk, &auth, &buyer]).await;
+    assert_eq!(custom_error(flash.unwrap_err()), 6000 + perps::PerpsError::AccountCap as u32, "flash liquidity must not raise the caps");
+    assert_eq!(t.position(&mut g).await.size_usd, 0, "nothing filled");
+    assert_eq!(pool_lp_supply(&mut g).await, lp_supply);
+
+    // 3. Liquidity that stays (deposited in an earlier transaction) is withdrawable at any
+    //    time, so it doesn't raise the caps either.
+    let (mut dep, withdraw) = g.lp_ixs(lp_supply * 3);
+    dep.insert(0, ComputeBudgetInstruction::set_compute_unit_limit(400_000));
+    g.f.try_send(&dep, &[&buyer]).await.unwrap();
+    advance(&mut g.f, 2, 1).await;
+    let later = g.f.try_send(&[t.sol_price(&g), ComputeBudgetInstruction::set_compute_unit_limit(400_000), t.execute(&g, true)], &[&tk, &auth]).await;
+    assert_eq!(custom_error(later.unwrap_err()), 6000 + perps::PerpsError::AccountCap as u32);
+    g.f.try_send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), withdraw], &[&buyer]).await.unwrap();
+}
