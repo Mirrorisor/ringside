@@ -145,3 +145,10 @@ Migration: market 345 to 385 bytes (`resize_market`, `MARKET_LEN` in the resize 
 Tests: `hardening_same_transaction_spot_move_cannot_change_the_vol_level` (native flow: the curve is dumped by more than 20% and a $8 open is filled in the SAME transaction: it is not capped and pays the normal 0.30%;
 it fails with `AccountCap` if the level reads spot) and `hardening_vol_guard_shrinks_caps_and_adds_fee_after_a_sustained_move` (a 10% fall held for more than a window: cap cut, +0.10% fee, closes untouched); Rust unit
 `vol_reference_rolls_once_per_window_and_looks_back_one_to_two_windows`.
+
+## Post-quantum hardening (branch `grok/pq-hardening`)
+
+- Caddy pinned to `2.11.9@sha256:4851e54a…` (`deploy/Dockerfile`), TLS 1.3 only (`deploy/Caddyfile`) so every HTTPS handshake uses X25519MLKEM768. `scripts/check-pq-tls.sh` and the `pq-tls` workflow (pinned image on every PR, live site daily) assert it.
+- `PAPER_PSEUDONYM_SECRET` must be at least 32 bytes (was 16). The SESSION_SECRET-derived default is unchanged.
+- `deploy/backup.sh` age-encrypts backups when `/opt/ringside/backup-age.pub` exists (post-quantum `age1pq1` recipient, age 1.3 or later), leaving no plaintext on disk.
+- The full posture, what's still classical (wallets, Pyth, the TLS certificate, Arcium client encryption) and the honest claim are in [docs/security.md](docs/security.md).

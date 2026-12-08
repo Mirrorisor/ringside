@@ -3,6 +3,12 @@
 {$APP_DOMAIN} {
 	encode zstd gzip
 
+	# TLS 1.3 only: TLS 1.2 is the one handshake that cannot use the post-quantum hybrid X25519MLKEM768 (docs/security.md).
+	# Every current browser speaks TLS 1.3; only very old clients (e.g. Android 4.x, IE11) are refused.
+	tls {
+		protocols tls1.3
+	}
+
 	header {
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options "nosniff"

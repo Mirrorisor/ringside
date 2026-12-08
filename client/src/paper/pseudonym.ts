@@ -27,13 +27,16 @@ const ANIMALS = [
 export const ephemeralPseudonymKey = (): string => randomBytes(32).toString("hex");
 
 /**
- * The key from the environment: PAPER_PSEUDONYM_SECRET when set (16+ bytes), else an HMAC of SESSION_SECRET with a fixed label (the session
+ * The key from the environment: PAPER_PSEUDONYM_SECRET when set (32+ bytes, a 256-bit key: docs/security.md), else an HMAC of SESSION_SECRET with a fixed label (the session
  * secret itself never leaves this function), else null (the caller falls back to an ephemeral key and says so).
  */
+/** Minimum length of PAPER_PSEUDONYM_SECRET: 32 bytes, so the HMAC key keeps 128-bit strength even against Grover's algorithm. */
+export const PSEUDONYM_SECRET_MIN_BYTES = 32;
+
 export function pseudonymKeyFromEnv(env: Record<string, string | undefined>): string | null {
   const own = env.PAPER_PSEUDONYM_SECRET ?? "";
   if (own) {
-    if (Buffer.byteLength(own, "utf8") < 16) throw new Error("PAPER_PSEUDONYM_SECRET must be at least 16 bytes");
+    if (Buffer.byteLength(own, "utf8") < PSEUDONYM_SECRET_MIN_BYTES) throw new Error(`PAPER_PSEUDONYM_SECRET must be at least ${PSEUDONYM_SECRET_MIN_BYTES} bytes`);
     return own;
   }
   const session = env.SESSION_SECRET ?? "";

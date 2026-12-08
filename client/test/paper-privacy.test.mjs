@@ -25,8 +25,9 @@ test("pseudonym: spread over many wallets, never contains the wallet", () => {
 
 test("pseudonym key: own secret wins, SESSION_SECRET is only used through an HMAC, nothing set = null", () => {
   assert.equal(pseudonymKeyFromEnv({}), null);
-  assert.equal(pseudonymKeyFromEnv({ PAPER_PSEUDONYM_SECRET: "p".repeat(20) }), "p".repeat(20));
-  assert.throws(() => pseudonymKeyFromEnv({ PAPER_PSEUDONYM_SECRET: "short" }), /16 bytes/);
+  assert.equal(pseudonymKeyFromEnv({ PAPER_PSEUDONYM_SECRET: "p".repeat(32) }), "p".repeat(32));
+  assert.throws(() => pseudonymKeyFromEnv({ PAPER_PSEUDONYM_SECRET: "short" }), /32 bytes/);
+  assert.throws(() => pseudonymKeyFromEnv({ PAPER_PSEUDONYM_SECRET: "p".repeat(20) }), /32 bytes/, "16-31 bytes is no longer enough");
   const session = "s".repeat(40), k = pseudonymKeyFromEnv({ SESSION_SECRET: session });
   assert.ok(k && k !== session && !k.includes(session), "the session secret itself is not the key");
   assert.equal(pseudonymKeyFromEnv({ SESSION_SECRET: session }), k, "deterministic");

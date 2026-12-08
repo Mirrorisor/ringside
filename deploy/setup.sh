@@ -78,4 +78,5 @@ Setup done. Next steps (from $HERE):
   2. nano .env      (set SESSION_SECRET and PAPER_RPC_URL; see README.md)
   3. docker compose up -d --build
   4. docker compose ps         (both services should be running; social "healthy")
+  5. Encrypt the backups: put an age post-quantum PUBLIC recipient in /opt/ringside/backup-age.pub (README.md section 6)
 NEXT

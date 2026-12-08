@@ -103,6 +103,16 @@ It pulls the latest code, rebuilds, restarts and removes old images. The databas
 17 3 * * * root bash /opt/ringside/ringside/deploy/backup.sh >> /var/log/ringside-backup.log 2>&1
 ```
 
+**Encrypt them** (docs/security.md, "Backups"). On YOUR machine, not the server, install age 1.3 or later and make a post-quantum key:
+`age-keygen -pq -o backup-age.key`. Keep that file safe; without it the backups can't be restored. Then put only the public line on the server:
+
+```bash
+age-keygen -y backup-age.key | ssh root@<droplet> 'cat > /opt/ringside/backup-age.pub'
+```
+
+The server needs `age` 1.3 or later in its PATH (Ubuntu 24.04's package is 1.1, which is too old for `age1pq1` recipients: use the release binary from
+github.com/FiloSottile/age, checking its sha256). From then on every backup is `social-*.db.gz.age`, and no plaintext copy stays on disk.
+
 Run one now and list them:
 
 ```bash
@@ -110,15 +120,22 @@ bash backup.sh
 ls -lh /opt/ringside/backups
 ```
 
-Restore (stops the app briefly; replace the file name):
+Copy them off the server regularly (on your machine): `rsync -a root@<droplet>:/opt/ringside/backups/ ./ringside-backups/`
+
+Restore (stops the app briefly; replace the file name). Decrypt on your machine, copy the plain file up, and delete it afterwards:
 
 ```bash
+# on your machine
+age -d -i backup-age.key social-YYYYMMDD-HHMMSS.db.gz.age | gunzip > restore.db
+scp restore.db root@<droplet>:/tmp/restore.db && rm restore.db
+# on the server, in /opt/ringside/ringside/deploy
 docker compose stop social
-gunzip -c /opt/ringside/backups/social-YYYYMMDD-HHMMSS.db.gz > /tmp/restore.db
 docker compose run --rm --no-deps -v /tmp/restore.db:/restore.db:ro social cp /restore.db /data/social.db
 docker compose up -d
 rm /tmp/restore.db
 ```
+
+(An old unencrypted `social-*.db.gz` restores the same way with `gunzip -c file > /tmp/restore.db` on the server.)
 
 Also enable DigitalOcean **Backups** on the droplet if you want whole-machine snapshots; the files above only cover the database.
 
