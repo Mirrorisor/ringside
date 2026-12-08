@@ -129,6 +129,9 @@ pub fn empty_vault() -> Vault {
         checkpoint_epoch_slot: 0,
         checkpoint_count: 0,
         upnl_checked_slot: 0,
+        lp_needed_sweep: 0,
+        lp_needed_checked: 0,
+        lp_needed_epoch: 0,
     }
 }
 
@@ -260,6 +263,18 @@ impl PlaintextEngine {
         Ok(())
     }
 
+    /// book_shortfall (lib.rs, F1).
+    fn book_shortfall(&mut self, mi: MarketId, realized: i128, shortfall: u64) -> i128 {
+        if shortfall == 0 {
+            return realized;
+        }
+        let m = &mut self.markets[mi].m;
+        m.trader_net_pnl -= shortfall as i128;
+        m.reduce_only = true;
+        m.adl_mode = true;
+        realized - shortfall as i128
+    }
+
     fn refund_order(&mut self, key: (Actor, MarketId, u8), reason: u8) -> EResult<FillOutcome> {
         let order = self.orders.remove(&key).expect("order");
         if order.collateral > 0 {
@@ -309,6 +324,11 @@ impl PlaintextEngine {
             rp::roll_vol_ref(&mut self.markets[mi].m, view.twap, slot);
             let vp = rp::vol_params(rp::vol_level(view.twap, rp::vol_baseline(&self.markets[mi].m, view.twap)));
             let fee = hk::mul_bps(order.size_usd, tp.fee_bps + vp.fee_surcharge_bps);
+            // F2 (lib.rs execute_order): refund collateral that can't pay the open fee.
+            let owed_now = if pos.size_usd > 0 { rp::funding_owed(&pos, self.markets[mi].m.funding_index) } else { 0 };
+            if (pos.collateral as i128) - owed_now + (order.collateral as i128) < fee as i128 {
+                return self.refund_order(key, rp::REJECT_COLLATERAL);
+            }
             let mut funding_realised = 0;
             if pos.size_usd > 0 {
                 let owed = rp::funding_owed(&pos, self.markets[mi].m.funding_index);
@@ -339,7 +359,7 @@ impl PlaintextEngine {
                 px
             } else {
                 let units = ((pos.size_usd as u128) << 64) / pos.entry_price_q64 + ((order.size_usd as u128) << 64) / px;
-                ((new_size as u128) << 64) / units
+                if units == 0 { px } else { ((new_size as u128) << 64) / units } // F3
             };
             pos.size_usd = new_size;
             pos.collateral = new_collateral;
@@ -347,6 +367,7 @@ impl PlaintextEngine {
             pos.opened_slot = slot;
             if is_long { market.oi_long += order.size_usd } else { market.oi_short += order.size_usd }
             rp::sync_position(&mut self.vault, market, order.side, (old_size, old_entry), (pos.size_usd, pos.entry_price_q64), net0);
+            
             req!(rp::net_oi(market) <= net0 || rp::net_within_lp(self.vault.net_oi_total, lp_value), "OiUtilization");
             self.vault.trader_collateral -= fee;
             self.distribute_fee(mi, fee, keeper)?;
@@ -363,6 +384,8 @@ impl PlaintextEngine {
             let fee_taken = fee.min(hk::apply_signed(pos.collateral, realized).unwrap_or(0));
             let funding_index = market.funding_index;
             self.distribute_fee(mi, fee_taken, keeper)?;
+            let (payout, shortfall) = rp::lp_backed_payout(&self.vault, self.vault_usdc, payout);
+            let realized = self.book_shortfall(mi, realized, shortfall);
             self.pay_from_vault(trader, payout)?;
             self.events.push(Event::Settled(Settlement {
                 kind: SettleKind::Close,
@@ -383,6 +406,7 @@ impl PlaintextEngine {
                 payout,
                 keeper_reward: 0,
                 to_insurance: 0,
+                shortfall,
             }));
             hk::reset_position(&mut pos);
             outcome = FillOutcome::Closed;
@@ -443,6 +467,7 @@ impl PlaintextEngine {
             payout: 0,
             keeper_reward: reward,
             to_insurance,
+            shortfall: 0,
         };
         // Plaintext: the liquidated position is published in PositionClosed — that is its reveal.
         self.events.push(Event::Revealed { trader, market: mi, side, equity, maintenance });
@@ -462,10 +487,11 @@ impl PlaintextEngine {
     fn adl_inner(&mut self, key: (Actor, MarketId, u8)) -> EResult<Option<Settlement>> {
         let (trader, mi, side) = key;
         let lp_value = rp::lp_assets(&self.vault, self.vault_usdc);
-        req!(self.markets[mi].m.adl_mode, "NotAdl");
+        let was_adl = self.markets[mi].m.adl_mode;
         self.cover(mi);
         hk::check_budget(&mut self.markets[mi].m, lp_value);
         if !self.markets[mi].m.adl_mode {
+            req!(was_adl, "NotAdl");
             return Ok(None);
         }
         let view = self.view(mi);
@@ -499,6 +525,8 @@ impl PlaintextEngine {
         if pos.side == rp::SIDE_LONG { market.oi_long -= pos.size_usd } else { market.oi_short -= pos.size_usd }
         rp::sync_position(&mut self.vault, market, pos.side, (pos.size_usd, pos.entry_price_q64), (0, 0), net0);
         let funding_index = market.funding_index;
+        let (payout, shortfall) = rp::lp_backed_payout(&self.vault, self.vault_usdc, payout);
+        let realized = self.book_shortfall(mi, realized, shortfall);
         self.pay_from_vault(trader, payout)?;
         let s = Settlement {
             kind: SettleKind::Adl,
@@ -519,6 +547,7 @@ impl PlaintextEngine {
             payout,
             keeper_reward: 0,
             to_insurance: 0,
+            shortfall,
         };
         self.events.push(Event::Settled(s.clone()));
         hk::reset_position(&mut pos);
@@ -624,7 +653,11 @@ impl PerpsEngine for PlaintextEngine {
             if r.request_total_shares > 0 {
                 amount = amount.min(rp::assets_for_shares(shares, r.request_assets, r.request_total_shares).map_err(err)?);
             }
-            req!(rp::net_within_lp(s.vault.net_oi_total, assets.saturating_sub(amount)), "OiUtilization");
+            let remaining = assets.saturating_sub(amount);
+            req!(rp::net_within_lp(s.vault.net_oi_total, remaining), "OiUtilization");
+            // F1: every market's lp_needed against what remains (direct path: every market passed, fresh).
+            let need = s.markets.iter().map(|x| rp::lp_needed(&x.m)).max().unwrap_or(0);
+            req!(remaining >= need, "OiUtilization");
             s.vault.total_shares -= shares;
             s.pay_from_vault(lp, amount)?;
             s.withdrawals.remove(&lp);

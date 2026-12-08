@@ -201,6 +201,9 @@ pub mod ringside_perps {
         v.bump = ctx.bumps.vault;
         v.net_oi_total = 0;
         v.unrealised_profit = 0;
+        v.lp_needed_sweep = 0;
+        v.lp_needed_checked = 0;
+        v.lp_needed_epoch = 0;
         Ok(())
     }
 
@@ -362,8 +365,12 @@ pub mod ringside_perps {
         if r.request_total_shares > 0 {
             amount = amount.min(assets_for_shares(shares, r.request_assets, r.request_total_shares)?);
         }
-        // LPs can't leave the open interest unbacked: what remains must still cover it.
-        require!(net_within_lp(ctx.accounts.vault.net_oi_total, assets.saturating_sub(amount)), PerpsError::OiUtilization);
+        // LPs can't leave the open interest unbacked: what remains (valued net of open winners' profit,
+        // `lp_assets`) must still cover it under the limits opens and ADL use (F1): the vault-wide net
+        // limit, and every market's per-side cap, realised budget and unrealised-profit guard (`lp_needed`).
+        let remaining = assets.saturating_sub(amount);
+        require!(net_within_lp(ctx.accounts.vault.net_oi_total, remaining), PerpsError::OiUtilization);
+        require!(remaining >= withdrawal_lp_needed(&ctx.accounts.vault, ctx.remaining_accounts)?, PerpsError::OiUtilization);
         ctx.accounts.vault.total_shares -= shares;
         pay_from_vault(&ctx.accounts.vault, &ctx.accounts.vault_usdc, &ctx.accounts.owner_usdc, &ctx.accounts.token_program, amount)?;
         Ok(())
@@ -545,6 +552,13 @@ pub mod ringside_perps {
             roll_vol_ref(market, view.twap, clock.slot);
             let vp = vol_params(vol_level(view.twap, vol_baseline(market, view.twap)));
             let fee = mul_bps(order.size_usd, tp.fee_bps + vp.fee_surcharge_bps);
+            // F2: collateral that can't even pay the open fee is refunded, not an arithmetic abort that
+            // would block the keeper until the order expires. Checked before anything is realised.
+            let owed_now = if pos.size_usd > 0 { funding_owed(pos, market.funding_index) } else { 0 };
+            if (pos.collateral as i128) - owed_now + (order.collateral as i128) < fee as i128 {
+                refund_order(vault, order, &ctx.accounts.vault_usdc, &ctx.accounts.owner_usdc, &ctx.accounts.token_program, REJECT_COLLATERAL)?;
+                return Ok(());
+            }
             // Realise funding into collateral before changing size.
             if pos.size_usd > 0 {
                 let owed = funding_owed(pos, market.funding_index);
@@ -572,7 +586,8 @@ pub mod ringside_perps {
                 px
             } else {
                 let units = ((pos.size_usd as u128) << 64) / pos.entry_price_q64 + ((order.size_usd as u128) << 64) / px;
-                ((new_size as u128) << 64) / units
+                // F3: dust sizes at a high price floor both terms to 0: no average to take, use the fill price.
+                if units == 0 { px } else { ((new_size as u128) << 64) / units }
             };
             pos.size_usd = new_size;
             pos.collateral = new_collateral;
@@ -597,6 +612,9 @@ pub mod ringside_perps {
             sync_position(vault, market, order.side, (pos.size_usd, pos.entry_price_q64), (0, 0), net0);
             let fee_taken = fee.min(apply_signed(pos.collateral, realized).unwrap_or(0));
             distribute_fee(vault, market, fee_taken, &ctx.accounts.vault_usdc, &ctx.accounts.keeper_usdc, &ctx.accounts.token_program)?;
+            ctx.accounts.vault_usdc.reload()?; // the keeper's fee share left it
+            let (payout, shortfall) = lp_backed_payout(vault, ctx.accounts.vault_usdc.amount, payout);
+            let realized = book_shortfall(market, pos, realized, shortfall);
             pay_from_vault(vault, &ctx.accounts.vault_usdc, &ctx.accounts.owner_usdc, &ctx.accounts.token_program, payout)?;
             emit!(PositionClosed { owner: pos.owner, market: pos.market, side: pos.side, realized_pnl: realized as i64, payout, mark_q64: px, reason: 0 });
             reset_position(pos);
@@ -664,11 +682,14 @@ pub mod ringside_perps {
         let clock = Clock::get()?;
         let lp_value = lp_assets(&ctx.accounts.vault, ctx.accounts.vault_usdc.amount);
         let market = &mut ctx.accounts.market;
-        require!(market.adl_mode, PerpsError::NotAdl);
+        let was_adl = market.adl_mode;
         let vault = &mut ctx.accounts.vault;
         cover_with_insurance(vault, market);
+        // F1: the budget includes unrealised profit (`upnl_snap`, refreshed by every crank), so a market
+        // whose open winners outgrew it enters ADL here, without waiting for a fill to notice.
         check_budget(market, lp_value);
         if !market.adl_mode {
+            require!(was_adl, PerpsError::NotAdl);
             return Ok(()); // recovered: mode cleared, nobody is deleveraged
         }
         let view = price_view(market, &ctx.accounts.curve, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
@@ -713,6 +734,8 @@ pub mod ringside_perps {
         let net0 = net_oi(market);
         if pos.side == SIDE_LONG { market.oi_long -= pos.size_usd } else { market.oi_short -= pos.size_usd }
         sync_position(vault, market, pos.side, (pos.size_usd, pos.entry_price_q64), (0, 0), net0);
+        let (payout, shortfall) = lp_backed_payout(vault, ctx.accounts.vault_usdc.amount, payout);
+        let realized = book_shortfall(market, pos, realized, shortfall);
         pay_from_vault(vault, &ctx.accounts.vault_usdc, &ctx.accounts.owner_usdc, &ctx.accounts.token_program, payout)?;
         emit!(PositionClosed { owner: pos.owner, market: pos.market, side: pos.side, realized_pnl: realized as i64, payout, mark_q64: px, reason: 2 });
         reset_position(pos);
@@ -1415,23 +1438,58 @@ fn cover_with_insurance(v: &mut Vault, m: &mut Market) {
 /// (checked wherever the budget is: fills, liquidations and ADL calls). The
 /// reduce-only flag stays until the admin lifts it with `set_market_limits`,
 /// because it may also have been set by hand.
+///
+/// F1 solvency guard: the market also goes into ADL while its open winners' unrealised profit
+/// (`upnl_snap`, net of its insurance) exceeds what LPs would still own after paying every open winner
+/// (`lp_value` = `lp_assets`), i.e. before that profit can outgrow the LP capital behind it. It clears with
+/// the budget, once that profit is back under ADL_CLEAR_BPS of `lp_value`. Realised profit alone keeps
+/// using the budget, so ordinary winning streaks are not deleveraged.
 fn check_budget(m: &mut Market, lp_value: u64) {
     let budget = (lp_value as u128 * tier_params(m.tier).budget_bps / BPS) as i128;
-    if m.trader_net_pnl > budget {
+    let upnl = m.upnl_snap as i128;
+    if m.trader_net_pnl > budget || upnl > lp_value as i128 {
         m.reduce_only = true;
         if !m.adl_mode {
             m.adl_mode = true;
             emit!(BudgetExhausted { mint: m.mint, trader_net_pnl: m.trader_net_pnl as i64 });
         }
-    } else if m.adl_mode && m.trader_net_pnl * (BPS as i128) <= budget * ADL_CLEAR_BPS {
+    } else if m.adl_mode && m.trader_net_pnl * (BPS as i128) <= budget * ADL_CLEAR_BPS && upnl * (BPS as i128) <= lp_value as i128 * ADL_CLEAR_BPS {
         m.adl_mode = false;
         emit!(AdlCleared { mint: m.mint, trader_net_pnl: m.trader_net_pnl as i64 });
     }
 }
 
+/// F1: the LP assets market `m` needs behind it to stay within the limits a withdrawal must keep:
+/// its larger side within GROSS_CAP_MULT x `lp_oi_cap` (the open-time cap), its realised net trader
+/// profit within its budget, and its unrealised profit within the solvency guard (`check_budget`).
+/// Rounded up, so `lp >= lp_needed(m)` implies all three hold.
+pub fn lp_needed(m: &Market) -> u64 {
+    let side = m.oi_long.max(m.oi_short) as u128;
+    let for_side = (side * BPS).div_ceil(LP_OI_CAP_BPS * GROSS_CAP_MULT as u128);
+    let for_budget = if m.trader_net_pnl > 0 { (m.trader_net_pnl as u128 * BPS).div_ceil(tier_params(m.tier).budget_bps) } else { 0 };
+    let need = for_side.max(for_budget).max(m.upnl_snap as u128);
+    need.min(u64::MAX as u128) as u64
+}
+
 /// Unrealised profit net of funding per unit of collateral (x1e6), for ADL ordering.
 fn profit_ratio(p: &Position, mark: u128, funding_index: i128) -> i128 {
     (pnl(p, mark) - funding_owed(p, funding_index)) * 1_000_000 / (p.collateral.max(1) as i128)
+}
+
+/// F1: books an unpaid part of a settlement's profit (`lp_backed_payout`). The trader's realised PnL and the
+/// market's net trader profit fall by it (it was never paid), and the market goes reduce-only and into ADL.
+fn book_shortfall(m: &mut Market, p: &Position, realized: i128, shortfall: u64) -> i128 {
+    if shortfall == 0 {
+        return realized;
+    }
+    m.trader_net_pnl -= shortfall as i128;
+    m.reduce_only = true;
+    if !m.adl_mode {
+        m.adl_mode = true;
+        emit!(BudgetExhausted { mint: m.mint, trader_net_pnl: m.trader_net_pnl.min(i64::MAX as i128) as i64 });
+    }
+    emit!(PayoutShortfall { owner: p.owner, market: p.market, side: p.side, shortfall });
+    realized - shortfall as i128
 }
 
 /// Returns (payout to trader, realised PnL to trader net of funding, floored
@@ -1451,6 +1509,8 @@ pub const REJECT_EXPIRED: u8 = 1;
 pub const REJECT_WARMUP: u8 = 2;
 /// An increase queued before the vault was paused.
 pub const REJECT_PAUSED: u8 = 3;
+/// F2: an increase whose collateral (with the position's, net of funding) is below its open fee.
+pub const REJECT_COLLATERAL: u8 = 4;
 
 /// Returns an order's escrowed collateral to its owner and reports the rejection.
 fn refund_order<'info>(
@@ -1533,6 +1593,37 @@ pub fn lp_assets(v: &Vault, balance: u64) -> u64 {
         .saturating_sub(v.unrealised_profit)
 }
 
+/// F1: the LP assets the markets need behind them (`lp_needed`), for `withdraw_liquidity`. With remaining
+/// accounts (already checked by `check_upnl_fresh` to be every market with open interest, freshly
+/// refreshed) it is read from them; without, from the newest complete checkpoint sweep
+/// (`lp_needed_checked`, raised by every refresh since), which must be the one `upnl_checked_slot` refers to.
+pub fn withdrawal_lp_needed(v: &Vault, rem: &[AccountInfo]) -> Result<u64> {
+    if !rem.is_empty() {
+        let mut max = 0u64;
+        for info in rem {
+            let m = Market::try_deserialize(&mut &info.try_borrow_data()?[..]).map_err(|_| error!(PerpsError::BadMarketAccount))?;
+            max = max.max(lp_needed(&m));
+        }
+        return Ok(max);
+    }
+    if v.oi_markets == 0 {
+        return Ok(0);
+    }
+    require!(v.lp_needed_epoch != 0 && v.lp_needed_epoch == v.upnl_checked_slot, PerpsError::StaleCheckpoint);
+    Ok(v.lp_needed_checked)
+}
+
+/// F1: what a settlement may pay out without touching other traders' collateral (`trader_collateral`,
+/// which no longer includes the settling position) or `reserved` fees and insurance: the vault's USDC
+/// balance less both. Returns (paid, shortfall). A shortfall is the LP vault's insolvency on this
+/// market: the trader is paid what LPs own and the rest of the profit is not paid (socialised onto the
+/// winner closing last; ADL, which the market is put into, normally closes winners before this).
+pub fn lp_backed_payout(v: &Vault, balance: u64, payout: u64) -> (u64, u64) {
+    let free = balance.saturating_sub(v.trader_collateral).saturating_sub(v.reserved);
+    let paid = payout.min(free);
+    (paid, payout - paid)
+}
+
 /// True when `net_oi_total` fits within `MAX_NET_UTIL_BPS` of `lp_value`.
 pub fn net_within_lp(net_oi_total: u64, lp_value: u64) -> bool {
     (net_oi_total as u128) * BPS <= (lp_value as u128) * MAX_NET_UTIL_BPS
@@ -1594,6 +1685,7 @@ pub fn refresh_upnl(v: &mut Vault, m: &mut Market, mark: u128, slot: u64) {
     v.unrealised_profit = v.unrealised_profit.saturating_sub(m.upnl_snap).saturating_add(new);
     m.upnl_snap = new;
     m.upnl_slot = slot;
+    note_lp_needed(v, m);
 }
 
 /// How old (slots) a market's unrealised-profit snapshot may be when LP shares are priced.
@@ -1673,6 +1765,7 @@ pub fn sweep_begin(v: &mut Vault, slot: u64, start: bool) {
     if replace && v.checkpoint_epoch_slot != slot.max(1) {
         v.checkpoint_epoch_slot = slot.max(1);
         v.checkpoint_count = 0;
+        v.lp_needed_sweep = 0;
     }
 }
 
@@ -1688,7 +1781,18 @@ pub fn sweep_note(v: &mut Vault, m: &mut Market) {
 pub fn sweep_finish(v: &mut Vault) {
     if v.checkpoint_count == v.oi_markets {
         v.upnl_checked_slot = v.upnl_checked_slot.max(v.checkpoint_epoch_slot);
+        if v.upnl_checked_slot == v.checkpoint_epoch_slot {
+            v.lp_needed_checked = v.lp_needed_sweep;
+            v.lp_needed_epoch = v.checkpoint_epoch_slot;
+        }
     }
+}
+
+/// F1: records a refreshed market's `lp_needed` for the withdrawal check.
+pub fn note_lp_needed(v: &mut Vault, m: &Market) {
+    let need = lp_needed(m);
+    v.lp_needed_sweep = v.lp_needed_sweep.max(need);
+    v.lp_needed_checked = v.lp_needed_checked.max(need);
 }
 
 /// The refresh `crank_funding` does, shared with the checkpoint.
@@ -1807,6 +1911,15 @@ pub struct Vault {
     /// Start of the newest COMPLETE sweep: every market with open interest was refreshed at or after
     /// this slot. LP pricing needs it within `UPNL_MAX_AGE_SLOTS`. APPENDED.
     pub upnl_checked_slot: u64,
+    /// F1: the largest `lp_needed` of any market, as seen by the sweep in progress (reset when a sweep
+    /// starts, raised by every market it refreshes). APPENDED: a resized vault reads 0, and
+    /// `lp_needed_epoch` 0 then refuses checkpoint-path withdrawals until a sweep completes.
+    pub lp_needed_sweep: u64,
+    /// `lp_needed_sweep` of the newest complete sweep, raised by every refresh since (cranks, fills):
+    /// what `withdraw_liquidity` checks the remaining LP assets against when no markets are passed. APPENDED.
+    pub lp_needed_checked: u64,
+    /// The sweep epoch `lp_needed_checked` belongs to (equals `upnl_checked_slot` when current). APPENDED.
+    pub lp_needed_epoch: u64,
 }
 
 #[account]
@@ -2458,6 +2571,16 @@ pub struct PositionClosed {
     pub reason: u8,
 }
 
+/// F1: a settlement's profit the LP vault could not pay without using other traders' collateral or
+/// reserved fees/insurance; the trader was paid `payout` (in `PositionClosed`) and not this.
+#[event]
+pub struct PayoutShortfall {
+    pub owner: Pubkey,
+    pub market: Pubkey,
+    pub side: u8,
+    pub shortfall: u64,
+}
+
 #[event]
 pub struct OrderRejected {
     pub owner: Pubkey,
@@ -2917,7 +3040,7 @@ mod tests {
         Vault {
             authority: Pubkey::default(), price_authority: Pubkey::default(), usdc_mint: Pubkey::default(), total_shares,
             trader_collateral: 0, reserved: 0, protocol_fees: 0, sol_usd_e6: 0, sol_usd_ts: 0, tier0_cap_bps: 0, skew_cap_bps: 0,
-            paused: false, bump: 0, net_oi_total: 0, unrealised_profit: 0, oi_markets: 0, checkpoint_epoch_slot: 0, checkpoint_count: 0, upnl_checked_slot: 0,
+            paused: false, bump: 0, net_oi_total: 0, unrealised_profit: 0, oi_markets: 0, checkpoint_epoch_slot: 0, checkpoint_count: 0, upnl_checked_slot: 0, lp_needed_sweep: 0, lp_needed_checked: 0, lp_needed_epoch: 0,
         }
     }
 
@@ -3245,7 +3368,7 @@ mod layout_fixture {
         Vault {
             authority: k(1), price_authority: k(2), usdc_mint: k(3), total_shares: 4, trader_collateral: 5, reserved: 6, protocol_fees: 7, sol_usd_e6: 8, sol_usd_ts: 9,
             tier0_cap_bps: 10, skew_cap_bps: 11, paused: false, bump: 255, net_oi_total: 12, unrealised_profit: 13, oi_markets: 14,
-            checkpoint_epoch_slot: 15, checkpoint_count: 16, upnl_checked_slot: 17,
+            checkpoint_epoch_slot: 15, checkpoint_count: 16, upnl_checked_slot: 17, lp_needed_sweep: 18, lp_needed_checked: 19, lp_needed_epoch: 20,
         }.try_serialize(&mut out).unwrap();
         println!("VAULT {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
         let mut out = Vec::new();
@@ -3266,7 +3389,7 @@ mod layout_fixture {
     /// Same for `VAULT_LEN`.
     #[test]
     fn vault_account_size_matches_resize_script() {
-        assert_eq!(8 + Vault::INIT_SPACE, 198);
+        assert_eq!(8 + Vault::INIT_SPACE, 222);
     }
     /// Same for `WITHDRAWAL_LEN` in `client/scripts/resize-accounts.ts`.
     #[test]

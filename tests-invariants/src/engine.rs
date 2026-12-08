@@ -64,6 +64,9 @@ pub struct Settlement {
     pub payout: u64,
     pub keeper_reward: u64,
     pub to_insurance: u64,
+    /// F1: profit the vault could not pay from LP-owned funds (`lp_backed_payout`); `realized` already
+    /// excludes it (the trader was paid `payout`, not this).
+    pub shortfall: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

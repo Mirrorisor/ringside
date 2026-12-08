@@ -3053,16 +3053,28 @@ async fn hardening_lp_cannot_withdraw_the_capital_behind_open_interest() {
     assert_eq!(custom_error(err), perr(perps::PerpsError::OiUtilization));
     assert_eq!((l.env.get::<perps::Vault>(fx.vault).await).total_shares, all, "nothing left the vault");
 
-    // Cancel and ask for a part that leaves enough LP capital ($8 of net OI needs >= $16): it pays.
+    // F1: a part that would leave about $20 passes the vault-wide net limit ($8 of net OI needs >= $16)
+    // but not the open-time cap: the $8 long side needs GROSS_CAP_MULT x 5% of the LP assets left, so
+    // >= $80. Refused too.
     l.env.send(&[cancel_withdrawal_ix(lp.pubkey())], &[&lp]).await.unwrap();
     l.env.advance_clock(perps::WITHDRAWAL_RECANCEL_COOLDOWN + 1).await;
     let part = all - all / 500; // leaves about $20
     l.env.send(&[request_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), part)], &[&lp]).await.unwrap();
     l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
     l.env.warp(2).await;
+    let err = l.env.send(&[with_market(complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc), fx.market)], &[&lp]).await.unwrap_err();
+    assert_eq!(custom_error(err), perr(perps::PerpsError::OiUtilization));
+
+    // Cancel and ask for a part that leaves enough LP capital (about $200): it pays.
+    l.env.send(&[cancel_withdrawal_ix(lp.pubkey())], &[&lp]).await.unwrap();
+    l.env.advance_clock(perps::WITHDRAWAL_RECANCEL_COOLDOWN + 1).await;
+    let part = all - all / 50; // leaves about $200
+    l.env.send(&[request_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), part)], &[&lp]).await.unwrap();
+    l.env.advance_clock(perps::WITHDRAW_DELAY_SECONDS + 1).await;
+    l.env.warp(2).await;
     let before = l.env.token_balance(fx.lp_usdc).await;
     l.env.send(&[with_market(complete_withdrawal_ix(fx.vault, fx.vault_usdc, lp.pubkey(), fx.lp_usdc), fx.market)], &[&lp]).await.unwrap();
-    assert!(l.env.token_balance(fx.lp_usdc).await - before > 9_900 * USDC);
+    assert!(l.env.token_balance(fx.lp_usdc).await - before > 9_700 * USDC);
 }
 
 #[tokio::test]
@@ -3522,4 +3534,91 @@ async fn hardening_vol_guard_shrinks_caps_and_adds_fee_after_a_sustained_move() 
     l.env.warp(5).await;
     l.env.send(&[execute_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG)], &[&keeper]).await.unwrap();
     assert_eq!((l.env.get::<perps::Position>(fx.position).await).size_usd, 0, "the long closed");
+}
+
+// --- F1 (fuzz): payouts never use other traders' collateral or reserved funds ---------
+
+/// Leaves only `free` of LP-owned USDC in the vault by booking the rest as reserved (as if fees and
+/// insurance had piled up): balance - trader_collateral - reserved == free.
+async fn leave_lp_owned(l: &mut Launched, fx: &PerpsFx, free: u64) {
+    let b = l.env.token_balance(fx.vault_usdc).await;
+    edit::<perps::Vault>(&mut l.env, fx.vault, |v| v.reserved = b - v.trader_collateral - free).await;
+}
+
+#[tokio::test]
+async fn fuzz_f1_winning_close_is_paid_only_from_lp_owned_funds() {
+    let (mut l, fx) = perps_market().await;
+    let trader = l.trader.insecure_clone();
+    let (sponsor, keeper) = (fx.sponsor.insecure_clone(), fx.keeper.insecure_clone());
+    // A winner (entry at half the price: about +$8 on $8) on a vault with $3 of LP-owned funds.
+    edit::<perps::Position>(&mut l.env, fx.position, |p| p.entry_price_q64 /= 2).await;
+    leave_lp_owned(&mut l, &fx, 3 * USDC).await;
+    l.env.warp(1).await;
+    l.env.send(&[order_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG, perps::ORDER_CLOSE, 0, 0)], &[&trader, &sponsor]).await.unwrap();
+    l.env.warp(5).await;
+    let pos: perps::Position = l.env.get(fx.position).await;
+    let t0 = l.env.token_balance(fx.trader_usdc).await;
+    l.env.send(&[execute_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG)], &[&keeper]).await.unwrap();
+    let payout = l.env.token_balance(fx.trader_usdc).await - t0;
+    // Owed: collateral + ~$8 - fee. Paid: the collateral back plus what LPs owned, not the rest.
+    assert!(payout < pos.collateral + 4 * USDC, "paid {payout}: more than LP-owned funds allowed");
+    assert!(payout > pos.collateral, "the trader still gets what the vault can pay: {payout}");
+    // INV-1: every other trader's collateral and every reserved unit are still in the vault.
+    let (v, m): (perps::Vault, perps::Market) = (l.env.get(fx.vault).await, l.env.get(fx.market).await);
+    assert!(l.env.token_balance(fx.vault_usdc).await >= v.trader_collateral + v.reserved, "vault below its liabilities");
+    assert!(m.adl_mode && m.reduce_only, "a shortfall puts the market into ADL");
+}
+
+#[tokio::test]
+async fn fuzz_f1_adl_starts_when_open_profit_outgrows_the_lp_capital() {
+    let (mut l, fx) = perps_market().await;
+    let keeper = fx.keeper.insecure_clone();
+    // The $8 long is up about $8; LPs own $5 net of nothing else. Not in ADL yet (no fill noticed it).
+    edit::<perps::Position>(&mut l.env, fx.position, |p| p.entry_price_q64 /= 2).await;
+    edit::<perps::Market>(&mut l.env, fx.market, |m| {
+        m.units_long *= 2; // the market's aggregate follows the edited entry
+    })
+    .await;
+    leave_lp_owned(&mut l, &fx, 5 * USDC).await;
+    l.env.warp(1).await;
+    l.env.send(&[crank_ix(&fx, l.curve)], &[]).await.unwrap();
+    let m: perps::Market = l.env.get(fx.market).await;
+    assert!(!m.adl_mode && m.upnl_snap > 5 * USDC, "open profit {} outgrew LP capital, ADL not yet on", m.upnl_snap);
+    // The keeper's ADL call notices it (it used to need adl_mode set first: NotAdl) and deleverages.
+    send_adl(&mut l, &fx, fx.position, fx.trader_usdc, &[], &keeper).await.unwrap();
+    let (m, p): (perps::Market, perps::Position) = (l.env.get(fx.market).await, l.env.get(fx.position).await);
+    assert!(m.reduce_only && p.size_usd == 0);
+    let v: perps::Vault = l.env.get(fx.vault).await;
+    assert!(l.env.token_balance(fx.vault_usdc).await >= v.trader_collateral + v.reserved);
+}
+
+#[tokio::test]
+async fn fuzz_f1_adl_still_refuses_a_healthy_market() {
+    let (mut l, fx) = perps_market().await;
+    let keeper = fx.keeper.insecure_clone();
+    edit::<perps::Position>(&mut l.env, fx.position, |p| p.entry_price_q64 /= 2).await;
+    edit::<perps::Market>(&mut l.env, fx.market, |m| m.units_long *= 2).await;
+    l.env.warp(1).await;
+    l.env.send(&[crank_ix(&fx, l.curve)], &[]).await.unwrap();
+    // $8 of open profit against ~$10,000 of LP assets: no ADL.
+    assert_eq!(send_adl(&mut l, &fx, fx.position, fx.trader_usdc, &[], &keeper).await.unwrap_err(), perr(perps::PerpsError::NotAdl));
+}
+
+// --- F2 (fuzz): an increase whose collateral can't pay its fee is refunded --------------
+
+#[tokio::test]
+async fn fuzz_f2_increase_with_collateral_below_fee_is_refunded() {
+    let (mut l, fx) = perps_market().await;
+    let (sponsor, keeper) = (fx.sponsor.insecure_clone(), fx.keeper.insecure_clone());
+    let (t, usdc) = second_trader(&mut l, &fx, perps::SIDE_SHORT).await;
+    let before = l.env.token_balance(usdc).await;
+    l.env.warp(1).await;
+    // 1 micro-USDC of collateral for $1 of size: the open fee (0.30%, 3,000) is more than the collateral.
+    l.env.send(&[order_ix(&l, &fx, t.pubkey(), usdc, perps::SIDE_SHORT, perps::ORDER_INCREASE, 1, USDC)], &[&t, &sponsor]).await.unwrap();
+    l.env.warp(5).await;
+    // It used to abort ("attempt to subtract with overflow") and block the keeper until expiry.
+    l.env.send(&[execute_ix(&l, &fx, t.pubkey(), usdc, perps::SIDE_SHORT)], &[&keeper]).await.unwrap();
+    assert_eq!(l.env.token_balance(usdc).await, before, "collateral refunded");
+    let p: perps::Position = l.env.get(pda_position(&t.pubkey(), &fx.market, perps::SIDE_SHORT)).await;
+    assert_eq!(p.size_usd, 0);
 }

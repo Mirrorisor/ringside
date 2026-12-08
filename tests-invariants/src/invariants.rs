@@ -51,6 +51,8 @@ pub struct Ledger {
     pub fee_splits: u64,
     pub insurance_spends: u64,
     pub adl_mode_states: u64,
+    /// F1: settlements paid short because LP-owned funds ran out.
+    pub shortfalls: u64,
     pub ops: u64,
 }
 
@@ -138,9 +140,14 @@ pub fn check_settlement(st: &Settlement, l: &mut Ledger) -> Result<(), String> {
         if st.realized < floor {
             return Err(format!("INV-5 realised {} below -collateral {floor}", st.realized));
         }
-        let clamped = st.realized == floor && gross_exact.lt_int(floor + 2);
+        // F1: an unpaid shortfall is taken off realised; the computed realised is realised + shortfall.
+        let computed = st.realized + st.shortfall as i128;
+        let clamped = computed == floor && gross_exact.lt_int(floor + 2);
+        if st.shortfall > 0 {
+            l.shortfalls += 1;
+        }
         if !clamped {
-            let d = Q2::diff(st.realized, &gross_exact);
+            let d = Q2::diff(computed, &gross_exact);
             if !d.abs_lt(2) {
                 return Err(format!("INV-2 realised {} vs exact {:.6}: dust >= 2 units", st.realized, gross_exact.to_f64()));
             }

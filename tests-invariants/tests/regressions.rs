@@ -1,6 +1,6 @@
 //! Minimal deterministic repros of every invariant break the fuzzers found on main @ 9712bd8.
-//! Each is `#[ignore]`d while it still fails, so CI stays green; run them with
-//! `cargo test --release --test regressions -- --ignored`. Remove the `#[ignore]` once fixed.
+//! F1 (INV-1), F2 and F3 are fixed and run un-ignored. The rest are `#[ignore]`d while they still
+//! fail, so CI stays green; run them with `cargo test --release --test regressions -- --ignored`.
 
 use ringside_invariants::engine::*;
 use ringside_invariants::invariants;
@@ -35,7 +35,6 @@ fn one_market(tier: u8, price_q64: u128, lp: u64) -> (PlaintextEngine, invariant
 /// payout exceeds the whole token account, at which point the winner's close reverts (unpayable)
 /// instead: either way the last party out is not paid in full.
 #[test]
-#[ignore = "F1: fails on main — unrealised profit is not bounded by LP capital (see README)"]
 fn f1_winner_paid_from_other_traders_collateral() {
     let setup = Setup { markets: vec![MarketCfg { tier: 1, price_q64: 281_474_976_710_656, sol_reserve: 10_000_000_000_000 }], lp_seed: 2_987_845_634 };
     let ops = vec![
@@ -59,7 +58,9 @@ fn f1_winner_paid_from_other_traders_collateral() {
 /// F1, the fuzzer's shrunk form as found: the mark-to-market check (INV-1s: every position could
 /// close at the mark out of vault cash) fails first, before anyone closes.
 #[test]
-#[ignore = "F1: mark-to-market shortfall under the same fuzzer scenario (see README)"]
+#[ignore = "F1 (strict MTM): still short after the fix. A ~15x move after a withdrawal that the caps \
+allowed; nothing in this op list runs ADL (no keeper), and INV-1s holds no payout cap. The program now \
+pays only LP-owned funds (INV-1, test above) and trips ADL via the solvency guard."]
 fn f1_mtm_shortfall_minimal() {
     let setup = Setup { markets: vec![MarketCfg { tier: 1, price_q64: 281_474_976_710_656, sol_reserve: 10_000_000_000_000 }], lp_seed: 2_987_845_634 };
     let ops = vec![
@@ -86,7 +87,6 @@ fn f1_mtm_shortfall_minimal() {
 /// Repro: Tier 0, fresh position, collateral 1 (1 micro-USDC), size 667 (fee = 667 x 30 bps = 2).
 /// Expected: a clean refund or `Leverage` error. Observed: "attempt to subtract with overflow".
 #[test]
-#[ignore = "F2: fails on main — execute_order underflows when collateral < fee"]
 fn f2_increase_with_collateral_below_fee_panics() {
     let (mut e, _) = one_market(0, 1u128 << 49, 1_000_000_000_000);
     e.request_order(OrderReq { trader: 0, market: 0, side: SIDE_LONG, kind: 0, collateral: 1, size_usd: 667, acceptable_price_q64: u128::MAX }).unwrap();
@@ -103,7 +103,6 @@ fn f2_increase_with_collateral_below_fee_panics() {
 /// second increase of size 1. Expected: fill or clean error. Observed: "attempt to divide by zero".
 /// Grief only (keeper execute aborts until expiry).
 #[test]
-#[ignore = "F3: fails on main — entry averaging divides by zero on dust sizes"]
 fn f3_second_fill_on_dust_position_divides_by_zero() {
     let (mut e, _) = one_market(2, 1u128 << 65, 1_000_000_000_000);
     for _ in 0..2 {
