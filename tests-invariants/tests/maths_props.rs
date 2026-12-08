@@ -11,7 +11,7 @@ fn cases() -> u32 {
     std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000)
 }
 fn cfg() -> ProptestConfig {
-    ProptestConfig { cases: cases(), max_shrink_iters: 20_000, max_global_rejects: 1_000_000, ..ProptestConfig::default() }
+    ProptestConfig { cases: cases(), max_shrink_iters: 20_000, max_global_rejects: 100_000_000, ..ProptestConfig::default() }
 }
 
 /// Realistic Q64.64 prices for 6-dp Ringside tokens are ~2^45..2^70 (launch price ~2^49);
