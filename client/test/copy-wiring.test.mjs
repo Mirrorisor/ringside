@@ -44,6 +44,8 @@ test("SocialPort adapter reads enabled settings of current followers and notifie
     s.store.follow(BOB, LEADER); s.store.putCopySettings(settings(BOB, { enabled: false }));
     s.store.putCopySettings(settings("5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1")); // not following: ignored
     const port = httpSocialPort({ baseUrl: s.url, secret: INTERNAL });
+    assert.deepEqual(await port.copySettingsForLeader(LEADER), [], "a leader who has not opted in to copying is never copied (docs/privacy.md)");
+    s.store.putProfile({ ...s.store.getProfile(LEADER), public: true, allowCopy: true });
     const got = await port.copySettingsForLeader(LEADER);
     assert.deepEqual(got.map((x) => x.follower), [ALICE]);
     assert.deepEqual(got[0], settings(ALICE));
@@ -132,6 +134,7 @@ test("entry wiring: ports from env, service answers /health on loopback and shut
     assert.deepEqual(await (await fetch(`http://127.0.0.1:${addr.port}/health`)).json(), { ok: true });
     // The engine's port is the real one: settings written through the social store reach it.
     s.store.follow(ALICE, LEADER); s.store.putCopySettings(settings(ALICE));
+    s.store.putProfile({ ...s.store.getProfile(LEADER), public: true, allowCopy: true }); // the leader's copy opt-in (docs/privacy.md)
     assert.equal((await sp.copySettingsForLeader(LEADER)).length, 1);
   } finally {
     await new Promise((r) => { svc.server.closeAllConnections(); svc.server.close(r); });

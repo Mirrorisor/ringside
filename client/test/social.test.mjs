@@ -171,7 +171,13 @@ test("profiles: validation, sanitising, privacy, counts", async () => {
   const s = await setup();
   try {
     const a = await s.login(), b = await s.login();
-    assert.deepEqual((await s.call("GET", "/me", { token: a.token })).json, { wallet: a.wallet, displayName: "", bio: "", avatarUrl: null, public: true });
+    // Private by default (docs/privacy.md): nothing is shown to others until the owner opts in.
+    assert.deepEqual((await s.call("GET", "/me", { token: a.token })).json, { wallet: a.wallet, displayName: "", bio: "", avatarUrl: null, public: false, allowCopy: false, hideFromLeaderboard: false });
+    assert.equal((await s.call("GET", `/users/${a.wallet}`, { token: b.token })).status, 404, "a new profile is private");
+    assert.equal((await s.call("POST", `/follows/${a.wallet}`, { token: b.token })).status, 404, "a private profile cannot be followed");
+    assert.equal(code(await s.call("PUT", "/me", { token: a.token, body: { allowCopy: true } })), "copy_needs_public");
+    for (const body of [{ allowCopy: "yes" }, { hideFromLeaderboard: 1 }]) assert.equal((await s.call("PUT", "/me", { token: a.token, body })).status, 400, JSON.stringify(body));
+    assert.equal((await s.call("PUT", "/me", { token: a.token, body: { public: true } })).json.public, true);
     const put = await s.call("PUT", "/me", { token: a.token, body: { displayName: "  Al\u0000i‮ce\n ", bio: "line1\nli\u0007ne2", avatarUrl: "https://cdn.example.com/a.png" } });
     assert.equal(put.status, 200);
     assert.equal(put.json.displayName, "Alice");
@@ -182,11 +188,17 @@ test("profiles: validation, sanitising, privacy, counts", async () => {
       { avatarUrl: "data:image/png;base64,AAAA" }, { avatarUrl: "https://example.com/" + "a".repeat(600) },
     ]) assert.equal((await s.call("PUT", "/me", { token: a.token, body })).status, 400, JSON.stringify(body).slice(0, 60));
     await s.call("POST", `/follows/${a.wallet}`, { token: b.token });
+    assert.equal((await s.call("GET", `/users/${a.wallet}`, { token: b.token })).json.followers, 0, "a private follower is not counted for others");
+    await s.call("PUT", "/me", { token: b.token, body: { public: true } });
     const pub = await s.call("GET", `/users/${a.wallet}`, { token: b.token });
     assert.equal(pub.json.displayName, "Alice");
     assert.equal(pub.json.followers, 1);
     assert.equal(pub.json.following, 0);
-    await s.call("PUT", "/me", { token: a.token, body: { public: false } });
+    const both = await s.call("PUT", "/me", { token: a.token, body: { allowCopy: true, hideFromLeaderboard: true } });
+    assert.deepEqual([both.json.allowCopy, both.json.hideFromLeaderboard], [true, true]);
+    assert.equal((await s.call("GET", `/users/${a.wallet}`, { token: b.token })).json.hideFromLeaderboard, undefined, "only the owner sees hideFromLeaderboard");
+    const off = await s.call("PUT", "/me", { token: a.token, body: { public: false } });
+    assert.equal(off.json.allowCopy, false, "going private ends copying");
     assert.equal((await s.call("GET", `/users/${a.wallet}`, { token: b.token })).status, 404);
     assert.equal((await s.call("GET", `/users/${a.wallet}`, { token: a.token })).status, 200);
     assert.equal((await s.call("GET", `/users/notawallet`, { token: a.token })).status, 400);
@@ -197,6 +209,7 @@ test("follows: idempotent, self refused, cap, listing", async () => {
   const s = await setup({ maxFollows: 2 });
   try {
     const a = await s.login(), b = await s.login(), c = await s.login(), d = await s.login();
+    for (const u of [a, b, c, d]) await s.call("PUT", "/me", { token: u.token, body: { public: true } }); // follows need public profiles
     const self = await s.call("POST", `/follows/${a.wallet}`, { token: a.token });
     assert.equal(self.status, 400);
     assert.equal(code(self), "self_follow");
@@ -220,6 +233,7 @@ test("copy settings: need follow first, defaults, bounds, only enabled returned"
   const s = await setup();
   try {
     const f = await s.login(), f2 = await s.login(), l = await s.login();
+    await s.call("PUT", "/me", { token: l.token, body: { public: true } }); // public, but not yet copyable
     const url = `/copy-settings/${l.wallet}`;
     const SOL = 1_000_000_000;
     assert.equal(code(await s.call("GET", url, { token: f.token })), "not_following");
@@ -250,6 +264,11 @@ test("copy settings: need follow first, defaults, bounds, only enabled returned"
       assert.equal(r.status, 400, JSON.stringify(body));
       assert.equal(code(r), "invalid_copy_settings");
     }
+    // Copying needs the leader's explicit opt-in (docs/privacy.md).
+    const refused = await s.call("PUT", url, { token: f.token, body: { enabled: true } });
+    assert.deepEqual([refused.status, code(refused)], [403, "not_copyable"]);
+    assert.equal((await s.call("PUT", url, { token: f.token, body: { enabled: false, slippageBps: 200 } })).status, 200, "disabled settings can be saved");
+    await s.call("PUT", "/me", { token: l.token, body: { allowCopy: true } });
     const ok = await s.call("PUT", url, { token: f.token, body: {
       enabled: true, mode: "ratio", ratioBps: 500, maxPerTradeLamports: 2 * SOL, dailyCapLamports: 4 * SOL,
       slippageBps: 3000, maxLeverage: 10, copyPerps: true, skipFlags: ["sniper"], minTokenAgeSec: 60,
@@ -265,6 +284,14 @@ test("copy settings: need follow first, defaults, bounds, only enabled returned"
     assert.deepEqual(await s.store.copySettingsForLeader(l.wallet), []);
     await s.call("PUT", url, { token: f.token, body: { enabled: true } });
     assert.equal((await s.store.copySettingsForLeader(l.wallet)).length, 1);
+    // The leader opting out (or going private) stops copying at once, whatever the followers' settings say.
+    await s.call("PUT", "/me", { token: l.token, body: { allowCopy: false } });
+    assert.deepEqual(await s.store.copySettingsForLeader(l.wallet), []);
+    await s.call("PUT", "/me", { token: l.token, body: { allowCopy: true } });
+    assert.equal((await s.store.copySettingsForLeader(l.wallet)).length, 1);
+    await s.call("PUT", "/me", { token: l.token, body: { public: false } });
+    assert.deepEqual(await s.store.copySettingsForLeader(l.wallet), []);
+    await s.call("PUT", "/me", { token: l.token, body: { public: true, allowCopy: true } });
     await s.call("DELETE", `/follows/${l.wallet}`, { token: f.token });
     assert.deepEqual(await s.store.copySettingsForLeader(l.wallet), []);
   } finally { s.close(); }
@@ -379,6 +406,7 @@ test("L3: private profiles are hidden from followers/following lists and counts;
   const s = await setup();
   try {
     const [a, b, c, ghost] = [await s.login(), await s.login(), await s.login(), newUser()];
+    for (const u of [a, b, c]) await s.call("PUT", "/me", { token: u.token, body: { public: true } });
     await s.call("POST", `/follows/${a.wallet}`, { token: b.token });
     await s.call("POST", `/follows/${a.wallet}`, { token: c.token });
     await s.call("PUT", "/me", { token: c.token, body: { public: false } }); // c goes private
@@ -454,4 +482,52 @@ test("L5: logout revokes earlier tokens; default TTL is 12 h; revocation port", 
     const again = await s.login(u);
     assert.equal((await s.call("GET", "/me", { token: again.token })).status, 200);
   } finally { s.close(); }
+});
+
+// ---- privacy migration (docs/privacy.md) ------------------------------------------------------
+
+test("privacy migration: an old database's profiles all become private once; later opt-ins survive restarts", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { PRIVACY_MIGRATION } = await import("../dist/social/store.js");
+  const dir = mkdtempSync(join(tmpdir(), "social-privacy-"));
+  const path = join(dir, "social.db");
+  try {
+    // A database written by the old code: profiles table without the new columns, public = 1 (the old default) or 0.
+    const old = new DatabaseSync(path);
+    old.exec("CREATE TABLE profiles (wallet TEXT PRIMARY KEY, display_name TEXT NOT NULL, bio TEXT NOT NULL, avatar_url TEXT, public INTEGER NOT NULL)");
+    old.prepare("INSERT INTO profiles VALUES (?, ?, ?, ?, ?)").run("W1", "Alice", "", null, 1);
+    old.prepare("INSERT INTO profiles VALUES (?, ?, ?, ?, ?)").run("W2", "Bob", "", null, 0);
+    old.close();
+    const s1 = new SocialStore(path);
+    assert.equal(s1.migratedToPrivate, 1, "only the public one changed");
+    assert.equal(s1.getProfile("W1").public, false);
+    assert.equal(s1.getProfile("W1").displayName, "Alice", "names and bios are kept");
+    assert.equal(s1.getProfile("W2").public, false);
+    assert.equal(s1.getProfile("W3").public, false, "no profile = private");
+    s1.putProfile({ ...s1.getProfile("W1"), public: true, allowCopy: true }); // Alice opts in again
+    s1.close();
+    const s2 = new SocialStore(path);
+    assert.equal(s2.migratedToPrivate, 0, "runs once per database");
+    assert.equal(s2.getProfile("W1").public, true);
+    assert.equal(s2.getProfile("W1").allowCopy, true);
+    s2.close();
+    const raw = new DatabaseSync(path);
+    assert.ok(raw.prepare("SELECT value FROM social_meta WHERE key = ?").get(PRIVACY_MIGRATION), "marked done");
+    raw.close();
+    // A fresh database marks the migration done with nothing to change.
+    const fresh = new SocialStore(":memory:");
+    assert.equal(fresh.migratedToPrivate, 0);
+    fresh.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("allowCopy is never stored without public", () => {
+  const s = new SocialStore(":memory:");
+  s.putProfile({ wallet: "W1", displayName: "", bio: "", avatarUrl: null, public: false, allowCopy: true, hideFromLeaderboard: false });
+  assert.equal(s.getProfile("W1").allowCopy, false);
+  assert.equal(s.isCopyable("W1"), false);
+  s.close();
 });

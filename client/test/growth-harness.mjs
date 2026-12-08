@@ -9,9 +9,18 @@ import { newUser, b58 } from "./paper-harness.mjs";
 export { newUser, b58, SocialStore, PaperStore, createGrowth };
 
 export const SECRET = "g".repeat(40), DOMAIN = "app.ringside.test";
+/** Gives `wallet` a public profile when it has none (the opt-in a real user makes on the Privacy card). */
+export function optIn(social, wallet) {
+  if (!social.database.prepare("SELECT 1 FROM profiles WHERE wallet = ?").get(wallet)) social.putProfile({ wallet, displayName: "", bio: "", avatarUrl: null, public: true, allowCopy: false, hideFromLeaderboard: false });
+}
 export const USD = (n) => BigInt(Math.round(n * 1e6));
-/** Inserts one trade-log row; amounts in USD numbers. Closing rows by default. */
+/**
+ * Inserts one trade-log row; amounts in USD numbers. Closing rows by default. Profiles are private by default (docs/privacy.md) and the public
+ * growth boards list only opted-in wallets, so a trader without a profile is given a public one here (the rankings are what these tests check);
+ * a test that wants a private trader sets that profile itself, before or after.
+ */
 export function trade(ps, { ts, wallet, mint = "hl:BTC", kind = "close", side = 0, size = 100, collateral = 100, pnl = 0, basis = collateral }) {
+  optIn(ps.social, wallet);
   return ps.addTrade({ ts, wallet, mint, kind, side, sizeUsd: USD(size), collateral: USD(collateral), px: 1n, mark: 1n, fee: 0n, payout: USD(basis + pnl), pnl: USD(pnl), basis: USD(basis) });
 }
 export async function growthServer(o = {}) {

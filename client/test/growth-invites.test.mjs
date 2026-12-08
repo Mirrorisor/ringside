@@ -131,6 +131,7 @@ test("invites leaderboard: referrals count in the season the referred wallet sig
     for (const u of [star, mid, priv]) { store.recordSignIn(u.wallet, (S0 - 86_400) * 1000); R.recordSignIn(u.wallet, `10.${100 + [star, mid, priv].indexOf(u)}.1.1`, (S0 - 86_400) * 1000); }
     store.putProfile({ wallet: star.wallet, displayName: "Star", bio: "", avatarUrl: null, public: true });
     store.putProfile({ wallet: priv.wallet, displayName: "Hidden", bio: "", avatarUrl: null, public: false });
+    store.putProfile({ wallet: mid.wallet, displayName: "", bio: "", avatarUrl: null, public: true }); // opted in, no name (private is the default)
     const refer = (who, at, trades, ipn) => {
       const w = newUser().wallet, ms = at * 1000;
       store.recordSignIn(w, ms); R.recordSignIn(w, `172.16.${ipn}.1`, ms);

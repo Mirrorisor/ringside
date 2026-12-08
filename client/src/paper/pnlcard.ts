@@ -25,7 +25,13 @@ export interface PnlCardInput {
   /** entry price, SOL per token */ entry: number | null; /** exit price (closed) or the current mark (open), SOL per token */ exit: number | null;
   status: "closed" | "open";
   /** The unit of entry / exit: "sol" (SOL per token, the default) or "usd" (USD per coin: a Hyperliquid market) */ quote?: "sol" | "usd";
-  name?: string; wallet?: string; /** unix seconds, for the date line */ ts?: number;
+  /** The name the trader typed for this card (optional). */ name?: string;
+  /**
+   * The fallback label when no name is typed: the season pseudonym (or the public display name) from GET /paper/account `identity.cardName`.
+   * The card never shows a wallet address (docs/privacy.md): there is deliberately no wallet field.
+   */
+  pseudonym?: string;
+  /** unix seconds, for the date line */ ts?: number;
 }
 
 // Control characters (C0, DEL, C1), zero-width and bidi controls, line / paragraph separators, BOM.
@@ -57,7 +63,7 @@ export function cardText(i: PnlCardInput) {
   const symbol = sanitizeText(i.symbol, 12) || "TOKEN";
   const side = i.side === "short" ? "SHORT" : "LONG";
   const lev = finite(i.leverage) && i.leverage > 0 ? `${Math.min(i.leverage, 999).toFixed(1)}x` : "";
-  const who = sanitizeText(i.name, 24) || shortWallet(i.wallet ?? "") || "paper trader";
+  const who = sanitizeText(i.name, 24) || sanitizeText(i.pseudonym, 24) || "paper trader";
   return {
     symbol, side, lev,
     roi: finite(i.roiPct) ? `${fmtSigned(i.roiPct)}%` : "–",

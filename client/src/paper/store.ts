@@ -304,22 +304,25 @@ export class PaperStore implements HistoryStore, TokenInfoStore {
 
   /**
    * Leaderboard rows over closing events in [`sinceSec`, `untilSec`) (0 and no end = all time): realised PnL, return on closed capital, win rate.
-   * Wallets whose profile is private are left out, like the social lists.
+   * Every trader is ranked except those who chose `hideFromLeaderboard`; `isPublic` says whether the profile opted in to being public (a missing
+   * profile is private). The display name is only returned for public profiles: the service shows everyone else under a season pseudonym.
    */
   leaderboard(sinceSec: number, minTrades: number, metric: "pnl" | "roi" | "winrate", limit: number, untilSec = Number.MAX_SAFE_INTEGER): LeaderRow[] {
     const order = metric === "pnl" ? "pnl DESC" : metric === "roi" ? "(pnl * 1.0 / basis) DESC" : "(wins * 1.0 / trades) DESC, pnl DESC";
     const rows = this.db.prepare(`SELECT t.wallet AS wallet, SUM(t.pnl) AS pnl, SUM(t.basis) AS basis, COUNT(*) AS trades, SUM(CASE WHEN t.pnl > 0 THEN 1 ELSE 0 END) AS wins,
-        COALESCE(p.display_name, '') AS display_name
+        CASE WHEN COALESCE(p.public, 0) = 1 THEN COALESCE(p.display_name, '') ELSE '' END AS display_name, COALESCE(p.public, 0) AS pub
       FROM paper_trades t LEFT JOIN profiles p ON p.wallet = t.wallet
-      WHERE t.kind IN ('reduce', 'close', 'liquidation', 'adl') AND t.ts >= ? AND t.ts < ? AND COALESCE(p.public, 1) = 1
+      WHERE t.kind IN ('reduce', 'close', 'liquidation', 'adl') AND t.ts >= ? AND t.ts < ? AND COALESCE(p.hide_board, 0) = 0
       GROUP BY t.wallet HAVING COUNT(*) >= ? AND SUM(t.basis) > 0 ORDER BY ${order}, t.wallet LIMIT ?`).all(sinceSec, untilSec, minTrades, limit) as Record<string, unknown>[];
-    return rows.map((r) => ({ wallet: String(r.wallet), displayName: String(r.display_name), pnl: big(r.pnl), basis: big(r.basis), trades: n(r.trades), wins: n(r.wins) }));
+    return rows.map((r) => ({ wallet: String(r.wallet), displayName: String(r.display_name), isPublic: Number(r.pub) === 1, pnl: big(r.pnl), basis: big(r.basis), trades: n(r.trades), wins: n(r.wins) }));
   }
+  /** The wallet's profile (private defaults when it has none), for the owner's own identity in the account summary. */
+  profileOf(wallet: string) { return this.social.getProfile(wallet); }
   /** One wallet's numbers for the same window (for "your rank"), even when private. */
   walletStats(wallet: string, sinceSec: number, untilSec = Number.MAX_SAFE_INTEGER): LeaderRow {
     const r = this.db.prepare(`SELECT COALESCE(SUM(pnl), 0) AS pnl, COALESCE(SUM(basis), 0) AS basis, COUNT(*) AS trades, COALESCE(SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), 0) AS wins
       FROM paper_trades WHERE wallet = ? AND kind IN ('reduce', 'close', 'liquidation', 'adl') AND ts >= ? AND ts < ?`).get(wallet, sinceSec, untilSec) as Record<string, unknown>;
-    return { wallet, displayName: "", pnl: big(r.pnl), basis: big(r.basis), trades: n(r.trades), wins: n(r.wins) };
+    return { wallet, displayName: "", isPublic: false, pnl: big(r.pnl), basis: big(r.basis), trades: n(r.trades), wins: n(r.wins) };
   }
   /** Trade-log totals per market for analytics (volume and counts). */
   tradeTotals(): Map<string, { trades: number; traders: number; volume: bigint }> {
@@ -328,4 +331,4 @@ export class PaperStore implements HistoryStore, TokenInfoStore {
   }
   activeTraders(sinceSec: number): number { return n((this.db.prepare("SELECT COUNT(DISTINCT wallet) AS c FROM paper_trades WHERE ts >= ?").get(sinceSec) as { c: number }).c); }
 }
-export interface LeaderRow { wallet: string; displayName: string; pnl: bigint; basis: bigint; trades: number; wins: number }
+export interface LeaderRow { wallet: string; displayName: string; isPublic: boolean; pnl: bigint; basis: bigint; trades: number; wins: number }

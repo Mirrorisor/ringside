@@ -132,10 +132,10 @@ export class Challenges {
   private compute(def: ChallengeDef, w: DayWindow): Entry[] {
     if (!this.hasTrades()) return [];
     const base = `FROM paper_trades t LEFT JOIN profiles p ON p.wallet = t.wallet WHERE t.kind IN (${CLOSING}) AND t.ts >= ? AND t.ts < ? AND t.pnl > 0`;
-    const sel = "t.id AS id, t.ts AS ts, t.wallet AS wallet, t.pnl AS pnl, t.basis AS basis, COALESCE(p.display_name, '') AS dn, COALESCE(p.public, 1) AS pub";
+    const sel = "t.id AS id, t.ts AS ts, t.wallet AS wallet, t.pnl AS pnl, t.basis AS basis, COALESCE(p.display_name, '') AS dn, COALESCE(p.public, 0) AS pub";
     const args: (string | number)[] = [w.startsAt, w.endsAt];
     if (def.id === "top-trader") {
-      const rows = this.db.prepare(`SELECT t.wallet AS wallet, SUM(t.pnl) AS total, COUNT(*) AS n, MAX(t.ts) AS ts, MAX(t.id) AS id, COALESCE(p.display_name, '') AS dn, COALESCE(p.public, 1) AS pub
+      const rows = this.db.prepare(`SELECT t.wallet AS wallet, SUM(t.pnl) AS total, COUNT(*) AS n, MAX(t.ts) AS ts, MAX(t.id) AS id, COALESCE(p.display_name, '') AS dn, COALESCE(p.public, 0) AS pub
         FROM paper_trades t LEFT JOIN profiles p ON p.wallet = t.wallet WHERE t.kind IN (${CLOSING}) AND t.ts >= ? AND t.ts < ?
         GROUP BY t.wallet HAVING COUNT(*) >= ? AND SUM(t.pnl) > 0 ORDER BY total DESC, ts ASC, id ASC, t.wallet ASC LIMIT ${MAX_ROWS}`).all(...args, this.o.minTraderTrades ?? MIN_TRADES_TOP_TRADER) as Record<string, unknown>[];
       return rows.map((r) => ({ wallet: String(r.wallet), displayName: String(r.dn), isPublic: Number(r.pub) === 1, raw: Number(r.total), closedTs: Number(r.ts), trades: Number(r.n) }));

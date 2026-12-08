@@ -6,13 +6,15 @@
  *                                                    (`token` is the social token; use tokens.copy / tokens.sponsor
  *                                                    at those services: each token works at its own service only)
  *   POST /auth/logout                              revokes every token issued to the caller up to now
- *   GET/PUT /me                                    profile (public: displayName, bio, avatarUrl, public)
- *   GET /users/:wallet                             public profile + followers/following counts
+ *   GET/PUT /me                                    own profile {displayName, bio, avatarUrl, public, allowCopy, hideFromLeaderboard}.
+ *                                                  PRIVATE BY DEFAULT: `public` is an opt-in; `allowCopy` (copy trading of this wallet) needs `public`
+ *                                                  and is cleared when the profile goes private. See docs/privacy.md.
+ *   GET /users/:wallet                             public profile + followers/following counts (404 for a private profile)
  *   GET /users/:wallet/followers?limit&cursor      private profiles are hidden from others' lists and counts
  *   GET /users/:wallet/following
  *   GET /follows                                   -> {following}
  *   POST/DELETE /follows/:wallet                   idempotent
- *   GET/PUT /copy-settings/:leader                 requires following the leader
+ *   GET/PUT /copy-settings/:leader                 requires following the leader; enabling also needs the leader's allowCopy opt-in
  *   GET /notifications?limit&before                -> {notifications, next}
  *   GET /notifications/stream                      Server-Sent Events (Authorization: Bearer)
  *   GET /health
@@ -218,12 +220,17 @@ export function createSocialServer(opts: SocialOptions): Server {
   }
 
   // ---- profiles ----
-  const publicProfile = (p: ReturnType<SocialStore["getProfile"]>) => ({ wallet: p.wallet, displayName: p.displayName, bio: p.bio, avatarUrl: p.avatarUrl, public: p.public });
+  /** Others see a public profile's fields and its copy opt-in; the owner also sees `hideFromLeaderboard`. */
+  const publicProfile = (p: ReturnType<SocialStore["getProfile"]>, own = false) => ({
+    wallet: p.wallet, displayName: p.displayName, bio: p.bio, avatarUrl: p.avatarUrl, public: p.public, allowCopy: p.allowCopy,
+    ...(own ? { hideFromLeaderboard: p.hideFromLeaderboard } : {}),
+  });
+  const profileBool = (v: unknown, code: string, name: string): boolean => { if (typeof v !== "boolean") throw bad(code, `${name} must be a boolean.`); return v; };
 
   async function putMe(req: IncomingMessage, res: ServerResponse, me: string) {
     const b = await readJson(req);
     const p = store.getProfile(me);
-    for (const k of Object.keys(b)) if (!["displayName", "bio", "avatarUrl", "public"].includes(k)) throw bad("unknown_field", `Unknown field: ${k.slice(0, 40)}`);
+    for (const k of Object.keys(b)) if (!["displayName", "bio", "avatarUrl", "public", "allowCopy", "hideFromLeaderboard"].includes(k)) throw bad("unknown_field", `Unknown field: ${k.slice(0, 40)}`);
     if (b.displayName !== undefined) {
       if (typeof b.displayName !== "string") throw bad("invalid_display_name", "displayName must be a string.");
       p.displayName = cleanText(b.displayName);
@@ -235,12 +242,15 @@ export function createSocialServer(opts: SocialOptions): Server {
       if (cpLen(p.bio) > MAX_BIO) throw bad("invalid_bio", `bio is at most ${MAX_BIO} characters.`);
     }
     if (b.avatarUrl !== undefined) p.avatarUrl = parseAvatarUrl(b.avatarUrl);
-    if (b.public !== undefined) {
-      if (typeof b.public !== "boolean") throw bad("invalid_public", "public must be a boolean.");
-      p.public = b.public;
+    if (b.public !== undefined) p.public = profileBool(b.public, "invalid_public", "public");
+    if (b.hideFromLeaderboard !== undefined) p.hideFromLeaderboard = profileBool(b.hideFromLeaderboard, "invalid_hide_from_leaderboard", "hideFromLeaderboard");
+    if (b.allowCopy !== undefined) {
+      p.allowCopy = profileBool(b.allowCopy, "invalid_allow_copy", "allowCopy");
+      if (p.allowCopy && !p.public) throw bad("copy_needs_public", "Make your profile public before allowing others to copy your trades.");
     }
+    if (!p.public) p.allowCopy = false; // going private always ends copying
     store.putProfile(p);
-    send(res, 200, publicProfile(p));
+    send(res, 200, publicProfile(p, true));
   }
 
   function publicUser(wallet: string, viewer: string) {
@@ -448,7 +458,7 @@ export function createSocialServer(opts: SocialOptions): Server {
     }
 
     if (path === "/me") {
-      if (method === "GET") return send(res, 200, publicProfile(store.getProfile(me)));
+      if (method === "GET") return send(res, 200, publicProfile(store.getProfile(me), true));
       if (method === "PUT") return putMe(req, res, me);
       throw new HttpError(405, "method_not_allowed", "Method not allowed.");
     }
@@ -490,6 +500,7 @@ export function createSocialServer(opts: SocialOptions): Server {
       const cur = store.getCopySettings(me, leader) ?? defaults(me, leader);
       if (method === "GET") return send(res, 200, cur);
       const next = mergeSettings(cur, await readJson(req), me, leader);
+      if (next.enabled && !store.isCopyable(leader)) throw new HttpError(403, "not_copyable", "This trader has not opted in to copy trading.");
       store.putCopySettings(next);
       return send(res, 200, next);
     }
