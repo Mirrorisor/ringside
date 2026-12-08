@@ -1,5 +1,6 @@
 import { defineConfig, loadEnv, type Plugin } from "vite";
 import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 // Helius key stays on this machine: the dev server adds it to proxied requests,
 // so the browser only ever talks to /helius on this page's own address.
@@ -25,8 +26,30 @@ const paperOnlyEntry = (): Plugin => ({
   },
 });
 
+// @arcium-hq/client (private market order encryption) imports Node's `crypto` and `fs` at top level and Anchor's default
+// export (absent in Anchor's browser build). Only for that package, point those at small browser shims (app/private/shims);
+// every other module keeps Vite's default handling.
+const ARCIUM_IMPORTER = /[\\/]@arcium-hq[\\/]client[\\/]/;
+const ARCIUM_SHIMS: Record<string, string> = { crypto: "crypto", fs: "fs", "@anchor-lang/core": "anchor" };
+const arciumShim = (id: string) => (ARCIUM_SHIMS[id] ? fileURLToPath(new URL(`./app/private/shims/${ARCIUM_SHIMS[id]}.ts`, import.meta.url)) : null);
+const arciumBrowserShims = (): Plugin => ({
+  name: "ringside-arcium-browser-shims",
+  enforce: "pre",
+  resolveId(id, importer) { return importer && ARCIUM_IMPORTER.test(importer) ? arciumShim(id) : null; },
+});
+// Same redirect for the dev server's esbuild dependency pre-bundling.
+const arciumEsbuildShims = {
+  name: "ringside-arcium-browser-shims",
+  setup(build: { onResolve: (o: { filter: RegExp }, cb: (a: { path: string; importer: string }) => { path: string } | undefined) => void }) {
+    build.onResolve({ filter: /^(crypto|fs|@anchor-lang\/core)$/ }, (a) => { const p = ARCIUM_IMPORTER.test(a.importer) ? arciumShim(a.path) : null; return p ? { path: p } : undefined; });
+  },
+};
+// The private market screen (app/private.html) is devnet/localnet work in progress: it is built only when VITE_PRIVATE_MARKET=1,
+// so the production paper-only build never contains it. The dev server serves it at /private.html regardless.
+const privateMarketBuilt = /^(1|true|yes|on)$/i.test((process.env.VITE_PRIVATE_MARKET ?? "").trim());
+
 export default defineConfig({
-  plugins: [paperOnlyEntry()],
+  plugins: [paperOnlyEntry(), arciumBrowserShims()],
   root: "app",
   // WALLET_DEPS: a separate npm install (dir holding node_modules/) used when @solana-mobile/wallet-standard-mobile or lightweight-charts is not in client/node_modules.
   resolve: { preserveSymlinks: true, alias: process.env.WALLET_DEPS ? {
@@ -51,6 +74,6 @@ export default defineConfig({
     },
   },
   define: { "process.env": {}, global: "globalThis" },
-  build: { outDir: "../dist-app", emptyOutDir: true, target: "es2022" },
-  optimizeDeps: { esbuildOptions: { target: "es2022" } },
+  build: { outDir: "../dist-app", emptyOutDir: true, target: "es2022", ...(privateMarketBuilt ? { rollupOptions: { input: { main: fileURLToPath(new URL("./app/index.html", import.meta.url)), private: fileURLToPath(new URL("./app/private.html", import.meta.url)) } } } : {}) },
+  optimizeDeps: { esbuildOptions: { target: "es2022", plugins: [arciumEsbuildShims] } },
 });
