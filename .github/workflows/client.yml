@@ -24,3 +24,5 @@ jobs:
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npm test
+      - name: No GPL in shipped bundles or production dependencies
+        run: npm run check:licenses
