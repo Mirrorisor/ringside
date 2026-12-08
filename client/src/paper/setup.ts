@@ -11,7 +11,7 @@
  *   PAPER_ORDER_EXPIRY_SEC   default life of a resting limit order (default 604800 = 7 days)
  *   PAPER_SEASON_START       ISO date (UTC) of season 0 (default 2026-01-05); PAPER_SEASON_DAYS season length in days (default 14). Seasons only scope the leaderboard
  *   PAPER_LEADERBOARD_DELAY_SEC  the public leaderboard counts trades closed at least this long ago (default 3600; 0 = live; at most 604800). Own rows stay live
- *   PAPER_PSEUDONYM_SECRET   key of the per-season leaderboard / PnL-card pseudonyms (16+ bytes; default: derived from SESSION_SECRET). Changing it renames everyone
+ *   PAPER_PSEUDONYM_SECRET   key of the per-season leaderboard / PnL-card pseudonyms (32+ bytes; default: derived from SESSION_SECRET). Changing it renames everyone
  *   PAPER_VOL_RISK           0 turns the volatility risk overlay off (default on): caps, max leverage, open fees and margins tighten when a coin moves fast (volrisk.ts, docs/vol-risk.md)
  *   PAPER_CRANK_MS           crank interval (default 5000): marks, funding, liquidations, ADL
  *   PAPER_RPC_URL            Solana RPC the real curves and pools are read from (default: the public RPC of NETWORK; use a provider that allows getProgramAccounts)

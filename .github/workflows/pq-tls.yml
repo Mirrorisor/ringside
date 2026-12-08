@@ -1,0 +1,43 @@
+name: pq-tls
+
+# Post-quantum TLS posture (docs/security.md):
+#   web-tls   on every PR / push: the pinned Caddy image from deploy/Dockerfile with deploy/Caddyfile must negotiate X25519MLKEM768
+#             over TLS 1.3 and refuse TLS 1.2. Also lints the deploy shell scripts touched by this check.
+#   live-tls  daily and on demand: the same assertion against the live site, so a regression on the droplet is noticed.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  web-tls:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Shellcheck
+        run: shellcheck deploy/backup.sh scripts/check-pq-tls.sh
+      - name: Start the pinned Caddy with the production Caddyfile (localhost, internal CA)
+        run: |
+          IMG=$(sed -nE 's/^FROM (caddy:[^ ]+) AS web$/\1/p' deploy/Dockerfile)
+          echo "$IMG" | grep -qE '^caddy:2\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$' || { echo "deploy/Dockerfile must pin caddy by version and digest (got '$IMG')"; exit 1; }
+          docker run --rm -e APP_DOMAIN=localhost -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" "$IMG" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          docker run -d --name web -e APP_DOMAIN=localhost -p 127.0.0.1:8443:443 -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" "$IMG"
+          for _ in $(seq 1 30); do docker logs web 2>&1 | grep -q 'serving initial configuration' && break; sleep 1; done
+      - name: Assert X25519MLKEM768 and no TLS 1.2
+        run: CONNECT_HOST=127.0.0.1 scripts/check-pq-tls.sh localhost 8443
+      - if: failure()
+        run: docker logs web 2>&1 | tail -50
+
+  live-tls:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: scripts/check-pq-tls.sh app.ringsideperps.com 443

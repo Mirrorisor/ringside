@@ -46,6 +46,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
 CMD ["node", "dist/social/main.js"]
 
 # ---- web: Caddy + the built app ------------------------------------------------------------------------------------
-FROM caddy:2 AS web
+# Pinned (tag + multi-arch index digest) so the TLS stack cannot change under us. 2.10+ negotiates the post-quantum hybrid
+# X25519MLKEM768 by default (docs/security.md). Bump deliberately: update both the tag and the digest, then run scripts/check-pq-tls.sh.
+FROM caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b AS web
 COPY --from=build /repo/client/dist-app /srv
 COPY deploy/Caddyfile /etc/caddy/Caddyfile
