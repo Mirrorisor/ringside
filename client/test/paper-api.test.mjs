@@ -401,7 +401,7 @@ test("stats: per market and overall; the vault PnL splits into fees and trader l
   w.close();
 });
 
-test("leaderboards: PnL, ROI, win rate over 24 h / 7 d / all; private profiles hidden", async () => {
+test("leaderboards: PnL, ROI, win rate over 24 h / 7 d / all; private traders are pseudonyms, hidden ones absent", async () => {
   const w = await setup();
   const win = await w.login(), lose = await w.login(), ghost = await w.login();
   const trade = async (u, to, hold = 0) => {
@@ -411,16 +411,37 @@ test("leaderboards: PnL, ROI, win rate over 24 h / 7 d / all; private profiles h
     w.fake.price(w.mint, Q(100)); w.advance(250_000, 760n * 3n); await w.svc.crank();
   };
   await trade(win, Q(110)); await trade(lose, Q(95)); await trade(ghost, Q(110));
-  await w.call("PUT", "/me", { token: ghost.token, body: { public: false } });
-  const lb = async (q) => (await w.call("GET", `/paper/leaderboard?${q}`, { token: win.token })).json;
+  // Private by default (docs/privacy.md): `win` opts in to a public profile, `lose` stays private, `ghost` hides from the board entirely.
+  await w.call("PUT", "/me", { token: win.token, body: { public: true, displayName: "Winner" } });
+  await w.call("PUT", "/me", { token: ghost.token, body: { hideFromLeaderboard: true } });
+  const lb = async (q, u = win) => (await w.call("GET", `/paper/leaderboard?${q}`, u ? { token: u.token } : {})).json;
   const pnl = await lb("metric=pnl&window=all");
   assert.equal(pnl.paper, true);
-  assert.deepEqual(pnl.leaders.map((r) => r.wallet), [win.wallet, lose.wallet]); // ghost is private
+  assert.deepEqual(pnl.leaders.map((r) => r.wallet), [win.wallet, undefined], "the private trader has no wallet in the row; the hidden one is absent");
+  assert.equal(pnl.leaders.length, 2);
+  assert.equal(pnl.leaders[0].name, "Winner"); assert.equal(pnl.leaders[0].public, true);
+  assert.match(pnl.leaders[1].name, /^[A-Z][a-z]+ [A-Z][a-z]+ #\d{4}$/); assert.equal(pnl.leaders[1].public, false);
+  assert.equal(pnl.leaders[1].displayName, undefined);
+  assert.ok(!JSON.stringify(pnl).includes(lose.wallet) && !JSON.stringify(pnl).includes(ghost.wallet), "private wallets never appear in the public board");
   assert.ok(Number(pnl.leaders[0].pnl) > 0 && Number(pnl.leaders[1].pnl) < 0);
   assert.equal(pnl.me.wallet, win.wallet);
+  // the private trader sees their own row marked and their own wallet in `me`, everyone else's pseudonym stays opaque
+  const mine = await lb("metric=pnl&window=all", lose);
+  assert.equal(mine.leaders.find((r) => r.mine === true).name, pnl.leaders[1].name, "same pseudonym for the same season");
+  assert.equal(mine.me.wallet, lose.wallet);
+  // the pseudonym is stable inside a season and equals the one in the account identity
+  const acc = (await w.call("GET", "/paper/account", { token: lose.token })).json;
+  assert.equal(acc.identity.pseudonym, pnl.leaders[1].name); assert.equal(acc.identity.cardName, acc.identity.pseudonym); assert.equal(acc.identity.public, false);
+  const accW = (await w.call("GET", "/paper/account", { token: win.token })).json;
+  assert.equal(accW.identity.cardName, "Winner");
+  // the hidden trader still sees their own numbers
+  const hid = await lb("metric=pnl&window=all", ghost); assert.equal(hid.me.wallet, ghost.wallet); assert.ok(!hid.leaders.some((r) => r.mine));
   const roi = await lb("metric=roi&window=7d"); assert.equal(roi.leaders[0].wallet, win.wallet); assert.ok(roi.leaders[0].roiBps > 0);
   const wr = await lb("metric=winrate&window=24h"); assert.equal(wr.leaders[0].wallet, win.wallet); assert.equal(wr.leaders[0].winRate, 1);
-  assert.equal(wr.leaders.find((r) => r.wallet === lose.wallet).winRate, 0);
+  assert.equal(wr.leaders.find((r) => r.public === false).winRate, 0);
+  // signed out: same public view
+  const anon = await lb("metric=pnl&window=all", null);
+  assert.ok(!JSON.stringify(anon).includes(lose.wallet));
   // windows: a day later the 24 h board is empty, 7 d still has them
   w.advance(26 * 3_600_000);
   assert.equal((await lb("metric=pnl&window=24h")).leaders.length, 0);
@@ -430,6 +451,27 @@ test("leaderboards: PnL, ROI, win rate over 24 h / 7 d / all; private profiles h
   assert.equal((await lb("metric=pnl&window=all")).leaders.length, 2);
   assert.equal(code(await w.call("GET", "/paper/leaderboard?metric=luck", { token: win.token })), "invalid_param");
   assert.equal(code(await w.call("GET", "/paper/leaderboard?window=1y", { token: win.token })), "invalid_param");
+  w.close();
+});
+
+test("leaderboard delay: only trades closed before the delay count, the caller's own row is live", async () => {
+  const w = await setup({ config: { leaderboardDelaySec: 3_600 } });
+  const a = await w.login(), b = await w.login();
+  await w.call("PUT", "/me", { token: a.token, body: { public: true } });
+  for (const u of [a, b]) {
+    await w.order(u, long("100", "150"));
+    w.advance(250_000, 760n); w.fake.price(w.mint, Q(110)); await w.svc.crank();
+    await w.order(u, { side: "long", action: "close", referencePriceQ64: Q(110).toString(), slippageBps: 100 });
+    w.fake.price(w.mint, Q(100)); w.advance(250_000, 760n * 3n); await w.svc.crank();
+  }
+  const lb = async (u) => (await w.call("GET", "/paper/leaderboard?metric=pnl&window=all", u ? { token: u.token } : {})).json;
+  let r = await lb(a);
+  assert.equal(r.delaySec, 3_600); assert.equal(r.leaders.length, 0, "just closed: not on the board yet");
+  assert.equal(r.me.trades, 1, "own row is live"); assert.match(r.note, /1 h delay/);
+  w.advance(3_700_000);
+  r = await lb(a);
+  assert.equal(r.leaders.length, 2, "visible once the delay has passed");
+  assert.ok(r.asOf <= Math.floor((Date.now() + 1) / 1000) + 10_000_000);
   w.close();
 });
 
