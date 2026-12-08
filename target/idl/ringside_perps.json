@@ -1789,7 +1789,6 @@
       "accounts": [
         {
           "name": "authority",
-          "writable": true,
           "signer": true,
           "relations": [
             "vault"
@@ -1845,6 +1844,16 @@
         {
           "name": "system_program",
           "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "payer",
+          "docs": [
+            "Pays rent for `pending`. Separate from `authority` so an admin that can sign but",
+            "can't pay (a PDA owned by another program, e.g. a Winternitz post-quantum vault,",
+            "whose account carries data) can still hand authority on. Grants no power."
+          ],
+          "writable": true,
+          "signer": true
         }
       ],
       "args": [

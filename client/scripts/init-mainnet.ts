@@ -258,7 +258,7 @@ Risk:               OI cap ${p.tier0CapBps / 100}% of SOL behind the price, net 
     const current = program === perps ? (await perps.account.vault.fetch(vault)).authority : (await launch.account.global.fetch(global)).authority;
     if (!current.equals(payer.publicKey)) { console.log(`• ${name} admin is already ${current.toBase58()}`); continue; }
     const pending = pda([Buffer.from("pending_authority")], program.programId);
-    await program.methods.proposeAuthority(multisig).accountsPartial({ authority: payer.publicKey, [program === perps ? "vault" : "global"]: admin, pending, systemProgram: SystemProgram.programId }).rpc();
+    await program.methods.proposeAuthority(multisig).accountsPartial({ authority: payer.publicKey, [program === perps ? "vault" : "global"]: admin, pending, systemProgram: SystemProgram.programId, payer: payer.publicKey }).rpc();
     console.log(`✓ proposed the multisig as admin of the ${name}; approve accept_authority in Squads to finish`);
   }
   for (const [name, id] of [["ringside_launch", launch.programId], ...(perps ? [["ringside_perps", perps.programId] as const] : [])] as const) {
