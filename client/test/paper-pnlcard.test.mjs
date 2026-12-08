@@ -14,7 +14,7 @@ function fakeCanvas({ noContext = false } = {}) {
   };
   return { canvas: { width: 0, height: 0, getContext: (k) => (k === "2d" && !noContext ? ctx : null) }, calls };
 }
-const base = { symbol: "PEPE", side: "long", leverage: 2, roiPct: 12.345, pnlUsd: 23.456, entry: 0.00037, exit: 0.0004, status: "closed", name: "Ana", wallet: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", ts: 1_780_000_000 };
+const base = { symbol: "PEPE", side: "long", leverage: 2, roiPct: 12.345, pnlUsd: 23.456, entry: 0.00037, exit: 0.0004, status: "closed", name: "Ana", pseudonym: "Swift Otter #0042", ts: 1_780_000_000 };
 // eslint-disable-next-line no-control-regex
 const CTRL = /[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩​-‏]/;
 
@@ -38,8 +38,8 @@ test("the label is drawn whatever the input is: open, short, loss, garbage numbe
   const inputs = [
     { ...base, status: "open", side: "short", roiPct: -80, pnlUsd: -40 },
     { ...base, roiPct: NaN, pnlUsd: Infinity, entry: null, exit: -1, leverage: NaN },
-    { ...base, symbol: undefined, name: undefined, wallet: undefined },
-    { symbol: "<img src=x onerror=alert(1)>", side: "up", leverage: 1e9, roiPct: 1e12, pnlUsd: -1e12, entry: 1, exit: 1, status: "bogus", name: "‮evil\u0000name\n", wallet: 42 },
+    { ...base, symbol: undefined, name: undefined, pseudonym: undefined },
+    { symbol: "<img src=x onerror=alert(1)>", side: "up", leverage: 1e9, roiPct: 1e12, pnlUsd: -1e12, entry: 1, exit: 1, status: "bogus", name: "‮evil\u0000name\n", pseudonym: 42 },
   ];
   for (const i of inputs) {
     const { canvas, calls } = fakeCanvas();
@@ -76,10 +76,14 @@ test("a canvas with no 2d context is reported, not thrown", () => {
   assert.equal(drawPnlCard(canvas, base), false);
 });
 
-test("text is only ever drawn with fillText: no markup is produced, and the wallet is shortened", () => {
-  const t = cardText({ ...base, name: "", wallet: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin" });
-  assert.equal(t.who, "9xQe…VFin");
-  assert.equal(cardText({ ...base, name: undefined, wallet: undefined }).who, "paper trader");
+test("text is only ever drawn with fillText: no markup is produced, and no wallet address is ever shown", () => {
+  const t = cardText({ ...base, name: "" });
+  assert.equal(t.who, "Swift Otter #0042", "no typed name: the season pseudonym");
+  assert.equal(cardText({ ...base, name: undefined, pseudonym: undefined }).who, "paper trader");
+  // A caller that still passes a wallet (old code) gets it ignored: the card has no wallet field.
+  const w = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+  const t2 = cardText({ ...base, name: undefined, pseudonym: undefined, wallet: w });
+  assert.ok(!JSON.stringify(t2).includes(w.slice(0, 4)) && !shareText({ ...base, wallet: w }).includes(w.slice(0, 4)));
   assert.equal(cardText({ ...base, symbol: "<b>x</b>" }).symbol, "<b>x</b>", "drawn as text; fillText never parses it");
 });
 

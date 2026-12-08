@@ -161,7 +161,7 @@ export class Referrals {
     const rows = this.db.prepare(`SELECT r.referrer AS wallet, COALESCE(p.display_name, '') AS dn, COUNT(*) AS active,
         (SELECT COUNT(*) FROM growth_referrals x WHERE x.referrer = r.referrer AND x.referred_first_seen >= ? AND x.referred_first_seen < ?) AS invited
       FROM growth_referrals r LEFT JOIN profiles p ON p.wallet = r.referrer
-      WHERE r.counted = 1 AND r.referred_first_seen >= ? AND r.referred_first_seen < ? AND COALESCE(p.public, 1) = 1 AND ${this.activeSql()}
+      WHERE r.counted = 1 AND r.referred_first_seen >= ? AND r.referred_first_seen < ? AND COALESCE(p.public, 0) = 1 AND ${this.activeSql()}
       GROUP BY r.referrer ORDER BY active DESC, MAX(r.created_at) ASC, r.referrer LIMIT ?`).all(since, until, since, until, limit) as Record<string, unknown>[];
     return rows.map((r) => ({ wallet: String(r.wallet), displayName: String(r.dn), active: Number(r.active), invited: Number(r.invited) }));
   }

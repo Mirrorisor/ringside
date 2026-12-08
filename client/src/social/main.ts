@@ -43,6 +43,7 @@ const limit = (name: string, def: number) => { const max = num(name, def); retur
 
 const dbPath = process.env.SOCIAL_DB ?? "./social.db";
 const store = new SocialStore(dbPath, num("SOCIAL_MAX_FOLLOWS", 500));
+if (store.migratedToPrivate > 0) console.log(`[social] privacy: ${store.migratedToPrivate} existing profile(s) set to private (private by default; users opt in again, docs/privacy.md)`);
 // PAPER perps (simulation only): off with PAPER_ENABLED=0, which loads none of it.
 let stopPaper = () => {};
 let paper: Awaited<ReturnType<typeof import("../paper/setup.js").startPaper>> | undefined;

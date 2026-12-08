@@ -58,6 +58,10 @@ export const paperApi = {
   /** `season`: "current", a past season's index, or "all". */
   leaderboard: (metric: string, season: string) => call(`/leaderboard?metric=${enc(metric)}&season=${enc(season)}&limit=50`),
   seasons: () => call("/seasons"),
+  /** The caller's own profile from the social server ({public, allowCopy, hideFromLeaderboard, ...}); private by default (docs/privacy.md). */
+  me: () => call("/me", { root: "" }),
+  /** Changes privacy settings: any of {public, allowCopy, hideFromLeaderboard} (booleans). allowCopy needs public. */
+  putMe: (body: Record<string, unknown>) => call("/me", { method: "PUT", body, root: "" }),
   stats: () => call("/stats"),
   /** Growth: the caller's invite link and counts (sign-in required). */
   invite: () => call("/invite", { root: "/social" }),

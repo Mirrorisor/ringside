@@ -275,9 +275,12 @@ test("leaderboard: season switcher and countdown render; the wallet shows up onc
   const lb2 = page.locator("#social .card", { hasText: "Paper leaderboard" });
   await lb2.waitFor({ timeout: TMO });
   await lb2.locator(".lrow").first().waitFor({ timeout: TMO });
-  const short = `${s.wallet.slice(0, 4)}…${s.wallet.slice(-4)}`;
+  // Private by default (docs/privacy.md): the row is this trader's season pseudonym, never the wallet.
   const row = await lb2.locator(".lrow").first().innerText();
-  assert.ok(row.includes(short) || row.includes(s.wallet.slice(0, 4)), `leaderboard row ${JSON.stringify(row)} names this wallet (${short})`);
+  assert.match(row, /[A-Z][a-z]+ [A-Z][a-z]+ #\d{4}/, `leaderboard row ${JSON.stringify(row)} shows a pseudonym`);
+  assert.ok(!row.includes(s.wallet.slice(0, 4)) && !row.includes(s.wallet.slice(-4)), "the wallet is not on the board");
+  await lb2.locator(".lrow.mine").first().waitFor({ timeout: TMO }); // the caller's own row is marked
+  await page.locator("#social #privacyCard").waitFor({ timeout: TMO }); // the Privacy card is on the Leaders screen
   assert.match(row, /\b2 trades/);
   await page.locator("#social .me-pin").waitFor(); // your own rank is pinned
   await lb2.getByRole("button", { name: "ROI" }).click();
@@ -629,6 +632,8 @@ async function apiLogin(w) {
 const nowSec = () => Math.floor(Date.now() / 1000);
 /** Four winning closed trades for a wallet (BTC and a memecoin, long and short, 1x), so every challenge of the rotation ranks it. */
 function winTrades(wallet, pnl, ts = nowSec()) {
+  // Profiles are private by default (docs/privacy.md) and the public challenge / invite boards list opted-in wallets only: opt this one in.
+  if (!stack.store.database.prepare("SELECT 1 FROM profiles WHERE wallet = ?").get(wallet)) stack.store.putProfile({ wallet, displayName: "", bio: "", avatarUrl: null, public: true, allowCopy: false, hideFromLeaderboard: false });
   for (const [mint, side] of [["hl:BTC", 0], ["hl:BTC", 1], ["hl:DOGE", 0], ["hl:DOGE", 1]]) stack.ps.addTrade({ ts, wallet, mint, kind: "close", side, sizeUsd: 100_000_000n, collateral: 100_000_000n, px: 1n, mark: 1n, fee: 0n, payout: BigInt(100 + pnl) * 1_000_000n, pnl: BigInt(pnl) * 1_000_000n, basis: 100_000_000n });
 }
 const noOverflow = async (page, state) => {
@@ -820,6 +825,7 @@ test("leaders: PnL / ROI / Invites switcher; Invites asks signed-out visitors to
   // signed in: one referral that is counted and active (3 closed trades) makes this wallet's row
   await page.getByRole("button", { name: "Trade", exact: true }).click();
   await connectAndSignIn(page);
+  stack.store.putProfile({ wallet: s.wallet, displayName: "", bio: "", avatarUrl: null, public: true, allowCopy: false, hideFromLeaderboard: false }); // the invites board lists opted-in wallets only
   const friend = newWallet().wallet;
   winTrades(friend, 5);
   stack.store.database.prepare("INSERT INTO growth_referrals (referred, referrer, created_at, referred_first_seen, counted) VALUES (?, ?, ?, ?, 1)").run(friend, s.wallet, nowSec(), nowSec());

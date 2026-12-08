@@ -116,8 +116,8 @@ export class CopyStore {
   list(follower: string, status: CopyIntent["status"] | undefined, now: number, limit = 100): StoredIntent[] {
     this.expireDue(now);
     const rows = (status
-      ? this.db.prepare("SELECT * FROM intents WHERE follower=? AND status=? ORDER BY created_at DESC LIMIT ?").all(follower, status, limit)
-      : this.db.prepare("SELECT * FROM intents WHERE follower=? ORDER BY created_at DESC LIMIT ?").all(follower, limit)) as Row[];
+      ? this.db.prepare("SELECT * FROM intents WHERE follower=? AND status=? AND created_at<=? ORDER BY created_at DESC LIMIT ?").all(follower, status, now, limit)
+      : this.db.prepare("SELECT * FROM intents WHERE follower=? AND created_at<=? ORDER BY created_at DESC LIMIT ?").all(follower, now, limit)) as Row[];
     return rows.map(toIntent);
   }
 

@@ -6,10 +6,17 @@ import type { CopyIntent, CopySettings, RiskFlag, SocialPort } from "./ports.js"
 export const RISK_FLAGS: readonly RiskFlag[] = ["sniper", "bundle", "insider", "concentrated"];
 const MAX_NOTIFICATIONS_PER_USER = 1_000;
 const MAX_LIVE_NONCES_PER_WALLET = 5;
+/** The `social_meta` key of the one-time "existing profiles become private" migration (docs/privacy.md). */
+export const PRIVACY_MIGRATION = "privacy_v1_private_by_default";
 /** A nonce younger than this is never evicted to make room; new requests are refused instead. */
 export const NONCE_MIN_AGE_MS = 60_000;
 
-export interface Profile { wallet: string; displayName: string; bio: string; avatarUrl: string | null; public: boolean }
+/**
+ * A profile. Private by default (see docs/privacy.md): `public` is an explicit opt-in that shows the display name, bio, avatar, wallet and
+ * follower counts to others. `allowCopy` (only with `public`) lets followers copy the wallet's trades. `hideFromLeaderboard` keeps the wallet
+ * off the paper leaderboard entirely (by default a private wallet is ranked under its season pseudonym).
+ */
+export interface Profile { wallet: string; displayName: string; bio: string; avatarUrl: string | null; public: boolean; allowCopy: boolean; hideFromLeaderboard: boolean }
 export type FollowResult = "ok" | "limit" | "self";
 export interface StoredNotification { seq: number; intent: CopyIntent }
 
@@ -36,6 +43,30 @@ export class SocialStore implements SocialPort, RevocationPort {
     const cols = (this.db.prepare("PRAGMA table_info(nonces)").all() as { name: string }[]).map((c) => c.name);
     if (!cols.includes("issued_at")) this.db.exec("ALTER TABLE nonces ADD COLUMN issued_at INTEGER NOT NULL DEFAULT 0");
     if (!cols.includes("ip_hash")) this.db.exec("ALTER TABLE nonces ADD COLUMN ip_hash TEXT NOT NULL DEFAULT ''");
+    this.migratePrivacy();
+  }
+
+  /**
+   * How many existing profiles the one-time privacy migration (PRIVACY_MIGRATION) turned private when this store opened; 0 when it had
+   * already run or there was nothing to change. The social process logs it once.
+   */
+  migratedToPrivate = 0;
+
+  /**
+   * Private by default (docs/privacy.md). Adds `allow_copy` and `hide_board`, then, once per database (marked in `social_meta`), sets every
+   * existing profile to private: the old default was public and the table cannot tell a deliberate "public" from the default one, so
+   * nobody stays visible without opting in again. Runs in one transaction; a crash before COMMIT runs it again on the next start.
+   */
+  private migratePrivacy() {
+    this.db.exec("CREATE TABLE IF NOT EXISTS social_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    const pcols = (this.db.prepare("PRAGMA table_info(profiles)").all() as { name: string }[]).map((c) => c.name);
+    if (!pcols.includes("allow_copy")) this.db.exec("ALTER TABLE profiles ADD COLUMN allow_copy INTEGER NOT NULL DEFAULT 0");
+    if (!pcols.includes("hide_board")) this.db.exec("ALTER TABLE profiles ADD COLUMN hide_board INTEGER NOT NULL DEFAULT 0");
+    if (this.db.prepare("SELECT 1 FROM social_meta WHERE key = ?").get(PRIVACY_MIGRATION)) return;
+    this.tx(() => {
+      this.migratedToPrivate = Number(this.db.prepare("UPDATE profiles SET public = 0, allow_copy = 0 WHERE public <> 0 OR allow_copy <> 0").run().changes);
+      this.db.prepare("INSERT OR IGNORE INTO social_meta (key, value) VALUES (?, ?)").run(PRIVACY_MIGRATION, String(Math.floor(Date.now() / 1000)));
+    });
   }
 
   close() { this.db.close(); }
@@ -102,16 +133,23 @@ export class SocialStore implements SocialPort, RevocationPort {
   // ---- profiles ----
   getProfile(wallet: string): Profile {
     const r = this.db.prepare("SELECT * FROM profiles WHERE wallet = ?").get(wallet) as
-      { display_name: string; bio: string; avatar_url: string | null; public: number } | undefined;
+      { display_name: string; bio: string; avatar_url: string | null; public: number; allow_copy: number; hide_board: number } | undefined;
     return r
-      ? { wallet, displayName: r.display_name, bio: r.bio, avatarUrl: r.avatar_url, public: !!r.public }
-      : { wallet, displayName: "", bio: "", avatarUrl: null, public: true };
+      ? { wallet, displayName: r.display_name, bio: r.bio, avatarUrl: r.avatar_url, public: !!r.public, allowCopy: !!r.public && !!r.allow_copy, hideFromLeaderboard: !!r.hide_board }
+      : { wallet, displayName: "", bio: "", avatarUrl: null, public: false, allowCopy: false, hideFromLeaderboard: false };
   }
 
+  /** Stores a profile. `allowCopy` is only kept together with `public` (a private wallet can never be copied). */
   putProfile(p: Profile) {
-    this.db.prepare(`INSERT INTO profiles (wallet, display_name, bio, avatar_url, public) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT (wallet) DO UPDATE SET display_name = excluded.display_name, bio = excluded.bio, avatar_url = excluded.avatar_url, public = excluded.public`)
-      .run(p.wallet, p.displayName, p.bio, p.avatarUrl, p.public ? 1 : 0);
+    this.db.prepare(`INSERT INTO profiles (wallet, display_name, bio, avatar_url, public, allow_copy, hide_board) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (wallet) DO UPDATE SET display_name = excluded.display_name, bio = excluded.bio, avatar_url = excluded.avatar_url, public = excluded.public,
+        allow_copy = excluded.allow_copy, hide_board = excluded.hide_board`)
+      .run(p.wallet, p.displayName, p.bio, p.avatarUrl, p.public ? 1 : 0, p.public && p.allowCopy ? 1 : 0, p.hideFromLeaderboard ? 1 : 0);
+  }
+
+  /** True when `leader` has a public profile and opted in to being copied. */
+  isCopyable(leader: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM profiles WHERE wallet = ? AND public = 1 AND allow_copy = 1").get(leader);
   }
 
   // ---- follows ----
@@ -142,13 +180,13 @@ export class SocialStore implements SocialPort, RevocationPort {
   following(follower: string, includePrivate = true): string[] {
     const sql = includePrivate
       ? "SELECT leader FROM follows WHERE follower = ? ORDER BY id"
-      : "SELECT f.leader FROM follows f LEFT JOIN profiles p ON p.wallet = f.leader WHERE f.follower = ? AND COALESCE(p.public, 1) = 1 ORDER BY f.id";
+      : "SELECT f.leader FROM follows f LEFT JOIN profiles p ON p.wallet = f.leader WHERE f.follower = ? AND COALESCE(p.public, 0) = 1 ORDER BY f.id";
     return (this.db.prepare(sql).all(follower) as { leader: string }[]).map((r) => r.leader);
   }
 
   followers(leader: string, limit: number, after: number, includePrivate = false): { wallets: string[]; next: number | null } {
     const rows = this.db.prepare(`SELECT f.id, f.follower FROM follows f LEFT JOIN profiles p ON p.wallet = f.follower
-      WHERE f.leader = ? AND f.id > ? AND (? = 1 OR COALESCE(p.public, 1) = 1) ORDER BY f.id LIMIT ?`).all(leader, after, includePrivate ? 1 : 0, limit) as { id: number; follower: string }[];
+      WHERE f.leader = ? AND f.id > ? AND (? = 1 OR COALESCE(p.public, 0) = 1) ORDER BY f.id LIMIT ?`).all(leader, after, includePrivate ? 1 : 0, limit) as { id: number; follower: string }[];
     return { wallets: rows.map((r) => r.follower), next: rows.length === limit ? rows[rows.length - 1].id : null };
   }
 
@@ -157,8 +195,8 @@ export class SocialStore implements SocialPort, RevocationPort {
     const priv = includePrivate ? 1 : 0;
     const c = (sql: string) => (this.db.prepare(sql).get(wallet, priv) as { n: number }).n;
     return {
-      followers: c("SELECT COUNT(*) AS n FROM follows f LEFT JOIN profiles p ON p.wallet = f.follower WHERE f.leader = ? AND (? = 1 OR COALESCE(p.public, 1) = 1)"),
-      following: c("SELECT COUNT(*) AS n FROM follows f LEFT JOIN profiles p ON p.wallet = f.leader WHERE f.follower = ? AND (? = 1 OR COALESCE(p.public, 1) = 1)"),
+      followers: c("SELECT COUNT(*) AS n FROM follows f LEFT JOIN profiles p ON p.wallet = f.follower WHERE f.leader = ? AND (? = 1 OR COALESCE(p.public, 0) = 1)"),
+      following: c("SELECT COUNT(*) AS n FROM follows f LEFT JOIN profiles p ON p.wallet = f.leader WHERE f.follower = ? AND (? = 1 OR COALESCE(p.public, 0) = 1)"),
     };
   }
 
@@ -174,7 +212,12 @@ export class SocialStore implements SocialPort, RevocationPort {
       .run(s.follower, s.leader, JSON.stringify(s), s.enabled ? 1 : 0);
   }
 
+  /**
+   * Enabled settings of the leader's current followers, and only while the leader is public and opted in to being copied (`allowCopy`):
+   * a leader who never opted in, or opts out later, is not copied however followers set up their copy settings.
+   */
   async copySettingsForLeader(leader: string): Promise<CopySettings[]> {
+    if (!this.isCopyable(leader)) return [];
     const rows = this.db.prepare(`SELECT c.json FROM copy_settings c JOIN follows f ON f.follower = c.follower AND f.leader = c.leader
       WHERE c.leader = ? AND c.enabled = 1 ORDER BY c.follower`).all(leader) as { json: string }[];
     return rows.map((r) => JSON.parse(r.json) as CopySettings);

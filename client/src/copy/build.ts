@@ -217,7 +217,8 @@ export async function buildIntent(deps: BuildDeps, intentId: string, follower: s
   const now = (deps.now ?? Date.now)();
   deps.store.expireDue(now);
   const i = deps.store.get(intentId);
-  if (!i || i.follower !== follower) throw new BuildError("not_found", "No such intent.");
+  // An intent not yet released (COPY_LEADER_DELAY_SEC) does not exist for the follower yet.
+  if (!i || i.follower !== follower || i.createdAt > now) throw new BuildError("not_found", "No such intent.");
   if (i.status === "expired" || (i.status === "pending" && i.expiresAt <= now)) throw new BuildError("expired", "Intent expired.");
   // A pending intent can be rebuilt (also after its built window lapsed): the old transaction's blockhash is dead by then.
   if (i.status !== "pending") throw new BuildError("not_pending", "Intent is not pending.");

@@ -11,13 +11,14 @@ import { VENUE_LABEL } from "./poolbase.js";
 import { HL_SOLANA_MINTS, hlDisplayName, type TokenInfoService } from "./tokeninfo.js";
 import { PriceHistory, fraction, DAY_MS, MINUTE_MS, type Candle } from "./history.js";
 import { initialPriceQ64, type CachedQuote, type DelistNotice, type PriceCache, type SolUsd } from "./prices.js";
-import { CLOSING, type AccountRow, type DelistedRow, type LimitOrderRow, type PaperStore, type PositionRow, type TradeKind, type TradeRow, type TradeTrigger } from "./store.js";
-import { DEFAULT_SEASON_DAYS, defaultSeasonConfig, listSeasons, resolveSeason, seasonWindow, type SeasonConfig } from "./seasons.js";
+import { CLOSING, type AccountRow, type DelistedRow, type LeaderRow, type LimitOrderRow, type PaperStore, type PositionRow, type TradeKind, type TradeRow, type TradeTrigger } from "./store.js";
+import { DEFAULT_SEASON_DAYS, defaultSeasonConfig, listSeasons, resolveSeason, seasonIndexAt, seasonWindow, type SeasonConfig } from "./seasons.js";
 import { limitCrossed, triggerHit, triggerProblem, type TriggerKind } from "./triggers.js";
 import { HISTORY_MIN, LP_CAP_DEFAULT, RiskTracker, gridFromCandles, type LpCapConfig, type RiskAssessment } from "./volrisk.js";
 import { DEFAULT_SLIPPAGE_BPS, MAX_SLIPPAGE_BPS } from "../perps/math.js";
 
 import { PaperError } from "./errors.js";
+import { ephemeralPseudonymKey, pseudonym } from "./pseudonym.js";
 export { PaperError };
 const err = (status: number, code: string, message: string) => new PaperError(status, code, message);
 
@@ -39,12 +40,21 @@ export interface PaperConfig {
   /** PAPER_VOL_RISK: the volatility risk overlay (volrisk.ts; 0 turns it off, default on) */ volRisk: boolean;
   /** PAPER_VOL_FUNDING: risk-scaled funding (the skew rate x the level's multiplier; engine `fundingRate`), default on, only with volRisk. */ volFunding: boolean;
   /** PAPER_LP_CAP_BPS: the per-market LP exposure cap, bps of the LP value at risk level 0-1 / 2-3 (default 800 / 500; 0 = off), only with volRisk. */ lpCap: LpCapConfig;
+  /**
+   * PAPER_LEADERBOARD_DELAY_SEC: the leaderboard only counts trades closed at least this long ago, so a row cannot be matched to a trade as it
+   * happens (docs/privacy.md). 0 = live. The server's default is 3600 (setup.ts); this library default is 0 so tests and tools see live boards.
+   * A trader's own `me` row is always live.
+   */
+  leaderboardDelaySec: number;
+  /** The key of the per-season pseudonyms (pseudonym.ts): PAPER_PSEUDONYM_SECRET or derived from SESSION_SECRET; random per process when unset. */
+  pseudonymKey: string;
 }
 export const DEFAULT_CONFIG: PaperConfig = {
   startUsdc: 10_000n * USDC, topupUsdc: 1_000n * USDC, topupIntervalSec: 86_400, topupBelowUsdc: 1_000n * USDC, topupMaxTotalUsdc: 20_000n * USDC,
   vaultSeedUsdc: 100_000n * USDC, minSizeUsdc: 1n * USDC, maxPositions: 20, leaderboardMinTrades: 3, capMult: 1, capScale: 1,
   triggerSlippageBps: 300, maxOpenOrders: 10, orderExpirySec: 7 * 86_400,
   seasonStartSec: defaultSeasonConfig().startSec, seasonDays: DEFAULT_SEASON_DAYS, volRisk: true, volFunding: true, lpCap: { ...LP_CAP_DEFAULT },
+  leaderboardDelaySec: 0, pseudonymKey: ephemeralPseudonymKey(),
 };
 /** Owner of the vault's seed shares. Not a wallet (it cannot sign in), so nobody can withdraw it. */
 /** The account size that real caps are proportioned for: a fresh mainnet coin allows about $9 per position at $150 SOL. */
@@ -52,6 +62,8 @@ export const BASE_START_USDC = 500n * USDC;
 /** Cap scale for a paper balance: startUsdc / $500, rounded down, at least 1 ($10,000 -> x20). */
 export const capScaleFor = (startUsdc: bigint): number => { const n = startUsdc / BASE_START_USDC; return n < 1n ? 1 : Number(n); };
 export const TREASURY = "paper-treasury";
+/** "1 h", "15 min", "90 s": the leaderboard delay in the board's note. */
+export const fmtDelay = (sec: number): string => (sec % 3600 === 0 ? `${sec / 3600} h` : sec % 60 === 0 ? `${sec / 60} min` : `${sec} s`);
 
 /** Decimal USDC string with 6 decimals. */
 export function usd(v: bigint): string {
@@ -241,7 +253,7 @@ export class PaperService {
         paper: true as const, wallet, cash: usd(a.cash), startUsdc: usd(a.startUsdc), topupsTotal: usd(a.topupsTotal),
         positionsEquity: usd(posEquity), unrealizedPnl: usd(unrealized), lpValue: usd(lpValue), openOrdersCash: usd(inOrders), equity: usd(equity),
         pnl: usd(equity - a.startUsdc - a.topupsTotal), topup: this.topupInfo(a, equity),
-        positions: positions.map((p) => p.view), lp: lp.view,
+        positions: positions.map((p) => p.view), lp: lp.view, identity: this.identity(wallet),
       };
     });
   }
@@ -1062,15 +1074,32 @@ export class PaperService {
       since = window === "all" ? 0 : now - (window === "24h" ? 86_400 : 7 * 86_400);
       scope = { window };
     }
-    const row = (r: { wallet: string; displayName: string; pnl: bigint; basis: bigint; trades: number; wins: number }, rank?: number) => ({
-      paper: true as const, rank, wallet: r.wallet, displayName: r.displayName, pnl: usd(r.pnl), roiBps: r.basis > 0n ? Number((r.pnl * 10_000n) / r.basis) : 0,
-      winRate: r.trades ? r.wins / r.trades : 0, trades: r.trades, wins: r.wins, volumeBasis: usd(r.basis),
-    });
-    const rows = upcoming ? [] : this.store.leaderboard(since, this.cfg.leaderboardMinTrades, metric, limit, until);
-    return {
-      paper: true as const, metric, ...scope, minTrades: this.cfg.leaderboardMinTrades, note: "Realised results of closed paper trades (net of fees and funding); open positions are not counted.",
-      leaders: rows.map((r, i) => row(r, i + 1)), me: me ? row(this.store.walletStats(me, since, until)) : undefined,
+    // Pseudonyms belong to the season the board shows; all-time and legacy windows use the current season's.
+    const nameSeason = typeof scope.season === "number" ? scope.season : seasonIndexAt(this.seasonCfg(), now);
+    const delay = Math.max(0, Math.floor(this.cfg.leaderboardDelaySec ?? 0));
+    const asOf = delay > 0 ? Math.min(until, now - delay) : Math.min(until, now);
+    // Public profiles opted in to showing their name and wallet; everyone else is the season pseudonym only. `mine` marks the caller's own row.
+    const row = (r: LeaderRow, rank?: number, self = false) => {
+      const pseudo = pseudonym(this.cfg.pseudonymKey, nameSeason, r.wallet), shown = r.isPublic || self;
+      return {
+        paper: true as const, rank, name: r.isPublic && r.displayName ? r.displayName : pseudo, pseudonym: pseudo, public: r.isPublic,
+        ...(shown ? { wallet: r.wallet } : {}), ...(r.isPublic ? { displayName: r.displayName } : {}), ...(me && r.wallet === me ? { mine: true } : {}),
+        pnl: usd(r.pnl), roiBps: r.basis > 0n ? Number((r.pnl * 10_000n) / r.basis) : 0,
+        winRate: r.trades ? r.wins / r.trades : 0, trades: r.trades, wins: r.wins, volumeBasis: usd(r.basis),
+      };
     };
+    const rows = upcoming ? [] : this.store.leaderboard(since, this.cfg.leaderboardMinTrades, metric, limit, delay > 0 ? asOf : until);
+    const mine = me ? { ...this.store.walletStats(me, since, until), isPublic: this.store.profileOf(me).public } : undefined;
+    return {
+      paper: true as const, metric, ...scope, minTrades: this.cfg.leaderboardMinTrades, delaySec: delay, asOf,
+      note: `Realised results of closed paper trades (net of fees and funding); open positions are not counted.${delay > 0 ? ` Updated with a ${fmtDelay(delay)} delay; your own row is live.` : ""} Private traders are shown under a pseudonym that changes every season.`,
+      leaders: rows.map((r, i) => row(r, i + 1)), me: mine ? row(mine, undefined, true) : undefined,
+    };
+  }
+  /** The caller's own identity for the app: the season pseudonym, and the name a PnL card shows (display name if public, else the pseudonym). */
+  identity(wallet: string) {
+    const season = seasonIndexAt(this.seasonCfg(), this.sec()), p = this.store.profileOf(wallet), pseudo = pseudonym(this.cfg.pseudonymKey, season, wallet);
+    return { season, pseudonym: pseudo, public: p.public, cardName: p.public && p.displayName ? p.displayName : pseudo };
   }
 
   // ---- analytics ----

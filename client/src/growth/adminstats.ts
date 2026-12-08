@@ -92,7 +92,7 @@ export class AdminStats {
         return { symbol: mktName(mint), type: marketType(mint, markets.get(mint) ?? "x"), volumeUsd: usd(Number(r.vol)), trades: Number(r.n), traders: Number(r.w) };
       });
     const topTraders = !hasTrades ? [] : (this.db.prepare(`SELECT t.wallet AS wallet, SUM(t.pnl) AS pnl, COUNT(*) AS n, COALESCE(p.display_name, '') AS dn
-        FROM paper_trades t LEFT JOIN profiles p ON p.wallet = t.wallet WHERE t.kind IN (${CLOSING}) AND t.ts >= ? AND COALESCE(p.public, 1) = 1
+        FROM paper_trades t LEFT JOIN profiles p ON p.wallet = t.wallet WHERE t.kind IN (${CLOSING}) AND t.ts >= ? AND COALESCE(p.public, 0) = 1
         GROUP BY t.wallet ORDER BY pnl DESC, t.wallet LIMIT 5`).all(weekAgo) as Record<string, unknown>[])
       .map((r) => ({ displayName: String(r.dn), shortWallet: shortWallet(String(r.wallet)), pnlUsd: usd(Number(r.pnl)), trades: Number(r.n) }));
 

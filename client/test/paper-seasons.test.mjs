@@ -63,6 +63,7 @@ test("leaderboard: only trades closed inside the season count; past season, all 
   const startSec = Math.floor(T0 / 1000) - 2 * DAY + 100;
   const w = await setup({ config: { seasonStartSec: startSec, seasonDays: 1, leaderboardMinTrades: 1 } });
   const u = await w.login(), v = await w.login();
+  for (const x of [u, v]) await w.call("PUT", "/me", { token: x.token, body: { public: true } }); // private is the default; these boards check wallets
   const lb = (q, who = u) => w.call("GET", `/paper/leaderboard?metric=pnl${q}`, { token: who.token });
   const close = (who, side = "long") => w.order(who, { side, action: "close", referencePriceQ64: Q(100).toString(), slippageBps: 100 });
   // season 1 (the current one): u opens and closes at once (loses the fees); v does the same
@@ -84,6 +85,14 @@ test("leaderboard: only trades closed inside the season count; past season, all 
   assert.deepEqual(s2.json.leaders.map((r) => r.wallet), [u.wallet], "only the trade closed in season 2");
   assert.equal(s2.json.leaders[0].trades, 1);
   assert.equal(s2.json.me.trades, 1);
+  // a private trader's pseudonym is per season: the same wallet is named differently in seasons 1 and 2 (docs/privacy.md)
+  await w.call("PUT", "/me", { token: v.token, body: { public: false } });
+  const nameIn = async (n) => (await lb(`&season=${n}`, v)).json.leaders.find((r) => r.mine).name;
+  const n1 = await nameIn(1); assert.match(n1, /^[A-Z][a-z]+ [A-Z][a-z]+ #\d{4}$/);
+  assert.equal(await nameIn(1), n1, "stable inside a season");
+  assert.equal((await lb("&season=1", v)).json.me.wallet, v.wallet, "the owner's own `me` row carries their wallet");
+  assert.ok(!JSON.stringify((await lb("&season=1")).json.leaders).includes(v.wallet), "others do not");
+  await w.call("PUT", "/me", { token: v.token, body: { public: true } });
   const past = await lb("&season=1");
   assert.equal(past.json.leaders.length, 2, "season 1 keeps its two trades"); assert.ok(past.json.leaders.every((r) => r.trades === 1));
   assert.equal(past.json.me.trades, 1); assert.equal(past.json.secondsLeft, 0); assert.equal(past.json.current, false);

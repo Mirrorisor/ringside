@@ -10,6 +10,8 @@
  *   PAPER_TRIGGER_SLIPPAGE_BPS  slippage allowed around a stop-loss / take-profit price when it closes the position (integer 0-5000, default 300)
  *   PAPER_ORDER_EXPIRY_SEC   default life of a resting limit order (default 604800 = 7 days)
  *   PAPER_SEASON_START       ISO date (UTC) of season 0 (default 2026-01-05); PAPER_SEASON_DAYS season length in days (default 14). Seasons only scope the leaderboard
+ *   PAPER_LEADERBOARD_DELAY_SEC  the public leaderboard counts trades closed at least this long ago (default 3600; 0 = live; at most 604800). Own rows stay live
+ *   PAPER_PSEUDONYM_SECRET   key of the per-season leaderboard / PnL-card pseudonyms (16+ bytes; default: derived from SESSION_SECRET). Changing it renames everyone
  *   PAPER_VOL_RISK           0 turns the volatility risk overlay off (default on): caps, max leverage, open fees and margins tighten when a coin moves fast (volrisk.ts, docs/vol-risk.md)
  *   PAPER_CRANK_MS           crank interval (default 5000): marks, funding, liquidations, ADL
  *   PAPER_RPC_URL            Solana RPC the real curves and pools are read from (default: the public RPC of NETWORK; use a provider that allows getProgramAccounts)
@@ -43,6 +45,7 @@
  *   PAPER_HL_POLL_MS (5000)  PAPER_HL_MIN_VOLUME_USD (1000000)  PAPER_HL_MAX (30, BTC/ETH/SOL always)  PAPER_HL_CAP_BPS_OF_OI (10 = 0.1% of Hyperliquid's open interest per side)
  *   External markets run only on an RPC proven to be mainnet by its genesis hash; otherwise they are disabled with one log line.
  */
+import { pseudonymKeyFromEnv } from "./pseudonym.js";
 import { networkFromEnv } from "../programids.js";
 import { detectCluster, resolveNetwork, type Cluster } from "../cluster.js";
 import { createPaperHandler, type PaperHandler } from "./routes.js";
@@ -105,6 +108,9 @@ export function paperConfigFromEnv(env: Record<string, string | undefined> = pro
     triggerSlippageBps: intIn(env, "PAPER_TRIGGER_SLIPPAGE_BPS", 300, 0, 5_000), orderExpirySec: intIn(env, "PAPER_ORDER_EXPIRY_SEC", 7 * 86_400, 60, 30 * 86_400),
     seasonStartSec: parseSeasonStart(env.PAPER_SEASON_START), seasonDays: parseSeasonDays(env.PAPER_SEASON_DAYS),
     volRisk: env.PAPER_VOL_RISK !== "0", volFunding: env.PAPER_VOL_FUNDING !== "0", lpCap: parseLpCap(env.PAPER_LP_CAP_BPS),
+    // Privacy (docs/privacy.md): the public board lags by an hour unless set; 0 = live. Pseudonym key from PAPER_PSEUDONYM_SECRET or SESSION_SECRET.
+    leaderboardDelaySec: intIn(env, "PAPER_LEADERBOARD_DELAY_SEC", 3_600, 0, 7 * 86_400),
+    ...(() => { const k = pseudonymKeyFromEnv(env); return k ? { pseudonymKey: k } : {}; })(),
   };
 }
 /** PAPER_LP_CAP_BPS: "L" or "L,H" whole bps of the LP value (0 = off); anything else is the default 800,500. */

@@ -21,7 +21,7 @@ import { programIdsFromEnv, withProgramAddress } from "../programids.js";
 import { Jupiter, parseFeeAccounts } from "../trade/jupiter.js";
 import { type BuildDeps, cachedGenesisHash, cachedMintDecimals, meteoraPort, pumpPort } from "./build.js";
 import { confirmPending, rpcTxPort } from "./confirm.js";
-import { createCopyEngine } from "./engine.js";
+import { DEFAULT_LEADER_DELAY_SEC, createCopyEngine } from "./engine.js";
 import { perpsGateFromEnv } from "./perps.js";
 import { rpcPerpsPort } from "./perpsport.js";
 import { indexerFlagsPort } from "./flagsport.js";
@@ -35,7 +35,10 @@ export function startCopyService(social: SocialPort, indexer: SqliteStore, env: 
   installLogRedaction(env); // keys in COPY_RPC_URL, JUPITER_API_KEY etc. never reach the logs
   const need = (k: string) => env[k] || (() => { throw new Error(`${k} is required`); })();
   const store = new CopyStore(env.COPY_DB ?? "copy.sqlite");
-  const engine = createCopyEngine({ social, flags: indexerFlagsPort(indexer), store, log: console.error });
+  // Followers see a leader's trade COPY_LEADER_DELAY_SEC (default 60) after it happened (docs/privacy.md).
+  const delayEnv = Number(env.COPY_LEADER_DELAY_SEC);
+  const leaderDelaySec = env.COPY_LEADER_DELAY_SEC !== undefined && env.COPY_LEADER_DELAY_SEC !== "" && Number.isFinite(delayEnv) && delayEnv >= 0 ? delayEnv : DEFAULT_LEADER_DELAY_SEC;
+  const engine = createCopyEngine({ social, flags: indexerFlagsPort(indexer), store, log: console.error, leaderDelaySec });
   const rpcUrl = need("COPY_RPC_URL");
   const rpc = createSolanaRpc(rpcUrl);
   const jup = new Jupiter({

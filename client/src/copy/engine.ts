@@ -26,6 +26,12 @@ export const DEFAULT_INTENT_TTL_MS = 60_000;
 export const DAILY_WINDOW_MS = 24 * 3600 * 1000;
 export const DEFAULT_MIN_LEADER_LAMPORTS = 0.05 * LAMPORTS_PER_SOL;
 export const DEFAULT_MIN_LEADER_RATIO = 0.5;
+/**
+ * COPY_LEADER_DELAY_SEC default of the copy service (main.ts): followers see a leader's trade a minute after it was processed (docs/privacy.md).
+ * The engine itself defaults to 0 (immediate) when neither the option nor the variable is set, so tests and tools see intents at once.
+ */
+export const DEFAULT_LEADER_DELAY_SEC = 60;
+export const MAX_LEADER_DELAY_SEC = 3_600;
 const envNum = (k: string, d: number): number => { const v = Number(process.env[k]); return process.env[k] !== undefined && process.env[k] !== "" && Number.isFinite(v) && v >= 0 ? v : d; };
 const RISK_FLAGS: RiskFlag[] = ["sniper", "bundle", "insider", "concentrated"];
 
@@ -46,6 +52,14 @@ export interface EngineOptions {
   minLeaderLamports?: number;
   /** ... and at least this fraction of the follower's copy size (fixed mode). Defaults to COPY_MIN_LEADER_RATIO (0.5). */
   minLeaderRatio?: number;
+  /**
+   * Seconds between a leader's trade being processed and the follower's intent being released (listed, buildable, notified). Defaults to
+   * COPY_LEADER_DELAY_SEC, else 0 (the service passes DEFAULT_LEADER_DELAY_SEC = 60); at most 3600. The intent's `createdAt` is its release
+   * time and its TTL runs from there.
+   */
+  leaderDelaySec?: number;
+  /** Runs `fn` after `ms` (default: an unref'd setTimeout). Tests pass their own. */
+  schedule?: (fn: () => void, ms: number) => void;
 }
 
 const isNat = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
@@ -70,7 +84,11 @@ export class CopyEngine {
     this.perpsOn = o.perpsEnabled ?? perpsGateFromEnv();
     this.minLeaderLamports = o.minLeaderLamports ?? envNum("COPY_MIN_LEADER_LAMPORTS", DEFAULT_MIN_LEADER_LAMPORTS);
     this.minLeaderRatio = o.minLeaderRatio ?? envNum("COPY_MIN_LEADER_RATIO", DEFAULT_MIN_LEADER_RATIO);
+    this.delayMs = Math.round(Math.min(MAX_LEADER_DELAY_SEC, o.leaderDelaySec ?? envNum("COPY_LEADER_DELAY_SEC", 0)) * 1000);
+    this.schedule = o.schedule ?? ((fn, ms) => { setTimeout(fn, ms).unref?.(); });
   }
+  private delayMs: number;
+  private schedule: (fn: () => void, ms: number) => void;
 
   /** Runs one leader event at a time, so two events cannot both pass one follower's daily cap. */
   private serial<T>(f: () => Promise<T>): Promise<T> {
@@ -111,7 +129,7 @@ export class CopyEngine {
         this.o.log?.(`[copy] decide failed for ${s.follower}: ${(e as Error).message}`);
         d = { skip: "internal_error" };
       }
-      const t = this.now();
+      const t = this.now() + this.delayMs; // release time: hidden from the follower until then
       const base = {
         id: randomUUID(), follower: s.follower, leader, sourceSignature: signature, createdAt: t, expiresAt: t + this.ttl,
         slippageBps: isNat(s.slippageBps) ? s.slippageBps : 100,
@@ -122,8 +140,13 @@ export class CopyEngine {
       const { intent, created } = this.o.store.insert(row);
       out.push(publicIntent(intent));
       if (created && intent.status === "pending") {
-        try { await this.o.social.notify(intent.follower, publicIntent(intent)); }
-        catch (e) { this.o.log?.(`[copy] notify failed: ${(e as Error).message}`); }
+        const send = async () => {
+          try { await this.o.social.notify(intent.follower, publicIntent(intent)); }
+          catch (e) { this.o.log?.(`[copy] notify failed: ${(e as Error).message}`); }
+        };
+        // Delayed: the notification goes out at release (a restart in between drops it; the intent still lists from its release time).
+        if (this.delayMs > 0) this.schedule(() => { void send(); }, this.delayMs);
+        else await send();
       }
     }
     return out;

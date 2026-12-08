@@ -329,6 +329,36 @@ export function createPaperUi(deps: PaperDeps) {
     return ok;
   }
   /** "Invite friends": the caller's link, Copy, Share, and the counts. Hides itself when the server has no invite API. */
+  /**
+   * Privacy settings (docs/privacy.md). Private by default: the leaderboard shows a pseudonym that changes every season, PnL cards never show
+   * the wallet, and nobody can copy your trades. Making the profile public shows your display name and wallet; copying is a further opt-in.
+   */
+  function privacyCard(acc: Json, again: () => void): HTMLElement {
+    const id: Json = acc.identity ?? {};
+    const box = h("div", { class: "card pt-card", id: "privacyCard", "data-privacy": "" }, h("div", { class: "phead" }, h("h3", null, "Privacy"), paperBadge()),
+      h("p", { class: "muted small" }, id.public ? `Public: others see your name and wallet.` : `Private: the leaderboard shows you as ${str(id.pseudonym) || "a pseudonym"} this season.`));
+    const out = h("p", { class: "muted small", role: "status" });
+    void paperApi.me().then((p) => {
+      const row = (key: string, label: string, help: string, checked: boolean, disabled = false) => {
+        const input = h("input", { type: "checkbox", "data-privacy-key": key, checked, disabled }) as HTMLInputElement;
+        input.addEventListener("change", async () => {
+          input.disabled = true;
+          try {
+            await paperApi.putMe({ [key]: input.checked });
+            out.className = "muted small"; out.textContent = "Saved.";
+            clear(box.parentElement ?? box); again();
+          } catch (e) { input.checked = !input.checked; out.className = "err small"; out.textContent = errMsg(e); input.disabled = false; }
+        });
+        return h("label", { class: "chk" }, input, h("span", null, h("b", null, label), h("span", { class: "muted small" }, ` ${help}`)));
+      };
+      box.append(
+        row("public", "Public profile", "Show my display name and wallet on the leaderboard and my profile.", p.public === true),
+        row("allowCopy", "Let others copy my trades", "Needs a public profile. Followers see your trades after a delay.", p.allowCopy === true, p.public !== true),
+        row("hideFromLeaderboard", "Hide me from the leaderboard", "Not even under a pseudonym. You still see your own rank.", p.hideFromLeaderboard === true),
+        out);
+    }).catch(() => { box.append(h("p", { class: "muted small" }, "Privacy settings are unavailable right now.")); });
+    return box;
+  }
   function inviteCard(): HTMLElement {
     let url = "";
     const link = h("input", { class: "inv-link mono", readonly: true, value: "", placeholder: "Loading…", "aria-label": "Your invite link", onclick: (e: MouseEvent) => (e.target as HTMLInputElement).select() }) as HTMLInputElement;
@@ -932,15 +962,17 @@ export function createPaperUi(deps: PaperDeps) {
 
   // ---- shareable PnL card (client-side canvas, nothing leaves the browser) ---------------------------------------
   const num = (v: unknown): number => Number(v);
+  /** The card's default label: the public display name, else this season's pseudonym. Never the wallet (docs/privacy.md). */
+  const cardName = (): string => str((account?.identity as Json | undefined)?.cardName);
   function positionCard(p: Json): PnlCardInput {
     const basis = num(p.basis), pnl = num(p.unrealizedPnl);
     return { symbol: str(p.symbol) || shortAddr(str(p.mint)), side: p.side === "short" ? "short" : "long", leverage: num(p.leverage), roiPct: basis > 0 ? (pnl / basis) * 100 : NaN, pnlUsd: pnl,
-      entry: q64ToSolPerToken(str(p.entryQ64), decOf(p)), exit: q64ToSolPerToken(str(p.markQ64), decOf(p)), quote: p.quote === "usd" ? "usd" : "sol", status: "open", wallet: signer.address(), ts: Math.floor(Date.now() / 1000) };
+      entry: q64ToSolPerToken(str(p.entryQ64), decOf(p)), exit: q64ToSolPerToken(str(p.markQ64), decOf(p)), quote: p.quote === "usd" ? "usd" : "sol", status: "open", pseudonym: cardName(), ts: Math.floor(Date.now() / 1000) };
   }
   function tradeCard(t: Json): PnlCardInput {
     const basis = num(t.basis), col = num(t.collateral), dec: PriceUnit = t.quote === "usd" ? "usd" : Number.isInteger(t.decimals) ? Number(t.decimals) : 6;
     return { symbol: str(t.symbol) || shortAddr(str(t.mint)), side: t.side === "short" ? "short" : "long", leverage: col > 0 ? num(t.sizeUsd) / col : NaN, roiPct: basis > 0 ? (num(t.pnl) / basis) * 100 : NaN, pnlUsd: num(t.pnl),
-      entry: t.entryQ64 ? q64ToSolPerToken(str(t.entryQ64), dec) : null, exit: q64ToSolPerToken(str(t.fillQ64), dec), quote: t.quote === "usd" ? "usd" : "sol", status: "closed", wallet: signer.address(), ts: num(t.ts) };
+      entry: t.entryQ64 ? q64ToSolPerToken(str(t.entryQ64), dec) : null, exit: q64ToSolPerToken(str(t.fillQ64), dec), quote: t.quote === "usd" ? "usd" : "sol", status: "closed", pseudonym: cardName(), ts: num(t.ts) };
   }
   function closedList(): HTMLElement {
     if (!closedTrades.length) return h("p", { class: "muted" }, "No closed paper trades yet.");
@@ -1098,7 +1130,7 @@ export function createPaperUi(deps: PaperDeps) {
     if (!live()) return;
     if (wantVault && !anon) box.append(h("div", { class: "strip pt-card flat" }, stripCell("Equity", accountValueView(acc).equity ?? "–", "equity", accountValueView(acc).note), stripCell("Cash", fmtUsd(acc.cash), "cash"), stripCell("PnL", h("span", { class: cls(acc.pnl) }, fmtSigned(acc.pnl)), "pnl")));
     box.append(out);
-    if (wantLb && !anon) box.append(inviteCard());
+    if (wantLb && !anon) box.append(inviteCard(), privacyCard(acc, again));
 
     if (wantVault) {
       const v: Json = lp.vault ?? {}, w: Json | null = lp.withdrawal ?? null;
@@ -1148,7 +1180,9 @@ export function createPaperUi(deps: PaperDeps) {
       const rows = asArr(board.leaders);
       const invites = lbMetric === "invites";
       const rowEl = (r: Json) => {
-        const name = str(r.displayName) || shortAddr(str(r.wallet)), roi = Number(r.roiBps) / 100, mine = !!board.me && r.wallet === signer.address();
+        // Private traders come as `name` = their season pseudonym and no wallet; `mine` marks the caller's own row (docs/privacy.md).
+        const name = str(r.name) || str(r.displayName) || (r.wallet ? shortAddr(str(r.wallet)) : "paper trader"), roi = Number(r.roiBps) / 100;
+        const mine = !!board.me && (r.mine === true || (!!r.wallet && r.wallet === signer.address()));
         if (invites) return h("div", { class: `lrow${mine ? " mine" : ""}${Number(r.rank) <= 3 ? ` top${r.rank}` : ""}`, "data-invite-row": "" },
           h("span", { class: "lrank mono" }, String(r.rank)), tokenAvatar(name, 38),
           h("span", { class: "ln" }, h("b", null, name), h("span", { class: "muted small" }, `${r.invited} invited`)),
@@ -1158,7 +1192,7 @@ export function createPaperUi(deps: PaperDeps) {
           h("span", { class: "ln" }, h("b", null, name), h("span", { class: "muted small" }, `Win ${fmtPct(Number(r.winRate) * 100, 0)} · ${r.trades} trades`)),
           h("span", { class: "lr" }, h("b", { class: `mono big ${cls(roi)}` }, pctText(roi, 1)), h("span", { class: `mono small ${cls(r.pnl)}` }, `${fmtSigned(r.pnl)} USDC`)));
       };
-      const me = board.me as Json | undefined, myRank = me ? rows.find((r) => r.wallet === signer.address())?.rank : undefined;
+      const me = board.me as Json | undefined, myRank = me ? rows.find((r) => r.mine === true || (!!r.wallet && r.wallet === signer.address()))?.rank : undefined;
       box.append(h("div", { class: "card pt-card lb" }, h("div", { class: "phead" }, h("h3", null, "Paper leaderboard"), paperBadge()),
         countdown, seg(["pnl", "roi", "invites"], lbMetric, (s) => { lbMetric = s; }, { pnl: "PnL", roi: "ROI", invites: "Invites" }), seg(seasonOpts, lbSeason, (s) => { lbSeason = s; }, seasonLabels),
         h("p", { class: "muted small" }, board.season !== "all" && board.current ? "Accounts are not reset; seasons only scope this board." : ""),

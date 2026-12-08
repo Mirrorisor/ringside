@@ -195,7 +195,7 @@ test("build: Pump curve while on the curve, unsigned transaction, fee and lampor
   const row = r.store.get(i.id);
   assert.equal(row.status, "built");
   assert.equal(row.tokens, "100004242");
-  await assert.rejects(buildIntent({ store: r.store, pump, jupiter: jupFake(ALICE), chain }, i.id, ALICE), (e) => e.code === "not_pending");
+  await assert.rejects(buildIntent({ store: r.store, pump, jupiter: jupFake(ALICE), chain, now: () => r.clock.t }, i.id, ALICE), (e) => e.code === "not_pending");
 });
 
 test("build: graduated coins (AMM) and non-Pump coins go through Jupiter, with the sponsor as fee payer", async () => {
@@ -215,7 +215,7 @@ test("build: graduated coins (AMM) and non-Pump coins go through Jupiter, with t
 test("build: a perp intent without perps build deps says so with a code (see perps.test.mjs for the real build)", async () => {
   const r = rig({ tiers: { tierOf: async () => 0 } });
   const [i] = await r.engine.onLeaderPerp(perp());
-  await assert.rejects(buildIntent({ store: r.store, pump: pumpFake(), jupiter: jupFake(ALICE), chain }, i.id, ALICE), (e) => e.code === "perps_build_unsupported");
+  await assert.rejects(buildIntent({ store: r.store, pump: pumpFake(), jupiter: jupFake(ALICE), chain, now: () => r.clock.t }, i.id, ALICE), (e) => e.code === "perps_build_unsupported");
 });
 
 // ---- sell sizing from copy positions ------------------------------------------------------
@@ -806,4 +806,45 @@ test("L5: cachedMintDecimals reads byte 44 of a token-program mint, caches, and 
   const f = cachedMintDecimals(async (m) => { n++; return m === "mint" ? { owner: TOKEN, data } : m === "wrong" ? { owner: "11111111111111111111111111111111", data } : null; });
   assert.equal(await f("mint"), 9); assert.equal(await f("mint"), 9); assert.equal(n, 1);
   await assert.rejects(f("wrong")); await assert.rejects(f("missing"));
+});
+
+// ---- privacy: delayed release of a leader's trade (docs/privacy.md) ---------------------------
+
+test("leader delay: the intent is hidden, unbuildable and un-notified until its release time, then works normally", async () => {
+  const clock = { t: T0 };
+  const notified = [], scheduled = [];
+  const social = { copySettingsForLeader: async () => [settings()], notify: async (f, i) => { notified.push([f, i]); } };
+  const store = new CopyStore(":memory:");
+  const engine = createCopyEngine({ social, flags: { tokenFacts: async () => ({ flags: [], ageSec: 3600 }) }, store, perpsEnabled: false, now: () => clock.t,
+    leaderDelaySec: 60, schedule: (fn, ms) => scheduled.push([fn, ms]) });
+  const [i] = await engine.onLeaderTrade(trade());
+  assert.equal(i.status, "pending");
+  assert.equal(i.createdAt, T0 + 60_000, "createdAt is the release time");
+  assert.equal(i.expiresAt - i.createdAt, 60_000, "the TTL runs from the release");
+  assert.equal(notified.length, 0, "nobody is told before the delay");
+  assert.deepEqual(scheduled.map(([, ms]) => ms), [60_000]);
+  assert.equal(store.list(ALICE, undefined, clock.t).length, 0, "not listed yet");
+  await assert.rejects(buildIntent({ store, pump: pumpFake("curve"), jupiter: jupFake(ALICE), chain, now: () => clock.t }, i.id, ALICE), (e) => e.code === "not_found");
+  clock.t = T0 + 60_000;
+  await scheduled[0][0]();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(notified.length, 1);
+  assert.equal(store.list(ALICE, undefined, clock.t).length, 1);
+  const b = await buildIntent({ store, pump: pumpFake("curve"), jupiter: jupFake(ALICE), chain, now: () => clock.t }, i.id, ALICE);
+  assert.equal(b.venue, "pumpfun");
+});
+
+test("leader delay: 0 releases at once; the option is capped at an hour", async () => {
+  const mk = (leaderDelaySec) => {
+    const notified = [], store = new CopyStore(":memory:");
+    const engine = createCopyEngine({ social: { copySettingsForLeader: async () => [settings()], notify: async (f, i) => { notified.push(i); } },
+      flags: { tokenFacts: async () => ({ flags: [], ageSec: 3600 }) }, store, perpsEnabled: false, now: () => T0, leaderDelaySec, schedule: () => {} });
+    return { engine, notified };
+  };
+  const zero = mk(0);
+  const [a] = await zero.engine.onLeaderTrade(trade());
+  assert.equal(a.createdAt, T0); assert.equal(zero.notified.length, 1);
+  const big = mk(86_400);
+  const [b] = await big.engine.onLeaderTrade(trade());
+  assert.equal(b.createdAt, T0 + 3_600_000, "at most 3600 s");
 });
