@@ -281,6 +281,41 @@ pub mod ringside_zk_perps {
         )
     }
 
+    /// Owner only. Proves the position stays healthy over a new range around the current mark, then
+    /// moves the range and resets the expiry. The proof binds `seq`, which is then incremented, so a
+    /// refresh proof cannot be replayed; it also binds the current `params_version` and funding index.
+    pub fn refresh(ctx: Context<Refresh>, lo: u128, hi: u128, proof: ZkProof) -> Result<()> {
+        let clock = Clock::get()?;
+        let m = &ctx.accounts.market;
+        let a = &mut ctx.accounts.account;
+        require!(a.status == Status::Open, ZkError::WrongStatus);
+        let mark = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        require!(range_on_grid(m, lo, hi, mark), ZkError::BadRange);
+        let inputs = inputs::refresh_inputs(&inputs::RefreshPublic {
+            commitment: a.commitment,
+            c: a.collateral,
+            e: a.entry_q64,
+            i_snap: a.funding_snapshot,
+            i_now: m.funding_index,
+            fmax: fmax(m),
+            lo,
+            hi,
+            maint_bps: m.maint_bps,
+            account: &a.key(),
+            owner: &ctx.accounts.owner.key(),
+            seq: a.seq,
+            params_version: m.params_version,
+        });
+        verify(&vk::REFRESH_VK, &proof, &inputs)?;
+        a.seq = a.seq.checked_add(1).ok_or(ZkError::Overflow)?;
+        a.lo = lo;
+        a.hi = hi;
+        a.range_expiry = clock.unix_timestamp.checked_add(m.range_lifetime_secs).ok_or(ZkError::Overflow)?;
+        a.out_of_range_since = 0;
+        a.params_version = m.params_version;
+        Ok(())
+    }
+
     /// TEST ONLY (feature `test-hooks`): verifies a proof against caller-supplied public inputs.
     /// `kind`: 0 open (16 inputs), 1 refresh (15), 2 settle (16). Not part of any deployed build.
     #[cfg(feature = "test-hooks")]
@@ -385,6 +420,18 @@ pub struct FillOpen<'info> {
     #[account(mut, token::mint = market.usdc_mint, token::authority = account.owner)]
     pub owner_usdc: Box<Account<'info, TokenAccount>>,
     pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
+pub struct Refresh<'info> {
+    pub owner: Signer<'info>,
+    #[account(seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market, has_one = owner,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
 }
 
 #[event]

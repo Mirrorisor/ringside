@@ -260,6 +260,31 @@ impl Env {
         self.warp(1).await;
     }
 
+    fn refresh_ix(&self, id: u64, signer: Pubkey, lo: u128, hi: u128, proof: ZkProof) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::Refresh { owner: signer, market: self.market, account: self.account_key(id) }.to_account_metas(None),
+            data: zk::instruction::Refresh { lo, hi, proof }.data(),
+        }
+    }
+
+    /// Account 1 opened and filled with funding index 0 and no crank: the state `refresh_ok` was proved for.
+    async fn open_for_refresh(&mut self) {
+        self.ready().await;
+        let f = open_fixture("open_long_ok");
+        self.request(1, &f, TIER).await.unwrap();
+        self.warp(10).await;
+        self.set_mark(TEST_MARK_Q64).await;
+        self.fill(1).await.unwrap();
+        assert_eq!(self.account(1).await.status, Status::Open);
+        self.warp(1).await;
+    }
+
+    async fn refresh(&mut self, id: u64, signer: &Keypair, f: &OpenFixture) -> Result<(), BanksClientError> {
+        let ix = self.refresh_ix(id, signer.pubkey(), f.lo, f.hi, f.proof);
+        self.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[signer]).await
+    }
+
     fn check_proof_ix(&self, kind: u8, proof: ZkProof, inputs: Vec<[u8; 32]>) -> Instruction {
         Instruction {
             program_id: zk::ID,
@@ -747,4 +772,98 @@ async fn stale_price_past_the_deadline_refunds_before_it_fill_fails() {
     assert_eq!(env.account(1).await.status, Status::Done);
     assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
     assert_eq!((m.liable_accounts, m.open_accounts, m.insurance), (0, 0, 0));
+}
+
+/// `refresh_ok` fixture as an `OpenFixture` (commitment, lo, hi and proof; same input slots 0, 6, 7).
+fn refresh_fixture() -> OpenFixture {
+    let (proof, inputs) = fixture("refresh_ok");
+    let n = |i: usize| u128::from_be_bytes(inputs[i][16..].try_into().unwrap());
+    OpenFixture { proof, commitment: inputs[0], band_lo: 0, band_hi: 0, lo: n(6), hi: n(7) }
+}
+
+#[tokio::test]
+async fn refresh_ok_moves_the_range_and_resets_expiry() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    let before = env.account(1).await;
+    assert_eq!((before.lo, before.hi), (open_fixture("open_long_ok").lo, open_fixture("open_long_ok").hi));
+    env.advance_clock(600).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let f = refresh_fixture();
+    let o = env.owner.insecure_clone();
+    env.refresh(1, &o, &f).await.unwrap();
+    let a = env.account(1).await;
+    let m = env.market().await;
+    assert_eq!((a.lo, a.hi, a.seq, a.out_of_range_since, a.status), (f.lo, f.hi, 2, 0, Status::Open));
+    assert!(a.range_expiry > before.range_expiry, "expiry moved forward");
+    assert_eq!(a.params_version, m.params_version);
+    assert_eq!((a.entry_q64, a.collateral), (before.entry_q64, before.collateral), "position untouched");
+}
+
+#[tokio::test]
+async fn replaying_refresh_ok_after_it_landed_fails_because_seq_moved() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    let f = refresh_fixture();
+    let o = env.owner.insecure_clone();
+    env.refresh(1, &o, &f).await.unwrap();
+    env.warp(1).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let e = env.refresh(1, &o, &f).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadProof));
+    assert_eq!(env.account(1).await.seq, 2);
+}
+
+#[tokio::test]
+async fn refresh_after_set_params_fails_until_reproved_with_the_new_params_version() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    let a = env.authority.insecure_clone();
+    let mut p = test_params();
+    p.maint_bps = 1200;
+    let ix = env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: p }.data());
+    env.send(&[ix], &[&a]).await.unwrap();
+    env.warp(1).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let f = refresh_fixture();
+    let o = env.owner.insecure_clone();
+    let e = env.refresh(1, &o, &f).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadProof));
+    assert_eq!(env.account(1).await.seq, 1);
+}
+
+#[tokio::test]
+async fn refresh_signed_by_another_wallet_fails() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    let thief = Keypair::new();
+    let f = refresh_fixture();
+    let e = env.refresh(1, &thief, &f).await.unwrap_err();
+    assert_eq!(custom_err(e), anchor_lang::error::ErrorCode::ConstraintHasOne as u32);
+    assert_eq!(env.account(1).await.seq, 1);
+}
+
+#[tokio::test]
+async fn refresh_requires_an_open_account_and_a_fresh_mark_on_the_grid() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    let r = refresh_fixture();
+    let o = env.owner.insecure_clone();
+    env.warp(1).await;
+    let e = env.refresh(1, &o, &r).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus), "pending account");
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    env.fill(1).await.unwrap();
+    // stale mark
+    env.warp(1000).await;
+    let e = env.refresh(1, &o, &r).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::StaleMark));
+    // off-grid range (the open fixture's 1500 bps range is on the grid, a shifted one is not)
+    env.set_mark(TEST_MARK_Q64).await;
+    let ix = env.refresh_ix(1, o.pubkey(), r.lo, r.hi - r.hi / 10, r.proof);
+    let e = env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadRange));
 }

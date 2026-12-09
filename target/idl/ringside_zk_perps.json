@@ -430,6 +430,112 @@
       ]
     },
     {
+      "name": "refresh",
+      "docs": [
+        "Owner only. Proves the position stays healthy over a new range around the current mark, then",
+        "moves the range and resets the expiry. The proof binds `seq`, which is then incremented, so a",
+        "refresh proof cannot be replayed; it also binds the current `params_version` and funding index."
+      ],
+      "discriminator": [
+        170,
+        155,
+        22,
+        254,
+        147,
+        181,
+        49,
+        161
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true,
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "market",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "lo",
+          "type": "u128"
+        },
+        {
+          "name": "hi",
+          "type": "u128"
+        },
+        {
+          "name": "proof",
+          "type": {
+            "defined": {
+              "name": "ZkProof"
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "request_open",
       "docs": [
         "The owner escrows `tiers[tier_index]` and submits an open proof. Nothing is opened yet: a keeper",
