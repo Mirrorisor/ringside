@@ -26,7 +26,7 @@ jobs:
         working-directory: private/math
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: rustup toolchain install # private/rust-toolchain.toml (1.89.0) applies here too
       - run: cargo test --release
         env:
           PROPTEST_CASES: "2000"
