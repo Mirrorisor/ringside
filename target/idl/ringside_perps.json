@@ -3208,6 +3208,19 @@
       ]
     },
     {
+      "name": "PayoutShortfall",
+      "discriminator": [
+        211,
+        101,
+        120,
+        255,
+        88,
+        84,
+        33,
+        41
+      ]
+    },
+    {
       "name": "PositionChanged",
       "discriminator": [
         185,
@@ -4090,6 +4103,34 @@
       }
     },
     {
+      "name": "PayoutShortfall",
+      "docs": [
+        "F1: a settlement's profit the LP vault could not pay without using other traders' collateral or",
+        "reserved fees/insurance; the trader was paid `payout` (in `PositionClosed`) and not this."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "side",
+            "type": "u8"
+          },
+          {
+            "name": "shortfall",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
       "name": "PendingAuthority",
       "docs": [
         "A proposed admin handover, waiting for the successor to accept."
@@ -4437,6 +4478,30 @@
             "docs": [
               "Start of the newest COMPLETE sweep: every market with open interest was refreshed at or after",
               "this slot. LP pricing needs it within `UPNL_MAX_AGE_SLOTS`. APPENDED."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "lp_needed_sweep",
+            "docs": [
+              "F1: the largest `lp_needed` of any market, as seen by the sweep in progress (reset when a sweep",
+              "starts, raised by every market it refreshes). APPENDED: a resized vault reads 0, and",
+              "`lp_needed_epoch` 0 then refuses checkpoint-path withdrawals until a sweep completes."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "lp_needed_checked",
+            "docs": [
+              "`lp_needed_sweep` of the newest complete sweep, raised by every refresh since (cranks, fills):",
+              "what `withdraw_liquidity` checks the remaining LP assets against when no markets are passed. APPENDED."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "lp_needed_epoch",
+            "docs": [
+              "The sweep epoch `lp_needed_checked` belongs to (equals `upnl_checked_slot` when current). APPENDED."
             ],
             "type": "u64"
           }

@@ -200,8 +200,9 @@ Repros: `tests-invariants/tests/regressions.rs` (`f1_winner_paid_from_other_trad
   the Rust size pin updated.
 - **Upgrade order:** upgrade the program, then immediately run `client/scripts/resize-accounts.ts`
   (`resize_vault`). Until the vault is resized, every instruction that loads it fails to deserialize. A
-  resized vault reads `lp_needed_epoch = 0`, so checkpoint-path withdrawals and LP deposits keep working
-  only after the keeper's next complete sweep. Withdrawals that pass every market work at once.
+  resized vault reads `lp_needed_epoch = 0`, so withdrawals that pass no markets (checkpoint path) are
+  refused with `StaleCheckpoint` until the keeper's next complete sweep. Withdrawals that pass every
+  market, and deposits, work at once.
 - **Open positions:** no new per-position or per-market aggregate is introduced. `lp_needed` is computed
   from fields markets already keep up to date. So existing devnet markets with open positions do NOT
   need closing or redeploying for this change, unlike the earlier counter migrations above. Expect

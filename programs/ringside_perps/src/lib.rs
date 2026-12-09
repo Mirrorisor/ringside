@@ -3054,6 +3054,37 @@ mod tests {
     }
 
     #[test]
+    fn f1_payout_never_reaches_other_traders_collateral_or_reserved() {
+        let mut v = vault(1);
+        (v.trader_collateral, v.reserved) = (5_000, 300);
+        assert_eq!(lp_backed_payout(&v, 10_000, 4_000), (4_000, 0), "LPs own 4,700: paid in full");
+        assert_eq!(lp_backed_payout(&v, 10_000, 6_000), (4_700, 1_300), "capped at LP-owned funds");
+        assert_eq!(lp_backed_payout(&v, 5_000, 100), (0, 100), "vault already short: nothing paid");
+    }
+
+    #[test]
+    fn f1_lp_needed_covers_the_open_time_cap_budget_and_open_profit() {
+        let mut m = market(1);
+        m.oi_long = 1_000;
+        // Side cap: 1,000 <= 2 x 5% of LP  =>  LP >= 10,000.
+        assert_eq!(lp_needed(&m), 10_000);
+        assert!(m.oi_long <= lp_oi_cap(lp_needed(&m)) * GROSS_CAP_MULT && m.oi_long > lp_oi_cap(lp_needed(&m) - 20) * GROSS_CAP_MULT);
+        m.trader_net_pnl = 150; // budget 1% (Tier 1)  =>  LP >= 15,000
+        assert_eq!(lp_needed(&m), 15_000);
+        m.upnl_snap = 20_000; // the solvency guard  =>  LP >= 20,000
+        assert_eq!(lp_needed(&m), 20_000);
+        // The guard trips ADL above that, and clears below 80% of it.
+        let mut m2 = market(1);
+        m2.upnl_snap = 20_000;
+        check_budget(&mut m2, 19_999);
+        assert!(m2.adl_mode && m2.reduce_only);
+        check_budget(&mut m2, 20_000);
+        assert!(m2.adl_mode, "hysteresis: still on");
+        check_budget(&mut m2, 25_000);
+        assert!(!m2.adl_mode);
+    }
+
+    #[test]
     fn donation_to_a_tiny_vault_cannot_round_a_victim_to_nothing() {
         // Attacker: 1 unit in, then $1,000,000 donated straight to the vault.
         let mut v = vault(0);
