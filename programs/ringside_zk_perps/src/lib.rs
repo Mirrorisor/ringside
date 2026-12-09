@@ -34,6 +34,7 @@ pub mod ringside_zk_perps {
         m.lp_capital = 0;
         m.insurance = 0;
         m.open_accounts = 0;
+        m.liable_accounts = 0;
         m.params_version = 1;
         m.public_lp = false;
         m.bump = ctx.bumps.market;
@@ -134,6 +135,140 @@ pub mod ringside_zk_perps {
         )
     }
 
+    /// The owner escrows `tiers[tier_index]` and submits an open proof. Nothing is opened yet: a keeper
+    /// fills it after `fill_delay_slots`, at the then-current mark, only if that mark is still inside the
+    /// proven band and range (otherwise `fill_open` refunds).
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_open(
+        ctx: Context<RequestOpen>,
+        account_id: u64,
+        commitment: [u8; 32],
+        tier_index: u8,
+        band_lo: u128,
+        band_hi: u128,
+        lo: u128,
+        hi: u128,
+        proof: ZkProof,
+    ) -> Result<()> {
+        let clock = Clock::get()?;
+        let m = &mut ctx.accounts.market;
+        require!((tier_index as usize) < m.tiers.len(), ZkError::BadTier);
+        let tier = m.tiers[tier_index as usize];
+        let mark = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        require!(band_lo <= band_hi && band_lo <= mark && mark <= band_hi && band_hi < (1u128 << PRICE_BITS), ZkError::BadBand);
+        require!(range_on_grid(m, lo, hi, mark), ZkError::BadRange);
+
+        // Every liable account (pending ones too) counts against the cap, a superset of open ones.
+        let next = m.liable_accounts.checked_add(1).ok_or(ZkError::Overflow)?;
+        let need = (next as u128) * (tier as u128) * (m.max_lev as u128) * 10_000;
+        require!(need <= (m.lp_capital as u128) * (m.oi_insurance_mult_bps as u128), ZkError::OiCapReached);
+        m.liable_accounts = next;
+        // The LP must be able to cover the maximum payout of every liable account.
+        require!((m.lp_capital as u128) >= reserve(m), ZkError::BelowReserve);
+
+        let collateral = tier.checked_sub(m.open_fee).ok_or(ZkError::BadParams)?;
+        m.insurance = m.insurance.checked_add(m.open_fee).ok_or(ZkError::Overflow)?;
+        let inputs = inputs::open_inputs(&inputs::OpenPublic {
+            commitment,
+            c: collateral,
+            band_lo,
+            band_hi,
+            lo,
+            hi,
+            fmax: fmax(m),
+            maint_bps: m.maint_bps,
+            max_lev: m.max_lev,
+            max_notional: m.max_notional,
+            account: &ctx.accounts.account.key(),
+            owner: &ctx.accounts.owner.key(),
+            seq: 0,
+            params_version: m.params_version,
+        });
+        verify(&vk::OPEN_VK, &proof, &inputs)?;
+
+        let a = &mut ctx.accounts.account;
+        a.market = m.key();
+        a.owner = ctx.accounts.owner.key();
+        a.account_id = account_id;
+        a.commitment = commitment;
+        a.tier_index = tier_index;
+        a.collateral = collateral;
+        a.open_fee_paid = m.open_fee;
+        a.params_version = m.params_version;
+        a.entry_q64 = 0;
+        a.funding_snapshot = 0;
+        a.lo = lo;
+        a.hi = hi;
+        a.range_expiry = 0;
+        a.out_of_range_since = 0;
+        a.seq = 1;
+        a.status = Status::PendingOpen;
+        a.band_lo = band_lo;
+        a.band_hi = band_hi;
+        a.request_slot = clock.slot;
+        a.close_mark_q64 = 0;
+        a.close_index = 0;
+        a.closed_ts = 0;
+        a.bump = ctx.bumps.account;
+
+        token::transfer(
+            CpiContext::new(
+                ctx.accounts.token_program.to_account_info(),
+                Transfer {
+                    from: ctx.accounts.owner_usdc.to_account_info(),
+                    to: ctx.accounts.vault.to_account_info(),
+                    authority: ctx.accounts.owner.to_account_info(),
+                },
+            ),
+            tier,
+        )
+    }
+
+    /// Permissionless, after the fill delay. Opens at the current mark if it is inside the proven band
+    /// and range and the parameters are unchanged; otherwise refunds the full escrow and marks `Done`.
+    pub fn fill_open(ctx: Context<FillOpen>) -> Result<()> {
+        let clock = Clock::get()?;
+        let m = &mut ctx.accounts.market;
+        let a = &mut ctx.accounts.account;
+        require!(a.status == Status::PendingOpen, ZkError::WrongStatus);
+        require!(clock.slot >= a.request_slot.saturating_add(m.fill_delay_slots), ZkError::FillTooEarly);
+        let mark = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        let provable = a.params_version == m.params_version
+            && a.band_lo <= mark
+            && mark <= a.band_hi
+            && a.lo <= mark
+            && mark <= a.hi;
+        if provable {
+            a.entry_q64 = mark;
+            a.funding_snapshot = m.funding_index;
+            a.range_expiry = clock.unix_timestamp.checked_add(m.range_lifetime_secs).ok_or(ZkError::Overflow)?;
+            a.out_of_range_since = 0;
+            a.status = Status::Open;
+            m.open_accounts = m.open_accounts.checked_add(1).ok_or(ZkError::Overflow)?;
+            emit!(PrivateOk { market: m.key(), open_accounts: m.open_accounts, private_ok: m.open_accounts >= m.min_private_positions });
+            return Ok(());
+        }
+        // Refund exactly what was paid, fee included.
+        let refund = a.collateral.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?;
+        a.status = Status::Done;
+        m.liable_accounts = m.liable_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
+        m.insurance = m.insurance.checked_sub(a.open_fee_paid).ok_or(ZkError::Overflow)?;
+        let id = m.id.to_le_bytes();
+        let seeds: &[&[u8]] = &[ZK_MARKET_SEED, &id, &[m.bump]];
+        token::transfer(
+            CpiContext::new_with_signer(
+                ctx.accounts.token_program.to_account_info(),
+                Transfer {
+                    from: ctx.accounts.vault.to_account_info(),
+                    to: ctx.accounts.owner_usdc.to_account_info(),
+                    authority: ctx.accounts.market.to_account_info(),
+                },
+                &[seeds],
+            ),
+            refund,
+        )
+    }
+
     /// TEST ONLY (feature `test-hooks`): verifies a proof against caller-supplied public inputs.
     /// `kind`: 0 open (16 inputs), 1 refresh (15), 2 settle (16). Not part of any deployed build.
     #[cfg(feature = "test-hooks")]
@@ -202,6 +337,49 @@ pub struct LpWithdraw<'info> {
     #[account(mut, token::mint = market.usdc_mint)]
     pub destination: Account<'info, TokenAccount>,
     pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
+#[instruction(account_id: u64)]
+pub struct RequestOpen<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        init, payer = owner, space = 8 + ZkAccount::INIT_SPACE,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), owner.key().as_ref(), &account_id.to_le_bytes()], bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+    #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
+    pub vault: Box<Account<'info, TokenAccount>>,
+    #[account(mut, token::mint = market.usdc_mint, token::authority = owner)]
+    pub owner_usdc: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct FillOpen<'info> {
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+    #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
+    pub vault: Box<Account<'info, TokenAccount>>,
+    #[account(mut, token::mint = market.usdc_mint, token::authority = account.owner)]
+    pub owner_usdc: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+}
+
+#[event]
+pub struct PrivateOk {
+    pub market: Pubkey,
+    pub open_accounts: u32,
+    pub private_ok: bool,
 }
 
 #[cfg(feature = "test-hooks")]

@@ -45,6 +45,52 @@ pub struct MarketParams {
     pub oi_insurance_mult_bps: u16,
 }
 
+pub const ZK_ACCOUNT_SEED: &[u8] = b"zkacct";
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug, InitSpace)]
+pub enum Status {
+    PendingOpen,
+    Open,
+    PendingClose,
+    Closed,
+    Forfeited,
+    Done,
+}
+
+/// One private position. Side, size and entry are never stored, only the commitment to them.
+#[account]
+#[derive(InitSpace)]
+pub struct ZkAccount {
+    pub market: Pubkey,
+    pub owner: Pubkey,
+    /// Account number in the PDA seeds (`["zkacct", market, owner, account_id u64 le]`).
+    pub account_id: u64,
+    pub commitment: [u8; 32],
+    pub tier_index: u8,
+    /// Micro-USDC after the open fee (the proof's public `C`).
+    pub collateral: u64,
+    /// The open fee paid at request (the market's fee can change before the fill; a refund returns this).
+    pub open_fee_paid: u64,
+    /// `params_version` the open proof was made under; a fill under other parameters refunds.
+    pub params_version: u32,
+    pub entry_q64: u128,
+    pub funding_snapshot: u128,
+    pub lo: u128,
+    pub hi: u128,
+    pub range_expiry: i64,
+    /// 0 = in range.
+    pub out_of_range_since: u64,
+    pub seq: u64,
+    pub status: Status,
+    pub band_lo: u128,
+    pub band_hi: u128,
+    pub request_slot: u64,
+    pub close_mark_q64: u128,
+    pub close_index: u128,
+    pub closed_ts: i64,
+    pub bump: u8,
+}
+
 #[account]
 #[derive(InitSpace)]
 pub struct ZkMarket {
@@ -78,7 +124,10 @@ pub struct ZkMarket {
     pub forfeit_penalty_bps: u16,
     pub lp_capital: u64,
     pub insurance: u64,
+    /// Accounts counted for the OI cap and `private_ok`: status `Open` (or later, until `Done`).
     pub open_accounts: u32,
+    /// Accounts holding an unsettled escrow (every status except `Done`); sizes the payout reserve (Ruling R4).
+    pub liable_accounts: u32,
     pub min_private_positions: u32,
     pub oi_insurance_mult_bps: u16,
     /// Bumped by every `set_params`; bound into every proof so old proofs die with old parameters.
@@ -139,6 +188,18 @@ pub enum ZkError {
     Overflow,
     #[msg("funding index out of range")]
     FundingOverflow,
+    #[msg("range is not on the market's width grid around the current mark")]
+    BadRange,
+    #[msg("price band must contain the current mark")]
+    BadBand,
+    #[msg("tier index out of range")]
+    BadTier,
+    #[msg("open interest cap reached")]
+    OiCapReached,
+    #[msg("account is not in the right status")]
+    WrongStatus,
+    #[msg("fill delay has not passed")]
+    FillTooEarly,
 }
 
 /// `max_rate_per_hour * range_lifetime_secs / 3600`: the index headroom every proof budgets.
@@ -147,10 +208,34 @@ pub fn fmax(m: &ZkMarket) -> u128 {
     m.max_rate_per_hour * (m.range_lifetime_secs.max(0) as u128) / 3600
 }
 
-/// Payout reserve: every open account could win its tier's maximum payout.
+/// Payout reserve: every account with an unsettled escrow could win its tier's maximum payout.
 pub fn reserve(m: &ZkMarket) -> u128 {
     let max_tier = m.tiers.iter().copied().max().unwrap_or(0) as u128;
-    (m.open_accounts as u128) * max_tier * (m.max_payout_mult as u128)
+    (m.liable_accounts as u128) * max_tier * (m.max_payout_mult as u128)
+}
+
+/// Whether `[lo, hi]` is one of the market's grid ranges around `mark`: `hi/lo` equals the
+/// `(1e4+w)/(1e4-w)` ratio of some width `w` within 1 bps, `mark` is inside, and the centre is within
+/// 25% of the half-width of `mark`. Order (`lo <= hi`) is enforced here too (circuits do not).
+pub fn range_on_grid(m: &ZkMarket, lo: u128, hi: u128, mark: u128) -> bool {
+    if lo < 1 || lo > hi || hi >= (1u128 << PRICE_BITS) || mark < lo || mark > hi {
+        return false;
+    }
+    // hi < 2^96 so hi * 1e4 fits u128
+    let ratio = hi * 10_000 / lo;
+    let ok_width = m.range_widths_bps.iter().any(|w| {
+        let w = *w as u128;
+        if w >= 10_000 {
+            return false;
+        }
+        let want = (10_000 + w) * 10_000 / (10_000 - w);
+        ratio.abs_diff(want) <= 1
+    });
+    // centre within 25% of the half-width: |(lo+hi)/2 - mark| <= (hi-lo)/2 / 4, doubled to stay in integers
+    let twice_centre = lo + hi;
+    let twice_mark = mark * 2;
+    let off = twice_centre.abs_diff(twice_mark);
+    ok_width && off * 4 <= hi - lo
 }
 
 fn check_fresh(slot: u64, price_slot: u64, max_age: u64) -> Result<()> {
@@ -267,11 +352,33 @@ mod tests {
     }
 
     #[test]
+    fn range_grid_rules() {
+        let mut m = market(PriceSource::Authority);
+        m.range_widths_bps = [1500, 2500, 4000];
+        let mark = 1u128 << 64;
+        let r = |w: u128| (mark * (10_000 - w) / 10_000, mark * (10_000 + w) / 10_000);
+        for w in [1500u128, 2500, 4000] {
+            let (lo, hi) = r(w);
+            assert!(range_on_grid(&m, lo, hi, mark), "{w}");
+        }
+        let (lo, hi) = r(2000);
+        assert!(!range_on_grid(&m, lo, hi, mark), "width not on grid");
+        let (lo, hi) = r(1500);
+        assert!(!range_on_grid(&m, hi, lo, mark), "reversed");
+        assert!(!range_on_grid(&m, lo, hi, hi + 1), "mark above");
+        assert!(!range_on_grid(&m, lo, hi, lo - 1), "mark below");
+        // mark near the edge: inside but off-centre by more than 25% of the half-width
+        assert!(!range_on_grid(&m, lo, hi, lo + (hi - lo) / 20));
+        assert!(range_on_grid(&m, lo, hi, mark + (hi - lo) / 10));
+        assert!(!range_on_grid(&m, 0, hi, mark));
+    }
+
+    #[test]
     fn reserve_and_fmax() {
         let mut m = market(PriceSource::Authority);
         m.tiers = [100, 1000, 10_000];
         m.max_payout_mult = 10;
-        m.open_accounts = 3;
+        m.liable_accounts = 3;
         assert_eq!(reserve(&m), 300_000);
         m.max_rate_per_hour = 100_000_000;
         m.range_lifetime_secs = 86_400;

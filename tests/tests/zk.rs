@@ -18,7 +18,7 @@ use solana_sdk::{
 
 use ringside_zk_perps as zk;
 use zk::testing::{test_params, TEST_MARKET_ID, TEST_MARK_Q64};
-use zk::{ZkError, ZkMarket, ZkProof};
+use zk::{Status, ZkAccount, ZkError, ZkMarket, ZkProof};
 
 const SOL: u64 = 1_000_000_000;
 const USDC: u64 = 1_000_000;
@@ -39,6 +39,8 @@ struct Env {
     authority_usdc: Pubkey,
     market: Pubkey,
     vault: Pubkey,
+    owner: Keypair,
+    owner_usdc: Pubkey,
 }
 
 fn packed_mint() -> Account {
@@ -73,10 +75,15 @@ async fn setup() -> Env {
     pt.add_account(authority.pubkey(), Account { lamports: 100 * SOL, owner: system_program::ID, ..Account::default() });
     pt.add_account(mint_key(), packed_mint());
     pt.add_account(authority_usdc, packed_token(authority.pubkey(), 1_000_000 * USDC));
+    // The fixtures' owner (seed 9s) with SOL for rent and 10,000 USDC.
+    let owner = Keypair::new_from_array([9u8; 32]);
+    let owner_usdc = Pubkey::new_unique();
+    pt.add_account(owner.pubkey(), Account { lamports: 100 * SOL, owner: system_program::ID, ..Account::default() });
+    pt.add_account(owner_usdc, packed_token(owner.pubkey(), 10_000 * USDC));
     let ctx = pt.start_with_context().await;
     let (market, _) = Pubkey::find_program_address(&[b"zkmarket", &TEST_MARKET_ID.to_le_bytes()], &zk::ID);
     let (vault, _) = Pubkey::find_program_address(&[b"zkvault", market.as_ref()], &zk::ID);
-    Env { ctx, authority, authority_usdc, market, vault }
+    Env { ctx, authority, authority_usdc, market, vault, owner, owner_usdc }
 }
 
 impl Env {
@@ -174,6 +181,85 @@ impl Env {
         }
     }
 
+    async fn set_mark(&mut self, mark: u128) {
+        let a = self.authority.insecure_clone();
+        let ix = self.authority_ix(a.pubkey(), zk::instruction::SetMark { mark_q64: mark }.data());
+        self.send(&[ix], &[&a]).await.unwrap();
+    }
+
+    fn account_key(&self, id: u64) -> Pubkey {
+        Pubkey::find_program_address(&[b"zkacct", self.market.as_ref(), self.owner.pubkey().as_ref(), &id.to_le_bytes()], &zk::ID).0
+    }
+
+    async fn account(&mut self, id: u64) -> ZkAccount {
+        let key = self.account_key(id);
+        let acc = self.ctx.banks_client.get_account(key).await.unwrap().expect("account exists");
+        ZkAccount::try_deserialize(&mut acc.data.as_slice()).unwrap()
+    }
+
+    fn request_ix(&self, id: u64, f: &OpenFixture, tier_index: u8) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::RequestOpen {
+                owner: self.owner.pubkey(),
+                market: self.market,
+                account: self.account_key(id),
+                vault: self.vault,
+                owner_usdc: self.owner_usdc,
+                token_program: spl_token::ID,
+                system_program: system_program::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::RequestOpen {
+                account_id: id,
+                commitment: f.commitment,
+                tier_index,
+                band_lo: f.band_lo,
+                band_hi: f.band_hi,
+                lo: f.lo,
+                hi: f.hi,
+                proof: f.proof,
+            }
+            .data(),
+        }
+    }
+
+    async fn request(&mut self, id: u64, f: &OpenFixture, tier_index: u8) -> Result<(), BanksClientError> {
+        let ix = self.request_ix(id, f, tier_index);
+        let o = self.owner.insecure_clone();
+        self.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await
+    }
+
+    fn fill_ix(&self, id: u64) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::FillOpen {
+                market: self.market,
+                account: self.account_key(id),
+                vault: self.vault,
+                owner_usdc: self.owner_usdc,
+                token_program: spl_token::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::FillOpen {}.data(),
+        }
+    }
+
+    async fn fill(&mut self, id: u64) -> Result<(), BanksClientError> {
+        let ix = self.fill_ix(id);
+        self.send(&[ix], &[]).await
+    }
+
+    /// Market initialised, mark set, LP funded (300,000 USDC).
+    async fn ready(&mut self) {
+        self.init_market().await;
+        self.set_mark(TEST_MARK_Q64).await;
+        let a = self.authority.insecure_clone();
+        let ix = self.deposit_ix(300_000 * USDC);
+        self.send(&[ix], &[&a]).await.unwrap();
+        self.warp(1).await;
+    }
+
     fn check_proof_ix(&self, kind: u8, proof: ZkProof, inputs: Vec<[u8; 32]>) -> Instruction {
         Instruction {
             program_id: zk::ID,
@@ -206,6 +292,25 @@ fn fixture(name: &str) -> (ZkProof, Vec<[u8; 32]>) {
     let inputs = v["public"].as_array().unwrap().iter().map(|e| bytes(e).try_into().unwrap()).collect();
     (proof, inputs)
 }
+
+/// An open fixture: the proof plus the public values the request has to pass (read off its inputs).
+struct OpenFixture {
+    proof: ZkProof,
+    commitment: [u8; 32],
+    band_lo: u128,
+    band_hi: u128,
+    lo: u128,
+    hi: u128,
+}
+
+fn open_fixture(name: &str) -> OpenFixture {
+    let (proof, inputs) = fixture(name);
+    let n = |i: usize| u128::from_be_bytes(inputs[i][16..].try_into().unwrap());
+    OpenFixture { proof, commitment: inputs[0], band_lo: n(2), band_hi: n(3), lo: n(4), hi: n(5) }
+}
+
+/// The fixtures were proved for the 1,000 USDC tier (index 1): C = 1,000 - 1 USDC fee.
+const TIER: u8 = 1;
 
 #[tokio::test]
 async fn init_market_set_mark_crank_funding_raises_the_index_by_rate_times_dt() {
@@ -320,7 +425,7 @@ async fn lp_withdraw_below_reserve_fails() {
     // Pretend 2 accounts are open (the open instruction arrives later): reserve = 2 * 10_000 USDC * 10 = 200_000 USDC.
     let mut acc = env.ctx.banks_client.get_account(env.market).await.unwrap().unwrap();
     let mut m = ZkMarket::try_deserialize(&mut acc.data.as_slice()).unwrap();
-    m.open_accounts = 2;
+    m.liable_accounts = 2;
     let mut data = Vec::new();
     m.try_serialize(&mut data).unwrap();
     acc.data = data;
@@ -378,4 +483,229 @@ async fn verify_cu_on_sbf() {
         println!("CU {name} verify (SBF, whole tx incl. ComputeBudget ix): {cu}");
         assert!(cu < 400_000);
     }
+}
+
+#[tokio::test]
+async fn open_fixtures_fill_to_open_with_entry_at_the_mark() {
+    for name in ["open_long_ok", "open_short_ok"] {
+        let mut env = setup().await;
+        assert_eq!(env.owner.pubkey().to_string(), "J2xccRtuG43drESLYznHhLhQkLTdfepcKYbiQ9BsJVaf");
+        env.ready().await;
+        let f = open_fixture(name);
+        env.request(1, &f, TIER).await.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+
+        let a = env.account(1).await;
+        assert_eq!((a.status, a.seq, a.collateral, a.tier_index), (Status::PendingOpen, 1, 999 * USDC, TIER));
+        assert_eq!((a.lo, a.hi, a.band_lo, a.band_hi), (f.lo, f.hi, f.band_lo, f.band_hi));
+        assert_eq!(a.owner, env.owner.pubkey());
+        assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC);
+        assert_eq!(env.token_balance(env.vault).await, 301_000 * USDC);
+        let m = env.market().await;
+        assert_eq!((m.liable_accounts, m.open_accounts, m.insurance, m.lp_capital), (1, 0, USDC, 300_000 * USDC));
+
+        // Fill before the delay (10 slots) fails and changes nothing.
+        let e = env.fill(1).await.unwrap_err();
+        assert_eq!(custom_err(e), code(ZkError::FillTooEarly));
+        assert_eq!(env.account(1).await.status, Status::PendingOpen);
+
+        env.warp(10).await;
+        env.set_mark(TEST_MARK_Q64).await; // fresh mark
+        env.fill(1).await.unwrap();
+        let a = env.account(1).await;
+        let m = env.market().await;
+        assert_eq!(a.status, Status::Open);
+        assert_eq!(a.entry_q64, TEST_MARK_Q64);
+        assert_eq!(a.funding_snapshot, m.funding_index);
+        assert!(a.range_expiry > 0 && a.out_of_range_since == 0);
+        assert_eq!((m.open_accounts, m.liable_accounts), (1, 1));
+        assert_eq!(env.token_balance(env.vault).await, 301_000 * USDC);
+
+        // A second fill of the same account is refused (no double open).
+        env.warp(1).await;
+        let e = env.fill(1).await.unwrap_err();
+        assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+    }
+}
+
+#[tokio::test]
+async fn mark_moved_outside_the_band_refunds_the_whole_tier_and_never_opens() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    env.warp(10).await;
+    // +2%: outside the proven +/-1% band (but inside the +/-15% range)
+    env.set_mark(TEST_MARK_Q64 / 100 * 102).await;
+    // a stranger (the payer) fills; the refund goes to the owner's account
+    env.fill(1).await.unwrap();
+    let a = env.account(1).await;
+    let m = env.market().await;
+    assert_eq!(a.status, Status::Done);
+    assert_eq!(a.entry_q64, 0);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC, "tier and fee both refunded");
+    assert_eq!(env.token_balance(env.vault).await, 300_000 * USDC);
+    assert_eq!((m.open_accounts, m.liable_accounts, m.insurance, m.lp_capital), (0, 0, 0, 300_000 * USDC));
+    // and it can never be filled again
+    env.warp(1).await;
+    let e = env.fill(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+}
+
+#[tokio::test]
+async fn parameters_changed_between_request_and_fill_refunds() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    let a = env.authority.insecure_clone();
+    let mut p = test_params();
+    p.open_fee = 2 * USDC; // also changes what a new request would charge, never what a refund returns
+    let ix = env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: p }.data());
+    env.send(&[ix], &[&a]).await.unwrap();
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    env.fill(1).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Done);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+    let m = env.market().await;
+    assert_eq!((m.insurance, m.liable_accounts, m.open_accounts), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn request_open_rejects_bad_ranges_bands_and_tiers() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+
+    // range not on the grid (hi pulled in: ratio matches no width)
+    let mut bad = open_fixture("open_long_ok");
+    bad.hi = f.hi - f.hi / 20;
+    let e = env.request(1, &bad, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadRange));
+    // reversed range
+    let mut bad = open_fixture("open_long_ok");
+    std::mem::swap(&mut bad.lo, &mut bad.hi);
+    let e = env.request(1, &bad, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadRange));
+    // range that does not contain the mark: same ratio, shifted up
+    let mut bad = open_fixture("open_long_ok");
+    bad.lo += bad.lo / 2;
+    bad.hi += bad.hi / 2;
+    let e = env.request(1, &bad, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadRange));
+    // band reversed / not containing the mark
+    let mut bad = open_fixture("open_long_ok");
+    std::mem::swap(&mut bad.band_lo, &mut bad.band_hi);
+    let e = env.request(1, &bad, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadBand));
+    let mut bad = open_fixture("open_long_ok");
+    bad.band_lo = TEST_MARK_Q64 + 1;
+    let e = env.request(1, &bad, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadBand));
+    // tier index out of range
+    let e = env.request(1, &f, 3).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadTier));
+    // nothing moved
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+    assert_eq!(env.market().await.liable_accounts, 0);
+    // a stale mark refuses the request
+    env.warp(200).await;
+    let e = env.request(1, &f, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::StaleMark));
+}
+
+#[tokio::test]
+async fn request_open_oi_cap_and_reserve() {
+    // OI cap: (liable+1) * tier * max_lev * 1e4 <= lp_capital * oi_mult_bps. 1000 USDC tier, lev 5 -> 5e13.
+    let mut env = setup().await;
+    env.init_market().await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let a = env.authority.insecure_clone();
+    let ix = env.deposit_ix(100_000 * USDC); // exactly the reserve of one account (10,000 * 10)
+    env.send(&[ix], &[&a]).await.unwrap();
+    let mut p = test_params();
+    p.oi_insurance_mult_bps = 400; // 1e11 * 400 = 4e13 < 5e13
+    let ix = env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: p }.data());
+    env.send(&[ix], &[&a]).await.unwrap();
+    let f = open_fixture("open_long_ok");
+    env.warp(1).await;
+    let e = env.request(1, &f, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::OiCapReached));
+    assert_eq!(env.market().await.liable_accounts, 0);
+
+    // Reserve: one liable account needs 100,000 USDC of LP capital; 99,999 is refused even under the cap.
+    let mut env = setup().await;
+    env.init_market().await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let a = env.authority.insecure_clone();
+    let ix = env.deposit_ix(99_999 * USDC);
+    env.send(&[ix], &[&a]).await.unwrap();
+    env.warp(1).await;
+    let e = env.request(1, &f, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BelowReserve));
+}
+
+#[tokio::test]
+async fn lp_cannot_withdraw_below_the_reserve_of_pending_or_open_accounts() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    // A pending account already counts: reserve = 100,000 USDC, so 200,001 cannot leave.
+    let a = env.authority.insecure_clone();
+    env.warp(1).await;
+    let ix = env.withdraw_ix(200_001 * USDC);
+    let e = env.send(&[ix], &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BelowReserve));
+    env.warp(1).await;
+    let ix = env.withdraw_ix(200_000 * USDC);
+    env.send(&[ix], &[&a]).await.unwrap();
+}
+
+#[tokio::test]
+async fn open_proof_cannot_be_replayed_onto_another_account_or_twice() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    // the fixture binds account id 1; the same proof for account id 2 is a different account key
+    let e = env.request(2, &f, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadProof));
+    // a different tier changes C, so the proof no longer matches either
+    let e = env.request(1, &f, 0).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadProof));
+    // a different commitment (short fixture's) with the long proof
+    let mut bad = open_fixture("open_long_ok");
+    bad.commitment = open_fixture("open_short_ok").commitment;
+    let e = env.request(1, &bad, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadProof));
+    assert_eq!(env.market().await.liable_accounts, 0);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+
+    // the genuine request succeeds once; the same proof for the same account cannot be filed again
+    env.request(1, &f, TIER).await.unwrap();
+    env.warp(1).await;
+    assert!(env.request(1, &f, TIER).await.is_err(), "account already exists");
+    let m = env.market().await;
+    assert_eq!(m.liable_accounts, 1);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC);
+}
+
+#[tokio::test]
+async fn fill_refund_goes_only_to_the_owners_token_account() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64 / 100 * 102).await;
+    // a keeper redirecting the refund to their own token account is refused by the authority constraint
+    let thief = Pubkey::new_unique();
+    env.ctx.set_account(&thief, &packed_token(Pubkey::new_unique(), 0).into());
+    let mut ix = env.fill_ix(1);
+    ix.accounts[3].pubkey = thief;
+    let e = env.send(&[ix], &[]).await.unwrap_err();
+    assert!(matches!(e.unwrap(), TransactionError::InstructionError(_, InstructionError::Custom(_))));
+    assert_eq!(env.account(1).await.status, Status::PendingOpen);
+    env.fill(1).await.unwrap();
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
 }
