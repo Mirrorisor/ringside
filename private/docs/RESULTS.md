@@ -3,7 +3,10 @@
 All numbers are from **Arcium localnet** on this box (solana-test-validator 3.1.10, Arcium 0.16.0,
 2 Arx nodes + trusted dealer in Docker; the box was shared with other jobs). Devnet was not used:
 devnet airdrops were rate-limited throughout the spike and this run. Raw per-op records:
-`docs/e2e-localnet-run1.jsonl` (run 1, 9 Dec 2026 ~08:07–08:09 AWST).
+`docs/e2e-localnet-run1.jsonl` (run 1, 9 Dec 2026 ~08:07–08:09 AWST, `@arcium-hq/client` cipher) and
+`docs/e2e-localnet-run2-cleanroom.jsonl` (run 2, ~08:15–08:18 AWST, fresh localnet, orders sealed and views opened with the
+clean-room Apache-2.0 `@ringside/crypto` from origin/grok/crypto-client: byte-compatible with the MPC cluster in practice).
+Both runs: 25/25 checks.
 
 ## End to end (scripts/e2e.ts): 25/25 checks pass, 0 failures
 Market: max leverage 10x, maintenance 500 bps, liq fee 0.5 USDC, partial liquidation on,
@@ -26,6 +29,10 @@ deposit unit 1 USDC, min_private_positions 3, OI sized to 1x insurance, LP 1000 
    LP takes the remainder: **vault ends at exactly 0**. Stall → all exits took 27.8 s of wall time with these short test windows.
 
 ## Latency and cost per op (run 1, localnet)
+
+Across both runs (17 MPC ops each, excl. init_book): run 1 p50 2.95 s / p90 3.46 s / max 4.99 s; run 2 p50 3.43 s / p90 4.47 s / max 7.48 s.
+Run 2: open 2.84–3.45 s (6–7 slots), close 3.46 s (6), liquidate 3.43–4.47 s (7–9).
+
 Wall time is from sending the queue tx to the confirmed callback. "Net payer" is the queueing wallet's
 lamport change after `claimComputationRent` refunds the computation account (rent column).
 Localnet cluster `cuPrice` is 0, so the MPC execution fee is 0 here (see devnet estimate below).
@@ -53,8 +60,9 @@ Localnet cluster `cuPrice` is 0, so the MPC execution fee is 0 here (see devnet 
 ## Tests
 - `private/math` (plaintext spec, proptest): 17 tests incl. market-world invariants (book = Σ accounts, solvency,
   conservation from public flows, escape payouts ≤ vault), rounding farm, dust, extreme bounds, partial→full,
-  commitment binding, and one regression test per red-team / crypto finding. Soak (300 iters): 2367 opens, 1636 closes,
-  162 full + 105 partial liquidations, 28 clamped settlements, 15,426 healthy checks, 0 violations.
+  commitment binding, and one regression test per red-team / crypto finding. Long soak (`PROPTEST_CASES=20000 SOAK_ITERS=20000`, 20.8 s): 20,000 random markets, 133,709 opens, 92,384 closes,
+  11,085 full + 6,812 partial liquidations, 2,449 clamped (bad-debt) settlements, 78 liquidations with the fee unpaid
+  (vault too small), 1,020,452 healthy checks, 0 invariant violations; `market_invariants_hold` at 20,000 proptest cases.
 - `private/encrypted-ixs` (Arcis interpreter vs the spec): 7 differential tests pass (liquidate 60 cases, partial long/short,
   open/close/withdraw/deposit, lp_withdraw_check, constant healthy reveal, negative values + refresh_view).
 - CI: `.github/workflows/private.yml` runs both on PRs touching `private/**`.

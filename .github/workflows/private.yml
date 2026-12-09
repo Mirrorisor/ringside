@@ -39,5 +39,5 @@ jobs:
         working-directory: private
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: rustup show # installs the toolchain pinned in private/rust-toolchain.toml
+      - run: rustup toolchain install # the toolchain pinned in private/rust-toolchain.toml
       - run: cargo test --release -p encrypted-ixs

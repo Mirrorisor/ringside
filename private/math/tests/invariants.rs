@@ -246,7 +246,7 @@ fn params() -> impl Strategy<Value = Params> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 512, max_shrink_iters: 4096, .. ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(512), max_shrink_iters: 4096, .. ProptestConfig::default() })]
 
     #[test]
     fn market_invariants_hold(p in params(), mark0 in prop_oneof![Just(1u128), 1u128..=MAX_MARK, Just(MAX_MARK)], ops in prop::collection::vec(op(), 1..250)) {

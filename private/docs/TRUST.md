@@ -34,7 +34,7 @@ Ringside-run node. Until then: "no single operator key, under Arcium's cluster +
 ## What leaks (and what was done about it)
 | Leak | Status |
 |---|---|
-| Deposit/withdraw amounts | bucketed: multiples of `deposit_unit` only (red-team RT-05 / UI d) |
+| Deposit/withdraw amounts | **public** (SPL transfers); only restricted to multiples of `deposit_unit` so they say less about position size (red-team RT-05 / UI d). Owner wallet and account PDA are public too: use a fresh funded wallet per position. |
 | Owner wallet + account timing links positions | account PDA needs a random `account_id`; use a fresh Rings-funded owner and view key per position (UI e, crypto M-3). Not enforced on-chain. |
 | Op type and timing (open/close/liquidate are different instructions) | leaks *that* something happened, not side/size/price |
 | `ok` bits | open: only binding, own balance and own margin; no OI check inside MPC (red-team P-1). withdraw: own balance. Replays are rejected by the binding tag, so `ok` is never an oracle on someone else's order (crypto H-1) |
