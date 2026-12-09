@@ -1325,8 +1325,10 @@
     {
       "name": "sweep_unclaimed",
       "docs": [
-        "Permissionless, once the claim window of a forfeited position is over: the unclaimed collateral",
-        "goes to LP capital and the account is done (a second sweep fails on the status)."
+        "Permissionless, once the owner's window is over: the claim window of a forfeited position, or the",
+        "settle window of a closed one nobody settled (a losing proof pays nothing, so it may never come).",
+        "The unclaimed collateral goes to LP capital, the liability is released and the account is done",
+        "(a second sweep fails on the status)."
       ],
       "discriminator": [
         64,
@@ -1558,6 +1560,21 @@
       "code": 6021,
       "name": "ClaimWindowOpen",
       "msg": "the claim window is still open"
+    },
+    {
+      "code": 6022,
+      "name": "PriceSourceImmutable",
+      "msg": "the price source cannot be changed after the market is created"
+    },
+    {
+      "code": 6023,
+      "name": "RateRaiseWithOpenPositions",
+      "msg": "max_rate_per_hour cannot be raised while positions are open"
+    },
+    {
+      "code": 6024,
+      "name": "PriceNotNewer",
+      "msg": "the price was observed before the request; wait for a newer one"
     }
   ],
   "types": [
@@ -1613,6 +1630,20 @@
           {
             "name": "claim_window_secs",
             "type": "i64"
+          },
+          {
+            "name": "settle_window_secs",
+            "docs": [
+              "How long after a clean close the owner can still `settle` before anyone may sweep the escrow to the LP."
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "band_bps",
+            "docs": [
+              "The public price band around the mark at request: `[mark*(1e4-band_bps)/1e4, mark*(1e4+band_bps)/1e4]`."
+            ],
+            "type": "u16"
           },
           {
             "name": "maint_bps",
@@ -1811,6 +1842,10 @@
             "type": "i64"
           },
           {
+            "name": "settle_window_secs",
+            "type": "i64"
+          },
+          {
             "name": "grace_slots",
             "type": "u64"
           },
@@ -1838,6 +1873,14 @@
             "name": "out_of_range_since",
             "docs": [
               "0 = in range."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "oor_price_slot",
+            "docs": [
+              "Price-source slot of the last out-of-range observation (`mark_out_of_range`); `forfeit` needs the",
+              "observation to be continuous (no gap longer than `max_mark_age_slots`)."
             ],
             "type": "u64"
           },
@@ -1972,6 +2015,14 @@
             "type": "i64"
           },
           {
+            "name": "settle_window_secs",
+            "type": "i64"
+          },
+          {
+            "name": "band_bps",
+            "type": "u16"
+          },
+          {
             "name": "maint_bps",
             "type": "u16"
           },
@@ -2023,7 +2074,8 @@
           {
             "name": "open_accounts",
             "docs": [
-              "Accounts counted for the OI cap and `private_ok`: status `Open` (or later, until `Done`)."
+              "Accounts counted for `private_ok`: status `Open` or `PendingClose` (decremented at `fill_close` and",
+              "`forfeit`; `PrivateOk` is emitted on every change)."
             ],
             "type": "u32"
           },
@@ -2039,6 +2091,13 @@
             "docs": [
               "Sum over non-Done accounts of `tier x the account's own max_payout_mult` (Ruling R6): the exact",
               "amount the LP must keep for payouts, immune to later `set_params`."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "liable_tier_total",
+            "docs": [
+              "Sum over non-Done accounts of their tier: the OI cap bounds `liable_tier_total x max_lev`."
             ],
             "type": "u128"
           },
