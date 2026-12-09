@@ -143,6 +143,17 @@ default; the app states plainly that the watchtower sees the position.
 16. **FOUNDER — PnL visibility: the trader chooses.** v1: a per-trader toggle for whether closed-trade PnL appears on their
     profile, PnL cards and leaderboard (default off). The app states that settled PnL is readable from raw chain data in v1.
     Phase 2: a shielded USDC pool so closes pay out unlinkably, making the on-chain side the trader's choice too.
+17. **FOUNDER — public trading is opt-in per trader.** A trader can switch a position (or all their positions) to public:
+    - **Verified public positions:** the app publishes the commitment opening (side, size, entry, salt) through the existing
+      social service, and anyone can check it against the on-chain commitment, so a public position carries a "verified" badge
+      and can't be faked or edited. Live PnL is then shown from public marks.
+    - **Thesis posts:** a public trader can attach a short thesis to a coin or a position (text, optional target and
+      invalidation price), shown on the coin's page and their profile, with the verified position beside it. Copy-trading
+      stays opt-in, as in the paper app.
+    - **Going private again:** revealing is one-way for that position (it can't be un-seen). Positions opened after switching
+      back are private. The app says so before the first reveal.
+    - The program needs no change: publishing is an off-chain reveal of data the trader already holds.
+
 
 ## Left to the builder
 Circom vs Noir after the proving-time spike; exact Poseidon arity and tree layout; account sizes; compute budgets; UI.
