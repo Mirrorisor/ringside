@@ -3,3 +3,8 @@ export { signInMessage, deriveKeys, positionSecrets, splitKey } from "./keys.js"
 export { commitment } from "./commit.js";
 export { sealMemo, openMemo, MEMO_LEN } from "./memo.js";
 export type { MemoPlain } from "./memo.js";
+export { openWitness, refreshWitness, settleWitness } from "./inputs.js";
+export type { Witness, Position, OpenParams, RefreshParams, SettleParams } from "./inputs.js";
+export { prove, encodeProof, terminateProver } from "./prove.js";
+export type { Circuit, ProverFiles, ZkProofBytes } from "./prove.js";
+export * from "./program.js";

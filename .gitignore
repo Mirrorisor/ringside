@@ -50,3 +50,6 @@ zk/build/
 zk/**/*.zkey
 zk/**/*.ptau
 zk/node_modules/
+
+# ZK circuit artifacts copied from zk/build by client/scripts/zk-artifacts.mjs
+client/app/public/zk/
