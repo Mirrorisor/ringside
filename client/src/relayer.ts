@@ -57,7 +57,7 @@ export const PROGRAMS = {
 };
 
 const anchorIx = (name: string) => createHash("sha256").update(`global:${name}`).digest().subarray(0, 8).toString("hex");
-const PERPS_IX = { requestOrder: anchorIx("request_order"), cancelOrder: anchorIx("cancel_order") };
+const PERPS_IX = { requestOrder: anchorIx("request_order"), cancelOrder: anchorIx("cancel_order"), claimSettlement: anchorIx("claim_settlement") };
 
 export interface RelayerLimits {
   /** Max network fee (base + priority) per transaction. */
@@ -114,7 +114,9 @@ function checkInstruction(
     case PROGRAMS.perps:
       if (hex === PERPS_IX.requestOrder) return onlyAt(relayerAt, [1], "the relayer may only be the rent payer");
       if (hex === PERPS_IX.cancelOrder) return onlyAt(relayerAt, [3], "the relayer may only receive the rent refund");
-      return { code: "perps_instruction", message: "only request_order and cancel_order are sponsored" };
+      // An ADL payout credited to a flat position (RT-02): paid to the owner, no rent, no relayer account.
+      if (hex === PERPS_IX.claimSettlement) return onlyAt(relayerAt, [], "the relayer cannot appear in claim_settlement");
+      return { code: "perps_instruction", message: "only request_order, cancel_order and claim_settlement are sponsored" };
     case PROGRAMS.ata:
       if (ix.data.length !== 1 || ix.data[0] !== 1) return { code: "ata_instruction", message: "only CreateIdempotent is sponsored" };
       return onlyAt(relayerAt, [0], "the relayer may only pay for the account");

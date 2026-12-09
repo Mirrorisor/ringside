@@ -88,3 +88,38 @@ export function buildOrderInstruction(p: OrderParams): TransactionInstruction {
   });
   return new TransactionInstruction({ programId, keys, data });
 }
+
+export interface ClaimSettlementParams {
+  idl: Idl;
+  /** Position owner; signs, and receives the USDC in its associated token account. */
+  trader: PublicKey;
+  mint: PublicKey;
+  side: 0 | 1;
+  usdcMint: PublicKey;
+  coders?: PerpsCoders;
+}
+
+/**
+ * `claim_settlement`: pays the owner an ADL payout that was credited to their flat position because their USDC
+ * account could not receive it (closed, or handed to another owner; RT-02). The position's `collateral` while
+ * `sizeUsd` is 0 is that amount. The owner's USDC ATA must exist: prepend `createAssociatedTokenAccountIdempotent`.
+ */
+export function buildClaimSettlementInstruction(p: ClaimSettlementParams): TransactionInstruction {
+  if (p.side !== 0 && p.side !== 1) throw new Error("side must be 0 (long) or 1 (short)");
+  const coders = p.coders ?? perpsCoders(p.idl);
+  const programId = new PublicKey(p.idl.address);
+  const market = marketPda(programId, p.mint);
+  const named: Record<string, PublicKey> = {
+    owner: p.trader, vault: vaultPda(programId), vault_usdc: vaultUsdcPda(programId), position: positionPda(programId, p.trader, market, p.side),
+    owner_usdc: getAssociatedTokenAddressSync(p.usdcMint, p.trader), token_program: TOKEN_PROGRAM_ID,
+  };
+  const def = p.idl.instructions.find((i) => i.name === "claim_settlement");
+  if (!def) throw new Error("IDL has no claim_settlement (programs older than the RT-02 fix)");
+  const keys = def.accounts.map((a) => {
+    const acc = a as { name: string; writable?: boolean; signer?: boolean };
+    const pubkey = named[acc.name];
+    if (!pubkey) throw new Error(`no value for account ${acc.name}`);
+    return { pubkey, isSigner: !!acc.signer, isWritable: !!acc.writable };
+  });
+  return new TransactionInstruction({ programId, keys, data: coders.instructions.encode("claim_settlement", {}) });
+}

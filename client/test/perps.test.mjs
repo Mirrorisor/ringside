@@ -8,7 +8,7 @@ import anchorPkg from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey, SystemProgram, VersionedTransaction } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import {
-  BPS, DEFAULT_SLIPPAGE_BPS, GROSS_CAP_MULT, MAX_SLIPPAGE_BPS, acceptablePrice, netOfFees, poolFeeTotal, poolTwapObs, poolTwapX32, slippageBpsFromPercent, buildOrderInstruction, caps, checkIncreaseCaps, curvePda, decodeMarket, decodePerpEvents, decodePosition,
+  BPS, DEFAULT_SLIPPAGE_BPS, GROSS_CAP_MULT, MAX_SLIPPAGE_BPS, acceptablePrice, netOfFees, poolFeeTotal, poolTwapObs, poolTwapX32, slippageBpsFromPercent, buildClaimSettlementInstruction, buildOrderInstruction, caps, checkIncreaseCaps, curvePda, decodeMarket, decodePerpEvents, decodePosition,
   decodeVault, fundingOwed, marketPda, projectedFundingIndex, maxSizeForCollateral, oiCap, orderPda, perpsCoders, positionPda, tierParams, vaultPda, vaultUsdcPda,
 } from "../dist/perps/index.js";
 import { PROGRAM_IDS, programIds, withProgramAddress } from "../dist/programids.js";
@@ -606,4 +606,18 @@ test("copy perps build: every order carries a price bound", opts, async () => {
   r.state.referencePriceQ64 = 1_000_000n;
   const a = orderArgs(await buildIntent(r.deps(), i.id, FOLLOWER));
   assert.ok(a.price > 0n);
+});
+
+test("claim_settlement instruction: IDL account order, owner signs, ATA receives (RT-02)", opts, () => {
+  const ix = buildClaimSettlementInstruction({ idl, trader: TRADER, mint: MINT, side: 1, usdcMint: USDC_MINT });
+  const market = marketPda(PERPS, MINT);
+  assert.deepEqual(ix.keys.map((k) => [k.pubkey.toBase58(), k.isSigner, k.isWritable]), [
+    [TRADER.toBase58(), true, false],
+    [vaultPda(PERPS).toBase58(), false, true],
+    [vaultUsdcPda(PERPS).toBase58(), false, true],
+    [positionPda(PERPS, TRADER, market, 1).toBase58(), false, true],
+    [getAssociatedTokenAddressSync(USDC_MINT, TRADER).toBase58(), false, true],
+    [TOKEN_PROGRAM_ID.toBase58(), false, false],
+  ]);
+  assert.deepEqual([...ix.data], [...createHash("sha256").update("global:claim_settlement").digest().subarray(0, 8)]);
 });

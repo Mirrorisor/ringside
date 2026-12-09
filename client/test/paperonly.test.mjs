@@ -33,5 +33,8 @@ test("every transaction path in the app is guarded", () => {
   assert.match(api, /sent: [^]*?guardTx\(/);
   const main = src("../app/main.ts");
   assert.match(main, /async signTransaction<[^]*?guardTx\(/);
-  assert.match(main, /guardTx\("a relayed order"\)/);
+  // Every relayed transaction (orders, ADL-payout claims) goes through relay(), which guards before signing.
+  assert.match(main, /async function relay\([^]*?guardTx\([^]*?partialSign\(trader\)/);
+  assert.match(main, /sponsoredOrder[^]*?await relay\(/);
+  assert.match(main, /sponsoredClaim[^]*?await relay\(/);
 });
