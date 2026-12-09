@@ -24,7 +24,7 @@ export function healthyOverRange(p) {
 }
 
 export function openOk({ side, N, C, bandLo, bandHi, lo, hi, Fmax, maintBps, maxLev, maxNotional }) {
-  if (N > C * maxLev || N > maxNotional) return false;
+  if (N < 1n || N > C * maxLev || N > maxNotional) return false;
   for (const E of [bandLo, bandHi]) {
     for (const m of [lo, hi]) {
       if (!healthyAt({ side, N, C, E, m, Inow: 0n, Isnap: 0n, Fmax, maintBps })) return false;
