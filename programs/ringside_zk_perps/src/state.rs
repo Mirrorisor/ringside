@@ -96,6 +96,7 @@ pub struct ZkAccount {
     pub maint_bps: u16,
     pub range_widths_bps: [u16; 3],
     pub range_lifetime_secs: i64,
+    pub refresh_slack_secs: i64,
     pub entry_q64: u128,
     pub funding_snapshot: u128,
     pub lo: u128,
@@ -305,10 +306,10 @@ pub fn fmax(m: &ZkMarket) -> u128 {
 }
 
 /// The funding that can accrue between a refresh proof being made and landing:
-/// `max_rate_per_hour * refresh_slack_secs / 3600`. `refresh` accepts a proof whose `Inow` lags the
+/// `max_rate_per_hour * refresh_slack_secs / 3600` (the position's own snapshotted seconds). `refresh` accepts a proof whose `Inow` lags the
 /// on-chain index by at most this, and the proof's `Fmax` includes it.
-pub fn refresh_slack(m: &ZkMarket) -> u128 {
-    fmax_for(m.max_rate_per_hour, m.refresh_slack_secs)
+pub fn refresh_slack(max_rate_per_hour: u128, refresh_slack_secs: i64) -> u128 {
+    fmax_for(max_rate_per_hour, refresh_slack_secs)
 }
 
 /// Payout reserve: every account with an unsettled escrow could win its tier times the cap multiple it

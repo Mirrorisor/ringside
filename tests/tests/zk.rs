@@ -1480,3 +1480,38 @@ async fn close_account_returns_the_rent_of_a_done_account_to_the_owner_only() {
     let after = env.ctx.banks_client.get_balance(o.pubkey()).await.unwrap();
     assert_eq!(after, before + rent, "rent back to the owner (the payer is a different wallet)");
 }
+
+#[tokio::test]
+async fn set_params_changing_refresh_slack_leaves_a_live_positions_refresh_unchanged() {
+    // raised: the position's Fmax must not grow (the proof, made for slack 120, still verifies)
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    assert_eq!(env.account(1).await.refresh_slack_secs, 120, "snapshot at fill");
+    let mut p = test_params();
+    p.refresh_slack_secs = 3_600;
+    set_params(&mut env, p).await.unwrap();
+    env.warp(1).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let o = env.owner.insecure_clone();
+    env.refresh(1, &o, &refresh_fixture()).await.unwrap();
+    assert_eq!(env.account(1).await.refresh_slack_secs, 120);
+
+    // cut: the race window must not shrink, so a proof 120 s old still lands
+    let mut env = setup().await;
+    let t0 = open_then_turn_on_funding(&mut env).await;
+    let mut p = test_params();
+    p.rate_per_hour = p.max_rate_per_hour;
+    p.refresh_slack_secs = 1;
+    set_params(&mut env, p).await.unwrap();
+    refresh_at(&mut env, t0 + 120).await.unwrap();
+    assert_eq!(env.market().await.funding_index, 3_333_333);
+    // and the position's own slack is still the limit
+    let mut env = setup().await;
+    let t0 = open_then_turn_on_funding(&mut env).await;
+    let mut p = test_params();
+    p.rate_per_hour = p.max_rate_per_hour;
+    p.refresh_slack_secs = 3_600;
+    set_params(&mut env, p).await.unwrap();
+    let e = refresh_at(&mut env, t0 + 121).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::ProofIndexOutOfSlack));
+}

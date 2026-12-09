@@ -85,7 +85,7 @@ so any change to those requires regenerating them.
   proved index as `i_proof`.
 - `open_window_slots` (> 0): a pending open can be filled only up to `request + fill_delay + open_window_slots`;
   after that the collateral is refunded and the open fee goes to insurance (a stale price still refunds the full tier).
-- Live positions snapshot `maint_bps`, `range_widths_bps` and `range_lifetime_secs` (and the exit terms) at the
+- Live positions snapshot `maint_bps`, `range_widths_bps`, `range_lifetime_secs` and `refresh_slack_secs` (and the exit terms) at the
   fill, so `set_params` never affects an open position; new terms apply to new positions.
 
 ## v1 simplifications (to revisit in Plan 3)

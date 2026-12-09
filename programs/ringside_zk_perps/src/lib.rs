@@ -287,6 +287,7 @@ pub mod ringside_zk_perps {
             a.maint_bps = m.maint_bps;
             a.range_widths_bps = m.range_widths_bps;
             a.range_lifetime_secs = m.range_lifetime_secs;
+            a.refresh_slack_secs = m.refresh_slack_secs;
             a.funding_snapshot = m.funding_index;
             a.range_expiry = clock.unix_timestamp.checked_add(m.range_lifetime_secs).ok_or(ZkError::Overflow)?;
             a.out_of_range_since = 0;
@@ -340,7 +341,7 @@ pub mod ringside_zk_perps {
         let (mark, _) = current_mark(m, ctx.remaining_accounts, clock.slot)?;
         require!(range_on_grid(&a.range_widths_bps, lo, hi, mark), ZkError::BadRange);
         accrue_funding(m, clock.unix_timestamp)?;
-        let slack = refresh_slack(m);
+        let slack = refresh_slack(m.max_rate_per_hour, a.refresh_slack_secs);
         require!(i_proof <= m.funding_index && m.funding_index - i_proof <= slack, ZkError::ProofIndexOutOfSlack);
         let inputs = inputs::refresh_inputs(&inputs::RefreshPublic {
             commitment: a.commitment,
