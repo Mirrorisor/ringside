@@ -680,21 +680,26 @@ pub mod ringside_perps {
     /// still limited to profitable positions, at the mark, in ADL mode only.
     pub fn auto_deleverage(ctx: Context<Liquidate>) -> Result<()> {
         let clock = Clock::get()?;
-        let lp_value = lp_assets(&ctx.accounts.vault, ctx.accounts.vault_usdc.amount);
         let market = &mut ctx.accounts.market;
-        let was_adl = market.adl_mode;
         let vault = &mut ctx.accounts.vault;
+        let was_adl = market.adl_mode;
+        // The price comes first, and the market's unrealised profit (`upnl_snap`) and the LP value are
+        // refreshed at it BEFORE the budget check. Both used to be read from the last crank, so a stale
+        // snapshot (the price moved back since) let anyone push a healthy market into ADL and a sticky
+        // reduce-only. `lp_assets` subtracts `vault.unrealised_profit`, which the refresh changes.
+        let view = price_view(market, &ctx.accounts.curve, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
+        accrue_funding(market, vault, view.sol_reserve, clock.unix_timestamp)?;
+        let (mark, _) = mark_price(market, &view, clock.slot);
+        refresh_upnl(vault, market, mark, clock.slot);
+        let lp_value = lp_assets(vault, ctx.accounts.vault_usdc.amount);
         cover_with_insurance(vault, market);
-        // F1: the budget includes unrealised profit (`upnl_snap`, refreshed by every crank), so a market
+        // F1: the budget includes unrealised profit (`upnl_snap`, just refreshed at the mark), so a market
         // whose open winners outgrew it enters ADL here, without waiting for a fill to notice.
         check_budget(market, lp_value);
         if !market.adl_mode {
             require!(was_adl, PerpsError::NotAdl);
             return Ok(()); // recovered: mode cleared, nobody is deleveraged
         }
-        let view = price_view(market, &ctx.accounts.curve, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
-        accrue_funding(market, vault, view.sol_reserve, clock.unix_timestamp)?;
-        let (mark, _) = mark_price(market, &view, clock.slot);
         let pos_key = ctx.accounts.position.key();
         let pos = &mut ctx.accounts.position;
         require!(pos.size_usd > 0 && pnl(pos, mark) > 0, PerpsError::NotProfitable);

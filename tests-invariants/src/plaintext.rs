@@ -486,18 +486,21 @@ impl PlaintextEngine {
     /// and nobody was deleveraged (the instruction still succeeds and keeps that state change).
     fn adl_inner(&mut self, key: (Actor, MarketId, u8)) -> EResult<Option<Settlement>> {
         let (trader, mi, side) = key;
-        let lp_value = rp::lp_assets(&self.vault, self.vault_usdc);
         let was_adl = self.markets[mi].m.adl_mode;
+        // Price first, then the unrealised profit and LP value at that mark, then the budget check
+        // (a stale snapshot must not be able to start ADL).
+        let view = self.view(mi);
+        let (now, slot) = (self.now, self.slot);
+        hk::accrue_funding(&mut self.markets[mi].m, &self.vault, view.sol_reserve, now).map_err(err)?;
+        let (mark, _) = rp::mark_price(&mut self.markets[mi].m, &view, slot);
+        rp::refresh_upnl(&mut self.vault, &mut self.markets[mi].m, mark, slot);
+        let lp_value = rp::lp_assets(&self.vault, self.vault_usdc);
         self.cover(mi);
         hk::check_budget(&mut self.markets[mi].m, lp_value);
         if !self.markets[mi].m.adl_mode {
             req!(was_adl, "NotAdl");
             return Ok(None);
         }
-        let view = self.view(mi);
-        let (now, slot) = (self.now, self.slot);
-        hk::accrue_funding(&mut self.markets[mi].m, &self.vault, view.sol_reserve, now).map_err(err)?;
-        let (mark, _) = rp::mark_price(&mut self.markets[mi].m, &view, slot);
         let mut pos = self.positions.get(&key).cloned().ok_or_else(|| rev("AccountNotInitialized: position"))?;
         req!(pos.size_usd > 0 && rp::pnl(&pos, mark) > 0, "NotProfitable");
         let market_fi = self.markets[mi].m.funding_index;

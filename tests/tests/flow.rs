@@ -3604,6 +3604,23 @@ async fn fuzz_f1_adl_still_refuses_a_healthy_market() {
     assert_eq!(send_adl(&mut l, &fx, fx.position, fx.trader_usdc, &[], &keeper).await.unwrap_err(), perr(perps::PerpsError::NotAdl));
 }
 
+#[tokio::test]
+async fn fuzz_f1_stale_snapshot_cannot_force_adl() {
+    let (mut l, fx) = perps_market().await;
+    let keeper = fx.keeper.insecure_clone();
+    // A healthy market (the $8 long is at its entry, no profit) whose stored snapshot is stale: it still
+    // records far more open profit than the LP capital, as if the price had been up and moved back since
+    // the last crank. The snapshot alone must not start ADL (it used to, before the price was refreshed).
+    let big = 50_000 * USDC;
+    edit::<perps::Market>(&mut l.env, fx.market, |m| m.upnl_snap = big).await;
+    edit::<perps::Vault>(&mut l.env, fx.vault, |v| v.unrealised_profit += big).await;
+    l.env.warp(1).await;
+    assert_eq!(send_adl(&mut l, &fx, fx.position, fx.trader_usdc, &[], &keeper).await.unwrap_err(), perr(perps::PerpsError::NotAdl));
+    let (m, p): (perps::Market, perps::Position) = (l.env.get(fx.market).await, l.env.get(fx.position).await);
+    assert!(!m.adl_mode && !m.reduce_only, "a stale snapshot forced the market into ADL / reduce-only");
+    assert!(p.size_usd > 0, "nobody was deleveraged");
+}
+
 // --- F2 (fuzz): an increase whose collateral can't pay its fee is refunded --------------
 
 #[tokio::test]
