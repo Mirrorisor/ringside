@@ -157,6 +157,20 @@ default; the app states plainly that the watchtower sees the position.
     - The program needs no change: publishing is an off-chain reveal of data the trader already holds.
 
 
+## Requirements for Part 2 (client)
+
+From the 10 Dec 2026 circuit audit (L-1, L-2). The circuits are unchanged; the client must close these gaps.
+
+- **Per-position secret.** The commitment contains the raw owner secret, so one reveal of a position's opening would expose
+  the secret that every other position uses. The client therefore never uses the master secret in a commitment. Each position
+  uses `position_secret = Poseidon(master_secret, account_pubkey_hi, account_pubkey_lo)`, where the two halves are the
+  account PDA split the way the circuits split keys. Revealing one position then exposes only that position's secret, not
+  the master and not any other position.
+- **Reveals name the account and are signed.** A commitment binds neither an account nor an entry, so the same commitment can
+  be copied to another account (or another market). A public reveal (the "go public" flow) must be signed by the owner wallet
+  and must name the account it belongs to; a verifier must check the account's on-chain commitment, owner and `seq` against
+  the reveal and ignore a reveal that is not signed by that account's owner.
+
 ## Left to the builder
 Circom vs Noir after the proving-time spike; exact Poseidon arity and tree layout; account sizes; compute budgets; UI.
 

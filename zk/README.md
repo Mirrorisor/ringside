@@ -67,6 +67,27 @@ so any change to those requires regenerating them.
 - `check_proof` (feature `test-hooks`) is a test-only instruction; it is not in the committed IDL or in the
   mainnet/devnet builds.
 
+## Known limitations (accepted, from the 10 Dec 2026 audit)
+
+- **Brief returns to range can be missed (audit L-1).** The grace clock only sees what keepers observe. A position
+  that is back inside its range for less than `max_mark_age_slots` between two observations keeps its original
+  `out_of_range_since`, so it can be forfeited although it was in range part of the grace. With an Authority price the
+  owner's app should call `mark_out_of_range` itself after returning; with a perps price keep
+  `max_mark_age_slots` below two TWAP windows. Pinned by `doc_l1_known_limitation_*` in `tests/tests/zk_audit.rs`.
+- **A dead price source freezes closing positions (audit L-3).** `fill_close` and `forfeit` need a fresh price, so a
+  `PendingClose` waits until one returns (`fill_open` has a refund deadline; the close does not). `price_source` is
+  immutable, so this depends on the source staying alive. Pinned by `doc_l3_known_limitation_*`.
+
+## Parameters added by the audit fixes
+
+- `refresh_slack_secs` (> 0): a refresh proof may lag the on-chain funding index by `max_rate_per_hour x
+  refresh_slack_secs / 3600`; the proof's `Fmax` is the position's own headroom plus that slack, and `refresh` takes the
+  proved index as `i_proof`.
+- `open_window_slots` (> 0): a pending open can be filled only up to `request + fill_delay + open_window_slots`;
+  after that the collateral is refunded and the open fee goes to insurance (a stale price still refunds the full tier).
+- Live positions snapshot `maint_bps`, `range_widths_bps` and `range_lifetime_secs` (and the exit terms) at the
+  fill, so `set_params` never affects an open position; new terms apply to new positions.
+
 ## v1 simplifications (to revisit in Plan 3)
 
 1. **Fills use the stored TWAP mark only** (the perps `band_anchor_q64`). The spec's "worst of mark and spot"
