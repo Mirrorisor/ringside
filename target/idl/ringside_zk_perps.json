@@ -7,6 +7,66 @@
   },
   "instructions": [
     {
+      "name": "close_account",
+      "docs": [
+        "Owner only: closes a `Done` account and returns its rent to the owner (the `account_id` can be reused)."
+      ],
+      "discriminator": [
+        125,
+        255,
+        149,
+        14,
+        110,
+        34,
+        72,
+        24
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "account.market",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "owner"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "crank_funding",
       "docs": [
         "Permissionless: `funding_index += rate_per_hour * dt / 3600` (rate capped at the maximum).",
@@ -137,8 +197,12 @@
     {
       "name": "fill_open",
       "docs": [
-        "Permissionless, after the fill delay. Opens at the current mark if it is inside the proven band",
-        "and range and the parameters are unchanged; otherwise refunds the full escrow and marks `Done`."
+        "Permissionless, inside the fill window `[request + fill_delay, request + fill_delay + open_window]`.",
+        "Opens at the current mark if it is inside the proven band and range and the parameters are",
+        "unchanged; otherwise refunds the full escrow and marks `Done`. After the window (with a usable",
+        "price) the position is not opened: the collateral is refunded and the open fee goes to insurance,",
+        "so a request is not a free option on the entry time. A stale or not-newer price keeps returning",
+        "the full tier once the stale deadline passes."
       ],
       "discriminator": [
         164,
@@ -251,7 +315,7 @@
     {
       "name": "forfeit",
       "docs": [
-        "Permissionless forced close of a position that stayed out of range (or expired) for `grace_slots`.",
+        "Permissionless forced close of an open or closing (`PendingClose`) position that stayed out of range (or expired) for `grace_slots`.",
         "Same bookkeeping as `fill_close` at the current mark; the owner keeps the right to claim (with the",
         "penalty) until the claim window ends. The keeper is paid `keeper_reward` (or what insurance holds)."
       ],
@@ -355,7 +419,8 @@
         {
           "name": "keeper_usdc",
           "docs": [
-            "The keeper's reward wallet (any token account of the market's mint)."
+            "The keeper's reward wallet (any token account of the market's mint except the vault itself, which",
+            "would debit insurance without moving funds)."
           ],
           "writable": true
         },
@@ -632,7 +697,7 @@
     {
       "name": "mark_out_of_range",
       "docs": [
-        "Permissionless. Starts the grace clock when an open position is out of range (mark below `lo` or",
+        "Permissionless. Starts the grace clock when an open (or closing) position is out of range (mark below `lo` or",
         "above `hi`, or the range has expired) and resets it when it is back in range and unexpired.",
         "Marking an already-started clock changes nothing."
       ],
@@ -716,7 +781,13 @@
       "docs": [
         "Owner only. Proves the position stays healthy over a new range around the current mark, then",
         "moves the range and resets the expiry. The proof binds `seq`, which is then incremented, so a",
-        "refresh proof cannot be replayed; it also binds the current `params_version` and funding index."
+        "refresh proof cannot be replayed. It is made under the position's own snapshotted terms (maintenance",
+        "margin, range grid, lifetime, `params_version`), so a later `set_params` does not affect it.",
+        "",
+        "`i_proof` is the funding index the proof was made for (public input `Inow`). It may lag the on-chain",
+        "index by at most `slack = max_rate_per_hour * refresh_slack_secs / 3600`, and the proof's `Fmax` is",
+        "the position's headroom plus that slack, so the funding that accrues between proving and landing",
+        "(including other people's cranks) is budgeted and cannot spoil the proof."
       ],
       "discriminator": [
         170,
@@ -806,6 +877,10 @@
         },
         {
           "name": "hi",
+          "type": "u128"
+        },
+        {
+          "name": "i_proof",
           "type": "u128"
         },
         {
@@ -1126,7 +1201,8 @@
     {
       "name": "set_params",
       "docs": [
-        "Replaces the parameters and bumps `params_version`, which invalidates every outstanding proof."
+        "Replaces the parameters and bumps `params_version`, which invalidates every outstanding open request.",
+        "Live positions keep the risk and exit terms they opened under; new terms apply to new positions only."
       ],
       "discriminator": [
         27,
@@ -1575,6 +1651,16 @@
       "code": 6024,
       "name": "PriceNotNewer",
       "msg": "the price was observed before the request; wait for a newer one"
+    },
+    {
+      "code": 6025,
+      "name": "ProofIndexOutOfSlack",
+      "msg": "the funding index the proof was made for is ahead of, or too far behind, the current one"
+    },
+    {
+      "code": 6026,
+      "name": "KeeperIsVault",
+      "msg": "the keeper reward wallet cannot be the vault"
     }
   ],
   "types": [
@@ -1693,6 +1779,20 @@
           {
             "name": "oi_insurance_mult_bps",
             "type": "u16"
+          },
+          {
+            "name": "refresh_slack_secs",
+            "docs": [
+              "Index headroom (seconds of the maximum rate) a refresh proof may lag the on-chain funding index by."
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "open_window_slots",
+            "docs": [
+              "Slots after the earliest fill slot during which a pending open can still be filled."
+            ],
+            "type": "u64"
           }
         ]
       }
@@ -1848,6 +1948,27 @@
           {
             "name": "grace_slots",
             "type": "u64"
+          },
+          {
+            "name": "maint_bps",
+            "docs": [
+              "Risk terms snapshotted at `fill_open` (never changed by `set_params`): `refresh` proves under these,",
+              "so a parameter change cannot make a live position unprovable or forfeitable."
+            ],
+            "type": "u16"
+          },
+          {
+            "name": "range_widths_bps",
+            "type": {
+              "array": [
+                "u16",
+                3
+              ]
+            }
+          },
+          {
+            "name": "range_lifetime_secs",
+            "type": "i64"
           },
           {
             "name": "entry_q64",
@@ -2108,6 +2229,14 @@
           {
             "name": "oi_insurance_mult_bps",
             "type": "u16"
+          },
+          {
+            "name": "refresh_slack_secs",
+            "type": "i64"
+          },
+          {
+            "name": "open_window_slots",
+            "type": "u64"
           },
           {
             "name": "params_version",
