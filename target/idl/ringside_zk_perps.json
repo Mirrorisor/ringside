@@ -1,0 +1,845 @@
+{
+  "address": "ELWP3hF8aae8fkdDrA8bzG22U6bK27WoAfYa2orEV2pF",
+  "metadata": {
+    "name": "ringside_zk_perps",
+    "version": "0.1.0",
+    "spec": "0.1.0"
+  },
+  "instructions": [
+    {
+      "name": "crank_funding",
+      "docs": [
+        "Permissionless: `funding_index += rate_per_hour * dt / 3600` (rate capped at the maximum).",
+        "The index never decreases. Sub-unit remainders are kept by not moving the clock for a zero step."
+      ],
+      "discriminator": [
+        83,
+        30,
+        120,
+        80,
+        177,
+        60,
+        27,
+        119
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "init_market",
+      "discriminator": [
+        33,
+        253,
+        15,
+        116,
+        89,
+        25,
+        127,
+        236
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "arg",
+                "path": "id"
+              }
+            ]
+          }
+        },
+        {
+          "name": "usdc_mint"
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "id",
+          "type": "u32"
+        },
+        {
+          "name": "params",
+          "type": {
+            "defined": {
+              "name": "MarketParams"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "lp_deposit",
+      "discriminator": [
+        27,
+        77,
+        210,
+        69,
+        12,
+        43,
+        148,
+        16
+      ],
+      "accounts": [
+        {
+          "name": "depositor",
+          "signer": true
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "depositor_usdc",
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "lp_withdraw",
+      "docs": [
+        "Authority only while `public_lp == false`. Leaves `lp_capital >= reserve`."
+      ],
+      "discriminator": [
+        205,
+        206,
+        130,
+        170,
+        173,
+        51,
+        11,
+        169
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "destination",
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "set_mark",
+      "docs": [
+        "Sets the stored mark of an Authority-priced market. Devnet builds only."
+      ],
+      "discriminator": [
+        215,
+        141,
+        57,
+        134,
+        55,
+        164,
+        127,
+        55
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true,
+          "relations": [
+            "market"
+          ]
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "mark_q64",
+          "type": "u128"
+        }
+      ]
+    },
+    {
+      "name": "set_params",
+      "docs": [
+        "Replaces the parameters and bumps `params_version`, which invalidates every outstanding proof."
+      ],
+      "discriminator": [
+        27,
+        234,
+        178,
+        52,
+        147,
+        2,
+        187,
+        141
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true,
+          "relations": [
+            "market"
+          ]
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "params",
+          "type": {
+            "defined": {
+              "name": "MarketParams"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "accounts": [
+    {
+      "name": "ZkMarket",
+      "discriminator": [
+        98,
+        52,
+        191,
+        43,
+        36,
+        38,
+        159,
+        251
+      ]
+    }
+  ],
+  "errors": [
+    {
+      "code": 6000,
+      "name": "BadProof",
+      "msg": "proof does not verify"
+    },
+    {
+      "code": 6001,
+      "name": "BadParams",
+      "msg": "parameter out of range"
+    },
+    {
+      "code": 6002,
+      "name": "Unauthorized",
+      "msg": "not the market authority"
+    },
+    {
+      "code": 6003,
+      "name": "NotAuthorityPriced",
+      "msg": "this market is not priced by the authority"
+    },
+    {
+      "code": 6004,
+      "name": "DevnetOnly",
+      "msg": "set_mark is only available in devnet builds"
+    },
+    {
+      "code": 6005,
+      "name": "BadMark",
+      "msg": "mark out of range"
+    },
+    {
+      "code": 6006,
+      "name": "StaleMark",
+      "msg": "mark is stale"
+    },
+    {
+      "code": 6007,
+      "name": "BadPriceAccount",
+      "msg": "price account missing, wrong key or wrong owner"
+    },
+    {
+      "code": 6008,
+      "name": "BelowReserve",
+      "msg": "withdrawal would leave LP capital below the payout reserve"
+    },
+    {
+      "code": 6009,
+      "name": "ZeroAmount",
+      "msg": "amount must be positive"
+    },
+    {
+      "code": 6010,
+      "name": "Overflow",
+      "msg": "arithmetic overflow"
+    },
+    {
+      "code": 6011,
+      "name": "FundingOverflow",
+      "msg": "funding index out of range"
+    }
+  ],
+  "types": [
+    {
+      "name": "MarketParams",
+      "docs": [
+        "The settable part of a market (`init_market`, `set_params`)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "price_source",
+            "type": {
+              "defined": {
+                "name": "PriceSource"
+              }
+            }
+          },
+          {
+            "name": "max_mark_age_slots",
+            "type": "u64"
+          },
+          {
+            "name": "rate_per_hour",
+            "type": "u128"
+          },
+          {
+            "name": "max_rate_per_hour",
+            "type": "u128"
+          },
+          {
+            "name": "range_lifetime_secs",
+            "type": "i64"
+          },
+          {
+            "name": "range_widths_bps",
+            "type": {
+              "array": [
+                "u16",
+                3
+              ]
+            }
+          },
+          {
+            "name": "grace_slots",
+            "type": "u64"
+          },
+          {
+            "name": "fill_delay_slots",
+            "type": "u64"
+          },
+          {
+            "name": "claim_window_secs",
+            "type": "i64"
+          },
+          {
+            "name": "maint_bps",
+            "type": "u16"
+          },
+          {
+            "name": "max_lev",
+            "type": "u16"
+          },
+          {
+            "name": "max_notional",
+            "type": "u64"
+          },
+          {
+            "name": "max_payout_mult",
+            "type": "u16"
+          },
+          {
+            "name": "tiers",
+            "type": {
+              "array": [
+                "u64",
+                3
+              ]
+            }
+          },
+          {
+            "name": "open_fee",
+            "type": "u64"
+          },
+          {
+            "name": "close_fee",
+            "type": "u64"
+          },
+          {
+            "name": "keeper_reward",
+            "type": "u64"
+          },
+          {
+            "name": "forfeit_penalty_bps",
+            "type": "u16"
+          },
+          {
+            "name": "min_private_positions",
+            "type": "u32"
+          },
+          {
+            "name": "oi_insurance_mult_bps",
+            "type": "u16"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PriceSource",
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "PerpsMarket",
+            "fields": [
+              "pubkey"
+            ]
+          },
+          {
+            "name": "Authority"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ZkMarket",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "id",
+            "docs": [
+              "Market number in the PDA seeds (`[\"zkmarket\", id u32 le]`)."
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "authority",
+            "type": "pubkey"
+          },
+          {
+            "name": "usdc_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "price_source",
+            "type": {
+              "defined": {
+                "name": "PriceSource"
+              }
+            }
+          },
+          {
+            "name": "mark_q64",
+            "docs": [
+              "Authority-source mark (Q64) and the slot `set_mark` stored it."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "mark_slot",
+            "type": "u64"
+          },
+          {
+            "name": "max_mark_age_slots",
+            "type": "u64"
+          },
+          {
+            "name": "funding_index",
+            "docs": [
+              "Cumulative borrow-fee index, `FUNDING_SCALE = 1e12`, non-decreasing, `< 2^80`."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "last_funding_ts",
+            "type": "i64"
+          },
+          {
+            "name": "rate_per_hour",
+            "type": "u128"
+          },
+          {
+            "name": "max_rate_per_hour",
+            "type": "u128"
+          },
+          {
+            "name": "range_lifetime_secs",
+            "type": "i64"
+          },
+          {
+            "name": "range_widths_bps",
+            "type": {
+              "array": [
+                "u16",
+                3
+              ]
+            }
+          },
+          {
+            "name": "grace_slots",
+            "type": "u64"
+          },
+          {
+            "name": "fill_delay_slots",
+            "type": "u64"
+          },
+          {
+            "name": "claim_window_secs",
+            "type": "i64"
+          },
+          {
+            "name": "maint_bps",
+            "type": "u16"
+          },
+          {
+            "name": "max_lev",
+            "type": "u16"
+          },
+          {
+            "name": "max_notional",
+            "type": "u64"
+          },
+          {
+            "name": "max_payout_mult",
+            "type": "u16"
+          },
+          {
+            "name": "tiers",
+            "type": {
+              "array": [
+                "u64",
+                3
+              ]
+            }
+          },
+          {
+            "name": "open_fee",
+            "type": "u64"
+          },
+          {
+            "name": "close_fee",
+            "type": "u64"
+          },
+          {
+            "name": "keeper_reward",
+            "type": "u64"
+          },
+          {
+            "name": "forfeit_penalty_bps",
+            "type": "u16"
+          },
+          {
+            "name": "lp_capital",
+            "type": "u64"
+          },
+          {
+            "name": "insurance",
+            "type": "u64"
+          },
+          {
+            "name": "open_accounts",
+            "type": "u32"
+          },
+          {
+            "name": "min_private_positions",
+            "type": "u32"
+          },
+          {
+            "name": "oi_insurance_mult_bps",
+            "type": "u16"
+          },
+          {
+            "name": "params_version",
+            "docs": [
+              "Bumped by every `set_params`; bound into every proof so old proofs die with old parameters."
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "public_lp",
+            "docs": [
+              "While false only the authority may move LP capital."
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ZkProof",
+      "docs": [
+        "A Groth16 proof in `groth16-solana` layout: `a` is already negated, big-endian affine coordinates."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "a",
+            "type": {
+              "array": [
+                "u8",
+                64
+              ]
+            }
+          },
+          {
+            "name": "b",
+            "type": {
+              "array": [
+                "u8",
+                128
+              ]
+            }
+          },
+          {
+            "name": "c",
+            "type": {
+              "array": [
+                "u8",
+                64
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

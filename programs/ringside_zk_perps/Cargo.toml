@@ -1,0 +1,31 @@
+[package]
+name = "ringside_zk_perps"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.84"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "ringside_zk_perps"
+
+[features]
+default = []
+cpi = ["no-entrypoint"]
+no-entrypoint = []
+no-idl = []
+# `set_mark` only works with this feature (Authority-priced test markets); never for a mainnet build.
+devnet = []
+no-log-ix-name = []
+# Test-only `check_proof` instruction and `testing` helpers. Never enable for a deployed build.
+test-hooks = []
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+
+[dependencies]
+anchor-lang = { version = "=0.31.1", features = ["init-if-needed"] }
+anchor-spl = "=0.31.1"
+# Only to read a perps `Market` account as a price source.
+ringside_perps = { path = "../ringside_perps", features = ["no-entrypoint"] }
+groth16-solana = "=0.3.1"
+
+[dev-dependencies]
+serde_json = "1"
