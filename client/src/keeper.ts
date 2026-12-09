@@ -342,7 +342,10 @@ export class Keeper {
       // the real mark; it can't list positions itself, so the keeper passes the next
       // ones as evidence it picked the top (ADL_EVIDENCE of them), and retries
       // without them if the estimate and the real mark disagree on the order.
-      for (const m of on("adl") ? [...this.markets.values()].filter((x) => x.adlMode) : []) {
+      // A market not yet in ADL is probed too (at most every ADL_PROBE_EVERY_MS): the program puts it
+      // into ADL itself when its open winners' profit outgrew the LP capital (F1 solvency guard), which
+      // no fill may be around to notice. The first simulation failing (NotAdl) ends the probe.
+      for (const m of on("adl") ? [...this.markets.values()].filter((x) => x.adlMode || this.adlProbeDue(x.key)) : []) {
         const ranked = rankForAdl(positions.filter((p) => p.market === m.key), m.bandAnchorQ64);
         await forEachAdlTarget(ranked, async (p, i) => {
           // Up to ADL_FULL_ORDER_MAX open positions the program wants EVERY other open position as proof of
@@ -480,6 +483,15 @@ export class Keeper {
       ],
       data,
     };
+  }
+
+  private lastAdlProbe = new Map<Address, number>();
+  /** True (and restarts the clock) when market `key`, not in ADL, is due an ADL probe. */
+  private adlProbeDue(key: Address): boolean {
+    const now = Date.now();
+    if (now - (this.lastAdlProbe.get(key) ?? 0) < ADL_PROBE_EVERY_MS) return false;
+    this.lastAdlProbe.set(key, now);
+    return true;
   }
 
   /** Vault fields the keeper watches: authority, protocol fees, SOL price and its time. */
@@ -744,6 +756,8 @@ export function rankForAdl(positions: Position[], priceQ64: bigint): Position[] 
     .map((x) => x.p);
 }
 
+/** How often a market not in ADL is probed with an ADL simulation (F1 solvency guard). */
+export const ADL_PROBE_EVERY_MS = 60_000;
 /** How many lower-ranked positions the keeper passes with an ADL call. */
 const ADL_EVIDENCE = 8;
 /** Mirrors ADL_FULL_ORDER_MAX in programs/ringside_perps: up to this many open positions ADL needs all the others. */

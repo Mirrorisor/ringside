@@ -153,6 +153,63 @@ it fails with `AccountCap` if the level reads spot) and `hardening_vol_guard_shr
 - `deploy/backup.sh` age-encrypts backups when `/opt/ringside/backup-age.pub` exists (post-quantum `age1pq1` recipient, age 1.3 or later), leaving no plaintext on disk.
 - The full posture, what's still classical (wallets, Pyth, the TLS certificate, Arcium client encryption) and the honest claim are in [docs/security.md](docs/security.md).
 
+## Fuzz findings F1 / F2 / F3 (branch `grok/fix-f1-solvency`)
+
+Repros: `tests-invariants/tests/regressions.rs` (`f1_winner_paid_from_other_traders_collateral`,
+`f2_*`, `f3_*`, now un-ignored) and `tests/tests/flow.rs` (`fuzz_f1_*`, `fuzz_f2_*`, and the extended
+`hardening_lp_cannot_withdraw_the_capital_behind_open_interest`). Each fails on main and passes here.
+
+### F1 (MEDIUM): a winning close could be paid from other traders' collateral and reserved funds
+
+- **Payout cap (the guarantee).** `execute_order` (close) and `auto_deleverage` pay at most the vault's
+  LP-owned USDC: token balance less `trader_collateral` (every other position's collateral and every
+  pending order's escrow) and `reserved` (protocol/creator fees, insurance) - `lp_backed_payout`. Any
+  profit beyond that is not paid: realised PnL and the market's `trader_net_pnl` drop by it, the market
+  goes reduce-only and into ADL, and `PayoutShortfall { owner, market, side, shortfall }` is emitted.
+  This is a socialised loss on the winner who closes when LPs have nothing left. ADL (below) normally
+  closes winners before it comes to that. Chosen over separate token accounts (buckets) because buckets
+  would change every instruction's accounts and need a token migration, while the cap gives the same
+  INV-1 guarantee (`vault_usdc >= trader_collateral + reserved`) with no account changes.
+- **ADL solvency guard.** `check_budget` also turns ADL on when a market's unrealised winner profit
+  (`upnl_snap`, net of its insurance) exceeds `lp_assets` (LP assets after paying every open winner),
+  and clears it only below ADL_CLEAR_BPS of that. Realised profit keeps using the tier budget. Counting
+  unrealised profit against the small tier budget (0.25-3% of LP) instead was rejected: a 10% move on a
+  fully used market would deleverage it. `auto_deleverage` now checks the budget itself, so the keeper
+  can start ADL on a market no fill has looked at (it no longer needs `adl_mode` already set). The keeper
+  probes markets not in ADL at most once a minute (`ADL_PROBE_EVERY_MS`).
+- **Withdrawals use the open-time caps and count unrealised profit.** As before, the amount is priced
+  off `lp_assets` (net of unrealised winner profit) and must keep `net_oi_total` within 50%. Also, the LP
+  assets left must cover `lp_needed` of every market: each side within GROSS_CAP_MULT x `lp_oi_cap` (the
+  open-time cap), realised profit within the budget, and unrealised profit within the guard. With
+  markets passed, these values are read from them. Without markets (checkpoint path), the vault keeps
+  the maximum seen by the latest complete sweep (`lp_needed_checked`), raised by every refresh since.
+
+### F2 / F3 (LOW): execute_order aborts
+
+- F2: an increase whose collateral (plus the position's, net of funding) is below its open fee is
+  refunded with the new reason `REJECT_COLLATERAL = 4`. It no longer underflows and blocks the keeper.
+  The check runs before funding is realised.
+- F3: entry averaging uses the fill price when both `(size << 64) / price` terms floor to 0. It no
+  longer divides by zero.
+
+### Interface and migration
+
+- `Vault` gains three appended u64s (`lp_needed_sweep`, `lp_needed_checked`, `lp_needed_epoch`):
+  198 -> 222 bytes. Event `PayoutShortfall` and constant `REJECT_COLLATERAL` are new. No instruction's
+  accounts or arguments change. IDL regenerated; `VAULT_LEN` in `client/scripts/resize-accounts.ts` and
+  the Rust size pin updated.
+- **Upgrade order:** upgrade the program, then immediately run `client/scripts/resize-accounts.ts`
+  (`resize_vault`). Until the vault is resized, every instruction that loads it fails to deserialize. A
+  resized vault reads `lp_needed_epoch = 0`, so withdrawals that pass no markets (checkpoint path) are
+  refused with `StaleCheckpoint` until the keeper's next complete sweep. Withdrawals that pass every
+  market, and deposits, work at once.
+- **Open positions:** no new per-position or per-market aggregate is introduced. `lp_needed` is computed
+  from fields markets already keep up to date. So existing devnet markets with open positions do NOT
+  need closing or redeploying for this change, unlike the earlier counter migrations above. Expect
+  side effects right after the upgrade: a market whose open profit already exceeds the LP net assets
+  enters ADL on the keeper's next probe, and LP withdrawals that would leave a market under-backed are
+  refused (`OiUtilization`).
+
 ## Red-team RT-01 / RT-02 (branch `grok/fix-rt01-rt02`)
 
 - **RT-01, graduated caps from flash liquidity.** A Tier 1+ market's OI, per-account and skew caps were sized from the pool's live wSOL balance, which a permissionless,

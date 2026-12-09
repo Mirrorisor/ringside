@@ -34,6 +34,7 @@ sim/data/launch-data.json
 __pycache__/
 *.pyc
 tests/target/
+tests-invariants/target/
 forfeit-state.json
 client/test/e2e-artifacts/
 

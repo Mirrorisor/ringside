@@ -17,7 +17,7 @@ eq(m.pool, getAddressDecoder().decode(new Uint8Array(32).fill(21)), "market pool
 eq(m.hasOi, true, "hasOi (fixture oi_long/oi_short are non-zero)"); eq(m.tier, 1, "tier"); eq(m.reduceOnly, true, "reduceOnly"); eq(m.adlMode, true, "adl"); eq(m.bandAnchorQ64, 15n << 64n, "anchor");
 if (fx.VAULT) { // the keeper reads the checkpoint fields at fixed offsets
   const vb = Buffer.from(bytes(fx.VAULT));
-  eq(vb.length, 198, "vault length"); eq(vb.readBigUInt64LE(178), 15n, "checkpoint_epoch_slot"); eq(vb.readBigUInt64LE(190), 17n, "upnl_checked_slot");
+  eq(vb.length, 222, "vault length"); eq(vb.readBigUInt64LE(214), 20n, "lp_needed_epoch"); eq(vb.readBigUInt64LE(178), 15n, "checkpoint_epoch_slot"); eq(vb.readBigUInt64LE(190), 17n, "upnl_checked_slot");
   eq(vb.readBigUInt64LE(128), 7n, "protocol_fees"); eq(vb.readBigInt64LE(144), 9n, "sol_usd_ts");
 }
 const p = decodePosition("p", bytes(fx.POSITION));

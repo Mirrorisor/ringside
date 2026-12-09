@@ -27,6 +27,9 @@ jobs:
         working-directory: tests
       - run: cargo test
         working-directory: tests-graduation
+      # Invariant/fuzz suite (plaintext port of the handlers; the F1-F3 repros run un-ignored).
+      - run: cargo test --release
+        working-directory: tests-invariants
 
   # SBF builds, mainnet and devnet. Fails on any SBF stack-frame warning (the same
   # rule upgrade.sh and mainnet.sh enforce before deploying), and on committed

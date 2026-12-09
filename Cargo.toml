@@ -1,6 +1,6 @@
 [workspace]
 members = ["programs/*"]
-exclude = ["tests", "tests-graduation"]
+exclude = ["tests", "tests-graduation", "tests-invariants"]
 resolver = "2"
 
 [profile.release]
