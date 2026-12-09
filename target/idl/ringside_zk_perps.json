@@ -249,6 +249,124 @@
       "args": []
     },
     {
+      "name": "forfeit",
+      "docs": [
+        "Permissionless forced close of a position that stayed out of range (or expired) for `grace_slots`.",
+        "Same bookkeeping as `fill_close` at the current mark; the owner keeps the right to claim (with the",
+        "penalty) until the claim window ends. The keeper is paid `keeper_reward` (or what insurance holds)."
+      ],
+      "discriminator": [
+        80,
+        154,
+        237,
+        158,
+        244,
+        198,
+        154,
+        9
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "keeper_usdc",
+          "docs": [
+            "The keeper's reward wallet (any token account of the market's mint)."
+          ],
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "init_market",
       "discriminator": [
         33,
@@ -510,6 +628,88 @@
           "type": "u64"
         }
       ]
+    },
+    {
+      "name": "mark_out_of_range",
+      "docs": [
+        "Permissionless. Starts the grace clock when an open position is out of range (mark below `lo` or",
+        "above `hi`, or the range has expired) and resets it when it is back in range and unexpired.",
+        "Marking an already-started clock changes nothing."
+      ],
+      "discriminator": [
+        156,
+        35,
+        116,
+        122,
+        78,
+        224,
+        217,
+        82
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
     },
     {
       "name": "refresh",
@@ -1121,6 +1321,88 @@
           }
         }
       ]
+    },
+    {
+      "name": "sweep_unclaimed",
+      "docs": [
+        "Permissionless, once the claim window of a forfeited position is over: the unclaimed collateral",
+        "goes to LP capital and the account is done (a second sweep fails on the status)."
+      ],
+      "discriminator": [
+        64,
+        168,
+        221,
+        224,
+        42,
+        216,
+        138,
+        144
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
     }
   ],
   "accounts": [
@@ -1256,6 +1538,26 @@
       "code": 6017,
       "name": "FillTooEarly",
       "msg": "fill delay has not passed"
+    },
+    {
+      "code": 6018,
+      "name": "NotOutOfRange",
+      "msg": "the position is in range and unexpired, or its out-of-range clock is not running"
+    },
+    {
+      "code": 6019,
+      "name": "GraceNotElapsed",
+      "msg": "the grace period has not elapsed"
+    },
+    {
+      "code": 6020,
+      "name": "ClaimWindowClosed",
+      "msg": "the claim window for this forfeited position is over"
+    },
+    {
+      "code": 6021,
+      "name": "ClaimWindowOpen",
+      "msg": "the claim window is still open"
     }
   ],
   "types": [
@@ -1711,6 +2013,14 @@
               "Accounts holding an unsettled escrow (every status except `Done`); sizes the payout reserve (Ruling R4)."
             ],
             "type": "u32"
+          },
+          {
+            "name": "liable_payout_total",
+            "docs": [
+              "Sum over non-Done accounts of `tier x the account's own max_payout_mult` (Ruling R6): the exact",
+              "amount the LP must keep for payouts, immune to later `set_params`."
+            ],
+            "type": "u128"
           },
           {
             "name": "min_private_positions",

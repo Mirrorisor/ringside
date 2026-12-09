@@ -35,6 +35,7 @@ pub mod ringside_zk_perps {
         m.insurance = 0;
         m.open_accounts = 0;
         m.liable_accounts = 0;
+        m.liable_payout_total = 0;
         m.params_version = 1;
         m.public_lp = false;
         m.bump = ctx.bumps.market;
@@ -150,6 +151,9 @@ pub mod ringside_zk_perps {
         let need = (next as u128) * (tier as u128) * (m.max_lev as u128) * 10_000;
         require!(need <= (m.lp_capital as u128) * (m.oi_insurance_mult_bps as u128), ZkError::OiCapReached);
         m.liable_accounts = next;
+        m.liable_payout_total = m.liable_payout_total
+            .checked_add((tier as u128) * (m.max_payout_mult as u128))
+            .ok_or(ZkError::Overflow)?;
         // The LP must be able to cover the maximum payout of every liable account.
         require!((m.lp_capital as u128) >= reserve(m), ZkError::BelowReserve);
 
@@ -254,7 +258,7 @@ pub mod ringside_zk_perps {
         // Refund exactly what was paid, fee included.
         let refund = a.collateral.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?;
         a.status = Status::Done;
-        m.liable_accounts = m.liable_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
+        m.release(a.max_liability())?;
         let id = m.id.to_le_bytes();
         let seeds: &[&[u8]] = &[ZK_MARKET_SEED, &id, &[m.bump]];
         token::transfer(
@@ -334,13 +338,89 @@ pub mod ringside_zk_perps {
         Ok(())
     }
 
+    /// Permissionless. Starts the grace clock when an open position is out of range (mark below `lo` or
+    /// above `hi`, or the range has expired) and resets it when it is back in range and unexpired.
+    /// Marking an already-started clock changes nothing.
+    pub fn mark_out_of_range(ctx: Context<MarkOutOfRange>) -> Result<()> {
+        let clock = Clock::get()?;
+        let a = &mut ctx.accounts.account;
+        require!(a.status == Status::Open, ZkError::WrongStatus);
+        let mark = current_mark(&ctx.accounts.market, ctx.remaining_accounts, clock.slot)?;
+        if a.out_of_range(mark, clock.unix_timestamp) {
+            if a.out_of_range_since == 0 {
+                // 0 means "in range", so never store slot 0
+                a.out_of_range_since = clock.slot.max(1);
+            }
+        } else {
+            a.out_of_range_since = 0;
+        }
+        Ok(())
+    }
+
+    /// Permissionless forced close of a position that stayed out of range (or expired) for `grace_slots`.
+    /// Same bookkeeping as `fill_close` at the current mark; the owner keeps the right to claim (with the
+    /// penalty) until the claim window ends. The keeper is paid `keeper_reward` (or what insurance holds).
+    pub fn forfeit(ctx: Context<Forfeit>) -> Result<()> {
+        let clock = Clock::get()?;
+        let m = &mut ctx.accounts.market;
+        let a = &mut ctx.accounts.account;
+        require!(a.status == Status::Open, ZkError::WrongStatus);
+        let mark = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        accrue_funding(m, clock.unix_timestamp)?;
+        require!(a.out_of_range_since != 0 && a.out_of_range(mark, clock.unix_timestamp), ZkError::NotOutOfRange);
+        require!(clock.slot.saturating_sub(a.out_of_range_since) >= m.grace_slots, ZkError::GraceNotElapsed);
+        a.close_mark_q64 = mark;
+        a.close_index = m.funding_index;
+        a.closed_ts = clock.unix_timestamp;
+        a.status = Status::Forfeited;
+        m.open_accounts = m.open_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
+        let reward = m.keeper_reward.min(m.insurance);
+        m.insurance -= reward;
+        if reward == 0 {
+            return Ok(());
+        }
+        let id = m.id.to_le_bytes();
+        let seeds: &[&[u8]] = &[ZK_MARKET_SEED, &id, &[m.bump]];
+        token::transfer(
+            CpiContext::new_with_signer(
+                ctx.accounts.token_program.to_account_info(),
+                Transfer {
+                    from: ctx.accounts.vault.to_account_info(),
+                    to: ctx.accounts.keeper_usdc.to_account_info(),
+                    authority: ctx.accounts.market.to_account_info(),
+                },
+                &[seeds],
+            ),
+            reward,
+        )
+    }
+
+    /// Permissionless, once the claim window of a forfeited position is over: the unclaimed collateral
+    /// goes to LP capital and the account is done (a second sweep fails on the status).
+    pub fn sweep_unclaimed(ctx: Context<SweepUnclaimed>) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let m = &mut ctx.accounts.market;
+        let a = &mut ctx.accounts.account;
+        require!(a.status == Status::Forfeited, ZkError::WrongStatus);
+        require!(now > a.closed_ts.saturating_add(m.claim_window_secs), ZkError::ClaimWindowOpen);
+        m.lp_capital = m.lp_capital.checked_add(a.collateral).ok_or(ZkError::Overflow)?;
+        m.release(a.max_liability())?;
+        a.status = Status::Done;
+        Ok(())
+    }
+
     /// Owner only. `p` is the proven payout before the close fee; the proof binds it together with the
     /// commitment, entry, close mark, funding snapshot and close index, the account, owner, destination
     /// wallet, `seq` and `params_version`. Pays `p - close_fee` (never below 0) to `dest`.
     pub fn settle(ctx: Context<Settle>, p: u64, proof: ZkProof) -> Result<()> {
         let m = &mut ctx.accounts.market;
         let a = &mut ctx.accounts.account;
-        require!(a.status == Status::Closed, ZkError::WrongStatus);
+        let forfeited = a.status == Status::Forfeited;
+        require!(a.status == Status::Closed || forfeited, ZkError::WrongStatus);
+        if forfeited {
+            let now = Clock::get()?.unix_timestamp;
+            require!(now <= a.closed_ts.saturating_add(m.claim_window_secs), ZkError::ClaimWindowClosed);
+        }
         let inputs = inputs::settle_inputs(&inputs::SettlePublic {
             commitment: a.commitment,
             c: a.collateral,
@@ -359,13 +439,21 @@ pub mod ringside_zk_perps {
         verify(&vk::SETTLE_VK, &proof, &inputs)?;
 
         // The close fee comes out of the payout; when the payout is smaller, all of it is the fee.
+        // A late claim on a forfeited position also loses `tier x forfeit_penalty_bps`, bounded by what is left.
         let fee = m.close_fee.min(p);
-        let payout = p - fee;
+        let penalty = if forfeited {
+            let tier = (a.collateral as u128) + (a.open_fee_paid as u128);
+            ((tier * (m.forfeit_penalty_bps as u128) / 10_000).min((p - fee) as u128)) as u64
+        } else {
+            0
+        };
+        let taken = fee + penalty;
+        let payout = p - taken;
         let lp = (m.lp_capital as i128) + (a.collateral as i128) - (p as i128);
         require!(lp >= 0 && lp <= u64::MAX as i128, ZkError::BelowReserve);
         m.lp_capital = lp as u64;
-        m.insurance = m.insurance.checked_add(fee).ok_or(ZkError::Overflow)?;
-        m.liable_accounts = m.liable_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
+        m.insurance = m.insurance.checked_add(taken).ok_or(ZkError::Overflow)?;
+        m.release(a.max_liability())?;
         a.seq = a.seq.checked_add(1).ok_or(ZkError::Overflow)?;
         a.status = Status::Done;
         if payout == 0 {
@@ -519,6 +607,45 @@ pub struct RequestClose<'info> {
 
 #[derive(Accounts)]
 pub struct FillClose<'info> {
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+}
+
+#[derive(Accounts)]
+pub struct MarkOutOfRange<'info> {
+    #[account(seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+}
+
+#[derive(Accounts)]
+pub struct Forfeit<'info> {
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+    #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
+    pub vault: Box<Account<'info, TokenAccount>>,
+    /// The keeper's reward wallet (any token account of the market's mint).
+    #[account(mut, token::mint = market.usdc_mint)]
+    pub keeper_usdc: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
+pub struct SweepUnclaimed<'info> {
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
     pub market: Box<Account<'info, ZkMarket>>,
     #[account(

@@ -480,6 +480,7 @@ async fn lp_withdraw_below_reserve_fails() {
     let mut acc = env.ctx.banks_client.get_account(env.market).await.unwrap().unwrap();
     let mut m = ZkMarket::try_deserialize(&mut acc.data.as_slice()).unwrap();
     m.liable_accounts = 2;
+    m.liable_payout_total = 200_000 * USDC as u128;
     let mut data = Vec::new();
     m.try_serialize(&mut data).unwrap();
     acc.data = data;
@@ -675,7 +676,7 @@ async fn request_open_oi_cap_and_reserve() {
     env.init_market().await;
     env.set_mark(TEST_MARK_Q64).await;
     let a = env.authority.insecure_clone();
-    let ix = env.deposit_ix(100_000 * USDC); // exactly the reserve of one account (10,000 * 10)
+    let ix = env.deposit_ix(10_000 * USDC); // exactly the reserve of one 1,000 USDC account (1,000 * 10)
     env.send(&[ix], &[&a]).await.unwrap();
     let mut p = test_params();
     p.oi_insurance_mult_bps = 400; // 1e11 * 400 = 4e13 < 5e13
@@ -687,12 +688,12 @@ async fn request_open_oi_cap_and_reserve() {
     assert_eq!(custom_err(e), code(ZkError::OiCapReached));
     assert_eq!(env.market().await.liable_accounts, 0);
 
-    // Reserve: one liable account needs 100,000 USDC of LP capital; 99,999 is refused even under the cap.
+    // Reserve: one liable 1,000 USDC account needs 10,000 USDC of LP capital; 9,999 is refused even under the cap.
     let mut env = setup().await;
     env.init_market().await;
     env.set_mark(TEST_MARK_Q64).await;
     let a = env.authority.insecure_clone();
-    let ix = env.deposit_ix(99_999 * USDC);
+    let ix = env.deposit_ix(9_999 * USDC);
     env.send(&[ix], &[&a]).await.unwrap();
     env.warp(1).await;
     let e = env.request(1, &f, TIER).await.unwrap_err();
@@ -705,14 +706,14 @@ async fn lp_cannot_withdraw_below_the_reserve_of_pending_or_open_accounts() {
     env.ready().await;
     let f = open_fixture("open_long_ok");
     env.request(1, &f, TIER).await.unwrap();
-    // A pending account already counts: reserve = 100,000 USDC, so 200,001 cannot leave.
+    // A pending account already counts: reserve = 1,000 x 10 = 10,000 USDC, so 290,001 cannot leave.
     let a = env.authority.insecure_clone();
     env.warp(1).await;
-    let ix = env.withdraw_ix(200_001 * USDC);
+    let ix = env.withdraw_ix(290_001 * USDC);
     let e = env.send(&[ix], &[&a]).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::BelowReserve));
     env.warp(1).await;
-    let ix = env.withdraw_ix(200_000 * USDC);
+    let ix = env.withdraw_ix(290_000 * USDC);
     env.send(&[ix], &[&a]).await.unwrap();
 }
 
@@ -1006,6 +1007,7 @@ async fn close_is_two_step_fill_close_records_mark_and_index_and_drops_oi() {
     assert_eq!((m.open_accounts, m.liable_accounts), (0, 1), "no longer open interest, still liable until settled");
     // the tier stays escrowed (the helper checked conservation on every send)
     assert_eq!(env.token_balance(env.vault).await, 301_000 * USDC);
+    env.warp(1).await; // an identical transaction in the same slot would be answered from the status cache
     let e = env.fill_close(1).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::WrongStatus));
     let e = env.request_close(1, &o).await.unwrap_err();
@@ -1190,4 +1192,347 @@ async fn set_params_lowering_max_payout_mult_after_fill_does_not_change_the_sett
     env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
     assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC + p - 500_000);
     assert_eq!(env.account(1).await.status, Status::Done);
+}
+
+// ---- Task 11: forfeit, late claim, sweep ----
+
+impl Env {
+    fn oor_ix(&self, id: u64) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::MarkOutOfRange { market: self.market, account: self.account_key(id) }.to_account_metas(None),
+            data: zk::instruction::MarkOutOfRange {}.data(),
+        }
+    }
+
+    async fn mark_oor(&mut self, id: u64) -> Result<(), BanksClientError> {
+        let ix = self.oor_ix(id);
+        self.send(&[ix], &[]).await
+    }
+
+    fn forfeit_ix(&self, id: u64, keeper_usdc: Pubkey) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::Forfeit {
+                market: self.market,
+                account: self.account_key(id),
+                vault: self.vault,
+                keeper_usdc,
+                token_program: spl_token::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::Forfeit {}.data(),
+        }
+    }
+
+    async fn forfeit(&mut self, id: u64) -> Result<(), BanksClientError> {
+        let ix = self.forfeit_ix(id, self.authority_usdc);
+        self.send(&[ix], &[]).await
+    }
+
+    fn sweep_ix(&self, id: u64) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::SweepUnclaimed { market: self.market, account: self.account_key(id) }.to_account_metas(None),
+            data: zk::instruction::SweepUnclaimed {}.data(),
+        }
+    }
+
+    async fn sweep(&mut self, id: u64) -> Result<(), BanksClientError> {
+        let ix = self.sweep_ix(id);
+        self.send(&[ix], &[]).await
+    }
+
+    async fn slot(&mut self) -> u64 {
+        self.ctx.banks_client.get_root_slot().await.unwrap()
+    }
+
+    /// Moves to `slot` and posts `mark` there (so it is fresh).
+    async fn at(&mut self, slot: u64, mark: u128) {
+        let ts = self.ctx.banks_client.get_sysvar::<solana_sdk::clock::Clock>().await.unwrap().unix_timestamp;
+        self.ctx.warp_to_slot(slot).unwrap();
+        self.set_ts(ts).await; // warping must not move wall-clock time backwards
+        self.set_mark(mark).await;
+    }
+
+    async fn set_ts(&mut self, ts: i64) {
+        let mut clock: solana_sdk::clock::Clock = self.ctx.banks_client.get_sysvar().await.unwrap();
+        clock.unix_timestamp = ts;
+        self.ctx.set_sysvar(&clock);
+    }
+
+    /// Account 1 open, then marked out of range by a mark below `lo`; returns the slot it was marked at.
+    async fn open_and_out_of_range(&mut self) -> u64 {
+        self.open_for_refresh().await;
+        let lo = self.account(1).await.lo;
+        self.set_mark(lo - 1).await;
+        self.mark_oor(1).await.unwrap();
+        let since = self.account(1).await.out_of_range_since;
+        assert!(since > 0);
+        since
+    }
+}
+
+#[tokio::test]
+async fn mark_exactly_at_lo_or_hi_is_in_range_and_one_unit_outside_starts_the_clock() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    let a = env.account(1).await;
+    let (lo, hi) = (a.lo, a.hi);
+    // exactly at lo: nothing to mark, and forfeit is impossible
+    env.set_mark(lo).await;
+    env.mark_oor(1).await.unwrap();
+    assert_eq!(env.account(1).await.out_of_range_since, 0, "lo is inside the range");
+    let e = env.forfeit(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::NotOutOfRange));
+    // exactly at hi: same
+    env.set_mark(hi).await;
+    env.mark_oor(1).await.unwrap();
+    assert_eq!(env.account(1).await.out_of_range_since, 0, "hi is inside the range");
+    // one unit above hi starts the clock; anyone can mark it
+    env.warp(1).await;
+    env.set_mark(hi + 1).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    assert_eq!(since, env.slot().await.max(1));
+    // marking again does not restart the clock
+    env.warp(5).await;
+    env.set_mark(hi + 1).await;
+    env.mark_oor(1).await.unwrap();
+    assert_eq!(env.account(1).await.out_of_range_since, since);
+}
+
+#[tokio::test]
+async fn forfeit_one_slot_before_grace_fails_and_at_grace_succeeds() {
+    let mut env = setup().await;
+    // not out of range at all, clock not started
+    env.open_for_refresh().await;
+    let e = env.forfeit(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::NotOutOfRange));
+    let lo = env.account(1).await.lo;
+    env.set_mark(lo - 1).await;
+    // out of range but the clock was never started by mark_out_of_range
+    env.warp(1).await;
+    let e = env.forfeit(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::NotOutOfRange));
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    let grace = env.market().await.grace_slots;
+    assert_eq!(grace, 300);
+    env.at(since + grace - 1, lo - 1).await;
+    let e = env.forfeit(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::GraceNotElapsed));
+    env.at(since + grace, lo - 1).await;
+    let before = env.market().await;
+    let keeper0 = env.token_balance(env.authority_usdc).await;
+    env.forfeit(1).await.unwrap();
+    let (a, m) = (env.account(1).await, env.market().await);
+    assert_eq!(a.status, Status::Forfeited);
+    assert_eq!(a.close_mark_q64, lo - 1, "closed at the current mark");
+    assert_eq!(a.close_index, m.funding_index);
+    assert!(a.closed_ts > 0);
+    assert_eq!((m.open_accounts, m.liable_accounts), (0, 1));
+    assert_eq!(m.liable_payout_total, before.liable_payout_total, "still liable until settled or swept");
+    assert_eq!(m.insurance, before.insurance - USDC, "keeper reward comes out of insurance");
+    assert_eq!(env.token_balance(env.authority_usdc).await, keeper0 + USDC);
+    // not forfeitable twice, nor refreshable/closable
+    env.warp(1).await;
+    let e = env.forfeit(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+    let e = env.mark_oor(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+}
+
+#[tokio::test]
+async fn keeper_reward_is_capped_by_what_insurance_holds() {
+    let mut env = setup().await;
+    let since = env.open_and_out_of_range().await;
+    let a = env.authority.insecure_clone();
+    let mut np = test_params();
+    np.keeper_reward = 5 * USDC; // insurance only holds the 1 USDC open fee
+    let ix = env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: np }.data());
+    env.send(&[ix], &[&a]).await.unwrap();
+    let lo = env.account(1).await.lo;
+    env.at(since + 300, lo - 1).await;
+    let keeper0 = env.token_balance(env.authority_usdc).await;
+    env.forfeit(1).await.unwrap();
+    assert_eq!(env.market().await.insurance, 0);
+    assert_eq!(env.token_balance(env.authority_usdc).await, keeper0 + USDC);
+}
+
+#[tokio::test]
+async fn expiry_with_the_mark_inside_the_range_still_forfeits_after_grace() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    // mark inside, but the range has expired
+    env.advance_clock(86_400 + 1).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    assert!(since > 0, "expiry counts as out of range");
+    // back-in-range mark does not reset while the range stays expired
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64 + 1).await;
+    env.mark_oor(1).await.unwrap();
+    assert_eq!(env.account(1).await.out_of_range_since, since);
+    env.at(since + 299, TEST_MARK_Q64).await;
+    let e = env.forfeit(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::GraceNotElapsed));
+    env.at(since + 300, TEST_MARK_Q64).await;
+    env.forfeit(1).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.close_mark_q64), (Status::Forfeited, TEST_MARK_Q64));
+}
+
+#[tokio::test]
+async fn mark_returning_into_range_before_grace_resets_the_clock() {
+    let mut env = setup().await;
+    let since = env.open_and_out_of_range().await;
+    let a = env.account(1).await;
+    env.at(since + 100, a.lo).await; // back at the boundary, in range
+    env.mark_oor(1).await.unwrap();
+    assert_eq!(env.account(1).await.out_of_range_since, 0, "clock reset");
+    // would have been past grace by the old clock, but forfeit needs a fresh out-of-range mark
+    env.at(since + 300, a.lo - 1).await;
+    let e = env.forfeit(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::NotOutOfRange));
+    env.mark_oor(1).await.unwrap();
+    let since2 = env.account(1).await.out_of_range_since;
+    assert_eq!(since2, since + 300);
+    env.at(since2 + 299, a.lo - 1).await;
+    assert!(env.forfeit(1).await.is_err());
+    env.at(since2 + 300, a.lo - 1).await;
+    env.forfeit(1).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Forfeited);
+}
+
+#[tokio::test]
+async fn late_claim_pays_p_minus_close_fee_minus_penalty() {
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_win");
+    env.open_for_refresh().await;
+    // the position is forfeited at 1.1x (the settle_win close mark) because its range expired
+    env.advance_clock(86_400 + 1).await;
+    env.set_mark(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.at(since + 300, TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.forfeit(1).await.unwrap();
+    assert_eq!(env.market().await.insurance, 0);
+    let lp0 = env.market().await.lp_capital;
+    // a stranger cannot claim; the owner can, inside the claim window
+    let o = env.owner.insecure_clone();
+    env.warp(1).await;
+    env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
+    let (a, m) = (env.account(1).await, env.market().await);
+    let penalty = 1_000 * USDC * 1000 / 10_000;
+    assert_eq!((a.status, a.seq), (Status::Done, 2));
+    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC + p - 500_000 - penalty);
+    assert_eq!(m.insurance, 500_000 + penalty, "close fee and penalty go to insurance");
+    assert_eq!(m.lp_capital, lp0 + 999 * USDC - p, "LP accounting is the same as a normal close");
+    assert_eq!((m.liable_accounts, m.liable_payout_total, m.open_accounts), (0, 0, 0));
+    assert_eq!(env.token_balance(env.vault).await, m.lp_capital + m.insurance);
+}
+
+#[tokio::test]
+async fn late_claim_penalty_is_bounded_by_the_payout() {
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_loss_zero");
+    assert_eq!(p, 0);
+    env.open_for_refresh().await;
+    env.advance_clock(86_400 + 1).await;
+    env.set_mark(TEST_MARK_Q64 / 2).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.at(since + 300, TEST_MARK_Q64 / 2).await;
+    env.forfeit(1).await.unwrap();
+    let lp0 = env.market().await.lp_capital;
+    let o = env.owner.insecure_clone();
+    env.warp(1).await;
+    env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
+    let m = env.market().await;
+    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC);
+    assert_eq!((m.insurance, m.lp_capital), (0, lp0 + 999 * USDC), "nothing to take from a zero payout");
+}
+
+#[tokio::test]
+async fn claim_after_the_window_fails_and_sweep_credits_lp_once() {
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_win");
+    env.open_for_refresh().await;
+    env.advance_clock(86_400 + 1).await;
+    env.set_mark(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.at(since + 300, TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.forfeit(1).await.unwrap();
+    let closed_ts = env.account(1).await.closed_ts;
+    let window = env.market().await.claim_window_secs;
+    // inside the window sweep is refused
+    env.warp(1).await;
+    let e = env.sweep(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::ClaimWindowOpen));
+    // exactly at the end of the window sweep is still refused (the owner can still claim)
+    let sl = env.slot().await;
+    env.at(sl + 1, TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.set_ts(closed_ts + window).await;
+    let e = env.sweep(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::ClaimWindowOpen));
+    // one second later: claim fails, sweep works
+    env.warp(1).await;
+    env.set_ts(closed_ts + window + 1).await;
+    let o = env.owner.insecure_clone();
+    let e = env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::ClaimWindowClosed));
+    let m0 = env.market().await;
+    let bal = env.token_balance(env.owner_usdc).await;
+    env.sweep(1).await.unwrap();
+    let (a, m) = (env.account(1).await, env.market().await);
+    assert_eq!(a.status, Status::Done);
+    assert_eq!(m.lp_capital, m0.lp_capital + a.collateral, "the swept collateral goes to LP");
+    assert_eq!((m.liable_accounts, m.liable_payout_total, m.open_accounts), (0, 0, 0));
+    assert_eq!(m.insurance, m0.insurance);
+    assert_eq!(env.token_balance(env.owner_usdc).await, bal, "the owner gets nothing");
+    // the second sweep, and a claim after the sweep, fail
+    env.warp(1).await;
+    env.set_ts(closed_ts + window + 2).await;
+    let e = env.sweep(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+    assert_eq!(env.market().await.lp_capital, m.lp_capital);
+    let e = env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+}
+
+#[tokio::test]
+async fn sweep_refuses_accounts_that_are_not_forfeited() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    let e = env.sweep(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+    env.advance_clock(100_000_000).await;
+    env.warp(1).await;
+    let e = env.sweep(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus), "an open position is never swept");
+}
+
+#[tokio::test]
+async fn lowering_max_payout_mult_does_not_free_capital_owed_to_an_open_position() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    let m = env.market().await;
+    assert_eq!(m.liable_payout_total, 1_000 * USDC as u128 * 10, "tier x the account's own cap multiple");
+    let a = env.authority.insecure_clone();
+    let mut np = test_params();
+    np.max_payout_mult = 1;
+    let ix = env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: np }.data());
+    env.send(&[ix], &[&a]).await.unwrap();
+    assert_eq!(env.market().await.liable_payout_total, 1_000 * USDC as u128 * 10, "unchanged by set_params");
+    // lp 300,000; owed up to 10,000 on the open position: only 290,000 may leave
+    env.warp(1).await;
+    let ix = env.withdraw_ix(290_001 * USDC);
+    let e = env.send(&[ix], &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BelowReserve));
+    env.warp(1).await;
+    let ix = env.withdraw_ix(290_000 * USDC);
+    env.send(&[ix], &[&a]).await.unwrap();
 }

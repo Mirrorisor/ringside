@@ -131,6 +131,9 @@ pub struct ZkMarket {
     pub open_accounts: u32,
     /// Accounts holding an unsettled escrow (every status except `Done`); sizes the payout reserve (Ruling R4).
     pub liable_accounts: u32,
+    /// Sum over non-Done accounts of `tier x the account's own max_payout_mult` (Ruling R6): the exact
+    /// amount the LP must keep for payouts, immune to later `set_params`.
+    pub liable_payout_total: u128,
     pub min_private_positions: u32,
     pub oi_insurance_mult_bps: u16,
     /// Bumped by every `set_params`; bound into every proof so old proofs die with old parameters.
@@ -141,6 +144,13 @@ pub struct ZkMarket {
 }
 
 impl ZkMarket {
+    /// An account became `Done`: its escrow no longer needs a payout reserve (Rulings R4, R6).
+    pub fn release(&mut self, liability: u128) -> Result<()> {
+        self.liable_accounts = self.liable_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
+        self.liable_payout_total = self.liable_payout_total.checked_sub(liability).ok_or(ZkError::Overflow)?;
+        Ok(())
+    }
+
     pub fn apply(&mut self, p: &MarketParams) {
         self.price_source = p.price_source;
         self.max_mark_age_slots = p.max_mark_age_slots;
@@ -203,6 +213,14 @@ pub enum ZkError {
     WrongStatus,
     #[msg("fill delay has not passed")]
     FillTooEarly,
+    #[msg("the position is in range and unexpired, or its out-of-range clock is not running")]
+    NotOutOfRange,
+    #[msg("the grace period has not elapsed")]
+    GraceNotElapsed,
+    #[msg("the claim window for this forfeited position is over")]
+    ClaimWindowClosed,
+    #[msg("the claim window is still open")]
+    ClaimWindowOpen,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -236,10 +254,22 @@ pub fn fmax(m: &ZkMarket) -> u128 {
     m.max_rate_per_hour * (m.range_lifetime_secs.max(0) as u128) / 3600
 }
 
-/// Payout reserve: every account with an unsettled escrow could win its tier's maximum payout.
+/// Payout reserve: every account with an unsettled escrow could win its tier times the cap multiple it
+/// opened under; summed per account so a later `set_params` cannot free that capital (Ruling R6).
 pub fn reserve(m: &ZkMarket) -> u128 {
-    let max_tier = m.tiers.iter().copied().max().unwrap_or(0) as u128;
-    (m.liable_accounts as u128) * max_tier * (m.max_payout_mult as u128)
+    m.liable_payout_total
+}
+
+impl ZkAccount {
+    /// What this account can at most be paid: its tier (collateral plus open fee) times its own cap multiple.
+    pub fn max_liability(&self) -> u128 {
+        (self.collateral as u128 + self.open_fee_paid as u128) * (self.max_payout_mult as u128)
+    }
+
+    /// Out of range now: mark below `lo` or above `hi` (the edges are inside), or the range has expired.
+    pub fn out_of_range(&self, mark: u128, now: i64) -> bool {
+        mark < self.lo || mark > self.hi || now > self.range_expiry
+    }
 }
 
 /// Whether `[lo, hi]` is one of the market's grid ranges around `mark`: `hi/lo` equals the
@@ -406,7 +436,7 @@ mod tests {
         let mut m = market(PriceSource::Authority);
         m.tiers = [100, 1000, 10_000];
         m.max_payout_mult = 10;
-        m.liable_accounts = 3;
+        m.liable_payout_total = 300_000;
         assert_eq!(reserve(&m), 300_000);
         m.max_rate_per_hour = 100_000_000;
         m.range_lifetime_secs = 86_400;
