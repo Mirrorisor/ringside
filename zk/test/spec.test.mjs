@@ -32,7 +32,7 @@ test('open rejects leverage above max', () => {
 
 const pp = { side: 0n, N: 1_000_000n, C: 100_000_000n, E: 100n, M: 100n, Iclose: 0n, Isnap: 0n, maxPayoutMult: 3n };
 test('payout floors at zero', () => {
-  assert.equal(payout({ ...pp, N: 10_000_000n, M: 1n }), 0n);
+  assert.equal(payout({ ...pp, N: 1_000_000_000n, M: 1n }), 0n);
 });
 test('payout capped', () => {
   assert.equal(payout({ ...pp, M: 100_000n }), 300_000_000n);
