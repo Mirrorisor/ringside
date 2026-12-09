@@ -181,6 +181,7 @@ pub mod ringside_zk_perps {
         a.collateral = collateral;
         a.open_fee_paid = m.open_fee;
         a.params_version = m.params_version;
+        a.max_payout_mult = m.max_payout_mult;
         a.entry_q64 = 0;
         a.funding_snapshot = 0;
         a.lo = lo;
@@ -239,6 +240,7 @@ pub mod ringside_zk_perps {
         if provable {
             let mark = mark.unwrap_or_default();
             a.entry_q64 = mark;
+            a.max_payout_mult = m.max_payout_mult;
             a.funding_snapshot = m.funding_index;
             a.range_expiry = clock.unix_timestamp.checked_add(m.range_lifetime_secs).ok_or(ZkError::Overflow)?;
             a.out_of_range_since = 0;
@@ -347,12 +349,12 @@ pub mod ringside_zk_perps {
             i_snap: a.funding_snapshot,
             i_close: a.close_index,
             p,
-            max_payout_mult: m.max_payout_mult,
+            max_payout_mult: a.max_payout_mult,
             account: &a.key(),
             owner: &ctx.accounts.owner.key(),
             dest: &ctx.accounts.dest.key(),
             seq: a.seq,
-            params_version: m.params_version,
+            params_version: a.params_version,
         });
         verify(&vk::SETTLE_VK, &proof, &inputs)?;
 

@@ -1168,3 +1168,26 @@ fn fixture_key(name: &str, key: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
     v["meta"]["keys"][key].as_str().unwrap().to_string()
 }
+
+#[tokio::test]
+async fn set_params_lowering_max_payout_mult_after_fill_does_not_change_the_settle_cap() {
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_win");
+    env.open_for_refresh().await;
+    assert_eq!(env.account(1).await.max_payout_mult, 10);
+    let a = env.authority.insecure_clone();
+    let mut np = test_params();
+    np.max_payout_mult = 1; // would cap the win at C and change the proof's public input
+    let ix = env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: np }.data());
+    env.send(&[ix], &[&a]).await.unwrap();
+    assert_eq!(env.market().await.params_version, 2);
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.fill_close(1).await.unwrap();
+    assert_eq!(env.account(1).await.max_payout_mult, 10, "the cap in force at the fill");
+    env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
+    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC + p - 500_000);
+    assert_eq!(env.account(1).await.status, Status::Done);
+}

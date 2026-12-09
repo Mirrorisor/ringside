@@ -1485,6 +1485,14 @@
             "type": "u32"
           },
           {
+            "name": "max_payout_mult",
+            "docs": [
+              "The payout cap multiple in force when the position opened (snapshotted at `fill_open`, never",
+              "changed by `refresh`); settle binds this, so later `set_params` cannot cut a winner's payout."
+            ],
+            "type": "u16"
+          },
+          {
             "name": "entry_q64",
             "type": "u128"
           },

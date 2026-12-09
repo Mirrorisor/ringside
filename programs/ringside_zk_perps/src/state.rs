@@ -73,6 +73,9 @@ pub struct ZkAccount {
     pub open_fee_paid: u64,
     /// `params_version` the open proof was made under; a fill under other parameters refunds.
     pub params_version: u32,
+    /// The payout cap multiple in force when the position opened (snapshotted at `fill_open`, never
+    /// changed by `refresh`); settle binds this, so later `set_params` cannot cut a winner's payout.
+    pub max_payout_mult: u16,
     pub entry_q64: u128,
     pub funding_snapshot: u128,
     pub lo: u128,
