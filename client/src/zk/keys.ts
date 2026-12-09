@@ -1,0 +1,42 @@
+import { PublicKey } from "@solana/web3.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { FIELD_P, bytesToBigBE, poseidon } from "./field.js";
+
+const enc = new TextEncoder();
+
+export function signInMessage(programId: PublicKey, cluster: "devnet" | "mainnet"): Uint8Array {
+  return enc.encode(
+    `Ringside private positions v1\nprogram: ${programId.toBase58()}\ncluster: ${cluster}\n` +
+      `This signature unlocks your private positions. Only sign it on a Ringside page.`,
+  );
+}
+
+function tagged(tag: string, seed: Uint8Array): Uint8Array {
+  const t = enc.encode(tag);
+  const buf = new Uint8Array(t.length + seed.length);
+  buf.set(t, 0);
+  buf.set(seed, t.length);
+  return sha256(buf);
+}
+
+/** Never log or transmit the result. */
+export async function deriveKeys(signature: Uint8Array): Promise<{ masterSecret: bigint; memoKey: Uint8Array }> {
+  const seed = sha256(signature);
+  return {
+    masterSecret: bytesToBigBE(tagged("ringside-zk-master", seed)) % FIELD_P,
+    memoKey: tagged("ringside-zk-memo", seed),
+  };
+}
+
+/** Same encoding as zk/spec/encode.mjs: big-endian 128-bit halves (hi = first 16 bytes). */
+export function splitKey(key: PublicKey): [bigint, bigint] {
+  const b = key.toBytes();
+  return [bytesToBigBE(b.slice(0, 16)), bytesToBigBE(b.slice(16))];
+}
+
+export async function positionSecrets(masterSecret: bigint, account: PublicKey): Promise<{ posSecret: bigint; salt: bigint }> {
+  const [hi, lo] = splitKey(account);
+  const posSecret = await poseidon([masterSecret, hi, lo]);
+  const salt = await poseidon([posSecret, 1n]);
+  return { posSecret, salt };
+}
