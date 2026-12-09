@@ -58,6 +58,15 @@ const arciumAccs = (name: string, off: anchor.BN) => ({
 });
 const CIRCUITS = ["init_book", "init_account", "deposit", "withdraw", "open_position", "close_position", "liquidate", "refresh_view", "lp_withdraw_check"];
 
+// Encryption via the clean-room Apache-2.0 client (origin/grok/crypto-client, packages/ringside-crypto), ESM.
+// Build it once (npm ci && npm run build) and point RINGSIDE_CRYPTO at dist/index.js. Falls back to @arcium-hq/client.
+let RC: any = null;
+const esmImport = new Function("s", "return import(s)") as (s: string) => Promise<any>;
+async function loadCrypto() {
+  const p = process.env.RINGSIDE_CRYPTO || "/workspace/ringside-private-tools/ringside-crypto/dist/index.js";
+  try { RC = await esmImport(p); rec({ op: "crypto", lib: "@ringside/crypto (clean-room)", path: p }); } catch (e: any) { rec({ op: "crypto", lib: "@arcium-hq/client (fallback)", err: String(e).slice(0, 120) }); }
+}
+const newKey = () => { if (RC) { const k = RC.generateKeyPair(); return { sk: k.secretKey, pk: k.publicKey }; } const sk = x25519.utils.randomSecretKey(); return { sk, pk: x25519.getPublicKey(sk) }; };
 let MXE_PK: Uint8Array;
 let mint: PK;
 const fetchM = () => program.account.privMarket.fetch(marketPda());
@@ -77,7 +86,7 @@ async function mpc(label: string, circuit: string, signer: anchor.web3.Keypair, 
   const off = new anchor.BN(randomBytes(8), "hex");
   const b0 = await conn.getBalance(signer.publicKey);
   const t0 = Date.now();
-  const qsig: string = await build(off).signers([signer]).rpc({ commitment: "confirmed" });
+  const qsig: string = await build(off).preInstructions([anchor.web3.ComputeBudgetProgram.setComputeUnitLimit({ units: 600_000 })]).signers([signer]).rpc({ commitment: "confirmed" });
   const t1 = Date.now();
   let csig: string | null = null, timedOut = false;
   try { csig = await awaitComputationFinalization(provider, off, PID, "confirmed", timeoutMs); } catch (e) { timedOut = true; }
@@ -114,13 +123,14 @@ async function mpc(label: string, circuit: string, signer: anchor.web3.Keypair, 
 function opDone(r: any) { return r.ev.find((e: any) => e.name === "OpDone")?.data; }
 
 class Trader {
-  kp = Keypair.generate(); id = BigInt("0x" + randomBytes(8).toString("hex")); viewSk = x25519.utils.randomSecretKey();
-  viewPk = x25519.getPublicKey(this.viewSk); token!: PK; acct!: PK;
-  constructor(public name: string) { this.acct = acctPda(this.kp.publicKey, this.id); }
+  kp = Keypair.generate(); id = BigInt("0x" + randomBytes(8).toString("hex")); viewSk!: Uint8Array; viewPk!: Uint8Array; token!: PK; acct!: PK;
+  constructor(public name: string) { this.acct = acctPda(this.kp.publicKey, this.id); const k = newKey(); this.viewSk = k.sk; this.viewPk = k.pk; }
   async view() {
     const a = await fetchA(this.acct);
-    const cipher = new RescueCipher(x25519.getSharedSecret(this.viewSk, MXE_PK));
-    const v = cipher.decrypt(a.viewCt.map((x: number[]) => x), le(BigInt(a.viewNonce.toString()), 16));
+    const nonce = le(BigInt(a.viewNonce.toString()), 16);
+    const v: bigint[] = RC
+      ? RC.openV1({ mxePublicKey: MXE_PK, clientSecretKey: this.viewSk, nonce, ciphertexts: a.viewCt.map((x: number[]) => Uint8Array.from(x)) })
+      : new RescueCipher(x25519.getSharedSecret(this.viewSk, MXE_PK)).decrypt(a.viewCt, nonce);
     return { free: fdec(v[0]), pos: fdec(v[1]), collateral: fdec(v[2]), salt: v[3], a };
   }
 }
@@ -165,10 +175,15 @@ async function openPos(t: Trader, side: 0 | 1, qty: bigint, col: bigint, badBind
   const seq = BigInt(a.seq.toString());
   let binding = bindingTag(marketPda(), t.acct, t.kp.publicKey, seq);
   if (badBinding) binding ^= 1n;
-  const sk = x25519.utils.randomSecretKey(); const pk = x25519.getPublicKey(sk); // fresh key per order
-  const cipher = new RescueCipher(x25519.getSharedSecret(sk, MXE_PK));
-  const nonceB = randomBytes(16); const nonce = deserializeLE(nonceB);
-  const ct = cipher.encrypt([BigInt(side), qty, col, binding], nonceB);
+  let pk: Uint8Array, nonce: bigint, ct: number[][];
+  if (RC) { // fresh ephemeral key per order, wiped after sealing
+    const args = RC.toArciumArgs(RC.sealV1({ mxePublicKey: MXE_PK, plaintext: [RC.toField.u8(side), RC.toField.u64(qty), RC.toField.u64(col), RC.toField.u128(binding)] }));
+    pk = Uint8Array.from(args.publicKey); nonce = args.nonce; ct = args.ciphertexts;
+  } else {
+    const sk = x25519.utils.randomSecretKey(); pk = x25519.getPublicKey(sk);
+    const nonceB = randomBytes(16); nonce = deserializeLE(nonceB);
+    ct = new RescueCipher(x25519.getSharedSecret(sk, MXE_PK)).encrypt([BigInt(side), qty, col, binding], nonceB);
+  }
   return mpc(`open_position:${t.name}${badBinding ? ":bad_binding" : ""}`, "open_position", t.kp, (off) => program.methods.openPosition(off, Array.from(pk), bn(nonce), ct.map((x: any) => Array.from(x)))
     .accountsPartial({ ...mkAccs(t)(off, "open_position"), nonceGuard: noncePda(pk, nonce) }));
 }
@@ -236,7 +251,7 @@ async function core(lp: { token: PK }, traders: { A: Trader; B: Trader; C: Trade
   await program.methods.claim().accounts({ owner: B.kp.publicKey, market: marketPda(), account: B.acct, vault: vaultPda(), dest: B.token, tokenProgram: TOKEN_PROGRAM_ID }).signers([B.kp]).rpc();
   check(opDone(wb)?.ok === true && (await getAccount(conn, B.token)).amount - b0 === 79n * USDC, "B withdraws 79 USDC of winnings");
   // refresh_view to a new key (owner key rotation)
-  const nsk = x25519.utils.randomSecretKey(); const npk = x25519.getPublicKey(nsk);
+  const nk = newKey(); const nsk = nk.sk; const npk = nk.pk;
   const rv = await mpc("refresh_view:B", "refresh_view", B.kp, (off) => program.methods.refreshView(off, Array.from(npk)).accountsPartial(mkAccs(B)(off, "refresh_view")));
   B.viewSk = nsk; B.viewPk = npk;
   check(opDone(rv)?.ok === true && (await B.view()).free === expectB - 79n * USDC * S, "refresh_view re-encrypts to a new key");
@@ -264,7 +279,7 @@ async function stall(lp: { token: PK }, traders: { A: Trader; B: Trader; C: Trad
   const before = await C.view();
   const off = new anchor.BN(randomBytes(8), "hex");
   const qs = await conn.getSlot();
-  await program.methods.deposit(off, bn(1n * USDC)).accountsPartial({ ...mkAccs(C)(off, "deposit"), payerToken: C.token, vault: vaultPda(), tokenProgram: TOKEN_PROGRAM_ID }).signers([C.kp]).rpc();
+  await program.methods.deposit(off, bn(1n * USDC)).accountsPartial({ ...mkAccs(C)(off, "deposit"), payerToken: C.token, vault: vaultPda(), tokenProgram: TOKEN_PROGRAM_ID }).preInstructions([anchor.web3.ComputeBudgetProgram.setComputeUnitLimit({ units: 600_000 })]).signers([C.kp]).rpc();
   rec({ op: "queued_during_stall", slot: qs });
   let busyErr = "";
   try { await openPos(B, 0, 1000n, 1n * USDC); } catch (e: any) { busyErr = String(e).includes("Busy") ? "Busy" : String(e).slice(0, 120); }
@@ -306,6 +321,7 @@ async function stall(lp: { token: PK }, traders: { A: Trader; B: Trader; C: Trad
 
 (async () => {
   const phase = process.argv[2] || "all";
+  await loadCrypto();
   rec({ op: "start", program: PID, market: MARKET_ID, rpc: conn.rpcEndpoint, phase });
   for (let i = 0; i < 120 && !MXE_PK; i++) { try { const k = await getMXEPublicKey(provider, PID); if (k) MXE_PK = k; } catch {} if (!MXE_PK) await sleep(1000); }
   if (!MXE_PK) throw new Error("no MXE key");
