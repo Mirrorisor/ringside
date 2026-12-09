@@ -32,6 +32,10 @@ pub struct MarketParams {
     pub grace_slots: u64,
     pub fill_delay_slots: u64,
     pub claim_window_secs: i64,
+    /// How long after a clean close the owner can still `settle` before anyone may sweep the escrow to the LP.
+    pub settle_window_secs: i64,
+    /// The public price band around the mark at request: `[mark*(1e4-band_bps)/1e4, mark*(1e4+band_bps)/1e4]`.
+    pub band_bps: u16,
     pub maint_bps: u16,
     pub max_lev: u16,
     pub max_notional: u64,
@@ -81,6 +85,7 @@ pub struct ZkAccount {
     pub close_fee: u64,
     pub forfeit_penalty_bps: u16,
     pub claim_window_secs: i64,
+    pub settle_window_secs: i64,
     pub grace_slots: u64,
     pub entry_q64: u128,
     pub funding_snapshot: u128,
@@ -89,6 +94,9 @@ pub struct ZkAccount {
     pub range_expiry: i64,
     /// 0 = in range.
     pub out_of_range_since: u64,
+    /// Price-source slot of the last out-of-range observation (`mark_out_of_range`); `forfeit` needs the
+    /// observation to be continuous (no gap longer than `max_mark_age_slots`).
+    pub oor_price_slot: u64,
     pub seq: u64,
     pub status: Status,
     pub band_lo: u128,
@@ -122,6 +130,8 @@ pub struct ZkMarket {
     pub grace_slots: u64,
     pub fill_delay_slots: u64,
     pub claim_window_secs: i64,
+    pub settle_window_secs: i64,
+    pub band_bps: u16,
     pub maint_bps: u16,
     pub max_lev: u16,
     pub max_notional: u64,
@@ -133,13 +143,16 @@ pub struct ZkMarket {
     pub forfeit_penalty_bps: u16,
     pub lp_capital: u64,
     pub insurance: u64,
-    /// Accounts counted for the OI cap and `private_ok`: status `Open` (or later, until `Done`).
+    /// Accounts counted for `private_ok`: status `Open` or `PendingClose` (decremented at `fill_close` and
+    /// `forfeit`; `PrivateOk` is emitted on every change).
     pub open_accounts: u32,
     /// Accounts holding an unsettled escrow (every status except `Done`); sizes the payout reserve (Ruling R4).
     pub liable_accounts: u32,
     /// Sum over non-Done accounts of `tier x the account's own max_payout_mult` (Ruling R6): the exact
     /// amount the LP must keep for payouts, immune to later `set_params`.
     pub liable_payout_total: u128,
+    /// Sum over non-Done accounts of their tier: the OI cap bounds `liable_tier_total x max_lev`.
+    pub liable_tier_total: u128,
     pub min_private_positions: u32,
     pub oi_insurance_mult_bps: u16,
     /// Bumped by every `set_params`; bound into every proof so old proofs die with old parameters.
@@ -151,8 +164,9 @@ pub struct ZkMarket {
 
 impl ZkMarket {
     /// An account became `Done`: its escrow no longer needs a payout reserve (Rulings R4, R6).
-    pub fn release(&mut self, liability: u128) -> Result<()> {
+    pub fn release(&mut self, liability: u128, tier: u128) -> Result<()> {
         self.liable_accounts = self.liable_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
+        self.liable_tier_total = self.liable_tier_total.checked_sub(tier).ok_or(ZkError::Overflow)?;
         self.liable_payout_total = self.liable_payout_total.checked_sub(liability).ok_or(ZkError::Overflow)?;
         Ok(())
     }
@@ -167,6 +181,8 @@ impl ZkMarket {
         self.grace_slots = p.grace_slots;
         self.fill_delay_slots = p.fill_delay_slots;
         self.claim_window_secs = p.claim_window_secs;
+        self.settle_window_secs = p.settle_window_secs;
+        self.band_bps = p.band_bps;
         self.maint_bps = p.maint_bps;
         self.max_lev = p.max_lev;
         self.max_notional = p.max_notional;
@@ -227,6 +243,12 @@ pub enum ZkError {
     ClaimWindowClosed,
     #[msg("the claim window is still open")]
     ClaimWindowOpen,
+    #[msg("the price source cannot be changed after the market is created")]
+    PriceSourceImmutable,
+    #[msg("max_rate_per_hour cannot be raised while positions are open")]
+    RateRaiseWithOpenPositions,
+    #[msg("the price was observed before the request; wait for a newer one")]
+    PriceNotNewer,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -273,14 +295,21 @@ impl ZkAccount {
     }
 
     /// Out of range now: mark below `lo` or above `hi` (the edges are inside), or the range has expired.
-    pub fn out_of_range(&self, mark: u128, now: i64) -> bool {
-        mark < self.lo || mark > self.hi || now > self.range_expiry
+    /// A position proven under older parameters counts as out of range too: its proof budgeted the old
+    /// funding headroom, so the grace clock starts and a `refresh` re-proves it under the current ones.
+    pub fn out_of_range(&self, mark: u128, now: i64, params_version: u32) -> bool {
+        mark < self.lo || mark > self.hi || now > self.range_expiry || self.params_version != params_version
+    }
+
+    /// The tier this account escrowed (collateral plus open fee).
+    pub fn tier(&self) -> u128 {
+        self.collateral as u128 + self.open_fee_paid as u128
     }
 }
 
 /// Whether `[lo, hi]` is one of the market's grid ranges around `mark`: `hi/lo` equals the
 /// `(1e4+w)/(1e4-w)` ratio of some width `w` within 1 bps, `mark` is inside, and the centre is within
-/// 25% of the half-width of `mark`. Order (`lo <= hi`) is enforced here too (circuits do not).
+/// 5% of the half-width of `mark`. Order (`lo <= hi`) is enforced here too (circuits do not).
 pub fn range_on_grid(m: &ZkMarket, lo: u128, hi: u128, mark: u128) -> bool {
     if lo < 1 || lo > hi || hi >= (1u128 << PRICE_BITS) || mark < lo || mark > hi {
         return false;
@@ -295,11 +324,11 @@ pub fn range_on_grid(m: &ZkMarket, lo: u128, hi: u128, mark: u128) -> bool {
         let want = (10_000 + w) * 10_000 / (10_000 - w);
         ratio.abs_diff(want) <= 1
     });
-    // centre within 25% of the half-width: |(lo+hi)/2 - mark| <= (hi-lo)/2 / 4, doubled to stay in integers
+    // centre within 5% of the half-width: |(lo+hi)/2 - mark| <= (hi-lo)/2 / 20, doubled to stay in integers
     let twice_centre = lo + hi;
     let twice_mark = mark * 2;
     let off = twice_centre.abs_diff(twice_mark);
-    ok_width && off * 4 <= hi - lo
+    ok_width && off * 20 <= hi - lo
 }
 
 fn check_fresh(slot: u64, price_slot: u64, max_age: u64) -> Result<()> {
@@ -308,11 +337,11 @@ fn check_fresh(slot: u64, price_slot: u64, max_age: u64) -> Result<()> {
     Ok(())
 }
 
-/// The current mark price (Q64), `1 <= mark < 2^96`.
+/// The current mark price (Q64), `1 <= mark < 2^96`, and the slot the price source observed it at.
 /// - `PerpsMarket(key)`: `rem[0]` must be that account, owned by the perps program and a perps `Market`;
 ///   mark = its `band_anchor_q64`, at most `max_mark_age_slots` old.
 /// - `Authority`: the stored mark, same freshness.
-pub fn current_mark(market: &ZkMarket, rem: &[AccountInfo], slot: u64) -> Result<u128> {
+pub fn current_mark(market: &ZkMarket, rem: &[AccountInfo], slot: u64) -> Result<(u128, u64)> {
     let (mark, price_slot) = match market.price_source {
         PriceSource::Authority => (market.mark_q64, market.mark_slot),
         PriceSource::PerpsMarket(key) => {
@@ -325,7 +354,7 @@ pub fn current_mark(market: &ZkMarket, rem: &[AccountInfo], slot: u64) -> Result
     };
     check_fresh(slot, price_slot, market.max_mark_age_slots)?;
     require!(mark >= 1 && mark < (1u128 << PRICE_BITS), ZkError::BadMark);
-    Ok(mark)
+    Ok((mark, price_slot))
 }
 
 /// Rejects parameters the circuits or the accounting cannot represent.
@@ -334,7 +363,8 @@ pub fn validate_params(p: &MarketParams) -> Result<()> {
     let bps = 1u16 << BPS_BITS;
     let min_tier = p.tiers.iter().copied().min().unwrap_or(0);
     require!(p.tiers.iter().all(|t| *t >= 1 && *t < amt), ZkError::BadParams);
-    require!(p.range_widths_bps.iter().all(|w| *w >= 1 && *w < bps), ZkError::BadParams);
+    require!(p.range_widths_bps.iter().all(|w| *w >= 1 && *w < 10_000), ZkError::BadParams);
+    require!(p.band_bps >= 1 && p.band_bps < 10_000, ZkError::BadParams);
     require!(p.maint_bps >= 1 && p.maint_bps < bps, ZkError::BadParams);
     require!(p.max_lev >= 1 && p.max_lev <= MAX_LEV_LIMIT, ZkError::BadParams);
     require!(p.max_notional >= 1 && p.max_notional < amt, ZkError::BadParams);
@@ -342,8 +372,18 @@ pub fn validate_params(p: &MarketParams) -> Result<()> {
     require!(p.open_fee < min_tier && p.close_fee < min_tier && p.keeper_reward < min_tier, ZkError::BadParams);
     require!(p.forfeit_penalty_bps <= 10_000, ZkError::BadParams);
     require!(p.rate_per_hour <= p.max_rate_per_hour, ZkError::BadParams);
-    require!(p.range_lifetime_secs > 0 && p.claim_window_secs > 0, ZkError::BadParams);
+    require!(p.range_lifetime_secs > 0 && p.claim_window_secs > 0 && p.settle_window_secs > 0, ZkError::BadParams);
     require!(p.max_mark_age_slots >= 1, ZkError::BadParams);
+    require!(p.oi_insurance_mult_bps >= 1 && p.grace_slots >= 1 && p.fill_delay_slots >= 1, ZkError::BadParams);
+    match p.price_source {
+        // The perps anchor moves once per TWAP window, so a shorter freshness bound would reject it most of the time.
+        PriceSource::PerpsMarket(_) => require!(p.max_mark_age_slots >= ringside_perps::TWAP_WINDOW_SLOTS, ZkError::BadParams),
+        // An authority mark can only be posted by `set_mark`, which exists in devnet builds only.
+        #[cfg(not(any(feature = "devnet", test)))]
+        PriceSource::Authority => return err!(ZkError::BadParams),
+        #[cfg(any(feature = "devnet", test))]
+        PriceSource::Authority => {}
+    }
     let f = p.max_rate_per_hour.checked_mul(p.range_lifetime_secs as u128).ok_or(ZkError::BadParams)? / 3600;
     require!(f < (1u128 << INDEX_BITS), ZkError::BadParams);
     Ok(())
@@ -388,7 +428,7 @@ mod tests {
         let mut m = market(PriceSource::Authority);
         m.mark_q64 = 1u128 << 64;
         m.mark_slot = 1000;
-        assert_eq!(current_mark(&m, &[], 1150).unwrap(), 1u128 << 64);
+        assert_eq!(current_mark(&m, &[], 1150).unwrap(), (1u128 << 64, 1000));
         assert!(current_mark(&m, &[], 1151).is_err(), "one slot too old");
         assert!(current_mark(&m, &[], 999).is_err(), "mark from the future");
         m.mark_q64 = 0;
@@ -402,7 +442,7 @@ mod tests {
         let key = Pubkey::new_unique();
         let m = market(PriceSource::PerpsMarket(key));
         let ok = with_perps(key, ringside_perps::ID, 5 << 64, 2000, |rem| current_mark(&m, rem, 2150));
-        assert_eq!(ok.unwrap(), 5u128 << 64);
+        assert_eq!(ok.unwrap(), (5u128 << 64, 2000));
         assert!(with_perps(key, ringside_perps::ID, 5 << 64, 2000, |rem| current_mark(&m, rem, 2151)).is_err());
         assert!(with_perps(Pubkey::new_unique(), ringside_perps::ID, 5 << 64, 2000, |rem| current_mark(&m, rem, 2000)).is_err(), "wrong key");
         assert!(with_perps(key, Pubkey::new_unique(), 5 << 64, 2000, |rem| current_mark(&m, rem, 2000)).is_err(), "wrong owner");
@@ -431,10 +471,36 @@ mod tests {
         assert!(!range_on_grid(&m, hi, lo, mark), "reversed");
         assert!(!range_on_grid(&m, lo, hi, hi + 1), "mark above");
         assert!(!range_on_grid(&m, lo, hi, lo - 1), "mark below");
-        // mark near the edge: inside but off-centre by more than 25% of the half-width
+        // mark near the edge: inside but off-centre by more than 5% of the half-width
         assert!(!range_on_grid(&m, lo, hi, lo + (hi - lo) / 20));
-        assert!(range_on_grid(&m, lo, hi, mark + (hi - lo) / 10));
+        assert!(range_on_grid(&m, lo, hi, mark + (hi - lo) / 50));
+        assert!(!range_on_grid(&m, lo, hi, mark + (hi - lo) / 10), "centre off by more than 5% of the half-width");
         assert!(!range_on_grid(&m, 0, hi, mark));
+    }
+
+    #[test]
+    fn validate_params_lower_bounds_and_source_rules() {
+        let ok = crate::testing::test_params();
+        validate_params(&ok).unwrap();
+        let bad = |f: &dyn Fn(&mut MarketParams)| {
+            let mut p = ok;
+            f(&mut p);
+            assert!(validate_params(&p).is_err());
+        };
+        bad(&|p| p.range_widths_bps[2] = 10_000);
+        bad(&|p| p.oi_insurance_mult_bps = 0);
+        bad(&|p| p.grace_slots = 0);
+        bad(&|p| p.fill_delay_slots = 0);
+        bad(&|p| p.settle_window_secs = 0);
+        bad(&|p| p.band_bps = 0);
+        bad(&|p| p.band_bps = 10_000);
+        // a perps source needs a freshness bound of at least one TWAP window
+        let mut p = ok;
+        p.price_source = PriceSource::PerpsMarket(Pubkey::new_unique());
+        p.max_mark_age_slots = ringside_perps::TWAP_WINDOW_SLOTS - 1;
+        assert!(validate_params(&p).is_err());
+        p.max_mark_age_slots = ringside_perps::TWAP_WINDOW_SLOTS;
+        validate_params(&p).unwrap();
     }
 
     #[test]

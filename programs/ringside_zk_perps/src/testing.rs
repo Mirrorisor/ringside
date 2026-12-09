@@ -13,6 +13,8 @@ pub fn test_params() -> MarketParams {
         grace_slots: 300,
         fill_delay_slots: 10,
         claim_window_secs: 604_800,
+        settle_window_secs: 2_592_000,
+        band_bps: 100,
         maint_bps: 1000,
         max_lev: 5,
         max_notional: 50_000_000_000,
@@ -52,6 +54,8 @@ mod tests {
         assert_eq!(t.grace_slots as u128, s("graceSlots"));
         assert_eq!(t.fill_delay_slots as u128, s("fillDelaySlots"));
         assert_eq!(t.claim_window_secs as u128, s("claimWindowSecs"));
+        assert_eq!(t.settle_window_secs as u128, s("settleWindowSecs"));
+        assert_eq!(t.band_bps as u128, s("bandBps"));
         assert_eq!(t.maint_bps as u128, s("maintBps"));
         assert_eq!(t.max_lev as u128, s("maxLev"));
         assert_eq!(t.max_notional as u128, s("maxNotional"));

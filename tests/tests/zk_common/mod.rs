@@ -508,6 +508,21 @@ impl Env {
         self.ctx.set_sysvar(&clock);
     }
 
+    /// Moves to `slot` the way a keeper would while an out-of-range position waits out its grace: a fresh
+    /// mark and a `mark_out_of_range` call at least every 100 slots (the freshness bound is 150), then a
+    /// final fresh mark at `slot` (no marking call there, so the caller can forfeit or fail).
+    pub async fn observe_until(&mut self, slot: u64, mark: u128) {
+        loop {
+            let now = self.slot().await;
+            if slot <= now + 100 {
+                break;
+            }
+            self.at(now + 100, mark).await;
+            self.mark_oor(1).await.unwrap();
+        }
+        self.at(slot, mark).await;
+    }
+
     /// Account 1 open, then marked out of range by a mark below `lo`; returns the slot it was marked at.
     pub async fn open_and_out_of_range(&mut self) -> u64 {
         self.open_for_refresh().await;

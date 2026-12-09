@@ -36,6 +36,7 @@ pub mod ringside_zk_perps {
         m.open_accounts = 0;
         m.liable_accounts = 0;
         m.liable_payout_total = 0;
+        m.liable_tier_total = 0;
         m.params_version = 1;
         m.public_lp = false;
         m.bump = ctx.bumps.market;
@@ -65,6 +66,9 @@ pub mod ringside_zk_perps {
     pub fn set_params(ctx: Context<AuthorityOnly>, params: MarketParams) -> Result<()> {
         validate_params(&params)?;
         let m = &mut ctx.accounts.market;
+        require!(params.price_source == m.price_source, ZkError::PriceSourceImmutable);
+        // Open positions proved their funding headroom (Fmax) under the current maximum rate.
+        require!(m.open_accounts == 0 || params.max_rate_per_hour <= m.max_rate_per_hour, ZkError::RateRaiseWithOpenPositions);
         // Time so far accrues at the old rate; the new rate only applies from now.
         accrue_funding(m, Clock::get()?.unix_timestamp)?;
         m.apply(&params);
@@ -107,6 +111,11 @@ pub mod ringside_zk_perps {
         require_keys_eq!(ctx.accounts.authority.key(), m.authority, ZkError::Unauthorized);
         m.lp_capital = m.lp_capital.checked_sub(amount).ok_or(ZkError::BelowReserve)?;
         require!((m.lp_capital as u128) >= reserve(m), ZkError::BelowReserve);
+        // The published OI bound must keep holding for the capital that stays.
+        require!(
+            m.liable_tier_total * (m.max_lev as u128) * 10_000 <= (m.lp_capital as u128) * (m.oi_insurance_mult_bps as u128),
+            ZkError::OiCapReached
+        );
         let id = m.id.to_le_bytes();
         let seeds: &[&[u8]] = &[ZK_MARKET_SEED, &id, &[m.bump]];
         token::transfer(
@@ -142,15 +151,22 @@ pub mod ringside_zk_perps {
         let m = &mut ctx.accounts.market;
         require!((tier_index as usize) < m.tiers.len(), ZkError::BadTier);
         let tier = m.tiers[tier_index as usize];
-        let mark = current_mark(m, ctx.remaining_accounts, clock.slot)?;
-        require!(band_lo <= band_hi && band_lo <= mark && mark <= band_hi && band_hi < (1u128 << PRICE_BITS), ZkError::BadBand);
+        let (mark, _) = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        // The band is a fixed public function of the mark (not chosen from the position), so it leaks nothing.
+        // mark < 2^96 and band_bps < 2^14, so the products fit u128.
+        require!(
+            band_lo == mark * (10_000 - m.band_bps as u128) / 10_000 && band_hi == mark * (10_000 + m.band_bps as u128) / 10_000,
+            ZkError::BadBand
+        );
         require!(range_on_grid(m, lo, hi, mark), ZkError::BadRange);
 
         // Every liable account (pending ones too) counts against the cap, a superset of open ones.
         let next = m.liable_accounts.checked_add(1).ok_or(ZkError::Overflow)?;
-        let need = (next as u128) * (tier as u128) * (m.max_lev as u128) * 10_000;
+        let tier_total = m.liable_tier_total.checked_add(tier as u128).ok_or(ZkError::Overflow)?;
+        let need = tier_total * (m.max_lev as u128) * 10_000;
         require!(need <= (m.lp_capital as u128) * (m.oi_insurance_mult_bps as u128), ZkError::OiCapReached);
         m.liable_accounts = next;
+        m.liable_tier_total = tier_total;
         m.liable_payout_total = m.liable_payout_total
             .checked_add((tier as u128) * (m.max_payout_mult as u128))
             .ok_or(ZkError::Overflow)?;
@@ -189,6 +205,7 @@ pub mod ringside_zk_perps {
         a.close_fee = m.close_fee;
         a.forfeit_penalty_bps = m.forfeit_penalty_bps;
         a.claim_window_secs = m.claim_window_secs;
+        a.settle_window_secs = m.settle_window_secs;
         a.grace_slots = m.grace_slots;
         a.entry_q64 = 0;
         a.funding_snapshot = 0;
@@ -196,6 +213,7 @@ pub mod ringside_zk_perps {
         a.hi = hi;
         a.range_expiry = 0;
         a.out_of_range_since = 0;
+        a.oor_price_slot = 0;
         a.seq = 1;
         a.status = Status::PendingOpen;
         a.band_lo = band_lo;
@@ -228,15 +246,20 @@ pub mod ringside_zk_perps {
         require!(a.status == Status::PendingOpen, ZkError::WrongStatus);
         require!(clock.slot >= a.request_slot.saturating_add(m.fill_delay_slots), ZkError::FillTooEarly);
         accrue_funding(m, clock.unix_timestamp)?;
-        // A stale price errors (the keeper retries) until the stale deadline, after which the escrow
-        // is refunded so the owner is never stuck behind a dead price source.
+        // A price that is stale, or was observed no later than the request (the fill price must be unknown
+        // when the owner asks), errors so the keeper retries, until the fill deadline; after it the escrow is
+        // refunded so the owner is never stuck behind a dead or frozen price source.
+        let deadline = a
+            .request_slot
+            .saturating_add(m.fill_delay_slots)
+            .saturating_add(m.max_mark_age_slots.saturating_mul(4));
         let mark = match current_mark(m, ctx.remaining_accounts, clock.slot) {
-            Ok(mark) => Some(mark),
+            Ok((mark, price_slot)) if price_slot > a.request_slot => Some(mark),
+            Ok(_) => {
+                require!(clock.slot >= deadline, ZkError::PriceNotNewer);
+                None
+            }
             Err(Error::AnchorError(e)) if e.error_code_number == ERROR_CODE_OFFSET + ZkError::StaleMark as u32 => {
-                let deadline = a
-                    .request_slot
-                    .saturating_add(m.fill_delay_slots)
-                    .saturating_add(m.max_mark_age_slots.saturating_mul(4));
                 require!(clock.slot >= deadline, ZkError::StaleMark);
                 None
             }
@@ -252,21 +275,23 @@ pub mod ringside_zk_perps {
             a.close_fee = m.close_fee;
             a.forfeit_penalty_bps = m.forfeit_penalty_bps;
             a.claim_window_secs = m.claim_window_secs;
+            a.settle_window_secs = m.settle_window_secs;
             a.grace_slots = m.grace_slots;
             a.funding_snapshot = m.funding_index;
             a.range_expiry = clock.unix_timestamp.checked_add(m.range_lifetime_secs).ok_or(ZkError::Overflow)?;
             a.out_of_range_since = 0;
+            a.oor_price_slot = 0;
             a.status = Status::Open;
             // The open fee is earned only now; a refund never touches insurance.
             m.insurance = m.insurance.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?;
             m.open_accounts = m.open_accounts.checked_add(1).ok_or(ZkError::Overflow)?;
-            emit!(PrivateOk { market: m.key(), open_accounts: m.open_accounts, private_ok: m.open_accounts >= m.min_private_positions });
+            emit_private_ok(m.key(), m);
             return Ok(());
         }
         // Refund exactly what was paid, fee included.
         let refund = a.collateral.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?;
         a.status = Status::Done;
-        m.release(a.max_liability())?;
+        m.release(a.max_liability(), a.tier())?;
         let id = m.id.to_le_bytes();
         let seeds: &[&[u8]] = &[ZK_MARKET_SEED, &id, &[m.bump]];
         token::transfer(
@@ -291,7 +316,7 @@ pub mod ringside_zk_perps {
         let m = &mut ctx.accounts.market;
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::Open, ZkError::WrongStatus);
-        let mark = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        let (mark, _) = current_mark(m, ctx.remaining_accounts, clock.slot)?;
         require!(range_on_grid(m, lo, hi, mark), ZkError::BadRange);
         accrue_funding(m, clock.unix_timestamp)?;
         let inputs = inputs::refresh_inputs(&inputs::RefreshPublic {
@@ -315,6 +340,7 @@ pub mod ringside_zk_perps {
         a.hi = hi;
         a.range_expiry = clock.unix_timestamp.checked_add(m.range_lifetime_secs).ok_or(ZkError::Overflow)?;
         a.out_of_range_since = 0;
+        a.oor_price_slot = 0;
         a.params_version = m.params_version;
         Ok(())
     }
@@ -336,13 +362,16 @@ pub mod ringside_zk_perps {
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::PendingClose, ZkError::WrongStatus);
         require!(clock.slot >= a.request_slot.saturating_add(m.fill_delay_slots), ZkError::FillTooEarly);
-        let mark = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        let (mark, price_slot) = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        // The close mark must be unknown at request time, like the open fill price.
+        require!(price_slot > a.request_slot, ZkError::PriceNotNewer);
         accrue_funding(m, clock.unix_timestamp)?;
         a.close_mark_q64 = mark;
         a.close_index = m.funding_index;
         a.closed_ts = clock.unix_timestamp;
         a.status = Status::Closed;
         m.open_accounts = m.open_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
+        emit_private_ok(m.key(), m);
         Ok(())
     }
 
@@ -353,14 +382,19 @@ pub mod ringside_zk_perps {
         let clock = Clock::get()?;
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::Open, ZkError::WrongStatus);
-        let mark = current_mark(&ctx.accounts.market, ctx.remaining_accounts, clock.slot)?;
-        if a.out_of_range(mark, clock.unix_timestamp) {
-            if a.out_of_range_since == 0 {
-                // 0 means "in range", so never store slot 0
+        let m = &ctx.accounts.market;
+        let (mark, price_slot) = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        if a.out_of_range(mark, clock.unix_timestamp, m.params_version) {
+            // 0 means "in range", so never store slot 0. A gap in observation (the position may have been
+            // back in range unseen) restarts the clock instead of continuing it.
+            let gap = price_slot.saturating_sub(a.oor_price_slot) > m.max_mark_age_slots;
+            if a.out_of_range_since == 0 || gap {
                 a.out_of_range_since = clock.slot.max(1);
             }
+            a.oor_price_slot = price_slot;
         } else {
             a.out_of_range_since = 0;
+            a.oor_price_slot = 0;
         }
         Ok(())
     }
@@ -373,15 +407,24 @@ pub mod ringside_zk_perps {
         let m = &mut ctx.accounts.market;
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::Open, ZkError::WrongStatus);
-        let mark = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        let (mark, price_slot) = current_mark(m, ctx.remaining_accounts, clock.slot)?;
         accrue_funding(m, clock.unix_timestamp)?;
-        require!(a.out_of_range_since != 0 && a.out_of_range(mark, clock.unix_timestamp), ZkError::NotOutOfRange);
+        require!(a.out_of_range_since != 0 && a.out_of_range(mark, clock.unix_timestamp, m.params_version), ZkError::NotOutOfRange);
         require!(clock.slot.saturating_sub(a.out_of_range_since) >= a.grace_slots, ZkError::GraceNotElapsed);
+        // The grace period must have been observed continuously. If the last out-of-range observation is
+        // older than the freshness bound, the position may have been back in range unseen: restart the
+        // clock instead of forfeiting. (Returns Ok: an error would revert the reset.)
+        if price_slot.saturating_sub(a.oor_price_slot) > m.max_mark_age_slots {
+            a.out_of_range_since = 0;
+            a.oor_price_slot = 0;
+            return Ok(());
+        }
         a.close_mark_q64 = mark;
         a.close_index = m.funding_index;
         a.closed_ts = clock.unix_timestamp;
         a.status = Status::Forfeited;
         m.open_accounts = m.open_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
+        emit_private_ok(m.key(), m);
         let reward = m.keeper_reward.min(m.insurance);
         m.insurance -= reward;
         if reward == 0 {
@@ -403,16 +446,22 @@ pub mod ringside_zk_perps {
         )
     }
 
-    /// Permissionless, once the claim window of a forfeited position is over: the unclaimed collateral
-    /// goes to LP capital and the account is done (a second sweep fails on the status).
+    /// Permissionless, once the owner's window is over: the claim window of a forfeited position, or the
+    /// settle window of a closed one nobody settled (a losing proof pays nothing, so it may never come).
+    /// The unclaimed collateral goes to LP capital, the liability is released and the account is done
+    /// (a second sweep fails on the status).
     pub fn sweep_unclaimed(ctx: Context<SweepUnclaimed>) -> Result<()> {
         let now = Clock::get()?.unix_timestamp;
         let m = &mut ctx.accounts.market;
         let a = &mut ctx.accounts.account;
-        require!(a.status == Status::Forfeited, ZkError::WrongStatus);
-        require!(now > a.closed_ts.saturating_add(a.claim_window_secs), ZkError::ClaimWindowOpen);
+        let window = match a.status {
+            Status::Forfeited => a.claim_window_secs,
+            Status::Closed => a.settle_window_secs,
+            _ => return err!(ZkError::WrongStatus),
+        };
+        require!(now > a.closed_ts.saturating_add(window), ZkError::ClaimWindowOpen);
         m.lp_capital = m.lp_capital.checked_add(a.collateral).ok_or(ZkError::Overflow)?;
-        m.release(a.max_liability())?;
+        m.release(a.max_liability(), a.tier())?;
         a.status = Status::Done;
         Ok(())
     }
@@ -425,10 +474,9 @@ pub mod ringside_zk_perps {
         let a = &mut ctx.accounts.account;
         let forfeited = a.status == Status::Forfeited;
         require!(a.status == Status::Closed || forfeited, ZkError::WrongStatus);
-        if forfeited {
-            let now = Clock::get()?.unix_timestamp;
-            require!(now <= a.closed_ts.saturating_add(a.claim_window_secs), ZkError::ClaimWindowClosed);
-        }
+        let now = Clock::get()?.unix_timestamp;
+        let window = if forfeited { a.claim_window_secs } else { a.settle_window_secs };
+        require!(now <= a.closed_ts.saturating_add(window), ZkError::ClaimWindowClosed);
         let inputs = inputs::settle_inputs(&inputs::SettlePublic {
             commitment: a.commitment,
             c: a.collateral,
@@ -461,7 +509,7 @@ pub mod ringside_zk_perps {
         require!(lp >= 0 && lp <= u64::MAX as i128, ZkError::BelowReserve);
         m.lp_capital = lp as u64;
         m.insurance = m.insurance.checked_add(taken).ok_or(ZkError::Overflow)?;
-        m.release(a.max_liability())?;
+        m.release(a.max_liability(), a.tier())?;
         a.seq = a.seq.checked_add(1).ok_or(ZkError::Overflow)?;
         a.status = Status::Done;
         if payout == 0 {
@@ -679,6 +727,10 @@ pub struct Settle<'info> {
     #[account(mut, token::mint = market.usdc_mint, token::authority = account.owner)]
     pub dest: Box<Account<'info, TokenAccount>>,
     pub token_program: Program<'info, Token>,
+}
+
+fn emit_private_ok(market: Pubkey, m: &ZkMarket) {
+    emit!(PrivateOk { market, open_accounts: m.open_accounts, private_ok: m.open_accounts >= m.min_private_positions });
 }
 
 #[event]
