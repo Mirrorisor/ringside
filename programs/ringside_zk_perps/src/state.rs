@@ -76,6 +76,12 @@ pub struct ZkAccount {
     /// The payout cap multiple in force when the position opened (snapshotted at `fill_open`, never
     /// changed by `refresh`); settle binds this, so later `set_params` cannot cut a winner's payout.
     pub max_payout_mult: u16,
+    /// Exit terms snapshotted at `fill_open` (never changed by `refresh` or `set_params`): the close fee,
+    /// forfeit penalty, claim window and grace period this position lives under.
+    pub close_fee: u64,
+    pub forfeit_penalty_bps: u16,
+    pub claim_window_secs: i64,
+    pub grace_slots: u64,
     pub entry_q64: u128,
     pub funding_snapshot: u128,
     pub lo: u128,

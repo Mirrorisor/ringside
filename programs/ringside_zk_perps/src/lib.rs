@@ -186,6 +186,10 @@ pub mod ringside_zk_perps {
         a.open_fee_paid = m.open_fee;
         a.params_version = m.params_version;
         a.max_payout_mult = m.max_payout_mult;
+        a.close_fee = m.close_fee;
+        a.forfeit_penalty_bps = m.forfeit_penalty_bps;
+        a.claim_window_secs = m.claim_window_secs;
+        a.grace_slots = m.grace_slots;
         a.entry_q64 = 0;
         a.funding_snapshot = 0;
         a.lo = lo;
@@ -245,6 +249,10 @@ pub mod ringside_zk_perps {
             let mark = mark.unwrap_or_default();
             a.entry_q64 = mark;
             a.max_payout_mult = m.max_payout_mult;
+            a.close_fee = m.close_fee;
+            a.forfeit_penalty_bps = m.forfeit_penalty_bps;
+            a.claim_window_secs = m.claim_window_secs;
+            a.grace_slots = m.grace_slots;
             a.funding_snapshot = m.funding_index;
             a.range_expiry = clock.unix_timestamp.checked_add(m.range_lifetime_secs).ok_or(ZkError::Overflow)?;
             a.out_of_range_since = 0;
@@ -368,7 +376,7 @@ pub mod ringside_zk_perps {
         let mark = current_mark(m, ctx.remaining_accounts, clock.slot)?;
         accrue_funding(m, clock.unix_timestamp)?;
         require!(a.out_of_range_since != 0 && a.out_of_range(mark, clock.unix_timestamp), ZkError::NotOutOfRange);
-        require!(clock.slot.saturating_sub(a.out_of_range_since) >= m.grace_slots, ZkError::GraceNotElapsed);
+        require!(clock.slot.saturating_sub(a.out_of_range_since) >= a.grace_slots, ZkError::GraceNotElapsed);
         a.close_mark_q64 = mark;
         a.close_index = m.funding_index;
         a.closed_ts = clock.unix_timestamp;
@@ -402,7 +410,7 @@ pub mod ringside_zk_perps {
         let m = &mut ctx.accounts.market;
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::Forfeited, ZkError::WrongStatus);
-        require!(now > a.closed_ts.saturating_add(m.claim_window_secs), ZkError::ClaimWindowOpen);
+        require!(now > a.closed_ts.saturating_add(a.claim_window_secs), ZkError::ClaimWindowOpen);
         m.lp_capital = m.lp_capital.checked_add(a.collateral).ok_or(ZkError::Overflow)?;
         m.release(a.max_liability())?;
         a.status = Status::Done;
@@ -419,7 +427,7 @@ pub mod ringside_zk_perps {
         require!(a.status == Status::Closed || forfeited, ZkError::WrongStatus);
         if forfeited {
             let now = Clock::get()?.unix_timestamp;
-            require!(now <= a.closed_ts.saturating_add(m.claim_window_secs), ZkError::ClaimWindowClosed);
+            require!(now <= a.closed_ts.saturating_add(a.claim_window_secs), ZkError::ClaimWindowClosed);
         }
         let inputs = inputs::settle_inputs(&inputs::SettlePublic {
             commitment: a.commitment,
@@ -440,10 +448,10 @@ pub mod ringside_zk_perps {
 
         // The close fee comes out of the payout; when the payout is smaller, all of it is the fee.
         // A late claim on a forfeited position also loses `tier x forfeit_penalty_bps`, bounded by what is left.
-        let fee = m.close_fee.min(p);
+        let fee = a.close_fee.min(p);
         let penalty = if forfeited {
             let tier = (a.collateral as u128) + (a.open_fee_paid as u128);
-            ((tier * (m.forfeit_penalty_bps as u128) / 10_000).min((p - fee) as u128)) as u64
+            ((tier * (a.forfeit_penalty_bps as u128) / 10_000).min((p - fee) as u128)) as u64
         } else {
             0
         };

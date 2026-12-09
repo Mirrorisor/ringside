@@ -1795,6 +1795,26 @@
             "type": "u16"
           },
           {
+            "name": "close_fee",
+            "docs": [
+              "Exit terms snapshotted at `fill_open` (never changed by `refresh` or `set_params`): the close fee,",
+              "forfeit penalty, claim window and grace period this position lives under."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "forfeit_penalty_bps",
+            "type": "u16"
+          },
+          {
+            "name": "claim_window_secs",
+            "type": "i64"
+          },
+          {
+            "name": "grace_slots",
+            "type": "u64"
+          },
+          {
             "name": "entry_q64",
             "type": "u128"
           },

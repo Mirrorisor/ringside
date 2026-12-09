@@ -1536,3 +1536,62 @@ async fn lowering_max_payout_mult_does_not_free_capital_owed_to_an_open_position
     let ix = env.withdraw_ix(290_000 * USDC);
     env.send(&[ix], &[&a]).await.unwrap();
 }
+
+impl Env {
+    async fn change_exit_terms(&mut self) {
+        let a = self.authority.insecure_clone();
+        let mut np = test_params();
+        np.close_fee = 5 * USDC;
+        np.forfeit_penalty_bps = 5_000;
+        np.claim_window_secs = 10;
+        np.grace_slots = 1;
+        let ix = self.authority_ix(a.pubkey(), zk::instruction::SetParams { params: np }.data());
+        self.send(&[ix], &[&a]).await.unwrap();
+    }
+
+    /// Expired range, then forfeit at the grace the position opened under (300 slots) at 1.1x.
+    async fn forfeited_after_terms_change(&mut self, mark: u128) {
+        self.open_for_refresh().await;
+        self.advance_clock(86_400 + 1).await;
+        self.set_mark(mark).await;
+        self.change_exit_terms().await; // new market grace is 1 slot, close fee 5, penalty 50%, window 10s
+        self.mark_oor(1).await.unwrap();
+        let since = self.account(1).await.out_of_range_since;
+        self.at(since + 1, mark).await;
+        let e = self.forfeit(1).await.unwrap_err();
+        assert_eq!(custom_err(e), code(ZkError::GraceNotElapsed), "the position's own grace of 300 applies");
+        self.at(since + 300, mark).await;
+        self.forfeit(1).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn set_params_after_fill_changing_close_fee_penalty_claim_window_and_grace_does_not_affect_that_position() {
+    let mark = TEST_MARK_Q64 * 11_000 / 10_000;
+    // claim: old fee 0.5 USDC and 10% penalty, even after the (new) 10 s window has passed
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_win");
+    env.forfeited_after_terms_change(mark).await;
+    let a = env.account(1).await;
+    assert_eq!((a.close_fee, a.forfeit_penalty_bps, a.claim_window_secs, a.grace_slots), (500_000, 1000, 604_800, 300));
+    env.set_ts(a.closed_ts + 11).await;
+    env.warp(1).await;
+    env.set_ts(a.closed_ts + 11).await;
+    let o = env.owner.insecure_clone();
+    env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
+    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC + p - 500_000 - 100 * USDC);
+    assert_eq!(env.market().await.insurance, 500_000 + 100 * USDC);
+
+    // sweep: the new 10 s window must not allow an early sweep; the old window decides
+    let mut env = setup().await;
+    env.forfeited_after_terms_change(mark).await;
+    let a = env.account(1).await;
+    env.warp(1).await;
+    env.set_ts(a.closed_ts + 11).await;
+    let e = env.sweep(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::ClaimWindowOpen));
+    env.warp(1).await;
+    env.set_ts(a.closed_ts + 604_800 + 1).await;
+    env.sweep(1).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Done);
+}
