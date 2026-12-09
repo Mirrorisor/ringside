@@ -45,3 +45,8 @@ client/app/public/charting_library/
 datafeeds/
 **/datafeeds/udf/
 charting_library.*
+.superpowers/
+zk/build/
+zk/**/*.zkey
+zk/**/*.ptau
+zk/node_modules/
