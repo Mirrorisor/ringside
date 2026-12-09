@@ -1,0 +1,72 @@
+{"op":"start","program":"FcX9EeStutiQa63KGzp2VVUFv9L6CVa3CjxMqboebsMF","market":897592272,"rpc":"http://127.0.0.1:8899","phase":"all"}
+{"op":"comp_def","name":"init_book","ms":19,"uploadTxs":0,"circuitBytes":63507,"weight":110357904}
+{"op":"comp_def","name":"init_account","ms":16,"uploadTxs":0,"circuitBytes":3089785,"weight":737025318}
+{"op":"comp_def","name":"deposit","ms":16,"uploadTxs":0,"circuitBytes":3320311,"weight":883566012}
+{"op":"comp_def","name":"withdraw","ms":22,"uploadTxs":0,"circuitBytes":3355381,"weight":905828402}
+{"op":"comp_def","name":"open_position","ms":20,"uploadTxs":0,"circuitBytes":3543999,"weight":1066592724}
+{"op":"comp_def","name":"close_position","ms":22,"uploadTxs":0,"circuitBytes":4179750,"weight":1184137890}
+{"op":"comp_def","name":"liquidate","ms":16,"uploadTxs":0,"circuitBytes":6011111,"weight":1751220576}
+{"op":"comp_def","name":"refresh_view","ms":17,"uploadTxs":0,"circuitBytes":3122115,"weight":805857618}
+{"op":"comp_def","name":"lp_withdraw_check","ms":18,"uploadTxs":0,"circuitBytes":716240,"weight":357610766}
+{"op":"init_book","circuit":"init_book","msQueue":429,"msToCallback":2962,"slots":6,"queueFee":5000,"queueCu":122899,"payerDeltaBeforeRentClaim":-3884800,"rentRefund":3864768,"netPayerCost":20032,"callbackFee":5000,"callbackCu":134102,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"8233778786547907852"}
+{"op":"open_account:A","circuit":"init_account","msQueue":414,"msToCallback":2946,"slots":6,"queueFee":10000,"queueCu":173599,"payerDeltaBeforeRentClaim":-9287680,"rentRefund":4999240,"netPayerCost":4288440,"callbackFee":5000,"callbackCu":140622,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"6494377285023868829"}
+{"op":"view","who":"A","free":"50000000000000000","pos":"0","collateral":"0","opDone":{"market":"FzggXqgomW8F4FQi2bfmSHxDyjZ4fiKa4v6QPSjixiuH","account":"2oPEJ8BtRMyjP5mBk3CmWDLG9Yssuko6KoqVuW8kaYf4","kind":1,"ok":true,"slot":"0500","latency_slots":"06","private_ok":false}}
+{"check":"A open_account: view free=50 USDC","pass":true}
+{"op":"open_account:B","circuit":"init_account","msQueue":365,"msToCallback":2895,"slots":6,"queueFee":10000,"queueCu":161383,"payerDeltaBeforeRentClaim":-9287680,"rentRefund":4999240,"netPayerCost":4288440,"callbackFee":5000,"callbackCu":140024,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"971843194356699936"}
+{"op":"view","who":"B","free":"50000000000000000","pos":"0","collateral":"0","opDone":{"market":"FzggXqgomW8F4FQi2bfmSHxDyjZ4fiKa4v6QPSjixiuH","account":"31txD9hsn7JqG7sSMoLjJwSG8Py4893TRSF3abHLQej6","kind":1,"ok":true,"slot":"0508","latency_slots":"06","private_ok":false}}
+{"check":"B open_account: view free=50 USDC","pass":true}
+{"op":"open_account:C","circuit":"init_account","msQueue":317,"msToCallback":3350,"slots":6,"queueFee":10000,"queueCu":171883,"payerDeltaBeforeRentClaim":-9287680,"rentRefund":4999240,"netPayerCost":4288440,"callbackFee":5000,"callbackCu":144306,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"5939179294725172345"}
+{"op":"view","who":"C","free":"20000000000000000","pos":"0","collateral":"0","opDone":{"market":"FzggXqgomW8F4FQi2bfmSHxDyjZ4fiKa4v6QPSjixiuH","account":"3sPUZbQqGydbTLjQzvfVbeFYNLDCwpNRScsSB6WGaASY","kind":1,"ok":true,"slot":"0510","latency_slots":"06","private_ok":false}}
+{"check":"C open_account: view free=20 USDC","pass":true}
+{"op":"deposit:C","circuit":"deposit","msQueue":362,"msToCallback":3400,"slots":6,"queueFee":10000,"queueCu":176247,"payerDeltaBeforeRentClaim":-5431840,"rentRefund":5416840,"netPayerCost":15000,"callbackFee":5000,"callbackCu":146361,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"17438813172653105457"}
+{"check":"C deposit 5 -> free 25","pass":true}
+{"op":"withdraw:C","circuit":"withdraw","msQueue":396,"msToCallback":2925,"slots":6,"queueFee":10000,"queueCu":145220,"payerDeltaBeforeRentClaim":-5501440,"rentRefund":5486440,"netPayerCost":15000,"callbackFee":5000,"callbackCu":143286,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"14345536349099568913"}
+{"check":"C withdraw 10 -> owed 10, free 15","pass":true}
+{"check":"C claim pays 10 USDC","pass":true}
+{"op":"withdraw:C:too_much","circuit":"withdraw","msQueue":415,"msToCallback":2945,"slots":6,"queueFee":10000,"queueCu":145225,"payerDeltaBeforeRentClaim":-5501440,"rentRefund":5486440,"netPayerCost":15000,"callbackFee":5000,"callbackCu":140215,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"12242749638186434043"}
+{"check":"C over-withdraw rejected (ok=false), state unchanged","pass":true}
+{"op":"open_position:A:bad_binding","circuit":"open_position","msQueue":384,"msToCallback":3417,"slots":6,"queueFee":10000,"queueCu":182535,"payerDeltaBeforeRentClaim":-8139280,"rentRefund":7170760,"netPayerCost":968520,"callbackFee":5000,"callbackCu":142690,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"557149084104621413"}
+{"check":"A open with wrong binding rejected","pass":true}
+{"op":"open_position:A","circuit":"open_position","msQueue":313,"msToCallback":2851,"slots":5,"queueFee":10000,"queueCu":188540,"payerDeltaBeforeRentClaim":-8139280,"rentRefund":7170760,"netPayerCost":968520,"callbackFee":5000,"callbackCu":142724,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"6373598048953749739"}
+{"check":"A long opened (pos 1e6, col 20)","pass":true}
+{"op":"open_position:B","circuit":"open_position","msQueue":415,"msToCallback":3448,"slots":6,"queueFee":10000,"queueCu":193021,"payerDeltaBeforeRentClaim":-8139280,"rentRefund":7170760,"netPayerCost":968520,"callbackFee":5000,"callbackCu":142111,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"6097767462471127394"}
+{"check":"B short opened (pos -1e6) -- negative decode p+v","pass":true}
+{"op":"open_position:C","circuit":"open_position","msQueue":351,"msToCallback":2883,"slots":6,"queueFee":10000,"queueCu":214050,"payerDeltaBeforeRentClaim":-8139280,"rentRefund":7170760,"netPayerCost":968520,"callbackFee":5000,"callbackCu":142718,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"1607159410820153211"}
+{"check":"C open at 100x+ leverage rejected","pass":true}
+{"op":"liquidate:A:healthy","circuit":"liquidate","msQueue":427,"msToCallback":4988,"slots":10,"queueFee":10000,"queueCu":156013,"payerDeltaBeforeRentClaim":-7645120,"rentRefund":6175480,"netPayerCost":1469640,"callbackFee":5000,"callbackCu":141854,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"47278143238944179"}
+{"check":"healthy A not liquidated","pass":true}
+{"check":"second liquidation check at the same mark refused (CheckedAtThisMark)","pass":true}
+{"op":"liquidate:A:partial","circuit":"liquidate","msQueue":417,"msToCallback":2948,"slots":6,"queueFee":10000,"queueCu":148936,"payerDeltaBeforeRentClaim":-6190480,"rentRefund":6175480,"netPayerCost":15000,"callbackFee":5000,"callbackCu":141931,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["Liquidated","OpDone"],"off":"14375723428587524894"}
+{"check":"A partially liquidated (pos 1e6 -> 5e5)","pass":true}
+{"op":"liquidate:A:full","circuit":"liquidate","msQueue":417,"msToCallback":3455,"slots":7,"queueFee":10000,"queueCu":148917,"payerDeltaBeforeRentClaim":-6190480,"rentRefund":6175480,"netPayerCost":15000,"callbackFee":5000,"callbackCu":149852,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["Liquidated","OpDone"],"off":"8711675403693144351"}
+{"check":"A fully liquidated","pass":true}
+{"op":"claim_reward","ok":true}
+{"op":"close_position:B","circuit":"close_position","msQueue":415,"msToCallback":3462,"slots":7,"queueFee":10000,"queueCu":143335,"payerDeltaBeforeRentClaim":-5807680,"rentRefund":5792680,"netPayerCost":15000,"callbackFee":5000,"callbackCu":139343,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"11219087889503041830"}
+{"op":"B_after_close","free":"80000002000000000","expect":"80000002000000000"}
+{"check":"B close credits exact PnL incl. funding","pass":true}
+{"op":"withdraw:B","circuit":"withdraw","msQueue":305,"msToCallback":2838,"slots":6,"queueFee":10000,"queueCu":149746,"payerDeltaBeforeRentClaim":-5501440,"rentRefund":5486440,"netPayerCost":15000,"callbackFee":5000,"callbackCu":144004,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"2349574338169499015"}
+{"check":"B withdraws 79 USDC of winnings","pass":true}
+{"op":"refresh_view:B","circuit":"refresh_view","msQueue":419,"msToCallback":2955,"slots":6,"queueFee":10000,"queueCu":139407,"payerDeltaBeforeRentClaim":-4944640,"rentRefund":4929640,"netPayerCost":15000,"callbackFee":5000,"callbackCu":136880,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"15622379200048555846"}
+{"check":"refresh_view re-encrypts to a new key","pass":true}
+{"op":"market_state","vault":"1035000000","vaultFree":"3db0d8c0","owedTotal":"00","lpOwed":"00","lpCapital":"3b9aca00","nOpen":"00","liquidations":"02","privateOk":false}
+{"check":"vault == vault_free + owed + lp_owed","pass":true}
+{"op":"open_position:C","circuit":"open_position","msQueue":374,"msToCallback":2905,"slots":6,"queueFee":10000,"queueCu":179585,"payerDeltaBeforeRentClaim":-8139280,"rentRefund":7170760,"netPayerCost":968520,"callbackFee":5000,"callbackCu":143391,"callbackErr":null,"timedOut":false,"dupFailedCallbacks":1,"events":["OpDone"],"off":"13380115556401511379"}
+{"check":"C short opened before stall","pass":true}
+{"op":"stop_node","node":"artifacts-arx-node-1-1"}
+{"op":"queued_during_stall","slot":1428}
+{"check":"second op refused while one is pending (Busy)","pass":true}
+{"check":"cancel_stale clears pending op, reduce-only, refunds deposit to owed","pass":true}
+{"check":"enter_escape after sustained stall","pass":true}
+{"op":"escape_claim","who":"A","claim":"01c9c380"}
+{"op":"escape_claim","who":"B","claim":"0f4242"}
+{"op":"escape_claim","who":"C","claim":"e4e1c0"}
+{"check":"forged / repeated escape claim refused","pass":true}
+{"op":"escape_withdraw","who":"A","paid":"30000000"}
+{"op":"escape_withdraw","who":"B","paid":"1000002"}
+{"op":"escape_withdraw","who":"C","paid":"15000000"}
+{"op":"claim_refund_C","ok":true}
+{"op":"lp_escape_withdraw","ok":true}
+{"op":"vault_after_escape","vault":"0","msStallToExit":27822,"beforeStallC":{"free":"10000000000000000","pos":"-100000","collateral":"5000000000000000","salt":"237340465644516250037304941624056242756","a":{"nonce":"63143432ce712ab7637ca3651eeb9d47","ct":[[44,204,199,255,108,4,127,98,187,113,132,210,213,144,73,203,7,177,145,6,132,174,209,118,221,45,15,160,99,211,158,96],[10,120,59,249,54,24,8,44,40,240,90,103,178,166,239,66,14,10,210,203,14,90,25,248,80,68,229,30,135,14,84,26],[205,212,35,230,248,84,22,196,68,99,47,176,4,82,24,16,144,185,149,222,222,183,27,183,105,178,165,239,0,28,191,13]],"ctVersion":1,"owner":"CzoU3tmP6tPQ4kWcqYciX9Hk7SDWsSwt4YFiSBGNiuW7","market":"FzggXqgomW8F4FQi2bfmSHxDyjZ4fiKa4v6QPSjixiuH","accountId":"6af6f2000929d7cd","viewPubkey":[55,64,12,165,33,234,17,18,6,159,69,100,187,124,178,133,42,7,155,199,8,54,49,212,214,128,110,107,143,115,122,94],"viewNonce":"89306fd070a450687f890f3641a540b6","viewCt":[[218,165,210,229,3,124,250,246,187,237,254,179,127,15,4,240,18,209,78,173,175,74,242,34,91,246,10,118,12,46,117,19],[55,90,75,138,108,167,251,200,78,94,230,217,111,126,25,135,242,238,40,48,123,46,19,152,227,244,126,213,234,140,37,64],[85,141,177,99,174,20,150,94,9,179,35,185,69,225,60,62,101,69,118,104,21,107,41,189,176,238,224,169,146,80,182,77],[49,165,192,254,14,191,74,207,183,168,222,200,202,121,160,50,77,43,75,189,221,223,129,72,200,92,93,33,145,158,17,28]],"commitment":[1,204,218,227,233,144,118,122,95,145,77,43,238,154,16,156,156,37,65,195,24,175,137,29,86,216,65,112,101,109,197,11],"commitSeq":"05","basis":"104c533430","hasPosition":true,"initialized":true,"seq":"06","pendingSeq":"05","pendingDeposit":"00","pendingAmount":"00","lastLiqMarkSlot":"00","owed":"00","claim":"00","claimed":false,"escapePaid":false,"bump":253}}}
+{"check":"vault non-negative after escape","pass":true}
+{"op":"restart_node","node":"artifacts-arx-node-1-1","note":"spike: nodes lose MXE key material on restart; this market stays in escape mode"}
+{"op":"done","fails":[],"out":"results/e2e-2026-12-09T00-07-28-560Z.jsonl"}

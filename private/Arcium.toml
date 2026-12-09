@@ -1,0 +1,8 @@
+[localnet]
+nodes = 2
+nodes_ips = [
+  [172, 20, 0, 100],
+  [172, 20, 0, 101]
+]
+localnet_timeout_secs = 300
+backends = ["Cerberus"]
