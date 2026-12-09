@@ -147,6 +147,7 @@ pub mod ringside_zk_perps {
         lo: u128,
         hi: u128,
         proof: ZkProof,
+        memo: [u8; 64],
     ) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
@@ -198,6 +199,8 @@ pub mod ringside_zk_perps {
         a.owner = ctx.accounts.owner.key();
         a.account_id = account_id;
         a.commitment = commitment;
+        // Client-encrypted recovery note; stored verbatim, never read or verified by the program.
+        a.memo = memo;
         a.tier_index = tier_index;
         a.collateral = collateral;
         a.open_fee_paid = m.open_fee;

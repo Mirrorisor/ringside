@@ -74,6 +74,9 @@ pub struct ZkAccount {
     /// Account number in the PDA seeds (`["zkacct", market, owner, account_id u64 le]`).
     pub account_id: u64,
     pub commitment: [u8; 32],
+    /// Opaque 64 bytes the owner's device wrote at request (nonce ‖ AEAD ciphertext ‖ tag) so it can recover
+    /// the position from chain alone. Stored verbatim; never interpreted or changed by any instruction.
+    pub memo: [u8; 64],
     pub tier_index: u8,
     /// Micro-USDC after the open fee (the proof's public `C`).
     pub collateral: u64,

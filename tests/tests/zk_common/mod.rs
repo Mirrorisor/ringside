@@ -222,6 +222,10 @@ impl Env {
     }
 
     pub fn request_ix(&self, id: u64, f: &OpenFixture, tier_index: u8) -> Instruction {
+        self.request_ix_memo(id, f, tier_index, [0u8; 64])
+    }
+
+    pub fn request_ix_memo(&self, id: u64, f: &OpenFixture, tier_index: u8, memo: [u8; 64]) -> Instruction {
         Instruction {
             program_id: zk::ID,
             accounts: zk::accounts::RequestOpen {
@@ -243,6 +247,7 @@ impl Env {
                 lo: f.lo,
                 hi: f.hi,
                 proof: f.proof,
+                memo,
             }
             .data(),
         }

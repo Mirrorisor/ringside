@@ -245,6 +245,33 @@ async fn open_fixtures_fill_to_open_with_entry_at_the_mark() {
 }
 
 #[tokio::test]
+async fn request_open_stores_the_memo_bytes_verbatim() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    let mut memo = [0u8; 64];
+    for (i, b) in memo.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+    }
+    let ix = env.request_ix_memo(1, &f, TIER, memo);
+    let o = env.owner.insecure_clone();
+    env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await.unwrap();
+    assert_eq!(env.account(1).await.memo, memo);
+
+    // Nothing after the request changes it (fill leaves it alone).
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    env.fill(1).await.unwrap();
+    assert_eq!(env.account(1).await.memo, memo);
+
+    // The default helper passes a zero memo.
+    let mut env = setup().await;
+    env.ready().await;
+    env.request(1, &f, TIER).await.unwrap();
+    assert_eq!(env.account(1).await.memo, [0u8; 64]);
+}
+
+#[tokio::test]
 async fn mark_moved_outside_the_band_refunds_the_whole_tier_and_never_opens() {
     let mut env = setup().await;
     env.ready().await;
