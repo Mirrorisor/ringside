@@ -501,7 +501,7 @@ async fn open_fixtures_fill_to_open_with_entry_at_the_mark() {
         assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC);
         assert_eq!(env.token_balance(env.vault).await, 301_000 * USDC);
         let m = env.market().await;
-        assert_eq!((m.liable_accounts, m.open_accounts, m.insurance, m.lp_capital), (1, 0, USDC, 300_000 * USDC));
+        assert_eq!((m.liable_accounts, m.open_accounts, m.insurance, m.lp_capital), (1, 0, 0, 300_000 * USDC), "request credits no insurance");
 
         // Fill before the delay (10 slots) fails and changes nothing.
         let e = env.fill(1).await.unwrap_err();
@@ -517,7 +517,7 @@ async fn open_fixtures_fill_to_open_with_entry_at_the_mark() {
         assert_eq!(a.entry_q64, TEST_MARK_Q64);
         assert_eq!(a.funding_snapshot, m.funding_index);
         assert!(a.range_expiry > 0 && a.out_of_range_since == 0);
-        assert_eq!((m.open_accounts, m.liable_accounts), (1, 1));
+        assert_eq!((m.open_accounts, m.liable_accounts, m.insurance), (1, 1, USDC), "fee earned at the fill");
         assert_eq!(env.token_balance(env.vault).await, 301_000 * USDC);
 
         // A second fill of the same account is refused (no double open).
@@ -708,4 +708,43 @@ async fn fill_refund_goes_only_to_the_owners_token_account() {
     assert_eq!(env.account(1).await.status, Status::PendingOpen);
     env.fill(1).await.unwrap();
     assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+}
+
+#[tokio::test]
+async fn refund_never_touches_insurance() {
+    // Insurance stays 0 through request and refund, so spending insurance elsewhere can never trap an escrow.
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    assert_eq!(env.market().await.insurance, 0);
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64 / 100 * 102).await;
+    env.fill(1).await.unwrap();
+    let m = env.market().await;
+    assert_eq!((m.insurance, env.token_balance(env.owner_usdc).await), (0, 10_000 * USDC), "full tier back with insurance at 0");
+}
+
+#[tokio::test]
+async fn stale_price_past_the_deadline_refunds_before_it_fill_fails() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    let a = env.account(1).await;
+    // deadline = request_slot + fill_delay (10) + 4 * max_mark_age (150)
+    let deadline = a.request_slot + 10 + 4 * 150;
+    env.ctx.warp_to_slot(a.request_slot + 200).unwrap(); // mark is stale (> 150 old), deadline far
+    let e = env.fill(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::StaleMark));
+    env.ctx.warp_to_slot(deadline - 5).unwrap();
+    let e = env.fill(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::StaleMark));
+    assert_eq!(env.account(1).await.status, Status::PendingOpen);
+    env.ctx.warp_to_slot(deadline + 5).unwrap();
+    env.fill(1).await.unwrap();
+    let m = env.market().await;
+    assert_eq!(env.account(1).await.status, Status::Done);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+    assert_eq!((m.liable_accounts, m.open_accounts, m.insurance), (0, 0, 0));
 }

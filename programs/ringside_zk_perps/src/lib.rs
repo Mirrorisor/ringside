@@ -167,7 +167,6 @@ pub mod ringside_zk_perps {
         require!((m.lp_capital as u128) >= reserve(m), ZkError::BelowReserve);
 
         let collateral = tier.checked_sub(m.open_fee).ok_or(ZkError::BadParams)?;
-        m.insurance = m.insurance.checked_add(m.open_fee).ok_or(ZkError::Overflow)?;
         let inputs = inputs::open_inputs(&inputs::OpenPublic {
             commitment,
             c: collateral,
@@ -232,18 +231,32 @@ pub mod ringside_zk_perps {
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::PendingOpen, ZkError::WrongStatus);
         require!(clock.slot >= a.request_slot.saturating_add(m.fill_delay_slots), ZkError::FillTooEarly);
-        let mark = current_mark(m, ctx.remaining_accounts, clock.slot)?;
-        let provable = a.params_version == m.params_version
-            && a.band_lo <= mark
-            && mark <= a.band_hi
-            && a.lo <= mark
-            && mark <= a.hi;
+        // A stale price errors (the keeper retries) until the stale deadline, after which the escrow
+        // is refunded so the owner is never stuck behind a dead price source.
+        let mark = match current_mark(m, ctx.remaining_accounts, clock.slot) {
+            Ok(mark) => Some(mark),
+            Err(Error::AnchorError(e)) if e.error_code_number == ERROR_CODE_OFFSET + ZkError::StaleMark as u32 => {
+                let deadline = a
+                    .request_slot
+                    .saturating_add(m.fill_delay_slots)
+                    .saturating_add(m.max_mark_age_slots.saturating_mul(4));
+                require!(clock.slot >= deadline, ZkError::StaleMark);
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        let provable = mark.is_some_and(|mark| {
+            a.params_version == m.params_version && a.band_lo <= mark && mark <= a.band_hi && a.lo <= mark && mark <= a.hi
+        });
         if provable {
+            let mark = mark.unwrap_or_default();
             a.entry_q64 = mark;
             a.funding_snapshot = m.funding_index;
             a.range_expiry = clock.unix_timestamp.checked_add(m.range_lifetime_secs).ok_or(ZkError::Overflow)?;
             a.out_of_range_since = 0;
             a.status = Status::Open;
+            // The open fee is earned only now; a refund never touches insurance.
+            m.insurance = m.insurance.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?;
             m.open_accounts = m.open_accounts.checked_add(1).ok_or(ZkError::Overflow)?;
             emit!(PrivateOk { market: m.key(), open_accounts: m.open_accounts, private_ok: m.open_accounts >= m.min_private_positions });
             return Ok(());
@@ -252,7 +265,6 @@ pub mod ringside_zk_perps {
         let refund = a.collateral.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?;
         a.status = Status::Done;
         m.liable_accounts = m.liable_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
-        m.insurance = m.insurance.checked_sub(a.open_fee_paid).ok_or(ZkError::Overflow)?;
         let id = m.id.to_le_bytes();
         let seeds: &[&[u8]] = &[ZK_MARKET_SEED, &id, &[m.bump]];
         token::transfer(
