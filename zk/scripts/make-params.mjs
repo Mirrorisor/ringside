@@ -19,7 +19,7 @@ const params = {
   accountId: '1',
   mark: s(mark),
   fundingIndex: '0',
-  ratePerHour: '50000000',
+  ratePerHour: '0',
   maxRatePerHour: '100000000',
   rangeLifetimeSecs: '86400',
   Fmax: s((100000000n * 86400n) / 3600n),

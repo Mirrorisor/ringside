@@ -64,6 +64,8 @@ pub mod ringside_zk_perps {
     pub fn set_params(ctx: Context<AuthorityOnly>, params: MarketParams) -> Result<()> {
         validate_params(&params)?;
         let m = &mut ctx.accounts.market;
+        // Time so far accrues at the old rate; the new rate only applies from now.
+        accrue_funding(m, Clock::get()?.unix_timestamp)?;
         m.apply(&params);
         m.params_version = m.params_version.checked_add(1).ok_or(ZkError::Overflow)?;
         // New tiers or payout multiple must stay covered by LP capital.
@@ -74,22 +76,7 @@ pub mod ringside_zk_perps {
     /// Permissionless: `funding_index += rate_per_hour * dt / 3600` (rate capped at the maximum).
     /// The index never decreases. Sub-unit remainders are kept by not moving the clock for a zero step.
     pub fn crank_funding(ctx: Context<CrankFunding>) -> Result<()> {
-        let m = &mut ctx.accounts.market;
-        let now = Clock::get()?.unix_timestamp;
-        let dt = now.saturating_sub(m.last_funding_ts);
-        if dt <= 0 {
-            return Ok(());
-        }
-        let rate = m.rate_per_hour.min(m.max_rate_per_hour);
-        let delta = rate.checked_mul(dt as u128).ok_or(ZkError::Overflow)? / 3600;
-        if delta == 0 {
-            return Ok(());
-        }
-        let next = m.funding_index.checked_add(delta).ok_or(ZkError::FundingOverflow)?;
-        require!(next < (1u128 << INDEX_BITS), ZkError::FundingOverflow);
-        m.funding_index = next;
-        m.last_funding_ts = now;
-        Ok(())
+        accrue_funding(&mut ctx.accounts.market, Clock::get()?.unix_timestamp)
     }
 
     pub fn lp_deposit(ctx: Context<LpDeposit>, amount: u64) -> Result<()> {
@@ -231,6 +218,7 @@ pub mod ringside_zk_perps {
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::PendingOpen, ZkError::WrongStatus);
         require!(clock.slot >= a.request_slot.saturating_add(m.fill_delay_slots), ZkError::FillTooEarly);
+        accrue_funding(m, clock.unix_timestamp)?;
         // A stale price errors (the keeper retries) until the stale deadline, after which the escrow
         // is refunded so the owner is never stuck behind a dead price source.
         let mark = match current_mark(m, ctx.remaining_accounts, clock.slot) {
@@ -286,11 +274,12 @@ pub mod ringside_zk_perps {
     /// refresh proof cannot be replayed; it also binds the current `params_version` and funding index.
     pub fn refresh(ctx: Context<Refresh>, lo: u128, hi: u128, proof: ZkProof) -> Result<()> {
         let clock = Clock::get()?;
-        let m = &ctx.accounts.market;
+        let m = &mut ctx.accounts.market;
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::Open, ZkError::WrongStatus);
         let mark = current_mark(m, ctx.remaining_accounts, clock.slot)?;
         require!(range_on_grid(m, lo, hi, mark), ZkError::BadRange);
+        accrue_funding(m, clock.unix_timestamp)?;
         let inputs = inputs::refresh_inputs(&inputs::RefreshPublic {
             commitment: a.commitment,
             c: a.collateral,
@@ -314,6 +303,86 @@ pub mod ringside_zk_perps {
         a.out_of_range_since = 0;
         a.params_version = m.params_version;
         Ok(())
+    }
+
+    /// Owner only: asks to close. A keeper fills it after the fill delay at the then-current mark.
+    pub fn request_close(ctx: Context<RequestClose>) -> Result<()> {
+        let a = &mut ctx.accounts.account;
+        require!(a.status == Status::Open, ZkError::WrongStatus);
+        a.status = Status::PendingClose;
+        a.request_slot = Clock::get()?.slot;
+        Ok(())
+    }
+
+    /// Permissionless, after the fill delay: records the close mark and the (freshly accrued) funding
+    /// index. The position stops counting toward open interest; its tier stays escrowed until `settle`.
+    pub fn fill_close(ctx: Context<FillClose>) -> Result<()> {
+        let clock = Clock::get()?;
+        let m = &mut ctx.accounts.market;
+        let a = &mut ctx.accounts.account;
+        require!(a.status == Status::PendingClose, ZkError::WrongStatus);
+        require!(clock.slot >= a.request_slot.saturating_add(m.fill_delay_slots), ZkError::FillTooEarly);
+        let mark = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        accrue_funding(m, clock.unix_timestamp)?;
+        a.close_mark_q64 = mark;
+        a.close_index = m.funding_index;
+        a.closed_ts = clock.unix_timestamp;
+        a.status = Status::Closed;
+        m.open_accounts = m.open_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
+        Ok(())
+    }
+
+    /// Owner only. `p` is the proven payout before the close fee; the proof binds it together with the
+    /// commitment, entry, close mark, funding snapshot and close index, the account, owner, destination
+    /// wallet, `seq` and `params_version`. Pays `p - close_fee` (never below 0) to `dest`.
+    pub fn settle(ctx: Context<Settle>, p: u64, proof: ZkProof) -> Result<()> {
+        let m = &mut ctx.accounts.market;
+        let a = &mut ctx.accounts.account;
+        require!(a.status == Status::Closed, ZkError::WrongStatus);
+        let inputs = inputs::settle_inputs(&inputs::SettlePublic {
+            commitment: a.commitment,
+            c: a.collateral,
+            e: a.entry_q64,
+            m: a.close_mark_q64,
+            i_snap: a.funding_snapshot,
+            i_close: a.close_index,
+            p,
+            max_payout_mult: m.max_payout_mult,
+            account: &a.key(),
+            owner: &ctx.accounts.owner.key(),
+            dest: &ctx.accounts.dest.key(),
+            seq: a.seq,
+            params_version: m.params_version,
+        });
+        verify(&vk::SETTLE_VK, &proof, &inputs)?;
+
+        // The close fee comes out of the payout; when the payout is smaller, all of it is the fee.
+        let fee = m.close_fee.min(p);
+        let payout = p - fee;
+        let lp = (m.lp_capital as i128) + (a.collateral as i128) - (p as i128);
+        require!(lp >= 0 && lp <= u64::MAX as i128, ZkError::BelowReserve);
+        m.lp_capital = lp as u64;
+        m.insurance = m.insurance.checked_add(fee).ok_or(ZkError::Overflow)?;
+        m.liable_accounts = m.liable_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
+        a.seq = a.seq.checked_add(1).ok_or(ZkError::Overflow)?;
+        a.status = Status::Done;
+        if payout == 0 {
+            return Ok(());
+        }
+        let id = m.id.to_le_bytes();
+        let seeds: &[&[u8]] = &[ZK_MARKET_SEED, &id, &[m.bump]];
+        token::transfer(
+            CpiContext::new_with_signer(
+                ctx.accounts.token_program.to_account_info(),
+                Transfer {
+                    from: ctx.accounts.vault.to_account_info(),
+                    to: ctx.accounts.dest.to_account_info(),
+                    authority: ctx.accounts.market.to_account_info(),
+                },
+                &[seeds],
+            ),
+            payout,
+        )
     }
 
     /// TEST ONLY (feature `test-hooks`): verifies a proof against caller-supplied public inputs.
@@ -425,6 +494,18 @@ pub struct FillOpen<'info> {
 #[derive(Accounts)]
 pub struct Refresh<'info> {
     pub owner: Signer<'info>,
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market, has_one = owner,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+}
+
+#[derive(Accounts)]
+pub struct RequestClose<'info> {
+    pub owner: Signer<'info>,
     #[account(seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
     pub market: Box<Account<'info, ZkMarket>>,
     #[account(
@@ -432,6 +513,35 @@ pub struct Refresh<'info> {
         seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
     )]
     pub account: Box<Account<'info, ZkAccount>>,
+}
+
+#[derive(Accounts)]
+pub struct FillClose<'info> {
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+}
+
+#[derive(Accounts)]
+pub struct Settle<'info> {
+    pub owner: Signer<'info>,
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market, has_one = owner,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+    #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
+    pub vault: Box<Account<'info, TokenAccount>>,
+    /// The payout wallet: a token account of the market's mint owned by the account's owner; bound into the proof.
+    #[account(mut, token::mint = market.usdc_mint, token::authority = account.owner)]
+    pub dest: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
 }
 
 #[event]

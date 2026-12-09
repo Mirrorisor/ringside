@@ -77,7 +77,8 @@ async fn setup() -> Env {
     pt.add_account(authority_usdc, packed_token(authority.pubkey(), 1_000_000 * USDC));
     // The fixtures' owner (seed 9s) with SOL for rent and 10,000 USDC.
     let owner = Keypair::new_from_array([9u8; 32]);
-    let owner_usdc = Pubkey::new_unique();
+    // The fixtures' settle proofs bind the owner's associated token account as the payout wallet.
+    let owner_usdc = spl_associated_token_account::get_associated_token_address(&owner.pubkey(), &mint_key());
     pt.add_account(owner.pubkey(), Account { lamports: 100 * SOL, owner: system_program::ID, ..Account::default() });
     pt.add_account(owner_usdc, packed_token(owner.pubkey(), 10_000 * USDC));
     let ctx = pt.start_with_context().await;
@@ -93,7 +94,30 @@ impl Env {
         all.extend_from_slice(signers);
         let bh = self.ctx.banks_client.get_latest_blockhash().await.unwrap();
         let tx = Transaction::new_signed_with_payer(ixs, Some(&payer.pubkey()), &all, bh);
-        self.ctx.banks_client.process_transaction(tx).await
+        self.ctx.banks_client.process_transaction(tx).await?;
+        // After every successful step the vault must still match the ledger.
+        self.assert_conserved().await;
+        Ok(())
+    }
+
+    /// vault USDC == lp_capital + insurance + the escrow of every non-Done account
+    /// (PendingOpen: tier = collateral + open fee; later statuses: collateral, the fee is insurance by then).
+    async fn assert_conserved(&mut self) {
+        let Some(acc) = self.ctx.banks_client.get_account(self.market).await.unwrap() else { return };
+        let m = ZkMarket::try_deserialize(&mut acc.data.as_slice()).unwrap();
+        let Some(vault) = self.ctx.banks_client.get_account(self.vault).await.unwrap() else { return };
+        let vault = spl_token::state::Account::unpack(&vault.data).unwrap().amount as u128;
+        let mut escrow = 0u128;
+        for id in 1..=8u64 {
+            let Some(acc) = self.ctx.banks_client.get_account(self.account_key(id)).await.unwrap() else { continue };
+            let a = ZkAccount::try_deserialize(&mut acc.data.as_slice()).unwrap();
+            escrow += match a.status {
+                Status::Done => 0,
+                Status::PendingOpen => a.collateral as u128 + a.open_fee_paid as u128,
+                _ => a.collateral as u128,
+            };
+        }
+        assert_eq!(vault, m.lp_capital as u128 + m.insurance as u128 + escrow, "vault must equal lp + insurance + escrow");
     }
 
     async fn market(&mut self) -> ZkMarket {
@@ -363,7 +387,12 @@ async fn init_market_set_mark_crank_funding_raises_the_index_by_rate_times_dt() 
     let e = env.send(&[ix], &[&a]).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::BadMark));
 
-    // Funding: rate 5e7 per hour; two hours is +1e8, and a permissionless crank is enough.
+    // Funding: the test params have rate 0; raise it to 5e7 per hour. Two hours is +1e8 and a
+    // permissionless crank is enough.
+    let mut p = test_params();
+    p.rate_per_hour = 50_000_000;
+    let ix = env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: p }.data());
+    env.send(&[ix], &[&a]).await.unwrap();
     let m0 = env.market().await;
     env.warp(1).await;
     env.advance_clock(7200).await;
@@ -866,4 +895,276 @@ async fn refresh_requires_an_open_account_and_a_fresh_mark_on_the_grid() {
     let ix = env.refresh_ix(1, o.pubkey(), r.lo, r.hi - r.hi / 10, r.proof);
     let e = env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::BadRange));
+}
+
+// ---- Task 10: close and settle ----
+
+fn settle_fixture(name: &str) -> (u64, ZkProof) {
+    let (proof, inputs) = fixture(name);
+    (u64::from_be_bytes(inputs[6][24..].try_into().unwrap()), proof)
+}
+
+impl Env {
+    fn request_close_ix(&self, id: u64, signer: Pubkey) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::RequestClose { owner: signer, market: self.market, account: self.account_key(id) }.to_account_metas(None),
+            data: zk::instruction::RequestClose {}.data(),
+        }
+    }
+
+    async fn request_close(&mut self, id: u64, signer: &Keypair) -> Result<(), BanksClientError> {
+        let ix = self.request_close_ix(id, signer.pubkey());
+        self.send(&[ix], &[signer]).await
+    }
+
+    fn fill_close_ix(&self, id: u64) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::FillClose { market: self.market, account: self.account_key(id) }.to_account_metas(None),
+            data: zk::instruction::FillClose {}.data(),
+        }
+    }
+
+    async fn fill_close(&mut self, id: u64) -> Result<(), BanksClientError> {
+        let ix = self.fill_close_ix(id);
+        self.send(&[ix], &[]).await
+    }
+
+    fn settle_ix(&self, id: u64, signer: Pubkey, dest: Pubkey, p: u64, proof: ZkProof) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::Settle {
+                owner: signer,
+                market: self.market,
+                account: self.account_key(id),
+                vault: self.vault,
+                dest,
+                token_program: spl_token::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::Settle { p, proof }.data(),
+        }
+    }
+
+    async fn settle(&mut self, id: u64, signer: &Keypair, dest: Pubkey, p: u64, proof: ZkProof) -> Result<(), BanksClientError> {
+        let ix = self.settle_ix(id, signer.pubkey(), dest, p, proof);
+        self.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[signer]).await
+    }
+
+    /// The state the settle fixtures were proved for: a long opened and filled at the mark (seq 1,
+    /// funding 0), then closed at `close_mark`.
+    async fn closed_at(&mut self, close_mark: u128) {
+        self.open_for_refresh().await;
+        let o = self.owner.insecure_clone();
+        self.request_close(1, &o).await.unwrap();
+        assert_eq!(self.account(1).await.status, Status::PendingClose);
+        self.warp(10).await;
+        self.set_mark(close_mark).await;
+        self.fill_close(1).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn close_is_two_step_fill_close_records_mark_and_index_and_drops_oi() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    let o = env.owner.insecure_clone();
+    assert_eq!(env.market().await.open_accounts, 1);
+
+    // Only the owner can ask; a fill or settle cannot jump the queue.
+    let stranger = Keypair::new();
+    let e = env.request_close(1, &stranger).await.unwrap_err();
+    assert_eq!(custom_err(e), anchor_lang::error::ErrorCode::ConstraintHasOne as u32);
+    let e = env.fill_close(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+
+    env.request_close(1, &o).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::PendingClose);
+    // twice is refused, and it is too early to fill
+    env.warp(1).await;
+    let e = env.request_close(1, &o).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+    let e = env.fill_close(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::FillTooEarly));
+
+    // a dead price source blocks the fill until a fresh mark is posted
+    env.warp(160).await;
+    let e = env.fill_close(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::StaleMark));
+    assert_eq!(env.account(1).await.status, Status::PendingClose);
+
+    env.set_mark(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.fill_close(1).await.unwrap();
+    let a = env.account(1).await;
+    let m = env.market().await;
+    assert_eq!(a.status, Status::Closed);
+    assert_eq!(a.close_mark_q64, TEST_MARK_Q64 * 11_000 / 10_000);
+    assert_eq!(a.close_index, m.funding_index);
+    assert!(a.closed_ts > 0);
+    assert_eq!((m.open_accounts, m.liable_accounts), (0, 1), "no longer open interest, still liable until settled");
+    // the tier stays escrowed (the helper checked conservation on every send)
+    assert_eq!(env.token_balance(env.vault).await, 301_000 * USDC);
+    let e = env.fill_close(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+    let e = env.request_close(1, &o).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+}
+
+#[tokio::test]
+async fn settle_win_pays_p_minus_close_fee_and_lp_drops_by_p_minus_collateral() {
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_win");
+    assert!(p > 999 * USDC, "a win pays more than the collateral");
+    // the fixture's payout wallet is the owner's ATA
+    assert_eq!(env.owner_usdc.to_string(), fixture_key("settle_win", "dest"));
+    env.closed_at(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    let lp0 = env.market().await.lp_capital;
+    let o = env.owner.insecure_clone();
+    env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
+    let (a, m) = (env.account(1).await, env.market().await);
+    assert_eq!((a.status, a.seq), (Status::Done, 2));
+    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC + p - 500_000);
+    assert_eq!(m.lp_capital, lp0 + 999 * USDC - p, "LP drops by p - collateral");
+    assert_eq!((m.insurance, m.liable_accounts, m.open_accounts), (USDC + 500_000, 0, 0), "close fee goes to insurance");
+    assert_eq!(env.token_balance(env.vault).await, m.lp_capital + m.insurance);
+}
+
+#[tokio::test]
+async fn settle_loss_zero_pays_nothing_and_lp_gains_the_collateral() {
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_loss_zero");
+    assert_eq!(p, 0);
+    env.closed_at(TEST_MARK_Q64 / 2).await;
+    let lp0 = env.market().await.lp_capital;
+    let o = env.owner.insecure_clone();
+    env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
+    let m = env.market().await;
+    assert_eq!(env.account(1).await.status, Status::Done);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC, "nothing paid");
+    assert_eq!(m.lp_capital, lp0 + 999 * USDC);
+    assert_eq!((m.insurance, m.liable_accounts), (USDC, 0), "no close fee on a zero payout");
+}
+
+#[tokio::test]
+async fn settling_twice_fails_and_pays_once() {
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_win");
+    env.closed_at(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    let o = env.owner.insecure_clone();
+    env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
+    let bal = env.token_balance(env.owner_usdc).await;
+    let m = env.market().await;
+    env.warp(1).await;
+    let e = env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+    assert_eq!(env.token_balance(env.owner_usdc).await, bal);
+    let m2 = env.market().await;
+    assert_eq!((m2.lp_capital, m2.insurance, m2.liable_accounts), (m.lp_capital, m.insurance, m.liable_accounts));
+}
+
+#[tokio::test]
+async fn settle_before_fill_close_fails() {
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_win");
+    env.open_for_refresh().await;
+    let o = env.owner.insecure_clone();
+    // Open
+    let e = env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+    // PendingClose
+    env.request_close(1, &o).await.unwrap();
+    env.warp(1).await;
+    let e = env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC);
+}
+
+#[tokio::test]
+async fn settle_rejects_another_dest_another_payout_another_signer_and_a_forged_p() {
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_win");
+    env.closed_at(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    let o = env.owner.insecure_clone();
+
+    // a proof bound to the owner's ATA does not verify for another token account, even the owner's own
+    let other = Pubkey::new_unique();
+    env.ctx.set_account(&other, &packed_token(o.pubkey(), 0).into());
+    let e = env.settle(1, &o, other, p, proof).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadProof));
+    // a token account of another wallet is refused outright
+    let thief = Pubkey::new_unique();
+    env.ctx.set_account(&thief, &packed_token(Pubkey::new_unique(), 0).into());
+    let e = env.settle(1, &o, thief, p, proof).await.unwrap_err();
+    assert_eq!(custom_err(e), anchor_lang::error::ErrorCode::ConstraintTokenOwner as u32);
+    // the payout is bound too: a larger p fails the proof
+    let e = env.settle(1, &o, env.owner_usdc, p + 1, proof).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadProof));
+    // another signer
+    let stranger = Keypair::new();
+    let e = env.settle(1, &stranger, env.owner_usdc, p, proof).await.unwrap_err();
+    assert_eq!(custom_err(e), anchor_lang::error::ErrorCode::ConstraintHasOne as u32);
+    // the loss proof is for a different close mark: it does not verify on this state either
+    let (p0, proof0) = settle_fixture("settle_loss_zero");
+    let e = env.settle(1, &o, env.owner_usdc, p0, proof0).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadProof));
+    // nothing moved, and the right call still works
+    assert_eq!(env.account(1).await.status, Status::Closed);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC);
+    env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
+}
+
+#[tokio::test]
+async fn settle_proof_for_an_older_seq_fails() {
+    // The settle proof binds seq; a proof for seq 1 must not verify once the account's seq moved on.
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_win");
+    env.closed_at(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    let key = env.account_key(1);
+    let mut acc = env.ctx.banks_client.get_account(key).await.unwrap().unwrap();
+    let mut a = ZkAccount::try_deserialize(&mut acc.data.as_slice()).unwrap();
+    a.seq = 2;
+    let mut data = Vec::new();
+    a.try_serialize(&mut data).unwrap();
+    acc.data[..data.len()].copy_from_slice(&data);
+    env.ctx.set_account(&key, &acc.into());
+    let o = env.owner.insecure_clone();
+    let e = env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadProof));
+}
+
+#[tokio::test]
+async fn funding_accrues_on_fill_close_and_a_new_rate_is_never_retroactive() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    let a = env.authority.insecure_clone();
+    let o = env.owner.insecure_clone();
+    // An hour at rate 0, then the authority raises the rate to 5e7/hour: the idle hour costs nothing.
+    env.advance_clock(3600).await;
+    let mut p = test_params();
+    p.rate_per_hour = 50_000_000;
+    let ix = env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: p }.data());
+    env.send(&[ix], &[&a]).await.unwrap();
+    assert_eq!(env.market().await.funding_index, 0, "the old rate (0) applied to the time before set_params");
+
+    // Two hours later, with no crank, the close fill accrues them itself.
+    env.request_close(1, &o).await.unwrap();
+    env.warp(10).await;
+    env.advance_clock(7200).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let before = env.market().await;
+    assert_eq!(before.funding_index, 0, "nobody cranked");
+    env.fill_close(1).await.unwrap();
+    let (acct, m) = (env.account(1).await, env.market().await);
+    assert!(acct.close_index >= 100_000_000, "two hours at 5e7/hour");
+    assert_eq!(acct.close_index, m.funding_index);
+    assert_eq!(m.funding_index, 50_000_000 * (m.last_funding_ts - before.last_funding_ts) as u128 / 3600);
+    assert!(acct.close_index > acct.funding_snapshot);
+}
+
+fn fixture_key(name: &str, key: &str) -> String {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/zk").join(format!("{name}.json"));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    v["meta"]["keys"][key].as_str().unwrap().to_string()
 }

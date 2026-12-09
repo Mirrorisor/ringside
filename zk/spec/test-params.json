@@ -73,7 +73,7 @@
   "accountId": "1",
   "mark": "18446744073709551616",
   "fundingIndex": "0",
-  "ratePerHour": "50000000",
+  "ratePerHour": "0",
   "maxRatePerHour": "100000000",
   "rangeLifetimeSecs": "86400",
   "Fmax": "2400000000",

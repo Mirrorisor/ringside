@@ -6,7 +6,7 @@ pub fn test_params() -> MarketParams {
     MarketParams {
         price_source: PriceSource::Authority,
         max_mark_age_slots: 150,
-        rate_per_hour: 50_000_000,
+        rate_per_hour: 0,
         max_rate_per_hour: 100_000_000,
         range_lifetime_secs: 86_400,
         range_widths_bps: [1500, 2500, 4000],

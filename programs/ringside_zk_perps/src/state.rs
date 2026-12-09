@@ -202,6 +202,31 @@ pub enum ZkError {
     FillTooEarly,
 }
 
+/// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
+/// instruction that reads the index calls this first, so no proof or settlement uses a stale one.
+/// Sub-unit remainders are kept by not moving the clock on a zero step, except at rate 0 (nothing to keep,
+/// and a later rate change must not apply retroactively).
+pub fn accrue_funding(m: &mut ZkMarket, now: i64) -> Result<()> {
+    let dt = now.saturating_sub(m.last_funding_ts);
+    if dt <= 0 {
+        return Ok(());
+    }
+    let rate = m.rate_per_hour.min(m.max_rate_per_hour);
+    if rate == 0 {
+        m.last_funding_ts = now;
+        return Ok(());
+    }
+    let delta = rate.checked_mul(dt as u128).ok_or(ZkError::Overflow)? / 3600;
+    if delta == 0 {
+        return Ok(());
+    }
+    let next = m.funding_index.checked_add(delta).ok_or(ZkError::FundingOverflow)?;
+    require!(next < (1u128 << INDEX_BITS), ZkError::FundingOverflow);
+    m.funding_index = next;
+    m.last_funding_ts = now;
+    Ok(())
+}
+
 /// `max_rate_per_hour * range_lifetime_secs / 3600`: the index headroom every proof budgets.
 pub fn fmax(m: &ZkMarket) -> u128 {
     // Params validation keeps this below 2^80, so the multiplication cannot overflow u128.
