@@ -1971,6 +1971,10 @@
             "type": "i64"
           },
           {
+            "name": "refresh_slack_secs",
+            "type": "i64"
+          },
+          {
             "name": "entry_q64",
             "type": "u128"
           },
