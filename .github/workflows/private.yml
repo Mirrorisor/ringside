@@ -1,0 +1,43 @@
+name: private
+
+# Private (Arcium) perps market, devnet pilot only: plaintext spec + invariant fuzz,
+# and the Arcis circuits checked against the spec in the Arcis interpreter.
+# The SBF/Arcium build and the localnet end-to-end run need the Arcium CLI and Docker;
+# see private/PROGRESS.md for how to run them.
+on:
+  pull_request:
+    paths: ["private/**", ".github/workflows/private.yml"]
+  push:
+    branches: [main]
+    paths: ["private/**", ".github/workflows/private.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  math:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: private/math
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release
+        env:
+          PROPTEST_CASES: "2000"
+          SOAK_ITERS: "2000"
+
+  circuits:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: private
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup show # installs the toolchain pinned in private/rust-toolchain.toml
+      - run: cargo test --release -p encrypted-ixs

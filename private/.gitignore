@@ -12,3 +12,4 @@ artifacts/
 math/target
 *keypair*.json
 results/*.local.*
+results/

@@ -111,3 +111,222 @@ worst-case notional `(n_open+1)*max_qty*mark` sized to the LP insurance capital,
 `OpAborted{..}`, `StaleCallback{..}`, `Liquidated{market, account, full, fee_paid, slot}` (no side, size or price),
 `Stalled{..}`, `EscapeStarted{..}`, `EscapeClaimed{market, account, claim}`.
 `kind`: 0 init_book, 1 open_account, 2 deposit, 3 withdraw, 4 open, 5 close, 6 liquidate, 7 lp_withdraw, 8 refresh_view.
+
+## Owner reveal (reveal-to-owner) — read this first
+- **There is no separate reveal instruction needed for normal use.** Every successful callback on an account
+  (open_account, deposit, withdraw, open_position, close_position, liquidate incl. partial, refresh_view),
+  **whether `ok` is true or false**, rewrites `view_nonce`, `view_ct` and `commitment` together.
+  Aborted computations, stale callbacks and `cancel_stale` change none of them (the previous view stays valid).
+- To read: `shared = x25519(view_secret, MXE x25519 pubkey)`; `RescueCipher(shared).decrypt(view_ct, le16(view_nonce))`
+  gives `[free, pos, collateral, salt]` (decode signed values as below). Funding and price PnL are computed client-side
+  from `pos`, `collateral`, public `basis`, `mark`, `index`.
+- `refresh_view(computation_offset, new_view_pubkey)` is the explicit reveal-to-owner / key-rotation instruction:
+  it re-encrypts the same state to `new_view_pubkey` with a fresh salt (new commitment), no balance change. Use it
+  after losing a view key or to move to a fresh key.
+- `view_nonce` is `H("ringside/view/v1" ‖ program_id ‖ account ‖ seq_le8)`, so each (view key, nonce) pair is used once.
+
+## Minimum-anonymity threshold
+`PrivMarket.min_private_positions: u64` (set in `create_market`) and `PrivMarket.private_ok: bool`, recomputed after
+every callback as `n_open >= min_private_positions` and emitted in `OpDone.private_ok`. UI: show a warning banner
+while `private_ok == false`. `n_open: u64` and `n_accounts: u64` are public counters on `PrivMarket`.
+
+## Signed i128 encoding (confirmed by Arcis test)
+Inside ciphertexts each value is one element of `F_p`, `p = 2^255 - 19`. A negative `i128` `v` is stored as `p + v`;
+decode `x > (p-1)/2 ? x - p : x`. Confirmed by the circuit test `negative_values_and_refresh_view`
+(`private/encrypted-ixs/src/lib.rs`, run with `cargo test --release -p encrypted-ixs` in `private/`), which opens a
+short (`pos < 0`) and decrypts a negative value from the owner view, and by the localnet e2e (`B short opened (pos -1e6)`).
+Plaintext instruction args and account fields (`basis`, `index`, escape_claim args) are ordinary Borsh `i128`
+(16-byte little-endian two's complement).
+
+## Commitment: exact bytes
+`commitment: [u8; 32]` on `PrivAccount` is the raw SHA3-256 digest of 80 bytes:
+`free_i128_le16 ‖ pos_i128_le16 ‖ collateral_i128_le16 ‖ salt_u128_le16 ‖ commit_tag_u128_le16`,
+where the i128s are two's complement LE (not the field encoding), `salt` is the 4th value of the owner view, and
+`commit_tag = first16_le(SHA3-256("ringside/commit/v1" ‖ program_id ‖ account ‖ commit_seq_le8))` using
+`PrivAccount.commit_seq` (the `seq` of the op that produced it). The MPC reveals it as two u128 (`lo` = digest bytes
+0..16 LE, `hi` = 16..32 LE) and the program stores `lo_le ‖ hi_le`, i.e. the digest bytes in order. Test vector:
+SHA3-256 of 80 zero bytes = `c5fa98ac…f5fe` (math test `commitment_binds_fields`). `escape_claim(free, pos, collateral, salt)`
+recomputes it on-chain.
+
+## Program id and files
+- Program id (localnet + devnet pilot, new id, never an existing Ringside program): `FcX9EeStutiQa63KGzp2VVUFv9L6CVa3CjxMqboebsMF`
+- IDL: `private/idl/ringside_private_perps.json`, TS types `private/idl/ringside_private_perps.ts`, circuit client types `private/idl/circuits.ts`.
+
+## Discriminators and byte layouts (generated from `private/idl/ringside_private_perps.json`)
+
+All accounts are Anchor (Borsh, packed, little-endian) with an 8-byte discriminator; offsets below include it.
+
+### `ArciumSignerAccount`  discriminator `d69d7a72752cd64a`
+
+| offset | field | type | bytes |
+|---|---|---|---|
+| 8 | `bump` | `u8` | 1 |
+
+Total 9 bytes.
+
+### `LiqReward`  discriminator `da623d8a4f94fe5a`
+
+| offset | field | type | bytes |
+|---|---|---|---|
+| 8 | `market` | `pubkey` | 32 |
+| 40 | `liquidator` | `pubkey` | 32 |
+| 72 | `owed` | `u64` | 8 |
+| 80 | `bump` | `u8` | 1 |
+
+Total 81 bytes.
+
+### `NonceGuard`  discriminator `675ae5745daf1faa`
+
+| offset | field | type | bytes |
+|---|---|---|---|
+| 8 | `bump` | `u8` | 1 |
+
+Total 9 bytes.
+
+### `PrivAccount`  discriminator `d557833cc73fb5af`
+
+| offset | field | type | bytes |
+|---|---|---|---|
+| 8 | `nonce` | `u128` | 16 |
+| 24 | `ct` | `[[u8; 32]; 3]` | 96 |
+| 120 | `ct_version` | `u8` | 1 |
+| 121 | `owner` | `pubkey` | 32 |
+| 153 | `market` | `pubkey` | 32 |
+| 185 | `account_id` | `u64` | 8 |
+| 193 | `view_pubkey` | `[u8; 32]` | 32 |
+| 225 | `view_nonce` | `u128` | 16 |
+| 241 | `view_ct` | `[[u8; 32]; 4]` | 128 |
+| 369 | `commitment` | `[u8; 32]` | 32 |
+| 401 | `commit_seq` | `u64` | 8 |
+| 409 | `basis` | `i128` | 16 |
+| 425 | `has_position` | `bool` | 1 |
+| 426 | `initialized` | `bool` | 1 |
+| 427 | `seq` | `u64` | 8 |
+| 435 | `pending_seq` | `u64` | 8 |
+| 443 | `pending_deposit` | `u64` | 8 |
+| 451 | `pending_amount` | `u64` | 8 |
+| 459 | `last_liq_mark_slot` | `u64` | 8 |
+| 467 | `owed` | `u64` | 8 |
+| 475 | `claim` | `u64` | 8 |
+| 483 | `claimed` | `bool` | 1 |
+| 484 | `escape_paid` | `bool` | 1 |
+| 485 | `bump` | `u8` | 1 |
+
+Total 486 bytes.
+
+### `PrivMarket`  discriminator `ef28fa80d30c6843`
+
+| offset | field | type | bytes |
+|---|---|---|---|
+| 8 | `book_nonce` | `u128` | 16 |
+| 24 | `book_ct` | `[[u8; 32]; 4]` | 128 |
+| 152 | `ct_version` | `u8` | 1 |
+| 153 | `authority` | `pubkey` | 32 |
+| 185 | `id` | `u32` | 4 |
+| 189 | `mint` | `pubkey` | 32 |
+| 221 | `vault` | `pubkey` | 32 |
+| 253 | `max_leverage` | `u64` | 8 |
+| 261 | `max_qty` | `u64` | 8 |
+| 269 | `max_positions` | `u64` | 8 |
+| 277 | `maintenance_bps` | `u64` | 8 |
+| 285 | `liq_fee` | `u64` | 8 |
+| 293 | `partial_liq` | `bool` | 1 |
+| 294 | `deposit_unit` | `u64` | 8 |
+| 302 | `min_private_positions` | `u64` | 8 |
+| 310 | `oi_insurance_mult_bps` | `u64` | 8 |
+| 318 | `private_ok` | `bool` | 1 |
+| 319 | `timing` | `MarketTiming` | 40 |
+| 359 | `mark` | `u128` | 16 |
+| 375 | `index` | `i128` | 16 |
+| 391 | `mark_slot` | `u64` | 8 |
+| 399 | `vault_free` | `u64` | 8 |
+| 407 | `owed_total` | `u64` | 8 |
+| 415 | `lp_owed` | `u64` | 8 |
+| 423 | `lp_capital` | `i128` | 16 |
+| 439 | `fees_paid` | `u64` | 8 |
+| 447 | `mode` | `u8` | 1 |
+| 448 | `book_ready` | `bool` | 1 |
+| 449 | `busy` | `bool` | 1 |
+| 450 | `pending_kind` | `u8` | 1 |
+| 451 | `pending_comp` | `pubkey` | 32 |
+| 483 | `pending_account` | `pubkey` | 32 |
+| 515 | `pending_since_slot` | `u64` | 8 |
+| 523 | `pending_mark` | `u128` | 16 |
+| 539 | `pending_index` | `i128` | 16 |
+| 555 | `pending_amount` | `u64` | 8 |
+| 563 | `last_callback_slot` | `u64` | 8 |
+| 571 | `last_lp_attempt_slot` | `u64` | 8 |
+| 579 | `stalled_since` | `u64` | 8 |
+| 587 | `escape_start_slot` | `u64` | 8 |
+| 595 | `escape_vault` | `u64` | 8 |
+| 603 | `total_claims` | `u128` | 16 |
+| 619 | `lp_escape_paid` | `bool` | 1 |
+| 620 | `n_accounts` | `u64` | 8 |
+| 628 | `n_open` | `u64` | 8 |
+| 636 | `ops_done` | `u64` | 8 |
+| 644 | `liquidations` | `u64` | 8 |
+| 652 | `stalls` | `u64` | 8 |
+| 660 | `aborts` | `u64` | 8 |
+| 668 | `bump` | `u8` | 1 |
+| 669 | `vault_bump` | `u8` | 1 |
+
+Total 670 bytes.
+
+`MarketTiming` = `stall_slots: u64`, `escape_after_slots: u64`, `escape_window_slots: u64`, `max_mark_age_slots: u64`, `lp_cooldown_slots: u64`
+
+### Instruction discriminators
+
+| ix | discriminator |
+|---|---|
+| `cancel_stale` | `a10349cc42c56778` |
+| `claim` | `3ec6d6c1d59f6cd2` |
+| `claim_lp` | `04c48e0a2bc8a403` |
+| `claim_reward` | `955fb5f25e5a9ea2` |
+| `close_position` | `7b86510031446262` |
+| `close_position_callback` | `b4f61a061075480c` |
+| `create_market` | `67e261ebc8bcfbfe` |
+| `deposit` | `f223c68952e1f2b6` |
+| `deposit_callback` | `cb54d7b10e271ecb` |
+| `enter_escape` | `b59bf47d04758b03` |
+| `escape_claim` | `4dfb9a5eb4493af1` |
+| `escape_withdraw` | `387f1fcd723094e4` |
+| `init_account_callback` | `13460f0e7aa4e44b` |
+| `init_book` | `607a312b3f3d7698` |
+| `init_book_callback` | `bb7018adb1cc1a41` |
+| `init_close_position_comp_def` | `68c6f4d2a6e3a0bb` |
+| `init_deposit_comp_def` | `73326174de4b7906` |
+| `init_init_account_comp_def` | `656d962661db7ef9` |
+| `init_init_book_comp_def` | `685a343d1685fdff` |
+| `init_liquidate_comp_def` | `adc2b2fc806f4b05` |
+| `init_lp_withdraw_check_comp_def` | `a6c8eb0330a2fd4b` |
+| `init_open_position_comp_def` | `81d6cae84e879639` |
+| `init_refresh_view_comp_def` | `7563c99fffdabc32` |
+| `init_withdraw_comp_def` | `7ba581c35cb6e2e8` |
+| `liquidate` | `dfb3e27d302e274a` |
+| `liquidate_callback` | `9c52bc3d15569450` |
+| `lp_deposit` | `1b4dd2450c2b9410` |
+| `lp_escape_withdraw` | `68e67e2ff8568d9d` |
+| `lp_withdraw` | `cdce82aaad330ba9` |
+| `lp_withdraw_check_callback` | `4be5285c0434f3e7` |
+| `open_account` | `65985bf3b024bd65` |
+| `open_position` | `87802f4d0f98f031` |
+| `open_position_callback` | `8953aec4c25a59fa` |
+| `refresh_view` | `95a972706331cc8b` |
+| `refresh_view_callback` | `ef1216c4f3fdfb32` |
+| `set_mark` | `d78d398637a47f37` |
+| `set_mode` | `9f2f93f7553554e6` |
+| `withdraw` | `b712469c946da122` |
+| `withdraw_callback` | `4b7c739badb32810` |
+
+### Event discriminators
+
+| event | discriminator | fields |
+|---|---|---|
+| `EscapeClaimed` | `b777d7416b223b79` | market: pubkey, account: pubkey, claim: u64 |
+| `EscapeStarted` | `81314cc2606e8e2d` | market: pubkey, slot: u64, mark: u128, index: i128 |
+| `Liquidated` | `e739374b00aaf644` | market: pubkey, account: pubkey, full: bool, fee_paid: bool, slot: u64 |
+| `OpAborted` | `d4f335103ace9aa4` | market: pubkey, account: pubkey, kind: u8, slot: u64 |
+| `OpDone` | `330dee3d24876d7e` | market: pubkey, account: pubkey, kind: u8, ok: bool, slot: u64, latency_slots: u64, private_ok: bool |
+| `OpQueued` | `e5114afb8eaa6a27` | market: pubkey, account: pubkey, kind: u8, slot: u64 |
+| `StaleCallback` | `1509544b0547c7de` | market: pubkey, computation: pubkey |
+| `Stalled` | `3a3203c261a6ea54` | market: pubkey, kind: u8, pending_since_slot: u64, slot: u64 |

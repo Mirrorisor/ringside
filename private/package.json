@@ -2,11 +2,13 @@
   "license": "ISC",
   "scripts": {
     "lint:fix": "prettier */*.js \"*/**/*{.js,.ts}\" -w",
-    "lint": "prettier */*.js \"*/**/*{.js,.ts}\" --check"
+    "lint": "prettier */*.js \"*/**/*{.js,.ts}\" --check",
+    "e2e": "ts-node --transpile-only scripts/e2e.ts"
   },
   "dependencies": {
     "@arcium-hq/client": "0.16.0",
-    "@anchor-lang/core": "^1.0.2"
+    "@anchor-lang/core": "^1.0.2",
+    "@solana/spl-token": "0.4.9"
   },
   "devDependencies": {
     "chai": "^4.3.4",
