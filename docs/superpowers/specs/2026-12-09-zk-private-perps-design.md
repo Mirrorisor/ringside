@@ -81,6 +81,8 @@ program that the rules hold. There are no nodes and no decryption keys anywhere.
 |---|---|
 | That an account exists, its wallet, collateral tier, open/close times, `basis` | everyone |
 | Range `[lo, hi]` (says the liquidation price is outside it) | everyone |
+| Range width over time vs public entry can indicate side after large moves; band and range are fixed functions of the mark to avoid leaking leverage | everyone |
+| Settle within the settle window (30 days after close) or an unsettled loser's escrow is swept to the LP | everyone |
 | **At close: realised PnL and payout** — with public entry/exit marks this reveals size and side **after** the position closes | everyone |
 | Forfeits | everyone (no position details) |
 | Side, size, leverage while open | owner only |

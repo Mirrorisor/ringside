@@ -13,6 +13,8 @@ your entry, or see your size while the trade is live.
 |---|---|
 | That an account exists, its wallet, collateral tier, open/close times, `basis` | everyone |
 | Range `[lo, hi]` (says the liquidation price is outside it) | everyone |
+| Range width over time vs public entry can indicate side after large moves; band and range are fixed functions of the mark to avoid leaking leverage | everyone |
+| Settle within the settle window (30 days after close) or an unsettled loser's escrow is swept to the LP | everyone |
 | **At close: realised PnL and payout** — with public entry/exit marks this reveals size and side **after** the position closes | everyone |
 | Forfeits | everyone (no position details) |
 | Side, size, leverage while open | owner only |
@@ -58,10 +60,10 @@ so any change to those requires regenerating them.
 
 ## Notes for the audit
 
-- **Forfeit clock cannot see price oscillation.** If the mark leaves the range (the clock starts), returns,
-  and leaves again with no `mark_out_of_range` call while it was inside, `forfeit` can fire without a full fresh
-  grace. v1 mitigation: the Ringside keeper resets the clocks of in-range accounts on each pass (public data only).
-  The real fix needs price history (Plan 3).
+- **Forfeit needs continuous observation.** `mark_out_of_range` records the price-source slot of each out-of-range
+  observation (`oor_price_slot`); a gap longer than `max_mark_age_slots` restarts the clock, and `forfeit` over a
+  gap resets it instead of forfeiting. A keeper must therefore call `mark_out_of_range` at least once per freshness
+  window while a position waits out its grace (the liveness burden is on the keeper, not the trader).
 - `check_proof` (feature `test-hooks`) is a test-only instruction; it is not in the committed IDL or in the
   mainnet/devnet builds.
 
