@@ -36,6 +36,8 @@ const params = {
   graceSlots: '300',
   fillDelaySlots: '10',
   claimWindowSecs: '604800',
+  settleWindowSecs: '2592000',
+  bandBps: '100',
   maxMarkAgeSlots: '150',
   minPrivatePositions: '5',
   oiInsuranceMultBps: '50000',
@@ -43,8 +45,8 @@ const params = {
   ranges: widths.map((w) => ({
     widthBps: s(w), lo: s((mark * (10000n - w)) / 10000n), hi: s((mark * (10000n + w)) / 10000n),
   })),
-  bandLo: s((mark * 9900n) / 10000n),
-  bandHi: s((mark * 10100n) / 10000n),
+  bandLo: s((mark * (10000n - 100n)) / 10000n),
+  bandHi: s((mark * (10000n + 100n)) / 10000n),
   ownerSecret: '1234567890123456789012345678901234567890',
   salt: '987654321098765432109876543210',
 };

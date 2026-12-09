@@ -98,6 +98,8 @@
   "graceSlots": "300",
   "fillDelaySlots": "10",
   "claimWindowSecs": "604800",
+  "settleWindowSecs": "2592000",
+  "bandBps": "100",
   "maxMarkAgeSlots": "150",
   "minPrivatePositions": "5",
   "oiInsuranceMultBps": "50000",
