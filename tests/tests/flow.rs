@@ -3622,3 +3622,132 @@ async fn fuzz_f2_increase_with_collateral_below_fee_is_refunded() {
     let p: perps::Position = l.env.get(pda_position(&t.pubkey(), &fx.market, perps::SIDE_SHORT)).await;
     assert_eq!(p.size_usd, 0);
 }
+
+// --- RT-02 regression (red-team PoC, grok/redteam-liq-owner-ata) -------------------------
+// `Liquidate` required the owner's USDC account (token::authority = position.owner) although
+// `liquidate` never pays the owner, so a trader who closed their USDC ATA could not be
+// liquidated by the keeper (AccountNotInitialized), and the most profitable trader could dodge
+// ADL the same way. `owner_usdc` is now unchecked by `liquidate`; `auto_deleverage` pays it only
+// when it is a live USDC account of the owner, and otherwise credits the payout to the (flat)
+// position, which the owner takes with `claim_settlement`.
+
+/// Empties and closes the trader's USDC ATA (a burn here; moving it to another wallet works the same).
+async fn close_trader_usdc(l: &mut Launched, fx: &PerpsFx) {
+    let trader = l.trader.insecure_clone();
+    let bal = l.env.token_balance(fx.trader_usdc).await;
+    let usdc = l.env.usdc_mint.pubkey();
+    l.env.send(&[
+        spl_token::instruction::burn(&spl_token::ID, &fx.trader_usdc, &usdc, &trader.pubkey(), &[], bal).unwrap(),
+        spl_token::instruction::close_account(&spl_token::ID, &fx.trader_usdc, &trader.pubkey(), &trader.pubkey(), &[]).unwrap(),
+    ], &[&trader]).await.unwrap();
+    assert!(l.env.ctx.banks_client.get_account(fx.trader_usdc).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn rt02_closing_owner_usdc_ata_does_not_block_liquidation() {
+    let (mut l, fx) = perps_market().await; // $8 Tier 0 long open
+    let keeper = fx.keeper.insecure_clone();
+    set_position_collateral(&mut l, &fx, 1_000_000).await; // under water at the mark (maintenance $1.60)
+    close_trader_usdc(&mut l, &fx).await;
+
+    // What the keeper sends: the owner's (now closed) ATA address. Liquidation goes through.
+    l.env.warp(1).await;
+    let liq = position_ix(&l, &fx, fx.position, fx.trader_usdc, true);
+    l.env.send(&[liq], &[&keeper]).await.unwrap();
+    let p: perps::Position = l.env.get(fx.position).await;
+    assert_eq!((p.size_usd, p.collateral), (0, 0), "liquidated; the trader keeps nothing");
+    assert!(l.env.ctx.banks_client.get_account(fx.trader_usdc).await.unwrap().is_none(), "nothing was created for the owner");
+}
+
+/// A profitable position in a market in ADL mode (net trader profit far over the budget).
+async fn adl_target(l: &mut Launched, fx: &PerpsFx) {
+    into_adl(l, fx, 110 * USDC as i128).await; // budget ~$25
+    edit::<perps::Position>(&mut l.env, fx.position, |p| p.entry_price_q64 /= 3).await; // winning
+}
+
+#[tokio::test]
+async fn rt02_closing_owner_usdc_ata_does_not_dodge_adl_payout_is_claimable() {
+    let (mut l, fx) = perps_market().await;
+    let keeper = fx.keeper.insecure_clone();
+    let trader = l.trader.insecure_clone();
+    adl_target(&mut l, &fx).await;
+    close_trader_usdc(&mut l, &fx).await;
+
+    let (v0, vault_bal0) = (l.env.get::<perps::Vault>(fx.vault).await, l.env.token_balance(fx.vault_usdc).await);
+    let collateral0 = (l.env.get::<perps::Position>(fx.position).await).collateral;
+    send_adl(&mut l, &fx, fx.position, fx.trader_usdc, &[], &keeper).await.expect("ADL goes through with the owner's ATA closed");
+    let p: perps::Position = l.env.get(fx.position).await;
+    assert_eq!(p.size_usd, 0, "deleveraged");
+    let credited = p.collateral;
+    assert!(credited > collateral0, "the profitable payout is credited to the flat position: {credited}");
+    assert_eq!(l.env.token_balance(fx.vault_usdc).await, vault_bal0, "no USDC left the vault");
+    let v1: perps::Vault = l.env.get(fx.vault).await;
+    assert_eq!(v1.trader_collateral, v0.trader_collateral - collateral0 + credited, "the credit stays trader money, not LP assets");
+    assert!((l.env.get::<perps::Market>(fx.market).await).adl_mode);
+
+    // The owner takes it whenever they have a USDC account again; it can't be claimed twice.
+    let usdc = l.env.usdc_mint.pubkey();
+    let payer = l.env.ctx.payer.pubkey();
+    l.env.send(&[spl_associated_token_account::instruction::create_associated_token_account_idempotent(&payer, &trader.pubkey(), &usdc, &spl_token::ID)], &[]).await.unwrap();
+    let claim = claim_settlement_ix(&fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG, l.mint);
+    l.env.send(&[claim.clone()], &[&trader]).await.unwrap();
+    assert_eq!(l.env.token_balance(fx.trader_usdc).await, credited);
+    assert_eq!(l.env.token_balance(fx.vault_usdc).await, vault_bal0 - credited);
+    assert_eq!((l.env.get::<perps::Position>(fx.position).await).collateral, 0);
+    assert_eq!((l.env.get::<perps::Vault>(fx.vault).await).trader_collateral, v1.trader_collateral - credited);
+    l.env.warp(1).await;
+    let e = l.env.send(&[claim], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), perr(perps::PerpsError::ZeroAmount));
+
+    // Only the owner can claim, and never from an open position.
+    let (mut l, fx) = perps_market().await;
+    let stranger = fx.lp.insecure_clone();
+    let lp_usdc = fx.lp_usdc;
+    let e = l.env.send(&[claim_settlement_ix(&fx, stranger.pubkey(), lp_usdc, perps::SIDE_LONG, l.mint)], &[&stranger]).await.unwrap_err();
+    assert!(matches!(e.unwrap(), TransactionError::InstructionError(_, _)), "a stranger's claim is refused");
+    let trader = l.trader.insecure_clone();
+    let e = l.env.send(&[claim_settlement_ix(&fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG, l.mint)], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), perr(perps::PerpsError::PositionOpen));
+}
+
+/// A classic SPL token account (ATAs included) can be handed to another owner with SetAuthority, which
+/// would also block an ATA-based payout for good (the address is taken). ADL then credits as well,
+/// and never pays the account's new owner.
+#[tokio::test]
+async fn rt02_owner_usdc_handed_to_someone_else_is_credited_not_paid() {
+    let (mut l, fx) = perps_market().await;
+    let keeper = fx.keeper.insecure_clone();
+    let trader = l.trader.insecure_clone();
+    adl_target(&mut l, &fx).await;
+    let other = Keypair::new();
+    l.env.send(&[spl_token::instruction::set_authority(&spl_token::ID, &fx.trader_usdc, Some(&other.pubkey()), spl_token::instruction::AuthorityType::AccountOwner, &trader.pubkey(), &[]).unwrap()], &[&trader]).await.unwrap();
+    let bal0 = l.env.token_balance(fx.trader_usdc).await;
+    send_adl(&mut l, &fx, fx.position, fx.trader_usdc, &[], &keeper).await.expect("ADL goes through");
+    assert_eq!(l.env.token_balance(fx.trader_usdc).await, bal0, "the account's new owner is not paid");
+    let p: perps::Position = l.env.get(fx.position).await;
+    assert!(p.size_usd == 0 && p.collateral > 0, "credited to the position");
+}
+
+#[tokio::test]
+async fn rt02_adl_still_pays_a_live_owner_account_directly() {
+    let (mut l, fx) = perps_market().await;
+    let keeper = fx.keeper.insecure_clone();
+    adl_target(&mut l, &fx).await;
+    let bal0 = l.env.token_balance(fx.trader_usdc).await;
+    send_adl(&mut l, &fx, fx.position, fx.trader_usdc, &[], &keeper).await.unwrap();
+    let p: perps::Position = l.env.get(fx.position).await;
+    assert_eq!((p.size_usd, p.collateral), (0, 0), "nothing credited");
+    assert!(l.env.token_balance(fx.trader_usdc).await > bal0, "paid straight to the owner");
+}
+
+fn claim_settlement_ix(fx: &PerpsFx, owner: Pubkey, owner_usdc: Pubkey, side: u8, mint: Pubkey) -> Instruction {
+    let market = Pubkey::find_program_address(&[perps::SEED_MARKET, mint.as_ref()], &perps::ID).0;
+    assert_eq!(market, fx.market);
+    let position = Pubkey::find_program_address(&[perps::SEED_POSITION, owner.as_ref(), market.as_ref(), &[side]], &perps::ID).0;
+    Instruction {
+        program_id: perps::ID,
+        accounts: perps::accounts::ClaimSettlement { owner, vault: fx.vault, vault_usdc: fx.vault_usdc, position, owner_usdc, token_program: spl_token::ID }
+            .to_account_metas(None),
+        data: perps::instruction::ClaimSettlement {}.data(),
+    }
+}

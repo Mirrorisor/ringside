@@ -736,11 +736,38 @@ pub mod ringside_perps {
         sync_position(vault, market, pos.side, (pos.size_usd, pos.entry_price_q64), (0, 0), net0);
         let (payout, shortfall) = lp_backed_payout(vault, ctx.accounts.vault_usdc.amount, payout);
         let realized = book_shortfall(market, pos, realized, shortfall);
-        pay_from_vault(vault, &ctx.accounts.vault_usdc, &ctx.accounts.owner_usdc, &ctx.accounts.token_program, payout)?;
+        // RT-02: the owner can close their USDC account (or hand it to someone else) to dodge ADL, so
+        // the payout only goes there when it is a live USDC account of theirs. Otherwise it stays in
+        // the vault as the flat position's collateral (still trader money, not LP assets) for the
+        // owner to take with `claim_settlement`.
+        let paid = is_owner_usdc_account(&ctx.accounts.owner_usdc, &vault.usdc_mint, &pos.owner);
+        if paid {
+            pay_token_from_vault(vault, &ctx.accounts.vault_usdc, &ctx.accounts.owner_usdc.to_account_info(), &ctx.accounts.token_program, payout)?;
+        }
         emit!(PositionClosed { owner: pos.owner, market: pos.market, side: pos.side, realized_pnl: realized as i64, payout, mark_q64: px, reason: 2 });
         reset_position(pos);
+        if !paid && payout > 0 {
+            pos.collateral = payout;
+            vault.trader_collateral += payout;
+            emit!(SettlementCredited { owner: pos.owner, market: pos.market, side: pos.side, amount: payout });
+        }
         cover_with_insurance(vault, market);
         refresh_upnl(vault, market, mark, clock.slot);
+        Ok(())
+    }
+
+    /// The owner takes what ADL credited to their flat position because their USDC account could
+    /// not receive it (closed, or no longer theirs: see `auto_deleverage`). Works while paused.
+    pub fn claim_settlement(ctx: Context<ClaimSettlement>) -> Result<()> {
+        let pos = &mut ctx.accounts.position;
+        require!(pos.size_usd == 0, PerpsError::PositionOpen);
+        let amount = pos.collateral;
+        require!(amount > 0, PerpsError::ZeroAmount);
+        pos.collateral = 0;
+        let vault = &mut ctx.accounts.vault;
+        vault.trader_collateral -= amount;
+        pay_from_vault(vault, &ctx.accounts.vault_usdc, &ctx.accounts.owner_usdc, &ctx.accounts.token_program, amount)?;
+        emit!(SettlementClaimed { owner: pos.owner, market: pos.market, side: pos.side, amount });
         Ok(())
     }
 
@@ -1199,7 +1226,58 @@ pub fn price_view(m: &Market, curve: &Curve, rem: &[AccountInfo], slot: u64, now
     if m.tier == 0 {
         return Ok(PriceView { twap: curve.twap_q64(slot, TWAP_WINDOW_SLOTS), spot: curve.last_price_q64, sol_reserve: curve.virtual_sol_lamports(), warming: false });
     }
-    pool_view(curve.mint, expected_pool(m, curve.mint), warmup_price(m), rem, now)
+    let mut v = pool_view(curve.mint, expected_pool(m, curve.mint), warmup_price(m), rem, now)?;
+    // RT-01: the vault balance can be raised inside the very transaction that fills an order
+    // (permissionless, price-neutral Raydium deposit -> execute_order -> withdraw), so caps
+    // never see more SOL than the burned graduation liquidity holds at the TWAP.
+    v.sol_reserve = v.sol_reserve.min(graduated_sol_reserve(curve, v.twap));
+    Ok(v)
+}
+
+/// SOL that a graduated market's PERMANENT pool liquidity holds at `twap_q64`: what OI caps are
+/// sized from after graduation (taken as the minimum with the pool's live SOL, see `price_view`).
+///
+/// `migrate` opens the pool with `pool_sol` lamports at the curve's final price `p_g` and burns
+/// every LP token, so that liquidity can never leave. On a constant-product pool its SOL at price
+/// `p` is `pool_sol * sqrt(p / p_g)`. Both inputs are fixed or time-weighted: the curve's final
+/// virtual reserves never change after the sellout, and the pool TWAP (from Raydium's observation
+/// history, never the live price) cannot be moved inside one transaction. Anything else in the
+/// vaults (a flash deposit, liquidity someone added earlier and can pull at any time, a swap made
+/// in the same transaction) does not raise the caps; less SOL in the pool still lowers them.
+///
+/// `pool_sol` is reconstructed from the curve: `real_sol` at the sellout is `virtual_sol -
+/// INITIAL_VIRTUAL_SOL` (`migrate` zeroes `real_sol`), less the LARGEST graduation fee allowed
+/// and the pool-creation reserve, so it never overstates the pool (mainnet: ~0.6% under it, the
+/// devnet build ~4%). LP fees Raydium adds to the pool over time are not counted either.
+pub fn graduated_sol_reserve(curve: &Curve, twap_q64: u128) -> u64 {
+    let raised = curve.virtual_sol.saturating_sub(ringside_launch::INITIAL_VIRTUAL_SOL);
+    let pool_sol = raised
+        .saturating_sub(ringside_launch::max_graduation_fee(raised))
+        .saturating_sub(ringside_launch::POOL_CREATION_RESERVE);
+    if curve.virtual_tokens == 0 {
+        return 0;
+    }
+    let grad_q64 = ((curve.virtual_sol as u128) << 64) / curve.virtual_tokens as u128;
+    let root_grad = isqrt_u128(grad_q64);
+    if root_grad == 0 {
+        return 0;
+    }
+    ((pool_sol as u128) * isqrt_u128(twap_q64) / root_grad).min(u64::MAX as u128) as u64
+}
+
+/// Floor square root (Newton's method; no float, no std `isqrt` on the SBF toolchain).
+pub fn isqrt_u128(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = 1u128 << ((128 - n.leading_zeros()).div_ceil(2));
+    loop {
+        let y = (x + n / x) >> 1;
+        if y >= x {
+            return x;
+        }
+        x = y;
+    }
 }
 
 /// The price a graduated market keeps until its pool has TWAP history: the
@@ -1858,6 +1936,43 @@ fn pay_from_vault<'info>(
     )
 }
 
+/// `pay_from_vault` to an account that is not deserialized as a `TokenAccount` (checked by the caller).
+fn pay_token_from_vault<'info>(
+    v: &Account<'info, Vault>,
+    from: &Account<'info, TokenAccount>,
+    to: &AccountInfo<'info>,
+    token_program: &Program<'info, Token>,
+    amount: u64,
+) -> Result<()> {
+    if amount == 0 {
+        return Ok(());
+    }
+    let seeds: &[&[&[u8]]] = &[&[SEED_VAULT, &[v.bump]]];
+    token::transfer(
+        CpiContext::new_with_signer(
+            token_program.to_account_info(),
+            Transfer { from: from.to_account_info(), to: to.clone(), authority: v.to_account_info() },
+            seeds,
+        ),
+        amount,
+    )
+}
+
+/// True if `info` is an initialized, unfrozen SPL token account for `mint` owned by `owner`:
+/// one a payout to `owner` can be sent to. Never errors.
+pub fn is_owner_usdc_account(info: &AccountInfo, mint: &Pubkey, owner: &Pubkey) -> bool {
+    use anchor_spl::token::spl_token::{self, state::{Account as SplAccount, AccountState}};
+    use anchor_lang::solana_program::program_pack::Pack;
+    if *info.owner != spl_token::ID || info.data_len() != SplAccount::LEN {
+        return false;
+    }
+    let Ok(data) = info.try_borrow_data() else { return false };
+    match SplAccount::unpack(&data) {
+        Ok(a) => a.mint == *mint && a.owner == *owner && a.state == AccountState::Initialized,
+        Err(_) => false,
+    }
+}
+
 fn mul_bps(amount: u64, bps: u128) -> u64 {
     ((amount as u128) * bps / BPS) as u64
 }
@@ -2045,6 +2160,9 @@ pub struct Position {
     pub owner: Pubkey,
     pub market: Pubkey,
     pub side: u8,
+    /// Margin of an open position. On a flat one (`size_usd == 0`) it is an ADL payout the owner's
+    /// USDC account could not receive (RT-02), claimable with `claim_settlement` and used as margin
+    /// by the owner's next open on this position. Counted in `Vault::trader_collateral` either way.
     pub collateral: u64,
     pub size_usd: u64,
     pub entry_price_q64: u128,
@@ -2368,10 +2486,29 @@ pub struct Liquidate<'info> {
     pub curve: Box<Account<'info, Curve>>,
     #[account(mut, has_one = market)]
     pub position: Box<Account<'info, Position>>,
-    #[account(mut, token::mint = vault.usdc_mint, token::authority = position.owner)]
-    pub owner_usdc: Box<Account<'info, TokenAccount>>,
+    /// CHECK: RT-02. The owner's USDC account. `liquidate` ignores it (the owner is paid nothing);
+    /// `auto_deleverage` pays its payout here only if it is a live USDC token account of
+    /// `position.owner` (`is_owner_usdc_account`), and otherwise credits it to the flat position
+    /// (`claim_settlement`). Never constrained, so closing it, or handing it to another owner,
+    /// can't block a liquidation or ADL. Kept in the list so the accounts don't change.
+    #[account(mut)]
+    pub owner_usdc: UncheckedAccount<'info>,
     #[account(mut, token::mint = vault.usdc_mint)]
     pub keeper_usdc: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
+pub struct ClaimSettlement<'info> {
+    pub owner: Signer<'info>,
+    #[account(mut, seeds = [SEED_VAULT], bump = vault.bump)]
+    pub vault: Box<Account<'info, Vault>>,
+    #[account(mut, seeds = [SEED_VAULT_USDC], bump)]
+    pub vault_usdc: Box<Account<'info, TokenAccount>>,
+    #[account(mut, has_one = owner)]
+    pub position: Box<Account<'info, Position>>,
+    #[account(mut, token::mint = vault.usdc_mint, token::authority = owner)]
+    pub owner_usdc: Box<Account<'info, TokenAccount>>,
     pub token_program: Program<'info, Token>,
 }
 
@@ -2581,6 +2718,24 @@ pub struct PayoutShortfall {
     pub shortfall: u64,
 }
 
+/// RT-02: an ADL payout the owner's USDC account could not receive, kept on the flat position.
+#[event]
+pub struct SettlementCredited {
+    pub owner: Pubkey,
+    pub market: Pubkey,
+    pub side: u8,
+    pub amount: u64,
+}
+
+/// RT-02: the owner took a credited ADL payout (`claim_settlement`).
+#[event]
+pub struct SettlementClaimed {
+    pub owner: Pubkey,
+    pub market: Pubkey,
+    pub side: u8,
+    pub amount: u64,
+}
+
 #[event]
 pub struct OrderRejected {
     pub owner: Pubkey,
@@ -2724,6 +2879,9 @@ pub enum PerpsError {
     BadMarketAccount,
     #[msg("The unrealised-profit checkpoint is stale: run checkpoint_upnl over every market with open interest first")]
     StaleCheckpoint,
+    /// Appended (RT-02): codes of the variants above are unchanged.
+    #[msg("The position is still open: close it first")]
+    PositionOpen,
 }
 
 /// Off-chain test hooks: thin public wrappers over the program's private pure helpers so the
@@ -2746,6 +2904,44 @@ pub mod fuzz_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isqrt_is_the_floor_square_root() {
+        for n in [0u128, 1, 2, 3, 4, 15, 16, 17, 99, 100, 1 << 64, (1 << 64) + 1, u64::MAX as u128, u128::MAX, u128::MAX - 1] {
+            let r = isqrt_u128(n);
+            assert!(r.checked_mul(r).map_or(false, |sq| sq <= n), "{n}: {r}");
+            assert!((r + 1).checked_mul(r + 1).map_or(true, |sq| sq > n), "{n}: {r}");
+        }
+    }
+
+    /// RT-01: the graduated reserve follows the TWAP like the burned pool liquidity (sqrt of the price
+    /// move) and starts just under the SOL `migrate` puts in the pool.
+    #[test]
+    fn graduated_reserve_tracks_the_burned_liquidity_at_the_twap() {
+        use ringside_launch::{Observation, OBSERVATIONS};
+        let mut c = Curve {
+            mint: Pubkey::default(), creator: Pubkey::default(), name: String::new(), symbol: String::new(), uri: String::new(),
+            virtual_sol: 1, virtual_tokens: 1, real_sol: 0, real_tokens: 0, creator_fees_owed: 0, dev_locked_tokens: 0, dev_unlock_ts: 0,
+            complete: true, migrated: true, created_slot: 0, created_ts: 0, price_cumulative: 0, last_price_q64: 0, last_slot: 0,
+            observations: [Observation::default(); OBSERVATIONS], obs_index: 0, obs_count: 1, bump: 0, creator_fees_locked: 0,
+        };
+        let k = (ringside_launch::INITIAL_VIRTUAL_SOL as u128) * (ringside_launch::INITIAL_VIRTUAL_TOKENS as u128);
+        c.virtual_tokens = ringside_launch::INITIAL_VIRTUAL_TOKENS - ringside_launch::CURVE_SUPPLY;
+        c.virtual_sol = (k / c.virtual_tokens as u128) as u64;
+        let raised = ringside_launch::graduation_raised_lamports();
+        let actual_pool_sol = raised - 1_000_000 - ringside_launch::POOL_CREATION_RESERVE; // a small configured fee
+        let p_g = ((c.virtual_sol as u128) << 64) / c.virtual_tokens as u128;
+        let at_grad = graduated_sol_reserve(&c, p_g);
+        assert!(at_grad <= actual_pool_sol && at_grad * 100 >= actual_pool_sol * 90, "{at_grad} vs {actual_pool_sol}");
+        // 4x the price: the pool's SOL doubles; a quarter: it halves.
+        let up = graduated_sol_reserve(&c, p_g * 4);
+        let down = graduated_sol_reserve(&c, p_g / 4);
+        assert!(up.abs_diff(2 * at_grad) <= at_grad / 1_000_000 + 2, "{up} vs 2x {at_grad}");
+        assert!(down.abs_diff(at_grad / 2) <= at_grad / 1_000_000 + 2, "{down} vs half {at_grad}");
+        // No overflow at absurd prices; zero price, zero reserve.
+        let _ = graduated_sol_reserve(&c, u128::MAX);
+        assert_eq!(graduated_sol_reserve(&c, 0), 0);
+    }
 
     fn pos(side: u8, size: u64, collateral: u64, entry: u128) -> Position {
         Position { owner: Pubkey::default(), market: Pubkey::default(), side, collateral, size_usd: size, entry_price_q64: entry, funding_snapshot: 0, opened_slot: 0, bump: 0 }

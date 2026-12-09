@@ -209,3 +209,26 @@ Repros: `tests-invariants/tests/regressions.rs` (`f1_winner_paid_from_other_trad
   side effects right after the upgrade: a market whose open profit already exceeds the LP net assets
   enters ADL on the keeper's next probe, and LP withdrawals that would leave a market under-backed are
   refused (`OiUtilization`).
+
+## Red-team RT-01 / RT-02 (branch `grok/fix-rt01-rt02`)
+
+- **RT-01, graduated caps from flash liquidity.** A Tier 1+ market's OI, per-account and skew caps were sized from the pool's live wSOL balance, which a permissionless,
+  price-neutral Raydium deposit raises inside the transaction that fills the order (deposit, `execute_order`, withdraw: 3x the account cap, for free). `price_view` now
+  uses `min(live pool SOL, graduated_sol_reserve(curve, twap))`: the SOL the burned graduation liquidity holds at the pool TWAP (`pool_sol_at_graduation x sqrt(twap / p_grad)`,
+  reconstructed from the curve's final virtual reserves with the largest allowed graduation fee, so never above the real pool). A flash deposit, liquidity someone added
+  earlier (it can leave at any time), or a swap in the same transaction no longer raises the caps; a thinner pool still lowers them. Funding uses the same figure.
+  Chosen over a stored, rate-limited reserve or an LP lock because it needs no new account field, no migration and no change to any instruction's accounts.
+  Residual: Tier 0 caps still use the curve's virtual SOL, which a buy raises (costs the curve's fees, moves the spot the open is filled against); not changed here.
+- **RT-02, liquidation and ADL blocked by the owner's USDC account.** `Liquidate.owner_usdc` was constrained to a token account of the owner although `liquidate`
+  never pays the owner, so closing it made the keeper's liquidation fail (`AccountNotInitialized`). It is now unchecked by `liquidate`. `auto_deleverage` (same accounts)
+  pays its payout there only when it is a live USDC account of the owner; otherwise (closed, or handed to someone else with SetAuthority, which a classic SPL ATA allows)
+  the payout stays in the vault as the flat position's `collateral`, still counted in `trader_collateral`, and the owner takes it with the new `claim_settlement`
+  (also sponsored by the relayer; the app shows a Claim row). An ATA created by the program would not do: its owner can be reassigned and its address then stays taken.
+  The keeper logs failed simulations, no longer stops the liquidation scan on an error, and in ADL skips a failing position instead of `break`ing (only `NotAdl` ends the pass).
+- **Interface:** no account changes on existing instructions (`owner_usdc` keeps its slot, so old and new keepers both work). Added: `claim_settlement`, error `PositionOpen`
+  (appended, other codes unchanged), events `SettlementCredited` / `SettlementClaimed`. IDL regenerated.
+- **Migration:** none. No account layout changes and no new counters, so markets with open positions can be upgraded in place; positions are untouched. After the upgrade,
+  new opens on graduated markets can see lower caps (never higher).
+- **Tests:** `rt01_flash_liquidity_does_not_inflate_tier1_caps_in_one_transaction` (tests-graduation, real Raydium CPMM), `rt02_*` (tests/flow.rs: liquidation with a closed
+  ATA, ADL with a closed ATA then `claim_settlement`, ADL with a reassigned ATA, ADL to a live account), unit tests for `isqrt_u128` and `graduated_sol_reserve`, client tests for
+  the ADL pass, `claim_settlement` instruction and relayer policy. The RT-01 and RT-02 PoC tests fail on main and pass here.

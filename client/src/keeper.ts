@@ -323,11 +323,19 @@ export class Keeper {
       const positions = (await this.accounts(ACC.position))
         .map((a) => decodePosition(a.key, a.data))
         .filter((p) => p.sizeUsd > 0n);
+      // One position that can't be liquidated (or an RPC error on it) never stops the scan. The program
+      // ignores the owner's USDC account here (RT-02), so a trader who closes it can't block their liquidation.
       for (const p of positions) {
         const m = this.markets.get(p.market);
         if (!m) continue;
-        const ix = await this.positionIx(IX.liquidate, p, m);
-        if (await this.wouldSucceed(ix)) await this.guard(p.key, () => this.sendIx(ix));
+        try {
+          const ix = await this.positionIx(IX.liquidate, p, m);
+          const sim = await this.simulate(ix);
+          if (sim.ok) await this.guard(p.key, () => this.sendIx(ix));
+          else if (!/Healthy/.test(sim.reason)) console.warn(`[keeper] liquidate ${p.key}: simulation failed — ${sim.reason}`);
+        } catch (e) {
+          console.warn(`[keeper] liquidate ${p.key}: ${(e as Error).message}`);
+        }
       }
       // ADL: highest profit ratio (PnL / collateral) first, by an estimate at the band
       // anchor, the order the program checks. The program re-checks profitability at
@@ -339,18 +347,32 @@ export class Keeper {
       // no fill may be around to notice. The first simulation failing (NotAdl) ends the probe.
       for (const m of on("adl") ? [...this.markets.values()].filter((x) => x.adlMode || this.adlProbeDue(x.key)) : []) {
         const ranked = rankForAdl(positions.filter((p) => p.market === m.key), m.bandAnchorQ64);
-        for (let i = 0; i < ranked.length; i++) {
-          const p = ranked[i];
+        await forEachAdlTarget(ranked, async (p, i) => {
           // Up to ADL_FULL_ORDER_MAX open positions the program wants EVERY other open position as proof of
           // the ranking (AdlIncomplete otherwise); above that it accepts the next ADL_EVIDENCE.
           const rest = ranked.slice(i + 1);
           const evidence = (ranked.length - i <= ADL_FULL_ORDER_MAX ? rest : rest.slice(0, ADL_EVIDENCE)).map((x) => ro(x.key));
-          let ix = await this.positionIx(IX.autoDeleverage, p, m);
-          const withEvidence = { ...ix, accounts: [...(ix.accounts ?? []), ...evidence] };
-          if (evidence.length && (await this.wouldSucceed(withEvidence))) ix = withEvidence;
-          else if (!(await this.wouldSucceed(ix))) break; // budget restored or nothing left in profit
-          await this.guard(p.key, () => this.sendIx(ix));
-        }
+          try {
+            let ix = await this.positionIx(IX.autoDeleverage, p, m);
+            const withEvidence = { ...ix, accounts: [...(ix.accounts ?? []), ...evidence] };
+            if (evidence.length && (await this.wouldSucceed(withEvidence))) ix = withEvidence;
+            else {
+              const sim = await this.simulate(ix);
+              if (!sim.ok) {
+                // The market left ADL: nobody else in it is deleveraged. Any other failure is this
+                // position's alone (RT-02: one position used to stop ADL for the whole market).
+                if (adlStops(sim.reason)) return "stop";
+                console.warn(`[keeper] adl ${p.key}: simulation failed, trying the next position — ${sim.reason}`);
+                return "skip";
+              }
+            }
+            await this.guard(p.key, () => this.sendIx(ix));
+            return "done";
+          } catch (e) {
+            console.warn(`[keeper] adl ${p.key}: ${(e as Error).message}`);
+            return "skip";
+          }
+        });
       }
     }
 
@@ -646,11 +668,17 @@ export class Keeper {
   }
 
   private async wouldSucceed(ix: Instruction): Promise<boolean> {
+    return (await this.simulate(ix)).ok;
+  }
+
+  /** Simulates `ix`; on failure `reason` is the program's error line from the logs (or the raw error). */
+  private async simulate(ix: Instruction): Promise<{ ok: boolean; reason: string }> {
     const tx = await this.build(ix);
     const sim = await this.rpc
       .simulateTransaction(getBase64EncodedWireTransaction(tx), { encoding: "base64", sigVerify: false })
       .send();
-    return sim.value.err === null;
+    if (sim.value.err === null) return { ok: true, reason: "" };
+    return { ok: false, reason: simulationReason(sim.value.logs ?? [], sim.value.err) };
   }
 
   private async sendIx(ix: Instruction, computeUnits?: number) {
@@ -683,6 +711,43 @@ export class Keeper {
 
 /** Quanto PnL estimate in USDC base units at a Q64 price. */
 /** Profitable positions, highest unrealised profit ratio (PnL / collateral) first: the order the program's ADL check uses. */
+/**
+ * Walks the ADL ranking in order. A position that fails (`"skip"`, or a throw) never ends the pass: the next one
+ * is tried. Only `"stop"` (the market left ADL mode) ends it. RT-02: the keeper used to `break` at the first
+ * failure, so one trader who closed their USDC account stopped ADL for the whole market.
+ */
+export async function forEachAdlTarget<T>(ranked: readonly T[], attempt: (p: T, i: number) => Promise<"done" | "skip" | "stop">): Promise<void> {
+  for (let i = 0; i < ranked.length; i++) {
+    let r: "done" | "skip" | "stop";
+    try {
+      r = await attempt(ranked[i], i);
+    } catch {
+      r = "skip";
+    }
+    if (r === "stop") return;
+  }
+}
+
+/** The program's error from simulation logs ("Error Code: X. Error Number: N. ..."), else the raw error. */
+export function simulationReason(logs: readonly string[], err: unknown): string {
+  const line = logs.find((l) => l.includes("Error Code")) ?? logs.find((l) => l.includes("Error Message"));
+  if (line) return line;
+  try {
+    return JSON.stringify(err, (_k, v) => (typeof v === "bigint" ? v.toString() : v));
+  } catch {
+    return String(err);
+  }
+}
+
+/**
+ * Whether an ADL simulation failure ends ADL for the whole market (it left ADL mode: `NotAdl`), rather than
+ * being about this one position (not profitable at the real mark, ranking evidence, a bad account...), in which
+ * case the keeper moves on to the next position instead of stopping (RT-02).
+ */
+export function adlStops(reason: string): boolean {
+  return /Error Code: NotAdl\b/.test(reason);
+}
+
 export function rankForAdl(positions: Position[], priceQ64: bigint): Position[] {
   return positions
     .map((p) => ({ p, ratio: (estPnl(p, priceQ64) * 1_000_000n) / (p.collateral > 0n ? p.collateral : 1n), pnl: estPnl(p, priceQ64) }))
