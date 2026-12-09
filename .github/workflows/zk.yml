@@ -1,0 +1,34 @@
+name: zk
+
+on:
+  pull_request:
+    paths:
+      - 'zk/**'
+      - '.github/workflows/zk.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'zk/**'
+      - '.github/workflows/zk.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  circuits:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: zk
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: zk/package-lock.json
+      - run: npm ci
+      # The tests compile the circuits themselves (circom2 npm package, wasm) and check the committed
+      # fixtures and verifying keys. They do not need the dev zkeys, so there is no setup step here:
+      # `npm run build:circuits` would run a local powers-of-tau and take far longer for nothing.
+      - run: npm test

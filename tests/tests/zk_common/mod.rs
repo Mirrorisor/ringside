@@ -1,0 +1,521 @@
+//! Shared helpers for the ZK perps flow and attack tests (moved out of zk.rs unchanged).
+#![allow(dead_code, unused_imports)]
+
+use anchor_lang::{AccountDeserialize, AccountSerialize, InstructionData, ToAccountMetas};
+use solana_program_test::{processor, BanksClientError, ProgramTest, ProgramTestContext};
+use solana_sdk::{
+    account::Account,
+    account_info::AccountInfo,
+    compute_budget::ComputeBudgetInstruction,
+    entrypoint::ProgramResult,
+    instruction::{Instruction, InstructionError},
+    program_pack::Pack,
+    pubkey::Pubkey,
+    signature::{Keypair, Signer},
+    system_program,
+    transaction::{Transaction, TransactionError},
+};
+
+use ringside_zk_perps as zk;
+use zk::testing::{test_params, TEST_MARKET_ID, TEST_MARK_Q64};
+use zk::{Status, ZkAccount, ZkError, ZkMarket, ZkProof};
+
+pub const SOL: u64 = 1_000_000_000;
+pub const USDC: u64 = 1_000_000;
+
+pub fn zk_entry(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+    // Anchor's entry wants one lifetime for the slice and its items.
+    let accounts: &[AccountInfo] = unsafe { std::mem::transmute(accounts) };
+    zk::entry(program_id, accounts, data)
+}
+
+pub fn mint_key() -> Pubkey {
+    Keypair::new_from_array([5u8; 32]).pubkey()
+}
+
+pub struct Env {
+    pub ctx: ProgramTestContext,
+    pub authority: Keypair,
+    pub authority_usdc: Pubkey,
+    pub market: Pubkey,
+    pub vault: Pubkey,
+    pub owner: Keypair,
+    pub owner_usdc: Pubkey,
+}
+
+pub fn packed_mint() -> Account {
+    let m = spl_token::state::Mint { mint_authority: None.into(), supply: 0, decimals: 6, is_initialized: true, freeze_authority: None.into() };
+    let mut data = vec![0u8; spl_token::state::Mint::LEN];
+    spl_token::state::Mint::pack(m, &mut data).unwrap();
+    Account { lamports: SOL, data, owner: spl_token::ID, executable: false, rent_epoch: 0 }
+}
+
+pub fn packed_token(owner: Pubkey, amount: u64) -> Account {
+    let t = spl_token::state::Account {
+        mint: mint_key(),
+        owner,
+        amount,
+        delegate: None.into(),
+        state: spl_token::state::AccountState::Initialized,
+        is_native: None.into(),
+        delegated_amount: 0,
+        close_authority: None.into(),
+    };
+    let mut data = vec![0u8; spl_token::state::Account::LEN];
+    spl_token::state::Account::pack(t, &mut data).unwrap();
+    Account { lamports: SOL, data, owner: spl_token::ID, executable: false, rent_epoch: 0 }
+}
+
+pub async fn setup() -> Env {
+    let mut pt = ProgramTest::default();
+    pt.prefer_bpf(false);
+    pt.add_program("ringside_zk_perps", zk::ID, processor!(zk_entry));
+    let authority = Keypair::new();
+    let authority_usdc = Pubkey::new_unique();
+    pt.add_account(authority.pubkey(), Account { lamports: 100 * SOL, owner: system_program::ID, ..Account::default() });
+    pt.add_account(mint_key(), packed_mint());
+    pt.add_account(authority_usdc, packed_token(authority.pubkey(), 1_000_000 * USDC));
+    // The fixtures' owner (seed 9s) with SOL for rent and 10,000 USDC.
+    let owner = Keypair::new_from_array([9u8; 32]);
+    // The fixtures' settle proofs bind the owner's associated token account as the payout wallet.
+    let owner_usdc = spl_associated_token_account::get_associated_token_address(&owner.pubkey(), &mint_key());
+    pt.add_account(owner.pubkey(), Account { lamports: 100 * SOL, owner: system_program::ID, ..Account::default() });
+    pt.add_account(owner_usdc, packed_token(owner.pubkey(), 10_000 * USDC));
+    let ctx = pt.start_with_context().await;
+    let (market, _) = Pubkey::find_program_address(&[b"zkmarket", &TEST_MARKET_ID.to_le_bytes()], &zk::ID);
+    let (vault, _) = Pubkey::find_program_address(&[b"zkvault", market.as_ref()], &zk::ID);
+    Env { ctx, authority, authority_usdc, market, vault, owner, owner_usdc }
+}
+
+impl Env {
+    pub async fn send(&mut self, ixs: &[Instruction], signers: &[&Keypair]) -> Result<(), BanksClientError> {
+        let payer = self.ctx.payer.insecure_clone();
+        let mut all: Vec<&Keypair> = vec![&payer];
+        all.extend_from_slice(signers);
+        let bh = self.ctx.banks_client.get_latest_blockhash().await.unwrap();
+        let tx = Transaction::new_signed_with_payer(ixs, Some(&payer.pubkey()), &all, bh);
+        self.ctx.banks_client.process_transaction(tx).await?;
+        // After every successful step the vault must still match the ledger.
+        self.assert_conserved().await;
+        Ok(())
+    }
+
+    /// vault USDC == lp_capital + insurance + the escrow of every non-Done account
+    /// (PendingOpen: tier = collateral + open fee; later statuses: collateral, the fee is insurance by then).
+    pub async fn assert_conserved(&mut self) {
+        let Some(acc) = self.ctx.banks_client.get_account(self.market).await.unwrap() else { return };
+        let m = ZkMarket::try_deserialize(&mut acc.data.as_slice()).unwrap();
+        let Some(vault) = self.ctx.banks_client.get_account(self.vault).await.unwrap() else { return };
+        let vault = spl_token::state::Account::unpack(&vault.data).unwrap().amount as u128;
+        let mut escrow = 0u128;
+        for id in 1..=8u64 {
+            let Some(acc) = self.ctx.banks_client.get_account(self.account_key(id)).await.unwrap() else { continue };
+            let a = ZkAccount::try_deserialize(&mut acc.data.as_slice()).unwrap();
+            escrow += match a.status {
+                Status::Done => 0,
+                Status::PendingOpen => a.collateral as u128 + a.open_fee_paid as u128,
+                _ => a.collateral as u128,
+            };
+        }
+        assert_eq!(vault, m.lp_capital as u128 + m.insurance as u128 + escrow, "vault must equal lp + insurance + escrow");
+    }
+
+    pub async fn market(&mut self) -> ZkMarket {
+        let acc = self.ctx.banks_client.get_account(self.market).await.unwrap().expect("market exists");
+        ZkMarket::try_deserialize(&mut acc.data.as_slice()).unwrap()
+    }
+
+    pub async fn token_balance(&mut self, key: Pubkey) -> u64 {
+        let acc = self.ctx.banks_client.get_account(key).await.unwrap().unwrap();
+        spl_token::state::Account::unpack(&acc.data).unwrap().amount
+    }
+
+    pub async fn warp(&mut self, slots: u64) {
+        let now = self.ctx.banks_client.get_root_slot().await.unwrap();
+        self.ctx.warp_to_slot(now + slots).unwrap();
+    }
+
+    pub async fn advance_clock(&mut self, seconds: i64) {
+        let mut clock: solana_sdk::clock::Clock = self.ctx.banks_client.get_sysvar().await.unwrap();
+        clock.unix_timestamp += seconds;
+        self.ctx.set_sysvar(&clock);
+    }
+
+    pub fn init_ix(&self) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::InitMarket {
+                authority: self.authority.pubkey(),
+                market: self.market,
+                usdc_mint: mint_key(),
+                vault: self.vault,
+                token_program: spl_token::ID,
+                system_program: system_program::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::InitMarket { id: TEST_MARKET_ID, params: test_params() }.data(),
+        }
+    }
+
+    pub async fn init_market(&mut self) {
+        let ix = self.init_ix();
+        let a = self.authority.insecure_clone();
+        self.send(&[ix], &[&a]).await.unwrap();
+    }
+
+    pub fn authority_ix(&self, authority: Pubkey, data: Vec<u8>) -> Instruction {
+        Instruction { program_id: zk::ID, accounts: zk::accounts::AuthorityOnly { authority, market: self.market }.to_account_metas(None), data }
+    }
+
+    pub fn crank_ix(&self) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::CrankFunding { market: self.market }.to_account_metas(None),
+            data: zk::instruction::CrankFunding {}.data(),
+        }
+    }
+
+    pub fn deposit_ix(&self, amount: u64) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::LpDeposit {
+                depositor: self.authority.pubkey(),
+                market: self.market,
+                vault: self.vault,
+                depositor_usdc: self.authority_usdc,
+                token_program: spl_token::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::LpDeposit { amount }.data(),
+        }
+    }
+
+    pub fn withdraw_ix(&self, amount: u64) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::LpWithdraw {
+                authority: self.authority.pubkey(),
+                market: self.market,
+                vault: self.vault,
+                destination: self.authority_usdc,
+                token_program: spl_token::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::LpWithdraw { amount }.data(),
+        }
+    }
+
+    pub async fn set_mark(&mut self, mark: u128) {
+        let a = self.authority.insecure_clone();
+        let ix = self.authority_ix(a.pubkey(), zk::instruction::SetMark { mark_q64: mark }.data());
+        self.send(&[ix], &[&a]).await.unwrap();
+    }
+
+    pub fn account_key(&self, id: u64) -> Pubkey {
+        Pubkey::find_program_address(&[b"zkacct", self.market.as_ref(), self.owner.pubkey().as_ref(), &id.to_le_bytes()], &zk::ID).0
+    }
+
+    pub async fn account(&mut self, id: u64) -> ZkAccount {
+        let key = self.account_key(id);
+        let acc = self.ctx.banks_client.get_account(key).await.unwrap().expect("account exists");
+        ZkAccount::try_deserialize(&mut acc.data.as_slice()).unwrap()
+    }
+
+    pub fn request_ix(&self, id: u64, f: &OpenFixture, tier_index: u8) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::RequestOpen {
+                owner: self.owner.pubkey(),
+                market: self.market,
+                account: self.account_key(id),
+                vault: self.vault,
+                owner_usdc: self.owner_usdc,
+                token_program: spl_token::ID,
+                system_program: system_program::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::RequestOpen {
+                account_id: id,
+                commitment: f.commitment,
+                tier_index,
+                band_lo: f.band_lo,
+                band_hi: f.band_hi,
+                lo: f.lo,
+                hi: f.hi,
+                proof: f.proof,
+            }
+            .data(),
+        }
+    }
+
+    pub async fn request(&mut self, id: u64, f: &OpenFixture, tier_index: u8) -> Result<(), BanksClientError> {
+        let ix = self.request_ix(id, f, tier_index);
+        let o = self.owner.insecure_clone();
+        self.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await
+    }
+
+    pub fn fill_ix(&self, id: u64) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::FillOpen {
+                market: self.market,
+                account: self.account_key(id),
+                vault: self.vault,
+                owner_usdc: self.owner_usdc,
+                token_program: spl_token::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::FillOpen {}.data(),
+        }
+    }
+
+    pub async fn fill(&mut self, id: u64) -> Result<(), BanksClientError> {
+        let ix = self.fill_ix(id);
+        self.send(&[ix], &[]).await
+    }
+
+    /// Market initialised, mark set, LP funded (300,000 USDC).
+    pub async fn ready(&mut self) {
+        self.init_market().await;
+        self.set_mark(TEST_MARK_Q64).await;
+        let a = self.authority.insecure_clone();
+        let ix = self.deposit_ix(300_000 * USDC);
+        self.send(&[ix], &[&a]).await.unwrap();
+        self.warp(1).await;
+    }
+
+    pub fn refresh_ix(&self, id: u64, signer: Pubkey, lo: u128, hi: u128, proof: ZkProof) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::Refresh { owner: signer, market: self.market, account: self.account_key(id) }.to_account_metas(None),
+            data: zk::instruction::Refresh { lo, hi, proof }.data(),
+        }
+    }
+
+    /// Account 1 opened and filled with funding index 0 and no crank: the state `refresh_ok` was proved for.
+    pub async fn open_for_refresh(&mut self) {
+        self.ready().await;
+        let f = open_fixture("open_long_ok");
+        self.request(1, &f, TIER).await.unwrap();
+        self.warp(10).await;
+        self.set_mark(TEST_MARK_Q64).await;
+        self.fill(1).await.unwrap();
+        assert_eq!(self.account(1).await.status, Status::Open);
+        self.warp(1).await;
+    }
+
+    pub async fn refresh(&mut self, id: u64, signer: &Keypair, f: &OpenFixture) -> Result<(), BanksClientError> {
+        let ix = self.refresh_ix(id, signer.pubkey(), f.lo, f.hi, f.proof);
+        self.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[signer]).await
+    }
+
+    pub fn check_proof_ix(&self, kind: u8, proof: ZkProof, inputs: Vec<[u8; 32]>) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::CheckProof { payer: self.ctx.payer.pubkey() }.to_account_metas(None),
+            data: zk::instruction::CheckProof { kind, proof, inputs }.data(),
+        }
+    }
+}
+
+pub fn custom_err(e: BanksClientError) -> u32 {
+    match e.unwrap() {
+        TransactionError::InstructionError(_, InstructionError::Custom(c)) => c,
+        other => panic!("expected a custom program error, got {other:?}"),
+    }
+}
+
+pub fn code(e: ZkError) -> u32 {
+    anchor_lang::error::ERROR_CODE_OFFSET + e as u32
+}
+
+pub fn fixture(name: &str) -> (ZkProof, Vec<[u8; 32]>) {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/zk").join(format!("{name}.json"));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let bytes = |x: &serde_json::Value| -> Vec<u8> { x.as_array().unwrap().iter().map(|b| b.as_u64().unwrap() as u8).collect() };
+    let proof = ZkProof {
+        a: bytes(&v["proof_a"]).try_into().unwrap(),
+        b: bytes(&v["proof_b"]).try_into().unwrap(),
+        c: bytes(&v["proof_c"]).try_into().unwrap(),
+    };
+    let inputs = v["public"].as_array().unwrap().iter().map(|e| bytes(e).try_into().unwrap()).collect();
+    (proof, inputs)
+}
+
+/// An open fixture: the proof plus the public values the request has to pass (read off its inputs).
+pub struct OpenFixture {
+    pub proof: ZkProof,
+    pub commitment: [u8; 32],
+    pub band_lo: u128,
+    pub band_hi: u128,
+    pub lo: u128,
+    pub hi: u128,
+}
+
+pub fn open_fixture(name: &str) -> OpenFixture {
+    let (proof, inputs) = fixture(name);
+    let n = |i: usize| u128::from_be_bytes(inputs[i][16..].try_into().unwrap());
+    OpenFixture { proof, commitment: inputs[0], band_lo: n(2), band_hi: n(3), lo: n(4), hi: n(5) }
+}
+
+/// The fixtures were proved for the 1,000 USDC tier (index 1): C = 1,000 - 1 USDC fee.
+pub const TIER: u8 = 1;
+
+/// `refresh_ok` fixture as an `OpenFixture` (commitment, lo, hi and proof; same input slots 0, 6, 7).
+pub fn refresh_fixture() -> OpenFixture {
+    let (proof, inputs) = fixture("refresh_ok");
+    let n = |i: usize| u128::from_be_bytes(inputs[i][16..].try_into().unwrap());
+    OpenFixture { proof, commitment: inputs[0], band_lo: 0, band_hi: 0, lo: n(6), hi: n(7) }
+}
+// ---- Task 10: close and settle ----
+
+pub fn settle_fixture(name: &str) -> (u64, ZkProof) {
+    let (proof, inputs) = fixture(name);
+    (u64::from_be_bytes(inputs[6][24..].try_into().unwrap()), proof)
+}
+
+impl Env {
+    pub fn request_close_ix(&self, id: u64, signer: Pubkey) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::RequestClose { owner: signer, market: self.market, account: self.account_key(id) }.to_account_metas(None),
+            data: zk::instruction::RequestClose {}.data(),
+        }
+    }
+
+    pub async fn request_close(&mut self, id: u64, signer: &Keypair) -> Result<(), BanksClientError> {
+        let ix = self.request_close_ix(id, signer.pubkey());
+        self.send(&[ix], &[signer]).await
+    }
+
+    pub fn fill_close_ix(&self, id: u64) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::FillClose { market: self.market, account: self.account_key(id) }.to_account_metas(None),
+            data: zk::instruction::FillClose {}.data(),
+        }
+    }
+
+    pub async fn fill_close(&mut self, id: u64) -> Result<(), BanksClientError> {
+        let ix = self.fill_close_ix(id);
+        self.send(&[ix], &[]).await
+    }
+
+    pub fn settle_ix(&self, id: u64, signer: Pubkey, dest: Pubkey, p: u64, proof: ZkProof) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::Settle {
+                owner: signer,
+                market: self.market,
+                account: self.account_key(id),
+                vault: self.vault,
+                dest,
+                token_program: spl_token::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::Settle { p, proof }.data(),
+        }
+    }
+
+    pub async fn settle(&mut self, id: u64, signer: &Keypair, dest: Pubkey, p: u64, proof: ZkProof) -> Result<(), BanksClientError> {
+        let ix = self.settle_ix(id, signer.pubkey(), dest, p, proof);
+        self.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[signer]).await
+    }
+
+    /// The state the settle fixtures were proved for: a long opened and filled at the mark (seq 1,
+    /// funding 0), then closed at `close_mark`.
+    pub async fn closed_at(&mut self, close_mark: u128) {
+        self.open_for_refresh().await;
+        let o = self.owner.insecure_clone();
+        self.request_close(1, &o).await.unwrap();
+        assert_eq!(self.account(1).await.status, Status::PendingClose);
+        self.warp(10).await;
+        self.set_mark(close_mark).await;
+        self.fill_close(1).await.unwrap();
+    }
+}
+
+pub fn fixture_key(name: &str, key: &str) -> String {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/zk").join(format!("{name}.json"));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    v["meta"]["keys"][key].as_str().unwrap().to_string()
+}
+
+// ---- Task 11: forfeit, late claim, sweep ----
+
+impl Env {
+    pub fn oor_ix(&self, id: u64) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::MarkOutOfRange { market: self.market, account: self.account_key(id) }.to_account_metas(None),
+            data: zk::instruction::MarkOutOfRange {}.data(),
+        }
+    }
+
+    pub async fn mark_oor(&mut self, id: u64) -> Result<(), BanksClientError> {
+        let ix = self.oor_ix(id);
+        self.send(&[ix], &[]).await
+    }
+
+    pub fn forfeit_ix(&self, id: u64, keeper_usdc: Pubkey) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::Forfeit {
+                market: self.market,
+                account: self.account_key(id),
+                vault: self.vault,
+                keeper_usdc,
+                token_program: spl_token::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::Forfeit {}.data(),
+        }
+    }
+
+    pub async fn forfeit(&mut self, id: u64) -> Result<(), BanksClientError> {
+        let ix = self.forfeit_ix(id, self.authority_usdc);
+        self.send(&[ix], &[]).await
+    }
+
+    pub fn sweep_ix(&self, id: u64) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::SweepUnclaimed { market: self.market, account: self.account_key(id) }.to_account_metas(None),
+            data: zk::instruction::SweepUnclaimed {}.data(),
+        }
+    }
+
+    pub async fn sweep(&mut self, id: u64) -> Result<(), BanksClientError> {
+        let ix = self.sweep_ix(id);
+        self.send(&[ix], &[]).await
+    }
+
+    pub async fn slot(&mut self) -> u64 {
+        self.ctx.banks_client.get_root_slot().await.unwrap()
+    }
+
+    /// Moves to `slot` and posts `mark` there (so it is fresh).
+    pub async fn at(&mut self, slot: u64, mark: u128) {
+        let ts = self.ctx.banks_client.get_sysvar::<solana_sdk::clock::Clock>().await.unwrap().unix_timestamp;
+        self.ctx.warp_to_slot(slot).unwrap();
+        self.set_ts(ts).await; // warping must not move wall-clock time backwards
+        self.set_mark(mark).await;
+    }
+
+    pub async fn set_ts(&mut self, ts: i64) {
+        let mut clock: solana_sdk::clock::Clock = self.ctx.banks_client.get_sysvar().await.unwrap();
+        clock.unix_timestamp = ts;
+        self.ctx.set_sysvar(&clock);
+    }
+
+    /// Account 1 open, then marked out of range by a mark below `lo`; returns the slot it was marked at.
+    pub async fn open_and_out_of_range(&mut self) -> u64 {
+        self.open_for_refresh().await;
+        let lo = self.account(1).await.lo;
+        self.set_mark(lo - 1).await;
+        self.mark_oor(1).await.unwrap();
+        let since = self.account(1).await.out_of_range_since;
+        assert!(since > 0);
+        since
+    }
+}
