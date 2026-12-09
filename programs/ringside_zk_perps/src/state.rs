@@ -47,6 +47,10 @@ pub struct MarketParams {
     pub forfeit_penalty_bps: u16,
     pub min_private_positions: u32,
     pub oi_insurance_mult_bps: u16,
+    /// Index headroom (seconds of the maximum rate) a refresh proof may lag the on-chain funding index by.
+    pub refresh_slack_secs: i64,
+    /// Slots after the earliest fill slot during which a pending open can still be filled.
+    pub open_window_slots: u64,
 }
 
 pub const ZK_ACCOUNT_SEED: &[u8] = b"zkacct";
@@ -87,6 +91,11 @@ pub struct ZkAccount {
     pub claim_window_secs: i64,
     pub settle_window_secs: i64,
     pub grace_slots: u64,
+    /// Risk terms snapshotted at `fill_open` (never changed by `set_params`): `refresh` proves under these,
+    /// so a parameter change cannot make a live position unprovable or forfeitable.
+    pub maint_bps: u16,
+    pub range_widths_bps: [u16; 3],
+    pub range_lifetime_secs: i64,
     pub entry_q64: u128,
     pub funding_snapshot: u128,
     pub lo: u128,
@@ -155,6 +164,8 @@ pub struct ZkMarket {
     pub liable_tier_total: u128,
     pub min_private_positions: u32,
     pub oi_insurance_mult_bps: u16,
+    pub refresh_slack_secs: i64,
+    pub open_window_slots: u64,
     /// Bumped by every `set_params`; bound into every proof so old proofs die with old parameters.
     pub params_version: u32,
     /// While false only the authority may move LP capital.
@@ -194,6 +205,8 @@ impl ZkMarket {
         self.forfeit_penalty_bps = p.forfeit_penalty_bps;
         self.min_private_positions = p.min_private_positions;
         self.oi_insurance_mult_bps = p.oi_insurance_mult_bps;
+        self.refresh_slack_secs = p.refresh_slack_secs;
+        self.open_window_slots = p.open_window_slots;
     }
 }
 
@@ -249,6 +262,10 @@ pub enum ZkError {
     RateRaiseWithOpenPositions,
     #[msg("the price was observed before the request; wait for a newer one")]
     PriceNotNewer,
+    #[msg("the funding index the proof was made for is ahead of, or too far behind, the current one")]
+    ProofIndexOutOfSlack,
+    #[msg("the keeper reward wallet cannot be the vault")]
+    KeeperIsVault,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -276,10 +293,22 @@ pub fn accrue_funding(m: &mut ZkMarket, now: i64) -> Result<()> {
     Ok(())
 }
 
-/// `max_rate_per_hour * range_lifetime_secs / 3600`: the index headroom every proof budgets.
-pub fn fmax(m: &ZkMarket) -> u128 {
+/// `max_rate_per_hour * lifetime_secs / 3600`: the index headroom a proof budgets.
+pub fn fmax_for(max_rate_per_hour: u128, lifetime_secs: i64) -> u128 {
     // Params validation keeps this below 2^80, so the multiplication cannot overflow u128.
-    m.max_rate_per_hour * (m.range_lifetime_secs.max(0) as u128) / 3600
+    max_rate_per_hour * (lifetime_secs.max(0) as u128) / 3600
+}
+
+/// The headroom an open proof budgets: the market's current lifetime.
+pub fn fmax(m: &ZkMarket) -> u128 {
+    fmax_for(m.max_rate_per_hour, m.range_lifetime_secs)
+}
+
+/// The funding that can accrue between a refresh proof being made and landing:
+/// `max_rate_per_hour * refresh_slack_secs / 3600`. `refresh` accepts a proof whose `Inow` lags the
+/// on-chain index by at most this, and the proof's `Fmax` includes it.
+pub fn refresh_slack(m: &ZkMarket) -> u128 {
+    fmax_for(m.max_rate_per_hour, m.refresh_slack_secs)
 }
 
 /// Payout reserve: every account with an unsettled escrow could win its tier times the cap multiple it
@@ -295,10 +324,9 @@ impl ZkAccount {
     }
 
     /// Out of range now: mark below `lo` or above `hi` (the edges are inside), or the range has expired.
-    /// A position proven under older parameters counts as out of range too: its proof budgeted the old
-    /// funding headroom, so the grace clock starts and a `refresh` re-proves it under the current ones.
-    pub fn out_of_range(&self, mark: u128, now: i64, params_version: u32) -> bool {
-        mark < self.lo || mark > self.hi || now > self.range_expiry || self.params_version != params_version
+    /// A parameter change does not start any clock: a live position keeps the risk terms it opened under.
+    pub fn out_of_range(&self, mark: u128, now: i64) -> bool {
+        mark < self.lo || mark > self.hi || now > self.range_expiry
     }
 
     /// The tier this account escrowed (collateral plus open fee).
@@ -310,13 +338,13 @@ impl ZkAccount {
 /// Whether `[lo, hi]` is one of the market's grid ranges around `mark`: `hi/lo` equals the
 /// `(1e4+w)/(1e4-w)` ratio of some width `w` within 1 bps, `mark` is inside, and the centre is within
 /// 5% of the half-width of `mark`. Order (`lo <= hi`) is enforced here too (circuits do not).
-pub fn range_on_grid(m: &ZkMarket, lo: u128, hi: u128, mark: u128) -> bool {
+pub fn range_on_grid(widths: &[u16; 3], lo: u128, hi: u128, mark: u128) -> bool {
     if lo < 1 || lo > hi || hi >= (1u128 << PRICE_BITS) || mark < lo || mark > hi {
         return false;
     }
     // hi < 2^96 so hi * 1e4 fits u128
     let ratio = hi * 10_000 / lo;
-    let ok_width = m.range_widths_bps.iter().any(|w| {
+    let ok_width = widths.iter().any(|w| {
         let w = *w as u128;
         if w >= 10_000 {
             return false;
@@ -373,7 +401,7 @@ pub fn validate_params(p: &MarketParams) -> Result<()> {
     require!(p.forfeit_penalty_bps <= 10_000, ZkError::BadParams);
     require!(p.rate_per_hour <= p.max_rate_per_hour, ZkError::BadParams);
     require!(p.range_lifetime_secs > 0 && p.claim_window_secs > 0 && p.settle_window_secs > 0, ZkError::BadParams);
-    require!(p.max_mark_age_slots >= 1, ZkError::BadParams);
+    require!(p.max_mark_age_slots >= 1 && p.refresh_slack_secs > 0 && p.open_window_slots >= 1, ZkError::BadParams);
     require!(p.oi_insurance_mult_bps >= 1 && p.grace_slots >= 1 && p.fill_delay_slots >= 1, ZkError::BadParams);
     match p.price_source {
         // The perps anchor moves once per TWAP window, so a shorter freshness bound would reject it most of the time.
@@ -386,6 +414,9 @@ pub fn validate_params(p: &MarketParams) -> Result<()> {
     }
     let f = p.max_rate_per_hour.checked_mul(p.range_lifetime_secs as u128).ok_or(ZkError::BadParams)? / 3600;
     require!(f < (1u128 << INDEX_BITS), ZkError::BadParams);
+    // The refresh proof budgets lifetime + slack; both stay inside the circuit's index width.
+    let g = p.max_rate_per_hour.checked_mul(p.refresh_slack_secs as u128).ok_or(ZkError::BadParams)? / 3600;
+    require!(f.checked_add(g).ok_or(ZkError::BadParams)? < (1u128 << INDEX_BITS), ZkError::BadParams);
     Ok(())
 }
 
@@ -463,19 +494,19 @@ mod tests {
         let r = |w: u128| (mark * (10_000 - w) / 10_000, mark * (10_000 + w) / 10_000);
         for w in [1500u128, 2500, 4000] {
             let (lo, hi) = r(w);
-            assert!(range_on_grid(&m, lo, hi, mark), "{w}");
+            assert!(range_on_grid(&m.range_widths_bps, lo, hi, mark), "{w}");
         }
         let (lo, hi) = r(2000);
-        assert!(!range_on_grid(&m, lo, hi, mark), "width not on grid");
+        assert!(!range_on_grid(&m.range_widths_bps, lo, hi, mark), "width not on grid");
         let (lo, hi) = r(1500);
-        assert!(!range_on_grid(&m, hi, lo, mark), "reversed");
-        assert!(!range_on_grid(&m, lo, hi, hi + 1), "mark above");
-        assert!(!range_on_grid(&m, lo, hi, lo - 1), "mark below");
+        assert!(!range_on_grid(&m.range_widths_bps, hi, lo, mark), "reversed");
+        assert!(!range_on_grid(&m.range_widths_bps, lo, hi, hi + 1), "mark above");
+        assert!(!range_on_grid(&m.range_widths_bps, lo, hi, lo - 1), "mark below");
         // mark near the edge: inside but off-centre by more than 5% of the half-width
-        assert!(!range_on_grid(&m, lo, hi, lo + (hi - lo) / 20));
-        assert!(range_on_grid(&m, lo, hi, mark + (hi - lo) / 50));
-        assert!(!range_on_grid(&m, lo, hi, mark + (hi - lo) / 10), "centre off by more than 5% of the half-width");
-        assert!(!range_on_grid(&m, 0, hi, mark));
+        assert!(!range_on_grid(&m.range_widths_bps, lo, hi, lo + (hi - lo) / 20));
+        assert!(range_on_grid(&m.range_widths_bps, lo, hi, mark + (hi - lo) / 50));
+        assert!(!range_on_grid(&m.range_widths_bps, lo, hi, mark + (hi - lo) / 10), "centre off by more than 5% of the half-width");
+        assert!(!range_on_grid(&m.range_widths_bps, 0, hi, mark));
     }
 
     #[test]
@@ -492,6 +523,8 @@ mod tests {
         bad(&|p| p.grace_slots = 0);
         bad(&|p| p.fill_delay_slots = 0);
         bad(&|p| p.settle_window_secs = 0);
+        bad(&|p| p.refresh_slack_secs = 0);
+        bad(&|p| p.open_window_slots = 0);
         bad(&|p| p.band_bps = 0);
         bad(&|p| p.band_bps = 10_000);
         // a perps source needs a freshness bound of at least one TWAP window

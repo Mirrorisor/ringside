@@ -57,7 +57,10 @@ fixtures.open_short_ok = open(1n);
 
 {
   const r = range(2500);
-  const inp = { ...mk(0n), E: mark, Isnap: 0n, Inow: 0n, Fmax, lo: B(r.lo), hi: B(r.hi), maintBps: B(P.maintBps),
+  // Refresh budgets the lifetime headroom plus the funding that can accrue between proving and landing.
+  const FmaxRefresh = B(P.FmaxRefresh);
+  assert.equal(FmaxRefresh, Fmax + (B(P.maxRatePerHour) * B(P.refreshSlackSecs)) / 3600n);
+  const inp = { ...mk(0n), E: mark, Isnap: 0n, Inow: 0n, Fmax: FmaxRefresh, lo: B(r.lo), hi: B(r.hi), maintBps: B(P.maintBps),
     seq: 1n, paramsVersion: B(P.paramsVersion) };
   assert.equal(healthyOverRange({ ...inp, Inow: 0n, Isnap: 0n }), true, 'spec must accept refresh');
   fixtures.refresh_ok = { circuit: 'refresh', inp, widthBps: 2500 };

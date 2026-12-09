@@ -26,6 +26,8 @@ pub fn test_params() -> MarketParams {
         forfeit_penalty_bps: 1000,
         min_private_positions: 5,
         oi_insurance_mult_bps: 50_000,
+        refresh_slack_secs: 120,
+        open_window_slots: 300,
     }
 }
 
@@ -67,10 +69,13 @@ mod tests {
         assert_eq!(t.forfeit_penalty_bps as u128, s("forfeitPenaltyBps"));
         assert_eq!(t.min_private_positions as u128, s("minPrivatePositions"));
         assert_eq!(t.oi_insurance_mult_bps as u128, s("oiInsuranceMultBps"));
+        assert_eq!(t.refresh_slack_secs as u128, s("refreshSlackSecs"));
+        assert_eq!(t.open_window_slots as u128, s("openWindowSlots"));
         assert_eq!(TEST_MARK_Q64, s("mark"));
         assert_eq!(TEST_MARKET_ID as u128, s("marketId"));
         assert_eq!(TEST_PARAMS_VERSION as u128, s("paramsVersion"));
         assert_eq!(t.max_rate_per_hour * t.range_lifetime_secs as u128 / 3600, s("Fmax"));
+        assert_eq!(t.max_rate_per_hour * t.range_lifetime_secs as u128 / 3600 + t.max_rate_per_hour * t.refresh_slack_secs as u128 / 3600, s("FmaxRefresh"));
         validate_params(&t).unwrap();
         let _ = fmax; // fmax(ZkMarket) is covered by the flow tests
     }

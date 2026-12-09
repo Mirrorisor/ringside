@@ -501,21 +501,28 @@ async fn replaying_refresh_ok_after_it_landed_fails_because_seq_moved() {
 }
 
 #[tokio::test]
-async fn refresh_after_set_params_fails_until_reproved_with_the_new_params_version() {
+async fn refresh_after_set_params_still_verifies_under_the_positions_own_terms() {
     let mut env = setup().await;
     env.open_for_refresh().await;
-    let a = env.authority.insecure_clone();
+    let a0 = env.account(1).await;
+    assert_eq!((a0.maint_bps, a0.range_widths_bps, a0.range_lifetime_secs), (1000, [1500, 2500, 4000], 86_400), "snapshot at fill");
+    // The admin tightens maintenance margin, the lifetime and the width grid (the 2500 width the fixture uses is gone).
     let mut p = test_params();
     p.maint_bps = 1200;
-    let ix = env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: p }.data());
-    env.send(&[ix], &[&a]).await.unwrap();
+    p.range_lifetime_secs = 3_600;
+    p.range_widths_bps = [1000, 2000, 3000];
+    set_params(&mut env, p).await.unwrap();
+    assert_eq!(env.market().await.params_version, 2);
     env.warp(1).await;
     env.set_mark(TEST_MARK_Q64).await;
     let f = refresh_fixture();
     let o = env.owner.insecure_clone();
-    let e = env.refresh(1, &o, &f).await.unwrap_err();
-    assert_eq!(custom_err(e), code(ZkError::BadProof));
-    assert_eq!(env.account(1).await.seq, 1);
+    env.refresh(1, &o, &f).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.seq, a.params_version, a.maint_bps, a.range_widths_bps), (2, 1, 1000, [1500, 2500, 4000]), "old terms kept");
+    // the new expiry uses the position's own lifetime, not the market's new one
+    let ts = env.ctx.banks_client.get_sysvar::<solana_sdk::clock::Clock>().await.unwrap().unix_timestamp;
+    assert_eq!(a.range_expiry, ts + 86_400);
 }
 
 #[tokio::test]
@@ -549,7 +556,7 @@ async fn refresh_requires_an_open_account_and_a_fresh_mark_on_the_grid() {
     assert_eq!(custom_err(e), code(ZkError::StaleMark));
     // off-grid range (the open fixture's 1500 bps range is on the grid, a shifted one is not)
     env.set_mark(TEST_MARK_Q64).await;
-    let ix = env.refresh_ix(1, o.pubkey(), r.lo, r.hi - r.hi / 10, r.proof);
+    let ix = env.refresh_ix(1, o.pubkey(), r.lo, r.hi - r.hi / 10, r.i_now, r.proof);
     let e = env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::BadRange));
 }
@@ -1231,7 +1238,7 @@ async fn i2_price_source_is_immutable_and_the_funding_budget_cannot_be_raised_un
 }
 
 #[tokio::test]
-async fn i2_a_params_change_starts_the_grace_clock_and_refresh_ends_it() {
+async fn i2_a_params_change_starts_no_grace_clock_and_the_position_cannot_be_forfeited() {
     let mut env = setup().await;
     env.open_for_refresh().await;
     env.mark_oor(1).await.unwrap();
@@ -1243,8 +1250,12 @@ async fn i2_a_params_change_starts_the_grace_clock_and_refresh_ends_it() {
     env.set_mark(TEST_MARK_Q64).await;
     env.mark_oor(1).await.unwrap();
     let a = env.account(1).await;
-    assert!(a.out_of_range_since > 0, "mark inside the range, but the proof is from older params");
+    assert_eq!(a.out_of_range_since, 0, "a version mismatch alone is not out of range");
     assert_ne!(a.params_version, env.market().await.params_version);
+    let s = env.slot().await;
+    env.at(s + 400, TEST_MARK_Q64).await;
+    let e = env.forfeit(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::NotOutOfRange));
 }
 
 #[tokio::test]
@@ -1318,4 +1329,154 @@ async fn i5_band_must_be_the_fixed_ratio_around_the_mark() {
         env.warp(1).await;
     }
     env.request(1, &f, TIER).await.unwrap();
+}
+
+// ---- Audit fixes: H-1 refresh slack, M-3 open window, L-4 close_account ----
+
+/// Position 1 open and filled at funding index 0 (what `refresh_ok` was proved for), then the borrow
+/// rate switched on at the maximum. Returns the timestamp of that switch (the index is 0 there).
+async fn open_then_turn_on_funding(env: &mut Env) -> i64 {
+    env.open_for_refresh().await;
+    let mut p = test_params();
+    p.rate_per_hour = p.max_rate_per_hour; // 27,777 index units per second
+    set_params(env, p).await.unwrap();
+    assert_eq!(env.market().await.funding_index, 0);
+    env.market().await.last_funding_ts
+}
+
+async fn refresh_at(env: &mut Env, ts: i64) -> Result<(), BanksClientError> {
+    env.warp(1).await;
+    env.set_ts(ts).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let o = env.owner.insecure_clone();
+    env.refresh(1, &o, &refresh_fixture()).await
+}
+
+#[tokio::test]
+async fn refresh_proof_made_at_index_i_lands_after_accrual_and_permissionless_cranks() {
+    let mut env = setup().await;
+    let t0 = open_then_turn_on_funding(&mut env).await;
+    // Strangers crank at awkward moments: the index the program holds drifts away from the proof's.
+    for (i, dt) in [3i64, 4, 7].into_iter().enumerate() {
+        env.set_ts(t0 + dt).await;
+        let ix = env.crank_ix();
+        env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(200_000 + i as u32), ix], &[]).await.unwrap();
+    }
+    refresh_at(&mut env, t0 + 9).await.unwrap(); // proof still says Inow = 0
+    let m = env.market().await;
+    assert!(m.funding_index > 0 && m.funding_index <= 9 * 27_778, "funding really accrued: {}", m.funding_index);
+    assert_eq!(env.account(1).await.seq, 2);
+}
+
+#[tokio::test]
+async fn refresh_proof_older_than_the_slack_fails_and_the_slack_edge_passes() {
+    // slack = 1e8 * 120 / 3600 = 3,333,333 index units: the funding of 120 s at the maximum rate.
+    let mut env = setup().await;
+    let t0 = open_then_turn_on_funding(&mut env).await;
+    let e = refresh_at(&mut env, t0 + 121).await.unwrap_err(); // 3,361,111 behind
+    assert_eq!(custom_err(e), code(ZkError::ProofIndexOutOfSlack));
+    assert_eq!(env.account(1).await.seq, 1, "nothing changed");
+    // the failed tx rolled back its accrual; exactly 120 s (3,333,333) is still inside the slack
+    let mut env = setup().await;
+    let t0 = open_then_turn_on_funding(&mut env).await;
+    refresh_at(&mut env, t0 + 120).await.unwrap();
+    assert_eq!(env.market().await.funding_index, 3_333_333);
+}
+
+#[tokio::test]
+async fn refresh_i_proof_must_not_be_ahead_of_the_index_and_must_be_the_one_proved() {
+    let mut env = setup().await;
+    let t0 = open_then_turn_on_funding(&mut env).await;
+    env.warp(1).await;
+    env.set_ts(t0 + 5).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let o = env.owner.insecure_clone();
+    let f = refresh_fixture();
+    // index is 138,888 now: claiming the proof was for a higher index is refused outright
+    let ix = env.refresh_ix(1, o.pubkey(), f.lo, f.hi, 1_000_000, f.proof);
+    let e = env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::ProofIndexOutOfSlack));
+    // a different index inside the slack is a different statement: the proof (made for 0) does not verify
+    let ix = env.refresh_ix(1, o.pubkey(), f.lo, f.hi, 1, f.proof);
+    let e = env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadProof));
+}
+
+#[tokio::test]
+async fn pending_open_after_the_window_refunds_the_collateral_and_the_fee_goes_to_insurance() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    let a = env.account(1).await;
+    let window_end = a.request_slot + 10 + 300;
+    // one slot past the window, with a fresh in-band price: no longer fillable
+    env.at(window_end + 1, TEST_MARK_Q64).await;
+    env.fill(1).await.unwrap();
+    let (a, m) = (env.account(1).await, env.market().await);
+    assert_eq!(a.status, Status::Done);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC - USDC, "collateral back, open fee kept");
+    assert_eq!((m.insurance, m.liable_accounts, m.open_accounts, m.liable_tier_total), (USDC, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn pending_open_fills_up_to_the_last_slot_of_the_window() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    let a = env.account(1).await;
+    env.at(a.request_slot + 10 + 300, TEST_MARK_Q64).await;
+    env.fill(1).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Open);
+    assert_eq!(env.market().await.insurance, USDC);
+}
+
+#[tokio::test]
+async fn stale_price_after_the_window_still_returns_the_full_tier() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    let a = env.account(1).await;
+    // past the window and past the stale deadline (request + 10 + 4 * 150), with no fresh price at all
+    env.ctx.warp_to_slot(a.request_slot + 10 + 600 + 5).unwrap();
+    env.fill(1).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Done);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+    assert_eq!(env.market().await.insurance, 0);
+}
+
+#[test]
+fn validate_params_rejects_zero_slack_and_zero_window() {
+    for f in [(|p: &mut zk::MarketParams| p.refresh_slack_secs = 0) as fn(&mut zk::MarketParams), |p| p.open_window_slots = 0] {
+        let mut p = test_params();
+        f(&mut p);
+        assert!(zk::validate_params(&p).is_err());
+    }
+}
+
+#[tokio::test]
+async fn close_account_returns_the_rent_of_a_done_account_to_the_owner_only() {
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_win");
+    env.closed_at(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    let o = env.owner.insecure_clone();
+    // not Done yet
+    let ix = env.close_account_ix(1, o.pubkey());
+    let e = env.send(&[ix], &[&o]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::WrongStatus));
+    env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
+    // another wallet cannot close it
+    let thief = Keypair::new();
+    let ix = env.close_account_ix(1, thief.pubkey());
+    assert!(env.send(&[ix], &[&thief]).await.is_err());
+    let key = env.account_key(1);
+    let rent = env.ctx.banks_client.get_account(key).await.unwrap().unwrap().lamports;
+    let before = env.ctx.banks_client.get_balance(o.pubkey()).await.unwrap();
+    let ix = env.close_account_ix(1, o.pubkey());
+    env.send(&[ix], &[&o]).await.unwrap();
+    assert!(env.ctx.banks_client.get_account(key).await.unwrap().is_none(), "account gone");
+    let after = env.ctx.banks_client.get_balance(o.pubkey()).await.unwrap();
+    assert_eq!(after, before + rent, "rent back to the owner (the payer is a different wallet)");
 }

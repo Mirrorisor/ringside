@@ -284,11 +284,11 @@ impl Env {
         self.warp(1).await;
     }
 
-    pub fn refresh_ix(&self, id: u64, signer: Pubkey, lo: u128, hi: u128, proof: ZkProof) -> Instruction {
+    pub fn refresh_ix(&self, id: u64, signer: Pubkey, lo: u128, hi: u128, i_proof: u128, proof: ZkProof) -> Instruction {
         Instruction {
             program_id: zk::ID,
             accounts: zk::accounts::Refresh { owner: signer, market: self.market, account: self.account_key(id) }.to_account_metas(None),
-            data: zk::instruction::Refresh { lo, hi, proof }.data(),
+            data: zk::instruction::Refresh { lo, hi, i_proof, proof }.data(),
         }
     }
 
@@ -305,7 +305,7 @@ impl Env {
     }
 
     pub async fn refresh(&mut self, id: u64, signer: &Keypair, f: &OpenFixture) -> Result<(), BanksClientError> {
-        let ix = self.refresh_ix(id, signer.pubkey(), f.lo, f.hi, f.proof);
+        let ix = self.refresh_ix(id, signer.pubkey(), f.lo, f.hi, f.i_now, f.proof);
         self.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[signer]).await
     }
 
@@ -350,12 +350,14 @@ pub struct OpenFixture {
     pub band_hi: u128,
     pub lo: u128,
     pub hi: u128,
+    /// The funding index the proof was made for (public input `Inow`; 0 for open fixtures, which have none).
+    pub i_now: u128,
 }
 
 pub fn open_fixture(name: &str) -> OpenFixture {
     let (proof, inputs) = fixture(name);
     let n = |i: usize| u128::from_be_bytes(inputs[i][16..].try_into().unwrap());
-    OpenFixture { proof, commitment: inputs[0], band_lo: n(2), band_hi: n(3), lo: n(4), hi: n(5) }
+    OpenFixture { proof, commitment: inputs[0], band_lo: n(2), band_hi: n(3), lo: n(4), hi: n(5), i_now: 0 }
 }
 
 /// The fixtures were proved for the 1,000 USDC tier (index 1): C = 1,000 - 1 USDC fee.
@@ -365,7 +367,7 @@ pub const TIER: u8 = 1;
 pub fn refresh_fixture() -> OpenFixture {
     let (proof, inputs) = fixture("refresh_ok");
     let n = |i: usize| u128::from_be_bytes(inputs[i][16..].try_into().unwrap());
-    OpenFixture { proof, commitment: inputs[0], band_lo: 0, band_hi: 0, lo: n(6), hi: n(7) }
+    OpenFixture { proof, commitment: inputs[0], band_lo: 0, band_hi: 0, lo: n(6), hi: n(7), i_now: n(4) }
 }
 // ---- Task 10: close and settle ----
 
@@ -532,5 +534,17 @@ impl Env {
         let since = self.account(1).await.out_of_range_since;
         assert!(since > 0);
         since
+    }
+}
+
+// ---- audit fixes: close_account ----
+
+impl Env {
+    pub fn close_account_ix(&self, id: u64, signer: Pubkey) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::CloseAccount { owner: signer, account: self.account_key(id) }.to_account_metas(None),
+            data: zk::instruction::CloseAccount {}.data(),
+        }
     }
 }

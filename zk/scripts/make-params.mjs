@@ -23,6 +23,8 @@ const params = {
   maxRatePerHour: '100000000',
   rangeLifetimeSecs: '86400',
   Fmax: s((100000000n * 86400n) / 3600n),
+  refreshSlackSecs: '120',
+  FmaxRefresh: s((100000000n * 86400n) / 3600n + (100000000n * 120n) / 3600n), // lifetime headroom + refresh slack
   tiers: ['100000000', '1000000000', '10000000000'],
   openFee: '1000000',
   closeFee: '500000',
@@ -41,6 +43,7 @@ const params = {
   maxMarkAgeSlots: '150',
   minPrivatePositions: '5',
   oiInsuranceMultBps: '50000',
+  openWindowSlots: '300',
   paramsVersion: '1',
   ranges: widths.map((w) => ({
     widthBps: s(w), lo: s((mark * (10000n - w)) / 10000n), hi: s((mark * (10000n + w)) / 10000n),
