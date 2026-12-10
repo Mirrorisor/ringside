@@ -394,6 +394,30 @@ async function run(url, programId, tmp, stubs) {
   await send(await closeAccountIx(traderProg, { marketId: MID, owner: trader.publicKey, accountId }), [trader]);
   assert.equal(await traderProg.account.zkAccount.fetchNullable(account), null);
 
+  // ---- wind-down of the dead memecoin market with scripts/zk-market-admin.mjs --------------------------------------------------------------
+  step("zk-market-admin: final-mark and close-opens on the memecoin market");
+  const admin = (...args) => spawnSync(process.execPath, [path.join(here, "../scripts/zk-market-admin.mjs"), ...args, "--rpc", url, "--program", programId.toBase58(), "--keypair", keyFile, "--market-id", String(MEME_ID)], { encoding: "utf8", cwd: tmp });
+  const snap = (m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x))]));
+  const memePda = marketPda(programId, MEME_ID);
+  const beforeAdm = await authProg.account.zkMarket.fetch(memePda);
+  const finalUsd = 0.0031;
+  const fm = admin("final-mark", "--usd", String(finalUsd));
+  assert.equal(fm.status, 0, `final-mark failed: ${(fm.stderr || "").split("\n")[0]}`);
+  const afterMark = await authProg.account.zkMarket.fetch(memePda);
+  assert.equal(big(afterMark.markQ64), usdToMarkQ64(finalUsd), "on-chain mark is the final price");
+  assert.notEqual(big(afterMark.markQ64), big(beforeAdm.markQ64));
+  const co = admin("close-opens");
+  assert.equal(co.status, 0, `close-opens failed: ${(co.stderr || "").split("\n")[0]}`);
+  const afterAdm = await authProg.account.zkMarket.fetch(memePda);
+  assert.equal(big(beforeAdm.openWindowSlots), 300n);
+  assert.equal(big(afterAdm.openWindowSlots), 1n, "open window shrunk to the minimum validate_params accepts");
+  assert.equal(afterAdm.paramsVersion, beforeAdm.paramsVersion + 1, "one set_params");
+  const sb = snap(afterMark), sa = snap(afterAdm);
+  for (const k of Object.keys(sb)) if (!["openWindowSlots", "paramsVersion", "lastFundingTs"].includes(k)) assert.equal(sa[k], sb[k], `${k} unchanged by close-opens`);
+  for (const k of ["maxLev", "maintBps", "bandBps", "tiers", "rangeWidthsBps", "lpCapital", "authority", "usdcMint", "maxPayoutMult", "openFee", "closeFee", "keeperReward"]) assert.equal(snap(afterAdm)[k], snap(beforeAdm)[k], `${k} unchanged`);
+  assert.equal(admin("close-opens").status, 0, "a second close-opens is a no-op");
+  assert.notEqual(spawnSync(process.execPath, [path.join(here, "../scripts/zk-market-admin.mjs"), "close-opens", "--rpc", url, "--program", programId.toBase58(), "--keypair", keyFile, "--market-id", "99"], { encoding: "utf8", cwd: tmp }).status, 0, "an unreadable market is refused");
+
   // ---- nothing secret left the device ---------------------------------------------------------------------------------------------------------
   step(`scanning ${captured.length} captured strings and ${capturedBin.length} transactions for secrets`);
   assert.ok(captured.length > 50 && capturedBin.length > 8, "capture actually saw traffic");

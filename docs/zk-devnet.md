@@ -233,13 +233,13 @@ cd /opt/ringside/ringside/deploy && docker compose exec -T social node dist/pape
 scp root@<droplet>:/tmp/calib.txt ~/zk-devnet/calib.txt && cat ~/zk-devnet/calib.txt
 ```
 
-- **A coin whose line says `"params":null` (or "no candidate within 0.50%") is too volatile for the pilot's safety target. Do not create a market for it: pick another coin (back to P3.1, and fetch/calibrate again).**
+- **A coin whose line says `"params":null` (with a `reason`; or "no candidate within 0.50%") is too volatile for the pilot's safety target. Do not create a market for it: pick another coin (back to P3.1, and fetch/calibrate again).**
 - "no history, default tier" means the mint was not in the fetched data: fetch it again or choose another coin.
 
-**[laptop]** turn each coin's line into its params file (one command per coin; the file holds only the calibrated maintenance, widths and grace. The calibrator's `maxLev` is a fractional per-width figure, so it is dropped: the tier's max 3x stays and the page offers the lower per-width cap itself):
+**[laptop]** keep each coin's own line as its params file (one command per coin; the line is `{"mint": ..., "params": {...}}`, and `--params-file` takes it as is: `maxLev` in it is already a whole number, the circuit's fractional cap floored, which is only more conservative):
 
 ```bash
-cd ~/ringside-zk/client && node -e 'const m=process.argv[1];const l=require("fs").readFileSync(process.env.HOME+"/zk-devnet/calib.txt","utf8").split("\n").filter(x=>x.startsWith("{")).map(x=>JSON.parse(x)).find(x=>x.mint===m);if(!l||!l.params){console.error("no params for "+m);process.exit(1)};delete l.params.maxLev;require("fs").writeFileSync(process.env.HOME+"/zk-devnet/params-"+process.argv[2]+".json",JSON.stringify(l.params));console.log(l.params)' <M1> <LABEL1>
+grep '^{"mint":"<M1>"' ~/zk-devnet/calib.txt > ~/zk-devnet/params-<LABEL1>.json
 ```
 
 ### P3.3 Create markets 2-8
@@ -270,7 +270,7 @@ cd ~/ringside-zk/client && node scripts/zk-devnet-init.mjs --rpc https://api.dev
 cd ~/ringside-zk/client && node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --mint <MINT> --market-id 4 --tier memecoin --params-file ~/zk-devnet/params-<LABEL4>.json --coin <LABEL4>
 ```
 
-Flags added in Part 3: `--market-id` (default 1), `--tier major|memecoin` (default major), `--params-file <json>` (overrides the tier's fields; checked against the program's rules before anything is sent), `--lp-amount` (default 1,000,000 major / 300,000 memecoin), `--coin <LABEL>` (the label in the printed `ZK_MARKETS` line, default `SOL`; 1-16 of letters, digits, `.`, `_`, `-`). Each run is idempotent, and prints the market address and a `social env` line like `ZK_MARKETS=<market address>:<LABEL>`. **Write down all of them (ids 1 to 8):** they go in P3.6. The script also refuses an id that someone else already created ("exists with another authority"); use another id and keep the mapping consistent everywhere.
+Flags added in Part 3: `--market-id` (default 1), `--tier major|memecoin` (default major), `--params-file <json>` (a bare params object or a calibrator line; overrides the tier's fields; checked against the program's rules before anything is sent), `--lp-amount` (default 1,000,000 major / 300,000 memecoin), `--coin <LABEL>` (the label in the printed `ZK_MARKETS` line, default `SOL`; 1-16 of letters, digits, `.`, `_`, `-`). Each run is idempotent, and prints the market address and a `social env` line like `ZK_MARKETS=<market address>:<LABEL>`. **Write down all of them (ids 1 to 8):** they go in P3.6. The script also refuses an id that someone else already created ("exists with another authority"); use another id and keep the mapping consistent everywhere.
 
 (P3.4, the LP seed, is part of each init run above: it deposits the tier's LP once, when the market has none. If it stops with "holds ... need ...", mint more USDC as shown above and run the same command again.)
 
@@ -405,27 +405,27 @@ Then open `https://<app domain>/private`, pick a coin in the market list, claim 
 
 If a memecoin's price source dies (no fresh price for about 24 h, delisted pool, paper market gone):
 
-1. Take it out of `ZK_MARKET_SOURCES` only after step 2, and drop the label from `ZK_MARKETS` after step 3.
-2. Post one **final `set_mark`** at the last good price (as `mark_q64 = round(usd x 2^64)`), so open positions can still close, be forfeited and settle against a defined mark (a stale mark otherwise blocks everything after `max_mark_age`).
-3. **Shrink `open_window_slots`** with `set_params` (to 1) so no new opens can be requested and pending opens are refunded quickly; owners then close or settle as usual and the LP sweep follows the settle window.
+1. Leave it in `ZK_MARKET_SOURCES` while positions remain (the dead source is skipped, so the keeper still fills and forfeits for it); remove it there, and its label from `ZK_MARKETS`, only when every position is settled. The final mark ages out after `max_mark_age_slots` (about 60 s), so post it when owners and the keeper are ready to act.
+2. Post one **final `set_mark`** at the last good price (as `mark_q64 = round(usd x 2^64)`), so open positions can still close, be forfeited and settle against a defined mark (a stale mark otherwise blocks everything after `max_mark_age`). Use `final-mark`.
+3. **Shrink `open_window_slots`** with `close-opens` (a `set_params` to 1) so no new opens can be requested and pending opens are refunded quickly; owners then close or settle as usual and the LP sweep follows the settle window.
 
-There is no script for steps 2 and 3 yet. Until one exists, do them from `~/ringside-zk/client` with the authority key, in one line each (UNTESTED against devnet: try them on a market you can afford to break first). The final mark (replace `<ID>`, `<MARKET_ID>`, `<USD>`):
-
-```bash
-cd ~/ringside-zk/client && node --input-type=module -e 'import fs from "node:fs";import {AnchorProvider,Wallet} from "@coral-xyz/anchor";import {Connection,Keypair,PublicKey,Transaction,sendAndConfirmTransaction} from "@solana/web3.js";import {zkProgram,setMarkIx} from "./dist/zk/program.js";const [pid,id,usd]=process.argv.slice(1);const kp=Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(process.env.HOME+"/zk-devnet/authority.json","utf8"))));const c=new Connection("https://api.devnet.solana.com","confirmed");const p=zkProgram(new AnchorProvider(c,new Wallet(kp),{commitment:"confirmed"}),new PublicKey(pid),JSON.parse(fs.readFileSync("../target/idl/ringside_zk_perps.json","utf8")));const q=BigInt(Math.round(Number(usd)*2**64));const tx=new Transaction().add(...(await setMarkIx(p,{marketId:Number(id),authority:kp.publicKey,markQ64:q})));console.log(await sendAndConfirmTransaction(c,tx,[kp]))' <ID> <MARKET_ID> <USD>
-```
-
-Shrinking `open_window_slots` (`set_params` takes the full parameter set: this re-sends the market's current parameters with only that field changed):
+Both steps are one command each with the authority key (**[laptop]**; `<MARKET_ID>` is the dead market, `<USD>` its last good USD price). Each re-reads the market from chain first and sends nothing if the read fails or the market belongs to another authority. The final mark:
 
 ```bash
-cd ~/ringside-zk/client && node --input-type=module -e 'import fs from "node:fs";import {AnchorProvider,Wallet} from "@coral-xyz/anchor";import {Connection,Keypair,PublicKey,SystemProgram} from "@solana/web3.js";import {zkProgram,marketPda} from "./dist/zk/program.js";import {BN} from "./dist/perps/anchor.js";const [pid,id]=process.argv.slice(1);const kp=Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(process.env.HOME+"/zk-devnet/authority.json","utf8"))));const c=new Connection("https://api.devnet.solana.com","confirmed");const P=new PublicKey(pid);const p=zkProgram(new AnchorProvider(c,new Wallet(kp),{commitment:"confirmed"}),P,JSON.parse(fs.readFileSync("../target/idl/ringside_zk_perps.json","utf8")));const m=marketPda(P,Number(id));const mk=await p.account.zkMarket.fetch(m);const {authority,usdcMint,vault,lpCapital,markQ64,...rest}=mk;const params={...rest,openWindowSlots:new BN(1)};console.log(await p.methods.setParams(params).accountsPartial({authority:kp.publicKey,market:m}).signers([kp]).rpc())' <ID> <MARKET_ID>
+cd ~/ringside-zk/client && node scripts/zk-market-admin.mjs final-mark --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --market-id <MARKET_ID> --usd <USD>
 ```
 
-If the second one is rejected with an argument error, it is the script, not the market: ask a developer to add a proper `set_params` command rather than editing it by hand.
+Shrink `open_window_slots` to the smallest value the program accepts (1); every other parameter is re-sent exactly as read from chain:
+
+```bash
+cd ~/ringside-zk/client && node scripts/zk-market-admin.mjs close-opens --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --market-id <MARKET_ID>
+```
+
+Both are covered by the local end-to-end test below.
 
 ### Local end-to-end test (Part 3)
 
-**[laptop]** the multi-market and faucet end-to-end test runs on a local validator and needs the v0 (`sbpf-solana-solana`) build of the devnet-feature program, which the local 2.3 validator can load (`target/deploy` is not touched):
+**[laptop]** the multi-market, faucet and market-admin end-to-end test runs on a local validator and needs the v0 (`sbpf-solana-solana`) build of the devnet-feature program, which the local 2.3 validator can load (`target/deploy` is not touched):
 
 ```bash
 cd ~/ringside-zk/client && ZK_LOCALNET_SO=<path to the v0 build .so> npm run test:zk-int-multi
