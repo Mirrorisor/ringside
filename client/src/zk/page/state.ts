@@ -35,7 +35,7 @@ export interface MemoPlain { side: number; N: bigint; tierIndex: number; widthBp
 export interface ScanEntry { chain: ChainAccount; memo: MemoPlain | null; /** The market this account belongs to. Omitted: the selected market. */ marketId?: number }
 
 /** One entry of the market picker (from GET /social/zk/markets, or the single configured market). */
-export interface MarketEntry { id: number; coin: string; address?: string }
+export interface MarketEntry { id: number; coin: string; address?: string; /** Found by scanning the wallet's accounts, not in the list from the service: kept across list reloads. */ discovered?: boolean }
 
 export interface MarketView {
   markQ64: bigint;
@@ -129,6 +129,7 @@ export type Event =
   | { type: "account-updated"; entry: ScanEntry }
   | { type: "account-gone"; account: string }
   | { type: "markets"; markets: MarketEntry[] }
+  | { type: "add-markets"; markets: MarketEntry[] }
   | { type: "select-market"; id: number }
   | { type: "market"; market: MarketView; slot: number | bigint; now: number; id?: number }
   | { type: "form"; patch: Partial<Form> }
@@ -214,10 +215,16 @@ export function reduce(s: State, e: Event): State {
       return { ...s, positions };
     }
     case "account-gone": return { ...s, positions: s.positions.filter((p) => p.account !== e.account), notYours: s.notYours.filter((a) => a !== e.account) };
+    case "add-markets": {
+      const fresh = e.markets.filter((m) => !s.markets.some((x) => x.id === m.id)).map((m) => ({ ...m, discovered: true as const }));
+      return fresh.length ? { ...s, markets: [...s.markets, ...fresh] } : s;
+    }
     case "markets": {
-      const marketId = e.markets.some((m) => m.id === s.marketId) ? s.marketId : (e.markets[0]?.id ?? s.marketId);
+      // Markets found by a scan stay (their positions must keep being watched) unless the new list now names them.
+      const list = [...e.markets, ...s.markets.filter((m) => m.discovered && !e.markets.some((x) => x.id === m.id))];
+      const marketId = list.some((m) => m.id === s.marketId) ? s.marketId : (list[0]?.id ?? s.marketId);
       const market = s.views[marketId] ?? null;
-      return { ...s, markets: e.markets, marketId, market, form: fitForm(s.form, market) };
+      return { ...s, markets: list, marketId, market, form: fitForm(s.form, market) };
     }
     case "select-market": {
       if (!s.markets.some((m) => m.id === e.id)) return s;
