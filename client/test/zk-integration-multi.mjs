@@ -79,10 +79,32 @@ function byteNeedles(items) {
   }
   return out;
 }
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const b58 = (u8) => { let n = 0n; for (const b of u8) n = (n << 8n) | BigInt(b); let o = ""; while (n > 0n) { o = B58[Number(n % 58n)] + o; n /= 58n; } for (const b of u8) { if (b === 0) o = "1" + o; else break; } return o; };
+/** Key material held as bytes (memoKey, keypair secret keys): [label, bytes]. Registered once known; scanned in every encoding below. */
+const keyBytes = [];
+function keyNeedles() {
+  const out = [];
+  for (const [label, k] of keyBytes) {
+    const b = Buffer.from(k);
+    out.push([`${label} base64`, b.toString("base64")], [`${label} base64url`, b.toString("base64url")], [`${label} base58`, b58(k)], [`${label} hex`, b.toString("hex")],
+      [`${label} json-array`, JSON.stringify(Array.from(k))], [`${label} comma-list`, Array.from(k).join(",")]);
+  }
+  return out;
+}
 /** Returns the list of leaks: every needle found in a captured string or decoded transaction. */
 function scan(secrets) {
   const hits = [];
   const text = captured.join("\n");
+  for (const [label, n] of keyNeedles()) if (text.includes(n)) hits.push(`${label} in text`);
+  for (const [label, k] of keyBytes) {
+    const b = Buffer.from(k);
+    if (capturedBin.some((t) => t.includes(b))) hits.push(`${label} raw bytes in tx bytes`);
+    if (Buffer.from(text, "latin1").includes(b)) hits.push(`${label} raw bytes in text bytes`);
+    for (const [enc, n] of [["base64", b.toString("base64")], ["base58", b58(k)], ["hex", b.toString("hex")]]) {
+      if (capturedBin.some((t) => t.includes(Buffer.from(n)) )) hits.push(`${label} ${enc} in tx bytes`);
+    }
+  }
   for (const [label, n] of forbiddenNeedles(secrets)) if (text.includes(n)) hits.push(`${label} in text`);
   for (const [label, n] of byteNeedles(secrets)) {
     if (capturedBin.some((b) => b.includes(n))) hits.push(`${label} in tx bytes`);
@@ -275,11 +297,27 @@ async function run(url, programId, tmp, stubs) {
   const tenths = (L) => BigInt(Math.round(L * 10));
   const N = (C * tenths(cap)) / 10n;
   assert.equal(N * 10n, C * tenths(cap), "N = C x L exactly");
+  for (const [label, kp] of [["faucet", faucetKp], ["authority", authority]]) {
+    keyBytes.push([`${label} secretKey`, kp.secretKey], [`${label} secretKey[0..32]`, kp.secretKey.slice(0, 32)]);
+  }
+  keyBytes.push(["memoKey", memoKey]);
   const secrets = [["masterSecret", masterSecret, 32], ["posSecret", posSecret, 32], ["salt", salt, 32], ["N", N, 8]];
   assert.deepEqual(scan(secrets), [], "nothing has leaked before the secrets are used");
   note(`oops ${posSecret.toString()}`);
   assert.ok(scan(secrets).length > 0, "scanner detects a planted secret");
   captured.pop();
+  for (const [label] of keyBytes) { // every key encoding is caught when planted (text); raw bytes when planted in a transaction buffer
+    const k = keyBytes.find(([l]) => l === label)[1];
+    for (const plant of [JSON.stringify(Array.from(k)), Buffer.from(k).toString("base64"), b58(k), Buffer.from(k).toString("hex")]) {
+      note(`oops ${plant}`);
+      assert.ok(scan(secrets).some((h) => h.startsWith(label)), `scanner catches ${label} planted as ${plant.slice(0, 6)}..`);
+      captured.pop();
+    }
+    capturedBin.push(Buffer.concat([Buffer.from([1, 2, 3]), Buffer.from(k)]));
+    assert.ok(scan(secrets).some((h) => h.startsWith(label) && /raw bytes/.test(h)), `scanner catches raw ${label} in a transaction`);
+    capturedBin.pop();
+  }
+  assert.deepEqual(scan(secrets), [], "planted leaks removed");
 
   step(`open on market ${MID}: ${cap}x long, width ${widthBps} bps, C=${C}`);
   const mark0 = big(m.markQ64);
@@ -293,7 +331,10 @@ async function run(url, programId, tmp, stubs) {
   const over = cap + 0.1;
   assert.ok(maxLeverage(widthBps, "long", m.maintBps, m.maxLev) < over, "client check: the next tenth is above the cap");
   const Nover = (C * tenths(over)) / 10n;
-  await assert.rejects(async () => prove("open", await openWitness({ ...base, N: Nover, ...openArgs }), files("open")), "no proof exists for 2.2x (circuit constraint fails)");
+  const wOver = await openWitness({ ...base, N: Nover, ...openArgs }).then((w) => w, (e) => { throw new Error(`witness for 2.2x could not be built: ${e.message}`); });
+  // the circuit's own health constraint (GeqBig inside HealthAt inside Open) fails; a missing wasm/zkey or a malformed witness would not match this
+  await assert.rejects(prove("open", wOver, files("open")), (e) => /Assert Failed[\s\S]*GeqBig[\s\S]*HealthAt[\s\S]*Open_/.test(String(e?.message)), "the open circuit's health constraint rejects 2.2x");
+  // same files and witness shape, 2.1x: proved below (control that the rejection is the constraint, not the setup)
   step("2.2x is refused (client check and prover); 2.1x proceeds");
 
   const openW = await openWitness({ ...base, ...openArgs });
@@ -357,7 +398,6 @@ async function run(url, programId, tmp, stubs) {
   step(`scanning ${captured.length} captured strings and ${capturedBin.length} transactions for secrets`);
   assert.ok(captured.length > 50 && capturedBin.length > 8, "capture actually saw traffic");
   assert.deepEqual(scan(secrets), [], "no masterSecret / posSecret / salt / N in any request body, transaction or console output");
-  assert.ok(!captured.join("\n").includes(Buffer.from(faucetKp.secretKey).toString("base64")), "faucet key never logged");
   console.info(`[zk-int-multi] PASS: memecoin ${cap}x long, open P=${P} (paid ${P - fee}), entry ${E}, close ${big(a.closeMarkQ64)}`);
 }
 
