@@ -90,6 +90,11 @@ services:
       - 'test -n "$$ZK_RPC_URL" && test -n "$$ZK_PROGRAM_ID" || { echo "set ZK_RPC_URL and ZK_PROGRAM_ID in deploy/zk.env" >&2; exit 2; }; export HL_API_URL="$$ZK_HL_API_URL"; export ZK_PAPER_URL="$${ZK_PAPER_URL:-http://social:8791}"; if [ -n "$$ZK_MARKET_SOURCES" ]; then set -- --sources "$$ZK_MARKET_SOURCES"; else set -- --market "$${ZK_MARKET:-1}" --mark-bot; fi; exec node dist/zk/keeper-cli.js --rpc "$$ZK_RPC_URL" --program "$$ZK_PROGRAM_ID" --keypair /run/zk/keeper.json --interval "$${ZK_INTERVAL_SECS:-10}" "$$@"'
     volumes:
       - /opt/ringside/zk-keeper.json:/run/zk/keeper.json:ro
+      # Tester faucet (ZK_FAUCET=1 in zk.env): its funded keypair, read-only, in THIS service only (never social), and the claims log on a named volume.
+      # Create /opt/ringside/zk-faucet.json on the host BEFORE the first start, as for the keeper key (docs/zk-devnet.md): if it is missing Docker creates a
+      # directory there and the faucet refuses to start (the keeper itself carries on). The faucet listens on 8792 on the compose network only: no ports: here.
+      - /opt/ringside/zk-faucet.json:/run/zk/faucet.json:ro
+      - zk-faucet-data:/data/zk-faucet
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -100,3 +105,4 @@ volumes:
   ringside-data:
   caddy_data:
   caddy_config:
+  zk-faucet-data:
