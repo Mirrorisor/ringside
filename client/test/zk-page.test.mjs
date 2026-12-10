@@ -9,7 +9,7 @@ const Q = 2n ** 64n;
 const market = {
   markQ64: 100n * Q, fundingIndex: 5_000n, maxLev: 5, maintBps: 1000, maxNotional: 50_000_000_000n, bandBps: 100,
   tiers: [100_000_000n, 1_000_000_000n, 10_000_000_000n], openFee: 1_000_000n, rangeWidthsBps: [1500, 2500, 4000],
-  forfeitPenaltyBps: 1000, closeFee: 500_000n, rangeLifetimeSecs: 86_400,
+  forfeitPenaltyBps: 1000, closeFee: 500_000n, rangeLifetimeSecs: 86_400, maxRatePerHour: 100_000_000n,
 };
 const chain = (o = {}) => ({
   account: "AcctA", accountId: 1n, status: "open", collateral: 99_000_000n, openFeePaid: 1_000_000n, entryQ64: 100n * Q,
@@ -92,7 +92,7 @@ test("leverage: N = C x lev, lev clamped to 1..maxLev, N never above max_notiona
   assert.equal(o.N, 2_997_000_000n);
   assert.equal(o.capped, false);
   s = reduce(s, { type: "form", patch: { leverage: 99 } });
-  assert.equal(s.form.leverage, 4.2, "clamped to the circuit's cap for this width and side (long, 15%, maint 10%), which is below max_lev 5");
+  assert.equal(s.form.leverage, 4.0, "clamped to the open circuit's cap for this width, side and tier (long, 15%, maint 10%, band 1%), below max_lev 5");
   s = reduce(s, { type: "form", patch: { leverage: 0 } });
   assert.equal(s.form.leverage, 0.1, "clamped to 0.1");
   // a market whose max_notional is below C x lev
@@ -304,7 +304,7 @@ test("M1: copy says public positions' PnL can be computed by anyone, and the tog
 });
 
 // ---- Task 6: market picker, leverage limits, faucet ----
-import { positionsByMarket, leverageCap, leverageOptions } from "../dist/zk/page/state.js";
+import { positionsByMarket, leverageCap, fundingHeadroom } from "../dist/zk/page/state.js";
 import { parseMarkets, fallbackMarkets, loadMarkets } from "../dist/zk/page/markets.js";
 import { createFaucetClient, faucetErrorText } from "../dist/zk/page/faucet.js";
 import { claimMessage, utcDay } from "../dist/zk/faucet.js";
@@ -313,7 +313,9 @@ test("T6: the browser's claim message is the faucet module's own function, not a
   assert.equal(claimMod.claimMessage, claimMessage);
   assert.equal(claimMod.utcDay, utcDay);
 });
-import { maxLeverage, rangeAround } from "../dist/zk/math.js";
+import { rangeAround, openOk } from "../dist/zk/math.js";
+import { openOk as specOpenOk } from "../../zk/spec/math.mjs";
+import { MAJOR_PARAMS, MEMECOIN_PARAMS } from "../dist/zk/pilot-params.js";
 
 const entries3 = [{ id: 1, coin: "SOL" }, { id: 4, coin: "WIF" }, { id: 5, coin: "BONK" }];
 const multi = () => {
@@ -408,50 +410,58 @@ test("T6: positions are recovered across all markets and grouped by market; each
   assert.equal(d.markets.length, 3);
 });
 
-// Independent statement of the circuit's health inequality at both range edges, entry = mark, no funding (Global Constraints):
-//   long: 1 - L*w >= L*(1-w)*m     short: 1 - L*w >= L*(1+w)*m      (w, m as fractions; here scaled by 1e4 and 1e8, L in tenths)
-const healthy = (tenths, w, side, m) => {
-  const L = BigInt(tenths), W = BigInt(w), M = BigInt(m);
-  const lhs = 10n * 10_000n * 10_000n - L * W * 10_000n; // (1 - L*w) scaled by 10 * 1e4 * 1e4
-  const edge = side === "long" ? 10_000n - W : 10_000n + W;
-  return lhs >= L * edge * M;
+// The page's cap is the open circuit's boundary: spec/math.mjs `openOk` (entry at both band edges x both range edges, Fmax headroom) accepts it
+// and rejects one tenth more, for every width, side, tier, and several param sets (the real MAJOR / MEMECOIN ones and synthetic maint levels).
+const asMarket = (P, o = {}) => ({ ...market, markQ64: 100n * Q, maxLev: P.maxLev, maintBps: P.maintBps, maxNotional: P.maxNotional, bandBps: P.bandBps, tiers: [...P.tiers], openFee: P.openFee,
+  rangeWidthsBps: [...P.rangeWidthsBps], closeFee: P.closeFee, rangeLifetimeSecs: Number(P.rangeLifetimeSecs), maxRatePerHour: P.maxRatePerHour, ...o });
+const circuitAccepts = (m, side, w, tierIndex, tenths, uncapped = false) => {
+  const C = m.tiers[tierIndex] - m.openFee, band = rangeAround(m.markQ64, m.bandBps), r = rangeAround(m.markQ64, w);
+  let N = (C * BigInt(tenths)) / 10n; if (!uncapped && N > m.maxNotional) N = m.maxNotional;
+  return specOpenOk({ side: BigInt(side), N, C, bandLo: band.lo, bandHi: band.hi, lo: r.lo, hi: r.hi, Fmax: fundingHeadroom(m), maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: m.maxNotional });
 };
 
-test("T6: leverage offered never exceeds what the circuit accepts, and the next tenth always fails (all widths, both sides, several maint levels, both tiers)", () => {
-  let checked = 0;
-  for (const [maxLev, maint, widths] of [[5, 1000, [1500, 2500, 4000]], [3, 1000, [1500, 2500, 4000]], [3, 500, [1500, 2500, 4000]], [5, 250, [500, 1500, 4000]]]) {
-    const m = { ...market, maxLev, maintBps: maint, rangeWidthsBps: widths };
-    for (const side of [0, 1]) for (const w of widths) {
-      const opts = leverageOptions(m, side, w);
-      const name = ["long", "short"][side];
-      assert.equal(leverageCap(m, side, w), maxLeverage(w, name, maint, maxLev));
-      for (const [i, o] of opts.entries()) { assert.equal(o, (i + 1) / 10, "0.1 steps from 0.1"); assert.ok(healthy(Math.round(o * 10), w, name, maint), `${name} w=${w} maint=${maint} L=${o}`); checked++; }
-      const top = opts.length;
-      assert.ok(top === 0 || top / 10 <= maxLev);
-      if (top < maxLev * 10) assert.ok(!healthy(top + 1, w, name, maint), `${name} w=${w}: ${(top + 1) / 10}x must fail`);
-      else assert.equal(top, maxLev * 10, "capped by max_lev");
-    }
+test("T6/I1: leverage offered never exceeds what the open circuit accepts, and the next tenth always fails (all widths, sides, tiers, param sets)", () => {
+  let checked = 0, bound = 0;
+  const sets = [asMarket(MAJOR_PARAMS), asMarket(MEMECOIN_PARAMS), asMarket(MEMECOIN_PARAMS, { maintBps: 500 }), asMarket(MAJOR_PARAMS, { maintBps: 250, rangeWidthsBps: [500, 1500, 4000] }), asMarket(MEMECOIN_PARAMS, { maintBps: 1500, markQ64: 1_844_674_407_371n })];
+  for (const m of sets) for (const side of [0, 1]) for (const [wi, w] of m.rangeWidthsBps.entries()) for (const t of m.tiers.keys()) {
+    const cap = leverageCap(m, side, w, t), k = Math.round(cap * 10);
+    assert.ok(k >= 0 && cap <= m.maxLev);
+    if (k > 0) { assert.ok(circuitAccepts(m, side, w, t, k), `circuit accepts the cap ${cap} (side ${side} w ${w} tier ${t})`); checked++; }
+    if (k < m.maxLev * 10) { assert.ok(!circuitAccepts(m, side, w, t, k + 1, true), `circuit rejects ${(k + 1) / 10} (side ${side} w ${w} tier ${t})`); bound++; }
+    // the form follows the cap
+    const s = reduce(reduce(initialState({ ok: true }), { type: "market", market: m, slot: 1, now: 1 }), { type: "form", patch: { side, widthIndex: wi, tierIndex: t, leverage: 99 } });
+    assert.equal(s.form.leverage, cap === 0 ? 0.1 : cap);
   }
-  assert.ok(checked > 200);
+  assert.ok(checked >= 80 && bound >= 40, `${checked} ${bound}`);
+});
+
+test("T6/I1: openPreview's N passes the circuit's openOk at the page cap (memecoin short 25%: 2.4x, not the optimistic 2.6x)", () => {
+  const m = asMarket(MEMECOIN_PARAMS);
+  let s = reduce(reduce(initialState({ ok: true }), { type: "market", market: m, slot: 1, now: 1 }), { type: "form", patch: { side: 1, widthIndex: 1, tierIndex: 0, leverage: 3 } });
+  assert.equal(s.form.leverage, 2.4, "memecoin short 25%: the circuit's cap, not the optimistic 2.6");
+  const o = openPreview(s);
+  assert.equal(o.ok, true);
+  const band = rangeAround(m.markQ64, m.bandBps), r = rangeAround(m.markQ64, 2500);
+  assert.ok(openOk({ side: 1, N: o.N, C: o.C, bandLo: band.lo, bandHi: band.hi, lo: r.lo, hi: r.hi, Fmax: fundingHeadroom(m), maintBps: m.maintBps, maxLev: m.maxLev, maxNotional: m.maxNotional }));
 });
 
 test("T6: the memecoin tier (max_lev 3, maint 10%, widths 15/25/40%) offers less than the SOL pilot", () => {
   const sol = { ...market, maxLev: 5, maintBps: 1000 }, meme = { ...market, maxLev: 3, maintBps: 1000 };
-  for (const side of [0, 1]) for (const w of [1500, 2500, 4000]) assert.ok(leverageCap(meme, side, w) <= leverageCap(sol, side, w));
-  assert.ok(leverageCap(meme, 0, 1500) <= 3);
-  assert.equal(leverageCap(meme, 1, 4000) > 0, true);
+  for (const side of [0, 1]) for (const w of [1500, 2500, 4000]) assert.ok(leverageCap(meme, side, w, 0) <= leverageCap(sol, side, w, 0));
+  assert.ok(leverageCap(meme, 0, 1500, 0) <= 3);
+  assert.equal(leverageCap(meme, 1, 4000, 0) > 0, true);
 });
 
 test("T6: the form's leverage follows width, side and market: it is re-fit to the cap whenever any of them changes", () => {
   let s = ready();
   s = reduce(s, { type: "form", patch: { leverage: 99, widthIndex: 0, side: 0 } });
-  assert.equal(s.form.leverage, leverageCap(market, 0, 1500));
-  assert.equal(s.form.leverage, 4.2, "long, 15%, maint 10%: 4.25 -> 4.2");
+  assert.equal(s.form.leverage, leverageCap(market, 0, 1500, 0));
+  assert.equal(s.form.leverage, 4.0, "long, 15%, maint 10%, band 1%: the circuit's 4.0 (not the entry = mark 4.2)");
   s = reduce(s, { type: "form", patch: { side: 1 } });
-  assert.equal(s.form.leverage, leverageCap(market, 1, 1500), "short has a different cap at the same width");
-  assert.ok(s.form.leverage < 4.2);
+  assert.equal(s.form.leverage, leverageCap(market, 1, 1500, 0), "short has a different cap at the same width");
+  assert.ok(s.form.leverage < 4.0);
   s = reduce(s, { type: "form", patch: { widthIndex: 2 } });
-  assert.equal(s.form.leverage, Math.min(leverageCap(market, 1, 1500), leverageCap(market, 1, 4000)), "wider range: lower cap, leverage follows it down");
+  assert.equal(s.form.leverage, Math.min(leverageCap(market, 1, 1500, 0), leverageCap(market, 1, 4000, 0)), "wider range: lower cap, leverage follows it down");
   // leverage in tenths; below 0.1 rounds up to 0.1; the preview uses the tenth exactly
   s = reduce(ready(), { type: "form", patch: { leverage: 1.55, tierIndex: 1 } });
   assert.ok([1.5, 1.6].includes(s.form.leverage));
@@ -464,13 +474,13 @@ test("T6: the form's leverage follows width, side and market: it is re-fit to th
   let m = multi();
   m = reduce(m, { type: "form", patch: { leverage: 4, widthIndex: 0 } });
   m = reduce(m, { type: "select-market", id: 4 });
-  assert.ok(m.form.leverage <= leverageCap(m.market, m.form.side, m.market.rangeWidthsBps[m.form.widthIndex]));
+  assert.ok(m.form.leverage <= leverageCap(m.market, m.form.side, m.market.rangeWidthsBps[m.form.widthIndex], m.form.tierIndex));
   assert.ok(m.form.leverage <= 3);
 });
 
 test("T6: a market where even 0.1x fails offers no leverage and cannot be opened", () => {
   const bad = { ...market, maintBps: 60_000, rangeWidthsBps: [9000, 9500, 9900] };
-  assert.deepEqual(leverageOptions(bad, 1, 9900), []);
+  assert.equal(leverageCap(bad, 1, 9900, 0), 0);
   let s = reduce(ready(), { type: "market", market: bad, slot: 1_000, now: 10_000 });
   s = reduce(s, { type: "form", patch: { side: 1, widthIndex: 2 } });
   assert.equal(openPreview(s).ok, false);
@@ -483,6 +493,11 @@ test("T6: memecoin copy says lower leverage, wider ranges, shorter grace, and bo
   assert.match(COPY.memecoin, /Ringside's bot/);
   assert.match(COPY.memecoin, /paper app/i);
   assert.match(COPY.memecoin, /admin/i);
+  assert.match(COPY.memecoin, /TWAP/, "I3: the mark is the paper app's TWAP");
+  assert.match(COPY.memecoin, /mainnet pools?/i);
+  assert.match(COPY.memecoin, /thin/i);
+  assert.match(COPY.memecoin, /can be moved|can move/i, "I3: says it can be moved");
+  assert.match(COPY.faucetIntro, /wallet and IP address.*7 days|7 days.*wallet and IP/i, "I3: the faucet says what it stores");
   assert.match(COPY.leverageCap, /circuit|accepts|safe/i);
 });
 

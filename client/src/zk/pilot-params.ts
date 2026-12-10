@@ -16,7 +16,7 @@ export const PILOT_PARAMS = {
   maxRatePerHour: 100_000_000n,
   /** A range lives 24 h; the page refreshes it before expiry (< 2 h left). */
   rangeLifetimeSecs: 86_400n,
-  /** Range half-widths 15% / 25% / 40% (at 15% the long cap is 4.2x with a 10% maintenance margin; the page offers only the leverage the circuit accepts). */
+  /** Range half-widths 15% / 25% / 40%. With a 10% maintenance margin and the 1% band the open circuit accepts at most 4.0x / 2.9x / 2.1x long and 3.5x / 2.5x / 1.7x short (see `openLeverageCap` in math.ts); the page offers only that. */
   rangeWidthsBps: [1500, 2500, 4000],
   /** 300 slots (~2 min) out-of-range before a keeper may forfeit: rides out a mark-bot hiccup, short enough for a demo. */
   graceSlots: 300n,
@@ -76,8 +76,8 @@ export type MarketParams = {
 
 /**
  * Memecoin tier (paper-sourced markets): lower leverage, a tighter band, a shorter grace, smaller tiers and fees, a 3,000 USDC notional cap.
- * Everything not listed is the SOL pilot's. At maint 10%, max leverage per range width is 3.0 / 3.0 / 2.1 (long) and 3.0 / 2.6 / 1.8 (short)
- * for 15% / 25% / 40% (see `maxLeverage` in math.ts).
+ * Everything not listed is the SOL pilot's. At maint 10% and band 2%, the leverage the open circuit accepts per range width is 3.0 / 2.9 / 2.1 (long) and
+ * 3.0 / 2.4 / 1.7 (short) for 15% / 25% / 40% (see `openLeverageCap` in math.ts; the same for every tier).
  */
 export const MEMECOIN_PARAMS: MarketParams = {
   ...PILOT_PARAMS,
@@ -176,4 +176,17 @@ export function paramsFileOverrides(j: unknown): Record<string, unknown> {
   if (!("params" in o && "mint" in o)) return o;
   if (o.params === null || typeof o.params !== "object") throw new Error(`--params-file: calibration gave no params for ${String(o.mint)} (${String(o.reason ?? "too volatile")}): too volatile for the pilot, pick another coin`);
   return o.params as Record<string, unknown>;
+}
+
+/** The majors (Hyperliquid-priced, `major` tier by default). Any other coin label is a memecoin or something unknown and must name its tier. */
+export const MAJOR_COINS: readonly string[] = ["SOL", "BTC", "ETH"];
+
+/** `--tier` for the init script: defaults to `major` only for SOL, BTC and ETH (and for no `--coin`, which means SOL); any other coin must pass `--tier` explicitly. */
+export function resolveTier(coin: string | undefined, tier: string | undefined): Tier {
+  if (tier === undefined) {
+    if (coin !== undefined && !MAJOR_COINS.includes(coin)) throw new Error(`--tier is required for --coin ${coin} (major or memecoin): only SOL, BTC and ETH default to major`);
+    return "major";
+  }
+  if (!Object.hasOwn(TIER_PARAMS, tier)) throw new Error("--tier is major or memecoin");
+  return tier as Tier;
 }

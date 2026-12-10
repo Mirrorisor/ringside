@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { calibrateCoin, runCalibrateCli, DEFAULT_GRID } from "../dist/paper/cli/zk-calibrate-cli.js";
 import { pickCoins, runPickCli } from "../dist/paper/cli/zk-pick-coins-cli.js";
 import { mergeParams, validateParams, paramsFileOverrides, MEMECOIN_PARAMS } from "../dist/zk/pilot-params.js";
-import { maxLeverage } from "../dist/zk/math.js";
+import { circuitCap } from "../dist/paper/cli/zk-calibrate-cli.js";
 
 const ds = JSON.parse(readFileSync(new URL("./fixtures/zk-calibrate.json", import.meta.url), "utf8"));
 const [calm, gap] = ds.coins;
@@ -28,7 +28,7 @@ test("a 60% gap inside the grace window is counted at every candidate; no sugges
 
 test("leverage per row is the circuit boundary, never more than 3", () => {
   for (const x of calibrateCoin(calm, opts).rows) {
-    assert.equal(x.maxLev, Math.min(maxLeverage(x.widthBps, "long", x.maintBps, 3), maxLeverage(x.widthBps, "short", x.maintBps, 3)));
+    assert.equal(x.maxLev, Math.min(circuitCap(x.widthBps, "long", x.maintBps), circuitCap(x.widthBps, "short", x.maintBps)));
   }
 });
 
@@ -54,8 +54,9 @@ test("cli: table, JSON line usable as --params-file, missing coin -> default tie
 
 test("a fractional circuit cap is floored to a whole maxLev >= 1; below 1x there is no suggestion", () => {
   const frac = calibrateCoin(calm, { ...opts, grid: [3000, 4000, 5000] });
-  assert.equal(maxLeverage(3000, "long", 1000, 3), 2.7);
-  assert.equal(frac.suggestion.maxLev, 2); // min(2.7, 2.3) = 2.3 -> 2
+  const c = Math.min(circuitCap(3000, "long", 1000), circuitCap(3000, "short", 1000));
+  assert.ok(!Number.isInteger(c) && c > 2 && c < 3, `fractional circuit cap ${c}`);
+  assert.equal(frac.suggestion.maxLev, 2); // floored
   assert.ok(Number.isInteger(frac.suggestion.maxLev));
   validateParams(mergeParams(MEMECOIN_PARAMS, frac.suggestion));
   const none = calibrateCoin(calm, { ...opts, grid: [9000, 9500, 9800] });
