@@ -1,5 +1,8 @@
-// Initialises the ZK pilot market (id 1, SOL, Authority price source) with the documented pilot params and seeds LP capital. Idempotent.
-//   node scripts/zk-devnet-init.mjs --rpc <url> --program <programId> --keypair <authority keypair path> --mint <usdc-like mint> [--lp-amount <whole USDC, default 1000000>] [--market-id <u32, default 1>] [--idl <path>]
+// Initialises a ZK pilot market (Authority price source) with a tier's documented params and seeds LP capital. Idempotent.
+//   node scripts/zk-devnet-init.mjs --rpc <url> --program <programId> --keypair <authority keypair path> --mint <usdc-like mint>
+//        [--market-id <u32, default 1>] [--tier major|memecoin, default major] [--params-file <json>] [--lp-amount <whole USDC, default 1000000 major / 300000 memecoin>] [--idl <path>]
+// --params-file is a JSON object whose fields override the tier preset (bigint fields as numbers or decimal strings); the result is checked by the TS mirror of the
+// program's validate_params before anything is sent.
 // Run after `npm run build` (reads dist/). The keypair is the market authority (also the mint authority in the runbook); it is read once and never printed.
 // If the market already exists the script does not re-initialise it; it only tops LP capital up to --lp-amount when the market has none yet.
 import { readFileSync, existsSync } from "node:fs";
@@ -10,7 +13,7 @@ import { Connection, Keypair, PublicKey, SystemProgram } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getAccount, getAssociatedTokenAddressSync, getMint } from "@solana/spl-token";
 import { BN } from "../dist/perps/anchor.js";
 import { zkProgram, marketPda, vaultPda } from "../dist/zk/program.js";
-import { PILOT_PARAMS as P, PILOT_MARKET_ID, PILOT_LP_USDC } from "../dist/zk/pilot-params.js";
+import { TIER_PARAMS, TIER_LP_USDC, PILOT_MARKET_ID, mergeParams, validateParams } from "../dist/zk/pilot-params.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 function parse(argv) {
@@ -25,7 +28,7 @@ function parse(argv) {
 const repoRoot = (from) => { for (let d = resolve(from); ; d = dirname(d)) { if (existsSync(resolve(d, ".git"))) return d; if (dirname(d) === d) return null; } };
 
 /** The `initMarket` params argument (anchor camelCase, BN for u64/i64/u128). */
-export function anchorParams() {
+export function anchorParams(P) {
   const bn = (x) => new BN(String(x));
   return {
     priceSource: { authority: {} }, maxMarkAgeSlots: bn(P.maxMarkAgeSlots), ratePerHour: bn(P.ratePerHour), maxRatePerHour: bn(P.maxRatePerHour),
@@ -42,10 +45,15 @@ async function main() {
   const f = parse(process.argv.slice(2));
   const need = (k) => { if (!f[k]) throw new Error(`--${k} is required`); return f[k]; };
   const rpc = need("rpc"), programId = new PublicKey(need("program")), mint = new PublicKey(need("mint")), kpPath = resolve(need("keypair"));
+  const tier = f.tier ?? "major";
+  if (!Object.hasOwn(TIER_PARAMS, tier)) throw new Error("--tier is major or memecoin");
+  let P = TIER_PARAMS[tier];
+  if (f["params-file"]) P = mergeParams(P, JSON.parse(readFileSync(resolve(f["params-file"]), "utf8")));
+  validateParams(P);
   if (!/^\d+$/.test(f["lp-amount"] ?? "1")) throw new Error("--lp-amount is whole USDC (an integer)");
   const marketId = f["market-id"] === undefined ? PILOT_MARKET_ID : Number(f["market-id"]);
   if (!/^\d+$/.test(f["market-id"] ?? "1") || !Number.isInteger(marketId) || marketId < 1 || marketId > 0xffffffff) throw new Error("--market-id is an integer from 1 to 4294967295");
-  const lpUsdc = BigInt(f["lp-amount"] ?? PILOT_LP_USDC);
+  const lpUsdc = BigInt(f["lp-amount"] ?? TIER_LP_USDC[tier]);
   const root = repoRoot(process.cwd()) ?? repoRoot(here);
   if (root && (kpPath === root || kpPath.startsWith(root + sep))) throw new Error("refusing a keypair path inside the repository; keep keys outside it");
   const signer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(kpPath, "utf8"))));
@@ -67,7 +75,7 @@ async function main() {
     if (!existing.usdcMint.equals(mint)) throw new Error(`market ${market.toBase58()} exists with another mint (${existing.usdcMint.toBase58()})`);
     console.log(`market ${marketId} already initialised: skipping init_market`);
   } else {
-    const sig = await program.methods.initMarket(marketId, anchorParams()).accountsPartial(accounts).signers([signer]).rpc();
+    const sig = await program.methods.initMarket(marketId, anchorParams(P)).accountsPartial(accounts).signers([signer]).rpc();
     console.log(`init_market ok (${sig.slice(0, 8)}...)`);
     existing = await program.account.zkMarket.fetch(market);
   }
@@ -89,6 +97,7 @@ async function main() {
   console.log("authority      : " + signer.publicKey.toBase58() + "  (the mark-bot / keeper must use this keypair)");
   console.log("usdc mint      : " + mint.toBase58());
   console.log("lp capital     : " + usdc(mk.lpCapital.toString()));
+  console.log(`tier           : ${tier}`);
   console.log("\nparams (on chain):");
   const show = (k, v) => console.log(`  ${k.padEnd(20)} ${v}`);
   show("priceSource", Object.keys(mk.priceSource)[0]);
