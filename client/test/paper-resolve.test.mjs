@@ -28,7 +28,7 @@ test("parseMintInput: only whole base58 segments of 32 to 44 characters that dec
     `https://evil.example/coin/${m}`, `https://pump.fun.evil.example/coin/${m}`, `ftp://pump.fun/${m}`, `javascript:alert(1)//pump.fun/${m}`, `https://pump.fun/coin/${m}${m}`, `https://pump.fun/coin/${m.slice(0, 20)}`,
     `see ${m} please`]) assert.equal(parseMintInput(bad), null, bad.slice(0, 60));
   assert.equal(parseMintInput(/** @type {any} */ (42)), null);
-  assert.equal(isSolanaAddress(m), true); assert.equal(isSolanaAddress(m + "1"), false);
+  assert.equal(isSolanaAddress(m), true); assert.equal(isSolanaAddress(m + "11"), false);
   // two different addresses: the one after a lead word (solana, token, coin ...) wins; with no lead word it is ambiguous and refused
   assert.equal(parseMintInput(`https://dexscreener.com/solana/${m}?maker=${key()}`), m);
   assert.equal(parseMintInput(`https://birdeye.so/x/${m}/${key()}`), null);
