@@ -90,8 +90,9 @@ Keep `zkeys.sha256`; after copying to the droplet (step 8) compare with `sha256s
 ### 4. Deploy to devnet
 
 ```bash
-solana config set --url devnet
-solana airdrop 5 ~/zk-devnet/deploy-wallet.json   # or use a devnet faucet; repeat if rate limited
+# Every command names the cluster itself (--url devnet): do NOT run `solana config set --url devnet`, which would change the global CLI config that
+# your other (mainnet) scripts also read.
+solana airdrop 5 ~/zk-devnet/deploy-wallet.json --url devnet   # or use a devnet faucet; repeat if rate limited
 solana program deploy target/deploy/ringside_zk_perps.so \
   --program-id ~/zk-devnet/program-keypair.json \
   --keypair ~/zk-devnet/deploy-wallet.json --url devnet
@@ -123,6 +124,8 @@ node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program $I
 
 Flags: `--rpc`, `--program`, `--keypair` (authority; refused if inside the repo), `--mint`, `--lp-amount` (whole USDC, default 1,000,000), optional `--idl`. It creates market 1 with the parameters above, deposits the LP seed, and prints the market address, vault and the parameters read back from chain. It is idempotent: an existing market is not re-initialised (a market with no LP yet only gets the deposit). It prints no secrets.
 
+**If market 1 already exists and is not yours** (anyone can create market 1 on a program between your deploy and this step, because `init_market` is permissionless), the script refuses with "exists with another authority" or "another mint". Do not use it. Pick another id and use it everywhere: add `--market-id 2` here, set `ZK_MARKET=2` in `zk.env` (step 7) and `VITE_ZK_MARKET=2` in step 8. The script prints the market address and the matching `ZK_MARKETS` line; keep them for "Turning on the social ZK routes".
+
 ### 7. Keeper and mark-bot on the droplet (separate compose service)
 
 The service `zk-keeper` is in the compose profile `zk`: nothing starts it unless you ask, and the paper app is unaffected. On the droplet:
@@ -133,10 +136,10 @@ scp ~/zk-devnet/authority.json root@<droplet>:/opt/ringside/zk-keeper.json
 ssh root@<droplet> 'chown 1000:1000 /opt/ringside/zk-keeper.json && chmod 400 /opt/ringside/zk-keeper.json'
 ```
 
-(The file must exist before the service starts, or Docker creates a directory in its place.) In `/opt/ringside/ringside/deploy/.env` add (see `.env.example`):
+(The file must exist before the service starts, or Docker creates a directory in its place.) Put the ZK settings in their own file, `/opt/ringside/ringside/deploy/zk.env` (start from `zk.env.example`; it is git-ignored). **Never add ZK settings to `deploy/.env`**: that file is read by the paper app's services, and a ZK setting that goes wrong there must not be able to touch them. Only the `zk` profile service (and caddy, for `ZK_CONNECT_SRC`) reads `zk.env`; the compose file needs Docker Compose 2.24 or newer for the optional `env_file` it uses (the droplet's `setup.sh` installs a current one).
 
 ```
-ZK_RPC_URL=https://api.devnet.solana.com      # a secret if it carries an API key; it stays in .env
+ZK_RPC_URL=https://api.devnet.solana.com      # treat as a secret if it carries an API key (the page's copy of it is public: step 8)
 ZK_PROGRAM_ID=<ID>
 ZK_MARKET=1
 ```
@@ -163,7 +166,7 @@ VITE_ZK_PROGRAM_ID=$ID VITE_ZK_RPC=https://api.devnet.solana.com VITE_ZK_MARKET=
 rsync -a dist-app/private.html dist-app/zk dist-app/assets root@<droplet>:/opt/ringside/zk-pilot/
 ```
 
-`VITE_ZK_RPC` is public (it is in the browser bundle): use the public devnet RPC or a key restricted to your domain. If it is not `api.devnet.solana.com`, set `ZK_CONNECT_SRC` in `.env` to its https and wss origins and `docker compose up -d caddy`. Then compare the zkeys: `sha256sum /opt/ringside/zk-pilot/zk/*_final.zkey` against `zkeys.sha256`.
+The `VITE_*` values are inlined into the built files under `assets/` at build time, so the copy on the droplet carries whatever the laptop's shell and `client/.env` had when you built: check them first (`VITE_ZK_PROGRAM_ID`, `VITE_ZK_RPC`, `VITE_ZK_MARKET`, and that `VITE_ZK_SOCIAL` is what you want), and rebuild if you change one. `VITE_ZK_RPC` is public (it is in the browser bundle): use the public devnet RPC or a key restricted to your domain. If it is not `api.devnet.solana.com`, set `ZK_CONNECT_SRC` in `zk.env` to its https and wss origins and `docker compose up -d caddy`. Then compare the zkeys: `sha256sum /opt/ringside/zk-pilot/zk/*_final.zkey` against `zkeys.sha256`.
 
 Caddy serves `/private` from `/opt/ringside/zk-pilot` (mounted at `/srv/zk-pilot`) only when `private.html` exists there; nothing needs a restart, and until then every path answers exactly as before. The page gets its own CSP (WebAssembly, workers, the RPC origin).
 
@@ -173,12 +176,29 @@ Caddy serves `/private` from `/opt/ringside/zk-pilot` (mounted at `/srv/zk-pilot
 - Connect a devnet wallet and give it test USDC: `spl-token create-account $MINT --owner <wallet address> --fee-payer $AUTH --url devnet`, then `spl-token mint $MINT 1000 <the token account it printed> --mint-authority $AUTH --fee-payer $AUTH --url devnet`. Sign in and open the smallest tier. A fill takes up to ~20 s (it needs a mark newer than the request).
 - `docker compose logs zk-keeper` shows `fillOpen`.
 
+### Turning on the social ZK routes (optional)
+
+The public feed, the "Show PnL" toggle and theses are served by the main `social` service, which has the `/zk` routes **off** unless you ask for them. It never fails to start because of them: with any ZK problem (a typo, a missing IDL, an unreachable RPC) it logs one line, `zk disabled: could not start the ZK routes (<step>)`, leaves only `/zk` off, and every paper and social route works as before.
+
+1. Copy `deploy/zk-social.env.example` to `deploy/zk-social.env` (git-ignored; not `.env`) and fill in `ZK_PROGRAM_ID`, `ZK_RPC_URL` and `ZK_MARKETS=<market address>:SOL` (the init script prints the market address; for another market id use the address it prints). `ZK_MARKETS` is the only list of markets the server accepts: an account of any other market (anyone can create markets on the program) is refused and never listed, and the coin label comes from this list.
+2. `docker compose up -d social`, then `docker compose logs social | grep -i zk`: no `zk disabled` line means the routes are on. `curl -s https://<app domain>/social/zk/public` answers `{"positions":[],"theses":[]}` (when off it answers 404).
+3. To turn them off again: delete `deploy/zk-social.env` and `docker compose up -d social`. Public reveals already stored stay in the database (they are permanent by design).
+
+The social image carries the program IDL (`/target/idl/ringside_zk_perps.json`), so no extra file is needed.
+
+## Known limitations of the pilot
+
+- **The pilot shares the app's origin.** The page (snarkjs, circomlibjs and Anchor in its bundle) runs on the paper app's origin (`https://<app domain>/private`), so a compromised pilot dependency could read the paper app's browser storage and session on that origin. Acceptable for a short devnet pilot; a separate subdomain would remove the exposure and is the better setup before anything bigger. Caddy sends the pilot its own stricter CSP on its paths only.
+- **The sign-in message is static.** Your private keys come from your wallet's signature over one fixed message (no domain in it, no rotation counter), so anyone who tricks you into signing that exact text on another site gets the keys for every position of that wallet on this program, past and future, and there is no way to rotate them. The wallet shows the requesting site, so check it. **Use a fresh wallet for the pilot**, never a wallet that holds anything else.
+- **Wallets that sign differently each time cannot be used.** The page asks the wallet to sign twice at sign-in and refuses to enable private trading if the two signatures differ (some threshold and embedded wallets do this), because the keys would change at every sign-in. Use Phantom, Backpack or Solflare.
+- Public positions are permanent, and once public anyone can compute the PnL, including after close. The "Show PnL" toggle only controls whether Ringside displays it.
+
 ## Stop and rollback
 
 - Stop the keeper and mark-bot: `docker compose --profile zk stop zk-keeper` (marks go stale after ~60 s; opens and closes stop being filled; nothing is lost, positions stay on chain).
 - Remove the page: `rm -rf /opt/ringside/zk-pilot/*`. `/private` goes back to the paper app's fallback immediately.
-- Remove the service entirely: `docker compose --profile zk down zk-keeper`, delete `/opt/ringside/zk-keeper.json` and the `ZK_*` lines.
-- On chain: stop the keeper first, then let owners close/settle (or `set_params` to adjust), or abandon the market and make a new one with another id. `solana program close "$ID" --bootstrap-recipient ...` (or `solana program close "$ID" --url devnet` with the deploy wallet) reclaims the deploy rent when the pilot is over.
+- Remove the service entirely: `docker compose --profile zk down zk-keeper`, delete `/opt/ringside/zk-keeper.json`, `deploy/zk.env` and `deploy/zk-social.env`.
+- On chain: stop the keeper first, then let owners close/settle (or `set_params` to adjust), or abandon the market and make a new one with another id. when the pilot is over, `solana program close "$ID" --recipient ~/zk-devnet/deploy-wallet.json --keypair ~/zk-devnet/deploy-wallet.json --url devnet` closes the program and returns the deploy rent to the deploy wallet (the keypair is the upgrade authority; closing is permanent for that program id).
 - The default production site is untouched throughout: if anything misbehaves, stopping the two items above returns the droplet to its previous state.
 
 ## What the pilot tells users (copy of the page's statements)
@@ -186,10 +206,11 @@ Caddy serves `/private` from `/opt/ringside/zk-pilot` (mounted at `/srv/zk-pilot
 - This is a devnet pilot. Nothing here is real money, and it may be reset at any time.
 - The proving keys are DEV keys from a single-contributor setup. Do not trust them with anything of value.
 - What is public: your collateral tier, the entry and exit times, your price range, and your settled PnL on chain.
-- What stays private: your side and size. Proofs are made on this device only.
+- What stays private: your side and size, while you do not make the position public. Proofs are made on this device only.
+- If you make a position public, its side, size and entry become public permanently, and anyone can then work out its PnL, including after it closes.
 - Ringside's capital is the LP: you trade against it, not against other traders.
 - The admin controls the devnet price. It is set by a bot from Hyperliquid mid prices and is not an oracle.
-- Making a position public is permanent.
+- Making a position public is permanent. The "Show PnL" setting only controls whether Ringside displays the PnL, not whether others can compute it.
 
 ## Dry run record
 

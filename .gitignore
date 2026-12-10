@@ -53,3 +53,6 @@ zk/node_modules/
 
 # ZK circuit artifacts copied from zk/build by client/scripts/zk-artifacts.mjs
 client/app/public/zk/
+# ZK pilot settings (RPC URLs can carry keys); only the .example files are tracked
+deploy/zk.env
+deploy/zk-social.env

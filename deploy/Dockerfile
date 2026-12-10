@@ -38,6 +38,8 @@ COPY --from=build /repo/client/dist ./dist
 # They write to /data/backtest, see deploy/README.md "Memecoin backtest".
 # The SQLite database lives in the /data volume, owned by the unprivileged `node` user (uid 1000).
 RUN mkdir -p /data && chown node:node /data
+# The program IDL, for the optional /zk routes (default ZK_IDL_PATH ../target/idl/... from /app). Harmless when they are off.
+COPY --from=build /repo/target/idl/ringside_zk_perps.json /target/idl/ringside_zk_perps.json
 VOLUME /data
 USER node
 EXPOSE 8791
@@ -46,11 +48,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
 CMD ["node", "dist/social/main.js"]
 
 # ---- zk-keeper: the devnet ZK pilot keeper + mark-bot (optional; docker compose --profile zk, see docs/zk-devnet.md) -------------------------
-# Same compiled client as `social`, plus the program IDL. Not built unless the zk profile is enabled. It holds no database and listens on no port.
+# Same compiled client (and program IDL) as `social`. Not built unless the zk profile is enabled. It holds no database and listens on no port.
 FROM social AS zk-keeper
-USER root
-COPY --from=build /repo/target/idl/ringside_zk_perps.json /target/idl/ringside_zk_perps.json
-USER node
 HEALTHCHECK NONE
 CMD ["node", "dist/zk/keeper-cli.js"]
 

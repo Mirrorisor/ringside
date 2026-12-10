@@ -58,9 +58,15 @@
 	handle @zkpilot {
 		root * /srv/zk-pilot
 		rewrite /private /private.html
-		header >Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' ws://localhost:* http://localhost {$ZK_CONNECT_SRC:https://api.devnet.solana.com wss://api.devnet.solana.com}; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
+		header >Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' {$ZK_CONNECT_SRC:https://api.devnet.solana.com wss://api.devnet.solana.com}; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
 		header Cache-Control "no-cache"
 		file_server
+	}
+
+	# The pilot's files are only for the handler above: never serve them by their raw path (the site-wide CSP would break the page). Its hashed chunks are
+	# reached through the try_files fallback below, which does not pass through this matcher.
+	handle /zk-pilot/* {
+		respond 404
 	}
 
 	handle {
