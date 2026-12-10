@@ -1,6 +1,6 @@
 // Initialises a ZK pilot market (Authority price source) with a tier's documented params and seeds LP capital. Idempotent.
 //   node scripts/zk-devnet-init.mjs --rpc <url> --program <programId> --keypair <authority keypair path> --mint <usdc-like mint>
-//        [--market-id <u32, default 1>] [--tier major|memecoin, default major] [--params-file <json>] [--lp-amount <whole USDC, default 1000000 major / 300000 memecoin>] [--coin <label for the printed ZK_MARKETS line, default SOL>] [--idl <path>]
+//        [--market-id <u32, default 1>] [--tier major|memecoin, default major for SOL/BTC/ETH; required for any other --coin] [--params-file <json>] [--lp-amount <whole USDC, default 1000000 major / 300000 memecoin>] [--coin <label for the printed ZK_MARKETS line, default SOL>] [--idl <path>]
 // --params-file is a JSON object (or a zk-calibrate-cli output line `{"mint","params"}`, used as is) whose fields override the tier preset (bigint fields as numbers or decimal strings); the result is checked by the TS mirror of the
 // program's validate_params before anything is sent.
 // Run after `npm run build` (reads dist/). The keypair is the market authority (also the mint authority in the runbook); it is read once and never printed.
@@ -14,7 +14,7 @@ import { TOKEN_PROGRAM_ID, getAccount, getAssociatedTokenAddressSync, getMint } 
 import { BN } from "../dist/perps/anchor.js";
 import { zkProgram, marketPda, vaultPda } from "../dist/zk/program.js";
 import { anchorParams } from "../dist/zk/anchor-params.js";
-import { TIER_PARAMS, TIER_LP_USDC, PILOT_MARKET_ID, mergeParams, validateParams, zkMarketsEntry, paramsFileOverrides } from "../dist/zk/pilot-params.js";
+import { TIER_PARAMS, TIER_LP_USDC, PILOT_MARKET_ID, mergeParams, validateParams, zkMarketsEntry, paramsFileOverrides, resolveTier } from "../dist/zk/pilot-params.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 function parse(argv) {
@@ -35,8 +35,7 @@ async function main() {
   const f = parse(process.argv.slice(2));
   const need = (k) => { if (!f[k]) throw new Error(`--${k} is required`); return f[k]; };
   const rpc = need("rpc"), programId = new PublicKey(need("program")), mint = new PublicKey(need("mint")), kpPath = resolve(need("keypair"));
-  const tier = f.tier ?? "major";
-  if (!Object.hasOwn(TIER_PARAMS, tier)) throw new Error("--tier is major or memecoin");
+  const tier = resolveTier(f.coin, f.tier); // a coin other than SOL, BTC or ETH must name its tier
   let P = TIER_PARAMS[tier];
   if (f["params-file"]) P = mergeParams(P, paramsFileOverrides(JSON.parse(readFileSync(resolve(f["params-file"]), "utf8"))));
   validateParams(P);

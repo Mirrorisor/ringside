@@ -16,6 +16,7 @@
  *               it when it would really forfeit.
  *   sweep       Closed after settle_window_secs, Forfeited after claim_window_secs (the account's snapshots), measured from closed_ts, strictly after.
  */
+import { readFileSync } from "node:fs";
 import { utils } from "@coral-xyz/anchor";
 import { Keypair, PublicKey, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import type { Connection, TransactionInstruction } from "@solana/web3.js";
@@ -26,6 +27,13 @@ import {
 import type { ZkProgram } from "./program.js";
 import { usdToMarkQ64, parseSources, paperUsd, hlMids as fetchHlMids, fetchPaperMarkets } from "./sources.js";
 import type { MarketSource, PaperRow } from "./sources.js";
+
+/** Reads the keeper's keypair file. A bad file gets a generic message: the parser's own text can quote the file's contents, which are a secret. */
+export function loadKeeperKeypair(path: string): Keypair {
+  let text: string;
+  try { text = readFileSync(path, "utf8"); } catch { throw new Error("keeper keypair file is missing or unreadable"); }
+  try { return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(text))); } catch { throw new Error("keeper keypair file is not a valid Solana keypair (JSON array of 64 bytes)"); }
+}
 
 // ---- public views ---------------------------------------------------------------------------------------------------------------
 export type ZkStatus = "PendingOpen" | "Open" | "PendingClose" | "Closed" | "Forfeited" | "Done";

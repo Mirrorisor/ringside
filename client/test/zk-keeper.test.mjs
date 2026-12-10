@@ -326,3 +326,22 @@ test("multi mark-bot: a fixed market is held while the others follow their feeds
   assert.deepEqual((await b.tick(markets({ 1: mk(), 4: mk() }))).posted, [1, 4]);
   assert.deepEqual(flat(sent), [[1, usdToMarkQ64(150)], [4, usdToMarkQ64(0.0031)]]);
 });
+
+// ---- F1 -------------------------------------------------------------------------------------------------------------------------
+import { loadKeeperKeypair } from "../dist/zk/keeper.js";
+import { writeFileSync as wfs, mkdtempSync as mkd } from "node:fs";
+import { tmpdir as td } from "node:os";
+import { join as jn } from "node:path";
+test("F1: the keeper key loader gives generic errors that never quote the file", () => {
+  const dir = mkd(jn(td(), "zkk-"));
+  const good = jn(dir, "good.json");
+  const kp = Keypair.generate(); wfs(good, JSON.stringify(Array.from(kp.secretKey)));
+  assert.equal(loadKeeperKeypair(good).publicKey.toBase58(), kp.publicKey.toBase58());
+  for (const [name, body] of [["garbage", "super-secret-contents {oops"], ["short", "[1,2,3]"], ["obj", '{"a":"super-secret-contents"}'], ["str", '"super-secret-contents"']]) {
+    const p = jn(dir, name); wfs(p, body);
+    let msg = ""; try { loadKeeperKeypair(p); } catch (e) { msg = String(e.message); }
+    assert.match(msg, /keeper keypair file is not a valid Solana keypair/, name);
+    assert.ok(!msg.includes("super-secret") && !msg.includes("oops"), `${name}: the file's contents are not quoted`);
+  }
+  assert.throws(() => loadKeeperKeypair(jn(dir, "missing.json")), /missing or unreadable/);
+});
