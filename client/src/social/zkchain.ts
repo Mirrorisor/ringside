@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { Connection, PublicKey } from "@solana/web3.js";
 import { anchor, type Idl } from "../perps/anchor.js";
 import { withProgramAddress } from "../programids.js";
-import type { FetchZkAccount, ZkStatus } from "./zk.js";
+import type { FetchZkAccount, FetchZkMarket, ZkStatus } from "./zk.js";
 
 export interface ZkChainOptions { rpcUrl: string; programId: string; idl: Idl | object; connection?: Connection }
 
@@ -45,6 +45,26 @@ export function zkChainReader(o: ZkChainOptions): FetchZkAccount {
   };
 }
 
+/** Reads a market account's public params and mark, plus the cluster slot (for the mark's age). Owned by the ZK program, else `null`. */
+export function zkMarketReader(o: ZkChainOptions): FetchZkMarket {
+  const programId = new PublicKey(o.programId);
+  const coder = new anchor.BorshAccountsCoder(withProgramAddress(o.idl as Idl, programId.toBase58()));
+  const conn = o.connection ?? new Connection(o.rpcUrl, { commitment: "confirmed" });
+  const nums = (v: unknown) => (v as number[]).map(Number);
+  return async (address) => {
+    const [info, slot] = await Promise.all([conn.getAccountInfo(new PublicKey(address), "confirmed"), conn.getSlot("confirmed")]);
+    if (!info || !info.owner.equals(programId)) return null;
+    let m: Rec;
+    try { m = coder.decode("ZkMarket", info.data) as Rec; } catch { return null; }
+    return {
+      id: Number(field(m, "id")), maxLev: Number(field(m, "maxLev")), maintBps: Number(field(m, "maintBps")), bandBps: Number(field(m, "bandBps")),
+      graceSlots: big(field(m, "graceSlots")), maxMarkAgeSlots: big(field(m, "maxMarkAgeSlots")), rangeWidthsBps: nums(field(m, "rangeWidthsBps")),
+      maxNotional: big(field(m, "maxNotional")), tiers: (field(m, "tiers") as { toString(): string }[]).map(big), openFee: big(field(m, "openFee")), closeFee: big(field(m, "closeFee")),
+      markQ64: big(field(m, "markQ64")), markSlot: big(field(m, "markSlot")), currentSlot: BigInt(slot),
+    };
+  };
+}
+
 const MARKET_ENTRY = /^([1-9A-HJ-NP-Za-km-z]{32,44}):([A-Za-z0-9._-]{1,16})$/;
 /** ZK_MARKETS: comma list of `<marketPubkey>:<COIN>`. The only markets the server accepts; the coin label comes from here and nowhere else. */
 export function parseZkMarkets(v: string | undefined): Map<string, string> {
@@ -59,7 +79,7 @@ export function parseZkMarkets(v: string | undefined): Map<string, string> {
   return m;
 }
 
-export interface ZkStartup { fetchZkAccount: FetchZkAccount; markets: ReadonlyMap<string, string> }
+export interface ZkStartup { fetchZkAccount: FetchZkAccount; fetchZkMarket: FetchZkMarket; markets: ReadonlyMap<string, string> }
 const PROBE_MS = 8_000;
 
 /**
@@ -80,7 +100,7 @@ export async function startZk(env: NodeJS.ProcessEnv, warn: (line: string) => vo
     const info = await Promise.race([conn.getAccountInfo(new PublicKey(programId), "confirmed"), new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timeout")), PROBE_MS).unref())]);
     if (!info || !info.executable) throw new Error("program not found");
     step = "reader";
-    return { fetchZkAccount: zkChainReader({ rpcUrl, programId, idl, connection: conn }), markets };
+    return { fetchZkAccount: zkChainReader({ rpcUrl, programId, idl, connection: conn }), fetchZkMarket: zkMarketReader({ rpcUrl, programId, idl, connection: conn }), markets };
   } catch {
     warn(`[social] zk disabled: could not start the ZK routes (${step}); the rest of the service is unaffected`);
     return null;

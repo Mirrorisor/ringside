@@ -1,6 +1,6 @@
 /** Pure state for the pilot page: a reducer plus selectors. No DOM, no network, no secrets (memos arrive already decrypted, keys never enter state). */
 import { needsRefresh } from "../refresh.js";
-import { payout } from "../math.js";
+import { maxLeverage, payout } from "../math.js";
 import { COPY } from "./copy.js";
 
 export type Status = "pendingOpen" | "open" | "pendingClose" | "closed" | "forfeited" | "done";
@@ -32,12 +32,17 @@ export interface ChainAccount {
 }
 export interface MemoPlain { side: number; N: bigint; tierIndex: number; widthBps: number }
 /** `memo` is null when this sign-in's key cannot open it (another sign-in's position). */
-export interface ScanEntry { chain: ChainAccount; memo: MemoPlain | null }
+export interface ScanEntry { chain: ChainAccount; memo: MemoPlain | null; /** The market this account belongs to. Omitted: the selected market. */ marketId?: number }
+
+/** One entry of the market picker (from GET /social/zk/markets, or the single configured market). */
+export interface MarketEntry { id: number; coin: string; address?: string }
 
 export interface MarketView {
   markQ64: bigint;
   fundingIndex: bigint;
   maxLev: number;
+  /** Maintenance margin (bps): with the range width and side it fixes the leverage the circuit accepts (`maxLeverage`). */
+  maintBps: number;
   maxNotional: bigint;
   bandBps: number;
   tiers: bigint[];
@@ -56,9 +61,12 @@ export interface Position {
   tierIndex: number;
   /** Chosen at open, reused on every refresh (range policy). */
   widthBps: number;
+  /** The market this position is in. */
+  marketId: number;
   chain: ChainAccount;
 }
 
+/** `leverage` moves in steps of 0.1 and never exceeds `leverageCap` for the chosen side, width and market. */
 export interface Form { side: 0 | 1; tierIndex: number; leverage: number; widthIndex: number }
 
 export type Step = "unconfigured" | "disconnected" | "connecting" | "needs-signin" | "signing" | "scanning" | "ready" | "unstable-wallet";
@@ -96,6 +104,11 @@ export interface State {
   notYours: string[];
   /** The open confirmation (close, late claim), or null. Nothing is sent until its confirm button is pressed. */
   confirm: Confirm | null;
+  /** The market picker's entries and the selected id. Positions of every market stay in `positions`. */
+  markets: MarketEntry[];
+  marketId: number;
+  /** Every market view read so far, by market id. `market` is the selected one's. */
+  views: Record<number, MarketView>;
   market: MarketView | null;
   slot: bigint;
   now: number;
@@ -115,30 +128,55 @@ export type Event =
   | { type: "scanned"; entries: ScanEntry[] }
   | { type: "account-updated"; entry: ScanEntry }
   | { type: "account-gone"; account: string }
-  | { type: "market"; market: MarketView; slot: number | bigint; now: number }
+  | { type: "markets"; markets: MarketEntry[] }
+  | { type: "select-market"; id: number }
+  | { type: "market"; market: MarketView; slot: number | bigint; now: number; id?: number }
   | { type: "form"; patch: Partial<Form> }
   | { type: "busy"; label: string }
   | { type: "idle" }
   | { type: "error"; message: string }
   | { type: "disconnect" };
 
-export function initialState(cfg: { ok: boolean; missing?: string[] }): State {
+export function initialState(cfg: { ok: boolean; missing?: string[]; markets?: MarketEntry[] }): State {
+  const markets = cfg.markets ?? [];
   return {
     step: cfg.ok ? "disconnected" : "unconfigured", missing: cfg.missing ?? [], address: null, positions: [], notYours: [], confirm: null,
-    market: null, slot: 0n, now: 0, form: { side: 0, tierIndex: 0, leverage: 2, widthIndex: 0 }, busy: null, error: null,
+    markets, marketId: markets[0]?.id ?? 0, views: {}, market: null, slot: 0n, now: 0, form: { side: 0, tierIndex: 0, leverage: 2, widthIndex: 0 }, busy: null, error: null,
   };
 }
 
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.trunc(Number.isFinite(n) ? n : lo)));
 
+/** The largest leverage (0.1 steps) the circuit accepts for this market, side and range width: the page never offers more. 0 if even 0.1x fails. */
+export function leverageCap(m: MarketView, side: 0 | 1, widthBps: number): number {
+  return maxLeverage(widthBps, side === 0 ? "long" : "short", m.maintBps, m.maxLev);
+}
+/** The leverage choices for a form: 0.1 to the cap, in 0.1 steps. */
+export function leverageOptions(m: MarketView, side: 0 | 1, widthBps: number): number[] {
+  const tenths = Math.round(leverageCap(m, side, widthBps) * 10);
+  return Array.from({ length: tenths }, (_, i) => (i + 1) / 10);
+}
+const toTenths = (lev: number) => Math.round((Number.isFinite(lev) ? lev : 0) * 10);
+
 function fitForm(f: Form, m: MarketView | null): Form {
   if (!m) return f;
+  const side: 0 | 1 = f.side === 1 ? 1 : 0;
+  const widthIndex = clamp(f.widthIndex, 0, m.rangeWidthsBps.length - 1);
+  const capTenths = Math.round(leverageCap(m, side, m.rangeWidthsBps[widthIndex]) * 10);
   return {
-    side: f.side === 1 ? 1 : 0,
+    side,
     tierIndex: clamp(f.tierIndex, 0, m.tiers.length - 1),
-    leverage: clamp(f.leverage, 1, Math.max(1, m.maxLev)),
-    widthIndex: clamp(f.widthIndex, 0, m.rangeWidthsBps.length - 1),
+    leverage: Math.min(capTenths, Math.max(1, toTenths(f.leverage))) / 10,
+    widthIndex,
   };
+}
+
+/** Positions grouped by market, in the picker's order; markets without positions are left out, and positions of a market not in the list come last. */
+export function positionsByMarket(s: State): { marketId: number; coin: string; positions: Position[] }[] {
+  const ids = [...s.markets.map((m) => m.id), ...s.positions.map((p) => p.marketId).filter((id) => !s.markets.some((m) => m.id === id))];
+  return [...new Set(ids)]
+    .map((marketId) => ({ marketId, coin: s.markets.find((m) => m.id === marketId)?.coin ?? `Market ${marketId}`, positions: s.positions.filter((p) => p.marketId === marketId) }))
+    .filter((g) => g.positions.length > 0);
 }
 
 function absorb(s: State, entries: ScanEntry[]): State {
@@ -146,13 +184,14 @@ function absorb(s: State, entries: ScanEntry[]): State {
   const notYours = new Set<string>();
   for (const e of entries) {
     if (!e.memo) { notYours.add(e.chain.account); continue; }
-    byId.set(e.chain.account, toPosition(e));
+    byId.set(e.chain.account, toPosition(e, s.marketId));
   }
-  const positions = [...byId.values()].sort((a, b) => (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0));
+  const positions = [...byId.values()].sort(byPosition);
   return { ...s, positions, notYours: [...notYours] };
 }
-const toPosition = (e: ScanEntry): Position => ({
-  account: e.chain.account, accountId: e.chain.accountId, side: e.memo!.side, N: e.memo!.N, tierIndex: e.memo!.tierIndex, widthBps: e.memo!.widthBps, chain: e.chain,
+const byPosition = (a: Position, b: Position) => a.marketId - b.marketId || (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0);
+const toPosition = (e: ScanEntry, selected: number): Position => ({
+  marketId: e.marketId ?? selected, account: e.chain.account, accountId: e.chain.accountId, side: e.memo!.side, N: e.memo!.N, tierIndex: e.memo!.tierIndex, widthBps: e.memo!.widthBps, chain: e.chain,
 });
 
 export function reduce(s: State, e: Event): State {
@@ -171,16 +210,31 @@ export function reduce(s: State, e: Event): State {
     case "account-updated": {
       const rest = s.positions.filter((p) => p.account !== e.entry.chain.account);
       if (!e.entry.memo) return { ...s, positions: rest, notYours: [...new Set([...s.notYours, e.entry.chain.account])] };
-      const positions = [...rest, toPosition(e.entry)].sort((a, b) => (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0));
+      const positions = [...rest, toPosition(e.entry, s.marketId)].sort(byPosition);
       return { ...s, positions };
     }
     case "account-gone": return { ...s, positions: s.positions.filter((p) => p.account !== e.account), notYours: s.notYours.filter((a) => a !== e.account) };
-    case "market": return { ...s, market: e.market, slot: BigInt(e.slot), now: e.now, form: fitForm(s.form, e.market) };
+    case "markets": {
+      const marketId = e.markets.some((m) => m.id === s.marketId) ? s.marketId : (e.markets[0]?.id ?? s.marketId);
+      const market = s.views[marketId] ?? null;
+      return { ...s, markets: e.markets, marketId, market, form: fitForm(s.form, market) };
+    }
+    case "select-market": {
+      if (!s.markets.some((m) => m.id === e.id)) return s;
+      const market = s.views[e.id] ?? null;
+      return { ...s, marketId: e.id, market, form: fitForm(s.form, market), confirm: null };
+    }
+    case "market": {
+      const id = e.id ?? s.marketId;
+      const views = { ...s.views, [id]: e.market };
+      const base = { ...s, views, slot: BigInt(e.slot), now: e.now };
+      return id === s.marketId ? { ...base, market: e.market, form: fitForm(s.form, e.market) } : base;
+    }
     case "form": return { ...s, form: fitForm({ ...s.form, ...e.patch }, s.market) };
     case "busy": return { ...s, busy: e.label, error: null, confirm: null };
     case "idle": return { ...s, busy: null };
     case "error": return { ...s, busy: null, error: e.message };
-    case "disconnect": return { ...initialState({ ok: true }), form: s.form, market: s.market, slot: s.slot, now: s.now };
+    case "disconnect": return { ...initialState({ ok: true, markets: s.markets }), marketId: s.marketId, views: s.views, form: s.form, market: s.market, slot: s.slot, now: s.now };
   }
 }
 
@@ -195,9 +249,10 @@ export function openPreview(s: State): OpenPreview {
   if (!m) return { ...none, ok: false, reason: "market not loaded" };
   const f = fitForm(s.form, m);
   const tier = m.tiers[f.tierIndex];
+  if (leverageCap(m, f.side, m.rangeWidthsBps[f.widthIndex]) <= 0) return { ...none, ok: false, reason: "no leverage is available at this range width", tier };
   const C = tier - m.openFee;
   if (C <= 0n) return { ...none, ok: false, reason: "tier does not cover the open fee", tier };
-  const raw = C * BigInt(f.leverage);
+  const raw = (C * BigInt(toTenths(f.leverage))) / 10n;
   const capped = raw > m.maxNotional;
   const N = capped ? m.maxNotional : raw;
   return { ok: N > 0n, C, N, leverage: f.leverage, tier, widthBps: m.rangeWidthsBps[f.widthIndex], capped };
@@ -250,14 +305,15 @@ export interface PositionView {
 
 export function positionView(s: State, p: Position): PositionView {
   const c = p.chain;
-  const mark = s.market?.markQ64 ?? 0n;
+  const view = s.views[p.marketId] ?? (p.marketId === s.marketId ? s.market : null);
+  const mark = view?.markQ64 ?? 0n;
   const live = c.status === "open";
-  const refreshDue = live && !s.busy && s.market !== null &&
+  const refreshDue = live && !s.busy && view !== null &&
     needsRefresh({ mark, lo: c.lo, hi: c.hi, rangeExpiry: c.rangeExpiry, now: s.now, outOfRangeSince: c.outOfRangeSince });
   const settling = c.status === "closed" || c.status === "forfeited";
   let est: bigint | null = null;
   if (settling) est = payoutFor(p, c.closeMarkQ64, c.closeIndex, c);
-  else if (live && s.market) est = payoutFor(p, mark, s.market.fundingIndex, c);
+  else if (live && view) est = payoutFor(p, mark, view.fundingIndex, c);
   return {
     position: p,
     statusLabelKey: c.status,

@@ -13,10 +13,13 @@ import {
 } from "../../src/zk/index";
 import idl from "../../../target/idl/ringside_zk_perps.json";
 import { initialState, openPreview, positionView, randomAccountId, reduce, sameSignature, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
-import { mount } from "./view";
+import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
 import { friendlyError, priceErrorCodes } from "../../src/zk/page/errors";
 import { createSocialApi, initialSocial, reduceSocial, type SocialEvent, type SocialState } from "../../src/zk/page/social";
+import { fallbackMarkets, loadMarkets } from "../../src/zk/page/markets";
+// The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
+import { createFaucetClient, FaucetClientError } from "../../src/zk/page/faucet";
 
 const CLUSTER = "devnet" as const;
 const CHAIN = "solana:devnet";
@@ -36,17 +39,25 @@ const socialCfg = ((import.meta.env.VITE_ZK_SOCIAL ?? "") as string).trim();
 const socialBase = socialCfg === "off" ? "" : (socialCfg || `${location.origin}/social`).replace(/\/+$/, "");
 // @ts-ignore Vite replaces this literal expression at build time
 const coin = (((import.meta.env.VITE_ZK_COIN ?? "") as string).trim() || "SOL").toUpperCase();
-const marketId = Number(cfg.market);
-if (cfg.market && !Number.isInteger(marketId)) missing.push("VITE_ZK_MARKET");
+// Faucet (keeper service, proxied at /zk-faucet): same origin by default; VITE_ZK_FAUCET overrides; "off" hides it.
+// @ts-ignore Vite replaces this literal expression at build time
+const faucetCfg = ((import.meta.env.VITE_ZK_FAUCET ?? "") as string).trim();
+const faucetBase = faucetCfg === "off" ? "" : (faucetCfg || `${location.origin}/zk-faucet`).replace(/\/+$/, "");
+// Markets: from the social service's /zk/markets (ZK_MARKETS), else VITE_ZK_MARKET alone. VITE_ZK_MARKET is only required when there is no social service to ask.
+const fallback = fallbackMarkets(cfg.market, coin);
+if (cfg.market && !fallback.length) missing.push("VITE_ZK_MARKET");
+if (!cfg.market && !socialBase) missing.push("VITE_ZK_MARKET");
 const configured = missing.length === 0 && programId !== null;
 
-let state: State = initialState({ ok: configured, missing: [...new Set(missing)] });
+let state: State = initialState({ ok: configured, missing: [...new Set(missing)], markets: fallback });
+const currentCoin = () => state.markets.find((m) => m.id === state.marketId)?.coin ?? coin;
 const render = mount(document.getElementById("app")!);
 let walletLabel = "";
 let social: SocialState = initialSocial();
 const dispatch = (e: PageEvent) => { state = reduce(state, e); paint(); };
 const sdispatch = (e: SocialEvent) => { social = reduceSocial(social, e); paint(); };
-const paint = () => render(state, handlers, walletLabel, { enabled: socialBase !== "" && configured, state: social, coin });
+let faucet: FaucetView = { enabled: faucetBase !== "", remaining: null, busy: false, notice: null, error: null };
+const paint = () => render(state, handlers, walletLabel, { enabled: socialBase !== "" && configured, state: social, coin: currentCoin() }, faucet);
 
 // ---- wallet (Wallet Standard, as in paperonly.ts / main.ts) -------------------------------------------------------------------
 type StdAccount = { address: string; publicKey: Uint8Array };
@@ -114,7 +125,7 @@ const big = (x: { toString(): string }) => BigInt(x.toString());
 const be32 = (x: bigint) => Uint8Array.from(Buffer.from(x.toString(16).padStart(64, "0"), "hex"));
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const toMarketView = (m: any): MarketView => ({
-  markQ64: big(m.markQ64), fundingIndex: big(m.fundingIndex), maxLev: m.maxLev, maxNotional: big(m.maxNotional), bandBps: m.bandBps,
+  markQ64: big(m.markQ64), fundingIndex: big(m.fundingIndex), maxLev: m.maxLev, maintBps: m.maintBps, maxNotional: big(m.maxNotional), bandBps: m.bandBps,
   tiers: m.tiers.map(big), openFee: big(m.openFee), rangeWidthsBps: [...m.rangeWidthsBps], forfeitPenaltyBps: m.forfeitPenaltyBps,
   closeFee: big(m.closeFee), rangeLifetimeSecs: Number(m.rangeLifetimeSecs),
 });
@@ -124,25 +135,25 @@ const toChain = (pk: PublicKey, a: any): ChainAccount => ({
   closeMarkQ64: big(a.closeMarkQ64), closedTs: Number(a.closedTs), closeFee: big(a.closeFee), fundingSnapshot: big(a.fundingSnapshot), closeIndex: big(a.closeIndex),
   maxPayoutMult: a.maxPayoutMult, forfeitPenaltyBps: a.forfeitPenaltyBps, claimWindowSecs: Number(a.claimWindowSecs), settleWindowSecs: Number(a.settleWindowSecs),
 });
-const marketKey = () => marketPda(programId!, marketId);
-async function readMarket(): Promise<{ raw: any; view: MarketView; slot: number; now: number }> {
+const marketKey = (id: number = state.marketId) => marketPda(programId!, id);
+async function readMarket(id: number = state.marketId): Promise<{ raw: any; view: MarketView; slot: number; now: number }> {
   const { connection: conn, program: p } = chainSetup();
-  const [raw, slot] = await Promise.all([(p.account as any).zkMarket.fetch(marketKey()), conn.getSlot("confirmed")]);
+  const [raw, slot] = await Promise.all([(p.account as any).zkMarket.fetch(marketKey(id)), conn.getSlot("confirmed")]);
   let now = Math.floor(Date.now() / 1000);
   try { const t = await conn.getBlockTime(slot); if (t) now = t; } catch { /* newest slot may have no time yet */ }
   return { raw, view: toMarketView(raw), slot, now };
 }
 
 const commitmentOk = new Map<string, boolean>(); // account -> memo matches the on-chain commitment (checked once per account)
-/** Recover this wallet's positions from the chain alone: accounts owned by the wallet in this market, memo opened with the memo key. */
+/** Recover this wallet's positions from the chain alone: every account the wallet owns in this program (one scan, all markets), memo opened with the memo key. */
 async function scan(): Promise<ScanEntry[]> {
   const { program: p } = chainSetup();
-  const all = await (p.account as any).zkAccount.all([
-    { memcmp: { offset: 8, bytes: marketKey().toBase58() } },
-    { memcmp: { offset: 8 + 32, bytes: external!.owner.toBase58() } },
-  ]);
+  const ids = new Map(state.markets.map((m) => [marketKey(m.id).toBase58(), m.id] as const));
+  const all = await (p.account as any).zkAccount.all([{ memcmp: { offset: 8 + 32, bytes: external!.owner.toBase58() } }]);
   const out: ScanEntry[] = [];
   for (const { publicKey, account } of all as { publicKey: PublicKey; account: any }[]) {
+    const marketId = ids.get((account.market as PublicKey).toBase58());
+    if (marketId === undefined) continue; // a market this page does not list
     const chain = toChain(publicKey, account);
     let memo = openMemo(keys!.memoKey, publicKey, Uint8Array.from(account.memo));
     if (memo) {
@@ -154,16 +165,25 @@ async function scan(): Promise<ScanEntry[]> {
       }
       if (!commitmentOk.get(k)) memo = null; // decrypts but does not match the commitment: not a position this sign-in made
     }
-    out.push({ chain, memo });
+    out.push({ chain, memo, marketId });
   }
   return out;
+}
+
+/** Reads every listed market (the selected one last, so its slot and time are the ones shown); a market that is not on chain is skipped unless it is the selected one. */
+async function readMarkets() {
+  const sel = state.marketId;
+  const ids = [...state.markets.map((m) => m.id).filter((id) => id !== sel), sel];
+  const res = await Promise.allSettled(ids.map((id) => readMarket(id)));
+  res.forEach((r, i) => { if (r.status === "fulfilled") dispatch({ type: "market", id: ids[i], market: r.value.view, slot: r.value.slot, now: r.value.now }); });
+  const last = res[res.length - 1];
+  if (last.status === "rejected") throw last.reason;
 }
 
 async function poll() {
   if (!external || !keys || state.step === "signing" || state.step === "needs-signin") return;
   try {
-    const m = await readMarket();
-    dispatch({ type: "market", market: m.view, slot: m.slot, now: m.now });
+    await readMarkets();
     dispatch({ type: "scanned", entries: await scan() });
     void autoRefresh();
   } catch (e) { if (state.step === "scanning") dispatch({ type: "error", message: msg(e) }); }
@@ -185,19 +205,21 @@ async function run(label: string, fn: () => Promise<void>) {
 }
 
 async function doOpen() {
+  const marketId = state.marketId; // the market picked when the button was pressed, whatever the picker shows later
   await run("Preparing your position", async () => {
     const { program: p, connection: conn } = chainSetup();
     const owner = external!.owner;
-    const mint0 = new PublicKey((await readMarket()).raw.usdcMint);
+    const mint0 = new PublicKey((await readMarket(marketId)).raw.usdcMint);
     const usdc = ownerUsdc(mint0);
     if (!(await conn.getAccountInfo(usdc))) throw new Error("This wallet has no devnet USDC account for this market's mint.");
     // A fresh random account id (never highest+1: a reused id is a reused address, secret and salt). Retry while the address is taken.
-    let accountId = randomAccountId(), account = accountPda(programId!, marketKey(), owner, accountId);
-    for (let i = 0; i < 8 && (await conn.getAccountInfo(account)); i++) { accountId = randomAccountId(); account = accountPda(programId!, marketKey(), owner, accountId); }
+    let accountId = randomAccountId(), account = accountPda(programId!, marketKey(marketId), owner, accountId);
+    for (let i = 0; i < 8 && (await conn.getAccountInfo(account)); i++) { accountId = randomAccountId(); account = accountPda(programId!, marketKey(marketId), owner, accountId); }
     if (await conn.getAccountInfo(account)) throw new Error("Could not find a free account address. Try again.");
     // Read the mark as late as possible: the band is an exact function of it, and the proof below takes a while.
-    const m = await readMarket();
-    dispatch({ type: "market", market: m.view, slot: m.slot, now: m.now });
+    const m = await readMarket(marketId);
+    dispatch({ type: "market", id: marketId, market: m.view, slot: m.slot, now: m.now });
+    if (state.marketId !== marketId) throw new Error("The market changed while preparing. Try again.");
     const o = openPreview(state);
     if (!o.ok) throw new Error(o.reason ?? "The open form is not valid.");
     const mint = new PublicKey(m.raw.usdcMint);
@@ -215,7 +237,7 @@ async function doOpen() {
     dispatch({ type: "busy", label: COPY_PROVING });
     const proof = await prove("open", w, await files("open"));
     // The band and range are fixed by the mark we read; if it moved while proving, the program would refuse. Say so before asking the wallet.
-    if ((await readMarket()).view.markQ64 !== m.view.markQ64) throw new Error(COPY.priceMoved);
+    if ((await readMarket(marketId)).view.markQ64 !== m.view.markQ64) throw new Error(COPY.priceMoved);
     dispatch({ type: "busy", label: "Sending to the chain" });
     await send(await requestOpenIx(p, { marketId, owner, accountId, ownerUsdc: usdc, commitment: be32(cm), tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo }));
   });
@@ -232,7 +254,8 @@ async function doRefresh(account: string, manual: boolean) {
     const owner = external!.owner;
     const pk = new PublicKey(account);
     // Read the market and account just before proving: the range is the grid around this mark, i_proof is this funding index.
-    const m = await readMarket();
+    const marketId = pos.marketId;
+    const m = await readMarket(marketId);
     const a = await (p.account as any).zkAccount.fetch(pk);
     if (Object.keys(a.status)[0] !== "open") throw new Error("This position is no longer open.");
     const { posSecret, salt } = await positionSecrets(keys!.masterSecret, pk);
@@ -260,6 +283,8 @@ function autoRefresh() {
 }
 
 async function doClose(account: string) {
+  const marketId = state.positions.find((p) => p.account === account)?.marketId;
+  if (marketId === undefined) return;
   await run("Requesting close", async () => {
     const { program: p } = chainSetup();
     const a = await (p.account as any).zkAccount.fetch(new PublicKey(account));
@@ -274,8 +299,9 @@ async function doSettle(account: string) {
     const { program: p } = chainSetup();
     const owner = external!.owner;
     const pk = new PublicKey(account);
+    const marketId = pos.marketId;
     const a = await (p.account as any).zkAccount.fetch(pk);
-    const m = await readMarket();
+    const m = await readMarket(marketId);
     const st = Object.keys(a.status)[0];
     if (st !== "closed" && st !== "forfeited") throw new Error("This position is not ready to settle yet.");
     const { posSecret, salt } = await positionSecrets(keys!.masterSecret, pk);
@@ -295,6 +321,8 @@ async function doSettle(account: string) {
 }
 
 async function doReclaim(account: string) {
+  const marketId = state.positions.find((p) => p.account === account)?.marketId;
+  if (marketId === undefined) return;
   await run("Reclaiming rent", async () => {
     const { program: p } = chainSetup();
     const a = await (p.account as any).zkAccount.fetch(new PublicKey(account));
@@ -319,7 +347,7 @@ const socialMsg = (e: unknown) => String((e as Error)?.message ?? e).split("\n")
 
 async function refreshFeed() {
   if (!socialBase || !configured) return;
-  try { sdispatch({ type: "feed", feed: await socialApi.feed(coin) }); } catch { /* the feed is optional; keep the last one */ }
+  try { sdispatch({ type: "feed", feed: await socialApi.feed(currentCoin()) }); } catch { /* the feed is optional; keep the last one */ }
 }
 async function socialSignIn(): Promise<boolean> {
   if (!external) return false;
@@ -355,6 +383,34 @@ async function postThesis(body: { coin: string; text: string; target?: number; i
   catch (e) { sdispatch({ type: "error", message: socialMsg(e) }); }
 }
 
+// ---- faucet (devnet test USDC + SOL; the keeper service signs and pays, this page only asks) ------------------------------------------
+const faucetApi = createFaucetClient({
+  base: faucetBase,
+  sign: async (message) => {
+    if (!external) throw new Error("Connect a wallet first.");
+    const [{ signature }] = await external.wallet.features["solana:signMessage"].signMessage({ account: external.account, message: new TextEncoder().encode(message) });
+    return signature as Uint8Array;
+  },
+});
+const setFaucet = (patch: Partial<FaucetView>) => { faucet = { ...faucet, ...patch }; paint(); };
+async function refreshFaucet() {
+  if (!faucet.enabled) return;
+  const st = await faucetApi.status();
+  setFaucet({ remaining: st ? st.remainingToday : null });
+}
+async function claimFaucet() {
+  if (!external || faucet.busy || !faucet.enabled) return;
+  setFaucet({ busy: true, notice: null, error: null });
+  try {
+    await faucetApi.claim(external.account.address);
+    setFaucet({ busy: false, notice: "Sent: 1,000 test USDC and 0.05 SOL are on their way to your wallet." });
+  } catch (e) {
+    // A FaucetClientError carries plain text; anything else is the wallet's own message (for example, the user declined to sign).
+    setFaucet({ busy: false, error: e instanceof FaucetClientError ? e.message : socialMsg(e) });
+  }
+  void refreshFaucet();
+}
+
 // ---- session --------------------------------------------------------------------------------------------------------------------
 async function connect() {
   if (!configured) return;
@@ -385,10 +441,16 @@ async function signIn() {
     if (!sameSignature(signature as Uint8Array, again as Uint8Array)) { keys = null; dispatch({ type: "unstable-wallet" }); return; }
     keys = await deriveKeys(signature as Uint8Array); // memory only: never stored, logged or sent
     dispatch({ type: "keys-ready" });
-    const m = await readMarket();
-    dispatch({ type: "market", market: m.view, slot: m.slot, now: m.now });
+    await readMarkets();
     dispatch({ type: "scanned", entries: await scan() });
   } catch (e) { keys = null; dispatch({ type: "connected", address: external.account.address }); dispatch({ type: "error", message: msg(e) }); }
+}
+
+/** Picks a market: the form, the feed and the open button follow it; positions of every market stay listed. */
+function selectMarket(id: number) {
+  dispatch({ type: "select-market", id });
+  void refreshFeed();
+  void poll();
 }
 
 function disconnect() {
@@ -418,10 +480,20 @@ const handlers = {
   askReveal: (a: string) => sdispatch({ type: "ask-reveal", account: a }),
   cancelReveal: () => sdispatch({ type: "cancel-reveal" }),
   confirmReveal: (a: string) => void doReveal(a),
+  selectMarket: (id: number) => selectMarket(id),
+  claimFaucet: () => void claimFaucet(),
   postThesis: (b: { coin: string; text: string; target?: number; invalidation?: number; account?: string }) => void postThesis(b),
 };
 
 paint();
-void refreshFeed();
+void (async () => {
+  if (!configured) return;
+  const list = await loadMarkets(socialBase, fallback);
+  if (list.length) dispatch({ type: "markets", markets: list });
+  else dispatch({ type: "error", message: "No markets are configured for this page." });
+  void refreshFeed();
+})();
+void refreshFaucet();
+setInterval(() => void refreshFaucet(), 60_000);
 setInterval(() => void poll(), POLL_MS);
 setInterval(() => void refreshFeed(), 15_000);

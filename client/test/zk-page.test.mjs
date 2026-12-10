@@ -7,7 +7,7 @@ import { COPY, REQUIRED_STATEMENTS, statusLabel, graceText, shortAddr, fmtUsdc }
 
 const Q = 2n ** 64n;
 const market = {
-  markQ64: 100n * Q, fundingIndex: 5_000n, maxLev: 5, maxNotional: 50_000_000_000n, bandBps: 100,
+  markQ64: 100n * Q, fundingIndex: 5_000n, maxLev: 5, maintBps: 1000, maxNotional: 50_000_000_000n, bandBps: 100,
   tiers: [100_000_000n, 1_000_000_000n, 10_000_000_000n], openFee: 1_000_000n, rangeWidthsBps: [1500, 2500, 4000],
   forfeitPenaltyBps: 1000, closeFee: 500_000n, rangeLifetimeSecs: 86_400,
 };
@@ -92,9 +92,9 @@ test("leverage: N = C x lev, lev clamped to 1..maxLev, N never above max_notiona
   assert.equal(o.N, 2_997_000_000n);
   assert.equal(o.capped, false);
   s = reduce(s, { type: "form", patch: { leverage: 99 } });
-  assert.equal(s.form.leverage, 5, "clamped to max_lev");
+  assert.equal(s.form.leverage, 4.2, "clamped to the circuit's cap for this width and side (long, 15%, maint 10%), which is below max_lev 5");
   s = reduce(s, { type: "form", patch: { leverage: 0 } });
-  assert.equal(s.form.leverage, 1, "clamped to 1");
+  assert.equal(s.form.leverage, 0.1, "clamped to 0.1");
   // a market whose max_notional is below C x lev
   const small = { ...market, maxNotional: 1_000_000_000n };
   s = reduce(s, { type: "market", market: small, slot: 1_000, now: 10_000 });
@@ -301,4 +301,240 @@ test("M1: copy says public positions' PnL can be computed by anyone, and the tog
   assert.match(COPY.pnlToggleHelp, /only controls whether Ringside displays/);
   assert.match(COPY.revealWarning, /anyone can compute its PnL/);
   assert.doesNotMatch(all, /stays private: your side and size\./);
+});
+
+// ---- Task 6: market picker, leverage limits, faucet ----
+import { positionsByMarket, leverageCap, leverageOptions } from "../dist/zk/page/state.js";
+import { parseMarkets, fallbackMarkets, loadMarkets } from "../dist/zk/page/markets.js";
+import { createFaucetClient, faucetErrorText } from "../dist/zk/page/faucet.js";
+import { claimMessage, utcDay } from "../dist/zk/faucet.js";
+import * as claimMod from "../dist/zk/faucet-claim.js";
+test("T6: the browser's claim message is the faucet module's own function, not a copy", () => {
+  assert.equal(claimMod.claimMessage, claimMessage);
+  assert.equal(claimMod.utcDay, utcDay);
+});
+import { maxLeverage, rangeAround } from "../dist/zk/math.js";
+
+const entries3 = [{ id: 1, coin: "SOL" }, { id: 4, coin: "WIF" }, { id: 5, coin: "BONK" }];
+const multi = () => {
+  let s = reduce(initialState({ ok: true, markets: entries3 }), { type: "connected", address: "Trader1" });
+  s = reduce(s, { type: "keys-ready" });
+  s = reduce(s, { type: "market", id: 1, market, slot: 1_000, now: 10_000 });
+  s = reduce(s, { type: "market", id: 4, market: { ...market, maxLev: 3, markQ64: 2n * Q, rangeWidthsBps: [1500, 2500, 4000] }, slot: 1_000, now: 10_000 });
+  return s;
+};
+
+test("T6: /zk/markets parsing keeps only available, valid, distinct markets", () => {
+  const list = parseMarkets({ markets: [
+    { id: 1, coin: "sol", address: "MKA", available: true },
+    { id: 4, coin: "WIF", address: "MKB", available: false },
+    { id: null, coin: "BAD", available: true },
+    { id: 1, coin: "DUP", available: true },
+    { id: -2, coin: "NEG", available: true },
+    { id: 7, coin: "<script>", available: true },
+    { id: 5, coin: "BONK", available: true },
+  ] });
+  assert.deepEqual(list, [{ id: 1, coin: "SOL", address: "MKA" }, { id: 5, coin: "BONK" }]);
+  assert.deepEqual(parseMarkets(null), []);
+  assert.deepEqual(parseMarkets({ markets: "x" }), []);
+});
+
+test("T6: the market list falls back to VITE_ZK_MARKET alone when the endpoint is off, failing or empty", async () => {
+  assert.deepEqual(fallbackMarkets("1", "sol"), [{ id: 1, coin: "SOL" }]);
+  assert.deepEqual(fallbackMarkets("", "SOL"), []);
+  assert.deepEqual(fallbackMarkets("abc", "SOL"), []);
+  const fb = fallbackMarkets("1", "SOL");
+  const ok = async () => ({ status: 200, json: async () => ({ markets: [{ id: 1, coin: "SOL", available: true }, { id: 4, coin: "WIF", available: true }] }) });
+  assert.deepEqual((await loadMarkets("https://x/social", fb, ok)).map((m) => m.coin), ["SOL", "WIF"]);
+  let urls = [];
+  await loadMarkets("https://x/social", fb, async (u) => { urls.push(u); return ok(); });
+  assert.deepEqual(urls, ["https://x/social/zk/markets"]);
+  assert.deepEqual(await loadMarkets("", fb, ok), fb, "social off: fallback, no request");
+  assert.deepEqual(await loadMarkets("https://x/social", fb, async () => ({ status: 404, json: async () => ({}) })), fb);
+  assert.deepEqual(await loadMarkets("https://x/social", fb, async () => { throw new Error("down"); }), fb);
+  assert.deepEqual(await loadMarkets("https://x/social", fb, async () => ({ status: 200, json: async () => ({ markets: [{ id: 9, coin: "X", available: false }] }) })), fb);
+});
+
+test("T6: the picker switches markets; each market keeps its own view and the form is refit", () => {
+  let s = multi();
+  assert.equal(s.marketId, 1);
+  assert.equal(s.market.maxLev, 5);
+  s = reduce(s, { type: "form", patch: { leverage: 4 } });
+  s = reduce(s, { type: "select-market", id: 4 });
+  assert.equal(s.marketId, 4);
+  assert.equal(s.market.markQ64, 2n * Q);
+  assert.ok(s.form.leverage <= 3, "form re-clamped to the new market's max");
+  assert.equal(reduce(s, { type: "select-market", id: 99 }).marketId, 4, "an unlisted market cannot be selected");
+  s = reduce(s, { type: "select-market", id: 5 });
+  assert.equal(s.market, null, "no view read yet for that market");
+  assert.equal(openPreview(s).ok, false);
+  // a view for another market does not replace the selected one's
+  const before = s.market;
+  s = reduce(s, { type: "market", id: 1, market, slot: 1_001, now: 10_001 });
+  assert.equal(s.market, before);
+  // the list arriving later keeps the selection if it is still listed, else takes the first
+  assert.equal(reduce(s, { type: "markets", markets: [{ id: 5, coin: "BONK" }, { id: 1, coin: "SOL" }] }).marketId, 5);
+  assert.equal(reduce(s, { type: "markets", markets: [{ id: 1, coin: "SOL" }] }).marketId, 1);
+});
+
+test("T6: positions are recovered across all markets and grouped by market; each uses its own market's mark", () => {
+  let s = multi();
+  s = reduce(s, { type: "scanned", entries: [
+    { marketId: 1, chain: chain({ account: "A1", accountId: 1n }), memo: memo() },
+    { marketId: 4, chain: chain({ account: "B1", accountId: 1n, lo: 1n * Q, hi: 3n * Q, entryQ64: 2n * Q }), memo: memo() },
+    { marketId: 4, chain: chain({ account: "B2", accountId: 2n }), memo: memo({ side: 1 }) },
+    { marketId: 1, chain: chain({ account: "X", accountId: 9n }), memo: null },
+  ] });
+  assert.equal(s.positions.length, 3);
+  assert.deepEqual(s.notYours, ["X"]);
+  const g = positionsByMarket(s);
+  assert.deepEqual(g.map((x) => [x.marketId, x.coin, x.positions.map((p) => p.account)]), [[1, "SOL", ["A1"]], [4, "WIF", ["B1", "B2"]]]);
+  // switching the picker changes nothing about what was recovered
+  const t = reduce(s, { type: "select-market", id: 4 });
+  assert.equal(t.positions.length, 3);
+  // marks: B1 sits at 2.0 in a 1..3 range on market 4 (mark 2), while market 1's mark is 100
+  const b1 = positionView(t, t.positions.find((p) => p.account === "B1"));
+  assert.equal(b1.mark, 2n * Q);
+  assert.equal(b1.bar.outside, false);
+  const a1 = positionView(t, t.positions.find((p) => p.account === "A1"));
+  assert.equal(a1.mark, 100n * Q, "market 1's position uses market 1's mark even while market 4 is selected");
+  // account-updated keeps the market of the entry; the default is the selected market
+  const u = reduce(t, { type: "account-updated", entry: { marketId: 1, chain: chain({ account: "A1", accountId: 1n, status: "closed" }), memo: memo() } });
+  assert.equal(u.positions.find((p) => p.account === "A1").marketId, 1);
+  assert.equal(reduce(t, { type: "scanned", entries: [{ chain: chain(), memo: memo() }] }).positions[0].marketId, 4, "no market given: the selected one");
+  // disconnect forgets positions, keeps the market list and views
+  const d = reduce(s, { type: "disconnect" });
+  assert.deepEqual(d.positions, []);
+  assert.equal(d.markets.length, 3);
+});
+
+// Independent statement of the circuit's health inequality at both range edges, entry = mark, no funding (Global Constraints):
+//   long: 1 - L*w >= L*(1-w)*m     short: 1 - L*w >= L*(1+w)*m      (w, m as fractions; here scaled by 1e4 and 1e8, L in tenths)
+const healthy = (tenths, w, side, m) => {
+  const L = BigInt(tenths), W = BigInt(w), M = BigInt(m);
+  const lhs = 10n * 10_000n * 10_000n - L * W * 10_000n; // (1 - L*w) scaled by 10 * 1e4 * 1e4
+  const edge = side === "long" ? 10_000n - W : 10_000n + W;
+  return lhs >= L * edge * M;
+};
+
+test("T6: leverage offered never exceeds what the circuit accepts, and the next tenth always fails (all widths, both sides, several maint levels, both tiers)", () => {
+  let checked = 0;
+  for (const [maxLev, maint, widths] of [[5, 1000, [1500, 2500, 4000]], [3, 1000, [1500, 2500, 4000]], [3, 500, [1500, 2500, 4000]], [5, 250, [500, 1500, 4000]]]) {
+    const m = { ...market, maxLev, maintBps: maint, rangeWidthsBps: widths };
+    for (const side of [0, 1]) for (const w of widths) {
+      const opts = leverageOptions(m, side, w);
+      const name = ["long", "short"][side];
+      assert.equal(leverageCap(m, side, w), maxLeverage(w, name, maint, maxLev));
+      for (const [i, o] of opts.entries()) { assert.equal(o, (i + 1) / 10, "0.1 steps from 0.1"); assert.ok(healthy(Math.round(o * 10), w, name, maint), `${name} w=${w} maint=${maint} L=${o}`); checked++; }
+      const top = opts.length;
+      assert.ok(top === 0 || top / 10 <= maxLev);
+      if (top < maxLev * 10) assert.ok(!healthy(top + 1, w, name, maint), `${name} w=${w}: ${(top + 1) / 10}x must fail`);
+      else assert.equal(top, maxLev * 10, "capped by max_lev");
+    }
+  }
+  assert.ok(checked > 200);
+});
+
+test("T6: the memecoin tier (max_lev 3, maint 10%, widths 15/25/40%) offers less than the SOL pilot", () => {
+  const sol = { ...market, maxLev: 5, maintBps: 1000 }, meme = { ...market, maxLev: 3, maintBps: 1000 };
+  for (const side of [0, 1]) for (const w of [1500, 2500, 4000]) assert.ok(leverageCap(meme, side, w) <= leverageCap(sol, side, w));
+  assert.ok(leverageCap(meme, 0, 1500) <= 3);
+  assert.equal(leverageCap(meme, 1, 4000) > 0, true);
+});
+
+test("T6: the form's leverage follows width, side and market: it is re-fit to the cap whenever any of them changes", () => {
+  let s = ready();
+  s = reduce(s, { type: "form", patch: { leverage: 99, widthIndex: 0, side: 0 } });
+  assert.equal(s.form.leverage, leverageCap(market, 0, 1500));
+  assert.equal(s.form.leverage, 4.2, "long, 15%, maint 10%: 4.25 -> 4.2");
+  s = reduce(s, { type: "form", patch: { side: 1 } });
+  assert.equal(s.form.leverage, leverageCap(market, 1, 1500), "short has a different cap at the same width");
+  assert.ok(s.form.leverage < 4.2);
+  s = reduce(s, { type: "form", patch: { widthIndex: 2 } });
+  assert.equal(s.form.leverage, Math.min(leverageCap(market, 1, 1500), leverageCap(market, 1, 4000)), "wider range: lower cap, leverage follows it down");
+  // leverage in tenths; below 0.1 rounds up to 0.1; the preview uses the tenth exactly
+  s = reduce(ready(), { type: "form", patch: { leverage: 1.55, tierIndex: 1 } });
+  assert.ok([1.5, 1.6].includes(s.form.leverage));
+  s = reduce(s, { type: "form", patch: { leverage: 1.3, tierIndex: 1 } });
+  const o = openPreview(s);
+  assert.equal(o.N, (o.C * 13n) / 10n);
+  assert.equal(o.leverage, 1.3);
+  assert.equal(reduce(s, { type: "form", patch: { leverage: 0 } }).form.leverage, 0.1);
+  // when the market changes under the form
+  let m = multi();
+  m = reduce(m, { type: "form", patch: { leverage: 4, widthIndex: 0 } });
+  m = reduce(m, { type: "select-market", id: 4 });
+  assert.ok(m.form.leverage <= leverageCap(m.market, m.form.side, m.market.rangeWidthsBps[m.form.widthIndex]));
+  assert.ok(m.form.leverage <= 3);
+});
+
+test("T6: a market where even 0.1x fails offers no leverage and cannot be opened", () => {
+  const bad = { ...market, maintBps: 60_000, rangeWidthsBps: [9000, 9500, 9900] };
+  assert.deepEqual(leverageOptions(bad, 1, 9900), []);
+  let s = reduce(ready(), { type: "market", market: bad, slot: 1_000, now: 10_000 });
+  s = reduce(s, { type: "form", patch: { side: 1, widthIndex: 2 } });
+  assert.equal(openPreview(s).ok, false);
+});
+
+test("T6: memecoin copy says lower leverage, wider ranges, shorter grace, and bot-posted admin-controlled prices", () => {
+  assert.match(COPY.memecoin, /lower leverage/i);
+  assert.match(COPY.memecoin, /wider (price )?ranges/i);
+  assert.match(COPY.memecoin, /shorter grace/i);
+  assert.match(COPY.memecoin, /Ringside's bot/);
+  assert.match(COPY.memecoin, /paper app/i);
+  assert.match(COPY.memecoin, /admin/i);
+  assert.match(COPY.leverageCap, /circuit|accepts|safe/i);
+});
+
+test("T6: faucet client builds the exact claim message, signs it, and posts what the faucet server reads", async () => {
+  const wallet = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+  const day = "2026-12-10", at = Date.UTC(2026, 11, 10, 8, 30);
+  assert.equal(utcDay(at), day);
+  const signed = [], sent = [];
+  const sig = Uint8Array.from({ length: 64 }, (_, i) => i);
+  const c = createFaucetClient({
+    base: "https://app.test/zk-faucet", now: () => at,
+    sign: async (m) => { signed.push(m); return sig; },
+    fetch: async (url, init) => { sent.push({ url, init }); return { status: 200, json: async () => ({ ok: true, usdc: 1000, sol: 0.05, signature: "x" }) }; },
+  });
+  await c.claim(wallet);
+  assert.deepEqual(signed, [claimMessage(wallet, day)]);
+  assert.equal(signed[0], `Ringside devnet faucet v1\nwallet: ${wallet}\nday: 2026-12-10`);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].url, "https://app.test/zk-faucet/claim");
+  assert.equal(sent[0].init.method, "POST");
+  assert.equal(sent[0].init.headers["content-type"], "application/json");
+  assert.deepEqual(JSON.parse(sent[0].init.body), { wallet, day, signature: Buffer.from(sig).toString("base64") });
+});
+
+test("T6: faucet status shows what is left today, and is null (not an error) when the faucet is off", async () => {
+  const mk = (fetch) => createFaucetClient({ base: "https://app.test/zk-faucet", sign: async () => new Uint8Array(64), fetch });
+  assert.deepEqual(await mk(async (u) => { assert.equal(u, "https://app.test/zk-faucet/status"); return { status: 200, json: async () => ({ remainingToday: 37, faucetUsdc: 5000, faucetSol: 2 }) }; }).status(), { remainingToday: 37, faucetUsdc: 5000, faucetSol: 2 });
+  assert.equal(await mk(async () => ({ status: 404, json: async () => ({ error: "not_found" }) })).status(), null);
+  assert.equal(await mk(async () => { throw new Error("down"); }).status(), null);
+  assert.equal((await mk(async () => ({ status: 200, json: async () => ({ remainingToday: 3, faucetUsdc: null, faucetSol: null }) })).status()).remainingToday, 3);
+});
+
+test("T6: every faucet error code has its own plain message, and a refusal reaches the user as that message", async () => {
+  const codes = ["already_claimed", "ip_limit", "global_limit", "faucet_empty", "wrong_day", "bad_signature", "bad_request", "pending", "send_failed", "too_large", "unsupported_media_type", "method_not_allowed", "not_found", "network", "internal"];
+  const texts = codes.map(faucetErrorText);
+  assert.ok(texts.every((t) => t.length > 20 && !/[a-z]+_[a-z]+/.test(t)), "plain sentences, no codes");
+  for (const c of ["already_claimed", "ip_limit", "global_limit", "faucet_empty", "wrong_day", "bad_signature", "pending", "send_failed", "network"]) assert.equal(texts.filter((t) => t === faucetErrorText(c)).length, 1, `${c} is distinct`);
+  assert.match(faucetErrorText("already_claimed"), /already claimed today/);
+  assert.match(faucetErrorText("faucet_empty"), /out of funds/);
+  assert.match(faucetErrorText("whatever"), /problem/);
+  const http = { already_claimed: 429, wrong_day: 400, faucet_empty: 503 };
+  for (const [code, status] of Object.entries(http)) {
+    const c = createFaucetClient({ base: "b", sign: async () => new Uint8Array(64), fetch: async () => ({ status, json: async () => ({ error: code }) }) });
+    await assert.rejects(c.claim("W"), (e) => e.message === faucetErrorText(code) && e.code === code);
+  }
+  const net = createFaucetClient({ base: "b", sign: async () => new Uint8Array(64), fetch: async () => { throw new Error("ECONNREFUSED 10.0.0.1"); } });
+  await assert.rejects(net.claim("W"), (e) => e.message === faucetErrorText("network") && !/ECONN/.test(e.message));
+  const odd = createFaucetClient({ base: "b", sign: async () => new Uint8Array(64), fetch: async () => ({ status: 502, json: async () => { throw new Error("html"); } }) });
+  await assert.rejects(odd.claim("W"), (e) => e.message === faucetErrorText("internal"));
+  // a wallet that refuses to sign sends nothing
+  let calls = 0;
+  const refuse = createFaucetClient({ base: "b", sign: async () => { throw new Error("User rejected"); }, fetch: async () => { calls++; return { status: 200, json: async () => ({}) }; } });
+  await assert.rejects(refuse.claim("W"));
+  assert.equal(calls, 0);
 });

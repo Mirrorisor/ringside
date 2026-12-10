@@ -37,7 +37,7 @@ import { PaperError } from "../paper/errors.js";
 import { isPublicPaperRoute, type PaperHandler } from "../paper/routes.js";
 import type { Growth } from "../growth/routes.js";
 import { HttpError, bad } from "./errors.js";
-import { createZkSocial, type FetchZkAccount, type ZkSocial } from "./zk.js";
+import { createZkSocial, type FetchZkAccount, type FetchZkMarket, type ZkSocial } from "./zk.js";
 
 export const LAMPORTS_PER_SOL = 1_000_000_000;
 export const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
@@ -96,7 +96,7 @@ export interface SocialOptions {
    * ZK private-perps social features (src/social/zk.ts): PnL toggle, verified public positions, thesis posts. `fetchZkAccount` reads a ZkAccount (and
    * its market's mark) from chain; unset means the /zk routes do not exist (404).
    */
-  zk?: { fetchZkAccount: FetchZkAccount; /** market account address -> coin label: the only markets accepted (ZK_MARKETS) */ markets: ReadonlyMap<string, string> };
+  zk?: { fetchZkAccount: FetchZkAccount; /** reads a listed market's params and mark (GET /zk/markets); unset: markets are listed as unavailable */ fetchZkMarket?: FetchZkMarket; /** market account address -> coin label: the only markets accepted (ZK_MARKETS) */ markets: ReadonlyMap<string, string> };
   /** Per-user limit on /zk writes (prefs, reveal, thesis). Default 30 per minute. */
   zkWriteRateLimit?: { windowMs: number; max: number } | false;
 }
@@ -156,7 +156,7 @@ export function createSocialServer(opts: SocialOptions): Server {
   const userRl = mk(opts.userRateLimit, { windowMs: 60_000, max: 120 });
   const paperWriteRl = mk(opts.paperWriteRateLimit, { windowMs: 60_000, max: 30 });
   const zkWriteRl = mk(opts.zkWriteRateLimit, { windowMs: 60_000, max: 30 });
-  const zk: ZkSocial | null = opts.zk ? createZkSocial({ store, fetchZkAccount: opts.zk.fetchZkAccount, markets: opts.zk.markets, now }) : null;
+  const zk: ZkSocial | null = opts.zk ? createZkSocial({ store, fetchZkAccount: opts.zk.fetchZkAccount, fetchZkMarket: opts.zk.fetchZkMarket, markets: opts.zk.markets, now }) : null;
   const ipOf = (req: IncomingMessage) => {
     const xff = opts.trustProxy ? String(req.headers["x-forwarded-for"] ?? "").split(",").pop()!.trim() : "";
     return clientKey(xff || req.socket.remoteAddress || "unknown");
@@ -437,6 +437,10 @@ export function createSocialServer(opts: SocialOptions): Server {
       if (path === "/zk/public") {
         if (method !== "GET") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
         return send(res, 200, await zk.publicFeed(url.searchParams.get("market")));
+      }
+      if (path === "/zk/markets") {
+        if (method !== "GET") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+        return send(res, 200, await zk.marketsView());
       }
     }
 
