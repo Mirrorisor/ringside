@@ -48,8 +48,12 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
 CMD ["node", "dist/social/main.js"]
 
 # ---- zk-keeper: the devnet ZK pilot keeper + mark-bot (optional; docker compose --profile zk, see docs/zk-devnet.md) -------------------------
-# Same compiled client (and program IDL) as `social`. Not built unless the zk profile is enabled. It holds no database and listens on no port.
+# Same compiled client (and program IDL) as `social`. Not built unless the zk profile is enabled. It holds no database; its only listener is the optional faucet on 8792 (compose network, never published).
 FROM social AS zk-keeper
+# The faucet's claims log lives on a named volume here (uid 1000 must own the mount point; the root filesystem is read-only at runtime).
+USER root
+RUN mkdir -p /data/zk-faucet && chown node:node /data/zk-faucet
+USER node
 HEALTHCHECK NONE
 CMD ["node", "dist/zk/keeper-cli.js"]
 

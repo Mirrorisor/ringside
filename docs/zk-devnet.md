@@ -158,6 +158,15 @@ docker compose logs -f zk-keeper      # expect: "keeper up: N markets [...] + ma
 
 The keypair is mounted read-only at `/run/zk/keeper.json`; it is never in git or in the image. The container has no ports, a read-only root, and logs only short account ids. The mark-bot reads Hyperliquid mids in one request (`ZK_HL_API_URL` overrides the endpoint; https only). `deploy/update.sh` does not touch the keeper (add `--profile zk` yourself when you want it rebuilt).
 
+**Tester faucet (optional).** Set `ZK_FAUCET=1` in `zk.env` to also serve `/zk-faucet/claim` and `/zk-faucet/status` from the keeper container (port 8792 on the compose network only; Caddy proxies `/zk-faucet/*`, and answers 502 there while the `zk` profile is off). It pays 1,000 test USDC + 0.05 SOL per wallet per UTC day (2 per IP, 50 per day overall) after a wallet-signed claim: the signature is base64 of the ed25519 signature over `Ringside devnet faucet v1\nwallet: <base58>\nday: <YYYY-MM-DD UTC>`. It needs its own funded keypair, a different key from the authority, copied the same way and **before** the first start (otherwise Docker creates a directory there and the faucet refuses to start while the keeper carries on):
+
+```bash
+scp ~/zk-devnet/faucet.json root@<droplet>:/opt/ringside/zk-faucet.json
+ssh root@<droplet> 'chown 1000:1000 /opt/ringside/zk-faucet.json && chmod 400 /opt/ringside/zk-faucet.json'
+```
+
+Fund its wallet with devnet SOL and test USDC in the markets' mint (its own token account, `spl-token create-account` / transfer from the authority). Claims are kept in the `zk-faucet-data` volume; a payout is recorded as pending before it is sent, and after a crash the keeper checks the chain for that exact transaction before anything is sent again. `docker compose logs zk-keeper` shows `faucet up on :8792`, or one line saying why it did not start. The key is mounted read-only into `zk-keeper` only, and neither its path nor its bytes are logged.
+
 ### 8. Build and serve the page at `/private`
 
 The page is built only with `VITE_ZK_PILOT=1`; without it `private.html` is not an entry and no zk or proving files are in the output (the default and the paper-only production build are unchanged). Build on the laptop, where `zk/build` exists:
