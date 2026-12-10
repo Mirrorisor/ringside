@@ -23,6 +23,10 @@ export interface Handlers {
   signIn(): void;
   form(patch: Partial<State["form"]>): void;
   open(): void;
+  /** Opens an in-page confirmation. Nothing is sent until the confirm button calls `close` or `settle`. */
+  askConfirm(kind: "close" | "claim-late", account: string): void;
+  cancelConfirm(): void;
+  /** Only ever called from the in-page confirm button. */
   close(account: string): void;
   refresh(account: string): void;
   settle(account: string): void;
@@ -86,9 +90,10 @@ export function mount(root: HTMLElement) {
       else if (s.step === "disconnected" || s.step === "connecting") out.push(h("section", { class: "card" }, h("h2", null, "Connect"), h("p", null, "Connect a Solana wallet on devnet to see or open private positions."), walletLabel ? h("p", { class: "muted" }, walletLabel) : null));
       else if (s.step === "needs-signin" || s.step === "signing") out.push(h("section", { class: "card" }, h("h2", null, "Unlock your positions"), h("p", null, COPY.signIn), h("p", { class: "muted" }, COPY.keysMemory),
         h("button", { class: "primary", onclick: hd.signIn, disabled: s.step === "signing" }, s.step === "signing" ? "Waiting for your wallet…" : "Sign in")));
+      else if (s.step === "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("h2", null, "This wallet can't hold private positions"), h("p", { class: "err" }, COPY.unstableWallet)));
       else if (s.step === "scanning") out.push(h("section", { class: "card" }, h("p", null, "Looking for your positions on chain…")));
       if (s.busy) out.push(h("section", { class: "card", role: "status" }, h("p", null, h("b", null, s.busy))));
-      if (s.error) out.push(h("section", { class: "card", role: "alert" }, h("p", { class: "err" }, s.error)));
+      if (s.error && s.step !== "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("p", { class: "err" }, s.error)));
       return out;
     });
 
@@ -122,8 +127,12 @@ export function mount(root: HTMLElement) {
     // Positions: skip the rebuild while a button in this region has focus, so a tap is never lost to a poll.
     const posBox = section("positions", root);
     const active = document.activeElement;
+    // Opening or closing a confirmation is the user's own tap: rebuild even though the tapped button still has focus.
+    const ck = JSON.stringify([s.confirm, soc.state.confirm]);
+    const confirmChanged = keys.get("pos-confirm") !== ck;
+    keys.set("pos-confirm", ck);
     const views = s.positions.map((p) => positionView(s, p));
-    const pkey = JSON.stringify([s.step, s.busy, s.now, s.slot.toString(), s.market?.markQ64.toString(), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.feed?.positions.map((p) => p.account), views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
+    const pkey = JSON.stringify([s.step, s.busy, s.now, s.slot.toString(), s.market?.markQ64.toString(), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
     paint("positions", pkey, () => {
       if (s.step !== "ready") return [];
       const out: Node[] = [h("h2", null, "Your positions")];
@@ -131,7 +140,7 @@ export function mount(root: HTMLElement) {
       for (const v of views) out.push(card(s, v, hd, soc));
       if (s.notYours.length) out.push(h("section", { class: "card" }, h("h3", null, `${s.notYours.length} not yours`), h("p", { class: "muted" }, COPY.notYours), h("p", { class: "muted" }, s.notYours.map(shortAddr).join(", "))));
       return out;
-    }, !!(active && posBox.contains(active) && active.tagName === "BUTTON"));
+    }, !confirmChanged && !!(active && posBox.contains(active) && active.tagName === "BUTTON"));
 
     socialSections(root, s, hd, soc, keys);
   };
@@ -173,11 +182,23 @@ function card(s: State, v: PositionView, hd: Handlers, soc: SocialView): HTMLEle
   if (v.forfeited) kids.push(h("p", { class: "muted" }, COPY.lateClaim));
   const acts: HTMLElement[] = [];
   if (v.refreshDue || c.status === "open") acts.push(h("button", { disabled: !!s.busy, onclick: () => hd.refresh(p.account) }, v.refreshDue ? "Refresh range now" : "Refresh range"));
-  if (c.status === "open") acts.push(h("button", { class: "primary", disabled: !v.canClose, onclick: () => hd.close(p.account) }, "Close"));
+  const asking = s.confirm?.account === p.account ? s.confirm.kind : null;
+  if (c.status === "open" && asking !== "close") acts.push(h("button", { class: "primary", disabled: !v.canClose, onclick: () => hd.askConfirm("close", p.account) }, "Close…"));
   if (c.status === "pendingOpen" || c.status === "pendingClose") acts.push(h("span", { class: "muted" }, "Waiting for the keeper to fill. This takes a few seconds."));
-  if (v.canSettle) acts.push(h("button", { class: "primary", onclick: () => hd.settle(p.account) }, v.forfeited ? "Claim late (penalty applies)" : "Settle and collect"));
+  if (v.canSettle && v.forfeited && asking !== "claim-late") acts.push(h("button", { class: "primary", onclick: () => hd.askConfirm("claim-late", p.account) }, "Claim late (penalty applies)…"));
+  else if (v.canSettle && !v.forfeited) acts.push(h("button", { class: "primary", onclick: () => hd.settle(p.account) }, "Settle and collect"));
   if (v.canReclaim) acts.push(h("button", { onclick: () => hd.reclaim(p.account) }, "Done: reclaim rent"));
   if (acts.length) kids.push(h("div", { class: "actions" }, ...acts));
+  // In-page confirmation for the two actions that cannot be taken back (no browser dialogs); only the confirm button reaches the wallet.
+  if (asking) {
+    const late = asking === "claim-late";
+    kids.push(h("div", { class: "grace", role: "alertdialog", "aria-labelledby": `cf-${p.account}`, "aria-describedby": `cfd-${p.account}` },
+      h("b", { id: `cf-${p.account}`, style: "font-size:18px" }, late ? COPY.claimConfirmTitle : COPY.closeConfirmTitle),
+      h("span", { id: `cfd-${p.account}` }, late ? COPY.claimConfirmBody : COPY.closeConfirmBody),
+      h("div", { class: "actions" },
+        h("button", { onclick: hd.cancelConfirm }, COPY.confirmCancel),
+        h("button", { class: "short", disabled: !!s.busy, onclick: () => (late ? hd.settle(p.account) : hd.close(p.account)) }, late ? COPY.claimConfirmYes : COPY.closeConfirmYes))));
+  }
   // Make public: one-way. A button opens an in-page confirmation (no browser dialogs); only its confirm button sends anything.
   if (soc.enabled && c.status !== "pendingOpen") {
     if (isPublic(soc.state, p.account)) kids.push(h("p", { class: "muted" }, h("span", { class: "pill" }, "Public"), " This position is public and cannot be made private again."));

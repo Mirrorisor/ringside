@@ -12,9 +12,10 @@ import {
   payout, rangeAround, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import idl from "../../../target/idl/ringside_zk_perps.json";
-import { initialState, openPreview, positionView, reduce, type ChainAccount, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
+import { initialState, openPreview, positionView, randomAccountId, reduce, sameSignature, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount } from "./view";
 import { COPY } from "../../src/zk/page/copy";
+import { friendlyError, priceErrorCodes } from "../../src/zk/page/errors";
 import { createSocialApi, initialSocial, reduceSocial, type SocialEvent, type SocialState } from "../../src/zk/page/social";
 
 const CLUSTER = "devnet" as const;
@@ -170,7 +171,8 @@ async function poll() {
 
 // ---- actions --------------------------------------------------------------------------------------------------------------------
 /** A message safe to show: never a secret (secrets are never put into errors), and trimmed. */
-const msg = (e: unknown) => String((e as Error)?.message ?? e).split("\n")[0].slice(0, 240);
+const PRICE_CODES = priceErrorCodes(idl as unknown as { errors?: { code: number; name: string }[] });
+const msg = (e: unknown) => friendlyError(String((e as Error)?.message ?? e).split("\n")[0].slice(0, 240), PRICE_CODES);
 const ownerUsdc = (mint: PublicKey) => getAssociatedTokenAddressSync(mint, external!.owner);
 const fmaxFor = (maxRate: bigint, lifetime: bigint, slackSecs = 0n) => (maxRate * lifetime) / 3600n + (maxRate * slackSecs) / 3600n;
 
@@ -185,16 +187,20 @@ async function run(label: string, fn: () => Promise<void>) {
 async function doOpen() {
   await run("Preparing your position", async () => {
     const { program: p, connection: conn } = chainSetup();
+    const owner = external!.owner;
+    const mint0 = new PublicKey((await readMarket()).raw.usdcMint);
+    const usdc = ownerUsdc(mint0);
+    if (!(await conn.getAccountInfo(usdc))) throw new Error("This wallet has no devnet USDC account for this market's mint.");
+    // A fresh random account id (never highest+1: a reused id is a reused address, secret and salt). Retry while the address is taken.
+    let accountId = randomAccountId(), account = accountPda(programId!, marketKey(), owner, accountId);
+    for (let i = 0; i < 8 && (await conn.getAccountInfo(account)); i++) { accountId = randomAccountId(); account = accountPda(programId!, marketKey(), owner, accountId); }
+    if (await conn.getAccountInfo(account)) throw new Error("Could not find a free account address. Try again.");
+    // Read the mark as late as possible: the band is an exact function of it, and the proof below takes a while.
     const m = await readMarket();
     dispatch({ type: "market", market: m.view, slot: m.slot, now: m.now });
     const o = openPreview(state);
     if (!o.ok) throw new Error(o.reason ?? "The open form is not valid.");
-    const owner = external!.owner;
     const mint = new PublicKey(m.raw.usdcMint);
-    const usdc = ownerUsdc(mint);
-    if (!(await conn.getAccountInfo(usdc))) throw new Error("This wallet has no devnet USDC account for this market's mint.");
-    const accountId = state.nextAccountId;
-    const account = accountPda(programId!, marketKey(), owner, accountId);
     const { posSecret, salt } = await positionSecrets(keys!.masterSecret, account);
     const side = state.form.side, tierIndex = state.form.tierIndex;
     const band = rangeAround(m.view.markQ64, m.view.bandBps);
@@ -208,6 +214,8 @@ async function doOpen() {
     const memo = sealMemo(keys!.memoKey, account, { side, N: o.N, tierIndex, widthBps: o.widthBps });
     dispatch({ type: "busy", label: COPY_PROVING });
     const proof = await prove("open", w, await files("open"));
+    // The band and range are fixed by the mark we read; if it moved while proving, the program would refuse. Say so before asking the wallet.
+    if ((await readMarket()).view.markQ64 !== m.view.markQ64) throw new Error(COPY.priceMoved);
     dispatch({ type: "busy", label: "Sending to the chain" });
     await send(await requestOpenIx(p, { marketId, owner, accountId, ownerUsdc: usdc, commitment: be32(cm), tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo }));
   });
@@ -369,7 +377,12 @@ async function signIn() {
   dispatch({ type: "signing" });
   try {
     const f = external.wallet.features["solana:signMessage"];
-    const [{ signature }] = await f.signMessage({ account: external.account, message: signInMessage(programId, CLUSTER) });
+    const message = signInMessage(programId, CLUSTER);
+    const [{ signature }] = await f.signMessage({ account: external.account, message });
+    // Keys come from this signature, so it must be the same every time. A wallet with randomised signing would give new keys at every sign-in and lock the
+    // user out of their own collateral: ask twice, and refuse before anything is opened if the two differ.
+    const [{ signature: again }] = await f.signMessage({ account: external.account, message });
+    if (!sameSignature(signature as Uint8Array, again as Uint8Array)) { keys = null; dispatch({ type: "unstable-wallet" }); return; }
     keys = await deriveKeys(signature as Uint8Array); // memory only: never stored, logged or sent
     dispatch({ type: "keys-ready" });
     const m = await readMarket();
@@ -392,8 +405,12 @@ const handlers = {
   signIn: () => void signIn(),
   form: (patch: Partial<State["form"]>) => dispatch({ type: "form", patch }),
   open: () => void doOpen(),
+  askConfirm: (kind: ConfirmKind, a: string) => dispatch({ type: "ask-confirm", kind, account: a }),
+  cancelConfirm: () => dispatch({ type: "cancel-confirm" }),
+  /** Only ever called from the in-page confirm button. */
   close: (a: string) => void doClose(a),
   refresh: (a: string) => void doRefresh(a, true),
+  /** Settle and collect has no penalty and goes straight to the wallet; a late claim of a forfeited position is only called from its confirm button. */
   settle: (a: string) => void doSettle(a),
   reclaim: (a: string) => void doReclaim(a),
   socialSignIn: () => void socialSignIn(),

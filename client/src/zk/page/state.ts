@@ -1,6 +1,7 @@
 /** Pure state for the pilot page: a reducer plus selectors. No DOM, no network, no secrets (memos arrive already decrypted, keys never enter state). */
 import { needsRefresh } from "../refresh.js";
 import { payout } from "../math.js";
+import { COPY } from "./copy.js";
 
 export type Status = "pendingOpen" | "open" | "pendingClose" | "closed" | "forfeited" | "done";
 export const SLOT_SECS = 0.4;
@@ -60,7 +61,32 @@ export interface Position {
 
 export interface Form { side: 0 | 1; tierIndex: number; leverage: number; widthIndex: number }
 
-export type Step = "unconfigured" | "disconnected" | "connecting" | "needs-signin" | "signing" | "scanning" | "ready";
+export type Step = "unconfigured" | "disconnected" | "connecting" | "needs-signin" | "signing" | "scanning" | "ready" | "unstable-wallet";
+
+/** An action that needs an in-page confirmation before anything is sent to the wallet (same pattern as make-public). */
+export type ConfirmKind = "close" | "claim-late";
+export interface Confirm { kind: ConfirmKind; account: string }
+
+/**
+ * A fresh random u64 account id (never highest+1, never an id from before: a reused id would reuse the account address and so the position
+ * secret and salt). `getRandomValues` is injectable for tests. Zero is skipped. The caller checks the PDA is free and retries.
+ */
+export function randomAccountId(fill: (b: Uint8Array) => Uint8Array = (b) => crypto.getRandomValues(b)): bigint {
+  for (;;) {
+    const b = fill(new Uint8Array(8));
+    let v = 0n;
+    for (let i = 7; i >= 0; i--) v = (v << 8n) | BigInt(b[i]);
+    if (v !== 0n) return v;
+  }
+}
+
+/** Both signatures over the sign-in message must be byte-identical, else the wallet signs non-deterministically and keys derived from it would not come back. */
+export function sameSignature(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length || a.length === 0) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i];
+  return d === 0;
+}
 
 export interface State {
   step: Step;
@@ -68,7 +94,8 @@ export interface State {
   address: string | null;
   positions: Position[];
   notYours: string[];
-  nextAccountId: bigint;
+  /** The open confirmation (close, late claim), or null. Nothing is sent until its confirm button is pressed. */
+  confirm: Confirm | null;
   market: MarketView | null;
   slot: bigint;
   now: number;
@@ -82,6 +109,9 @@ export type Event =
   | { type: "connected"; address: string }
   | { type: "signing" }
   | { type: "keys-ready" }
+  | { type: "unstable-wallet" }
+  | { type: "ask-confirm"; kind: ConfirmKind; account: string }
+  | { type: "cancel-confirm" }
   | { type: "scanned"; entries: ScanEntry[] }
   | { type: "account-updated"; entry: ScanEntry }
   | { type: "account-gone"; account: string }
@@ -94,7 +124,7 @@ export type Event =
 
 export function initialState(cfg: { ok: boolean; missing?: string[] }): State {
   return {
-    step: cfg.ok ? "disconnected" : "unconfigured", missing: cfg.missing ?? [], address: null, positions: [], notYours: [], nextAccountId: 1n,
+    step: cfg.ok ? "disconnected" : "unconfigured", missing: cfg.missing ?? [], address: null, positions: [], notYours: [], confirm: null,
     market: null, slot: 0n, now: 0, form: { side: 0, tierIndex: 0, leverage: 2, widthIndex: 0 }, busy: null, error: null,
   };
 }
@@ -114,14 +144,12 @@ function fitForm(f: Form, m: MarketView | null): Form {
 function absorb(s: State, entries: ScanEntry[]): State {
   const byId = new Map<string, Position>();
   const notYours = new Set<string>();
-  let maxId = 0n;
   for (const e of entries) {
-    if (e.chain.accountId > maxId) maxId = e.chain.accountId;
     if (!e.memo) { notYours.add(e.chain.account); continue; }
     byId.set(e.chain.account, toPosition(e));
   }
   const positions = [...byId.values()].sort((a, b) => (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0));
-  return { ...s, positions, notYours: [...notYours], nextAccountId: maxId + 1n };
+  return { ...s, positions, notYours: [...notYours] };
 }
 const toPosition = (e: ScanEntry): Position => ({
   account: e.chain.account, accountId: e.chain.accountId, side: e.memo!.side, N: e.memo!.N, tierIndex: e.memo!.tierIndex, widthBps: e.memo!.widthBps, chain: e.chain,
@@ -129,23 +157,27 @@ const toPosition = (e: ScanEntry): Position => ({
 
 export function reduce(s: State, e: Event): State {
   if (s.step === "unconfigured") return s;
+  // A wallet that signs differently each time can never hold private positions: nothing but disconnecting moves on from here.
+  if (s.step === "unstable-wallet" && e.type !== "disconnect") return s;
   switch (e.type) {
     case "connecting": return { ...s, step: "connecting", error: null };
     case "connected": return { ...s, step: "needs-signin", address: e.address, error: null };
     case "signing": return { ...s, step: "signing", error: null };
+    case "unstable-wallet": return { ...s, step: "unstable-wallet", error: COPY.unstableWallet, busy: null, positions: [], notYours: [], confirm: null };
+    case "ask-confirm": return s.busy ? s : { ...s, confirm: { kind: e.kind, account: e.account }, error: null };
+    case "cancel-confirm": return { ...s, confirm: null };
     case "keys-ready": return { ...s, step: "scanning", error: null };
     case "scanned": return { ...absorb(s, e.entries), step: "ready" };
     case "account-updated": {
       const rest = s.positions.filter((p) => p.account !== e.entry.chain.account);
       if (!e.entry.memo) return { ...s, positions: rest, notYours: [...new Set([...s.notYours, e.entry.chain.account])] };
       const positions = [...rest, toPosition(e.entry)].sort((a, b) => (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0));
-      const next = e.entry.chain.accountId + 1n > s.nextAccountId ? e.entry.chain.accountId + 1n : s.nextAccountId;
-      return { ...s, positions, nextAccountId: next };
+      return { ...s, positions };
     }
     case "account-gone": return { ...s, positions: s.positions.filter((p) => p.account !== e.account), notYours: s.notYours.filter((a) => a !== e.account) };
     case "market": return { ...s, market: e.market, slot: BigInt(e.slot), now: e.now, form: fitForm(s.form, e.market) };
     case "form": return { ...s, form: fitForm({ ...s.form, ...e.patch }, s.market) };
-    case "busy": return { ...s, busy: e.label, error: null };
+    case "busy": return { ...s, busy: e.label, error: null, confirm: null };
     case "idle": return { ...s, busy: null };
     case "error": return { ...s, busy: null, error: e.message };
     case "disconnect": return { ...initialState({ ok: true }), form: s.form, market: s.market, slot: s.slot, now: s.now };

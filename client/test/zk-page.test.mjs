@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  initialState, reduce, openPreview, positionView, rangeBar, graceSecondsLeft, lateClaim, SLOT_SECS,
+  initialState, reduce, randomAccountId, sameSignature, openPreview, positionView, rangeBar, graceSecondsLeft, lateClaim, SLOT_SECS,
 } from "../dist/zk/page/state.js";
 import { COPY, REQUIRED_STATEMENTS, statusLabel, graceText, shortAddr, fmtUsdc } from "../dist/zk/page/copy.js";
 
@@ -61,14 +61,13 @@ test("a position is recovered from its chain account and decrypted memo", () => 
   assert.equal(p.tierIndex, 0);
   assert.equal(p.chain.status, "open");
   assert.deepEqual(s.notYours, []);
-  assert.equal(s.nextAccountId, 2n);
+  assert.equal("nextAccountId" in s, false, "no highest+1 counter: ids are random");
 });
 
 test("a memo that does not open is reported as not yours, without a crash", () => {
   const s = ready([{ chain: chain({ account: "Foreign1", accountId: 7n }), memo: null }, { chain: chain(), memo: memo() }]);
   assert.deepEqual(s.notYours, ["Foreign1"]);
   assert.equal(s.positions.length, 1);
-  assert.equal(s.nextAccountId, 8n, "never reuses an id that exists on chain, even a foreign-memo one");
   assert.match(COPY.notYours, /not yours/i);
   assert.equal(s.error, null);
 });
@@ -232,4 +231,74 @@ test("copy helpers", () => {
   assert.equal(fmtUsdc(99_000_000n), "99.00");
   assert.equal(fmtUsdc(500_000n), "0.50");
   assert.equal(fmtUsdc(1_234_567_890n), "1,234.56");
+});
+
+// ---- fix wave: account ids, randomised wallets, confirms, stale price, copy ----------------------------------------------------
+import { isPriceMoved, priceErrorCodes, friendlyError } from "../dist/zk/page/errors.js";
+
+test("C2: new account ids are random u64 values from the injected generator, never highest+1, never zero", () => {
+  const seen = new Set();
+  for (let i = 0; i < 200; i++) seen.add(randomAccountId());
+  assert.ok(seen.size >= 199, "random: no repeats");
+  assert.ok([...seen].some((v) => v > 2n ** 40n), "uses the whole u64 range");
+  assert.ok([...seen].every((v) => v > 0n && v < 2n ** 64n));
+  assert.equal(randomAccountId((b) => { b.set([1, 0, 0, 0, 0, 0, 0, 0]); return b; }), 1n, "little endian");
+  assert.equal(randomAccountId((b) => { b.fill(255); return b; }), 2n ** 64n - 1n);
+  let calls = 0;
+  assert.equal(randomAccountId((b) => { if (calls++ === 0) b.fill(0); else b[0] = 9; return b; }), 9n, "a zero draw is redrawn");
+  // after an existing position is closed and its rent reclaimed, the page state offers no id to reuse
+  const s = ready([{ chain: chain({ accountId: 5n }), memo: memo() }]);
+  assert.equal(Object.keys(s).includes("nextAccountId"), false);
+});
+
+test("I2: a wallet whose two sign-in signatures differ is refused and never reaches the ready step", () => {
+  const a = new Uint8Array(64).fill(7), b = new Uint8Array(64).fill(7), c = new Uint8Array(64).fill(7);
+  c[63] = 8;
+  assert.equal(sameSignature(a, b), true);
+  assert.equal(sameSignature(a, c), false);
+  assert.equal(sameSignature(a, new Uint8Array(63).fill(7)), false);
+  assert.equal(sameSignature(new Uint8Array(0), new Uint8Array(0)), false);
+  let s = reduce(initialState({ ok: true }), { type: "connected", address: "Trader1" });
+  s = reduce(s, { type: "signing" });
+  s = reduce(s, { type: "unstable-wallet" });
+  assert.equal(s.step, "unstable-wallet");
+  assert.equal(s.error, COPY.unstableWallet);
+  assert.equal(COPY.unstableWallet, "This wallet signs differently each time, so it can't hold private positions. Use a standard wallet such as Phantom, Backpack or Solflare.");
+  // nothing moves it on: not keys, a scan, a market, nor a form change; only disconnect
+  for (const e of [{ type: "keys-ready" }, { type: "scanned", entries: [] }, { type: "connected", address: "Trader1" }, { type: "signing" }]) assert.equal(reduce(s, e).step, "unstable-wallet", e.type);
+  assert.equal(openPreview(reduce(s, { type: "market", market, slot: 1, now: 1 })).ok, false, "no market loads, so there is nothing to open");
+  assert.notEqual(reduce(s, { type: "market", market, slot: 1, now: 1 }).step, "ready");
+  assert.equal(reduce(s, { type: "disconnect" }).step, "disconnected");
+});
+
+test("M4: close and late claim need an in-page confirmation that a new action or cancel clears", () => {
+  let s = ready([{ chain: chain(), memo: memo() }]);
+  assert.equal(s.confirm, null);
+  s = reduce(s, { type: "ask-confirm", kind: "close", account: "AcctA" });
+  assert.deepEqual(s.confirm, { kind: "close", account: "AcctA" });
+  assert.equal(reduce(s, { type: "cancel-confirm" }).confirm, null);
+  assert.equal(reduce(s, { type: "busy", label: "Requesting close" }).confirm, null, "confirming starts the action and closes the dialog");
+  const b = reduce(ready([{ chain: chain(), memo: memo() }]), { type: "busy", label: "x" });
+  assert.equal(reduce(b, { type: "ask-confirm", kind: "close", account: "AcctA" }).confirm, null, "no confirm while busy");
+  assert.match(COPY.claimConfirmBody, /penalty/);
+});
+
+test("M5: BadBand and BadRange become plain copy; other errors are unchanged", () => {
+  const codes = priceErrorCodes({ errors: [{ code: 6001, name: "BadTier" }, { code: 6010, name: "BadRange" }, { code: 6011, name: "BadBand" }] });
+  assert.deepEqual(codes, [6010, 6011]);
+  for (const m of ["AnchorError thrown. Error Code: BadBand. Error Number: 6011", "Error Code: BadRange", "failed: custom program error: 0x177a", "{\"InstructionError\":[0,{\"Custom\":6011}]}"]) {
+    assert.equal(isPriceMoved(m, codes), true, m);
+    assert.equal(friendlyError(m, codes), "The price moved while you were confirming. Try again.");
+  }
+  assert.equal(friendlyError("Error Code: BadTier", codes), "Error Code: BadTier");
+  assert.equal(friendlyError("custom program error: 0x1771", codes), "custom program error: 0x1771");
+});
+
+test("M1: copy says public positions' PnL can be computed by anyone, and the toggle only controls display", () => {
+  const all = [...COPY.publicList, COPY.pnlToggleHelp, COPY.revealWarning].join("\n");
+  assert.match(COPY.publicList.join(" "), /side, size and entry become public permanently/);
+  assert.match(COPY.publicList.join(" "), /anyone can then work out its PnL, including after it closes/);
+  assert.match(COPY.pnlToggleHelp, /only controls whether Ringside displays/);
+  assert.match(COPY.revealWarning, /anyone can compute its PnL/);
+  assert.doesNotMatch(all, /stays private: your side and size\./);
 });
