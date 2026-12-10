@@ -8,3 +8,4 @@ export type { Witness, Position, OpenParams, RefreshParams, SettleParams } from 
 export { prove, encodeProof, terminateProver } from "./prove.js";
 export type { Circuit, ProverFiles, ZkProofBytes } from "./prove.js";
 export * from "./program.js";
+export { payout, rangeAround } from "./math.js";

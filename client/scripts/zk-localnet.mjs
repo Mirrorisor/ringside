@@ -1,0 +1,104 @@
+// Local validator for the ZK perps integration test.
+//   node scripts/zk-localnet.mjs start   (foreground; Ctrl-C stops it and removes the ledger)
+// or import { startLocalnet } and call `await net.stop()` (also stops on exit / SIGINT / SIGTERM / uncaught error).
+// Loads the devnet-feature .so (build: anchor build -p ringside_zk_perps -- --features devnet) at the dev program id.
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.js";
+import { createMint, getOrCreateAssociatedTokenAccount, mintTo } from "@solana/spl-token";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, "../..");
+export const SO = path.join(root, "target/deploy/ringside_zk_perps.so");
+export const PROGRAM_KEYPAIR = path.join(root, "target/deploy/ringside_zk_perps-keypair.json");
+export const IDL = path.join(root, "target/idl/ringside_zk_perps.json");
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function findBin(name) {
+  const dirs = [...(process.env.PATH ?? "").split(path.delimiter), path.join(process.env.HOME ?? "", ".local/share/solana/install/active_release/bin")];
+  for (const d of dirs) if (d && existsSync(path.join(d, name))) return path.join(d, name);
+  throw new Error(`${name} not found on PATH`);
+}
+/** The program id is the dev keypair's public key (the keypair file is never read into a log or committed). */
+export function programIdFromKeypair() {
+  return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(PROGRAM_KEYPAIR, "utf8")))).publicKey;
+}
+
+/** Starts a fresh validator and waits until it answers getHealth "ok" and produces slots. */
+export async function startLocalnet({ rpcPort = 18899 + Math.floor(Math.random() * 500) * 3, quiet = true } = {}) {
+  if (!existsSync(SO)) throw new Error(`missing ${SO}: build it first (anchor build -p ringside_zk_perps -- --features devnet)`);
+  const programId = programIdFromKeypair();
+  const ledger = mkdtempSync(path.join(tmpdir(), "zk-ledger-"));
+  const url = `http://127.0.0.1:${rpcPort}`;
+  const args = [
+    "--reset", "--quiet", "--ledger", ledger, "--rpc-port", String(rpcPort), "--faucet-port", String(rpcPort + 2),
+    "--bind-address", "127.0.0.1", "--bpf-program", programId.toBase58(), SO,
+  ];
+  const proc = spawn(findBin("solana-test-validator"), args, { stdio: quiet ? "ignore" : "inherit", detached: true });
+  let stopped = false;
+  let exited = false;
+  proc.on("exit", () => { exited = true; });
+  const stop = async () => {
+    if (stopped) return;
+    stopped = true;
+    if (!exited) {
+      try { process.kill(-proc.pid, "SIGTERM"); } catch { /* already gone */ }
+      for (let i = 0; i < 50 && !exited; i++) await sleep(100);
+      if (!exited) { try { process.kill(-proc.pid, "SIGKILL"); } catch { /* gone */ } }
+    }
+    rmSync(ledger, { recursive: true, force: true });
+  };
+  const onExit = () => { // synchronous last resort
+    if (!stopped && !exited) { try { process.kill(-proc.pid, "SIGKILL"); } catch { /* gone */ } }
+    try { rmSync(ledger, { recursive: true, force: true }); } catch { /* best effort */ }
+  };
+  process.on("exit", onExit);
+  for (const sig of ["SIGINT", "SIGTERM"]) process.once(sig, () => { stop().finally(() => process.exit(130)); });
+
+  try {
+    const conn = new Connection(url, "confirmed");
+    const deadline = Date.now() + 90_000;
+    for (;;) {
+      if (exited) throw new Error("solana-test-validator exited during startup");
+      if (Date.now() > deadline) throw new Error("solana-test-validator did not become healthy in 90s");
+      try {
+        const h = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getHealth" }) }).then((r) => r.json());
+        if (h.result === "ok" && (await conn.getSlot()) > 0) break;
+      } catch { /* not up yet */ }
+      await sleep(500);
+    }
+  } catch (e) { await stop(); throw e; }
+  return { url, programId, ledger, stop };
+}
+
+/** Airdrops SOL and returns the keypair. */
+export async function fundedKeypair(conn, sol = 10) {
+  const kp = Keypair.generate();
+  const sig = await conn.requestAirdrop(kp.publicKey, sol * LAMPORTS_PER_SOL);
+  const bh = await conn.getLatestBlockhash();
+  await conn.confirmTransaction({ signature: sig, ...bh }, "confirmed");
+  return kp;
+}
+
+/** A classic SPL mint with 6 decimals ("USDC"), plus funded token accounts: `{ mint, atas: Map<base58 owner, PublicKey> }`. amounts are base units. */
+export async function setupUsdc(conn, payer, holders) {
+  const mint = await createMint(conn, payer, payer.publicKey, null, 6);
+  const atas = new Map();
+  for (const [owner, amount] of holders) {
+    const ata = await getOrCreateAssociatedTokenAccount(conn, payer, mint, owner);
+    if (amount > 0n) await mintTo(conn, payer, mint, ata.address, payer, amount);
+    atas.set(owner.toBase58(), ata.address);
+  }
+  return { mint, atas };
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const cmd = process.argv[2];
+  if (cmd !== "start") { console.error("usage: node scripts/zk-localnet.mjs start"); process.exit(2); }
+  const net = await startLocalnet({ rpcPort: 8899, quiet: false });
+  console.log(`zk localnet up: ${net.url} program ${net.programId.toBase58()} (Ctrl-C to stop)`);
+  await new Promise(() => {});
+}
