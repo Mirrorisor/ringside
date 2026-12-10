@@ -58,3 +58,104 @@ export const PILOT_PARAMS = {
 
 /** Default LP seed (whole USDC). */
 export const PILOT_LP_USDC = 1_000_000n;
+
+/** The SOL/major tier preset (market 1 and the other Hyperliquid-sourced majors). */
+export const MAJOR_PARAMS = PILOT_PARAMS;
+
+/** Params of one market, as the init script and `validateParams` see them. */
+export type MarketParams = {
+  priceSource: string;
+  maxMarkAgeSlots: bigint; ratePerHour: bigint; maxRatePerHour: bigint; rangeLifetimeSecs: bigint;
+  rangeWidthsBps: readonly number[];
+  graceSlots: bigint; fillDelaySlots: bigint; claimWindowSecs: bigint; settleWindowSecs: bigint;
+  bandBps: number; maintBps: number; maxLev: number; maxNotional: bigint; maxPayoutMult: number;
+  tiers: readonly bigint[];
+  openFee: bigint; closeFee: bigint; keeperReward: bigint; forfeitPenaltyBps: number; minPrivatePositions: number;
+  oiInsuranceMultBps: number; refreshSlackSecs: bigint; openWindowSlots: bigint;
+};
+
+/**
+ * Memecoin tier (paper-sourced markets): lower leverage, a tighter band, a shorter grace, smaller tiers and fees, a 3,000 USDC notional cap.
+ * Everything not listed is the SOL pilot's. At maint 10%, max leverage per range width is 3.0 / 3.0 / 2.1 (long) and 3.0 / 2.6 / 1.8 (short)
+ * for 15% / 25% / 40% (see `maxLeverage` in math.ts).
+ */
+export const MEMECOIN_PARAMS: MarketParams = {
+  ...PILOT_PARAMS,
+  maxLev: 3,
+  maintBps: 1000,
+  rangeWidthsBps: [1500, 2500, 4000],
+  bandBps: 200,
+  graceSlots: 150n,
+  tiers: [50_000_000n, 100_000_000n, 1_000_000_000n],
+  openFee: 500_000n,
+  closeFee: 250_000n,
+  keeperReward: 500_000n,
+  maxNotional: 3_000_000_000n,
+  maxPayoutMult: 10,
+};
+
+export type Tier = "major" | "memecoin";
+export const TIER_PARAMS: Record<Tier, MarketParams> = { major: MAJOR_PARAMS, memecoin: MEMECOIN_PARAMS };
+/** Default LP seed per tier (whole USDC). */
+export const TIER_LP_USDC: Record<Tier, bigint> = { major: 1_000_000n, memecoin: 300_000n };
+
+const BIGINT_KEYS = ["maxMarkAgeSlots", "ratePerHour", "maxRatePerHour", "rangeLifetimeSecs", "graceSlots", "fillDelaySlots", "claimWindowSecs",
+  "settleWindowSecs", "maxNotional", "openFee", "closeFee", "keeperReward", "refreshSlackSecs", "openWindowSlots"] as const;
+const NUMBER_KEYS = ["bandBps", "maintBps", "maxLev", "maxPayoutMult", "forfeitPenaltyBps", "minPrivatePositions", "oiInsuranceMultBps"] as const;
+
+/** `base` with the fields of `over` (a parsed --params-file: bigints may be numbers or decimal strings) replaced. Unknown keys throw. */
+export function mergeParams(base: MarketParams, over: Record<string, unknown>): MarketParams {
+  const out: Record<string, unknown> = { ...base };
+  const big = (k: string, v: unknown): bigint => {
+    if (typeof v === "bigint") return v;
+    if ((typeof v === "number" && Number.isSafeInteger(v) && v >= 0) || (typeof v === "string" && /^\d+$/.test(v))) return BigInt(v);
+    throw new Error(`${k}: expected a non-negative integer`);
+  };
+  for (const [k, v] of Object.entries(over)) {
+    if ((BIGINT_KEYS as readonly string[]).includes(k)) out[k] = big(k, v);
+    else if ((NUMBER_KEYS as readonly string[]).includes(k)) {
+      if (typeof v !== "number" || !Number.isInteger(v)) throw new Error(`${k}: expected an integer`);
+      out[k] = v;
+    } else if (k === "rangeWidthsBps") {
+      if (!Array.isArray(v) || v.length !== 3 || !v.every((x) => Number.isInteger(x))) throw new Error("rangeWidthsBps: expected 3 integers");
+      out[k] = v;
+    } else if (k === "tiers") {
+      if (!Array.isArray(v) || v.length !== 3) throw new Error("tiers: expected 3 amounts");
+      out[k] = v.map((x) => big("tiers", x));
+    } else if (k === "priceSource") out[k] = v;
+    else throw new Error(`unknown param ${k}`);
+  }
+  return out as MarketParams;
+}
+
+const AMOUNT_BITS = 48n, INDEX_BITS = 80n, BPS_BITS = 14, MAX_LEV_LIMIT = 100;
+
+/** Mirror of `validate_params` in programs/ringside_zk_perps/src/state.rs (devnet build: authority price source only). Throws on the first violation. */
+export function validateParams(p: MarketParams): void {
+  const amt = 1n << AMOUNT_BITS, bps = 1 << BPS_BITS;
+  const fail = (m: string) => { throw new Error(`invalid params: ${m}`); };
+  if (p.tiers.length !== 3) fail("tiers: expected 3");
+  if (p.rangeWidthsBps.length !== 3) fail("rangeWidthsBps: expected 3");
+  const minTier = p.tiers.reduce((a, b) => (b < a ? b : a));
+  if (!p.tiers.every((t) => t >= 1n && t < amt)) fail("tiers must be in [1, 2^48)");
+  if (!p.rangeWidthsBps.every((w) => w >= 1 && w < 10_000)) fail("range widths must be in [1, 10000) bps");
+  if (!(p.bandBps >= 1 && p.bandBps < 10_000)) fail("bandBps must be in [1, 10000)");
+  if (!(p.maintBps >= 1 && p.maintBps < bps)) fail(`maintBps must be in [1, ${bps})`);
+  if (!(p.maxLev >= 1 && p.maxLev <= MAX_LEV_LIMIT)) fail(`maxLev must be in [1, ${MAX_LEV_LIMIT}]`);
+  if (!(p.maxNotional >= 1n && p.maxNotional < amt)) fail("maxNotional must be in [1, 2^48)");
+  if (!(p.maxPayoutMult >= 1)) fail("maxPayoutMult must be >= 1");
+  if (!(p.openFee < minTier && p.closeFee < minTier && p.keeperReward < minTier)) fail("fees and keeperReward must be below the smallest tier");
+  if (!(p.forfeitPenaltyBps <= 10_000)) fail("forfeitPenaltyBps must be <= 10000");
+  if (!(p.ratePerHour <= p.maxRatePerHour)) fail("ratePerHour exceeds maxRatePerHour");
+  if (!(p.rangeLifetimeSecs > 0n && p.claimWindowSecs > 0n && p.settleWindowSecs > 0n)) fail("rangeLifetimeSecs, claimWindowSecs, settleWindowSecs must be > 0");
+  if (!(p.maxMarkAgeSlots >= 1n && p.refreshSlackSecs > 0n && p.openWindowSlots >= 1n)) fail("maxMarkAgeSlots/openWindowSlots must be >= 1 and refreshSlackSecs > 0 (slots, slack)");
+  if (!(p.oiInsuranceMultBps >= 1)) fail("oiInsuranceMultBps must be >= 1 (oi)");
+  if (!(p.graceSlots >= 1n)) fail("graceSlots must be >= 1 (grace)");
+  if (!(p.fillDelaySlots >= 1n)) fail("fillDelaySlots must be >= 1 (fill)");
+  if (p.priceSource !== "authority") fail("priceSource must be authority (devnet build)");
+  const lim = 1n << INDEX_BITS;
+  const f = (p.maxRatePerHour * p.rangeLifetimeSecs) / 3600n;
+  if (!(f < lim)) fail("funding index headroom exceeds 80 bits (maxRatePerHour x rangeLifetimeSecs)");
+  const g = (p.maxRatePerHour * p.refreshSlackSecs) / 3600n;
+  if (!(f + g < lim)) fail("funding index headroom with refresh slack exceeds 80 bits");
+}
