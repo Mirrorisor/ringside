@@ -308,3 +308,21 @@ test("resolveSources: --sources / env, and the old --market + --mark-bot is 1:hl
   assert.throws(() => resolveSources({}, {}), /--sources|--market/);
   assert.throws(() => resolveSources({ sources: "1:hl:SOL,bad" }, {}), /ZK_MARKET_SOURCES/);
 });
+
+test("multi mark-bot: a fixed source posts its held price with no feeds at all, and re-posts at the heartbeat so the mark stays fresh", async () => {
+  let hl = 0, paper = 0;
+  const { b, sent, advance } = bot([[4, { kind: "fixed", usd: 0.0031 }]], { hl: async () => { hl++; throw new Error("down"); }, paper: async () => { paper++; throw new Error("down"); } });
+  assert.deepEqual((await b.tick(markets({ 4: mk() }))).posted, [4]);
+  assert.deepEqual(flat(sent), [[4, usdToMarkQ64(0.0031)]]);
+  advance(12_000); // inside the heartbeat, price unchanged: nothing
+  assert.deepEqual((await b.tick(markets({ 4: mk() }))).posted, []);
+  advance(45_000); // past the heartbeat: re-posted
+  assert.deepEqual((await b.tick(markets({ 4: mk() }))).posted, [4]);
+  assert.equal(hl + paper, 0, "no price feed is called for fixed sources");
+});
+
+test("multi mark-bot: a fixed market is held while the others follow their feeds", async () => {
+  const { b, sent } = bot([[1, { kind: "hl", coin: "SOL" }], [4, { kind: "fixed", usd: 0.0031 }]]);
+  assert.deepEqual((await b.tick(markets({ 1: mk(), 4: mk() }))).posted, [1, 4]);
+  assert.deepEqual(flat(sent), [[1, usdToMarkQ64(150)], [4, usdToMarkQ64(0.0031)]]);
+});

@@ -48,7 +48,8 @@ async function main() {
   const lpUsdc = BigInt(f["lp-amount"] ?? TIER_LP_USDC[tier]);
   const root = repoRoot(process.cwd()) ?? repoRoot(here);
   if (root && (kpPath === root || kpPath.startsWith(root + sep))) throw new Error("refusing a keypair path inside the repository; keep keys outside it");
-  const signer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(kpPath, "utf8"))));
+  let signer;
+  try { signer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(kpPath, "utf8")))); } catch { throw new Error("keypair file is not a JSON byte array"); }
   const idl = JSON.parse(readFileSync(f.idl ?? resolve(here, "../../target/idl/ringside_zk_perps.json"), "utf8"));
   const conn = new Connection(rpc, "confirmed");
   const program = zkProgram(new AnchorProvider(conn, new Wallet(signer), { commitment: "confirmed" }), programId, idl);

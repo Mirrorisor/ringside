@@ -11,7 +11,7 @@ import { PublicKey } from "@solana/web3.js";
 import { HL_DEFAULT_URL, HL_NAME_RE, hlFetchDefault, parseMetaAndAssetCtxs } from "../paper/hyperliquid.js";
 import type { HlFetch } from "../paper/hyperliquid.js";
 
-export type MarketSource = { kind: "hl"; coin: string } | { kind: "paper"; mint: string };
+export type MarketSource = { kind: "hl"; coin: string } | { kind: "paper"; mint: string } | { kind: "fixed"; usd: number };
 
 /** A paper quote this old (ms) or older is not posted. */
 export const PAPER_FRESH_MS = 30_000;
@@ -20,7 +20,7 @@ export const HL_MID_COINS = ["SOL", "BTC", "ETH"] as const;
 const ENV = "ZK_MARKET_SOURCES";
 const fail = (why: string): never => { throw new Error(`${ENV}: ${why}`); };
 
-/** Parses `id:hl:COIN` / `id:paper:MINT` entries. Throws on anything malformed (empty list, bad or duplicate id, unknown kind, bad coin or mint). */
+/** Parses `id:hl:COIN` / `id:paper:MINT` / `id:fixed:USD` entries (fixed = a held price for winding a dead market down). Throws on anything malformed (empty list, bad or duplicate id, unknown kind, bad coin or mint). */
 export function parseSources(env: string | undefined): Map<number, MarketSource> {
   if (typeof env !== "string" || env.trim() === "") return fail("is empty");
   const out = new Map<number, MarketSource>();
@@ -40,7 +40,13 @@ export function parseSources(env: string | undefined): Map<number, MarketSource>
       if (ok) { try { new PublicKey(value); } catch { ok = false; } }
       if (!ok) return fail(`bad paper mint "${value.slice(0, 48)}"`);
       out.set(id, { kind: "paper", mint: value });
-    } else return fail(`unknown source kind "${kind.slice(0, 20)}" (hl or paper)`);
+    } else if (kind === "fixed") {
+      const usd = /^(\d+\.?\d*|\.\d+)([eE]-?\d+)?$/.test(value) ? Number(value) : NaN;
+      let ok = Number.isFinite(usd) && usd > 0;
+      if (ok) { try { usdToMarkQ64(usd); } catch { ok = false; } }
+      if (!ok) return fail(`bad fixed price "${value.slice(0, 24)}" (a positive USD amount, e.g. 4:fixed:0.0031)`);
+      out.set(id, { kind: "fixed", usd });
+    } else return fail(`unknown source kind "${kind.slice(0, 20)}" (hl, paper or fixed)`);
   }
   return out;
 }

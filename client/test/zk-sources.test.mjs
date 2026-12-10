@@ -103,3 +103,27 @@ test("hlMids: SOL, BTC, ETH from one request, mid preferred, mark fallback", asy
   const noSol = async () => [{ universe: [u("BTC")] }, [ctx("1", "1")]];
   assert.deepEqual([...(await hlMids(noSol)).keys()], ["BTC"]);
 });
+
+test("parseSources: fixed:<usd> holds a price; non-positive, non-finite and garbage prices throw", () => {
+  const m = parseSources(`1:hl:SOL,4:fixed:0.0031,5:fixed:2,6:fixed:1e-8`);
+  assert.deepEqual(m.get(4), { kind: "fixed", usd: 0.0031 });
+  assert.deepEqual(m.get(5), { kind: "fixed", usd: 2 });
+  assert.deepEqual(m.get(6), { kind: "fixed", usd: 1e-8 });
+  for (const b of ["4:fixed:", "4:fixed:0", "4:fixed:-1", "4:fixed:abc", "4:fixed:Infinity", "4:fixed:NaN", "4:fixed:0x10", "4:fixed:1e999", "4:fixed:1e-30", "4:fixed:1:2"]) {
+    assert.throws(() => parseSources(b), /ZK_MARKET_SOURCES/, b);
+  }
+});
+
+import { finalMarkRefusal, markUsd } from "../dist/zk/admin-guards.js";
+test("final-mark guards: >50% jump and a fresh mark are refused; a stale, close price passes; --force overrides", () => {
+  const cur = usdToMarkQ64(0.0042);
+  const base = { usd: 0.0031, currentMarkQ64: cur, markSlot: 1000n, slot: 5000n, maxMarkAgeSlots: 300n, force: false };
+  assert.ok(Math.abs(markUsd(cur) - 0.0042) < 1e-12);
+  assert.equal(finalMarkRefusal(base), null);
+  assert.match(finalMarkRefusal({ ...base, usd: 0.0001 }), /more than 50% away/);
+  assert.match(finalMarkRefusal({ ...base, usd: 0.0064 }), /more than 50% away/);
+  assert.match(finalMarkRefusal({ ...base, slot: 1200n }), /fresh/);
+  assert.match(finalMarkRefusal({ ...base, slot: 1300n }), /fresh/); // exactly max_mark_age old is still fresh
+  assert.equal(finalMarkRefusal({ ...base, slot: 1301n }), null);
+  assert.equal(finalMarkRefusal({ ...base, usd: 0.0001, slot: 1200n, force: true }), null);
+});

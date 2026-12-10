@@ -477,7 +477,7 @@ export class MultiMarkBot {
     if (!due.length) return { posted: [] };
 
     let mids: Map<string, number> | null = null;
-    try { mids = await this.o.hlMids(); } catch (e) { this.once("hl", `mark-bot: Hyperliquid prices unavailable (${e instanceof Error ? e.message : "error"})`); }
+    if (due.some(([, s]) => s.kind !== "fixed")) try { mids = await this.o.hlMids(); } catch (e) { this.once("hl", `mark-bot: Hyperliquid prices unavailable (${e instanceof Error ? e.message : "error"})`); }
     if (mids) this.logged.delete("hl");
     let paper: Map<string, PaperRow> | null = null;
     if (due.some(([, s]) => s.kind === "paper")) {
@@ -488,6 +488,7 @@ export class MultiMarkBot {
     for (const [id, src] of due) {
       let usd: number | null | undefined;
       if (src.kind === "hl") usd = mids?.get(src.coin);
+      else if (src.kind === "fixed") usd = src.usd; // held price: re-posted on change or at the heartbeat like any other, so the mark never goes stale
       else {
         const row = paper?.get(src.mint);
         const sol = mids?.get("SOL");
