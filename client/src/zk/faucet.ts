@@ -12,6 +12,7 @@
  */
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { isIPv6 } from "node:net";
 import { PublicKey } from "@solana/web3.js";
 import { claimMessage, utcDay } from "./faucet-claim.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
@@ -23,6 +24,9 @@ export const SOL_RESERVE = 0.01;
 export const LIMITS = { perWallet: 1, perIp: 2, global: 50 } as const;
 const GRACE_MS = 5 * 60_000;
 const KEEP_DAYS = 7;
+/** `status()` serves balances from this long ago at most: the endpoint is unauthenticated and each fetch costs the keeper's connection two RPC calls. */
+const STATUS_TTL_MS = 15_000;
+const STATUS_FAIL_TTL_MS = 3_000;
 
 export type ClaimStatus = "pending" | "sent" | "failed";
 export interface ClaimRecord {
@@ -74,6 +78,21 @@ export interface FaucetOpts {
   limits?: { perWallet: number; perIp: number; global: number }; pollMs?: number; pollTries?: number;
 }
 export type ClaimRequest = { wallet: unknown; day: unknown; signature: unknown; ip: string };
+/**
+ * The key a client's IP is limited by: an IPv6 address counts as its /64 (one subscriber holds the whole /64, so per-address limits would be no limit),
+ * an IPv4-mapped address (::ffff:a.b.c.d) as the IPv4 address; anything else is kept as is. The key, not the full address, is what is stored.
+ */
+export function ipKey(ip: string): string {
+  const s = ip.trim().toLowerCase().split("%")[0];
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
+  if (mapped) return mapped[1];
+  if (!s.includes(":") || !isIPv6(s)) return ip;
+  const [head, tail] = s.split("::");
+  const h = head ? head.split(":") : [], t = tail !== undefined && tail ? tail.split(":") : [];
+  const groups = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t];
+  if (groups.length !== 8 || groups.slice(0, 4).some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return ip;
+  return `${groups.slice(0, 4).map((g) => g.padStart(4, "0")).join(":")}::/64`;
+}
 const short = (w: string) => `${w.slice(0, 4)}..${w.slice(-4)}`;
 
 export class Faucet {
@@ -82,6 +101,9 @@ export class Faucet {
   private readonly chain: FaucetChain; private readonly path: string; private readonly now: () => number;
   private readonly log: (m: string) => void; private readonly limits: { perWallet: number; perIp: number; global: number };
   private readonly pollMs: number; private readonly pollTries: number;
+  private balCache: { at: number; ttl: number; value: { usdc: number; sol: number } | null } | null = null;
+  private balFlight: Promise<{ usdc: number; sol: number } | null> | null = null;
+  private emptyLogged = false;
 
   constructor(o: FaucetOpts) {
     this.chain = o.chain; this.path = o.storePath; this.now = o.now ?? Date.now; this.log = o.log ?? (() => {});
@@ -126,7 +148,8 @@ export class Faucet {
   }
 
   async claim(req: ClaimRequest): Promise<{ ok: true; usdc: number; sol: number; signature: string }> {
-    const { wallet, day, signature, ip } = req;
+    const { wallet, day, signature } = req;
+    const ip = typeof req.ip === "string" ? ipKey(req.ip) : req.ip;
     if (typeof wallet !== "string" || wallet.length > 44 || typeof day !== "string" || !DAY_RE.test(day) || typeof signature !== "string" || signature.length > 100
       || Buffer.from(signature, "base64").length !== 64) throw new FaucetError("bad_request");
     try { if (new PublicKey(wallet).toBase58() !== wallet) throw 0; } catch { throw new FaucetError("bad_request"); }
@@ -139,7 +162,11 @@ export class Faucet {
       if (this.live(today).some((x) => x.wallet === wallet && x.status === "pending")) throw new FaucetError("pending");
       this.checkLimits(wallet, ip, today);
       const bal = await this.chain.balances();
-      if (!(bal.usdc >= CLAIM_USDC) || !(bal.sol >= CLAIM_SOL + SOL_RESERVE)) throw new FaucetError("faucet_empty");
+      if (!(bal.usdc >= CLAIM_USDC) || !(bal.sol >= CLAIM_SOL + SOL_RESERVE)) {
+        if (!this.emptyLogged) { this.emptyLogged = true; this.log("faucet: empty (not enough test USDC or SOL for a claim); claims are refused until it is refilled"); }
+        throw new FaucetError("faucet_empty");
+      }
+      this.emptyLogged = false;
       let p: PreparedPayout;
       try { p = await this.chain.prepare(wallet); } catch { this.log("faucet: could not build the payout"); throw new FaucetError("send_failed"); }
       // No await between this re-check and the pending record, so concurrent claims for other wallets cannot overshoot the IP/global caps.
@@ -185,9 +212,22 @@ export class Faucet {
     for (const r of this.records.filter((x) => x.status === "pending")) await this.withLock(r.wallet, () => this.settle(r));
   }
 
+  /** Balances for `status()`: one shared in-flight fetch, then served from memory for STATUS_TTL_MS (STATUS_FAIL_TTL_MS after a failed fetch). */
+  private cachedBalances(): Promise<{ usdc: number; sol: number } | null> {
+    const c = this.balCache;
+    if (c && this.now() - c.at < c.ttl) return Promise.resolve(c.value);
+    if (this.balFlight) return this.balFlight;
+    const p = this.chain.balances().then((v): { usdc: number; sol: number } | null => v, () => null).then((value) => {
+      this.balCache = { at: this.now(), ttl: value ? STATUS_TTL_MS : STATUS_FAIL_TTL_MS, value };
+      return value;
+    }).finally(() => { this.balFlight = null; });
+    this.balFlight = p;
+    return p;
+  }
+
   async status(): Promise<{ remainingToday: number; faucetUsdc: number | null; faucetSol: number | null }> {
     const used = this.live(utcDay(this.now())).length;
-    const b = await this.chain.balances().catch(() => null);
+    const b = await this.cachedBalances();
     return { remainingToday: Math.max(0, this.limits.global - used), faucetUsdc: b ? b.usdc : null, faucetSol: b ? b.sol : null };
   }
 }

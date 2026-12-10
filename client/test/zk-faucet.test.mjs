@@ -314,3 +314,71 @@ test("caddy: /zk-faucet/* reverse-proxies to zk-keeper:8792, before the catch-al
   assert.ok(i > 0 && /reverse_proxy zk-keeper:8792/.test(c.slice(i, i + 300)));
   assert.ok(i < c.indexOf("try_files {path} /zk-pilot{path}"));
 });
+
+// ---- I2 / M1 / M2 ---------------------------------------------------------------------------------------------------------------
+test("I2: status() shares one in-flight balances fetch and caches it for 15 s (N concurrent + repeated requests: one fetch, i.e. 2 RPC calls)", async () => {
+  let t = T0, calls = 0, release;
+  const gate = new Promise((r) => { release = r; });
+  const chain = fakeChain({ async balances() { calls++; await gate; return { usdc: 5000, sol: 2 }; } });
+  const f = new Faucet({ chain, storePath: join(tmp(), "claims.json"), now: () => t, log: () => {}, pollMs: 1, pollTries: 3 });
+  const burst = Array.from({ length: 50 }, () => f.status());
+  release();
+  const rs = await Promise.all(burst);
+  assert.equal(calls, 1, "50 concurrent status requests share one fetch");
+  assert.ok(rs.every((r) => r.faucetUsdc === 5000 && r.faucetSol === 2 && r.remainingToday === 50));
+  t += 14_000;
+  for (let i = 0; i < 20; i++) await f.status();
+  assert.equal(calls, 1, "repeated requests inside 15 s are served from the cache");
+  t += 2_000; // 16 s
+  await f.status();
+  assert.equal(calls, 2, "after the window one more fetch");
+  assert.ok(calls * 2 <= 4);
+});
+
+test("I2: remainingToday stays live while balances are cached; a failed fetch is cached only briefly and reports nulls", async () => {
+  let t = T0, calls = 0, fail = true;
+  const chain = fakeChain({ async balances() { calls++; if (fail) throw new Error("rpc down"); return { usdc: 1, sol: 1 }; } });
+  const f = new Faucet({ chain, storePath: join(tmp(), "claims.json"), now: () => t, log: () => {}, pollMs: 1, pollTries: 3 });
+  const a = await Promise.all([f.status(), f.status(), f.status()]);
+  assert.equal(calls, 1);
+  assert.ok(a.every((r) => r.faucetUsdc === null && r.faucetSol === null));
+  await f.status(); assert.equal(calls, 1, "a failure is cached for a few seconds, not hammered");
+  fail = false; t += 5_000;
+  const b = await f.status();
+  assert.equal(calls, 2, "a failure is not cached for the full 15 s");
+  assert.equal(b.faucetUsdc, 1);
+});
+
+test("I2: the claim path still reads fresh balances (a cached 'full' faucet never pays out of an empty one)", async () => {
+  const chain = fakeChain(); let calls = 0; const real = chain.balances;
+  chain.balances = async () => { calls++; return real(); };
+  const f = mk(chain, tmp());
+  await f.status();
+  await claim(f, Keypair.generate());
+  assert.equal(calls, 2);
+});
+
+test("M1: an empty faucet logs one line per transition, not per request, and never secrets", async () => {
+  const lines = [], chain = fakeChain({ usdc: 0 }), f = mk(chain, tmp(), { log: (m) => lines.push(m) });
+  for (let i = 0; i < 5; i++) assert.equal(await err(claim(f, Keypair.generate(), { ip: `9.9.9.${i}` })), "faucet_empty");
+  assert.equal(lines.filter((l) => /empty/i.test(l)).length, 1, lines.join("|"));
+  chain.usdc = 1_000_000;
+  await claim(f, Keypair.generate(), { ip: "8.8.8.8" });
+  chain.usdc = 0;
+  for (let i = 0; i < 3; i++) await err(claim(f, Keypair.generate(), { ip: `7.7.7.${i}` }));
+  assert.equal(lines.filter((l) => /empty/i.test(l)).length, 2, "logged again after it was refilled and emptied again");
+  assert.ok(lines.every((l) => !/secret|keypair|[1-9A-HJ-NP-Za-km-z]{60,}/i.test(l)));
+});
+
+test("M2: the per-IP limit counts an IPv6 /64 as one address; IPv4 and v4-mapped addresses are unchanged", async () => {
+  const f = mk(fakeChain(), tmp());
+  const go = (ip) => err(claim(f, Keypair.generate(), { ip }));
+  assert.equal(await go("2001:db8:1:2::1"), null);
+  assert.equal(await go("2001:0db8:0001:0002:ffff:ffff:ffff:ffff"), null, "same /64, written differently");
+  assert.equal(await go("2001:DB8:1:2:abcd::9"), "ip_limit", "third address of one /64 is refused");
+  assert.equal(await go("2001:db8:1:3::1"), null, "the next /64 is a different client");
+  assert.equal(await go("::ffff:5.6.7.8"), null);
+  assert.equal(await go("5.6.7.8"), null);
+  assert.equal(await go("5.6.7.8"), "ip_limit", "a v4-mapped address and the plain one are the same client");
+  assert.equal(await go("unknown"), null);
+});
