@@ -7,6 +7,7 @@
  *                                          -> {ok, position}                makes ONE position public, permanently (no delete)
  *   POST /zk/thesis {coin, text, target?, invalidation?, account?}  -> {ok, id}
  *   GET  /zk/public?market=SOL             -> {positions, theses}           open to anyone; newest first
+ *   GET  /zk/markets                       -> {markets}                     open to anyone; exactly ZK_MARKETS: id, coin, address, params, mark freshness (cached 10 s)
  *
  * The reveal is the one place a position's secret, side, N and salt reach a server (a trader's explicit, signed choice). It cannot be forged:
  *   1. `signature` must be the session wallet's ed25519 signature over the exact message
@@ -54,6 +55,18 @@ export interface ZkAccountView {
 }
 export type FetchZkAccount = (account: string) => Promise<ZkAccountView | null>;
 
+/** A market account's public parameters and mark, as the chain reader returns them. `currentSlot` is the cluster's slot at read time. */
+export interface ZkMarketInfo {
+  id: number;
+  maxLev: number; maintBps: number; bandBps: number; graceSlots: bigint; maxMarkAgeSlots: bigint;
+  rangeWidthsBps: number[]; maxNotional: bigint; tiers: bigint[]; openFee: bigint; closeFee: bigint;
+  markQ64: bigint; markSlot: bigint; currentSlot: bigint;
+}
+/** `null` from the reader means no such market (or not owned by the ZK program). */
+export type FetchZkMarket = (address: string) => Promise<ZkMarketInfo | null>;
+const MARKETS_TTL_MS = 10_000;
+const SLOT_SECS = 0.4;
+
 export { revealMessage };
 
 /** Quanto PnL in micro-USDC, as the program's `pnl`: side 0 long, 1 short; N x (M - E) / E truncating toward zero. */
@@ -93,11 +106,13 @@ export interface ZkRouteCtx {
 }
 export interface ZkSocial {
   handle(ctx: ZkRouteCtx): Promise<void>;
+  /** GET /zk/markets: exactly the ZK_MARKETS list, params and mark freshness from chain, cached 10 s. Never throws. */
+  marketsView(): Promise<unknown>;
   publicFeed(market: string | null): Promise<unknown>;
 }
 
 /** `markets`: the markets this server accepts, market account address -> coin label (ZK_MARKETS). Any other market's accounts are rejected and never listed. */
-export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkAccount; markets: ReadonlyMap<string, string>; now: () => number }): ZkSocial {
+export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkAccount; fetchZkMarket?: FetchZkMarket; markets: ReadonlyMap<string, string>; now: () => number }): ZkSocial {
   const { store, now, markets } = o;
 
   /** Chain read with a safe failure: a generic 502 (the detail goes to the log, never the request). */
@@ -245,8 +260,43 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
     return { positions, theses: out };
   }
 
+  // The markets list: one chain read per listed market, shared by every caller for MARKETS_TTL_MS. A failed read makes only that entry unavailable
+  // (the exception text goes nowhere: an RPC error can carry the endpoint's key).
+  let marketsCache: { at: number; p: Promise<unknown> } | null = null;
+  async function readMarketEntry(address: string, coin: string) {
+    const off = { id: null, coin, address, available: false, params: null, mark: null };
+    if (!o.fetchZkMarket) return off;
+    try {
+      const m = await o.fetchZkMarket(address);
+      if (!m) return off;
+      const age = m.currentSlot > m.markSlot ? m.currentSlot - m.markSlot : 0n;
+      return {
+        id: m.id, coin, address, available: true,
+        params: {
+          maxLev: m.maxLev, maintBps: m.maintBps, bandBps: m.bandBps, graceSlots: Number(m.graceSlots), maxMarkAgeSlots: Number(m.maxMarkAgeSlots),
+          rangeWidthsBps: [...m.rangeWidthsBps], maxNotional: m.maxNotional.toString(), tiers: m.tiers.map(String), openFee: m.openFee.toString(), closeFee: m.closeFee.toString(),
+        },
+        mark: {
+          markQ64: m.markQ64.toString(), markSlot: Number(m.markSlot), currentSlot: Number(m.currentSlot), ageSlots: Number(age), ageSecs: Math.round(Number(age) * SLOT_SECS),
+          fresh: m.markSlot > 0n && m.markQ64 > 0n && age <= m.maxMarkAgeSlots,
+        },
+      };
+    } catch {
+      console.error("[social] zk market read failed");
+      return off;
+    }
+  }
+  function marketsView(): Promise<unknown> {
+    const t = now();
+    if (marketsCache && t - marketsCache.at < MARKETS_TTL_MS) return marketsCache.p;
+    const p = Promise.all([...markets].map(([address, coin]) => readMarketEntry(address, coin))).then((list) => ({ markets: list }));
+    marketsCache = { at: t, p };
+    return p;
+  }
+
   return {
     publicFeed,
+    marketsView,
     async handle(ctx) {
       const { path, method } = ctx;
       try {

@@ -36,13 +36,14 @@ const N = 297_000_000n;
 
 async function setup(opts = {}) {
   const t = Date.now();
+  let clock = t;
   const chain = new Map(); // account -> view
   const fetchLog = [];
   const store = new SocialStore(":memory:");
   const server = createSocialServer({
-    store, secret: SECRET, domain: DOMAIN, now: () => t,
+    store, secret: SECRET, domain: DOMAIN, now: () => clock,
     ipRateLimit: false, authRateLimit: false, userRateLimit: false,
-    zk: opts.noZk ? undefined : { markets: opts.markets ?? new Map([["MarketKey1", "SOL"]]), fetchZkAccount: async (a) => { fetchLog.push(a); if (opts.fetchThrows) throw new Error("rpc exploded"); return chain.get(a) ?? null; } },
+    zk: opts.noZk ? undefined : { fetchZkMarket: opts.fetchZkMarket, markets: opts.markets ?? new Map([["MarketKey1", "SOL"]]), fetchZkAccount: async (a) => { fetchLog.push(a); if (opts.fetchThrows) throw new Error("rpc exploded"); return chain.get(a) ?? null; } },
     ...opts.server,
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -85,7 +86,7 @@ async function setup(opts = {}) {
     assert.equal((await call("POST", "/zk/reveal", { token: u.token, body: revealBody(account, u) })).status, 200);
     return { ...u, account };
   };
-  return { store, chain, fetchLog, call, login, publicUser, putAccount, revealBody, close: () => { server.closeAllConnections(); server.close(); store.close(); } };
+  return { store, chain, fetchLog, setNow: (v) => { clock = v; }, t, call, login, publicUser, putAccount, revealBody, close: () => { server.closeAllConnections(); server.close(); store.close(); } };
 }
 const code = (r) => r.json?.error?.code;
 
@@ -618,4 +619,110 @@ test("page thesis form mirrors the server rules", () => {
   assert.equal(f({ target: "-1" }).ok, false);
   assert.equal(f({ invalidation: "abc" }).ok, false);
   assert.deepEqual(f({ target: "150.5", account: "Acc" }).body, { coin: "SOL", text: "x", target: 150.5, account: "Acc" });
+});
+
+// ---- GET /zk/markets (Task 6) ----
+const mktInfo = (id, o = {}) => ({
+  id, maxLev: 3, maintBps: 1000, bandBps: 200, graceSlots: 150n, maxMarkAgeSlots: 150n, rangeWidthsBps: [1500, 2500, 4000],
+  maxNotional: 3_000_000_000n, tiers: [50_000_000n, 100_000_000n, 1_000_000_000n], openFee: 500_000n, closeFee: 250_000n,
+  markQ64: 5n * Q, markSlot: 1000n, currentSlot: 1030n, ...o,
+});
+
+test("T6: /zk/markets lists exactly ZK_MARKETS, with params and mark freshness from chain", async () => {
+  const asked = [];
+  const reads = new Map([["MKA", mktInfo(1, { maxLev: 5 })], ["MKB", mktInfo(4)], ["NOT_LISTED", mktInfo(9)]]);
+  const s = await setup({ markets: new Map([["MKA", "SOL"], ["MKB", "WIF"]]), fetchZkMarket: async (a) => { asked.push(a); return reads.get(a) ?? null; } });
+  try {
+    const r = await s.call("GET", "/zk/markets");
+    assert.equal(r.status, 200, "open to anyone: no sign-in");
+    assert.deepEqual(r.json.markets.map((m) => [m.id, m.coin, m.address]), [[1, "SOL", "MKA"], [4, "WIF", "MKB"]]);
+    assert.deepEqual(asked.sort(), ["MKA", "MKB"], "only listed markets are read");
+    const b = r.json.markets[1];
+    assert.equal(b.available, true);
+    assert.deepEqual(b.params, { maxLev: 3, maintBps: 1000, bandBps: 200, graceSlots: 150, maxMarkAgeSlots: 150, rangeWidthsBps: [1500, 2500, 4000], maxNotional: "3000000000", tiers: ["50000000", "100000000", "1000000000"], openFee: "500000", closeFee: "250000" });
+    assert.deepEqual(b.mark, { markQ64: String(5n * Q), markSlot: 1000, currentSlot: 1030, ageSlots: 30, ageSecs: 12, fresh: true });
+    assert.equal(r.json.markets[0].params.maxLev, 5);
+  } finally { s.close(); }
+});
+
+test("T6: a stale mark is reported not fresh; a mark never set is not fresh either", async () => {
+  const s = await setup({ markets: new Map([["MKA", "SOL"], ["MKB", "WIF"]]), fetchZkMarket: async (a) => (a === "MKA" ? mktInfo(1, { markSlot: 500n }) : mktInfo(4, { markSlot: 0n, markQ64: 0n })) });
+  try {
+    const m = (await s.call("GET", "/zk/markets")).json.markets;
+    assert.equal(m[0].mark.fresh, false);
+    assert.equal(m[0].mark.ageSlots, 530);
+    assert.equal(m[1].mark.fresh, false);
+  } finally { s.close(); }
+});
+
+test("T6: answers are cached for 10 s, then read again", async () => {
+  let n = 0;
+  const s = await setup({ fetchZkMarket: async () => { n++; return mktInfo(1); } });
+  try {
+    await s.call("GET", "/zk/markets"); await s.call("GET", "/zk/markets");
+    assert.equal(n, 1);
+    s.setNow(s.t + 9_000); await s.call("GET", "/zk/markets");
+    assert.equal(n, 1);
+    s.setNow(s.t + 10_001); await s.call("GET", "/zk/markets");
+    assert.equal(n, 2);
+  } finally { s.close(); }
+});
+
+test("T6: a failing or missing market read never fails the endpoint; that entry is unavailable and carries no error text", async () => {
+  const s = await setup({ markets: new Map([["MKA", "SOL"], ["MKB", "WIF"], ["MKC", "BONK"]]), fetchZkMarket: async (a) => { if (a === "MKA") throw new Error("rpc secret-url-xyz exploded"); if (a === "MKB") return null; return mktInfo(7); } });
+  try {
+    const r = await s.call("GET", "/zk/markets");
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.json.markets.map((m) => [m.coin, m.available]), [["SOL", false], ["WIF", false], ["BONK", true]]);
+    assert.ok(!r.text.includes("secret-url-xyz"));
+    assert.equal(r.json.markets[0].id, null);
+    assert.equal(r.json.markets[0].params, null);
+  } finally { s.close(); }
+  const s2 = await setup({});
+  try {
+    const r = await s2.call("GET", "/zk/markets");
+    assert.equal(r.status, 200, "no market reader injected: still lists, unavailable");
+    assert.deepEqual(r.json.markets.map((m) => m.available), [false]);
+  } finally { s2.close(); }
+  const s3 = await setup({ noZk: true });
+  try { assert.equal((await s3.call("GET", "/zk/markets")).status, 404, "no zk: the route does not exist"); } finally { s3.close(); }
+});
+
+test("T6: /zk/markets is GET only", async () => {
+  const s = await setup({ fetchZkMarket: async () => mktInfo(1) });
+  try { assert.equal((await s.call("POST", "/zk/markets", { body: {} })).status, 405); } finally { s.close(); }
+});
+
+test("T6: zkMarketReader decodes a ZkMarket and the current slot, refuses markets the program does not own", async () => {
+  const { zkMarketReader } = await import("../dist/social/zkchain.js");
+  const idl = JSON.parse(readFileSync(new URL("../../target/idl/ringside_zk_perps.json", import.meta.url), "utf8"));
+  const programId = Keypair.generate().publicKey;
+  const coder = new anchorPkg.BorshAccountsCoder({ ...idl, address: programId.toBase58() });
+  const types = new Map(idl.types.map((t) => [t.name, t]));
+  const fill = (ty) => {
+    if (ty === "pubkey") return Keypair.generate().publicKey;
+    if (ty === "bool") return false;
+    if (/^[ui](8|16|32)$/.test(ty)) return 0;
+    if (/^[ui](64|128)$/.test(ty)) return new anchorPkg.BN(0);
+    if (ty.array) return Array.from({ length: ty.array[1] }, () => fill(ty.array[0]));
+    if (ty.defined) { const d = types.get(ty.defined.name).type; return d.kind === "enum" ? { [d.variants.find((v) => !v.fields).name]: {} } : fillStruct(d); }
+    throw new Error(`type ${JSON.stringify(ty)}`);
+  };
+  const fillStruct = (d) => Object.fromEntries(d.fields.map((f) => [f.name, fill(f.type)]));
+  const BN = anchorPkg.BN;
+  const mkt = { ...fillStruct(types.get("ZkMarket").type), id: 4, mark_q64: new BN((5n * Q).toString()), mark_slot: new BN(900), max_mark_age_slots: new BN(150), grace_slots: new BN(150),
+    maint_bps: 1000, max_lev: 3, band_bps: 200, max_notional: new BN(3_000_000_000), range_widths_bps: [1500, 2500, 4000], tiers: [new BN(50_000_000), new BN(100_000_000), new BN(1_000_000_000)], open_fee: new BN(500_000), close_fee: new BN(250_000) };
+  const good = Keypair.generate().publicKey, foreign = Keypair.generate().publicKey;
+  const data = new Map([
+    [good.toBase58(), { owner: programId, data: await coder.encode("ZkMarket", mkt) }],
+    [foreign.toBase58(), { owner: Keypair.generate().publicKey, data: await coder.encode("ZkMarket", mkt) }],
+  ]);
+  const read = zkMarketReader({ rpcUrl: "http://unused.invalid", programId: programId.toBase58(), idl, connection: { getAccountInfo: async (k) => data.get(k.toBase58()) ?? null, getSlot: async () => 1000 } });
+  const m = await read(good.toBase58());
+  assert.deepEqual([m.id, m.maxLev, m.maintBps, m.bandBps, m.graceSlots, m.maxMarkAgeSlots, m.markSlot, m.currentSlot], [4, 3, 1000, 200, 150n, 150n, 900n, 1000n]);
+  assert.deepEqual(m.rangeWidthsBps, [1500, 2500, 4000]);
+  assert.deepEqual(m.tiers, [50_000_000n, 100_000_000n, 1_000_000_000n]);
+  assert.equal(m.markQ64, 5n * Q);
+  assert.equal(await read(foreign.toBase58()), null);
+  assert.equal(await read(Keypair.generate().publicKey.toBase58()), null);
 });

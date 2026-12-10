@@ -13,6 +13,7 @@
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PublicKey } from "@solana/web3.js";
+import { claimMessage, utcDay } from "./faucet-claim.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 
 export const CLAIM_USDC = 1000;
@@ -48,8 +49,8 @@ export class FaucetError extends Error {
   constructor(readonly code: string) { super(code); this.http = HTTP[code] ?? 500; }
 }
 
-export const claimMessage = (wallet: string, day: string) => `Ringside devnet faucet v1\nwallet: ${wallet}\nday: ${day}`;
-export const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+// The message and the day live in faucet-claim.ts (no node imports) so the browser page builds the very same message; re-exported here unchanged.
+export { claimMessage, utcDay };
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /** The signed day is acceptable if it is today (UTC), or yesterday during the first 5 minutes after midnight. */
