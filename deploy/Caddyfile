@@ -22,7 +22,8 @@
 		# policy below is enough for Lightweight Charts and the app. Whether Advanced Charts needs more (an iframe of its own, workers, eval) is untested until the
 		# library is on the droplet: after copying it, try the commented line below in place of the one under it and read the browser console for violations.
 		# Content-Security-Policy "default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https:; connect-src 'self' ws://localhost:* http://localhost; worker-src 'self' blob:; frame-src 'self'; child-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
-		Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' ws://localhost:* http://localhost; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
+		# "?" = set only if no handler set one: the ZK pilot handler sets its own CSP, which this block (deferred, outermost) would otherwise overwrite.
+		?Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' ws://localhost:* http://localhost; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
 		-Server
 	}
 
