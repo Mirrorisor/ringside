@@ -96,7 +96,7 @@ export interface SocialOptions {
    * ZK private-perps social features (src/social/zk.ts): PnL toggle, verified public positions, thesis posts. `fetchZkAccount` reads a ZkAccount (and
    * its market's mark) from chain; unset means the /zk routes do not exist (404).
    */
-  zk?: { fetchZkAccount: FetchZkAccount };
+  zk?: { fetchZkAccount: FetchZkAccount; /** market account address -> coin label: the only markets accepted (ZK_MARKETS) */ markets: ReadonlyMap<string, string> };
   /** Per-user limit on /zk writes (prefs, reveal, thesis). Default 30 per minute. */
   zkWriteRateLimit?: { windowMs: number; max: number } | false;
 }
@@ -156,7 +156,7 @@ export function createSocialServer(opts: SocialOptions): Server {
   const userRl = mk(opts.userRateLimit, { windowMs: 60_000, max: 120 });
   const paperWriteRl = mk(opts.paperWriteRateLimit, { windowMs: 60_000, max: 30 });
   const zkWriteRl = mk(opts.zkWriteRateLimit, { windowMs: 60_000, max: 30 });
-  const zk: ZkSocial | null = opts.zk ? createZkSocial({ store, fetchZkAccount: opts.zk.fetchZkAccount, now }) : null;
+  const zk: ZkSocial | null = opts.zk ? createZkSocial({ store, fetchZkAccount: opts.zk.fetchZkAccount, markets: opts.zk.markets, now }) : null;
   const ipOf = (req: IncomingMessage) => {
     const xff = opts.trustProxy ? String(req.headers["x-forwarded-for"] ?? "").split(",").pop()!.trim() : "";
     return clientKey(xff || req.socket.remoteAddress || "unknown");

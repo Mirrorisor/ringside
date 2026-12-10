@@ -26,6 +26,9 @@ import type { SocialStore, ZkPosition } from "./store.js";
 export const MAX_THESIS_CHARS = 500;
 export const FEED_POSITIONS = 50;
 export const FEED_THESES = 50;
+/** At most this many theses per wallet in any 24 hours. */
+export const THESES_PER_DAY = 10;
+const DAY_MS = 86_400_000;
 const FIELD_P = 21888242871839275222246405745257275088548364400416034343698204186575808495617n; // BN254 scalar field (same as src/zk/field.ts)
 const U64_MAX = (1n << 64n) - 1n;
 const MAX_PRICE = 1e12;
@@ -36,9 +39,9 @@ export type ZkStatus = "pendingOpen" | "open" | "pendingClose" | "closed" | "for
 /** What the chain reader returns for a `ZkAccount` and its market. Public fields only. `null` from the reader means no such account. */
 export interface ZkAccountView {
   owner: string;
-  /** The market account address, and its coin symbol (the pilot has one market: SOL). */
+  /** The market account address. The coin label is NOT taken from the reader: the server maps this address through its configured ZK_MARKETS list. */
   market: string;
-  coin: string;
+  coin?: string;
   /** The 32-byte on-chain commitment (big-endian field element): bytes or hex. */
   commitment: Uint8Array | number[] | string;
   entryQ64: bigint;
@@ -93,8 +96,9 @@ export interface ZkSocial {
   publicFeed(market: string | null): Promise<unknown>;
 }
 
-export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkAccount; now: () => number }): ZkSocial {
-  const { store, now } = o;
+/** `markets`: the markets this server accepts, market account address -> coin label (ZK_MARKETS). Any other market's accounts are rejected and never listed. */
+export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkAccount; markets: ReadonlyMap<string, string>; now: () => number }): ZkSocial {
+  const { store, now, markets } = o;
 
   /** Chain read with a safe failure: a generic 502 (the detail goes to the log, never the request). */
   async function readChain(account: string): Promise<ZkAccountView | null> {
@@ -144,16 +148,19 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
     // 2. The chain's view of the account.
     const v = await readChain(account);
     if (!v) throw new HttpError(404, "unknown_account", "No such position on chain.");
+    const coin = markets.get(v.market);
+    if (coin === undefined) throw new HttpError(400, "unknown_market", "That position is not in a market Ringside lists.");
     if (v.owner !== ctx.me) throw new HttpError(403, "not_owner", "This wallet does not own that position.");
     if (v.status === "pendingOpen" || v.entryQ64 <= 0n) throw new HttpError(409, "not_filled", "The position is not open yet.");
     // 3. The opening is the one the chain committed to.
     const { commitment } = await import("../zk/commit.js");
     let cm: bigint;
     try { cm = await commitment(posSecret, side, N, salt); } catch { throw new HttpError(500, "internal_error", "Internal error."); }
-    if (cm.toString(16).padStart(64, "0") !== hexOf(v.commitment)) throw bad("opening_mismatch", "That opening does not match the position on chain.");
+    const cmHex = cm.toString(16).padStart(64, "0");
+    if (cmHex !== hexOf(v.commitment)) throw bad("opening_mismatch", "That opening does not match the position on chain.");
 
-    store.addZkPosition({ account, owner: v.owner, market: v.market, coin: v.coin.toUpperCase(), side, N: N.toString(), entryQ64: v.entryQ64.toString(), tier: v.tierIndex, revealedAt: now() });
-    ctx.send(200, { ok: true, position: publicPosition(store.getZkPosition(account)!) });
+    store.addZkPosition({ account, owner: v.owner, market: v.market, coin, side, N: N.toString(), entryQ64: v.entryQ64.toString(), tier: v.tierIndex, revealedAt: now(), commitment: cmHex });
+    ctx.send(200, { ok: true, position: publicPosition(store.getZkPosition(account, cmHex)!) });
   }
 
   async function thesis(ctx: ZkRouteCtx) {
@@ -170,15 +177,20 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
       return v;
     };
     const target = price("target"), invalidation = price("invalidation");
-    let account: string | null = null;
+    let account: string | null = null, commitment: string | null = null;
     if (b.account !== undefined) {
       if (!isWallet(b.account)) throw bad("invalid_thesis", "Invalid account.");
-      const pos = store.getZkPosition(b.account);
+      // The row must match what is on chain NOW: an account that was closed and reopened is no longer the position that was made public.
+      const v = await viewOf(b.account);
+      const pos = v ? store.getZkPosition(b.account, hexOf(v.commitment)) : null;
       if (!pos || pos.owner !== ctx.me) throw bad("account_not_public", "You can only cite a position of yours that you have made public.");
       if (pos.coin !== coin) throw bad("coin_mismatch", "The thesis market must match the position's market.");
-      account = pos.account;
+      account = pos.account; commitment = pos.commitment;
     }
-    const id = store.addZkThesis({ wallet: ctx.me, coin, text, target, invalidation, account, createdAt: now() });
+    // Spam limits: a thesis needs a public position behind it, and a wallet posts at most THESES_PER_DAY a day.
+    if (store.countZkPositionsByOwner(ctx.me) < 1) throw new HttpError(403, "no_public_position", "Make a position public before posting a thesis.");
+    if (store.countZkThesesSince(ctx.me, now() - DAY_MS) >= THESES_PER_DAY) throw new HttpError(429, "thesis_limit", `You can post ${THESES_PER_DAY} theses a day. Try again later.`);
+    const id = store.addZkThesis({ wallet: ctx.me, coin, text, target, invalidation, account, createdAt: now(), commitment });
     ctx.send(200, { ok: true, id });
   }
 
@@ -200,9 +212,15 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
     }
     const shows = new Map<string, boolean>();
     const showPnl = (w: string) => { if (!shows.has(w)) shows.set(w, store.getZkShowPnl(w)); return shows.get(w)!; };
-    const positions = rows.map((r, i) => {
-      const base = publicPosition(r);
+    const positions = rows.flatMap((r, i) => {
       const v = views[i];
+      // A row is only shown while the chain still holds the position it was verified against: an account closed and reopened (same address, new
+      // commitment) or a market no longer listed is dropped, so an old public position is never attached to a new one.
+      if (v && (hexOf(v.commitment) !== r.commitment || !markets.has(v.market))) return [];
+      return [feedRow(r, v)];
+    });
+    function feedRow(r: ZkPosition, v: ZkAccountView | null | undefined) {
+      const base = publicPosition(r);
       if (!v) return { ...base, status: "unknown", pnlHidden: false };
       const N = BigInt(r.N), E = BigInt(r.entryQ64);
       const settled = v.status === "closed" || v.status === "forfeited" || v.status === "done";
@@ -211,8 +229,20 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
       }
       const show = showPnl(r.owner);
       return { ...base, status: v.status, pnlHidden: !show, ...(show && v.closeMarkQ64 > 0n ? { closedPnl: quantoPnl(r.side, N, E, v.closeMarkQ64).toString() } : {}) };
+    }
+    const theses = store.listZkTheses(coin, FEED_THESES);
+    const cited = new Map<string, ZkAccountView | null | undefined>();
+    const accts = [...new Set(theses.map((t) => t.account).filter((a): a is string => !!a))];
+    for (let i = 0; i < accts.length; i += FETCH_BATCH) {
+      await Promise.all(accts.slice(i, i + FETCH_BATCH).map(async (a) => { cited.set(a, await viewOf(a).catch(() => undefined)); }));
+    }
+    // A thesis stays, but its citation is hidden unless the cited account still holds the commitment that was public when it was posted.
+    const out = theses.map(({ commitment, ...t }) => {
+      if (!t.account) return t;
+      const v = cited.get(t.account);
+      return v && commitment !== null && hexOf(v.commitment) === commitment ? t : { ...t, account: null };
     });
-    return { positions, theses: store.listZkTheses(coin, FEED_THESES) };
+    return { positions, theses: out };
   }
 
   return {

@@ -42,7 +42,7 @@ async function setup(opts = {}) {
   const server = createSocialServer({
     store, secret: SECRET, domain: DOMAIN, now: () => t,
     ipRateLimit: false, authRateLimit: false, userRateLimit: false,
-    zk: opts.noZk ? undefined : { fetchZkAccount: async (a) => { fetchLog.push(a); if (opts.fetchThrows) throw new Error("rpc exploded"); return chain.get(a) ?? null; } },
+    zk: opts.noZk ? undefined : { markets: opts.markets ?? new Map([["MarketKey1", "SOL"]]), fetchZkAccount: async (a) => { fetchLog.push(a); if (opts.fetchThrows) throw new Error("rpc exploded"); return chain.get(a) ?? null; } },
     ...opts.server,
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -78,7 +78,14 @@ async function setup(opts = {}) {
     account, posSecret: String(o.posSecret ?? POS_SECRET), side: o.side ?? 0, N: String(o.N ?? N), salt: String(o.salt ?? SALT),
     signature: b58(signer.signMsg(o.message ?? revealMsg(account, signer.wallet))),
   });
-  return { store, chain, fetchLog, call, login, putAccount, revealBody, close: () => { server.closeAllConnections(); server.close(); store.close(); } };
+  /** Logs a user in and makes one position of theirs public (so they may post theses). */
+  const publicUser = async () => {
+    const u = await login();
+    const account = await putAccount(u);
+    assert.equal((await call("POST", "/zk/reveal", { token: u.token, body: revealBody(account, u) })).status, 200);
+    return { ...u, account };
+  };
+  return { store, chain, fetchLog, call, login, publicUser, putAccount, revealBody, close: () => { server.closeAllConnections(); server.close(); store.close(); } };
 }
 const code = (r) => r.json?.error?.code;
 
@@ -223,7 +230,7 @@ test("reveal is permanent: no delete route, and the table refuses deletes", asyn
 test("thesis over 500 characters is rejected (counted by code points)", async () => {
   const s = await setup();
   try {
-    const u = await s.login();
+    const u = await s.publicUser();
     const post = (text, extra = {}) => s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "SOL", text, ...extra } });
     assert.equal((await post("a".repeat(500))).status, 200);
     assert.equal(code(await post("a".repeat(501))), "invalid_thesis");
@@ -263,7 +270,7 @@ test("thesis naming an unrevealed account is rejected; a revealed one of the sam
 test("theses list newest first and filter by market", async () => {
   const s = await setup();
   try {
-    const u = await s.login();
+    const u = await s.publicUser();
     for (const [coin, text] of [["SOL", "one"], ["BTC", "two"], ["SOL", "three"]]) await s.call("POST", "/zk/thesis", { token: u.token, body: { coin, text } });
     assert.deepEqual((await s.call("GET", "/zk/public?market=SOL")).json.theses.map((t) => t.text), ["three", "one"]);
     assert.deepEqual((await s.call("GET", "/zk/public")).json.theses.map((t) => t.text), ["three", "two", "one"]);
@@ -316,10 +323,10 @@ test("without the zk dependency the routes do not exist; a failing chain gives a
 test("posting routes are rate limited", async () => {
   const s = await setup({ server: { zkWriteRateLimit: { windowMs: 60_000, max: 3 } } });
   try {
-    const u = await s.login();
+    const u = await s.publicUser(); // the reveal above is one write; the limit is 3 per minute for this user
     const out = [];
-    for (let i = 0; i < 5; i++) out.push((await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "SOL", text: `t${i}` } })).status);
-    assert.deepEqual(out, [200, 200, 200, 429, 429]);
+    for (let i = 0; i < 4; i++) out.push((await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "SOL", text: `t${i}` } })).status);
+    assert.deepEqual(out, [200, 200, 429, 429]);
   } finally { s.close(); }
 });
 
@@ -360,6 +367,128 @@ test("nothing secret is logged (server log capture, success and error paths)", a
   assert.ok(!all.includes("0x" + SENTINEL_SECRET.toString(16)));
 });
 
+test("I1: an account of a market that is not in ZK_MARKETS is rejected, and the coin label comes from the list", async () => {
+  const s = await setup({ markets: new Map([["MarketKey1", "BTC"]]) });
+  try {
+    const u = await s.login();
+    const rogue = await s.putAccount(u, { view: { market: "AttackerMarket", coin: "SOL" } });
+    const r = await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(rogue, u) });
+    assert.equal(r.status, 400, r.text);
+    assert.equal(code(r), "unknown_market");
+    assert.equal((await s.call("GET", "/zk/public")).json.positions.length, 0);
+    // a listed market is accepted and labelled from the list (the reader's own "SOL" is ignored)
+    const ok = await s.putAccount(u, { view: { coin: "SOL" } });
+    assert.equal((await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(ok, u) })).json.position.coin, "BTC");
+    assert.equal((await s.call("GET", "/zk/public?market=SOL")).json.positions.length, 0, "never listed as SOL");
+    assert.equal((await s.call("GET", "/zk/public?market=BTC")).json.positions.length, 1);
+  } finally { s.close(); }
+});
+
+test("C2: a reopened account (same address, new commitment) is not shown as the old public position, and cannot be cited", async () => {
+  const s = await setup();
+  try {
+    const u = await s.publicUser();
+    const post = (extra) => s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "SOL", text: "my thesis", ...extra } });
+    assert.equal((await post({ account: u.account })).status, 200);
+    assert.equal((await s.call("GET", "/zk/public")).json.positions.length, 1);
+    assert.equal((await s.call("GET", "/zk/public")).json.theses[0].account, u.account);
+    // closed and reopened at the same address with a different opening
+    const cm2 = await commitment(POS_SECRET + 1n, 1, N + 5n, SALT + 1n);
+    s.chain.get(u.account).commitment = be32(cm2);
+    const feed = (await s.call("GET", "/zk/public")).json;
+    assert.equal(feed.positions.length, 0, "the old row is stale");
+    assert.equal(feed.theses.length, 1, "the thesis stays");
+    assert.equal(feed.theses[0].account, null, "but its citation is hidden");
+    assert.ok(!JSON.stringify(feed).includes("commitment"));
+    assert.equal(code(await post({ account: u.account })), "account_not_public", "cannot cite the reopened account");
+    // revealing the new opening stores a second row; the old one stays hidden
+    const r = await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(u.account, u, { posSecret: POS_SECRET + 1n, side: 1, N: N + 5n, salt: SALT + 1n }) });
+    assert.equal(r.status, 200, r.text);
+    const f2 = (await s.call("GET", "/zk/public")).json.positions;
+    assert.equal(f2.length, 1);
+    assert.equal(f2[0].side, 1);
+    assert.equal(f2[0].N, String(N + 5n));
+    assert.equal(s.store.database.prepare("SELECT COUNT(*) AS c FROM zk_positions").get().c, 2);
+  } finally { s.close(); }
+});
+
+test("M2: a thesis needs a revealed position, and a wallet gets 10 a day", async () => {
+  let t = Date.now();
+  const s = await setup({ server: { zkWriteRateLimit: false, now: () => t } });
+  try {
+    const u = await s.login();
+    const post = () => s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "SOL", text: "hello" } });
+    assert.equal(code(await post()), "no_public_position");
+    const acct = await s.putAccount(u);
+    await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(acct, u) });
+    for (let i = 0; i < 10; i++) assert.equal((await post()).status, 200, `post ${i}`);
+    const r = await post();
+    assert.equal(r.status, 429);
+    assert.equal(code(r), "thesis_limit");
+    t += 86_400_000 + 1;
+    assert.equal((await post()).status, 200, "a day later the cap has reset");
+  } finally { s.close(); }
+});
+
+// ---- C1: ZK startup never takes the service down ----
+import { spawn } from "node:child_process";
+import { createServer } from "node:net";
+import { startZk, parseZkMarkets } from "../dist/social/zkchain.js";
+
+test("C1: startZk is off unless ZK_ENABLED=1, and any failure is one fixed warning, not a throw", async () => {
+  const kp = Keypair.generate().publicKey.toBase58(), mk = Keypair.generate().publicKey.toBase58();
+  const idlPath = new URL("../../target/idl/ringside_zk_perps.json", import.meta.url).pathname;
+  const base = { ZK_RPC_URL: "https://rpc.example/?api-key=SECRETKEY", ZK_PROGRAM_ID: kp, ZK_MARKETS: `${mk}:sol`, ZK_IDL_PATH: idlPath };
+  const warns = [];
+  const w = (l) => warns.push(l);
+  assert.equal(await startZk({ ...base }, w), null, "ZK_ENABLED unset: off");
+  assert.equal(await startZk({ ...base, ZK_ENABLED: "0" }, w), null);
+  assert.equal(warns.length, 0, "off is silent");
+  for (const bad of [{ ZK_IDL_PATH: "/does/not/exist.json" }, { ZK_MARKETS: "" }, { ZK_MARKETS: "nonsense" }, { ZK_PROGRAM_ID: "not-a-key" }, { ZK_RPC_URL: "" }]) {
+    warns.length = 0;
+    assert.equal(await startZk({ ...base, ZK_ENABLED: "1", ...bad }, w), null, JSON.stringify(bad));
+    assert.equal(warns.length, 1);
+    assert.ok(!warns[0].includes("SECRETKEY") && !warns[0].includes("/does/not"), warns[0]);
+  }
+  // program missing on the RPC
+  warns.length = 0;
+  assert.equal(await startZk({ ...base, ZK_ENABLED: "1" }, w, { getAccountInfo: async () => null }), null);
+  assert.equal(warns.length, 1);
+  // everything good
+  const ok = await startZk({ ...base, ZK_ENABLED: "1" }, w, { getAccountInfo: async () => ({ executable: true }) });
+  assert.ok(ok);
+  assert.deepEqual([...ok.markets], [[mk, "SOL"]]);
+  assert.deepEqual([...parseZkMarkets(`${mk}:a, ${kp}:B`).values()], ["A", "B"]);
+});
+
+test("C1: social/main.js starts and serves existing routes with ZK vars set but the IDL missing; /zk is disabled", async () => {
+  const port = await new Promise((r) => { const sv = createServer(); sv.listen(0, "127.0.0.1", () => { const p = sv.address().port; sv.close(() => r(p)); }); });
+  const kp = Keypair.generate().publicKey.toBase58(), mk = Keypair.generate().publicKey.toBase58();
+  const child = spawn(process.execPath, ["dist/social/main.js"], {
+    cwd: new URL("..", import.meta.url).pathname,
+    env: { PATH: process.env.PATH, SESSION_SECRET: "s".repeat(40), SOCIAL_DOMAIN: DOMAIN, SOCIAL_PORT: String(port), SOCIAL_DB: ":memory:", PAPER_ENABLED: "0",
+      ZK_ENABLED: "1", ZK_RPC_URL: "http://127.0.0.1:9/?key=PRIVATEKEY", ZK_PROGRAM_ID: kp, ZK_MARKETS: `${mk}:SOL`, ZK_IDL_PATH: "/nonexistent/idl.json" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let out = "";
+  child.stdout.on("data", (d) => { out += d; });
+  child.stderr.on("data", (d) => { out += d; });
+  let exited = null;
+  child.on("exit", (c) => { exited = c; });
+  try {
+    let health = null;
+    for (let i = 0; i < 100 && health === null && exited === null; i++) {
+      try { health = await fetch(`http://127.0.0.1:${port}/health`); } catch { await new Promise((r) => setTimeout(r, 100)); }
+    }
+    assert.ok(health, `server did not start (exit ${exited}): ${out}`);
+    assert.equal(health.status, 200);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/zk/public`)).status, 404, "ZK routes are disabled");
+    assert.equal((await fetch(`http://127.0.0.1:${port}/auth/nonce`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ wallet: newAccount() }) })).status, 200, "sign-in still works");
+    assert.equal((out.match(/zk disabled/g) ?? []).length, 1, out);
+    assert.ok(!out.includes("PRIVATEKEY"), out);
+  } finally { child.kill(); }
+});
+
 // ---- production chain reader (zkchain.ts), against a fake connection and real IDL-encoded account bytes ----
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -393,11 +522,10 @@ test("zkChainReader decodes a ZkAccount and its market, and refuses accounts the
     [foreignKey.toBase58(), { owner: Keypair.generate().publicKey, data: await coder.encode("ZkAccount", acct) }],
     [marketKey.toBase58(), { owner: programId, data: await coder.encode("ZkMarket", mkt) }],
   ]);
-  const read = zkChainReader({ rpcUrl: "http://unused.invalid", programId: programId.toBase58(), idl, coin: "sol", connection: { getAccountInfo: async (k) => data.get(k.toBase58()) ?? null } });
+  const read = zkChainReader({ rpcUrl: "http://unused.invalid", programId: programId.toBase58(), idl, connection: { getAccountInfo: async (k) => data.get(k.toBase58()) ?? null } });
   const v = await read(acctKey.toBase58());
   assert.equal(v.owner, owner.toBase58());
   assert.equal(v.market, marketKey.toBase58());
-  assert.equal(v.coin, "SOL");
   assert.equal(v.status, "open");
   assert.equal(v.tierIndex, 2);
   assert.equal(v.entryQ64, 100n * Q);

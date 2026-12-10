@@ -16,8 +16,9 @@
  *   SOCIAL_INTERNAL_SECRET    at least 32 bytes, different from SESSION_SECRET; enables the loopback-only /internal/copy/* routes
  *                             that the separate copy process uses as its SocialPort (unset: those routes answer 404)
  *   SOCIAL_TRUST_PROXY=1      key clients by the last X-Forwarded-For entry
- *   ZK_RPC_URL + ZK_PROGRAM_ID  enable the /zk routes (PnL toggle, public positions, theses): the RPC the server reads ZkAccounts from, and the program
- *                             (ZK_IDL_PATH: default ../target/idl/ringside_zk_perps.json; ZK_COIN: default SOL). Both unset: no /zk routes.
+ *   ZK_ENABLED=1              enable the /zk routes (PnL toggle, public positions, theses). Needs ZK_RPC_URL, ZK_PROGRAM_ID, ZK_MARKETS
+ *                             (comma list of <marketPubkey>:<COIN>, the only markets accepted) and the IDL (ZK_IDL_PATH, default ../target/idl/ringside_zk_perps.json).
+ *                             Any problem logs one warning and leaves /zk disabled (404); the rest of the service always starts. Keep these in deploy/zk.env.
  *   ZK_WRITE_RATE_LIMIT       /zk writes per user per minute (default 30; 0 disables)
  *   PAPER_ENABLED=0           turn the paper-perps simulation off (default on); its other variables (PAPER_*) are listed in src/paper/setup.ts
  */
@@ -53,14 +54,17 @@ let paper: Awaited<ReturnType<typeof import("../paper/setup.js").startPaper>> | 
 if (process.env.PAPER_ENABLED !== "0") {
   try { paper = await (await import("../paper/setup.js")).startPaper(store); stopPaper = paper.stop; } catch (e) { console.error(`[paper] not started: ${(e as Error).message}`); }
 }
-const zkReader = (await import("./zkchain.js")).zkChainFromEnv(process.env);
+// ZK routes are optional and must never stop the service: startZk returns null (one warning) on any problem.
+let zkStart: Awaited<ReturnType<typeof import("./zkchain.js").startZk>> = null;
+try { zkStart = await (await import("./zkchain.js")).startZk(process.env); }
+catch { console.warn("[social] zk disabled: could not start the ZK routes (load); the rest of the service is unaffected"); }
 const { createGrowth, growthEnv } = await import("../growth/routes.js");
 const server = createSocialServer({
   paper: paper?.handler,
   growth: createGrowth({ store, secret, domain, ...growthEnv(process.env), minTrades: paper?.service.cfg.leaderboardMinTrades,
     season: paper ? { startSec: paper.service.cfg.seasonStartSec, days: paper.service.cfg.seasonDays } : undefined }),
   store, secret, domain,
-  zk: zkReader ? { fetchZkAccount: zkReader } : undefined,
+  zk: zkStart ?? undefined,
   zkWriteRateLimit: limit("ZK_WRITE_RATE_LIMIT", 30),
   corsOrigins: (process.env.SOCIAL_CORS_ORIGIN ?? "").split(",").map((s) => s.trim()).filter(Boolean),
   maxTradeLamports: Math.round(num("SOCIAL_MAX_TRADE_SOL", 5) * LAMPORTS_PER_SOL),
