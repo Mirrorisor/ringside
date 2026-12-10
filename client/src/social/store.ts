@@ -20,6 +20,12 @@ export interface Profile { wallet: string; displayName: string; bio: string; ava
 export type FollowResult = "ok" | "limit" | "self";
 export interface StoredNotification { seq: number; intent: CopyIntent }
 
+/** A publicly revealed ZK position: public fields only (the opening's secret and salt are verified, then dropped). Bigints are decimal strings. */
+export interface ZkPosition { account: string; owner: string; market: string; coin: string; side: number; N: string; entryQ64: string; tier: number; revealedAt: number }
+export interface ZkThesis { id: number; wallet: string; coin: string; text: string; target: number | null; invalidation: number | null; account: string | null; createdAt: number }
+interface ZkRow { account: string; owner: string; market: string; coin: string; side: number; n: string; entry_q64: string; tier: number; revealed_at: number }
+const zkPos = (r: ZkRow): ZkPosition => ({ account: r.account, owner: r.owner, market: r.market, coin: r.coin, side: r.side, N: r.n, entryQ64: r.entry_q64, tier: r.tier, revealedAt: r.revealed_at });
+
 export class SocialStore implements SocialPort, RevocationPort {
   private db: DatabaseSync;
   private listeners = new Set<(follower: string, n: StoredNotification) => void>();
@@ -39,6 +45,14 @@ export class SocialStore implements SocialPort, RevocationPort {
       CREATE INDEX IF NOT EXISTS copy_leader ON copy_settings (leader, enabled);
       CREATE TABLE IF NOT EXISTS notifications (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, follower TEXT NOT NULL, json TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS notif_follower ON notifications (follower, seq);
+      CREATE TABLE IF NOT EXISTS zk_prefs (wallet TEXT PRIMARY KEY, show_pnl INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS zk_positions (seq INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, market TEXT NOT NULL, coin TEXT NOT NULL,
+        side INTEGER NOT NULL, n TEXT NOT NULL, entry_q64 TEXT NOT NULL, tier INTEGER NOT NULL, revealed_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS zk_positions_coin ON zk_positions (coin, seq);
+      CREATE INDEX IF NOT EXISTS zk_positions_owner ON zk_positions (owner);
+      CREATE TRIGGER IF NOT EXISTS zk_positions_no_delete BEFORE DELETE ON zk_positions BEGIN SELECT RAISE(ABORT, 'a public reveal is permanent'); END;
+      CREATE TABLE IF NOT EXISTS zk_theses (id INTEGER PRIMARY KEY AUTOINCREMENT, wallet TEXT NOT NULL, coin TEXT NOT NULL, text TEXT NOT NULL, target REAL, invalidation REAL, account TEXT, created_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS zk_theses_coin ON zk_theses (coin, id);
     `);
     const cols = (this.db.prepare("PRAGMA table_info(nonces)").all() as { name: string }[]).map((c) => c.name);
     if (!cols.includes("issued_at")) this.db.exec("ALTER TABLE nonces ADD COLUMN issued_at INTEGER NOT NULL DEFAULT 0");
@@ -221,6 +235,45 @@ export class SocialStore implements SocialPort, RevocationPort {
     const rows = this.db.prepare(`SELECT c.json FROM copy_settings c JOIN follows f ON f.follower = c.follower AND f.leader = c.leader
       WHERE c.leader = ? AND c.enabled = 1 ORDER BY c.follower`).all(leader) as { json: string }[];
     return rows.map((r) => JSON.parse(r.json) as CopySettings);
+  }
+
+  // ---- zk social (src/social/zk.ts) ----
+  /** Whether the wallet shows its closed-trade PnL publicly. Off unless the wallet turned it on. */
+  getZkShowPnl(wallet: string): boolean {
+    return !!(this.db.prepare("SELECT show_pnl FROM zk_prefs WHERE wallet = ?").get(wallet) as { show_pnl: number } | undefined)?.show_pnl;
+  }
+  setZkShowPnl(wallet: string, on: boolean) {
+    this.db.prepare("INSERT INTO zk_prefs (wallet, show_pnl) VALUES (?, ?) ON CONFLICT (wallet) DO UPDATE SET show_pnl = excluded.show_pnl").run(wallet, on ? 1 : 0);
+  }
+
+  /** Stores a revealed position. Never the secret or the salt. Idempotent per account (the first reveal stands). There is no delete. */
+  addZkPosition(p: ZkPosition): void {
+    this.db.prepare("INSERT OR IGNORE INTO zk_positions (account, owner, market, coin, side, n, entry_q64, tier, revealed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(p.account, p.owner, p.market, p.coin, p.side, p.N, p.entryQ64, p.tier, p.revealedAt);
+  }
+  getZkPosition(account: string): ZkPosition | null {
+    const r = this.db.prepare("SELECT * FROM zk_positions WHERE account = ?").get(account) as ZkRow | undefined;
+    return r ? zkPos(r) : null;
+  }
+  /** Newest first. */
+  listZkPositions(coin: string | null, limit: number): ZkPosition[] {
+    const rows = (coin === null
+      ? this.db.prepare("SELECT * FROM zk_positions ORDER BY seq DESC LIMIT ?").all(limit)
+      : this.db.prepare("SELECT * FROM zk_positions WHERE coin = ? ORDER BY seq DESC LIMIT ?").all(coin, limit)) as unknown as ZkRow[];
+    return rows.map(zkPos);
+  }
+
+  addZkThesis(t: Omit<ZkThesis, "id">): number {
+    const r = this.db.prepare("INSERT INTO zk_theses (wallet, coin, text, target, invalidation, account, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id")
+      .get(t.wallet, t.coin, t.text, t.target, t.invalidation, t.account, t.createdAt) as { id: number };
+    return Number(r.id);
+  }
+  /** Newest first. */
+  listZkTheses(coin: string | null, limit: number): ZkThesis[] {
+    const rows = (coin === null
+      ? this.db.prepare("SELECT * FROM zk_theses ORDER BY id DESC LIMIT ?").all(limit)
+      : this.db.prepare("SELECT * FROM zk_theses WHERE coin = ? ORDER BY id DESC LIMIT ?").all(coin, limit)) as unknown as { id: number; wallet: string; coin: string; text: string; target: number | null; invalidation: number | null; account: string | null; created_at: number }[];
+    return rows.map((r) => ({ id: r.id, wallet: r.wallet, coin: r.coin, text: r.text, target: r.target, invalidation: r.invalidation, account: r.account, createdAt: r.created_at }));
   }
 
   // ---- notifications ----

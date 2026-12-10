@@ -7,7 +7,7 @@ export const COPY = {
   keys: "The proving keys are DEV keys from a single-contributor setup. Do not trust them with anything of value.",
   publicList: [
     "What is public: your collateral tier, the entry and exit times, your price range, and your settled PnL on chain.",
-    "What stays private: your side (long or short), your size, and your salt. Proofs are made on this device only.",
+    "What stays private: your side and size. Proofs are made on this device only.",
   ],
   lp: "Ringside's capital is the LP: you trade against it, not against other traders.",
   admin: "The admin controls the devnet price. It is set by a bot from Hyperliquid mid prices and is not an oracle.",
@@ -18,7 +18,18 @@ export const COPY = {
   lateClaim: "Forfeited. You can still claim what is left before the window ends, but a penalty comes off the claim.",
   notConfigured: "The private pilot is not configured on this build. Set VITE_ZK_PROGRAM_ID, VITE_ZK_RPC and VITE_ZK_MARKET to enable it.",
   noWallet: "No Solana wallet found. Install one that supports message signing (Phantom, Backpack, Solflare), then reload.",
-  proving: "Proving on this device. This can take up to a minute. Keep this tab open.",
+  proving: "Making your proof on this device…",
+  socialNote: "Optional: make a position public and post a thesis. Making a position public is permanent.",
+  socialSignIn: "Sign in to Ringside's social service to post or make a position public. This signature costs nothing and sends no transaction.",
+  socialNotConfigured: "The social service is not reachable from this page, so public positions and theses are unavailable.",
+  pnlToggle: "Show my settled PnL publicly",
+  pnlToggleHelp: "Off by default. When on, the PnL of your closed public positions is shown next to them. Open positions always show a live PnL computed from the public mark.",
+  revealWarning: "Making this position public is permanent and cannot be undone. Everyone will see its side, size, entry price and collateral tier, linked to your wallet, for as long as Ringside's service runs. To prove the position is yours, this device sends that one position's secret, side, size and salt to Ringside's server once; the server checks them against the chain and keeps only the public fields. Your other positions stay private.",
+  revealConfirm: "Yes, make this position public forever",
+  revealCancel: "Cancel, keep it private",
+  thesisNote: "Theses are public and show your wallet address. You can only cite a position that you have made public.",
+  feedEmpty: "No public positions or theses for this market yet.",
+  pnlHiddenByOwner: "PnL hidden by its owner",
 } as const;
 
 /** Every statement the page must make plainly (Global Constraints). */

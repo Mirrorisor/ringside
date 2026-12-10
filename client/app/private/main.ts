@@ -14,6 +14,8 @@ import {
 import idl from "../../../target/idl/ringside_zk_perps.json";
 import { initialState, openPreview, positionView, reduce, type ChainAccount, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount } from "./view";
+import { COPY } from "../../src/zk/page/copy";
+import { createSocialApi, initialSocial, reduceSocial, type SocialEvent, type SocialState } from "../../src/zk/page/social";
 
 const CLUSTER = "devnet" as const;
 const CHAIN = "solana:devnet";
@@ -27,6 +29,12 @@ const cfg = { programId: (import.meta.env.VITE_ZK_PROGRAM_ID ?? "").trim() as st
 const missing = (["VITE_ZK_PROGRAM_ID", "VITE_ZK_RPC", "VITE_ZK_MARKET"] as const).filter((k) => !cfg[{ VITE_ZK_PROGRAM_ID: "programId", VITE_ZK_RPC: "rpc", VITE_ZK_MARKET: "market" }[k] as keyof typeof cfg]);
 let programId: PublicKey | null = null;
 try { if (cfg.programId) programId = new PublicKey(cfg.programId); } catch { missing.push("VITE_ZK_PROGRAM_ID"); }
+// Social service (public positions, theses). Same-origin /social by default; VITE_ZK_SOCIAL overrides; "off" disables the social sections.
+// @ts-ignore Vite replaces this literal expression at build time
+const socialCfg = ((import.meta.env.VITE_ZK_SOCIAL ?? "") as string).trim();
+const socialBase = socialCfg === "off" ? "" : (socialCfg || `${location.origin}/social`).replace(/\/+$/, "");
+// @ts-ignore Vite replaces this literal expression at build time
+const coin = (((import.meta.env.VITE_ZK_COIN ?? "") as string).trim() || "SOL").toUpperCase();
 const marketId = Number(cfg.market);
 if (cfg.market && !Number.isInteger(marketId)) missing.push("VITE_ZK_MARKET");
 const configured = missing.length === 0 && programId !== null;
@@ -34,8 +42,10 @@ const configured = missing.length === 0 && programId !== null;
 let state: State = initialState({ ok: configured, missing: [...new Set(missing)] });
 const render = mount(document.getElementById("app")!);
 let walletLabel = "";
+let social: SocialState = initialSocial();
 const dispatch = (e: PageEvent) => { state = reduce(state, e); paint(); };
-const paint = () => render(state, handlers, walletLabel);
+const sdispatch = (e: SocialEvent) => { social = reduceSocial(social, e); paint(); };
+const paint = () => render(state, handlers, walletLabel, { enabled: socialBase !== "" && configured, state: social, coin });
 
 // ---- wallet (Wallet Standard, as in paperonly.ts / main.ts) -------------------------------------------------------------------
 type StdAccount = { address: string; publicKey: Uint8Array };
@@ -202,7 +212,7 @@ async function doOpen() {
     await send(await requestOpenIx(p, { marketId, owner, accountId, ownerUsdc: usdc, commitment: be32(cm), tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo }));
   });
 }
-const COPY_PROVING = "Proving on this device. This can take up to a minute. Keep this tab open.";
+const COPY_PROVING = COPY.proving;
 
 const tried = new Map<string, number>(); // account -> last auto-refresh attempt (ms), so a failing refresh does not spin
 async function doRefresh(account: string, manual: boolean) {
@@ -286,6 +296,57 @@ async function doReclaim(account: string) {
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
+// ---- social (optional: public positions, PnL toggle, theses) ---------------------------------------------------------------------
+// The session token lives in the api object (memory only). A position's secret is read from `keys` and passed to `social.reveal` only from
+// `doReveal`, which only the in-page confirm button calls.
+const socialApi = createSocialApi({
+  base: socialBase,
+  sign: async (message) => {
+    if (!external) throw new Error("Connect a wallet first.");
+    const [{ signature }] = await external.wallet.features["solana:signMessage"].signMessage({ account: external.account, message: new TextEncoder().encode(message) });
+    return signature as Uint8Array;
+  },
+});
+const socialMsg = (e: unknown) => String((e as Error)?.message ?? e).split("\n")[0].slice(0, 240);
+
+async function refreshFeed() {
+  if (!socialBase || !configured) return;
+  try { sdispatch({ type: "feed", feed: await socialApi.feed(coin) }); } catch { /* the feed is optional; keep the last one */ }
+}
+async function socialSignIn(): Promise<boolean> {
+  if (!external) return false;
+  if (socialApi.signedIn) return true;
+  sdispatch({ type: "session", session: "signing" });
+  try {
+    await socialApi.signIn(external.account.address);
+    sdispatch({ type: "prefs", showPnl: await socialApi.prefs() });
+    sdispatch({ type: "session", session: "ready" });
+    return true;
+  } catch (e) { sdispatch({ type: "session", session: "none" }); sdispatch({ type: "error", message: socialMsg(e) }); return false; }
+}
+async function setShowPnl(on: boolean) {
+  try { sdispatch({ type: "prefs", showPnl: await socialApi.setShowPnl(on) }); }
+  catch (e) { sdispatch({ type: "prefs", showPnl: social.showPnl }); sdispatch({ type: "error", message: socialMsg(e) }); }
+}
+/** Called only by the confirm button. Derives this one position's opening, signs the reveal message and sends it. */
+async function doReveal(account: string) {
+  const pos = state.positions.find((p) => p.account === account);
+  if (!pos || !keys || !external || social.busy || social.confirm !== account) return;
+  sdispatch({ type: "busy", label: "Making it public…" });
+  try {
+    if (!(await socialSignIn())) { sdispatch({ type: "busy", label: null }); return; }
+    const { posSecret, salt } = await positionSecrets(keys.masterSecret, new PublicKey(account));
+    await socialApi.reveal(external.account.address, { account, posSecret, side: pos.side === 1 ? 1 : 0, N: pos.N, salt });
+    sdispatch({ type: "revealed", account });
+    await refreshFeed();
+  } catch (e) { sdispatch({ type: "error", message: socialMsg(e) }); }
+}
+async function postThesis(body: { coin: string; text: string; target?: number; invalidation?: number; account?: string }) {
+  sdispatch({ type: "busy", label: "Posting…" });
+  try { await socialApi.thesis(body); sdispatch({ type: "busy", label: null }); sdispatch({ type: "notice", message: "Thesis posted." }); await refreshFeed(); }
+  catch (e) { sdispatch({ type: "error", message: socialMsg(e) }); }
+}
+
 // ---- session --------------------------------------------------------------------------------------------------------------------
 async function connect() {
   if (!configured) return;
@@ -320,6 +381,7 @@ async function signIn() {
 function disconnect() {
   external = null; keys = null; program = null; connection = null; walletLabel = "";
   commitmentOk.clear(); fileCache.clear(); tried.clear();
+  socialApi.signOut(); social = reduceSocial(social, { type: "reset" });
   void terminateProver();
   dispatch({ type: "disconnect" });
 }
@@ -334,7 +396,15 @@ const handlers = {
   refresh: (a: string) => void doRefresh(a, true),
   settle: (a: string) => void doSettle(a),
   reclaim: (a: string) => void doReclaim(a),
+  socialSignIn: () => void socialSignIn(),
+  setShowPnl: (on: boolean) => void setShowPnl(on),
+  askReveal: (a: string) => sdispatch({ type: "ask-reveal", account: a }),
+  cancelReveal: () => sdispatch({ type: "cancel-reveal" }),
+  confirmReveal: (a: string) => void doReveal(a),
+  postThesis: (b: { coin: string; text: string; target?: number; invalidation?: number; account?: string }) => void postThesis(b),
 };
 
 paint();
+void refreshFeed();
 setInterval(() => void poll(), POLL_MS);
+setInterval(() => void refreshFeed(), 15_000);

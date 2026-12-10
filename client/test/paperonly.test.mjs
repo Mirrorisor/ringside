@@ -56,7 +56,7 @@ test("paper-only build output contains no zk pilot code", { timeout: 300_000 }, 
     assert.ok(files.some((f) => f.endsWith("index.html")), "the paper-only build produced its page");
     assert.ok(!existsSync(join(out, "private.html")), "private.html is not an entry of a paper-only build");
     assert.ok(!existsSync(join(out, "zk")), "no proving files (wasm / zkey) in a paper-only build");
-    const markers = ["Ringside private positions v1", "ringside-zk-master", "ringside-zk-memo", "groth16", "zkmarket", "ringside_zk_perps", "Private positions"];
+    const markers = ["Ringside private positions v1", "ringside-zk-master", "ringside-zk-memo", "groth16", "zkmarket", "ringside_zk_perps", "Private positions", "Ringside reveal v1", "Make this position public"];
     for (const f of files.filter((x) => /\.(js|html|css|json|wasm|zkey)$/.test(x))) {
       const text = readFileSync(f, "latin1");
       for (const m of markers) assert.ok(!text.includes(m), `${f.slice(out.length)} must not contain "${m}"`);
@@ -68,4 +68,6 @@ test("the same markers do exist in the zk sources (the check above is not vacuou
   assert.ok(src("../src/zk/keys.ts").includes("Ringside private positions v1"));
   assert.ok(src("../src/zk/keys.ts").includes("ringside-zk-master"));
   assert.ok(src("../vite.config.ts").includes("private.html"));
+  assert.ok(src("../src/zk/revealmsg.ts").includes("Ringside reveal v1"));
+  assert.ok(src("../app/private/view.ts").includes("Make this position public"));
 });

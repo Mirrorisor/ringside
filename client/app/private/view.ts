@@ -1,6 +1,7 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel } from "./copy";
 import { lateClaim, openPreview, positionView, type PositionView, type State } from "./state";
+import { isPublic, myPublic, parseThesisForm, type FeedPosition, type SocialState } from "../../src/zk/page/social";
 
 type Child = Node | string | null | false | undefined;
 function h(tag: string, attrs: Record<string, unknown> | null, ...kids: Child[]): HTMLElement {
@@ -26,7 +27,18 @@ export interface Handlers {
   refresh(account: string): void;
   settle(account: string): void;
   reclaim(account: string): void;
+  /** Social (all optional features of the pilot): see src/zk/page/social.ts. */
+  socialSignIn(): void;
+  setShowPnl(on: boolean): void;
+  askReveal(account: string): void;
+  cancelReveal(): void;
+  /** Only ever called from the in-page confirm button. */
+  confirmReveal(account: string): void;
+  postThesis(body: { coin: string; text: string; target?: number; invalidation?: number; account?: string }): void;
 }
+
+/** What the social sections need beyond the page state. `enabled` is false when no social service is configured. */
+export interface SocialView { enabled: boolean; state: SocialState; coin: string }
 
 const usd = (q: bigint): string => {
   const v = Number((q * 1_000_000n) >> 64n) / 1_000_000;
@@ -46,7 +58,7 @@ export function mount(root: HTMLElement) {
     box.style.gap = "16px";
   };
 
-  return function render(s: State, hd: Handlers, walletLabel: string) {
+  return function render(s: State, hd: Handlers, walletLabel: string, soc: SocialView) {
     // header wallet button
     const w = document.getElementById("wallet");
     if (w) {
@@ -111,15 +123,17 @@ export function mount(root: HTMLElement) {
     const posBox = section("positions", root);
     const active = document.activeElement;
     const views = s.positions.map((p) => positionView(s, p));
-    const pkey = JSON.stringify([s.step, s.busy, s.now, s.slot.toString(), s.market?.markQ64.toString(), s.notYours, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
+    const pkey = JSON.stringify([s.step, s.busy, s.now, s.slot.toString(), s.market?.markQ64.toString(), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.feed?.positions.map((p) => p.account), views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
     paint("positions", pkey, () => {
       if (s.step !== "ready") return [];
       const out: Node[] = [h("h2", null, "Your positions")];
       if (!views.length) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, "No positions on this wallet yet.")));
-      for (const v of views) out.push(card(s, v, hd));
+      for (const v of views) out.push(card(s, v, hd, soc));
       if (s.notYours.length) out.push(h("section", { class: "card" }, h("h3", null, `${s.notYours.length} not yours`), h("p", { class: "muted" }, COPY.notYours), h("p", { class: "muted" }, s.notYours.map(shortAddr).join(", "))));
       return out;
     }, !!(active && posBox.contains(active) && active.tagName === "BUTTON"));
+
+    socialSections(root, s, hd, soc, keys);
   };
 }
 
@@ -129,7 +143,7 @@ function sel(id: string, opts: [string, string][], value: string, on: (v: string
   return e;
 }
 
-function card(s: State, v: PositionView, hd: Handlers): HTMLElement {
+function card(s: State, v: PositionView, hd: Handlers, soc: SocialView): HTMLElement {
   const p = v.position, c = p.chain;
   const kids: Child[] = [
     h("header", null, h("h3", null, `${p.side === 0 ? "Long" : "Short"} · ${shortAddr(p.account)}`), h("span", { class: "pill" }, statusLabel(c.status))),
@@ -164,5 +178,102 @@ function card(s: State, v: PositionView, hd: Handlers): HTMLElement {
   if (v.canSettle) acts.push(h("button", { class: "primary", onclick: () => hd.settle(p.account) }, v.forfeited ? "Claim late (penalty applies)" : "Settle and collect"));
   if (v.canReclaim) acts.push(h("button", { onclick: () => hd.reclaim(p.account) }, "Done: reclaim rent"));
   if (acts.length) kids.push(h("div", { class: "actions" }, ...acts));
+  // Make public: one-way. A button opens an in-page confirmation (no browser dialogs); only its confirm button sends anything.
+  if (soc.enabled && c.status !== "pendingOpen") {
+    if (isPublic(soc.state, p.account)) kids.push(h("p", { class: "muted" }, h("span", { class: "pill" }, "Public"), " This position is public and cannot be made private again."));
+    else if (soc.state.confirm === p.account) {
+      kids.push(h("div", { class: "grace", role: "alertdialog", "aria-labelledby": `rv-${p.account}`, "aria-describedby": `rvd-${p.account}` },
+        h("b", { id: `rv-${p.account}`, style: "font-size:18px" }, "Make this position public?"),
+        h("span", { id: `rvd-${p.account}` }, COPY.revealWarning),
+        h("div", { class: "actions" },
+          h("button", { onclick: hd.cancelReveal }, COPY.revealCancel),
+          h("button", { class: "short", disabled: !!soc.state.busy, onclick: () => hd.confirmReveal(p.account) }, soc.state.busy ?? COPY.revealConfirm))));
+    } else kids.push(h("div", { class: "actions" }, h("button", { disabled: !!s.busy || !!soc.state.busy, onclick: () => hd.askReveal(p.account) }, "Make public…")));
+  }
   return h("section", { class: "card pos" }, ...kids);
+}
+
+const signed = (v: string): string => { const n = BigInt(v); return `${n >= 0n ? "+" : "-"}${fmtUsdc(n < 0n ? -n : n)} USDC`; };
+
+function feedRow(s: State, p: FeedPosition): HTMLElement {
+  const tierUsdc = s.market?.tiers[p.tier];
+  const pnl = p.livePnl ?? p.closedPnl;
+  return h("section", { class: "card pos" },
+    h("header", null, h("h3", null, `${p.side === 0 ? "Long" : "Short"} ${p.coin} · ${shortAddr(p.owner)}`), h("span", { class: "pill" }, p.status)),
+    h("div", { class: "rows" },
+      row("Size", `${fmtUsdc(BigInt(p.N))} USDC`),
+      row("Entry", `$${usd(BigInt(p.entryQ64))}`),
+      row("Collateral tier", tierUsdc !== undefined ? `${fmtUsdc(tierUsdc)} USDC` : `Tier ${p.tier + 1}`),
+      pnl !== undefined ? row(p.livePnl !== undefined ? "Live PnL (est.)" : "Settled PnL", signed(pnl), BigInt(pnl) >= 0n ? "up" : "down") : null,
+    ),
+    p.pnlHidden ? h("p", { class: "muted" }, COPY.pnlHiddenByOwner) : null);
+}
+
+/** The social sections: PnL toggle and thesis form (need a social session), then the public feed (open to anyone). */
+function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialView, keys: Map<string, string>) {
+  const put = (id: string, key: string, build: () => Node[], skip = false) => {
+    const box = section(id, root);
+    if (skip || keys.get(id) === key) return;
+    keys.set(id, key);
+    box.replaceChildren(...build());
+    box.style.display = "grid";
+    box.style.gap = "16px";
+  };
+  const st = soc.state;
+  const ready = s.step === "ready";
+  const mine = myPublic(st, s.address);
+  const focusIn = (id: string) => { const a = document.activeElement; return !!(a && section(id, root).contains(a) && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT")); };
+
+  put("social", JSON.stringify([soc.enabled, ready, st.session, st.showPnl, st.busy, st.notice, st.error]), () => {
+    if (!soc.enabled) return [h("section", { class: "card" }, h("h2", null, "Public positions"), h("p", { class: "muted" }, COPY.socialNotConfigured))];
+    if (!ready) return [];
+    const kids: Child[] = [h("h2", null, "Public positions"), h("p", { class: "muted" }, COPY.socialNote)];
+    if (st.session !== "ready") kids.push(h("p", null, COPY.socialSignIn), h("button", { class: "primary", disabled: st.session === "signing", onclick: hd.socialSignIn }, st.session === "signing" ? "Waiting for your wallet…" : "Sign in to social"));
+    else kids.push(
+      h("label", { class: "check" }, h("input", { type: "checkbox", id: "showpnl", checked: st.showPnl, onchange: (ev: Event) => hd.setShowPnl((ev.target as HTMLInputElement).checked) }), COPY.pnlToggle),
+      h("p", { class: "muted" }, COPY.pnlToggleHelp));
+    if (st.busy) kids.push(h("p", { role: "status" }, h("b", null, st.busy)));
+    if (st.notice) kids.push(h("p", { role: "status" }, st.notice));
+    if (st.error) kids.push(h("p", { class: "err", role: "alert" }, st.error));
+    return [h("section", { class: "card" }, ...kids)];
+  });
+
+  put("thesis", JSON.stringify([soc.enabled, ready, st.session, mine.map((p) => p.account), st.busy]), () => {
+    if (!soc.enabled || !ready || st.session !== "ready") return [];
+    const q = (id: string) => root.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`#${id}`)!;
+    const err = h("p", { class: "err", role: "alert" });
+    const submit = () => {
+      const r = parseThesisForm({ coin: soc.coin, text: q("th-text").value, target: q("th-target").value, invalidation: q("th-inval").value, account: q("th-acct").value });
+      if (!r.ok) { err.textContent = r.reason; return; }
+      err.textContent = "";
+      hd.postThesis(r.body);
+    };
+    return [h("section", { class: "card", "aria-labelledby": "th-h" },
+      h("h2", { id: "th-h" }, `Post a thesis on ${soc.coin}`),
+      h("p", { class: "muted" }, COPY.thesisNote),
+      h("label", { for: "th-text" }, "Thesis (500 characters at most)"),
+      h("textarea", { id: "th-text", rows: "4", maxlength: "1000", style: "width:100%;font:inherit;font-size:16px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:8px 12px;color:inherit" }),
+      h("label", { for: "th-target" }, "Target price (optional)"), h("input", { id: "th-target", inputmode: "decimal", type: "text" }),
+      h("label", { for: "th-inval" }, "Invalidation price (optional)"), h("input", { id: "th-inval", inputmode: "decimal", type: "text" }),
+      h("label", { for: "th-acct" }, "Cite one of your public positions (optional)"),
+      sel("th-acct", [["", "None"], ...mine.map((p): [string, string] => [p.account, `${p.side === 0 ? "Long" : "Short"} · ${shortAddr(p.account)}`])], "", () => {}),
+      err,
+      h("button", { class: "primary", disabled: !!st.busy, onclick: submit }, "Post thesis"))];
+  }, focusIn("thesis"));
+
+  const feed = st.feed;
+  put("feed", JSON.stringify([soc.enabled, feed?.positions.map((p) => [p.account, p.status, p.livePnl, p.closedPnl, p.pnlHidden]), feed?.theses.map((t) => t.id), s.market?.tiers.join()]), () => {
+    if (!soc.enabled) return [];
+    const out: Node[] = [h("h2", null, `Public feed · ${soc.coin}`)];
+    if (!feed || (!feed.positions.length && !feed.theses.length)) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, COPY.feedEmpty)));
+    for (const p of feed?.positions ?? []) out.push(feedRow(s, p));
+    for (const t of feed?.theses ?? []) {
+      out.push(h("section", { class: "card" },
+        h("header", null, h("h3", null, `${t.coin} · ${shortAddr(t.wallet)}`), h("span", { class: "muted" }, new Date(t.createdAt).toLocaleString())),
+        h("p", { style: "white-space:pre-wrap;overflow-wrap:anywhere;margin:0" }, t.text), // text node only: never HTML
+        t.target !== null || t.invalidation !== null ? h("div", { class: "rows" }, t.target !== null ? row("Target", `$${t.target}`) : null, t.invalidation !== null ? row("Invalidation", `$${t.invalidation}`) : null) : null,
+        t.account ? h("p", { class: "muted" }, `Cites public position ${shortAddr(t.account)}`) : null));
+    }
+    return out;
+  });
 }

@@ -1,0 +1,493 @@
+// ZK social features: PnL toggle, verified public positions (reveal), thesis posts. Loopback only, fake chain, no network.
+// Run: npx tsc --outDir dist && node --test test/social-zk.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { createSocialServer } from "../dist/social/server.js";
+import { SocialStore } from "../dist/social/store.js";
+import { commitment } from "../dist/zk/commit.js";
+import { FIELD_P } from "../dist/zk/field.js";
+
+const SECRET = "s".repeat(40);
+const DOMAIN = "app.ringside.test";
+const Q = 2n ** 64n;
+const ALPHA = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+function b58(bytes) {
+  let n = 0n;
+  for (const b of bytes) n = n * 256n + BigInt(b);
+  let s = "";
+  while (n > 0n) { s = ALPHA[Number(n % 58n)] + s; n /= 58n; }
+  for (const b of bytes) { if (b === 0) s = "1" + s; else break; }
+  return s;
+}
+function newUser() {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const raw = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
+  return { wallet: b58(raw), signMsg: (m) => sign(null, Buffer.from(m), privateKey) };
+}
+const newAccount = () => newUser().wallet; // any 32-byte base58 key stands in for an account address
+const be32 = (x) => Uint8Array.from(Buffer.from(x.toString(16).padStart(64, "0"), "hex"));
+const revealMsg = (account, owner) => `Ringside reveal v1\naccount: ${account}\nowner: ${owner}\nposition: public`;
+
+// A position's opening (the secrets) and what the chain holds for it.
+const POS_SECRET = 123456789012345678901234567890n;
+const SALT = 987654321098765432109876543210n;
+const N = 297_000_000n;
+
+async function setup(opts = {}) {
+  const t = Date.now();
+  const chain = new Map(); // account -> view
+  const fetchLog = [];
+  const store = new SocialStore(":memory:");
+  const server = createSocialServer({
+    store, secret: SECRET, domain: DOMAIN, now: () => t,
+    ipRateLimit: false, authRateLimit: false, userRateLimit: false,
+    zk: opts.noZk ? undefined : { fetchZkAccount: async (a) => { fetchLog.push(a); if (opts.fetchThrows) throw new Error("rpc exploded"); return chain.get(a) ?? null; } },
+    ...opts.server,
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = async (method, path, { token, body } = {}) => {
+    const r = await fetch(base + path, {
+      method,
+      headers: { ...(body !== undefined ? { "content-type": "application/json" } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+    });
+    const text = await r.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    return { status: r.status, json, text };
+  };
+  const login = async (u = newUser()) => {
+    const n = (await call("POST", "/auth/nonce", { body: { wallet: u.wallet } })).json;
+    const v = await call("POST", "/auth/verify", { body: { wallet: u.wallet, message: n.message, signature: b58(u.signMsg(n.message)) } });
+    assert.equal(v.status, 200);
+    return { ...u, token: v.json.token };
+  };
+  /** Puts an account on the fake chain, owned by `owner`, committed to (POS_SECRET, side, N, SALT). */
+  const putAccount = async (owner, o = {}) => {
+    const account = newAccount();
+    const cm = await commitment(o.posSecret ?? POS_SECRET, o.side ?? 0, o.N ?? N, o.salt ?? SALT);
+    chain.set(account, {
+      owner: owner.wallet, market: "MarketKey1", coin: "SOL", commitment: be32(cm), entryQ64: 100n * Q, collateral: 99_000_000n, tierIndex: 0,
+      status: "open", closeMarkQ64: 0n, markQ64: 110n * Q, ...o.view,
+    });
+    return account;
+  };
+  const revealBody = (account, signer, o = {}) => ({
+    account, posSecret: String(o.posSecret ?? POS_SECRET), side: o.side ?? 0, N: String(o.N ?? N), salt: String(o.salt ?? SALT),
+    signature: b58(signer.signMsg(o.message ?? revealMsg(account, signer.wallet))),
+  });
+  return { store, chain, fetchLog, call, login, putAccount, revealBody, close: () => { server.closeAllConnections(); server.close(); store.close(); } };
+}
+const code = (r) => r.json?.error?.code;
+
+test("reveal with a matching opening is accepted and listed", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login();
+    const account = await s.putAccount(u);
+    const r = await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(account, u) });
+    assert.equal(r.status, 200, r.text);
+    const feed = await s.call("GET", "/zk/public?market=SOL");
+    assert.equal(feed.status, 200);
+    assert.equal(feed.json.positions.length, 1);
+    const p = feed.json.positions[0];
+    assert.equal(p.account, account);
+    assert.equal(p.owner, u.wallet);
+    assert.equal(p.side, 0);
+    assert.equal(p.N, "297000000");
+    assert.equal(p.tier, 0);
+    assert.equal(p.entryQ64, String(100n * Q));
+    // live PnL from the public mark: long, N x (110/100 - 1) = +10% of 297 USDC
+    assert.equal(p.livePnl, "29700000");
+    // nothing secret is ever stored or returned
+    assert.ok(!feed.text.includes(String(POS_SECRET)) && !feed.text.includes(String(SALT)));
+    assert.ok(!JSON.stringify([...s.store.database.prepare("SELECT * FROM zk_positions").all()]).includes(String(POS_SECRET)));
+    // other markets do not list it
+    assert.equal((await s.call("GET", "/zk/public?market=BTC")).json.positions.length, 0);
+  } finally { s.close(); }
+});
+
+test("a short position's live PnL has the opposite sign", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login();
+    const account = await s.putAccount(u, { side: 1 });
+    assert.equal((await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(account, u, { side: 1 }) })).status, 200);
+    assert.equal((await s.call("GET", "/zk/public")).json.positions[0].livePnl, "-29700000");
+  } finally { s.close(); }
+});
+
+test("reveal signed by another wallet is rejected", async () => {
+  const s = await setup();
+  try {
+    const owner = await s.login(), thief = await s.login();
+    const account = await s.putAccount(owner);
+    // thief signs the message that names the true owner: signature does not verify for the owner
+    let r = await s.call("POST", "/zk/reveal", { token: owner.token, body: s.revealBody(account, thief, { message: revealMsg(account, owner.wallet) }) });
+    assert.ok(r.status >= 400 && r.status < 500, r.text);
+    // thief signs for itself and submits in its own session: not the on-chain owner
+    r = await s.call("POST", "/zk/reveal", { token: thief.token, body: s.revealBody(account, thief) });
+    assert.ok(r.status >= 400 && r.status < 500, r.text);
+    // the owner's valid signature and opening submitted from another wallet's session: rejected too
+    r = await s.call("POST", "/zk/reveal", { token: thief.token, body: s.revealBody(account, owner) });
+    assert.ok(r.status >= 400 && r.status < 500, r.text);
+    assert.equal((await s.call("GET", "/zk/public")).json.positions.length, 0);
+  } finally { s.close(); }
+});
+
+test("reveal for account A signed with a message naming account B is rejected", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login();
+    const a = await s.putAccount(u), b = await s.putAccount(u);
+    const r = await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(a, u, { message: revealMsg(b, u.wallet) }) });
+    assert.ok(r.status >= 400 && r.status < 500, r.text);
+    assert.equal((await s.call("GET", "/zk/public")).json.positions.length, 0);
+    // and a message naming a different owner is not accepted either
+    const other = newUser();
+    const r2 = await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(a, u, { message: revealMsg(a, other.wallet) }) });
+    assert.ok(r2.status >= 400 && r2.status < 500, r2.text);
+  } finally { s.close(); }
+});
+
+test("reveal with side flipped (or any other part of the opening altered) is rejected", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login();
+    const account = await s.putAccount(u, { side: 0 });
+    for (const o of [{ side: 1 }, { N: N + 1n }, { salt: SALT + 1n }, { posSecret: POS_SECRET + 1n }]) {
+      const r = await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(account, u, o) });
+      assert.equal(r.status, 400, r.text);
+      assert.equal(code(r), "opening_mismatch");
+    }
+    assert.equal((await s.call("GET", "/zk/public")).json.positions.length, 0);
+  } finally { s.close(); }
+});
+
+test("unknown account, unfilled account, bad shapes and no session are rejected", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login();
+    const ghost = newAccount();
+    assert.equal((await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(ghost, u) })).status, 404);
+    const pending = await s.putAccount(u, { view: { status: "pendingOpen", entryQ64: 0n } });
+    assert.equal((await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(pending, u) })).status, 409);
+    const account = await s.putAccount(u);
+    const good = s.revealBody(account, u);
+    assert.equal((await s.call("POST", "/zk/reveal", { body: good })).status, 401);
+    for (const patch of [{ account: "nope" }, { posSecret: "abc" }, { posSecret: "-1" }, { posSecret: String(FIELD_P) }, { salt: "1.5" }, { N: "0" }, { N: String(2n ** 64n) },
+      { side: 2 }, { side: "0" }, { signature: "short" }, { posSecret: undefined }, { extra: 1 }]) {
+      const r = await s.call("POST", "/zk/reveal", { token: u.token, body: { ...good, ...patch } });
+      assert.equal(r.status, 400, `${JSON.stringify(patch)} -> ${r.text}`);
+    }
+    assert.equal((await s.call("POST", "/zk/reveal", { token: u.token, body: "{not json" })).status, 400);
+    assert.equal((await s.call("GET", "/zk/public")).json.positions.length, 0);
+  } finally { s.close(); }
+});
+
+test("a replayed reveal is idempotent: same answer, one stored position", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login();
+    const account = await s.putAccount(u);
+    const body = s.revealBody(account, u);
+    const r1 = await s.call("POST", "/zk/reveal", { token: u.token, body });
+    const r2 = await s.call("POST", "/zk/reveal", { token: u.token, body });
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.deepEqual(r2.json, r1.json);
+    assert.equal(s.store.database.prepare("SELECT COUNT(*) AS n FROM zk_positions").get().n, 1);
+    assert.equal((await s.call("GET", "/zk/public")).json.positions.length, 1);
+  } finally { s.close(); }
+});
+
+test("reveal is permanent: no delete route, and the table refuses deletes", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login();
+    const account = await s.putAccount(u);
+    await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(account, u) });
+    for (const path of ["/zk/reveal", `/zk/reveal/${account}`, `/zk/positions/${account}`]) {
+      for (const method of ["DELETE", "PUT", "PATCH"]) {
+        const r = await s.call(method, path, { token: u.token });
+        assert.ok([404, 405].includes(r.status), `${method} ${path} -> ${r.status}`);
+      }
+    }
+    assert.throws(() => s.store.database.prepare("DELETE FROM zk_positions").run());
+    assert.equal((await s.call("GET", "/zk/public")).json.positions.length, 1);
+  } finally { s.close(); }
+});
+
+test("thesis over 500 characters is rejected (counted by code points)", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login();
+    const post = (text, extra = {}) => s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "SOL", text, ...extra } });
+    assert.equal((await post("a".repeat(500))).status, 200);
+    assert.equal(code(await post("a".repeat(501))), "invalid_thesis");
+    assert.equal((await post("\u{1F680}".repeat(500))).status, 200, "500 astral characters are 500 characters (1000 UTF-16 units)");
+    assert.equal(code(await post("\u{1F680}".repeat(501))), "invalid_thesis");
+    assert.equal(code(await post("   ")), "invalid_thesis");
+    assert.equal(code(await post(5)), "invalid_thesis");
+    for (const bad of [{ target: 0 }, { target: -1 }, { target: "150" }, { target: Infinity }, { invalidation: 0 }, { invalidation: null }, { target: 1e15 }]) {
+      assert.equal((await post("ok", bad)).status, 400, JSON.stringify(bad));
+    }
+    assert.equal((await post("ok", { target: 150.5, invalidation: 90 })).status, 200);
+    assert.equal((await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "sol!", text: "x" } })).status, 400);
+    assert.equal((await s.call("POST", "/zk/thesis", { body: { coin: "SOL", text: "x" } })).status, 401);
+  } finally { s.close(); }
+});
+
+test("thesis naming an unrevealed account is rejected; a revealed one of the same wallet is accepted", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login(), v = await s.login();
+    const mine = await s.putAccount(u), theirs = await s.putAccount(v), ghost = newAccount();
+    const post = (who, account) => s.call("POST", "/zk/thesis", { token: who.token, body: { coin: "SOL", text: "long thesis", account } });
+    assert.equal(code(await post(u, mine)), "account_not_public", "on chain but not revealed");
+    assert.equal(code(await post(u, ghost)), "account_not_public");
+    await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(mine, u) });
+    await s.call("POST", "/zk/reveal", { token: v.token, body: s.revealBody(theirs, v) });
+    assert.equal((await post(u, mine)).status, 200);
+    assert.equal(code(await post(u, theirs)), "account_not_public", "someone else's revealed position is not yours to cite");
+    assert.equal((await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "BTC", text: "x", account: mine } })).status, 400, "coin must match the position's market");
+    const feed = (await s.call("GET", "/zk/public?market=SOL")).json;
+    assert.equal(feed.theses.length, 1);
+    assert.equal(feed.theses[0].wallet, u.wallet);
+    assert.equal(feed.theses[0].account, mine);
+  } finally { s.close(); }
+});
+
+test("theses list newest first and filter by market", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login();
+    for (const [coin, text] of [["SOL", "one"], ["BTC", "two"], ["SOL", "three"]]) await s.call("POST", "/zk/thesis", { token: u.token, body: { coin, text } });
+    assert.deepEqual((await s.call("GET", "/zk/public?market=SOL")).json.theses.map((t) => t.text), ["three", "one"]);
+    assert.deepEqual((await s.call("GET", "/zk/public")).json.theses.map((t) => t.text), ["three", "two", "one"]);
+  } finally { s.close(); }
+});
+
+test("showPnl false hides closed PnL; true shows it", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login();
+    const account = await s.putAccount(u);
+    await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(account, u) });
+    assert.deepEqual((await s.call("GET", "/zk/prefs", { token: u.token })).json, { showPnl: false }, "off by default");
+    // the position closes at 120 (entry 100, long): +20% of N
+    s.chain.get(account).status = "closed";
+    s.chain.get(account).closeMarkQ64 = 120n * Q;
+    let p = (await s.call("GET", "/zk/public?market=SOL")).json.positions[0];
+    assert.equal(p.status, "closed");
+    assert.ok(!("closedPnl" in p) && !("livePnl" in p), `hidden: ${JSON.stringify(p)}`);
+    assert.equal(p.pnlHidden, true);
+    assert.equal((await s.call("POST", "/zk/prefs", { token: u.token, body: { showPnl: true } })).status, 200);
+    p = (await s.call("GET", "/zk/public?market=SOL")).json.positions[0];
+    assert.equal(p.closedPnl, "59400000");
+    assert.equal(p.pnlHidden, false);
+    assert.equal((await s.call("POST", "/zk/prefs", { token: u.token, body: { showPnl: false } })).status, 200);
+    assert.ok(!("closedPnl" in (await s.call("GET", "/zk/public?market=SOL")).json.positions[0]));
+    // bad values
+    for (const body of [{ showPnl: "true" }, { showPnl: 1 }, {}, { showPnl: true, extra: 1 }]) assert.equal((await s.call("POST", "/zk/prefs", { token: u.token, body })).status, 400);
+    assert.equal((await s.call("POST", "/zk/prefs", { body: { showPnl: true } })).status, 401);
+  } finally { s.close(); }
+});
+
+test("without the zk dependency the routes do not exist; a failing chain gives a generic 502", async () => {
+  const off = await setup({ noZk: true });
+  try {
+    const u = await off.login();
+    assert.equal((await off.call("GET", "/zk/public")).status, 404);
+    assert.equal((await off.call("POST", "/zk/prefs", { token: u.token, body: { showPnl: true } })).status, 404);
+  } finally { off.close(); }
+  const s = await setup({ fetchThrows: true });
+  try {
+    const u = await s.login();
+    const r = await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(newAccount(), u) });
+    assert.equal(r.status, 502);
+    assert.equal(code(r), "chain_unavailable");
+    assert.ok(!r.text.includes("exploded"));
+  } finally { s.close(); }
+});
+
+test("posting routes are rate limited", async () => {
+  const s = await setup({ server: { zkWriteRateLimit: { windowMs: 60_000, max: 3 } } });
+  try {
+    const u = await s.login();
+    const out = [];
+    for (let i = 0; i < 5; i++) out.push((await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "SOL", text: `t${i}` } })).status);
+    assert.deepEqual(out, [200, 200, 200, 429, 429]);
+  } finally { s.close(); }
+});
+
+test("nothing secret is logged (server log capture, success and error paths)", async () => {
+  const captured = [];
+  const hook = (stream) => {
+    const orig = stream.write;
+    stream.write = (chunk, ...rest) => { captured.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8")); return orig.call(stream, chunk, ...rest); };
+    return () => { stream.write = orig; };
+  };
+  const methods = ["log", "info", "warn", "error", "debug"].map((m) => { const o = console[m]; console[m] = (...a) => { captured.push(a.map(String).join(" ")); }; return () => { console[m] = o; }; });
+  const unhook = [hook(process.stdout), hook(process.stderr)];
+  const s = await setup();
+  const SENTINEL_SECRET = 31415926535897932384626433832795n;
+  const SENTINEL_SALT = 27182818284590452353602874713526n;
+  try {
+    const u = await s.login();
+    const account = await s.putAccount(u, { posSecret: SENTINEL_SECRET, salt: SENTINEL_SALT });
+    const ok = s.revealBody(account, u, { posSecret: SENTINEL_SECRET, salt: SENTINEL_SALT });
+    await s.call("POST", "/zk/reveal", { token: u.token, body: ok });
+    await s.call("POST", "/zk/reveal", { token: u.token, body: ok }); // replay
+    await s.call("POST", "/zk/reveal", { token: u.token, body: { ...ok, side: 1 } }); // mismatch
+    await s.call("POST", "/zk/reveal", { token: u.token, body: { ...ok, posSecret: `${SENTINEL_SECRET}zz` } }); // malformed (BigInt would echo it)
+    await s.call("POST", "/zk/reveal", { token: u.token, body: `{"posSecret":"${SENTINEL_SECRET}",` }); // broken json
+    await s.call("POST", "/zk/reveal", { token: u.token, body: { ...ok, signature: "x".repeat(88) } });
+    const other = await s.login();
+    await s.call("POST", "/zk/reveal", { token: other.token, body: ok });
+    await s.call("POST", "/zk/reveal", { token: u.token, body: { ...ok, padding: "p".repeat(40_000) } }); // 413
+    // a failing chain read
+    const bad = await setup({ fetchThrows: true });
+    const bu = await bad.login();
+    await bad.call("POST", "/zk/reveal", { token: bu.token, body: ok });
+    bad.close();
+    await new Promise((r) => setTimeout(r, 50));
+  } finally { s.close(); unhook.forEach((f) => f()); methods.forEach((f) => f()); }
+  const all = captured.join("\n");
+  for (const secret of [SENTINEL_SECRET, SENTINEL_SALT]) assert.ok(!all.includes(String(secret)), "secret value appeared in logs");
+  assert.ok(!all.includes("0x" + SENTINEL_SECRET.toString(16)));
+});
+
+// ---- production chain reader (zkchain.ts), against a fake connection and real IDL-encoded account bytes ----
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { Keypair, PublicKey } from "@solana/web3.js";
+import { zkChainReader } from "../dist/social/zkchain.js";
+const require = createRequire(import.meta.url);
+const anchorPkg = require("@coral-xyz/anchor");
+
+test("zkChainReader decodes a ZkAccount and its market, and refuses accounts the program does not own", async () => {
+  const idl = JSON.parse(readFileSync(new URL("../../target/idl/ringside_zk_perps.json", import.meta.url), "utf8"));
+  const programId = Keypair.generate().publicKey;
+  const coder = new anchorPkg.BorshAccountsCoder({ ...idl, address: programId.toBase58() });
+  const types = new Map(idl.types.map((t) => [t.name, t]));
+  const fill = (ty) => {
+    if (ty === "pubkey") return Keypair.generate().publicKey;
+    if (ty === "bool") return false;
+    if (/^[ui](8|16|32)$/.test(ty)) return 0;
+    if (/^[ui](64|128)$/.test(ty)) return new anchorPkg.BN(0);
+    if (ty.array) return Array.from({ length: ty.array[1] }, () => fill(ty.array[0]));
+    if (ty.defined) { const d = types.get(ty.defined.name).type; return d.kind === "enum" ? { [d.variants.find((v) => !v.fields).name]: {} } : fillStruct(d); }
+    throw new Error(`type ${JSON.stringify(ty)}`);
+  };
+  const fillStruct = (d) => Object.fromEntries(d.fields.map((f) => [f.name, fill(f.type)]));
+  const marketKey = Keypair.generate().publicKey, owner = Keypair.generate().publicKey;
+  const cm = await commitment(POS_SECRET, 1, N, SALT);
+  const acct = { ...fillStruct(types.get("ZkAccount").type), market: marketKey, owner, commitment: Array.from(be32(cm)), entry_q64: new anchorPkg.BN((100n * Q).toString()), collateral: new anchorPkg.BN(99_000_000), tier_index: 2, status: { Open: {} } };
+  const mkt = { ...fillStruct(types.get("ZkMarket").type), mark_q64: new anchorPkg.BN((105n * Q).toString()) };
+  const acctKey = Keypair.generate().publicKey, foreignKey = Keypair.generate().publicKey;
+  const data = new Map([
+    [acctKey.toBase58(), { owner: programId, data: await coder.encode("ZkAccount", acct) }],
+    [foreignKey.toBase58(), { owner: Keypair.generate().publicKey, data: await coder.encode("ZkAccount", acct) }],
+    [marketKey.toBase58(), { owner: programId, data: await coder.encode("ZkMarket", mkt) }],
+  ]);
+  const read = zkChainReader({ rpcUrl: "http://unused.invalid", programId: programId.toBase58(), idl, coin: "sol", connection: { getAccountInfo: async (k) => data.get(k.toBase58()) ?? null } });
+  const v = await read(acctKey.toBase58());
+  assert.equal(v.owner, owner.toBase58());
+  assert.equal(v.market, marketKey.toBase58());
+  assert.equal(v.coin, "SOL");
+  assert.equal(v.status, "open");
+  assert.equal(v.tierIndex, 2);
+  assert.equal(v.entryQ64, 100n * Q);
+  assert.equal(v.markQ64, 105n * Q);
+  assert.equal(Buffer.from(v.commitment).toString("hex"), be32(cm).reduce((s, b) => s + b.toString(16).padStart(2, "0"), ""));
+  assert.equal(await read(foreignKey.toBase58()), null, "owned by another program");
+  assert.equal(await read(Keypair.generate().publicKey.toBase58()), null, "missing");
+});
+
+// ---- pilot page: social client and state ----
+import { createSocialApi, reduceSocial, initialSocial, isPublic, myPublic, parseThesisForm } from "../dist/zk/page/social.js";
+import { revealMessage as pageRevealMessage } from "../dist/zk/revealmsg.js";
+import { revealMessage as serverRevealMessage } from "../dist/social/zk.js";
+import { COPY } from "../dist/zk/page/copy.js";
+
+test("the page and the server build the same reveal message, byte for byte", () => {
+  assert.equal(pageRevealMessage("ACC", "OWN"), "Ringside reveal v1\naccount: ACC\nowner: OWN\nposition: public");
+  assert.equal(serverRevealMessage("ACC", "OWN"), pageRevealMessage("ACC", "OWN"));
+});
+
+test("carry-over copy fixes: no 'your salt'; the proof line says what is happening", () => {
+  assert.ok(COPY.publicList.every((l) => !/salt/i.test(l)));
+  assert.ok(COPY.publicList.some((l) => /your side and size/.test(l)));
+  assert.equal(COPY.proving, "Making your proof on this device…");
+});
+
+test("page client: reveal needs a session, signs the exact message, and sends the opening once", async () => {
+  const sent = [];
+  const signed = [];
+  const fakeFetch = async (url, init) => {
+    sent.push({ url, method: init?.method, headers: init?.headers, body: init?.body });
+    if (url.endsWith("/auth/nonce")) return { status: 200, json: async () => ({ message: "SIGN-IN-MESSAGE" }) };
+    if (url.endsWith("/auth/verify")) return { status: 200, json: async () => ({ token: "tok" }) };
+    if (url.endsWith("/zk/reveal")) return { status: 200, json: async () => ({ ok: true }) };
+    return { status: 404, json: async () => ({ error: { code: "not_found", message: "Not found." } }) };
+  };
+  const api = createSocialApi({ base: "http://social.test", fetch: fakeFetch, sign: async (m) => { signed.push(m); return new Uint8Array(64).fill(7); } });
+  const opening = { account: "AcctA", posSecret: 777n, side: 1, N: 5n, salt: 888n };
+  await assert.rejects(() => api.reveal("OwnerW", opening), (e) => e.code === "no_session");
+  assert.equal(sent.length, 0, "nothing is sent without a session");
+  await api.signIn("OwnerW");
+  const before = sent.length;
+  await api.reveal("OwnerW", opening);
+  assert.equal(sent.length, before + 1);
+  assert.deepEqual(signed, ["SIGN-IN-MESSAGE", "Ringside reveal v1\naccount: AcctA\nowner: OwnerW\nposition: public"]);
+  const req = sent.at(-1);
+  assert.equal(req.headers.authorization, "Bearer tok");
+  const body = JSON.parse(req.body);
+  assert.deepEqual(Object.keys(body).sort(), ["N", "account", "posSecret", "salt", "side", "signature"]);
+  assert.equal(body.posSecret, "777");
+  assert.equal(body.salt, "888");
+});
+
+test("page client errors carry only the server's fixed message, never the request", async () => {
+  const api = createSocialApi({
+    base: "http://social.test", sign: async () => new Uint8Array(64),
+    fetch: async (url) => (url.endsWith("/zk/reveal") ? { status: 400, json: async () => ({ error: { code: "opening_mismatch", message: "That opening does not match the position on chain." } }) }
+      : url.endsWith("/auth/nonce") ? { status: 200, json: async () => ({ message: "m" }) } : { status: 200, json: async () => ({ token: "t" }) }),
+  });
+  await api.signIn("W");
+  await assert.rejects(() => api.reveal("W", { account: "A", posSecret: 123456789n, side: 0, N: 1n, salt: 987654321n }), (e) => {
+    assert.equal(e.code, "opening_mismatch");
+    assert.ok(!/123456789|987654321/.test(e.message + e.stack));
+    return true;
+  });
+});
+
+test("page state: PnL toggle off by default; make-public needs an explicit confirm and cancel keeps it private", () => {
+  let s = initialSocial();
+  assert.equal(s.showPnl, false);
+  s = reduceSocial(s, { type: "ask-reveal", account: "A1" });
+  assert.equal(s.confirm, "A1");
+  assert.equal(isPublic(s, "A1"), false, "asking is not revealing");
+  s = reduceSocial(s, { type: "cancel-reveal" });
+  assert.equal(s.confirm, null);
+  assert.equal(isPublic(s, "A1"), false);
+  s = reduceSocial(reduceSocial(s, { type: "ask-reveal", account: "A1" }), { type: "revealed", account: "A1" });
+  assert.equal(s.confirm, null);
+  assert.equal(isPublic(s, "A1"), true);
+  s = reduceSocial(s, { type: "feed", feed: { positions: [{ account: "A2", owner: "Me" }, { account: "A3", owner: "Other" }], theses: [] } });
+  assert.deepEqual(myPublic(s, "Me").map((p) => p.account), ["A2"]);
+  assert.equal(isPublic(s, "A3"), true);
+});
+
+test("page thesis form mirrors the server rules", () => {
+  const f = (o) => parseThesisForm({ coin: "SOL", text: "x", target: "", invalidation: "", account: "", ...o });
+  assert.equal(f({ text: "  " }).ok, false);
+  assert.equal(f({ text: "a".repeat(501) }).ok, false);
+  assert.equal(f({ text: "\u{1F680}".repeat(500) }).ok, true);
+  assert.equal(f({ target: "-1" }).ok, false);
+  assert.equal(f({ invalidation: "abc" }).ok, false);
+  assert.deepEqual(f({ target: "150.5", account: "Acc" }).body, { coin: "SOL", text: "x", target: 150.5, account: "Acc" });
+});
