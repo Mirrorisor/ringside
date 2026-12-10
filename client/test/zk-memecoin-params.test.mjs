@@ -73,3 +73,15 @@ test("mergeParams parses a params-file JSON (strings for bigints) over a preset"
   assert.equal(p.bandBps, 200);
   assert.throws(() => mergeParams(MEMECOIN_PARAMS, { nope: 1 }), /unknown/i);
 });
+
+import { resolveTier } from "../dist/zk/pilot-params.js";
+test("M3: --tier is required unless the coin is SOL, BTC or ETH (or no coin)", () => {
+  assert.equal(resolveTier(undefined, undefined), "major");
+  for (const c of ["SOL", "BTC", "ETH"]) assert.equal(resolveTier(c, undefined), "major");
+  for (const c of ["WIF", "BONK", "sol"]) assert.throws(() => resolveTier(c, undefined), /--tier is required/);
+  assert.equal(resolveTier("WIF", "memecoin"), "memecoin");
+  assert.equal(resolveTier("BTC", "memecoin"), "memecoin");
+  assert.equal(resolveTier("WIF", "major"), "major");
+  assert.throws(() => resolveTier("WIF", "huge"), /major or memecoin/);
+  assert.throws(() => resolveTier("SOL", "toString"), /major or memecoin/);
+});

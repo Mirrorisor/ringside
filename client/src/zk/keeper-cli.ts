@@ -17,7 +17,7 @@ import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAd
 import { zkProgram } from "./program.js";
 import { Faucet } from "./faucet.js";
 import { createFaucetServer, loadFaucetKeypair, solanaFaucetChain } from "./faucet-server.js";
-import { KeeperBackoff, MultiMarkBot, defaultFeeds, fetchMarkets, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
+import { KeeperBackoff, loadKeeperKeypair, MultiMarkBot, defaultFeeds, fetchMarkets, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
 
 function parse(argv: string[]) {
   const o: Record<string, string | true> = {};
@@ -65,7 +65,7 @@ async function main() {
   const { sources, marketIds } = resolveSources(f, process.env);
   const root = repoRoot(process.cwd()) ?? repoRoot(dirname(fileURLToPath(import.meta.url)));
   if (root && (kp === root || kp.startsWith(root + sep))) throw new Error("refusing a keypair path inside the repository; keep keys outside it");
-  const signer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(kp, "utf8"))));
+  const signer = loadKeeperKeypair(kp);
   const idlPath = typeof f.idl === "string" ? f.idl : resolve(dirname(fileURLToPath(import.meta.url)), "../../../target/idl/ringside_zk_perps.json");
   const idl = JSON.parse(readFileSync(idlPath, "utf8"));
   const conn = new Connection(rpc, "confirmed");
