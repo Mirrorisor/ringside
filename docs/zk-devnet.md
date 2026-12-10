@@ -276,7 +276,13 @@ Flags added in Part 3: `--market-id` (default 1), `--tier major|memecoin` (defau
 
 ### P3.5 The faucet wallet
 
-The faucet pays from its **own** key, never the authority's. Do all of this BEFORE setting `ZK_FAUCET=1`: if the file does not exist when the service starts, Docker creates a directory in its place and the faucet will not start.
+The faucet pays from its **own** key, never the authority's. The Part 3 compose file mounts `/opt/ringside/zk-faucet.json` into `zk-keeper` **unconditionally**, whether or not `ZK_FAUCET=1` is set. So the file must exist before ANY restart or rebuild of the keeper on the Part 3 compose (P3.7 included), not just before enabling the faucet; if it is missing Docker creates a directory in its place, and the faucet cannot start. Do all of this first, and only then set `ZK_FAUCET=1`.
+
+**[droplet]** recovery, if a keeper restart already happened without the file (Docker made a directory there); run it before copying the key (it refuses to delete anything that is not an empty directory):
+
+```bash
+[ -d /opt/ringside/zk-faucet.json ] && rmdir /opt/ringside/zk-faucet.json; ls -l /opt/ringside/zk-faucet.json
+```
 
 **[laptop]** create the key (it prints a seed phrase to your terminal only; do not copy it anywhere, the key has no value) and note its address:
 
@@ -343,7 +349,7 @@ Every variable Part 3 added or changed:
 
 | Variable | File | Meaning |
 |----------|------|---------|
-| `ZK_MARKET_SOURCES` | `zk.env` | `id:hl:COIN` (Hyperliquid SOL, BTC or ETH) or `id:paper:<mint>`, comma separated; the keeper serves exactly these ids. If unset, the old `ZK_MARKET=1` form still runs market 1 with the SOL mark |
+| `ZK_MARKET_SOURCES` | `zk.env` | `id:hl:COIN` (Hyperliquid SOL, BTC or ETH), `id:paper:<mint>`, or `id:fixed:<usd>` (a held price, for winding a market down; e.g. `4:fixed:0.0031`), comma separated; the keeper serves exactly these ids. If unset, the old `ZK_MARKET=1` form still runs market 1 with the SOL mark |
 | `ZK_PAPER_URL` | `zk.env` | the paper service as the keeper reaches it; default `http://social:8791` (leave unset). Also the default for `zk-pick-coins-cli` |
 | `ZK_MARKETS` | `zk-social.env` | `<market address>:<COIN>` list for the social `/zk/markets` route and the page's market list |
 | `ZK_FAUCET` | `zk.env` | `1` turns the faucet on (inside `zk-keeper`; off otherwise) |
@@ -353,7 +359,7 @@ Every variable Part 3 added or changed:
 
 ### P3.7 Rebuild the keeper and the page
 
-**Restart the keeper after creating new markets**, so it creates its reward token accounts for them. **[droplet]** (first get the Part 3 commits onto the droplet's deploy branch the same way as Parts 1 and 2):
+**Restart the keeper after creating new markets**, so it creates its reward token accounts for them. The faucet key file of P3.5 must already be on the droplet (the compose file mounts it on every keeper start). **[droplet]** (first get the Part 3 commits onto the droplet's deploy branch the same way as Parts 1 and 2):
 
 ```bash
 cd /opt/ringside/ringside/deploy && docker compose --profile zk up -d --build zk-keeper
@@ -403,22 +409,25 @@ Then open `https://<app domain>/private`, pick a coin in the market list, claim 
 
 ### Dead-market policy
 
-If a memecoin's price source dies (no fresh price for about 24 h, delisted pool, paper market gone):
+If a memecoin's price source dies (no fresh price for about 24 h, delisted pool, paper market gone), the market cannot simply be abandoned. The program needs a **fresh** mark for every exit: `fill_close` requires a fresh mark that is newer than the close request, `forfeit` requires a fresh mark and a grace period observed continuously, and `sweep_unclaimed` only handles positions that are already Closed or Forfeited. A position nobody closes stays locked in the market. One `set_mark` is therefore not enough (it goes stale after `max_mark_age_slots`, about 60 s). The wind-down holds a price instead, with the keeper source `fixed:<usd>`, which the keeper re-posts like any other source (on change or at the heartbeat), so the mark never goes stale:
 
-1. Leave it in `ZK_MARKET_SOURCES` while positions remain (the dead source is skipped, so the keeper still fills and forfeits for it); remove it there, and its label from `ZK_MARKETS`, only when every position is settled. The final mark ages out after `max_mark_age_slots` (about 60 s), so post it when owners and the keeper are ready to act.
-2. Post one **final `set_mark`** at the last good price (as `mark_q64 = round(usd x 2^64)`), so open positions can still close, be forfeited and settle against a defined mark (a stale mark otherwise blocks everything after `max_mark_age`). Use `final-mark`.
-3. **Shrink `open_window_slots`** with `close-opens` (a `set_params` to 1) so no new opens can be requested and pending opens are refunded quickly; owners then close or settle as usual and the LP sweep follows the settle window.
+1. **Announce a close deadline** to the testers (for example 48 h out). Nothing on chain is needed for this.
+2. **Delist and hold the price.** **[droplet]** in `zk-social.env`, remove the coin's `<ADDR>:<LABEL>` from `ZK_MARKETS` (the page stops offering the market, so no new opens from the page), then `docker compose up -d social`. In `zk.env`, change its entry in `ZK_MARKET_SOURCES` to the last good price, for example `4:paper:<mint>` becomes `4:fixed:<last good usd>`, then `docker compose --profile zk up -d zk-keeper`. Delisting only hides the market in the page: `request_open` has no window check, so someone calling the program directly could still open while a fresh mark exists. Such an open is filled at the held price, and its range then lives for `range_lifetime` (24 h) from that fill.
+3. **Keep it held, and keep the keeper serving it, for at least `range_lifetime` (24 h) plus the grace (150 or 300 slots as calibrated, 1 to 2 min) after the last possible open, in practice 25 h or more after step 2.** With a fresh held mark: owners' close requests are filled (`fill_close`); ranges that were not refreshed expire, count as out of range, and the keeper starts their grace clock and then forfeits them (`mark_out_of_range`, `forfeit`); owners settle or claim. The held price is a made-up exit price, which is acceptable on devnet and is why the announcement matters.
+4. **Remove it from `ZK_MARKET_SOURCES` only when every account on the market is Done.** Closed positions can be settled for 30 days and forfeited ones claimed for 7 days; after those windows the keeper's `sweep_unclaimed` moves the rest to the LP, and the keeper only does that for markets it serves. Check the market's accounts (`open_accounts` and `liable_accounts` on the market account) before removing the source.
 
-Both steps are one command each with the authority key (**[laptop]**; `<MARKET_ID>` is the dead market, `<USD>` its last good USD price). Each re-reads the market from chain first and sends nothing if the read fails or the market belongs to another authority. The final mark:
+Two optional tools, **[laptop]**, both through `client/scripts/zk-market-admin.mjs` with the authority key. Each needs `--market-id` AND `--address <market address>` (it must equal the market of that id: every market shares one authority, so a mistyped id would otherwise hit a live market), prints the id, address and current mark, and sends nothing if the read fails.
+
+- `final-mark` posts ONE `set_mark` at `<USD>`. It is only a one-off correction: use it when the keeper is stopped (or its feed is dead and you are not holding a price) and you need to push one mark, for example to let a single `fill_close` through or to fix a bad mark. It does not replace the held price of step 2. It refuses a price more than 50% away from the current mark, and refuses while the current mark is still fresh (something is posting it), unless you add `--force`.
 
 ```bash
-cd ~/ringside-zk/client && node scripts/zk-market-admin.mjs final-mark --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --market-id <MARKET_ID> --usd <USD>
+cd ~/ringside-zk/client && node scripts/zk-market-admin.mjs final-mark --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --market-id <MARKET_ID> --address <MARKET_ADDRESS> --usd <USD>
 ```
 
-Shrink `open_window_slots` to the smallest value the program accepts (1); every other parameter is re-sent exactly as read from chain:
+- `close-opens` sets `open_window_slots` to 1 (the smallest the program accepts); every other parameter is re-sent exactly as read from chain. **It does not block `request_open`**, and it does not freeze anything: it only shortens the fill window. A pending open that is not filled within one slot after its fill delay (`window_end` uses the market's current `open_window_slots`) is refunded WITHOUT its open fee, which goes to insurance, so the opener loses that fee. Use it only after delisting (step 2), to clear out pending opens, and tell testers about the fee.
 
 ```bash
-cd ~/ringside-zk/client && node scripts/zk-market-admin.mjs close-opens --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --market-id <MARKET_ID>
+cd ~/ringside-zk/client && node scripts/zk-market-admin.mjs close-opens --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --market-id <MARKET_ID> --address <MARKET_ADDRESS>
 ```
 
 Both are covered by the local end-to-end test below.
