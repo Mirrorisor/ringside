@@ -16,7 +16,7 @@ export const PILOT_PARAMS = {
   maxRatePerHour: 100_000_000n,
   /** A range lives 24 h; the page refreshes it before expiry (< 2 h left). */
   rangeLifetimeSecs: 86_400n,
-  /** Range half-widths 15% / 25% / 40% (wide enough for 5x max leverage with a 10% maintenance margin). */
+  /** Range half-widths 15% / 25% / 40% (at 15% the long cap is 4.2x with a 10% maintenance margin; the page offers only the leverage the circuit accepts). */
   rangeWidthsBps: [1500, 2500, 4000],
   /** 300 slots (~2 min) out-of-range before a keeper may forfeit: rides out a mark-bot hiccup, short enough for a demo. */
   graceSlots: 300n,
@@ -158,4 +158,13 @@ export function validateParams(p: MarketParams): void {
   if (!(f < lim)) fail("funding index headroom exceeds 80 bits (maxRatePerHour x rangeLifetimeSecs)");
   const g = (p.maxRatePerHour * p.refreshSlackSecs) / 3600n;
   if (!(f + g < lim)) fail("funding index headroom with refresh slack exceeds 80 bits");
+}
+
+/** A coin label for the social `ZK_MARKETS` list: 1-16 of letters, digits, dot, underscore, hyphen. */
+export function validCoinLabel(label: string): boolean { return /^[A-Za-z0-9._-]{1,16}$/.test(label); }
+
+/** The `ZK_MARKETS` entry the init script prints (`<market address>:<COIN>`); throws on a bad label. */
+export function zkMarketsEntry(marketAddress: string, coin: string): string {
+  if (!validCoinLabel(coin)) throw new Error("--coin is 1-16 characters: letters, digits, . _ -");
+  return `${marketAddress}:${coin}`;
 }

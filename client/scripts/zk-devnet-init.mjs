@@ -1,6 +1,6 @@
 // Initialises a ZK pilot market (Authority price source) with a tier's documented params and seeds LP capital. Idempotent.
 //   node scripts/zk-devnet-init.mjs --rpc <url> --program <programId> --keypair <authority keypair path> --mint <usdc-like mint>
-//        [--market-id <u32, default 1>] [--tier major|memecoin, default major] [--params-file <json>] [--lp-amount <whole USDC, default 1000000 major / 300000 memecoin>] [--idl <path>]
+//        [--market-id <u32, default 1>] [--tier major|memecoin, default major] [--params-file <json>] [--lp-amount <whole USDC, default 1000000 major / 300000 memecoin>] [--coin <label for the printed ZK_MARKETS line, default SOL>] [--idl <path>]
 // --params-file is a JSON object whose fields override the tier preset (bigint fields as numbers or decimal strings); the result is checked by the TS mirror of the
 // program's validate_params before anything is sent.
 // Run after `npm run build` (reads dist/). The keypair is the market authority (also the mint authority in the runbook); it is read once and never printed.
@@ -13,7 +13,7 @@ import { Connection, Keypair, PublicKey, SystemProgram } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getAccount, getAssociatedTokenAddressSync, getMint } from "@solana/spl-token";
 import { BN } from "../dist/perps/anchor.js";
 import { zkProgram, marketPda, vaultPda } from "../dist/zk/program.js";
-import { TIER_PARAMS, TIER_LP_USDC, PILOT_MARKET_ID, mergeParams, validateParams } from "../dist/zk/pilot-params.js";
+import { TIER_PARAMS, TIER_LP_USDC, PILOT_MARKET_ID, mergeParams, validateParams, zkMarketsEntry } from "../dist/zk/pilot-params.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 function parse(argv) {
@@ -53,6 +53,8 @@ async function main() {
   if (!/^\d+$/.test(f["lp-amount"] ?? "1")) throw new Error("--lp-amount is whole USDC (an integer)");
   const marketId = f["market-id"] === undefined ? PILOT_MARKET_ID : Number(f["market-id"]);
   if (!/^\d+$/.test(f["market-id"] ?? "1") || !Number.isInteger(marketId) || marketId < 1 || marketId > 0xffffffff) throw new Error("--market-id is an integer from 1 to 4294967295");
+  const coin = f.coin ?? "SOL";
+  zkMarketsEntry("x", coin); // validates the label before anything is sent
   const lpUsdc = BigInt(f["lp-amount"] ?? TIER_LP_USDC[tier]);
   const root = repoRoot(process.cwd()) ?? repoRoot(here);
   if (root && (kpPath === root || kpPath.startsWith(root + sep))) throw new Error("refusing a keypair path inside the repository; keep keys outside it");
@@ -107,6 +109,6 @@ async function main() {
   show("rangeWidthsBps", mk.rangeWidthsBps.join(" / "));
   show("tiers", mk.tiers.map((t) => usdc(t.toString())).join(" / "));
   console.log("\nweb env: VITE_ZK_PROGRAM_ID=" + programId.toBase58() + " VITE_ZK_MARKET=" + marketId);
-  console.log("social env (only to turn on the social ZK routes): ZK_MARKETS=" + market.toBase58() + ":SOL");
+  console.log("social env (only to turn on the social ZK routes): ZK_MARKETS=" + zkMarketsEntry(market.toBase58(), coin));
 }
 main().catch((e) => { console.error(e instanceof Error ? e.message.split("\n")[0] : "error"); process.exit(1); });

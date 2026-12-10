@@ -28,7 +28,7 @@ Defined in `client/src/zk/pilot-params.ts` (one source for the init script and t
 | max_mark_age_slots | 150 (~60 s) | three mark-bot periods; the bot also re-sends an unchanged price every 40 s so a flat market never goes stale |
 | rate_per_hour / max_rate_per_hour | 0 / 100,000,000 | funding off for the pilot; the ceiling fixes the proofs' headroom (Fmax 2.4e9 for 24 h) |
 | range_lifetime_secs | 86,400 (24 h) | the page refreshes a range before it has 2 h left |
-| range_widths_bps | 1500 / 2500 / 4000 | 15/25/40% half-widths: wide enough for 5x with a 10% maintenance margin |
+| range_widths_bps | 1500 / 2500 / 4000 | 15/25/40% half-widths; at 15% the long cap is 4.2x with a 10% maintenance margin, and the page offers only the leverage the circuit accepts per width |
 | grace_slots | 300 (~2 min) | rides out a mark-bot hiccup before a keeper may forfeit |
 | fill_delay_slots | 10 (~4 s) | request and fill cannot be the same instant, so the public band cannot be picked with hindsight. In practice a fill also waits for the next mark after the request: up to ~20 s |
 | open_window_slots | 300 (~2 min) | a pending open not filled by then is refunded |
@@ -198,6 +198,238 @@ The public feed, the "Show PnL" toggle and theses are served by the main `social
 3. To turn them off again: delete `deploy/zk-social.env` and `docker compose up -d social`. Public reveals already stored stay in the database (they are permanent by design).
 
 The social image carries the program IDL (`/target/idl/ringside_zk_perps.json`), so no extra file is needed.
+
+## Part 3: more coins and the faucet
+
+Part 3 adds markets 2 to 8 (BTC and ETH from Hyperliquid, five memecoins from the paper service) and a tester faucet. Markets 2-3 use the `major` tier (the SOL pilot's parameters) and markets 4-8 the `memecoin` tier (max 3x, 10% maintenance, widths 15/25/40%, tiers 50 / 100 / 1,000 USDC, close fee 0.25, max notional 3,000 USDC). Everything is devnet. Each command below is ONE line (paste it whole) and says which machine it runs on: **[laptop]** is WSL on the founder's Windows laptop (user `glyde`, repo `~/ringside-zk`, devnet keys only in `~/zk-devnet/`); **[droplet]** is the server (`/opt/ringside`). Placeholders in `<ANGLE BRACKETS>` are yours to fill; nothing here contains a key. `<ID>` is the pilot program id (the one printed by `solana address -k ~/zk-devnet/program-keypair.json`) and `<MINT>` is the test-USDC mint of step 5; use the same two values as for market 1.
+
+### P3.1 Pick 5 coins (and get the founder's confirmation)
+
+**[droplet]** list the top candidates by 24 h volume x liquidity from the paper service (public fields only):
+
+```bash
+cd /opt/ringside/ringside/deploy && docker compose exec -T social node dist/paper/cli/zk-pick-coins-cli.js --top 10
+```
+
+It prints rank, symbol, liquidity, 24 h volume, pool age (`n/a` when the paper view has none) and the mint. **Stop here and send the table to the founder.** Nothing is created until they confirm exactly 5 coins. Note the 5 mints and a short label for each (letters, digits, `.`, `_`, `-`, at most 16 characters).
+
+### P3.2 Fetch history and calibrate
+
+**[droplet]** fetch 72 h of 1-minute candles for the confirmed mints (about 6 minutes; the free GeckoTerminal tier is rate limited):
+
+```bash
+cd /opt/ringside/ringside/deploy && docker compose exec -T social node dist/paper/cli/memecoin-fetch-cli.js --mint <M1>,<M2>,<M3>,<M4>,<M5> --hours 72 --out /data/backtest/memecoins.json
+```
+
+**[droplet]** calibrate (maintenance margin, range widths and grace per coin, tested against the backtest at the maximum leverage the circuit allows):
+
+```bash
+cd /opt/ringside/ringside/deploy && docker compose exec -T social node dist/paper/cli/zk-calibrate-cli.js --in /data/backtest/memecoins.json --mints <M1>,<M2>,<M3>,<M4>,<M5> > /tmp/calib.txt
+```
+
+**[laptop]** copy it over and read it (the table per coin, then one JSON line per coin at the end):
+
+```bash
+scp root@<droplet>:/tmp/calib.txt ~/zk-devnet/calib.txt && cat ~/zk-devnet/calib.txt
+```
+
+- **A coin whose line says `"params":null` (or "no candidate within 0.50%") is too volatile for the pilot's safety target. Do not create a market for it: pick another coin (back to P3.1, and fetch/calibrate again).**
+- "no history, default tier" means the mint was not in the fetched data: fetch it again or choose another coin.
+
+**[laptop]** turn each coin's line into its params file (one command per coin; the file holds only the calibrated maintenance, widths and grace. The calibrator's `maxLev` is a fractional per-width figure, so it is dropped: the tier's max 3x stays and the page offers the lower per-width cap itself):
+
+```bash
+cd ~/ringside-zk/client && node -e 'const m=process.argv[1];const l=require("fs").readFileSync(process.env.HOME+"/zk-devnet/calib.txt","utf8").split("\n").filter(x=>x.startsWith("{")).map(x=>JSON.parse(x)).find(x=>x.mint===m);if(!l||!l.params){console.error("no params for "+m);process.exit(1)};delete l.params.maxLev;require("fs").writeFileSync(process.env.HOME+"/zk-devnet/params-"+process.argv[2]+".json",JSON.stringify(l.params));console.log(l.params)' <M1> <LABEL1>
+```
+
+### P3.3 Create markets 2-8
+
+**[laptop]** make sure the authority holds enough test USDC first. The LP seeds are 1,000,000 per major and 300,000 per memecoin, so markets 2-8 need 3,500,000, and the faucet (P3.5) needs more. Mint 5,000,000 to the authority's token account (it already exists from step 5):
+
+```bash
+spl-token mint <MINT> 5000000 --mint-authority ~/zk-devnet/authority.json --fee-payer ~/zk-devnet/authority.json --url devnet
+```
+
+**[laptop]** build once, then create BTC and ETH (major tier, defaults: LP 1,000,000 each):
+
+```bash
+cd ~/ringside-zk/client && npm ci && npm run build
+```
+
+```bash
+cd ~/ringside-zk/client && node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --mint <MINT> --market-id 2 --tier major --coin BTC
+```
+
+```bash
+cd ~/ringside-zk/client && node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --mint <MINT> --market-id 3 --tier major --coin ETH
+```
+
+**[laptop]** then one command per memecoin, market ids 4 to 8 (memecoin tier, LP default 300,000):
+
+```bash
+cd ~/ringside-zk/client && node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --mint <MINT> --market-id 4 --tier memecoin --params-file ~/zk-devnet/params-<LABEL4>.json --coin <LABEL4>
+```
+
+Flags added in Part 3: `--market-id` (default 1), `--tier major|memecoin` (default major), `--params-file <json>` (overrides the tier's fields; checked against the program's rules before anything is sent), `--lp-amount` (default 1,000,000 major / 300,000 memecoin), `--coin <LABEL>` (the label in the printed `ZK_MARKETS` line, default `SOL`; 1-16 of letters, digits, `.`, `_`, `-`). Each run is idempotent, and prints the market address and a `social env` line like `ZK_MARKETS=<market address>:<LABEL>`. **Write down all of them (ids 1 to 8):** they go in P3.6. The script also refuses an id that someone else already created ("exists with another authority"); use another id and keep the mapping consistent everywhere.
+
+(P3.4, the LP seed, is part of each init run above: it deposits the tier's LP once, when the market has none. If it stops with "holds ... need ...", mint more USDC as shown above and run the same command again.)
+
+### P3.5 The faucet wallet
+
+The faucet pays from its **own** key, never the authority's. Do all of this BEFORE setting `ZK_FAUCET=1`: if the file does not exist when the service starts, Docker creates a directory in its place and the faucet will not start.
+
+**[laptop]** create the key (it prints a seed phrase to your terminal only; do not copy it anywhere, the key has no value) and note its address:
+
+```bash
+solana-keygen new --no-bip39-passphrase -o ~/zk-devnet/faucet.json && solana address -k ~/zk-devnet/faucet.json
+```
+
+**[laptop]** fund it with devnet SOL (0.05 SOL per claim, up to 2.5 SOL a day, plus a little rent for each new recipient's token account; 5 SOL lasts about two days at full use):
+
+```bash
+solana transfer <FAUCET_ADDRESS> 5 --from ~/zk-devnet/authority.json --fee-payer ~/zk-devnet/authority.json --url devnet --allow-unfunded-recipient
+```
+
+**[laptop]** create the faucet's test-USDC token account, and fund it (1,000 USDC per claim, up to 50,000 a day; 200,000 is four days at full use). The create command prints the token account address; use it as `<FAUCET_USDC_ACCOUNT>`:
+
+```bash
+spl-token create-account <MINT> --owner <FAUCET_ADDRESS> --fee-payer ~/zk-devnet/authority.json --url devnet
+```
+
+```bash
+spl-token mint <MINT> 200000 <FAUCET_USDC_ACCOUNT> --mint-authority ~/zk-devnet/authority.json --fee-payer ~/zk-devnet/authority.json --url devnet
+```
+
+**[laptop]** copy the key to the droplet at a path outside the repo:
+
+```bash
+scp ~/zk-devnet/faucet.json root@<droplet>:/opt/ringside/zk-faucet.json
+```
+
+**[droplet]** lock it down exactly like `zk-keeper.json`:
+
+```bash
+chown 1000:1000 /opt/ringside/zk-faucet.json && chmod 400 /opt/ringside/zk-faucet.json
+```
+
+**Refill** later, whenever `/zk-faucet/status` shows `faucetUsdc` or `faucetSol` running low. **[laptop]** USDC (the first of the two) and SOL:
+
+```bash
+spl-token mint <MINT> 200000 <FAUCET_USDC_ACCOUNT> --mint-authority ~/zk-devnet/authority.json --fee-payer ~/zk-devnet/authority.json --url devnet
+```
+
+```bash
+solana transfer <FAUCET_ADDRESS> 5 --from ~/zk-devnet/authority.json --fee-payer ~/zk-devnet/authority.json --url devnet
+```
+
+If the authority is low on devnet SOL: `solana airdrop 2 ~/zk-devnet/authority.json --url devnet` (rate limited; repeat later). An empty faucet answers testers with a clear error and does not send anything.
+
+### P3.6 Set the environment variables
+
+**[droplet]** edit `/opt/ringside/ringside/deploy/zk.env` (the keeper; never `deploy/.env`):
+
+```
+ZK_MARKET_SOURCES=1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<M1>,5:paper:<M2>,6:paper:<M3>,7:paper:<M4>,8:paper:<M5>
+ZK_FAUCET=1
+```
+
+**[droplet]** edit `/opt/ringside/ringside/deploy/zk-social.env` (the social routes; this is the only list of markets the server accepts, and the label comes from it; use the exact addresses the init runs printed):
+
+```
+ZK_MARKETS=<ADDR1>:SOL,<ADDR2>:BTC,<ADDR3>:ETH,<ADDR4>:<LABEL4>,<ADDR5>:<LABEL5>,<ADDR6>:<LABEL6>,<ADDR7>:<LABEL7>,<ADDR8>:<LABEL8>
+```
+
+Every variable Part 3 added or changed:
+
+| Variable | File | Meaning |
+|----------|------|---------|
+| `ZK_MARKET_SOURCES` | `zk.env` | `id:hl:COIN` (Hyperliquid SOL, BTC or ETH) or `id:paper:<mint>`, comma separated; the keeper serves exactly these ids. If unset, the old `ZK_MARKET=1` form still runs market 1 with the SOL mark |
+| `ZK_PAPER_URL` | `zk.env` | the paper service as the keeper reaches it; default `http://social:8791` (leave unset). Also the default for `zk-pick-coins-cli` |
+| `ZK_MARKETS` | `zk-social.env` | `<market address>:<COIN>` list for the social `/zk/markets` route and the page's market list |
+| `ZK_FAUCET` | `zk.env` | `1` turns the faucet on (inside `zk-keeper`; off otherwise) |
+| `ZK_FAUCET_MINT` | `zk.env` | optional; the faucet's test-USDC mint, default the markets' mint |
+| `ZK_FAUCET_KEYPAIR`, `ZK_FAUCET_CLAIMS`, `ZK_FAUCET_PORT` | `zk.env` | optional; defaults `/run/zk/faucet.json`, `/data/zk-faucet/claims.json`, `8792`. The compose file mounts the key and the claims volume at those paths: leave them alone |
+| `VITE_ZK_FAUCET` | laptop, at page build time | where the page's faucet card talks to; default `<origin>/zk-faucet` (what Caddy proxies); `off` hides the card |
+
+### P3.7 Rebuild the keeper and the page
+
+**Restart the keeper after creating new markets**, so it creates its reward token accounts for them. **[droplet]** (first get the Part 3 commits onto the droplet's deploy branch the same way as Parts 1 and 2):
+
+```bash
+cd /opt/ringside/ringside/deploy && docker compose --profile zk up -d --build zk-keeper
+```
+
+**[droplet]** the social service (the `/zk/markets` route and `ZK_MARKETS`):
+
+```bash
+cd /opt/ringside/ringside/deploy && docker compose up -d --build social
+```
+
+**[laptop]** build the page, as in step 8 (the `VITE_*` values are baked in; add `VITE_ZK_FAUCET=off` only if you want no faucet card; the page reads its market list from `/social/zk/markets`, and `VITE_ZK_MARKET=1` is only the fallback):
+
+```bash
+cd ~/ringside-zk/client && npm run zk:artifacts && VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_ZK_PROGRAM_ID=<ID> VITE_ZK_RPC=https://api.devnet.solana.com VITE_ZK_MARKET=1 npx vite build
+```
+
+**[laptop]** copy it to the droplet:
+
+```bash
+cd ~/ringside-zk/client && rsync -a dist-app/private.html dist-app/zk dist-app/assets root@<droplet>:/opt/ringside/zk-pilot/
+```
+
+### P3.8 Verify
+
+**[droplet]** the market list has all 8 markets with the right labels:
+
+```bash
+curl -s https://<app domain>/social/zk/markets
+```
+
+**[droplet]** the faucet is up and funded (`remainingToday` 50, and `faucetUsdc` / `faucetSol` non-null):
+
+```bash
+curl -s https://<app domain>/zk-faucet/status
+```
+
+**[droplet]** the keeper serves 8 markets and posts marks, and the faucet started (`faucet up on :8792`, no "why it did not start" line):
+
+```bash
+cd /opt/ringside/ringside/deploy && docker compose logs --tail 60 zk-keeper
+```
+
+Expect `keeper up: 8 markets`, and `mark-bot: set_mark ok (8 markets, 1 tx)` about every 10-20 s. A market whose price is skipped (paper service down, mint missing, quote older than 30 s) is logged and the others keep posting. A market whose authority is not the keeper key is logged once and excluded.
+
+Then open `https://<app domain>/private`, pick a coin in the market list, claim from the faucet with a fresh wallet, and open the smallest tier.
+
+### Dead-market policy
+
+If a memecoin's price source dies (no fresh price for about 24 h, delisted pool, paper market gone):
+
+1. Take it out of `ZK_MARKET_SOURCES` only after step 2, and drop the label from `ZK_MARKETS` after step 3.
+2. Post one **final `set_mark`** at the last good price (as `mark_q64 = round(usd x 2^64)`), so open positions can still close, be forfeited and settle against a defined mark (a stale mark otherwise blocks everything after `max_mark_age`).
+3. **Shrink `open_window_slots`** with `set_params` (to 1) so no new opens can be requested and pending opens are refunded quickly; owners then close or settle as usual and the LP sweep follows the settle window.
+
+There is no script for steps 2 and 3 yet. Until one exists, do them from `~/ringside-zk/client` with the authority key, in one line each (UNTESTED against devnet: try them on a market you can afford to break first). The final mark (replace `<ID>`, `<MARKET_ID>`, `<USD>`):
+
+```bash
+cd ~/ringside-zk/client && node --input-type=module -e 'import fs from "node:fs";import {AnchorProvider,Wallet} from "@coral-xyz/anchor";import {Connection,Keypair,PublicKey,Transaction,sendAndConfirmTransaction} from "@solana/web3.js";import {zkProgram,setMarkIx} from "./dist/zk/program.js";const [pid,id,usd]=process.argv.slice(1);const kp=Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(process.env.HOME+"/zk-devnet/authority.json","utf8"))));const c=new Connection("https://api.devnet.solana.com","confirmed");const p=zkProgram(new AnchorProvider(c,new Wallet(kp),{commitment:"confirmed"}),new PublicKey(pid),JSON.parse(fs.readFileSync("../target/idl/ringside_zk_perps.json","utf8")));const q=BigInt(Math.round(Number(usd)*2**64));const tx=new Transaction().add(...(await setMarkIx(p,{marketId:Number(id),authority:kp.publicKey,markQ64:q})));console.log(await sendAndConfirmTransaction(c,tx,[kp]))' <ID> <MARKET_ID> <USD>
+```
+
+Shrinking `open_window_slots` (`set_params` takes the full parameter set: this re-sends the market's current parameters with only that field changed):
+
+```bash
+cd ~/ringside-zk/client && node --input-type=module -e 'import fs from "node:fs";import {AnchorProvider,Wallet} from "@coral-xyz/anchor";import {Connection,Keypair,PublicKey,SystemProgram} from "@solana/web3.js";import {zkProgram,marketPda} from "./dist/zk/program.js";import {BN} from "./dist/perps/anchor.js";const [pid,id]=process.argv.slice(1);const kp=Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(process.env.HOME+"/zk-devnet/authority.json","utf8"))));const c=new Connection("https://api.devnet.solana.com","confirmed");const P=new PublicKey(pid);const p=zkProgram(new AnchorProvider(c,new Wallet(kp),{commitment:"confirmed"}),P,JSON.parse(fs.readFileSync("../target/idl/ringside_zk_perps.json","utf8")));const m=marketPda(P,Number(id));const mk=await p.account.zkMarket.fetch(m);const {authority,usdcMint,vault,lpCapital,markQ64,...rest}=mk;const params={...rest,openWindowSlots:new BN(1)};console.log(await p.methods.setParams(params).accountsPartial({authority:kp.publicKey,market:m}).signers([kp]).rpc())' <ID> <MARKET_ID>
+```
+
+If the second one is rejected with an argument error, it is the script, not the market: ask a developer to add a proper `set_params` command rather than editing it by hand.
+
+### Local end-to-end test (Part 3)
+
+**[laptop]** the multi-market and faucet end-to-end test runs on a local validator and needs the v0 (`sbpf-solana-solana`) build of the devnet-feature program, which the local 2.3 validator can load (`target/deploy` is not touched):
+
+```bash
+cd ~/ringside-zk/client && ZK_LOCALNET_SO=<path to the v0 build .so> npm run test:zk-int-multi
+```
 
 ## Known limitations of the pilot
 
