@@ -17,7 +17,7 @@ import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
 import { friendlyError, priceErrorCodes } from "../../src/zk/page/errors";
 import { createSocialApi, initialSocial, reduceSocial, type SocialEvent, type SocialState } from "../../src/zk/page/social";
-import { fallbackMarkets, loadMarkets } from "../../src/zk/page/markets";
+import { fallbackMarkets, loadMarketsInfo, resolveMarketId } from "../../src/zk/page/markets";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError } from "../../src/zk/page/faucet";
 
@@ -144,16 +144,27 @@ async function readMarket(id: number = state.marketId): Promise<{ raw: any; view
   return { raw, view: toMarketView(raw), slot, now };
 }
 
+const unlistedMarkets = new Map<string, number | null>(); // market address -> verified id (null: not a market of this program)
 const commitmentOk = new Map<string, boolean>(); // account -> memo matches the on-chain commitment (checked once per account)
 /** Recover this wallet's positions from the chain alone: every account the wallet owns in this program (one scan, all markets), memo opened with the memo key. */
 async function scan(): Promise<ScanEntry[]> {
   const { program: p } = chainSetup();
-  const ids = new Map(state.markets.map((m) => [marketKey(m.id).toBase58(), m.id] as const));
+  const ids = new Map<string, number>(state.markets.map((m) => [marketKey(m.id).toBase58(), m.id] as const));
   const all = await (p.account as any).zkAccount.all([{ memcmp: { offset: 8 + 32, bytes: external!.owner.toBase58() } }]);
   const out: ScanEntry[] = [];
   for (const { publicKey, account } of all as { publicKey: PublicKey; account: any }[]) {
-    const marketId = ids.get((account.market as PublicKey).toBase58());
-    if (marketId === undefined) continue; // a market this page does not list
+    const mk = (account.market as PublicKey).toBase58();
+    let marketId = ids.get(mk);
+    if (marketId === undefined) {
+      // A market missing from the list (its read failed at load, or the list came from the fallback): learn it from the chain so the position is still
+      // shown and auto-refreshed. Accepted only if the market account is the program's, and its id derives back to this very address.
+      const found = await resolveMarketId(mk, unlistedMarkets,
+        async (a) => { const m = await (p.account as any).zkMarket.fetch(new PublicKey(a)); return Number(m.id); },
+        (id) => marketKey(id).toBase58());
+      if (found === null) continue;
+      marketId = found; ids.set(mk, found);
+      dispatch({ type: "add-markets", markets: [{ id: found, coin: `#${found}`, address: mk }] });
+    }
     const chain = toChain(publicKey, account);
     let memo = openMemo(keys!.memoKey, publicKey, Uint8Array.from(account.memo));
     if (memo) {
@@ -486,13 +497,15 @@ const handlers = {
 };
 
 paint();
-void (async () => {
-  if (!configured) return;
-  const list = await loadMarkets(socialBase, fallback);
-  if (list.length) dispatch({ type: "markets", markets: list });
-  else dispatch({ type: "error", message: "No markets are configured for this page." });
-  void refreshFeed();
-})();
+/** Asks for the market list; while it is incomplete (fallback, or a market the service could not read) it is asked again every minute. */
+async function loadMarketList(first: boolean) {
+  const { markets, complete } = await loadMarketsInfo(socialBase, fallback);
+  if (markets.length) dispatch({ type: "markets", markets });
+  else if (first) dispatch({ type: "error", message: "No markets are configured for this page." });
+  if (first) void refreshFeed();
+  if (!complete && socialBase) setTimeout(() => void loadMarketList(false), 60_000);
+}
+if (configured) void loadMarketList(true);
 void refreshFaucet();
 setInterval(() => void refreshFaucet(), 60_000);
 setInterval(() => void poll(), POLL_MS);

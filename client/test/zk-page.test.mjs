@@ -538,3 +538,58 @@ test("T6: every faucet error code has its own plain message, and a refusal reach
   await assert.rejects(refuse.claim("W"));
   assert.equal(calls, 0);
 });
+
+// ---- Task 6 fix round 1: positions in a market missing from the list ----
+import { resolveMarketId, loadMarketsInfo } from "../dist/zk/page/markets.js";
+
+test("T6 fix: a scanned position in an unlisted market still appears, its market is added, and it is polled and refreshed like the rest", () => {
+  let s = multi();
+  s = reduce(s, { type: "add-markets", markets: [{ id: 9, coin: "#9", address: "MK9" }] });
+  assert.deepEqual(s.markets.map((m) => m.id), [1, 4, 5, 9]);
+  assert.equal(s.markets[3].discovered, true);
+  assert.equal(reduce(s, { type: "add-markets", markets: [{ id: 9, coin: "#9" }, { id: 1, coin: "X" }] }).markets.length, 4, "known ids are not added twice");
+  s = reduce(s, { type: "market", id: 9, market: { ...market, markQ64: 7n * Q }, slot: 1_000, now: 10_000 });
+  s = reduce(s, { type: "scanned", entries: [{ marketId: 9, chain: chain({ account: "U1", lo: 5n * Q, hi: 9n * Q, entryQ64: 7n * Q }), memo: memo() }] });
+  assert.deepEqual(positionsByMarket(s).map((g) => [g.marketId, g.coin, g.positions[0].account]), [[9, "#9", "U1"]]);
+  const v = positionView(s, s.positions[0]);
+  assert.equal(v.mark, 7n * Q, "its own market's mark");
+  // a list reload (retry) keeps the discovered market unless the list now names it
+  const r = reduce(s, { type: "markets", markets: [{ id: 1, coin: "SOL" }, { id: 4, coin: "WIF" }] });
+  assert.deepEqual(r.markets.map((m) => m.id), [1, 4, 9]);
+  const named = reduce(s, { type: "markets", markets: [{ id: 9, coin: "MEME" }, { id: 1, coin: "SOL" }] });
+  assert.deepEqual(named.markets.map((m) => [m.id, m.coin, !!m.discovered]), [[9, "MEME", false], [1, "SOL", false]]);
+  // a refresh is due for the hidden-no-more position when its market's mark leaves the range
+  const out = reduce(s, { type: "market", id: 9, market: { ...market, markQ64: 9n * Q }, slot: 1_001, now: 10_001 });
+  assert.equal(positionView(out, out.positions[0]).refreshDue, true);
+});
+
+test("T6 fix: an unlisted market is accepted only if its id derives back to the address the account names", async () => {
+  const derive = (id) => `MK${id}`;
+  const known = new Map();
+  let reads = 0;
+  const ok = async () => { reads++; return 9; };
+  assert.equal(await resolveMarketId("MK9", known, ok, derive), 9);
+  assert.equal(await resolveMarketId("MK9", known, ok, derive), 9);
+  assert.equal(reads, 1, "remembered");
+  assert.equal(await resolveMarketId("MKX", known, async () => 9, derive), null, "id does not derive to this address");
+  assert.equal(await resolveMarketId("MKX", known, async () => { throw new Error("x"); }, derive), null, "answer for MKX is remembered as not a market");
+  assert.equal(await resolveMarketId("MKY", known, async () => null, derive), null, "not a program market");
+  const flaky = new Map();
+  assert.equal(await resolveMarketId("MK3", flaky, async () => { throw new Error("rpc"); }, derive), null);
+  assert.equal(flaky.has("MK3"), false, "a failed read is retried on the next poll");
+  assert.equal(await resolveMarketId("MK3", flaky, async () => 3, derive), 3);
+  for (const bad of [-1, 1.5, 2 ** 33, NaN]) assert.equal(await resolveMarketId(`MK${bad}`, new Map(), async () => bad, () => `MK${bad}`), null);
+});
+
+test("T6 fix: the market list is called incomplete (and so asked again) after a fallback or a market the service could not read", async () => {
+  const fb = fallbackMarkets("1", "SOL");
+  const resp = (markets) => async () => ({ status: 200, json: async () => ({ markets }) });
+  const a = { id: 1, coin: "SOL", available: true }, b = { id: 4, coin: "WIF", available: true };
+  assert.equal((await loadMarketsInfo("https://x", fb, resp([a, b]))).complete, true);
+  const part = await loadMarketsInfo("https://x", fb, resp([a, { id: null, coin: "WIF", available: false }]));
+  assert.equal(part.complete, false);
+  assert.deepEqual(part.markets.map((m) => m.id), [1]);
+  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => { throw new Error("down"); }), { markets: fb, complete: false });
+  assert.deepEqual(await loadMarketsInfo("", fb, resp([a])), { markets: fb, complete: false });
+  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => ({ status: 404, json: async () => ({}) })), { markets: fb, complete: false });
+});
