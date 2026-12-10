@@ -1,0 +1,196 @@
+# ZK private perps: devnet pilot runbook
+
+A devnet-only pilot of private positions (`programs/ringside_zk_perps`, client in `client/src/zk` and `client/app/private`). One market: SOL, priced by an authority-set mark. Nothing here touches mainnet, the paper app's defaults, or real money.
+
+**Hard rules**
+
+- Never put a seed phrase or private key in a doc, a command line, a chat, git, or a Docker image. Keypairs are files outside the repo; commands only ever name their paths.
+- The pilot program id is a fresh keypair used for devnet only. Never reuse a mainnet program key, and never deploy with a mainnet wallet.
+- The proving keys are DEV keys (rule in step 3).
+
+## Roles and keys
+
+| Key | Where it lives | What it is for |
+|-----|----------------|----------------|
+| Program keypair | founder's laptop, `~/zk-devnet/program-keypair.json` | its public key is the program id; used once at first deploy |
+| Deploy wallet | founder's laptop, devnet only (`~/zk-devnet/deploy-wallet.json`) | pays for deploy, is the upgrade authority |
+| Pilot authority | laptop (init), copied to the droplet as `/opt/ringside/zk-keeper.json` | market authority, mint authority, keeper and mark-bot signer. Devnet only, holds only free devnet tokens |
+
+Create the keys with `solana-keygen new --no-bip39-passphrase -o <path>` (it prints a seed phrase to your terminal only: do not copy it anywhere; these keys are disposable and have no value).
+
+## Pilot parameters (market 1)
+
+Defined in `client/src/zk/pilot-params.ts` (one source for the init script and this table), equal to `zk/spec/test-params.json`, which the Rust tests check against `validate_params`. Slots are about 400 ms.
+
+| Parameter | Value | Why |
+|-----------|-------|-----|
+| price source | Authority | the only source a devnet build allows; mark-bot posts Hyperliquid SOL mid |
+| max_mark_age_slots | 150 (~60 s) | three mark-bot periods; the bot also re-sends an unchanged price every 40 s so a flat market never goes stale |
+| rate_per_hour / max_rate_per_hour | 0 / 100,000,000 | funding off for the pilot; the ceiling fixes the proofs' headroom (Fmax 2.4e9 for 24 h) |
+| range_lifetime_secs | 86,400 (24 h) | the page refreshes a range before it has 2 h left |
+| range_widths_bps | 1500 / 2500 / 4000 | 15/25/40% half-widths: wide enough for 5x with a 10% maintenance margin |
+| grace_slots | 300 (~2 min) | rides out a mark-bot hiccup before a keeper may forfeit |
+| fill_delay_slots | 10 (~4 s) | request and fill cannot be the same instant, so the public band cannot be picked with hindsight. In practice a fill also waits for the next mark after the request: up to ~20 s |
+| open_window_slots | 300 (~2 min) | a pending open not filled by then is refunded |
+| claim_window_secs / settle_window_secs | 7 d / 30 d | time to claim after close / to settle before the LP sweep |
+| band_bps | 100 | public price band at request: mark -/+ 1% |
+| maint_bps / max_lev | 1000 / 5 | 10% maintenance, 5x |
+| tiers | 100 / 1,000 / 10,000 USDC | collateral tiers (public) |
+| max_notional | 50,000 USDC | top tier x 5x |
+| max_payout_mult | 10 | a position is paid at most 10x its tier |
+| open / close fee, keeper reward | 1 / 0.5 / 1 USDC | all below the smallest tier |
+| forfeit_penalty_bps | 1000 | 10% |
+| min_private_positions | 5 | threshold for the program's "private enough" event |
+| oi_insurance_mult_bps | 50,000 | OI cap: sum(tiers) x 5 <= LP x 5. The payout reserve (sum(tiers) x 10 <= LP) binds first, so LP capital L supports L/10 of aggregate collateral |
+| refresh_slack_secs | 120 | a refresh proof may lag the funding index by 2 min of the max rate |
+| LP seed (script default) | 1,000,000 USDC | supports 100,000 USDC of aggregate collateral at max payout (ten 10,000 tiers) |
+
+Change them later with `set_params` (the price source cannot change; the program re-checks the LP reserve).
+
+## Steps
+
+### 1. Fresh devnet program key; set the id
+
+On the founder's laptop, on a local deploy branch (do not merge it into `zk-design`: tests and the local validator use the dev key in `target/deploy`):
+
+```bash
+mkdir -p ~/zk-devnet && cd ~/zk-devnet
+solana-keygen new --no-bip39-passphrase -o program-keypair.json
+solana-keygen new --no-bip39-passphrase -o deploy-wallet.json
+solana-keygen new --no-bip39-passphrase -o authority.json
+ID=$(solana address -k program-keypair.json); echo "$ID"
+```
+
+Put `$ID` in these places in the repo (`git checkout -b zk-devnet-deploy` first):
+
+- `programs/ringside_zk_perps/src/lib.rs`: `declare_id!("<ID>")`
+- `Anchor.toml`: `ringside_zk_perps` under `[programs.devnet]`
+- `client/src/programids.ts` does not list the zk program: the page and tools take the id from `VITE_ZK_PROGRAM_ID` / `--program`, so there is nothing to edit there.
+
+### 2. Build with the devnet feature
+
+```bash
+cd <repo>
+anchor build -p ringside_zk_perps -- --features devnet
+```
+
+Only a `--features devnet` build can use the Authority price source (`set_mark`); a mainnet build refuses it in `validate_params`.
+
+### 3. DEV proving keys (rule, Ruling R1)
+
+The `zk/build/*_final.zkey` files must be the ones that produced `programs/ringside_zk_perps/src/vk.rs`. **Never rerun `npm run setup:dev` in `zk/` without regenerating `vk.rs` and redeploying the program**, or every proof fails on chain. Check before deploying (uses the same zkeys and the `.so` you just built; needs the local validator tooling and the .so at the dev id, so run it on the unmodified branch if you changed `declare_id!`):
+
+```bash
+cd client && npm run test:zk-int
+cd .. && sha256sum zk/build/open_final.zkey zk/build/refresh_final.zkey zk/build/settle_final.zkey > ~/zk-devnet/zkeys.sha256
+```
+
+Keep `zkeys.sha256`; after copying to the droplet (step 8) compare with `sha256sum /opt/ringside/zk-pilot/zk/*_final.zkey`.
+
+### 4. Deploy to devnet
+
+```bash
+solana config set --url devnet
+solana airdrop 5 ~/zk-devnet/deploy-wallet.json   # or use a devnet faucet; repeat if rate limited
+solana program deploy target/deploy/ringside_zk_perps.so \
+  --program-id ~/zk-devnet/program-keypair.json \
+  --keypair ~/zk-devnet/deploy-wallet.json --url devnet
+solana program show "$ID" --url devnet
+```
+
+`--keypair` is the devnet deploy wallet created above, never a mainnet key. Upgrades later: the same command (the deploy wallet is the upgrade authority).
+
+### 5. Devnet USDC-like mint
+
+The pilot authority is the mint authority, so it can top up testers.
+
+```bash
+AUTH=~/zk-devnet/authority.json
+solana airdrop 5 $AUTH --url devnet
+spl-token create-token --decimals 6 --fee-payer $AUTH --mint-authority $AUTH --url devnet   # prints the mint address
+MINT=<the printed mint address>
+spl-token create-account $MINT --owner $AUTH --fee-payer $AUTH --url devnet
+spl-token mint $MINT 2000000 --mint-authority $AUTH --fee-payer $AUTH --url devnet   # 2,000,000 to the authority: LP seed + tester top-ups
+```
+
+### 6. Initialise the market
+
+```bash
+cd client && npm ci && npm run build   # tsc -> dist
+node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program $ID \
+  --keypair ~/zk-devnet/authority.json --mint $MINT --lp-amount 1000000
+```
+
+Flags: `--rpc`, `--program`, `--keypair` (authority; refused if inside the repo), `--mint`, `--lp-amount` (whole USDC, default 1,000,000), optional `--idl`. It creates market 1 with the parameters above, deposits the LP seed, and prints the market address, vault and the parameters read back from chain. It is idempotent: an existing market is not re-initialised (a market with no LP yet only gets the deposit). It prints no secrets.
+
+### 7. Keeper and mark-bot on the droplet (separate compose service)
+
+The service `zk-keeper` is in the compose profile `zk`: nothing starts it unless you ask, and the paper app is unaffected. On the droplet:
+
+```bash
+# the authority keypair, from the laptop, to a path OUTSIDE the repo
+scp ~/zk-devnet/authority.json root@<droplet>:/opt/ringside/zk-keeper.json
+ssh root@<droplet> 'chown 1000:1000 /opt/ringside/zk-keeper.json && chmod 400 /opt/ringside/zk-keeper.json'
+```
+
+(The file must exist before the service starts, or Docker creates a directory in its place.) In `/opt/ringside/ringside/deploy/.env` add (see `.env.example`):
+
+```
+ZK_RPC_URL=https://api.devnet.solana.com      # a secret if it carries an API key; it stays in .env
+ZK_PROGRAM_ID=<ID>
+ZK_MARKET=1
+```
+
+Then:
+
+```bash
+cd /opt/ringside/ringside/deploy
+docker compose --profile zk up -d --build zk-keeper
+docker compose logs -f zk-keeper      # expect: "keeper up: market 1 + mark-bot (devnet)", "mark-bot: set_mark ok" every ~20 s
+```
+
+The keypair is mounted read-only at `/run/zk/keeper.json`; it is never in git or in the image. The container has no ports, a read-only root, and logs only short account ids. The mark-bot reads Hyperliquid mids (`ZK_HL_API_URL` overrides the endpoint; https only). `deploy/update.sh` does not touch the keeper (add `--profile zk` yourself when you want it rebuilt).
+
+### 8. Build and serve the page at `/private`
+
+The page is built only with `VITE_ZK_PILOT=1`; without it `private.html` is not an entry and no zk or proving files are in the output (the default and the paper-only production build are unchanged). Build on the laptop, where `zk/build` exists:
+
+```bash
+cd client
+npm run zk:artifacts       # copies wasm + zkeys from zk/build to app/public/zk (the DEV keys of step 3)
+VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet \
+VITE_ZK_PROGRAM_ID=$ID VITE_ZK_RPC=https://api.devnet.solana.com VITE_ZK_MARKET=1 npx vite build
+rsync -a dist-app/private.html dist-app/zk dist-app/assets root@<droplet>:/opt/ringside/zk-pilot/
+```
+
+`VITE_ZK_RPC` is public (it is in the browser bundle): use the public devnet RPC or a key restricted to your domain. If it is not `api.devnet.solana.com`, set `ZK_CONNECT_SRC` in `.env` to its https and wss origins and `docker compose up -d caddy`. Then compare the zkeys: `sha256sum /opt/ringside/zk-pilot/zk/*_final.zkey` against `zkeys.sha256`.
+
+Caddy serves `/private` from `/opt/ringside/zk-pilot` (mounted at `/srv/zk-pilot`) only when `private.html` exists there; nothing needs a restart, and until then every path answers exactly as before. The page gets its own CSP (WebAssembly, workers, the RPC origin).
+
+### 9. Verify
+
+- `https://<app domain>/private` shows the banner "This is a devnet pilot...". Open the browser console and check for Content-Security-Policy violations (the CSP is untested against a real build until this step; if wasm or the RPC is blocked, fix `deploy/Caddyfile` or `ZK_CONNECT_SRC`).
+- Connect a devnet wallet and give it test USDC: `spl-token create-account $MINT --owner <wallet address> --fee-payer $AUTH --url devnet`, then `spl-token mint $MINT 1000 <the token account it printed> --mint-authority $AUTH --fee-payer $AUTH --url devnet`. Sign in and open the smallest tier. A fill takes up to ~20 s (it needs a mark newer than the request).
+- `docker compose logs zk-keeper` shows `fillOpen`.
+
+## Stop and rollback
+
+- Stop the keeper and mark-bot: `docker compose --profile zk stop zk-keeper` (marks go stale after ~60 s; opens and closes stop being filled; nothing is lost, positions stay on chain).
+- Remove the page: `rm -rf /opt/ringside/zk-pilot/*`. `/private` goes back to the paper app's fallback immediately.
+- Remove the service entirely: `docker compose --profile zk down zk-keeper`, delete `/opt/ringside/zk-keeper.json` and the `ZK_*` lines.
+- On chain: stop the keeper first, then let owners close/settle (or `set_params` to adjust), or abandon the market and make a new one with another id. `solana program close "$ID" --bootstrap-recipient ...` (or `solana program close "$ID" --url devnet` with the deploy wallet) reclaims the deploy rent when the pilot is over.
+- The default production site is untouched throughout: if anything misbehaves, stopping the two items above returns the droplet to its previous state.
+
+## What the pilot tells users (copy of the page's statements)
+
+- This is a devnet pilot. Nothing here is real money, and it may be reset at any time.
+- The proving keys are DEV keys from a single-contributor setup. Do not trust them with anything of value.
+- What is public: your collateral tier, the entry and exit times, your price range, and your settled PnL on chain.
+- What stays private: your side and size. Proofs are made on this device only.
+- Ringside's capital is the LP: you trade against it, not against other traders.
+- The admin controls the devnet price. It is set by a bot from Hyperliquid mid prices and is not an oracle.
+- Making a position public is permanent.
+
+## Dry run record
+
+The whole path from step 6 was rehearsed on the local validator (`client/scripts/zk-localnet.mjs`); see `.superpowers/sdd/2026-12-10-zk-private-perps-client/task-8-report.md`.

@@ -137,6 +137,7 @@ export function usdToMarkQ64(usd: number): bigint {
 
 // ---- mark-bot (devnet Authority source only) ------------------------------------------------------------------------------------
 export const MARK_INTERVAL_MS = 20_000;
+export const MARK_HEARTBEAT_MS = 40_000;
 export type MarkTick = "set" | "rate-limited" | "unchanged" | "fetch-failed" | "send-failed";
 
 export interface MarkBotOptions {
@@ -146,6 +147,8 @@ export interface MarkBotOptions {
   send: (markQ64: bigint) => Promise<void>;
   nowMs?: () => number;
   minIntervalMs?: number;
+  /** An unchanged price is re-sent after this long, so the on-chain mark never goes stale in a flat market (default 40 s, under the pilot's 60 s max mark age). */
+  heartbeatMs?: number;
   log?: (m: string) => void;
 }
 
@@ -160,7 +163,7 @@ export class MarkBot {
     let q: bigint;
     try { q = usdToMarkQ64(await this.o.fetchUsd()); }
     catch (e) { this.o.log?.(`mark-bot: no usable price (${e instanceof Error ? e.message : "fetch failed"})`); return "fetch-failed"; }
-    if (this.last !== null && q === this.last) return "unchanged";
+    if (this.last !== null && q === this.last && now - this.lastAt < (this.o.heartbeatMs ?? MARK_HEARTBEAT_MS)) return "unchanged";
     try { await this.o.send(q); }
     catch (e) { this.o.log?.(`mark-bot: set_mark failed (${e instanceof Error ? e.message : "error"})`); return "send-failed"; }
     this.last = q;

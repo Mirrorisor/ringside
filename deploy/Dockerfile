@@ -45,6 +45,15 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.SOCIAL_PORT||8791)+'/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 CMD ["node", "dist/social/main.js"]
 
+# ---- zk-keeper: the devnet ZK pilot keeper + mark-bot (optional; docker compose --profile zk, see docs/zk-devnet.md) -------------------------
+# Same compiled client as `social`, plus the program IDL. Not built unless the zk profile is enabled. It holds no database and listens on no port.
+FROM social AS zk-keeper
+USER root
+COPY --from=build /repo/target/idl/ringside_zk_perps.json /target/idl/ringside_zk_perps.json
+USER node
+HEALTHCHECK NONE
+CMD ["node", "dist/zk/keeper-cli.js"]
+
 # ---- web: Caddy + the built app ------------------------------------------------------------------------------------
 # Pinned (tag + multi-arch index digest) so the TLS stack cannot change under us. 2.10+ negotiates the post-quantum hybrid
 # X25519MLKEM768 by default (docs/security.md). Bump deliberately: update both the tag and the digest, then run scripts/check-pq-tls.sh.

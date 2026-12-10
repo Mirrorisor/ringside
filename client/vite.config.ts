@@ -26,16 +26,20 @@ const paperOnlyEntry = (): Plugin => ({
   },
 });
 
-// The private-positions pilot page (app/private.html) is a second entry. A VITE_PAPER_ONLY build leaves it out entirely, so none of the zk
-// code (proving, keys, memo, program builders) is in that bundle, and the copied proving files (public/zk) are removed from its output.
+// The private-positions pilot page (app/private.html) is a second entry, built ONLY when VITE_ZK_PILOT is on. Without it (the default, and
+// every production build today) private.html is not an entry and the copied proving files (public/zk) are removed from the output, so none of
+// the zk code (proving, keys, memo, program builders) is in the bundle. VITE_PAPER_ONLY alone never includes it either; the devnet pilot
+// build is VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 (docs/zk-devnet.md). The dev server serves private.html regardless.
+const flagOn = (name: string) => /^(1|true|yes|on)$/i.test((process.env[name] ?? loadEnv(process.env.NODE_ENV ?? "production", process.cwd(), "VITE_")[name] ?? "").trim());
+const pilotOn = () => flagOn("VITE_ZK_PILOT");
 let outDir = "";
 const pilotEntry = (): Plugin => ({
   name: "ringside-private-pilot-entry",
   apply: "build",
   configResolved(c) { outDir = resolve(c.root, c.build.outDir); },
-  closeBundle() { if (paperOnlyOn() && outDir) rmSync(resolve(outDir, "zk"), { recursive: true, force: true }); },
+  closeBundle() { if (!pilotOn() && outDir) rmSync(resolve(outDir, "zk"), { recursive: true, force: true }); },
 });
-const inputs = (): Record<string, string> => ({ main: resolve(__dirname, "app/index.html"), ...(paperOnlyOn() ? {} : { private: resolve(__dirname, "app/private.html") }) });
+const inputs = (): Record<string, string> => ({ main: resolve(__dirname, "app/index.html"), ...(pilotOn() ? { private: resolve(__dirname, "app/private.html") } : {}) });
 
 export default defineConfig({
   plugins: [paperOnlyEntry(), pilotEntry()],

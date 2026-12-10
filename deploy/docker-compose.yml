@@ -40,6 +40,8 @@ services:
     image: ringside-web:local
     environment:
       APP_DOMAIN: ${APP_DOMAIN:?set APP_DOMAIN in deploy/.env}
+      # Origins the /private page may call (the devnet RPC it was built with, VITE_ZK_RPC); used only for that page's Content-Security-Policy.
+      ZK_CONNECT_SRC: ${ZK_CONNECT_SRC:-https://api.devnet.solana.com wss://api.devnet.solana.com}
     ports:
       - "80:80"
       - "443:443"
@@ -49,8 +51,40 @@ services:
       - caddy_config:/config
       # TradingView Advanced Charts (proprietary; never in the repo). A missing host directory is harmless: Docker creates it empty, Caddy answers 404, the app uses Lightweight Charts.
       - /opt/ringside/charting_library:/srv/charting_library:ro
+      # ZK devnet pilot page (optional, docs/zk-devnet.md): private.html + zk/ + assets/ built on the founder's laptop and copied here. Absent or empty
+      # (the default) changes nothing: Caddy only serves /private when /opt/ringside/zk-pilot/private.html exists.
+      - /opt/ringside/zk-pilot:/srv/zk-pilot:ro
     depends_on:
       - social
+    restart: unless-stopped
+    logging: *logging
+
+  # ZK private-perps devnet pilot keeper + mark-bot. OFF by default: only `docker compose --profile zk up -d zk-keeper` starts it, so the paper
+  # app is unaffected otherwise. Needs ZK_RPC_URL and ZK_PROGRAM_ID in deploy/.env (no :? checks here: compose reads this file even when the
+  # profile is off) and the keeper keypair at /opt/ringside/zk-keeper.json on the host, outside the repository and the image.
+  zk-keeper:
+    profiles: ["zk"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: zk-keeper
+    image: ringside-zk-keeper:local
+    environment:
+      ZK_RPC_URL: ${ZK_RPC_URL:-}
+      ZK_PROGRAM_ID: ${ZK_PROGRAM_ID:-}
+      ZK_MARKET: ${ZK_MARKET:-1}
+      ZK_INTERVAL_SECS: ${ZK_INTERVAL_SECS:-5}
+      HL_API_URL: ${ZK_HL_API_URL:-}
+    # The mark-bot rate-limits itself to one set_mark per 20 s; this loop also fills/forfeits/sweeps every ZK_INTERVAL_SECS.
+    command:
+      - sh
+      - -c
+      - 'test -n "$$ZK_RPC_URL" && test -n "$$ZK_PROGRAM_ID" || { echo "set ZK_RPC_URL and ZK_PROGRAM_ID in deploy/.env" >&2; exit 2; }; exec node dist/zk/keeper-cli.js --rpc "$$ZK_RPC_URL" --program "$$ZK_PROGRAM_ID" --market "$$ZK_MARKET" --keypair /run/zk/keeper.json --mark-bot --interval "$$ZK_INTERVAL_SECS"'
+    volumes:
+      - /opt/ringside/zk-keeper.json:/run/zk/keeper.json:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
     logging: *logging
 

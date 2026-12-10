@@ -1,5 +1,6 @@
 /**
  * ZK keeper CLI.  node dist/zk/keeper-cli.js --rpc <url> --program <id> --market 1 --keypair <path outside the repo> [--mark-bot] [--interval 5]
+ * Mark-bot price: Hyperliquid mid for SOL; HL_API_URL (same variable as the paper service) overrides the endpoint (https, or http on localhost for a staged source).
  * Logs actions with short account ids only. The keypair is read once and never printed.
  */
 import { readFileSync, existsSync } from "node:fs";
@@ -9,7 +10,7 @@ import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { zkProgram, marketPda } from "./program.js";
-import { runOnce, makeMarkBot, marketView } from "./keeper.js";
+import { runOnce, makeMarkBot, marketView, hyperliquidSolUsd } from "./keeper.js";
 
 function parse(argv: string[]) {
   const o: Record<string, string | true> = {};
@@ -42,12 +43,15 @@ async function main() {
   const mv = marketView(await (program.account as any).zkMarket.fetch(marketPda(programId, marketId)));
   const keeperUsdc = getAssociatedTokenAddressSync(mv.usdcMint, signer.publicKey);
   await sendAndConfirmTransaction(conn, new Transaction().add(createAssociatedTokenAccountIdempotentInstruction(signer.publicKey, keeperUsdc, signer.publicKey, mv.usdcMint)), [signer]);
-  const bot = f["mark-bot"] ? makeMarkBot(conn, program, marketId, signer, { log }) : null;
+  const hl = process.env.HL_API_URL?.trim();
+  if (hl) { const u = new URL(hl); if (u.protocol !== "https:" && !(u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1"))) throw new Error("HL_API_URL must be https (http only for localhost)"); }
+  const bot = f["mark-bot"] ? makeMarkBot(conn, program, marketId, signer, { log, ...(hl ? { fetchUsd: () => hyperliquidSolUsd(hl) } : {}) }) : null;
   if (bot && !mv.authority?.equals(signer.publicKey)) throw new Error("--mark-bot needs the market authority's keypair");
   log(`keeper up: market ${marketId}${bot ? " + mark-bot (devnet)" : ""}, every ${interval}s`);
 
-  for (let stop = false; !stop;) {
-    process.once("SIGINT", () => { stop = true; });
+  let stop = false;
+  for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => { stop = true; log(`${sig}: stopping after this pass`); setTimeout(() => process.exit(0), 3_000).unref(); });
+  while (!stop) {
     try {
       if (bot) await bot.tick();
       const r = await runOnce(conn, program, marketId, signer, { keeperUsdc, log });

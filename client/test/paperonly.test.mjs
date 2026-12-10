@@ -64,6 +64,26 @@ test("paper-only build output contains no zk pilot code", { timeout: 300_000 }, 
   } finally { rmSync(out, { recursive: true, force: true }); }
 });
 
+// The pilot entry is opt-in: VITE_ZK_PILOT=1 adds private.html (and keeps the proving files); without it the build never contains them.
+function viteBuild(env) {
+  const out = mkdtempSync(join(tmpdir(), "ringside-pilotgate-"));
+  const e = { ...process.env, VITE_PAPER_ONLY: "", VITE_ZK_PILOT: "", ...env };
+  execFileSync(process.execPath, [fileURLToPath(new URL("../node_modules/vite/bin/vite.js", import.meta.url)), "build", "--outDir", out, "--emptyOutDir"], {
+    cwd: fileURLToPath(new URL("..", import.meta.url)), env: e, stdio: "pipe",
+  });
+  return out;
+}
+test("pilot gate: private.html is built only with VITE_ZK_PILOT=1 (also on top of the paper-only build)", { timeout: 600_000 }, () => {
+  const on = viteBuild({ VITE_PAPER_ONLY: "1", VITE_ZK_PILOT: "1" });
+  const off = viteBuild({});
+  try {
+    assert.ok(existsSync(join(on, "private.html")), "private.html is built with VITE_ZK_PILOT=1");
+    assert.ok(existsSync(join(on, "index.html")), "the paper app is still built beside it");
+    assert.ok(!existsSync(join(off, "private.html")), "no private.html without VITE_ZK_PILOT");
+    assert.ok(!existsSync(join(off, "zk")), "no proving files without VITE_ZK_PILOT");
+  } finally { rmSync(on, { recursive: true, force: true }); rmSync(off, { recursive: true, force: true }); }
+});
+
 test("the same markers do exist in the zk sources (the check above is not vacuous)", () => {
   assert.ok(src("../src/zk/keys.ts").includes("Ringside private positions v1"));
   assert.ok(src("../src/zk/keys.ts").includes("ringside-zk-master"));

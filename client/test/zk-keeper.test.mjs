@@ -137,11 +137,12 @@ test("mark-bot: sets once, rate-limits to 20 s, skips unchanged and failed fetch
   assert.equal(await bot.tick(), "set"); assert.deepEqual(sent, [150n * Q]);
   t = 10_000; price = 151; assert.equal(await bot.tick(), "rate-limited"); assert.equal(sent.length, 1);
   t = 20_000; price = 150; assert.equal(await bot.tick(), "unchanged"); assert.equal(sent.length, 1);
-  t = 40_000; fail = true; assert.equal(await bot.tick(), "fetch-failed"); assert.equal(sent.length, 1);
+  t = 40_000; price = 150; assert.equal(await bot.tick(), "set", "heartbeat: an unchanged price is re-sent after 40 s"); assert.equal(sent.length, 2);
+  t = 60_000; fail = true; assert.equal(await bot.tick(), "fetch-failed"); assert.equal(sent.length, 2);
   fail = false; price = NaN; assert.equal(await bot.tick(), "fetch-failed");
   price = 0; assert.equal(await bot.tick(), "fetch-failed");
-  price = 152; assert.equal(await bot.tick(), "set"); assert.equal(sent.length, 2);
+  price = 152; assert.equal(await bot.tick(), "set"); assert.equal(sent.length, 3);
   // a failed send does not count as sent: retried next tick after the interval
-  t = 60_000; price = 153; const bot2 = new MarkBot({ fetchUsd: async () => price, send: async () => { throw new Error("rpc"); }, nowMs: () => t });
+  t = 80_000; price = 153; const bot2 = new MarkBot({ fetchUsd: async () => price, send: async () => { throw new Error("rpc"); }, nowMs: () => t });
   assert.equal(await bot2.tick(), "send-failed");
 });
