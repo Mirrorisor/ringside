@@ -4,7 +4,7 @@
  *   docker compose exec social node dist/paper/cli/zk-calibrate-cli.js --in /data/backtest/memecoins.json [--mints A,B] > calib.txt
  *
  * For each coin and candidate (maintenance bps x range width x grace slots) it opens a position at the maximum leverage the circuit allows
- * (`maxLeverage`, both sides) at every window start, centred on the 5-minute TWAP mark, and walks forward a minute at a time. The mark is the 5-minute
+ * (`openLeverageCap`: the open circuit's own check, both sides, memecoin tier params) at every window start, centred on the 5-minute TWAP mark, and walks forward a minute at a time. The mark is the 5-minute
  * TWAP of the closes (the TWAP lag is 300 s); a forfeit fires once the TWAP has been outside the range for at least the grace (slots x 0.4 s). A window
  * is counted when equity at the raw candle price (the low for a long, the high for a short, so a gap inside the minute counts) goes below zero before
  * that forfeit fires; long and short are tested separately and a window counts if either side is hit. Prices are SOL per token; only ratios matter.
@@ -16,7 +16,8 @@
  */
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { maxLeverage } from "../../zk/math.js";
+import { openLeverageCap } from "../../zk/math.js";
+import { MEMECOIN_PARAMS as MP } from "../../zk/pilot-params.js";
 import { validateDataset, type CoinData } from "../memecoin-data.js";
 import type { Io } from "./memecoin-fetch-cli.js";
 
@@ -27,6 +28,10 @@ export const SLOT_SECS = 0.4;
 export const TWAP_MIN = 5; // 300 s
 export const MAX_LEV = 3;
 export const TARGET_SHARE = 0.005;
+
+/** The leverage the open circuit accepts at this width and maintenance margin on a memecoin market (band, fees, tiers and funding headroom of MEMECOIN_PARAMS; the mark scale does not matter). */
+export const circuitCap = (width: number, side: "long" | "short", maint: number): number =>
+  openLeverageCap({ side: side === "long" ? 0 : 1, mark: 100n * 2n ** 64n, bandBps: MP.bandBps, widthBps: width, C: MP.tiers[0] - MP.openFee, Fmax: (MP.maxRatePerHour * MP.rangeLifetimeSecs) / 3600n, maintBps: maint, maxLev: MAX_LEV, maxNotional: MP.maxNotional });
 
 export interface CalibOpts { windowMin?: number; stepMin?: number; grid?: readonly number[]; target?: number }
 export interface CalibRow { maintBps: number; widthBps: number; graceSlots: number; maxLev: number; windows: number; hits: number; share: number }
@@ -54,7 +59,7 @@ function minuteSeries(coin: CoinData): Minute[] {
 /** Share of windows (start every `step` minutes, `win` minutes long) in which a max-leverage position goes underwater before its forfeit could fire. */
 function simulate(m: Minute[], twap: number[], width: number, maint: number, graceSlots: number, win: number, step: number): { windows: number; hits: number; maxLev: number } {
   const w = width / 10_000, graceMin = (graceSlots * SLOT_SECS) / 60;
-  const lev = { long: maxLeverage(width, "long", maint, MAX_LEV), short: maxLeverage(width, "short", maint, MAX_LEV) };
+  const lev = { long: circuitCap(width, "long", maint), short: circuitCap(width, "short", maint) };
   const sides = (["long", "short"] as const).filter((s) => lev[s] > 0);
   let windows = 0, hits = 0;
   for (let s = TWAP_MIN - 1; s + 1 < m.length; s += step) {

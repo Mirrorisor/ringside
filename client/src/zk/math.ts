@@ -18,6 +18,8 @@ export function rangeAround(mark: bigint, widthBps: number | bigint): { lo: bigi
 }
 
 /**
+ * OPTIMISTIC bound, not what the open circuit accepts: entry = mark, zero Fmax and no band. Only the calibration CLI uses it (it models a position
+ * at the mark). The page uses `openLeverageCap`.
  * Largest leverage L (steps of 0.1, at most `maxLev`) at which a position opened at the mark is healthy over the whole range
  * [mark*(1-w), mark*(1+w)], per the circuit's inequality (zk/spec/math.mjs `healthyAt`) with entry = mark, zero funding and zero Fmax:
  *   C*E*1e4 + sgn*N*(m-E)*1e4 >= N*m*maintBps   at m = lo and m = hi, N = C*L.
@@ -31,4 +33,47 @@ export function maxLeverage(widthBps: number, side: "long" | "short", maintBps: 
   let best = 0n;
   for (let k = 1n; k <= BigInt(Math.round(maxLev * 10)); k++) if (ok(k)) best = k; else break;
   return Number(best) / 10;
+}
+
+const BPS = 10_000n;
+
+/** The circuit's health inequality at one mark `m` (zk/spec/math.mjs `healthyAt`), funding terms with Inow = Isnap = 0. side 0 = long. */
+function healthyAt(side: bigint, N: bigint, C: bigint, E: bigint, m: bigint, Fmax: bigint, maintBps: bigint): boolean {
+  const sgn = side === 0n ? 1n : -1n;
+  const lhs = (C * F - N * Fmax) * E * BPS + sgn * N * (m - E) * BPS * F;
+  return lhs >= N * m * maintBps * F;
+}
+
+export interface OpenCheck {
+  side: bigint | number; N: bigint; C: bigint; bandLo: bigint; bandHi: bigint; lo: bigint; hi: bigint; Fmax: bigint; maintBps: bigint | number; maxLev: bigint | number; maxNotional: bigint;
+}
+
+/** What the open circuit enforces (zk/spec/math.mjs `openOk`, open.circom): size limits, then health at both band edges (entry) x both range edges (mark). */
+export function openOk(p: OpenCheck): boolean {
+  const side = BigInt(p.side), maintBps = BigInt(p.maintBps), maxLev = BigInt(p.maxLev);
+  if (p.N < 1n || p.N > p.C * maxLev || p.N > p.maxNotional) return false;
+  for (const E of [p.bandLo, p.bandHi]) for (const m of [p.lo, p.hi]) if (!healthyAt(side, p.N, p.C, E, m, p.Fmax, maintBps)) return false;
+  return true;
+}
+
+/** The size the open form commits to at `tenths` of leverage: C x leverage, capped at the market's max notional (same rule as `openPreview`). */
+export function openSize(C: bigint, tenths: number, maxNotional: bigint): bigint {
+  const raw = (C * BigInt(tenths)) / 10n;
+  return raw > maxNotional ? maxNotional : raw;
+}
+
+/**
+ * The most leverage (steps of 0.1, at most `maxLev`) the open circuit accepts for this side, mark, band, range width and tier: the largest tenth for which
+ * `openOk` holds with band = rangeAround(mark, bandBps), range = rangeAround(mark, widthBps), N = openSize(C, tenths), Fmax = funding headroom
+ * (maxRatePerHour x rangeLifetimeSecs / 3600). Health only gets worse with size, so the first tenth that passes, scanning down, is the boundary.
+ * 0 if even 0.1x fails or C <= 0.
+ */
+export function openLeverageCap(a: { side: 0 | 1; mark: bigint; bandBps: number; widthBps: number; C: bigint; Fmax: bigint; maintBps: number; maxLev: number; maxNotional: bigint }): number {
+  if (a.C <= 0n) return 0;
+  const band = rangeAround(a.mark, a.bandBps), range = rangeAround(a.mark, a.widthBps);
+  for (let k = Math.round(a.maxLev * 10); k >= 1; k--) {
+    const N = openSize(a.C, k, a.maxNotional);
+    if (openOk({ side: a.side, N, C: a.C, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: a.Fmax, maintBps: a.maintBps, maxLev: a.maxLev, maxNotional: a.maxNotional })) return k / 10;
+  }
+  return 0;
 }

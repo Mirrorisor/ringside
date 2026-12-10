@@ -8,5 +8,5 @@ export type { Witness, Position, OpenParams, RefreshParams, SettleParams } from 
 export { prove, encodeProof, terminateProver } from "./prove.js";
 export type { Circuit, ProverFiles, ZkProofBytes } from "./prove.js";
 export * from "./program.js";
-export { payout, rangeAround } from "./math.js";
+export { payout, rangeAround, openOk, openLeverageCap } from "./math.js";
 export { needsRefresh, REFRESH_EDGE_FRACTION_BPS, REFRESH_EXPIRY_SECS } from "./refresh.js";

@@ -1,6 +1,6 @@
 /** Pure state for the pilot page: a reducer plus selectors. No DOM, no network, no secrets (memos arrive already decrypted, keys never enter state). */
 import { needsRefresh } from "../refresh.js";
-import { maxLeverage, payout } from "../math.js";
+import { openLeverageCap, openOk, openSize, payout, rangeAround } from "../math.js";
 import { COPY } from "./copy.js";
 
 export type Status = "pendingOpen" | "open" | "pendingClose" | "closed" | "forfeited" | "done";
@@ -41,7 +41,7 @@ export interface MarketView {
   markQ64: bigint;
   fundingIndex: bigint;
   maxLev: number;
-  /** Maintenance margin (bps): with the range width and side it fixes the leverage the circuit accepts (`maxLeverage`). */
+  /** Maintenance margin (bps): with the band, range width, side, tier and funding headroom it fixes the leverage the open circuit accepts (`leverageCap`). */
   maintBps: number;
   maxNotional: bigint;
   bandBps: number;
@@ -51,6 +51,8 @@ export interface MarketView {
   forfeitPenaltyBps: number;
   closeFee: bigint;
   rangeLifetimeSecs: number;
+  /** Funding rate ceiling per hour: with the range lifetime it fixes the proofs' funding headroom Fmax. */
+  maxRatePerHour: bigint;
 }
 
 export interface Position {
@@ -148,14 +150,17 @@ export function initialState(cfg: { ok: boolean; missing?: string[]; markets?: M
 
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.trunc(Number.isFinite(n) ? n : lo)));
 
-/** The largest leverage (0.1 steps) the circuit accepts for this market, side and range width: the page never offers more. 0 if even 0.1x fails. */
-export function leverageCap(m: MarketView, side: 0 | 1, widthBps: number): number {
-  return maxLeverage(widthBps, side === 0 ? "long" : "short", m.maintBps, m.maxLev);
-}
-/** The leverage choices for a form: 0.1 to the cap, in 0.1 steps. */
-export function leverageOptions(m: MarketView, side: 0 | 1, widthBps: number): number[] {
-  const tenths = Math.round(leverageCap(m, side, widthBps) * 10);
-  return Array.from({ length: tenths }, (_, i) => (i + 1) / 10);
+/** The funding headroom the open proof budgets for: maxRatePerHour x rangeLifetimeSecs / 3600 (what `doOpen` passes as Fmax). */
+export const fundingHeadroom = (m: Pick<MarketView, "maxRatePerHour" | "rangeLifetimeSecs">): bigint => (m.maxRatePerHour * BigInt(m.rangeLifetimeSecs)) / 3600n;
+
+/**
+ * The largest leverage (0.1 steps) the open circuit accepts for this market, side, range width and tier: the page never offers more. 0 if even 0.1x fails.
+ * It is the circuit's own `openOk` (entry at both band edges, both range edges, Fmax headroom), so the cap is the exact boundary.
+ */
+export function leverageCap(m: MarketView, side: 0 | 1, widthBps: number, tierIndex: number): number {
+  const tier = m.tiers[tierIndex];
+  if (tier === undefined) return 0;
+  return openLeverageCap({ side, mark: m.markQ64, bandBps: m.bandBps, widthBps, C: tier - m.openFee, Fmax: fundingHeadroom(m), maintBps: m.maintBps, maxLev: m.maxLev, maxNotional: m.maxNotional });
 }
 const toTenths = (lev: number) => Math.round((Number.isFinite(lev) ? lev : 0) * 10);
 
@@ -163,10 +168,11 @@ function fitForm(f: Form, m: MarketView | null): Form {
   if (!m) return f;
   const side: 0 | 1 = f.side === 1 ? 1 : 0;
   const widthIndex = clamp(f.widthIndex, 0, m.rangeWidthsBps.length - 1);
-  const capTenths = Math.round(leverageCap(m, side, m.rangeWidthsBps[widthIndex]) * 10);
+  const tierIndex = clamp(f.tierIndex, 0, m.tiers.length - 1);
+  const capTenths = Math.round(leverageCap(m, side, m.rangeWidthsBps[widthIndex], tierIndex) * 10);
   return {
     side,
-    tierIndex: clamp(f.tierIndex, 0, m.tiers.length - 1),
+    tierIndex,
     leverage: Math.min(capTenths, Math.max(1, toTenths(f.leverage))) / 10,
     widthIndex,
   };
@@ -256,13 +262,16 @@ export function openPreview(s: State): OpenPreview {
   if (!m) return { ...none, ok: false, reason: "market not loaded" };
   const f = fitForm(s.form, m);
   const tier = m.tiers[f.tierIndex];
-  if (leverageCap(m, f.side, m.rangeWidthsBps[f.widthIndex]) <= 0) return { ...none, ok: false, reason: "no leverage is available at this range width", tier };
+  if (leverageCap(m, f.side, m.rangeWidthsBps[f.widthIndex], f.tierIndex) <= 0) return { ...none, ok: false, reason: "no leverage is available at this range width", tier };
   const C = tier - m.openFee;
   if (C <= 0n) return { ...none, ok: false, reason: "tier does not cover the open fee", tier };
-  const raw = (C * BigInt(toTenths(f.leverage))) / 10n;
-  const capped = raw > m.maxNotional;
-  const N = capped ? m.maxNotional : raw;
-  return { ok: N > 0n, C, N, leverage: f.leverage, tier, widthBps: m.rangeWidthsBps[f.widthIndex], capped };
+  const capped = (C * BigInt(toTenths(f.leverage))) / 10n > m.maxNotional;
+  const N = openSize(C, toTenths(f.leverage), m.maxNotional);
+  const widthBps = m.rangeWidthsBps[f.widthIndex];
+  const band = rangeAround(m.markQ64, m.bandBps), range = rangeAround(m.markQ64, widthBps);
+  const accepted = openOk({ side: f.side, N, C, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: fundingHeadroom(m), maintBps: m.maintBps, maxLev: m.maxLev, maxNotional: m.maxNotional });
+  if (!accepted) return { ...none, ok: false, reason: "the proof's safety check would refuse this size at this leverage and range width; lower the leverage", tier };
+  return { ok: N > 0n, C, N, leverage: f.leverage, tier, widthBps, capped };
 }
 
 /** Where the mark sits on the lo..hi bar, 0..100 (clamped) and whether it is outside. */

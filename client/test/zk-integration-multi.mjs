@@ -17,7 +17,7 @@ import {
   signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openWitness, settleWitness, prove, terminateProver, payout, rangeAround,
   zkProgram, marketPda, accountPda, setMarkIx, requestOpenIx, requestCloseIx, settleIx, closeAccountIx,
 } from "../dist/zk/index.js";
-import { maxLeverage } from "../dist/zk/math.js";
+import { maxLeverage, openLeverageCap, openOk } from "../dist/zk/math.js";
 import { usdToMarkQ64, scanZk, runPass, fetchMarkets, MultiMarkBot, defaultFeeds, sendMarks } from "../dist/zk/keeper.js";
 import { paperUsd } from "../dist/zk/sources.js";
 import { Faucet, CLAIM_USDC, CLAIM_SOL } from "../dist/zk/faucet.js";
@@ -288,12 +288,15 @@ async function run(url, programId, tmp, stubs) {
   const accountId = 1n;
   const account = accountPda(programId, market, trader.publicKey, accountId);
   const { posSecret, salt } = await positionSecrets(masterSecret, account);
-  const side = 0, tierIndex = 0, widthBps = 4000;
+  const side = 1, tierIndex = 0, widthBps = 2500; // memecoin, 25% range, SHORT: the old entry = mark bound said 2.6x, the circuit accepts 2.4x
   let m = await authProg.account.zkMarket.fetch(market);
   const tier = big(m.tiers[tierIndex]);
   const C = tier - big(m.openFee);
-  const cap = maxLeverage(widthBps, "long", m.maintBps, m.maxLev);
-  assert.equal(cap, 2.1, "memecoin tier, 40% range, long: 2.1x");
+  const fmaxCap = (big(m.maxRatePerHour) * big(m.rangeLifetimeSecs)) / 3600n;
+  const capArgs = { side, mark: big(m.markQ64), bandBps: m.bandBps, widthBps, C, Fmax: fmaxCap, maintBps: m.maintBps, maxLev: m.maxLev, maxNotional: big(m.maxNotional) };
+  const cap = openLeverageCap(capArgs);
+  assert.equal(cap, 2.4, "memecoin tier, 25% range, short: 2.4x (the page's cap is the circuit's boundary)");
+  assert.equal(maxLeverage(widthBps, "short", m.maintBps, m.maxLev), 2.6, "the old optimistic bound (entry = mark) would have offered 2.6x");
   const tenths = (L) => BigInt(Math.round(L * 10));
   const N = (C * tenths(cap)) / 10n;
   assert.equal(N * 10n, C * tenths(cap), "N = C x L exactly");
@@ -319,7 +322,7 @@ async function run(url, programId, tmp, stubs) {
   }
   assert.deepEqual(scan(secrets), [], "planted leaks removed");
 
-  step(`open on market ${MID}: ${cap}x long, width ${widthBps} bps, C=${C}`);
+  step(`open on market ${MID}: ${cap}x short, width ${widthBps} bps, C=${C}`);
   const mark0 = big(m.markQ64);
   const band = rangeAround(mark0, m.bandBps);
   const range0 = rangeAround(mark0, widthBps);
@@ -328,14 +331,15 @@ async function run(url, programId, tmp, stubs) {
   const openArgs = { bandLo: band.lo, bandHi: band.hi, lo: range0.lo, hi: range0.hi, Fmax: fmax, maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: big(m.maxNotional) };
 
   // one tenth above the cap: the client check refuses it, and the prover cannot make a proof of an unhealthy range
-  const over = cap + 0.1;
-  assert.ok(maxLeverage(widthBps, "long", m.maintBps, m.maxLev) < over, "client check: the next tenth is above the cap");
+  const over = Math.round((cap + 0.1) * 10) / 10;
   const Nover = (C * tenths(over)) / 10n;
-  const wOver = await openWitness({ ...base, N: Nover, ...openArgs }).then((w) => w, (e) => { throw new Error(`witness for 2.2x could not be built: ${e.message}`); });
+  assert.ok(openOk({ side, N, C, ...openArgs, maintBps: m.maintBps, maxLev: m.maxLev, maxNotional: big(m.maxNotional) }), "client openOk accepts the cap");
+  assert.ok(!openOk({ side, N: Nover, C, ...openArgs, maintBps: m.maintBps, maxLev: m.maxLev, maxNotional: big(m.maxNotional) }), "client openOk refuses the next tenth");
+  const wOver = await openWitness({ ...base, N: Nover, ...openArgs }).then((w) => w, (e) => { throw new Error(`witness for ${over}x could not be built: ${e.message}`); });
   // the circuit's own health constraint (GeqBig inside HealthAt inside Open) fails; a missing wasm/zkey or a malformed witness would not match this
-  await assert.rejects(prove("open", wOver, files("open")), (e) => /Assert Failed[\s\S]*GeqBig[\s\S]*HealthAt[\s\S]*Open_/.test(String(e?.message)), "the open circuit's health constraint rejects 2.2x");
-  // same files and witness shape, 2.1x: proved below (control that the rejection is the constraint, not the setup)
-  step("2.2x is refused (client check and prover); 2.1x proceeds");
+  await assert.rejects(prove("open", wOver, files("open")), (e) => /Assert Failed[\s\S]*GeqBig[\s\S]*HealthAt[\s\S]*Open_/.test(String(e?.message)), `the open circuit's health constraint rejects ${over}x`);
+  // same files and witness shape, at the cap: proved below (control that the rejection is the constraint, not the setup)
+  step(`${over}x is refused (client check and prover); ${cap}x proceeds`);
 
   const openW = await openWitness({ ...base, ...openArgs });
   const cm = await commitment(posSecret, side, N, salt);
@@ -364,21 +368,21 @@ async function run(url, programId, tmp, stubs) {
   assert.equal(E, expectMeme);
 
   // ---- close and settle -----------------------------------------------------------------------------------------------------------------------
-  step("request_close; memecoin +1%; keeper fills the close");
+  step("request_close; memecoin -1%; keeper fills the close");
   await send(await requestCloseIx(traderProg, { marketId: MID, owner: trader.publicKey, accountId }), [trader]);
   a = await traderProg.account.zkAccount.fetch(account);
-  state.memeUsd = memeUsd0 * 1.01;
+  state.memeUsd = memeUsd0 * 0.99; // a short: the price falls 1%
   await waitSlot(Number(a.requestSlot) + Number(m.fillDelaySlots) + 2);
   let closes = 0;
   for (let i = 0; i < 4 && closes === 0; i++) { p = await keeperPass(i === 0 ? 60_000 : 1_000); assert.equal(p.gpa, 1); closes += p.rs.get(MID).sent; assert.equal(p.rs.get(MID).failed, 0); }
   assert.ok(closes >= 1, "keeper filled the close");
   a = await traderProg.account.zkAccount.fetch(account);
   assert.deepEqual(Object.keys(a.status), ["closed"]);
-  assert.ok(big(a.closeMarkQ64) > E, "closed above entry");
+  assert.ok(big(a.closeMarkQ64) < E, "closed below entry");
 
   step("settle");
   const P = payout({ side, N, C: big(a.collateral), E, M: big(a.closeMarkQ64), Iclose: big(a.closeIndex), Isnap: big(a.fundingSnapshot), maxPayoutMult: BigInt(a.maxPayoutMult) });
-  assert.ok(P > C, "a 2.1x long that gained 1% pays more than its collateral");
+  assert.ok(P > C, "a 2.4x short that gained 1% pays more than its collateral");
   const setW = await settleWitness({
     ...base, C: big(a.collateral), seq: big(a.seq), paramsVersion: BigInt(a.paramsVersion),
     E, M: big(a.closeMarkQ64), Isnap: big(a.fundingSnapshot), Iclose: big(a.closeIndex), P, maxPayoutMult: BigInt(a.maxPayoutMult), dest: traderUsdc,
@@ -443,7 +447,7 @@ async function run(url, programId, tmp, stubs) {
   step(`scanning ${captured.length} captured strings and ${capturedBin.length} transactions for secrets`);
   assert.ok(captured.length > 50 && capturedBin.length > 8, "capture actually saw traffic");
   assert.deepEqual(scan(secrets), [], "no masterSecret / posSecret / salt / N in any request body, transaction or console output");
-  console.info(`[zk-int-multi] PASS: memecoin ${cap}x long, open P=${P} (paid ${P - fee}), entry ${E}, close ${big(a.closeMarkQ64)}`);
+  console.info(`[zk-int-multi] PASS: memecoin ${cap}x short, open P=${P} (paid ${P - fee}), entry ${E}, close ${big(a.closeMarkQ64)}`);
 }
 
 main().then(() => process.exit(0), (e) => { console.error(e instanceof Error ? e.stack : e); process.exit(1); });

@@ -138,11 +138,11 @@ export function mount(root: HTMLElement) {
 
     const ready = s.step === "ready" && s.market !== null;
     const o = openPreview(s);
-    paint("open", `${ready}|${s.marketId}|${JSON.stringify(s.form)}|${s.busy}|${s.market?.maxLev}|${s.market?.maintBps}|${s.market?.tiers.join()}|${s.market?.rangeWidthsBps.join()}|${s.market?.maxNotional}|${s.market?.openFee}`, () => {
+    paint("open", `${ready}|${s.marketId}|${JSON.stringify(s.form)}|${s.busy}|${s.market?.maxLev}|${s.market?.maintBps}|${s.market?.tiers.join()}|${s.market?.rangeWidthsBps.join()}|${s.market?.maxNotional}|${s.market?.openFee}|${s.market?.markQ64}|${s.market?.bandBps}|${s.market?.maxRatePerHour}`, () => {
       if (!ready || !s.market) return [];
       const m = s.market;
       const f = s.form;
-      const cap = leverageCap(m, f.side, m.rangeWidthsBps[f.widthIndex]);
+      const cap = leverageCap(m, f.side, m.rangeWidthsBps[f.widthIndex], f.tierIndex);
       return [h("section", { class: "card", "aria-labelledby": "open-h" },
         h("h2", { id: "open-h" }, `Open a private ${picked?.coin ?? ""} position`.replace("  ", " ")),
         h("div", { class: "seg", role: "group", "aria-label": "Side" },
