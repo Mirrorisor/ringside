@@ -1,0 +1,250 @@
+/** Pure state for the pilot page: a reducer plus selectors. No DOM, no network, no secrets (memos arrive already decrypted, keys never enter state). */
+import { needsRefresh } from "../refresh.js";
+import { payout } from "../math.js";
+
+export type Status = "pendingOpen" | "open" | "pendingClose" | "closed" | "forfeited" | "done";
+export const SLOT_SECS = 0.4;
+
+/** The on-chain ZkAccount fields the page uses (bigint for u64/u128, number for unix seconds). */
+export interface ChainAccount {
+  account: string;
+  accountId: bigint;
+  status: Status;
+  collateral: bigint;
+  openFeePaid: bigint;
+  entryQ64: bigint;
+  lo: bigint;
+  hi: bigint;
+  rangeExpiry: number;
+  /** Slot the out-of-range clock started; 0n = in range. */
+  outOfRangeSince: bigint;
+  graceSlots: bigint;
+  closeMarkQ64: bigint;
+  closedTs: number;
+  closeFee: bigint;
+  fundingSnapshot: bigint;
+  closeIndex: bigint;
+  maxPayoutMult: number;
+  forfeitPenaltyBps: number;
+  claimWindowSecs: number;
+  settleWindowSecs: number;
+}
+export interface MemoPlain { side: number; N: bigint; tierIndex: number; widthBps: number }
+/** `memo` is null when this sign-in's key cannot open it (another sign-in's position). */
+export interface ScanEntry { chain: ChainAccount; memo: MemoPlain | null }
+
+export interface MarketView {
+  markQ64: bigint;
+  fundingIndex: bigint;
+  maxLev: number;
+  maxNotional: bigint;
+  bandBps: number;
+  tiers: bigint[];
+  openFee: bigint;
+  rangeWidthsBps: number[];
+  forfeitPenaltyBps: number;
+  closeFee: bigint;
+  rangeLifetimeSecs: number;
+}
+
+export interface Position {
+  account: string;
+  accountId: bigint;
+  side: number;
+  N: bigint;
+  tierIndex: number;
+  /** Chosen at open, reused on every refresh (range policy). */
+  widthBps: number;
+  chain: ChainAccount;
+}
+
+export interface Form { side: 0 | 1; tierIndex: number; leverage: number; widthIndex: number }
+
+export type Step = "unconfigured" | "disconnected" | "connecting" | "needs-signin" | "signing" | "scanning" | "ready";
+
+export interface State {
+  step: Step;
+  missing: string[];
+  address: string | null;
+  positions: Position[];
+  notYours: string[];
+  nextAccountId: bigint;
+  market: MarketView | null;
+  slot: bigint;
+  now: number;
+  form: Form;
+  busy: string | null;
+  error: string | null;
+}
+
+export type Event =
+  | { type: "connecting" }
+  | { type: "connected"; address: string }
+  | { type: "signing" }
+  | { type: "keys-ready" }
+  | { type: "scanned"; entries: ScanEntry[] }
+  | { type: "account-updated"; entry: ScanEntry }
+  | { type: "account-gone"; account: string }
+  | { type: "market"; market: MarketView; slot: number | bigint; now: number }
+  | { type: "form"; patch: Partial<Form> }
+  | { type: "busy"; label: string }
+  | { type: "idle" }
+  | { type: "error"; message: string }
+  | { type: "disconnect" };
+
+export function initialState(cfg: { ok: boolean; missing?: string[] }): State {
+  return {
+    step: cfg.ok ? "disconnected" : "unconfigured", missing: cfg.missing ?? [], address: null, positions: [], notYours: [], nextAccountId: 1n,
+    market: null, slot: 0n, now: 0, form: { side: 0, tierIndex: 0, leverage: 2, widthIndex: 0 }, busy: null, error: null,
+  };
+}
+
+const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.trunc(Number.isFinite(n) ? n : lo)));
+
+function fitForm(f: Form, m: MarketView | null): Form {
+  if (!m) return f;
+  return {
+    side: f.side === 1 ? 1 : 0,
+    tierIndex: clamp(f.tierIndex, 0, m.tiers.length - 1),
+    leverage: clamp(f.leverage, 1, Math.max(1, m.maxLev)),
+    widthIndex: clamp(f.widthIndex, 0, m.rangeWidthsBps.length - 1),
+  };
+}
+
+function absorb(s: State, entries: ScanEntry[]): State {
+  const byId = new Map<string, Position>();
+  const notYours = new Set<string>();
+  let maxId = 0n;
+  for (const e of entries) {
+    if (e.chain.accountId > maxId) maxId = e.chain.accountId;
+    if (!e.memo) { notYours.add(e.chain.account); continue; }
+    byId.set(e.chain.account, toPosition(e));
+  }
+  const positions = [...byId.values()].sort((a, b) => (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0));
+  return { ...s, positions, notYours: [...notYours], nextAccountId: maxId + 1n };
+}
+const toPosition = (e: ScanEntry): Position => ({
+  account: e.chain.account, accountId: e.chain.accountId, side: e.memo!.side, N: e.memo!.N, tierIndex: e.memo!.tierIndex, widthBps: e.memo!.widthBps, chain: e.chain,
+});
+
+export function reduce(s: State, e: Event): State {
+  if (s.step === "unconfigured") return s;
+  switch (e.type) {
+    case "connecting": return { ...s, step: "connecting", error: null };
+    case "connected": return { ...s, step: "needs-signin", address: e.address, error: null };
+    case "signing": return { ...s, step: "signing", error: null };
+    case "keys-ready": return { ...s, step: "scanning", error: null };
+    case "scanned": return { ...absorb(s, e.entries), step: "ready" };
+    case "account-updated": {
+      const rest = s.positions.filter((p) => p.account !== e.entry.chain.account);
+      if (!e.entry.memo) return { ...s, positions: rest, notYours: [...new Set([...s.notYours, e.entry.chain.account])] };
+      const positions = [...rest, toPosition(e.entry)].sort((a, b) => (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0));
+      const next = e.entry.chain.accountId + 1n > s.nextAccountId ? e.entry.chain.accountId + 1n : s.nextAccountId;
+      return { ...s, positions, nextAccountId: next };
+    }
+    case "account-gone": return { ...s, positions: s.positions.filter((p) => p.account !== e.account), notYours: s.notYours.filter((a) => a !== e.account) };
+    case "market": return { ...s, market: e.market, slot: BigInt(e.slot), now: e.now, form: fitForm(s.form, e.market) };
+    case "form": return { ...s, form: fitForm({ ...s.form, ...e.patch }, s.market) };
+    case "busy": return { ...s, busy: e.label, error: null };
+    case "idle": return { ...s, busy: null };
+    case "error": return { ...s, busy: null, error: e.message };
+    case "disconnect": return { ...initialState({ ok: true }), form: s.form, market: s.market, slot: s.slot, now: s.now };
+  }
+}
+
+// ---- selectors -------------------------------------------------------------------------------------------------------------
+
+export interface OpenPreview { ok: boolean; reason?: string; C: bigint; N: bigint; leverage: number; tier: bigint; widthBps: number; capped: boolean }
+
+/** What the open form will commit to: C = tier - open fee, N = C x leverage capped at max_notional. */
+export function openPreview(s: State): OpenPreview {
+  const m = s.market;
+  const none = { C: 0n, N: 0n, leverage: s.form.leverage, tier: 0n, widthBps: 0, capped: false };
+  if (!m) return { ...none, ok: false, reason: "market not loaded" };
+  const f = fitForm(s.form, m);
+  const tier = m.tiers[f.tierIndex];
+  const C = tier - m.openFee;
+  if (C <= 0n) return { ...none, ok: false, reason: "tier does not cover the open fee", tier };
+  const raw = C * BigInt(f.leverage);
+  const capped = raw > m.maxNotional;
+  const N = capped ? m.maxNotional : raw;
+  return { ok: N > 0n, C, N, leverage: f.leverage, tier, widthBps: m.rangeWidthsBps[f.widthIndex], capped };
+}
+
+/** Where the mark sits on the lo..hi bar, 0..100 (clamped) and whether it is outside. */
+export function rangeBar(lo: bigint, mark: bigint, hi: bigint): { markPct: number; outside: boolean } {
+  if (hi <= lo) return { markPct: 50, outside: false };
+  const outside = mark < lo || mark > hi;
+  const c = mark < lo ? lo : mark > hi ? hi : mark;
+  return { markPct: Number(((c - lo) * 10_000n) / (hi - lo)) / 100, outside };
+}
+
+/** Seconds of grace left from the slot the out-of-range clock started, or null while in range. */
+export function graceSecondsLeft(c: Pick<ChainAccount, "outOfRangeSince" | "graceSlots">, slot: bigint): number | null {
+  if (c.outOfRangeSince === 0n) return null;
+  const left = c.outOfRangeSince + c.graceSlots - slot;
+  return left <= 0n ? 0 : Math.round(Number(left) * SLOT_SECS);
+}
+
+/** What a settle pays out of a proven payout P: the close fee, and on a forfeited position the late-claim penalty (tier x bps, bounded by what is left). */
+export function lateClaim(c: Pick<ChainAccount, "status" | "closeFee" | "collateral" | "openFeePaid" | "forfeitPenaltyBps">, p: bigint): { fee: bigint; penalty: bigint; net: bigint } {
+  const fee = c.closeFee < p ? c.closeFee : p;
+  let penalty = 0n;
+  if (c.status === "forfeited") {
+    const raw = ((c.collateral + c.openFeePaid) * BigInt(c.forfeitPenaltyBps)) / 10_000n;
+    penalty = raw < p - fee ? raw : p - fee;
+  }
+  return { fee, penalty, net: p - fee - penalty };
+}
+
+export interface PositionView {
+  position: Position;
+  statusLabelKey: Status;
+  mark: bigint;
+  bar: { markPct: number; outside: boolean };
+  refreshDue: boolean;
+  graceSecs: number | null;
+  /** Seconds until the range expires. */
+  expirySecs: number;
+  forfeited: boolean;
+  /** Seconds left to claim (closed: settle window, forfeited: claim window); null otherwise. */
+  claimSecsLeft: number | null;
+  /** Payout the settle proof would carry now (open) or will carry (closed/forfeited). Null when unknown. */
+  estPayout: bigint | null;
+  canClose: boolean;
+  canSettle: boolean;
+  canReclaim: boolean;
+}
+
+export function positionView(s: State, p: Position): PositionView {
+  const c = p.chain;
+  const mark = s.market?.markQ64 ?? 0n;
+  const live = c.status === "open";
+  const refreshDue = live && !s.busy && s.market !== null &&
+    needsRefresh({ mark, lo: c.lo, hi: c.hi, rangeExpiry: c.rangeExpiry, now: s.now, outOfRangeSince: c.outOfRangeSince });
+  const settling = c.status === "closed" || c.status === "forfeited";
+  let est: bigint | null = null;
+  if (settling) est = payoutFor(p, c.closeMarkQ64, c.closeIndex, c);
+  else if (live && s.market) est = payoutFor(p, mark, s.market.fundingIndex, c);
+  return {
+    position: p,
+    statusLabelKey: c.status,
+    mark,
+    bar: rangeBar(c.lo, mark, c.hi),
+    refreshDue,
+    graceSecs: c.status === "open" || c.status === "pendingClose" ? graceSecondsLeft(c, s.slot) : null,
+    expirySecs: c.rangeExpiry - s.now,
+    forfeited: c.status === "forfeited",
+    claimSecsLeft: settling ? c.closedTs + (c.status === "forfeited" ? c.claimWindowSecs : c.settleWindowSecs) - s.now : null,
+    estPayout: est,
+    canClose: live && !s.busy,
+    canSettle: settling && !s.busy,
+    canReclaim: c.status === "done" && !s.busy,
+  };
+}
+
+// Funding index at close is on chain for a closed account; for a live estimate the market's current index stands in.
+function payoutFor(p: Position, M: bigint, index: bigint, c: ChainAccount): bigint | null {
+  if (c.entryQ64 === 0n || M === 0n) return null;
+  return payout({ side: p.side, N: p.N, C: c.collateral, E: c.entryQ64, M, Iclose: index, Isnap: c.fundingSnapshot, maxPayoutMult: BigInt(c.maxPayoutMult) });
+}

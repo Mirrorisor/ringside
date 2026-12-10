@@ -1,0 +1,64 @@
+/** Plain-language copy for the pilot page. Kept out of the DOM code so tests can pin the required statements. */
+import type { Status } from "./state.js";
+
+export const COPY = {
+  title: "Private positions",
+  banner: "This is a devnet pilot. Nothing here is real money, and it may be reset at any time.",
+  keys: "The proving keys are DEV keys from a single-contributor setup. Do not trust them with anything of value.",
+  publicList: [
+    "What is public: your collateral tier, the entry and exit times, your price range, and your settled PnL on chain.",
+    "What stays private: your side (long or short), your size, and your salt. Proofs are made on this device only.",
+  ],
+  lp: "Ringside's capital is the LP: you trade against it, not against other traders.",
+  admin: "The admin controls the devnet price. It is set by a bot from Hyperliquid mid prices and is not an oracle.",
+  notYours: "A position on this wallet that this sign-in cannot open: it was made by another sign-in, so it is not yours to manage here.",
+  signIn: "Sign one message to unlock your private positions. It costs nothing and sends no transaction. Only sign it on a Ringside page.",
+  keysMemory: "Your keys stay in this tab's memory. Closing the tab forgets them; signing in again brings your positions back from the chain.",
+  graceWarning: "Out of range. If the mark is still outside your range when this countdown ends, the position is forfeited.",
+  lateClaim: "Forfeited. You can still claim what is left before the window ends, but a penalty comes off the claim.",
+  notConfigured: "The private pilot is not configured on this build. Set VITE_ZK_PROGRAM_ID, VITE_ZK_RPC and VITE_ZK_MARKET to enable it.",
+  noWallet: "No Solana wallet found. Install one that supports message signing (Phantom, Backpack, Solflare), then reload.",
+  proving: "Proving on this device. This can take up to a minute. Keep this tab open.",
+} as const;
+
+/** Every statement the page must make plainly (Global Constraints). */
+export const REQUIRED_STATEMENTS: { id: string; re: RegExp }[] = [
+  { id: "devnet-pilot", re: /devnet pilot/i },
+  { id: "dev-keys", re: /DEV keys/ },
+  { id: "public-tier", re: /collateral tier/i },
+  { id: "public-times", re: /entry and exit times/i },
+  { id: "public-range", re: /price range/i },
+  { id: "public-pnl", re: /settled PnL on chain/i },
+  { id: "lp", re: /Ringside's capital is the LP/ },
+  { id: "admin-price", re: /admin controls the devnet price/i },
+];
+
+const LABELS: Record<Status, string> = {
+  pendingOpen: "Opening",
+  open: "Open",
+  pendingClose: "Closing",
+  closed: "Closed: settle to collect",
+  forfeited: "Forfeited: late claim",
+  done: "Done: reclaim rent",
+};
+export const statusLabel = (s: Status): string => LABELS[s];
+
+export const shortAddr = (a: string): string => (a.length > 9 ? `${a.slice(0, 4)}…${a.slice(-4)}` : a);
+
+/** m:ss */
+export const graceText = (secs: number): string => `${Math.floor(secs / 60)}:${String(Math.floor(secs % 60)).padStart(2, "0")}`;
+
+/** Micro-USDC to "1,234.57" (rounded down). */
+export function fmtUsdc(v: bigint): string {
+  const cents = v / 10_000n;
+  const whole = (cents / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${whole}.${(cents % 100n).toString().padStart(2, "0")}`;
+}
+
+/** m:ss under an hour, else "3h 12m", else "2d 4h". */
+export function durationText(secs: number): string {
+  if (secs <= 0) return "0:00";
+  if (secs < 3600) return graceText(secs);
+  if (secs < 86_400) return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`;
+  return `${Math.floor(secs / 86_400)}d ${Math.floor((secs % 86_400) / 3600)}h`;
+}

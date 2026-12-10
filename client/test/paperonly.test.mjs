@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { assertTransactionsAllowed, paperOnly } from "../dist/modes.js";
 
 test("paper-only mode resolution: off unless explicitly on", () => {
@@ -37,4 +41,31 @@ test("every transaction path in the app is guarded", () => {
   assert.match(main, /async function relay\([^]*?guardTx\([^]*?partialSign\(trader\)/);
   assert.match(main, /sponsoredOrder[^]*?await relay\(/);
   assert.match(main, /sponsoredClaim[^]*?await relay\(/);
+});
+
+// The devnet private-positions pilot (app/private.html + src/zk) must not exist in a paper-only build: no entry, no zk code, no proving files.
+test("paper-only build output contains no zk pilot code", { timeout: 300_000 }, () => {
+  const out = mkdtempSync(join(tmpdir(), "ringside-paperonly-"));
+  try {
+    execFileSync(process.execPath, [fileURLToPath(new URL("../node_modules/vite/bin/vite.js", import.meta.url)), "build", "--outDir", out, "--emptyOutDir"], {
+      cwd: fileURLToPath(new URL("..", import.meta.url)), env: { ...process.env, VITE_PAPER_ONLY: "1" }, stdio: "pipe",
+    });
+    const files = [];
+    const walk = (d) => { for (const f of readdirSync(d)) { const p = join(d, f); statSync(p).isDirectory() ? walk(p) : files.push(p); } };
+    walk(out);
+    assert.ok(files.some((f) => f.endsWith("index.html")), "the paper-only build produced its page");
+    assert.ok(!existsSync(join(out, "private.html")), "private.html is not an entry of a paper-only build");
+    assert.ok(!existsSync(join(out, "zk")), "no proving files (wasm / zkey) in a paper-only build");
+    const markers = ["Ringside private positions v1", "ringside-zk-master", "ringside-zk-memo", "groth16", "zkmarket", "ringside_zk_perps", "Private positions"];
+    for (const f of files.filter((x) => /\.(js|html|css|json|wasm|zkey)$/.test(x))) {
+      const text = readFileSync(f, "latin1");
+      for (const m of markers) assert.ok(!text.includes(m), `${f.slice(out.length)} must not contain "${m}"`);
+    }
+  } finally { rmSync(out, { recursive: true, force: true }); }
+});
+
+test("the same markers do exist in the zk sources (the check above is not vacuous)", () => {
+  assert.ok(src("../src/zk/keys.ts").includes("Ringside private positions v1"));
+  assert.ok(src("../src/zk/keys.ts").includes("ringside-zk-master"));
+  assert.ok(src("../vite.config.ts").includes("private.html"));
 });

@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0d10">
+<title>Ringside · private positions (devnet pilot)</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="./fonts/inter-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="./fonts/archivo-latin-800-normal.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face{font-family:Inter;font-style:normal;font-weight:400;font-display:swap;src:url(./fonts/inter-latin-400-normal.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:Inter;font-style:normal;font-weight:500;font-display:swap;src:url(./fonts/inter-latin-500-normal.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:Inter;font-style:normal;font-weight:600;font-display:swap;src:url(./fonts/inter-latin-600-normal.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:Archivo;font-style:normal;font-weight:600;font-display:swap;src:url(./fonts/archivo-latin-600-normal.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:Archivo;font-style:normal;font-weight:800;font-display:swap;src:url(./fonts/archivo-latin-800-normal.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+:root{color-scheme:light dark;
+--bg:light-dark(#f4f5f1,#0f1d1a);--panel:light-dark(#ffffff,#162824);--ink:light-dark(#10201d,#e9efe9);
+--soft:light-dark(#5d6b66,#9fb0aa);--line:light-dark(#dfe4df,#26403a);--rope:#d8382f;--ring:light-dark(#2f55e8,#7f9bff);
+--long:light-dark(#17875c,#3fcf94);--short:light-dark(#c8402f,#ff7b69);--tint:light-dark(#eef1ec,#1c322d);--warn:light-dark(#b25a00,#ffb454)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+h1,h2,h3{font-family:Archivo,Inter,sans-serif;margin:0;line-height:1.1}
+h1{font-size:22px;font-weight:800}h2{font-size:18px;font-weight:800}h3{font-size:16px;font-weight:600}
+button,input,select{font:inherit;color:inherit}
+button{min-height:44px;min-width:44px;border-radius:10px;border:1px solid var(--line);background:var(--panel);padding:0 16px;cursor:pointer;font-weight:600}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--ring);outline-offset:2px}
+button.primary{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button.long{background:var(--long);color:#fff;border-color:var(--long)}button.short{background:var(--short);color:#fff;border-color:var(--short)}
+button:disabled{opacity:.45;cursor:not-allowed}
+select,input{width:100%;min-height:44px;font-size:16px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:0 12px}
+label{display:block;font-size:13px;color:var(--soft);margin:12px 0 4px}
+.top{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;justify-content:space-between;padding:12px max(3vw,16px);border-bottom:1px solid var(--line);background:var(--panel)}
+.top a{color:var(--soft);font-size:13px}
+main{max-width:720px;margin:0 auto;padding:16px max(3vw,16px) 56px;display:grid;gap:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;display:grid;gap:10px;align-content:start}
+.banner{border-color:var(--warn);background:var(--tint)}
+.banner p{margin:0}
+.muted{color:var(--soft);font-size:13px}
+.err{color:var(--short);font-size:14px}
+.pill{display:inline-flex;border:1px solid var(--line);border-radius:999px;padding:4px 12px;font-size:13px;white-space:nowrap}
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:var(--tint);padding:4px;border-radius:12px}
+.seg button{border:0;background:transparent}.seg button[aria-pressed=true]{background:var(--panel);box-shadow:0 1px 3px #0002}
+.rows{display:grid;gap:6px;font-size:14px}.rows div{display:flex;justify-content:space-between;gap:12px}
+.rows span:last-child{font-weight:600;text-align:right;white-space:nowrap}
+.n{text-align:right}
+.up{color:var(--long)}.down{color:var(--short)}
+.pos header{display:flex;justify-content:space-between;gap:8px;align-items:center}
+.range{position:relative;height:10px;border-radius:99px;background:var(--tint);margin:22px 0 4px}
+.range i{position:absolute;top:-5px;width:4px;height:20px;border-radius:2px;background:var(--ink);transform:translateX(-2px)}
+.range.out i{background:var(--short)}
+.ends{display:flex;justify-content:space-between;font-size:13px;color:var(--soft)}
+.grace{border:2px solid var(--short);border-radius:12px;padding:10px 12px;display:grid;gap:2px;background:var(--tint)}
+.grace b{font-size:34px;line-height:1;font-family:Archivo,Inter,sans-serif;color:var(--short)}
+.grace span{font-size:13px}
+.actions{display:grid;grid-template-columns:1fr;gap:8px}
+@media(min-width:600px){.actions{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}}
+ul.plain{margin:0;padding-left:18px;display:grid;gap:4px;font-size:14px}
+</style>
+</head>
+<body>
+<div class="top"><h1>Ringside private positions</h1><span class="pill">devnet pilot</span><div id="wallet"></div></div>
+<main id="app"></main>
+<script type="module" src="./private/main.ts"></script>
+</body>
+</html>

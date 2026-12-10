@@ -9,7 +9,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { BN } from "../dist/perps/anchor.js";
 import {
   signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openMemo, openWitness, refreshWitness, settleWitness,
-  prove, terminateProver, payout, rangeAround, zkProgram, marketPda, accountPda, vaultPda,
+  prove, terminateProver, needsRefresh, payout, rangeAround, zkProgram, marketPda, accountPda, vaultPda,
   requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, setMarkIx,
 } from "../dist/zk/index.js";
 import { runOnce, usdToMarkQ64 } from "../dist/zk/keeper.js";
@@ -79,12 +79,6 @@ function scan(secrets) {
 }
 
 // ---- page logic (what the pilot page will do while open) -----------------------------------------------------------------------
-/** Refresh when the mark is within 25% of the half-width from either edge, or the range expires in < 2 h. */
-function needsRefresh({ mark, lo, hi, rangeExpiry, now }) {
-  const quarter = (hi - lo) / 8n; // 25% of the half-width
-  return mark - lo < quarter || hi - mark < quarter || rangeExpiry - now < 2 * 3600;
-}
-
 async function main() {
   step("starting validator");
   const net = await startLocalnet();
