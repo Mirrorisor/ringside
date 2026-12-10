@@ -14,7 +14,7 @@ pub mod testing;
 pub use state::*;
 pub use verify::{verify, ZkProof};
 
-declare_id!("ELWP3hF8aae8fkdDrA8bzG22U6bK27WoAfYa2orEV2pF");
+declare_id!("5W81v1LjznaK8m4cbxLVeFUgzF1w8hjRwze2fzPpPbUM");
 
 #[program]
 pub mod ringside_zk_perps {
