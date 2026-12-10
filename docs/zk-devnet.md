@@ -141,18 +141,22 @@ ssh root@<droplet> 'chown 1000:1000 /opt/ringside/zk-keeper.json && chmod 400 /o
 ```
 ZK_RPC_URL=https://api.devnet.solana.com      # treat as a secret if it carries an API key (the page's copy of it is public: step 8)
 ZK_PROGRAM_ID=<ID>
-ZK_MARKET=1
+ZK_MARKET_SOURCES=1:hl:SOL    # id:hl:COIN (SOL, BTC, ETH) or id:paper:<mint>, comma separated; e.g. 1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<mint>
+#ZK_PAPER_URL=http://social:8791   # default; the paper service on the compose network (needed only for paper: sources)
+#ZK_INTERVAL_SECS=10               # default
 ```
+
+The keeper serves every market id in `ZK_MARKET_SOURCES` with **one `getProgramAccounts` scan per pass** (grouped by market) and posts all due marks in **one batched `set_mark` transaction** (split if it would exceed the transaction size). Marks are `round(usd x 2^64)` for every market; a paper (memecoin) market's USD price comes from the paper service's `markQ64` and the Hyperliquid SOL mid, and is posted only while the paper quote is under 30 s old. If the paper service is down or a mint is missing, only that market's mark is skipped. A market whose authority is not the keeper key is excluded and logged once. An older `zk.env` with only `ZK_MARKET=1` still works (it runs `--market 1 --mark-bot`, the same as `ZK_MARKET_SOURCES=1:hl:SOL`). Flags for running by hand: `--sources <list>` (or env `ZK_MARKET_SOURCES`), `--interval 10`.
 
 Then:
 
 ```bash
 cd /opt/ringside/ringside/deploy
 docker compose --profile zk up -d --build zk-keeper
-docker compose logs -f zk-keeper      # expect: "keeper up: market 1 + mark-bot (devnet)", "mark-bot: set_mark ok" every ~20 s
+docker compose logs -f zk-keeper      # expect: "keeper up: N markets [...] + mark-bot (devnet, N sources)", "mark-bot: set_mark ok (N markets, 1 tx)" every ~20 s
 ```
 
-The keypair is mounted read-only at `/run/zk/keeper.json`; it is never in git or in the image. The container has no ports, a read-only root, and logs only short account ids. The mark-bot reads Hyperliquid mids (`ZK_HL_API_URL` overrides the endpoint; https only). `deploy/update.sh` does not touch the keeper (add `--profile zk` yourself when you want it rebuilt).
+The keypair is mounted read-only at `/run/zk/keeper.json`; it is never in git or in the image. The container has no ports, a read-only root, and logs only short account ids. The mark-bot reads Hyperliquid mids in one request (`ZK_HL_API_URL` overrides the endpoint; https only). `deploy/update.sh` does not touch the keeper (add `--profile zk` yourself when you want it rebuilt).
 
 ### 8. Build and serve the page at `/private`
 

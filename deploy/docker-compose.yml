@@ -81,11 +81,13 @@ services:
     env_file:
       - path: zk.env
         required: false
-    # The mark-bot rate-limits itself to one set_mark per 20 s; this loop also fills/forfeits/sweeps every ZK_INTERVAL_SECS.
+    # One pass every ZK_INTERVAL_SECS (default 10): ONE program scan for every market, then fills/forfeits/sweeps, and one batched set_mark transaction.
+    # ZK_MARKET_SOURCES (e.g. 1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<mint>) lists the markets and their price sources. An older zk.env that only has
+    # ZK_MARKET=1 keeps working: it runs `--market 1 --mark-bot` (= 1:hl:SOL). ZK_PAPER_URL is the paper service on the compose network (default http://social:8791).
     command:
       - sh
       - -c
-      - 'test -n "$$ZK_RPC_URL" && test -n "$$ZK_PROGRAM_ID" || { echo "set ZK_RPC_URL and ZK_PROGRAM_ID in deploy/zk.env" >&2; exit 2; }; export HL_API_URL="$$ZK_HL_API_URL"; exec node dist/zk/keeper-cli.js --rpc "$$ZK_RPC_URL" --program "$$ZK_PROGRAM_ID" --market "$${ZK_MARKET:-1}" --keypair /run/zk/keeper.json --mark-bot --interval "$${ZK_INTERVAL_SECS:-5}"'
+      - 'test -n "$$ZK_RPC_URL" && test -n "$$ZK_PROGRAM_ID" || { echo "set ZK_RPC_URL and ZK_PROGRAM_ID in deploy/zk.env" >&2; exit 2; }; export HL_API_URL="$$ZK_HL_API_URL"; export ZK_PAPER_URL="$${ZK_PAPER_URL:-http://social:8791}"; if [ -n "$$ZK_MARKET_SOURCES" ]; then set -- --sources "$$ZK_MARKET_SOURCES"; else set -- --market "$${ZK_MARKET:-1}" --mark-bot; fi; exec node dist/zk/keeper-cli.js --rpc "$$ZK_RPC_URL" --program "$$ZK_PROGRAM_ID" --keypair /run/zk/keeper.json --interval "$${ZK_INTERVAL_SECS:-10}" "$$@"'
     volumes:
       - /opt/ringside/zk-keeper.json:/run/zk/keeper.json:ro
     read_only: true

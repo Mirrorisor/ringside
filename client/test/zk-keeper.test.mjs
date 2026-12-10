@@ -191,3 +191,120 @@ test("M3: three non-benign failures in a row back an account off for ten passes;
   // crank (no account) is never backed off
   assert.equal(selectActions([{ kind: "crank" }], b, 20).length, 1);
 });
+
+// ---- multi-market keeper ------------------------------------------------------------------------------------------------------------
+import { PublicKey, TransactionInstruction } from "@solana/web3.js";
+import { MultiMarkBot, chunkIxsBySize, groupAccountsByMarket, resolveSources } from "../dist/zk/keeper.js";
+
+const signerKey = Keypair.generate().publicKey;
+const other = Keypair.generate().publicKey;
+const mk = (auth = signerKey) => ({ authority: auth });
+const markets = (m) => new Map(Object.entries(m).map(([k, v]) => [Number(k), v]));
+const hlMap = (o = { SOL: 150, BTC: 60000, ETH: 3000 }) => async () => new Map(Object.entries(o));
+const paperRow = (o = {}) => ({ markQ64: (1000n * Q).toString(), decimals: 6, quoteAgeMs: 1000, tradable: false, ...o });
+const MINT = Keypair.generate().publicKey.toBase58();
+function bot(sources, o = {}) {
+  const sent = [], logs = [];
+  let t = 1_000_000;
+  const b = new MultiMarkBot({
+    sources: new Map(sources), signer: signerKey, hlMids: o.hl ?? hlMap(), paperMarkets: o.paper ?? (async () => new Map([[MINT, paperRow()]])),
+    send: o.send ?? (async (marks) => { sent.push(marks); }), nowMs: () => t, log: (m) => logs.push(m),
+  });
+  return { b, sent, logs, advance: (ms) => { t += ms; } };
+}
+const flat = (sent) => sent.flat().map((m) => [m.marketId, m.markQ64]);
+
+test("multi mark-bot: hl and paper markets all post in ONE batch with the Q64 USD marks", async () => {
+  let hlCalls = 0;
+  const { b, sent } = bot([[1, { kind: "hl", coin: "SOL" }], [2, { kind: "hl", coin: "BTC" }], [4, { kind: "paper", mint: MINT }]], { hl: async () => { hlCalls++; return hlMap()(); } });
+  const r = await b.tick(markets({ 1: mk(), 2: mk(), 4: mk() }));
+  assert.deepEqual(r.posted, [1, 2, 4]);
+  assert.equal(sent.length, 1);
+  assert.equal(hlCalls, 1);
+  assert.deepEqual(flat(sent), [[1, usdToMarkQ64(150)], [2, usdToMarkQ64(60000)], [4, usdToMarkQ64(150)]]); // 1000 lamports/base unit, 6 decimals => 1 SOL => 150 USD
+});
+
+test("multi mark-bot: a paper mint missing from the service, or a stale quote, skips only that market", async () => {
+  const gone = Keypair.generate().publicKey.toBase58();
+  const { b, sent } = bot([[1, { kind: "hl", coin: "SOL" }], [4, { kind: "paper", mint: gone }], [5, { kind: "paper", mint: MINT }]],
+    { paper: async () => new Map([[MINT, paperRow()]]) });
+  const r = await b.tick(markets({ 1: mk(), 4: mk(), 5: mk() }));
+  assert.deepEqual(r.posted, [1, 5]);
+  assert.deepEqual(flat(sent).map((x) => x[0]), [1, 5]);
+  const s2 = bot([[1, { kind: "hl", coin: "SOL" }], [5, { kind: "paper", mint: MINT }]], { paper: async () => new Map([[MINT, paperRow({ quoteAgeMs: 30_000 })]]) });
+  assert.deepEqual((await s2.b.tick(markets({ 1: mk(), 5: mk() }))).posted, [1]);
+});
+
+test("multi mark-bot: paper service down -> paper markets skip, hl markets keep posting; hl down -> nothing posts for hl or paper", async () => {
+  const a = bot([[1, { kind: "hl", coin: "SOL" }], [5, { kind: "paper", mint: MINT }]], { paper: async () => { throw new Error("down"); } });
+  assert.deepEqual((await a.b.tick(markets({ 1: mk(), 5: mk() }))).posted, [1]);
+  const h = bot([[1, { kind: "hl", coin: "SOL" }], [5, { kind: "paper", mint: MINT }]], { hl: async () => { throw new Error("hl down"); } });
+  assert.deepEqual((await h.b.tick(markets({ 1: mk(), 5: mk() }))).posted, []);
+  assert.equal(h.sent.length, 0);
+});
+
+test("multi mark-bot: a market whose authority is not the signer is excluded and logged ONCE; the rest still post", async () => {
+  const { b, sent, logs, advance } = bot([[1, { kind: "hl", coin: "SOL" }], [2, { kind: "hl", coin: "BTC" }]]);
+  const m = markets({ 1: mk(), 2: mk(other) });
+  assert.deepEqual((await b.tick(m)).posted, [1]);
+  advance(45_000); // past the heartbeat
+  await b.tick(m);
+  assert.deepEqual(flat(sent).map((x) => x[0]), [1, 1]);
+  assert.equal(logs.filter((l) => l.includes("authority")).length, 1);
+});
+
+test("multi mark-bot: a market missing on chain is skipped; per-market rate limit, unchanged skip and heartbeat", async () => {
+  const { b, sent, advance } = bot([[1, { kind: "hl", coin: "SOL" }], [2, { kind: "hl", coin: "BTC" }]]);
+  assert.deepEqual((await b.tick(markets({ 1: mk() }))).posted, [1]);       // market 2 not on chain
+  assert.deepEqual((await b.tick(markets({ 1: mk() }))).posted, []);        // rate limited
+  advance(21_000);
+  assert.deepEqual((await b.tick(markets({ 1: mk(), 2: mk() }))).posted, [2]); // 1 unchanged, 2 new
+  advance(21_000);
+  assert.deepEqual((await b.tick(markets({ 1: mk(), 2: mk() }))).posted, [1]); // 1 heartbeat (42 s since its post), 2 unchanged after 21 s
+  assert.equal(sent.length, 3);
+});
+
+test("multi mark-bot: a failed send is not recorded, so the next pass retries", async () => {
+  let fail = true;
+  const { b, advance } = bot([[1, { kind: "hl", coin: "SOL" }]], { send: async () => { if (fail) throw new Error("rpc"); } });
+  assert.deepEqual((await b.tick(markets({ 1: mk() }))).posted, []);
+  fail = false;
+  advance(1_000);
+  assert.deepEqual((await b.tick(markets({ 1: mk() }))).posted, [1]);
+});
+
+test("chunkIxsBySize: N set_mark-shaped ixs fit in <= ceil(N/k) transactions, all within the size limit and in order", () => {
+  const prog = Keypair.generate().publicKey;
+  const ixs = Array.from({ length: 50 }, (_, i) => new TransactionInstruction({
+    programId: prog, keys: [{ pubkey: signerKey, isSigner: true, isWritable: false }, { pubkey: Keypair.generate().publicKey, isSigner: false, isWritable: true }], data: Buffer.alloc(24, i),
+  }));
+  const chunks = chunkIxsBySize(signerKey, ixs);
+  const k = Math.max(...chunks.map((c) => c.length));
+  assert.ok(k >= 10, `k=${k}`);
+  assert.ok(chunks.length <= Math.ceil(50 / k) + 0 && chunks.length >= 2);
+  assert.deepEqual(chunks.flat(), ixs);
+  assert.equal(chunkIxsBySize(signerKey, ixs.slice(0, 3)).length, 1);
+  assert.deepEqual(chunkIxsBySize(signerKey, []), []);
+});
+
+test("groupAccountsByMarket: one scan's rows are grouped by their market key", () => {
+  const m1 = Keypair.generate().publicKey, m2 = Keypair.generate().publicKey;
+  const row = (market) => ({ address: Keypair.generate().publicKey, market });
+  const rows = [row(m1), row(m2), row(m1)];
+  const g = groupAccountsByMarket(rows);
+  assert.equal(g.get(m1.toBase58()).length, 2);
+  assert.equal(g.get(m2.toBase58()).length, 1);
+});
+
+test("resolveSources: --sources / env, and the old --market + --mark-bot is 1:hl:SOL", () => {
+  assert.deepEqual([...resolveSources({ sources: "1:hl:SOL,2:hl:BTC" }, {}).sources.keys()], [1, 2]);
+  assert.deepEqual([...resolveSources({}, { ZK_MARKET_SOURCES: "3:hl:ETH" }).sources.keys()], [3]);
+  const old = resolveSources({ market: "1", "mark-bot": true }, {});
+  assert.deepEqual(old.sources.get(1), { kind: "hl", coin: "SOL" });
+  assert.deepEqual(old.marketIds, [1]);
+  const keeperOnly = resolveSources({ market: "2" }, {});
+  assert.equal(keeperOnly.sources.size, 0);
+  assert.deepEqual(keeperOnly.marketIds, [2]);
+  assert.throws(() => resolveSources({}, {}), /--sources|--market/);
+  assert.throws(() => resolveSources({ sources: "1:hl:SOL,bad" }, {}), /ZK_MARKET_SOURCES/);
+});

@@ -12,7 +12,7 @@ import {
   prove, terminateProver, needsRefresh, payout, rangeAround, zkProgram, marketPda, accountPda, vaultPda,
   requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, setMarkIx,
 } from "../dist/zk/index.js";
-import { runOnce, usdToMarkQ64 } from "../dist/zk/keeper.js";
+import { runOnce, usdToMarkQ64, scanZk, runPass, sendMarks } from "../dist/zk/keeper.js";
 import { startLocalnet, fundedKeypair, setupUsdc, IDL } from "../scripts/zk-localnet.mjs";
 
 const idl = JSON.parse(readFileSync(IDL, "utf8"));
@@ -183,9 +183,15 @@ async function run(url, programId) {
   step("open proof accepted on chain (request_open)");
 
   step("keeper fills the open");
-  await setMark(100.61);
+  // multi-market path: batched set_mark, one program scan (a missing market id is skipped, not fatal), then the pass
+  assert.equal(await sendMarks(conn, authProg, authority, [{ marketId: MID, markQ64: usdToMarkQ64(100.61) }]), 1);
   await waitSlot(Number(a.requestSlot) + 5 + 2);
-  const r1 = await runOnce(conn, keeperProg, MID, keeper, { keeperUsdc, log: (s) => console.info(`[keeper] ${s}`) });
+  const zscan = await scanZk(conn, keeperProg, [MID, 4242]);
+  assert.deepEqual(zscan.missing, [4242]);
+  assert.equal(zscan.markets.get(MID).authority.toBase58(), authority.publicKey.toBase58());
+  assert.equal(zscan.accounts.get(MID).length, 1);
+  const rs = await runPass(conn, keeperProg, zscan, keeper, { log: (s) => console.info(`[keeper] ${s}`) });
+  const r1 = rs.get(MID);
   assert.ok(r1.sent >= 1 && r1.failed === 0, `keeper fill: ${JSON.stringify(r1)}`);
   a = await getAcct(account);
   assert.deepEqual(Object.keys(a.status), ["open"]);
