@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { calibrateCoin, runCalibrateCli, DEFAULT_GRID } from "../dist/paper/cli/zk-calibrate-cli.js";
 import { pickCoins, runPickCli } from "../dist/paper/cli/zk-pick-coins-cli.js";
-import { mergeParams, validateParams, MEMECOIN_PARAMS } from "../dist/zk/pilot-params.js";
+import { mergeParams, validateParams, paramsFileOverrides, MEMECOIN_PARAMS } from "../dist/zk/pilot-params.js";
 import { maxLeverage } from "../dist/zk/math.js";
 
 const ds = JSON.parse(readFileSync(new URL("./fixtures/zk-calibrate.json", import.meta.url), "utf8"));
@@ -46,6 +46,20 @@ test("cli: table, JSON line usable as --params-file, missing coin -> default tie
   const p = byMint[calm.mint].params;
   assert.deepEqual(Object.keys(p).sort(), ["graceSlots", "maintBps", "maxLev", "rangeWidthsBps"]);
   validateParams(mergeParams(MEMECOIN_PARAMS, p));
+  // the whole output line is also accepted as the params file, as is
+  validateParams(mergeParams(MEMECOIN_PARAMS, paramsFileOverrides(byMint[calm.mint])));
+  assert.throws(() => paramsFileOverrides(byMint[gap.mint]), /too volatile/);
+  assert.match(byMint.NOPEmint.reason, /no history/);
+});
+
+test("a fractional circuit cap is floored to a whole maxLev >= 1; below 1x there is no suggestion", () => {
+  const frac = calibrateCoin(calm, { ...opts, grid: [3000, 4000, 5000] });
+  assert.equal(maxLeverage(3000, "long", 1000, 3), 2.7);
+  assert.equal(frac.suggestion.maxLev, 2); // min(2.7, 2.3) = 2.3 -> 2
+  assert.ok(Number.isInteger(frac.suggestion.maxLev));
+  validateParams(mergeParams(MEMECOIN_PARAMS, frac.suggestion));
+  const none = calibrateCoin(calm, { ...opts, grid: [9000, 9500, 9800] });
+  assert.equal(none.suggestion, null);
 });
 
 test("cli: bad flag exits 1", () => {

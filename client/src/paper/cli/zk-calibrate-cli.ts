@@ -11,7 +11,8 @@
  * Simplifications: gaps (minutes without a trade) carry the last close forward; funding is zero; the check at a minute precedes that minute's forfeit.
  *
  * Output: a table, then one JSON line per coin, `{"mint", "params": {maintBps, rangeWidthsBps, graceSlots, maxLev} | null}`, usable as `--params-file`
- * for scripts/zk-devnet-init.mjs. params is null (default tier) for a coin with no history or no candidate within the target share.
+ * for scripts/zk-devnet-init.mjs. params is accepted as is by --params-file (maxLev is a whole number >= 1: the circuit's fractional cap is floored, which is only more conservative); it is null
+ * (with a `reason`) for a coin with no history or no candidate within the target share and at least 1x leverage: too volatile for the pilot, pick another coin.
  */
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -83,16 +84,17 @@ export function calibrateCoin(coin: CoinData, o: CalibOpts = {}): { rows: CalibR
     const r = simulate(m, twap, widthBps, maintBps, graceSlots, win, step);
     rows.push({ maintBps, widthBps, graceSlots, maxLev: r.maxLev, windows: r.windows, hits: r.hits, share: r.windows ? r.hits / r.windows : 1 });
   }
-  const ok = rows.filter((r) => r.windows > 0 && r.maxLev > 0 && r.share <= target);
+  const usable = (r: CalibRow) => r.windows > 0 && Math.floor(r.maxLev) >= 1 && r.share <= target; // on chain maxLev is an integer >= 1
+  const ok = rows.filter(usable);
   ok.sort((a, b) => b.maxLev - a.maxLev || a.widthBps - b.widthBps || a.maintBps - b.maintBps || a.graceSlots - b.graceSlots);
   const best = ok[0];
   if (!best) return { rows, suggestion: null };
   // Three widths: the chosen one and the next two passing widths at the same maintenance and grace; if fewer pass, the next wider grid widths fill up.
   const same = rows.filter((r) => r.maintBps === best.maintBps && r.graceSlots === best.graceSlots && r.widthBps >= best.widthBps);
-  const widths = [...same.filter((r) => r.windows > 0 && r.maxLev > 0 && r.share <= target), ...same.filter((r) => !(r.windows > 0 && r.maxLev > 0 && r.share <= target))].map((r) => r.widthBps);
+  const widths = [...same.filter(usable), ...same.filter((r) => !usable(r))].map((r) => r.widthBps);
   const pick = [...new Set(widths)].slice(0, 3).sort((a, b) => a - b);
   if (pick.length < 3) return { rows, suggestion: null };
-  return { rows, suggestion: { maintBps: best.maintBps, rangeWidthsBps: pick, graceSlots: best.graceSlots, maxLev: best.maxLev } };
+  return { rows, suggestion: { maintBps: best.maintBps, rangeWidthsBps: pick, graceSlots: best.graceSlots, maxLev: Math.floor(best.maxLev) } };
 }
 
 export const CALIBRATE_USAGE = `Usage: node dist/paper/cli/zk-calibrate-cli.js [--in FILE] [--mints A,B] [--window-min 1440] [--step-min 60] [--target 0.005]
@@ -128,7 +130,7 @@ export function runCalibrateCli(argv: string[], io: Io = stdio): number {
       const head = coin ? `${coin.symbol} (${mint})` : mint;
       if (!coin || coin.candles.length < TWAP_MIN + 2) {
         io.out(`${head}: no history, default tier`);
-        json.push(JSON.stringify({ mint, params: null }));
+        json.push(JSON.stringify({ mint, params: null, reason: "no history" }));
         continue;
       }
       const { rows, suggestion } = calibrateCoin(coin, o);
@@ -136,7 +138,7 @@ export function runCalibrateCli(argv: string[], io: Io = stdio): number {
       io.out("  maint  width  grace  maxLev  windows  hits  share");
       for (const r of rows) io.out(`  ${String(r.maintBps).padStart(5)}  ${String(r.widthBps).padStart(5)}  ${String(r.graceSlots).padStart(5)}  ${r.maxLev.toFixed(1).padStart(6)}  ${String(r.windows).padStart(7)}  ${String(r.hits).padStart(4)}  ${(r.share * 100).toFixed(2).padStart(5)}%${suggestion && r.maintBps === suggestion.maintBps && r.graceSlots === suggestion.graceSlots && r.widthBps === suggestion.rangeWidthsBps[0] ? "  <- suggested" : ""}`);
       io.out(suggestion ? `  suggested: maint ${suggestion.maintBps}, widths ${suggestion.rangeWidthsBps.join("/")}, grace ${suggestion.graceSlots} slots, max leverage ${suggestion.maxLev}` : `  no candidate within ${((o.target ?? TARGET_SHARE) * 100).toFixed(2)}%: default tier`);
-      json.push(JSON.stringify({ mint, params: suggestion }));
+      json.push(JSON.stringify(suggestion ? { mint, params: suggestion } : { mint, params: null, reason: "no candidate within the target share at 1x or more" }));
     }
     io.out("");
     for (const l of json) io.out(l);

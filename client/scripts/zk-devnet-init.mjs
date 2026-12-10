@@ -1,7 +1,7 @@
 // Initialises a ZK pilot market (Authority price source) with a tier's documented params and seeds LP capital. Idempotent.
 //   node scripts/zk-devnet-init.mjs --rpc <url> --program <programId> --keypair <authority keypair path> --mint <usdc-like mint>
 //        [--market-id <u32, default 1>] [--tier major|memecoin, default major] [--params-file <json>] [--lp-amount <whole USDC, default 1000000 major / 300000 memecoin>] [--coin <label for the printed ZK_MARKETS line, default SOL>] [--idl <path>]
-// --params-file is a JSON object whose fields override the tier preset (bigint fields as numbers or decimal strings); the result is checked by the TS mirror of the
+// --params-file is a JSON object (or a zk-calibrate-cli output line `{"mint","params"}`, used as is) whose fields override the tier preset (bigint fields as numbers or decimal strings); the result is checked by the TS mirror of the
 // program's validate_params before anything is sent.
 // Run after `npm run build` (reads dist/). The keypair is the market authority (also the mint authority in the runbook); it is read once and never printed.
 // If the market already exists the script does not re-initialise it; it only tops LP capital up to --lp-amount when the market has none yet.
@@ -13,7 +13,8 @@ import { Connection, Keypair, PublicKey, SystemProgram } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getAccount, getAssociatedTokenAddressSync, getMint } from "@solana/spl-token";
 import { BN } from "../dist/perps/anchor.js";
 import { zkProgram, marketPda, vaultPda } from "../dist/zk/program.js";
-import { TIER_PARAMS, TIER_LP_USDC, PILOT_MARKET_ID, mergeParams, validateParams, zkMarketsEntry } from "../dist/zk/pilot-params.js";
+import { anchorParams } from "../dist/zk/anchor-params.js";
+import { TIER_PARAMS, TIER_LP_USDC, PILOT_MARKET_ID, mergeParams, validateParams, zkMarketsEntry, paramsFileOverrides } from "../dist/zk/pilot-params.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 function parse(argv) {
@@ -27,18 +28,7 @@ function parse(argv) {
 }
 const repoRoot = (from) => { for (let d = resolve(from); ; d = dirname(d)) { if (existsSync(resolve(d, ".git"))) return d; if (dirname(d) === d) return null; } };
 
-/** The `initMarket` params argument (anchor camelCase, BN for u64/i64/u128). */
-export function anchorParams(P) {
-  const bn = (x) => new BN(String(x));
-  return {
-    priceSource: { authority: {} }, maxMarkAgeSlots: bn(P.maxMarkAgeSlots), ratePerHour: bn(P.ratePerHour), maxRatePerHour: bn(P.maxRatePerHour),
-    rangeLifetimeSecs: bn(P.rangeLifetimeSecs), rangeWidthsBps: [...P.rangeWidthsBps], graceSlots: bn(P.graceSlots), fillDelaySlots: bn(P.fillDelaySlots),
-    claimWindowSecs: bn(P.claimWindowSecs), settleWindowSecs: bn(P.settleWindowSecs), bandBps: P.bandBps, maintBps: P.maintBps, maxLev: P.maxLev,
-    maxNotional: bn(P.maxNotional), maxPayoutMult: P.maxPayoutMult, tiers: P.tiers.map(bn), openFee: bn(P.openFee), closeFee: bn(P.closeFee),
-    keeperReward: bn(P.keeperReward), forfeitPenaltyBps: P.forfeitPenaltyBps, minPrivatePositions: P.minPrivatePositions,
-    oiInsuranceMultBps: P.oiInsuranceMultBps, refreshSlackSecs: bn(P.refreshSlackSecs), openWindowSlots: bn(P.openWindowSlots),
-  };
-}
+export { anchorParams };
 const usdc = (x) => `${(Number(x) / 1e6).toLocaleString("en-US")} USDC`;
 
 async function main() {
@@ -48,7 +38,7 @@ async function main() {
   const tier = f.tier ?? "major";
   if (!Object.hasOwn(TIER_PARAMS, tier)) throw new Error("--tier is major or memecoin");
   let P = TIER_PARAMS[tier];
-  if (f["params-file"]) P = mergeParams(P, JSON.parse(readFileSync(resolve(f["params-file"]), "utf8")));
+  if (f["params-file"]) P = mergeParams(P, paramsFileOverrides(JSON.parse(readFileSync(resolve(f["params-file"]), "utf8"))));
   validateParams(P);
   if (!/^\d+$/.test(f["lp-amount"] ?? "1")) throw new Error("--lp-amount is whole USDC (an integer)");
   const marketId = f["market-id"] === undefined ? PILOT_MARKET_ID : Number(f["market-id"]);

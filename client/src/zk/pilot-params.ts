@@ -168,3 +168,12 @@ export function zkMarketsEntry(marketAddress: string, coin: string): string {
   if (!validCoinLabel(coin)) throw new Error("--coin is 1-16 characters: letters, digits, . _ -");
   return `${marketAddress}:${coin}`;
 }
+
+/** The overrides in a parsed --params-file: a bare params object, or a calibrator line `{"mint", "params": {...} | null}` (null = too volatile for the pilot: refused). */
+export function paramsFileOverrides(j: unknown): Record<string, unknown> {
+  if (typeof j !== "object" || j === null || Array.isArray(j)) throw new Error("--params-file: expected a JSON object");
+  const o = j as Record<string, unknown>;
+  if (!("params" in o && "mint" in o)) return o;
+  if (o.params === null || typeof o.params !== "object") throw new Error(`--params-file: calibration gave no params for ${String(o.mint)} (${String(o.reason ?? "too volatile")}): too volatile for the pilot, pick another coin`);
+  return o.params as Record<string, unknown>;
+}
