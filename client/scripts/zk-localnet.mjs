@@ -28,14 +28,15 @@ export function programIdFromKeypair() {
 }
 
 /** Starts a fresh validator and waits until it answers getHealth "ok" and produces slots. */
-export async function startLocalnet({ rpcPort = 18899 + Math.floor(Math.random() * 500) * 3, quiet = true } = {}) {
-  if (!existsSync(SO)) throw new Error(`missing ${SO}: build it first (anchor build -p ringside_zk_perps -- --features devnet)`);
+export async function startLocalnet({ rpcPort = 18899 + Math.floor(Math.random() * 500) * 3, quiet = true, so = process.env.ZK_LOCALNET_SO || SO } = {}) {
+  // `so` (or env ZK_LOCALNET_SO) loads another build, e.g. the v0 (sbpf-solana-solana) one, which the 2.3 validator can load; target/deploy is never touched.
+  if (!existsSync(so)) throw new Error(`missing ${so}: build it first (anchor build -p ringside_zk_perps -- --features devnet)`);
   const programId = programIdFromKeypair();
   const ledger = mkdtempSync(path.join(tmpdir(), "zk-ledger-"));
   const url = `http://127.0.0.1:${rpcPort}`;
   const args = [
     "--reset", "--quiet", "--ledger", ledger, "--rpc-port", String(rpcPort), "--faucet-port", String(rpcPort + 2),
-    "--bind-address", "127.0.0.1", "--bpf-program", programId.toBase58(), SO,
+    "--bind-address", "127.0.0.1", "--bpf-program", programId.toBase58(), so,
   ];
   const proc = spawn(findBin("solana-test-validator"), args, { stdio: quiet ? "ignore" : "inherit", detached: true });
   let stopped = false;

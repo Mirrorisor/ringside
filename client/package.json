@@ -11,6 +11,7 @@
     "relayer": "npm run build && node dist/relayer.js",
     "keeper": "npm run build && node dist/keeper.js",
     "test:zk-int": "tsc --outDir dist && node test/zk-integration.mjs",
+    "test:zk-int-multi": "tsc --outDir dist && node test/zk-integration-multi.mjs",
     "test:e2e": "tsc --outDir dist && node --test --test-concurrency=1 test/e2e/paper-ui.e2e.mjs"
   },
   "dependencies": {
