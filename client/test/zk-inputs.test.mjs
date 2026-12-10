@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -12,6 +13,9 @@ const fx = (n) => JSON.parse(readFileSync(new URL(`../../tests/fixtures/zk/${n}.
 const vk = (c) => JSON.parse(readFileSync(new URL(`../../zk/spec/vkeys/${c}_vkey.json`, import.meta.url)));
 const idl = JSON.parse(readFileSync(new URL("../../target/idl/ringside_zk_perps.json", import.meta.url)));
 const build = new URL("../../zk/build/", import.meta.url).pathname;
+// The DEV proving keys (zk/build) are generated locally and never committed, so CI skips the proving tests;
+// the local-validator run (npm run test:zk-int) proves on chain wherever they exist.
+const noKeys = !existsSync(new URL("open_final.zkey", `file://${build}`)) && "zk/build (DEV proving keys) not present";
 const files = (c) => ({ wasm: `${build}${c}_js/${c}.wasm`, zkey: `${build}${c}_final.zkey` });
 const B = (x) => BigInt(x);
 const pk = (s) => new PublicKey(s);
@@ -52,7 +56,7 @@ for (const name of ["open_long_ok", "open_short_ok", "refresh_ok", "settle_win",
 }
 
 for (const name of ["open_long_ok", "refresh_ok", "settle_win"]) {
-  test(`${name}: prove() verifies against zk/spec/vkeys and matches the fixture byte layout`, async () => {
+  test(`${name}: prove() verifies against zk/spec/vkeys and matches the fixture byte layout`, { skip: noKeys }, async () => {
     const { f, w } = await build_(name);
     const c = f.meta.circuit;
     const out = await prove(c, w, files(c));
@@ -76,7 +80,7 @@ for (const name of ["open_long_ok", "refresh_ok", "settle_win"]) {
   });
 }
 
-test("prove() accepts Uint8Array artifacts (browser path)", async () => {
+test("prove() accepts Uint8Array artifacts (browser path)", { skip: noKeys }, async () => {
   const { f, w } = await build_("settle_loss_zero");
   const fl = files("settle");
   const out = await prove("settle", w, { wasm: new Uint8Array(readFileSync(fl.wasm)), zkey: new Uint8Array(readFileSync(fl.zkey)) });

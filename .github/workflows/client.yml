@@ -22,5 +22,7 @@ jobs:
           cache: npm
           cache-dependency-path: client/package-lock.json
       - run: npm ci
+      # zk/spec/math.mjs (the reference maths some client tests compare against) needs zk's own deps
+      - run: npm ci --prefix ../zk
       - run: npx tsc --noEmit
       - run: npm test
