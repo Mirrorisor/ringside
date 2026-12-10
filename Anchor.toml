@@ -13,7 +13,7 @@ ringside_zk_perps = "ELWP3hF8aae8fkdDrA8bzG22U6bK27WoAfYa2orEV2pF"
 [programs.devnet]
 ringside_launch = "AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH"
 ringside_perps = "DsZ69w3q25nRmAzJCRBMLbwZWN6NyVbYipTWsCAUsg1F"
-ringside_zk_perps = "ELWP3hF8aae8fkdDrA8bzG22U6bK27WoAfYa2orEV2pF"
+ringside_zk_perps = "5W81v1LjznaK8m4cbxLVeFUgzF1w8hjRwze2fzPpPbUM"
 
 [programs.mainnet]
 ringside_launch = "93SNU1SHESDHoMkHqyd24wy7NMnRSxJvvpvHWj3UEf7w"
