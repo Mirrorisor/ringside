@@ -1,6 +1,6 @@
 # ZK private perps: devnet pilot runbook
 
-A devnet-only pilot of private positions (`programs/ringside_zk_perps`, client in `client/src/zk` and `client/app/private`). One market: SOL, priced by an authority-set mark. Nothing here touches mainnet, the paper app's defaults, or real money.
+A devnet-only pilot of private positions (`programs/ringside_zk_perps`, client in `client/src/zk` and `client/app/private`). Eight markets (Part 3): SOL, BTC and ETH, whose marks are Hyperliquid mid prices, and five memecoins, whose marks are the paper app's TWAP of mainnet pools; every mark is posted by Ringside's bot (authority-set). Nothing here touches mainnet, the paper app's defaults, or real money.
 
 **Hard rules**
 
@@ -28,13 +28,13 @@ Defined in `client/src/zk/pilot-params.ts` (one source for the init script and t
 | max_mark_age_slots | 150 (~60 s) | three mark-bot periods; the bot also re-sends an unchanged price every 40 s so a flat market never goes stale |
 | rate_per_hour / max_rate_per_hour | 0 / 100,000,000 | funding off for the pilot; the ceiling fixes the proofs' headroom (Fmax 2.4e9 for 24 h) |
 | range_lifetime_secs | 86,400 (24 h) | the page refreshes a range before it has 2 h left |
-| range_widths_bps | 1500 / 2500 / 4000 | 15/25/40% half-widths; at 15% the long cap is 4.2x with a 10% maintenance margin, and the page offers only the leverage the circuit accepts per width |
+| range_widths_bps | 1500 / 2500 / 4000 | 15/25/40% half-widths. The page offers only the leverage the open circuit accepts (entry anywhere in the 1% band, both range edges, funding headroom), with a 10% maintenance margin: long 4.0x / 2.9x / 2.1x and short 3.5x / 2.5x / 1.7x at 15% / 25% / 40% (max_lev 5 is not reached at any width) |
 | grace_slots | 300 (~2 min) | rides out a mark-bot hiccup before a keeper may forfeit |
 | fill_delay_slots | 10 (~4 s) | request and fill cannot be the same instant, so the public band cannot be picked with hindsight. In practice a fill also waits for the next mark after the request: up to ~20 s |
 | open_window_slots | 300 (~2 min) | a pending open not filled by then is refunded |
 | claim_window_secs / settle_window_secs | 7 d / 30 d | time to claim after close / to settle before the LP sweep |
 | band_bps | 100 | public price band at request: mark -/+ 1% |
-| maint_bps / max_lev | 1000 / 5 | 10% maintenance, 5x |
+| maint_bps / max_lev | 1000 / 5 | 10% maintenance, 5x market limit (the page's per-width cap above is lower). Memecoin markets (max_lev 3, band 2%): long 3.0x / 2.9x / 2.1x and short 3.0x / 2.4x / 1.7x |
 | tiers | 100 / 1,000 / 10,000 USDC | collateral tiers (public) |
 | max_notional | 50,000 USDC | top tier x 5x |
 | max_payout_mult | 10 | a position is paid at most 10x its tier |
@@ -111,8 +111,11 @@ solana airdrop 5 $AUTH --url devnet
 spl-token create-token --decimals 6 --fee-payer $AUTH --mint-authority $AUTH --url devnet   # prints the mint address
 MINT=<the printed mint address>
 spl-token create-account $MINT --owner $AUTH --fee-payer $AUTH --url devnet
-spl-token mint $MINT 2000000 --mint-authority $AUTH --fee-payer $AUTH --url devnet   # 2,000,000 to the authority: LP seed + tester top-ups
+AUTH_USDC=<the token account address printed by create-account>
+spl-token mint $MINT 2000000 $AUTH_USDC --mint-authority $AUTH --fee-payer $AUTH --url devnet   # 2,000,000 to the authority: LP seed + tester top-ups
 ```
+
+If you lose that address: `spl-token address --token $MINT --owner <AUTHORITY_PUBKEY> --verbose --url devnet` prints it (as "Associated token address").
 
 ### 6. Initialise the market
 
@@ -158,7 +161,7 @@ docker compose logs -f zk-keeper      # expect: "keeper up: N markets [...] + ma
 
 The keypair is mounted read-only at `/run/zk/keeper.json`; it is never in git or in the image. The container has no ports, a read-only root, and logs only short account ids. The mark-bot reads Hyperliquid mids in one request (`ZK_HL_API_URL` overrides the endpoint; https only). `deploy/update.sh` does not touch the keeper (add `--profile zk` yourself when you want it rebuilt).
 
-**Tester faucet (optional).** Set `ZK_FAUCET=1` in `zk.env` to also serve `/zk-faucet/claim` and `/zk-faucet/status` from the keeper container (port 8792 on the compose network only; Caddy proxies `/zk-faucet/*`, and answers 502 there while the `zk` profile is off). It pays 1,000 test USDC + 0.05 SOL per wallet per UTC day (2 per IP, 50 per day overall) after a wallet-signed claim: the signature is base64 of the ed25519 signature over `Ringside devnet faucet v1\nwallet: <base58>\nday: <YYYY-MM-DD UTC>`. It needs its own funded keypair, a different key from the authority, copied the same way and **before** the first start (otherwise Docker creates a directory there and the faucet refuses to start while the keeper carries on):
+**Tester faucet (off unless `ZK_FAUCET=1`, but its key file must exist on every Part 3 start: see P3.5).** Set `ZK_FAUCET=1` in `zk.env` to also serve `/zk-faucet/claim` and `/zk-faucet/status` from the keeper container (port 8792 on the compose network only; Caddy proxies `/zk-faucet/*`, and answers 502 there while the `zk` profile is off). It pays 1,000 test USDC + 0.05 SOL per wallet per UTC day (2 per IP, 50 per day overall) after a wallet-signed claim: the signature is base64 of the ed25519 signature over `Ringside devnet faucet v1\nwallet: <base58>\nday: <YYYY-MM-DD UTC>`. It needs its own funded keypair, a different key from the authority, copied the same way and **before** the first start (otherwise Docker creates a directory there and the faucet refuses to start while the keeper carries on):
 
 ```bash
 scp ~/zk-devnet/faucet.json root@<droplet>:/opt/ringside/zk-faucet.json
@@ -247,8 +250,10 @@ grep '^{"mint":"<M1>"' ~/zk-devnet/calib.txt > ~/zk-devnet/params-<LABEL1>.json
 **[laptop]** make sure the authority holds enough test USDC first. The LP seeds are 1,000,000 per major and 300,000 per memecoin, so markets 2-8 need 3,500,000, and the faucet (P3.5) needs more. Mint 5,000,000 to the authority's token account (it already exists from step 5):
 
 ```bash
-spl-token mint <MINT> 5000000 --mint-authority ~/zk-devnet/authority.json --fee-payer ~/zk-devnet/authority.json --url devnet
+spl-token mint <MINT> 5000000 <AUTHORITY_USDC_ACCOUNT> --mint-authority ~/zk-devnet/authority.json --fee-payer ~/zk-devnet/authority.json --url devnet
 ```
+
+`<AUTHORITY_USDC_ACCOUNT>` is the authority's token account for `<MINT>`: `spl-token address --token <MINT> --owner <AUTHORITY_PUBKEY> --verbose --url devnet` prints it as "Associated token address" (without the recipient argument, `spl-token mint` pays the default keypair's account, not necessarily the authority's).
 
 **[laptop]** build once, then create BTC and ETH (major tier, defaults: LP 1,000,000 each):
 
@@ -270,7 +275,7 @@ cd ~/ringside-zk/client && node scripts/zk-devnet-init.mjs --rpc https://api.dev
 cd ~/ringside-zk/client && node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --mint <MINT> --market-id 4 --tier memecoin --params-file ~/zk-devnet/params-<LABEL4>.json --coin <LABEL4>
 ```
 
-Flags added in Part 3: `--market-id` (default 1), `--tier major|memecoin` (default major), `--params-file <json>` (a bare params object or a calibrator line; overrides the tier's fields; checked against the program's rules before anything is sent), `--lp-amount` (default 1,000,000 major / 300,000 memecoin), `--coin <LABEL>` (the label in the printed `ZK_MARKETS` line, default `SOL`; 1-16 of letters, digits, `.`, `_`, `-`). Each run is idempotent, and prints the market address and a `social env` line like `ZK_MARKETS=<market address>:<LABEL>`. **Write down all of them (ids 1 to 8):** they go in P3.6. The script also refuses an id that someone else already created ("exists with another authority"); use another id and keep the mapping consistent everywhere.
+Flags added in Part 3: `--market-id` (default 1), `--tier major|memecoin` (default major only for SOL, BTC and ETH; required for any other `--coin`), `--params-file <json>` (a bare params object or a calibrator line; overrides the tier's fields; checked against the program's rules before anything is sent), `--lp-amount` (default 1,000,000 major / 300,000 memecoin), `--coin <LABEL>` (the label in the printed `ZK_MARKETS` line, default `SOL`; 1-16 of letters, digits, `.`, `_`, `-`). Each run is idempotent, and prints the market address and a `social env` line like `ZK_MARKETS=<market address>:<LABEL>`. **Write down all of them (ids 1 to 8):** they go in P3.6. The script also refuses an id that someone else already created ("exists with another authority"); use another id and keep the mapping consistent everywhere.
 
 (P3.4, the LP seed, is part of each init run above: it deposits the tier's LP once, when the market has none. If it stops with "holds ... need ...", mint more USDC as shown above and run the same command again.)
 
@@ -424,7 +429,7 @@ Two optional tools, **[laptop]**, both through `client/scripts/zk-market-admin.m
 cd ~/ringside-zk/client && node scripts/zk-market-admin.mjs final-mark --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --market-id <MARKET_ID> --address <MARKET_ADDRESS> --usd <USD>
 ```
 
-- `close-opens` sets `open_window_slots` to 1 (the smallest the program accepts); every other parameter is re-sent exactly as read from chain. **It does not block `request_open`**, and it does not freeze anything: it only shortens the fill window. A pending open that is not filled within one slot after its fill delay (`window_end` uses the market's current `open_window_slots`) is refunded WITHOUT its open fee, which goes to insurance, so the opener loses that fee. Use it only after delisting (step 2), to clear out pending opens, and tell testers about the fee.
+- `close-opens` sets `open_window_slots` to 1 (the smallest the program accepts); every other parameter is re-sent exactly as read from chain. **It does not block `request_open`**, and it does not freeze anything: it only shortens the fill window. It also bumps `params_version` (every `set_params` does), so a pending open request, whose proof was made under the old version, is never opened: `fill_open` refunds it. The refund depends on timing. If the fill lands inside the shortened window (or no fresh mark arrives before the stale deadline) the opener gets everything back, collateral and open fee. If the fill lands after `window_end` (`earliest + open_window_slots`, so one slot after the fill delay), which is the usual case because the keeper fills tens of slots after the request, only the collateral is refunded and the open fee goes to insurance (`programs/ringside_zk_perps/src/lib.rs`, `fill_open`). Use it only after delisting (step 2), to clear out pending opens, and tell testers that a pending open may lose its open fee.
 
 ```bash
 cd ~/ringside-zk/client && node scripts/zk-market-admin.mjs close-opens --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --market-id <MARKET_ID> --address <MARKET_ADDRESS>
@@ -446,6 +451,9 @@ cd ~/ringside-zk/client && ZK_LOCALNET_SO=<path to the v0 build .so> npm run tes
 - **The sign-in message is static.** Your private keys come from your wallet's signature over one fixed message (no domain in it, no rotation counter), so anyone who tricks you into signing that exact text on another site gets the keys for every position of that wallet on this program, past and future, and there is no way to rotate them. The wallet shows the requesting site, so check it. **Use a fresh wallet for the pilot**, never a wallet that holds anything else.
 - **Wallets that sign differently each time cannot be used.** The page asks the wallet to sign twice at sign-in and refuses to enable private trading if the two signatures differ (some threshold and embedded wallets do this), because the keys would change at every sign-in. Use Phantom, Backpack or Solflare.
 - Public positions are permanent, and once public anyone can compute the PnL, including after close. The "Show PnL" toggle only controls whether Ringside displays it.
+- **Memecoin marks are movable and admin-controlled (Part 3).** A memecoin market's mark is the paper app's TWAP of mainnet pool prices, posted on chain by Ringside's bot with the authority key, so the admin controls it and it is not an oracle. Anyone willing to spend real money in a thin mainnet pool can move the underlying price, and with it the mark (up to 15% per TWAP window, more if sustained). Paper-app trades do not move it. On devnet only test USDC is at stake; this is not acceptable for real money.
+- **The faucet makes Sybil wallets cheap (Part 3).** Any number of fresh wallets can claim, one claim each per day. The caps (2 per IP per day, with an IPv6 address counted by its /64, and 50 claims per day overall) bound the damage, not prevent it.
+- **The faucet stores who claimed (Part 3).** For 7 days it keeps each claimant's wallet address, IP key (the IPv4 address or IPv6 /64) and day in the `zk-faucet-data` volume. Positions on chain were already linked to the wallet that opened them; side and size stay private.
 
 ## Stop and rollback
 
@@ -463,7 +471,9 @@ cd ~/ringside-zk/client && ZK_LOCALNET_SO=<path to the v0 build .so> npm run tes
 - What stays private: your side and size, while you do not make the position public. Proofs are made on this device only.
 - If you make a position public, its side, size and entry become public permanently, and anyone can then work out its PnL, including after it closes.
 - Ringside's capital is the LP: you trade against it, not against other traders.
-- The admin controls the devnet price. It is set by a bot from Hyperliquid mid prices and is not an oracle.
+- The admin controls the devnet price. It is set by a bot (Hyperliquid mid prices for SOL, BTC and ETH; see the memecoin note for memecoins) and is not an oracle.
+- Memecoin marks are the paper app's TWAP of mainnet pools, posted by Ringside's bot (admin-controlled). Anyone willing to spend real money in a thin mainnet pool can move them (up to 15% per TWAP window, more if sustained); paper-app trades do not. Only test USDC is at stake.
+- The faucet keeps your wallet and IP address for 7 days to enforce its limits, and a faucet is cheap to farm with fresh wallets; the daily caps bound that. Your positions on chain were already linked to your wallet; side and size stay private.
 - Making a position public is permanent. The "Show PnL" setting only controls whether Ringside displays the PnL, not whether others can compute it.
 
 ## Dry run record
