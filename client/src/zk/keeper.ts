@@ -118,7 +118,45 @@ export function planActions(s: PlanState): Action[] {
         break; // nothing left to do, ever
     }
   }
-  return out;
+  // Most urgent first, so a per-pass cap can never starve the time-critical work behind a pile of fills or sweeps: crank, then the observations and
+  // forfeits that must land within max_mark_age_slots, then fills, then sweeps. Stable within a class.
+  return out.map((a, i) => ({ a, i })).sort((x, y) => PRIORITY[x.a.kind] - PRIORITY[y.a.kind] || x.i - y.i).map((x) => x.a);
+}
+const PRIORITY: Record<Action["kind"], number> = { crank: 0, forfeit: 1, observe: 1, fillOpen: 2, fillClose: 2, sweep: 3 };
+
+/** Consecutive non-benign failures of one account before it is skipped, and for how many passes. */
+export const BACKOFF_FAILURES = 3;
+export const BACKOFF_PASSES = 10;
+
+/**
+ * Per-account backoff across passes. An account whose action failed non-benignly BACKOFF_FAILURES times in a row (for example a fill whose owner closed
+ * their USDC account, which fails forever) is skipped for the next BACKOFF_PASSES passes, then tried again. Success or a benign no-op resets its count.
+ */
+export class KeeperBackoff {
+  private pass = 0;
+  private fails = new Map<string, number>();
+  private until = new Map<string, number>();
+  /** Call once at the start of every pass. */
+  beginPass(): void { this.pass++; }
+  isSkipped(account: PublicKey | string): boolean {
+    const k = typeof account === "string" ? account : account.toBase58();
+    return (this.until.get(k) ?? 0) >= this.pass;
+  }
+  /** `failed` = a non-benign failure. Returns true when this failure tripped the backoff. */
+  record(account: PublicKey | string, failed: boolean): boolean {
+    const k = typeof account === "string" ? account : account.toBase58();
+    if (!failed) { this.fails.delete(k); return false; }
+    const f = (this.fails.get(k) ?? 0) + 1;
+    if (f < BACKOFF_FAILURES) { this.fails.set(k, f); return false; }
+    this.fails.delete(k);
+    this.until.set(k, this.pass + BACKOFF_PASSES);
+    return true;
+  }
+}
+
+/** The actions to send this pass: backed-off accounts removed, then the per-pass cap applied (the plan is already in priority order). */
+export function selectActions(planned: Action[], backoff: KeeperBackoff | undefined, max: number): Action[] {
+  return planned.filter((a) => !a.account || !backoff?.isSkipped(a.account)).slice(0, max);
 }
 
 // ---- price conversion (the ONE place) -------------------------------------------------------------------------------------------
@@ -226,6 +264,8 @@ export interface RunOptions {
   log?: (m: string) => void;
   /** Per-pass cap on actions (default 20). */
   maxActions?: number;
+  /** Keep one across passes: accounts whose action keeps failing are skipped for a while (see KeeperBackoff). */
+  backoff?: KeeperBackoff;
 }
 export interface RunResult { planned: Action[]; sent: number; noops: number; failed: number }
 
@@ -271,7 +311,8 @@ export async function runOnce(conn: Connection, program: ZkProgram, marketId: nu
   const views = accs.map((x) => accountView(x.publicKey, x.account));
   const slot = await conn.getSlot("confirmed");
   const now = (await conn.getBlockTime(slot)) ?? Math.floor(Date.now() / 1000);
-  const planned = planActions({ slot, now, mark: mv.markQ64 ?? 0n, markSlot: mv.markSlot ?? 0, market: mv, accounts: views }).slice(0, opts.maxActions ?? 20);
+  opts.backoff?.beginPass();
+  const planned = selectActions(planActions({ slot, now, mark: mv.markQ64 ?? 0n, markSlot: mv.markSlot ?? 0, market: mv, accounts: views }), opts.backoff, opts.maxActions ?? 20);
   const byKey = new Map(views.map((v) => [v.address.toBase58(), v]));
   const res: RunResult = { planned, sent: 0, noops: 0, failed: 0 };
   if (planned.some((a) => a.kind === "forfeit")) await checkKeeperUsdc(conn, program, mv, signer.publicKey, opts.keeperUsdc);
@@ -281,10 +322,15 @@ export async function runOnce(conn: Connection, program: ZkProgram, marketId: nu
       const tx = new Transaction().add(...(await build(program, mv, a, byKey, opts.keeperUsdc)));
       await sendAndConfirmTransaction(conn, tx, [signer], { commitment: "confirmed" });
       res.sent++;
+      if (a.account) opts.backoff?.record(a.account, false);
       log(`ok ${tag}`);
     } catch (e) {
-      if (isBenign(e, program)) { res.noops++; log(`noop ${tag}`); }
-      else { res.failed++; log(`fail ${tag}: ${e instanceof Error ? e.message.split("\n")[0] : "error"}`); }
+      if (isBenign(e, program)) { res.noops++; if (a.account) opts.backoff?.record(a.account, false); log(`noop ${tag}`); }
+      else {
+        res.failed++;
+        const tripped = a.account ? opts.backoff?.record(a.account, true) : false;
+        log(`fail ${tag}: ${e instanceof Error ? e.message.split("\n")[0] : "error"}${tripped ? ` (skipping it for ${BACKOFF_PASSES} passes)` : ""}`);
+      }
     }
   }
   return res;

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Keypair } from "@solana/web3.js";
-import { planActions, usdToMarkQ64, MarkBot } from "../dist/zk/keeper.js";
+import { planActions, usdToMarkQ64, MarkBot, KeeperBackoff, selectActions, BACKOFF_FAILURES, BACKOFF_PASSES } from "../dist/zk/keeper.js";
 
 const Q = 1n << 64n;
 const market = (o = {}) => ({
@@ -145,4 +145,49 @@ test("mark-bot: sets once, rate-limits to 20 s, skips unchanged and failed fetch
   // a failed send does not count as sent: retried next tick after the interval
   t = 80_000; price = 153; const bot2 = new MarkBot({ fetchUsd: async () => price, send: async () => { throw new Error("rpc"); }, nowMs: () => t });
   assert.equal(await bot2.tick(), "send-failed");
+});
+
+test("M3: the plan puts forfeit and observe before fills, and fills before sweeps", () => {
+  const swept = acct("Closed", { closedTs: 1_000_100 - 600 });
+  const filling = acct("PendingOpen", { requestSlot: 9_000 });
+  const watching = acct("Open", { lo: 101n * Q });
+  const forfeiting = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_600, oorPriceSlot: 9_950 });
+  const plan = planActions(st({ market: market({ ratePerHour: 5n, lastFundingTs: 1_000_100 - 301 }), accounts: [swept, filling, watching, forfeiting] }));
+  assert.deepEqual(plan.map((a) => a.kind), ["crank", "observe", "forfeit", "fillOpen", "sweep"]);
+});
+
+test("M3: twenty permanently failing fills do not starve the forfeit that is behind them", () => {
+  const fills = Array.from({ length: 25 }, () => acct("PendingOpen", { requestSlot: 9_000 }));
+  const forfeiting = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_600, oorPriceSlot: 9_950 });
+  const plan = planActions(st({ accounts: [...fills, forfeiting] }));
+  const sent = selectActions(plan, undefined, 20);
+  assert.equal(sent.length, 20);
+  assert.equal(sent[0].kind, "forfeit", "first in line despite being last in chain order");
+});
+
+test("M3: three non-benign failures in a row back an account off for ten passes; success or a benign no-op resets the count", () => {
+  const bad = acct("PendingOpen", { requestSlot: 9_000 }), good = acct("PendingOpen", { requestSlot: 9_000 });
+  const plan = planActions(st({ accounts: [bad, good] }));
+  const b = new KeeperBackoff();
+  const pass = (fail) => {
+    b.beginPass();
+    const sel = selectActions(plan, b, 20);
+    for (const a of sel) if (a.account.equals(bad.address)) b.record(a.account, fail);
+    return sel.filter((a) => a.account.equals(bad.address)).length;
+  };
+  assert.equal(BACKOFF_FAILURES, 3);
+  assert.equal(BACKOFF_PASSES, 10);
+  assert.equal(pass(true), 1);
+  assert.equal(pass(true), 1);
+  assert.equal(pass(false), 1, "a benign / successful pass resets the streak");
+  assert.equal(pass(true), 1);
+  assert.equal(pass(true), 1);
+  assert.equal(pass(true), 1, "third in a row");
+  for (let i = 0; i < 10; i++) assert.equal(pass(true), 0, `skipped pass ${i + 1}`);
+  assert.equal(pass(true), 1, "tried again after ten passes");
+  // the healthy account was never skipped
+  b.beginPass();
+  assert.ok(selectActions(plan, b, 20).some((a) => a.account.equals(good.address)));
+  // crank (no account) is never backed off
+  assert.equal(selectActions([{ kind: "crank" }], b, 20).length, 1);
 });

@@ -10,7 +10,7 @@ import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { zkProgram, marketPda } from "./program.js";
-import { runOnce, makeMarkBot, marketView, hyperliquidSolUsd } from "./keeper.js";
+import { runOnce, KeeperBackoff, makeMarkBot, marketView, hyperliquidSolUsd } from "./keeper.js";
 
 function parse(argv: string[]) {
   const o: Record<string, string | true> = {};
@@ -51,10 +51,11 @@ async function main() {
 
   let stop = false;
   for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => { stop = true; log(`${sig}: stopping after this pass`); setTimeout(() => process.exit(0), 3_000).unref(); });
+  const backoff = new KeeperBackoff();
   while (!stop) {
     try {
       if (bot) await bot.tick();
-      const r = await runOnce(conn, program, marketId, signer, { keeperUsdc, log });
+      const r = await runOnce(conn, program, marketId, signer, { keeperUsdc, log, backoff });
       if (r.planned.length) log(`pass: ${r.sent} sent, ${r.noops} noop, ${r.failed} failed`);
     } catch (e) { log(`pass error: ${e instanceof Error ? e.message.split("\n")[0] : "error"}`); }
     await new Promise((r) => setTimeout(r, interval * 1000));
