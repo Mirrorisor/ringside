@@ -1,0 +1,105 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Keypair } from "@solana/web3.js";
+import { parseSources, usdToMarkQ64, paperUsd, fetchPaperMarkets, hlMids, PAPER_FRESH_MS } from "../dist/zk/sources.js";
+import { usdToMarkQ64 as fromKeeper } from "../dist/zk/keeper.js";
+
+const Q = 2 ** 64;
+const mint = Keypair.generate().publicKey.toBase58();
+
+test("parseSources: the exact env example", () => {
+  const m = parseSources(`1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:${mint}`);
+  assert.deepEqual([...m.keys()], [1, 2, 3, 4]);
+  assert.deepEqual(m.get(1), { kind: "hl", coin: "SOL" });
+  assert.deepEqual(m.get(3), { kind: "hl", coin: "ETH" });
+  assert.deepEqual(m.get(4), { kind: "paper", mint });
+  assert.deepEqual(parseSources(` 1:hl:SOL , 4:paper:${mint} `).size, 2);
+});
+
+test("parseSources: malformed entries throw", () => {
+  const bad = ["", "   ", ",", "1:hl:SOL,", "1:hl", "1:hl:", "x:hl:SOL", "0x1:hl:SOL", "-1:hl:SOL", "1.5:hl:SOL", "4294967296:hl:SOL",
+    "1:cex:SOL", "1:hl:SO L", "1:hl:SOL:x", "1:hl:SOL,1:hl:BTC", "1:paper:notamint", "1:paper:", `1:paper:${mint}:x`, "1:hl:../x"];
+  for (const b of bad) assert.throws(() => parseSources(b), /ZK_MARKET_SOURCES|source/i, b);
+  assert.throws(() => parseSources(undefined), /ZK_MARKET_SOURCES/);
+});
+
+test("usdToMarkQ64 is shared with the keeper and refuses 0 / NaN / negative / infinite", () => {
+  assert.equal(usdToMarkQ64, fromKeeper);
+  assert.equal(usdToMarkQ64(150), 150n << 64n);
+  for (const b of [0, NaN, -1, Infinity, -Infinity]) assert.throws(() => usdToMarkQ64(b), /price/);
+});
+
+const rowFor = (usd, sol, decimals, quoteAgeMs = 1000) => ({
+  markQ64: BigInt(Math.round((usd / sol) * 1e9 / 10 ** decimals * Q)).toString(), decimals, quoteAgeMs,
+});
+
+test("paperUsd: BONK-like 1.2e-5 USD at SOL 150, 5 decimals, within 1e-9 relative", () => {
+  const u = paperUsd(rowFor(1.2e-5, 150, 5), 150);
+  assert.ok(Math.abs(u - 1.2e-5) / 1.2e-5 < 1e-9, String(u));
+  const q = usdToMarkQ64(u);
+  assert.ok(q > 0n);
+});
+
+test("paperUsd: tiny prices and extreme decimals stay finite and positive", () => {
+  for (const d of [0, 6, 9, 18]) {
+    const u = paperUsd(rowFor(1e-8, 150, d), 150);
+    assert.ok(u !== null && u > 0 && Number.isFinite(u));
+    // the row's own integer quantisation bounds the error: one Q64 unit of markQ64 (relevant at 18 decimals, where markQ64 is ~12)
+    const q = Number(BigInt(rowFor(1e-8, 150, d).markQ64));
+    assert.ok(Math.abs(u - 1e-8) / 1e-8 <= 1 / q + 1e-9, `${d}: ${u}`);
+  }
+});
+
+test("paperUsd: stale (>= 30000 ms) or unusable -> null", () => {
+  assert.equal(PAPER_FRESH_MS, 30_000);
+  assert.equal(paperUsd(rowFor(1, 150, 6, 30_000), 150), null);
+  assert.equal(paperUsd(rowFor(1, 150, 6, 29_999), 150) !== null, true);
+  assert.equal(paperUsd(rowFor(1, 150, 6, NaN), 150), null);
+  assert.equal(paperUsd(rowFor(1, 150, 6, -1), 150), null);
+  assert.equal(paperUsd({ ...rowFor(1, 150, 6), markQ64: "0" }, 150), null);
+  assert.equal(paperUsd({ ...rowFor(1, 150, 6), markQ64: "abc" }, 150), null);
+  assert.equal(paperUsd({ ...rowFor(1, 150, 6), markQ64: null }, 150), null);
+  for (const s of [0, NaN, -1, Infinity]) assert.equal(paperUsd(rowFor(1, 150, 6), s), null);
+  assert.equal(paperUsd({ ...rowFor(1, 150, 6), decimals: -1 }, 150), null);
+  assert.equal(paperUsd({ ...rowFor(1, 150, 6), decimals: 1.5 }, 150), null);
+});
+
+test("paperUsd: tradable is irrelevant", () => {
+  assert.notEqual(paperUsd({ ...rowFor(1, 150, 6), tradable: false }, 150), null);
+});
+
+test("fetchPaperMarkets: maps mint -> row, defaults decimals to 6, skips junk, throws on a down service", async () => {
+  const seen = [];
+  const f = async (url) => {
+    seen.push(String(url));
+    return new Response(JSON.stringify({ paper: true, total: 3, markets: [
+      { mint, markQ64: "123", decimals: 5, quoteAgeMs: 10, tradable: false },
+      { mint: "other", markQ64: "9", quoteAgeMs: 5 },
+      { symbol: "nomint" }, null,
+    ] }), { status: 200 });
+  };
+  const m = await fetchPaperMarkets("http://paper:8080/", f);
+  assert.match(seen[0], /^http:\/\/paper:8080\/paper\/markets\?limit=500$/);
+  assert.equal(m.get(mint).decimals, 5);
+  assert.equal(m.get("other").decimals, 6);
+  assert.equal(m.size, 2);
+  await assert.rejects(fetchPaperMarkets("http://x", async () => new Response("no", { status: 503 })), /503/);
+  await assert.rejects(fetchPaperMarkets("http://x", async () => { throw new Error("down"); }), /down/);
+  await assert.rejects(fetchPaperMarkets("http://x", async () => new Response("{}", { status: 200 })), /markets/);
+});
+
+test("hlMids: SOL, BTC, ETH from one request, mid preferred, mark fallback", async () => {
+  const ctx = (px, mid) => ({ markPx: px, midPx: mid, openInterest: "1", dayNtlVlm: "1" });
+  const u = (name) => ({ name, szDecimals: 2, maxLeverage: 20 });
+  let calls = 0;
+  const fetchJson = async () => { calls++; return [{ universe: [u("BTC"), u("ETH"), u("SOL"), u("DOGE")] }, [ctx("65000", "65001.5"), ctx("3000", null), ctx("150", "150.25"), ctx("0.1", "0.1")]]; };
+  const m = await hlMids(fetchJson);
+  assert.equal(calls, 1);
+  assert.deepEqual([...m.keys()].sort(), ["BTC", "ETH", "SOL"]);
+  assert.ok(Math.abs(m.get("BTC") - 65001.5) < 1e-6);
+  assert.ok(Math.abs(m.get("ETH") - 3000) < 1e-6);
+  assert.ok(Math.abs(m.get("SOL") - 150.25) < 1e-6);
+  await assert.rejects(hlMids(async () => { throw new Error("hl down"); }), /hl down/);
+  const noSol = async () => [{ universe: [u("BTC")] }, [ctx("1", "1")]];
+  assert.deepEqual([...(await hlMids(noSol)).keys()], ["BTC"]);
+});

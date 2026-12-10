@@ -23,6 +23,7 @@ import {
   crankFundingIx, fillCloseIx, fillOpenIx, forfeitIx, markOutOfRangeIx, setMarkIx, sweepIx, vaultPda, marketPda, accountPda,
 } from "./program.js";
 import type { ZkProgram } from "./program.js";
+import { usdToMarkQ64 } from "./sources.js";
 
 // ---- public views ---------------------------------------------------------------------------------------------------------------
 export type ZkStatus = "PendingOpen" | "Open" | "PendingClose" | "Closed" | "Forfeited" | "Done";
@@ -160,18 +161,8 @@ export function selectActions(planned: Action[], backoff: KeeperBackoff | undefi
 }
 
 // ---- price conversion (the ONE place) -------------------------------------------------------------------------------------------
-/**
- * USD price -> the market's Q64 mark units. PILOT CONVENTION: `mark_q64 = round(usd x 2^64)`, i.e. the pilot quotes SOL in USD and the
- * position unit is USD-margined. The program is unit-agnostic: it only compares marks with entries, ranges and bands and prices PnL as a
- * ratio, so any unit works as long as entry and mark share it. The program requires 1 <= mark < 2^96, so usd must be in [2^-64, 2^32).
- * Precision: `usd` is a double (53 bits), so the result carries the double's precision, which is far finer than any quote.
- */
-export function usdToMarkQ64(usd: number): bigint {
-  if (typeof usd !== "number" || !Number.isFinite(usd) || usd <= 0) throw new Error(`invalid price: ${String(usd)}`);
-  const q = BigInt(Math.round(usd * 2 ** 64));
-  if (q < 1n || q >= 1n << 96n) throw new Error(`price out of range for a Q64 mark: ${usd}`);
-  return q;
-}
+// `usdToMarkQ64` lives in sources.ts (the one conversion); re-exported for compatibility.
+export { usdToMarkQ64 };
 
 // ---- mark-bot (devnet Authority source only) ------------------------------------------------------------------------------------
 export const MARK_INTERVAL_MS = 20_000;
