@@ -13,7 +13,7 @@ A devnet-only pilot of private positions (`programs/ringside_zk_perps`, client i
 | Key | Where it lives | What it is for |
 |-----|----------------|----------------|
 | Program keypair | founder's laptop, `~/zk-devnet/program-keypair.json` | its public key is the program id; used once at first deploy |
-| Deploy wallet | founder's laptop, devnet only (`~/zk-devnet/deploy-wallet.json`) | pays for deploy, is the upgrade authority |
+| Deploy wallet | founder's laptop, devnet only (`~/zk-devnet/deploy-wallet.json`) | pays for deploy, is the upgrade authority, and co-signs every new market (`init_market` refuses any other key) |
 | Pilot authority | laptop (init), copied to the droplet as `/opt/ringside/zk-keeper.json` | market authority, mint authority, keeper and mark-bot signer. Devnet only, holds only free devnet tokens |
 
 Create the keys with `solana-keygen new --no-bip39-passphrase -o <path>` (it prints a seed phrase to your terminal only: do not copy it anywhere; these keys are disposable and have no value).
@@ -122,12 +122,14 @@ If you lose that address: `spl-token address --token $MINT --owner <AUTHORITY_PU
 ```bash
 cd client && npm ci && npm run build   # tsc -> dist
 node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program $ID \
-  --keypair ~/zk-devnet/authority.json --mint $MINT --lp-amount 1000000
+  --keypair ~/zk-devnet/authority.json --admin-keypair ~/zk-devnet/deploy-wallet.json --mint $MINT --lp-amount 1000000
 ```
 
-Flags: `--rpc`, `--program`, `--keypair` (authority; refused if inside the repo), `--mint`, `--lp-amount` (whole USDC, default 1,000,000), optional `--idl`. It creates market 1 with the parameters above, deposits the LP seed, and prints the market address, vault and the parameters read back from chain. It is idempotent: an existing market is not re-initialised (a market with no LP yet only gets the deposit). It prints no secrets.
+Flags: `--rpc`, `--program`, `--keypair` (authority; refused if inside the repo), `--admin-keypair` (the program's upgrade authority, here the deploy wallet; it only co-signs `init_market`; default `--keypair`; refused if inside the repo), `--mint`, `--lp-amount` (whole USDC, default 1,000,000), optional `--idl`. It creates market 1 with the parameters above, deposits the LP seed, and prints the market address, vault and the parameters read back from chain. It is idempotent: an existing market is not re-initialised (a market with no LP yet only gets the deposit). It prints no secrets.
 
-**If market 1 already exists and is not yours** (anyone can create market 1 on a program between your deploy and this step, because `init_market` is permissionless), the script refuses with "exists with another authority" or "another mint". Do not use it. Pick another id and use it everywhere: add `--market-id 2` here, set `ZK_MARKET=2` in `zk.env` (step 7) and `VITE_ZK_MARKET=2` in step 8. The script prints the market address and the matching `ZK_MARKETS` line; keep them for "Turning on the social ZK routes".
+Only the program's upgrade authority can create a market: `init_market` must be co-signed by the key the program's ProgramData names, so nobody else can take a market id between your deploy and this step. The script checks this before sending and stops with "only the program's upgrade authority ... may create a market" if `--admin-keypair` is not that key. Programs deployed before this check existed must be upgraded first (the same `solana program deploy` command as step 4, with a fresh build) before any new market is created.
+
+**If market 1 already exists and is not yours** (possible only on a program deployed before that check), the script refuses with "exists with another authority" or "another mint". Do not use it. Pick another id and use it everywhere: add `--market-id 2` here, set `ZK_MARKET=2` in `zk.env` (step 7) and `VITE_ZK_MARKET=2` in step 8. The script prints the market address and the matching `ZK_MARKETS` line; keep them for "Turning on the social ZK routes".
 
 ### 7. Keeper and mark-bot on the droplet (separate compose service)
 
@@ -178,11 +180,11 @@ The page is built only with `VITE_ZK_PILOT=1`; without it `private.html` is not 
 cd client
 npm run zk:artifacts       # copies wasm + zkeys from zk/build to app/public/zk (the DEV keys of step 3)
 VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet \
-VITE_ZK_PROGRAM_ID=$ID VITE_ZK_RPC=https://api.devnet.solana.com VITE_ZK_MARKET=1 npx vite build
+VITE_ZK_PROGRAM_ID=$ID VITE_ZK_RPC=https://api.devnet.solana.com VITE_ZK_MARKET=1 VITE_ZK_AUTHORITY=<AUTHORITY_PUBKEY> npx vite build
 rsync -a dist-app/private.html dist-app/zk dist-app/assets root@<droplet>:/opt/ringside/zk-pilot/
 ```
 
-The `VITE_*` values are inlined into the built files under `assets/` at build time, so the copy on the droplet carries whatever the laptop's shell and `client/.env` had when you built: check them first (`VITE_ZK_PROGRAM_ID`, `VITE_ZK_RPC`, `VITE_ZK_MARKET`, and that `VITE_ZK_SOCIAL` is what you want), and rebuild if you change one. `VITE_ZK_RPC` is public (it is in the browser bundle): use the public devnet RPC or a key restricted to your domain. If it is not `api.devnet.solana.com`, set `ZK_CONNECT_SRC` in `zk.env` to its https and wss origins and `docker compose up -d caddy`. Then compare the zkeys: `sha256sum /opt/ringside/zk-pilot/zk/*_final.zkey` against `zkeys.sha256`.
+The `VITE_*` values are inlined into the built files under `assets/` at build time, so the copy on the droplet carries whatever the laptop's shell and `client/.env` had when you built: check them first (`VITE_ZK_PROGRAM_ID`, `VITE_ZK_RPC`, `VITE_ZK_MARKET`, `VITE_ZK_AUTHORITY`, and that `VITE_ZK_SOCIAL` is what you want), and rebuild if you change one. `VITE_ZK_AUTHORITY` is the pilot authority's public key (`solana-keygen pubkey ~/zk-devnet/authority.json`): with it set, the page opens new positions only on markets that key runs, and shows "not run by Ringside's key" on any other (existing positions there can still be refreshed, closed and settled). It is optional, but leave it out only for a local test. `VITE_ZK_RPC` is public (it is in the browser bundle): use the public devnet RPC or a key restricted to your domain. If it is not `api.devnet.solana.com`, set `ZK_CONNECT_SRC` in `zk.env` to its https and wss origins and `docker compose up -d caddy`. Then compare the zkeys: `sha256sum /opt/ringside/zk-pilot/zk/*_final.zkey` against `zkeys.sha256`.
 
 Caddy serves `/private` from `/opt/ringside/zk-pilot` (mounted at `/srv/zk-pilot`) only when `private.html` exists there; nothing needs a restart, and until then every path answers exactly as before. The page gets its own CSP (WebAssembly, workers, the RPC origin).
 
@@ -255,24 +257,24 @@ spl-token mint <MINT> 5000000 <AUTHORITY_USDC_ACCOUNT> --mint-authority ~/zk-dev
 
 `<AUTHORITY_USDC_ACCOUNT>` is the authority's token account for `<MINT>`: `spl-token address --token <MINT> --owner <AUTHORITY_PUBKEY> --verbose --url devnet` prints it as "Associated token address" (without the recipient argument, `spl-token mint` pays the default keypair's account, not necessarily the authority's).
 
-**[laptop]** build once, then create BTC and ETH (major tier, defaults: LP 1,000,000 each):
+**[laptop]** if the program was deployed before `init_market` checked for the upgrade authority, upgrade it first with a fresh devnet build (steps 2 and 4: the same `solana program deploy` command; the deploy wallet is the upgrade authority). Then build once and create BTC and ETH (major tier, defaults: LP 1,000,000 each); every run needs `--admin-keypair ~/zk-devnet/deploy-wallet.json`:
 
 ```bash
 cd ~/ringside-zk/client && npm ci && npm run build
 ```
 
 ```bash
-cd ~/ringside-zk/client && node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --mint <MINT> --market-id 2 --tier major --coin BTC
+cd ~/ringside-zk/client && node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --admin-keypair ~/zk-devnet/deploy-wallet.json --mint <MINT> --market-id 2 --tier major --coin BTC
 ```
 
 ```bash
-cd ~/ringside-zk/client && node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --mint <MINT> --market-id 3 --tier major --coin ETH
+cd ~/ringside-zk/client && node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --admin-keypair ~/zk-devnet/deploy-wallet.json --mint <MINT> --market-id 3 --tier major --coin ETH
 ```
 
 **[laptop]** then one command per memecoin, market ids 4 to 8 (memecoin tier, LP default 300,000):
 
 ```bash
-cd ~/ringside-zk/client && node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --mint <MINT> --market-id 4 --tier memecoin --params-file ~/zk-devnet/params-<LABEL4>.json --coin <LABEL4>
+cd ~/ringside-zk/client && node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --admin-keypair ~/zk-devnet/deploy-wallet.json --mint <MINT> --market-id 4 --tier memecoin --params-file ~/zk-devnet/params-<LABEL4>.json --coin <LABEL4>
 ```
 
 Flags added in Part 3: `--market-id` (default 1), `--tier major|memecoin` (default major only for SOL, BTC and ETH; required for any other `--coin`), `--params-file <json>` (a bare params object or a calibrator line; overrides the tier's fields; checked against the program's rules before anything is sent), `--lp-amount` (default 1,000,000 major / 300,000 memecoin), `--coin <LABEL>` (the label in the printed `ZK_MARKETS` line, default `SOL`; 1-16 of letters, digits, `.`, `_`, `-`). Each run is idempotent, and prints the market address and a `social env` line like `ZK_MARKETS=<market address>:<LABEL>`. **Write down all of them (ids 1 to 8):** they go in P3.6. The script also refuses an id that someone else already created ("exists with another authority"); use another id and keep the mapping consistent everywhere.
@@ -361,6 +363,7 @@ Every variable Part 3 added or changed:
 | `ZK_FAUCET_MINT` | `zk.env` | optional; the faucet's test-USDC mint, default the markets' mint |
 | `ZK_FAUCET_KEYPAIR`, `ZK_FAUCET_CLAIMS`, `ZK_FAUCET_PORT` | `zk.env` | optional; defaults `/run/zk/faucet.json`, `/data/zk-faucet/claims.json`, `8792`. The compose file mounts the key and the claims volume at those paths: leave them alone |
 | `VITE_ZK_FAUCET` | laptop, at page build time | where the page's faucet card talks to; default `<origin>/zk-faucet` (what Caddy proxies); `off` hides the card |
+| `VITE_ZK_AUTHORITY` | laptop, at page build time | the pilot authority's public key; the page opens new positions only on markets it runs (unset: no check) |
 
 ### P3.7 Rebuild the keeper and the page
 
@@ -379,7 +382,7 @@ cd /opt/ringside/ringside/deploy && docker compose up -d --build social
 **[laptop]** build the page, as in step 8 (the `VITE_*` values are baked in; add `VITE_ZK_FAUCET=off` only if you want no faucet card; the page reads its market list from `/social/zk/markets`, and `VITE_ZK_MARKET=1` is only the fallback):
 
 ```bash
-cd ~/ringside-zk/client && npm run zk:artifacts && VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_ZK_PROGRAM_ID=<ID> VITE_ZK_RPC=https://api.devnet.solana.com VITE_ZK_MARKET=1 npx vite build
+cd ~/ringside-zk/client && npm run zk:artifacts && VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_ZK_PROGRAM_ID=<ID> VITE_ZK_RPC=https://api.devnet.solana.com VITE_ZK_MARKET=1 VITE_ZK_AUTHORITY=<AUTHORITY_PUBKEY> npx vite build
 ```
 
 **[laptop]** copy it to the droplet:

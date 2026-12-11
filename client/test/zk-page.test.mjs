@@ -305,7 +305,7 @@ test("M1: copy says public positions' PnL can be computed by anyone, and the tog
 
 // ---- Task 6: market picker, leverage limits, faucet ----
 import { positionsByMarket, leverageCap, fundingHeadroom } from "../dist/zk/page/state.js";
-import { parseMarkets, fallbackMarkets, loadMarkets } from "../dist/zk/page/markets.js";
+import { parseMarkets, fallbackMarkets, loadMarkets, marketOwnerOk } from "../dist/zk/page/markets.js";
 import { createFaucetClient, faucetErrorText } from "../dist/zk/page/faucet.js";
 import { claimMessage, utcDay } from "../dist/zk/faucet.js";
 import * as claimMod from "../dist/zk/faucet-claim.js";
@@ -607,4 +607,13 @@ test("T6 fix: the market list is called incomplete (and so asked again) after a 
   assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => { throw new Error("down"); }), { markets: fb, complete: false });
   assert.deepEqual(await loadMarketsInfo("", fb, resp([a])), { markets: fb, complete: false });
   assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => ({ status: 404, json: async () => ({}) })), { markets: fb, complete: false });
+});
+
+test("market owner: with VITE_ZK_AUTHORITY set, only that authority's markets take new positions", () => {
+  const ours = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", theirs = "11111111111111111111111111111112";
+  assert.equal(marketOwnerOk(ours, ours), true);
+  assert.equal(marketOwnerOk(theirs, ours), false);
+  assert.equal(marketOwnerOk(ours.toLowerCase(), ours), false, "base58 is case-sensitive: no loose match");
+  assert.equal(marketOwnerOk(theirs, ""), true, "unset: nothing is pinned, so nothing is checked");
+  assert.match(COPY.wrongOwner, /will not open a position/);
 });

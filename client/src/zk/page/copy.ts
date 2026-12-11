@@ -33,6 +33,7 @@ export const COPY = {
   revealCancel: "Cancel, keep it private",
   unstableWallet: "This wallet signs differently each time, so it can't hold private positions. Use a standard wallet such as Phantom, Backpack or Solflare.",
   priceMoved: "The price moved while you were confirming. Try again.",
+  wrongOwner: "This market is not run by Ringside's key, so this page will not open a position on it. Your existing positions there can still be refreshed, closed and settled.",
   closeConfirmTitle: "Close this position?",
   closeConfirmBody: "This asks the keeper to close the position at the current price. It cannot be undone once the keeper fills it.",
   closeConfirmYes: "Yes, close it",

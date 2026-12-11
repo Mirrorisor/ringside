@@ -73,5 +73,13 @@ export async function loadMarkets(base: string, fallback: MarketEntry[], f?: Fet
 }
 
 /** Majors (priced from Hyperliquid) keep the SOL pilot's parameters; every other market is a memecoin with the stricter tier. */
+/**
+ * True when the page may open a position on a market whose on-chain authority is `authority`. `expected` is VITE_ZK_AUTHORITY: the key the
+ * operator runs the market with (it posts the marks and decides every payout). Empty means the build did not pin one, so nothing is checked.
+ */
+export function marketOwnerOk(authority: string, expected: string): boolean {
+  return expected === "" || authority === expected;
+}
+
 export const MAJOR_COINS: readonly string[] = ["SOL", "BTC", "ETH"];
 export const isMemecoin = (coin: string): boolean => !MAJOR_COINS.includes(coin.toUpperCase());
