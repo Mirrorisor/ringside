@@ -7,7 +7,8 @@
  *                                          -> {ok, position}                makes ONE position public, permanently (no delete)
  *   POST /zk/thesis {coin, text, target?, invalidation?, account?}  -> {ok, id}   coin must be a listed market's (ZK_MARKETS)
  *   GET  /zk/public?market=SOL             -> {positions, theses}           open to anyone; newest first
- *   GET  /zk/markets                       -> {markets}                     open to anyone; exactly ZK_MARKETS: id, coin, address, params, mark freshness (cached 10 s)
+ *   GET  /zk/markets                       -> {markets}                     open to anyone; exactly ZK_MARKETS: id, coin, address, params, mark freshness,
+ *                                                                           privacy meter (open positions vs the market's minimum) (cached 10 s)
  *   POST /zk/viewkey {viewKey}             -> {ok}                          publishes the wallet's view key (32 bytes, base64; see src/zk/share.ts)
  *   GET  /zk/viewkey?wallet=W              -> {wallet, viewKey}             viewKey null when W has none
  *   POST /zk/share {account, viewer, box}  -> {ok}                          one viewer per position; sharing again replaces the earlier one
@@ -70,6 +71,8 @@ export interface ZkMarketInfo {
   maxLev: number; maintBps: number; bandBps: number; graceSlots: bigint; maxMarkAgeSlots: bigint;
   rangeWidthsBps: number[]; maxNotional: bigint; tiers: bigint[]; openFee: bigint; closeFee: bigint;
   markQ64: bigint; markSlot: bigint; currentSlot: bigint;
+  /** Positions open in the market now (`open_accounts`: Open or PendingClose) and the count the market calls private enough (`min_private_positions`). */
+  openAccounts?: number; minPrivatePositions?: number;
 }
 /** `null` from the reader means no such market (or not owned by the ZK program). */
 export type FetchZkMarket = (address: string) => Promise<ZkMarketInfo | null>;
@@ -90,6 +93,16 @@ function b64Bytes(v: unknown, len: number): string | null {
 const SLOT_SECS = 0.4;
 
 export { revealMessage };
+
+/**
+ * The privacy meter of a market: how many positions are open in it, and whether that reaches the market's own `min_private_positions`. Each open
+ * position hides among the others (side and size are private), so fewer open positions means a new one is easier to tell apart. Counts only, from
+ * the market account: nothing about any one position. `null` when the reader gave no counts.
+ */
+export function privacyMeter(openAccounts: number | undefined, minPrivatePositions: number | undefined): { openPositions: number; minPrivate: number; enough: boolean } | null {
+  if (!Number.isSafeInteger(openAccounts) || !Number.isSafeInteger(minPrivatePositions) || openAccounts! < 0 || minPrivatePositions! < 0) return null;
+  return { openPositions: openAccounts!, minPrivate: minPrivatePositions!, enough: openAccounts! >= minPrivatePositions! };
+}
 
 /** Quanto PnL in micro-USDC, as the program's `pnl`: side 0 long, 1 short; N x (M - E) / E truncating toward zero. */
 export function quantoPnl(side: number, N: bigint, entryQ64: bigint, markQ64: bigint): bigint {
@@ -348,7 +361,7 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
   // (the exception text goes nowhere: an RPC error can carry the endpoint's key).
   let marketsCache: { at: number; p: Promise<unknown> } | null = null;
   async function readMarketEntry(address: string, coin: string) {
-    const off = { id: null, coin, address, available: false, params: null, mark: null };
+    const off = { id: null, coin, address, available: false, params: null, mark: null, privacy: null };
     if (!o.fetchZkMarket) return off;
     try {
       const m = await o.fetchZkMarket(address);
@@ -364,6 +377,7 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
           markQ64: m.markQ64.toString(), markSlot: Number(m.markSlot), currentSlot: Number(m.currentSlot), ageSlots: Number(age), ageSecs: Math.round(Number(age) * SLOT_SECS),
           fresh: m.markSlot > 0n && m.markQ64 > 0n && age <= m.maxMarkAgeSlots,
         },
+        privacy: privacyMeter(m.openAccounts, m.minPrivatePositions),
       };
     } catch {
       console.error("[social] zk market read failed");

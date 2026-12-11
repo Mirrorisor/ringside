@@ -658,12 +658,12 @@ test("page thesis form mirrors the server rules", () => {
 const mktInfo = (id, o = {}) => ({
   id, maxLev: 3, maintBps: 1000, bandBps: 200, graceSlots: 150n, maxMarkAgeSlots: 150n, rangeWidthsBps: [1500, 2500, 4000],
   maxNotional: 3_000_000_000n, tiers: [50_000_000n, 100_000_000n, 1_000_000_000n], openFee: 500_000n, closeFee: 250_000n,
-  markQ64: 5n * Q, markSlot: 1000n, currentSlot: 1030n, ...o,
+  markQ64: 5n * Q, markSlot: 1000n, currentSlot: 1030n, openAccounts: 3, minPrivatePositions: 5, ...o,
 });
 
 test("T6: /zk/markets lists exactly ZK_MARKETS, with params and mark freshness from chain", async () => {
   const asked = [];
-  const reads = new Map([["MKA", mktInfo(1, { maxLev: 5 })], ["MKB", mktInfo(4)], ["NOT_LISTED", mktInfo(9)]]);
+  const reads = new Map([["MKA", mktInfo(1, { maxLev: 5, openAccounts: 7 })], ["MKB", mktInfo(4)], ["NOT_LISTED", mktInfo(9)]]);
   const s = await setup({ markets: new Map([["MKA", "SOL"], ["MKB", "WIF"]]), fetchZkMarket: async (a) => { asked.push(a); return reads.get(a) ?? null; } });
   try {
     const r = await s.call("GET", "/zk/markets");
@@ -675,6 +675,8 @@ test("T6: /zk/markets lists exactly ZK_MARKETS, with params and mark freshness f
     assert.deepEqual(b.params, { maxLev: 3, maintBps: 1000, bandBps: 200, graceSlots: 150, maxMarkAgeSlots: 150, rangeWidthsBps: [1500, 2500, 4000], maxNotional: "3000000000", tiers: ["50000000", "100000000", "1000000000"], openFee: "500000", closeFee: "250000" });
     assert.deepEqual(b.mark, { markQ64: String(5n * Q), markSlot: 1000, currentSlot: 1030, ageSlots: 30, ageSecs: 12, fresh: true });
     assert.equal(r.json.markets[0].params.maxLev, 5);
+    assert.deepEqual(b.privacy, { openPositions: 3, minPrivate: 5, enough: false }, "privacy meter: counts from the market account");
+    assert.deepEqual(r.json.markets[0].privacy, { openPositions: 7, minPrivate: 5, enough: true });
   } finally { s.close(); }
 });
 
@@ -710,6 +712,7 @@ test("T6: a failing or missing market read never fails the endpoint; that entry 
     assert.ok(!r.text.includes("secret-url-xyz"));
     assert.equal(r.json.markets[0].id, null);
     assert.equal(r.json.markets[0].params, null);
+    assert.equal(r.json.markets[0].privacy, null);
   } finally { s.close(); }
   const s2 = await setup({});
   try {
@@ -744,7 +747,7 @@ test("T6: zkMarketReader decodes a ZkMarket and the current slot, refuses market
   const fillStruct = (d) => Object.fromEntries(d.fields.map((f) => [f.name, fill(f.type)]));
   const BN = anchorPkg.BN;
   const mkt = { ...fillStruct(types.get("ZkMarket").type), id: 4, mark_q64: new BN((5n * Q).toString()), mark_slot: new BN(900), max_mark_age_slots: new BN(150), grace_slots: new BN(150),
-    maint_bps: 1000, max_lev: 3, band_bps: 200, max_notional: new BN(3_000_000_000), range_widths_bps: [1500, 2500, 4000], tiers: [new BN(50_000_000), new BN(100_000_000), new BN(1_000_000_000)], open_fee: new BN(500_000), close_fee: new BN(250_000) };
+    maint_bps: 1000, max_lev: 3, band_bps: 200, max_notional: new BN(3_000_000_000), range_widths_bps: [1500, 2500, 4000], tiers: [new BN(50_000_000), new BN(100_000_000), new BN(1_000_000_000)], open_fee: new BN(500_000), close_fee: new BN(250_000), open_accounts: 6, min_private_positions: 5 };
   const good = Keypair.generate().publicKey, foreign = Keypair.generate().publicKey;
   const data = new Map([
     [good.toBase58(), { owner: programId, data: await coder.encode("ZkMarket", mkt) }],
@@ -756,6 +759,7 @@ test("T6: zkMarketReader decodes a ZkMarket and the current slot, refuses market
   assert.deepEqual(m.rangeWidthsBps, [1500, 2500, 4000]);
   assert.deepEqual(m.tiers, [50_000_000n, 100_000_000n, 1_000_000_000n]);
   assert.equal(m.markQ64, 5n * Q);
+  assert.deepEqual([m.openAccounts, m.minPrivatePositions], [6, 5], "the privacy meter's counts");
   assert.equal(await read(foreign.toBase58()), null);
   assert.equal(await read(Keypair.generate().publicKey.toBase58()), null);
 });

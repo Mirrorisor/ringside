@@ -1,7 +1,7 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel } from "./copy";
 import { lateClaim, leverageCap, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
-import { isMemecoin } from "../../src/zk/page/markets";
+import { isMemecoin, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedWith, type FeedPosition, type SocialState } from "../../src/zk/page/social";
 
 type Child = Node | string | null | false | undefined;
@@ -124,9 +124,10 @@ export function mount(root: HTMLElement) {
 
     // Market picker: the listed markets, and the selected one's parameters. Positions of every market are listed further down.
     const picked = s.markets.find((m) => m.id === s.marketId);
-    paint("markets", JSON.stringify([s.step, s.markets, s.marketId, s.busy, s.market ? [s.market.maxLev, s.market.maintBps, s.market.bandBps, s.market.rangeWidthsBps] : null]), () => {
+    paint("markets", JSON.stringify([s.step, s.markets, s.marketId, s.busy, s.market ? [s.market.maxLev, s.market.maintBps, s.market.bandBps, s.market.rangeWidthsBps, s.market.openAccounts, s.market.minPrivatePositions] : null]), () => {
       if (s.step !== "ready" || !s.markets.length) return [];
       const m = s.market;
+      const privacy = m ? privacyLine(m.openAccounts, m.minPrivatePositions) : null;
       return [h("section", { class: "card", "aria-labelledby": "mk-h" },
         h("h2", { id: "mk-h" }, "Market"),
         h("label", { for: "market" }, "Market"),
@@ -137,6 +138,7 @@ export function mount(root: HTMLElement) {
           row("Maintenance margin", `${m.maintBps / 100}%`),
           row("Price band at open", `±${m.bandBps / 100}%`),
           row("Largest position", `${fmtUsdc(m.maxNotional)} USDC`)) : h("p", { class: "muted" }, "Reading this market from the chain…"),
+        privacy ? h("p", { class: "muted", "data-privacy": privacy.enough ? "enough" : "low" }, `Privacy meter: ${privacy.text}`) : null,
         picked && isMemecoin(picked.coin) ? h("p", { class: "muted" }, COPY.memecoin) : null)];
     }, !!(document.activeElement && document.activeElement.id === "market" && keys.get("markets-sel") === String(s.marketId)));
     keys.set("markets-sel", String(s.marketId));
