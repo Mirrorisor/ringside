@@ -66,6 +66,20 @@ pub fn packed_token(owner: Pubkey, amount: u64) -> Account {
     Account { lamports: SOL, data, owner: spl_token::ID, executable: false, rent_epoch: 0 }
 }
 
+/// The ProgramData address of `program_id` (the upgradeable loader's PDA of the program id).
+pub fn program_data_of(program_id: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[program_id.as_ref()], &solana_sdk::bpf_loader_upgradeable::id()).0
+}
+
+/// A ProgramData account as the upgradeable loader keeps it for a deployed program, naming `authority` as
+/// upgrade authority (None = frozen). program-test runs the program natively and creates none of its own.
+pub fn program_data_account(authority: Option<Pubkey>) -> Account {
+    use solana_sdk::bpf_loader_upgradeable::{self, UpgradeableLoaderState};
+    let mut data = bincode::serialize(&UpgradeableLoaderState::ProgramData { slot: 0, upgrade_authority_address: authority }).unwrap();
+    data.extend_from_slice(&[0u8; 32]); // stand-in for the ELF bytes
+    Account { lamports: SOL, data, owner: bpf_loader_upgradeable::id(), executable: false, rent_epoch: 0 }
+}
+
 pub async fn setup() -> Env {
     let mut pt = ProgramTest::default();
     pt.prefer_bpf(false);
@@ -73,6 +87,8 @@ pub async fn setup() -> Env {
     let authority = Keypair::new();
     let authority_usdc = Pubkey::new_unique();
     pt.add_account(authority.pubkey(), Account { lamports: 100 * SOL, owner: system_program::ID, ..Account::default() });
+    // The market authority is also the program's upgrade authority here, so it can co-sign init_market as admin.
+    pt.add_account(program_data_of(&zk::ID), program_data_account(Some(authority.pubkey())));
     pt.add_account(mint_key(), packed_mint());
     pt.add_account(authority_usdc, packed_token(authority.pubkey(), 1_000_000 * USDC));
     // The fixtures' owner (seed 9s) with SOL for rent and 10,000 USDC.
@@ -142,10 +158,18 @@ impl Env {
     }
 
     pub fn init_ix(&self) -> Instruction {
+        self.init_ix_with(TEST_MARKET_ID, test_params(), self.authority.pubkey(), self.authority.pubkey())
+    }
+
+    /// init_market for `id` at `self.market` / `self.vault`, with `authority` as the market authority and `admin` as the co-signer
+    /// the program checks against its upgrade authority.
+    pub fn init_ix_with(&self, id: u32, params: zk::MarketParams, authority: Pubkey, admin: Pubkey) -> Instruction {
         Instruction {
             program_id: zk::ID,
             accounts: zk::accounts::InitMarket {
-                authority: self.authority.pubkey(),
+                authority,
+                admin,
+                program_data: program_data_of(&zk::ID),
                 market: self.market,
                 usdc_mint: mint_key(),
                 vault: self.vault,
@@ -153,7 +177,7 @@ impl Env {
                 system_program: system_program::ID,
             }
             .to_account_metas(None),
-            data: zk::instruction::InitMarket { id: TEST_MARKET_ID, params: test_params() }.data(),
+            data: zk::instruction::InitMarket { id, params }.data(),
         }
     }
 
