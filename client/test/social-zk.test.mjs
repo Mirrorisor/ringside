@@ -790,6 +790,105 @@ test("a thesis must be about a listed market: an unlisted coin is refused, a cit
   } finally { s2.close(); }
 });
 
+// ---- thesis proofs: a thesis backed by a private position, its side shown only after it closes ----
+import { sealHash, thesisNonce } from "../dist/zk/thesisseal.js";
+
+test("thesis proofs: a sealed thesis hides the side while open and proves it after close against the chain", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login(); // no public position at all
+    const account = await s.putAccount(u, { side: 1 });
+    const nonce = thesisNonce(new Uint8Array(32).fill(4), account);
+    const hash = sealHash(account, 1, nonce);
+    const post = (body, who = u) => s.call("POST", "/zk/thesis", { token: who.token, body: { coin: "SOL", text: "SOL tops out here", ...body } });
+
+    // Only the author's own open position in the same market can back it; not with a public citation as well.
+    const other = await s.login();
+    assert.equal(code(await post({ sealed: { account, hash } }, other)), "not_your_position");
+    assert.equal(code(await post({ sealed: { account, hash: "zz" } })), "invalid_thesis");
+    assert.equal(code(await post({ sealed: { account, hash, extra: 1 } })), "invalid_thesis");
+    assert.equal(code(await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "BTC", text: "x", sealed: { account, hash } } })), "unknown_market");
+    const pending = await s.putAccount(u, { view: { status: "pendingOpen", entryQ64: 0n } });
+    assert.equal(code(await post({ sealed: { account: pending, hash } })), "not_open");
+
+    // A sealed live position is enough to post (no public position needed), and the feed shows no side.
+    let r = await post({ sealed: { account, hash } });
+    assert.equal(r.status, 200, r.text);
+    const id = r.json.id;
+    let feed = await s.call("GET", "/zk/public?market=SOL");
+    const t = feed.json.theses.find((x) => x.id === id);
+    assert.deepEqual(t.sealed, { account, proved: null });
+    assert.ok(!feed.text.includes(hash) && !feed.text.includes(nonce), "the hash and nonce stay on the server");
+    assert.deepEqual(feed.json.positions, [], "nothing was made public");
+
+    const proof = (o = {}) => ({ id, side: 1, nonce, posSecret: String(POS_SECRET), N: String(N), salt: String(SALT), ...o });
+    const prove = (body, who = u) => s.call("POST", "/zk/thesis/prove", { token: who.token, body });
+    // Not while open: the side is only shown once the trade is over.
+    assert.equal(code(await prove(proof())), "still_open");
+    s.chain.set(account, { ...s.chain.get(account), status: "closed", closeMarkQ64: 90n * Q });
+    // Wrong side, wrong nonce, wrong opening, someone else: refused.
+    assert.equal(code(await prove(proof({ side: 0 }))), "seal_mismatch");
+    assert.equal(code(await prove(proof({ nonce: "0".repeat(64) }))), "seal_mismatch");
+    assert.equal(code(await prove(proof({ salt: String(SALT + 1n) }))), "opening_mismatch");
+    assert.equal(code(await prove(proof(), other)), "no_sealed_thesis");
+    // The real opening proves it once.
+    r = await prove(proof());
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(r.json, { ok: true, side: 1 });
+    assert.equal(code(await prove(proof())), "already_proved");
+    feed = await s.call("GET", "/zk/public?market=SOL");
+    assert.equal(feed.json.theses.find((x) => x.id === id).sealed.proved.side, 1);
+    // Nothing secret was kept.
+    const rows = JSON.stringify([...s.store.database.prepare("SELECT * FROM zk_theses").all()]);
+    assert.ok(!rows.includes(String(POS_SECRET)) && !rows.includes(String(SALT)) && !rows.includes(nonce));
+  } finally { s.close(); }
+});
+
+test("thesis proofs: a reopened account cannot prove the old seal", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login();
+    const account = await s.putAccount(u, { side: 0 });
+    const nonce = thesisNonce(new Uint8Array(32).fill(6), account);
+    const r = await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "SOL", text: "long", sealed: { account, hash: sealHash(account, 0, nonce) } } });
+    assert.equal(r.status, 200, r.text);
+    const cm2 = await commitment(POS_SECRET + 5n, 0, N, SALT);
+    s.chain.set(account, { ...s.chain.get(account), commitment: be32(cm2), status: "done" });
+    const p = await s.call("POST", "/zk/thesis/prove", { token: u.token, body: { id: r.json.id, side: 0, nonce, posSecret: String(POS_SECRET + 5n), N: String(N), salt: String(SALT) } });
+    assert.equal(code(p), "position_gone");
+  } finally { s.close(); }
+});
+
+test("thesis seal: the hash binds account, side and nonce; the nonce is rebuilt from the memo key", () => {
+  const a = newAccount(), b = newAccount();
+  const n = thesisNonce(new Uint8Array(32).fill(1), a);
+  assert.match(n, /^[0-9a-f]{64}$/);
+  assert.equal(thesisNonce(new Uint8Array(32).fill(1), a), n, "deterministic");
+  assert.notEqual(thesisNonce(new Uint8Array(32).fill(2), a), n, "per wallet");
+  assert.notEqual(thesisNonce(new Uint8Array(32).fill(1), b), n, "per account");
+  assert.notEqual(sealHash(a, 0, n), sealHash(a, 1, n));
+  assert.notEqual(sealHash(a, 0, n), sealHash(b, 0, n));
+  assert.match(sealHash(a, 0, n), /^[0-9a-f]{64}$/);
+});
+
+test("page: a thesis cites a public position or is backed by a private one, not both; prove sends the opening once", async () => {
+  const both = parseThesisForm({ coin: "SOL", text: "x", target: "", invalidation: "", account: "A", seal: "B" });
+  assert.equal(both.ok, false);
+  assert.deepEqual(parseThesisForm({ coin: "SOL", text: "x", target: "", invalidation: "", account: "", seal: "B" }), { ok: true, body: { coin: "SOL", text: "x", seal: "B" } });
+  const sent = [];
+  const fakeFetch = async (url, init) => {
+    sent.push({ url, body: init?.body });
+    if (url.endsWith("/auth/nonce")) return { status: 200, json: async () => ({ message: signInFor("OwnerW") }) };
+    if (url.endsWith("/auth/verify")) return { status: 200, json: async () => ({ token: "tok" }) };
+    return { status: 200, json: async () => ({ ok: true, side: 0 }) };
+  };
+  const api = createSocialApi({ base: "http://social.test", fetch: fakeFetch, sign: async () => new Uint8Array(64).fill(7) });
+  await api.signIn("OwnerW");
+  await api.proveThesis({ id: 7, side: 0, nonce: "ab".repeat(32), posSecret: 11n, N: 22n, salt: 33n });
+  assert.ok(sent.at(-1).url.endsWith("/zk/thesis/prove"));
+  assert.deepEqual(JSON.parse(sent.at(-1).body), { id: 7, side: 0, nonce: "ab".repeat(32), posSecret: "11", N: "22", salt: "33" });
+});
+
 // ---- private sharing: one chosen wallet can see a position ----
 import { sealShare, openShare, viewPublicKey, SHARE_BOX_LEN } from "../dist/zk/share.js";
 import { deriveKeys } from "../dist/zk/keys.js";

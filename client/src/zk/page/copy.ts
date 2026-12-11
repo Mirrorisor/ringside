@@ -47,6 +47,9 @@ export const COPY = {
   claimConfirmYes: "Yes, claim with the penalty",
   confirmCancel: "Cancel",
   thesisNote: "Theses are public and show your wallet address. To post one you need at least one position made public, and you can post up to 10 a day. You can only cite a position that you have made public.",
+  thesisSealNote: "Back it with one of your open private positions: readers see that you have a live position in this market, not its side. Once it closes, you can show which side it was, checked against the chain.",
+  thesisSealed: "Backed by a live private position. Its side stays hidden until the position closes.",
+  thesisProveNote: "Your position has closed, so its side follows from the public settle anyway. Showing it sends this one position's opening to Ringside's server once to check it; only the side is kept.",
   feedEmpty: "No public positions or theses for this market yet.",
   pnlHiddenByOwner: "PnL hidden by its owner",
 } as const;

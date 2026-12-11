@@ -9,7 +9,13 @@ export interface FeedPosition {
   account: string; owner: string; market: string; coin: string; side: number; N: string; tier: number; entryQ64: string; revealedAt: number;
   status: string; pnlHidden: boolean; markQ64?: string; livePnl?: string; closedPnl?: string;
 }
-export interface FeedThesis { id: number; wallet: string; coin: string; text: string; target: number | null; invalidation: number | null; account: string | null; createdAt: number }
+export interface FeedThesis {
+  id: number; wallet: string; coin: string; text: string; target: number | null; invalidation: number | null; account: string | null; createdAt: number;
+  /** Backed by one of the author's private positions; its side is shown only once proved after the position closed. */
+  sealed?: { account: string; proved: { side: number; at: number } | null } | null;
+}
+/** What `proveThesis` sends: the seal's side and nonce, and the position's opening (checked against the chain and dropped by the server). */
+export interface ThesisProof { id: number; side: 0 | 1; nonce: string; posSecret: bigint; N: bigint; salt: bigint }
 export interface Feed { positions: FeedPosition[]; theses: FeedThesis[] }
 
 export class SocialError extends Error {
@@ -89,7 +95,11 @@ export function createSocialApi(o: SocialApiOptions) {
       const signature = b64(await o.sign(revealMessage(x.account, owner)));
       await call("POST", "/zk/reveal", { account: x.account, posSecret: x.posSecret.toString(), side: x.side, N: x.N.toString(), salt: x.salt.toString(), signature });
     },
-    async thesis(t: { coin: string; text: string; target?: number; invalidation?: number; account?: string }): Promise<void> { await call("POST", "/zk/thesis", t); },
+    async thesis(t: { coin: string; text: string; target?: number; invalidation?: number; account?: string; sealed?: { account: string; hash: string } }): Promise<void> { await call("POST", "/zk/thesis", t); },
+    /** Opens a sealed thesis after its position closed. Call only from the user's own button. */
+    async proveThesis(p: ThesisProof): Promise<void> {
+      await call("POST", "/zk/thesis/prove", { id: p.id, side: p.side, nonce: p.nonce, posSecret: p.posSecret.toString(), N: p.N.toString(), salt: p.salt.toString() });
+    },
     async feed(coin: string): Promise<Feed> { return (await call("GET", `/zk/public?market=${encodeURIComponent(coin)}`, undefined, false)) as Feed; },
     /** Publishes this wallet's view key (the public half only), so others can share positions with it. */
     async setViewKey(viewKey: Uint8Array): Promise<void> { await call("POST", "/zk/viewkey", { viewKey: b64(viewKey) }); },
@@ -197,7 +207,7 @@ export function parseShareTarget(v: string, owner: string | null, isAddress: (a:
 }
 
 /** Parses a thesis form: text 1..500 characters, optional positive numbers. Returns the request or the reason it is not valid. */
-export function parseThesisForm(f: { coin: string; text: string; target: string; invalidation: string; account: string }): { ok: true; body: { coin: string; text: string; target?: number; invalidation?: number; account?: string } } | { ok: false; reason: string } {
+export function parseThesisForm(f: { coin: string; text: string; target: string; invalidation: string; account: string; seal?: string }): { ok: true; body: { coin: string; text: string; target?: number; invalidation?: number; account?: string; seal?: string } } | { ok: false; reason: string } {
   const text = f.text.trim();
   const n = [...text].length;
   if (n < 1) return { ok: false, reason: "Write your thesis first." };
@@ -211,5 +221,6 @@ export function parseThesisForm(f: { coin: string; text: string; target: string;
   const target = num(f.target, "target"), invalidation = num(f.invalidation, "invalidation");
   if (target === null) return { ok: false, reason: "Target must be a positive number." };
   if (invalidation === null) return { ok: false, reason: "Invalidation must be a positive number." };
-  return { ok: true, body: { coin: f.coin, text, ...(target !== undefined ? { target } : {}), ...(invalidation !== undefined ? { invalidation } : {}), ...(f.account ? { account: f.account } : {}) } };
+  if (f.account && f.seal) return { ok: false, reason: "Cite a public position or back the thesis with a private one, not both." };
+  return { ok: true, body: { coin: f.coin, text, ...(target !== undefined ? { target } : {}), ...(invalidation !== undefined ? { invalidation } : {}), ...(f.account ? { account: f.account } : {}), ...(f.seal ? { seal: f.seal } : {}) } };
 }
