@@ -22,7 +22,8 @@
 		# policy below is enough for Lightweight Charts and the app. Whether Advanced Charts needs more (an iframe of its own, workers, eval) is untested until the
 		# library is on the droplet: after copying it, try the commented line below in place of the one under it and read the browser console for violations.
 		# Content-Security-Policy "default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https:; connect-src 'self' ws://localhost:* http://localhost; worker-src 'self' blob:; frame-src 'self'; child-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
-		Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' ws://localhost:* http://localhost; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
+		# "?" = set only if no handler set one: the ZK pilot handler sets its own CSP, which this block (deferred, outermost) would otherwise overwrite.
+		?Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' ws://localhost:* http://localhost; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
 		-Server
 	}
 
@@ -36,6 +37,13 @@
 		}
 	}
 
+	# ZK devnet tester faucet: the zk-keeper container (compose profile `zk`), port 8792 on the compose network. Caddy resolves the upstream per request, so the
+	# site starts and serves normally when the profile is not running; only /zk-faucet/* answers 502 then. reverse_proxy appends the client address to
+	# X-Forwarded-For and drops any value the client sent, which the faucet reads (first hop) for its per-IP limit.
+	handle /zk-faucet/* {
+		reverse_proxy zk-keeper:8792
+	}
+
 	# TradingView Advanced Charts: files the operator copied to /opt/ringside/charting_library on the host (mounted read-only at /srv/charting_library, see
 	# docker-compose.yml). No try_files here: a missing file is a real 404 (not the app's index.html), which is how the app knows to use Lightweight Charts.
 	handle /charting_library/* {
@@ -44,13 +52,39 @@
 		file_server
 	}
 
+	# ZK devnet pilot page (docs/zk-devnet.md). Matches only when the operator copied the pilot build to /opt/ringside/zk-pilot (mounted at
+	# /srv/zk-pilot); otherwise nothing here applies and the paper app answers exactly as before. The page needs what the paper app does not:
+	# WebAssembly (snarkjs), blob workers, and the devnet RPC origin (ZK_CONNECT_SRC). Its CSP (deferred header, so it wins) replaces the site-wide one for these paths only.
+	# Untested without a browser against a real build: after enabling, read the console for CSP violations (runbook step 9).
+	@zkpilot {
+		path /private /private.html /zk/*
+		file {
+			root /srv/zk-pilot
+			try_files /private.html
+		}
+	}
+	handle @zkpilot {
+		root * /srv/zk-pilot
+		rewrite /private /private.html
+		header >Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' {$ZK_CONNECT_SRC:https://api.devnet.solana.com wss://api.devnet.solana.com}; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
+		header Cache-Control "no-cache"
+		file_server
+	}
+
+	# The pilot's files are only for the handler above: never serve them by their raw path (the site-wide CSP would break the page). Its hashed chunks are
+	# reached through the try_files fallback below, which does not pass through this matcher.
+	handle /zk-pilot/* {
+		respond 404
+	}
+
 	handle {
 		root * /srv
 		@assets path /assets/*
 		header @assets Cache-Control "public, max-age=31536000, immutable"
 		@html not path /assets/*
 		header @html Cache-Control "no-cache"
-		try_files {path} /index.html
+		# /zk-pilot{path}: the pilot page's hashed chunks (absent unless the pilot build was copied there), then the app's index.
+		try_files {path} /zk-pilot{path} /index.html
 		file_server
 	}
 }

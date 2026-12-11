@@ -11,6 +11,7 @@ path = "src/lib.rs"
 [dev-dependencies]
 ringside_launch = { path = "../programs/ringside_launch", features = ["no-entrypoint"] }
 ringside_perps = { path = "../programs/ringside_perps", features = ["no-entrypoint"] }
+ringside_zk_perps = { path = "../programs/ringside_zk_perps", features = ["no-entrypoint", "devnet", "test-hooks"] }
 anchor-lang = "0.31.1"
 anchor-spl = "0.31.1"
 solana-program-test = "2.3"
@@ -19,5 +20,6 @@ spl-token = { version = "7", features = ["no-entrypoint"] }
 spl-associated-token-account = { version = "6", features = ["no-entrypoint"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 bincode = "1"
+serde_json = "1"
 
 [workspace]

@@ -1,0 +1,23 @@
+{
+  "name": "ringside-zk",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "build:circuits": "node scripts/setup-dev.mjs",
+    "setup:dev": "node scripts/setup-dev.mjs && node scripts/export-vk.mjs",
+    "fixtures": "node scripts/make-fixtures.mjs",
+    "params": "node scripts/make-params.mjs"
+  },
+  "dependencies": {
+    "circom_tester": "^0.0.24",
+    "circom2": "^0.2.23",
+    "circomlib": "^2.0.5",
+    "circomlibjs": "^0.1.7",
+    "snarkjs": "^0.7.6"
+  },
+  "devDependencies": {
+    "@solana/spl-token": "^0.4.15",
+    "@solana/web3.js": "^1.99.0"
+  }
+}

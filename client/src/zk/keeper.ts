@@ -1,0 +1,589 @@
+/**
+ * ZK private-perps keeper and devnet mark-bot.
+ *
+ * PUBLIC DATA ONLY. Everything here works from public `ZkMarket` / `ZkAccount` fields (status, request slot, range edges, expiry,
+ * out-of-range clock, snapshotted windows). It never needs, receives or logs a position's side, size, secret or salt, and there is
+ * no code path that could: the account's commitment and memo are not even read.
+ *
+ * What the program requires of a keeper (programs/ringside_zk_perps/src/lib.rs):
+ *   fill_open   PendingOpen, slot >= request_slot + fill_delay. A fresh price observed AFTER the request (price slot > request_slot) fills it;
+ *               a stale / not-newer price errors until `earliest + 4 * max_mark_age_slots`, after which the call refunds, so we call then too.
+ *   fill_close  PendingClose, slot >= request_slot + fill_delay, fresh price newer than the request.
+ *   mark_out_of_range  Open/PendingClose. Starts the clock when out of range (or expired); resets it when back in range; RESTARTS the clock
+ *               if the last observation (`oor_price_slot`) is more than max_mark_age_slots older than the current price slot.
+ *   forfeit     needs the clock started, grace (the account's OWN `grace_slots`) elapsed, still out of range, AND the last observation within
+ *               max_mark_age_slots of the current price slot; otherwise it resets and returns Ok (we would pay for a no-op), so we only plan
+ *               it when it would really forfeit.
+ *   sweep       Closed after settle_window_secs, Forfeited after claim_window_secs (the account's snapshots), measured from closed_ts, strictly after.
+ */
+import { readFileSync } from "node:fs";
+import { utils } from "@coral-xyz/anchor";
+import { Keypair, PublicKey, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
+import type { Connection, TransactionInstruction } from "@solana/web3.js";
+import { getAccount } from "@solana/spl-token";
+import {
+  crankFundingIx, fillCloseIx, fillOpenIx, forfeitIx, markOutOfRangeIx, setMarkIx, sweepIx, vaultPda, marketPda, accountPda,
+} from "./program.js";
+import type { ZkProgram } from "./program.js";
+import { usdToMarkQ64, parseSources, paperUsd, hlMids as fetchHlMids, fetchPaperMarkets } from "./sources.js";
+import type { MarketSource, PaperRow } from "./sources.js";
+
+/** Reads the keeper's keypair file. A bad file gets a generic message: the parser's own text can quote the file's contents, which are a secret. */
+export function loadKeeperKeypair(path: string): Keypair {
+  let text: string;
+  try { text = readFileSync(path, "utf8"); } catch { throw new Error("keeper keypair file is missing or unreadable"); }
+  try { return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(text))); } catch { throw new Error("keeper keypair file is not a valid Solana keypair (JSON array of 64 bytes)"); }
+}
+
+// ---- public views ---------------------------------------------------------------------------------------------------------------
+export type ZkStatus = "PendingOpen" | "Open" | "PendingClose" | "Closed" | "Forfeited" | "Done";
+
+/** The public market fields the keeper uses. Slots and timestamps fit a JS number; prices and rates are bigint. */
+export interface ZkMarketView {
+  id: number;
+  authority?: PublicKey;
+  usdcMint: PublicKey;
+  priceSource?: { kind: "authority" } | { kind: "perps"; key: PublicKey };
+  maxMarkAgeSlots: number;
+  fillDelaySlots: number;
+  openWindowSlots: number;
+  ratePerHour: bigint;
+  lastFundingTs: number;
+  markQ64?: bigint;
+  markSlot?: number;
+}
+
+/** The public account fields the keeper uses (no commitment, no memo). */
+export interface ZkAccountView {
+  address: PublicKey;
+  owner?: PublicKey;
+  accountId?: bigint;
+  status: ZkStatus;
+  requestSlot: number;
+  graceSlots: number;
+  outOfRangeSince: number;
+  oorPriceSlot: number;
+  rangeExpiry: number;
+  lo: bigint;
+  hi: bigint;
+  closedTs: number;
+  claimWindowSecs: number;
+  settleWindowSecs: number;
+}
+
+export interface Action { kind: "fillOpen" | "fillClose" | "observe" | "forfeit" | "sweep" | "crank"; account?: PublicKey }
+export interface PlanState { slot: number; now: number; mark: bigint; markSlot: number; market: ZkMarketView; accounts: ZkAccountView[] }
+
+/** Call crank_funding when the market accrues funding and the index is older than this (seconds). */
+export const CRANK_AFTER_SECS = 300;
+
+// ---- pure decision logic --------------------------------------------------------------------------------------------------------
+/**
+ * Decides this pass's actions from public state alone. PURE: no I/O, no clock, no randomness; the same state gives the same plan, and a plan
+ * computed from re-read state never repeats an action that already took effect (the status or the clock fields it keys on have changed).
+ */
+export function planActions(s: PlanState): Action[] {
+  const { slot, now, mark, markSlot, market: m } = s;
+  const out: Action[] = [];
+  const maxAge = m.maxMarkAgeSlots;
+  const half = Math.floor(maxAge / 2);
+  // The program's `current_mark` errors on a mark older than max_mark_age_slots or from the future, or outside [1, 2^96).
+  const markFresh = mark >= 1n && mark < 1n << 96n && slot >= markSlot && slot - markSlot <= maxAge;
+
+  if (m.ratePerHour > 0n && now - m.lastFundingTs >= CRANK_AFTER_SECS) out.push({ kind: "crank" });
+
+  for (const a of s.accounts) {
+    switch (a.status) {
+      case "PendingOpen": {
+        const earliest = a.requestSlot + m.fillDelaySlots;
+        if (slot < earliest) break;
+        const deadline = earliest + maxAge * 4;
+        if ((markFresh && markSlot > a.requestSlot) || slot >= deadline) out.push({ kind: "fillOpen", account: a.address });
+        break;
+      }
+      case "Closed":
+      case "Forfeited": {
+        const window = a.status === "Forfeited" ? a.claimWindowSecs : a.settleWindowSecs;
+        if (now > a.closedTs + window) out.push({ kind: "sweep", account: a.address });
+        break;
+      }
+      case "PendingClose":
+      case "Open": {
+        if (!markFresh) break;
+        if (a.status === "PendingClose" && slot >= a.requestSlot + m.fillDelaySlots && markSlot > a.requestSlot) {
+          out.push({ kind: "fillClose", account: a.address });
+          break;
+        }
+        const oor = mark < a.lo || mark > a.hi || now > a.rangeExpiry;
+        const lastObs = Math.max(0, markSlot - a.oorPriceSlot);
+        if (oor) {
+          const graceElapsed = a.outOfRangeSince !== 0 && slot - a.outOfRangeSince >= a.graceSlots;
+          if (graceElapsed && lastObs <= maxAge) out.push({ kind: "forfeit", account: a.address });
+          else if (a.outOfRangeSince === 0 || lastObs >= half) out.push({ kind: "observe", account: a.address });
+        } else if (a.outOfRangeSince !== 0) {
+          out.push({ kind: "observe", account: a.address }); // back in range: resets the clock
+        }
+        break;
+      }
+      case "Done":
+        break; // nothing left to do, ever
+    }
+  }
+  // Most urgent first, so a per-pass cap can never starve the time-critical work behind a pile of fills or sweeps: crank, then the observations and
+  // forfeits that must land within max_mark_age_slots, then fills, then sweeps. Stable within a class.
+  return out.map((a, i) => ({ a, i })).sort((x, y) => PRIORITY[x.a.kind] - PRIORITY[y.a.kind] || x.i - y.i).map((x) => x.a);
+}
+const PRIORITY: Record<Action["kind"], number> = { crank: 0, forfeit: 1, observe: 1, fillOpen: 2, fillClose: 2, sweep: 3 };
+
+/** Consecutive non-benign failures of one account before it is skipped, and for how many passes. */
+export const BACKOFF_FAILURES = 3;
+export const BACKOFF_PASSES = 10;
+
+/**
+ * Per-account backoff across passes. An account whose action failed non-benignly BACKOFF_FAILURES times in a row (for example a fill whose owner closed
+ * their USDC account, which fails forever) is skipped for the next BACKOFF_PASSES passes, then tried again. Success or a benign no-op resets its count.
+ */
+export class KeeperBackoff {
+  private pass = 0;
+  private fails = new Map<string, number>();
+  private until = new Map<string, number>();
+  /** Call once at the start of every pass. */
+  beginPass(): void { this.pass++; }
+  isSkipped(account: PublicKey | string): boolean {
+    const k = typeof account === "string" ? account : account.toBase58();
+    return (this.until.get(k) ?? 0) >= this.pass;
+  }
+  /** `failed` = a non-benign failure. Returns true when this failure tripped the backoff. */
+  record(account: PublicKey | string, failed: boolean): boolean {
+    const k = typeof account === "string" ? account : account.toBase58();
+    if (!failed) { this.fails.delete(k); return false; }
+    const f = (this.fails.get(k) ?? 0) + 1;
+    if (f < BACKOFF_FAILURES) { this.fails.set(k, f); return false; }
+    this.fails.delete(k);
+    this.until.set(k, this.pass + BACKOFF_PASSES);
+    return true;
+  }
+}
+
+/** The actions to send this pass: backed-off accounts removed, then the per-pass cap applied (the plan is already in priority order). */
+export function selectActions(planned: Action[], backoff: KeeperBackoff | undefined, max: number): Action[] {
+  return planned.filter((a) => !a.account || !backoff?.isSkipped(a.account)).slice(0, max);
+}
+
+// ---- price conversion (the ONE place) -------------------------------------------------------------------------------------------
+// `usdToMarkQ64` lives in sources.ts (the one conversion); re-exported for compatibility.
+export { usdToMarkQ64 };
+
+// ---- mark-bot (devnet Authority source only) ------------------------------------------------------------------------------------
+export const MARK_INTERVAL_MS = 20_000;
+export const MARK_HEARTBEAT_MS = 40_000;
+export type MarkTick = "set" | "rate-limited" | "unchanged" | "fetch-failed" | "send-failed";
+
+export interface MarkBotOptions {
+  /** Returns the USD price (SOL mid). Throwing, NaN, zero or negative all count as a failed fetch. */
+  fetchUsd: () => Promise<number>;
+  /** Sends `set_mark(markQ64)`. */
+  send: (markQ64: bigint) => Promise<void>;
+  nowMs?: () => number;
+  minIntervalMs?: number;
+  /** An unchanged price is re-sent after this long, so the on-chain mark never goes stale in a flat market (default 40 s, under the pilot's 60 s max mark age). */
+  heartbeatMs?: number;
+  log?: (m: string) => void;
+}
+
+/** One set_mark per interval at most; skips an unchanged price or a failed fetch; never sends a zero or NaN mark. */
+export class MarkBot {
+  private last: bigint | null = null;
+  private lastAt = -Infinity;
+  constructor(private o: MarkBotOptions) {}
+  async tick(): Promise<MarkTick> {
+    const now = (this.o.nowMs ?? Date.now)();
+    if (now - this.lastAt < (this.o.minIntervalMs ?? MARK_INTERVAL_MS)) return "rate-limited";
+    let q: bigint;
+    try { q = usdToMarkQ64(await this.o.fetchUsd()); }
+    catch (e) { this.o.log?.(`mark-bot: no usable price (${e instanceof Error ? e.message : "fetch failed"})`); return "fetch-failed"; }
+    if (this.last !== null && q === this.last && now - this.lastAt < (this.o.heartbeatMs ?? MARK_HEARTBEAT_MS)) return "unchanged";
+    try { await this.o.send(q); }
+    catch (e) { this.o.log?.(`mark-bot: set_mark failed (${e instanceof Error ? e.message : "error"})`); return "send-failed"; }
+    this.last = q;
+    this.lastAt = now;
+    return "set";
+  }
+}
+
+/** SOL mid from the existing Hyperliquid client (one `metaAndAssetCtxs` call); falls back to the mark price when no mid is quoted. */
+export async function hyperliquidSolUsd(apiUrl?: string): Promise<number> {
+  const { hlFetchDefault, parseMetaAndAssetCtxs, HL_DEFAULT_URL } = await import("../paper/hyperliquid.js");
+  const json = await hlFetchDefault(apiUrl ?? HL_DEFAULT_URL, JSON.stringify({ type: "metaAndAssetCtxs" }), 5_000);
+  const sol = parseMetaAndAssetCtxs(json).assets.find((x) => x.name === "SOL");
+  if (!sol) throw new Error("SOL not listed");
+  const q = sol.midPxQ64 ?? sol.markPxQ64;
+  return Number(q) / 2 ** 64;
+}
+
+// ---- chain I/O ------------------------------------------------------------------------------------------------------------------
+const n = (x: { toString(): string }): number => Number(x.toString());
+const b = (x: { toString(): string }): bigint => BigInt(x.toString());
+const statusOf = (s: object): ZkStatus => Object.keys(s)[0].replace(/^./, (c) => c.toUpperCase()) as ZkStatus;
+
+/** Anchor-decoded `ZkMarket` -> view. */
+export function marketView(raw: any): ZkMarketView {
+  const ps = raw.priceSource;
+  return {
+    id: raw.id, authority: raw.authority, usdcMint: raw.usdcMint,
+    priceSource: ps.authority !== undefined ? { kind: "authority" } : { kind: "perps", key: ps.perpsMarket[0] },
+    maxMarkAgeSlots: n(raw.maxMarkAgeSlots), fillDelaySlots: n(raw.fillDelaySlots), openWindowSlots: n(raw.openWindowSlots),
+    ratePerHour: b(raw.ratePerHour), lastFundingTs: n(raw.lastFundingTs), markQ64: b(raw.markQ64), markSlot: n(raw.markSlot),
+  };
+}
+/** Anchor-decoded `ZkAccount` -> view (commitment and memo are deliberately not carried). */
+export function accountView(address: PublicKey, raw: any): ZkAccountView {
+  return {
+    address, owner: raw.owner, accountId: b(raw.accountId), status: statusOf(raw.status),
+    requestSlot: n(raw.requestSlot), graceSlots: n(raw.graceSlots), outOfRangeSince: n(raw.outOfRangeSince), oorPriceSlot: n(raw.oorPriceSlot),
+    rangeExpiry: n(raw.rangeExpiry), lo: b(raw.lo), hi: b(raw.hi), closedTs: n(raw.closedTs),
+    claimWindowSecs: n(raw.claimWindowSecs), settleWindowSecs: n(raw.settleWindowSecs),
+  };
+}
+
+/** Errors that mean another keeper (or time) got there first: expected, never fatal. */
+export const BENIGN_ERRORS = ["WrongStatus", "NotOutOfRange", "GraceNotElapsed", "FillTooEarly", "PriceNotNewer", "StaleMark"] as const;
+
+/** True when the failure is one of the benign program errors (matched by name in logs/message, or by its custom code from the IDL). */
+export function isBenign(e: unknown, program: ZkProgram): boolean {
+  const logs = (e as { logs?: string[]; transactionLogs?: string[] })?.logs ?? (e as { transactionLogs?: string[] })?.transactionLogs ?? [];
+  const text = `${e instanceof Error ? e.message : String(e)}\n${logs.join("\n")}`;
+  const errs = ((program.idl as { errors?: { name: string; code: number }[] }).errors ?? []).filter((x) => (BENIGN_ERRORS as readonly string[]).includes(x.name));
+  return errs.some((x) => text.includes(`Error Code: ${x.name}`) || text.includes(`custom program error: 0x${x.code.toString(16)}`) || new RegExp(`"Custom":\\s*${x.code}\\b`).test(text));
+}
+
+const short = (k: PublicKey) => k.toBase58().slice(0, 6);
+
+export interface RunOptions {
+  /** The keeper's USDC token account for the market's mint (owned by the signer). Never the vault. */
+  keeperUsdc: PublicKey;
+  log?: (m: string) => void;
+  /** Per-pass cap on actions (default 20). */
+  maxActions?: number;
+  /** Keep one across passes: accounts whose action keeps failing are skipped for a while (see KeeperBackoff). */
+  backoff?: KeeperBackoff;
+}
+export interface RunResult { planned: Action[]; sent: number; noops: number; failed: number }
+
+/** Checks the reward account: a token account of the market mint, owned by the keeper, and not the vault. */
+export async function checkKeeperUsdc(conn: Connection, program: ZkProgram, market: ZkMarketView, signer: PublicKey, keeperUsdc: PublicKey): Promise<void> {
+  if (keeperUsdc.equals(vaultPda(program.programId, marketPda(program.programId, market.id)))) throw new Error("keeper reward account cannot be the vault");
+  const acc = await getAccount(conn, keeperUsdc);
+  if (!acc.mint.equals(market.usdcMint)) throw new Error("keeper reward account is not a token account of the market mint");
+  if (!acc.owner.equals(signer)) throw new Error("keeper reward account is not owned by the keeper");
+}
+
+async function build(program: ZkProgram, market: ZkMarketView, a: Action, accts: Map<string, ZkAccountView>, keeperUsdc: PublicKey): Promise<TransactionInstruction[]> {
+  const base = { marketId: market.id, remaining: market.priceSource?.kind === "perps" ? [market.priceSource.key] : undefined };
+  if (a.kind === "crank") return crankFundingIx(program, base);
+  const v = accts.get(a.account!.toBase58())!;
+  const acct = { ...base, owner: v.owner!, accountId: v.accountId! };
+  switch (a.kind) {
+    case "fillOpen": return fillOpenIx(program, { ...acct, ownerUsdc: await ownerUsdc(program, market, v) });
+    case "fillClose": return fillCloseIx(program, acct);
+    case "observe": return markOutOfRangeIx(program, acct);
+    case "forfeit": return forfeitIx(program, { ...acct, keeperUsdc });
+    case "sweep": return sweepIx(program, acct);
+    default: throw new Error(`unknown action ${a.kind}`);
+  }
+}
+async function ownerUsdc(program: ZkProgram, market: ZkMarketView, v: ZkAccountView): Promise<PublicKey> {
+  // fill_open refunds to the owner's USDC account: the associated token account of the market mint.
+  const { getAssociatedTokenAddressSync } = await import("@solana/spl-token");
+  return getAssociatedTokenAddressSync(market.usdcMint, v.owner!, true);
+}
+
+/**
+ * One keeper pass for ONE market: re-reads the market and its accounts (so a restart or a racing keeper just sees newer state), plans, executes.
+ * WrongStatus / NotOutOfRange / GraceNotElapsed / FillTooEarly (and the price-timing errors) are no-ops, not failures.
+ */
+export async function runOnce(conn: Connection, program: ZkProgram, marketId: number, signer: Keypair, opts: RunOptions): Promise<RunResult> {
+  const marketKey = marketPda(program.programId, marketId);
+  const ac = (program.account as any);
+  const mv = marketView(await ac.zkMarket.fetch(marketKey));
+  if (mv.priceSource?.kind !== "authority") throw new Error("keeper pilot supports Authority-priced markets only (perps-source marks arrive in Part 3)");
+  const accs = (await ac.zkAccount.all([{ memcmp: { offset: 8, bytes: marketKey.toBase58() } }])) as { publicKey: PublicKey; account: unknown }[];
+  const views = accs.map((x) => accountView(x.publicKey, x.account));
+  const slot = await conn.getSlot("confirmed");
+  const now = (await conn.getBlockTime(slot)) ?? Math.floor(Date.now() / 1000);
+  opts.backoff?.beginPass();
+  return executeMarket(conn, program, mv, views, slot, now, signer, opts.keeperUsdc, opts);
+}
+
+async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketView, views: ZkAccountView[], slot: number, now: number, signer: Keypair, keeperUsdc: PublicKey, opts: RunOptions): Promise<RunResult> {
+  const log = opts.log ?? (() => {});
+  const tagM = `m${mv.id} `;
+  const planned = selectActions(planActions({ slot, now, mark: mv.markQ64 ?? 0n, markSlot: mv.markSlot ?? 0, market: mv, accounts: views }), opts.backoff, opts.maxActions ?? 20);
+  const byKey = new Map(views.map((v) => [v.address.toBase58(), v]));
+  const res: RunResult = { planned, sent: 0, noops: 0, failed: 0 };
+  if (planned.some((a) => a.kind === "forfeit")) await checkKeeperUsdc(conn, program, mv, signer.publicKey, keeperUsdc);
+  for (const a of planned) {
+    const tag = `${tagM}${a.kind}${a.account ? ` ${short(a.account)}` : ""}`;
+    try {
+      const tx = new Transaction().add(...(await build(program, mv, a, byKey, keeperUsdc)));
+      await sendAndConfirmTransaction(conn, tx, [signer], { commitment: "confirmed" });
+      res.sent++;
+      if (a.account) opts.backoff?.record(a.account, false);
+      log(`ok ${tag}`);
+    } catch (e) {
+      if (isBenign(e, program)) { res.noops++; if (a.account) opts.backoff?.record(a.account, false); log(`noop ${tag}`); }
+      else {
+        res.failed++;
+        const tripped = a.account ? opts.backoff?.record(a.account, true) : false;
+        log(`fail ${tag}: ${e instanceof Error ? e.message.split("\n")[0] : "error"}${tripped ? ` (skipping it for ${BACKOFF_PASSES} passes)` : ""}`);
+      }
+    }
+  }
+  return res;
+}
+
+// ---- many markets: one scan per pass --------------------------------------------------------------------------------------------
+/** Groups scanned account rows by their `market` key (base58). */
+export function groupAccountsByMarket<T extends { market: PublicKey }>(rows: T[]): Map<string, T[]> {
+  const out = new Map<string, T[]>();
+  for (const r of rows) { const k = r.market.toBase58(); const l = out.get(k); if (l) l.push(r); else out.set(k, [r]); }
+  return out;
+}
+
+export interface ZkScan {
+  slot: number;
+  now: number;
+  /** Markets found on chain, by id. */
+  markets: Map<number, ZkMarketView>;
+  accounts: Map<number, ZkAccountView[]>;
+  /** Ids that do not exist (or are not owned by the program). */
+  missing: number[];
+}
+
+/** The IDL's own spelling of an account type (it is camelCase in some Anchor IDLs, PascalCase in others). */
+const accountName = (program: ZkProgram, lower: string): string => ((program.idl as any).accounts as { name: string }[]).find((x) => x.name.toLowerCase() === lower)?.name ?? lower;
+
+/** All the given markets' accounts in ONE `getMultipleAccountsInfo`. */
+export async function fetchMarkets(conn: Connection, program: ZkProgram, ids: number[]): Promise<{ markets: Map<number, ZkMarketView>; missing: number[] }> {
+  const infos = ids.length ? await conn.getMultipleAccountsInfo(ids.map((id) => marketPda(program.programId, id)), "confirmed") : [];
+  const markets = new Map<number, ZkMarketView>();
+  const missing: number[] = [];
+  ids.forEach((id, i) => {
+    const info = infos[i];
+    if (!info || !info.owner.equals(program.programId)) { missing.push(id); return; }
+    try { markets.set(id, marketView((program.coder.accounts as any).decode(accountName(program, "zkmarket"), info.data))); } catch { missing.push(id); }
+  });
+  return { markets, missing };
+}
+
+/** The confirmed slot and its block time (falling back to the local clock when the newest slot has no time yet). */
+export async function chainClock(conn: Pick<Connection, "getSlot" | "getBlockTime">): Promise<{ slot: number; now: number }> {
+  const slot = await conn.getSlot("confirmed");
+  const now = (await conn.getBlockTime(slot)) ?? Math.floor(Date.now() / 1000);
+  return { slot, now };
+}
+
+/**
+ * The scan to plan from after the mark-bot posted: the markets re-read (so the plan sees the marks just posted) AND a slot and time read
+ * after them. Keeping the scan's older slot would make every fresh mark look like it is from the future (`markSlot > slot`), so the plan
+ * would skip that market's fills, observations and forfeits for the whole pass.
+ */
+export async function afterMarksPosted(
+  scan: ZkScan,
+  reread: () => Promise<{ markets: Map<number, ZkMarketView>; missing: number[] }>,
+  clock: () => Promise<{ slot: number; now: number }>,
+): Promise<ZkScan> {
+  const fresh = await reread();
+  const { slot, now } = await clock(); // read after the markets, so the slot is never older than a mark they hold
+  return { ...scan, markets: fresh.markets, missing: fresh.missing, slot, now };
+}
+
+/** One keeper scan: ONE `getProgramAccounts` (filtered by the ZkAccount discriminator) for every market's accounts, plus one `getMultipleAccountsInfo` for the markets. */
+export async function scanZk(conn: Connection, program: ZkProgram, ids: number[]): Promise<ZkScan> {
+  const disc = ((program.idl as any).accounts as { name: string; discriminator: number[] }[]).find((x) => x.name.toLowerCase() === "zkaccount")?.discriminator;
+  if (!disc) throw new Error("IDL has no ZkAccount");
+  const [{ markets, missing }, rows, slot] = await Promise.all([
+    fetchMarkets(conn, program, ids),
+    conn.getProgramAccounts(program.programId, { commitment: "confirmed", filters: [{ memcmp: { offset: 0, bytes: utils.bytes.bs58.encode(Uint8Array.from(disc)) } }] }),
+    conn.getSlot("confirmed"),
+  ]);
+  const wanted = new Map(ids.map((id) => [marketPda(program.programId, id).toBase58(), id]));
+  const decoded: { address: PublicKey; market: PublicKey; raw: unknown }[] = [];
+  for (const r of rows) {
+    try {
+      const raw = (program.coder.accounts as any).decode(accountName(program, "zkaccount"), r.account.data);
+      if (wanted.has((raw.market as PublicKey).toBase58())) decoded.push({ address: r.pubkey, market: raw.market, raw });
+    } catch { /* not decodable: not ours */ }
+  }
+  const grouped = groupAccountsByMarket(decoded);
+  const accounts = new Map<number, ZkAccountView[]>();
+  for (const [key, id] of wanted) accounts.set(id, (grouped.get(key) ?? []).map((x) => accountView(x.address, x.raw)));
+  const now = (await conn.getBlockTime(slot)) ?? Math.floor(Date.now() / 1000);
+  return { slot, now, markets, accounts, missing };
+}
+
+export interface PassOptions { log?: (m: string) => void; maxActions?: number; backoff?: KeeperBackoff }
+
+/**
+ * Runs every market of a scan (the keeper's reward account for each is its own associated token account of the market mint). A market that is
+ * missing, or not Authority-priced, is skipped (logged once), never fatal to the others.
+ */
+export async function runPass(conn: Connection, program: ZkProgram, scan: ZkScan, signer: Keypair, opts: PassOptions = {}, warned: Set<string> = new Set()): Promise<Map<number, RunResult>> {
+  const { getAssociatedTokenAddressSync } = await import("@solana/spl-token");
+  const once = (k: string, m: string) => { if (!warned.has(k)) { warned.add(k); opts.log?.(m); } };
+  opts.backoff?.beginPass();
+  const out = new Map<number, RunResult>();
+  for (const [id, mv] of scan.markets) {
+    if (mv.priceSource?.kind !== "authority") { once(`ps${id}`, `market ${id}: not Authority-priced, skipped`); continue; }
+    const keeperUsdc = getAssociatedTokenAddressSync(mv.usdcMint, signer.publicKey);
+    try { out.set(id, await executeMarket(conn, program, mv, scan.accounts.get(id) ?? [], scan.slot, scan.now, signer, keeperUsdc, { keeperUsdc, log: opts.log, maxActions: opts.maxActions, backoff: opts.backoff })); }
+    catch (e) { opts.log?.(`market ${id}: pass error (${e instanceof Error ? e.message.split("\n")[0] : "error"})`); }
+  }
+  for (const id of scan.missing) once(`miss${id}`, `market ${id}: not found on chain, skipped`);
+  return out;
+}
+
+// ---- batched marks for many markets ---------------------------------------------------------------------------------------------
+export const MAX_TX_BYTES = 1232;
+
+/** Splits instructions (order kept) into the fewest greedy groups whose serialized legacy transaction (one signer) stays within `maxBytes`. */
+export function chunkIxsBySize(payer: PublicKey, ixs: TransactionInstruction[], maxBytes: number = MAX_TX_BYTES): TransactionInstruction[][] {
+  const size = (list: TransactionInstruction[]) => {
+    const tx = new Transaction({ feePayer: payer, recentBlockhash: "11111111111111111111111111111111" });
+    tx.add(...list);
+    try { return tx.serialize({ requireAllSignatures: false, verifySignatures: false }).length; } catch { return Infinity; } // web3.js throws past 1232
+  };
+  const out: TransactionInstruction[][] = [];
+  let cur: TransactionInstruction[] = [];
+  for (const ix of ixs) {
+    if (size([ix]) > maxBytes) throw new Error("a single instruction exceeds the transaction size limit");
+    if (cur.length && size([...cur, ix]) > maxBytes) { out.push(cur); cur = []; }
+    cur.push(ix);
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+
+export interface MarketMark { marketId: number; markQ64: bigint }
+export interface MultiMarkBotOptions {
+  sources: Map<number, MarketSource>;
+  signer: PublicKey;
+  /** SOL/BTC/ETH USD in ONE request; throws when down. */
+  hlMids: () => Promise<Map<string, number>>;
+  /** The paper service's public markets by mint; throws when down. */
+  paperMarkets: () => Promise<Map<string, PaperRow>>;
+  /** Sends every given mark (one batch; the sender splits by size). Throwing means none is recorded as posted. */
+  send: (marks: MarketMark[]) => Promise<void>;
+  nowMs?: () => number;
+  minIntervalMs?: number;
+  heartbeatMs?: number;
+  log?: (m: string) => void;
+}
+
+/**
+ * Posts the due marks of all configured markets in one batch. Per market: at most one post per interval, an unchanged price only re-posts at the
+ * heartbeat, a missing/stale/failed price skips only that market, and a market whose authority is not the signer is excluded (logged once).
+ */
+export class MultiMarkBot {
+  private last = new Map<number, { q: bigint; at: number }>();
+  private logged = new Set<string>();
+  constructor(private o: MultiMarkBotOptions) {}
+  private once(key: string, msg: string): void { if (!this.logged.has(key)) { this.logged.add(key); this.o.log?.(msg); } }
+  private clear(id: number): void { for (const k of [...this.logged]) if (k.startsWith(`${id}:`)) this.logged.delete(k); }
+
+  async tick(markets: Map<number, { authority?: PublicKey }>): Promise<{ posted: number[] }> {
+    const now = (this.o.nowMs ?? Date.now)();
+    const minInt = this.o.minIntervalMs ?? MARK_INTERVAL_MS, beat = this.o.heartbeatMs ?? MARK_HEARTBEAT_MS;
+    const due: [number, MarketSource][] = [];
+    for (const [id, src] of this.o.sources) {
+      const m = markets.get(id);
+      if (!m) { this.once(`${id}:missing`, `mark-bot: market ${id} not found on chain, skipped`); continue; }
+      if (!m.authority?.equals(this.o.signer)) { this.once(`${id}:auth`, `mark-bot: market ${id} has a different authority than the keeper key, excluded`); continue; }
+      this.logged.delete(`${id}:missing`);
+      const l = this.last.get(id);
+      if (l && now - l.at < minInt) continue;
+      due.push([id, src]);
+    }
+    if (!due.length) return { posted: [] };
+
+    let mids: Map<string, number> | null = null;
+    if (due.some(([, s]) => s.kind !== "fixed")) try { mids = await this.o.hlMids(); } catch (e) { this.once("hl", `mark-bot: Hyperliquid prices unavailable (${e instanceof Error ? e.message : "error"})`); }
+    if (mids) this.logged.delete("hl");
+    let paper: Map<string, PaperRow> | null = null;
+    if (due.some(([, s]) => s.kind === "paper")) {
+      try { paper = await this.o.paperMarkets(); this.logged.delete("paper"); } catch (e) { this.once("paper", `mark-bot: paper service unavailable (${e instanceof Error ? e.message : "error"})`); }
+    }
+
+    const marks: MarketMark[] = [];
+    for (const [id, src] of due) {
+      let usd: number | null | undefined;
+      if (src.kind === "hl") usd = mids?.get(src.coin);
+      else if (src.kind === "fixed") usd = src.usd; // held price: re-posted on change or at the heartbeat like any other, so the mark never goes stale
+      else {
+        const row = paper?.get(src.mint);
+        const sol = mids?.get("SOL");
+        usd = row && sol !== undefined ? paperUsd(row, sol) : null;
+      }
+      let q: bigint | null = null;
+      if (usd !== undefined && usd !== null) { try { q = usdToMarkQ64(usd); } catch { q = null; } }
+      if (q === null) { this.once(`${id}:price`, `mark-bot: no usable price for market ${id}, skipped`); continue; }
+      this.clear(id);
+      const l = this.last.get(id);
+      if (l && l.q === q && now - l.at < beat) continue;
+      marks.push({ marketId: id, markQ64: q });
+    }
+    if (!marks.length) return { posted: [] };
+    try { await this.o.send(marks); }
+    catch (e) { this.o.log?.(`mark-bot: set_mark failed (${e instanceof Error ? e.message.split("\n")[0] : "error"})`); return { posted: [] }; }
+    for (const m of marks) this.last.set(m.marketId, { q: m.markQ64, at: now });
+    return { posted: marks.map((m) => m.marketId) };
+  }
+}
+
+/** Sends the marks as batched `set_mark` transactions (all markets share the signer as authority); splits by size. Returns the number of transactions. */
+export async function sendMarks(conn: Connection, program: ZkProgram, signer: Keypair, marks: MarketMark[], log?: (m: string) => void): Promise<number> {
+  const ixs: TransactionInstruction[] = [];
+  for (const m of marks) ixs.push(...(await setMarkIx(program, { marketId: m.marketId, authority: signer.publicKey, markQ64: m.markQ64 })));
+  const groups = chunkIxsBySize(signer.publicKey, ixs);
+  for (const g of groups) await sendAndConfirmTransaction(conn, new Transaction().add(...g), [signer], { commitment: "confirmed" });
+  log?.(`mark-bot: set_mark ok (${marks.length} market${marks.length === 1 ? "" : "s"}, ${groups.length} tx)`);
+  return groups.length;
+}
+
+/** The ready-made price feeds for the CLI (one Hyperliquid request, one paper request per tick). */
+export function defaultFeeds(o: { hlUrl?: string; paperUrl: string }): Pick<MultiMarkBotOptions, "hlMids" | "paperMarkets"> {
+  return {
+    hlMids: async () => { const { hlFetchDefault, HL_DEFAULT_URL } = await import("../paper/hyperliquid.js"); return fetchHlMids(hlFetchDefault, o.hlUrl ?? HL_DEFAULT_URL); },
+    paperMarkets: () => fetchPaperMarkets(o.paperUrl),
+  };
+}
+
+/**
+ * Which markets the keeper serves and which have a price source. `--sources` (or env ZK_MARKET_SOURCES) wins; the old `--market N [--mark-bot]`
+ * is kept: with --mark-bot it is `N:hl:SOL`, without it the keeper only plays the market (no marks).
+ */
+export function resolveSources(flags: Record<string, string | true | undefined>, env: Record<string, string | undefined>): { sources: Map<number, MarketSource>; marketIds: number[] } {
+  const spec = typeof flags.sources === "string" ? flags.sources : env.ZK_MARKET_SOURCES?.trim() ? env.ZK_MARKET_SOURCES : undefined;
+  if (spec !== undefined) { const sources = parseSources(spec); return { sources, marketIds: [...sources.keys()] }; }
+  if (typeof flags.market !== "string") throw new Error("--sources (or ZK_MARKET_SOURCES) or --market is required");
+  const id = Number(flags.market);
+  if (!Number.isInteger(id) || id < 0 || id > 0xffff_ffff) throw new Error("bad --market");
+  const sources = new Map<number, MarketSource>();
+  if (flags["mark-bot"]) sources.set(id, { kind: "hl", coin: "SOL" });
+  return { sources, marketIds: [id] };
+}
+
+/** Wires the mark-bot to a market: signer must be the market authority. Devnet builds only (the program rejects set_mark elsewhere). */
+export function makeMarkBot(conn: Connection, program: ZkProgram, marketId: number, signer: Keypair, o: { fetchUsd?: () => Promise<number>; log?: (m: string) => void } = {}): MarkBot {
+  return new MarkBot({
+    fetchUsd: o.fetchUsd ?? (() => hyperliquidSolUsd()),
+    log: o.log,
+    send: async (markQ64) => {
+      const tx = new Transaction().add(...(await setMarkIx(program, { marketId, authority: signer.publicKey, markQ64 })));
+      await sendAndConfirmTransaction(conn, tx, [signer], { commitment: "confirmed" });
+      o.log?.(`mark-bot: set_mark ok`);
+    },
+  });
+}
+
+export { accountPda };

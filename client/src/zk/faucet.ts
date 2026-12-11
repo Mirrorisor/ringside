@@ -1,0 +1,233 @@
+/**
+ * ZK devnet tester faucet: the claim rules and the persisted claim log. No network or HTTP in here (faucet-server.ts has those).
+ *
+ * A claim is a wallet signature (ed25519, base64) over the exact message
+ *   "Ringside devnet faucet v1\nwallet: <base58>\nday: <YYYY-MM-DD UTC>"
+ * Limits per UTC day: 1 per wallet, 2 per IP, 50 globally. Payout: 1,000 test USDC + 0.05 SOL in ONE transaction.
+ *
+ * Crash safety: the payout transaction is built and SIGNED first (so its signature is known), the record is written as "pending"
+ * (atomic temp + rename) and only then broadcast. A record still pending after a crash is settled by asking the chain about that exact
+ * signature: landed -> sent; blockhash expired without landing -> failed (the wallet may claim again, nothing was paid);
+ * otherwise the same signed transaction is rebroadcast. A new transaction is never built for a record that might still land.
+ */
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { isIPv6 } from "node:net";
+import { PublicKey } from "@solana/web3.js";
+import { claimMessage, utcDay } from "./faucet-claim.js";
+import { ed25519 } from "@noble/curves/ed25519.js";
+
+export const CLAIM_USDC = 1000;
+export const CLAIM_SOL = 0.05;
+/** SOL the faucet must hold beyond the payout: fees and the recipient's ATA rent (paid by the faucet). */
+export const SOL_RESERVE = 0.01;
+export const LIMITS = { perWallet: 1, perIp: 2, global: 50 } as const;
+const GRACE_MS = 5 * 60_000;
+const KEEP_DAYS = 7;
+/** `status()` serves balances from this long ago at most: the endpoint is unauthenticated and each fetch costs the keeper's connection two RPC calls. */
+const STATUS_TTL_MS = 15_000;
+const STATUS_FAIL_TTL_MS = 3_000;
+
+export type ClaimStatus = "pending" | "sent" | "failed";
+export interface ClaimRecord {
+  wallet: string; day: string; ip: string; status: ClaimStatus;
+  usdcSig?: string; solSig?: string; raw?: string; lastValidBlockHeight?: number;
+}
+export type ChainStatus = "confirmed" | "failed" | "pending" | "expired";
+export interface PreparedPayout { signature: string; raw: string; lastValidBlockHeight: number }
+export interface FaucetChain {
+  balances(): Promise<{ usdc: number; sol: number }>;
+  /** Builds and signs the one payout transaction (nothing is sent). */
+  prepare(wallet: string): Promise<PreparedPayout>;
+  broadcast(raw: string): Promise<void>;
+  /** Where the transaction with this signature stands. "expired" = never landed and its blockhash can no longer be used. */
+  status(signature: string, lastValidBlockHeight: number): Promise<ChainStatus>;
+}
+
+const HTTP: Record<string, number> = {
+  bad_request: 400, wrong_day: 400, bad_signature: 401, already_claimed: 429, ip_limit: 429, global_limit: 429,
+  pending: 409, faucet_empty: 503, send_failed: 502,
+};
+export class FaucetError extends Error {
+  readonly http: number;
+  constructor(readonly code: string) { super(code); this.http = HTTP[code] ?? 500; }
+}
+
+// The message and the day live in faucet-claim.ts (no node imports) so the browser page builds the very same message; re-exported here unchanged.
+export { claimMessage, utcDay };
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** The signed day is acceptable if it is today (UTC), or yesterday during the first 5 minutes after midnight. */
+export function dayAcceptable(day: string, nowMs: number): boolean {
+  if (day === utcDay(nowMs)) return true;
+  const sinceMidnight = nowMs % 86_400_000;
+  return sinceMidnight < GRACE_MS && day === utcDay(nowMs - 86_400_000);
+}
+
+/** True when `signatureB64` is the wallet's ed25519 signature over the claim message for `day`. Never throws. */
+export function verifyClaim(wallet: string, day: string, signatureB64: string): boolean {
+  try {
+    const sig = Buffer.from(signatureB64, "base64");
+    if (sig.length !== 64) return false;
+    return ed25519.verify(sig, new TextEncoder().encode(claimMessage(wallet, day)), new PublicKey(wallet).toBytes());
+  } catch { return false; }
+}
+
+export interface FaucetOpts {
+  chain: FaucetChain; storePath: string; now?: () => number; log?: (m: string) => void;
+  limits?: { perWallet: number; perIp: number; global: number }; pollMs?: number; pollTries?: number;
+}
+export type ClaimRequest = { wallet: unknown; day: unknown; signature: unknown; ip: string };
+/**
+ * The key a client's IP is limited by: an IPv6 address counts as its /64 (one subscriber holds the whole /64, so per-address limits would be no limit),
+ * an IPv4-mapped address (::ffff:a.b.c.d) as the IPv4 address; anything else is kept as is. The key, not the full address, is what is stored.
+ */
+export function ipKey(ip: string): string {
+  const s = ip.trim().toLowerCase().split("%")[0];
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
+  if (mapped) return mapped[1];
+  if (!s.includes(":") || !isIPv6(s)) return ip;
+  const [head, tail] = s.split("::");
+  const h = head ? head.split(":") : [], t = tail !== undefined && tail ? tail.split(":") : [];
+  const groups = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t];
+  if (groups.length !== 8 || groups.slice(0, 4).some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return ip;
+  return `${groups.slice(0, 4).map((g) => g.padStart(4, "0")).join(":")}::/64`;
+}
+const short = (w: string) => `${w.slice(0, 4)}..${w.slice(-4)}`;
+
+export class Faucet {
+  private records: ClaimRecord[];
+  private locks = new Map<string, Promise<unknown>>();
+  private readonly chain: FaucetChain; private readonly path: string; private readonly now: () => number;
+  private readonly log: (m: string) => void; private readonly limits: { perWallet: number; perIp: number; global: number };
+  private readonly pollMs: number; private readonly pollTries: number;
+  private balCache: { at: number; ttl: number; value: { usdc: number; sol: number } | null } | null = null;
+  private balFlight: Promise<{ usdc: number; sol: number } | null> | null = null;
+  private emptyLogged = false;
+
+  constructor(o: FaucetOpts) {
+    this.chain = o.chain; this.path = o.storePath; this.now = o.now ?? Date.now; this.log = o.log ?? (() => {});
+    this.limits = o.limits ?? LIMITS; this.pollMs = o.pollMs ?? 1500; this.pollTries = o.pollTries ?? 20;
+    this.records = this.load();
+  }
+
+  private load(): ClaimRecord[] {
+    if (!existsSync(this.path)) return [];
+    // A file we cannot parse stops the faucet: overwriting it would forget who has been paid.
+    let j: any;
+    try { j = JSON.parse(readFileSync(this.path, "utf8")); } catch { throw new Error("faucet claims file is unreadable; refusing to start (fix or remove it by hand)"); }
+    if (!j || !Array.isArray(j.claims)) throw new Error("faucet claims file has an unexpected shape; refusing to start");
+    return j.claims;
+  }
+
+  /** Atomic: write a temp file in the same directory, fsync, rename over the real one. */
+  private save(): void {
+    const cutoff = utcDay(this.now() - KEEP_DAYS * 86_400_000);
+    this.records = this.records.filter((r) => r.day >= cutoff || r.status === "pending");
+    mkdirSync(dirname(this.path), { recursive: true });
+    const tmp = join(dirname(this.path), `.claims.${process.pid}.tmp`);
+    writeFileSync(tmp, JSON.stringify({ claims: this.records }));
+    const fd = openSync(tmp, "r"); try { fsyncSync(fd); } finally { closeSync(fd); }
+    renameSync(tmp, this.path);
+  }
+
+  private async withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => {}).then(fn);
+    const tail = run.catch(() => {});
+    this.locks.set(key, tail);
+    try { return await run; } finally { if (this.locks.get(key) === tail) this.locks.delete(key); }
+  }
+
+  private live(day: string) { return this.records.filter((r) => r.day === day && r.status !== "failed"); }
+  private checkLimits(wallet: string, ip: string, day: string): void {
+    const l = this.live(day);
+    if (l.filter((r) => r.wallet === wallet).length >= this.limits.perWallet) throw new FaucetError("already_claimed");
+    if (l.filter((r) => r.ip === ip).length >= this.limits.perIp) throw new FaucetError("ip_limit");
+    if (l.length >= this.limits.global) throw new FaucetError("global_limit");
+  }
+
+  async claim(req: ClaimRequest): Promise<{ ok: true; usdc: number; sol: number; signature: string }> {
+    const { wallet, day, signature } = req;
+    const ip = typeof req.ip === "string" ? ipKey(req.ip) : req.ip;
+    if (typeof wallet !== "string" || wallet.length > 44 || typeof day !== "string" || !DAY_RE.test(day) || typeof signature !== "string" || signature.length > 100
+      || Buffer.from(signature, "base64").length !== 64) throw new FaucetError("bad_request");
+    try { if (new PublicKey(wallet).toBase58() !== wallet) throw 0; } catch { throw new FaucetError("bad_request"); }
+    if (!dayAcceptable(day, this.now())) throw new FaucetError("wrong_day");
+    if (!verifyClaim(wallet, day, signature)) throw new FaucetError("bad_signature");
+
+    return this.withLock(wallet, async () => {
+      const today = utcDay(this.now()); // quota day: the server's UTC date, whichever acceptable day was signed
+      for (const r of this.live(today).filter((x) => x.wallet === wallet && x.status === "pending")) await this.settle(r);
+      if (this.live(today).some((x) => x.wallet === wallet && x.status === "pending")) throw new FaucetError("pending");
+      this.checkLimits(wallet, ip, today);
+      const bal = await this.chain.balances();
+      if (!(bal.usdc >= CLAIM_USDC) || !(bal.sol >= CLAIM_SOL + SOL_RESERVE)) {
+        if (!this.emptyLogged) { this.emptyLogged = true; this.log("faucet: empty (not enough test USDC or SOL for a claim); claims are refused until it is refilled"); }
+        throw new FaucetError("faucet_empty");
+      }
+      this.emptyLogged = false;
+      let p: PreparedPayout;
+      try { p = await this.chain.prepare(wallet); } catch { this.log("faucet: could not build the payout"); throw new FaucetError("send_failed"); }
+      // No await between this re-check and the pending record, so concurrent claims for other wallets cannot overshoot the IP/global caps.
+      this.checkLimits(wallet, ip, today);
+      const rec: ClaimRecord = { wallet, day: today, ip, status: "pending", usdcSig: p.signature, solSig: p.signature, raw: p.raw, lastValidBlockHeight: p.lastValidBlockHeight };
+      this.records.push(rec);
+      this.save();
+      try { await this.chain.broadcast(p.raw); } catch { this.log(`faucet: broadcast failed for ${short(wallet)}, checking the chain`); }
+      for (let i = 0; i < this.pollTries; i++) {
+        const s = await this.chain.status(p.signature, p.lastValidBlockHeight).catch((): ChainStatus => "pending");
+        if (s === "confirmed") { this.finish(rec, "sent"); this.log(`faucet: paid ${short(wallet)}`); return { ok: true as const, usdc: CLAIM_USDC, sol: CLAIM_SOL, signature: p.signature }; }
+        if (s === "failed" || s === "expired") { this.finish(rec, "failed"); throw new FaucetError("send_failed"); }
+        await new Promise((r) => setTimeout(r, this.pollMs));
+      }
+      throw new FaucetError("pending"); // stays pending on disk; settled by the next claim, reconcile() or a restart
+    });
+  }
+
+  private finish(rec: ClaimRecord, status: "sent" | "failed"): void {
+    rec.status = status;
+    delete rec.raw; delete rec.lastValidBlockHeight;
+    if (status === "failed") { delete rec.usdcSig; delete rec.solSig; }
+    this.save();
+  }
+
+  /** Settles one pending record from what the chain says about its signature. */
+  private async settle(rec: ClaimRecord): Promise<void> {
+    if (rec.status !== "pending") return;
+    const sig = rec.usdcSig;
+    if (!sig) { this.finish(rec, "failed"); return; }
+    const s = await this.chain.status(sig, rec.lastValidBlockHeight ?? 0).catch((): ChainStatus => "pending");
+    if (s === "confirmed") { this.finish(rec, "sent"); this.log(`faucet: reconciled ${short(rec.wallet)} as sent`); }
+    else if (s === "failed" || s === "expired") { this.finish(rec, "failed"); this.log(`faucet: reconciled ${short(rec.wallet)} as not paid`); }
+    else if (rec.raw) {
+      await this.chain.broadcast(rec.raw).catch(() => {}); // same signed transaction, never a new one
+      const s2 = await this.chain.status(sig, rec.lastValidBlockHeight ?? 0).catch((): ChainStatus => "pending");
+      if (s2 === "confirmed") { this.finish(rec, "sent"); this.log(`faucet: reconciled ${short(rec.wallet)} as sent`); }
+    }
+  }
+
+  /** Settle every pending record (startup and periodic). */
+  async reconcile(): Promise<void> {
+    for (const r of this.records.filter((x) => x.status === "pending")) await this.withLock(r.wallet, () => this.settle(r));
+  }
+
+  /** Balances for `status()`: one shared in-flight fetch, then served from memory for STATUS_TTL_MS (STATUS_FAIL_TTL_MS after a failed fetch). */
+  private cachedBalances(): Promise<{ usdc: number; sol: number } | null> {
+    const c = this.balCache;
+    if (c && this.now() - c.at < c.ttl) return Promise.resolve(c.value);
+    if (this.balFlight) return this.balFlight;
+    const p = this.chain.balances().then((v): { usdc: number; sol: number } | null => v, () => null).then((value) => {
+      this.balCache = { at: this.now(), ttl: value ? STATUS_TTL_MS : STATUS_FAIL_TTL_MS, value };
+      return value;
+    }).finally(() => { this.balFlight = null; });
+    this.balFlight = p;
+    return p;
+  }
+
+  async status(): Promise<{ remainingToday: number; faucetUsdc: number | null; faucetSol: number | null }> {
+    const used = this.live(utcDay(this.now())).length;
+    const b = await this.cachedBalances();
+    return { remainingToday: Math.max(0, this.limits.global - used), faucetUsdc: b ? b.usdc : null, faucetSol: b ? b.sol : null };
+  }
+}

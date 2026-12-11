@@ -1,0 +1,2425 @@
+{
+  "address": "ELWP3hF8aae8fkdDrA8bzG22U6bK27WoAfYa2orEV2pF",
+  "metadata": {
+    "name": "ringside_zk_perps",
+    "version": "0.1.0",
+    "spec": "0.1.0"
+  },
+  "instructions": [
+    {
+      "name": "close_account",
+      "docs": [
+        "Owner only: closes a `Done` account and returns its rent to the owner (the `account_id` can be reused)."
+      ],
+      "discriminator": [
+        125,
+        255,
+        149,
+        14,
+        110,
+        34,
+        72,
+        24
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "account.market",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "owner"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "crank_funding",
+      "docs": [
+        "Permissionless: `funding_index += rate_per_hour * dt / 3600` (rate capped at the maximum).",
+        "The index never decreases. Sub-unit remainders are kept by not moving the clock for a zero step."
+      ],
+      "discriminator": [
+        83,
+        30,
+        120,
+        80,
+        177,
+        60,
+        27,
+        119
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "fill_close",
+      "docs": [
+        "Permissionless, after the fill delay: records the close mark and the (freshly accrued) funding",
+        "index. The position stops counting toward open interest; its tier stays escrowed until `settle`."
+      ],
+      "discriminator": [
+        62,
+        193,
+        229,
+        146,
+        145,
+        197,
+        229,
+        57
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "fill_open",
+      "docs": [
+        "Permissionless, inside the fill window `[request + fill_delay, request + fill_delay + open_window]`.",
+        "Opens at the current mark if it is inside the proven band and range and the parameters are",
+        "unchanged; otherwise refunds the full escrow and marks `Done`. After the window (with a usable",
+        "price) the position is not opened: the collateral is refunded and the open fee goes to insurance,",
+        "so a request is not a free option on the entry time. A stale or not-newer price keeps returning",
+        "the full tier once the stale deadline passes."
+      ],
+      "discriminator": [
+        164,
+        168,
+        142,
+        126,
+        207,
+        188,
+        57,
+        253
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "owner_usdc",
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "forfeit",
+      "docs": [
+        "Permissionless forced close of an open or closing (`PendingClose`) position that stayed out of range (or expired) for `grace_slots`.",
+        "Same bookkeeping as `fill_close` at the current mark; the owner keeps the right to claim (with the",
+        "penalty) until the claim window ends. The keeper is paid `keeper_reward` (or what insurance holds)."
+      ],
+      "discriminator": [
+        80,
+        154,
+        237,
+        158,
+        244,
+        198,
+        154,
+        9
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "keeper_usdc",
+          "docs": [
+            "The keeper's reward wallet (any token account of the market's mint except the vault itself, which",
+            "would debit insurance without moving funds)."
+          ],
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "init_market",
+      "discriminator": [
+        33,
+        253,
+        15,
+        116,
+        89,
+        25,
+        127,
+        236
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "admin",
+          "docs": [
+            "The program's upgrade authority. It co-signs every new market, so nobody else can take a market id",
+            "(the market address depends on the id alone). It may be the same key as `authority`."
+          ],
+          "signer": true
+        },
+        {
+          "name": "program_data",
+          "docs": [
+            "This program's ProgramData account, which the upgradeable loader keeps at the PDA of the program id",
+            "and which names the upgrade authority. If it names anyone but `admin`, the whole instruction fails and no market is created."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  198,
+                  39,
+                  47,
+                  132,
+                  78,
+                  62,
+                  185,
+                  98,
+                  56,
+                  206,
+                  199,
+                  1,
+                  42,
+                  144,
+                  176,
+                  60,
+                  246,
+                  208,
+                  94,
+                  33,
+                  70,
+                  11,
+                  62,
+                  202,
+                  54,
+                  192,
+                  14,
+                  229,
+                  75,
+                  247,
+                  82,
+                  168
+                ]
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                2,
+                168,
+                246,
+                145,
+                78,
+                136,
+                161,
+                176,
+                226,
+                16,
+                21,
+                62,
+                247,
+                99,
+                174,
+                43,
+                0,
+                194,
+                185,
+                61,
+                22,
+                193,
+                36,
+                210,
+                192,
+                83,
+                122,
+                16,
+                4,
+                128,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "arg",
+                "path": "id"
+              }
+            ]
+          }
+        },
+        {
+          "name": "usdc_mint"
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "id",
+          "type": "u32"
+        },
+        {
+          "name": "params",
+          "type": {
+            "defined": {
+              "name": "MarketParams"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "lp_deposit",
+      "discriminator": [
+        27,
+        77,
+        210,
+        69,
+        12,
+        43,
+        148,
+        16
+      ],
+      "accounts": [
+        {
+          "name": "depositor",
+          "signer": true
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "depositor_usdc",
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "lp_withdraw",
+      "docs": [
+        "Authority only while `public_lp == false`. Leaves `lp_capital >= reserve`."
+      ],
+      "discriminator": [
+        205,
+        206,
+        130,
+        170,
+        173,
+        51,
+        11,
+        169
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "destination",
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "mark_out_of_range",
+      "docs": [
+        "Permissionless. Starts the grace clock when an open (or closing) position is out of range (mark below `lo` or",
+        "above `hi`, or the range has expired) and resets it when it is back in range and unexpired.",
+        "Marking an already-started clock changes nothing."
+      ],
+      "discriminator": [
+        156,
+        35,
+        116,
+        122,
+        78,
+        224,
+        217,
+        82
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "refresh",
+      "docs": [
+        "Owner only. Proves the position stays healthy over a new range around the current mark, then",
+        "moves the range and resets the expiry. The proof binds `seq`, which is then incremented, so a",
+        "refresh proof cannot be replayed. It is made under the position's own snapshotted terms (maintenance",
+        "margin, range grid, lifetime, `params_version`), so a later `set_params` does not affect it.",
+        "",
+        "`i_proof` is the funding index the proof was made for (public input `Inow`). It may lag the on-chain",
+        "index by at most `slack = max_rate_per_hour * refresh_slack_secs / 3600`, and the proof's `Fmax` is",
+        "the position's headroom plus that slack, so the funding that accrues between proving and landing",
+        "(including other people's cranks) is budgeted and cannot spoil the proof."
+      ],
+      "discriminator": [
+        170,
+        155,
+        22,
+        254,
+        147,
+        181,
+        49,
+        161
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true,
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "lo",
+          "type": "u128"
+        },
+        {
+          "name": "hi",
+          "type": "u128"
+        },
+        {
+          "name": "i_proof",
+          "type": "u128"
+        },
+        {
+          "name": "proof",
+          "type": {
+            "defined": {
+              "name": "ZkProof"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "request_close",
+      "docs": [
+        "Owner only: asks to close. A keeper fills it after the fill delay at the then-current mark."
+      ],
+      "discriminator": [
+        82,
+        168,
+        167,
+        86,
+        14,
+        15,
+        199,
+        180
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true,
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "market",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "request_open",
+      "docs": [
+        "The owner escrows `tiers[tier_index]` and submits an open proof. Nothing is opened yet: a keeper",
+        "fills it after `fill_delay_slots`, at the then-current mark, only if that mark is still inside the",
+        "proven band and range (otherwise `fill_open` refunds)."
+      ],
+      "discriminator": [
+        10,
+        8,
+        231,
+        216,
+        47,
+        200,
+        86,
+        213
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          }
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "owner"
+              },
+              {
+                "kind": "arg",
+                "path": "account_id"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "owner_usdc",
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "account_id",
+          "type": "u64"
+        },
+        {
+          "name": "commitment",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "tier_index",
+          "type": "u8"
+        },
+        {
+          "name": "band_lo",
+          "type": "u128"
+        },
+        {
+          "name": "band_hi",
+          "type": "u128"
+        },
+        {
+          "name": "lo",
+          "type": "u128"
+        },
+        {
+          "name": "hi",
+          "type": "u128"
+        },
+        {
+          "name": "proof",
+          "type": {
+            "defined": {
+              "name": "ZkProof"
+            }
+          }
+        },
+        {
+          "name": "memo",
+          "type": {
+            "array": [
+              "u8",
+              64
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "set_mark",
+      "docs": [
+        "Sets the stored mark of an Authority-priced market. Devnet builds only."
+      ],
+      "discriminator": [
+        215,
+        141,
+        57,
+        134,
+        55,
+        164,
+        127,
+        55
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true,
+          "relations": [
+            "market"
+          ]
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "mark_q64",
+          "type": "u128"
+        }
+      ]
+    },
+    {
+      "name": "set_params",
+      "docs": [
+        "Replaces the parameters and bumps `params_version`, which invalidates every outstanding open request.",
+        "Live positions keep the risk and exit terms they opened under; new terms apply to new positions only."
+      ],
+      "discriminator": [
+        27,
+        234,
+        178,
+        52,
+        147,
+        2,
+        187,
+        141
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true,
+          "relations": [
+            "market"
+          ]
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "params",
+          "type": {
+            "defined": {
+              "name": "MarketParams"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "settle",
+      "docs": [
+        "Owner only. `p` is the proven payout before the close fee; the proof binds it together with the",
+        "commitment, entry, close mark, funding snapshot and close index, the account, owner, destination",
+        "wallet, `seq` and `params_version`. Pays `p - close_fee` (never below 0) to `dest`."
+      ],
+      "discriminator": [
+        175,
+        42,
+        185,
+        87,
+        144,
+        131,
+        102,
+        212
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true,
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "dest",
+          "docs": [
+            "The payout wallet: a token account of the market's mint owned by the account's owner; bound into the proof."
+          ],
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": [
+        {
+          "name": "p",
+          "type": "u64"
+        },
+        {
+          "name": "proof",
+          "type": {
+            "defined": {
+              "name": "ZkProof"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "sweep_unclaimed",
+      "docs": [
+        "Permissionless, once the owner's window is over: the claim window of a forfeited position, or the",
+        "settle window of a closed one nobody settled (a losing proof pays nothing, so it may never come).",
+        "The unclaimed collateral goes to LP capital, the liability is released and the account is done",
+        "(a second sweep fails on the status)."
+      ],
+      "discriminator": [
+        64,
+        168,
+        221,
+        224,
+        42,
+        216,
+        138,
+        144
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    }
+  ],
+  "accounts": [
+    {
+      "name": "ZkAccount",
+      "discriminator": [
+        30,
+        145,
+        153,
+        202,
+        47,
+        201,
+        8,
+        132
+      ]
+    },
+    {
+      "name": "ZkMarket",
+      "discriminator": [
+        98,
+        52,
+        191,
+        43,
+        36,
+        38,
+        159,
+        251
+      ]
+    }
+  ],
+  "events": [
+    {
+      "name": "PrivateOk",
+      "discriminator": [
+        97,
+        85,
+        70,
+        108,
+        211,
+        14,
+        58,
+        89
+      ]
+    }
+  ],
+  "errors": [
+    {
+      "code": 6000,
+      "name": "BadProof",
+      "msg": "proof does not verify"
+    },
+    {
+      "code": 6001,
+      "name": "BadParams",
+      "msg": "parameter out of range"
+    },
+    {
+      "code": 6002,
+      "name": "Unauthorized",
+      "msg": "not the market authority"
+    },
+    {
+      "code": 6003,
+      "name": "NotAuthorityPriced",
+      "msg": "this market is not priced by the authority"
+    },
+    {
+      "code": 6004,
+      "name": "DevnetOnly",
+      "msg": "set_mark is only available in devnet builds"
+    },
+    {
+      "code": 6005,
+      "name": "BadMark",
+      "msg": "mark out of range"
+    },
+    {
+      "code": 6006,
+      "name": "StaleMark",
+      "msg": "mark is stale"
+    },
+    {
+      "code": 6007,
+      "name": "BadPriceAccount",
+      "msg": "price account missing, wrong key or wrong owner"
+    },
+    {
+      "code": 6008,
+      "name": "BelowReserve",
+      "msg": "withdrawal would leave LP capital below the payout reserve"
+    },
+    {
+      "code": 6009,
+      "name": "ZeroAmount",
+      "msg": "amount must be positive"
+    },
+    {
+      "code": 6010,
+      "name": "Overflow",
+      "msg": "arithmetic overflow"
+    },
+    {
+      "code": 6011,
+      "name": "FundingOverflow",
+      "msg": "funding index out of range"
+    },
+    {
+      "code": 6012,
+      "name": "BadRange",
+      "msg": "range is not on the market's width grid around the current mark"
+    },
+    {
+      "code": 6013,
+      "name": "BadBand",
+      "msg": "price band must contain the current mark"
+    },
+    {
+      "code": 6014,
+      "name": "BadTier",
+      "msg": "tier index out of range"
+    },
+    {
+      "code": 6015,
+      "name": "OiCapReached",
+      "msg": "open interest cap reached"
+    },
+    {
+      "code": 6016,
+      "name": "WrongStatus",
+      "msg": "account is not in the right status"
+    },
+    {
+      "code": 6017,
+      "name": "FillTooEarly",
+      "msg": "fill delay has not passed"
+    },
+    {
+      "code": 6018,
+      "name": "NotOutOfRange",
+      "msg": "the position is in range and unexpired, or its out-of-range clock is not running"
+    },
+    {
+      "code": 6019,
+      "name": "GraceNotElapsed",
+      "msg": "the grace period has not elapsed"
+    },
+    {
+      "code": 6020,
+      "name": "ClaimWindowClosed",
+      "msg": "the claim window for this forfeited position is over"
+    },
+    {
+      "code": 6021,
+      "name": "ClaimWindowOpen",
+      "msg": "the claim window is still open"
+    },
+    {
+      "code": 6022,
+      "name": "PriceSourceImmutable",
+      "msg": "the price source cannot be changed after the market is created"
+    },
+    {
+      "code": 6023,
+      "name": "RateRaiseWithOpenPositions",
+      "msg": "max_rate_per_hour cannot be raised while positions are open"
+    },
+    {
+      "code": 6024,
+      "name": "PriceNotNewer",
+      "msg": "the price was observed before the request; wait for a newer one"
+    },
+    {
+      "code": 6025,
+      "name": "ProofIndexOutOfSlack",
+      "msg": "the funding index the proof was made for is ahead of, or too far behind, the current one"
+    },
+    {
+      "code": 6026,
+      "name": "KeeperIsVault",
+      "msg": "the keeper reward wallet cannot be the vault"
+    },
+    {
+      "code": 6027,
+      "name": "NotUpgradeAuthority",
+      "msg": "only the program's upgrade authority may create a market"
+    }
+  ],
+  "types": [
+    {
+      "name": "MarketParams",
+      "docs": [
+        "The settable part of a market (`init_market`, `set_params`)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "price_source",
+            "type": {
+              "defined": {
+                "name": "PriceSource"
+              }
+            }
+          },
+          {
+            "name": "max_mark_age_slots",
+            "type": "u64"
+          },
+          {
+            "name": "rate_per_hour",
+            "type": "u128"
+          },
+          {
+            "name": "max_rate_per_hour",
+            "type": "u128"
+          },
+          {
+            "name": "range_lifetime_secs",
+            "type": "i64"
+          },
+          {
+            "name": "range_widths_bps",
+            "type": {
+              "array": [
+                "u16",
+                3
+              ]
+            }
+          },
+          {
+            "name": "grace_slots",
+            "type": "u64"
+          },
+          {
+            "name": "fill_delay_slots",
+            "type": "u64"
+          },
+          {
+            "name": "claim_window_secs",
+            "type": "i64"
+          },
+          {
+            "name": "settle_window_secs",
+            "docs": [
+              "How long after a clean close the owner can still `settle` before anyone may sweep the escrow to the LP."
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "band_bps",
+            "docs": [
+              "The public price band around the mark at request: `[mark*(1e4-band_bps)/1e4, mark*(1e4+band_bps)/1e4]`."
+            ],
+            "type": "u16"
+          },
+          {
+            "name": "maint_bps",
+            "type": "u16"
+          },
+          {
+            "name": "max_lev",
+            "type": "u16"
+          },
+          {
+            "name": "max_notional",
+            "type": "u64"
+          },
+          {
+            "name": "max_payout_mult",
+            "type": "u16"
+          },
+          {
+            "name": "tiers",
+            "type": {
+              "array": [
+                "u64",
+                3
+              ]
+            }
+          },
+          {
+            "name": "open_fee",
+            "type": "u64"
+          },
+          {
+            "name": "close_fee",
+            "type": "u64"
+          },
+          {
+            "name": "keeper_reward",
+            "type": "u64"
+          },
+          {
+            "name": "forfeit_penalty_bps",
+            "type": "u16"
+          },
+          {
+            "name": "min_private_positions",
+            "type": "u32"
+          },
+          {
+            "name": "oi_insurance_mult_bps",
+            "type": "u16"
+          },
+          {
+            "name": "refresh_slack_secs",
+            "docs": [
+              "Index headroom (seconds of the maximum rate) a refresh proof may lag the on-chain funding index by."
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "open_window_slots",
+            "docs": [
+              "Slots after the earliest fill slot during which a pending open can still be filled."
+            ],
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PriceSource",
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "PerpsMarket",
+            "fields": [
+              "pubkey"
+            ]
+          },
+          {
+            "name": "Authority"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PrivateOk",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "open_accounts",
+            "type": "u32"
+          },
+          {
+            "name": "private_ok",
+            "type": "bool"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Status",
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "PendingOpen"
+          },
+          {
+            "name": "Open"
+          },
+          {
+            "name": "PendingClose"
+          },
+          {
+            "name": "Closed"
+          },
+          {
+            "name": "Forfeited"
+          },
+          {
+            "name": "Done"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ZkAccount",
+      "docs": [
+        "One private position. Side, size and entry are never stored, only the commitment to them."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "account_id",
+            "docs": [
+              "Account number in the PDA seeds (`[\"zkacct\", market, owner, account_id u64 le]`)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "commitment",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "memo",
+            "docs": [
+              "Opaque 64 bytes the owner's device wrote at request (nonce ‖ AEAD ciphertext ‖ tag) so it can recover",
+              "the position from chain alone. Stored verbatim; never interpreted or changed by any instruction."
+            ],
+            "type": {
+              "array": [
+                "u8",
+                64
+              ]
+            }
+          },
+          {
+            "name": "tier_index",
+            "type": "u8"
+          },
+          {
+            "name": "collateral",
+            "docs": [
+              "Micro-USDC after the open fee (the proof's public `C`)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "open_fee_paid",
+            "docs": [
+              "The open fee paid at request (the market's fee can change before the fill; a refund returns this)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "params_version",
+            "docs": [
+              "`params_version` the open proof was made under; a fill under other parameters refunds."
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "max_payout_mult",
+            "docs": [
+              "The payout cap multiple in force when the position opened (snapshotted at `fill_open`, never",
+              "changed by `refresh`); settle binds this, so later `set_params` cannot cut a winner's payout."
+            ],
+            "type": "u16"
+          },
+          {
+            "name": "close_fee",
+            "docs": [
+              "Exit terms snapshotted at `fill_open` (never changed by `refresh` or `set_params`): the close fee,",
+              "forfeit penalty, claim window and grace period this position lives under."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "forfeit_penalty_bps",
+            "type": "u16"
+          },
+          {
+            "name": "claim_window_secs",
+            "type": "i64"
+          },
+          {
+            "name": "settle_window_secs",
+            "type": "i64"
+          },
+          {
+            "name": "grace_slots",
+            "type": "u64"
+          },
+          {
+            "name": "maint_bps",
+            "docs": [
+              "Risk terms snapshotted at `fill_open` (never changed by `set_params`): `refresh` proves under these,",
+              "so a parameter change cannot make a live position unprovable or forfeitable."
+            ],
+            "type": "u16"
+          },
+          {
+            "name": "range_widths_bps",
+            "type": {
+              "array": [
+                "u16",
+                3
+              ]
+            }
+          },
+          {
+            "name": "range_lifetime_secs",
+            "type": "i64"
+          },
+          {
+            "name": "refresh_slack_secs",
+            "type": "i64"
+          },
+          {
+            "name": "entry_q64",
+            "type": "u128"
+          },
+          {
+            "name": "funding_snapshot",
+            "type": "u128"
+          },
+          {
+            "name": "lo",
+            "type": "u128"
+          },
+          {
+            "name": "hi",
+            "type": "u128"
+          },
+          {
+            "name": "range_expiry",
+            "type": "i64"
+          },
+          {
+            "name": "out_of_range_since",
+            "docs": [
+              "0 = in range."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "oor_price_slot",
+            "docs": [
+              "Price-source slot of the last out-of-range observation (`mark_out_of_range`); `forfeit` needs the",
+              "observation to be continuous (no gap longer than `max_mark_age_slots`)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "seq",
+            "type": "u64"
+          },
+          {
+            "name": "status",
+            "type": {
+              "defined": {
+                "name": "Status"
+              }
+            }
+          },
+          {
+            "name": "band_lo",
+            "type": "u128"
+          },
+          {
+            "name": "band_hi",
+            "type": "u128"
+          },
+          {
+            "name": "request_slot",
+            "type": "u64"
+          },
+          {
+            "name": "close_mark_q64",
+            "type": "u128"
+          },
+          {
+            "name": "close_index",
+            "type": "u128"
+          },
+          {
+            "name": "closed_ts",
+            "type": "i64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ZkMarket",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "id",
+            "docs": [
+              "Market number in the PDA seeds (`[\"zkmarket\", id u32 le]`)."
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "authority",
+            "type": "pubkey"
+          },
+          {
+            "name": "usdc_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "price_source",
+            "type": {
+              "defined": {
+                "name": "PriceSource"
+              }
+            }
+          },
+          {
+            "name": "mark_q64",
+            "docs": [
+              "Authority-source mark (Q64) and the slot `set_mark` stored it."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "mark_slot",
+            "type": "u64"
+          },
+          {
+            "name": "max_mark_age_slots",
+            "type": "u64"
+          },
+          {
+            "name": "funding_index",
+            "docs": [
+              "Cumulative borrow-fee index, `FUNDING_SCALE = 1e12`, non-decreasing, `< 2^80`."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "last_funding_ts",
+            "type": "i64"
+          },
+          {
+            "name": "rate_per_hour",
+            "type": "u128"
+          },
+          {
+            "name": "max_rate_per_hour",
+            "type": "u128"
+          },
+          {
+            "name": "range_lifetime_secs",
+            "type": "i64"
+          },
+          {
+            "name": "range_widths_bps",
+            "type": {
+              "array": [
+                "u16",
+                3
+              ]
+            }
+          },
+          {
+            "name": "grace_slots",
+            "type": "u64"
+          },
+          {
+            "name": "fill_delay_slots",
+            "type": "u64"
+          },
+          {
+            "name": "claim_window_secs",
+            "type": "i64"
+          },
+          {
+            "name": "settle_window_secs",
+            "type": "i64"
+          },
+          {
+            "name": "band_bps",
+            "type": "u16"
+          },
+          {
+            "name": "maint_bps",
+            "type": "u16"
+          },
+          {
+            "name": "max_lev",
+            "type": "u16"
+          },
+          {
+            "name": "max_notional",
+            "type": "u64"
+          },
+          {
+            "name": "max_payout_mult",
+            "type": "u16"
+          },
+          {
+            "name": "tiers",
+            "type": {
+              "array": [
+                "u64",
+                3
+              ]
+            }
+          },
+          {
+            "name": "open_fee",
+            "type": "u64"
+          },
+          {
+            "name": "close_fee",
+            "type": "u64"
+          },
+          {
+            "name": "keeper_reward",
+            "type": "u64"
+          },
+          {
+            "name": "forfeit_penalty_bps",
+            "type": "u16"
+          },
+          {
+            "name": "lp_capital",
+            "type": "u64"
+          },
+          {
+            "name": "insurance",
+            "type": "u64"
+          },
+          {
+            "name": "open_accounts",
+            "docs": [
+              "Accounts counted for `private_ok`: status `Open` or `PendingClose` (decremented at `fill_close` and",
+              "`forfeit`; `PrivateOk` is emitted on every change)."
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "liable_accounts",
+            "docs": [
+              "Accounts holding an unsettled escrow (every status except `Done`); sizes the payout reserve (Ruling R4)."
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "liable_payout_total",
+            "docs": [
+              "Sum over non-Done accounts of `tier x the account's own max_payout_mult` (Ruling R6): the exact",
+              "amount the LP must keep for payouts, immune to later `set_params`."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "liable_tier_total",
+            "docs": [
+              "Sum over non-Done accounts of their tier: the OI cap bounds `liable_tier_total x max_lev`."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "min_private_positions",
+            "type": "u32"
+          },
+          {
+            "name": "oi_insurance_mult_bps",
+            "type": "u16"
+          },
+          {
+            "name": "refresh_slack_secs",
+            "type": "i64"
+          },
+          {
+            "name": "open_window_slots",
+            "type": "u64"
+          },
+          {
+            "name": "params_version",
+            "docs": [
+              "Bumped by every `set_params`; bound into every proof so old proofs die with old parameters."
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "public_lp",
+            "docs": [
+              "While false only the authority may move LP capital."
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ZkProof",
+      "docs": [
+        "A Groth16 proof in `groth16-solana` layout: `a` is already negated, big-endian affine coordinates."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "a",
+            "type": {
+              "array": [
+                "u8",
+                64
+              ]
+            }
+          },
+          {
+            "name": "b",
+            "type": {
+              "array": [
+                "u8",
+                128
+              ]
+            }
+          },
+          {
+            "name": "c",
+            "type": {
+              "array": [
+                "u8",
+                64
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

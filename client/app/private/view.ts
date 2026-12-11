@@ -1,0 +1,347 @@
+/** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
+import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel } from "./copy";
+import { lateClaim, leverageCap, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
+import { isMemecoin } from "../../src/zk/page/markets";
+import { isPublic, myPublic, parseThesisForm, type FeedPosition, type SocialState } from "../../src/zk/page/social";
+
+type Child = Node | string | null | false | undefined;
+function h(tag: string, attrs: Record<string, unknown> | null, ...kids: Child[]): HTMLElement {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs ?? {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "class") e.className = String(v);
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v as EventListener);
+    else if (k === "disabled" || k === "value") (e as unknown as Record<string, unknown>)[k] = v;
+    else e.setAttribute(k, v === true ? "" : String(v));
+  }
+  for (const c of kids) if (c !== null && c !== undefined && c !== false) e.append(c instanceof Node ? c : String(c));
+  return e;
+}
+
+export interface Handlers {
+  connect(): void;
+  disconnect(): void;
+  signIn(): void;
+  form(patch: Partial<State["form"]>): void;
+  open(): void;
+  /** Opens an in-page confirmation. Nothing is sent until the confirm button calls `close` or `settle`. */
+  askConfirm(kind: "close" | "claim-late", account: string): void;
+  cancelConfirm(): void;
+  /** Only ever called from the in-page confirm button. */
+  close(account: string): void;
+  refresh(account: string): void;
+  settle(account: string): void;
+  reclaim(account: string): void;
+  /** Social (all optional features of the pilot): see src/zk/page/social.ts. */
+  socialSignIn(): void;
+  setShowPnl(on: boolean): void;
+  askReveal(account: string): void;
+  cancelReveal(): void;
+  /** Only ever called from the in-page confirm button. */
+  confirmReveal(account: string): void;
+  /** The market picker. */
+  selectMarket(id: number): void;
+  /** Asks the faucet for today's devnet USDC and SOL (the wallet signs a free message). */
+  claimFaucet(): void;
+  postThesis(body: { coin: string; text: string; target?: number; invalidation?: number; account?: string }): void;
+}
+
+/** What the social sections need beyond the page state. `enabled` is false when no social service is configured. */
+export interface SocialView { enabled: boolean; state: SocialState; coin: string }
+
+/** What the faucet card needs. `enabled` is false when the faucet is switched off for this build; `remaining` is claims left today, null if unknown. */
+export interface FaucetView { enabled: boolean; remaining: number | null; busy: boolean; notice: string | null; error: string | null }
+
+const usd = (q: bigint): string => {
+  const v = Number((q * 1_000_000n) >> 64n) / 1_000_000;
+  return v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: v < 1 ? 6 : 2 });
+};
+const row = (k: string, v: string, cls = "") => h("div", null, h("span", { class: "muted" }, k), h("span", { class: cls }, v));
+const section = (id: string, root: HTMLElement) => root.querySelector<HTMLElement>(`#${id}`) ?? root.appendChild(h("div", { id }));
+
+export function mount(root: HTMLElement) {
+  const keys = new Map<string, string>();
+  const paint = (id: string, key: string, build: () => Node[], skip = false) => {
+    const box = section(id, root);
+    if (skip || keys.get(id) === key) return;
+    keys.set(id, key);
+    box.replaceChildren(...build());
+    box.style.display = "grid";
+    box.style.gap = "16px";
+  };
+
+  return function render(s: State, hd: Handlers, walletLabel: string, soc: SocialView, fc: FaucetView) {
+    // header wallet button
+    const w = document.getElementById("wallet");
+    if (w) {
+      const k = `${s.step}|${s.address}`;
+      if (keys.get("wallet") !== k) {
+        keys.set("wallet", k);
+        w.replaceChildren(s.address
+          ? h("button", { onclick: hd.disconnect, "aria-label": "Disconnect wallet" }, `${shortAddr(s.address)} · disconnect`)
+          : h("button", { class: "primary", onclick: hd.connect, disabled: s.step === "unconfigured" || s.step === "connecting" }, s.step === "connecting" ? "Connecting…" : "Connect wallet"));
+      }
+    }
+
+    paint("banner", "b", () => [
+      h("section", { class: "card banner" },
+        h("p", null, h("b", null, COPY.banner)),
+        h("p", { class: "muted" }, COPY.keys),
+        h("ul", { class: "plain" }, ...COPY.publicList.map((t) => h("li", null, t))),
+        h("p", { class: "muted" }, COPY.lp),
+        h("p", { class: "muted" }, COPY.admin)),
+    ]);
+
+    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${walletLabel}`, () => {
+      const out: Node[] = [];
+      if (s.step === "unconfigured") out.push(h("section", { class: "card" }, h("h2", null, "Not configured"), h("p", null, COPY.notConfigured), s.missing.length ? h("p", { class: "muted" }, `Missing: ${s.missing.join(", ")}`) : null));
+      else if (s.step === "disconnected" || s.step === "connecting") out.push(h("section", { class: "card" }, h("h2", null, "Connect"), h("p", null, "Connect a Solana wallet on devnet to see or open private positions."), walletLabel ? h("p", { class: "muted" }, walletLabel) : null));
+      else if (s.step === "needs-signin" || s.step === "signing") out.push(h("section", { class: "card" }, h("h2", null, "Unlock your positions"), h("p", null, COPY.signIn), h("p", { class: "muted" }, COPY.keysMemory),
+        h("button", { class: "primary", onclick: hd.signIn, disabled: s.step === "signing" }, s.step === "signing" ? "Waiting for your wallet…" : "Sign in")));
+      else if (s.step === "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("h2", null, "This wallet can't hold private positions"), h("p", { class: "err" }, COPY.unstableWallet)));
+      else if (s.step === "scanning") out.push(h("section", { class: "card" }, h("p", null, "Looking for your positions on chain…")));
+      if (s.busy) out.push(h("section", { class: "card", role: "status" }, h("p", null, h("b", null, s.busy))));
+      if (s.error && s.step !== "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("p", { class: "err" }, s.error)));
+      return out;
+    });
+
+    // Faucet: only for a connected wallet (it signs a free message), and only when the build has one.
+    paint("faucet", JSON.stringify([fc, s.address]), () => {
+      if (!fc.enabled || !s.address) return [];
+      return [h("section", { class: "card", "aria-labelledby": "fc-h" },
+        h("h2", { id: "fc-h" }, "Devnet faucet"),
+        h("p", { class: "muted" }, COPY.faucetIntro),
+        fc.remaining !== null ? h("p", { class: "muted" }, `${fc.remaining} claim${fc.remaining === 1 ? "" : "s"} left today across all testers.`) : null,
+        fc.notice ? h("p", { role: "status" }, fc.notice) : null,
+        fc.error ? h("p", { class: "err", role: "alert" }, fc.error) : null,
+        h("button", { class: "primary", disabled: fc.busy || fc.remaining === 0, onclick: hd.claimFaucet }, fc.busy ? "Waiting for your wallet…" : "Get test USDC and SOL"))];
+    });
+
+    // Market picker: the listed markets, and the selected one's parameters. Positions of every market are listed further down.
+    const picked = s.markets.find((m) => m.id === s.marketId);
+    paint("markets", JSON.stringify([s.step, s.markets, s.marketId, s.busy, s.market ? [s.market.maxLev, s.market.maintBps, s.market.bandBps, s.market.rangeWidthsBps] : null]), () => {
+      if (s.step !== "ready" || !s.markets.length) return [];
+      const m = s.market;
+      return [h("section", { class: "card", "aria-labelledby": "mk-h" },
+        h("h2", { id: "mk-h" }, "Market"),
+        h("label", { for: "market" }, "Market"),
+        sel("market", s.markets.map((x): [string, string] => [String(x.id), x.coin]), String(s.marketId), (v) => hd.selectMarket(Number(v))),
+        m ? h("div", { class: "rows" },
+          row("Max leverage (market)", `${m.maxLev}x`),
+          row("Range widths", m.rangeWidthsBps.map((b) => `±${b / 100}%`).join(" · ")),
+          row("Maintenance margin", `${m.maintBps / 100}%`),
+          row("Price band at open", `±${m.bandBps / 100}%`),
+          row("Largest position", `${fmtUsdc(m.maxNotional)} USDC`)) : h("p", { class: "muted" }, "Reading this market from the chain…"),
+        picked && isMemecoin(picked.coin) ? h("p", { class: "muted" }, COPY.memecoin) : null)];
+    }, !!(document.activeElement && document.activeElement.id === "market" && keys.get("markets-sel") === String(s.marketId)));
+    keys.set("markets-sel", String(s.marketId));
+
+    const ready = s.step === "ready" && s.market !== null;
+    const o = openPreview(s);
+    paint("open", `${ready}|${s.marketId}|${JSON.stringify(s.form)}|${s.busy}|${s.market?.maxLev}|${s.market?.maintBps}|${s.market?.tiers.join()}|${s.market?.rangeWidthsBps.join()}|${s.market?.maxNotional}|${s.market?.openFee}|${s.market?.markQ64}|${s.market?.bandBps}|${s.market?.maxRatePerHour}`, () => {
+      if (!ready || !s.market) return [];
+      const m = s.market;
+      const f = s.form;
+      const cap = leverageCap(m, f.side, m.rangeWidthsBps[f.widthIndex], f.tierIndex);
+      return [h("section", { class: "card", "aria-labelledby": "open-h" },
+        h("h2", { id: "open-h" }, `Open a private ${picked?.coin ?? ""} position`.replace("  ", " ")),
+        h("div", { class: "seg", role: "group", "aria-label": "Side" },
+          h("button", { "aria-pressed": f.side === 0, onclick: () => hd.form({ side: 0 }) }, "Long"),
+          h("button", { "aria-pressed": f.side === 1, onclick: () => hd.form({ side: 1 }) }, "Short")),
+        h("label", { for: "tier" }, "Collateral tier (public)"),
+        sel("tier", m.tiers.map((t, i) => [String(i), `${fmtUsdc(t)} USDC`]), String(f.tierIndex), (v) => hd.form({ tierIndex: Number(v) })),
+        h("label", { for: "lev", id: "lev-label" }, `Leverage: ${f.leverage.toFixed(1)}x`),
+        // 0.1 steps up to the cap the circuit accepts for this market, side and range width (recomputed whenever any of them changes).
+        h("input", { id: "lev", type: "range", min: "0.1", max: String(Math.max(0.1, cap)), step: "0.1", disabled: cap <= 0, "aria-describedby": "lev-cap", oninput: (ev: Event) => { const l = document.getElementById("lev-label"); if (l) l.textContent = `Leverage: ${Number((ev.target as HTMLInputElement).value).toFixed(1)}x`; }, onchange: (ev: Event) => hd.form({ leverage: Number((ev.target as HTMLInputElement).value) }), value: String(f.leverage) }),
+        h("p", { id: "lev-cap", class: "muted" }, cap > 0 ? `Up to ${cap.toFixed(1)}x here (market limit ${m.maxLev}x). ${COPY.leverageCap}` : "No leverage is available at this range width and side. Pick a narrower range."),
+        h("label", { for: "width" }, "Range width (public, kept on every refresh)"),
+        sel("width", m.rangeWidthsBps.map((b, i) => [String(i), `±${b / 100}%`]), String(f.widthIndex), (v) => hd.form({ widthIndex: Number(v) })),
+        h("div", { class: "rows" },
+          row("Collateral after fee", `${fmtUsdc(o.C)} USDC`),
+          row("Size (private)", `${fmtUsdc(o.N)} USDC${o.capped ? " (capped)" : ""}`),
+          row("Open fee", `${fmtUsdc(m.openFee)} USDC`),
+          row("Close fee", `${fmtUsdc(m.closeFee)} USDC`)),
+        o.capped ? h("p", { class: "muted" }, "Size is capped at the market's maximum.") : null,
+        h("p", { class: "muted" }, COPY.proving),
+        h("button", { class: f.side === 0 ? "long" : "short", disabled: !o.ok || !!s.busy, onclick: hd.open }, `Open ${f.side === 0 ? "long" : "short"}`))];
+    });
+
+    // Positions: skip the rebuild while a button in this region has focus, so a tap is never lost to a poll.
+    const posBox = section("positions", root);
+    const active = document.activeElement;
+    // Opening or closing a confirmation is the user's own tap: rebuild even though the tapped button still has focus.
+    const ck = JSON.stringify([s.confirm, soc.state.confirm]);
+    const confirmChanged = keys.get("pos-confirm") !== ck;
+    keys.set("pos-confirm", ck);
+    const views = s.positions.map((p) => positionView(s, p));
+    const pkey = JSON.stringify([s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
+    paint("positions", pkey, () => {
+      if (s.step !== "ready") return [];
+      const out: Node[] = [h("h2", null, "Your positions")];
+      if (!views.length) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, "No positions on this wallet yet.")));
+      const byAccount = new Map(views.map((v) => [v.position.account, v]));
+      const groups = positionsByMarket(s);
+      for (const g of groups) {
+        if (groups.length > 1 || s.markets.length > 1) out.push(h("h3", null, `${g.coin} positions`));
+        for (const p of g.positions) out.push(card(s, byAccount.get(p.account)!, hd, soc, g.coin));
+      }
+      if (s.notYours.length) out.push(h("section", { class: "card" }, h("h3", null, `${s.notYours.length} not yours`), h("p", { class: "muted" }, COPY.notYours), h("p", { class: "muted" }, s.notYours.map(shortAddr).join(", "))));
+      return out;
+    }, !confirmChanged && !!(active && posBox.contains(active) && active.tagName === "BUTTON"));
+
+    socialSections(root, s, hd, soc, keys);
+  };
+}
+
+function sel(id: string, opts: [string, string][], value: string, on: (v: string) => void): HTMLElement {
+  const e = h("select", { id, onchange: (ev: Event) => on((ev.target as HTMLSelectElement).value) }, ...opts.map(([v, t]) => h("option", { value: v }, t)));
+  (e as HTMLSelectElement).value = value;
+  return e;
+}
+
+function card(s: State, v: PositionView, hd: Handlers, soc: SocialView, coin: string): HTMLElement {
+  const p = v.position, c = p.chain;
+  const kids: Child[] = [
+    h("header", null, h("h3", null, `${p.side === 0 ? "Long" : "Short"} ${coin} · ${shortAddr(p.account)}`), h("span", { class: "pill" }, statusLabel(c.status))),
+  ];
+  if (v.graceSecs !== null) kids.push(h("div", { class: "grace", role: "alert" }, h("span", null, "Grace left"), h("b", null, graceText(v.graceSecs)), h("span", null, COPY.graceWarning)));
+  kids.push(
+    h("div", { class: `range${v.bar.outside ? " out" : ""}`, role: "img", "aria-label": `Mark ${usd(v.mark)} between ${usd(c.lo)} and ${usd(c.hi)}` }, h("i", { style: `left:${v.bar.markPct}%` })),
+    h("div", { class: "ends" }, h("span", null, `lo ${usd(c.lo)}`), h("span", null, `mark ${usd(v.mark)}`), h("span", null, `hi ${usd(c.hi)}`)),
+  );
+  const rows: HTMLElement[] = [
+    row("Entry", c.entryQ64 ? `$${usd(c.entryQ64)}` : "pending"),
+    row("Collateral", `${fmtUsdc(c.collateral)} USDC`),
+    row("Size (private)", `${fmtUsdc(p.N)} USDC`),
+    row("Range expires in", durationText(v.expirySecs)),
+  ];
+  if (v.estPayout !== null && c.status !== "pendingOpen") {
+    const pnl = v.estPayout - c.collateral;
+    rows.push(row(c.status === "open" || c.status === "pendingClose" ? "Value now (est.)" : "Payout P (before fees)", `${fmtUsdc(v.estPayout)} USDC`));
+    rows.push(row("PnL", `${pnl >= 0n ? "+" : "-"}${fmtUsdc(pnl < 0n ? -pnl : pnl)} USDC`, pnl >= 0n ? "up" : "down"));
+  }
+  if (v.claimSecsLeft !== null) rows.push(row(v.forfeited ? "Claim window left" : "Settle window left", durationText(v.claimSecsLeft)));
+  if (v.forfeited && v.estPayout !== null) {
+    const lc = lateClaim(c, v.estPayout);
+    rows.push(row("Late-claim penalty", `-${fmtUsdc(lc.penalty)} USDC`, "down"), row("You receive", `${fmtUsdc(lc.net)} USDC`));
+  }
+  kids.push(h("div", { class: "rows" }, ...rows));
+  if (v.forfeited) kids.push(h("p", { class: "muted" }, COPY.lateClaim));
+  const acts: HTMLElement[] = [];
+  if (v.refreshDue || c.status === "open") acts.push(h("button", { disabled: !!s.busy, onclick: () => hd.refresh(p.account) }, v.refreshDue ? "Refresh range now" : "Refresh range"));
+  const asking = s.confirm?.account === p.account ? s.confirm.kind : null;
+  if (c.status === "open" && asking !== "close") acts.push(h("button", { class: "primary", disabled: !v.canClose, onclick: () => hd.askConfirm("close", p.account) }, "Close…"));
+  if (c.status === "pendingOpen" || c.status === "pendingClose") acts.push(h("span", { class: "muted" }, "Waiting for the keeper to fill. This takes a few seconds."));
+  if (v.canSettle && v.forfeited && asking !== "claim-late") acts.push(h("button", { class: "primary", onclick: () => hd.askConfirm("claim-late", p.account) }, "Claim late (penalty applies)…"));
+  else if (v.canSettle && !v.forfeited) acts.push(h("button", { class: "primary", onclick: () => hd.settle(p.account) }, "Settle and collect"));
+  if (v.canReclaim) acts.push(h("button", { onclick: () => hd.reclaim(p.account) }, "Done: reclaim rent"));
+  if (acts.length) kids.push(h("div", { class: "actions" }, ...acts));
+  // In-page confirmation for the two actions that cannot be taken back (no browser dialogs); only the confirm button reaches the wallet.
+  if (asking) {
+    const late = asking === "claim-late";
+    kids.push(h("div", { class: "grace", role: "alertdialog", "aria-labelledby": `cf-${p.account}`, "aria-describedby": `cfd-${p.account}` },
+      h("b", { id: `cf-${p.account}`, style: "font-size:18px" }, late ? COPY.claimConfirmTitle : COPY.closeConfirmTitle),
+      h("span", { id: `cfd-${p.account}` }, late ? COPY.claimConfirmBody : COPY.closeConfirmBody),
+      h("div", { class: "actions" },
+        h("button", { onclick: hd.cancelConfirm }, COPY.confirmCancel),
+        h("button", { class: "short", disabled: !!s.busy, onclick: () => (late ? hd.settle(p.account) : hd.close(p.account)) }, late ? COPY.claimConfirmYes : COPY.closeConfirmYes))));
+  }
+  // Make public: one-way. A button opens an in-page confirmation (no browser dialogs); only its confirm button sends anything.
+  if (soc.enabled && c.status !== "pendingOpen") {
+    if (isPublic(soc.state, p.account)) kids.push(h("p", { class: "muted" }, h("span", { class: "pill" }, "Public"), " This position is public and cannot be made private again."));
+    else if (soc.state.confirm === p.account) {
+      kids.push(h("div", { class: "grace", role: "alertdialog", "aria-labelledby": `rv-${p.account}`, "aria-describedby": `rvd-${p.account}` },
+        h("b", { id: `rv-${p.account}`, style: "font-size:18px" }, "Make this position public?"),
+        h("span", { id: `rvd-${p.account}` }, COPY.revealWarning),
+        h("div", { class: "actions" },
+          h("button", { onclick: hd.cancelReveal }, COPY.revealCancel),
+          h("button", { class: "short", disabled: !!soc.state.busy, onclick: () => hd.confirmReveal(p.account) }, soc.state.busy ?? COPY.revealConfirm))));
+    } else kids.push(h("div", { class: "actions" }, h("button", { disabled: !!s.busy || !!soc.state.busy, onclick: () => hd.askReveal(p.account) }, "Make public…")));
+  }
+  return h("section", { class: "card pos" }, ...kids);
+}
+
+const signed = (v: string): string => { const n = BigInt(v); return `${n >= 0n ? "+" : "-"}${fmtUsdc(n < 0n ? -n : n)} USDC`; };
+
+function feedRow(s: State, p: FeedPosition): HTMLElement {
+  const tierUsdc = s.market?.tiers[p.tier];
+  const pnl = p.livePnl ?? p.closedPnl;
+  return h("section", { class: "card pos" },
+    h("header", null, h("h3", null, `${p.side === 0 ? "Long" : "Short"} ${p.coin} · ${shortAddr(p.owner)}`), h("span", { class: "pill" }, p.status)),
+    h("div", { class: "rows" },
+      row("Size", `${fmtUsdc(BigInt(p.N))} USDC`),
+      row("Entry", `$${usd(BigInt(p.entryQ64))}`),
+      row("Collateral tier", tierUsdc !== undefined ? `${fmtUsdc(tierUsdc)} USDC` : `Tier ${p.tier + 1}`),
+      pnl !== undefined ? row(p.livePnl !== undefined ? "Live PnL (est.)" : "Settled PnL", signed(pnl), BigInt(pnl) >= 0n ? "up" : "down") : null,
+    ),
+    p.pnlHidden ? h("p", { class: "muted" }, COPY.pnlHiddenByOwner) : null);
+}
+
+/** The social sections: PnL toggle and thesis form (need a social session), then the public feed (open to anyone). */
+function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialView, keys: Map<string, string>) {
+  const put = (id: string, key: string, build: () => Node[], skip = false) => {
+    const box = section(id, root);
+    if (skip || keys.get(id) === key) return;
+    keys.set(id, key);
+    box.replaceChildren(...build());
+    box.style.display = "grid";
+    box.style.gap = "16px";
+  };
+  const st = soc.state;
+  const ready = s.step === "ready";
+  const mine = myPublic(st, s.address);
+  const focusIn = (id: string) => { const a = document.activeElement; return !!(a && section(id, root).contains(a) && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT")); };
+
+  put("social", JSON.stringify([soc.enabled, ready, st.session, st.showPnl, st.busy, st.notice, st.error]), () => {
+    if (!soc.enabled) return [h("section", { class: "card" }, h("h2", null, "Public positions"), h("p", { class: "muted" }, COPY.socialNotConfigured))];
+    if (!ready) return [];
+    const kids: Child[] = [h("h2", null, "Public positions"), h("p", { class: "muted" }, COPY.socialNote)];
+    if (st.session !== "ready") kids.push(h("p", null, COPY.socialSignIn), h("button", { class: "primary", disabled: st.session === "signing", onclick: hd.socialSignIn }, st.session === "signing" ? "Waiting for your wallet…" : "Sign in to social"));
+    else kids.push(
+      h("label", { class: "check" }, h("input", { type: "checkbox", id: "showpnl", checked: st.showPnl, onchange: (ev: Event) => hd.setShowPnl((ev.target as HTMLInputElement).checked) }), COPY.pnlToggle),
+      h("p", { class: "muted" }, COPY.pnlToggleHelp));
+    if (st.busy) kids.push(h("p", { role: "status" }, h("b", null, st.busy)));
+    if (st.notice) kids.push(h("p", { role: "status" }, st.notice));
+    if (st.error) kids.push(h("p", { class: "err", role: "alert" }, st.error));
+    return [h("section", { class: "card" }, ...kids)];
+  });
+
+  put("thesis", JSON.stringify([soc.enabled, ready, st.session, mine.map((p) => p.account), st.busy]), () => {
+    if (!soc.enabled || !ready || st.session !== "ready") return [];
+    const q = (id: string) => root.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`#${id}`)!;
+    const err = h("p", { class: "err", role: "alert" });
+    const submit = () => {
+      const r = parseThesisForm({ coin: soc.coin, text: q("th-text").value, target: q("th-target").value, invalidation: q("th-inval").value, account: q("th-acct").value });
+      if (!r.ok) { err.textContent = r.reason; return; }
+      err.textContent = "";
+      hd.postThesis(r.body);
+    };
+    return [h("section", { class: "card", "aria-labelledby": "th-h" },
+      h("h2", { id: "th-h" }, `Post a thesis on ${soc.coin}`),
+      h("p", { class: "muted" }, COPY.thesisNote),
+      h("label", { for: "th-text" }, "Thesis (500 characters at most)"),
+      h("textarea", { id: "th-text", rows: "4", maxlength: "1000", style: "width:100%;font:inherit;font-size:16px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:8px 12px;color:inherit" }),
+      h("label", { for: "th-target" }, "Target price (optional)"), h("input", { id: "th-target", inputmode: "decimal", type: "text" }),
+      h("label", { for: "th-inval" }, "Invalidation price (optional)"), h("input", { id: "th-inval", inputmode: "decimal", type: "text" }),
+      h("label", { for: "th-acct" }, "Cite one of your public positions (optional)"),
+      sel("th-acct", [["", "None"], ...mine.map((p): [string, string] => [p.account, `${p.side === 0 ? "Long" : "Short"} · ${shortAddr(p.account)}`])], "", () => {}),
+      err,
+      h("button", { class: "primary", disabled: !!st.busy, onclick: submit }, "Post thesis"))];
+  }, focusIn("thesis"));
+
+  const feed = st.feed;
+  put("feed", JSON.stringify([soc.enabled, feed?.positions.map((p) => [p.account, p.status, p.livePnl, p.closedPnl, p.pnlHidden]), feed?.theses.map((t) => t.id), s.market?.tiers.join()]), () => {
+    if (!soc.enabled) return [];
+    const out: Node[] = [h("h2", null, `Public feed · ${soc.coin}`)];
+    if (!feed || (!feed.positions.length && !feed.theses.length)) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, COPY.feedEmpty)));
+    for (const p of feed?.positions ?? []) out.push(feedRow(s, p));
+    for (const t of feed?.theses ?? []) {
+      out.push(h("section", { class: "card" },
+        h("header", null, h("h3", null, `${t.coin} · ${shortAddr(t.wallet)}`), h("span", { class: "muted" }, new Date(t.createdAt).toLocaleString())),
+        h("p", { style: "white-space:pre-wrap;overflow-wrap:anywhere;margin:0" }, t.text), // text node only: never HTML
+        t.target !== null || t.invalidation !== null ? h("div", { class: "rows" }, t.target !== null ? row("Target", `$${t.target}`) : null, t.invalidation !== null ? row("Invalidation", `$${t.invalidation}`) : null) : null,
+        t.account ? h("p", { class: "muted" }, `Cites public position ${shortAddr(t.account)}`) : null));
+    }
+    return out;
+  });
+}

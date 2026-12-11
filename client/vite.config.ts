@@ -1,5 +1,6 @@
 import { defineConfig, loadEnv, type Plugin } from "vite";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { resolve } from "node:path";
 
 // Helius key stays on this machine: the dev server adds it to proxied requests,
 // so the browser only ever talks to /helius on this page's own address.
@@ -14,19 +15,34 @@ const withKey = (path: string) => {
 
 // VITE_PAPER_ONLY=1 builds the paper-only app: index.html loads app/paperonly.ts (paper perps, wallet-signature sign-in, no
 // launch / spot / real perps / transaction code) instead of app/main.ts, so none of that code is in the bundle.
+const paperOnlyOn = () => /^(1|true|yes|on)$/i.test((process.env.VITE_PAPER_ONLY ?? loadEnv(process.env.NODE_ENV ?? "production", process.cwd(), "VITE_").VITE_PAPER_ONLY ?? "").trim());
 const paperOnlyEntry = (): Plugin => ({
   name: "ringside-paper-only-entry",
   transformIndexHtml: {
     order: "pre",
     handler(html) {
-      const on = /^(1|true|yes|on)$/i.test((process.env.VITE_PAPER_ONLY ?? loadEnv(process.env.NODE_ENV ?? "production", process.cwd(), "VITE_").VITE_PAPER_ONLY ?? "").trim());
-      return on ? html.replace('src="./main.ts"', 'src="./paperonly.ts"') : html;
+      return paperOnlyOn() ? html.replace('src="./main.ts"', 'src="./paperonly.ts"') : html;
     },
   },
 });
 
+// The private-positions pilot page (app/private.html) is a second entry, built ONLY when VITE_ZK_PILOT is on. Without it (the default, and
+// every production build today) private.html is not an entry and the copied proving files (public/zk) are removed from the output, so none of
+// the zk code (proving, keys, memo, program builders) is in the bundle. VITE_PAPER_ONLY alone never includes it either; the devnet pilot
+// build is VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 (docs/zk-devnet.md). The dev server serves private.html regardless.
+const flagOn = (name: string) => /^(1|true|yes|on)$/i.test((process.env[name] ?? loadEnv(process.env.NODE_ENV ?? "production", process.cwd(), "VITE_")[name] ?? "").trim());
+const pilotOn = () => flagOn("VITE_ZK_PILOT");
+let outDir = "";
+const pilotEntry = (): Plugin => ({
+  name: "ringside-private-pilot-entry",
+  apply: "build",
+  configResolved(c) { outDir = resolve(c.root, c.build.outDir); },
+  closeBundle() { if (!pilotOn() && outDir) rmSync(resolve(outDir, "zk"), { recursive: true, force: true }); },
+});
+const inputs = (): Record<string, string> => ({ main: resolve(__dirname, "app/index.html"), ...(pilotOn() ? { private: resolve(__dirname, "app/private.html") } : {}) });
+
 export default defineConfig({
-  plugins: [paperOnlyEntry()],
+  plugins: [paperOnlyEntry(), pilotEntry()],
   root: "app",
   // WALLET_DEPS: a separate npm install (dir holding node_modules/) used when @solana-mobile/wallet-standard-mobile or lightweight-charts is not in client/node_modules.
   resolve: { preserveSymlinks: true, alias: process.env.WALLET_DEPS ? {
@@ -51,6 +67,6 @@ export default defineConfig({
     },
   },
   define: { "process.env": {}, global: "globalThis" },
-  build: { outDir: "../dist-app", emptyOutDir: true, target: "es2022" },
+  build: { outDir: "../dist-app", emptyOutDir: true, target: "es2022", rollupOptions: { input: inputs() } },
   optimizeDeps: { esbuildOptions: { target: "es2022" } },
 });

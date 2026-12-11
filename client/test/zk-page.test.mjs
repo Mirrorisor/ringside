@@ -1,0 +1,619 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  initialState, reduce, randomAccountId, sameSignature, openPreview, positionView, rangeBar, graceSecondsLeft, lateClaim, SLOT_SECS,
+} from "../dist/zk/page/state.js";
+import { COPY, REQUIRED_STATEMENTS, statusLabel, graceText, shortAddr, fmtUsdc } from "../dist/zk/page/copy.js";
+
+const Q = 2n ** 64n;
+const market = {
+  markQ64: 100n * Q, fundingIndex: 5_000n, maxLev: 5, maintBps: 1000, maxNotional: 50_000_000_000n, bandBps: 100,
+  tiers: [100_000_000n, 1_000_000_000n, 10_000_000_000n], openFee: 1_000_000n, rangeWidthsBps: [1500, 2500, 4000],
+  forfeitPenaltyBps: 1000, closeFee: 500_000n, rangeLifetimeSecs: 86_400, maxRatePerHour: 100_000_000n,
+};
+const chain = (o = {}) => ({
+  account: "AcctA", accountId: 1n, status: "open", collateral: 99_000_000n, openFeePaid: 1_000_000n, entryQ64: 100n * Q,
+  lo: 85n * Q, hi: 115n * Q, rangeExpiry: 90_000, outOfRangeSince: 0n, graceSlots: 300n, closeMarkQ64: 0n, closedTs: 0,
+  closeFee: 500_000n, fundingSnapshot: 0n, closeIndex: 0n, maxPayoutMult: 10, forfeitPenaltyBps: 1000, claimWindowSecs: 604_800, settleWindowSecs: 2_592_000, ...o,
+});
+const memo = (o = {}) => ({ side: 0, N: 297_000_000n, tierIndex: 0, widthBps: 1500, ...o });
+const ready = (entries = []) => {
+  let s = reduce(initialState({ ok: true }), { type: "connected", address: "Trader1" });
+  s = reduce(s, { type: "keys-ready" });
+  s = reduce(s, { type: "market", market, slot: 1_000, now: 10_000 });
+  return reduce(s, { type: "scanned", entries });
+};
+
+test("not configured is a terminal, explained state", () => {
+  const s = initialState({ ok: false, missing: ["VITE_ZK_PROGRAM_ID"] });
+  assert.equal(s.step, "unconfigured");
+  assert.deepEqual(s.missing, ["VITE_ZK_PROGRAM_ID"]);
+  assert.equal(reduce(s, { type: "connected", address: "x" }).step, "unconfigured", "cannot connect without config");
+});
+
+test("connect -> sign-in -> scanning -> ready", () => {
+  let s = initialState({ ok: true });
+  assert.equal(s.step, "disconnected");
+  s = reduce(s, { type: "connecting" });
+  assert.equal(s.step, "connecting");
+  s = reduce(s, { type: "connected", address: "Trader1" });
+  assert.equal(s.step, "needs-signin");
+  s = reduce(s, { type: "signing" });
+  assert.equal(s.step, "signing");
+  s = reduce(s, { type: "keys-ready" });
+  assert.equal(s.step, "scanning");
+  s = reduce(s, { type: "scanned", entries: [] });
+  assert.equal(s.step, "ready");
+  s = reduce(s, { type: "disconnect" });
+  assert.equal(s.step, "disconnected");
+  assert.equal(s.address, null);
+  assert.deepEqual(s.positions, []);
+});
+
+test("a position is recovered from its chain account and decrypted memo", () => {
+  const s = ready([{ chain: chain(), memo: memo() }]);
+  assert.equal(s.positions.length, 1);
+  const p = s.positions[0];
+  assert.equal(p.account, "AcctA");
+  assert.equal(p.side, 0);
+  assert.equal(p.N, 297_000_000n);
+  assert.equal(p.widthBps, 1500);
+  assert.equal(p.tierIndex, 0);
+  assert.equal(p.chain.status, "open");
+  assert.deepEqual(s.notYours, []);
+  assert.equal("nextAccountId" in s, false, "no highest+1 counter: ids are random");
+});
+
+test("a memo that does not open is reported as not yours, without a crash", () => {
+  const s = ready([{ chain: chain({ account: "Foreign1", accountId: 7n }), memo: null }, { chain: chain(), memo: memo() }]);
+  assert.deepEqual(s.notYours, ["Foreign1"]);
+  assert.equal(s.positions.length, 1);
+  assert.match(COPY.notYours, /not yours/i);
+  assert.equal(s.error, null);
+});
+
+test("a rescan replaces positions; an update upserts one", () => {
+  let s = ready([{ chain: chain(), memo: memo() }]);
+  s = reduce(s, { type: "account-updated", entry: { chain: chain({ status: "pendingClose" }), memo: memo() } });
+  assert.equal(s.positions[0].chain.status, "pendingClose");
+  s = reduce(s, { type: "account-updated", entry: { chain: chain({ account: "AcctB", accountId: 2n }), memo: memo({ side: 1 }) } });
+  assert.deepEqual(s.positions.map((p) => p.account), ["AcctA", "AcctB"]);
+  s = reduce(s, { type: "account-gone", account: "AcctA" });
+  assert.deepEqual(s.positions.map((p) => p.account), ["AcctB"]);
+  s = reduce(s, { type: "scanned", entries: [] });
+  assert.deepEqual(s.positions, []);
+});
+
+test("leverage: N = C x lev, lev clamped to 1..maxLev, N never above max_notional", () => {
+  let s = ready();
+  s = reduce(s, { type: "form", patch: { tierIndex: 1, leverage: 3 } });
+  let o = openPreview(s);
+  assert.equal(o.C, 999_000_000n);
+  assert.equal(o.N, 2_997_000_000n);
+  assert.equal(o.capped, false);
+  s = reduce(s, { type: "form", patch: { leverage: 99 } });
+  assert.equal(s.form.leverage, 4.0, "clamped to the open circuit's cap for this width, side and tier (long, 15%, maint 10%, band 1%), below max_lev 5");
+  s = reduce(s, { type: "form", patch: { leverage: 0 } });
+  assert.equal(s.form.leverage, 0.1, "clamped to 0.1");
+  // a market whose max_notional is below C x lev
+  const small = { ...market, maxNotional: 1_000_000_000n };
+  s = reduce(s, { type: "market", market: small, slot: 1_000, now: 10_000 });
+  s = reduce(s, { type: "form", patch: { tierIndex: 2, leverage: 5 } });
+  o = openPreview(s);
+  assert.equal(o.C, 9_999_000_000n);
+  assert.equal(o.N, 1_000_000_000n, "N is capped at max_notional");
+  assert.equal(o.capped, true);
+  for (let lev = 1; lev <= 5; lev++) for (let t = 0; t < 3; t++) {
+    const x = openPreview(reduce(s, { type: "form", patch: { tierIndex: t, leverage: lev } }));
+    assert.ok(x.N <= small.maxNotional && x.N <= x.C * BigInt(lev) && x.N > 0n);
+  }
+});
+
+test("a market with a lower max_lev re-clamps the form; width comes from the grid", () => {
+  let s = ready();
+  s = reduce(s, { type: "form", patch: { leverage: 5, widthIndex: 2 } });
+  assert.equal(openPreview(s).widthBps, 4000);
+  s = reduce(s, { type: "market", market: { ...market, maxLev: 2 }, slot: 1_001, now: 10_001 });
+  assert.equal(s.form.leverage, 2);
+  s = reduce(s, { type: "form", patch: { widthIndex: 9 } });
+  assert.equal(s.form.widthIndex, 2, "width index stays inside the grid");
+  assert.equal(openPreview(s).ok, true);
+});
+
+test("open preview is not ok without a market, or when the form has no tier left", () => {
+  const s = reduce(initialState({ ok: true }), { type: "connected", address: "x" });
+  assert.equal(openPreview(s).ok, false);
+});
+
+test("refresh trigger conditions on a live position", () => {
+  let s = ready([{ chain: chain(), memo: memo() }]);
+  const view = () => positionView(s, s.positions[0]);
+  assert.equal(view().refreshDue, false);
+  s = reduce(s, { type: "market", market: { ...market, markQ64: 113n * Q }, slot: 1_001, now: 10_001 }); // 113 is within 25% of half-width (15) of hi=115
+  assert.equal(view().refreshDue, true);
+  s = reduce(s, { type: "market", market, slot: 1_002, now: 10_002 });
+  assert.equal(view().refreshDue, false);
+  s = reduce(s, { type: "market", market, slot: 1_003, now: 90_000 - 3_600 }); // < 2h to range expiry
+  assert.equal(view().refreshDue, true);
+  s = reduce(s, { type: "market", market, slot: 1_004, now: 10_000 });
+  s = reduce(s, { type: "account-updated", entry: { chain: chain({ outOfRangeSince: 900n }), memo: memo() } });
+  assert.equal(view().refreshDue, true, "out-of-range clock started");
+  s = reduce(s, { type: "account-updated", entry: { chain: chain({ status: "closed" }), memo: memo() } });
+  assert.equal(view().refreshDue, false, "only an open position is refreshed");
+  s = reduce(s, { type: "account-updated", entry: { chain: chain({ status: "pendingClose", outOfRangeSince: 900n }), memo: memo() } });
+  assert.equal(view().refreshDue, false, "a pending close cannot be refreshed");
+});
+
+test("refresh is not auto-fired while busy", () => {
+  let s = ready([{ chain: chain({ outOfRangeSince: 900n }), memo: memo() }]);
+  assert.equal(positionView(s, s.positions[0]).refreshDue, true);
+  s = reduce(s, { type: "busy", label: "Proving" });
+  assert.equal(positionView(s, s.positions[0]).refreshDue, false);
+  s = reduce(s, { type: "idle" });
+  assert.equal(positionView(s, s.positions[0]).refreshDue, true);
+});
+
+test("grace countdown counts slots down to zero", () => {
+  assert.equal(SLOT_SECS, 0.4);
+  assert.equal(graceSecondsLeft(chain({ outOfRangeSince: 0n }), 1_000n), null, "in range: no countdown");
+  assert.equal(graceSecondsLeft(chain({ outOfRangeSince: 1_000n, graceSlots: 300n }), 1_000n), 120);
+  assert.equal(graceSecondsLeft(chain({ outOfRangeSince: 1_000n, graceSlots: 300n }), 1_150n), 60);
+  assert.equal(graceSecondsLeft(chain({ outOfRangeSince: 1_000n, graceSlots: 300n }), 1_300n), 0);
+  assert.equal(graceSecondsLeft(chain({ outOfRangeSince: 1_000n, graceSlots: 300n }), 9_999n), 0, "never negative");
+  assert.equal(graceText(125), "2:05");
+  assert.equal(graceText(0), "0:00");
+  const s = ready([{ chain: chain({ outOfRangeSince: 1_000n }), memo: memo() }]);
+  assert.equal(positionView(s, s.positions[0]).graceSecs, 120);
+});
+
+test("range bar shows lo / mark / hi and flags a mark outside", () => {
+  assert.deepEqual(rangeBar(0n, 50n, 100n), { markPct: 50, outside: false });
+  assert.deepEqual(rangeBar(0n, 200n, 100n), { markPct: 100, outside: true });
+  assert.deepEqual(rangeBar(10n, 5n, 110n), { markPct: 0, outside: true });
+  assert.deepEqual(rangeBar(5n, 5n, 5n), { markPct: 50, outside: false }, "degenerate range does not divide by zero");
+});
+
+test("late claim on a forfeited position shows the penalty (tier x bps, bounded by what is left)", () => {
+  const f = chain({ status: "forfeited", closedTs: 1_000 });
+  // tier = collateral + open fee paid = 100 USDC; penalty 10% = 10 USDC; P=80 USDC, fee 0.5 => penalty 10, net 69.5
+  let c = lateClaim(f, 80_000_000n);
+  assert.deepEqual(c, { fee: 500_000n, penalty: 10_000_000n, net: 69_500_000n });
+  // bounded by what is left after the fee
+  c = lateClaim(f, 5_000_000n);
+  assert.deepEqual(c, { fee: 500_000n, penalty: 4_500_000n, net: 0n });
+  assert.deepEqual(lateClaim(chain({ status: "closed" }), 80_000_000n), { fee: 500_000n, penalty: 0n, net: 79_500_000n });
+  assert.deepEqual(lateClaim(f, 100_000n), { fee: 100_000n, penalty: 0n, net: 0n }, "fee is capped at P");
+});
+
+test("claim deadline is closed_ts + the window of the status", () => {
+  const s = ready([{ chain: chain({ status: "forfeited", closedTs: 10_000 - 100 }), memo: memo() }]);
+  const v = positionView(s, s.positions[0]);
+  assert.equal(v.claimSecsLeft, 604_800 - 100);
+  assert.equal(v.forfeited, true);
+  const s2 = ready([{ chain: chain({ status: "closed", closedTs: 10_000 - 100 }), memo: memo() }]);
+  assert.equal(positionView(s2, s2.positions[0]).claimSecsLeft, 2_592_000 - 100);
+});
+
+test("errors and busy flow; errors never carry secrets by construction (message string only)", () => {
+  let s = ready();
+  s = reduce(s, { type: "busy", label: "Proving on this device" });
+  assert.equal(s.busy, "Proving on this device");
+  s = reduce(s, { type: "error", message: "boom" });
+  assert.equal(s.busy, null);
+  assert.equal(s.error, "boom");
+  s = reduce(s, { type: "busy", label: "x" });
+  assert.equal(s.error, null, "a new action clears the old error");
+});
+
+// ---- copy -----------------------------------------------------------------------------------------------------------------
+test("copy states the required plain statements", () => {
+  const all = REQUIRED_STATEMENTS.map((r) => r.re);
+  const text = [COPY.banner, ...COPY.publicList, COPY.lp, COPY.admin, COPY.keys].join("\n");
+  for (const re of all) assert.match(text, re);
+  assert.match(text, /devnet pilot/i);
+  assert.match(text, /DEV keys/);
+  assert.match(text, /collateral tier/i);
+  assert.match(text, /entry and exit times/i);
+  assert.match(text, /range/i);
+  assert.match(text, /settled PnL/i);
+  assert.match(text, /Ringside's capital is the LP|Ringside's own capital is the LP/i);
+  assert.match(text, /admin controls the devnet price/i);
+});
+
+test("copy helpers", () => {
+  assert.equal(statusLabel("pendingOpen"), "Opening");
+  assert.equal(statusLabel("open"), "Open");
+  assert.equal(statusLabel("pendingClose"), "Closing");
+  assert.equal(statusLabel("closed"), "Closed: settle to collect");
+  assert.equal(statusLabel("forfeited"), "Forfeited: late claim");
+  assert.equal(statusLabel("done"), "Done: reclaim rent");
+  assert.equal(shortAddr("ABCDEFGHIJKLMNOP"), "ABCD…MNOP");
+  assert.equal(fmtUsdc(99_000_000n), "99.00");
+  assert.equal(fmtUsdc(500_000n), "0.50");
+  assert.equal(fmtUsdc(1_234_567_890n), "1,234.56");
+});
+
+// ---- fix wave: account ids, randomised wallets, confirms, stale price, copy ----------------------------------------------------
+import { isPriceMoved, priceErrorCodes, friendlyError } from "../dist/zk/page/errors.js";
+
+test("C2: new account ids are random u64 values from the injected generator, never highest+1, never zero", () => {
+  const seen = new Set();
+  for (let i = 0; i < 200; i++) seen.add(randomAccountId());
+  assert.ok(seen.size >= 199, "random: no repeats");
+  assert.ok([...seen].some((v) => v > 2n ** 40n), "uses the whole u64 range");
+  assert.ok([...seen].every((v) => v > 0n && v < 2n ** 64n));
+  assert.equal(randomAccountId((b) => { b.set([1, 0, 0, 0, 0, 0, 0, 0]); return b; }), 1n, "little endian");
+  assert.equal(randomAccountId((b) => { b.fill(255); return b; }), 2n ** 64n - 1n);
+  let calls = 0;
+  assert.equal(randomAccountId((b) => { if (calls++ === 0) b.fill(0); else b[0] = 9; return b; }), 9n, "a zero draw is redrawn");
+  // after an existing position is closed and its rent reclaimed, the page state offers no id to reuse
+  const s = ready([{ chain: chain({ accountId: 5n }), memo: memo() }]);
+  assert.equal(Object.keys(s).includes("nextAccountId"), false);
+});
+
+test("I2: a wallet whose two sign-in signatures differ is refused and never reaches the ready step", () => {
+  const a = new Uint8Array(64).fill(7), b = new Uint8Array(64).fill(7), c = new Uint8Array(64).fill(7);
+  c[63] = 8;
+  assert.equal(sameSignature(a, b), true);
+  assert.equal(sameSignature(a, c), false);
+  assert.equal(sameSignature(a, new Uint8Array(63).fill(7)), false);
+  assert.equal(sameSignature(new Uint8Array(0), new Uint8Array(0)), false);
+  let s = reduce(initialState({ ok: true }), { type: "connected", address: "Trader1" });
+  s = reduce(s, { type: "signing" });
+  s = reduce(s, { type: "unstable-wallet" });
+  assert.equal(s.step, "unstable-wallet");
+  assert.equal(s.error, COPY.unstableWallet);
+  assert.equal(COPY.unstableWallet, "This wallet signs differently each time, so it can't hold private positions. Use a standard wallet such as Phantom, Backpack or Solflare.");
+  // nothing moves it on: not keys, a scan, a market, nor a form change; only disconnect
+  for (const e of [{ type: "keys-ready" }, { type: "scanned", entries: [] }, { type: "connected", address: "Trader1" }, { type: "signing" }]) assert.equal(reduce(s, e).step, "unstable-wallet", e.type);
+  assert.equal(openPreview(reduce(s, { type: "market", market, slot: 1, now: 1 })).ok, false, "no market loads, so there is nothing to open");
+  assert.notEqual(reduce(s, { type: "market", market, slot: 1, now: 1 }).step, "ready");
+  assert.equal(reduce(s, { type: "disconnect" }).step, "disconnected");
+});
+
+test("M4: close and late claim need an in-page confirmation that a new action or cancel clears", () => {
+  let s = ready([{ chain: chain(), memo: memo() }]);
+  assert.equal(s.confirm, null);
+  s = reduce(s, { type: "ask-confirm", kind: "close", account: "AcctA" });
+  assert.deepEqual(s.confirm, { kind: "close", account: "AcctA" });
+  assert.equal(reduce(s, { type: "cancel-confirm" }).confirm, null);
+  assert.equal(reduce(s, { type: "busy", label: "Requesting close" }).confirm, null, "confirming starts the action and closes the dialog");
+  const b = reduce(ready([{ chain: chain(), memo: memo() }]), { type: "busy", label: "x" });
+  assert.equal(reduce(b, { type: "ask-confirm", kind: "close", account: "AcctA" }).confirm, null, "no confirm while busy");
+  assert.match(COPY.claimConfirmBody, /penalty/);
+});
+
+test("M5: BadBand and BadRange become plain copy; other errors are unchanged", () => {
+  const codes = priceErrorCodes({ errors: [{ code: 6001, name: "BadTier" }, { code: 6010, name: "BadRange" }, { code: 6011, name: "BadBand" }] });
+  assert.deepEqual(codes, [6010, 6011]);
+  for (const m of ["AnchorError thrown. Error Code: BadBand. Error Number: 6011", "Error Code: BadRange", "failed: custom program error: 0x177a", "{\"InstructionError\":[0,{\"Custom\":6011}]}"]) {
+    assert.equal(isPriceMoved(m, codes), true, m);
+    assert.equal(friendlyError(m, codes), "The price moved while you were confirming. Try again.");
+  }
+  assert.equal(friendlyError("Error Code: BadTier", codes), "Error Code: BadTier");
+  assert.equal(friendlyError("custom program error: 0x1771", codes), "custom program error: 0x1771");
+});
+
+test("M1: copy says public positions' PnL can be computed by anyone, and the toggle only controls display", () => {
+  const all = [...COPY.publicList, COPY.pnlToggleHelp, COPY.revealWarning].join("\n");
+  assert.match(COPY.publicList.join(" "), /side, size and entry become public permanently/);
+  assert.match(COPY.publicList.join(" "), /anyone can then work out its PnL, including after it closes/);
+  assert.match(COPY.pnlToggleHelp, /only controls whether Ringside displays/);
+  assert.match(COPY.revealWarning, /anyone can compute its PnL/);
+  assert.doesNotMatch(all, /stays private: your side and size\./);
+});
+
+// ---- Task 6: market picker, leverage limits, faucet ----
+import { positionsByMarket, leverageCap, fundingHeadroom } from "../dist/zk/page/state.js";
+import { parseMarkets, fallbackMarkets, loadMarkets, marketOwnerOk } from "../dist/zk/page/markets.js";
+import { createFaucetClient, faucetErrorText } from "../dist/zk/page/faucet.js";
+import { claimMessage, utcDay } from "../dist/zk/faucet.js";
+import * as claimMod from "../dist/zk/faucet-claim.js";
+test("T6: the browser's claim message is the faucet module's own function, not a copy", () => {
+  assert.equal(claimMod.claimMessage, claimMessage);
+  assert.equal(claimMod.utcDay, utcDay);
+});
+import { rangeAround, openOk } from "../dist/zk/math.js";
+import { openOk as specOpenOk } from "../../zk/spec/math.mjs";
+import { MAJOR_PARAMS, MEMECOIN_PARAMS } from "../dist/zk/pilot-params.js";
+
+const entries3 = [{ id: 1, coin: "SOL" }, { id: 4, coin: "WIF" }, { id: 5, coin: "BONK" }];
+const multi = () => {
+  let s = reduce(initialState({ ok: true, markets: entries3 }), { type: "connected", address: "Trader1" });
+  s = reduce(s, { type: "keys-ready" });
+  s = reduce(s, { type: "market", id: 1, market, slot: 1_000, now: 10_000 });
+  s = reduce(s, { type: "market", id: 4, market: { ...market, maxLev: 3, markQ64: 2n * Q, rangeWidthsBps: [1500, 2500, 4000] }, slot: 1_000, now: 10_000 });
+  return s;
+};
+
+test("T6: /zk/markets parsing keeps only available, valid, distinct markets", () => {
+  const list = parseMarkets({ markets: [
+    { id: 1, coin: "sol", address: "MKA", available: true },
+    { id: 4, coin: "WIF", address: "MKB", available: false },
+    { id: null, coin: "BAD", available: true },
+    { id: 1, coin: "DUP", available: true },
+    { id: -2, coin: "NEG", available: true },
+    { id: 7, coin: "<script>", available: true },
+    { id: 5, coin: "BONK", available: true },
+  ] });
+  assert.deepEqual(list, [{ id: 1, coin: "SOL", address: "MKA" }, { id: 5, coin: "BONK" }]);
+  assert.deepEqual(parseMarkets(null), []);
+  assert.deepEqual(parseMarkets({ markets: "x" }), []);
+});
+
+test("T6: the market list falls back to VITE_ZK_MARKET alone when the endpoint is off, failing or empty", async () => {
+  assert.deepEqual(fallbackMarkets("1", "sol"), [{ id: 1, coin: "SOL" }]);
+  assert.deepEqual(fallbackMarkets("", "SOL"), []);
+  assert.deepEqual(fallbackMarkets("abc", "SOL"), []);
+  const fb = fallbackMarkets("1", "SOL");
+  const ok = async () => ({ status: 200, json: async () => ({ markets: [{ id: 1, coin: "SOL", available: true }, { id: 4, coin: "WIF", available: true }] }) });
+  assert.deepEqual((await loadMarkets("https://x/social", fb, ok)).map((m) => m.coin), ["SOL", "WIF"]);
+  let urls = [];
+  await loadMarkets("https://x/social", fb, async (u) => { urls.push(u); return ok(); });
+  assert.deepEqual(urls, ["https://x/social/zk/markets"]);
+  assert.deepEqual(await loadMarkets("", fb, ok), fb, "social off: fallback, no request");
+  assert.deepEqual(await loadMarkets("https://x/social", fb, async () => ({ status: 404, json: async () => ({}) })), fb);
+  assert.deepEqual(await loadMarkets("https://x/social", fb, async () => { throw new Error("down"); }), fb);
+  assert.deepEqual(await loadMarkets("https://x/social", fb, async () => ({ status: 200, json: async () => ({ markets: [{ id: 9, coin: "X", available: false }] }) })), fb);
+});
+
+test("T6: the picker switches markets; each market keeps its own view and the form is refit", () => {
+  let s = multi();
+  assert.equal(s.marketId, 1);
+  assert.equal(s.market.maxLev, 5);
+  s = reduce(s, { type: "form", patch: { leverage: 4 } });
+  s = reduce(s, { type: "select-market", id: 4 });
+  assert.equal(s.marketId, 4);
+  assert.equal(s.market.markQ64, 2n * Q);
+  assert.ok(s.form.leverage <= 3, "form re-clamped to the new market's max");
+  assert.equal(reduce(s, { type: "select-market", id: 99 }).marketId, 4, "an unlisted market cannot be selected");
+  s = reduce(s, { type: "select-market", id: 5 });
+  assert.equal(s.market, null, "no view read yet for that market");
+  assert.equal(openPreview(s).ok, false);
+  // a view for another market does not replace the selected one's
+  const before = s.market;
+  s = reduce(s, { type: "market", id: 1, market, slot: 1_001, now: 10_001 });
+  assert.equal(s.market, before);
+  // the list arriving later keeps the selection if it is still listed, else takes the first
+  assert.equal(reduce(s, { type: "markets", markets: [{ id: 5, coin: "BONK" }, { id: 1, coin: "SOL" }] }).marketId, 5);
+  assert.equal(reduce(s, { type: "markets", markets: [{ id: 1, coin: "SOL" }] }).marketId, 1);
+});
+
+test("T6: positions are recovered across all markets and grouped by market; each uses its own market's mark", () => {
+  let s = multi();
+  s = reduce(s, { type: "scanned", entries: [
+    { marketId: 1, chain: chain({ account: "A1", accountId: 1n }), memo: memo() },
+    { marketId: 4, chain: chain({ account: "B1", accountId: 1n, lo: 1n * Q, hi: 3n * Q, entryQ64: 2n * Q }), memo: memo() },
+    { marketId: 4, chain: chain({ account: "B2", accountId: 2n }), memo: memo({ side: 1 }) },
+    { marketId: 1, chain: chain({ account: "X", accountId: 9n }), memo: null },
+  ] });
+  assert.equal(s.positions.length, 3);
+  assert.deepEqual(s.notYours, ["X"]);
+  const g = positionsByMarket(s);
+  assert.deepEqual(g.map((x) => [x.marketId, x.coin, x.positions.map((p) => p.account)]), [[1, "SOL", ["A1"]], [4, "WIF", ["B1", "B2"]]]);
+  // switching the picker changes nothing about what was recovered
+  const t = reduce(s, { type: "select-market", id: 4 });
+  assert.equal(t.positions.length, 3);
+  // marks: B1 sits at 2.0 in a 1..3 range on market 4 (mark 2), while market 1's mark is 100
+  const b1 = positionView(t, t.positions.find((p) => p.account === "B1"));
+  assert.equal(b1.mark, 2n * Q);
+  assert.equal(b1.bar.outside, false);
+  const a1 = positionView(t, t.positions.find((p) => p.account === "A1"));
+  assert.equal(a1.mark, 100n * Q, "market 1's position uses market 1's mark even while market 4 is selected");
+  // account-updated keeps the market of the entry; the default is the selected market
+  const u = reduce(t, { type: "account-updated", entry: { marketId: 1, chain: chain({ account: "A1", accountId: 1n, status: "closed" }), memo: memo() } });
+  assert.equal(u.positions.find((p) => p.account === "A1").marketId, 1);
+  assert.equal(reduce(t, { type: "scanned", entries: [{ chain: chain(), memo: memo() }] }).positions[0].marketId, 4, "no market given: the selected one");
+  // disconnect forgets positions, keeps the market list and views
+  const d = reduce(s, { type: "disconnect" });
+  assert.deepEqual(d.positions, []);
+  assert.equal(d.markets.length, 3);
+});
+
+// The page's cap is the open circuit's boundary: spec/math.mjs `openOk` (entry at both band edges x both range edges, Fmax headroom) accepts it
+// and rejects one tenth more, for every width, side, tier, and several param sets (the real MAJOR / MEMECOIN ones and synthetic maint levels).
+const asMarket = (P, o = {}) => ({ ...market, markQ64: 100n * Q, maxLev: P.maxLev, maintBps: P.maintBps, maxNotional: P.maxNotional, bandBps: P.bandBps, tiers: [...P.tiers], openFee: P.openFee,
+  rangeWidthsBps: [...P.rangeWidthsBps], closeFee: P.closeFee, rangeLifetimeSecs: Number(P.rangeLifetimeSecs), maxRatePerHour: P.maxRatePerHour, ...o });
+const circuitAccepts = (m, side, w, tierIndex, tenths, uncapped = false) => {
+  const C = m.tiers[tierIndex] - m.openFee, band = rangeAround(m.markQ64, m.bandBps), r = rangeAround(m.markQ64, w);
+  let N = (C * BigInt(tenths)) / 10n; if (!uncapped && N > m.maxNotional) N = m.maxNotional;
+  return specOpenOk({ side: BigInt(side), N, C, bandLo: band.lo, bandHi: band.hi, lo: r.lo, hi: r.hi, Fmax: fundingHeadroom(m), maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: m.maxNotional });
+};
+
+test("T6/I1: leverage offered never exceeds what the open circuit accepts, and the next tenth always fails (all widths, sides, tiers, param sets)", () => {
+  let checked = 0, bound = 0;
+  const sets = [asMarket(MAJOR_PARAMS), asMarket(MEMECOIN_PARAMS), asMarket(MEMECOIN_PARAMS, { maintBps: 500 }), asMarket(MAJOR_PARAMS, { maintBps: 250, rangeWidthsBps: [500, 1500, 4000] }), asMarket(MEMECOIN_PARAMS, { maintBps: 1500, markQ64: 1_844_674_407_371n })];
+  for (const m of sets) for (const side of [0, 1]) for (const [wi, w] of m.rangeWidthsBps.entries()) for (const t of m.tiers.keys()) {
+    const cap = leverageCap(m, side, w, t), k = Math.round(cap * 10);
+    assert.ok(k >= 0 && cap <= m.maxLev);
+    if (k > 0) { assert.ok(circuitAccepts(m, side, w, t, k), `circuit accepts the cap ${cap} (side ${side} w ${w} tier ${t})`); checked++; }
+    if (k < m.maxLev * 10) { assert.ok(!circuitAccepts(m, side, w, t, k + 1, true), `circuit rejects ${(k + 1) / 10} (side ${side} w ${w} tier ${t})`); bound++; }
+    // the form follows the cap
+    const s = reduce(reduce(initialState({ ok: true }), { type: "market", market: m, slot: 1, now: 1 }), { type: "form", patch: { side, widthIndex: wi, tierIndex: t, leverage: 99 } });
+    assert.equal(s.form.leverage, cap === 0 ? 0.1 : cap);
+  }
+  assert.ok(checked >= 80 && bound >= 40, `${checked} ${bound}`);
+});
+
+test("T6/I1: openPreview's N passes the circuit's openOk at the page cap (memecoin short 25%: 2.4x, not the optimistic 2.6x)", () => {
+  const m = asMarket(MEMECOIN_PARAMS);
+  let s = reduce(reduce(initialState({ ok: true }), { type: "market", market: m, slot: 1, now: 1 }), { type: "form", patch: { side: 1, widthIndex: 1, tierIndex: 0, leverage: 3 } });
+  assert.equal(s.form.leverage, 2.4, "memecoin short 25%: the circuit's cap, not the optimistic 2.6");
+  const o = openPreview(s);
+  assert.equal(o.ok, true);
+  const band = rangeAround(m.markQ64, m.bandBps), r = rangeAround(m.markQ64, 2500);
+  assert.ok(openOk({ side: 1, N: o.N, C: o.C, bandLo: band.lo, bandHi: band.hi, lo: r.lo, hi: r.hi, Fmax: fundingHeadroom(m), maintBps: m.maintBps, maxLev: m.maxLev, maxNotional: m.maxNotional }));
+});
+
+test("T6: the memecoin tier (max_lev 3, maint 10%, widths 15/25/40%) offers less than the SOL pilot", () => {
+  const sol = { ...market, maxLev: 5, maintBps: 1000 }, meme = { ...market, maxLev: 3, maintBps: 1000 };
+  for (const side of [0, 1]) for (const w of [1500, 2500, 4000]) assert.ok(leverageCap(meme, side, w, 0) <= leverageCap(sol, side, w, 0));
+  assert.ok(leverageCap(meme, 0, 1500, 0) <= 3);
+  assert.equal(leverageCap(meme, 1, 4000, 0) > 0, true);
+});
+
+test("T6: the form's leverage follows width, side and market: it is re-fit to the cap whenever any of them changes", () => {
+  let s = ready();
+  s = reduce(s, { type: "form", patch: { leverage: 99, widthIndex: 0, side: 0 } });
+  assert.equal(s.form.leverage, leverageCap(market, 0, 1500, 0));
+  assert.equal(s.form.leverage, 4.0, "long, 15%, maint 10%, band 1%: the circuit's 4.0 (not the entry = mark 4.2)");
+  s = reduce(s, { type: "form", patch: { side: 1 } });
+  assert.equal(s.form.leverage, leverageCap(market, 1, 1500, 0), "short has a different cap at the same width");
+  assert.ok(s.form.leverage < 4.0);
+  s = reduce(s, { type: "form", patch: { widthIndex: 2 } });
+  assert.equal(s.form.leverage, Math.min(leverageCap(market, 1, 1500, 0), leverageCap(market, 1, 4000, 0)), "wider range: lower cap, leverage follows it down");
+  // leverage in tenths; below 0.1 rounds up to 0.1; the preview uses the tenth exactly
+  s = reduce(ready(), { type: "form", patch: { leverage: 1.55, tierIndex: 1 } });
+  assert.ok([1.5, 1.6].includes(s.form.leverage));
+  s = reduce(s, { type: "form", patch: { leverage: 1.3, tierIndex: 1 } });
+  const o = openPreview(s);
+  assert.equal(o.N, (o.C * 13n) / 10n);
+  assert.equal(o.leverage, 1.3);
+  assert.equal(reduce(s, { type: "form", patch: { leverage: 0 } }).form.leverage, 0.1);
+  // when the market changes under the form
+  let m = multi();
+  m = reduce(m, { type: "form", patch: { leverage: 4, widthIndex: 0 } });
+  m = reduce(m, { type: "select-market", id: 4 });
+  assert.ok(m.form.leverage <= leverageCap(m.market, m.form.side, m.market.rangeWidthsBps[m.form.widthIndex], m.form.tierIndex));
+  assert.ok(m.form.leverage <= 3);
+});
+
+test("T6: a market where even 0.1x fails offers no leverage and cannot be opened", () => {
+  const bad = { ...market, maintBps: 60_000, rangeWidthsBps: [9000, 9500, 9900] };
+  assert.equal(leverageCap(bad, 1, 9900, 0), 0);
+  let s = reduce(ready(), { type: "market", market: bad, slot: 1_000, now: 10_000 });
+  s = reduce(s, { type: "form", patch: { side: 1, widthIndex: 2 } });
+  assert.equal(openPreview(s).ok, false);
+});
+
+test("T6: memecoin copy says lower leverage, wider ranges, shorter grace, and bot-posted admin-controlled prices", () => {
+  assert.match(COPY.memecoin, /lower leverage/i);
+  assert.match(COPY.memecoin, /wider (price )?ranges/i);
+  assert.match(COPY.memecoin, /shorter grace/i);
+  assert.match(COPY.memecoin, /Ringside's bot/);
+  assert.match(COPY.memecoin, /paper app/i);
+  assert.match(COPY.memecoin, /admin/i);
+  assert.match(COPY.memecoin, /TWAP/, "I3: the mark is the paper app's TWAP");
+  assert.match(COPY.memecoin, /mainnet pools?/i);
+  assert.match(COPY.memecoin, /thin/i);
+  assert.match(COPY.memecoin, /can be moved|can move/i, "I3: says it can be moved");
+  assert.match(COPY.faucetIntro, /wallet and IP address.*7 days|7 days.*wallet and IP/i, "I3: the faucet says what it stores");
+  assert.match(COPY.leverageCap, /circuit|accepts|safe/i);
+});
+
+test("T6: faucet client builds the exact claim message, signs it, and posts what the faucet server reads", async () => {
+  const wallet = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+  const day = "2026-12-10", at = Date.UTC(2026, 11, 10, 8, 30);
+  assert.equal(utcDay(at), day);
+  const signed = [], sent = [];
+  const sig = Uint8Array.from({ length: 64 }, (_, i) => i);
+  const c = createFaucetClient({
+    base: "https://app.test/zk-faucet", now: () => at,
+    sign: async (m) => { signed.push(m); return sig; },
+    fetch: async (url, init) => { sent.push({ url, init }); return { status: 200, json: async () => ({ ok: true, usdc: 1000, sol: 0.05, signature: "x" }) }; },
+  });
+  await c.claim(wallet);
+  assert.deepEqual(signed, [claimMessage(wallet, day)]);
+  assert.equal(signed[0], `Ringside devnet faucet v1\nwallet: ${wallet}\nday: 2026-12-10`);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].url, "https://app.test/zk-faucet/claim");
+  assert.equal(sent[0].init.method, "POST");
+  assert.equal(sent[0].init.headers["content-type"], "application/json");
+  assert.deepEqual(JSON.parse(sent[0].init.body), { wallet, day, signature: Buffer.from(sig).toString("base64") });
+});
+
+test("T6: faucet status shows what is left today, and is null (not an error) when the faucet is off", async () => {
+  const mk = (fetch) => createFaucetClient({ base: "https://app.test/zk-faucet", sign: async () => new Uint8Array(64), fetch });
+  assert.deepEqual(await mk(async (u) => { assert.equal(u, "https://app.test/zk-faucet/status"); return { status: 200, json: async () => ({ remainingToday: 37, faucetUsdc: 5000, faucetSol: 2 }) }; }).status(), { remainingToday: 37, faucetUsdc: 5000, faucetSol: 2 });
+  assert.equal(await mk(async () => ({ status: 404, json: async () => ({ error: "not_found" }) })).status(), null);
+  assert.equal(await mk(async () => { throw new Error("down"); }).status(), null);
+  assert.equal((await mk(async () => ({ status: 200, json: async () => ({ remainingToday: 3, faucetUsdc: null, faucetSol: null }) })).status()).remainingToday, 3);
+});
+
+test("T6: every faucet error code has its own plain message, and a refusal reaches the user as that message", async () => {
+  const codes = ["already_claimed", "ip_limit", "global_limit", "faucet_empty", "wrong_day", "bad_signature", "bad_request", "pending", "send_failed", "too_large", "unsupported_media_type", "method_not_allowed", "not_found", "network", "internal"];
+  const texts = codes.map(faucetErrorText);
+  assert.ok(texts.every((t) => t.length > 20 && !/[a-z]+_[a-z]+/.test(t)), "plain sentences, no codes");
+  for (const c of ["already_claimed", "ip_limit", "global_limit", "faucet_empty", "wrong_day", "bad_signature", "pending", "send_failed", "network"]) assert.equal(texts.filter((t) => t === faucetErrorText(c)).length, 1, `${c} is distinct`);
+  assert.match(faucetErrorText("already_claimed"), /already claimed today/);
+  assert.match(faucetErrorText("faucet_empty"), /out of funds/);
+  assert.match(faucetErrorText("whatever"), /problem/);
+  const http = { already_claimed: 429, wrong_day: 400, faucet_empty: 503 };
+  for (const [code, status] of Object.entries(http)) {
+    const c = createFaucetClient({ base: "b", sign: async () => new Uint8Array(64), fetch: async () => ({ status, json: async () => ({ error: code }) }) });
+    await assert.rejects(c.claim("W"), (e) => e.message === faucetErrorText(code) && e.code === code);
+  }
+  const net = createFaucetClient({ base: "b", sign: async () => new Uint8Array(64), fetch: async () => { throw new Error("ECONNREFUSED 10.0.0.1"); } });
+  await assert.rejects(net.claim("W"), (e) => e.message === faucetErrorText("network") && !/ECONN/.test(e.message));
+  const odd = createFaucetClient({ base: "b", sign: async () => new Uint8Array(64), fetch: async () => ({ status: 502, json: async () => { throw new Error("html"); } }) });
+  await assert.rejects(odd.claim("W"), (e) => e.message === faucetErrorText("internal"));
+  // a wallet that refuses to sign sends nothing
+  let calls = 0;
+  const refuse = createFaucetClient({ base: "b", sign: async () => { throw new Error("User rejected"); }, fetch: async () => { calls++; return { status: 200, json: async () => ({}) }; } });
+  await assert.rejects(refuse.claim("W"));
+  assert.equal(calls, 0);
+});
+
+// ---- Task 6 fix round 1: positions in a market missing from the list ----
+import { resolveMarketId, loadMarketsInfo } from "../dist/zk/page/markets.js";
+
+test("T6 fix: a scanned position in an unlisted market still appears, its market is added, and it is polled and refreshed like the rest", () => {
+  let s = multi();
+  s = reduce(s, { type: "add-markets", markets: [{ id: 9, coin: "#9", address: "MK9" }] });
+  assert.deepEqual(s.markets.map((m) => m.id), [1, 4, 5, 9]);
+  assert.equal(s.markets[3].discovered, true);
+  assert.equal(reduce(s, { type: "add-markets", markets: [{ id: 9, coin: "#9" }, { id: 1, coin: "X" }] }).markets.length, 4, "known ids are not added twice");
+  s = reduce(s, { type: "market", id: 9, market: { ...market, markQ64: 7n * Q }, slot: 1_000, now: 10_000 });
+  s = reduce(s, { type: "scanned", entries: [{ marketId: 9, chain: chain({ account: "U1", lo: 5n * Q, hi: 9n * Q, entryQ64: 7n * Q }), memo: memo() }] });
+  assert.deepEqual(positionsByMarket(s).map((g) => [g.marketId, g.coin, g.positions[0].account]), [[9, "#9", "U1"]]);
+  const v = positionView(s, s.positions[0]);
+  assert.equal(v.mark, 7n * Q, "its own market's mark");
+  // a list reload (retry) keeps the discovered market unless the list now names it
+  const r = reduce(s, { type: "markets", markets: [{ id: 1, coin: "SOL" }, { id: 4, coin: "WIF" }] });
+  assert.deepEqual(r.markets.map((m) => m.id), [1, 4, 9]);
+  const named = reduce(s, { type: "markets", markets: [{ id: 9, coin: "MEME" }, { id: 1, coin: "SOL" }] });
+  assert.deepEqual(named.markets.map((m) => [m.id, m.coin, !!m.discovered]), [[9, "MEME", false], [1, "SOL", false]]);
+  // a refresh is due for the hidden-no-more position when its market's mark leaves the range
+  const out = reduce(s, { type: "market", id: 9, market: { ...market, markQ64: 9n * Q }, slot: 1_001, now: 10_001 });
+  assert.equal(positionView(out, out.positions[0]).refreshDue, true);
+});
+
+test("T6 fix: an unlisted market is accepted only if its id derives back to the address the account names", async () => {
+  const derive = (id) => `MK${id}`;
+  const known = new Map();
+  let reads = 0;
+  const ok = async () => { reads++; return 9; };
+  assert.equal(await resolveMarketId("MK9", known, ok, derive), 9);
+  assert.equal(await resolveMarketId("MK9", known, ok, derive), 9);
+  assert.equal(reads, 1, "remembered");
+  assert.equal(await resolveMarketId("MKX", known, async () => 9, derive), null, "id does not derive to this address");
+  assert.equal(await resolveMarketId("MKX", known, async () => { throw new Error("x"); }, derive), null, "answer for MKX is remembered as not a market");
+  assert.equal(await resolveMarketId("MKY", known, async () => null, derive), null, "not a program market");
+  const flaky = new Map();
+  assert.equal(await resolveMarketId("MK3", flaky, async () => { throw new Error("rpc"); }, derive), null);
+  assert.equal(flaky.has("MK3"), false, "a failed read is retried on the next poll");
+  assert.equal(await resolveMarketId("MK3", flaky, async () => 3, derive), 3);
+  for (const bad of [-1, 1.5, 2 ** 33, NaN]) assert.equal(await resolveMarketId(`MK${bad}`, new Map(), async () => bad, () => `MK${bad}`), null);
+});
+
+test("T6 fix: the market list is called incomplete (and so asked again) after a fallback or a market the service could not read", async () => {
+  const fb = fallbackMarkets("1", "SOL");
+  const resp = (markets) => async () => ({ status: 200, json: async () => ({ markets }) });
+  const a = { id: 1, coin: "SOL", available: true }, b = { id: 4, coin: "WIF", available: true };
+  assert.equal((await loadMarketsInfo("https://x", fb, resp([a, b]))).complete, true);
+  const part = await loadMarketsInfo("https://x", fb, resp([a, { id: null, coin: "WIF", available: false }]));
+  assert.equal(part.complete, false);
+  assert.deepEqual(part.markets.map((m) => m.id), [1]);
+  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => { throw new Error("down"); }), { markets: fb, complete: false });
+  assert.deepEqual(await loadMarketsInfo("", fb, resp([a])), { markets: fb, complete: false });
+  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => ({ status: 404, json: async () => ({}) })), { markets: fb, complete: false });
+});
+
+test("market owner: with VITE_ZK_AUTHORITY set, only that authority's markets take new positions", () => {
+  const ours = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", theirs = "11111111111111111111111111111112";
+  assert.equal(marketOwnerOk(ours, ours), true);
+  assert.equal(marketOwnerOk(theirs, ours), false);
+  assert.equal(marketOwnerOk(ours.toLowerCase(), ours), false, "base58 is case-sensitive: no loose match");
+  assert.equal(marketOwnerOk(theirs, ""), true, "unset: nothing is pinned, so nothing is checked");
+  assert.match(COPY.wrongOwner, /will not open a position/);
+});

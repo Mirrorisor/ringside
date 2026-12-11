@@ -15,7 +15,12 @@ services:
       dockerfile: deploy/Dockerfile
       target: social
     image: ringside-social:local
-    env_file: .env
+    env_file:
+      - .env
+      # ZK routes (public positions, theses) are OFF unless this file exists (docs/zk-devnet.md, "Turning on the social ZK routes"). Never put ZK settings in
+      # .env. Even a wrong file cannot stop the service: any ZK problem logs one warning and leaves only the /zk routes off.
+      - path: zk-social.env
+        required: false
     environment:
       # Fixed by the image layout, not by .env.
       SOCIAL_HOST: "0.0.0.0"
@@ -40,6 +45,11 @@ services:
     image: ringside-web:local
     environment:
       APP_DOMAIN: ${APP_DOMAIN:?set APP_DOMAIN in deploy/.env}
+    # zk.env (optional) may set ZK_CONNECT_SRC: the origins the /private page may call (the devnet RPC it was built with, VITE_ZK_RPC), used only for that page's
+    # Content-Security-Policy. The RPC URL is public anyway (it is inlined into the page).
+    env_file:
+      - path: zk.env
+        required: false
     ports:
       - "80:80"
       - "443:443"
@@ -49,8 +59,45 @@ services:
       - caddy_config:/config
       # TradingView Advanced Charts (proprietary; never in the repo). A missing host directory is harmless: Docker creates it empty, Caddy answers 404, the app uses Lightweight Charts.
       - /opt/ringside/charting_library:/srv/charting_library:ro
+      # ZK devnet pilot page (optional, docs/zk-devnet.md): private.html + zk/ + assets/ built on the founder's laptop and copied here. Absent or empty
+      # (the default) changes nothing: Caddy only serves /private when /opt/ringside/zk-pilot/private.html exists.
+      - /opt/ringside/zk-pilot:/srv/zk-pilot:ro
     depends_on:
       - social
+    restart: unless-stopped
+    logging: *logging
+
+  # ZK private-perps devnet pilot keeper + mark-bot. OFF by default: only `docker compose --profile zk up -d zk-keeper` starts it, so the paper
+  # app is unaffected otherwise. Needs ZK_RPC_URL and ZK_PROGRAM_ID in deploy/zk.env (not .env: the paper services never read it; no :? checks here
+  # because compose reads this file even when the profile is off) and the keeper keypair at /opt/ringside/zk-keeper.json on the host, outside the
+  # repository and the image.
+  zk-keeper:
+    profiles: ["zk"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: zk-keeper
+    image: ringside-zk-keeper:local
+    env_file:
+      - path: zk.env
+        required: false
+    # One pass every ZK_INTERVAL_SECS (default 10): ONE program scan for every market, then fills/forfeits/sweeps, and one batched set_mark transaction.
+    # ZK_MARKET_SOURCES (e.g. 1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<mint>) lists the markets and their price sources. An older zk.env that only has
+    # ZK_MARKET=1 keeps working: it runs `--market 1 --mark-bot` (= 1:hl:SOL). ZK_PAPER_URL is the paper service on the compose network (default http://social:8791).
+    command:
+      - sh
+      - -c
+      - 'test -n "$$ZK_RPC_URL" && test -n "$$ZK_PROGRAM_ID" || { echo "set ZK_RPC_URL and ZK_PROGRAM_ID in deploy/zk.env" >&2; exit 2; }; export HL_API_URL="$$ZK_HL_API_URL"; export ZK_PAPER_URL="$${ZK_PAPER_URL:-http://social:8791}"; if [ -n "$$ZK_MARKET_SOURCES" ]; then set -- --sources "$$ZK_MARKET_SOURCES"; else set -- --market "$${ZK_MARKET:-1}" --mark-bot; fi; exec node dist/zk/keeper-cli.js --rpc "$$ZK_RPC_URL" --program "$$ZK_PROGRAM_ID" --keypair /run/zk/keeper.json --interval "$${ZK_INTERVAL_SECS:-10}" "$$@"'
+    volumes:
+      - /opt/ringside/zk-keeper.json:/run/zk/keeper.json:ro
+      # Tester faucet (ZK_FAUCET=1 in zk.env): its funded keypair, read-only, in THIS service only (never social), and the claims log on a named volume.
+      # Create /opt/ringside/zk-faucet.json on the host BEFORE the first start, as for the keeper key (docs/zk-devnet.md): if it is missing Docker creates a
+      # directory there and the faucet refuses to start (the keeper itself carries on). The faucet listens on 8792 on the compose network only: no ports: here.
+      - /opt/ringside/zk-faucet.json:/run/zk/faucet.json:ro
+      - zk-faucet-data:/data/zk-faucet
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
     logging: *logging
 
@@ -58,3 +105,4 @@ volumes:
   ringside-data:
   caddy_data:
   caddy_config:
+  zk-faucet-data:

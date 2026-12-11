@@ -38,12 +38,24 @@ COPY --from=build /repo/client/dist ./dist
 # They write to /data/backtest, see deploy/README.md "Memecoin backtest".
 # The SQLite database lives in the /data volume, owned by the unprivileged `node` user (uid 1000).
 RUN mkdir -p /data && chown node:node /data
+# The program IDL, for the optional /zk routes (default ZK_IDL_PATH ../target/idl/... from /app). Harmless when they are off.
+COPY --from=build /repo/target/idl/ringside_zk_perps.json /target/idl/ringside_zk_perps.json
 VOLUME /data
 USER node
 EXPOSE 8791
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.SOCIAL_PORT||8791)+'/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 CMD ["node", "dist/social/main.js"]
+
+# ---- zk-keeper: the devnet ZK pilot keeper + mark-bot (optional; docker compose --profile zk, see docs/zk-devnet.md) -------------------------
+# Same compiled client (and program IDL) as `social`. Not built unless the zk profile is enabled. It holds no database; its only listener is the optional faucet on 8792 (compose network, never published).
+FROM social AS zk-keeper
+# The faucet's claims log lives on a named volume here (uid 1000 must own the mount point; the root filesystem is read-only at runtime).
+USER root
+RUN mkdir -p /data/zk-faucet && chown node:node /data/zk-faucet
+USER node
+HEALTHCHECK NONE
+CMD ["node", "dist/zk/keeper-cli.js"]
 
 # ---- web: Caddy + the built app ------------------------------------------------------------------------------------
 # Pinned (tag + multi-arch index digest) so the TLS stack cannot change under us. 2.10+ negotiates the post-quantum hybrid

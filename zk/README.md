@@ -1,0 +1,96 @@
+# Ringside ZK private perps: circuits, spec and fixtures
+
+Circom circuits (`circuits/`), the plaintext JS spec they are tested against (`spec/`), and the scripts that
+produce the verifying keys and the proof fixtures used by the Solana program
+(`programs/ringside_zk_perps`) and its tests (`tests/tests/zk*.rs`).
+
+Product promise: **hidden while open, settled in public.** Nobody can hunt your liquidation price, copy
+your entry, or see your size while the trade is live.
+
+## What is hidden and what is public
+
+| What | Who can see |
+|---|---|
+| That an account exists, its wallet, collateral tier, open/close times, `basis` | everyone |
+| Range `[lo, hi]` (says the liquidation price is outside it) | everyone |
+| Range width over time vs public entry can indicate side after large moves; band and range are fixed functions of the mark to avoid leaking leverage | everyone |
+| Settle within the settle window (30 days after close) or an unsettled loser's escrow is swept to the LP | everyone |
+| **At close: realised PnL and payout** — with public entry/exit marks this reveals size and side **after** the position closes | everyone |
+| Forfeits | everyone (no position details) |
+| Side, size, leverage while open | owner only |
+
+Not post-quantum: Groth16 rests on elliptic-curve pairings.
+
+## DEV keys: not for mainnet
+
+The proving and verifying keys in this repository come from a **single-contributor, local** setup
+(`scripts/setup-dev.mjs`: a local powers of tau, 2^14, plus one phase-2 contribution per circuit, labelled
+"DEV single contributor"). Whoever ran it could have kept the toxic waste and forge proofs. The verifying keys
+(`spec/vkeys/`, `programs/ringside_zk_perps/src/vk.rs`) and fixture proofs (`tests/fixtures/zk/`) are committed;
+the `.zkey` and `.ptau` files are generated and gitignored. Before any mainnet deployment, run a public
+multi-party ceremony (a public phase 1 plus independent phase-2 contributors per circuit) and regenerate
+`vk.rs` and the fixtures. The program's `set_mark` only works in `devnet` builds (an Authority-priced test market).
+
+## Tests
+
+```
+cd zk && npm ci && npm test
+```
+
+`npm test` compiles the circuits itself (circom2 wasm via a shim) and checks the spec, the committed fixtures
+and verifying keys. It does not need the dev zkeys, so a fresh checkout is enough.
+
+## Regenerating keys and fixtures
+
+Needed only when a circuit, the public-input layout, the test parameters or the dev keys change.
+
+```
+cd zk
+npm run setup:dev      # compile circuits, local setup into zk/build/, write spec/vkeys/*, then
+                       # scripts/export-vk.mjs rewrites programs/ringside_zk_perps/src/vk.rs
+npm run params         # only if the test parameters change: rewrites spec/test-params.json
+                       # (needs the gitignored dev keypair target/deploy/ringside_zk_perps-keypair.json)
+npm run fixtures       # rewrites tests/fixtures/zk/*.json (open, refresh, settle proofs)
+```
+
+Then update `testing::test_params()` in the program if the parameters changed (a unit test asserts it equals
+`spec/test-params.json`), and rerun `cargo test -p ringside_zk_perps` and `cd tests && cargo test --test zk --test zk_attacks`.
+Fixtures are bound to the program id, market, account PDA, owner, payout wallet, `seq` and `params_version`,
+so any change to those requires regenerating them.
+
+## Notes for the audit
+
+- **Forfeit needs continuous observation.** `mark_out_of_range` records the price-source slot of each out-of-range
+  observation (`oor_price_slot`); a gap longer than `max_mark_age_slots` restarts the clock, and `forfeit` over a
+  gap resets it instead of forfeiting. A keeper must therefore call `mark_out_of_range` at least once per freshness
+  window while a position waits out its grace (the liveness burden is on the keeper, not the trader).
+- `check_proof` (feature `test-hooks`) is a test-only instruction; it is not in the committed IDL or in the
+  mainnet/devnet builds.
+
+## Known limitations (accepted, from the 10 Dec 2026 audit)
+
+- **Brief returns to range can be missed (audit L-1).** The grace clock only sees what keepers observe. A position
+  that is back inside its range for less than `max_mark_age_slots` between two observations keeps its original
+  `out_of_range_since`, so it can be forfeited although it was in range part of the grace. With an Authority price the
+  owner's app should call `mark_out_of_range` itself after returning; with a perps price keep
+  `max_mark_age_slots` below two TWAP windows. Pinned by `doc_l1_known_limitation_*` in `tests/tests/zk_audit.rs`.
+- **A dead price source freezes closing positions (audit L-3).** `fill_close` and `forfeit` need a fresh price, so a
+  `PendingClose` waits until one returns (`fill_open` has a refund deadline; the close does not). `price_source` is
+  immutable, so this depends on the source staying alive. Pinned by `doc_l3_known_limitation_*`.
+
+## Parameters added by the audit fixes
+
+- `refresh_slack_secs` (> 0): a refresh proof may lag the on-chain funding index by `max_rate_per_hour x
+  refresh_slack_secs / 3600`; the proof's `Fmax` is the position's own headroom plus that slack, and `refresh` takes the
+  proved index as `i_proof`.
+- `open_window_slots` (> 0): a pending open can be filled only up to `request + fill_delay + open_window_slots`;
+  after that the collateral is refunded and the open fee goes to insurance (a stale price still refunds the full tier).
+- Live positions snapshot `maint_bps`, `range_widths_bps`, `range_lifetime_secs` and `refresh_slack_secs` (and the exit terms) at the
+  fill, so `set_params` never affects an open position; new terms apply to new positions.
+
+## v1 simplifications (to revisit in Plan 3)
+
+1. **Fills use the stored TWAP mark only** (the perps `band_anchor_q64`). The spec's "worst of mark and spot"
+   needs a spot read from the pool or curve, so until then the fill delay, the band and the open fee are the
+   only defence against TWAP-lag arbitrage, and `max_notional` stays small.
+2. **Funding is a capped borrow fee both sides pay** (the index is non-decreasing), not premium-based.

@@ -1,0 +1,147 @@
+import { existsSync } from "node:fs";
+import test, { after } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { Keypair, PublicKey, ComputeBudgetProgram } from "@solana/web3.js";
+import * as snarkjs from "snarkjs";
+import { openWitness, refreshWitness, settleWitness } from "../dist/zk/inputs.js";
+import { prove, terminateProver } from "../dist/zk/prove.js";
+import { zkProgram, requestOpenIx, settleIx, refreshIx, marketPda, accountPda, vaultPda } from "../dist/zk/program.js";
+import { splitKey } from "../../zk/spec/encode.mjs";
+
+const fx = (n) => JSON.parse(readFileSync(new URL(`../../tests/fixtures/zk/${n}.json`, import.meta.url)));
+const vk = (c) => JSON.parse(readFileSync(new URL(`../../zk/spec/vkeys/${c}_vkey.json`, import.meta.url)));
+const idl = JSON.parse(readFileSync(new URL("../../target/idl/ringside_zk_perps.json", import.meta.url)));
+const build = new URL("../../zk/build/", import.meta.url).pathname;
+// The DEV proving keys (zk/build) are generated locally and never committed, so CI skips the proving tests;
+// the local-validator run (npm run test:zk-int) proves on chain wherever they exist.
+const noKeys = !existsSync(new URL("open_final.zkey", `file://${build}`)) && "zk/build (DEV proving keys) not present";
+const files = (c) => ({ wasm: `${build}${c}_js/${c}.wasm`, zkey: `${build}${c}_final.zkey` });
+const B = (x) => BigInt(x);
+const pk = (s) => new PublicKey(s);
+const bytes = (x) => { let h = B(x).toString(16).padStart(64, "0"); return Array.from(Buffer.from(h, "hex")); };
+after(() => terminateProver());
+
+const common = (m) => ({
+  posSecret: B(m.inputs.ownerSecret), salt: B(m.inputs.salt), side: B(m.inputs.side), N: B(m.inputs.N), C: B(m.inputs.C),
+  account: pk(m.keys.account), owner: pk(m.keys.owner), seq: B(m.inputs.seq), paramsVersion: B(m.inputs.paramsVersion),
+});
+const pub = (circuit, w, names) => names.map((n) => w[n].toString());
+const ORDER = {
+  open: ["commitment","C","bandLo","bandHi","lo","hi","Fmax","maintBps","maxLev","maxNotional","accountHi","accountLo","ownerHi","ownerLo","seq","paramsVersion"],
+  refresh: ["commitment","C","E","Isnap","Inow","Fmax","lo","hi","maintBps","accountHi","accountLo","ownerHi","ownerLo","seq","paramsVersion"],
+  settle: ["commitment","C","E","M","Isnap","Iclose","P","maxPayoutMult","accountHi","accountLo","ownerHi","ownerLo","destHi","destLo","seq","paramsVersion"],
+};
+const decimals = (f) => f.public.map((a) => BigInt("0x" + Buffer.from(a).toString("hex")).toString());
+
+async function build_(name) {
+  const f = fx(name), m = f.meta, i = m.inputs, c = common(m);
+  if (m.circuit === "open") {
+    return { f, w: await openWitness({ ...c, bandLo: B(i.bandLo), bandHi: B(i.bandHi), lo: B(i.lo), hi: B(i.hi), Fmax: B(i.Fmax),
+      maintBps: B(i.maintBps), maxLev: B(i.maxLev), maxNotional: B(i.maxNotional) }) };
+  }
+  if (m.circuit === "refresh") {
+    return { f, w: await refreshWitness({ ...c, E: B(i.E), Isnap: B(i.Isnap), Inow: B(i.Inow), Fmax: B(i.Fmax), lo: B(i.lo), hi: B(i.hi), maintBps: B(i.maintBps) }) };
+  }
+  return { f, w: await settleWitness({ ...c, E: B(i.E), M: B(i.M), Isnap: B(i.Isnap), Iclose: B(i.Iclose), P: B(i.P), maxPayoutMult: B(i.maxPayoutMult), dest: pk(m.keys.dest) }) };
+}
+
+for (const name of ["open_long_ok", "open_short_ok", "refresh_ok", "settle_win", "settle_loss_zero"]) {
+  test(`${name}: witness rebuilt from fixture meta gives the fixture's public signals`, async () => {
+    const { f, w } = await build_(name);
+    assert.deepEqual(pub(f.meta.circuit, w, ORDER[f.meta.circuit]), decimals(f));
+    assert.ok(w.ownerSecret !== undefined && w.salt !== undefined && w.side !== undefined && w.N !== undefined);
+    assert.equal(w.posSecret, undefined);
+  });
+}
+
+for (const name of ["open_long_ok", "refresh_ok", "settle_win"]) {
+  test(`${name}: prove() verifies against zk/spec/vkeys and matches the fixture byte layout`, { skip: noKeys }, async () => {
+    const { f, w } = await build_(name);
+    const c = f.meta.circuit;
+    const out = await prove(c, w, files(c));
+    assert.equal(out.a.length, 64); assert.equal(out.b.length, 128); assert.equal(out.c.length, 64);
+    assert.deepEqual(out.publicSignals, decimals(f));
+    // same layout as the fixture: b and c are not randomised away (a/b/c differ per proof, so compare structure)
+    const FQ = 21888242871839275222246405745257275088696311157297823662689037894645226208583n;
+    const be = (u) => BigInt("0x" + Buffer.from(u).toString("hex"));
+    assert.ok(be(out.a.slice(0, 32)) < FQ && be(out.a.slice(32)) < FQ);
+    // un-negate a, rebuild snarkjs proof from bytes, verify
+    const ay = (FQ - be(out.a.slice(32))) % FQ;
+    const proof = {
+      pi_a: [be(out.a.slice(0, 32)).toString(), ay.toString(), "1"],
+      pi_b: [[be(out.b.slice(32, 64)).toString(), be(out.b.slice(0, 32)).toString()], [be(out.b.slice(96)).toString(), be(out.b.slice(64, 96)).toString()], ["1", "0"]],
+      pi_c: [be(out.c.slice(0, 32)).toString(), be(out.c.slice(32)).toString(), "1"],
+      protocol: "groth16", curve: "bn128",
+    };
+    assert.equal(await snarkjs.groth16.verify(vk(c), out.publicSignals, proof), true);
+    // the fixture itself decodes the same way (layout check)
+    assert.equal(f.proof_a.length, 64); assert.equal(f.proof_b.length, 128); assert.equal(f.proof_c.length, 64);
+  });
+}
+
+test("prove() accepts Uint8Array artifacts (browser path)", { skip: noKeys }, async () => {
+  const { f, w } = await build_("settle_loss_zero");
+  const fl = files("settle");
+  const out = await prove("settle", w, { wasm: new Uint8Array(readFileSync(fl.wasm)), zkey: new Uint8Array(readFileSync(fl.zkey)) });
+  assert.deepEqual(out.publicSignals, decimals(f));
+});
+
+const wallet = Keypair.generate();
+const programId = pk(fx("open_long_ok").meta.keys.programId);
+const provider = { connection: {}, publicKey: wallet.publicKey, wallet: { publicKey: wallet.publicKey } };
+
+test("PDA helpers match the fixture keys", () => {
+  const m = fx("open_long_ok").meta;
+  const market = marketPda(programId, 1);
+  assert.equal(market.toBase58(), m.keys.market);
+  assert.equal(accountPda(programId, market, pk(m.keys.owner), B(m.accountId)).toBase58(), m.keys.account);
+  assert.notEqual(vaultPda(programId, market).toBase58(), market.toBase58());
+});
+
+test("requestOpenIx account metas match the program's RequestOpen order", async () => {
+  const m = fx("open_long_ok").meta;
+  const owner = pk(m.keys.owner);
+  const program = zkProgram(provider, programId, idl);
+  assert.equal(program.programId.toBase58(), programId.toBase58());
+  const market = pk(m.keys.market);
+  const ownerUsdc = Keypair.generate().publicKey;
+  const proof = { a: new Uint8Array(64).fill(1), b: new Uint8Array(128).fill(2), c: new Uint8Array(64).fill(3) };
+  const memo = new Uint8Array(64).fill(9);
+  const ixs = await requestOpenIx(program, {
+    owner, marketId: 1, accountId: B(m.accountId), ownerUsdc, commitment: Uint8Array.from(bytes(m.inputs.commitment)), tierIndex: 1,
+    bandLo: B(m.inputs.bandLo), bandHi: B(m.inputs.bandHi), lo: B(m.inputs.lo), hi: B(m.inputs.hi), proof, memo,
+  });
+  assert.equal(ixs.length, 2);
+  const cu = ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 });
+  assert.deepEqual(ixs[0].data, cu.data);
+  assert.equal(ixs[0].programId.toBase58(), cu.programId.toBase58());
+  const ix = ixs[1];
+  assert.equal(ix.programId.toBase58(), programId.toBase58());
+  const reqOpen = idl.instructions.find((i) => i.name === "request_open");
+  assert.deepEqual(ix.keys.map((k) => [k.isSigner, k.isWritable]), reqOpen.accounts.map((a) => [!!a.signer, !!a.writable]));
+  const [mk, ac, vt] = [market, pk(m.keys.account), vaultPda(programId, market)];
+  assert.deepEqual(ix.keys.slice(0, 5).map((k) => k.pubkey.toBase58()), [owner, mk, ac, vt, ownerUsdc].map((x) => x.toBase58()));
+  assert.equal(ix.keys[5].pubkey.toBase58(), "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+  assert.equal(ix.keys[6].pubkey.toBase58(), "11111111111111111111111111111111");
+  const dec = program.coder.instruction.decode(Buffer.from(ix.data));
+  assert.equal(dec.name, "requestOpen");
+  assert.equal(dec.data.tierIndex, 1);
+  assert.equal(dec.data.accountId.toString(), m.accountId);
+  assert.equal(dec.data.proof.a.length, 64);
+  assert.deepEqual(Array.from(dec.data.memo), Array.from(memo));
+});
+
+test("settleIx and refreshIx carry a compute budget; price accounts go in remaining accounts", async () => {
+  const m = fx("settle_win").meta;
+  const program = zkProgram(provider, programId, idl);
+  const proof = { a: new Uint8Array(64), b: new Uint8Array(128), c: new Uint8Array(64) };
+  const price = Keypair.generate().publicKey;
+  const s = await settleIx(program, { owner: pk(m.keys.owner), marketId: 1, accountId: 1n, dest: pk(m.keys.dest), p: 1298699999n, proof, remaining: [price] });
+  assert.equal(s.length, 2);
+  assert.equal(s[1].keys.length, 7);
+  assert.equal(s[1].keys[6].pubkey.toBase58(), price.toBase58());
+  const r = await refreshIx(program, { owner: pk(m.keys.owner), marketId: 1, accountId: 1n, lo: 1n, hi: 2n, iProof: 0n, proof });
+  assert.equal(r.length, 2);
+  assert.equal(r[1].keys.length, 3);
+});

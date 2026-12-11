@@ -1,0 +1,366 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Keypair } from "@solana/web3.js";
+import { planActions, usdToMarkQ64, MarkBot, KeeperBackoff, selectActions, BACKOFF_FAILURES, BACKOFF_PASSES, afterMarksPosted } from "../dist/zk/keeper.js";
+
+const Q = 1n << 64n;
+const market = (o = {}) => ({
+  id: 1, usdcMint: Keypair.generate().publicKey, maxMarkAgeSlots: 150, fillDelaySlots: 2, openWindowSlots: 100,
+  ratePerHour: 0n, lastFundingTs: 1_000_000, ...o,
+});
+const acct = (status, o = {}) => ({
+  address: Keypair.generate().publicKey, status, requestSlot: 0, graceSlots: 300, outOfRangeSince: 0, oorPriceSlot: 0,
+  rangeExpiry: 2_000_000, lo: 90n * Q, hi: 110n * Q, closedTs: 0, claimWindowSecs: 1000, settleWindowSecs: 500, ...o,
+});
+const st = (o = {}) => ({ slot: 10_000, now: 1_000_100, mark: 100n * Q, markSlot: 9_990, market: market(), accounts: [], ...o });
+const kinds = (s) => planActions(s).map((a) => a.kind);
+const forAcct = (s, a) => planActions(s).filter((x) => x.account && x.account.equals(a.address)).map((x) => x.kind);
+
+test("pending open past the delay -> fillOpen; before the delay or with an old price -> nothing", () => {
+  const a = acct("PendingOpen", { requestSlot: 9_900 });
+  assert.deepEqual(forAcct(st({ accounts: [a] }), a), ["fillOpen"]);
+  const early = acct("PendingOpen", { requestSlot: 9_999 });
+  assert.deepEqual(forAcct(st({ accounts: [early] }), early), []);
+  // price observed no later than the request: the program errors (PriceNotNewer) until the stale deadline
+  const same = acct("PendingOpen", { requestSlot: 9_995 });
+  assert.deepEqual(forAcct(st({ accounts: [same] }), same), []);
+  // after the deadline (earliest + 4*maxAge) even a stale mark yields the refund path
+  const dead = acct("PendingOpen", { requestSlot: 1_000 });
+  assert.deepEqual(forAcct(st({ accounts: [dead], markSlot: 1 }), dead), ["fillOpen"]);
+});
+
+test("pending close past the delay with a newer price -> fillClose", () => {
+  const a = acct("PendingClose", { requestSlot: 9_900 });
+  assert.deepEqual(forAcct(st({ accounts: [a] }), a), ["fillClose"]);
+  const early = acct("PendingClose", { requestSlot: 9_999 });
+  assert.deepEqual(forAcct(st({ accounts: [early] }), early), []);
+});
+
+test("out-of-range account: observe when the clock is not started, then at least every maxAge/2", () => {
+  const fresh = acct("Open", { lo: 101n * Q });
+  assert.deepEqual(forAcct(st({ accounts: [fresh] }), fresh), ["observe"]);
+  // clock running, last observation 40 slots ago (< 75): nothing to pay for yet
+  const recent = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_900, oorPriceSlot: 9_950 });
+  assert.deepEqual(forAcct(st({ accounts: [recent] }), recent), []);
+  // 75 slots ago: due
+  const due = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_900, oorPriceSlot: 9_915 });
+  assert.deepEqual(forAcct(st({ accounts: [due] }), due), ["observe"]);
+  // expired range counts as out of range even with the mark inside
+  const expired = acct("Open", { rangeExpiry: 1_000_000 });
+  assert.deepEqual(forAcct(st({ accounts: [expired] }), expired), ["observe"]);
+  // PendingClose that cannot be filled yet is still observed
+  const pc = acct("PendingClose", { requestSlot: 9_999, hi: 99n * Q });
+  assert.deepEqual(forAcct(st({ accounts: [pc] }), pc), ["observe"]);
+});
+
+test("in-range account with a running clock -> observe (resets); in range with no clock -> nothing", () => {
+  const running = acct("Open", { outOfRangeSince: 9_000, oorPriceSlot: 9_980 });
+  assert.deepEqual(forAcct(st({ accounts: [running] }), running), ["observe"]);
+  const calm = acct("Open");
+  assert.deepEqual(forAcct(st({ accounts: [calm] }), calm), []);
+});
+
+test("grace elapsed with continuous observation -> forfeit (not observe); stale observation -> observe, no forfeit", () => {
+  const ok = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_600, oorPriceSlot: 9_950 });
+  assert.deepEqual(forAcct(st({ accounts: [ok] }), ok), ["forfeit"]);
+  // grace measured by the account's own grace_slots, not the market's
+  const longGrace = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_600, oorPriceSlot: 9_950, graceSlots: 500 });
+  assert.deepEqual(forAcct(st({ accounts: [longGrace] }), longGrace), []);
+  // last observation older than maxAge: forfeit would only reset, so observe instead
+  const gap = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_000, oorPriceSlot: 9_500, });
+  assert.deepEqual(forAcct(st({ accounts: [gap], slot: 10_000, markSlot: 9_990 }), gap), ["observe"]);
+  // PendingClose is forfeited the same way
+  const pc = acct("PendingClose", { requestSlot: 9_999, lo: 101n * Q, outOfRangeSince: 9_600, oorPriceSlot: 9_950 });
+  assert.deepEqual(forAcct(st({ accounts: [pc] }), pc), ["forfeit"]);
+  // back in range: never forfeit
+  const back = acct("Open", { outOfRangeSince: 9_600, oorPriceSlot: 9_950 });
+  assert.deepEqual(forAcct(st({ accounts: [back] }), back), ["observe"]);
+});
+
+test("a stale mark blocks every mark-dependent action but not sweeps", () => {
+  const o = acct("Open", { lo: 101n * Q });
+  const closed = acct("Closed", { closedTs: 1_000_000 - 600 });
+  const s = st({ accounts: [o, closed], markSlot: 5_000 });
+  assert.deepEqual(kinds(s), ["sweep"]);
+});
+
+test("closed past the settle window / forfeited past the claim window -> sweep; inside the window -> nothing", () => {
+  const now = 1_000_100;
+  const c1 = acct("Closed", { closedTs: now - 501 });
+  const c2 = acct("Closed", { closedTs: now - 500 }); // program needs now > closed + window
+  const f1 = acct("Forfeited", { closedTs: now - 1_001 });
+  const f2 = acct("Forfeited", { closedTs: now - 999 });
+  const s = st({ accounts: [c1, c2, f1, f2] });
+  assert.deepEqual(forAcct(s, c1), ["sweep"]);
+  assert.deepEqual(forAcct(s, c2), []);
+  assert.deepEqual(forAcct(s, f1), ["sweep"]);
+  assert.deepEqual(forAcct(s, f2), []);
+});
+
+test("plan never targets Done accounts", () => {
+  const d = acct("Done", { lo: 101n * Q, outOfRangeSince: 1, oorPriceSlot: 1, closedTs: 1, requestSlot: 1 });
+  assert.deepEqual(planActions(st({ accounts: [d] })), []);
+});
+
+test("crank when funding is running and old; not at rate 0 or when recent", () => {
+  assert.deepEqual(kinds(st({ market: market({ ratePerHour: 5n, lastFundingTs: 1_000_100 - 301 }) })), ["crank"]);
+  assert.deepEqual(kinds(st({ market: market({ ratePerHour: 5n, lastFundingTs: 1_000_100 - 10 }) })), []);
+  assert.deepEqual(kinds(st({ market: market({ ratePerHour: 0n, lastFundingTs: 0 }) })), []);
+});
+
+test("idempotent: the plan after a partial success does not repeat the forfeit", () => {
+  const a = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_600, oorPriceSlot: 9_950 });
+  const b = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_600, oorPriceSlot: 9_950 });
+  const first = planActions(st({ accounts: [a, b] }));
+  assert.deepEqual(first.map((x) => x.kind), ["forfeit", "forfeit"]);
+  // a succeeded (now Forfeited), b's tx was lost
+  const second = planActions(st({ accounts: [{ ...a, status: "Forfeited", closedTs: 1_000_100 }, b] }));
+  assert.deepEqual(second.map((x) => [x.kind, x.account.toBase58()]), [["forfeit", b.address.toBase58()]]);
+  // and the same plan twice is the same plan (pure)
+  assert.deepEqual(planActions(st({ accounts: [b] })), planActions(st({ accounts: [b] })));
+});
+
+test("usdToMarkQ64: round(usd * 2^64), rejects NaN / non-positive / non-finite / out of range", () => {
+  assert.equal(usdToMarkQ64(1), Q);
+  assert.equal(usdToMarkQ64(150), 150n * Q);
+  assert.equal(usdToMarkQ64(0.5), Q / 2n);
+  for (const bad of [NaN, 0, -1, Infinity, -Infinity, 2 ** 40, 1e-30]) assert.throws(() => usdToMarkQ64(bad), bad === 1e-30 ? /range/ : /price/);
+  assert.throws(() => usdToMarkQ64("150"), /price/);
+});
+
+test("mark-bot: sets once, rate-limits to 20 s, skips unchanged and failed fetches, never sends zero/NaN", async () => {
+  let t = 0, price = 150; const sent = []; let fail = false;
+  const bot = new MarkBot({
+    fetchUsd: async () => { if (fail) throw new Error("down"); return price; },
+    send: async (q) => { sent.push(q); }, nowMs: () => t,
+  });
+  assert.equal(await bot.tick(), "set"); assert.deepEqual(sent, [150n * Q]);
+  t = 10_000; price = 151; assert.equal(await bot.tick(), "rate-limited"); assert.equal(sent.length, 1);
+  t = 20_000; price = 150; assert.equal(await bot.tick(), "unchanged"); assert.equal(sent.length, 1);
+  t = 40_000; price = 150; assert.equal(await bot.tick(), "set", "heartbeat: an unchanged price is re-sent after 40 s"); assert.equal(sent.length, 2);
+  t = 60_000; fail = true; assert.equal(await bot.tick(), "fetch-failed"); assert.equal(sent.length, 2);
+  fail = false; price = NaN; assert.equal(await bot.tick(), "fetch-failed");
+  price = 0; assert.equal(await bot.tick(), "fetch-failed");
+  price = 152; assert.equal(await bot.tick(), "set"); assert.equal(sent.length, 3);
+  // a failed send does not count as sent: retried next tick after the interval
+  t = 80_000; price = 153; const bot2 = new MarkBot({ fetchUsd: async () => price, send: async () => { throw new Error("rpc"); }, nowMs: () => t });
+  assert.equal(await bot2.tick(), "send-failed");
+});
+
+test("M3: the plan puts forfeit and observe before fills, and fills before sweeps", () => {
+  const swept = acct("Closed", { closedTs: 1_000_100 - 600 });
+  const filling = acct("PendingOpen", { requestSlot: 9_000 });
+  const watching = acct("Open", { lo: 101n * Q });
+  const forfeiting = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_600, oorPriceSlot: 9_950 });
+  const plan = planActions(st({ market: market({ ratePerHour: 5n, lastFundingTs: 1_000_100 - 301 }), accounts: [swept, filling, watching, forfeiting] }));
+  assert.deepEqual(plan.map((a) => a.kind), ["crank", "observe", "forfeit", "fillOpen", "sweep"]);
+});
+
+test("M3: twenty permanently failing fills do not starve the forfeit that is behind them", () => {
+  const fills = Array.from({ length: 25 }, () => acct("PendingOpen", { requestSlot: 9_000 }));
+  const forfeiting = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_600, oorPriceSlot: 9_950 });
+  const plan = planActions(st({ accounts: [...fills, forfeiting] }));
+  const sent = selectActions(plan, undefined, 20);
+  assert.equal(sent.length, 20);
+  assert.equal(sent[0].kind, "forfeit", "first in line despite being last in chain order");
+});
+
+test("M3: three non-benign failures in a row back an account off for ten passes; success or a benign no-op resets the count", () => {
+  const bad = acct("PendingOpen", { requestSlot: 9_000 }), good = acct("PendingOpen", { requestSlot: 9_000 });
+  const plan = planActions(st({ accounts: [bad, good] }));
+  const b = new KeeperBackoff();
+  const pass = (fail) => {
+    b.beginPass();
+    const sel = selectActions(plan, b, 20);
+    for (const a of sel) if (a.account.equals(bad.address)) b.record(a.account, fail);
+    return sel.filter((a) => a.account.equals(bad.address)).length;
+  };
+  assert.equal(BACKOFF_FAILURES, 3);
+  assert.equal(BACKOFF_PASSES, 10);
+  assert.equal(pass(true), 1);
+  assert.equal(pass(true), 1);
+  assert.equal(pass(false), 1, "a benign / successful pass resets the streak");
+  assert.equal(pass(true), 1);
+  assert.equal(pass(true), 1);
+  assert.equal(pass(true), 1, "third in a row");
+  for (let i = 0; i < 10; i++) assert.equal(pass(true), 0, `skipped pass ${i + 1}`);
+  assert.equal(pass(true), 1, "tried again after ten passes");
+  // the healthy account was never skipped
+  b.beginPass();
+  assert.ok(selectActions(plan, b, 20).some((a) => a.account.equals(good.address)));
+  // crank (no account) is never backed off
+  assert.equal(selectActions([{ kind: "crank" }], b, 20).length, 1);
+});
+
+// ---- multi-market keeper ------------------------------------------------------------------------------------------------------------
+import { PublicKey, TransactionInstruction } from "@solana/web3.js";
+import { MultiMarkBot, chunkIxsBySize, groupAccountsByMarket, resolveSources } from "../dist/zk/keeper.js";
+
+const signerKey = Keypair.generate().publicKey;
+const other = Keypair.generate().publicKey;
+const mk = (auth = signerKey) => ({ authority: auth });
+const markets = (m) => new Map(Object.entries(m).map(([k, v]) => [Number(k), v]));
+const hlMap = (o = { SOL: 150, BTC: 60000, ETH: 3000 }) => async () => new Map(Object.entries(o));
+const paperRow = (o = {}) => ({ markQ64: (1000n * Q).toString(), decimals: 6, quoteAgeMs: 1000, tradable: false, ...o });
+const MINT = Keypair.generate().publicKey.toBase58();
+function bot(sources, o = {}) {
+  const sent = [], logs = [];
+  let t = 1_000_000;
+  const b = new MultiMarkBot({
+    sources: new Map(sources), signer: signerKey, hlMids: o.hl ?? hlMap(), paperMarkets: o.paper ?? (async () => new Map([[MINT, paperRow()]])),
+    send: o.send ?? (async (marks) => { sent.push(marks); }), nowMs: () => t, log: (m) => logs.push(m),
+  });
+  return { b, sent, logs, advance: (ms) => { t += ms; } };
+}
+const flat = (sent) => sent.flat().map((m) => [m.marketId, m.markQ64]);
+
+test("multi mark-bot: hl and paper markets all post in ONE batch with the Q64 USD marks", async () => {
+  let hlCalls = 0;
+  const { b, sent } = bot([[1, { kind: "hl", coin: "SOL" }], [2, { kind: "hl", coin: "BTC" }], [4, { kind: "paper", mint: MINT }]], { hl: async () => { hlCalls++; return hlMap()(); } });
+  const r = await b.tick(markets({ 1: mk(), 2: mk(), 4: mk() }));
+  assert.deepEqual(r.posted, [1, 2, 4]);
+  assert.equal(sent.length, 1);
+  assert.equal(hlCalls, 1);
+  assert.deepEqual(flat(sent), [[1, usdToMarkQ64(150)], [2, usdToMarkQ64(60000)], [4, usdToMarkQ64(150)]]); // 1000 lamports/base unit, 6 decimals => 1 SOL => 150 USD
+});
+
+test("multi mark-bot: a paper mint missing from the service, or a stale quote, skips only that market", async () => {
+  const gone = Keypair.generate().publicKey.toBase58();
+  const { b, sent } = bot([[1, { kind: "hl", coin: "SOL" }], [4, { kind: "paper", mint: gone }], [5, { kind: "paper", mint: MINT }]],
+    { paper: async () => new Map([[MINT, paperRow()]]) });
+  const r = await b.tick(markets({ 1: mk(), 4: mk(), 5: mk() }));
+  assert.deepEqual(r.posted, [1, 5]);
+  assert.deepEqual(flat(sent).map((x) => x[0]), [1, 5]);
+  const s2 = bot([[1, { kind: "hl", coin: "SOL" }], [5, { kind: "paper", mint: MINT }]], { paper: async () => new Map([[MINT, paperRow({ quoteAgeMs: 30_000 })]]) });
+  assert.deepEqual((await s2.b.tick(markets({ 1: mk(), 5: mk() }))).posted, [1]);
+});
+
+test("multi mark-bot: paper service down -> paper markets skip, hl markets keep posting; hl down -> nothing posts for hl or paper", async () => {
+  const a = bot([[1, { kind: "hl", coin: "SOL" }], [5, { kind: "paper", mint: MINT }]], { paper: async () => { throw new Error("down"); } });
+  assert.deepEqual((await a.b.tick(markets({ 1: mk(), 5: mk() }))).posted, [1]);
+  const h = bot([[1, { kind: "hl", coin: "SOL" }], [5, { kind: "paper", mint: MINT }]], { hl: async () => { throw new Error("hl down"); } });
+  assert.deepEqual((await h.b.tick(markets({ 1: mk(), 5: mk() }))).posted, []);
+  assert.equal(h.sent.length, 0);
+});
+
+test("multi mark-bot: a market whose authority is not the signer is excluded and logged ONCE; the rest still post", async () => {
+  const { b, sent, logs, advance } = bot([[1, { kind: "hl", coin: "SOL" }], [2, { kind: "hl", coin: "BTC" }]]);
+  const m = markets({ 1: mk(), 2: mk(other) });
+  assert.deepEqual((await b.tick(m)).posted, [1]);
+  advance(45_000); // past the heartbeat
+  await b.tick(m);
+  assert.deepEqual(flat(sent).map((x) => x[0]), [1, 1]);
+  assert.equal(logs.filter((l) => l.includes("authority")).length, 1);
+});
+
+test("multi mark-bot: a market missing on chain is skipped; per-market rate limit, unchanged skip and heartbeat", async () => {
+  const { b, sent, advance } = bot([[1, { kind: "hl", coin: "SOL" }], [2, { kind: "hl", coin: "BTC" }]]);
+  assert.deepEqual((await b.tick(markets({ 1: mk() }))).posted, [1]);       // market 2 not on chain
+  assert.deepEqual((await b.tick(markets({ 1: mk() }))).posted, []);        // rate limited
+  advance(21_000);
+  assert.deepEqual((await b.tick(markets({ 1: mk(), 2: mk() }))).posted, [2]); // 1 unchanged, 2 new
+  advance(21_000);
+  assert.deepEqual((await b.tick(markets({ 1: mk(), 2: mk() }))).posted, [1]); // 1 heartbeat (42 s since its post), 2 unchanged after 21 s
+  assert.equal(sent.length, 3);
+});
+
+test("multi mark-bot: a failed send is not recorded, so the next pass retries", async () => {
+  let fail = true;
+  const { b, advance } = bot([[1, { kind: "hl", coin: "SOL" }]], { send: async () => { if (fail) throw new Error("rpc"); } });
+  assert.deepEqual((await b.tick(markets({ 1: mk() }))).posted, []);
+  fail = false;
+  advance(1_000);
+  assert.deepEqual((await b.tick(markets({ 1: mk() }))).posted, [1]);
+});
+
+test("chunkIxsBySize: N set_mark-shaped ixs fit in <= ceil(N/k) transactions, all within the size limit and in order", () => {
+  const prog = Keypair.generate().publicKey;
+  const ixs = Array.from({ length: 50 }, (_, i) => new TransactionInstruction({
+    programId: prog, keys: [{ pubkey: signerKey, isSigner: true, isWritable: false }, { pubkey: Keypair.generate().publicKey, isSigner: false, isWritable: true }], data: Buffer.alloc(24, i),
+  }));
+  const chunks = chunkIxsBySize(signerKey, ixs);
+  const k = Math.max(...chunks.map((c) => c.length));
+  assert.ok(k >= 10, `k=${k}`);
+  assert.ok(chunks.length <= Math.ceil(50 / k) + 0 && chunks.length >= 2);
+  assert.deepEqual(chunks.flat(), ixs);
+  assert.equal(chunkIxsBySize(signerKey, ixs.slice(0, 3)).length, 1);
+  assert.deepEqual(chunkIxsBySize(signerKey, []), []);
+});
+
+test("groupAccountsByMarket: one scan's rows are grouped by their market key", () => {
+  const m1 = Keypair.generate().publicKey, m2 = Keypair.generate().publicKey;
+  const row = (market) => ({ address: Keypair.generate().publicKey, market });
+  const rows = [row(m1), row(m2), row(m1)];
+  const g = groupAccountsByMarket(rows);
+  assert.equal(g.get(m1.toBase58()).length, 2);
+  assert.equal(g.get(m2.toBase58()).length, 1);
+});
+
+test("resolveSources: --sources / env, and the old --market + --mark-bot is 1:hl:SOL", () => {
+  assert.deepEqual([...resolveSources({ sources: "1:hl:SOL,2:hl:BTC" }, {}).sources.keys()], [1, 2]);
+  assert.deepEqual([...resolveSources({}, { ZK_MARKET_SOURCES: "3:hl:ETH" }).sources.keys()], [3]);
+  const old = resolveSources({ market: "1", "mark-bot": true }, {});
+  assert.deepEqual(old.sources.get(1), { kind: "hl", coin: "SOL" });
+  assert.deepEqual(old.marketIds, [1]);
+  const keeperOnly = resolveSources({ market: "2" }, {});
+  assert.equal(keeperOnly.sources.size, 0);
+  assert.deepEqual(keeperOnly.marketIds, [2]);
+  assert.throws(() => resolveSources({}, {}), /--sources|--market/);
+  assert.throws(() => resolveSources({ sources: "1:hl:SOL,bad" }, {}), /ZK_MARKET_SOURCES/);
+});
+
+test("multi mark-bot: a fixed source posts its held price with no feeds at all, and re-posts at the heartbeat so the mark stays fresh", async () => {
+  let hl = 0, paper = 0;
+  const { b, sent, advance } = bot([[4, { kind: "fixed", usd: 0.0031 }]], { hl: async () => { hl++; throw new Error("down"); }, paper: async () => { paper++; throw new Error("down"); } });
+  assert.deepEqual((await b.tick(markets({ 4: mk() }))).posted, [4]);
+  assert.deepEqual(flat(sent), [[4, usdToMarkQ64(0.0031)]]);
+  advance(12_000); // inside the heartbeat, price unchanged: nothing
+  assert.deepEqual((await b.tick(markets({ 4: mk() }))).posted, []);
+  advance(45_000); // past the heartbeat: re-posted
+  assert.deepEqual((await b.tick(markets({ 4: mk() }))).posted, [4]);
+  assert.equal(hl + paper, 0, "no price feed is called for fixed sources");
+});
+
+test("multi mark-bot: a fixed market is held while the others follow their feeds", async () => {
+  const { b, sent } = bot([[1, { kind: "hl", coin: "SOL" }], [4, { kind: "fixed", usd: 0.0031 }]]);
+  assert.deepEqual((await b.tick(markets({ 1: mk(), 4: mk() }))).posted, [1, 4]);
+  assert.deepEqual(flat(sent), [[1, usdToMarkQ64(150)], [4, usdToMarkQ64(0.0031)]]);
+});
+
+// ---- F1 -------------------------------------------------------------------------------------------------------------------------
+import { loadKeeperKeypair } from "../dist/zk/keeper.js";
+import { writeFileSync as wfs, mkdtempSync as mkd } from "node:fs";
+import { tmpdir as td } from "node:os";
+import { join as jn } from "node:path";
+test("F1: the keeper key loader gives generic errors that never quote the file", () => {
+  const dir = mkd(jn(td(), "zkk-"));
+  const good = jn(dir, "good.json");
+  const kp = Keypair.generate(); wfs(good, JSON.stringify(Array.from(kp.secretKey)));
+  assert.equal(loadKeeperKeypair(good).publicKey.toBase58(), kp.publicKey.toBase58());
+  for (const [name, body] of [["garbage", "super-secret-contents {oops"], ["short", "[1,2,3]"], ["obj", '{"a":"super-secret-contents"}'], ["str", '"super-secret-contents"']]) {
+    const p = jn(dir, name); wfs(p, body);
+    let msg = ""; try { loadKeeperKeypair(p); } catch (e) { msg = String(e.message); }
+    assert.match(msg, /keeper keypair file is not a valid Solana keypair/, name);
+    assert.ok(!msg.includes("super-secret") && !msg.includes("oops"), `${name}: the file's contents are not quoted`);
+  }
+  assert.throws(() => loadKeeperKeypair(jn(dir, "missing.json")), /missing or unreadable/);
+});
+
+test("after the mark-bot posts, the plan uses a slot read after the fresh marks, so the market is not skipped that pass", async () => {
+  const a = acct("PendingOpen", { requestSlot: 9_900 });
+  const before = { slot: 10_000, now: 1_000_100, markets: new Map([[1, market({ markQ64: 100n * Q, markSlot: 9_000 })]]), accounts: new Map([[1, [a]]]), missing: [] };
+  const plan = (sc) => { const m = sc.markets.get(1); return planActions({ slot: sc.slot, now: sc.now, mark: m.markQ64, markSlot: m.markSlot, market: m, accounts: sc.accounts.get(1) }).map((x) => x.kind); };
+  assert.deepEqual(plan(before), [], "the scan's own mark is stale");
+  const posted = market({ markQ64: 101n * Q, markSlot: 10_003 });
+  const order = [];
+  const after = await afterMarksPosted(before,
+    async () => { order.push("markets"); return { markets: new Map([[1, posted]]), missing: [] }; },
+    async () => { order.push("clock"); return { slot: 10_004, now: 1_000_102 }; });
+  assert.deepEqual(order, ["markets", "clock"], "the slot is read after the markets");
+  assert.equal(after.slot, 10_004);
+  assert.equal(after.now, 1_000_102);
+  assert.equal(after.accounts, before.accounts, "accounts are kept from the scan");
+  assert.deepEqual(plan(after), ["fillOpen"]);
+  // The old way (fresh marks, the scan's older slot) saw the new mark as from the future and planned nothing.
+  assert.deepEqual(plan({ ...before, markets: new Map([[1, posted]]) }), []);
+});

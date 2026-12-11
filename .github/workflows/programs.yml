@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test -p ringside_perps -p ringside_launch
+      - run: cargo test -p ringside_perps -p ringside_launch -p ringside_zk_perps
       - run: cargo test
         working-directory: tests
       - run: cargo test

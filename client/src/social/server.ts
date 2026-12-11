@@ -36,6 +36,8 @@ import { RISK_FLAGS, type SocialStore, type StoredNotification } from "./store.j
 import { PaperError } from "../paper/errors.js";
 import { isPublicPaperRoute, type PaperHandler } from "../paper/routes.js";
 import type { Growth } from "../growth/routes.js";
+import { HttpError, bad } from "./errors.js";
+import { createZkSocial, type FetchZkAccount, type FetchZkMarket, type ZkSocial } from "./zk.js";
 
 export const LAMPORTS_PER_SOL = 1_000_000_000;
 export const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
@@ -90,12 +92,15 @@ export interface SocialOptions {
   paperWriteRateLimit?: { windowMs: number; max: number } | false;
   /** Invite links and the daily challenge (src/growth/routes.ts). Unset: those routes do not exist. */
   growth?: Growth;
+  /**
+   * ZK private-perps social features (src/social/zk.ts): PnL toggle, verified public positions, thesis posts. `fetchZkAccount` reads a ZkAccount (and
+   * its market's mark) from chain; unset means the /zk routes do not exist (404).
+   */
+  zk?: { fetchZkAccount: FetchZkAccount; /** reads a listed market's params and mark (GET /zk/markets); unset: markets are listed as unavailable */ fetchZkMarket?: FetchZkMarket; /** market account address -> coin label: the only markets accepted (ZK_MARKETS) */ markets: ReadonlyMap<string, string> };
+  /** Per-user limit on /zk writes (prefs, reveal, thesis). Default 30 per minute. */
+  zkWriteRateLimit?: { windowMs: number; max: number } | false;
 }
 
-class HttpError extends Error {
-  constructor(public status: number, public code: string, message: string) { super(message); }
-}
-const bad = (code: string, message: string) => new HttpError(400, code, message);
 
 const CONTROL = /[\p{Cc}\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu;
 export function cleanText(s: string, keepNewlines = false): string {
@@ -150,6 +155,8 @@ export function createSocialServer(opts: SocialOptions): Server {
   const maxStreamsPerIp = opts.maxStreamsPerIp ?? MAX_STREAMS_PER_IP;
   const userRl = mk(opts.userRateLimit, { windowMs: 60_000, max: 120 });
   const paperWriteRl = mk(opts.paperWriteRateLimit, { windowMs: 60_000, max: 30 });
+  const zkWriteRl = mk(opts.zkWriteRateLimit, { windowMs: 60_000, max: 30 });
+  const zk: ZkSocial | null = opts.zk ? createZkSocial({ store, fetchZkAccount: opts.zk.fetchZkAccount, fetchZkMarket: opts.zk.fetchZkMarket, markets: opts.zk.markets, now }) : null;
   const ipOf = (req: IncomingMessage) => {
     const xff = opts.trustProxy ? String(req.headers["x-forwarded-for"] ?? "").split(",").pop()!.trim() : "";
     return clientKey(xff || req.socket.remoteAddress || "unknown");
@@ -424,6 +431,19 @@ export function createSocialServer(opts: SocialOptions): Server {
       return opts.growth.handle({ req, res, me: who, path, method, url, readJson: () => readJson(req), send: (status, body) => send(res, status, body), limitWrite: () => paperWriteRl?.take(`pw|${who}`) ?? 0 });
     }
 
+    // ZK social: the public feed is open to anyone (under the per-IP limit above); the other /zk routes need sign-in and are handled below.
+    if (path === "/zk" || path.startsWith("/zk/")) {
+      if (!zk) throw new HttpError(404, "not_found", "Not found.");
+      if (path === "/zk/public") {
+        if (method !== "GET") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+        return send(res, 200, await zk.publicFeed(url.searchParams.get("market")));
+      }
+      if (path === "/zk/markets") {
+        if (method !== "GET") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+        return send(res, 200, await zk.marketsView());
+      }
+    }
+
     // The read-only market preview (paper routes.ts `isPublicPaperRoute`) is open to anyone, under the per-IP limit above. A valid session still
     // identifies the caller there (per-wallet extras such as `room`); a missing, expired or bad one is simply anonymous.
     if (opts.paper && isPublicPaperRoute(method, path)) {
@@ -448,6 +468,10 @@ export function createSocialServer(opts: SocialOptions): Server {
         req, res, me: mine, path, method, url, ip, readJson: () => readJson(req), send: (status, body) => send(res, status, body),
         limitWrite: () => paperWriteRl?.take(`pw|${mine}`) ?? 0,
       });
+    }
+
+    if (zk && path.startsWith("/zk/")) {
+      return zk.handle({ req, res, me, path, method, readJson: () => readJson(req), send: (status, body) => send(res, status, body), limitWrite: () => zkWriteRl?.take(`zk|${me}`) ?? 0 });
     }
 
     if (path === "/auth/logout") {

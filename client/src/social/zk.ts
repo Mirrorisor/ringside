@@ -1,0 +1,322 @@
+/**
+ * ZK private-perps social features, mounted by the social server under /zk (only when a chain reader is injected; otherwise the routes do not exist).
+ *
+ *   GET  /zk/prefs                         -> {showPnl}                     own preference (default false)
+ *   POST /zk/prefs {showPnl}               -> {showPnl}                     whether closed-trade PnL is shown publicly
+ *   POST /zk/reveal {account, posSecret, side, N, salt, signature}
+ *                                          -> {ok, position}                makes ONE position public, permanently (no delete)
+ *   POST /zk/thesis {coin, text, target?, invalidation?, account?}  -> {ok, id}
+ *   GET  /zk/public?market=SOL             -> {positions, theses}           open to anyone; newest first
+ *   GET  /zk/markets                       -> {markets}                     open to anyone; exactly ZK_MARKETS: id, coin, address, params, mark freshness (cached 10 s)
+ *
+ * The reveal is the one place a position's secret, side, N and salt reach a server (a trader's explicit, signed choice). It cannot be forged:
+ *   1. `signature` must be the session wallet's ed25519 signature over the exact message
+ *      `Ringside reveal v1\naccount: <account>\nowner: <owner>\nposition: public`, built HERE from the request's account and the session wallet,
+ *      so a signature made for another account, another owner or another wallet fails;
+ *   2. the on-chain `ZkAccount.owner` must equal that wallet;
+ *   3. Poseidon4(posSecret, side, N, salt) must equal the on-chain commitment.
+ * Only account, owner, market, side, N, entry, tier and time are stored. The secret and the salt are verified and dropped: never stored, never logged,
+ * never echoed (every error here has a fixed message; no parsing step puts request values into an error).
+ */
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { HttpError, bad } from "./errors.js";
+import { revealMessage } from "../zk/revealmsg.js";
+import { decodeSignature, isWallet, verifyEd25519 } from "./siws.js";
+import type { SocialStore, ZkPosition } from "./store.js";
+
+export const MAX_THESIS_CHARS = 500;
+export const FEED_POSITIONS = 50;
+export const FEED_THESES = 50;
+/** At most this many theses per wallet in any 24 hours. */
+export const THESES_PER_DAY = 10;
+const DAY_MS = 86_400_000;
+const FIELD_P = 21888242871839275222246405745257275088548364400416034343698204186575808495617n; // BN254 scalar field (same as src/zk/field.ts)
+const U64_MAX = (1n << 64n) - 1n;
+const MAX_PRICE = 1e12;
+const VIEW_TTL_MS = 5_000;
+const FETCH_BATCH = 10;
+
+export type ZkStatus = "pendingOpen" | "open" | "pendingClose" | "closed" | "forfeited" | "done";
+/** What the chain reader returns for a `ZkAccount` and its market. Public fields only. `null` from the reader means no such account. */
+export interface ZkAccountView {
+  owner: string;
+  /** The market account address. The coin label is NOT taken from the reader: the server maps this address through its configured ZK_MARKETS list. */
+  market: string;
+  coin?: string;
+  /** The 32-byte on-chain commitment (big-endian field element): bytes or hex. */
+  commitment: Uint8Array | number[] | string;
+  entryQ64: bigint;
+  collateral: bigint;
+  tierIndex: number;
+  status: ZkStatus;
+  closeMarkQ64: bigint;
+  /** The market's current public mark (Q64). */
+  markQ64: bigint;
+}
+export type FetchZkAccount = (account: string) => Promise<ZkAccountView | null>;
+
+/** A market account's public parameters and mark, as the chain reader returns them. `currentSlot` is the cluster's slot at read time. */
+export interface ZkMarketInfo {
+  id: number;
+  maxLev: number; maintBps: number; bandBps: number; graceSlots: bigint; maxMarkAgeSlots: bigint;
+  rangeWidthsBps: number[]; maxNotional: bigint; tiers: bigint[]; openFee: bigint; closeFee: bigint;
+  markQ64: bigint; markSlot: bigint; currentSlot: bigint;
+}
+/** `null` from the reader means no such market (or not owned by the ZK program). */
+export type FetchZkMarket = (address: string) => Promise<ZkMarketInfo | null>;
+const MARKETS_TTL_MS = 10_000;
+const SLOT_SECS = 0.4;
+
+export { revealMessage };
+
+/** Quanto PnL in micro-USDC, as the program's `pnl`: side 0 long, 1 short; N x (M - E) / E truncating toward zero. */
+export function quantoPnl(side: number, N: bigint, entryQ64: bigint, markQ64: bigint): bigint {
+  if (entryQ64 <= 0n || markQ64 <= 0n) return 0n;
+  const d = (N * (markQ64 - entryQ64)) / entryQ64;
+  return side === 0 ? d : -d;
+}
+
+const CONTROL = /[\p{Cc}\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu;
+const clean = (s: string) => s.replace(CONTROL, (c) => (c === "\n" ? c : "")).trim();
+const cpLen = (s: string) => [...s].length;
+const COIN = /^[A-Za-z0-9._-]{1,16}$/;
+const DEC = /^\d{1,80}$/;
+
+/** A decimal string (or a safe integer) as a bigint. Never lets the value reach an error message. */
+function bigField(v: unknown, code: string): bigint {
+  if (typeof v === "number") { if (!Number.isSafeInteger(v) || v < 0) throw bad(code, "Invalid reveal."); return BigInt(v); }
+  if (typeof v !== "string" || !DEC.test(v)) throw bad(code, "Invalid reveal.");
+  return BigInt(v);
+}
+const onlyKeys = (b: Record<string, unknown>, keys: string[], code: string) => {
+  for (const k of Object.keys(b)) if (!keys.includes(k)) throw bad(code, "Unexpected field in the request.");
+};
+const hexOf = (c: Uint8Array | number[] | string): string => (typeof c === "string" ? c.replace(/^0x/i, "").toLowerCase().padStart(64, "0") : Buffer.from(c).toString("hex"));
+
+export interface ZkRouteCtx {
+  req: IncomingMessage;
+  res: ServerResponse;
+  me: string;
+  path: string;
+  method: string;
+  readJson(): Promise<Record<string, unknown>>;
+  send(status: number, body: unknown): void;
+  /** Seconds to wait when this user is over the write limit, else 0. */
+  limitWrite(): number;
+}
+export interface ZkSocial {
+  handle(ctx: ZkRouteCtx): Promise<void>;
+  /** GET /zk/markets: exactly the ZK_MARKETS list, params and mark freshness from chain, cached 10 s. Never throws. */
+  marketsView(): Promise<unknown>;
+  publicFeed(market: string | null): Promise<unknown>;
+}
+
+/** `markets`: the markets this server accepts, market account address -> coin label (ZK_MARKETS). Any other market's accounts are rejected and never listed. */
+export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkAccount; fetchZkMarket?: FetchZkMarket; markets: ReadonlyMap<string, string>; now: () => number }): ZkSocial {
+  const { store, now, markets } = o;
+
+  /** Chain read with a safe failure: a generic 502 (the detail goes to the log, never the request). */
+  async function readChain(account: string): Promise<ZkAccountView | null> {
+    try { return await o.fetchZkAccount(account); }
+    catch (e) {
+      console.error(`[social] zk chain read failed: ${String((e as Error)?.message ?? e).split("\n")[0].slice(0, 200)}`);
+      throw new HttpError(502, "chain_unavailable", "Could not read the chain. Try again shortly.");
+    }
+  }
+
+  // Short-lived cache so the open feed cannot be used to hammer the RPC.
+  const cache = new Map<string, { at: number; p: Promise<ZkAccountView | null> }>();
+  function viewOf(account: string): Promise<ZkAccountView | null> {
+    const t = now();
+    const hit = cache.get(account);
+    if (hit && t - hit.at < VIEW_TTL_MS) return hit.p;
+    if (cache.size > 2_000) cache.clear();
+    const p = readChain(account);
+    cache.set(account, { at: t, p });
+    p.catch(() => { if (cache.get(account)?.p === p) cache.delete(account); });
+    return p;
+  }
+
+  const publicPosition = (p: ZkPosition) => ({ account: p.account, owner: p.owner, market: p.market, coin: p.coin, side: p.side, N: p.N, tier: p.tier, entryQ64: p.entryQ64, revealedAt: p.revealedAt });
+
+  const normCoin = (v: unknown, code: string): string => {
+    if (typeof v !== "string" || !COIN.test(v)) throw bad(code, "Invalid market.");
+    return v.toUpperCase();
+  };
+
+  async function reveal(ctx: ZkRouteCtx) {
+    const b = await ctx.readJson();
+    onlyKeys(b, ["account", "posSecret", "side", "N", "salt", "signature"], "invalid_reveal");
+    if (!isWallet(b.account)) throw bad("invalid_reveal", "Invalid reveal.");
+    const account = b.account;
+    const posSecret = bigField(b.posSecret, "invalid_reveal");
+    const salt = bigField(b.salt, "invalid_reveal");
+    const N = bigField(b.N, "invalid_reveal");
+    if (posSecret >= FIELD_P || salt >= FIELD_P || N < 1n || N > U64_MAX) throw bad("invalid_reveal", "Invalid reveal.");
+    if (b.side !== 0 && b.side !== 1) throw bad("invalid_reveal", "Invalid reveal.");
+    const side = b.side as 0 | 1;
+    const sig = decodeSignature(b.signature);
+    if (!sig) throw bad("invalid_reveal", "Invalid reveal.");
+
+    // 1. The wallet signed exactly this account, as its own position, public. Cheap, so it runs before any RPC read.
+    if (!verifyEd25519(ctx.me, revealMessage(account, ctx.me), sig)) throw new HttpError(403, "bad_signature", "The reveal signature does not match this account and wallet.");
+    // 2. The chain's view of the account.
+    const v = await readChain(account);
+    if (!v) throw new HttpError(404, "unknown_account", "No such position on chain.");
+    const coin = markets.get(v.market);
+    if (coin === undefined) throw new HttpError(400, "unknown_market", "That position is not in a market Ringside lists.");
+    if (v.owner !== ctx.me) throw new HttpError(403, "not_owner", "This wallet does not own that position.");
+    if (v.status === "pendingOpen" || v.entryQ64 <= 0n) throw new HttpError(409, "not_filled", "The position is not open yet.");
+    // 3. The opening is the one the chain committed to.
+    const { commitment } = await import("../zk/commit.js");
+    let cm: bigint;
+    try { cm = await commitment(posSecret, side, N, salt); } catch { throw new HttpError(500, "internal_error", "Internal error."); }
+    const cmHex = cm.toString(16).padStart(64, "0");
+    if (cmHex !== hexOf(v.commitment)) throw bad("opening_mismatch", "That opening does not match the position on chain.");
+
+    store.addZkPosition({ account, owner: v.owner, market: v.market, coin, side, N: N.toString(), entryQ64: v.entryQ64.toString(), tier: v.tierIndex, revealedAt: now(), commitment: cmHex });
+    ctx.send(200, { ok: true, position: publicPosition(store.getZkPosition(account, cmHex)!) });
+  }
+
+  async function thesis(ctx: ZkRouteCtx) {
+    const b = await ctx.readJson();
+    onlyKeys(b, ["coin", "text", "target", "invalidation", "account"], "invalid_thesis");
+    const coin = normCoin(b.coin, "invalid_thesis");
+    if (typeof b.text !== "string") throw bad("invalid_thesis", `A thesis is 1 to ${MAX_THESIS_CHARS} characters.`);
+    const text = clean(b.text);
+    if (!text || cpLen(text) > MAX_THESIS_CHARS) throw bad("invalid_thesis", `A thesis is 1 to ${MAX_THESIS_CHARS} characters.`);
+    const price = (k: "target" | "invalidation"): number | null => {
+      const v = b[k];
+      if (v === undefined) return null;
+      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0 || v > MAX_PRICE) throw bad("invalid_thesis", `${k} must be a positive number.`);
+      return v;
+    };
+    const target = price("target"), invalidation = price("invalidation");
+    let account: string | null = null, commitment: string | null = null;
+    if (b.account !== undefined) {
+      if (!isWallet(b.account)) throw bad("invalid_thesis", "Invalid account.");
+      // The row must match what is on chain NOW: an account that was closed and reopened is no longer the position that was made public.
+      const v = await viewOf(b.account);
+      const pos = v ? store.getZkPosition(b.account, hexOf(v.commitment)) : null;
+      if (!pos || pos.owner !== ctx.me) throw bad("account_not_public", "You can only cite a position of yours that you have made public.");
+      if (pos.coin !== coin) throw bad("coin_mismatch", "The thesis market must match the position's market.");
+      account = pos.account; commitment = pos.commitment;
+    }
+    // Spam limits: a thesis needs a public position behind it, and a wallet posts at most THESES_PER_DAY a day.
+    if (store.countZkPositionsByOwner(ctx.me) < 1) throw new HttpError(403, "no_public_position", "Make a position public before posting a thesis.");
+    if (store.countZkThesesSince(ctx.me, now() - DAY_MS) >= THESES_PER_DAY) throw new HttpError(429, "thesis_limit", `You can post ${THESES_PER_DAY} theses a day. Try again later.`);
+    const id = store.addZkThesis({ wallet: ctx.me, coin, text, target, invalidation, account, createdAt: now(), commitment });
+    ctx.send(200, { ok: true, id });
+  }
+
+  async function prefs(ctx: ZkRouteCtx) {
+    if (ctx.method === "GET") return ctx.send(200, { showPnl: store.getZkShowPnl(ctx.me) });
+    const b = await ctx.readJson();
+    onlyKeys(b, ["showPnl"], "invalid_prefs");
+    if (typeof b.showPnl !== "boolean") throw bad("invalid_prefs", "showPnl must be a boolean.");
+    store.setZkShowPnl(ctx.me, b.showPnl);
+    ctx.send(200, { showPnl: b.showPnl });
+  }
+
+  async function publicFeed(market: string | null) {
+    const coin = market === null || market === "" ? null : normCoin(market, "invalid_market");
+    const rows = store.listZkPositions(coin, FEED_POSITIONS);
+    const views: (ZkAccountView | null | undefined)[] = [];
+    for (let i = 0; i < rows.length; i += FETCH_BATCH) {
+      views.push(...(await Promise.all(rows.slice(i, i + FETCH_BATCH).map((r) => viewOf(r.account).catch(() => undefined)))));
+    }
+    const shows = new Map<string, boolean>();
+    const showPnl = (w: string) => { if (!shows.has(w)) shows.set(w, store.getZkShowPnl(w)); return shows.get(w)!; };
+    const positions = rows.flatMap((r, i) => {
+      const v = views[i];
+      // A row is only shown while the chain still holds the position it was verified against: an account closed and reopened (same address, new
+      // commitment) or a market no longer listed is dropped, so an old public position is never attached to a new one.
+      if (v && (hexOf(v.commitment) !== r.commitment || !markets.has(v.market))) return [];
+      return [feedRow(r, v)];
+    });
+    function feedRow(r: ZkPosition, v: ZkAccountView | null | undefined) {
+      const base = publicPosition(r);
+      if (!v) return { ...base, status: "unknown", pnlHidden: false };
+      const N = BigInt(r.N), E = BigInt(r.entryQ64);
+      const settled = v.status === "closed" || v.status === "forfeited" || v.status === "done";
+      if (!settled) {
+        return { ...base, status: v.status, markQ64: v.markQ64.toString(), pnlHidden: false, ...(v.markQ64 > 0n ? { livePnl: quantoPnl(r.side, N, E, v.markQ64).toString() } : {}) };
+      }
+      const show = showPnl(r.owner);
+      return { ...base, status: v.status, pnlHidden: !show, ...(show && v.closeMarkQ64 > 0n ? { closedPnl: quantoPnl(r.side, N, E, v.closeMarkQ64).toString() } : {}) };
+    }
+    const theses = store.listZkTheses(coin, FEED_THESES);
+    const cited = new Map<string, ZkAccountView | null | undefined>();
+    const accts = [...new Set(theses.map((t) => t.account).filter((a): a is string => !!a))];
+    for (let i = 0; i < accts.length; i += FETCH_BATCH) {
+      await Promise.all(accts.slice(i, i + FETCH_BATCH).map(async (a) => { cited.set(a, await viewOf(a).catch(() => undefined)); }));
+    }
+    // A thesis stays, but its citation is hidden unless the cited account still holds the commitment that was public when it was posted.
+    const out = theses.map(({ commitment, ...t }) => {
+      if (!t.account) return t;
+      const v = cited.get(t.account);
+      return v && commitment !== null && hexOf(v.commitment) === commitment ? t : { ...t, account: null };
+    });
+    return { positions, theses: out };
+  }
+
+  // The markets list: one chain read per listed market, shared by every caller for MARKETS_TTL_MS. A failed read makes only that entry unavailable
+  // (the exception text goes nowhere: an RPC error can carry the endpoint's key).
+  let marketsCache: { at: number; p: Promise<unknown> } | null = null;
+  async function readMarketEntry(address: string, coin: string) {
+    const off = { id: null, coin, address, available: false, params: null, mark: null };
+    if (!o.fetchZkMarket) return off;
+    try {
+      const m = await o.fetchZkMarket(address);
+      if (!m) return off;
+      const age = m.currentSlot > m.markSlot ? m.currentSlot - m.markSlot : 0n;
+      return {
+        id: m.id, coin, address, available: true,
+        params: {
+          maxLev: m.maxLev, maintBps: m.maintBps, bandBps: m.bandBps, graceSlots: Number(m.graceSlots), maxMarkAgeSlots: Number(m.maxMarkAgeSlots),
+          rangeWidthsBps: [...m.rangeWidthsBps], maxNotional: m.maxNotional.toString(), tiers: m.tiers.map(String), openFee: m.openFee.toString(), closeFee: m.closeFee.toString(),
+        },
+        mark: {
+          markQ64: m.markQ64.toString(), markSlot: Number(m.markSlot), currentSlot: Number(m.currentSlot), ageSlots: Number(age), ageSecs: Math.round(Number(age) * SLOT_SECS),
+          fresh: m.markSlot > 0n && m.markQ64 > 0n && age <= m.maxMarkAgeSlots,
+        },
+      };
+    } catch {
+      console.error("[social] zk market read failed");
+      return off;
+    }
+  }
+  function marketsView(): Promise<unknown> {
+    const t = now();
+    if (marketsCache && t - marketsCache.at < MARKETS_TTL_MS) return marketsCache.p;
+    const p = Promise.all([...markets].map(([address, coin]) => readMarketEntry(address, coin))).then((list) => ({ markets: list }));
+    marketsCache = { at: t, p };
+    return p;
+  }
+
+  return {
+    publicFeed,
+    marketsView,
+    async handle(ctx) {
+      const { path, method } = ctx;
+      try {
+        if (path === "/zk/prefs") {
+          if (method !== "GET" && method !== "POST") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+          if (method === "POST" && ctx.limitWrite()) throw new HttpError(429, "rate_limited", "Too many requests.");
+          return await prefs(ctx);
+        }
+        if (path === "/zk/reveal" || path === "/zk/thesis") {
+          if (method !== "POST") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+          if (ctx.limitWrite()) throw new HttpError(429, "rate_limited", "Too many requests.");
+          return await (path === "/zk/reveal" ? reveal(ctx) : thesis(ctx));
+        }
+        throw new HttpError(404, "not_found", "Not found.");
+      } catch (e) {
+        if (e instanceof HttpError) throw e;
+        // Unexpected: log only the error type. The message of a parsing or crypto error can carry request values (a posSecret), so it is dropped.
+        console.error(`[social] zk route error: ${(e as Error)?.name ?? "Error"}`);
+        throw new HttpError(500, "internal_error", "Internal error.");
+      }
+    },
+  };
+}

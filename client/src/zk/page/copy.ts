@@ -1,0 +1,89 @@
+/** Plain-language copy for the pilot page. Kept out of the DOM code so tests can pin the required statements. */
+import type { Status } from "./state.js";
+
+export const COPY = {
+  title: "Private positions",
+  banner: "This is a devnet pilot. Nothing here is real money, and it may be reset at any time.",
+  keys: "The proving keys are DEV keys from a single-contributor setup. Do not trust them with anything of value.",
+  publicList: [
+    "What is public: your collateral tier, the entry and exit times, your price range, and your settled PnL on chain.",
+    "What stays private: your side and size, while you do not make the position public. Proofs are made on this device only.",
+    "If you make a position public, its side, size and entry become public permanently, and anyone can then work out its PnL, including after it closes.",
+  ],
+  lp: "Ringside's capital is the LP: you trade against it, not against other traders.",
+  admin: "The admin controls the devnet price. It is set by a bot (Hyperliquid mid prices for SOL, BTC and ETH; see the memecoin note for memecoins) and is not an oracle.",
+  memecoin: "This is a memecoin market. Compared with SOL it has lower leverage, wider ranges and a shorter grace period before an out-of-range position is forfeited, because memecoin prices move fast. The mark is the paper app's TWAP of mainnet pools, posted by Ringside's bot, so it is admin-controlled and not an oracle. Anyone willing to spend real money in a thin mainnet pool can move it (up to 15% per TWAP window, more if sustained). Paper-app trades do not move it. Only test USDC is at stake here.",
+  leverageCap: "The most this range width and side allow. Higher leverage would not pass the proof's safety check, so it is not offered.",
+  faucetIntro: "Need devnet USDC to try this? The faucet gives 1,000 test USDC and 0.05 SOL, once per wallet per day. Your wallet signs a free message; no transaction is sent from your wallet. The faucet keeps your wallet and IP address for 7 days to enforce its limits.",
+  notYours: "A position on this wallet that this sign-in cannot open: it was made by another sign-in, so it is not yours to manage here.",
+  signIn: "Sign one message to unlock your private positions. It costs nothing and sends no transaction. Only sign it on a Ringside page.",
+  keysMemory: "Your keys stay in this tab's memory. Closing the tab forgets them; signing in again brings your positions back from the chain.",
+  graceWarning: "Out of range. If the mark is still outside your range when this countdown ends, the position is forfeited.",
+  lateClaim: "Forfeited. You can still claim what is left before the window ends, but a penalty comes off the claim.",
+  notConfigured: "The private pilot is not configured on this build. Set VITE_ZK_PROGRAM_ID, VITE_ZK_RPC and VITE_ZK_MARKET to enable it.",
+  noWallet: "No Solana wallet found. Install one that supports message signing (Phantom, Backpack, Solflare), then reload.",
+  proving: "Making your proof on this device…",
+  socialNote: "Optional: make a position public and post a thesis. Making a position public is permanent.",
+  socialSignIn: "Sign in to Ringside's social service to post or make a position public. This signature costs nothing and sends no transaction.",
+  socialNotConfigured: "The social service is not reachable from this page, so public positions and theses are unavailable.",
+  pnlToggle: "Show my settled PnL publicly",
+  pnlToggleHelp: "Off by default. This only controls whether Ringside displays the PnL of your closed public positions. It does not hide it: a public position's side, size and entry are public, so anyone can compute its PnL, including after it closes. Open public positions always show a live PnL computed from the public mark.",
+  revealWarning: "Making this position public is permanent and cannot be undone. Everyone will see its side, size, entry price and collateral tier, linked to your wallet, and anyone can compute its PnL from them, including after it closes. The \"Show PnL\" setting only controls whether Ringside displays that PnL, not whether others can work it out. To prove the position is yours, this device sends that one position's secret, side, size and salt to Ringside's server once; the server checks them against the chain and keeps only the public fields. Your other positions stay private.",
+  revealConfirm: "Yes, make this position public forever",
+  revealCancel: "Cancel, keep it private",
+  unstableWallet: "This wallet signs differently each time, so it can't hold private positions. Use a standard wallet such as Phantom, Backpack or Solflare.",
+  priceMoved: "The price moved while you were confirming. Try again.",
+  wrongOwner: "This market is not run by Ringside's key, so this page will not open a position on it. Your existing positions there can still be refreshed, closed and settled.",
+  closeConfirmTitle: "Close this position?",
+  closeConfirmBody: "This asks the keeper to close the position at the current price. It cannot be undone once the keeper fills it.",
+  closeConfirmYes: "Yes, close it",
+  claimConfirmTitle: "Claim late?",
+  claimConfirmBody: "This position was forfeited. Claiming now pays out what is left after the close fee and the late-claim penalty, and the penalty cannot be avoided.",
+  claimConfirmYes: "Yes, claim with the penalty",
+  confirmCancel: "Cancel",
+  thesisNote: "Theses are public and show your wallet address. To post one you need at least one position made public, and you can post up to 10 a day. You can only cite a position that you have made public.",
+  feedEmpty: "No public positions or theses for this market yet.",
+  pnlHiddenByOwner: "PnL hidden by its owner",
+} as const;
+
+/** Every statement the page must make plainly (Global Constraints). */
+export const REQUIRED_STATEMENTS: { id: string; re: RegExp }[] = [
+  { id: "devnet-pilot", re: /devnet pilot/i },
+  { id: "dev-keys", re: /DEV keys/ },
+  { id: "public-tier", re: /collateral tier/i },
+  { id: "public-times", re: /entry and exit times/i },
+  { id: "public-range", re: /price range/i },
+  { id: "public-pnl", re: /settled PnL on chain/i },
+  { id: "lp", re: /Ringside's capital is the LP/ },
+  { id: "admin-price", re: /admin controls the devnet price/i },
+];
+
+const LABELS: Record<Status, string> = {
+  pendingOpen: "Opening",
+  open: "Open",
+  pendingClose: "Closing",
+  closed: "Closed: settle to collect",
+  forfeited: "Forfeited: late claim",
+  done: "Done: reclaim rent",
+};
+export const statusLabel = (s: Status): string => LABELS[s];
+
+export const shortAddr = (a: string): string => (a.length > 9 ? `${a.slice(0, 4)}…${a.slice(-4)}` : a);
+
+/** m:ss */
+export const graceText = (secs: number): string => `${Math.floor(secs / 60)}:${String(Math.floor(secs % 60)).padStart(2, "0")}`;
+
+/** Micro-USDC to "1,234.57" (rounded down). */
+export function fmtUsdc(v: bigint): string {
+  const cents = v / 10_000n;
+  const whole = (cents / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${whole}.${(cents % 100n).toString().padStart(2, "0")}`;
+}
+
+/** m:ss under an hour, else "3h 12m", else "2d 4h". */
+export function durationText(secs: number): string {
+  if (secs <= 0) return "0:00";
+  if (secs < 3600) return graceText(secs);
+  if (secs < 86_400) return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`;
+  return `${Math.floor(secs / 86_400)}d ${Math.floor((secs % 86_400) / 3600)}h`;
+}

@@ -1,0 +1,154 @@
+/**
+ * Social side of the pilot page: a small client for the social server's /zk routes and the pure state it drives (PnL toggle, make-public confirm,
+ * public feed). No DOM here. The one place a position's secret leaves the device is `reveal()`, and the page only calls it after the user's
+ * in-page confirmation; nothing here logs, stores or keeps a secret (it is a parameter, used for one request body, then dropped).
+ */
+import { revealMessage } from "../revealmsg.js";
+
+export interface FeedPosition {
+  account: string; owner: string; market: string; coin: string; side: number; N: string; tier: number; entryQ64: string; revealedAt: number;
+  status: string; pnlHidden: boolean; markQ64?: string; livePnl?: string; closedPnl?: string;
+}
+export interface FeedThesis { id: number; wallet: string; coin: string; text: string; target: number | null; invalidation: number | null; account: string | null; createdAt: number }
+export interface Feed { positions: FeedPosition[]; theses: FeedThesis[] }
+
+export class SocialError extends Error {
+  constructor(public status: number, public code: string, message: string) { super(message); }
+}
+
+type Fetch = (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => Promise<{ status: number; json(): Promise<unknown> }>;
+export interface SocialApiOptions { base: string; fetch?: Fetch; sign(message: string): Promise<Uint8Array> }
+export interface RevealOpening { account: string; posSecret: bigint; side: 0 | 1; N: bigint; salt: bigint }
+
+const ISO = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z";
+const escapeRe = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * True only for the social server's own sign-in text for `wallet` (the exact lines `src/social/siws.ts` `buildMessage` writes, with a domain
+ * that passes the server's own SOCIAL_DOMAIN check), so the page
+ * never signs anything else in its name. In particular the wallet's private-positions message, whose signature is the master secret of
+ * every position, can never pass: a compromised or misconfigured social service cannot get it signed through this path.
+ */
+export function isSocialSignIn(message: unknown, wallet: string): boolean {
+  if (typeof message !== "string" || message.length > 1024) return false;
+  const re = new RegExp(
+    "^[^\\s/]{1,253} wants you to sign in with your Solana account:\n" + escapeRe(wallet) + "\n\n" +
+      "Sign in to Ringside\\. This request will not trigger a transaction or cost any fee\\.\n\n" +
+      "Nonce: [0-9a-f]{32}\nIssued At: " + ISO + "\nExpiration Time: " + ISO + "$",
+  );
+  return re.test(message);
+}
+
+const b64 = (u: Uint8Array) => { let s = ""; for (const b of u) s += String.fromCharCode(b); return btoa(s); };
+
+/** `sign(message)` is the wallet's signMessage for the connected wallet. The session token lives in this object (memory only). */
+export function createSocialApi(o: SocialApiOptions) {
+  const f: Fetch = o.fetch ?? ((url, init) => fetch(url, init));
+  let token: string | null = null;
+  async function call(method: string, path: string, body?: unknown, auth = true): Promise<unknown> {
+    const headers: Record<string, string> = {};
+    if (body !== undefined) headers["content-type"] = "application/json";
+    if (auth) { if (!token) throw new SocialError(401, "no_session", "Sign in to the social service first."); headers.authorization = `Bearer ${token}`; }
+    let r;
+    try { r = await f(`${o.base}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }); }
+    catch { throw new SocialError(0, "network", "Could not reach the social service."); }
+    let j: unknown = null;
+    try { j = await r.json(); } catch { /* no body */ }
+    if (r.status >= 400) {
+      const e = (j as { error?: { code?: string; message?: string } } | null)?.error;
+      if (r.status === 401) token = null;
+      // Only the server's own fixed message is shown; never anything built from what we sent.
+      throw new SocialError(r.status, e?.code ?? "error", e?.message ?? "The social service refused the request.");
+    }
+    return j;
+  }
+  return {
+    get signedIn() { return token !== null; },
+    signOut() { token = null; },
+    async signIn(wallet: string): Promise<void> {
+      const n = (await call("POST", "/auth/nonce", { wallet }, false)) as { message: string };
+      // Refused before any wallet prompt: only the social service's own sign-in text for this wallet is ever signed here.
+      if (!isSocialSignIn(n?.message, wallet)) throw new SocialError(0, "unexpected_signin", "The social service asked to sign an unexpected message, so nothing was signed.");
+      const sig = await o.sign(n.message);
+      const v = (await call("POST", "/auth/verify", { wallet, message: n.message, signature: b64(sig) }, false)) as { token: string };
+      token = v.token;
+    },
+    async prefs(): Promise<boolean> { return ((await call("GET", "/zk/prefs")) as { showPnl: boolean }).showPnl; },
+    async setShowPnl(showPnl: boolean): Promise<boolean> { return ((await call("POST", "/zk/prefs", { showPnl })) as { showPnl: boolean }).showPnl; },
+    /** Makes one position public, permanently. Signs `Ringside reveal v1 ...` with the wallet, then sends the opening. Call only after the user confirmed. */
+    async reveal(owner: string, x: RevealOpening): Promise<void> {
+      if (!token) throw new SocialError(401, "no_session", "Sign in to the social service first."); // before any wallet prompt
+      const signature = b64(await o.sign(revealMessage(x.account, owner)));
+      await call("POST", "/zk/reveal", { account: x.account, posSecret: x.posSecret.toString(), side: x.side, N: x.N.toString(), salt: x.salt.toString(), signature });
+    },
+    async thesis(t: { coin: string; text: string; target?: number; invalidation?: number; account?: string }): Promise<void> { await call("POST", "/zk/thesis", t); },
+    async feed(coin: string): Promise<Feed> { return (await call("GET", `/zk/public?market=${encodeURIComponent(coin)}`, undefined, false)) as Feed; },
+  };
+}
+export type SocialApi = ReturnType<typeof createSocialApi>;
+
+// ---- state ----------------------------------------------------------------------------------------------------------------
+export interface SocialState {
+  /** none: no social session yet; signing: waiting for the wallet; ready. */
+  session: "none" | "signing" | "ready";
+  showPnl: boolean;
+  feed: Feed | null;
+  /** The account whose "make public" confirmation is open (nothing is sent until the user confirms). */
+  confirm: string | null;
+  /** Accounts revealed in this session (before the feed catches up). */
+  revealed: string[];
+  busy: string | null;
+  notice: string | null;
+  error: string | null;
+}
+export type SocialEvent =
+  | { type: "session"; session: SocialState["session"] }
+  | { type: "prefs"; showPnl: boolean }
+  | { type: "feed"; feed: Feed }
+  | { type: "ask-reveal"; account: string }
+  | { type: "cancel-reveal" }
+  | { type: "revealed"; account: string }
+  | { type: "busy"; label: string | null }
+  | { type: "notice"; message: string }
+  | { type: "error"; message: string }
+  | { type: "reset" };
+
+export const initialSocial = (): SocialState => ({ session: "none", showPnl: false, feed: null, confirm: null, revealed: [], busy: null, notice: null, error: null });
+
+export function reduceSocial(s: SocialState, e: SocialEvent): SocialState {
+  switch (e.type) {
+    case "session": return { ...s, session: e.session, error: null };
+    case "prefs": return { ...s, showPnl: e.showPnl };
+    case "feed": return { ...s, feed: e.feed };
+    case "ask-reveal": return { ...s, confirm: e.account, notice: null, error: null };
+    case "cancel-reveal": return { ...s, confirm: null };
+    case "revealed": return { ...s, confirm: null, busy: null, revealed: [...new Set([...s.revealed, e.account])], notice: "That position is now public." };
+    case "busy": return { ...s, busy: e.label, error: null };
+    case "notice": return { ...s, notice: e.message, error: null };
+    case "error": return { ...s, busy: null, error: e.message };
+    case "reset": return { ...initialSocial(), feed: s.feed };
+  }
+}
+
+/** Is this account public (listed in the feed, or revealed in this session)? */
+export const isPublic = (s: SocialState, account: string): boolean => s.revealed.includes(account) || !!s.feed?.positions.some((p) => p.account === account);
+/** The signed-in wallet's own public positions (for citing in a thesis). */
+export const myPublic = (s: SocialState, owner: string | null): FeedPosition[] => (owner ? (s.feed?.positions ?? []).filter((p) => p.owner === owner) : []);
+
+/** Parses a thesis form: text 1..500 characters, optional positive numbers. Returns the request or the reason it is not valid. */
+export function parseThesisForm(f: { coin: string; text: string; target: string; invalidation: string; account: string }): { ok: true; body: { coin: string; text: string; target?: number; invalidation?: number; account?: string } } | { ok: false; reason: string } {
+  const text = f.text.trim();
+  const n = [...text].length;
+  if (n < 1) return { ok: false, reason: "Write your thesis first." };
+  if (n > 500) return { ok: false, reason: `A thesis is at most 500 characters (this is ${n}).` };
+  const num = (v: string, name: string): number | undefined | null => {
+    const t = v.trim();
+    if (!t) return undefined;
+    const x = Number(t);
+    return Number.isFinite(x) && x > 0 && x <= 1e12 ? x : null;
+  };
+  const target = num(f.target, "target"), invalidation = num(f.invalidation, "invalidation");
+  if (target === null) return { ok: false, reason: "Target must be a positive number." };
+  if (invalidation === null) return { ok: false, reason: "Invalidation must be a positive number." };
+  return { ok: true, body: { coin: f.coin, text, ...(target !== undefined ? { target } : {}), ...(invalidation !== undefined ? { invalidation } : {}), ...(f.account ? { account: f.account } : {}) } };
+}
