@@ -17,7 +17,7 @@ import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
 import { friendlyError, priceErrorCodes } from "../../src/zk/page/errors";
 import { createSocialApi, initialSocial, reduceSocial, type SocialEvent, type SocialState } from "../../src/zk/page/social";
-import { fallbackMarkets, loadMarketsInfo, resolveMarketId } from "../../src/zk/page/markets";
+import { fallbackMarkets, loadMarketsInfo, marketOwnerOk, resolveMarketId } from "../../src/zk/page/markets";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError } from "../../src/zk/page/faucet";
 
@@ -33,6 +33,10 @@ const cfg = { programId: (import.meta.env.VITE_ZK_PROGRAM_ID ?? "").trim() as st
 const missing = (["VITE_ZK_PROGRAM_ID", "VITE_ZK_RPC", "VITE_ZK_MARKET"] as const).filter((k) => !cfg[{ VITE_ZK_PROGRAM_ID: "programId", VITE_ZK_RPC: "rpc", VITE_ZK_MARKET: "market" }[k] as keyof typeof cfg]);
 let programId: PublicKey | null = null;
 try { if (cfg.programId) programId = new PublicKey(cfg.programId); } catch { missing.push("VITE_ZK_PROGRAM_ID"); }
+// The market authority this build trusts (it posts the marks and decides payouts). Optional; when set, the page opens positions only on markets it runs.
+// @ts-ignore Vite replaces this literal expression at build time
+let expectedAuthority = ((import.meta.env.VITE_ZK_AUTHORITY ?? "") as string).trim();
+try { if (expectedAuthority) expectedAuthority = new PublicKey(expectedAuthority).toBase58(); } catch { missing.push("VITE_ZK_AUTHORITY"); }
 // Social service (public positions, theses). Same-origin /social by default; VITE_ZK_SOCIAL overrides; "off" disables the social sections.
 // @ts-ignore Vite replaces this literal expression at build time
 const socialCfg = ((import.meta.env.VITE_ZK_SOCIAL ?? "") as string).trim();
@@ -220,7 +224,10 @@ async function doOpen() {
   await run("Preparing your position", async () => {
     const { program: p, connection: conn } = chainSetup();
     const owner = external!.owner;
-    const mint0 = new PublicKey((await readMarket(marketId)).raw.usdcMint);
+    const m0 = await readMarket(marketId);
+    // Before anything is deposited: only a market run by the key this build trusts (VITE_ZK_AUTHORITY).
+    if (!marketOwnerOk((m0.raw.authority as PublicKey).toBase58(), expectedAuthority)) throw new Error(COPY.wrongOwner);
+    const mint0 = new PublicKey(m0.raw.usdcMint);
     const usdc = ownerUsdc(mint0);
     if (!(await conn.getAccountInfo(usdc))) throw new Error("This wallet has no devnet USDC account for this market's mint.");
     // A fresh random account id (never highest+1: a reused id is a reused address, secret and salt). Retry while the address is taken.
@@ -229,6 +236,7 @@ async function doOpen() {
     if (await conn.getAccountInfo(account)) throw new Error("Could not find a free account address. Try again.");
     // Read the mark as late as possible: the band is an exact function of it, and the proof below takes a while.
     const m = await readMarket(marketId);
+    if (!marketOwnerOk((m.raw.authority as PublicKey).toBase58(), expectedAuthority)) throw new Error(COPY.wrongOwner);
     dispatch({ type: "market", id: marketId, market: m.view, slot: m.slot, now: m.now });
     if (state.marketId !== marketId) throw new Error("The market changed while preparing. Try again.");
     const o = openPreview(state);
