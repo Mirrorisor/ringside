@@ -260,7 +260,7 @@ test("thesis naming an unrevealed account is rejected; a revealed one of the sam
     await s.call("POST", "/zk/reveal", { token: v.token, body: s.revealBody(theirs, v) });
     assert.equal((await post(u, mine)).status, 200);
     assert.equal(code(await post(u, theirs)), "account_not_public", "someone else's revealed position is not yours to cite");
-    assert.equal((await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "BTC", text: "x", account: mine } })).status, 400, "coin must match the position's market");
+    assert.equal(code(await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "BTC", text: "x", account: mine } })), "unknown_market", "BTC is not listed here");
     const feed = (await s.call("GET", "/zk/public?market=SOL")).json;
     assert.equal(feed.theses.length, 1);
     assert.equal(feed.theses[0].wallet, u.wallet);
@@ -269,7 +269,7 @@ test("thesis naming an unrevealed account is rejected; a revealed one of the sam
 });
 
 test("theses list newest first and filter by market", async () => {
-  const s = await setup();
+  const s = await setup({ markets: new Map([["MarketKey1", "SOL"], ["MarketKey2", "BTC"]]) });
   try {
     const u = await s.publicUser();
     for (const [coin, text] of [["SOL", "one"], ["BTC", "two"], ["SOL", "three"]]) await s.call("POST", "/zk/thesis", { token: u.token, body: { coin, text } });
@@ -758,4 +758,30 @@ test("T6: zkMarketReader decodes a ZkMarket and the current slot, refuses market
   assert.equal(m.markQ64, 5n * Q);
   assert.equal(await read(foreign.toBase58()), null);
   assert.equal(await read(Keypair.generate().publicKey.toBase58()), null);
+});
+
+test("a thesis must be about a listed market: an unlisted coin is refused, a cited position's coin must still match, and delisted theses leave the feed", async () => {
+  const markets = new Map([["MarketKey1", "SOL"], ["MarketKey2", "BTC"]]);
+  const s = await setup({ markets });
+  try {
+    const u = await s.publicUser();
+    const post = (coin, extra = {}) => s.call("POST", "/zk/thesis", { token: u.token, body: { coin, text: `about ${coin}`, ...extra } });
+    const r = await post("DOGE");
+    assert.equal(r.status, 400, r.text);
+    assert.equal(code(r), "unknown_market");
+    assert.equal(s.store.database.prepare("SELECT COUNT(*) AS c FROM zk_theses").get().c, 0, "nothing is stored");
+    assert.equal((await post("btc")).status, 200, "a listed coin in any case is accepted");
+    assert.equal((await post("SOL", { account: u.account })).status, 200);
+    assert.equal(code(await post("BTC", { account: u.account })), "coin_mismatch", "a listed coin must still match the cited position");
+    assert.deepEqual((await s.call("GET", "/zk/public")).json.theses.map((t) => t.coin).sort(), ["BTC", "SOL"]);
+  } finally { s.close(); }
+  // a thesis stored before its market was delisted (BTC is not listed in this server) is not shown; the listed one still is
+  const s2 = await setup();
+  try {
+    const u = await s2.publicUser();
+    s2.store.addZkThesis({ wallet: u.wallet, coin: "BTC", text: "old btc thesis", target: null, invalidation: null, account: null, createdAt: Date.now(), commitment: null });
+    assert.equal((await s2.call("POST", "/zk/thesis", { token: u.token, body: { coin: "SOL", text: "sol thesis" } })).status, 200);
+    assert.deepEqual((await s2.call("GET", "/zk/public")).json.theses.map((t) => t.text), ["sol thesis"]);
+    assert.deepEqual((await s2.call("GET", "/zk/public?market=BTC")).json.theses, []);
+  } finally { s2.close(); }
 });

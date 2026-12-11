@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Keypair } from "@solana/web3.js";
-import { planActions, usdToMarkQ64, MarkBot, KeeperBackoff, selectActions, BACKOFF_FAILURES, BACKOFF_PASSES, afterMarksPosted } from "../dist/zk/keeper.js";
+import { planActions, usdToMarkQ64, MarkBot, KeeperBackoff, selectActions, BACKOFF_FAILURES, BACKOFF_PASSES, afterMarksPosted, KeeperUsdcAccounts } from "../dist/zk/keeper.js";
+import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 
 const Q = 1n << 64n;
 const market = (o = {}) => ({
@@ -363,4 +364,40 @@ test("after the mark-bot posts, the plan uses a slot read after the fresh marks,
   assert.deepEqual(plan(after), ["fillOpen"]);
   // The old way (fresh marks, the scan's older slot) saw the new mark as from the future and planned nothing.
   assert.deepEqual(plan({ ...before, markets: new Map([[1, posted]]) }), []);
+});
+
+test("reward accounts: a market added after the keeper starts gets the keeper's USDC account on the next pass; a mint is set up once", async () => {
+  const owner = Keypair.generate().publicKey, usdc = Keypair.generate().publicKey, other = Keypair.generate().publicKey;
+  const created = [], logs = [];
+  const r = new KeeperUsdcAccounts({ owner, log: (m) => logs.push(m), create: async (mint, ata) => { created.push([mint.toBase58(), ata.toBase58()]); } });
+  // startup: no market exists yet (markets 2 to 8 are created later), so nothing is made
+  assert.deepEqual(await r.ensure([]), []);
+  assert.equal(r.has(usdc), false);
+  // market 2 appears: its mint's account is created, as the owner's associated token account
+  assert.deepEqual((await r.ensure([{ id: 2, usdcMint: usdc }])).map(String), [usdc.toBase58()]);
+  assert.deepEqual(created, [[usdc.toBase58(), getAssociatedTokenAddressSync(usdc, owner).toBase58()]]);
+  assert.equal(r.has(usdc), true);
+  // later passes, and more markets on the same mint, cost nothing; a market on a new mint gets its own account
+  assert.deepEqual(await r.ensure([{ id: 2, usdcMint: usdc }, { id: 3, usdcMint: usdc }]), []);
+  assert.deepEqual((await r.ensure([{ id: 3, usdcMint: usdc }, { id: 4, usdcMint: other }])).map(String), [other.toBase58()]);
+  assert.equal(created.length, 2);
+});
+
+test("reward accounts: a failed create is logged once, tried once per pass for its mint, and retried until it works", async () => {
+  const owner = Keypair.generate().publicKey, usdc = Keypair.generate().publicKey;
+  let fail = true, calls = 0;
+  const logs = [];
+  const r = new KeeperUsdcAccounts({ owner, log: (m) => logs.push(m), create: async () => { calls++; if (fail) throw new Error("rpc down\nmore detail"); } });
+  const ms = [{ id: 2, usdcMint: usdc }, { id: 3, usdcMint: usdc }];
+  assert.deepEqual(await r.ensure(ms), [], "never throws");
+  assert.equal(calls, 1, "one try per mint per pass, however many markets share it");
+  await r.ensure(ms);
+  assert.equal(calls, 2, "retried on the next pass");
+  assert.equal(logs.filter((m) => m.includes("not created yet")).length, 1, "the failure is logged once");
+  assert.ok(!logs.join("\n").includes("more detail"), "only the first line of the error is logged");
+  fail = false;
+  assert.equal((await r.ensure(ms)).length, 1);
+  assert.equal(r.has(usdc), true);
+  await r.ensure(ms);
+  assert.equal(calls, 3, "not created again once it worked");
 });
