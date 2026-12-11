@@ -1,7 +1,7 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel } from "./copy";
-import { lateClaim, leverageCap, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
-import { isMemecoin } from "../../src/zk/page/markets";
+import { lateClaim, leverageCap, marketsLoaded, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
+import { isMemecoinMarket } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, type FeedPosition, type SocialState } from "../../src/zk/page/social";
 
 type Child = Node | string | null | false | undefined;
@@ -47,7 +47,8 @@ export interface Handlers {
 }
 
 /** What the social sections need beyond the page state. `enabled` is false when no social service is configured. */
-export interface SocialView { enabled: boolean; state: SocialState; coin: string }
+/** `coin` is the label the social service knows the selected market by, null for a market it does not list (no feed, no thesis form). */
+export interface SocialView { enabled: boolean; state: SocialState; coin: string | null }
 
 /** What the faucet card needs. `enabled` is false when the faucet is switched off for this build; `remaining` is claims left today, null if unknown. */
 export interface FaucetView { enabled: boolean; remaining: number | null; busy: boolean; notice: string | null; error: string | null }
@@ -92,12 +93,12 @@ export function mount(root: HTMLElement) {
         h("p", { class: "muted" }, COPY.admin)),
     ]);
 
-    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${walletLabel}`, () => {
+    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${walletLabel}|${marketsLoaded(s)}`, () => {
       const out: Node[] = [];
       if (s.step === "unconfigured") out.push(h("section", { class: "card" }, h("h2", null, "Not configured"), h("p", null, COPY.notConfigured), s.missing.length ? h("p", { class: "muted" }, `Missing: ${s.missing.join(", ")}`) : null));
       else if (s.step === "disconnected" || s.step === "connecting") out.push(h("section", { class: "card" }, h("h2", null, "Connect"), h("p", null, "Connect a Solana wallet on devnet to see or open private positions."), walletLabel ? h("p", { class: "muted" }, walletLabel) : null));
       else if (s.step === "needs-signin" || s.step === "signing") out.push(h("section", { class: "card" }, h("h2", null, "Unlock your positions"), h("p", null, COPY.signIn), h("p", { class: "muted" }, COPY.keysMemory),
-        h("button", { class: "primary", onclick: hd.signIn, disabled: s.step === "signing" }, s.step === "signing" ? "Waiting for your wallet…" : "Sign in")));
+        h("button", { class: "primary", onclick: hd.signIn, disabled: s.step === "signing" || !marketsLoaded(s) }, s.step === "signing" ? "Waiting for your wallet…" : !marketsLoaded(s) ? "Loading markets…" : "Sign in")));
       else if (s.step === "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("h2", null, "This wallet can't hold private positions"), h("p", { class: "err" }, COPY.unstableWallet)));
       else if (s.step === "scanning") out.push(h("section", { class: "card" }, h("p", null, "Looking for your positions on chain…")));
       if (s.busy) out.push(h("section", { class: "card", role: "status" }, h("p", null, h("b", null, s.busy))));
@@ -132,7 +133,7 @@ export function mount(root: HTMLElement) {
           row("Maintenance margin", `${m.maintBps / 100}%`),
           row("Price band at open", `±${m.bandBps / 100}%`),
           row("Largest position", `${fmtUsdc(m.maxNotional)} USDC`)) : h("p", { class: "muted" }, "Reading this market from the chain…"),
-        picked && isMemecoin(picked.coin) ? h("p", { class: "muted" }, COPY.memecoin) : null)];
+        picked && isMemecoinMarket(m, picked.coin) ? h("p", { class: "muted" }, COPY.memecoin) : null)];
     }, !!(document.activeElement && document.activeElement.id === "market" && keys.get("markets-sel") === String(s.marketId)));
     keys.set("markets-sel", String(s.marketId));
 
@@ -306,18 +307,19 @@ function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialVi
     return [h("section", { class: "card" }, ...kids)];
   });
 
-  put("thesis", JSON.stringify([soc.enabled, ready, st.session, mine.map((p) => p.account), st.busy]), () => {
-    if (!soc.enabled || !ready || st.session !== "ready") return [];
+  put("thesis", JSON.stringify([soc.enabled, ready, st.session, mine.map((p) => p.account), st.busy, soc.coin]), () => {
+    if (!soc.enabled || !ready || st.session !== "ready" || soc.coin === null) return [];
+    const coin = soc.coin;
     const q = (id: string) => root.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`#${id}`)!;
     const err = h("p", { class: "err", role: "alert" });
     const submit = () => {
-      const r = parseThesisForm({ coin: soc.coin, text: q("th-text").value, target: q("th-target").value, invalidation: q("th-inval").value, account: q("th-acct").value });
+      const r = parseThesisForm({ coin, text: q("th-text").value, target: q("th-target").value, invalidation: q("th-inval").value, account: q("th-acct").value });
       if (!r.ok) { err.textContent = r.reason; return; }
       err.textContent = "";
       hd.postThesis(r.body);
     };
     return [h("section", { class: "card", "aria-labelledby": "th-h" },
-      h("h2", { id: "th-h" }, `Post a thesis on ${soc.coin}`),
+      h("h2", { id: "th-h" }, `Post a thesis on ${coin}`),
       h("p", { class: "muted" }, COPY.thesisNote),
       h("label", { for: "th-text" }, "Thesis (500 characters at most)"),
       h("textarea", { id: "th-text", rows: "4", maxlength: "1000", style: "width:100%;font:inherit;font-size:16px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:8px 12px;color:inherit" }),
@@ -330,8 +332,9 @@ function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialVi
   }, focusIn("thesis"));
 
   const feed = st.feed;
-  put("feed", JSON.stringify([soc.enabled, feed?.positions.map((p) => [p.account, p.status, p.livePnl, p.closedPnl, p.pnlHidden]), feed?.theses.map((t) => t.id), s.market?.tiers.join()]), () => {
+  put("feed", JSON.stringify([soc.enabled, soc.coin, feed?.positions.map((p) => [p.account, p.status, p.livePnl, p.closedPnl, p.pnlHidden]), feed?.theses.map((t) => t.id), s.market?.tiers.join()]), () => {
     if (!soc.enabled) return [];
+    if (soc.coin === null) return s.markets.length ? [h("section", { class: "card" }, h("p", { class: "muted" }, COPY.socialUnlisted))] : [];
     const out: Node[] = [h("h2", null, `Public feed · ${soc.coin}`)];
     if (!feed || (!feed.positions.length && !feed.theses.length)) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, COPY.feedEmpty)));
     for (const p of feed?.positions ?? []) out.push(feedRow(s, p));

@@ -186,6 +186,24 @@ export function positionsByMarket(s: State): { marketId: number; coin: string; p
     .filter((g) => g.positions.length > 0);
 }
 
+/** True once the market list is there (from the service, or the build's fallback). Before that the page has no market to read and Sign in waits. */
+export const marketsLoaded = (s: Pick<State, "markets">): boolean => s.markets.length > 0;
+
+/** The market ids to read, the selected one last. Empty while there is no list: the page must not read a market it has not been told about (id 0). */
+export function marketIdsToRead(s: Pick<State, "markets" | "marketId">): number[] {
+  if (!s.markets.length) return [];
+  return [...s.markets.map((m) => m.id).filter((id) => id !== s.marketId), s.marketId];
+}
+
+/**
+ * The coin label the social service knows the selected market by, or null when it does not know it (nothing selected, or a market the page only
+ * discovered from the chain, whose "#id" label is the page's own and not the service's). The feed and thesis calls are made only with this.
+ */
+export function socialCoin(s: Pick<State, "markets" | "marketId">): string | null {
+  const m = s.markets.find((x) => x.id === s.marketId);
+  return m && !m.discovered ? m.coin : null;
+}
+
 function absorb(s: State, entries: ScanEntry[]): State {
   const byId = new Map<string, Position>();
   const notYours = new Set<string>();

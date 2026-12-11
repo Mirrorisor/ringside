@@ -12,14 +12,14 @@ import {
   payout, rangeAround, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import idl from "../../../target/idl/ringside_zk_perps.json";
-import { initialState, openPreview, positionView, randomAccountId, reduce, sameSignature, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
+import { initialState, marketIdsToRead, openPreview, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
 import { friendlyError, priceErrorCodes } from "../../src/zk/page/errors";
 import { createSocialApi, initialSocial, reduceSocial, type SocialEvent, type SocialState } from "../../src/zk/page/social";
-import { fallbackMarkets, loadMarketsInfo, marketOwnerOk, resolveMarketId } from "../../src/zk/page/markets";
+import { endpointGuard, fallbackMarkets, listUpdate, loadMarketsInfo, marketOwnerOk, resolveMarketId } from "../../src/zk/page/markets";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
-import { createFaucetClient, FaucetClientError } from "../../src/zk/page/faucet";
+import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
 
 const CLUSTER = "devnet" as const;
 const CHAIN = "solana:devnet";
@@ -43,10 +43,13 @@ const socialCfg = ((import.meta.env.VITE_ZK_SOCIAL ?? "") as string).trim();
 const socialBase = socialCfg === "off" ? "" : (socialCfg || `${location.origin}/social`).replace(/\/+$/, "");
 // @ts-ignore Vite replaces this literal expression at build time
 const coin = (((import.meta.env.VITE_ZK_COIN ?? "") as string).trim() || "SOL").toUpperCase();
-// Faucet (keeper service, proxied at /zk-faucet): same origin by default; VITE_ZK_FAUCET overrides; "off" hides it.
+// Faucet (keeper service, proxied at /zk-faucet): same origin by default; VITE_ZK_FAUCET overrides; "off" hides it. Only "off", a same-origin path or an
+// https: URL is accepted; anything else hides the faucet card and logs one console error.
 // @ts-ignore Vite replaces this literal expression at build time
 const faucetCfg = ((import.meta.env.VITE_ZK_FAUCET ?? "") as string).trim();
-const faucetBase = faucetCfg === "off" ? "" : (faucetCfg || `${location.origin}/zk-faucet`).replace(/\/+$/, "");
+const faucetResolved = resolveFaucetBase(faucetCfg, location.origin);
+const faucetBase = faucetResolved.base;
+if (faucetResolved.error) console.error(faucetResolved.error);
 // Markets: from the social service's /zk/markets (ZK_MARKETS), else VITE_ZK_MARKET alone. VITE_ZK_MARKET is only required when there is no social service to ask.
 const fallback = fallbackMarkets(cfg.market, coin);
 if (cfg.market && !fallback.length) missing.push("VITE_ZK_MARKET");
@@ -54,7 +57,8 @@ if (!cfg.market && !socialBase) missing.push("VITE_ZK_MARKET");
 const configured = missing.length === 0 && programId !== null;
 
 let state: State = initialState({ ok: configured, missing: [...new Set(missing)], markets: fallback });
-const currentCoin = () => state.markets.find((m) => m.id === state.marketId)?.coin ?? coin;
+/** The coin the social service knows the selected market by, or null (a market only found on chain): no feed or thesis call is made for it. */
+const currentCoin = (): string | null => socialCoin(state);
 const render = mount(document.getElementById("app")!);
 let walletLabel = "";
 let social: SocialState = initialSocial();
@@ -140,6 +144,8 @@ const toChain = (pk: PublicKey, a: any): ChainAccount => ({
   maxPayoutMult: a.maxPayoutMult, forfeitPenaltyBps: a.forfeitPenaltyBps, claimWindowSecs: Number(a.claimWindowSecs), settleWindowSecs: Number(a.settleWindowSecs),
 });
 const marketKey = (id: number = state.marketId) => marketPda(programId!, id);
+// /zk/markets entries whose address is not this program's market PDA for their id are dropped (and logged once each).
+const guard = () => endpointGuard((id) => marketKey(id).toBase58(), (m) => console.warn(m));
 async function readMarket(id: number = state.marketId): Promise<{ raw: any; view: MarketView; slot: number; now: number }> {
   const { connection: conn, program: p } = chainSetup();
   const [raw, slot] = await Promise.all([(p.account as any).zkMarket.fetch(marketKey(id)), conn.getSlot("confirmed")]);
@@ -149,6 +155,7 @@ async function readMarket(id: number = state.marketId): Promise<{ raw: any; view
 }
 
 const unlistedMarkets = new Map<string, number | null>(); // market address -> verified id (null: not a market of this program)
+const unlistedFailed = new Map<string, number>(); // market address -> when its last read failed (ms); not asked again for 60 s
 const commitmentOk = new Map<string, boolean>(); // account -> memo matches the on-chain commitment (checked once per account)
 /** Recover this wallet's positions from the chain alone: every account the wallet owns in this program (one scan, all markets), memo opened with the memo key. */
 async function scan(): Promise<ScanEntry[]> {
@@ -161,10 +168,11 @@ async function scan(): Promise<ScanEntry[]> {
     let marketId = ids.get(mk);
     if (marketId === undefined) {
       // A market missing from the list (its read failed at load, or the list came from the fallback): learn it from the chain so the position is still
-      // shown and auto-refreshed. Accepted only if the market account is the program's, and its id derives back to this very address.
+      // shown and auto-refreshed. Accepted only if the id read from the account derives back to this very address (the PDA equality is the guard;
+      // Anchor's fetch checks the discriminator, not the owner).
       const found = await resolveMarketId(mk, unlistedMarkets,
         async (a) => { const m = await (p.account as any).zkMarket.fetch(new PublicKey(a)); return Number(m.id); },
-        (id) => marketKey(id).toBase58());
+        (id) => marketKey(id).toBase58(), unlistedFailed);
       if (found === null) continue;
       marketId = found; ids.set(mk, found);
       dispatch({ type: "add-markets", markets: [{ id: found, coin: `#${found}`, address: mk }] });
@@ -187,8 +195,8 @@ async function scan(): Promise<ScanEntry[]> {
 
 /** Reads every listed market (the selected one last, so its slot and time are the ones shown); a market that is not on chain is skipped unless it is the selected one. */
 async function readMarkets() {
-  const sel = state.marketId;
-  const ids = [...state.markets.map((m) => m.id).filter((id) => id !== sel), sel];
+  const ids = marketIdsToRead(state); // empty until the list has loaded: market 0 is never read by default
+  if (!ids.length) return;
   const res = await Promise.allSettled(ids.map((id) => readMarket(id)));
   res.forEach((r, i) => { if (r.status === "fulfilled") dispatch({ type: "market", id: ids[i], market: r.value.view, slot: r.value.slot, now: r.value.now }); });
   const last = res[res.length - 1];
@@ -369,8 +377,10 @@ const socialApi = createSocialApi({
 const socialMsg = (e: unknown) => String((e as Error)?.message ?? e).split("\n")[0].slice(0, 240);
 
 async function refreshFeed() {
+  const c = currentCoin();
   if (!socialBase || !configured) return;
-  try { sdispatch({ type: "feed", feed: await socialApi.feed(currentCoin()) }); } catch { /* the feed is optional; keep the last one */ }
+  if (c === null) { sdispatch({ type: "feed", feed: { positions: [], theses: [] } }); return; } // not in the service's list: nothing to ask it
+  try { sdispatch({ type: "feed", feed: await socialApi.feed(c) }); } catch { /* the feed is optional; keep the last one */ }
 }
 async function socialSignIn(): Promise<boolean> {
   if (!external) return false;
@@ -401,6 +411,7 @@ async function doReveal(account: string) {
   } catch (e) { sdispatch({ type: "error", message: socialMsg(e) }); }
 }
 async function postThesis(body: { coin: string; text: string; target?: number; invalidation?: number; account?: string }) {
+  if (currentCoin() === null || body.coin !== currentCoin()) return; // never a "#id" label, never a coin the page is not showing
   sdispatch({ type: "busy", label: "Posting…" });
   try { await socialApi.thesis(body); sdispatch({ type: "busy", label: null }); sdispatch({ type: "notice", message: "Thesis posted." }); await refreshFeed(); }
   catch (e) { sdispatch({ type: "error", message: socialMsg(e) }); }
@@ -452,7 +463,7 @@ async function connect() {
 }
 
 async function signIn() {
-  if (!external || !programId) return;
+  if (!external || !programId || !state.markets.length) return; // the Sign in button waits for the market list too
   dispatch({ type: "signing" });
   try {
     const f = external.wallet.features["solana:signMessage"];
@@ -511,8 +522,10 @@ const handlers = {
 paint();
 /** Asks for the market list; while it is incomplete (fallback, or a market the service could not read) it is asked again every minute. */
 async function loadMarketList(first: boolean) {
-  const { markets, complete } = await loadMarketsInfo(socialBase, fallback);
-  if (markets.length) dispatch({ type: "markets", markets });
+  const info = await loadMarketsInfo(socialBase, fallback, undefined, programId ? guard() : undefined);
+  const { complete } = info;
+  const list = listUpdate(first, info); // a retry that fell back does not replace a list that came from the service
+  if (list) dispatch({ type: "markets", markets: list });
   else if (first) dispatch({ type: "error", message: "No markets are configured for this page." });
   if (first) void refreshFeed();
   if (!complete && socialBase) setTimeout(() => void loadMarketList(false), 60_000);

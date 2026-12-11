@@ -2,7 +2,8 @@
  * The pilot page's market list. It comes from the social service (`GET /zk/markets`, which lists exactly ZK_MARKETS and reads each market from chain);
  * if that endpoint is off or fails, the page falls back to the one market configured at build time (VITE_ZK_MARKET). No DOM here.
  */
-import type { MarketEntry } from "./state.js";
+import type { MarketEntry, MarketView } from "./state.js";
+import { MAJOR_PARAMS } from "../pilot-params.js";
 
 type Fetch = (url: string) => Promise<{ status: number; json(): Promise<unknown> }>;
 
@@ -10,14 +11,35 @@ type Fetch = (url: string) => Promise<{ status: number; json(): Promise<unknown>
 const isId = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 0xffff_ffff;
 const COIN = /^[A-Za-z0-9._-]{1,16}$/;
 
-/** The usable markets of a `/zk/markets` response: available ones with a valid id and coin, each id once. Unknown shapes give an empty list. */
-export function parseMarkets(json: unknown): MarketEntry[] {
+/** Decides whether an endpoint entry's `address` is acceptable for its `id`. */
+export type EndpointGuard = (id: number, address: unknown) => boolean;
+
+/**
+ * The guard for `/zk/markets`: an entry is kept only if its address is exactly the market PDA of its id (`derive`, the page's program id). Anything
+ * else is dropped and `warn` is called once per distinct (id, address), not on every retry. The warning names the id and address, never more.
+ */
+export function endpointGuard(derive: (id: number) => string, warn: (message: string) => void): EndpointGuard {
+  const seen = new Set<string>();
+  return (id, address) => {
+    if (typeof address === "string" && address === derive(id)) return true;
+    const key = `${id}:${String(address).slice(0, 64)}`;
+    if (!seen.has(key)) { seen.add(key); warn(`Ignoring market ${id} from the social service: its address is not this program's market account for that id.`); }
+    return false;
+  };
+}
+
+/**
+ * The usable markets of a `/zk/markets` response: available ones with a valid id and coin, each id once, and (with a `guard`) an address that is
+ * the market PDA of the id. Unknown shapes give an empty list.
+ */
+export function parseMarkets(json: unknown, guard?: EndpointGuard): MarketEntry[] {
   const list = (json as { markets?: unknown } | null)?.markets;
   if (!Array.isArray(list)) return [];
   const seen = new Set<number>();
   const out: MarketEntry[] = [];
   for (const m of list as Record<string, unknown>[]) {
     if (!m || typeof m !== "object" || m.available !== true || !isId(m.id) || typeof m.coin !== "string" || !COIN.test(m.coin) || seen.has(m.id)) continue;
+    if (guard && !guard(m.id, m.address)) continue;
     seen.add(m.id);
     out.push({ id: m.id, coin: m.coin.toUpperCase(), ...(typeof m.address === "string" ? { address: m.address } : {}) });
   }
@@ -31,32 +53,54 @@ export function fallbackMarkets(marketId: string, coin: string): MarketEntry[] {
   return t !== "" && isId(id) ? [{ id, coin: coin.trim().toUpperCase() || "SOL" }] : [];
 }
 
-/** True when the list should be asked for again: it came from the fallback, or the service reported a listed market as unavailable. */
-export interface LoadedMarkets { markets: MarketEntry[]; complete: boolean }
-export async function loadMarketsInfo(base: string, fallback: MarketEntry[], f?: Fetch): Promise<LoadedMarkets> {
-  if (!base) return { markets: fallback, complete: false };
+/**
+ * `complete` is false (so the list is asked for again) when it came from the fallback, or the service reported a listed market as unavailable
+ * (or it was dropped by the guard). `fromService` is true only when `markets` is the service's own list.
+ */
+export interface LoadedMarkets { markets: MarketEntry[]; complete: boolean; fromService: boolean }
+export async function loadMarketsInfo(base: string, fallback: MarketEntry[], f?: Fetch, guard?: EndpointGuard): Promise<LoadedMarkets> {
+  const fell = { markets: fallback, complete: false, fromService: false };
+  if (!base) return fell;
   try {
     const r = await (f ?? ((u: string) => fetch(u)))(`${base}/zk/markets`);
-    if (r.status !== 200) return { markets: fallback, complete: false };
+    if (r.status !== 200) return fell;
     const json = await r.json();
-    const list = parseMarkets(json);
+    const list = parseMarkets(json, guard);
     const all = (json as { markets?: unknown[] }).markets;
-    return list.length ? { markets: list, complete: Array.isArray(all) && all.length === list.length } : { markets: fallback, complete: false };
-  } catch { return { markets: fallback, complete: false }; }
+    return list.length ? { markets: list, complete: Array.isArray(all) && all.length === list.length, fromService: true } : fell;
+  } catch { return fell; }
 }
 
 /**
- * The market id of an account's market that is not in the page's list. Reads the market account's own id (`readId`, which must only accept a
- * program-owned account) and accepts it only if the market address derived from that id (`derive`) is the very address the account names.
- * Remembers answers in `known` (also negative ones, so a bad address is not re-read every poll). Never throws.
+ * The list to dispatch after a load, or null for none. The first load may fall back; a retry only replaces the list when it came from the service,
+ * so a failed retry never swaps a service list for the single configured market.
  */
-export async function resolveMarketId(address: string, known: Map<string, number | null>, readId: (address: string) => Promise<number | null>, derive: (id: number) => string): Promise<number | null> {
+export function listUpdate(first: boolean, info: LoadedMarkets): MarketEntry[] | null {
+  if (!info.markets.length) return null;
+  return info.fromService || first ? info.markets : null;
+}
+
+/**
+ * The market id of an account's market that is not in the page's list. Reads the id out of the account at `address` (`readId`; Anchor's `fetch` checks
+ * the account's discriminator but not its owner, so nothing is assumed about who owns it) and accepts it only if the market PDA derived from that id
+ * (`derive`) is the very address the account names. That equality is the guard: only the program can create an account at its own PDA.
+ * Remembers answers in `known` (also negative ones, so a bad address is not re-read every poll). A read that fails (RPC trouble) is not a verdict
+ * on the address: it is remembered for 60 s in `failures` (address -> time of the failure, ms) and then tried again. Never throws.
+ */
+export const RESOLVE_RETRY_MS = 60_000;
+export async function resolveMarketId(
+  address: string, known: Map<string, number | null>, readId: (address: string) => Promise<number | null>, derive: (id: number) => string,
+  failures: Map<string, number> = new Map(), now: () => number = Date.now,
+): Promise<number | null> {
   if (known.has(address)) return known.get(address)!;
+  const failedAt = failures.get(address);
+  if (failedAt !== undefined && now() - failedAt < RESOLVE_RETRY_MS) return null;
   let id: number | null = null;
   try {
     const got = await readId(address);
     if (got !== null && isId(got) && derive(got) === address) id = got;
-  } catch { return null; } // a failed read is retried on the next poll
+  } catch { failures.set(address, now()); return null; }
+  failures.delete(address);
   known.set(address, id);
   return id;
 }
@@ -72,7 +116,6 @@ export async function loadMarkets(base: string, fallback: MarketEntry[], f?: Fet
   } catch { return fallback; }
 }
 
-/** Majors (priced from Hyperliquid) keep the SOL pilot's parameters; every other market is a memecoin with the stricter tier. */
 /**
  * True when the page may open a position on a market whose on-chain authority is `authority`. `expected` is VITE_ZK_AUTHORITY: the key the
  * operator runs the market with (it posts the marks and decides every payout). Empty means the build did not pin one, so nothing is checked.
@@ -81,5 +124,16 @@ export function marketOwnerOk(authority: string, expected: string): boolean {
   return expected === "" || authority === expected;
 }
 
+/** Majors (priced from Hyperliquid) keep the SOL pilot's parameters; every other market is a memecoin with the stricter tier. */
 export const MAJOR_COINS: readonly string[] = ["SOL", "BTC", "ETH"];
+/** By the server's coin label. Display fallback only, while a market's params are still loading: see `isMemecoinMarket`. */
 export const isMemecoin = (coin: string): boolean => !MAJOR_COINS.includes(coin.toUpperCase());
+
+/**
+ * Is this a memecoin-tier market? Decided from the params read from chain, not from the label the server gives it: a market whose max leverage is below
+ * the major tier's (`MAJOR_PARAMS.maxLev` 5; the memecoin tier is 3) is not a major, so its mark-risk note is shown. A label never hides the note.
+ * While the params are loading (`view` null) the label decides, for display only.
+ */
+export function isMemecoinMarket(view: Pick<MarketView, "maxLev"> | null | undefined, label: string): boolean {
+  return view ? view.maxLev < MAJOR_PARAMS.maxLev : isMemecoin(label);
+}

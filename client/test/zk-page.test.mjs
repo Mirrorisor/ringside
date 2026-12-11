@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   initialState, reduce, randomAccountId, sameSignature, openPreview, positionView, rangeBar, graceSecondsLeft, lateClaim, SLOT_SECS,
 } from "../dist/zk/page/state.js";
@@ -591,7 +592,7 @@ test("T6 fix: an unlisted market is accepted only if its id derives back to the 
   assert.equal(await resolveMarketId("MKY", known, async () => null, derive), null, "not a program market");
   const flaky = new Map();
   assert.equal(await resolveMarketId("MK3", flaky, async () => { throw new Error("rpc"); }, derive), null);
-  assert.equal(flaky.has("MK3"), false, "a failed read is retried on the next poll");
+  assert.equal(flaky.has("MK3"), false, "a failed read is not a verdict on the address (no permanent negative)");
   assert.equal(await resolveMarketId("MK3", flaky, async () => 3, derive), 3);
   for (const bad of [-1, 1.5, 2 ** 33, NaN]) assert.equal(await resolveMarketId(`MK${bad}`, new Map(), async () => bad, () => `MK${bad}`), null);
 });
@@ -604,9 +605,9 @@ test("T6 fix: the market list is called incomplete (and so asked again) after a 
   const part = await loadMarketsInfo("https://x", fb, resp([a, { id: null, coin: "WIF", available: false }]));
   assert.equal(part.complete, false);
   assert.deepEqual(part.markets.map((m) => m.id), [1]);
-  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => { throw new Error("down"); }), { markets: fb, complete: false });
-  assert.deepEqual(await loadMarketsInfo("", fb, resp([a])), { markets: fb, complete: false });
-  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => ({ status: 404, json: async () => ({}) })), { markets: fb, complete: false });
+  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => { throw new Error("down"); }), { markets: fb, complete: false, fromService: false });
+  assert.deepEqual(await loadMarketsInfo("", fb, resp([a])), { markets: fb, complete: false, fromService: false });
+  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => ({ status: 404, json: async () => ({}) })), { markets: fb, complete: false, fromService: false });
 });
 
 test("market owner: with VITE_ZK_AUTHORITY set, only that authority's markets take new positions", () => {
@@ -616,4 +617,137 @@ test("market owner: with VITE_ZK_AUTHORITY set, only that authority's markets ta
   assert.equal(marketOwnerOk(ours.toLowerCase(), ours), false, "base58 is case-sensitive: no loose match");
   assert.equal(marketOwnerOk(theirs, ""), true, "unset: nothing is pinned, so nothing is checked");
   assert.match(COPY.wrongOwner, /will not open a position/);
+});
+
+
+// ---- zk-cleanup items 2-8 ----
+import { endpointGuard, listUpdate, isMemecoin, isMemecoinMarket } from "../dist/zk/page/markets.js";
+import { socialCoin, marketsLoaded, marketIdsToRead } from "../dist/zk/page/state.js";
+import { resolveFaucetBase } from "../dist/zk/page/faucet.js";
+
+test("item 2: a /zk/markets entry whose address is not the market PDA of its id is dropped, and logged once", async () => {
+  const derive = (id) => `PDA${id}`;
+  const logs = [];
+  const guard = endpointGuard(derive, (m) => logs.push(m));
+  const body = { markets: [
+    { id: 1, coin: "SOL", address: "PDA1", available: true },
+    { id: 4, coin: "WIF", address: "PDA5", available: true }, // another market's address under id 4
+    { id: 5, coin: "BONK", available: true }, // no address at all
+    { id: 6, coin: "PEPE", address: "PDA6", available: true },
+  ] };
+  assert.deepEqual(parseMarkets(body, guard).map((m) => m.id), [1, 6]);
+  assert.equal(logs.length, 2, "one line per bad entry");
+  assert.ok(logs.every((l) => typeof l === "string" && !/\n/.test(l)));
+  parseMarkets(body, guard); parseMarkets(body, guard);
+  assert.equal(logs.length, 2, "the same bad entry is not logged again on the minute retries");
+  assert.deepEqual(parseMarkets(body).map((m) => m.id), [1, 4, 5, 6], "no guard (tests, no program id): unchanged");
+  const fb = fallbackMarkets("1", "SOL");
+  const info = await loadMarketsInfo("https://x", fb, async () => ({ status: 200, json: async () => body }), guard);
+  assert.deepEqual(info.markets.map((m) => m.id), [1, 6]);
+  assert.equal(info.complete, false, "a dropped entry keeps the list incomplete, so it is asked again");
+  assert.equal(info.fromService, true);
+  const allBad = await loadMarketsInfo("https://x", fb, async () => ({ status: 200, json: async () => ({ markets: [{ id: 4, coin: "WIF", address: "PDA5", available: true }] }) }), guard);
+  assert.deepEqual(allBad, { markets: fb, complete: false, fromService: false });
+});
+
+test("item 3: memecoin is decided from the market's chain params, the label is only a fallback while they load", () => {
+  const major = { ...market, maxLev: MAJOR_PARAMS.maxLev };
+  const meme = { ...market, maxLev: MEMECOIN_PARAMS.maxLev, bandBps: MEMECOIN_PARAMS.bandBps };
+  assert.equal(isMemecoinMarket(meme, "SOL"), true, "a server label of SOL cannot hide a memecoin-tier market");
+  assert.equal(isMemecoinMarket(major, "WIF"), false, "a server label of WIF cannot make a major-tier market look like one");
+  assert.equal(isMemecoinMarket(major, "SOL"), false);
+  assert.equal(isMemecoinMarket({ ...major, maxLev: 4 }, "SOL"), true, "anything below the major tier's leverage is not a major");
+  assert.equal(isMemecoinMarket(null, "WIF"), true, "loading: display fallback by label");
+  assert.equal(isMemecoinMarket(null, "sol"), false);
+  assert.equal(isMemecoinMarket(undefined, "#7"), true);
+  assert.equal(isMemecoin("BTC"), false);
+});
+
+test("item 4: no market is read, and sign-in is not offered, before the market list has loaded", () => {
+  const empty = initialState({ ok: true });
+  assert.deepEqual(empty.markets, []);
+  assert.equal(marketsLoaded(empty), false);
+  assert.deepEqual(marketIdsToRead(empty), [], "readMarkets must not read market 0 off an empty list");
+  const loaded = reduce(empty, { type: "markets", markets: [{ id: 1, coin: "SOL" }, { id: 4, coin: "WIF" }] });
+  assert.equal(marketsLoaded(loaded), true);
+  assert.deepEqual(marketIdsToRead(loaded), [4, 1], "the selected one last");
+  assert.equal(marketsLoaded(initialState({ ok: true, markets: fallbackMarkets("1", "SOL") })), true, "the fallback counts as loaded");
+});
+
+test("item 5: VITE_ZK_FAUCET accepts only off, a same-origin path or an https URL", () => {
+  const o = "https://app.ringside.test";
+  assert.deepEqual(resolveFaucetBase("", o), { base: `${o}/zk-faucet` });
+  assert.deepEqual(resolveFaucetBase("off", o), { base: "" });
+  assert.deepEqual(resolveFaucetBase("/faucet/", o), { base: `${o}/faucet` });
+  assert.deepEqual(resolveFaucetBase("https://faucet.ringside.test/api/", o), { base: "https://faucet.ringside.test/api" });
+  for (const bad of ["http://faucet.test", "//evil.test/x", "/\\evil.test", "javascript:alert(1)", "data:text/plain,x", "ftp://x", "faucet", "OFF", "https://", "https://user:pw@x.test", "/a/../b", "/x y", "yes", "0"]) {
+    const r = resolveFaucetBase(bad, o);
+    assert.equal(r.base, "", bad);
+    assert.match(r.error ?? "", /VITE_ZK_FAUCET/, bad);
+  }
+  assert.ok(!resolveFaucetBase("https://user:pw@x.test", o).error.includes("pw"), "the error does not echo the value");
+});
+
+test("item 6: a list retry only replaces the list when it came from the service", async () => {
+  const fb = fallbackMarkets("1", "SOL");
+  const svc = { markets: [{ id: 1, coin: "SOL" }, { id: 4, coin: "WIF" }], complete: true, fromService: true };
+  const fromFallback = { markets: fb, complete: false, fromService: false };
+  assert.deepEqual(listUpdate(false, svc), svc.markets);
+  assert.equal(listUpdate(false, fromFallback), null, "a failed retry keeps the service list the page already has");
+  assert.deepEqual(listUpdate(true, fromFallback), fb, "the first load may fall back");
+  assert.equal(listUpdate(true, { markets: [], complete: false, fromService: false }), null);
+  // end to end through loadMarketsInfo
+  const down = await loadMarketsInfo("https://x", fb, async () => { throw new Error("down"); });
+  assert.equal(listUpdate(false, down), null);
+  const up = await loadMarketsInfo("https://x", fb, async () => ({ status: 200, json: async () => ({ markets: [{ id: 4, coin: "WIF", available: true }] }) }));
+  assert.deepEqual(listUpdate(false, up), [{ id: 4, coin: "WIF" }]);
+  // and the reducer would keep the service list when nothing is dispatched
+  let s = reduce(initialState({ ok: true, markets: fb }), { type: "markets", markets: svc.markets });
+  const after = listUpdate(false, down);
+  if (after) s = reduce(s, { type: "markets", markets: after });
+  assert.deepEqual(s.markets.map((m) => m.id), [1, 4]);
+});
+
+test("item 7: a failed market read is cached for 60 s, then tried again", async () => {
+  const derive = (id) => `MK${id}`;
+  const known = new Map(), failures = new Map();
+  let t = 1_000_000, reads = 0;
+  const now = () => t;
+  const bad = async () => { reads++; throw new Error("rpc"); };
+  assert.equal(await resolveMarketId("MK3", known, bad, derive, failures, now), null);
+  assert.equal(await resolveMarketId("MK3", known, bad, derive, failures, now), null);
+  t += 59_999;
+  assert.equal(await resolveMarketId("MK3", known, bad, derive, failures, now), null);
+  assert.equal(reads, 1, "no second read inside 60 s");
+  t += 1;
+  assert.equal(await resolveMarketId("MK3", known, bad, derive, failures, now), null);
+  assert.equal(reads, 2, "read again after 60 s");
+  t += 60_000;
+  assert.equal(await resolveMarketId("MK3", known, async () => 3, derive, failures, now), 3, "success after the cache expires");
+  assert.equal(failures.has("MK3"), false, "success clears the failure");
+  assert.equal(await resolveMarketId("MK3", known, bad, derive, failures, now), 3, "the verified answer is kept");
+  // the comments no longer claim that Anchor's fetch checks the account owner
+  const src = readFileSync(new URL("../src/zk/page/markets.ts", import.meta.url), "utf8") + readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /must only accept a program-owned|Accepted only if the market account is the program's/);
+});
+
+test("item 8: discovered '#id' labels are never the coin of a social call", () => {
+  let s = reduce(initialState({ ok: true, markets: [{ id: 1, coin: "SOL" }, { id: 4, coin: "WIF" }] }), { type: "add-markets", markets: [{ id: 9, coin: "#9", address: "MK9" }] });
+  assert.equal(socialCoin(s), "SOL");
+  s = reduce(s, { type: "select-market", id: 4 });
+  assert.equal(socialCoin(s), "WIF");
+  s = reduce(s, { type: "select-market", id: 9 });
+  assert.equal(socialCoin(s), null, "not in the service list: no feed, no thesis");
+  s = reduce(s, { type: "markets", markets: [{ id: 9, coin: "MEME" }, { id: 1, coin: "SOL" }] });
+  assert.equal(socialCoin(s), "MEME", "once the service names it, it is listed");
+  assert.equal(socialCoin(initialState({ ok: true })), null, "no markets: nothing to ask about");
+  const src = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /feed\(currentCoin\(\)\)/);
+});
+
+test("item 9: the 'Majors (priced from Hyperliquid)' comment sits above MAJOR_COINS, not marketOwnerOk", () => {
+  const src = readFileSync(new URL("../src/zk/page/markets.ts", import.meta.url), "utf8");
+  const at = (t) => src.indexOf(t);
+  assert.ok(at("Majors (priced from Hyperliquid)") > at("export function marketOwnerOk") && at("Majors (priced from Hyperliquid)") < at("export const MAJOR_COINS"));
+  assert.ok(src.slice(at("Majors (priced from Hyperliquid)"), at("export const MAJOR_COINS")).split("\n").filter((l) => /^export/.test(l)).length === 0);
 });

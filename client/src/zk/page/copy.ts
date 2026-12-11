@@ -42,6 +42,7 @@ export const COPY = {
   claimConfirmYes: "Yes, claim with the penalty",
   confirmCancel: "Cancel",
   thesisNote: "Theses are public and show your wallet address. To post one you need at least one position made public, and you can post up to 10 a day. You can only cite a position that you have made public.",
+  socialUnlisted: "This market is not in the social service's list, so public positions and theses are not available for it.",
   feedEmpty: "No public positions or theses for this market yet.",
   pnlHiddenByOwner: "PnL hidden by its owner",
 } as const;
