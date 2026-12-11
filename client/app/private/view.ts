@@ -1,6 +1,6 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel } from "./copy";
-import { lateClaim, leverageCap, marketsLoaded, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
+import { lateClaim, leverageCap, marketListed, marketsLoaded, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
 import { isMemecoinMarket } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, type FeedPosition, type SocialState } from "../../src/zk/page/social";
 
@@ -248,7 +248,7 @@ function card(s: State, v: PositionView, hd: Handlers, soc: SocialView, coin: st
         h("button", { class: "short", disabled: !!s.busy, onclick: () => (late ? hd.settle(p.account) : hd.close(p.account)) }, late ? COPY.claimConfirmYes : COPY.closeConfirmYes))));
   }
   // Make public: one-way. A button opens an in-page confirmation (no browser dialogs); only its confirm button sends anything.
-  if (soc.enabled && c.status !== "pendingOpen") {
+  if (soc.enabled && c.status !== "pendingOpen" && marketListed(s, p.marketId)) {
     if (isPublic(soc.state, p.account)) kids.push(h("p", { class: "muted" }, h("span", { class: "pill" }, "Public"), " This position is public and cannot be made private again."));
     else if (soc.state.confirm === p.account) {
       kids.push(h("div", { class: "grace", role: "alertdialog", "aria-labelledby": `rv-${p.account}`, "aria-describedby": `rvd-${p.account}` },

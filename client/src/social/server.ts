@@ -125,9 +125,13 @@ function send(res: ServerResponse, status: number, body: unknown, headers: Recor
 }
 
 export function createSocialServer(opts: SocialOptions): Server {
-  const { store, domain } = opts;
+  const { store } = opts;
   if (Buffer.byteLength(opts.secret ?? "", "utf8") < MIN_SECRET_BYTES) throw new Error(`SESSION_SECRET must be at least ${MIN_SECRET_BYTES} bytes`);
-  if (!domain || /[\s/]/.test(domain)) throw new Error("SOCIAL_DOMAIN must be a bare domain such as app.example.com");
+  if (!opts.domain || /[\s/]/.test(opts.domain)) throw new Error("SOCIAL_DOMAIN must be a bare domain such as app.example.com");
+  // The sign-in text names the host a browser reports (lower case, default port dropped): normalise the same way, so "App.Example.com:443" cannot lock the page out.
+  let domain: string;
+  try { domain = new URL("https://" + opts.domain).host.toLowerCase(); } catch { throw new Error("SOCIAL_DOMAIN must be a bare domain such as app.example.com"); }
+  if (!domain) throw new Error("SOCIAL_DOMAIN must be a bare domain such as app.example.com");
   const internalSecret = opts.internalSecret ?? "";
   if (internalSecret) {
     if (Buffer.byteLength(internalSecret, "utf8") < MIN_SECRET_BYTES) throw new Error(`SOCIAL_INTERNAL_SECRET must be at least ${MIN_SECRET_BYTES} bytes`);

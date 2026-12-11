@@ -409,9 +409,12 @@ test("item 10: the default balances() timeout is about 10 s and its timer does n
 });
 
 test("item 11: IPv6 forms of an IPv4 address are the IPv4 key; ::1 is its own key", () => {
-  for (const ip of ["::ffff:0102:0304", "::FFFF:102:304", "::1.2.3.4", "0:0:0:0:0:ffff:1.2.3.4", "0000:0000:0000:0000:0000:ffff:0102:0304", "::ffff:1.2.3.4", "0:0:0:0:0:0:1.2.3.4", "::0102:0304", "::ffff:1.2.3.4%eth0", " ::ffff:0102:0304 "])
+  for (const ip of ["::ffff:0102:0304", "::FFFF:102:304", "::1.2.3.4", "0:0:0:0:0:ffff:1.2.3.4", "0000:0000:0000:0000:0000:ffff:0102:0304", "::ffff:1.2.3.4", "0:0:0:0:0:0:1.2.3.4", "::ffff:1.2.3.4%eth0", " ::ffff:0102:0304 "])
     assert.equal(ipKey(ip), "1.2.3.4", ip);
   assert.equal(ipKey("1.2.3.4"), "1.2.3.4");
+  // only the mapped (::ffff:x) and the dotted (::a.b.c.d) forms are IPv4; other ::/96 hex is an ordinary /64
+  assert.equal(ipKey("::0102:0304"), "0000:0000:0000:0000::/64");
+  assert.equal(ipKey("::7f00:1"), "0000:0000:0000:0000::/64");
   assert.equal(ipKey("::1"), "::1", "loopback keeps its own key");
   assert.equal(ipKey("0:0:0:0:0:0:0:1"), "::1");
   assert.equal(ipKey("::"), "::");
@@ -431,4 +434,29 @@ test("item 11: every spelling of one IPv4 client shares one per-IP quota", async
   assert.equal(await go("1.2.3.4"), "ip_limit");
   assert.equal(await go("0:0:0:0:0:ffff:1.2.3.4"), "ip_limit");
   assert.equal(await go("::1"), null); assert.equal(await go("::1"), null); assert.equal(await go("::1"), "ip_limit");
+});
+
+test("fix minor 7: the default 10 s balances timer is cleared after a fast answer, and fires into a cached failure when the read hangs", async () => {
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+  const made = [], cleared = new Set();
+  let fire = false;
+  globalThis.setTimeout = (fn, ms, ...a) => {
+    if (ms !== 10_000) return realSet(fn, ms, ...a);
+    const h = realSet(fire ? fn : () => {}, fire ? 1 : 60_000, ...a); // a hung read: let the timeout fire at once
+    made.push(h); return h;
+  };
+  globalThis.clearTimeout = (h) => { cleared.add(h); return realClear(h); };
+  try {
+    let t = T0, calls = 0, hang = false;
+    const chain = fakeChain({ balances() { calls++; return hang ? new Promise(() => {}) : Promise.resolve({ usdc: 5, sol: 1 }); } });
+    const f = new Faucet({ chain, storePath: join(tmp(), "claims.json"), now: () => t, log: () => {} });
+    assert.equal((await f.status()).faucetUsdc, 5);
+    assert.equal(made.length, 1);
+    assert.ok(cleared.has(made[0]), "the timer is cleared once the balances arrive");
+    t += 20_000; hang = true; fire = true;
+    const r = await f.status();
+    assert.equal(r.faucetUsdc, null, "a hang resolves to the failure answer");
+    await f.status(); assert.equal(calls, 2, "and is cached for 3 s");
+    t += 3_000; hang = false; assert.equal((await f.status()).faucetUsdc, 5);
+  } finally { globalThis.setTimeout = realSet; globalThis.clearTimeout = realClear; }
 });

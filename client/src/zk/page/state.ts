@@ -195,6 +195,9 @@ export function marketIdsToRead(s: Pick<State, "markets" | "marketId">): number[
   return [...s.markets.map((m) => m.id).filter((id) => id !== s.marketId), s.marketId];
 }
 
+/** True when the service lists this market (it is in the page's list and was not only discovered on chain): only then may a position there be made public. */
+export const marketListed = (s: Pick<State, "markets">, marketId: number): boolean => s.markets.some((m) => m.id === marketId && !m.discovered);
+
 /**
  * The coin label the social service knows the selected market by, or null when it does not know it (nothing selected, or a market the page only
  * discovered from the chain, whose "#id" label is the page's own and not the service's). The feed and thesis calls are made only with this.

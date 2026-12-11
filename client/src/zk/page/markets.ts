@@ -131,9 +131,9 @@ export const isMemecoin = (coin: string): boolean => !MAJOR_COINS.includes(coin.
 
 /**
  * Is this a memecoin-tier market? Decided from the params read from chain, not from the label the server gives it: a market whose max leverage is below
- * the major tier's (`MAJOR_PARAMS.maxLev` 5; the memecoin tier is 3) is not a major, so its mark-risk note is shown. A label never hides the note.
+ * the major tier's (`MAJOR_PARAMS.maxLev` 5; the memecoin tier is 3), or whose price band is wider than the major tier's (1%; the memecoin tier is 2%), is not a major, so its mark-risk note is shown. A label never hides the note.
  * While the params are loading (`view` null) the label decides, for display only.
  */
-export function isMemecoinMarket(view: Pick<MarketView, "maxLev"> | null | undefined, label: string): boolean {
-  return view ? view.maxLev < MAJOR_PARAMS.maxLev : isMemecoin(label);
+export function isMemecoinMarket(view: Pick<MarketView, "maxLev" | "bandBps"> | null | undefined, label: string): boolean {
+  return view ? view.maxLev < MAJOR_PARAMS.maxLev || view.bandBps > MAJOR_PARAMS.bandBps : isMemecoin(label);
 }

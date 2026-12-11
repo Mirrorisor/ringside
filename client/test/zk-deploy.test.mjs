@@ -113,3 +113,9 @@ test("item 14: the faucet key file rule is the same in the Part 1 keeper step an
   assert.match(section(d, "### P3.5", "### P3.6"), /unconditionally/);
   assert.match(read("deploy/docker-compose.yml"), /- \/opt\/ringside\/zk-faucet\.json:\/run\/zk\/faucet\.json:ro/);
 });
+
+test("fix minor 1, 5: the runbook says SOCIAL_DOMAIN must equal the /private host, and both exclusion lines name the price source", () => {
+  const d = read("docs/zk-devnet.md");
+  assert.match(d, /`SOCIAL_DOMAIN`[^\n]*must equal the host that serves `\/private`/);
+  assert.equal((d.match(/whose price source is not Authority, is (excluded and logged once|logged once and excluded)/g) ?? []).length, 2);
+});

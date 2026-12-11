@@ -91,8 +91,9 @@ export function ipKey(ip: string): string {
   let s = ip.trim().toLowerCase().split("%")[0];
   if (!s.includes(":") || !isIPv6(s)) return ip;
   // A dotted tail is two groups: ::ffff:1.2.3.4 is ::ffff:102:304.
+  let dotted = false;
   const dot = /^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
-  if (dot) { const [a, b, c, d] = dot.slice(2).map(Number); s = `${dot[1]}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`; }
+  if (dot) { dotted = true; const [a, b, c, d] = dot.slice(2).map(Number); s = `${dot[1]}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`; }
   const [head, tail] = s.split("::");
   const h = head ? head.split(":") : [], t = tail !== undefined && tail ? tail.split(":") : [];
   const groups = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t];
@@ -101,7 +102,7 @@ export function ipKey(ip: string): string {
   const zero5 = n.slice(0, 5).every((x) => x === 0);
   const low = n[6] * 0x10000 + n[7];
   if (zero5 && n[5] === 0 && low <= 1) return low === 1 ? "::1" : "::"; // loopback / unspecified: their own keys
-  if (zero5 && (n[5] === 0xffff || n[5] === 0)) return `${n[6] >> 8}.${n[6] & 255}.${n[7] >> 8}.${n[7] & 255}`; // IPv4-mapped / IPv4-compatible
+  if (zero5 && (n[5] === 0xffff || (n[5] === 0 && dotted))) return `${n[6] >> 8}.${n[6] & 255}.${n[7] >> 8}.${n[7] & 255}`; // IPv4-mapped (::ffff:x, either spelling) or the dotted ::a.b.c.d form; other ::/96 hex is an ordinary /64
   return `${groups.slice(0, 4).map((g) => g.padStart(4, "0")).join(":")}::/64`;
 }
 const short = (w: string) => `${w.slice(0, 4)}..${w.slice(-4)}`;

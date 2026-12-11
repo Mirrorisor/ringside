@@ -151,7 +151,7 @@ ZK_MARKET_SOURCES=1:hl:SOL    # id:hl:COIN (SOL, BTC, ETH) or id:paper:<mint>, c
 #ZK_INTERVAL_SECS=10               # default
 ```
 
-The keeper serves every market id in `ZK_MARKET_SOURCES` with **one `getProgramAccounts` scan per pass** (grouped by market) and posts all due marks in **one batched `set_mark` transaction** (split if it would exceed the transaction size). Marks are `round(usd x 2^64)` for every market; a paper (memecoin) market's USD price comes from the paper service's `markQ64` and the Hyperliquid SOL mid, and is posted only while the paper quote is under 30 s old. If the paper service is down or a mint is missing, only that market's mark is skipped. A market whose authority is not the keeper key is excluded and logged once. An older `zk.env` with only `ZK_MARKET=1` still works (it runs `--market 1 --mark-bot`, the same as `ZK_MARKET_SOURCES=1:hl:SOL`). Flags for running by hand: `--sources <list>` (or env `ZK_MARKET_SOURCES`), `--interval 10`.
+The keeper serves every market id in `ZK_MARKET_SOURCES` with **one `getProgramAccounts` scan per pass** (grouped by market) and posts all due marks in **one batched `set_mark` transaction** (split if it would exceed the transaction size). Marks are `round(usd x 2^64)` for every market; a paper (memecoin) market's USD price comes from the paper service's `markQ64` and the Hyperliquid SOL mid, and is posted only while the paper quote is under 30 s old. If the paper service is down or a mint is missing, only that market's mark is skipped. A market whose authority is not the keeper key, or whose price source is not Authority, is excluded and logged once. An older `zk.env` with only `ZK_MARKET=1` still works (it runs `--market 1 --mark-bot`, the same as `ZK_MARKET_SOURCES=1:hl:SOL`). Flags for running by hand: `--sources <list>` (or env `ZK_MARKET_SOURCES`), `--interval 10`.
 
 Then:
 
@@ -201,6 +201,8 @@ The public feed, the "Show PnL" toggle and theses are served by the main `social
 1. Copy `deploy/zk-social.env.example` to `deploy/zk-social.env` (git-ignored; not `.env`) and fill in `ZK_PROGRAM_ID`, `ZK_RPC_URL` and `ZK_MARKETS=<market address>:SOL` (the init script prints the market address; for another market id use the address it prints). `ZK_MARKETS` is the only list of markets the server accepts: an account of any other market (anyone can create markets on the program) is refused and never listed, and the coin label comes from this list.
 2. `docker compose up -d social`, then `docker compose logs social | grep -i zk`: no `zk disabled` line means the routes are on. `curl -s https://<app domain>/social/zk/public` answers `{"positions":[],"theses":[]}` (when off it answers 404).
 3. To turn them off again: delete `deploy/zk-social.env` and `docker compose up -d social`. Public reveals already stored stay in the database (they are permanent by design).
+
+`SOCIAL_DOMAIN` (in `deploy/.env`, default `APP_DOMAIN`) must equal the host that serves `/private`: the page signs the social sign-in only if the text names its own `location.host`, so a different `SOCIAL_DOMAIN` makes social sign-in fail on the page. The server lower-cases it and drops a default `:443`, as browsers do.
 
 The social image carries the program IDL (`/target/idl/ringside_zk_perps.json`), so no extra file is needed.
 
@@ -412,7 +414,7 @@ curl -s https://<app domain>/zk-faucet/status
 cd /opt/ringside/ringside/deploy && docker compose logs --tail 60 zk-keeper
 ```
 
-Expect `keeper up: 8 markets`, and `mark-bot: set_mark ok (8 markets, 1 tx)` about every 10-20 s. A market whose price is skipped (paper service down, mint missing, quote older than 30 s) is logged and the others keep posting. A market whose authority is not the keeper key is logged once and excluded.
+Expect `keeper up: 8 markets`, and `mark-bot: set_mark ok (8 markets, 1 tx)` about every 10-20 s. A market whose price is skipped (paper service down, mint missing, quote older than 30 s) is logged and the others keep posting. A market whose authority is not the keeper key, or whose price source is not Authority, is logged once and excluded.
 
 Then open `https://<app domain>/private`, pick a coin in the market list, claim from the faucet with a fresh wallet, and open the smallest tier.
 
@@ -478,7 +480,7 @@ These lines are the page's own text (`client/src/zk/page/copy.ts`), word for wor
 - If you make a position public, its side, size and entry become public permanently, and anyone can then work out its PnL, including after it closes.
 - Ringside's capital is the LP: you trade against it, not against other traders.
 - The admin controls the devnet price. It is set by a bot (Hyperliquid mid prices for SOL, BTC and ETH; see the memecoin note for memecoins) and is not an oracle.
-- This is a memecoin market. Compared with SOL it has lower leverage, wider ranges and a shorter grace period before an out-of-range position is forfeited, because memecoin prices move fast. The mark is the paper app's TWAP of mainnet pools, posted by Ringside's bot, so it is admin-controlled and not an oracle. Anyone willing to spend real money in a thin mainnet pool can move it (up to 15% per TWAP window, more if sustained). Paper-app trades do not move it. Only test USDC is at stake here.
+- This is a memecoin market. Compared with SOL it has lower leverage, a wider price band and a shorter grace period before an out-of-range position is forfeited, because memecoin prices move fast. The mark is the paper app's TWAP of mainnet pools, posted by Ringside's bot, so it is admin-controlled and not an oracle. Anyone willing to spend real money in a thin mainnet pool can move it (up to 15% per TWAP window, more if sustained). Paper-app trades do not move it. Only test USDC is at stake here.
 - Need devnet USDC to try this? The faucet gives 1,000 test USDC and 0.05 SOL, once per wallet per day. Your wallet signs a free message; no transaction is sent from your wallet. The faucet keeps your wallet and IP address for 7 days to enforce its limits, and a faucet is cheap to farm with fresh wallets; the daily caps bound that. Your positions on chain were already linked to your wallet; side and size stay private.
 - Optional: make a position public and post a thesis. Making a position public is permanent.
 - Off by default. This only controls whether Ringside displays the PnL of your closed public positions. It does not hide it: a public position's side, size and entry are public, so anyone can compute its PnL, including after it closes. Open public positions always show a live PnL computed from the public mark.

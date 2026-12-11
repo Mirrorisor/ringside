@@ -487,9 +487,10 @@ test("T6: a market where even 0.1x fails offers no leverage and cannot be opened
   assert.equal(openPreview(s).ok, false);
 });
 
-test("T6: memecoin copy says lower leverage, wider ranges, shorter grace, and bot-posted admin-controlled prices", () => {
+test("T6: memecoin copy says lower leverage, a wider price band, shorter grace, and bot-posted admin-controlled prices", () => {
   assert.match(COPY.memecoin, /lower leverage/i);
-  assert.match(COPY.memecoin, /wider (price )?ranges/i);
+  assert.match(COPY.memecoin, /wider price band/i);
+  assert.doesNotMatch(COPY.memecoin, /wider ranges/i, "the range widths equal the major tier's");
   assert.match(COPY.memecoin, /shorter grace/i);
   assert.match(COPY.memecoin, /Ringside's bot/);
   assert.match(COPY.memecoin, /paper app/i);
@@ -750,4 +751,49 @@ test("item 9: the 'Majors (priced from Hyperliquid)' comment sits above MAJOR_CO
   const at = (t) => src.indexOf(t);
   assert.ok(at("Majors (priced from Hyperliquid)") > at("export function marketOwnerOk") && at("Majors (priced from Hyperliquid)") < at("export const MAJOR_COINS"));
   assert.ok(src.slice(at("Majors (priced from Hyperliquid)"), at("export const MAJOR_COINS")).split("\n").filter((l) => /^export/.test(l)).length === 0);
+});
+
+// ---- fix round 1 ----
+import { marketListed } from "../dist/zk/page/state.js";
+test("fix 1: one guard for the page's life logs a bad entry once across the minute retries (loadMarketsInfo twice, as main.ts does)", async () => {
+  const logs = [];
+  const guard = endpointGuard((id) => `PDA${id}`, (m) => logs.push(m));
+  const body = { markets: [{ id: 1, coin: "SOL", address: "PDA1", available: true }, { id: 4, coin: "WIF", address: "EVIL", available: true }] };
+  const f = async () => ({ status: 200, json: async () => body });
+  const fb = fallbackMarkets("1", "SOL");
+  await loadMarketsInfo("https://x", fb, f, guard);
+  await loadMarketsInfo("https://x", fb, f, guard);
+  assert.equal(logs.length, 1);
+  const src = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /guard\(\)/, "main.ts no longer builds a guard per load");
+  assert.match(src, /const marketGuard = /);
+});
+
+test("fix 2: a position on a discovered market cannot be made public (view and doReveal both check marketListed)", () => {
+  let s = initialState({ ok: true, markets: [{ id: 1, coin: "SOL" }] });
+  s = reduce(s, { type: "add-markets", markets: [{ id: 9, coin: "#9", address: "MK9" }] });
+  assert.equal(marketListed(s, 1), true);
+  assert.equal(marketListed(s, 9), false, "discovered");
+  assert.equal(marketListed(s, 77), false, "unknown");
+  s = reduce(s, { type: "markets", markets: [{ id: 9, coin: "MEME" }, { id: 1, coin: "SOL" }] });
+  assert.equal(marketListed(s, 9), true, "once the service names it");
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  assert.match(view, /soc\.enabled && c\.status !== "pendingOpen" && marketListed\(s, p\.marketId\)/);
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const reveal = main.slice(main.indexOf("async function doReveal"), main.indexOf("async function postThesis"));
+  assert.ok(reveal.indexOf("marketListed(state, pos.marketId)") > 0 && reveal.indexOf("marketListed(state, pos.marketId)") < reveal.indexOf("sdispatch({ type: \"busy\""), "checked before anything is signed or sent");
+});
+
+test("fix minor 2: an https faucet URL is normalised (no trailing slash, lower-case host) and a backslash is refused", () => {
+  const o = "https://app.ringside.test";
+  assert.deepEqual(resolveFaucetBase("https://Faucet.Ringside.test:443/api//", o), { base: "https://faucet.ringside.test/api" });
+  assert.deepEqual(resolveFaucetBase("https://faucet.ringside.test/", o), { base: "https://faucet.ringside.test" });
+  assert.equal(resolveFaucetBase("https://faucet.ringside.test\\evil.test", o).base, "");
+  assert.equal(resolveFaucetBase("https://faucet.ringside.test/a\\b", o).base, "");
+});
+
+test("fix minor 3: a wider price band than the major tier's is a memecoin tier too", () => {
+  assert.equal(isMemecoinMarket({ maxLev: 5, bandBps: 200 }, "SOL"), true);
+  assert.equal(isMemecoinMarket({ maxLev: 5, bandBps: 100 }, "SOL"), false);
+  assert.equal(isMemecoinMarket({ maxLev: 5, bandBps: 50 }, "WIF"), false);
 });

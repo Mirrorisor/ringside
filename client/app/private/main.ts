@@ -12,7 +12,7 @@ import {
   payout, rangeAround, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import idl from "../../../target/idl/ringside_zk_perps.json";
-import { initialState, marketIdsToRead, openPreview, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
+import { initialState, marketIdsToRead, marketListed, openPreview, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
 import { friendlyError, priceErrorCodes } from "../../src/zk/page/errors";
@@ -30,7 +30,7 @@ const RETRY_AFTER_MS = 60_000;
 // Read import.meta.env literally: Vite only substitutes that exact expression at build time.
 // @ts-ignore Vite replaces these literal expressions at build time
 const cfg = { programId: (import.meta.env.VITE_ZK_PROGRAM_ID ?? "").trim() as string, rpc: (import.meta.env.VITE_ZK_RPC ?? "").trim() as string, market: (import.meta.env.VITE_ZK_MARKET ?? "").trim() as string };
-const missing = (["VITE_ZK_PROGRAM_ID", "VITE_ZK_RPC", "VITE_ZK_MARKET"] as const).filter((k) => !cfg[{ VITE_ZK_PROGRAM_ID: "programId", VITE_ZK_RPC: "rpc", VITE_ZK_MARKET: "market" }[k] as keyof typeof cfg]);
+const missing: string[] = (["VITE_ZK_PROGRAM_ID", "VITE_ZK_RPC", "VITE_ZK_MARKET"] as const).filter((k) => !cfg[{ VITE_ZK_PROGRAM_ID: "programId", VITE_ZK_RPC: "rpc", VITE_ZK_MARKET: "market" }[k] as keyof typeof cfg]);
 let programId: PublicKey | null = null;
 try { if (cfg.programId) programId = new PublicKey(cfg.programId); } catch { missing.push("VITE_ZK_PROGRAM_ID"); }
 // The market authority this build trusts (it posts the marks and decides payouts). Optional; when set, the page opens positions only on markets it runs.
@@ -144,8 +144,9 @@ const toChain = (pk: PublicKey, a: any): ChainAccount => ({
   maxPayoutMult: a.maxPayoutMult, forfeitPenaltyBps: a.forfeitPenaltyBps, claimWindowSecs: Number(a.claimWindowSecs), settleWindowSecs: Number(a.settleWindowSecs),
 });
 const marketKey = (id: number = state.marketId) => marketPda(programId!, id);
-// /zk/markets entries whose address is not this program's market PDA for their id are dropped (and logged once each).
-const guard = () => endpointGuard((id) => marketKey(id).toBase58(), (m) => console.warn(m));
+// /zk/markets entries whose address is not this program's market PDA for their id are dropped. One guard for the page's whole life, so its
+// "already logged" memory survives the minute retries: each bad entry is logged once, not every minute.
+const marketGuard = programId ? endpointGuard((id) => marketKey(id).toBase58(), (m) => console.warn(m)) : undefined;
 async function readMarket(id: number = state.marketId): Promise<{ raw: any; view: MarketView; slot: number; now: number }> {
   const { connection: conn, program: p } = chainSetup();
   const [raw, slot] = await Promise.all([(p.account as any).zkMarket.fetch(marketKey(id)), conn.getSlot("confirmed")]);
@@ -401,6 +402,7 @@ async function setShowPnl(on: boolean) {
 async function doReveal(account: string) {
   const pos = state.positions.find((p) => p.account === account);
   if (!pos || !keys || !external || social.busy || social.confirm !== account) return;
+  if (!marketListed(state, pos.marketId)) return; // a market the service does not list refuses the opening: sign nothing, send nothing
   sdispatch({ type: "busy", label: "Making it public…" });
   try {
     if (!(await socialSignIn())) { sdispatch({ type: "busy", label: null }); return; }
@@ -522,7 +524,7 @@ const handlers = {
 paint();
 /** Asks for the market list; while it is incomplete (fallback, or a market the service could not read) it is asked again every minute. */
 async function loadMarketList(first: boolean) {
-  const info = await loadMarketsInfo(socialBase, fallback, undefined, programId ? guard() : undefined);
+  const info = await loadMarketsInfo(socialBase, fallback, undefined, marketGuard);
   const { complete } = info;
   const list = listUpdate(first, info); // a retry that fell back does not replace a list that came from the service
   if (list) dispatch({ type: "markets", markets: list });

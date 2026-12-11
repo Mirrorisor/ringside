@@ -45,8 +45,8 @@ export function resolveFaucetBase(cfg: string, origin: string): { base: string; 
   }
   let u: URL;
   try { u = new URL(cfg); } catch { return none(); }
-  if (u.protocol !== "https:" || !u.hostname || u.username || u.password || u.search || u.hash || /\s/.test(cfg)) return none();
-  return { base: cfg.replace(/\/+$/, "") };
+  if (u.protocol !== "https:" || !u.hostname || u.username || u.password || u.search || u.hash || /[\s\\]/.test(cfg)) return none();
+  return { base: (u.origin + u.pathname).replace(/\/+$/, "") }; // normalised: lower-case host, no default port, no trailing slash
 }
 
 const b64 = (u: Uint8Array) => { let s = ""; for (const b of u) s += String.fromCharCode(b); return btoa(s); };
