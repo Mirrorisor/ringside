@@ -166,7 +166,9 @@ test("rate-limits one trading account and its daily budget", async () => {
 test("client keys are salted hashes, not IPs", async () => {
   const { relayer } = await setup();
   const k = relayer.clientKey("203.0.113.7");
-  assert.ok(k.startsWith("c:") && !k.includes("203"));
+  // A random-salted hex HMAC can contain "203" by chance, so check the shape and that the IP itself is absent.
+  assert.match(k, /^c:[0-9a-f]{32}$/);
+  assert.ok(!k.includes("203.0.113.7"));
   assert.equal(k, relayer.clientKey("203.0.113.7"));
 });
 
