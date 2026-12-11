@@ -27,6 +27,8 @@ const KEEP_DAYS = 7;
 /** `status()` serves balances from this long ago at most: the endpoint is unauthenticated and each fetch costs the keeper's connection two RPC calls. */
 const STATUS_TTL_MS = 15_000;
 const STATUS_FAIL_TTL_MS = 3_000;
+/** A `balances()` that has not answered by then counts as failed (so a hung RPC cannot wedge every later `status()`). */
+const BALANCES_TIMEOUT_MS = 10_000;
 
 export type ClaimStatus = "pending" | "sent" | "failed";
 export interface ClaimRecord {
@@ -76,21 +78,30 @@ export function verifyClaim(wallet: string, day: string, signatureB64: string): 
 export interface FaucetOpts {
   chain: FaucetChain; storePath: string; now?: () => number; log?: (m: string) => void;
   limits?: { perWallet: number; perIp: number; global: number }; pollMs?: number; pollTries?: number;
+  /** How long `status()` waits for `chain.balances()` (default 10 s). */
+  balancesTimeoutMs?: number;
 }
 export type ClaimRequest = { wallet: unknown; day: unknown; signature: unknown; ip: string };
 /**
- * The key a client's IP is limited by: an IPv6 address counts as its /64 (one subscriber holds the whole /64, so per-address limits would be no limit),
- * an IPv4-mapped address (::ffff:a.b.c.d) as the IPv4 address; anything else is kept as is. The key, not the full address, is what is stored.
+ * The key a client's IP is limited by: an IPv6 address counts as its /64 (one subscriber holds the whole /64, so per-address limits would be no limit);
+ * every IPv6 spelling of an IPv4 address (::ffff:a.b.c.d, ::ffff:0102:0304, 0:0:0:0:0:ffff:a.b.c.d, and the deprecated ::a.b.c.d) is that IPv4 address;
+ * ::1 (loopback) is its own key; anything else is kept as is. The key, not the full address, is what is stored.
  */
 export function ipKey(ip: string): string {
-  const s = ip.trim().toLowerCase().split("%")[0];
-  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
-  if (mapped) return mapped[1];
+  let s = ip.trim().toLowerCase().split("%")[0];
   if (!s.includes(":") || !isIPv6(s)) return ip;
+  // A dotted tail is two groups: ::ffff:1.2.3.4 is ::ffff:102:304.
+  const dot = /^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+  if (dot) { const [a, b, c, d] = dot.slice(2).map(Number); s = `${dot[1]}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`; }
   const [head, tail] = s.split("::");
   const h = head ? head.split(":") : [], t = tail !== undefined && tail ? tail.split(":") : [];
   const groups = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t];
-  if (groups.length !== 8 || groups.slice(0, 4).some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return ip;
+  if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return ip;
+  const n = groups.map((g) => parseInt(g, 16));
+  const zero5 = n.slice(0, 5).every((x) => x === 0);
+  const low = n[6] * 0x10000 + n[7];
+  if (zero5 && n[5] === 0 && low <= 1) return low === 1 ? "::1" : "::"; // loopback / unspecified: their own keys
+  if (zero5 && (n[5] === 0xffff || n[5] === 0)) return `${n[6] >> 8}.${n[6] & 255}.${n[7] >> 8}.${n[7] & 255}`; // IPv4-mapped / IPv4-compatible
   return `${groups.slice(0, 4).map((g) => g.padStart(4, "0")).join(":")}::/64`;
 }
 const short = (w: string) => `${w.slice(0, 4)}..${w.slice(-4)}`;
@@ -100,14 +111,14 @@ export class Faucet {
   private locks = new Map<string, Promise<unknown>>();
   private readonly chain: FaucetChain; private readonly path: string; private readonly now: () => number;
   private readonly log: (m: string) => void; private readonly limits: { perWallet: number; perIp: number; global: number };
-  private readonly pollMs: number; private readonly pollTries: number;
+  private readonly pollMs: number; private readonly pollTries: number; private readonly balancesTimeoutMs: number;
   private balCache: { at: number; ttl: number; value: { usdc: number; sol: number } | null } | null = null;
   private balFlight: Promise<{ usdc: number; sol: number } | null> | null = null;
   private emptyLogged = false;
 
   constructor(o: FaucetOpts) {
     this.chain = o.chain; this.path = o.storePath; this.now = o.now ?? Date.now; this.log = o.log ?? (() => {});
-    this.limits = o.limits ?? LIMITS; this.pollMs = o.pollMs ?? 1500; this.pollTries = o.pollTries ?? 20;
+    this.limits = o.limits ?? LIMITS; this.pollMs = o.pollMs ?? 1500; this.pollTries = o.pollTries ?? 20; this.balancesTimeoutMs = o.balancesTimeoutMs ?? BALANCES_TIMEOUT_MS;
     this.records = this.load();
   }
 
@@ -212,12 +223,15 @@ export class Faucet {
     for (const r of this.records.filter((x) => x.status === "pending")) await this.withLock(r.wallet, () => this.settle(r));
   }
 
-  /** Balances for `status()`: one shared in-flight fetch, then served from memory for STATUS_TTL_MS (STATUS_FAIL_TTL_MS after a failed fetch). */
+  /** Balances for `status()`: one shared in-flight fetch, then served from memory for STATUS_TTL_MS (STATUS_FAIL_TTL_MS after a failed or timed-out fetch). */
   private cachedBalances(): Promise<{ usdc: number; sol: number } | null> {
     const c = this.balCache;
     if (c && this.now() - c.at < c.ttl) return Promise.resolve(c.value);
     if (this.balFlight) return this.balFlight;
-    const p = this.chain.balances().then((v): { usdc: number; sol: number } | null => v, () => null).then((value) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("balances timed out")), this.balancesTimeoutMs); });
+    const p = Promise.race([Promise.resolve().then(() => this.chain.balances()), limit]).then((v): { usdc: number; sol: number } | null => v, () => null).then((value) => {
+      clearTimeout(timer);
       this.balCache = { at: this.now(), ttl: value ? STATUS_TTL_MS : STATUS_FAIL_TTL_MS, value };
       return value;
     }).finally(() => { this.balFlight = null; });

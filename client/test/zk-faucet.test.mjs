@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { Keypair, Transaction, SystemProgram, PublicKey } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { Faucet, claimMessage, utcDay, CLAIM_USDC, CLAIM_SOL } from "../dist/zk/faucet.js";
+import { Faucet, claimMessage, utcDay, CLAIM_USDC, CLAIM_SOL, ipKey } from "../dist/zk/faucet.js";
 import { createFaucetServer, buildPayoutTx, loadFaucetKeypair } from "../dist/zk/faucet-server.js";
 
 const DAY_MS = 86_400_000;
@@ -381,4 +381,54 @@ test("M2: the per-IP limit counts an IPv6 /64 as one address; IPv4 and v4-mapped
   assert.equal(await go("5.6.7.8"), null);
   assert.equal(await go("5.6.7.8"), "ip_limit", "a v4-mapped address and the plain one are the same client");
   assert.equal(await go("unknown"), null);
+});
+
+test("item 10: a balances() that never settles cannot hang status(); it is a failure cached for 3 s", async () => {
+  let t = T0, calls = 0, hang = true;
+  const chain = fakeChain({ balances() { calls++; return hang ? new Promise(() => {}) : Promise.resolve({ usdc: 7, sol: 1 }); } });
+  const f = new Faucet({ chain, storePath: join(tmp(), "claims.json"), now: () => t, log: () => {}, pollMs: 1, pollTries: 3, balancesTimeoutMs: 40 });
+  const a = await Promise.all([f.status(), f.status()]);
+  assert.equal(calls, 1, "one shared in-flight fetch");
+  assert.ok(a.every((r) => r.faucetUsdc === null && r.faucetSol === null && r.remainingToday === 50), "answers without the balances");
+  await f.status(); assert.equal(calls, 1, "cached as a failure, like any other failed fetch");
+  t += 2_999; await f.status(); assert.equal(calls, 1, "still cached at 2.999 s");
+  t += 1; hang = false;
+  const b = await f.status();
+  assert.equal(calls, 2, "asked again after 3 s: the hung call did not wedge every later status");
+  assert.equal(b.faucetUsdc, 7);
+});
+
+test("item 10: the default balances() timeout is about 10 s and its timer does not outlive the answer", async () => {
+  const src = readFileSync(new URL("../src/zk/faucet.ts", import.meta.url), "utf8");
+  assert.match(src, /BALANCES_TIMEOUT_MS = 10_000/);
+  assert.match(src, /Promise\.race/);
+  let calls = 0;
+  const f = mk(fakeChain({ async balances() { calls++; return { usdc: 1, sol: 1 }; } }), tmp());
+  await f.status(); await f.status();
+  assert.equal(calls, 1);
+});
+
+test("item 11: IPv6 forms of an IPv4 address are the IPv4 key; ::1 is its own key", () => {
+  for (const ip of ["::ffff:0102:0304", "::FFFF:102:304", "::1.2.3.4", "0:0:0:0:0:ffff:1.2.3.4", "0000:0000:0000:0000:0000:ffff:0102:0304", "::ffff:1.2.3.4", "0:0:0:0:0:0:1.2.3.4", "::0102:0304", "::ffff:1.2.3.4%eth0", " ::ffff:0102:0304 "])
+    assert.equal(ipKey(ip), "1.2.3.4", ip);
+  assert.equal(ipKey("1.2.3.4"), "1.2.3.4");
+  assert.equal(ipKey("::1"), "::1", "loopback keeps its own key");
+  assert.equal(ipKey("0:0:0:0:0:0:0:1"), "::1");
+  assert.equal(ipKey("::"), "::");
+  assert.notEqual(ipKey("::1"), ipKey("::2:0:0:0"), "::1 is not pooled with the rest of 0000:0000:0000:0000::/64");
+  assert.equal(ipKey("2001:db8:1:2::1"), "2001:0db8:0001:0002::/64");
+  assert.equal(ipKey("64:ff9b::1.2.3.4"), "0064:ff9b:0000:0000::/64", "NAT64 is an ordinary /64");
+  assert.equal(ipKey("2001:db8::ffff:1.2.3.4"), "2001:0db8:0000:0000::/64");
+  assert.equal(ipKey("::ffff:999.1.1.1"), "::ffff:999.1.1.1", "not an address: kept as is");
+  assert.equal(ipKey("unknown"), "unknown");
+});
+
+test("item 11: every spelling of one IPv4 client shares one per-IP quota", async () => {
+  const f = mk(fakeChain(), tmp());
+  const go = (ip) => err(claim(f, Keypair.generate(), { ip }));
+  assert.equal(await go("::ffff:0102:0304"), null);
+  assert.equal(await go("::1.2.3.4"), null);
+  assert.equal(await go("1.2.3.4"), "ip_limit");
+  assert.equal(await go("0:0:0:0:0:ffff:1.2.3.4"), "ip_limit");
+  assert.equal(await go("::1"), null); assert.equal(await go("::1"), null); assert.equal(await go("::1"), "ip_limit");
 });
