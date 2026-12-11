@@ -153,7 +153,7 @@ pub mod ringside_zk_perps {
         let m = &mut ctx.accounts.market;
         require!((tier_index as usize) < m.tiers.len(), ZkError::BadTier);
         let tier = m.tiers[tier_index as usize];
-        let (mark, _) = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        let mark = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?.q64;
         // The band is a fixed public function of the mark (not chosen from the position), so it leaks nothing.
         // mark < 2^96 and band_bps < 2^14, so the products fit u128.
         require!(
@@ -225,7 +225,8 @@ pub mod ringside_zk_perps {
         a.request_slot = clock.slot;
         a.close_mark_q64 = 0;
         a.close_index = 0;
-        a.closed_ts = 0;
+        // Until a close fill, the request time (a Pyth fill needs a price published after it).
+        a.closed_ts = clock.unix_timestamp;
         a.bump = ctx.bumps.account;
 
         token::transfer(
@@ -260,8 +261,8 @@ pub mod ringside_zk_perps {
         // when the owner asks), errors so the keeper retries, until the stale deadline; after it the escrow is
         // refunded in full so the owner is never stuck behind a dead or frozen price source.
         let deadline = earliest.saturating_add(m.max_mark_age_slots.saturating_mul(4));
-        let mark = match current_mark(m, ctx.remaining_accounts, clock.slot) {
-            Ok((mark, price_slot)) if price_slot > a.request_slot => Some(mark),
+        let mark = match current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp) {
+            Ok(mk) if mk.newer_than(a.request_slot, a.closed_ts) => Some(mk.q64),
             Ok(_) => {
                 require!(clock.slot >= deadline, ZkError::PriceNotNewer);
                 None
@@ -374,8 +375,11 @@ pub mod ringside_zk_perps {
     pub fn request_close(ctx: Context<RequestClose>) -> Result<()> {
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::Open, ZkError::WrongStatus);
+        let clock = Clock::get()?;
         a.status = Status::PendingClose;
-        a.request_slot = Clock::get()?.slot;
+        a.request_slot = clock.slot;
+        // Until the close fill, the request time (a Pyth fill needs a price published after it).
+        a.closed_ts = clock.unix_timestamp;
         Ok(())
     }
 
@@ -387,9 +391,10 @@ pub mod ringside_zk_perps {
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::PendingClose, ZkError::WrongStatus);
         require!(clock.slot >= a.request_slot.saturating_add(m.fill_delay_slots), ZkError::FillTooEarly);
-        let (mark, price_slot) = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        let mk = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         // The close mark must be unknown at request time, like the open fill price.
-        require!(price_slot > a.request_slot, ZkError::PriceNotNewer);
+        require!(mk.newer_than(a.request_slot, a.closed_ts), ZkError::PriceNotNewer);
+        let mark = mk.q64;
         accrue_funding(m, clock.unix_timestamp)?;
         a.close_mark_q64 = mark;
         a.close_index = m.funding_index;
@@ -409,7 +414,7 @@ pub mod ringside_zk_perps {
         // PendingClose counts too: asking to close does not stop the liquidation clock.
         require!(a.status == Status::Open || a.status == Status::PendingClose, ZkError::WrongStatus);
         let m = &ctx.accounts.market;
-        let (mark, price_slot) = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        let Mark { q64: mark, slot: price_slot, .. } = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         if a.out_of_range(mark, clock.unix_timestamp) {
             // 0 means "in range", so never store slot 0. A gap in observation (the position may have been
             // back in range unseen) restarts the clock instead of continuing it.
@@ -435,7 +440,7 @@ pub mod ringside_zk_perps {
         // A pending close is not an escape from liquidation: it is forfeited the same way (it is counted in
         // `open_accounts` until `fill_close` or this forfeit, so the decrement below matches either way).
         require!(a.status == Status::Open || a.status == Status::PendingClose, ZkError::WrongStatus);
-        let (mark, price_slot) = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        let Mark { q64: mark, slot: price_slot, .. } = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         accrue_funding(m, clock.unix_timestamp)?;
         require!(a.out_of_range_since != 0 && a.out_of_range(mark, clock.unix_timestamp), ZkError::NotOutOfRange);
         require!(clock.slot.saturating_sub(a.out_of_range_since) >= a.grace_slots, ZkError::GraceNotElapsed);
@@ -843,7 +848,7 @@ fn do_refresh(
 ) -> Result<()> {
     let clock = Clock::get()?;
     require!(a.status == Status::Open, ZkError::WrongStatus);
-    let (mark, _) = current_mark(m, remaining, clock.slot)?;
+    let mark = current_mark(m, remaining, clock.slot, clock.unix_timestamp)?.q64;
     require!(range_on_grid(&a.range_widths_bps, lo, hi, mark), ZkError::BadRange);
     accrue_funding(m, clock.unix_timestamp)?;
     let slack = refresh_slack(m.max_rate_per_hour, a.refresh_slack_secs);
