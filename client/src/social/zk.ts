@@ -9,6 +9,15 @@
  *   GET  /zk/public?market=SOL             -> {positions, theses}           open to anyone; newest first
  *   GET  /zk/markets                       -> {markets}                     open to anyone; exactly ZK_MARKETS: id, coin, address, params, mark freshness,
  *                                                                           privacy meter (open positions vs the market's minimum) (cached 10 s)
+ *   POST /zk/viewkey {viewKey}             -> {ok}                          publishes the wallet's view key (32 bytes, base64; see src/zk/share.ts)
+ *   GET  /zk/viewkey?wallet=W              -> {wallet, viewKey}             viewKey null when W has none
+ *   POST /zk/share {account, viewer, box}  -> {ok}                          one viewer per position; sharing again replaces the earlier one
+ *   POST /zk/unshare {account}             -> {ok, removed}
+ *   GET  /zk/shares                        -> {received, given}             own only: boxes shared with me, and who I shared with
+ *
+ * Private sharing never sends a secret to this server: `box` is sealed on the owner's device to the viewer's view key and stored verbatim. The
+ * server checks that the sharer owns the position on chain, that the market is listed and that the viewer published a view key, and it lists a
+ * box only to its viewer and only while the account still holds the commitment it was shared under.
  *
  * The reveal is the one place a position's secret, side, N and salt reach a server (a trader's explicit, signed choice). It cannot be forged:
  *   1. `signature` must be the session wallet's ed25519 signature over the exact message
@@ -23,7 +32,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { HttpError, bad } from "./errors.js";
 import { revealMessage } from "../zk/revealmsg.js";
 import { decodeSignature, isWallet, verifyEd25519 } from "./siws.js";
-import type { SocialStore, ZkPosition } from "./store.js";
+import type { SocialStore, ZkPosition, ZkShare } from "./store.js";
 
 export const MAX_THESIS_CHARS = 500;
 export const FEED_POSITIONS = 50;
@@ -68,6 +77,19 @@ export interface ZkMarketInfo {
 /** `null` from the reader means no such market (or not owned by the ZK program). */
 export type FetchZkMarket = (address: string) => Promise<ZkMarketInfo | null>;
 const MARKETS_TTL_MS = 10_000;
+/** Shares one wallet may hold at once (one per position). */
+export const MAX_SHARES_PER_OWNER = 50;
+const SHARES_LIST = 100;
+const VIEW_KEY_BYTES = 32;
+const SHARE_BOX_BYTES = 96; // src/zk/share.ts SHARE_BOX_LEN
+const B64 = /^[A-Za-z0-9+/]{1,200}={0,2}$/;
+/** Strict base64 of exactly `len` bytes, or null. */
+function b64Bytes(v: unknown, len: number): string | null {
+  if (typeof v !== "string" || !B64.test(v)) return null;
+  const buf = Buffer.from(v, "base64");
+  if (buf.length !== len || buf.toString("base64") !== v) return null;
+  return v;
+}
 const SLOT_SECS = 0.4;
 
 export { revealMessage };
@@ -277,6 +299,64 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
     return { positions, theses: out };
   }
 
+  async function viewKey(ctx: ZkRouteCtx) {
+    if (ctx.method === "GET") {
+      const wallet = new URL(ctx.req.url ?? "/", "http://local").searchParams.get("wallet");
+      if (!isWallet(wallet)) throw bad("invalid_wallet", "Invalid wallet.");
+      return ctx.send(200, { wallet, viewKey: store.getZkViewKey(wallet) });
+    }
+    const b = await ctx.readJson();
+    onlyKeys(b, ["viewKey"], "invalid_view_key");
+    const key = b64Bytes(b.viewKey, VIEW_KEY_BYTES);
+    if (!key) throw bad("invalid_view_key", "Invalid view key.");
+    store.setZkViewKey(ctx.me, key, now());
+    ctx.send(200, { ok: true });
+  }
+
+  async function share(ctx: ZkRouteCtx) {
+    const b = await ctx.readJson();
+    onlyKeys(b, ["account", "viewer", "box"], "invalid_share");
+    if (!isWallet(b.account) || !isWallet(b.viewer)) throw bad("invalid_share", "Invalid share.");
+    const box = b64Bytes(b.box, SHARE_BOX_BYTES);
+    if (!box) throw bad("invalid_share", "Invalid share.");
+    const account = b.account, viewer = b.viewer;
+    if (viewer === ctx.me) throw bad("self_share", "You can already see your own positions.");
+    if (!store.getZkViewKey(viewer)) throw new HttpError(409, "no_view_key", "That wallet has not set up private viewing yet. It needs to unlock its private positions on the Ringside page once.");
+    const v = await readChain(account);
+    if (!v) throw new HttpError(404, "unknown_account", "No such position on chain.");
+    const coin = markets.get(v.market);
+    if (coin === undefined) throw new HttpError(400, "unknown_market", "That position is not in a market Ringside lists.");
+    if (v.owner !== ctx.me) throw new HttpError(403, "not_owner", "This wallet does not own that position.");
+    const existing = store.listZkShares("owner", ctx.me, MAX_SHARES_PER_OWNER + 1).some((x) => x.account === account);
+    if (!existing && store.countZkSharesByOwner(ctx.me) >= MAX_SHARES_PER_OWNER) throw new HttpError(429, "share_limit", `You can share up to ${MAX_SHARES_PER_OWNER} positions at once. Stop sharing one first.`);
+    store.putZkShare({ account, owner: ctx.me, viewer, market: v.market, coin, commitment: hexOf(v.commitment), box, sharedAt: now() });
+    ctx.send(200, { ok: true });
+  }
+
+  async function unshare(ctx: ZkRouteCtx) {
+    const b = await ctx.readJson();
+    onlyKeys(b, ["account"], "invalid_share");
+    if (!isWallet(b.account)) throw bad("invalid_share", "Invalid share.");
+    ctx.send(200, { ok: true, removed: store.deleteZkShare(b.account, ctx.me) });
+  }
+
+  async function shares(ctx: ZkRouteCtx) {
+    const received = store.listZkShares("viewer", ctx.me, SHARES_LIST);
+    const given = store.listZkShares("owner", ctx.me, SHARES_LIST);
+    // A box is only handed out while the account still holds the commitment it was sealed for, in a market still listed. An account the chain
+    // cannot be read for right now is skipped this time (not dropped), so a viewer never gets a box for a position that has since changed.
+    const live: ZkShare[] = [];
+    for (let i = 0; i < received.length; i += FETCH_BATCH) {
+      const chunk = received.slice(i, i + FETCH_BATCH);
+      const views = await Promise.all(chunk.map((r) => viewOf(r.account).catch(() => undefined)));
+      chunk.forEach((r, j) => { const v = views[j]; if (v && hexOf(v.commitment) === r.commitment && v.owner === r.owner && markets.has(v.market)) live.push(r); });
+    }
+    ctx.send(200, {
+      received: live.map((r) => ({ account: r.account, owner: r.owner, market: r.market, coin: r.coin, box: r.box, sharedAt: r.sharedAt })),
+      given: given.map((r) => ({ account: r.account, viewer: r.viewer, coin: r.coin, sharedAt: r.sharedAt })),
+    });
+  }
+
   // The markets list: one chain read per listed market, shared by every caller for MARKETS_TTL_MS. A failed read makes only that entry unavailable
   // (the exception text goes nowhere: an RPC error can carry the endpoint's key).
   let marketsCache: { at: number; p: Promise<unknown> } | null = null;
@@ -322,6 +402,20 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
           if (method !== "GET" && method !== "POST") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
           if (method === "POST" && ctx.limitWrite()) throw new HttpError(429, "rate_limited", "Too many requests.");
           return await prefs(ctx);
+        }
+        if (path === "/zk/viewkey") {
+          if (method !== "GET" && method !== "POST") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+          if (method === "POST" && ctx.limitWrite()) throw new HttpError(429, "rate_limited", "Too many requests.");
+          return await viewKey(ctx);
+        }
+        if (path === "/zk/shares") {
+          if (method !== "GET") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+          return await shares(ctx);
+        }
+        if (path === "/zk/share" || path === "/zk/unshare") {
+          if (method !== "POST") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+          if (ctx.limitWrite()) throw new HttpError(429, "rate_limited", "Too many requests.");
+          return await (path === "/zk/share" ? share(ctx) : unshare(ctx));
         }
         if (path === "/zk/reveal" || path === "/zk/thesis") {
           if (method !== "POST") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
