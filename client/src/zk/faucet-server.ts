@@ -1,5 +1,5 @@
 /**
- * Faucet HTTP server + the real chain adapter (used by keeper-cli with --faucet / ZK_FAUCET=1).
+ * Faucet HTTP server + the real chain adapter (used by faucet-cli, its own process: compose service `zk-faucet`, ZK_FAUCET=1).
  *
  *   POST /zk-faucet/claim  {wallet, day, signature}  signature = base64 of the 64-byte ed25519 signature over the claim message
  *   GET  /zk-faucet/status                            {remainingToday, faucetUsdc, faucetSol}
@@ -38,6 +38,23 @@ export function loadFaucetKeypair(path: string): Keypair {
     const arr = JSON.parse(readFileSync(path, "utf8"));
     return Keypair.fromSecretKey(Uint8Array.from(arr));
   } catch { throw new Error("faucet keypair file is not a valid Solana keypair (JSON array of 64 bytes)"); }
+}
+
+/**
+ * The mint the faucet pays out, after refusing a faucet key that is any listed market's authority: the authority prices and pays out a market,
+ * so it must never sit behind the public faucet endpoint. `envMint` (ZK_FAUCET_MINT) wins; otherwise the first listed market's mint.
+ * Errors never quote a key.
+ */
+export function faucetMint(faucet: PublicKey, markets: Iterable<{ id: number; authority?: PublicKey; usdcMint: PublicKey }>, envMint?: string): PublicKey {
+  const list = [...markets];
+  const owned = list.find((m) => m.authority?.equals(faucet));
+  if (owned) throw new Error(`the faucet key is market ${owned.id}'s authority; give the faucet its own funded key`);
+  if (envMint?.trim()) {
+    try { return new PublicKey(envMint.trim()); } catch { throw new Error("ZK_FAUCET_MINT is not a valid address"); }
+  }
+  const first = list[0]?.usdcMint;
+  if (!first) throw new Error("no USDC mint: set ZK_FAUCET_MINT or wait until a market exists");
+  return first;
 }
 
 /** The ONE payout transaction: idempotent recipient ATA (faucet pays rent), 1,000 USDC checked transfer, 0.05 SOL. */

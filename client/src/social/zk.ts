@@ -5,7 +5,7 @@
  *   POST /zk/prefs {showPnl}               -> {showPnl}                     whether closed-trade PnL is shown publicly
  *   POST /zk/reveal {account, posSecret, side, N, salt, signature}
  *                                          -> {ok, position}                makes ONE position public, permanently (no delete)
- *   POST /zk/thesis {coin, text, target?, invalidation?, account?}  -> {ok, id}
+ *   POST /zk/thesis {coin, text, target?, invalidation?, account?}  -> {ok, id}   coin must be a listed market's (ZK_MARKETS)
  *   GET  /zk/public?market=SOL             -> {positions, theses}           open to anyone; newest first
  *   GET  /zk/markets                       -> {markets}                     open to anyone; exactly ZK_MARKETS: id, coin, address, params, mark freshness,
  *                                                                           privacy meter (open positions vs the market's minimum) (cached 10 s)
@@ -127,6 +127,8 @@ export interface ZkSocial {
 /** `markets`: the markets this server accepts, market account address -> coin label (ZK_MARKETS). Any other market's accounts are rejected and never listed. */
 export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkAccount; fetchZkMarket?: FetchZkMarket; markets: ReadonlyMap<string, string>; now: () => number }): ZkSocial {
   const { store, now, markets } = o;
+  /** The coins of the listed markets (ZK_MARKETS labels, upper case): a thesis may only be about one of these. */
+  const listedCoins = new Set([...markets.values()].map((c) => c.toUpperCase()));
 
   /** Chain read with a safe failure: a generic 502 (the detail goes to the log, never the request). */
   async function readChain(account: string): Promise<ZkAccountView | null> {
@@ -195,6 +197,7 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
     const b = await ctx.readJson();
     onlyKeys(b, ["coin", "text", "target", "invalidation", "account"], "invalid_thesis");
     const coin = normCoin(b.coin, "invalid_thesis");
+    if (!listedCoins.has(coin)) throw bad("unknown_market", "That market is not one Ringside lists.");
     if (typeof b.text !== "string") throw bad("invalid_thesis", `A thesis is 1 to ${MAX_THESIS_CHARS} characters.`);
     const text = clean(b.text);
     if (!text || cpLen(text) > MAX_THESIS_CHARS) throw bad("invalid_thesis", `A thesis is 1 to ${MAX_THESIS_CHARS} characters.`);
@@ -258,7 +261,8 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
       const show = showPnl(r.owner);
       return { ...base, status: v.status, pnlHidden: !show, ...(show && v.closeMarkQ64 > 0n ? { closedPnl: quantoPnl(r.side, N, E, v.closeMarkQ64).toString() } : {}) };
     }
-    const theses = store.listZkTheses(coin, FEED_THESES);
+    // Only theses about a listed market: one posted before a market was delisted is hidden, as its positions are.
+    const theses = store.listZkTheses(coin, FEED_THESES).filter((t) => listedCoins.has(t.coin.toUpperCase()));
     const cited = new Map<string, ZkAccountView | null | undefined>();
     const accts = [...new Set(theses.map((t) => t.account).filter((a): a is string => !!a))];
     for (let i = 0; i < accts.length; i += FETCH_BATCH) {
