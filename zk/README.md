@@ -17,7 +17,8 @@ your entry, or see your size while the trade is live.
 | Settle within the settle window (30 days after close) or an unsettled loser's escrow is swept to the LP | everyone |
 | **At close: realised PnL and payout** — with public entry/exit marks this reveals size and side **after** the position closes | everyone |
 | Forfeits | everyone (no position details) |
-| Side, size, leverage while open | owner only |
+| A thesis backed by a private position: that its author holds that live position (not its side); the side only once the author proves it after the position closed (`client/src/zk/thesisseal.ts`) | everyone |
+| Side, size, leverage while open | owner only, plus the one wallet the owner chose to share it with, if any (off chain; see `client/src/zk/share.ts`) |
 | A refresh delegate's wallet (`ZkRefresher` entry), if the owner set one | everyone |
 | Side, size, leverage while open, if the owner hands the opening to a refresh delegate | owner and that delegate |
 
