@@ -537,7 +537,10 @@ test("zkChainReader decodes a ZkAccount and its market, and refuses accounts the
 });
 
 // ---- pilot page: social client and state ----
-import { createSocialApi, reduceSocial, initialSocial, isPublic, myPublic, parseThesisForm } from "../dist/zk/page/social.js";
+import { createSocialApi, reduceSocial, initialSocial, isPublic, myPublic, parseThesisForm, isSocialSignIn } from "../dist/zk/page/social.js";
+import { buildMessage as serverSignInMessage, newNonce } from "../dist/social/siws.js";
+import { signInMessage as privateKeysMessage } from "../dist/zk/keys.js";
+const signInFor = (wallet, domain = "app.ringside.test") => serverSignInMessage({ domain, wallet, nonce: newNonce(), issuedAt: Date.UTC(2026, 11, 11), expiresAt: Date.UTC(2026, 11, 11, 0, 5) });
 import { revealMessage as pageRevealMessage } from "../dist/zk/revealmsg.js";
 import { revealMessage as serverRevealMessage } from "../dist/social/zk.js";
 import { COPY } from "../dist/zk/page/copy.js";
@@ -558,7 +561,7 @@ test("page client: reveal needs a session, signs the exact message, and sends th
   const signed = [];
   const fakeFetch = async (url, init) => {
     sent.push({ url, method: init?.method, headers: init?.headers, body: init?.body });
-    if (url.endsWith("/auth/nonce")) return { status: 200, json: async () => ({ message: "SIGN-IN-MESSAGE" }) };
+    if (url.endsWith("/auth/nonce")) return { status: 200, json: async () => ({ message: signInFor("OwnerW") }) };
     if (url.endsWith("/auth/verify")) return { status: 200, json: async () => ({ token: "tok" }) };
     if (url.endsWith("/zk/reveal")) return { status: 200, json: async () => ({ ok: true }) };
     return { status: 404, json: async () => ({ error: { code: "not_found", message: "Not found." } }) };
@@ -571,7 +574,8 @@ test("page client: reveal needs a session, signs the exact message, and sends th
   const before = sent.length;
   await api.reveal("OwnerW", opening);
   assert.equal(sent.length, before + 1);
-  assert.deepEqual(signed, ["SIGN-IN-MESSAGE", "Ringside reveal v1\naccount: AcctA\nowner: OwnerW\nposition: public"]);
+  assert.match(signed[0], /^app\.ringside\.test wants you to sign in with your Solana account:\nOwnerW\n/);
+  assert.deepEqual(signed.slice(1), ["Ringside reveal v1\naccount: AcctA\nowner: OwnerW\nposition: public"]);
   const req = sent.at(-1);
   assert.equal(req.headers.authorization, "Bearer tok");
   const body = JSON.parse(req.body);
@@ -580,11 +584,40 @@ test("page client: reveal needs a session, signs the exact message, and sends th
   assert.equal(body.salt, "888");
 });
 
+test("page client signs only the social service's own sign-in text for this wallet", async () => {
+  const w = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+  // Parity with the server: whatever buildMessage writes for a valid SOCIAL_DOMAIN passes.
+  for (const domain of ["app.ringside.test", "localhost:8787", "ringside.fun"]) assert.ok(isSocialSignIn(signInFor(w, domain), w), domain);
+  const good = signInFor(w);
+  const refused = [
+    new TextDecoder().decode(privateKeysMessage(new PublicKey("11111111111111111111111111111111"), "devnet")),
+    "SIGN-IN-MESSAGE",
+    signInFor("SomeoneElse111111111111111111111111111111111"),
+    good + "\n",
+    good.replace("Sign in to Ringside.", "Sign in to Ringside and unlock your private positions."),
+    good.replace(/Nonce: [0-9a-f]{32}/, "Nonce: zz"),
+    "evil.example/x wants" + good.slice(good.indexOf(" wants")),
+    good + "\nRingside private positions v1",
+    undefined,
+    42,
+  ];
+  for (const m of refused) assert.equal(isSocialSignIn(m, w), false, String(m));
+  for (const message of refused.slice(0, 3)) {
+    const signed = [];
+    const api = createSocialApi({
+      base: "http://social.test", sign: async (m) => { signed.push(m); return new Uint8Array(64); },
+      fetch: async (url) => (url.endsWith("/auth/nonce") ? { status: 200, json: async () => ({ message }) } : { status: 200, json: async () => ({ token: "t" }) }),
+    });
+    await assert.rejects(() => api.signIn(w), (e) => e.code === "unexpected_signin");
+    assert.deepEqual(signed, [], "nothing reaches the wallet");
+  }
+});
+
 test("page client errors carry only the server's fixed message, never the request", async () => {
   const api = createSocialApi({
     base: "http://social.test", sign: async () => new Uint8Array(64),
     fetch: async (url) => (url.endsWith("/zk/reveal") ? { status: 400, json: async () => ({ error: { code: "opening_mismatch", message: "That opening does not match the position on chain." } }) }
-      : url.endsWith("/auth/nonce") ? { status: 200, json: async () => ({ message: "m" }) } : { status: 200, json: async () => ({ token: "t" }) }),
+      : url.endsWith("/auth/nonce") ? { status: 200, json: async () => ({ message: signInFor("W") }) } : { status: 200, json: async () => ({ token: "t" }) }),
   });
   await api.signIn("W");
   await assert.rejects(() => api.reveal("W", { account: "A", posSecret: 123456789n, side: 0, N: 1n, salt: 987654321n }), (e) => {
