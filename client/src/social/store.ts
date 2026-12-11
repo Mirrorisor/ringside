@@ -38,6 +38,8 @@ const zkThesis = (r: ThesisRow): ZkThesis => ({
   id: r.id, wallet: r.wallet, coin: r.coin, text: r.text, target: r.target, invalidation: r.invalidation, account: r.account, createdAt: r.created_at, commitment: r.commitment ?? null,
   sealedAccount: r.sealed_account ?? null, sealedCommitment: r.sealed_commitment ?? null, sealedHash: r.sealed_hash ?? null, provedSide: r.proved_side ?? null, provedAt: r.proved_at ?? null,
 });
+/** A position sealed to one viewer's view key (src/zk/share.ts). `box` is base64; the server cannot open it. */
+export interface ZkShare { account: string; owner: string; viewer: string; market: string; coin: string; /** On-chain commitment (64 hex) when shared: a reopened account drops the share. */ commitment: string; box: string; sharedAt: number }
 interface ZkRow { account: string; owner: string; market: string; coin: string; side: number; n: string; entry_q64: string; tier: number; revealed_at: number; commitment: string }
 const zkPos = (r: ZkRow): ZkPosition => ({ account: r.account, owner: r.owner, market: r.market, coin: r.coin, side: r.side, N: r.n, entryQ64: r.entry_q64, tier: r.tier, revealedAt: r.revealed_at, commitment: r.commitment });
 
@@ -73,6 +75,11 @@ export class SocialStore implements SocialPort, RevocationPort {
       CREATE TRIGGER IF NOT EXISTS zk_positions_no_delete BEFORE DELETE ON zk_positions BEGIN SELECT RAISE(ABORT, 'a public reveal is permanent'); END;
       CREATE TABLE IF NOT EXISTS zk_theses (id INTEGER PRIMARY KEY AUTOINCREMENT, wallet TEXT NOT NULL, coin TEXT NOT NULL, text TEXT NOT NULL, target REAL, invalidation REAL, account TEXT, created_at INTEGER NOT NULL, commitment TEXT);
       CREATE INDEX IF NOT EXISTS zk_theses_coin ON zk_theses (coin, id);
+      CREATE TABLE IF NOT EXISTS zk_viewkeys (wallet TEXT PRIMARY KEY, view_key TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS zk_shares (account TEXT PRIMARY KEY, owner TEXT NOT NULL, viewer TEXT NOT NULL, market TEXT NOT NULL, coin TEXT NOT NULL,
+        commitment TEXT NOT NULL, box TEXT NOT NULL, shared_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS zk_shares_viewer ON zk_shares (viewer, shared_at);
+      CREATE INDEX IF NOT EXISTS zk_shares_owner ON zk_shares (owner, shared_at);
     `);
     const cols = (this.db.prepare("PRAGMA table_info(nonces)").all() as { name: string }[]).map((c) => c.name);
     if (!cols.includes("issued_at")) this.db.exec("ALTER TABLE nonces ADD COLUMN issued_at INTEGER NOT NULL DEFAULT 0");
@@ -316,6 +323,34 @@ export class SocialStore implements SocialPort, RevocationPort {
   /** Records the proved side once; false if the thesis has no seal or was already proved. */
   setZkThesisProved(id: number, side: number, at: number): boolean {
     return Number(this.db.prepare("UPDATE zk_theses SET proved_side = ?, proved_at = ? WHERE id = ? AND sealed_hash IS NOT NULL AND proved_side IS NULL").run(side, at, id).changes) > 0;
+  }
+
+  // ---- zk private sharing ----
+  /** The wallet's published view key (base64 of 32 bytes), or null. */
+  getZkViewKey(wallet: string): string | null {
+    return (this.db.prepare("SELECT view_key FROM zk_viewkeys WHERE wallet = ?").get(wallet) as { view_key: string } | undefined)?.view_key ?? null;
+  }
+  setZkViewKey(wallet: string, viewKey: string, at: number): void {
+    this.db.prepare("INSERT INTO zk_viewkeys (wallet, view_key, updated_at) VALUES (?, ?, ?) ON CONFLICT (wallet) DO UPDATE SET view_key = excluded.view_key, updated_at = excluded.updated_at").run(wallet, viewKey, at);
+  }
+  /** One viewer per position: sharing an account again replaces the earlier share. */
+  putZkShare(s: ZkShare): void {
+    this.db.prepare(`INSERT INTO zk_shares (account, owner, viewer, market, coin, commitment, box, shared_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (account) DO UPDATE SET owner = excluded.owner, viewer = excluded.viewer, market = excluded.market, coin = excluded.coin, commitment = excluded.commitment, box = excluded.box, shared_at = excluded.shared_at`)
+      .run(s.account, s.owner, s.viewer, s.market, s.coin, s.commitment, s.box, s.sharedAt);
+  }
+  /** Removes the owner's share of `account`; false when there was none. */
+  deleteZkShare(account: string, owner: string): boolean {
+    return Number(this.db.prepare("DELETE FROM zk_shares WHERE account = ? AND owner = ?").run(account, owner).changes) > 0;
+  }
+  countZkSharesByOwner(owner: string): number {
+    return Number((this.db.prepare("SELECT COUNT(*) AS c FROM zk_shares WHERE owner = ?").get(owner) as { c: number }).c);
+  }
+  /** Newest first. */
+  listZkShares(by: "owner" | "viewer", wallet: string, limit: number): ZkShare[] {
+    const rows = this.db.prepare(`SELECT * FROM zk_shares WHERE ${by === "owner" ? "owner" : "viewer"} = ? ORDER BY shared_at DESC LIMIT ?`).all(wallet, limit) as unknown as
+      { account: string; owner: string; viewer: string; market: string; coin: string; commitment: string; box: string; shared_at: number }[];
+    return rows.map((r) => ({ account: r.account, owner: r.owner, viewer: r.viewer, market: r.market, coin: r.coin, commitment: r.commitment, box: r.box, sharedAt: r.shared_at }));
   }
 
   // ---- notifications ----

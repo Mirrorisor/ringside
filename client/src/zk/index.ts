@@ -2,6 +2,7 @@ export { FIELD_P } from "./field.js";
 export { signInMessage, deriveKeys, positionSecrets, splitKey } from "./keys.js";
 export { commitment } from "./commit.js";
 export { sealMemo, openMemo, MEMO_LEN } from "./memo.js";
+export { sealShare, openShare, viewPublicKey, SHARE_BOX_LEN, VIEW_KEY_LEN } from "./share.js";
 export type { MemoPlain } from "./memo.js";
 export { openWitness, refreshWitness, settleWitness } from "./inputs.js";
 export type { Witness, Position, OpenParams, RefreshParams, SettleParams } from "./inputs.js";

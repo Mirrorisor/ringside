@@ -18,7 +18,7 @@ your entry, or see your size while the trade is live.
 | **At close: realised PnL and payout** — with public entry/exit marks this reveals size and side **after** the position closes | everyone |
 | Forfeits | everyone (no position details) |
 | A thesis backed by a private position: that its author holds that live position (not its side); the side only once the author proves it after the position closed (`client/src/zk/thesisseal.ts`) | everyone |
-| Side, size, leverage while open | owner only |
+| Side, size, leverage while open | owner only, plus the one wallet the owner chose to share it with, if any (off chain; see `client/src/zk/share.ts`) |
 
 Not post-quantum: Groth16 rests on elliptic-curve pairings.
 
