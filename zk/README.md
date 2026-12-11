@@ -17,6 +17,7 @@ your entry, or see your size while the trade is live.
 | Settle within the settle window (30 days after close) or an unsettled loser's escrow is swept to the LP | everyone |
 | **At close: realised PnL and payout** — with public entry/exit marks this reveals size and side **after** the position closes | everyone |
 | Forfeits | everyone (no position details) |
+| A thesis backed by a private position: that its author holds that live position (not its side); the side only once the author proves it after the position closed (`client/src/zk/thesisseal.ts`) | everyone |
 | Side, size, leverage while open | owner only |
 
 Not post-quantum: Groth16 rests on elliptic-curve pairings.

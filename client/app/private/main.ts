@@ -11,6 +11,7 @@ import {
   signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openMemo, openWitness, refreshWitness, settleWitness, prove, terminateProver,
   payout, rangeAround, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
+import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
 import { initialState, openPreview, positionView, randomAccountId, reduce, sameSignature, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount, type FaucetView } from "./view";
@@ -399,10 +400,32 @@ async function doReveal(account: string) {
     await refreshFeed();
   } catch (e) { sdispatch({ type: "error", message: socialMsg(e) }); }
 }
-async function postThesis(body: { coin: string; text: string; target?: number; invalidation?: number; account?: string }) {
+async function postThesis(body: { coin: string; text: string; target?: number; invalidation?: number; account?: string; seal?: string }) {
+  const { seal, ...rest } = body;
+  let sealed: { account: string; hash: string } | undefined;
+  if (seal) {
+    // Sealed here: only the hash of (account, side, nonce) leaves this device. The nonce is rebuilt from the memo key, so nothing is stored.
+    const pos = state.positions.find((p) => p.account === seal);
+    if (!pos || !keys || pos.chain.status !== "open") { sdispatch({ type: "error", message: "That position is not open any more." }); return; }
+    sealed = { account: seal, hash: sealHash(seal, pos.side === 1 ? 1 : 0, thesisNonce(keys.memoKey, seal)) };
+  }
   sdispatch({ type: "busy", label: "Posting…" });
-  try { await socialApi.thesis(body); sdispatch({ type: "busy", label: null }); sdispatch({ type: "notice", message: "Thesis posted." }); await refreshFeed(); }
+  try { await socialApi.thesis({ ...rest, ...(sealed ? { sealed } : {}) }); sdispatch({ type: "busy", label: null }); sdispatch({ type: "notice", message: "Thesis posted." }); await refreshFeed(); }
   catch (e) { sdispatch({ type: "error", message: socialMsg(e) }); }
+}
+/** Called only by a sealed thesis's own button, after its position closed: opens the seal so the feed shows the side. */
+async function doProveThesis(id: number, account: string) {
+  const pos = state.positions.find((p) => p.account === account);
+  if (!pos || !keys || social.busy) return;
+  sdispatch({ type: "busy", label: "Showing the side…" });
+  try {
+    if (!(await socialSignIn())) { sdispatch({ type: "busy", label: null }); return; }
+    const { posSecret, salt } = await positionSecrets(keys.masterSecret, new PublicKey(account));
+    await socialApi.proveThesis({ id, side: pos.side === 1 ? 1 : 0, nonce: thesisNonce(keys.memoKey, account), posSecret, N: pos.N, salt });
+    sdispatch({ type: "busy", label: null });
+    sdispatch({ type: "notice", message: "The thesis now shows the side of the position behind it." });
+    await refreshFeed();
+  } catch (e) { sdispatch({ type: "error", message: socialMsg(e) }); }
 }
 
 // ---- faucet (devnet test USDC + SOL; the keeper service signs and pays, this page only asks) ------------------------------------------
@@ -502,9 +525,10 @@ const handlers = {
   askReveal: (a: string) => sdispatch({ type: "ask-reveal", account: a }),
   cancelReveal: () => sdispatch({ type: "cancel-reveal" }),
   confirmReveal: (a: string) => void doReveal(a),
+  proveThesis: (id: number, account: string) => void doProveThesis(id, account),
   selectMarket: (id: number) => selectMarket(id),
   claimFaucet: () => void claimFaucet(),
-  postThesis: (b: { coin: string; text: string; target?: number; invalidation?: number; account?: string }) => void postThesis(b),
+  postThesis: (b: { coin: string; text: string; target?: number; invalidation?: number; account?: string; seal?: string }) => void postThesis(b),
 };
 
 paint();
