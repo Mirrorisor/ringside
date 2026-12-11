@@ -1917,6 +1917,17 @@
           },
           {
             "name": "Authority"
+          },
+          {
+            "name": "Pyth",
+            "fields": [
+              {
+                "array": [
+                  "u8",
+                  32
+                ]
+              }
+            ]
           }
         ]
       }
@@ -2163,6 +2174,10 @@
           },
           {
             "name": "closed_ts",
+            "docs": [
+              "Unix time of the close fill (`fill_close` or `forfeit`). While `PendingOpen` or `PendingClose` it holds",
+              "the unix time of the request instead: a Pyth price must have been published after it to fill."
+            ],
             "type": "i64"
           },
           {
