@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Keypair } from "@solana/web3.js";
-import { planActions, usdToMarkQ64, MarkBot, KeeperBackoff, selectActions, BACKOFF_FAILURES, BACKOFF_PASSES } from "../dist/zk/keeper.js";
+import { planActions, usdToMarkQ64, MarkBot, KeeperBackoff, selectActions, BACKOFF_FAILURES, BACKOFF_PASSES, afterMarksPosted } from "../dist/zk/keeper.js";
 
 const Q = 1n << 64n;
 const market = (o = {}) => ({
@@ -344,4 +344,23 @@ test("F1: the keeper key loader gives generic errors that never quote the file",
     assert.ok(!msg.includes("super-secret") && !msg.includes("oops"), `${name}: the file's contents are not quoted`);
   }
   assert.throws(() => loadKeeperKeypair(jn(dir, "missing.json")), /missing or unreadable/);
+});
+
+test("after the mark-bot posts, the plan uses a slot read after the fresh marks, so the market is not skipped that pass", async () => {
+  const a = acct("PendingOpen", { requestSlot: 9_900 });
+  const before = { slot: 10_000, now: 1_000_100, markets: new Map([[1, market({ markQ64: 100n * Q, markSlot: 9_000 })]]), accounts: new Map([[1, [a]]]), missing: [] };
+  const plan = (sc) => { const m = sc.markets.get(1); return planActions({ slot: sc.slot, now: sc.now, mark: m.markQ64, markSlot: m.markSlot, market: m, accounts: sc.accounts.get(1) }).map((x) => x.kind); };
+  assert.deepEqual(plan(before), [], "the scan's own mark is stale");
+  const posted = market({ markQ64: 101n * Q, markSlot: 10_003 });
+  const order = [];
+  const after = await afterMarksPosted(before,
+    async () => { order.push("markets"); return { markets: new Map([[1, posted]]), missing: [] }; },
+    async () => { order.push("clock"); return { slot: 10_004, now: 1_000_102 }; });
+  assert.deepEqual(order, ["markets", "clock"], "the slot is read after the markets");
+  assert.equal(after.slot, 10_004);
+  assert.equal(after.now, 1_000_102);
+  assert.equal(after.accounts, before.accounts, "accounts are kept from the scan");
+  assert.deepEqual(plan(after), ["fillOpen"]);
+  // The old way (fresh marks, the scan's older slot) saw the new mark as from the future and planned nothing.
+  assert.deepEqual(plan({ ...before, markets: new Map([[1, posted]]) }), []);
 });
