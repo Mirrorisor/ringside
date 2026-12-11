@@ -129,6 +129,7 @@ test("startup refuses a short secret, a wildcard CORS origin and a bad domain", 
   assert.throws(() => createSocialServer({ store, secret: "short", domain: DOMAIN }), /32 bytes/);
   assert.throws(() => createSocialServer({ store, secret: SECRET, domain: DOMAIN, corsOrigins: ["*"] }), /never \*/);
   assert.throws(() => createSocialServer({ store, secret: SECRET, domain: "" }), /SOCIAL_DOMAIN/);
+  for (const d of ["user@host.com", "host?x", "host#x", "host\\x"]) assert.throws(() => createSocialServer({ store, secret: SECRET, domain: d }), /SOCIAL_DOMAIN/);
   store.close();
 });
 
