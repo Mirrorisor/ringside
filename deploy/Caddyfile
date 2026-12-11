@@ -37,11 +37,11 @@
 		}
 	}
 
-	# ZK devnet tester faucet: the zk-keeper container (compose profile `zk`), port 8792 on the compose network. Caddy resolves the upstream per request, so the
+	# ZK devnet tester faucet: the zk-faucet container (compose profile `zk`), port 8792 on the compose network. Caddy resolves the upstream per request, so the
 	# site starts and serves normally when the profile is not running; only /zk-faucet/* answers 502 then. reverse_proxy appends the client address to
 	# X-Forwarded-For and drops any value the client sent, which the faucet reads (first hop) for its per-IP limit.
 	handle /zk-faucet/* {
-		reverse_proxy zk-keeper:8792
+		reverse_proxy zk-faucet:8792
 	}
 
 	# TradingView Advanced Charts: files the operator copied to /opt/ringside/charting_library on the host (mounted read-only at /srv/charting_library, see

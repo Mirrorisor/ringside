@@ -7,6 +7,62 @@
   },
   "instructions": [
     {
+      "name": "clear_refresher",
+      "docs": [
+        "Owner only: removes the delegate and returns the rent. Works after the position is closed too."
+      ],
+      "discriminator": [
+        118,
+        44,
+        85,
+        14,
+        109,
+        63,
+        184,
+        204
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "refresher_entry"
+          ]
+        },
+        {
+          "name": "refresher_entry",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  114,
+                  101,
+                  102,
+                  114,
+                  101,
+                  115,
+                  104,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "refresher_entry.account",
+                "account": "ZkRefresher"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "close_account",
       "docs": [
         "Owner only: closes a `Done` account and returns its rent to the owner (the `account_id` can be reused)."
@@ -987,6 +1043,146 @@
       ]
     },
     {
+      "name": "refresh_delegated",
+      "docs": [
+        "The position's refresh delegate only: the same as `refresh`. The proof still binds the position's",
+        "owner, account, `seq` and terms, so it is exactly the proof the owner would have sent."
+      ],
+      "discriminator": [
+        194,
+        147,
+        243,
+        46,
+        15,
+        2,
+        57,
+        126
+      ],
+      "accounts": [
+        {
+          "name": "refresher",
+          "signer": true,
+          "relations": [
+            "refresher_entry"
+          ]
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          },
+          "relations": [
+            "refresher_entry"
+          ]
+        },
+        {
+          "name": "refresher_entry",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  114,
+                  101,
+                  102,
+                  114,
+                  101,
+                  115,
+                  104,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "account"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "lo",
+          "type": "u128"
+        },
+        {
+          "name": "hi",
+          "type": "u128"
+        },
+        {
+          "name": "i_proof",
+          "type": "u128"
+        },
+        {
+          "name": "proof",
+          "type": {
+            "defined": {
+              "name": "ZkProof"
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "request_close",
       "docs": [
         "Owner only: asks to close. A keeper fills it after the fill delay at the then-current mark."
@@ -1363,6 +1559,104 @@
       ]
     },
     {
+      "name": "set_refresher",
+      "docs": [
+        "Owner only: lets `refresher` move this position's range with `refresh_delegated`, for example a",
+        "keeper that refreshes while the owner is offline. One delegate per position; call again to replace it",
+        "after `clear_refresher`. The delegate gets no other power over the position."
+      ],
+      "discriminator": [
+        231,
+        107,
+        219,
+        194,
+        69,
+        128,
+        249,
+        227
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "account.market",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "owner"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        },
+        {
+          "name": "refresher_entry",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  114,
+                  101,
+                  102,
+                  114,
+                  101,
+                  115,
+                  104,
+                  101,
+                  114
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "account"
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "refresher",
+          "type": "pubkey"
+        }
+      ]
+    },
+    {
       "name": "settle",
       "docs": [
         "Owner only. `p` is the proven payout before the close fee; the proof binds it together with the",
@@ -1611,6 +1905,19 @@
         159,
         251
       ]
+    },
+    {
+      "name": "ZkRefresher",
+      "discriminator": [
+        218,
+        61,
+        180,
+        235,
+        84,
+        4,
+        223,
+        14
+      ]
     }
   ],
   "events": [
@@ -1768,6 +2075,16 @@
       "code": 6027,
       "name": "NotUpgradeAuthority",
       "msg": "only the program's upgrade authority may create a market"
+    },
+    {
+      "code": 6028,
+      "name": "RefresherStale",
+      "msg": "the refresh delegate was set for an earlier position at this address"
+    },
+    {
+      "code": 6029,
+      "name": "RefresherIsOwner",
+      "msg": "the owner cannot be their own refresh delegate"
     }
   ],
   "types": [
@@ -2432,6 +2749,46 @@
                 64
               ]
             }
+          }
+        ]
+      }
+    },
+    {
+      "name": "ZkRefresher",
+      "docs": [
+        "A refresh delegate for one position (`[\"zkrefresher\", account]`). The delegate may call",
+        "`refresh_delegated`, which moves the range only, and nothing else: it cannot request a close, settle or",
+        "move money. It still needs the position's opening to make the proof, which the owner hands over off chain.",
+        "`commitment` pins the delegation to the position it was set for, so a new position opened later at the",
+        "same address (same `account_id`) does not inherit it."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "account",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "refresher",
+            "type": "pubkey"
+          },
+          {
+            "name": "commitment",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "bump",
+            "type": "u8"
           }
         ]
       }

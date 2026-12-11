@@ -60,6 +60,23 @@ pub struct MarketParams {
 
 pub const ZK_ACCOUNT_SEED: &[u8] = b"zkacct";
 
+pub const ZK_REFRESHER_SEED: &[u8] = b"zkrefresher";
+
+/// A refresh delegate for one position (`["zkrefresher", account]`). The delegate may call
+/// `refresh_delegated`, which moves the range only, and nothing else: it cannot request a close, settle or
+/// move money. It still needs the position's opening to make the proof, which the owner hands over off chain.
+/// `commitment` pins the delegation to the position it was set for, so a new position opened later at the
+/// same address (same `account_id`) does not inherit it.
+#[account]
+#[derive(InitSpace)]
+pub struct ZkRefresher {
+    pub account: Pubkey,
+    pub owner: Pubkey,
+    pub refresher: Pubkey,
+    pub commitment: [u8; 32],
+    pub bump: u8,
+}
+
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug, InitSpace)]
 pub enum Status {
     PendingOpen,
@@ -279,6 +296,10 @@ pub enum ZkError {
     KeeperIsVault,
     #[msg("only the program's upgrade authority may create a market")]
     NotUpgradeAuthority,
+    #[msg("the refresh delegate was set for an earlier position at this address")]
+    RefresherStale,
+    #[msg("the owner cannot be their own refresh delegate")]
+    RefresherIsOwner,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every

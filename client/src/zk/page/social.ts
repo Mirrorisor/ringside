@@ -9,7 +9,13 @@ export interface FeedPosition {
   account: string; owner: string; market: string; coin: string; side: number; N: string; tier: number; entryQ64: string; revealedAt: number;
   status: string; pnlHidden: boolean; markQ64?: string; livePnl?: string; closedPnl?: string;
 }
-export interface FeedThesis { id: number; wallet: string; coin: string; text: string; target: number | null; invalidation: number | null; account: string | null; createdAt: number }
+export interface FeedThesis {
+  id: number; wallet: string; coin: string; text: string; target: number | null; invalidation: number | null; account: string | null; createdAt: number;
+  /** Backed by one of the author's private positions; its side is shown only once proved after the position closed. */
+  sealed?: { account: string; proved: { side: number; at: number } | null } | null;
+}
+/** What `proveThesis` sends: the seal's side and nonce, and the position's opening (checked against the chain and dropped by the server). */
+export interface ThesisProof { id: number; side: 0 | 1; nonce: string; posSecret: bigint; N: bigint; salt: bigint }
 export interface Feed { positions: FeedPosition[]; theses: FeedThesis[] }
 
 export class SocialError extends Error {
@@ -40,6 +46,14 @@ export function isSocialSignIn(message: unknown, wallet: string): boolean {
 }
 
 const b64 = (u: Uint8Array) => { let s = ""; for (const b of u) s += String.fromCharCode(b); return btoa(s); };
+const unb64 = (v: string): Uint8Array | null => { try { return Uint8Array.from(atob(v), (c) => c.charCodeAt(0)); } catch { return null; } };
+
+/** A box someone shared with this wallet, not yet opened. */
+export interface ReceivedShareBox { account: string; owner: string; coin: string; box: Uint8Array; sharedAt: number }
+/** A position someone shared with this wallet, opened on this device with its view key. Memory only. */
+export interface ReceivedShare { account: string; owner: string; coin: string; side: number; N: bigint; tierIndex: number; sharedAt: number }
+/** Who this wallet shared one of its positions with. */
+export interface GivenShare { account: string; viewer: string; sharedAt: number }
 
 /** `sign(message)` is the wallet's signMessage for the connected wallet. The session token lives in this object (memory only). */
 export function createSocialApi(o: SocialApiOptions) {
@@ -81,8 +95,38 @@ export function createSocialApi(o: SocialApiOptions) {
       const signature = b64(await o.sign(revealMessage(x.account, owner)));
       await call("POST", "/zk/reveal", { account: x.account, posSecret: x.posSecret.toString(), side: x.side, N: x.N.toString(), salt: x.salt.toString(), signature });
     },
-    async thesis(t: { coin: string; text: string; target?: number; invalidation?: number; account?: string }): Promise<void> { await call("POST", "/zk/thesis", t); },
+    async thesis(t: { coin: string; text: string; target?: number; invalidation?: number; account?: string; sealed?: { account: string; hash: string } }): Promise<void> { await call("POST", "/zk/thesis", t); },
+    /** Opens a sealed thesis after its position closed. Call only from the user's own button. */
+    async proveThesis(p: ThesisProof): Promise<void> {
+      await call("POST", "/zk/thesis/prove", { id: p.id, side: p.side, nonce: p.nonce, posSecret: p.posSecret.toString(), N: p.N.toString(), salt: p.salt.toString() });
+    },
     async feed(coin: string): Promise<Feed> { return (await call("GET", `/zk/public?market=${encodeURIComponent(coin)}`, undefined, false)) as Feed; },
+    /** Publishes this wallet's view key (the public half only), so others can share positions with it. */
+    async setViewKey(viewKey: Uint8Array): Promise<void> { await call("POST", "/zk/viewkey", { viewKey: b64(viewKey) }); },
+    /** The view key `wallet` published, or null. */
+    async viewKeyOf(wallet: string): Promise<Uint8Array | null> {
+      const r = (await call("GET", `/zk/viewkey?wallet=${encodeURIComponent(wallet)}`)) as { viewKey: string | null };
+      if (typeof r?.viewKey !== "string") return null;
+      const k = unb64(r.viewKey);
+      return k && k.length === 32 ? k : null;
+    },
+    /** Stores a box already sealed on this device for `viewer` (src/zk/share.ts). */
+    async share(account: string, viewer: string, box: Uint8Array): Promise<void> { await call("POST", "/zk/share", { account, viewer, box: b64(box) }); },
+    async unshare(account: string): Promise<boolean> { return ((await call("POST", "/zk/unshare", { account })) as { removed: boolean }).removed; },
+    async shares(): Promise<{ received: ReceivedShareBox[]; given: GivenShare[] }> {
+      const r = (await call("GET", "/zk/shares")) as { received?: unknown[]; given?: unknown[] };
+      const received = (r?.received ?? []).flatMap((x) => {
+        const o = x as Record<string, unknown>;
+        const box = typeof o.box === "string" ? unb64(o.box) : null;
+        return box && typeof o.account === "string" && typeof o.owner === "string" && typeof o.coin === "string"
+          ? [{ account: o.account, owner: o.owner, coin: o.coin, box, sharedAt: Number(o.sharedAt) || 0 }] : [];
+      });
+      const given = (r?.given ?? []).flatMap((x) => {
+        const o = x as Record<string, unknown>;
+        return typeof o.account === "string" && typeof o.viewer === "string" ? [{ account: o.account, viewer: o.viewer, sharedAt: Number(o.sharedAt) || 0 }] : [];
+      });
+      return { received, given };
+    },
   };
 }
 export type SocialApi = ReturnType<typeof createSocialApi>;
@@ -100,6 +144,11 @@ export interface SocialState {
   busy: string | null;
   notice: string | null;
   error: string | null;
+  /** The account whose "share with one wallet" form is open. */
+  shareAsk: string | null;
+  /** Positions shared with this wallet (opened on this device) and who this wallet shares with. Null until loaded. */
+  received: ReceivedShare[] | null;
+  given: GivenShare[];
 }
 export type SocialEvent =
   | { type: "session"; session: SocialState["session"] }
@@ -111,9 +160,14 @@ export type SocialEvent =
   | { type: "busy"; label: string | null }
   | { type: "notice"; message: string }
   | { type: "error"; message: string }
+  | { type: "ask-share"; account: string }
+  | { type: "cancel-share" }
+  | { type: "shares"; received: ReceivedShare[]; given: GivenShare[] }
+  | { type: "shared"; account: string; viewer: string; at: number }
+  | { type: "unshared"; account: string }
   | { type: "reset" };
 
-export const initialSocial = (): SocialState => ({ session: "none", showPnl: false, feed: null, confirm: null, revealed: [], busy: null, notice: null, error: null });
+export const initialSocial = (): SocialState => ({ session: "none", showPnl: false, feed: null, confirm: null, revealed: [], busy: null, notice: null, error: null, shareAsk: null, received: null, given: [] });
 
 export function reduceSocial(s: SocialState, e: SocialEvent): SocialState {
   switch (e.type) {
@@ -126,6 +180,11 @@ export function reduceSocial(s: SocialState, e: SocialEvent): SocialState {
     case "busy": return { ...s, busy: e.label, error: null };
     case "notice": return { ...s, notice: e.message, error: null };
     case "error": return { ...s, busy: null, error: e.message };
+    case "ask-share": return { ...s, shareAsk: e.account, notice: null, error: null };
+    case "cancel-share": return { ...s, shareAsk: null };
+    case "shares": return { ...s, received: e.received, given: e.given };
+    case "shared": return { ...s, shareAsk: null, busy: null, given: [{ account: e.account, viewer: e.viewer, sharedAt: e.at }, ...s.given.filter((g) => g.account !== e.account)], notice: "Shared. That wallet can now see this position's side and size." };
+    case "unshared": return { ...s, busy: null, given: s.given.filter((g) => g.account !== e.account), notice: "Stopped sharing. That wallet will not get this position again, but it may have kept what it already saw." };
     case "reset": return { ...initialSocial(), feed: s.feed };
   }
 }
@@ -135,8 +194,20 @@ export const isPublic = (s: SocialState, account: string): boolean => s.revealed
 /** The signed-in wallet's own public positions (for citing in a thesis). */
 export const myPublic = (s: SocialState, owner: string | null): FeedPosition[] => (owner ? (s.feed?.positions ?? []).filter((p) => p.owner === owner) : []);
 
+/** Who this position is shared with, or null. */
+export const sharedWith = (s: SocialState, account: string): string | null => s.given.find((g) => g.account === account)?.viewer ?? null;
+
+/** Checks the "share with" field: a wallet address that is not the owner's own. Returns the trimmed address or the reason. */
+export function parseShareTarget(v: string, owner: string | null, isAddress: (a: string) => boolean): { ok: true; viewer: string } | { ok: false; reason: string } {
+  const t = v.trim();
+  if (!t) return { ok: false, reason: "Paste the wallet address to share with." };
+  if (!isAddress(t)) return { ok: false, reason: "That is not a Solana wallet address." };
+  if (owner && t === owner) return { ok: false, reason: "That is your own wallet." };
+  return { ok: true, viewer: t };
+}
+
 /** Parses a thesis form: text 1..500 characters, optional positive numbers. Returns the request or the reason it is not valid. */
-export function parseThesisForm(f: { coin: string; text: string; target: string; invalidation: string; account: string }): { ok: true; body: { coin: string; text: string; target?: number; invalidation?: number; account?: string } } | { ok: false; reason: string } {
+export function parseThesisForm(f: { coin: string; text: string; target: string; invalidation: string; account: string; seal?: string }): { ok: true; body: { coin: string; text: string; target?: number; invalidation?: number; account?: string; seal?: string } } | { ok: false; reason: string } {
   const text = f.text.trim();
   const n = [...text].length;
   if (n < 1) return { ok: false, reason: "Write your thesis first." };
@@ -150,5 +221,6 @@ export function parseThesisForm(f: { coin: string; text: string; target: string;
   const target = num(f.target, "target"), invalidation = num(f.invalidation, "invalidation");
   if (target === null) return { ok: false, reason: "Target must be a positive number." };
   if (invalidation === null) return { ok: false, reason: "Invalidation must be a positive number." };
-  return { ok: true, body: { coin: f.coin, text, ...(target !== undefined ? { target } : {}), ...(invalidation !== undefined ? { invalidation } : {}), ...(f.account ? { account: f.account } : {}) } };
+  if (f.account && f.seal) return { ok: false, reason: "Cite a public position or back the thesis with a private one, not both." };
+  return { ok: true, body: { coin: f.coin, text, ...(target !== undefined ? { target } : {}), ...(invalidation !== undefined ? { invalidation } : {}), ...(f.account ? { account: f.account } : {}), ...(f.seal ? { seal: f.seal } : {}) } };
 }

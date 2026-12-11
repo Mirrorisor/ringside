@@ -260,7 +260,7 @@ test("thesis naming an unrevealed account is rejected; a revealed one of the sam
     await s.call("POST", "/zk/reveal", { token: v.token, body: s.revealBody(theirs, v) });
     assert.equal((await post(u, mine)).status, 200);
     assert.equal(code(await post(u, theirs)), "account_not_public", "someone else's revealed position is not yours to cite");
-    assert.equal((await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "BTC", text: "x", account: mine } })).status, 400, "coin must match the position's market");
+    assert.equal(code(await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "BTC", text: "x", account: mine } })), "unknown_market", "BTC is not listed here");
     const feed = (await s.call("GET", "/zk/public?market=SOL")).json;
     assert.equal(feed.theses.length, 1);
     assert.equal(feed.theses[0].wallet, u.wallet);
@@ -269,7 +269,7 @@ test("thesis naming an unrevealed account is rejected; a revealed one of the sam
 });
 
 test("theses list newest first and filter by market", async () => {
-  const s = await setup();
+  const s = await setup({ markets: new Map([["MarketKey1", "SOL"], ["MarketKey2", "BTC"]]) });
   try {
     const u = await s.publicUser();
     for (const [coin, text] of [["SOL", "one"], ["BTC", "two"], ["SOL", "three"]]) await s.call("POST", "/zk/thesis", { token: u.token, body: { coin, text } });
@@ -658,12 +658,12 @@ test("page thesis form mirrors the server rules", () => {
 const mktInfo = (id, o = {}) => ({
   id, maxLev: 3, maintBps: 1000, bandBps: 200, graceSlots: 150n, maxMarkAgeSlots: 150n, rangeWidthsBps: [1500, 2500, 4000],
   maxNotional: 3_000_000_000n, tiers: [50_000_000n, 100_000_000n, 1_000_000_000n], openFee: 500_000n, closeFee: 250_000n,
-  markQ64: 5n * Q, markSlot: 1000n, currentSlot: 1030n, ...o,
+  markQ64: 5n * Q, markSlot: 1000n, currentSlot: 1030n, openAccounts: 3, minPrivatePositions: 5, ...o,
 });
 
 test("T6: /zk/markets lists exactly ZK_MARKETS, with params and mark freshness from chain", async () => {
   const asked = [];
-  const reads = new Map([["MKA", mktInfo(1, { maxLev: 5 })], ["MKB", mktInfo(4)], ["NOT_LISTED", mktInfo(9)]]);
+  const reads = new Map([["MKA", mktInfo(1, { maxLev: 5, openAccounts: 7 })], ["MKB", mktInfo(4)], ["NOT_LISTED", mktInfo(9)]]);
   const s = await setup({ markets: new Map([["MKA", "SOL"], ["MKB", "WIF"]]), fetchZkMarket: async (a) => { asked.push(a); return reads.get(a) ?? null; } });
   try {
     const r = await s.call("GET", "/zk/markets");
@@ -675,6 +675,8 @@ test("T6: /zk/markets lists exactly ZK_MARKETS, with params and mark freshness f
     assert.deepEqual(b.params, { maxLev: 3, maintBps: 1000, bandBps: 200, graceSlots: 150, maxMarkAgeSlots: 150, rangeWidthsBps: [1500, 2500, 4000], maxNotional: "3000000000", tiers: ["50000000", "100000000", "1000000000"], openFee: "500000", closeFee: "250000" });
     assert.deepEqual(b.mark, { markQ64: String(5n * Q), markSlot: 1000, currentSlot: 1030, ageSlots: 30, ageSecs: 12, fresh: true });
     assert.equal(r.json.markets[0].params.maxLev, 5);
+    assert.deepEqual(b.privacy, { openPositions: 3, minPrivate: 5, enough: false }, "privacy meter: counts from the market account");
+    assert.deepEqual(r.json.markets[0].privacy, { openPositions: 7, minPrivate: 5, enough: true });
   } finally { s.close(); }
 });
 
@@ -710,6 +712,7 @@ test("T6: a failing or missing market read never fails the endpoint; that entry 
     assert.ok(!r.text.includes("secret-url-xyz"));
     assert.equal(r.json.markets[0].id, null);
     assert.equal(r.json.markets[0].params, null);
+    assert.equal(r.json.markets[0].privacy, null);
   } finally { s.close(); }
   const s2 = await setup({});
   try {
@@ -744,7 +747,7 @@ test("T6: zkMarketReader decodes a ZkMarket and the current slot, refuses market
   const fillStruct = (d) => Object.fromEntries(d.fields.map((f) => [f.name, fill(f.type)]));
   const BN = anchorPkg.BN;
   const mkt = { ...fillStruct(types.get("ZkMarket").type), id: 4, mark_q64: new BN((5n * Q).toString()), mark_slot: new BN(900), max_mark_age_slots: new BN(150), grace_slots: new BN(150),
-    maint_bps: 1000, max_lev: 3, band_bps: 200, max_notional: new BN(3_000_000_000), range_widths_bps: [1500, 2500, 4000], tiers: [new BN(50_000_000), new BN(100_000_000), new BN(1_000_000_000)], open_fee: new BN(500_000), close_fee: new BN(250_000) };
+    maint_bps: 1000, max_lev: 3, band_bps: 200, max_notional: new BN(3_000_000_000), range_widths_bps: [1500, 2500, 4000], tiers: [new BN(50_000_000), new BN(100_000_000), new BN(1_000_000_000)], open_fee: new BN(500_000), close_fee: new BN(250_000), open_accounts: 6, min_private_positions: 5 };
   const good = Keypair.generate().publicKey, foreign = Keypair.generate().publicKey;
   const data = new Map([
     [good.toBase58(), { owner: programId, data: await coder.encode("ZkMarket", mkt) }],
@@ -756,6 +759,288 @@ test("T6: zkMarketReader decodes a ZkMarket and the current slot, refuses market
   assert.deepEqual(m.rangeWidthsBps, [1500, 2500, 4000]);
   assert.deepEqual(m.tiers, [50_000_000n, 100_000_000n, 1_000_000_000n]);
   assert.equal(m.markQ64, 5n * Q);
+  assert.deepEqual([m.openAccounts, m.minPrivatePositions], [6, 5], "the privacy meter's counts");
   assert.equal(await read(foreign.toBase58()), null);
   assert.equal(await read(Keypair.generate().publicKey.toBase58()), null);
+});
+
+test("a thesis must be about a listed market: an unlisted coin is refused, a cited position's coin must still match, and delisted theses leave the feed", async () => {
+  const markets = new Map([["MarketKey1", "SOL"], ["MarketKey2", "BTC"]]);
+  const s = await setup({ markets });
+  try {
+    const u = await s.publicUser();
+    const post = (coin, extra = {}) => s.call("POST", "/zk/thesis", { token: u.token, body: { coin, text: `about ${coin}`, ...extra } });
+    const r = await post("DOGE");
+    assert.equal(r.status, 400, r.text);
+    assert.equal(code(r), "unknown_market");
+    assert.equal(s.store.database.prepare("SELECT COUNT(*) AS c FROM zk_theses").get().c, 0, "nothing is stored");
+    assert.equal((await post("btc")).status, 200, "a listed coin in any case is accepted");
+    assert.equal((await post("SOL", { account: u.account })).status, 200);
+    assert.equal(code(await post("BTC", { account: u.account })), "coin_mismatch", "a listed coin must still match the cited position");
+    assert.deepEqual((await s.call("GET", "/zk/public")).json.theses.map((t) => t.coin).sort(), ["BTC", "SOL"]);
+  } finally { s.close(); }
+  // a thesis stored before its market was delisted (BTC is not listed in this server) is not shown; the listed one still is
+  const s2 = await setup();
+  try {
+    const u = await s2.publicUser();
+    s2.store.addZkThesis({ wallet: u.wallet, coin: "BTC", text: "old btc thesis", target: null, invalidation: null, account: null, createdAt: Date.now(), commitment: null });
+    assert.equal((await s2.call("POST", "/zk/thesis", { token: u.token, body: { coin: "SOL", text: "sol thesis" } })).status, 200);
+    assert.deepEqual((await s2.call("GET", "/zk/public")).json.theses.map((t) => t.text), ["sol thesis"]);
+    assert.deepEqual((await s2.call("GET", "/zk/public?market=BTC")).json.theses, []);
+  } finally { s2.close(); }
+});
+
+// ---- thesis proofs: a thesis backed by a private position, its side shown only after it closes ----
+import { sealHash, thesisNonce } from "../dist/zk/thesisseal.js";
+
+test("thesis proofs: a sealed thesis hides the side while open and proves it after close against the chain", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login(); // no public position at all
+    const account = await s.putAccount(u, { side: 1 });
+    const nonce = thesisNonce(new Uint8Array(32).fill(4), account);
+    const hash = sealHash(account, 1, nonce);
+    const post = (body, who = u) => s.call("POST", "/zk/thesis", { token: who.token, body: { coin: "SOL", text: "SOL tops out here", ...body } });
+
+    // Only the author's own open position in the same market can back it; not with a public citation as well.
+    const other = await s.login();
+    assert.equal(code(await post({ sealed: { account, hash } }, other)), "not_your_position");
+    assert.equal(code(await post({ sealed: { account, hash: "zz" } })), "invalid_thesis");
+    assert.equal(code(await post({ sealed: { account, hash, extra: 1 } })), "invalid_thesis");
+    assert.equal(code(await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "BTC", text: "x", sealed: { account, hash } } })), "unknown_market");
+    const pending = await s.putAccount(u, { view: { status: "pendingOpen", entryQ64: 0n } });
+    assert.equal(code(await post({ sealed: { account: pending, hash } })), "not_open");
+
+    // A sealed live position is enough to post (no public position needed), and the feed shows no side.
+    let r = await post({ sealed: { account, hash } });
+    assert.equal(r.status, 200, r.text);
+    const id = r.json.id;
+    let feed = await s.call("GET", "/zk/public?market=SOL");
+    const t = feed.json.theses.find((x) => x.id === id);
+    assert.deepEqual(t.sealed, { account, proved: null });
+    assert.ok(!feed.text.includes(hash) && !feed.text.includes(nonce), "the hash and nonce stay on the server");
+    assert.deepEqual(feed.json.positions, [], "nothing was made public");
+
+    const proof = (o = {}) => ({ id, side: 1, nonce, posSecret: String(POS_SECRET), N: String(N), salt: String(SALT), ...o });
+    const prove = (body, who = u) => s.call("POST", "/zk/thesis/prove", { token: who.token, body });
+    // Not while open: the side is only shown once the trade is over.
+    assert.equal(code(await prove(proof())), "still_open");
+    s.chain.set(account, { ...s.chain.get(account), status: "closed", closeMarkQ64: 90n * Q });
+    // Wrong side, wrong nonce, wrong opening, someone else: refused.
+    assert.equal(code(await prove(proof({ side: 0 }))), "seal_mismatch");
+    assert.equal(code(await prove(proof({ nonce: "0".repeat(64) }))), "seal_mismatch");
+    assert.equal(code(await prove(proof({ salt: String(SALT + 1n) }))), "opening_mismatch");
+    assert.equal(code(await prove(proof(), other)), "no_sealed_thesis");
+    // The real opening proves it once.
+    r = await prove(proof());
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(r.json, { ok: true, side: 1 });
+    assert.equal(code(await prove(proof())), "already_proved");
+    feed = await s.call("GET", "/zk/public?market=SOL");
+    assert.equal(feed.json.theses.find((x) => x.id === id).sealed.proved.side, 1);
+    // Nothing secret was kept.
+    const rows = JSON.stringify([...s.store.database.prepare("SELECT * FROM zk_theses").all()]);
+    assert.ok(!rows.includes(String(POS_SECRET)) && !rows.includes(String(SALT)) && !rows.includes(nonce));
+  } finally { s.close(); }
+});
+
+test("thesis proofs: a reopened account cannot prove the old seal", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login();
+    const account = await s.putAccount(u, { side: 0 });
+    const nonce = thesisNonce(new Uint8Array(32).fill(6), account);
+    const r = await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "SOL", text: "long", sealed: { account, hash: sealHash(account, 0, nonce) } } });
+    assert.equal(r.status, 200, r.text);
+    const cm2 = await commitment(POS_SECRET + 5n, 0, N, SALT);
+    s.chain.set(account, { ...s.chain.get(account), commitment: be32(cm2), status: "done" });
+    const p = await s.call("POST", "/zk/thesis/prove", { token: u.token, body: { id: r.json.id, side: 0, nonce, posSecret: String(POS_SECRET + 5n), N: String(N), salt: String(SALT) } });
+    assert.equal(code(p), "position_gone");
+  } finally { s.close(); }
+});
+
+test("thesis seal: the hash binds account, side and nonce; the nonce is rebuilt from the memo key", () => {
+  const a = newAccount(), b = newAccount();
+  const n = thesisNonce(new Uint8Array(32).fill(1), a);
+  assert.match(n, /^[0-9a-f]{64}$/);
+  assert.equal(thesisNonce(new Uint8Array(32).fill(1), a), n, "deterministic");
+  assert.notEqual(thesisNonce(new Uint8Array(32).fill(2), a), n, "per wallet");
+  assert.notEqual(thesisNonce(new Uint8Array(32).fill(1), b), n, "per account");
+  assert.notEqual(sealHash(a, 0, n), sealHash(a, 1, n));
+  assert.notEqual(sealHash(a, 0, n), sealHash(b, 0, n));
+  assert.match(sealHash(a, 0, n), /^[0-9a-f]{64}$/);
+});
+
+test("page: a thesis cites a public position or is backed by a private one, not both; prove sends the opening once", async () => {
+  const both = parseThesisForm({ coin: "SOL", text: "x", target: "", invalidation: "", account: "A", seal: "B" });
+  assert.equal(both.ok, false);
+  assert.deepEqual(parseThesisForm({ coin: "SOL", text: "x", target: "", invalidation: "", account: "", seal: "B" }), { ok: true, body: { coin: "SOL", text: "x", seal: "B" } });
+  const sent = [];
+  const fakeFetch = async (url, init) => {
+    sent.push({ url, body: init?.body });
+    if (url.endsWith("/auth/nonce")) return { status: 200, json: async () => ({ message: signInFor("OwnerW") }) };
+    if (url.endsWith("/auth/verify")) return { status: 200, json: async () => ({ token: "tok" }) };
+    return { status: 200, json: async () => ({ ok: true, side: 0 }) };
+  };
+  const api = createSocialApi({ base: "http://social.test", fetch: fakeFetch, sign: async () => new Uint8Array(64).fill(7) });
+  await api.signIn("OwnerW");
+  await api.proveThesis({ id: 7, side: 0, nonce: "ab".repeat(32), posSecret: 11n, N: 22n, salt: 33n });
+  assert.ok(sent.at(-1).url.endsWith("/zk/thesis/prove"));
+  assert.deepEqual(JSON.parse(sent.at(-1).body), { id: 7, side: 0, nonce: "ab".repeat(32), posSecret: "11", N: "22", salt: "33" });
+});
+
+// ---- private sharing: one chosen wallet can see a position ----
+import { sealShare, openShare, viewPublicKey, SHARE_BOX_LEN } from "../dist/zk/share.js";
+import { deriveKeys } from "../dist/zk/keys.js";
+import { parseShareTarget, sharedWith } from "../dist/zk/page/social.js";
+import { PublicKey as SharePk } from "@solana/web3.js";
+
+const pkOf = (w) => new SharePk(w);
+const b64 = (u) => Buffer.from(u).toString("base64");
+const viewKeysFor = async (n) => (await deriveKeys(new Uint8Array(64).fill(n))).viewSecret;
+
+test("share box: only the chosen wallet's view key opens it, and only for that account and that wallet", async () => {
+  const account = pkOf(newAccount()), viewer = pkOf(newUser().wallet), other = pkOf(newUser().wallet);
+  const vs = await viewKeysFor(3), wrong = await viewKeysFor(4);
+  const plain = { side: 1, N: 297_000_000n, tierIndex: 2, widthBps: 1500 };
+  const box = sealShare(account, viewer, viewPublicKey(vs), plain);
+  assert.equal(box.length, SHARE_BOX_LEN);
+  assert.deepEqual(openShare(account, viewer, vs, box), plain);
+  assert.equal(openShare(account, viewer, wrong, box), null, "another view key");
+  assert.equal(openShare(pkOf(newAccount()), viewer, vs, box), null, "replayed onto another account");
+  assert.equal(openShare(account, other, vs, box), null, "handed to another wallet");
+  const bad = Uint8Array.from(box); bad[70] ^= 1;
+  assert.equal(openShare(account, viewer, vs, bad), null, "tampered");
+  assert.equal(openShare(account, viewer, vs, box.slice(0, 95)), null, "short");
+  // A fresh ephemeral key each time: two shares of the same position look unrelated.
+  assert.notDeepEqual(sealShare(account, viewer, viewPublicKey(vs), plain), box);
+  // The view key is derived from the same signature as the master secret, and is separate from it and from the memo key.
+  const k = await deriveKeys(new Uint8Array(64).fill(3));
+  assert.deepEqual(k.viewSecret, vs);
+  assert.notDeepEqual(k.viewSecret, k.memoKey);
+});
+
+test("sharing: the owner seals for one wallet with a view key, only that wallet gets the box, and the server never sees the position", async () => {
+  const s = await setup();
+  try {
+    const owner = await s.login(), viewer = await s.login(), stranger = await s.login();
+    const account = await s.putAccount(owner, { side: 1 });
+    const vs = await viewKeysFor(9);
+    const box = sealShare(pkOf(account), pkOf(viewer.wallet), viewPublicKey(vs), { side: 1, N, tierIndex: 0, widthBps: 1000 });
+    const body = { account, viewer: viewer.wallet, box: b64(box) };
+
+    // No view key yet: refused before any chain read.
+    let r = await s.call("POST", "/zk/share", { token: owner.token, body });
+    assert.equal(r.status, 409); assert.equal(code(r), "no_view_key");
+    assert.deepEqual((await s.call("GET", `/zk/viewkey?wallet=${viewer.wallet}`, { token: owner.token })).json, { wallet: viewer.wallet, viewKey: null });
+    assert.equal((await s.call("POST", "/zk/viewkey", { token: viewer.token, body: { viewKey: b64(viewPublicKey(vs)) } })).status, 200);
+    assert.equal((await s.call("GET", `/zk/viewkey?wallet=${viewer.wallet}`, { token: owner.token })).json.viewKey, b64(viewPublicKey(vs)));
+
+    // Only the owner can share; not with itself; the box must be exactly 96 bytes.
+    assert.equal(code(await s.call("POST", "/zk/share", { token: stranger.token, body })), "not_owner");
+    await s.call("POST", "/zk/viewkey", { token: owner.token, body: { viewKey: b64(viewPublicKey(await viewKeysFor(10))) } });
+    assert.equal(code(await s.call("POST", "/zk/share", { token: owner.token, body: { ...body, viewer: owner.wallet } })), "self_share");
+    assert.equal(code(await s.call("POST", "/zk/share", { token: owner.token, body: { ...body, box: b64(box.slice(0, 95)) } })), "invalid_share");
+    assert.equal(code(await s.call("POST", "/zk/share", { token: owner.token, body: { ...body, extra: 1 } })), "invalid_share");
+
+    r = await s.call("POST", "/zk/share", { token: owner.token, body });
+    assert.equal(r.status, 200, r.text);
+    const got = (await s.call("GET", "/zk/shares", { token: viewer.token })).json;
+    assert.equal(got.received.length, 1);
+    assert.equal(got.received[0].owner, owner.wallet);
+    assert.equal(got.received[0].coin, "SOL");
+    assert.deepEqual(openShare(pkOf(account), pkOf(viewer.wallet), vs, Buffer.from(got.received[0].box, "base64")), { side: 1, N, tierIndex: 0, widthBps: 1000 });
+    assert.deepEqual((await s.call("GET", "/zk/shares", { token: stranger.token })).json, { received: [], given: [] });
+    assert.deepEqual((await s.call("GET", "/zk/shares", { token: owner.token })).json.given.map((g) => [g.account, g.viewer]), [[account, viewer.wallet]]);
+    // The public feed is untouched: sharing is not making public.
+    assert.deepEqual((await s.call("GET", "/zk/public?market=SOL")).json.positions, []);
+
+    // Sharing again with another wallet replaces the first viewer.
+    const vs2 = await viewKeysFor(11);
+    await s.call("POST", "/zk/viewkey", { token: stranger.token, body: { viewKey: b64(viewPublicKey(vs2)) } });
+    const box2 = sealShare(pkOf(account), pkOf(stranger.wallet), viewPublicKey(vs2), { side: 1, N, tierIndex: 0, widthBps: 1000 });
+    assert.equal((await s.call("POST", "/zk/share", { token: owner.token, body: { account, viewer: stranger.wallet, box: b64(box2) } })).status, 200);
+    assert.equal((await s.call("GET", "/zk/shares", { token: viewer.token })).json.received.length, 0);
+    assert.equal((await s.call("GET", "/zk/shares", { token: stranger.token })).json.received.length, 1);
+
+    // A reopened account (new commitment) no longer hands out the old box.
+    const cm2 = await commitment(POS_SECRET + 1n, 0, N, SALT);
+    s.chain.set(account, { ...s.chain.get(account), commitment: be32(cm2) });
+    s.setNow(s.t + 10_000); // past the 5 s view cache
+    assert.equal((await s.call("GET", "/zk/shares", { token: stranger.token })).json.received.length, 0);
+
+    // Stop sharing.
+    assert.deepEqual((await s.call("POST", "/zk/unshare", { token: stranger.token, body: { account } })).json, { ok: true, removed: false }, "only the owner can stop it");
+    assert.deepEqual((await s.call("POST", "/zk/unshare", { token: owner.token, body: { account } })).json, { ok: true, removed: true });
+    assert.deepEqual((await s.call("GET", "/zk/shares", { token: owner.token })).json.given, []);
+
+    // Nothing about the position is in the database in the clear.
+    const rows = JSON.stringify([...s.store.database.prepare("SELECT * FROM zk_viewkeys").all()]);
+    assert.ok(!rows.includes(b64(vs)), "only the public half of a view key is stored");
+  } finally { s.close(); }
+});
+
+test("sharing: needs a session, a listed market and well-formed input", async () => {
+  const s = await setup();
+  try {
+    const owner = await s.login(), viewer = await s.login();
+    await s.call("POST", "/zk/viewkey", { token: viewer.token, body: { viewKey: b64(viewPublicKey(await viewKeysFor(5))) } });
+    const account = await s.putAccount(owner, { view: { market: "NotListed" } });
+    const body = { account, viewer: viewer.wallet, box: b64(new Uint8Array(96)) };
+    assert.equal((await s.call("POST", "/zk/share", { body })).status, 401);
+    assert.equal((await s.call("GET", "/zk/shares")).status, 401);
+    assert.equal(code(await s.call("POST", "/zk/share", { token: owner.token, body })), "unknown_market");
+    assert.equal(code(await s.call("POST", "/zk/share", { token: owner.token, body: { ...body, account: newAccount() } })), "unknown_account");
+    assert.equal(code(await s.call("POST", "/zk/viewkey", { token: owner.token, body: { viewKey: "short" } })), "invalid_view_key");
+    assert.equal(code(await s.call("POST", "/zk/viewkey", { token: owner.token, body: { viewKey: b64(new Uint8Array(33)) } })), "invalid_view_key");
+    assert.equal(code(await s.call("GET", "/zk/viewkey?wallet=nope", { token: owner.token })), "invalid_wallet");
+    assert.equal((await s.call("DELETE", "/zk/share", { token: owner.token })).status, 405);
+  } finally { s.close(); }
+});
+
+test("page: share form state and the share target check", () => {
+  let st = initialSocial();
+  assert.equal(st.shareAsk, null);
+  st = reduceSocial(st, { type: "ask-share", account: "A1" });
+  assert.equal(st.shareAsk, "A1");
+  st = reduceSocial(st, { type: "cancel-share" });
+  assert.equal(st.shareAsk, null);
+  st = reduceSocial(reduceSocial(st, { type: "ask-share", account: "A1" }), { type: "shared", account: "A1", viewer: "V1", at: 1 });
+  assert.equal(st.shareAsk, null);
+  assert.equal(sharedWith(st, "A1"), "V1");
+  st = reduceSocial(st, { type: "shared", account: "A1", viewer: "V2", at: 2 });
+  assert.equal(sharedWith(st, "A1"), "V2", "one viewer per position");
+  assert.equal(st.given.length, 1);
+  st = reduceSocial(st, { type: "unshared", account: "A1" });
+  assert.equal(sharedWith(st, "A1"), null);
+  const isAddr = (a) => a.length >= 32;
+  assert.deepEqual(parseShareTarget("  ", "Me", isAddr).ok, false);
+  assert.deepEqual(parseShareTarget("x", "Me", isAddr).ok, false);
+  const me = "M".repeat(40);
+  assert.equal(parseShareTarget(` ${me} `, me, isAddr).ok, false);
+  assert.deepEqual(parseShareTarget(` ${"V".repeat(40)} `, me, isAddr), { ok: true, viewer: "V".repeat(40) });
+});
+
+test("page client: sharing sends only the sealed box, never the position", async () => {
+  const sent = [];
+  const vk = new Uint8Array(32).fill(5);
+  const fakeFetch = async (url, init) => {
+    sent.push({ url, method: init?.method, body: init?.body });
+    if (url.endsWith("/auth/nonce")) return { status: 200, json: async () => ({ message: signInFor("OwnerW") }) };
+    if (url.endsWith("/auth/verify")) return { status: 200, json: async () => ({ token: "tok" }) };
+    if (url.includes("/zk/viewkey?wallet=")) return { status: 200, json: async () => ({ wallet: "V", viewKey: b64(vk) }) };
+    if (url.endsWith("/zk/shares")) return { status: 200, json: async () => ({ received: [{ account: "A", owner: "O", coin: "SOL", box: b64(new Uint8Array(96).fill(1)), sharedAt: 5 }, { account: 1 }], given: [{ account: "A2", viewer: "V2", sharedAt: 6 }] }) };
+    return { status: 200, json: async () => ({ ok: true, removed: true }) };
+  };
+  const api = createSocialApi({ base: "http://social.test", fetch: fakeFetch, sign: async () => new Uint8Array(64).fill(7) });
+  await api.signIn("OwnerW");
+  assert.deepEqual(await api.viewKeyOf("V"), vk);
+  const box = new Uint8Array(96).fill(9);
+  await api.share("A", "V", box);
+  assert.deepEqual(JSON.parse(sent.at(-1).body), { account: "A", viewer: "V", box: b64(box) });
+  assert.equal(await api.unshare("A"), true);
+  const sh = await api.shares();
+  assert.equal(sh.received.length, 1, "malformed rows are dropped");
+  assert.deepEqual(sh.received[0].box, new Uint8Array(96).fill(1));
+  assert.deepEqual(sh.given, [{ account: "A2", viewer: "V2", sharedAt: 6 }]);
 });

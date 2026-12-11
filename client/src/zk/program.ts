@@ -12,6 +12,9 @@ export const marketPda = (programId: PublicKey, id: number): PublicKey =>
   PublicKey.findProgramAddressSync([enc.encode("zkmarket"), u32le(id)], programId)[0];
 export const accountPda = (programId: PublicKey, market: PublicKey, owner: PublicKey, accountId: bigint | number): PublicKey =>
   PublicKey.findProgramAddressSync([enc.encode("zkacct"), market.toBuffer(), owner.toBuffer(), u64le(accountId)], programId)[0];
+/** The refresh delegate entry for one position account (`["zkrefresher", account]`). */
+export const refresherPda = (programId: PublicKey, account: PublicKey): PublicKey =>
+  PublicKey.findProgramAddressSync([enc.encode("zkrefresher"), account.toBuffer()], programId)[0];
 export const vaultPda = (programId: PublicKey, market: PublicKey): PublicKey =>
   PublicKey.findProgramAddressSync([enc.encode("zkvault"), market.toBuffer()], programId)[0];
 
@@ -64,6 +67,31 @@ export async function refreshIx(program: ZkProgram, p: Acct & { lo: bigint; hi: 
   const c = ctx(program, p);
   const ix = await program.methods.refresh(q(p.lo), q(p.hi), q(p.iProof), proofArg(p.proof))
     .accountsPartial({ owner: p.owner, market: c.market, account: c.account })
+    .remainingAccounts(rest(p.remaining)).instruction();
+  return [budget(), ix];
+}
+
+/** Owner only: lets `refresher` move this position's range (and nothing else). */
+export async function setRefresherIx(program: ZkProgram, p: Acct & { refresher: PublicKey }): Promise<TransactionInstruction[]> {
+  const c = ctx(program, p);
+  return [await program.methods.setRefresher(p.refresher)
+    .accountsPartial({ owner: p.owner, account: c.account, refresherEntry: refresherPda(program.programId, c.account!) })
+    .instruction()];
+}
+
+/** Owner only: removes the refresh delegate and returns its rent. */
+export async function clearRefresherIx(program: ZkProgram, p: Acct): Promise<TransactionInstruction[]> {
+  const c = ctx(program, p);
+  return [await program.methods.clearRefresher()
+    .accountsPartial({ owner: p.owner, refresherEntry: refresherPda(program.programId, c.account!) })
+    .instruction()];
+}
+
+/** Signed by the position's refresh delegate; `owner` and `accountId` name the position. Same proof as `refreshIx`. */
+export async function refreshDelegatedIx(program: ZkProgram, p: Acct & { refresher: PublicKey; lo: bigint; hi: bigint; iProof: bigint; proof: ProofBytes }): Promise<TransactionInstruction[]> {
+  const c = ctx(program, p);
+  const ix = await program.methods.refreshDelegated(q(p.lo), q(p.hi), q(p.iProof), proofArg(p.proof))
+    .accountsPartial({ refresher: p.refresher, market: c.market, account: c.account, refresherEntry: refresherPda(program.programId, c.account!) })
     .remainingAccounts(rest(p.remaining)).instruction();
   return [budget(), ix];
 }

@@ -338,38 +338,37 @@ pub mod ringside_zk_perps {
     /// the position's headroom plus that slack, so the funding that accrues between proving and landing
     /// (including other people's cranks) is budgeted and cannot spoil the proof.
     pub fn refresh(ctx: Context<Refresh>, lo: u128, hi: u128, i_proof: u128, proof: ZkProof) -> Result<()> {
-        let clock = Clock::get()?;
-        let m = &mut ctx.accounts.market;
-        let a = &mut ctx.accounts.account;
-        require!(a.status == Status::Open, ZkError::WrongStatus);
-        let mark = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?.q64;
-        require!(range_on_grid(&a.range_widths_bps, lo, hi, mark), ZkError::BadRange);
-        accrue_funding(m, clock.unix_timestamp)?;
-        let slack = refresh_slack(m.max_rate_per_hour, a.refresh_slack_secs);
-        require!(i_proof <= m.funding_index && m.funding_index - i_proof <= slack, ZkError::ProofIndexOutOfSlack);
-        let inputs = inputs::refresh_inputs(&inputs::RefreshPublic {
-            commitment: a.commitment,
-            c: a.collateral,
-            e: a.entry_q64,
-            i_snap: a.funding_snapshot,
-            i_now: i_proof,
-            fmax: fmax_for(m.max_rate_per_hour, a.range_lifetime_secs).checked_add(slack).ok_or(ZkError::Overflow)?,
-            lo,
-            hi,
-            maint_bps: a.maint_bps,
-            account: &a.key(),
-            owner: &ctx.accounts.owner.key(),
-            seq: a.seq,
-            params_version: a.params_version,
-        });
-        verify(&vk::REFRESH_VK, &proof, &inputs)?;
-        a.seq = a.seq.checked_add(1).ok_or(ZkError::Overflow)?;
-        a.lo = lo;
-        a.hi = hi;
-        a.range_expiry = clock.unix_timestamp.checked_add(a.range_lifetime_secs).ok_or(ZkError::Overflow)?;
-        a.out_of_range_since = 0;
-        a.oor_price_slot = 0;
+        let key = ctx.accounts.account.key();
+        do_refresh(&mut ctx.accounts.market, &mut ctx.accounts.account, key, ctx.remaining_accounts, lo, hi, i_proof, &proof)
+    }
+
+    /// Owner only: lets `refresher` move this position's range with `refresh_delegated`, for example a
+    /// keeper that refreshes while the owner is offline. One delegate per position; call again to replace it
+    /// after `clear_refresher`. The delegate gets no other power over the position.
+    pub fn set_refresher(ctx: Context<SetRefresher>, refresher: Pubkey) -> Result<()> {
+        let a = &ctx.accounts.account;
+        require!(refresher != a.owner, ZkError::RefresherIsOwner);
+        require!(matches!(a.status, Status::PendingOpen | Status::Open), ZkError::WrongStatus);
+        let r = &mut ctx.accounts.refresher_entry;
+        r.account = a.key();
+        r.owner = a.owner;
+        r.refresher = refresher;
+        r.commitment = a.commitment;
+        r.bump = ctx.bumps.refresher_entry;
         Ok(())
+    }
+
+    /// Owner only: removes the delegate and returns the rent. Works after the position is closed too.
+    pub fn clear_refresher(_ctx: Context<ClearRefresher>) -> Result<()> {
+        Ok(())
+    }
+
+    /// The position's refresh delegate only: the same as `refresh`. The proof still binds the position's
+    /// owner, account, `seq` and terms, so it is exactly the proof the owner would have sent.
+    pub fn refresh_delegated(ctx: Context<RefreshDelegated>, lo: u128, hi: u128, i_proof: u128, proof: ZkProof) -> Result<()> {
+        require!(ctx.accounts.refresher_entry.commitment == ctx.accounts.account.commitment, ZkError::RefresherStale);
+        let key = ctx.accounts.account.key();
+        do_refresh(&mut ctx.accounts.market, &mut ctx.accounts.account, key, ctx.remaining_accounts, lo, hi, i_proof, &proof)
     }
 
     /// Owner only: asks to close. A keeper fills it after the fill delay at the then-current mark.
@@ -699,6 +698,51 @@ pub struct Refresh<'info> {
 }
 
 #[derive(Accounts)]
+pub struct SetRefresher<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(
+        has_one = owner,
+        seeds = [ZK_ACCOUNT_SEED, account.market.as_ref(), owner.key().as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+    #[account(
+        init, payer = owner, space = 8 + ZkRefresher::INIT_SPACE,
+        seeds = [ZK_REFRESHER_SEED, account.key().as_ref()], bump
+    )]
+    pub refresher_entry: Account<'info, ZkRefresher>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct ClearRefresher<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(
+        mut, close = owner, has_one = owner,
+        seeds = [ZK_REFRESHER_SEED, refresher_entry.account.as_ref()], bump = refresher_entry.bump
+    )]
+    pub refresher_entry: Account<'info, ZkRefresher>,
+}
+
+#[derive(Accounts)]
+pub struct RefreshDelegated<'info> {
+    pub refresher: Signer<'info>,
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+    #[account(
+        has_one = refresher, has_one = account,
+        seeds = [ZK_REFRESHER_SEED, account.key().as_ref()], bump = refresher_entry.bump
+    )]
+    pub refresher_entry: Account<'info, ZkRefresher>,
+}
+
+#[derive(Accounts)]
 pub struct RequestClose<'info> {
     pub owner: Signer<'info>,
     #[account(seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
@@ -788,6 +832,50 @@ pub struct Settle<'info> {
     #[account(mut, token::mint = market.usdc_mint, token::authority = account.owner)]
     pub dest: Box<Account<'info, TokenAccount>>,
     pub token_program: Program<'info, Token>,
+}
+
+/// The body of `refresh` and `refresh_delegated`. Proof inputs bind `a.owner`, which the callers have
+/// already tied to the signer (owner) or to the delegate entry (delegate).
+fn do_refresh(
+    m: &mut ZkMarket,
+    a: &mut ZkAccount,
+    account_key: Pubkey,
+    remaining: &[AccountInfo],
+    lo: u128,
+    hi: u128,
+    i_proof: u128,
+    proof: &ZkProof,
+) -> Result<()> {
+    let clock = Clock::get()?;
+    require!(a.status == Status::Open, ZkError::WrongStatus);
+    let mark = current_mark(m, remaining, clock.slot, clock.unix_timestamp)?.q64;
+    require!(range_on_grid(&a.range_widths_bps, lo, hi, mark), ZkError::BadRange);
+    accrue_funding(m, clock.unix_timestamp)?;
+    let slack = refresh_slack(m.max_rate_per_hour, a.refresh_slack_secs);
+    require!(i_proof <= m.funding_index && m.funding_index - i_proof <= slack, ZkError::ProofIndexOutOfSlack);
+    let inputs = inputs::refresh_inputs(&inputs::RefreshPublic {
+        commitment: a.commitment,
+        c: a.collateral,
+        e: a.entry_q64,
+        i_snap: a.funding_snapshot,
+        i_now: i_proof,
+        fmax: fmax_for(m.max_rate_per_hour, a.range_lifetime_secs).checked_add(slack).ok_or(ZkError::Overflow)?,
+        lo,
+        hi,
+        maint_bps: a.maint_bps,
+        account: &account_key,
+        owner: &a.owner,
+        seq: a.seq,
+        params_version: a.params_version,
+    });
+    verify(&vk::REFRESH_VK, proof, &inputs)?;
+    a.seq = a.seq.checked_add(1).ok_or(ZkError::Overflow)?;
+    a.lo = lo;
+    a.hi = hi;
+    a.range_expiry = clock.unix_timestamp.checked_add(a.range_lifetime_secs).ok_or(ZkError::Overflow)?;
+    a.out_of_range_since = 0;
+    a.oor_price_slot = 0;
+    Ok(())
 }
 
 fn emit_private_ok(market: Pubkey, m: &ZkMarket) {
