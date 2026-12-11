@@ -53,6 +53,9 @@ export interface MarketView {
   rangeLifetimeSecs: number;
   /** Funding rate ceiling per hour: with the range lifetime it fixes the proofs' funding headroom Fmax. */
   maxRatePerHour: bigint;
+  /** Positions open in this market now, and the count the market calls private enough (the privacy meter). Unset on an older read. */
+  openAccounts?: number;
+  minPrivatePositions?: number;
 }
 
 export interface Position {
