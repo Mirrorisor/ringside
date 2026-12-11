@@ -337,7 +337,8 @@ pub mod ringside_zk_perps {
     /// the position's headroom plus that slack, so the funding that accrues between proving and landing
     /// (including other people's cranks) is budgeted and cannot spoil the proof.
     pub fn refresh(ctx: Context<Refresh>, lo: u128, hi: u128, i_proof: u128, proof: ZkProof) -> Result<()> {
-        do_refresh(&mut ctx.accounts.market, &mut ctx.accounts.account, ctx.remaining_accounts, lo, hi, i_proof, &proof)
+        let key = ctx.accounts.account.key();
+        do_refresh(&mut ctx.accounts.market, &mut ctx.accounts.account, key, ctx.remaining_accounts, lo, hi, i_proof, &proof)
     }
 
     /// Owner only: lets `refresher` move this position's range with `refresh_delegated`, for example a
@@ -365,7 +366,8 @@ pub mod ringside_zk_perps {
     /// owner, account, `seq` and terms, so it is exactly the proof the owner would have sent.
     pub fn refresh_delegated(ctx: Context<RefreshDelegated>, lo: u128, hi: u128, i_proof: u128, proof: ZkProof) -> Result<()> {
         require!(ctx.accounts.refresher_entry.commitment == ctx.accounts.account.commitment, ZkError::RefresherStale);
-        do_refresh(&mut ctx.accounts.market, &mut ctx.accounts.account, ctx.remaining_accounts, lo, hi, i_proof, &proof)
+        let key = ctx.accounts.account.key();
+        do_refresh(&mut ctx.accounts.market, &mut ctx.accounts.account, key, ctx.remaining_accounts, lo, hi, i_proof, &proof)
     }
 
     /// Owner only: asks to close. A keeper fills it after the fill delay at the then-current mark.
@@ -829,10 +831,11 @@ pub struct Settle<'info> {
 
 /// The body of `refresh` and `refresh_delegated`. Proof inputs bind `a.owner`, which the callers have
 /// already tied to the signer (owner) or to the delegate entry (delegate).
-fn do_refresh<'info>(
-    m: &mut Account<'info, ZkMarket>,
-    a: &mut Account<'info, ZkAccount>,
-    remaining: &[AccountInfo<'info>],
+fn do_refresh(
+    m: &mut ZkMarket,
+    a: &mut ZkAccount,
+    account_key: Pubkey,
+    remaining: &[AccountInfo],
     lo: u128,
     hi: u128,
     i_proof: u128,
@@ -855,7 +858,7 @@ fn do_refresh<'info>(
         lo,
         hi,
         maint_bps: a.maint_bps,
-        account: &a.key(),
+        account: &account_key,
         owner: &a.owner,
         seq: a.seq,
         params_version: a.params_version,
