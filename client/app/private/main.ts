@@ -359,6 +359,7 @@ async function doReclaim(account: string) {
 // `doReveal`, which only the in-page confirm button calls.
 const socialApi = createSocialApi({
   base: socialBase,
+  domain: location.host, // the sign-in text must name this page's own host
   sign: async (message) => {
     if (!external) throw new Error("Connect a wallet first.");
     const [{ signature }] = await external.wallet.features["solana:signMessage"].signMessage({ account: external.account, message: new TextEncoder().encode(message) });
