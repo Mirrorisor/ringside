@@ -24,19 +24,7 @@ async fn ts(env: &mut Env) -> i64 {
 }
 
 fn init_with(env: &Env, params: MarketParams) -> Instruction {
-    Instruction {
-        program_id: zk::ID,
-        accounts: zk::accounts::InitMarket {
-            authority: env.authority.pubkey(),
-            market: env.market,
-            usdc_mint: mint_key(),
-            vault: env.vault,
-            token_program: spl_token::ID,
-            system_program: system_program::ID,
-        }
-        .to_account_metas(None),
-        data: zk::instruction::InitMarket { id: TEST_MARKET_ID, params }.data(),
-    }
+    env.init_ix_with(TEST_MARKET_ID, params, env.authority.pubkey(), env.authority.pubkey())
 }
 
 async fn set_params(env: &mut Env, p: MarketParams) -> Result<(), BanksClientError> {

@@ -586,6 +586,16 @@ pub mod ringside_zk_perps {
 pub struct InitMarket<'info> {
     #[account(mut)]
     pub authority: Signer<'info>,
+    /// The program's upgrade authority. It co-signs every new market, so nobody else can take a market id
+    /// (the market address depends on the id alone). It may be the same key as `authority`.
+    pub admin: Signer<'info>,
+    /// This program's ProgramData account, which the upgradeable loader keeps at the PDA of the program id
+    /// and which names the upgrade authority. If it names anyone but `admin`, the whole instruction fails and no market is created.
+    #[account(
+        seeds = [crate::ID.as_ref()], bump, seeds::program = anchor_lang::solana_program::bpf_loader_upgradeable::ID,
+        constraint = program_data.upgrade_authority_address == Some(admin.key()) @ ZkError::NotUpgradeAuthority
+    )]
+    pub program_data: Account<'info, ProgramData>,
     #[account(init, payer = authority, space = 8 + ZkMarket::INIT_SPACE, seeds = [ZK_MARKET_SEED, &id.to_le_bytes()], bump)]
     pub market: Account<'info, ZkMarket>,
     pub usdc_mint: Account<'info, Mint>,

@@ -51,19 +51,73 @@ async fn open_proof_replayed_on_a_second_market() {
 
 /// Builds the init_market instruction for another market id (env.market / env.vault must already point at it).
 fn init_ix_for(env: &Env, id: u32) -> solana_sdk::instruction::Instruction {
-    solana_sdk::instruction::Instruction {
-        program_id: zk::ID,
-        accounts: zk::accounts::InitMarket {
-            authority: env.authority.pubkey(),
-            market: env.market,
-            usdc_mint: mint_key(),
-            vault: env.vault,
-            token_program: spl_token::ID,
-            system_program: system_program::ID,
+    env.init_ix_with(id, test_params(), env.authority.pubkey(), env.authority.pubkey())
+}
+
+/// Points env at market `id` and returns its (market, vault).
+fn point_at(env: &mut Env, id: u32) -> (Pubkey, Pubkey) {
+    let (market, _) = Pubkey::find_program_address(&[b"zkmarket", &id.to_le_bytes()], &zk::ID);
+    let (vault, _) = Pubkey::find_program_address(&[b"zkvault", market.as_ref()], &zk::ID);
+    env.market = market;
+    env.vault = vault;
+    (market, vault)
+}
+
+/// Gives `key` 10 SOL so a failure below is the program's refusal, not a payer that cannot cover rent.
+fn fund(env: &mut Env, key: &Pubkey) {
+    env.ctx.set_account(key, &solana_sdk::account::AccountSharedData::new(10_000_000_000, 0, &solana_sdk::system_program::ID));
+}
+
+#[tokio::test]
+async fn market_id_squatted_by_someone_who_is_not_the_upgrade_authority() {
+    let mut env = setup().await;
+    point_at(&mut env, 2);
+    let squatter = Keypair::new();
+    fund(&mut env, &squatter.pubkey()); // a real squatter can pay rent; the refusal must not depend on being broke
+    let payer = env.ctx.payer.insecure_clone();
+    let ix = env.init_ix_with(2, test_params(), payer.pubkey(), squatter.pubkey());
+    let e = env.send(&[ix], &[&squatter]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::NotUpgradeAuthority));
+    assert!(env.ctx.banks_client.get_account(env.market).await.unwrap().is_none(), "market id 2 is still free");
+
+    // Signing as admin with the squatter's own key named as the market authority is refused the same way.
+    let ix = env.init_ix_with(2, test_params(), squatter.pubkey(), squatter.pubkey());
+    let e = env.send(&[ix], &[&squatter]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::NotUpgradeAuthority));
+
+    // The upgrade authority can co-sign a market whose authority is another key (the devnet split: deploy wallet + market authority).
+    let ix = env.init_ix_with(2, test_params(), payer.pubkey(), env.authority.pubkey());
+    let a = env.authority.insecure_clone();
+    env.send(&[ix], &[&a]).await.unwrap();
+    assert_eq!(env.market().await.authority, payer.pubkey());
+}
+
+#[tokio::test]
+async fn market_cannot_be_created_once_the_program_is_frozen() {
+    let mut env = setup().await;
+    env.ctx.set_account(&program_data_of(&zk::ID), &solana_sdk::account::AccountSharedData::from(program_data_account(None)));
+    let ix = env.init_ix();
+    let a = env.authority.insecure_clone();
+    let e = env.send(&[ix], &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::NotUpgradeAuthority));
+}
+
+#[tokio::test]
+async fn market_created_with_another_programs_program_data() {
+    let mut env = setup().await;
+    // A ProgramData account at another program's address naming the attacker is not this program's.
+    let attacker = Keypair::new();
+    fund(&mut env, &attacker.pubkey());
+    let other = Pubkey::new_unique();
+    env.ctx.set_account(&program_data_of(&other), &solana_sdk::account::AccountSharedData::from(program_data_account(Some(attacker.pubkey()))));
+    let mut ix = env.init_ix_with(zk::testing::TEST_MARKET_ID, test_params(), attacker.pubkey(), attacker.pubkey());
+    for m in ix.accounts.iter_mut() {
+        if m.pubkey == program_data_of(&zk::ID) {
+            m.pubkey = program_data_of(&other);
         }
-        .to_account_metas(None),
-        data: zk::instruction::InitMarket { id, params: test_params() }.data(),
     }
+    let e = env.send(&[ix], &[&attacker]).await.unwrap_err();
+    assert_eq!(custom_err(e), anchor_lang::error::ErrorCode::ConstraintSeeds as u32);
 }
 
 #[tokio::test]

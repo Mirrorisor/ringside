@@ -3,7 +3,7 @@
 // or import { startLocalnet } and call `await net.stop()` (also stops on exit / SIGINT / SIGTERM / uncaught error).
 // Loads the devnet-feature .so (build: anchor build -p ringside_zk_perps -- --features devnet) at the dev program id.
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,9 +34,11 @@ export async function startLocalnet({ rpcPort = 18899 + Math.floor(Math.random()
   const programId = programIdFromKeypair();
   const ledger = mkdtempSync(path.join(tmpdir(), "zk-ledger-"));
   const url = `http://127.0.0.1:${rpcPort}`;
+  // Loaded as an upgradeable program so it has a ProgramData account: init_market must be co-signed by its upgrade authority (`admin`).
+  const admin = Keypair.generate();
   const args = [
     "--reset", "--quiet", "--ledger", ledger, "--rpc-port", String(rpcPort), "--faucet-port", String(rpcPort + 2),
-    "--bind-address", "127.0.0.1", "--bpf-program", programId.toBase58(), so,
+    "--bind-address", "127.0.0.1", "--upgradeable-program", programId.toBase58(), so, admin.publicKey.toBase58(),
   ];
   const proc = spawn(findBin("solana-test-validator"), args, { stdio: quiet ? "ignore" : "inherit", detached: true });
   let stopped = false;
@@ -72,7 +74,7 @@ export async function startLocalnet({ rpcPort = 18899 + Math.floor(Math.random()
       await sleep(500);
     }
   } catch (e) { await stop(); throw e; }
-  return { url, programId, ledger, stop };
+  return { url, programId, ledger, stop, admin };
 }
 
 /** Airdrops SOL and returns the keypair. */
@@ -100,6 +102,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const cmd = process.argv[2];
   if (cmd !== "start") { console.error("usage: node scripts/zk-localnet.mjs start"); process.exit(2); }
   const net = await startLocalnet({ rpcPort: 8899, quiet: false });
+  // The upgrade authority must co-sign init_market (zk-devnet-init.mjs --admin-keypair). Kept in the throwaway ledger dir, removed on stop.
+  const adminFile = path.join(net.ledger, "upgrade-authority.json");
+  writeFileSync(adminFile, JSON.stringify(Array.from(net.admin.secretKey)), { mode: 0o600 });
   console.log(`zk localnet up: ${net.url} program ${net.programId.toBase58()} (Ctrl-C to stop)`);
+  console.log(`upgrade authority keypair (pass as --admin-keypair): ${adminFile}`);
   await new Promise(() => {});
 }

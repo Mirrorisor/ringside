@@ -85,7 +85,7 @@ async function main() {
   const { url, programId } = net;
   const cleanup = async () => { await terminateProver(); await net.stop(); };
   try {
-    await run(url, programId);
+    await run(url, programId, net.admin);
   } finally {
     globalThis.fetch = realFetch;
     for (const k of Object.keys(logs)) console[k] = logs[k];
@@ -93,7 +93,7 @@ async function main() {
   }
 }
 
-async function run(url, programId) {
+async function run(url, programId, admin) {
   const conn = new Connection(url, { commitment: "confirmed", fetch: capFetch });
   const send = async (ixs, signers) => {
     try { return await sendAndConfirmTransaction(conn, new Transaction().add(...ixs), signers, { commitment: "confirmed" }); }
@@ -128,9 +128,11 @@ async function run(url, programId) {
     keeperReward: bn(1_000_000), forfeitPenaltyBps: 1000, minPrivatePositions: 5, oiInsuranceMultBps: 50_000, refreshSlackSecs: bn(120),
     openWindowSlots: bn(300),
   };
+  // init_market is co-signed by the program's upgrade authority (the validator loads the program with `admin` as that authority).
+  const programData = PublicKey.findProgramAddressSync([programId.toBuffer()], new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111"))[0];
   await authProg.methods.initMarket(MID, params).accountsPartial({
-    authority: authority.publicKey, market, usdcMint: mint, vault: vaultPda(programId, market), tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
-  }).signers([authority]).rpc();
+    authority: authority.publicKey, admin: admin.publicKey, programData, market, usdcMint: mint, vault: vaultPda(programId, market), tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
+  }).signers([authority, admin]).rpc();
   await authProg.methods.lpDeposit(bn(100_000_000_000)).accountsPartial({
     depositor: authority.publicKey, market, vault: vaultPda(programId, market), depositorUsdc: atas.get(authority.publicKey.toBase58()), tokenProgram: TOKEN_PROGRAM_ID,
   }).signers([authority]).rpc();
