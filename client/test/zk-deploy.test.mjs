@@ -107,9 +107,9 @@ test("item 14: dead-market policy holds until liable_accounts is 0, and says ope
 test("item 14: the faucet key file rule is the same in the Part 1 keeper step and in Part 3 (mounted unconditionally)", () => {
   const d = read("docs/zk-devnet.md");
   const s7 = section(d, "### 7. Keeper and mark-bot", "### 8. Build and serve");
-  assert.match(s7, /mounts `\/opt\/ringside\/zk-faucet\.json` into `zk-keeper` on every start, whether or not the faucet is on/);
-  assert.match(s7, /The faucet is optional; its key file is not/);
-  assert.match(s7, /before every start of `zk-keeper`, including the first one/);
+  assert.match(s7, /mounts `\/opt\/ringside\/zk-faucet\.json` into the separate `zk-faucet` service on every start of it, whether or not `ZK_FAUCET=1`/);
+  assert.match(s7, /The faucet is optional; its key file is not, once you start `zk-faucet`/);
+  assert.match(s7, /must exist before `zk-faucet` is ever started/);
   assert.match(section(d, "### P3.5", "### P3.6"), /unconditionally/);
   assert.match(read("deploy/docker-compose.yml"), /- \/opt\/ringside\/zk-faucet\.json:\/run\/zk\/faucet\.json:ro/);
 });

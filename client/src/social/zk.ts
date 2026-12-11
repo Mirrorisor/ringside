@@ -5,9 +5,22 @@
  *   POST /zk/prefs {showPnl}               -> {showPnl}                     whether closed-trade PnL is shown publicly
  *   POST /zk/reveal {account, posSecret, side, N, salt, signature}
  *                                          -> {ok, position}                makes ONE position public, permanently (no delete)
- *   POST /zk/thesis {coin, text, target?, invalidation?, account?}  -> {ok, id}
+ *   POST /zk/thesis {coin, text, target?, invalidation?, account? | sealed?}  -> {ok, id}   coin must be a listed market's (ZK_MARKETS)
+ *        sealed: {account, hash}            backs the thesis with one of the author's PRIVATE open positions; hash = sealHash(account, side, nonce)
+ *   POST /zk/thesis/prove {id, side, nonce, posSecret, N, salt}
+ *                                          -> {ok, side}                    after the sealed position closed: opens the seal, shows its side
  *   GET  /zk/public?market=SOL             -> {positions, theses}           open to anyone; newest first
- *   GET  /zk/markets                       -> {markets}                     open to anyone; exactly ZK_MARKETS: id, coin, address, params, mark freshness (cached 10 s)
+ *   GET  /zk/markets                       -> {markets}                     open to anyone; exactly ZK_MARKETS: id, coin, address, params, mark freshness,
+ *                                                                           privacy meter (open positions vs the market's minimum) (cached 10 s)
+ *   POST /zk/viewkey {viewKey}             -> {ok}                          publishes the wallet's view key (32 bytes, base64; see src/zk/share.ts)
+ *   GET  /zk/viewkey?wallet=W              -> {wallet, viewKey}             viewKey null when W has none
+ *   POST /zk/share {account, viewer, box}  -> {ok}                          one viewer per position; sharing again replaces the earlier one
+ *   POST /zk/unshare {account}             -> {ok, removed}
+ *   GET  /zk/shares                        -> {received, given}             own only: boxes shared with me, and who I shared with
+ *
+ * Private sharing never sends a secret to this server: `box` is sealed on the owner's device to the viewer's view key and stored verbatim. The
+ * server checks that the sharer owns the position on chain, that the market is listed and that the viewer published a view key, and it lists a
+ * box only to its viewer and only while the account still holds the commitment it was shared under.
  *
  * The reveal is the one place a position's secret, side, N and salt reach a server (a trader's explicit, signed choice). It cannot be forged:
  *   1. `signature` must be the session wallet's ed25519 signature over the exact message
@@ -15,14 +28,18 @@
  *      so a signature made for another account, another owner or another wallet fails;
  *   2. the on-chain `ZkAccount.owner` must equal that wallet;
  *   3. Poseidon4(posSecret, side, N, salt) must equal the on-chain commitment.
+ * Thesis proofs (src/zk/thesisseal.ts): a sealed thesis shows only that the author held a live position in that market when posting. The side is
+ * proved later, only once the position has closed (when it follows from the public settle anyway): the seal's hash must match, and the opening
+ * must match the commitment the account held at posting. The opening is checked and dropped, as in a reveal.
  * Only account, owner, market, side, N, entry, tier and time are stored. The secret and the salt are verified and dropped: never stored, never logged,
  * never echoed (every error here has a fixed message; no parsing step puts request values into an error).
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { HttpError, bad } from "./errors.js";
 import { revealMessage } from "../zk/revealmsg.js";
+import { HASH_HEX, NONCE_HEX, sealHash } from "../zk/thesisseal.js";
 import { decodeSignature, isWallet, verifyEd25519 } from "./siws.js";
-import type { SocialStore, ZkPosition } from "./store.js";
+import type { SocialStore, ZkPosition, ZkShare } from "./store.js";
 
 export const MAX_THESIS_CHARS = 500;
 export const FEED_POSITIONS = 50;
@@ -61,13 +78,38 @@ export interface ZkMarketInfo {
   maxLev: number; maintBps: number; bandBps: number; graceSlots: bigint; maxMarkAgeSlots: bigint;
   rangeWidthsBps: number[]; maxNotional: bigint; tiers: bigint[]; openFee: bigint; closeFee: bigint;
   markQ64: bigint; markSlot: bigint; currentSlot: bigint;
+  /** Positions open in the market now (`open_accounts`: Open or PendingClose) and the count the market calls private enough (`min_private_positions`). */
+  openAccounts?: number; minPrivatePositions?: number;
 }
 /** `null` from the reader means no such market (or not owned by the ZK program). */
 export type FetchZkMarket = (address: string) => Promise<ZkMarketInfo | null>;
 const MARKETS_TTL_MS = 10_000;
+/** Shares one wallet may hold at once (one per position). */
+export const MAX_SHARES_PER_OWNER = 50;
+const SHARES_LIST = 100;
+const VIEW_KEY_BYTES = 32;
+const SHARE_BOX_BYTES = 96; // src/zk/share.ts SHARE_BOX_LEN
+const B64 = /^[A-Za-z0-9+/]{1,200}={0,2}$/;
+/** Strict base64 of exactly `len` bytes, or null. */
+function b64Bytes(v: unknown, len: number): string | null {
+  if (typeof v !== "string" || !B64.test(v)) return null;
+  const buf = Buffer.from(v, "base64");
+  if (buf.length !== len || buf.toString("base64") !== v) return null;
+  return v;
+}
 const SLOT_SECS = 0.4;
 
 export { revealMessage };
+
+/**
+ * The privacy meter of a market: how many positions are open in it, and whether that reaches the market's own `min_private_positions`. Each open
+ * position hides among the others (side and size are private), so fewer open positions means a new one is easier to tell apart. Counts only, from
+ * the market account: nothing about any one position. `null` when the reader gave no counts.
+ */
+export function privacyMeter(openAccounts: number | undefined, minPrivatePositions: number | undefined): { openPositions: number; minPrivate: number; enough: boolean } | null {
+  if (!Number.isSafeInteger(openAccounts) || !Number.isSafeInteger(minPrivatePositions) || openAccounts! < 0 || minPrivatePositions! < 0) return null;
+  return { openPositions: openAccounts!, minPrivate: minPrivatePositions!, enough: openAccounts! >= minPrivatePositions! };
+}
 
 /** Quanto PnL in micro-USDC, as the program's `pnl`: side 0 long, 1 short; N x (M - E) / E truncating toward zero. */
 export function quantoPnl(side: number, N: bigint, entryQ64: bigint, markQ64: bigint): bigint {
@@ -114,6 +156,8 @@ export interface ZkSocial {
 /** `markets`: the markets this server accepts, market account address -> coin label (ZK_MARKETS). Any other market's accounts are rejected and never listed. */
 export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkAccount; fetchZkMarket?: FetchZkMarket; markets: ReadonlyMap<string, string>; now: () => number }): ZkSocial {
   const { store, now, markets } = o;
+  /** The coins of the listed markets (ZK_MARKETS labels, upper case): a thesis may only be about one of these. */
+  const listedCoins = new Set([...markets.values()].map((c) => c.toUpperCase()));
 
   /** Chain read with a safe failure: a generic 502 (the detail goes to the log, never the request). */
   async function readChain(account: string): Promise<ZkAccountView | null> {
@@ -180,8 +224,9 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
 
   async function thesis(ctx: ZkRouteCtx) {
     const b = await ctx.readJson();
-    onlyKeys(b, ["coin", "text", "target", "invalidation", "account"], "invalid_thesis");
+    onlyKeys(b, ["coin", "text", "target", "invalidation", "account", "sealed"], "invalid_thesis");
     const coin = normCoin(b.coin, "invalid_thesis");
+    if (!listedCoins.has(coin)) throw bad("unknown_market", "That market is not one Ringside lists.");
     if (typeof b.text !== "string") throw bad("invalid_thesis", `A thesis is 1 to ${MAX_THESIS_CHARS} characters.`);
     const text = clean(b.text);
     if (!text || cpLen(text) > MAX_THESIS_CHARS) throw bad("invalid_thesis", `A thesis is 1 to ${MAX_THESIS_CHARS} characters.`);
@@ -202,11 +247,54 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
       if (pos.coin !== coin) throw bad("coin_mismatch", "The thesis market must match the position's market.");
       account = pos.account; commitment = pos.commitment;
     }
+    let sealed: { account: string; commitment: string; hash: string } | null = null;
+    if (b.sealed !== undefined) {
+      if (account !== null) throw bad("invalid_thesis", "Cite a public position or back the thesis with a private one, not both.");
+      const sb = b.sealed as Record<string, unknown> | null;
+      if (!sb || typeof sb !== "object" || Array.isArray(sb)) throw bad("invalid_thesis", "Invalid sealed position.");
+      onlyKeys(sb, ["account", "hash"], "invalid_thesis");
+      if (!isWallet(sb.account) || typeof sb.hash !== "string" || !HASH_HEX.test(sb.hash)) throw bad("invalid_thesis", "Invalid sealed position.");
+      // A live position of the author's, in this thesis's market, as the chain holds it now.
+      const v = await readChain(sb.account);
+      if (!v || v.owner !== ctx.me) throw bad("not_your_position", "You can only back a thesis with a position of yours.");
+      const vcoin = markets.get(v.market);
+      if (vcoin === undefined || vcoin.toUpperCase() !== coin) throw bad("coin_mismatch", "The thesis market must match the position's market.");
+      if (v.status !== "open" || v.entryQ64 <= 0n) throw bad("not_open", "Only an open position can back a thesis.");
+      sealed = { account: sb.account, commitment: hexOf(v.commitment), hash: sb.hash };
+    }
     // Spam limits: a thesis needs a public position behind it, and a wallet posts at most THESES_PER_DAY a day.
-    if (store.countZkPositionsByOwner(ctx.me) < 1) throw new HttpError(403, "no_public_position", "Make a position public before posting a thesis.");
+    // A thesis backed by a live sealed position has an on-chain position behind it too, without making anything public.
+    if (!sealed && store.countZkPositionsByOwner(ctx.me) < 1) throw new HttpError(403, "no_public_position", "Make a position public, or back the thesis with one of your open positions, before posting.");
     if (store.countZkThesesSince(ctx.me, now() - DAY_MS) >= THESES_PER_DAY) throw new HttpError(429, "thesis_limit", `You can post ${THESES_PER_DAY} theses a day. Try again later.`);
-    const id = store.addZkThesis({ wallet: ctx.me, coin, text, target, invalidation, account, createdAt: now(), commitment });
+    const id = store.addZkThesis({ wallet: ctx.me, coin, text, target, invalidation, account, createdAt: now(), commitment, sealedAccount: sealed?.account ?? null, sealedCommitment: sealed?.commitment ?? null, sealedHash: sealed?.hash ?? null });
     ctx.send(200, { ok: true, id });
+  }
+
+  async function proveThesis(ctx: ZkRouteCtx) {
+    const b = await ctx.readJson();
+    onlyKeys(b, ["id", "side", "nonce", "posSecret", "N", "salt"], "invalid_proof");
+    if (typeof b.id !== "number" || !Number.isSafeInteger(b.id) || b.id < 1) throw bad("invalid_proof", "Invalid proof.");
+    if (b.side !== 0 && b.side !== 1) throw bad("invalid_proof", "Invalid proof.");
+    if (typeof b.nonce !== "string" || !NONCE_HEX.test(b.nonce)) throw bad("invalid_proof", "Invalid proof.");
+    const posSecret = bigField(b.posSecret, "invalid_proof"), salt = bigField(b.salt, "invalid_proof"), N = bigField(b.N, "invalid_proof");
+    if (posSecret >= FIELD_P || salt >= FIELD_P || N < 1n || N > U64_MAX) throw bad("invalid_proof", "Invalid proof.");
+    const side = b.side as 0 | 1;
+    const t = store.getZkThesis(b.id);
+    if (!t || t.wallet !== ctx.me || !t.sealedAccount || !t.sealedHash || !t.sealedCommitment) throw new HttpError(404, "no_sealed_thesis", "No sealed thesis of yours with that id.");
+    if (t.provedSide !== null && t.provedSide !== undefined) throw new HttpError(409, "already_proved", "That thesis is already proved.");
+    // 1. The side is the one sealed at posting. Cheap, so before any RPC read.
+    if (sealHash(t.sealedAccount, side, b.nonce) !== t.sealedHash) throw bad("seal_mismatch", "That side does not match the sealed thesis.");
+    // 2. The same position is still on chain, and it has closed: the side is only shown once the trade is over.
+    const v = await readChain(t.sealedAccount);
+    if (!v || hexOf(v.commitment) !== t.sealedCommitment) throw new HttpError(409, "position_gone", "The sealed position is no longer on chain, so the thesis cannot be proved.");
+    if (v.status !== "closed" && v.status !== "forfeited" && v.status !== "done") throw new HttpError(409, "still_open", "The side is only shown after the position closes.");
+    // 3. The side is the position's real side: the opening matches the commitment it held at posting.
+    const { commitment } = await import("../zk/commit.js");
+    let cm: bigint;
+    try { cm = await commitment(posSecret, side, N, salt); } catch { throw new HttpError(500, "internal_error", "Internal error."); }
+    if (cm.toString(16).padStart(64, "0") !== t.sealedCommitment) throw bad("opening_mismatch", "That opening does not match the sealed position.");
+    if (!store.setZkThesisProved(t.id, side, now())) throw new HttpError(409, "already_proved", "That thesis is already proved.");
+    ctx.send(200, { ok: true, side });
   }
 
   async function prefs(ctx: ZkRouteCtx) {
@@ -245,14 +333,18 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
       const show = showPnl(r.owner);
       return { ...base, status: v.status, pnlHidden: !show, ...(show && v.closeMarkQ64 > 0n ? { closedPnl: quantoPnl(r.side, N, E, v.closeMarkQ64).toString() } : {}) };
     }
-    const theses = store.listZkTheses(coin, FEED_THESES);
+    // Only theses about a listed market: one posted before a market was delisted is hidden, as its positions are.
+    const theses = store.listZkTheses(coin, FEED_THESES).filter((t) => listedCoins.has(t.coin.toUpperCase()));
     const cited = new Map<string, ZkAccountView | null | undefined>();
     const accts = [...new Set(theses.map((t) => t.account).filter((a): a is string => !!a))];
     for (let i = 0; i < accts.length; i += FETCH_BATCH) {
       await Promise.all(accts.slice(i, i + FETCH_BATCH).map(async (a) => { cited.set(a, await viewOf(a).catch(() => undefined)); }));
     }
     // A thesis stays, but its citation is hidden unless the cited account still holds the commitment that was public when it was posted.
-    const out = theses.map(({ commitment, ...t }) => {
+    const out = theses.map(({ commitment, sealedAccount, sealedCommitment: _sc, sealedHash: _sh, provedSide, provedAt, ...rest }) => {
+      // A sealed thesis shows the position it is backed by, and its side only once proved after close. The hash and commitment stay on the server.
+      const sealed = sealedAccount ? { account: sealedAccount, proved: provedSide === 0 || provedSide === 1 ? { side: provedSide, at: provedAt ?? 0 } : null } : null;
+      const t = { ...rest, sealed };
       if (!t.account) return t;
       const v = cited.get(t.account);
       return v && commitment !== null && hexOf(v.commitment) === commitment ? t : { ...t, account: null };
@@ -260,11 +352,69 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
     return { positions, theses: out };
   }
 
+  async function viewKey(ctx: ZkRouteCtx) {
+    if (ctx.method === "GET") {
+      const wallet = new URL(ctx.req.url ?? "/", "http://local").searchParams.get("wallet");
+      if (!isWallet(wallet)) throw bad("invalid_wallet", "Invalid wallet.");
+      return ctx.send(200, { wallet, viewKey: store.getZkViewKey(wallet) });
+    }
+    const b = await ctx.readJson();
+    onlyKeys(b, ["viewKey"], "invalid_view_key");
+    const key = b64Bytes(b.viewKey, VIEW_KEY_BYTES);
+    if (!key) throw bad("invalid_view_key", "Invalid view key.");
+    store.setZkViewKey(ctx.me, key, now());
+    ctx.send(200, { ok: true });
+  }
+
+  async function share(ctx: ZkRouteCtx) {
+    const b = await ctx.readJson();
+    onlyKeys(b, ["account", "viewer", "box"], "invalid_share");
+    if (!isWallet(b.account) || !isWallet(b.viewer)) throw bad("invalid_share", "Invalid share.");
+    const box = b64Bytes(b.box, SHARE_BOX_BYTES);
+    if (!box) throw bad("invalid_share", "Invalid share.");
+    const account = b.account, viewer = b.viewer;
+    if (viewer === ctx.me) throw bad("self_share", "You can already see your own positions.");
+    if (!store.getZkViewKey(viewer)) throw new HttpError(409, "no_view_key", "That wallet has not set up private viewing yet. It needs to unlock its private positions on the Ringside page once.");
+    const v = await readChain(account);
+    if (!v) throw new HttpError(404, "unknown_account", "No such position on chain.");
+    const coin = markets.get(v.market);
+    if (coin === undefined) throw new HttpError(400, "unknown_market", "That position is not in a market Ringside lists.");
+    if (v.owner !== ctx.me) throw new HttpError(403, "not_owner", "This wallet does not own that position.");
+    const existing = store.listZkShares("owner", ctx.me, MAX_SHARES_PER_OWNER + 1).some((x) => x.account === account);
+    if (!existing && store.countZkSharesByOwner(ctx.me) >= MAX_SHARES_PER_OWNER) throw new HttpError(429, "share_limit", `You can share up to ${MAX_SHARES_PER_OWNER} positions at once. Stop sharing one first.`);
+    store.putZkShare({ account, owner: ctx.me, viewer, market: v.market, coin, commitment: hexOf(v.commitment), box, sharedAt: now() });
+    ctx.send(200, { ok: true });
+  }
+
+  async function unshare(ctx: ZkRouteCtx) {
+    const b = await ctx.readJson();
+    onlyKeys(b, ["account"], "invalid_share");
+    if (!isWallet(b.account)) throw bad("invalid_share", "Invalid share.");
+    ctx.send(200, { ok: true, removed: store.deleteZkShare(b.account, ctx.me) });
+  }
+
+  async function shares(ctx: ZkRouteCtx) {
+    const received = store.listZkShares("viewer", ctx.me, SHARES_LIST);
+    const given = store.listZkShares("owner", ctx.me, SHARES_LIST);
+    // A box is only handed out while the account still holds the commitment it was sealed for, in a market still listed. An account the chain
+    // cannot be read for right now is skipped this time (not dropped), so a viewer never gets a box for a position that has since changed.
+    const live: ZkShare[] = [];
+    for (let i = 0; i < received.length; i += FETCH_BATCH) {
+      const chunk = received.slice(i, i + FETCH_BATCH);
+      const views = await Promise.all(chunk.map((r) => viewOf(r.account).catch(() => undefined)));
+      chunk.forEach((r, j) => { const v = views[j]; if (v && hexOf(v.commitment) === r.commitment && v.owner === r.owner && markets.has(v.market)) live.push(r); });
+    }
+    ctx.send(200, {
+      received: live.map((r) => ({ account: r.account, owner: r.owner, market: r.market, coin: r.coin, box: r.box, sharedAt: r.sharedAt })),
+      given: given.map((r) => ({ account: r.account, viewer: r.viewer, coin: r.coin, sharedAt: r.sharedAt })),
+    });
+  }
+
   // The markets list: one chain read per listed market, shared by every caller for MARKETS_TTL_MS. A failed read makes only that entry unavailable
   // (the exception text goes nowhere: an RPC error can carry the endpoint's key).
   let marketsCache: { at: number; p: Promise<unknown> } | null = null;
   async function readMarketEntry(address: string, coin: string) {
-    const off = { id: null, coin, address, available: false, params: null, mark: null };
+    const off = { id: null, coin, address, available: false, params: null, mark: null, privacy: null };
     if (!o.fetchZkMarket) return off;
     try {
       const m = await o.fetchZkMarket(address);
@@ -280,6 +430,7 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
           markQ64: m.markQ64.toString(), markSlot: Number(m.markSlot), currentSlot: Number(m.currentSlot), ageSlots: Number(age), ageSecs: Math.round(Number(age) * SLOT_SECS),
           fresh: m.markSlot > 0n && m.markQ64 > 0n && age <= m.maxMarkAgeSlots,
         },
+        privacy: privacyMeter(m.openAccounts, m.minPrivatePositions),
       };
     } catch {
       console.error("[social] zk market read failed");
@@ -305,10 +456,24 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
           if (method === "POST" && ctx.limitWrite()) throw new HttpError(429, "rate_limited", "Too many requests.");
           return await prefs(ctx);
         }
-        if (path === "/zk/reveal" || path === "/zk/thesis") {
+        if (path === "/zk/viewkey") {
+          if (method !== "GET" && method !== "POST") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+          if (method === "POST" && ctx.limitWrite()) throw new HttpError(429, "rate_limited", "Too many requests.");
+          return await viewKey(ctx);
+        }
+        if (path === "/zk/shares") {
+          if (method !== "GET") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+          return await shares(ctx);
+        }
+        if (path === "/zk/share" || path === "/zk/unshare") {
           if (method !== "POST") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
           if (ctx.limitWrite()) throw new HttpError(429, "rate_limited", "Too many requests.");
-          return await (path === "/zk/reveal" ? reveal(ctx) : thesis(ctx));
+          return await (path === "/zk/share" ? share(ctx) : unshare(ctx));
+        }
+        if (path === "/zk/reveal" || path === "/zk/thesis" || path === "/zk/thesis/prove") {
+          if (method !== "POST") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+          if (ctx.limitWrite()) throw new HttpError(429, "rate_limited", "Too many requests.");
+          return await (path === "/zk/reveal" ? reveal(ctx) : path === "/zk/thesis" ? thesis(ctx) : proveThesis(ctx));
         }
         throw new HttpError(404, "not_found", "Not found.");
       } catch (e) {

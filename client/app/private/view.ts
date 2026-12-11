@@ -1,8 +1,8 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel } from "./copy";
 import { lateClaim, leverageCap, marketListed, marketsLoaded, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
-import { isMemecoinMarket } from "../../src/zk/page/markets";
-import { isPublic, myPublic, parseThesisForm, type FeedPosition, type SocialState } from "../../src/zk/page/social";
+import { isMemecoinMarket, privacyLine } from "../../src/zk/page/markets";
+import { isPublic, myPublic, parseThesisForm, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
 
 type Child = Node | string | null | false | undefined;
 function h(tag: string, attrs: Record<string, unknown> | null, ...kids: Child[]): HTMLElement {
@@ -39,11 +39,18 @@ export interface Handlers {
   cancelReveal(): void;
   /** Only ever called from the in-page confirm button. */
   confirmReveal(account: string): void;
+  /** Private sharing: opens the in-page share form; only its Share button calls `share`. */
+  askShare(account: string): void;
+  cancelShare(): void;
+  share(account: string, viewer: string): void;
+  unshare(account: string): void;
   /** The market picker. */
   selectMarket(id: number): void;
   /** Asks the faucet for today's devnet USDC and SOL (the wallet signs a free message). */
   claimFaucet(): void;
-  postThesis(body: { coin: string; text: string; target?: number; invalidation?: number; account?: string }): void;
+  postThesis(body: { coin: string; text: string; target?: number; invalidation?: number; account?: string; seal?: string }): void;
+  /** Only from a sealed thesis's own button, once its position has closed. */
+  proveThesis(id: number, account: string): void;
 }
 
 /** What the social sections need beyond the page state. `enabled` is false when no social service is configured. */
@@ -120,9 +127,10 @@ export function mount(root: HTMLElement) {
 
     // Market picker: the listed markets, and the selected one's parameters. Positions of every market are listed further down.
     const picked = s.markets.find((m) => m.id === s.marketId);
-    paint("markets", JSON.stringify([s.step, s.markets, s.marketId, s.busy, s.market ? [s.market.maxLev, s.market.maintBps, s.market.bandBps, s.market.rangeWidthsBps] : null]), () => {
+    paint("markets", JSON.stringify([s.step, s.markets, s.marketId, s.busy, s.market ? [s.market.maxLev, s.market.maintBps, s.market.bandBps, s.market.rangeWidthsBps, s.market.openAccounts, s.market.minPrivatePositions] : null]), () => {
       if (s.step !== "ready" || !s.markets.length) return [];
       const m = s.market;
+      const privacy = m ? privacyLine(m.openAccounts, m.minPrivatePositions) : null;
       return [h("section", { class: "card", "aria-labelledby": "mk-h" },
         h("h2", { id: "mk-h" }, "Market"),
         h("label", { for: "market" }, "Market"),
@@ -133,6 +141,7 @@ export function mount(root: HTMLElement) {
           row("Maintenance margin", `${m.maintBps / 100}%`),
           row("Price band at open", `±${m.bandBps / 100}%`),
           row("Largest position", `${fmtUsdc(m.maxNotional)} USDC`)) : h("p", { class: "muted" }, "Reading this market from the chain…"),
+        privacy ? h("p", { class: "muted", "data-privacy": privacy.enough ? "enough" : "low" }, `Privacy meter: ${privacy.text}`) : null,
         picked && isMemecoinMarket(m, picked.coin) ? h("p", { class: "muted" }, COPY.memecoin) : null)];
     }, !!(document.activeElement && document.activeElement.id === "market" && keys.get("markets-sel") === String(s.marketId)));
     keys.set("markets-sel", String(s.marketId));
@@ -171,11 +180,11 @@ export function mount(root: HTMLElement) {
     const posBox = section("positions", root);
     const active = document.activeElement;
     // Opening or closing a confirmation is the user's own tap: rebuild even though the tapped button still has focus.
-    const ck = JSON.stringify([s.confirm, soc.state.confirm]);
+    const ck = JSON.stringify([s.confirm, soc.state.confirm, soc.state.shareAsk]);
     const confirmChanged = keys.get("pos-confirm") !== ck;
     keys.set("pos-confirm", ck);
     const views = s.positions.map((p) => positionView(s, p));
-    const pkey = JSON.stringify([s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
+    const pkey = JSON.stringify([s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
     paint("positions", pkey, () => {
       if (s.step !== "ready") return [];
       const out: Node[] = [h("h2", null, "Your positions")];
@@ -259,6 +268,26 @@ function card(s: State, v: PositionView, hd: Handlers, soc: SocialView, coin: st
           h("button", { class: "short", disabled: !!soc.state.busy, onclick: () => hd.confirmReveal(p.account) }, soc.state.busy ?? COPY.revealConfirm))));
     } else kids.push(h("div", { class: "actions" }, h("button", { disabled: !!s.busy || !!soc.state.busy, onclick: () => hd.askReveal(p.account) }, "Make public…")));
   }
+  // Share with one wallet: only while the position is private and live. The form is in-page; only its Share button sends anything.
+  const live = c.status === "open" || c.status === "pendingOpen" || c.status === "pendingClose";
+  if (soc.enabled && live && marketListed(s, p.marketId) && !isPublic(soc.state, p.account)) {
+    const viewer = sharedWith(soc.state, p.account);
+    if (soc.state.shareAsk === p.account) {
+      const input = h("input", { id: `sh-${p.account}`, type: "text", autocomplete: "off", spellcheck: "false", placeholder: "Wallet address", "aria-label": "Wallet address to share with" }) as HTMLInputElement;
+      kids.push(h("div", { class: "grace", role: "dialog", "aria-labelledby": `shh-${p.account}`, "aria-describedby": `shd-${p.account}` },
+        h("b", { id: `shh-${p.account}`, style: "font-size:18px" }, COPY.shareTitle),
+        h("span", { id: `shd-${p.account}` }, COPY.shareBody),
+        input,
+        h("div", { class: "actions" },
+          h("button", { onclick: hd.cancelShare }, "Cancel"),
+          h("button", { class: "short", disabled: !!soc.state.busy, onclick: () => hd.share(p.account, input.value) }, soc.state.busy ?? "Share"))));
+    } else {
+      const acts: Child[] = [h("button", { disabled: !!s.busy || !!soc.state.busy, onclick: () => hd.askShare(p.account) }, viewer ? "Share with another wallet…" : "Share with one wallet…")];
+      if (viewer) acts.push(h("button", { disabled: !!soc.state.busy, onclick: () => hd.unshare(p.account) }, "Stop sharing"));
+      if (viewer) kids.push(h("p", { class: "muted" }, `Shared with ${shortAddr(viewer)}.`));
+      kids.push(h("div", { class: "actions" }, ...acts));
+    }
+  }
   return h("section", { class: "card pos" }, ...kids);
 }
 
@@ -276,6 +305,18 @@ function feedRow(s: State, p: FeedPosition): HTMLElement {
       pnl !== undefined ? row(p.livePnl !== undefined ? "Live PnL (est.)" : "Settled PnL", signed(pnl), BigInt(pnl) >= 0n ? "up" : "down") : null,
     ),
     p.pnlHidden ? h("p", { class: "muted" }, COPY.pnlHiddenByOwner) : null);
+}
+
+/** A sealed thesis: hidden side while open; the proved side after close; for its author, the button to show it once the position has closed. */
+function sealedLine(s: State, hd: Handlers, st: SocialState, t: FeedThesis): Node | null {
+  if (!t.sealed) return null;
+  if (t.sealed.proved) return h("p", null, h("span", { class: "pill" }, "Proved"), ` Backed by a ${t.sealed.proved.side === 0 ? "long" : "short"} position, shown after it closed (${shortAddr(t.sealed.account)}).`);
+  const mine = s.address === t.wallet ? s.positions.find((p) => p.account === t.sealed!.account) : undefined;
+  const closed = mine && marketListed(s, mine.marketId) && (mine.chain.status === "closed" || mine.chain.status === "forfeited" || mine.chain.status === "done");
+  return h("div", null,
+    h("p", { class: "muted" }, COPY.thesisSealed),
+    closed ? h("p", { class: "muted" }, COPY.thesisProveNote) : null,
+    closed ? h("button", { disabled: !!st.busy, onclick: () => hd.proveThesis(t.id, t.sealed!.account) }, "Show which side it was") : null);
 }
 
 /** The social sections: PnL toggle and thesis form (need a social session), then the public feed (open to anyone). */
@@ -307,13 +348,31 @@ function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialVi
     return [h("section", { class: "card" }, ...kids)];
   });
 
-  put("thesis", JSON.stringify([soc.enabled, ready, st.session, mine.map((p) => p.account), st.busy, soc.coin]), () => {
+  put("shared", JSON.stringify([soc.enabled, ready, st.session, (st.received ?? []).map((r) => [r.account, r.side, r.N.toString(), r.tierIndex]), s.markets.map((m) => m.coin)]), () => {
+    const got = st.received ?? [];
+    if (!soc.enabled || !ready || st.session !== "ready" || !got.length) return [];
+    return [h("h2", null, COPY.sharedWithYou), h("p", { class: "muted" }, COPY.sharedWithYouNote),
+      ...got.map((r) => {
+        const m = s.markets.find((x) => x.coin === r.coin);
+        const tier = m ? s.views[m.id]?.tiers[r.tierIndex] : undefined;
+        return h("section", { class: "card pos" },
+          h("header", null, h("h3", null, `${r.side === 0 ? "Long" : "Short"} ${r.coin} · ${shortAddr(r.owner)}`), h("span", { class: "pill" }, "Shared with you")),
+          h("div", { class: "rows" },
+            row("Size", `${fmtUsdc(r.N)} USDC`),
+            row("Collateral tier", tier !== undefined ? `${fmtUsdc(tier)} USDC` : `Tier ${r.tierIndex + 1}`),
+            row("Position", shortAddr(r.account))));
+      })];
+  });
+
+  // Open private positions in this market, to back a thesis without revealing their side.
+  const sealable = s.positions.filter((p) => p.chain.status === "open" && marketListed(s, p.marketId) && s.markets.find((m) => m.id === p.marketId)?.coin === soc.coin && !isPublic(st, p.account));
+  put("thesis", JSON.stringify([soc.enabled, ready, st.session, mine.map((p) => p.account), sealable.map((p) => p.account), st.busy, soc.coin]), () => {
     if (!soc.enabled || !ready || st.session !== "ready" || soc.coin === null) return [];
     const coin = soc.coin;
     const q = (id: string) => root.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`#${id}`)!;
     const err = h("p", { class: "err", role: "alert" });
     const submit = () => {
-      const r = parseThesisForm({ coin, text: q("th-text").value, target: q("th-target").value, invalidation: q("th-inval").value, account: q("th-acct").value });
+      const r = parseThesisForm({ coin, text: q("th-text").value, target: q("th-target").value, invalidation: q("th-inval").value, account: q("th-acct").value, seal: q("th-seal")?.value ?? "" });
       if (!r.ok) { err.textContent = r.reason; return; }
       err.textContent = "";
       hd.postThesis(r.body);
@@ -327,12 +386,15 @@ function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialVi
       h("label", { for: "th-inval" }, "Invalidation price (optional)"), h("input", { id: "th-inval", inputmode: "decimal", type: "text" }),
       h("label", { for: "th-acct" }, "Cite one of your public positions (optional)"),
       sel("th-acct", [["", "None"], ...mine.map((p): [string, string] => [p.account, `${p.side === 0 ? "Long" : "Short"} · ${shortAddr(p.account)}`])], "", () => {}),
+      sealable.length ? h("label", { for: "th-seal" }, "Or back it with one of your private positions (optional)") : null,
+      sealable.length ? h("p", { class: "muted" }, COPY.thesisSealNote) : null,
+      sealable.length ? sel("th-seal", [["", "None"], ...sealable.map((p): [string, string] => [p.account, `Private position · ${shortAddr(p.account)}`])], "", () => {}) : null,
       err,
       h("button", { class: "primary", disabled: !!st.busy, onclick: submit }, "Post thesis"))];
   }, focusIn("thesis"));
 
   const feed = st.feed;
-  put("feed", JSON.stringify([soc.enabled, soc.coin, feed?.positions.map((p) => [p.account, p.status, p.livePnl, p.closedPnl, p.pnlHidden]), feed?.theses.map((t) => t.id), s.market?.tiers.join()]), () => {
+  put("feed", JSON.stringify([soc.enabled, soc.coin, feed?.positions.map((p) => [p.account, p.status, p.livePnl, p.closedPnl, p.pnlHidden]), feed?.theses.map((t) => [t.id, t.sealed?.proved?.side]), s.market?.tiers.join(), s.address, s.positions.map((p) => [p.account, p.chain.status]), st.busy]), () => {
     if (!soc.enabled) return [];
     if (soc.coin === null) return s.markets.length ? [h("section", { class: "card" }, h("p", { class: "muted" }, COPY.socialUnlisted))] : [];
     const out: Node[] = [h("h2", null, `Public feed · ${soc.coin}`)];
@@ -343,7 +405,8 @@ function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialVi
         h("header", null, h("h3", null, `${t.coin} · ${shortAddr(t.wallet)}`), h("span", { class: "muted" }, new Date(t.createdAt).toLocaleString())),
         h("p", { style: "white-space:pre-wrap;overflow-wrap:anywhere;margin:0" }, t.text), // text node only: never HTML
         t.target !== null || t.invalidation !== null ? h("div", { class: "rows" }, t.target !== null ? row("Target", `$${t.target}`) : null, t.invalidation !== null ? row("Invalidation", `$${t.invalidation}`) : null) : null,
-        t.account ? h("p", { class: "muted" }, `Cites public position ${shortAddr(t.account)}`) : null));
+        t.account ? h("p", { class: "muted" }, `Cites public position ${shortAddr(t.account)}`) : null,
+        sealedLine(s, hd, st, t)));
     }
     return out;
   });

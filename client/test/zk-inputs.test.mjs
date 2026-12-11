@@ -6,7 +6,7 @@ import { Keypair, PublicKey, ComputeBudgetProgram } from "@solana/web3.js";
 import * as snarkjs from "snarkjs";
 import { openWitness, refreshWitness, settleWitness } from "../dist/zk/inputs.js";
 import { prove, terminateProver } from "../dist/zk/prove.js";
-import { zkProgram, requestOpenIx, settleIx, refreshIx, marketPda, accountPda, vaultPda } from "../dist/zk/program.js";
+import { zkProgram, requestOpenIx, settleIx, refreshIx, setRefresherIx, clearRefresherIx, refreshDelegatedIx, refresherPda, marketPda, accountPda, vaultPda } from "../dist/zk/program.js";
 import { splitKey } from "../../zk/spec/encode.mjs";
 
 const fx = (n) => JSON.parse(readFileSync(new URL(`../../tests/fixtures/zk/${n}.json`, import.meta.url)));
@@ -144,4 +144,30 @@ test("settleIx and refreshIx carry a compute budget; price accounts go in remain
   const r = await refreshIx(program, { owner: pk(m.keys.owner), marketId: 1, accountId: 1n, lo: 1n, hi: 2n, iProof: 0n, proof });
   assert.equal(r.length, 2);
   assert.equal(r[1].keys.length, 3);
+});
+
+test("refresh delegation: the delegate signs, the entry PDA hangs off the position account", async () => {
+  const m = fx("settle_win").meta;
+  const program = zkProgram(provider, programId, idl);
+  const proof = { a: new Uint8Array(64), b: new Uint8Array(128), c: new Uint8Array(64) };
+  const owner = pk(m.keys.owner);
+  const keeper = Keypair.generate().publicKey;
+  const account = accountPda(programId, marketPda(programId, 1), owner, 1n);
+  const entry = refresherPda(programId, account);
+  assert.equal(entry.toBase58(), PublicKey.findProgramAddressSync([Buffer.from("zkrefresher"), account.toBuffer()], programId)[0].toBase58());
+
+  const [set] = await setRefresherIx(program, { owner, marketId: 1, accountId: 1n, refresher: keeper });
+  assert.deepEqual(set.keys.map((k) => [k.pubkey.toBase58(), k.isSigner]).slice(0, 3),
+    [[owner.toBase58(), true], [account.toBase58(), false], [entry.toBase58(), false]]);
+  assert.equal(program.coder.instruction.decode(set.data).data.refresher.toBase58(), keeper.toBase58());
+
+  const [clear] = await clearRefresherIx(program, { owner, marketId: 1, accountId: 1n });
+  assert.deepEqual(clear.keys.map((k) => k.pubkey.toBase58()), [owner.toBase58(), entry.toBase58()]);
+
+  const price = Keypair.generate().publicKey;
+  const d = await refreshDelegatedIx(program, { owner, refresher: keeper, marketId: 1, accountId: 1n, lo: 1n, hi: 2n, iProof: 0n, proof, remaining: [price] });
+  assert.equal(d.length, 2, "compute budget first");
+  assert.deepEqual(d[1].keys.map((k) => [k.pubkey.toBase58(), k.isSigner]),
+    [[keeper.toBase58(), true], [marketPda(programId, 1).toBase58(), false], [account.toBase58(), false], [entry.toBase58(), false], [price.toBase58(), false]]);
+  assert.ok(!d[1].keys.some((k) => k.pubkey.equals(owner)), "the owner does not sign or appear");
 });

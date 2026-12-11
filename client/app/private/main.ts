@@ -8,15 +8,16 @@ import { AnchorProvider, type Idl } from "@coral-xyz/anchor";
 import { Connection, PublicKey, Transaction, type TransactionInstruction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import {
-  signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openMemo, openWitness, refreshWitness, settleWitness, prove, terminateProver,
+  signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openMemo, sealShare, openShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
   payout, rangeAround, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
+import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
 import { initialState, marketIdsToRead, marketListed, openPreview, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
 import { friendlyError, priceErrorCodes } from "../../src/zk/page/errors";
-import { createSocialApi, initialSocial, reduceSocial, type SocialEvent, type SocialState } from "../../src/zk/page/social";
+import { createSocialApi, initialSocial, parseShareTarget, reduceSocial, type ReceivedShare, type SocialEvent, type SocialState } from "../../src/zk/page/social";
 import { endpointGuard, fallbackMarkets, listUpdate, loadMarketsInfo, marketOwnerOk, resolveMarketId } from "../../src/zk/page/markets";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
@@ -78,7 +79,7 @@ const usable = () => registered.filter((w) => "standard:connect" in w.features &
 
 let external: { wallet: StdWallet; account: StdAccount; owner: PublicKey } | null = null;
 // In-memory only. Lost on reload or disconnect; positions come back from the chain by signing in again.
-let keys: { masterSecret: bigint; memoKey: Uint8Array } | null = null;
+let keys: { masterSecret: bigint; memoKey: Uint8Array; viewSecret: Uint8Array } | null = null;
 
 let connection: Connection | null = null;
 let program: ZkProgram | null = null;
@@ -136,6 +137,7 @@ const toMarketView = (m: any): MarketView => ({
   markQ64: big(m.markQ64), fundingIndex: big(m.fundingIndex), maxLev: m.maxLev, maintBps: m.maintBps, maxNotional: big(m.maxNotional), bandBps: m.bandBps,
   tiers: m.tiers.map(big), openFee: big(m.openFee), rangeWidthsBps: [...m.rangeWidthsBps], forfeitPenaltyBps: m.forfeitPenaltyBps,
   closeFee: big(m.closeFee), rangeLifetimeSecs: Number(m.rangeLifetimeSecs), maxRatePerHour: big(m.maxRatePerHour),
+  openAccounts: Number(m.openAccounts), minPrivatePositions: Number(m.minPrivatePositions),
 });
 const toChain = (pk: PublicKey, a: any): ChainAccount => ({
   account: pk.toBase58(), accountId: big(a.accountId), status: Object.keys(a.status)[0] as Status, collateral: big(a.collateral), openFeePaid: big(a.openFeePaid),
@@ -391,6 +393,7 @@ async function socialSignIn(): Promise<boolean> {
     await socialApi.signIn(external.account.address);
     sdispatch({ type: "prefs", showPnl: await socialApi.prefs() });
     sdispatch({ type: "session", session: "ready" });
+    void syncSharing();
     return true;
   } catch (e) { sdispatch({ type: "session", session: "none" }); sdispatch({ type: "error", message: socialMsg(e) }); return false; }
 }
@@ -412,11 +415,81 @@ async function doReveal(account: string) {
     await refreshFeed();
   } catch (e) { sdispatch({ type: "error", message: socialMsg(e) }); }
 }
-async function postThesis(body: { coin: string; text: string; target?: number; invalidation?: number; account?: string }) {
-  if (currentCoin() === null || body.coin !== currentCoin()) return; // never a "#id" label, never a coin the page is not showing
-  sdispatch({ type: "busy", label: "Posting…" });
-  try { await socialApi.thesis(body); sdispatch({ type: "busy", label: null }); sdispatch({ type: "notice", message: "Thesis posted." }); await refreshFeed(); }
+// ---- private sharing: one chosen wallet can see a position (src/zk/share.ts) ------------------------------------------------------
+// The box is sealed here, on this device, to the viewer's published view key; only the box reaches the social service. Boxes shared with this
+// wallet are opened here with its own view key and kept in memory only.
+const isAddress = (a: string) => { try { return new PublicKey(a).toBytes().length === 32; } catch { return false; } };
+let viewKeyPublished = false;
+async function syncSharing() {
+  if (!keys || !external || !socialApi.signedIn) return;
+  try {
+    if (!viewKeyPublished) { await socialApi.setViewKey(viewPublicKey(keys.viewSecret)); viewKeyPublished = true; }
+    const { received, given } = await socialApi.shares();
+    const me = external.owner;
+    const opened: ReceivedShare[] = received.flatMap((r) => {
+      let acct: PublicKey;
+      try { acct = new PublicKey(r.account); } catch { return []; }
+      const plain = openShare(acct, me, keys!.viewSecret, r.box);
+      return plain ? [{ account: r.account, owner: r.owner, coin: r.coin, side: plain.side, N: plain.N, tierIndex: plain.tierIndex, sharedAt: r.sharedAt }] : [];
+    });
+    sdispatch({ type: "shares", received: opened, given });
+  } catch { /* sharing is optional; keep the last lists */ }
+}
+/** Called only by the share form's button. Seals this one position's side and size for `viewerInput` and stores the box. */
+async function doShare(account: string, viewerInput: string) {
+  const pos = state.positions.find((p) => p.account === account);
+  if (!pos || !keys || !external || social.busy || social.shareAsk !== account) return;
+  if (!marketListed(state, pos.marketId)) return; // a market the service does not list: seal nothing, send nothing
+  const t = parseShareTarget(viewerInput, external.account.address, isAddress);
+  if (!t.ok) { sdispatch({ type: "error", message: t.reason }); return; }
+  sdispatch({ type: "busy", label: "Sharing…" });
+  try {
+    if (!(await socialSignIn())) { sdispatch({ type: "busy", label: null }); return; }
+    const viewerPub = await socialApi.viewKeyOf(t.viewer);
+    if (!viewerPub) { sdispatch({ type: "error", message: COPY.shareNoViewKey }); return; }
+    const box = sealShare(new PublicKey(account), new PublicKey(t.viewer), viewerPub, { side: pos.side, N: pos.N, tierIndex: pos.tierIndex, widthBps: pos.widthBps });
+    await socialApi.share(account, t.viewer, box);
+    sdispatch({ type: "shared", account, viewer: t.viewer, at: Date.now() });
+  } catch (e) { sdispatch({ type: "error", message: socialMsg(e) }); }
+}
+async function doUnshare(account: string) {
+  const pos = state.positions.find((p) => p.account === account);
+  if (!pos || !marketListed(state, pos.marketId)) return; // same rule as every other social call
+  if (social.busy) return;
+  sdispatch({ type: "busy", label: "Stopping…" });
+  try { await socialApi.unshare(account); sdispatch({ type: "unshared", account }); }
   catch (e) { sdispatch({ type: "error", message: socialMsg(e) }); }
+}
+
+async function postThesis(body: { coin: string; text: string; target?: number; invalidation?: number; account?: string; seal?: string }) {
+  if (currentCoin() === null || body.coin !== currentCoin()) return; // never a "#id" label, never a coin the page is not showing
+  const { seal, ...rest } = body;
+  let sealed: { account: string; hash: string } | undefined;
+  if (seal) {
+    // Sealed here: only the hash of (account, side, nonce) leaves this device. The nonce is rebuilt from the memo key, so nothing is stored.
+    const pos = state.positions.find((p) => p.account === seal);
+    if (!pos || !keys || pos.chain.status !== "open") { sdispatch({ type: "error", message: "That position is not open any more." }); return; }
+    if (!marketListed(state, pos.marketId)) return; // only a position in a service-listed market can back a thesis
+    sealed = { account: seal, hash: sealHash(seal, pos.side === 1 ? 1 : 0, thesisNonce(keys.memoKey, seal)) };
+  }
+  sdispatch({ type: "busy", label: "Posting…" });
+  try { await socialApi.thesis({ ...rest, ...(sealed ? { sealed } : {}) }); sdispatch({ type: "busy", label: null }); sdispatch({ type: "notice", message: "Thesis posted." }); await refreshFeed(); }
+  catch (e) { sdispatch({ type: "error", message: socialMsg(e) }); }
+}
+/** Called only by a sealed thesis's own button, after its position closed: opens the seal so the feed shows the side. */
+async function doProveThesis(id: number, account: string) {
+  const pos = state.positions.find((p) => p.account === account);
+  if (!pos || !keys || social.busy) return;
+  if (!marketListed(state, pos.marketId)) return; // the service cannot check a position in a market it does not list
+  sdispatch({ type: "busy", label: "Showing the side…" });
+  try {
+    if (!(await socialSignIn())) { sdispatch({ type: "busy", label: null }); return; }
+    const { posSecret, salt } = await positionSecrets(keys.masterSecret, new PublicKey(account));
+    await socialApi.proveThesis({ id, side: pos.side === 1 ? 1 : 0, nonce: thesisNonce(keys.memoKey, account), posSecret, N: pos.N, salt });
+    sdispatch({ type: "busy", label: null });
+    sdispatch({ type: "notice", message: "The thesis now shows the side of the position behind it." });
+    await refreshFeed();
+  } catch (e) { sdispatch({ type: "error", message: socialMsg(e) }); }
 }
 
 // ---- faucet (devnet test USDC + SOL; the keeper service signs and pays, this page only asks) ------------------------------------------
@@ -490,7 +563,7 @@ function selectMarket(id: number) {
 }
 
 function disconnect() {
-  external = null; keys = null; program = null; connection = null; walletLabel = "";
+  external = null; keys = null; program = null; connection = null; walletLabel = ""; viewKeyPublished = false;
   commitmentOk.clear(); fileCache.clear(); tried.clear();
   socialApi.signOut(); social = reduceSocial(social, { type: "reset" });
   void terminateProver();
@@ -516,9 +589,14 @@ const handlers = {
   askReveal: (a: string) => sdispatch({ type: "ask-reveal", account: a }),
   cancelReveal: () => sdispatch({ type: "cancel-reveal" }),
   confirmReveal: (a: string) => void doReveal(a),
+  proveThesis: (id: number, account: string) => void doProveThesis(id, account),
+  askShare: (a: string) => sdispatch({ type: "ask-share", account: a }),
+  cancelShare: () => sdispatch({ type: "cancel-share" }),
+  share: (a: string, viewer: string) => void doShare(a, viewer),
+  unshare: (a: string) => void doUnshare(a),
   selectMarket: (id: number) => selectMarket(id),
   claimFaucet: () => void claimFaucet(),
-  postThesis: (b: { coin: string; text: string; target?: number; invalidation?: number; account?: string }) => void postThesis(b),
+  postThesis: (b: { coin: string; text: string; target?: number; invalidation?: number; account?: string; seal?: string }) => void postThesis(b),
 };
 
 paint();
@@ -537,3 +615,4 @@ void refreshFaucet();
 setInterval(() => void refreshFaucet(), 60_000);
 setInterval(() => void poll(), POLL_MS);
 setInterval(() => void refreshFeed(), 15_000);
+setInterval(() => void syncSharing(), 30_000);

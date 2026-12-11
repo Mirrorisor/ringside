@@ -306,7 +306,7 @@ test("M1: copy says public positions' PnL can be computed by anyone, and the tog
 
 // ---- Task 6: market picker, leverage limits, faucet ----
 import { positionsByMarket, leverageCap, fundingHeadroom } from "../dist/zk/page/state.js";
-import { parseMarkets, fallbackMarkets, loadMarkets, marketOwnerOk } from "../dist/zk/page/markets.js";
+import { parseMarkets, fallbackMarkets, loadMarkets, marketOwnerOk, privacyLine } from "../dist/zk/page/markets.js";
 import { createFaucetClient, faucetErrorText } from "../dist/zk/page/faucet.js";
 import { claimMessage, utcDay } from "../dist/zk/faucet.js";
 import * as claimMod from "../dist/zk/faucet-claim.js";
@@ -796,4 +796,54 @@ test("fix minor 3: a wider price band than the major tier's is a memecoin tier t
   assert.equal(isMemecoinMarket({ maxLev: 5, bandBps: 200 }, "SOL"), true);
   assert.equal(isMemecoinMarket({ maxLev: 5, bandBps: 100 }, "SOL"), false);
   assert.equal(isMemecoinMarket({ maxLev: 5, bandBps: 50 }, "WIF"), false);
+});
+
+test("privacy meter: open positions against the market's minimum, counts only", () => {
+  const low = privacyLine(3, 5);
+  assert.equal(low.enough, false);
+  assert.match(low.text, /^3 open positions: fewer than the 5 this market aims for/);
+  assert.match(low.text, /Side and size still stay private/);
+  const ok = privacyLine(5, 5);
+  assert.equal(ok.enough, true, "the minimum itself is enough, as the program's private_ok (open >= min)");
+  assert.match(ok.text, /^5 open positions: enough/);
+  assert.match(privacyLine(1, 0).text, /^1 open position: enough/, "one, not ones");
+  assert.match(privacyLine(0, 5).text, /^0 open positions/);
+  for (const [a, b] of [[undefined, 5], [5, undefined], [NaN, 5], [-1, 5], [2.5, 5]]) assert.equal(privacyLine(a, b), null, `${a}, ${b}`);
+});
+
+test("merge: share, unshare, seal and prove are only for service-listed markets (and never a #id coin)", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  const body = (src, name) => {
+    const a = src.indexOf(`async function ${name}(`);
+    assert.ok(a >= 0, name);
+    const rest = src.slice(a + 10);
+    const n = rest.search(/\n(async function |function |\/\*\* |\/\/ ----)/);
+    return rest.slice(0, n < 0 ? undefined : n);
+  };
+  const gate = "marketListed(state, pos.marketId)";
+  const doShare = body(main, "doShare");
+  assert.ok(doShare.includes(gate) && doShare.indexOf(gate) < doShare.indexOf("sealShare(") && doShare.indexOf(gate) < doShare.indexOf("socialSignIn"), "share: checked before sealing or signing");
+  const doUnshare = body(main, "doUnshare");
+  assert.ok(doUnshare.includes(gate) && doUnshare.indexOf(gate) < doUnshare.indexOf("socialApi.unshare"), "unshare");
+  const prove = body(main, "doProveThesis");
+  assert.ok(prove.includes(gate) && prove.indexOf(gate) < prove.indexOf("socialSignIn"), "prove: checked before anything is signed");
+  const thesis = body(main, "postThesis");
+  assert.ok(thesis.indexOf("currentCoin() === null") >= 0 && thesis.indexOf("currentCoin() === null") < thesis.indexOf("sealHash("), "thesis: no #id coin, checked before sealing");
+  assert.ok(thesis.indexOf(gate) > 0 && thesis.indexOf(gate) < thesis.indexOf("sealHash("), "seal: the sealed position's market must be listed");
+  // The buttons are only drawn for listed markets.
+  assert.match(view, /soc\.enabled && live && marketListed\(s, p\.marketId\) && !isPublic/);
+  assert.match(view, /const closed = mine && marketListed\(s, mine\.marketId\)/);
+  assert.match(view, /marketListed\(s, p\.marketId\) && s\.markets\.find/, "only listed positions can back a thesis");
+  // The state rule they all rely on.
+  let s = initialState({ ok: true, markets: [{ id: 1, coin: "SOL" }] });
+  s = reduce(s, { type: "add-markets", markets: [{ id: 9, coin: "#9", address: "MK9" }] });
+  assert.equal(marketListed(s, 1), true);
+  assert.equal(marketListed(s, 9), false);
+});
+
+test("merge: the privacy line sits with the memecoin note, which is decided from chain params", () => {
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  assert.match(view, /picked && isMemecoinMarket\(m, picked\.coin\)/);
+  assert.ok(!/isMemecoin\(picked\.coin\)/.test(view));
 });

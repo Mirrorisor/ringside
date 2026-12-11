@@ -20,11 +20,13 @@ function tagged(tag: string, seed: Uint8Array): Uint8Array {
 }
 
 /** Never log or transmit the result. */
-export async function deriveKeys(signature: Uint8Array): Promise<{ masterSecret: bigint; memoKey: Uint8Array }> {
+/** `viewSecret` is the X25519 secret of the wallet's view key (see share.ts): positions shared with this wallet are sealed to its public half. */
+export async function deriveKeys(signature: Uint8Array): Promise<{ masterSecret: bigint; memoKey: Uint8Array; viewSecret: Uint8Array }> {
   const seed = sha256(signature);
   return {
     masterSecret: bytesToBigBE(tagged("ringside-zk-master", seed)) % FIELD_P,
     memoKey: tagged("ringside-zk-memo", seed),
+    viewSecret: tagged("ringside-zk-view", seed),
   };
 }
 

@@ -137,3 +137,16 @@ export const isMemecoin = (coin: string): boolean => !MAJOR_COINS.includes(coin.
 export function isMemecoinMarket(view: Pick<MarketView, "maxLev" | "bandBps"> | null | undefined, label: string): boolean {
   return view ? view.maxLev < MAJOR_PARAMS.maxLev || view.bandBps > MAJOR_PARAMS.bandBps : isMemecoin(label);
 }
+
+/**
+ * The privacy meter's line for a market: how many positions are open in it now against the market's own minimum. Side and size stay private
+ * either way; with fewer open positions a new one is simply easier to tell apart from the rest. `null` when the counts are unknown.
+ */
+export function privacyLine(openAccounts: number | undefined, minPrivatePositions: number | undefined): { text: string; enough: boolean } | null {
+  if (!Number.isSafeInteger(openAccounts) || !Number.isSafeInteger(minPrivatePositions) || openAccounts! < 0 || minPrivatePositions! < 0) return null;
+  const n = openAccounts!, min = minPrivatePositions!;
+  const open = `${n} open position${n === 1 ? "" : "s"}`;
+  return n >= min
+    ? { enough: true, text: `${open}: enough for yours to blend in (this market aims for ${min} or more).` }
+    : { enough: false, text: `${open}: fewer than the ${min} this market aims for, so a new position is easier to tell apart. Side and size still stay private.` };
+}

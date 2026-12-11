@@ -141,7 +141,7 @@ scp ~/zk-devnet/authority.json root@<droplet>:/opt/ringside/zk-keeper.json
 ssh root@<droplet> 'chown 1000:1000 /opt/ringside/zk-keeper.json && chmod 400 /opt/ringside/zk-keeper.json'
 ```
 
-(The file must exist before the service starts, or Docker creates a directory in its place. This holds for the faucet key as well: the compose file mounts `/opt/ringside/zk-faucet.json` into `zk-keeper` on every start, whether or not the faucet is on, so create that file too (see "Tester faucet" below, and P3.5) before the first `docker compose up` here. The faucet is optional; its key file is not.) Put the ZK settings in their own file, `/opt/ringside/ringside/deploy/zk.env` (start from `zk.env.example`; it is git-ignored). **Never add ZK settings to `deploy/.env`**: that file is read by the paper app's services, and a ZK setting that goes wrong there must not be able to touch them. Only the `zk` profile service (and caddy, for `ZK_CONNECT_SRC`) reads `zk.env`; the compose file needs Docker Compose 2.24 or newer for the optional `env_file` it uses (the droplet's `setup.sh` installs a current one).
+(The file must exist before the service starts, or Docker creates a directory in its place. The faucet key is the same: the compose file mounts `/opt/ringside/zk-faucet.json` into the separate `zk-faucet` service on every start of it, whether or not `ZK_FAUCET=1`, so that file must exist before `zk-faucet` is ever started (see "Tester faucet" below, and P3.5). The keeper alone never mounts it, so this step does not need it. The faucet is optional; its key file is not, once you start `zk-faucet`.) Put the ZK settings in their own file, `/opt/ringside/ringside/deploy/zk.env` (start from `zk.env.example`; it is git-ignored). **Never add ZK settings to `deploy/.env`**: that file is read by the paper app's services, and a ZK setting that goes wrong there must not be able to touch them. Only the `zk` profile service (and caddy, for `ZK_CONNECT_SRC`) reads `zk.env`; the compose file needs Docker Compose 2.24 or newer for the optional `env_file` it uses (the droplet's `setup.sh` installs a current one).
 
 ```
 ZK_RPC_URL=https://api.devnet.solana.com      # treat as a secret if it carries an API key (the page's copy of it is public: step 8)
@@ -163,14 +163,14 @@ docker compose logs -f zk-keeper      # expect: "keeper up: N markets [...] + ma
 
 The keypair is mounted read-only at `/run/zk/keeper.json`; it is never in git or in the image. The container has no ports, a read-only root, and logs only short account ids. The mark-bot reads Hyperliquid mids in one request (`ZK_HL_API_URL` overrides the endpoint; https only). `deploy/update.sh` does not touch the keeper (add `--profile zk` yourself when you want it rebuilt).
 
-**Tester faucet (off unless `ZK_FAUCET=1`, but its key file must exist before every start of `zk-keeper`, including the first one above: the compose file mounts it unconditionally, see P3.5).** Set `ZK_FAUCET=1` in `zk.env` to also serve `/zk-faucet/claim` and `/zk-faucet/status` from the keeper container (port 8792 on the compose network only; Caddy proxies `/zk-faucet/*`, and answers 502 there while the `zk` profile is off). It pays 1,000 test USDC + 0.05 SOL per wallet per UTC day (2 per IP, 50 per day overall) after a wallet-signed claim: the signature is base64 of the ed25519 signature over `Ringside devnet faucet v1\nwallet: <base58>\nday: <YYYY-MM-DD UTC>`. It needs its own funded keypair, a different key from the authority, copied the same way and **before** the first start of `zk-keeper`, even if you leave the faucet off for now (a fresh, unfunded key is enough until you set `ZK_FAUCET=1`; otherwise Docker creates a directory there and the faucet refuses to start while the keeper carries on):
+**Tester faucet (off unless `ZK_FAUCET=1`, but its key file must exist on every Part 3 start: see P3.5).** Set `ZK_FAUCET=1` in `zk.env` to serve `/zk-faucet/claim` and `/zk-faucet/status` from the `zk-faucet` container, its own service next to the keeper, so the public faucet never shares a process with the authority key (port 8792 on the compose network only; Caddy proxies `/zk-faucet/*`, and answers 502 there while the `zk` profile is off). It pays 1,000 test USDC + 0.05 SOL per wallet per UTC day (2 per IP, 50 per day overall) after a wallet-signed claim: the signature is base64 of the ed25519 signature over `Ringside devnet faucet v1\nwallet: <base58>\nday: <YYYY-MM-DD UTC>`. It needs its own funded keypair, a different key from the authority, copied the same way and **before** the first start (otherwise Docker creates a directory there, and the faucet logs why it cannot start and waits; the keeper is not affected). The faucet refuses a key that is any listed market's authority:
 
 ```bash
 scp ~/zk-devnet/faucet.json root@<droplet>:/opt/ringside/zk-faucet.json
 ssh root@<droplet> 'chown 1000:1000 /opt/ringside/zk-faucet.json && chmod 400 /opt/ringside/zk-faucet.json'
 ```
 
-Fund its wallet with devnet SOL and test USDC in the markets' mint (its own token account, `spl-token create-account` / transfer from the authority). Claims are kept in the `zk-faucet-data` volume; a payout is recorded as pending before it is sent, and after a crash the keeper checks the chain for that exact transaction before anything is sent again. `docker compose logs zk-keeper` shows `faucet up on :8792`, or one line saying why it did not start. The key is mounted read-only into `zk-keeper` only, and neither its path nor its bytes are logged.
+Fund its wallet with devnet SOL and test USDC in the markets' mint (its own token account, `spl-token create-account` / transfer from the authority). Claims are kept in the `zk-faucet-data` volume; a payout is recorded as pending before it is sent, and after a crash the faucet checks the chain for that exact transaction before anything is sent again. Start it with `docker compose --profile zk up -d --build zk-keeper zk-faucet`; `docker compose logs zk-faucet` shows `faucet up on :8792`, `faucet off` when `ZK_FAUCET` is not `1`, or one line saying why it did not start (it tries again every minute). The key is mounted read-only into `zk-faucet` only, never into `zk-keeper`, and neither its path nor its bytes are logged.
 
 ### 8. Build and serve the page at `/private`
 
@@ -285,9 +285,9 @@ Flags added in Part 3: `--market-id` (default 1), `--tier major|memecoin` (defau
 
 ### P3.5 The faucet wallet
 
-The faucet pays from its **own** key, never the authority's. The Part 3 compose file mounts `/opt/ringside/zk-faucet.json` into `zk-keeper` **unconditionally**, whether or not `ZK_FAUCET=1` is set. So the file must exist before ANY restart or rebuild of the keeper on the Part 3 compose (P3.7 included), not just before enabling the faucet; if it is missing Docker creates a directory in its place, and the faucet cannot start. Do all of this first, and only then set `ZK_FAUCET=1`.
+The faucet pays from its **own** key, never the authority's. The compose file mounts `/opt/ringside/zk-faucet.json` into `zk-faucet` **unconditionally**, whether or not `ZK_FAUCET=1` is set. So the file must exist before ANY start or rebuild of `zk-faucet` (P3.7 included), not just before enabling the faucet; if it is missing Docker creates a directory in its place, and the faucet cannot start. Do all of this first, and only then set `ZK_FAUCET=1`.
 
-**[droplet]** recovery, if a keeper restart already happened without the file (Docker made a directory there); run it before copying the key (it refuses to delete anything that is not an empty directory):
+**[droplet]** recovery, if a faucet start already happened without the file (Docker made a directory there); run it before copying the key (it refuses to delete anything that is not an empty directory):
 
 ```bash
 [ -d /opt/ringside/zk-faucet.json ] && rmdir /opt/ringside/zk-faucet.json; ls -l /opt/ringside/zk-faucet.json
@@ -362,7 +362,7 @@ Every variable Part 3 added or changed:
 | `ZK_INTERVAL_SECS` | `zk.env` | seconds between keeper passes (one program scan each); the default changed from 5 to 10 (compose file and `keeper-cli --interval`). An older `zk.env` that sets it keeps its own value |
 | `ZK_PAPER_URL` | `zk.env` | the paper service as the keeper reaches it; default `http://social:8791` (leave unset). Also the default for `zk-pick-coins-cli` |
 | `ZK_MARKETS` | `zk-social.env` | `<market address>:<COIN>` list for the social `/zk/markets` route and the page's market list |
-| `ZK_FAUCET` | `zk.env` | `1` turns the faucet on (inside `zk-keeper`; off otherwise) |
+| `ZK_FAUCET` | `zk.env` | `1` turns the faucet on (in its own service, `zk-faucet`; off otherwise). The keeper ignores it |
 | `ZK_FAUCET_MINT` | `zk.env` | optional; the faucet's test-USDC mint, default the markets' mint |
 | `ZK_FAUCET_KEYPAIR`, `ZK_FAUCET_CLAIMS`, `ZK_FAUCET_PORT` | `zk.env` | optional; defaults `/run/zk/faucet.json`, `/data/zk-faucet/claims.json`, `8792`. The compose file mounts the key and the claims volume at those paths: leave them alone |
 | `VITE_ZK_FAUCET` | laptop, at page build time | where the page's faucet card talks to; default `<origin>/zk-faucet` (what Caddy proxies); `off` hides the card |
@@ -370,10 +370,10 @@ Every variable Part 3 added or changed:
 
 ### P3.7 Rebuild the keeper and the page
 
-**Restart the keeper after creating new markets**, so it creates its reward token accounts for them. The faucet key file of P3.5 must already be on the droplet (the compose file mounts it on every keeper start). **[droplet]** (first get the Part 3 commits onto the droplet's deploy branch the same way as Parts 1 and 2):
+The keeper sets up its reward token account for a market created after it started on its next pass, so it needs no restart for new markets. The faucet key file of P3.5 must already be on the droplet (the compose file mounts it on every `zk-faucet` start). **[droplet]** (first get the Part 3 commits onto the droplet's deploy branch the same way as Parts 1 and 2):
 
 ```bash
-cd /opt/ringside/ringside/deploy && docker compose --profile zk up -d --build zk-keeper
+cd /opt/ringside/ringside/deploy && docker compose --profile zk up -d --build zk-keeper zk-faucet
 ```
 
 **[droplet]** the social service (the `/zk/markets` route and `ZK_MARKETS`):
@@ -411,7 +411,7 @@ curl -s https://<app domain>/zk-faucet/status
 **[droplet]** the keeper serves 8 markets and posts marks, and the faucet started (`faucet up on :8792`, no "why it did not start" line):
 
 ```bash
-cd /opt/ringside/ringside/deploy && docker compose logs --tail 60 zk-keeper
+cd /opt/ringside/ringside/deploy && docker compose logs --tail 60 zk-keeper zk-faucet
 ```
 
 Expect `keeper up: 8 markets`, and `mark-bot: set_mark ok (8 markets, 1 tx)` about every 10-20 s. A market whose price is skipped (paper service down, mint missing, quote older than 30 s) is logged and the others keep posting. A market whose authority is not the keeper key, or whose price source is not Authority, is logged once and excluded.
@@ -463,9 +463,10 @@ cd ~/ringside-zk/client && ZK_LOCALNET_SO=<path to the v0 build .so> npm run tes
 
 ## Stop and rollback
 
+- Stop the faucet: `docker compose --profile zk stop zk-faucet` (`/zk-faucet/*` answers 502 until it is started again; the keeper is not affected).
 - Stop the keeper and mark-bot: `docker compose --profile zk stop zk-keeper` (marks go stale after ~60 s; opens and closes stop being filled; nothing is lost, positions stay on chain).
 - Remove the page: `rm -rf /opt/ringside/zk-pilot/*`. `/private` goes back to the paper app's fallback immediately.
-- Remove the service entirely: `docker compose --profile zk down zk-keeper`, delete `/opt/ringside/zk-keeper.json`, `deploy/zk.env` and `deploy/zk-social.env`.
+- Remove the services entirely: `docker compose --profile zk down zk-keeper zk-faucet`, delete `/opt/ringside/zk-keeper.json`, `/opt/ringside/zk-faucet.json`, `deploy/zk.env` and `deploy/zk-social.env`.
 - On chain: stop the keeper first, then let owners close/settle (or `set_params` to adjust), or abandon the market and make a new one with another id. when the pilot is over, `solana program close "$ID" --recipient ~/zk-devnet/deploy-wallet.json --keypair ~/zk-devnet/deploy-wallet.json --url devnet` closes the program and returns the deploy rent to the deploy wallet (the keypair is the upgrade authority; closing is permanent for that program id).
 - The default production site is untouched throughout: if anything misbehaves, stopping the two items above returns the droplet to its previous state.
 

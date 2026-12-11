@@ -61,6 +61,7 @@ export function zkMarketReader(o: ZkChainOptions): FetchZkMarket {
       graceSlots: big(field(m, "graceSlots")), maxMarkAgeSlots: big(field(m, "maxMarkAgeSlots")), rangeWidthsBps: nums(field(m, "rangeWidthsBps")),
       maxNotional: big(field(m, "maxNotional")), tiers: (field(m, "tiers") as { toString(): string }[]).map(big), openFee: big(field(m, "openFee")), closeFee: big(field(m, "closeFee")),
       markQ64: big(field(m, "markQ64")), markSlot: big(field(m, "markSlot")), currentSlot: BigInt(slot),
+      openAccounts: Number(field(m, "openAccounts")), minPrivatePositions: Number(field(m, "minPrivatePositions")),
     };
   };
 }

@@ -8,7 +8,7 @@ import { Keypair, Transaction, SystemProgram, PublicKey } from "@solana/web3.js"
 import { TOKEN_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { Faucet, claimMessage, utcDay, CLAIM_USDC, CLAIM_SOL, ipKey } from "../dist/zk/faucet.js";
-import { createFaucetServer, buildPayoutTx, loadFaucetKeypair } from "../dist/zk/faucet-server.js";
+import { createFaucetServer, buildPayoutTx, loadFaucetKeypair, faucetMint } from "../dist/zk/faucet-server.js";
 
 const DAY_MS = 86_400_000;
 const T0 = Date.UTC(2026, 11, 10, 12, 0, 0); // 2026-12-10 12:00 UTC
@@ -297,22 +297,50 @@ test("the faucet keypair path and bytes never appear in logs, responses, or load
 
 // ---- deploy files ------------------------------------------------------------------------------------------------------------------
 const read = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), "utf8");
-test("compose: faucet key mounted read-only into zk-keeper only, claims on a named volume, no published ports", () => {
+test("compose: faucet key mounted read-only into zk-faucet only (never the keeper), claims on a named volume, no published ports", () => {
   const c = read("deploy/docker-compose.yml");
-  const keeper = c.slice(c.indexOf("  zk-keeper:"), c.indexOf("\nvolumes:\n  ringside-data"));
-  assert.match(keeper, /\/opt\/ringside\/zk-faucet\.json:\/run\/zk\/faucet\.json:ro/);
-  assert.match(keeper, /zk-faucet-data:\/data\/zk-faucet/);
-  assert.ok(!/^\s+ports:/m.test(keeper), "no ports mapping");
+  const keeper = c.slice(c.indexOf("  zk-keeper:"), c.indexOf("  zk-faucet:"));
+  const faucet = c.slice(c.indexOf("  zk-faucet:"), c.indexOf("\nvolumes:\n  ringside-data"));
+  assert.ok(keeper.length > 0 && faucet.length > 0);
+  assert.match(faucet, /\/opt\/ringside\/zk-faucet\.json:\/run\/zk\/faucet\.json:ro/);
+  assert.match(faucet, /zk-faucet-data:\/data\/zk-faucet/);
+  assert.match(faucet, /exec node dist\/zk\/faucet-cli\.js/);
+  assert.match(faucet, /profiles: \["zk"\]/);
+  assert.match(faucet, /read_only: true/);
+  assert.ok(!/zk-keeper\.json/.test(faucet), "the keeper's key (the market authority) is never mounted in the faucet");
+  assert.ok(!/zk-faucet\.json|zk-faucet-data/.test(keeper), "the keeper no longer carries the faucet's key or claims");
+  assert.ok(!/^\s+ports:/m.test(faucet) && !/^\s+ports:/m.test(keeper), "no ports mapping");
   assert.match(c, /^volumes:[\s\S]*^  zk-faucet-data:/m);
-  assert.ok(!/zk-faucet\.json/.test(c.replace(keeper, "")), "faucet key appears only in zk-keeper");
+  assert.ok(!/zk-faucet\.json/.test(c.replace(faucet, "")), "faucet key appears only in zk-faucet");
   assert.ok(!/^\s*-\s*"?(\d+:)?8792/m.test(c), "8792 is never published");
 });
 
-test("caddy: /zk-faucet/* reverse-proxies to zk-keeper:8792, before the catch-all, without shadowing other routes", () => {
+test("caddy: /zk-faucet/* reverse-proxies to zk-faucet:8792, before the catch-all, without shadowing other routes", () => {
   const c = read("deploy/Caddyfile");
   const i = c.indexOf("handle /zk-faucet/*");
-  assert.ok(i > 0 && /reverse_proxy zk-keeper:8792/.test(c.slice(i, i + 300)));
+  assert.ok(i > 0 && /reverse_proxy zk-faucet:8792/.test(c.slice(i, i + 300)));
+  assert.ok(!/reverse_proxy zk-keeper/.test(c), "nothing is proxied to the keeper");
   assert.ok(i < c.indexOf("try_files {path} /zk-pilot{path}"));
+});
+
+test("the keeper process no longer serves the faucet; faucet-cli does", () => {
+  const k = read("client/src/zk/keeper-cli.ts"), f = read("client/src/zk/faucet-cli.ts");
+  assert.ok(!/createFaucetServer|loadFaucetKeypair|solanaFaucetChain|new Faucet\(/.test(k), "keeper-cli builds no faucet");
+  assert.match(f, /createFaucetServer/);
+  assert.ok(!/loadKeeperKeypair|--keypair/.test(f), "faucet-cli never reads the keeper's key");
+});
+
+test("faucetMint: refuses a faucet key that is a listed market's authority; else ZK_FAUCET_MINT, else the first market's mint", () => {
+  const faucet = Keypair.generate().publicKey, auth = Keypair.generate().publicKey, m1 = Keypair.generate().publicKey, env = Keypair.generate().publicKey;
+  const markets = [{ id: 1, authority: auth, usdcMint: m1 }, { id: 2, authority: auth, usdcMint: Keypair.generate().publicKey }];
+  assert.equal(faucetMint(faucet, markets).toBase58(), m1.toBase58());
+  assert.equal(faucetMint(faucet, markets, ` ${env.toBase58()} `).toBase58(), env.toBase58());
+  assert.equal(faucetMint(faucet, [], env.toBase58()).toBase58(), env.toBase58(), "a set mint works before any market exists");
+  assert.throws(() => faucetMint(faucet, []), /no USDC mint/);
+  assert.throws(() => faucetMint(faucet, markets, "not-a-key"), /ZK_FAUCET_MINT is not a valid address/);
+  const err = (() => { try { faucetMint(auth, markets, env.toBase58()); } catch (e) { return e; } })();
+  assert.ok(err instanceof Error && /market 1's authority/.test(err.message), "the authority key is refused, even with a mint set");
+  assert.ok(!err.message.includes(auth.toBase58()), "the error never quotes the key");
 });
 
 // ---- I2 / M1 / M2 ---------------------------------------------------------------------------------------------------------------

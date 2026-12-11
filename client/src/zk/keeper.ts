@@ -20,7 +20,7 @@ import { readFileSync } from "node:fs";
 import { utils } from "@coral-xyz/anchor";
 import { Keypair, PublicKey, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import type { Connection, TransactionInstruction } from "@solana/web3.js";
-import { getAccount } from "@solana/spl-token";
+import { getAccount, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import {
   crankFundingIx, fillCloseIx, fillOpenIx, forfeitIx, markOutOfRangeIx, setMarkIx, sweepIx, vaultPda, marketPda, accountPda,
 } from "./program.js";
@@ -420,6 +420,42 @@ export async function scanZk(conn: Connection, program: ZkProgram, ids: number[]
   for (const [key, id] of wanted) accounts.set(id, (grouped.get(key) ?? []).map((x) => accountView(x.address, x.raw)));
   const now = (await conn.getBlockTime(slot)) ?? Math.floor(Date.now() / 1000);
   return { slot, now, markets, accounts, missing };
+}
+
+/**
+ * The keeper's reward token accounts: its associated token account of each market's USDC mint, created the first time a mint is seen and then
+ * remembered. A keeper often starts before markets 2 to 8 exist (they are skipped until they do), and a later market may use another mint. A reward
+ * account made only at startup would be missing for those, and every forfeit there would fail on each pass. Call `ensure` with each pass's markets:
+ * a mint already set up costs nothing, and a create that fails is logged once and tried again on the next pass.
+ */
+export class KeeperUsdcAccounts {
+  private readonly ready = new Set<string>();
+  private readonly warned = new Set<string>();
+  constructor(private readonly o: {
+    owner: PublicKey;
+    /** Creates the owner's associated token account of `mint` (idempotently: an account that already exists is not an error). */
+    create: (mint: PublicKey, ata: PublicKey) => Promise<void>;
+    log?: (m: string) => void;
+  }) {}
+  /** True once the reward account of this mint has been created (or found) by this keeper. */
+  has(mint: PublicKey): boolean { return this.ready.has(mint.toBase58()); }
+  /** Creates the reward account of every mint not set up yet. Returns the mints newly set up on this call. Never throws. */
+  async ensure(markets: Iterable<{ id: number; usdcMint: PublicKey }>): Promise<PublicKey[]> {
+    const done: PublicKey[] = [], tried = new Set<string>();
+    for (const m of markets) {
+      const k = m.usdcMint.toBase58();
+      if (this.ready.has(k) || tried.has(k)) continue;
+      tried.add(k);
+      try {
+        await this.o.create(m.usdcMint, getAssociatedTokenAddressSync(m.usdcMint, this.o.owner));
+        this.ready.add(k); this.warned.delete(k); done.push(m.usdcMint);
+        this.o.log?.(`reward account ready for mint ${k.slice(0, 4)}.. (market ${m.id})`);
+      } catch (e) {
+        if (!this.warned.has(k)) { this.warned.add(k); this.o.log?.(`market ${m.id}: reward account not created yet (${e instanceof Error ? e.message.split("\n")[0] : "error"}); retrying each pass`); }
+      }
+    }
+    return done;
+  }
 }
 
 export interface PassOptions { log?: (m: string) => void; maxActions?: number; backoff?: KeeperBackoff }
