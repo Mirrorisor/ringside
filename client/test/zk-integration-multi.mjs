@@ -130,7 +130,7 @@ async function main() {
   const stubs = [];
   const cleanup = async () => { await terminateProver(); for (const s of stubs) s.close(); rmSync(tmp, { recursive: true, force: true }); await net.stop(); };
   try {
-    await run(url, programId, tmp, stubs);
+    await run(url, programId, tmp, stubs, net.admin);
   } finally {
     globalThis.fetch = realFetch;
     for (const k of Object.keys(logs)) console[k] = logs[k];
@@ -138,7 +138,7 @@ async function main() {
   }
 }
 
-async function run(url, programId, tmp, stubs) {
+async function run(url, programId, tmp, stubs, upgradeAuthority) {
   const conn = new Connection(url, { commitment: "confirmed", fetch: capFetch });
   const send = async (ixs, signers) => {
     try { return await sendAndConfirmTransaction(conn, new Transaction().add(...ixs), signers, { commitment: "confirmed" }); }
@@ -160,9 +160,15 @@ async function run(url, programId, tmp, stubs) {
   step("init markets with scripts/zk-devnet-init.mjs (1: major tier, 2: memecoin tier)");
   const keyFile = path.join(tmp, "authority.json");
   writeFileSync(keyFile, JSON.stringify(Array.from(authority.secretKey)), { mode: 0o600 });
+  const adminFile = path.join(tmp, "upgrade-authority.json"); // the deploy wallet in the runbook: a different key from the market authority
+  writeFileSync(adminFile, JSON.stringify(Array.from(upgradeAuthority.secretKey)), { mode: 0o600 });
+  const noAdmin = spawnSync(process.execPath, [path.join(here, "../scripts/zk-devnet-init.mjs"), "--rpc", url, "--program", programId.toBase58(), "--keypair", keyFile,
+    "--mint", mint.toBase58(), "--market-id", String(MEME_ID), "--tier", "memecoin"], { encoding: "utf8", cwd: tmp });
+  assert.notEqual(noAdmin.status, 0, "a market cannot be created without the upgrade authority's signature");
+  assert.match(noAdmin.stderr, /upgrade authority/);
   for (const [id, tier] of [[SOL_ID, "major"], [MEME_ID, "memecoin"]]) {
     const r = spawnSync(process.execPath, [path.join(here, "../scripts/zk-devnet-init.mjs"), "--rpc", url, "--program", programId.toBase58(), "--keypair", keyFile,
-      "--mint", mint.toBase58(), "--market-id", String(id), "--tier", tier], { encoding: "utf8", cwd: tmp });
+      "--admin-keypair", adminFile, "--mint", mint.toBase58(), "--market-id", String(id), "--tier", tier], { encoding: "utf8", cwd: tmp });
     assert.equal(r.status, 0, `init market ${id} failed: ${(r.stderr || "").split("\n")[0]}`);
   }
   const authProg = progFor(authority);

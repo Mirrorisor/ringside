@@ -450,6 +450,99 @@
           "signer": true
         },
         {
+          "name": "admin",
+          "docs": [
+            "The program's upgrade authority. It co-signs every new market, so nobody else can take a market id",
+            "(the market address depends on the id alone). It may be the same key as `authority`."
+          ],
+          "signer": true
+        },
+        {
+          "name": "program_data",
+          "docs": [
+            "This program's ProgramData account, which the upgradeable loader keeps at the PDA of the program id",
+            "and which names the upgrade authority. If it names anyone but `admin`, the whole instruction fails and no market is created."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  198,
+                  39,
+                  47,
+                  132,
+                  78,
+                  62,
+                  185,
+                  98,
+                  56,
+                  206,
+                  199,
+                  1,
+                  42,
+                  144,
+                  176,
+                  60,
+                  246,
+                  208,
+                  94,
+                  33,
+                  70,
+                  11,
+                  62,
+                  202,
+                  54,
+                  192,
+                  14,
+                  229,
+                  75,
+                  247,
+                  82,
+                  168
+                ]
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                2,
+                168,
+                246,
+                145,
+                78,
+                136,
+                161,
+                176,
+                226,
+                16,
+                21,
+                62,
+                247,
+                99,
+                174,
+                43,
+                0,
+                194,
+                185,
+                61,
+                22,
+                193,
+                36,
+                210,
+                192,
+                83,
+                122,
+                16,
+                4,
+                128,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
           "name": "market",
           "writable": true,
           "pda": {
@@ -1670,6 +1763,11 @@
       "code": 6026,
       "name": "KeeperIsVault",
       "msg": "the keeper reward wallet cannot be the vault"
+    },
+    {
+      "code": 6027,
+      "name": "NotUpgradeAuthority",
+      "msg": "only the program's upgrade authority may create a market"
     }
   ],
   "types": [

@@ -270,6 +270,8 @@ pub enum ZkError {
     ProofIndexOutOfSlack,
     #[msg("the keeper reward wallet cannot be the vault")]
     KeeperIsVault,
+    #[msg("only the program's upgrade authority may create a market")]
+    NotUpgradeAuthority,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every

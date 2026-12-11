@@ -1,9 +1,11 @@
 // Initialises a ZK pilot market (Authority price source) with a tier's documented params and seeds LP capital. Idempotent.
 //   node scripts/zk-devnet-init.mjs --rpc <url> --program <programId> --keypair <authority keypair path> --mint <usdc-like mint>
-//        [--market-id <u32, default 1>] [--tier major|memecoin, default major for SOL/BTC/ETH; required for any other --coin] [--params-file <json>] [--lp-amount <whole USDC, default 1000000 major / 300000 memecoin>] [--coin <label for the printed ZK_MARKETS line, default SOL>] [--idl <path>]
+//        [--admin-keypair <program upgrade authority keypair path, default --keypair>] [--market-id <u32, default 1>] [--tier major|memecoin, default major for SOL/BTC/ETH; required for any other --coin] [--params-file <json>] [--lp-amount <whole USDC, default 1000000 major / 300000 memecoin>] [--coin <label for the printed ZK_MARKETS line, default SOL>] [--idl <path>]
 // --params-file is a JSON object (or a zk-calibrate-cli output line `{"mint","params"}`, used as is) whose fields override the tier preset (bigint fields as numbers or decimal strings); the result is checked by the TS mirror of the
 // program's validate_params before anything is sent.
 // Run after `npm run build` (reads dist/). The keypair is the market authority (also the mint authority in the runbook); it is read once and never printed.
+// init_market must also be signed by the program's upgrade authority (the deploy wallet in the runbook): pass it as --admin-keypair when it is a
+// different key. Like --keypair it is read once, never printed, and refused if it sits inside the repository.
 // If the market already exists the script does not re-initialise it; it only tops LP capital up to --lp-amount when the market has none yet.
 import { readFileSync, existsSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
@@ -29,7 +31,15 @@ function parse(argv) {
 const repoRoot = (from) => { for (let d = resolve(from); ; d = dirname(d)) { if (existsSync(resolve(d, ".git"))) return d; if (dirname(d) === d) return null; } };
 
 export { anchorParams };
+const BPF_LOADER_UPGRADEABLE = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
 const usdc = (x) => `${(Number(x) / 1e6).toLocaleString("en-US")} USDC`;
+
+/** The upgrade authority a ProgramData account names (its layout: u32 tag 3, u64 slot, Option<Pubkey>), or null when frozen. */
+async function readUpgradeAuthority(conn, programData) {
+  const d = (await conn.getAccountInfo(programData))?.data;
+  if (!d || d.length < 45 || d.readUInt32LE(0) !== 3) throw new Error(`no ProgramData account at ${programData.toBase58()}; is the program deployed as upgradeable?`);
+  return d[12] === 1 ? new PublicKey(d.subarray(13, 45)) : null;
+}
 
 async function main() {
   const f = parse(process.argv.slice(2));
@@ -46,9 +56,12 @@ async function main() {
   zkMarketsEntry("x", coin); // validates the label before anything is sent
   const lpUsdc = BigInt(f["lp-amount"] ?? TIER_LP_USDC[tier]);
   const root = repoRoot(process.cwd()) ?? repoRoot(here);
-  if (root && (kpPath === root || kpPath.startsWith(root + sep))) throw new Error("refusing a keypair path inside the repository; keep keys outside it");
-  let signer;
-  try { signer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(kpPath, "utf8")))); } catch { throw new Error("keypair file is not a JSON byte array"); }
+  const readKeypair = (path, flag) => {
+    if (root && (path === root || path.startsWith(root + sep))) throw new Error(`refusing a ${flag} path inside the repository; keep keys outside it`);
+    try { return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(path, "utf8")))); } catch { throw new Error(`${flag} file is not a JSON byte array`); }
+  };
+  const signer = readKeypair(kpPath, "--keypair");
+  const admin = f["admin-keypair"] ? readKeypair(resolve(f["admin-keypair"]), "--admin-keypair") : signer;
   const idl = JSON.parse(readFileSync(f.idl ?? resolve(here, "../../target/idl/ringside_zk_perps.json"), "utf8"));
   const conn = new Connection(rpc, "confirmed");
   const program = zkProgram(new AnchorProvider(conn, new Wallet(signer), { commitment: "confirmed" }), programId, idl);
@@ -58,7 +71,8 @@ async function main() {
   if (m.decimals !== 6) throw new Error(`mint has ${m.decimals} decimals; the pilot expects a 6-decimal USDC-like mint`);
   const market = marketPda(programId, marketId), vault = vaultPda(programId, market);
   const authorityUsdc = getAssociatedTokenAddressSync(mint, signer.publicKey);
-  const accounts = { authority: signer.publicKey, market, usdcMint: mint, vault, tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId };
+  const [programData] = PublicKey.findProgramAddressSync([programId.toBuffer()], BPF_LOADER_UPGRADEABLE);
+  const accounts = { authority: signer.publicKey, admin: admin.publicKey, programData, market, usdcMint: mint, vault, tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId };
 
   let existing = null;
   try { existing = await program.account.zkMarket.fetch(market); } catch { /* not initialised */ }
@@ -67,7 +81,13 @@ async function main() {
     if (!existing.usdcMint.equals(mint)) throw new Error(`market ${market.toBase58()} exists with another mint (${existing.usdcMint.toBase58()})`);
     console.log(`market ${marketId} already initialised: skipping init_market`);
   } else {
-    const sig = await program.methods.initMarket(marketId, anchorParams(P)).accountsPartial(accounts).signers([signer]).rpc();
+    const upgradeAuthority = await readUpgradeAuthority(conn, programData);
+    if (!upgradeAuthority?.equals(admin.publicKey)) {
+      throw new Error(upgradeAuthority ? `only the program's upgrade authority (${upgradeAuthority.toBase58()}) may create a market; pass its keypair as --admin-keypair`
+        : "the program has no upgrade authority (it is frozen), so no new market can be created");
+    }
+    const signers = admin.publicKey.equals(signer.publicKey) ? [signer] : [signer, admin];
+    const sig = await program.methods.initMarket(marketId, anchorParams(P)).accountsPartial(accounts).signers(signers).rpc();
     console.log(`init_market ok (${sig.slice(0, 8)}...)`);
     existing = await program.account.zkMarket.fetch(market);
   }
