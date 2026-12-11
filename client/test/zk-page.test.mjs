@@ -305,7 +305,7 @@ test("M1: copy says public positions' PnL can be computed by anyone, and the tog
 
 // ---- Task 6: market picker, leverage limits, faucet ----
 import { positionsByMarket, leverageCap, fundingHeadroom } from "../dist/zk/page/state.js";
-import { parseMarkets, fallbackMarkets, loadMarkets, marketOwnerOk } from "../dist/zk/page/markets.js";
+import { parseMarkets, fallbackMarkets, loadMarkets, marketOwnerOk, privacyLine } from "../dist/zk/page/markets.js";
 import { createFaucetClient, faucetErrorText } from "../dist/zk/page/faucet.js";
 import { claimMessage, utcDay } from "../dist/zk/faucet.js";
 import * as claimMod from "../dist/zk/faucet-claim.js";
@@ -616,4 +616,17 @@ test("market owner: with VITE_ZK_AUTHORITY set, only that authority's markets ta
   assert.equal(marketOwnerOk(ours.toLowerCase(), ours), false, "base58 is case-sensitive: no loose match");
   assert.equal(marketOwnerOk(theirs, ""), true, "unset: nothing is pinned, so nothing is checked");
   assert.match(COPY.wrongOwner, /will not open a position/);
+});
+
+test("privacy meter: open positions against the market's minimum, counts only", () => {
+  const low = privacyLine(3, 5);
+  assert.equal(low.enough, false);
+  assert.match(low.text, /^3 open positions: fewer than the 5 this market aims for/);
+  assert.match(low.text, /Side and size still stay private/);
+  const ok = privacyLine(5, 5);
+  assert.equal(ok.enough, true, "the minimum itself is enough, as the program's private_ok (open >= min)");
+  assert.match(ok.text, /^5 open positions: enough/);
+  assert.match(privacyLine(1, 0).text, /^1 open position: enough/, "one, not ones");
+  assert.match(privacyLine(0, 5).text, /^0 open positions/);
+  for (const [a, b] of [[undefined, 5], [5, undefined], [NaN, 5], [-1, 5], [2.5, 5]]) assert.equal(privacyLine(a, b), null, `${a}, ${b}`);
 });
