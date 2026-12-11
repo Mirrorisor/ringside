@@ -376,6 +376,28 @@ export async function fetchMarkets(conn: Connection, program: ZkProgram, ids: nu
   return { markets, missing };
 }
 
+/** The confirmed slot and its block time (falling back to the local clock when the newest slot has no time yet). */
+export async function chainClock(conn: Pick<Connection, "getSlot" | "getBlockTime">): Promise<{ slot: number; now: number }> {
+  const slot = await conn.getSlot("confirmed");
+  const now = (await conn.getBlockTime(slot)) ?? Math.floor(Date.now() / 1000);
+  return { slot, now };
+}
+
+/**
+ * The scan to plan from after the mark-bot posted: the markets re-read (so the plan sees the marks just posted) AND a slot and time read
+ * after them. Keeping the scan's older slot would make every fresh mark look like it is from the future (`markSlot > slot`), so the plan
+ * would skip that market's fills, observations and forfeits for the whole pass.
+ */
+export async function afterMarksPosted(
+  scan: ZkScan,
+  reread: () => Promise<{ markets: Map<number, ZkMarketView>; missing: number[] }>,
+  clock: () => Promise<{ slot: number; now: number }>,
+): Promise<ZkScan> {
+  const fresh = await reread();
+  const { slot, now } = await clock(); // read after the markets, so the slot is never older than a mark they hold
+  return { ...scan, markets: fresh.markets, missing: fresh.missing, slot, now };
+}
+
 /** One keeper scan: ONE `getProgramAccounts` (filtered by the ZkAccount discriminator) for every market's accounts, plus one `getMultipleAccountsInfo` for the markets. */
 export async function scanZk(conn: Connection, program: ZkProgram, ids: number[]): Promise<ZkScan> {
   const disc = ((program.idl as any).accounts as { name: string; discriminator: number[] }[]).find((x) => x.name.toLowerCase() === "zkaccount")?.discriminator;

@@ -17,7 +17,7 @@ import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAd
 import { zkProgram } from "./program.js";
 import { Faucet } from "./faucet.js";
 import { createFaucetServer, loadFaucetKeypair, solanaFaucetChain } from "./faucet-server.js";
-import { KeeperBackoff, loadKeeperKeypair, MultiMarkBot, defaultFeeds, fetchMarkets, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
+import { KeeperBackoff, loadKeeperKeypair, MultiMarkBot, defaultFeeds, fetchMarkets, afterMarksPosted, chainClock, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
 
 function parse(argv: string[]) {
   const o: Record<string, string | true> = {};
@@ -97,8 +97,8 @@ async function main() {
     try {
       let scan = await scanZk(conn, program, marketIds);
       if (bot && (await bot.tick(scan.markets)).posted.length) {
-        const fresh = await fetchMarkets(conn, program, marketIds); // the marks just posted, for the plan (one getMultipleAccountsInfo, no second scan)
-        scan = { ...scan, markets: fresh.markets, missing: fresh.missing };
+        // The marks just posted, for the plan (one getMultipleAccountsInfo, no second scan), with a slot read after them.
+        scan = await afterMarksPosted(scan, () => fetchMarkets(conn, program, marketIds), () => chainClock(conn));
       }
       const rs = await runPass(conn, program, scan, signer, { log, backoff }, warned);
       let sent = 0, noops = 0, failed = 0, planned = 0;
