@@ -19,6 +19,8 @@ your entry, or see your size while the trade is live.
 | Forfeits | everyone (no position details) |
 | A thesis backed by a private position: that its author holds that live position (not its side); the side only once the author proves it after the position closed (`client/src/zk/thesisseal.ts`) | everyone |
 | Side, size, leverage while open | owner only, plus the one wallet the owner chose to share it with, if any (off chain; see `client/src/zk/share.ts`) |
+| A refresh delegate's wallet (`ZkRefresher` entry), if the owner set one | everyone |
+| Side, size, leverage while open, if the owner hands the opening to a refresh delegate | owner and that delegate |
 
 Not post-quantum: Groth16 rests on elliptic-curve pairings.
 
@@ -88,6 +90,20 @@ so any change to those requires regenerating them.
   after that the collateral is refunded and the open fee goes to insurance (a stale price still refunds the full tier).
 - Live positions snapshot `maint_bps`, `range_widths_bps`, `range_lifetime_secs` and `refresh_slack_secs` (and the exit terms) at the
   fill, so `set_params` never affects an open position; new terms apply to new positions.
+
+## Refresh delegation
+
+An owner can let one other wallet, for example a keeper, keep a position's range fresh while the owner is offline:
+
+- `set_refresher(refresher)` (owner signs) creates `["zkrefresher", account]` holding the delegate and the position's commitment.
+- `refresh_delegated(lo, hi, i_proof, proof)` (delegate signs) runs exactly what `refresh` runs. The proof still binds the
+  owner, account, `seq` and terms, so it is the same proof the owner would send.
+- `clear_refresher()` (owner signs) closes the entry and returns its rent, also after the position is closed.
+
+The delegate can only move the range: it cannot request a close, settle, or move money. To make refresh proofs it
+needs the position's opening (`posSecret`, side, size, salt), which the owner hands over off chain; that tells the
+delegate the side and size. A new position later opened at the same address does not inherit an old delegate,
+because the entry is pinned to the commitment it was set for.
 
 ## v1 simplifications (to revisit in Plan 3)
 
