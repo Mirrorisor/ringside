@@ -23,22 +23,24 @@ export class SocialError extends Error {
 }
 
 type Fetch = (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => Promise<{ status: number; json(): Promise<unknown> }>;
-export interface SocialApiOptions { base: string; fetch?: Fetch; sign(message: string): Promise<Uint8Array> }
+/** `domain` is the page's own `location.host`: the only domain a sign-in text may name. */
+export interface SocialApiOptions { base: string; domain: string; fetch?: Fetch; sign(message: string): Promise<Uint8Array> }
 export interface RevealOpening { account: string; posSecret: bigint; side: 0 | 1; N: bigint; salt: bigint }
 
 const ISO = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z";
 const escapeRe = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
- * True only for the social server's own sign-in text for `wallet` (the exact lines `src/social/siws.ts` `buildMessage` writes, with a domain
- * that passes the server's own SOCIAL_DOMAIN check), so the page
+ * True only for the social server's own sign-in text for `wallet` (the exact lines `src/social/siws.ts` `buildMessage` writes) whose domain is
+ * exactly `expectedDomain` (the page's `location.host`), so the page
  * never signs anything else in its name. In particular the wallet's private-positions message, whose signature is the master secret of
  * every position, can never pass: a compromised or misconfigured social service cannot get it signed through this path.
  */
-export function isSocialSignIn(message: unknown, wallet: string): boolean {
+export function isSocialSignIn(message: unknown, wallet: string, expectedDomain: string): boolean {
   if (typeof message !== "string" || message.length > 1024) return false;
+  if (typeof expectedDomain !== "string" || !/^[^\s/]{1,253}$/.test(expectedDomain)) return false;
   const re = new RegExp(
-    "^[^\\s/]{1,253} wants you to sign in with your Solana account:\n" + escapeRe(wallet) + "\n\n" +
+    "^" + escapeRe(expectedDomain) + " wants you to sign in with your Solana account:\n" + escapeRe(wallet) + "\n\n" +
       "Sign in to Ringside\\. This request will not trigger a transaction or cost any fee\\.\n\n" +
       "Nonce: [0-9a-f]{32}\nIssued At: " + ISO + "\nExpiration Time: " + ISO + "$",
   );
@@ -81,8 +83,8 @@ export function createSocialApi(o: SocialApiOptions) {
     signOut() { token = null; },
     async signIn(wallet: string): Promise<void> {
       const n = (await call("POST", "/auth/nonce", { wallet }, false)) as { message: string };
-      // Refused before any wallet prompt: only the social service's own sign-in text for this wallet is ever signed here.
-      if (!isSocialSignIn(n?.message, wallet)) throw new SocialError(0, "unexpected_signin", "The social service asked to sign an unexpected message, so nothing was signed.");
+      // Refused before any wallet prompt: only the social service's own sign-in text for this wallet and this page's own domain is ever signed here.
+      if (!isSocialSignIn(n?.message, wallet, o.domain)) throw new SocialError(0, "unexpected_signin", "The social service asked to sign an unexpected message, so nothing was signed.");
       const sig = await o.sign(n.message);
       const v = (await call("POST", "/auth/verify", { wallet, message: n.message, signature: b64(sig) }, false)) as { token: string };
       token = v.token;

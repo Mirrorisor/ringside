@@ -199,7 +199,7 @@ import { MultiMarkBot, chunkIxsBySize, groupAccountsByMarket, resolveSources } f
 
 const signerKey = Keypair.generate().publicKey;
 const other = Keypair.generate().publicKey;
-const mk = (auth = signerKey) => ({ authority: auth });
+const mk = (auth = signerKey, priceSource = { kind: "authority" }) => ({ authority: auth, priceSource });
 const markets = (m) => new Map(Object.entries(m).map(([k, v]) => [Number(k), v]));
 const hlMap = (o = { SOL: 150, BTC: 60000, ETH: 3000 }) => async () => new Map(Object.entries(o));
 const paperRow = (o = {}) => ({ markQ64: (1000n * Q).toString(), decimals: 6, quoteAgeMs: 1000, tradable: false, ...o });
@@ -252,6 +252,22 @@ test("multi mark-bot: a market whose authority is not the signer is excluded and
   await b.tick(m);
   assert.deepEqual(flat(sent).map((x) => x[0]), [1, 1]);
   assert.equal(logs.filter((l) => l.includes("authority")).length, 1);
+});
+
+test("item 12: a market whose price source is not Authority is excluded and logged ONCE, even when the authority matches; the rest still post", async () => {
+  const { b, sent, logs, advance } = bot([[1, { kind: "hl", coin: "SOL" }], [2, { kind: "hl", coin: "BTC" }], [3, { kind: "hl", coin: "ETH" }]]);
+  const perps = { kind: "perps", key: Keypair.generate().publicKey };
+  const m = markets({ 1: mk(), 2: mk(signerKey, perps), 3: { authority: signerKey } }); // 3: price source unknown, so not trusted either
+  assert.deepEqual((await b.tick(m)).posted, [1]);
+  advance(45_000);
+  assert.deepEqual((await b.tick(m)).posted, [1]);
+  assert.deepEqual(flat(sent).map((x) => x[0]), [1, 1], "no set_mark is ever sent for the others");
+  assert.equal(logs.filter((l) => /market 2/.test(l) && /price source/.test(l)).length, 1, logs.join("|"));
+  assert.equal(logs.filter((l) => /market 3/.test(l) && /price source/.test(l)).length, 1);
+  // a market that fails both checks is logged for the authority (the first check) and not twice for the same market per reason
+  const both = bot([[1, { kind: "hl", coin: "SOL" }]]);
+  assert.deepEqual((await both.b.tick(markets({ 1: mk(other, perps) }))).posted, []);
+  assert.equal(both.logs.length, 1);
 });
 
 test("multi mark-bot: a market missing on chain is skipped; per-market rate limit, unchanged skip and heartbeat", async () => {

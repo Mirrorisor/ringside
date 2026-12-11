@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Keypair } from "@solana/web3.js";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parseSources, usdToMarkQ64, paperUsd, fetchPaperMarkets, hlMids, PAPER_FRESH_MS } from "../dist/zk/sources.js";
 import { usdToMarkQ64 as fromKeeper } from "../dist/zk/keeper.js";
 
@@ -126,4 +130,40 @@ test("final-mark guards: >50% jump and a fresh mark are refused; a stale, close 
   assert.match(finalMarkRefusal({ ...base, slot: 1300n }), /fresh/); // exactly max_mark_age old is still fresh
   assert.equal(finalMarkRefusal({ ...base, slot: 1301n }), null);
   assert.equal(finalMarkRefusal({ ...base, usd: 0.0001, slot: 1200n, force: true }), null);
+});
+
+import { readKeypairFile } from "../dist/zk/admin-guards.js";
+test("item 15: a missing or unreadable keypair file says 'cannot read <flag> file'; a bad one says 'not a JSON byte array'; contents are never quoted", () => {
+  const dir = mkdtempSync(join(tmpdir(), "zkkp-"));
+  const kp = Keypair.generate();
+  const good = join(dir, "good.json"); writeFileSync(good, JSON.stringify(Array.from(kp.secretKey)));
+  assert.ok(readKeypairFile(good, "--keypair").publicKey.equals(kp.publicKey));
+  assert.throws(() => readKeypairFile(join(dir, "nope.json"), "--keypair"), (e) => e.message === "cannot read --keypair file");
+  assert.throws(() => readKeypairFile(join(dir, "nope.json"), "--admin-keypair"), (e) => e.message === "cannot read --admin-keypair file");
+  mkdirSync(join(dir, "adir"));
+  assert.throws(() => readKeypairFile(join(dir, "adir"), "--keypair"), (e) => e.message === "cannot read --keypair file", "EISDIR");
+  for (const code of ["ENOENT", "EACCES"]) {
+    const read = () => { throw Object.assign(new Error(`${code}: open '/secret/path/with-contents'`), { code }); };
+    assert.throws(() => readKeypairFile("/x", "--keypair", read), (e) => e.message === "cannot read --keypair file" && !/secret/.test(e.message + (e.cause ?? "")), code);
+  }
+  const bad = join(dir, "bad.json"); writeFileSync(bad, "super-secret-contents");
+  assert.throws(() => readKeypairFile(bad, "--keypair"), (e) => e.message === "--keypair file is not a JSON byte array" && !/super-secret/.test(e.message));
+  const short = join(dir, "short.json"); writeFileSync(short, "[1,2,3]");
+  assert.throws(() => readKeypairFile(short, "--admin-keypair"), (e) => e.message === "--admin-keypair file is not a JSON byte array");
+});
+
+test("item 15: both scripts report a missing keypair file as 'cannot read ... file' (offline: nothing is sent)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "zkkp-"));
+  const missing = join(dir, "missing.json");
+  const pk = Keypair.generate().publicKey.toBase58();
+  const base = ["--rpc", "http://127.0.0.1:1", "--program", pk, "--market-id", "2"];
+  const admin = spawnSync(process.execPath, [new URL("../scripts/zk-market-admin.mjs", import.meta.url).pathname, "close-opens", ...base, "--keypair", missing, "--address", pk], { encoding: "utf8", cwd: dir });
+  assert.notEqual(admin.status, 0);
+  assert.match(admin.stderr, /cannot read --keypair file/);
+  const init = spawnSync(process.execPath, [new URL("../scripts/zk-devnet-init.mjs", import.meta.url).pathname, ...base, "--mint", pk, "--keypair", missing, "--tier", "memecoin"], { encoding: "utf8", cwd: dir });
+  assert.notEqual(init.status, 0);
+  assert.match(init.stderr, /cannot read --keypair file/);
+  const good = join(dir, "good.json"); writeFileSync(good, JSON.stringify(Array.from(Keypair.generate().secretKey)));
+  const init2 = spawnSync(process.execPath, [new URL("../scripts/zk-devnet-init.mjs", import.meta.url).pathname, ...base, "--mint", pk, "--keypair", good, "--admin-keypair", missing, "--tier", "memecoin"], { encoding: "utf8", cwd: dir });
+  assert.match(init2.stderr, /cannot read --admin-keypair file/);
 });

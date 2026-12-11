@@ -141,7 +141,7 @@ scp ~/zk-devnet/authority.json root@<droplet>:/opt/ringside/zk-keeper.json
 ssh root@<droplet> 'chown 1000:1000 /opt/ringside/zk-keeper.json && chmod 400 /opt/ringside/zk-keeper.json'
 ```
 
-(The file must exist before the service starts, or Docker creates a directory in its place.) Put the ZK settings in their own file, `/opt/ringside/ringside/deploy/zk.env` (start from `zk.env.example`; it is git-ignored). **Never add ZK settings to `deploy/.env`**: that file is read by the paper app's services, and a ZK setting that goes wrong there must not be able to touch them. Only the `zk` profile service (and caddy, for `ZK_CONNECT_SRC`) reads `zk.env`; the compose file needs Docker Compose 2.24 or newer for the optional `env_file` it uses (the droplet's `setup.sh` installs a current one).
+(The file must exist before the service starts, or Docker creates a directory in its place. The faucet key is the same: the compose file mounts `/opt/ringside/zk-faucet.json` into the separate `zk-faucet` service on every start of it, whether or not `ZK_FAUCET=1`, so that file must exist before `zk-faucet` is ever started (see "Tester faucet" below, and P3.5). The keeper alone never mounts it, so this step does not need it. The faucet is optional; its key file is not, once you start `zk-faucet`.) Put the ZK settings in their own file, `/opt/ringside/ringside/deploy/zk.env` (start from `zk.env.example`; it is git-ignored). **Never add ZK settings to `deploy/.env`**: that file is read by the paper app's services, and a ZK setting that goes wrong there must not be able to touch them. Only the `zk` profile service (and caddy, for `ZK_CONNECT_SRC`) reads `zk.env`; the compose file needs Docker Compose 2.24 or newer for the optional `env_file` it uses (the droplet's `setup.sh` installs a current one).
 
 ```
 ZK_RPC_URL=https://api.devnet.solana.com      # treat as a secret if it carries an API key (the page's copy of it is public: step 8)
@@ -151,7 +151,7 @@ ZK_MARKET_SOURCES=1:hl:SOL    # id:hl:COIN (SOL, BTC, ETH) or id:paper:<mint>, c
 #ZK_INTERVAL_SECS=10               # default
 ```
 
-The keeper serves every market id in `ZK_MARKET_SOURCES` with **one `getProgramAccounts` scan per pass** (grouped by market) and posts all due marks in **one batched `set_mark` transaction** (split if it would exceed the transaction size). Marks are `round(usd x 2^64)` for every market; a paper (memecoin) market's USD price comes from the paper service's `markQ64` and the Hyperliquid SOL mid, and is posted only while the paper quote is under 30 s old. If the paper service is down or a mint is missing, only that market's mark is skipped. A market whose authority is not the keeper key is excluded and logged once. An older `zk.env` with only `ZK_MARKET=1` still works (it runs `--market 1 --mark-bot`, the same as `ZK_MARKET_SOURCES=1:hl:SOL`). Flags for running by hand: `--sources <list>` (or env `ZK_MARKET_SOURCES`), `--interval 10`.
+The keeper serves every market id in `ZK_MARKET_SOURCES` with **one `getProgramAccounts` scan per pass** (grouped by market) and posts all due marks in **one batched `set_mark` transaction** (split if it would exceed the transaction size). Marks are `round(usd x 2^64)` for every market; a paper (memecoin) market's USD price comes from the paper service's `markQ64` and the Hyperliquid SOL mid, and is posted only while the paper quote is under 30 s old. If the paper service is down or a mint is missing, only that market's mark is skipped. A market whose authority is not the keeper key, or whose price source is not Authority, is excluded and logged once. An older `zk.env` with only `ZK_MARKET=1` still works (it runs `--market 1 --mark-bot`, the same as `ZK_MARKET_SOURCES=1:hl:SOL`). Flags for running by hand: `--sources <list>` (or env `ZK_MARKET_SOURCES`), `--interval 10`.
 
 Then:
 
@@ -202,11 +202,13 @@ The public feed, the "Show PnL" toggle and theses are served by the main `social
 2. `docker compose up -d social`, then `docker compose logs social | grep -i zk`: no `zk disabled` line means the routes are on. `curl -s https://<app domain>/social/zk/public` answers `{"positions":[],"theses":[]}` (when off it answers 404).
 3. To turn them off again: delete `deploy/zk-social.env` and `docker compose up -d social`. Public reveals already stored stay in the database (they are permanent by design).
 
+`SOCIAL_DOMAIN` (in `deploy/.env`, default `APP_DOMAIN`) must equal the host that serves `/private`: the page signs the social sign-in only if the text names its own `location.host`, so a different `SOCIAL_DOMAIN` makes social sign-in fail on the page. The server lower-cases it and drops a default `:443`, as browsers do.
+
 The social image carries the program IDL (`/target/idl/ringside_zk_perps.json`), so no extra file is needed.
 
 ## Part 3: more coins and the faucet
 
-Part 3 adds markets 2 to 8 (BTC and ETH from Hyperliquid, five memecoins from the paper service) and a tester faucet. Markets 2-3 use the `major` tier (the SOL pilot's parameters) and markets 4-8 the `memecoin` tier (max 3x, 10% maintenance, widths 15/25/40%, tiers 50 / 100 / 1,000 USDC, close fee 0.25, max notional 3,000 USDC). Everything is devnet. Each command below is ONE line (paste it whole) and says which machine it runs on: **[laptop]** is WSL on the founder's Windows laptop (user `glyde`, repo `~/ringside-zk`, devnet keys only in `~/zk-devnet/`); **[droplet]** is the server (`/opt/ringside`). Placeholders in `<ANGLE BRACKETS>` are yours to fill; nothing here contains a key. `<ID>` is the pilot program id (the one printed by `solana address -k ~/zk-devnet/program-keypair.json`) and `<MINT>` is the test-USDC mint of step 5; use the same two values as for market 1.
+Part 3 adds markets 2 to 8 (BTC and ETH from Hyperliquid, five memecoins from the paper service) and a tester faucet. Markets 2-3 use the `major` tier (the SOL pilot's parameters) and markets 4-8 the `memecoin` tier (max_lev 3, band 2%, 10% maintenance, widths 15/25/40% with the page's caps long 3.0x / 2.9x / 2.1x and short 3.0x / 2.4x / 1.7x, tiers 50 / 100 / 1,000 USDC, close fee 0.25, max notional 3,000 USDC). Everything is devnet. Each command below is ONE line (paste it whole) and says which machine it runs on: **[laptop]** is WSL on the founder's Windows laptop (user `glyde`, repo `~/ringside-zk`, devnet keys only in `~/zk-devnet/`); **[droplet]** is the server (`/opt/ringside`). Placeholders in `<ANGLE BRACKETS>` are yours to fill; nothing here contains a key. `<ID>` is the pilot program id (the one printed by `solana address -k ~/zk-devnet/program-keypair.json`) and `<MINT>` is the test-USDC mint of step 5; use the same two values as for market 1.
 
 ### P3.1 Pick 5 coins (and get the founder's confirmation)
 
@@ -357,6 +359,7 @@ Every variable Part 3 added or changed:
 | Variable | File | Meaning |
 |----------|------|---------|
 | `ZK_MARKET_SOURCES` | `zk.env` | `id:hl:COIN` (Hyperliquid SOL, BTC or ETH), `id:paper:<mint>`, or `id:fixed:<usd>` (a held price, for winding a market down; e.g. `4:fixed:0.0031`), comma separated; the keeper serves exactly these ids. If unset, the old `ZK_MARKET=1` form still runs market 1 with the SOL mark |
+| `ZK_INTERVAL_SECS` | `zk.env` | seconds between keeper passes (one program scan each); the default changed from 5 to 10 (compose file and `keeper-cli --interval`). An older `zk.env` that sets it keeps its own value |
 | `ZK_PAPER_URL` | `zk.env` | the paper service as the keeper reaches it; default `http://social:8791` (leave unset). Also the default for `zk-pick-coins-cli` |
 | `ZK_MARKETS` | `zk-social.env` | `<market address>:<COIN>` list for the social `/zk/markets` route and the page's market list |
 | `ZK_FAUCET` | `zk.env` | `1` turns the faucet on (in its own service, `zk-faucet`; off otherwise). The keeper ignores it |
@@ -411,7 +414,7 @@ curl -s https://<app domain>/zk-faucet/status
 cd /opt/ringside/ringside/deploy && docker compose logs --tail 60 zk-keeper zk-faucet
 ```
 
-Expect `keeper up: 8 markets`, and `mark-bot: set_mark ok (8 markets, 1 tx)` about every 10-20 s. A market whose price is skipped (paper service down, mint missing, quote older than 30 s) is logged and the others keep posting. A market whose authority is not the keeper key is logged once and excluded.
+Expect `keeper up: 8 markets`, and `mark-bot: set_mark ok (8 markets, 1 tx)` about every 10-20 s. A market whose price is skipped (paper service down, mint missing, quote older than 30 s) is logged and the others keep posting. A market whose authority is not the keeper key, or whose price source is not Authority, is logged once and excluded.
 
 Then open `https://<app domain>/private`, pick a coin in the market list, claim from the faucet with a fresh wallet, and open the smallest tier.
 
@@ -421,8 +424,8 @@ If a memecoin's price source dies (no fresh price for about 24 h, delisted pool,
 
 1. **Announce a close deadline** to the testers (for example 48 h out). Nothing on chain is needed for this.
 2. **Delist and hold the price.** **[droplet]** in `zk-social.env`, remove the coin's `<ADDR>:<LABEL>` from `ZK_MARKETS` (the page stops offering the market, so no new opens from the page), then `docker compose up -d social`. In `zk.env`, change its entry in `ZK_MARKET_SOURCES` to the last good price, for example `4:paper:<mint>` becomes `4:fixed:<last good usd>`, then `docker compose --profile zk up -d zk-keeper`. Delisting only hides the market in the page: `request_open` has no window check, so someone calling the program directly could still open while a fresh mark exists. Such an open is filled at the held price, and its range then lives for `range_lifetime` (24 h) from that fill.
-3. **Keep it held, and keep the keeper serving it, for at least `range_lifetime` (24 h) plus the grace (150 or 300 slots as calibrated, 1 to 2 min) after the last possible open, in practice 25 h or more after step 2.** With a fresh held mark: owners' close requests are filled (`fill_close`); ranges that were not refreshed expire, count as out of range, and the keeper starts their grace clock and then forfeits them (`mark_out_of_range`, `forfeit`); owners settle or claim. The held price is a made-up exit price, which is acceptable on devnet and is why the announcement matters.
-4. **Remove it from `ZK_MARKET_SOURCES` only when every account on the market is Done.** Closed positions can be settled for 30 days and forfeited ones claimed for 7 days; after those windows the keeper's `sweep_unclaimed` moves the rest to the LP, and the keeper only does that for markets it serves. Check the market's accounts (`open_accounts` and `liable_accounts` on the market account) before removing the source.
+3. **Keep it held, and keep the keeper serving it, until `liable_accounts` on the market account is 0.** Hold, do not time it. While the held mark is fresh, an open that reaches the program directly is still filled (delisting and `close-opens` only narrow that), and a position whose owner keeps refreshing it never expires, so the hold, and with it the fresh mark that still allows opens, can last 30 days or more: a Closed position can be settled for `settle_window_secs` (30 days) and only then does `sweep_unclaimed` move it to the LP; a Forfeited one can be claimed for 7 days. A position nobody refreshes needs at least `range_lifetime` (24 h) plus the grace (150 or 300 slots as calibrated, 1 to 2 min) after the last possible open before its range expires, so "25 h after step 2" is only the earliest that unrefreshed ranges can start to be forfeited, not a time to stop. With a fresh held mark: owners' close requests are filled (`fill_close`); ranges that were not refreshed expire, count as out of range, and the keeper starts their grace clock and then forfeits them (`mark_out_of_range`, `forfeit`); owners settle or claim. The held price is a made-up exit price, which is acceptable on devnet and is why the announcement matters.
+4. **Remove it from `ZK_MARKET_SOURCES` only when `liable_accounts` is 0** (every account Done). `open_accounts` is not enough: it counts only Open and PendingClose accounts, while Closed, Forfeited and pending accounts still hold escrow. Closed positions can be settled for 30 days and forfeited ones claimed for 7 days; after those windows the keeper's `sweep_unclaimed` moves the rest to the LP, and the keeper only does that for markets it serves. Read `liable_accounts` on the market account before removing the source.
 
 Two optional tools, **[laptop]**, both through `client/scripts/zk-market-admin.mjs` with the authority key. Each needs `--market-id` AND `--address <market address>` (it must equal the market of that id: every market shares one authority, so a mistyped id would otherwise hit a live market), prints the id, address and current mark, and sends nothing if the read fails.
 
@@ -469,6 +472,8 @@ cd ~/ringside-zk/client && ZK_LOCALNET_SO=<path to the v0 build .so> npm run tes
 
 ## What the pilot tells users (copy of the page's statements)
 
+These lines are the page's own text (`client/src/zk/page/copy.ts`), word for word; `test/zk-deploy.test.mjs` fails if they drift apart.
+
 - This is a devnet pilot. Nothing here is real money, and it may be reset at any time.
 - The proving keys are DEV keys from a single-contributor setup. Do not trust them with anything of value.
 - What is public: your collateral tier, the entry and exit times, your price range, and your settled PnL on chain.
@@ -476,9 +481,10 @@ cd ~/ringside-zk/client && ZK_LOCALNET_SO=<path to the v0 build .so> npm run tes
 - If you make a position public, its side, size and entry become public permanently, and anyone can then work out its PnL, including after it closes.
 - Ringside's capital is the LP: you trade against it, not against other traders.
 - The admin controls the devnet price. It is set by a bot (Hyperliquid mid prices for SOL, BTC and ETH; see the memecoin note for memecoins) and is not an oracle.
-- Memecoin marks are the paper app's TWAP of mainnet pools, posted by Ringside's bot (admin-controlled). Anyone willing to spend real money in a thin mainnet pool can move them (up to 15% per TWAP window, more if sustained); paper-app trades do not. Only test USDC is at stake.
-- The faucet keeps your wallet and IP address for 7 days to enforce its limits, and a faucet is cheap to farm with fresh wallets; the daily caps bound that. Your positions on chain were already linked to your wallet; side and size stay private.
-- Making a position public is permanent. The "Show PnL" setting only controls whether Ringside displays the PnL, not whether others can compute it.
+- This is a memecoin market. Compared with SOL it has lower leverage, a wider price band and a shorter grace period before an out-of-range position is forfeited, because memecoin prices move fast. The mark is the paper app's TWAP of mainnet pools, posted by Ringside's bot, so it is admin-controlled and not an oracle. Anyone willing to spend real money in a thin mainnet pool can move it (up to 15% per TWAP window, more if sustained). Paper-app trades do not move it. Only test USDC is at stake here.
+- Need devnet USDC to try this? The faucet gives 1,000 test USDC and 0.05 SOL, once per wallet per day. Your wallet signs a free message; no transaction is sent from your wallet. The faucet keeps your wallet and IP address for 7 days to enforce its limits, and a faucet is cheap to farm with fresh wallets; the daily caps bound that. Your positions on chain were already linked to your wallet; side and size stay private.
+- Optional: make a position public and post a thesis. Making a position public is permanent.
+- Off by default. This only controls whether Ringside displays the PnL of your closed public positions. It does not hide it: a public position's side, size and entry are public, so anyone can compute its PnL, including after it closes. Open public positions always show a live PnL computed from the public mark.
 
 ## Dry run record
 
