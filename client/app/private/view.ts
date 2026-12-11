@@ -2,7 +2,7 @@
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel } from "./copy";
 import { lateClaim, leverageCap, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
 import { isMemecoin } from "../../src/zk/page/markets";
-import { isPublic, myPublic, parseThesisForm, type FeedPosition, type SocialState } from "../../src/zk/page/social";
+import { isPublic, myPublic, parseThesisForm, sharedWith, type FeedPosition, type SocialState } from "../../src/zk/page/social";
 
 type Child = Node | string | null | false | undefined;
 function h(tag: string, attrs: Record<string, unknown> | null, ...kids: Child[]): HTMLElement {
@@ -39,6 +39,11 @@ export interface Handlers {
   cancelReveal(): void;
   /** Only ever called from the in-page confirm button. */
   confirmReveal(account: string): void;
+  /** Private sharing: opens the in-page share form; only its Share button calls `share`. */
+  askShare(account: string): void;
+  cancelShare(): void;
+  share(account: string, viewer: string): void;
+  unshare(account: string): void;
   /** The market picker. */
   selectMarket(id: number): void;
   /** Asks the faucet for today's devnet USDC and SOL (the wallet signs a free message). */
@@ -170,11 +175,11 @@ export function mount(root: HTMLElement) {
     const posBox = section("positions", root);
     const active = document.activeElement;
     // Opening or closing a confirmation is the user's own tap: rebuild even though the tapped button still has focus.
-    const ck = JSON.stringify([s.confirm, soc.state.confirm]);
+    const ck = JSON.stringify([s.confirm, soc.state.confirm, soc.state.shareAsk]);
     const confirmChanged = keys.get("pos-confirm") !== ck;
     keys.set("pos-confirm", ck);
     const views = s.positions.map((p) => positionView(s, p));
-    const pkey = JSON.stringify([s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
+    const pkey = JSON.stringify([s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
     paint("positions", pkey, () => {
       if (s.step !== "ready") return [];
       const out: Node[] = [h("h2", null, "Your positions")];
@@ -258,6 +263,26 @@ function card(s: State, v: PositionView, hd: Handlers, soc: SocialView, coin: st
           h("button", { class: "short", disabled: !!soc.state.busy, onclick: () => hd.confirmReveal(p.account) }, soc.state.busy ?? COPY.revealConfirm))));
     } else kids.push(h("div", { class: "actions" }, h("button", { disabled: !!s.busy || !!soc.state.busy, onclick: () => hd.askReveal(p.account) }, "Make public…")));
   }
+  // Share with one wallet: only while the position is private and live. The form is in-page; only its Share button sends anything.
+  const live = c.status === "open" || c.status === "pendingOpen" || c.status === "pendingClose";
+  if (soc.enabled && live && !isPublic(soc.state, p.account)) {
+    const viewer = sharedWith(soc.state, p.account);
+    if (soc.state.shareAsk === p.account) {
+      const input = h("input", { id: `sh-${p.account}`, type: "text", autocomplete: "off", spellcheck: "false", placeholder: "Wallet address", "aria-label": "Wallet address to share with" }) as HTMLInputElement;
+      kids.push(h("div", { class: "grace", role: "dialog", "aria-labelledby": `shh-${p.account}`, "aria-describedby": `shd-${p.account}` },
+        h("b", { id: `shh-${p.account}`, style: "font-size:18px" }, COPY.shareTitle),
+        h("span", { id: `shd-${p.account}` }, COPY.shareBody),
+        input,
+        h("div", { class: "actions" },
+          h("button", { onclick: hd.cancelShare }, "Cancel"),
+          h("button", { class: "short", disabled: !!soc.state.busy, onclick: () => hd.share(p.account, input.value) }, soc.state.busy ?? "Share"))));
+    } else {
+      const acts: Child[] = [h("button", { disabled: !!s.busy || !!soc.state.busy, onclick: () => hd.askShare(p.account) }, viewer ? "Share with another wallet…" : "Share with one wallet…")];
+      if (viewer) acts.push(h("button", { disabled: !!soc.state.busy, onclick: () => hd.unshare(p.account) }, "Stop sharing"));
+      if (viewer) kids.push(h("p", { class: "muted" }, `Shared with ${shortAddr(viewer)}.`));
+      kids.push(h("div", { class: "actions" }, ...acts));
+    }
+  }
   return h("section", { class: "card pos" }, ...kids);
 }
 
@@ -304,6 +329,22 @@ function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialVi
     if (st.notice) kids.push(h("p", { role: "status" }, st.notice));
     if (st.error) kids.push(h("p", { class: "err", role: "alert" }, st.error));
     return [h("section", { class: "card" }, ...kids)];
+  });
+
+  put("shared", JSON.stringify([soc.enabled, ready, st.session, (st.received ?? []).map((r) => [r.account, r.side, r.N.toString(), r.tierIndex]), s.markets.map((m) => m.coin)]), () => {
+    const got = st.received ?? [];
+    if (!soc.enabled || !ready || st.session !== "ready" || !got.length) return [];
+    return [h("h2", null, COPY.sharedWithYou), h("p", { class: "muted" }, COPY.sharedWithYouNote),
+      ...got.map((r) => {
+        const m = s.markets.find((x) => x.coin === r.coin);
+        const tier = m ? s.views[m.id]?.tiers[r.tierIndex] : undefined;
+        return h("section", { class: "card pos" },
+          h("header", null, h("h3", null, `${r.side === 0 ? "Long" : "Short"} ${r.coin} · ${shortAddr(r.owner)}`), h("span", { class: "pill" }, "Shared with you")),
+          h("div", { class: "rows" },
+            row("Size", `${fmtUsdc(r.N)} USDC`),
+            row("Collateral tier", tier !== undefined ? `${fmtUsdc(tier)} USDC` : `Tier ${r.tierIndex + 1}`),
+            row("Position", shortAddr(r.account))));
+      })];
   });
 
   put("thesis", JSON.stringify([soc.enabled, ready, st.session, mine.map((p) => p.account), st.busy]), () => {

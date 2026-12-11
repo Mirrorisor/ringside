@@ -785,3 +785,159 @@ test("a thesis must be about a listed market: an unlisted coin is refused, a cit
     assert.deepEqual((await s2.call("GET", "/zk/public?market=BTC")).json.theses, []);
   } finally { s2.close(); }
 });
+
+// ---- private sharing: one chosen wallet can see a position ----
+import { sealShare, openShare, viewPublicKey, SHARE_BOX_LEN } from "../dist/zk/share.js";
+import { deriveKeys } from "../dist/zk/keys.js";
+import { parseShareTarget, sharedWith } from "../dist/zk/page/social.js";
+import { PublicKey as SharePk } from "@solana/web3.js";
+
+const pkOf = (w) => new SharePk(w);
+const b64 = (u) => Buffer.from(u).toString("base64");
+const viewKeysFor = async (n) => (await deriveKeys(new Uint8Array(64).fill(n))).viewSecret;
+
+test("share box: only the chosen wallet's view key opens it, and only for that account and that wallet", async () => {
+  const account = pkOf(newAccount()), viewer = pkOf(newUser().wallet), other = pkOf(newUser().wallet);
+  const vs = await viewKeysFor(3), wrong = await viewKeysFor(4);
+  const plain = { side: 1, N: 297_000_000n, tierIndex: 2, widthBps: 1500 };
+  const box = sealShare(account, viewer, viewPublicKey(vs), plain);
+  assert.equal(box.length, SHARE_BOX_LEN);
+  assert.deepEqual(openShare(account, viewer, vs, box), plain);
+  assert.equal(openShare(account, viewer, wrong, box), null, "another view key");
+  assert.equal(openShare(pkOf(newAccount()), viewer, vs, box), null, "replayed onto another account");
+  assert.equal(openShare(account, other, vs, box), null, "handed to another wallet");
+  const bad = Uint8Array.from(box); bad[70] ^= 1;
+  assert.equal(openShare(account, viewer, vs, bad), null, "tampered");
+  assert.equal(openShare(account, viewer, vs, box.slice(0, 95)), null, "short");
+  // A fresh ephemeral key each time: two shares of the same position look unrelated.
+  assert.notDeepEqual(sealShare(account, viewer, viewPublicKey(vs), plain), box);
+  // The view key is derived from the same signature as the master secret, and is separate from it and from the memo key.
+  const k = await deriveKeys(new Uint8Array(64).fill(3));
+  assert.deepEqual(k.viewSecret, vs);
+  assert.notDeepEqual(k.viewSecret, k.memoKey);
+});
+
+test("sharing: the owner seals for one wallet with a view key, only that wallet gets the box, and the server never sees the position", async () => {
+  const s = await setup();
+  try {
+    const owner = await s.login(), viewer = await s.login(), stranger = await s.login();
+    const account = await s.putAccount(owner, { side: 1 });
+    const vs = await viewKeysFor(9);
+    const box = sealShare(pkOf(account), pkOf(viewer.wallet), viewPublicKey(vs), { side: 1, N, tierIndex: 0, widthBps: 1000 });
+    const body = { account, viewer: viewer.wallet, box: b64(box) };
+
+    // No view key yet: refused before any chain read.
+    let r = await s.call("POST", "/zk/share", { token: owner.token, body });
+    assert.equal(r.status, 409); assert.equal(code(r), "no_view_key");
+    assert.deepEqual((await s.call("GET", `/zk/viewkey?wallet=${viewer.wallet}`, { token: owner.token })).json, { wallet: viewer.wallet, viewKey: null });
+    assert.equal((await s.call("POST", "/zk/viewkey", { token: viewer.token, body: { viewKey: b64(viewPublicKey(vs)) } })).status, 200);
+    assert.equal((await s.call("GET", `/zk/viewkey?wallet=${viewer.wallet}`, { token: owner.token })).json.viewKey, b64(viewPublicKey(vs)));
+
+    // Only the owner can share; not with itself; the box must be exactly 96 bytes.
+    assert.equal(code(await s.call("POST", "/zk/share", { token: stranger.token, body })), "not_owner");
+    await s.call("POST", "/zk/viewkey", { token: owner.token, body: { viewKey: b64(viewPublicKey(await viewKeysFor(10))) } });
+    assert.equal(code(await s.call("POST", "/zk/share", { token: owner.token, body: { ...body, viewer: owner.wallet } })), "self_share");
+    assert.equal(code(await s.call("POST", "/zk/share", { token: owner.token, body: { ...body, box: b64(box.slice(0, 95)) } })), "invalid_share");
+    assert.equal(code(await s.call("POST", "/zk/share", { token: owner.token, body: { ...body, extra: 1 } })), "invalid_share");
+
+    r = await s.call("POST", "/zk/share", { token: owner.token, body });
+    assert.equal(r.status, 200, r.text);
+    const got = (await s.call("GET", "/zk/shares", { token: viewer.token })).json;
+    assert.equal(got.received.length, 1);
+    assert.equal(got.received[0].owner, owner.wallet);
+    assert.equal(got.received[0].coin, "SOL");
+    assert.deepEqual(openShare(pkOf(account), pkOf(viewer.wallet), vs, Buffer.from(got.received[0].box, "base64")), { side: 1, N, tierIndex: 0, widthBps: 1000 });
+    assert.deepEqual((await s.call("GET", "/zk/shares", { token: stranger.token })).json, { received: [], given: [] });
+    assert.deepEqual((await s.call("GET", "/zk/shares", { token: owner.token })).json.given.map((g) => [g.account, g.viewer]), [[account, viewer.wallet]]);
+    // The public feed is untouched: sharing is not making public.
+    assert.deepEqual((await s.call("GET", "/zk/public?market=SOL")).json.positions, []);
+
+    // Sharing again with another wallet replaces the first viewer.
+    const vs2 = await viewKeysFor(11);
+    await s.call("POST", "/zk/viewkey", { token: stranger.token, body: { viewKey: b64(viewPublicKey(vs2)) } });
+    const box2 = sealShare(pkOf(account), pkOf(stranger.wallet), viewPublicKey(vs2), { side: 1, N, tierIndex: 0, widthBps: 1000 });
+    assert.equal((await s.call("POST", "/zk/share", { token: owner.token, body: { account, viewer: stranger.wallet, box: b64(box2) } })).status, 200);
+    assert.equal((await s.call("GET", "/zk/shares", { token: viewer.token })).json.received.length, 0);
+    assert.equal((await s.call("GET", "/zk/shares", { token: stranger.token })).json.received.length, 1);
+
+    // A reopened account (new commitment) no longer hands out the old box.
+    const cm2 = await commitment(POS_SECRET + 1n, 0, N, SALT);
+    s.chain.set(account, { ...s.chain.get(account), commitment: be32(cm2) });
+    s.setNow(s.t + 10_000); // past the 5 s view cache
+    assert.equal((await s.call("GET", "/zk/shares", { token: stranger.token })).json.received.length, 0);
+
+    // Stop sharing.
+    assert.deepEqual((await s.call("POST", "/zk/unshare", { token: stranger.token, body: { account } })).json, { ok: true, removed: false }, "only the owner can stop it");
+    assert.deepEqual((await s.call("POST", "/zk/unshare", { token: owner.token, body: { account } })).json, { ok: true, removed: true });
+    assert.deepEqual((await s.call("GET", "/zk/shares", { token: owner.token })).json.given, []);
+
+    // Nothing about the position is in the database in the clear.
+    const rows = JSON.stringify([...s.store.database.prepare("SELECT * FROM zk_viewkeys").all()]);
+    assert.ok(!rows.includes(b64(vs)), "only the public half of a view key is stored");
+  } finally { s.close(); }
+});
+
+test("sharing: needs a session, a listed market and well-formed input", async () => {
+  const s = await setup();
+  try {
+    const owner = await s.login(), viewer = await s.login();
+    await s.call("POST", "/zk/viewkey", { token: viewer.token, body: { viewKey: b64(viewPublicKey(await viewKeysFor(5))) } });
+    const account = await s.putAccount(owner, { view: { market: "NotListed" } });
+    const body = { account, viewer: viewer.wallet, box: b64(new Uint8Array(96)) };
+    assert.equal((await s.call("POST", "/zk/share", { body })).status, 401);
+    assert.equal((await s.call("GET", "/zk/shares")).status, 401);
+    assert.equal(code(await s.call("POST", "/zk/share", { token: owner.token, body })), "unknown_market");
+    assert.equal(code(await s.call("POST", "/zk/share", { token: owner.token, body: { ...body, account: newAccount() } })), "unknown_account");
+    assert.equal(code(await s.call("POST", "/zk/viewkey", { token: owner.token, body: { viewKey: "short" } })), "invalid_view_key");
+    assert.equal(code(await s.call("POST", "/zk/viewkey", { token: owner.token, body: { viewKey: b64(new Uint8Array(33)) } })), "invalid_view_key");
+    assert.equal(code(await s.call("GET", "/zk/viewkey?wallet=nope", { token: owner.token })), "invalid_wallet");
+    assert.equal((await s.call("DELETE", "/zk/share", { token: owner.token })).status, 405);
+  } finally { s.close(); }
+});
+
+test("page: share form state and the share target check", () => {
+  let st = initialSocial();
+  assert.equal(st.shareAsk, null);
+  st = reduceSocial(st, { type: "ask-share", account: "A1" });
+  assert.equal(st.shareAsk, "A1");
+  st = reduceSocial(st, { type: "cancel-share" });
+  assert.equal(st.shareAsk, null);
+  st = reduceSocial(reduceSocial(st, { type: "ask-share", account: "A1" }), { type: "shared", account: "A1", viewer: "V1", at: 1 });
+  assert.equal(st.shareAsk, null);
+  assert.equal(sharedWith(st, "A1"), "V1");
+  st = reduceSocial(st, { type: "shared", account: "A1", viewer: "V2", at: 2 });
+  assert.equal(sharedWith(st, "A1"), "V2", "one viewer per position");
+  assert.equal(st.given.length, 1);
+  st = reduceSocial(st, { type: "unshared", account: "A1" });
+  assert.equal(sharedWith(st, "A1"), null);
+  const isAddr = (a) => a.length >= 32;
+  assert.deepEqual(parseShareTarget("  ", "Me", isAddr).ok, false);
+  assert.deepEqual(parseShareTarget("x", "Me", isAddr).ok, false);
+  const me = "M".repeat(40);
+  assert.equal(parseShareTarget(` ${me} `, me, isAddr).ok, false);
+  assert.deepEqual(parseShareTarget(` ${"V".repeat(40)} `, me, isAddr), { ok: true, viewer: "V".repeat(40) });
+});
+
+test("page client: sharing sends only the sealed box, never the position", async () => {
+  const sent = [];
+  const vk = new Uint8Array(32).fill(5);
+  const fakeFetch = async (url, init) => {
+    sent.push({ url, method: init?.method, body: init?.body });
+    if (url.endsWith("/auth/nonce")) return { status: 200, json: async () => ({ message: signInFor("OwnerW") }) };
+    if (url.endsWith("/auth/verify")) return { status: 200, json: async () => ({ token: "tok" }) };
+    if (url.includes("/zk/viewkey?wallet=")) return { status: 200, json: async () => ({ wallet: "V", viewKey: b64(vk) }) };
+    if (url.endsWith("/zk/shares")) return { status: 200, json: async () => ({ received: [{ account: "A", owner: "O", coin: "SOL", box: b64(new Uint8Array(96).fill(1)), sharedAt: 5 }, { account: 1 }], given: [{ account: "A2", viewer: "V2", sharedAt: 6 }] }) };
+    return { status: 200, json: async () => ({ ok: true, removed: true }) };
+  };
+  const api = createSocialApi({ base: "http://social.test", fetch: fakeFetch, sign: async () => new Uint8Array(64).fill(7) });
+  await api.signIn("OwnerW");
+  assert.deepEqual(await api.viewKeyOf("V"), vk);
+  const box = new Uint8Array(96).fill(9);
+  await api.share("A", "V", box);
+  assert.deepEqual(JSON.parse(sent.at(-1).body), { account: "A", viewer: "V", box: b64(box) });
+  assert.equal(await api.unshare("A"), true);
+  const sh = await api.shares();
+  assert.equal(sh.received.length, 1, "malformed rows are dropped");
+  assert.deepEqual(sh.received[0].box, new Uint8Array(96).fill(1));
+  assert.deepEqual(sh.given, [{ account: "A2", viewer: "V2", sharedAt: 6 }]);
+});
