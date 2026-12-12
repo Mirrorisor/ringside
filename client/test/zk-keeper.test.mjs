@@ -454,7 +454,7 @@ test("pyth: the feed account is read as the program reads it, and anything it re
   assert.deepEqual(ok, { ok: true, mark: { markQ64: 150n * Q, markSlot: 9_990, markTs: 1_000_090 } });
   assert.deepEqual(readPythMark(null, SOL_FEED), { ok: false, reason: "missing" });
   assert.deepEqual(readPythMark({ owner: other, data: update() }, SOL_FEED), { ok: false, reason: "missing" }, "not owned by the Pyth receiver");
-  const bad = (o, d) => assert.deepEqual(readPythMark(d ?? feedInfo(o), SOL_FEED), { ok: false, reason: "bad" }, JSON.stringify(o));
+  const bad = (o, d) => assert.deepEqual(readPythMark(d ?? feedInfo(o), SOL_FEED), { ok: false, reason: "bad" }, String(Object.keys(o ?? {})));
   bad({ verification: 0 });
   bad({ feed: BTC_FEED });
   bad({ price: 0n });
