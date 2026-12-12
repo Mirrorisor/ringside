@@ -630,3 +630,86 @@ test("privacy meter: open positions against the market's minimum, counts only", 
   assert.match(privacyLine(0, 5).text, /^0 open positions/);
   for (const [a, b] of [[undefined, 5], [5, undefined], [NaN, 5], [-1, 5], [2.5, 5]]) assert.equal(privacyLine(a, b), null, `${a}, ${b}`);
 });
+
+// ---- Pyth-priced markets on the page ------------------------------------------------------------------------------------------------
+import { pagePriceSource, priceRemaining, priceAccounts as pagePriceAccounts, pageMark } from "../dist/zk/page/price.js";
+import { pythFeedAccount as feedAccountOf, pythQ64 as q64Of, PYTH_RECEIVER as RECEIVER } from "../dist/zk/pythmark.js";
+import { priceUnavailableCodes, isPriceUnavailable } from "../dist/zk/page/errors.js";
+import { PublicKey as PK } from "@solana/web3.js";
+
+const PAGE_SOL_FEED = Buffer.from("ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d", "hex");
+/** A PriceUpdateV2 as the Pyth receiver lays it out: $150.00000000 with a 1% confidence interval by default. */
+function pageUpdate({ feed = PAGE_SOL_FEED, price = 15_000_000_000n, conf = 150_000_000n, exponent = -8, publish = 1_000_090, verification = 1 } = {}) {
+  const d = Buffer.alloc(134);
+  Buffer.from([34, 241, 35, 99, 157, 126, 244, 205]).copy(d, 0);
+  d[40] = verification;
+  feed.copy(d, 41);
+  d.writeBigInt64LE(price, 73);
+  d.writeBigUInt64LE(conf, 81);
+  d.writeInt32LE(exponent, 89);
+  d.writeBigInt64LE(BigInt(publish), 93);
+  d.writeBigInt64LE(BigInt(publish - 1), 101);
+  d.writeBigUInt64LE(9_990n, 125);
+  return d;
+}
+const pyMarket = { priceSource: { pyth: [[...PAGE_SOL_FEED]] } };
+
+test("Pyth page: the source of a decoded market names the feed account; other markets keep their own mark and pass no account", () => {
+  const s = pagePriceSource(pyMarket);
+  assert.equal(s.kind, "pyth");
+  assert.equal(s.account.toBase58(), "7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE", "SOL/USD sponsored feed, shard 0");
+  assert.ok(s.account.equals(feedAccountOf(PAGE_SOL_FEED)));
+  assert.deepEqual(priceRemaining(s).map(String), [s.account.toBase58()]);
+  assert.deepEqual(pagePriceAccounts(s).map(String), [s.account.toBase58()]);
+  for (const raw of [{ priceSource: { authority: {} } }, { priceSource: { perpsMarket: [PK.default] } }, {}]) {
+    const m = pagePriceSource(raw);
+    assert.equal(m.kind, "market");
+    assert.deepEqual(priceRemaining(m), []);
+  }
+  assert.throws(() => pagePriceSource({ priceSource: { pyth: [new Array(32).fill(0)] } }), new RegExp(COPY.priceUnavailable.slice(0, 20)));
+  assert.throws(() => pagePriceSource({ priceSource: { pyth: [[1, 2, 3]] } }));
+});
+
+test("Pyth page: the mark is the feed's price, the same Q64 the program computes; a market-priced market gives its own mark", () => {
+  const s = pagePriceSource(pyMarket);
+  const r = pageMark(s, 0n, { owner: RECEIVER, data: pageUpdate() }, 1_000_100);
+  assert.ok(r.ok);
+  assert.equal(r.markQ64, q64Of(15_000_000_000n, -8));
+  assert.equal(r.markQ64, 150n * 2n ** 64n);
+  assert.equal(r.markTs, 1_000_090);
+  assert.deepEqual(pageMark({ kind: "market" }, 42n, null, 0), { ok: true, markQ64: 42n });
+});
+
+test("Pyth page: a missing, refused or stale feed price cannot price a trade, with plain copy", () => {
+  const s = pagePriceSource(pyMarket);
+  const no = (feed, now = 1_000_100) => {
+    const r = pageMark(s, 99n, feed, now);
+    assert.equal(r.ok, false);
+    assert.equal(r.message, COPY.priceUnavailable);
+  };
+  no(null);
+  no(undefined);
+  no({ owner: PK.default, data: pageUpdate() }); // not the receiver's
+  no({ owner: RECEIVER, data: pageUpdate({ feed: Buffer.alloc(32, 7) }) }); // another feed
+  no({ owner: RECEIVER, data: pageUpdate({ verification: 0 }) }); // partially verified
+  no({ owner: RECEIVER, data: pageUpdate({ conf: 300_000_001n }) }); // confidence over 2%
+  no({ owner: RECEIVER, data: pageUpdate({ price: -1n }) });
+  no({ owner: RECEIVER, data: pageUpdate().subarray(0, 132) });
+  no({ owner: RECEIVER, data: pageUpdate({ publish: 1_000_000 }) }, 1_000_121); // 121 s old
+  no({ owner: RECEIVER, data: pageUpdate({ publish: 1_000_106 }) }, 1_000_100); // 6 s in the future
+  assert.ok(pageMark(s, 0n, { owner: RECEIVER, data: pageUpdate({ publish: 1_000_000 }) }, 1_000_120).ok, "120 s is still fresh");
+  assert.ok(pageMark(s, 0n, { owner: RECEIVER, data: pageUpdate({ publish: 1_000_105 }) }, 1_000_100).ok, "5 s ahead is accepted");
+});
+
+test("Pyth page: StaleMark and BadPriceAccount become plain copy; a moved price still says so first", () => {
+  const idl = { errors: [{ code: 6006, name: "StaleMark" }, { code: 6007, name: "BadPriceAccount" }, { code: 6011, name: "BadBand" }] };
+  const un = priceUnavailableCodes(idl), moved = priceErrorCodes(idl);
+  assert.deepEqual(un, [6006, 6007]);
+  for (const m of ["Error: StaleMark", "AnchorError: BadPriceAccount.", "custom program error: 0x1776", 'failed: {"Custom":6007}']) {
+    assert.ok(isPriceUnavailable(m, un), m);
+    assert.equal(friendlyError(m, moved, un), COPY.priceUnavailable, m);
+  }
+  assert.equal(friendlyError("custom program error: 0x177b", moved, un), COPY.priceMoved);
+  assert.equal(friendlyError("insufficient funds", moved, un), "insufficient funds");
+  assert.equal(isPriceUnavailable('{"Custom":60060}', un), false);
+});

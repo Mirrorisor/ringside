@@ -16,9 +16,10 @@ import idl from "../../../target/idl/ringside_zk_perps.json";
 import { initialState, openPreview, positionView, randomAccountId, reduce, sameSignature, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
-import { friendlyError, priceErrorCodes } from "../../src/zk/page/errors";
+import { friendlyError, priceErrorCodes, priceUnavailableCodes } from "../../src/zk/page/errors";
 import { createSocialApi, initialSocial, parseShareTarget, reduceSocial, type ReceivedShare, type SocialEvent, type SocialState } from "../../src/zk/page/social";
 import { fallbackMarkets, loadMarketsInfo, marketOwnerOk, resolveMarketId } from "../../src/zk/page/markets";
+import { pageMark, pagePriceSource, priceAccounts, priceRemaining, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError } from "../../src/zk/page/faucet";
 
@@ -142,13 +143,27 @@ const toChain = (pk: PublicKey, a: any): ChainAccount => ({
   maxPayoutMult: a.maxPayoutMult, forfeitPenaltyBps: a.forfeitPenaltyBps, claimWindowSecs: Number(a.claimWindowSecs), settleWindowSecs: Number(a.settleWindowSecs),
 });
 const marketKey = (id: number = state.marketId) => marketPda(programId!, id);
-async function readMarket(id: number = state.marketId): Promise<{ raw: any; view: MarketView; slot: number; now: number }> {
+/**
+ * Reads a market and prices it. A Pyth-priced market's mark is the price in its feed account (read after the market, and the slot after that, so
+ * `now` is never older than the price); `mark` says whether a trade can be priced now. When it cannot, the view keeps the last good mark shown.
+ */
+async function readMarket(id: number = state.marketId): Promise<{ raw: any; view: MarketView; slot: number; now: number; source: PagePriceSource; mark: PageMark }> {
   const { connection: conn, program: p } = chainSetup();
-  const [raw, slot] = await Promise.all([(p.account as any).zkMarket.fetch(marketKey(id)), conn.getSlot("confirmed")]);
+  const raw = await (p.account as any).zkMarket.fetch(marketKey(id));
+  const source = pagePriceSource(raw);
+  const [feeds, slot] = await Promise.all([
+    priceAccounts(source).length ? conn.getMultipleAccountsInfo(priceAccounts(source), "confirmed") : Promise.resolve([]),
+    conn.getSlot("confirmed"),
+  ]);
   let now = Math.floor(Date.now() / 1000);
   try { const t = await conn.getBlockTime(slot); if (t) now = t; } catch { /* newest slot may have no time yet */ }
-  return { raw, view: toMarketView(raw), slot, now };
+  const view = toMarketView(raw);
+  const mark = pageMark(source, view.markQ64, feeds[0], now);
+  view.markQ64 = mark.ok ? mark.markQ64 : source.kind === "pyth" ? (state.views[id]?.markQ64 ?? 0n) : view.markQ64;
+  return { raw, view, slot, now, source, mark };
 }
+/** The market read, refused with plain copy when its price cannot price a trade right now. */
+const priced = <T extends { mark: PageMark }>(m: T): T => { if (!m.mark.ok) throw new Error(m.mark.message); return m; };
 
 const unlistedMarkets = new Map<string, number | null>(); // market address -> verified id (null: not a market of this program)
 const commitmentOk = new Map<string, boolean>(); // account -> memo matches the on-chain commitment (checked once per account)
@@ -209,7 +224,8 @@ async function poll() {
 // ---- actions --------------------------------------------------------------------------------------------------------------------
 /** A message safe to show: never a secret (secrets are never put into errors), and trimmed. */
 const PRICE_CODES = priceErrorCodes(idl as unknown as { errors?: { code: number; name: string }[] });
-const msg = (e: unknown) => friendlyError(String((e as Error)?.message ?? e).split("\n")[0].slice(0, 240), PRICE_CODES);
+const UNAVAILABLE_CODES = priceUnavailableCodes(idl as unknown as { errors?: { code: number; name: string }[] });
+const msg = (e: unknown) => friendlyError(String((e as Error)?.message ?? e).split("\n")[0].slice(0, 240), PRICE_CODES, UNAVAILABLE_CODES);
 const ownerUsdc = (mint: PublicKey) => getAssociatedTokenAddressSync(mint, external!.owner);
 const fmaxFor = (maxRate: bigint, lifetime: bigint, slackSecs = 0n) => (maxRate * lifetime) / 3600n + (maxRate * slackSecs) / 3600n;
 
@@ -237,7 +253,7 @@ async function doOpen() {
     for (let i = 0; i < 8 && (await conn.getAccountInfo(account)); i++) { accountId = randomAccountId(); account = accountPda(programId!, marketKey(marketId), owner, accountId); }
     if (await conn.getAccountInfo(account)) throw new Error("Could not find a free account address. Try again.");
     // Read the mark as late as possible: the band is an exact function of it, and the proof below takes a while.
-    const m = await readMarket(marketId);
+    const m = priced(await readMarket(marketId));
     if (!marketOwnerOk((m.raw.authority as PublicKey).toBase58(), expectedAuthority)) throw new Error(COPY.wrongOwner);
     dispatch({ type: "market", id: marketId, market: m.view, slot: m.slot, now: m.now });
     if (state.marketId !== marketId) throw new Error("The market changed while preparing. Try again.");
@@ -261,9 +277,10 @@ async function doOpen() {
     dispatch({ type: "busy", label: COPY_PROVING });
     const proof = await prove("open", w, await files("open"));
     // The band and range are fixed by the mark we read; if it moved while proving, the program would refuse. Say so before asking the wallet.
-    if ((await readMarket(marketId)).view.markQ64 !== m.view.markQ64) throw new Error(COPY.priceMoved);
+    const m2 = priced(await readMarket(marketId));
+    if (m2.view.markQ64 !== m.view.markQ64) throw new Error(COPY.priceMoved);
     dispatch({ type: "busy", label: "Sending to the chain" });
-    await send(await requestOpenIx(p, { marketId, owner, accountId, ownerUsdc: usdc, commitment: be32(cm), tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo }));
+    await send(await requestOpenIx(p, { marketId, owner, accountId, ownerUsdc: usdc, commitment: be32(cm), tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo, remaining: priceRemaining(m.source) }));
   });
 }
 const COPY_PROVING = COPY.proving;
@@ -279,7 +296,7 @@ async function doRefresh(account: string, manual: boolean) {
     const pk = new PublicKey(account);
     // Read the market and account just before proving: the range is the grid around this mark, i_proof is this funding index.
     const marketId = pos.marketId;
-    const m = await readMarket(marketId);
+    const m = priced(await readMarket(marketId));
     const a = await (p.account as any).zkAccount.fetch(pk);
     if (Object.keys(a.status)[0] !== "open") throw new Error("This position is no longer open.");
     const { posSecret, salt } = await positionSecrets(keys!.masterSecret, pk);
@@ -293,7 +310,7 @@ async function doRefresh(account: string, manual: boolean) {
     dispatch({ type: "busy", label: COPY_PROVING });
     const proof = await prove("refresh", w, await files("refresh"));
     dispatch({ type: "busy", label: "Sending to the chain" });
-    await send(await refreshIx(p, { marketId, owner, accountId: big(a.accountId), lo: range.lo, hi: range.hi, iProof, proof }));
+    await send(await refreshIx(p, { marketId, owner, accountId: big(a.accountId), lo: range.lo, hi: range.hi, iProof, proof, remaining: priceRemaining(m.source) }));
   });
 }
 function autoRefresh() {
