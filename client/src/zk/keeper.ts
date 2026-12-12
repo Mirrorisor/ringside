@@ -27,6 +27,7 @@ import {
 import type { ZkProgram } from "./program.js";
 import { usdToMarkQ64, parseSources, paperUsd, hlMids as fetchHlMids, fetchPaperMarkets } from "./sources.js";
 import type { MarketSource, PaperRow } from "./sources.js";
+import { pythFeedAccount, readPythMark, pythFresh, feedIdHex } from "./pythmark.js";
 
 /** Reads the keeper's keypair file. A bad file gets a generic message: the parser's own text can quote the file's contents, which are a secret. */
 export function loadKeeperKeypair(path: string): Keypair {
@@ -43,14 +44,19 @@ export interface ZkMarketView {
   id: number;
   authority?: PublicKey;
   usdcMint: PublicKey;
-  priceSource?: { kind: "authority" } | { kind: "perps"; key: PublicKey };
+  priceSource?: { kind: "authority" } | { kind: "perps"; key: PublicKey } | { kind: "pyth"; feedId: Uint8Array; account: PublicKey };
   maxMarkAgeSlots: number;
   fillDelaySlots: number;
   openWindowSlots: number;
   ratePerHour: bigint;
   lastFundingTs: number;
+  /** The mark the program would use. For a Pyth market it is read from the market's Pyth feed account (see `withPythMarks`), not the market. */
   markQ64?: bigint;
   markSlot?: number;
+  /** Pyth markets only: when the price was published (unix seconds). */
+  markTs?: number;
+  /** Pyth markets only: whether the feed account could be read ("missing": not there or not Pyth's; "bad": a price the program refuses). */
+  pythStatus?: "ok" | "missing" | "bad";
 }
 
 /** The public account fields the keeper uses (no commitment, no memo). */
@@ -72,7 +78,8 @@ export interface ZkAccountView {
 }
 
 export interface Action { kind: "fillOpen" | "fillClose" | "observe" | "forfeit" | "sweep" | "crank"; account?: PublicKey }
-export interface PlanState { slot: number; now: number; mark: bigint; markSlot: number; market: ZkMarketView; accounts: ZkAccountView[] }
+/** `markTs`: Pyth markets only, the price's publish time; it must pass the program's age check, and fills need it to be after the request. */
+export interface PlanState { slot: number; now: number; mark: bigint; markSlot: number; markTs?: number; market: ZkMarketView; accounts: ZkAccountView[] }
 
 /** Call crank_funding when the market accrues funding and the index is older than this (seconds). */
 export const CRANK_AFTER_SECS = 300;
@@ -83,12 +90,15 @@ export const CRANK_AFTER_SECS = 300;
  * computed from re-read state never repeats an action that already took effect (the status or the clock fields it keys on have changed).
  */
 export function planActions(s: PlanState): Action[] {
-  const { slot, now, mark, markSlot, market: m } = s;
+  const { slot, now, mark, markSlot, markTs, market: m } = s;
   const out: Action[] = [];
   const maxAge = m.maxMarkAgeSlots;
   const half = Math.floor(maxAge / 2);
   // The program's `current_mark` errors on a mark older than max_mark_age_slots or from the future, or outside [1, 2^96).
-  const markFresh = mark >= 1n && mark < 1n << 96n && slot >= markSlot && slot - markSlot <= maxAge;
+  // A Pyth price must also have been published at most 120 s before the chain's time.
+  const markFresh = mark >= 1n && mark < 1n << 96n && slot >= markSlot && slot - markSlot <= maxAge && (markTs === undefined || pythFresh(markTs, now));
+  // A fill needs a price observed after the request: a later slot and, for Pyth, published after the request's time (held in closed_ts while pending).
+  const newer = (a: ZkAccountView) => markSlot > a.requestSlot && (markTs === undefined || markTs > a.closedTs);
 
   if (m.ratePerHour > 0n && now - m.lastFundingTs >= CRANK_AFTER_SECS) out.push({ kind: "crank" });
 
@@ -98,7 +108,7 @@ export function planActions(s: PlanState): Action[] {
         const earliest = a.requestSlot + m.fillDelaySlots;
         if (slot < earliest) break;
         const deadline = earliest + maxAge * 4;
-        if ((markFresh && markSlot > a.requestSlot) || slot >= deadline) out.push({ kind: "fillOpen", account: a.address });
+        if ((markFresh && newer(a)) || slot >= deadline) out.push({ kind: "fillOpen", account: a.address });
         break;
       }
       case "Closed":
@@ -110,7 +120,7 @@ export function planActions(s: PlanState): Action[] {
       case "PendingClose":
       case "Open": {
         if (!markFresh) break;
-        if (a.status === "PendingClose" && slot >= a.requestSlot + m.fillDelaySlots && markSlot > a.requestSlot) {
+        if (a.status === "PendingClose" && slot >= a.requestSlot + m.fillDelaySlots && newer(a)) {
           out.push({ kind: "fillClose", account: a.address });
           break;
         }
@@ -226,15 +236,42 @@ const n = (x: { toString(): string }): number => Number(x.toString());
 const b = (x: { toString(): string }): bigint => BigInt(x.toString());
 const statusOf = (s: object): ZkStatus => Object.keys(s)[0].replace(/^./, (c) => c.toUpperCase()) as ZkStatus;
 
-/** Anchor-decoded `ZkMarket` -> view. */
+/** Anchor-decoded `ZkMarket` -> view. A Pyth market's mark is left unset here: it comes from its feed account (`withPythMarks`). */
 export function marketView(raw: any): ZkMarketView {
   const ps = raw.priceSource;
+  let priceSource: ZkMarketView["priceSource"];
+  if (ps.authority !== undefined) priceSource = { kind: "authority" };
+  else if (ps.pyth !== undefined) { const feedId = Uint8Array.from(ps.pyth[0] as number[]); priceSource = { kind: "pyth", feedId, account: pythFeedAccount(feedId) }; }
+  else if (ps.perpsMarket !== undefined) priceSource = { kind: "perps", key: ps.perpsMarket[0] };
+  else throw new Error("unknown price source");
+  const pyth = priceSource.kind === "pyth";
   return {
-    id: raw.id, authority: raw.authority, usdcMint: raw.usdcMint,
-    priceSource: ps.authority !== undefined ? { kind: "authority" } : { kind: "perps", key: ps.perpsMarket[0] },
+    id: raw.id, authority: raw.authority, usdcMint: raw.usdcMint, priceSource,
     maxMarkAgeSlots: n(raw.maxMarkAgeSlots), fillDelaySlots: n(raw.fillDelaySlots), openWindowSlots: n(raw.openWindowSlots),
-    ratePerHour: b(raw.ratePerHour), lastFundingTs: n(raw.lastFundingTs), markQ64: b(raw.markQ64), markSlot: n(raw.markSlot),
+    ratePerHour: b(raw.ratePerHour), lastFundingTs: n(raw.lastFundingTs),
+    markQ64: pyth ? undefined : b(raw.markQ64), markSlot: pyth ? undefined : n(raw.markSlot),
   };
+}
+
+/** The remaining accounts every price-reading instruction of this market takes: the perps market, or the Pyth feed account. */
+export function priceAccounts(m: ZkMarketView): PublicKey[] | undefined {
+  if (m.priceSource?.kind === "perps") return [m.priceSource.key];
+  if (m.priceSource?.kind === "pyth") return [m.priceSource.account];
+  return undefined;
+}
+
+/**
+ * Fills in each Pyth market's mark from its feed account (`infos` keyed by the account's base58 address). An account that is missing or
+ * holds a price the program refuses leaves the mark at 0, so nothing that needs a price is planned (the stale-deadline refund still is).
+ */
+export function withPythMarks(markets: Map<number, ZkMarketView>, infos: Map<string, { owner: PublicKey; data: Uint8Array } | null>): Map<number, ZkMarketView> {
+  const out = new Map<number, ZkMarketView>();
+  for (const [id, m] of markets) {
+    if (m.priceSource?.kind !== "pyth") { out.set(id, m); continue; }
+    const r = readPythMark(infos.get(m.priceSource.account.toBase58()), m.priceSource.feedId);
+    out.set(id, r.ok ? { ...m, ...r.mark, pythStatus: "ok" } : { ...m, markQ64: 0n, markSlot: 0, markTs: undefined, pythStatus: r.reason });
+  }
+  return out;
 }
 /** Anchor-decoded `ZkAccount` -> view (commitment and memo are deliberately not carried). */
 export function accountView(address: PublicKey, raw: any): ZkAccountView {
@@ -279,7 +316,7 @@ export async function checkKeeperUsdc(conn: Connection, program: ZkProgram, mark
 }
 
 async function build(program: ZkProgram, market: ZkMarketView, a: Action, accts: Map<string, ZkAccountView>, keeperUsdc: PublicKey): Promise<TransactionInstruction[]> {
-  const base = { marketId: market.id, remaining: market.priceSource?.kind === "perps" ? [market.priceSource.key] : undefined };
+  const base = { marketId: market.id, remaining: priceAccounts(market) };
   if (a.kind === "crank") return crankFundingIx(program, base);
   const v = accts.get(a.account!.toBase58())!;
   const acct = { ...base, owner: v.owner!, accountId: v.accountId! };
@@ -305,12 +342,13 @@ async function ownerUsdc(program: ZkProgram, market: ZkMarketView, v: ZkAccountV
 export async function runOnce(conn: Connection, program: ZkProgram, marketId: number, signer: Keypair, opts: RunOptions): Promise<RunResult> {
   const marketKey = marketPda(program.programId, marketId);
   const ac = (program.account as any);
-  const mv = marketView(await ac.zkMarket.fetch(marketKey));
-  if (mv.priceSource?.kind !== "authority") throw new Error("keeper pilot supports Authority-priced markets only (perps-source marks arrive in Part 3)");
+  const { markets } = await fetchMarkets(conn, program, [marketId]);
+  const mv = markets.get(marketId);
+  if (!mv) throw new Error(`market ${marketId} not found on chain`);
+  if (mv.priceSource?.kind === "perps") throw new Error("keeper does not serve perps-priced markets yet");
   const accs = (await ac.zkAccount.all([{ memcmp: { offset: 8, bytes: marketKey.toBase58() } }])) as { publicKey: PublicKey; account: unknown }[];
   const views = accs.map((x) => accountView(x.publicKey, x.account));
-  const slot = await conn.getSlot("confirmed");
-  const now = (await conn.getBlockTime(slot)) ?? Math.floor(Date.now() / 1000);
+  const { slot, now } = await chainClock(conn); // read after the market and its price, so the slot is never older than the price
   opts.backoff?.beginPass();
   return executeMarket(conn, program, mv, views, slot, now, signer, opts.keeperUsdc, opts);
 }
@@ -318,7 +356,7 @@ export async function runOnce(conn: Connection, program: ZkProgram, marketId: nu
 async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketView, views: ZkAccountView[], slot: number, now: number, signer: Keypair, keeperUsdc: PublicKey, opts: RunOptions): Promise<RunResult> {
   const log = opts.log ?? (() => {});
   const tagM = `m${mv.id} `;
-  const planned = selectActions(planActions({ slot, now, mark: mv.markQ64 ?? 0n, markSlot: mv.markSlot ?? 0, market: mv, accounts: views }), opts.backoff, opts.maxActions ?? 20);
+  const planned = selectActions(planActions({ slot, now, mark: mv.markQ64 ?? 0n, markSlot: mv.markSlot ?? 0, markTs: mv.markTs, market: mv, accounts: views }), opts.backoff, opts.maxActions ?? 20);
   const byKey = new Map(views.map((v) => [v.address.toBase58(), v]));
   const res: RunResult = { planned, sent: 0, noops: 0, failed: 0 };
   if (planned.some((a) => a.kind === "forfeit")) await checkKeeperUsdc(conn, program, mv, signer.publicKey, keeperUsdc);
@@ -363,7 +401,7 @@ export interface ZkScan {
 /** The IDL's own spelling of an account type (it is camelCase in some Anchor IDLs, PascalCase in others). */
 const accountName = (program: ZkProgram, lower: string): string => ((program.idl as any).accounts as { name: string }[]).find((x) => x.name.toLowerCase() === lower)?.name ?? lower;
 
-/** All the given markets' accounts in ONE `getMultipleAccountsInfo`. */
+/** All the given markets' accounts in ONE `getMultipleAccountsInfo`, and the Pyth markets' feed accounts in one more (only when there are any). */
 export async function fetchMarkets(conn: Connection, program: ZkProgram, ids: number[]): Promise<{ markets: Map<number, ZkMarketView>; missing: number[] }> {
   const infos = ids.length ? await conn.getMultipleAccountsInfo(ids.map((id) => marketPda(program.programId, id)), "confirmed") : [];
   const markets = new Map<number, ZkMarketView>();
@@ -373,7 +411,10 @@ export async function fetchMarkets(conn: Connection, program: ZkProgram, ids: nu
     if (!info || !info.owner.equals(program.programId)) { missing.push(id); return; }
     try { markets.set(id, marketView((program.coder.accounts as any).decode(accountName(program, "zkmarket"), info.data))); } catch { missing.push(id); }
   });
-  return { markets, missing };
+  const feeds = [...new Set([...markets.values()].flatMap((m) => (m.priceSource?.kind === "pyth" ? [m.priceSource.account.toBase58()] : [])))];
+  if (!feeds.length) return { markets, missing };
+  const feedInfos = await conn.getMultipleAccountsInfo(feeds.map((k) => new PublicKey(k)), "confirmed");
+  return { markets: withPythMarks(markets, new Map(feeds.map((k, i) => [k, feedInfos[i]]))), missing };
 }
 
 /** The confirmed slot and its block time (falling back to the local clock when the newest slot has no time yet). */
@@ -402,11 +443,13 @@ export async function afterMarksPosted(
 export async function scanZk(conn: Connection, program: ZkProgram, ids: number[]): Promise<ZkScan> {
   const disc = ((program.idl as any).accounts as { name: string; discriminator: number[] }[]).find((x) => x.name.toLowerCase() === "zkaccount")?.discriminator;
   if (!disc) throw new Error("IDL has no ZkAccount");
-  const [{ markets, missing }, rows, slot] = await Promise.all([
+  const [{ markets, missing }, rows] = await Promise.all([
     fetchMarkets(conn, program, ids),
     conn.getProgramAccounts(program.programId, { commitment: "confirmed", filters: [{ memcmp: { offset: 0, bytes: utils.bytes.bs58.encode(Uint8Array.from(disc)) } }] }),
-    conn.getSlot("confirmed"),
   ]);
+  // Read after the markets: a Pyth feed updates nearly every slot, and a slot read alongside it could be older than its price,
+  // which would make that price look like it is from the future and skip the market for the pass.
+  const slot = await conn.getSlot("confirmed");
   const wanted = new Map(ids.map((id) => [marketPda(program.programId, id).toBase58(), id]));
   const decoded: { address: PublicKey; market: PublicKey; raw: unknown }[] = [];
   for (const r of rows) {
@@ -458,11 +501,21 @@ export class KeeperUsdcAccounts {
   }
 }
 
-export interface PassOptions { log?: (m: string) => void; maxActions?: number; backoff?: KeeperBackoff }
+/** `sources`: the configured price sources; a market configured as Pyth-priced is skipped unless the market on chain uses that very feed. */
+export interface PassOptions { log?: (m: string) => void; maxActions?: number; backoff?: KeeperBackoff; sources?: Map<number, MarketSource> }
+
+/** Why a configured source does not fit the market on chain, or null. Only a pyth entry is checked (the mark-bot checks the others). */
+export function sourceMismatch(src: MarketSource | undefined, m: ZkMarketView): string | null {
+  if (src?.kind !== "pyth") return null;
+  if (m.priceSource?.kind !== "pyth") return "configured as Pyth-priced but the market is not";
+  if (feedIdHex(m.priceSource.feedId) !== src.feedId) return "configured with another Pyth feed than the market's own";
+  return null;
+}
 
 /**
  * Runs every market of a scan (the keeper's reward account for each is its own associated token account of the market mint). A market that is
- * missing, or not Authority-priced, is skipped (logged once), never fatal to the others.
+ * missing, or perps-priced, is skipped (logged once), never fatal to the others. A Pyth market whose feed account cannot be read is logged once
+ * (until it can) and still played: only the stale-deadline refunds can go through without a price.
  */
 export async function runPass(conn: Connection, program: ZkProgram, scan: ZkScan, signer: Keypair, opts: PassOptions = {}, warned: Set<string> = new Set()): Promise<Map<number, RunResult>> {
   const { getAssociatedTokenAddressSync } = await import("@solana/spl-token");
@@ -470,13 +523,70 @@ export async function runPass(conn: Connection, program: ZkProgram, scan: ZkScan
   opts.backoff?.beginPass();
   const out = new Map<number, RunResult>();
   for (const [id, mv] of scan.markets) {
-    if (mv.priceSource?.kind !== "authority") { once(`ps${id}`, `market ${id}: not Authority-priced, skipped`); continue; }
+    if (mv.priceSource?.kind === "perps") { once(`ps${id}`, `market ${id}: perps-priced, not served yet, skipped`); continue; }
+    const mismatch = sourceMismatch(opts.sources?.get(id), mv);
+    if (mismatch) { once(`src${id}`, `market ${id}: ${mismatch}, skipped`); continue; }
+    if (mv.priceSource?.kind === "pyth") {
+      if (mv.pythStatus !== "ok") once(`py${id}`, `market ${id}: Pyth feed account ${mv.pythStatus === "missing" ? "not found" : "holds a price the program refuses"}, waiting for a usable price`);
+      else warned.delete(`py${id}`);
+    }
     const keeperUsdc = getAssociatedTokenAddressSync(mv.usdcMint, signer.publicKey);
     try { out.set(id, await executeMarket(conn, program, mv, scan.accounts.get(id) ?? [], scan.slot, scan.now, signer, keeperUsdc, { keeperUsdc, log: opts.log, maxActions: opts.maxActions, backoff: opts.backoff })); }
     catch (e) { opts.log?.(`market ${id}: pass error (${e instanceof Error ? e.message.split("\n")[0] : "error"})`); }
   }
   for (const id of scan.missing) once(`miss${id}`, `market ${id}: not found on chain, skipped`);
   return out;
+}
+
+// ---- fresh Pyth updates for Pyth markets -----------------------------------------------------------------------------------------
+/** Push a feed when its price is older than this (the program allows 120 s; this leaves room for the transactions to land). */
+export const PYTH_PUSH_AFTER_SECS = 30;
+/** At most one push per feed this often, whatever the plan wants. */
+export const PYTH_PUSH_MIN_INTERVAL_MS = 10_000;
+
+/**
+ * The feeds of a scan worth pushing a fresh update to (Hermes ids, each once): a Pyth market whose feed account is missing or refused, whose
+ * price is older than PYTH_PUSH_AFTER_SECS, or that holds a request past its fill delay that the current price is not newer than (a fill must
+ * wait for a price published after the request, and the sponsored feed may not update for a while).
+ */
+export function feedsNeedingPush(scan: Pick<ZkScan, "slot" | "now" | "markets" | "accounts">): string[] {
+  const out = new Set<string>();
+  for (const [id, m] of scan.markets) {
+    if (m.priceSource?.kind !== "pyth") continue;
+    const hex = feedIdHex(m.priceSource.feedId);
+    if (m.pythStatus !== "ok" || m.markTs === undefined || scan.now - m.markTs > PYTH_PUSH_AFTER_SECS) { out.add(hex); continue; }
+    const waiting = (scan.accounts.get(id) ?? []).some((a) =>
+      (a.status === "PendingOpen" || a.status === "PendingClose") && scan.slot >= a.requestSlot + m.fillDelaySlots
+      && !((m.markSlot ?? 0) > a.requestSlot && m.markTs! > a.closedTs));
+    if (waiting) out.add(hex);
+  }
+  return [...out];
+}
+
+export interface PythFeedPusherOptions {
+  /** Posts fresh updates of these feeds to their sponsored accounts (push oracle, shard 0). Throwing means none is recorded as pushed. */
+  post: (feedIds: string[]) => Promise<void>;
+  nowMs?: () => number;
+  minIntervalMs?: number;
+  log?: (m: string) => void;
+}
+
+/** Pushes the feeds a scan needs (see `feedsNeedingPush`), each at most once per PYTH_PUSH_MIN_INTERVAL_MS, failed tries included. */
+export class PythFeedPusher {
+  private last = new Map<string, number>();
+  constructor(private o: PythFeedPusherOptions) {}
+  /** Returns the feeds pushed this pass (empty when none was due or the push failed). */
+  async tick(scan: Pick<ZkScan, "slot" | "now" | "markets" | "accounts">): Promise<string[]> {
+    const now = (this.o.nowMs ?? Date.now)();
+    const min = this.o.minIntervalMs ?? PYTH_PUSH_MIN_INTERVAL_MS;
+    const due = feedsNeedingPush(scan).filter((f) => now - (this.last.get(f) ?? -Infinity) >= min);
+    if (!due.length) return [];
+    for (const f of due) this.last.set(f, now);
+    try { await this.o.post(due); }
+    catch (e) { this.o.log?.(`pyth: update push failed (${e instanceof Error ? e.message.split("\n")[0] : "error"})`); return []; }
+    this.o.log?.(`pyth: pushed ${due.length} feed update${due.length === 1 ? "" : "s"}`);
+    return due;
+  }
 }
 
 // ---- batched marks for many markets ---------------------------------------------------------------------------------------------
@@ -527,13 +637,15 @@ export class MultiMarkBot {
   private once(key: string, msg: string): void { if (!this.logged.has(key)) { this.logged.add(key); this.o.log?.(msg); } }
   private clear(id: number): void { for (const k of [...this.logged]) if (k.startsWith(`${id}:`)) this.logged.delete(k); }
 
-  async tick(markets: Map<number, { authority?: PublicKey }>): Promise<{ posted: number[] }> {
+  async tick(markets: Map<number, { authority?: PublicKey; priceSource?: { kind: string } }>): Promise<{ posted: number[] }> {
     const now = (this.o.nowMs ?? Date.now)();
     const minInt = this.o.minIntervalMs ?? MARK_INTERVAL_MS, beat = this.o.heartbeatMs ?? MARK_HEARTBEAT_MS;
     const due: [number, MarketSource][] = [];
     for (const [id, src] of this.o.sources) {
+      if (src.kind === "pyth") continue; // read on chain, never posted
       const m = markets.get(id);
       if (!m) { this.once(`${id}:missing`, `mark-bot: market ${id} not found on chain, skipped`); continue; }
+      if (m.priceSource && m.priceSource.kind !== "authority") { this.once(`${id}:src`, `mark-bot: market ${id} is ${m.priceSource.kind}-priced and takes no set_mark, excluded`); continue; }
       if (!m.authority?.equals(this.o.signer)) { this.once(`${id}:auth`, `mark-bot: market ${id} has a different authority than the keeper key, excluded`); continue; }
       this.logged.delete(`${id}:missing`);
       const l = this.last.get(id);
@@ -543,7 +655,7 @@ export class MultiMarkBot {
     if (!due.length) return { posted: [] };
 
     let mids: Map<string, number> | null = null;
-    if (due.some(([, s]) => s.kind !== "fixed")) try { mids = await this.o.hlMids(); } catch (e) { this.once("hl", `mark-bot: Hyperliquid prices unavailable (${e instanceof Error ? e.message : "error"})`); }
+    if (due.some(([, s]) => s.kind === "hl" || s.kind === "paper")) try { mids = await this.o.hlMids(); } catch (e) { this.once("hl", `mark-bot: Hyperliquid prices unavailable (${e instanceof Error ? e.message : "error"})`); }
     if (mids) this.logged.delete("hl");
     let paper: Map<string, PaperRow> | null = null;
     if (due.some(([, s]) => s.kind === "paper")) {
@@ -555,7 +667,7 @@ export class MultiMarkBot {
       let usd: number | null | undefined;
       if (src.kind === "hl") usd = mids?.get(src.coin);
       else if (src.kind === "fixed") usd = src.usd; // held price: re-posted on change or at the heartbeat like any other, so the mark never goes stale
-      else {
+      else if (src.kind === "paper") {
         const row = paper?.get(src.mint);
         const sol = mids?.get("SOL");
         usd = row && sol !== undefined ? paperUsd(row, sol) : null;

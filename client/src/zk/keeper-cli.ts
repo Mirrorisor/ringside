@@ -3,6 +3,10 @@
  * Serves every market in --sources (env fallback ZK_MARKET_SOURCES) with ONE program-account scan per pass and one batched set_mark transaction.
  * Old form still works: `--market 1 --mark-bot` is `--sources 1:hl:SOL`; `--market 1` alone keeps the market but posts no marks.
  * Prices: Hyperliquid mids (HL_API_URL overrides the endpoint; https, or http on localhost) and the paper service (ZK_PAPER_URL, default http://social:8791).
+ * Pyth-priced markets are listed as `N:pyth:<feed id>` (0x and 64 hex digits, checked against the market's own feed): nothing is posted for them; the
+ * keeper reads each one's Pyth feed account and passes it to every instruction that needs a price. With PYTH_API_KEY
+ * (HERMES_URL overrides the endpoint) it also pushes a fresh update when the feed is over 30 s old or a request is waiting for a newer price;
+ * without one it relies on Pyth's own sponsored updates.
  * The tester faucet is NOT served here: it runs as its own process (faucet-cli.ts, compose service `zk-faucet`), so the public faucet endpoint
  * never shares a process with this key, the market authority. `--faucet` / ZK_FAUCET=1 are accepted and only logged (an older zk.env keeps working).
  * Logs actions with short account ids only. The keypair is read once and never printed.
@@ -14,7 +18,8 @@ import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction } from "@solana/spl-token";
 import { zkProgram } from "./program.js";
-import { KeeperBackoff, KeeperUsdcAccounts, loadKeeperKeypair, MultiMarkBot, defaultFeeds, fetchMarkets, afterMarksPosted, chainClock, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
+import { KeeperBackoff, KeeperUsdcAccounts, loadKeeperKeypair, MultiMarkBot, PythFeedPusher, defaultFeeds, fetchMarkets, afterMarksPosted, chainClock, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
+import { hermesFeedPoster } from "./pythpush.js";
 
 function parse(argv: string[]) {
   const o: Record<string, string | true> = {};
@@ -56,11 +61,16 @@ async function main() {
   const hl = process.env.HL_API_URL?.trim();
   if (hl) { const u = new URL(hl); if (u.protocol !== "https:" && !(u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1"))) throw new Error("HL_API_URL must be https (http only for localhost)"); }
   const paperUrl = process.env.ZK_PAPER_URL?.trim() || "http://social:8791";
-  const bot = sources.size ? new MultiMarkBot({
+  const posting = [...sources.values()].filter((s) => s.kind !== "pyth").length; // pyth markets are read on chain, never posted
+  const bot = posting ? new MultiMarkBot({
     sources, signer: signer.publicKey, log, ...defaultFeeds({ hlUrl: hl || undefined, paperUrl }),
     send: async (marks) => { await sendMarks(conn, program, signer, marks, log); },
   }) : null;
-  log(`keeper up: ${marketIds.length} market${marketIds.length === 1 ? "" : "s"} [${marketIds.join(",")}]${bot ? ` + mark-bot (devnet, ${sources.size} source${sources.size === 1 ? "" : "s"})` : ""}, every ${interval}s`);
+  const pythKey = process.env.PYTH_API_KEY?.trim();
+  const hermesUrl = process.env.HERMES_URL?.trim();
+  if (hermesUrl && new URL(hermesUrl).protocol !== "https:") throw new Error("HERMES_URL must be https");
+  const pusher = pythKey ? new PythFeedPusher({ post: hermesFeedPoster(conn, signer, { apiKey: pythKey, hermesUrl: hermesUrl || undefined }), log }) : null;
+  log(`keeper up: ${marketIds.length} market${marketIds.length === 1 ? "" : "s"} [${marketIds.join(",")}]${bot ? ` + mark-bot (devnet, ${posting} source${posting === 1 ? "" : "s"})` : ""}, every ${interval}s`);
 
   if (f.faucet === true || process.env.ZK_FAUCET === "1") log("faucet: not served by the keeper; it runs as its own service (zk-faucet)");
 
@@ -72,11 +82,15 @@ async function main() {
     try {
       let scan = await scanZk(conn, program, marketIds);
       await rewards.ensure(scan.markets.values()); // a market created after startup gets its reward account before its first forfeit
-      if (bot && (await bot.tick(scan.markets)).posted.length) {
-        // The marks just posted, for the plan (one getMultipleAccountsInfo, no second scan), with a slot read after them.
+      let posted = bot ? (await bot.tick(scan.markets)).posted.length > 0 : false;
+      const hasPyth = [...scan.markets.values()].some((m) => m.priceSource?.kind === "pyth");
+      if (pusher) { if ((await pusher.tick(scan)).length) posted = true; }
+      else if (hasPyth && !warned.has("pythkey")) { warned.add("pythkey"); log("pyth: PYTH_API_KEY not set, so Pyth markets wait for Pyth's own sponsored updates"); }
+      if (posted) {
+        // The marks (or Pyth updates) just posted, for the plan (one getMultipleAccountsInfo, no second scan), with a slot read after them.
         scan = await afterMarksPosted(scan, () => fetchMarkets(conn, program, marketIds), () => chainClock(conn));
       }
-      const rs = await runPass(conn, program, scan, signer, { log, backoff }, warned);
+      const rs = await runPass(conn, program, scan, signer, { log, backoff, sources }, warned);
       let sent = 0, noops = 0, failed = 0, planned = 0;
       for (const r of rs.values()) { sent += r.sent; noops += r.noops; failed += r.failed; planned += r.planned.length; }
       if (planned) log(`pass: ${sent} sent, ${noops} noop, ${failed} failed`);

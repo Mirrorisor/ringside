@@ -401,3 +401,180 @@ test("reward accounts: a failed create is logged once, tried once per pass for i
   await r.ensure(ms);
   assert.equal(calls, 3, "not created again once it worked");
 });
+
+// ---- Pyth-priced markets ------------------------------------------------------------------------------------------------------------
+import { pythQ64, pythFeedAccount, readPythMark, feedIdHex, PYTH_RECEIVER } from "../dist/zk/pythmark.js";
+import { marketView, priceAccounts, withPythMarks, feedsNeedingPush, PythFeedPusher, sourceMismatch, PYTH_PUSH_MIN_INTERVAL_MS } from "../dist/zk/keeper.js";
+import { parseSources } from "../dist/zk/sources.js";
+
+const SOL_FEED = Buffer.from("ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d", "hex");
+const BTC_FEED = Buffer.alloc(32, 7);
+/** A PriceUpdateV2 as the Pyth receiver lays it out (134 bytes), $150.00000000 with a 1% confidence interval by default. */
+function update({ feed = SOL_FEED, price = 15_000_000_000n, conf = 150_000_000n, exponent = -8, publish = 1_000_090, slot = 9_990, verification = 1 } = {}) {
+  const d = Buffer.alloc(134);
+  Buffer.from([34, 241, 35, 99, 157, 126, 244, 205]).copy(d, 0);
+  d[40] = verification;
+  feed.copy(d, 41);
+  d.writeBigInt64LE(price, 73);
+  d.writeBigUInt64LE(conf, 81);
+  d.writeInt32LE(exponent, 89);
+  d.writeBigInt64LE(BigInt(publish), 93);
+  d.writeBigInt64LE(BigInt(publish - 1), 101);
+  d.writeBigUInt64LE(BigInt(slot), 125);
+  return d;
+}
+const feedInfo = (o) => ({ owner: PYTH_RECEIVER, data: update(o) });
+const rawMarket = (priceSource, o = {}) => ({
+  id: 5, authority: other, usdcMint: Keypair.generate().publicKey, priceSource, maxMarkAgeSlots: 150, fillDelaySlots: 2, openWindowSlots: 100,
+  ratePerHour: 0, lastFundingTs: 1_000_000, markQ64: 123, markSlot: 77, ...o,
+});
+const pythView = (o = {}) => withPythMarks(new Map([[5, marketView(rawMarket({ pyth: [Array.from(SOL_FEED)] }))]]),
+  new Map([[pythFeedAccount(SOL_FEED).toBase58(), feedInfo(o)]])).get(5);
+
+test("pyth: the Q64 conversion matches the program's pyth_q64", () => {
+  assert.equal(pythQ64(100_000_000n, -8), Q, "$1.00000000");
+  assert.equal(pythQ64(9_712_345_678_901n, -8), (9_712_345_678_901n << 64n) / 100_000_000n, "BTC-sized");
+  assert.equal(pythQ64(3n, 2), 300n * Q);
+  assert.equal(pythQ64(1n, -20), null, "rounds to 0");
+  assert.equal(pythQ64(1n, 10), null, "10^10 is over 2^32 whole units");
+  assert.equal(pythQ64(2n ** 63n - 1n, 30), null);
+  assert.equal(pythQ64(0n, 0), null);
+  assert.equal(pythQ64(-5n, 0), null);
+  assert.equal(pythQ64(1n, -(2 ** 31)), null);
+});
+
+test("pyth: the feed account is the push oracle's shard-0 PDA (the sponsored SOL/USD account)", () => {
+  assert.equal(pythFeedAccount(SOL_FEED).toBase58(), "7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE");
+  assert.notEqual(pythFeedAccount(SOL_FEED, 1).toBase58(), pythFeedAccount(SOL_FEED).toBase58());
+  assert.equal(feedIdHex(SOL_FEED), "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d");
+});
+
+test("pyth: the feed account is read as the program reads it, and anything it refuses gives no price", () => {
+  const ok = readPythMark(feedInfo(), SOL_FEED);
+  assert.deepEqual(ok, { ok: true, mark: { markQ64: 150n * Q, markSlot: 9_990, markTs: 1_000_090 } });
+  assert.deepEqual(readPythMark(null, SOL_FEED), { ok: false, reason: "missing" });
+  assert.deepEqual(readPythMark({ owner: other, data: update() }, SOL_FEED), { ok: false, reason: "missing" }, "not owned by the Pyth receiver");
+  const bad = (o, d) => assert.deepEqual(readPythMark(d ?? feedInfo(o), SOL_FEED), { ok: false, reason: "bad" }, String(Object.keys(o ?? {})));
+  bad({ verification: 0 });
+  bad({ feed: BTC_FEED });
+  bad({ price: 0n });
+  bad({ price: -1n });
+  bad({ conf: 300_000_001n }); // just over 2% of the price
+  bad({ exponent: 30 });       // past the mark range
+  bad(undefined, { owner: PYTH_RECEIVER, data: update().subarray(0, 132) });
+  const wrongDisc = update(); wrongDisc[0] ^= 1;
+  bad(undefined, { owner: PYTH_RECEIVER, data: wrongDisc });
+  assert.equal(readPythMark(feedInfo({ conf: 300_000_000n }), SOL_FEED).ok, true, "exactly 2% is allowed");
+});
+
+test("pyth: a Pyth market's view takes its mark from the feed account, and its instructions get that account", () => {
+  const raw = marketView(rawMarket({ pyth: [Array.from(SOL_FEED)] }));
+  assert.equal(raw.priceSource.kind, "pyth");
+  assert.equal(raw.priceSource.account.toBase58(), "7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE");
+  assert.equal(raw.markQ64, undefined, "the market's own mark field is not used for a Pyth market");
+  assert.deepEqual(priceAccounts(raw).map(String), ["7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE"]);
+  const v = pythView();
+  assert.equal(v.markQ64, 150n * Q);
+  assert.equal(v.markSlot, 9_990);
+  assert.equal(v.markTs, 1_000_090);
+  assert.equal(v.pythStatus, "ok");
+  const gone = withPythMarks(new Map([[5, raw]]), new Map()).get(5);
+  assert.equal(gone.markQ64, 0n);
+  assert.equal(gone.pythStatus, "missing");
+  // the other sources are unchanged
+  const auth = marketView(rawMarket({ authority: {} }));
+  assert.deepEqual([auth.priceSource, auth.markQ64, auth.markSlot, priceAccounts(auth)], [{ kind: "authority" }, 123n, 77, undefined]);
+  const perpsKey = Keypair.generate().publicKey;
+  assert.deepEqual(priceAccounts(marketView(rawMarket({ perpsMarket: [perpsKey] }))), [perpsKey]);
+  assert.equal(withPythMarks(new Map([[1, auth]]), new Map()).get(1), auth);
+});
+
+test("pyth: a fill needs a price posted in a later slot AND published after the request's time", () => {
+  const m = pythView();
+  const s = (accounts, o = {}) => st({ market: m, mark: m.markQ64, markSlot: m.markSlot, markTs: m.markTs, accounts, ...o });
+  const a = acct("PendingOpen", { requestSlot: 9_900, closedTs: 1_000_000 });
+  assert.deepEqual(forAcct(s([a]), a), ["fillOpen"]);
+  // posted in a later slot but published before the request (an old update landing late): the program refuses it
+  const late = acct("PendingOpen", { requestSlot: 9_900, closedTs: 1_000_090 });
+  assert.deepEqual(forAcct(s([late]), late), []);
+  const c = acct("PendingClose", { requestSlot: 9_900, closedTs: 1_000_000 });
+  assert.deepEqual(forAcct(s([c]), c), ["fillClose"]);
+  const cl = acct("PendingClose", { requestSlot: 9_900, closedTs: 1_000_095 });
+  assert.notDeepEqual(forAcct(s([cl]), cl), ["fillClose"]);
+});
+
+test("pyth: a price published over 120 s ago (or over 5 s ahead) blocks every price action, but the stale-deadline refund still runs", () => {
+  const m = pythView();
+  const s = (accounts, markTs) => st({ market: m, mark: m.markQ64, markSlot: m.markSlot, markTs, accounts });
+  const oor = acct("Open", { lo: 151n * Q });
+  assert.deepEqual(forAcct(s([oor], 1_000_100 - 120), oor), ["observe"], "120 s is still fresh");
+  assert.deepEqual(forAcct(s([oor], 1_000_100 - 121), oor), []);
+  assert.deepEqual(forAcct(s([oor], 1_000_106), oor), [], "from the future");
+  const fill = acct("PendingOpen", { requestSlot: 9_900, closedTs: 1_000_000 });
+  assert.deepEqual(forAcct(s([fill], 1_000_100 - 121), fill), []);
+  const dead = acct("PendingOpen", { requestSlot: 1_000, closedTs: 1_000_000 });
+  assert.deepEqual(forAcct(s([dead], 1_000_100 - 121), dead), ["fillOpen"]);
+});
+
+test("pyth: feeds are pushed when missing, older than 30 s, or a request past its delay waits for a newer price", () => {
+  const scan = (m, accounts = []) => ({ slot: 10_000, now: 1_000_100, markets: new Map([[5, m]]), accounts: new Map([[5, accounts]]) });
+  const hex = feedIdHex(SOL_FEED);
+  assert.deepEqual(feedsNeedingPush(scan(pythView())), [], "fresh, nothing waiting");
+  assert.deepEqual(feedsNeedingPush(scan(pythView({ publish: 1_000_069 }))), [hex], "31 s old");
+  assert.deepEqual(feedsNeedingPush(scan(pythView({ verification: 0 }))), [hex], "refused");
+  const raw = marketView(rawMarket({ pyth: [Array.from(SOL_FEED)] }));
+  assert.deepEqual(feedsNeedingPush(scan(withPythMarks(new Map([[5, raw]]), new Map()).get(5))), [hex], "missing");
+  assert.deepEqual(feedsNeedingPush(scan(pythView(), [acct("PendingOpen", { requestSlot: 9_995, closedTs: 1_000_000 })])), [hex], "posted no later than the request");
+  assert.deepEqual(feedsNeedingPush(scan(pythView(), [acct("PendingClose", { requestSlot: 9_900, closedTs: 1_000_095 })])), [hex], "published before the request");
+  assert.deepEqual(feedsNeedingPush(scan(pythView(), [acct("PendingOpen", { requestSlot: 9_999, closedTs: 1_000_099 })])), [], "still inside the fill delay");
+  assert.deepEqual(feedsNeedingPush(scan(pythView(), [acct("PendingOpen", { requestSlot: 9_900, closedTs: 1_000_000 })])), [], "the current price fills it");
+  assert.deepEqual(feedsNeedingPush({ ...scan(pythView({ publish: 1 })), markets: new Map([[5, pythView({ publish: 1 })], [6, { ...pythView({ publish: 1 }), id: 6 }], [1, marketView(rawMarket({ authority: {} }))]]) }), [hex], "each feed once; other markets never");
+});
+
+test("pyth: the pusher pushes each due feed at most every 10 s (failed tries included) and reports what it pushed", async () => {
+  let t = 0, fail = false;
+  const posts = [], logs = [];
+  const p = new PythFeedPusher({ post: async (ids) => { posts.push(ids); if (fail) throw new Error("hermes down"); }, nowMs: () => t, log: (m) => logs.push(m) });
+  const stale = { slot: 10_000, now: 1_000_100, markets: new Map([[5, pythView({ publish: 1 })]]), accounts: new Map() };
+  const hex = feedIdHex(SOL_FEED);
+  assert.deepEqual(await p.tick(stale), [hex]);
+  assert.deepEqual(await p.tick(stale), [], "rate limited");
+  t += PYTH_PUSH_MIN_INTERVAL_MS;
+  fail = true;
+  assert.deepEqual(await p.tick(stale), [], "a failed push reports nothing");
+  assert.ok(logs.some((l) => l.includes("push failed")));
+  t += 1;
+  assert.deepEqual(await p.tick(stale), [], "a failed try is rate limited too");
+  t += PYTH_PUSH_MIN_INTERVAL_MS;
+  fail = false;
+  assert.deepEqual(await p.tick(stale), [hex]);
+  assert.deepEqual(await p.tick({ ...stale, markets: new Map([[5, pythView()]]) }), [], "nothing due");
+  assert.equal(posts.length, 3);
+});
+
+test("pyth: the mark-bot never posts for a Pyth market or a pyth source", async () => {
+  const { b, sent, logs } = bot([[1, { kind: "hl", coin: "SOL" }], [2, { kind: "hl", coin: "BTC" }], [5, { kind: "pyth", feedId: feedIdHex(SOL_FEED) }]]);
+  const r = await b.tick(markets({ 1: mk(), 2: { authority: signerKey, priceSource: { kind: "pyth" } }, 5: { authority: signerKey, priceSource: { kind: "pyth" } } }));
+  assert.deepEqual(r.posted, [1]);
+  assert.deepEqual(flat(sent).map((x) => x[0]), [1]);
+  assert.equal(logs.filter((l) => l.includes("market 2") && l.includes("pyth-priced")).length, 1);
+  // only pyth sources: no price feed is even fetched
+  let hl = 0;
+  const only = bot([[5, { kind: "pyth", feedId: feedIdHex(SOL_FEED) }]], { hl: async () => { hl++; return new Map(); } });
+  assert.deepEqual((await only.b.tick(markets({ 5: { authority: signerKey, priceSource: { kind: "pyth" } } }))).posted, []);
+  assert.equal(hl, 0);
+});
+
+test("pyth: sources take id:pyth:FEED_ID, and a market configured with another feed (or not Pyth-priced) is caught", () => {
+  const hex = feedIdHex(SOL_FEED);
+  assert.deepEqual([...parseSources(`1:hl:SOL,5:pyth:${hex.toUpperCase().replace("0X", "0x")}`)], [[1, { kind: "hl", coin: "SOL" }], [5, { kind: "pyth", feedId: hex }]]);
+  assert.throws(() => parseSources("5:pyth:SOL"), /Pyth feed id/);
+  assert.throws(() => parseSources(`5:pyth:0x${"0".repeat(64)}`), /Pyth feed id/);
+  assert.throws(() => parseSources(`5:pyth:${hex}00`), /Pyth feed id/);
+  const m = pythView();
+  assert.equal(sourceMismatch({ kind: "pyth", feedId: hex }, m), null);
+  assert.equal(sourceMismatch(undefined, m), null);
+  assert.equal(sourceMismatch({ kind: "hl", coin: "SOL" }, m), null);
+  assert.match(sourceMismatch({ kind: "pyth", feedId: feedIdHex(BTC_FEED) }, m), /another Pyth feed/);
+  assert.match(sourceMismatch({ kind: "pyth", feedId: hex }, marketView(rawMarket({ authority: {} }))), /not/);
+});
