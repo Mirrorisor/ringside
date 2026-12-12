@@ -16,5 +16,17 @@ export function isPriceMoved(message: string, codes: number[]): boolean {
   return false;
 }
 
-/** What to show for a failed action: plain copy for a moved price, otherwise the message unchanged. */
-export const friendlyError = (message: string, codes: number[]): string => (isPriceMoved(message, codes) ? COPY.priceMoved : message);
+/** Anchor custom error numbers of StaleMark and BadPriceAccount: the price the program read was too old or unusable (on a Pyth market, the feed). */
+export function priceUnavailableCodes(idl: { errors?: { code: number; name: string }[] }): number[] {
+  return (idl.errors ?? []).filter((e) => e.name === "StaleMark" || e.name === "BadPriceAccount").map((e) => e.code);
+}
+
+const hasCode = (message: string, codes: number[]): boolean =>
+  codes.some((c) => message.toLowerCase().includes(`custom program error: 0x${c.toString(16)}`) || new RegExp(`"Custom"\\s*:\\s*${c}\\b`).test(message));
+
+/** True when the error is StaleMark or BadPriceAccount (by name or by number). */
+export const isPriceUnavailable = (message: string, codes: number[]): boolean => /\b(StaleMark|BadPriceAccount)\b/.test(message) || hasCode(message, codes);
+
+/** What to show for a failed action: plain copy for a moved or unavailable price, otherwise the message unchanged. */
+export const friendlyError = (message: string, codes: number[], unavailableCodes: number[] = []): string =>
+  isPriceMoved(message, codes) ? COPY.priceMoved : isPriceUnavailable(message, unavailableCodes) ? COPY.priceUnavailable : message;
