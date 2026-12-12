@@ -17,6 +17,36 @@ export function rangeAround(mark: bigint, widthBps: number | bigint): { lo: bigi
   return { lo: (mark * (10000n - w)) / 10000n, hi: (mark * (10000n + w)) / 10000n };
 }
 
+const PRICE_LIMIT = 1n << 96n;
+
+/**
+ * The program's `band_near`: `[lo, hi]` is exactly `rangeAround(a, bandBps)` for an anchor price `a` within half the band's half-width of
+ * `mark` (`|a - mark| * 2e4 <= mark * bandBps`), and `mark` is inside. An open proved around one price still opens after a small move.
+ */
+export function bandNear(bandBps: number | bigint, lo: bigint, hi: bigint, mark: bigint): boolean {
+  const b = BigInt(bandBps);
+  if (b <= 0n || b >= 10000n || lo > hi || hi >= PRICE_LIMIT || mark < lo || mark > hi) return false;
+  const up = 10000n + b, down = 10000n - b;
+  const a = (hi * 10000n + up - 1n) / up; // the one anchor whose upper edge can be `hi`
+  const off = a > mark ? a - mark : mark - a;
+  return (a * up) / 10000n === hi && (a * down) / 10000n === lo && off * 20000n <= mark * b;
+}
+
+/** The program's `range_on_grid`: a grid width within 1 bps, `mark` inside, and the centre within 5% of the half-width of `mark`. */
+export function rangeOnGrid(widthsBps: readonly (number | bigint)[], lo: bigint, hi: bigint, mark: bigint): boolean {
+  if (lo < 1n || lo > hi || hi >= PRICE_LIMIT || mark < lo || mark > hi) return false;
+  const ratio = (hi * 10000n) / lo;
+  const okWidth = widthsBps.some((w0) => {
+    const w = BigInt(w0);
+    if (w >= 10000n) return false;
+    const want = ((10000n + w) * 10000n) / (10000n - w);
+    return (ratio > want ? ratio - want : want - ratio) <= 1n;
+  });
+  const twice = lo + hi, twiceMark = mark * 2n;
+  const off = twice > twiceMark ? twice - twiceMark : twiceMark - twice;
+  return okWidth && off * 20n <= hi - lo;
+}
+
 /**
  * OPTIMISTIC bound, not what the open circuit accepts: entry = mark, zero Fmax and no band. Only the calibration CLI uses it (it models a position
  * at the mark). The page uses `openLeverageCap`.

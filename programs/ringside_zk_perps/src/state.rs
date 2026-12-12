@@ -369,6 +369,25 @@ impl ZkAccount {
     }
 }
 
+/// Whether `[lo, hi]` is the market's price band around some anchor price `a` close to `mark`: `lo` and `hi`
+/// are exactly `a*(1e4-b)/1e4` and `a*(1e4+b)/1e4` (floored, as the client computes them), `mark` is inside,
+/// and `a` is within half the band's half-width of `mark` (`|a - mark| * 2e4 <= mark * b`). The anchor is the
+/// price the trader read before proving, which takes about a minute: a price that moved less than that in
+/// between still opens, instead of failing whenever the mark changed (a Pyth price changes every update).
+/// The band stays a fixed public function of a price, so its width says nothing about the position, and a
+/// fill still needs the fill price inside it. With `a == mark` this is the exact band the program used to require.
+pub fn band_near(band_bps: u16, lo: u128, hi: u128, mark: u128) -> bool {
+    let b = band_bps as u128;
+    if b == 0 || b >= 10_000 || lo > hi || hi >= (1u128 << PRICE_BITS) || mark < lo || mark > hi {
+        return false;
+    }
+    let (down, up) = (10_000 - b, 10_000 + b);
+    // `floor(a*up/1e4) == hi` holds for at most one integer `a` (up > 1e4): the smallest `a` with
+    // `a*up >= hi*1e4`. hi < 2^96, so every product below fits u128.
+    let a = (hi * 10_000).div_ceil(up);
+    a * up / 10_000 == hi && a * down / 10_000 == lo && a.abs_diff(mark) * 20_000 <= mark * b
+}
+
 /// Whether `[lo, hi]` is one of the market's grid ranges around `mark`: `hi/lo` equals the
 /// `(1e4+w)/(1e4-w)` ratio of some width `w` within 1 bps, `mark` is inside, and the centre is within
 /// 5% of the half-width of `mark`. Order (`lo <= hi`) is enforced here too (circuits do not).
@@ -700,6 +719,60 @@ mod tests {
         assert!(range_on_grid(&m.range_widths_bps, lo, hi, mark + (hi - lo) / 50));
         assert!(!range_on_grid(&m.range_widths_bps, lo, hi, mark + (hi - lo) / 10), "centre off by more than 5% of the half-width");
         assert!(!range_on_grid(&m.range_widths_bps, 0, hi, mark));
+    }
+
+    /// The band of anchor `a` (as the client computes it).
+    fn band(a: u128, b: u128) -> (u128, u128) {
+        (a * (10_000 - b) / 10_000, a * (10_000 + b) / 10_000)
+    }
+
+    #[test]
+    fn band_near_accepts_the_band_of_a_price_within_half_its_half_width() {
+        for (anchor, b) in [(1u128 << 64, 100u16), (150u128 << 64, 100), (3 * (1u128 << 60) + 12_345, 200), (12_345_678_901u128, 37), ((1u128 << 96) / 2 + 7, 100)] {
+            let bb = b as u128;
+            let (lo, hi) = band(anchor, bb);
+            // the exact band at the mark, as before
+            assert!(band_near(b, lo, hi, anchor), "{anchor} {b}");
+            // the mark moved up to half the half-width either way (measured against the mark): still the band of a nearby price
+            let tol = anchor * bb / 20_000;
+            for mark in [anchor + tol, anchor - tol * 99 / 100, anchor + tol / 3, anchor - tol / 7] {
+                assert!(band_near(b, lo, hi, mark), "{anchor} {b} moved to {mark}");
+            }
+            // moved further: refused
+            for mark in [anchor + tol + tol / 50 + 2, anchor - tol - tol / 50 - 2] {
+                assert!(!band_near(b, lo, hi, mark), "{anchor} {b} moved too far to {mark}");
+            }
+            // not the band of any price: off by one at either edge, or another width
+            for (l, h) in [(lo - 1, hi), (lo + 1, hi), (lo, hi + 1), (lo, hi - 1), (lo, lo), band(anchor, bb + 1)] {
+                let a = (h * 10_000).div_ceil(10_000 + bb);
+                if a * (10_000 + bb) / 10_000 == h && a * (10_000 - bb) / 10_000 == l {
+                    continue; // happens to be another anchor's exact band
+                }
+                assert!(!band_near(b, l, h, anchor), "{anchor} {b}: {l}..{h}");
+            }
+            assert!(!band_near(b, hi, lo, anchor), "reversed");
+        }
+        let (lo, hi) = band(1 << 64, 100);
+        assert!(!band_near(0, lo, hi, 1 << 64));
+        assert!(!band_near(10_000, lo, hi, 1 << 64));
+        assert!(!band_near(100, lo, 1 << 96, 1 << 64), "edge past the price range");
+        assert!(!band_near(100, lo, u128::MAX, 1 << 64), "no overflow");
+        assert!(!band_near(100, lo, hi, hi + 1), "mark above the band");
+        assert!(!band_near(100, lo, hi, lo - 1), "mark below the band");
+    }
+
+    /// Every band accepted near `mark` is the exact band of one price, and exactly the anchors within
+    /// tolerance are accepted (a brute force over a window of anchors).
+    #[test]
+    fn band_near_matches_a_brute_force_over_anchors() {
+        let b = 100u128;
+        let mark = (1u128 << 64) + 987_654_321;
+        let tol = mark * b / 20_000;
+        for a in (mark - tol - 50..=mark - tol + 50).chain(mark + tol - 50..=mark + tol + 50).chain(mark - 50..=mark + 50) {
+            let (lo, hi) = band(a, b);
+            let near = a.abs_diff(mark) * 20_000 <= mark * b;
+            assert_eq!(band_near(b as u16, lo, hi, mark), near, "anchor {a}");
+        }
     }
 
     #[test]

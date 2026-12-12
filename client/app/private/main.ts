@@ -9,7 +9,7 @@ import { Connection, PublicKey, Transaction, type TransactionInstruction } from 
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import {
   signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openMemo, sealShare, openShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  payout, rangeAround, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, type ZkProgram, type ProverFiles, type Circuit,
+  payout, rangeAround, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
@@ -252,7 +252,7 @@ async function doOpen() {
     let accountId = randomAccountId(), account = accountPda(programId!, marketKey(marketId), owner, accountId);
     for (let i = 0; i < 8 && (await conn.getAccountInfo(account)); i++) { accountId = randomAccountId(); account = accountPda(programId!, marketKey(marketId), owner, accountId); }
     if (await conn.getAccountInfo(account)) throw new Error("Could not find a free account address. Try again.");
-    // Read the mark as late as possible: the band is an exact function of it, and the proof below takes a while.
+    // Read the mark as late as possible: the band and range are built around it, and the proof below takes a while.
     const m = priced(await readMarket(marketId));
     if (!marketOwnerOk((m.raw.authority as PublicKey).toBase58(), expectedAuthority)) throw new Error(COPY.wrongOwner);
     dispatch({ type: "market", id: marketId, market: m.view, slot: m.slot, now: m.now });
@@ -276,9 +276,11 @@ async function doOpen() {
     const memo = sealMemo(keys!.memoKey, account, { side, N: o.N, tierIndex, widthBps: o.widthBps });
     dispatch({ type: "busy", label: COPY_PROVING });
     const proof = await prove("open", w, await files("open"));
-    // The band and range are fixed by the mark we read; if it moved while proving, the program would refuse. Say so before asking the wallet.
+    // The band and range were built around the mark we read. The program accepts them after a small move (band_near, range_on_grid);
+    // if the price moved further while proving, it would refuse. Say so before asking the wallet.
     const m2 = priced(await readMarket(marketId));
-    if (m2.view.markQ64 !== m.view.markQ64) throw new Error(COPY.priceMoved);
+    if (!bandNear(m2.view.bandBps, band.lo, band.hi, m2.view.markQ64) || !rangeOnGrid(m2.view.rangeWidthsBps, range.lo, range.hi, m2.view.markQ64))
+      throw new Error(COPY.priceMoved);
     dispatch({ type: "busy", label: "Sending to the chain" });
     await send(await requestOpenIx(p, { marketId, owner, accountId, ownerUsdc: usdc, commitment: be32(cm), tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo, remaining: priceRemaining(m.source) }));
   });

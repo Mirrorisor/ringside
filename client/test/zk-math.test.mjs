@@ -99,3 +99,45 @@ test("I1: known caps with the real pilot params (long/short) are the circuit's, 
   assert.equal(cap(MEMECOIN_PARAMS, 4000, 1), 1.7);
   assert.equal(openLeverageCap({ side: 0, mark: 100n * Q64, bandBps: 100, widthBps: 1500, C: 0n, Fmax: 0n, maintBps: 1000, maxLev: 5, maxNotional: 10n ** 12n }), 0);
 });
+
+// ---- band_near / range_on_grid mirrors (the program's rules for an open after a small price move) ----------------------------------
+import { bandNear, rangeOnGrid } from "../dist/zk/math.js";
+
+test("bandNear: the band of a price within half the band's half-width of the mark, exactly as the program's band_near", () => {
+  for (const [anchor, b] of [[1n << 64n, 100], [150n << 64n, 100], [3n * (1n << 60n) + 12_345n, 200], [12_345_678_901n, 37]]) {
+    const { lo, hi } = rangeAround(anchor, b);
+    assert.ok(bandNear(b, lo, hi, anchor), "exact band at the mark");
+    const tol = (anchor * BigInt(b)) / 20_000n;
+    for (const mark of [anchor + tol, anchor - (tol * 99n) / 100n, anchor + tol / 3n]) assert.ok(bandNear(b, lo, hi, mark), `moved to ${mark}`);
+    for (const mark of [anchor + tol + tol / 50n + 2n, anchor - tol - tol / 50n - 2n]) assert.ok(!bandNear(b, lo, hi, mark), `too far ${mark}`);
+    assert.ok(!bandNear(b, hi, lo, anchor), "reversed");
+    assert.ok(!bandNear(b + 1, lo, hi, anchor), "another width");
+  }
+  // brute force: exactly the anchors within tolerance are accepted
+  const b = 100n, mark = (1n << 64n) + 987_654_321n, tol = (mark * b) / 20_000n;
+  for (const base of [mark - tol, mark + tol, mark]) {
+    for (let a = base - 40n; a <= base + 40n; a++) {
+      const { lo, hi } = rangeAround(a, b);
+      const off = a > mark ? a - mark : mark - a;
+      assert.equal(bandNear(b, lo, hi, mark), off * 20_000n <= mark * b, `anchor ${a}`);
+    }
+  }
+  const { lo, hi } = rangeAround(1n << 64n, 100);
+  assert.ok(!bandNear(0, lo, hi, 1n << 64n));
+  assert.ok(!bandNear(10_000, lo, hi, 1n << 64n));
+  assert.ok(!bandNear(100, lo, 1n << 96n, 1n << 64n));
+});
+
+test("rangeOnGrid: grid widths, mark inside, centre within 5% of the half-width (the program's range_on_grid)", () => {
+  const widths = [1500, 2500, 4000], mark = 1n << 64n;
+  for (const w of widths) { const { lo, hi } = rangeAround(mark, w); assert.ok(rangeOnGrid(widths, lo, hi, mark), `${w}`); }
+  const r = rangeAround(mark, 2000);
+  assert.ok(!rangeOnGrid(widths, r.lo, r.hi, mark), "width not on grid");
+  const { lo, hi } = rangeAround(mark, 1500);
+  assert.ok(!rangeOnGrid(widths, hi, lo, mark));
+  assert.ok(!rangeOnGrid(widths, lo, hi, hi + 1n));
+  assert.ok(!rangeOnGrid(widths, lo, hi, lo + (hi - lo) / 20n));
+  assert.ok(rangeOnGrid(widths, lo, hi, mark + (hi - lo) / 50n));
+  assert.ok(!rangeOnGrid(widths, lo, hi, mark + (hi - lo) / 10n));
+  assert.ok(!rangeOnGrid(widths, 0n, hi, mark));
+});
