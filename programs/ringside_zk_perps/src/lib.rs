@@ -154,12 +154,9 @@ pub mod ringside_zk_perps {
         require!((tier_index as usize) < m.tiers.len(), ZkError::BadTier);
         let tier = m.tiers[tier_index as usize];
         let mark = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?.q64;
-        // The band is a fixed public function of the mark (not chosen from the position), so it leaks nothing.
-        // mark < 2^96 and band_bps < 2^14, so the products fit u128.
-        require!(
-            band_lo == mark * (10_000 - m.band_bps as u128) / 10_000 && band_hi == mark * (10_000 + m.band_bps as u128) / 10_000,
-            ZkError::BadBand
-        );
+        // The band is a fixed public function of a price within half its half-width of the mark (the price the
+        // trader read before proving, not chosen from the position), so it leaks nothing.
+        require!(band_near(m.band_bps, band_lo, band_hi, mark), ZkError::BadBand);
         require!(range_on_grid(&m.range_widths_bps, lo, hi, mark), ZkError::BadRange);
 
         // Every liable account (pending ones too) counts against the cap, a superset of open ones.

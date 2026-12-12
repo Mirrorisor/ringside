@@ -13,7 +13,7 @@ your entry, or see your size while the trade is live.
 |---|---|
 | That an account exists, its wallet, collateral tier, open/close times, `basis` | everyone |
 | Range `[lo, hi]` (says the liquidation price is outside it) | everyone |
-| Range width over time vs public entry can indicate side after large moves; band and range are fixed functions of the mark to avoid leaking leverage | everyone |
+| Range width over time vs public entry can indicate side after large moves; band and range are fixed functions of a price near the mark (the band's anchor may differ from the mark by up to half its half-width, the range's centre by up to 5% of its half-width, so an open proved over about a minute still lands) to avoid leaking leverage; a client that offsets them on purpose can reveal side | everyone |
 | Settle within the settle window (30 days after close) or an unsettled loser's escrow is swept to the LP | everyone |
 | **At close: realised PnL and payout** — with public entry/exit marks this reveals size and side **after** the position closes | everyone |
 | Forfeits | everyone (no position details) |

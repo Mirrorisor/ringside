@@ -23,7 +23,11 @@ const T0: i64 = 1_800_000_000;
 
 /// A Full-verification PriceUpdateV2 for `FEED` at $1.00000000 (Q64 1 << 64), 0.1% confidence.
 fn update(publish_time: i64, posted_slot: u64) -> Vec<u8> {
-    let price: i64 = 100_000_000;
+    update_at(100_000_000, publish_time, posted_slot)
+}
+
+/// The same at `price` (8 decimals).
+fn update_at(price: i64, publish_time: i64, posted_slot: u64) -> Vec<u8> {
     let mut d = pyth::PRICE_UPDATE_V2_DISC.to_vec();
     d.extend([0u8; 32]);
     d.push(1);
@@ -54,6 +58,13 @@ impl Env {
     async fn post(&mut self, publish_time: i64) {
         let slot = self.slot().await;
         self.post_to(feed_key(), publish_time, slot);
+    }
+
+    /// Posts a price other than $1 to the feed account.
+    async fn post_price(&mut self, price: i64, publish_time: i64) {
+        let slot = self.slot().await;
+        let acc = Account { lamports: 10_000_000, data: update_at(price, publish_time, slot), owner: pyth::RECEIVER, executable: false, rent_epoch: u64::MAX };
+        self.ctx.set_account(&feed_key(), &AccountSharedData::from(acc));
     }
 
     async fn init_pyth_market(&mut self) {
@@ -161,4 +172,45 @@ async fn pyth_market_refuses_stale_prices_and_cannot_change_source() {
     fails_with(env.send(&[ix], &[&a]).await, ZkError::NotAuthorityPriced);
     let ix = env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: test_params() }.data());
     fails_with(env.send(&[ix], &[&a]).await, ZkError::PriceSourceImmutable);
+}
+
+/// The open proof takes about a minute and a Pyth price changes on every update, so the band proved around the
+/// price the trader read must still open when the price moved a little since: within half the band's half-width
+/// (the test market's band is +/-1%, so 0.5%). Further, the band is refused, as is any band that is not the
+/// exact band of some price.
+#[tokio::test]
+async fn pyth_open_accepts_a_band_proved_around_a_price_that_has_since_moved_a_little() {
+    let mut env = setup().await;
+    env.init_pyth_market().await;
+    let f = open_fixture("open_long_ok"); // band and range proved around $1.00
+    let o = env.owner.insecure_clone();
+    let cu = || ComputeBudgetInstruction::set_compute_unit_limit(400_000);
+
+    // $1.006: 0.6% away, more than half the 1% band's half-width.
+    env.post_price(100_600_000, T0).await;
+    fails_with(env.send(&[cu(), priced(env.request_ix(1, &f, TIER), feed_key())], &[&o]).await, ZkError::BadBand);
+    // $0.994 the other way.
+    env.step(1, T0 + 1).await;
+    env.post_price(99_400_000, T0 + 1).await;
+    fails_with(env.send(&[cu(), priced(env.request_ix(1, &f, TIER), feed_key())], &[&o]).await, ZkError::BadBand);
+
+    // A band that is not the exact band of any price is still refused near the price it was meant for.
+    env.step(1, T0 + 2).await;
+    env.post_price(100_000_000, T0 + 2).await;
+    let mut bad = open_fixture("open_long_ok");
+    bad.band_hi += 1;
+    fails_with(env.send(&[cu(), priced(env.request_ix(1, &bad, TIER), feed_key())], &[&o]).await, ZkError::BadBand);
+
+    // $1.004: 0.4% away. Opens, and fills at the newer price, inside the proved band and range.
+    env.step(1, T0 + 3).await;
+    env.post_price(100_400_000, T0 + 3).await;
+    env.send(&[cu(), priced(env.request_ix(1, &f, TIER), feed_key())], &[&o]).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.band_lo, a.band_hi), (Status::PendingOpen, f.band_lo, f.band_hi));
+    env.step(10, T0 + 8).await;
+    env.post_price(100_450_000, T0 + 7).await;
+    env.send(&[priced(env.fill_ix(1), feed_key())], &[]).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::Open);
+    assert_eq!(a.entry_q64, (100_450_000u128 << 64) / 100_000_000);
 }
