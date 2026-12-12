@@ -82,7 +82,7 @@ services:
       - path: zk.env
         required: false
     # One pass every ZK_INTERVAL_SECS (default 10): ONE program scan for every market, then fills/forfeits/sweeps, and one batched set_mark transaction.
-    # ZK_MARKET_SOURCES (e.g. 1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<mint>) lists the markets and their price sources. An older zk.env that only has
+    # ZK_MARKET_SOURCES (e.g. 1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<mint>,5:pyth:<feed id>) lists the markets and their price sources. An older zk.env that only has
     # ZK_MARKET=1 keeps working: it runs `--market 1 --mark-bot` (= 1:hl:SOL). ZK_PAPER_URL is the paper service on the compose network (default http://social:8791).
     command:
       - sh

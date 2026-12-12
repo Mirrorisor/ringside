@@ -11,7 +11,11 @@ import { PublicKey } from "@solana/web3.js";
 import { HL_DEFAULT_URL, HL_NAME_RE, hlFetchDefault, parseMetaAndAssetCtxs } from "../paper/hyperliquid.js";
 import type { HlFetch } from "../paper/hyperliquid.js";
 
-export type MarketSource = { kind: "hl"; coin: string } | { kind: "paper"; mint: string } | { kind: "fixed"; usd: number };
+/**
+ * Where a market's price comes from. hl, paper and fixed are posted by the mark-bot (`set_mark`, Authority markets). pyth is read on chain: the
+ * market pins its Pyth feed account, and the value is the feed id ("0x" and 64 hex digits) the keeper checks against the market's own.
+ */
+export type MarketSource = { kind: "hl"; coin: string } | { kind: "paper"; mint: string } | { kind: "fixed"; usd: number } | { kind: "pyth"; feedId: string };
 
 /** A paper quote this old (ms) or older is not posted. */
 export const PAPER_FRESH_MS = 30_000;
@@ -46,7 +50,10 @@ export function parseSources(env: string | undefined): Map<number, MarketSource>
       if (ok) { try { usdToMarkQ64(usd); } catch { ok = false; } }
       if (!ok) return fail(`bad fixed price "${value.slice(0, 24)}" (a positive USD amount, e.g. 4:fixed:0.0031)`);
       out.set(id, { kind: "fixed", usd });
-    } else return fail(`unknown source kind "${kind.slice(0, 20)}" (hl, paper or fixed)`);
+    } else if (kind === "pyth") {
+      if (!/^0x[0-9a-fA-F]{64}$/.test(value) || /^0x0{64}$/.test(value)) return fail(`bad Pyth feed id "${value.slice(0, 70)}" (0x and 64 hex digits)`);
+      out.set(id, { kind: "pyth", feedId: value.toLowerCase() });
+    } else return fail(`unknown source kind "${kind.slice(0, 20)}" (hl, paper, fixed or pyth)`);
   }
   return out;
 }
