@@ -66,7 +66,7 @@ export function initPlan(env: Record<string, string | undefined>): InitPlan {
 
 export type KeeperStep =
   | "pyth" | "compound" | "orders" | "liquidate" | "adl" | "graduateMarket" | "retire" | "funding" | "forfeitMarkets" | "perpsAlerts" // perps
-  | "migrate" | "forfeitCurves" | "baseAlerts"; // launch
+  | "migrate" | "forfeitCurves" | "opening" | "baseAlerts"; // launch
 
 const PERPS_ONLY: KeeperStep[] = ["pyth", "compound", "orders", "liquidate", "adl", "graduateMarket", "retire", "funding", "forfeitMarkets", "perpsAlerts"];
 
@@ -78,10 +78,11 @@ export function perpsEnabled(envValue: string | undefined, perpsProgramExists: b
 }
 
 /** Which keeper steps run. COMPOUND_PROTOCOL_FEES=0 and FORFEIT_CRANK=0 keep their existing meaning. */
-export function keeperSteps(opts: { perps: boolean; compoundEnv?: string; forfeitEnv?: string }): Set<KeeperStep> {
-  const s = new Set<KeeperStep>(["migrate", "forfeitCurves", "baseAlerts"]);
+export function keeperSteps(opts: { perps: boolean; compoundEnv?: string; forfeitEnv?: string; openingEnv?: string }): Set<KeeperStep> {
+  const s = new Set<KeeperStep>(["migrate", "forfeitCurves", "opening", "baseAlerts"]);
   if (opts.perps) for (const k of PERPS_ONLY) s.add(k);
   if (opts.compoundEnv === "0") s.delete("compound");
   if (opts.forfeitEnv === "0") { s.delete("forfeitCurves"); s.delete("forfeitMarkets"); }
+  if (opts.openingEnv === "0") s.delete("opening");
   return s;
 }

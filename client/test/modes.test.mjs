@@ -38,11 +38,15 @@ test("perpsEnabled: env off, missing program, unknown check", () => {
 
 test("keeper steps: perps on runs everything", () => {
   const s = keeperSteps({ perps: true });
-  for (const k of ["pyth", "compound", "orders", "liquidate", "adl", "graduateMarket", "retire", "funding", "forfeitMarkets", "perpsAlerts", "migrate", "forfeitCurves", "baseAlerts"]) assert.ok(s.has(k), k);
+  for (const k of ["pyth", "compound", "orders", "liquidate", "adl", "graduateMarket", "retire", "funding", "forfeitMarkets", "perpsAlerts", "migrate", "forfeitCurves", "opening", "baseAlerts"]) assert.ok(s.has(k), k);
 });
 
-test("keeper steps: perps off keeps only migrate, curve forfeit and base alerts", () => {
-  assert.deepEqual([...keeperSteps({ perps: false })].sort(), ["baseAlerts", "forfeitCurves", "migrate"]);
+test("keeper steps: perps off keeps only migrate, curve forfeit, the opening crank and base alerts", () => {
+  assert.deepEqual([...keeperSteps({ perps: false })].sort(), ["baseAlerts", "forfeitCurves", "migrate", "opening"]);
+});
+
+test("keeper steps: OPENING_CRANK=0 turns the opening crank off", () => {
+  assert.ok(!keeperSteps({ perps: true, openingEnv: "0" }).has("opening"));
 });
 
 test("keeper steps: existing switches keep their meaning", () => {
