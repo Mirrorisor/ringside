@@ -10,6 +10,10 @@
  *   unstable output (known WebKit security-key bugs) is caught before anything goes on chain;
  * - before the page sends init_keyring, the sealed keyring is opened again both ways and must give back the root.
  *
+ * Migration (plan PR 8): a wallet that already has positions opened with wallet sign-in passes `legacySeed` (keys.ts
+ * `legacySeed(signature)`, from the double-signed sign-in) to `startSetup`. The seed is sealed beside the new root, so one
+ * unlock opens the new key for new positions and the old key for positions opened before; `result.keySets` lists both.
+ *
  * Nothing here is stored or sent. The draft holds secrets in memory only; call `wipeSetup` once it is used or
  * abandoned. The page sends `initKeyringIx(program, { owner, ...result.onChain })` and then opens new positions
  * with `result.keys` and memo key version `MEMO_KEY_V2`.
@@ -19,13 +23,13 @@
  * a local test, or "off". `checkPasskeySite` refuses a missing value, "off", or one that does not cover the page's host.
  */
 import {
-  newRoot, newKeyringKey, newKeyringSalt, deriveKeysV2, passkeyPrfInput, passkeyEnvelopeId, deriveKek, sealEnvelope,
+  newRoot, newKeyringKey, newKeyringSalt, keysFromPayload, migrationPayload, passkeyPrfInput, passkeyEnvelopeId, deriveKek, sealEnvelope,
   sealSecrets, unlock, hasEnoughWaysIn, newRecoveryCode, parseRecoveryCode, ENVELOPE_LEN, SECRET_BOX_LEN, KEYRING_SALT_LEN,
-  type KeyringContext,
+  type KeyringContext, type KeyringPayload,
 } from "./keyring.js";
 import { createPasskey, getPasskeyPrf, iosWithPrfBug, type CredentialsLike, type PasskeyPrf } from "./passkey.js";
 import type { ZkKeys } from "./keys.js";
-import { MEMO_KEY_V2, type MemoKey } from "./memo.js";
+import { MEMO_KEY_V1, MEMO_KEY_V2, type MemoKey } from "./memo.js";
 
 /** Why a set-up step was refused, beyond the passkey errors in passkey.ts. */
 export type SetupErrorCode = "site-not-set" | "wrong-host" | "old-ios" | "passkey-changed" | "type-back" | "not-ready" | "self-check";
@@ -77,15 +81,18 @@ export interface SetupDraft {
   typeBackGroup: number;
   passkey: PasskeyPrf | null;
   codeConfirmed: boolean;
+  /** Migration only: the legacy seed of the wallet's sign-in keys, sealed beside the root. Null for a new wallet. */
+  legacy: Uint8Array | null;
 }
 
 /** Starts a set-up: a fresh root, keyring key, salt and recovery code. Show `draft.recovery.code` once. */
-export function startSetup(ctx: KeyringContext, opts: { typeBackGroup?: number } = {}): SetupDraft {
+export function startSetup(ctx: KeyringContext, opts: { typeBackGroup?: number; legacySeed?: Uint8Array } = {}): SetupDraft {
   const group = opts.typeBackGroup ?? randomGroup();
   if (!Number.isInteger(group) || group < 0 || group >= RECOVERY_GROUPS) throw new Error("type-back group out of range");
+  if (opts.legacySeed && opts.legacySeed.length !== 32) throw new Error("legacy seed must be 32 bytes");
   return {
     ctx, salt: newKeyringSalt(), root: newRoot(), keyringKey: newKeyringKey(), recovery: newRecoveryCode(),
-    typeBackGroup: group, passkey: null, codeConfirmed: false,
+    typeBackGroup: group, passkey: null, codeConfirmed: false, legacy: opts.legacySeed ? opts.legacySeed.slice() : null,
   };
 }
 
@@ -167,6 +174,8 @@ export interface SetupResult {
   keys: ZkKeys;
   /** The memo key for new positions: v2 keys write memo key version 1. */
   memo: MemoKey;
+  /** Every key set the keyring opens, new positions' first; after a migration the second opens positions made with wallet sign-in. */
+  keySets: { keys: ZkKeys; memo: MemoKey }[];
 }
 
 /**
@@ -182,7 +191,9 @@ export function finishSetup(d: SetupDraft): SetupResult {
     sealEnvelope(ctx, "passkey", passkeyKek, keyringKey, { id: passkeyEnvelopeId(d.passkey.rawId) }),
     sealEnvelope(ctx, "recovery", recoveryKek, keyringKey),
   ];
-  const secrets = sealSecrets(ctx, keyringKey, { root, prev: null });
+  const payload: KeyringPayload = d.legacy ? migrationPayload(root, d.legacy) : { root, prev: null };
+  const secrets = sealSecrets(ctx, keyringKey, payload);
+  const prevOk = (p: KeyringPayload) => (d.legacy ? p.prev?.kind === "v1-seed" && sameBytes(p.prev.secret, d.legacy) : p.prev === null);
 
   const reread = parseRecoveryCode(d.recovery.code);
   const checks = [
@@ -190,11 +201,14 @@ export function finishSetup(d: SetupDraft): SetupResult {
     reread.ok ? unlock(ctx, { envelopes, secrets }, "recovery", deriveKek("recovery", reread.secret, salt)) : null,
   ];
   const sizesOk = salt.length === KEYRING_SALT_LEN && secrets.length === SECRET_BOX_LEN && envelopes.every((e) => e.length === ENVELOPE_LEN);
-  if (!sizesOk || !hasEnoughWaysIn(envelopes) || checks.some((c) => !c || c.payload.prev !== null || !sameBytes(c.payload.root, root))) {
+  if (!sizesOk || !hasEnoughWaysIn(envelopes) || checks.some((c) => !c || !prevOk(c.payload) || !sameBytes(c.payload.root, root))) {
     throw new SetupError("self-check");
   }
-  const keys = deriveKeysV2(root);
-  return { onChain: { salt: salt.slice(), secrets, envelopes }, keys, memo: { memoKey: keys.memoKey, keyVersion: MEMO_KEY_V2 } };
+  const { current: keys, previous } = keysFromPayload(payload);
+  const memo: MemoKey = { memoKey: keys.memoKey, keyVersion: MEMO_KEY_V2 };
+  const keySets = [{ keys, memo }];
+  if (previous) keySets.push({ keys: previous, memo: { memoKey: previous.memoKey, keyVersion: MEMO_KEY_V1 } });
+  return { onChain: { salt: salt.slice(), secrets, envelopes }, keys, memo, keySets };
 }
 
 /** Zeroes the draft's secrets. The recovery code string can't be zeroed; drop every reference to the draft. */
@@ -204,6 +218,8 @@ export function wipeSetup(d: SetupDraft): void {
   d.recovery.secret.fill(0);
   d.passkey?.prfOutput.fill(0);
   d.passkey = null;
+  d.legacy?.fill(0);
+  d.legacy = null;
   d.recovery = { code: "", secret: d.recovery.secret };
   d.codeConfirmed = false;
 }

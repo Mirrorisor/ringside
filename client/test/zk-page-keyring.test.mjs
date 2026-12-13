@@ -12,13 +12,13 @@ test("off by default, and wallet sign-in shows", () => {
 
 test("a new wallet with no positions is offered set-up beside wallet sign-in", () => {
   const p = run([{ type: "checking" }, { type: "no-keyring", hasPositions: false }]);
-  assert.deepEqual(p, { mode: "choose", canSetUp: true });
+  assert.deepEqual(p, { mode: "choose", canSetUp: true, canMove: false });
   assert.equal(walletSignInAllowed(p), true);
 });
 
 test("a wallet with positions from wallet sign-in is not offered set-up", () => {
   const p = run([{ type: "checking" }, { type: "no-keyring", hasPositions: true }]);
-  assert.deepEqual(p, { mode: "choose", canSetUp: false });
+  assert.deepEqual(p, { mode: "choose", canSetUp: false, canMove: false });
   assert.deepEqual(reduceKeyring(p, { type: "setup-begin", typeBackGroup: 2 }), p);
 });
 
@@ -66,7 +66,7 @@ test("set-up walks its steps and can be cancelled until the save is under way", 
     p = reduceKeyring(p, { type: "setup", action });
   }
   assert.equal(p.setup.step, "saving");
-  assert.deepEqual(reduceKeyring(p, { type: "setup-cancel" }), { mode: "choose", canSetUp: true });
+  assert.deepEqual(reduceKeyring(p, { type: "setup-cancel" }), { mode: "choose", canSetUp: true, canMove: false });
   p = reduceKeyring(p, { type: "setup", action: { type: "save" } });
   assert.equal(reduceKeyring(p, { type: "setup-cancel" }), p, "no cancel while the wallet is signing");
   p = reduceKeyring(p, { type: "setup", action: { type: "saved" } });
@@ -75,8 +75,28 @@ test("set-up walks its steps and can be cancelled until the save is under way", 
 });
 
 test("set-up actions outside set-up change nothing; copy has no empty strings", () => {
-  const p = { mode: "choose", canSetUp: true };
+  const p = { mode: "choose", canSetUp: true, canMove: false };
   assert.equal(reduceKeyring(p, { type: "setup", action: { type: "passkey-ok" } }), p);
   assert.equal(reduceKeyring(p, { type: "unlock-busy", via: "passkey" }), p);
   for (const [k, v] of Object.entries(KEYRING_COPY)) assert.ok(v.length > 0, k);
+});
+
+test("a wallet with positions can move to a passkey once wallet sign-in has given its seed", () => {
+  let p = run([{ type: "no-keyring", hasPositions: true }]);
+  assert.equal(reduceKeyring(p, { type: "setup-begin", typeBackGroup: 1, migrate: true }), p, "not before wallet sign-in");
+  p = reduceKeyring(p, { type: "legacy-ready" });
+  assert.deepEqual(p, { mode: "choose", canSetUp: false, canMove: true });
+  assert.equal(reduceKeyring(p, { type: "setup-begin", typeBackGroup: 1 }), p, "a plain set-up is still refused");
+  p = reduceKeyring(p, { type: "setup-begin", typeBackGroup: 1, migrate: true });
+  assert.equal(p.mode, "setup");
+  assert.equal(p.migrate, true);
+  assert.deepEqual(reduceKeyring(p, { type: "setup-cancel" }), { mode: "choose", canSetUp: false, canMove: true });
+});
+
+test("legacy-ready changes nothing for a new wallet or outside the choice", () => {
+  const fresh = run([{ type: "no-keyring", hasPositions: false }]);
+  assert.equal(reduceKeyring(fresh, { type: "legacy-ready" }), fresh);
+  assert.equal(reduceKeyring(initialKeyringPanel, { type: "legacy-ready" }), initialKeyringPanel);
+  const begun = reduceKeyring(fresh, { type: "setup-begin", typeBackGroup: 0 });
+  assert.equal(begun.migrate, false);
 });
