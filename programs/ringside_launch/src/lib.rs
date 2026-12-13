@@ -638,6 +638,78 @@ pub mod ringside_launch {
         )
     }
 
+    /// Pays one depositor's share of the opening batch: deposit x tokens bought /
+    /// batch total in tokens, and deposit x unspent / batch total back in SOL, both
+    /// floored, so the claims never pay out more than the cross left. Permissionless
+    /// (the keeper pushes every claim right after the cross); the tokens can only go
+    /// to the depositor's own token account and the SOL and the deposit account's rent
+    /// only to the depositor. Crosses first if nobody has. Works after graduation too:
+    /// migration only moves the migration supply and `real_sol`.
+    pub fn claim_open(ctx: Context<ClaimOpen>) -> Result<()> {
+        let slot = Clock::get()?.slot;
+        let curve = &mut ctx.accounts.curve;
+        cross_if_due(curve, &ctx.accounts.global, &ctx.accounts.fee_recipient.to_account_info(), &ctx.accounts.insurance_recipient.to_account_info(), slot)?;
+        let deposit = &mut ctx.accounts.deposit;
+        require!(!deposit.claimed, LaunchError::NothingToClaim);
+        let (tokens, refund) = claim_amounts(deposit.lamports, curve)?;
+        deposit.claimed = true;
+        pay_claim(
+            curve,
+            &ctx.accounts.curve_token_vault.to_account_info(),
+            &ctx.accounts.buyer_token_account.to_account_info(),
+            &ctx.accounts.buyer.to_account_info(),
+            &ctx.accounts.token_program.to_account_info(),
+            tokens,
+            refund,
+        )?;
+        emit!(OpeningClaimed {
+            mint: curve.mint,
+            buyer: deposit.buyer,
+            deposit_lamports: deposit.lamports,
+            tokens,
+            refund_lamports: refund,
+            dev: false,
+            slot,
+        });
+        Ok(())
+    }
+
+    /// The creator's dev buy from an opening batch, claimed like any deposit but into
+    /// the dev lock vault, locked for `DEV_LOCK_SECONDS` from the claim. Permissionless.
+    /// The deposit was held to 5% of supply at `create_token` and the batch price is never
+    /// below that, so the share fits; the `min` only guards that bound.
+    pub fn claim_open_dev(ctx: Context<ClaimOpenDev>) -> Result<()> {
+        let clock = Clock::get()?;
+        let curve = &mut ctx.accounts.curve;
+        cross_if_due(curve, &ctx.accounts.global, &ctx.accounts.fee_recipient.to_account_info(), &ctx.accounts.insurance_recipient.to_account_info(), clock.slot)?;
+        let dev = curve.dev_deposit_lamports;
+        require!(dev > 0, LaunchError::NothingToClaim);
+        let (tokens, refund) = claim_amounts(dev, curve)?;
+        let tokens = tokens.min(MAX_DEV_BUY_TOKENS);
+        curve.dev_deposit_lamports = 0;
+        curve.dev_locked_tokens = tokens;
+        curve.dev_unlock_ts = clock.unix_timestamp.checked_add(DEV_LOCK_SECONDS).ok_or(LaunchError::MathOverflow)?;
+        pay_claim(
+            curve,
+            &ctx.accounts.curve_token_vault.to_account_info(),
+            &ctx.accounts.dev_lock_vault.to_account_info(),
+            &ctx.accounts.creator.to_account_info(),
+            &ctx.accounts.token_program.to_account_info(),
+            tokens,
+            refund,
+        )?;
+        emit!(OpeningClaimed {
+            mint: curve.mint,
+            buyer: curve.creator,
+            deposit_lamports: dev,
+            tokens,
+            refund_lamports: refund,
+            dev: true,
+            slot: clock.slot,
+        });
+        Ok(())
+    }
+
     pub fn claim_creator_fees(ctx: Context<ClaimCreatorFees>) -> Result<()> {
         let curve = &mut ctx.accounts.curve;
         let mut amount = curve.creator_fees_owed;
@@ -853,6 +925,63 @@ fn run_cross<'info>(
         price_q64: curve.last_price_q64,
         slot,
     });
+    Ok(())
+}
+
+/// Crosses inside a claim when the window is over and nobody crossed yet; refuses a
+/// claim during the window.
+fn cross_if_due<'info>(
+    curve: &mut Account<'info, Curve>,
+    global: &Global,
+    fee_recipient: &AccountInfo<'info>,
+    insurance_recipient: &AccountInfo<'info>,
+    slot: u64,
+) -> Result<()> {
+    if curve.opening_status == OPENING_WINDOW {
+        require!(slot >= curve.window_end_slot, LaunchError::OpeningWindowOpen);
+        run_cross(curve, global, fee_recipient, insurance_recipient, slot)?;
+    }
+    require!(curve.opening_status == OPENING_CROSSED, LaunchError::NoOpeningWindow);
+    Ok(())
+}
+
+/// One deposit's share of a crossed batch: (tokens, refund lamports), both floored.
+pub fn claim_amounts(deposit: u64, curve: &Curve) -> Result<(u64, u64)> {
+    let gross = curve.batch_gross_lamports as u128;
+    require!(gross > 0 && (deposit as u128) <= gross, LaunchError::MathOverflow);
+    let unspent = curve.batch_gross_lamports.checked_sub(curve.batch_spent_lamports).ok_or(LaunchError::MathOverflow)?;
+    let tokens = (deposit as u128) * (curve.batch_tokens_out as u128) / gross;
+    let refund = (deposit as u128) * (unspent as u128) / gross;
+    Ok((tokens as u64, refund as u64))
+}
+
+/// Tokens from the curve vault to `to`, signed by the curve; SOL from the curve to `refund_to`.
+#[inline(never)]
+fn pay_claim<'info>(
+    curve: &Account<'info, Curve>,
+    vault: &AccountInfo<'info>,
+    to: &AccountInfo<'info>,
+    refund_to: &AccountInfo<'info>,
+    token_program: &AccountInfo<'info>,
+    tokens: u64,
+    refund: u64,
+) -> Result<()> {
+    if tokens > 0 {
+        let mint = curve.mint;
+        let seeds: &[&[&[u8]]] = &[&[SEED_CURVE, mint.as_ref(), &[curve.bump]]];
+        token::transfer(
+            CpiContext::new_with_signer(
+                token_program.clone(),
+                Transfer { from: vault.clone(), to: to.clone(), authority: curve.to_account_info() },
+                seeds,
+            ),
+            tokens,
+        )?;
+    }
+    if refund > 0 {
+        curve.to_account_info().sub_lamports(refund)?;
+        refund_to.add_lamports(refund)?;
+    }
     Ok(())
 }
 
@@ -1290,6 +1419,59 @@ pub struct DepositOpen<'info> {
     pub token_program: Program<'info, Token>,
     pub associated_token_program: Program<'info, AssociatedToken>,
     pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct ClaimOpen<'info> {
+    /// Anyone; the keeper pushes claims.
+    pub caller: Signer<'info>,
+    #[account(seeds = [SEED_GLOBAL], bump = global.bump)]
+    pub global: Box<Account<'info, Global>>,
+    #[account(mut, seeds = [SEED_CURVE, curve.mint.as_ref()], bump = curve.bump)]
+    pub curve: Box<Account<'info, Curve>>,
+    #[account(
+        mut, close = buyer,
+        seeds = [SEED_OPENING_DEPOSIT, curve.mint.as_ref(), deposit.buyer.as_ref()], bump = deposit.bump
+    )]
+    pub deposit: Box<Account<'info, OpeningDeposit>>,
+    /// CHECK: the depositor; gets the refund and the deposit account's rent.
+    #[account(mut, address = deposit.buyer)]
+    pub buyer: UncheckedAccount<'info>,
+    #[account(mut, associated_token::mint = curve.mint, associated_token::authority = curve)]
+    pub curve_token_vault: Box<Account<'info, TokenAccount>>,
+    #[account(mut, associated_token::mint = curve.mint, associated_token::authority = buyer)]
+    pub buyer_token_account: Box<Account<'info, TokenAccount>>,
+    /// CHECK: checked against global.
+    #[account(mut, address = global.fee_recipient)]
+    pub fee_recipient: UncheckedAccount<'info>,
+    /// CHECK: checked against global.
+    #[account(mut, address = global.insurance_recipient)]
+    pub insurance_recipient: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
+pub struct ClaimOpenDev<'info> {
+    /// Anyone; the keeper pushes claims.
+    pub caller: Signer<'info>,
+    #[account(seeds = [SEED_GLOBAL], bump = global.bump)]
+    pub global: Box<Account<'info, Global>>,
+    #[account(mut, seeds = [SEED_CURVE, curve.mint.as_ref()], bump = curve.bump, has_one = creator)]
+    pub curve: Box<Account<'info, Curve>>,
+    /// CHECK: the curve's creator; gets the refund.
+    #[account(mut)]
+    pub creator: UncheckedAccount<'info>,
+    #[account(mut, associated_token::mint = curve.mint, associated_token::authority = curve)]
+    pub curve_token_vault: Box<Account<'info, TokenAccount>>,
+    #[account(mut, seeds = [SEED_DEV_LOCK, curve.mint.as_ref()], bump)]
+    pub dev_lock_vault: Box<Account<'info, TokenAccount>>,
+    /// CHECK: checked against global.
+    #[account(mut, address = global.fee_recipient)]
+    pub fee_recipient: UncheckedAccount<'info>,
+    /// CHECK: checked against global.
+    #[account(mut, address = global.insurance_recipient)]
+    pub insurance_recipient: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
 }
 
 #[derive(Accounts)]
@@ -1731,6 +1913,18 @@ pub struct TradeEvent {
 }
 
 #[event]
+pub struct OpeningClaimed {
+    pub mint: Pubkey,
+    pub buyer: Pubkey,
+    pub deposit_lamports: u64,
+    pub tokens: u64,
+    pub refund_lamports: u64,
+    /// True for the creator's dev buy, paid into the dev lock vault.
+    pub dev: bool,
+    pub slot: u64,
+}
+
+#[event]
 pub struct OpeningCrossed {
     pub mint: Pubkey,
     /// All deposits, the dev buy included.
@@ -1839,6 +2033,8 @@ pub enum LaunchError {
     OpeningDepositTooSmall,
     #[msg("No opening window to cross: the launch has none, or it has crossed")]
     NoOpeningWindow,
+    #[msg("Nothing to claim")]
+    NothingToClaim,
 }
 
 #[cfg(test)]
@@ -2113,6 +2309,66 @@ mod tests {
         // The TWAP right after the cross, and over any window, is the post-cross spot.
         assert_eq!(c.twap_q64(310, 300), c.last_price_q64);
         assert_eq!(c.twap_q64(900, 300), c.last_price_q64);
+    }
+
+    /// Spent plus refund equals each deposit (to the lamport, before flooring); the sum of
+    /// claims never exceeds what the cross bought or left; the dust is under one unit per
+    /// depositor; fees match a normal buy of the same size.
+    #[test]
+    fn claims_split_the_batch_pro_rata_and_never_overpay() {
+        let g = global();
+        let cases: [&[u64]; 5] = [
+            &[1_000_000_000],
+            &[10_000_000, 10_000_000, 10_000_000],
+            &[3_333_333_333, 1_000_000_007, 12_345_678_901, 10_000_000],
+            &[40_000_000_000, 7, 999_999_999, 2_500_000_000, 10_000_001],
+            &[500_000_000_000, 1_000_000_000],
+        ];
+        for (n, deps) in cases.iter().enumerate() {
+            for cap_bps in [1_000u16, 4_000] {
+                let gross: u64 = deps.iter().sum();
+                let mut c = windowed(gross, cap_bps);
+                c.batch_depositors = deps.len() as u64;
+                let (out, fees) = c.quote_cross(&g).unwrap();
+                c.apply_cross(out, &fees, 400).unwrap();
+                let unspent = gross - c.batch_spent_lamports;
+                let (mut tokens, mut refunds) = (0u64, 0u64);
+                for &d in deps.iter() {
+                    let (t, r) = claim_amounts(d, &c).unwrap();
+                    // What this deposit spent (its share of the spend) plus its refund is the
+                    // deposit, up to the floor.
+                    let spent_share = (d as u128 * c.batch_spent_lamports as u128 / gross as u128) as u64;
+                    assert!(d - spent_share - r <= 1, "case {n}: deposit {d}");
+                    tokens += t;
+                    refunds += r;
+                }
+                assert!(tokens <= c.batch_tokens_out && refunds <= unspent, "case {n}");
+                let k = deps.len() as u64;
+                assert!(c.batch_tokens_out - tokens < k, "case {n}: token dust {}", c.batch_tokens_out - tokens);
+                assert!(unspent - refunds < k, "case {n}: lamport dust {}", unspent - refunds);
+            }
+        }
+        // A claim never takes more than the whole batch.
+        let mut c = windowed(1_000_000_000, 4_000);
+        let (out, fees) = c.quote_cross(&g).unwrap();
+        c.apply_cross(out, &fees, 400).unwrap();
+        assert!(claim_amounts(1_000_000_001, &c).is_err());
+        assert_eq!(claim_amounts(1_000_000_000, &c).unwrap(), (out, 0), "one depositor below the cap gets everything");
+    }
+
+    #[test]
+    fn the_dev_share_stays_under_five_percent() {
+        let g = global();
+        let dev = 1_400_000_000; // close to the largest dev buy the fresh curve allows
+        let (alone, _) = fresh_curve().quote_buy(dev, &g).unwrap();
+        assert!(alone <= MAX_DEV_BUY_TOKENS);
+        for others in [0u64, 10_000_000, 5_000_000_000, 100_000_000_000] {
+            let mut c = windowed(dev + others, 4_000);
+            let (out, fees) = c.quote_cross(&g).unwrap();
+            c.apply_cross(out, &fees, 400).unwrap();
+            let (t, _) = claim_amounts(dev, &c).unwrap();
+            assert!(t <= alone && t <= MAX_DEV_BUY_TOKENS, "others {others}");
+        }
     }
 
     #[test]
