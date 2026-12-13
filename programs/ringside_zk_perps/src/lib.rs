@@ -2,10 +2,11 @@
 //! This module set is the skeleton: the market, funding, LP capital and proof verification.
 
 use anchor_lang::prelude::*;
-use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
+use anchor_spl::token::{self, CloseAccount as CloseTokenAccount, Mint, Token, TokenAccount, Transfer};
 
 pub mod inputs;
 pub mod keyring;
+pub mod session;
 pub mod state;
 pub mod verify;
 pub mod vk;
@@ -13,6 +14,7 @@ pub mod vk;
 pub mod testing;
 
 pub use keyring::*;
+pub use session::*;
 pub use state::*;
 pub use verify::{verify, ZkProof};
 
@@ -151,82 +153,10 @@ pub mod ringside_zk_perps {
         proof: ZkProof,
         memo: [u8; 64],
     ) -> Result<()> {
-        let clock = Clock::get()?;
-        let m = &mut ctx.accounts.market;
-        require!((tier_index as usize) < m.tiers.len(), ZkError::BadTier);
-        let tier = m.tiers[tier_index as usize];
-        let mark = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?.q64;
-        // The band is a fixed public function of a price within half its half-width of the mark (the price the
-        // trader read before proving, not chosen from the position), so it leaks nothing.
-        require!(band_near(m.band_bps, band_lo, band_hi, mark), ZkError::BadBand);
-        require!(range_on_grid(&m.range_widths_bps, lo, hi, mark), ZkError::BadRange);
-
-        // Every liable account (pending ones too) counts against the cap, a superset of open ones.
-        let next = m.liable_accounts.checked_add(1).ok_or(ZkError::Overflow)?;
-        let tier_total = m.liable_tier_total.checked_add(tier as u128).ok_or(ZkError::Overflow)?;
-        let need = tier_total * (m.max_lev as u128) * 10_000;
-        require!(need <= (m.lp_capital as u128) * (m.oi_insurance_mult_bps as u128), ZkError::OiCapReached);
-        m.liable_accounts = next;
-        m.liable_tier_total = tier_total;
-        m.liable_payout_total = m.liable_payout_total
-            .checked_add((tier as u128) * (m.max_payout_mult as u128))
-            .ok_or(ZkError::Overflow)?;
-        // The LP must be able to cover the maximum payout of every liable account.
-        require!((m.lp_capital as u128) >= reserve(m), ZkError::BelowReserve);
-
-        let collateral = tier.checked_sub(m.open_fee).ok_or(ZkError::BadParams)?;
-        let inputs = inputs::open_inputs(&inputs::OpenPublic {
-            commitment,
-            c: collateral,
-            band_lo,
-            band_hi,
-            lo,
-            hi,
-            fmax: fmax(m),
-            maint_bps: m.maint_bps,
-            max_lev: m.max_lev,
-            max_notional: m.max_notional,
-            account: &ctx.accounts.account.key(),
-            owner: &ctx.accounts.owner.key(),
-            seq: 0,
-            params_version: m.params_version,
-        });
-        verify(&vk::OPEN_VK, &proof, &inputs)?;
-
-        let a = &mut ctx.accounts.account;
-        a.market = m.key();
-        a.owner = ctx.accounts.owner.key();
-        a.account_id = account_id;
-        a.commitment = commitment;
-        // Client-encrypted recovery note; stored verbatim, never read or verified by the program.
-        a.memo = memo;
-        a.tier_index = tier_index;
-        a.collateral = collateral;
-        a.open_fee_paid = m.open_fee;
-        a.params_version = m.params_version;
-        a.max_payout_mult = m.max_payout_mult;
-        a.close_fee = m.close_fee;
-        a.forfeit_penalty_bps = m.forfeit_penalty_bps;
-        a.claim_window_secs = m.claim_window_secs;
-        a.settle_window_secs = m.settle_window_secs;
-        a.grace_slots = m.grace_slots;
-        a.entry_q64 = 0;
-        a.funding_snapshot = 0;
-        a.lo = lo;
-        a.hi = hi;
-        a.range_expiry = 0;
-        a.out_of_range_since = 0;
-        a.oor_price_slot = 0;
-        a.seq = 1;
-        a.status = Status::PendingOpen;
-        a.band_lo = band_lo;
-        a.band_hi = band_hi;
-        a.request_slot = clock.slot;
-        a.close_mark_q64 = 0;
-        a.close_index = 0;
-        // Until a close fill, the request time (a Pyth fill needs a price published after it).
-        a.closed_ts = clock.unix_timestamp;
-        a.bump = ctx.bumps.account;
+        let owner = ctx.accounts.owner.key();
+        let bump = ctx.bumps.account;
+        let terms = OpenTerms { account_id, commitment, tier_index, band_lo, band_hi, lo, hi, memo };
+        let tier = do_request_open(&mut ctx.accounts.market, &mut ctx.accounts.account, owner, bump, ctx.remaining_accounts, &terms, &proof)?;
 
         token::transfer(
             CpiContext::new(
@@ -372,14 +302,7 @@ pub mod ringside_zk_perps {
 
     /// Owner only: asks to close. A keeper fills it after the fill delay at the then-current mark.
     pub fn request_close(ctx: Context<RequestClose>) -> Result<()> {
-        let a = &mut ctx.accounts.account;
-        require!(a.status == Status::Open, ZkError::WrongStatus);
-        let clock = Clock::get()?;
-        a.status = Status::PendingClose;
-        a.request_slot = clock.slot;
-        // Until the close fill, the request time (a Pyth fill needs a price published after it).
-        a.closed_ts = clock.unix_timestamp;
-        Ok(())
+        do_request_close(&mut ctx.accounts.account)
     }
 
     /// Permissionless, after the fill delay: records the close mark and the (freshly accrued) funding
@@ -502,48 +425,10 @@ pub mod ringside_zk_perps {
     /// commitment, entry, close mark, funding snapshot and close index, the account, owner, destination
     /// wallet, `seq` and `params_version`. Pays `p - close_fee` (never below 0) to `dest`.
     pub fn settle(ctx: Context<Settle>, p: u64, proof: ZkProof) -> Result<()> {
-        let m = &mut ctx.accounts.market;
-        let a = &mut ctx.accounts.account;
-        let forfeited = a.status == Status::Forfeited;
-        require!(a.status == Status::Closed || forfeited, ZkError::WrongStatus);
-        let now = Clock::get()?.unix_timestamp;
-        let window = if forfeited { a.claim_window_secs } else { a.settle_window_secs };
-        require!(now <= a.closed_ts.saturating_add(window), ZkError::ClaimWindowClosed);
-        let inputs = inputs::settle_inputs(&inputs::SettlePublic {
-            commitment: a.commitment,
-            c: a.collateral,
-            e: a.entry_q64,
-            m: a.close_mark_q64,
-            i_snap: a.funding_snapshot,
-            i_close: a.close_index,
-            p,
-            max_payout_mult: a.max_payout_mult,
-            account: &a.key(),
-            owner: &ctx.accounts.owner.key(),
-            dest: &ctx.accounts.dest.key(),
-            seq: a.seq,
-            params_version: a.params_version,
-        });
-        verify(&vk::SETTLE_VK, &proof, &inputs)?;
-
-        // The close fee comes out of the payout; when the payout is smaller, all of it is the fee.
-        // A late claim on a forfeited position also loses `tier x forfeit_penalty_bps`, bounded by what is left.
-        let fee = a.close_fee.min(p);
-        let penalty = if forfeited {
-            let tier = (a.collateral as u128) + (a.open_fee_paid as u128);
-            ((tier * (a.forfeit_penalty_bps as u128) / 10_000).min((p - fee) as u128)) as u64
-        } else {
-            0
-        };
-        let taken = fee + penalty;
-        let payout = p - taken;
-        let lp = (m.lp_capital as i128) + (a.collateral as i128) - (p as i128);
-        require!(lp >= 0 && lp <= u64::MAX as i128, ZkError::BelowReserve);
-        m.lp_capital = lp as u64;
-        m.insurance = m.insurance.checked_add(taken).ok_or(ZkError::Overflow)?;
-        m.release(a.max_liability(), a.tier())?;
-        a.seq = a.seq.checked_add(1).ok_or(ZkError::Overflow)?;
-        a.status = Status::Done;
+        let owner = ctx.accounts.owner.key();
+        let dest = ctx.accounts.dest.key();
+        let payout = do_settle(&mut ctx.accounts.market, &mut ctx.accounts.account, owner, dest, p, &proof)?;
+        let m = &ctx.accounts.market;
         if payout == 0 {
             return Ok(());
         }
@@ -629,6 +514,166 @@ pub mod ringside_zk_perps {
     /// chain, so the page should only offer this once no position needs it.
     pub fn close_keyring(_ctx: Context<CloseKeyring>) -> Result<()> {
         Ok(())
+    }
+
+    /// Owner only: creates a session for `session_key` (see `session.rs`) and moves `float` from `owner_usdc`
+    /// into the session's float account. The session works until `expiry_slot` (at most about 7 days ahead).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session(
+        ctx: Context<CreateSession>,
+        session_key: Pubkey,
+        markets: Vec<Pubkey>,
+        max_tier_index: u8,
+        max_opens: u16,
+        expiry_slot: u64,
+        float: u64,
+    ) -> Result<()> {
+        let slot = Clock::get()?.slot;
+        let owner = ctx.accounts.owner.key();
+        check_session_terms(&owner, &session_key, &markets, max_opens, expiry_slot, float, slot)?;
+        let s = &mut ctx.accounts.session;
+        s.owner = owner;
+        s.session_key = session_key;
+        s.mint = ctx.accounts.mint.key();
+        s.markets = markets;
+        s.max_tier_index = max_tier_index;
+        s.max_opens = max_opens;
+        s.opens = 0;
+        s.expiry_slot = expiry_slot;
+        s.bump = ctx.bumps.session;
+        s.float_bump = ctx.bumps.float_account;
+        token::transfer(
+            CpiContext::new(
+                ctx.accounts.token_program.to_account_info(),
+                Transfer {
+                    from: ctx.accounts.owner_usdc.to_account_info(),
+                    to: ctx.accounts.float_account.to_account_info(),
+                    authority: ctx.accounts.owner.to_account_info(),
+                },
+            ),
+            float,
+        )
+    }
+
+    /// The owner or the session key, at any time (expired or not): returns what is left of the float to
+    /// `owner_usdc`, and the rent of the float account and the session to the owner. Positions the session
+    /// opened stay the owner's.
+    pub fn revoke_session(ctx: Context<RevokeSession>) -> Result<()> {
+        let s = &ctx.accounts.session;
+        let signer = ctx.accounts.signer.key();
+        require!(signer == s.owner || signer == s.session_key, ZkError::Unauthorized);
+        let bump = [s.bump];
+        let seeds: &[&[u8]] = &[ZK_SESSION_SEED, s.owner.as_ref(), s.session_key.as_ref(), &bump];
+        let left = ctx.accounts.float_account.amount;
+        if left > 0 {
+            token::transfer(
+                CpiContext::new_with_signer(
+                    ctx.accounts.token_program.to_account_info(),
+                    Transfer {
+                        from: ctx.accounts.float_account.to_account_info(),
+                        to: ctx.accounts.owner_usdc.to_account_info(),
+                        authority: ctx.accounts.session.to_account_info(),
+                    },
+                    &[seeds],
+                ),
+                left,
+            )?;
+        }
+        token::close_account(CpiContext::new_with_signer(
+            ctx.accounts.token_program.to_account_info(),
+            CloseTokenAccount {
+                account: ctx.accounts.float_account.to_account_info(),
+                destination: ctx.accounts.owner.to_account_info(),
+                authority: ctx.accounts.session.to_account_info(),
+            },
+            &[seeds],
+        ))
+    }
+
+    /// The session key only: `request_open` for the session's owner, inside the session's terms, paid from
+    /// the float. The proof binds the owner exactly as if the owner had sent it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_open_session(
+        ctx: Context<RequestOpenSession>,
+        account_id: u64,
+        commitment: [u8; 32],
+        tier_index: u8,
+        band_lo: u128,
+        band_hi: u128,
+        lo: u128,
+        hi: u128,
+        proof: ZkProof,
+        memo: [u8; 64],
+    ) -> Result<()> {
+        let slot = Clock::get()?.slot;
+        let market_key = ctx.accounts.market.key();
+        require!(ctx.accounts.market.usdc_mint == ctx.accounts.session.mint, ZkError::SessionWrongMint);
+        // The float must cover the tier; checked before the (costly) proof so a drained session fails cheaply.
+        let tier = *ctx.accounts.market.tiers.get(tier_index as usize).ok_or(ZkError::BadTier)?;
+        require!(ctx.accounts.float_account.amount >= tier, ZkError::SessionFloatTooLow);
+        let s = &mut ctx.accounts.session;
+        s.take_open(&market_key, tier_index, slot)?;
+        let owner = s.owner;
+        let session_key = s.session_key;
+        let session_bump = s.bump;
+        let bump = ctx.bumps.account;
+        let terms = OpenTerms { account_id, commitment, tier_index, band_lo, band_hi, lo, hi, memo };
+        let paid = do_request_open(&mut ctx.accounts.market, &mut ctx.accounts.account, owner, bump, ctx.remaining_accounts, &terms, &proof)?;
+        require!(paid == tier, ZkError::BadTier);
+        let sb = [session_bump];
+        let seeds: &[&[u8]] = &[ZK_SESSION_SEED, owner.as_ref(), session_key.as_ref(), &sb];
+        token::transfer(
+            CpiContext::new_with_signer(
+                ctx.accounts.token_program.to_account_info(),
+                Transfer {
+                    from: ctx.accounts.float_account.to_account_info(),
+                    to: ctx.accounts.vault.to_account_info(),
+                    authority: ctx.accounts.session.to_account_info(),
+                },
+                &[seeds],
+            ),
+            tier,
+        )
+    }
+
+    /// The session key only, while the session lasts: `refresh` for any of the owner's positions.
+    pub fn refresh_session(ctx: Context<SessionPosition>, lo: u128, hi: u128, i_proof: u128, proof: ZkProof) -> Result<()> {
+        ctx.accounts.session.check_live(Clock::get()?.slot)?;
+        let key = ctx.accounts.account.key();
+        do_refresh(&mut ctx.accounts.market, &mut ctx.accounts.account, key, ctx.remaining_accounts, lo, hi, i_proof, &proof)
+    }
+
+    /// The session key only, while the session lasts: `request_close` for any of the owner's positions.
+    pub fn request_close_session(ctx: Context<SessionPosition>) -> Result<()> {
+        ctx.accounts.session.check_live(Clock::get()?.slot)?;
+        do_request_close(&mut ctx.accounts.account)
+    }
+
+    /// The session key only, while the session lasts: `settle` for any of the owner's positions. `dest` must
+    /// be a token account the owner owns, and the proof binds the owner and `dest` as for `settle`.
+    pub fn settle_session(ctx: Context<SettleSession>, p: u64, proof: ZkProof) -> Result<()> {
+        ctx.accounts.session.check_live(Clock::get()?.slot)?;
+        let owner = ctx.accounts.session.owner;
+        let dest = ctx.accounts.dest.key();
+        let payout = do_settle(&mut ctx.accounts.market, &mut ctx.accounts.account, owner, dest, p, &proof)?;
+        if payout == 0 {
+            return Ok(());
+        }
+        let m = &ctx.accounts.market;
+        let id = m.id.to_le_bytes();
+        let seeds: &[&[u8]] = &[ZK_MARKET_SEED, &id, &[m.bump]];
+        token::transfer(
+            CpiContext::new_with_signer(
+                ctx.accounts.token_program.to_account_info(),
+                Transfer {
+                    from: ctx.accounts.vault.to_account_info(),
+                    to: ctx.accounts.dest.to_account_info(),
+                    authority: ctx.accounts.market.to_account_info(),
+                },
+                &[seeds],
+            ),
+            payout,
+        )
     }
 
     /// TEST ONLY (feature `test-hooks`): verifies a proof against caller-supplied public inputs.
@@ -896,6 +941,164 @@ pub struct Settle<'info> {
     pub token_program: Program<'info, Token>,
 }
 
+/// What the trader asks for in an open request (the arguments of `request_open`).
+pub struct OpenTerms {
+    pub account_id: u64,
+    pub commitment: [u8; 32],
+    pub tier_index: u8,
+    pub band_lo: u128,
+    pub band_hi: u128,
+    pub lo: u128,
+    pub hi: u128,
+    pub memo: [u8; 64],
+}
+
+/// The body of `request_open` and `request_open_session`: checks the request against the market and the
+/// proof, reserves the liability and fills in the new account for `owner`. Returns the tier the caller
+/// must move into the vault.
+fn do_request_open(
+    m: &mut Account<ZkMarket>,
+    a: &mut Account<ZkAccount>,
+    owner: Pubkey,
+    bump: u8,
+    remaining: &[AccountInfo],
+    t: &OpenTerms,
+    proof: &ZkProof,
+) -> Result<u64> {
+    let clock = Clock::get()?;
+    require!((t.tier_index as usize) < m.tiers.len(), ZkError::BadTier);
+    let tier = m.tiers[t.tier_index as usize];
+    let mark = current_mark(m, remaining, clock.slot, clock.unix_timestamp)?.q64;
+    // The band is a fixed public function of a price within half its half-width of the mark (the price the
+    // trader read before proving, not chosen from the position), so it leaks nothing.
+    require!(band_near(m.band_bps, t.band_lo, t.band_hi, mark), ZkError::BadBand);
+    require!(range_on_grid(&m.range_widths_bps, t.lo, t.hi, mark), ZkError::BadRange);
+
+    // Every liable account (pending ones too) counts against the cap, a superset of open ones.
+    let next = m.liable_accounts.checked_add(1).ok_or(ZkError::Overflow)?;
+    let tier_total = m.liable_tier_total.checked_add(tier as u128).ok_or(ZkError::Overflow)?;
+    let need = tier_total * (m.max_lev as u128) * 10_000;
+    require!(need <= (m.lp_capital as u128) * (m.oi_insurance_mult_bps as u128), ZkError::OiCapReached);
+    m.liable_accounts = next;
+    m.liable_tier_total = tier_total;
+    m.liable_payout_total = m.liable_payout_total
+        .checked_add((tier as u128) * (m.max_payout_mult as u128))
+        .ok_or(ZkError::Overflow)?;
+    // The LP must be able to cover the maximum payout of every liable account.
+    require!((m.lp_capital as u128) >= reserve(m), ZkError::BelowReserve);
+
+    let collateral = tier.checked_sub(m.open_fee).ok_or(ZkError::BadParams)?;
+    let inputs = inputs::open_inputs(&inputs::OpenPublic {
+        commitment: t.commitment,
+        c: collateral,
+        band_lo: t.band_lo,
+        band_hi: t.band_hi,
+        lo: t.lo,
+        hi: t.hi,
+        fmax: fmax(m),
+        maint_bps: m.maint_bps,
+        max_lev: m.max_lev,
+        max_notional: m.max_notional,
+        account: &a.key(),
+        owner: &owner,
+        seq: 0,
+        params_version: m.params_version,
+    });
+    verify(&vk::OPEN_VK, proof, &inputs)?;
+
+    a.market = m.key();
+    a.owner = owner;
+    a.account_id = t.account_id;
+    a.commitment = t.commitment;
+    // Client-encrypted recovery note; stored verbatim, never read or verified by the program.
+    a.memo = t.memo;
+    a.tier_index = t.tier_index;
+    a.collateral = collateral;
+    a.open_fee_paid = m.open_fee;
+    a.params_version = m.params_version;
+    a.max_payout_mult = m.max_payout_mult;
+    a.close_fee = m.close_fee;
+    a.forfeit_penalty_bps = m.forfeit_penalty_bps;
+    a.claim_window_secs = m.claim_window_secs;
+    a.settle_window_secs = m.settle_window_secs;
+    a.grace_slots = m.grace_slots;
+    a.entry_q64 = 0;
+    a.funding_snapshot = 0;
+    a.lo = t.lo;
+    a.hi = t.hi;
+    a.range_expiry = 0;
+    a.out_of_range_since = 0;
+    a.oor_price_slot = 0;
+    a.seq = 1;
+    a.status = Status::PendingOpen;
+    a.band_lo = t.band_lo;
+    a.band_hi = t.band_hi;
+    a.request_slot = clock.slot;
+    a.close_mark_q64 = 0;
+    a.close_index = 0;
+    // Until a close fill, the request time (a Pyth fill needs a price published after it).
+    a.closed_ts = clock.unix_timestamp;
+    a.bump = bump;
+    Ok(tier)
+}
+
+/// The body of `request_close` and `request_close_session`.
+fn do_request_close(a: &mut ZkAccount) -> Result<()> {
+    require!(a.status == Status::Open, ZkError::WrongStatus);
+    let clock = Clock::get()?;
+    a.status = Status::PendingClose;
+    a.request_slot = clock.slot;
+    // Until the close fill, the request time (a Pyth fill needs a price published after it).
+    a.closed_ts = clock.unix_timestamp;
+    Ok(())
+}
+
+/// The body of `settle` and `settle_session`: checks the settle proof for `owner` and `dest`, books the fee,
+/// penalty and LP result and marks the account done. Returns what the caller must pay from the vault to `dest`.
+fn do_settle(m: &mut Account<ZkMarket>, a: &mut Account<ZkAccount>, owner: Pubkey, dest: Pubkey, p: u64, proof: &ZkProof) -> Result<u64> {
+    let forfeited = a.status == Status::Forfeited;
+    require!(a.status == Status::Closed || forfeited, ZkError::WrongStatus);
+    let now = Clock::get()?.unix_timestamp;
+    let window = if forfeited { a.claim_window_secs } else { a.settle_window_secs };
+    require!(now <= a.closed_ts.saturating_add(window), ZkError::ClaimWindowClosed);
+    let inputs = inputs::settle_inputs(&inputs::SettlePublic {
+        commitment: a.commitment,
+        c: a.collateral,
+        e: a.entry_q64,
+        m: a.close_mark_q64,
+        i_snap: a.funding_snapshot,
+        i_close: a.close_index,
+        p,
+        max_payout_mult: a.max_payout_mult,
+        account: &a.key(),
+        owner: &owner,
+        dest: &dest,
+        seq: a.seq,
+        params_version: a.params_version,
+    });
+    verify(&vk::SETTLE_VK, proof, &inputs)?;
+
+    // The close fee comes out of the payout; when the payout is smaller, all of it is the fee.
+    // A late claim on a forfeited position also loses `tier x forfeit_penalty_bps`, bounded by what is left.
+    let fee = a.close_fee.min(p);
+    let penalty = if forfeited {
+        let tier = (a.collateral as u128) + (a.open_fee_paid as u128);
+        ((tier * (a.forfeit_penalty_bps as u128) / 10_000).min((p - fee) as u128)) as u64
+    } else {
+        0
+    };
+    let taken = fee + penalty;
+    let payout = p - taken;
+    let lp = (m.lp_capital as i128) + (a.collateral as i128) - (p as i128);
+    require!(lp >= 0 && lp <= u64::MAX as i128, ZkError::BelowReserve);
+    m.lp_capital = lp as u64;
+    m.insurance = m.insurance.checked_add(taken).ok_or(ZkError::Overflow)?;
+    m.release(a.max_liability(), a.tier())?;
+    a.seq = a.seq.checked_add(1).ok_or(ZkError::Overflow)?;
+    a.status = Status::Done;
+    Ok(payout)
+}
+
 /// The body of `refresh` and `refresh_delegated`. Proof inputs bind `a.owner`, which the callers have
 /// already tied to the signer (owner) or to the delegate entry (delegate).
 fn do_refresh(
@@ -979,4 +1182,113 @@ pub struct CloseKeyring<'info> {
 #[derive(Accounts)]
 pub struct CheckProof<'info> {
     pub payer: Signer<'info>,
+}
+
+#[derive(Accounts)]
+#[instruction(session_key: Pubkey)]
+pub struct CreateSession<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(
+        init, payer = owner, space = 8 + ZkSession::INIT_SPACE,
+        seeds = [ZK_SESSION_SEED, owner.key().as_ref(), session_key.as_ref()], bump
+    )]
+    pub session: Box<Account<'info, ZkSession>>,
+    pub mint: Box<Account<'info, Mint>>,
+    #[account(
+        init, payer = owner, seeds = [ZK_SESSION_FLOAT_SEED, session.key().as_ref()], bump,
+        token::mint = mint, token::authority = session
+    )]
+    pub float_account: Box<Account<'info, TokenAccount>>,
+    #[account(mut, token::mint = mint, token::authority = owner)]
+    pub owner_usdc: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct RevokeSession<'info> {
+    /// The owner or the session key.
+    pub signer: Signer<'info>,
+    /// CHECK: receives the rent; must be the session's owner (checked by `has_one`).
+    #[account(mut)]
+    pub owner: UncheckedAccount<'info>,
+    #[account(
+        mut, close = owner, has_one = owner,
+        seeds = [ZK_SESSION_SEED, session.owner.as_ref(), session.session_key.as_ref()], bump = session.bump
+    )]
+    pub session: Box<Account<'info, ZkSession>>,
+    #[account(mut, seeds = [ZK_SESSION_FLOAT_SEED, session.key().as_ref()], bump = session.float_bump)]
+    pub float_account: Box<Account<'info, TokenAccount>>,
+    /// Where the rest of the float goes: a token account of the float's mint owned by the session's owner.
+    #[account(mut, token::mint = session.mint, token::authority = session.owner)]
+    pub owner_usdc: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
+#[instruction(account_id: u64)]
+pub struct RequestOpenSession<'info> {
+    /// Signs and pays the new account's rent.
+    #[account(mut)]
+    pub session_key: Signer<'info>,
+    #[account(
+        mut, has_one = session_key,
+        seeds = [ZK_SESSION_SEED, session.owner.as_ref(), session_key.key().as_ref()], bump = session.bump
+    )]
+    pub session: Box<Account<'info, ZkSession>>,
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        init, payer = session_key, space = 8 + ZkAccount::INIT_SPACE,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), session.owner.as_ref(), &account_id.to_le_bytes()], bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+    #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
+    pub vault: Box<Account<'info, TokenAccount>>,
+    #[account(mut, seeds = [ZK_SESSION_FLOAT_SEED, session.key().as_ref()], bump = session.float_bump)]
+    pub float_account: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+/// `refresh_session` and `request_close_session`: the session key acting on one of the owner's positions.
+#[derive(Accounts)]
+pub struct SessionPosition<'info> {
+    pub session_key: Signer<'info>,
+    #[account(
+        has_one = session_key,
+        seeds = [ZK_SESSION_SEED, session.owner.as_ref(), session_key.key().as_ref()], bump = session.bump
+    )]
+    pub session: Box<Account<'info, ZkSession>>,
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market, constraint = account.owner == session.owner @ ZkError::SessionWrongOwner,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+}
+
+#[derive(Accounts)]
+pub struct SettleSession<'info> {
+    pub session_key: Signer<'info>,
+    #[account(
+        has_one = session_key,
+        seeds = [ZK_SESSION_SEED, session.owner.as_ref(), session_key.key().as_ref()], bump = session.bump
+    )]
+    pub session: Box<Account<'info, ZkSession>>,
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market, constraint = account.owner == session.owner @ ZkError::SessionWrongOwner,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+    #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
+    pub vault: Box<Account<'info, TokenAccount>>,
+    /// The payout wallet: a token account of the market's mint owned by the position's owner; bound into the proof.
+    #[account(mut, token::mint = market.usdc_mint, token::authority = account.owner)]
+    pub dest: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
 }
