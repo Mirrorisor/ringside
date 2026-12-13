@@ -1132,6 +1132,30 @@ impl Curve {
         Ok(())
     }
 
+    /// Spot price right after the opening cross, Q64.64: the price the batch
+    /// discovered, kept apart from `last_price_q64`, which later trades move. Nothing
+    /// trades on a curve before its cross, so the curve then still sat at its launch
+    /// reserves; the cross moved it down by `batch_tokens_out` along x * y = k. The
+    /// launch price when nothing was bought (no window, or an empty one).
+    pub fn cross_price_q64(&self) -> u128 {
+        if self.opening_status != OPENING_CROSSED || self.batch_tokens_out == 0 {
+            return initial_price_q64();
+        }
+        let y = (INITIAL_VIRTUAL_TOKENS - self.batch_tokens_out) as u128;
+        let x = ceil_div((INITIAL_VIRTUAL_SOL as u128) * (INITIAL_VIRTUAL_TOKENS as u128), y);
+        (x << 64) / y
+    }
+
+    /// Slot the curve opened for trading: its cross, or its creation for a curve
+    /// without a window (resized curves from before the window read `opened_slot` 0).
+    pub fn trading_opened_slot(&self) -> u64 {
+        if self.opening_status == OPENING_NONE {
+            self.created_slot
+        } else {
+            self.opened_slot
+        }
+    }
+
     /// Rolls the accumulator forward to `slot` at the last price.
     pub fn accumulate(&mut self, slot: u64) {
         let dt = slot.saturating_sub(self.last_slot) as u128;
@@ -2141,6 +2165,45 @@ mod tests {
         // The TWAP right after the cross, and over any window, is the post-cross spot.
         assert_eq!(c.twap_q64(310, 300), c.last_price_q64);
         assert_eq!(c.twap_q64(900, 300), c.last_price_q64);
+    }
+
+    #[test]
+    fn cross_price_is_the_spot_right_after_the_cross() {
+        let g = global();
+        for (gross, cap_bps) in [(1u64, 4_000u16), (500_000_000, 4_000), (2_000_000_000, 4_000), (50_000_000_000, 4_000), (5_000_000_000, 1_000)] {
+            let mut c = windowed(gross, cap_bps);
+            assert_eq!(c.cross_price_q64(), initial_price_q64(), "before the cross");
+            let (out, fees) = c.quote_cross(&g).unwrap();
+            c.apply_cross(out, &fees, 400).unwrap();
+            // Equal up to the 1-lamport rounding in x: far below one part in 10^9.
+            let (a, b) = (c.cross_price_q64(), c.last_price_q64);
+            let diff = a.abs_diff(b);
+            assert!(diff * 1_000_000_000 <= b, "gross {gross}: {a} vs {b}");
+            // Later trades move the spot, not the cross price.
+            let before = c.cross_price_q64();
+            let (o2, f2) = c.quote_buy(3_000_000_000, &g).unwrap();
+            c.apply_buy(f2.net_in, o2, f2.creator, 500).unwrap();
+            assert_eq!(c.cross_price_q64(), before);
+            assert!(c.last_price_q64 > before);
+        }
+        let mut c = windowed(0, 4_000);
+        let (out, fees) = c.quote_cross(&g).unwrap();
+        c.apply_cross(out, &fees, 400).unwrap();
+        assert_eq!(c.cross_price_q64(), initial_price_q64(), "an empty batch leaves the launch price");
+        assert_eq!(fresh_curve().cross_price_q64(), initial_price_q64(), "no window");
+    }
+
+    #[test]
+    fn trading_opens_at_creation_without_a_window_and_at_the_cross_with_one() {
+        let mut c = fresh_curve();
+        c.created_slot = 77;
+        assert_eq!(c.trading_opened_slot(), 77, "opened_slot 0 on a resized curve");
+        let g = global();
+        let mut w = windowed(1_000_000_000, 4_000);
+        w.created_slot = 5;
+        let (out, fees) = w.quote_cross(&g).unwrap();
+        w.apply_cross(out, &fees, 305).unwrap();
+        assert_eq!(w.trading_opened_slot(), 305);
     }
 
     #[test]
