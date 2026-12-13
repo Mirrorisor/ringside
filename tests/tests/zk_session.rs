@@ -297,24 +297,41 @@ async fn create_refuses_bad_terms() {
 #[tokio::test]
 async fn the_session_opens_for_the_owner_from_the_float() {
     let mut env = setup().await;
+    println!("diag step 1");
     env.ready().await;
+    println!("diag step 2");
     let t = terms(&env);
+    println!("diag step 3");
     let key = create(&mut env, &t).await.unwrap();
+    println!("diag step 4");
     let owner_before = env.token_balance(env.owner_usdc).await;
+    println!("diag step 5");
     let key_sol = env.ctx.banks_client.get_balance(key.pubkey()).await.unwrap();
+    println!("diag step 6");
 
     open(&mut env, &key, 1, TIER).await.unwrap();
+    println!("diag step 7");
     let a = env.account(1).await;
+    println!("diag step 8");
     assert_eq!((a.owner, a.status), (env.owner.pubkey(), Status::PendingOpen));
+    println!("diag step 9");
     assert_eq!(float(&mut env, &key).await, 2_500 * USDC - TIER_USDC, "the tier came from the float");
+    println!("diag step 10");
     assert_eq!(env.token_balance(env.owner_usdc).await, owner_before, "not from the owner's wallet");
+    println!("diag step 11");
     assert!(env.ctx.banks_client.get_balance(key.pubkey()).await.unwrap() < key_sol, "the session key paid the rent");
+    println!("diag step 12");
     assert_eq!(session(&mut env, &key).await.unwrap().opens, 1);
+    println!("diag step 13");
 
     env.warp(10).await;
+    println!("diag step 14");
     env.set_mark(TEST_MARK_Q64).await;
+    println!("diag step 15");
     env.fill(1).await.unwrap();
+    println!("diag step 16");
     assert_eq!(env.account(1).await.status, Status::Open);
+    println!("diag step 17");
 }
 
 #[tokio::test]
