@@ -1,0 +1,87 @@
+// Launch page panel for an opening batch: the phases, the countdown and the numbers it shows.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { CURVE_SUPPLY, ONE_TOKEN, OPENING_CROSSED, OPENING_NONE, OPENING_WINDOW, claimAmounts, openingCapTokens, quoteCross } from "../dist/openingquote.js";
+import { DEFAULT_WINDOW_SLOTS, LAUNCH_CAP_BPS, WINDOW_OPTIONS, countdown, multipleText, openingPanel, priceText, solText, tokenText } from "../dist/openingview.js";
+
+const SOL = 1_000_000_000n;
+const curve = (over = {}) => ({
+  virtualSol: 30n * SOL, virtualTokens: 1_073_000_000n * ONE_TOKEN, realTokens: CURVE_SUPPLY,
+  openingStatus: OPENING_WINDOW, windowEndSlot: 1_300n, batchCapTokens: openingCapTokens(LAUNCH_CAP_BPS),
+  batchGrossLamports: 0n, batchDepositors: 0n, batchTokensOut: 0n, batchSpentLamports: 0n, ...over,
+});
+
+test("the launch form offers 1, 2 and 5 minutes, defaulting to 2, with the 40% cap", () => {
+  assert.deepEqual(WINDOW_OPTIONS.map((o) => o.slots), [150, 300, 750]);
+  assert.equal(DEFAULT_WINDOW_SLOTS, 300);
+  assert.equal(LAUNCH_CAP_BPS, 4_000);
+});
+
+test("the countdown rounds slots up to whole seconds", () => {
+  assert.equal(countdown(300n), "2:00");
+  assert.equal(countdown(750n), "5:00");
+  assert.equal(countdown(1n), "0:01");
+  assert.equal(countdown(0n), "0:00");
+});
+
+test("a launch without a window shows no panel", () => {
+  assert.deepEqual(openingPanel(curve({ openingStatus: OPENING_NONE, windowEndSlot: 0n }), 5n, null, 0n), { phase: "none" });
+});
+
+test("an empty window shows the countdown and a worst case about 1.44x the launch price (the 1.43x of the plan plus 1% fees)", () => {
+  const p = openingPanel(curve(), 1_000n, null, 0n);
+  assert.equal(p.phase, "window");
+  assert.equal(p.slotsLeft, 300n);
+  assert.equal(p.countdown, "2:00");
+  assert.equal(p.lamportsPerMillion, 0n);
+  assert.equal(p.preview, null);
+  const m = Number(p.worstLamportsPerMillion) / Number(p.launchLamportsPerMillion);
+  assert.ok(m > 1.435 && m < 1.445, `worst case ${m}x`);
+});
+
+test("a typed deposit previews what it would get if the window closed now", () => {
+  const c = curve({ batchGrossLamports: 2n * SOL, batchDepositors: 3n });
+  const p = openingPanel(c, 1_100n, { lamports: SOL, claimed: false }, SOL);
+  assert.equal(p.phase, "window");
+  assert.equal(p.mine, SOL);
+  assert.equal(p.total, 2n * SOL);
+  assert.equal(p.depositors, 3n);
+  // Below the cap the whole batch fills, so the deposit's share is its slice of one 3 SOL buy.
+  const all = quoteCross(c, 3n * SOL, c.batchCapTokens);
+  assert.equal(p.preview.tokens, claimAmounts(SOL, 3n * SOL, all.fees.grossIn, all.out).tokens);
+  assert.equal(p.preview.refund, 0n);
+  assert.equal(p.preview.capBinds, false);
+  assert.ok(p.lamportsPerMillion > p.launchLamportsPerMillion && p.lamportsPerMillion < p.worstLamportsPerMillion);
+});
+
+test("past the cap the preview refunds the unspent SOL and never averages above the worst case", () => {
+  const c = curve({ batchGrossLamports: 40n * SOL, batchDepositors: 50n });
+  const p = openingPanel(c, 1_200n, null, 10n * SOL);
+  assert.equal(p.preview.capBinds, true);
+  assert.ok(p.preview.refund > 0n);
+  assert.equal(p.preview.spent + p.preview.refund, 10n * SOL);
+  assert.ok(p.lamportsPerMillion <= p.worstLamportsPerMillion);
+});
+
+test("once the window is over and nobody crossed, the panel waits for the cross", () => {
+  const p = openingPanel(curve({ batchGrossLamports: 5n * SOL, batchDepositors: 4n }), 1_300n, { lamports: SOL, claimed: false }, SOL);
+  assert.deepEqual(p, { phase: "due", total: 5n * SOL, depositors: 4n, mine: SOL });
+});
+
+test("after the cross the wallet sees its tokens and refund until it claims", () => {
+  const gross = 20n * SOL, { out, fees } = quoteCross(curve(), gross, openingCapTokens(LAUNCH_CAP_BPS));
+  const c = curve({ openingStatus: OPENING_CROSSED, batchGrossLamports: gross, batchTokensOut: out, batchSpentLamports: fees.grossIn });
+  const p = openingPanel(c, 2_000n, { lamports: 3n * SOL, claimed: false }, 0n);
+  assert.equal(p.phase, "crossed");
+  assert.deepEqual(p.mine, { deposit: 3n * SOL, ...claimAmounts(3n * SOL, gross, fees.grossIn, out) });
+  assert.ok(p.mine.refund > 0n, "a 20 SOL batch overfills the 40% cap");
+  assert.equal(openingPanel(c, 2_000n, null, 0n).mine, null);
+  assert.equal(openingPanel(c, 2_000n, { lamports: 3n * SOL, claimed: true }, 0n).mine, null);
+});
+
+test("numbers read like the rest of the page", () => {
+  assert.equal(solText(1_234_567_890n), "1.2346 SOL");
+  assert.equal(tokenText(320_000_000n * ONE_TOKEN), "320,000,000");
+  assert.equal(priceText(27_959_000n), "2.796e-8 SOL");
+  assert.equal(multipleText(143n, 100n), "1.43x");
+});

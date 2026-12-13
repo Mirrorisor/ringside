@@ -5,24 +5,16 @@
  * A launch with an opening window takes deposits instead of trades until
  * `window_end_slot`. Then one cross buys from the curve for the whole batch, up to
  * `batch_cap_tokens`, and each deposit claims its pro-rata tokens and the SOL the
- * cross didn't spend. The maths here mirrors `quote_buy`, `quote_cross` and
+ * cross didn't spend. The maths (in openingquote.ts) mirrors `quote_buy`, `quote_cross` and
  * `claim_amounts` in programs/ringside_launch/src/lib.rs to the lamport; both sides
  * are checked against client/test/fixtures/opening-vectors.txt.
  */
 import { getAddressEncoder, getProgramDerivedAddress, AccountRole, type Address, type Instruction } from "@solana/kit";
 import { ATA_PROGRAM, LAUNCH_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM, ata, ixDisc } from "./graduation.js";
+import { OPENING_CROSSED, OPENING_NONE, OPENING_WINDOW, type Reserves } from "./openingquote.js";
 
-export const OPENING_NONE = 0;
-export const OPENING_WINDOW = 1;
-export const OPENING_CROSSED = 2;
-/** Window lengths `create_token` accepts, in slots (about 1, 2 and 5 minutes). */
-export const OPENING_WINDOW_CHOICES = [150n, 300n, 750n] as const;
-export const MIN_CAP_BPS = 1_000;
-export const MAX_CAP_BPS = 4_000;
-export const BPS = 10_000n;
-export const ONE_TOKEN = 1_000_000n;
-export const CURVE_SUPPLY = 800_000_000n * ONE_TOKEN;
-export const MAX_DEV_BUY_TOKENS = 50_000_000n * ONE_TOKEN;
+export * from "./openingquote.js";
+
 /** Bytes of an `OpeningDeposit` account: disc, mint, buyer, lamports, claimed, bump. */
 export const OPENING_DEPOSIT_LEN = 8 + 32 + 32 + 8 + 1 + 1;
 
@@ -36,124 +28,6 @@ export const globalAddress = () => pda([enc.encode("global")]);
 export const curveAddress = (mint: Address) => pda([enc.encode("curve"), bytes(mint)]);
 export const devLockAddress = (mint: Address) => pda([enc.encode("dev_lock"), bytes(mint)]);
 export const openingDepositAddress = (mint: Address, buyer: Address) => pda([enc.encode("open_dep"), bytes(mint), bytes(buyer)]);
-
-// --- Maths (mirrors the program) -----------------------------------------------
-
-export interface FeeBps {
-  protocol: number;
-  creator: number;
-  insurance: number;
-}
-export const DEFAULT_FEES: FeeBps = { protocol: 50, creator: 30, insurance: 20 };
-
-export interface Reserves {
-  virtualSol: bigint;
-  virtualTokens: bigint;
-  realTokens: bigint;
-}
-
-export interface BuyFees {
-  grossIn: bigint;
-  netIn: bigint;
-  protocol: bigint;
-  creator: bigint;
-  insurance: bigint;
-}
-
-const ceilDiv = (a: bigint, b: bigint) => (a + b - 1n) / b;
-const mulBps = (a: bigint, bps: number) => (a * BigInt(bps)) / BPS;
-const totalBps = (f: FeeBps) => BigInt(f.protocol + f.creator + f.insurance);
-
-/** Tokens the batch may buy at most for a cap in bps of the curve supply. */
-export const openingCapTokens = (capBps: number) => (CURVE_SUPPLY * BigInt(capBps)) / BPS;
-
-/** `Curve::quote_buy`: tokens out and fees for `solIn` gross lamports. */
-export function quoteBuy(r: Reserves, solIn: bigint, f: FeeBps = DEFAULT_FEES): { out: bigint; fees: BuyFees } {
-  if (solIn <= 0n) throw new Error("zero amount");
-  const t = totalBps(f);
-  let gross = solIn;
-  let net = gross - (gross * t) / BPS;
-  const k = r.virtualSol * r.virtualTokens;
-  let out = r.virtualTokens - ceilDiv(k, r.virtualSol + net);
-  if (out > r.realTokens) {
-    out = r.realTokens;
-    net = ceilDiv(k, r.virtualTokens - out) - r.virtualSol;
-    gross = ceilDiv(net * BPS, BPS - t);
-    if (gross > solIn) gross = solIn;
-  }
-  const protocol = mulBps(gross, f.protocol);
-  const creator = mulBps(gross, f.creator);
-  return { out, fees: { grossIn: gross, netIn: net, protocol, creator, insurance: gross - net - protocol - creator } };
-}
-
-const NO_FEES: BuyFees = { grossIn: 0n, netIn: 0n, protocol: 0n, creator: 0n, insurance: 0n };
-
-/** `Curve::quote_cross`: what the cross of `batchGross` lamports buys under a cap of `capTokens`. */
-export function quoteCross(r: Reserves, batchGross: bigint, capTokens: bigint, f: FeeBps = DEFAULT_FEES): { out: bigint; fees: BuyFees } {
-  if (batchGross === 0n) return { out: 0n, fees: NO_FEES };
-  const all = quoteBuy(r, batchGross, f);
-  if (all.out <= capTokens) return all;
-  const k = r.virtualSol * r.virtualTokens;
-  const net = ceilDiv(k, r.virtualTokens - capTokens) - r.virtualSol;
-  let gross = ceilDiv(net * BPS, BPS - totalBps(f));
-  if (gross > batchGross) gross = batchGross;
-  const protocol = mulBps(gross, f.protocol);
-  const creator = mulBps(gross, f.creator);
-  const insurance = gross - net - protocol - creator;
-  if (insurance < 0n) throw new Error("math overflow");
-  return { out: capTokens, fees: { grossIn: gross, netIn: net, protocol, creator, insurance } };
-}
-
-/** `claim_amounts`: one deposit's tokens and refund from a crossed batch, both floored. */
-export function claimAmounts(deposit: bigint, batchGross: bigint, batchSpent: bigint, batchOut: bigint): { tokens: bigint; refund: bigint } {
-  if (batchGross === 0n || deposit > batchGross) throw new Error("math overflow");
-  return { tokens: (deposit * batchOut) / batchGross, refund: (deposit * (batchGross - batchSpent)) / batchGross };
-}
-
-export interface DepositPreview {
-  /** What the deposit gets if the window closed now with it added. */
-  tokens: bigint;
-  refund: bigint;
-  /** The SOL it spends then (deposit minus refund). */
-  spent: bigint;
-  /** True when the batch, with this deposit, is already past the cap: more deposits only shrink everyone's fill. */
-  capBinds: boolean;
-  /**
-   * The highest average price any depositor can pay, as lamports per whole token: the price of buying
-   * the whole cap. However large the batch grows, nobody pays more per token than this; what doesn't
-   * fill comes back as a refund.
-   */
-  worstLamportsPerToken: bigint;
-  /** The average price now, as lamports per whole token (0 for an empty fill). */
-  lamportsPerToken: bigint;
-}
-
-/**
- * The launch page's preview for depositing `deposit` lamports into an open window. `r` is the curve's
- * reserves (still the starting ones: nothing trades before the cross), `batchGross` the deposits so far.
- */
-export function previewDeposit(r: Reserves, batchGross: bigint, capTokens: bigint, deposit: bigint, f: FeeBps = DEFAULT_FEES): DepositPreview {
-  const gross = batchGross + deposit;
-  const { out, fees } = quoteCross(r, gross, capTokens, f);
-  const { tokens, refund } = out === 0n ? { tokens: 0n, refund: deposit } : claimAmounts(deposit, gross, fees.grossIn, out);
-  const worst = capCost(r, capTokens, f);
-  return {
-    tokens,
-    refund,
-    spent: deposit - refund,
-    capBinds: quoteBuy(r, gross, f).out > capTokens,
-    worstLamportsPerToken: capTokens === 0n ? 0n : ceilDiv(worst * ONE_TOKEN, capTokens),
-    lamportsPerToken: out === 0n ? 0n : ceilDiv(fees.grossIn * ONE_TOKEN, out),
-  };
-}
-
-/** Gross lamports the cross spends to buy exactly the cap. */
-function capCost(r: Reserves, capTokens: bigint, f: FeeBps): bigint {
-  if (capTokens === 0n) return 0n;
-  const k = r.virtualSol * r.virtualTokens;
-  const net = ceilDiv(k, r.virtualTokens - capTokens) - r.virtualSol;
-  return ceilDiv(net * BPS, BPS - totalBps(f));
-}
 
 // --- Accounts ----------------------------------------------------------------
 

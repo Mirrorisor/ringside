@@ -404,7 +404,8 @@ html.paper-only{color-scheme:dark;--bg:#0b0d10;--panel:#12161b;--ink:#eef1f4;--s
         <label for="lSym">Ticker</label><input id="lSym" maxlength="10" required>
         <label for="lDesc">Description (optional)</label><textarea id="lDesc" maxlength="500" rows="2"></textarea>
         <label for="lImg">Image (PNG, JPEG, GIF or WebP, up to 1 MB)</label><input id="lImg" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
-        <label for="lDev">Dev buy (SOL, locked 7 days)</label><input id="lDev" class="num" inputmode="decimal" value="0.05">
+        <label for="lDev">Dev buy (SOL, joins the opening batch, tokens locked 7 days)</label><input id="lDev" class="num" inputmode="decimal" value="0.05">
+        <label for="lWin">Opening window: everyone who deposits pays one price</label><select id="lWin"><option value="150">1 minute</option><option value="300" selected>2 minutes</option><option value="750">5 minutes</option></select>
         <button class="primary" style="width:100%;margin-top:12px"><span data-perps>Launch with perps</span><span data-perps-off>Launch</span></button>
       </form>
     </div>
@@ -444,6 +445,19 @@ html.paper-only{color-scheme:dark;--bg:#0b0d10;--panel:#12161b;--ink:#eef1f4;--s
   </div>
 
   <div class="stack">
+    <div data-launch class="card" id="openCard" hidden>
+      <h3 id="oHead">Opening batch</h3>
+      <p class="muted" id="oNote" style="margin:4px 0 0"></p>
+      <div class="rows" id="oRows"></div>
+      <div id="oDepositBox">
+        <label for="oIn">Deposit (SOL, can't be withdrawn)</label><input id="oIn" class="num" inputmode="decimal" value="0.1">
+        <div class="rows" id="oPreview"></div>
+        <button class="long" id="oDeposit" style="width:100%;margin-top:12px">Deposit</button>
+      </div>
+      <button class="primary" id="oCross" style="width:100%;margin-top:12px" hidden>Cross the batch now</button>
+      <button class="primary" id="oClaim" style="width:100%;margin-top:12px" hidden>Claim my tokens and refund</button>
+      <button data-perps class="primary" id="oMarket" style="width:100%;margin-top:12px" hidden>Open the perp market</button>
+    </div>
     <div class="card">
       <div data-perps data-launch class="seg" id="modeSeg" role="group" aria-label="Order type"><button id="mPerp" data-mode="perp" aria-pressed="true">Perp</button><button id="mSpot" data-mode="spot" aria-pressed="false">Spot</button><button data-paper data-mode="paper" id="mPaper" aria-pressed="false">Paper perp</button></div>
       <div data-perps-off data-paper data-launch class="seg" role="group" aria-label="Order type"><button data-mode="spot" aria-pressed="true">Spot</button><button data-mode="paper" aria-pressed="false">Paper perp</button></div>
