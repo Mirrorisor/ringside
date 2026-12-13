@@ -67,6 +67,15 @@ impl Env {
         self.ctx.set_account(&feed_key(), &AccountSharedData::from(acc));
     }
 
+    /// Writes a fresh update to `key` whose confidence is 3% of the price, too wide to use.
+    async fn post_wide_to(&mut self, key: Pubkey, publish_time: i64) {
+        let slot = self.slot().await;
+        let mut data = update(publish_time, slot);
+        data[81..89].copy_from_slice(&3_000_000u64.to_le_bytes()); // conf, after disc, authority, level, feed, price
+        let acc = Account { lamports: 10_000_000, data, owner: pyth::RECEIVER, executable: false, rent_epoch: u64::MAX };
+        self.ctx.set_account(&key, &AccountSharedData::from(acc));
+    }
+
     async fn init_pyth_market(&mut self) {
         let mut p = test_params();
         p.price_source = PriceSource::Pyth(FEED);
@@ -213,4 +222,39 @@ async fn pyth_open_accepts_a_band_proved_around_a_price_that_has_since_moved_a_l
     let a = env.account(1).await;
     assert_eq!(a.status, Status::Open);
     assert_eq!(a.entry_q64, (100_450_000u128 << 64) / 100_000_000);
+}
+
+/// A feed that keeps posting updates too uncertain to use must not lock an escrow: like a stale feed, past the
+/// stale deadline the fill refunds the full tier. A wrong account holding such an update never counts.
+#[tokio::test]
+async fn pyth_fill_past_the_deadline_refunds_when_the_feed_has_no_usable_price() {
+    let mut env = setup().await;
+    env.init_pyth_market().await;
+    env.post(T0).await;
+    let f = open_fixture("open_long_ok");
+    let o = env.owner.insecure_clone();
+    let ix = priced(env.request_ix(1, &f, TIER), feed_key());
+    env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await.unwrap();
+    let a = env.account(1).await;
+    let deadline = a.request_slot + 10 + 4 * 150;
+
+    // Before the deadline the keeper is told to retry.
+    env.step(10, T0 + 5).await;
+    env.post_wide_to(feed_key(), T0 + 4).await;
+    fails_with(env.send(&[priced(env.fill_ix(1), feed_key())], &[]).await, ZkError::BadPriceAccount);
+    assert_eq!(env.account(1).await.status, Status::PendingOpen);
+
+    // Past it, a decoy account with the same unusable update is still refused...
+    let now = env.slot().await;
+    env.step(deadline + 1 - now, T0 + 300).await;
+    let decoy = Pubkey::new_unique();
+    env.post_wide_to(decoy, T0 + 299).await;
+    fails_with(env.send(&[priced(env.fill_ix(1), decoy)], &[]).await, ZkError::BadPriceAccount);
+    // ...and the feed's own account refunds the whole tier, open fee included.
+    env.post_wide_to(feed_key(), T0 + 299).await;
+    env.send(&[priced(env.fill_ix(1), feed_key())], &[]).await.unwrap();
+    let m = env.market().await;
+    assert_eq!(env.account(1).await.status, Status::Done);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+    assert_eq!((m.liable_accounts, m.open_accounts, m.insurance), (0, 0, 0));
 }

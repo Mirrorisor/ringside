@@ -496,6 +496,21 @@ pub fn current_mark(market: &ZkMarket, rem: &[AccountInfo], slot: u64, now: i64)
     Ok(Mark { q64, slot: price_slot, publish_ts })
 }
 
+/// Whether a `current_mark` error means the market's own price source has no usable price right now, as
+/// opposed to the caller passing a wrong account. A stale price always counts. On Pyth, a fully read but unusable
+/// update in the pinned push-oracle account counts too (confidence over 2%, not fully verified, or a price that
+/// does not fit): that account is the only one fills may read, so nobody can do better than it until Pyth posts again.
+pub fn no_usable_price(e: &Error, market: &ZkMarket, rem: &[AccountInfo]) -> bool {
+    let Error::AnchorError(e) = e else { return false };
+    let is = |z: ZkError| e.error_code_number == anchor_lang::error::ERROR_CODE_OFFSET + z as u32;
+    if is(ZkError::StaleMark) {
+        return true;
+    }
+    let PriceSource::Pyth(feed_id) = market.price_source else { return false };
+    (is(ZkError::BadPriceAccount) || is(ZkError::BadMark))
+        && rem.first().is_some_and(|ai| ai.key() == pyth::feed_account(0, &feed_id) && *ai.owner == pyth::RECEIVER)
+}
+
 /// Rejects parameters the circuits or the accounting cannot represent.
 pub fn validate_params(p: &MarketParams) -> Result<()> {
     let amt = 1u64 << AMOUNT_BITS;
