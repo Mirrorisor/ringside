@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { Keypair } from "@solana/web3.js";
 import {
-  checkPasskeySite, startSetup, confirmRecoveryCode, enrollPasskey, finishSetup, wipeSetup, setupPrfInput, setupReducer, initialSetupState,
+  checkPasskeySite, RINGSIDE_PASSKEY_RP_ID, startSetup, confirmRecoveryCode, enrollPasskey, finishSetup, wipeSetup, setupPrfInput, setupReducer, initialSetupState,
   SetupError, SETUP_COPY, GROUP_WORDS, RECOVERY_GROUPS, shortAddress,
 } from "../dist/zk/setup.js";
 import { unlock, deriveKek, deriveKeysV2, parseRecoveryCode, waysIn, passkeyEnvelopeId, ENVELOPE_LEN, SECRET_BOX_LEN } from "../dist/zk/keyring.js";
@@ -44,6 +44,15 @@ test("checkPasskeySite: missing setting, wrong host and subdomains", () => {
   assert.deepEqual(checkPasskeySite("ringside.example", "evilringside.example"), { ok: false, code: "wrong-host" });
   assert.deepEqual(checkPasskeySite("pilot.ringside.example", "ringside.example"), { ok: false, code: "wrong-host" });
   assert.deepEqual(checkPasskeySite("ringside..example", "ringside..example"), { ok: false, code: "wrong-host" });
+  assert.deepEqual(checkPasskeySite("off", "ringside.example"), { ok: false, code: "site-not-set" });
+});
+
+test("Ringside's passkey domain is the root domain and covers the app, not look-alikes", () => {
+  assert.equal(RINGSIDE_PASSKEY_RP_ID, "ringsideperps.com");
+  for (const host of ["ringsideperps.com", "app.ringsideperps.com", "APP.RingsidePerps.com."])
+    assert.deepEqual(checkPasskeySite(RINGSIDE_PASSKEY_RP_ID, host), { ok: true, rpId: "ringsideperps.com" });
+  for (const host of ["ringsidperps.com", "app.ringsidperps.com", "evilringsideperps.com", "ringsideperps.com.evil.example", "localhost"])
+    assert.deepEqual(checkPasskeySite(RINGSIDE_PASSKEY_RP_ID, host), { ok: false, code: "wrong-host" });
 });
 
 test("a full set-up: passkey, type-back, sealed keyring that opens both ways to the same root", async () => {
