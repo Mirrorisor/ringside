@@ -19,6 +19,7 @@ const keyring = keyringPda(programId, owner);
 
 const fill = (n, v) => new Uint8Array(n).fill(v);
 const envelope = (kind, id, v) => { const e = fill(105, v); e[0] = kind; e.fill(id, 1, 33); return e; };
+// The program's coder works on the camelCase form of the IDL: initKeyring, expectedVersion, zkKeyring.
 const decoded = (ix) => program.coder.instruction.decode(ix.data);
 const metas = (ix) => ix.keys.map((k) => [k.pubkey.toBase58(), k.isSigner, k.isWritable]);
 const bytes = (a) => Uint8Array.from(a);
@@ -43,7 +44,7 @@ test("initKeyringIx: owner signs and pays, arguments round trip", async () => {
   assert.equal(ix.programId.toBase58(), programId.toBase58());
   assert.deepEqual(metas(ix).slice(0, 2), [[owner.toBase58(), true, true], [keyring.toBase58(), false, true]]);
   const d = decoded(ix);
-  assert.equal(d.name, "init_keyring");
+  assert.equal(d.name, "initKeyring");
   assert.deepEqual(bytes(d.data.salt), salt);
   assert.deepEqual(bytes(d.data.secrets), secrets);
   assert.deepEqual(d.data.envelopes.map(bytes), envelopes);
@@ -51,26 +52,26 @@ test("initKeyringIx: owner signs and pays, arguments round trip", async () => {
 
 test("the other builders: owner signs, the keyring is writable, arguments round trip", async () => {
   const [put] = await putKeyringEnvelopeIx(program, { owner, envelope: envelope(1, 9, 5) });
-  assert.equal(decoded(put).name, "put_keyring_envelope");
+  assert.equal(decoded(put).name, "putKeyringEnvelope");
   assert.deepEqual(bytes(decoded(put).data.envelope), envelope(1, 9, 5));
 
   const [rm] = await removeKeyringEnvelopeIx(program, { owner, kind: 1, id: fill(32, 9) });
   assert.deepEqual([decoded(rm).data.kind, bytes(decoded(rm).data.id)], [1, fill(32, 9)]);
 
   const [set] = await setKeyringSecretsIx(program, { owner, expectedVersion: 7n, secrets: fill(106, 8) });
-  assert.equal(decoded(set).data.expected_version.toString(), "7");
+  assert.equal(decoded(set).data.expectedVersion.toString(), "7");
   assert.deepEqual(bytes(decoded(set).data.secrets), fill(106, 8));
 
   const [rekey] = await rekeyKeyringIx(program, { owner, expectedVersion: 3n, salt: fill(32, 4), secrets: fill(106, 5), envelopes: [envelope(2, 0, 6)] });
   const r = decoded(rekey).data;
-  assert.equal(r.expected_version.toString(), "3");
+  assert.equal(r.expectedVersion.toString(), "3");
   assert.deepEqual([bytes(r.salt), bytes(r.secrets), r.envelopes.map(bytes)], [fill(32, 4), fill(106, 5), [envelope(2, 0, 6)]]);
 
   for (const ix of [put, rm, set, rekey]) {
     assert.deepEqual(metas(ix), [[owner.toBase58(), true, false], [keyring.toBase58(), false, true]]);
   }
   const [close] = await closeKeyringIx(program, { owner });
-  assert.equal(decoded(close).name, "close_keyring");
+  assert.equal(decoded(close).name, "closeKeyring");
   assert.deepEqual(metas(close), [[owner.toBase58(), true, true], [keyring.toBase58(), false, true]]);
 });
 
@@ -88,7 +89,7 @@ test("decodeKeyring reads what anchor's coder writes", async () => {
     owner, version: new BN(5), salt: Array.from(fill(32, 1)), secrets: Array.from(fill(106, 2)),
     envelopes: [Array.from(envelope(2, 0, 3)), Array.from(envelope(1, 7, 4))], bump: 254,
   };
-  const enc = await program.coder.accounts.encode("ZkKeyring", acct);
+  const enc = await program.coder.accounts.encode("zkKeyring", acct);
   const data = new Uint8Array(KEYRING_ACCOUNT_SPACE);
   data.set(enc);
   const disc = idl.accounts.find((a) => a.name === "ZkKeyring").discriminator;
