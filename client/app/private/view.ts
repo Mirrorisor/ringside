@@ -56,6 +56,8 @@ export interface Handlers {
   /** Passkey keys (off unless the build names a passkey domain). See src/zk/page/keyring.ts. */
   keyring: {
     setup(): void;
+    /** A wallet with positions from wallet sign-in: set up a passkey keyring that also carries the sign-in key. */
+    move(): void;
     retryPasskey(): void;
     codeSaved(): void;
     backToCode(): void;
@@ -205,11 +207,13 @@ export function mount(root: HTMLElement) {
     const confirmChanged = keys.get("pos-confirm") !== ck;
     keys.set("pos-confirm", ck);
     const views = s.positions.map((p) => positionView(s, p));
-    const pkey = JSON.stringify([s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
+    const pkey = JSON.stringify([s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.oldKey === true, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
     paint("positions", pkey, () => {
       if (s.step !== "ready") return [];
       const out: Node[] = [h("h2", null, "Your positions")];
       if (!views.length) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, "No positions on this wallet yet.")));
+      // After a move to a passkey: positions still on the wallet sign-in key are safe to keep, but better closed and reopened.
+      if (views.some((v) => v.position.oldKey && v.position.chain.status === "open")) out.push(h("section", { class: "card", role: "note" }, h("p", { class: "muted" }, KEYRING_COPY.oldKeyBanner)));
       const byAccount = new Map(views.map((v) => [v.position.account, v]));
       const groups = positionsByMarket(s);
       for (const g of groups) {
@@ -235,6 +239,7 @@ function card(s: State, v: PositionView, hd: Handlers, soc: SocialView, coin: st
   const kids: Child[] = [
     h("header", null, h("h3", null, `${p.side === 0 ? "Long" : "Short"} ${coin} · ${shortAddr(p.account)}`), h("span", { class: "pill" }, statusLabel(c.status))),
   ];
+  if (p.oldKey) kids.push(h("p", { class: "muted" }, KEYRING_COPY.oldKeyBadge));
   if (v.graceSecs !== null) kids.push(h("div", { class: "grace", role: "alert" }, h("span", null, "Grace left"), h("b", null, graceText(v.graceSecs)), h("span", null, COPY.graceWarning)));
   kids.push(
     h("div", { class: `range${v.bar.outside ? " out" : ""}`, role: "img", "aria-label": `Mark ${usd(v.mark)} between ${usd(c.lo)} and ${usd(c.hi)}` }, h("i", { style: `left:${v.bar.markPct}%` })),
@@ -440,9 +445,9 @@ function keyringCard(kr: KeyringView, hd: Handlers): Node[] {
   if (p.mode === "off") return [];
   if (p.mode === "checking") return card(h("p", { class: "muted" }, KEYRING_COPY.checking));
   if (p.mode === "choose") {
-    return card(h("h2", null, "Passkey"),
-      p.canSetUp ? h("p", null, KEYRING_COPY.offer) : h("p", { class: "muted" }, KEYRING_COPY.hasPositions),
-      p.canSetUp ? h("button", { onclick: k.setup }, KEYRING_COPY.offerButton) : null);
+    if (p.canSetUp) return card(h("h2", null, "Passkey"), h("p", null, KEYRING_COPY.offer), h("button", { onclick: k.setup }, KEYRING_COPY.offerButton));
+    if (p.canMove) return card(h("h2", null, "Passkey"), h("p", null, KEYRING_COPY.moveOffer), h("button", { onclick: k.move }, KEYRING_COPY.moveButton));
+    return card(h("h2", null, "Passkey"), h("p", { class: "muted" }, KEYRING_COPY.hasPositions));
   }
   if (p.mode === "unlocked") return [];
   if (p.mode === "unlock") {

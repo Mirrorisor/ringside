@@ -25,7 +25,7 @@ import {
 import { createPasskey, getPasskeyPrf, iosWithPrfBug, type CredentialsLike } from "./passkey.js";
 import { sameBytes, shortAddress, typeBack, randomTypeBackGroup, SetupError } from "./setup.js";
 import type { ZkKeys } from "./keys.js";
-import { MEMO_KEY_V1, MEMO_KEY_V2, type MemoKey } from "./memo.js";
+import { MEMO_KEY_V1, MEMO_KEY_V2, openMemo, type MemoKey, type MemoPlain } from "./memo.js";
 
 /** What this module reads from the keyring account (program.ts's KeyringAccount has all of these). */
 export interface KeyringData { version: bigint; salt: Uint8Array; secrets: Uint8Array; envelopes: Uint8Array[] }
@@ -191,6 +191,35 @@ export function changeKey(ctx: KeyringContext, k: KeyringData, u: Unlocked): { e
   if (u.payload.prev) throw new UnlockError("has-previous");
   const payload = rotatePayload(u.payload, newRoot());
   return { expectedVersion: k.version, secrets: sealSecrets(ctx, u.keyringKey, payload), payload };
+}
+
+/**
+ * Drops the previous key once no position opened with it is left (after a migration: the wallet becomes passkey-only for its
+ * keys). `openWithPrevious` is how many of the wallet's accounts still open only with the previous key set; anything but 0 is
+ * refused, because those positions could no longer be refreshed or settled. Bytes for setKeyringSecretsIx with `expectedVersion`.
+ */
+export function dropPrevious(
+  ctx: KeyringContext, k: KeyringData, u: Unlocked, openWithPrevious: number,
+): { expectedVersion: bigint; secrets: Uint8Array; payload: KeyringPayload } {
+  if (!u.payload.prev) throw new Error("this keyring carries no previous key");
+  if (openWithPrevious !== 0) throw new Error("close the positions opened with the previous key first");
+  const payload: KeyringPayload = { root: u.payload.root, prev: null };
+  return { expectedVersion: k.version, secrets: sealSecrets(ctx, u.keyringKey, payload), payload };
+}
+
+/**
+ * Finds which key set opened a position: the first set whose memo key opens the memo and whose keys pass `check` (the
+ * page's commitment check, async because it hashes). Returns the set's index (0 is the current key) and the memo.
+ */
+export async function findKeySet<T extends { keys: ZkKeys; memo: MemoKey }>(
+  keySets: T[], account: Parameters<typeof openMemo>[1], memo: Uint8Array,
+  check: (keys: ZkKeys, plain: MemoPlain) => Promise<boolean>,
+): Promise<{ index: number; plain: MemoPlain } | null> {
+  for (let i = 0; i < keySets.length; i++) {
+    const plain = openMemo(keySets[i].memo.memoKey, account, memo, keySets[i].memo.keyVersion);
+    if (plain && (await check(keySets[i].keys, plain))) return { index: i, plain };
+  }
+  return null;
 }
 
 /** Zeroes an unlocked keyring's secrets (on disconnect or tab close). */
