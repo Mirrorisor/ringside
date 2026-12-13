@@ -1,0 +1,139 @@
+/**
+ * One watchtower pass (docs/watchtower.md section 10): read every covered position, plan, send the refreshes that are due, drop dead
+ * ladders, and raise trader and operator alerts. The chain reads and the sending are injected, so the pass is tested without a chain.
+ *
+ * It sends only `refresh_delegated`, signed by the watchtower key, with proofs the owners uploaded. It never sends a forfeit, an
+ * observation or anything that touches funds.
+ */
+import type { PublicKey } from "@solana/web3.js";
+import type { Condition } from "../monitor.js";
+import type { LadderStore } from "./watchtower-store.js";
+import type { WatchedState } from "./watchtower-chain.js";
+import { planWatch, type AlertReason, type DropReason, type RefreshAction, type RefreshBackoff, type Watched } from "./watchtower.js";
+
+/** Something the trader should hear about once (web push in W PR6; logged until then). */
+export interface TraderNotice {
+  account: PublicKey;
+  owner: PublicKey;
+  hash: string;
+  reason: DropReason | AlertReason | "forfeited" | "refreshed";
+}
+
+export interface ServiceDeps {
+  store: LadderStore;
+  watchtower: PublicKey;
+  backoff: RefreshBackoff;
+  read: (wanted: { account: PublicKey; market: PublicKey }[]) => Promise<{ slot: number; now: number; states: Map<string, WatchedState> }>;
+  /** Builds, signs and confirms one `refresh_delegated`. Throws on failure. */
+  send: (a: RefreshAction, s: WatchedState) => Promise<void>;
+  notify?: (n: TraderNotice) => void | Promise<void>;
+  log?: (m: string) => void;
+  /** Refreshes sent at most per pass (the rest wait for the next one, most urgent first). */
+  maxSends?: number;
+}
+
+export interface PassResult {
+  now: number;
+  covered: number;
+  refreshed: number;
+  failed: number;
+  dropped: number;
+  /** Accounts whose ladder was dropped because the position was forfeited: each one is a missed job. */
+  forfeited: PublicKey[];
+  /** Markets whose ladders were all dropped for an Fmax change (the max rate was lowered). */
+  fmaxChanged: PublicKey[];
+  /** Refreshes due but not sent this pass because of `maxSends`. */
+  deferred: number;
+}
+
+const short = (k: PublicKey): string => k.toBase58().slice(0, 6);
+export const DEFAULT_MAX_SENDS = 20;
+
+/**
+ * Runs one pass. `told` remembers which notices went out (ladder hash and reason), so each goes to the trader once; entries for ladders
+ * no longer stored are forgotten.
+ */
+export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<PassResult> {
+  const log = d.log ?? (() => {});
+  const stored = d.store.all();
+  const res: PassResult = { now: 0, covered: stored.length, refreshed: 0, failed: 0, dropped: 0, forfeited: [], fmaxChanged: [], deferred: 0 };
+  const live = new Set(stored.map((s) => s.hash));
+  for (const k of told) if (!live.has(k.split(":")[0])) told.delete(k);
+  if (!stored.length) return res;
+
+  const { now, states } = await d.read(stored.map((s) => ({ account: s.ladder.account, market: s.ladder.market })));
+  res.now = now;
+  const watched: Watched[] = stored.map((s) => {
+    const st = states.get(s.ladder.account.toBase58()) ?? { entry: null };
+    return { ladder: s.ladder, hash: s.hash, account: st.account, entry: st.entry, market: st.market };
+  });
+  const owners = new Map(stored.map((s) => [s.hash, s.ladder.owner]));
+  const tell = async (account: PublicKey, hash: string, reason: TraderNotice["reason"], once = true) => {
+    const key = `${hash}:${reason}`;
+    if (once && told.has(key)) return;
+    told.add(key);
+    try { await d.notify?.({ account, owner: owners.get(hash)!, hash, reason }); } catch { /* a notice never stops the pass */ }
+  };
+
+  const max = d.maxSends ?? DEFAULT_MAX_SENDS;
+  for (const a of planWatch({ watchtower: d.watchtower, now, watched, blocked: d.backoff.blocked })) {
+    const st = states.get(a.account.toBase58()) ?? { entry: null };
+    if (a.kind === "refresh") {
+      if (res.refreshed + res.failed >= max) { res.deferred++; continue; }
+      try {
+        await d.send(a, st);
+        d.backoff.succeeded(a.account);
+        res.refreshed++;
+        log(`refreshed ${short(a.account)} seq ${a.seq} range ${a.range}`);
+        await tell(a.account, a.hash, "refreshed", false);
+      } catch (e) {
+        d.backoff.failed(a.account, now);
+        res.failed++;
+        log(`refresh failed ${short(a.account)} (${d.backoff.failures(a.account)} in a row): ${e instanceof Error ? e.message.split("\n")[0] : "error"}`);
+      }
+    } else if (a.kind === "drop") {
+      // Only the ladder this pass looked at: an upload that replaced it meanwhile stays.
+      if (d.store.get(a.account)?.hash === a.hash) d.store.delete(a.account);
+      d.backoff.succeeded(a.account);
+      res.dropped++;
+      const forfeited = a.reason === "closed" && st.account?.status === "Forfeited";
+      if (forfeited) res.forfeited.push(a.account);
+      if (a.reason === "fmax" && st.market && !res.fmaxChanged.some((m) => m.equals(st.market!.address))) res.fmaxChanged.push(st.market.address);
+      log(`dropped ${short(a.account)}: ${forfeited ? "forfeited" : a.reason}`);
+      await tell(a.account, a.hash, forfeited ? "forfeited" : a.reason);
+    } else if (a.kind === "alert") {
+      await tell(a.account, a.hash, a.reason);
+    }
+  }
+  return res;
+}
+
+/** Events (a forfeit of a watched position, a market's max rate change) stay raised this long, then clear. */
+export const EVENT_ALERT_MS = 3_600_000;
+export const LOW_WATCHTOWER_SOL_LAMPORTS = 200_000_000n;
+export const REFRESH_FAIL_ALERT = 3;
+
+/** Operator alert conditions for `Monitor.update` (section 10). Keeps recent events in `events` (key -> time raised). */
+export function operatorConditions(
+  r: PassResult,
+  o: { balanceLamports?: bigint; backoff: RefreshBackoff; covered: readonly PublicKey[]; nowMs: number; events: Map<string, { at: number; message: string }> },
+): Condition[] {
+  for (const a of r.forfeited) o.events.set(`forfeit:${a.toBase58()}`, { at: o.nowMs, message: `watched position ${short(a)} was forfeited: a missed refresh` });
+  for (const m of r.fmaxChanged) o.events.set(`fmax:${m.toBase58()}`, { at: o.nowMs, message: `market ${short(m)}: max rate changed, its ladders were dropped; check traders were alerted` });
+  const out: Condition[] = [];
+  for (const [key, e] of o.events) {
+    const active = o.nowMs - e.at < EVENT_ALERT_MS;
+    out.push({ key, active, message: e.message });
+    if (!active) o.events.delete(key);
+  }
+  if (o.balanceLamports !== undefined) {
+    out.push({ key: "low-sol", active: o.balanceLamports < LOW_WATCHTOWER_SOL_LAMPORTS, message: `watchtower key balance is ${Number(o.balanceLamports) / 1e9} SOL (top up above 0.2)` });
+  }
+  for (const a of o.covered) {
+    const f = o.backoff.failures(a);
+    out.push({ key: `refresh-fail:${a.toBase58()}`, active: f >= REFRESH_FAIL_ALERT, message: `refresh of ${short(a)} failing (${f} in a row)` });
+  }
+  if (r.deferred) out.push({ key: "deferred", active: true, message: `${r.deferred} due refreshes waited for the next pass (raise --max-sends?)` });
+  else out.push({ key: "deferred", active: false, message: "due refreshes waited for the next pass" });
+  return out;
+}

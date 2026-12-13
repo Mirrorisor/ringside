@@ -48,12 +48,15 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
 CMD ["node", "dist/social/main.js"]
 
 # ---- zk-keeper: the devnet ZK pilot keeper + mark-bot, and the tester faucet (optional; docker compose --profile zk, see docs/zk-devnet.md) ---------
-# Same compiled client (and program IDL) as `social`. Not built unless the zk profile is enabled. One image, two services: `zk-keeper` runs keeper-cli
-# (no listener) and `zk-faucet` runs faucet-cli (8792 on the compose network, never published), each with only its own key mounted. No database.
+# Same compiled client (and program IDL) as `social`. Not built unless the zk profile is enabled. One image, three services: `zk-keeper` runs keeper-cli
+# (no listener), `zk-faucet` runs faucet-cli (8792 on the compose network, never published) and `zk-watchtower` runs watchtower-cli (8793 and
+# /health on 8794, compose network only), each with only its own key mounted. No database.
 FROM social AS zk-keeper
-# The faucet's claims log lives on a named volume (uid 1000 must own the mount point; the root filesystem is read-only at runtime).
+# The faucet's claims log and the watchtower's ladders live on named volumes (uid 1000 must own the mount points; the root filesystem is
+# read-only at runtime). The watchtower checks every uploaded refresh proof against the refresh circuit's verifying key, copied in here.
 USER root
-RUN mkdir -p /data/zk-faucet && chown node:node /data/zk-faucet
+RUN mkdir -p /data/zk-faucet /data/zk-watchtower && chown node:node /data/zk-faucet /data/zk-watchtower
+COPY zk/spec/vkeys/refresh_vkey.json /app/zk/refresh_vkey.json
 USER node
 HEALTHCHECK NONE
 CMD ["node", "dist/zk/keeper-cli.js"]
