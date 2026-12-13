@@ -9,8 +9,9 @@ export {
 } from "./keyring.js";
 export type { EnvelopeKind, Cluster, KeyringContext, KeyringPayload, ParsedEnvelope, RecoveryParse } from "./keyring.js";
 export { commitment } from "./commit.js";
-export { sealMemo, openMemo, MEMO_LEN } from "./memo.js";
-export { sealShare, openShare, viewPublicKey, SHARE_BOX_LEN, VIEW_KEY_LEN } from "./share.js";
+export { sealMemo, openMemo, openMemoAny, MEMO_LEN, MEMO_KEY_V1, MEMO_KEY_V2 } from "./memo.js";
+export type { MemoKey, MemoKeyVersion } from "./memo.js";
+export { sealShare, openShare, openShareAny, viewPublicKey, SHARE_BOX_LEN, VIEW_KEY_LEN } from "./share.js";
 export type { MemoPlain } from "./memo.js";
 export { openWitness, refreshWitness, settleWitness } from "./inputs.js";
 export type { Witness, Position, OpenParams, RefreshParams, SettleParams } from "./inputs.js";
