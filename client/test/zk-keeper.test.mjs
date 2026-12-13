@@ -37,15 +37,16 @@ test("pending close past the delay with a newer price -> fillClose", () => {
   assert.deepEqual(forAcct(st({ accounts: [early] }), early), []);
 });
 
-test("out-of-range account: observe when the clock is not started, then at least every maxAge/2", () => {
+test("out-of-range account: observe when the clock is not started, then every new price", () => {
   const fresh = acct("Open", { lo: 101n * Q });
   assert.deepEqual(forAcct(st({ accounts: [fresh] }), fresh), ["observe"]);
-  // clock running, last observation 40 slots ago (< 75): nothing to pay for yet
+  // clock running and the current price already observed: nothing to pay for
+  const seen = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_900, oorPriceSlot: 9_990 });
+  assert.deepEqual(forAcct(st({ accounts: [seen] }), seen), []);
+  // any newer price is observed, even 40 slots on: waiting for maxAge/2 could skip it, and if the next price then comes more than
+  // maxAge after the last observed one the program restarts a grace clock that was really continuous
   const recent = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_900, oorPriceSlot: 9_950 });
-  assert.deepEqual(forAcct(st({ accounts: [recent] }), recent), []);
-  // 75 slots ago: due
-  const due = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_900, oorPriceSlot: 9_915 });
-  assert.deepEqual(forAcct(st({ accounts: [due] }), due), ["observe"]);
+  assert.deepEqual(forAcct(st({ accounts: [recent] }), recent), ["observe"]);
   // expired range counts as out of range even with the mark inside
   const expired = acct("Open", { rangeExpiry: 1_000_000 });
   assert.deepEqual(forAcct(st({ accounts: [expired] }), expired), ["observe"]);
@@ -66,7 +67,7 @@ test("grace elapsed with continuous observation -> forfeit (not observe); stale 
   assert.deepEqual(forAcct(st({ accounts: [ok] }), ok), ["forfeit"]);
   // grace measured by the account's own grace_slots, not the market's
   const longGrace = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_600, oorPriceSlot: 9_950, graceSlots: 500 });
-  assert.deepEqual(forAcct(st({ accounts: [longGrace] }), longGrace), []);
+  assert.deepEqual(forAcct(st({ accounts: [longGrace] }), longGrace), ["observe"], "not yet: the newer price is observed instead");
   // last observation older than maxAge: forfeit would only reset, so observe instead
   const gap = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_000, oorPriceSlot: 9_500, });
   assert.deepEqual(forAcct(st({ accounts: [gap], slot: 10_000, markSlot: 9_990 }), gap), ["observe"]);

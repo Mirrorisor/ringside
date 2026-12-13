@@ -93,7 +93,6 @@ export function planActions(s: PlanState): Action[] {
   const { slot, now, mark, markSlot, markTs, market: m } = s;
   const out: Action[] = [];
   const maxAge = m.maxMarkAgeSlots;
-  const half = Math.floor(maxAge / 2);
   // The program's `current_mark` errors on a mark older than max_mark_age_slots or from the future, or outside [1, 2^96).
   // A Pyth price must also have been published at most 120 s before the chain's time.
   const markFresh = mark >= 1n && mark < 1n << 96n && slot >= markSlot && slot - markSlot <= maxAge && (markTs === undefined || pythFresh(markTs, now));
@@ -129,7 +128,10 @@ export function planActions(s: PlanState): Action[] {
         if (oor) {
           const graceElapsed = a.outOfRangeSince !== 0 && slot - a.outOfRangeSince >= a.graceSlots;
           if (graceElapsed && lastObs <= maxAge) out.push({ kind: "forfeit", account: a.address });
-          else if (a.outOfRangeSince === 0 || lastObs >= half) out.push({ kind: "observe", account: a.address });
+          // Every new price slot is observed while the clock runs: the program restarts the clock when two observed prices are more than
+          // max_mark_age_slots apart, and prices do not come at even intervals, so skipping one (as "every maxAge/2" did) can let the
+          // next one land too late and restart a grace period that was really continuous.
+          else if (a.outOfRangeSince === 0 || markSlot > a.oorPriceSlot) out.push({ kind: "observe", account: a.address });
         } else if (a.outOfRangeSince !== 0) {
           out.push({ kind: "observe", account: a.address }); // back in range: resets the clock
         }
@@ -324,7 +326,9 @@ async function build(program: ZkProgram, market: ZkMarketView, a: Action, accts:
     case "fillOpen": return fillOpenIx(program, { ...acct, ownerUsdc: await ownerUsdc(program, market, v) });
     case "fillClose": return fillCloseIx(program, acct);
     case "observe": return markOutOfRangeIx(program, acct);
-    case "forfeit": return forfeitIx(program, { ...acct, keeperUsdc });
+    // Observed in the same transaction: forfeit checks the gap from the last observation to the price it reads, so a new price that
+    // landed after the plan would otherwise turn the forfeit into a clock reset (which returns Ok and looks like success).
+    case "forfeit": return [...(await markOutOfRangeIx(program, acct)), ...(await forfeitIx(program, { ...acct, keeperUsdc }))];
     case "sweep": return sweepIx(program, acct);
     default: throw new Error(`unknown action ${a.kind}`);
   }
@@ -356,10 +360,19 @@ export async function runOnce(conn: Connection, program: ZkProgram, marketId: nu
 async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketView, views: ZkAccountView[], slot: number, now: number, signer: Keypair, keeperUsdc: PublicKey, opts: RunOptions): Promise<RunResult> {
   const log = opts.log ?? (() => {});
   const tagM = `m${mv.id} `;
-  const planned = selectActions(planActions({ slot, now, mark: mv.markQ64 ?? 0n, markSlot: mv.markSlot ?? 0, markTs: mv.markTs, market: mv, accounts: views }), opts.backoff, opts.maxActions ?? 20);
+  let planned = selectActions(planActions({ slot, now, mark: mv.markQ64 ?? 0n, markSlot: mv.markSlot ?? 0, markTs: mv.markTs, market: mv, accounts: views }), opts.backoff, opts.maxActions ?? 20);
   const byKey = new Map(views.map((v) => [v.address.toBase58(), v]));
   const res: RunResult = { planned, sent: 0, noops: 0, failed: 0 };
-  if (planned.some((a) => a.kind === "forfeit")) await checkKeeperUsdc(conn, program, mv, signer.publicKey, keeperUsdc);
+  if (planned.some((a) => a.kind === "forfeit")) {
+    // A bad reward account stops only the forfeits, not the market's fills, observations and sweeps.
+    try { await checkKeeperUsdc(conn, program, mv, signer.publicKey, keeperUsdc); }
+    catch (e) {
+      const dropped = planned.filter((a) => a.kind === "forfeit").length;
+      planned = planned.filter((a) => a.kind !== "forfeit");
+      res.failed += dropped;
+      log(`fail ${tagM}forfeit x${dropped}: ${e instanceof Error ? e.message.split("\n")[0] : "reward account check failed"}`);
+    }
+  }
   for (const a of planned) {
     const tag = `${tagM}${a.kind}${a.account ? ` ${short(a.account)}` : ""}`;
     try {
