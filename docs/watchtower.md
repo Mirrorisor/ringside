@@ -121,8 +121,10 @@ range ends, the circuit's bit limits) before proving anything, so a refused buil
 
 **How much it covers on the pilot parameters** (25% width, 10% maintenance, the pilot's 24 h Fmax, no funding accrued; leverages
 checked: 1, 1.5, 1.8, 2, 2.2, 2.5, 2.8 and 3x): long up to 1.8x gets ±30%, 2x gets ±20%, 2.2x to 2.5x get ±10%, and 2.8x and above get
-nothing. Short at 1x gets ±30%, 1.5x to 1.8x get ±10%, and 2x and above get nothing. The page must say so before
-a trader opens at a leverage the watchtower cannot cover.
+nothing. Short at 1x gets ±30%, 1.5x to 1.8x get ±10%, and 2x and above get nothing. The page says so before a trader opens at a
+leverage the watchtower cannot cover: the open card runs the same check (`coverBand` in `client/src/zk/ladder-cover.ts`, with entry =
+anchor = mark, no funding accrued, and Fmax = the market's lifetime headroom plus its refresh slack) and shows a warning when no bucket
+passes.
 
 ## 6. Ladder format (version 1)
 
@@ -369,8 +371,9 @@ to `Fmax`. A position then needs that much more margin above maintenance to be p
 - Phone proving time is unmeasured. A ±30% ladder on a 15% width is 480 proofs. The builder takes its prover as an argument so the page
   can run it in a worker; the worker, the timing bench and the offer to build on a laptop come with the page (W PR5), where the refresh
   wasm and zkey are served. The repository holds neither, so W PR1 is tested with a fake prover plus the real verifier check in W PR3.
-- Coverage is narrow at pilot leverage (section 5): a 3x long, the pilot fixture's own position, cannot be covered at a 25% width. Either
-  the page warns at open, or phase 2 revisits the band buckets (a ±5% bucket would cover it, with less room per ladder).
+- Coverage is narrow at pilot leverage (section 5): a 3x long, the pilot fixture's own position, cannot be covered at a 25% width. The
+  page warns at open now (decided 14 Dec 2026). Later work: add a ±5% bucket (500 bps) so higher leverage gets some cover, with less
+  room per ladder. That changes `BAND_BUCKETS_BPS`, the ladder format's allowed bands and the upload check, so it comes as its own PR.
 - Lowering a market's `max_rate_per_hour` or replacing the verifying keys kills every ladder. The operator runbook needs a step to alert
   traders before such a change.
 - Open: whether the upload caps (20 per owner, 2,000 in total) are right for devnet traffic. W PR3 makes them settings.
