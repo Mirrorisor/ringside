@@ -261,19 +261,55 @@ and the landing; the next pass simply picks again. A duplicate send fails on seq
 
 The owner's own refresh uses up one seq. The ladder then continues from the next row, one step shorter, with no action needed.
 
-## 10. Running it (W PR4, summarised)
+## 10. Running it (W PR4)
 
-- Its own compose profile and service, like `zk-keeper` and `zk-faucet`: the scan loop every 5 s, the upload API and the SQLite file,
-  with the signing key mounted read-only at its own path. The key is never the market authority, the keeper's or the faucet's, and the
-  service refuses to start with any of them.
-- About 0.5 SOL on the key, topped up by hand. A stolen key can only send proofs traders uploaded, and spend that SOL.
-- Operator alerts through `client/src/monitor.ts`: scan loop failing 3 passes or silent 60 s; a due refresh not landed in 30 s or failing
-  3 times; any forfeit of a watched position; key under 0.2 SOL; a market's `max_rate_per_hour` or `params_version` changing; RPC lag or
-  a stale mark.
-- Trader alerts by web push only (W PR6), so no email or phone number is stored: refresh landed, coverage under 2 refreshes, mark out of
-  band, ladder exhausted or dead, forfeit (claim within 7 days), and a closed position with 3 days left of its 30 to settle.
+`client/src/zk/watchtower-cli.ts`, compose service `zk-watchtower` in the `zk` profile, same image as `zk-keeper` and `zk-faucet`.
+
+- **Its own key.** `/opt/ringside/zk-watchtower.json` on the host, mounted read-only at `/run/zk/watchtower.json` in this service only.
+  It is a new key, never the keeper's or the faucet's. Each pass checks every watched market's authority; if it is the watchtower key the
+  service logs why and exits with code 2. A path inside the repository is refused.
+- **About 0.5 SOL on the key**, topped up by hand. A stolen key can only send proofs traders uploaded, and spend that SOL.
+- **Off unless `ZK_WATCHTOWER=1`** in `deploy/zk.env`; otherwise it logs one line and idles without reading the key.
+- **Listeners.** Uploads on 8793 (section 8) and `GET /health` on 8794, both on the compose network only. The public route for the pilot
+  page comes with the page change (W PR5).
+- **Data.** Ladders are files in the `zk-watchtower-data` volume (section 8). The refresh verifying key is copied into the image at
+  `/app/zk/refresh_vkey.json`.
+- **One pass every 5 s** (`ZK_WATCHTOWER_INTERVAL_SECS`), in `watchtower-service.ts`:
+  1. Read every covered position, its refresher entry and its market in batched `getMultipleAccountsInfo` calls, then the slot and its
+     time (`watchtower-chain.ts`). A mark is usable only as the program would take it: an authority mark within `max_mark_age_slots`, a
+     Pyth price that is ok and at most 120 s old. Perps-priced markets are not served, as in the keeper.
+  2. Plan with section 9.
+  3. Send the due refreshes, most urgent first, at most `ZK_WATCHTOWER_MAX_SENDS` (20) per pass; the rest wait for the next pass. Each is
+     one `refresh_delegated` signed only by the watchtower key. A failure backs that position off for 5, 15, then 30 s.
+  4. Drop dead ladders, but only the one the pass read: an upload that replaced it meanwhile stays.
+  5. Tell the trader once per ladder and reason. Until W PR6 these notices are only logged, with short ids.
+- **Operator alerts** through `client/src/monitor.ts`, to `ZK_WATCHTOWER_WEBHOOK` (or `ALERT_WEBHOOK_URL`): a position's refresh failing
+  3 times in a row; any forfeit of a watched position and any market whose max rate change dropped its ladders (each stays raised for an
+  hour); the key under 0.2 SOL; due refreshes left waiting by the per-pass cap. `/health` answers 503 once no pass has finished for
+  60 s (or 6 intervals).
+- **Not yet alerted:** a refresh that lands later than 30 s, a `params_version` change (its ladders are still dropped), RPC lag. These
+  come with W PR6.
+- **Trader alerts** by web push only (W PR6), so no email or phone number is stored: refresh landed, coverage under 2 refreshes, mark out
+  of band, ladder exhausted or dead, forfeit (claim within 7 days), and a closed position with 3 days left of its 30 to settle.
 - The page wording says best effort: a watchtower that is down during a fast move can still cost a forfeit, because the grace is 1 to 2
   minutes.
+
+### Runbook
+
+1. Make the key on the operator's laptop, outside the repository: `solana-keygen new -o zk-watchtower.json`. Copy it to
+   `/opt/ringside/zk-watchtower.json`, then `chown 1000:1000` and `chmod 400` it. Send it about 0.5 devnet SOL.
+2. In `deploy/zk.env`, set `ZK_WATCHTOWER=1` (and `ZK_WATCHTOWER_WEBHOOK` for alerts). `ZK_RPC_URL` and `ZK_PROGRAM_ID` are shared with
+   the keeper.
+3. `docker compose --profile zk up -d zk-watchtower`. The log shows `watchtower up on :8793 (devnet, key AbCd.., N ladders)`.
+4. Check it: `docker compose exec zk-watchtower node -e "fetch('http://localhost:8794/health').then(r=>r.text()).then(console.log)"`.
+5. **A low-SOL alert:** top the key up. Refreshes fail without fees, and each failure backs off.
+6. **A refresh keeps failing:** read the log line for that position's short id. A refused proof usually means the position moved on
+   (it is dropped on the next pass); an RPC error clears by itself.
+7. **A forfeit alert:** check whether the watchtower was down or backed off at that time (`docker compose logs zk-watchtower`). Tell the
+   trader they can claim within 7 days.
+8. **It exits with code 2:** its key is a market's authority. Make a new key (step 1); never reuse the keeper's.
+9. **A ladder file renamed `.bad`:** it no longer decodes. That position is uncovered; the trader uploads again.
+10. **To stop covering everyone:** set `ZK_WATCHTOWER=0` and restart. Ladders stay in the volume. Traders can still refresh by hand.
 
 ## 11. Phase 2: `refresh_ladder` (W PR7)
 
