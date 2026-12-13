@@ -111,8 +111,18 @@ seq of the ladder, and proves all of them. If no bucket is fully provable it bui
 close to liquidation to cover.
 
 A ladder that held only the healthy ranges would show where they stop, which is the liquidation price, and from which side, which is the
-side. A symmetric bucket shows only "safe within ±B": a rough hint of leverage and nothing about side. Only three buckets exist, so the
-hint is at most two bits. The watchtower never publishes it.
+side. A symmetric bucket shows only "safe within ±B". Only three buckets exist, so the hint is at most two bits, and the watchtower never
+publishes it. It is not free of side, though: a short loses health faster on a rise than a long does on the same fall, so at equal leverage
+a short gets a narrower bucket (on a 25% width at 10% maintenance, 1.5x long gets ±30% and 1.5x short ±10%). A bucket says "this side and
+leverage, or the other side at lower leverage", never the side alone.
+
+The builder (`client/src/zk/ladder-builder.ts`) checks provability with the circuit's own inequality (`refresh.circom` `HealthAt`, both
+range ends, the circuit's bit limits) before proving anything, so a refused build costs no proving time.
+
+**How much it covers on the pilot parameters** (25% width, 10% maintenance, the pilot's 24 h Fmax, no funding accrued; leverages
+checked: 1, 1.5, 1.8, 2, 2.2, 2.5, 2.8 and 3x): long up to 1.8x gets ±30%, 2x gets ±20%, 2.2x to 2.5x get ±10%, and 2.8x and above get
+nothing. Short at 1x gets ±30%, 1.5x to 1.8x get ±10%, and 2x and above get nothing. The page must say so before
+a trader opens at a leverage the watchtower cannot cover.
 
 ## 6. Ladder format (version 1)
 
@@ -341,7 +351,7 @@ to `Fmax`. A position then needs that much more margin above maintenance to be p
 | PR | What | Starts after |
 | --- | --- | --- |
 | 0 | This spec, `ladder.ts` (format, grid, messages) and its tests | now |
-| 1 | Ladder builder: band choice, proving in a worker, timing bench | 0 |
+| 1 | Ladder builder: band choice, proving (injected prover), signed upload; worker and timing bench move to 5 | 0 |
 | 2 | Planner (pure), section 9 | 0 |
 | 3 | Store and upload API, section 8 | 0 |
 | 4 | Scan loop, CLI, compose profile, operator alerts, runbook in this file | 2, 3 |
@@ -356,8 +366,11 @@ to `Fmax`. A position then needs that much more margin above maintenance to be p
 
 - A trader believing they are covered when they are not is the main risk; theft is not possible by design. The page must say what is
   covered ("about N refreshes within ±B") and push alerts must arrive before coverage ends.
-- Phone proving time is unmeasured. A ±30% ladder on a 15% width is 480 proofs. W PR1 should offer to build on a laptop, and may cap the
-  band on phones.
+- Phone proving time is unmeasured. A ±30% ladder on a 15% width is 480 proofs. The builder takes its prover as an argument so the page
+  can run it in a worker; the worker, the timing bench and the offer to build on a laptop come with the page (W PR5), where the refresh
+  wasm and zkey are served. The repository holds neither, so W PR1 is tested with a fake prover plus the real verifier check in W PR3.
+- Coverage is narrow at pilot leverage (section 5): a 3x long, the pilot fixture's own position, cannot be covered at a 25% width. Either
+  the page warns at open, or phase 2 revisits the band buckets (a ±5% bucket would cover it, with less room per ladder).
 - Lowering a market's `max_rate_per_hour` or replacing the verifying keys kills every ladder. The operator runbook needs a step to alert
   traders before such a change.
 - Open: whether the upload caps (20 per owner, 2,000 in total) are right for devnet traffic. W PR3 makes them settings.
