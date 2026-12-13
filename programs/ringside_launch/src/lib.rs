@@ -662,7 +662,7 @@ pub mod ringside_launch {
     pub fn claim_open(ctx: Context<ClaimOpen>) -> Result<()> {
         let slot = Clock::get()?.slot;
         let curve = &mut ctx.accounts.curve;
-        cross_if_due(curve, &ctx.accounts.global, &ctx.accounts.fee_recipient.to_account_info(), &ctx.accounts.insurance_recipient.to_account_info(), slot)?;
+        let cross_fees = cross_if_due(curve, &ctx.accounts.global, slot)?;
         let deposit = &mut ctx.accounts.deposit;
         require!(!deposit.claimed, LaunchError::NothingToClaim);
         let (tokens, refund) = claim_amounts(deposit.lamports, curve)?;
@@ -675,6 +675,12 @@ pub mod ringside_launch {
             &ctx.accounts.token_program.to_account_info(),
             tokens,
             refund,
+        )?;
+        pay_cross_fees(
+            &curve.to_account_info(),
+            &ctx.accounts.fee_recipient.to_account_info(),
+            &ctx.accounts.insurance_recipient.to_account_info(),
+            cross_fees,
         )?;
         emit!(OpeningClaimed {
             mint: curve.mint,
@@ -695,7 +701,7 @@ pub mod ringside_launch {
     pub fn claim_open_dev(ctx: Context<ClaimOpenDev>) -> Result<()> {
         let clock = Clock::get()?;
         let curve = &mut ctx.accounts.curve;
-        cross_if_due(curve, &ctx.accounts.global, &ctx.accounts.fee_recipient.to_account_info(), &ctx.accounts.insurance_recipient.to_account_info(), clock.slot)?;
+        let cross_fees = cross_if_due(curve, &ctx.accounts.global, clock.slot)?;
         let dev = curve.dev_deposit_lamports;
         require!(dev > 0, LaunchError::NothingToClaim);
         let (tokens, refund) = claim_amounts(dev, curve)?;
@@ -711,6 +717,12 @@ pub mod ringside_launch {
             &ctx.accounts.token_program.to_account_info(),
             tokens,
             refund,
+        )?;
+        pay_cross_fees(
+            &curve.to_account_info(),
+            &ctx.accounts.fee_recipient.to_account_info(),
+            &ctx.accounts.insurance_recipient.to_account_info(),
+            cross_fees,
         )?;
         emit!(OpeningClaimed {
             mint: curve.mint,
@@ -958,19 +970,15 @@ fn pay_cross_fees<'info>(
 
 /// Crosses inside a claim when the window is over and nobody crossed yet; refuses a
 /// claim during the window.
-fn cross_if_due<'info>(
-    curve: &mut Account<'info, Curve>,
-    global: &Global,
-    fee_recipient: &AccountInfo<'info>,
-    insurance_recipient: &AccountInfo<'info>,
-    slot: u64,
-) -> Result<()> {
+/// Returns the cross's fees for `pay_cross_fees` (zero when the batch had already crossed).
+fn cross_if_due<'info>(curve: &mut Account<'info, Curve>, global: &Global, slot: u64) -> Result<(u64, u64)> {
+    let mut fees = (0, 0);
     if curve.opening_status == OPENING_WINDOW {
         require!(slot >= curve.window_end_slot, LaunchError::OpeningWindowOpen);
-        run_cross(curve, global, fee_recipient, insurance_recipient, slot)?;
+        fees = run_cross(curve, global, slot)?;
     }
     require!(curve.opening_status == OPENING_CROSSED, LaunchError::NoOpeningWindow);
-    Ok(())
+    Ok(fees)
 }
 
 /// One deposit's share of a crossed batch: (tokens, refund lamports), both floored.
