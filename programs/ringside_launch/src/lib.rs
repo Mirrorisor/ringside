@@ -445,15 +445,14 @@ pub mod ringside_launch {
         let curve = &mut ctx.accounts.curve;
         require!(!curve.complete, LaunchError::CurveComplete);
 
+        let mut cross_fees = (0, 0);
         if curve.opening_status == OPENING_WINDOW {
             // The window has to be over; then the first trade crosses the batch itself,
             // so trading never waits on a keeper.
             require!(clock.slot >= curve.window_end_slot, LaunchError::OpeningWindowOpen);
-            run_cross(
+            cross_fees = run_cross(
                 curve,
                 global,
-                &ctx.accounts.fee_recipient.to_account_info(),
-                &ctx.accounts.insurance_recipient.to_account_info(),
                 clock.slot,
             )?;
         }
@@ -491,6 +490,12 @@ pub mod ringside_launch {
             curve.complete = true;
             emit!(CurveCompleted { mint: mint_key, real_sol: curve.real_sol, slot: clock.slot });
         }
+        pay_cross_fees(
+            &curve.to_account_info(),
+            &ctx.accounts.fee_recipient.to_account_info(),
+            &ctx.accounts.insurance_recipient.to_account_info(),
+            cross_fees,
+        )?;
         emit!(TradeEvent {
             mint: mint_key,
             trader: ctx.accounts.trader.key(),
@@ -509,13 +514,12 @@ pub mod ringside_launch {
         let global = &ctx.accounts.global;
         let curve = &mut ctx.accounts.curve;
         require!(!curve.complete, LaunchError::CurveComplete);
+        let mut cross_fees = (0, 0);
         if curve.opening_status == OPENING_WINDOW {
             require!(clock.slot >= curve.window_end_slot, LaunchError::OpeningWindowOpen);
-            run_cross(
+            cross_fees = run_cross(
                 curve,
                 global,
-                &ctx.accounts.fee_recipient.to_account_info(),
-                &ctx.accounts.insurance_recipient.to_account_info(),
                 clock.slot,
             )?;
         }
@@ -556,6 +560,12 @@ pub mod ringside_launch {
         ctx.accounts.trader.to_account_info().add_lamports(net_out)?;
         ctx.accounts.fee_recipient.to_account_info().add_lamports(protocol)?;
         ctx.accounts.insurance_recipient.to_account_info().add_lamports(insurance)?;
+        pay_cross_fees(
+            &curve_ai,
+            &ctx.accounts.fee_recipient.to_account_info(),
+            &ctx.accounts.insurance_recipient.to_account_info(),
+            cross_fees,
+        )?;
 
         emit!(TradeEvent {
             mint: curve.mint,
@@ -629,12 +639,16 @@ pub mod ringside_launch {
         require!(!curve.complete, LaunchError::CurveComplete);
         require!(curve.opening_status == OPENING_WINDOW, LaunchError::NoOpeningWindow);
         require!(slot >= curve.window_end_slot, LaunchError::OpeningWindowOpen);
-        run_cross(
+        let fees = run_cross(
             curve,
             &ctx.accounts.global,
+            slot,
+        )?;
+        pay_cross_fees(
+            &curve.to_account_info(),
             &ctx.accounts.fee_recipient.to_account_info(),
             &ctx.accounts.insurance_recipient.to_account_info(),
-            slot,
+            fees,
         )
     }
 
@@ -895,24 +909,20 @@ fn mul_bps(amount: u64, bps: u16) -> Result<u64> {
     Ok(((amount as u128) * (bps as u128) / BPS as u128) as u64)
 }
 
-/// The cross: quote the batch, book it on the curve, pay the protocol and insurance
-/// fees out of the deposits held by the curve account, and emit `OpeningCrossed`.
+/// The cross: quote the batch, book it on the curve and emit `OpeningCrossed`.
+/// Returns the protocol and insurance fees, which the caller pays out of the
+/// deposits held by the curve account with `pay_cross_fees` after its own CPIs
+/// (moving lamports before a CPI that doesn't carry the recipients unbalances it).
 /// The creator fee stays booked on the curve like a buy's; the unspent part of the
 /// deposits stays on the curve for the claims.
 #[inline(never)]
 fn run_cross<'info>(
     curve: &mut Account<'info, Curve>,
     global: &Global,
-    fee_recipient: &AccountInfo<'info>,
-    insurance_recipient: &AccountInfo<'info>,
     slot: u64,
-) -> Result<()> {
+) -> Result<(u64, u64)> {
     let (tokens_out, fees) = curve.quote_cross(global)?;
     curve.apply_cross(tokens_out, &fees, slot)?;
-    let paid_out = fees.protocol.checked_add(fees.insurance).ok_or(LaunchError::MathOverflow)?;
-    curve.to_account_info().sub_lamports(paid_out)?;
-    fee_recipient.add_lamports(fees.protocol)?;
-    insurance_recipient.add_lamports(fees.insurance)?;
     emit!(OpeningCrossed {
         mint: curve.mint,
         batch_gross_lamports: curve.batch_gross_lamports,
@@ -925,6 +935,24 @@ fn run_cross<'info>(
         price_q64: curve.last_price_q64,
         slot,
     });
+    Ok((fees.protocol, fees.insurance))
+}
+
+/// Pays the cross's protocol and insurance fees from the curve account. Call it after
+/// the instruction's last CPI.
+fn pay_cross_fees<'info>(
+    curve: &AccountInfo<'info>,
+    fee_recipient: &AccountInfo<'info>,
+    insurance_recipient: &AccountInfo<'info>,
+    (protocol, insurance): (u64, u64),
+) -> Result<()> {
+    let paid_out = protocol.checked_add(insurance).ok_or(LaunchError::MathOverflow)?;
+    if paid_out == 0 {
+        return Ok(());
+    }
+    curve.sub_lamports(paid_out)?;
+    fee_recipient.add_lamports(protocol)?;
+    insurance_recipient.add_lamports(insurance)?;
     Ok(())
 }
 
