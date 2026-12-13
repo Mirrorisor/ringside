@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Keypair } from "@solana/web3.js";
-import { planActions, usdToMarkQ64, MarkBot, KeeperBackoff, selectActions, BACKOFF_FAILURES, BACKOFF_PASSES, afterMarksPosted, KeeperUsdcAccounts } from "../dist/zk/keeper.js";
+import { planActions, usdToMarkQ64, MarkBot, KeeperBackoff, selectActions, BACKOFF_FAILURES, BACKOFF_PASSES, afterMarksPosted, KeeperUsdcAccounts, forEachLimited } from "../dist/zk/keeper.js";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 
 const Q = 1n << 64n;
@@ -578,4 +578,22 @@ test("pyth: sources take id:pyth:FEED_ID, and a market configured with another f
   assert.equal(sourceMismatch({ kind: "hl", coin: "SOL" }, m), null);
   assert.match(sourceMismatch({ kind: "pyth", feedId: feedIdHex(BTC_FEED) }, m), /another Pyth feed/);
   assert.match(sourceMismatch({ kind: "pyth", feedId: hex }, marketView(rawMarket({ authority: {} }))), /not/);
+});
+
+test("forEachLimited: starts items in order, never more than the limit at once, and runs them all", async () => {
+  const started = [];
+  let running = 0, peak = 0;
+  const items = Array.from({ length: 9 }, (_, i) => i);
+  await forEachLimited(items, 4, async (i) => {
+    started.push(i);
+    running++; peak = Math.max(peak, running);
+    await new Promise((r) => setTimeout(r, 9 - i)); // later items finish sooner, so order of completion differs from order of start
+    running--;
+  });
+  assert.deepEqual(started, items, "plan order kept for starts");
+  assert.equal(peak, 4);
+  await forEachLimited([], 4, async () => { throw new Error("never called"); });
+  const one = [];
+  await forEachLimited([1, 2, 3], 0, async (i) => { one.push(i); }); // a limit below 1 still runs, one at a time
+  assert.deepEqual(one, [1, 2, 3]);
 });

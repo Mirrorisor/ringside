@@ -306,6 +306,8 @@ export interface RunOptions {
   maxActions?: number;
   /** Keep one across passes: accounts whose action keeps failing are skipped for a while (see KeeperBackoff). */
   backoff?: KeeperBackoff;
+  /** Transactions in flight at once for one market (default SEND_CONCURRENCY). */
+  concurrency?: number;
 }
 export interface RunResult { planned: Action[]; sent: number; noops: number; failed: number }
 
@@ -373,7 +375,9 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
       log(`fail ${tagM}forfeit x${dropped}: ${e instanceof Error ? e.message.split("\n")[0] : "reward account check failed"}`);
     }
   }
-  for (const a of planned) {
+  // A few in flight at once: each send waits for confirmation, and one at a time a pass of 20 could take long enough that pending opens near the
+  // back ran past their open window (refunded without the open fee). Actions start in plan order, so the urgent ones still go first.
+  await forEachLimited(planned, opts.concurrency ?? SEND_CONCURRENCY, async (a) => {
     const tag = `${tagM}${a.kind}${a.account ? ` ${short(a.account)}` : ""}`;
     try {
       const tx = new Transaction().add(...(await build(program, mv, a, byKey, keeperUsdc)));
@@ -389,8 +393,18 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
         log(`fail ${tag}: ${e instanceof Error ? e.message.split("\n")[0] : "error"}${tripped ? ` (skipping it for ${BACKOFF_PASSES} passes)` : ""}`);
       }
     }
-  }
+  });
   return res;
+}
+
+/** Transactions one market's pass keeps in flight at once (each is for a different account, or the market's one crank). */
+export const SEND_CONCURRENCY = 4;
+
+/** Runs `fn` over `items` with at most `limit` running at once, starting them in order. `fn` must not throw (failures are its own to record). */
+export async function forEachLimited<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const worker = async () => { while (next < items.length) await fn(items[next++]); };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
 }
 
 // ---- many markets: one scan per pass --------------------------------------------------------------------------------------------
