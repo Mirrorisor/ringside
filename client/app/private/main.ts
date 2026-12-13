@@ -22,15 +22,16 @@ import { fallbackMarkets, loadMarketsInfo, marketOwnerOk, resolveMarketId } from
 import { pageMark, pagePriceSource, priceAccounts, priceRemaining, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError } from "../../src/zk/page/faucet";
-// Passkey keys (passkey plan PRs 6 and 7): set-up, unlock and the card's pure state.
+// Passkey keys (passkey plan PRs 6 to 9): set-up, unlock (passkey, wallet signature over the site's SIWS text, recovery code), managing ways in and the card's pure state.
 import {
   keyringPda, decodeKeyring, initKeyringIx, checkPasskeySite, startSetup, enrollPasskey, confirmRecoveryCode, finishSetup, wipeSetup, unlockOrder,
   unlockWithPasskey, unlockWithRecoveryCode, lock, recordUse, passkeyEnvelopeId, findKeySet, legacySeed, openShareAny,
   addPasskey, startNewRecoveryCode, confirmNewRecoveryCode, newRecoveryEnvelope, checkRemoval, dropPrevious, readLastUse,
+  addWalletWayIn, unlockWithWallet, canGoPasskeyOnly, isSiwsDomain, type SignMessage,
   putKeyringEnvelopeIx, removeKeyringEnvelopeIx, setKeyringSecretsIx, ENVELOPE_KIND_BYTE, UNLOCK_ERROR_COPY, type NewCodeDraft, type EnvelopeKind, PasskeyError, SetupError, UnlockError, SETUP_ERROR_COPY, MEMO_KEY_V1,
   type KeyringAccount, type SetupDraft, type SetupResult, type Unlocked, type MemoKeyVersion, type StorageLike, type MemoKey, type ZkKeys,
 } from "../../src/zk/index";
-import { initialKeyringPanel, reduceKeyring, walletSignInAllowed, type KeyringEvent, type KeyringPanel } from "../../src/zk/page/keyring";
+import { initialKeyringPanel, reduceKeyring, walletSignInAllowed, KEYRING_COPY, type KeyringEvent, type KeyringPanel } from "../../src/zk/page/keyring";
 import { listWaysIn, idFromHex, reduceManage, initialManage, MANAGE_COPY, type ManageEvent, type ManagePanel, type WayIn } from "../../src/zk/page/manage";
 
 const CLUSTER = "devnet" as const;
@@ -104,6 +105,8 @@ const dropLegacy = () => { legacy?.fill(0); legacy = null; };
 // @ts-ignore Vite replaces this literal expression at build time
 const passkeySite = checkPasskeySite(((import.meta.env.VITE_ZK_PASSKEY_RP_ID ?? "") as string), location.hostname);
 const passkeysOn = passkeySite.ok && configured;
+/** The wallet-signature way in names this page's host in its SIWS text, so it is offered only where the host can go in one. */
+const walletWayInSite = isSiwsDomain(location.host);
 const rpId = passkeySite.ok ? passkeySite.rpId : "";
 const keyringDisc = ((idl as { accounts?: { name: string; discriminator: number[] }[] }).accounts ?? []).find((a) => a.name === "ZkKeyring")?.discriminator;
 let keyringPanel: KeyringPanel = initialKeyringPanel;
@@ -121,7 +124,7 @@ let newCodeEnvelope: Uint8Array | null = null;
 const mdispatch = (e: ManageEvent) => { manage = reduceManage(manage, e); paint(); };
 /** Positions this wallet still has on the key from wallet sign-in (any status: a closed one still needs it to settle). */
 const oldKeyCount = () => state.positions.filter((p) => p.oldKey).length;
-function keyringView(): { panel: KeyringPanel; code: string | null; manage: { panel: ManagePanel; ways: WayIn[]; canDropOld: boolean; code: string | null } | null } {
+function keyringView(): { panel: KeyringPanel; code: string | null; manage: { panel: ManagePanel; ways: WayIn[]; canDropOld: boolean; canAddWallet: boolean; passkeyOnly: boolean; code: string | null } | null } {
   const showing = keyringPanel.mode === "setup" && keyringPanel.setup.step === "show-code";
   const open = keyringPanel.mode === "unlocked" || (keyringPanel.mode === "setup" && keyringPanel.setup.step === "done");
   const used = storage();
@@ -129,6 +132,8 @@ function keyringView(): { panel: KeyringPanel; code: string | null; manage: { pa
     panel: manage,
     ways: listWaysIn(keyringData.envelopes, used ? readLastUse(used, kctx()) : {}),
     canDropOld: unlocked.payload.prev !== null && state.step === "ready" && oldKeyCount() === 0,
+    canAddWallet: walletWayInSite && !unlockOrder(keyringData.envelopes).includes("wallet"),
+    passkeyOnly: canGoPasskeyOnly(keyringData.envelopes),
     code: manage.view === "new-code" && manage.step === "show" && newCode ? newCode.code : null,
   } : null;
   return { panel: keyringPanel, code: showing && setupDraft ? setupDraft.recovery.code : null, manage: m };
@@ -609,7 +614,13 @@ async function signIn() {
     // Keys come from this signature, so it must be the same every time. A wallet with randomised signing would give new keys at every sign-in and lock the
     // user out of their own collateral: ask twice, and refuse before anything is opened if the two differ.
     const [{ signature: again }] = await f.signMessage({ account: external.account, message });
-    if (!sameSignature(signature as Uint8Array, again as Uint8Array)) { keys = null; dispatch({ type: "unstable-wallet" }); return; }
+    if (!sameSignature(signature as Uint8Array, again as Uint8Array)) {
+      keys = null;
+      // With passkeys on, a wallet with no positions yet has another way in (plan PR 9): point it at set-up instead of shutting the page.
+      if (passkeysOn && keyringPanel.mode === "choose" && keyringPanel.canSetUp) { dispatch({ type: "connected", address: external.account.address }); dispatch({ type: "error", message: KEYRING_COPY.unstableUseSetup }); return; }
+      dispatch({ type: "unstable-wallet" });
+      return;
+    }
     keys = await deriveKeys(signature as Uint8Array); // memory only: never stored, logged or sent
     memoVersion = MEMO_KEY_V1;
     keySets = [{ keys, memo: { memoKey: keys.memoKey, keyVersion: MEMO_KEY_V1 } }];
@@ -750,6 +761,19 @@ async function manageAddPasskey() {
   } catch (e) { mdispatch({ type: "failed", message: keyMsg(e) }); }
 }
 
+/** Adds the wallet-signature way in: two signatures over the SIWS text, then the transaction that stores the envelope. */
+async function manageAddWallet() {
+  if (!canManage() || manage.view !== "list" || !walletWayInSite) return;
+  mdispatch({ type: "busy", label: MANAGE_COPY.addWalletBusy });
+  try {
+    const { envelope, replaces } = await addWalletWayIn(kctx(), keyringData!, unlocked!, { domain: location.host, signMessage: walletSigner() });
+    mdispatch({ type: "relabel", label: MANAGE_COPY.signing });
+    await send(await putKeyringEnvelopeIx(chainSetup().program, { owner: external!.owner, envelope }));
+    keyringData = (await readKeyring()) ?? keyringData;
+    mdispatch({ type: "done", notice: replaces ? MANAGE_COPY.walletReplaced : MANAGE_COPY.walletAdded });
+  } catch (e) { mdispatch({ type: "failed", message: keyMsg(e) }); }
+}
+
 function manageNewCode() {
   if (!canManage() || manage.view !== "list") return;
   wipeNewCode();
@@ -846,6 +870,22 @@ async function unlockPasskey() {
   catch (e) { kdispatch({ type: "unlock-failed", message: keyMsg(e) }); }
 }
 
+/** The connected wallet's signMessage, for the SIWS text of the wallet-signature way in. */
+const walletSigner = (): SignMessage => {
+  const ext = external!;
+  return async (message) => {
+    const [{ signature }] = await ext.wallet.features["solana:signMessage"].signMessage({ account: ext.account, message });
+    return signature as Uint8Array;
+  };
+};
+
+async function unlockWallet() {
+  if (!keyringData || !external || keyringPanel.mode !== "unlock" || keyringPanel.busy) return;
+  kdispatch({ type: "unlock-busy", via: "wallet" });
+  try { await useUnlocked(await unlockWithWallet(kctx(), keyringData, { domain: location.host, signMessage: walletSigner() })); }
+  catch (e) { kdispatch({ type: "unlock-failed", message: keyMsg(e) }); }
+}
+
 async function unlockCode(text: string) {
   if (!keyringData || !external || keyringPanel.mode !== "unlock" || keyringPanel.busy) return;
   kdispatch({ type: "unlock-busy", via: "code" });
@@ -886,10 +926,12 @@ const handlers = {
     save: () => void setupSave(),
     cancel: () => setupCancel(),
     unlockPasskey: () => void unlockPasskey(),
+    unlockWallet: () => void unlockWallet(),
     openCode: () => kdispatch({ type: "open-code" }),
     unlockCode: (text: string) => void unlockCode(text),
     retryCheck: () => void checkKeyring(),
     manageAddPasskey: () => void manageAddPasskey(),
+    manageAddWallet: () => void manageAddWallet(),
     manageNewCode: () => manageNewCode(),
     manageCodeSaved: () => mdispatch({ type: "code-saved" }),
     manageBackToCode: () => mdispatch({ type: "back-to-code" }),

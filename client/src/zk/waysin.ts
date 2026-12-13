@@ -2,8 +2,10 @@
  * Unlocking a keyring and managing its ways in (passkey plan PR 7).
  *
  * Unlock order on the page, from the plan: passkey, then wallet signature if that envelope exists, then recovery code.
- * The wallet-signature way in needs the Sign In With Solana text from plan PR 9, so only the passkey and the recovery
- * code are handled here; `unlockOrder` already lists a wallet envelope where one exists.
+ * The wallet signature (plan PR 9) is over the Sign In With Solana text in siws.ts. Its envelope is optional and counts as
+ * the "other" way in beside the recovery code, but it is the weaker one: on a wallet that doesn't check SIWS domains, a
+ * look-alike site can ask for the same signature. Adding it needs two identical signatures (a wallet that signs
+ * differently each time can't reopen it); unlocking with it needs one, because the envelope itself is the check.
  *
  * Managing ways in, with the plan's rules:
  * - a new passkey is enrolled only after unlocking, gets the same unlock test as at set-up, and takes the slot of an
@@ -25,6 +27,8 @@ import {
 import { createPasskey, getPasskeyPrf, iosWithPrfBug, type CredentialsLike } from "./passkey.js";
 import { sameBytes, shortAddress, typeBack, randomTypeBackGroup, SetupError } from "./setup.js";
 import type { ZkKeys } from "./keys.js";
+import { walletKeyMessage, isSiwsDomain } from "./siws.js";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { MEMO_KEY_V1, MEMO_KEY_V2, openMemo, type MemoKey, type MemoPlain } from "./memo.js";
 
 /** What this module reads from the keyring account (program.ts's KeyringAccount has all of these). */
@@ -32,7 +36,8 @@ export interface KeyringData { version: bigint; salt: Uint8Array; secrets: Uint8
 
 export type UnlockErrorCode =
   | "not-in-keyring" | "wrong-code" | "code-length" | "code-character" | "code-checksum" | "damaged"
-  | "keyring-full" | "would-lock-out" | "not-found" | "has-previous";
+  | "keyring-full" | "would-lock-out" | "not-found" | "has-previous"
+  | "wallet-none" | "wallet-wrong" | "wallet-unstable" | "wallet-bad-signature" | "wallet-site";
 
 export const UNLOCK_ERROR_COPY: Record<UnlockErrorCode, string> = {
   "not-in-keyring": "That passkey isn't one of this wallet's ways in. Pick another passkey, or use your recovery code.",
@@ -45,6 +50,11 @@ export const UNLOCK_ERROR_COPY: Record<UnlockErrorCode, string> = {
   "would-lock-out": "Removing this would leave you without a recovery code and one other way in, so it isn't allowed.",
   "not-found": "That way in isn't in this wallet's keyring any more.",
   "has-previous": "Close the positions opened with your previous key before changing your key again.",
+  "wallet-none": "This wallet's keyring has no wallet-signature way in. Use your passkey or your recovery code.",
+  "wallet-wrong": "That signature doesn't open this keyring. If the site's address changed, use your passkey or your recovery code.",
+  "wallet-unstable": "Your wallet gives a different signature each time, so it can't be a way in. Your passkey and recovery code still work.",
+  "wallet-bad-signature": "Your wallet's signature didn't check out for this wallet's address. Nothing was changed.",
+  "wallet-site": "This page's address can't be used in a wallet sign-in message.",
 };
 
 export class UnlockError extends Error {
@@ -136,6 +146,76 @@ export async function addPasskey(
   } finally {
     made.prfOutput.fill(0);
   }
+}
+
+/** Asks the connected wallet to sign `message` (wallet standard's solana:signMessage) and returns the 64-byte signature. */
+export type SignMessage = (message: Uint8Array) => Promise<Uint8Array>;
+
+/** The SIWS text for this keyring, refusing an address that can't go in one. */
+function walletText(ctx: KeyringContext, domain: string): Uint8Array {
+  if (!isSiwsDomain(domain)) throw new UnlockError("wallet-site");
+  return walletKeyMessage(ctx, domain);
+}
+
+/** A copy of the signature once it is 64 bytes and verifies against the owner's address over `message`. */
+function checkedSignature(ctx: KeyringContext, message: Uint8Array, sig: Uint8Array): Uint8Array {
+  let ok = false;
+  try { ok = sig instanceof Uint8Array && sig.length === 64 && ed25519.verify(sig, message, ctx.owner.toBytes()); } catch { ok = false; }
+  if (!ok) throw new UnlockError("wallet-bad-signature");
+  return sig.slice();
+}
+
+/**
+ * Adds (or replaces) the wallet-signature way in on an unlocked keyring. The wallet signs the SIWS text twice; the first
+ * must verify for the owner and the second must match it, so a wallet that signs differently each time is refused before anything is sealed. Returns the
+ * envelope for putKeyringEnvelopeIx and whether it replaces the one already there (one per keyring, zero id).
+ */
+export async function addWalletWayIn(
+  ctx: KeyringContext, k: KeyringData, u: Unlocked, p: { domain: string; signMessage: SignMessage },
+): Promise<{ envelope: Uint8Array; replaces: boolean }> {
+  const message = walletText(ctx, p.domain);
+  const replaces = waysIn(k.envelopes).wallet > 0;
+  if (!replaces && k.envelopes.length >= MAX_ENVELOPES) throw new UnlockError("keyring-full");
+  const first = checkedSignature(ctx, message, await p.signMessage(message));
+  let second: Uint8Array | null = null;
+  try {
+    // The first signature proves the wallet; the second only has to be byte for byte the same.
+    const again = await p.signMessage(message);
+    second = again instanceof Uint8Array ? again.slice() : null;
+    if (!second || !sameBytes(first, second)) throw new UnlockError("wallet-unstable");
+    const kek = deriveKek("wallet", first, k.salt);
+    const envelope = sealEnvelope(ctx, "wallet", kek, u.keyringKey);
+    const check = unlock(ctx, { envelopes: [envelope], secrets: k.secrets }, "wallet", kek);
+    if (!check || !sameBytes(check.payload.root, u.payload.root)) throw new UnlockError("damaged");
+    return { envelope, replaces };
+  } finally {
+    first.fill(0);
+    second?.fill(0);
+  }
+}
+
+/** Unlocks with one wallet signature over the SIWS text. Throws UnlockError("wallet-none" | "wallet-bad-signature" | "wallet-wrong"). */
+export async function unlockWithWallet(ctx: KeyringContext, k: KeyringData, p: { domain: string; signMessage: SignMessage }): Promise<Unlocked> {
+  const message = walletText(ctx, p.domain);
+  if (waysIn(k.envelopes).wallet === 0) throw new UnlockError("wallet-none");
+  const sig = checkedSignature(ctx, message, await p.signMessage(message));
+  try {
+    const u = opened(ctx, k, "wallet", deriveKek("wallet", sig, k.salt));
+    if (!u) throw new UnlockError("wallet-wrong");
+    return u;
+  } finally {
+    sig.fill(0);
+  }
+}
+
+/**
+ * Whether to offer making the wallet passkey-only: the keyring has a wallet-signature way in, at least one passkey and a
+ * recovery code, so removing the wallet envelope leaves enough ways in. (Once the old key is dropped too, a wallet
+ * signature opens nothing.)
+ */
+export function canGoPasskeyOnly(envelopes: Uint8Array[]): boolean {
+  const n = waysIn(envelopes);
+  return n.wallet > 0 && n.passkey > 0 && n.recovery > 0;
 }
 
 /** A replacement recovery code waiting for its type-back check. Show `code` once. */

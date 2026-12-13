@@ -21,6 +21,8 @@ your entry, or see your size while the trade is live.
 | Side, size, leverage while open | owner only, plus the one wallet the owner chose to share it with, if any (off chain; see `client/src/zk/share.ts`) |
 | A refresh delegate's wallet (`ZkRefresher` entry), if the owner set one | everyone |
 | Side, size, leverage while open, if the owner hands the opening to a refresh delegate | owner and that delegate |
+| That a wallet has a keyring, and how many ways in of each kind (passkey, recovery code, wallet signature); a passkey envelope shows only a hash of its credential id | everyone |
+| Side, size, leverage while open, for anyone who gets one way in: a synced passkey, the recovery code, or the wallet's signature over the site's sign-in text. Moving funds still needs the owner wallet | owner and that person |
 
 Not post-quantum: Groth16 rests on elliptic-curve pairings.
 
@@ -125,6 +127,15 @@ An envelope's first byte is its kind (1 passkey, 2 recovery code, 3 wallet signa
 of the passkey's credential id, or zero for the other two kinds, so there is at most one recovery and one wallet
 envelope. `version` counts changes; the two calls that replace the secrets take the version the client read, so a tab
 working from an old copy cannot overwrite a newer root secret.
+
+The wallet-signature envelope is optional. Its key comes from the wallet's signature over a fixed Sign In With Solana
+text that names the site's host, the wallet, the program and the cluster, with no nonce or time
+(`client/src/zk/siws.ts`), so the same signature opens it at every unlock. Adding it needs two identical signatures that
+verify for the owner, so a wallet that signs differently each time is refused; unlocking needs one. It is the weaker
+way in: a wallet that checks SIWS domains (Phantom does) won't sign the text for another site, but on one that doesn't,
+a look-alike site can ask for the same signature. Moving the site to another host also stops it opening (the passkey and
+the recovery code still do). The page marks it as weaker and offers to remove it once a passkey works, which makes the
+wallet passkey-only.
 
 ## v1 simplifications (to revisit in Plan 3)
 

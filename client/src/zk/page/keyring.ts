@@ -4,7 +4,8 @@
  *
  * The card is off unless the build sets a passkey domain (VITE_ZK_PASSKEY_RP_ID) that covers the page's host. With
  * it on, after the wallet connects the page reads the wallet's keyring account:
- * - a keyring exists: the card offers its ways in (passkey first, then recovery code) and wallet sign-in is hidden,
+ * - a keyring exists: the card offers its ways in (passkey, then a wallet signature over the SIWS text if the keyring has
+ *   one, then recovery code) and the old wallet sign-in is hidden,
  *   because positions opened with the keyring's keys don't open with the wallet-signature keys;
  * - no keyring and no private positions yet: set-up is offered beside wallet sign-in;
  * - no keyring but positions opened with wallet sign-in: wallet sign-in first; once signed in, the card offers to move to a
@@ -18,7 +19,7 @@ export type KeyringPanel =
   | { mode: "checking" }
   | { mode: "choose"; canSetUp: boolean; canMove: boolean }
   | { mode: "setup"; setup: SetupState; typeBackGroup: number; migrate: boolean }
-  | { mode: "unlock"; order: EnvelopeKind[]; busy: "passkey" | "code" | null; codeOpen: boolean; error: string | null }
+  | { mode: "unlock"; order: EnvelopeKind[]; busy: "passkey" | "code" | "wallet" | null; codeOpen: boolean; error: string | null }
   | { mode: "unlocked"; via: EnvelopeKind };
 
 export type KeyringEvent =
@@ -30,7 +31,7 @@ export type KeyringEvent =
   | { type: "setup-begin"; typeBackGroup: number; migrate?: boolean }
   | { type: "setup"; action: SetupAction }
   | { type: "setup-cancel" }
-  | { type: "unlock-busy"; via: "passkey" | "code" }
+  | { type: "unlock-busy"; via: "passkey" | "code" | "wallet" }
   | { type: "unlock-failed"; message: string }
   | { type: "open-code" }
   | { type: "unlocked"; via: EnvelopeKind }
@@ -79,6 +80,9 @@ export const KEYRING_COPY = {
   unlockTitle: "Unlock your positions",
   unlockBody: "This wallet's trading key is protected by a passkey and a recovery code. Your keys stay in this tab's memory.",
   passkeyButton: "Unlock with passkey",
+  walletButton: "Sign with your wallet",
+  walletNote: "Your wallet will ask you to sign a sign-in message for this site. It doesn't send a transaction.",
+  unstableUseSetup: "This wallet signs differently each time, so wallet sign-in can't hold your key. Set up a passkey instead: it doesn't need the wallet to sign the same way twice.",
   codeLink: "Use your recovery code instead",
   codeLabel: "Recovery code",
   codeButton: "Unlock",
