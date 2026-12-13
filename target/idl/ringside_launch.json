@@ -358,10 +358,6 @@
     },
     {
       "name": "claim_creator_fees",
-      "docs": [
-        "Pays the creator `creator_fees_owed` (the early 20%) at any time, plus",
-        "`creator_fees_locked` once the curve has graduated."
-      ],
       "discriminator": [
         0,
         23,
@@ -723,6 +719,80 @@
           }
         }
       ]
+    },
+    {
+      "name": "cross_open",
+      "docs": [
+        "Pays the creator `creator_fees_owed` (the early 20%) at any time, plus",
+        "`creator_fees_locked` once the curve has graduated.",
+        "Crosses a launch's opening batch once its window is over: the whole batch",
+        "buys from the curve in one step, up to the cap, at one average price. Anyone",
+        "can call it (the keeper does); the first buy or sell after the window does the",
+        "same thing inline. Touches only the curve, never the deposit accounts. After",
+        "it the curve trades as today and its price history starts at the cross."
+      ],
+      "discriminator": [
+        5,
+        85,
+        204,
+        96,
+        243,
+        15,
+        220,
+        0
+      ],
+      "accounts": [
+        {
+          "name": "global",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "curve",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  117,
+                  114,
+                  118,
+                  101
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "curve.mint",
+                "account": "Curve"
+              }
+            ]
+          }
+        },
+        {
+          "name": "fee_recipient",
+          "writable": true
+        },
+        {
+          "name": "insurance_recipient",
+          "writable": true
+        }
+      ],
+      "args": []
     },
     {
       "name": "deposit_open",
@@ -2301,6 +2371,19 @@
       ]
     },
     {
+      "name": "OpeningCrossed",
+      "discriminator": [
+        123,
+        147,
+        38,
+        55,
+        144,
+        255,
+        34,
+        79
+      ]
+    },
+    {
       "name": "OpeningDeposited",
       "discriminator": [
         140,
@@ -2465,6 +2548,11 @@
       "code": 6024,
       "name": "OpeningDepositTooSmall",
       "msg": "Opening deposit is below the minimum"
+    },
+    {
+      "code": 6025,
+      "name": "NoOpeningWindow",
+      "msg": "No opening window to cross: the launch has none, or it has crossed"
     }
   ],
   "types": [
@@ -2892,6 +2980,66 @@
           {
             "name": "cumulative",
             "type": "u128"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OpeningCrossed",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "batch_gross_lamports",
+            "docs": [
+              "All deposits, the dev buy included."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "spent_lamports",
+            "docs": [
+              "What the cross spent, fees included; the rest is refunded at claim."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "tokens_out",
+            "docs": [
+              "Tokens bought for the batch, shared pro rata at claim."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "depositors",
+            "type": "u64"
+          },
+          {
+            "name": "protocol_fee",
+            "type": "u64"
+          },
+          {
+            "name": "creator_fee",
+            "type": "u64"
+          },
+          {
+            "name": "insurance_fee",
+            "type": "u64"
+          },
+          {
+            "name": "price_q64",
+            "docs": [
+              "Spot price right after the cross, Q64.64; trading and the TWAP start here."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "slot",
+            "type": "u64"
           }
         ]
       }
