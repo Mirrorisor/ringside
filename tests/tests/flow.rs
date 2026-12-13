@@ -1289,6 +1289,49 @@ fn cross_open_ix(global: Pubkey, curve: Pubkey, fee_recipient: Pubkey, insurance
     }
 }
 
+fn claim_open_ix(caller: Pubkey, global: Pubkey, mint: Pubkey, buyer: Pubkey, buyer_token_account: Pubkey, fee_recipient: Pubkey, insurance_recipient: Pubkey) -> Instruction {
+    let (curve, _) = Pubkey::find_program_address(&[launch::SEED_CURVE, mint.as_ref()], &launch::ID);
+    let (deposit, _) = Pubkey::find_program_address(&[launch::SEED_OPENING_DEPOSIT, mint.as_ref(), buyer.as_ref()], &launch::ID);
+    Instruction {
+        program_id: launch::ID,
+        accounts: launch::accounts::ClaimOpen {
+            caller,
+            global,
+            curve,
+            deposit,
+            buyer,
+            curve_token_vault: get_associated_token_address(&curve, &mint),
+            buyer_token_account,
+            fee_recipient,
+            insurance_recipient,
+            token_program: spl_token::ID,
+        }
+        .to_account_metas(None),
+        data: launch::instruction::ClaimOpen {}.data(),
+    }
+}
+
+fn claim_open_dev_ix(caller: Pubkey, global: Pubkey, mint: Pubkey, creator: Pubkey, fee_recipient: Pubkey, insurance_recipient: Pubkey) -> Instruction {
+    let (curve, _) = Pubkey::find_program_address(&[launch::SEED_CURVE, mint.as_ref()], &launch::ID);
+    let (dev_lock_vault, _) = Pubkey::find_program_address(&[launch::SEED_DEV_LOCK, mint.as_ref()], &launch::ID);
+    Instruction {
+        program_id: launch::ID,
+        accounts: launch::accounts::ClaimOpenDev {
+            caller,
+            global,
+            curve,
+            creator,
+            curve_token_vault: get_associated_token_address(&curve, &mint),
+            dev_lock_vault,
+            fee_recipient,
+            insurance_recipient,
+            token_program: spl_token::ID,
+        }
+        .to_account_metas(None),
+        data: launch::instruction::ClaimOpenDev {}.data(),
+    }
+}
+
 fn launch_err(e: launch::LaunchError) -> u32 {
     e as u32 + 6000
 }
@@ -1419,6 +1462,89 @@ async fn empty_window_crosses_to_an_open_curve() {
     assert_eq!(c.last_price_q64, before.last_price_q64);
     let trader = l.trader.insecure_clone();
     l.env.send(&[(l.buy_ix)(SOL)], &[&trader]).await.unwrap();
+}
+
+/// The whole opening batch: dev buy and three depositors, a 10% cap so the batch is cut back,
+/// claims pushed by a keeper (the first one crosses), each paid pro rata, nothing paid twice.
+#[tokio::test]
+async fn opening_batch_lifecycle_pays_every_depositor_pro_rata() {
+    let mut l = launch_with(150, 1_000, SOL).await.unwrap();
+    let (curve, mint, global) = (l.curve, l.mint, l.global);
+    let (fee_recipient, insurance) = (l.env.fee_recipient, l.env.insurance);
+    let creator = l.creator.pubkey();
+    let keeper = l.env.ctx.payer.pubkey();
+    let (a, b) = (Keypair::new(), Keypair::new());
+    l.env.fund(a.pubkey(), 5 * SOL).await;
+    l.env.fund(b.pubkey(), 5 * SOL).await;
+    let trader = l.trader.insecure_clone();
+    let deposits = [(a.insecure_clone(), 2 * SOL), (b.insecure_clone(), 3 * SOL), (trader.insecure_clone(), SOL / 2)];
+    for (who, lamports) in &deposits {
+        l.env.send(&[deposit_open_ix(who.pubkey(), global, mint, *lamports)], &[who]).await.unwrap();
+    }
+    let ata = |k: &Pubkey| get_associated_token_address(k, &mint);
+    for (who, _) in &deposits {
+        let ix = spl_associated_token_account::instruction::create_associated_token_account_idempotent(&keeper, &who.pubkey(), &mint, &spl_token::ID);
+        l.env.send(&[ix], &[]).await.unwrap();
+    }
+
+    // No claim in the window.
+    let e = l.env.send(&[claim_open_ix(keeper, global, mint, a.pubkey(), ata(&a.pubkey()), fee_recipient, insurance)], &[]).await.unwrap_err();
+    assert_eq!(custom_error(e), launch_err(launch::LaunchError::OpeningWindowOpen));
+
+    l.env.warp(151).await;
+    let vault = get_associated_token_address(&curve, &mint);
+    let vault_before = l.env.token_balance(vault).await;
+    // The first claim crosses.
+    let a_before = l.env.lamports(a.pubkey()).await;
+    l.env.send(&[claim_open_ix(keeper, global, mint, a.pubkey(), ata(&a.pubkey()), fee_recipient, insurance)], &[]).await.unwrap();
+    let c: launch::Curve = l.env.get(curve).await;
+    assert_eq!(c.opening_status, launch::OPENING_CROSSED);
+    assert_eq!(c.batch_tokens_out, 80_000_000 * launch::ONE_TOKEN, "the 10% cap binds");
+    let (a_tokens, a_refund) = launch::claim_amounts(2 * SOL, &c).unwrap();
+    assert!(a_refund > SOL / 2, "most of a's SOL comes back: the cap cut the batch");
+    assert_eq!(l.env.token_balance(ata(&a.pubkey())).await, a_tokens);
+    assert!(l.env.lamports(a.pubkey()).await >= a_before + a_refund, "refund plus the deposit account's rent");
+
+    // Claimed once only, and only into the depositor's own token account.
+    l.env.warp(1).await;
+    let e = l.env.send(&[claim_open_ix(keeper, global, mint, a.pubkey(), ata(&a.pubkey()), fee_recipient, insurance)], &[]).await.unwrap_err();
+    assert_eq!(custom_error(e), anchor_lang::error::ErrorCode::AccountNotInitialized as u32);
+    assert!(l.env.send(&[claim_open_ix(keeper, global, mint, b.pubkey(), ata(&a.pubkey()), fee_recipient, insurance)], &[]).await.is_err());
+
+    let mut paid_tokens = a_tokens;
+    let mut refunds = a_refund;
+    for (who, lamports) in &deposits[1..] {
+        l.env.send(&[claim_open_ix(keeper, global, mint, who.pubkey(), ata(&who.pubkey()), fee_recipient, insurance)], &[]).await.unwrap();
+        let (t, r) = launch::claim_amounts(*lamports, &c).unwrap();
+        assert_eq!(l.env.token_balance(ata(&who.pubkey())).await, t);
+        paid_tokens += t;
+        refunds += r;
+    }
+
+    // The dev buy goes to the dev lock vault, locked for 7 days.
+    let creator_before = l.env.lamports(creator).await;
+    l.env.send(&[claim_open_dev_ix(keeper, global, mint, creator, fee_recipient, insurance)], &[]).await.unwrap();
+    let (dev_tokens, dev_refund) = launch::claim_amounts(SOL, &c).unwrap();
+    let (dev_lock, _) = Pubkey::find_program_address(&[launch::SEED_DEV_LOCK, mint.as_ref()], &launch::ID);
+    assert_eq!(l.env.token_balance(dev_lock).await, dev_tokens);
+    assert_eq!(l.env.lamports(creator).await, creator_before + dev_refund);
+    let d: launch::Curve = l.env.get(curve).await;
+    assert_eq!((d.dev_locked_tokens, d.dev_deposit_lamports), (dev_tokens, 0));
+    assert!(d.dev_unlock_ts > 0);
+    l.env.warp(1).await;
+    let e = l.env.send(&[claim_open_dev_ix(keeper, global, mint, creator, fee_recipient, insurance)], &[]).await.unwrap_err();
+    assert_eq!(custom_error(e), launch_err(launch::LaunchError::NothingToClaim));
+    paid_tokens += dev_tokens;
+    refunds += dev_refund;
+
+    // Everything the cross bought went out, less dust under one unit per depositor, which stays on the curve.
+    assert!(paid_tokens <= c.batch_tokens_out && c.batch_tokens_out - paid_tokens < 4);
+    assert_eq!(l.env.token_balance(vault).await, vault_before - paid_tokens);
+    assert_eq!(d.real_tokens, launch::CURVE_SUPPLY - c.batch_tokens_out, "claims don't touch the curve's reserves");
+    let unspent = c.batch_gross_lamports - c.batch_spent_lamports;
+    assert!(refunds <= unspent && unspent - refunds < 4);
+    let rent = l.env.ctx.banks_client.get_rent().await.unwrap().minimum_balance(8 + <launch::Curve as anchor_lang::Space>::INIT_SPACE);
+    assert_eq!(l.env.lamports(curve).await, rent + d.real_sol + d.creator_fees_owed + d.creator_fees_locked + (unspent - refunds));
 }
 
 #[tokio::test]
