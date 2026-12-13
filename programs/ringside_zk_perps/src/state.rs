@@ -496,6 +496,21 @@ pub fn current_mark(market: &ZkMarket, rem: &[AccountInfo], slot: u64, now: i64)
     Ok(Mark { q64, slot: price_slot, publish_ts })
 }
 
+/// On Pyth, how long ago the price a fill (open or close) or a forfeit uses may have been published. Tighter than `PYTH_MAX_AGE_SECS`, which
+/// still bounds requests, refreshes and observations: the push oracle takes any genuine update newer than the one it holds, so whoever fills
+/// can choose among the updates of the last `PYTH_MAX_AGE_SECS` and post the one that suits them. A shorter window leaves less to choose from.
+pub const PYTH_FILL_MAX_AGE_SECS: i64 = 30;
+
+/// `current_mark` for a fill or a forfeit: on Pyth the price must also have been published at most `PYTH_FILL_MAX_AGE_SECS` ago (`StaleMark`
+/// otherwise, so a fill retries, and a pending open still refunds at its stale deadline).
+pub fn fill_mark(market: &ZkMarket, rem: &[AccountInfo], slot: u64, now: i64) -> Result<Mark> {
+    let mk = current_mark(market, rem, slot, now)?;
+    if let Some(t) = mk.publish_ts {
+        require!(now.saturating_sub(t) <= PYTH_FILL_MAX_AGE_SECS, ZkError::StaleMark);
+    }
+    Ok(mk)
+}
+
 /// Rejects parameters the circuits or the accounting cannot represent.
 pub fn validate_params(p: &MarketParams) -> Result<()> {
     let amt = 1u64 << AMOUNT_BITS;
@@ -637,6 +652,28 @@ mod tests {
         assert_eq!(pyth_q64(0, 0), None);
         assert_eq!(pyth_q64(-5, 0), None);
         assert_eq!(pyth_q64(1, i32::MIN), None);
+    }
+
+    #[test]
+    fn fill_mark_takes_only_a_pyth_price_published_in_the_last_30_seconds() {
+        let mut m = market(PriceSource::Pyth(FEED));
+        m.max_mark_age_slots = 150;
+        let key = pyth::feed_account(0, &FEED);
+        let u = pyth_update(FEED, 100_000_000, -8, PUBLISHED, 2000);
+        let at = |now: i64| with_pyth(key, pyth::RECEIVER, u.clone(), |rem| fill_mark(&m, rem, 2010, now));
+        assert_eq!(at(PUBLISHED + PYTH_FILL_MAX_AGE_SECS).unwrap().publish_ts, Some(PUBLISHED));
+        match at(PUBLISHED + PYTH_FILL_MAX_AGE_SECS + 1) {
+            Err(Error::AnchorError(a)) => assert_eq!(a.error_code_number, ERROR_CODE_OFFSET + ZkError::StaleMark as u32),
+            other => panic!("expected StaleMark, got {other:?}"),
+        }
+        // Requests and observations still take it, up to PYTH_MAX_AGE_SECS.
+        assert!(with_pyth(key, pyth::RECEIVER, u.clone(), |rem| current_mark(&m, rem, 2010, PUBLISHED + 60)).is_ok());
+        // Other price sources have no publish time and are unchanged.
+        let mut a = market(PriceSource::Authority);
+        a.max_mark_age_slots = 150;
+        a.mark_q64 = 1u128 << 64;
+        a.mark_slot = 2000;
+        assert_eq!(fill_mark(&a, &[], 2010, PUBLISHED + 10_000).unwrap(), current_mark(&a, &[], 2010, PUBLISHED + 10_000).unwrap());
     }
 
     #[test]

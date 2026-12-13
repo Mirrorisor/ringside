@@ -258,7 +258,7 @@ pub mod ringside_zk_perps {
         // when the owner asks), errors so the keeper retries, until the stale deadline; after it the escrow is
         // refunded in full so the owner is never stuck behind a dead or frozen price source.
         let deadline = earliest.saturating_add(m.max_mark_age_slots.saturating_mul(4));
-        let mark = match current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp) {
+        let mark = match fill_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp) {
             Ok(mk) if mk.newer_than(a.request_slot, a.closed_ts) => Some(mk.q64),
             Ok(_) => {
                 require!(clock.slot >= deadline, ZkError::PriceNotNewer);
@@ -388,7 +388,7 @@ pub mod ringside_zk_perps {
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::PendingClose, ZkError::WrongStatus);
         require!(clock.slot >= a.request_slot.saturating_add(m.fill_delay_slots), ZkError::FillTooEarly);
-        let mk = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
+        let mk = fill_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         // The close mark must be unknown at request time, like the open fill price.
         require!(mk.newer_than(a.request_slot, a.closed_ts), ZkError::PriceNotNewer);
         let mark = mk.q64;
@@ -437,7 +437,7 @@ pub mod ringside_zk_perps {
         // A pending close is not an escape from liquidation: it is forfeited the same way (it is counted in
         // `open_accounts` until `fill_close` or this forfeit, so the decrement below matches either way).
         require!(a.status == Status::Open || a.status == Status::PendingClose, ZkError::WrongStatus);
-        let Mark { q64: mark, slot: price_slot, .. } = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
+        let Mark { q64: mark, slot: price_slot, .. } = fill_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         accrue_funding(m, clock.unix_timestamp)?;
         require!(a.out_of_range_since != 0 && a.out_of_range(mark, clock.unix_timestamp), ZkError::NotOutOfRange);
         require!(clock.slot.saturating_sub(a.out_of_range_since) >= a.grace_slots, ZkError::GraceNotElapsed);
