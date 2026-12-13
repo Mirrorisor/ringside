@@ -141,7 +141,9 @@ CREATE TABLE IF NOT EXISTS launches (
   creator TEXT NOT NULL,
   slot INTEGER NOT NULL,
   timestamp INTEGER NOT NULL,
-  signature TEXT NOT NULL
+  signature TEXT NOT NULL,
+  -- Opening-batch window in slots; NULL for a launch without one (and on rows from older indexers).
+  window_slots INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS launches_creator ON launches (creator);
 -- One row per traded mint, maintained with the trades: first/last trade, the 24h price window
@@ -248,6 +250,8 @@ const hourOf = (timestamp: number) => Math.floor(timestamp / AGG_BUCKET_SECONDS)
 export class SqliteStore implements Store {
   private db: DatabaseSync;
   private stmts = new Map<string, StatementSync>();
+  /** Whether `launches` has the window_slots column (false only for an old file opened read-only). */
+  private launchWindow = true;
 
   /**
    * `readOnly` is for a second process (the copy service) reading a file the indexer owns: it opens the
@@ -259,12 +263,19 @@ export class SqliteStore implements Store {
     if (opts.readOnly) {
       this.db = new DatabaseSync(path, { readOnly: true });
       this.db.exec("PRAGMA busy_timeout = 5000");
+      this.launchWindow = this.hasLaunchWindow();
       return;
     }
     this.db = new DatabaseSync(path);
     this.db.exec(SCHEMA);
+    // Files from before the opening batch: CREATE TABLE IF NOT EXISTS leaves their launches table as it was.
+    if (!this.hasLaunchWindow()) this.db.exec("ALTER TABLE launches ADD COLUMN window_slots INTEGER");
     const v = this.db.prepare("SELECT value FROM meta WHERE key = 'agg_version'").get() as Row | undefined;
     if (v?.value !== AGG_VERSION) this.rebuildAggregates();
+  }
+
+  private hasLaunchWindow(): boolean {
+    return (this.db.prepare("PRAGMA table_info(launches)").all() as Row[]).some((c) => c.name === "window_slots");
   }
 
   /** Cached prepared statement. */
@@ -315,8 +326,8 @@ export class SqliteStore implements Store {
       trs.run(t.signature, i, t.from, t.to, t.lamports, t.slot, t.timestamp);
       if (t.lamports >= WASH_MIN_FUNDING_LAMPORTS) this.linkWallets(t.from, t.to);
     });
-    const la = this.q("INSERT OR IGNORE INTO launches (mint, creator, slot, timestamp, signature) VALUES (?, ?, ?, ?, ?)");
-    for (const l of tx.launches) la.run(l.mint, l.creator, l.slot, l.timestamp, l.signature);
+    const la = this.q("INSERT OR IGNORE INTO launches (mint, creator, slot, timestamp, signature, window_slots) VALUES (?, ?, ?, ?, ?, ?)");
+    for (const l of tx.launches) la.run(l.mint, l.creator, l.slot, l.timestamp, l.signature, l.windowSlots ?? null);
     return true;
   }
 
@@ -345,7 +356,7 @@ export class SqliteStore implements Store {
     const first = r.first_ts as number;
     let peak = r.peak_price as number | null, last = r.last_price as number | null;
     let [lts, lslot, lsig] = [r.last_ts as number, r.last_slot as number, r.last_sig as string];
-    if (t.quote === "SOL" && t.tokenAmount > 0 && Number.isFinite(t.quoteAmount) && t.timestamp <= first + DEAD_WINDOW_SECONDS) {
+    if (t.quote === "SOL" && t.tokenAmount > 0 && t.quoteAmount > 0 && Number.isFinite(t.quoteAmount) && t.timestamp <= first + DEAD_WINDOW_SECONDS) {
       const price = t.quoteAmount / t.tokenAmount;
       peak = peak === null ? price : Math.max(peak, price);
       if (last === null || compareTrades(t, { timestamp: lts, slot: lslot, signature: lsig }) > 0) [last, lts, lslot, lsig] = [price, t.timestamp, t.slot, t.signature];
@@ -359,10 +370,10 @@ export class SqliteStore implements Store {
     const f = this.q("SELECT MIN(timestamp) AS first FROM trades WHERE mint = ?").get(mint) as Row;
     if (f.first === null || f.first === undefined) return;
     const first = f.first as number;
-    const agg = this.q(`SELECT MAX(CASE WHEN quote = 'SOL' AND token_amount > 0 AND timestamp <= ?1 + ${DEAD_WINDOW_SECONDS} THEN quote_amount / token_amount END) AS peak,
+    const agg = this.q(`SELECT MAX(CASE WHEN quote = 'SOL' AND token_amount > 0 AND quote_amount > 0 AND timestamp <= ?1 + ${DEAD_WINDOW_SECONDS} THEN quote_amount / token_amount END) AS peak,
         SUM(timestamp > ?1 + ${DEAD_QUIET_AFTER_SECONDS}) AS late, MAX(source = ?2) AS grad FROM trades WHERE mint = ?3`).get(first, GRADUATED_SOURCE, mint) as Row;
     const last = this.q(`SELECT quote_amount / token_amount AS price, timestamp, slot, signature FROM trades
-      WHERE mint = ? AND quote = 'SOL' AND token_amount > 0 AND timestamp <= ? + ${DEAD_WINDOW_SECONDS} ORDER BY timestamp DESC, slot DESC, signature DESC LIMIT 1`).get(mint, first) as Row | undefined;
+      WHERE mint = ? AND quote = 'SOL' AND token_amount > 0 AND quote_amount > 0 AND timestamp <= ? + ${DEAD_WINDOW_SECONDS} ORDER BY timestamp DESC, slot DESC, signature DESC LIMIT 1`).get(mint, first) as Row | undefined;
     this.q(`INSERT OR REPLACE INTO token_stats (mint, first_ts, peak_price, last_price, last_ts, last_slot, last_sig, late_trades, graduated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(mint, first, (agg.peak as number | null) ?? null, (last?.price as number | undefined) ?? null, (last?.timestamp as number | undefined) ?? 0, (last?.slot as number | undefined) ?? 0, (last?.signature as string | undefined) ?? "", (agg.late as number) ?? 0, (agg.grad as number) ?? 0);
   }
@@ -489,8 +500,10 @@ export class SqliteStore implements Store {
   }
 
   launch(mint: string): Launch | undefined {
-    const r = this.q("SELECT mint, creator, slot, timestamp, signature FROM launches WHERE mint = ?").get(mint) as Row | undefined;
-    return r ? { mint: r.mint as string, creator: r.creator as string, slot: r.slot as number, timestamp: r.timestamp as number, signature: r.signature as string } : undefined;
+    const r = this.q(`SELECT mint, creator, slot, timestamp, signature${this.launchWindow ? ", window_slots" : ""} FROM launches WHERE mint = ?`).get(mint) as Row | undefined;
+    if (!r) return undefined;
+    const w = r.window_slots as number | null | undefined;
+    return { mint: r.mint as string, creator: r.creator as string, slot: r.slot as number, timestamp: r.timestamp as number, signature: r.signature as string, ...(w ? { windowSlots: w } : {}) };
   }
 
   /** One bound JSON array (json_each), not one variable per recipient: no SQLITE_MAX_VARIABLE_NUMBER limit. */

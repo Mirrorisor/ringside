@@ -37,7 +37,7 @@ export interface PositionState { tokenAmount: number; costBasis: number }
  * incremental leaderboard aggregates so both agree exactly.
  */
 export function applyTrade(p: PositionState, t: Pick<Trade, "side" | "tokenAmount" | "quoteAmount">): number | null {
-  if (!(t.tokenAmount > 0) || !(t.quoteAmount >= 0)) return null;
+  if (!isPositionTrade(t)) return null;
   if (t.side === "buy") {
     p.tokenAmount += t.tokenAmount;
     p.costBasis += t.quoteAmount;
@@ -53,6 +53,17 @@ export function applyTrade(p: PositionState, t: Pick<Trade, "side" | "tokenAmoun
   return pnl;
 }
 
+/**
+ * Whether a trade moves a position. Normally that needs tokens; an opening-batch deposit is the
+ * exception, a buy with SOL and no tokens yet (they arrive with its claim, a buy with tokens and no
+ * SOL), so it adds cost only. The claim's refund of unspent SOL is not in either trade, so a batch
+ * buyer's cost basis is its gross deposit: never below what it really paid.
+ */
+export function isPositionTrade(t: Pick<Trade, "side" | "tokenAmount" | "quoteAmount">): boolean {
+  if (!(t.tokenAmount >= 0) || !(t.quoteAmount >= 0)) return false;
+  return t.tokenAmount > 0 || (t.side === "buy" && t.quoteAmount > 0);
+}
+
 /** Trade order used everywhere: timestamp, slot, then signature (binary, like SQLite). */
 export function compareTrades(a: Pick<Trade, "timestamp" | "slot" | "signature">, b: Pick<Trade, "timestamp" | "slot" | "signature">): number {
   return a.timestamp - b.timestamp || a.slot - b.slot || (a.signature < b.signature ? -1 : a.signature > b.signature ? 1 : 0);
@@ -64,7 +75,7 @@ export function replay(trades: Trade[]): { positions: Map<string, OpenPosition>;
   const positions = new Map<string, OpenPosition>();
   const realisations: Realisation[] = [];
   for (const t of sorted) {
-    if (!(t.tokenAmount > 0) || !(t.quoteAmount >= 0)) continue;
+    if (!isPositionTrade(t)) continue;
     const key = `${t.mint}:${t.quote}`;
     const p = positions.get(key) ?? { mint: t.mint, quote: t.quote, tokenAmount: 0, avgCost: 0, costBasis: 0 };
     const pnl = applyTrade(p, t);
