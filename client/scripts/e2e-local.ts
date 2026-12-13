@@ -5,13 +5,15 @@
  *
  *  launch config -> test USDC -> perps vault (+ $5,000 LP) -> launch a token -> buy ->
  *  market -> over-cap order refused (AccountCap) -> $5 long filled -> crank_funding
- *  (writable vault) -> hardening aggregates checked -> resize_vault no-op -> close.
+ *  (writable vault) -> hardening aggregates checked -> resize_vault no-op -> close ->
+ *  opening batch: a launch with a 150-slot window, curve buy and perp market refused in the window,
+ *  deposits from three wallets (the creator's dev buy and two others), cross, claims, perp market.
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import assert from "node:assert/strict";
 import anchor from "@coral-xyz/anchor";
-import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from "@solana/web3.js";
+import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_PROGRAM_ID, createMint, getAssociatedTokenAddressSync,
   getOrCreateAssociatedTokenAccount, mintTo, getAccount,
@@ -182,6 +184,101 @@ async function main() {
   assert.equal(v3.netOiTotal.toNumber(), 0);
   assert.equal(v3.unrealisedProfit.toNumber(), 0);
   console.log(`  closed: $${((after - before) / USDC).toFixed(4)} back; aggregates back to zero`);
+
+  step("Opening batch: launch with a 150-slot window and a dev buy");
+  const bMint = Keypair.generate();
+  const bCurve = pda([enc("curve"), bMint.publicKey.toBuffer()], launch.programId);
+  const bMarket = pda([enc("market"), bMint.publicKey.toBuffer()], perps.programId);
+  const bDevLock = pda([enc("dev_lock"), bMint.publicKey.toBuffer()], launch.programId);
+  const bVault = getAssociatedTokenAddressSync(bMint.publicKey, bCurve, true);
+  await launch.methods
+    .createToken({ name: "Ringside Batch", symbol: "RBAT", uri: "https://example.invalid/rbat.json", devBuyLamports: new BN(LAMPORTS_PER_SOL / 10), windowSlots: new BN(150), capBps: 4000 })
+    .accountsPartial({
+      creator: me, global, mint: bMint.publicKey, curve: bCurve, curveTokenVault: bVault, devLockVault: bDevLock,
+      feeRecipient: me, insuranceRecipient: me, tokenProgram: TOKEN_PROGRAM_ID,
+      metadata: pda([enc("metadata"), MPL.toBuffer(), bMint.publicKey.toBuffer()], MPL), tokenMetadataProgram: MPL,
+      associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
+    })
+    .signers([bMint])
+    .rpc();
+  let bc = await launch.account.curve.fetch(bCurve);
+  assert.equal(bc.openingStatus, 1, "in the window");
+  console.log(`  window ends at slot ${bc.windowEndSlot.toString()}`);
+
+  step("In the window: a curve buy and a perp market are refused");
+  await assert.rejects(
+    launch.methods
+      .buy(new BN(LAMPORTS_PER_SOL / 20), new BN(1))
+      .accountsPartial({
+        trader: me, global, mint: bMint.publicKey, curve: bCurve, curveTokenVault: bVault, traderTokenAccount: getAssociatedTokenAddressSync(bMint.publicKey, me),
+        feeRecipient: me, insuranceRecipient: me, tokenProgram: TOKEN_PROGRAM_ID,
+        associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
+      })
+      .rpc(),
+    /OpeningWindowOpen/,
+  );
+  await assert.rejects(
+    perps.methods.createMarket().accountsPartial({ payer: me, curve: bCurve, market: bMarket, systemProgram: SystemProgram.programId }).rpc(),
+    /OpeningNotCrossed/,
+  );
+
+  step("Two more wallets deposit (the creator's dev buy is the first deposit)");
+  const buyers = [Keypair.generate(), Keypair.generate()];
+  const depositsLamports = [LAMPORTS_PER_SOL / 2, LAMPORTS_PER_SOL / 4];
+  const fund = new Transaction();
+  for (const b of buyers) fund.add(SystemProgram.transfer({ fromPubkey: me, toPubkey: b.publicKey, lamports: LAMPORTS_PER_SOL }));
+  await provider.sendAndConfirm(fund);
+  const depositPda = (buyer: PublicKey) => pda([enc("open_dep"), bMint.publicKey.toBuffer(), buyer.toBuffer()], launch.programId);
+  for (const [i, b] of buyers.entries()) {
+    await launch.methods
+      .depositOpen(new BN(depositsLamports[i]))
+      .accountsPartial({
+        buyer: b.publicKey, global, mint: bMint.publicKey, curve: bCurve, deposit: depositPda(b.publicKey),
+        buyerTokenAccount: getAssociatedTokenAddressSync(bMint.publicKey, b.publicKey), tokenProgram: TOKEN_PROGRAM_ID,
+        associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
+      })
+      .signers([b])
+      .rpc();
+  }
+  bc = await launch.account.curve.fetch(bCurve);
+  assert.equal(bc.batchDepositors.toNumber(), 3);
+  console.log(`  batch: ${bc.batchGrossLamports.toNumber() / LAMPORTS_PER_SOL} SOL from ${bc.batchDepositors} wallets`);
+
+  step("Wait for the window to end, then cross");
+  while ((await connection.getSlot("confirmed")) < bc.windowEndSlot.toNumber()) await sleep(500);
+  await launch.methods.crossOpen().accountsPartial({ global, curve: bCurve, feeRecipient: me, insuranceRecipient: me }).rpc();
+  bc = await launch.account.curve.fetch(bCurve);
+  assert.notEqual(bc.openingStatus, 1, "crossed");
+
+  step("Claims: each buyer's tokens and refund, and the creator's tokens into the dev lock");
+  for (const [i, b] of buyers.entries()) {
+    const solBefore = await connection.getBalance(b.publicKey);
+    const ata = getAssociatedTokenAddressSync(bMint.publicKey, b.publicKey);
+    await launch.methods
+      .claimOpen()
+      .accountsPartial({
+        caller: me, global, curve: bCurve, deposit: depositPda(b.publicKey), buyer: b.publicKey, curveTokenVault: bVault,
+        buyerTokenAccount: ata, feeRecipient: me, insuranceRecipient: me, tokenProgram: TOKEN_PROGRAM_ID,
+      })
+      .rpc();
+    const got = Number((await getAccount(connection, ata)).amount);
+    assert.ok(got > 0, "tokens claimed");
+    assert.equal(await connection.getAccountInfo(depositPda(b.publicKey)), null, "deposit account closed");
+    const back = (await connection.getBalance(b.publicKey)) - solBefore;
+    console.log(`  buyer ${i + 1}: ${depositsLamports[i] / LAMPORTS_PER_SOL} SOL in, ${(got / 1e6).toLocaleString()} tokens, ${back / LAMPORTS_PER_SOL} SOL back (refund and rent)`);
+  }
+  await launch.methods
+    .claimOpenDev()
+    .accountsPartial({ caller: me, global, curve: bCurve, creator: me, curveTokenVault: bVault, devLockVault: bDevLock, feeRecipient: me, insuranceRecipient: me, tokenProgram: TOKEN_PROGRAM_ID })
+    .rpc();
+  bc = await launch.account.curve.fetch(bCurve);
+  assert.ok(bc.devLockedTokens.toNumber() > 0, "dev tokens locked");
+  const [shareA, shareB] = await Promise.all(buyers.map(async (b) => Number((await getAccount(connection, getAssociatedTokenAddressSync(bMint.publicKey, b.publicKey))).amount)));
+  assert.ok(Math.abs(shareA / shareB - 2) < 1e-6, "pro rata: twice the deposit, twice the tokens");
+
+  step("After the cross: the perp market opens");
+  await perps.methods.createMarket().accountsPartial({ payer: me, curve: bCurve, market: bMarket, systemProgram: SystemProgram.programId }).rpc();
+  console.log(`  market ${bMarket.toBase58()}`);
   console.log("\nE2E OK");
 }
 
