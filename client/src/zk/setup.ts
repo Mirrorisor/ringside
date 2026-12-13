@@ -95,7 +95,8 @@ export const GROUP_WORDS = ["first", "second", "third", "fourth", "fifth", "sixt
 
 const normalise = (s: string) => s.toUpperCase().replace(/[\s-]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
 
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+/** Constant-time comparison of two byte strings. */
+export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
   let d = 0;
   for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i];
@@ -107,14 +108,23 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
  * full code (case, spaces, O for 0, I and L for 1). Marks the code confirmed on success.
  */
 export function confirmRecoveryCode(d: SetupDraft, typed: string): { ok: true } | { ok: false; reason: "length" | "mismatch" } {
-  const want = d.recovery.code.split("-")[d.typeBackGroup];
+  const r = typeBack(d.recovery.code, d.typeBackGroup, typed);
+  if (r.ok) d.codeConfirmed = true;
+  return r;
+}
+
+/** Whether `typed` is group `group` (0 to 6) of `code`, read with the same forgiving rules as a full code. */
+export function typeBack(code: string, group: number, typed: string): { ok: true } | { ok: false; reason: "length" | "mismatch" } {
+  const want = code.split("-")[group] ?? "";
   const got = normalise(typed);
   if (got.length !== 4) return { ok: false, reason: "length" };
   const enc = new TextEncoder();
-  if (!sameBytes(enc.encode(got), enc.encode(want))) return { ok: false, reason: "mismatch" };
-  d.codeConfirmed = true;
+  if (want.length !== 4 || !sameBytes(enc.encode(got), enc.encode(want))) return { ok: false, reason: "mismatch" };
   return { ok: true };
 }
+
+/** A random group index for the type-back check. */
+export const randomTypeBackGroup = (): number => randomGroup();
 
 export interface EnrollParams {
   rpId: string;
