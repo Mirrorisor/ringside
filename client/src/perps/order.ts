@@ -3,6 +3,8 @@
  * Accounts are laid out in the IDL's order with the IDL's signer/writable flags, matching what
  * Anchor's `.accountsPartial(...).instruction()` produced in the app. Open and increase are the
  * same on-chain order (kind 0); close is kind 1 (full close; size and collateral are ignored).
+ * With `queue`, an open goes through `request_opening_order` instead: the opening queue of a market made
+ * during its launch's opening window (PR 13), which fills right after the cross at the cross price, pro rata.
  */
 import { PublicKey, SystemProgram, TransactionInstruction } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from "@solana/spl-token";
@@ -37,6 +39,12 @@ export interface OrderParams {
   referencePriceQ64?: bigint;
   slippageBps?: number;
   coders?: PerpsCoders;
+  /**
+   * Queue the open for the launch's cross (`request_opening_order`). Only while the market's opening window
+   * is open (`market.opening_end_slot` > the current slot); the program refuses a plain increase then
+   * (`UseOpeningQueue`) and a queued one after (`OpeningQueueClosed`). Open or increase only.
+   */
+  queue?: boolean;
 }
 
 const U64 = (1n << 64n) - 1n, U128 = (1n << 128n) - 1n;
@@ -55,6 +63,7 @@ export function buildOrderInstruction(p: OrderParams): TransactionInstruction {
   const close = p.action === "close";
   const collateral = close ? 0n : p.collateral ?? 0n, sizeUsd = close ? 0n : p.sizeUsd ?? 0n;
   if (!close && (collateral <= 0n || sizeUsd <= 0n)) throw new Error("open/increase needs positive collateral and sizeUsd");
+  if (close && p.queue) throw new Error("only an open or increase can be queued for the cross");
   if (collateral < 0n || collateral > U64 || sizeUsd < 0n || sizeUsd > U64) throw new Error("amount out of u64 range");
   let acceptable = p.acceptablePriceQ64 ?? 0n;
   if (p.acceptablePriceQ64 === undefined && p.referencePriceQ64 !== undefined) {
@@ -72,15 +81,16 @@ export function buildOrderInstruction(p: OrderParams): TransactionInstruction {
     position: positionPda(programId, p.trader, market, p.side), order: orderPda(programId, p.trader, market, p.side),
     owner_usdc: getAssociatedTokenAddressSync(p.usdcMint, p.trader), token_program: TOKEN_PROGRAM_ID, system_program: SystemProgram.programId,
   };
-  const def = p.idl.instructions.find((i) => i.name === "request_order");
-  if (!def) throw new Error("IDL has no request_order");
+  const name = p.queue ? "request_opening_order" : "request_order";
+  const def = p.idl.instructions.find((i) => i.name === name);
+  if (!def) throw new Error(`IDL has no ${name}`);
   const keys = def.accounts.map((a) => {
     const acc = a as { name: string; writable?: boolean; signer?: boolean };
     const pubkey = named[acc.name];
     if (!pubkey) throw new Error(`no value for account ${acc.name}`);
     return { pubkey, isSigner: !!acc.signer, isWritable: !!acc.writable };
   });
-  const data = coders.instructions.encode("request_order", {
+  const data = coders.instructions.encode(name, {
     args: {
       side: p.side, kind: close ? ORDER_CLOSE : ORDER_INCREASE,
       collateral: new BN(collateral.toString()), size_usd: new BN(sizeUsd.toString()), acceptable_price_q64: new BN(acceptable.toString()),

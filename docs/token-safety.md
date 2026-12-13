@@ -87,6 +87,12 @@ What it does not protect against:
 * **A thin batch.** If few people deposit, the batch price is close to the launch price and the opening is no fairer than without a window.
 * **Launches without a window.** The program still allows them, and they open as before.
 
+Queued perp orders (devnet only, waiting on a risk review; README, step 6) add their own risks:
+
+* **The vault takes the first side of a token with no price history.** Every queued order fills at the cross price, and that price is only as good as the batch behind it. Each side is capped at 20% of the market's OI cap and fills only while the mark is within 5% of the cross price, but a thin batch gives a weak price with real positions on it.
+* **One person with many wallets can crowd a side.** Pro-rata filling cuts everyone on a side by the same share, so large queued orders dilute small ones. Queued size has to be backed by collateral at the tier's leverage, and the owner can't cancel before the queue is settled, but the collateral that isn't used is refunded, so crowding costs a wallet only the time its money is escrowed.
+* **Other traders wait.** New increases on the market are refused until the queue is done, for up to 50 slots after the cross.
+
 ## Known gaps and trade-offs
 
 * **Mint authority** is refused by default. Real memecoins launched through pump.fun revoke it; some legitimate tokens keep one (stake-pool LSTs, bridged assets: LSTs are excluded from discovery anyway). Set `PAPER_EXTERNAL_BLOCK_MINT_AUTH=0` to allow them.
