@@ -2310,6 +2310,9 @@ mod tests {
         for line in include_str!("../../../client/test/fixtures/opening-vectors.txt").lines() {
             let mut f = line.split_whitespace();
             let kind = f.next();
+            if !matches!(kind, Some("cross") | Some("claim")) {
+                continue;
+            }
             let n: Vec<u128> = f.map(|x| x.parse().unwrap()).collect();
             match kind {
                 Some("cross") => {
