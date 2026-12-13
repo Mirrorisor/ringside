@@ -455,6 +455,41 @@ async fn fill_refund_goes_only_to_the_owners_token_account() {
 }
 
 #[tokio::test]
+async fn keeper_fill_opens_without_the_owners_token_account() {
+    // A fill that opens never pays the owner, so an owner who closes (or never had) the token account the keeper
+    // names cannot block the keeper's fill and keep the choice of when, or whether, to fill.
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let mut ix = env.fill_ix(1);
+    ix.accounts[3].pubkey = Pubkey::new_unique(); // nothing there
+    env.send(&[ix], &[]).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.entry_q64), (Status::Open, TEST_MARK_Q64));
+}
+
+#[tokio::test]
+async fn fill_refund_needs_the_owners_token_account() {
+    // A refund still goes only to a token account of the owner: with none there the refund waits.
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64 / 100 * 102).await;
+    let mut ix = env.fill_ix(1);
+    ix.accounts[3].pubkey = Pubkey::new_unique();
+    let e = env.send(&[ix], &[]).await.unwrap_err();
+    assert_eq!(custom_err(e), anchor_lang::error::ErrorCode::AccountOwnedByWrongProgram as u32);
+    assert_eq!(env.account(1).await.status, Status::PendingOpen);
+    env.fill(1).await.unwrap();
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+}
+
+#[tokio::test]
 async fn refund_never_touches_insurance() {
     // Insurance stays 0 through request and refund, so spending insurance elsewhere can never trap an escrow.
     let mut env = setup().await;

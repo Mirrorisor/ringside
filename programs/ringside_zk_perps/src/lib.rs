@@ -243,8 +243,8 @@ pub mod ringside_zk_perps {
     /// Opens at the current mark if it is inside the proven band and range and the parameters are
     /// unchanged; otherwise refunds the full escrow and marks `Done`. After the window (with a usable
     /// price) the position is not opened: the collateral is refunded and the open fee goes to insurance,
-    /// so a request is not a free option on the entry time. A stale or not-newer price keeps returning
-    /// the full tier once the stale deadline passes.
+    /// so a request is not a free option on the entry time. A stale, not-newer or (on Pyth) unusable price
+    /// returns the full tier once the stale deadline passes. The owner's token account is only read for a refund.
     pub fn fill_open(ctx: Context<FillOpen>) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
@@ -264,8 +264,13 @@ pub mod ringside_zk_perps {
                 require!(clock.slot >= deadline, ZkError::PriceNotNewer);
                 None
             }
-            Err(Error::AnchorError(e)) if e.error_code_number == ERROR_CODE_OFFSET + ZkError::StaleMark as u32 => {
-                require!(clock.slot >= deadline, ZkError::StaleMark);
+            // No usable price from the market's own source (stale, or on Pyth a pinned update that is not usable,
+            // such as confidence over 2%): the keeper retries until the deadline, then the full tier comes back.
+            // A wrong price account is never this case, so a caller cannot force the refund.
+            Err(e) if no_usable_price(&e, m, ctx.remaining_accounts) => {
+                if clock.slot < deadline {
+                    return Err(e);
+                }
                 None
             }
             Err(e) => return Err(e),
@@ -307,6 +312,13 @@ pub mod ringside_zk_perps {
         } else {
             a.collateral.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?
         };
+        // Checked here, not as an account constraint: a fill that opens never touches the owner's token account,
+        // so an owner who closes it cannot stop the keeper's fill and wait to fill (or not) at a price they like.
+        let owner_usdc = ctx.accounts.owner_usdc.to_account_info();
+        require_keys_eq!(*owner_usdc.owner, token::ID, anchor_lang::error::ErrorCode::AccountOwnedByWrongProgram);
+        let dest = TokenAccount::try_deserialize(&mut &owner_usdc.try_borrow_data()?[..])?;
+        require_keys_eq!(dest.mint, m.usdc_mint, anchor_lang::error::ErrorCode::ConstraintTokenMint);
+        require_keys_eq!(dest.owner, a.owner, anchor_lang::error::ErrorCode::ConstraintTokenOwner);
         a.status = Status::Done;
         m.release(a.max_liability(), a.tier())?;
         let id = m.id.to_le_bytes();
@@ -316,7 +328,7 @@ pub mod ringside_zk_perps {
                 ctx.accounts.token_program.to_account_info(),
                 Transfer {
                     from: ctx.accounts.vault.to_account_info(),
-                    to: ctx.accounts.owner_usdc.to_account_info(),
+                    to: owner_usdc,
                     authority: ctx.accounts.market.to_account_info(),
                 },
                 &[seeds],
@@ -677,8 +689,9 @@ pub struct FillOpen<'info> {
     pub account: Box<Account<'info, ZkAccount>>,
     #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
     pub vault: Box<Account<'info, TokenAccount>>,
-    #[account(mut, token::mint = market.usdc_mint, token::authority = account.owner)]
-    pub owner_usdc: Box<Account<'info, TokenAccount>>,
+    /// CHECK: the owner's token account for refunds; fill_open checks its mint and owner only when it refunds.
+    #[account(mut)]
+    pub owner_usdc: UncheckedAccount<'info>,
     pub token_program: Program<'info, Token>,
 }
 
