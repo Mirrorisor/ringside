@@ -81,3 +81,15 @@ export function openShare(account: PublicKey, viewer: PublicKey, viewSecret: Uin
     return null;
   }
 }
+
+/**
+ * Opens a box with whichever of the viewer's view secrets it was sealed to: after the move to v2 keys a viewer has a v2 view secret and,
+ * for shares sealed to its old published key, the v1 one. Put the current one first.
+ */
+export function openShareAny(account: PublicKey, viewer: PublicKey, viewSecrets: Uint8Array[], box: Uint8Array): MemoPlain | null {
+  for (const s of viewSecrets) {
+    const plain = openShare(account, viewer, s, box);
+    if (plain) return plain;
+  }
+  return null;
+}
