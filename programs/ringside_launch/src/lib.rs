@@ -1204,7 +1204,7 @@ impl Curve {
         Ok((self.virtual_sol as u128 - new_x) as u64)
     }
 
-    fn apply_buy(&mut self, net_in: u64, tokens_out: u64, creator_fee: u64, slot: u64) -> Result<()> {
+    pub fn apply_buy(&mut self, net_in: u64, tokens_out: u64, creator_fee: u64, slot: u64) -> Result<()> {
         self.accumulate(slot);
         self.virtual_sol = self.virtual_sol.checked_add(net_in).ok_or(LaunchError::MathOverflow)?;
         self.virtual_tokens = self.virtual_tokens.checked_sub(tokens_out).ok_or(LaunchError::MathOverflow)?;
@@ -1251,7 +1251,7 @@ impl Curve {
     /// Books the cross on the curve as one buy, stores the batch totals, opens trading
     /// and restarts the price history at the post-cross spot, so the TWAP never averages
     /// in a launch price nobody could trade at.
-    fn apply_cross(&mut self, tokens_out: u64, fees: &BuyFees, slot: u64) -> Result<()> {
+    pub fn apply_cross(&mut self, tokens_out: u64, fees: &BuyFees, slot: u64) -> Result<()> {
         if tokens_out > 0 {
             self.apply_buy(fees.net_in, tokens_out, fees.creator, slot)?;
         } else {
