@@ -1,0 +1,318 @@
+# Watchtower spec (W PR0)
+
+Status: draft, for review. Phase 1 (devnet, no program change). Written 13 Dec 2026 against main `dad2834`.
+
+The watchtower keeps an away trader's private position fresh so it is not forfeited. It never sees the position. The trader's device
+proves a **ladder** of future refreshes ahead of time and hands over the proofs only; the watchtower picks the proof that fits the mark
+and sends it with `refresh_delegated`. It can never close, settle, withdraw or move funds.
+
+This document fixes the formats so the builder (W PR1), the planner (W PR2) and the store and upload API (W PR3) can be written side by
+side. The ladder format, the grid and the signed messages are code already: `client/src/zk/ladder.ts`, tested in
+`client/test/zk-ladder.test.mjs`. Everything else here is the contract those PRs implement. The runbook part is filled in by W PR4.
+
+Sources: the watchtower build plan and the roadmap (Claude Docs, 12 Dec 2026), and the code at main. Where this spec differs from the
+plan, the difference is called out under "Corrections to the plan".
+
+## 1. What it protects against
+
+A private position stays alive only while someone proves it healthy. Its public range `[lo, hi]` expires after `range_lifetime_secs`
+(24 h in the pilot), and anyone may call `mark_out_of_range` when the mark leaves the range or the range has expired. After
+`grace_slots` of continuous observation (300 slots, about 2 minutes, on majors; 150 on memecoin markets) anyone may `forfeit`: a forced
+close with a 10% penalty. A trader who closes the laptop for a day loses the position.
+
+`refresh` and `refresh_delegated` reset both: a new range around the current mark and a new 24 h expiry. Since PR #24 an owner can name
+one refresher per position (`set_refresher`), and that key may call `refresh_delegated`, which runs exactly `do_refresh` and has no
+token account in its account list.
+
+## 2. Code facts the design rests on
+
+All checked in `programs/ringside_zk_perps/src/lib.rs` and `state.rs` at `dad2834`.
+
+- `do_refresh` requires `status == Open`. A position with a pending close cannot be refreshed but can still be forfeited.
+- The new range must pass `range_on_grid(a.range_widths_bps, lo, hi, mark)` with the market's **current** mark, for any of the
+  position's three snapshotted widths. The width ratio `hi / lo` must match `(1 + w) / (1 - w)` to within one part in 10^4, and the
+  centre must be within `(hi - lo) / 40` of the mark: about `w / 20` of the price, where `w` is the half-width in bps (pilot widths
+  1500, 2500 and 4000).
+- The proof's funding index must satisfy `i_proof <= index` and `index - i_proof <= slack`, where
+  `slack = max_rate_per_hour * refresh_slack_secs / 3600`.
+- `Fmax = fmax_for(market.max_rate_per_hour, a.range_lifetime_secs) + slack`, using the market's **current** max rate, not a value
+  stored with the position.
+- The proof's public inputs are `commitment, C, E, Isnap, Inow, Fmax, lo, hi, maint_bps, account, owner, seq, params_version`. Every one
+  except `lo, hi, Inow` is read from chain, and `seq` is incremented after each refresh. Nothing binds the time or the mark, so a proof
+  made today lands next week if its range fits the mark then.
+- `refresh_delegated` requires `has_one = refresher` and `entry.commitment == account.commitment`. `clear_refresher` closes the entry and
+  returns the rent.
+- `set_params` cannot raise `max_rate_per_hour` while positions are open, but it can lower it. Lowering it changes `Fmax`, so every
+  ladder proof stops verifying.
+- Pyth-priced markets read the mark from a feed account, so a refresh on such a market passes the feed in the remaining accounts
+  (`priceAccounts(market)` in the keeper; `refreshDelegatedIx` takes `remaining`).
+- Pilot funding is off (`ratePerHour 0`), so the funding index never moves and ladders last until their seqs are used.
+
+## 3. Trust
+
+| Action | Ringside watchtower (ladder) | Why |
+| --- | --- | --- |
+| Move a range to a fresh one around the mark | Yes, within the band and the ladder's depth | `refresh_delegated` |
+| Withdraw, settle, claim or move USDC | No | no token account in `RefreshDelegated` |
+| Request a close or forfeit | No | owner-only or keeper paths; the watchtower never calls `forfeit` or `mark_out_of_range` |
+| Refresh a position it was not named for | No | `has_one = refresher`, entry pinned to the commitment |
+| Keep acting after the trader revokes | No | `clear_refresher` closes the entry |
+| See side, size, entry or secret | No | the ladder holds proofs and public values only |
+| Learn roughly how far liquidation is | The band bucket only (±10, 20 or 30%) | symmetric band rule, section 5 |
+| Choose when to refresh and which fitting range | Yes | it can refresh early and use the ladder up faster |
+| Make a forfeit happen | Only by not acting | liveness, not theft |
+| Link a wallet to the watchtower in public | Yes | `ZkRefresher` is a public account naming its key |
+
+Decisions of 12 Dec 2026 that this spec builds in: the Ringside watchtower holds proofs only (1); bands are fixed buckets of ±10, 20 and
+30% (2); ladder depth 10 (3); `refresh_ladder` is built before funding or mainnet (4); one shared signing key (5); free on devnet (6);
+one machine, with a standby before mainnet (7). It runs on its own machine, apart from the app servers and the indexer. It never calls
+`forfeit` or `mark_out_of_range`, so it never profits from a missed refresh. For vaults it holds proofs only and the manager settles.
+
+## 4. The grid
+
+A ladder covers every range a position might need inside a band around an **anchor** mark (the mark when the ladder was built). The
+ranges are a fixed public function of four numbers, so the ladder carries no list of ranges and the watchtower cannot be handed a set
+that leaks the side (section 5).
+
+`ladderCentres(anchor, widthBps, stepBps, bandBps)`:
+
+1. Start at `anchor`.
+2. Step up: `c = floor(c * (10^4 + step) / 10^4)`, until a centre is at or beyond `floor(anchor * (10^4 + band) / 10^4)`. That last centre
+   is included, so the band edge is covered.
+3. Step down: `c = floor(c * 10^4 / (10^4 + step))`, until a centre is at or below `floor(anchor * (10^4 - band) / 10^4)`, also included.
+4. Centres are listed lowest first. Range `i` is `rangeAround(centre_i, widthBps)`, the same shape the page and the program use.
+
+The grid is refused (empty) when the anchor is 0 or at least 2^96, the width is under 12 bps, the step is 0 or over `maxStepBps`, the
+band is not a bucket, any step fails to move the centre, the grid has more than 64 centres, or any range fails `rangeOnGrid` with the mark
+at its own centre (this catches prices too small to step finely).
+
+**Step.** The program accepts a centre within about `w / 20` of the mark, so centres `w / 10` apart would cover every mark exactly, with
+no room for rounding or for the mark moving between the pick and the landing. The default step is `maxStepBps(w) = floor(9w / 100)`:
+135, 225 and 360 bps for the pilot widths. That leaves each mark at least `w / 200` inside the tolerance of its nearest centre. A builder
+may choose a smaller step for more room; a larger one is refused.
+
+**Coverage.** For every mark in `[bottom edge, top edge]` the nearest centre's range passes `rangeOnGrid` (tested at 4,001 sampled marks
+for each width and band at several price scales, from 2×10^-5 USD to 97,000 USD).
+
+**Size.** Ranges per seq, and the size of a depth-10 ladder:
+
+| Half-width | ±10% | ±20% | ±30% |
+| --- | --- | --- | --- |
+| 15% (step 1.35%) | 17 ranges, 43.8 KB | 32 ranges, 82.2 KB | 48 ranges, 123.2 KB |
+| 25% (step 2.25%) | 11 ranges, 28.4 KB | 21 ranges, 54.0 KB | 30 ranges, 77.1 KB |
+| 40% (step 3.6%) | 7 ranges, 18.2 KB | 14 ranges, 36.1 KB | 20 ranges, 51.5 KB |
+
+A depth-10 ladder is 70 to 480 proofs. The largest is under 130 KB, which the upload API accepts in one request.
+
+## 5. The band rule
+
+The builder (W PR1) picks the **widest bucket in which every range of the grid, up and down, is provable** for the position, at every
+seq of the ladder, and proves all of them. If no bucket is fully provable it builds no ladder and the page says the position is too
+close to liquidation to cover.
+
+A ladder that held only the healthy ranges would show where they stop, which is the liquidation price, and from which side, which is the
+side. A symmetric bucket shows only "safe within ±B": a rough hint of leverage and nothing about side. Only three buckets exist, so the
+hint is at most two bits. The watchtower never publishes it.
+
+## 6. Ladder format (version 1)
+
+Binary, little-endian, made by `encodeLadder` and read by `decodeLadder`.
+
+| Offset | Size | Field | Notes |
+| --- | --- | --- | --- |
+| 0 | 4 | magic | ASCII `RSWL` |
+| 4 | 1 | version | 1 |
+| 5 | 1 | kind | 0 = seq-bound (phase 1). 1 = epoch-bound, reserved for phase 2 and refused by version 1 readers |
+| 6 | 1 | cluster | 0 devnet, 1 mainnet, 2 localnet |
+| 7 | 1 | reserved | 0 |
+| 8 | 32 | programId | the `ringside_zk_perps` program |
+| 40 | 32 | market | the position's market |
+| 72 | 32 | account | the position (`ZkAccount` PDA) |
+| 104 | 32 | owner | the position's owner, who signs the upload |
+| 136 | 32 | watchtower | the key named in `set_refresher` |
+| 168 | 32 | commitment | the position's commitment, as on chain |
+| 200 | 4 | paramsVersion | u32, the position's snapshotted `params_version` |
+| 204 | 2 | widthBps | u16, one of the position's `range_widths_bps` |
+| 206 | 2 | stepBps | u16, 1 to `maxStepBps(widthBps)` |
+| 208 | 2 | bandBps | u16, 1000, 2000 or 3000 |
+| 210 | 2 | depth | u16, 1 to 20 (10 by decision 3) |
+| 212 | 2 | rangeCount | u16, must equal the grid's length |
+| 214 | 2 | reserved | 0 |
+| 216 | 8 | firstSeq | u64, the seq of the first proof row; `firstSeq + depth <= 2^63` |
+| 224 | 16 | anchor | u128, Q64.64 USD mark the grid is built around |
+| 240 | 16 | iProof | u128, the funding index every proof was made at, below 2^80 |
+| 256 | 16 | fmax | u128, the Fmax every proof binds, below 2^80 |
+| 272 | 256 × depth × rangeCount | proofs | seq-major, then range ascending. Each proof is `a (64) ‖ b (128) ‖ c (64)` as `encodeProof` makes it |
+
+The proof for seq `s` and range `r` is at `272 + ((s - firstSeq) × rangeCount + r) × 256` (`proofFor`). The ladder's id is
+`sha256(encoded bytes)` in lowercase hex (`ladderHash`).
+
+A reader refuses, with a stable error code: a body under 272 bytes or over the maximum (`short`, `too-large`); wrong magic, version,
+kind, cluster or a non-zero reserved byte; a depth outside 1 to 20; a grid that is empty or whose length is not `rangeCount` (`grid`,
+`ranges`); a body whose length does not match the header (`length`); `firstSeq + depth` past 2^63 (`seq`); an index or Fmax at or over
+2^80. The encoder refuses the same, plus proofs of the wrong count or size and a commitment that is not 32 bytes.
+
+Phase 1 seqs stay below 2^63. Phase 2 (section 11) tags its epochs from 2^63 up, so a phase 1 proof can never be replayed as a phase 2
+one or the other way round.
+
+## 7. Signed messages
+
+The owner signs plain text with their wallet (`signMessage`). Both texts start with a line that never matches the sign-in text in
+`keys.ts` ("Ringside private positions v1"), because that signature is the owner's key material; a test keeps it so.
+
+Upload (`uploadMessage`):
+
+```
+Ringside watchtower: keep this position fresh
+cluster: devnet
+program: <program id>
+watchtower: <watchtower key>
+position: <account>
+ladder: <sha256 hex of the encoded ladder>
+refreshes: 10 from seq 41
+band: +/-20%
+issued: <unix seconds>
+This lets the watchtower move this position's range using proofs you made. It cannot close, settle or move funds. Only sign it on a Ringside page.
+```
+
+Delete (`deleteMessage`):
+
+```
+Ringside watchtower: stop keeping this position fresh
+cluster: devnet
+program: <program id>
+watchtower: <watchtower key>
+position: <account>
+issued: <unix seconds>
+Only sign it on a Ringside page.
+```
+
+A message is accepted when `issued` is at most 60 s ahead of the watchtower's clock and at most 600 s old (`messageFresh`). The
+watchtower rebuilds the text from the request and the ladder and checks the signature against that, so the client never sends the text.
+
+## 8. Upload API (W PR3)
+
+HTTPS behind Caddy, on the watchtower's own machine. No cookies, no accounts; every write is authorised by the owner's signature and the
+on-chain entry.
+
+| Method and path | Body | Answer |
+| --- | --- | --- |
+| `POST /v1/ladder` | the encoded ladder (`application/octet-stream`, at most `MAX_UPLOAD_BYTES`) with headers `x-ringside-issued` and `x-ringside-signature` (base58, 64 bytes) | `201 {"ladder": hash, "depth", "firstSeq"}` or `4xx {"error": code}` |
+| `DELETE /v1/ladder/:account` | none; the same two headers, over the delete message | `204`, also when nothing was stored |
+| `GET /v1/ladder/:account` | none | `{"ladder": hash, "firstSeq", "depth", "usedTo": seq, "state"}` or 404. No band, so the API does not publish the bucket |
+| `GET /v1/info` | none | `{"cluster", "program", "watchtower", "version": 1, "maxBytes"}`, which the page checks before it builds |
+| `GET /health` | none | the `monitor.ts` health answer |
+
+Checks on upload, in this order, cheapest first, so junk never costs a proof verification or takes space:
+
+1. Size at most `MAX_UPLOAD_BYTES`, then `decodeLadder` (format errors as above).
+2. `cluster`, `programId` and `watchtower` equal the server's own.
+3. `issued` is fresh, then the owner's signature over the rebuilt upload message verifies.
+4. Caps: at most one ladder per account (a new upload replaces the old one), at most 20 positions per owner, at most 2,000 positions in
+   total on devnet. Over a cap answers `429`.
+5. On chain: the account exists, is `Open`, its owner and market match the header, and its commitment and `params_version` match.
+6. The `ZkRefresher` entry for the account exists, names this watchtower and holds the same commitment.
+7. `widthBps` is one of the account's `range_widths_bps`.
+8. `firstSeq >= account.seq` and `firstSeq + depth > account.seq + 1`, so at least one row can still be used. Rows below the current seq
+   are kept but never sent.
+9. `iProof` is within the market's slack of the current funding index, and `fmax` equals `fmax_for(max_rate_per_hour,
+   range_lifetime_secs) + slack` for the market now.
+10. Every proof verifies against the refresh verifying key with public inputs built from chain (`commitment, C, E, Isnap, maint_bps,
+    account, owner, params_version`), the header (`Inow = iProof`, `Fmax = fmax`) and the grid (`lo, hi` of its range, `seq` of its
+    row). One bad proof refuses the whole ladder.
+
+The store (SQLite on the machine) keeps the ladder bytes, its hash, owner, account and market, and the time it arrived. It keeps no IP
+address. A delete removes the row at once.
+
+Error codes are short strings the page maps to words: the decoder's codes, then `cluster`, `program`, `watchtower`, `stale`,
+`signature`, `cap`, `account`, `closed`, `owner`, `commitment`, `params`, `entry`, `width`, `seq`, `index`, `fmax`, `proof`.
+
+## 9. Planner (W PR2)
+
+A pure function, `plan(views, ladders, now) -> actions`, so it is tested without a chain. It reads the same public views the keeper
+reads. For each stored ladder, in this order:
+
+1. **Drop** the ladder (and alert the trader) when the account is gone, not `Open` and not `PendingClose`, its commitment or
+   `params_version` differs from the ladder's, or the refresher entry is gone or names another key.
+2. **Skip** a `PendingClose` account. It cannot be refreshed. If its close is not filled within the keeper's usual time, alert the
+   operator (keeper fill lag).
+3. **Exhausted**: when `account.seq >= firstSeq + depth`, alert the trader once and keep the row until it is replaced or dropped.
+4. **Not due**: do nothing unless `needsRefresh` (client/src/zk/refresh.ts) says so, the same rule the page uses: the mark within 25%
+   of the half-width of either edge, under 2 h of the range left, or the out-of-range clock started.
+5. **Funding**: when `index - iProof > slack` or Fmax for the market now differs from `fmax`, the ladder can never land again. Alert the
+   trader to rebuild, alert the operator if a market's `max_rate_per_hour` or `params_version` changed, and drop it.
+6. **Pick** the range of row `account.seq` whose centre is nearest the mark and which passes `rangeOnGrid` for the mark now. When none
+   does, the mark has left the band: alert the trader once.
+7. **Act**: one `refresh_delegated` with that proof, `lo`, `hi`, `iProof`, and the market's price accounts in `remaining`.
+
+After a failed send the planner backs off for that account (5 s, then 15 s, then 30 s). `BadRange` means the mark moved between the pick
+and the landing; the next pass simply picks again. A duplicate send fails on seq and costs only its fee.
+
+The owner's own refresh uses up one seq. The ladder then continues from the next row, one step shorter, with no action needed.
+
+## 10. Running it (W PR4, summarised)
+
+- Its own compose profile and service, like `zk-keeper` and `zk-faucet`: the scan loop every 5 s, the upload API and the SQLite file,
+  with the signing key mounted read-only at its own path. The key is never the market authority, the keeper's or the faucet's, and the
+  service refuses to start with any of them.
+- About 0.5 SOL on the key, topped up by hand. A stolen key can only send proofs traders uploaded, and spend that SOL.
+- Operator alerts through `client/src/monitor.ts`: scan loop failing 3 passes or silent 60 s; a due refresh not landed in 30 s or failing
+  3 times; any forfeit of a watched position; key under 0.2 SOL; a market's `max_rate_per_hour` or `params_version` changing; RPC lag or
+  a stale mark.
+- Trader alerts by web push only (W PR6), so no email or phone number is stored: refresh landed, coverage under 2 refreshes, mark out of
+  band, ladder exhausted or dead, forfeit (claim within 7 days), and a closed position with 3 days left of its 30 to settle.
+- The page wording says best effort: a watchtower that is down during a fast move can still cost a forfeit, because the grace is 1 to 2
+  minutes.
+
+## 11. Phase 2: `refresh_ladder` (W PR7)
+
+A new instruction lets one set of proofs serve every refresh until the trader bumps an epoch, and keeps working once funding is on.
+
+- The `ZkRefresher` entry gains `epoch: u64` and `lag_budget: u128`. The owner sets both; bumping the epoch kills every old proof.
+- `refresh_ladder` runs `do_refresh` with `seq = 2^63 + epoch` in the public inputs instead of `a.seq`, accepts
+  `index - i_proof <= slack + lag_budget`, and uses `Fmax = fmax_for(rate, lifetime) + slack + lag_budget`. No circuit or verifying key
+  changes. `a.seq` is still incremented, so owner refreshes are unaffected.
+- The ladder format uses kind 1, `firstSeq = 2^63 + epoch` and depth 1: one row of ranges, 7 to 48 proofs.
+
+**Correction to the plan.** The plan calls a phase 2 ladder indefinite. It is indefinite only while funding is off. Once funding
+accrues, a proof stays valid while `index - i_proof <= slack + L`, so its life is the lag budget `L`. At the pilot's maximum rate
+(`maxRatePerHour 100_000_000`, which is `Fmax 2.4e9`, about 0.24% of notional for 24 h), a budget of 7 days adds about 1.68% of notional
+to `Fmax`. A position then needs that much more margin above maintenance to be provable at all. PR7 should let the trader choose `L`
+(1, 3 or 7 days) and the page should show the margin cost. After `L` the trader rebuilds from the current index.
+
+## 12. Corrections to the plan
+
+- **More ranges.** The plan estimated `20 × B / w + 1` ranges per seq (28 for 15% and ±20%, 16 for 40% and ±30%). With a safe step
+  (90% of the limit), steps measured from each centre, and both band edges included, the grid has 32 and 20. The worst ladder is 48
+  ranges, 480 proofs at depth 10 and 123 KB, not "under 100 KB". Proving time scales with that; W PR1 measures it.
+- **Phase 2 is bounded by the lag budget**, section 11.
+- **The ladder carries no range list.** The plan left this open. A fixed grid stops a builder from leaking side through which ranges it
+  chose, and makes the upload checks mechanical.
+
+## 13. PRs
+
+| PR | What | Starts after |
+| --- | --- | --- |
+| 0 | This spec, `ladder.ts` (format, grid, messages) and its tests | now |
+| 1 | Ladder builder: band choice, proving in a worker, timing bench | 0 |
+| 2 | Planner (pure), section 9 | 0 |
+| 3 | Store and upload API, section 8 | 0 |
+| 4 | Scan loop, CLI, compose profile, operator alerts, runbook in this file | 2, 3 |
+| 5 | Page: opt-in switch, coverage, top-up, revoke | 1, 3 |
+| 6 | Trader web push | 4 |
+| 7 | Program: `refresh_ladder` (section 11); goes through the outside audit | 0 |
+| 8 | Builder and watchtower switch to epoch ladders; funded-market simulation | 7 |
+| 9 | Self-hosted mode (the trader's own machine, with the opening) | 4 |
+| 10 | Vault hook: built in V PR10 per the roadmap | 7 |
+
+## 14. Risks and open questions
+
+- A trader believing they are covered when they are not is the main risk; theft is not possible by design. The page must say what is
+  covered ("about N refreshes within ±B") and push alerts must arrive before coverage ends.
+- Phone proving time is unmeasured. A ±30% ladder on a 15% width is 480 proofs. W PR1 should offer to build on a laptop, and may cap the
+  band on phones.
+- Lowering a market's `max_rate_per_hour` or replacing the verifying keys kills every ladder. The operator runbook needs a step to alert
+  traders before such a change.
+- Open: whether the upload caps (20 per owner, 2,000 in total) are right for devnet traffic. W PR3 makes them settings.
+- Open: whether the planner should refresh slightly earlier than the page rule (for example at 35% of the half-width) to give the
+  watchtower more room during fast moves. It costs ladder depth. W PR2 tests both against recorded marks.
