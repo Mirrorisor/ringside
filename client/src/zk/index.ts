@@ -1,5 +1,13 @@
 export { FIELD_P } from "./field.js";
-export { signInMessage, deriveKeys, positionSecrets, splitKey } from "./keys.js";
+export { signInMessage, deriveKeys, deriveKeysFromSeed, legacySeed, positionSecrets, splitKey } from "./keys.js";
+export type { ZkKeys } from "./keys.js";
+export {
+  newRoot, newKeyringKey, newKeyringSalt, deriveKeysV2, passkeyPrfInput, passkeyEnvelopeId, deriveKek, sealEnvelope, parseEnvelope,
+  openEnvelope, sealSecrets, openSecrets, unlock,
+  keysFromPayload, migrationPayload, rotatePayload, waysIn, hasEnoughWaysIn, encodeRecoveryCode, newRecoveryCode, parseRecoveryCode,
+  ROOT_LEN, KEYRING_KEY_LEN, KEYRING_SALT_LEN, ENVELOPE_ID_LEN, PAYLOAD_LEN, ENVELOPE_LEN, SECRET_BOX_LEN, MAX_ENVELOPES, RECOVERY_SECRET_LEN, RECOVERY_CODE_CHARS,
+} from "./keyring.js";
+export type { EnvelopeKind, Cluster, KeyringContext, KeyringPayload, ParsedEnvelope, RecoveryParse } from "./keyring.js";
 export { commitment } from "./commit.js";
 export { sealMemo, openMemo, MEMO_LEN } from "./memo.js";
 export { sealShare, openShare, viewPublicKey, SHARE_BOX_LEN, VIEW_KEY_LEN } from "./share.js";
