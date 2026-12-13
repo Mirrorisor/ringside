@@ -53,8 +53,8 @@ test("the preview: below the cap a deposit is fully spent, above it part comes b
   const big = previewDeposit(MAINNET, 30_000_000_000n, cap, 10_000_000_000n);
   assert.equal(big.capBinds, true);
   assert.ok(big.refund > 0n && big.spent + big.refund <= 10_000_000_000n);
-  assert.ok(big.lamportsPerToken <= big.worstLamportsPerToken);
-  assert.ok(small.lamportsPerToken < big.lamportsPerToken);
+  assert.ok(big.lamportsPerMillion <= big.worstLamportsPerMillion);
+  assert.ok(small.lamportsPerMillion < big.lamportsPerMillion);
   // An empty window: the first deposit gets the whole fill.
   const first = previewDeposit(MAINNET, 0n, cap, 500_000_000n);
   assert.equal(first.tokens, quoteBuy(MAINNET, 500_000_000n).out);
