@@ -4,9 +4,9 @@
  * Old form still works: `--market 1 --mark-bot` is `--sources 1:hl:SOL`; `--market 1` alone keeps the market but posts no marks.
  * Prices: Hyperliquid mids (HL_API_URL overrides the endpoint; https, or http on localhost) and the paper service (ZK_PAPER_URL, default http://social:8791).
  * Pyth-priced markets are listed as `N:pyth:<feed id>` (0x and 64 hex digits, checked against the market's own feed): nothing is posted for them; the
- * keeper reads each one's Pyth feed account and passes it to every instruction that needs a price. With PYTH_API_KEY
- * (HERMES_URL overrides the endpoint) it also pushes a fresh update when the feed is over 30 s old or a request is waiting for a newer price;
- * without one it relies on Pyth's own sponsored updates.
+ * keeper reads each one's Pyth feed account and passes it to every instruction that needs a price. Pyth markets need PYTH_API_KEY (HERMES_URL
+ * overrides the endpoint): the keeper refuses to start without it, and pushes a fresh update when the feed is over 15 s old or a request is
+ * waiting for a newer price, since fills and forfeits take a price at most 30 s old.
  * The tester faucet is NOT served here: it runs as its own process (faucet-cli.ts, compose service `zk-faucet`), so the public faucet endpoint
  * never shares a process with this key, the market authority. `--faucet` / ZK_FAUCET=1 are accepted and only logged (an older zk.env keeps working).
  * Logs actions with short account ids only. The keypair is read once and never printed.
@@ -18,7 +18,7 @@ import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction } from "@solana/spl-token";
 import { zkProgram } from "./program.js";
-import { KeeperBackoff, KeeperUsdcAccounts, loadKeeperKeypair, MultiMarkBot, PythFeedPusher, defaultFeeds, fetchMarkets, afterMarksPosted, chainClock, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
+import { KeeperBackoff, KeeperUsdcAccounts, loadKeeperKeypair, MultiMarkBot, PythFeedPusher, defaultFeeds, fetchMarkets, afterMarksPosted, chainClock, pythKeyProblem, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
 import { hermesFeedPoster } from "./pythpush.js";
 
 function parse(argv: string[]) {
@@ -51,6 +51,8 @@ async function main() {
   const log = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
 
   const first = await fetchMarkets(conn, program, marketIds);
+  const keyProblem = pythKeyProblem(sources, first.markets, process.env.PYTH_API_KEY);
+  if (keyProblem) throw new Error(keyProblem);
   for (const id of first.missing) log(`market ${id}: not found on chain yet (skipped until it exists)`);
   // The keeper's reward account of each market's mint: made for the markets found now, and for any market that appears later (checked every pass).
   const rewards = new KeeperUsdcAccounts({
@@ -85,7 +87,7 @@ async function main() {
       let posted = bot ? (await bot.tick(scan.markets)).posted.length > 0 : false;
       const hasPyth = [...scan.markets.values()].some((m) => m.priceSource?.kind === "pyth");
       if (pusher) { if ((await pusher.tick(scan)).length) posted = true; }
-      else if (hasPyth && !warned.has("pythkey")) { warned.add("pythkey"); log("pyth: PYTH_API_KEY not set, so Pyth markets wait for Pyth's own sponsored updates"); }
+      else if (hasPyth && !warned.has("pythkey")) { warned.add("pythkey"); log("pyth: a market turned Pyth-priced after startup and PYTH_API_KEY is not set: its fills and forfeits will stall; set the key and restart"); }
       if (posted) {
         // The marks (or Pyth updates) just posted, for the plan (one getMultipleAccountsInfo, no second scan), with a slot read after them.
         scan = await afterMarksPosted(scan, () => fetchMarkets(conn, program, marketIds), () => chainClock(conn));

@@ -405,7 +405,7 @@ test("reward accounts: a failed create is logged once, tried once per pass for i
 
 // ---- Pyth-priced markets ------------------------------------------------------------------------------------------------------------
 import { pythQ64, pythFeedAccount, readPythMark, feedIdHex, PYTH_RECEIVER } from "../dist/zk/pythmark.js";
-import { marketView, priceAccounts, withPythMarks, feedsNeedingPush, PythFeedPusher, sourceMismatch, PYTH_PUSH_MIN_INTERVAL_MS } from "../dist/zk/keeper.js";
+import { marketView, priceAccounts, withPythMarks, feedsNeedingPush, PythFeedPusher, sourceMismatch, PYTH_PUSH_MIN_INTERVAL_MS, pythKeyProblem } from "../dist/zk/keeper.js";
 import { parseSources } from "../dist/zk/sources.js";
 
 const SOL_FEED = Buffer.from("ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d", "hex");
@@ -517,11 +517,12 @@ test("pyth: a price published over 120 s ago (or over 5 s ahead) blocks every pr
   assert.deepEqual(forAcct(s([dead], 1_000_100 - 121), dead), ["fillOpen"]);
 });
 
-test("pyth: feeds are pushed when missing, older than 30 s, or a request past its delay waits for a newer price", () => {
+test("pyth: feeds are pushed when missing, older than 15 s, or a request past its delay waits for a newer price", () => {
   const scan = (m, accounts = []) => ({ slot: 10_000, now: 1_000_100, markets: new Map([[5, m]]), accounts: new Map([[5, accounts]]) });
   const hex = feedIdHex(SOL_FEED);
   assert.deepEqual(feedsNeedingPush(scan(pythView())), [], "fresh, nothing waiting");
-  assert.deepEqual(feedsNeedingPush(scan(pythView({ publish: 1_000_069 }))), [hex], "31 s old");
+  assert.deepEqual(feedsNeedingPush(scan(pythView({ publish: 1_000_084 }))), [hex], "16 s old");
+  assert.deepEqual(feedsNeedingPush(scan(pythView({ publish: 1_000_085 }))), [], "15 s old");
   assert.deepEqual(feedsNeedingPush(scan(pythView({ verification: 0 }))), [hex], "refused");
   const raw = marketView(rawMarket({ pyth: [Array.from(SOL_FEED)] }));
   assert.deepEqual(feedsNeedingPush(scan(withPythMarks(new Map([[5, raw]]), new Map()).get(5))), [hex], "missing");
@@ -578,6 +579,35 @@ test("pyth: sources take id:pyth:FEED_ID, and a market configured with another f
   assert.equal(sourceMismatch({ kind: "hl", coin: "SOL" }, m), null);
   assert.match(sourceMismatch({ kind: "pyth", feedId: feedIdHex(BTC_FEED) }, m), /another Pyth feed/);
   assert.match(sourceMismatch({ kind: "pyth", feedId: hex }, marketView(rawMarket({ authority: {} }))), /not/);
+});
+
+test("pyth: fills and forfeits wait for a price published in the last 30 s; observations still take up to 120 s", () => {
+  const m = pythView();
+  const s = (accounts, markTs) => st({ market: m, mark: m.markQ64, markSlot: m.markSlot, markTs, accounts });
+  const open = acct("PendingOpen", { requestSlot: 9_900, closedTs: 1_000_000 });
+  const close = acct("PendingClose", { requestSlot: 9_900, closedTs: 1_000_000 });
+  const forfeiting = acct("Open", { lo: 151n * Q, outOfRangeSince: 9_600, oorPriceSlot: 9_950 });
+  for (const a of [open, close]) {
+    assert.deepEqual(forAcct(s([a], 1_000_100 - 30), a), [a.status === "PendingOpen" ? "fillOpen" : "fillClose"], "30 s old fills");
+  }
+  assert.deepEqual(forAcct(s([forfeiting], 1_000_100 - 30), forfeiting), ["forfeit"]);
+  assert.deepEqual(forAcct(s([open], 1_000_100 - 31), open), [], "31 s old: wait for a push");
+  assert.deepEqual(forAcct(s([close], 1_000_100 - 31), close), ["observe"], "no close fill yet; it is out of range, so its clock starts");
+  assert.notDeepEqual(forAcct(s([forfeiting], 1_000_100 - 31), forfeiting), ["forfeit"]);
+  const watching = acct("Open", { lo: 151n * Q });
+  assert.deepEqual(forAcct(s([watching], 1_000_100 - 60), watching), ["observe"], "60 s old still starts a clock");
+});
+
+test("pyth: the keeper will not start for a Pyth market without PYTH_API_KEY", () => {
+  const hl = new Map([[1, { kind: "hl", coin: "SOL" }]]);
+  const py = new Map([[1, { kind: "hl", coin: "SOL" }], [5, { kind: "pyth", feedId: feedIdHex(SOL_FEED) }]]);
+  assert.equal(pythKeyProblem(hl, new Map(), undefined), null, "no Pyth market: no key needed");
+  assert.match(pythKeyProblem(py, new Map(), undefined), /PYTH_API_KEY is required: market 5 is Pyth-priced/);
+  assert.match(pythKeyProblem(py, new Map(), "  "), /PYTH_API_KEY is required/, "blank counts as unset");
+  assert.equal(pythKeyProblem(py, new Map(), "k"), null);
+  // a market that is Pyth-priced on chain counts even when its source says otherwise
+  assert.match(pythKeyProblem(hl, new Map([[5, pythView()]]), undefined), /market 5 is/);
+  assert.match(pythKeyProblem(py, new Map([[7, { ...pythView(), id: 7 }]]), ""), /markets 5,7 are/);
 });
 
 test("forEachLimited: starts items in order, never more than the limit at once, and runs them all", async () => {

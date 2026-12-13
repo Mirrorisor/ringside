@@ -258,3 +258,28 @@ async fn pyth_fill_past_the_deadline_refunds_when_the_feed_has_no_usable_price()
     assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
     assert_eq!((m.liable_accounts, m.open_accounts, m.insurance), (0, 0, 0));
 }
+
+/// Fills take only a price published in the last 30 s (requests still take up to 120 s), so whoever fills has little choice among
+/// recent updates to post.
+#[tokio::test]
+async fn pyth_fill_needs_a_price_published_in_the_last_30_seconds() {
+    let mut env = setup().await;
+    env.init_pyth_market().await;
+    env.post(T0).await;
+    let f = open_fixture("open_long_ok");
+    let o = env.owner.insecure_clone();
+    let ix = priced(env.request_ix(1, &f, TIER), feed_key());
+    env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await.unwrap();
+
+    // Published after the request but 31 s before the fill: the keeper is told to retry.
+    env.step(10, T0 + 40).await;
+    env.post(T0 + 9).await;
+    fails_with(env.send(&[priced(env.fill_ix(1), feed_key())], &[]).await, ZkError::StaleMark);
+    assert_eq!(env.account(1).await.status, Status::PendingOpen);
+
+    // 30 s old: fills.
+    env.step(1, T0 + 40).await;
+    env.post(T0 + 10).await;
+    env.send(&[priced(env.fill_ix(1), feed_key())], &[]).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Open);
+}

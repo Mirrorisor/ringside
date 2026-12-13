@@ -27,7 +27,7 @@ import {
 import type { ZkProgram } from "./program.js";
 import { usdToMarkQ64, parseSources, paperUsd, hlMids as fetchHlMids, fetchPaperMarkets } from "./sources.js";
 import type { MarketSource, PaperRow } from "./sources.js";
-import { pythFeedAccount, readPythMark, pythFresh, feedIdHex } from "./pythmark.js";
+import { pythFeedAccount, readPythMark, pythFresh, feedIdHex, PYTH_FILL_MAX_AGE_SECS } from "./pythmark.js";
 
 /** Reads the keeper's keypair file. A bad file gets a generic message: the parser's own text can quote the file's contents, which are a secret. */
 export function loadKeeperKeypair(path: string): Keypair {
@@ -96,6 +96,8 @@ export function planActions(s: PlanState): Action[] {
   // The program's `current_mark` errors on a mark older than max_mark_age_slots or from the future, or outside [1, 2^96).
   // A Pyth price must also have been published at most 120 s before the chain's time.
   const markFresh = mark >= 1n && mark < 1n << 96n && slot >= markSlot && slot - markSlot <= maxAge && (markTs === undefined || pythFresh(markTs, now));
+  // Fills and forfeits take a Pyth price only up to PYTH_FILL_MAX_AGE_SECS old (the program's fill_mark); observations take it up to 120 s.
+  const fillFresh = markFresh && (markTs === undefined || now - markTs <= PYTH_FILL_MAX_AGE_SECS);
   // A fill needs a price observed after the request: a later slot and, for Pyth, published after the request's time (held in closed_ts while pending).
   const newer = (a: ZkAccountView) => markSlot > a.requestSlot && (markTs === undefined || markTs > a.closedTs);
 
@@ -107,7 +109,7 @@ export function planActions(s: PlanState): Action[] {
         const earliest = a.requestSlot + m.fillDelaySlots;
         if (slot < earliest) break;
         const deadline = earliest + maxAge * 4;
-        if ((markFresh && newer(a)) || slot >= deadline) out.push({ kind: "fillOpen", account: a.address });
+        if ((fillFresh && newer(a)) || slot >= deadline) out.push({ kind: "fillOpen", account: a.address });
         break;
       }
       case "Closed":
@@ -119,7 +121,7 @@ export function planActions(s: PlanState): Action[] {
       case "PendingClose":
       case "Open": {
         if (!markFresh) break;
-        if (a.status === "PendingClose" && slot >= a.requestSlot + m.fillDelaySlots && newer(a)) {
+        if (a.status === "PendingClose" && fillFresh && slot >= a.requestSlot + m.fillDelaySlots && newer(a)) {
           out.push({ kind: "fillClose", account: a.address });
           break;
         }
@@ -127,7 +129,7 @@ export function planActions(s: PlanState): Action[] {
         const lastObs = Math.max(0, markSlot - a.oorPriceSlot);
         if (oor) {
           const graceElapsed = a.outOfRangeSince !== 0 && slot - a.outOfRangeSince >= a.graceSlots;
-          if (graceElapsed && lastObs <= maxAge) out.push({ kind: "forfeit", account: a.address });
+          if (graceElapsed && lastObs <= maxAge && fillFresh) out.push({ kind: "forfeit", account: a.address });
           // Every new price slot is observed while the clock runs: the program restarts the clock when two observed prices are more than
           // max_mark_age_slots apart, and prices do not come at even intervals, so skipping one (as "every maxAge/2" did) can let the
           // next one land too late and restart a grace period that was really continuous.
@@ -566,8 +568,9 @@ export async function runPass(conn: Connection, program: ZkProgram, scan: ZkScan
 }
 
 // ---- fresh Pyth updates for Pyth markets -----------------------------------------------------------------------------------------
-/** Push a feed when its price is older than this (the program allows 120 s; this leaves room for the transactions to land). */
-export const PYTH_PUSH_AFTER_SECS = 30;
+/** Push a feed when its price is older than this: fills and forfeits take a price up to PYTH_FILL_MAX_AGE_SECS (30 s) old, and this leaves
+ * room for the push and then the fills to land. */
+export const PYTH_PUSH_AFTER_SECS = 15;
 /** At most one push per feed this often, whatever the plan wants. */
 export const PYTH_PUSH_MIN_INTERVAL_MS = 10_000;
 
@@ -762,3 +765,17 @@ export function makeMarkBot(conn: Connection, program: ZkProgram, marketId: numb
 }
 
 export { accountPda };
+
+/**
+ * Why the keeper must not start, or null. Pyth-priced markets need PYTH_API_KEY: without it the keeper can only wait for Pyth's own sponsored
+ * updates, which come too seldom for fills and forfeits (they take a price at most 30 s old), so requests and liquidations would stall.
+ */
+export function pythKeyProblem(sources: Map<number, MarketSource>, markets: Map<number, ZkMarketView>, apiKey: string | undefined): string | null {
+  if (apiKey?.trim()) return null;
+  const ids = new Set<number>();
+  for (const [id, s] of sources) if (s.kind === "pyth") ids.add(id);
+  for (const [id, m] of markets) if (m.priceSource?.kind === "pyth") ids.add(id);
+  if (!ids.size) return null;
+  const list = [...ids].sort((a, b) => a - b).join(",");
+  return `PYTH_API_KEY is required: market${ids.size === 1 ? "" : "s"} ${list} ${ids.size === 1 ? "is" : "are"} Pyth-priced (set it in deploy/zk.env)`;
+}
