@@ -257,8 +257,8 @@
         "Opens at the current mark if it is inside the proven band and range and the parameters are",
         "unchanged; otherwise refunds the full escrow and marks `Done`. After the window (with a usable",
         "price) the position is not opened: the collateral is refunded and the open fee goes to insurance,",
-        "so a request is not a free option on the entry time. A stale or not-newer price keeps returning",
-        "the full tier once the stale deadline passes."
+        "so a request is not a free option on the entry time. A stale, not-newer or (on Pyth) unusable price",
+        "returns the full tier once the stale deadline passes. The owner's token account is only read for a refund."
       ],
       "discriminator": [
         164,
