@@ -9,7 +9,7 @@ import { Connection, PublicKey, Transaction, type TransactionInstruction } from 
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import {
   signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openMemo, sealShare, openShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  payout, rangeAround, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, type ZkProgram, type ProverFiles, type Circuit,
+  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
@@ -303,7 +303,10 @@ async function doRefresh(account: string, manual: boolean) {
     if (Object.keys(a.status)[0] !== "open") throw new Error("This position is no longer open.");
     const { posSecret, salt } = await positionSecrets(keys!.masterSecret, pk);
     const range = rangeAround(m.view.markQ64, pos.widthBps); // same width as at open: no user-chosen skew
-    const iProof = m.view.fundingIndex;
+    // The index the chain will hold when the refresh lands, not the stored one: with funding on and no crank for a while the stored index can
+    // be further behind than the refresh slack, and the refresh would fail until the range expired. Projected to a few seconds before the
+    // chain time read (local time stands in when the node has none), so it never runs ahead of the program's own accrual.
+    const iProof = accruedFundingIndex(big(m.raw.fundingIndex), Number(m.raw.lastFundingTs), big(m.raw.ratePerHour), big(m.raw.maxRatePerHour), m.now - 10);
     const fmax = fmaxFor(big(m.raw.maxRatePerHour), big(a.rangeLifetimeSecs), big(a.refreshSlackSecs));
     const w = await refreshWitness({
       posSecret, salt, side: pos.side, N: pos.N, C: big(a.collateral), account: pk, owner, seq: big(a.seq), paramsVersion: BigInt(a.paramsVersion),
