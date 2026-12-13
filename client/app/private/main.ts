@@ -25,10 +25,13 @@ import { createFaucetClient, FaucetClientError } from "../../src/zk/page/faucet"
 // Passkey keys (passkey plan PRs 6 and 7): set-up, unlock and the card's pure state.
 import {
   keyringPda, decodeKeyring, initKeyringIx, checkPasskeySite, startSetup, enrollPasskey, confirmRecoveryCode, finishSetup, wipeSetup, unlockOrder,
-  unlockWithPasskey, unlockWithRecoveryCode, lock, recordUse, passkeyEnvelopeId, findKeySet, legacySeed, openShareAny, PasskeyError, SetupError, UnlockError, SETUP_ERROR_COPY, MEMO_KEY_V1,
+  unlockWithPasskey, unlockWithRecoveryCode, lock, recordUse, passkeyEnvelopeId, findKeySet, legacySeed, openShareAny,
+  addPasskey, startNewRecoveryCode, confirmNewRecoveryCode, newRecoveryEnvelope, checkRemoval, dropPrevious, readLastUse,
+  putKeyringEnvelopeIx, removeKeyringEnvelopeIx, setKeyringSecretsIx, ENVELOPE_KIND_BYTE, UNLOCK_ERROR_COPY, type NewCodeDraft, type EnvelopeKind, PasskeyError, SetupError, UnlockError, SETUP_ERROR_COPY, MEMO_KEY_V1,
   type KeyringAccount, type SetupDraft, type SetupResult, type Unlocked, type MemoKeyVersion, type StorageLike, type MemoKey, type ZkKeys,
 } from "../../src/zk/index";
 import { initialKeyringPanel, reduceKeyring, walletSignInAllowed, type KeyringEvent, type KeyringPanel } from "../../src/zk/page/keyring";
+import { listWaysIn, idFromHex, reduceManage, initialManage, MANAGE_COPY, type ManageEvent, type ManagePanel, type WayIn } from "../../src/zk/page/manage";
 
 const CLUSTER = "devnet" as const;
 const CHAIN = "solana:devnet";
@@ -111,9 +114,24 @@ let setupResult: SetupResult | null = null;
 let unlocked: Unlocked | null = null;
 const kdispatch = (e: KeyringEvent) => { keyringPanel = reduceKeyring(keyringPanel, e); paint(); };
 /** What the view needs: the card's state, and the recovery code only while the set-up shows it. */
-function keyringView(): { panel: KeyringPanel; code: string | null } {
+// Managing ways in, once the keyring is open in this tab. A new recovery code (memory only) and its sealed envelope, kept so a retried save sends the same bytes.
+let manage: ManagePanel = initialManage;
+let newCode: NewCodeDraft | null = null;
+let newCodeEnvelope: Uint8Array | null = null;
+const mdispatch = (e: ManageEvent) => { manage = reduceManage(manage, e); paint(); };
+/** Positions this wallet still has on the key from wallet sign-in (any status: a closed one still needs it to settle). */
+const oldKeyCount = () => state.positions.filter((p) => p.oldKey).length;
+function keyringView(): { panel: KeyringPanel; code: string | null; manage: { panel: ManagePanel; ways: WayIn[]; canDropOld: boolean; code: string | null } | null } {
   const showing = keyringPanel.mode === "setup" && keyringPanel.setup.step === "show-code";
-  return { panel: keyringPanel, code: showing && setupDraft ? setupDraft.recovery.code : null };
+  const open = keyringPanel.mode === "unlocked" || (keyringPanel.mode === "setup" && keyringPanel.setup.step === "done");
+  const used = storage();
+  const m = open && unlocked && keyringData && external ? {
+    panel: manage,
+    ways: listWaysIn(keyringData.envelopes, used ? readLastUse(used, kctx()) : {}),
+    canDropOld: unlocked.payload.prev !== null && state.step === "ready" && oldKeyCount() === 0,
+    code: manage.view === "new-code" && manage.step === "show" && newCode ? newCode.code : null,
+  } : null;
+  return { panel: keyringPanel, code: showing && setupDraft ? setupDraft.recovery.code : null, manage: m };
 }
 
 let connection: Connection | null = null;
@@ -687,6 +705,11 @@ async function setupSave() {
     dropLegacy();
     const used = storage();
     if (used && draft.passkey) recordUse(used, kctx(), { kind: "passkey", id: passkeyEnvelopeId(draft.passkey.rawId) }, Date.now());
+    // Read the saved keyring back and open it with the code still in memory, so ways in can be managed right away.
+    try {
+      keyringData = await readKeyring();
+      if (keyringData) unlocked = unlockWithRecoveryCode(kctx(), keyringData, draft.recovery.code);
+    } catch { /* managing waits for the next unlock */ }
     wipeSetup(draft);
     setupDraft = null; setupResult = null;
     kdispatch({ type: "setup", action: { type: "saved" } });
@@ -701,6 +724,102 @@ function setupCancel() {
   if (setupDraft) wipeSetup(setupDraft);
   setupDraft = null; setupResult = null;
   kdispatch({ type: "setup-cancel" });
+}
+
+/** The wallet's keyring account as it is on chain now, or null. */
+async function readKeyring(): Promise<KeyringAccount | null> {
+  const info = await chainSetup().connection.getAccountInfo(keyringPda(programId!, external!.owner), "confirmed");
+  if (!info || !info.owner.equals(programId!)) return null;
+  const k = decodeKeyring(new Uint8Array(info.data), keyringDisc);
+  if (!k.owner.equals(external!.owner)) throw new Error("This keyring belongs to another wallet.");
+  return k;
+}
+
+// ---- managing ways in (each change is one transaction the wallet signs) ----------------------------------------------------
+const canManage = () => !!(unlocked && keyringData && external && programId) && !manage.busy;
+
+async function manageAddPasskey() {
+  if (!canManage() || manage.view !== "list") return;
+  mdispatch({ type: "busy", label: MANAGE_COPY.addPasskeyBusy });
+  try {
+    const { envelope, replaces } = await addPasskey(kctx(), keyringData!, unlocked!, { rpId, userAgent: navigator.userAgent });
+    mdispatch({ type: "relabel", label: MANAGE_COPY.signing });
+    await send(await putKeyringEnvelopeIx(chainSetup().program, { owner: external!.owner, envelope }));
+    keyringData = (await readKeyring()) ?? keyringData;
+    mdispatch({ type: "done", notice: replaces ? MANAGE_COPY.replaced : MANAGE_COPY.added });
+  } catch (e) { mdispatch({ type: "failed", message: keyMsg(e) }); }
+}
+
+function manageNewCode() {
+  if (!canManage() || manage.view !== "list") return;
+  wipeNewCode();
+  newCode = startNewRecoveryCode();
+  mdispatch({ type: "new-code", typeBackGroup: newCode.typeBackGroup });
+}
+function wipeNewCode() { newCode?.secret.fill(0); newCode = null; newCodeEnvelope = null; }
+
+/** Checks the four typed characters, then has the wallet sign the new recovery envelope into the keyring. */
+async function manageSaveCode(typed: string) {
+  if (!canManage() || manage.view !== "new-code" || manage.step !== "type-back" || !newCode) return;
+  if (!newCodeEnvelope) {
+    if (!confirmNewRecoveryCode(newCode, typed).ok) { mdispatch({ type: "failed", message: SETUP_ERROR_COPY["type-back"] }); return; }
+    try { newCodeEnvelope = newRecoveryEnvelope(kctx(), keyringData!, unlocked!, newCode); }
+    catch (e) { mdispatch({ type: "failed", message: keyMsg(e) }); return; }
+  }
+  mdispatch({ type: "busy", label: MANAGE_COPY.signing });
+  try {
+    await send(await putKeyringEnvelopeIx(chainSetup().program, { owner: external!.owner, envelope: newCodeEnvelope }));
+    keyringData = (await readKeyring()) ?? keyringData;
+    wipeNewCode();
+    mdispatch({ type: "done", notice: MANAGE_COPY.codeReplaced });
+  } catch (e) { mdispatch({ type: "failed", message: keyMsg(e) }); }
+}
+
+function manageAskRemove(kind: EnvelopeKind, idHex: string) {
+  if (!canManage() || manage.view !== "list") return;
+  try {
+    const c = checkRemoval(keyringData!, kind, idFromHex(idHex));
+    if (!c.ok) { mdispatch({ type: "failed", message: UNLOCK_ERROR_COPY[c.code] }); return; }
+    mdispatch({ type: "ask-remove", kind, idHex, warn: c.warn });
+  } catch (e) { mdispatch({ type: "failed", message: keyMsg(e) }); }
+}
+
+/** Called only by the in-page confirm button. Checks the removal again against the keyring as read now. */
+async function manageRemove() {
+  if (!canManage() || manage.view !== "list" || !manage.confirm) return;
+  const { kind, idHex } = manage.confirm;
+  mdispatch({ type: "busy", label: MANAGE_COPY.signing });
+  try {
+    keyringData = (await readKeyring()) ?? keyringData;
+    const id = idFromHex(idHex);
+    const c = checkRemoval(keyringData!, kind, id);
+    if (!c.ok) { mdispatch({ type: "failed", message: UNLOCK_ERROR_COPY[c.code] }); return; }
+    await send(await removeKeyringEnvelopeIx(chainSetup().program, { owner: external!.owner, kind: ENVELOPE_KIND_BYTE[kind], id }));
+    keyringData = (await readKeyring()) ?? keyringData;
+    mdispatch({ type: "done", notice: MANAGE_COPY.removed });
+  } catch (e) { mdispatch({ type: "failed", message: keyMsg(e) }); }
+}
+
+/** Drops the wallet sign-in key from the keyring once no position of this wallet uses it. */
+async function manageDropOld() {
+  if (!canManage() || manage.view !== "list" || state.step !== "ready") return;
+  mdispatch({ type: "busy", label: MANAGE_COPY.signing });
+  try {
+    keyringData = (await readKeyring()) ?? keyringData;
+    const out = dropPrevious(kctx(), keyringData!, unlocked!, oldKeyCount());
+    await send(await setKeyringSecretsIx(chainSetup().program, { owner: external!.owner, expectedVersion: out.expectedVersion, secrets: out.secrets }));
+    unlocked!.payload.prev?.secret.fill(0);
+    unlocked!.payload = out.payload;
+    keySets = keySets.slice(0, 1);
+    keyringData = (await readKeyring()) ?? keyringData;
+    mdispatch({ type: "done", notice: MANAGE_COPY.droppedOld });
+  } catch (e) { mdispatch({ type: "failed", message: keyMsg(e) }); }
+}
+
+function manageCancel() {
+  if (manage.busy) return;
+  wipeNewCode();
+  mdispatch({ type: "cancel" });
 }
 
 async function useUnlocked(u: Unlocked) {
@@ -745,7 +864,7 @@ function disconnect() {
   if (unlocked) lock(unlocked);
   if (setupDraft) wipeSetup(setupDraft);
   unlocked = null; setupDraft = null; setupResult = null; keyringData = null; memoVersion = MEMO_KEY_V1; keyringPanel = initialKeyringPanel;
-  dropLegacy(); keySets = []; keyFor.clear();
+  dropLegacy(); keySets = []; keyFor.clear(); wipeNewCode(); manage = initialManage;
   external = null; keys = null; program = null; connection = null; walletLabel = ""; viewKeyPublished = false;
   commitmentOk.clear(); fileCache.clear(); tried.clear();
   socialApi.signOut(); social = reduceSocial(social, { type: "reset" });
@@ -770,6 +889,15 @@ const handlers = {
     openCode: () => kdispatch({ type: "open-code" }),
     unlockCode: (text: string) => void unlockCode(text),
     retryCheck: () => void checkKeyring(),
+    manageAddPasskey: () => void manageAddPasskey(),
+    manageNewCode: () => manageNewCode(),
+    manageCodeSaved: () => mdispatch({ type: "code-saved" }),
+    manageBackToCode: () => mdispatch({ type: "back-to-code" }),
+    manageSaveCode: (text: string) => void manageSaveCode(text),
+    manageAskRemove: (kind: EnvelopeKind, idHex: string) => manageAskRemove(kind, idHex),
+    manageRemove: () => void manageRemove(),
+    manageCancel: () => manageCancel(),
+    manageDropOld: () => void manageDropOld(),
   },
   form: (patch: Partial<State["form"]>) => dispatch({ type: "form", patch }),
   open: () => void doOpen(),

@@ -5,6 +5,8 @@ import { isMemecoin, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
 import { KEYRING_COPY, walletSignInAllowed, type KeyringPanel } from "../../src/zk/page/keyring";
 import { GROUP_WORDS, SETUP_COPY } from "../../src/zk/setup";
+import { KIND_LABEL, MANAGE_COPY, lastUsedText, type ManagePanel, type WayIn } from "../../src/zk/page/manage";
+import type { EnvelopeKind } from "../../src/zk/keyring";
 
 type Child = Node | string | null | false | undefined;
 function h(tag: string, attrs: Record<string, unknown> | null, ...kids: Child[]): HTMLElement {
@@ -68,11 +70,26 @@ export interface Handlers {
     openCode(): void;
     unlockCode(text: string): void;
     retryCheck(): void;
+    manageAddPasskey(): void;
+    manageNewCode(): void;
+    manageCodeSaved(): void;
+    manageBackToCode(): void;
+    manageSaveCode(text: string): void;
+    manageAskRemove(kind: EnvelopeKind, idHex: string): void;
+    /** Only ever called from the in-page confirm button. */
+    manageRemove(): void;
+    manageCancel(): void;
+    manageDropOld(): void;
   };
 }
 
 /** The passkey card's state, and the recovery code only while set-up shows it. */
-export interface KeyringView { panel: KeyringPanel; code: string | null }
+export interface KeyringView {
+  panel: KeyringPanel;
+  code: string | null;
+  /** Present once the keyring is open in this tab. `code` is a new recovery code, only while it is shown. */
+  manage?: { panel: ManagePanel; ways: WayIn[]; canDropOld: boolean; code: string | null } | null;
+}
 
 /** What the social sections need beyond the page state. `enabled` is false when no social service is configured. */
 export interface SocialView { enabled: boolean; state: SocialState; coin: string }
@@ -120,7 +137,7 @@ export function mount(root: HTMLElement) {
         h("p", { class: "muted" }, COPY.admin)),
     ]);
 
-    paint("keyring", JSON.stringify(kr.panel) + "|" + (kr.code ?? "") + "|" + s.step, () => keyringCard(kr, hd), false);
+    paint("keyring", JSON.stringify([kr.panel, kr.code, kr.manage ?? null, s.step]), () => keyringCard(kr, hd), false);
 
     const signInShown = walletSignInAllowed(kr.panel);
     paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${walletLabel}|${signInShown}`, () => {
@@ -449,7 +466,7 @@ function keyringCard(kr: KeyringView, hd: Handlers): Node[] {
     if (p.canMove) return card(h("h2", null, "Passkey"), h("p", null, KEYRING_COPY.moveOffer), h("button", { onclick: k.move }, KEYRING_COPY.moveButton));
     return card(h("h2", null, "Passkey"), h("p", { class: "muted" }, KEYRING_COPY.hasPositions));
   }
-  if (p.mode === "unlocked") return [];
+  if (p.mode === "unlocked") return kr.manage ? manageCard(kr.manage, hd) : [];
   if (p.mode === "unlock") {
     if (!p.order.length) return card(h("h2", null, KEYRING_COPY.unlockTitle), err(p.error ?? KEYRING_COPY.noWays), h("button", { onclick: k.retryCheck }, "Try again"));
     let codeInput: HTMLInputElement | null = null;
@@ -487,5 +504,48 @@ function keyringCard(kr: KeyringView, hd: Handlers): Node[] {
     return card(h("h2", null, copy.title), h("p", null, copy.body),
       h("button", { class: "primary", onclick: k.save, disabled: st.busy }, st.busy ? "Waiting for your wallet…" : (copy.button ?? "Save")), err(st.error), cancel);
   }
-  return card(h("h2", null, copy.title), h("p", null, copy.body));
+  return [...card(h("h2", null, copy.title), h("p", null, copy.body)), ...(kr.manage ? manageCard(kr.manage, hd) : [])];
+}
+
+/** Ways in: list with last use, add a passkey, a new recovery code, remove (after an in-page confirmation), drop the old key. */
+function manageCard(m: NonNullable<KeyringView["manage"]>, hd: Handlers): Node[] {
+  const k = hd.keyring;
+  const p = m.panel;
+  const err = p.error ? h("p", { class: "err", role: "alert" }, p.error) : null;
+  const busy = p.busy ? h("p", { role: "status" }, h("b", null, p.busy)) : null;
+  if (p.view === "new-code") {
+    if (p.step === "show") {
+      return [h("section", { class: "card" }, h("h2", null, MANAGE_COPY.newCodeTitle), h("p", null, MANAGE_COPY.newCodeBody),
+        h("pre", { class: "code", "aria-label": "New recovery code" }, m.code ?? ""),
+        h("button", { class: "primary", onclick: k.manageCodeSaved }, MANAGE_COPY.newCodeSaved), err,
+        h("button", { class: "link", onclick: k.manageCancel }, MANAGE_COPY.cancel))];
+    }
+    let input: HTMLInputElement | null = null;
+    return [h("section", { class: "card" }, h("h2", null, MANAGE_COPY.newCodeTitle), h("p", null, MANAGE_COPY.newCodeCheck.replace("{group}", GROUP_WORDS[p.typeBackGroup])),
+      h("form", { onsubmit: (e: Event) => { e.preventDefault(); if (input) k.manageSaveCode(input.value); } },
+        h("label", null, KEYRING_COPY.typeBackLabel, " ", input = h("input", { autocomplete: "off", spellcheck: "false", autocapitalize: "characters", maxlength: "4", size: "6", disabled: p.busy !== null }) as HTMLInputElement),
+        " ", h("button", { type: "submit", class: "primary", disabled: p.busy !== null }, MANAGE_COPY.newCodeSave)),
+      busy, err,
+      p.busy ? null : h("button", { class: "link", onclick: k.manageBackToCode }, "Show the code again"),
+      p.busy ? null : h("button", { class: "link", onclick: k.manageCancel }, MANAGE_COPY.cancel))];
+  }
+  const now = Date.now();
+  const rows = m.ways.map((w) => {
+    const asking = p.confirm && p.confirm.kind === w.kind && p.confirm.idHex === w.idHex;
+    return h("li", null,
+      h("span", null, KIND_LABEL[w.kind]), " ", h("span", { class: "muted" }, lastUsedText(w.lastUsed, now)), " ",
+      asking
+        ? h("span", { role: "alert" }, h("span", null, p.confirm!.warn ? MANAGE_COPY.removeLastPasskey + " " : "", MANAGE_COPY.removeAsk), " ",
+            h("button", { class: "danger", onclick: k.manageRemove, disabled: p.busy !== null }, MANAGE_COPY.removeConfirm), " ",
+            h("button", { class: "link", onclick: k.manageCancel, disabled: p.busy !== null }, MANAGE_COPY.cancel))
+        : w.kind === "wallet" ? null : h("button", { class: "link", onclick: () => k.manageAskRemove(w.kind, w.idHex), disabled: p.busy !== null || p.confirm !== null }, MANAGE_COPY.remove));
+  });
+  return [h("section", { class: "card" }, h("h2", null, MANAGE_COPY.title), h("p", { class: "muted" }, MANAGE_COPY.body),
+    h("ul", { class: "plain" }, ...rows),
+    h("div", null,
+      h("button", { onclick: k.manageAddPasskey, disabled: p.busy !== null || p.confirm !== null }, MANAGE_COPY.addPasskey), " ",
+      h("button", { onclick: k.manageNewCode, disabled: p.busy !== null || p.confirm !== null }, MANAGE_COPY.newCode)),
+    m.canDropOld ? h("div", null, h("p", { class: "muted" }, MANAGE_COPY.dropOldBody),
+      h("button", { onclick: k.manageDropOld, disabled: p.busy !== null || p.confirm !== null }, MANAGE_COPY.dropOld)) : null,
+    busy, err, p.notice ? h("p", { role: "status" }, p.notice) : null)];
 }
