@@ -26,11 +26,22 @@ This code is public and **unaudited**. Treat it as a reference for review, not s
 | Graduation: curve sells out → keeper migrates to a Raydium CPMM pool at the curve's final price, LP burned → perp market moves to Tier 1 and prices from the pool | `graduation-devnet.ts`, plus buy/sell on Raydium and a perp round trip on a graduated token in the app |
 | SOL/USD from Pyth (sponsored feed, or the keeper's own verified update) | `graduation-devnet.ts` step 2 |
 
+## How a launch opens
+
+A token can open with an **opening batch** instead of a first-come race on the curve:
+
+1. **Window.** The creator picks a window when launching: 150, 300 or 750 slots (about 1, 2 or 5 minutes; the app's default is 2 minutes). The program also allows no window, which is the old instant opening. During the window nobody can buy or sell on the curve. Anyone can deposit SOL (`deposit_open`, at least 0.01 SOL on mainnet), and the creator's dev buy is a deposit too, at the same price as everyone.
+2. **Cross.** Once the window has ended, anyone can cross the batch (`cross_open`; the keeper does it, and the first claim does it if nobody has). The whole batch is one buy on the curve at one price, with the normal fees. Its fill is capped at 40% of the curve supply (the program accepts a cap of 10% to 40%), so the batch alone can't sell the curve out. When the cap binds, the SOL it didn't spend goes back to the depositors pro rata. With the 40% cap the batch's average price, fees included, is at most about 1.44 times the launch price.
+3. **Claims.** Each deposit claims its share of the tokens and of the unspent SOL (`claim_open`, permissionless, both floored). The tokens can only go to the depositor's own token account and the SOL and the deposit account's rent only to the depositor. The creator's share goes into the dev lock and stays locked for 7 days from the claim (`claim_open_dev`).
+4. **Market.** The curve opens for ordinary buys and sells at the cross. The perps program refuses a new market or an increase order on a token whose batch hasn't crossed.
+
+What this protects against, and what it doesn't, is in [docs/token-safety.md](docs/token-safety.md#the-opening-batch-on-ringside-launches).
+
 ## Layout
 
 | Path | What it is |
 | --- | --- |
-| `programs/ringside_launch` | Token creation, 800M-token constant-product bonding curve, TWAP accumulator, 7-day dev-buy lock, permissionless `migrate` into Raydium CPMM |
+| `programs/ringside_launch` | Token creation, opening batch (deposit window, one cross price, pro-rata claims), 800M-token constant-product bonding curve, TWAP accumulator, 7-day dev-buy lock, permissionless `migrate` into Raydium CPMM |
 | `programs/ringside_perps` | USDC vault, per-token markets, two-step orders, funding, liquidation, risk budget, ADL, `graduate_market` (pool TWAP pricing), `refresh_sol_price` (Pyth) |
 | `client/src/keeper.ts` | Fills orders, liquidates, cranks funding and the band, runs ADL, refreshes Pyth, migrates sold-out curves and graduates their markets, forfeits non-graduated creator fees after 30 days |
 | `client/src/relayer.ts` | Fee relayer: co-signs for trading accounts after policy checks and a simulated spend cap |
@@ -149,6 +160,8 @@ The backend for the social trading app lives in `client/src`. Build once with `c
 Receives Helius webhooks, stores trades, SOL transfers and launches in SQLite, and serves the feed, wallet stats, token risk flags and leaderboard. Payloads in Helius's enhanced-transaction format and in the newer parsed-events format are both parsed. Sponsor, relayer and fee wallets (`INDEXER_SPONSOR_ADDRESSES`) are never taken as the trader.
 
 Run: `HELIUS_WEBHOOK_SECRET=... node dist/indexer/main.js`. Routes: `POST /webhooks/helius`, `GET /feed`, `/wallet/:addr`, `/token/:mint/flags`, `/leaderboard`, `/health`.
+
+Opening batches: a deposit is stored as a buy with SOL and no tokens, and its claim as a buy with tokens and no SOL, both with `source` `RINGSIDE_LAUNCH_BATCH` (a creator's windowed dev buy is a deposit too). A batch buyer's cost basis is its whole deposit: the refund a claim pays back is not subtracted, so the cost basis is never below what the wallet really paid. A batch buy counts as two trades in trade counts. Launches keep their window (`launches.window_slots`, added to an older database on start). `/token/:mint/flags` leaves the batch out of snipers and bundles, gives `openingWindowSlots`, and for a windowed launch starts the snipe clock at the first open-market trade, because the market only opens at the cross.
 
 | Variable | Default | Required | Purpose |
 | --- | --- | --- | --- |
