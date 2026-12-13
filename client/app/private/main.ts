@@ -22,6 +22,13 @@ import { fallbackMarkets, loadMarketsInfo, marketOwnerOk, resolveMarketId } from
 import { pageMark, pagePriceSource, priceAccounts, priceRemaining, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError } from "../../src/zk/page/faucet";
+// Passkey keys (passkey plan PRs 6 and 7): set-up, unlock and the card's pure state.
+import {
+  keyringPda, decodeKeyring, initKeyringIx, checkPasskeySite, startSetup, enrollPasskey, confirmRecoveryCode, finishSetup, wipeSetup, unlockOrder,
+  unlockWithPasskey, unlockWithRecoveryCode, lock, recordUse, passkeyEnvelopeId, PasskeyError, SetupError, UnlockError, SETUP_ERROR_COPY, MEMO_KEY_V1,
+  type KeyringAccount, type SetupDraft, type SetupResult, type Unlocked, type MemoKeyVersion, type StorageLike,
+} from "../../src/zk/index";
+import { initialKeyringPanel, reduceKeyring, walletSignInAllowed, KEYRING_COPY, type KeyringEvent, type KeyringPanel } from "../../src/zk/page/keyring";
 
 const CLUSTER = "devnet" as const;
 const CHAIN = "solana:devnet";
@@ -63,7 +70,7 @@ let social: SocialState = initialSocial();
 const dispatch = (e: PageEvent) => { state = reduce(state, e); paint(); };
 const sdispatch = (e: SocialEvent) => { social = reduceSocial(social, e); paint(); };
 let faucet: FaucetView = { enabled: faucetBase !== "", remaining: null, busy: false, notice: null, error: null };
-const paint = () => render(state, handlers, walletLabel, { enabled: socialBase !== "" && configured, state: social, coin: currentCoin() }, faucet);
+const paint = () => render(state, handlers, walletLabel, { enabled: socialBase !== "" && configured, state: social, coin: currentCoin() }, faucet, keyringView());
 
 // ---- wallet (Wallet Standard, as in paperonly.ts / main.ts) -------------------------------------------------------------------
 type StdAccount = { address: string; publicKey: Uint8Array };
@@ -77,6 +84,28 @@ const usable = () => registered.filter((w) => "standard:connect" in w.features &
 let external: { wallet: StdWallet; account: StdAccount; owner: PublicKey } | null = null;
 // In-memory only. Lost on reload or disconnect; positions come back from the chain by signing in again.
 let keys: { masterSecret: bigint; memoKey: Uint8Array; viewSecret: Uint8Array } | null = null;
+// The memo key version `keys` writes and reads: v1 for wallet sign-in keys, v2 for keys from a passkey keyring (memo.ts).
+let memoVersion: MemoKeyVersion = MEMO_KEY_V1;
+
+// ---- passkey keys -------------------------------------------------------------------------------------------------------------
+// Off unless the build names the passkey domain (RP ID) and it covers this page's host. The domain is not chosen in code.
+// @ts-ignore Vite replaces this literal expression at build time
+const passkeySite = checkPasskeySite(((import.meta.env.VITE_ZK_PASSKEY_RP_ID ?? "") as string), location.hostname);
+const passkeysOn = passkeySite.ok && configured;
+const rpId = passkeySite.ok ? passkeySite.rpId : "";
+const keyringDisc = ((idl as { accounts?: { name: string; discriminator: number[] }[] }).accounts ?? []).find((a) => a.name === "ZkKeyring")?.discriminator;
+let keyringPanel: KeyringPanel = initialKeyringPanel;
+let keyringData: KeyringAccount | null = null;
+// Secrets, memory only: the set-up draft (until saved or cancelled), its sealed result (kept so a retried save sends the same bytes) and the opened keyring.
+let setupDraft: SetupDraft | null = null;
+let setupResult: SetupResult | null = null;
+let unlocked: Unlocked | null = null;
+const kdispatch = (e: KeyringEvent) => { keyringPanel = reduceKeyring(keyringPanel, e); paint(); };
+/** What the view needs: the card's state, and the recovery code only while the set-up shows it. */
+function keyringView(): { panel: KeyringPanel; code: string | null } {
+  const showing = keyringPanel.mode === "setup" && keyringPanel.setup.step === "show-code";
+  return { panel: keyringPanel, code: showing && setupDraft ? setupDraft.recovery.code : null };
+}
 
 let connection: Connection | null = null;
 let program: ZkProgram | null = null;
@@ -187,7 +216,7 @@ async function scan(): Promise<ScanEntry[]> {
       dispatch({ type: "add-markets", markets: [{ id: found, coin: `#${found}`, address: mk }] });
     }
     const chain = toChain(publicKey, account);
-    let memo = openMemo(keys!.memoKey, publicKey, Uint8Array.from(account.memo));
+    let memo = openMemo(keys!.memoKey, publicKey, Uint8Array.from(account.memo), memoVersion);
     if (memo) {
       const k = publicKey.toBase58();
       if (!commitmentOk.has(k)) {
@@ -273,7 +302,7 @@ async function doOpen() {
       bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.raw.maintBps), maxLev: BigInt(m.raw.maxLev), maxNotional: big(m.raw.maxNotional),
     });
     const cm = await commitment(posSecret, side, o.N, salt);
-    const memo = sealMemo(keys!.memoKey, account, { side, N: o.N, tierIndex, widthBps: o.widthBps });
+    const memo = sealMemo(keys!.memoKey, account, { side, N: o.N, tierIndex, widthBps: o.widthBps }, memoVersion);
     dispatch({ type: "busy", label: COPY_PROVING });
     const proof = await prove("open", w, await files("open"));
     // The band and range were built around the mark we read. The program accepts them after a small move (band_near, range_on_grid);
@@ -534,11 +563,12 @@ async function connect() {
     external = { wallet: w, account, owner: new PublicKey(account.publicKey) };
     walletLabel = w.name;
     dispatch({ type: "connected", address: account.address });
+    if (passkeysOn) void checkKeyring();
   } catch (e) { dispatch({ type: "disconnect" }); dispatch({ type: "error", message: msg(e) }); }
 }
 
 async function signIn() {
-  if (!external || !programId) return;
+  if (!external || !programId || !walletSignInAllowed(keyringPanel)) return;
   dispatch({ type: "signing" });
   try {
     const f = external.wallet.features["solana:signMessage"];
@@ -549,10 +579,136 @@ async function signIn() {
     const [{ signature: again }] = await f.signMessage({ account: external.account, message });
     if (!sameSignature(signature as Uint8Array, again as Uint8Array)) { keys = null; dispatch({ type: "unstable-wallet" }); return; }
     keys = await deriveKeys(signature as Uint8Array); // memory only: never stored, logged or sent
+    memoVersion = MEMO_KEY_V1;
     dispatch({ type: "keys-ready" });
     await readMarkets();
     dispatch({ type: "scanned", entries: await scan() });
   } catch (e) { keys = null; dispatch({ type: "connected", address: external.account.address }); dispatch({ type: "error", message: msg(e) }); }
+}
+
+// ---- passkey keys: check, set-up, unlock -------------------------------------------------------------------------------------
+const kctx = () => ({ program: programId!, cluster: CLUSTER, owner: external!.owner });
+const storage = (): StorageLike | null => { try { return window.localStorage; } catch { return null; } };
+const keyMsg = (e: unknown) => (e instanceof PasskeyError || e instanceof SetupError || e instanceof UnlockError ? e.message : msg(e));
+
+/** Reads the wallet's keyring account: unlock if there is one; otherwise offer set-up, but only to a wallet with no private positions yet. */
+async function checkKeyring() {
+  if (!external || !programId) return;
+  const owner = external.owner;
+  kdispatch({ type: "checking" });
+  try {
+    const { connection: conn, program: p } = chainSetup();
+    const info = await conn.getAccountInfo(keyringPda(programId, owner), "confirmed");
+    if (external?.owner !== owner) return;
+    if (info && info.owner.equals(programId)) {
+      const k = decodeKeyring(new Uint8Array(info.data), keyringDisc);
+      if (!k.owner.equals(owner)) throw new Error("This keyring belongs to another wallet.");
+      keyringData = k;
+      // The wallet-signature way in needs plan PR 9; until then only the passkey and the recovery code are offered.
+      kdispatch({ type: "has-keyring", order: unlockOrder(k.envelopes).filter((w) => w !== "wallet") });
+    } else {
+      const mine = await (p.account as any).zkAccount.all([{ memcmp: { offset: 8 + 32, bytes: owner.toBase58() } }]); // eslint-disable-line @typescript-eslint/no-explicit-any
+      if (external?.owner !== owner) return;
+      kdispatch({ type: "no-keyring", hasPositions: mine.length > 0 });
+    }
+  } catch (e) { kdispatch({ type: "check-failed", message: msg(e) }); }
+}
+
+async function setupBegin() {
+  if (!external || !programId || keyringPanel.mode !== "choose" || !keyringPanel.canSetUp) return;
+  setupDraft = startSetup(kctx());
+  setupResult = null;
+  kdispatch({ type: "setup-begin", typeBackGroup: setupDraft.typeBackGroup });
+  await setupPasskey();
+}
+
+async function setupPasskey() {
+  if (!setupDraft) return;
+  kdispatch({ type: "setup", action: { type: "start-passkey" } });
+  try {
+    await enrollPasskey(setupDraft, { rpId, userAgent: navigator.userAgent });
+    kdispatch({ type: "setup", action: { type: "passkey-ok" } });
+  } catch (e) { kdispatch({ type: "setup", action: { type: "failed", message: keyMsg(e) } }); }
+}
+
+function setupTypeBack(text: string) {
+  if (!setupDraft) return;
+  const r = confirmRecoveryCode(setupDraft, text);
+  if (r.ok) kdispatch({ type: "setup", action: { type: "typed-back-ok" } });
+  else kdispatch({ type: "setup", action: { type: "failed", message: SETUP_ERROR_COPY["type-back"] } });
+}
+
+/** True if the keyring on chain is the one this set-up sealed (a save whose confirmation was lost). */
+async function setupLanded(r: SetupResult): Promise<boolean> {
+  try {
+    const info = await chainSetup().connection.getAccountInfo(keyringPda(programId!, external!.owner), "confirmed");
+    if (!info) return false;
+    const k = decodeKeyring(new Uint8Array(info.data), keyringDisc);
+    return k.secrets.length === r.onChain.secrets.length && k.secrets.every((b, i) => b === r.onChain.secrets[i]);
+  } catch { return false; }
+}
+
+/** Seals the keyring, has the wallet sign init_keyring, then opens positions with the new keys. */
+async function setupSave() {
+  if (!setupDraft || !external || keyringPanel.mode !== "setup" || keyringPanel.setup.step !== "saving" || keyringPanel.setup.busy) return;
+  const draft = setupDraft;
+  kdispatch({ type: "setup", action: { type: "save" } });
+  try {
+    setupResult ??= finishSetup(draft);
+    const r = setupResult;
+    try {
+      await send(await initKeyringIx(chainSetup().program, { owner: external.owner, ...r.onChain }));
+    } catch (e) {
+      if (!(await setupLanded(r))) throw e;
+    }
+    keys = r.keys;
+    memoVersion = r.memo.keyVersion;
+    const used = storage();
+    if (used && draft.passkey) recordUse(used, kctx(), { kind: "passkey", id: passkeyEnvelopeId(draft.passkey.rawId) }, Date.now());
+    wipeSetup(draft);
+    setupDraft = null; setupResult = null;
+    kdispatch({ type: "setup", action: { type: "saved" } });
+    dispatch({ type: "keys-ready" });
+    await readMarkets();
+    dispatch({ type: "scanned", entries: await scan() });
+  } catch (e) { kdispatch({ type: "setup", action: { type: "failed", message: keyMsg(e) } }); }
+}
+
+function setupCancel() {
+  if (keyringPanel.mode !== "setup" || (keyringPanel.setup.step === "saving" && keyringPanel.setup.busy)) return;
+  if (setupDraft) wipeSetup(setupDraft);
+  setupDraft = null; setupResult = null;
+  kdispatch({ type: "setup-cancel" });
+}
+
+async function useUnlocked(u: Unlocked) {
+  // A keyring that also carries an older key (migration, or a change of key) needs per-position keys, which come with plan PR 8.
+  if (u.keySets.length > 1) { lock(u); kdispatch({ type: "unlock-failed", message: KEYRING_COPY.olderKey }); return; }
+  unlocked = u;
+  keys = u.keySets[0].keys;
+  memoVersion = u.keySets[0].memo.keyVersion;
+  const used = storage();
+  if (used) recordUse(used, kctx(), u, Date.now());
+  kdispatch({ type: "unlocked", via: u.kind });
+  dispatch({ type: "keys-ready" });
+  try {
+    await readMarkets();
+    dispatch({ type: "scanned", entries: await scan() });
+  } catch (e) { dispatch({ type: "error", message: msg(e) }); }
+}
+
+async function unlockPasskey() {
+  if (!keyringData || !external || keyringPanel.mode !== "unlock" || keyringPanel.busy) return;
+  kdispatch({ type: "unlock-busy", via: "passkey" });
+  try { await useUnlocked(await unlockWithPasskey(kctx(), keyringData, { rpId })); }
+  catch (e) { kdispatch({ type: "unlock-failed", message: keyMsg(e) }); }
+}
+
+async function unlockCode(text: string) {
+  if (!keyringData || !external || keyringPanel.mode !== "unlock" || keyringPanel.busy) return;
+  kdispatch({ type: "unlock-busy", via: "code" });
+  try { await useUnlocked(unlockWithRecoveryCode(kctx(), keyringData, text)); }
+  catch (e) { kdispatch({ type: "unlock-failed", message: keyMsg(e) }); }
 }
 
 /** Picks a market: the form, the feed and the open button follow it; positions of every market stay listed. */
@@ -563,6 +719,9 @@ function selectMarket(id: number) {
 }
 
 function disconnect() {
+  if (unlocked) lock(unlocked);
+  if (setupDraft) wipeSetup(setupDraft);
+  unlocked = null; setupDraft = null; setupResult = null; keyringData = null; memoVersion = MEMO_KEY_V1; keyringPanel = initialKeyringPanel;
   external = null; keys = null; program = null; connection = null; walletLabel = ""; viewKeyPublished = false;
   commitmentOk.clear(); fileCache.clear(); tried.clear();
   socialApi.signOut(); social = reduceSocial(social, { type: "reset" });
@@ -574,6 +733,19 @@ const handlers = {
   connect: () => void connect(),
   disconnect,
   signIn: () => void signIn(),
+  keyring: {
+    setup: () => void setupBegin(),
+    retryPasskey: () => void setupPasskey(),
+    codeSaved: () => kdispatch({ type: "setup", action: { type: "code-saved" } }),
+    backToCode: () => kdispatch({ type: "setup", action: { type: "back-to-code" } }),
+    typeBack: (text: string) => setupTypeBack(text),
+    save: () => void setupSave(),
+    cancel: () => setupCancel(),
+    unlockPasskey: () => void unlockPasskey(),
+    openCode: () => kdispatch({ type: "open-code" }),
+    unlockCode: (text: string) => void unlockCode(text),
+    retryCheck: () => void checkKeyring(),
+  },
   form: (patch: Partial<State["form"]>) => dispatch({ type: "form", patch }),
   open: () => void doOpen(),
   askConfirm: (kind: ConfirmKind, a: string) => dispatch({ type: "ask-confirm", kind, account: a }),

@@ -3,6 +3,8 @@ import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel } from "
 import { lateClaim, leverageCap, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
 import { isMemecoin, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
+import { KEYRING_COPY, walletSignInAllowed, type KeyringPanel } from "../../src/zk/page/keyring";
+import { GROUP_WORDS, SETUP_COPY } from "../../src/zk/setup";
 
 type Child = Node | string | null | false | undefined;
 function h(tag: string, attrs: Record<string, unknown> | null, ...kids: Child[]): HTMLElement {
@@ -51,7 +53,24 @@ export interface Handlers {
   postThesis(body: { coin: string; text: string; target?: number; invalidation?: number; account?: string; seal?: string }): void;
   /** Only from a sealed thesis's own button, once its position has closed. */
   proveThesis(id: number, account: string): void;
+  /** Passkey keys (off unless the build names a passkey domain). See src/zk/page/keyring.ts. */
+  keyring: {
+    setup(): void;
+    retryPasskey(): void;
+    codeSaved(): void;
+    backToCode(): void;
+    typeBack(text: string): void;
+    save(): void;
+    cancel(): void;
+    unlockPasskey(): void;
+    openCode(): void;
+    unlockCode(text: string): void;
+    retryCheck(): void;
+  };
 }
+
+/** The passkey card's state, and the recovery code only while set-up shows it. */
+export interface KeyringView { panel: KeyringPanel; code: string | null }
 
 /** What the social sections need beyond the page state. `enabled` is false when no social service is configured. */
 export interface SocialView { enabled: boolean; state: SocialState; coin: string }
@@ -77,7 +96,7 @@ export function mount(root: HTMLElement) {
     box.style.gap = "16px";
   };
 
-  return function render(s: State, hd: Handlers, walletLabel: string, soc: SocialView, fc: FaucetView) {
+  return function render(s: State, hd: Handlers, walletLabel: string, soc: SocialView, fc: FaucetView, kr: KeyringView = { panel: { mode: "off" }, code: null }) {
     // header wallet button
     const w = document.getElementById("wallet");
     if (w) {
@@ -99,11 +118,14 @@ export function mount(root: HTMLElement) {
         h("p", { class: "muted" }, COPY.admin)),
     ]);
 
-    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${walletLabel}`, () => {
+    paint("keyring", JSON.stringify(kr.panel) + "|" + (kr.code ?? "") + "|" + s.step, () => keyringCard(kr, hd), false);
+
+    const signInShown = walletSignInAllowed(kr.panel);
+    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${walletLabel}|${signInShown}`, () => {
       const out: Node[] = [];
       if (s.step === "unconfigured") out.push(h("section", { class: "card" }, h("h2", null, "Not configured"), h("p", null, COPY.notConfigured), s.missing.length ? h("p", { class: "muted" }, `Missing: ${s.missing.join(", ")}`) : null));
       else if (s.step === "disconnected" || s.step === "connecting") out.push(h("section", { class: "card" }, h("h2", null, "Connect"), h("p", null, "Connect a Solana wallet on devnet to see or open private positions."), walletLabel ? h("p", { class: "muted" }, walletLabel) : null));
-      else if (s.step === "needs-signin" || s.step === "signing") out.push(h("section", { class: "card" }, h("h2", null, "Unlock your positions"), h("p", null, COPY.signIn), h("p", { class: "muted" }, COPY.keysMemory),
+      else if ((s.step === "needs-signin" || s.step === "signing") && signInShown) out.push(h("section", { class: "card" }, h("h2", null, "Unlock your positions"), h("p", null, COPY.signIn), h("p", { class: "muted" }, COPY.keysMemory),
         h("button", { class: "primary", onclick: hd.signIn, disabled: s.step === "signing" }, s.step === "signing" ? "Waiting for your wallet…" : "Sign in")));
       else if (s.step === "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("h2", null, "This wallet can't hold private positions"), h("p", { class: "err" }, COPY.unstableWallet)));
       else if (s.step === "scanning") out.push(h("section", { class: "card" }, h("p", null, "Looking for your positions on chain…")));
@@ -407,4 +429,58 @@ function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialVi
     }
     return out;
   });
+}
+
+/** The passkey card: set-up for a new wallet, unlock for a wallet with a keyring. Nothing when the feature is off. */
+function keyringCard(kr: KeyringView, hd: Handlers): Node[] {
+  const p = kr.panel;
+  const k = hd.keyring;
+  const err = (e: string | null) => (e ? h("p", { class: "err", role: "alert" }, e) : null);
+  const card = (...kids: Child[]) => [h("section", { class: "card" }, ...kids)];
+  if (p.mode === "off") return [];
+  if (p.mode === "checking") return card(h("p", { class: "muted" }, KEYRING_COPY.checking));
+  if (p.mode === "choose") {
+    return card(h("h2", null, "Passkey"),
+      p.canSetUp ? h("p", null, KEYRING_COPY.offer) : h("p", { class: "muted" }, KEYRING_COPY.hasPositions),
+      p.canSetUp ? h("button", { onclick: k.setup }, KEYRING_COPY.offerButton) : null);
+  }
+  if (p.mode === "unlocked") return [];
+  if (p.mode === "unlock") {
+    if (!p.order.length) return card(h("h2", null, KEYRING_COPY.unlockTitle), err(p.error ?? KEYRING_COPY.noWays), h("button", { onclick: k.retryCheck }, "Try again"));
+    let codeInput: HTMLInputElement | null = null;
+    const code = p.codeOpen || !p.order.includes("passkey")
+      ? h("form", { onsubmit: (e: Event) => { e.preventDefault(); if (codeInput) k.unlockCode(codeInput.value); } },
+          h("label", null, KEYRING_COPY.codeLabel, " ", codeInput = h("input", { autocomplete: "off", spellcheck: "false", autocapitalize: "characters", disabled: p.busy !== null }) as HTMLInputElement),
+          " ", h("button", { type: "submit", disabled: p.busy !== null }, p.busy === "code" ? "Unlocking…" : KEYRING_COPY.codeButton))
+      : p.order.includes("recovery") ? h("button", { class: "link", onclick: k.openCode, disabled: p.busy !== null }, KEYRING_COPY.codeLink) : null;
+    return card(h("h2", null, KEYRING_COPY.unlockTitle), h("p", null, KEYRING_COPY.unlockBody),
+      p.order.includes("passkey") ? h("button", { class: "primary", onclick: k.unlockPasskey, disabled: p.busy !== null }, p.busy === "passkey" ? "Waiting for your passkey…" : KEYRING_COPY.passkeyButton) : null,
+      code, err(p.error));
+  }
+  // set-up
+  const st = p.setup;
+  const copy = SETUP_COPY[st.step];
+  const cancel = st.step !== "done" && !(st.step === "saving" && st.busy) ? h("button", { class: "link", onclick: k.cancel }, KEYRING_COPY.cancel) : null;
+  if (st.step === "intro" || st.step === "passkey") {
+    return card(h("h2", null, copy.title), h("p", null, copy.body),
+      h("button", { class: "primary", onclick: k.retryPasskey, disabled: st.busy }, st.busy ? "Waiting for your passkey…" : (copy.button ?? "Create passkey")), err(st.error), cancel);
+  }
+  if (st.step === "show-code") {
+    return card(h("h2", null, copy.title), h("p", null, copy.body),
+      h("pre", { class: "code", "aria-label": "Recovery code" }, kr.code ?? ""),
+      h("button", { class: "primary", onclick: k.codeSaved }, copy.button ?? "I've saved it"), err(st.error), cancel);
+  }
+  if (st.step === "type-back") {
+    let input: HTMLInputElement | null = null;
+    return card(h("h2", null, copy.title), h("p", null, copy.body.replace("{group}", GROUP_WORDS[p.typeBackGroup])),
+      h("form", { onsubmit: (e: Event) => { e.preventDefault(); if (input) k.typeBack(input.value); } },
+        h("label", null, KEYRING_COPY.typeBackLabel, " ", input = h("input", { autocomplete: "off", spellcheck: "false", autocapitalize: "characters", maxlength: "4", size: "6" }) as HTMLInputElement),
+        " ", h("button", { type: "submit", class: "primary" }, copy.button ?? "Check")),
+      h("button", { class: "link", onclick: k.backToCode }, "Show the code again"), err(st.error), cancel);
+  }
+  if (st.step === "saving") {
+    return card(h("h2", null, copy.title), h("p", null, copy.body),
+      h("button", { class: "primary", onclick: k.save, disabled: st.busy }, st.busy ? "Waiting for your wallet…" : (copy.button ?? "Save")), err(st.error), cancel);
+  }
+  return card(h("h2", null, copy.title), h("p", null, copy.body));
 }
