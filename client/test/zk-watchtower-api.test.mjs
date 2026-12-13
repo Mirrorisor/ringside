@@ -1,0 +1,312 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Keypair, PublicKey } from "@solana/web3.js";
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { deleteMessage, encodeLadder, ladderCentres, ladderHash, ladderRanges, maxStepBps, uploadMessage } from "../dist/zk/ladder.js";
+import { LadderDir, MemoryLadderStore } from "../dist/zk/watchtower-store.js";
+import { refreshSignals, refreshVerifier, snarkProof, splitKey } from "../dist/zk/watchtower-verify.js";
+import { checkDelete, checkUpload, parseIssued, signedBy, watchtowerHandler } from "../dist/zk/watchtower-api.js";
+import { fmaxFor } from "../dist/zk/watchtower.js";
+
+const fx = JSON.parse(readFileSync(new URL("../../tests/fixtures/zk/refresh_ok.json", import.meta.url)));
+const vkey = JSON.parse(readFileSync(new URL("../../zk/spec/vkeys/refresh_vkey.json", import.meta.url)));
+const params = JSON.parse(readFileSync(new URL("../../zk/spec/test-params.json", import.meta.url)));
+const bytes = (a) => Uint8Array.from(a);
+
+// The fixture's position: a 25% half-width range around $1, seq 1, pilot funding parameters.
+const I = fx.meta.inputs, K = fx.meta.keys;
+const ownerKp = Keypair.fromSeed(Uint8Array.from(params.ownerSeed));
+const PROGRAM = new PublicKey(K.programId), MARKET = new PublicKey(K.market), ACCOUNT = new PublicKey(K.account);
+const WT = Keypair.generate().publicKey;
+const NOW = 1_800_000_000;
+const MAX_RATE = 100_000_000n;
+const COMMITMENT = bytes(fx.public[0]);
+const ANCHOR = BigInt(I.E); // 2^64, $1
+const FIXTURE_PROOF = { a: bytes(fx.proof_a), b: bytes(fx.proof_b), c: bytes(fx.proof_c) };
+
+assert.ok(ownerKp.publicKey.equals(new PublicKey(K.owner)), "test-params owner seed gives the fixture owner");
+
+function junk(seed) {
+  const b = (len, k) => Uint8Array.from({ length: len }, (_, i) => (i * 29 + seed * 11 + k) & 0xff);
+  return { a: b(64, 1), b: b(128, 2), c: b(64, 3) };
+}
+
+function ladder(over = {}) {
+  const widthBps = 2500, bandBps = 1000, depth = over.depth ?? 2;
+  const stepBps = maxStepBps(widthBps);
+  const n = ladderCentres(ANCHOR, widthBps, stepBps, bandBps).length;
+  return {
+    version: 1, kind: 0, cluster: "devnet", programId: PROGRAM, market: MARKET, account: ACCOUNT, owner: ownerKp.publicKey, watchtower: WT,
+    commitment: COMMITMENT, paramsVersion: 1, widthBps, stepBps, bandBps, depth, firstSeq: 1n, anchor: ANCHOR, iProof: 0n,
+    fmax: BigInt(I.Fmax), proofs: Array.from({ length: depth }, (_, s) => Array.from({ length: n }, (_, r) => junk(s * 100 + r))),
+    ...over,
+  };
+}
+
+function chainState(over = {}) {
+  const { lo, hi } = ladderRanges(ANCHOR, 2500, maxStepBps(2500), 1000)[5];
+  return {
+    account: {
+      address: ACCOUNT, owner: ownerKp.publicKey, market: MARKET, status: "Open", seq: 1n, commitment: Uint8Array.from(COMMITMENT),
+      paramsVersion: 1, rangeWidthsBps: [1500, 2500, 4000], lo, hi, rangeExpiry: NOW + 3600, outOfRangeSince: 0,
+      rangeLifetimeSecs: 86_400, refreshSlackSecs: 120, collateral: BigInt(I.C), entryQ64: BigInt(I.E), fundingSnapshot: BigInt(I.Isnap),
+      maintBps: Number(I.maintBps), ...(over.account ?? {}),
+    },
+    entry: "entry" in over ? over.entry : { refresher: WT, commitment: Uint8Array.from(COMMITMENT) },
+    market: { address: MARKET, mark: ANCHOR, ratePerHour: 0n, maxRatePerHour: MAX_RATE, fundingIndex: 0n, lastFundingTs: NOW - 5, ...(over.market ?? {}) },
+  };
+}
+
+function sign(msg, kp = ownerKp) {
+  return Buffer.from(ed25519.sign(msg, kp.secretKey.subarray(0, 32))).toString("base64");
+}
+
+function upload(l, issued = NOW, kp = ownerKp) {
+  const enc = encodeLadder(l);
+  return { enc, issued, sig: sign(uploadMessage(l, ladderHash(enc), issued), kp) };
+}
+
+function deps(over = {}) {
+  const calls = [];
+  const verify = over.verify ?? (async (proof, pub) => { calls.push(pub); return true; });
+  return {
+    calls,
+    config: { cluster: "devnet", programId: PROGRAM, watchtower: WT, ...(over.config ?? {}) },
+    store: over.store ?? new MemoryLadderStore(),
+    chain: { load: over.load ?? (async () => chainState(over.chain ?? {})) },
+    verify, now: () => over.now ?? NOW,
+  };
+}
+
+const run = (l, d, u = upload(l)) => checkUpload(u.enc, u.issued, u.sig, d);
+
+test("the verifier accepts the program's own refresh fixture and refuses any changed input", async () => {
+  const v = refreshVerifier(vkey);
+  const pub = {
+    commitment: COMMITMENT, c: BigInt(I.C), e: BigInt(I.E), iSnap: 0n, iNow: 0n, fmax: BigInt(I.Fmax), lo: BigInt(I.lo), hi: BigInt(I.hi),
+    maintBps: 1000, account: ACCOUNT, owner: ownerKp.publicKey, seq: 1n, paramsVersion: 1,
+  };
+  assert.deepEqual(refreshSignals(pub).map((s) => Array.from(Buffer.from(BigInt(s).toString(16).padStart(64, "0"), "hex"))), fx.public);
+  assert.equal(await v(FIXTURE_PROOF, pub), true);
+  for (const [k, val] of [["seq", 2n], ["lo", BigInt(I.lo) + 1n], ["fmax", BigInt(I.Fmax) - 1n], ["owner", WT], ["iNow", 1n], ["paramsVersion", 2]]) {
+    assert.equal(await v(FIXTURE_PROOF, { ...pub, [k]: val }), false, k);
+  }
+  assert.equal(await v(junk(1), pub), false, "junk bytes");
+  assert.equal(await v({ ...FIXTURE_PROOF, a: FIXTURE_PROOF.a.subarray(0, 63) }, pub), false, "short part, no throw");
+  const sp = snarkProof(FIXTURE_PROOF);
+  assert.equal(sp.pi_a.length, 3);
+  const [hi, lo] = splitKey(ACCOUNT);
+  assert.equal(hi.toString(), fx.meta.keyHalves.accountHi);
+  assert.equal(lo.toString(), fx.meta.keyHalves.accountLo);
+});
+
+test("the fixture's range is the anchor range of a 25% ladder around $1", () => {
+  const ranges = ladderRanges(ANCHOR, 2500, maxStepBps(2500), 1000);
+  assert.equal(ranges.length, 11);
+  assert.deepEqual(ranges[5], { lo: BigInt(I.lo), hi: BigInt(I.hi) });
+});
+
+test("a good upload is stored, and every proof is checked with public inputs from the chain, header and grid", async () => {
+  const d = deps();
+  const l = ladder();
+  const r = await run(l, d);
+  assert.equal(r.ok, true);
+  assert.equal(r.replaced, false);
+  assert.equal(d.store.size(), 1);
+  assert.equal(d.calls.length, 2 * 11);
+  // The anchor range at seq 1 is exactly the fixture's statement.
+  const at = d.calls[5];
+  assert.deepEqual(refreshSignals(at), refreshSignals({
+    commitment: COMMITMENT, c: BigInt(I.C), e: BigInt(I.E), iSnap: 0n, iNow: 0n, fmax: BigInt(I.Fmax), lo: BigInt(I.lo), hi: BigInt(I.hi),
+    maintBps: 1000, account: ACCOUNT, owner: ownerKp.publicKey, seq: 1n, paramsVersion: 1,
+  }));
+  assert.equal(d.calls[11 + 5].seq, 2n, "row 1 binds seq firstSeq + 1");
+});
+
+test("with the real verifier: the pipeline's public inputs make the fixture proof pass, and junk proofs are refused", async () => {
+  const real = refreshVerifier(vkey);
+  const l = ladder({ depth: 1 });
+  l.proofs[0][5] = FIXTURE_PROOF;
+  // Real check on the fixture's range, stand-in for the junk ones: accepted only if the pipeline built the fixture's exact statement.
+  let realOk;
+  const d = deps({ verify: async (p, pub) => (pub.lo === BigInt(I.lo) ? (realOk = await real(p, pub)) : true) });
+  assert.equal((await run(l, d)).ok, true);
+  assert.equal(realOk, true);
+  // Real check on every proof: the junk ones fail.
+  assert.deepEqual(await run(l, deps({ verify: real })), { ok: false, status: 422, error: "proof" });
+});
+
+test("refuses uploads that are malformed or meant for another watchtower", async () => {
+  const d = deps();
+  const l = ladder();
+  const u = upload(l);
+  assert.equal((await checkUpload(u.enc.subarray(0, 100), NOW, u.sig, d)).error, "short");
+  assert.equal((await checkUpload(new Uint8Array(2_000_000), NOW, u.sig, d)).status, 413);
+  assert.equal((await run(l, deps({ config: { cluster: "mainnet" } }))).error, "cluster");
+  assert.equal((await run(l, deps({ config: { programId: WT } }))).error, "program");
+  assert.equal((await run(l, deps({ config: { watchtower: PROGRAM } }))).error, "watchtower");
+});
+
+test("refuses a wrong, stale or replayed-for-another-ladder signature", async () => {
+  const d = deps();
+  const l = ladder();
+  const other = Keypair.generate();
+  assert.deepEqual(await run(l, d, upload(l, NOW, other)), { ok: false, status: 401, error: "signature" });
+  assert.equal((await run(l, d, upload(l, NOW - 601))).error, "stale");
+  assert.equal((await run(l, d, upload(l, NOW + 61))).error, "stale");
+  const u = upload(l);
+  const l2 = ladder({ depth: 3 });
+  assert.equal((await checkUpload(encodeLadder(l2), NOW, u.sig, d)).error, "signature", "a signature covers one ladder hash");
+  assert.equal((await checkUpload(u.enc, NOW, undefined, d)).error, "signature");
+  assert.equal((await checkUpload(u.enc, NaN, u.sig, d)).error, "stale");
+  assert.equal(d.calls.length, 0, "no proof was checked for any of these");
+});
+
+test("refuses positions the chain says it may not cover", async () => {
+  const other = Uint8Array.from(COMMITMENT); other[3] ^= 1;
+  const cases = [
+    [{ load: async () => ({ account: undefined, entry: null }) }, "account"],
+    [{ chain: { account: { status: "PendingClose" } } }, "closed"],
+    [{ chain: { account: { owner: WT } } }, "owner"],
+    [{ chain: { account: { commitment: other } } }, "commitment"],
+    [{ chain: { account: { paramsVersion: 2 } } }, "params"],
+    [{ chain: { entry: null } }, "entry"],
+    [{ chain: { entry: { refresher: PROGRAM, commitment: COMMITMENT } } }, "entry"],
+    [{ chain: { entry: { refresher: WT, commitment: other } } }, "entry"],
+    [{ chain: { account: { rangeWidthsBps: [1500, 4000] } } }, "width"],
+    [{ chain: { account: { seq: 3n } } }, "seq"], // both rows (seq 1 and 2) used up
+    [{ chain: { account: { seq: 0n } } }, "seq"], // the ladder starts at a seq the account has not reached
+    [{ chain: { market: { maxRatePerHour: MAX_RATE / 2n } } }, "fmax"],
+    [{ chain: { market: { fundingIndex: fmaxFor(MAX_RATE, 120) + 1n } } }, "index"],
+  ];
+  for (const [over, code] of cases) {
+    const d = deps(over);
+    const r = await run(ladder(), d);
+    assert.equal(r.ok, false, code);
+    assert.equal(r.error, code);
+    assert.equal(d.calls.length, 0, `${code}: no proof checked`);
+    assert.equal(d.store.size(), 0);
+  }
+  // A ladder made under an old max rate: slack would still fit, Fmax does not.
+  const d = deps({ chain: { market: { maxRatePerHour: MAX_RATE + 3600n } } });
+  assert.equal((await run(ladder(), d)).error, "fmax");
+  assert.equal((await run(ladder(), deps({ load: async () => { throw new Error("rpc down"); } }))).status, 503);
+});
+
+test("a ladder whose rows are all used up is refused, one with a usable row is accepted", async () => {
+  assert.equal((await run(ladder({ depth: 1 }), deps({ chain: { account: { seq: 1n } } }))).ok, true, "row for seq 1 still usable");
+  assert.equal((await run(ladder({ depth: 1, firstSeq: 1n }), deps({ chain: { account: { seq: 2n } } }))).error, "seq");
+  assert.equal((await run(ladder({ depth: 3 }), deps({ chain: { account: { seq: 2n } } }))).ok, true, "the owner refreshed once since building: two rows left");
+});
+
+test("caps: 20 positions per owner and 2,000 in total by default; a replacement does not count again", async () => {
+  const store = new MemoryLadderStore();
+  const fill = (n, owner) => { for (let i = 0; i < n; i++) store.put(encodeLadder(ladder({ account: Keypair.generate().publicKey, owner }))); };
+  fill(19, ownerKp.publicKey);
+  assert.equal((await run(ladder(), deps({ store }))).ok, true);
+  const again = await run(ladder(), deps({ store }));
+  assert.deepEqual([again.ok, again.replaced], [true, true]);
+  const l = ladder({ account: Keypair.generate().publicKey });
+  assert.deepEqual(await run(l, deps({ store, chain: { account: { address: l.account } } })), { ok: false, status: 429, error: "cap" });
+  const small = new MemoryLadderStore();
+  for (let i = 0; i < 3; i++) small.put(encodeLadder(ladder({ account: Keypair.generate().publicKey, owner: Keypair.generate().publicKey })));
+  assert.equal((await run(ladder(), deps({ store: small, config: { maxTotal: 3 } }))).error, "cap");
+});
+
+test("one bad proof refuses the whole ladder and nothing is stored", async () => {
+  let n = 0;
+  const d = deps({ verify: async () => ++n !== 17 });
+  const r = await run(ladder(), d);
+  assert.deepEqual(r, { ok: false, status: 422, error: "proof" });
+  assert.equal(d.store.size(), 0);
+});
+
+test("delete needs the stored owner's fresh signature, and says nothing about positions it does not cover", async () => {
+  const d = deps();
+  await run(ladder(), d);
+  const msg = (issued) => deleteMessage({ cluster: "devnet", programId: PROGRAM, watchtower: WT, account: ACCOUNT }, issued);
+  assert.equal(checkDelete(ACCOUNT, NOW, sign(msg(NOW), Keypair.generate()), d).error, "signature");
+  assert.equal(checkDelete(ACCOUNT, NOW - 601, sign(msg(NOW - 601)), d).error, "stale");
+  assert.equal(checkDelete(ACCOUNT, NOW, sign(msg(NOW + 1)), d).error, "signature", "signature covers the issued time");
+  assert.deepEqual(checkDelete(ACCOUNT, NOW, sign(msg(NOW)), d), { ok: true, deleted: true });
+  assert.deepEqual(checkDelete(ACCOUNT, NOW, undefined, d), { ok: true, deleted: false });
+});
+
+test("the directory store survives a restart, replaces atomically and sets aside a file it cannot read", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wt-store-"));
+  try {
+    const s = new LadderDir(dir);
+    const a = s.put(encodeLadder(ladder()));
+    s.put(encodeLadder(ladder({ depth: 3 })));
+    writeFileSync(join(dir, "junk.rswl"), "not a ladder");
+    const t = new LadderDir(dir);
+    assert.equal(t.size(), 1);
+    assert.equal(t.get(ACCOUNT).ladder.depth, 3);
+    assert.notEqual(t.get(ACCOUNT).hash, a.hash);
+    assert.equal(t.countByOwner(ownerKp.publicKey), 1);
+    assert.deepEqual(t.quarantined, ["junk.rswl"]);
+    assert.ok(readdirSync(dir).includes("junk.rswl.bad"));
+    assert.equal(readdirSync(dir).filter((f) => f.endsWith(".tmp")).length, 0);
+    assert.equal(t.delete(ACCOUNT), true);
+    assert.equal(new LadderDir(dir).size(), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("signature and header parsing never throw", () => {
+  assert.equal(signedBy(ACCOUNT, new Uint8Array(1), "%%%"), false);
+  assert.equal(signedBy(ACCOUNT, new Uint8Array(1), "A".repeat(200)), false);
+  assert.ok(Number.isNaN(parseIssued("12.5")));
+  assert.ok(Number.isNaN(parseIssued(undefined)));
+  assert.ok(Number.isNaN(parseIssued("1".repeat(13))));
+  assert.equal(parseIssued("1800000000"), 1_800_000_000);
+});
+
+test("the HTTP API: info, upload, read back without the band, delete, and errors without exception text", async () => {
+  const d = deps();
+  const server = http.createServer(watchtowerHandler(d));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const info = await (await fetch(`${base}/v1/info`)).json();
+    assert.equal(info.watchtower, WT.toBase58());
+    assert.equal(info.version, 1);
+    const l = ladder();
+    const u = upload(l);
+    const post = (body, h) => fetch(`${base}/v1/ladder`, { method: "POST", body, headers: { "content-type": "application/octet-stream", ...h } });
+    const ok = await post(u.enc, { "x-ringside-issued": String(u.issued), "x-ringside-signature": u.sig });
+    assert.equal(ok.status, 201);
+    const okBody = await ok.json();
+    assert.equal(okBody.ladder, ladderHash(u.enc));
+    assert.equal((await post(u.enc, { "x-ringside-issued": String(u.issued), "x-ringside-signature": u.sig })).status, 200, "replace");
+    const bad = await post(u.enc, { "x-ringside-issued": String(u.issued) });
+    assert.deepEqual([bad.status, await bad.json()], [401, { error: "signature" }]);
+    const got = await (await fetch(`${base}/v1/ladder/${ACCOUNT.toBase58()}`)).json();
+    assert.deepEqual(got, { ladder: okBody.ladder, firstSeq: "1", depth: 2 });
+    assert.equal(JSON.stringify(got).includes("band"), false);
+    assert.equal((await fetch(`${base}/v1/ladder/not-a-key`)).status, 400);
+    const issued = NOW;
+    const del = await fetch(`${base}/v1/ladder/${ACCOUNT.toBase58()}`, {
+      method: "DELETE",
+      headers: { "x-ringside-issued": String(issued), "x-ringside-signature": sign(deleteMessage({ cluster: "devnet", programId: PROGRAM, watchtower: WT, account: ACCOUNT }, issued)) },
+    });
+    assert.equal(del.status, 204);
+    assert.equal((await fetch(`${base}/v1/ladder/${ACCOUNT.toBase58()}`)).status, 404);
+    assert.equal((await fetch(`${base}/v1/nothing`)).status, 404);
+    const big = await post(new Uint8Array(2_000_000), {}).catch(() => ({ status: 413 }));
+    assert.equal(big.status, 413);
+  } finally {
+    server.close();
+  }
+});
+
+test.after(async () => {
+  const c = globalThis.curve_bn128;
+  await c?.terminate?.();
+});

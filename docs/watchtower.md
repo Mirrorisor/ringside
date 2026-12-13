@@ -197,9 +197,9 @@ on-chain entry.
 
 | Method and path | Body | Answer |
 | --- | --- | --- |
-| `POST /v1/ladder` | the encoded ladder (`application/octet-stream`, at most `MAX_UPLOAD_BYTES`) with headers `x-ringside-issued` and `x-ringside-signature` (base58, 64 bytes) | `201 {"ladder": hash, "depth", "firstSeq"}` or `4xx {"error": code}` |
+| `POST /v1/ladder` | the encoded ladder (`application/octet-stream`, at most `MAX_UPLOAD_BYTES`) with headers `x-ringside-issued` (unix seconds) and `x-ringside-signature` (base64 of the 64-byte ed25519 signature, as the faucet takes it) | `201` (`200` when it replaces one) `{"ladder": hash, "firstSeq", "depth"}` or `4xx {"error": code}` |
 | `DELETE /v1/ladder/:account` | none; the same two headers, over the delete message | `204`, also when nothing was stored |
-| `GET /v1/ladder/:account` | none | `{"ladder": hash, "firstSeq", "depth", "usedTo": seq, "state"}` or 404. No band, so the API does not publish the bucket |
+| `GET /v1/ladder/:account` | none | `{"ladder": hash, "firstSeq", "depth"}` or 404. No band, so the API does not publish the bucket |
 | `GET /v1/info` | none | `{"cluster", "program", "watchtower", "version": 1, "maxBytes"}`, which the page checks before it builds |
 | `GET /health` | none | the `monitor.ts` health answer |
 
@@ -213,19 +213,23 @@ Checks on upload, in this order, cheapest first, so junk never costs a proof ver
 5. On chain: the account exists, is `Open`, its owner and market match the header, and its commitment and `params_version` match.
 6. The `ZkRefresher` entry for the account exists, names this watchtower and holds the same commitment.
 7. `widthBps` is one of the account's `range_widths_bps`.
-8. `firstSeq >= account.seq` and `firstSeq + depth > account.seq + 1`, so at least one row can still be used. Rows below the current seq
-   are kept but never sent.
-9. `iProof` is within the market's slack of the current funding index, and `fmax` equals `fmax_for(max_rate_per_hour,
+8. The row for the account's seq is in the ladder: `firstSeq <= account.seq < firstSeq + depth`. A ladder built before the owner's
+   own last refresh is still taken with the rows it has left; one that starts at a seq the account has not reached is refused.
+9. `iProof` is within the market's slack of the funding index projected to now, and `fmax` equals `fmax_for(max_rate_per_hour,
    range_lifetime_secs) + slack` for the market now.
 10. Every proof verifies against the refresh verifying key with public inputs built from chain (`commitment, C, E, Isnap, maint_bps,
     account, owner, params_version`), the header (`Inow = iProof`, `Fmax = fmax`) and the grid (`lo, hi` of its range, `seq` of its
     row). One bad proof refuses the whole ladder.
 
-The store (SQLite on the machine) keeps the ladder bytes, its hash, owner, account and market, and the time it arrived. It keeps no IP
-address. A delete removes the row at once.
+The store is a directory on the machine's data volume with one file per position, named by its account, holding the encoded ladder as
+signed. Writes are atomic (temp file, fsync, rename). It keeps no IP address, signature or request metadata. A file that no longer
+decodes at start-up is renamed aside, not served. A delete removes the file at once, and a delete for a position with no ladder answers
+`204` too, so the API does not say which positions it covers. Uploads are checked one at a time; more than 8 waiting answer `503 busy`.
 
 Error codes are short strings the page maps to words: the decoder's codes, then `cluster`, `program`, `watchtower`, `stale`,
-`signature`, `cap`, `account`, `closed`, `owner`, `commitment`, `params`, `entry`, `width`, `seq`, `index`, `fmax`, `proof`.
+`signature`, `cap`, `account`, `closed`, `owner`, `commitment`, `params`, `entry`, `width`, `seq`, `index`, `fmax`, `proof`, `chain`
+(the RPC could not be read, `503`) and `busy`. Statuses: `400` format, `401` signature or time, `409` chain state, `413` size, `422`
+proof, `429` cap.
 
 ## 9. Planner (W PR2)
 
