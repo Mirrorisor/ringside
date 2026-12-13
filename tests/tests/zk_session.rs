@@ -53,17 +53,29 @@ fn token_of(mint: Pubkey, owner: Pubkey, amount: u64) -> Account {
     Account { lamports: SOL, data, owner: spl_token::ID, executable: false, rent_epoch: 0 }
 }
 
-/// A fresh wallet with 10 SOL for rent and fees.
-fn funded(env: &mut Env) -> Keypair {
+/// Writes `acct` at `key`, taking its lamports from the payer, so the bank's total lamports stay the same
+/// (a slot warp checks them; `set_account` alone would create lamports).
+async fn put(env: &mut Env, key: Pubkey, acct: Account) {
+    let payer = env.ctx.payer.pubkey();
+    let mut p = env.ctx.banks_client.get_account(payer).await.unwrap().unwrap();
+    let old = env.ctx.banks_client.get_balance(key).await.unwrap();
+    p.lamports = p.lamports + old - acct.lamports;
+    env.ctx.set_account(&payer, &AccountSharedData::from(p));
+    env.ctx.set_account(&key, &AccountSharedData::from(acct));
+}
+
+/// A fresh wallet with 10 SOL for rent and fees, sent by the payer.
+async fn funded(env: &mut Env) -> Keypair {
     let k = Keypair::new();
-    env.ctx.set_account(&k.pubkey(), &AccountSharedData::from(Account { lamports: 10 * SOL, owner: system_program::ID, ..Account::default() }));
+    let payer = env.ctx.payer.pubkey();
+    env.send(&[solana_sdk::system_instruction::transfer(&payer, &k.pubkey(), 10 * SOL)], &[]).await.unwrap();
     k
 }
 
 /// A token account of the market's mint owned by `owner`, holding `amount`.
-fn wallet(env: &mut Env, owner: Pubkey, amount: u64) -> Pubkey {
+async fn wallet(env: &mut Env, owner: Pubkey, amount: u64) -> Pubkey {
     let key = Pubkey::new_unique();
-    env.ctx.set_account(&key, &AccountSharedData::from(token_of(mint_key(), owner, amount)));
+    put(env, key, token_of(mint_key(), owner, amount)).await;
     key
 }
 
@@ -108,7 +120,7 @@ fn create_ix(owner: Pubkey, owner_usdc: Pubkey, mint: Pubkey, key: Pubkey, t: &T
 
 /// The owner creates a session for a new, funded key.
 async fn create(env: &mut Env, t: &Terms) -> Result<Keypair, BanksClientError> {
-    let key = funded(env);
+    let key = funded(env).await;
     let expiry = env.slot().await + t.slots;
     let o = env.owner.insecure_clone();
     let ix = create_ix(o.pubkey(), env.owner_usdc, mint_key(), key.pubkey(), t, expiry);
@@ -288,8 +300,8 @@ async fn create_refuses_bad_terms() {
     assert_eq!(custom_err(env.send(&[ix], &[&o]).await.unwrap_err()), code(ZkError::SessionBadTerms));
 
     // Someone else's wallet as the float's source.
-    let stranger = funded(&mut env);
-    let theirs = wallet(&mut env, stranger.pubkey(), 5_000 * USDC);
+    let stranger = funded(&mut env).await;
+    let theirs = wallet(&mut env, stranger.pubkey(), 5_000 * USDC).await;
     let ix = create_ix(o.pubkey(), theirs, mint_key(), Pubkey::new_unique(), &t, now + 100);
     assert_eq!(custom_err(env.send(&[ix], &[&o]).await.unwrap_err()), TOKEN_OWNER);
 }
@@ -297,41 +309,24 @@ async fn create_refuses_bad_terms() {
 #[tokio::test]
 async fn the_session_opens_for_the_owner_from_the_float() {
     let mut env = setup().await;
-    println!("diag step 1");
     env.ready().await;
-    println!("diag step 2");
     let t = terms(&env);
-    println!("diag step 3");
     let key = create(&mut env, &t).await.unwrap();
-    println!("diag step 4");
     let owner_before = env.token_balance(env.owner_usdc).await;
-    println!("diag step 5");
     let key_sol = env.ctx.banks_client.get_balance(key.pubkey()).await.unwrap();
-    println!("diag step 6");
 
     open(&mut env, &key, 1, TIER).await.unwrap();
-    println!("diag step 7");
     let a = env.account(1).await;
-    println!("diag step 8");
     assert_eq!((a.owner, a.status), (env.owner.pubkey(), Status::PendingOpen));
-    println!("diag step 9");
     assert_eq!(float(&mut env, &key).await, 2_500 * USDC - TIER_USDC, "the tier came from the float");
-    println!("diag step 10");
     assert_eq!(env.token_balance(env.owner_usdc).await, owner_before, "not from the owner's wallet");
-    println!("diag step 11");
     assert!(env.ctx.banks_client.get_balance(key.pubkey()).await.unwrap() < key_sol, "the session key paid the rent");
-    println!("diag step 12");
     assert_eq!(session(&mut env, &key).await.unwrap().opens, 1);
-    println!("diag step 13");
 
     env.warp(10).await;
-    println!("diag step 14");
     env.set_mark(TEST_MARK_Q64).await;
-    println!("diag step 15");
     env.fill(1).await.unwrap();
-    println!("diag step 16");
     assert_eq!(env.account(1).await.status, Status::Open);
-    println!("diag step 17");
 }
 
 #[tokio::test]
@@ -399,11 +394,11 @@ async fn revoke_returns_the_float_and_rent_to_the_owner() {
     let float_addr = float_key_of(&session_addr);
 
     // A stranger cannot revoke.
-    let stranger = funded(&mut env);
+    let stranger = funded(&mut env).await;
     let ix = revoke_ix(stranger.pubkey(), o.pubkey(), key.pubkey(), env.owner_usdc);
     assert_eq!(custom_err(env.send(&[ix], &[&stranger]).await.unwrap_err()), code(ZkError::Unauthorized));
     // The session key cannot send the float to its own wallet, or the rent to itself.
-    let theirs = wallet(&mut env, key.pubkey(), 0);
+    let theirs = wallet(&mut env, key.pubkey(), 0).await;
     let ix = revoke_ix(key.pubkey(), o.pubkey(), key.pubkey(), theirs);
     assert_eq!(custom_err(env.send(&[ix], &[&key]).await.unwrap_err()), TOKEN_OWNER);
     let mut ix = revoke_ix(key.pubkey(), o.pubkey(), key.pubkey(), env.owner_usdc);
@@ -465,13 +460,13 @@ async fn the_session_closes_and_settles_only_into_the_owners_wallet() {
     env.fill_close(1).await.unwrap();
 
     // Any wallet but one the owner owns is refused: the session key's own, a stranger's.
-    let mine = wallet(&mut env, key.pubkey(), 0);
+    let mine = wallet(&mut env, key.pubkey(), 0).await;
     assert_eq!(custom_err(settle(&mut env, &key, mine).await.unwrap_err()), TOKEN_OWNER);
     let stranger = Pubkey::new_unique();
-    let theirs = wallet(&mut env, stranger, 0);
+    let theirs = wallet(&mut env, stranger, 0).await;
     assert_eq!(custom_err(settle(&mut env, &key, theirs).await.unwrap_err()), TOKEN_OWNER);
     // Another wallet of the owner's passes the constraint, but the proof binds the one it was made for.
-    let other = wallet(&mut env, o, 0);
+    let other = wallet(&mut env, o, 0).await;
     assert_eq!(custom_err(settle(&mut env, &key, other).await.unwrap_err()), code(ZkError::BadProof));
 
     let before = env.token_balance(env.owner_usdc).await;
@@ -525,9 +520,9 @@ async fn a_session_cannot_touch_another_owners_positions() {
     let mut env = setup().await;
     env.open_for_refresh().await;
     // Another owner, with their own session.
-    let other = funded(&mut env);
-    let other_usdc = wallet(&mut env, other.pubkey(), 5_000 * USDC);
-    let key = funded(&mut env);
+    let other = funded(&mut env).await;
+    let other_usdc = wallet(&mut env, other.pubkey(), 5_000 * USDC).await;
+    let key = funded(&mut env).await;
     let expiry = env.slot().await + 1_000;
     let ix = create_ix(other.pubkey(), other_usdc, mint_key(), key.pubkey(), &terms(&env), expiry);
     env.send(&[ix], &[&other]).await.unwrap();
@@ -546,11 +541,11 @@ async fn a_session_of_another_mint_cannot_open() {
     let mut env = setup().await;
     env.ready().await;
     let other_mint = Pubkey::new_unique();
-    env.ctx.set_account(&other_mint, &AccountSharedData::from(packed_mint()));
+    put(&mut env, other_mint, packed_mint()).await;
     let o = env.owner.insecure_clone();
     let theirs = Pubkey::new_unique();
-    env.ctx.set_account(&theirs, &AccountSharedData::from(token_of(other_mint, o.pubkey(), 5_000 * USDC)));
-    let key = funded(&mut env);
+    put(&mut env, theirs, token_of(other_mint, o.pubkey(), 5_000 * USDC)).await;
+    let key = funded(&mut env).await;
     let expiry = env.slot().await + 1_000;
     let ix = create_ix(o.pubkey(), theirs, other_mint, key.pubkey(), &terms(&env), expiry);
     env.send(&[ix], &[&o]).await.unwrap();
@@ -566,7 +561,7 @@ async fn a_leaked_key_loses_at_most_the_float_through_open_and_forfeit() {
     let t = Terms { float: 1_500 * USDC, max_opens: 5, ..terms(&env) };
     let key = create(&mut env, &t).await.unwrap();
     let owner_before = env.token_balance(env.owner_usdc).await;
-    let loot = wallet(&mut env, key.pubkey(), 0);
+    let loot = wallet(&mut env, key.pubkey(), 0).await;
 
     // The thief opens, lets the position run out of range and forfeits it as the keeper.
     open(&mut env, &key, 1, TIER).await.unwrap();
