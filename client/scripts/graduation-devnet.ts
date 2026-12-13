@@ -109,7 +109,7 @@ async function main() {
     tokenProgram: TOKEN_PROGRAM_ID, associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
   };
   await launch.methods
-    .createToken({ name: "Graduation Test", symbol: "GRAD", uri: "", devBuyLamports: new BN(0) })
+    .createToken({ name: "Graduation Test", symbol: "GRAD", uri: "", devBuyLamports: new BN(0), windowSlots: new BN(0), capBps: 0 })
     .accountsPartial({
       creator: payer.publicKey, ...trade, devLockVault: pda([enc("dev_lock"), mint.publicKey.toBuffer()], launch.programId),
       metadata: pda([enc("metadata"), META.toBuffer(), mint.publicKey.toBuffer()], META), tokenMetadataProgram: META,

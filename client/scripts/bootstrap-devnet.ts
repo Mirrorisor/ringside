@@ -206,7 +206,7 @@ async function main() {
   step(`Launching token ${mint.publicKey.toBase58()}`);
   await retry("create token", () =>
     launch.methods
-      .createToken({ name: "Ringside Test", symbol: "RTEST", uri: "https://example.com/rtest.json", devBuyLamports: new BN(LAMPORTS_PER_SOL / 10) })
+      .createToken({ name: "Ringside Test", symbol: "RTEST", uri: "https://example.com/rtest.json", devBuyLamports: new BN(LAMPORTS_PER_SOL / 10), windowSlots: new BN(0), capBps: 0 })
       .accountsPartial({
         creator: me, global, mint: mint.publicKey, curve, curveTokenVault: curveVault, devLockVault: devLock,
         feeRecipient: me, insuranceRecipient: me, tokenProgram: TOKEN_PROGRAM_ID,

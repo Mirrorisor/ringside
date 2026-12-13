@@ -78,7 +78,7 @@ async function main() {
   const devLock = pda([enc("dev_lock"), mint.publicKey.toBuffer()], launch.programId);
   const curveVault = getAssociatedTokenAddressSync(mint.publicKey, curve, true);
   await launch.methods
-    .createToken({ name: "Ringside Local", symbol: "RLOC", uri: "https://example.invalid/rloc.json", devBuyLamports: new BN(LAMPORTS_PER_SOL / 10) })
+    .createToken({ name: "Ringside Local", symbol: "RLOC", uri: "https://example.invalid/rloc.json", devBuyLamports: new BN(LAMPORTS_PER_SOL / 10), windowSlots: new BN(0), capBps: 0 })
     .accountsPartial({
       creator: me, global, mint: mint.publicKey, curve, curveTokenVault: curveVault, devLockVault: devLock,
       feeRecipient: me, insuranceRecipient: me, tokenProgram: TOKEN_PROGRAM_ID,

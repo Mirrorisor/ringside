@@ -46,6 +46,60 @@ pub const CREATOR_FEE_FORFEIT_SECONDS: i64 = 30 * 24 * 3600;
 pub const OBSERVATIONS: usize = 32;
 pub const OBSERVATION_SPACING: u64 = 25;
 
+// ---------------------------------------------------------------------------
+// Opening window (opening batch plan, PR 3)
+// ---------------------------------------------------------------------------
+//
+// For its first minutes a launch takes SOL deposits instead of trades. When the
+// window ends, one cross (PR 4) buys from the curve with every deposit at once,
+// and each depositor claims pro-rata tokens and any unused SOL (PR 5).
+
+/// `Curve::opening_status`: no window (old curves after `resize_curve`, and
+/// launches created with `window_slots = 0`). The curve trades as before.
+pub const OPENING_NONE: u8 = 0;
+/// Deposits only; `buy` and `sell` are refused.
+pub const OPENING_WINDOW: u8 = 1;
+/// The batch has been crossed; the curve trades normally.
+pub const OPENING_CROSSED: u8 = 2;
+
+/// The window lengths a creator can pick: about 1, 2 and 5 minutes at 400 ms a slot.
+pub const OPENING_WINDOW_CHOICES: [u64; 3] = [150, 300, 750];
+/// Default the launch page offers (decided 11 Dec 2026).
+pub const DEFAULT_OPENING_WINDOW_SLOTS: u64 = 300;
+/// Bounds on the batch cap, as a share of `CURVE_SUPPLY`. 40% (decided) keeps a
+/// depositor's worst-case average price at about 1.43x the launch price.
+pub const MIN_OPENING_CAP_BPS: u16 = 1_000;
+pub const MAX_OPENING_CAP_BPS: u16 = 4_000;
+pub const DEFAULT_OPENING_CAP_BPS: u16 = 4_000;
+/// Smallest single deposit. Each deposit pays its own account rent, so this
+/// only stops dust spam. The devnet curve is 60x smaller.
+#[cfg(not(feature = "devnet"))]
+pub const MIN_OPENING_DEPOSIT_LAMPORTS: u64 = 10_000_000;
+#[cfg(feature = "devnet")]
+pub const MIN_OPENING_DEPOSIT_LAMPORTS: u64 = 1_000_000;
+
+pub const SEED_OPENING_DEPOSIT: &[u8] = b"open_dep";
+
+/// Checks `CreateTokenArgs.window_slots` and `cap_bps`. A window must be one of
+/// the choices, with a cap inside the bounds. `window_slots = 0` (no window, cap
+/// 0) is accepted for now so the existing flows keep working until the cross
+/// lands (PR 4); the decided design turns the window on for every launch, and
+/// that option goes once the program tests move to windowed launches (PR 7).
+pub fn check_opening_args(window_slots: u64, cap_bps: u16) -> Result<()> {
+    if window_slots == 0 {
+        require!(cap_bps == 0, LaunchError::BadOpeningCap);
+        return Ok(());
+    }
+    require!(OPENING_WINDOW_CHOICES.contains(&window_slots), LaunchError::BadOpeningWindow);
+    require!((MIN_OPENING_CAP_BPS..=MAX_OPENING_CAP_BPS).contains(&cap_bps), LaunchError::BadOpeningCap);
+    Ok(())
+}
+
+/// Tokens the batch may buy at most for a cap in bps of `CURVE_SUPPLY`.
+pub fn opening_cap_tokens(cap_bps: u16) -> u64 {
+    ((CURVE_SUPPLY as u128) * (cap_bps as u128) / (BPS as u128)) as u64
+}
+
 pub const SEED_GLOBAL: &[u8] = b"global";
 pub const SEED_CURVE: &[u8] = b"curve";
 pub const SEED_DEV_LOCK: &[u8] = b"dev_lock";
@@ -234,6 +288,7 @@ pub mod ringside_launch {
         let global = &ctx.accounts.global;
         require!(!global.paused, LaunchError::Paused);
         require!(args.name.len() <= 32 && args.symbol.len() <= 10 && args.uri.len() <= 200, LaunchError::MetadataTooLong);
+        check_opening_args(args.window_slots, args.cap_bps)?;
 
         // Launch fee to the protocol.
         system_program::transfer(
@@ -307,9 +362,45 @@ pub mod ringside_launch {
         curve.observations[0] = Observation { slot: clock.slot, cumulative: 0 };
         curve.obs_count = 1;
         curve.bump = curve_bump;
+        let windowed = args.window_slots > 0;
+        if windowed {
+            curve.opening_status = OPENING_WINDOW;
+            curve.window_end_slot = clock.slot.checked_add(args.window_slots).ok_or(LaunchError::MathOverflow)?;
+            curve.batch_cap_tokens = opening_cap_tokens(args.cap_bps);
+        } else {
+            curve.opening_status = OPENING_NONE;
+            curve.opened_slot = clock.slot;
+        }
 
-        // Optional dev buy, held in a time-locked vault.
-        if args.dev_buy_lamports > 0 {
+        // Optional dev buy. Without a window it buys at once and is held in a
+        // time-locked vault. With a window it is the batch's first deposit, at the
+        // same price as everyone (its tokens go to the same vault at claim, PR 5).
+        if args.dev_buy_lamports > 0 && windowed {
+            // The same 5% bound as a direct dev buy: what this SOL would buy alone on
+            // the fresh curve. The batch's average price is never below that (a larger
+            // buy on the curve costs more per token, and the cap only lowers the fill),
+            // so the creator's pro-rata share can never pass 5% of supply.
+            let (tokens_alone, _) = curve.quote_buy(args.dev_buy_lamports, global)?;
+            require!(tokens_alone <= MAX_DEV_BUY_TOKENS, LaunchError::DevBuyTooLarge);
+            send_lamports(
+                &ctx.accounts.system_program.to_account_info(),
+                &ctx.accounts.creator.to_account_info(),
+                &curve.to_account_info(),
+                args.dev_buy_lamports,
+            )?;
+            curve.dev_deposit_lamports = args.dev_buy_lamports;
+            curve.batch_gross_lamports = args.dev_buy_lamports;
+            curve.batch_depositors = 1;
+            emit!(OpeningDeposited {
+                mint: mint_key,
+                buyer: curve.creator,
+                lamports: args.dev_buy_lamports,
+                deposit_lamports: args.dev_buy_lamports,
+                batch_gross_lamports: curve.batch_gross_lamports,
+                dev: true,
+                slot: clock.slot,
+            });
+        } else if args.dev_buy_lamports > 0 {
             let (tokens_out, fees) = curve.quote_buy(args.dev_buy_lamports, global)?;
             require!(tokens_out <= MAX_DEV_BUY_TOKENS, LaunchError::DevBuyTooLarge);
             pay_buy(
@@ -353,6 +444,8 @@ pub mod ringside_launch {
         let global = &ctx.accounts.global;
         let curve = &mut ctx.accounts.curve;
         require!(!curve.complete, LaunchError::CurveComplete);
+
+        require!(curve.opening_status != OPENING_WINDOW, LaunchError::OpeningWindowOpen);
 
         let (tokens_out, fees) = curve.quote_buy(sol_in, global)?;
         require!(tokens_out > 0 && tokens_out >= min_tokens_out, LaunchError::Slippage);
@@ -405,6 +498,7 @@ pub mod ringside_launch {
         let global = &ctx.accounts.global;
         let curve = &mut ctx.accounts.curve;
         require!(!curve.complete, LaunchError::CurveComplete);
+        require!(curve.opening_status != OPENING_WINDOW, LaunchError::OpeningWindowOpen);
         require!(tokens_in > 0, LaunchError::ZeroAmount);
 
         let gross = curve.quote_sell_gross(tokens_in)?;
@@ -455,6 +549,52 @@ pub mod ringside_launch {
         Ok(())
     }
 
+    /// Adds SOL to the caller's deposit in a launch's opening batch. Works only
+    /// while the window is open (`slot < window_end_slot`); deposits can't be
+    /// withdrawn, so a deposit is real demand. The SOL sits in the curve account,
+    /// booked in `batch_gross_lamports` and kept apart from `real_sol`. Creates the
+    /// buyer's token account now, so a keeper can pay the claim into it later.
+    pub fn deposit_open(ctx: Context<DepositOpen>, lamports: u64) -> Result<()> {
+        require!(!ctx.accounts.global.paused, LaunchError::Paused);
+        require!(lamports >= MIN_OPENING_DEPOSIT_LAMPORTS, LaunchError::OpeningDepositTooSmall);
+        let slot = Clock::get()?.slot;
+        {
+            let curve = &ctx.accounts.curve;
+            require!(curve.opening_status == OPENING_WINDOW && slot < curve.window_end_slot, LaunchError::OpeningWindowClosed);
+        }
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.buyer.to_account_info(),
+                    to: ctx.accounts.curve.to_account_info(),
+                },
+            ),
+            lamports,
+        )?;
+        let buyer = ctx.accounts.buyer.key();
+        let curve = &mut ctx.accounts.curve;
+        let deposit = &mut ctx.accounts.deposit;
+        if deposit.buyer == Pubkey::default() {
+            deposit.mint = curve.mint;
+            deposit.buyer = buyer;
+            deposit.bump = ctx.bumps.deposit;
+            curve.batch_depositors = curve.batch_depositors.checked_add(1).ok_or(LaunchError::MathOverflow)?;
+        }
+        deposit.lamports = deposit.lamports.checked_add(lamports).ok_or(LaunchError::MathOverflow)?;
+        curve.batch_gross_lamports = curve.batch_gross_lamports.checked_add(lamports).ok_or(LaunchError::MathOverflow)?;
+        emit!(OpeningDeposited {
+            mint: curve.mint,
+            buyer,
+            lamports,
+            deposit_lamports: deposit.lamports,
+            batch_gross_lamports: curve.batch_gross_lamports,
+            dev: false,
+            slot,
+        });
+        Ok(())
+    }
+
     /// Pays the creator `creator_fees_owed` (the early 20%) at any time, plus
     /// `creator_fees_locked` once the curve has graduated.
     pub fn claim_creator_fees(ctx: Context<ClaimCreatorFees>) -> Result<()> {
@@ -492,9 +632,11 @@ pub mod ringside_launch {
     }
 
     /// Permissionless migration helper: grows a `Curve` created before
-    /// `creator_fees_locked` existed to the current size (the payer funds the
-    /// extra rent; new bytes are zero, so the new field reads 0). No-op if the
-    /// account is already large enough.
+    /// `creator_fees_locked` or the opening-window fields existed to the current
+    /// size (the payer funds the extra rent). New bytes are zero, so the new
+    /// fields read 0: `opening_status = OPENING_NONE` and `window_end_slot = 0`,
+    /// meaning no window, so an old curve keeps trading exactly as before. No-op
+    /// if the account is already large enough.
     pub fn resize_curve(ctx: Context<ResizeCurve>) -> Result<()> {
         let info = ctx.accounts.curve.to_account_info();
         require_keys_eq!(*info.owner, crate::ID, anchor_lang::error::ErrorCode::AccountOwnedByWrongProgram);
@@ -726,6 +868,41 @@ pub struct Curve {
     /// The 80% of creator fees held until graduation. APPENDED after `bump`:
     /// curves created before this field existed need `resize_curve`.
     pub creator_fees_locked: u64,
+    // ---- Opening window. APPENDED after `creator_fees_locked`: older curves
+    // ---- need `resize_curve`, after which every field below reads 0 (no window).
+    /// First slot after the window; 0 when the curve has no window.
+    pub window_end_slot: u64,
+    /// Most tokens the cross may buy (`cap_bps` of `CURVE_SUPPLY`).
+    pub batch_cap_tokens: u64,
+    /// SOL deposited into the batch, the dev deposit included. Held in the
+    /// curve account, not in `real_sol`.
+    pub batch_gross_lamports: u64,
+    /// Deposit records in the batch (each `OpeningDeposit`, plus the dev deposit).
+    pub batch_depositors: u64,
+    /// Tokens the cross bought (set by the cross, PR 4).
+    pub batch_tokens_out: u64,
+    /// Gross SOL the cross spent, fees included (set by the cross, PR 4).
+    pub batch_spent_lamports: u64,
+    /// Slot the curve opened for trading: the cross slot, or the creation slot
+    /// for a launch without a window. 0 on curves created before this field.
+    pub opened_slot: u64,
+    /// The creator's dev buy, booked as a deposit when the launch has a window.
+    pub dev_deposit_lamports: u64,
+    /// `OPENING_NONE`, `OPENING_WINDOW` or `OPENING_CROSSED`.
+    pub opening_status: u8,
+}
+
+/// One buyer's deposit in a launch's opening batch.
+#[account]
+#[derive(InitSpace)]
+pub struct OpeningDeposit {
+    pub mint: Pubkey,
+    pub buyer: Pubkey,
+    /// Total SOL deposited.
+    pub lamports: u64,
+    /// Set once the pro-rata tokens and refund are paid (PR 5).
+    pub claimed: bool,
+    pub bump: u8,
 }
 
 /// Splits a creator fee into (early, locked). `early` is floored, so rounding
@@ -883,6 +1060,11 @@ pub struct CreateTokenArgs {
     pub symbol: String,
     pub uri: String,
     pub dev_buy_lamports: u64,
+    /// Opening window length in slots: one of `OPENING_WINDOW_CHOICES`, or 0 for
+    /// no window (temporary, see `check_opening_args`).
+    pub window_slots: u64,
+    /// Batch cap in bps of `CURVE_SUPPLY`, within the bounds; 0 with no window.
+    pub cap_bps: u16,
 }
 
 #[derive(Accounts)]
@@ -957,6 +1139,27 @@ pub struct Trade<'info> {
     /// CHECK: checked against global.
     #[account(mut, address = global.insurance_recipient)]
     pub insurance_recipient: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct DepositOpen<'info> {
+    #[account(mut)]
+    pub buyer: Signer<'info>,
+    #[account(seeds = [SEED_GLOBAL], bump = global.bump)]
+    pub global: Box<Account<'info, Global>>,
+    pub mint: Box<Account<'info, Mint>>,
+    #[account(mut, seeds = [SEED_CURVE, mint.key().as_ref()], bump = curve.bump, has_one = mint)]
+    pub curve: Box<Account<'info, Curve>>,
+    #[account(
+        init_if_needed, payer = buyer, space = 8 + OpeningDeposit::INIT_SPACE,
+        seeds = [SEED_OPENING_DEPOSIT, mint.key().as_ref(), buyer.key().as_ref()], bump
+    )]
+    pub deposit: Box<Account<'info, OpeningDeposit>>,
+    #[account(init_if_needed, payer = buyer, associated_token::mint = mint, associated_token::authority = buyer)]
+    pub buyer_token_account: Box<Account<'info, TokenAccount>>,
     pub token_program: Program<'info, Token>,
     pub associated_token_program: Program<'info, AssociatedToken>,
     pub system_program: Program<'info, System>,
@@ -1044,6 +1247,16 @@ struct CurveForMigration {
 }
 
 #[inline(never)]
+/// System transfer of `lamports` from a signer. Its own frame keeps the CPI's
+/// stack use out of `create_token`, which is close to the SBF limit.
+#[inline(never)]
+fn send_lamports<'info>(system: &AccountInfo<'info>, from: &AccountInfo<'info>, to: &AccountInfo<'info>, lamports: u64) -> Result<()> {
+    system_program::transfer(
+        CpiContext::new(system.clone(), system_program::Transfer { from: from.clone(), to: to.clone() }),
+        lamports,
+    )
+}
+
 fn load_curve(info: &UncheckedAccount) -> Result<CurveForMigration> {
     let data = info.try_borrow_data()?;
     let c = Box::new(Curve::try_deserialize(&mut &data[..])?);
@@ -1377,6 +1590,21 @@ pub struct TradeEvent {
 }
 
 #[event]
+pub struct OpeningDeposited {
+    pub mint: Pubkey,
+    pub buyer: Pubkey,
+    /// This deposit.
+    pub lamports: u64,
+    /// The buyer's total deposit so far.
+    pub deposit_lamports: u64,
+    /// The batch total so far.
+    pub batch_gross_lamports: u64,
+    /// True for the creator's dev buy booked at `create_token`.
+    pub dev: bool,
+    pub slot: u64,
+}
+
+#[event]
 pub struct CreatorFeesForfeited {
     pub mint: Pubkey,
     pub amount: u64,
@@ -1440,6 +1668,16 @@ pub enum LaunchError {
     LaunchFeeAboveCap,
     #[msg("Raydium's create-pool fee plus rent no longer fits the pool creation reserve; the program needs an upgrade")]
     PoolReserveTooSmall,
+    #[msg("The opening window must be 150, 300 or 750 slots (about 1, 2 or 5 minutes)")]
+    BadOpeningWindow,
+    #[msg("The opening batch cap must be 10% to 40% of the curve supply, or 0 with no window")]
+    BadOpeningCap,
+    #[msg("The launch is in its opening window: deposit instead of trading")]
+    OpeningWindowOpen,
+    #[msg("The opening window is closed")]
+    OpeningWindowClosed,
+    #[msg("Opening deposit is below the minimum")]
+    OpeningDepositTooSmall,
 }
 
 #[cfg(test)]
@@ -1498,6 +1736,15 @@ mod tests {
             obs_count: 1,
             bump: 255,
             creator_fees_locked: 0,
+            window_end_slot: 0,
+            batch_cap_tokens: 0,
+            batch_gross_lamports: 0,
+            batch_depositors: 0,
+            batch_tokens_out: 0,
+            batch_spent_lamports: 0,
+            opened_slot: 0,
+            dev_deposit_lamports: 0,
+            opening_status: OPENING_NONE,
         }
     }
 
@@ -1515,6 +1762,8 @@ mod tests {
         c.migrated = true;
         c.created_ts = 1_700_000_000;
         c.creator_fees_locked = 424_242;
+        c.window_end_slot = 4_242;
+        c.opening_status = OPENING_WINDOW;
         let mut out = Vec::new();
         c.try_serialize(&mut out).unwrap();
         println!("CURVE {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
@@ -1569,10 +1818,88 @@ mod tests {
         assert!(twap < p0 + (spot - p0) / 10, "TWAP should barely move 10 slots after the pump");
     }
     /// `client/scripts/resize-accounts.ts` hard-codes this size to find accounts that
-    /// predate `creator_fees_locked`. Update both together.
+    /// predate `creator_fees_locked` or the opening-window fields. Update both together.
     #[test]
     fn curve_account_size_matches_resize_script() {
-        assert_eq!(8 + Curve::INIT_SPACE, 1219);
+        // 1219 before the opening window, plus 8 u64 fields and the status byte.
+        assert_eq!(8 + Curve::INIT_SPACE, 1219 + 8 * 8 + 1);
+        assert_eq!(8 + Curve::INIT_SPACE, 1284);
+    }
+
+    #[test]
+    fn opening_deposit_size() {
+        assert_eq!(8 + OpeningDeposit::INIT_SPACE, 8 + 32 + 32 + 8 + 1 + 1);
+    }
+
+    // ---- opening window (PR 3) ----
+
+    #[test]
+    fn opening_args_accept_the_choices_and_bounds_only() {
+        for w in OPENING_WINDOW_CHOICES {
+            for cap in [MIN_OPENING_CAP_BPS, 2_500, MAX_OPENING_CAP_BPS] {
+                assert!(check_opening_args(w, cap).is_ok(), "{w} slots, {cap} bps");
+            }
+            assert!(check_opening_args(w, 0).is_err(), "a window needs a cap");
+            assert!(check_opening_args(w, MIN_OPENING_CAP_BPS - 1).is_err());
+            assert!(check_opening_args(w, MAX_OPENING_CAP_BPS + 1).is_err());
+            assert!(check_opening_args(w, u16::MAX).is_err());
+        }
+        assert!(check_opening_args(0, 0).is_ok(), "no window, for now");
+        assert!(check_opening_args(0, DEFAULT_OPENING_CAP_BPS).is_err(), "a cap without a window");
+        for w in [1u64, 149, 151, 299, 301, 600, 749, 751, 1_500, u64::MAX] {
+            assert!(check_opening_args(w, DEFAULT_OPENING_CAP_BPS).is_err(), "{w} slots");
+        }
+        assert!(OPENING_WINDOW_CHOICES.contains(&DEFAULT_OPENING_WINDOW_SLOTS));
+        assert!(check_opening_args(DEFAULT_OPENING_WINDOW_SLOTS, DEFAULT_OPENING_CAP_BPS).is_ok());
+    }
+
+    #[test]
+    fn opening_cap_is_a_share_of_curve_supply_and_stays_below_it() {
+        assert_eq!(opening_cap_tokens(4_000), 320_000_000 * ONE_TOKEN);
+        assert_eq!(opening_cap_tokens(2_500), 200_000_000 * ONE_TOKEN);
+        assert_eq!(opening_cap_tokens(1_000), 80_000_000 * ONE_TOKEN);
+        // The cross can never sell out the curve: the largest cap is under the supply.
+        assert!(opening_cap_tokens(MAX_OPENING_CAP_BPS) < CURVE_SUPPLY);
+    }
+
+    /// The plan's cap table (mainnet curve): 40% costs about 12.9 SOL gross, the batch pays
+    /// about 1.43x the launch price on average before fees, and spot ends about 2.03x.
+    #[cfg(not(feature = "devnet"))]
+    #[test]
+    fn forty_percent_cap_matches_the_plan() {
+        let g = global();
+        let c = fresh_curve();
+        let cap = opening_cap_tokens(DEFAULT_OPENING_CAP_BPS);
+        // Price of exactly `cap` tokens: the net SOL that moves y down by `cap`.
+        let (x, y) = (c.virtual_sol as u128, c.virtual_tokens as u128);
+        let net = ceil_div(c.k(), y - cap as u128) - x;
+        let gross = net as f64 / 0.99;
+        assert!((gross / 1e9 - 12.88).abs() < 0.01, "gross {}", gross / 1e9);
+        let p0 = x as f64 / y as f64;
+        let avg = net as f64 / cap as f64;
+        let spot_after = (x + net) as f64 / (y - cap as u128) as f64;
+        assert!((avg / p0 - 1.425).abs() < 0.005, "average {}", avg / p0);
+        assert!((spot_after / p0 - 2.031).abs() < 0.005, "spot {}", spot_after / p0);
+        // Geometric mean: spot / average == average / launch.
+        assert!(((spot_after / avg) / (avg / p0) - 1.0).abs() < 1e-6);
+    }
+
+    /// The dev deposit's 5% bound holds through the batch: at the batch's average price a
+    /// deposit never gets more tokens than it would buying alone on the fresh curve.
+    #[test]
+    fn a_deposit_never_gets_more_than_buying_alone() {
+        let g = global();
+        let c = fresh_curve();
+        let dev = 1_000_000_000u64;
+        let (alone, _) = c.quote_buy(dev, &g).unwrap();
+        for others in [0u64, 1, 10_000_000, 2_000_000_000, 12_000_000_000, 400_000_000_000] {
+            let total = dev + others;
+            let (mut out, _) = c.quote_buy(total, &g).unwrap();
+            // When the cap binds, the batch buys exactly the cap and the share is pro-rata.
+            out = out.min(opening_cap_tokens(DEFAULT_OPENING_CAP_BPS));
+            let share = (out as u128 * dev as u128 / total as u128) as u64;
+            assert!(share <= alone, "others {others}: share {share} > alone {alone}");
+        }
     }
 
 
