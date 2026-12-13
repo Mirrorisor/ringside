@@ -18,8 +18,9 @@
  * abandoned. The page sends `initKeyringIx(program, { owner, ...result.onChain })` and then opens new positions
  * with `result.keys` and memo key version `MEMO_KEY_V2`.
  *
- * The passkey domain (RP ID) is a setting the page passes in; `checkPasskeySite` refuses a missing value or one
- * that does not cover the page's host.
+ * The passkey domain (RP ID) is Ringside's root domain, `RINGSIDE_PASSKEY_RP_ID` (ringsideperps.com; the app is on
+ * app.ringsideperps.com), so a passkey keeps working on any Ringside subdomain. A build may name another domain for
+ * a local test, or "off". `checkPasskeySite` refuses a missing value, "off", or one that does not cover the page's host.
  */
 import {
   newRoot, newKeyringKey, newKeyringSalt, keysFromPayload, migrationPayload, passkeyPrfInput, passkeyEnvelopeId, deriveKek, sealEnvelope,
@@ -50,10 +51,17 @@ export class SetupError extends Error {
   }
 }
 
-/** The passkey domain setting, checked against the page's host. */
+/**
+ * Ringside's passkey domain (RP ID): the root domain, so app.ringsideperps.com and any other Ringside subdomain can use
+ * the same passkeys. Every page served on this domain or a subdomain of it can ask a user's passkey for its PRF output,
+ * so only Ringside's own code may be served there.
+ */
+export const RINGSIDE_PASSKEY_RP_ID = "ringsideperps.com";
+
+/** The passkey domain setting, checked against the page's host. "off" switches passkeys off. */
 export function checkPasskeySite(rpId: string | null | undefined, hostname: string): { ok: true; rpId: string } | { ok: false; code: "site-not-set" | "wrong-host" } {
   const id = (rpId ?? "").trim().toLowerCase().replace(/\.$/, "");
-  if (!id) return { ok: false, code: "site-not-set" };
+  if (!id || id === "off") return { ok: false, code: "site-not-set" };
   const host = hostname.trim().toLowerCase().replace(/\.$/, "");
   if (!/^[a-z0-9.-]+$/.test(id) || id.startsWith(".") || id.includes("..")) return { ok: false, code: "wrong-host" };
   return host === id || host.endsWith("." + id) ? { ok: true, rpId: id } : { ok: false, code: "wrong-host" };
