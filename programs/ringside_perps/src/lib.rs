@@ -442,6 +442,9 @@ pub mod ringside_perps {
         let clock = Clock::get()?;
         let curve = &ctx.accounts.curve;
         require!(!curve.complete, PerpsError::CurveGraduated);
+        // A market made during the opening window would anchor at a launch price the
+        // cross is about to leave. It waits for the cross (the first trade or the keeper).
+        require!(curve.opening_status != ringside_launch::OPENING_WINDOW, PerpsError::OpeningNotCrossed);
         let reg = &mut ctx.accounts.registry;
         if reg.max_live_tier0 == 0 {
             reg.max_live_tier0 = DEFAULT_MAX_LIVE_TIER0;
@@ -460,15 +463,7 @@ pub mod ringside_perps {
         m.oi_cap_override = 0;
         m.funding_index = 0;
         m.last_funding_ts = clock.unix_timestamp;
-        // The curve's TWAP, not its instantaneous price: whoever calls first can't
-        // pump, create and sell back to park the band anchor far from fair value.
-        // A curve younger than one window has no real history (in its creation slot
-        // the "TWAP" is the live price): anchor at its launch price instead.
-        m.band_anchor_q64 = if clock.slot.saturating_sub(curve.created_slot) < TWAP_WINDOW_SLOTS {
-            ringside_launch::initial_price_q64()
-        } else {
-            curve.twap_q64(clock.slot, TWAP_WINDOW_SLOTS)
-        };
+        m.band_anchor_q64 = band_anchor_at_create(curve, clock.slot);
         m.band_anchor_slot = clock.slot;
         m.trader_net_pnl = 0;
         m.insurance = 0;
@@ -577,6 +572,12 @@ pub mod ringside_perps {
             return Ok(());
         }
 
+        // A market exists only for a curve without a window or after its cross, so this
+        // is a guard, not a path: no increase fills at a launch price nobody can trade at.
+        require!(
+            order.kind != ORDER_INCREASE || ctx.accounts.curve.opening_status != ringside_launch::OPENING_WINDOW,
+            PerpsError::OpeningNotCrossed
+        );
         let market = &mut ctx.accounts.market;
         let view = price_view(market, &ctx.accounts.curve, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         accrue_funding(market, &ctx.accounts.vault, view.sol_reserve, clock.unix_timestamp)?;
@@ -1273,6 +1274,21 @@ pub fn vol_params(level: u8) -> VolParams {
         1 => VolParams { cap_bps: 6_000, max_leverage: 5, fee_surcharge_bps: 10 },
         2 => VolParams { cap_bps: 3_500, max_leverage: 3, fee_surcharge_bps: 30 },
         _ => VolParams { cap_bps: 1_500, max_leverage: 2, fee_surcharge_bps: 75 },
+    }
+}
+
+/// A new market's band anchor. The curve's TWAP, not its instantaneous price: whoever
+/// calls first can't pump, create and sell back to park the anchor far from fair value.
+/// A curve that has traded for less than one window has no real history (in its
+/// opening slot the "TWAP" is the live price): anchor at the price it opened at, the
+/// post-cross spot for a launch with an opening window and the launch price without.
+/// Anchoring a big batch at the launch price instead would put the first TWAP above
+/// the band and refuse opens, as after a snipe.
+pub fn band_anchor_at_create(curve: &Curve, slot: u64) -> u128 {
+    if slot.saturating_sub(curve.trading_opened_slot()) < TWAP_WINDOW_SLOTS {
+        curve.cross_price_q64()
+    } else {
+        curve.twap_q64(slot, TWAP_WINDOW_SLOTS)
     }
 }
 
@@ -2948,6 +2964,8 @@ pub enum PerpsError {
     /// Appended (RT-02): codes of the variants above are unchanged.
     #[msg("The position is still open: close it first")]
     PositionOpen,
+    #[msg("The launch is still in its opening window: wait for the cross")]
+    OpeningNotCrossed,
 }
 
 /// Off-chain test hooks: thin public wrappers over the program's private pure helpers so the

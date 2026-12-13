@@ -2487,6 +2487,41 @@ async fn n2_young_curve_anchors_at_the_launch_price() {
     assert_eq!(m.band_anchor_q64, launch::initial_price_q64(), "anchored at the launch price");
 }
 
+/// Opening batch: a market waits for the cross, then anchors at the post-cross spot. Not the
+/// launch price (a big batch would put the first TWAP above the band and refuse opens) and
+/// not a spot pumped by a buy bundled with the create.
+#[tokio::test]
+async fn market_waits_for_the_cross_and_anchors_at_the_post_cross_spot() {
+    let mut l = launch_with(150, 4_000, 0).await.unwrap();
+    let trader = l.trader.insecure_clone();
+    let (mint, global, curve) = (l.mint, l.global, l.curve);
+    l.env.send(&[deposit_open_ix(trader.pubkey(), global, mint, 8 * SOL)], &[&trader]).await.unwrap();
+    let keeper = Keypair::new();
+    l.env.fund(keeper.pubkey(), 5 * SOL).await;
+    let (market, _) = Pubkey::find_program_address(&[perps::SEED_MARKET, mint.as_ref()], &perps::ID);
+    let (registry, _) = Pubkey::find_program_address(&[perps::SEED_REGISTRY], &perps::ID);
+
+    // In the window, and after it but before anyone crossed: refused.
+    let e = l.env.send(&[create_market_ix(keeper.pubkey(), curve, market, registry)], &[&keeper]).await.unwrap_err();
+    assert_eq!(custom_error(e), perps::PerpsError::OpeningNotCrossed as u32 + 6000);
+    l.env.warp(151).await;
+    let e = l.env.send(&[create_market_ix(keeper.pubkey(), curve, market, registry)], &[&keeper]).await.unwrap_err();
+    assert_eq!(custom_error(e), perps::PerpsError::OpeningNotCrossed as u32 + 6000);
+
+    // Cross, pump and create in one transaction.
+    let (fee_recipient, insurance) = (l.env.fee_recipient, l.env.insurance);
+    let cross = cross_open_ix(global, curve, fee_recipient, insurance);
+    let buy = (l.buy_ix)(20 * SOL);
+    let create = create_market_ix(keeper.pubkey(), curve, market, registry);
+    l.env.send(&[cross, buy, create], &[&trader, &keeper]).await.unwrap();
+    let c: launch::Curve = l.env.get(curve).await;
+    let m: perps::Market = l.env.get(market).await;
+    let p0 = launch::initial_price_q64();
+    assert!(c.cross_price_q64() > p0 * 3 / 2, "an 8 SOL batch lifts the price about 1.6x");
+    assert!(c.last_price_q64 > c.cross_price_q64() * 2, "spot was pumped after the cross");
+    assert_eq!(m.band_anchor_q64, c.cross_price_q64(), "anchored at the post-cross spot");
+}
+
 #[tokio::test]
 async fn retire_by_volume_dust_does_not_keep_a_slot_alive() {
     let mut l = launch_only().await;

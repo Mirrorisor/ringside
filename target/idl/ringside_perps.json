@@ -3617,6 +3617,11 @@
       "code": 6039,
       "name": "PositionOpen",
       "msg": "The position is still open: close it first"
+    },
+    {
+      "code": 6040,
+      "name": "OpeningNotCrossed",
+      "msg": "The launch is still in its opening window: wait for the cross"
     }
   ],
   "types": [
