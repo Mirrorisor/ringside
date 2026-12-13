@@ -65,3 +65,12 @@ test("labels and copy are filled in", () => {
   assert.deepEqual(Object.keys(KIND_LABEL).sort(), ["passkey", "recovery", "wallet"]);
   for (const [k, v] of Object.entries(MANAGE_COPY)) assert.ok(v.length > 0, k);
 });
+
+test("listWaysIn: a wallet signature comes last and is marked as the weaker way in", () => {
+  const wallet = sealEnvelope(ctx, "wallet", deriveKek("wallet", new Uint8Array(64).fill(4), salt), K);
+  const ways = listWaysIn([wallet, recovery, passkey], {});
+  assert.deepEqual(ways.map((w) => [w.kind, w.weak]), [["passkey", false], ["recovery", false], ["wallet", true]]);
+  assert.deepEqual(idFromHex(ways[2].idHex), new Uint8Array(32));
+  assert.equal(KIND_LABEL.wallet, "Wallet signature");
+  for (const k of ["addWallet", "addWalletBody", "addWalletBusy", "walletAdded", "walletReplaced", "weak", "passkeyOnly", "passkeyOnlyBody"]) assert.ok(MANAGE_COPY[k], k);
+});

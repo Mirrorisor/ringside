@@ -100,3 +100,15 @@ test("legacy-ready changes nothing for a new wallet or outside the choice", () =
   const begun = reduceKeyring(fresh, { type: "setup-begin", typeBackGroup: 0 });
   assert.equal(begun.migrate, false);
 });
+
+test("unlock with a wallet signature: offered when the keyring has one, busy blocks the others", () => {
+  let p = run([{ type: "checking" }, { type: "has-keyring", order: ["passkey", "wallet", "recovery"] }]);
+  assert.deepEqual(p.order, ["passkey", "wallet", "recovery"]);
+  p = reduceKeyring(p, { type: "unlock-busy", via: "wallet" });
+  assert.equal(p.busy, "wallet");
+  assert.equal(reduceKeyring(p, { type: "unlock-busy", via: "passkey" }), p);
+  p = reduceKeyring(p, { type: "unlocked", via: "wallet" });
+  assert.deepEqual(p, { mode: "unlocked", via: "wallet" });
+  assert.equal(walletSignInAllowed(p), false, "the old sign-in stays hidden: the SIWS signature opens the keyring instead");
+  assert.ok(KEYRING_COPY.walletButton && KEYRING_COPY.walletNote && KEYRING_COPY.unstableUseSetup);
+});

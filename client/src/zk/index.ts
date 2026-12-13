@@ -28,7 +28,9 @@ export type { SetupDraft, SetupResult, SetupErrorCode, SetupStep, SetupState, Se
 export {
   unlockOrder, unlockWithPasskey, unlockWithRecoveryCode, addPasskey, startNewRecoveryCode, confirmNewRecoveryCode, newRecoveryEnvelope,
   checkRemoval, changeKey, dropPrevious, findKeySet, lock, readLastUse, recordUse, lastUseKey, UnlockError, UNLOCK_ERROR_COPY, ENVELOPE_KIND_BYTE,
+  addWalletWayIn, unlockWithWallet, canGoPasskeyOnly,
 } from "./waysin.js";
-export type { KeyringData, Unlocked, UnlockErrorCode, NewCodeDraft, StorageLike } from "./waysin.js";
+export type { KeyringData, Unlocked, UnlockErrorCode, NewCodeDraft, StorageLike, SignMessage } from "./waysin.js";
+export { walletKeyText, walletKeyMessage, isSiwsDomain } from "./siws.js";
 export { payout, rangeAround, bandNear, rangeOnGrid, openOk, openLeverageCap } from "./math.js";
 export { needsRefresh, REFRESH_EDGE_FRACTION_BPS, REFRESH_EXPIRY_SECS } from "./refresh.js";

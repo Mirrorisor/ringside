@@ -2,7 +2,8 @@
  * Pure state for managing a keyring's ways in on the pilot page (the page part of passkey plan PR 7): the list of ways in
  * with when each was last used on this device, adding a passkey, replacing the recovery code (shown once, then four
  * characters typed back), removing a way in after an in-page confirmation, and dropping the old key once no position uses
- * it. No DOM, no network, no secrets: a new recovery code is passed to the view separately while it is shown.
+ * it, and (plan PR 9) adding a wallet signature as a way in, marked as the weaker one, with the offer to remove it again
+ * so the wallet is passkey-only. No DOM, no network, no secrets: a new recovery code is passed to the view separately while it is shown.
  */
 import { parseEnvelope, type EnvelopeKind } from "../keyring.js";
 import { lastUseKey } from "../waysin.js";
@@ -13,6 +14,8 @@ export interface WayIn {
   idHex: string;
   /** When this device last unlocked with it (ms), or null. Kept on this device only. */
   lastUsed: number | null;
+  /** The weaker way in: a wallet signature, which a look-alike site can ask for on a wallet that doesn't check SIWS domains. */
+  weak: boolean;
 }
 
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
@@ -25,7 +28,7 @@ export function listWaysIn(envelopes: Uint8Array[], lastUse: Record<string, numb
     const p = parseEnvelope(e);
     if (!p) continue;
     const used = lastUse[lastUseKey(p.kind, p.id)];
-    out.push({ kind: p.kind, idHex: hex(p.id), lastUsed: typeof used === "number" ? used : null });
+    out.push({ kind: p.kind, idHex: hex(p.id), lastUsed: typeof used === "number" ? used : null, weak: p.kind === "wallet" });
   }
   return out.sort((a, b) => order[a.kind] - order[b.kind]);
 }
@@ -103,4 +106,12 @@ export const MANAGE_COPY = {
   dropOldBody: "No position uses the key from wallet sign-in any more. Removing it from your keyring means a wallet signature can no longer open your positions.",
   droppedOld: "The old key is removed.",
   signing: "Waiting for your wallet…",
+  addWallet: "Add a wallet signature",
+  addWalletBody: "Lets your wallet unlock here by signing a sign-in message for this site, twice the first time. It's the weaker way in: a wallet that doesn't check which site is asking could sign it for a look-alike site.",
+  addWalletBusy: "Waiting for your wallet to sign twice…",
+  walletAdded: "Wallet signature added.",
+  walletReplaced: "Wallet signature updated.",
+  weak: "Weaker: a look-alike site could ask your wallet for this signature",
+  passkeyOnly: "Make it passkey-only",
+  passkeyOnlyBody: "Your passkey and recovery code are enough. Removing the wallet signature means a look-alike site can't unlock your positions through your wallet.",
 } as const;
