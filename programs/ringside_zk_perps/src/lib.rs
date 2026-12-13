@@ -5,12 +5,14 @@ use anchor_lang::prelude::*;
 use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
 
 pub mod inputs;
+pub mod keyring;
 pub mod state;
 pub mod verify;
 pub mod vk;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod testing;
 
+pub use keyring::*;
 pub use state::*;
 pub use verify::{verify, ZkProof};
 
@@ -566,6 +568,69 @@ pub mod ringside_zk_perps {
         Ok(())
     }
 
+    /// Owner only: creates the owner's keyring (`["zkkeyring", owner]`) with its salt, sealed secrets and 1 to
+    /// 6 envelopes. The owner pays the rent for the full six. See `keyring.rs` for what the bytes hold.
+    pub fn init_keyring(ctx: Context<InitKeyring>, salt: [u8; 32], secrets: [u8; 106], envelopes: Vec<[u8; 105]>) -> Result<()> {
+        check_salt(&salt)?;
+        check_envelope_set(&envelopes)?;
+        let k = &mut ctx.accounts.keyring;
+        k.owner = ctx.accounts.owner.key();
+        k.version = 0;
+        k.salt = salt;
+        k.secrets = secrets;
+        k.envelopes = envelopes;
+        k.bump = ctx.bumps.keyring;
+        Ok(())
+    }
+
+    /// Owner only: replaces the envelope with the same kind and id, or adds one (six at most).
+    pub fn put_keyring_envelope(ctx: Context<KeyringOwner>, envelope: [u8; 105]) -> Result<()> {
+        let k = &mut ctx.accounts.keyring;
+        keyring::put_envelope(&mut k.envelopes, envelope)?;
+        bump_version(k)
+    }
+
+    /// Owner only: removes the envelope with this kind and id. The last envelope cannot be removed.
+    pub fn remove_keyring_envelope(ctx: Context<KeyringOwner>, kind: u8, id: [u8; 32]) -> Result<()> {
+        let k = &mut ctx.accounts.keyring;
+        keyring::remove_envelope(&mut k.envelopes, kind, id)?;
+        bump_version(k)
+    }
+
+    /// Owner only: replaces the sealed secrets (a new root secret, or dropping the previous one), under the
+    /// same keyring key. `expected_version` must be the version the client read.
+    pub fn set_keyring_secrets(ctx: Context<KeyringOwner>, expected_version: u64, secrets: [u8; 106]) -> Result<()> {
+        let k = &mut ctx.accounts.keyring;
+        require!(k.version == expected_version, ZkError::KeyringStale);
+        k.secrets = secrets;
+        bump_version(k)
+    }
+
+    /// Owner only: replaces the salt, the sealed secrets and every envelope at once, for a new keyring key
+    /// (after a device is lost or exposed). `expected_version` must be the version the client read.
+    pub fn rekey_keyring(
+        ctx: Context<KeyringOwner>,
+        expected_version: u64,
+        salt: [u8; 32],
+        secrets: [u8; 106],
+        envelopes: Vec<[u8; 105]>,
+    ) -> Result<()> {
+        check_salt(&salt)?;
+        check_envelope_set(&envelopes)?;
+        let k = &mut ctx.accounts.keyring;
+        require!(k.version == expected_version, ZkError::KeyringStale);
+        k.salt = salt;
+        k.secrets = secrets;
+        k.envelopes = envelopes;
+        bump_version(k)
+    }
+
+    /// Owner only: deletes the keyring and returns its rent. Whatever it sealed can no longer be opened from
+    /// chain, so the page should only offer this once no position needs it.
+    pub fn close_keyring(_ctx: Context<CloseKeyring>) -> Result<()> {
+        Ok(())
+    }
+
     /// TEST ONLY (feature `test-hooks`): verifies a proof against caller-supplied public inputs.
     /// `kind`: 0 open (16 inputs), 1 refresh (15), 2 settle (16). Not part of any deployed build.
     #[cfg(feature = "test-hooks")]
@@ -884,6 +949,30 @@ pub struct PrivateOk {
     pub market: Pubkey,
     pub open_accounts: u32,
     pub private_ok: bool,
+}
+
+#[derive(Accounts)]
+pub struct InitKeyring<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(init, payer = owner, space = 8 + ZkKeyring::INIT_SPACE, seeds = [ZK_KEYRING_SEED, owner.key().as_ref()], bump)]
+    pub keyring: Box<Account<'info, ZkKeyring>>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct KeyringOwner<'info> {
+    pub owner: Signer<'info>,
+    #[account(mut, has_one = owner, seeds = [ZK_KEYRING_SEED, owner.key().as_ref()], bump = keyring.bump)]
+    pub keyring: Box<Account<'info, ZkKeyring>>,
+}
+
+#[derive(Accounts)]
+pub struct CloseKeyring<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(mut, close = owner, has_one = owner, seeds = [ZK_KEYRING_SEED, owner.key().as_ref()], bump = keyring.bump)]
+    pub keyring: Box<Account<'info, ZkKeyring>>,
 }
 
 #[cfg(feature = "test-hooks")]
