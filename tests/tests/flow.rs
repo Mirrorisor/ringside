@@ -993,14 +993,14 @@ fn resize_curve_ix(payer: Pubkey, curve: Pubkey) -> Instruction {
 }
 
 /// Lamports the curve account must hold: rent + real SOL + both creator-fee buckets + opening
-/// deposits waiting for the cross.
+/// deposits not spent by the cross (all of them before it; the refunds after it).
 async fn curve_lamports_expected(env: &mut Env, c: &launch::Curve) -> u64 {
     let rent = env.ctx.banks_client.get_rent().await.unwrap();
     rent.minimum_balance(8 + <launch::Curve as anchor_lang::Space>::INIT_SPACE)
         + c.real_sol
         + c.creator_fees_owed
         + c.creator_fees_locked
-        + c.batch_gross_lamports
+        + (c.batch_gross_lamports - c.batch_spent_lamports)
 }
 
 #[tokio::test]
@@ -1281,12 +1281,20 @@ fn deposit_open_ix(buyer: Pubkey, global: Pubkey, mint: Pubkey, lamports: u64) -
     }
 }
 
+fn cross_open_ix(global: Pubkey, curve: Pubkey, fee_recipient: Pubkey, insurance_recipient: Pubkey) -> Instruction {
+    Instruction {
+        program_id: launch::ID,
+        accounts: launch::accounts::CrossOpen { global, curve, fee_recipient, insurance_recipient }.to_account_metas(None),
+        data: launch::instruction::CrossOpen {}.data(),
+    }
+}
+
 fn launch_err(e: launch::LaunchError) -> u32 {
     e as u32 + 6000
 }
 
 #[tokio::test]
-async fn windowed_launch_takes_deposits_and_holds_trading() {
+async fn windowed_launch_takes_deposits_then_crosses() {
     let mut l = launch_with(300, 4_000, SOL).await.unwrap();
     let (curve, mint, global) = (l.curve, l.mint, l.global);
     let trader = l.trader.insecure_clone();
@@ -1324,14 +1332,93 @@ async fn windowed_launch_takes_deposits_and_holds_trading() {
     let e = l.env.send(&[deposit_open_ix(buyer, global, mint, launch::MIN_OPENING_DEPOSIT_LAMPORTS - 1)], &[&trader]).await.unwrap_err();
     assert_eq!(custom_error(e), launch_err(launch::LaunchError::OpeningDepositTooSmall));
 
-    // Once the window has closed, deposits are refused. Trading still waits for the cross.
+    // No cross before the window is over.
+    let (fee_recipient, insurance) = (l.env.fee_recipient, l.env.insurance);
+    let e = l.env.send(&[cross_open_ix(global, curve, fee_recipient, insurance)], &[]).await.unwrap_err();
+    assert_eq!(custom_error(e), launch_err(launch::LaunchError::OpeningWindowOpen));
+
+    // Once the window has closed, deposits are refused and anyone can cross.
     l.env.warp(301).await;
     let e = l.env.send(&[deposit_open_ix(buyer, global, mint, SOL)], &[&trader]).await.unwrap_err();
     assert_eq!(custom_error(e), launch_err(launch::LaunchError::OpeningWindowClosed));
-    let e = l.env.send(&[(l.buy_ix)(SOL)], &[&trader]).await.unwrap_err();
-    assert_eq!(custom_error(e), launch_err(launch::LaunchError::OpeningWindowOpen));
-    let c2: launch::Curve = l.env.get(curve).await;
-    assert_eq!(c2.batch_gross_lamports, c.batch_gross_lamports, "nothing moved");
+    let (fees_before, insurance_before) = (l.env.lamports(fee_recipient).await, l.env.lamports(insurance).await);
+    l.env.send(&[cross_open_ix(global, curve, fee_recipient, insurance)], &[]).await.unwrap();
+    let x: launch::Curve = l.env.get(curve).await;
+    assert_eq!(x.opening_status, launch::OPENING_CROSSED);
+    assert!(x.opened_slot >= x.window_end_slot);
+    assert_eq!(x.batch_spent_lamports, x.batch_gross_lamports, "under the cap the whole batch is spent");
+    assert!(x.batch_tokens_out > 0 && x.batch_tokens_out < x.batch_cap_tokens);
+    assert_eq!(x.real_tokens, launch::CURVE_SUPPLY - x.batch_tokens_out);
+    assert_eq!((x.obs_count, x.observations[0].slot), (1, x.opened_slot), "price history starts at the cross");
+    let protocol = l.env.lamports(fee_recipient).await - fees_before;
+    let insured = l.env.lamports(insurance).await - insurance_before;
+    assert_eq!(protocol, x.batch_spent_lamports * 50 / 10_000);
+    assert_eq!(x.real_sol + protocol + insured + x.creator_fees_owed + x.creator_fees_locked, x.batch_spent_lamports);
+    assert_eq!(l.env.lamports(curve).await, curve_lamports_expected(&mut l.env, &x).await);
+    assert_eq!(l.env.token_balance(get_associated_token_address(&buyer, &mint)).await, 0, "tokens come at claim");
+
+    // A second cross is refused; trading is open.
+    l.env.warp(1).await;
+    let e = l.env.send(&[cross_open_ix(global, curve, fee_recipient, insurance)], &[]).await.unwrap_err();
+    assert_eq!(custom_error(e), launch_err(launch::LaunchError::NoOpeningWindow));
+    l.env.send(&[(l.buy_ix)(SOL)], &[&trader]).await.unwrap();
+    let y: launch::Curve = l.env.get(curve).await;
+    assert!(y.real_sol > x.real_sol);
+    assert_eq!(l.env.lamports(curve).await, curve_lamports_expected(&mut l.env, &y).await);
+}
+
+#[tokio::test]
+async fn first_buy_after_the_window_crosses_inline() {
+    let mut l = launch_with(150, 4_000, 0).await.unwrap();
+    let (curve, mint, global) = (l.curve, l.mint, l.global);
+    let trader = l.trader.insecure_clone();
+    let depositor = Keypair::new();
+    l.env.fund(depositor.pubkey(), 3 * SOL).await;
+    l.env.send(&[deposit_open_ix(depositor.pubkey(), global, mint, 2 * SOL)], &[&depositor]).await.unwrap();
+    l.env.warp(151).await;
+    // No keeper: the trader's buy runs the cross first, then buys at the post-cross price.
+    l.env.send(&[(l.buy_ix)(SOL)], &[&trader]).await.unwrap();
+    let c: launch::Curve = l.env.get(curve).await;
+    assert_eq!(c.opening_status, launch::OPENING_CROSSED);
+    assert_eq!(c.batch_spent_lamports, 2 * SOL);
+    let trader_tokens = l.env.token_balance(get_associated_token_address(&trader.pubkey(), &mint)).await;
+    assert!(trader_tokens > 0);
+    assert!(c.batch_tokens_out > trader_tokens, "the batch bought first, at the lower price: 2 SOL buys more than 1 SOL after it");
+    assert_eq!(c.real_tokens, launch::CURVE_SUPPLY - c.batch_tokens_out - trader_tokens);
+    assert_eq!(l.env.lamports(curve).await, curve_lamports_expected(&mut l.env, &c).await);
+}
+
+#[tokio::test]
+async fn cross_stops_at_the_cap_and_keeps_the_rest_for_refunds() {
+    let mut l = launch_with(150, 1_000, 0).await.unwrap(); // 10% cap: 80M tokens, about 2.4 SOL
+    let (curve, mint, global) = (l.curve, l.mint, l.global);
+    let trader = l.trader.insecure_clone();
+    l.env.send(&[deposit_open_ix(trader.pubkey(), global, mint, 10 * SOL)], &[&trader]).await.unwrap();
+    l.env.warp(151).await;
+    let (fee_recipient, insurance) = (l.env.fee_recipient, l.env.insurance);
+    l.env.send(&[cross_open_ix(global, curve, fee_recipient, insurance)], &[]).await.unwrap();
+    let c: launch::Curve = l.env.get(curve).await;
+    assert_eq!(c.batch_tokens_out, 80_000_000 * launch::ONE_TOKEN, "exactly the cap");
+    assert!(c.batch_spent_lamports < 3 * SOL && c.batch_spent_lamports > 2 * SOL, "spent {}", c.batch_spent_lamports);
+    assert_eq!(c.virtual_tokens, launch::INITIAL_VIRTUAL_TOKENS - c.batch_tokens_out);
+    // The unspent 7-odd SOL stays on the curve for the claims, apart from real_sol.
+    assert_eq!(l.env.lamports(curve).await, curve_lamports_expected(&mut l.env, &c).await);
+}
+
+#[tokio::test]
+async fn empty_window_crosses_to_an_open_curve() {
+    let mut l = launch_with(150, 4_000, 0).await.unwrap();
+    let (curve, global) = (l.curve, l.global);
+    let before: launch::Curve = l.env.get(curve).await;
+    l.env.warp(151).await;
+    let (fee_recipient, insurance) = (l.env.fee_recipient, l.env.insurance);
+    l.env.send(&[cross_open_ix(global, curve, fee_recipient, insurance)], &[]).await.unwrap();
+    let c: launch::Curve = l.env.get(curve).await;
+    assert_eq!((c.opening_status, c.batch_tokens_out, c.batch_spent_lamports), (launch::OPENING_CROSSED, 0, 0));
+    assert_eq!((c.virtual_sol, c.real_sol), (before.virtual_sol, 0));
+    assert_eq!(c.last_price_q64, before.last_price_q64);
+    let trader = l.trader.insecure_clone();
+    l.env.send(&[(l.buy_ix)(SOL)], &[&trader]).await.unwrap();
 }
 
 #[tokio::test]

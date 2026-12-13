@@ -445,7 +445,17 @@ pub mod ringside_launch {
         let curve = &mut ctx.accounts.curve;
         require!(!curve.complete, LaunchError::CurveComplete);
 
-        require!(curve.opening_status != OPENING_WINDOW, LaunchError::OpeningWindowOpen);
+        let mut cross_fees = (0, 0);
+        if curve.opening_status == OPENING_WINDOW {
+            // The window has to be over; then the first trade crosses the batch itself,
+            // so trading never waits on a keeper.
+            require!(clock.slot >= curve.window_end_slot, LaunchError::OpeningWindowOpen);
+            cross_fees = run_cross(
+                curve,
+                global,
+                clock.slot,
+            )?;
+        }
 
         let (tokens_out, fees) = curve.quote_buy(sol_in, global)?;
         require!(tokens_out > 0 && tokens_out >= min_tokens_out, LaunchError::Slippage);
@@ -480,6 +490,12 @@ pub mod ringside_launch {
             curve.complete = true;
             emit!(CurveCompleted { mint: mint_key, real_sol: curve.real_sol, slot: clock.slot });
         }
+        pay_cross_fees(
+            &curve.to_account_info(),
+            &ctx.accounts.fee_recipient.to_account_info(),
+            &ctx.accounts.insurance_recipient.to_account_info(),
+            cross_fees,
+        )?;
         emit!(TradeEvent {
             mint: mint_key,
             trader: ctx.accounts.trader.key(),
@@ -498,7 +514,15 @@ pub mod ringside_launch {
         let global = &ctx.accounts.global;
         let curve = &mut ctx.accounts.curve;
         require!(!curve.complete, LaunchError::CurveComplete);
-        require!(curve.opening_status != OPENING_WINDOW, LaunchError::OpeningWindowOpen);
+        let mut cross_fees = (0, 0);
+        if curve.opening_status == OPENING_WINDOW {
+            require!(clock.slot >= curve.window_end_slot, LaunchError::OpeningWindowOpen);
+            cross_fees = run_cross(
+                curve,
+                global,
+                clock.slot,
+            )?;
+        }
         require!(tokens_in > 0, LaunchError::ZeroAmount);
 
         let gross = curve.quote_sell_gross(tokens_in)?;
@@ -536,6 +560,12 @@ pub mod ringside_launch {
         ctx.accounts.trader.to_account_info().add_lamports(net_out)?;
         ctx.accounts.fee_recipient.to_account_info().add_lamports(protocol)?;
         ctx.accounts.insurance_recipient.to_account_info().add_lamports(insurance)?;
+        pay_cross_fees(
+            &curve_ai,
+            &ctx.accounts.fee_recipient.to_account_info(),
+            &ctx.accounts.insurance_recipient.to_account_info(),
+            cross_fees,
+        )?;
 
         emit!(TradeEvent {
             mint: curve.mint,
@@ -597,6 +627,31 @@ pub mod ringside_launch {
 
     /// Pays the creator `creator_fees_owed` (the early 20%) at any time, plus
     /// `creator_fees_locked` once the curve has graduated.
+    /// Crosses a launch's opening batch once its window is over: the whole batch
+    /// buys from the curve in one step, up to the cap, at one average price. Anyone
+    /// can call it (the keeper does); the first buy or sell after the window does the
+    /// same thing inline. Touches only the curve, never the deposit accounts. After
+    /// it the curve trades as today and its price history starts at the cross.
+    pub fn cross_open(ctx: Context<CrossOpen>) -> Result<()> {
+        require!(!ctx.accounts.global.paused, LaunchError::Paused);
+        let slot = Clock::get()?.slot;
+        let curve = &mut ctx.accounts.curve;
+        require!(!curve.complete, LaunchError::CurveComplete);
+        require!(curve.opening_status == OPENING_WINDOW, LaunchError::NoOpeningWindow);
+        require!(slot >= curve.window_end_slot, LaunchError::OpeningWindowOpen);
+        let fees = run_cross(
+            curve,
+            &ctx.accounts.global,
+            slot,
+        )?;
+        pay_cross_fees(
+            &curve.to_account_info(),
+            &ctx.accounts.fee_recipient.to_account_info(),
+            &ctx.accounts.insurance_recipient.to_account_info(),
+            fees,
+        )
+    }
+
     pub fn claim_creator_fees(ctx: Context<ClaimCreatorFees>) -> Result<()> {
         let curve = &mut ctx.accounts.curve;
         let mut amount = curve.creator_fees_owed;
@@ -780,6 +835,53 @@ pub struct BuyFees {
 
 fn mul_bps(amount: u64, bps: u16) -> Result<u64> {
     Ok(((amount as u128) * (bps as u128) / BPS as u128) as u64)
+}
+
+/// The cross: quote the batch, book it on the curve and emit `OpeningCrossed`.
+/// Returns the protocol and insurance fees, which the caller pays out of the
+/// deposits held by the curve account with `pay_cross_fees` after its own CPIs
+/// (moving lamports before a CPI that doesn't carry the recipients unbalances it).
+/// The creator fee stays booked on the curve like a buy's; the unspent part of the
+/// deposits stays on the curve for the claims.
+#[inline(never)]
+fn run_cross<'info>(
+    curve: &mut Account<'info, Curve>,
+    global: &Global,
+    slot: u64,
+) -> Result<(u64, u64)> {
+    let (tokens_out, fees) = curve.quote_cross(global)?;
+    curve.apply_cross(tokens_out, &fees, slot)?;
+    emit!(OpeningCrossed {
+        mint: curve.mint,
+        batch_gross_lamports: curve.batch_gross_lamports,
+        spent_lamports: fees.gross_in,
+        tokens_out,
+        depositors: curve.batch_depositors,
+        protocol_fee: fees.protocol,
+        creator_fee: fees.creator,
+        insurance_fee: fees.insurance,
+        price_q64: curve.last_price_q64,
+        slot,
+    });
+    Ok((fees.protocol, fees.insurance))
+}
+
+/// Pays the cross's protocol and insurance fees from the curve account. Call it after
+/// the instruction's last CPI.
+fn pay_cross_fees<'info>(
+    curve: &AccountInfo<'info>,
+    fee_recipient: &AccountInfo<'info>,
+    insurance_recipient: &AccountInfo<'info>,
+    (protocol, insurance): (u64, u64),
+) -> Result<()> {
+    let paid_out = protocol.checked_add(insurance).ok_or(LaunchError::MathOverflow)?;
+    if paid_out == 0 {
+        return Ok(());
+    }
+    curve.sub_lamports(paid_out)?;
+    fee_recipient.add_lamports(protocol)?;
+    insurance_recipient.add_lamports(insurance)?;
+    Ok(())
 }
 
 fn pay_buy<'info>(
@@ -977,6 +1079,59 @@ impl Curve {
         Ok(())
     }
 
+    /// What the opening cross buys: the whole batch through `quote_buy`, or exactly
+    /// `batch_cap_tokens` when the batch would buy more, charging only the gross that
+    /// needs (the rest of the deposits is refunded at claim). An empty batch buys nothing.
+    pub fn quote_cross(&self, g: &Global) -> Result<(u64, BuyFees)> {
+        let gross_in = self.batch_gross_lamports;
+        if gross_in == 0 {
+            return Ok((0, BuyFees { gross_in: 0, net_in: 0, protocol: 0, creator: 0, insurance: 0 }));
+        }
+        let (out, fees) = self.quote_buy(gross_in, g)?;
+        let cap = self.batch_cap_tokens;
+        if out <= cap {
+            return Ok((out, fees));
+        }
+        // The net SOL that moves the curve down by exactly `cap` tokens, and the gross
+        // that pays it after fees. It never exceeds the batch (the whole batch buys more
+        // than the cap); rounding up can land 1 lamport above, as in `quote_buy`'s last buy.
+        let total_bps = (g.protocol_fee_bps + g.creator_fee_bps + g.insurance_fee_bps) as u64;
+        let k = self.k();
+        let x = self.virtual_sol as u128;
+        let y = self.virtual_tokens as u128;
+        let net = (ceil_div(k, y - cap as u128) - x) as u64;
+        let gross = (ceil_div((net as u128) * BPS as u128, (BPS - total_bps) as u128) as u64).min(gross_in);
+        let protocol = mul_bps(gross, g.protocol_fee_bps)?;
+        let creator = mul_bps(gross, g.creator_fee_bps)?;
+        let insurance = gross
+            .checked_sub(net)
+            .and_then(|f| f.checked_sub(protocol))
+            .and_then(|f| f.checked_sub(creator))
+            .ok_or(LaunchError::MathOverflow)?;
+        Ok((cap, BuyFees { gross_in: gross, net_in: net, protocol, creator, insurance }))
+    }
+
+    /// Books the cross on the curve as one buy, stores the batch totals, opens trading
+    /// and restarts the price history at the post-cross spot, so the TWAP never averages
+    /// in a launch price nobody could trade at.
+    fn apply_cross(&mut self, tokens_out: u64, fees: &BuyFees, slot: u64) -> Result<()> {
+        if tokens_out > 0 {
+            self.apply_buy(fees.net_in, tokens_out, fees.creator, slot)?;
+        } else {
+            self.accumulate(slot);
+        }
+        self.batch_tokens_out = tokens_out;
+        self.batch_spent_lamports = fees.gross_in;
+        self.opening_status = OPENING_CROSSED;
+        self.opened_slot = slot;
+        self.last_price_q64 = self.spot_price_q64();
+        self.last_slot = slot;
+        self.obs_index = 0;
+        self.observations[0] = Observation { slot, cumulative: self.price_cumulative };
+        self.obs_count = 1;
+        Ok(())
+    }
+
     /// Rolls the accumulator forward to `slot` at the last price.
     pub fn accumulate(&mut self, slot: u64) {
         let dt = slot.saturating_sub(self.last_slot) as u128;
@@ -1163,6 +1318,20 @@ pub struct DepositOpen<'info> {
     pub token_program: Program<'info, Token>,
     pub associated_token_program: Program<'info, AssociatedToken>,
     pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct CrossOpen<'info> {
+    #[account(seeds = [SEED_GLOBAL], bump = global.bump)]
+    pub global: Box<Account<'info, Global>>,
+    #[account(mut, seeds = [SEED_CURVE, curve.mint.as_ref()], bump = curve.bump)]
+    pub curve: Box<Account<'info, Curve>>,
+    /// CHECK: checked against global.
+    #[account(mut, address = global.fee_recipient)]
+    pub fee_recipient: UncheckedAccount<'info>,
+    /// CHECK: checked against global.
+    #[account(mut, address = global.insurance_recipient)]
+    pub insurance_recipient: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
@@ -1590,6 +1759,24 @@ pub struct TradeEvent {
 }
 
 #[event]
+pub struct OpeningCrossed {
+    pub mint: Pubkey,
+    /// All deposits, the dev buy included.
+    pub batch_gross_lamports: u64,
+    /// What the cross spent, fees included; the rest is refunded at claim.
+    pub spent_lamports: u64,
+    /// Tokens bought for the batch, shared pro rata at claim.
+    pub tokens_out: u64,
+    pub depositors: u64,
+    pub protocol_fee: u64,
+    pub creator_fee: u64,
+    pub insurance_fee: u64,
+    /// Spot price right after the cross, Q64.64; trading and the TWAP start here.
+    pub price_q64: u128,
+    pub slot: u64,
+}
+
+#[event]
 pub struct OpeningDeposited {
     pub mint: Pubkey,
     pub buyer: Pubkey,
@@ -1678,6 +1865,8 @@ pub enum LaunchError {
     OpeningWindowClosed,
     #[msg("Opening deposit is below the minimum")]
     OpeningDepositTooSmall,
+    #[msg("No opening window to cross: the launch has none, or it has crossed")]
+    NoOpeningWindow,
 }
 
 #[cfg(test)]
@@ -1882,6 +2071,88 @@ mod tests {
         assert!((spot_after / p0 - 2.031).abs() < 0.005, "spot {}", spot_after / p0);
         // Geometric mean: spot / average == average / launch.
         assert!(((spot_after / avg) / (avg / p0) - 1.0).abs() < 1e-6);
+    }
+
+    fn windowed(gross: u64, cap_bps: u16) -> Curve {
+        let mut c = fresh_curve();
+        c.last_price_q64 = c.spot_price_q64();
+        c.opening_status = OPENING_WINDOW;
+        c.window_end_slot = 300;
+        c.batch_cap_tokens = opening_cap_tokens(cap_bps);
+        c.batch_gross_lamports = gross;
+        c
+    }
+
+    #[test]
+    fn cross_below_the_cap_is_one_buy_of_the_whole_batch() {
+        let g = global();
+        for gross in [1u64, 10_000_000, 1_000_000_000, 5_000_000_000] {
+            let c = windowed(gross, 4_000);
+            let (out, fees) = c.quote_cross(&g).unwrap();
+            let (buy_out, buy_fees) = c.quote_buy(gross, &g).unwrap();
+            assert_eq!(out, buy_out);
+            assert_eq!(fees.gross_in, gross, "below the cap the whole batch is spent");
+            assert_eq!((fees.net_in, fees.protocol, fees.creator, fees.insurance), (buy_fees.net_in, buy_fees.protocol, buy_fees.creator, buy_fees.insurance));
+        }
+    }
+
+    #[test]
+    fn cross_above_the_cap_buys_exactly_the_cap_and_spends_less() {
+        let g = global();
+        for (gross, cap_bps) in [(13_000_000_000u64, 4_000u16), (50_000_000_000, 4_000), (400_000_000_000, 4_000), (3_000_000_000, 1_000), (7_000_000_000, 2_500)] {
+            let c = windowed(gross, cap_bps);
+            let cap = opening_cap_tokens(cap_bps);
+            let (out, fees) = c.quote_cross(&g).unwrap();
+            assert_eq!(out, cap, "gross {gross}");
+            assert!(fees.gross_in <= gross);
+            assert_eq!(fees.gross_in, fees.net_in + fees.protocol + fees.creator + fees.insurance);
+            // Fees match a normal buy of the same gross to within rounding.
+            assert_eq!(fees.protocol, mul_bps(fees.gross_in, g.protocol_fee_bps).unwrap());
+            assert_eq!(fees.creator, mul_bps(fees.gross_in, g.creator_fee_bps).unwrap());
+            let mut after = c.clone();
+            after.apply_cross(out, &fees, 400).unwrap();
+            assert_eq!(after.virtual_tokens, INITIAL_VIRTUAL_TOKENS - cap, "the cap binds exactly");
+        }
+        // The plan's 40% row: about 12.88 SOL spent.
+        let (_, fees) = windowed(50_000_000_000, 4_000).quote_cross(&g).unwrap();
+        assert!((fees.gross_in as f64 / 1e9 - 12.88).abs() < 0.01, "spent {}", fees.gross_in);
+    }
+
+    #[test]
+    fn cross_opens_trading_and_restarts_price_history() {
+        let g = global();
+        let mut c = windowed(2_000_000_000, 4_000);
+        c.batch_depositors = 3;
+        // Some history from the window: an observation and an accumulator that would
+        // otherwise average the launch price into the TWAP.
+        c.accumulate(150);
+        c.record_observation(150);
+        let (out, fees) = c.quote_cross(&g).unwrap();
+        c.apply_cross(out, &fees, 310).unwrap();
+        assert_eq!(c.opening_status, OPENING_CROSSED);
+        assert_eq!(c.opened_slot, 310);
+        assert_eq!((c.batch_tokens_out, c.batch_spent_lamports), (out, 2_000_000_000));
+        assert_eq!(c.real_sol, fees.net_in);
+        assert_eq!(c.real_tokens, CURVE_SUPPLY - out);
+        assert_eq!(c.creator_fees_owed + c.creator_fees_locked, fees.creator);
+        assert_eq!(c.last_price_q64, c.spot_price_q64());
+        assert_eq!((c.obs_count, c.obs_index, c.observations[0].slot, c.last_slot), (1, 0, 310, 310));
+        assert!(c.last_price_q64 > fresh_curve().spot_price_q64());
+        // The TWAP right after the cross, and over any window, is the post-cross spot.
+        assert_eq!(c.twap_q64(310, 300), c.last_price_q64);
+        assert_eq!(c.twap_q64(900, 300), c.last_price_q64);
+    }
+
+    #[test]
+    fn empty_cross_only_opens_trading() {
+        let g = global();
+        let mut c = windowed(0, 4_000);
+        let (out, fees) = c.quote_cross(&g).unwrap();
+        assert_eq!((out, fees.gross_in, fees.net_in, fees.protocol, fees.creator, fees.insurance), (0, 0, 0, 0, 0, 0));
+        c.apply_cross(out, &fees, 305).unwrap();
+        assert_eq!((c.opening_status, c.opened_slot), (OPENING_CROSSED, 305));
+        assert_eq!((c.virtual_sol, c.virtual_tokens, c.real_sol), (INITIAL_VIRTUAL_SOL, INITIAL_VIRTUAL_TOKENS, 0));
+        assert_eq!(c.last_price_q64, fresh_curve().spot_price_q64());
     }
 
     /// The dev deposit's 5% bound holds through the batch: at the batch's average price a
