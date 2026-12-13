@@ -229,21 +229,28 @@ Error codes are short strings the page maps to words: the decoder's codes, then 
 
 ## 9. Planner (W PR2)
 
-A pure function, `plan(views, ladders, now) -> actions`, so it is tested without a chain. It reads the same public views the keeper
-reads. For each stored ladder, in this order:
+A pure function, `planWatch({ watchtower, now, watched }) -> actions`, so it is tested without a chain. It reads public views like
+the keeper's, plus the fields a refresh binds (seq, commitment, params_version, widths, funding index, max rate). For each stored ladder,
+in this order, the first rule that applies decides:
 
-1. **Drop** the ladder (and alert the trader) when the account is gone, not `Open` and not `PendingClose`, its commitment or
-   `params_version` differs from the ladder's, or the refresher entry is gone or names another key.
-2. **Skip** a `PendingClose` account. It cannot be refreshed. If its close is not filled within the keeper's usual time, alert the
-   operator (keeper fill lag).
-3. **Exhausted**: when `account.seq >= firstSeq + depth`, alert the trader once and keep the row until it is replaced or dropped.
-4. **Not due**: do nothing unless `needsRefresh` (client/src/zk/refresh.ts) says so, the same rule the page uses: the mark within 25%
-   of the half-width of either edge, under 2 h of the range left, or the out-of-range clock started.
-5. **Funding**: when `index - iProof > slack` or Fmax for the market now differs from `fmax`, the ladder can never land again. Alert the
-   trader to rebuild, alert the operator if a market's `max_rate_per_hour` or `params_version` changed, and drop it.
-6. **Pick** the range of row `account.seq` whose centre is nearest the mark and which passes `rangeOnGrid` for the mark now. When none
-   does, the mark has left the band: alert the trader once.
-7. **Act**: one `refresh_delegated` with that proof, `lo`, `hi`, `iProof`, and the market's price accounts in `remaining`.
+1. **Drop** the ladder when the account is gone or not `Open` or `PendingClose`; its owner, market, commitment or `params_version`
+   differs from the ladder's; the refresher entry is gone, names another key or holds another commitment; or the ladder's width is not
+   one of the position's.
+2. **Skip** a `PendingClose` account. It cannot be refreshed. If its close is not filled within the keeper's usual time, the loop alerts
+   the operator (keeper fill lag).
+3. **Drop** when the ladder can never land again, checked before "due" so the trader hears early: Fmax for the market now differs from
+   the ladder's `fmax` (the max rate was lowered), or the funding index, projected to now the way `accrue_funding` would, is more than
+   the slack past `iProof` (or behind it). The loop alerts the trader to rebuild, and the operator when a market changed.
+4. **Exhausted**: when `account.seq >= firstSeq + depth`, alert the trader and keep the row until it is replaced or dropped.
+5. **Not due**: do nothing without a usable mark, or unless `needsRefresh` (client/src/zk/refresh.ts) says so, the same rule the page
+   uses: the mark within 25% of the half-width of either edge, under 2 h of the range left, or the out-of-range clock started.
+6. **Pick** the range whose centre is nearest the mark among those `rangeOnGrid` accepts at the mark now. When none does, the mark has
+   left the band: alert. When the ladder starts at a later seq than the account's, alert ("ahead").
+7. **Act**: one `refresh_delegated` with the proof of row `account.seq - firstSeq` for that range, `lo`, `hi`, `iProof`, and the
+   market's price accounts in `remaining`.
+
+A pass lists refreshes first, most urgent first: the out-of-range clock started, then the soonest expiry. Drops and alerts repeat every
+pass while their cause holds; the loop sends each to the trader once per ladder hash and reason.
 
 After a failed send the planner backs off for that account (5 s, then 15 s, then 30 s). `BadRange` means the mark moved between the pick
 and the landing; the next pass simply picks again. A duplicate send fails on seq and costs only its fee.
