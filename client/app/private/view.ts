@@ -1,6 +1,6 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel } from "./copy";
-import { lateClaim, leverageCap, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
+import { lateClaim, leverageCap, openPreview, positionsByMarket, positionView, watchtowerCover, type PositionView, type State } from "./state";
 import { isMemecoin, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
 
@@ -147,7 +147,7 @@ export function mount(root: HTMLElement) {
 
     const ready = s.step === "ready" && s.market !== null;
     const o = openPreview(s);
-    paint("open", `${ready}|${s.marketId}|${JSON.stringify(s.form)}|${s.busy}|${s.market?.maxLev}|${s.market?.maintBps}|${s.market?.tiers.join()}|${s.market?.rangeWidthsBps.join()}|${s.market?.maxNotional}|${s.market?.openFee}|${s.market?.markQ64}|${s.market?.bandBps}|${s.market?.maxRatePerHour}`, () => {
+    paint("open", `${ready}|${s.marketId}|${JSON.stringify(s.form)}|${s.busy}|${s.market?.maxLev}|${s.market?.maintBps}|${s.market?.tiers.join()}|${s.market?.rangeWidthsBps.join()}|${s.market?.maxNotional}|${s.market?.openFee}|${s.market?.markQ64}|${s.market?.bandBps}|${s.market?.maxRatePerHour}|${s.market?.refreshSlackSecs}`, () => {
       if (!ready || !s.market) return [];
       const m = s.market;
       const f = s.form;
@@ -171,6 +171,7 @@ export function mount(root: HTMLElement) {
           row("Open fee", `${fmtUsdc(m.openFee)} USDC`),
           row("Close fee", `${fmtUsdc(m.closeFee)} USDC`)),
         o.capped ? h("p", { class: "muted" }, "Size is capped at the market's maximum.") : null,
+        watchtowerCover(s) === 0 ? h("p", { class: "warn", role: "note", id: "watchtower-cover" }, COPY.watchtowerNoCover) : null,
         h("p", { class: "muted" }, COPY.proving),
         h("button", { class: f.side === 0 ? "long" : "short", disabled: !o.ok || !!s.busy, onclick: hd.open }, `Open ${f.side === 0 ? "long" : "short"}`))];
     });

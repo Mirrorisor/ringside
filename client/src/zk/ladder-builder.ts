@@ -6,30 +6,17 @@
 import { PublicKey } from "@solana/web3.js";
 import { refreshWitness, type Position, type Witness } from "./inputs.js";
 import {
-  BAND_BUCKETS_BPS, DEFAULT_DEPTH, LADDER_KIND_SEQ, LADDER_VERSION, MAX_DEPTH, encodeLadder, ladderHash, ladderRanges, maxStepBps, uploadMessage,
+  DEFAULT_DEPTH, LADDER_KIND_SEQ, LADDER_VERSION, MAX_DEPTH, encodeLadder, ladderHash, ladderRanges, maxStepBps, uploadMessage,
   type BandBps, type Ladder, type LadderCluster,
 } from "./ladder.js";
 import type { ProofBytes } from "./program.js";
 import { projectedIndex, refreshFmax, type WatchAccount, type WatchMarket } from "./watchtower.js";
 
-const F = 10n ** 12n; // FUNDING_SCALE
+import { coverBand } from "./ladder-cover.js";
+
+export { coverBand, healthyAt, refreshProvable } from "./ladder-cover.js";
+
 const BPS = 10_000n;
-const TWO_96 = 1n << 96n;
-const TWO_80 = 1n << 80n;
-
-/** The refresh circuit's health inequality at one mark (refresh.circom `HealthAt`, zk/spec/math.mjs `healthyAt`). side 0 = long. */
-export function healthyAt(p: { side: bigint; N: bigint; C: bigint; E: bigint; m: bigint; dI: bigint; Fmax: bigint; maintBps: bigint }): boolean {
-  const sgn = p.side === 0n ? 1n : -1n;
-  const lhs = (p.C * F - p.N * (p.dI + p.Fmax)) * p.E * BPS + sgn * p.N * (p.m - p.E) * BPS * F;
-  return lhs >= p.N * p.m * p.maintBps * F;
-}
-
-/** Everything the refresh circuit checks for one range, without proving: bit widths, lo <= hi, and health at both ends. */
-export function refreshProvable(p: { side: bigint; N: bigint; C: bigint; E: bigint; lo: bigint; hi: bigint; dI: bigint; Fmax: bigint; maintBps: bigint }): boolean {
-  if (p.N < 1n || p.E < 1n || p.lo < 1n || p.lo > p.hi || p.hi >= TWO_96 || p.E >= TWO_96) return false;
-  if (p.dI < 0n || p.dI >= TWO_80 || p.Fmax < 0n || p.Fmax >= TWO_80) return false;
-  return healthyAt({ ...p, m: p.lo }) && healthyAt({ ...p, m: p.hi });
-}
 
 /** What the builder needs about the position: its secrets (from keys.ts) and the on-chain values the proofs bind. */
 export interface BuildPosition extends Omit<Position, "seq" | "paramsVersion"> {
@@ -69,16 +56,11 @@ export function chooseBand(pos: BuildPosition, chain: BuildChain, now: number, w
   const stepBps = maxStepBps(widthBps);
   const iProof = projectedIndex(chain.market, now);
   const fmax = refreshFmax(chain.market, chain.account);
-  const dI = iProof - pos.Isnap;
-  for (const bandBps of [...BAND_BUCKETS_BPS].sort((a, b) => b - a)) {
-    let ranges: { lo: bigint; hi: bigint }[];
-    try { ranges = ladderRanges(anchor, widthBps, stepBps, bandBps); } catch { continue; }
-    const ok = ranges.every((r) => refreshProvable({
-      side: BigInt(pos.side), N: pos.N, C: pos.C, E: pos.E, lo: r.lo, hi: r.hi, dI, Fmax: fmax, maintBps: BigInt(chain.account.maintBps),
-    }));
-    if (ok) return { widthBps, stepBps, bandBps, anchor, iProof, fmax, ranges };
-  }
-  return undefined;
+  const bandBps = coverBand({
+    side: BigInt(pos.side), N: pos.N, C: pos.C, E: pos.E, anchor, widthBps, dI: iProof - pos.Isnap, Fmax: fmax, maintBps: BigInt(chain.account.maintBps),
+  });
+  if (bandBps === undefined) return undefined;
+  return { widthBps, stepBps, bandBps, anchor, iProof, fmax, ranges: ladderRanges(anchor, widthBps, stepBps, bandBps) };
 }
 
 /** The width of the account's current range: the listed width whose half-width matches (hi - lo) / (hi + lo) best. */
