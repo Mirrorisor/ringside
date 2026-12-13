@@ -6,8 +6,8 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { getAddressDecoder, getAddressEncoder } from "@solana/kit";
 import {
-  CURVE_SUPPLY, MAX_DEV_BUY_TOKENS, ONE_TOKEN, OPENING_CROSSED, OPENING_NONE, OPENING_WINDOW,
-  batches, claimAmounts, claimOpenDevIx, claimOpenIx, crossOpenIx, curveAddress, decodeOpening, decodeOpeningDeposit,
+  CURVE_SUPPLY, MAX_DEV_BUY_TOKENS, ONE_TOKEN, OPENING_CROSSED, OPENING_DEPOSIT_LEN, OPENING_LIMIT_STEPS, OPENING_NONE, OPENING_NO_LIMIT_STEP, OPENING_WINDOW,
+  batches, claimAmounts, claimAmountsAt, crossBudget, crossMarginal, depositOpenLimitIx, limitGross, openingLimitBps, quoteCrossSteps, stepTotals, claimOpenDevIx, claimOpenIx, crossOpenIx, curveAddress, decodeOpening, decodeOpeningDeposit,
   depositOpenIx, openingCapTokens, openingDepositAddress, openingWork, previewDeposit, quoteBuy, quoteCross, sendWithSplit,
 } from "../dist/opening.js";
 
@@ -36,6 +36,54 @@ test("claims match the program to the lamport", () => {
     n++;
   }
   assert.ok(n > 20, `${n} claim vectors`);
+});
+
+test("limit price crosses and claims match the program to the lamport", () => {
+  let n = 0;
+  for (const l of lines.filter((l) => l.startsWith("lcross "))) {
+    const f = l.split(" ").slice(1);
+    const [vs, vt, rt, capBps] = f.slice(0, 4).map(BigInt);
+    const r = { virtualSol: vs, virtualTokens: vt, realTokens: rt };
+    const booked = Array(OPENING_LIMIT_STEPS).fill(0n);
+    for (const p of f[4].split(",")) { const [s, v] = p.split(":"); booked[Number(s)] += BigInt(v); }
+    const gross = booked.reduce((a, b) => a + b, 0n);
+    const totals = stepTotals(gross, booked);
+    const { out, fees } = quoteCrossSteps(r, totals, openingCapTokens(Number(capBps)));
+    const m = crossMarginal(totals, fees.grossIn);
+    const want = f.slice(5, 13).map(BigInt);
+    assert.deepEqual([out, fees.grossIn, fees.netIn, fees.protocol, fees.creator, fees.insurance, BigInt(m.step), m.filled], want, l);
+    for (const c of f.slice(13)) {
+      const [s, t, rf] = c.split(":");
+      const got = claimAmountsAt(totals[Number(s)], Number(s), totals, fees.grossIn, out);
+      assert.deepEqual([got.tokens, got.refund], [BigInt(t), BigInt(rf)], `${l} step ${s}`);
+    }
+    n++;
+  }
+  assert.ok(n >= 10, `${n} limit vectors`);
+});
+
+test("the limit grid and its budgets: 1.015x to 1.48x, and the top never binds below the cap", () => {
+  assert.deepEqual([openingLimitBps(0), openingLimitBps(OPENING_NO_LIMIT_STEP)], [10_150n, 14_800n]);
+  const cap = openingCapTokens(4_000);
+  const { fees } = quoteCross(MAINNET, 1_000n * 1_000_000_000n, cap);
+  assert.ok(limitGross(MAINNET, OPENING_NO_LIMIT_STEP) > fees.grossIn);
+  // With all the SOL at one step, the steps change nothing.
+  for (const gross of [3_000_000_000n, 40_000_000_000n]) {
+    assert.deepEqual(quoteCrossSteps(MAINNET, stepTotals(gross), cap), quoteCross(MAINNET, gross, cap));
+    assert.equal(crossBudget(MAINNET, stepTotals(gross)), gross < limitGross(MAINNET, OPENING_NO_LIMIT_STEP) ? gross : limitGross(MAINNET, OPENING_NO_LIMIT_STEP));
+  }
+});
+
+test("the preview with a limit: a low limit behind a big batch gets its SOL back, a high one fills", () => {
+  const cap = openingCapTokens(4_000), SOL = 1_000_000_000n;
+  const steps = Array(OPENING_LIMIT_STEPS).fill(0n);
+  steps[OPENING_NO_LIMIT_STEP] = 3n * SOL;
+  const low = previewDeposit(MAINNET, 3n * SOL, cap, SOL, undefined, { steps, step: 0 });
+  assert.deepEqual([low.tokens, low.refund], [0n, SOL], "1.015x is passed by the 3 SOL above it");
+  const high = previewDeposit(MAINNET, 3n * SOL, cap, SOL, undefined, { steps, step: 20 });
+  assert.equal(high.refund, 0n);
+  const plain = previewDeposit(MAINNET, 3n * SOL, cap, SOL);
+  assert.equal(high.tokens, plain.tokens, "a limit nobody reaches fills like no limit");
 });
 
 test("a 40% cap on mainnet costs about 12.88 SOL, as in the plan", () => {
@@ -71,11 +119,12 @@ test("the dev share stays under 5% of supply for any dev buy create_token accept
   }
 });
 
-function curveBytes({ status, windowEnd = 0n, gross = 0n, out = 0n, spent = 0n, dev = 0n, depositors = 0n }) {
+function curveBytes({ status, windowEnd = 0n, gross = 0n, out = 0n, spent = 0n, dev = 0n, depositors = 0n, steps = [] }) {
   const strings = [Buffer.from("Name"), Buffer.from("SYM"), Buffer.from("")];
   const head = 8 + 64 + strings.reduce((s, b) => s + 4 + b.length, 0);
   const lockedAt = head + 8 * 7 + 2 + 8 + 8 + 16 + 16 + 8 + 32 * 24 + 3;
-  const len = lockedAt + 8 + 8 * 8 + 1;
+  const statusAt = lockedAt + 8 + 8 * 8;
+  const len = statusAt + 1 + 8 * OPENING_LIMIT_STEPS;
   const b = Buffer.alloc(len);
   disc("account", "Curve").copy(b, 0);
   Buffer.from(getAddressEncoder().encode(addr(1))).copy(b, 8);
@@ -85,7 +134,8 @@ function curveBytes({ status, windowEnd = 0n, gross = 0n, out = 0n, spent = 0n, 
   b.writeBigUInt64LE(MAINNET.virtualSol, o); b.writeBigUInt64LE(MAINNET.virtualTokens, o + 8); b.writeBigUInt64LE(7n, o + 16); b.writeBigUInt64LE(CURVE_SUPPLY, o + 24);
   b.writeBigUInt64LE(99n, o + 56 + 2); // created_slot
   [windowEnd, openingCapTokens(4_000), gross, depositors, out, spent, 0n, dev].forEach((v, i) => b.writeBigUInt64LE(v, lockedAt + 8 + 8 * i));
-  b[len - 1] = status;
+  b[statusAt] = status;
+  steps.forEach((v, i) => b.writeBigUInt64LE(v, statusAt + 1 + 8 * i));
   return new Uint8Array(b);
 }
 
@@ -99,18 +149,27 @@ test("decodeOpening reads every batch field, and a short curve reads as no windo
   assert.equal(c.createdSlot, 99n);
   assert.deepEqual([c.windowEndSlot, c.batchCapTokens, c.batchGrossLamports, c.batchDepositors, c.devDepositLamports, c.openingStatus], [400n, openingCapTokens(4_000), 5n, 3n, 2n, OPENING_WINDOW]);
   const full = curveBytes({ status: OPENING_WINDOW });
-  const old = decodeOpening(addr(9), full.subarray(0, full.length - 73));
+  const old = decodeOpening(addr(9), full.subarray(0, full.length - 8 * OPENING_LIMIT_STEPS - 73));
   assert.deepEqual([old.openingStatus, old.windowEndSlot], [OPENING_NONE, 0n]);
+  assert.ok(old.batchStepLamports.every((v) => v === 0n));
+  // Limit steps: read after opening_status; a curve resized only for PR 3 reads them as zeros.
+  const steps = Array.from({ length: OPENING_LIMIT_STEPS }, (_, i) => BigInt(i * 1000));
+  assert.deepEqual(decodeOpening(addr(9), curveBytes({ status: OPENING_WINDOW, steps })).batchStepLamports, steps);
+  const pr3 = decodeOpening(addr(9), full.subarray(0, full.length - 8 * OPENING_LIMIT_STEPS));
+  assert.deepEqual([pr3.openingStatus, pr3.batchStepLamports.every((v) => v === 0n)], [OPENING_WINDOW, true]);
 });
 
 test("decodeOpeningDeposit", () => {
-  const b = Buffer.alloc(82);
+  const b = Buffer.alloc(OPENING_DEPOSIT_LEN);
   disc("account", "OpeningDeposit").copy(b, 0);
   Buffer.from(getAddressEncoder().encode(addr(1))).copy(b, 8);
   Buffer.from(getAddressEncoder().encode(addr(3))).copy(b, 40);
   b.writeBigUInt64LE(123n, 72);
   const d = decodeOpeningDeposit(addr(5), new Uint8Array(b));
-  assert.deepEqual([d.mint, d.buyer, d.lamports, d.claimed], [addr(1), addr(3), 123n, false]);
+  assert.deepEqual([d.mint, d.buyer, d.lamports, d.claimed, d.limitStep], [addr(1), addr(3), 123n, false, 0]);
+  b[82] = 7;
+  assert.equal(decodeOpeningDeposit(addr(5), new Uint8Array(b)).limitStep, 7);
+  assert.equal(decodeOpeningDeposit(addr(5), new Uint8Array(b).subarray(0, 82)).limitStep, OPENING_NO_LIMIT_STEP, "an account from before limit prices");
 });
 
 test("instruction layouts follow the program's account structs", async () => {
@@ -122,6 +181,11 @@ test("instruction layouts follow the program's account structs", async () => {
   assert.equal(Buffer.from(dep.data).readBigUInt64LE(8), 250n);
   assert.equal(dep.accounts[3].address, curve);
   assert.equal(dep.accounts[4].address, await openingDepositAddress(mint, buyer));
+  const lim = await depositOpenLimitIx(buyer, mint, 250n, 3);
+  assert.deepEqual(lim.accounts, dep.accounts);
+  assert.deepEqual([...lim.data.subarray(0, 8)], [...disc("global", "deposit_open_limit")]);
+  assert.deepEqual([Buffer.from(lim.data).readBigUInt64LE(8), lim.data[16], lim.data.length], [250n, 3, 17]);
+  await assert.rejects(depositOpenLimitIx(buyer, mint, 1n, OPENING_LIMIT_STEPS));
   const cross = await crossOpenIx(mint, fee, ins);
   assert.deepEqual(cross.accounts.map((a) => a.address).slice(1), [curve, fee, ins]);
   assert.deepEqual([...cross.data], [...disc("global", "cross_open")]);

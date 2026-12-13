@@ -16,9 +16,9 @@ import { createPaperUi } from "./paper/ui";
 import { probePaper } from "./paper/api";
 import launchIdl from "../../target/idl/ringside_launch.json";
 import { feeView, type FeeInput } from "../src/creatorfees";
-import { OPENING_CROSSED, OPENING_WINDOW } from "../src/openingquote";
+import { OPENING_CROSSED, OPENING_NO_LIMIT_STEP, OPENING_WINDOW } from "../src/openingquote";
 import {
-  DEFAULT_WINDOW_SLOTS, LAUNCH_CAP_BPS, MIN_DEPOSIT_LAMPORTS, countdown, multipleText, openingPanel, priceText, solText, tokenText,
+  DEFAULT_WINDOW_SLOTS, LAUNCH_CAP_BPS, LIMIT_OPTIONS, MIN_DEPOSIT_LAMPORTS, countdown, limitText, multipleText, openingPanel, priceText, solText, tokenText,
   type MyDeposit, type OpeningCurve, type OpeningPanel,
 } from "../src/openingview";
 import {
@@ -365,7 +365,7 @@ const depositPda = (mint: PublicKey, buyer: PublicKey) => pda([enc("open_dep"), 
 function decodeMyDeposit(info: { data: Buffer } | null | undefined): MyDeposit | null {
   if (!info) return null;
   const d = launch.coder.accounts.decode("openingDeposit", info.data);
-  return { lamports: big(d.lamports), claimed: !!d.claimed };
+  return { lamports: big(d.lamports), claimed: !!d.claimed, limitStep: d.limitStep === undefined ? OPENING_NO_LIMIT_STEP : Number(d.limitStep) };
 }
 /** The curve's opening fields as bigints; a curve from before the upgrade reads as having no window. */
 function openingCurve(c: any): OpeningCurve {
@@ -374,9 +374,15 @@ function openingCurve(c: any): OpeningCurve {
     openingStatus: Number(c.openingStatus ?? 0), windowEndSlot: bn(c.windowEndSlot), batchCapTokens: bn(c.batchCapTokens),
     batchGrossLamports: bn(c.batchGrossLamports), batchDepositors: bn(c.batchDepositors), batchTokensOut: bn(c.batchTokensOut),
     batchSpentLamports: bn(c.batchSpentLamports),
+    batchStepLamports: Array.isArray(c.batchStepLamports) ? c.batchStepLamports.map(bn) : undefined,
   };
 }
 const inWindow = (c: any) => Number(c?.openingStatus ?? 0) === OPENING_WINDOW;
+/** The limit step picked in the deposit form (no limit until one is picked). */
+function pickedLimitStep(): number {
+  const v = Number(($("oLimit") as HTMLSelectElement).value);
+  return Number.isInteger(v) ? v : OPENING_NO_LIMIT_STEP;
+}
 /** The deposit typed in, in lamports. */
 function typedLamports(): bigint {
   const sol = parseFloat(($("oIn") as HTMLInputElement).value);
@@ -577,7 +583,7 @@ function render() {
 /** The opening batch card: deposits and a countdown during the window, then the cross, then this wallet's claim. */
 function renderOpening() {
   const c = st.curve;
-  const p: OpeningPanel = c && !c.migrated ? openingPanel(openingCurve(c), st.slot, st.myDeposit, typedLamports()) : { phase: "none" };
+  const p: OpeningPanel = c && !c.migrated ? openingPanel(openingCurve(c), st.slot, st.myDeposit, typedLamports(), pickedLimitStep()) : { phase: "none" };
   // A launch with a window opens its perp market only after the cross (the perps program refuses it before).
   const needsMarket = PERPS && !!c && !st.market && Number(c.openingStatus ?? 0) === OPENING_CROSSED;
   const card = $("openCard") as HTMLElement;
@@ -604,6 +610,10 @@ function renderOpening() {
       row("Worst-case average", vsLaunch(p.worstLamportsPerMillion)),
       ...(p.mine > 0n ? [row("Your deposit", solText(p.mine))] : []),
     ].join(""));
+    const sel = $("oLimit") as HTMLSelectElement;
+    sel.disabled = p.limitLocked;
+    sel.title = p.limitLocked ? "Your later deposits keep the limit of your first" : "";
+    if (sel.value !== String(p.limitStep)) sel.value = String(p.limitStep);
     const v = p.preview;
     setHtml($("oPreview"), v ? [
       row("You'd get if it closed now", `${tokenText(v.tokens)} ${c.symbol}`),
@@ -960,14 +970,19 @@ async function depositOpen() {
   if (lamports < min) return log(`The smallest deposit is ${solText(min)}.`);
   await guarded("Deposit", async () => {
     const curve = pda([enc("curve"), mint.toBuffer()], launch.programId);
-    const sig = await launch.methods.depositOpen(new BN(lamports.toString()))
+    const step = st.myDeposit && !st.myDeposit.claimed ? (st.myDeposit.limitStep ?? OPENING_NO_LIMIT_STEP) : pickedLimitStep();
+    const method = step === OPENING_NO_LIMIT_STEP
+      ? launch.methods.depositOpen(new BN(lamports.toString()))
+      : launch.methods.depositOpenLimit(new BN(lamports.toString()), step);
+    const sig = await method
       .accountsPartial({
         buyer: wallet.publicKey, global: GLOBAL, mint, curve, deposit: depositPda(mint, wallet.publicKey),
         buyerTokenAccount: getAssociatedTokenAddressSync(mint, wallet.publicKey),
         tokenProgram: TOKEN_PROGRAM_ID, associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
       })
       .rpc();
-    log(`Deposited ${solText(lamports)} into the $${c.symbol} opening batch`, sig);
+    const capped = step === OPENING_NO_LIMIT_STEP ? "" : `, paying at most ${limitText(step)} the launch price on average`;
+    log(`Deposited ${solText(lamports)} into the $${c.symbol} opening batch${capped}`, sig);
   });
 }
 
@@ -1125,6 +1140,8 @@ $("launch").addEventListener("submit", launchToken);
 $("buy").addEventListener("click", buy);
 $("sell").addEventListener("click", sellAll);
 $("oDeposit").addEventListener("click", depositOpen);
+setHtml($("oLimit"), LIMIT_OPTIONS.map((o) => `<option value="${o.step}">${esc(o.label)}</option>`).join(""));
+$("oLimit").addEventListener("change", renderOpening);
 $("oCross").addEventListener("click", crossOpen);
 $("oClaim").addEventListener("click", claimOpen);
 $("oMarket").addEventListener("click", openMarket);

@@ -76,6 +76,7 @@ What the window protects against:
 * **Block-zero snipers and launch bundles buying cheaper than everyone else.** Nobody can buy on the curve during the window, and every deposit, the creator's included, gets the same price. Being first in the window, or landing several wallets in the creation slot, buys nothing extra. So the indexer leaves the batch out of its snipe and bundle flags.
 * **The first buyers selling into the next ones at once.** Nobody holds tokens until the cross, and everyone in the batch gets them at the same moment and price.
 * **The batch selling the curve out by itself.** Its fill is capped at 40% of the curve supply (the program accepts 10% to 40%; the app always asks for 40%), and the SOL the cap leaves unspent goes back to the depositors.
+* **Paying more than you meant to.** A deposit can set a limit price (1.015x to 1.48x the launch price). If a big batch would push the average past it, the deposit fills only in part or not at all, and the rest comes back as SOL.
 * **The creator's dev buy.** It is a deposit at the batch price, held to the same 5% bound as a direct dev buy, and locked for 7 days from its claim.
 
 What it does not protect against:

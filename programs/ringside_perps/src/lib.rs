@@ -3009,7 +3009,7 @@ mod tests {
             complete: true, migrated: true, created_slot: 0, created_ts: 0, price_cumulative: 0, last_price_q64: 0, last_slot: 0,
             observations: [Observation::default(); OBSERVATIONS], obs_index: 0, obs_count: 1, bump: 0, creator_fees_locked: 0,
             window_end_slot: 0, batch_cap_tokens: 0, batch_gross_lamports: 0, batch_depositors: 0, batch_tokens_out: 0,
-            batch_spent_lamports: 0, opened_slot: 0, dev_deposit_lamports: 0, opening_status: ringside_launch::OPENING_NONE,
+            batch_spent_lamports: 0, opened_slot: 0, dev_deposit_lamports: 0, opening_status: ringside_launch::OPENING_NONE, batch_step_lamports: [0; 32],
         };
         let k = (ringside_launch::INITIAL_VIRTUAL_SOL as u128) * (ringside_launch::INITIAL_VIRTUAL_TOKENS as u128);
         c.virtual_tokens = ringside_launch::INITIAL_VIRTUAL_TOKENS - ringside_launch::CURVE_SUPPLY;
@@ -3663,7 +3663,7 @@ mod oracle_tests {
             complete: false, migrated: false, created_slot: 0, created_ts: 0, price_cumulative: 0, last_price_q64: 0, last_slot: 0,
             observations: [Observation::default(); OBSERVATIONS], obs_index: 0, obs_count: 1, bump: 0, creator_fees_locked: 0,
             window_end_slot: 0, batch_cap_tokens: 0, batch_gross_lamports: 0, batch_depositors: 0, batch_tokens_out: 0,
-            batch_spent_lamports: 0, opened_slot: 0, dev_deposit_lamports: 0, opening_status: ringside_launch::OPENING_NONE,
+            batch_spent_lamports: 0, opened_slot: 0, dev_deposit_lamports: 0, opening_status: ringside_launch::OPENING_NONE, batch_step_lamports: [0; 32],
         };
         // No window started: not quiet, and a crank starts it.
         assert!(!volume_window_quiet(&m, &c, 10 * RETIRE_IDLE_SLOTS));

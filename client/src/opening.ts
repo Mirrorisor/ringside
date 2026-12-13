@@ -11,12 +11,12 @@
  */
 import { getAddressEncoder, getProgramDerivedAddress, AccountRole, type Address, type Instruction } from "@solana/kit";
 import { ATA_PROGRAM, LAUNCH_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM, ata, ixDisc } from "./graduation.js";
-import { OPENING_CROSSED, OPENING_NONE, OPENING_WINDOW, type Reserves } from "./openingquote.js";
+import { OPENING_CROSSED, OPENING_LIMIT_STEPS, OPENING_NONE, OPENING_NO_LIMIT_STEP, OPENING_WINDOW, type Reserves } from "./openingquote.js";
 
 export * from "./openingquote.js";
 
-/** Bytes of an `OpeningDeposit` account: disc, mint, buyer, lamports, claimed, bump. */
-export const OPENING_DEPOSIT_LEN = 8 + 32 + 32 + 8 + 1 + 1;
+/** Bytes of an `OpeningDeposit` account: disc, mint, buyer, lamports, claimed, bump, limit_step. */
+export const OPENING_DEPOSIT_LEN = 8 + 32 + 32 + 8 + 1 + 1 + 1;
 
 const enc = new TextEncoder();
 const bytes = (a: Address) => new Uint8Array(getAddressEncoder().encode(a));
@@ -49,6 +49,8 @@ export interface OpeningState extends Reserves {
   devDepositLamports: bigint;
   /** OPENING_NONE, OPENING_WINDOW or OPENING_CROSSED; OPENING_NONE for a curve too short to hold it. */
   openingStatus: number;
+  /** SOL booked per limit step (index = step); all zeros for a curve too short to hold them (every deposit at the top). */
+  batchStepLamports: bigint[];
 }
 
 /** A Curve account with every opening-batch field (see `decodeCurve` in graduation.ts for the layout). */
@@ -71,6 +73,7 @@ export function decodeOpening(key: Address, d: Uint8Array): OpeningState {
     windowEndSlot: f(0), batchCapTokens: f(1), batchGrossLamports: f(2), batchDepositors: f(3), batchTokensOut: f(4),
     batchSpentLamports: f(5), openedSlot: f(6), devDepositLamports: f(7),
     openingStatus: statusAt < d.byteLength ? d[statusAt] : OPENING_NONE,
+    batchStepLamports: Array.from({ length: OPENING_LIMIT_STEPS }, (_, i) => u64(statusAt + 1 + 8 * i)),
   };
 }
 
@@ -80,11 +83,13 @@ export interface OpeningDeposit {
   buyer: Address;
   lamports: bigint;
   claimed: boolean;
+  /** The deposit's limit step; `OPENING_NO_LIMIT_STEP` for one with no limit (or an account from before limit prices). */
+  limitStep: number;
 }
 
 export function decodeOpeningDeposit(key: Address, d: Uint8Array): OpeningDeposit {
   const v = new DataView(d.buffer, d.byteOffset, d.byteLength);
-  return { key, mint: addressAt(d, 8), buyer: addressAt(d, 40), lamports: v.getBigUint64(72, true), claimed: d[80] !== 0 };
+  return { key, mint: addressAt(d, 8), buyer: addressAt(d, 40), lamports: v.getBigUint64(72, true), claimed: d[80] !== 0, limitStep: d.byteLength > 82 ? d[82] : OPENING_NO_LIMIT_STEP };
 }
 
 function addressAt(d: Uint8Array, o: number): Address {
@@ -108,17 +113,28 @@ const withArgs = (disc: Uint8Array, ...args: Uint8Array[]) => {
   return out;
 };
 
-/** `deposit_open`: `buyer` adds `lamports` to the batch (and gets its token account made now). */
+const depositAccounts = async (buyer: Address, mint: Address) => [
+  { address: buyer, role: AccountRole.WRITABLE_SIGNER },
+  ro(await globalAddress()), ro(mint), w(await curveAddress(mint)), w(await openingDepositAddress(mint, buyer)), w(await ata(buyer, mint)),
+  ro(TOKEN_PROGRAM), ro(ATA_PROGRAM), ro(SYSTEM_PROGRAM),
+];
+
+/** `deposit_open`: `buyer` adds `lamports` to the batch with no limit price (and gets its token account made now). */
 export async function depositOpenIx(buyer: Address, mint: Address, lamports: bigint): Promise<Instruction> {
-  const curve = await curveAddress(mint);
+  return { programAddress: LAUNCH_PROGRAM, accounts: await depositAccounts(buyer, mint), data: withArgs(ixDisc("deposit_open"), u64le(lamports)) };
+}
+
+/**
+ * `deposit_open_limit`: as `depositOpenIx`, with a limit step: the deposit fills only as far as the batch's
+ * average price stays at or under `openingLimitBps(limitStep)` of the launch price. A buyer's later
+ * deposits must name the same step.
+ */
+export async function depositOpenLimitIx(buyer: Address, mint: Address, lamports: bigint, limitStep: number): Promise<Instruction> {
+  if (!Number.isInteger(limitStep) || limitStep < 0 || limitStep >= OPENING_LIMIT_STEPS) throw new Error(`bad limit step ${limitStep}`);
   return {
     programAddress: LAUNCH_PROGRAM,
-    accounts: [
-      { address: buyer, role: AccountRole.WRITABLE_SIGNER },
-      ro(await globalAddress()), ro(mint), w(curve), w(await openingDepositAddress(mint, buyer)), w(await ata(buyer, mint)),
-      ro(TOKEN_PROGRAM), ro(ATA_PROGRAM), ro(SYSTEM_PROGRAM),
-    ],
-    data: withArgs(ixDisc("deposit_open"), u64le(lamports)),
+    accounts: await depositAccounts(buyer, mint),
+    data: withArgs(ixDisc("deposit_open_limit"), u64le(lamports), Uint8Array.of(limitStep)),
   };
 }
 

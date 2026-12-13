@@ -12,10 +12,18 @@
 //! - the dev's share never passes 5% of supply when the dev buy passed `create_token`'s check;
 //! - after the cross the curve's books match a curve that took the batch as one buy,
 //!   and later buys keep the constant product from falling.
+//!
+//! With limit prices (PR 12), for random windows whose deposits each name a limit step:
+//! - the steps fill from the top: above the marginal step nothing is refunded, below it
+//!   nothing is bought;
+//! - the batch's average curve price never passes the marginal step's limit;
+//! - the cross never spends more than the deposits nor buys more than the cap;
+//! - claims never pay out more tokens or SOL than the cross left, dust under one unit
+//!   per depositor, and every filled lamport pays one price, to rounding.
 
 use proptest::prelude::*;
 use ringside_launch::{
-    claim_amounts, opening_cap_tokens, Curve, Global, Observation, CURVE_SUPPLY, INITIAL_VIRTUAL_SOL, INITIAL_VIRTUAL_TOKENS, MAX_DEV_BUY_TOKENS,
+    claim_amounts, claim_amounts_at, opening_cap_tokens, opening_limit_bps, BPS, OPENING_LIMIT_STEPS, OPENING_NO_LIMIT_STEP, Curve, Global, Observation, CURVE_SUPPLY, INITIAL_VIRTUAL_SOL, INITIAL_VIRTUAL_TOKENS, MAX_DEV_BUY_TOKENS,
     MIN_OPENING_DEPOSIT_LAMPORTS, OBSERVATIONS, OPENING_CROSSED, OPENING_NONE, OPENING_WINDOW,
 };
 use anchor_lang::prelude::Pubkey;
@@ -73,6 +81,7 @@ fn fresh_curve() -> Curve {
         opened_slot: 0,
         dev_deposit_lamports: 0,
         opening_status: OPENING_NONE,
+        batch_step_lamports: [0; 32],
     };
     c.last_price_q64 = c.spot_price_q64();
     c
@@ -261,6 +270,94 @@ proptest! {
             if c.real_tokens == 0 {
                 c.complete = true;
             }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LimitWindow {
+    cap_bps: u16,
+    deposits: Vec<(u64, u8)>,
+}
+
+fn limit_window() -> impl Strategy<Value = LimitWindow> {
+    let step = prop_oneof![2 => Just(OPENING_NO_LIMIT_STEP), 3 => 0u8..OPENING_LIMIT_STEPS as u8];
+    (proptest::sample::select(CAPS.to_vec()), proptest::collection::vec((deposit(), step), 1..40))
+        .prop_map(|(cap_bps, deposits)| LimitWindow { cap_bps, deposits })
+}
+
+fn booked_limits(w: &LimitWindow) -> Curve {
+    let mut c = fresh_curve();
+    c.opening_status = OPENING_WINDOW;
+    c.window_end_slot = WINDOW_END;
+    c.batch_cap_tokens = opening_cap_tokens(w.cap_bps);
+    for &(d, step) in &w.deposits {
+        c.batch_gross_lamports += d;
+        c.batch_depositors += 1;
+        c.batch_step_lamports[step as usize] += d;
+    }
+    c
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2_000, ..ProptestConfig::default() })]
+
+    #[test]
+    fn limit_prices_fill_from_the_top_and_hold_the_average(w in limit_window()) {
+        let g = global();
+        let mut c = booked_limits(&w);
+        let gross = c.batch_gross_lamports;
+        let (out, fees) = c.quote_cross(&g).unwrap();
+        prop_assert!(fees.gross_in <= gross);
+        prop_assert!(out <= c.batch_cap_tokens);
+        prop_assert_eq!(fees.gross_in, fees.net_in + fees.protocol + fees.creator + fees.insurance);
+        c.apply_cross(out, &fees, WINDOW_END + 1).unwrap();
+        let spent = c.batch_spent_lamports;
+        let (m, filled) = c.cross_marginal();
+        if spent > 0 {
+            // Average curve price (net of fees) at or under the marginal step's limit.
+            let n = fees.net_in as u128;
+            let limit_net = INITIAL_VIRTUAL_SOL as u128 * (opening_limit_bps(m) - BPS) as u128 / BPS as u128;
+            prop_assert!(n <= limit_net, "net {} past the step {} limit {}", n, m, limit_net);
+            prop_assert!(filled > 0 && filled <= c.step_total(m as usize));
+        }
+        let mut tokens_paid: u64 = 0;
+        let mut refunds: u64 = 0;
+        for &(d, step) in &w.deposits {
+            let (t, r) = claim_amounts_at(d, step, &c).unwrap();
+            prop_assert!(r <= d);
+            if spent > 0 && step > m {
+                prop_assert_eq!(r, 0, "a step above the marginal one is filled in full");
+            }
+            if step < m || spent == 0 {
+                prop_assert_eq!((t, r), (0, d), "a step below the marginal one gets nothing");
+            }
+            if spent > 0 && d > r {
+                // One price for every filled lamport, to rounding.
+                let lhs = t as u128 * spent as u128;
+                let rhs = (d - r) as u128 * out as u128;
+                let tol = 2 * (out as u128 + spent as u128);
+                prop_assert!(lhs.abs_diff(rhs) <= tol, "price off: {} vs {}", lhs, rhs);
+            }
+            tokens_paid += t;
+            refunds += r;
+        }
+        let n = w.deposits.len() as u64;
+        prop_assert!(tokens_paid <= out);
+        prop_assert!(out - tokens_paid <= n, "token dust {}", out - tokens_paid);
+        let unspent = gross - spent;
+        prop_assert!(refunds <= unspent);
+        prop_assert!(unspent - refunds <= n, "SOL dust {}", unspent - refunds);
+    }
+
+    #[test]
+    fn with_no_limits_the_split_is_the_plain_pro_rata_one(w in window()) {
+        let g = global();
+        let Some(mut c) = booked(&w, &g) else { return Ok(()); };
+        let (out, fees) = c.quote_cross(&g).unwrap();
+        c.apply_cross(out, &fees, WINDOW_END + 1).unwrap();
+        for d in all_deposits(&w) {
+            prop_assert_eq!(claim_amounts(d, &c).unwrap(), claim_amounts_at(d, OPENING_NO_LIMIT_STEP, &c).unwrap());
         }
     }
 }

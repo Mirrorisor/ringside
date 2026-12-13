@@ -82,7 +82,8 @@ export interface ProgramParser {
  * deposit SOL, one cross buys for the whole batch at one price, and each deposit then claims its
  * tokens and the SOL the cross didn't spend. Those show up as two trades per buyer, both with
  * `source: RINGSIDE_LAUNCH_BATCH_SOURCE` so the risk flags can tell the batch from the open market:
- *  - `deposit_open` (and a windowed `create_token`'s dev buy, which is booked as a deposit): a buy
+ *  - `deposit_open` and `deposit_open_limit` (and a windowed `create_token`'s dev buy, which is booked
+ *    as a deposit): a buy
  *    with the SOL and no tokens yet, `kind: "deposit"`. SOL is EXACT: the argument is moved in full.
  *  - `claim_open` / `claim_open_dev`: a buy with the tokens and no SOL, `kind: "batch"`, attributed to
  *    the depositor (or the creator) whoever sent it. Tokens are EXACT, from the token transfer out of
@@ -107,7 +108,7 @@ export const RINGSIDE_TOKEN_DECIMALS = 6;
  * against the IDL). Arguments: create_token(args: CreateTokenArgs { name: string, symbol: string,
  * uri: string, dev_buy_lamports: u64, window_slots: u64, cap_bps: u16 }), buy(sol_in: u64,
  * min_tokens_out: u64), sell(tokens_in: u64, min_sol_out: u64), migrate(), deposit_open(lamports: u64),
- * cross_open(), claim_open(), claim_open_dev(). A create_token from before the opening batch ends
+ * deposit_open_limit(lamports: u64, limit_step: u8), cross_open(), claim_open(), claim_open_dev(). A create_token from before the opening batch ends
  * after dev_buy_lamports; it reads as having no window.
  */
 export const RINGSIDE_LAUNCH_IX = {
@@ -129,6 +130,10 @@ export const RINGSIDE_LAUNCH_IX = {
   },
   deposit_open: {
     discriminator: [118, 120, 19, 252, 170, 126, 182, 49],
+    accounts: ["buyer", "global", "mint", "curve", "deposit", "buyer_token_account", "token_program", "associated_token_program", "system_program"],
+  },
+  deposit_open_limit: {
+    discriminator: [48, 173, 140, 217, 226, 85, 97, 87],
     accounts: ["buyer", "global", "mint", "curve", "deposit", "buyer_token_account", "token_program", "associated_token_program", "system_program"],
   },
   cross_open: {
@@ -153,7 +158,8 @@ export type RingsideLaunchIx =
   | { kind: "buy"; solIn: bigint; minTokensOut: bigint }
   | { kind: "sell"; tokensIn: bigint; minSolOut: bigint }
   | { kind: "migrate" }
-  | { kind: "deposit_open"; lamports: bigint }
+  /** `deposit_open`, or `deposit_open_limit` with its `limitStep` (the same accounts). */
+  | { kind: "deposit_open"; lamports: bigint; limitStep?: number }
   | { kind: "cross_open" }
   | { kind: "claim_open" }
   | { kind: "claim_open_dev" };
@@ -242,6 +248,11 @@ export function decodeRingsideLaunchData(b: Uint8Array): RingsideLaunchIx | null
   if (hasDiscriminator(b, RINGSIDE_LAUNCH_IX.deposit_open.discriminator)) {
     const lamports = readU64(b, 8);
     return lamports === null ? null : { kind: "deposit_open", lamports };
+  }
+  if (hasDiscriminator(b, RINGSIDE_LAUNCH_IX.deposit_open_limit.discriminator)) {
+    const lamports = readU64(b, 8);
+    if (lamports === null || b.length < 17) return null;
+    return { kind: "deposit_open", lamports, limitStep: b[16] };
   }
   if (hasDiscriminator(b, RINGSIDE_LAUNCH_IX.cross_open.discriminator)) return { kind: "cross_open" };
   if (hasDiscriminator(b, RINGSIDE_LAUNCH_IX.claim_open.discriminator)) return { kind: "claim_open" };
