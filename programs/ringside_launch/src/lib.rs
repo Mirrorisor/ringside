@@ -2301,6 +2301,44 @@ mod tests {
         assert!(((spot_after / avg) / (avg / p0) - 1.0).abs() < 1e-6);
     }
 
+    /// The client's quote preview (client/src/opening.ts) is checked against the same vectors,
+    /// so the program and the preview agree to the lamport.
+    #[test]
+    fn opening_vectors_match_the_client() {
+        let g = global();
+        let (mut crosses, mut claims) = (0, 0);
+        for line in include_str!("../../../client/test/fixtures/opening-vectors.txt").lines() {
+            let mut f = line.split_whitespace();
+            let kind = f.next();
+            let n: Vec<u128> = f.map(|x| x.parse().unwrap()).collect();
+            match kind {
+                Some("cross") => {
+                    let mut c = fresh_curve();
+                    c.virtual_sol = n[0] as u64;
+                    c.virtual_tokens = n[1] as u64;
+                    c.real_tokens = n[2] as u64;
+                    c.batch_gross_lamports = n[3] as u64;
+                    c.batch_cap_tokens = opening_cap_tokens(n[4] as u16);
+                    let (out, fees) = c.quote_cross(&g).unwrap();
+                    let got = [out, fees.gross_in, fees.net_in, fees.protocol, fees.creator, fees.insurance].map(|v| v as u128);
+                    assert_eq!(&got[..], &n[5..11], "{line}");
+                    crosses += 1;
+                }
+                Some("claim") => {
+                    let mut c = fresh_curve();
+                    c.batch_gross_lamports = n[1] as u64;
+                    c.batch_spent_lamports = n[2] as u64;
+                    c.batch_tokens_out = n[3] as u64;
+                    let (t, r) = claim_amounts(n[0] as u64, &c).unwrap();
+                    assert_eq!([t as u128, r as u128], [n[4], n[5]], "{line}");
+                    claims += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(crosses > 50 && claims > 20);
+    }
+
     fn windowed(gross: u64, cap_bps: u16) -> Curve {
         let mut c = fresh_curve();
         c.last_price_q64 = c.spot_price_q64();
