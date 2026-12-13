@@ -1,0 +1,137 @@
+{
+  "_source": "CONSTRUCTED, not recorded: Helius enhanced transactions for the Ringside launch program (devnet build), built by client/scripts/ringside-launch-fixtures.mjs from target/idl/ringside_launch.json and the program's curve math. Swap for recorded devnet transactions when available.",
+  "txs": [
+    {
+      "description": "",
+      "type": "UNKNOWN",
+      "source": "UNKNOWN",
+      "fee": 5000,
+      "feePayer": "8ZiWodPxkfS9TmuQkJ6y3bMi7sscJPsMHCgn2m2Ak7Tk",
+      "signature": "3dsbRmeJk89D1vN5ECZXRtYCi4fLtDPHD4GGSPPJHrKmrgdzh3DPdmBMoJbYy51dKCKWq5Vrg9Fm22uFfw3JS4v5",
+      "slot": 431000500,
+      "timestamp": 1797100200,
+      "nativeTransfers": [],
+      "tokenTransfers": [],
+      "accountData": [
+        {
+          "account": "8ZiWodPxkfS9TmuQkJ6y3bMi7sscJPsMHCgn2m2Ak7Tk",
+          "nativeBalanceChange": 1229567,
+          "tokenBalanceChanges": []
+        },
+        {
+          "account": "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj",
+          "nativeBalanceChange": -1234567,
+          "tokenBalanceChanges": []
+        },
+        {
+          "account": "AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH",
+          "nativeBalanceChange": 0,
+          "tokenBalanceChanges": []
+        }
+      ],
+      "transactionError": null,
+      "instructions": [
+        {
+          "accounts": [
+            "8ZiWodPxkfS9TmuQkJ6y3bMi7sscJPsMHCgn2m2Ak7Tk",
+            "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj"
+          ],
+          "data": "1tdkmy2fvQ",
+          "programId": "AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH",
+          "innerInstructions": []
+        }
+      ],
+      "events": {}
+    },
+    {
+      "description": "",
+      "type": "UNKNOWN",
+      "source": "UNKNOWN",
+      "fee": 5000,
+      "feePayer": "8ZiWodPxkfS9TmuQkJ6y3bMi7sscJPsMHCgn2m2Ak7Tk",
+      "signature": "5cANk3KewUA4XVHGF1rTPGsp9wpH96LnjFdsUBqmxjsdr7bfSpeoX4THvuPXSFzzmjcdf4QM1YSCnusDYZynSqra",
+      "slot": 431000501,
+      "timestamp": 1797100201,
+      "nativeTransfers": [],
+      "tokenTransfers": [],
+      "accountData": [
+        {
+          "account": "8ZiWodPxkfS9TmuQkJ6y3bMi7sscJPsMHCgn2m2Ak7Tk",
+          "nativeBalanceChange": -5000,
+          "tokenBalanceChanges": []
+        },
+        {
+          "account": "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj",
+          "nativeBalanceChange": 0,
+          "tokenBalanceChanges": []
+        },
+        {
+          "account": "AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH",
+          "nativeBalanceChange": 0,
+          "tokenBalanceChanges": []
+        }
+      ],
+      "transactionError": null,
+      "instructions": [
+        {
+          "accounts": [
+            "8ZiWodPxkfS9TmuQkJ6y3bMi7sscJPsMHCgn2m2Ak7Tk",
+            "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj"
+          ],
+          "data": "0OIl",
+          "programId": "AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH",
+          "innerInstructions": []
+        }
+      ],
+      "events": {}
+    },
+    {
+      "description": "",
+      "type": "UNKNOWN",
+      "source": "UNKNOWN",
+      "fee": 5000,
+      "feePayer": "8ZiWodPxkfS9TmuQkJ6y3bMi7sscJPsMHCgn2m2Ak7Tk",
+      "signature": "67TYLExRUhMe1wbpECYiwqN8wF8esgZqs6ZL6y7cfJZcuEoDMSp7LWQ3EpwjbiaFpbiqC12m2DoLXtRbhhBnm4vE",
+      "slot": 431000502,
+      "timestamp": 1797100202,
+      "nativeTransfers": [],
+      "tokenTransfers": [],
+      "accountData": [
+        {
+          "account": "8ZiWodPxkfS9TmuQkJ6y3bMi7sscJPsMHCgn2m2Ak7Tk",
+          "nativeBalanceChange": -5000,
+          "tokenBalanceChanges": []
+        },
+        {
+          "account": "GD4h4m5ovuUApDiHLLpqz2vAVtVLspGJpT8Xe1Kcq8M3",
+          "nativeBalanceChange": 0,
+          "tokenBalanceChanges": []
+        },
+        {
+          "account": "A4Xkgd7ZGVGow7cWWXKvEGRVEEJvU1MmWzPcqZWaWxTa",
+          "nativeBalanceChange": 0,
+          "tokenBalanceChanges": []
+        },
+        {
+          "account": "AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH",
+          "nativeBalanceChange": 0,
+          "tokenBalanceChanges": []
+        }
+      ],
+      "transactionError": null,
+      "instructions": [
+        {
+          "accounts": [
+            "8ZiWodPxkfS9TmuQkJ6y3bMi7sscJPsMHCgn2m2Ak7Tk",
+            "GD4h4m5ovuUApDiHLLpqz2vAVtVLspGJpT8Xe1Kcq8M3",
+            "A4Xkgd7ZGVGow7cWWXKvEGRVEEJvU1MmWzPcqZWaWxTa"
+          ],
+          "data": "2vffjmBo67mCFTX5M",
+          "programId": "AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH",
+          "innerInstructions": []
+        }
+      ],
+      "events": {}
+    }
+  ]
+}
