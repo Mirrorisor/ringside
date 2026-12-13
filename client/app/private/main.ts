@@ -24,7 +24,7 @@ import { pageMark, pagePriceSource, priceAccounts, priceRemaining, type PageMark
 import { createFaucetClient, FaucetClientError } from "../../src/zk/page/faucet";
 // Passkey keys (passkey plan PRs 6 and 7): set-up, unlock and the card's pure state.
 import {
-  keyringPda, decodeKeyring, initKeyringIx, checkPasskeySite, startSetup, enrollPasskey, confirmRecoveryCode, finishSetup, wipeSetup, unlockOrder,
+  keyringPda, decodeKeyring, initKeyringIx, checkPasskeySite, RINGSIDE_PASSKEY_RP_ID, startSetup, enrollPasskey, confirmRecoveryCode, finishSetup, wipeSetup, unlockOrder,
   unlockWithPasskey, unlockWithRecoveryCode, lock, recordUse, passkeyEnvelopeId, findKeySet, legacySeed, openShareAny, PasskeyError, SetupError, UnlockError, SETUP_ERROR_COPY, MEMO_KEY_V1,
   type KeyringAccount, type SetupDraft, type SetupResult, type Unlocked, type MemoKeyVersion, type StorageLike, type MemoKey, type ZkKeys,
 } from "../../src/zk/index";
@@ -97,9 +97,11 @@ let legacy: Uint8Array | null = null;
 const dropLegacy = () => { legacy?.fill(0); legacy = null; };
 
 // ---- passkey keys -------------------------------------------------------------------------------------------------------------
-// Off unless the build names the passkey domain (RP ID) and it covers this page's host. The domain is not chosen in code.
+// The passkey domain (RP ID) is Ringside's root domain (RINGSIDE_PASSKEY_RP_ID, ringsideperps.com), so the card is on where the
+// page is served from it or a subdomain (app.ringsideperps.com) and off on any other host. A build may set
+// VITE_ZK_PASSKEY_RP_ID to another domain for a local test, or to "off".
 // @ts-ignore Vite replaces this literal expression at build time
-const passkeySite = checkPasskeySite(((import.meta.env.VITE_ZK_PASSKEY_RP_ID ?? "") as string), location.hostname);
+const passkeySite = checkPasskeySite(((import.meta.env.VITE_ZK_PASSKEY_RP_ID ?? "") as string).trim() || RINGSIDE_PASSKEY_RP_ID, location.hostname);
 const passkeysOn = passkeySite.ok && configured;
 const rpId = passkeySite.ok ? passkeySite.rpId : "";
 const keyringDisc = ((idl as { accounts?: { name: string; discriminator: number[] }[] }).accounts ?? []).find((a) => a.name === "ZkKeyring")?.discriminator;
