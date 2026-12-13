@@ -1998,6 +1998,116 @@
       "args": []
     },
     {
+      "name": "request_opening_order",
+      "docs": [
+        "Opening queue (PR 13): an increase requested during the launch's opening",
+        "window. Its collateral is escrowed now; it fills right after the cross at the",
+        "cross price, pro rata with the other queued orders on its side under the",
+        "side's opening cap (`execute_order`). Public orders only: private (ZK)",
+        "markets have no queue."
+      ],
+      "discriminator": [
+        253,
+        139,
+        119,
+        91,
+        196,
+        218,
+        43,
+        251
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "payer",
+          "docs": [
+            "Pays rent for the order and, the first time, the position, as in `request_order`."
+          ],
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault_usdc",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116,
+                  95,
+                  117,
+                  115,
+                  100,
+                  99
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "market",
+          "writable": true
+        },
+        {
+          "name": "position",
+          "writable": true
+        },
+        {
+          "name": "order",
+          "writable": true
+        },
+        {
+          "name": "owner_usdc",
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "args",
+          "type": {
+            "defined": {
+              "name": "OrderArgs"
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "request_order",
       "docs": [
         "Step 1 of a trade: escrow collateral and record the request.",
@@ -3274,6 +3384,32 @@
       ]
     },
     {
+      "name": "OpeningFillSet",
+      "discriminator": [
+        30,
+        165,
+        42,
+        184,
+        90,
+        7,
+        210,
+        67
+      ]
+    },
+    {
+      "name": "OpeningOrderQueued",
+      "discriminator": [
+        91,
+        149,
+        254,
+        202,
+        31,
+        24,
+        48,
+        17
+      ]
+    },
+    {
       "name": "OrderRejected",
       "discriminator": [
         151,
@@ -3622,6 +3758,21 @@
       "code": 6040,
       "name": "OpeningNotCrossed",
       "msg": "The launch is still in its opening window: wait for the cross"
+    },
+    {
+      "code": 6041,
+      "name": "UseOpeningQueue",
+      "msg": "The launch is in its opening window: queue the order with request_opening_order"
+    },
+    {
+      "code": 6042,
+      "name": "OpeningQueueClosed",
+      "msg": "The opening window has closed: use request_order"
+    },
+    {
+      "code": 6043,
+      "name": "OpeningQueueBusy",
+      "msg": "Queued opening orders are still filling: try again in a few slots"
     }
   ],
   "types": [
@@ -4123,6 +4274,53 @@
               "since). APPENDED after `vol_prev_q64`; `resize_market` grows older markets."
             ],
             "type": "u64"
+          },
+          {
+            "name": "opening_end_slot",
+            "docs": [
+              "Opening queue (PR 13). APPENDED after `checkpoint_epoch`. The launch's",
+              "`window_end_slot` for a market made during its opening window, else 0",
+              "(markets made after the cross, and older markets once resized)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "queued_usd",
+            "docs": [
+              "Total size queued per side (long, short): the denominator of the pro-rata fill."
+            ],
+            "type": {
+              "array": [
+                "u64",
+                2
+              ]
+            }
+          },
+          {
+            "name": "queued_orders",
+            "docs": [
+              "Queued orders not yet filled or refunded."
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "opening_set",
+            "docs": [
+              "True once the first queued order filled and fixed `opening_fill_bps`."
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "opening_fill_bps",
+            "docs": [
+              "Share (bps) of every queued order that fills, per side."
+            ],
+            "type": {
+              "array": [
+                "u16",
+                2
+              ]
+            }
           }
         ]
       }
@@ -4195,6 +4393,66 @@
           {
             "name": "cumulative",
             "type": "u128"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OpeningFillSet",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "price_q64",
+            "type": "u128"
+          },
+          {
+            "name": "queued_long_usd",
+            "type": "u64"
+          },
+          {
+            "name": "queued_short_usd",
+            "type": "u64"
+          },
+          {
+            "name": "fill_bps_long",
+            "type": "u16"
+          },
+          {
+            "name": "fill_bps_short",
+            "type": "u16"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OpeningOrderQueued",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "side",
+            "type": "u8"
+          },
+          {
+            "name": "size_usd",
+            "type": "u64"
+          },
+          {
+            "name": "collateral",
+            "type": "u64"
           }
         ]
       }
@@ -4291,6 +4549,14 @@
           {
             "name": "rent_payer",
             "type": "pubkey"
+          },
+          {
+            "name": "opening",
+            "docs": [
+              "Requested during the opening window (`request_opening_order`). APPENDED:",
+              "upgrade with no orders open, since a shorter account doesn't read."
+            ],
+            "type": "bool"
           }
         ]
       }
