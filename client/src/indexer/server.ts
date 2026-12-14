@@ -16,6 +16,7 @@
  * `requestTimeoutMs` are cut off by the HTTP server.
  */
 import { createHash, timingSafeEqual } from "node:crypto";
+import { AGENT_PATHS, llmsTxt, openApi, type AgentMarketSource } from "./agent-api.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { bundles, holderBalances, insiders, snipers, topHolderConcentration } from "./flags.js";
 import { DEFAULT_CREATOR_COINS, MAX_CREATOR_COINS } from "./creators.js";
@@ -66,6 +67,10 @@ export interface IndexerOptions {
   leaderboardMinTrades?: number;
   /** Background signer lookup for third-party-gas trades; without it such trades yield no trade. */
   signerQueue?: SignerQueue;
+  /** Agent read API (agent access PR 3): public zk market data, under the same per-IP limit. */
+  agentMarkets?: AgentMarketSource;
+  /** Public base URL used in llms.txt and the OpenAPI file. */
+  publicUrl?: string;
 }
 
 class HttpError extends Error {
@@ -271,6 +276,17 @@ export function createIndexerServer(opts: IndexerOptions): Server {
     if (path === "/health") return send(res, 200, opts.signerQueue ? { ok: true, signerQueue: opts.signerQueue.stats() } : { ok: true });
     const wait = rl?.take(ipOf(req)) ?? 0;
     if (wait) return send(res, 429, { error: "rate limited" }, { "retry-after": String(wait) });
+    if (opts.agentMarkets) {
+      if (path === AGENT_PATHS.llms) { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end(llmsTxt(opts.publicUrl)); }
+      if (path === AGENT_PATHS.openapi) return send(res, 200, openApi(opts.publicUrl));
+      if (path === AGENT_PATHS.markets) return send(res, 200, { markets: await opts.agentMarkets.markets() });
+      const am = /^\/agent\/markets\/(\d{1,10})$/.exec(path);
+      if (am) {
+        const one = (await opts.agentMarkets.markets()).find((x) => x.id === Number(am[1]));
+        if (!one) throw new HttpError(404, "no such market");
+        return send(res, 200, one);
+      }
+    }
     if (path === "/feed") return send(res, 200, feed(url.searchParams));
     if (path === "/leaderboard") return send(res, 200, leaderboard(url.searchParams));
     let m = /^\/wallet\/([^/]+)$/.exec(path);

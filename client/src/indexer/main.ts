@@ -16,6 +16,11 @@ import { isAddress } from "./helius.js";
 import { createIndexerServer, DEFAULT_RATE_LIMIT, DEFAULT_REQUEST_TIMEOUT_MS } from "./server.js";
 import { DEFAULT_SIGNER_MIN_INTERVAL_MS, DEFAULT_SIGNER_QUEUE_MAX, RpcSignerPort, SignerQueue } from "./signers.js";
 import { SqliteStore } from "./store.js";
+import { readFileSync } from "node:fs";
+import { Connection, PublicKey } from "@solana/web3.js";
+import { scanningSource, type AgentMarketSource } from "./agent-api.js";
+import { zkProgram } from "../zk/program.js";
+import { pagePriceSource, pageMark, priceRemaining } from "../zk/page/price.js";
 import { installLogRedaction } from "../logredact.js";
 installLogRedaction(); // before anything can log
 
@@ -52,8 +57,31 @@ const signerQueue = rpcUrl
       parse: { sponsors: new Set(sponsorAddresses) },
     })
   : undefined;
+// Agent read API (agent access PR 3): on when INDEXER_ZK_PROGRAM_ID, INDEXER_ZK_IDL and INDEXER_RPC_URL are set.
+let agentMarkets: AgentMarketSource | undefined;
+const zkProgramId = process.env.INDEXER_ZK_PROGRAM_ID ?? "";
+if (zkProgramId && rpcUrl && process.env.INDEXER_ZK_IDL) {
+  const conn = new Connection(rpcUrl, "confirmed");
+  const pid = new PublicKey(zkProgramId);
+  const ro = new PublicKey(new Uint8Array(32));
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const program: any = zkProgram({ connection: conn, publicKey: ro, wallet: { publicKey: ro } } as never, pid, JSON.parse(readFileSync(process.env.INDEXER_ZK_IDL, "utf8")));
+  agentMarkets = scanningSource(
+    async () => (await program.account.zkMarket.all()).map((m: { publicKey: PublicKey; account: unknown }) => ({ address: m.publicKey.toBase58(), raw: m.account })),
+    async (raw) => {
+      const src = pagePriceSource(raw);
+      const rem = priceRemaining(src);
+      const [feeds, slot] = await Promise.all([rem.length ? conn.getMultipleAccountsInfo(rem, "confirmed") : Promise.resolve([]), conn.getSlot("confirmed")]);
+      const mk = pageMark(src, BigInt(raw.markQ64.toString()), feeds[0] as never, Math.floor(Date.now() / 1000));
+      return { markQ64: mk.ok ? mk.markQ64 : null, slot };
+    },
+    intEnv("INDEXER_AGENT_TTL_MS", 5_000),
+  );
+}
 const server = createIndexerServer({
   store,
+  agentMarkets,
+  publicUrl: process.env.INDEXER_PUBLIC_URL,
   signerQueue,
   webhookSecret: secret,
   sponsorAddresses,
