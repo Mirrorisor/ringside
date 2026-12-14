@@ -22,3 +22,11 @@ test("client curve constants equal the zk spec's", async () => {
     for (const k of ["r", "q", "fqBytes", "snarkjs"]) assert.equal(ZK_CURVES[name][k], CURVES[name][k], `${name}.${k}`);
   }
 });
+
+test("client BLS12-381 Poseidon matches the zk spec's shared vectors", async () => {
+  const { poseidonBls12381 } = await import("../dist/zk/poseidon-ref.js");
+  const vectors = JSON.parse(fs.readFileSync(path.join(repo, "zk/spec/poseidon-bls12381-vectors.json"), "utf8"));
+  assert.ok(vectors.length >= 5);
+  for (const { inputs, out } of vectors) assert.equal(poseidonBls12381(inputs.map((x) => BigInt(x))), BigInt(out), inputs.join(","));
+  assert.throws(() => poseidonBls12381([ZK_CURVES.bls12381.r]), /not a field element/);
+});
