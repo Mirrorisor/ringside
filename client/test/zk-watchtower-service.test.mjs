@@ -17,7 +17,7 @@ const LIFETIME = 86_400, SLACK_SECS = 120;
 const FMAX = fmaxFor(MAX_RATE, LIFETIME) + fmaxFor(MAX_RATE, SLACK_SECS);
 const WT = key(5), MARKET = key(2), OWNER = key(4);
 const commitment = Uint8Array.from({ length: 32 }, (_, i) => 200 - i);
-const proof = () => ({ a: new Uint8Array(64), b: new Uint8Array(128), c: new Uint8Array(64) });
+const proof = () => ({ a: new Uint8Array(48), b: new Uint8Array(96), c: new Uint8Array(48) });
 
 function ladder(acct) {
   const anchor = usd(150), widthBps = 1500, bandBps = 2000, depth = 4;

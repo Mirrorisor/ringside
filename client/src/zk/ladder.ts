@@ -28,8 +28,11 @@ export type BandBps = (typeof BAND_BUCKETS_BPS)[number];
 export const DEFAULT_DEPTH = 10;
 export const MAX_DEPTH = 20;
 export const MAX_RANGES = 64;
-/** a (64) || b (128) || c (64), the encoding `encodeProof` makes and the program verifies. */
-export const PROOF_BYTES = 256;
+/** -A (48) || B (96) || C (48), the compressed BLS12-381 encoding `encodeProof` makes and the program verifies. */
+export const PROOF_A_BYTES = 48;
+export const PROOF_B_BYTES = 96;
+export const PROOF_C_BYTES = 48;
+export const PROOF_BYTES = PROOF_A_BYTES + PROOF_B_BYTES + PROOF_C_BYTES;
 export const HEADER_BYTES = 272;
 export const MAX_LADDER_BYTES = HEADER_BYTES + MAX_DEPTH * MAX_RANGES * PROOF_BYTES;
 
@@ -187,7 +190,7 @@ export function encodeLadder(l: Ladder): Uint8Array {
   putUint(view, 256, l.fmax, 16);
   let o = HEADER_BYTES;
   for (const row of l.proofs) for (const p of row) {
-    out.set(p.a, o); out.set(p.b, o + 64); out.set(p.c, o + 192);
+    out.set(p.a, o); out.set(p.b, o + PROOF_A_BYTES); out.set(p.c, o + PROOF_A_BYTES + PROOF_B_BYTES);
     o += PROOF_BYTES;
   }
   return out;
@@ -233,7 +236,7 @@ export function decodeLadder(bytes: Uint8Array): Ladder {
   for (let s = 0; s < depth; s++) {
     const row: ProofBytes[] = [];
     for (let r = 0; r < rangeCount; r++) {
-      row.push({ a: bytes.slice(o, o + 64), b: bytes.slice(o + 64, o + 192), c: bytes.slice(o + 192, o + 256) });
+      row.push({ a: bytes.slice(o, o + PROOF_A_BYTES), b: bytes.slice(o + PROOF_A_BYTES, o + PROOF_A_BYTES + PROOF_B_BYTES), c: bytes.slice(o + PROOF_A_BYTES + PROOF_B_BYTES, o + PROOF_BYTES) });
       o += PROOF_BYTES;
     }
     l.proofs.push(row);
@@ -258,7 +261,7 @@ function checkLadder(l: Ladder): number {
   if (ranges === 0) fail("grid", `the grid would need more than ${MAX_RANGES} ranges`);
   if (l.proofs.length !== l.depth || l.proofs.some((row) => row.length !== ranges)) fail("proofs", "proofs must be depth x ranges");
   for (const row of l.proofs) for (const p of row) {
-    if (p.a.length !== 64 || p.b.length !== 128 || p.c.length !== 64) fail("proof", "a proof must be 64 + 128 + 64 bytes");
+    if (p.a.length !== PROOF_A_BYTES || p.b.length !== PROOF_B_BYTES || p.c.length !== PROOF_C_BYTES) fail("proof", "a proof must be 48 + 96 + 48 bytes");
   }
   return ranges;
 }

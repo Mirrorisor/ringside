@@ -35,7 +35,7 @@ assert.ok(ownerKp.publicKey.equals(new PublicKey(K.owner)), "test-params owner s
 
 function junk(seed) {
   const b = (len, k) => Uint8Array.from({ length: len }, (_, i) => (i * 29 + seed * 11 + k) & 0xff);
-  return { a: b(64, 1), b: b(128, 2), c: b(64, 3) };
+  return { a: b(48, 1), b: b(96, 2), c: b(48, 3) };
 }
 
 function ladder(over = {}) {
@@ -99,7 +99,7 @@ test("the verifier accepts the program's own refresh fixture and refuses any cha
     assert.equal(await v(FIXTURE_PROOF, { ...pub, [k]: val }), false, k);
   }
   assert.equal(await v(junk(1), pub), false, "junk bytes");
-  assert.equal(await v({ ...FIXTURE_PROOF, a: FIXTURE_PROOF.a.subarray(0, 63) }, pub), false, "short part, no throw");
+  assert.equal(await v({ ...FIXTURE_PROOF, a: FIXTURE_PROOF.a.subarray(0, 47) }, pub), false, "short part, no throw");
   const sp = snarkProof(FIXTURE_PROOF);
   assert.equal(sp.pi_a.length, 3);
   const [hi, lo] = splitKey(ACCOUNT);
@@ -309,7 +309,7 @@ test("the HTTP API: info, upload, read back without the band, delete, and errors
 });
 
 test.after(async () => {
-  const c = globalThis.curve_bn128;
+  const c = globalThis.curve_bls12381;
   await c?.terminate?.();
 });
 

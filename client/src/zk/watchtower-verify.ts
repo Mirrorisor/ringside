@@ -4,9 +4,8 @@
  */
 import * as snarkjs from "snarkjs";
 import type { PublicKey } from "@solana/web3.js";
+import { bls12_381 } from "@noble/curves/bls12-381.js";
 import type { ProofBytes } from "./program.js";
-
-const FQ = 21888242871839275222246405745257275088696311157297823662689037894645226208583n;
 
 /** The public fields of `inputs::RefreshPublic` (programs/ringside_zk_perps/src/inputs.rs). */
 export interface RefreshPublic {
@@ -45,21 +44,22 @@ export function refreshSignals(p: RefreshPublic): string[] {
   );
 }
 
-/** Reverses `encodeProof` (groth16-solana layout: a negated, G2 as x.c1 || x.c0 || y.c1 || y.c0) into snarkjs's proof object. */
-export function snarkProof(p: ProofBytes): { pi_a: string[]; pi_b: string[][]; pi_c: string[]; protocol: "groth16"; curve: "bn128" } {
-  if (p.a.length !== 64 || p.b.length !== 128 || p.c.length !== 64) throw new Error("proof parts must be 64, 128 and 64 bytes");
-  const w = (b: Uint8Array, i: number): bigint => beInt(b.subarray(32 * i, 32 * i + 32));
-  const ay = w(p.a, 1);
+/** Reverses `encodeProof` (compressed BLS12-381: -A 48, B 96 with x.c1 first, C 48) into snarkjs's proof object. Throws on a point not on the curve. */
+export function snarkProof(p: ProofBytes): { pi_a: string[]; pi_b: string[][]; pi_c: string[]; protocol: "groth16"; curve: "bls12381" } {
+  if (p.a.length !== 48 || p.b.length !== 96 || p.c.length !== 48) throw new Error("proof parts must be 48, 96 and 48 bytes");
+  const a = bls12_381.G1.Point.fromBytes(p.a).negate().toAffine();
+  const b = bls12_381.G2.Point.fromBytes(p.b).toAffine();
+  const c = bls12_381.G1.Point.fromBytes(p.c).toAffine();
   return {
-    pi_a: [w(p.a, 0).toString(), ((FQ - ay) % FQ).toString(), "1"],
+    pi_a: [a.x.toString(), a.y.toString(), "1"],
     pi_b: [
-      [w(p.b, 1).toString(), w(p.b, 0).toString()],
-      [w(p.b, 3).toString(), w(p.b, 2).toString()],
+      [b.x.c0.toString(), b.x.c1.toString()],
+      [b.y.c0.toString(), b.y.c1.toString()],
       ["1", "0"],
     ],
-    pi_c: [w(p.c, 0).toString(), w(p.c, 1).toString(), "1"],
+    pi_c: [c.x.toString(), c.y.toString(), "1"],
     protocol: "groth16",
-    curve: "bn128",
+    curve: "bls12381",
   };
 }
 

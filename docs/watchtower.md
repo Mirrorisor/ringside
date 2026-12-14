@@ -154,9 +154,9 @@ Binary, little-endian, made by `encodeLadder` and read by `decodeLadder`.
 | 224 | 16 | anchor | u128, Q64.64 USD mark the grid is built around |
 | 240 | 16 | iProof | u128, the funding index every proof was made at, below 2^80 |
 | 256 | 16 | fmax | u128, the Fmax every proof binds, below 2^80 |
-| 272 | 256 × depth × rangeCount | proofs | seq-major, then range ascending. Each proof is `a (64) ‖ b (128) ‖ c (64)` as `encodeProof` makes it |
+| 272 | 192 × depth × rangeCount | proofs | seq-major, then range ascending. Each proof is `-A (48) ‖ B (96) ‖ C (48)`, compressed BLS12-381, as `encodeProof` makes it |
 
-The proof for seq `s` and range `r` is at `272 + ((s - firstSeq) × rangeCount + r) × 256` (`proofFor`). The ladder's id is
+The proof for seq `s` and range `r` is at `272 + ((s - firstSeq) × rangeCount + r) × 192` (`proofFor`). The ladder's id is
 `sha256(encoded bytes)` in lowercase hex (`ladderHash`).
 
 A reader refuses, with a stable error code: a body under 272 bytes or over the maximum (`short`, `too-large`); wrong magic, version,

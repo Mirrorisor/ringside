@@ -59,9 +59,9 @@ function fakeProver() {
     prove: async (w) => {
       const i = made.length;
       made.push(w);
-      const a = new Uint8Array(64);
+      const a = new Uint8Array(48);
       new DataView(a.buffer).setUint32(0, i);
-      return { a, b: new Uint8Array(128), c: new Uint8Array(64) };
+      return { a, b: new Uint8Array(96), c: new Uint8Array(48) };
     },
     signals: (proof) => PUBLIC_NAMES.map((k) => made[new DataView(proof.a.buffer, proof.a.byteOffset).getUint32(0)][k]),
   };

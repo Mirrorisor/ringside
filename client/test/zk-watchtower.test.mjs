@@ -19,7 +19,7 @@ const commitment = Uint8Array.from({ length: 32 }, (_, i) => 200 - i);
 
 function proof(seq, range) {
   const b = (len, k) => Uint8Array.from({ length: len }, (_, i) => (i + seq * 13 + range * 7 + k) & 0xff);
-  return { a: b(64, 1), b: b(128, 2), c: b(64, 3) };
+  return { a: b(48, 1), b: b(96, 2), c: b(48, 3) };
 }
 
 function ladder(over = {}) {
