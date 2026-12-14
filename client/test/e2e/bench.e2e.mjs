@@ -33,7 +33,8 @@ for (const threads of ["many", "one"]) {
     const errors = [];
     page.on("pageerror", (e) => errors.push(String(e)));
     page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
-    await page.goto(`http://127.0.0.1:${PORT}/bench.html?runs=3&label=CI${threads === "one" ? "&threads=1" : ""}`);
+    const ladder = threads === "one" ? 0 : 20;
+    await page.goto(`http://127.0.0.1:${PORT}/bench.html?runs=3&label=CI&ladder=${ladder}&class=${threads === "one" ? "budget" : "mid"}${threads === "one" ? "&threads=1" : ""}`);
     await page.getByRole("button", { name: "Run the bench" }).click();
     await page.getByText("Done.").waitFor({ timeout: 180_000 });
     const rows = await page.locator("tbody tr").allInnerTexts();
@@ -49,6 +50,13 @@ for (const threads of ["many", "one"]) {
       assert.ok(c.cold.totalMs > 0 && c.warmMedian.totalMs > 0 && c.downloadMs > 0, c.circuit);
       assert.ok(c.wasmBytes > 0 && c.zkeyBytes > 0, c.circuit);
     }
+    if (ladder) {
+      assert.equal(report.ladder.count, ladder);
+      assert.ok(report.ladder.totalMs > 0 && report.ladder.medianMs > 0);
+    } else assert.equal(report.ladder, undefined);
+    const checks = await page.locator("li").allInnerTexts();
+    assert.equal(checks.length, ladder ? 4 : 3, "one target line per circuit, plus the ladder");
+    assert.ok(checks.every((l) => /(meets|misses) it$/.test(l)), checks.join("\n"));
     console.info(`bench page (${threads}):\n${await page.locator("pre").first().innerText()}`);
     assert.deepEqual(errors, [], "console errors");
     await page.close();

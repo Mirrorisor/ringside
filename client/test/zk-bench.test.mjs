@@ -47,3 +47,47 @@ test("report table has one row per circuit, in seconds", () => {
   assert.equal(rows.length, 3);
   assert.equal(rows[0], "| open | 1.23 | 0.05 | 0.30 | 0.02 | 0.37 | 2.0 + 3.2 | 0.80 |");
 });
+
+test("targets: warm proofs against each phone class", async () => {
+  const { checkTargets, targetLines, WARM_TARGET_S } = await import("../dist/zk/bench-targets.js");
+  const t = (ms) => ({ witnessMs: 0, proveMs: ms, verifyMs: 0, totalMs: ms });
+  const report = {
+    version: 1, startedAt: "x", warmRuns: 3, device: { runtime: "node", agent: "a", cores: 4, proverThreads: 4, singleThread: false },
+    circuits: [["open", 400], ["refresh", 150], ["settle", 900]].map(([circuit, ms]) => ({ circuit, cold: t(ms), warm: [t(ms)], warmMedian: t(ms), verified: true, wasmBytes: 1, zkeyBytes: 1 })),
+  };
+  assert.deepEqual(checkTargets(report, "mid").map((c) => [c.what, c.pass]), [["open warm", false], ["refresh warm", true], ["settle warm", false]]);
+  assert.deepEqual(checkTargets(report, "budget").map((c) => c.pass), [true, true, true]);
+  assert.equal(WARM_TARGET_S.mid.open, 0.3);
+  assert.match(targetLines(report, "mid")[0], /^- open warm: 0\.40 s against under 0\.30 s \(mid phones\): misses it$/);
+});
+
+test("targets: a full ladder is judged on its time, a short one projected from its slower end", async () => {
+  const { checkTargets, LADDER_RUNGS } = await import("../dist/zk/bench-targets.js");
+  const base = { version: 1, startedAt: "x", warmRuns: 1, device: { runtime: "node", agent: "a", cores: 4, proverThreads: 4, singleThread: false }, circuits: [] };
+  const full = checkTargets({ ...base, ladder: { circuit: "refresh", count: LADDER_RUNGS, totalMs: 39_000, medianMs: 100, firstTenMedianMs: 100, lastTenMedianMs: 200 } }, "mid");
+  assert.deepEqual([full[0].what, full[0].measuredS, full[0].pass], ["280-proof ladder", 39, true]);
+  const short = checkTargets({ ...base, ladder: { circuit: "refresh", count: 20, totalMs: 2_000, medianMs: 100, firstTenMedianMs: 90, lastTenMedianMs: 150 } }, "mid");
+  assert.equal(short[0].what, "280-proof ladder (projected from 20)");
+  assert.equal(short[0].measuredS, 42); // 0.15 s, the last ten, times 280
+  assert.equal(short[0].pass, false);
+});
+
+test("ladder and memory lines in the report table", () => {
+  const report = {
+    version: 1, startedAt: "x", warmRuns: 1, device: { runtime: "node", agent: "a", cores: 4, proverThreads: 4, singleThread: false }, circuits: [],
+    ladder: { circuit: "refresh", count: 280, totalMs: 63_500, medianMs: 220, firstTenMedianMs: 240, lastTenMedianMs: 240 }, peakMemoryMb: 355.6, memorySource: "node-rss",
+  };
+  const text = reportTable(report);
+  assert.match(text, /Ladder: 280 refresh proofs in 63\.5 s, median 0\.22 s each \(first ten 0\.24 s, last ten 0\.24 s\)\./);
+  assert.match(text, /Peak memory: 356 MB \(Node resident set\)\./);
+});
+
+test("memory sampler keeps the peak", async () => {
+  const { startMemorySampler } = await import("../dist/zk/bench.js");
+  const values = [5_000_000, 9_000_000, 7_000_000];
+  let i = 0;
+  const m = startMemorySampler(() => values[Math.min(i++, values.length - 1)], 1);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(m.stop(), 9);
+  assert.equal(startMemorySampler(() => undefined).stop(), undefined);
+});

@@ -50,7 +50,27 @@ export interface DeviceInfo {
   /** Free text the person running it adds, e.g. the phone model. */
   label?: string;
 }
-export interface BenchReport { version: 1; startedAt: string; device: DeviceInfo; warmRuns: number; circuits: CircuitBench[] }
+/** A watchtower-style ladder: many refresh proofs back to back on one warm prover (phone proving plan PR 1). */
+export interface LadderBench {
+  circuit: "refresh";
+  count: number;
+  totalMs: number;
+  medianMs: number;
+  /** Median of the first and last ten proofs: a phone that heats up slows down, which one proof never shows. */
+  firstTenMedianMs: number;
+  lastTenMedianMs: number;
+}
+export interface BenchReport {
+  version: 1;
+  startedAt: string;
+  device: DeviceInfo;
+  warmRuns: number;
+  circuits: CircuitBench[];
+  ladder?: LadderBench;
+  /** Highest memory seen while proving: Node's resident set size, or the JS heap where the browser reports it (Chrome). */
+  peakMemoryMb?: number;
+  memorySource?: "node-rss" | "js-heap";
+}
 
 export const median = (xs: number[]): number => {
   if (!xs.length) return NaN;
@@ -111,6 +131,35 @@ export async function benchCircuit(circuit: Circuit, input: Record<string, strin
   };
 }
 
+/**
+ * count refresh proofs back to back, as a watchtower ladder does (160 to 280 in phase 1). Every input is the same fixture: a real ladder
+ * varies the price range per rung, which changes no constraint, so the cost per proof is the same.
+ */
+export async function benchLadder(input: Record<string, string>, files: ProverFiles, opts: { count: number; singleThread: boolean; onProgress?: (done: number, t: StageTimes) => void }): Promise<LadderBench> {
+  if (!(opts.count >= 1)) throw new Error("ladder count must be at least 1");
+  const vkey = await snarkjs.zKey.exportVerificationKey(files.zkey);
+  const times: number[] = [];
+  const t0 = now();
+  for (let i = 0; i < opts.count; i++) {
+    const t = await timeProof(input, files, vkey, opts.singleThread);
+    times.push(t.totalMs);
+    opts.onProgress?.(i + 1, t);
+  }
+  return {
+    circuit: "refresh", count: opts.count, totalMs: now() - t0, medianMs: median(times),
+    firstTenMedianMs: median(times.slice(0, 10)), lastTenMedianMs: median(times.slice(-10)),
+  };
+}
+
+/** Samples memory every intervalMs until stopped; returns the peak in MB, or undefined where read() gives nothing. */
+export function startMemorySampler(read: () => number | undefined, intervalMs = 50): { stop: () => number | undefined } {
+  let peak: number | undefined;
+  const take = () => { const v = read(); if (v != null && Number.isFinite(v)) peak = Math.max(peak ?? 0, v); };
+  take();
+  const timer = setInterval(take, intervalMs);
+  return { stop: () => { clearInterval(timer); take(); return peak == null ? undefined : peak / 1_000_000; } };
+}
+
 const s = (ms: number): string => (ms / 1000).toFixed(ms < 10_000 ? 2 : 1);
 const mb = (b: number): string => (b / 1_000_000).toFixed(1);
 
@@ -121,5 +170,11 @@ export function reportTable(r: BenchReport): string {
   const rows = r.circuits.map((c) => `| ${c.circuit} | ${s(c.cold.totalMs)} | ${s(c.warmMedian.witnessMs)} | ${s(c.warmMedian.proveMs)} | ${s(c.warmMedian.verifyMs)} | ${s(c.warmMedian.totalMs)} | ${mb(c.wasmBytes)} + ${mb(c.zkeyBytes)} | ${c.downloadMs == null ? "n/a" : s(c.downloadMs)} |`);
   const d = r.device;
   const dev = `${d.label ? `${d.label}, ` : ""}${d.agent}; ${d.cores} cores, ${d.proverThreads} prover thread${d.proverThreads === 1 ? "" : "s"}${d.deviceMemoryGb ? `, ${d.deviceMemoryGb} GB` : ""}${d.crossOriginIsolated == null ? "" : d.crossOriginIsolated ? ", cross-origin isolated" : ", not cross-origin isolated"}`;
-  return [`${dev}. Warm figures are the median of ${r.warmRuns} run${r.warmRuns === 1 ? "" : "s"}. Run ${r.startedAt}.`, "", head, rule, ...rows].join("\n");
+  const extra: string[] = [];
+  if (r.ladder) {
+    const l = r.ladder;
+    extra.push("", `Ladder: ${l.count} refresh proofs in ${s(l.totalMs)} s, median ${s(l.medianMs)} s each (first ten ${s(l.firstTenMedianMs)} s, last ten ${s(l.lastTenMedianMs)} s).`);
+  }
+  if (r.peakMemoryMb != null) extra.push("", `Peak memory: ${Math.round(r.peakMemoryMb)} MB (${r.memorySource === "node-rss" ? "Node resident set" : "JS heap as the browser reports it; proving memory outside the heap is not counted"}).`);
+  return [`${dev}. Warm figures are the median of ${r.warmRuns} run${r.warmRuns === 1 ? "" : "s"}. Run ${r.startedAt}.`, "", head, rule, ...rows, ...extra].join("\n");
 }
