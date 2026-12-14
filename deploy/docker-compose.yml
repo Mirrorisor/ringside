@@ -62,6 +62,9 @@ services:
       # ZK devnet pilot page (optional, docs/zk-devnet.md): private.html + zk/ + assets/ built on the founder's laptop and copied here. Absent or empty
       # (the default) changes nothing: Caddy only serves /private when /opt/ringside/zk-pilot/private.html exists.
       - /opt/ringside/zk-pilot:/srv/zk-pilot:ro
+      # Passkey spike (optional, throwaway; docs/superpowers/specs/2026-12-14-passkey-spike.md): the spike-only build copied here. Absent or empty (the
+      # default) changes nothing: Caddy only serves /passkey-spike when /opt/ringside/passkey-spike/passkey-spike.html exists.
+      - /opt/ringside/passkey-spike:/srv/passkey-spike:ro
     depends_on:
       - social
     restart: unless-stopped

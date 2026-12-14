@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!-- The page talks to nothing: no network at all, its own script only (attack review: strict policy, no third-party scripts). Caddy sends the same policy as a header, plus frame-ancestors. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Ringside · passkey test</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f4f5f1,#0f1d1a);--panel:light-dark(#ffffff,#162824);--ink:light-dark(#10201d,#e9efe9);--soft:light-dark(#5d6b66,#9fb0aa);--line:light-dark(#dfe4df,#26403a);--ring:light-dark(#2f55e8,#7f9bff);--ok:light-dark(#17875c,#3fcf94);--bad:light-dark(#c8402f,#ff7b69)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:720px;margin:0 auto;padding:16px max(3vw,16px) 56px;display:grid;gap:16px}
+h1{font-size:22px;margin:0}h2{font-size:17px;margin:0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;display:grid;gap:10px}
+button,input{font:inherit;color:inherit}
+button{min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--panel);padding:0 16px;cursor:pointer;font-weight:600}
+button.primary{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,input:focus-visible{outline:3px solid var(--ring);outline-offset:2px}
+input{width:100%;min-height:44px;font-size:16px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:0 12px}
+label{display:block;font-size:13px;color:var(--soft);margin:4px 0}
+.muted{color:var(--soft);font-size:13px}
+.ok{color:var(--ok);font-weight:600}.bad{color:var(--bad);font-weight:600}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+pre{white-space:pre-wrap;word-break:break-all;font-size:12px;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px;margin:0;max-height:320px;overflow:auto}
+ul{margin:0;padding-left:18px}
+</style>
+</head>
+<body>
+<main id="app">
+  <div class="card">
+    <h1>Ringside passkey test</h1>
+    <p class="muted">A test page for the passkey plan. It makes a test passkey and asks a wallet to sign a test message. Nothing it makes unlocks any account or position, and it sends nothing anywhere. Copy the report at the end into the results doc.</p>
+  </div>
+  <noscript><div class="card">This test needs JavaScript.</div></noscript>
+</main>
+<script type="module" src="./passkey-spike/main.ts"></script>
+</body>
+</html>
