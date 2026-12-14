@@ -46,3 +46,76 @@ test("M9, M11, M8, M10: runbook fixes and known limitations", () => {
   assert.match(d, /sign-in message is static/);
   assert.match(d, /fresh wallet/);
 });
+
+// ---- zk-cleanup item 14: runbook wording ----
+import { COPY } from "../dist/zk/page/copy.js";
+import { openLeverageCap } from "../dist/zk/math.js";
+import { MAJOR_PARAMS, MEMECOIN_PARAMS } from "../dist/zk/pilot-params.js";
+const section = (d, from, to) => d.slice(d.indexOf(from), to ? d.indexOf(to, d.indexOf(from) + 1) : undefined);
+
+test("item 14: 'What the pilot tells users' is the page's copy.ts, word for word", () => {
+  const d = read("docs/zk-devnet.md");
+  const sec = section(d, "## What the pilot tells users", "\n## ");
+  const bullets = sec.split("\n").filter((l) => l.startsWith("- ")).map((l) => l.slice(2));
+  assert.deepEqual(bullets, [COPY.banner, COPY.keys, ...COPY.publicList, COPY.lp, COPY.admin, COPY.memecoin, COPY.faucetIntro, COPY.socialNote, COPY.pnlToggleHelp]);
+  assert.match(COPY.faucetIntro, /cheap to farm with fresh wallets/);
+  assert.match(COPY.faucetIntro, /already linked to your wallet/);
+});
+
+test("item 14: every quoted leverage cap states long and short, and equals what the open circuit accepts", () => {
+  const d = read("docs/zk-devnet.md");
+  const Q = 2n ** 64n;
+  const caps = (P, side) => P.rangeWidthsBps.map((w) => openLeverageCap({
+    side, mark: 100n * Q, bandBps: P.bandBps, widthBps: w, C: P.tiers[0] - P.openFee, Fmax: (P.maxRatePerHour * P.rangeLifetimeSecs) / 3600n,
+    maintBps: P.maintBps, maxLev: P.maxLev, maxNotional: P.maxNotional,
+  }).toFixed(1) + "x").join(" / ");
+  for (const P of [MAJOR_PARAMS, MEMECOIN_PARAMS]) {
+    const text = `long ${caps(P, 0)}`, short = `short ${caps(P, 1)}`;
+    assert.ok(d.includes(text), `doc states ${text}`);
+    assert.ok(d.includes(short), `doc states ${short}`);
+  }
+  assert.equal(caps(MAJOR_PARAMS, 0), "4.0x / 2.9x / 2.1x");
+  assert.equal(caps(MEMECOIN_PARAMS, 1), "3.0x / 2.4x / 1.7x");
+  // no cap is quoted as a bare "max 3x" any more
+  assert.ok(!/\bmax 3x\b/.test(d));
+  // the pilot-params.ts comments say the same (both sides, both tiers)
+  const pp = read("client/src/zk/pilot-params.ts");
+  assert.ok(pp.includes("4.0x / 2.9x / 2.1x long and 3.5x / 2.5x / 1.7x short"));
+  assert.ok(pp.includes("3.0 / 2.9 / 2.1 (long) and\n * 3.0 / 2.4 / 1.7 (short)"));
+});
+
+test("item 14: ZK_INTERVAL_SECS is in the added-or-changed table, with the default the code has (10, was 5)", () => {
+  const d = read("docs/zk-devnet.md");
+  const table = section(d, "Every variable Part 3 added or changed:", "### P3.7");
+  assert.match(table, /\| `ZK_INTERVAL_SECS` \| `zk\.env` \|[^\n]*changed from 5 to 10/);
+  assert.match(read("deploy/docker-compose.yml"), /ZK_INTERVAL_SECS:-10/);
+  assert.match(read("client/src/zk/keeper-cli.ts"), /f\.interval \?\? 10/);
+});
+
+test("item 14: dead-market policy holds until liable_accounts is 0, and says opens stay possible for 30 days or more", () => {
+  const d = read("docs/zk-devnet.md");
+  const dm = section(d, "### Dead-market policy", "### Local end-to-end test");
+  assert.match(dm, /until `liable_accounts` on the market account is 0/);
+  assert.match(dm, /only when `liable_accounts` is 0/);
+  assert.match(dm, /still filled/);
+  assert.match(dm, /30 days or more/);
+  assert.match(dm, /never expires/);
+  assert.ok(!/in practice 25 h or more after step 2/.test(dm), "no fixed stop time");
+  assert.ok(!/only when every account on the market is Done\. /.test(dm) || /open_accounts` is not enough/.test(dm));
+});
+
+test("item 14: the faucet key file rule is the same in the Part 1 keeper step and in Part 3 (mounted unconditionally)", () => {
+  const d = read("docs/zk-devnet.md");
+  const s7 = section(d, "### 7. Keeper and mark-bot", "### 8. Build and serve");
+  assert.match(s7, /mounts `\/opt\/ringside\/zk-faucet\.json` into the separate `zk-faucet` service on every start of it, whether or not `ZK_FAUCET=1`/);
+  assert.match(s7, /The faucet is optional; its key file is not, once you start `zk-faucet`/);
+  assert.match(s7, /must exist before `zk-faucet` is ever started/);
+  assert.match(section(d, "### P3.5", "### P3.6"), /unconditionally/);
+  assert.match(read("deploy/docker-compose.yml"), /- \/opt\/ringside\/zk-faucet\.json:\/run\/zk\/faucet\.json:ro/);
+});
+
+test("fix minor 1, 5: the runbook says SOCIAL_DOMAIN must equal the /private host, and both exclusion lines name the price source", () => {
+  const d = read("docs/zk-devnet.md");
+  assert.match(d, /`SOCIAL_DOMAIN`[^\n]*must equal the host that serves `\/private`/);
+  assert.equal((d.match(/whose price source is not Authority, is (excluded and logged once|logged once and excluded)/g) ?? []).length, 2);
+});

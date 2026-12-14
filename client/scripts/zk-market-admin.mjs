@@ -15,7 +15,7 @@ import { Connection, Keypair, PublicKey, Transaction, sendAndConfirmTransaction 
 import { zkProgram, marketPda, setMarkIx } from "../dist/zk/program.js";
 import { usdToMarkQ64 } from "../dist/zk/sources.js";
 import { anchorParams, paramsFromAccount } from "../dist/zk/anchor-params.js";
-import { finalMarkRefusal, markUsd } from "../dist/zk/admin-guards.js";
+import { finalMarkRefusal, markUsd, readKeypairFile } from "../dist/zk/admin-guards.js";
 import { validateParams } from "../dist/zk/pilot-params.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -45,7 +45,7 @@ async function main() {
   if (root && (kpPath === root || kpPath.startsWith(root + sep))) throw new Error("refusing a keypair path inside the repository; keep keys outside it");
   const mark = cmd === "final-mark" ? usdToMarkQ64(Number(need("usd"))) : null; // validates the price before anything else
   let signer;
-  try { signer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(kpPath, "utf8")))); } catch { throw new Error("keypair file is not a JSON byte array"); }
+  signer = readKeypairFile(kpPath, "--keypair");
   const idl = JSON.parse(readFileSync(f.idl ?? resolve(here, "../../target/idl/ringside_zk_perps.json"), "utf8"));
   const conn = new Connection(rpc, "confirmed");
   const program = zkProgram(new AnchorProvider(conn, new Wallet(signer), { commitment: "confirmed" }), programId, idl);

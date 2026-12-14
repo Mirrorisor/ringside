@@ -16,6 +16,7 @@ import { TOKEN_PROGRAM_ID, getAccount, getAssociatedTokenAddressSync, getMint } 
 import { BN } from "../dist/perps/anchor.js";
 import { zkProgram, marketPda, vaultPda } from "../dist/zk/program.js";
 import { anchorParams } from "../dist/zk/anchor-params.js";
+import { readKeypairFile } from "../dist/zk/admin-guards.js";
 import { TIER_PARAMS, TIER_LP_USDC, PILOT_MARKET_ID, mergeParams, validateParams, zkMarketsEntry, paramsFileOverrides, resolveTier } from "../dist/zk/pilot-params.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -58,7 +59,7 @@ async function main() {
   const root = repoRoot(process.cwd()) ?? repoRoot(here);
   const readKeypair = (path, flag) => {
     if (root && (path === root || path.startsWith(root + sep))) throw new Error(`refusing a ${flag} path inside the repository; keep keys outside it`);
-    try { return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(path, "utf8")))); } catch { throw new Error(`${flag} file is not a JSON byte array`); }
+    return readKeypairFile(path, flag);
   };
   const signer = readKeypair(kpPath, "--keypair");
   const admin = f["admin-keypair"] ? readKeypair(resolve(f["admin-keypair"]), "--admin-keypair") : signer;

@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { Keypair } from "@solana/web3.js";
+
 /** Guards of scripts/zk-market-admin.mjs `final-mark`: refuse a mark that looks like a typo or that would overwrite a live feed, unless forced. */
 export const MAX_MARK_JUMP = 0.5;
 const Q64 = 2 ** 64;
@@ -12,4 +15,15 @@ export function finalMarkRefusal(o: { usd: number; currentMarkQ64: bigint; markS
   if (cur > 0 && Math.abs(o.usd / cur - 1) > MAX_MARK_JUMP) return `${o.usd} USD is more than ${MAX_MARK_JUMP * 100}% away from the current mark (${cur}): check --market-id and --usd, or pass --force`;
   if (o.slot - o.markSlot <= o.maxMarkAgeSlots) return `the current mark is fresh (${o.slot - o.markSlot} slots old, a feed or keeper is still posting it): pass --force to overwrite it`;
   return null;
+}
+
+/**
+ * Reads a keypair file (a JSON array of secret-key bytes) for the admin scripts. A file that cannot be read at all (missing, no permission, a directory)
+ * is "cannot read <flag> file"; one that can be read but is not a keypair is "<flag> file is not a JSON byte array". Neither message, nor anything
+ * attached to the error, carries the path's error text or any of the file's contents. `read` is injectable for tests.
+ */
+export function readKeypairFile(path: string, flag: string, read: (p: string, enc: "utf8") => string = readFileSync): Keypair {
+  let text: string;
+  try { text = read(path, "utf8"); } catch { throw new Error(`cannot read ${flag} file`); }
+  try { return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(text))); } catch { throw new Error(`${flag} file is not a JSON byte array`); }
 }

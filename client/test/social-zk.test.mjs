@@ -566,7 +566,7 @@ test("page client: reveal needs a session, signs the exact message, and sends th
     if (url.endsWith("/zk/reveal")) return { status: 200, json: async () => ({ ok: true }) };
     return { status: 404, json: async () => ({ error: { code: "not_found", message: "Not found." } }) };
   };
-  const api = createSocialApi({ base: "http://social.test", fetch: fakeFetch, sign: async (m) => { signed.push(m); return new Uint8Array(64).fill(7); } });
+  const api = createSocialApi({ base: "http://social.test", domain: "app.ringside.test", fetch: fakeFetch, sign: async (m) => { signed.push(m); return new Uint8Array(64).fill(7); } });
   const opening = { account: "AcctA", posSecret: 777n, side: 1, N: 5n, salt: 888n };
   await assert.rejects(() => api.reveal("OwnerW", opening), (e) => e.code === "no_session");
   assert.equal(sent.length, 0, "nothing is sent without a session");
@@ -587,7 +587,7 @@ test("page client: reveal needs a session, signs the exact message, and sends th
 test("page client signs only the social service's own sign-in text for this wallet", async () => {
   const w = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
   // Parity with the server: whatever buildMessage writes for a valid SOCIAL_DOMAIN passes.
-  for (const domain of ["app.ringside.test", "localhost:8787", "ringside.fun"]) assert.ok(isSocialSignIn(signInFor(w, domain), w), domain);
+  for (const domain of ["app.ringside.test", "localhost:8787", "ringside.fun"]) assert.ok(isSocialSignIn(signInFor(w, domain), w, domain), domain);
   const good = signInFor(w);
   const refused = [
     new TextDecoder().decode(privateKeysMessage(new PublicKey("11111111111111111111111111111111"), "devnet")),
@@ -597,15 +597,29 @@ test("page client signs only the social service's own sign-in text for this wall
     good.replace("Sign in to Ringside.", "Sign in to Ringside and unlock your private positions."),
     good.replace(/Nonce: [0-9a-f]{32}/, "Nonce: zz"),
     "evil.example/x wants" + good.slice(good.indexOf(" wants")),
+    signInFor(w, "evil.example"), // a well-formed sign-in for another site: valid text, wrong domain
     good + "\nRingside private positions v1",
     undefined,
     42,
   ];
-  for (const m of refused) assert.equal(isSocialSignIn(m, w), false, String(m));
+  for (const m of refused) assert.equal(isSocialSignIn(m, w, "app.ringside.test"), false, String(m));
+  // The domain is pinned to the page's own host: the same valid text is accepted for its own domain only (exact, no suffix or prefix match).
+  assert.ok(isSocialSignIn(signInFor(w, "app.ringside.test"), w, "app.ringside.test"));
+  for (const host of ["ringside.test", "x.app.ringside.test", "app.ringside.test:8787", "APP.ringside.test", ""]) assert.equal(isSocialSignIn(signInFor(w, "app.ringside.test"), w, host), false, `host ${host}`);
+  assert.equal(isSocialSignIn(signInFor(w, "evil.example"), w, "app.ringside.test"), false);
+  {
+    const signed = [];
+    const api = createSocialApi({
+      base: "http://social.test", domain: "app.ringside.test", sign: async (m) => { signed.push(m); return new Uint8Array(64); },
+      fetch: async (url) => (url.endsWith("/auth/nonce") ? { status: 200, json: async () => ({ message: signInFor(w, "evil.example") }) } : { status: 200, json: async () => ({ token: "t" }) }),
+    });
+    await assert.rejects(() => api.signIn(w), (e) => e.code === "unexpected_signin");
+    assert.deepEqual(signed, [], "a compromised social server cannot get a sign-in for another site signed");
+  }
   for (const message of refused.slice(0, 3)) {
     const signed = [];
     const api = createSocialApi({
-      base: "http://social.test", sign: async (m) => { signed.push(m); return new Uint8Array(64); },
+      base: "http://social.test", domain: "app.ringside.test", sign: async (m) => { signed.push(m); return new Uint8Array(64); },
       fetch: async (url) => (url.endsWith("/auth/nonce") ? { status: 200, json: async () => ({ message }) } : { status: 200, json: async () => ({ token: "t" }) }),
     });
     await assert.rejects(() => api.signIn(w), (e) => e.code === "unexpected_signin");
@@ -615,7 +629,7 @@ test("page client signs only the social service's own sign-in text for this wall
 
 test("page client errors carry only the server's fixed message, never the request", async () => {
   const api = createSocialApi({
-    base: "http://social.test", sign: async () => new Uint8Array(64),
+    base: "http://social.test", domain: "app.ringside.test", sign: async () => new Uint8Array(64),
     fetch: async (url) => (url.endsWith("/zk/reveal") ? { status: 400, json: async () => ({ error: { code: "opening_mismatch", message: "That opening does not match the position on chain." } }) }
       : url.endsWith("/auth/nonce") ? { status: 200, json: async () => ({ message: signInFor("W") }) } : { status: 200, json: async () => ({ token: "t" }) }),
   });
@@ -882,7 +896,7 @@ test("page: a thesis cites a public position or is backed by a private one, not 
     if (url.endsWith("/auth/verify")) return { status: 200, json: async () => ({ token: "tok" }) };
     return { status: 200, json: async () => ({ ok: true, side: 0 }) };
   };
-  const api = createSocialApi({ base: "http://social.test", fetch: fakeFetch, sign: async () => new Uint8Array(64).fill(7) });
+  const api = createSocialApi({ base: "http://social.test", domain: "app.ringside.test", fetch: fakeFetch, sign: async () => new Uint8Array(64).fill(7) });
   await api.signIn("OwnerW");
   await api.proveThesis({ id: 7, side: 0, nonce: "ab".repeat(32), posSecret: 11n, N: 22n, salt: 33n });
   assert.ok(sent.at(-1).url.endsWith("/zk/thesis/prove"));
@@ -1032,7 +1046,7 @@ test("page client: sharing sends only the sealed box, never the position", async
     if (url.endsWith("/zk/shares")) return { status: 200, json: async () => ({ received: [{ account: "A", owner: "O", coin: "SOL", box: b64(new Uint8Array(96).fill(1)), sharedAt: 5 }, { account: 1 }], given: [{ account: "A2", viewer: "V2", sharedAt: 6 }] }) };
     return { status: 200, json: async () => ({ ok: true, removed: true }) };
   };
-  const api = createSocialApi({ base: "http://social.test", fetch: fakeFetch, sign: async () => new Uint8Array(64).fill(7) });
+  const api = createSocialApi({ base: "http://social.test", domain: "app.ringside.test", fetch: fakeFetch, sign: async () => new Uint8Array(64).fill(7) });
   await api.signIn("OwnerW");
   assert.deepEqual(await api.viewKeyOf("V"), vk);
   const box = new Uint8Array(96).fill(9);

@@ -658,7 +658,7 @@ export interface MultiMarkBotOptions {
 
 /**
  * Posts the due marks of all configured markets in one batch. Per market: at most one post per interval, an unchanged price only re-posts at the
- * heartbeat, a missing/stale/failed price skips only that market, and a market whose authority is not the signer is excluded (logged once).
+ * heartbeat, a missing/stale/failed price skips only that market, and a market whose authority is not the signer, or whose price source is not Authority, is excluded (logged once).
  */
 export class MultiMarkBot {
   private last = new Map<number, { q: bigint; at: number }>();
@@ -675,8 +675,10 @@ export class MultiMarkBot {
       if (src.kind === "pyth") continue; // read on chain, never posted
       const m = markets.get(id);
       if (!m) { this.once(`${id}:missing`, `mark-bot: market ${id} not found on chain, skipped`); continue; }
-      if (m.priceSource && m.priceSource.kind !== "authority") { this.once(`${id}:src`, `mark-bot: market ${id} is ${m.priceSource.kind}-priced and takes no set_mark, excluded`); continue; }
       if (!m.authority?.equals(this.o.signer)) { this.once(`${id}:auth`, `mark-bot: market ${id} has a different authority than the keeper key, excluded`); continue; }
+      // Only a market that takes its mark from the authority is posted to (the program rejects set_mark otherwise, and on mainnet a perps-sourced
+      // market must never be fed a bot price): a different or unknown price source excludes it, like an authority mismatch.
+      if (m.priceSource?.kind !== "authority") { this.once(`${id}:ps`, `mark-bot: market ${id} price source is not Authority (${m.priceSource?.kind ?? "unknown"}-priced), takes no set_mark, excluded`); continue; }
       this.logged.delete(`${id}:missing`);
       const l = this.last.get(id);
       if (l && now - l.at < minInt) continue;
