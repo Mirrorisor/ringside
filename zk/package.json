@@ -7,7 +7,8 @@
     "build:circuits": "node scripts/setup-dev.mjs",
     "setup:dev": "node scripts/setup-dev.mjs && node scripts/export-vk.mjs",
     "fixtures": "node scripts/make-fixtures.mjs",
-    "params": "node scripts/make-params.mjs"
+    "params": "node scripts/make-params.mjs",
+    "poseidon": "node scripts/make-poseidon.mjs"
   },
   "dependencies": {
     "circom_tester": "^0.0.24",

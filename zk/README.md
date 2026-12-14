@@ -105,6 +105,24 @@ circuits on both curves (the health inequality stays below 2^240; BN254's field 
 2^255). Changing the curve changes every commitment, position secret and key: settle or close live positions
 first, then regenerate everything below.
 
+### Poseidon on BLS12-381
+
+circomlib's Poseidon only has BN254 constants, so on BLS12-381 the circuits use `circuits/lib/poseidon_ref.circom`
+(Poseidon as its authors' reference writes it, 3 constraints per S-box: 300 constraints for 4 inputs, against
+circomlib's optimised ~240 on BN254) with `circuits/lib/poseidon_constants_bls12381.circom`. The JS spec is
+`spec/poseidon-ref.mjs` with `spec/poseidon-bls12381.json`, and the client has the same numbers in
+`client/src/zk/poseidon-bls12381.ts`. All three are written by `node scripts/make-poseidon.mjs` from
+`spec/poseidon-grain.mjs`, a port of the reference parameter scripts (Grain LFSR constants, Cauchy MDS matrix,
+round numbers): x^5, R_F = 8, R_P = 56, 57, 56, 60 for 1 to 4 inputs. `test/poseidon.test.mjs` checks that the
+port reproduces circomlib's BN254 constants exactly, that the BLS12-381 parameters give the authors' published
+test vectors (poseidonperm_x5_255_3 and _5), that the circom template equals the JS spec on both curves, and that
+the generated files and `spec/poseidon-bls12381-vectors.json` (shared with the client tests) are current.
+
+For the auditor: the reference script's quick MDS check (the minimal polynomial of M^i is irreducible for
+i = 1..2t) holds for the 3-input width only; for 1, 2 and 4 inputs the reference falls back to its algorithms 1-3
+(invariant subspace trails), which are not ported here. The matrices are the reference script's own (they give
+its test vectors), but an outside review of these parameters is still wanted before mainnet.
+
 ## Regenerating keys and fixtures
 
 Needed only when a circuit, the public-input layout, the test parameters or the dev keys change.
