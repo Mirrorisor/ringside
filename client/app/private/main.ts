@@ -138,6 +138,7 @@ const toMarketView = (m: any): MarketView => ({
   markQ64: big(m.markQ64), fundingIndex: big(m.fundingIndex), maxLev: m.maxLev, maintBps: m.maintBps, maxNotional: big(m.maxNotional), bandBps: m.bandBps,
   tiers: m.tiers.map(big), openFee: big(m.openFee), rangeWidthsBps: [...m.rangeWidthsBps], forfeitPenaltyBps: m.forfeitPenaltyBps,
   closeFee: big(m.closeFee), rangeLifetimeSecs: Number(m.rangeLifetimeSecs), maxRatePerHour: big(m.maxRatePerHour),
+  refreshSlackSecs: Number(m.refreshSlackSecs ?? 0),
   openAccounts: Number(m.openAccounts), minPrivatePositions: Number(m.minPrivatePositions),
 });
 const toChain = (pk: PublicKey, a: any): ChainAccount => ({

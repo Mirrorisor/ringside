@@ -130,8 +130,38 @@ services:
     restart: unless-stopped
     logging: *logging
 
+  # ZK watchtower (docs/watchtower.md; ZK_WATCHTOWER=1 in zk.env, otherwise it logs "watchtower off" and idles without reading its key). Its OWN
+  # service and its OWN fee-paying key: it only ever signs `refresh_delegated`, and it stops if its key is any watched market's authority.
+  # Start it with `docker compose --profile zk up -d zk-watchtower`. Listens on 8793 (uploads) and 8794 (/health) on the compose network only:
+  # no ports: here, and no public route yet (the pilot page's Caddy route comes with the page change).
+  zk-watchtower:
+    profiles: ["zk"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: zk-keeper
+    image: ringside-zk-keeper:local
+    env_file:
+      - path: zk.env
+        required: false
+    command:
+      - sh
+      - -c
+      - 'test -n "$$ZK_RPC_URL" && test -n "$$ZK_PROGRAM_ID" || { echo "set ZK_RPC_URL and ZK_PROGRAM_ID in deploy/zk.env" >&2; exit 2; }; exec node dist/zk/watchtower-cli.js --rpc "$$ZK_RPC_URL" --program "$$ZK_PROGRAM_ID"'
+    volumes:
+      # The watchtower's keypair, read-only, in THIS service only. Create /opt/ringside/zk-watchtower.json on the host first (a NEW key, never the
+      # keeper's: chown 1000:1000, chmod 400) and fund it with devnet SOL for fees. Ladders are kept on a named volume.
+      - /opt/ringside/zk-watchtower.json:/run/zk/watchtower.json:ro
+      - zk-watchtower-data:/data/zk-watchtower
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    logging: *logging
+
 volumes:
   ringside-data:
   caddy_data:
   caddy_config:
   zk-faucet-data:
+  zk-watchtower-data:
