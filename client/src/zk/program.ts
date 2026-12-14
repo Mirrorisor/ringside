@@ -118,6 +118,14 @@ export async function settleIx(program: ZkProgram, p: Acct & { dest: PublicKey; 
   return [budget(), ix];
 }
 
+/**
+ * settle, then close_account, in one transaction (cheaper positions plan, PR 1): settle leaves the account `Done`, close_account needs `Done`,
+ * so the rent comes back with no second signature. All or nothing: if the close fails, the settle rolls back too.
+ */
+export async function settleAndCloseIx(program: ZkProgram, p: Acct & { dest: PublicKey; p: bigint; proof: ProofBytes }): Promise<TransactionInstruction[]> {
+  return [...(await settleIx(program, p)), ...(await closeAccountIx(program, p))];
+}
+
 export async function markOutOfRangeIx(program: ZkProgram, p: Acct): Promise<TransactionInstruction[]> {
   const c = ctx(program, p);
   return [await program.methods.markOutOfRange()
