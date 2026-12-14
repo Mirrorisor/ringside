@@ -128,7 +128,22 @@ export interface Trade {
   slot: number;
   timestamp: number; // unix seconds
   source: string; // Helius `source` label or a program id
+  /**
+   * Set only by the Ringside launch decoder: which instruction the trade came from. A `dev_buy` is
+   * the creator's buy inside `create_token`, whose tokens sit locked in `dev_lock` for 7 days.
+   * Left unset when one wallet's trades of one mint in one transaction mix kinds (they are merged).
+   */
+  kind?: LaunchTradeKind;
+  /**
+   * Set only by the Ringside launch decoder: false when an amount is an instruction argument used as
+   * a bound (`sol_in` is a ceiling, `min_tokens_out` / `min_sol_out` are floors) because the actual
+   * fill could not be read from the transaction.
+   */
+  exact?: boolean;
 }
+
+/** The Ringside launch-program instruction behind a decoded trade. */
+export type LaunchTradeKind = "dev_buy" | "buy" | "sell";
 
 /** A plain SOL transfer (used for insider funding). */
 export interface SolTransfer { signature: string; from: string; to: string; lamports: number; slot: number; timestamp: number }
@@ -136,8 +151,14 @@ export interface SolTransfer { signature: string; from: string; to: string; lamp
 /** A token launch, e.g. decoded from the Ringside launch program. */
 export interface Launch { mint: string; creator: string; slot: number; timestamp: number; signature: string }
 
-/** What one transaction contributes to the index. */
-export interface ParsedTx { signature: string; slot: number; timestamp: number; trades: Trade[]; transfers: SolTransfer[]; launches: Launch[] }
+/** A bonding curve moving to its AMM pool, e.g. the Ringside launch program's `migrate`. */
+export interface Graduation { mint: string; pool: string; slot: number; timestamp: number; signature: string; source: string }
+
+/**
+ * What one transaction contributes to the index. `graduations` is present only when the
+ * transaction graduated a curve (so records without one keep their old shape).
+ */
+export interface ParsedTx { signature: string; slot: number; timestamp: number; trades: Trade[]; transfers: SolTransfer[]; launches: Launch[]; graduations?: Graduation[] }
 
 export const SOL_MINT = "So11111111111111111111111111111111111111112";
 export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
