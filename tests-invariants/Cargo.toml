@@ -12,7 +12,7 @@ path = "src/lib.rs"
 [dependencies]
 ringside_perps = { path = "../programs/ringside_perps", features = ["no-entrypoint", "fuzz-hooks"] }
 ringside_launch = { path = "../programs/ringside_launch", features = ["cpi"] }
-anchor-lang = "=0.31.1"
+anchor-lang = "=0.31.3"
 num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"
