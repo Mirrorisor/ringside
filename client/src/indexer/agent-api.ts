@@ -3,7 +3,7 @@
  *
  * Public market numbers from a ringside_zk_perps scan, for agents and the hosted read MCP: mark, band,
  * funding, open interest bound and open counts. Nothing here is about one position. Free within the
- * indexer's per-IP limit; the paid tier above it is agent access PR 5.
+ * indexer's per-IP limit; above it, market calls can be paid per call (agent-paid.ts, agent access PR 5).
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -90,7 +90,7 @@ export function openApi(baseUrl = ""): object {
     info: { title: "Ringside agent read API", version: "1", description: "Public market data for Ringside private perps. Read-only; no position data." },
     servers: baseUrl ? [{ url: baseUrl }] : [],
     paths: {
-      [AGENT_PATHS.markets]: { get: { summary: "Every private perps market", responses: { "200": { description: "Markets", content: { "application/json": { schema: { type: "object", properties: { markets: { type: "array", items: marketSchema } } } } } }, "429": { description: "Rate limited" } } } },
+      [AGENT_PATHS.markets]: { get: { summary: "Every private perps market", responses: { "200": { description: "Markets", content: { "application/json": { schema: { type: "object", properties: { markets: { type: "array", items: marketSchema } } } } } }, "402": { description: "Over the free limit, where paid reads are on: x402 v2 quote in PAYMENT-REQUIRED" }, "429": { description: "Rate limited" } } } },
       [AGENT_PATHS.market]: { get: { summary: "One market", parameters: [{ name: "id", in: "path", required: true, schema: { type: "integer" } }], responses: { "200": { description: "Market", content: { "application/json": { schema: marketSchema } } }, "404": { description: "No such market" } } } },
     },
     components: {
@@ -110,7 +110,7 @@ export function openApi(baseUrl = ""): object {
   };
 }
 
-export function llmsTxt(baseUrl = ""): string {
+export function llmsTxt(baseUrl = "", paidPrice?: bigint): string {
   return [
     "# Ringside agent read API",
     "",
@@ -121,7 +121,9 @@ export function llmsTxt(baseUrl = ""): string {
     `- [OpenAPI](${baseUrl}${AGENT_PATHS.openapi}): the schema`,
     "",
     "Prices are Q64.64 fixed point with a decimal copy. USDC amounts are in base units (6 decimals).",
-    "Free within a per-IP limit; a 429 answer carries Retry-After.",
+    paidPrice === undefined
+      ? "Free within a per-IP limit; a 429 answer carries Retry-After."
+      : `Free within a per-IP limit. Above it, market calls answer 402 with an x402 v2 quote (PAYMENT-REQUIRED): pay ${paidPrice} USDC base units per call in a PAYMENT-SIGNATURE header, or wait for Retry-After.`,
     "To trade, use the local agent kit, which proves and signs on your own machine.",
     "",
   ].join("\n");
