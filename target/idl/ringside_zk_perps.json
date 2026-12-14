@@ -223,6 +223,128 @@
       "args": []
     },
     {
+      "name": "create_session",
+      "docs": [
+        "Owner only: creates a session for `session_key` (see `session.rs`) and moves `float` from `owner_usdc`",
+        "into the session's float account. The session works until `expiry_slot` (at most about 7 days ahead)."
+      ],
+      "discriminator": [
+        242,
+        193,
+        143,
+        179,
+        150,
+        25,
+        122,
+        227
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "session",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  115,
+                  101,
+                  115,
+                  115
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "owner"
+              },
+              {
+                "kind": "arg",
+                "path": "session_key"
+              }
+            ]
+          }
+        },
+        {
+          "name": "mint"
+        },
+        {
+          "name": "float_account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  115,
+                  101,
+                  115,
+                  115,
+                  102,
+                  108,
+                  111,
+                  97,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "session"
+              }
+            ]
+          }
+        },
+        {
+          "name": "owner_usdc",
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "session_key",
+          "type": "pubkey"
+        },
+        {
+          "name": "markets",
+          "type": {
+            "vec": "pubkey"
+          }
+        },
+        {
+          "name": "max_tier_index",
+          "type": "u8"
+        },
+        {
+          "name": "max_opens",
+          "type": "u16"
+        },
+        {
+          "name": "expiry_slot",
+          "type": "u64"
+        },
+        {
+          "name": "float",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "fill_close",
       "docs": [
         "Permissionless, after the fill delay: records the close mark and the (freshly accrued) funding",
@@ -1384,6 +1506,142 @@
       ]
     },
     {
+      "name": "refresh_session",
+      "docs": [
+        "The session key only, while the session lasts: `refresh` for any of the owner's positions."
+      ],
+      "discriminator": [
+        60,
+        233,
+        132,
+        128,
+        96,
+        165,
+        101,
+        229
+      ],
+      "accounts": [
+        {
+          "name": "session_key",
+          "signer": true,
+          "relations": [
+            "session"
+          ]
+        },
+        {
+          "name": "session",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  115,
+                  101,
+                  115,
+                  115
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "session.owner",
+                "account": "ZkSession"
+              },
+              {
+                "kind": "account",
+                "path": "session_key"
+              }
+            ]
+          }
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "lo",
+          "type": "u128"
+        },
+        {
+          "name": "hi",
+          "type": "u128"
+        },
+        {
+          "name": "i_proof",
+          "type": "u128"
+        },
+        {
+          "name": "proof",
+          "type": {
+            "defined": {
+              "name": "ZkProof"
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "rekey_keyring",
       "docs": [
         "Owner only: replaces the salt, the sealed secrets and every envelope at once, for a new keyring key",
@@ -1624,6 +1882,121 @@
       "args": []
     },
     {
+      "name": "request_close_session",
+      "docs": [
+        "The session key only, while the session lasts: `request_close` for any of the owner's positions."
+      ],
+      "discriminator": [
+        16,
+        86,
+        84,
+        67,
+        148,
+        136,
+        4,
+        193
+      ],
+      "accounts": [
+        {
+          "name": "session_key",
+          "signer": true,
+          "relations": [
+            "session"
+          ]
+        },
+        {
+          "name": "session",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  115,
+                  101,
+                  115,
+                  115
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "session.owner",
+                "account": "ZkSession"
+              },
+              {
+                "kind": "account",
+                "path": "session_key"
+              }
+            ]
+          }
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "request_open",
       "docs": [
         "The owner escrows `tiers[tier_index]` and submits an open proof. Nothing is opened yet: a keeper",
@@ -1792,6 +2165,337 @@
           }
         }
       ]
+    },
+    {
+      "name": "request_open_session",
+      "docs": [
+        "The session key only: `request_open` for the session's owner, inside the session's terms, paid from",
+        "the float. The proof binds the owner exactly as if the owner had sent it."
+      ],
+      "discriminator": [
+        51,
+        186,
+        9,
+        131,
+        163,
+        126,
+        13,
+        225
+      ],
+      "accounts": [
+        {
+          "name": "session_key",
+          "docs": [
+            "Signs and pays the new account's rent."
+          ],
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "session"
+          ]
+        },
+        {
+          "name": "session",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  115,
+                  101,
+                  115,
+                  115
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "session.owner",
+                "account": "ZkSession"
+              },
+              {
+                "kind": "account",
+                "path": "session_key"
+              }
+            ]
+          }
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          }
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "session.owner",
+                "account": "ZkSession"
+              },
+              {
+                "kind": "arg",
+                "path": "account_id"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "float_account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  115,
+                  101,
+                  115,
+                  115,
+                  102,
+                  108,
+                  111,
+                  97,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "session"
+              }
+            ]
+          }
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "account_id",
+          "type": "u64"
+        },
+        {
+          "name": "commitment",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "tier_index",
+          "type": "u8"
+        },
+        {
+          "name": "band_lo",
+          "type": "u128"
+        },
+        {
+          "name": "band_hi",
+          "type": "u128"
+        },
+        {
+          "name": "lo",
+          "type": "u128"
+        },
+        {
+          "name": "hi",
+          "type": "u128"
+        },
+        {
+          "name": "proof",
+          "type": {
+            "defined": {
+              "name": "ZkProof"
+            }
+          }
+        },
+        {
+          "name": "memo",
+          "type": {
+            "array": [
+              "u8",
+              64
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "revoke_session",
+      "docs": [
+        "The owner or the session key, at any time (expired or not): returns what is left of the float to",
+        "`owner_usdc`, and the rent of the float account and the session to the owner. Positions the session",
+        "opened stay the owner's."
+      ],
+      "discriminator": [
+        86,
+        92,
+        198,
+        120,
+        144,
+        2,
+        7,
+        194
+      ],
+      "accounts": [
+        {
+          "name": "signer",
+          "docs": [
+            "The owner or the session key."
+          ],
+          "signer": true
+        },
+        {
+          "name": "owner",
+          "writable": true,
+          "relations": [
+            "session"
+          ]
+        },
+        {
+          "name": "session",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  115,
+                  101,
+                  115,
+                  115
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "session.owner",
+                "account": "ZkSession"
+              },
+              {
+                "kind": "account",
+                "path": "session.session_key",
+                "account": "ZkSession"
+              }
+            ]
+          }
+        },
+        {
+          "name": "float_account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  115,
+                  101,
+                  115,
+                  115,
+                  102,
+                  108,
+                  111,
+                  97,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "session"
+              }
+            ]
+          }
+        },
+        {
+          "name": "owner_usdc",
+          "docs": [
+            "Where the rest of the float goes: a token account of the float's mint owned by the session's owner."
+          ],
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": []
     },
     {
       "name": "set_keyring_secrets",
@@ -2216,6 +2920,170 @@
       ]
     },
     {
+      "name": "settle_session",
+      "docs": [
+        "The session key only, while the session lasts: `settle` for any of the owner's positions. `dest` must",
+        "be a token account the owner owns, and the proof binds the owner and `dest` as for `settle`."
+      ],
+      "discriminator": [
+        156,
+        20,
+        180,
+        117,
+        117,
+        85,
+        225,
+        128
+      ],
+      "accounts": [
+        {
+          "name": "session_key",
+          "signer": true,
+          "relations": [
+            "session"
+          ]
+        },
+        {
+          "name": "session",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  115,
+                  101,
+                  115,
+                  115
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "session.owner",
+                "account": "ZkSession"
+              },
+              {
+                "kind": "account",
+                "path": "session_key"
+              }
+            ]
+          }
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "dest",
+          "docs": [
+            "The payout wallet: a token account of the market's mint owned by the position's owner; bound into the proof."
+          ],
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": [
+        {
+          "name": "p",
+          "type": "u64"
+        },
+        {
+          "name": "proof",
+          "type": {
+            "defined": {
+              "name": "ZkProof"
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "sweep_unclaimed",
       "docs": [
         "Permissionless, once the owner's window is over: the claim window of a forfeited position, or the",
@@ -2351,6 +3219,19 @@
         4,
         223,
         14
+      ]
+    },
+    {
+      "name": "ZkSession",
+      "discriminator": [
+        13,
+        226,
+        239,
+        25,
+        220,
+        46,
+        197,
+        162
       ]
     }
   ],
@@ -2554,6 +3435,56 @@
       "code": 6036,
       "name": "KeyringStale",
       "msg": "the keyring changed since it was read; read it again"
+    },
+    {
+      "code": 6036,
+      "name": "SessionBadKey",
+      "msg": "a session key must be a real key other than the owner"
+    },
+    {
+      "code": 6037,
+      "name": "SessionBadTerms",
+      "msg": "session terms out of range: 1 to 4 distinct markets, at least one open and a float above zero"
+    },
+    {
+      "code": 6038,
+      "name": "SessionBadExpiry",
+      "msg": "a session must end after the current slot and within about 7 days"
+    },
+    {
+      "code": 6039,
+      "name": "SessionExpired",
+      "msg": "this session has expired"
+    },
+    {
+      "code": 6040,
+      "name": "SessionMarketNotListed",
+      "msg": "this session may not open on that market"
+    },
+    {
+      "code": 6041,
+      "name": "SessionTierTooHigh",
+      "msg": "this session may not open at that tier"
+    },
+    {
+      "code": 6042,
+      "name": "SessionOpensUsed",
+      "msg": "this session has used all its opens"
+    },
+    {
+      "code": 6043,
+      "name": "SessionWrongOwner",
+      "msg": "the position does not belong to this session's owner"
+    },
+    {
+      "code": 6044,
+      "name": "SessionWrongMint",
+      "msg": "the market's mint is not the session float's mint"
+    },
+    {
+      "code": 6045,
+      "name": "SessionFloatTooLow",
+      "msg": "the session float cannot pay this tier"
     }
   ],
   "types": [
@@ -3312,6 +4243,65 @@
           },
           {
             "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ZkSession",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "session_key",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "docs": [
+              "The float's mint; only markets of this mint can be opened on."
+            ],
+            "type": "pubkey"
+          },
+          {
+            "name": "markets",
+            "type": {
+              "vec": "pubkey"
+            }
+          },
+          {
+            "name": "max_tier_index",
+            "docs": [
+              "Highest tier index a session open may use."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "max_opens",
+            "type": "u16"
+          },
+          {
+            "name": "opens",
+            "type": "u16"
+          },
+          {
+            "name": "expiry_slot",
+            "docs": [
+              "The first slot at which the session no longer works."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "float_bump",
             "type": "u8"
           }
         ]
