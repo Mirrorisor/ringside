@@ -1,0 +1,64 @@
+{
+  "source": "synthetic (correlated, labelled)",
+  "days": 365,
+  "seeds": 4,
+  "summary": {
+    "separate": {
+      "portfolios": 69725,
+      "mean_need": 3921.806411016143,
+      "mean_posted": 17521.49300824668,
+      "mean_fees": 2.5029616349946218,
+      "bad_debt_per_1000_posted": 0.0,
+      "accounts_with_bad_debt": 0,
+      "hidden_unhealthy_hours": 0,
+      "posted_vs_separate": 1.0
+    },
+    "additive": {
+      "portfolios": 69725,
+      "mean_need": 3921.806411016143,
+      "mean_posted": 9800.057368232341,
+      "mean_fees": 1.0,
+      "bad_debt_per_1000_posted": 0.0,
+      "accounts_with_bad_debt": 0,
+      "hidden_unhealthy_hours": 0,
+      "posted_vs_separate": 0.5593163415708831
+    },
+    "scenario": {
+      "portfolios": 69725,
+      "mean_need": 2113.0970726622427,
+      "mean_posted": 9177.12441735389,
+      "mean_fees": 1.0,
+      "bad_debt_per_1000_posted": 0.0,
+      "accounts_with_bad_debt": 0,
+      "hidden_unhealthy_hours": 23,
+      "posted_vs_separate": 0.5237638375356813
+    },
+    "additive_exact": {
+      "portfolios": 69725,
+      "mean_need": 3921.806411016143,
+      "mean_posted": 3922.806411016144,
+      "mean_fees": 1.0,
+      "bad_debt_per_1000_posted": 0.0,
+      "accounts_with_bad_debt": 0,
+      "hidden_unhealthy_hours": 0,
+      "posted_vs_separate": 0.2238853965909088
+    },
+    "scenario_exact": {
+      "portfolios": 69725,
+      "mean_need": 2113.0970726622427,
+      "mean_posted": 2114.0970726622427,
+      "mean_fees": 1.0,
+      "bad_debt_per_1000_posted": 0.043365199351498115,
+      "accounts_with_bad_debt": 10,
+      "hidden_unhealthy_hours": 663,
+      "posted_vs_separate": 0.1206573590314033
+    },
+    "hedged_only": {
+      "portfolios": 43296,
+      "separate": 18200.08083887657,
+      "additive": 9835.781596452329,
+      "scenario": 9147.727272727272
+    },
+    "skipped_over_caps": 82
+  }
+}
