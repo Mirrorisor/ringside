@@ -27,7 +27,6 @@ anchor-spl = "=0.31.1"
 ringside_perps = { path = "../ringside_perps", features = ["no-entrypoint"] }
 # Only to read the curve behind a perps market (the launch fill rule, `check_fill_price`).
 ringside_launch = { path = "../ringside_launch", features = ["no-entrypoint"] }
-groth16-solana = "=0.3.1"
 
 # BLS12-381 Groth16 (verify_bls.rs): Solana's BLS12-381 syscalls on chain, their native implementation in tests.
 [target.'cfg(target_os = "solana")'.dependencies]
