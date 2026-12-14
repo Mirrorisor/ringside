@@ -44,6 +44,7 @@ import {
   createSolanaRpc,
   fetchAddressesForLookupTables,
   getBase64EncodedWireTransaction,
+  decompileTransactionMessage,
   getCompiledTransactionMessageDecoder,
   getSignatureFromTransaction,
   getTransactionDecoder,
@@ -59,7 +60,10 @@ import {
   bigintJson,
   clientIp,
   decodeWire,
+  KNOWN_VERSIONS,
   quoteAndSimulate,
+  v1ConfigOf,
+  type V1Config,
   refuse,
   rpcRetry,
   type Accepted,
@@ -212,12 +216,19 @@ function feePayerVerdict(ix: Ix, payer: Address): Verdict {
 
 type Budget = { unitLimit: number; microLamports: bigint; priorityLamports: bigint };
 
-/** Parses ComputeBudget instructions and applies the caps. */
-function computeBudgetVerdict(instructions: Ix[], P: SponsorPolicy): { ok: true; budget: Budget } | (NonNullable<Verdict> & { instruction?: number }) {
+/**
+ * Parses ComputeBudget instructions (legacy, v0) or a v1 message's limits, and applies the caps. A v1 flat fee is checked against the lamport cap
+ * as is, and against the per-unit cap as the price it works out to over its compute limit.
+ */
+function computeBudgetVerdict(instructions: Ix[], P: SponsorPolicy, v1?: V1Config): { ok: true; budget: Budget } | (NonNullable<Verdict> & { instruction?: number }) {
   let limit: number | undefined;
   let price: bigint | undefined;
   const seen = new Set<number>();
-  for (const [i, ix] of instructions.entries()) {
+  if (v1) {
+    limit = v1.computeUnitLimit;
+    price = (v1.priorityFeeLamports * 1_000_000n + BigInt(limit) - 1n) / BigInt(limit);
+  }
+  for (const [i, ix] of v1 ? [] : instructions.entries()) {
     if (ix.programAddress !== SPONSOR_PROGRAMS.computeBudget) continue;
     const tag = ix.data[0];
     const len = { 1: 5, 2: 5, 3: 9, 4: 5 }[tag as 1 | 2 | 3 | 4];
@@ -236,7 +247,7 @@ function computeBudgetVerdict(instructions: Ix[], P: SponsorPolicy): { ok: true;
   if (microLamports > P.maxMicroLamportsPerCu) {
     return { status: 403, code: "priority_fee_too_high", message: `Priority fee ${microLamports} micro-lamports/CU is over the ${P.maxMicroLamportsPerCu} cap.`, details: { microLamports, cap: P.maxMicroLamportsPerCu } };
   }
-  const priorityLamports = (microLamports * BigInt(unitLimit) + 999_999n) / 1_000_000n;
+  const priorityLamports = v1 ? v1.priorityFeeLamports : (microLamports * BigInt(unitLimit) + 999_999n) / 1_000_000n;
   if (priorityLamports > P.maxPriorityFeeLamports) {
     return { status: 403, code: "priority_fee_too_high", message: `Priority fee ${priorityLamports} lamports is over the ${P.maxPriorityFeeLamports} cap.`, details: { priorityLamports, cap: P.maxPriorityFeeLamports } };
   }
@@ -314,7 +325,7 @@ export class Sponsor {
     } catch (e) {
       return refuse(400, "malformed", "Could not decode the transaction.", { internal: String((e as Error)?.message ?? e) });
     }
-    if (compiled.version !== "legacy" && compiled.version !== 0) return refuse(400, "unsupported_version", "Only legacy and v0 transactions are sponsored.");
+    if (!KNOWN_VERSIONS.includes(compiled.version)) return refuse(400, "unsupported_version", "Only legacy, v0 and v1 transactions are sponsored.");
     const keys = compiled.staticAccounts;
     if (keys[0] !== payer) return refuse(400, "fee_payer", "The sponsor must be the fee payer.");
     const slots = Object.keys(tx.signatures) as Address[];
@@ -324,10 +335,22 @@ export class Sponsor {
     if (users.some((u) => !tx.signatures[u])) return refuse(400, "missing_signature", "Sign with every required key before sending.");
 
     const ixs: Ix[] = [];
-    for (const [i, c] of compiled.instructions.entries()) {
-      const programAddress = keys[c.programAddressIndex];
-      if (!programAddress) return refuse(400, "malformed", "Could not decode the transaction.", { internal: `instruction ${i}: program index ${c.programAddressIndex} is not a static key` });
-      ixs.push({ programAddress, accounts: [], data: new Uint8Array(c.data ?? []) });
+    let v1: V1Config | undefined;
+    if (compiled.version === 1) {
+      // v1 has no lookup tables, so the whole message decompiles here.
+      let m: { instructions: readonly { programAddress: Address; data?: ArrayLike<number> }[]; config?: Parameters<typeof v1ConfigOf>[0] };
+      try { m = decompileTransactionMessage(compiled as never) as never; }
+      catch (e) { return refuse(400, "malformed", "Could not decode the transaction.", { internal: String((e as Error)?.message ?? e) }); }
+      for (const ix of m.instructions) ixs.push({ programAddress: ix.programAddress, accounts: [], data: new Uint8Array(ix.data ?? []) });
+      const c = v1ConfigOf(m.config, ixs.map((ix) => ix.programAddress));
+      if ("ok" in c) return c;
+      v1 = c;
+    } else {
+      for (const [i, c] of compiled.instructions.entries()) {
+        const programAddress = keys[c.programAddressIndex];
+        if (!programAddress) return refuse(400, "malformed", "Could not decode the transaction.", { internal: `instruction ${i}: program index ${c.programAddressIndex} is not a static key` });
+        ixs.push({ programAddress, accounts: [], data: new Uint8Array(c.data ?? []) });
+      }
     }
     if (ixs.length === 0) return refuse(400, "empty", "No instructions.");
     for (const [i, ix] of ixs.entries()) {
@@ -343,7 +366,7 @@ export class Sponsor {
     if (!ixs.some((ix) => this.app.has(ix.programAddress))) {
       return refuse(403, "no_app_instruction", "Only Ringside, Jupiter and Pump trades are sponsored, not plain transfers.");
     }
-    const cb = computeBudgetVerdict(ixs, P);
+    const cb = computeBudgetVerdict(ixs, P, v1);
     if (!("ok" in cb)) return refuse(cb.status, cb.code, cb.message, { instruction: cb.instruction, details: cb.details });
 
     const tables = compiled.version === 0 ? (compiled.addressTableLookups ?? []).map((l) => l.lookupTableAddress) : [];
@@ -379,7 +402,7 @@ export class Sponsor {
         return refuse(403, "program_not_allowed", `Instruction ${i}: program ${ix.programAddress} is not sponsored`, { instruction: i, details: { program: ix.programAddress } });
       }
     }
-    const cb = computeBudgetVerdict(d.instructions, P);
+    const cb = computeBudgetVerdict(d.instructions, P, d.v1);
     if (!("ok" in cb)) return refuse(cb.status, cb.code, cb.message, { instruction: cb.instruction, details: cb.details });
 
     const fr = P.feeRecovery;
