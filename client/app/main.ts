@@ -752,7 +752,7 @@ async function launchToken(e: Event) {
     const mint = Keypair.generate();
     const curve = pda([enc("curve"), mint.publicKey.toBuffer()], launch.programId);
     const sig = await launch.methods
-      .createToken({ name, symbol, uri, devBuyLamports: new BN(Math.floor(dev * LAMPORTS_PER_SOL)) })
+      .createToken({ name, symbol, uri, devBuyLamports: new BN(Math.floor(dev * LAMPORTS_PER_SOL)), windowSlots: new BN(0), capBps: 0 })
       .accountsPartial({
         creator: wallet.publicKey, global: GLOBAL, mint: mint.publicKey, curve,
         curveTokenVault: getAssociatedTokenAddressSync(mint.publicKey, curve, true),

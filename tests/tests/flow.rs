@@ -295,6 +295,8 @@ async fn launch_trade_and_perps_end_to_end() {
                     symbol: "MOTH".into(),
                     uri: "https://example.com/moth.json".into(),
                     dev_buy_lamports: SOL / 2,
+                    window_slots: 0,
+                    cap_bps: 0,
                 },
             }
             .data(),
@@ -849,6 +851,11 @@ struct Launched {
 
 /// Initializes the launch program, creates a token with no dev buy and funds a trader.
 async fn launch_only() -> Launched {
+    launch_with(0, 0, 0).await.unwrap()
+}
+
+/// `launch_only` with the opening-window arguments and a dev buy. Err is create_token's custom error.
+async fn launch_with(window_slots: u64, cap_bps: u16, dev_buy_lamports: u64) -> Result<Launched, u32> {
     let mut env = setup().await;
     let authority = env.authority.insecure_clone();
     let creator = Keypair::new();
@@ -909,7 +916,9 @@ async fn launch_only() -> Launched {
                     name: "Lock".into(),
                     symbol: "LOCK".into(),
                     uri: "https://example.com/lock.json".into(),
-                    dev_buy_lamports: 0,
+                    dev_buy_lamports,
+                    window_slots,
+                    cap_bps,
                 },
             }
             .data(),
@@ -917,7 +926,7 @@ async fn launch_only() -> Launched {
         &[&creator, &mint],
     )
     .await
-    .unwrap();
+    .map_err(custom_error)?;
     let trader_key = trader.pubkey();
     let trader_tokens = get_associated_token_address(&trader_key, &mint_key);
     let buy_ix = Box::new(move |sol_in: u64| Instruction {
@@ -956,7 +965,7 @@ async fn launch_only() -> Launched {
         .to_account_metas(None),
         data: launch::instruction::Sell { tokens_in, min_sol_out: 0 }.data(),
     });
-    Launched { env, creator, trader, mint: mint_key, curve, buy_ix, sell_ix, global }
+    Ok(Launched { env, creator, trader, mint: mint_key, curve, buy_ix, sell_ix, global })
 }
 
 fn claim_ix(creator: Pubkey, curve: Pubkey) -> Instruction {
@@ -983,10 +992,15 @@ fn resize_curve_ix(payer: Pubkey, curve: Pubkey) -> Instruction {
     }
 }
 
-/// Lamports the curve account must hold: rent + real SOL + both creator-fee buckets.
+/// Lamports the curve account must hold: rent + real SOL + both creator-fee buckets + opening
+/// deposits waiting for the cross.
 async fn curve_lamports_expected(env: &mut Env, c: &launch::Curve) -> u64 {
     let rent = env.ctx.banks_client.get_rent().await.unwrap();
-    rent.minimum_balance(8 + <launch::Curve as anchor_lang::Space>::INIT_SPACE) + c.real_sol + c.creator_fees_owed + c.creator_fees_locked
+    rent.minimum_balance(8 + <launch::Curve as anchor_lang::Space>::INIT_SPACE)
+        + c.real_sol
+        + c.creator_fees_owed
+        + c.creator_fees_locked
+        + c.batch_gross_lamports
 }
 
 #[tokio::test]
@@ -1194,19 +1208,22 @@ async fn resize_curve_grows_old_account_and_is_noop_on_new_one() {
     assert_eq!((acc.data.len(), acc.lamports), (full_len, lamports_new));
     assert_eq!(acc.data, data_new);
 
-    // Make it an old-size account: the field did not exist, so its bytes (the last 8 of the
-    // serialized struct; strings are variable-length, so that is inside the slack) are zero,
-    // and the account is 8 bytes short with rent for that size. Then resize it.
+    // Make it an old-size account, from before creator_fees_locked and the opening-window
+    // fields: those fields did not exist, so their bytes (the last TAIL of the serialized
+    // struct; strings are variable-length, so that is inside the slack) are zero, and the
+    // account is TAIL bytes short with rent for that size. Then resize it.
+    const TAIL: usize = 8 + 8 * 8 + 1;
     let mut raw = l.env.ctx.banks_client.get_account(curve).await.unwrap().unwrap();
     let mut ser = Vec::new();
     before.try_serialize(&mut ser).unwrap();
     let n = ser.len();
-    assert_eq!(&raw.data[n - 8..n], &before.creator_fees_locked.to_le_bytes());
-    raw.data[n - 8..n].fill(0);
+    assert_eq!(&raw.data[n - TAIL..n - TAIL + 8], &before.creator_fees_locked.to_le_bytes());
+    assert_eq!(before.opening_status, launch::OPENING_NONE);
+    raw.data[n - TAIL..n].fill(0);
     l.env.ctx.set_account(&curve, &solana_sdk::account::AccountSharedData::from(raw));
-    l.env.shrink_account(curve, 8).await;
+    l.env.shrink_account(curve, TAIL).await;
     let short = l.env.ctx.banks_client.get_account(curve).await.unwrap().unwrap();
-    assert_eq!(short.data.len(), full_len - 8);
+    assert_eq!(short.data.len(), full_len - TAIL);
     l.env.warp(1).await;
     let payer_before = l.env.lamports(payer).await;
     l.env.send(&[resize_curve_ix(payer, curve)], &[]).await.unwrap();
@@ -1214,10 +1231,12 @@ async fn resize_curve_grows_old_account_and_is_noop_on_new_one() {
     assert_eq!(grown.data.len(), full_len);
     assert_eq!(grown.lamports, lamports_new, "payer funded exactly the rent for the extra bytes");
     assert!(payer_before - l.env.lamports(payer).await >= lamports_new - short.lamports);
-    assert_eq!(&grown.data[..full_len - 8], &short.data[..], "existing bytes untouched");
-    assert_eq!(&grown.data[full_len - 8..], &[0u8; 8], "new bytes are zero");
+    assert_eq!(&grown.data[..full_len - TAIL], &short.data[..], "existing bytes untouched");
+    assert_eq!(&grown.data[full_len - TAIL..], &[0u8; TAIL], "new bytes are zero");
     let after: launch::Curve = l.env.get(curve).await;
     assert_eq!(after.creator_fees_locked, 0, "the new field reads 0 on a migrated account");
+    assert_eq!(after.opening_status, launch::OPENING_NONE, "an old curve has no opening window");
+    assert_eq!((after.window_end_slot, after.batch_gross_lamports, after.dev_deposit_lamports), (0, 0, 0));
     assert_eq!(after.creator_fees_owed, before.creator_fees_owed);
     assert_eq!(after.real_sol, before.real_sol);
     // Resizing again is a no-op.
@@ -1233,10 +1252,125 @@ async fn resize_curve_grows_old_account_and_is_noop_on_new_one() {
     assert_eq!(custom_error(e), anchor_lang::error::ErrorCode::AccountDiscriminatorMismatch as u32);
     let fake = Pubkey::new_unique();
     let mut copy = l.env.ctx.banks_client.get_account(curve).await.unwrap().unwrap();
-    copy.data.truncate(full_len - 8);
+    copy.data.truncate(full_len - TAIL);
     l.env.ctx.set_account(&fake, &solana_sdk::account::AccountSharedData::from(copy));
     let e = l.env.send(&[resize_curve_ix(payer, fake)], &[]).await.unwrap_err();
     assert_eq!(custom_error(e), anchor_lang::error::ErrorCode::ConstraintSeeds as u32);
+}
+
+// --- Opening window (opening batch, part 3) ------------------------------------
+
+fn deposit_open_ix(buyer: Pubkey, global: Pubkey, mint: Pubkey, lamports: u64) -> Instruction {
+    let (curve, _) = Pubkey::find_program_address(&[launch::SEED_CURVE, mint.as_ref()], &launch::ID);
+    let (deposit, _) = Pubkey::find_program_address(&[launch::SEED_OPENING_DEPOSIT, mint.as_ref(), buyer.as_ref()], &launch::ID);
+    Instruction {
+        program_id: launch::ID,
+        accounts: launch::accounts::DepositOpen {
+            buyer,
+            global,
+            mint,
+            curve,
+            deposit,
+            buyer_token_account: get_associated_token_address(&buyer, &mint),
+            token_program: spl_token::ID,
+            associated_token_program: spl_associated_token_account::ID,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+        data: launch::instruction::DepositOpen { lamports }.data(),
+    }
+}
+
+fn launch_err(e: launch::LaunchError) -> u32 {
+    e as u32 + 6000
+}
+
+#[tokio::test]
+async fn windowed_launch_takes_deposits_and_holds_trading() {
+    let mut l = launch_with(300, 4_000, SOL).await.unwrap();
+    let (curve, mint, global) = (l.curve, l.mint, l.global);
+    let trader = l.trader.insecure_clone();
+    let c: launch::Curve = l.env.get(curve).await;
+    assert_eq!(c.opening_status, launch::OPENING_WINDOW);
+    assert_eq!(c.window_end_slot, c.created_slot + 300);
+    assert_eq!(c.batch_cap_tokens, 320_000_000 * launch::ONE_TOKEN, "40% of the curve supply");
+    // The dev buy waits in the batch like any other deposit: nothing bought, nothing locked yet.
+    assert_eq!((c.dev_deposit_lamports, c.batch_gross_lamports, c.batch_depositors), (SOL, SOL, 1));
+    assert_eq!((c.real_sol, c.dev_locked_tokens, c.virtual_sol), (0, 0, launch::INITIAL_VIRTUAL_SOL));
+    assert_eq!(c.opened_slot, 0, "trading opens at the cross");
+    assert_eq!(l.env.lamports(curve).await, curve_lamports_expected(&mut l.env, &c).await);
+
+    // Buys and sells wait for the cross.
+    let e = l.env.send(&[(l.buy_ix)(SOL)], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), launch_err(launch::LaunchError::OpeningWindowOpen));
+    let e = l.env.send(&[(l.sell_ix)(1)], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), launch_err(launch::LaunchError::OpeningWindowOpen));
+
+    // Deposits add up per buyer; the second one does not count a new depositor.
+    let buyer = trader.pubkey();
+    let trader_before = l.env.lamports(buyer).await;
+    l.env.send(&[deposit_open_ix(buyer, global, mint, SOL / 2)], &[&trader]).await.unwrap();
+    l.env.send(&[deposit_open_ix(buyer, global, mint, SOL / 4)], &[&trader]).await.unwrap();
+    let (dep, _) = Pubkey::find_program_address(&[launch::SEED_OPENING_DEPOSIT, mint.as_ref(), buyer.as_ref()], &launch::ID);
+    let d: launch::OpeningDeposit = l.env.get(dep).await;
+    assert_eq!((d.mint, d.buyer, d.lamports, d.claimed), (mint, buyer, 3 * SOL / 4, false));
+    assert!(trader_before - l.env.lamports(buyer).await >= 3 * SOL / 4, "the deposit left the buyer");
+    let c: launch::Curve = l.env.get(curve).await;
+    assert_eq!((c.batch_gross_lamports, c.batch_depositors), (SOL + 3 * SOL / 4, 2));
+    assert_eq!(l.env.lamports(curve).await, curve_lamports_expected(&mut l.env, &c).await, "deposits sit on the curve");
+    assert_eq!(l.env.token_balance(get_associated_token_address(&buyer, &mint)).await, 0, "tokens come at the cross");
+
+    // Too small.
+    let e = l.env.send(&[deposit_open_ix(buyer, global, mint, launch::MIN_OPENING_DEPOSIT_LAMPORTS - 1)], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), launch_err(launch::LaunchError::OpeningDepositTooSmall));
+
+    // Once the window has closed, deposits are refused. Trading still waits for the cross.
+    l.env.warp(301).await;
+    let e = l.env.send(&[deposit_open_ix(buyer, global, mint, SOL)], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), launch_err(launch::LaunchError::OpeningWindowClosed));
+    let e = l.env.send(&[(l.buy_ix)(SOL)], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), launch_err(launch::LaunchError::OpeningWindowOpen));
+    let c2: launch::Curve = l.env.get(curve).await;
+    assert_eq!(c2.batch_gross_lamports, c.batch_gross_lamports, "nothing moved");
+}
+
+#[tokio::test]
+async fn curve_without_window_refuses_deposits() {
+    let mut l = launch_only().await;
+    let (mint, global) = (l.mint, l.global);
+    let trader = l.trader.insecure_clone();
+    let c: launch::Curve = l.env.get(l.curve).await;
+    assert_eq!(c.opening_status, launch::OPENING_NONE);
+    assert_eq!(c.opened_slot, c.created_slot, "a launch without a window opens at once");
+    let e = l.env.send(&[deposit_open_ix(trader.pubkey(), global, mint, SOL)], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), launch_err(launch::LaunchError::OpeningWindowClosed));
+    l.env.send(&[(l.buy_ix)(SOL)], &[&trader]).await.unwrap();
+}
+
+#[tokio::test]
+async fn opening_window_arguments_are_checked() {
+    use launch::LaunchError as E;
+    for (window, cap, dev, want) in [
+        (200, 4_000, 0, E::BadOpeningWindow),
+        (300, 4_001, 0, E::BadOpeningCap),
+        (300, 999, 0, E::BadOpeningCap),
+        (0, 4_000, 0, E::BadOpeningCap),
+        // About 66M tokens on the fresh mainnet curve: over the 5% dev limit, window or not.
+        (300, 4_000, 2 * SOL, E::DevBuyTooLarge),
+    ] {
+        let want = launch_err(want);
+        match launch_with(window, cap, dev).await {
+            Err(code) => assert_eq!(code, want, "window {window}, cap {cap}, dev {dev}"),
+            Ok(_) => panic!("window {window}, cap {cap}, dev {dev} was accepted"),
+        }
+    }
+    for window in [150, 750] {
+        let l = launch_with(window, 1_000, 0).await.unwrap();
+        let mut env = l.env;
+        let c: launch::Curve = env.get(l.curve).await;
+        assert_eq!((c.window_end_slot - c.created_slot, c.batch_cap_tokens), (window, 80_000_000 * launch::ONE_TOKEN));
+        assert_eq!((c.batch_depositors, c.batch_gross_lamports), (0, 0), "no dev buy, no deposit");
+    }
 }
 
 // --- Perps creator fee lock -----------------------------------------------------
@@ -1644,7 +1778,7 @@ async fn create_second_token(l: &mut Launched) -> Pubkey {
                 }
                 .to_account_metas(None),
                 data: launch::instruction::CreateToken {
-                    args: launch::CreateTokenArgs { name: "Other".into(), symbol: "OTH".into(), uri: "https://example.com/o.json".into(), dev_buy_lamports: 0 },
+                    args: launch::CreateTokenArgs { name: "Other".into(), symbol: "OTH".into(), uri: "https://example.com/o.json".into(), dev_buy_lamports: 0, window_slots: 0, cap_bps: 0 },
                 }
                 .data(),
             }],
