@@ -72,7 +72,7 @@ pub const MAX_TIER0_CAP_BPS: u16 = 60_000;
 /// TWAP window for graduated markets, read from Raydium's observations.
 pub const POOL_TWAP_SECONDS: u64 = 300;
 
-/// Pyth pull-oracle price account for SOL/USD (sponsored feed, shard 0).
+/// Pyth pull-oracle price accounts: SOL/USD for the vault, and any feed for other programs (`read_price`).
 pub mod pyth {
     use anchor_lang::prelude::*;
     pub const RECEIVER: Pubkey = pubkey!("rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ");
@@ -88,27 +88,88 @@ pub mod pyth {
     /// Refuse a price whose confidence interval is wider than 2% of it.
     pub const MAX_CONF_BPS: u128 = 200;
 
-    /// Parses a PriceUpdateV2 and returns (SOL/USD with 6 decimals, publish time).
-    /// Layout: disc(8) write_authority(32) verification(1, Full=1) feed_id(32)
-    /// price i64, conf u64, exponent i32, publish_time i64, …
-    pub fn read_sol_usd(data: &[u8], now: i64) -> Result<(u64, i64)> {
-        require!(data.len() >= 101 && data[..8] == PRICE_UPDATE_V2_DISC, super::PerpsError::BadOracle);
+    /// Pyth's push oracle: the sponsored ("shard") price accounts are its PDAs, and it only ever writes an
+    /// update newer than the one the account holds.
+    pub const PUSH_ORACLE: Pubkey = pubkey!("pythWSnswVUd12oZpeFP8e9CVaEqJg25g1Vtc2biRsT");
+    /// Length of a Full-verification PriceUpdateV2 up to and including `posted_slot`.
+    pub const PRICE_UPDATE_V2_MIN_LEN: usize = 133;
+
+    /// A fully verified Pyth price for one feed, as stored in a PriceUpdateV2.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PriceUpdate {
+        pub price: i64,
+        pub conf: u64,
+        pub exponent: i32,
+        pub publish_time: i64,
+        /// Solana slot the update was written to this account.
+        pub posted_slot: u64,
+    }
+
+    /// Why a price account was refused: `Stale` can be cured by a newer update, `Bad` cannot.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PriceFault {
+        Bad,
+        Stale,
+    }
+
+    /// The push oracle's price account for `feed_id` on `shard` (seeds: shard u16 le, feed id).
+    pub fn feed_account(shard: u16, feed_id: &[u8; 32]) -> Pubkey {
+        Pubkey::find_program_address(&[&shard.to_le_bytes(), feed_id], &PUSH_ORACLE).0
+    }
+
+    /// Parses a PriceUpdateV2 for any feed and applies the checks every caller needs: Full verification,
+    /// `feed_id`, a positive price, published at most `MAX_AGE_SECONDS` before `now` (and not more than
+    /// 5 s after it), and a confidence interval no wider than `MAX_CONF_BPS` of the price.
+    /// Layout: disc(8) write_authority(32) verification(1, Full=1) feed_id(32) price i64, conf u64,
+    /// exponent i32, publish_time i64, prev_publish_time i64, ema_price i64, ema_conf u64, posted_slot u64.
+    /// The caller checks the account's owner (and, if it pins one, its address).
+    pub fn read_price(data: &[u8], feed_id: &[u8; 32], now: i64) -> core::result::Result<PriceUpdate, PriceFault> {
+        if data.len() < PRICE_UPDATE_V2_MIN_LEN || data[..8] != PRICE_UPDATE_V2_DISC {
+            return Err(PriceFault::Bad);
+        }
         // Partial verification (variant 0) carries an extra byte; only Full is accepted.
-        require!(data[40] == 1, super::PerpsError::BadOracle);
+        if data[40] != 1 {
+            return Err(PriceFault::Bad);
+        }
         let o = 41;
-        require!(data[o..o + 32] == SOL_USD_FEED_ID, super::PerpsError::BadOracle);
-        let rd = |a: usize, n: usize| -> [u8; 8] { let mut b = [0u8; 8]; b[..n].copy_from_slice(&data[a..a + n]); b };
-        let price = i64::from_le_bytes(rd(o + 32, 8));
-        let conf = u64::from_le_bytes(rd(o + 40, 8));
-        let expo = i32::from_le_bytes(data[o + 48..o + 52].try_into().unwrap());
-        let publish_time = i64::from_le_bytes(rd(o + 52, 8));
-        require!(price > 0, super::PerpsError::BadOracle);
-        require!(now - publish_time <= MAX_AGE_SECONDS && publish_time <= now + 5, super::PerpsError::StaleSolPrice);
-        require!((conf as u128) * 10_000 <= (price as u128) * MAX_CONF_BPS, super::PerpsError::BadOracle);
-        let shift = 6 + expo;
-        let e6 = if shift >= 0 { (price as u128) * 10u128.pow(shift as u32) } else { (price as u128) / 10u128.pow((-shift) as u32) };
+        if data[o..o + 32] != feed_id[..] {
+            return Err(PriceFault::Bad);
+        }
+        let u8s = |a: usize| -> [u8; 8] { data[a..a + 8].try_into().unwrap() };
+        let u = PriceUpdate {
+            price: i64::from_le_bytes(u8s(o + 32)),
+            conf: u64::from_le_bytes(u8s(o + 40)),
+            exponent: i32::from_le_bytes(data[o + 48..o + 52].try_into().unwrap()),
+            publish_time: i64::from_le_bytes(u8s(o + 52)),
+            posted_slot: u64::from_le_bytes(u8s(o + 84)),
+        };
+        if u.price <= 0 {
+            return Err(PriceFault::Bad);
+        }
+        if now.saturating_sub(u.publish_time) > MAX_AGE_SECONDS || u.publish_time > now.saturating_add(5) {
+            return Err(PriceFault::Stale);
+        }
+        if (u.conf as u128) * 10_000 > (u.price as u128) * MAX_CONF_BPS {
+            return Err(PriceFault::Bad);
+        }
+        Ok(u)
+    }
+
+    /// Parses a PriceUpdateV2 and returns (SOL/USD with 6 decimals, publish time).
+    pub fn read_sol_usd(data: &[u8], now: i64) -> Result<(u64, i64)> {
+        let u = read_price(data, &SOL_USD_FEED_ID, now).map_err(|f| match f {
+            PriceFault::Bad => error!(super::PerpsError::BadOracle),
+            PriceFault::Stale => error!(super::PerpsError::StaleSolPrice),
+        })?;
+        let shift = 6 + u.exponent;
+        let e6 = if shift >= 0 {
+            (u.price as u128).checked_mul(10u128.checked_pow(shift as u32).ok_or(super::PerpsError::BadOracle)?)
+        } else {
+            10u128.checked_pow((-shift) as u32).map(|d| (u.price as u128) / d).or(Some(0))
+        }
+        .ok_or(super::PerpsError::BadOracle)?;
         require!(e6 > 0 && e6 < u64::MAX as u128, super::PerpsError::BadOracle);
-        Ok((e6 as u64, publish_time))
+        Ok((e6 as u64, u.publish_time))
     }
 }
 
@@ -3431,6 +3492,35 @@ mod oracle_tests {
         assert!(pyth::read_sol_usd(&w, PUBLISHED).is_err(), "conf 3%");
         let mut z = d; z[0] = 0;
         assert!(pyth::read_sol_usd(&z, PUBLISHED).is_err(), "not a PriceUpdateV2");
+    }
+
+    #[test]
+    fn read_price_works_for_any_feed() {
+        let d = b64(LIVE);
+        let u = pyth::read_price(&d, &pyth::SOL_USD_FEED_ID, PUBLISHED + 10).unwrap();
+        assert_eq!((u.price, u.conf, u.exponent, u.publish_time), (6_871_683_300, 5_876_200, -8, PUBLISHED));
+        assert_eq!(u.posted_slot, 526_007_838);
+        // Same bytes relabelled as another feed: read with that feed's id, refused with SOL's.
+        let btc: [u8; 32] = [0xe6; 32];
+        let mut o = d.clone();
+        o[41..73].copy_from_slice(&btc);
+        assert_eq!(pyth::read_price(&o, &btc, PUBLISHED).unwrap().price, 6_871_683_300);
+        assert_eq!(pyth::read_price(&o, &pyth::SOL_USD_FEED_ID, PUBLISHED), Err(pyth::PriceFault::Bad));
+        assert_eq!(pyth::read_price(&d, &pyth::SOL_USD_FEED_ID, PUBLISHED + 121), Err(pyth::PriceFault::Stale));
+        assert_eq!(pyth::read_price(&d, &pyth::SOL_USD_FEED_ID, PUBLISHED - 6), Err(pyth::PriceFault::Stale), "from the future");
+        assert_eq!(pyth::read_price(&d[..132], &pyth::SOL_USD_FEED_ID, PUBLISHED), Err(pyth::PriceFault::Bad), "no posted_slot");
+        let mut n = d.clone();
+        n[73..81].copy_from_slice(&0i64.to_le_bytes());
+        assert_eq!(pyth::read_price(&n, &pyth::SOL_USD_FEED_ID, PUBLISHED), Err(pyth::PriceFault::Bad), "zero price");
+    }
+
+    #[test]
+    fn sponsored_feed_account_is_the_push_oracle_pda() {
+        assert_eq!(
+            pyth::feed_account(0, &pyth::SOL_USD_FEED_ID),
+            pubkey!("7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE"),
+            "the SOL/USD sponsored account the keeper already reads"
+        );
     }
 
     /// Builds an ObservationState the way Raydium writes it: `steps` are

@@ -153,13 +153,10 @@ pub mod ringside_zk_perps {
         let m = &mut ctx.accounts.market;
         require!((tier_index as usize) < m.tiers.len(), ZkError::BadTier);
         let tier = m.tiers[tier_index as usize];
-        let (mark, _) = current_mark(m, ctx.remaining_accounts, clock.slot)?;
-        // The band is a fixed public function of the mark (not chosen from the position), so it leaks nothing.
-        // mark < 2^96 and band_bps < 2^14, so the products fit u128.
-        require!(
-            band_lo == mark * (10_000 - m.band_bps as u128) / 10_000 && band_hi == mark * (10_000 + m.band_bps as u128) / 10_000,
-            ZkError::BadBand
-        );
+        let mark = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?.q64;
+        // The band is a fixed public function of a price within half its half-width of the mark (the price the
+        // trader read before proving, not chosen from the position), so it leaks nothing.
+        require!(band_near(m.band_bps, band_lo, band_hi, mark), ZkError::BadBand);
         require!(range_on_grid(&m.range_widths_bps, lo, hi, mark), ZkError::BadRange);
 
         // Every liable account (pending ones too) counts against the cap, a superset of open ones.
@@ -225,7 +222,8 @@ pub mod ringside_zk_perps {
         a.request_slot = clock.slot;
         a.close_mark_q64 = 0;
         a.close_index = 0;
-        a.closed_ts = 0;
+        // Until a close fill, the request time (a Pyth fill needs a price published after it).
+        a.closed_ts = clock.unix_timestamp;
         a.bump = ctx.bumps.account;
 
         token::transfer(
@@ -245,8 +243,8 @@ pub mod ringside_zk_perps {
     /// Opens at the current mark if it is inside the proven band and range and the parameters are
     /// unchanged; otherwise refunds the full escrow and marks `Done`. After the window (with a usable
     /// price) the position is not opened: the collateral is refunded and the open fee goes to insurance,
-    /// so a request is not a free option on the entry time. A stale or not-newer price keeps returning
-    /// the full tier once the stale deadline passes.
+    /// so a request is not a free option on the entry time. A stale, not-newer or (on Pyth) unusable price
+    /// returns the full tier once the stale deadline passes. The owner's token account is only read for a refund.
     pub fn fill_open(ctx: Context<FillOpen>) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
@@ -260,14 +258,19 @@ pub mod ringside_zk_perps {
         // when the owner asks), errors so the keeper retries, until the stale deadline; after it the escrow is
         // refunded in full so the owner is never stuck behind a dead or frozen price source.
         let deadline = earliest.saturating_add(m.max_mark_age_slots.saturating_mul(4));
-        let mark = match current_mark(m, ctx.remaining_accounts, clock.slot) {
-            Ok((mark, price_slot)) if price_slot > a.request_slot => Some(mark),
+        let mark = match fill_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp) {
+            Ok(mk) if mk.newer_than(a.request_slot, a.closed_ts) => Some(mk.q64),
             Ok(_) => {
                 require!(clock.slot >= deadline, ZkError::PriceNotNewer);
                 None
             }
-            Err(Error::AnchorError(e)) if e.error_code_number == ERROR_CODE_OFFSET + ZkError::StaleMark as u32 => {
-                require!(clock.slot >= deadline, ZkError::StaleMark);
+            // No usable price from the market's own source (stale, or on Pyth a pinned update that is not usable,
+            // such as confidence over 2%): the keeper retries until the deadline, then the full tier comes back.
+            // A wrong price account is never this case, so a caller cannot force the refund.
+            Err(e) if no_usable_price(&e, m, ctx.remaining_accounts) => {
+                if clock.slot < deadline {
+                    return Err(e);
+                }
                 None
             }
             Err(e) => return Err(e),
@@ -309,6 +312,13 @@ pub mod ringside_zk_perps {
         } else {
             a.collateral.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?
         };
+        // Checked here, not as an account constraint: a fill that opens never touches the owner's token account,
+        // so an owner who closes it cannot stop the keeper's fill and wait to fill (or not) at a price they like.
+        let owner_usdc = ctx.accounts.owner_usdc.to_account_info();
+        require_keys_eq!(*owner_usdc.owner, token::ID, anchor_lang::error::ErrorCode::AccountOwnedByWrongProgram);
+        let dest = TokenAccount::try_deserialize(&mut &owner_usdc.try_borrow_data()?[..])?;
+        require_keys_eq!(dest.mint, m.usdc_mint, anchor_lang::error::ErrorCode::ConstraintTokenMint);
+        require_keys_eq!(dest.owner, a.owner, anchor_lang::error::ErrorCode::ConstraintTokenOwner);
         a.status = Status::Done;
         m.release(a.max_liability(), a.tier())?;
         let id = m.id.to_le_bytes();
@@ -318,7 +328,7 @@ pub mod ringside_zk_perps {
                 ctx.accounts.token_program.to_account_info(),
                 Transfer {
                     from: ctx.accounts.vault.to_account_info(),
-                    to: ctx.accounts.owner_usdc.to_account_info(),
+                    to: owner_usdc,
                     authority: ctx.accounts.market.to_account_info(),
                 },
                 &[seeds],
@@ -374,8 +384,11 @@ pub mod ringside_zk_perps {
     pub fn request_close(ctx: Context<RequestClose>) -> Result<()> {
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::Open, ZkError::WrongStatus);
+        let clock = Clock::get()?;
         a.status = Status::PendingClose;
-        a.request_slot = Clock::get()?.slot;
+        a.request_slot = clock.slot;
+        // Until the close fill, the request time (a Pyth fill needs a price published after it).
+        a.closed_ts = clock.unix_timestamp;
         Ok(())
     }
 
@@ -387,9 +400,10 @@ pub mod ringside_zk_perps {
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::PendingClose, ZkError::WrongStatus);
         require!(clock.slot >= a.request_slot.saturating_add(m.fill_delay_slots), ZkError::FillTooEarly);
-        let (mark, price_slot) = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        let mk = fill_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         // The close mark must be unknown at request time, like the open fill price.
-        require!(price_slot > a.request_slot, ZkError::PriceNotNewer);
+        require!(mk.newer_than(a.request_slot, a.closed_ts), ZkError::PriceNotNewer);
+        let mark = mk.q64;
         accrue_funding(m, clock.unix_timestamp)?;
         a.close_mark_q64 = mark;
         a.close_index = m.funding_index;
@@ -409,7 +423,7 @@ pub mod ringside_zk_perps {
         // PendingClose counts too: asking to close does not stop the liquidation clock.
         require!(a.status == Status::Open || a.status == Status::PendingClose, ZkError::WrongStatus);
         let m = &ctx.accounts.market;
-        let (mark, price_slot) = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        let Mark { q64: mark, slot: price_slot, .. } = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         if a.out_of_range(mark, clock.unix_timestamp) {
             // 0 means "in range", so never store slot 0. A gap in observation (the position may have been
             // back in range unseen) restarts the clock instead of continuing it.
@@ -435,7 +449,7 @@ pub mod ringside_zk_perps {
         // A pending close is not an escape from liquidation: it is forfeited the same way (it is counted in
         // `open_accounts` until `fill_close` or this forfeit, so the decrement below matches either way).
         require!(a.status == Status::Open || a.status == Status::PendingClose, ZkError::WrongStatus);
-        let (mark, price_slot) = current_mark(m, ctx.remaining_accounts, clock.slot)?;
+        let Mark { q64: mark, slot: price_slot, .. } = fill_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         accrue_funding(m, clock.unix_timestamp)?;
         require!(a.out_of_range_since != 0 && a.out_of_range(mark, clock.unix_timestamp), ZkError::NotOutOfRange);
         require!(clock.slot.saturating_sub(a.out_of_range_since) >= a.grace_slots, ZkError::GraceNotElapsed);
@@ -675,8 +689,9 @@ pub struct FillOpen<'info> {
     pub account: Box<Account<'info, ZkAccount>>,
     #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
     pub vault: Box<Account<'info, TokenAccount>>,
-    #[account(mut, token::mint = market.usdc_mint, token::authority = account.owner)]
-    pub owner_usdc: Box<Account<'info, TokenAccount>>,
+    /// CHECK: the owner's token account for refunds; fill_open checks its mint and owner only when it refunds.
+    #[account(mut)]
+    pub owner_usdc: UncheckedAccount<'info>,
     pub token_program: Program<'info, Token>,
 }
 
@@ -843,7 +858,7 @@ fn do_refresh(
 ) -> Result<()> {
     let clock = Clock::get()?;
     require!(a.status == Status::Open, ZkError::WrongStatus);
-    let (mark, _) = current_mark(m, remaining, clock.slot)?;
+    let mark = current_mark(m, remaining, clock.slot, clock.unix_timestamp)?.q64;
     require!(range_on_grid(&a.range_widths_bps, lo, hi, mark), ZkError::BadRange);
     accrue_funding(m, clock.unix_timestamp)?;
     let slack = refresh_slack(m.max_rate_per_hour, a.refresh_slack_secs);

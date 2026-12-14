@@ -1,4 +1,5 @@
 use anchor_lang::prelude::*;
+use ringside_perps::pyth;
 use ringside_perps::Market as PerpsMarket;
 
 pub const ZK_MARKET_SEED: &[u8] = b"zkmarket";
@@ -18,6 +19,10 @@ pub enum PriceSource {
     PerpsMarket(Pubkey),
     /// Mark = `mark_q64`, set by the authority (`set_mark`, devnet builds only).
     Authority,
+    /// Mark = Pyth's price for this feed id, in its quote currency (USD for the crypto feeds), Q64. Read
+    /// from the feed's sponsored push-oracle account (shard 0), which only ever moves to newer prices.
+    /// Same size as `PerpsMarket`, so it fits markets created before it existed.
+    Pyth([u8; 32]),
 }
 
 /// The settable part of a market (`init_market`, `set_params`).
@@ -134,6 +139,8 @@ pub struct ZkAccount {
     pub request_slot: u64,
     pub close_mark_q64: u128,
     pub close_index: u128,
+    /// Unix time of the close fill (`fill_close` or `forfeit`). While `PendingOpen` or `PendingClose` it holds
+    /// the unix time of the request instead: a Pyth price must have been published after it to fill.
     pub closed_ts: i64,
     pub bump: u8,
 }
@@ -362,6 +369,25 @@ impl ZkAccount {
     }
 }
 
+/// Whether `[lo, hi]` is the market's price band around some anchor price `a` close to `mark`: `lo` and `hi`
+/// are exactly `a*(1e4-b)/1e4` and `a*(1e4+b)/1e4` (floored, as the client computes them), `mark` is inside,
+/// and `a` is within half the band's half-width of `mark` (`|a - mark| * 2e4 <= mark * b`). The anchor is the
+/// price the trader read before proving, which takes about a minute: a price that moved less than that in
+/// between still opens, instead of failing whenever the mark changed (a Pyth price changes every update).
+/// The band stays a fixed public function of a price, so its width says nothing about the position, and a
+/// fill still needs the fill price inside it. With `a == mark` this is the exact band the program used to require.
+pub fn band_near(band_bps: u16, lo: u128, hi: u128, mark: u128) -> bool {
+    let b = band_bps as u128;
+    if b == 0 || b >= 10_000 || lo > hi || hi >= (1u128 << PRICE_BITS) || mark < lo || mark > hi {
+        return false;
+    }
+    let (down, up) = (10_000 - b, 10_000 + b);
+    // `floor(a*up/1e4) == hi` holds for at most one integer `a` (up > 1e4): the smallest `a` with
+    // `a*up >= hi*1e4`. hi < 2^96, so every product below fits u128.
+    let a = (hi * 10_000).div_ceil(up);
+    a * up / 10_000 == hi && a * down / 10_000 == lo && a.abs_diff(mark) * 20_000 <= mark * b
+}
+
 /// Whether `[lo, hi]` is one of the market's grid ranges around `mark`: `hi/lo` equals the
 /// `(1e4+w)/(1e4-w)` ratio of some width `w` within 1 bps, `mark` is inside, and the centre is within
 /// 5% of the half-width of `mark`. Order (`lo <= hi`) is enforced here too (circuits do not).
@@ -392,24 +418,112 @@ fn check_fresh(slot: u64, price_slot: u64, max_age: u64) -> Result<()> {
     Ok(())
 }
 
+/// Pyth prices older than this (by publish time) are stale, the same limit the perps vault uses for SOL/USD.
+pub const PYTH_MAX_AGE_SECS: i64 = pyth::MAX_AGE_SECONDS;
+
+/// A mark price and when the price source observed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    /// Q64, `1 <= q64 < 2^96`.
+    pub q64: u128,
+    /// The slot the price source observed it at (for Pyth: the slot the update was posted).
+    pub slot: u64,
+    /// Pyth only: the price's publish time.
+    pub publish_ts: Option<i64>,
+}
+
+impl Mark {
+    /// Whether this price was unknown when a request was made at `request_slot` / `request_ts`: observed in a
+    /// later slot and, for Pyth, also published after the request. Posting alone is not enough, because an
+    /// update published before the request (a price the requester could already see) can still be posted after it.
+    pub fn newer_than(&self, request_slot: u64, request_ts: i64) -> bool {
+        self.slot > request_slot && self.publish_ts.is_none_or(|t| t > request_ts)
+    }
+}
+
+/// A positive Pyth price `price x 10^exponent` as Q64, if it is below `2^96`.
+pub fn pyth_q64(price: i64, exponent: i32) -> Option<u128> {
+    if price <= 0 {
+        return None;
+    }
+    let p = price as u128; // < 2^63
+    let q = if exponent >= 0 {
+        let whole = p.checked_mul(10u128.checked_pow(exponent as u32)?)?;
+        if whole >= 1u128 << (PRICE_BITS - 64) {
+            return None;
+        }
+        whole << 64
+    } else {
+        // p << 64 < 2^127; 10^38 is the largest power of ten in a u128, and anything smaller rounds to 0 anyway.
+        (p << 64) / 10u128.checked_pow(exponent.unsigned_abs()).unwrap_or(u128::MAX)
+    };
+    (q >= 1 && q < (1u128 << PRICE_BITS)).then_some(q)
+}
+
 /// The current mark price (Q64), `1 <= mark < 2^96`, and the slot the price source observed it at.
 /// - `PerpsMarket(key)`: `rem[0]` must be that account, owned by the perps program and a perps `Market`;
 ///   mark = its `band_anchor_q64`, at most `max_mark_age_slots` old.
 /// - `Authority`: the stored mark, same freshness.
-pub fn current_mark(market: &ZkMarket, rem: &[AccountInfo], slot: u64) -> Result<(u128, u64)> {
-    let (mark, price_slot) = match market.price_source {
-        PriceSource::Authority => (market.mark_q64, market.mark_slot),
+/// - `Pyth(feed)`: `rem[0]` must be the feed's push-oracle account (shard 0), owned by the Pyth receiver, fully
+///   verified, confidence within 2%, published at most `PYTH_MAX_AGE_SECS` ago and posted at most
+///   `max_mark_age_slots` ago.
+pub fn current_mark(market: &ZkMarket, rem: &[AccountInfo], slot: u64, now: i64) -> Result<Mark> {
+    let (q64, price_slot, publish_ts) = match market.price_source {
+        PriceSource::Authority => (market.mark_q64, market.mark_slot, None),
         PriceSource::PerpsMarket(key) => {
             let ai = rem.first().ok_or(ZkError::BadPriceAccount)?;
             require_keys_eq!(ai.key(), key, ZkError::BadPriceAccount);
             require_keys_eq!(*ai.owner, ringside_perps::ID, ZkError::BadPriceAccount);
             let pm = PerpsMarket::try_deserialize(&mut &ai.try_borrow_data()?[..]).map_err(|_| error!(ZkError::BadPriceAccount))?;
-            (pm.band_anchor_q64, pm.band_anchor_slot)
+            (pm.band_anchor_q64, pm.band_anchor_slot, None)
+        }
+        PriceSource::Pyth(feed_id) => {
+            let ai = rem.first().ok_or(ZkError::BadPriceAccount)?;
+            // Pinned to the push-oracle account: anyone can post a verified update to an account of their own,
+            // older ones included, which would let a caller pick among recent prices.
+            require_keys_eq!(ai.key(), pyth::feed_account(0, &feed_id), ZkError::BadPriceAccount);
+            require_keys_eq!(*ai.owner, pyth::RECEIVER, ZkError::BadPriceAccount);
+            let u = pyth::read_price(&ai.try_borrow_data()?, &feed_id, now).map_err(|f| match f {
+                pyth::PriceFault::Stale => error!(ZkError::StaleMark),
+                pyth::PriceFault::Bad => error!(ZkError::BadPriceAccount),
+            })?;
+            let q = pyth_q64(u.price, u.exponent).ok_or(ZkError::BadMark)?;
+            (q, u.posted_slot, Some(u.publish_time))
         }
     };
     check_fresh(slot, price_slot, market.max_mark_age_slots)?;
-    require!(mark >= 1 && mark < (1u128 << PRICE_BITS), ZkError::BadMark);
-    Ok((mark, price_slot))
+    require!(q64 >= 1 && q64 < (1u128 << PRICE_BITS), ZkError::BadMark);
+    Ok(Mark { q64, slot: price_slot, publish_ts })
+}
+
+/// On Pyth, how long ago the price a fill (open or close) or a forfeit uses may have been published. Tighter than `PYTH_MAX_AGE_SECS`, which
+/// still bounds requests, refreshes and observations: the push oracle takes any genuine update newer than the one it holds, so whoever fills
+/// can choose among the updates of the last `PYTH_MAX_AGE_SECS` and post the one that suits them. A shorter window leaves less to choose from.
+pub const PYTH_FILL_MAX_AGE_SECS: i64 = 30;
+
+/// `current_mark` for a fill or a forfeit: on Pyth the price must also have been published at most `PYTH_FILL_MAX_AGE_SECS` ago (`StaleMark`
+/// otherwise, so a fill retries, and a pending open still refunds at its stale deadline).
+pub fn fill_mark(market: &ZkMarket, rem: &[AccountInfo], slot: u64, now: i64) -> Result<Mark> {
+    let mk = current_mark(market, rem, slot, now)?;
+    if let Some(t) = mk.publish_ts {
+        require!(now.saturating_sub(t) <= PYTH_FILL_MAX_AGE_SECS, ZkError::StaleMark);
+    }
+    Ok(mk)
+}
+
+/// Whether a `current_mark` error means the market's own price source has no usable price right now, as
+/// opposed to the caller passing a wrong account. A stale price always counts. On Pyth, a fully read but unusable
+/// update in the pinned push-oracle account counts too (confidence over 2%, not fully verified, or a price that
+/// does not fit): that account is the only one fills may read, so nobody can do better than it until Pyth posts again.
+pub fn no_usable_price(e: &Error, market: &ZkMarket, rem: &[AccountInfo]) -> bool {
+    let Error::AnchorError(e) = e else { return false };
+    let is = |z: ZkError| e.error_code_number == anchor_lang::error::ERROR_CODE_OFFSET + z as u32;
+    if is(ZkError::StaleMark) {
+        return true;
+    }
+    let PriceSource::Pyth(feed_id) = market.price_source else { return false };
+    (is(ZkError::BadPriceAccount) || is(ZkError::BadMark))
+        && rem.first().is_some_and(|ai| ai.key() == pyth::feed_account(0, &feed_id) && *ai.owner == pyth::RECEIVER)
 }
 
 /// Rejects parameters the circuits or the accounting cannot represent.
@@ -438,6 +552,7 @@ pub fn validate_params(p: &MarketParams) -> Result<()> {
         PriceSource::Authority => return err!(ZkError::BadParams),
         #[cfg(any(feature = "devnet", test))]
         PriceSource::Authority => {}
+        PriceSource::Pyth(feed_id) => require!(feed_id != [0u8; 32], ZkError::BadParams),
     }
     let f = p.max_rate_per_hour.checked_mul(p.range_lifetime_secs as u128).ok_or(ZkError::BadParams)? / 3600;
     require!(f < (1u128 << INDEX_BITS), ZkError::BadParams);
@@ -486,31 +601,153 @@ mod tests {
         let mut m = market(PriceSource::Authority);
         m.mark_q64 = 1u128 << 64;
         m.mark_slot = 1000;
-        assert_eq!(current_mark(&m, &[], 1150).unwrap(), (1u128 << 64, 1000));
-        assert!(current_mark(&m, &[], 1151).is_err(), "one slot too old");
-        assert!(current_mark(&m, &[], 999).is_err(), "mark from the future");
+        assert_eq!(current_mark(&m, &[], 1150, 0).unwrap(), Mark { q64: 1u128 << 64, slot: 1000, publish_ts: None });
+        assert!(current_mark(&m, &[], 1151, 0).is_err(), "one slot too old");
+        assert!(current_mark(&m, &[], 999, 0).is_err(), "mark from the future");
         m.mark_q64 = 0;
-        assert!(current_mark(&m, &[], 1000).is_err());
+        assert!(current_mark(&m, &[], 1000, 0).is_err());
         m.mark_q64 = 1u128 << 96;
-        assert!(current_mark(&m, &[], 1000).is_err());
+        assert!(current_mark(&m, &[], 1000, 0).is_err());
     }
 
     #[test]
     fn perps_market_source_checks_key_owner_discriminator_and_age() {
         let key = Pubkey::new_unique();
         let m = market(PriceSource::PerpsMarket(key));
-        let ok = with_perps(key, ringside_perps::ID, 5 << 64, 2000, |rem| current_mark(&m, rem, 2150));
-        assert_eq!(ok.unwrap(), (5u128 << 64, 2000));
-        assert!(with_perps(key, ringside_perps::ID, 5 << 64, 2000, |rem| current_mark(&m, rem, 2151)).is_err());
-        assert!(with_perps(Pubkey::new_unique(), ringside_perps::ID, 5 << 64, 2000, |rem| current_mark(&m, rem, 2000)).is_err(), "wrong key");
-        assert!(with_perps(key, Pubkey::new_unique(), 5 << 64, 2000, |rem| current_mark(&m, rem, 2000)).is_err(), "wrong owner");
-        assert!(current_mark(&m, &[], 2000).is_err(), "missing account");
+        let ok = with_perps(key, ringside_perps::ID, 5 << 64, 2000, |rem| current_mark(&m, rem, 2150, 0));
+        assert_eq!(ok.unwrap(), Mark { q64: 5u128 << 64, slot: 2000, publish_ts: None });
+        assert!(with_perps(key, ringside_perps::ID, 5 << 64, 2000, |rem| current_mark(&m, rem, 2151, 0)).is_err());
+        assert!(with_perps(Pubkey::new_unique(), ringside_perps::ID, 5 << 64, 2000, |rem| current_mark(&m, rem, 2000, 0)).is_err(), "wrong key");
+        assert!(with_perps(key, Pubkey::new_unique(), 5 << 64, 2000, |rem| current_mark(&m, rem, 2000, 0)).is_err(), "wrong owner");
+        assert!(current_mark(&m, &[], 2000, 0).is_err(), "missing account");
         // right key and owner but not a perps Market (wrong discriminator)
         let mut raw = vec![7u8; 8 + PerpsMarket::INIT_SPACE];
         let mut lamports = 1u64;
         let owner = ringside_perps::ID;
         let ai = AccountInfo::new(&key, false, false, &mut lamports, &mut raw, &owner, false, 0);
-        assert!(current_mark(&m, &[ai], 2000).is_err());
+        assert!(current_mark(&m, &[ai], 2000, 0).is_err());
+    }
+
+    const FEED: [u8; 32] = [0xe6; 32];
+    const PUBLISHED: i64 = 1_800_000_000;
+
+    /// A Full-verification PriceUpdateV2 for `feed`: `price x 10^exponent`, 0.1% confidence.
+    fn pyth_update(feed: [u8; 32], price: i64, exponent: i32, publish_time: i64, posted_slot: u64) -> Vec<u8> {
+        let mut d = pyth::PRICE_UPDATE_V2_DISC.to_vec();
+        d.extend([0u8; 32]); // write authority
+        d.push(1); // Full
+        d.extend(feed);
+        d.extend(price.to_le_bytes());
+        d.extend((price as u64 / 1000).to_le_bytes());
+        d.extend(exponent.to_le_bytes());
+        d.extend(publish_time.to_le_bytes());
+        d.extend((publish_time - 1).to_le_bytes());
+        d.extend(price.to_le_bytes());
+        d.extend((price as u64 / 1000).to_le_bytes());
+        d.extend(posted_slot.to_le_bytes());
+        d.push(0);
+        assert_eq!(d.len(), 134);
+        d
+    }
+
+    fn with_pyth<R>(key: Pubkey, owner: Pubkey, mut raw: Vec<u8>, f: impl FnOnce(&[AccountInfo]) -> R) -> R {
+        let mut lamports = 1u64;
+        let ai = AccountInfo::new(&key, false, false, &mut lamports, &mut raw, &owner, false, 0);
+        f(&[ai])
+    }
+
+    #[test]
+    fn pyth_q64_converts_exponents() {
+        assert_eq!(pyth_q64(100_000_000, -8), Some(1u128 << 64), "$1.00000000");
+        assert_eq!(pyth_q64(9_712_345_678_901, -8), Some((9_712_345_678_901u128 << 64) / 100_000_000), "BTC-sized");
+        assert_eq!(pyth_q64(3, 2), Some(300u128 << 64));
+        assert_eq!(pyth_q64(1, -20), None, "rounds to 0");
+        assert_eq!(pyth_q64(1, 10), None, "10^10 is over 2^32 whole units");
+        assert_eq!(pyth_q64(i64::MAX, 30), None);
+        assert_eq!(pyth_q64(0, 0), None);
+        assert_eq!(pyth_q64(-5, 0), None);
+        assert_eq!(pyth_q64(1, i32::MIN), None);
+    }
+
+    #[test]
+    fn fill_mark_takes_only_a_pyth_price_published_in_the_last_30_seconds() {
+        let mut m = market(PriceSource::Pyth(FEED));
+        m.max_mark_age_slots = 150;
+        let key = pyth::feed_account(0, &FEED);
+        let u = pyth_update(FEED, 100_000_000, -8, PUBLISHED, 2000);
+        let at = |now: i64| with_pyth(key, pyth::RECEIVER, u.clone(), |rem| fill_mark(&m, rem, 2010, now));
+        assert_eq!(at(PUBLISHED + PYTH_FILL_MAX_AGE_SECS).unwrap().publish_ts, Some(PUBLISHED));
+        match at(PUBLISHED + PYTH_FILL_MAX_AGE_SECS + 1) {
+            Err(Error::AnchorError(a)) => assert_eq!(a.error_code_number, ERROR_CODE_OFFSET + ZkError::StaleMark as u32),
+            other => panic!("expected StaleMark, got {other:?}"),
+        }
+        // Requests and observations still take it, up to PYTH_MAX_AGE_SECS.
+        assert!(with_pyth(key, pyth::RECEIVER, u.clone(), |rem| current_mark(&m, rem, 2010, PUBLISHED + 60)).is_ok());
+        // Other price sources have no publish time and are unchanged.
+        let mut a = market(PriceSource::Authority);
+        a.max_mark_age_slots = 150;
+        a.mark_q64 = 1u128 << 64;
+        a.mark_slot = 2000;
+        assert_eq!(fill_mark(&a, &[], 2010, PUBLISHED + 10_000).unwrap(), current_mark(&a, &[], 2010, PUBLISHED + 10_000).unwrap());
+    }
+
+    #[test]
+    fn pyth_source_pins_the_feed_account_and_checks_age_and_confidence() {
+        let mut m = market(PriceSource::Pyth(FEED));
+        m.max_mark_age_slots = 150;
+        let key = pyth::feed_account(0, &FEED);
+        let good = pyth_update(FEED, 100_000_000, -8, PUBLISHED, 2000);
+        let ok = with_pyth(key, pyth::RECEIVER, good.clone(), |rem| current_mark(&m, rem, 2150, PUBLISHED + 10));
+        assert_eq!(ok.unwrap(), Mark { q64: 1u128 << 64, slot: 2000, publish_ts: Some(PUBLISHED) });
+        let err = |r: Result<Mark>, e: ZkError| match r {
+            Err(Error::AnchorError(a)) => assert_eq!(a.error_code_number, ERROR_CODE_OFFSET + e as u32),
+            other => panic!("expected {e:?}, got {other:?}"),
+        };
+        err(with_pyth(key, pyth::RECEIVER, good.clone(), |rem| current_mark(&m, rem, 2151, PUBLISHED)), ZkError::StaleMark);
+        err(with_pyth(key, pyth::RECEIVER, good.clone(), |rem| current_mark(&m, rem, 2000, PUBLISHED + 121)), ZkError::StaleMark);
+        // The same verified update in any other account (one a caller could post old prices to) is refused.
+        err(with_pyth(Pubkey::new_unique(), pyth::RECEIVER, good.clone(), |rem| current_mark(&m, rem, 2000, PUBLISHED)), ZkError::BadPriceAccount);
+        err(with_pyth(pyth::feed_account(1, &FEED), pyth::RECEIVER, good.clone(), |rem| current_mark(&m, rem, 2000, PUBLISHED)), ZkError::BadPriceAccount);
+        err(with_pyth(key, Pubkey::new_unique(), good.clone(), |rem| current_mark(&m, rem, 2000, PUBLISHED)), ZkError::BadPriceAccount);
+        err(current_mark(&m, &[], 2000, PUBLISHED), ZkError::BadPriceAccount);
+        let other_feed = pyth_update([0xef; 32], 100_000_000, -8, PUBLISHED, 2000);
+        err(with_pyth(key, pyth::RECEIVER, other_feed, |rem| current_mark(&m, rem, 2000, PUBLISHED)), ZkError::BadPriceAccount);
+        let mut wide = good.clone();
+        wide[81..89].copy_from_slice(&3_000_000u64.to_le_bytes()); // 3%
+        err(with_pyth(key, pyth::RECEIVER, wide, |rem| current_mark(&m, rem, 2000, PUBLISHED)), ZkError::BadPriceAccount);
+        let mut partial = good;
+        partial[40] = 0;
+        err(with_pyth(key, pyth::RECEIVER, partial, |rem| current_mark(&m, rem, 2000, PUBLISHED)), ZkError::BadPriceAccount);
+        let huge = pyth_update(FEED, 1, 10, PUBLISHED, 2000);
+        err(with_pyth(key, pyth::RECEIVER, huge, |rem| current_mark(&m, rem, 2000, PUBLISHED)), ZkError::BadMark);
+    }
+
+    #[test]
+    fn a_pyth_price_must_be_published_after_the_request() {
+        let posted_late = Mark { q64: 1, slot: 101, publish_ts: Some(PUBLISHED) };
+        assert!(posted_late.newer_than(100, PUBLISHED - 1));
+        assert!(!posted_late.newer_than(100, PUBLISHED), "published in the request's second");
+        assert!(!posted_late.newer_than(100, PUBLISHED + 30), "published before the request, posted after it");
+        assert!(!posted_late.newer_than(101, PUBLISHED - 1), "posted in the request's slot");
+        let authority = Mark { q64: 1, slot: 101, publish_ts: None };
+        assert!(authority.newer_than(100, i64::MAX), "slot rule only for the other sources");
+    }
+
+    #[test]
+    fn pyth_source_needs_a_feed_and_fits_the_old_space() {
+        let mut p = crate::testing::test_params();
+        p.price_source = PriceSource::Pyth(FEED);
+        validate_params(&p).unwrap();
+        p.price_source = PriceSource::Pyth([0u8; 32]);
+        assert!(validate_params(&p).is_err());
+        // Markets created before this variant existed need no resizing.
+        assert_eq!(PriceSource::INIT_SPACE, 1 + 32);
+        let key = Pubkey::new_unique();
+        let old = PriceSource::PerpsMarket(key).try_to_vec().unwrap();
+        assert_eq!((old.len(), old[0]), (33, 0));
+        assert_eq!(PriceSource::try_from_slice(&old).unwrap(), PriceSource::PerpsMarket(key));
+        assert_eq!(PriceSource::Authority.try_to_vec().unwrap(), vec![1]);
+        assert_eq!(PriceSource::Pyth(FEED).try_to_vec().unwrap()[0], 2, "new variant appended, old tags unchanged");
     }
 
     #[test]
@@ -534,6 +771,60 @@ mod tests {
         assert!(range_on_grid(&m.range_widths_bps, lo, hi, mark + (hi - lo) / 50));
         assert!(!range_on_grid(&m.range_widths_bps, lo, hi, mark + (hi - lo) / 10), "centre off by more than 5% of the half-width");
         assert!(!range_on_grid(&m.range_widths_bps, 0, hi, mark));
+    }
+
+    /// The band of anchor `a` (as the client computes it).
+    fn band(a: u128, b: u128) -> (u128, u128) {
+        (a * (10_000 - b) / 10_000, a * (10_000 + b) / 10_000)
+    }
+
+    #[test]
+    fn band_near_accepts_the_band_of_a_price_within_half_its_half_width() {
+        for (anchor, b) in [(1u128 << 64, 100u16), (150u128 << 64, 100), (3 * (1u128 << 60) + 12_345, 200), (12_345_678_901u128, 37), ((1u128 << 96) / 2 + 7, 100)] {
+            let bb = b as u128;
+            let (lo, hi) = band(anchor, bb);
+            // the exact band at the mark, as before
+            assert!(band_near(b, lo, hi, anchor), "{anchor} {b}");
+            // the mark moved up to half the half-width either way (measured against the mark): still the band of a nearby price
+            let tol = anchor * bb / 20_000;
+            for mark in [anchor + tol, anchor - tol * 99 / 100, anchor + tol / 3, anchor - tol / 7] {
+                assert!(band_near(b, lo, hi, mark), "{anchor} {b} moved to {mark}");
+            }
+            // moved further: refused
+            for mark in [anchor + tol + tol / 50 + 2, anchor - tol - tol / 50 - 2] {
+                assert!(!band_near(b, lo, hi, mark), "{anchor} {b} moved too far to {mark}");
+            }
+            // not the band of any price: off by one at either edge, or another width
+            for (l, h) in [(lo - 1, hi), (lo + 1, hi), (lo, hi + 1), (lo, hi - 1), (lo, lo), band(anchor, bb + 1)] {
+                let a = (h * 10_000).div_ceil(10_000 + bb);
+                if a * (10_000 + bb) / 10_000 == h && a * (10_000 - bb) / 10_000 == l {
+                    continue; // happens to be another anchor's exact band
+                }
+                assert!(!band_near(b, l, h, anchor), "{anchor} {b}: {l}..{h}");
+            }
+            assert!(!band_near(b, hi, lo, anchor), "reversed");
+        }
+        let (lo, hi) = band(1 << 64, 100);
+        assert!(!band_near(0, lo, hi, 1 << 64));
+        assert!(!band_near(10_000, lo, hi, 1 << 64));
+        assert!(!band_near(100, lo, 1 << 96, 1 << 64), "edge past the price range");
+        assert!(!band_near(100, lo, u128::MAX, 1 << 64), "no overflow");
+        assert!(!band_near(100, lo, hi, hi + 1), "mark above the band");
+        assert!(!band_near(100, lo, hi, lo - 1), "mark below the band");
+    }
+
+    /// Every band accepted near `mark` is the exact band of one price, and exactly the anchors within
+    /// tolerance are accepted (a brute force over a window of anchors).
+    #[test]
+    fn band_near_matches_a_brute_force_over_anchors() {
+        let b = 100u128;
+        let mark = (1u128 << 64) + 987_654_321;
+        let tol = mark * b / 20_000;
+        for a in (mark - tol - 50..=mark - tol + 50).chain(mark + tol - 50..=mark + tol + 50).chain(mark - 50..=mark + 50) {
+            let (lo, hi) = band(a, b);
+            let near = a.abs_diff(mark) * 20_000 <= mark * b;
+            assert_eq!(band_near(b as u16, lo, hi, mark), near, "anchor {a}");
+        }
     }
 
     #[test]
