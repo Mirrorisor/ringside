@@ -2,6 +2,8 @@
 
 A devnet-only pilot of private positions (`programs/ringside_zk_perps`, client in `client/src/zk` and `client/app/private`). Eight markets (Part 3): SOL, BTC and ETH, whose marks are Hyperliquid mid prices, and five memecoins, whose marks are the paper app's TWAP of mainnet pools; every mark is posted by Ringside's bot (authority-set). Nothing here touches mainnet, the paper app's defaults, or real money.
 
+Proofs are BLS12-381 from the BLS12-381 switch on. To move an already deployed BN254 pilot, follow `docs/zk-bls12381-cutover.md` first.
+
 **Hard rules**
 
 - Never put a seed phrase or private key in a doc, a command line, a chat, git, or a Docker image. Keypairs are files outside the repo; commands only ever name their paths.
