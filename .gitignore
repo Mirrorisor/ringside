@@ -56,3 +56,6 @@ client/app/public/zk/
 # ZK pilot settings (RPC URLs can carry keys); only the .example files are tracked
 deploy/zk.env
 deploy/zk-social.env
+
+# Proving bench reports (npm run zk:bench -- --json, CI)
+client/zk-bench-*.json

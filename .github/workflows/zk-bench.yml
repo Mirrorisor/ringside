@@ -1,0 +1,67 @@
+name: zk-bench
+
+# Proving bench (phone proving plan, PR 0). Builds the dev circuits, times every proof in Node, then runs the bench page in headless
+# Chromium. Times go to the job summary; they are this runner's, not a phone's, so nothing here fails on speed, only on a proof
+# that does not verify or a page that breaks.
+on:
+  pull_request:
+    paths:
+      - 'zk/**'
+      - 'client/src/zk/**'
+      - 'client/app/bench.html'
+      - 'client/app/bench/**'
+      - 'client/scripts/zk-bench.mjs'
+      - 'client/test/e2e/bench.e2e.mjs'
+      - '.github/workflows/zk-bench.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'zk/**'
+      - 'client/src/zk/**'
+      - 'client/app/bench.html'
+      - 'client/app/bench/**'
+      - 'client/scripts/zk-bench.mjs'
+      - '.github/workflows/zk-bench.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            client/package-lock.json
+            zk/package-lock.json
+      - run: npm ci
+        working-directory: zk
+      - run: npm ci
+        working-directory: client
+      # Dev circuits and keys, same as a local `npm run build:circuits` (a fresh single-contributor setup, a few minutes).
+      - run: npm run build:circuits
+        working-directory: zk
+      - name: Node bench
+        working-directory: client
+        run: |
+          npm run --silent zk:bench -- --runs 5 --label "GitHub runner" --json zk-bench-node.json > every-core.md
+          npm run --silent zk:bench -- --runs 3 --single-thread --label "GitHub runner, one thread" --json zk-bench-node-1t.json > one-thread.md
+          { echo "## Node, every core"; echo; cat every-core.md; echo; echo "## Node, one thread"; echo; cat one-thread.md; } >> "$GITHUB_STEP_SUMMARY"
+      - run: npm run zk:artifacts
+        working-directory: client
+      - run: npx playwright-core install --with-deps chromium
+        working-directory: client
+      - name: Bench page in Chromium
+        working-directory: client
+        run: npm run test:bench-page
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: zk-bench
+          path: client/zk-bench-*.json
+          if-no-files-found: ignore
