@@ -9,6 +9,9 @@ import { getAssociatedTokenAddressSync, TOKEN_PROGRAM_ID, ASSOCIATED_TOKEN_PROGR
 import { repoRoot, zkRoot, buildDir, vkeyDir, rd } from './common.mjs';
 import { splitKey, toBytes32BE } from '../spec/encode.mjs';
 import { commitment, openOk, healthyOverRange, payout } from '../spec/math.mjs';
+import { CURVE } from '../spec/curve.mjs';
+// The groth16-solana byte layout below is BN254's (32-byte coordinates).
+if (CURVE.name !== 'bn254') throw new Error(`make-fixtures.mjs: the on-chain proof format for ${CURVE.name} is not written yet`);
 
 const P = rd(path.join(zkRoot, 'spec/test-params.json'));
 const B = (x) => BigInt(x);

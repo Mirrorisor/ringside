@@ -1,12 +1,14 @@
 import * as snarkjs from "snarkjs";
 import type { Witness } from "./inputs.js";
+import { ZK_CURVE } from "./curve.js";
 
 export type Circuit = "open" | "refresh" | "settle";
 /** Node: file paths or Uint8Arrays. Browser: Uint8Arrays (fetched from /zk/). */
 export interface ProverFiles { wasm: Uint8Array | string; zkey: Uint8Array | string }
 export interface ZkProofBytes { a: Uint8Array; b: Uint8Array; c: Uint8Array; publicSignals: string[] }
 
-const FQ = 21888242871839275222246405745257275088696311157297823662689037894645226208583n;
+/** Base field of the proof curve (point coordinates). The 32-byte layout below is BN254's. */
+const FQ = ZK_CURVE.q;
 
 function be32(x: bigint | string): Uint8Array {
   let v = BigInt(x);
@@ -40,6 +42,6 @@ export async function prove(circuit: Circuit, witness: Witness, files: ProverFil
 
 /** snarkjs keeps wasm worker threads alive in node; call this when finished (tests, scripts). */
 export async function terminateProver(): Promise<void> {
-  const c = (globalThis as { curve_bn128?: { terminate?: () => Promise<void> } }).curve_bn128;
+  const c = (globalThis as unknown as Record<string, { terminate?: () => Promise<void> } | undefined>)[`curve_${ZK_CURVE.snarkjs}`];
   await c?.terminate?.();
 }

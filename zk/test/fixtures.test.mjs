@@ -5,13 +5,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as snarkjs from 'snarkjs';
 import { splitKey } from '../spec/encode.mjs';
+import { CURVE } from '../spec/curve.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const fixDir = path.join(root, 'tests/fixtures/zk');
 const vkDir = path.join(root, 'zk/spec/vkeys');
 const rd = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 const be = (bytes) => bytes.reduce((a, x) => (a << 8n) | BigInt(x), 0n);
-const P = 21888242871839275222246405745257275088696311157297823662689037894645226208583n;
+const P = CURVE.q; // base field: proof point coordinates
 
 // Public-signal order = the `public [...]` list in each circuit's `component main`.
 const ORDER = {
@@ -30,7 +31,7 @@ const FIXTURES = {
 const g1 = (b) => [be(b.slice(0, 32)), be(b.slice(32, 64))];
 const g2 = (b) => [[be(b.slice(32, 64)), be(b.slice(0, 32))], [be(b.slice(96, 128)), be(b.slice(64, 96))]];
 
-after(async () => { await globalThis.curve_bn128?.terminate?.(); });
+after(async () => { await globalThis[`curve_${CURVE.snarkjs}`]?.terminate?.(); });
 
 for (const [name, circuit] of Object.entries(FIXTURES)) {
   test(`${name}: verifies with snarkjs against its vkey; public signals equal encode() of meta`, async () => {
@@ -60,7 +61,7 @@ for (const [name, circuit] of Object.entries(FIXTURES)) {
       pi_a: [proofA[0].toString(), proofA[1].toString(), '1'],
       pi_b: [...g2(f.proof_b).map((c) => c.map(String)), ['1', '0']],
       pi_c: [...g1(f.proof_c).map(String), '1'],
-      protocol: 'groth16', curve: 'bn128',
+      protocol: 'groth16', curve: CURVE.snarkjs,
     };
     const vk = rd(path.join(vkDir, `${circuit}_vkey.json`));
     assert.equal(await snarkjs.groth16.verify(vk, expected.map(String), proof), true);

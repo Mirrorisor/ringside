@@ -1,4 +1,6 @@
 export { FIELD_P } from "./field.js";
+export { ZK_CURVE, ZK_CURVES } from "./curve.js";
+export type { ZkCurve, ZkCurveName } from "./curve.js";
 export { signInMessage, deriveKeys, positionSecrets, splitKey } from "./keys.js";
 export { commitment } from "./commit.js";
 export { sealMemo, openMemo, MEMO_LEN } from "./memo.js";

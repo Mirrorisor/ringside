@@ -1,0 +1,4 @@
+{
+  "note": "The proof curve. One setting for the circuits, the spec, the scripts and the client (client/src/zk/curve.ts must agree; a client test checks). Changing it changes every commitment, key and proof: regenerate keys and fixtures, and settle or close live positions first.",
+  "curve": "bn254"
+}
