@@ -4,11 +4,13 @@
 use anchor_lang::prelude::*;
 use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
 
+pub mod bls;
 pub mod inputs;
 pub mod insurance;
 pub mod keyring;
 pub mod state;
 pub mod verify;
+pub mod verify_bls;
 pub mod vk;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod testing;
