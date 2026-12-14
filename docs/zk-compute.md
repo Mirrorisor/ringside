@@ -116,3 +116,11 @@ node scripts/measure-compute-report.mjs ../docs/measurements/zk-compute-local-*.
 The script starts its own validator (`scripts/zk-localnet.mjs`), opens one position per owner, and sends every
 action once as the page and the keeper send it today, then again as legacy and v1 batches. It stops the validator
 and removes its ledger when done.
+
+## Where these numbers are used
+
+- **PR 1 (#82):** the page settles and closes the account in one transaction (the `settle + close_account` row).
+- **PR 2:** `client/src/zk/program.ts` `ZK_CU_LIMITS` replaces the flat 400,000 with the "Limit (max + 15%)" column for
+  `request_open`, `refresh`, `refresh_delegated`, `settle` and `settle + close_account`. A transaction that also reads a price
+  account (Pyth-priced markets) gets `PRICE_READ_CU` (25,000) more, until a devnet run measures the real cost. A priority fee is off
+  unless the page is built with `VITE_ZK_PRIORITY_FEE` (micro-lamports per compute unit, at most 10,000,000); leave it unset on devnet.
