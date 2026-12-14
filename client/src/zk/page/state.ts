@@ -2,6 +2,7 @@
 import { needsRefresh } from "../refresh.js";
 import { openLeverageCap, openOk, openSize, payout, rangeAround } from "../math.js";
 import { COPY } from "./copy.js";
+import { coverBand } from "../ladder-cover.js";
 
 export type Status = "pendingOpen" | "open" | "pendingClose" | "closed" | "forfeited" | "done";
 export const SLOT_SECS = 0.4;
@@ -32,7 +33,10 @@ export interface ChainAccount {
 }
 export interface MemoPlain { side: number; N: bigint; tierIndex: number; widthBps: number }
 /** `memo` is null when this sign-in's key cannot open it (another sign-in's position). */
-export interface ScanEntry { chain: ChainAccount; memo: MemoPlain | null; /** The market this account belongs to. Omitted: the selected market. */ marketId?: number }
+export interface ScanEntry {
+  chain: ChainAccount; memo: MemoPlain | null; /** The market this account belongs to. Omitted: the selected market. */ marketId?: number;
+  /** Opened with the key from wallet sign-in (or a previous key) that a passkey keyring still carries. */ oldKey?: boolean;
+}
 
 /** One entry of the market picker (from GET /social/zk/markets, or the single configured market). */
 export interface MarketEntry { id: number; coin: string; address?: string; /** Found by scanning the wallet's accounts, not in the list from the service: kept across list reloads. */ discovered?: boolean }
@@ -53,6 +57,8 @@ export interface MarketView {
   rangeLifetimeSecs: number;
   /** Funding rate ceiling per hour: with the range lifetime it fixes the proofs' funding headroom Fmax. */
   maxRatePerHour: bigint;
+  /** How far a refresh proof's funding index may lag (adds to a refresh's Fmax). Unset on an older read: treated as 0. */
+  refreshSlackSecs?: number;
   /** Positions open in this market now, and the count the market calls private enough (the privacy meter). Unset on an older read. */
   openAccounts?: number;
   minPrivatePositions?: number;
@@ -69,6 +75,8 @@ export interface Position {
   /** The market this position is in. */
   marketId: number;
   chain: ChainAccount;
+  /** Opened with the old (wallet sign-in) key that the passkey keyring still carries. */
+  oldKey?: boolean;
 }
 
 /** `leverage` moves in steps of 0.1 and never exceeds `leverageCap` for the chosen side, width and market. */
@@ -223,6 +231,7 @@ function absorb(s: State, entries: ScanEntry[]): State {
 const byPosition = (a: Position, b: Position) => a.marketId - b.marketId || (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0);
 const toPosition = (e: ScanEntry, selected: number): Position => ({
   marketId: e.marketId ?? selected, account: e.chain.account, accountId: e.chain.accountId, side: e.memo!.side, N: e.memo!.N, tierIndex: e.memo!.tierIndex, widthBps: e.memo!.widthBps, chain: e.chain,
+  ...(e.oldKey ? { oldKey: true } : {}),
 });
 
 export function reduce(s: State, e: Event): State {
@@ -296,6 +305,22 @@ export function openPreview(s: State): OpenPreview {
   const accepted = openOk({ side: f.side, N, C, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: fundingHeadroom(m), maintBps: m.maintBps, maxLev: m.maxLev, maxNotional: m.maxNotional });
   if (!accepted) return { ...none, ok: false, reason: "the proof's safety check would refuse this size at this leverage and range width; lower the leverage", tier };
   return { ok: N > 0n, C, N, leverage: f.leverage, tier, widthBps, capped };
+}
+
+/**
+ * Whether the watchtower could keep this open's range fresh (docs/watchtower.md section 5): the widest band bucket (bps) in which every
+ * refresh is provable at entry = mark, or 0 when none is and the trader would have to refresh by hand. Null when the form cannot open.
+ */
+export function watchtowerCover(s: State): number | null {
+  const m = s.market;
+  const o = openPreview(s);
+  if (!m || !o.ok) return null;
+  const slack = (m.maxRatePerHour * BigInt(Math.max(0, m.refreshSlackSecs ?? 0))) / 3600n;
+  const band = coverBand({
+    side: BigInt(s.form.side), N: o.N, C: o.C, E: m.markQ64, anchor: m.markQ64, widthBps: o.widthBps, dI: 0n,
+    Fmax: fundingHeadroom(m) + slack, maintBps: BigInt(m.maintBps),
+  });
+  return band ?? 0;
 }
 
 /** Where the mark sits on the lo..hi bar, 0..100 (clamped) and whether it is outside. */

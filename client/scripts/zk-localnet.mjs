@@ -1,7 +1,7 @@
 // Local validator for the ZK perps integration test.
 //   node scripts/zk-localnet.mjs start   (foreground; Ctrl-C stops it and removes the ledger)
 // or import { startLocalnet } and call `await net.stop()` (also stops on exit / SIGINT / SIGTERM / uncaught error).
-// Loads the devnet-feature .so (build: anchor build -p ringside_zk_perps -- --features devnet) at the dev program id.
+// Loads the devnet-feature .so (build: anchor build -p ringside_zk_perps --tools-version v1.57 -- --features devnet) at the dev program id.
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,8 +29,8 @@ export function programIdFromKeypair() {
 
 /** Starts a fresh validator and waits until it answers getHealth "ok" and produces slots. */
 export async function startLocalnet({ rpcPort = 18899 + Math.floor(Math.random() * 500) * 3, quiet = true, so = process.env.ZK_LOCALNET_SO || SO } = {}) {
-  // `so` (or env ZK_LOCALNET_SO) loads another build, e.g. the v0 (sbpf-solana-solana) one, which the 2.3 validator can load; target/deploy is never touched.
-  if (!existsSync(so)) throw new Error(`missing ${so}: build it first (anchor build -p ringside_zk_perps -- --features devnet)`);
+  // `so` (or env ZK_LOCALNET_SO) loads another build, e.g. another feature set; target/deploy is never touched. Builds are SBPFv3, so this needs solana-test-validator 4.3.0+.
+  if (!existsSync(so)) throw new Error(`missing ${so}: build it first (anchor build -p ringside_zk_perps --tools-version v1.57 -- --features devnet)`);
   const programId = programIdFromKeypair();
   const ledger = mkdtempSync(path.join(tmpdir(), "zk-ledger-"));
   const url = `http://127.0.0.1:${rpcPort}`;

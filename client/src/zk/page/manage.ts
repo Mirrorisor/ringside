@@ -1,0 +1,117 @@
+/**
+ * Pure state for managing a keyring's ways in on the pilot page (the page part of passkey plan PR 7): the list of ways in
+ * with when each was last used on this device, adding a passkey, replacing the recovery code (shown once, then four
+ * characters typed back), removing a way in after an in-page confirmation, and dropping the old key once no position uses
+ * it, and (plan PR 9) adding a wallet signature as a way in, marked as the weaker one, with the offer to remove it again
+ * so the wallet is passkey-only. No DOM, no network, no secrets: a new recovery code is passed to the view separately while it is shown.
+ */
+import { parseEnvelope, type EnvelopeKind } from "../keyring.js";
+import { lastUseKey } from "../waysin.js";
+
+export interface WayIn {
+  kind: EnvelopeKind;
+  /** Hex of the envelope id: the handle the page passes back to remove this way in. */
+  idHex: string;
+  /** When this device last unlocked with it (ms), or null. Kept on this device only. */
+  lastUsed: number | null;
+  /** The weaker way in: a wallet signature, which a look-alike site can ask for on a wallet that doesn't check SIWS domains. */
+  weak: boolean;
+}
+
+const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+
+/** The keyring's ways in, passkeys first, then the recovery code, then a wallet signature; unreadable envelopes are skipped. */
+export function listWaysIn(envelopes: Uint8Array[], lastUse: Record<string, number>): WayIn[] {
+  const order: Record<EnvelopeKind, number> = { passkey: 0, recovery: 1, wallet: 2 };
+  const out: WayIn[] = [];
+  for (const e of envelopes) {
+    const p = parseEnvelope(e);
+    if (!p) continue;
+    const used = lastUse[lastUseKey(p.kind, p.id)];
+    out.push({ kind: p.kind, idHex: hex(p.id), lastUsed: typeof used === "number" ? used : null, weak: p.kind === "wallet" });
+  }
+  return out.sort((a, b) => order[a.kind] - order[b.kind]);
+}
+
+/** Bytes of an envelope id from `WayIn.idHex`. */
+export function idFromHex(idHex: string): Uint8Array {
+  if (!/^[0-9a-f]{64}$/.test(idHex)) throw new Error("bad envelope id");
+  return Uint8Array.from(idHex.match(/../g)!, (b) => parseInt(b, 16));
+}
+
+/** "Last used today", "yesterday", "N days ago", or "not used on this device". */
+export function lastUsedText(at: number | null, now: number): string {
+  if (at === null) return "Not used on this device";
+  const days = Math.floor((startOfDay(now) - startOfDay(at)) / 86_400_000);
+  if (days <= 0) return "Last used today";
+  if (days === 1) return "Last used yesterday";
+  return `Last used ${days} days ago`;
+}
+const startOfDay = (t: number) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
+
+export type ManagePanel =
+  | { view: "list"; busy: string | null; error: string | null; notice: string | null; confirm: { kind: EnvelopeKind; idHex: string; warn: boolean } | null }
+  | { view: "new-code"; step: "show" | "type-back"; typeBackGroup: number; busy: string | null; error: string | null };
+
+export type ManageEvent =
+  | { type: "busy"; label: string }
+  | { type: "relabel"; label: string }
+  | { type: "done"; notice: string }
+  | { type: "failed"; message: string }
+  | { type: "ask-remove"; kind: EnvelopeKind; idHex: string; warn: boolean }
+  | { type: "cancel" }
+  | { type: "new-code"; typeBackGroup: number }
+  | { type: "code-saved" }
+  | { type: "back-to-code" };
+
+export const initialManage: ManagePanel = { view: "list", busy: null, error: null, notice: null, confirm: null };
+
+export function reduceManage(p: ManagePanel, e: ManageEvent): ManagePanel {
+  switch (e.type) {
+    case "busy": return p.busy ? p : p.view === "list" ? { ...p, busy: e.label, error: null, notice: null } : { ...p, busy: e.label, error: null };
+    case "relabel": return p.busy ? { ...p, busy: e.label } : p;
+    case "done": return { view: "list", busy: null, error: null, notice: e.notice, confirm: null };
+    case "failed": return { ...p, busy: null, error: e.message };
+    case "ask-remove": return p.view === "list" && !p.busy ? { ...p, confirm: { kind: e.kind, idHex: e.idHex, warn: e.warn }, error: null, notice: null } : p;
+    case "cancel": return p.busy ? p : initialManage;
+    case "new-code": return p.view === "list" && !p.busy ? { view: "new-code", step: "show", typeBackGroup: e.typeBackGroup, busy: null, error: null } : p;
+    case "code-saved": return p.view === "new-code" && p.step === "show" ? { ...p, step: "type-back", error: null } : p;
+    case "back-to-code": return p.view === "new-code" && p.step === "type-back" && !p.busy ? { ...p, step: "show", error: null } : p;
+  }
+}
+
+export const KIND_LABEL: Record<EnvelopeKind, string> = { passkey: "Passkey", recovery: "Recovery code", wallet: "Wallet signature" };
+
+export const MANAGE_COPY = {
+  title: "Ways to unlock",
+  body: "Keep at least a recovery code and one other way in. Losing every way in means open positions can't be refreshed or settled.",
+  addPasskey: "Add a passkey",
+  addPasskeyBusy: "Waiting for your passkey…",
+  added: "Passkey added.",
+  replaced: "That passkey was already here; it has been updated.",
+  newCode: "Make a new recovery code",
+  newCodeTitle: "Your new recovery code",
+  newCodeBody: "Write it down or save it in your password manager. Once it is saved on chain, your old code stops working.",
+  newCodeSaved: "I've saved it",
+  newCodeCheck: "Type the {group} group of four characters from your new code.",
+  newCodeSave: "Sign and save",
+  codeReplaced: "New recovery code saved. The old one no longer works.",
+  remove: "Remove",
+  removeAsk: "Remove this way in? Your wallet will ask you to sign.",
+  removeLastPasskey: "This is your last passkey. You'll need your recovery code to unlock until you add another.",
+  removeConfirm: "Yes, remove it",
+  removed: "Removed.",
+  cancel: "Cancel",
+  dropOld: "Remove the old key",
+  dropOldBody: "No position uses the key from wallet sign-in any more. Removing it from your keyring means a wallet signature can no longer open your positions.",
+  droppedOld: "The old key is removed.",
+  signing: "Waiting for your wallet…",
+  addWallet: "Add a wallet signature",
+  addWalletBody: "Lets your wallet unlock here by signing a sign-in message for this site, twice the first time. It's the weaker way in: a wallet that doesn't check which site is asking could sign it for a look-alike site.",
+  addWalletBusy: "Waiting for your wallet to sign twice…",
+  walletAdded: "Wallet signature added.",
+  walletReplaced: "Wallet signature updated.",
+  weak: "Weaker: a look-alike site could ask your wallet for this signature",
+  passkeyOnly: "Make it passkey-only",
+  passkeyOnlyBody: "Your passkey and recovery code are enough. Removing the wallet signature means a look-alike site can't unlock your positions through your wallet.",
+} as const;

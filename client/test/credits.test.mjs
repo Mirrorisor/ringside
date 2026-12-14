@@ -1,0 +1,272 @@
+// Blind-signed credits (agents spec section 6): RSA blind signatures, monthly keys, the issuer, the kit
+// and spending, end to end against the facilitator with a fake RPC (no network).
+// Run: npx tsc --outDir dist && node --test test/credits.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync, createPublicKey, randomBytes, constants, privateDecrypt } from "node:crypto";
+import { mkdtempSync, statSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { generateKeyPairSigner } from "@solana/kit";
+import { blind, blindSign, finalize, verifySignature, emsaPssEncode, BlindRsaError } from "../dist/credits/blindrsa.js";
+import { KeyStore, creditMessage, encodeCredit, keyIdOf, monthOf, nextMonth, prevMonth, validUntil, publishKey, readPublishedKey, burnKey } from "../dist/credits/keys.js";
+import { CreditVerifier } from "../dist/credits/spend.js";
+import { Issuer, createIssuerServer, KEY_LIST_PATH } from "../dist/credits/issuer.js";
+import { CreditWallet, buildExactPayment, associatedTokenAddress } from "../dist/credits/kit.js";
+import { Facilitator, X402_NETWORKS, DEVNET_USDC } from "../dist/facilitator.js";
+import { MemorySpent, MemoryBudget } from "../dist/budget.js";
+
+const rsa = () => generateKeyPairSync("rsa", { modulusLength: 2048, publicExponent: 65537 });
+const tmp = () => mkdtempSync(join(tmpdir(), "credits-"));
+const DEC = Date.parse("2026-12-14T06:00:00Z");
+
+test("blind RSA: a finished signature is a plain RSASSA-PSS-SHA384 signature on the message", () => {
+  const { privateKey, publicKey } = rsa();
+  const msg = Buffer.from("ringside test message");
+  const a = blind(publicKey, msg);
+  const b = blind(publicKey, msg);
+  assert.notDeepEqual(a.blinded, b.blinded, "the same message blinds differently each time");
+  const sig = finalize(publicKey, msg, blindSign(privateKey, a.blinded), a.inv);
+  assert.equal(sig.length, 256);
+  assert.equal(verifySignature(publicKey, msg, sig), true);
+  assert.equal(verifySignature(publicKey, Buffer.from("another message"), sig), false);
+  // The issuer's view (blinded message, blind signature) is not the signature on the message.
+  assert.notDeepEqual(blindSign(privateKey, a.blinded), sig);
+});
+
+test("blind RSA: our PSS encoding signed raw is accepted by Node's PSS verifier", () => {
+  const { privateKey, publicKey } = rsa();
+  const msg = randomBytes(80);
+  const em = emsaPssEncode(msg, 2047);
+  const sig = privateDecrypt({ key: privateKey, padding: constants.RSA_NO_PADDING }, Buffer.concat([Buffer.alloc(256 - em.length), em]));
+  assert.equal(verifySignature(publicKey, msg, sig), true);
+});
+
+test("blind RSA: wrong sizes, out-of-range input, a wrong inverse and a wrong key are refused", () => {
+  const { privateKey, publicKey } = rsa();
+  const other = rsa();
+  const msg = Buffer.from("m");
+  const a = blind(publicKey, msg);
+  assert.throws(() => blindSign(privateKey, a.blinded.subarray(1)), BlindRsaError);
+  assert.throws(() => blindSign(privateKey, Buffer.alloc(256, 0xff)), BlindRsaError);
+  assert.throws(() => blindSign(privateKey, Buffer.alloc(256)), BlindRsaError);
+  const z = blindSign(privateKey, a.blinded);
+  assert.throws(() => finalize(publicKey, msg, z, a.inv + 1n), BlindRsaError);
+  assert.throws(() => finalize(publicKey, Buffer.from("n"), z, a.inv), BlindRsaError);
+  assert.throws(() => finalize(other.publicKey, msg, blindSign(other.privateKey, a.blinded), a.inv), BlindRsaError);
+});
+
+test("months: a December credit is valid to the end of January, keys roll over", () => {
+  assert.equal(monthOf(DEC), "2026-12");
+  assert.equal(nextMonth("2026-12"), "2027-01");
+  assert.equal(prevMonth("2027-01"), "2026-12");
+  assert.equal(new Date(validUntil("2026-12")).toISOString(), "2027-02-01T00:00:00.000Z");
+});
+
+test("key store: one private key per month, mode 600, published with checked key_ids", () => {
+  const dir = tmp();
+  const ks = new KeyStore(dir);
+  const k = ks.getOrCreate("2026-12");
+  assert.equal(ks.getOrCreate("2026-12").export({ format: "pem", type: "pkcs8" }), k.export({ format: "pem", type: "pkcs8" }));
+  assert.equal(statSync(join(dir, "2026-12.pem")).mode & 0o777, 0o600);
+  ks.getOrCreate("2026-11");
+  ks.getOrCreate("2026-09");
+  const list = ks.published("devnet", DEC);
+  assert.deepEqual(list.keys.map((x) => x.month), ["2026-11", "2026-12"], "only live months are published");
+  const r = readPublishedKey(list.keys[1]);
+  assert.deepEqual(r.keyId, keyIdOf(createPublicKey(k)));
+  assert.throws(() => readPublishedKey({ ...list.keys[1], keyId: list.keys[0].keyId }), /key_id/);
+  assert.throws(() => readPublishedKey({ ...list.keys[1], validUntil: list.keys[0].validUntil }), /validity/);
+});
+
+function mintCredit(priv, cluster = "devnet") {
+  const pub = createPublicKey(priv);
+  const keyId = keyIdOf(pub);
+  const nonce = randomBytes(32);
+  const msg = creditMessage(cluster, keyId, nonce);
+  const b = blind(pub, msg);
+  return encodeCredit(keyId, nonce, finalize(pub, msg, blindSign(priv, b.blinded), b.inv)).toString("base64");
+}
+
+test("spending: a credit spends once; unknown keys, expired keys, other clusters and junk are refused", async () => {
+  const ks = new KeyStore(tmp());
+  const priv = ks.getOrCreate("2026-12");
+  let now = DEC;
+  const v = new CreditVerifier("devnet", new MemorySpent(), () => now);
+  v.load(ks.published("devnet", DEC));
+  const c = mintCredit(priv);
+  assert.deepEqual(await v.spend(c), { ok: true, month: "2026-12" });
+  assert.equal((await v.spend(c)).code, "credit_spent");
+  assert.equal((await v.spend(undefined)).code, "credit_required");
+  assert.equal((await v.spend("x".repeat(20))).code, "credit_malformed");
+  assert.equal((await v.spend(mintCredit(rsa().privateKey))).code, "credit_unknown_key");
+  assert.equal((await v.spend(mintCredit(priv, "mainnet"))).code, "credit_invalid");
+  const flipped = Buffer.from(mintCredit(priv), "base64");
+  flipped[40] ^= 1; // the nonce
+  assert.equal((await v.spend(flipped.toString("base64"))).code, "credit_invalid");
+  const late = mintCredit(priv);
+  now = validUntil("2026-12");
+  assert.equal((await v.spend(late)).code, "credit_expired");
+  assert.throws(() => v.load({ ...ks.published("devnet", DEC), cluster: "mainnet" }), /devnet/);
+  // A store error counts as spent.
+  const broken = new CreditVerifier("devnet", { burn: async () => { throw new Error("down"); }, isSpent: async () => true }, () => DEC);
+  broken.load(ks.published("devnet", DEC));
+  assert.equal((await broken.spend(mintCredit(priv))).code, "credit_store_unavailable");
+  assert.match(burnKey(Buffer.alloc(32), Buffer.alloc(32)), /^credit:[0-9a-f]{64}$/);
+});
+
+async function market({ bundles = { 3: 30_000n, 100: 1_000_000n }, rpc } = {}) {
+  const feePayer = await generateKeyPairSigner();
+  const treasury = (await generateKeyPairSigner()).address;
+  const treasuryUsdc = await associatedTokenAddress(treasury, DEVNET_USDC);
+  const calls = { sent: 0 };
+  const balance = 1_000_000_000n;
+  const fakeRpc = rpc ?? {
+    getBalance: () => ({ send: async () => ({ value: balance }) }),
+    getFeeForMessage: () => ({ send: async () => ({ value: 5_000n }) }),
+    simulateTransaction: () => ({ send: async () => ({ value: { err: null, accounts: [{ lamports: balance - 5_000n }], logs: [] } }) }),
+    sendTransaction: () => ({ send: async () => { calls.sent++; return "PaySig" + calls.sent; } }),
+    isBlockhashValid: () => ({ send: async () => ({ value: true }) }),
+    getSignatureStatuses: () => ({ send: async () => ({ value: [{ err: null, confirmationStatus: "confirmed" }] }) }),
+  };
+  const facilitator = new Facilitator(fakeRpc, feePayer, {
+    config: { network: X402_NETWORKS.devnet, usdcMint: DEVNET_USDC, usdcDecimals: 6, treasury, treasuryUsdc },
+    spent: new MemorySpent(),
+    budget: new MemoryBudget(),
+    confirm: { timeoutMs: 50, pollMs: 5 },
+    log: () => {},
+  });
+  const keys = new KeyStore(tmp());
+  const logs = [];
+  let now = DEC;
+  const issuer = new Issuer(
+    { cluster: "devnet", bundles, usdcMint: DEVNET_USDC, treasury, feePayer: feePayer.address, quoteSecret: "s".repeat(32), quoteTtlSeconds: 120, resourceUrl: "https://credits.example.invalid/credits/buy" },
+    keys,
+    facilitator,
+    { now: () => now, log: (l) => logs.push(l) },
+  );
+  const server = createIssuerServer(issuer);
+  await new Promise((r) => server.listen(0, r));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const agent = await generateKeyPairSigner();
+  const pay = (req) => buildExactPayment(req, agent, { blockhash: "EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k", lastValidBlockHeight: 100n });
+  return { issuer, keys, url, server, pay, agent, calls, logs, setNow: (t) => (now = t), facilitator };
+}
+
+test("issuer quotes: the nonce is bound to bundle size, price and expiry", async () => {
+  const m = await market();
+  try {
+    const n = m.issuer.quoteNonce(3);
+    assert.equal(n.length, 43);
+    assert.equal(m.issuer.checkNonce(n, 3), true);
+    assert.equal(m.issuer.checkNonce(n, 100), false);
+    const raw = Buffer.from(n, "base64url");
+    raw[0] ^= 1;
+    assert.equal(m.issuer.checkNonce(raw.toString("base64url"), 3), false);
+    m.setNow(DEC + 121_000);
+    assert.equal(m.issuer.checkNonce(n, 3), false);
+  } finally {
+    m.server.close();
+  }
+});
+
+test("end to end: the kit buys a bundle over x402, every credit spends once at a service", async () => {
+  const m = await market();
+  const dir = tmp();
+  try {
+    const wallet = new CreditWallet(join(dir, "credits.json"), "devnet", { now: () => DEC });
+    assert.equal(await wallet.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 50_000n, pay: m.pay }), 3);
+    assert.equal(wallet.count(), 3);
+    assert.equal(m.calls.sent, 1);
+    assert.equal(statSync(join(dir, "credits.json")).mode & 0o777, 0o600);
+
+    // The issuer logged the payment, the bundle size and the month, and nothing it could link to a credit.
+    assert.equal(m.logs.length, 1);
+    assert.deepEqual(Object.keys(JSON.parse(m.logs[0].replace("[issuer] sold ", ""))).sort(), ["bundle", "month", "signature"]);
+    const file = readFileSync(join(dir, "credits.json"), "utf8");
+    for (const c of JSON.parse(file).credits) assert.ok(!m.logs[0].includes(c.credit.slice(0, 40)));
+
+    const service = new CreditVerifier("devnet", new MemorySpent(), () => DEC);
+    service.load(await (await fetch(m.url + KEY_LIST_PATH)).json());
+    const taken = [wallet.take(), wallet.take(), wallet.take()];
+    assert.equal(wallet.take(), null);
+    for (const c of taken) assert.equal((await service.spend(c)).ok, true);
+    for (const c of taken) assert.equal((await service.spend(c)).code, "credit_spent");
+  } finally {
+    m.server.close();
+  }
+});
+
+test("the kit refuses a quote over its limit, and a key that changed mid-month", async () => {
+  const m = await market();
+  const dir = tmp();
+  try {
+    const wallet = new CreditWallet(join(dir, "w.json"), "devnet", { now: () => DEC });
+    await assert.rejects(wallet.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 29_999n, pay: m.pay }), /over your limit/);
+    assert.equal(m.calls.sent, 0);
+    await wallet.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 30_000n, pay: m.pay });
+    // The issuer swaps December's key (for one buyer, say): the pinned wallet refuses to buy.
+    const list = m.keys.published("devnet", DEC);
+    const swapped = { ...list, keys: list.keys.map((k) => (k.month === "2026-12" ? publishKey("2026-12", rsa().publicKey) : k)) };
+    assert.throws(() => wallet.acceptKeyList(swapped), /changed/);
+    assert.throws(() => wallet.acceptKeyList({ ...list, cluster: "mainnet" }), /devnet/);
+    assert.throws(() => new CreditWallet(join(dir, "w.json"), "mainnet"), /not a mainnet/);
+  } finally {
+    m.server.close();
+  }
+});
+
+test("the issuer refuses before taking money: bad bundle, old key, bad blinded messages, a forged or reused quote", async () => {
+  const m = await market();
+  try {
+    const sell = m.issuer.sellingKey();
+    const keyId = keyIdOf(sell.pub).toString("base64url");
+    const blinded = (n) => Array.from({ length: n }, () => blind(sell.pub, randomBytes(64)).blinded.toString("base64"));
+    assert.equal((await m.issuer.buy({ bundle: 7, keyId, blinded: blinded(7) })).status, 400);
+    assert.equal((await m.issuer.buy({ bundle: 3, keyId: "old", blinded: blinded(3) })).status, 409);
+    assert.equal((await m.issuer.buy({ bundle: 3, keyId, blinded: blinded(2) })).status, 400);
+    const dup = blinded(1);
+    assert.equal((await m.issuer.buy({ bundle: 3, keyId, blinded: [dup[0], dup[0], dup[0]] })).status, 400);
+    assert.equal((await m.issuer.buy({ bundle: 3, keyId, blinded: [Buffer.alloc(256, 0xff).toString("base64"), ...blinded(2)] })).status, 400);
+
+    const body = { bundle: 3, keyId, blinded: blinded(3) };
+    const q = await m.issuer.buy(body);
+    assert.equal(q.status, 402);
+    const req = q.paymentRequired.accepts[0];
+    assert.equal(req.amount, "30000");
+    // A quote for the cheap bundle can't buy the big one.
+    const big = { bundle: 100, keyId, blinded: blinded(100) };
+    assert.equal((await m.issuer.buy(big, await m.pay(req))).body.error, "quote_invalid");
+    // A forged nonce is refused before the facilitator is called.
+    const forged = { ...req, extra: { ...req.extra, nonce: "A".repeat(43) } };
+    assert.equal((await m.issuer.buy(body, await m.pay(forged))).body.error, "quote_invalid");
+    assert.equal(m.calls.sent, 0);
+    // Paid once, the same payment buys nothing more.
+    const payment = await m.pay(req);
+    assert.equal((await m.issuer.buy(body, payment)).status, 200);
+    const again = await m.issuer.buy(body, payment);
+    assert.equal(again.status, 402);
+    assert.equal(again.body.error, "nonce_spent");
+    assert.equal(m.calls.sent, 1);
+  } finally {
+    m.server.close();
+  }
+});
+
+test("credits wait out the minimum age, and expire with their month", async () => {
+  const m = await market();
+  const dir = tmp();
+  try {
+    let now = DEC;
+    const wallet = new CreditWallet(join(dir, "w.json"), "devnet", { now: () => now, minAgeMs: 60_000 });
+    await wallet.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 30_000n, pay: m.pay });
+    assert.equal(wallet.take(), null);
+    now += 60_000;
+    assert.ok(wallet.take());
+    now = validUntil("2026-12");
+    assert.equal(wallet.count(), 0);
+    assert.equal(wallet.take(), null);
+  } finally {
+    m.server.close();
+  }
+});

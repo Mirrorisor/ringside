@@ -1,0 +1,276 @@
+// x402 facilitator (agents spec section 5): policy and attack tests against a fake RPC (no network).
+// Run: npx tsc --outDir dist && node --test test/facilitator.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  AccountRole,
+  appendTransactionMessageInstructions,
+  compileTransaction,
+  createTransactionMessage,
+  generateKeyPairSigner,
+  getBase64EncodedWireTransaction,
+  partiallySignTransaction,
+  pipe,
+  setTransactionMessageFeePayer,
+  setTransactionMessageLifetimeUsingBlockhash,
+} from "@solana/kit";
+import { Facilitator, X402_NETWORKS, MEMO_PROGRAM, DEVNET_USDC, createFacilitatorServer, nonceKey } from "../dist/facilitator.js";
+import { SPONSOR_PROGRAMS } from "../dist/sponsor.js";
+import { MemorySpent, RedisSpent, MemoryBudget } from "../dist/budget.js";
+
+const W = AccountRole.WRITABLE, WS = AccountRole.WRITABLE_SIGNER, R = AccountRole.READONLY, RS = AccountRole.READONLY_SIGNER;
+const meta = (address, role) => ({ address, role });
+const le32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return [...b]; };
+const le64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return [...b]; };
+const FEE = 5_000n;
+const NETWORK = X402_NETWORKS.devnet;
+const NONCE = "q_0123456789abcdefXYZ";
+
+function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, blockhashValid = true, status = "confirmed" } = {}) {
+  const calls = { sent: 0, simulated: 0 };
+  const balance = 1_000_000_000n;
+  return {
+    calls,
+    getBalance: () => ({ send: async () => ({ value: balance }) }),
+    getFeeForMessage: () => ({ send: async () => ({ value: fee }) }),
+    simulateTransaction: () => ({ send: async () => { calls.simulated++; return { value: { err: simErr, accounts: [{ lamports: balance - spend }], logs: [] } }; } }),
+    sendTransaction: () => ({ send: async () => { calls.sent++; return "FakeSig" + calls.sent; } }),
+    isBlockhashValid: () => ({ send: async () => ({ value: blockhashValid }) }),
+    getSignatureStatuses: () => ({ send: async () => ({ value: [{ err: chainErr, confirmationStatus: status }] }) }),
+  };
+}
+
+async function setup(rpcOpts = {}, extra = {}) {
+  const feePayer = await generateKeyPairSigner();
+  const agent = await generateKeyPairSigner();
+  const [treasury, treasuryUsdc, agentUsdc] = await Promise.all([0, 1, 2].map(async () => (await generateKeyPairSigner()).address));
+  const rpc = fakeRpc(rpcOpts);
+  const lines = [];
+  const f = new Facilitator(rpc, feePayer, {
+    config: { network: NETWORK, usdcMint: DEVNET_USDC, usdcDecimals: 6, treasury, treasuryUsdc, ...(extra.config ?? {}) },
+    spent: extra.spent ?? new MemorySpent(),
+    budget: extra.budget ?? new MemoryBudget(),
+    confirm: { timeoutMs: 50, pollMs: 5 },
+    log: (l) => lines.push(l),
+    ...(extra.opts ?? {}),
+  });
+  const req = (over = {}) => ({
+    scheme: "exact",
+    network: NETWORK,
+    amount: "1000000",
+    asset: DEVNET_USDC,
+    payTo: treasury,
+    maxTimeoutSeconds: 60,
+    extra: { feePayer: feePayer.address, nonce: NONCE },
+    ...over,
+  });
+  const ixs = {
+    limit: (n = 50_000) => ({ programAddress: SPONSOR_PROGRAMS.computeBudget, accounts: [], data: new Uint8Array([2, ...le32(n)]) }),
+    price: (p = 1_000n) => ({ programAddress: SPONSOR_PROGRAMS.computeBudget, accounts: [], data: new Uint8Array([3, ...le64(p)]) }),
+    transfer: ({ amount = 1_000_000n, mint = DEVNET_USDC, dest = treasuryUsdc, source = agentUsdc, authority = agent.address, decimals = 6 } = {}) => ({
+      programAddress: SPONSOR_PROGRAMS.token,
+      accounts: [meta(source, W), meta(mint, R), meta(dest, W), meta(authority, authority === feePayer.address ? WS : RS)],
+      data: new Uint8Array([12, ...le64(amount), decimals]),
+    }),
+    memo: (text = NONCE, accounts = []) => ({ programAddress: MEMO_PROGRAM, accounts, data: new Uint8Array(Buffer.from(text, "utf8")) }),
+  };
+  const build = async (instructions, { signers = [agent], payer = feePayer.address } = {}) => {
+    const msg = pipe(
+      createTransactionMessage({ version: 0 }),
+      (m) => setTransactionMessageFeePayer(payer, m),
+      (m) => setTransactionMessageLifetimeUsingBlockhash({ blockhash: "EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k", lastValidBlockHeight: 100n }, m),
+      (m) => appendTransactionMessageInstructions(instructions, m),
+    );
+    const tx = compileTransaction(msg);
+    return getBase64EncodedWireTransaction(signers.length ? await partiallySignTransaction(signers.map((s) => s.keyPair), tx) : tx);
+  };
+  const payment = (wire, r = req()) => ({ x402Version: 2, accepted: r, payload: { transaction: wire }, resource: { url: "https://example.invalid/credits/buy" } });
+  const good = () => build([ixs.limit(), ixs.price(), ixs.transfer(), ixs.memo()]);
+  return { f, rpc, feePayer, agent, treasury, treasuryUsdc, agentUsdc, req, ixs, build, payment, good, lines };
+}
+
+test("/supported names x402 v2 exact on devnet with this fee payer", async () => {
+  const { f, feePayer } = await setup();
+  assert.deepEqual(f.supported(), {
+    kinds: [{ x402Version: 2, scheme: "exact", network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", extra: { feePayer: feePayer.address } }],
+    extensions: [],
+    signers: { "solana:*": [feePayer.address] },
+  });
+});
+
+test("a correct payment verifies without sending or burning the nonce", async () => {
+  const s = await setup();
+  const v = await s.f.verify(s.payment(await s.good()), s.req());
+  assert.deepEqual(v, { isValid: true, payer: s.agent.address });
+  assert.equal(s.rpc.calls.sent, 0);
+  assert.equal(s.rpc.calls.simulated, 1);
+  assert.deepEqual(await s.f.verify(s.payment(await s.good()), s.req()), { isValid: true, payer: s.agent.address });
+});
+
+test("settle sends once, logs only signature, amount, payer and nonce, then refuses the same quote", async () => {
+  const s = await setup();
+  const out = await s.f.settle(s.payment(await s.good()), s.req());
+  assert.deepEqual(out, { success: true, payer: s.agent.address, transaction: "FakeSig1", network: NETWORK, amount: "1000000" });
+  assert.equal(s.lines.length, 1);
+  const logged = JSON.parse(s.lines[0].replace("[facilitator] settled ", ""));
+  assert.deepEqual(Object.keys(logged).sort(), ["amount", "nonce", "payer", "signature"]);
+  assert.ok(!s.lines[0].includes("example.invalid"), "the resource bought is never logged");
+
+  const again = await s.f.settle(s.payment(await s.good()), s.req());
+  assert.equal(again.success, false);
+  assert.equal(again.errorReason, "nonce_spent");
+  assert.equal((await s.f.verify(s.payment(await s.good()), s.req())).invalidReason, "nonce_spent");
+  assert.equal(s.rpc.calls.sent, 1);
+});
+
+test("two settles of one quote at once: only one is sent", async () => {
+  const s = await setup();
+  const w = await s.good();
+  const outs = await Promise.all([s.f.settle(s.payment(w), s.req()), s.f.settle(s.payment(w), s.req()), s.f.settle(s.payment(w), s.req())]);
+  assert.equal(outs.filter((o) => o.success).length, 1);
+  assert.equal(s.rpc.calls.sent, 1);
+});
+
+test("the quote itself: version, scheme, network, asset, payTo, fee payer, amount floor, nonce, accepted", async () => {
+  const s = await setup();
+  const w = await s.good();
+  const reason = async (p, r) => (await s.f.verify(p, r)).invalidReason;
+  assert.equal(await reason({ ...s.payment(w), x402Version: 1 }, s.req()), "invalid_x402_version");
+  assert.equal(await reason(s.payment(w, s.req({ scheme: "upto" })), s.req({ scheme: "upto" })), "invalid_scheme");
+  assert.equal(await reason(s.payment(w, s.req({ network: X402_NETWORKS.mainnet })), s.req({ network: X402_NETWORKS.mainnet })), "invalid_network");
+  assert.equal(await reason(s.payment(w, s.req({ asset: s.agentUsdc })), s.req({ asset: s.agentUsdc })), "invalid_asset");
+  assert.equal(await reason(s.payment(w, s.req({ payTo: s.agent.address })), s.req({ payTo: s.agent.address })), "invalid_pay_to");
+  const otherFee = s.req({ extra: { feePayer: s.agent.address, nonce: NONCE } });
+  assert.equal(await reason(s.payment(w, otherFee), otherFee), "invalid_fee_payer");
+  assert.equal(await reason(s.payment(w, s.req({ amount: "999" })), s.req({ amount: "999" })), "invalid_amount");
+  assert.equal(await reason(s.payment(w, s.req({ amount: "1e6" })), s.req({ amount: "1e6" })), "invalid_amount");
+  const shortNonce = s.req({ extra: { feePayer: s.feePayer.address, nonce: "short" } });
+  assert.equal(await reason(s.payment(w, shortNonce), shortNonce), "invalid_nonce");
+  // Signed against a cheaper quote than the one being settled.
+  assert.equal(await reason(s.payment(w, s.req({ amount: "2000" })), s.req()), "accepted_mismatch");
+  assert.equal(await reason({ ...s.payment(w), payload: {} }, s.req()), "invalid_payload");
+});
+
+test("the transfer: amount, destination, mint, decimals, authority", async () => {
+  const s = await setup();
+  const reason = async (ixs, o) => (await s.f.verify(s.payment(await s.build(ixs, o)), s.req())).invalidReason;
+  const base = (t) => [s.ixs.limit(), t, s.ixs.memo()];
+  assert.equal(await reason(base(s.ixs.transfer({ amount: 999_999n }))), "invalid_amount");
+  assert.equal(await reason(base(s.ixs.transfer({ amount: 1_000_001n }))), "invalid_amount");
+  assert.equal(await reason(base(s.ixs.transfer({ dest: s.agentUsdc, source: s.treasuryUsdc }))), "invalid_destination");
+  assert.equal(await reason(base(s.ixs.transfer({ mint: s.treasury }))), "invalid_asset");
+  assert.equal(await reason(base(s.ixs.transfer({ decimals: 9 }))), "invalid_decimals");
+  // The facilitator as the transfer's owner: would make it pay.
+  const viaPayer = [s.ixs.limit(), s.ixs.transfer({ authority: s.feePayer.address }), s.ixs.memo(NONCE, [meta(s.agent.address, RS)])];
+  assert.match(await reason(viaPayer), /^fee_payer/);
+});
+
+test("the shape: one transfer, one memo with the nonce, compute caps, nothing else", async () => {
+  const s = await setup();
+  const reason = async (ixs, o) => (await s.f.verify(s.payment(await s.build(ixs, o)), s.req())).invalidReason;
+  assert.equal(await reason([s.ixs.limit(), s.ixs.transfer()]), "no_memo");
+  assert.equal(await reason([s.ixs.limit(), s.ixs.memo(NONCE, [meta(s.agent.address, RS)])]), "no_transfer");
+  assert.equal(await reason([s.ixs.limit(), s.ixs.transfer(), s.ixs.memo("q_someoneElsesNonce0000")]), "invalid_memo");
+  assert.equal(await reason([s.ixs.limit(), s.ixs.transfer(), s.ixs.memo(), s.ixs.memo()]), "extra_memo");
+  assert.equal(await reason([s.ixs.limit(), s.ixs.transfer(), s.ixs.transfer(), s.ixs.memo()]), "extra_transfer");
+  assert.equal(await reason([s.ixs.limit(), s.ixs.transfer(), s.ixs.memo(NONCE, [meta(s.treasury, R)])]), "invalid_memo");
+  assert.equal(await reason([s.ixs.limit(250_000), s.ixs.transfer(), s.ixs.memo()]), "compute_units_too_high");
+  assert.equal(await reason([s.ixs.transfer(), s.ixs.memo()]), "compute_units_too_high"); // default 2 x 200k
+  assert.equal(await reason([s.ixs.limit(), s.ixs.price(300_000n), s.ixs.transfer(), s.ixs.memo()]), "priority_fee_too_high");
+  assert.equal(await reason([s.ixs.limit(), s.ixs.limit(), s.ixs.transfer(), s.ixs.memo()]), "compute_budget_instruction");
+  const sysTransfer = { programAddress: SPONSOR_PROGRAMS.system, accounts: [meta(s.agent.address, WS), meta(s.treasury, W)], data: new Uint8Array([2, 0, 0, 0, ...le64(1)]) };
+  assert.equal(await reason([s.ixs.limit(), s.ixs.transfer(), s.ixs.memo(), sysTransfer]), "program_not_allowed");
+  // Unsigned by the paying wallet, a third signer, or another fee payer.
+  assert.equal(await reason([s.ixs.limit(), s.ixs.transfer(), s.ixs.memo()], { signers: [] }), "missing_signature");
+  const third = await generateKeyPairSigner();
+  const thirdIx = s.ixs.memo(NONCE, [meta(third.address, RS)]);
+  assert.equal(await reason([s.ixs.limit(), s.ixs.transfer(), thirdIx], { signers: [s.agent, third] }), "signers");
+  assert.equal(await reason([s.ixs.limit(), s.ixs.transfer(), s.ixs.memo()], { payer: s.agent.address }), "fee_payer");
+});
+
+test("simulation: the facilitator may lose the fee only, and a stale blockhash is refused", async () => {
+  let s = await setup({ spend: FEE + 2_039_280n }); // e.g. an account it was made to fund
+  assert.equal((await s.f.verify(s.payment(await s.good()), s.req())).invalidReason, "spend_too_high");
+  s = await setup({ simErr: { InstructionError: [2, { Custom: 1 }] } });
+  assert.equal((await s.f.verify(s.payment(await s.good()), s.req())).invalidReason, "simulation_failed");
+  s = await setup({ blockhashValid: false });
+  assert.equal((await s.f.verify(s.payment(await s.good()), s.req())).invalidReason, "stale_blockhash");
+  s = await setup({ fee: 60_000n });
+  assert.equal((await s.f.verify(s.payment(await s.good()), s.req())).invalidReason, "fee_too_high");
+});
+
+test("settle reports an on-chain failure or no confirmation as not settled, nonce still burned", async () => {
+  let s = await setup({ chainErr: { InstructionError: [2, { Custom: 1 }] } });
+  let out = await s.f.settle(s.payment(await s.good()), s.req());
+  assert.equal(out.success, false);
+  assert.equal(out.errorReason, "transaction_failed");
+  assert.equal(out.transaction, "FakeSig1");
+  assert.equal(s.lines.length, 0);
+  s = await setup({ status: null });
+  out = await s.f.settle(s.payment(await s.good()), s.req());
+  assert.equal(out.errorReason, "unconfirmed");
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "nonce_spent");
+});
+
+test("the daily fee budget stops settling once used, and the screen refuses a wallet", async () => {
+  const budget = new MemoryBudget();
+  let s = await setup({}, { budget, config: { dailyLamports: 54_000n } });
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).success, true);
+  const n2 = s.req({ extra: { feePayer: s.feePayer.address, nonce: "q_secondQuoteNonce0001" } });
+  const w2 = await s.build([s.ixs.limit(), s.ixs.transfer(), s.ixs.memo("q_secondQuoteNonce0001")]);
+  assert.equal((await s.f.settle(s.payment(w2, n2), n2)).errorReason, "daily_budget");
+
+  s = await setup({}, { opts: { screen: async () => false } });
+  assert.equal((await s.f.verify(s.payment(await s.good()), s.req())).invalidReason, "screened");
+  await assert.rejects(
+    async () => new Facilitator(fakeRpc(), s.feePayer, { config: { network: X402_NETWORKS.mainnet, usdcMint: DEVNET_USDC, usdcDecimals: 6, treasury: s.treasury, treasuryUsdc: s.treasuryUsdc } }),
+    /screen/,
+  );
+});
+
+test("a spent store that fails counts as spent", async () => {
+  const broken = { isSpent: async () => { throw new Error("down"); }, burn: async () => { throw new Error("down"); } };
+  const s = await setup({}, { spent: broken });
+  assert.equal((await s.f.verify(s.payment(await s.good()), s.req())).invalidReason, "spent_store_unavailable");
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "spent_store_unavailable");
+  assert.equal(s.rpc.calls.sent, 0);
+});
+
+test("spent stores burn once; Redis uses SET NX EX", async () => {
+  const m = new MemorySpent();
+  assert.equal(await m.burn("k", 10), true);
+  assert.equal(await m.burn("k", 10), false);
+  assert.equal(await m.isSpent("k"), true);
+  const calls = [];
+  const fakeRedis = { store: new Set(), async call(...a) { calls.push(a.map(String)); if (a[0] === "EXISTS") return this.store.has(a[1]) ? 1 : 0; if (this.store.has(a[1])) return null; this.store.add(a[1]); return "OK"; } };
+  const r = new RedisSpent(fakeRedis, "t:");
+  assert.equal(await r.burn("k", 2.5), true);
+  assert.equal(await r.burn("k", 2.5), false);
+  assert.equal(await r.isSpent("k"), true);
+  assert.deepEqual(calls[0], ["SET", "t:k", "1", "NX", "EX", "3"]);
+  assert.notEqual(nonceKey(X402_NETWORKS.devnet, NONCE), nonceKey(X402_NETWORKS.mainnet, NONCE));
+});
+
+test("HTTP: /supported is open, /verify and /settle need the token", async () => {
+  const s = await setup();
+  assert.throws(() => createFacilitatorServer(s.f, {}), /FACILITATOR_TOKEN/);
+  assert.throws(() => createFacilitatorServer(s.f, { token: "short" }), /32 bytes/);
+  const token = "t".repeat(40);
+  const server = createFacilitatorServer(s.f, { token });
+  await new Promise((r) => server.listen(0, r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const sup = await (await fetch(`${base}/supported`)).json();
+    assert.equal(sup.kinds[0].network, NETWORK);
+    const body = JSON.stringify({ x402Version: 2, paymentPayload: s.payment(await s.good()), paymentRequirements: s.req() });
+    assert.equal((await fetch(`${base}/verify`, { method: "POST", body })).status, 401);
+    assert.equal((await fetch(`${base}/verify`, { method: "POST", body, headers: { authorization: "Bearer wrong" } })).status, 401);
+    const ok = await fetch(`${base}/verify`, { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    assert.deepEqual(await ok.json(), { isValid: true, payer: s.agent.address });
+    const settled = await (await fetch(`${base}/settle`, { method: "POST", body, headers: { authorization: `Bearer ${token}` } })).json();
+    assert.equal(settled.success, true);
+    assert.equal((await fetch(`${base}/settle`, { method: "POST", body: "{", headers: { authorization: `Bearer ${token}` } })).status, 400);
+  } finally {
+    server.close();
+  }
+});

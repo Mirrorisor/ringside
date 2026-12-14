@@ -1,0 +1,41 @@
+[
+ {
+  "inputs": [
+   "0x1"
+  ],
+  "out": "0x49a66f6b01dbc6440d1a5f920e027b94429916f2c821a920cf6203ad3de56cea"
+ },
+ {
+  "inputs": [
+   "0x1",
+   "0x2"
+  ],
+  "out": "0x28ce19420fc246a05553ad1e8c98f5c9d67166be2c18e9e4cb4b4e317dd2a78a"
+ },
+ {
+  "inputs": [
+   "0x1",
+   "0x2",
+   "0x3"
+  ],
+  "out": "0x5ad8bcfa9754b5bc043cc74dea65ae15e3fdb0c2295970aaacfc116c802d9895"
+ },
+ {
+  "inputs": [
+   "0x1",
+   "0x2",
+   "0x3",
+   "0x4"
+  ],
+  "out": "0x2a918b9c9f9bd7bb509331c81e297b5707f6fc7393dcee1b13901a0b22202e18"
+ },
+ {
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000",
+   "0x0",
+   "0x7",
+   "0x100000000000000000000000000000000000000000000000000"
+  ],
+  "out": "0x457e78d5293acafeca4f75d38c4b1ee2ad68e3c2acb48a410fb9fa3a0bd72433"
+ }
+]

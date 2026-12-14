@@ -21,6 +21,10 @@ your entry, or see your size while the trade is live.
 | Side, size, leverage while open | owner only, plus the one wallet the owner chose to share it with, if any (off chain; see `client/src/zk/share.ts`) |
 | A refresh delegate's wallet (`ZkRefresher` entry), if the owner set one | everyone |
 | Side, size, leverage while open, if the owner hands the opening to a refresh delegate | owner and that delegate |
+| That a wallet has a keyring, and how many ways in of each kind (passkey, recovery code, wallet signature); a passkey envelope shows only a hash of its credential id | everyone |
+| Side, size, leverage while open, for anyone who gets one way in: a synced passkey, the recovery code, or the wallet's signature over the site's sign-in text. Moving funds still needs the owner wallet | owner and that person |
+| That an owner has a session key, its terms (markets, tier cap, opens, expiry) and the float left (`ZkSession` and its float account) | everyone |
+| Side, size, leverage of positions a session key opens or settles: the key holder makes their proofs | owner and the session key's holder |
 
 Not post-quantum: Groth16 rests on elliptic-curve pairings.
 
@@ -34,6 +38,8 @@ the `.zkey` and `.ptau` files are generated and gitignored. Before any mainnet d
 multi-party ceremony (a public phase 1 plus independent phase-2 contributors per circuit) and regenerate
 `vk.rs` and the fixtures. The program's `set_mark` only works in `devnet` builds (an Authority-priced test market).
 
+The ceremony rules are in `docs/zk-ceremony.md`.
+
 ## Tests
 
 ```
@@ -42,6 +48,42 @@ cd zk && npm ci && npm test
 
 `npm test` compiles the circuits itself (circom2 wasm via a shim) and checks the spec, the committed fixtures
 and verifying keys. It does not need the dev zkeys, so a fresh checkout is enough.
+
+## The proof curve
+
+`spec/curve.json` names the curve every circuit, key and proof here is built for (`bn254` or `bls12381`).
+`spec/curve.mjs` reads it and gives the circom prime, the snarkjs curve and both fields; `setup-dev.mjs`, the
+circuit tests and the fixture checks all take the curve from there, and `client/src/zk/curve.ts` must name the
+same curve (a client test checks). `test/curve.test.mjs` checks every comparison and range-check width in the
+circuits on both curves (the health inequality stays below 2^240; BN254's field is about 2^254, BLS12-381's about
+2^255). Changing the curve changes every commitment, position secret and key: settle or close live positions
+first, then regenerate everything below.
+
+The curve is **BLS12-381** (it was BN254 until the switch). The program verifies proofs with Solana's BLS12-381
+syscalls (SIMD-0388) in `programs/ringside_zk_perps/src/verify_bls.rs`; `verify.rs` re-exports it as `verify` and
+`ZkProof`. A proof on the wire is compressed (Zcash / IETF encoding): `a` = -A (48 bytes), `b` = B (96), `c` = C (48),
+192 bytes in all, the same size the payouts spec assumes. `spec/bls12381.mjs` (`proofToWire`, `vkToProgram`) and
+`client/src/zk/prove.ts` (`encodeProof`) write that encoding, and `scripts/export-vk.mjs` writes the keys as
+`BlsVerifyingKey` constants with uncompressed points. SIMD-0388 must be active on the cluster before this program
+is deployed there: `solana feature status b1sgUiJ3qu7hYm3tNDyyqZNQd6gLGJmJppnLNa93PCQ -u devnet`.
+
+### Poseidon on BLS12-381
+
+circomlib's Poseidon only has BN254 constants, so on BLS12-381 the circuits use `circuits/lib/poseidon_ref.circom`
+(Poseidon as its authors' reference writes it, 3 constraints per S-box: 300 constraints for 4 inputs, against
+circomlib's optimised ~240 on BN254) with `circuits/lib/poseidon_constants_bls12381.circom`. The JS spec is
+`spec/poseidon-ref.mjs` with `spec/poseidon-bls12381.json`, and the client has the same numbers in
+`client/src/zk/poseidon-bls12381.ts`. All three are written by `node scripts/make-poseidon.mjs` from
+`spec/poseidon-grain.mjs`, a port of the reference parameter scripts (Grain LFSR constants, Cauchy MDS matrix,
+round numbers): x^5, R_F = 8, R_P = 56, 57, 56, 60 for 1 to 4 inputs. `test/poseidon.test.mjs` checks that the
+port reproduces circomlib's BN254 constants exactly, that the BLS12-381 parameters give the authors' published
+test vectors (poseidonperm_x5_255_3 and _5), that the circom template equals the JS spec on both curves, and that
+the generated files and `spec/poseidon-bls12381-vectors.json` (shared with the client tests) are current.
+
+For the auditor: the reference script's quick MDS check (the minimal polynomial of M^i is irreducible for
+i = 1..2t) holds for the 3-input width only; for 1, 2 and 4 inputs the reference falls back to its algorithms 1-3
+(invariant subspace trails), which are not ported here. The matrices are the reference script's own (they give
+its test vectors), but an outside review of these parameters is still wanted before mainnet.
 
 ## Regenerating keys and fixtures
 
@@ -104,6 +146,59 @@ The delegate can only move the range: it cannot request a close, settle, or move
 needs the position's opening (`posSecret`, side, size, salt), which the owner hands over off chain; that tells the
 delegate the side and size. A new position later opened at the same address does not inherit an old delegate,
 because the entry is pinned to the commitment it was set for.
+
+## Session keys
+
+An owner can hand a short-lived key (an app tab, a bot) a float of USDC and caps, so it can trade without the owner
+wallet signing each step (`programs/ringside_zk_perps/src/session.rs`):
+
+- `create_session(session_key, markets, max_tier_index, max_opens, expiry_slot, float)` (owner signs) creates
+  `["zksess", owner, session_key]` and moves `float` into `["zksessfloat", session]`, a token account the session PDA owns.
+  1 to 4 distinct markets, at least one open, a float above zero, and an expiry within about 7 days (1,512,000 slots).
+- `request_open_session` (session key signs, pays the account's rent) runs exactly what `request_open` runs, for the
+  owner, but only on a listed market of the float's mint, at a tier index up to the cap, while opens are left and the
+  float can pay the tier. The tier moves from the float to the vault.
+- `refresh_session`, `request_close_session` and `settle_session` (session key signs) run exactly what `refresh`,
+  `request_close` and `settle` run, on any position whose owner is the session's owner. A settlement pays only into a
+  token account the owner owns, and the proof binds that account.
+- `revoke_session` (owner or session key signs, expired or not) returns the rest of the float to a token account the
+  owner owns, and all rent to the owner.
+
+Every position a session opens belongs to the owner, so fills, refunds, forfeits and claims work as for any other
+position, and refunds go to the owner, not the float. The session key never signs as the owner, so `lp_withdraw`,
+`close_account`, `set_refresher`, `clear_refresher` and the keyring instructions all refuse it. A leaked session key
+can lose at most the float (tests in `tests/tests/zk_session.rs`, including open and forfeit by the key itself). The
+tier cap is an index: `set_params` can change what a tier costs, but never past what is left in the float.
+
+## Keyring
+
+An owner can keep their private trading secret on chain, sealed, so a passkey, a recovery code or the wallet opens it
+on any device (`["zkkeyring", owner]`, see `programs/ringside_zk_perps/src/keyring.rs`; the formats are written and
+read by `client/src/zk/keyring.ts`). The program stores ciphertext only and never reads it. The owner signs every call:
+
+- `init_keyring(salt, secrets, envelopes)` creates it with a 32-byte salt, the 106-byte sealed secrets and 1 to 6
+  envelopes of 105 bytes; the owner pays rent for all six up front.
+- `put_keyring_envelope(envelope)` replaces the envelope with the same kind and id, or adds one (six at most).
+- `remove_keyring_envelope(kind, id)` removes one; the last envelope cannot be removed.
+- `set_keyring_secrets(expected_version, secrets)` replaces the sealed secrets under the same keyring key (a new root
+  secret, or dropping the previous one).
+- `rekey_keyring(expected_version, salt, secrets, envelopes)` replaces everything at once, for a new keyring key after
+  a device is lost or exposed.
+- `close_keyring()` deletes it and returns the rent.
+
+An envelope's first byte is its kind (1 passkey, 2 recovery code, 3 wallet signature) and the next 32 its id: the hash
+of the passkey's credential id, or zero for the other two kinds, so there is at most one recovery and one wallet
+envelope. `version` counts changes; the two calls that replace the secrets take the version the client read, so a tab
+working from an old copy cannot overwrite a newer root secret.
+
+The wallet-signature envelope is optional. Its key comes from the wallet's signature over a fixed Sign In With Solana
+text that names the site's host, the wallet, the program and the cluster, with no nonce or time
+(`client/src/zk/siws.ts`), so the same signature opens it at every unlock. Adding it needs two identical signatures that
+verify for the owner, so a wallet that signs differently each time is refused; unlocking needs one. It is the weaker
+way in: a wallet that checks SIWS domains (Phantom does) won't sign the text for another site, but on one that doesn't,
+a look-alike site can ask for the same signature. Moving the site to another host also stops it opening (the passkey and
+the recovery code still do). The page marks it as weaker and offers to remove it once a passkey works, which makes the
+wallet passkey-only.
 
 ## v1 simplifications (to revisit in Plan 3)
 

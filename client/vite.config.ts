@@ -1,6 +1,8 @@
 import { defineConfig, loadEnv, type Plugin } from "vite";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { addSri } from "./src/zk/page/sri";
 
 // Helius key stays on this machine: the dev server adds it to proxied requests,
 // so the browser only ever talks to /helius on this page's own address.
@@ -37,13 +39,46 @@ const pilotEntry = (): Plugin => ({
   name: "ringside-private-pilot-entry",
   apply: "build",
   configResolved(c) { outDir = resolve(c.root, c.build.outDir); },
-  closeBundle() { if (!pilotOn() && outDir) rmSync(resolve(outDir, "zk"), { recursive: true, force: true }); },
+  closeBundle() {
+    if (!pilotOn() && outDir) rmSync(resolve(outDir, "zk"), { recursive: true, force: true });
+    // Page hardening (passkey plan): the pilot page's own scripts and styles carry subresource integrity; another origin's script fails the build.
+    const page = resolve(outDir, "private.html");
+    if (pilotOn() && outDir && existsSync(page)) writeFileSync(page, addSri(readFileSync(page, "utf8"), (u) => readFileSync(resolve(outDir, u.replace(/^\.?\//, "")))));
+  },
 });
-const inputs = (): Record<string, string> => ({ main: resolve(__dirname, "app/index.html"), ...(pilotOn() ? { private: resolve(__dirname, "app/private.html") } : {}) });
+// The passkey spike (passkey plan PR 0, app/passkey-spike.html) is a throwaway test page, built ONLY when VITE_PASSKEY_SPIKE is on, and then
+// ALONE: that build holds the spike page and nothing else, for its own folder on the server (docs/superpowers/specs/2026-12-14-passkey-spike.md).
+// VITE_PASSKEY_SPIKE_RP_ID overrides its passkey domain (ringsideperps.com) for a local test. No other build ever includes it.
+const spikeOn = () => flagOn("VITE_PASSKEY_SPIKE");
+const inputs = (): Record<string, string> => spikeOn()
+  ? { "passkey-spike": resolve(__dirname, "app/passkey-spike.html") }
+  : { main: resolve(__dirname, "app/index.html"), ...(pilotOn() ? { private: resolve(__dirname, "app/private.html") } : {}) };
+
+// Subresource integrity on the spike page's own script (attack review: page hardening), so a changed file on the server doesn't run.
+const spikeIntegrity = (): Plugin => ({
+  name: "ringside-passkey-spike-integrity",
+  apply: "build",
+  enforce: "post",
+  generateBundle(_o, bundle) {
+    if (!spikeOn()) return;
+    for (const html of Object.values(bundle)) {
+      if (html.type !== "asset" || !html.fileName.endsWith(".html")) continue;
+      let text = String(html.source);
+      for (const chunk of Object.values(bundle)) {
+        if (chunk.type !== "chunk") continue;
+        const sri = "sha384-" + createHash("sha384").update(chunk.code).digest("base64");
+        text = text.replace(`/${chunk.fileName}"`, `/${chunk.fileName}" integrity="${sri}"`);
+      }
+      html.source = text;
+    }
+  },
+});
 
 export default defineConfig({
-  plugins: [paperOnlyEntry(), pilotEntry()],
+  plugins: [paperOnlyEntry(), pilotEntry(), spikeIntegrity()],
   root: "app",
+  // The spike's files are served under /passkey-spike/ (deploy/Caddyfile), apart from the app's /assets.
+  base: spikeOn() ? "/passkey-spike/" : "/",
   // WALLET_DEPS: a separate npm install (dir holding node_modules/) used when @solana-mobile/wallet-standard-mobile or lightweight-charts is not in client/node_modules.
   resolve: { preserveSymlinks: true, alias: process.env.WALLET_DEPS ? {
     "@solana-mobile/wallet-standard-mobile": `${process.env.WALLET_DEPS}/node_modules/@solana-mobile/wallet-standard-mobile/lib/esm/index.browser.js`,

@@ -2,6 +2,8 @@
 
 A devnet-only pilot of private positions (`programs/ringside_zk_perps`, client in `client/src/zk` and `client/app/private`). Eight markets (Part 3): SOL, BTC and ETH, whose marks are Hyperliquid mid prices, and five memecoins, whose marks are the paper app's TWAP of mainnet pools; every mark is posted by Ringside's bot (authority-set). Nothing here touches mainnet, the paper app's defaults, or real money.
 
+Proofs are BLS12-381 from the BLS12-381 switch on. To move an already deployed BN254 pilot, follow `docs/zk-bls12381-cutover.md` first.
+
 **Hard rules**
 
 - Never put a seed phrase or private key in a doc, a command line, a chat, git, or a Docker image. Keypairs are files outside the repo; commands only ever name their paths.
@@ -71,8 +73,11 @@ Put `$ID` in these places in the repo (`git checkout -b zk-devnet-deploy` first)
 
 ```bash
 cd <repo>
-anchor build -p ringside_zk_perps -- --features devnet
+anchor build -p ringside_zk_perps --tools-version v1.57 -- --features devnet
+readelf -h target/deploy/ringside_zk_perps.so | grep Flags    # must say 0x3 (SBPFv3)
 ```
+
+This needs Agave 4.3.0+ and anchor-cli 0.31.3 (see HARDENING.md, "Toolchain"). Devnet refuses to deploy or upgrade a program that is not SBPFv3; an older toolchain builds the old format and step 4 then fails with "Detected sbpf_version required by the executable which are not enabled". If that happens, `solana program close --buffers --keypair ~/zk-devnet/deploy-wallet.json --url devnet` gets back the SOL the failed attempt left in a buffer.
 
 Only a `--features devnet` build can use the Authority price source (`set_mark`); a mainnet build refuses it in `validate_params`.
 
@@ -454,8 +459,9 @@ cd ~/ringside-zk/client && ZK_LOCALNET_SO=<path to the v0 build .so> npm run tes
 ## Known limitations of the pilot
 
 - **The pilot shares the app's origin.** The page (snarkjs, circomlibjs and Anchor in its bundle) runs on the paper app's origin (`https://<app domain>/private`), so a compromised pilot dependency could read the paper app's browser storage and session on that origin. Acceptable for a short devnet pilot; a separate subdomain would remove the exposure and is the better setup before anything bigger. Caddy sends the pilot its own stricter CSP on its paths only.
-- **The sign-in message is static.** Your private keys come from your wallet's signature over one fixed message (no domain in it, no rotation counter), so anyone who tricks you into signing that exact text on another site gets the keys for every position of that wallet on this program, past and future, and there is no way to rotate them. The wallet shows the requesting site, so check it. **Use a fresh wallet for the pilot**, never a wallet that holds anything else.
-- **Wallets that sign differently each time cannot be used.** The page asks the wallet to sign twice at sign-in and refuses to enable private trading if the two signatures differ (some threshold and embedded wallets do this), because the keys would change at every sign-in. Use Phantom, Backpack or Solflare.
+- **The sign-in message is static.** Your private keys come from your wallet's signature over one fixed message (no domain in it, no rotation counter), so anyone who tricks you into signing that exact text on another site gets the keys for every position of that wallet on this program, past and future, and there is no way to rotate them. The wallet shows the requesting site, so check it. **Use a fresh wallet for the pilot**, never a wallet that holds anything else. This is the wallet sign-in; where the passkey card is on (the page served from ringsideperps.com or a subdomain such as app.ringsideperps.com, the passkey domain; `VITE_ZK_PASSKEY_RP_ID=off` turns it off), a new wallet can use a passkey and a recovery code instead, and the optional wallet way in on the keyring signs a Sign In With Solana text that names the site, which Phantom refuses to sign for another site (Backpack and Solflare are not checked yet).
+- **Only Ringside's own code may be served on ringsideperps.com or any subdomain of it.** Passkeys belong to the root domain, so any page there can ask a user's passkey for the secret that opens their keyring. A subdomain pointed at another host or builder, or a third-party script on any of these pages, would be inside that trust.
+- **Wallets that sign differently each time cannot be used.** The page asks the wallet to sign twice at sign-in and refuses to enable private trading if the two signatures differ (some threshold and embedded wallets do this), because the keys would change at every sign-in. Use Phantom, Backpack or Solflare. With the passkey card on, such a wallet with no positions yet is pointed to passkey set-up instead, which doesn't need the wallet to sign the same way twice; it still can't add the wallet signature as a way in.
 - Public positions are permanent, and once public anyone can compute the PnL, including after close. The "Show PnL" toggle only controls whether Ringside displays it.
 - **Memecoin marks are movable and admin-controlled (Part 3).** A memecoin market's mark is the paper app's TWAP of mainnet pool prices, posted on chain by Ringside's bot with the authority key, so the admin controls it and it is not an oracle. Anyone willing to spend real money in a thin mainnet pool can move the underlying price, and with it the mark (up to 15% per TWAP window, more if sustained). Paper-app trades do not move it. On devnet only test USDC is at stake; this is not acceptable for real money.
 - **The faucet makes Sybil wallets cheap (Part 3).** Any number of fresh wallets can claim, one claim each per day. The caps (2 per IP per day, with an IPv6 address counted by its /64, and 50 claims per day overall) bound the damage, not prevent it.

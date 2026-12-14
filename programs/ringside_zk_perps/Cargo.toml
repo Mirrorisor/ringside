@@ -21,11 +21,19 @@ test-hooks = []
 idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
 
 [dependencies]
-anchor-lang = { version = "=0.31.1", features = ["init-if-needed"] }
-anchor-spl = "=0.31.1"
+anchor-lang = { version = "=0.31.3", features = ["init-if-needed"] }
+anchor-spl = "=0.31.3"
 # Only to read a perps `Market` account as a price source.
 ringside_perps = { path = "../ringside_perps", features = ["no-entrypoint"] }
-groth16-solana = "=0.3.1"
+# Only to read the curve behind a perps market (the launch fill rule, `check_fill_price`).
+ringside_launch = { path = "../ringside_launch", features = ["no-entrypoint"] }
+
+# BLS12-381 Groth16 (verify_bls.rs): Solana's BLS12-381 syscalls on chain, their native implementation in tests.
+[target.'cfg(target_os = "solana")'.dependencies]
+solana-define-syscall = "=5.4.0"
+
+[target.'cfg(not(target_os = "solana"))'.dependencies]
+solana-bls12-381-syscall = "=0.1.1"
 
 [dev-dependencies]
 serde_json = "1"

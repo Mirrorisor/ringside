@@ -113,7 +113,7 @@ async fn verify_accepts_open_long_ok_and_rejects_it_with_one_public_input_change
         }
         // a different circuit's key refuses it too (wrong length), and a tampered proof fails
         let mut bad_proof = proof;
-        bad_proof.c[63] ^= 1;
+        bad_proof.c[47] ^= 1;
         env.warp(1).await;
         let ix = env.check_proof_ix(kind, bad_proof, inputs.clone());
         let e = env.send(&[ix], &[]).await.unwrap_err();
@@ -171,7 +171,7 @@ async fn lp_withdraw_below_reserve_fails() {
 }
 
 /// Runs the real SBF build (with `test-hooks`) and records the compute units one `verify` uses.
-/// Build first: `cargo build-sbf --manifest-path programs/ringside_zk_perps/Cargo.toml --features test-hooks --sbf-out-dir /tmp/zk-sbf-test`
+/// Build first: `cargo build-sbf --arch v3 --tools-version v1.57 --manifest-path programs/ringside_zk_perps/Cargo.toml --features test-hooks --sbf-out-dir /tmp/zk-sbf-test`
 /// (or set `ZK_SBF_DIR`). Skipped when the .so is missing.
 #[tokio::test]
 async fn verify_cu_on_sbf() {

@@ -9,6 +9,7 @@
  *   GET  /creator/:wallet?limit=20   launch history: coins launched / dead within 24h / graduated, recent coins
  *   GET  /leaderboard?window=7d&by=pnl&limit=50
  *   GET  /health
+ *   GET  /zk/skew, /zk/skew/:market   private book: daily realised skew once k positions settled (when enabled)
  *
  * Read endpoints are rate limited per client IP (in memory, fixed window;
  * IPv6 clients are keyed by their /64) and /leaderboard and /token flags
@@ -16,15 +17,18 @@
  * `requestTimeoutMs` are cut off by the HTTP server.
  */
 import { createHash, timingSafeEqual } from "node:crypto";
+import { AGENT_PATHS, llmsTxt, openApi, type AgentMarketSource } from "./agent-api.js";
+import { b64json, readPaymentHeader, type PaidReads } from "./agent-paid.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { bundles, holderBalances, insiders, snipers, topHolderConcentration } from "./flags.js";
 import { DEFAULT_CREATOR_COINS, MAX_CREATOR_COINS } from "./creators.js";
-import { DEFAULT_PARSERS, isAddress, normalizeTransaction, parseNormalizedTransaction, type ProgramParser } from "./helius.js";
+import { DEFAULT_PARSERS, isAddress, normalizeTransaction, parseNormalizedTransaction, RINGSIDE_LAUNCH_BATCH_SOURCE, type ProgramParser } from "./helius.js";
 import type { SignerQueue } from "./signers.js";
 import { isIP } from "node:net";
 import { isMetric, isWindow, walletStats, WINDOWS } from "./stats.js";
 import type { Store } from "./store.js";
 import type { HeliusEnhancedTransaction, ParsedTx } from "./types.js";
+import { decodeZkTx, type ZkBook, type zkIxTable } from "./zk-book.js";
 
 export const MAX_BODY_BYTES = 5 * 1024 * 1024;
 export const MAX_TXS_PER_WEBHOOK = 1_000;
@@ -66,6 +70,14 @@ export interface IndexerOptions {
   leaderboardMinTrades?: number;
   /** Background signer lookup for third-party-gas trades; without it such trades yield no trade. */
   signerQueue?: SignerQueue;
+  /** Agent read API (agent access PR 3): public zk market data, under the same per-IP limit. */
+  agentMarkets?: AgentMarketSource;
+  /** Public base URL used in llms.txt and the OpenAPI file. */
+  publicUrl?: string;
+  /** Paid agent reads over the free limit (agent access PR 5). Without it, over the limit is a plain 429. */
+  paidReads?: PaidReads;
+  /** Private book for ringside_zk_perps (risk total plan, R PR1): decodes its instructions and serves /zk/skew. */
+  zkBook?: { book: ZkBook; programId: string; table: ReturnType<typeof zkIxTable> };
 }
 
 class HttpError extends Error {
@@ -192,8 +204,10 @@ export function createIndexerServer(opts: IndexerOptions): Server {
     let ingested = 0, duplicates = 0, skipped = 0, trades = 0;
     const batch: ParsedTx[] = [];
     const normalised: HeliusEnhancedTransaction[] = [];
+    let zkEvents = 0;
     for (const tx of payload) {
       const norm = normalizeTransaction(tx);
+      if (opts.zkBook && norm) zkEvents += opts.zkBook.book.add(decodeZkTx(norm, opts.zkBook.programId, opts.zkBook.table));
       const parsed = parseNormalizedTransaction(norm, parsers, parseOpts);
       if (parsed) { batch.push(parsed); normalised.push(norm!); }
       else skipped++;
@@ -206,8 +220,9 @@ export function createIndexerServer(opts: IndexerOptions): Server {
         if (opts.signerQueue && batch[i].trades.length === 0 && opts.signerQueue.consider(normalised[i])) queued++;
       } else duplicates++;
     });
-    if (opts.signerQueue) return send(res, 200, { received: payload.length, ingested, duplicates, skipped, trades, queued });
-    send(res, 200, { received: payload.length, ingested, duplicates, skipped, trades });
+    const zk = opts.zkBook ? { zkEvents } : {};
+    if (opts.signerQueue) return send(res, 200, { received: payload.length, ingested, duplicates, skipped, trades, queued, ...zk });
+    send(res, 200, { received: payload.length, ingested, duplicates, skipped, trades, ...zk });
   }
 
   function feed(q: URLSearchParams) {
@@ -228,14 +243,20 @@ export function createIndexerServer(opts: IndexerOptions): Server {
     const launch = store.launch(mint);
     const creator = launch?.creator;
     const creatorStats = creator ? store.creatorStats(creator, now()) : null;
+    const market = trades.filter((t) => t.source !== RINGSIDE_LAUNCH_BATCH_SOURCE);
     return {
       mint,
       trades: trades.length,
       creator: creator ?? null,
+      openingWindowSlots: launch?.windowSlots ?? null,
       creatorStats,
       flags: creatorStats?.serialRugger ? ["serial_rugger"] : [],
-      snipers: snipers(trades, launch?.slot, creator),
-      bundles: bundles(trades),
+      // An opening batch is one price for everyone who deposited in the window, so being early in it
+      // is not sniping and depositing in the same slot is not bundling: both flags look only at the
+      // open market. With a window the market opens at the cross, which is not indexed, so the snipe
+      // clock starts at the first open-market trade.
+      snipers: snipers(market, launch?.windowSlots ? undefined : launch?.slot, creator),
+      bundles: bundles(market),
       insiders: creator ? insiders(creator, trades, store.transfersToBuyers(creator, mint)) : null,
       concentration: topHolderConcentration(holderBalances(trades)),
     };
@@ -270,7 +291,32 @@ export function createIndexerServer(opts: IndexerOptions): Server {
     if (req.method !== "GET") throw new HttpError(405, "method not allowed");
     if (path === "/health") return send(res, 200, opts.signerQueue ? { ok: true, signerQueue: opts.signerQueue.stats() } : { ok: true });
     const wait = rl?.take(ipOf(req)) ?? 0;
-    if (wait) return send(res, 429, { error: "rate limited" }, { "retry-after": String(wait) });
+    const agentData = !!opts.agentMarkets && (path === AGENT_PATHS.markets || /^\/agent\/markets\/\d{1,10}$/.test(path));
+    const paid: Record<string, string> = {};
+    if (wait && agentData && opts.paidReads) {
+      const payment = readPaymentHeader(req);
+      if (payment === null) return send(res, 400, { error: "bad_payment_header", message: "PAYMENT-SIGNATURE must be base64 JSON." });
+      const one = /^\/agent\/markets\/(\d{1,10})$/.exec(path);
+      if (one && !(await opts.agentMarkets!.markets()).some((x) => x.id === Number(one[1]))) throw new HttpError(404, "no such market");
+      const r = await opts.paidReads.charge(path, payment);
+      if (!r.ok) {
+        const h: Record<string, string> = { "retry-after": String(wait) };
+        if (r.status === 402) h["payment-required"] = b64json(r.paymentRequired);
+        return send(res, r.status, r.status === 402 ? { ...r.body, ...r.paymentRequired } : r.body, h);
+      }
+      paid["payment-response"] = b64json(r.paymentResponse);
+    } else if (wait) return send(res, 429, { error: "rate limited" }, { "retry-after": String(wait) });
+    if (opts.agentMarkets) {
+      if (path === AGENT_PATHS.llms) { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end(llmsTxt(opts.publicUrl, opts.paidReads?.config.price)); }
+      if (path === AGENT_PATHS.openapi) return send(res, 200, openApi(opts.publicUrl));
+      if (path === AGENT_PATHS.markets) return send(res, 200, { markets: await opts.agentMarkets.markets() }, paid);
+      const am = /^\/agent\/markets\/(\d{1,10})$/.exec(path);
+      if (am) {
+        const one = (await opts.agentMarkets.markets()).find((x) => x.id === Number(am[1]));
+        if (!one) throw new HttpError(404, "no such market");
+        return send(res, 200, one, paid);
+      }
+    }
     if (path === "/feed") return send(res, 200, feed(url.searchParams));
     if (path === "/leaderboard") return send(res, 200, leaderboard(url.searchParams));
     let m = /^\/wallet\/([^/]+)$/.exec(path);
@@ -283,6 +329,13 @@ export function createIndexerServer(opts: IndexerOptions): Server {
       if (!isAddress(m[1])) throw new HttpError(400, "invalid wallet address");
       return send(res, 200, creatorHistory(m[1], url.searchParams));
     }
+    m = /^\/zk\/skew\/([^/]+)$/.exec(path);
+    if (m && opts.zkBook) {
+      if (!isAddress(m[1])) throw new HttpError(400, "invalid market address");
+      const book = opts.zkBook.book;
+      return send(res, 200, cache.get(`zkskew|${m[1]}`, () => ({ market: m![1], k: book.k, days: book.skew(m![1]), activity: book.activity(m![1]) })));
+    }
+    if (path === "/zk/skew" && opts.zkBook) return send(res, 200, cache.get("zkskew", () => ({ k: opts.zkBook!.book.k, markets: opts.zkBook!.book.markets() })));
     m = /^\/token\/([^/]+)\/flags$/.exec(path);
     if (m) {
       if (!isAddress(m[1])) throw new HttpError(400, "invalid mint address");

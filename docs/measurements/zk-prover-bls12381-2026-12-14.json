@@ -1,0 +1,48 @@
+{
+  "curve": "bls12381",
+  "when": "2026-12-14T05:40:56.354Z",
+  "node": "v22.23.5",
+  "cpus": 4,
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "results": [
+    {
+      "circuit": "open",
+      "runsMs": [
+        397,
+        423,
+        432,
+        420,
+        418
+      ],
+      "medianMs": 420,
+      "zkeyBytes": 4528361,
+      "wasmBytes": 160392
+    },
+    {
+      "circuit": "refresh",
+      "runsMs": [
+        299,
+        274,
+        290,
+        288,
+        282
+      ],
+      "medianMs": 288,
+      "zkeyBytes": 2763969,
+      "wasmBytes": 146685
+    },
+    {
+      "circuit": "settle",
+      "runsMs": [
+        295,
+        268,
+        258,
+        260,
+        265
+      ],
+      "medianMs": 265,
+      "zkeyBytes": 2069301,
+      "wasmBytes": 142971
+    }
+  ]
+}

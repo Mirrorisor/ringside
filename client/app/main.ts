@@ -16,6 +16,11 @@ import { createPaperUi } from "./paper/ui";
 import { probePaper } from "./paper/api";
 import launchIdl from "../../target/idl/ringside_launch.json";
 import { feeView, type FeeInput } from "../src/creatorfees";
+import { OPENING_CROSSED, OPENING_NO_LIMIT_STEP, OPENING_WINDOW } from "../src/openingquote";
+import {
+  DEFAULT_WINDOW_SLOTS, LAUNCH_CAP_BPS, LIMIT_OPTIONS, MIN_DEPOSIT_LAMPORTS, countdown, limitText, multipleText, openingPanel, priceText, solText, tokenText,
+  type MyDeposit, type OpeningCurve, type OpeningPanel,
+} from "../src/openingview";
 import {
   DEFAULT_SLIPPAGE_BPS, GROSS_CAP_MULT, MAX_SLIPPAGE_BPS, acceptablePrice, buildClaimSettlementInstruction, buildOrderInstruction, decodeMarket, decodePosition, decodeVault, marketPda, netOfFees,
   oiCap, orderPda as perpsOrderPda, perpsCoders, poolFeeTotal, poolTwapObs, POOL_TWAP_SECONDS, positionPda as perpsPositionPda, slippageBpsFromPercent, tierParams, vaultPda,
@@ -181,8 +186,10 @@ const st: {
   pool: { addr: PublicKey; tokens: bigint; sol: bigint; obs: Buffer } | null; // tokens and sol are net of the pool's accrued fees
   /** Curves this wallet created, with each one's perp market (null when it has none). */
   mine: { curve: any; market: any | null }[];
+  /** This wallet's deposit in the selected launch's opening batch (null when it has none, or claimed it). */
+  myDeposit: MyDeposit | null;
 } = {
-  pool: null, mine: [],
+  pool: null, mine: [], myDeposit: null,
   curves: [], selected: null, global: null, vault: null, usdcMint: null, curve: null, market: null,
   positions: { 0: null, 1: null }, orders: { 0: false, 1: false }, slot: 0n, vaultUsdc: 0, walletSol: 0, traderSol: 0, traderUsdc: 0,
   walletTokens: 0, hist: [], mode: "perp", side: 0, busy: false,
@@ -351,18 +358,50 @@ async function loadPool(mint: PublicKey, marketData: Buffer | null) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Opening batch (docs/token-safety.md): deposits during the window, one price at the cross, then claims.
+// ---------------------------------------------------------------------------
+const depositPda = (mint: PublicKey, buyer: PublicKey) => pda([enc("open_dep"), mint.toBuffer(), buyer.toBuffer()], launch.programId);
+function decodeMyDeposit(info: { data: Buffer } | null | undefined): MyDeposit | null {
+  if (!info) return null;
+  const d = launch.coder.accounts.decode("openingDeposit", info.data);
+  return { lamports: big(d.lamports), claimed: !!d.claimed, limitStep: d.limitStep === undefined ? OPENING_NO_LIMIT_STEP : Number(d.limitStep) };
+}
+/** The curve's opening fields as bigints; a curve from before the upgrade reads as having no window. */
+function openingCurve(c: any): OpeningCurve {
+  return {
+    virtualSol: bn(c.virtualSol), virtualTokens: bn(c.virtualTokens), realTokens: bn(c.realTokens),
+    openingStatus: Number(c.openingStatus ?? 0), windowEndSlot: bn(c.windowEndSlot), batchCapTokens: bn(c.batchCapTokens),
+    batchGrossLamports: bn(c.batchGrossLamports), batchDepositors: bn(c.batchDepositors), batchTokensOut: bn(c.batchTokensOut),
+    batchSpentLamports: bn(c.batchSpentLamports),
+    batchStepLamports: Array.isArray(c.batchStepLamports) ? c.batchStepLamports.map(bn) : undefined,
+  };
+}
+const inWindow = (c: any) => Number(c?.openingStatus ?? 0) === OPENING_WINDOW;
+/** The limit step picked in the deposit form (no limit until one is picked). */
+function pickedLimitStep(): number {
+  const v = Number(($("oLimit") as HTMLSelectElement).value);
+  return Number.isInteger(v) ? v : OPENING_NO_LIMIT_STEP;
+}
+/** The deposit typed in, in lamports. */
+function typedLamports(): bigint {
+  const sol = parseFloat(($("oIn") as HTMLInputElement).value);
+  return Number.isFinite(sol) && sol > 0 ? BigInt(Math.floor(sol * LAMPORTS_PER_SOL)) : 0n;
+}
+
 /** Launchpad-only tick: the launch global config, the selected curve, the wallet's balances and the pool. No perps accounts. */
 async function tickSpot() {
   if (!st.global) st.global = await launch.account.global.fetch(GLOBAL);
   const mint = st.selected;
   const keys: PublicKey[] = [wallet.publicKey, trader.publicKey];
-  if (mint) keys.push(pda([enc("curve"), mint.toBuffer()], launch.programId), getAssociatedTokenAddressSync(mint, wallet.publicKey));
+  if (mint) keys.push(pda([enc("curve"), mint.toBuffer()], launch.programId), getAssociatedTokenAddressSync(mint, wallet.publicKey), depositPda(mint, wallet.publicKey));
   const [infos, slot] = await Promise.all([connection.getMultipleAccountsInfo(keys), connection.getSlot("confirmed")]);
   st.slot = BigInt(slot);
   st.walletSol = (infos[0]?.lamports ?? 0) / LAMPORTS_PER_SOL;
   if (mint) {
     st.curve = infos[2] ? launch.coder.accounts.decode("curve", infos[2].data) : null;
     st.walletTokens = tokenAmount(infos[3]?.data) / 1e6;
+    st.myDeposit = decodeMyDeposit(infos[4]);
     await loadPool(mint, null);
   }
   render();
@@ -380,7 +419,7 @@ async function tick() {
     curveKey = pda([enc("curve"), mint.toBuffer()], launch.programId);
     market = marketPda(perps.programId, mint);
     keys.push(curveKey, market, getAssociatedTokenAddressSync(mint, wallet.publicKey),
-      positionPda(market, 0), positionPda(market, 1), orderPda(market, 0), orderPda(market, 1));
+      positionPda(market, 0), positionPda(market, 1), orderPda(market, 0), orderPda(market, 1), depositPda(mint, wallet.publicKey));
   }
   const [infos, slot] = await Promise.all([connection.getMultipleAccountsInfo(keys), connection.getSlot("confirmed")]);
   st.slot = BigInt(slot);
@@ -398,7 +437,8 @@ async function tick() {
     i = 5;
   }
   if (mint) {
-    const [cI, mI, wtI, p0, p1, o0, o1] = infos.slice(i);
+    const [cI, mI, wtI, p0, p1, o0, o1, dI] = infos.slice(i);
+    st.myDeposit = decodeMyDeposit(dI);
     st.curve = cI ? launch.coder.accounts.decode("curve", cI.data) : null;
     st.market = mI ? decodeMarket(perpsCoder, mI.data) : null;
     st.walletTokens = tokenAmount(wtI?.data) / 1e6;
@@ -443,7 +483,7 @@ function renderMarkets() {
         const capText = PERPS ? usd(mcap) : `${(qToSolPerToken(spotQ(c)) * 1e9).toFixed(1)} SOL`;
         return `<button class="mk" data-mint="${esc(c.mint.toBase58())}" aria-current="${st.selected?.equals(c.mint) ?? false}">
           <div><b>${esc(c.name)}</b> <span class="muted">$${esc(c.symbol)}</span><div class="bar" style="margin-top:6px;width:120px"><i style="width:${sold}%"></i></div></div>
-          <div style="text-align:right"><b>${c.migrated ? "Raydium" : capText}</b><div class="muted">${c.migrated ? "graduated" : c.complete ? "graduating…" : PERPS ? "perps · tier 0" : "bonding curve"}</div></div></button>`;
+          <div style="text-align:right"><b>${c.migrated ? "Raydium" : capText}</b><div class="muted">${c.migrated ? "graduated" : c.complete ? "graduating…" : inWindow(c) ? "opening batch" : PERPS ? "perps · tier 0" : "bonding curve"}</div></div></button>`;
       }).join("")
     : `<span class="muted">No tokens yet. Launch the first one.</span>`);
 }
@@ -531,12 +571,70 @@ function render() {
     }
   }
   renderFees();
+  renderOpening();
   if (PERPS) { drawChart(); renderTicket(mk); renderPositions(mk); }
   $("sHeld").textContent = `${st.walletTokens.toLocaleString()} ${c.symbol}`;
   const sol = parseFloat(($("solIn") as HTMLInputElement).value) || 0;
   const [x, y] = c.migrated && st.pool ? [st.pool.sol, st.pool.tokens] : [big(c.virtualSol), big(c.virtualTokens)];
   const net = BigInt(Math.floor(sol * (c.migrated ? 0.9975 : 0.99) * LAMPORTS_PER_SOL));
   $("sOut").textContent = sol > 0 ? `${(Number(y - (x * y) / (x + net)) / 1e6).toLocaleString(undefined, { maximumFractionDigits: 0 })} ${c.symbol}` : "–";
+}
+
+/** The opening batch card: deposits and a countdown during the window, then the cross, then this wallet's claim. */
+function renderOpening() {
+  const c = st.curve;
+  const p: OpeningPanel = c && !c.migrated ? openingPanel(openingCurve(c), st.slot, st.myDeposit, typedLamports(), pickedLimitStep()) : { phase: "none" };
+  // A launch with a window opens its perp market only after the cross (the perps program refuses it before).
+  const needsMarket = PERPS && !!c && !st.market && Number(c.openingStatus ?? 0) === OPENING_CROSSED;
+  const card = $("openCard") as HTMLElement;
+  card.hidden = p.phase === "none" || (p.phase === "crossed" && !p.mine && !needsMarket);
+  for (const id of ["buy", "sell"]) {
+    const b = $(id) as HTMLButtonElement;
+    b.disabled = p.phase === "window";
+    b.title = p.phase === "window" ? "Trading opens when the opening window closes: deposit instead" : "";
+  }
+  if (card.hidden) return;
+  const row = (k: string, v: string) => `<div><span>${esc(k)}</span><span>${esc(v)}</span></div>`;
+  ($("oDepositBox") as HTMLElement).hidden = p.phase !== "window";
+  ($("oCross") as HTMLButtonElement).hidden = p.phase !== "due";
+  ($("oClaim") as HTMLButtonElement).hidden = !(p.phase === "crossed" && p.mine);
+  ($("oMarket") as HTMLButtonElement).hidden = !(p.phase === "crossed" && needsMarket);
+  for (const id of ["oDeposit", "oCross", "oClaim", "oMarket"]) ($(id) as HTMLButtonElement).disabled = st.busy;
+  if (p.phase === "window") {
+    const vsLaunch = (x: bigint) => `${priceText(x)} (${multipleText(x, p.launchLamportsPerMillion)} the launch price)`;
+    $("oHead").textContent = `Opening batch · closes in about ${p.countdown}`;
+    $("oNote").textContent = "Trading opens when the window closes. Every deposit buys at the same average price, never above the worst case below; whatever doesn't fill comes back as SOL.";
+    setHtml($("oRows"), [
+      row("Deposited so far", `${solText(p.total)} from ${p.depositors} wallet${p.depositors === 1n ? "" : "s"}`),
+      row("Average price if it closed now", p.lamportsPerMillion > 0n ? vsLaunch(p.lamportsPerMillion) : "–"),
+      row("Worst-case average", vsLaunch(p.worstLamportsPerMillion)),
+      ...(p.mine > 0n ? [row("Your deposit", solText(p.mine))] : []),
+    ].join(""));
+    const sel = $("oLimit") as HTMLSelectElement;
+    sel.disabled = p.limitLocked;
+    sel.title = p.limitLocked ? "Your later deposits keep the limit of your first" : "";
+    if (sel.value !== String(p.limitStep)) sel.value = String(p.limitStep);
+    const v = p.preview;
+    setHtml($("oPreview"), v ? [
+      row("You'd get if it closed now", `${tokenText(v.tokens)} ${c.symbol}`),
+      row("Refund then", solText(v.refund)),
+      ...(v.capBinds ? [row("Batch is past its cap", "more deposits shrink every fill")] : []),
+    ].join("") : "");
+  } else if (p.phase === "due") {
+    $("oHead").textContent = "Opening batch · window closed";
+    $("oNote").textContent = "The batch crosses on the next trade, or anyone can cross it now.";
+    setHtml($("oRows"), [
+      row("Deposited", `${solText(p.total)} from ${p.depositors} wallet${p.depositors === 1n ? "" : "s"}`),
+      ...(p.mine > 0n ? [row("Your deposit", solText(p.mine))] : []),
+    ].join(""));
+  } else if (p.phase === "crossed") {
+    $("oHead").textContent = "Opening batch · crossed";
+    $("oNote").textContent = p.mine ? "Your share is ready. The keeper pays claims too, so it may arrive by itself." : "";
+    setHtml($("oRows"), [
+      row("Batch average price", p.lamportsPerMillion > 0n ? priceText(p.lamportsPerMillion) : "–"),
+      ...(p.mine ? [row("Your tokens", `${tokenText(p.mine.tokens)} ${c.symbol}`), row("Your refund", solText(p.mine.refund))] : []),
+    ].join(""));
+  }
 }
 
 const imageCache = new Map<string, string>();
@@ -733,6 +831,7 @@ async function launchToken(e: Event) {
   e.preventDefault();
   const name = ($("lName") as HTMLInputElement).value.trim(), symbol = ($("lSym") as HTMLInputElement).value.trim().toUpperCase();
   const dev = parseFloat(($("lDev") as HTMLInputElement).value) || 0;
+  const windowSlots = Number(($("lWin") as HTMLSelectElement).value) || DEFAULT_WINDOW_SLOTS;
   const description = ($("lDesc") as HTMLTextAreaElement).value.trim();
   const file = ($("lImg") as HTMLInputElement).files?.[0];
   if (!name || !symbol) return;
@@ -752,7 +851,7 @@ async function launchToken(e: Event) {
     const mint = Keypair.generate();
     const curve = pda([enc("curve"), mint.publicKey.toBuffer()], launch.programId);
     const sig = await launch.methods
-      .createToken({ name, symbol, uri, devBuyLamports: new BN(Math.floor(dev * LAMPORTS_PER_SOL)) })
+      .createToken({ name, symbol, uri, devBuyLamports: new BN(Math.floor(dev * LAMPORTS_PER_SOL)), windowSlots: new BN(windowSlots), capBps: LAUNCH_CAP_BPS })
       .accountsPartial({
         creator: wallet.publicKey, global: GLOBAL, mint: mint.publicKey, curve,
         curveTokenVault: getAssociatedTokenAddressSync(mint.publicKey, curve, true),
@@ -762,8 +861,9 @@ async function launchToken(e: Event) {
         tokenProgram: TOKEN_PROGRAM_ID, associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
       })
       .signers([mint]).rpc();
-    log(`Launched $${symbol}`, sig);
-    if (PERPS) {
+    log(`Launched $${symbol}: deposits are open for about ${countdown(BigInt(windowSlots))}`, sig);
+    if (PERPS) log(`The $${symbol} perp market opens after the opening batch crosses.`);
+    if (PERPS && windowSlots === 0) {
       const sig2 = await perps.methods.createMarket()
         .accountsPartial({ payer: wallet.publicKey, curve, market: marketPda(perps.programId, mint.publicKey), systemProgram: SystemProgram.programId })
         .rpc();
@@ -831,6 +931,7 @@ async function raydiumSwap(mint: PublicKey, buying: boolean, amountIn: bigint) {
 async function buy() {
   const sol = parseFloat(($("solIn") as HTMLInputElement).value) || 0;
   if (!st.selected || sol <= 0) return;
+  if (inWindow(st.curve) && st.slot < bn(st.curve.windowEndSlot)) return log("This launch is in its opening window: deposit instead.");
   if (st.curve?.complete && !st.curve.migrated) return log("Sold out; buying reopens on Raydium in a moment.");
   if (st.curve?.migrated) {
     return guarded("Buy", async () => {
@@ -846,6 +947,7 @@ async function buy() {
 
 async function sellAll() {
   if (!st.selected || st.walletTokens <= 0) return;
+  if (inWindow(st.curve) && st.slot < bn(st.curve.windowEndSlot)) return log("This launch is in its opening window: trading opens when it closes.");
   if (st.curve?.complete && !st.curve.migrated) return log("Sold out; selling reopens on Raydium in a moment.");
   if (st.curve?.migrated) {
     return guarded("Sell", async () => {
@@ -856,6 +958,79 @@ async function sellAll() {
   await guarded("Sell", async () => {
     const sig = await launch.methods.sell(new BN(Math.floor(st.walletTokens * 1e6)), new BN(1)).accountsPartial(tradeAccounts(st.selected!)).rpc();
     log(`Sold ${st.walletTokens.toLocaleString()} tokens`, sig);
+  });
+}
+
+/** Adds the typed SOL to this wallet's deposit in the selected launch's opening batch. */
+async function depositOpen() {
+  const mint = st.selected, c = st.curve;
+  if (!mint || !c) return;
+  const lamports = typedLamports();
+  const min = MAINNET ? MIN_DEPOSIT_LAMPORTS.mainnet : MIN_DEPOSIT_LAMPORTS.devnet;
+  if (lamports < min) return log(`The smallest deposit is ${solText(min)}.`);
+  await guarded("Deposit", async () => {
+    const curve = pda([enc("curve"), mint.toBuffer()], launch.programId);
+    const step = st.myDeposit && !st.myDeposit.claimed ? (st.myDeposit.limitStep ?? OPENING_NO_LIMIT_STEP) : pickedLimitStep();
+    const method = step === OPENING_NO_LIMIT_STEP
+      ? launch.methods.depositOpen(new BN(lamports.toString()))
+      : launch.methods.depositOpenLimit(new BN(lamports.toString()), step);
+    const sig = await method
+      .accountsPartial({
+        buyer: wallet.publicKey, global: GLOBAL, mint, curve, deposit: depositPda(mint, wallet.publicKey),
+        buyerTokenAccount: getAssociatedTokenAddressSync(mint, wallet.publicKey),
+        tokenProgram: TOKEN_PROGRAM_ID, associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
+      })
+      .rpc();
+    const capped = step === OPENING_NO_LIMIT_STEP ? "" : `, paying at most ${limitText(step)} the launch price on average`;
+    log(`Deposited ${solText(lamports)} into the $${c.symbol} opening batch${capped}`, sig);
+  });
+}
+
+/** Crosses a batch whose window is over (anyone may; the next trade or the keeper would too). */
+async function crossOpen() {
+  const mint = st.selected;
+  if (!mint) return;
+  await guarded("Cross", async () => {
+    const sig = await launch.methods.crossOpen()
+      .accountsPartial({
+        global: GLOBAL, curve: pda([enc("curve"), mint.toBuffer()], launch.programId),
+        feeRecipient: st.global.feeRecipient, insuranceRecipient: st.global.insuranceRecipient,
+      })
+      .rpc();
+    log("Crossed the opening batch", sig);
+  });
+}
+
+/** Pays this wallet's share of a crossed batch: its tokens and the SOL the cross didn't spend. */
+async function claimOpen() {
+  const mint = st.selected;
+  if (!mint) return;
+  await guarded("Claim", async () => {
+    const curve = pda([enc("curve"), mint.toBuffer()], launch.programId);
+    const sig = await launch.methods.claimOpen()
+      .accountsPartial({
+        caller: wallet.publicKey, global: GLOBAL, curve, deposit: depositPda(mint, wallet.publicKey), buyer: wallet.publicKey,
+        curveTokenVault: getAssociatedTokenAddressSync(mint, curve, true),
+        buyerTokenAccount: getAssociatedTokenAddressSync(mint, wallet.publicKey),
+        feeRecipient: st.global.feeRecipient, insuranceRecipient: st.global.insuranceRecipient, tokenProgram: TOKEN_PROGRAM_ID,
+      })
+      .rpc();
+    log("Claimed your opening batch tokens and refund", sig);
+  });
+}
+
+/** Opens the perp market of a launch whose batch has crossed (anyone may pay for it). */
+async function openMarket() {
+  const mint = st.selected;
+  if (!mint || !PERPS) return;
+  await guarded("Open market", async () => {
+    const sig = await perps.methods.createMarket()
+      .accountsPartial({
+        payer: wallet.publicKey, curve: pda([enc("curve"), mint.toBuffer()], launch.programId),
+        market: marketPda(perps.programId, mint), systemProgram: SystemProgram.programId,
+      })
+      .rpc();
+    log("Opened the perp market", sig);
   });
 }
 
@@ -964,6 +1139,13 @@ $("faucet").addEventListener("click", faucet);
 $("launch").addEventListener("submit", launchToken);
 $("buy").addEventListener("click", buy);
 $("sell").addEventListener("click", sellAll);
+$("oDeposit").addEventListener("click", depositOpen);
+setHtml($("oLimit"), LIMIT_OPTIONS.map((o) => `<option value="${o.step}">${esc(o.label)}</option>`).join(""));
+$("oLimit").addEventListener("change", renderOpening);
+$("oCross").addEventListener("click", crossOpen);
+$("oClaim").addEventListener("click", claimOpen);
+$("oMarket").addEventListener("click", openMarket);
+$("oIn").addEventListener("input", () => render());
 if (PERPS) $("open").addEventListener("click", openPosition);
 $("pos").addEventListener("click", (e) => {
   const side = (e.target as HTMLElement).closest("[data-close]")?.getAttribute("data-close");

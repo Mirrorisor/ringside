@@ -15,8 +15,8 @@ path = "src/lib.rs"
 ringside_launch = { path = "../programs/ringside_launch", features = ["no-entrypoint", "devnet"] }
 ringside_perps = { path = "../programs/ringside_perps", features = ["no-entrypoint", "devnet"] }
 raydium-cp-swap = { path = "vendor/raydium-cp-swap", features = ["no-entrypoint", "devnet"] }
-anchor-lang = "0.31.1"
-anchor-spl = "0.31.1"
+anchor-lang = "0.31.3"
+anchor-spl = "0.31.3"
 solana-program-test = "2.3"
 solana-sdk = "2.3"
 spl-token = { version = "7", features = ["no-entrypoint"] }

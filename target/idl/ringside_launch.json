@@ -358,10 +358,6 @@
     },
     {
       "name": "claim_creator_fees",
-      "docs": [
-        "Pays the creator `creator_fees_owed` (the early 20%) at any time, plus",
-        "`creator_fees_locked` once the curve has graduated."
-      ],
       "discriminator": [
         0,
         23,
@@ -403,6 +399,514 @@
               }
             ]
           }
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "claim_open",
+      "docs": [
+        "Pays one depositor's share of the opening batch: deposit x tokens bought /",
+        "batch total in tokens, and deposit x unspent / batch total back in SOL, both",
+        "floored, so the claims never pay out more than the cross left. Permissionless",
+        "(the keeper pushes every claim right after the cross); the tokens can only go",
+        "to the depositor's own token account and the SOL and the deposit account's rent",
+        "only to the depositor. Crosses first if nobody has. Works after graduation too:",
+        "migration only moves the migration supply and `real_sol`."
+      ],
+      "discriminator": [
+        207,
+        147,
+        136,
+        115,
+        100,
+        238,
+        249,
+        95
+      ],
+      "accounts": [
+        {
+          "name": "caller",
+          "docs": [
+            "Anyone; the keeper pushes claims."
+          ],
+          "signer": true
+        },
+        {
+          "name": "global",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "curve",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  117,
+                  114,
+                  118,
+                  101
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "curve.mint",
+                "account": "Curve"
+              }
+            ]
+          }
+        },
+        {
+          "name": "deposit",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  111,
+                  112,
+                  101,
+                  110,
+                  95,
+                  100,
+                  101,
+                  112
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "curve.mint",
+                "account": "Curve"
+              },
+              {
+                "kind": "account",
+                "path": "deposit.buyer",
+                "account": "OpeningDeposit"
+              }
+            ]
+          }
+        },
+        {
+          "name": "buyer",
+          "writable": true
+        },
+        {
+          "name": "curve_token_vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "account",
+                "path": "curve"
+              },
+              {
+                "kind": "const",
+                "value": [
+                  6,
+                  221,
+                  246,
+                  225,
+                  215,
+                  101,
+                  161,
+                  147,
+                  217,
+                  203,
+                  225,
+                  70,
+                  206,
+                  235,
+                  121,
+                  172,
+                  28,
+                  180,
+                  133,
+                  237,
+                  95,
+                  91,
+                  55,
+                  145,
+                  58,
+                  140,
+                  245,
+                  133,
+                  126,
+                  255,
+                  0,
+                  169
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "curve.mint",
+                "account": "Curve"
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                140,
+                151,
+                37,
+                143,
+                78,
+                36,
+                137,
+                241,
+                187,
+                61,
+                16,
+                41,
+                20,
+                142,
+                13,
+                131,
+                11,
+                90,
+                19,
+                153,
+                218,
+                255,
+                16,
+                132,
+                4,
+                142,
+                123,
+                216,
+                219,
+                233,
+                248,
+                89
+              ]
+            }
+          }
+        },
+        {
+          "name": "buyer_token_account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "account",
+                "path": "buyer"
+              },
+              {
+                "kind": "const",
+                "value": [
+                  6,
+                  221,
+                  246,
+                  225,
+                  215,
+                  101,
+                  161,
+                  147,
+                  217,
+                  203,
+                  225,
+                  70,
+                  206,
+                  235,
+                  121,
+                  172,
+                  28,
+                  180,
+                  133,
+                  237,
+                  95,
+                  91,
+                  55,
+                  145,
+                  58,
+                  140,
+                  245,
+                  133,
+                  126,
+                  255,
+                  0,
+                  169
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "curve.mint",
+                "account": "Curve"
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                140,
+                151,
+                37,
+                143,
+                78,
+                36,
+                137,
+                241,
+                187,
+                61,
+                16,
+                41,
+                20,
+                142,
+                13,
+                131,
+                11,
+                90,
+                19,
+                153,
+                218,
+                255,
+                16,
+                132,
+                4,
+                142,
+                123,
+                216,
+                219,
+                233,
+                248,
+                89
+              ]
+            }
+          }
+        },
+        {
+          "name": "fee_recipient",
+          "writable": true
+        },
+        {
+          "name": "insurance_recipient",
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "claim_open_dev",
+      "docs": [
+        "The creator's dev buy from an opening batch, claimed like any deposit but into",
+        "the dev lock vault, locked for `DEV_LOCK_SECONDS` from the claim. Permissionless.",
+        "The deposit was held to 5% of supply at `create_token` and the batch price is never",
+        "below that, so the share fits; the `min` only guards that bound."
+      ],
+      "discriminator": [
+        172,
+        169,
+        75,
+        91,
+        56,
+        202,
+        198,
+        234
+      ],
+      "accounts": [
+        {
+          "name": "caller",
+          "docs": [
+            "Anyone; the keeper pushes claims."
+          ],
+          "signer": true
+        },
+        {
+          "name": "global",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "curve",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  117,
+                  114,
+                  118,
+                  101
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "curve.mint",
+                "account": "Curve"
+              }
+            ]
+          }
+        },
+        {
+          "name": "creator",
+          "writable": true,
+          "relations": [
+            "curve"
+          ]
+        },
+        {
+          "name": "curve_token_vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "account",
+                "path": "curve"
+              },
+              {
+                "kind": "const",
+                "value": [
+                  6,
+                  221,
+                  246,
+                  225,
+                  215,
+                  101,
+                  161,
+                  147,
+                  217,
+                  203,
+                  225,
+                  70,
+                  206,
+                  235,
+                  121,
+                  172,
+                  28,
+                  180,
+                  133,
+                  237,
+                  95,
+                  91,
+                  55,
+                  145,
+                  58,
+                  140,
+                  245,
+                  133,
+                  126,
+                  255,
+                  0,
+                  169
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "curve.mint",
+                "account": "Curve"
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                140,
+                151,
+                37,
+                143,
+                78,
+                36,
+                137,
+                241,
+                187,
+                61,
+                16,
+                41,
+                20,
+                142,
+                13,
+                131,
+                11,
+                90,
+                19,
+                153,
+                218,
+                255,
+                16,
+                132,
+                4,
+                142,
+                123,
+                216,
+                219,
+                233,
+                248,
+                89
+              ]
+            }
+          }
+        },
+        {
+          "name": "dev_lock_vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  100,
+                  101,
+                  118,
+                  95,
+                  108,
+                  111,
+                  99,
+                  107
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "curve.mint",
+                "account": "Curve"
+              }
+            ]
+          }
+        },
+        {
+          "name": "fee_recipient",
+          "writable": true
+        },
+        {
+          "name": "insurance_recipient",
+          "writable": true
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
         }
       ],
       "args": []
@@ -721,6 +1225,504 @@
               "name": "CreateTokenArgs"
             }
           }
+        }
+      ]
+    },
+    {
+      "name": "cross_open",
+      "docs": [
+        "Pays the creator `creator_fees_owed` (the early 20%) at any time, plus",
+        "`creator_fees_locked` once the curve has graduated.",
+        "Crosses a launch's opening batch once its window is over: the whole batch",
+        "buys from the curve in one step, up to the cap, at one average price. Anyone",
+        "can call it (the keeper does); the first buy or sell after the window does the",
+        "same thing inline. Touches only the curve, never the deposit accounts. After",
+        "it the curve trades as today and its price history starts at the cross."
+      ],
+      "discriminator": [
+        5,
+        85,
+        204,
+        96,
+        243,
+        15,
+        220,
+        0
+      ],
+      "accounts": [
+        {
+          "name": "global",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "curve",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  117,
+                  114,
+                  118,
+                  101
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "curve.mint",
+                "account": "Curve"
+              }
+            ]
+          }
+        },
+        {
+          "name": "fee_recipient",
+          "writable": true
+        },
+        {
+          "name": "insurance_recipient",
+          "writable": true
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "deposit_open",
+      "docs": [
+        "Adds SOL to the caller's deposit in a launch's opening batch. Works only",
+        "while the window is open (`slot < window_end_slot`); deposits can't be",
+        "withdrawn, so a deposit is real demand. The SOL sits in the curve account,",
+        "booked in `batch_gross_lamports` and kept apart from `real_sol`. Creates the",
+        "buyer's token account now, so a keeper can pay the claim into it later."
+      ],
+      "discriminator": [
+        118,
+        120,
+        19,
+        252,
+        170,
+        126,
+        182,
+        49
+      ],
+      "accounts": [
+        {
+          "name": "buyer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "global",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "mint",
+          "relations": [
+            "curve"
+          ]
+        },
+        {
+          "name": "curve",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  117,
+                  114,
+                  118,
+                  101
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "mint"
+              }
+            ]
+          }
+        },
+        {
+          "name": "deposit",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  111,
+                  112,
+                  101,
+                  110,
+                  95,
+                  100,
+                  101,
+                  112
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "mint"
+              },
+              {
+                "kind": "account",
+                "path": "buyer"
+              }
+            ]
+          }
+        },
+        {
+          "name": "buyer_token_account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "account",
+                "path": "buyer"
+              },
+              {
+                "kind": "const",
+                "value": [
+                  6,
+                  221,
+                  246,
+                  225,
+                  215,
+                  101,
+                  161,
+                  147,
+                  217,
+                  203,
+                  225,
+                  70,
+                  206,
+                  235,
+                  121,
+                  172,
+                  28,
+                  180,
+                  133,
+                  237,
+                  95,
+                  91,
+                  55,
+                  145,
+                  58,
+                  140,
+                  245,
+                  133,
+                  126,
+                  255,
+                  0,
+                  169
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "mint"
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                140,
+                151,
+                37,
+                143,
+                78,
+                36,
+                137,
+                241,
+                187,
+                61,
+                16,
+                41,
+                20,
+                142,
+                13,
+                131,
+                11,
+                90,
+                19,
+                153,
+                218,
+                255,
+                16,
+                132,
+                4,
+                142,
+                123,
+                216,
+                219,
+                233,
+                248,
+                89
+              ]
+            }
+          }
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "associated_token_program",
+          "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "lamports",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "deposit_open_limit",
+      "docs": [
+        "`deposit_open` with a limit price: the deposit fills only while the batch's",
+        "average curve price stays at or under `opening_limit_bps(limit_step)` of the",
+        "launch price; what doesn't fill comes back at claim. Higher limits fill first.",
+        "A buyer's deposit keeps the limit it was opened with: adding to it with another",
+        "limit is refused."
+      ],
+      "discriminator": [
+        48,
+        173,
+        140,
+        217,
+        226,
+        85,
+        97,
+        87
+      ],
+      "accounts": [
+        {
+          "name": "buyer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "global",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "mint",
+          "relations": [
+            "curve"
+          ]
+        },
+        {
+          "name": "curve",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  117,
+                  114,
+                  118,
+                  101
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "mint"
+              }
+            ]
+          }
+        },
+        {
+          "name": "deposit",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  111,
+                  112,
+                  101,
+                  110,
+                  95,
+                  100,
+                  101,
+                  112
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "mint"
+              },
+              {
+                "kind": "account",
+                "path": "buyer"
+              }
+            ]
+          }
+        },
+        {
+          "name": "buyer_token_account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "account",
+                "path": "buyer"
+              },
+              {
+                "kind": "const",
+                "value": [
+                  6,
+                  221,
+                  246,
+                  225,
+                  215,
+                  101,
+                  161,
+                  147,
+                  217,
+                  203,
+                  225,
+                  70,
+                  206,
+                  235,
+                  121,
+                  172,
+                  28,
+                  180,
+                  133,
+                  237,
+                  95,
+                  91,
+                  55,
+                  145,
+                  58,
+                  140,
+                  245,
+                  133,
+                  126,
+                  255,
+                  0,
+                  169
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "mint"
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                140,
+                151,
+                37,
+                143,
+                78,
+                36,
+                137,
+                241,
+                187,
+                61,
+                16,
+                41,
+                20,
+                142,
+                13,
+                131,
+                11,
+                90,
+                19,
+                153,
+                218,
+                255,
+                16,
+                132,
+                4,
+                142,
+                123,
+                216,
+                219,
+                233,
+                248,
+                89
+              ]
+            }
+          }
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "associated_token_program",
+          "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "lamports",
+          "type": "u64"
+        },
+        {
+          "name": "limit_step",
+          "type": "u8"
         }
       ]
     },
@@ -1554,9 +2556,11 @@
       "name": "resize_curve",
       "docs": [
         "Permissionless migration helper: grows a `Curve` created before",
-        "`creator_fees_locked` existed to the current size (the payer funds the",
-        "extra rent; new bytes are zero, so the new field reads 0). No-op if the",
-        "account is already large enough."
+        "`creator_fees_locked`, the opening-window fields or the limit-price steps existed to the current",
+        "size (the payer funds the extra rent). New bytes are zero, so the new",
+        "fields read 0: `opening_status = OPENING_NONE` and `window_end_slot = 0`,",
+        "meaning no window, so an old curve keeps trading exactly as before. No-op",
+        "if the account is already large enough."
       ],
       "discriminator": [
         217,
@@ -1996,6 +3000,19 @@
       ]
     },
     {
+      "name": "OpeningDeposit",
+      "discriminator": [
+        58,
+        62,
+        234,
+        111,
+        33,
+        127,
+        242,
+        84
+      ]
+    },
+    {
       "name": "PendingAuthority",
       "discriminator": [
         108,
@@ -2073,6 +3090,45 @@
         122,
         128,
         236
+      ]
+    },
+    {
+      "name": "OpeningClaimed",
+      "discriminator": [
+        116,
+        107,
+        9,
+        143,
+        66,
+        4,
+        156,
+        74
+      ]
+    },
+    {
+      "name": "OpeningCrossed",
+      "discriminator": [
+        123,
+        147,
+        38,
+        55,
+        144,
+        255,
+        34,
+        79
+      ]
+    },
+    {
+      "name": "OpeningDeposited",
+      "discriminator": [
+        140,
+        58,
+        205,
+        249,
+        104,
+        40,
+        142,
+        51
       ]
     },
     {
@@ -2202,6 +3258,51 @@
       "code": 6019,
       "name": "PoolReserveTooSmall",
       "msg": "Raydium's create-pool fee plus rent no longer fits the pool creation reserve; the program needs an upgrade"
+    },
+    {
+      "code": 6020,
+      "name": "BadOpeningWindow",
+      "msg": "The opening window must be 150, 300 or 750 slots (about 1, 2 or 5 minutes)"
+    },
+    {
+      "code": 6021,
+      "name": "BadOpeningCap",
+      "msg": "The opening batch cap must be 10% to 40% of the curve supply, or 0 with no window"
+    },
+    {
+      "code": 6022,
+      "name": "OpeningWindowOpen",
+      "msg": "The launch is in its opening window: deposit instead of trading"
+    },
+    {
+      "code": 6023,
+      "name": "OpeningWindowClosed",
+      "msg": "The opening window is closed"
+    },
+    {
+      "code": 6024,
+      "name": "OpeningDepositTooSmall",
+      "msg": "Opening deposit is below the minimum"
+    },
+    {
+      "code": 6025,
+      "name": "NoOpeningWindow",
+      "msg": "No opening window to cross: the launch has none, or it has crossed"
+    },
+    {
+      "code": 6026,
+      "name": "NothingToClaim",
+      "msg": "Nothing to claim"
+    },
+    {
+      "code": 6027,
+      "name": "BadOpeningLimit",
+      "msg": "The limit step must be 0 to 31"
+    },
+    {
+      "code": 6028,
+      "name": "OpeningLimitChanged",
+      "msg": "This deposit already has another limit price: deposit from another wallet or with the same limit"
     }
   ],
   "types": [
@@ -2249,6 +3350,21 @@
           {
             "name": "dev_buy_lamports",
             "type": "u64"
+          },
+          {
+            "name": "window_slots",
+            "docs": [
+              "Opening window length in slots: one of `OPENING_WINDOW_CHOICES`, or 0 for",
+              "no window (temporary, see `check_opening_args`)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "cap_bps",
+            "docs": [
+              "Batch cap in bps of `CURVE_SUPPLY`, within the bounds; 0 with no window."
+            ],
+            "type": "u16"
           }
         ]
       }
@@ -2385,6 +3501,83 @@
               "curves created before this field existed need `resize_curve`."
             ],
             "type": "u64"
+          },
+          {
+            "name": "window_end_slot",
+            "docs": [
+              "First slot after the window; 0 when the curve has no window."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "batch_cap_tokens",
+            "docs": [
+              "Most tokens the cross may buy (`cap_bps` of `CURVE_SUPPLY`)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "batch_gross_lamports",
+            "docs": [
+              "SOL deposited into the batch, the dev deposit included. Held in the",
+              "curve account, not in `real_sol`."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "batch_depositors",
+            "docs": [
+              "Deposit records in the batch (each `OpeningDeposit`, plus the dev deposit)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "batch_tokens_out",
+            "docs": [
+              "Tokens the cross bought (set by the cross, PR 4)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "batch_spent_lamports",
+            "docs": [
+              "Gross SOL the cross spent, fees included (set by the cross, PR 4)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "opened_slot",
+            "docs": [
+              "Slot the curve opened for trading: the cross slot, or the creation slot",
+              "for a launch without a window. 0 on curves created before this field."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "dev_deposit_lamports",
+            "docs": [
+              "The creator's dev buy, booked as a deposit when the launch has a window."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "opening_status",
+            "docs": [
+              "`OPENING_NONE`, `OPENING_WINDOW` or `OPENING_CROSSED`."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "batch_step_lamports",
+            "docs": [
+              "Deposited SOL per limit step (index = step, `OPENING_NO_LIMIT_STEP` at the top)."
+            ],
+            "type": {
+              "array": [
+                "u64",
+                32
+              ]
+            }
           }
         ]
       }
@@ -2549,6 +3742,220 @@
           {
             "name": "cumulative",
             "type": "u128"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OpeningClaimed",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "buyer",
+            "type": "pubkey"
+          },
+          {
+            "name": "deposit_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "tokens",
+            "type": "u64"
+          },
+          {
+            "name": "refund_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "dev",
+            "docs": [
+              "True for the creator's dev buy, paid into the dev lock vault."
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "slot",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OpeningCrossed",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "batch_gross_lamports",
+            "docs": [
+              "All deposits, the dev buy included."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "spent_lamports",
+            "docs": [
+              "What the cross spent, fees included; the rest is refunded at claim."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "tokens_out",
+            "docs": [
+              "Tokens bought for the batch, shared pro rata at claim."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "depositors",
+            "type": "u64"
+          },
+          {
+            "name": "protocol_fee",
+            "type": "u64"
+          },
+          {
+            "name": "creator_fee",
+            "type": "u64"
+          },
+          {
+            "name": "insurance_fee",
+            "type": "u64"
+          },
+          {
+            "name": "price_q64",
+            "docs": [
+              "Spot price right after the cross, Q64.64; trading and the TWAP start here."
+            ],
+            "type": "u128"
+          },
+          {
+            "name": "slot",
+            "type": "u64"
+          },
+          {
+            "name": "marginal_step",
+            "docs": [
+              "Limit step filled in part (steps above it filled in full, below it not at all)."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "marginal_filled_lamports",
+            "docs": [
+              "SOL filled from the marginal step's deposits."
+            ],
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OpeningDeposit",
+      "docs": [
+        "One buyer's deposit in a launch's opening batch."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "buyer",
+            "type": "pubkey"
+          },
+          {
+            "name": "lamports",
+            "docs": [
+              "Total SOL deposited."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "claimed",
+            "docs": [
+              "Set once the pro-rata tokens and refund are paid (PR 5)."
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "limit_step",
+            "docs": [
+              "Limit step (PR 12): the highest batch average price this deposit pays is",
+              "`opening_limit_bps(limit_step)` of the launch price. `OPENING_NO_LIMIT_STEP`",
+              "for a deposit made with `deposit_open`."
+            ],
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OpeningDeposited",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "buyer",
+            "type": "pubkey"
+          },
+          {
+            "name": "lamports",
+            "docs": [
+              "This deposit."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "deposit_lamports",
+            "docs": [
+              "The buyer's total deposit so far."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "batch_gross_lamports",
+            "docs": [
+              "The batch total so far."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "dev",
+            "docs": [
+              "True for the creator's dev buy booked at `create_token`."
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "slot",
+            "type": "u64"
+          },
+          {
+            "name": "limit_step",
+            "docs": [
+              "The deposit's limit step (`OPENING_NO_LIMIT_STEP` when it has none)."
+            ],
+            "type": "u8"
           }
         ]
       }
