@@ -1,0 +1,197 @@
+# AI agent access spec (A PR0)
+
+Status: draft, for review. Written 14 Dec 2026 against main `6b7ec33`. Client and service code only; no program changes. Devnet only
+until the legal view and the outside audit cover the credit issuer and the facilitator (decision 9).
+
+AI agents get a local kit (SDK and MCP server) that trades private positions with a capped key, a hosted read-only MCP and API for
+market data, and two ways to pay: **x402** for public data, and **blind-signed credits** for anything tied to a position. This spec fixes
+which calls may carry a payment, the kit's tools, the facilitator's checks, the credit format, what each service logs, and devnet
+prices.
+
+Sources: the AI agent pay-per-use build plan and the attack review (Claude Docs, 13 Dec 2026), and the code at main.
+
+## 1. What it protects against
+
+A plain x402 payment is a public USDC transfer from the payer's wallet, with the payer's address in the payload. Neither the x402
+specification nor Solana's x402 docs have a privacy design. If an agent paid per call for a position's refresh or relayed send, the
+chain would tie its wallet to that position, undoing the fresh trading keys of the payouts spec. The design keeps two rules:
+
+1. **No x402 payment on any call that names a position.** Those calls take credits.
+2. **No position secret leaves the agent's machine.** Ringside's only new key signs credits and can reveal nothing.
+
+It also limits what a talked-into or leaked agent can do, by trading only with keys whose limits the chain enforces.
+
+## 2. Code facts the design rests on
+
+At `6b7ec33`, `client/src`:
+
+- No MCP server, x402 or API keys exist yet.
+- The indexer's read API (`indexer/server.ts`) is limited per client IP, `DEFAULT_RATE_LIMIT = { windowMs: 60_000, max: 120 }`, in
+  memory and fixed-window, so the limit is **per instance**.
+- `txpolicy.ts` decodes a wire transaction, checks the fee payer and size (`decodeWire`) and simulates the fee payer's balance drop.
+  `sponsor.ts` refuses any transaction in which the fee payer appears in an instruction. The x402 Solana exact scheme asks for the
+  same rule.
+- `relayer.ts` keys rate limits by a daily-rotating HMAC of the IP whose salt is never stored, and screens wallets through
+  `httpScreen`. Its allowlist does not cover `ringside_zk_perps` yet (the payouts spec adds it).
+- `budget.ts` `BudgetStore` has `countLastHour`, `spentToday` and `record`. It has no atomic "set if absent", which a burn needs
+  (section 13).
+- `zk/index.ts` exports key derivation, witnesses, `prove` and `encodeProof`, and the program calls. The kit calls these and never
+  encodes a proof itself, so the BLS12-381 switch needs no kit change.
+
+## 3. Which calls may carry a payment
+
+The kit decides by an allowlist, not a denylist: an x402 payment is attached only to these calls.
+
+| Call | Payment | Why |
+| --- | --- | --- |
+| Read API and hosted MCP market tools, within the free limit | None | Public data |
+| Read API above the free limit, history and bulk calls | x402 exact | Public data; payer links to nothing private |
+| `POST /credits/buy` | x402 exact | Buys a bundle; the issuer sees the payer, never the tokens |
+| Watchtower refresh plans | Credits | Names a position |
+| Relayed sends (open, refresh, close, settle, pool calls) | Credits | Names a position |
+| Anything carrying an account address, commitment, proof or a signed `ringside_zk_perps` instruction | Credits or own fee | Names a position |
+
+The kit's x402 client is bound to the two paid hosts and paths above. A request to any other path that comes back `402 Payment
+Required` is refused with an error to the model, never paid. A PR9 tests this.
+
+## 4. Local agent kit (`@ringside/agent`)
+
+An SDK and a stdio MCP server, open source, run on the agent's machine.
+
+**Keys** (decision 2): a passkey plan `ZkSession` key for a person's own agent, a mandate vault trader key for vaults, or a plain test
+wallet on devnet only. The master secret and passkey never reach the kit. Secrets live in a file outside the model's working folder,
+readable by the kit process only.
+
+**A separate spend wallet** pays x402. The kit makes it, tells the user to fund it, and refuses to use it if it owns a `ZkAccount` or is
+the session's USDC float.
+
+**MCP tools.** Every tool returns results, never a secret, key, witness or proof.
+
+| Tool | Does | Pays |
+| --- | --- | --- |
+| `markets` | Lists markets, marks, bands, funding, open interest, open counts | Free / x402 |
+| `quote` | Leverage cap, fees and band for a tier and range width | Free |
+| `open` | Builds the open proof locally and sends `request_open` | Own fee or credits |
+| `refresh` | New range, refresh proof, send | Own fee or credits |
+| `close`, `settle` | Request close; settle once filled | Own fee or credits |
+| `positions` | The key's positions with ranges and health | Free (local plus public reads) |
+| `buy_credits` | Buys one bundle (section 6) | x402 |
+| `credits` | Unspent credits and their expiry | Local |
+
+**Guards.** A local spending guard mirrors the on-chain caps (session float, mandate limits) and refuses before sending. An optional
+confirm-each-trade mode asks the user before every `open` and `close`; it is on by default for a new kit.
+
+## 5. Ringside x402 facilitator
+
+Ringside runs its own (decision 4), for x402 v2 `exact` with USDC on Solana. Packages pinned at `@x402/core`, `@x402/svm`,
+`@x402/mcp`, `@x402/fetch` 2.34.0.
+
+| Endpoint | Does |
+| --- | --- |
+| `GET /supported` | `{ x402Version: 2, kinds: [{ scheme: "exact", network: <cluster> }] }` |
+| `POST /verify` | Runs the checks below, simulates, answers valid or the reason |
+| `POST /settle` | Verifies again, co-signs as fee payer, sends, answers the signature |
+
+**Checks**, each a refusal with a reason (reusing `decodeWire` and the sponsor's fee-payer verdict):
+
+1. The fee payer is the facilitator and appears in no instruction.
+2. Instructions are only compute budget (unit limit ≤ 200,000, price ≤ a set cap), one SPL `TransferChecked` of the USDC mint, and one
+   Memo.
+3. The transfer goes to the treasury's USDC account for exactly the quoted amount.
+4. The memo is the quote's nonce, and that nonce was never settled before (burned in the spent store, section 7).
+5. Simulation shows the facilitator's balance drops by the fee only.
+6. On mainnet, the paying wallet passes `httpScreen`.
+
+## 6. Credits
+
+Blind RSA signatures, RFC 9474, variant **RSABSSA-SHA384-PSS-Deterministic** with 2,048-bit keys, as in Privacy Pass token type 2
+(RFC 9578).
+
+**Token.**
+
+```
+key_id  = SHA-256(issuer public key, SubjectPublicKeyInfo DER)          32 bytes
+nonce   = random                                                        32 bytes
+message = "ringside-credit-v1" ‖ cluster ‖ key_id ‖ nonce
+credit  = key_id ‖ nonce ‖ signature(message)                            32 + 32 + 256 = 320 bytes
+```
+
+**Keys.** One key per calendar month (UTC). A credit sold in month M is valid until the end of month M+1. The issuer publishes all
+live keys at `/.well-known/ringside-credit-keys.json` with their months. The kit records the list and refuses a key it has not seen
+there, or a list that changed mid-month, so the issuer cannot hand one buyer a key of their own.
+
+**Buying.** The kit blinds a bundle of messages and sends `POST /credits/buy { bundle, blinded: [...] }` with an x402 payment. The issuer
+checks the payment, signs each blinded message and returns the blind signatures; the kit unblinds, checks each and stores them. The
+issuer learns the paying wallet and the bundle size, never the tokens.
+
+**Spending.** A service takes one credit per request in a header (`Ringside-Credit: base64`), checks the signature against a live key
+and burns `SHA-256(key_id ‖ nonce)` in the spent store. A second spend is refused. A failed request does not refund the credit.
+
+**Timing.** The kit spends a new bundle only after a minimum wait (open question 2), spreads spends with random delays, and opens a fresh
+connection for each spend. The page and the kit's docs say plainly that devnet volume gives little cover.
+
+**Costs per service** (proposed for devnet): one credit per watchtower refresh plan accepted, one credit per relayed transaction.
+
+## 7. Services that take credits
+
+| Service | Takes | Needs first |
+| --- | --- | --- |
+| Watchtower | Credits for refresh plans, in place of free devnet service | Watchtower phase 1 |
+| Relayer | Credits for agent sends, in place of its free budget | The payouts spec's `ringside_zk_perps` allowlist |
+
+The spent store is shared Redis: a burn is `SET key 1 NX EX <seconds to the key's expiry>`. A missing reply counts as spent.
+
+## 8. Hosted read MCP and API
+
+Read-only (decision 8): market tools and unsigned transaction templates that the kit fills, proves and signs locally. It takes no
+secret and accepts no signed position call. Free within the per-IP limit; x402 above it and for history (decision 6). Paths and an
+`llms.txt` are listed in an OpenAPI file in A PR3.
+
+## 9. What each service logs
+
+| Service | Keeps | Never keeps |
+| --- | --- | --- |
+| Read API, hosted MCP | Salted daily IP key, path, status | Raw IP |
+| Facilitator | Settled payment signature, amount, payer, nonce | Anything about what was bought beyond the price |
+| Credit issuer | Payment signature, bundle size, key month | Blinded messages after signing; any token |
+| Watchtower, relayer | Burned credit hashes until expiry; the request itself, as today | Which connection a credit came from; IP (payouts spec, section 10) |
+
+No service joins its log with another's. A PR9 test checks that no log line holds both a payment signature and a burned hash.
+
+## 10. Devnet prices (proposed)
+
+Devnet USDC, worth nothing (decision 7): a bundle of 100 credits for 1 USDC; a paid read call for 0.001 USDC. Mainnet prices are set
+before mainnet.
+
+## 11. Decided changes from the attack review
+
+Agent keys are the risk the review names: a leaked mandate agent key gives the holder every trade the mandate allows. So the kit takes
+vault trader keys with a short life and a daily cap below the mandate, and keeps them in the secrets file, never in the model's context.
+Anonymous credits pay for services, not positions, so they make hedging against a vault no easier.
+
+## 12. Decisions built in, and what stays open
+
+Decided 13 Dec 2026: secrets stay on the agent's machine (1); session keys or vault trader keys, a plain wallet on devnet only (2);
+blind credits for anything tied to a position (3); Ringside runs its own facilitator (4); x402 v2 exact first, upto later (5); market
+data free within the per-IP limit, paid above it (6); devnet USDC with token prices (7); hosted MCP read-only plus templates (8);
+devnet until the legal view and the audit (9).
+
+Open, not decided here:
+
+1. **Mainnet prices**, per credit bundle and per paid read call.
+2. **The minimum wait** between buying a bundle and its first spend.
+3. **A second place to publish credit keys**, so a buyer can compare beyond Ringside's own server (for example pinned to Arweave each
+   month).
+4. **Unspent credits**: whether they can be refunded, and whether the legal view treats them as stored value.
+5. **x402 over MCP with Solana payments** has no published example; A PR8 must prove it works with `@x402/mcp` 2.34.0 before the hosted
+   MCP takes payments.
+6. **MPP sessions** could replace credits for metered public data if they reach Solana; not for position-linked services.
+
+## 13. Corrections to the plan
+
+- The plan reuses `RedisBudget` as the spent-token store. `BudgetStore` has no atomic set-if-absent, so two services could both accept
+  one credit. A burn needs a new store method on `RespClient`, `SET ... NX EX` (section 7).
+- The plan calls the free tier "today's per-IP limit". The limit is per indexer instance and in memory, so two instances double it. The
+  paid tier's counting should move to the shared Redis store.
+- The plan's rule "a call that names a position never carries an x402 payment" is enforced here by an allowlist of paid paths, not by
+  spotting position calls, so a new position call is safe by default.
