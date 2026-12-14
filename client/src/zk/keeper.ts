@@ -24,7 +24,10 @@ import { getAccount, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import {
   crankFundingIx, fillCloseIx, fillOpenIx, forfeitIx, markOutOfRangeIx, setMarkIx, sweepIx, vaultPda, marketPda, accountPda,
 } from "./program.js";
+import { PRICE_READ_CU } from "./program.js";
 import type { ZkProgram } from "./program.js";
+import { V1_DEFAULT_LOADED_BYTES, V1_MAX_ACCOUNTS, V1_MAX_BYTES, V1_MAX_CU, isV1Unsupported, sendV1, simulateV1, v1AccountCount, withoutBudgetIxs } from "./v1.js";
+import type { V1Limits } from "./v1.js";
 import { usdToMarkQ64, parseSources, paperUsd, hlMids as fetchHlMids, fetchPaperMarkets } from "./sources.js";
 import type { MarketSource, PaperRow } from "./sources.js";
 import { pythFeedAccount, readPythMark, pythFresh, feedIdHex, PYTH_FILL_MAX_AGE_SECS } from "./pythmark.js";
@@ -310,6 +313,8 @@ export interface RunOptions {
   backoff?: KeeperBackoff;
   /** Transactions in flight at once for one market (default SEND_CONCURRENCY). */
   concurrency?: number;
+  /** Send as v1 transactions through this RPC (cheaper positions PR 6). A cluster that refuses v1 falls back to legacy for the rest of the pass. */
+  v1?: { rpcUrl: string; priorityFeeLamports?: bigint };
 }
 export interface RunResult { planned: Action[]; sent: number; noops: number; failed: number }
 
@@ -385,7 +390,7 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
     catch (e) { record(a, e); }
   }
   const txOf = (ixs: TransactionInstruction[]) => new Transaction().add(...ixs);
-  await runBatched(items, {
+  const legacy: BatchDeps = {
     pack: (xs) => packActions(signer.publicKey, xs),
     simulate: async (ixs) => {
       const r = await conn.simulateTransaction(txOf(ixs), [signer]);
@@ -394,7 +399,21 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
     send: async (ixs) => { await sendAndConfirmTransaction(conn, txOf(ixs), [signer], { commitment: "confirmed" }); },
     concurrency: opts.concurrency ?? SEND_CONCURRENCY,
     done: (a, e) => record(a, e),
-  });
+  };
+  if (!opts.v1) await runBatched(items, legacy);
+  else {
+    const v = opts.v1;
+    const pyth = mv.priceSource?.kind === "pyth";
+    const limitsOf = (ixs: TransactionInstruction[]): V1Limits => ({ computeUnitLimit: keeperCuLimit(ixs, pyth), loadedAccountsDataSizeLimit: V1_DEFAULT_LOADED_BYTES, priorityFeeLamports: v.priorityFeeLamports });
+    await runV1WithFallback(items, {
+      pack: (xs) => packActionsV1(signer.publicKey, xs, pyth),
+      simulate: (ixs) => simulateV1(v.rpcUrl, ixs, [signer], limitsOf(ixs)),
+      send: async (ixs) => { await sendV1(v.rpcUrl, ixs, [signer], limitsOf(ixs)); },
+      concurrency: opts.concurrency ?? SEND_CONCURRENCY,
+      done: (a, e) => record(a, e),
+      unsupported: isV1Unsupported,
+    }, legacy, (m) => log(`${tagM}${m}`));
+  }
   function record(a: Action, e: unknown) {
     const tag = `${tagM}${a.kind}${a.account ? ` ${short(a.account)}` : ""}`;
     if (e === null) { res.sent++; if (a.account) opts.backoff?.record(a.account, false); log(`ok ${tag}`); return; }
@@ -447,6 +466,8 @@ export interface BatchDeps {
   concurrency: number;
   /** Called once per action: null on success, else its error. */
   done: (a: Action, err: unknown) => void;
+  /** An error that means the transaction format itself was refused: runBatched stops and throws it, leaving the rest unreported. */
+  unsupported?: (e: unknown) => boolean;
 }
 
 /**
@@ -455,24 +476,89 @@ export interface BatchDeps {
  * A batch whose send fails after a clean simulation (a race) falls back to one transaction per action, so no action is lost to another's failure.
  */
 export async function runBatched(items: KeeperItem[], d: BatchDeps): Promise<void> {
-  const sendOne = async (it: KeeperItem) => { try { await d.send(it.ixs); d.done(it.action, null); } catch (e) { d.done(it.action, e); } };
+  const fatal = (e: unknown) => { if (e && d.unsupported?.(e)) throw e; return e; };
+  const sendOne = async (it: KeeperItem) => { try { await d.send(it.ixs); d.done(it.action, null); } catch (e) { d.done(it.action, fatal(e)); } };
   const sendBatch = async (batch: KeeperItem[], retry: boolean): Promise<void> => {
     if (batch.length === 1) return sendOne(batch[0]);
     const ixs = batch.flatMap((b) => b.ixs);
-    const simErr = await d.simulate(ixs).catch((e) => e);
+    const simErr = fatal(await d.simulate(ixs).catch((e) => e));
     if (simErr === null || simErr === undefined) {
       try { await d.send(ixs); for (const b of batch) d.done(b.action, null); return; }
-      catch { for (const b of batch) await sendOne(b); return; }
+      catch (e) { fatal(e); for (const b of batch) await sendOne(b); return; }
     }
     if (!retry) { for (const b of batch) await sendOne(b); return; }
     const ok: KeeperItem[] = [];
     for (const b of batch) {
-      const e = await d.simulate(b.ixs).catch((x) => x);
+      const e = fatal(await d.simulate(b.ixs).catch((x) => x));
       if (e === null || e === undefined) ok.push(b); else d.done(b.action, e);
     }
     for (const again of d.pack(ok)) await sendBatch(again, false);
   };
   await forEachLimited(d.pack(items), d.concurrency, (b) => sendBatch(b, true));
+}
+
+// ---- v1 keeper transactions (cheaper positions PR 6) ----------------------------------------------------------------------------
+/**
+ * Compute per action, from #65's local measurements (docs/zk-compute.md) with a fifth on top. A forfeit carries its observation. Sweep was not
+ * measured and is set from the closest measured action (close_account plus a transfer), inferred until devnet measures it.
+ */
+const KEEPER_ACTION_CU: Record<string, number> = { fillOpen: 15_400, fillClose: 12_000, observe: 9_000, forfeit: 27_000, sweep: 18_000, crank: 7_000 };
+/** Compute for a set of keeper instructions: each program instruction at its kind's measured cost, plus a price read each on a Pyth market. */
+export function keeperCuLimit(ixs: TransactionInstruction[], pyth: boolean, perIx: number = 27_000): number {
+  const n = withoutBudgetIxs(ixs).length;
+  return Math.min(V1_MAX_CU, Math.max(1, n * (perIx + (pyth ? PRICE_READ_CU : 0))));
+}
+function itemCu(it: KeeperItem, pyth: boolean): number {
+  const n = withoutBudgetIxs(it.ixs).length;
+  return (KEEPER_ACTION_CU[it.action.kind] ?? 27_000) + n * (pyth ? PRICE_READ_CU : 0);
+}
+
+/**
+ * An upper bound on a one-signer v1 transaction's size: signature, version, header, the full config (limits and fee), blockhash, counts, the
+ * account keys, and per instruction its 4-byte header, account indexes and data.
+ */
+export function v1SizeBound(payer: PublicKey, ixs: TransactionInstruction[]): number {
+  const body = withoutBudgetIxs(ixs);
+  return 64 + 1 + 3 + 4 + 16 + 32 + 2 + v1AccountCount(payer, body) * 32 + body.reduce((s, ix) => s + 4 + ix.keys.length + ix.data.length, 0);
+}
+
+/** Packs actions into v1 transactions: within 4,096 bytes, 64 accounts and the compute cap, same order rule as packActions. */
+export function packActionsV1(payer: PublicKey, items: readonly KeeperItem[], pyth: boolean): KeeperItem[][] {
+  const sorted = packActions(payer, items, Infinity).flat();
+  const fits = (list: KeeperItem[]) => {
+    const ixs = list.flatMap((x) => x.ixs);
+    return v1SizeBound(payer, ixs) <= V1_MAX_BYTES && v1AccountCount(payer, ixs) <= V1_MAX_ACCOUNTS && list.reduce((c, x) => c + itemCu(x, pyth), 0) <= V1_MAX_CU;
+  };
+  const out: KeeperItem[][] = [];
+  let cur: KeeperItem[] = [];
+  for (const it of sorted) {
+    if (cur.length && !fits([...cur, it])) { out.push(cur); cur = []; }
+    cur.push(it);
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+
+/**
+ * Sends each v1 batch through runBatched. When the cluster refuses the v1 format, that batch's unreported actions, and every batch after it,
+ * go through `legacy` instead, so a cluster without v1 costs one refused send and nothing more.
+ */
+export async function runV1WithFallback(items: KeeperItem[], v1: BatchDeps, legacy: BatchDeps, log: (m: string) => void = () => {}): Promise<void> {
+  let on = true;
+  const reported = new Set<KeeperItem>();
+  const byAction = new Map(items.map((it) => [it.action, it]));
+  const deps: BatchDeps = { ...v1, concurrency: 1, done: (a, e) => { const it = byAction.get(a); if (it) reported.add(it); v1.done(a, e); } };
+  await forEachLimited(v1.pack(items), v1.concurrency, async (batch) => {
+    if (on) {
+      try { await runBatched(batch, { ...deps, pack: (xs) => (xs.length === batch.length ? [batch] : v1.pack(xs)) }); return; }
+      catch (e) {
+        if (!v1.unsupported?.(e)) throw e;
+        if (on) log("v1 transactions refused by this cluster; sending legacy for the rest of the pass");
+        on = false;
+      }
+    }
+    await runBatched(batch.filter((it) => !reported.has(it)), { ...legacy, concurrency: 1 });
+  });
 }
 
 // ---- many markets: one scan per pass --------------------------------------------------------------------------------------------
@@ -597,7 +683,7 @@ export class KeeperUsdcAccounts {
 }
 
 /** `sources`: the configured price sources; a market configured as Pyth-priced is skipped unless the market on chain uses that very feed. */
-export interface PassOptions { log?: (m: string) => void; maxActions?: number; backoff?: KeeperBackoff; sources?: Map<number, MarketSource> }
+export interface PassOptions { log?: (m: string) => void; maxActions?: number; backoff?: KeeperBackoff; sources?: Map<number, MarketSource>; v1?: RunOptions["v1"] }
 
 /** Why a configured source does not fit the market on chain, or null. Only a pyth entry is checked (the mark-bot checks the others). */
 export function sourceMismatch(src: MarketSource | undefined, m: ZkMarketView): string | null {
@@ -626,7 +712,7 @@ export async function runPass(conn: Connection, program: ZkProgram, scan: ZkScan
       else warned.delete(`py${id}`);
     }
     const keeperUsdc = getAssociatedTokenAddressSync(mv.usdcMint, signer.publicKey);
-    try { out.set(id, await executeMarket(conn, program, mv, scan.accounts.get(id) ?? [], scan.slot, scan.now, signer, keeperUsdc, { keeperUsdc, log: opts.log, maxActions: opts.maxActions, backoff: opts.backoff })); }
+    try { out.set(id, await executeMarket(conn, program, mv, scan.accounts.get(id) ?? [], scan.slot, scan.now, signer, keeperUsdc, { keeperUsdc, log: opts.log, maxActions: opts.maxActions, backoff: opts.backoff, v1: opts.v1 })); }
     catch (e) { opts.log?.(`market ${id}: pass error (${e instanceof Error ? e.message.split("\n")[0] : "error"})`); }
   }
   for (const id of scan.missing) once(`miss${id}`, `market ${id}: not found on chain, skipped`);
@@ -847,4 +933,17 @@ export function pythKeyProblem(sources: Map<number, MarketSource>, markets: Map<
   if (!ids.size) return null;
   const list = [...ids].sort((a, b) => a - b).join(",");
   return `PYTH_API_KEY is required: market${ids.size === 1 ? "" : "s"} ${list} ${ids.size === 1 ? "is" : "are"} Pyth-priced (set it in deploy/zk.env)`;
+}
+
+/** Most actions one market's pass sends when v1 is on: about two full v1 transactions of fills (29 each, per #65). */
+export const V1_MAX_ACTIONS = 60;
+
+/** v1 settings from the CLI flag or env: off unless --v1 or ZK_KEEPER_V1=1; the flat fee from ZK_KEEPER_PRIORITY_LAMPORTS (default none). */
+export function keeperV1Options(flags: Record<string, string | true | undefined>, env: Record<string, string | undefined>, rpcUrl: string): RunOptions["v1"] {
+  if (flags.v1 !== true && env.ZK_KEEPER_V1 !== "1") return undefined;
+  const raw = env.ZK_KEEPER_PRIORITY_LAMPORTS?.trim();
+  if (raw && !/^\d{1,7}$/.test(raw)) throw new Error("ZK_KEEPER_PRIORITY_LAMPORTS must be a whole number of lamports up to 1,000,000");
+  const fee = raw ? BigInt(raw) : 0n;
+  if (fee > 1_000_000n) throw new Error("ZK_KEEPER_PRIORITY_LAMPORTS must be a whole number of lamports up to 1,000,000");
+  return { rpcUrl, ...(fee > 0n ? { priorityFeeLamports: fee } : {}) };
 }

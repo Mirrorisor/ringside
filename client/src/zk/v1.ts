@@ -132,3 +132,14 @@ export async function sendWithFallback(conn: Connection, ixs: TransactionInstruc
   const signature = await sendAndConfirmTransaction(conn, legacyWithLimits(ixs, o.limits), signers, { commitment: "confirmed" });
   return { version: "legacy", signature };
 }
+
+/** Simulates a v1 transaction (signatures not checked, newest blockhash). Returns null when it would succeed, else an error carrying its logs. */
+export async function simulateV1(rpcUrl: string, ixs: TransactionInstruction[], signers: Keypair[], limits: V1Limits): Promise<Error | null> {
+  const bh = (await rpc<{ value: { blockhash: string; lastValidBlockHeight: number } }>(rpcUrl, "getLatestBlockhash", [{ commitment: "confirmed" }])).value;
+  const b64 = await buildV1(ixs, signers, bh, limits);
+  const r = await rpc<{ value: { err: unknown; logs?: string[] | null } }>(rpcUrl, "simulateTransaction", [b64, { encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: true }]);
+  return r.value.err ? Object.assign(new Error(`simulation failed: ${JSON.stringify(r.value.err)}`), { logs: r.value.logs ?? [] }) : null;
+}
+
+/** Accounts a set of instructions touches with this payer (the payer and every program counted once). */
+export function v1AccountCount(payer: PublicKey, ixs: TransactionInstruction[]): number { return uniqueAccounts(payer, withoutBudgetIxs(ixs)); }

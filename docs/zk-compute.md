@@ -124,3 +124,8 @@ and removes its ledger when done.
   `request_open`, `refresh`, `refresh_delegated`, `settle` and `settle + close_account`. A transaction that also reads a price
   account (Pyth-priced markets) gets `PRICE_READ_CU` (25,000) more, until a devnet run measures the real cost. A priority fee is off
   unless the page is built with `VITE_ZK_PRIORITY_FEE` (micro-lamports per compute unit, at most 10,000,000); leave it unset on devnet.
+- **Keeper batches (PRs 3 and 6):** the keeper packs proofless actions into legacy transactions (about 11 fills each), or with `--v1`
+  (or `ZK_KEEPER_V1=1`) into v1 transactions (about 29 fills each) within 4,096 bytes, 64 accounts and 1,400,000 compute units. Each
+  action counts at its measured cost above plus a fifth; sweep was not measured and counts as 18,000 (inferred). On a Pyth market every
+  instruction also counts `PRICE_READ_CU`. `ZK_KEEPER_PRIORITY_LAMPORTS` sets a flat v1 priority fee (default none). A cluster that refuses
+  v1 gets legacy for the rest of the pass.
