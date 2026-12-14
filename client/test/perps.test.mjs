@@ -158,6 +158,27 @@ test("request_order: identical to what Anchor's Program builds (what the app sen
   }
 });
 
+test("request_opening_order: the queued open matches Anchor's Program and the IDL's accounts", opts, async () => {
+  const def = idl.instructions.find((i) => i.name === "request_opening_order");
+  assert.ok(def, "the IDL has the opening queue");
+  const { Program, BN } = anchorPkg;
+  const program = new Program(idl, { connection: new Connection("http://127.0.0.1:1") });
+  const market = marketPda(PERPS, MINT);
+  for (const side of [0, 1]) {
+    const old = await program.methods.requestOpeningOrder({ side, kind: 0, collateral: new BN(7_500_000), sizeUsd: new BN(15_000_000), acceptablePriceQ64: new BN(123456) })
+      .accountsPartial({
+        owner: TRADER, payer: RELAYER, vault: vaultPda(PERPS), vaultUsdc: vaultUsdcPda(PERPS), market,
+        position: positionPda(PERPS, TRADER, market, side), order: orderPda(PERPS, TRADER, market, side),
+        ownerUsdc: getAssociatedTokenAddressSync(USDC_MINT, TRADER), tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
+      }).instruction();
+    const now = buildOrderInstruction({ idl, action: "open", queue: true, trader: TRADER, payer: RELAYER, mint: MINT, side, usdcMint: USDC_MINT, collateral: 7_500_000n, sizeUsd: 15_000_000n, acceptablePriceQ64: 123456n });
+    assert.deepEqual(now.data, old.data, `data side ${side}`);
+    assert.deepEqual(now.keys.map((x) => [x.pubkey.toBase58(), x.isSigner, x.isWritable]), old.keys.map((x) => [x.pubkey.toBase58(), x.isSigner, x.isWritable]));
+    assert.equal(now.keys.find((x) => x.pubkey.equals(market)).isWritable, true, "the queue totals live on the market");
+  }
+  assert.throws(() => buildOrderInstruction({ idl, action: "close", queue: true, trader: TRADER, mint: MINT, side: 0, usdcMint: USDC_MINT, acceptablePriceQ64: 1n }), /only an open/);
+});
+
 test("request_order: close ignores amounts, increase equals open, bad input refused, slippage direction follows the program", opts, () => {
   const base = { idl, trader: TRADER, mint: MINT, side: 0, usdcMint: USDC_MINT, acceptablePriceQ64: 7n };
   const close = buildOrderInstruction({ ...base, action: "close", collateral: 9n, sizeUsd: 9n });

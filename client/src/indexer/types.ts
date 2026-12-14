@@ -142,14 +142,21 @@ export interface Trade {
   exact?: boolean;
 }
 
-/** The Ringside launch-program instruction behind a decoded trade. */
-export type LaunchTradeKind = "dev_buy" | "buy" | "sell";
+/**
+ * The Ringside launch-program instruction behind a decoded trade. `deposit` and `batch` are the two
+ * halves of an opening-batch buy: the SOL paid in (no tokens yet) and the tokens claimed (no SOL).
+ */
+export type LaunchTradeKind = "dev_buy" | "buy" | "sell" | "deposit" | "batch";
 
 /** A plain SOL transfer (used for insider funding). */
 export interface SolTransfer { signature: string; from: string; to: string; lamports: number; slot: number; timestamp: number }
 
 /** A token launch, e.g. decoded from the Ringside launch program. */
-export interface Launch { mint: string; creator: string; slot: number; timestamp: number; signature: string }
+export interface Launch {
+  mint: string; creator: string; slot: number; timestamp: number; signature: string;
+  /** Slots of the opening batch (no curve trading until it crosses); absent for a launch without one. */
+  windowSlots?: number;
+}
 
 /** A bonding curve moving to its AMM pool, e.g. the Ringside launch program's `migrate`. */
 export interface Graduation { mint: string; pool: string; slot: number; timestamp: number; signature: string; source: string }

@@ -32,6 +32,7 @@ function b58(bytes) {
   return s;
 }
 const u8 = (v) => [v & 0xff];
+const u16 = (v) => [v & 0xff, (v >>> 8) & 0xff];
 const u32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
 const u64 = (v) => { let x = BigInt(v); const o = []; for (let i = 0; i < 8; i++) { o.push(Number(x & 0xffn)); x >>= 8n; } return o; };
 const str = (s) => { const b = [...Buffer.from(s, "utf8")]; return [...u32(b.length), ...b]; };
@@ -46,11 +47,17 @@ function anchorData(name, args) {
   const out = [...ix.discriminator];
   const enc = (type, v) => {
     if (type === "u64") return u64(v);
+    if (type === "u16") return u16(v);
     if (type === "string") return str(v);
     if (type === "bool") return u8(v ? 1 : 0);
     if (type?.defined) {
       const t = IDL.types.find((x) => x.name === type.defined.name);
-      return t.type.fields.flatMap((f) => enc(f.type, v[f.name]));
+      // Fields left undefined are left out: the launches made before the opening batch use the old
+      // CreateTokenArgs, which ends at dev_buy_lamports (window_slots and cap_bps came later).
+      const fields = t.type.fields;
+      const n = fields.findIndex((f) => v[f.name] === undefined);
+      if (n >= 0 && fields.slice(n).some((f) => v[f.name] !== undefined)) throw new Error(`${type.defined.name}: only trailing fields may be left out`);
+      return fields.slice(0, n < 0 ? fields.length : n).flatMap((f) => enc(f.type, v[f.name]));
     }
     throw new Error(`unsupported ${JSON.stringify(type)}`);
   };
@@ -204,14 +211,14 @@ function computeBudget(tx) {
 }
 
 /** create_token, optionally with a dev buy. Returns the curve after it. */
-function createToken(tx, L, creator, devBuy, { cpiOnly = false } = {}) {
+function createToken(tx, L, creator, devBuy, { cpiOnly = false, windowSlots, capBps } = {}) {
   const c = newCurve();
   const accounts = anchorAccounts("create_token", {
     creator, global: A.global, mint: L.mint, curve: L.curve, curve_token_vault: L.vault, dev_lock_vault: L.devLock,
     fee_recipient: A.feeRecipient, insurance_recipient: A.insurance, metadata: L.metadata, token_metadata_program: METAPLEX,
     token_program: TOKEN, associated_token_program: ATA, system_program: SYSTEM,
   });
-  tx.top(PROGRAM, accounts, anchorData("create_token", { args: { name: "Ringside Test", symbol: "RTEST", uri: "https://example.invalid/rtest.json", dev_buy_lamports: devBuy } }));
+  tx.top(PROGRAM, accounts, anchorData("create_token", { args: { name: "Ringside Test", symbol: "RTEST", uri: "https://example.invalid/rtest.json", dev_buy_lamports: devBuy, window_slots: windowSlots, cap_bps: capBps } }));
   // Anchor `init` constraints, in declaration order.
   tx.sys(creator, L.mint, RENT_MINT, { create: true, space: 82 });
   tx.inner(TOKEN, [L.mint], b58([20, 6, ...pubkeyBytes(L.curve), 0]));
@@ -228,7 +235,10 @@ function createToken(tx, L, creator, devBuy, { cpiOnly = false } = {}) {
   tx.inner(METAPLEX, [L.metadata, L.mint, L.curve, creator, L.curve, SYSTEM], b58([33, ...str("Ringside Test"), ...str("RTEST")]));
   tx.sys(creator, L.metadata, RENT_METADATA);
   tx.inner(TOKEN, [L.mint, L.curve], b58([6, 0, 0]));
-  if (devBuy > 0n) {
+  if (devBuy > 0n && windowSlots > 0n) {
+    // With a window the dev buy is the batch's first deposit: SOL to the curve, tokens at claim_open_dev.
+    tx.sys(creator, L.curve, devBuy);
+  } else if (devBuy > 0n) {
     const q = quoteBuy(c, devBuy);
     tx.sys(creator, L.curve, q.net + q.creator);
     tx.sys(creator, A.feeRecipient, q.protocol);
@@ -387,5 +397,79 @@ const qbCreator = buy(bundle, LD, curveD, A.creator, 50_000_000n);
 const qbBundler = buy(bundle, LD, curveD, A.bundler, 70_000_000n);
 expect.bundle = { mint: LD.mint, devTokens: curveD.devTokens, creatorBuy: { gross: qbCreator.gross, out: qbCreator.out }, bundlerBuy: { gross: qbBundler.gross, out: qbBundler.out } };
 write("bundle", [bundle.build()]);
+
+// ---- an opening batch: windowed create with a dev deposit, two deposits, the claims, a market buy ----
+// Launch E opens with a 300-slot window and the 40% cap. The creator's dev buy and two buyers' deposits
+// all land in the creation slot (three wallets, one slot: a bundle if the batch counted). The first
+// claim after the window crosses the batch (one buy for the lot at one price; the cap binds, so part
+// of the SOL comes back); every claim pays its tokens out of the curve vault by a token transfer and
+// its refund and the deposit account's rent by direct lamport edits. A market buy follows the cross.
+const LE = launchAccounts("E");
+const WINDOW = 300n;
+const CAP_BPS = 4000;
+const DEPOSITS = { dev: 20_000_000n, sniper: 150_000_000n, bundler: 100_000_000n };
+const RENT_DEPOSIT = 1_336_320n; // illustrative
+const deposit = (owner) => key(`E:deposit:${owner}`);
+
+const createWin = new Tx({ label: "create-windowed", slot: SLOT + 40, timestamp: TS + 16, feePayer: A.creator });
+computeBudget(createWin);
+const curveE = createToken(createWin, LE, A.creator, DEPOSITS.dev, { windowSlots: WINDOW, capBps: CAP_BPS });
+
+function depositOpen(tx, L, buyer, lamports) {
+  const buyerAta = ata(buyer, L.mint);
+  const accounts = anchorAccounts("deposit_open", {
+    buyer, global: A.global, mint: L.mint, curve: L.curve, deposit: deposit(buyer), buyer_token_account: buyerAta,
+    token_program: TOKEN, associated_token_program: ATA, system_program: SYSTEM,
+  });
+  tx.top(PROGRAM, accounts, anchorData("deposit_open", { lamports }));
+  tx.sys(buyer, deposit(buyer), RENT_DEPOSIT, { create: true, space: 90, owner: PROGRAM });
+  tx.initAta(buyer, buyerAta, buyer, L.mint);
+  tx.sys(buyer, L.curve, lamports);
+}
+const depSniper = new Tx({ label: "deposit-sniper", slot: SLOT + 40, timestamp: TS + 16, feePayer: A.sniper });
+depositOpen(depSniper, LE, A.sniper, DEPOSITS.sniper);
+const depBundler = new Tx({ label: "deposit-bundler", slot: SLOT + 40, timestamp: TS + 16, feePayer: A.bundler });
+depositOpen(depBundler, LE, A.bundler, DEPOSITS.bundler);
+
+// The cross: one buy of the whole batch, its fill held to the cap (40% of the curve supply).
+const batchGross = DEPOSITS.dev + DEPOSITS.sniper + DEPOSITS.bundler;
+const capTokens = (CURVE_SUPPLY * BigInt(CAP_BPS)) / BPS;
+const qCross = quoteBuy({ ...curveE, realTokens: capTokens }, batchGross);
+applyBuy(curveE, qCross);
+const unspent = batchGross - qCross.gross;
+const share = (lamports) => ({ tokens: (lamports * qCross.out) / batchGross, refund: (lamports * unspent) / batchGross });
+
+const claims = new Tx({ label: "claims", slot: SLOT + 40 + Number(WINDOW), timestamp: TS + 16 + 120, feePayer: A.keeper, fee: 15_000 });
+function claimOpen(tx, L, buyer, lamports, { first = false } = {}) {
+  const buyerAta = ata(buyer, L.mint);
+  const accounts = anchorAccounts("claim_open", {
+    caller: A.keeper, global: A.global, curve: L.curve, deposit: deposit(buyer), buyer, curve_token_vault: L.vault,
+    buyer_token_account: buyerAta, fee_recipient: A.feeRecipient, insurance_recipient: A.insurance, token_program: TOKEN,
+  });
+  tx.top(PROGRAM, accounts, anchorData("claim_open", {}));
+  const { tokens, refund } = share(lamports);
+  tx.tok(L.vault, L.curve, buyerAta, buyer, L.curve, L.mint, tokens);
+  tx.direct(L.curve, buyer, refund);
+  if (first) { tx.direct(L.curve, A.feeRecipient, qCross.protocol); tx.direct(L.curve, A.insurance, qCross.insurance); }
+  tx.direct(deposit(buyer), buyer, RENT_DEPOSIT);
+  return { tokens, refund };
+}
+const claimSniper = claimOpen(claims, LE, A.sniper, DEPOSITS.sniper, { first: true });
+const claimBundler = claimOpen(claims, LE, A.bundler, DEPOSITS.bundler);
+claims.top(PROGRAM, anchorAccounts("claim_open_dev", {
+  caller: A.keeper, global: A.global, curve: LE.curve, creator: A.creator, curve_token_vault: LE.vault, dev_lock_vault: LE.devLock,
+  fee_recipient: A.feeRecipient, insurance_recipient: A.insurance, token_program: TOKEN,
+}), anchorData("claim_open_dev", {}));
+const claimDev = share(DEPOSITS.dev);
+claims.tok(LE.vault, LE.curve, LE.devLock, LE.curve, LE.curve, LE.mint, claimDev.tokens);
+claims.direct(LE.curve, A.creator, claimDev.refund);
+
+const marketBuy = new Tx({ label: "buy-after-cross", slot: SLOT + 40 + Number(WINDOW) + 1, timestamp: TS + 16 + 121, feePayer: A.whale });
+const qMarket = buy(marketBuy, LE, curveE, A.whale, 50_000_000n);
+expect.opening = {
+  mint: LE.mint, windowSlots: WINDOW, capBps: CAP_BPS, deposits: DEPOSITS, crossTokens: qCross.out, crossGross: qCross.gross, unspent,
+  claims: { sniper: claimSniper, bundler: claimBundler, dev: claimDev }, marketBuy: { gross: qMarket.gross, out: qMarket.out },
+};
+write("opening", [createWin.build(), depSniper.build(), depBundler.build(), claims.build(), marketBuy.build()]);
 
 console.log(JSON.stringify({ accounts: A, expect }, (_, v) => (typeof v === "bigint" ? v.toString() : v), 2));

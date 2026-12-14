@@ -105,6 +105,11 @@ pub fn empty_market(tier: u8, price: u128, id: usize) -> Market {
         vol_ref_slot: 0,
         vol_prev_q64: 0,
         checkpoint_epoch: 0,
+        opening_end_slot: 0,
+        queued_usd: [0; 2],
+        queued_orders: 0,
+        opening_set: false,
+        opening_fill_bps: [0; 2],
     }
 }
 
@@ -699,6 +704,7 @@ impl PerpsEngine for PlaintextEngine {
                     request_slot: s.slot,
                     bump: 0,
                     rent_payer: Pubkey::default(),
+                    opening: false,
                 },
             );
             Ok(())

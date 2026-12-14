@@ -14,6 +14,8 @@
  *     market to the pool's price,
  *   - forfeits the locked creator fees of curves that have not graduated 30 days
  *     after launch (FORFEIT_CRANK=0 turns this off).
+ *   - crosses opening batches whose window is over and pushes their claims, a few
+ *     to a transaction (OPENING_CRANK=0 turns this off).
  *
  * Liquidation and ADL eligibility is decided by the program, so the keeper
  * simulates each candidate and sends only what would succeed.
@@ -53,6 +55,7 @@ import { detectCluster } from "./cluster.js";
 import { CREATOR_FEE_FORFEIT_SECONDS, LAUNCH_PROGRAM, type CurveState, decodeCurve, decodeFeeRecipient, CPMM_PROGRAM, canonicalPoolAddress, graduateMarketIx, launchPoolAddress, marketPoolAddress, migrateIx, priceAccounts, retireMarketIx } from "./graduation.js";
 import { installLogRedaction } from "./logredact.js";
 import { keeperSteps, perpsEnabled, type KeeperStep } from "./modes.js";
+import { OPENING_DEPOSIT_LEN, batches, claimOpenDevIx, claimOpenIx, crossOpenIx, decodeOpening, decodeOpeningDeposit, openingWork, sendWithSplit } from "./opening.js";
 
 export const PERPS_PROGRAM = address(programIdsFromEnv().perps);
 export const TOKEN_PROGRAM = address("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -62,6 +65,8 @@ const CRANK_EVERY_MS = 60_000;
 const LIQ_SCAN_EVERY_MS = 15_000;
 const PYTH_EVERY_MS = 30_000;
 const GRADUATION_SCAN_EVERY_MS = 20_000;
+/** Opening batches: how often the keeper looks for windows to cross and claims to push. */
+const OPENING_SCAN_EVERY_MS = 10_000;
 const RETIRE_SCAN_EVERY_MS = 3_600_000;
 const MONITOR_EVERY_MS = 30_000;
 const COMPOUND_EVERY_MS = 3_600_000;
@@ -122,6 +127,7 @@ class Reader {
   }
   u8() { return this.d[this.o++]; }
   bool() { return this.u8() !== 0; }
+  boolOrFalse() { return this.o < this.d.byteLength ? this.bool() : false; }
   u64() { const v = this.view().getBigUint64(this.o, true); this.o += 8; return v; }
   i64() { const v = this.view().getBigInt64(this.o, true); this.o += 8; return v; }
   /** Reads a u64, or 0 when the account is too short to hold it (not yet resized). */
@@ -137,7 +143,9 @@ class Reader {
   i128() { const lo = this.u64(); const hi = this.i64(); return (hi << 64n) + lo; }
 }
 
-export interface OrderRequest { key: Address; owner: Address; market: Address; side: number; kind: number; requestSlot: bigint; rentPayer: Address }
+export interface OrderRequest { key: Address; owner: Address; market: Address; side: number; kind: number; requestSlot: bigint; rentPayer: Address;
+  /** Queued in a launch's opening window (PR 13): it waits for the cross, so it is not late before then. False on older accounts. */
+  opening: boolean }
 export interface Position { key: Address; owner: Address; market: Address; side: number; collateral: bigint; sizeUsd: bigint; entryQ64: bigint }
 export interface Market { key: Address; mint: Address; curve: Address; tier: number; reduceOnly: boolean; adlMode: boolean; bandAnchorQ64: bigint; creatorFeesLocked: bigint;
   /** True while the market has open interest (oi_long + oi_short > 0): the checkpoint sweep must refresh such markets. */
@@ -151,7 +159,8 @@ export function decodeOrder(key: Address, d: Uint8Array): OrderRequest {
   r.u64(); r.u64(); r.u128();
   const requestSlot = r.u64();
   r.u8(); // bump
-  return { key, owner, market, side, kind, requestSlot, rentPayer: r.pubkey() };
+  const rentPayer = r.pubkey();
+  return { key, owner, market, side, kind, requestSlot, rentPayer, opening: r.boolOrFalse() };
 }
 
 export function decodePosition(key: Address, d: Uint8Array): Position {
@@ -227,6 +236,7 @@ export class Keeper {
   private lastLiqScan = 0;
   private lastPrice = 0;
   private lastGradScan = 0;
+  private lastOpeningScan = 0;
   private lastRetireScan = 0;
   private lastMonitor = 0;
   private lastCompound = 0;
@@ -380,6 +390,12 @@ export class Keeper {
     if (Date.now() - this.lastGradScan > GRADUATION_SCAN_EVERY_MS) {
       this.lastGradScan = Date.now();
       await this.graduate();
+    }
+
+    // 3a. Opening batches: cross windows that are over, then push every claim.
+    if (on("opening") && Date.now() - this.lastOpeningScan > OPENING_SCAN_EVERY_MS) {
+      this.lastOpeningScan = Date.now();
+      await this.opening();
     }
 
     // 3b. Forfeit the locked creator fees of curves that never graduated (30 days; the program decides).
@@ -541,7 +557,8 @@ export class Keeper {
     const perps = this.steps.has("perpsAlerts");
     const v = perps ? await this.readVault() : null;
     const priceAge = v ? Math.floor(Date.now() / 1000) - v.solUsdTs : 0;
-    const lagging = orders.filter((o) => slot > o.requestSlot + FILL_DELAY_SLOTS + FILL_LAG_SLOTS);
+    // A queued opening order waits for its launch's cross (up to the window's length), so it is never "lagging".
+    const lagging = orders.filter((o) => !o.opening && slot > o.requestSlot + FILL_DELAY_SLOTS + FILL_LAG_SLOTS);
     const balance = async (a: Address) => (await this.rpc.getBalance(a, { commitment: "confirmed" }).send()).value;
     const keeperSol = await balance(this.signer.address);
     const conditions: Condition[] = [
@@ -626,6 +643,54 @@ export class Keeper {
     }
   }
 
+  /**
+   * Permissionless opening-batch crank: crosses every batch whose window is over, then pays every
+   * claim (tokens to the depositor's own token account, refund to the depositor) a few to a
+   * transaction, splitting a failed transaction down to single claims.
+   */
+  private async opening() {
+    const raw = async (filters: object[]) =>
+      (await this.rpc.getProgramAccounts(LAUNCH_PROGRAM, { encoding: "base64", filters } as never).send()) as unknown as { pubkey: Address; account: { data: [string, string] } }[];
+    const data = (a: { account: { data: [string, string] } }) => new Uint8Array(Buffer.from(a.account.data[0], "base64"));
+    const curves = (await raw([{ memcmp: { offset: 0n, bytes: base58(disc("account", "Curve")), encoding: "base58" } }])).map((a) => decodeOpening(a.pubkey, data(a)));
+    const deposits = (await raw([
+      { dataSize: BigInt(OPENING_DEPOSIT_LEN) },
+      { memcmp: { offset: 0n, bytes: base58(disc("account", "OpeningDeposit")), encoding: "base58" } },
+    ])).map((a) => decodeOpeningDeposit(a.pubkey, data(a)));
+    const slot = await this.rpc.getSlot({ commitment: "confirmed" }).send();
+    const work = openingWork(curves, deposits, slot);
+    clearGone(this.crankFailures, "cross:", new Set(work.cross.map((c) => c.mint as string)));
+    if (work.cross.length + work.claims.length + work.devClaims.length === 0) return;
+
+    const [global] = await getProgramDerivedAddress({ programAddress: LAUNCH_PROGRAM, seeds: [new TextEncoder().encode("global")] });
+    const g = await this.rpc.getAccountInfo(global, { encoding: "base64" }).send();
+    const gd = new Uint8Array(Buffer.from(g.value!.data[0], "base64"));
+    const feeRecipient = decodeFeeRecipient(gd);
+    const insurance = getAddressDecoder().decode(gd.subarray(8 + 64, 8 + 96));
+
+    for (const c of work.cross) {
+      await this.tracked(`cross:${c.mint}`, async () => {
+        await this.sendIx(await crossOpenIx(c.mint, feeRecipient, insurance));
+        console.log(`[keeper] crossed the opening batch of ${c.mint}: ${c.batchGrossLamports} lamports from ${c.batchDepositors} deposits`);
+      });
+    }
+    for (const group of batches(work.claims)) {
+      await this.guard(`claims:${group[0].key}`, async () => {
+        const failed = await sendWithSplit(group, async (items) =>
+          this.sendIxs(await Promise.all(items.map((d) => claimOpenIx(this.signer.address, d.mint, d.buyer, feeRecipient, insurance))), 200_000 + 60_000 * items.length),
+        );
+        for (const d of failed) console.warn(`[keeper] claim ${d.key} (${d.buyer} on ${d.mint}) failed alone; retrying next pass`);
+        if (group.length > failed.length) console.log(`[keeper] paid ${group.length - failed.length} opening claims`);
+      });
+    }
+    for (const c of work.devClaims) {
+      await this.tracked(`devclaim:${c.mint}`, async () => {
+        await this.sendIx(await claimOpenDevIx(this.signer.address, c.mint, c.creator, feeRecipient, insurance));
+        console.log(`[keeper] locked the dev share of ${c.mint}'s opening batch`);
+      });
+    }
+  }
+
   private async graduate() {
     const decoded = await this.launchCurves();
     for (const c of decoded.filter((c) => c.complete && !c.migrated)) {
@@ -656,13 +721,13 @@ export class Keeper {
     }
   }
 
-  private async build(ix: Instruction, computeUnits?: number) {
+  private async build(ix: Instruction | Instruction[], computeUnits?: number) {
     const { value: blockhash } = await this.rpc.getLatestBlockhash().send();
     const msg = pipe(
       createTransactionMessage({ version: 0 }),
       (m) => setTransactionMessageFeePayerSigner(this.signer, m),
       (m) => setTransactionMessageLifetimeUsingBlockhash(blockhash, m),
-      (m) => appendTransactionMessageInstructions(computeUnits ? [computeUnitLimit(computeUnits), ix] : [ix], m),
+      (m) => appendTransactionMessageInstructions([...(computeUnits ? [computeUnitLimit(computeUnits)] : []), ...(Array.isArray(ix) ? ix : [ix])], m),
     );
     return signTransactionMessageWithSigners(msg);
   }
@@ -679,6 +744,11 @@ export class Keeper {
       .send();
     if (sim.value.err === null) return { ok: true, reason: "" };
     return { ok: false, reason: simulationReason(sim.value.logs ?? [], sim.value.err) };
+  }
+
+  private async sendIxs(ixs: Instruction[], computeUnits?: number) {
+    const tx = await this.build(ixs, computeUnits);
+    await this.send(tx as Parameters<typeof this.send>[0], { commitment: "confirmed" });
   }
 
   private async sendIx(ix: Instruction, computeUnits?: number) {
@@ -825,7 +895,7 @@ async function main() {
   }
   const mode = perpsEnabled(process.env.PERPS_ENABLED, perpsExists);
   const keeper = new Keeper(rpc, ws, signerKp, address(usdc ?? "11111111111111111111111111111111"));
-  keeper.steps = keeperSteps({ perps: mode.enabled, compoundEnv: process.env.COMPOUND_PROTOCOL_FEES, forfeitEnv: process.env.FORFEIT_CRANK });
+  keeper.steps = keeperSteps({ perps: mode.enabled, compoundEnv: process.env.COMPOUND_PROTOCOL_FEES, forfeitEnv: process.env.FORFEIT_CRANK, openingEnv: process.env.OPENING_CRANK });
   await keeper.init();
   if (!mode.enabled) {
     console.log(`[keeper] perps cranks are OFF (${mode.reason}): only migrate and the creator-fee forfeit crank run`);
