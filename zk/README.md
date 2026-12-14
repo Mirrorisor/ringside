@@ -34,6 +34,8 @@ the `.zkey` and `.ptau` files are generated and gitignored. Before any mainnet d
 multi-party ceremony (a public phase 1 plus independent phase-2 contributors per circuit) and regenerate
 `vk.rs` and the fixtures. The program's `set_mark` only works in `devnet` builds (an Authority-priced test market).
 
+The ceremony rules are in `docs/zk-ceremony.md`.
+
 ## Tests
 
 ```
