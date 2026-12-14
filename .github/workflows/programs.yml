@@ -10,8 +10,11 @@ permissions:
   contents: read
 
 env:
-  AGAVE_VERSION: v2.3.13
-  ANCHOR_VERSION: 0.31.1
+  # SBPFv3 (SIMD-0500: devnet and mainnet refuse to deploy or upgrade anything else). Anchor 0.31.3 passes
+  # --arch v3 itself; its default platform-tools (v1.46.1) is too old, so builds pass SBF_TOOLS_VERSION.
+  AGAVE_VERSION: v4.3.0
+  ANCHOR_VERSION: 0.31.3
+  SBF_TOOLS_VERSION: v1.57
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -57,13 +60,20 @@ jobs:
       - name: anchor build (mainnet)
         run: |
           set -o pipefail
-          anchor build 2>&1 | tee build-mainnet.log
+          anchor build --tools-version "$SBF_TOOLS_VERSION" 2>&1 | tee build-mainnet.log
       - name: anchor build (devnet feature, programs only)
         run: |
           set -o pipefail
           cp -r target/idl "$RUNNER_TEMP/idl-mainnet"
-          anchor build --no-idl -- --features devnet 2>&1 | tee build-devnet.log
+          mkdir -p "$RUNNER_TEMP/so-mainnet" && cp target/deploy/*.so "$RUNNER_TEMP/so-mainnet/"
+          anchor build --no-idl --tools-version "$SBF_TOOLS_VERSION" -- --features devnet 2>&1 | tee build-devnet.log
           rm -rf target/idl && cp -r "$RUNNER_TEMP/idl-mainnet" target/idl
+      - name: Every program is SBPFv3 (ELF e_flags 0x3), mainnet and devnet builds
+        run: |
+          set -euo pipefail
+          . scripts/sbf-common.sh
+          require_sbpfv3 "$RUNNER_TEMP"/so-mainnet/*.so target/deploy/*.so
+          for f in "$RUNNER_TEMP"/so-mainnet/*.so target/deploy/*.so; do echo "$f: $(readelf -h "$f" | grep Flags)"; done
       - name: No SBF stack-frame warnings
         run: |
           if grep -qi "stack offset" build-mainnet.log build-devnet.log; then
