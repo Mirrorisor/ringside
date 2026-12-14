@@ -1,17 +1,19 @@
 pragma circom 2.1.0;
 
-include "circomlib/circuits/poseidon.circom";
+include "poseidon_ref.circom";
+include "poseidon_constants_bls12381.circom";
 include "circomlib/circuits/bitify.circom";
 include "circomlib/circuits/comparators.circom";
 
-// Position commitment c = Poseidon(ownerSecret, side, N, salt).
+// Position commitment c = Poseidon(ownerSecret, side, N, salt), the reference Poseidon over BLS12-381's scalar field
+// (poseidon_ref.circom; spec/poseidon.mjs computes the same value).
 template Commit() {
     signal input ownerSecret;
     signal input side;
     signal input N;
     signal input salt;
     signal output c;
-    component h = Poseidon(4);
+    component h = PoseidonRef(4);
     h.inputs[0] <== ownerSecret;
     h.inputs[1] <== side;
     h.inputs[2] <== N;

@@ -1,5 +1,4 @@
-//! Groth16 over BLS12-381 with Solana's BLS12-381 syscalls (see `bls`). Not yet wired to any instruction: the
-//! program still verifies BN254 proofs (`verify`) until the circuits and keys switch curve.
+//! Groth16 over BLS12-381 with Solana's BLS12-381 syscalls (see `bls`): every proof the program checks.
 //!
 //! Wire proof: 192 bytes, compressed: `a` = -A (48), `b` = B (96), `c` = C (48). Compressed points keep a proof
 //! inside one legacy transaction (the uncompressed form is 384 bytes); decompressing costs two syscalls.
@@ -12,7 +11,7 @@ use crate::state::ZkError;
 
 /// A Groth16 proof over BLS12-381, compressed (Zcash / IETF encoding), with `a` already negated.
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Debug)]
-pub struct BlsProof {
+pub struct ZkProof {
     pub a: [u8; 48],
     pub b: [u8; 96],
     pub c: [u8; 48],
@@ -36,7 +35,7 @@ pub const R_BE: [u8; 32] = [
 
 /// Verifies `proof` against `vk` for exactly these public inputs (32-byte big-endian, each below r). Any failure,
 /// including a wrong input count, a bad point or an input not below r, is `BadProof`.
-pub fn verify_bls<const N: usize>(vk: &BlsVerifyingKey, proof: &BlsProof, inputs: &[[u8; 32]; N]) -> Result<()> {
+pub fn verify_bls<const N: usize>(vk: &BlsVerifyingKey, proof: &ZkProof, inputs: &[[u8; 32]; N]) -> Result<()> {
     if verify_inner(vk, proof, inputs) == Some(true) {
         Ok(())
     } else {
@@ -44,7 +43,7 @@ pub fn verify_bls<const N: usize>(vk: &BlsVerifyingKey, proof: &BlsProof, inputs
     }
 }
 
-fn verify_inner<const N: usize>(vk: &BlsVerifyingKey, proof: &BlsProof, inputs: &[[u8; 32]; N]) -> Option<bool> {
+fn verify_inner<const N: usize>(vk: &BlsVerifyingKey, proof: &ZkProof, inputs: &[[u8; 32]; N]) -> Option<bool> {
     if vk.ic.len() != N + 1 || inputs.iter().any(|x| *x >= R_BE) {
         return None;
     }
@@ -86,7 +85,7 @@ mod tests {
         gamma: G2,
         delta: G2,
         ic: Vec<G1>,
-        proofs: Vec<(BlsProof, [[u8; 32]; 3])>,
+        proofs: Vec<(ZkProof, [[u8; 32]; 3])>,
     }
     impl Sample {
         fn vk(&self) -> BlsVerifyingKey<'_> {
@@ -105,7 +104,7 @@ mod tests {
             .iter()
             .map(|p| {
                 let public: Vec<[u8; 32]> = p["public"].as_array().unwrap().iter().map(|x| arr::<32>(&s(x))).collect();
-                (BlsProof { a: arr(&s(&p["a"])), b: arr(&s(&p["b"])), c: arr(&s(&p["c"])) }, public.try_into().unwrap())
+                (ZkProof { a: arr(&s(&p["a"])), b: arr(&s(&p["b"])), c: arr(&s(&p["c"])) }, public.try_into().unwrap())
             })
             .collect();
         Sample {

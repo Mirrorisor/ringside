@@ -113,7 +113,7 @@ async fn verify_accepts_open_long_ok_and_rejects_it_with_one_public_input_change
         }
         // a different circuit's key refuses it too (wrong length), and a tampered proof fails
         let mut bad_proof = proof;
-        bad_proof.c[63] ^= 1;
+        bad_proof.c[47] ^= 1;
         env.warp(1).await;
         let ix = env.check_proof_ix(kind, bad_proof, inputs.clone());
         let e = env.send(&[ix], &[]).await.unwrap_err();

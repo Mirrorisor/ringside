@@ -53,6 +53,14 @@ circuits on both curves (the health inequality stays below 2^240; BN254's field 
 2^255). Changing the curve changes every commitment, position secret and key: settle or close live positions
 first, then regenerate everything below.
 
+The curve is **BLS12-381** (it was BN254 until the switch). The program verifies proofs with Solana's BLS12-381
+syscalls (SIMD-0388) in `programs/ringside_zk_perps/src/verify_bls.rs`; `verify.rs` re-exports it as `verify` and
+`ZkProof`. A proof on the wire is compressed (Zcash / IETF encoding): `a` = -A (48 bytes), `b` = B (96), `c` = C (48),
+192 bytes in all, the same size the payouts spec assumes. `spec/bls12381.mjs` (`proofToWire`, `vkToProgram`) and
+`client/src/zk/prove.ts` (`encodeProof`) write that encoding, and `scripts/export-vk.mjs` writes the keys as
+`BlsVerifyingKey` constants with uncompressed points. SIMD-0388 must be active on the cluster before this program
+is deployed there: `solana feature status b1sgUiJ3qu7hYm3tNDyyqZNQd6gLGJmJppnLNa93PCQ -u devnet`.
+
 ### Poseidon on BLS12-381
 
 circomlib's Poseidon only has BN254 constants, so on BLS12-381 the circuits use `circuits/lib/poseidon_ref.circom`
