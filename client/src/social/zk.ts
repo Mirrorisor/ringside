@@ -38,6 +38,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { HttpError, bad } from "./errors.js";
 import { revealMessage } from "../zk/revealmsg.js";
 import { HASH_HEX, NONCE_HEX, sealHash } from "../zk/thesisseal.js";
+import { ZK_CURVE } from "../zk/curve.js";
 import { decodeSignature, isWallet, verifyEd25519 } from "./siws.js";
 import type { SocialStore, ZkPosition, ZkShare } from "./store.js";
 
@@ -47,7 +48,7 @@ export const FEED_THESES = 50;
 /** At most this many theses per wallet in any 24 hours. */
 export const THESES_PER_DAY = 10;
 const DAY_MS = 86_400_000;
-const FIELD_P = 21888242871839275222246405745257275088548364400416034343698204186575808495617n; // BN254 scalar field (same as src/zk/field.ts)
+const FIELD_P = ZK_CURVE.r; // proof curve scalar field (same as src/zk/field.ts)
 const U64_MAX = (1n << 64n) - 1n;
 const MAX_PRICE = 1e12;
 const VIEW_TTL_MS = 5_000;

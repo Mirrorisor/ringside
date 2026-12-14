@@ -8,6 +8,8 @@ export {
   ROOT_LEN, KEYRING_KEY_LEN, KEYRING_SALT_LEN, ENVELOPE_ID_LEN, PAYLOAD_LEN, ENVELOPE_LEN, SECRET_BOX_LEN, MAX_ENVELOPES, RECOVERY_SECRET_LEN, RECOVERY_CODE_CHARS,
 } from "./keyring.js";
 export type { EnvelopeKind, Cluster, KeyringContext, KeyringPayload, ParsedEnvelope, RecoveryParse } from "./keyring.js";
+export { ZK_CURVE, ZK_CURVES } from "./curve.js";
+export type { ZkCurve, ZkCurveName } from "./curve.js";
 export { commitment } from "./commit.js";
 export { sealMemo, openMemo, openMemoAny, MEMO_LEN, MEMO_KEY_V1, MEMO_KEY_V2 } from "./memo.js";
 export type { MemoKey, MemoKeyVersion } from "./memo.js";
