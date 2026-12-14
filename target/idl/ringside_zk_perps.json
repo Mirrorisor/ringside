@@ -3437,52 +3437,52 @@
       "msg": "the keyring changed since it was read; read it again"
     },
     {
-      "code": 6036,
+      "code": 6037,
       "name": "SessionBadKey",
       "msg": "a session key must be a real key other than the owner"
     },
     {
-      "code": 6037,
+      "code": 6038,
       "name": "SessionBadTerms",
       "msg": "session terms out of range: 1 to 4 distinct markets, at least one open and a float above zero"
     },
     {
-      "code": 6038,
+      "code": 6039,
       "name": "SessionBadExpiry",
       "msg": "a session must end after the current slot and within about 7 days"
     },
     {
-      "code": 6039,
+      "code": 6040,
       "name": "SessionExpired",
       "msg": "this session has expired"
     },
     {
-      "code": 6040,
+      "code": 6041,
       "name": "SessionMarketNotListed",
       "msg": "this session may not open on that market"
     },
     {
-      "code": 6041,
+      "code": 6042,
       "name": "SessionTierTooHigh",
       "msg": "this session may not open at that tier"
     },
     {
-      "code": 6042,
+      "code": 6043,
       "name": "SessionOpensUsed",
       "msg": "this session has used all its opens"
     },
     {
-      "code": 6043,
+      "code": 6044,
       "name": "SessionWrongOwner",
       "msg": "the position does not belong to this session's owner"
     },
     {
-      "code": 6044,
+      "code": 6045,
       "name": "SessionWrongMint",
       "msg": "the market's mint is not the session float's mint"
     },
     {
-      "code": 6045,
+      "code": 6046,
       "name": "SessionFloatTooLow",
       "msg": "the session float cannot pay this tier"
     }
@@ -3730,7 +3730,7 @@
           {
             "name": "memo",
             "docs": [
-              "Opaque 64 bytes the owner's device wrote at request (nonce ‖ AEAD ciphertext ‖ tag) so it can recover",
+              "Opaque 64 bytes the owner's device wrote at request (nonce \u2016 AEAD ciphertext \u2016 tag) so it can recover",
               "the position from chain alone. Stored verbatim; never interpreted or changed by any instruction."
             ],
             "type": {
