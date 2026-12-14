@@ -71,8 +71,11 @@ Put `$ID` in these places in the repo (`git checkout -b zk-devnet-deploy` first)
 
 ```bash
 cd <repo>
-anchor build -p ringside_zk_perps -- --features devnet
+anchor build -p ringside_zk_perps --tools-version v1.57 -- --features devnet
+readelf -h target/deploy/ringside_zk_perps.so | grep Flags    # must say 0x3 (SBPFv3)
 ```
+
+This needs Agave 4.3.0+ and anchor-cli 0.31.3 (see HARDENING.md, "Toolchain"). Devnet refuses to deploy or upgrade a program that is not SBPFv3; an older toolchain builds the old format and step 4 then fails with "Detected sbpf_version required by the executable which are not enabled". If that happens, `solana program close --buffers --keypair ~/zk-devnet/deploy-wallet.json --url devnet` gets back the SOL the failed attempt left in a buffer.
 
 Only a `--features devnet` build can use the Authority price source (`set_mark`); a mainnet build refuses it in `validate_params`.
 

@@ -171,7 +171,7 @@ async fn lp_withdraw_below_reserve_fails() {
 }
 
 /// Runs the real SBF build (with `test-hooks`) and records the compute units one `verify` uses.
-/// Build first: `cargo build-sbf --manifest-path programs/ringside_zk_perps/Cargo.toml --features test-hooks --sbf-out-dir /tmp/zk-sbf-test`
+/// Build first: `cargo build-sbf --arch v3 --tools-version v1.57 --manifest-path programs/ringside_zk_perps/Cargo.toml --features test-hooks --sbf-out-dir /tmp/zk-sbf-test`
 /// (or set `ZK_SBF_DIR`). Skipped when the .so is missing.
 #[tokio::test]
 async fn verify_cu_on_sbf() {

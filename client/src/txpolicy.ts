@@ -13,6 +13,13 @@ import {
   type Transaction,
 } from "@solana/kit";
 
+/** Transaction versions the relayer and the sponsor read. Anything else is refused before any other check. */
+export const KNOWN_VERSIONS: readonly unknown[] = ["legacy", 0, 1];
+const COMPUTE_BUDGET = "ComputeBudget111111111111111111111111111111";
+
+/** The limits a v1 transaction carries in its message (SIMD-0385). Both limits must be set: unset, they budget zero and the transaction fails. */
+export type V1Config = { computeUnitLimit: number; loadedAccountsDataSizeLimit: number; priorityFeeLamports: bigint };
+
 /**
  * A structured refusal the app can show. `instruction` is the index of the
  * offending instruction, if any. `internal` is for server logs only and must
@@ -54,7 +61,24 @@ export type Decoded = {
   instructions: Ix[];
   /** Addresses with a signature slot, fee payer included. */
   signerSlots: Address[];
+  version: "legacy" | 0 | 1;
+  /** Set for v1 only: its compute limit, loaded-data limit and flat priority fee. */
+  v1?: V1Config;
 };
+
+/**
+ * Reads a decompiled v1 message's limits. Refuses one that leaves either limit unset (it can only fail) or that also carries compute-budget
+ * instructions (v1 takes its limits from the message alone).
+ */
+export function v1ConfigOf(
+  config: { computeUnitLimit?: number; loadedAccountsDataSizeLimit?: number; priorityFeeLamports?: bigint } | undefined,
+  programs: readonly Address[],
+): V1Config | Refusal {
+  const i = programs.findIndex((p) => p === COMPUTE_BUDGET);
+  if (i >= 0) return refuse(400, "compute_budget_in_v1", `Instruction ${i}: a v1 transaction sets its limits in the message, not with compute budget instructions`, { instruction: i });
+  if (!config?.computeUnitLimit || !config.loadedAccountsDataSizeLimit) return refuse(400, "v1_limits", "A v1 transaction must set its compute unit limit and loaded account data limit.");
+  return { computeUnitLimit: config.computeUnitLimit, loadedAccountsDataSizeLimit: config.loadedAccountsDataSizeLimit, priorityFeeLamports: config.priorityFeeLamports ?? 0n };
+}
 
 /** The lookup-table addresses a wire transaction references (empty for legacy / static v0). */
 export function lookupTablesOf(wireBase64: string): Address[] {
@@ -85,6 +109,7 @@ export function decodeWire(
   try {
     tx = getTransactionDecoder().decode(Buffer.from(wireBase64, "base64"));
     const compiled = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+    if (!KNOWN_VERSIONS.includes(compiled.version)) return refuse(400, "unsupported_version", "Only legacy, v0 and v1 transactions are accepted.");
     const hasLookups = compiled.version === 0 && (compiled.addressTableLookups?.length ?? 0) > 0;
     if (hasLookups && !opts.lookups) return refuse(400, "lookup_tables", "Address lookup tables are not accepted.");
     message = decompileTransactionMessage(compiled as never, hasLookups ? { addressesByLookupTableAddress: opts.lookups } : undefined);
@@ -102,7 +127,14 @@ export function decodeWire(
     data: new Uint8Array(ix.data ?? []),
   }));
   if (instructions.length === 0) return refuse(400, "empty", "No instructions.");
-  return { ok: true, tx, feePayer: message.feePayer.address, instructions, signerSlots: Object.keys(tx.signatures) as Address[] };
+  const version = message.version as Decoded["version"];
+  let v1: V1Config | undefined;
+  if (version === 1) {
+    const c = v1ConfigOf((message as { config?: Parameters<typeof v1ConfigOf>[0] }).config, instructions.map((ix) => ix.programAddress));
+    if ("ok" in c) return c;
+    v1 = c;
+  }
+  return { ok: true, tx, feePayer: message.feePayer.address, instructions, signerSlots: Object.keys(tx.signatures) as Address[], version, ...(v1 ? { v1 } : {}) };
 }
 
 /**

@@ -1,5 +1,5 @@
 /**
- * ZK keeper CLI.  node dist/zk/keeper-cli.js --rpc <url> --program <id> --keypair <path outside the repo> --sources 1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<mint> [--interval 10]
+ * ZK keeper CLI.  node dist/zk/keeper-cli.js --rpc <url> --program <id> --keypair <path outside the repo> --sources 1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<mint> [--interval 10] [--v1]
  * Serves every market in --sources (env fallback ZK_MARKET_SOURCES) with ONE program-account scan per pass and one batched set_mark transaction.
  * Old form still works: `--market 1 --mark-bot` is `--sources 1:hl:SOL`; `--market 1` alone keeps the market but posts no marks.
  * Prices: Hyperliquid mids (HL_API_URL overrides the endpoint; https, or http on localhost) and the paper service (ZK_PAPER_URL, default http://social:8791).
@@ -18,7 +18,7 @@ import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction } from "@solana/spl-token";
 import { zkProgram } from "./program.js";
-import { KeeperBackoff, KeeperUsdcAccounts, loadKeeperKeypair, MultiMarkBot, PythFeedPusher, defaultFeeds, fetchMarkets, afterMarksPosted, chainClock, pythKeyProblem, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
+import { keeperV1Options, V1_MAX_ACTIONS, KeeperBackoff, KeeperUsdcAccounts, loadKeeperKeypair, MultiMarkBot, PythFeedPusher, defaultFeeds, fetchMarkets, afterMarksPosted, chainClock, pythKeyProblem, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
 import { hermesFeedPoster } from "./pythpush.js";
 
 function parse(argv: string[]) {
@@ -27,7 +27,7 @@ function parse(argv: string[]) {
     const a = argv[i];
     if (!a.startsWith("--")) throw new Error(`unexpected argument ${a}`);
     const k = a.slice(2);
-    if (k === "mark-bot" || k === "faucet") o[k] = true;
+    if (k === "mark-bot" || k === "faucet" || k === "v1") o[k] = true;
     else { const v = argv[++i]; if (v === undefined) throw new Error(`--${k} needs a value`); o[k] = v; }
   }
   return o;
@@ -49,6 +49,8 @@ async function main() {
   const conn = new Connection(rpc, "confirmed");
   const program = zkProgram(new AnchorProvider(conn, new Wallet(signer), { commitment: "confirmed" }), programId, idl);
   const log = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
+  // v1 transactions (cheaper positions PR 6): only where the cluster has SIMD-0385; a refusal falls back to legacy on its own.
+  const v1 = keeperV1Options(f, process.env, rpc);
 
   const first = await fetchMarkets(conn, program, marketIds);
   const keyProblem = pythKeyProblem(sources, first.markets, process.env.PYTH_API_KEY);
@@ -92,7 +94,7 @@ async function main() {
         // The marks (or Pyth updates) just posted, for the plan (one getMultipleAccountsInfo, no second scan), with a slot read after them.
         scan = await afterMarksPosted(scan, () => fetchMarkets(conn, program, marketIds), () => chainClock(conn));
       }
-      const rs = await runPass(conn, program, scan, signer, { log, backoff, sources }, warned);
+      const rs = await runPass(conn, program, scan, signer, { log, backoff, sources, ...(v1 ? { v1, maxActions: V1_MAX_ACTIONS } : {}) }, warned);
       let sent = 0, noops = 0, failed = 0, planned = 0;
       for (const r of rs.values()) { sent += r.sent; noops += r.noops; failed += r.failed; planned += r.planned.length; }
       if (planned) log(`pass: ${sent} sent, ${noops} noop, ${failed} failed`);

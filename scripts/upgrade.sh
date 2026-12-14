@@ -13,6 +13,7 @@ set -euo pipefail
 . "$HOME/.cargo/env" 2>/dev/null || true
 export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
 cd "$(dirname "$0")/.."
+. scripts/sbf-common.sh
 say() { printf '\n\033[1m▸ %s\033[0m\n' "$*"; }
 
 KEYFILE=${HELIUS_KEY_FILE:-/mnt/c/Users/glyde/Documents/helius-key.txt}
@@ -28,7 +29,7 @@ WALLET="$HOME/.config/solana/id.json"
 redact() { sed -E 's/api-key=[A-Za-z0-9-]+/api-key=<redacted>/g'; }
 
 build() { # build [anchor args...]
-  anchor build "$@" -- --features devnet 2>&1 | redact > /tmp/ringside-build.log || { tail -30 /tmp/ringside-build.log; exit 1; }
+  anchor build --tools-version "$SBF_TOOLS_VERSION" "$@" -- --features devnet 2>&1 | redact > /tmp/ringside-build.log || { tail -30 /tmp/ringside-build.log; exit 1; }
   tail -3 /tmp/ringside-build.log
   stack_check
 }
@@ -42,8 +43,10 @@ if grep -qi "stack offset" /tmp/ringside-build.log; then
   exit 1
 fi
 }
-say "Building with the devnet feature"
+say "Building with the devnet feature (SBPFv3)"
+require_sbf_toolchain
 build
+require_sbpfv3 target/deploy/ringside_perps.so target/deploy/ringside_launch.so
 
 # --- Upgrade, one program at a time ---------------------------------------------------
 # Each upgrade temporarily holds about the program's size in SOL (refunded when it
@@ -120,6 +123,7 @@ for p in ringside_launch ringside_perps; do
     CARGO_PROFILE_RELEASE_OPT_LEVEL=s build -p "$p"
     size=$(stat -c%s target/deploy/$p.so)
     grow=$(( size > cur ? size - cur + 4096 : 0 ))
+    require_sbpfv3 target/deploy/$p.so
     echo "  $p is now $size bytes"
   fi
   ensure $(( (grow + size + 400) * lamports_per_byte + 20000000 )) "the $p upgrade"

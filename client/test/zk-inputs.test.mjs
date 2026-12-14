@@ -113,7 +113,7 @@ test("requestOpenIx account metas match the program's RequestOpen order", async 
     bandLo: B(m.inputs.bandLo), bandHi: B(m.inputs.bandHi), lo: B(m.inputs.lo), hi: B(m.inputs.hi), proof, memo,
   });
   assert.equal(ixs.length, 2);
-  const cu = ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 });
+  const cu = ComputeBudgetProgram.setComputeUnitLimit({ units: 200_000 }); // measured request_open limit (cheaper positions PR 2)
   assert.deepEqual(ixs[0].data, cu.data);
   assert.equal(ixs[0].programId.toBase58(), cu.programId.toBase58());
   const ix = ixs[1];
