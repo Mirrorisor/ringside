@@ -22,6 +22,7 @@ import { fallbackMarkets, loadMarketsInfo, marketOwnerOk, resolveMarketId } from
 import { pageMark, pagePriceSource, priceAccounts, priceRemaining, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError } from "../../src/zk/page/faucet";
+import { openGate, OPEN_GATE_COPY } from "../../src/zk/page/opengate";
 // Passkey keys (passkey plan PRs 6 to 9): set-up, unlock (passkey, wallet signature over the site's SIWS text, recovery code), managing ways in and the card's pure state.
 import {
   keyringPda, decodeKeyring, initKeyringIx, checkPasskeySite, RINGSIDE_PASSKEY_RP_ID, startSetup, enrollPasskey, confirmRecoveryCode, finishSetup, wipeSetup, unlockOrder,
@@ -309,6 +310,10 @@ async function doOpen() {
   await run("Preparing your position", async () => {
     const { program: p, connection: conn } = chainSetup();
     const owner = external!.owner;
+    // Recovery code before the first open: re-read the keyring now, since another device may have changed it since unlock.
+    const keyringKeys = memoVersion !== MEMO_KEY_V1;
+    const gate = openGate({ passkeysOn, keyringKeys, firstOpen: keyringPanel.mode === "choose" && keyringPanel.canSetUp, envelopes: keyringKeys ? (await readKeyring())?.envelopes ?? null : null });
+    if (!gate.ok) throw new Error(OPEN_GATE_COPY[gate.reason]);
     const m0 = await readMarket(marketId);
     // Before anything is deposited: only a market run by the key this build trusts (VITE_ZK_AUTHORITY).
     if (!marketOwnerOk((m0.raw.authority as PublicKey).toBase58(), expectedAuthority)) throw new Error(COPY.wrongOwner);
