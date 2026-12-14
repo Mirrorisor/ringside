@@ -1,12 +1,14 @@
 import { buildPoseidon } from "circomlibjs";
+import { ZK_CURVE } from "./curve.js";
 
-/** BN254 scalar field order. */
-export const FIELD_P = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
+/** Scalar field order of the proof curve (curve.ts): every secret, commitment and Poseidon value is below it. */
+export const FIELD_P = ZK_CURVE.r;
 
 let poseidonP: ReturnType<typeof buildPoseidon> | null = null;
 
-/** Poseidon (circomlib parameters; arity = inputs.length, 2..4 used). */
+/** Poseidon over the proof curve's scalar field (BN254: circomlib parameters; arity = inputs.length, 2..4 used). */
 export async function poseidon(inputs: bigint[]): Promise<bigint> {
+  if (ZK_CURVE.name !== "bn254") throw new Error(`poseidon: no parameters for ${ZK_CURVE.name} yet`);
   poseidonP ??= buildPoseidon();
   const p = await poseidonP;
   return p.F.toObject(p(inputs));

@@ -1,5 +1,5 @@
 // Reference maths for the private perps circuits. bigint only, no floats.
-import { buildPoseidon } from 'circomlibjs';
+import { poseidon } from './poseidon.mjs';
 
 const F = 10n ** 12n; // FUNDING_SCALE
 const BPS = 10n ** 4n;
@@ -41,8 +41,7 @@ export function payout({ side, N, C, E, M, Iclose, Isnap, maxPayoutMult }) {
   return p > cap ? cap : p;
 }
 
-// circomlib-compatible Poseidon(4) over [ownerSecret, side, N, salt]; built once.
-const poseidon = await buildPoseidon();
+// Poseidon(4) over [ownerSecret, side, N, salt], on the configured curve (spec/curve.json).
 export function commitment({ ownerSecret, side, N, salt }) {
-  return poseidon.F.toObject(poseidon([ownerSecret, side, N, salt]));
+  return poseidon([ownerSecret, side, N, salt]);
 }
