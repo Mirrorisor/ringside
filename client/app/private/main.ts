@@ -13,6 +13,7 @@ import {
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import { WorkerProver, type WorkerLike } from "../../src/zk/prover-worker-core";
+import { browserProverCacheDeps, loadManifest, proverFile, pruneProverCache, type ProverManifest } from "../../src/zk/page/prover-cache";
 import type { Witness } from "../../src/zk/inputs";
 import idl from "../../../target/idl/ringside_zk_perps.json";
 import { initialState, openPreview, positionView, randomAccountId, reduce, sameSignature, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
@@ -60,6 +61,8 @@ const configured = missing.length === 0 && programId !== null;
 let state: State = initialState({ ok: configured, missing: [...new Set(missing)], markets: fallback });
 const currentCoin = () => state.markets.find((m) => m.id === state.marketId)?.coin ?? coin;
 const render = mount(document.getElementById("app")!);
+// After this module has run (the cache helpers below are declared later in the file).
+setTimeout(() => void prefetchProverFiles(), 0);
 let walletLabel = "";
 let social: SocialState = initialSocial();
 const dispatch = (e: PageEvent) => { state = reduce(state, e); paint(); };
@@ -114,18 +117,26 @@ async function send(ixs: TransactionInstruction[]): Promise<string> {
 }
 
 // ---- proving files (fetched once, kept as bytes in memory) --------------------------------------------------------------------
+// Prover files come from Cache Storage when their bytes still match the server's hash list (phone proving plan PR 3).
 const fileCache = new Map<Circuit, ProverFiles>();
+const proverCacheDeps = browserProverCacheDeps();
+let manifestP: Promise<ProverManifest> | null = null;
+const manifest = () => (manifestP ??= loadManifest(proverCacheDeps).catch((e) => { manifestP = null; throw e; }));
 async function files(c: Circuit): Promise<ProverFiles> {
   const hit = fileCache.get(c);
   if (hit) return hit;
-  const get = async (n: string) => {
-    const r = await fetch(`./zk/${n}`);
-    if (!r.ok) throw new Error(`Proving file ${n} is missing on this server (run npm run zk:artifacts).`);
-    return new Uint8Array(await r.arrayBuffer());
-  };
-  const f = { wasm: await get(`${c}.wasm`), zkey: await get(`${c}_final.zkey`) };
+  const m = await manifest();
+  const f = { wasm: await proverFile(`${c}.wasm`, m, proverCacheDeps), zkey: await proverFile(`${c}_final.zkey`, m, proverCacheDeps) };
   fileCache.set(c, f);
   return f;
+}
+/** Fetches the prover files in the background when the page opens, so the first proof does not wait on them. */
+async function prefetchProverFiles(): Promise<void> {
+  try {
+    const m = await manifest();
+    await pruneProverCache(m, proverCacheDeps);
+    for (const c of ["open", "refresh", "settle"] as Circuit[]) await files(c);
+  } catch { /* the proof itself reports a missing or mismatched file */ }
 }
 
 // Proofs run in a Web Worker that keeps each circuit's files loaded (phone proving plan PR 2), so the page stays
