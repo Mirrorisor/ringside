@@ -282,6 +282,9 @@ pub mod ringside_zk_perps {
             });
         if provable {
             let mark = mark.unwrap_or_default();
+            // On a market priced from a ringside_perps market, open only while the anchor is current (the launch fill rule): otherwise
+            // this errors and the keeper retries, and an open that never gets a current anchor expires at the end of its window.
+            check_fill_price(m, ctx.remaining_accounts, mark, clock.slot, clock.unix_timestamp)?;
             a.entry_q64 = mark;
             a.max_payout_mult = m.max_payout_mult;
             a.close_fee = m.close_fee;
@@ -404,6 +407,9 @@ pub mod ringside_zk_perps {
         // The close mark must be unknown at request time, like the open fill price.
         require!(mk.newer_than(a.request_slot, a.closed_ts), ZkError::PriceNotNewer);
         let mark = mk.q64;
+        // The launch fill rule, as for opens: a close waits (the keeper retries) until the anchor is current. The position stays
+        // PendingClose meanwhile, so it is still watched for range and can still be forfeited.
+        check_fill_price(m, ctx.remaining_accounts, mark, clock.slot, clock.unix_timestamp)?;
         accrue_funding(m, clock.unix_timestamp)?;
         a.close_mark_q64 = mark;
         a.close_index = m.funding_index;

@@ -1479,6 +1479,7 @@ dependencies = [
  "anchor-lang",
  "anchor-spl",
  "groth16-solana",
+ "ringside_launch",
  "ringside_perps",
  "serde_json",
 ]

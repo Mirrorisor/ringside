@@ -257,7 +257,11 @@ export function marketView(raw: any): ZkMarketView {
   };
 }
 
-/** The remaining accounts every price-reading instruction of this market takes: the perps market, or the Pyth feed account. */
+/**
+ * The remaining accounts every price-reading instruction of this market takes: the perps market, or the Pyth feed account. On a perps-priced
+ * market `fill_open` and `fill_close` also take the curve, and from tier 1 the pool accounts (the launch fill rule); this keeper does not serve
+ * those markets yet.
+ */
 export function priceAccounts(m: ZkMarketView): PublicKey[] | undefined {
   if (m.priceSource?.kind === "perps") return [m.priceSource.key];
   if (m.priceSource?.kind === "pyth") return [m.priceSource.account];
