@@ -323,6 +323,13 @@ The owner's own refresh uses up one seq. The ladder then continues from the next
 9. **A ladder file renamed `.bad`:** it no longer decodes. That position is uncovered; the trader uploads again.
 10. **To stop covering everyone:** set `ZK_WATCHTOWER=0` and restart. Ladders stay in the volume. Traders can still refresh by hand.
 
+### Key pool and public log (attack review, stage 3)
+
+The attack review (13 Dec 2026) asked for two service-side changes, which need no program change:
+
+- **Key pool.** `ZK_WATCHTOWER_KEYPAIRS` (comma separated) runs the watchtower with several keys, each covering at most `ZK_WATCHTOWER_MAX_PER_KEY` positions (default 100). `GET /v1/info` returns `watchtower`, a random key with room (null when every key is full), and `keys`, every key in use. The page delegates a new position to the key it is given and builds the ladder for that key; an upload for a full key is refused with 429 `key-cap`. A leaked key then reaches at most one key's positions, and no key's history lists every covered trader. Each key needs its own SOL; the low-SOL alert watches the lowest balance. Keys are added, not swapped: a ladder keeps its key, and a position on a removed key is dropped as `entry`.
+- **Public refresh log.** `GET /v1/log?since=N&limit=M&account=A` returns lines for every accepted, replaced or deleted ladder and every refresh sent (with its transaction signature), failed or dropped. A line holds the account, the key, seq, range, a reason and a time; never the owner wallet, an IP address, a proof or a ladder hash. Anyone can match sent refreshes against the chain and see a gap where a due refresh is missing. The newest 5,000 lines are served; every line is also appended to `refresh-log.jsonl` in the data folder.
+
 ## 11. Phase 2: `refresh_ladder` (W PR7)
 
 A new instruction lets one set of proofs serve every refresh until the trader bumps an epoch, and keeps working once funding is on.

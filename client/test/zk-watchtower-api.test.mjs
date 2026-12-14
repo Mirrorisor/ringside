@@ -10,7 +10,9 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { deleteMessage, encodeLadder, ladderCentres, ladderHash, ladderRanges, maxStepBps, uploadMessage } from "../dist/zk/ladder.js";
 import { LadderDir, MemoryLadderStore } from "../dist/zk/watchtower-store.js";
 import { refreshSignals, refreshVerifier, snarkProof, splitKey } from "../dist/zk/watchtower-verify.js";
-import { checkDelete, checkUpload, parseIssued, signedBy, watchtowerHandler } from "../dist/zk/watchtower-api.js";
+import { checkDelete, checkUpload, keyForNewPosition, parseIssued, signedBy, watchtowerHandler } from "../dist/zk/watchtower-api.js";
+import { KeyPool } from "../dist/zk/watchtower-keys.js";
+import { RefreshLog } from "../dist/zk/watchtower-log.js";
 import { fmaxFor } from "../dist/zk/watchtower.js";
 
 const fx = JSON.parse(readFileSync(new URL("../../tests/fixtures/zk/refresh_ok.json", import.meta.url)));
@@ -309,4 +311,54 @@ test("the HTTP API: info, upload, read back without the band, delete, and errors
 test.after(async () => {
   const c = globalThis.curve_bn128;
   await c?.terminate?.();
+});
+
+test("key pool: uploads for any pool key are taken, a full key is refused, and new positions are sent to keys with room", async () => {
+  const OTHER = Keypair.generate().publicKey;
+  const pool = new KeyPool([OTHER, WT], 2);
+  const store = new MemoryLadderStore();
+  store.put(encodeLadder(ladder({ account: Keypair.generate().publicKey, owner: Keypair.generate().publicKey })));
+  const log = new RefreshLog({ now: () => NOW });
+  const d = { ...deps({ store, config: { watchtower: OTHER, pool } }), refreshLog: log };
+  assert.equal((await run(ladder(), d)).ok, true, "a ladder for a pool key other than the first is taken");
+  assert.equal(store.countByKey(WT), 2);
+  assert.ok(keyForNewPosition(d.config, store).equals(OTHER), "the full key is no longer handed out");
+  const l = ladder({ account: Keypair.generate().publicKey, owner: Keypair.generate().publicKey });
+  const kp = Keypair.generate();
+  const l2 = ladder({ account: l.account, owner: kp.publicKey });
+  assert.deepEqual(await run(l2, { ...d, chain: { load: async () => chainState({ account: { address: l2.account, owner: kp.publicKey } }) } }, upload(l2, NOW, kp)), { ok: false, status: 429, error: "key-cap" });
+  assert.equal((await run(ladder(), d)).replaced, true, "a replacement on the same key does not count again");
+  assert.equal((await run(ladder({ watchtower: Keypair.generate().publicKey }), d)).error, "watchtower", "a key outside the pool is refused");
+  assert.deepEqual(log.page().lines.map((x) => [x.kind, x.key === WT.toBase58()]), [["upload", true], ["replace", true]]);
+  const msg = deleteMessage({ cluster: "devnet", programId: PROGRAM, watchtower: WT, account: ACCOUNT }, NOW);
+  assert.deepEqual(checkDelete(ACCOUNT, NOW, sign(msg), d), { ok: true, deleted: true }, "delete is signed for the ladder's own key");
+  assert.equal(log.page(2).lines[0].kind, "delete");
+  const full = new KeyPool([WT], 1);
+  assert.equal(keyForNewPosition({ ...d.config, pool: full }, { countByKey: () => 1 }), undefined);
+});
+
+test("key pool rules: at least one key, no repeats, random pick among keys with room", () => {
+  assert.throws(() => new KeyPool([]));
+  assert.throws(() => new KeyPool([WT, WT]));
+  const a = Keypair.generate().publicKey, b = Keypair.generate().publicKey, c = Keypair.generate().publicKey;
+  const pool = new KeyPool([a, b, c], 5);
+  const counts = new Map([[a.toBase58(), 5], [b.toBase58(), 1], [c.toBase58(), 4]]);
+  const pick = (r) => pool.assign((k) => counts.get(k.toBase58()), () => r);
+  assert.ok(pick(0).equals(b));
+  assert.ok(pick(1).equals(c));
+});
+
+test("the public log keeps only chain-visible fields, pages by line number and filters by account", () => {
+  const log = new RefreshLog({ max: 3, now: () => NOW });
+  const a = Keypair.generate().publicKey, b = Keypair.generate().publicKey;
+  log.add("upload", a, WT);
+  log.add("refresh", a, WT, { seq: 4n, range: 2, signature: "sig" });
+  log.add("refresh-failed", b, WT, { seq: 1n, range: 0 });
+  log.add("drop", a, WT, { reason: "closed" });
+  const all = log.page();
+  assert.deepEqual(all.lines.map((x) => x.n), [2, 3, 4], "keeps the newest max lines");
+  assert.deepEqual(Object.keys(all.lines[0]).sort(), ["account", "at", "key", "kind", "n", "range", "seq", "signature"]);
+  assert.deepEqual(log.page(3).lines.map((x) => x.kind), ["drop"]);
+  assert.deepEqual(log.page(0, 10, b.toBase58()).lines.map((x) => x.kind), ["refresh-failed"]);
+  assert.equal(log.page(4).next, 4);
 });

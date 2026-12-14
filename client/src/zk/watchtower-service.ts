@@ -8,6 +8,7 @@
 import type { PublicKey } from "@solana/web3.js";
 import type { Condition } from "../monitor.js";
 import type { LadderStore } from "./watchtower-store.js";
+import type { RefreshLog } from "./watchtower-log.js";
 import type { WatchedState } from "./watchtower-chain.js";
 import { planWatch, type AlertReason, type DropReason, type RefreshAction, type RefreshBackoff, type Watched } from "./watchtower.js";
 
@@ -24,8 +25,12 @@ export interface ServiceDeps {
   watchtower: PublicKey;
   backoff: RefreshBackoff;
   read: (wanted: { account: PublicKey; market: PublicKey }[]) => Promise<{ slot: number; now: number; states: Map<string, WatchedState> }>;
-  /** Builds, signs and confirms one `refresh_delegated`. Throws on failure. */
-  send: (a: RefreshAction, s: WatchedState) => Promise<void>;
+  /** Builds, signs (with `a.refresher`) and confirms one `refresh_delegated`. Returns the transaction signature; throws on failure. */
+  send: (a: RefreshAction, s: WatchedState) => Promise<string | void>;
+  /** The key pool, when the watchtower signs with several keys. */
+  pool?: { has(k: PublicKey): boolean };
+  /** The public refresh log. */
+  refreshLog?: RefreshLog;
   notify?: (n: TraderNotice) => void | Promise<void>;
   log?: (m: string) => void;
   /** Refreshes sent at most per pass (the rest wait for the next one, most urgent first). */
@@ -76,30 +81,34 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
   };
 
   const max = d.maxSends ?? DEFAULT_MAX_SENDS;
-  for (const a of planWatch({ watchtower: d.watchtower, now, watched, blocked: d.backoff.blocked })) {
+  for (const a of planWatch({ watchtower: d.watchtower, pool: d.pool, now, watched, blocked: d.backoff.blocked })) {
     const st = states.get(a.account.toBase58()) ?? { entry: null };
     if (a.kind === "refresh") {
       if (res.refreshed + res.failed >= max) { res.deferred++; continue; }
       try {
-        await d.send(a, st);
+        const sig = await d.send(a, st);
+        d.refreshLog?.add("refresh", a.account, a.refresher, { seq: a.seq, range: a.range, signature: sig || undefined });
         d.backoff.succeeded(a.account);
         res.refreshed++;
         log(`refreshed ${short(a.account)} seq ${a.seq} range ${a.range}`);
         await tell(a.account, a.hash, "refreshed", false);
       } catch (e) {
         d.backoff.failed(a.account, now);
+        d.refreshLog?.add("refresh-failed", a.account, a.refresher, { seq: a.seq, range: a.range });
         res.failed++;
         log(`refresh failed ${short(a.account)} (${d.backoff.failures(a.account)} in a row): ${e instanceof Error ? e.message.split("\n")[0] : "error"}`);
       }
     } else if (a.kind === "drop") {
       // Only the ladder this pass looked at: an upload that replaced it meanwhile stays.
-      if (d.store.get(a.account)?.hash === a.hash) d.store.delete(a.account);
+      const gone = d.store.get(a.account);
+      if (gone?.hash === a.hash) d.store.delete(a.account);
       d.backoff.succeeded(a.account);
       res.dropped++;
       const forfeited = a.reason === "closed" && st.account?.status === "Forfeited";
       if (forfeited) res.forfeited.push(a.account);
       if (a.reason === "fmax" && st.market && !res.fmaxChanged.some((m) => m.equals(st.market!.address))) res.fmaxChanged.push(st.market.address);
       log(`dropped ${short(a.account)}: ${forfeited ? "forfeited" : a.reason}`);
+      if (gone?.hash === a.hash) d.refreshLog?.add("drop", a.account, gone.ladder.watchtower, { reason: forfeited ? "forfeited" : a.reason });
       await tell(a.account, a.hash, forfeited ? "forfeited" : a.reason);
     } else if (a.kind === "alert") {
       await tell(a.account, a.hash, a.reason);

@@ -25,6 +25,8 @@ export interface LadderStore {
   delete(account: PublicKey): boolean;
   /** Positions with a ladder for this owner. */
   countByOwner(owner: PublicKey): number;
+  /** Positions whose ladder names watchtower key `key`. */
+  countByKey(key: PublicKey): number;
   size(): number;
   all(): StoredLadder[];
 }
@@ -52,6 +54,11 @@ export class MemoryLadderStore implements LadderStore {
   countByOwner(owner: PublicKey): number {
     let n = 0;
     for (const r of this.rows.values()) if (r.ladder.owner.equals(owner)) n++;
+    return n;
+  }
+  countByKey(key: PublicKey): number {
+    let n = 0;
+    for (const r of this.rows.values()) if (r.ladder.watchtower.equals(key)) n++;
     return n;
   }
   size(): number {

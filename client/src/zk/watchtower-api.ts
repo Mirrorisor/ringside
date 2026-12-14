@@ -18,6 +18,8 @@ import {
   type Ladder, type LadderCluster,
 } from "./ladder.js";
 import type { LadderStore, StoredLadder } from "./watchtower-store.js";
+import type { KeyPool } from "./watchtower-keys.js";
+import { MAX_LOG_PAGE, type RefreshLog } from "./watchtower-log.js";
 import type { RefreshVerifier } from "./watchtower-verify.js";
 import { fmaxFor, indexInSlack, projectedIndex, refreshFmax, type WatchAccount, type WatchEntry, type WatchMarket } from "./watchtower.js";
 
@@ -44,6 +46,8 @@ export interface ApiConfig {
   cluster: LadderCluster;
   programId: PublicKey;
   watchtower: PublicKey;
+  /** Several signing keys with a cap each (attack review). Without it, `watchtower` is the only key. */
+  pool?: KeyPool;
   /** Positions one owner may have covered at once (decision: 20 on devnet). */
   maxPerOwner?: number;
   /** Positions covered in total (2,000 on devnet). */
@@ -57,7 +61,14 @@ export interface ApiDeps {
   verify: RefreshVerifier;
   /** Unix seconds. */
   now: () => number;
+  /** The public refresh log (GET /v1/log). */
+  refreshLog?: RefreshLog;
 }
+
+const ourKey = (cfg: ApiConfig, k: PublicKey) => (cfg.pool ? cfg.pool.has(k) : k.equals(cfg.watchtower));
+/** The key a new position should delegate to: a pool key with room, picked at random, or the one key. Undefined when every key is full. */
+export const keyForNewPosition = (cfg: ApiConfig, store: LadderStore): PublicKey | undefined =>
+  cfg.pool ? cfg.pool.assign((k) => store.countByKey(k)) : cfg.watchtower;
 
 export const DEFAULT_MAX_PER_OWNER = 20;
 export const DEFAULT_MAX_TOTAL = 2000;
@@ -98,7 +109,7 @@ export async function checkUpload(bytes: Uint8Array, issued: number, signatureB6
   // 2. Meant for this watchtower.
   if (l.cluster !== cfg.cluster) return refuse(400, "cluster");
   if (!l.programId.equals(cfg.programId)) return refuse(400, "program");
-  if (!l.watchtower.equals(cfg.watchtower)) return refuse(400, "watchtower");
+  if (!ourKey(cfg, l.watchtower)) return refuse(400, "watchtower");
   // 3. Signed by the owner, recently.
   if (!messageFresh(issued, d.now())) return refuse(401, "stale");
   const hash = ladderHash(bytes);
@@ -106,6 +117,8 @@ export async function checkUpload(bytes: Uint8Array, issued: number, signatureB6
   // 4. Caps. A new ladder for a position already covered replaces the old one and does not count again.
   const existing = d.store.get(l.account);
   if (existing && !existing.ladder.owner.equals(l.owner)) return refuse(409, "owner");
+  const sameKey = existing?.ladder.watchtower.equals(l.watchtower) ?? false;
+  if (cfg.pool && !sameKey && d.store.countByKey(l.watchtower) >= cfg.pool.maxPerKey) return refuse(429, "key-cap");
   if (!existing) {
     if (d.store.countByOwner(l.owner) >= (cfg.maxPerOwner ?? DEFAULT_MAX_PER_OWNER)) return refuse(429, "cap");
     if (d.store.size() >= (cfg.maxTotal ?? DEFAULT_MAX_TOTAL)) return refuse(429, "cap");
@@ -123,7 +136,7 @@ export async function checkUpload(bytes: Uint8Array, issued: number, signatureB6
   if (!a.owner.equals(l.owner) || !a.market.equals(l.market)) return refuse(409, "owner");
   if (!sameBytes(a.commitment, l.commitment)) return refuse(409, "commitment");
   if (a.paramsVersion !== l.paramsVersion) return refuse(409, "params");
-  if (!s.entry || !s.entry.refresher.equals(cfg.watchtower) || !sameBytes(s.entry.commitment, a.commitment)) return refuse(409, "entry");
+  if (!s.entry || !s.entry.refresher.equals(l.watchtower) || !sameBytes(s.entry.commitment, a.commitment)) return refuse(409, "entry");
   if (!a.rangeWidthsBps.includes(l.widthBps)) return refuse(409, "width");
   // The row for the account's seq must be in the ladder: not used up, and not starting at a seq the account has not reached.
   if (a.seq < l.firstSeq || a.seq >= l.firstSeq + BigInt(l.depth)) return refuse(409, "seq");
@@ -143,7 +156,9 @@ export async function checkUpload(bytes: Uint8Array, issued: number, signatureB6
       if (!ok) return refuse(422, "proof");
     }
   }
-  return { ok: true, stored: d.store.put(bytes), replaced: existing !== undefined };
+  const stored = d.store.put(bytes);
+  d.refreshLog?.add(existing ? "replace" : "upload", l.account, l.watchtower);
+  return { ok: true, stored, replaced: existing !== undefined };
 }
 
 /**
@@ -154,9 +169,11 @@ export function checkDelete(account: PublicKey, issued: number, signatureB64: st
   const existing = d.store.get(account);
   if (!existing) return { ok: true, deleted: false };
   if (!messageFresh(issued, d.now())) return refuse(401, "stale");
-  const msg = deleteMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: d.config.watchtower, account }, issued);
+  const msg = deleteMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: existing.ladder.watchtower, account }, issued);
   if (!signedBy(existing.ladder.owner, msg, signatureB64)) return refuse(401, "signature");
-  return { ok: true, deleted: d.store.delete(account) };
+  const deleted = d.store.delete(account);
+  if (deleted) d.refreshLog?.add("delete", account, existing.ladder.watchtower);
+  return { ok: true, deleted };
 }
 
 function parseKey(s: string): PublicKey | undefined {
@@ -217,7 +234,19 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
       const m = /^\/v1\/ladder\/([^/]+)$/.exec(url);
       if (req.method === "GET" && url === "/v1/info") {
         const c = d.config;
-        return send(res, 200, { cluster: c.cluster, program: c.programId.toBase58(), watchtower: c.watchtower.toBase58(), version: LADDER_VERSION, maxBytes: MAX_UPLOAD_BYTES });
+        // `watchtower` is the key a new position should delegate to (null when every key is full); `keys` lists every key in use.
+        const assign = keyForNewPosition(c, d.store);
+        return send(res, 200, {
+          cluster: c.cluster, program: c.programId.toBase58(), watchtower: assign?.toBase58() ?? null,
+          keys: (c.pool?.keys ?? [c.watchtower]).map((k) => k.toBase58()), version: LADDER_VERSION, maxBytes: MAX_UPLOAD_BYTES,
+        });
+      }
+      if (req.method === "GET" && url === "/v1/log" && d.refreshLog) {
+        const q = new URLSearchParams((req.url ?? "").split("?")[1] ?? "");
+        const since = Number(q.get("since") ?? 0), limit = Number(q.get("limit") ?? MAX_LOG_PAGE);
+        const account = q.get("account") ?? undefined;
+        if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit) || (account !== undefined && !parseKey(account))) return send(res, 400, { error: "query" });
+        return send(res, 200, d.refreshLog.page(since, limit, account));
       }
       if (req.method === "POST" && url === "/v1/ladder") {
         if (serial.pending > MAX_QUEUED_UPLOADS) return send(res, 503, { error: "busy" });

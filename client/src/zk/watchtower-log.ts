@@ -1,0 +1,60 @@
+/**
+ * The watchtower's public refresh log (attack review, 13 Dec 2026: "a public refresh log of requests and posts").
+ *
+ * A trader who hands the watchtower a ladder has to trust that it posts the refreshes it holds. The log lets anyone check that: every
+ * accepted or deleted ladder and every refresh sent, failed or dropped gets one line, and GET /v1/log serves the latest lines. Each sent
+ * refresh carries its transaction signature, so the line can be matched against the chain, and a refresh that was due but missing shows
+ * as a gap between "upload" and "drop: closed".
+ *
+ * A line holds only what the chain already shows for a covered position (its account, the signing key, seq and range) plus times. It
+ * holds no owner wallet, no IP address, no proof and no ladder hash. Lines are kept in memory, newest last, up to `max`; the file copy is
+ * appended for the operator and is not served.
+ */
+import { appendFileSync } from "node:fs";
+import type { PublicKey } from "@solana/web3.js";
+
+export type LogKind = "upload" | "replace" | "delete" | "refresh" | "refresh-failed" | "drop";
+
+export interface LogLine {
+  /** Sequence number of the line, from 1, so a reader can page with `since`. */
+  n: number;
+  /** Unix seconds. */
+  at: number;
+  kind: LogKind;
+  account: string;
+  key: string;
+  seq?: string;
+  range?: number;
+  signature?: string;
+  reason?: string;
+}
+
+export const DEFAULT_LOG_LINES = 5000;
+export const MAX_LOG_PAGE = 500;
+
+export class RefreshLog {
+  private lines: LogLine[] = [];
+  private next = 1;
+  constructor(private readonly o: { max?: number; file?: string; now?: () => number } = {}) {}
+
+  add(kind: LogKind, account: PublicKey, key: PublicKey, extra: { seq?: bigint; range?: number; signature?: string; reason?: string } = {}): LogLine {
+    const line: LogLine = {
+      n: this.next++, at: (this.o.now ?? (() => Math.floor(Date.now() / 1000)))(), kind, account: account.toBase58(), key: key.toBase58(),
+      ...(extra.seq !== undefined ? { seq: extra.seq.toString() } : {}),
+      ...(extra.range !== undefined ? { range: extra.range } : {}),
+      ...(extra.signature ? { signature: extra.signature } : {}),
+      ...(extra.reason ? { reason: extra.reason } : {}),
+    };
+    this.lines.push(line);
+    const max = this.o.max ?? DEFAULT_LOG_LINES;
+    if (this.lines.length > max) this.lines.splice(0, this.lines.length - max);
+    if (this.o.file) { try { appendFileSync(this.o.file, JSON.stringify(line) + "\n", { mode: 0o600 }); } catch { /* the file copy never stops a pass */ } }
+    return line;
+  }
+
+  /** Lines after `since` (oldest first), at most `limit`; optionally only one account's. */
+  page(since = 0, limit = MAX_LOG_PAGE, account?: string): { lines: LogLine[]; next: number } {
+    const out = this.lines.filter((l) => l.n > since && (!account || l.account === account)).slice(0, Math.min(Math.max(1, limit), MAX_LOG_PAGE));
+    return { lines: out, next: out.length ? out[out.length - 1].n : since };
+  }
+}
