@@ -219,7 +219,7 @@ impl Fx {
                 fee_recipient, insurance_recipient: fee_recipient, metadata: launch::metaplex::metadata_address(&m), token_metadata_program: launch::metaplex::PROGRAM, token_program: spl_token::ID,
                 associated_token_program: spl_associated_token_account::ID, system_program: system_program::ID,
             }.to_account_metas(None),
-            data: launch::instruction::CreateToken { args: launch::CreateTokenArgs { name: "Grad".into(), symbol: "GRAD".into(), uri: String::new(), dev_buy_lamports: 0 } }.data(),
+            data: launch::instruction::CreateToken { args: launch::CreateTokenArgs { name: "Grad".into(), symbol: "GRAD".into(), uri: String::new(), dev_buy_lamports: 0, window_slots: 0, cap_bps: 0 } }.data(),
         }], &[&creator, &mint]).await;
 
         let usdc = Keypair::new();
