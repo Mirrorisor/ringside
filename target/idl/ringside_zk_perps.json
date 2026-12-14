@@ -3730,7 +3730,7 @@
           {
             "name": "memo",
             "docs": [
-              "Opaque 64 bytes the owner's device wrote at request (nonce \u2016 AEAD ciphertext \u2016 tag) so it can recover",
+              "Opaque 64 bytes the owner's device wrote at request (nonce ‖ AEAD ciphertext ‖ tag) so it can recover",
               "the position from chain alone. Stored verbatim; never interpreted or changed by any instruction."
             ],
             "type": {
