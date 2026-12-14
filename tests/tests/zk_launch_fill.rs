@@ -1,0 +1,208 @@
+//! The launch fill rule: a ZK market priced from a ringside_perps market fills opens and closes only while the perps market's TWAP and
+//! spot both sit inside the market's band around the anchor it fills at. The anchor trails the token's price (at most 15% per TWAP
+//! window), so without the rule anyone who sees the price move could open on the side the anchor is about to follow (attack review,
+//! risk 1). The program never learns the side, so it cannot charge the worse of anchor and spot as public perps do; it waits instead.
+
+mod zk_common;
+use zk_common::*;
+
+use anchor_lang::{AccountDeserialize, AccountSerialize, Discriminator, Space};
+use ringside_launch::{Curve, Observation};
+use ringside_perps::Market as PerpsMarket;
+use solana_sdk::{
+    account::{Account, AccountSharedData},
+    compute_budget::ComputeBudgetInstruction,
+    instruction::{AccountMeta, Instruction},
+    pubkey::Pubkey,
+    signature::Signer,
+};
+use ringside_zk_perps as zk;
+use zk::testing::{test_params, TEST_MARKET_ID, TEST_MARK_Q64};
+use zk::{PriceSource, Status, ZkError};
+
+/// The anchor every fixture proof was made around (1.0 in Q64).
+const A: u128 = TEST_MARK_Q64;
+
+fn up(bps: u128) -> u128 {
+    A * (10_000 + bps) / 10_000
+}
+
+fn down(bps: u128) -> u128 {
+    A * (10_000 - bps) / 10_000
+}
+
+struct Launch {
+    perps: Pubkey,
+    curve: Pubkey,
+}
+
+fn zeroed<T: AccountDeserialize + Discriminator>(space: usize) -> T {
+    let mut d = T::DISCRIMINATOR.to_vec();
+    d.extend(vec![0u8; space]);
+    T::try_deserialize(&mut &d[..]).unwrap_or_else(|_| panic!("zeroed account"))
+}
+
+fn packed<T: AccountSerialize>(v: &T, space: usize, owner: Pubkey) -> AccountSharedData {
+    let mut data = vec![0u8; 8 + space];
+    let mut w = &mut data[..];
+    v.try_serialize(&mut w).unwrap();
+    AccountSharedData::from(Account { lamports: 10_000_000, data, owner, executable: false, rent_epoch: u64::MAX })
+}
+
+impl Env {
+    /// Writes the perps market (anchored at `anchor`, observed now) and its curve (spot `spot`, TWAP `twap` over the last slot), as the
+    /// launch and perps programs would leave them.
+    async fn launch_at(&mut self, l: &Launch, anchor: u128, twap: u128, spot: u128) {
+        let slot = self.slot().await;
+        let mut pm: PerpsMarket = zeroed(PerpsMarket::INIT_SPACE);
+        pm.curve = l.curve;
+        pm.band_anchor_q64 = anchor;
+        pm.band_anchor_slot = slot;
+        self.ctx.set_account(&l.perps, &packed(&pm, PerpsMarket::INIT_SPACE, ringside_perps::ID));
+        let mut c: Curve = zeroed(Curve::INIT_SPACE);
+        c.virtual_sol = 1;
+        c.virtual_tokens = 1;
+        c.last_price_q64 = spot;
+        c.last_slot = slot;
+        c.price_cumulative = twap;
+        c.observations[0] = Observation { slot: slot - 1, cumulative: 0 };
+        c.obs_count = 1;
+        self.ctx.set_account(&l.curve, &packed(&c, Curve::INIT_SPACE, ringside_launch::ID));
+    }
+
+    /// A market priced from a fresh perps market at the fixtures' anchor, the LP funded.
+    async fn init_launch_market(&mut self) -> Launch {
+        let l = Launch { perps: Pubkey::new_unique(), curve: Pubkey::new_unique() };
+        self.warp(1).await;
+        self.launch_at(&l, A, A, A).await;
+        let mut p = test_params();
+        p.price_source = PriceSource::PerpsMarket(l.perps);
+        // A perps anchor moves once per TWAP window, so the freshness bound is at least one window.
+        p.max_mark_age_slots = ringside_perps::TWAP_WINDOW_SLOTS;
+        let a = self.authority.insecure_clone();
+        let ix = self.init_ix_with(TEST_MARKET_ID, p, a.pubkey(), a.pubkey());
+        self.send(&[ix], &[&a]).await.unwrap();
+        let ix = self.deposit_ix(300_000 * USDC);
+        self.send(&[ix], &[&a]).await.unwrap();
+        l
+    }
+
+    /// Requests the fixtures' long open (account 1) against the anchor.
+    async fn request_launch_open(&mut self, l: &Launch) {
+        let f = open_fixture("open_long_ok");
+        let o = self.owner.insecure_clone();
+        // Requests read only the anchor: the rule is about fills.
+        let ix = with(self.request_ix(1, &f, TIER), &[l.perps]);
+        self.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await.unwrap();
+    }
+
+    /// Moves one slot at a time (a longer warp right after `set_account` upsets solana-program-test's accounts-hash cache).
+    async fn step(&mut self, slots: u64) {
+        for _ in 0..slots {
+            self.warp(1).await;
+        }
+    }
+}
+
+fn with(mut ix: Instruction, keys: &[Pubkey]) -> Instruction {
+    ix.accounts.extend(keys.iter().map(|k| AccountMeta::new_readonly(*k, false)));
+    ix
+}
+
+fn fails_with(r: Result<(), solana_program_test::BanksClientError>, e: ZkError) {
+    assert_eq!(custom_err(r.expect_err("must fail")), code(e));
+}
+
+#[tokio::test]
+async fn private_open_on_a_launch_waits_for_the_anchor_to_catch_up() {
+    let mut env = setup().await;
+    let l = env.init_launch_market().await;
+    env.request_launch_open(&l).await;
+
+    // After the fill delay the token is 5% up, and the anchor (which the fill would use) has not followed yet. Filling now would hand
+    // the long the move for free: refused, and the keeper retries.
+    env.step(10).await;
+    env.launch_at(&l, A, A, up(500)).await;
+    fails_with(env.send(&[with(env.fill_ix(1), &[l.perps, l.curve])], &[]).await, ZkError::SpotOutsideBand);
+    // The same 5% the other way is refused too: the program does not know the side, so it waits either way.
+    env.step(1).await;
+    env.launch_at(&l, A, A, down(500)).await;
+    fails_with(env.send(&[with(env.fill_ix(1), &[l.perps, l.curve])], &[]).await, ZkError::SpotOutsideBand);
+
+    // Spot pushed back next to the anchor (one transaction can do that), but the TWAP is still 5% away: refused.
+    env.step(1).await;
+    env.launch_at(&l, A, up(500), A).await;
+    fails_with(env.send(&[with(env.fill_ix(1), &[l.perps, l.curve])], &[]).await, ZkError::SpotOutsideBand);
+
+    // The curve is needed for a fill, and it must be this perps market's own.
+    env.step(1).await;
+    env.launch_at(&l, A, A, A).await;
+    fails_with(env.send(&[with(env.fill_ix(1), &[l.perps])], &[]).await, ZkError::BadPriceAccount);
+    let other = Launch { perps: Pubkey::new_unique(), curve: Pubkey::new_unique() };
+    env.launch_at(&other, A, A, A).await;
+    env.launch_at(&l, A, A, A).await;
+    fails_with(env.send(&[with(env.fill_ix(1), &[l.perps, other.curve])], &[]).await, ZkError::BadPriceAccount);
+    assert_eq!(env.account(1).await.status, Status::PendingOpen, "nothing was refunded or opened");
+
+    // Once the TWAP and spot sit inside the 1% band around the anchor, the open fills at the anchor.
+    env.step(1).await;
+    env.launch_at(&l, A, up(50), down(50)).await;
+    env.send(&[with(env.fill_ix(1), &[l.perps, l.curve])], &[]).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.entry_q64), (Status::Open, A));
+}
+
+#[tokio::test]
+async fn an_open_that_never_gets_a_current_anchor_expires_with_its_window() {
+    let mut env = setup().await;
+    let l = env.init_launch_market().await;
+    env.request_launch_open(&l).await;
+    let a = env.account(1).await;
+    let insurance = env.market().await.insurance;
+    let before = env.token_balance(env.owner_usdc).await;
+
+    // Spot stays 5% away through the whole open window: every fill is refused.
+    env.step(10).await;
+    env.launch_at(&l, A, A, up(500)).await;
+    fails_with(env.send(&[with(env.fill_ix(1), &[l.perps, l.curve])], &[]).await, ZkError::SpotOutsideBand);
+
+    // After the window the request ends as any request that was not filled in time: the collateral comes back and the open fee goes
+    // to insurance, so a request is still not a free option on the entry time.
+    env.step(test_params().open_window_slots + 1).await;
+    env.launch_at(&l, A, A, up(500)).await;
+    env.send(&[with(env.fill_ix(1), &[l.perps, l.curve])], &[]).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Done);
+    assert_eq!(env.token_balance(env.owner_usdc).await, before + a.collateral);
+    assert_eq!(env.market().await.insurance, insurance + a.open_fee_paid);
+}
+
+#[tokio::test]
+async fn private_close_on_a_launch_waits_for_the_anchor_to_catch_up() {
+    let mut env = setup().await;
+    let l = env.init_launch_market().await;
+    env.request_launch_open(&l).await;
+    env.step(10).await;
+    env.launch_at(&l, A, A, A).await;
+    env.send(&[with(env.fill_ix(1), &[l.perps, l.curve])], &[]).await.unwrap();
+
+    // The token drops 5% and the long asks to close at the anchor that has not followed yet.
+    env.step(1).await;
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    env.step(10).await;
+    env.launch_at(&l, A, A, down(500)).await;
+    fails_with(env.send(&[with(env.fill_close_ix(1), &[l.perps, l.curve])], &[]).await, ZkError::SpotOutsideBand);
+    env.step(1).await;
+    env.launch_at(&l, A, down(500), A).await;
+    fails_with(env.send(&[with(env.fill_close_ix(1), &[l.perps, l.curve])], &[]).await, ZkError::SpotOutsideBand);
+    fails_with(env.send(&[with(env.fill_close_ix(1), &[l.perps])], &[]).await, ZkError::BadPriceAccount);
+    assert_eq!(env.account(1).await.status, Status::PendingClose, "the close waits; the position is still watched for range");
+
+    // The anchor caught up to the new price: the close fills there.
+    env.step(1).await;
+    let new_anchor = down(500);
+    env.launch_at(&l, new_anchor, new_anchor, new_anchor).await;
+    env.send(&[with(env.fill_close_ix(1), &[l.perps, l.curve])], &[]).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.close_mark_q64), (Status::Closed, new_anchor));
+}

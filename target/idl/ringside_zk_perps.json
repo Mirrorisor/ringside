@@ -2085,6 +2085,11 @@
       "code": 6029,
       "name": "RefresherIsOwner",
       "msg": "the owner cannot be their own refresh delegate"
+    },
+    {
+      "code": 6030,
+      "name": "SpotOutsideBand",
+      "msg": "the launch price has moved outside the band around the mark; the fill waits for the mark to catch up"
     }
   ],
   "types": [
