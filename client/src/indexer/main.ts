@@ -12,10 +12,18 @@
  *   INDEXER_SIGNER_MIN_INTERVAL_MS  gap between RPC lookups (default 100)
  *   INDEXER_TRUST_PROXY=1         key clients by the last X-Forwarded-For entry (behind one trusted proxy)
  */
+import { DEVNET_READ_PRICE, PaidReads } from "./agent-paid.js";
+import { HttpSettler } from "../credits/issuer.js";
+import { DEVNET_USDC } from "../facilitator.js";
 import { isAddress } from "./helius.js";
 import { createIndexerServer, DEFAULT_RATE_LIMIT, DEFAULT_REQUEST_TIMEOUT_MS } from "./server.js";
 import { DEFAULT_SIGNER_MIN_INTERVAL_MS, DEFAULT_SIGNER_QUEUE_MAX, RpcSignerPort, SignerQueue } from "./signers.js";
 import { SqliteStore } from "./store.js";
+import { readFileSync } from "node:fs";
+import { Connection, PublicKey } from "@solana/web3.js";
+import { scanningSource, type AgentMarketSource } from "./agent-api.js";
+import { zkProgram } from "../zk/program.js";
+import { pagePriceSource, pageMark, priceRemaining } from "../zk/page/price.js";
 import { installLogRedaction } from "../logredact.js";
 installLogRedaction(); // before anything can log
 
@@ -52,8 +60,50 @@ const signerQueue = rpcUrl
       parse: { sponsors: new Set(sponsorAddresses) },
     })
   : undefined;
+// Agent read API (agent access PR 3): on when INDEXER_ZK_PROGRAM_ID, INDEXER_ZK_IDL and INDEXER_RPC_URL are set.
+let agentMarkets: AgentMarketSource | undefined;
+const zkProgramId = process.env.INDEXER_ZK_PROGRAM_ID ?? "";
+if (zkProgramId && rpcUrl && process.env.INDEXER_ZK_IDL) {
+  const conn = new Connection(rpcUrl, "confirmed");
+  const pid = new PublicKey(zkProgramId);
+  const ro = new PublicKey(new Uint8Array(32));
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const program: any = zkProgram({ connection: conn, publicKey: ro, wallet: { publicKey: ro } } as never, pid, JSON.parse(readFileSync(process.env.INDEXER_ZK_IDL, "utf8")));
+  agentMarkets = scanningSource(
+    async () => (await program.account.zkMarket.all()).map((m: { publicKey: PublicKey; account: unknown }) => ({ address: m.publicKey.toBase58(), raw: m.account })),
+    async (raw) => {
+      const src = pagePriceSource(raw);
+      const rem = priceRemaining(src);
+      const [feeds, slot] = await Promise.all([rem.length ? conn.getMultipleAccountsInfo(rem, "confirmed") : Promise.resolve([]), conn.getSlot("confirmed")]);
+      const mk = pageMark(src, BigInt(raw.markQ64.toString()), feeds[0] as never, Math.floor(Date.now() / 1000));
+      return { markQ64: mk.ok ? mk.markQ64 : null, slot };
+    },
+    intEnv("INDEXER_AGENT_TTL_MS", 5_000),
+  );
+}
+// Paid agent reads over the free limit (agent access PR 5): devnet only, on when INDEXER_PAID_READS=1.
+let paidReads: PaidReads | undefined;
+if (process.env.INDEXER_PAID_READS === "1") {
+  const need = ["INDEXER_FACILITATOR_URL", "INDEXER_FACILITATOR_TOKEN", "INDEXER_TREASURY", "INDEXER_FEE_PAYER", "INDEXER_QUOTE_SECRET", "INDEXER_PUBLIC_URL"];
+  const missing = need.filter((k) => !process.env[k]);
+  if (missing.length || !agentMarkets) throw new Error(`INDEXER_PAID_READS=1 needs the agent read API and ${missing.join(", ") || "nothing else"}.`);
+  if (process.env.INDEXER_CLUSTER && process.env.INDEXER_CLUSTER !== "devnet") throw new Error("Paid agent reads are devnet only until the outside audit.");
+  paidReads = new PaidReads({
+    cluster: "devnet",
+    price: BigInt(process.env.INDEXER_READ_PRICE ?? DEVNET_READ_PRICE.toString()),
+    usdcMint: process.env.INDEXER_USDC_MINT ?? DEVNET_USDC,
+    treasury: process.env.INDEXER_TREASURY!,
+    feePayer: process.env.INDEXER_FEE_PAYER!,
+    quoteSecret: process.env.INDEXER_QUOTE_SECRET!,
+    quoteTtlSeconds: intEnv("INDEXER_QUOTE_TTL_SECS", 120),
+    publicUrl: process.env.INDEXER_PUBLIC_URL!,
+  }, new HttpSettler(process.env.INDEXER_FACILITATOR_URL!, process.env.INDEXER_FACILITATOR_TOKEN!));
+}
 const server = createIndexerServer({
   store,
+  agentMarkets,
+  paidReads,
+  publicUrl: process.env.INDEXER_PUBLIC_URL,
   signerQueue,
   webhookSecret: secret,
   sponsorAddresses,

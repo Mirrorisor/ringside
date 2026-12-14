@@ -196,8 +196,8 @@ type Verdict = { status: number; code: string; message: string; details?: Record
 const u32 = (d: Uint8Array, o: number) => Buffer.from(d.buffer, d.byteOffset, d.byteLength).readUInt32LE(o);
 const u64 = (d: Uint8Array, o: number) => Buffer.from(d.buffer, d.byteOffset, d.byteLength).readBigUInt64LE(o);
 
-/** Where the fee payer appears in an instruction, and a precise reason. */
-function feePayerVerdict(ix: Ix, payer: Address): Verdict {
+/** Where the fee payer appears in an instruction, and a precise reason. Also used by the x402 facilitator. */
+export function feePayerVerdict(ix: Ix, payer: Address): Verdict {
   const at = ix.accounts.flatMap((a, j) => (a.address === payer ? [j] : []));
   if (ix.programAddress === payer) return { status: 403, code: "fee_payer_as_program", message: "the fee payer cannot be invoked as a program" };
   if (at.length === 0) return null;

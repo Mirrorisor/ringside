@@ -288,3 +288,52 @@ export class RedisBudget implements BudgetStore {
     }
   }
 }
+
+/**
+ * One-time keys (x402 payment nonces, spent credits). `burn` answers true for
+ * the first caller only, so two instances can't both accept the same key.
+ * `isSpent` is a read-only look for checks that must not consume the key.
+ */
+export interface SpentStore {
+  burn(key: string, ttlSeconds: number): Promise<boolean>;
+  isSpent(key: string): Promise<boolean>;
+}
+
+/** Single-process spent store (tests, one instance). */
+export class MemorySpent implements SpentStore {
+  private until = new Map<string, number>();
+  private lastSweep = Date.now();
+
+  private sweep(now: number) {
+    if (now - this.lastSweep < 60_000) return;
+    this.lastSweep = now;
+    for (const [k, t] of this.until) if (t <= now) this.until.delete(k);
+  }
+  async isSpent(key: string) {
+    const t = this.until.get(key);
+    return t !== undefined && t > Date.now();
+  }
+  async burn(key: string, ttlSeconds: number) {
+    const now = Date.now();
+    this.sweep(now);
+    if (await this.isSpent(key)) return false;
+    this.until.set(key, now + Math.max(1, Math.ceil(ttlSeconds)) * 1000);
+    return true;
+  }
+}
+
+/**
+ * Shared spent store: a burn is `SET key 1 NX EX <ttl>`, atomic across
+ * instances. A Redis error propagates, and callers treat it as spent (refuse).
+ */
+export class RedisSpent implements SpentStore {
+  constructor(private redis: RedisLike, private prefix = "ringside:spent:") {}
+
+  async isSpent(key: string) {
+    return Number(await this.redis.call("EXISTS", this.prefix + key)) > 0;
+  }
+  async burn(key: string, ttlSeconds: number) {
+    const r = await this.redis.call("SET", this.prefix + key, "1", "NX", "EX", Math.max(1, Math.ceil(ttlSeconds)));
+    return r === "OK";
+  }
+}

@@ -16,6 +16,8 @@
  * `requestTimeoutMs` are cut off by the HTTP server.
  */
 import { createHash, timingSafeEqual } from "node:crypto";
+import { AGENT_PATHS, llmsTxt, openApi, type AgentMarketSource } from "./agent-api.js";
+import { b64json, readPaymentHeader, type PaidReads } from "./agent-paid.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { bundles, holderBalances, insiders, snipers, topHolderConcentration } from "./flags.js";
 import { DEFAULT_CREATOR_COINS, MAX_CREATOR_COINS } from "./creators.js";
@@ -66,6 +68,12 @@ export interface IndexerOptions {
   leaderboardMinTrades?: number;
   /** Background signer lookup for third-party-gas trades; without it such trades yield no trade. */
   signerQueue?: SignerQueue;
+  /** Agent read API (agent access PR 3): public zk market data, under the same per-IP limit. */
+  agentMarkets?: AgentMarketSource;
+  /** Public base URL used in llms.txt and the OpenAPI file. */
+  publicUrl?: string;
+  /** Paid agent reads over the free limit (agent access PR 5). Without it, over the limit is a plain 429. */
+  paidReads?: PaidReads;
 }
 
 class HttpError extends Error {
@@ -270,7 +278,32 @@ export function createIndexerServer(opts: IndexerOptions): Server {
     if (req.method !== "GET") throw new HttpError(405, "method not allowed");
     if (path === "/health") return send(res, 200, opts.signerQueue ? { ok: true, signerQueue: opts.signerQueue.stats() } : { ok: true });
     const wait = rl?.take(ipOf(req)) ?? 0;
-    if (wait) return send(res, 429, { error: "rate limited" }, { "retry-after": String(wait) });
+    const agentData = !!opts.agentMarkets && (path === AGENT_PATHS.markets || /^\/agent\/markets\/\d{1,10}$/.test(path));
+    const paid: Record<string, string> = {};
+    if (wait && agentData && opts.paidReads) {
+      const payment = readPaymentHeader(req);
+      if (payment === null) return send(res, 400, { error: "bad_payment_header", message: "PAYMENT-SIGNATURE must be base64 JSON." });
+      const one = /^\/agent\/markets\/(\d{1,10})$/.exec(path);
+      if (one && !(await opts.agentMarkets!.markets()).some((x) => x.id === Number(one[1]))) throw new HttpError(404, "no such market");
+      const r = await opts.paidReads.charge(path, payment);
+      if (!r.ok) {
+        const h: Record<string, string> = { "retry-after": String(wait) };
+        if (r.status === 402) h["payment-required"] = b64json(r.paymentRequired);
+        return send(res, r.status, r.status === 402 ? { ...r.body, ...r.paymentRequired } : r.body, h);
+      }
+      paid["payment-response"] = b64json(r.paymentResponse);
+    } else if (wait) return send(res, 429, { error: "rate limited" }, { "retry-after": String(wait) });
+    if (opts.agentMarkets) {
+      if (path === AGENT_PATHS.llms) { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end(llmsTxt(opts.publicUrl, opts.paidReads?.config.price)); }
+      if (path === AGENT_PATHS.openapi) return send(res, 200, openApi(opts.publicUrl));
+      if (path === AGENT_PATHS.markets) return send(res, 200, { markets: await opts.agentMarkets.markets() }, paid);
+      const am = /^\/agent\/markets\/(\d{1,10})$/.exec(path);
+      if (am) {
+        const one = (await opts.agentMarkets.markets()).find((x) => x.id === Number(am[1]));
+        if (!one) throw new HttpError(404, "no such market");
+        return send(res, 200, one, paid);
+      }
+    }
     if (path === "/feed") return send(res, 200, feed(url.searchParams));
     if (path === "/leaderboard") return send(res, 200, leaderboard(url.searchParams));
     let m = /^\/wallet\/([^/]+)$/.exec(path);
