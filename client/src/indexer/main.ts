@@ -13,7 +13,9 @@
  *   INDEXER_TRUST_PROXY=1         key clients by the last X-Forwarded-For entry (behind one trusted proxy)
  */
 import { isAddress } from "./helius.js";
-import { createIndexerServer, DEFAULT_RATE_LIMIT, DEFAULT_REQUEST_TIMEOUT_MS } from "./server.js";
+import { readFileSync } from "node:fs";
+import { createIndexerServer, DEFAULT_RATE_LIMIT, DEFAULT_REQUEST_TIMEOUT_MS, type IndexerOptions } from "./server.js";
+import { rpcCloseState, ZkBook, zkIxTable } from "./zk-book.js";
 import { DEFAULT_SIGNER_MIN_INTERVAL_MS, DEFAULT_SIGNER_QUEUE_MAX, RpcSignerPort, SignerQueue } from "./signers.js";
 import { SqliteStore } from "./store.js";
 import { installLogRedaction } from "../logredact.js";
@@ -52,8 +54,27 @@ const signerQueue = rpcUrl
       parse: { sponsors: new Set(sponsorAddresses) },
     })
   : undefined;
+// Private book (risk total plan, R PR1): set INDEXER_ZK_PROGRAM_ID and INDEXER_ZK_IDL (and INDEXER_RPC_URL for settles).
+const zkProgramId = process.env.INDEXER_ZK_PROGRAM_ID ?? "";
+let zkBook: IndexerOptions["zkBook"];
+if (zkProgramId) {
+  const idlPath = process.env.INDEXER_ZK_IDL ?? "";
+  if (!idlPath) throw new Error("INDEXER_ZK_IDL is required with INDEXER_ZK_PROGRAM_ID");
+  if (!rpcUrl) throw new Error("INDEXER_RPC_URL is required with INDEXER_ZK_PROGRAM_ID (settles read the closed account)");
+  const idl = JSON.parse(readFileSync(idlPath, "utf8"));
+  zkBook = {
+    programId: zkProgramId,
+    table: zkIxTable(idl),
+    book: new ZkBook({
+      k: intEnv("INDEXER_ZK_SKEW_K", 10),
+      file: process.env.INDEXER_ZK_BOOK_FILE || undefined,
+      closeState: rpcCloseState({ rpcUrl, programId: zkProgramId, idl }),
+    }),
+  };
+}
 const server = createIndexerServer({
   store,
+  zkBook,
   signerQueue,
   webhookSecret: secret,
   sponsorAddresses,

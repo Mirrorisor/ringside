@@ -9,6 +9,7 @@
  *   GET  /creator/:wallet?limit=20   launch history: coins launched / dead within 24h / graduated, recent coins
  *   GET  /leaderboard?window=7d&by=pnl&limit=50
  *   GET  /health
+ *   GET  /zk/skew, /zk/skew/:market   private book: daily realised skew once k positions settled (when enabled)
  *
  * Read endpoints are rate limited per client IP (in memory, fixed window;
  * IPv6 clients are keyed by their /64) and /leaderboard and /token flags
@@ -25,6 +26,7 @@ import { isIP } from "node:net";
 import { isMetric, isWindow, walletStats, WINDOWS } from "./stats.js";
 import type { Store } from "./store.js";
 import type { HeliusEnhancedTransaction, ParsedTx } from "./types.js";
+import { decodeZkTx, type ZkBook, type zkIxTable } from "./zk-book.js";
 
 export const MAX_BODY_BYTES = 5 * 1024 * 1024;
 export const MAX_TXS_PER_WEBHOOK = 1_000;
@@ -66,6 +68,8 @@ export interface IndexerOptions {
   leaderboardMinTrades?: number;
   /** Background signer lookup for third-party-gas trades; without it such trades yield no trade. */
   signerQueue?: SignerQueue;
+  /** Private book for ringside_zk_perps (risk total plan, R PR1): decodes its instructions and serves /zk/skew. */
+  zkBook?: { book: ZkBook; programId: string; table: ReturnType<typeof zkIxTable> };
 }
 
 class HttpError extends Error {
@@ -192,8 +196,10 @@ export function createIndexerServer(opts: IndexerOptions): Server {
     let ingested = 0, duplicates = 0, skipped = 0, trades = 0;
     const batch: ParsedTx[] = [];
     const normalised: HeliusEnhancedTransaction[] = [];
+    let zkEvents = 0;
     for (const tx of payload) {
       const norm = normalizeTransaction(tx);
+      if (opts.zkBook && norm) zkEvents += opts.zkBook.book.add(decodeZkTx(norm, opts.zkBook.programId, opts.zkBook.table));
       const parsed = parseNormalizedTransaction(norm, parsers, parseOpts);
       if (parsed) { batch.push(parsed); normalised.push(norm!); }
       else skipped++;
@@ -206,8 +212,9 @@ export function createIndexerServer(opts: IndexerOptions): Server {
         if (opts.signerQueue && batch[i].trades.length === 0 && opts.signerQueue.consider(normalised[i])) queued++;
       } else duplicates++;
     });
-    if (opts.signerQueue) return send(res, 200, { received: payload.length, ingested, duplicates, skipped, trades, queued });
-    send(res, 200, { received: payload.length, ingested, duplicates, skipped, trades });
+    const zk = opts.zkBook ? { zkEvents } : {};
+    if (opts.signerQueue) return send(res, 200, { received: payload.length, ingested, duplicates, skipped, trades, queued, ...zk });
+    send(res, 200, { received: payload.length, ingested, duplicates, skipped, trades, ...zk });
   }
 
   function feed(q: URLSearchParams) {
@@ -283,6 +290,13 @@ export function createIndexerServer(opts: IndexerOptions): Server {
       if (!isAddress(m[1])) throw new HttpError(400, "invalid wallet address");
       return send(res, 200, creatorHistory(m[1], url.searchParams));
     }
+    m = /^\/zk\/skew\/([^/]+)$/.exec(path);
+    if (m && opts.zkBook) {
+      if (!isAddress(m[1])) throw new HttpError(400, "invalid market address");
+      const book = opts.zkBook.book;
+      return send(res, 200, cache.get(`zkskew|${m[1]}`, () => ({ market: m![1], k: book.k, days: book.skew(m![1]), activity: book.activity(m![1]) })));
+    }
+    if (path === "/zk/skew" && opts.zkBook) return send(res, 200, cache.get("zkskew", () => ({ k: opts.zkBook!.book.k, markets: opts.zkBook!.book.markets() })));
     m = /^\/token\/([^/]+)\/flags$/.exec(path);
     if (m) {
       if (!isAddress(m[1])) throw new HttpError(400, "invalid mint address");
