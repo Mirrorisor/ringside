@@ -19,6 +19,7 @@ import {
   pipe,
   setTransactionMessageFeePayer,
   setTransactionMessageLifetimeUsingBlockhash,
+  setTransactionMessageConfig,
 } from "@solana/kit";
 import { Sponsor, SPONSOR_PROGRAMS, DEFAULT_POLICY, createSponsorServer, loadKeypairFile } from "../dist/sponsor.js";
 import { createSessionToken, verifySessionToken, hmacSessionAuth } from "../dist/session.js";
@@ -553,4 +554,64 @@ test("L3: decoder errors are not returned; CORS defaults to no origin", async ()
     assert.equal(res.headers.get("access-control-allow-origin"), "https://app.ringside.example");
     assert.match(res.headers.get("access-control-allow-headers"), /authorization/);
   });
+});
+
+// ---- v1 transactions (cheaper positions PR 5) ---------------------------------------------------------------------------------
+async function buildV1({ feePayer, instructions, signers, config }) {
+  let msg = pipe(
+    createTransactionMessage({ version: 1 }),
+    (m) => setTransactionMessageFeePayer(feePayer, m),
+    (m) => setTransactionMessageLifetimeUsingBlockhash({ blockhash: "EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k", lastValidBlockHeight: 100n }, m),
+    (m) => appendTransactionMessageInstructions(instructions, m),
+  );
+  if (config) msg = setTransactionMessageConfig(config, msg);
+  const signed = await partiallySignTransaction(signers.map((x) => x.keyPair), compileTransaction(msg));
+  return getBase64EncodedWireTransaction(signed);
+}
+
+test("v1: sponsors a buy whose limits and flat fee sit in the message", async () => {
+  const s = await setup();
+  const wire = await buildV1({ feePayer: s.F, instructions: [await pumpBuyIx(s.U)], signers: [s.user], config: { computeUnitLimit: 200_000, loadedAccountsDataSizeLimit: 1 << 20, priorityFeeLamports: 2_000n } });
+  const out = await s.sponsor.sponsor(wire, "c:test");
+  assert.equal(out.ok, true, out.code);
+});
+
+test("v1: the flat fee is held to the priority caps", async () => {
+  const s = await setup();
+  const wire = await buildV1({ feePayer: s.F, instructions: [await pumpBuyIx(s.U)], signers: [s.user], config: { computeUnitLimit: 200_000, loadedAccountsDataSizeLimit: 1 << 20, priorityFeeLamports: DEFAULT_POLICY.maxPriorityFeeLamports + 1n } });
+  const out = await s.sponsor.sponsor(wire, "c:test");
+  assert.equal(out.code, "priority_fee_too_high");
+  assert.equal(s.rpc.calls.simulated, 0);
+});
+
+test("v1: refused without both limits, or with compute budget instructions", async () => {
+  const s = await setup();
+  let out = await s.sponsor.sponsor(await buildV1({ feePayer: s.F, instructions: [await pumpBuyIx(s.U)], signers: [s.user], config: { computeUnitLimit: 200_000 } }), "c:test");
+  assert.equal(out.code, "v1_limits");
+  out = await s.sponsor.sponsor(await buildV1({ feePayer: s.F, instructions: [cuPrice(1), await pumpBuyIx(s.U)], signers: [s.user], config: { computeUnitLimit: 200_000, loadedAccountsDataSizeLimit: 1 << 20 } }), "c:test");
+  assert.equal(out.code, "compute_budget_in_v1");
+  assert.equal(s.rpc.calls.simulated, 0);
+});
+
+test("an unknown transaction version is refused before anything else", async () => {
+  const s = await setup();
+  const raw = Buffer.from(await buildV1({ feePayer: s.F, instructions: [await pumpBuyIx(s.U)], signers: [s.user], config: { computeUnitLimit: 200_000, loadedAccountsDataSizeLimit: 1 << 20 } }), "base64");
+  // A v1 transaction starts with its message, whose first byte carries the version (0x80 | version).
+  assert.equal(raw[0], 0x81);
+  raw[0] = 0x80 | 2;
+  const out = await s.sponsor.sponsor(raw.toString("base64"), "c:test");
+  assert.equal(out.ok, false);
+  assert.ok(["unsupported_version", "malformed"].includes(out.code), out.code);
+  assert.equal(s.rpc.calls.simulated, 0);
+});
+
+test("v1: the relayer's shared decoder reads the limits and refuses compute budget instructions", async () => {
+  const { decodeWire } = await import("../dist/txpolicy.js");
+  const s = await setup();
+  const good = decodeWire(await buildV1({ feePayer: s.F, instructions: [await pumpBuyIx(s.U)], signers: [s.user], config: { computeUnitLimit: 150_000, loadedAccountsDataSizeLimit: 1 << 20, priorityFeeLamports: 7n } }), s.F);
+  assert.equal(good.ok, true, good.code);
+  assert.equal(good.version, 1);
+  assert.deepEqual(good.v1, { computeUnitLimit: 150_000, loadedAccountsDataSizeLimit: 1 << 20, priorityFeeLamports: 7n });
+  const bad = decodeWire(await buildV1({ feePayer: s.F, instructions: [cuLimit(1), await pumpBuyIx(s.U)], signers: [s.user], config: { computeUnitLimit: 150_000, loadedAccountsDataSizeLimit: 1 << 20 } }), s.F);
+  assert.equal(bad.code, "compute_budget_in_v1");
 });
