@@ -207,3 +207,102 @@ export function parsePriorityFee(raw: string | undefined): number {
   const n = Number(t);
   return n <= MAX_PRIORITY_MICROLAMPORTS ? n : 0;
 }
+
+/** The owner's keyring (`["zkkeyring", owner]`): sealed secrets and envelopes written by keyring.ts. */
+export const keyringPda = (programId: PublicKey, owner: PublicKey): PublicKey =>
+  PublicKey.findProgramAddressSync([enc.encode("zkkeyring"), owner.toBuffer()], programId)[0];
+
+/** Sizes the program enforces; they match keyring.ts's KEYRING_SALT_LEN, SECRET_BOX_LEN, ENVELOPE_LEN and MAX_ENVELOPES. */
+export const KEYRING_ACCOUNT_SALT_LEN = 32;
+export const KEYRING_ACCOUNT_SECRETS_LEN = 106;
+export const KEYRING_ACCOUNT_ENVELOPE_LEN = 105;
+export const KEYRING_ACCOUNT_MAX_ENVELOPES = 6;
+/** Discriminator + owner + version + salt + secrets + vec length + six envelopes + bump. */
+export const KEYRING_ACCOUNT_SPACE = 8 + 32 + 8 + 32 + 106 + 4 + 6 * 105 + 1;
+
+/** A keyring account as stored. `envelopes` and `secrets` go straight into keyring.ts's `unlock()`. */
+export interface KeyringAccount {
+  owner: PublicKey;
+  version: bigint;
+  salt: Uint8Array;
+  secrets: Uint8Array;
+  envelopes: Uint8Array[];
+  bump: number;
+}
+
+const sizeIs = (u: Uint8Array | number[], n: number, what: string): number[] => {
+  if (u.length !== n) throw new Error(`keyring ${what} must be ${n} bytes`);
+  return Array.from(u);
+};
+const envelopeArgs = (list: (Uint8Array | number[])[]): number[][] => {
+  if (list.length < 1 || list.length > KEYRING_ACCOUNT_MAX_ENVELOPES) throw new Error(`a keyring holds 1 to ${KEYRING_ACCOUNT_MAX_ENVELOPES} envelopes`);
+  return list.map((e) => sizeIs(e, KEYRING_ACCOUNT_ENVELOPE_LEN, "envelope"));
+};
+
+/**
+ * Reads a keyring account's bytes (anchor layout) without the IDL. `discriminator`, when given, is checked
+ * (the IDL's `accounts[].discriminator` for ZkKeyring). Throws on anything that is not a well-formed keyring.
+ */
+export function decodeKeyring(data: Uint8Array, discriminator?: Uint8Array | number[]): KeyringAccount {
+  if (data.length < KEYRING_ACCOUNT_SPACE) throw new Error("keyring account is too short");
+  if (discriminator && !Array.from(discriminator).every((b, i) => data[i] === b)) throw new Error("not a keyring account");
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let o = 8;
+  const take = (n: number) => { const s = data.slice(o, o + n); o += n; return s; };
+  const owner = new PublicKey(take(32));
+  const version = view.getBigUint64(o, true); o += 8;
+  const salt = take(KEYRING_ACCOUNT_SALT_LEN);
+  const secrets = take(KEYRING_ACCOUNT_SECRETS_LEN);
+  const count = view.getUint32(o, true); o += 4;
+  if (count < 1 || count > KEYRING_ACCOUNT_MAX_ENVELOPES) throw new Error("keyring envelope count out of range");
+  const envelopes: Uint8Array[] = [];
+  for (let i = 0; i < count; i++) envelopes.push(take(KEYRING_ACCOUNT_ENVELOPE_LEN));
+  const bump = data[o];
+  return { owner, version, salt, secrets, envelopes, bump };
+}
+
+/** Owner only: creates the keyring with its salt, sealed secrets and 1 to 6 envelopes; the owner pays the rent. */
+export async function initKeyringIx(program: ZkProgram, p: {
+  owner: PublicKey; salt: Uint8Array; secrets: Uint8Array; envelopes: Uint8Array[];
+}): Promise<TransactionInstruction[]> {
+  return [await program.methods
+    .initKeyring(sizeIs(p.salt, KEYRING_ACCOUNT_SALT_LEN, "salt"), sizeIs(p.secrets, KEYRING_ACCOUNT_SECRETS_LEN, "secrets"), envelopeArgs(p.envelopes))
+    .accountsPartial({ owner: p.owner, keyring: keyringPda(program.programId, p.owner) })
+    .instruction()];
+}
+
+/** Owner only: replaces the envelope with the same kind and id, or adds one. */
+export async function putKeyringEnvelopeIx(program: ZkProgram, p: { owner: PublicKey; envelope: Uint8Array }): Promise<TransactionInstruction[]> {
+  return [await program.methods.putKeyringEnvelope(sizeIs(p.envelope, KEYRING_ACCOUNT_ENVELOPE_LEN, "envelope"))
+    .accountsPartial({ owner: p.owner, keyring: keyringPda(program.programId, p.owner) })
+    .instruction()];
+}
+
+/** Owner only: removes the envelope with this kind (1 passkey, 2 recovery, 3 wallet) and id. Never the last one. */
+export async function removeKeyringEnvelopeIx(program: ZkProgram, p: { owner: PublicKey; kind: number; id: Uint8Array }): Promise<TransactionInstruction[]> {
+  return [await program.methods.removeKeyringEnvelope(p.kind, sizeIs(p.id, 32, "envelope id"))
+    .accountsPartial({ owner: p.owner, keyring: keyringPda(program.programId, p.owner) })
+    .instruction()];
+}
+
+/** Owner only: replaces the sealed secrets. `expectedVersion` is the `version` the page read. */
+export async function setKeyringSecretsIx(program: ZkProgram, p: { owner: PublicKey; expectedVersion: bigint; secrets: Uint8Array }): Promise<TransactionInstruction[]> {
+  return [await program.methods.setKeyringSecrets(q(p.expectedVersion), sizeIs(p.secrets, KEYRING_ACCOUNT_SECRETS_LEN, "secrets"))
+    .accountsPartial({ owner: p.owner, keyring: keyringPda(program.programId, p.owner) })
+    .instruction()];
+}
+
+/** Owner only: replaces the salt, secrets and every envelope at once (a new keyring key). */
+export async function rekeyKeyringIx(program: ZkProgram, p: {
+  owner: PublicKey; expectedVersion: bigint; salt: Uint8Array; secrets: Uint8Array; envelopes: Uint8Array[];
+}): Promise<TransactionInstruction[]> {
+  return [await program.methods
+    .rekeyKeyring(q(p.expectedVersion), sizeIs(p.salt, KEYRING_ACCOUNT_SALT_LEN, "salt"), sizeIs(p.secrets, KEYRING_ACCOUNT_SECRETS_LEN, "secrets"), envelopeArgs(p.envelopes))
+    .accountsPartial({ owner: p.owner, keyring: keyringPda(program.programId, p.owner) })
+    .instruction()];
+}
+
+/** Owner only: deletes the keyring and returns its rent. */
+export async function closeKeyringIx(program: ZkProgram, p: { owner: PublicKey }): Promise<TransactionInstruction[]> {
+  return [await program.methods.closeKeyring().accountsPartial({ owner: p.owner, keyring: keyringPda(program.programId, p.owner) }).instruction()];
+}

@@ -303,6 +303,18 @@ pub enum ZkError {
     RefresherIsOwner,
     #[msg("the launch price has moved outside the band around the mark; the fill waits for the mark to catch up")]
     SpotOutsideBand,
+    #[msg("keyring envelope has an unknown kind, or an id that does not fit its kind")]
+    KeyringBadEnvelope,
+    #[msg("the keyring already holds six envelopes")]
+    KeyringFull,
+    #[msg("two keyring envelopes have the same kind and id")]
+    KeyringDuplicateEnvelope,
+    #[msg("no keyring envelope has that kind and id")]
+    KeyringEnvelopeNotFound,
+    #[msg("a keyring must keep at least one envelope")]
+    KeyringNeedsEnvelope,
+    #[msg("the keyring changed since it was read; read it again")]
+    KeyringStale,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every

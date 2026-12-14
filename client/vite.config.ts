@@ -1,7 +1,8 @@
 import { defineConfig, loadEnv, type Plugin } from "vite";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createHash } from "node:crypto";
+import { addSri } from "./src/zk/page/sri";
 
 // Helius key stays on this machine: the dev server adds it to proxied requests,
 // so the browser only ever talks to /helius on this page's own address.
@@ -38,7 +39,12 @@ const pilotEntry = (): Plugin => ({
   name: "ringside-private-pilot-entry",
   apply: "build",
   configResolved(c) { outDir = resolve(c.root, c.build.outDir); },
-  closeBundle() { if (!pilotOn() && outDir) rmSync(resolve(outDir, "zk"), { recursive: true, force: true }); },
+  closeBundle() {
+    if (!pilotOn() && outDir) rmSync(resolve(outDir, "zk"), { recursive: true, force: true });
+    // Page hardening (passkey plan): the pilot page's own scripts and styles carry subresource integrity; another origin's script fails the build.
+    const page = resolve(outDir, "private.html");
+    if (pilotOn() && outDir && existsSync(page)) writeFileSync(page, addSri(readFileSync(page, "utf8"), (u) => readFileSync(resolve(outDir, u.replace(/^\.?\//, "")))));
+  },
 });
 // The passkey spike (passkey plan PR 0, app/passkey-spike.html) is a throwaway test page, built ONLY when VITE_PASSKEY_SPIKE is on, and then
 // ALONE: that build holds the spike page and nothing else, for its own folder on the server (docs/superpowers/specs/2026-12-14-passkey-spike.md).
