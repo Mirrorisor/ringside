@@ -50,9 +50,12 @@ checks this against the all-corner product on random portfolios.
 round up, gains round toward zero, both against the trader. With one leg the check is exactly today's (an integer sum is at most
 `C × F` exactly when the unrounded need is).
 
-**No correlation credit.** Each leg is taken at its own worst corner, as if all markets move against the trader at once. Gains do
-count: a leg whose worst corner is still in profit (negative `q_i`) offsets the others. A scenario rule (one joint move per scenario)
-could release more collateral; margin PR 1 measures how much before anyone builds it.
+**No correlation credit.** Each leg is taken at its own worst corner, as if all markets move against the trader at once. At open
+every leg's worst corner is a loss (the range straddles the entry), so the portfolio needs exactly what separate accounts sized
+exactly would need. The saving at open is tier rounding and one open fee instead of one per leg. Gains count at **refresh**: once a
+leg is far enough in profit that its new range sits wholly on the winning side of its entry, its `q_i` is negative and carries the
+other legs. A scenario rule (one joint move per scenario) could release more collateral at open; margin PR 1 measures how much, and
+what it costs the LPs, before anyone builds it.
 
 **Refresh** proves the same inequality with each leg's actual entry, accrued funding and new range, one leg's range changing at a
 time. A leg whose range expires uses today's grace rules.
