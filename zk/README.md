@@ -43,6 +43,16 @@ cd zk && npm ci && npm test
 `npm test` compiles the circuits itself (circom2 wasm via a shim) and checks the spec, the committed fixtures
 and verifying keys. It does not need the dev zkeys, so a fresh checkout is enough.
 
+## The proof curve
+
+`spec/curve.json` names the curve every circuit, key and proof here is built for (`bn254` or `bls12381`).
+`spec/curve.mjs` reads it and gives the circom prime, the snarkjs curve and both fields; `setup-dev.mjs`, the
+circuit tests and the fixture checks all take the curve from there, and `client/src/zk/curve.ts` must name the
+same curve (a client test checks). `test/curve.test.mjs` checks every comparison and range-check width in the
+circuits on both curves (the health inequality stays below 2^240; BN254's field is about 2^254, BLS12-381's about
+2^255). Changing the curve changes every commitment, position secret and key: settle or close live positions
+first, then regenerate everything below.
+
 ## Regenerating keys and fixtures
 
 Needed only when a circuit, the public-input layout, the test parameters or the dev keys change.
