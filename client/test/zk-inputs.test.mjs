@@ -5,7 +5,8 @@ import { readFileSync } from "node:fs";
 import { Keypair, PublicKey, ComputeBudgetProgram } from "@solana/web3.js";
 import * as snarkjs from "snarkjs";
 import { openWitness, refreshWitness, settleWitness } from "../dist/zk/inputs.js";
-import { prove, terminateProver } from "../dist/zk/prove.js";
+import { prove, encodeProof, terminateProver } from "../dist/zk/prove.js";
+import { proofToWire } from "../../zk/spec/bls12381.mjs";
 import { zkProgram, requestOpenIx, settleIx, refreshIx, setRefresherIx, clearRefresherIx, refreshDelegatedIx, refresherPda, marketPda, accountPda, vaultPda } from "../dist/zk/program.js";
 import { splitKey } from "../../zk/spec/encode.mjs";
 
@@ -60,23 +61,16 @@ for (const name of ["open_long_ok", "refresh_ok", "settle_win"]) {
     const { f, w } = await build_(name);
     const c = f.meta.circuit;
     const out = await prove(c, w, files(c));
-    assert.equal(out.a.length, 64); assert.equal(out.b.length, 128); assert.equal(out.c.length, 64);
+    assert.equal(out.a.length, 48); assert.equal(out.b.length, 96); assert.equal(out.c.length, 48);
     assert.deepEqual(out.publicSignals, decimals(f));
-    // same layout as the fixture: b and c are not randomised away (a/b/c differ per proof, so compare structure)
-    const FQ = 21888242871839275222246405745257275088696311157297823662689037894645226208583n;
-    const be = (u) => BigInt("0x" + Buffer.from(u).toString("hex"));
-    assert.ok(be(out.a.slice(0, 32)) < FQ && be(out.a.slice(32)) < FQ);
-    // un-negate a, rebuild snarkjs proof from bytes, verify
-    const ay = (FQ - be(out.a.slice(32))) % FQ;
-    const proof = {
-      pi_a: [be(out.a.slice(0, 32)).toString(), ay.toString(), "1"],
-      pi_b: [[be(out.b.slice(32, 64)).toString(), be(out.b.slice(0, 32)).toString()], [be(out.b.slice(96)).toString(), be(out.b.slice(64, 96)).toString()], ["1", "0"]],
-      pi_c: [be(out.c.slice(0, 32)).toString(), be(out.c.slice(32)).toString(), "1"],
-      protocol: "groth16", curve: "bn128",
-    };
-    assert.equal(await snarkjs.groth16.verify(vk(c), out.publicSignals, proof), true);
-    // the fixture itself decodes the same way (layout check)
-    assert.equal(f.proof_a.length, 64); assert.equal(f.proof_b.length, 128); assert.equal(f.proof_c.length, 64);
+    // A proof made with the same keys verifies, and the client's wire encoding of it equals the zk spec's
+    // (the program accepts the spec's encoding: programs/ringside_zk_perps verify_bls tests and the fixtures).
+    const { proof, publicSignals } = await snarkjs.groth16.fullProve(w, files(c).wasm, files(c).zkey);
+    assert.equal(await snarkjs.groth16.verify(vk(c), publicSignals, proof), true);
+    const mine = encodeProof(proof), spec = proofToWire(proof);
+    assert.deepEqual([mine.a, mine.b, mine.c].map((x) => Buffer.from(x).toString("hex")), [spec.a, spec.b, spec.c].map((x) => Buffer.from(x).toString("hex")));
+    // the fixture has the same layout
+    assert.equal(f.proof_a.length, 48); assert.equal(f.proof_b.length, 96); assert.equal(f.proof_c.length, 48);
   });
 }
 
@@ -106,7 +100,7 @@ test("requestOpenIx account metas match the program's RequestOpen order", async 
   assert.equal(program.programId.toBase58(), programId.toBase58());
   const market = pk(m.keys.market);
   const ownerUsdc = Keypair.generate().publicKey;
-  const proof = { a: new Uint8Array(64).fill(1), b: new Uint8Array(128).fill(2), c: new Uint8Array(64).fill(3) };
+  const proof = { a: new Uint8Array(48).fill(1), b: new Uint8Array(96).fill(2), c: new Uint8Array(48).fill(3) };
   const memo = new Uint8Array(64).fill(9);
   const ixs = await requestOpenIx(program, {
     owner, marketId: 1, accountId: B(m.accountId), ownerUsdc, commitment: Uint8Array.from(bytes(m.inputs.commitment)), tierIndex: 1,
@@ -128,14 +122,14 @@ test("requestOpenIx account metas match the program's RequestOpen order", async 
   assert.equal(dec.name, "requestOpen");
   assert.equal(dec.data.tierIndex, 1);
   assert.equal(dec.data.accountId.toString(), m.accountId);
-  assert.equal(dec.data.proof.a.length, 64);
+  assert.equal(dec.data.proof.a.length, 48);
   assert.deepEqual(Array.from(dec.data.memo), Array.from(memo));
 });
 
 test("settleIx and refreshIx carry a compute budget; price accounts go in remaining accounts", async () => {
   const m = fx("settle_win").meta;
   const program = zkProgram(provider, programId, idl);
-  const proof = { a: new Uint8Array(64), b: new Uint8Array(128), c: new Uint8Array(64) };
+  const proof = { a: new Uint8Array(48), b: new Uint8Array(96), c: new Uint8Array(48) };
   const price = Keypair.generate().publicKey;
   const s = await settleIx(program, { owner: pk(m.keys.owner), marketId: 1, accountId: 1n, dest: pk(m.keys.dest), p: 1298699999n, proof, remaining: [price] });
   assert.equal(s.length, 2);
@@ -149,7 +143,7 @@ test("settleIx and refreshIx carry a compute budget; price accounts go in remain
 test("refresh delegation: the delegate signs, the entry PDA hangs off the position account", async () => {
   const m = fx("settle_win").meta;
   const program = zkProgram(provider, programId, idl);
-  const proof = { a: new Uint8Array(64), b: new Uint8Array(128), c: new Uint8Array(64) };
+  const proof = { a: new Uint8Array(48), b: new Uint8Array(96), c: new Uint8Array(48) };
   const owner = pk(m.keys.owner);
   const keeper = Keypair.generate().publicKey;
   const account = accountPda(programId, marketPda(programId, 1), owner, 1n);

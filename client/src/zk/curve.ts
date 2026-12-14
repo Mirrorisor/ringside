@@ -34,4 +34,4 @@ export const ZK_CURVES: Readonly<Record<ZkCurveName, ZkCurve>> = {
   },
 };
 
-export const ZK_CURVE: ZkCurve = ZK_CURVES.bn254;
+export const ZK_CURVE: ZkCurve = ZK_CURVES.bls12381;

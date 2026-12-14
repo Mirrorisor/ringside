@@ -1,4 +1,4 @@
-// Generates tests/fixtures/zk/*.json: groth16-solana-format proofs + public signals + full meta (every input and key).
+// Generates tests/fixtures/zk/*.json: BLS12-381 compressed wire proofs + public signals + full meta (every input and key).
 // Needs `npm run setup:dev` first (zk/build/*.wasm, *_final.zkey).
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,8 +10,9 @@ import { repoRoot, zkRoot, buildDir, vkeyDir, rd } from './common.mjs';
 import { splitKey, toBytes32BE } from '../spec/encode.mjs';
 import { commitment, openOk, healthyOverRange, payout } from '../spec/math.mjs';
 import { CURVE } from '../spec/curve.mjs';
-// The groth16-solana byte layout below is BN254's (32-byte coordinates).
-if (CURVE.name !== 'bn254') throw new Error(`make-fixtures.mjs: the on-chain proof format for ${CURVE.name} is not written yet`);
+import { proofToWire } from '../spec/bls12381.mjs';
+// The proof bytes are the program's BLS12-381 wire format (spec/bls12381.mjs).
+if (CURVE.name !== 'bls12381') throw new Error(`make-fixtures.mjs: the program verifies BLS12-381 proofs; spec/curve.json says ${CURVE.name}`);
 
 const P = rd(path.join(zkRoot, 'spec/test-params.json'));
 const B = (x) => BigInt(x);
@@ -78,12 +79,8 @@ fixtures.settle_loss_zero = settle((mark * 5000n) / 10000n);
 assert.ok(fixtures.settle_win.inp.P > C, 'win pays more than collateral');
 assert.equal(fixtures.settle_loss_zero.inp.P, 0n, 'deep loss pays zero');
 
-// ---- proving + groth16-solana encoding ----
+// ---- proving + wire encoding (spec/bls12381.mjs) ----
 const be32 = (x) => Array.from(toBytes32BE(BigInt(x)));
-const FQ = 21888242871839275222246405745257275088696311157297823662689037894645226208583n;
-const g1 = (p) => [...be32(p[0]), ...be32(p[1])];
-const g1neg = (p) => [...be32(p[0]), ...be32((FQ - BigInt(p[1])) % FQ)];
-const g2 = (p) => [p[0][1], p[0][0], p[1][1], p[1][0]].flatMap(be32); // x.c1||x.c0||y.c1||y.c0
 
 const outDir = path.join(repoRoot, 'tests/fixtures/zk');
 fs.mkdirSync(outDir, { recursive: true });
@@ -95,14 +92,16 @@ for (const [name, { circuit, inp, widthBps }] of Object.entries(fixtures)) {
     Object.fromEntries(Object.entries(input).map(([k, v]) => [k, v.toString()])),
     path.join(buildDir, `${circuit}_js/${circuit}.wasm`), path.join(buildDir, `${circuit}_final.zkey`));
   assert.equal(await snarkjs.groth16.verify(rd(path.join(vkeyDir, `${circuit}_vkey.json`)), publicSignals, proof), true);
+  const wire = proofToWire(proof);
   const fx = {
-    proof_a: g1neg(proof.pi_a), proof_b: g2(proof.pi_b), proof_c: g1(proof.pi_c),
+    proof_a: Array.from(wire.a), proof_b: Array.from(wire.b), proof_c: Array.from(wire.c),
     public: publicSignals.map(be32),
     meta: {
-      circuit, name, note: 'DEV fixture; proof_a is negated for groth16-solana. inputs = every public+private circuit input except the hi/lo key halves, which derive from keys.',
+      circuit, name, note: 'DEV fixture; BLS12-381, compressed, proof_a is -A (zk/spec/bls12381.mjs). inputs = every public+private circuit input except the hi/lo key halves, which derive from keys.',
       inputs: { ...str(inp), ...(widthBps ? { widthBps: String(widthBps) } : {}) },
       keys, keyHalves: str({ accountHi, accountLo, ownerHi, ownerLo, ...(circuit === 'settle' ? { destHi, destLo } : {}) }),
       testParams: 'zk/spec/test-params.json', marketId: P.marketId, accountId: P.accountId,
+      snarkjsProof: proof,
     },
   };
   fs.writeFileSync(path.join(outDir, `${name}.json`), JSON.stringify(fx));
