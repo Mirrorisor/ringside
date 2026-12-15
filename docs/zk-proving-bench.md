@@ -86,7 +86,19 @@ Each phone gets the pasted table from the bench page, every core and one thread,
 - Peak memory: 23 MB of JS heap (proving memory outside the heap is not counted).
 - Against the mid targets: open, refresh and settle each just meet them; the 280-proof ladder misses (66 s against under 40 s).
 
-A flagship only just meeting the single-proof mid targets, and missing the ladder by 65%, suggests mid phones will miss them all: the ladder is the target to work on (batched or parallel ladder proofs, plan PR 4, and the slimmer circuits). Not run yet: one thread, and the same phone in Chrome.
+A flagship only just meeting the single-proof mid targets, and missing the ladder by 65%, suggests mid phones will miss them all: the ladder is the target to work on (batched or parallel ladder proofs, plan PR 4, and the slimmer circuits). One thread, same phone and web view, 15 Dec 2026, 5 warm runs, 280-proof ladder:
+
+| circuit | cold total s | warm witness s | warm prove s | warm verify s | warm total s | wasm + zkey MB | download s |
+|---|---|---|---|---|---|---|---|
+| open | 0.82 | 0.02 | 0.69 | 0.01 | 0.72 | 2.1 + 3.2 | 2.84 |
+| refresh | 0.59 | 0.01 | 0.45 | 0.02 | 0.47 | 2.0 + 1.9 | 0.79 |
+| settle | 0.58 | 0.01 | 0.43 | 0.01 | 0.46 | 2.0 + 1.4 | 0.87 |
+
+- Ladder: 280 refresh proofs in 159.5 s, median 0.57 s each (first ten 0.60 s, last ten 0.55 s).
+- Peak memory: 23 MB of JS heap.
+- It misses all four mid targets, and meets all four budget ones (the ladder at 160 s against under 4 min). Every core is 2.4 to 2.7 times faster than one thread, so the prover's threads do help on this phone.
+
+Not run yet: the same phone in Chrome.
 
 The only phone figures so far are the client plan's: open 0.4 s, refresh 0.3 s, settle 0.2 s on "the founder's Android phone" (10 Dec 2026), with no model recorded and no breakdown.
 
