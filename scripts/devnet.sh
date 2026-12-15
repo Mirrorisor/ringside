@@ -69,9 +69,9 @@ fi
 say "Generating program keys (first run) and syncing program IDs"
 anchor keys sync
 say "Building (SBF)"
-anchor build
+anchor build -p ringside_launch && anchor build -p ringside_perps   # not ringside_zk_perps: it needs --features devnet (CIR-1)
 say "Running unit and integration tests"
-cargo test --quiet
+cargo test --quiet --workspace --exclude ringside_zk_perps   # the zk program needs --features devnet (CIR-1)
 say "Deploying to devnet"
 anchor deploy --provider.cluster devnet
 

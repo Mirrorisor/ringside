@@ -14,6 +14,12 @@ pub mod testing;
 pub use state::*;
 pub use verify::{verify, ZkProof};
 
+// CIR-1: the verifying keys in vk.rs come from a single-party dev setup, so only a devnet build may carry them. This
+// also applies to `cargo test -p ringside_zk_perps`, which compiles the library too: pass `--features devnet`.
+// `zk/scripts/export-vk.mjs --ceremony` writes VK_IS_DEV = false once the ceremony keys land.
+#[cfg(not(feature = "devnet"))]
+const _: () = assert!(!vk::VK_IS_DEV, "DEV verifying keys in a non-devnet build");
+
 declare_id!("ELWP3hF8aae8fkdDrA8bzG22U6bK27WoAfYa2orEV2pF");
 
 #[program]
