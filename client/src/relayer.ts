@@ -54,7 +54,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { MetadataStore, MAX_METADATA_BODY } from "./metadata.js";
-import { MemoryBudget, RedisBudget, RespClient, type BudgetStore } from "./budget.js";
+import { MemoryBudget, RedisBudget, RespClient, recordWithRetry, type BudgetStore } from "./budget.js";
 import {
   address,
   AccountRole,
@@ -388,7 +388,7 @@ export class Relayer {
     if (spent > L.maxSpendLamports) return refuse(403, "spend_too_high", `Would cost the relayer ${spent} lamports (cap ${L.maxSpendLamports}).`);
 
     const signature = await rpcRetry(() => this.rpc.sendTransaction(wire as never, { encoding: "base64", preflightCommitment: "confirmed" }).send());
-    await this.budget.record([...keys, "global"], spent);
+    await recordWithRetry(this.budget, [...keys, "global"], spent);
     return { ok: true, signature: signature ?? getSignatureFromTransaction(signed), spentLamports: spent };
   }
 }

@@ -8,13 +8,14 @@ import {
   getBase64EncodedWireTransaction, partiallySignTransaction, pipe, setTransactionMessageFeePayer, setTransactionMessageLifetimeUsingBlockhash,
 } from "@solana/kit";
 import { Relayer, PROGRAMS, amountTo, httpScreen } from "../dist/relayer.js";
-import { RespClient, RedisBudget } from "../dist/budget.js";
+import { RespClient, RedisBudget, recordWithRetry } from "../dist/budget.js";
 
 // --- a tiny in-process Redis stand-in for the commands RedisBudget uses -------
-function fakeRedis({ password } = {}) {
-  const z = new Map(), kv = new Map(), log = { zadds: [], sets: [], hang: false };
+function fakeRedis({ password, port = 0 } = {}) {
+  const z = new Map(), kv = new Map(), log = { zadds: [], sets: [], hang: false, conns: 0 };
   const enc = (v) => v === null ? "$-1\r\n" : typeof v === "number" ? `:${v}\r\n` : `$${Buffer.byteLength(v)}\r\n${v}\r\n`;
   const server = createServer((sock) => {
+    log.conns++;
     let authed = !password, buf = Buffer.alloc(0);
     sock.on("data", (d) => {
       buf = Buffer.concat([buf, d]);
@@ -42,7 +43,7 @@ function fakeRedis({ password } = {}) {
       }
     });
   });
-  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, kv, log, z, url: `redis://:${password ?? ""}@127.0.0.1:${server.address().port}` })));
+  return new Promise((ok) => server.listen(port, "127.0.0.1", () => ok({ server, kv, log, z, url: `redis://:${password ?? ""}@127.0.0.1:${server.address().port}` })));
 }
 
 test("RESP parser handles split and nested replies", () => {
@@ -259,5 +260,98 @@ test("OC-05: a hung Redis rejects commands after the timeout instead of hanging"
   await assert.rejects(() => new RedisBudget(c2).spentToday("k"), /timed out/);
   c.close(); c2.close();
   dead.close();
+  server.close();
+});
+
+test("OC-05: a Redis outage under load does not leave stale timers destroying healthy sockets", async () => {
+  const first = await fakeRedis();
+  const port = first.server.address().port;
+  const c = new RespClient(`redis://127.0.0.1:${port}`, 200);
+  const budget = new RedisBudget(c);
+  await budget.record(["k"], 1n);
+  // Outage: the server goes away, and ~300 requests pile up on the dead connection and then on refused reconnects.
+  first.server.close();
+  c["sock"].destroy();
+  await new Promise((r) => setTimeout(r, 20));
+  let up = null;
+  const t0 = Date.now();
+  const storm = (async () => {
+    const results = [];
+    while (Date.now() - t0 < 1500) {
+      for (let i = 0; i < 20; i++) results.push(budget.spentToday("k").then((v) => ({ ok: true, at: Date.now(), v }), () => ({ ok: false, at: Date.now() })));
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    return Promise.all(results);
+  })();
+  await new Promise((r) => setTimeout(r, 500));
+  up = await fakeRedis({ port }); // recovery after ~0.5 s
+  const upAt = Date.now();
+  const results = await storm;
+  const firstOk = results.filter((r) => r.ok).sort((a, b) => a.at - b.at)[0];
+  assert.ok(firstOk, "some request succeeded after recovery");
+  assert.ok(firstOk.at - upAt < 1000, `recovered within 1 s (took ${firstOk.at - upAt} ms)`);
+  assert.ok(up.log.conns <= 10, `a bounded number of sockets reached the recovered server (${up.log.conns})`);
+  assert.ok(results.filter((r) => r.ok && r.at > upAt + 1000).length > 0, "and it keeps working");
+  c.close();
+  up.server.close();
+});
+
+test("OC-05: a RespClient built while Redis refuses connections does not crash; the first command reports it", async () => {
+  const tmp = await fakeRedis();
+  const port = tmp.server.address().port;
+  tmp.server.close();
+  await new Promise((r) => setTimeout(r, 20));
+  const c = new RespClient(`redis://127.0.0.1:${port}`, 300);
+  await new Promise((r) => setTimeout(r, 150)); // the refused connect would be an unhandled rejection here
+  await assert.rejects(() => new RedisBudget(c).spentToday("k"));
+  c.close();
+});
+
+test("recordWithRetry: retries once, then logs one line without client identifiers and carries on", async () => {
+  let calls = 0;
+  const flaky = { record: async () => { if (++calls < 2) throw new Error("redis command timed out"); } };
+  await recordWithRetry(flaky, ["c:secret", "a:X"], 5n, 5);
+  assert.equal(calls, 2);
+  const lines = [];
+  const real = console.error;
+  console.error = (m) => lines.push(String(m));
+  try {
+    calls = -10;
+    await recordWithRetry(flaky, ["c:secret", "a:X"], 5n, 5);
+  } finally { console.error = real; }
+  assert.equal(lines.length, 1);
+  assert.ok(!lines[0].includes("c:secret") && !lines[0].includes("a:X"));
+  // A relayer whose store fails on record still returns the sent transaction.
+  const relayerSigner = await generateKeyPairSigner(), trader = await generateKeyPairSigner();
+  const store = { countLastHour: async () => 0, spentToday: async () => 0n, daySalt: async () => new Uint8Array(32), record: async () => { throw new Error("redis down"); } };
+  const relayer = new Relayer(rpc(), relayerSigner, { budget: store });
+  const order = { programAddress: PROGRAMS.perps, accounts: [{ address: trader.address, role: WS }, { address: relayerSigner.address, role: WS }, ...(await addrs(8)).map((a) => ({ address: a, role: W }))], data: new Uint8Array([...disc("request_order"), ...new Uint8Array(41)]) };
+  console.error = () => {};
+  try {
+    const out = await relayer.sponsor(await wire(relayerSigner.address, [order], [trader]), "c:x");
+    assert.equal(out.ok, true);
+  } finally { console.error = real; }
+});
+
+test("OC-05: a stale connect timer never destroys a newer healthy socket", async () => {
+  const { server, url, log } = await fakeRedis();
+  const c = new RespClient(url, 200);
+  const budget = new RedisBudget(c);
+  await budget.record(["k"], 1n);
+  // A waiter that was queued on a connection that never connected (its ready never settled): its timer is bound to the old socket.
+  const stale = c["withTimeout"](new Promise(() => {}), "connect");
+  const old = c["sock"];
+  old.destroy(); // destroying a connecting socket emits no "error"
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(await budget.spentToday("k"), 1n, "a new connection serves the next command");
+  const fresh = c["sock"];
+  assert.notEqual(fresh, old);
+  const conns = log.conns;
+  await assert.rejects(stale, /timed out/);
+  assert.equal(fresh.destroyed, false, "the stale timer left the new socket alone");
+  assert.equal(c["sock"], fresh);
+  assert.equal(await budget.spentToday("k"), 1n);
+  assert.equal(log.conns, conns, "no reconnect happened");
+  c.close();
   server.close();
 });

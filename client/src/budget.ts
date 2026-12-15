@@ -5,8 +5,8 @@
  * MemoryBudget keeps them in this process (one relayer). RedisBudget keeps
  * them in Redis so several relayer instances share the same limits; it speaks
  * the Redis protocol directly over TCP (no client library), using only
- * ZADD / ZREMRANGEBYSCORE / ZCARD / PEXPIRE for hourly counts and INCRBY /
- * GET / PEXPIRE for daily spend. Limits are soft across instances: two
+ * ZADD / ZREMRANGEBYSCORE / ZCARD / PEXPIREAT for hourly counts and INCRBY /
+ * GET / PEXPIREAT for daily spend, plus SET NX PX for the day's client-key salt. Limits are soft across instances: two
  * relayers can both pass a check in the same instant, by at most one request.
  */
 import { connect, type Socket } from "node:net";
@@ -90,11 +90,16 @@ export class RespClient {
   }
 
   private withTimeout<T>(p: Promise<T>, what: string): Promise<T> {
+    const sock = this.sock; // the connection this call belongs to
     return new Promise<T>((ok, fail) => {
       const t = setTimeout(() => {
-        this.dead = true; // reconnect on the next command
-        this.sock.destroy();
-        this.failAll(new Error(`redis ${what} timed out`)); // drop stale waiters so replies stay aligned on the new connection
+        // Only the connection this call used may be dropped. If it was already replaced, a healthy
+        // newer socket must not be destroyed by a stale timer.
+        if (sock === this.sock) {
+          this.dead = true; // reconnect on the next command
+          sock.destroy();
+          this.failAll(new Error(`redis ${what} timed out`)); // drop stale waiters so replies stay aligned on the new connection
+        }
         fail(new Error(`redis ${what} timed out after ${this.timeoutMs} ms`));
       }, this.timeoutMs);
       p.then(
@@ -122,14 +127,19 @@ export class RespClient {
       this.failAll(new Error("redis connection closed"));
     });
     this.ready = new Promise<void>((ok, fail) => {
-      this.sock.once(tls ? "secureConnect" : "connect", () => ok());
-      this.sock.once("error", fail);
+      sock.once(tls ? "secureConnect" : "connect", () => ok());
+      sock.once("error", fail);
+      // A socket destroyed while still connecting emits no "error": settle on close so no waiter hangs.
+      sock.once("close", () => fail(new Error("redis connection closed")));
     }).then(async () => {
       if (u.password) {
         const r = await this.cmd(u.username ? ["AUTH", decodeURIComponent(u.username), decodeURIComponent(u.password)] : ["AUTH", decodeURIComponent(u.password)]);
         if (r instanceof Error) throw r;
       }
     });
+    // Nobody may be awaiting `ready` yet (Redis down at construction): the first command surfaces the
+    // error instead of an unhandled rejection killing the process.
+    this.ready.catch(() => {});
   }
 
   private failAll(e: Error) {
@@ -346,6 +356,23 @@ export class RedisBudget implements BudgetStore {
       const d = `${this.prefix}d:${today()}:${key}`;
       await this.redis.call("INCRBY", d, lamports);
       await this.redis.call("PEXPIREAT", d, (today() + 2) * DAY);
+    }
+  }
+}
+
+/**
+ * Record spend after a transaction was already sent. A failed write (for example a Redis timeout) is
+ * retried once after a short delay; if it still fails, one log line without any client identifier is
+ * written and the caller carries on, because the transaction cannot be unsent.
+ */
+export async function recordWithRetry(store: BudgetStore, keys: string[], lamports: bigint, delayMs = 250): Promise<void> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await store.record(keys, lamports);
+      return;
+    } catch (e) {
+      if (attempt === 0) await new Promise((r) => setTimeout(r, delayMs));
+      else console.error(`[budget] spend record lost after one retry (${keys.length} keys, ${lamports} lamports): ${(e as Error).message}`);
     }
   }
 }
