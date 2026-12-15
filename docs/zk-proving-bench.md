@@ -72,6 +72,22 @@ Each phone gets the pasted table from the bench page, every core and one thread,
 | iPhone 13-class, Safari | mid | | waiting for a run |
 | Budget Android, 4 GB | budget | | waiting for a run |
 
+### Other phones
+
+**Samsung Galaxy S25 Ultra** (flagship, above the mid class), 15 Dec 2026, every core. Run in the Claude Android app's web view (Chrome 158 engine), not in Chrome itself: 8 cores, 8 prover threads, 8 GB, not cross-origin isolated. The page was the bench served from a claude.ai link, with the zkeys shipped as base64 text, so the download column includes decoding. 5 warm runs, 280-proof ladder.
+
+| circuit | cold total s | warm witness s | warm prove s | warm verify s | warm total s | wasm + zkey MB | download s |
+|---|---|---|---|---|---|---|---|
+| open | 0.39 | 0.03 | 0.24 | 0.01 | 0.29 | 2.1 + 3.2 | 1.65 |
+| refresh | 0.30 | 0.03 | 0.15 | 0.01 | 0.19 | 2.0 + 1.9 | 0.84 |
+| settle | 0.25 | 0.03 | 0.14 | 0.01 | 0.17 | 2.0 + 1.4 | 0.80 |
+
+- Ladder: 280 refresh proofs in 66.4 s, median 0.23 s each (first ten 0.20 s, last ten 0.23 s).
+- Peak memory: 23 MB of JS heap (proving memory outside the heap is not counted).
+- Against the mid targets: open, refresh and settle each just meet them; the 280-proof ladder misses (66 s against under 40 s).
+
+A flagship only just meeting the single-proof mid targets, and missing the ladder by 65%, suggests mid phones will miss them all: the ladder is the target to work on (batched or parallel ladder proofs, plan PR 4, and the slimmer circuits). Not run yet: one thread, and the same phone in Chrome.
+
 The only phone figures so far are the client plan's: open 0.4 s, refresh 0.3 s, settle 0.2 s on "the founder's Android phone" (10 Dec 2026), with no model recorded and no breakdown.
 
 ### Cloud build machine (not a phone)
