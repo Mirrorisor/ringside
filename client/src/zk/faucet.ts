@@ -15,7 +15,7 @@
  * otherwise the same signed transaction is rebroadcast. A new transaction is never built for a record that might still land.
  */
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { isIPv6 } from "node:net";
 import { createHmac, randomBytes } from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
@@ -132,8 +132,13 @@ export class Faucet {
   }
 
   private load(): ClaimRecord[] {
-    // Temp files left by a crash before this version may hold raw IPs: remove them.
-    try { for (const n of readdirSync(dirname(this.path))) if (/^\.claims\..*\.tmp$/.test(n)) rmSync(join(dirname(this.path), n), { force: true }); } catch { /* no directory yet */ }
+    // Temp files left by a crash before this version may hold raw IPs: remove them (never the live file; one failing entry does not stop the rest).
+    let names: string[] = [];
+    try { names = readdirSync(dirname(this.path)); } catch { /* no directory yet */ }
+    for (const n of names) {
+      if (!/^\.claims\..*\.tmp$/.test(n) || n === basename(this.path)) continue;
+      try { rmSync(join(dirname(this.path), n), { force: true }); } catch { this.log(`faucet: could not remove leftover temp file ${n}`); }
+    }
     if (!existsSync(this.path)) return [];
     // A file we cannot parse stops the faucet: overwriting it would forget who has been paid.
     let j: any;
@@ -209,8 +214,9 @@ export class Faucet {
     if (!verifyClaim(wallet, day, signature)) throw new FaucetError("bad_signature");
 
     return this.withLock(wallet, async () => {
-      const today = utcDay(this.now()); // quota day: the server's UTC date, whichever acceptable day was signed
+      let today = utcDay(this.now()); // quota day: the server's UTC date, whichever acceptable day was signed
       for (const r of this.live(today).filter((x) => x.wallet === wallet && x.status === "pending")) await this.settle(r);
+      today = utcDay(this.now()); // settle awaits the chain: re-read, so a claim crossing midnight uses the new day's quota and salt
       if (this.live(today).some((x) => x.wallet === wallet && x.status === "pending")) throw new FaucetError("pending");
       const ip = this.hashIp(typeof req.ip === "string" ? req.ip : String(req.ip), today);
       this.checkLimits(wallet, ip, today);

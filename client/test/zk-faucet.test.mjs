@@ -296,6 +296,43 @@ test("OC-08: leftover .claims.*.tmp files (possibly holding raw IPs) are removed
   assert.deepEqual(readdirSync(dir).sort(), ["claims.json", "other.txt"]);
 });
 
+test("OC-08: temp cleanup never deletes the live claims file, even when its name matches the temp pattern", async () => {
+  const dir = tmp(), t = { v: T0 }, storePath = join(dir, ".claims.live.tmp");
+  const f = new Faucet({ chain: fakeChain(), storePath, now: () => t.v, log: () => {}, pollMs: 1, pollTries: 3 });
+  await claim(f, Keypair.generate(), { ip: "203.0.113.7" });
+  writeFileSync(join(dir, ".claims.999.tmp"), "stale");
+  const f2 = new Faucet({ chain: fakeChain(), storePath, now: () => t.v, log: () => {}, pollMs: 1, pollTries: 3 });
+  assert.ok(existsSync(storePath), "live file kept");
+  assert.equal(JSON.parse(readFileSync(storePath, "utf8")).claims.length, 1);
+  assert.ok(!existsSync(join(dir, ".claims.999.tmp")), "other temp file removed");
+  assert.equal(await err(claim(f2, Keypair.generate(), { ip: "203.0.113.7", })), null, "second claim from the IP still fine (limit 2)");
+});
+
+test("OC-08: a temp-pattern directory or a failing entry does not stop the cleanup; one log line per failure, base name only", () => {
+  const dir = tmp(), logs = [];
+  mkdirSync(join(dir, ".claims.a.tmp")); writeFileSync(join(dir, ".claims.a.tmp", "x"), "1");
+  writeFileSync(join(dir, ".claims.b.tmp"), "stale"); writeFileSync(join(dir, ".claims.c.tmp"), "stale");
+  writeFileSync(join(dir, "claims.json"), JSON.stringify({ claims: [] }));
+  new Faucet({ chain: fakeChain(), storePath: join(dir, "claims.json"), now: () => T0, log: (m) => logs.push(m), pollMs: 1, pollTries: 3 });
+  assert.ok(!existsSync(join(dir, ".claims.b.tmp")) && !existsSync(join(dir, ".claims.c.tmp")), "files still deleted");
+  assert.ok(existsSync(join(dir, ".claims.a.tmp")), "directory left alone");
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].includes(".claims.a.tmp") && !logs[0].includes(dir), logs[0]);
+});
+
+test("OC-08: a claim that crosses midnight while settling a pending record uses the new day's quota and salt", async () => {
+  const dir = tmp(), t = { v: Date.UTC(2026, 11, 10, 23, 59, 59) }, kp = Keypair.generate();
+  writeFileSync(join(dir, "claims.json"), JSON.stringify({ claims: [{ wallet: kp.publicKey.toBase58(), day: "2026-12-10", status: "pending", usdcSig: "s1", solSig: "s1", raw: "raw:s1", lastValidBlockHeight: 1 }] }));
+  const base = fakeChain(); let first = true;
+  const chain = fakeChain({ async status(sig) { if (first) { first = false; t.v = Date.UTC(2026, 11, 11, 0, 0, 1); return "expired"; } return base.landed.has(sig) || chain.landed.has(sig) ? "confirmed" : "pending"; } });
+  const f = mkAt(chain, dir, t);
+  await claim(f, kp, { ip: "203.0.113.7" }); // signed for the 10th, accepted at 23:59:59
+  const j = JSON.parse(readFileSync(join(dir, "claims.json"), "utf8"));
+  const rec = j.claims.find((c) => c.status === "sent");
+  assert.equal(rec.day, "2026-12-11", "quota day is the day after the settle await");
+  assert.equal(j.salt.day, "2026-12-11");
+});
+
 test("OC-08: old claims files with raw IPs are migrated (today's rehashed, older dropped, pending kept without the IP)", async () => {
   const dir = tmp(), t = { v: T0 }, w = () => Keypair.generate().publicKey.toBase58();
   const old = [
