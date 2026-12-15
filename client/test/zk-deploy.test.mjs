@@ -1,7 +1,10 @@
 // Deploy files for the ZK pilot: static checks that pin the fix-wave decisions (no network, no docker).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, writeFileSync, chmodSync, readdirSync, existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const read = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), "utf8");
 
@@ -127,4 +130,21 @@ test("OC-04 r1: keeper-only keys come from zk-keeper.env, which only zk-keeper l
   assert.match(keeper, /path: zk-keeper\.env\n\s+required: false/);
   assert.ok(!/zk-keeper\.env/.test(faucet.replace(/\bringside-zk-keeper\b/g, "")), "the faucet does not load zk-keeper.env");
   assert.ok(!/PYTH_API_KEY|JUPITER_API_KEY/.test(read("deploy/zk.env.example").replace(/^#.*$/gm, "")), "zk.env.example sets no keeper-only key");
+});
+
+test("OC-17b: backup.sh refuses to write a plaintext backup unless BACKUP_REQUIRE_ENCRYPTION=0 is explicit", () => {
+  const dir = mkdtempSync(join(tmpdir(), "bk-")), bin = join(dir, "bin"), dest = join(dir, "backups");
+  spawnSync("mkdir", ["-p", bin]);
+  writeFileSync(join(bin, "docker"), `#!/bin/sh\necho "$@" >> ${join(dir, "docker.log")}\nexit 3\n`); chmodSync(join(bin, "docker"), 0o755);
+  const script = new URL("../../deploy/backup.sh", import.meta.url).pathname;
+  const run = (extra) => spawnSync("bash", [script], { encoding: "utf8", env: { PATH: `${bin}:${process.env.PATH}`, BACKUP_DIR: dest, BACKUP_AGE_RECIPIENTS: join(dir, "none.pub"), ...extra } });
+  const r = run({});
+  assert.notEqual(r.status, 0, "no recipient, default settings: non-zero exit");
+  assert.match(r.stderr, /refusing to write an unencrypted backup/);
+  assert.ok(!existsSync(join(dir, "docker.log")), "it stops before touching the database");
+  assert.deepEqual(readdirSync(dest), [], "nothing written");
+  assert.notEqual(run({ BACKUP_REQUIRE_ENCRYPTION: "1" }).status, 0);
+  const p = run({ BACKUP_REQUIRE_ENCRYPTION: "0" });
+  assert.match(p.stderr, /UNENCRYPTED/, "explicit 0 allows plaintext (with a warning)");
+  assert.ok(existsSync(join(dir, "docker.log")), "explicit 0 proceeds to the dump");
 });

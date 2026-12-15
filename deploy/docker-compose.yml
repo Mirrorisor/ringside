@@ -114,6 +114,12 @@ services:
     env_file:
       - path: zk.env
         required: false
+    # Only Caddy may set X-Forwarded-For: the faucet trusts that header from the peer(s) named here (the compose service name is resolved at start-up and
+    # every minute) and uses the socket address from anyone else, so another container on the network cannot spoof client IPs. Unset = socket address only.
+    environment:
+      FAUCET_TRUSTED_PROXY: caddy
+    depends_on:
+      - caddy
     # It reads the market list (ZK_MARKET_SOURCES, or ZK_MARKET) only to find the USDC mint (unless ZK_FAUCET_MINT is set) and to check market authorities.
     command:
       - sh

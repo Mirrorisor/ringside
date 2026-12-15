@@ -8,7 +8,7 @@ import { Keypair, Transaction, SystemProgram, PublicKey } from "@solana/web3.js"
 import { TOKEN_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { Faucet, claimMessage, utcDay, CLAIM_USDC, CLAIM_SOL, ipKey } from "../dist/zk/faucet.js";
-import { createFaucetServer, buildPayoutTx, loadFaucetKeypair, faucetMint } from "../dist/zk/faucet-server.js";
+import { createFaucetServer, buildPayoutTx, loadFaucetKeypair, faucetMint, trustedProxyFromEnv } from "../dist/zk/faucet-server.js";
 
 const DAY_MS = 86_400_000;
 const T0 = Date.UTC(2026, 11, 10, 12, 0, 0); // 2026-12-10 12:00 UTC
@@ -46,7 +46,7 @@ test("a valid claim pays once and is persisted as sent", async () => {
   assert.equal(chain.broadcasts.length, 1);
   const recs = JSON.parse(readFileSync(join(dir, "claims.json"), "utf8")).claims;
   assert.equal(recs.length, 1);
-  assert.equal(recs[0].status, "sent"); assert.equal(recs[0].wallet, kp.publicKey.toBase58()); assert.equal(recs[0].ip, "1.1.1.1");
+  assert.equal(recs[0].status, "sent"); assert.equal(recs[0].wallet, kp.publicKey.toBase58()); assert.equal(recs[0].ip, undefined, "no raw IP stored"); assert.match(recs[0].ipHash, /^[0-9a-f]{64}$/);
   assert.equal(recs[0].day, "2026-12-10"); assert.ok(recs[0].usdcSig && recs[0].solSig);
   assert.deepEqual(readdirSync(dir), ["claims.json"], "no temp file left behind");
 });
@@ -212,6 +212,183 @@ test("payout is ONE transaction: idempotent ATA (faucet pays), 1,000 USDC checke
   assert.ok(sol.programId.equals(SystemProgram.programId)); assert.equal(sol.data.readBigUInt64LE(4), 50_000_000n);
   assert.ok(sol.keys[1].pubkey.equals(wallet));
   assert.equal(tx.feePayer.toBase58(), faucet.publicKey.toBase58());
+});
+
+// ---- OC-08: hashed IPs under a per-day salt ------------------------------------------------------------------------------------
+const mkAt = (chain, dir, t, o = {}) => new Faucet({ chain, storePath: join(dir, "claims.json"), now: () => t.v, log: () => {}, pollMs: 1, pollTries: 3, ...o });
+const RAW_IPS = ["203.0.113.7", "198.51.100.9", "2001:db8:aaaa:bbbb:1:2:3:4"];
+
+test("OC-08: no raw IP string appears anywhere in the claims file", async () => {
+  const dir = tmp(), t = { v: T0 }, f = mkAt(fakeChain(), dir, t);
+  for (const ip of RAW_IPS) await claim(f, Keypair.generate(), { ip });
+  const text = readFileSync(join(dir, "claims.json"), "utf8");
+  for (const ip of [...RAW_IPS, "2001:db8:aaaa:bbbb", "203.0.113", "198.51.100"]) assert.ok(!text.includes(ip), `leaked ${ip}`);
+  assert.ok(!/"ip"\s*:/.test(text));
+});
+
+test("OC-08: per-IP and per-/64 limits still trip on the hashed key", async () => {
+  const dir = tmp(), t = { v: T0 }, f = mkAt(fakeChain(), dir, t);
+  await claim(f, Keypair.generate(), { ip: "203.0.113.7" }); await claim(f, Keypair.generate(), { ip: "203.0.113.7" });
+  assert.equal(await err(claim(f, Keypair.generate(), { ip: "203.0.113.7" })), "ip_limit");
+  assert.equal((await claim(f, Keypair.generate(), { ip: "203.0.113.8" })).ok, true, "a different IP is a different key");
+  await claim(f, Keypair.generate(), { ip: "2001:db8:1:2::1" }); await claim(f, Keypair.generate(), { ip: "2001:db8:1:2:ffff::9" });
+  assert.equal(await err(claim(f, Keypair.generate(), { ip: "2001:db8:1:2:5::5" })), "ip_limit", "same /64");
+  assert.equal(await err(claim(f, Keypair.generate(), { ip: "::ffff:203.0.113.7" })), "ip_limit", "mapped IPv4 is the same key");
+});
+
+test("OC-08: a restart on the same day keeps the limits (the salt survives in the file)", async () => {
+  const dir = tmp(), t = { v: T0 }, f = mkAt(fakeChain(), dir, t);
+  await claim(f, Keypair.generate(), { ip: "203.0.113.7" }); await claim(f, Keypair.generate(), { ip: "203.0.113.7" });
+  const f2 = mkAt(fakeChain(), dir, t);
+  assert.equal(await err(claim(f2, Keypair.generate(), { ip: "203.0.113.7" })), "ip_limit");
+  assert.equal(JSON.parse(readFileSync(join(dir, "claims.json"), "utf8")).salt.day, "2026-12-10");
+});
+
+test("OC-08: after the day rolls over the old salt is gone and the old hashes cannot be recomputed", async () => {
+  const dir = tmp(), t = { v: T0 }, f = mkAt(fakeChain(), dir, t);
+  await claim(f, Keypair.generate(), { ip: "203.0.113.7" });
+  const before = JSON.parse(readFileSync(join(dir, "claims.json"), "utf8"));
+  t.v = T0 + DAY_MS;
+  const kp = Keypair.generate(), d2 = "2026-12-11";
+  await f.claim({ wallet: kp.publicKey.toBase58(), day: d2, signature: sign(kp, d2), ip: "203.0.113.7" });
+  const text = readFileSync(join(dir, "claims.json"), "utf8"), after = JSON.parse(text);
+  assert.equal(after.salt.day, "2026-12-11");
+  assert.notEqual(after.salt.key, before.salt.key);
+  assert.ok(!text.includes(before.salt.key), "yesterday's salt is not in the file");
+  assert.notEqual(after.claims[1].ipHash, before.claims[0].ipHash, "same IP, new day: new hash");
+  // yesterday's claim from this IP does not count against today's limit of 2
+  const kp2 = Keypair.generate();
+  assert.equal((await f.claim({ wallet: kp2.publicKey.toBase58(), day: d2, signature: sign(kp2, d2), ip: "203.0.113.7" })).ok, true);
+});
+
+test("OC-08: an idle rollover (no claim on the new day) scrubs the old salt from memory and the file on reconcile()", async () => {
+  const dir = tmp(), t = { v: T0 }, f = mkAt(fakeChain(), dir, t);
+  await claim(f, Keypair.generate(), { ip: "203.0.113.7" });
+  const oldKey = JSON.parse(readFileSync(join(dir, "claims.json"), "utf8")).salt.key;
+  assert.equal(f.salt?.key, oldKey);
+  t.v = T0 + DAY_MS + 60_000; // midnight passed; nobody claims
+  await f.reconcile();
+  assert.ok(!readFileSync(join(dir, "claims.json"), "utf8").includes(oldKey), "old salt gone from the file");
+  assert.equal(f.salt, null, "old salt gone from memory");
+  assert.equal(JSON.parse(readFileSync(join(dir, "claims.json"), "utf8")).claims.length, 1, "claims kept");
+});
+
+test("OC-08: a restart on the next day drops yesterday's salt from memory and rewrites the file without it", async () => {
+  const dir = tmp(), t = { v: T0 }, f = mkAt(fakeChain(), dir, t);
+  await claim(f, Keypair.generate(), { ip: "203.0.113.7" });
+  const oldKey = JSON.parse(readFileSync(join(dir, "claims.json"), "utf8")).salt.key;
+  t.v = T0 + DAY_MS;
+  const f2 = mkAt(fakeChain(), dir, t);
+  assert.equal(f2.salt, null);
+  assert.ok(!readFileSync(join(dir, "claims.json"), "utf8").includes(oldKey));
+  // a malformed salt is also scrubbed
+  writeFileSync(join(dir, "claims.json"), JSON.stringify({ salt: { day: "2026-12-11", key: "zz" }, claims: [] }));
+  const f3 = mkAt(fakeChain(), dir, t);
+  assert.equal(f3.salt, null); assert.equal(JSON.parse(readFileSync(join(dir, "claims.json"), "utf8")).salt, null);
+});
+
+test("OC-08: leftover .claims.*.tmp files (possibly holding raw IPs) are removed on load", () => {
+  const dir = tmp();
+  writeFileSync(join(dir, ".claims.123.tmp"), JSON.stringify({ claims: [{ wallet: "w", day: "2026-12-10", ip: "203.0.113.7", status: "sent" }] }));
+  writeFileSync(join(dir, "claims.json"), JSON.stringify({ claims: [] }));
+  writeFileSync(join(dir, "other.txt"), "keep");
+  mkAt(fakeChain(), dir, { v: T0 });
+  assert.deepEqual(readdirSync(dir).sort(), ["claims.json", "other.txt"]);
+});
+
+test("OC-08: temp cleanup never deletes the live claims file, even when its name matches the temp pattern", async () => {
+  const dir = tmp(), t = { v: T0 }, storePath = join(dir, ".claims.live.tmp");
+  const f = new Faucet({ chain: fakeChain(), storePath, now: () => t.v, log: () => {}, pollMs: 1, pollTries: 3 });
+  await claim(f, Keypair.generate(), { ip: "203.0.113.7" });
+  writeFileSync(join(dir, ".claims.999.tmp"), "stale");
+  const f2 = new Faucet({ chain: fakeChain(), storePath, now: () => t.v, log: () => {}, pollMs: 1, pollTries: 3 });
+  assert.ok(existsSync(storePath), "live file kept");
+  assert.equal(JSON.parse(readFileSync(storePath, "utf8")).claims.length, 1);
+  assert.ok(!existsSync(join(dir, ".claims.999.tmp")), "other temp file removed");
+  assert.equal(await err(claim(f2, Keypair.generate(), { ip: "203.0.113.7", })), null, "second claim from the IP still fine (limit 2)");
+});
+
+test("OC-08: a temp-pattern directory or a failing entry does not stop the cleanup; one log line per failure, base name only", () => {
+  const dir = tmp(), logs = [];
+  mkdirSync(join(dir, ".claims.a.tmp")); writeFileSync(join(dir, ".claims.a.tmp", "x"), "1");
+  writeFileSync(join(dir, ".claims.b.tmp"), "stale"); writeFileSync(join(dir, ".claims.c.tmp"), "stale");
+  writeFileSync(join(dir, "claims.json"), JSON.stringify({ claims: [] }));
+  new Faucet({ chain: fakeChain(), storePath: join(dir, "claims.json"), now: () => T0, log: (m) => logs.push(m), pollMs: 1, pollTries: 3 });
+  assert.ok(!existsSync(join(dir, ".claims.b.tmp")) && !existsSync(join(dir, ".claims.c.tmp")), "files still deleted");
+  assert.ok(existsSync(join(dir, ".claims.a.tmp")), "directory left alone");
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].includes(".claims.a.tmp") && !logs[0].includes(dir), logs[0]);
+});
+
+test("OC-08: a claim that crosses midnight while settling a pending record uses the new day's quota and salt", async () => {
+  const dir = tmp(), t = { v: Date.UTC(2026, 11, 10, 23, 59, 59) }, kp = Keypair.generate();
+  writeFileSync(join(dir, "claims.json"), JSON.stringify({ claims: [{ wallet: kp.publicKey.toBase58(), day: "2026-12-10", status: "pending", usdcSig: "s1", solSig: "s1", raw: "raw:s1", lastValidBlockHeight: 1 }] }));
+  const base = fakeChain(); let first = true;
+  const chain = fakeChain({ async status(sig) { if (first) { first = false; t.v = Date.UTC(2026, 11, 11, 0, 0, 1); return "expired"; } return base.landed.has(sig) || chain.landed.has(sig) ? "confirmed" : "pending"; } });
+  const f = mkAt(chain, dir, t);
+  await claim(f, kp, { ip: "203.0.113.7" }); // signed for the 10th, accepted at 23:59:59
+  const j = JSON.parse(readFileSync(join(dir, "claims.json"), "utf8"));
+  const rec = j.claims.find((c) => c.status === "sent");
+  assert.equal(rec.day, "2026-12-11", "quota day is the day after the settle await");
+  assert.equal(j.salt.day, "2026-12-11");
+});
+
+test("OC-08: old claims files with raw IPs are migrated (today's rehashed, older dropped, pending kept without the IP)", async () => {
+  const dir = tmp(), t = { v: T0 }, w = () => Keypair.generate().publicKey.toBase58();
+  const old = [
+    { wallet: w(), day: "2026-12-10", ip: "203.0.113.7", status: "sent" },
+    { wallet: w(), day: "2026-12-10", ip: "203.0.113.7", status: "sent" },
+    { wallet: w(), day: "2026-12-08", ip: "198.51.100.9", status: "sent" },
+    { wallet: w(), day: "2026-12-09", ip: "198.51.100.9", status: "pending", usdcSig: "s", raw: "r", lastValidBlockHeight: 1 },
+  ];
+  writeFileSync(join(dir, "claims.json"), JSON.stringify({ claims: old }));
+  const f = mkAt(fakeChain(), dir, t);
+  assert.equal(await err(claim(f, Keypair.generate(), { ip: "203.0.113.7" })), "ip_limit", "today's old entries still count");
+  const text = readFileSync(join(dir, "claims.json"), "utf8");
+  assert.ok(!text.includes("203.0.113.7") && !text.includes("198.51.100.9"));
+  const recs = JSON.parse(text).claims;
+  assert.ok(!recs.some((r) => r.wallet === old[2].wallet), "old sent entry with a raw IP dropped");
+  assert.ok(recs.some((r) => r.wallet === old[3].wallet && r.status === "pending"), "pending entry kept");
+});
+
+test("OC-17a: trustedProxyFromEnv trusts only the configured peers; with none configured nothing is trusted", async () => {
+  const none = await trustedProxyFromEnv(undefined);
+  assert.equal(none.trust("172.18.0.2"), false); assert.equal(none.trust("127.0.0.1"), false);
+  const t = await trustedProxyFromEnv("172.18.0.5, fd00::5");
+  assert.equal(t.trust("172.18.0.5"), true); assert.equal(t.trust("::ffff:172.18.0.5"), true); assert.equal(t.trust("fd00::5"), true);
+  assert.equal(t.trust("172.18.0.6"), false, "another compose peer is not trusted"); assert.equal(t.trust(undefined), false);
+  const h = await trustedProxyFromEnv("localhost");
+  assert.equal(h.trust("127.0.0.1") || h.trust("::1"), true, "a hostname is resolved");
+  h.stop();
+});
+
+test("OC-17a: the server ignores X-Forwarded-For from an untrusted peer and uses it from the trusted proxy (no trustProxy option: socket only)", async () => {
+  const claimFrom = (req) => async (xff) => { const kp = Keypair.generate(); return (await req("POST", "/zk-faucet/claim", { wallet: kp.publicKey.toBase58(), day: "2026-12-10", signature: sign(kp, "2026-12-10") }, { "x-forwarded-for": xff })).status; };
+  await withServer({ trustProxy: undefined }, async ({ req }) => { // default: nothing trusted
+    const c = claimFrom(req);
+    assert.equal(await c("7.7.7.1"), 200); assert.equal(await c("7.7.7.2"), 200);
+    assert.equal(await c("7.7.7.3"), 429, "all three share the socket address");
+  });
+  const trusted = await trustedProxyFromEnv("127.0.0.1");
+  await withServer({ trustProxy: trusted.trust }, async ({ req }) => {
+    const c = claimFrom(req);
+    assert.equal(await c("8.8.8.1"), 200); assert.equal(await c("8.8.8.1"), 200);
+    assert.equal(await c("8.8.8.1"), 429); assert.equal(await c("8.8.8.2"), 200, "XFF from the trusted peer is used");
+  });
+  trusted.stop();
+  const other = await trustedProxyFromEnv("10.255.255.1");
+  await withServer({ trustProxy: other.trust }, async ({ req }) => {
+    const c = claimFrom(req);
+    assert.equal(await c("9.9.9.1"), 200); assert.equal(await c("9.9.9.2"), 200); assert.equal(await c("9.9.9.3"), 429, "peer 127.0.0.1 is not the trusted proxy");
+  });
+  other.stop();
+});
+
+test("OC-17a: compose sets FAUCET_TRUSTED_PROXY on zk-faucet to the caddy service", () => {
+  const c = read("deploy/docker-compose.yml");
+  const faucet = c.slice(c.indexOf("  zk-faucet:"), c.indexOf("\nvolumes:\n  ringside-data"));
+  assert.match(faucet, /FAUCET_TRUSTED_PROXY:\s*caddy\b/);
+  assert.match(faucet, /depends_on:\s*\n\s*- caddy/);
 });
 
 // ---- HTTP ----------------------------------------------------------------------------------------------------------------------
