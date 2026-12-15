@@ -74,6 +74,7 @@ async function main() {
   const hermesUrl = process.env.HERMES_URL?.trim();
   if (hermesUrl && new URL(hermesUrl).protocol !== "https:") throw new Error("HERMES_URL must be https");
   const pusher = pythKey ? new PythFeedPusher({ post: hermesFeedPoster(conn, signer, { apiKey: pythKey, hermesUrl: hermesUrl || undefined }), log }) : null;
+  for (const [id, s] of sources) if ((s.kind === "hl" || s.kind === "paper") && !s.check) log(`market ${id} has no check source: posted UNCHECKED (OC-04)`);
   log(`keeper up: ${marketIds.length} market${marketIds.length === 1 ? "" : "s"} [${marketIds.join(",")}]${bot ? ` + mark-bot (devnet, ${posting} source${posting === 1 ? "" : "s"}, ${[...sources.values()].filter((s) => (s.kind === "hl" || s.kind === "paper") && s.check).length} with a check source)` : ""}, every ${interval}s`);
 
   if (f.faucet === true || process.env.ZK_FAUCET === "1") log("faucet: not served by the keeper; it runs as its own service (zk-faucet)");

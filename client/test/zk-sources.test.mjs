@@ -192,11 +192,10 @@ const FEED = "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d
 const mint2 = Keypair.generate().publicKey.toBase58();
 
 test("OC-04 parseSources: `primary|kind:value` adds a check source; the old syntax is unchanged (no extra fields)", () => {
-  const m = parseSources(`1:hl:SOL,2:hl:BTC|pyth:${FEED.toUpperCase().replace("0X", "0x")},4:paper:${mint}|jup:${mint2},5:paper:${mint}|hl:SOL`);
+  const m = parseSources(`1:hl:SOL,2:hl:BTC|pyth:${FEED.toUpperCase().replace("0X", "0x")},4:paper:${mint}|jup:${mint2}`);
   assert.deepEqual(m.get(1), { kind: "hl", coin: "SOL" });
   assert.deepEqual(m.get(2), { kind: "hl", coin: "BTC", check: { kind: "pyth", feedId: FEED } });
   assert.deepEqual(m.get(4), { kind: "paper", mint, check: { kind: "jup", mint: mint2 } });
-  assert.deepEqual(m.get(5), { kind: "paper", mint, check: { kind: "hl", coin: "SOL" } });
 });
 
 test("OC-04 parseSources: `~bps` overrides the default deviation (hl/pyth 200, paper 500) and needs a check source", () => {
@@ -214,14 +213,14 @@ test("OC-04 parseSources: `~bps` overrides the default deviation (hl/pyth 200, p
 test("OC-04 parseSources: a bad check source is rejected exactly like a bad primary; fixed and pyth primaries take none", () => {
   const bad = [
     `1:hl:SOL|`, `1:hl:SOL|hl`, `1:hl:SOL|hl:`, `1:hl:SOL|hl:b@d`, `1:hl:SOL|pyth:0x12`, `1:hl:SOL|pyth:0x${"0".repeat(64)}`, `1:hl:SOL|paper:notamint`,
-    `1:hl:SOL|jup:notamint`, `1:hl:SOL|fixed:1`, `1:hl:SOL|bogus:x`, `1:hl:SOL|hl:SOL|hl:BTC`, `1:hl:SOL|hl:SOL:x`,
+    `1:hl:SOL|jup:notamint`, `1:hl:SOL|fixed:1`, `1:hl:SOL|bogus:x`, `1:hl:SOL|pyth:${FEED}|jup:${mint}`, `1:hl:SOL|hl:SOL:x`,
     `1:fixed:2|hl:SOL`, `1:pyth:${FEED}|hl:SOL`, `|hl:SOL`,
   ];
   for (const b of bad) assert.throws(() => parseSources(b), /ZK_MARKET_SOURCES/, b);
 });
 
 test("OC-04 round 1 parseSources: a check is never the primary itself, and never paper", () => {
-  for (const b of [`1:hl:SOL|hl:SOL`, `4:paper:${mint}|paper:${mint}`, `4:paper:${mint}|paper:${mint2}`, `1:hl:SOL|paper:${mint}`, `1:hl:BTC|hl:BTC`]) {
+  for (const b of [`1:hl:SOL|hl:SOL`, `4:paper:${mint}|paper:${mint}`, `4:paper:${mint}|paper:${mint2}`, `1:hl:SOL|paper:${mint}`, `1:hl:BTC|hl:BTC`, `1:hl:SOL|hl:BTC`]) {
     assert.throws(() => parseSources(b), /ZK_MARKET_SOURCES/, b);
   }
   assert.ok(parseSources(`4:paper:${mint}|jup:${mint}`).get(4).check, "the same mint on Jupiter is a different source");
@@ -235,9 +234,8 @@ test("OC-04 round 1 parseSources: ~bps caps at 1000 for hl and 2000 for paper pr
   assert.throws(() => parseSources(`4:paper:${mint}|jup:${mint2}~2001`), /ZK_MARKET_SOURCES/);
 });
 
-test("OC-04 round 1 parseSources: an hl check coin outside SOL, BTC, ETH is rejected at parse time", () => {
-  assert.throws(() => parseSources(`1:hl:SOL|hl:DOGE`), /ZK_MARKET_SOURCES/);
-  assert.ok(parseSources(`1:hl:SOL|hl:BTC`).get(1).check);
+test("OC-04 round 1 parseSources: hl is no longer a check kind at all (hl vs hl, hl vs another coin, paper vs a major)", () => {
+  for (const b of [`1:hl:SOL|hl:DOGE`, `1:hl:SOL|hl:BTC`, `1:hl:SOL|hl:SOL`, `4:paper:${mint}|hl:SOL`, `4:paper:${mint}|hl:BTC`]) assert.throws(() => parseSources(b), /ZK_MARKET_SOURCES/, b);
 });
 
 test("OC-04 round 1: the SOL, BTC and ETH Pyth feed ids in docs/zk-devnet.md are accepted and match the repo's SOL id", async () => {

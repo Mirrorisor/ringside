@@ -916,8 +916,8 @@ export function defaultFeeds(o: { hlUrl?: string; paperUrl: string; pythApiKey?:
 export function checkKeyProblem(sources: Map<number, MarketSource>, env: { PYTH_API_KEY?: string; JUPITER_API_KEY?: string }): string | null {
   const need = { pyth: [] as number[], jup: [] as number[] };
   for (const [id, s] of sources) if ((s.kind === "hl" || s.kind === "paper") && s.check && (s.check.kind === "pyth" || s.check.kind === "jup")) need[s.check.kind].push(id);
-  if (need.pyth.length && !env.PYTH_API_KEY?.trim()) return `PYTH_API_KEY is required: market${need.pyth.length === 1 ? "" : "s"} ${need.pyth.join(",")} use a pyth check source (set it in deploy/zk.env)`;
-  if (need.jup.length && !env.JUPITER_API_KEY?.trim()) return `JUPITER_API_KEY is required: market${need.jup.length === 1 ? "" : "s"} ${need.jup.join(",")} use a jup check source (set it in deploy/zk.env)`;
+  if (need.pyth.length && !env.PYTH_API_KEY?.trim()) return `PYTH_API_KEY is required: market${need.pyth.length === 1 ? "" : "s"} ${need.pyth.join(",")} use a pyth check source (set it in deploy/zk-keeper.env)`;
+  if (need.jup.length && !env.JUPITER_API_KEY?.trim()) return `JUPITER_API_KEY is required: market${need.jup.length === 1 ? "" : "s"} ${need.jup.join(",")} use a jup check source (set it in deploy/zk-keeper.env)`;
   return null;
 }
 
@@ -949,5 +949,5 @@ export function pythKeyProblem(sources: Map<number, MarketSource>, markets: Map<
   for (const [id, m] of markets) if (m.priceSource?.kind === "pyth") ids.add(id);
   if (!ids.size) return null;
   const list = [...ids].sort((a, b) => a - b).join(",");
-  return `PYTH_API_KEY is required: market${ids.size === 1 ? "" : "s"} ${list} ${ids.size === 1 ? "is" : "are"} Pyth-priced (set it in deploy/zk.env)`;
+  return `PYTH_API_KEY is required: market${ids.size === 1 ? "" : "s"} ${list} ${ids.size === 1 ? "is" : "are"} Pyth-priced (set it in deploy/zk-keeper.env)`;
 }

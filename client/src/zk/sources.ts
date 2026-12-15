@@ -78,7 +78,7 @@ function parseOne(kind: string, value: string, allowed: readonly string[]): Pars
 
 /**
  * Parses `id:hl:COIN` / `id:paper:MINT` / `id:fixed:USD` / `id:pyth:FEEDID` entries (fixed = a held price for winding a dead market down). An hl or paper
- * entry may carry a check source, `id:hl:BTC|pyth:FEEDID` or `id:paper:MINT|jup:MINT`, and a deviation override in bps, `...|pyth:FEEDID~300` (OC-04). A check is never the primary itself, and never `paper` (its USD price is derived from the Hyperliquid SOL mid).
+ * entry may carry a check source, `id:hl:BTC|pyth:FEEDID` or `id:paper:MINT|jup:MINT`, and a deviation override in bps, `...|pyth:FEEDID~300` (OC-04). A check is `pyth` or `jup` only: never `hl` or `paper`.
  * Throws on anything malformed (empty list, bad or duplicate id, unknown kind, bad coin or mint, a check on a fixed or pyth entry, `~` without a check).
  */
 export function parseSources(env: string | undefined): Map<number, MarketSource> {
@@ -103,11 +103,9 @@ export function parseSources(env: string | undefined): Map<number, MarketSource>
       if (primary.kind !== "hl" && primary.kind !== "paper") return fail(`market ${id}: a ${primary.kind} entry takes no check source (only hl and paper are posted against one)`);
       const cp = sides[1].split(":");
       if (cp.length !== 2) return bad();
-      // `paper` is never a check: a paper USD price is the paper quote times the Hyperliquid SOL mid, so it is not independent of an hl or paper primary.
-      const check = parseOne(cp[0], cp[1], ["hl", "pyth", "jup"]) as CheckSource;
-      if (check.kind === "hl" && !(HL_MID_COINS as readonly string[]).includes(check.coin)) return fail(`market ${id}: bad check coin "${check.coin.slice(0, 24)}" (the keeper reads ${HL_MID_COINS.join(", ")})`);
-      const same = primary.kind === "hl" && check.kind === "hl" && check.coin === primary.coin;
-      if (same) return fail(`market ${id}: the check source is the primary itself`);
+      // Only an independent source can check a price: `pyth` or `jup`. `hl` is not a check kind (an hl check of an hl primary is the same venue, and of a
+      // paper primary compares a memecoin with a major), and `paper` is not one either (its USD price is the paper quote times the Hyperliquid SOL mid).
+      const check = parseOne(cp[0], cp[1], ["pyth", "jup"]) as CheckSource;
       primary.check = check;
       if (bpsS !== undefined) {
         const limit = primary.kind === "paper" ? MAX_DEV_BPS_LIMIT_PAPER : MAX_DEV_BPS_LIMIT;
