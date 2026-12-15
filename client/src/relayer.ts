@@ -21,10 +21,15 @@
  *      is capped.
  *   4. Limits per trading account, per client (count and lamports a day) and global.
  *
- * Privacy: the relayer sees which trading account it sponsors, never which
- * shielded wallet funded it. It keeps no logs that tie an IP to an account.
- * Client keys for rate limiting are HMACs of the IP under a salt that rotates
- * daily and is never stored.
+ * Privacy: the relayer sees which trading account it sponsors. It does NOT
+ * hide who funded it: Rings funding is currently linkable (the shield-in
+ * deposit and the withdrawal name the same owner key, OC-01), so a trading
+ * account funded through Rings can be tied to its depositor by anyone reading
+ * the chain, relayer or not. The relayer keeps no logs that tie an IP to an
+ * account. Client keys for rate limiting are HMACs of the IP under a salt that
+ * rotates daily; with RELAYER_IP_SALT set the salt is derived from that secret
+ * and the day, so limits survive restarts and are shared by instances,
+ * otherwise it is random per process and never stored.
  */
 import { createHmac, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -154,7 +159,7 @@ export function poolSplWithdrawalAmount(data: Uint8Array): bigint {
 /**
  * The recipient token account of a Rings SPL withdrawal: the settlement block is
  * [cpi authority, mint, spl interface, recipient token account, token program], so the account is
- * three after the mint, which must follow the pool's CPI authority and precede the token program.
+ * two after the mint (mint k, interface k+1, recipient k+2, token program k+3), which must follow the pool's CPI authority and precede the token program.
  */
 function poolWithdrawalRecipient(o: IxLike, mint: Address): Address | undefined {
   const k = o.accounts.findIndex((a, j) => a.address === mint && o.accounts[j - 1]?.address === POOL_CPI_AUTHORITY && o.accounts[j + 3]?.address === PROGRAMS.token);
@@ -280,13 +285,17 @@ export interface RelayerOptions {
   sponsoredMints?: readonly Address[];
   /** Smallest Rings withdrawal whose recipient ATA is created (base units). Default 5 USDC. */
   ringsMinWithdrawal?: bigint;
+  /** Secret that seeds the daily client-key salt (RELAYER_IP_SALT). Unset: a random salt per process. */
+  ipSalt?: string;
 }
 
 /**
- * The mints to sponsor ATAs for: SPONSORED_MINTS (comma list) if set, else mainnet USDC on a mainnet
+ * The mints to sponsor ATAs for: SPONSORED_MINTS (comma list, or "none" for no ATA sponsorship) if set, else mainnet USDC on a mainnet
  * cluster. A devnet market has its own mint, so there it must be set; undefined means refuse to start.
  */
 export function sponsoredMintsFor(network: "mainnet" | "devnet", env: string | undefined): Address[] | undefined {
+  // "none" is an explicit empty list: no ATA is ever sponsored (launchpad-only deployments have no market mint).
+  if (env?.trim().toLowerCase() === "none") return [];
   if (env && env.trim()) return env.split(",").map((m) => address(m.trim()));
   return network === "mainnet" ? [MAINNET_USDC] : undefined;
 }
@@ -294,22 +303,31 @@ export function sponsoredMintsFor(network: "mainnet" | "devnet", env: string | u
 export class Relayer {
   readonly limits: RelayerLimits;
   private budget: BudgetStore;
-  private salt = randomBytes(32);
+  private salt: Uint8Array = randomBytes(32);
   private saltDay = Math.floor(Date.now() / 86_400_000);
 
   constructor(private rpc: RelayerRpc, readonly signer: KeyPairSigner, private opts: RelayerOptions = {}) {
     this.limits = { ...DEFAULT_LIMITS, ...opts.limits };
     this.budget = opts.budget ?? new MemoryBudget();
+    if (opts.ipSalt) this.salt = this.daySalt(this.saltDay);
   }
 
-  /** Daily-rotating HMAC of a client identifier (IP). The salt is never stored. */
+  /**
+   * Daily-rotating HMAC of a client identifier (IP). With `ipSalt` the day's salt is HMAC(secret, day),
+   * so the per-IP counters and lamport cap are the same after a restart and on every instance that
+   * shares the secret and the budget store. Without it the salt is random per process and never stored.
+   */
   clientKey(ip: string): string {
     const d = Math.floor(Date.now() / 86_400_000);
     if (d !== this.saltDay) {
-      this.salt = randomBytes(32);
+      this.salt = this.daySalt(d);
       this.saltDay = d;
     }
     return "c:" + createHmac("sha256", this.salt).update(ip).digest("hex").slice(0, 32);
+  }
+
+  private daySalt(day: number): Uint8Array {
+    return this.opts.ipSalt ? createHmac("sha256", this.opts.ipSalt).update(`ringside/client-salt/${day}`).digest() : randomBytes(32);
   }
 
   get feeRecovery() {
@@ -445,7 +463,7 @@ async function main() {
   installLogRedaction();
   const {
     RPC_URL, RELAYER_KEY, RELAYER_KEYPAIR, PORT, ALLOW_ORIGIN, TRUST_PROXY, PINATA_JWT, PINATA_GATEWAY, METADATA_DIR, PUBLIC_URL, NETWORK,
-    REDIS_URL, FEE_RECOVERY_TREASURY, FEE_RECOVERY_MIN, SCREENING_URL, SCREENING_KEY, SPONSORED_MINTS, RINGS_MIN_SPONSORED_WITHDRAWAL,
+    REDIS_URL, FEE_RECOVERY_TREASURY, FEE_RECOVERY_MIN, SCREENING_URL, SCREENING_KEY, SPONSORED_MINTS, RINGS_MIN_SPONSORED_WITHDRAWAL, RELAYER_IP_SALT,
   } = process.env;
   if (!RPC_URL || (!RELAYER_KEY && !RELAYER_KEYPAIR)) {
     console.error("Set RPC_URL and RELAYER_KEY (base58) or RELAYER_KEYPAIR (Solana CLI JSON file). Optional: PORT, ALLOW_ORIGIN, TRUST_PROXY=1");
@@ -469,14 +487,16 @@ async function main() {
   // The perps market's USDC mint(s): mainnet USDC on mainnet; any other cluster must name them.
   const sponsoredMints = sponsoredMintsFor(net.network, SPONSORED_MINTS);
   if (!sponsoredMints) {
-    console.error(`[relayer] ${net.network} cluster: set SPONSORED_MINTS to the perps market's USDC mint (comma separated). Refusing to start rather than refusing every ATA.`);
+    console.error(`[relayer] ${net.network} cluster: set SPONSORED_MINTS to the perps market's USDC mint (comma separated), or to "none" for a launchpad-only deployment. Refusing to start rather than refusing every ATA.`);
     process.exit(1);
   }
+  if (!RELAYER_IP_SALT) console.warn("[relayer] RELAYER_IP_SALT is not set: per-IP limits use a random salt, so they reset on restart and are not shared between instances");
   const relayer = new Relayer(rpc as unknown as RelayerRpc, signer, {
     budget: REDIS_URL ? new RedisBudget(new RespClient(REDIS_URL)) : new MemoryBudget(),
     feeRecovery: FEE_RECOVERY_TREASURY ? { treasury: address(FEE_RECOVERY_TREASURY), minAmount: BigInt(FEE_RECOVERY_MIN ?? "10000") } : undefined,
     screen: SCREENING_URL ? httpScreen(SCREENING_URL, SCREENING_KEY) : undefined,
     sponsoredMints,
+    ipSalt: RELAYER_IP_SALT || undefined,
     ringsMinWithdrawal: RINGS_MIN_SPONSORED_WITHDRAWAL ? BigInt(RINGS_MIN_SPONSORED_WITHDRAWAL) : undefined,
   });
   console.log(`[relayer] limits in ${REDIS_URL ? "Redis (shared)" : "memory (single instance)"}; fee recovery ${FEE_RECOVERY_TREASURY ? `${FEE_RECOVERY_MIN ?? "10000"} to ${FEE_RECOVERY_TREASURY}` : "off"}; screening ${SCREENING_URL ? "on" : "off"}`);

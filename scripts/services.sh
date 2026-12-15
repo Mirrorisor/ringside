@@ -179,8 +179,8 @@ PYTH_API_KEY=${PYTH_API_KEY:-} RPC_URL=$RPC KEEPER_KEYPAIR=$WALLET KEEPER_INTERV
 echo $! > "$LOG/keeper.pid"
 echo "▸ Starting relayer on :8787 (logs: $LOG/relayer.log)"
 PINATA_JWT=${PINATA_JWT:-} PUBLIC_URL=${PUBLIC_URL:-http://localhost:5173/relayer} METADATA_DIR=$HOME/ringside-metadata \
-  RPC_URL=$RPC RELAYER_KEYPAIR=$RELAYER_KP PORT=8787 \
-  nohup env ${PERPS:+PERPS_PROGRAM_ID=$PERPS} node dist/relayer.js > "$LOG/relayer.log" 2>&1 &
+  RPC_URL=$RPC RELAYER_KEYPAIR=$RELAYER_KP PORT=8787 RELAYER_IP_SALT=${RELAYER_IP_SALT:-} \
+  nohup env ${PERPS:+PERPS_PROGRAM_ID=$PERPS} "SPONSORED_MINTS=${USDC:-none}" node dist/relayer.js > "$LOG/relayer.log" 2>&1 &
 echo $! > "$LOG/relayer.pid"
 sleep 4
 curl -sf localhost:8787/health >/dev/null && echo "  relayer is up" || { echo "relayer did not start:"; cat "$LOG/relayer.log"; exit 1; }

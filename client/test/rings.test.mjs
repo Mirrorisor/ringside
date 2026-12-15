@@ -3,40 +3,66 @@
 // needs a proof, so it cannot be built here (see the report).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createKeyPairSignerFromPrivateKeyBytes, getAddressDecoder, getAddressEncoder } from "@solana/kit";
+import { createKeyPairSignerFromPrivateKeyBytes, getAddressDecoder, getAddressEncoder, getCompiledTransactionMessageDecoder } from "@solana/kit";
 import { ShieldedKeypair, SigningKey, buildDepositTransaction, initializePoseidon } from "@heliuslabs/spr";
 import * as rings from "../dist/rings.js";
 
 const SEED = new Uint8Array(32).map((_, i) => i + 1);
 const ADDR = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 
+/** Every 32-byte window of `bytes`, as hex, with its offset. */
 function windows32(bytes) {
-  const out = [];
-  for (let i = 0; i + 32 <= bytes.length; i++) out.push(Buffer.from(bytes.subarray(i, i + 32)).toString("hex"));
+  const out = new Map();
+  for (let i = 0; i + 32 <= bytes.length; i++) out.set(Buffer.from(bytes.subarray(i, i + 32)).toString("hex"), i);
   return out;
 }
 const hexOf = (addr) => Buffer.from(getAddressEncoder().encode(addr)).toString("hex");
+/** Only the instruction payload bytes, never the account keys. */
+const instructionData = (msg) => Buffer.concat(msg.instructionPayloads.map((p) => Buffer.from(p.instructionData)));
+const RECIPIENT_SEED = new Uint8Array(32).map((_, i) => 200 - i); // a different key from the depositor's
 
-test("OC-01: the SDK's own shield-in deposit publishes the recipient's spend key in its instruction data", async () => {
+/** The SDK's own offline deposit: depositor pays and signs, `recipientSeed` owns the shielded balance. */
+async function sdkDeposit() {
   await initializePoseidon();
-  const signer = await createKeyPairSignerFromPrivateKeyBytes(SEED);
-  const keypair = ShieldedKeypair.fromKeypair(SigningKey.fromEd25519Bytes(SEED));
+  const depositor = await createKeyPairSignerFromPrivateKeyBytes(SEED);
+  const recipient = ShieldedKeypair.fromKeypair(SigningKey.fromEd25519Bytes(RECIPIENT_SEED));
   const client = { tree: ADDR, getLatestBlockhash: async () => ({ blockhash: "EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k", lastValidBlockHeight: 100n }) };
   const tx = await buildDepositTransaction({
     client,
-    feePayer: signer.address,
-    recipient: keypair.shieldedAddress(),
+    feePayer: depositor.address,
+    recipient: recipient.shieldedAddress(),
     asset: ADDR,
     splTokenAccount: ADDR,
     amount: 10_000_000n,
     createSplInterface: false,
   });
-  const spendKey = getAddressDecoder().decode(keypair.shieldedAddress().confidentialViewTag());
-  // Every 32-byte window of the whole transaction message: account keys and instruction data.
-  const all = windows32(tx.messageBytes);
-  assert.ok(all.includes(hexOf(spendKey)), "the recipient's owner tag is in the public deposit");
-  // So a withdrawal that names the same key (as signer, or as the hashed owner identity) is linked to this deposit.
-  assert.ok(all.includes(hexOf(signer.address)), "the depositor is in the same transaction");
+  const msg = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+  const spendKey = getAddressDecoder().decode(recipient.shieldedAddress().signingPublicKey.ed25519()); // the real key, whatever the tag does
+  return { depositor, recipient, spendKey, msg };
+}
+
+test("OC-01: the SDK's own shield-in publishes the recipient's spend key in the instruction DATA", async () => {
+  const { depositor, spendKey, msg } = await sdkDeposit();
+  // Two different keys: if the SDK did not publish the recipient, the depositor's own key could not satisfy this.
+  assert.notEqual(spendKey, depositor.address);
+  assert.ok(!msg.staticAccounts.includes(spendKey), "the recipient key is not an account of the deposit; only the data can carry it");
+  const payload = instructionData(msg);
+  const hits = windows32(payload);
+  assert.ok(hits.has(hexOf(spendKey)), `recipient owner tag not found in the ${payload.length} instruction data bytes`);
+  assert.ok(!hits.has(hexOf(depositor.address)), "the depositor is not in the data; it is the signer and payer");
+});
+
+test("OC-01 control: with the SDK's owner tag zeroed the same scan finds nothing, so the test is sensitive", async () => {
+  const proto = Object.getPrototypeOf(ShieldedKeypair.fromKeypair(SigningKey.fromEd25519Bytes(RECIPIENT_SEED)).shieldedAddress());
+  const real = proto.confidentialViewTag;
+  proto.confidentialViewTag = function () { return new Uint8Array(32); };
+  try {
+    const { spendKey, msg } = await sdkDeposit();
+    const payload = instructionData(msg);
+    assert.ok(!windows32(payload).has(hexOf(spendKey)));
+  } finally {
+    proto.confidentialViewTag = real;
+  }
 });
 
 test("OC-01: fundTradingAccount refuses and says why", async () => {

@@ -168,8 +168,9 @@ async function resync(client: SprClient, u: ShieldedUser, slot: bigint) {
 }
 
 /**
- * One-time: publish the user's shielded keys so others can pay them privately. A sponsor (the
- * relayer-funded payer) is required, so the identity wallet never pays for its own record.
+ * One-time: publish the user's shielded keys under the identity wallet, so others can pay it. This
+ * is public and ties that wallet to its shielded keys; it is not a privacy step. A sponsor (the
+ * relayer-funded payer) is required, so the identity wallet does not pay for its own record.
  */
 export async function register(client: SprClient, u: ShieldedUser, sponsor: KeyPairSigner) {
   if (!sponsor) throw new Error("register needs a sponsor to pay the fee");
@@ -297,8 +298,9 @@ export async function shieldOut(
 }
 
 /**
- * Creator and referral rewards: one private transfer to up to 15 registered
- * recipients, amounts hidden. Run from Ringside's treasury shielded wallet.
+ * Creator and referral rewards: one shielded transfer to up to 15 registered recipients. Only the
+ * amounts are hidden. Recipients are registered wallets and the owner tags of the outputs are public
+ * (see the OC-01 warning above), so who is paid is NOT hidden. Run from Ringside's treasury shielded wallet.
  */
 export async function payRewardsPrivately(
   client: SprClient,

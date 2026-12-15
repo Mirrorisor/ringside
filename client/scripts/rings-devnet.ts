@@ -88,7 +88,7 @@ async function main() {
   }
   if (shielded() < 10) {
     await mintTo(connection, wallet, usdcMint, idUsdc, wallet, 25 * USDC);
-    step("Shield in: identity wallet deposits 20 test USDC into Rings (the only public link)");
+    step("Shield in: identity wallet deposits 20 test USDC into Rings (public, and linkable to the later withdrawal)");
     await shieldIn(client, user, address(idUsdc.toBase58()), 20n * BigInt(USDC), asset, { allowLinkable: true });
     console.log(`  shielded test USDC: $${shielded().toFixed(2)}`);
   }

@@ -366,3 +366,27 @@ test("OC-05: the registry may charge the relayer only as the payer of register",
   wire = await build({ feePayer: R, instructions: [reg(2, [meta(rec, W), meta(R, WS)])], signers: [] });
   assert.equal((await relayer.sponsor(wire, "c3")).code, "relayer_position");
 });
+
+test("M1: SPONSORED_MINTS=none is an explicit empty list: no ATA is sponsored, orders still are", async () => {
+  assert.deepEqual(sponsoredMintsFor("devnet", "none"), []);
+  assert.deepEqual(sponsoredMintsFor("mainnet", " NONE "), []);
+  const s = await setup();
+  const relayer = new Relayer(s.rpc, s.relayerSigner, { sponsoredMints: sponsoredMintsFor("devnet", "none") });
+  const [ata, mint] = await someAddrs(2);
+  let wire = await build({ feePayer: s.R, instructions: [ataIx(s.R, ata, s.T, mint), claimIx(s.T)], signers: [s.trader] });
+  assert.equal((await relayer.sponsor(wire, "c")).code, "ata_mint");
+  wire = await build({ feePayer: s.R, instructions: [await requestOrderIx(s.T, s.R)], signers: [s.trader] });
+  assert.equal((await relayer.sponsor(wire, "c")).ok, true);
+});
+
+test("client keys: with an IP salt secret they are stable across instances; without, they are per process", async () => {
+  const s = await setup();
+  const a = new Relayer(s.rpc, s.relayerSigner, { ipSalt: "secret-one" });
+  const b = new Relayer(s.rpc, s.relayerSigner, { ipSalt: "secret-one" });
+  const c = new Relayer(s.rpc, s.relayerSigner, { ipSalt: "secret-two" });
+  assert.equal(a.clientKey("203.0.113.7"), b.clientKey("203.0.113.7"));
+  assert.notEqual(a.clientKey("203.0.113.7"), c.clientKey("203.0.113.7"));
+  assert.notEqual(a.clientKey("203.0.113.7"), a.clientKey("203.0.113.8"));
+  assert.notEqual(new Relayer(s.rpc, s.relayerSigner).clientKey("203.0.113.7"), new Relayer(s.rpc, s.relayerSigner).clientKey("203.0.113.7"));
+  assert.match(a.clientKey("203.0.113.7"), /^c:[0-9a-f]{32}$/);
+});
