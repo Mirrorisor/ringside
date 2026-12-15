@@ -245,3 +245,12 @@ readers; the program's mandate, fee, tightening, share and stake-rule checks for
 position secrets made by the same Poseidon formula as a trader's own. Still to come, after the outside audit: the vault authority as
 a position owner in `ringside_zk_perps` (needs V PR1 and V PR3), and wrapping the master secret to trader keys and the guardian
 (V PR9 and V PR10).
+
+## Reports and verify-vault (V PR8)
+
+`client/src/vaults/report.ts`: the vault program's events read from transaction logs (only lines emitted while the vault program
+is the innermost running program count, so another program can't forge one), a running per-vault ledger for the indexer, a mandate
+report with one plain line per rule, and the checks behind `verify-vault`. `node dist/vaults/verify-vault.js --rpc <url> --vault
+<address>` reads only public data and checks that the account is the vault program's, sits at the address its manager and id give,
+keeps its USDC in its own account controlled by the vault authority, and that the mandate, fees and 5% stake rule hold. Storing the
+ledger in the indexer's database and serving it to the vault page comes with V PR7.
