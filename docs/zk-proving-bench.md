@@ -98,7 +98,17 @@ A flagship only just meeting the single-proof mid targets, and missing the ladde
 - Peak memory: 23 MB of JS heap.
 - It misses all four mid targets, and meets all four budget ones (the ladder at 160 s against under 4 min). Every core is 2.4 to 2.7 times faster than one thread, so the prover's threads do help on this phone.
 
-Not run yet: the same phone in Chrome.
+Every core in Chrome itself (not the Claude app), same phone, 15 Dec 2026, 5 warm runs, 280-proof ladder:
+
+| circuit | cold total s | warm witness s | warm prove s | warm verify s | warm total s | wasm + zkey MB | download s |
+|---|---|---|---|---|---|---|---|
+| open | 0.49 | 0.02 | 0.32 | 0.01 | 0.37 | 2.1 + 3.2 | 1.62 |
+| refresh | 0.43 | 0.02 | 0.24 | 0.01 | 0.28 | 2.0 + 1.9 | 0.90 |
+| settle | 0.35 | 0.01 | 0.28 | 0.01 | 0.31 | 2.0 + 1.4 | 1.70 |
+
+- Ladder: 280 refresh proofs in 77.7 s, median 0.27 s each (first ten 0.33 s, last ten 0.27 s).
+- Peak memory: 3 MB of JS heap.
+- It misses all four mid targets. Chrome was 15 to 80% slower than the Claude app's web view on the same phone minutes later (ladder 78 s against 66 s), so single runs on one phone vary that much: compare phones on repeated runs, and read one run as a range, not a point.
 
 The only phone figures so far are the client plan's: open 0.4 s, refresh 0.3 s, settle 0.2 s on "the founder's Android phone" (10 Dec 2026), with no model recorded and no breakdown.
 
