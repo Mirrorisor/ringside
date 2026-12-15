@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseSources, usdToMarkQ64, paperUsd, fetchPaperMarkets, hlMids, PAPER_FRESH_MS } from "../dist/zk/sources.js";
+import { parseSources, maxDeviationBps, usdToMarkQ64, paperUsd, fetchPaperMarkets, hlMids, PAPER_FRESH_MS } from "../dist/zk/sources.js";
 import { usdToMarkQ64 as fromKeeper } from "../dist/zk/keeper.js";
 
 const Q = 2 ** 64;
@@ -185,4 +185,38 @@ test("final-mark walk: a far target is reached in bounded steps, each at most 20
   const up = planMarkSteps(usdToMarkQ64(1), usdToMarkQ64(1000));
   assert.ok(up.length >= 38 && up.length <= 40, `${up.length} steps for x1000`);
   assert.equal(up.at(-1), usdToMarkQ64(1000));
+});
+
+// ---- OC-04: an optional check source on an entry ------------------------------------------------------------------------------------
+const FEED = "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d";
+const mint2 = Keypair.generate().publicKey.toBase58();
+
+test("OC-04 parseSources: `primary|kind:value` adds a check source; the old syntax is unchanged (no extra fields)", () => {
+  const m = parseSources(`1:hl:SOL,2:hl:BTC|pyth:${FEED.toUpperCase().replace("0X", "0x")},4:paper:${mint}|jup:${mint2},5:paper:${mint}|hl:SOL,6:paper:${mint}|paper:${mint2}`);
+  assert.deepEqual(m.get(1), { kind: "hl", coin: "SOL" });
+  assert.deepEqual(m.get(2), { kind: "hl", coin: "BTC", check: { kind: "pyth", feedId: FEED } });
+  assert.deepEqual(m.get(4), { kind: "paper", mint, check: { kind: "jup", mint: mint2 } });
+  assert.deepEqual(m.get(5), { kind: "paper", mint, check: { kind: "hl", coin: "SOL" } });
+  assert.deepEqual(m.get(6), { kind: "paper", mint, check: { kind: "paper", mint: mint2 } });
+});
+
+test("OC-04 parseSources: `~bps` overrides the default deviation (hl/pyth 200, paper 500) and needs a check source", () => {
+  const m = parseSources(`1:hl:SOL|pyth:${FEED}~150,4:paper:${mint}|hl:SOL~300`);
+  assert.equal(m.get(1).maxDevBps, 150);
+  assert.equal(m.get(4).maxDevBps, 300);
+  assert.equal(maxDeviationBps(parseSources(`1:hl:SOL|pyth:${FEED}`).get(1)), 200);
+  assert.equal(maxDeviationBps(parseSources(`4:paper:${mint}|hl:SOL`).get(4)), 500);
+  assert.equal(maxDeviationBps(m.get(4)), 300);
+  for (const bad of [`1:hl:SOL~100`, `1:hl:SOL|pyth:${FEED}~0`, `1:hl:SOL|pyth:${FEED}~2001`, `1:hl:SOL|pyth:${FEED}~1.5`, `1:hl:SOL|pyth:${FEED}~`, `1:hl:SOL|pyth:${FEED}~1~2`, `1:hl:SOL|pyth:${FEED}~-5`]) {
+    assert.throws(() => parseSources(bad), /ZK_MARKET_SOURCES/, bad);
+  }
+});
+
+test("OC-04 parseSources: a bad check source is rejected exactly like a bad primary; fixed and pyth primaries take none", () => {
+  const bad = [
+    `1:hl:SOL|`, `1:hl:SOL|hl`, `1:hl:SOL|hl:`, `1:hl:SOL|hl:b@d`, `1:hl:SOL|pyth:0x12`, `1:hl:SOL|pyth:0x${"0".repeat(64)}`, `1:hl:SOL|paper:notamint`,
+    `1:hl:SOL|jup:notamint`, `1:hl:SOL|fixed:1`, `1:hl:SOL|bogus:x`, `1:hl:SOL|hl:SOL|hl:BTC`, `1:hl:SOL|hl:SOL:x`,
+    `1:fixed:2|hl:SOL`, `1:pyth:${FEED}|hl:SOL`, `|hl:SOL`,
+  ];
+  for (const b of bad) assert.throws(() => parseSources(b), /ZK_MARKET_SOURCES/, b);
 });

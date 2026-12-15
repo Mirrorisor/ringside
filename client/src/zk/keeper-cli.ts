@@ -18,7 +18,7 @@ import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction } from "@solana/spl-token";
 import { zkProgram } from "./program.js";
-import { KeeperBackoff, KeeperUsdcAccounts, loadKeeperKeypair, MultiMarkBot, PythFeedPusher, defaultFeeds, fetchMarkets, afterMarksPosted, chainClock, pythKeyProblem, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
+import { KeeperBackoff, KeeperUsdcAccounts, loadKeeperKeypair, MultiMarkBot, PythFeedPusher, defaultFeeds, fetchMarkets, afterMarksPosted, chainClock, pythKeyProblem, checkKeyProblem, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
 import { hermesFeedPoster } from "./pythpush.js";
 
 function parse(argv: string[]) {
@@ -53,6 +53,8 @@ async function main() {
   const first = await fetchMarkets(conn, program, marketIds);
   const keyProblem = pythKeyProblem(sources, first.markets, process.env.PYTH_API_KEY);
   if (keyProblem) throw new Error(keyProblem);
+  const checkProblem = checkKeyProblem(sources, process.env);
+  if (checkProblem) throw new Error(checkProblem);
   for (const id of first.missing) log(`market ${id}: not found on chain yet (skipped until it exists)`);
   // The keeper's reward account of each market's mint: made for the markets found now, and for any market that appears later (checked every pass).
   const rewards = new KeeperUsdcAccounts({
@@ -65,14 +67,14 @@ async function main() {
   const paperUrl = process.env.ZK_PAPER_URL?.trim() || "http://social:8791";
   const posting = [...sources.values()].filter((s) => s.kind !== "pyth").length; // pyth markets are read on chain, never posted
   const bot = posting ? new MultiMarkBot({
-    sources, signer: signer.publicKey, log, ...defaultFeeds({ hlUrl: hl || undefined, paperUrl }),
+    sources, signer: signer.publicKey, log, ...defaultFeeds({ hlUrl: hl || undefined, paperUrl, pythApiKey: process.env.PYTH_API_KEY?.trim() || undefined, hermesUrl: process.env.HERMES_URL?.trim() || undefined, jupApiKey: process.env.JUPITER_API_KEY?.trim() || undefined }),
     send: async (marks) => { await sendMarks(conn, program, signer, marks, log); },
   }) : null;
   const pythKey = process.env.PYTH_API_KEY?.trim();
   const hermesUrl = process.env.HERMES_URL?.trim();
   if (hermesUrl && new URL(hermesUrl).protocol !== "https:") throw new Error("HERMES_URL must be https");
   const pusher = pythKey ? new PythFeedPusher({ post: hermesFeedPoster(conn, signer, { apiKey: pythKey, hermesUrl: hermesUrl || undefined }), log }) : null;
-  log(`keeper up: ${marketIds.length} market${marketIds.length === 1 ? "" : "s"} [${marketIds.join(",")}]${bot ? ` + mark-bot (devnet, ${posting} source${posting === 1 ? "" : "s"})` : ""}, every ${interval}s`);
+  log(`keeper up: ${marketIds.length} market${marketIds.length === 1 ? "" : "s"} [${marketIds.join(",")}]${bot ? ` + mark-bot (devnet, ${posting} source${posting === 1 ? "" : "s"}, ${[...sources.values()].filter((s) => (s.kind === "hl" || s.kind === "paper") && s.check).length} with a check source)` : ""}, every ${interval}s`);
 
   if (f.faucet === true || process.env.ZK_FAUCET === "1") log("faucet: not served by the keeper; it runs as its own service (zk-faucet)");
 
