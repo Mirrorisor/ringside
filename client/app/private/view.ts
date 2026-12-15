@@ -350,8 +350,9 @@ function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialVi
       h("label", { class: "check" }, h("input", { type: "checkbox", id: "showpnl", checked: st.showPnl, onchange: (ev: Event) => hd.setShowPnl((ev.target as HTMLInputElement).checked) }), COPY.pnlToggle),
       h("p", { class: "muted" }, COPY.pnlToggleHelp));
     // The signed view key could not be set up (declined, or the service is set up differently): said plainly, retried only by this button.
-    if (st.session === "ready" && st.viewing === "failed") kids.push(h("p", { class: "err", role: "alert" }, st.viewingError ?? COPY.viewingFailed),
-      h("button", { disabled: !!st.busy, onclick: hd.setupViewing }, COPY.viewingButton));
+    if (st.session === "ready" && (st.viewing === "failed" || st.viewing === "pending")) kids.push(
+      st.viewing === "failed" ? h("p", { class: "err", role: "alert" }, st.viewingError ?? COPY.viewingFailed) : null,
+      h("button", { disabled: !!st.busy || st.viewing === "pending", onclick: hd.setupViewing }, st.viewing === "pending" ? "Waiting for your wallet…" : COPY.viewingButton));
     if (st.busy) kids.push(h("p", { role: "status" }, h("b", null, st.busy)));
     if (st.notice) kids.push(h("p", { role: "status" }, st.notice));
     if (st.error) kids.push(h("p", { class: "err", role: "alert" }, st.error));

@@ -169,29 +169,40 @@ export function createViewKeyPublisher(api: Pick<SocialApi, "viewKeyOf" | "publi
   let attempted = false;
   let status: "unknown" | "ready" | "failed" = "unknown";
   let error: string | null = null;
+  let inflight: Promise<"unknown" | "ready" | "failed"> | null = null;
+  let gen = 0;
+  async function run(mine: Uint8Array, ctx: ViewKeyContext, g: number): Promise<"unknown" | "ready" | "failed"> {
+    let st: "ready" | "failed", err: string | null = null;
+    try {
+      // A signed key the service already holds for this wallet, equal to ours, needs no new signature.
+      const held = await api.viewKeyOf(ctx.wallet, ctx).catch(() => null);
+      if (!held || held.key.length !== mine.length || held.key.some((b, i) => b !== mine[i])) await api.publishViewKey(mine, ctx);
+      st = "ready";
+    } catch (e) {
+      st = "failed";
+      const code = (e as SocialError)?.code;
+      err = code === "invalid_view_key_signature"
+        ? "The social service did not accept the view key's signature (it may be set up for a different network or website). Private viewing is off for now."
+        : code === "view_key_config" ? (e as Error).message
+        : "Private viewing could not be set up (the signature was declined or the service did not answer). Use the button to try again.";
+    }
+    if (g === gen) { status = st; error = err; inflight = null; } // a reset while waiting leaves the new sign-in's state alone
+    return g === gen ? status : "unknown";
+  }
   return {
+    get pending() { return inflight !== null; },
     get status() { return status; },
     get error() { return error; },
-    reset() { attempted = false; status = "unknown"; error = null; },
+    reset() { gen++; attempted = false; status = "unknown"; error = null; inflight = null; },
     /** `manual` is true only for the user's own button. Returns the status after this call; prompts the wallet at most once per call that attempts. */
-    async ensure(mine: Uint8Array, ctx: ViewKeyContext, manual = false): Promise<"unknown" | "ready" | "failed"> {
-      if (status === "ready") return status;
-      if (attempted && !manual) return status;
+    ensure(mine: Uint8Array, ctx: ViewKeyContext, manual = false): Promise<"unknown" | "ready" | "failed"> {
+      // A second call while a wallet prompt is pending (a fast double click) gets that same promise: never two prompts at once.
+      if (inflight) return inflight;
+      if (status === "ready") return Promise.resolve(status);
+      if (attempted && !manual) return Promise.resolve(status);
       attempted = true;
-      try {
-        // A signed key the service already holds for this wallet, equal to ours, needs no new signature.
-        const held = await api.viewKeyOf(ctx.wallet, ctx).catch(() => null);
-        if (!held || held.key.length !== mine.length || held.key.some((b, i) => b !== mine[i])) await api.publishViewKey(mine, ctx);
-        status = "ready"; error = null;
-      } catch (e) {
-        status = "failed";
-        const code = (e as SocialError)?.code;
-        error = code === "invalid_view_key_signature"
-          ? "The social service did not accept the view key's signature (it may be set up for a different network or website). Private viewing is off for now."
-          : code === "view_key_config" ? (e as Error).message
-          : "Private viewing could not be set up (the signature was declined or the service did not answer). Use the button to try again.";
-      }
-      return status;
+      inflight = run(mine, ctx, gen);
+      return inflight;
     },
   };
 }
@@ -217,7 +228,7 @@ export interface SocialState {
   /** Fingerprint of this wallet's own published view key (to read out to someone who shares with it). */
   myFingerprint: string | null;
   /** Private viewing (the signed view key): unknown until tried; failed shows the reason and a retry button. */
-  viewing: "unknown" | "ready" | "failed";
+  viewing: "unknown" | "ready" | "failed" | "pending";
   viewingError: string | null;
 }
 export type SocialEvent =
@@ -235,7 +246,7 @@ export type SocialEvent =
   | { type: "shares"; received: ReceivedShare[]; given: GivenShare[] }
   | { type: "shared"; account: string; viewer: string; at: number; fingerprint?: string }
   | { type: "my-fingerprint"; fingerprint: string | null }
-  | { type: "viewing"; status: "unknown" | "ready" | "failed"; error: string | null }
+  | { type: "viewing"; status: "unknown" | "ready" | "failed" | "pending"; error: string | null }
   | { type: "unshared"; account: string }
   | { type: "reset" };
 

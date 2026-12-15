@@ -462,6 +462,7 @@ async function setupViewing(manual: boolean) {
   if (!keys || !external || !socialApi.signedIn) return;
   if (!siteDomain.ok) { sdispatch({ type: "viewing", status: "failed", error: RINGSIDE_DOMAIN_ERROR }); return; }
   const before = viewKeys.status;
+  if (manual && !viewKeys.pending) sdispatch({ type: "viewing", status: "pending", error: null }); // the button waits for the wallet
   const st = await viewKeys.ensure(viewPublicKey(keys.viewSecret), viewCtx(), manual);
   if (st !== before || manual) sdispatch({ type: "viewing", status: st, error: viewKeys.error });
 }
@@ -558,6 +559,7 @@ async function refreshFaucet() {
 }
 async function claimFaucet() {
   if (!external || faucet.busy || !faucet.enabled) return;
+  if (!siteDomain.ok) { setFaucet({ error: RINGSIDE_DOMAIN_ERROR, notice: null }); return; } // signs nothing on a host other than the pinned one
   setFaucet({ busy: true, notice: null, error: null });
   try {
     await faucetApi.claim(external.account.address);

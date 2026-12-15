@@ -1396,3 +1396,48 @@ test("OC-02: the page shares only through the verified lookup and shows the fing
   const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
   assert.match(view, /Shared with \$\{shortAddr\(viewer\)\}\$\{fp \?/);
 });
+
+test("follow-up 1: a second ensure while a wallet prompt is pending returns the same promise; one prompt only", async () => {
+  const pub = viewPublicKey(await viewKeysFor(51));
+  const ctx = { domain: DOMAIN, programId: VK_PROGRAM, cluster: VK_CLUSTER, wallet: newUser().wallet };
+  let prompts = 0, release;
+  const gate = new Promise((r) => { release = r; });
+  const p = createViewKeyPublisher({ viewKeyOf: async () => null, publishViewKey: async () => { prompts++; await gate; } });
+  const a = p.ensure(pub, ctx, true), b = p.ensure(pub, ctx, true), c = p.ensure(pub, ctx);
+  assert.equal(p.pending, true);
+  assert.strictEqual(a, b, "the same promise");
+  assert.strictEqual(a, c);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(prompts, 1);
+  release();
+  assert.deepEqual(await Promise.all([a, b, c]), ["ready", "ready", "ready"]);
+  assert.equal(prompts, 1);
+  assert.equal(p.pending, false);
+  // A failure while pending also settles every waiter once, then the button may try again.
+  const f = createViewKeyPublisher({ viewKeyOf: async () => null, publishViewKey: async () => { prompts++; throw new SocialError(0, "wallet", "declined"); } });
+  const [x, y] = await Promise.all([f.ensure(pub, ctx, true), f.ensure(pub, ctx, true)]);
+  assert.deepEqual([x, y], ["failed", "failed"]);
+  assert.equal(prompts, 2);
+  // A reset while a prompt is pending (new sign-in) is not overwritten by the old attempt.
+  let rel2; const g2 = new Promise((r) => { rel2 = r; });
+  const r = createViewKeyPublisher({ viewKeyOf: async () => null, publishViewKey: async () => { await g2; } });
+  const old = r.ensure(pub, ctx, true);
+  r.reset(); rel2(); await old;
+  assert.equal(r.status, "unknown");
+  assert.equal(r.pending, false);
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.match(main, /if \(manual && !viewKeys\.pending\) sdispatch\(\{ type: "viewing", status: "pending"/);
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  assert.match(view, /disabled: !!st\.busy \|\| st\.viewing === "pending"/);
+  assert.match(view, /st\.viewing === "pending" \? "Waiting for your wallet…" : COPY\.viewingButton/);
+  assert.equal(reduceSocial(initialSocial(), { type: "viewing", status: "pending", error: null }).viewing, "pending");
+});
+
+test("follow-up 2: the faucet claim refuses on a host other than the pinned one, before anything is signed", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const a = main.indexOf("async function claimFaucet("), body = main.slice(a, main.indexOf("\n}\n", a));
+  assert.ok(body.includes("!siteDomain.ok"), "checked");
+  assert.ok(body.indexOf("!siteDomain.ok") < body.indexOf("faucetApi.claim("), "before the claim signs");
+  assert.ok(body.indexOf("!siteDomain.ok") < body.indexOf("busy: true"), "before the busy state");
+  assert.match(body, /RINGSIDE_DOMAIN_ERROR/);
+});
