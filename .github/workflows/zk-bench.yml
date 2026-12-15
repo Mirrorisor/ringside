@@ -49,8 +49,8 @@ jobs:
       - name: Node bench
         working-directory: client
         run: |
-          npm run --silent zk:bench -- --runs 5 --label "GitHub runner" --json zk-bench-node.json > every-core.md
-          npm run --silent zk:bench -- --runs 3 --single-thread --label "GitHub runner, one thread" --json zk-bench-node-1t.json > one-thread.md
+          npm run --silent zk:bench -- --runs 5 --ladder 40 --label "GitHub runner" --json zk-bench-node.json > every-core.md
+          npm run --silent zk:bench -- --runs 3 --single-thread --class budget --label "GitHub runner, one thread" --json zk-bench-node-1t.json > one-thread.md
           { echo "## Node, every core"; echo; cat every-core.md; echo; echo "## Node, one thread"; echo; cat one-thread.md; } >> "$GITHUB_STEP_SUMMARY"
       - run: npm run zk:artifacts
         working-directory: client
