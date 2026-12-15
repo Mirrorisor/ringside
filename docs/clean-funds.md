@@ -253,3 +253,12 @@ Open, not decided here:
 - The plan's open question on whether the extra root fits a transaction is answered by the payouts size check: it is included there.
 - The plan does not say who checks a posted root. The program cannot: only the list file's hash is on chain, and the root is the
   operator's word until someone rebuilds it from the list. C PR6 should add a public checker that does this for every root.
+
+## 14. Operator code (C PR5)
+
+`client/src/operator/`: `tree.ts` (the depth-20 approved-set tree, hash injected so it matches the transact circuit's Poseidon once
+payouts U PR6 fixes it), `listfile.ts` (canonical list bytes, `list_hash`, strict parsing, rebuilding and checking a posted root) and
+`service.ts` (`ListOperator`: deposits, waiting window, vendor screen, batches, removals, re-approvals, list, root posting, audit log,
+snapshot and restore; `httpVendorScreen` for the vendor). A vendor error leaves a deposit waiting; it is never approved or refused on a
+fault. The list is published before its root is posted, and a failed post is retried on the next interval. Feeding `Deposited` events
+from the indexer and the real `post_root` call come with the pool (payouts plan) and C PRs 1 to 4, after the outside audit.
