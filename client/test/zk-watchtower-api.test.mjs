@@ -10,7 +10,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { deleteMessage, encodeLadder, ladderCentres, ladderHash, ladderRanges, maxStepBps, uploadMessage } from "../dist/zk/ladder.js";
 import { LadderDir, MemoryLadderStore } from "../dist/zk/watchtower-store.js";
 import { refreshSignals, refreshVerifier, snarkProof, splitKey } from "../dist/zk/watchtower-verify.js";
-import { checkDelete, checkUpload, keyForNewPosition, parseIssued, signedBy, watchtowerHandler } from "../dist/zk/watchtower-api.js";
+import { checkDelete, checkUpload, keyForNewPosition, parseIssued, signedBy, spendCredits, watchtowerHandler } from "../dist/zk/watchtower-api.js";
 import { KeyPool } from "../dist/zk/watchtower-keys.js";
 import { RefreshLog } from "../dist/zk/watchtower-log.js";
 import { fmaxFor } from "../dist/zk/watchtower.js";
@@ -361,4 +361,73 @@ test("the public log keeps only chain-visible fields, pages by line number and f
   assert.deepEqual(log.page(3).lines.map((x) => x.kind), ["drop"]);
   assert.deepEqual(log.page(0, 10, b.toBase58()).lines.map((x) => x.kind), ["refresh-failed"]);
   assert.equal(log.page(4).next, 4);
+});
+
+// A stand-in for CreditVerifier: credits are "ok-<n>"; "bad" fails its check; spending burns once.
+function fakeCredits() {
+  const burned = new Set();
+  return {
+    burned,
+    check: (h) => (h?.startsWith("ok-") ? { ok: true } : { ok: false, status: 403, code: "credit_invalid" }),
+    spend: async (h) => {
+      if (!h?.startsWith("ok-")) return { ok: false, status: 403, code: "credit_invalid" };
+      if (burned.has(h)) return { ok: false, status: 409, code: "credit_spent" };
+      burned.add(h);
+      return { ok: true };
+    },
+  };
+}
+
+test("paid plans: an upload spends its credits only after every other check passes", async () => {
+  const v = fakeCredits();
+  const d = { ...deps(), credits: { verifier: v, perUpload: 2 } };
+  const u = upload(ladder());
+  assert.equal((await checkUpload(u.enc, u.issued, u.sig, d)).error, "credit_required");
+  assert.equal((await checkUpload(u.enc, u.issued, u.sig, d, "ok-1")).error, "credit_required");
+  assert.equal((await checkUpload(u.enc, u.issued, u.sig, d, "ok-1,ok-2,ok-3")).error, "credit_count");
+  assert.equal((await checkUpload(u.enc, u.issued, u.sig, d, "ok-1,ok-1")).error, "credit_spent");
+  assert.equal((await checkUpload(u.enc, u.issued, u.sig, d, "ok-1,bad")).error, "credit_invalid");
+  assert.equal(v.burned.size, 0, "a bad credit in the set burns nothing");
+  // A ladder refused for any other reason costs nothing.
+  const refused = { ...deps({ verify: async () => false }), credits: { verifier: v, perUpload: 2 } };
+  assert.equal((await checkUpload(u.enc, u.issued, u.sig, refused, "ok-1,ok-2")).error, "proof");
+  assert.equal(v.burned.size, 0);
+  const r = await checkUpload(u.enc, u.issued, u.sig, d, "ok-1, ok-2");
+  assert.equal(r.ok, true);
+  assert.deepEqual([...v.burned], ["ok-1", "ok-2"]);
+  assert.equal(d.store.size(), 1);
+  // Spent credits are refused the second time, and the stored ladder stays as it was.
+  assert.equal((await checkUpload(u.enc, u.issued, u.sig, d, "ok-1,ok-2")).error, "credit_spent");
+  assert.equal(d.store.size(), 1);
+});
+
+test("paid plans: spendCredits never burns past the first failure and takes a single credit when one is due", async () => {
+  const v = fakeCredits();
+  await v.spend("ok-2");
+  assert.equal((await spendCredits(v, "ok-1,ok-2", 2)).error, "credit_spent");
+  assert.equal(v.burned.has("ok-1"), true, "burned before the spent one was found: not refunded");
+  assert.equal(await spendCredits(v, "ok-9", 1), undefined);
+  assert.equal((await spendCredits(v, "", 1)).status, 402);
+});
+
+test("paid plans over HTTP: the credit header is read and a missing credit is a 402", async () => {
+  const v = fakeCredits();
+  const d = { ...deps(), credits: { verifier: v, perUpload: 1 } };
+  const h = watchtowerHandler(d);
+  const srv = (await import("node:http")).createServer(h);
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port;
+  const u = upload(ladder());
+  const post = (extra = {}) => fetch(`http://127.0.0.1:${port}/v1/ladder`, {
+    method: "POST", body: u.enc, headers: { "x-ringside-issued": String(u.issued), "x-ringside-signature": u.sig, ...extra },
+  });
+  try {
+    const a = await post();
+    assert.equal(a.status, 402);
+    assert.deepEqual(await a.json(), { error: "credit_required" });
+    const b = await post({ "ringside-credit": "ok-7" });
+    assert.equal(b.status, 201);
+  } finally {
+    srv.close();
+  }
 });

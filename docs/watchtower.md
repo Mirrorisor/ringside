@@ -403,3 +403,12 @@ opening; only this mode does, and only on the trader's machine.
 - CLI: `node dist/zk/watchtower-self-cli.js seal --in openings.json --out openings.sealed`, then
   `ZK_SELF_PASSWORD=… node dist/zk/watchtower-self-cli.js run --rpc <url> --program <id> --openings openings.sealed --keypair <refresher.json>`.
 - Self-hosted exits (T PR6) run on this runner once `fire_exit` (T PR1) is in the program, after the outside audit.
+
+## 16. Paid plans (agents plan, A PR7)
+
+With `credits` set in the API's deps, every ladder upload (a refresh plan) spends `perUpload` blind-signed credits from the
+`Ringside-Credit` header, comma separated. Payment is the last check, so a ladder refused for any other reason costs nothing, and
+every credit is checked before any is burned. A credit found already spent while burning stops the upload and is not refunded, as
+for any service taking credits. The watchtower needs only the issuer's published public keys; credits tell it that a plan was paid
+for, not who paid, and the refresh log records nothing about payment. The CLI loads the key list and the shared spent store once the
+agents stack and this stack meet (the credits code lives in `client/src/credits`, A PR6); until then uploads stay free.

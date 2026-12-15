@@ -2,7 +2,8 @@
  * The watchtower's upload API (docs/watchtower.md section 8): owners hand over ladders and take them back. Every write is authorised by
  * the owner's wallet signature and by the position's on-chain refresher entry; there are no accounts or cookies.
  *
- *   POST   /v1/ladder           body: the encoded ladder; headers x-ringside-issued (unix s), x-ringside-signature (base64, 64 bytes)
+ *   POST   /v1/ladder           body: the encoded ladder; headers x-ringside-issued (unix s), x-ringside-signature (base64, 64 bytes),
+ *                                and, when plans are paid, ringside-credit (that many credits, comma separated)
  *   DELETE /v1/ladder/:account  headers as above, over the delete message
  *   GET    /v1/ladder/:account  {ladder, firstSeq, depth} or 404 (no band, so the API never publishes the bucket)
  *   GET    /v1/info             {cluster, program, watchtower, version, maxBytes}
@@ -63,6 +64,37 @@ export interface ApiDeps {
   now: () => number;
   /** The public refresh log (GET /v1/log). */
   refreshLog?: RefreshLog;
+  /** Paid plans (agents plan, A PR7): with this set, every upload spends `perUpload` credits. Without it uploads are free. */
+  credits?: { verifier: CreditSpender; perUpload: number };
+}
+
+type CreditCheck = { ok: true } | { ok: false; status: number; code: string };
+/** The part of `CreditVerifier` (client/src/credits/spend.ts) the watchtower uses: it needs only the issuer's public keys. */
+export interface CreditSpender {
+  check(headerValue: string | undefined): CreditCheck;
+  spend(headerValue: string | undefined): Promise<CreditCheck>;
+}
+/** Most credits one upload may carry in the `Ringside-Credit` header (comma separated). */
+export const MAX_CREDITS_PER_UPLOAD = 20;
+
+/**
+ * Spends `n` credits from a comma-separated header. Every credit is checked before any is burned, so a malformed or unknown one costs
+ * nothing; a credit found already spent while burning stops the upload and, as for any service, is not refunded (agents spec section 7).
+ */
+export async function spendCredits(v: CreditSpender, header: string | undefined, n: number): Promise<Refusal | undefined> {
+  const parts = (header ?? "").split(",").map((p) => p.trim()).filter(Boolean);
+  if (parts.length < n) return refuse(402, "credit_required");
+  if (parts.length > Math.max(n, 1) || parts.length > MAX_CREDITS_PER_UPLOAD) return refuse(400, "credit_count");
+  if (new Set(parts).size !== parts.length) return refuse(409, "credit_spent");
+  for (const p of parts) {
+    const c = v.check(p);
+    if (!c.ok) return refuse(c.status, c.code);
+  }
+  for (const p of parts) {
+    const c = await v.spend(p);
+    if (!c.ok) return refuse(c.status, c.code);
+  }
+  return undefined;
 }
 
 const ourKey = (cfg: ApiConfig, k: PublicKey) => (cfg.pool ? cfg.pool.has(k) : k.equals(cfg.watchtower));
@@ -96,7 +128,7 @@ export function parseIssued(v: string | undefined): number {
 }
 
 /** Every upload check of docs/watchtower.md section 8, in its order. Stores the ladder only when all pass. */
-export async function checkUpload(bytes: Uint8Array, issued: number, signatureB64: string | undefined, d: ApiDeps): Promise<UploadResult> {
+export async function checkUpload(bytes: Uint8Array, issued: number, signatureB64: string | undefined, d: ApiDeps, credit?: string): Promise<UploadResult> {
   const cfg = d.config;
   // 1. Size and format.
   if (bytes.length > MAX_UPLOAD_BYTES) return refuse(413, "too-large");
@@ -155,6 +187,11 @@ export async function checkUpload(bytes: Uint8Array, issued: number, signatureB6
       });
       if (!ok) return refuse(422, "proof");
     }
+  }
+  // 11. Payment, last, so a ladder that would be refused costs nothing. The credits say a plan was paid for, not who paid.
+  if (d.credits) {
+    const unpaid = await spendCredits(d.credits.verifier, credit, d.credits.perUpload);
+    if (unpaid) return unpaid;
   }
   const stored = d.store.put(bytes);
   d.refreshLog?.add(existing ? "replace" : "upload", l.account, l.watchtower);
@@ -252,7 +289,7 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
         if (serial.pending > MAX_QUEUED_UPLOADS) return send(res, 503, { error: "busy" });
         const body = await readBody(req);
         if (body === null) return send(res, 413, { error: "too-large" });
-        const r = await serial.run(() => checkUpload(body, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d));
+        const r = await serial.run(() => checkUpload(body, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d, header(req, "ringside-credit")));
         if (!r.ok) return send(res, r.status, { error: r.error });
         const l = r.stored.ladder;
         return send(res, r.replaced ? 200 : 201, { ladder: r.stored.hash, firstSeq: l.firstSeq.toString(), depth: l.depth });
