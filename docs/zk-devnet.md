@@ -146,12 +146,51 @@ ssh root@<droplet> 'chown 1000:1000 /opt/ringside/zk-keeper.json && chmod 400 /o
 ```
 ZK_RPC_URL=https://api.devnet.solana.com      # treat as a secret if it carries an API key (the page's copy of it is public: step 8)
 ZK_PROGRAM_ID=<ID>
-ZK_MARKET_SOURCES=1:hl:SOL    # id:hl:COIN (SOL, BTC, ETH) or id:paper:<mint>, comma separated; e.g. 1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<mint>
+ZK_MARKET_SOURCES=1:hl:SOL    # id:hl:COIN (SOL, BTC, ETH) or id:paper:<mint>, comma separated; e.g. 1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<mint>. A check source goes after a `|`: 1:hl:SOL|pyth:<feedId> (see "Two-source agreement" below)
 #ZK_PAPER_URL=http://social:8791   # default; the paper service on the compose network (needed only for paper: sources)
 #ZK_INTERVAL_SECS=10               # default
 ```
 
 The keeper serves every market id in `ZK_MARKET_SOURCES` with **one `getProgramAccounts` scan per pass** (grouped by market) and posts all due marks in **one batched `set_mark` transaction** (split if it would exceed the transaction size). Marks are `round(usd x 2^64)` for every market; a paper (memecoin) market's USD price comes from the paper service's `markQ64` and the Hyperliquid SOL mid, and is posted only while the paper quote is under 30 s old. If the paper service is down or a mint is missing, only that market's mark is skipped. A market whose authority is not the keeper key, or whose price source is not Authority, is excluded and logged once. An older `zk.env` with only `ZK_MARKET=1` still works (it runs `--market 1 --mark-bot`, the same as `ZK_MARKET_SOURCES=1:hl:SOL`). Flags for running by hand: `--sources <list>` (or env `ZK_MARKET_SOURCES`), `--interval 10`.
+
+#### Two-source agreement (audit OC-04)
+
+On the pilot the keeper key is the mark authority, so one bad or manipulated price source must not be able to move a market's mark. Each `hl` or `paper` entry may therefore name a **check source**, and the mark-bot posts that market only while the two prices agree.
+
+Syntax: `id:kind:value|kind:value[~bps]`.
+
+- Primary kinds are the existing ones (`hl`, `paper`). Check kinds are `pyth` (a Pyth feed id, `0x` and 64 hex digits, read from Hermes) and `jup` (a mint, read from Jupiter Price V3).
+- `pyth` checks need `PYTH_API_KEY` (and optionally `HERMES_URL`), `jup` checks need `JUPITER_API_KEY`. Put both in **`deploy/zk-keeper.env`**, which only the zk-keeper service reads (zk-faucet and caddy also load `zk.env`, so keys left there reach those containers too, the public faucet's and the proxy's). The file is optional; to migrate a droplet that has the key in `zk.env`: `cd /opt/ringside/ringside/deploy && grep -E '^(PYTH_API_KEY|JUPITER_API_KEY|HERMES_URL)=' zk.env >> zk-keeper.env && sed -i -E '/^(PYTH_API_KEY|JUPITER_API_KEY|HERMES_URL)=/d' zk.env && chmod 600 zk-keeper.env`, then `docker compose --profile zk up -d zk-keeper zk-faucet`. The keeper refuses to start if a configured check kind has no key.
+- `fixed:` entries (wind-downs) and `pyth:` primaries take no check source: they are operator-set or read on chain.
+- The two agree when `|primary / check - 1|` is at most the market's maximum deviation: **2%** for an `hl` primary, **5%** for a `paper` primary. Override it per entry with a `~bps` suffix of whole basis points, 1 to 1000 (hl/pyth) / 2000 (paper), for example `1:hl:SOL|pyth:<feedId>~300` (3%). `~bps` without a check source is an error. There is no env var for it.
+- A check is `pyth` or `jup` only. `hl` is not a check kind (it is the same venue as an `hl` primary, and a memecoin compared with a major is never meaningful), and neither is `paper` (a paper USD price is the paper quote times the Hyperliquid SOL mid). So `1:hl:SOL|hl:BTC` and `4:paper:<mint>|hl:SOL` are rejected. A `jup` check on a `paper` primary must be a different source from the paper quote only where Jupiter routes through other pools.
+- Examples: `1:hl:SOL|pyth:0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d`, `4:paper:<mint>|jup:<mint>`.
+
+Recommended pairs for the 8 pilot markets:
+
+| Market | Primary | Check |
+|--------|---------|-------|
+| 1 SOL | `hl:SOL` | `pyth:0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d` (SOL/USD, the feed the repo already uses) |
+| 2 BTC | `hl:BTC` | `pyth:0xe62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43` (BTC/USD) |
+| 3 ETH | `hl:ETH` | `pyth:0xff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace` (ETH/USD) |
+| 4 to 8 memecoins | `paper:<mint>` | `jup:<mint>` (Jupiter's price for the same mint; independent of the paper engine's quote only where Jupiter routes through other pools than the paper engine reads) |
+
+```
+ZK_MARKET_SOURCES=1:hl:SOL|pyth:0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d,2:hl:BTC|pyth:0xe62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43,3:hl:ETH|pyth:0xff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace,4:paper:<M1>|jup:<M1>,5:paper:<M2>|jup:<M2>,...
+```
+
+and in `deploy/zk-keeper.env` (keeper only):
+
+```
+PYTH_API_KEY=<key>
+JUPITER_API_KEY=<key>
+```
+
+On a thin coin whose only liquidity is the pool the paper engine already reads, `jup` is not independent of it and is a weaker check than SOL, BTC or ETH have. The on-chain move bound (1% per slot, 20% per update) still limits what any single post can do.
+
+**On disagreement the keeper fails closed.** If the check source is missing, errors, is stale (a Pyth publish older than 30 s or one whose confidence interval is over 2% of its price, the program's own rule; a paper quote 30 s or older), or its price differs from the primary by more than the maximum deviation, that market is not posted this tick. Other markets are unaffected. The heartbeat does not re-post the old value while the sources disagree, so the market's mark on chain simply stops moving. Once it is older than the market's `max_mark_age_slots`, the program refuses to use it: `fill_open` and `fill_close` error (a pending open is refunded in full after its stale deadline, four mark-ages past the earliest fill slot) and `forfeit` errors, because each reads the mark through the freshness check. A frozen mark therefore pauses fills and forfeits for that market, which is the safe direction: nobody can be filled or forfeited at a price the second source does not back. Posting resumes by itself when the sources agree again. After a freeze the on-chain move bound still applies: the bot posts intermediate values, stepping from the old mark toward the agreed target (up to 20% per update), until it reaches it.
+
+The keeper logs one line per market when its state changes (disagree, check source unavailable, agree again), carrying only the two prices and the deviation, not every tick. The mark-bot's `agreement()` (and the `agreement` field of each tick's result) holds each checked market's current state; the keeper has no HTTP status endpoint, so the log lines are what an operator sees.
 
 Then:
 
@@ -344,7 +383,7 @@ If the authority is low on devnet SOL: `solana airdrop 2 ~/zk-devnet/authority.j
 **[droplet]** edit `/opt/ringside/ringside/deploy/zk.env` (the keeper; never `deploy/.env`):
 
 ```
-ZK_MARKET_SOURCES=1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<M1>,5:paper:<M2>,6:paper:<M3>,7:paper:<M4>,8:paper:<M5>
+ZK_MARKET_SOURCES=1:hl:SOL|pyth:0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d,2:hl:BTC|pyth:0xe62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43,3:hl:ETH|pyth:0xff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace,4:paper:<M1>|jup:<M1>,5:paper:<M2>|jup:<M2>,6:paper:<M3>|jup:<M3>,7:paper:<M4>|jup:<M4>,8:paper:<M5>|jup:<M5>
 ZK_FAUCET=1
 ```
 
@@ -358,7 +397,8 @@ Every variable Part 3 added or changed:
 
 | Variable | File | Meaning |
 |----------|------|---------|
-| `ZK_MARKET_SOURCES` | `zk.env` | `id:hl:COIN` (Hyperliquid SOL, BTC or ETH), `id:paper:<mint>`, or `id:fixed:<usd>` (a held price, for winding a market down; e.g. `4:fixed:0.0031`), comma separated; the keeper serves exactly these ids. If unset, the old `ZK_MARKET=1` form still runs market 1 with the SOL mark |
+| `ZK_MARKET_SOURCES` | `zk.env` | `id:hl:COIN` (Hyperliquid SOL, BTC or ETH), `id:paper:<mint>`, or `id:fixed:<usd>` (a held price, for winding a market down; e.g. `4:fixed:0.0031`), comma separated; an `hl` or `paper` entry may add a check source, `id:hl:BTC|pyth:<feedId>` or `id:paper:<mint>|jup:<mint>[~bps]` (the keeper posts only while they agree; see Two-source agreement); the keeper serves exactly these ids. If unset, the old `ZK_MARKET=1` form still runs market 1 with the SOL mark |
+| `PYTH_API_KEY`, `JUPITER_API_KEY` | `zk-keeper.env` | needed by `pyth:` and `jup:` check sources respectively; the keeper refuses to start without the key a configured check kind needs |
 | `ZK_INTERVAL_SECS` | `zk.env` | seconds between keeper passes (one program scan each); the default changed from 5 to 10 (compose file and `keeper-cli --interval`). An older `zk.env` that sets it keeps its own value |
 | `ZK_PAPER_URL` | `zk.env` | the paper service as the keeper reaches it; default `http://social:8791` (leave unset). Also the default for `zk-pick-coins-cli` |
 | `ZK_MARKETS` | `zk-social.env` | `<market address>:<COIN>` list for the social `/zk/markets` route and the page's market list |
@@ -429,7 +469,7 @@ If a memecoin's price source dies (no fresh price for about 24 h, delisted pool,
 
 Two optional tools, **[laptop]**, both through `client/scripts/zk-market-admin.mjs` with the authority key. Each needs `--market-id` AND `--address <market address>` (it must equal the market of that id: every market shares one authority, so a mistyped id would otherwise hit a live market), prints the id, address and current mark, and sends nothing if the read fails.
 
-- `final-mark` posts ONE `set_mark` at `<USD>`. It is only a one-off correction: use it when the keeper is stopped (or its feed is dead and you are not holding a price) and you need to push one mark, for example to let a single `fill_close` through or to fix a bad mark. It does not replace the held price of step 2. It refuses a price more than 50% away from the current mark, and refuses while the current mark is still fresh (something is posting it), unless you add `--force`.
+- `final-mark` posts `set_mark` at `<USD>`. The program bounds every `set_mark` (at most 1% of the stored mark per slot since the previous one, and at most 20% per update; no change at all in the slot of the previous one), so a price within 20% of the current mark is one post, and `--force` toward a farther price walks there in several bounded posts, waiting 20 slots (about 8 s) between them. It is only a one-off correction: use it when the keeper is stopped (or its feed is dead and you are not holding a price) and you need to push one mark, for example to let a single `fill_close` through or to fix a bad mark. It does not replace the held price of step 2. It refuses a price more than 20% away from the current mark (more than one `set_mark` may move), and refuses while the current mark is still fresh (something is posting it), unless you add `--force`. The keeper's mark-bot steps toward a far price the same way, so after a long outage the on-chain mark catches up over several ticks.
 
 ```bash
 cd ~/ringside-zk/client && node scripts/zk-market-admin.mjs final-mark --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --market-id <MARKET_ID> --address <MARKET_ADDRESS> --usd <USD>

@@ -49,7 +49,7 @@ Needed only when a circuit, the public-input layout, the test parameters or the 
 
 ```
 cd zk
-npm run setup:dev      # compile circuits, local setup into zk/build/, write spec/vkeys/*, then
+npm run setup:dev      # (dev keys: vk.rs gets VK_IS_DEV = true; `node scripts/export-vk.mjs --ceremony` writes false) compile circuits, local setup into zk/build/, write spec/vkeys/*, then
                        # scripts/export-vk.mjs rewrites programs/ringside_zk_perps/src/vk.rs
 npm run params         # only if the test parameters change: rewrites spec/test-params.json
                        # (needs the gitignored dev keypair target/deploy/ringside_zk_perps-keypair.json)
@@ -57,7 +57,7 @@ npm run fixtures       # rewrites tests/fixtures/zk/*.json (open, refresh, settl
 ```
 
 Then update `testing::test_params()` in the program if the parameters changed (a unit test asserts it equals
-`spec/test-params.json`), and rerun `cargo test -p ringside_zk_perps` and `cd tests && cargo test --test zk --test zk_attacks`.
+`spec/test-params.json`), and rerun `cargo test -p ringside_zk_perps --features devnet` and `cd tests && cargo test --test zk --test zk_attacks`.
 Fixtures are bound to the program id, market, account PDA, owner, payout wallet, `seq` and `params_version`,
 so any change to those requires regenerating them.
 

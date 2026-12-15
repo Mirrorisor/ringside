@@ -4,6 +4,7 @@
 use groth16_solana::groth16::Groth16Verifyingkey;
 
 pub const VK_LABEL: &str = "DEV single-contributor";
+pub const VK_IS_DEV: bool = true;
 
 #[rustfmt::skip]
 pub const OPEN_VK: Groth16Verifyingkey = Groth16Verifyingkey {

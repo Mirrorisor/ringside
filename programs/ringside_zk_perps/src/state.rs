@@ -8,6 +8,10 @@ pub const ZK_VAULT_SEED: &[u8] = b"zkvault";
 /// Hard bounds shared with the circuits (see globals): prices `< 2^96`, notional/collateral `< 2^48`,
 /// funding index and `Fmax` `< 2^80`, bps `< 2^14`, `maxLev <= 100`.
 pub const PRICE_BITS: u32 = 96;
+/// OC-04: `set_mark` (devnet builds) moves an existing mark by at most this many bps per slot since the last mark...
+pub const MAX_MARK_MOVE_BPS_PER_SLOT: u128 = 100;
+/// ...and by at most this many bps in one update, however long it has been.
+pub const MAX_MARK_MOVE_BPS: u128 = 2_000;
 pub const AMOUNT_BITS: u32 = 48;
 pub const INDEX_BITS: u32 = 80;
 pub const BPS_BITS: u32 = 14;
@@ -300,6 +304,10 @@ pub enum ZkError {
     RefresherStale,
     #[msg("the owner cannot be their own refresh delegate")]
     RefresherIsOwner,
+    #[msg("this price source is disabled")]
+    PriceSourceDisabled,
+    #[msg("the new mark moves too far from the last one for the slots elapsed")]
+    MarkMoveTooLarge,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -526,6 +534,30 @@ pub fn no_usable_price(e: &Error, market: &ZkMarket, rem: &[AccountInfo]) -> boo
         && rem.first().is_some_and(|ai| ai.key() == pyth::feed_account(0, &feed_id) && *ai.owner == pyth::RECEIVER)
 }
 
+/// OC-04: bounds the move of an authority-posted mark. The first mark (`old_mark == 0`) is free (the caller has
+/// already range-checked it). Later the relative move must be at most
+/// `min(MAX_MARK_MOVE_BPS_PER_SLOT * elapsed_slots, MAX_MARK_MOVE_BPS)` bps of the old mark, where `elapsed_slots`
+/// is `now_slot - old_slot` and is 0 when the clock is at or behind the stored slot: in the same slot NO change is
+/// allowed (every `set_mark` stamps the slot, so a floor of 1 would let one transaction chain many 1% moves). An
+/// unchanged value is always accepted (it only refreshes the slot). From one elapsed slot on, a move of one unit is
+/// always allowed, so a tiny mark cannot freeze. Integer maths only: marks are below 2^96, so `diff * 10_000` fits in u128.
+pub fn check_mark_move(old_mark: u128, old_slot: u64, new_mark: u128, now_slot: u64) -> Result<()> {
+    if old_mark == 0 {
+        return Ok(());
+    }
+    let diff = old_mark.abs_diff(new_mark);
+    if diff == 0 {
+        return Ok(());
+    }
+    let elapsed = now_slot.saturating_sub(old_slot) as u128;
+    require!(elapsed >= 1, ZkError::MarkMoveTooLarge);
+    let allowed_bps = MAX_MARK_MOVE_BPS_PER_SLOT.saturating_mul(elapsed).min(MAX_MARK_MOVE_BPS);
+    let lhs = diff.checked_mul(10_000).ok_or(ZkError::Overflow)?;
+    let rhs = old_mark.checked_mul(allowed_bps).ok_or(ZkError::Overflow)?;
+    require!(lhs <= rhs || diff <= 1, ZkError::MarkMoveTooLarge);
+    Ok(())
+}
+
 /// Rejects parameters the circuits or the accounting cannot represent.
 pub fn validate_params(p: &MarketParams) -> Result<()> {
     let amt = 1u64 << AMOUNT_BITS;
@@ -545,8 +577,9 @@ pub fn validate_params(p: &MarketParams) -> Result<()> {
     require!(p.max_mark_age_slots >= 1 && p.refresh_slack_secs > 0 && p.open_window_slots >= 1, ZkError::BadParams);
     require!(p.oi_insurance_mult_bps >= 1 && p.grace_slots >= 1 && p.fill_delay_slots >= 1, ZkError::BadParams);
     match p.price_source {
-        // The perps anchor moves once per TWAP window, so a shorter freshness bound would reject it most of the time.
-        PriceSource::PerpsMarket(_) => require!(p.max_mark_age_slots >= ringside_perps::TWAP_WINDOW_SLOTS, ZkError::BadParams),
+        // ZKP-01: disabled on every build. A PerpsMarket market fills at the lagging TWAP anchor; it stays
+        // refused until the launch-pricing fix (Z1, commit 1afbfd0 on the audit branch) is merged to main.
+        PriceSource::PerpsMarket(_) => return err!(ZkError::PriceSourceDisabled),
         // An authority mark can only be posted by `set_mark`, which exists in devnet builds only.
         #[cfg(not(any(feature = "devnet", test)))]
         PriceSource::Authority => return err!(ZkError::BadParams),
@@ -845,13 +878,47 @@ mod tests {
         bad(&|p| p.open_window_slots = 0);
         bad(&|p| p.band_bps = 0);
         bad(&|p| p.band_bps = 10_000);
-        // a perps source needs a freshness bound of at least one TWAP window
+        // ZKP-01: a perps source is refused whatever its freshness bound
         let mut p = ok;
         p.price_source = PriceSource::PerpsMarket(Pubkey::new_unique());
-        p.max_mark_age_slots = ringside_perps::TWAP_WINDOW_SLOTS - 1;
-        assert!(validate_params(&p).is_err());
-        p.max_mark_age_slots = ringside_perps::TWAP_WINDOW_SLOTS;
-        validate_params(&p).unwrap();
+        for age in [1, ringside_perps::TWAP_WINDOW_SLOTS - 1, ringside_perps::TWAP_WINDOW_SLOTS, 100_000] {
+            p.max_mark_age_slots = age;
+            assert_eq!(validate_params(&p).unwrap_err(), error!(ZkError::PriceSourceDisabled));
+        }
+    }
+
+    #[test]
+    fn mark_move_is_bounded_per_slot_and_per_update() {
+        let old: u128 = 1_000_000;
+        let ok = |new: u128, slots: u64| check_mark_move(old, 100, new, 100 + slots).is_ok();
+        // the first mark is free
+        assert!(check_mark_move(0, 0, 1, 1).is_ok());
+        assert!(check_mark_move(0, 0, (1u128 << 96) - 1, 1).is_ok());
+        // 1% after 1 slot passes, 5% after 1 slot fails, a 20% move after 20 slots passes, 21% fails
+        assert!(ok(1_010_000, 1) && !ok(1_010_001, 1));
+        assert!(!ok(1_050_000, 1));
+        assert!(ok(1_200_000, 20) && !ok(1_210_000, 20));
+        // downward is the same: -1% after 1 slot, -20% after 20 slots, not -21%, not -5% after 1 slot
+        assert!(ok(990_000, 1) && !ok(989_999, 1));
+        assert!(ok(800_000, 20) && !ok(790_000, 20));
+        assert!(!ok(950_000, 1));
+        // the per-update cap holds however long it has been
+        assert!(ok(1_200_000, 1_000_000) && !ok(1_200_001, 1_000_000));
+        // the same slot allows NO change (not even 1 unit); an unchanged value is accepted
+        assert!(!ok(1_000_001, 0) && !ok(999_999, 0) && !ok(1_010_000, 0));
+        assert!(ok(1_000_000, 0));
+        // a clock behind the stored slot is the same as zero elapsed
+        assert!(check_mark_move(old, 500, 1_000_001, 100).is_err() && check_mark_move(old, 500, old, 100).is_ok());
+        // tiny marks: one unit per elapsed slot, never frozen, still nothing in the same slot
+        assert!(check_mark_move(3, 0, 4, 1).is_ok() && check_mark_move(3, 0, 2, 1).is_ok());
+        assert!(check_mark_move(3, 0, 5, 1).is_err());
+        assert!(check_mark_move(3, 0, 4, 0).is_err());
+        assert!(check_mark_move(5, 0, 6, 1).is_ok() && check_mark_move(5, 0, 7, 1).is_err());
+        // extreme values do not overflow
+        let top = (1u128 << 96) - 1;
+        assert!(check_mark_move(top, 0, 1, u64::MAX).is_err());
+        assert!(check_mark_move(top, 0, top - top / 5, u64::MAX).is_ok());
+        assert_eq!(check_mark_move(old, 0, 2_000_000, 1).unwrap_err(), error!(ZkError::MarkMoveTooLarge));
     }
 
     #[test]
