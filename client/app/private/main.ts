@@ -17,7 +17,8 @@ import { initialState, marketIdsToRead, marketListed, openPreview, positionView,
 import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
 import { friendlyError, priceErrorCodes, priceUnavailableCodes } from "../../src/zk/page/errors";
-import { createSocialApi, initialSocial, parseShareTarget, reduceSocial, type ReceivedShare, type SocialEvent, type SocialState } from "../../src/zk/page/social";
+import { createSocialApi, createViewKeyPublisher, initialSocial, parseShareTarget, reduceSocial, type ReceivedShare, type SocialEvent, type SocialState } from "../../src/zk/page/social";
+import { resolveDomain } from "../../src/zk/page/domain";
 import { endpointGuard, fallbackMarkets, listUpdate, loadMarketsInfo, marketOwnerOk, resolveMarketId } from "../../src/zk/page/markets";
 import { pageMark, pagePriceSource, priceAccounts, priceRemaining, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
@@ -56,6 +57,12 @@ if (faucetResolved.error) console.error(faucetResolved.error);
 const fallback = fallbackMarkets(cfg.market, coin);
 if (cfg.market && !fallback.length) missing.push("VITE_ZK_MARKET");
 if (!cfg.market && !socialBase) missing.push("VITE_ZK_MARKET");
+// The domain the unlock text and the view-key text name. Pinned at build time for production (VITE_RINGSIDE_DOMAIN, see docs/zk-devnet.md): it must never
+// change while positions are open, because the keys come from a signature over it. Unset (dev only): this page's own host.
+// @ts-ignore Vite replaces this literal expression at build time
+const pinnedDomain = ((import.meta.env.VITE_RINGSIDE_DOMAIN ?? "") as string).trim();
+const siteDomain = resolveDomain(pinnedDomain, location.host);
+const RINGSIDE_DOMAIN_ERROR = `This page is served from ${location.host}, not ${siteDomain.domain}, so it will not sign anything. Open it at https://${siteDomain.domain}.`;
 const configured = missing.length === 0 && programId !== null;
 
 let state: State = initialState({ ok: configured, missing: [...new Set(missing)], markets: fallback });
@@ -448,25 +455,24 @@ async function doReveal(account: string) {
 // The box is sealed here, on this device, to the viewer's published view key; only the box reaches the social service. Boxes shared with this
 // wallet are opened here with its own view key and kept in memory only.
 const isAddress = (a: string) => { try { return new PublicKey(a).toBytes().length === 32; } catch { return false; } };
-let viewKeyPublished = false;
+// Publishes the signed view key at most once per sign-in (a decline is not retried by the timers); the "Set up private viewing" button tries again.
+const viewKeys = createViewKeyPublisher(socialApi);
+const viewCtx = () => ({ domain: siteDomain.domain, programId: programId!.toBase58(), cluster: CLUSTER, wallet: external!.owner.toBase58() });
+async function setupViewing(manual: boolean) {
+  if (!keys || !external || !socialApi.signedIn) return;
+  if (!siteDomain.ok) { sdispatch({ type: "viewing", status: "failed", error: RINGSIDE_DOMAIN_ERROR }); return; }
+  const before = viewKeys.status;
+  const st = await viewKeys.ensure(viewPublicKey(keys.viewSecret), viewCtx(), manual);
+  if (st !== before || manual) sdispatch({ type: "viewing", status: st, error: viewKeys.error });
+}
 async function syncSharing() {
   if (!keys || !external || !socialApi.signedIn) return;
   try {
     const me = external.owner;
-    const vctx = { programId: programId!.toBase58(), cluster: CLUSTER };
     const mine = viewPublicKey(keys.viewSecret);
-    if (!viewKeyPublished) {
-      // Published with the wallet's signature over it (OC-02). A key the service already holds for this wallet, signed and equal, is not re-signed.
-      const held = await socialApi.viewKeyOf(me.toBase58(), vctx).catch(() => null);
-      if (!held || !sameSignature(held.key, mine)) await socialApi.publishViewKey(mine, { ...vctx, wallet: me.toBase58() });
-      viewKeyPublished = true;
-    }
+    await setupViewing(false); // signed with the wallet (OC-02); at most one wallet prompt per sign-in
     sdispatch({ type: "my-fingerprint", fingerprint: viewKeyFingerprint(mine) });
-    const { received, given: givenRaw } = await socialApi.shares();
-    // Fingerprints of the keys this wallet's shares went to (best effort: a viewer whose key does not verify shows none).
-    const prints = new Map<string, string | undefined>();
-    for (const v of new Set(givenRaw.map((g) => g.viewer))) prints.set(v, (await socialApi.viewKeyOf(v, vctx).catch(() => null))?.fingerprint);
-    const given = givenRaw.map((g) => ({ ...g, ...(prints.get(g.viewer) ? { fingerprint: prints.get(g.viewer) } : {}) }));
+    const { received, given } = await socialApi.shares();
     const opened: ReceivedShare[] = received.flatMap((r) => {
       let acct: PublicKey;
       try { acct = new PublicKey(r.account); } catch { return []; }
@@ -488,7 +494,7 @@ async function doShare(account: string, viewerInput: string) {
   try {
     if (!(await socialSignIn())) { sdispatch({ type: "busy", label: null }); return; }
     // The viewer's key must carry the viewer's own wallet signature (OC-02); a key the service substituted fails here, before anything is sealed.
-    const viewer = await socialApi.viewKeyOf(t.viewer, { programId: programId!.toBase58(), cluster: CLUSTER });
+    const viewer = await socialApi.viewKeyOf(t.viewer, { domain: siteDomain.domain, programId: programId!.toBase58(), cluster: CLUSTER });
     if (!viewer) { sdispatch({ type: "error", message: COPY.shareNoViewKey }); return; }
     const box = sealShare(new PublicKey(account), new PublicKey(t.viewer), viewer.key, { side: pos.side, N: pos.N, tierIndex: pos.tierIndex, widthBps: pos.widthBps });
     await socialApi.share(account, t.viewer, box);
@@ -577,15 +583,19 @@ async function connect() {
     external = { wallet: w, account, owner: new PublicKey(account.publicKey) };
     walletLabel = w.name;
     dispatch({ type: "connected", address: account.address });
+    if (!siteDomain.ok) dispatch({ type: "error", message: RINGSIDE_DOMAIN_ERROR });
   } catch (e) { dispatch({ type: "disconnect" }); dispatch({ type: "error", message: msg(e) }); }
 }
 
 async function signIn() {
   if (!external || !programId || !state.markets.length) return; // the Sign in button waits for the market list too
+  if (!siteDomain.ok) { dispatch({ type: "error", message: RINGSIDE_DOMAIN_ERROR }); return; } // nothing is asked of the wallet on another site
+  keysV1 = null; // a new sign-in starts with v2 only; v1 comes back only through the recover button
+  viewKeys.reset(); sdispatch({ type: "viewing", status: "unknown", error: null });
   dispatch({ type: "signing" });
   try {
     const f = external.wallet.features["solana:signMessage"];
-    const message = signInMessageV2(programId, CLUSTER, location.host, external.account.address);
+    const message = signInMessageV2(programId, CLUSTER, siteDomain.domain, external.account.address);
     const [{ signature }] = await f.signMessage({ account: external.account, message });
     // Keys come from this signature, so it must be the same every time. A wallet with randomised signing would give new keys at every sign-in and lock the
     // user out of their own collateral: ask twice, and refuse before anything is opened if the two differ.
@@ -604,6 +614,7 @@ async function signIn() {
  */
 async function recoverV1() {
   if (!external || !programId || !keys || state.step !== "ready" || state.v1 || state.busy) return;
+  if (!siteDomain.ok) { dispatch({ type: "error", message: RINGSIDE_DOMAIN_ERROR }); return; } // the older text names no site, so never off the pinned one
   dispatch({ type: "busy", label: "Recovering earlier positions" });
   try {
     const f = external.wallet.features["solana:signMessage"];
@@ -627,7 +638,7 @@ function selectMarket(id: number) {
 }
 
 function disconnect() {
-  external = null; keys = null; keysV1 = null; program = null; connection = null; walletLabel = ""; viewKeyPublished = false;
+  external = null; keys = null; keysV1 = null; program = null; connection = null; walletLabel = ""; viewKeys.reset();
   commitmentOk.clear(); fileCache.clear(); tried.clear();
   socialApi.signOut(); social = reduceSocial(social, { type: "reset" });
   void terminateProver();
@@ -640,6 +651,8 @@ const handlers = {
   signIn: () => void signIn(),
   /** Only ever called from the recover button's own click. */
   recoverV1: () => void recoverV1(),
+  /** Only from the "Set up private viewing" button. */
+  setupViewing: () => void setupViewing(true),
   form: (patch: Partial<State["form"]>) => dispatch({ type: "form", patch }),
   open: () => void doOpen(),
   askConfirm: (kind: ConfirmKind, a: string) => dispatch({ type: "ask-confirm", kind, account: a }),

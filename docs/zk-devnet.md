@@ -179,12 +179,14 @@ The page is built only with `VITE_ZK_PILOT=1`; without it `private.html` is not 
 ```bash
 cd client
 npm run zk:artifacts       # copies wasm + zkeys from zk/build to app/public/zk (the DEV keys of step 3)
-VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet \
+VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_RINGSIDE_DOMAIN=app.ringsideperps.com \
 VITE_ZK_PROGRAM_ID=$ID VITE_ZK_RPC=https://api.devnet.solana.com VITE_ZK_MARKET=1 VITE_ZK_AUTHORITY=<AUTHORITY_PUBKEY> npx vite build
 rsync -a dist-app/private.html dist-app/zk dist-app/assets root@<droplet>:/opt/ringside/zk-pilot/
 ```
 
 The `VITE_*` values are inlined into the built files under `assets/` at build time, so the copy on the droplet carries whatever the laptop's shell and `client/.env` had when you built: check them first (`VITE_ZK_PROGRAM_ID`, `VITE_ZK_RPC`, `VITE_ZK_MARKET`, `VITE_ZK_AUTHORITY`, and that `VITE_ZK_SOCIAL` is what you want), and rebuild if you change one. `VITE_ZK_AUTHORITY` is the pilot authority's public key (`solana-keygen pubkey ~/zk-devnet/authority.json`): with it set, the page opens new positions only on markets that key runs, and shows "not run by Ringside's key" on any other (existing positions there can still be refreshed, closed and settled). It is optional, but leave it out only for a local test. `VITE_ZK_RPC` is public (it is in the browser bundle): use the public devnet RPC or a key restricted to your domain. If it is not `api.devnet.solana.com`, set `ZK_CONNECT_SRC` in `zk.env` to its https and wss origins and `docker compose up -d caddy`. Then compare the zkeys: `sha256sum /opt/ringside/zk-pilot/zk/*_final.zkey` against `zkeys.sha256`.
+
+`VITE_RINGSIDE_DOMAIN` pins the website name that the unlock message and the view-key message carry (wallets show it and warn when it does not match the page). **It must never change while any position is open:** the position keys come from a signature over that text, so a different domain gives different keys and locks you out of those positions. Set it to the production host, and make sure it equals the social service's `SOCIAL_DOMAIN`, and that `ZK_CLUSTER` there (default `devnet`; only `devnet` or `mainnet` are accepted) matches the page's cluster. Without it the page falls back to its own host, for local development only. If the page is served from a host other than the pinned one, it shows a warning and signs nothing.
 
 Caddy serves `/private` from `/opt/ringside/zk-pilot` (mounted at `/srv/zk-pilot`) only when `private.html` exists there; nothing needs a restart, and until then every path answers exactly as before. The page gets its own CSP (WebAssembly, workers, the RPC origin).
 
@@ -385,7 +387,7 @@ cd /opt/ringside/ringside/deploy && docker compose up -d --build social
 **[laptop]** build the page, as in step 8 (the `VITE_*` values are baked in; add `VITE_ZK_FAUCET=off` only if you want no faucet card; the page reads its market list from `/social/zk/markets`, and `VITE_ZK_MARKET=1` is only the fallback):
 
 ```bash
-cd ~/ringside-zk/client && npm run zk:artifacts && VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_ZK_PROGRAM_ID=<ID> VITE_ZK_RPC=https://api.devnet.solana.com VITE_ZK_MARKET=1 VITE_ZK_AUTHORITY=<AUTHORITY_PUBKEY> npx vite build
+cd ~/ringside-zk/client && npm run zk:artifacts && VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_RINGSIDE_DOMAIN=app.ringsideperps.com VITE_ZK_PROGRAM_ID=<ID> VITE_ZK_RPC=https://api.devnet.solana.com VITE_ZK_MARKET=1 VITE_ZK_AUTHORITY=<AUTHORITY_PUBKEY> npx vite build
 ```
 
 **[laptop]** copy it to the droplet:

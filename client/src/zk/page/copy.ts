@@ -37,6 +37,8 @@ export const COPY = {
   recoverV1Warning: "Only do this on app.ringsideperps.com",
   recoverV1Body: "Earlier positions were locked with an older unlock message that does not name a website. A site that gets this older signature can read those positions. Signing it here only reads them back: new positions always use the new unlock.",
   recoverV1Button: "Recover positions opened before 16 Dec",
+  viewingButton: "Set up private viewing",
+  viewingFailed: "Private viewing could not be set up. Use the button to try again.",
   viewKeyFingerprint: "View key fingerprint",
   viewKeyFingerprintNote: "Compare this with the other person out of band (a message or a call) to be sure you share with the right key.",
   shareNoViewKey: "That wallet has not set up private viewing yet. Ask its owner to open this page and unlock their private positions once, then share again.",

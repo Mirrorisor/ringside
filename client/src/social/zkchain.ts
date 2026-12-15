@@ -94,6 +94,10 @@ export async function startZk(env: NodeJS.ProcessEnv, warn: (line: string) => vo
   try {
     const rpcUrl = (env.ZK_RPC_URL ?? "").trim(), programId = (env.ZK_PROGRAM_ID ?? "").trim();
     if (!rpcUrl || !programId) throw new Error("missing");
+    // The cluster named in the view-key text (ZK_CLUSTER: unset or blank is devnet, the pilot). Anything but devnet or mainnet disables /zk like any other bad config.
+    step = "cluster"; const clusterEnv = (env.ZK_CLUSTER ?? "").trim() || "devnet";
+    if (clusterEnv !== "devnet" && clusterEnv !== "mainnet") throw new Error("cluster");
+    const cluster: "devnet" | "mainnet" = clusterEnv;
     step = "markets"; const markets = parseZkMarkets(env.ZK_MARKETS);
     step = "program id"; new PublicKey(programId);
     step = "idl"; const idl = JSON.parse(readFileSync(env.ZK_IDL_PATH || "../target/idl/ringside_zk_perps.json", "utf8")) as object;
@@ -101,8 +105,6 @@ export async function startZk(env: NodeJS.ProcessEnv, warn: (line: string) => vo
     const info = await Promise.race([conn.getAccountInfo(new PublicKey(programId), "confirmed"), new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timeout")), PROBE_MS).unref())]);
     if (!info || !info.executable) throw new Error("program not found");
     step = "reader";
-    // The cluster named in the view-key text (ZK_CLUSTER, default devnet: the pilot). Must match what the page signs.
-    const cluster = (env.ZK_CLUSTER ?? "devnet").trim() === "mainnet" ? "mainnet" : "devnet";
     return { programId, cluster, fetchZkAccount: zkChainReader({ rpcUrl, programId, idl, connection: conn }), fetchZkMarket: zkMarketReader({ rpcUrl, programId, idl, connection: conn }), markets };
   } catch {
     warn(`[social] zk disabled: could not start the ZK routes (${step}); the rest of the service is unaffected`);

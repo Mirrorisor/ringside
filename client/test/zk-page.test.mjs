@@ -969,7 +969,7 @@ test("OC-03: the page signs the v1 text only inside recoverV1, which only the re
   assert.match(view, /h\("button", \{ disabled: !!s\.busy, onclick: hd\.recoverV1 \}, COPY\.recoverV1Button\)/);
   // Sign-in, connect, scan and poll never reach it; sign-in signs the v2 text with this page's own host and the connected wallet.
   for (const name of ["signIn", "connect", "scan", "poll", "syncSharing"]) assert.ok(!fn(name).includes("recoverV1") && !fn(name).includes("signInMessageV1"), name);
-  assert.match(fn("signIn"), /signInMessageV2\(programId, CLUSTER, location\.host, external\.account\.address\)/);
+  assert.match(fn("signIn"), /signInMessageV2\(programId, CLUSTER, siteDomain\.domain, external\.account\.address\)/);
   // Nothing else in the page names the v1 text: not the social client, the faucet or the view.
   for (const f of ["../src/zk/page/social.ts", "../src/zk/page/faucet.ts", "../app/private/view.ts", "../app/private/state.ts"]) {
     assert.ok(!/signInMessageV1|signInMessage\b/.test(readFileSync(new URL(f, import.meta.url), "utf8")), f);

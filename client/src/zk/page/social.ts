@@ -27,7 +27,17 @@ type Fetch = (url: string, init?: { method?: string; headers?: Record<string, st
 /** `domain` is the page's own `location.host`: the only domain a sign-in text may name. */
 export interface SocialApiOptions { base: string; domain: string; fetch?: Fetch; sign(message: string): Promise<Uint8Array> }
 /** What the view-key text names: the program, the cluster and the wallet whose key it is. */
-export interface ViewKeyContext { programId: string; cluster: "devnet" | "mainnet"; wallet: string }
+export interface ViewKeyContext { domain: string; programId: string; cluster: "devnet" | "mainnet"; wallet: string }
+/** What the social service says it checks view keys against (GET /zk/markets). */
+export interface ZkServerInfo { programId: string; cluster: string; domain: string }
+
+/** Null when the service's program, cluster and domain are the page's own; else the plain reason nothing should be signed. */
+export function viewKeyConfigProblem(info: ZkServerInfo | null, mine: { domain: string; programId: string; cluster: string }): string | null {
+  if (!info) return "Could not confirm the social service's settings, so nothing was signed. Try again in a moment.";
+  if (info.programId !== mine.programId || info.cluster !== mine.cluster || info.domain !== mine.domain)
+    return "The social service and this page are set up for a different program, network or website, so private viewing can't be set up. Nothing was signed.";
+  return null;
+}
 export interface RevealOpening { account: string; posSecret: bigint; side: 0 | 1; N: bigint; salt: bigint }
 
 const ISO = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z";
@@ -108,7 +118,11 @@ export function createSocialApi(o: SocialApiOptions) {
     async feed(coin: string): Promise<Feed> { return (await call("GET", `/zk/public?market=${encodeURIComponent(coin)}`, undefined, false)) as Feed; },
     /** Publishes this wallet's view key (the public half only) with the wallet's own signature over it, so a reader can check the server did not swap it. */
     async publishViewKey(viewKey: Uint8Array, v: ViewKeyContext): Promise<void> {
-      const signature = await o.sign(viewKeyMessage(v.programId, v.cluster, v.wallet, viewKey));
+      // Before any wallet prompt: the service must expect this page's own program, cluster and domain, else its check would fail every time.
+      const info = (await call("GET", "/zk/markets", undefined, false).catch(() => null)) as Partial<ZkServerInfo> | null;
+      const problem = viewKeyConfigProblem(info && typeof info.programId === "string" && typeof info.cluster === "string" && typeof info.domain === "string" ? (info as ZkServerInfo) : null, v);
+      if (problem) throw new SocialError(0, "view_key_config", problem);
+      const signature = await o.sign(viewKeyMessage(v.domain, v.programId, v.cluster, v.wallet, viewKey));
       await call("POST", "/zk/viewkey", { viewKey: b64(viewKey), signature: b64(signature) });
     },
     /**
@@ -122,7 +136,7 @@ export function createSocialApi(o: SocialApiOptions) {
       if (!k || k.length !== 32) return null;
       const sig = typeof r.signature === "string" ? unb64(r.signature) : null;
       if (!sig) return null; // unsigned: treated as missing
-      if (!verifyViewKey({ programId: v.programId, cluster: v.cluster, wallet, viewKey: k, signature: sig }))
+      if (!verifyViewKey({ domain: v.domain, programId: v.programId, cluster: v.cluster, wallet, viewKey: k, signature: sig }))
         throw new SocialError(0, "bad_view_key", "That wallet's view key could not be verified, so nothing was shared. Ask them to sign in again.");
       return { key: k, fingerprint: viewKeyFingerprint(k) };
     },
@@ -147,6 +161,41 @@ export function createSocialApi(o: SocialApiOptions) {
 }
 export type SocialApi = ReturnType<typeof createSocialApi>;
 
+/**
+ * Publishes this wallet's view key at most once per sign-in unless the user asks again (the "Set up private viewing" button): a declined or failed
+ * attempt is never retried by the page's timers, so the wallet is not prompted every poll. `reset()` on sign-in and disconnect.
+ */
+export function createViewKeyPublisher(api: Pick<SocialApi, "viewKeyOf" | "publishViewKey">) {
+  let attempted = false;
+  let status: "unknown" | "ready" | "failed" = "unknown";
+  let error: string | null = null;
+  return {
+    get status() { return status; },
+    get error() { return error; },
+    reset() { attempted = false; status = "unknown"; error = null; },
+    /** `manual` is true only for the user's own button. Returns the status after this call; prompts the wallet at most once per call that attempts. */
+    async ensure(mine: Uint8Array, ctx: ViewKeyContext, manual = false): Promise<"unknown" | "ready" | "failed"> {
+      if (status === "ready") return status;
+      if (attempted && !manual) return status;
+      attempted = true;
+      try {
+        // A signed key the service already holds for this wallet, equal to ours, needs no new signature.
+        const held = await api.viewKeyOf(ctx.wallet, ctx).catch(() => null);
+        if (!held || held.key.length !== mine.length || held.key.some((b, i) => b !== mine[i])) await api.publishViewKey(mine, ctx);
+        status = "ready"; error = null;
+      } catch (e) {
+        status = "failed";
+        const code = (e as SocialError)?.code;
+        error = code === "invalid_view_key_signature"
+          ? "The social service did not accept the view key's signature (it may be set up for a different network or website). Private viewing is off for now."
+          : code === "view_key_config" ? (e as Error).message
+          : "Private viewing could not be set up (the signature was declined or the service did not answer). Use the button to try again.";
+      }
+      return status;
+    },
+  };
+}
+
 // ---- state ----------------------------------------------------------------------------------------------------------------
 export interface SocialState {
   /** none: no social session yet; signing: waiting for the wallet; ready. */
@@ -167,6 +216,9 @@ export interface SocialState {
   given: GivenShare[];
   /** Fingerprint of this wallet's own published view key (to read out to someone who shares with it). */
   myFingerprint: string | null;
+  /** Private viewing (the signed view key): unknown until tried; failed shows the reason and a retry button. */
+  viewing: "unknown" | "ready" | "failed";
+  viewingError: string | null;
 }
 export type SocialEvent =
   | { type: "session"; session: SocialState["session"] }
@@ -183,10 +235,11 @@ export type SocialEvent =
   | { type: "shares"; received: ReceivedShare[]; given: GivenShare[] }
   | { type: "shared"; account: string; viewer: string; at: number; fingerprint?: string }
   | { type: "my-fingerprint"; fingerprint: string | null }
+  | { type: "viewing"; status: "unknown" | "ready" | "failed"; error: string | null }
   | { type: "unshared"; account: string }
   | { type: "reset" };
 
-export const initialSocial = (): SocialState => ({ session: "none", showPnl: false, feed: null, confirm: null, revealed: [], busy: null, notice: null, error: null, shareAsk: null, received: null, given: [], myFingerprint: null });
+export const initialSocial = (): SocialState => ({ session: "none", showPnl: false, feed: null, confirm: null, revealed: [], busy: null, notice: null, error: null, shareAsk: null, received: null, given: [], myFingerprint: null, viewing: "unknown", viewingError: null });
 
 export function reduceSocial(s: SocialState, e: SocialEvent): SocialState {
   switch (e.type) {
@@ -201,8 +254,10 @@ export function reduceSocial(s: SocialState, e: SocialEvent): SocialState {
     case "error": return { ...s, busy: null, error: e.message };
     case "ask-share": return { ...s, shareAsk: e.account, notice: null, error: null };
     case "cancel-share": return { ...s, shareAsk: null };
+    case "viewing": return { ...s, viewing: e.status, viewingError: e.error };
     case "my-fingerprint": return { ...s, myFingerprint: e.fingerprint };
-    case "shares": return { ...s, received: e.received, given: e.given };
+    // The fingerprint is of the key a box was sealed to, known only from the share made in this session: a refresh keeps it, it is never re-read from the server.
+    case "shares": return { ...s, received: e.received, given: e.given.map((g) => { const k = s.given.find((x) => x.account === g.account && x.viewer === g.viewer)?.fingerprint; return k ? { ...g, fingerprint: k } : g; }) };
     case "shared": return { ...s, shareAsk: null, busy: null, given: [{ account: e.account, viewer: e.viewer, sharedAt: e.at, ...(e.fingerprint ? { fingerprint: e.fingerprint } : {}) }, ...s.given.filter((g) => g.account !== e.account)], notice: "Shared. That wallet can now see this position's side and size." };
     case "unshared": return { ...s, busy: null, given: s.given.filter((g) => g.account !== e.account), notice: "Stopped sharing. That wallet will not get this position again, but it may have kept what it already saw." };
     case "reset": return { ...initialSocial(), feed: s.feed };

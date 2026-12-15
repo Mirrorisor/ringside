@@ -24,6 +24,8 @@ export interface Handlers {
   signIn(): void;
   /** Only ever called from the recover button's own click: the one place the older (v1) unlock text is signed. */
   recoverV1(): void;
+  /** Only from the "Set up private viewing" button: the one place a declined view-key signature is asked for again. */
+  setupViewing(): void;
   form(patch: Partial<State["form"]>): void;
   open(): void;
   /** Opens an in-page confirmation. Nothing is sent until the confirm button calls `close` or `settle`. */
@@ -339,7 +341,7 @@ function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialVi
   const mine = myPublic(st, s.address);
   const focusIn = (id: string) => { const a = document.activeElement; return !!(a && section(id, root).contains(a) && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT")); };
 
-  put("social", JSON.stringify([soc.enabled, ready, st.session, st.showPnl, st.busy, st.notice, st.error]), () => {
+  put("social", JSON.stringify([soc.enabled, ready, st.session, st.showPnl, st.busy, st.notice, st.error, st.viewing, st.viewingError]), () => {
     if (!soc.enabled) return [h("section", { class: "card" }, h("h2", null, "Public positions"), h("p", { class: "muted" }, COPY.socialNotConfigured))];
     if (!ready) return [];
     const kids: Child[] = [h("h2", null, "Public positions"), h("p", { class: "muted" }, COPY.socialNote)];
@@ -347,6 +349,9 @@ function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialVi
     else kids.push(
       h("label", { class: "check" }, h("input", { type: "checkbox", id: "showpnl", checked: st.showPnl, onchange: (ev: Event) => hd.setShowPnl((ev.target as HTMLInputElement).checked) }), COPY.pnlToggle),
       h("p", { class: "muted" }, COPY.pnlToggleHelp));
+    // The signed view key could not be set up (declined, or the service is set up differently): said plainly, retried only by this button.
+    if (st.session === "ready" && st.viewing === "failed") kids.push(h("p", { class: "err", role: "alert" }, st.viewingError ?? COPY.viewingFailed),
+      h("button", { disabled: !!st.busy, onclick: hd.setupViewing }, COPY.viewingButton));
     if (st.busy) kids.push(h("p", { role: "status" }, h("b", null, st.busy)));
     if (st.notice) kids.push(h("p", { role: "status" }, st.notice));
     if (st.error) kids.push(h("p", { class: "err", role: "alert" }, st.error));

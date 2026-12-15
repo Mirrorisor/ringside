@@ -48,7 +48,7 @@ async function setup(opts = {}) {
   const server = createSocialServer({
     store, secret: SECRET, domain: DOMAIN, now: () => clock,
     ipRateLimit: false, authRateLimit: false, userRateLimit: false,
-    zk: opts.noZk ? undefined : { programId: VK_PROGRAM, cluster: VK_CLUSTER, fetchZkMarket: opts.fetchZkMarket, markets: opts.markets ?? new Map([["MarketKey1", "SOL"]]), fetchZkAccount: async (a) => { fetchLog.push(a); if (opts.fetchThrows) throw new Error("rpc exploded"); return chain.get(a) ?? null; } },
+    zk: opts.noZk ? undefined : { programId: opts.programId ?? VK_PROGRAM, cluster: VK_CLUSTER, fetchZkMarket: opts.fetchZkMarket, markets: opts.markets ?? new Map([["MarketKey1", "SOL"]]), fetchZkAccount: async (a) => { fetchLog.push(a); if (opts.fetchThrows) throw new Error("rpc exploded"); return chain.get(a) ?? null; } },
     ...opts.server,
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -545,7 +545,7 @@ test("zkChainReader decodes a ZkAccount and its market, and refuses accounts the
 });
 
 // ---- pilot page: social client and state ----
-import { createSocialApi, reduceSocial, initialSocial, isPublic, myPublic, parseThesisForm, isSocialSignIn } from "../dist/zk/page/social.js";
+import { createViewKeyPublisher, viewKeyConfigProblem, SocialError, sharedFingerprint, createSocialApi, reduceSocial, initialSocial, isPublic, myPublic, parseThesisForm, isSocialSignIn } from "../dist/zk/page/social.js";
 import { buildMessage as serverSignInMessage, newNonce } from "../dist/social/siws.js";
 import { signInMessage as privateKeysMessage, signInMessageV2 } from "../dist/zk/keys.js";
 const signInFor = (wallet, domain = "app.ringside.test") => serverSignInMessage({ domain, wallet, nonce: newNonce(), issuedAt: Date.UTC(2026, 11, 11), expiresAt: Date.UTC(2026, 11, 11, 0, 5) });
@@ -916,6 +916,7 @@ test("page: a thesis cites a public position or is backed by a private one, not 
 // ---- private sharing: one chosen wallet can see a position ----
 import { sealShare, openShare, viewPublicKey, SHARE_BOX_LEN } from "../dist/zk/share.js";
 import { deriveKeys } from "../dist/zk/keys.js";
+import { resolveDomain } from "../dist/zk/page/domain.js";
 import { viewKeyMessage, verifyViewKey, viewKeyFingerprint } from "../dist/zk/viewkeymsg.js";
 import { parseShareTarget, sharedWith } from "../dist/zk/page/social.js";
 import { PublicKey as SharePk } from "@solana/web3.js";
@@ -924,7 +925,7 @@ const pkOf = (w) => new SharePk(w);
 const b64 = (u) => Buffer.from(u).toString("base64");
 const viewKeysFor = async (n) => (await deriveKeys(new Uint8Array(64).fill(n))).viewSecret;
 /** The body a wallet posts to publish `vkPub`: the key and its own signature over the view-key text (OC-02). */
-const vkBody = (user, vkPub, o = {}) => ({ viewKey: b64(vkPub), signature: b64(user.signMsg(viewKeyMessage(VK_PROGRAM, o.cluster ?? VK_CLUSTER, o.wallet ?? user.wallet, vkPub))) });
+const vkBody = (user, vkPub, o = {}) => ({ viewKey: b64(vkPub), signature: b64(user.signMsg(viewKeyMessage(o.domain ?? DOMAIN, VK_PROGRAM, o.cluster ?? VK_CLUSTER, o.wallet ?? user.wallet, vkPub))) });
 
 test("share box: only the chosen wallet's view key opens it, and only for that account and that wallet", async () => {
   const account = pkOf(newAccount()), viewer = pkOf(newUser().wallet), other = pkOf(newUser().wallet);
@@ -1063,7 +1064,8 @@ test("page client: sharing sends only the sealed box, never the position", async
   };
   const api = createSocialApi({ base: "http://social.test", domain: "app.ringside.test", fetch: fakeFetch, sign: async () => new Uint8Array(64).fill(7) });
   await api.signIn("OwnerW");
-  assert.deepEqual(await api.viewKeyOf(viewerU.wallet, { programId: VK_PROGRAM, cluster: VK_CLUSTER }), { key: vk, fingerprint: viewKeyFingerprint(vk) });
+  assert.deepEqual(await api.viewKeyOf(viewerU.wallet, { domain: DOMAIN, programId: VK_PROGRAM, cluster: VK_CLUSTER }), { key: vk, fingerprint: viewKeyFingerprint(vk) });
+  assert.equal(viewKeyFingerprint(vk).length, 16);
   const box = new Uint8Array(96).fill(9);
   await api.share("A", "V", box);
   assert.deepEqual(JSON.parse(sent.at(-1).body), { account: "A", viewer: "V", box: b64(box) });
@@ -1084,10 +1086,10 @@ test("OC-02: a valid signed view key is accepted and returned with its signature
     assert.equal((await s.call("POST", "/zk/viewkey", { token: viewer.token, body })).status, 200);
     const got = (await s.call("GET", `/zk/viewkey?wallet=${viewer.wallet}`, { token: reader.token })).json;
     assert.deepEqual(got, { wallet: viewer.wallet, viewKey: body.viewKey, signature: body.signature });
-    assert.ok(verifyViewKey({ programId: VK_PROGRAM, cluster: VK_CLUSTER, wallet: viewer.wallet, viewKey: pub, signature: Buffer.from(got.signature, "base64") }));
+    assert.ok(verifyViewKey({ domain: DOMAIN, programId: VK_PROGRAM, cluster: VK_CLUSTER, wallet: viewer.wallet, viewKey: pub, signature: Buffer.from(got.signature, "base64") }));
     const { createHash } = await import("node:crypto");
-    assert.equal(viewKeyFingerprint(pub), createHash("sha256").update(pub).digest("hex").slice(0, 8));
-    assert.match(viewKeyFingerprint(pub), /^[0-9a-f]{8}$/);
+    assert.equal(viewKeyFingerprint(pub), createHash("sha256").update(pub).digest("hex").slice(0, 16));
+    assert.match(viewKeyFingerprint(pub), /^[0-9a-f]{16}$/);
   } finally { s.close(); }
 });
 
@@ -1157,7 +1159,7 @@ test("OC-02: the store migration adds the signature column to an older database 
 test("OC-02: the sharer refuses a key the server substituted, before sealing; a valid signed key passes; an unsigned one is missing", async () => {
   const viewer = newUser(), attacker = newUser();
   const real = viewPublicKey(await viewKeysFor(31)), fake = viewPublicKey(await viewKeysFor(32));
-  const ctx = { programId: VK_PROGRAM, cluster: VK_CLUSTER };
+  const ctx = { domain: DOMAIN, programId: VK_PROGRAM, cluster: VK_CLUSTER };
   const mk = (reply) => createSocialApi({
     base: "http://social.test", domain: "app.ringside.test", sign: async () => new Uint8Array(64),
     fetch: async (url) => url.endsWith("/auth/nonce") ? { status: 200, json: async () => ({ message: signInFor("OwnerW") }) }
@@ -1186,21 +1188,204 @@ test("OC-02: the sharer refuses a key the server substituted, before sealing; a 
   assert.equal(await a.viewKeyOf(viewer.wallet, ctx), null);
 });
 
-test("OC-02: publishing signs the exact view-key text with the wallet and posts the key with that signature", async () => {
+const MARKETS_REPLY = { markets: [], programId: VK_PROGRAM, cluster: VK_CLUSTER, domain: DOMAIN };
+const publishApi = (user, signed, sent, marketsReply = MARKETS_REPLY, signFn) => createSocialApi({
+  base: "http://social.test", domain: DOMAIN, sign: async (m) => { signed.push(m); return signFn ? signFn(m) : user.signMsg(m); },
+  fetch: async (url, init) => {
+    sent.push({ url, method: init?.method, body: init?.body });
+    if (url.endsWith("/auth/nonce")) return { status: 200, json: async () => ({ message: signInFor("OwnerW", DOMAIN) }) };
+    if (url.endsWith("/zk/markets")) return { status: 200, json: async () => marketsReply };
+    return { status: 200, json: async () => ({ token: "t", ok: true }) };
+  },
+});
+
+test("OC-02/M3: publishing signs the exact view-key text (with its domain line) and posts the key with that signature", async () => {
   const user = newUser();
   const pub = viewPublicKey(await viewKeysFor(33));
   const signed = [], sent = [];
-  const api = createSocialApi({
-    base: "http://social.test", domain: "app.ringside.test", sign: async (m) => { signed.push(m); return user.signMsg(m); },
-    fetch: async (url, init) => { sent.push({ url, body: init?.body }); return url.endsWith("/auth/nonce") ? { status: 200, json: async () => ({ message: signInFor("OwnerW") }) } : { status: 200, json: async () => ({ token: "t", ok: true }) }; },
-  });
+  const api = publishApi(user, signed, sent);
   await api.signIn("OwnerW");
   signed.length = 0;
-  await api.publishViewKey(pub, { programId: VK_PROGRAM, cluster: VK_CLUSTER, wallet: user.wallet });
+  await api.publishViewKey(pub, { domain: DOMAIN, programId: VK_PROGRAM, cluster: VK_CLUSTER, wallet: user.wallet });
   const hex = Buffer.from(pub).toString("hex");
-  assert.deepEqual(signed, [`Ringside view key v1\nprogram: ${VK_PROGRAM}\ncluster: ${VK_CLUSTER}\nwallet: ${user.wallet}\nkey: ${hex}`]);
+  assert.deepEqual(signed, [`Ringside view key v1\ndomain: ${DOMAIN}\nprogram: ${VK_PROGRAM}\ncluster: ${VK_CLUSTER}\nwallet: ${user.wallet}\nkey: ${hex}`]);
   const posted = JSON.parse(sent.at(-1).body);
   assert.deepEqual(posted, { viewKey: b64(pub), signature: b64(user.signMsg(signed[0])) });
+});
+
+test("M3: the view-key text is byte-exact for a fixed fixture", () => {
+  const key = Uint8Array.from({ length: 32 }, (_, i) => i);
+  assert.equal(
+    viewKeyMessage("app.ringsideperps.com", "11111111111111111111111111111111", "devnet", "Vote111111111111111111111111111111111111111", key),
+    "Ringside view key v1\ndomain: app.ringsideperps.com\nprogram: 11111111111111111111111111111111\ncluster: devnet\nwallet: Vote111111111111111111111111111111111111111\nkey: 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  );
+});
+
+test("M3: a view-key signature made for another site's domain is rejected by the server", async () => {
+  const s = await setup();
+  try {
+    const viewer = await s.login();
+    const pub = viewPublicKey(await viewKeysFor(41));
+    assert.equal(code(await s.call("POST", "/zk/viewkey", { token: viewer.token, body: vkBody(viewer, pub, { domain: "evil.example" }) })), "invalid_view_key_signature");
+    assert.equal((await s.call("POST", "/zk/viewkey", { token: viewer.token, body: vkBody(viewer, pub) })).status, 200);
+  } finally { s.close(); }
+});
+
+test("I1: GET /zk/markets tells the page which program, cluster and domain the service checks view keys against", async () => {
+  const s = await setup({ programId: "Vote111111111111111111111111111111111111111" });
+  try {
+    const j = (await s.call("GET", "/zk/markets")).json;
+    assert.equal(j.programId, "Vote111111111111111111111111111111111111111");
+    assert.equal(j.cluster, "devnet");
+    assert.equal(j.domain, DOMAIN);
+    assert.ok(Array.isArray(j.markets));
+  } finally { s.close(); }
+});
+
+test("I1: a program, cluster or domain mismatch is found before any wallet prompt", async () => {
+  const user = newUser();
+  const pub = viewPublicKey(await viewKeysFor(42));
+  const ctx = { domain: DOMAIN, programId: VK_PROGRAM, cluster: VK_CLUSTER, wallet: user.wallet };
+  for (const reply of [
+    { ...MARKETS_REPLY, cluster: "mainnet" },
+    { ...MARKETS_REPLY, programId: "Vote111111111111111111111111111111111111111" },
+    { ...MARKETS_REPLY, domain: "other.example" },
+    { markets: [] }, // an old service that does not say
+  ]) {
+    const signed = [], sent = [];
+    const api = publishApi(user, signed, sent, reply);
+    await api.signIn("OwnerW");
+    await assert.rejects(() => api.publishViewKey(pub, ctx), (e) => e.code === "view_key_config" && e.message.length > 20);
+    assert.equal(signed.length, 1, "only the social sign-in itself was signed; nothing for the view key");
+    assert.ok(!sent.some((x) => x.url.endsWith("/zk/viewkey")), "and nothing was posted");
+  }
+  assert.equal(viewKeyConfigProblem(MARKETS_REPLY, ctx), null);
+});
+
+test("I1: one declined prompt means exactly one prompt until the user acts; the button tries again", async () => {
+  const user = newUser();
+  const pub = viewPublicKey(await viewKeysFor(43));
+  const ctx = { domain: DOMAIN, programId: VK_PROGRAM, cluster: VK_CLUSTER, wallet: user.wallet };
+  let prompts = 0, decline = true;
+  const calls = [];
+  const api = {
+    viewKeyOf: async () => null,
+    publishViewKey: async () => { prompts++; if (decline) throw new SocialError(0, "wallet", "User rejected the request."); calls.push("ok"); },
+  };
+  const pub1 = createViewKeyPublisher(api);
+  assert.equal(await pub1.ensure(pub, ctx), "failed");
+  assert.equal(prompts, 1);
+  assert.match(pub1.error, /could not be set up/);
+  for (let i = 0; i < 10; i++) assert.equal(await pub1.ensure(pub, ctx), "failed"); // the 30 s timer firing again and again
+  assert.equal(prompts, 1, "no further prompt");
+  decline = false;
+  assert.equal(await pub1.ensure(pub, ctx, true), "ready", "the user's button");
+  assert.equal(prompts, 2);
+  assert.equal(await pub1.ensure(pub, ctx), "ready");
+  assert.equal(prompts, 2, "ready: nothing more to ask");
+  // A new sign-in is a new chance, once.
+  pub1.reset();
+  decline = true;
+  assert.equal(await pub1.ensure(pub, ctx), "failed");
+  assert.equal(await pub1.ensure(pub, ctx), "failed");
+  assert.equal(prompts, 3);
+  // A signed key the service already holds, equal to ours, is not re-signed.
+  const held = createViewKeyPublisher({ viewKeyOf: async () => ({ key: pub, fingerprint: "x" }), publishViewKey: async () => { throw new Error("must not sign"); } });
+  assert.equal(await held.ensure(pub, ctx), "ready");
+  // The server refusing the signature gives its own plain message.
+  const refused = createViewKeyPublisher({ viewKeyOf: async () => null, publishViewKey: async () => { throw new SocialError(400, "invalid_view_key_signature", "x"); } });
+  assert.equal(await refused.ensure(pub, ctx), "failed");
+  assert.match(refused.error, /did not accept the view key's signature/);
+});
+
+test("I1: the page publishes only through the once-per-sign-in publisher; the retry button is the only manual path", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.ok(!/socialApi\.publishViewKey\(/.test(main), "the page never calls publishViewKey directly");
+  assert.equal([...main.matchAll(/viewKeys\.ensure\(/g)].length, 1, "one call site");
+  assert.match(main, /viewKeys\.ensure\(viewPublicKey\(keys\.viewSecret\), viewCtx\(\), manual\)/);
+  assert.match(main, /await setupViewing\(false\)/, "the timer path is never manual");
+  assert.match(main, /setupViewing: \(\) => void setupViewing\(true\)/);
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  assert.equal([...view.matchAll(/hd\.setupViewing/g)].length, 1);
+  assert.match(view, /COPY\.viewingButton/);
+  assert.equal(COPY.viewingButton, "Set up private viewing");
+  // A new sign-in and a disconnect reset the publisher.
+  assert.ok(main.slice(main.indexOf("async function signIn("), main.indexOf("async function recoverV1")).includes("viewKeys.reset()"));
+  assert.ok(main.slice(main.indexOf("function disconnect()")).split("\n}\n")[0].includes("viewKeys.reset()"));
+});
+
+test("M4: the fingerprint is 16 hex of the key sealed to, kept across share-list refreshes, never re-read from the server", () => {
+  let st = reduceSocial(initialSocial(), { type: "shared", account: "A1", viewer: "V1", at: 1, fingerprint: "0123456789abcdef" });
+  assert.equal(sharedFingerprint(st, "A1"), "0123456789abcdef");
+  st = reduceSocial(st, { type: "shares", received: [], given: [{ account: "A1", viewer: "V1", sharedAt: 1 }, { account: "A2", viewer: "V1", sharedAt: 2 }] });
+  assert.equal(sharedFingerprint(st, "A1"), "0123456789abcdef", "kept");
+  assert.equal(sharedFingerprint(st, "A2"), null, "unknown (not shared in this session)");
+  st = reduceSocial(st, { type: "shares", received: [], given: [{ account: "A1", viewer: "V9", sharedAt: 3 }] });
+  assert.equal(sharedFingerprint(st, "A1"), null, "another viewer: the old fingerprint does not carry over");
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const sync = main.slice(main.indexOf("async function syncSharing("), main.indexOf("/** Called only by the share form's button"));
+  assert.ok(!sync.includes("viewKeyOf("), "syncSharing no longer reads other wallets' current keys");
+  assert.match(main, /fingerprint: viewer\.fingerprint/);
+});
+
+test("M6: the pinned domain is used when set; another host is refused; dev falls back to the page's host", () => {
+  assert.deepEqual(resolveDomain("app.ringsideperps.com", "app.ringsideperps.com"), { domain: "app.ringsideperps.com", ok: true });
+  assert.deepEqual(resolveDomain(" App.RingsidePerps.com ", "app.ringsideperps.com"), { domain: "app.ringsideperps.com", ok: true });
+  assert.deepEqual(resolveDomain("app.ringsideperps.com", "evil.example"), { domain: "app.ringsideperps.com", ok: false });
+  assert.deepEqual(resolveDomain("", "localhost:5173"), { domain: "localhost:5173", ok: true });
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.match(main, /import\.meta\.env\.VITE_RINGSIDE_DOMAIN/);
+  assert.match(main, /signInMessageV2\(programId, CLUSTER, siteDomain\.domain, external\.account\.address\)/);
+  assert.ok(!/location\.host,\s*external/.test(main));
+  const fn = (name) => { const a = main.indexOf(`async function ${name}(`); return main.slice(a, main.indexOf("\n}\n", a)); };
+  for (const name of ["signIn", "recoverV1"]) {
+    const b = fn(name);
+    assert.ok(b.indexOf("!siteDomain.ok") > 0 && b.indexOf("!siteDomain.ok") < b.indexOf("signMessage") || (b.indexOf("!siteDomain.ok") > 0 && b.indexOf("!siteDomain.ok") < b.indexOf("dispatch({ type: \"signing\" })")), name);
+  }
+  assert.ok(fn("setupViewing").indexOf("!siteDomain.ok") > 0 && fn("setupViewing").indexOf("!siteDomain.ok") < fn("setupViewing").indexOf("viewKeys.ensure"));
+  assert.match(main, /if \(!siteDomain\.ok\) dispatch\(\{ type: "error", message: RINGSIDE_DOMAIN_ERROR \}\)/, "a warning on connect");
+  const docs = readFileSync(new URL("../../docs/zk-devnet.md", import.meta.url), "utf8");
+  assert.equal([...docs.matchAll(/VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_RINGSIDE_DOMAIN=app\.ringsideperps\.com/g)].length, 2, "both build commands pin it");
+  assert.match(docs, /must never change while any position is open/);
+});
+
+test("M5: a new sign-in starts with no v1 keys", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const b = main.slice(main.indexOf("async function signIn("), main.indexOf("async function recoverV1"));
+  assert.ok(b.indexOf("keysV1 = null") > 0 && b.indexOf("keysV1 = null") < b.indexOf("signMessage"));
+});
+
+test("M7: view-key signatures are verified with zip215 off (strict RFC 8032 encodings)", () => {
+  const src = readFileSync(new URL("../src/zk/viewkeymsg.ts", import.meta.url), "utf8");
+  assert.match(src, /ed25519\.verify\([^;]*\{ zip215: false \}\)/);
+  const u = newUser();
+  const pub = viewPublicKey(Uint8Array.from({ length: 32 }, (_, i) => i + 1));
+  const sig = u.signMsg(viewKeyMessage(DOMAIN, VK_PROGRAM, VK_CLUSTER, u.wallet, pub));
+  const ok = { domain: DOMAIN, programId: VK_PROGRAM, cluster: VK_CLUSTER, wallet: u.wallet, viewKey: pub, signature: new Uint8Array(sig) };
+  assert.equal(verifyViewKey(ok), true);
+  assert.equal(verifyViewKey({ ...ok, domain: "evil.example" }), false);
+  // A signature with S replaced by S + L (a non-canonical encoding) is refused.
+  const L = 2n ** 252n + 27742317777372353535851937790883648493n;
+  const bad = Uint8Array.from(sig);
+  let S = 0n; for (let i = 31; i >= 0; i--) S = (S << 8n) | BigInt(bad[32 + i]);
+  S += L; for (let i = 0; i < 32; i++) { bad[32 + i] = Number(S & 0xffn); S >>= 8n; }
+  assert.equal(verifyViewKey({ ...ok, signature: bad }), false);
+});
+
+test("M2: an unknown ZK_CLUSTER (such as mainnet-beta) disables /zk with the one fixed warning, never falling back to devnet", async () => {
+  const kp = Keypair.generate().publicKey.toBase58(), mk = Keypair.generate().publicKey.toBase58();
+  const idlPath = new URL("../../target/idl/ringside_zk_perps.json", import.meta.url).pathname;
+  const env = { ZK_ENABLED: "1", ZK_RPC_URL: "https://rpc.example/?api-key=SECRETKEY", ZK_PROGRAM_ID: kp, ZK_MARKETS: `${mk}:sol`, ZK_IDL_PATH: idlPath };
+  const conn = { getAccountInfo: async () => ({ executable: true }) };
+  for (const bad of ["mainnet-beta", "Mainnet", "testnet", "main net"]) {
+    const warns = [];
+    assert.equal(await startZk({ ...env, ZK_CLUSTER: bad }, (l) => warns.push(l), conn), null, bad);
+    assert.equal(warns.length, 1);
+    assert.match(warns[0], /\(cluster\)/);
+    assert.ok(!warns[0].includes(bad) && !warns[0].includes("SECRETKEY"), "no env value in the log");
+  }
+  assert.equal((await startZk({ ...env, ZK_CLUSTER: "" }, () => {}, conn)).cluster, "devnet", "blank is the default");
+  assert.equal((await startZk({ ...env, ZK_CLUSTER: " mainnet " }, () => {}, conn)).cluster, "mainnet");
 });
 
 test("OC-02: the page shares only through the verified lookup and shows the fingerprint", () => {

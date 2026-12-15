@@ -160,7 +160,7 @@ export function createSocialServer(opts: SocialOptions): Server {
   const userRl = mk(opts.userRateLimit, { windowMs: 60_000, max: 120 });
   const paperWriteRl = mk(opts.paperWriteRateLimit, { windowMs: 60_000, max: 30 });
   const zkWriteRl = mk(opts.zkWriteRateLimit, { windowMs: 60_000, max: 30 });
-  const zk: ZkSocial | null = opts.zk ? createZkSocial({ programId: opts.zk.programId, cluster: opts.zk.cluster, store, fetchZkAccount: opts.zk.fetchZkAccount, fetchZkMarket: opts.zk.fetchZkMarket, markets: opts.zk.markets, now }) : null;
+  const zk: ZkSocial | null = opts.zk ? createZkSocial({ programId: opts.zk.programId, cluster: opts.zk.cluster, domain, store, fetchZkAccount: opts.zk.fetchZkAccount, fetchZkMarket: opts.zk.fetchZkMarket, markets: opts.zk.markets, now }) : null;
   const ipOf = (req: IncomingMessage) => {
     const xff = opts.trustProxy ? String(req.headers["x-forwarded-for"] ?? "").split(",").pop()!.trim() : "";
     return clientKey(xff || req.socket.remoteAddress || "unknown");
