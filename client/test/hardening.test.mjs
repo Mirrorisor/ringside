@@ -12,7 +12,7 @@ import { RespClient, RedisBudget } from "../dist/budget.js";
 
 // --- a tiny in-process Redis stand-in for the commands RedisBudget uses -------
 function fakeRedis({ password } = {}) {
-  const z = new Map(), kv = new Map();
+  const z = new Map(), kv = new Map(), log = { zadds: [], sets: [] };
   const enc = (v) => v === null ? "$-1\r\n" : typeof v === "number" ? `:${v}\r\n` : `$${Buffer.byteLength(v)}\r\n${v}\r\n`;
   const server = createServer((sock) => {
     let authed = !password, buf = Buffer.alloc(0);
@@ -26,17 +26,22 @@ function fakeRedis({ password } = {}) {
         const C = cmd.toUpperCase();
         if (C === "AUTH") { authed = a.at(-1) === password; sock.write(authed ? "+OK\r\n" : "-WRONGPASS\r\n"); continue; }
         if (!authed) { sock.write("-NOAUTH\r\n"); continue; }
-        if (C === "ZADD") { (z.get(a[0]) ?? z.set(a[0], new Map()).get(a[0])).set(a[2], Number(a[1])); sock.write(enc(1)); }
+        if (C === "ZADD") { log.zadds.push({ key: a[0], score: Number(a[1]), member: a[2] }); (z.get(a[0]) ?? z.set(a[0], new Map()).get(a[0])).set(a[2], Number(a[1])); sock.write(enc(1)); }
         else if (C === "ZREMRANGEBYSCORE") { const m = z.get(a[0]) ?? new Map(); let n = 0; for (const [k, s] of m) if (s <= Number(a[2])) { m.delete(k); n++; } sock.write(enc(n)); }
         else if (C === "ZCARD") sock.write(enc((z.get(a[0]) ?? new Map()).size));
         else if (C === "INCRBY") { const v = BigInt(kv.get(a[0]) ?? "0") + BigInt(a[1]); kv.set(a[0], String(v)); sock.write(enc(Number(v))); }
         else if (C === "GET") sock.write(enc(kv.get(a[0]) ?? null));
-        else if (C === "PEXPIRE") sock.write(enc(1));
+        else if (C === "PEXPIRE" || C === "PEXPIREAT") sock.write(enc(1));
+        else if (C === "SET") {
+          const nx = a.includes("NX"), px = a[a.indexOf("PX") + 1];
+          log.sets.push({ key: a[0], px: px === undefined ? undefined : Number(px) });
+          if (nx && kv.has(a[0])) sock.write(enc(null)); else { kv.set(a[0], a[1]); sock.write("+OK\r\n"); }
+        }
         else sock.write(`-ERR unknown ${C}\r\n`);
       }
     });
   });
-  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, url: `redis://:${password ?? ""}@127.0.0.1:${server.address().port}` })));
+  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, kv, log, url: `redis://:${password ?? ""}@127.0.0.1:${server.address().port}` })));
 }
 
 test("RESP parser handles split and nested replies", () => {
@@ -137,4 +142,42 @@ test("screening fails closed and caches answers", async () => {
   assert.equal(await down(["A"]), false, "service down → refuse");
   const weird = httpScreen("https://screen.test", undefined, async () => ({ ok: true, json: async () => ({ allowed: "yes" }) }));
   assert.equal(await weird(["A"]), false, "anything but allowed:true → refuse");
+});
+
+test("OC-05: the day's client-key salt is random, shared by instances, reused after a restart, new each day, and expires", async () => {
+  const { server, url, kv, log } = await fakeRedis();
+  const c1 = new RespClient(url), c2 = new RespClient(url);
+  const a = new RedisBudget(c1), b = new RedisBudget(c2);
+  const day = 20_800;
+  const s1 = await a.daySalt(day);
+  assert.equal(s1.length, 32);
+  assert.deepEqual(await b.daySalt(day), s1, "two instances share the day's salt");
+  const c3 = new RespClient(url);
+  assert.deepEqual(await new RedisBudget(c3).daySalt(day), s1, "a restart the same day reuses it");
+  assert.notDeepEqual(await a.daySalt(day + 1), s1, "a new day gets a new salt");
+  assert.ok(log.sets.every((x) => x.px === 26 * 3_600_000), "every salt is written with a 26 hour expiry");
+  // The salt depends on nothing but the store: with the key gone (expired), a fresh store state yields a different one, and no secret alone recreates it.
+  kv.delete(`ringside:relayer:salt:${day}`);
+  assert.notDeepEqual(await a.daySalt(day), s1, "after expiry nothing recreates the old salt");
+  c1.close(); c2.close(); c3.close();
+  server.close();
+});
+
+test("OC-05: one request's client entry cannot be joined to its account entry by score or member", async () => {
+  const { server, url, log } = await fakeRedis();
+  const c = new RespClient(url);
+  const b = new RedisBudget(c);
+  await b.record(["a:ACCT", "c:0123456789abcdef0123456789abcdef", "global"], 1000n);
+  const acct = log.zadds.find((z) => z.key.endsWith("h:a:ACCT"));
+  const client = log.zadds.find((z) => z.key.includes("h:c:"));
+  assert.notEqual(client.score, acct.score, "scores differ");
+  assert.ok(acct.score - client.score >= 1000 && acct.score - client.score < 300_000 + 100, "client score is set back by a bounded random amount");
+  assert.notEqual(client.member, acct.member, "members differ");
+  for (const z of [acct, client]) assert.ok(!z.member.includes(String(z.score)) && !z.member.includes(String(acct.score)), "no timestamp in the member");
+  // Limits stay correct: both entries count at once.
+  assert.equal(await b.countLastHour("a:ACCT"), 1);
+  assert.equal(await b.countLastHour("c:0123456789abcdef0123456789abcdef"), 1);
+  assert.equal(await b.spentToday("c:0123456789abcdef0123456789abcdef"), 1000n);
+  c.close();
+  server.close();
 });

@@ -25,11 +25,21 @@
  * hide who funded it: Rings funding is currently linkable (the shield-in
  * deposit and the withdrawal name the same owner key, OC-01), so a trading
  * account funded through Rings can be tied to its depositor by anyone reading
- * the chain, relayer or not. The relayer keeps no logs that tie an IP to an
- * account. Client keys for rate limiting are HMACs of the IP under a salt that
- * rotates daily; with RELAYER_IP_SALT set the salt is derived from that secret
- * and the day, so limits survive restarts and are shared by instances,
- * otherwise it is random per process and never stored.
+ * the chain, relayer or not.
+ *
+ * What is kept, and for how long (the budget store, memory or Redis):
+ *   - per trading account ("a:<address>"): hourly request times (about 1 h) and
+ *     lamports spent per UTC day (kept 2 days);
+ *   - per client ("c:<hash>"): the same, where the hash is HMAC(day salt, IP)
+ *     truncated, never the IP. The day salt is 32 random bytes written to the
+ *     store with SET NX and a 26 h expiry, so all instances and restarts that
+ *     day share it and, once it expires, no one can recompute the hashes (not
+ *     even with RELAYER_IP_SECRET, which only adds a second HMAC layer keyed by
+ *     a secret of 32+ characters). Memory-only stores use a random in-process
+ *     salt. Hourly client entries carry a randomly set-back score and a random
+ *     member, written in their own step, so a snapshot cannot match them to an
+ *     account's entries by time;
+ *   - the relayer logs signatures and refusal codes, not IPs.
  */
 import { createHmac, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -285,8 +295,8 @@ export interface RelayerOptions {
   sponsoredMints?: readonly Address[];
   /** Smallest Rings withdrawal whose recipient ATA is created (base units). Default 5 USDC. */
   ringsMinWithdrawal?: bigint;
-  /** Secret that seeds the daily client-key salt (RELAYER_IP_SALT). Unset: a random salt per process. */
-  ipSalt?: string;
+  /** Optional second layer for client keys: HMAC(HMAC(secret, day salt), ip). At least 32 characters. */
+  ipSecret?: string;
 }
 
 /**
@@ -303,31 +313,24 @@ export function sponsoredMintsFor(network: "mainnet" | "devnet", env: string | u
 export class Relayer {
   readonly limits: RelayerLimits;
   private budget: BudgetStore;
-  private salt: Uint8Array = randomBytes(32);
-  private saltDay = Math.floor(Date.now() / 86_400_000);
+  private salt?: { day: number; bytes: Uint8Array };
 
   constructor(private rpc: RelayerRpc, readonly signer: KeyPairSigner, private opts: RelayerOptions = {}) {
     this.limits = { ...DEFAULT_LIMITS, ...opts.limits };
     this.budget = opts.budget ?? new MemoryBudget();
-    if (opts.ipSalt) this.salt = this.daySalt(this.saltDay);
+    if (opts.ipSecret !== undefined && opts.ipSecret.length < 32) throw new Error("ipSecret (RELAYER_IP_SECRET) must be at least 32 characters");
   }
 
   /**
-   * Daily-rotating HMAC of a client identifier (IP). With `ipSalt` the day's salt is HMAC(secret, day),
-   * so the per-IP counters and lamport cap are the same after a restart and on every instance that
-   * shares the secret and the budget store. Without it the salt is random per process and never stored.
+   * Rotating HMAC of a client identifier (IP), as a limit key. The salt is the store's random salt for
+   * the UTC day (see the header), fetched on the first call of a day and on start. With `ipSecret` the
+   * key is HMAC(HMAC(secret, salt), ip). The IP itself is never stored.
    */
-  clientKey(ip: string): string {
-    const d = Math.floor(Date.now() / 86_400_000);
-    if (d !== this.saltDay) {
-      this.salt = this.daySalt(d);
-      this.saltDay = d;
-    }
-    return "c:" + createHmac("sha256", this.salt).update(ip).digest("hex").slice(0, 32);
-  }
-
-  private daySalt(day: number): Uint8Array {
-    return this.opts.ipSalt ? createHmac("sha256", this.opts.ipSalt).update(`ringside/client-salt/${day}`).digest() : randomBytes(32);
+  async clientKey(ip: string): Promise<string> {
+    const day = Math.floor(Date.now() / 86_400_000);
+    if (this.salt?.day !== day) this.salt = { day, bytes: await this.budget.daySalt(day) };
+    const key = this.opts.ipSecret ? createHmac("sha256", this.opts.ipSecret).update(this.salt.bytes).digest() : this.salt.bytes;
+    return "c:" + createHmac("sha256", key).update(ip).digest("hex").slice(0, 32);
   }
 
   get feeRecovery() {
@@ -423,7 +426,7 @@ export function createRelayerServer(relayer: Relayer, opts: { allowOrigin?: stri
         } catch {
           return json(res, 400, { code: "bad_json" });
         }
-        const out = await opts.metadata.create(body, relayer.clientKey(ipOf(req)));
+        const out = await opts.metadata.create(body, await relayer.clientKey(ipOf(req)));
         return out.ok ? json(res, 200, { uri: out.uri }) : json(res, out.status, { code: out.code, message: out.message });
       }
       if (req.method === "POST" && req.url === "/v1/sponsor") {
@@ -441,7 +444,7 @@ export function createRelayerServer(relayer: Relayer, opts: { allowOrigin?: stri
           return json(res, 400, { code: "bad_json" });
         }
         if (typeof body.transaction !== "string") return json(res, 400, { code: "missing_transaction" });
-        const out = await relayer.sponsor(body.transaction, relayer.clientKey(ipOf(req)));
+        const out = await relayer.sponsor(body.transaction, await relayer.clientKey(ipOf(req)));
         if (out.ok) {
           console.log(`[relayer] sponsored ${out.signature} spent=${out.spentLamports}`);
           return json(res, 200, { signature: out.signature, spentLamports: out.spentLamports });
@@ -463,7 +466,7 @@ async function main() {
   installLogRedaction();
   const {
     RPC_URL, RELAYER_KEY, RELAYER_KEYPAIR, PORT, ALLOW_ORIGIN, TRUST_PROXY, PINATA_JWT, PINATA_GATEWAY, METADATA_DIR, PUBLIC_URL, NETWORK,
-    REDIS_URL, FEE_RECOVERY_TREASURY, FEE_RECOVERY_MIN, SCREENING_URL, SCREENING_KEY, SPONSORED_MINTS, RINGS_MIN_SPONSORED_WITHDRAWAL, RELAYER_IP_SALT,
+    REDIS_URL, FEE_RECOVERY_TREASURY, FEE_RECOVERY_MIN, SCREENING_URL, SCREENING_KEY, SPONSORED_MINTS, RINGS_MIN_SPONSORED_WITHDRAWAL, RELAYER_IP_SECRET,
   } = process.env;
   if (!RPC_URL || (!RELAYER_KEY && !RELAYER_KEYPAIR)) {
     console.error("Set RPC_URL and RELAYER_KEY (base58) or RELAYER_KEYPAIR (Solana CLI JSON file). Optional: PORT, ALLOW_ORIGIN, TRUST_PROXY=1");
@@ -490,13 +493,14 @@ async function main() {
     console.error(`[relayer] ${net.network} cluster: set SPONSORED_MINTS to the perps market's USDC mint (comma separated), or to "none" for a launchpad-only deployment. Refusing to start rather than refusing every ATA.`);
     process.exit(1);
   }
-  if (!RELAYER_IP_SALT) console.warn("[relayer] RELAYER_IP_SALT is not set: per-IP limits use a random salt, so they reset on restart and are not shared between instances");
+  if (RELAYER_IP_SECRET && RELAYER_IP_SECRET.length < 32) { console.error("[relayer] RELAYER_IP_SECRET must be at least 32 characters. Refusing to start."); process.exit(1); }
+  if (!REDIS_URL) console.warn("[relayer] no REDIS_URL: the per-IP salt and limits live in this process and reset on restart");
   const relayer = new Relayer(rpc as unknown as RelayerRpc, signer, {
     budget: REDIS_URL ? new RedisBudget(new RespClient(REDIS_URL)) : new MemoryBudget(),
     feeRecovery: FEE_RECOVERY_TREASURY ? { treasury: address(FEE_RECOVERY_TREASURY), minAmount: BigInt(FEE_RECOVERY_MIN ?? "10000") } : undefined,
     screen: SCREENING_URL ? httpScreen(SCREENING_URL, SCREENING_KEY) : undefined,
     sponsoredMints,
-    ipSalt: RELAYER_IP_SALT || undefined,
+    ipSecret: RELAYER_IP_SECRET || undefined,
     ringsMinWithdrawal: RINGS_MIN_SPONSORED_WITHDRAWAL ? BigInt(RINGS_MIN_SPONSORED_WITHDRAWAL) : undefined,
   });
   console.log(`[relayer] limits in ${REDIS_URL ? "Redis (shared)" : "memory (single instance)"}; fee recovery ${FEE_RECOVERY_TREASURY ? `${FEE_RECOVERY_MIN ?? "10000"} to ${FEE_RECOVERY_TREASURY}` : "off"}; screening ${SCREENING_URL ? "on" : "off"}`);

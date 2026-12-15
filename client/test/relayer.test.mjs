@@ -167,11 +167,11 @@ test("rate-limits one trading account and its daily budget", async () => {
 
 test("client keys are salted hashes, not IPs", async () => {
   const { relayer } = await setup();
-  const k = relayer.clientKey("203.0.113.7");
+  const k = await relayer.clientKey("203.0.113.7");
   // A random-salted hex HMAC can contain "203" by chance, so check the shape and that the IP itself is absent.
   assert.match(k, /^c:[0-9a-f]{32}$/);
   assert.ok(!k.includes("203.0.113.7"));
-  assert.equal(k, relayer.clientKey("203.0.113.7"));
+  assert.equal(k, await relayer.clientKey("203.0.113.7"));
 });
 
 test("HTTP server sponsors and refuses", async () => {
@@ -379,14 +379,21 @@ test("M1: SPONSORED_MINTS=none is an explicit empty list: no ATA is sponsored, o
   assert.equal((await relayer.sponsor(wire, "c")).ok, true);
 });
 
-test("client keys: with an IP salt secret they are stable across instances; without, they are per process", async () => {
+test("client keys: one store gives one salt; a second layer needs a 32+ character secret", async () => {
   const s = await setup();
-  const a = new Relayer(s.rpc, s.relayerSigner, { ipSalt: "secret-one" });
-  const b = new Relayer(s.rpc, s.relayerSigner, { ipSalt: "secret-one" });
-  const c = new Relayer(s.rpc, s.relayerSigner, { ipSalt: "secret-two" });
-  assert.equal(a.clientKey("203.0.113.7"), b.clientKey("203.0.113.7"));
-  assert.notEqual(a.clientKey("203.0.113.7"), c.clientKey("203.0.113.7"));
-  assert.notEqual(a.clientKey("203.0.113.7"), a.clientKey("203.0.113.8"));
-  assert.notEqual(new Relayer(s.rpc, s.relayerSigner).clientKey("203.0.113.7"), new Relayer(s.rpc, s.relayerSigner).clientKey("203.0.113.7"));
-  assert.match(a.clientKey("203.0.113.7"), /^c:[0-9a-f]{32}$/);
+  const { MemoryBudget } = await import("../dist/budget.js");
+  const store = new MemoryBudget();
+  const a = new Relayer(s.rpc, s.relayerSigner, { budget: store });
+  const b = new Relayer(s.rpc, s.relayerSigner, { budget: store });
+  assert.equal(await a.clientKey("203.0.113.7"), await b.clientKey("203.0.113.7"), "same store, same salt");
+  assert.notEqual(await a.clientKey("203.0.113.7"), await a.clientKey("203.0.113.8"));
+  const other = new Relayer(s.rpc, s.relayerSigner, { budget: new MemoryBudget() });
+  assert.notEqual(await a.clientKey("203.0.113.7"), await other.clientKey("203.0.113.7"), "a different store has a different random salt");
+  const secret = "x".repeat(32);
+  const withSecret = new Relayer(s.rpc, s.relayerSigner, { budget: store, ipSecret: secret });
+  assert.notEqual(await withSecret.clientKey("203.0.113.7"), await a.clientKey("203.0.113.7"));
+  assert.match(await withSecret.clientKey("203.0.113.7"), /^c:[0-9a-f]{32}$/);
+  const again = new Relayer(s.rpc, s.relayerSigner, { budget: new MemoryBudget(), ipSecret: secret });
+  assert.notEqual(await again.clientKey("203.0.113.7"), await withSecret.clientKey("203.0.113.7"), "the same secret over a different salt gives different keys: the secret alone recreates nothing");
+  assert.throws(() => new Relayer(s.rpc, s.relayerSigner, { ipSecret: "short" }), /at least 32/);
 });

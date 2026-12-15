@@ -11,14 +11,24 @@
  */
 import { connect, type Socket } from "node:net";
 import { connect as tlsConnect } from "node:tls";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import { closeSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 
 export interface BudgetStore {
   countLastHour(key: string): Promise<number>;
   spentToday(key: string): Promise<bigint>;
   record(keys: string[], lamports: bigint): Promise<void>;
+  /**
+   * The random salt for the client-key (IP) hashes of UTC day `day`. Shared by everything that uses
+   * this store that day, gone after SALT_TTL_MS, never derivable from a secret.
+   */
+  daySalt(day: number): Promise<Uint8Array>;
 }
+
+/** The day's salt lives 26 h in Redis: the day plus two hours of overlap for clock skew, then it is unrecoverable. */
+export const SALT_TTL_MS = 26 * 3_600_000;
+/** A client (IP-hash) entry's hourly score is set back by a random 1 s to 5 min, so it cannot be joined to an account entry by time. */
+export const CLIENT_SCORE_JITTER_MS = 300_000;
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -28,6 +38,15 @@ export class MemoryBudget implements BudgetStore {
   protected hourly = new Map<string, number[]>();
   protected daily = new Map<string, bigint>();
   protected day = today();
+  private salts = new Map<number, Uint8Array>();
+
+  /** A random in-process salt per day. Forgotten with the process. */
+  async daySalt(day: number) {
+    for (const d of this.salts.keys()) if (d < day - 1) this.salts.delete(d);
+    let salt = this.salts.get(day);
+    if (!salt) this.salts.set(day, (salt = randomBytes(32)));
+    return salt;
+  }
 
   protected roll() {
     if (today() !== this.day) {
@@ -276,15 +295,34 @@ export class RedisBudget implements BudgetStore {
     const v = await this.redis.call("GET", `${this.prefix}d:${today()}:${key}`);
     return v === null ? 0n : BigInt(v as string);
   }
+  /**
+   * SET NX then GET: every instance and every restart that day reads the same random salt; once the
+   * key expires nothing can recreate it. Rotation is not derived from any secret.
+   */
+  async daySalt(day: number) {
+    const k = `${this.prefix}salt:${day}`;
+    await this.redis.call("SET", k, randomBytes(32).toString("base64"), "NX", "PX", SALT_TTL_MS);
+    const v = await this.redis.call("GET", k);
+    if (typeof v !== "string") throw new Error("Redis returned no salt");
+    return new Uint8Array(Buffer.from(v, "base64"));
+  }
+  /**
+   * Each key is written in its own step with its own clock reading and a random member (no timestamp
+   * in it), and the client (IP-hash, "c:") entry's score is set back by a random 1 s to 5 min. A Redis
+   * snapshot therefore cannot match a client entry to an account entry by score or member. The hourly
+   * limit stays right within that jitter (a client entry counts for at least 55 minutes). Expiry is
+   * pinned to an hour or day boundary rather than "record time + ttl", so the remaining TTL leaks nothing.
+   */
   async record(keys: string[], lamports: bigint) {
-    const now = Date.now();
     for (const key of keys) {
+      const now = Date.now();
+      const back = key.startsWith("c:") ? 1000 + randomInt(CLIENT_SCORE_JITTER_MS - 1000) : 0;
       const h = `${this.prefix}h:${key}`;
-      await this.redis.call("ZADD", h, now, `${now}:${randomBytes(4).toString("hex")}`);
-      await this.redis.call("PEXPIRE", h, HOUR);
+      await this.redis.call("ZADD", h, now - back, randomBytes(8).toString("hex"));
+      await this.redis.call("PEXPIREAT", h, (Math.floor(now / HOUR) + 2) * HOUR);
       const d = `${this.prefix}d:${today()}:${key}`;
       await this.redis.call("INCRBY", d, lamports);
-      await this.redis.call("PEXPIRE", d, 2 * DAY);
+      await this.redis.call("PEXPIREAT", d, (today() + 2) * DAY);
     }
   }
 }
