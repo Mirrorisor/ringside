@@ -2,7 +2,7 @@
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel } from "./copy";
 import { lateClaim, leverageCap, marketListed, marketsLoaded, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
 import { isMemecoinMarket, privacyLine } from "../../src/zk/page/markets";
-import { isPublic, myPublic, parseThesisForm, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
+import { isPublic, myPublic, parseThesisForm, sharedFingerprint, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
 
 type Child = Node | string | null | false | undefined;
 function h(tag: string, attrs: Record<string, unknown> | null, ...kids: Child[]): HTMLElement {
@@ -22,6 +22,10 @@ export interface Handlers {
   connect(): void;
   disconnect(): void;
   signIn(): void;
+  /** Only ever called from the recover button's own click: the one place the older (v1) unlock text is signed. */
+  recoverV1(): void;
+  /** Only from the "Set up private viewing" button: the one place a declined view-key signature is asked for again. */
+  setupViewing(): void;
   form(patch: Partial<State["form"]>): void;
   open(): void;
   /** Opens an in-page confirmation. Nothing is sent until the confirm button calls `close` or `settle`. */
@@ -100,7 +104,7 @@ export function mount(root: HTMLElement) {
         h("p", { class: "muted" }, COPY.admin)),
     ]);
 
-    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${walletLabel}|${marketsLoaded(s)}`, () => {
+    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${walletLabel}|${marketsLoaded(s)}|${s.v1}`, () => {
       const out: Node[] = [];
       if (s.step === "unconfigured") out.push(h("section", { class: "card" }, h("h2", null, "Not configured"), h("p", null, COPY.notConfigured), s.missing.length ? h("p", { class: "muted" }, `Missing: ${s.missing.join(", ")}`) : null));
       else if (s.step === "disconnected" || s.step === "connecting") out.push(h("section", { class: "card" }, h("h2", null, "Connect"), h("p", null, "Connect a Solana wallet on devnet to see or open private positions."), walletLabel ? h("p", { class: "muted" }, walletLabel) : null));
@@ -108,6 +112,9 @@ export function mount(root: HTMLElement) {
         h("button", { class: "primary", onclick: hd.signIn, disabled: s.step === "signing" || !marketsLoaded(s) }, s.step === "signing" ? "Waiting for your wallet…" : !marketsLoaded(s) ? "Loading markets…" : "Sign in")));
       else if (s.step === "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("h2", null, "This wallet can't hold private positions"), h("p", { class: "err" }, COPY.unstableWallet)));
       else if (s.step === "scanning") out.push(h("section", { class: "card" }, h("p", null, "Looking for your positions on chain…")));
+      // The older (v1) unlock is its own button with its own warning: nothing signs it except this click.
+      if (s.step === "ready" && !s.v1) out.push(h("section", { class: "card", "aria-labelledby": "v1-h" }, h("h2", { id: "v1-h" }, COPY.recoverV1Title), h("p", { role: "note" }, h("b", null, `${COPY.recoverV1Warning}. `), COPY.recoverV1Body),
+        h("button", { disabled: !!s.busy, onclick: hd.recoverV1 }, COPY.recoverV1Button)));
       if (s.busy) out.push(h("section", { class: "card", role: "status" }, h("p", null, h("b", null, s.busy))));
       if (s.error && s.step !== "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("p", { class: "err" }, s.error)));
       return out;
@@ -184,7 +191,7 @@ export function mount(root: HTMLElement) {
     const confirmChanged = keys.get("pos-confirm") !== ck;
     keys.set("pos-confirm", ck);
     const views = s.positions.map((p) => positionView(s, p));
-    const pkey = JSON.stringify([s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
+    const pkey = JSON.stringify([s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer, g.fingerprint]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
     paint("positions", pkey, () => {
       if (s.step !== "ready") return [];
       const out: Node[] = [h("h2", null, "Your positions")];
@@ -284,7 +291,7 @@ function card(s: State, v: PositionView, hd: Handlers, soc: SocialView, coin: st
     } else {
       const acts: Child[] = [h("button", { disabled: !!s.busy || !!soc.state.busy, onclick: () => hd.askShare(p.account) }, viewer ? "Share with another wallet…" : "Share with one wallet…")];
       if (viewer) acts.push(h("button", { disabled: !!soc.state.busy, onclick: () => hd.unshare(p.account) }, "Stop sharing"));
-      if (viewer) kids.push(h("p", { class: "muted" }, `Shared with ${shortAddr(viewer)}.`));
+      if (viewer) { const fp = sharedFingerprint(soc.state, p.account); kids.push(h("p", { class: "muted" }, `Shared with ${shortAddr(viewer)}${fp ? ` (view key ${fp})` : ""}.`)); }
       kids.push(h("div", { class: "actions" }, ...acts));
     }
   }
@@ -334,7 +341,7 @@ function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialVi
   const mine = myPublic(st, s.address);
   const focusIn = (id: string) => { const a = document.activeElement; return !!(a && section(id, root).contains(a) && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT")); };
 
-  put("social", JSON.stringify([soc.enabled, ready, st.session, st.showPnl, st.busy, st.notice, st.error]), () => {
+  put("social", JSON.stringify([soc.enabled, ready, st.session, st.showPnl, st.busy, st.notice, st.error, st.viewing, st.viewingError]), () => {
     if (!soc.enabled) return [h("section", { class: "card" }, h("h2", null, "Public positions"), h("p", { class: "muted" }, COPY.socialNotConfigured))];
     if (!ready) return [];
     const kids: Child[] = [h("h2", null, "Public positions"), h("p", { class: "muted" }, COPY.socialNote)];
@@ -342,16 +349,22 @@ function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialVi
     else kids.push(
       h("label", { class: "check" }, h("input", { type: "checkbox", id: "showpnl", checked: st.showPnl, onchange: (ev: Event) => hd.setShowPnl((ev.target as HTMLInputElement).checked) }), COPY.pnlToggle),
       h("p", { class: "muted" }, COPY.pnlToggleHelp));
+    // The signed view key could not be set up (declined, or the service is set up differently): said plainly, retried only by this button.
+    if (st.session === "ready" && (st.viewing === "failed" || st.viewing === "pending")) kids.push(
+      st.viewing === "failed" ? h("p", { class: "err", role: "alert" }, st.viewingError ?? COPY.viewingFailed) : null,
+      h("button", { disabled: !!st.busy || st.viewing === "pending", onclick: hd.setupViewing }, st.viewing === "pending" ? "Waiting for your wallet…" : COPY.viewingButton));
     if (st.busy) kids.push(h("p", { role: "status" }, h("b", null, st.busy)));
     if (st.notice) kids.push(h("p", { role: "status" }, st.notice));
     if (st.error) kids.push(h("p", { class: "err", role: "alert" }, st.error));
     return [h("section", { class: "card" }, ...kids)];
   });
 
-  put("shared", JSON.stringify([soc.enabled, ready, st.session, (st.received ?? []).map((r) => [r.account, r.side, r.N.toString(), r.tierIndex]), s.markets.map((m) => m.coin)]), () => {
+  put("shared", JSON.stringify([soc.enabled, ready, st.session, (st.received ?? []).map((r) => [r.account, r.side, r.N.toString(), r.tierIndex]), st.myFingerprint, s.markets.map((m) => m.coin)]), () => {
     const got = st.received ?? [];
-    if (!soc.enabled || !ready || st.session !== "ready" || !got.length) return [];
-    return [h("h2", null, COPY.sharedWithYou), h("p", { class: "muted" }, COPY.sharedWithYouNote),
+    if (!soc.enabled || !ready || st.session !== "ready") return [];
+    const mine = st.myFingerprint ? [h("p", { class: "muted" }, `${COPY.viewKeyFingerprint}: ${st.myFingerprint}. ${COPY.viewKeyFingerprintNote}`)] : [];
+    if (!got.length) return mine;
+    return [...mine, h("h2", null, COPY.sharedWithYou), h("p", { class: "muted" }, COPY.sharedWithYouNote),
       ...got.map((r) => {
         const m = s.markets.find((x) => x.coin === r.coin);
         const tier = m ? s.views[m.id]?.tiers[r.tierIndex] : undefined;

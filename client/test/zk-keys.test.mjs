@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import {
-  signInMessage, deriveKeys, positionSecrets, commitment, splitKey, sealMemo, openMemo, FIELD_P,
+  signInMessage, signInMessageV1, signInMessageV2, RINGSIDE_DOMAIN, deriveKeys, positionSecrets, commitment, splitKey, sealMemo, openMemo, FIELD_P,
 } from "../dist/zk/index.js";
 import { splitKey as refSplit } from "../../zk/spec/encode.mjs";
 
@@ -69,4 +69,78 @@ test("memo round-trips; wrong key or wrong account returns null; tampered byte r
   }
   assert.equal(openMemo(memoKey, a, m.slice(0, 63)), null);
   assert.notDeepEqual(sealMemo(memoKey, a, plain), m); // random nonce
+});
+
+// ---- OC-03: the v2 unlock text ----
+import { isWallet, base58Decode } from "../dist/social/siws.js";
+const PID = new PublicKey("11111111111111111111111111111111");
+const WALLET = "Vote111111111111111111111111111111111111111";
+const td = (u) => new TextDecoder().decode(u);
+
+test("OC-03: v2 unlock text is byte-exact for a fixture", () => {
+  const expected = [
+    "app.ringsideperps.com wants you to sign in with your Solana account:",
+    "Vote111111111111111111111111111111111111111",
+    "",
+    "Unlock your Ringside private positions. Only sign this on app.ringsideperps.com.",
+    "",
+    "URI: https://app.ringsideperps.com",
+    "Version: 1",
+    "Chain ID: devnet",
+    "Resources:",
+    "- ringside:private-positions:v2",
+    "- ringside:program:11111111111111111111111111111111",
+  ].join("\n");
+  assert.equal(RINGSIDE_DOMAIN, "app.ringsideperps.com");
+  assert.equal(td(signInMessageV2(PID, "devnet", RINGSIDE_DOMAIN, WALLET)), expected);
+  // A PublicKey works as the wallet too, and gives the same bytes.
+  assert.deepEqual(signInMessageV2(PID, "devnet", RINGSIDE_DOMAIN, new PublicKey(WALLET)), signInMessageV2(PID, "devnet", RINGSIDE_DOMAIN, WALLET));
+  assert.match(td(signInMessageV2(PID, "mainnet", RINGSIDE_DOMAIN, WALLET)), /\nChain ID: mainnet\n/);
+});
+
+test("OC-03: the domain, wallet, cluster and program are all in the text; no nonce or time (it must be deterministic)", () => {
+  const m = td(signInMessageV2(PID, "devnet", "localhost:5173", WALLET));
+  assert.ok(m.startsWith("localhost:5173 wants you to sign in with your Solana account:\n" + WALLET + "\n"));
+  assert.ok(m.includes("Only sign this on localhost:5173.") && m.includes("URI: https://localhost:5173"));
+  assert.ok(!/nonce|issued at|expiration/i.test(m));
+  assert.deepEqual(signInMessageV2(PID, "devnet", "a.test", WALLET), signInMessageV2(PID, "devnet", "a.test", WALLET));
+  assert.notDeepEqual(signInMessageV2(PID, "devnet", "a.test", WALLET), signInMessageV2(PID, "devnet", "b.test", WALLET), "another domain is another text");
+  assert.notDeepEqual(signInMessageV2(PID, "devnet", "a.test", WALLET), signInMessageV2(PID, "devnet", "a.test", new PublicKey(PID).toBase58()), "another wallet");
+});
+
+test("OC-03: the v2 text parses as Sign-In-With-Solana (header, address, statement, URI, Version, Chain ID, Resources)", () => {
+  const m = td(signInMessageV2(PID, "devnet", RINGSIDE_DOMAIN, WALLET));
+  const lines = m.split("\n");
+  const head = /^([^\s/]+) wants you to sign in with your Solana account:$/.exec(lines[0]);
+  assert.ok(head, "header line");
+  assert.equal(head[1], RINGSIDE_DOMAIN);
+  assert.ok(isWallet(lines[1]) && base58Decode(lines[1]).length === 32, "the address is a 32-byte base58 wallet (the repo's own check)");
+  assert.equal(lines[2], "", "blank line, then the statement, then a blank line");
+  assert.ok(lines[3].length > 0 && lines[4] === "");
+  const fields = Object.fromEntries(lines.slice(5).filter((l) => /^[A-Za-z ]+:/.test(l)).map((l) => [l.slice(0, l.indexOf(":")), l.slice(l.indexOf(":") + 1).trim()]));
+  assert.equal(fields.URI, "https://" + RINGSIDE_DOMAIN);
+  assert.equal(new URL(fields.URI).host, head[1], "URI host is the domain");
+  assert.equal(fields.Version, "1");
+  assert.equal(fields["Chain ID"], "devnet");
+  assert.deepEqual(lines.slice(lines.indexOf("Resources:") + 1), ["- ringside:private-positions:v2", "- ringside:program:11111111111111111111111111111111"]);
+  assert.ok(!m.includes("\r") && !m.endsWith("\n"));
+});
+
+test("OC-03: keys from the v2 signature differ from v1's, and the v1 path is unchanged", async () => {
+  assert.equal(signInMessage, signInMessageV1);
+  assert.equal(td(signInMessageV1(PID, "devnet")), "Ringside private positions v1\nprogram: 11111111111111111111111111111111\ncluster: devnet\nThis signature unlocks your private positions. Only sign it on a Ringside page.");
+  assert.notEqual(td(signInMessageV1(PID, "devnet")), td(signInMessageV2(PID, "devnet", RINGSIDE_DOMAIN, WALLET)));
+  // A real wallet signs each text (ed25519 is deterministic); the keys come from those signatures, so they differ.
+  const { generateKeyPairSync, sign } = await import("node:crypto");
+  const { privateKey } = generateKeyPairSync("ed25519");
+  const s1 = new Uint8Array(sign(null, signInMessageV1(PID, "devnet"), privateKey));
+  const m2 = signInMessageV2(PID, "devnet", RINGSIDE_DOMAIN, WALLET);
+  const s2 = new Uint8Array(sign(null, m2, privateKey)), s2again = new Uint8Array(sign(null, m2, privateKey));
+  assert.deepEqual(s2, s2again, "deterministic");
+  const k1 = await deriveKeys(s1), k2 = await deriveKeys(s2), k2b = await deriveKeys(s2again);
+  assert.notEqual(k1.masterSecret, k2.masterSecret);
+  assert.notDeepEqual(k1.memoKey, k2.memoKey);
+  assert.notDeepEqual(k1.viewSecret, k2.viewSecret);
+  assert.equal(k2.masterSecret, k2b.masterSecret);
+  assert.deepEqual(k2.memoKey, k2b.memoKey);
 });

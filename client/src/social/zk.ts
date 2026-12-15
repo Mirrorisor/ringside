@@ -10,10 +10,12 @@
  *   POST /zk/thesis/prove {id, side, nonce, posSecret, N, salt}
  *                                          -> {ok, side}                    after the sealed position closed: opens the seal, shows its side
  *   GET  /zk/public?market=SOL             -> {positions, theses}           open to anyone; newest first
- *   GET  /zk/markets                       -> {markets}                     open to anyone; exactly ZK_MARKETS: id, coin, address, params, mark freshness,
+ *   GET  /zk/markets                       -> {markets, programId, cluster, domain}                     open to anyone; exactly ZK_MARKETS: id, coin, address, params, mark freshness,
  *                                                                           privacy meter (open positions vs the market's minimum) (cached 10 s)
- *   POST /zk/viewkey {viewKey}             -> {ok}                          publishes the wallet's view key (32 bytes, base64; see src/zk/share.ts)
- *   GET  /zk/viewkey?wallet=W              -> {wallet, viewKey}             viewKey null when W has none
+ *   POST /zk/viewkey {viewKey, signature}  -> {ok}                          publishes the wallet's view key (32 bytes, base64; see src/zk/share.ts) with the
+ *                                                                           wallet's ed25519 signature (base64) over the text of src/zk/viewkeymsg.ts (it names this server's domain, program and cluster); checked here
+ *   GET  /zk/viewkey?wallet=W              -> {wallet, viewKey, signature}  both null when W has none (a key stored without a signature counts as none);
+ *                                                                           the sharer checks the signature itself before sealing
  *   POST /zk/share {account, viewer, box}  -> {ok}                          one viewer per position; sharing again replaces the earlier one
  *   POST /zk/unshare {account}             -> {ok, removed}
  *   GET  /zk/shares                        -> {received, given}             own only: boxes shared with me, and who I shared with
@@ -37,6 +39,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { HttpError, bad } from "./errors.js";
 import { revealMessage } from "../zk/revealmsg.js";
+import { viewKeyMessage } from "../zk/viewkeymsg.js";
 import { HASH_HEX, NONCE_HEX, sealHash } from "../zk/thesisseal.js";
 import { decodeSignature, isWallet, verifyEd25519 } from "./siws.js";
 import type { SocialStore, ZkPosition, ZkShare } from "./store.js";
@@ -154,7 +157,7 @@ export interface ZkSocial {
 }
 
 /** `markets`: the markets this server accepts, market account address -> coin label (ZK_MARKETS). Any other market's accounts are rejected and never listed. */
-export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkAccount; fetchZkMarket?: FetchZkMarket; markets: ReadonlyMap<string, string>; now: () => number }): ZkSocial {
+export function createZkSocial(o: { programId: string; cluster: "devnet" | "mainnet"; /** SOCIAL_DOMAIN, normalised: the domain the view-key text must name */ domain: string; store: SocialStore; fetchZkAccount: FetchZkAccount; fetchZkMarket?: FetchZkMarket; markets: ReadonlyMap<string, string>; now: () => number }): ZkSocial {
   const { store, now, markets } = o;
   /** The coins of the listed markets (ZK_MARKETS labels, upper case): a thesis may only be about one of these. */
   const listedCoins = new Set([...markets.values()].map((c) => c.toUpperCase()));
@@ -356,13 +359,19 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
     if (ctx.method === "GET") {
       const wallet = new URL(ctx.req.url ?? "/", "http://local").searchParams.get("wallet");
       if (!isWallet(wallet)) throw bad("invalid_wallet", "Invalid wallet.");
-      return ctx.send(200, { wallet, viewKey: store.getZkViewKey(wallet) });
+      const k = store.getZkViewKey(wallet); // a key stored without a signature reads as missing
+      return ctx.send(200, { wallet, viewKey: k?.viewKey ?? null, signature: k?.signature ?? null });
     }
     const b = await ctx.readJson();
-    onlyKeys(b, ["viewKey"], "invalid_view_key");
+    onlyKeys(b, ["viewKey", "signature"], "invalid_view_key");
     const key = b64Bytes(b.viewKey, VIEW_KEY_BYTES);
     if (!key) throw bad("invalid_view_key", "Invalid view key.");
-    store.setZkViewKey(ctx.me, key, now());
+    // OC-02: the key is stored only with the wallet's own signature over it, so a reader can check it was not swapped.
+    const sig = b64Bytes(b.signature, 64);
+    if (!sig) throw bad("invalid_view_key_signature", "The view key needs the wallet's signature.");
+    const text = viewKeyMessage(o.domain, o.programId, o.cluster, ctx.me, Buffer.from(key, "base64"));
+    if (!verifyEd25519(ctx.me, text, Buffer.from(sig, "base64"))) throw bad("invalid_view_key_signature", "The view key's signature does not match this wallet.");
+    store.setZkViewKey(ctx.me, key, sig, now());
     ctx.send(200, { ok: true });
   }
 
@@ -440,7 +449,7 @@ export function createZkSocial(o: { store: SocialStore; fetchZkAccount: FetchZkA
   function marketsView(): Promise<unknown> {
     const t = now();
     if (marketsCache && t - marketsCache.at < MARKETS_TTL_MS) return marketsCache.p;
-    const p = Promise.all([...markets].map(([address, coin]) => readMarketEntry(address, coin))).then((list) => ({ markets: list }));
+    const p = Promise.all([...markets].map(([address, coin]) => readMarketEntry(address, coin))).then((list) => ({ markets: list, programId: o.programId, cluster: o.cluster, domain: o.domain }));
     marketsCache = { at: t, p };
     return p;
   }
