@@ -193,11 +193,34 @@ export const MARK_INTERVAL_MS = 20_000;
 export const MARK_HEARTBEAT_MS = 40_000;
 export type MarkTick = "set" | "rate-limited" | "unchanged" | "fetch-failed" | "send-failed";
 
+/** Mirrors `MAX_MARK_MOVE_BPS_PER_SLOT` / `MAX_MARK_MOVE_BPS` in the program (OC-04): `set_mark` refuses a bigger move. */
+export const MARK_MOVE_BPS_PER_SLOT = 100n;
+export const MARK_MOVE_BPS_CAP = 2000n;
+
+/**
+ * The mark to post toward `target`, given the market's stored mark: `target` itself when it is inside what `set_mark` accepts, else the
+ * nearest value that is (a step toward it, up or down). Free when there is no stored mark yet. `slot` is the slot the stored mark is compared
+ * with; any slot at or before the one the transaction lands in is safe (the bound only widens with time), an unknown one counts as 1 elapsed slot.
+ * The rounding matches the program: |new - old| * 10_000 <= old * allowedBps.
+ */
+export function clampMarkStep(target: bigint, onchain: { markQ64?: bigint; markSlot?: number } | undefined, slot: number | undefined): bigint {
+  const old = onchain?.markQ64;
+  if (old === undefined || old === 0n) return target;
+  const elapsed = slot !== undefined && onchain?.markSlot !== undefined && slot > onchain.markSlot ? BigInt(slot - onchain.markSlot) : 1n;
+  const bps = MARK_MOVE_BPS_PER_SLOT * elapsed < MARK_MOVE_BPS_CAP ? MARK_MOVE_BPS_PER_SLOT * elapsed : MARK_MOVE_BPS_CAP;
+  const maxDiff = (old * bps) / 10_000n;
+  const lo = old - maxDiff, hi = old + maxDiff;
+  const q = target < lo ? lo : target > hi ? hi : target;
+  return q >= 1n ? q : 1n;
+}
+
 export interface MarkBotOptions {
   /** Returns the USD price (SOL mid). Throwing, NaN, zero or negative all count as a failed fetch. */
   fetchUsd: () => Promise<number>;
   /** Sends `set_mark(markQ64)`. */
   send: (markQ64: bigint) => Promise<void>;
+  /** The stored mark, its slot and the current slot. With it, a price further away than `set_mark` allows is posted as a bounded step. */
+  onchain?: () => Promise<{ markQ64: bigint; markSlot: number; slot: number } | null>;
   nowMs?: () => number;
   minIntervalMs?: number;
   /** An unchanged price is re-sent after this long, so the on-chain mark never goes stale in a flat market (default 40 s, under the pilot's 60 s max mark age). */
@@ -216,6 +239,9 @@ export class MarkBot {
     let q: bigint;
     try { q = usdToMarkQ64(await this.o.fetchUsd()); }
     catch (e) { this.o.log?.(`mark-bot: no usable price (${e instanceof Error ? e.message : "fetch failed"})`); return "fetch-failed"; }
+    if (this.o.onchain) {
+      try { const c = await this.o.onchain(); if (c) q = clampMarkStep(q, c, c.slot); } catch { /* unreadable: send as is, the program decides */ }
+    }
     if (this.last !== null && q === this.last && now - this.lastAt < (this.o.heartbeatMs ?? MARK_HEARTBEAT_MS)) return "unchanged";
     try { await this.o.send(q); }
     catch (e) { this.o.log?.(`mark-bot: set_mark failed (${e instanceof Error ? e.message : "error"})`); return "send-failed"; }
@@ -667,7 +693,8 @@ export class MultiMarkBot {
   private once(key: string, msg: string): void { if (!this.logged.has(key)) { this.logged.add(key); this.o.log?.(msg); } }
   private clear(id: number): void { for (const k of [...this.logged]) if (k.startsWith(`${id}:`)) this.logged.delete(k); }
 
-  async tick(markets: Map<number, { authority?: PublicKey; priceSource?: { kind: string } }>): Promise<{ posted: number[] }> {
+  /** `slot` is the scan's slot; with the markets' stored `markQ64`/`markSlot` it keeps each post inside the program's per-update mark bound (OC-04). */
+  async tick(markets: Map<number, { authority?: PublicKey; priceSource?: { kind: string }; markQ64?: bigint; markSlot?: number }>, slot?: number): Promise<{ posted: number[] }> {
     const now = (this.o.nowMs ?? Date.now)();
     const minInt = this.o.minIntervalMs ?? MARK_INTERVAL_MS, beat = this.o.heartbeatMs ?? MARK_HEARTBEAT_MS;
     const due: [number, MarketSource][] = [];
@@ -706,6 +733,7 @@ export class MultiMarkBot {
       }
       let q: bigint | null = null;
       if (usd !== undefined && usd !== null) { try { q = usdToMarkQ64(usd); } catch { q = null; } }
+      if (q !== null) q = clampMarkStep(q, markets.get(id), slot); // a far price is approached in bounded steps, one per post
       if (q === null) { this.once(`${id}:price`, `mark-bot: no usable price for market ${id}, skipped`); continue; }
       this.clear(id);
       const l = this.last.get(id);
@@ -758,6 +786,10 @@ export function makeMarkBot(conn: Connection, program: ZkProgram, marketId: numb
   return new MarkBot({
     fetchUsd: o.fetchUsd ?? (() => hyperliquidSolUsd()),
     log: o.log,
+    onchain: async () => {
+      const m = (await fetchMarkets(conn, program, [marketId])).markets.get(marketId);
+      return m?.markQ64 === undefined ? null : { markQ64: m.markQ64, markSlot: m.markSlot ?? 0, slot: await conn.getSlot("confirmed") };
+    },
     send: async (markQ64) => {
       const tx = new Transaction().add(...(await setMarkIx(program, { marketId, authority: signer.publicKey, markQ64 })));
       await sendAndConfirmTransaction(conn, tx, [signer], { commitment: "confirmed" });

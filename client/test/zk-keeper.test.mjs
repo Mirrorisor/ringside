@@ -643,3 +643,55 @@ test("forEachLimited: starts items in order, never more than the limit at once, 
   await forEachLimited([1, 2, 3], 0, async (i) => { one.push(i); }); // a limit below 1 still runs, one at a time
   assert.deepEqual(one, [1, 2, 3]);
 });
+
+// ---- OC-04: the bot steps toward a price that moved further than set_mark allows ---------------------------------------------------------
+import { clampMarkStep, MARK_MOVE_BPS_PER_SLOT, MARK_MOVE_BPS_CAP } from "../dist/zk/keeper.js";
+
+test("OC-04 clampMarkStep: free first mark; within the bound passes; beyond it steps to the bound, up or down, never to zero", () => {
+  const old = 1000n * Q;
+  assert.equal(MARK_MOVE_BPS_PER_SLOT, 100n); assert.equal(MARK_MOVE_BPS_CAP, 2000n);
+  assert.equal(clampMarkStep(5n * Q, undefined, 100), 5n * Q, "no on-chain state: send as is");
+  assert.equal(clampMarkStep(5n * Q, { markQ64: 0n, markSlot: 0 }, 100), 5n * Q, "first mark is free");
+  assert.equal(clampMarkStep(old * 1001n / 1000n, { markQ64: old, markSlot: 99 }, 100), old * 1001n / 1000n, "0.1% after 1 slot is inside the 1% bound");
+  // 1 slot elapsed: at most 1%
+  assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 99 }, 100), old + old / 100n);
+  assert.equal(clampMarkStep(old / 2n, { markQ64: old, markSlot: 99 }, 100), old - old / 100n);
+  // 10 slots: 10%; 1000 slots: the 20% cap
+  assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 90 }, 100), old + old / 10n);
+  assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 0 }, 1000), old + old / 5n);
+  assert.equal(clampMarkStep(1n, { markQ64: old, markSlot: 0 }, 1000), old - old / 5n);
+  // a slot at or behind the stored one counts as one elapsed slot
+  assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 500 }, 100), old + old / 100n);
+  assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 100 }, undefined), old + old / 100n, "unknown slot: assume 1");
+  // the bound rounds down, as in the program: a mark too small to move by a whole unit stays (3 -> 3, 5 -> 6), and the result is never zero
+  assert.equal(clampMarkStep(10n, { markQ64: 5n, markSlot: 0 }, 1000), 6n);
+  assert.equal(clampMarkStep(1n, { markQ64: 3n, markSlot: 0 }, 1000), 3n);
+});
+
+test("OC-04 multi mark-bot: a price far from the on-chain mark is posted as a bounded step, and the next tick steps again until it arrives", async () => {
+  const { b, sent, advance } = bot([[1, { kind: "hl", coin: "SOL" }]]);
+  const onchain = { markQ64: 100n * Q, markSlot: 1_000 };
+  const m = () => markets({ 1: { ...mk(), ...onchain } });
+  // the real price is 150, 50% above: the first post is +20% (the per-update cap, 400 slots since the last mark)
+  await b.tick(m(), 1_400);
+  assert.deepEqual(flat(sent), [[1, 120n * Q]]);
+  Object.assign(onchain, { markQ64: 120n * Q, markSlot: 1_400 });
+  advance(25_000);
+  await b.tick(m(), 1_460);
+  assert.deepEqual(flat(sent).at(-1), [1, 144n * Q]);
+  Object.assign(onchain, { markQ64: 144n * Q, markSlot: 1_460 });
+  advance(25_000);
+  await b.tick(m(), 1_520);
+  assert.deepEqual(flat(sent).at(-1), [1, 150n * Q], "the last step lands on the price");
+  // without chain state (or a slot) the bot behaves as before
+  const plain = bot([[1, { kind: "hl", coin: "SOL" }]]);
+  await plain.b.tick(markets({ 1: mk() }));
+  assert.deepEqual(flat(plain.sent), [[1, 150n * Q]]);
+});
+
+test("OC-04 mark-bot: with on-chain state the single-market bot also steps toward a far price", async () => {
+  const sent = [];
+  const bot1 = new MarkBot({ fetchUsd: async () => 150, send: async (q) => { sent.push(q); }, nowMs: () => 0, onchain: async () => ({ markQ64: 100n * Q, markSlot: 0, slot: 10 }) });
+  assert.equal(await bot1.tick(), "set");
+  assert.deepEqual(sent, [110n * Q]);
+});

@@ -84,7 +84,7 @@ async function main() {
     try {
       let scan = await scanZk(conn, program, marketIds);
       await rewards.ensure(scan.markets.values()); // a market created after startup gets its reward account before its first forfeit
-      let posted = bot ? (await bot.tick(scan.markets)).posted.length > 0 : false;
+      let posted = bot ? (await bot.tick(scan.markets, scan.slot)).posted.length > 0 : false;
       const hasPyth = [...scan.markets.values()].some((m) => m.priceSource?.kind === "pyth");
       if (pusher) { if ((await pusher.tick(scan)).length) posted = true; }
       else if (hasPyth && !warned.has("pythkey")) { warned.add("pythkey"); log("pyth: a market turned Pyth-priced after startup and PYTH_API_KEY is not set: its fills and forfeits will stall; set the key and restart"); }

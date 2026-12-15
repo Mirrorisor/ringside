@@ -229,10 +229,36 @@ impl Env {
         }
     }
 
-    pub async fn set_mark(&mut self, mark: u128) {
+    /// The real `set_mark` instruction. Returns its result, so tests can assert on the OC-04 move bound.
+    pub async fn try_set_mark(&mut self, mark: u128) -> Result<(), BanksClientError> {
         let a = self.authority.insecure_clone();
         let ix = self.authority_ix(a.pubkey(), zk::instruction::SetMark { mark_q64: mark }.data());
-        self.send(&[ix], &[&a]).await.unwrap();
+        self.send(&[ix], &[&a]).await
+    }
+
+    /// Posts a mark for a test scenario. Goes through the real instruction; a move larger than the OC-04 bound
+    /// (many scenarios here jump the price by more than 20% in one step) is written straight into the market
+    /// account instead, stamped with the current slot exactly as the instruction would.
+    pub async fn set_mark(&mut self, mark: u128) {
+        match self.try_set_mark(mark).await {
+            Ok(()) => {}
+            Err(e) => match e.unwrap() {
+                TransactionError::InstructionError(_, InstructionError::Custom(c)) if c == code(ZkError::MarkMoveTooLarge) => self.force_mark(mark).await,
+                other => panic!("set_mark: {other:?}"),
+            },
+        }
+    }
+
+    pub async fn force_mark(&mut self, mark: u128) {
+        let clock: solana_sdk::clock::Clock = self.ctx.banks_client.get_sysvar().await.unwrap();
+        let mut acc = self.ctx.banks_client.get_account(self.market).await.unwrap().expect("market exists");
+        let mut m = ZkMarket::try_deserialize(&mut acc.data.as_slice()).unwrap();
+        m.mark_q64 = mark;
+        m.mark_slot = clock.slot;
+        let mut data = Vec::new();
+        m.try_serialize(&mut data).unwrap();
+        acc.data[..data.len()].copy_from_slice(&data);
+        self.ctx.set_account(&self.market, &acc.into());
     }
 
     pub fn account_key(&self, id: u64) -> Pubkey {

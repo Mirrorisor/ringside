@@ -93,6 +93,41 @@ async fn set_params_bumps_version_and_validates() {
     assert_eq!(env.market().await.params_version, 2);
 }
 
+// OC-04: set_mark is bounded by constants (1% per slot since the last mark, at most 20% per update).
+#[tokio::test]
+async fn oc04_set_mark_first_mark_is_free_then_moves_are_bounded_by_slots_and_a_cap() {
+    let mut env = setup().await;
+    env.init_market().await;
+    assert_eq!(env.market().await.mark_q64, 0);
+    // the first mark: anything in range
+    env.try_set_mark(TEST_MARK_Q64 * 1000).await.unwrap();
+    env.try_set_mark(TEST_MARK_Q64).await.expect_err("-99.9% in one go is refused");
+    env.force_mark(TEST_MARK_Q64).await;
+    let m0 = env.market().await;
+    assert_eq!(m0.mark_q64, TEST_MARK_Q64);
+    let bad = |e| assert_eq!(custom_err(e), code(ZkError::MarkMoveTooLarge));
+    // 5% after about one slot: refused, in both directions; 1% passes
+    env.warp(1).await;
+    bad(env.try_set_mark(TEST_MARK_Q64 / 100 * 105).await.unwrap_err());
+    bad(env.try_set_mark(TEST_MARK_Q64 / 100 * 95).await.unwrap_err());
+    assert_eq!(env.market().await.mark_q64, TEST_MARK_Q64, "a refused mark leaves the market untouched");
+    env.try_set_mark(TEST_MARK_Q64 / 100 * 101).await.unwrap();
+    // after 25 slots a 20% move (up or down, from the stored mark) passes and 21% does not
+    let base = env.market().await.mark_q64;
+    env.warp(25).await;
+    bad(env.try_set_mark(base * 121 / 100).await.unwrap_err());
+    bad(env.try_set_mark(base * 79 / 100).await.unwrap_err());
+    env.try_set_mark(base * 120 / 100).await.unwrap();
+    let base = env.market().await.mark_q64;
+    env.warp(25).await;
+    bad(env.try_set_mark(base * 79 / 100).await.unwrap_err());
+    env.try_set_mark((base * 80).div_ceil(100)).await.unwrap();
+    // the range check still applies
+    env.warp(25).await;
+    let e = env.try_set_mark(0).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadMark));
+}
+
 // ZKP-01: PerpsMarket-priced markets are refused on every build until the launch-pricing fix is merged.
 #[tokio::test]
 async fn zkp01_init_market_refuses_a_perps_market_price_source() {

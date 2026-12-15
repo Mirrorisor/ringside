@@ -50,7 +50,8 @@ pub mod ringside_zk_perps {
         Ok(())
     }
 
-    /// Sets the stored mark of an Authority-priced market. Devnet builds only.
+    /// Sets the stored mark of an Authority-priced market. Devnet builds only. After the first mark, a move is bounded
+    /// by `MAX_MARK_MOVE_BPS_PER_SLOT` per elapsed slot and `MAX_MARK_MOVE_BPS` per update (OC-04).
     pub fn set_mark(ctx: Context<AuthorityOnly>, mark_q64: u128) -> Result<()> {
         #[cfg(not(feature = "devnet"))]
         {
@@ -62,8 +63,11 @@ pub mod ringside_zk_perps {
             let m = &mut ctx.accounts.market;
             require!(m.price_source == PriceSource::Authority, ZkError::NotAuthorityPriced);
             require!(mark_q64 >= 1 && mark_q64 < (1u128 << PRICE_BITS), ZkError::BadMark);
+            let slot = Clock::get()?.slot;
+            // OC-04: the first mark is free; later ones are bounded by constants (no extra account fields).
+            check_mark_move(m.mark_q64, m.mark_slot, mark_q64, slot)?;
             m.mark_q64 = mark_q64;
-            m.mark_slot = Clock::get()?.slot;
+            m.mark_slot = slot;
             Ok(())
         }
     }
