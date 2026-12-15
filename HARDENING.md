@@ -50,7 +50,10 @@ cargo install anchor-cli --version 0.31.1 --locked                              
 
 ## Build and run
 ```
-anchor build                      # SBF .so in target/deploy (ringside_launch 593,120 B, ringside_perps ~897 kB); -> OK
+anchor build -p ringside_launch && anchor build -p ringside_perps   # SBF .so in target/deploy (ringside_launch 593,120 B, ringside_perps ~897 kB); -> OK
+# A plain `anchor build` now FAILS on ringside_zk_perps ("DEV verifying keys in a non-devnet build") while vk.rs holds the dev keys (CIR-1).
+# The zk program builds for devnet only: anchor build -p ringside_zk_perps -- --features devnet
+# and its tests run with: cargo test -p ringside_zk_perps --features devnet
 # NOT `cargo build-sbf` at the workspace root: feature unification (perps depends on launch with `cpi`) strips launch's entrypoint (896-byte .so).
 # Per program it is fine: cargo build-sbf --manifest-path programs/ringside_perps/Cargo.toml
 local-e2e/run.sh                  # builds, starts solana-test-validator on 127.0.0.1:8899 with both programs (upgradeable, authority = local wallet) + mock Metaplex, runs client/scripts/e2e-local.ts

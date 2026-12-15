@@ -49,6 +49,8 @@ jobs:
             exit 1
           fi
           grep -q "DEV verifying keys in a non-devnet build" vk-guard.log || { tail -30 vk-guard.log; echo "::error::the build failed, but not on the VK_IS_DEV guard"; exit 1; }
+          # exactly one compile error, so a second, unrelated one cannot hide behind the guard
+          grep -q "due to 1 previous error" vk-guard.log || { tail -30 vk-guard.log; echo "::error::the build has more than the one guard error"; exit 1; }
           echo "guard fired as expected"
       - name: The same crate builds with the devnet feature
         run: cargo check -p ringside_zk_perps --features devnet

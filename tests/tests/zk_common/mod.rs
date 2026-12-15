@@ -249,6 +249,17 @@ impl Env {
         }
     }
 
+    /// Rewrites the stored price source of the market account (a market of a kind `init_market` no longer creates).
+    pub async fn force_price_source(&mut self, ps: zk::PriceSource) {
+        let mut acc = self.ctx.banks_client.get_account(self.market).await.unwrap().expect("market exists");
+        let mut m = ZkMarket::try_deserialize(&mut acc.data.as_slice()).unwrap();
+        m.price_source = ps;
+        let mut data = Vec::new();
+        m.try_serialize(&mut data).unwrap();
+        acc.data[..data.len()].copy_from_slice(&data);
+        self.ctx.set_account(&self.market, &acc.into());
+    }
+
     pub async fn force_mark(&mut self, mark: u128) {
         let clock: solana_sdk::clock::Clock = self.ctx.banks_client.get_sysvar().await.unwrap();
         let mut acc = self.ctx.banks_client.get_account(self.market).await.unwrap().expect("market exists");

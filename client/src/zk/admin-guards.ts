@@ -1,8 +1,13 @@
 import { readFileSync } from "node:fs";
 import { Keypair } from "@solana/web3.js";
+import { MARK_MOVE_BPS_CAP } from "./keeper.js";
 
-/** Guards of scripts/zk-market-admin.mjs `final-mark`: refuse a mark that looks like a typo or that would overwrite a live feed, unless forced. */
-export const MAX_MARK_JUMP = 0.5;
+/**
+ * Guards of scripts/zk-market-admin.mjs `final-mark`: refuse a mark that looks like a typo or that would overwrite a live feed, unless forced.
+ * The jump limit is the program's per-update bound (`MAX_MARK_MOVE_BPS`, 20%), the same constant the keeper clamps to: a bigger move cannot be
+ * one `set_mark` anyway. With `--force` the script walks to a farther target in several bounded updates.
+ */
+export const MAX_MARK_JUMP = Number(MARK_MOVE_BPS_CAP) / 10_000;
 const Q64 = 2 ** 64;
 
 /** The mark as a USD number (display and the sanity ratio only; never sent anywhere). */
@@ -12,7 +17,7 @@ export function markUsd(markQ64: bigint): number { return Number(markQ64) / Q64;
 export function finalMarkRefusal(o: { usd: number; currentMarkQ64: bigint; markSlot: bigint; slot: bigint; maxMarkAgeSlots: bigint; force: boolean }): string | null {
   if (o.force) return null;
   const cur = markUsd(o.currentMarkQ64);
-  if (cur > 0 && Math.abs(o.usd / cur - 1) > MAX_MARK_JUMP) return `${o.usd} USD is more than ${MAX_MARK_JUMP * 100}% away from the current mark (${cur}): check --market-id and --usd, or pass --force`;
+  if (cur > 0 && Math.abs(o.usd / cur - 1) > MAX_MARK_JUMP) return `${o.usd} USD is more than ${MAX_MARK_JUMP * 100}% away from the current mark (${cur}), more than one set_mark may move: check --market-id and --usd, or pass --force to walk there in bounded steps`;
   if (o.slot - o.markSlot <= o.maxMarkAgeSlots) return `the current mark is fresh (${o.slot - o.markSlot} slots old, a feed or keeper is still posting it): pass --force to overwrite it`;
   return null;
 }

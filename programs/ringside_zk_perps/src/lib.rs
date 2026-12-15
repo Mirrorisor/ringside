@@ -161,6 +161,9 @@ pub mod ringside_zk_perps {
     ) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
+        // ZKP-01 (defence in depth): a market that already has a PerpsMarket source takes no new positions. Closes,
+        // settles and forfeits are untouched, so nobody is stuck.
+        require!(!matches!(m.price_source, PriceSource::PerpsMarket(_)), ZkError::PriceSourceDisabled);
         require!((tier_index as usize) < m.tiers.len(), ZkError::BadTier);
         let tier = m.tiers[tier_index as usize];
         let mark = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?.q64;

@@ -197,21 +197,45 @@ export type MarkTick = "set" | "rate-limited" | "unchanged" | "fetch-failed" | "
 export const MARK_MOVE_BPS_PER_SLOT = 100n;
 export const MARK_MOVE_BPS_CAP = 2000n;
 
+/** Slots after which a full per-update step (`MARK_MOVE_BPS_CAP`) is allowed again. */
+export const MARK_FULL_STEP_SLOTS = MARK_MOVE_BPS_CAP / MARK_MOVE_BPS_PER_SLOT;
+
 /**
  * The mark to post toward `target`, given the market's stored mark: `target` itself when it is inside what `set_mark` accepts, else the
- * nearest value that is (a step toward it, up or down). Free when there is no stored mark yet. `slot` is the slot the stored mark is compared
- * with; any slot at or before the one the transaction lands in is safe (the bound only widens with time), an unknown one counts as 1 elapsed slot.
- * The rounding matches the program: |new - old| * 10_000 <= old * allowedBps.
+ * nearest value that is (a step toward it, up or down). Free when there is no stored mark yet. An unchanged value is always allowed. `null`
+ * means nothing may move yet: no slot has passed since the stored mark (the program refuses any change in the same slot), so do not post.
+ * `slot` is the slot the stored mark is compared with; any slot at or before the one the transaction lands in is safe (the bound only widens
+ * with time); an unknown one counts as 1 elapsed slot. A move of one unit is always allowed from 1 elapsed slot on, so a tiny mark never freezes.
+ * The rounding matches the program: |new - old| * 10_000 <= old * allowedBps, or |new - old| <= 1.
  */
-export function clampMarkStep(target: bigint, onchain: { markQ64?: bigint; markSlot?: number } | undefined, slot: number | undefined): bigint {
+export function clampMarkStep(target: bigint, onchain: { markQ64?: bigint; markSlot?: number } | undefined, slot: number | undefined): bigint | null {
   const old = onchain?.markQ64;
   if (old === undefined || old === 0n) return target;
-  const elapsed = slot !== undefined && onchain?.markSlot !== undefined && slot > onchain.markSlot ? BigInt(slot - onchain.markSlot) : 1n;
+  if (target === old) return old;
+  const elapsed = slot === undefined || onchain?.markSlot === undefined ? 1n : slot > onchain.markSlot ? BigInt(slot - onchain.markSlot) : 0n;
+  if (elapsed === 0n) return null;
   const bps = MARK_MOVE_BPS_PER_SLOT * elapsed < MARK_MOVE_BPS_CAP ? MARK_MOVE_BPS_PER_SLOT * elapsed : MARK_MOVE_BPS_CAP;
-  const maxDiff = (old * bps) / 10_000n;
+  const maxDiff = (old * bps) / 10_000n > 1n ? (old * bps) / 10_000n : 1n;
   const lo = old - maxDiff, hi = old + maxDiff;
   const q = target < lo ? lo : target > hi ? hi : target;
   return q >= 1n ? q : 1n;
+}
+
+/**
+ * The marks to post, in order, to walk from `current` to `target` when each post waits `MARK_FULL_STEP_SLOTS` after the one before
+ * (so each may move the full per-update cap). Used by the admin script; the last entry is `target`.
+ */
+export function planMarkSteps(current: bigint, target: bigint): bigint[] {
+  const out: bigint[] = [];
+  let cur = current;
+  for (let i = 0; i < 10_000 && cur !== target; i++) {
+    const next = clampMarkStep(target, { markQ64: cur, markSlot: 0 }, Number(MARK_FULL_STEP_SLOTS));
+    if (next === null || next === cur) throw new Error("mark cannot move toward the target");
+    out.push(next);
+    cur = next;
+  }
+  if (cur !== target) throw new Error("target too far to reach");
+  return out;
 }
 
 export interface MarkBotOptions {
@@ -240,7 +264,7 @@ export class MarkBot {
     try { q = usdToMarkQ64(await this.o.fetchUsd()); }
     catch (e) { this.o.log?.(`mark-bot: no usable price (${e instanceof Error ? e.message : "fetch failed"})`); return "fetch-failed"; }
     if (this.o.onchain) {
-      try { const c = await this.o.onchain(); if (c) q = clampMarkStep(q, c, c.slot); } catch { /* unreadable: send as is, the program decides */ }
+      try { const c = await this.o.onchain(); if (c) { const st = clampMarkStep(q, c, c.slot); if (st === null) return "unchanged"; q = st; } } catch { /* unreadable: send as is, the program decides */ }
     }
     if (this.last !== null && q === this.last && now - this.lastAt < (this.o.heartbeatMs ?? MARK_HEARTBEAT_MS)) return "unchanged";
     try { await this.o.send(q); }
@@ -733,9 +757,11 @@ export class MultiMarkBot {
       }
       let q: bigint | null = null;
       if (usd !== undefined && usd !== null) { try { q = usdToMarkQ64(usd); } catch { q = null; } }
-      if (q !== null) q = clampMarkStep(q, markets.get(id), slot); // a far price is approached in bounded steps, one per post
       if (q === null) { this.once(`${id}:price`, `mark-bot: no usable price for market ${id}, skipped`); continue; }
       this.clear(id);
+      // a far price is approached in bounded steps, one per post; in the slot of the stored mark nothing may move, so skip until the next tick
+      q = clampMarkStep(q, markets.get(id), slot);
+      if (q === null) continue;
       const l = this.last.get(id);
       if (l && l.q === q && now - l.at < beat) continue;
       marks.push({ marketId: id, markQ64: q });

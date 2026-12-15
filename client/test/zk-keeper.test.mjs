@@ -660,12 +660,17 @@ test("OC-04 clampMarkStep: free first mark; within the bound passes; beyond it s
   assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 90 }, 100), old + old / 10n);
   assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 0 }, 1000), old + old / 5n);
   assert.equal(clampMarkStep(1n, { markQ64: old, markSlot: 0 }, 1000), old - old / 5n);
-  // a slot at or behind the stored one counts as one elapsed slot
-  assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 500 }, 100), old + old / 100n);
+  // no slot has passed since the stored mark (or the clock is behind it): the program refuses any change, so nothing is posted; unchanged is fine
+  assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 100 }, 100), null);
+  assert.equal(clampMarkStep(old + 1n, { markQ64: old, markSlot: 500 }, 100), null);
+  assert.equal(clampMarkStep(old, { markQ64: old, markSlot: 500 }, 100), old);
   assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 100 }, undefined), old + old / 100n, "unknown slot: assume 1");
-  // the bound rounds down, as in the program: a mark too small to move by a whole unit stays (3 -> 3, 5 -> 6), and the result is never zero
+  // a tiny mark is never frozen: one unit per elapsed slot at least (3 -> 4 and 3 -> 2, 5 -> 6), and the result is never zero
+  assert.equal(clampMarkStep(10n, { markQ64: 3n, markSlot: 0 }, 1), 4n);
+  assert.equal(clampMarkStep(1n, { markQ64: 3n, markSlot: 0 }, 1000), 2n);
   assert.equal(clampMarkStep(10n, { markQ64: 5n, markSlot: 0 }, 1000), 6n);
-  assert.equal(clampMarkStep(1n, { markQ64: 3n, markSlot: 0 }, 1000), 3n);
+  assert.equal(clampMarkStep(1n, { markQ64: 1n, markSlot: 0 }, 1000), 1n);
+  assert.equal(clampMarkStep(9n, { markQ64: 3n, markSlot: 5 }, 5), null, "same slot: nothing, not even one unit");
 });
 
 test("OC-04 multi mark-bot: a price far from the on-chain mark is posted as a bounded step, and the next tick steps again until it arrives", async () => {
@@ -683,6 +688,10 @@ test("OC-04 multi mark-bot: a price far from the on-chain mark is posted as a bo
   advance(25_000);
   await b.tick(m(), 1_520);
   assert.deepEqual(flat(sent).at(-1), [1, 150n * Q], "the last step lands on the price");
+  // in the slot of the stored mark nothing is posted
+  const same = bot([[1, { kind: "hl", coin: "SOL" }]]);
+  assert.deepEqual((await same.b.tick(markets({ 1: { ...mk(), markQ64: 100n * Q, markSlot: 2_000 } }), 2_000)).posted, []);
+  assert.equal(same.sent.length, 0);
   // without chain state (or a slot) the bot behaves as before
   const plain = bot([[1, { kind: "hl", coin: "SOL" }]]);
   await plain.b.tick(markets({ 1: mk() }));
@@ -694,4 +703,8 @@ test("OC-04 mark-bot: with on-chain state the single-market bot also steps towar
   const bot1 = new MarkBot({ fetchUsd: async () => 150, send: async (q) => { sent.push(q); }, nowMs: () => 0, onchain: async () => ({ markQ64: 100n * Q, markSlot: 0, slot: 10 }) });
   assert.equal(await bot1.tick(), "set");
   assert.deepEqual(sent, [110n * Q]);
+  const sent2 = [];
+  const same = new MarkBot({ fetchUsd: async () => 150, send: async (q) => { sent2.push(q); }, nowMs: () => 0, onchain: async () => ({ markQ64: 100n * Q, markSlot: 10, slot: 10 }) });
+  assert.equal(await same.tick(), "unchanged");
+  assert.deepEqual(sent2, [], "same slot as the stored mark: nothing is posted");
 });

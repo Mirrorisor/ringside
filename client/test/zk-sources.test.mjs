@@ -118,14 +118,17 @@ test("parseSources: fixed:<usd> holds a price; non-positive, non-finite and garb
   }
 });
 
-import { finalMarkRefusal, markUsd } from "../dist/zk/admin-guards.js";
-test("final-mark guards: >50% jump and a fresh mark are refused; a stale, close price passes; --force overrides", () => {
+import { finalMarkRefusal, markUsd, MAX_MARK_JUMP } from "../dist/zk/admin-guards.js";
+test("final-mark guards: >20% jump (the program's per-update bound) and a fresh mark are refused; a stale, close price passes; --force overrides", () => {
   const cur = usdToMarkQ64(0.0042);
-  const base = { usd: 0.0031, currentMarkQ64: cur, markSlot: 1000n, slot: 5000n, maxMarkAgeSlots: 300n, force: false };
+  const base = { usd: 0.0036, currentMarkQ64: cur, markSlot: 1000n, slot: 5000n, maxMarkAgeSlots: 300n, force: false };
   assert.ok(Math.abs(markUsd(cur) - 0.0042) < 1e-12);
   assert.equal(finalMarkRefusal(base), null);
-  assert.match(finalMarkRefusal({ ...base, usd: 0.0001 }), /more than 50% away/);
-  assert.match(finalMarkRefusal({ ...base, usd: 0.0064 }), /more than 50% away/);
+  assert.match(finalMarkRefusal({ ...base, usd: 0.0001 }), /more than 20% away/);
+  assert.match(finalMarkRefusal({ ...base, usd: 0.0064 }), /more than 20% away/);
+  assert.match(finalMarkRefusal({ ...base, usd: 0.0031 }), /more than 20% away/, "26% is more than one set_mark may move");
+  assert.equal(finalMarkRefusal({ ...base, usd: 0.0042 * 1.19 }), null);
+  assert.equal(MAX_MARK_JUMP, 0.2);
   assert.match(finalMarkRefusal({ ...base, slot: 1200n }), /fresh/);
   assert.match(finalMarkRefusal({ ...base, slot: 1300n }), /fresh/); // exactly max_mark_age old is still fresh
   assert.equal(finalMarkRefusal({ ...base, slot: 1301n }), null);
@@ -166,4 +169,20 @@ test("item 15: both scripts report a missing keypair file as 'cannot read ... fi
   const good = join(dir, "good.json"); writeFileSync(good, JSON.stringify(Array.from(Keypair.generate().secretKey)));
   const init2 = spawnSync(process.execPath, [new URL("../scripts/zk-devnet-init.mjs", import.meta.url).pathname, ...base, "--mint", pk, "--keypair", good, "--admin-keypair", missing, "--tier", "memecoin"], { encoding: "utf8", cwd: dir });
   assert.match(init2.stderr, /cannot read --admin-keypair file/);
+});
+
+import { planMarkSteps, MARK_FULL_STEP_SLOTS } from "../dist/zk/keeper.js";
+test("final-mark walk: a far target is reached in bounded steps, each at most 20% of the one before, ending exactly on the target", () => {
+  assert.equal(MARK_FULL_STEP_SLOTS, 20n);
+  const cur = usdToMarkQ64(0.0042), tgt = usdToMarkQ64(0.0031);
+  const steps = planMarkSteps(cur, tgt);
+  assert.equal(steps.length, 2);
+  assert.equal(steps.at(-1), tgt);
+  let prev = cur;
+  for (const q of steps) { assert.ok((q > prev ? q - prev : prev - q) * 10_000n <= prev * 2000n); prev = q; }
+  assert.deepEqual(planMarkSteps(cur, cur * 11n / 10n), [cur * 11n / 10n], "inside the bound: one update");
+  assert.deepEqual(planMarkSteps(cur, cur), []);
+  const up = planMarkSteps(usdToMarkQ64(1), usdToMarkQ64(1000));
+  assert.ok(up.length >= 38 && up.length <= 40, `${up.length} steps for x1000`);
+  assert.equal(up.at(-1), usdToMarkQ64(1000));
 });

@@ -128,6 +128,49 @@ async fn oc04_set_mark_first_mark_is_free_then_moves_are_bounded_by_slots_and_a_
     assert_eq!(custom_err(e), code(ZkError::BadMark));
 }
 
+// OC-04: every set_mark stamps the slot, so a second change in the same slot (one transaction, many instructions) must be refused.
+#[tokio::test]
+async fn oc04_two_set_marks_in_one_transaction_cannot_chain_moves() {
+    let mut env = setup().await;
+    env.init_market().await;
+    env.try_set_mark(TEST_MARK_Q64).await.unwrap();
+    env.warp(30).await;
+    let a = env.authority.insecure_clone();
+    let one = |env: &Env, m: u128| env.authority_ix(a.pubkey(), zk::instruction::SetMark { mark_q64: m }.data());
+    // +1% then +1% again, in one transaction, in one slot: the first is fine alone, the second is a change in the same slot
+    let m1 = TEST_MARK_Q64 / 100 * 101;
+    let m2 = m1 / 100 * 101;
+    let (i1, i2) = (one(&env, m1), one(&env, m2));
+    let e = env.send(&[i1, i2], &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::MarkMoveTooLarge));
+    assert_eq!(env.market().await.mark_q64, TEST_MARK_Q64, "the whole transaction rolled back");
+    // 35 chained +1% moves are refused the same way
+    let ixs: Vec<_> = (1..=35u32).map(|k| one(&env, TEST_MARK_Q64 + TEST_MARK_Q64 / 100 * k as u128)).collect();
+    let e = env.send(&ixs, &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::MarkMoveTooLarge));
+    // an unchanged value in the same slot is accepted (it only refreshes the slot), a change is not
+    let (i1, i2) = (one(&env, m1), one(&env, m1));
+    env.send(&[i1, i2], &[&a]).await.unwrap();
+    let (i3, i4) = (one(&env, m1), one(&env, m1 + 1));
+    let e = env.send(&[i3, i4], &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::MarkMoveTooLarge));
+}
+
+// Defence in depth for ZKP-01: a market that already has a PerpsMarket source takes no new positions.
+#[tokio::test]
+async fn zkp01_request_open_refuses_an_existing_perps_market_priced_market() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.force_price_source(zk::PriceSource::PerpsMarket(Pubkey::new_unique())).await;
+    let e = env.request(1, &f, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PriceSourceDisabled));
+    // the same request on the normal (Authority) market is accepted
+    let mut env = setup().await;
+    env.ready().await;
+    env.request(1, &f, TIER).await.unwrap();
+}
+
 // ZKP-01: PerpsMarket-priced markets are refused on every build until the launch-pricing fix is merged.
 #[tokio::test]
 async fn zkp01_init_market_refuses_a_perps_market_price_source() {

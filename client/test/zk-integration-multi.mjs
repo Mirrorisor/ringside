@@ -436,11 +436,11 @@ async function run(url, programId, tmp, stubs, upgradeAuthority) {
   const solBefore = big((await authProg.account.zkMarket.fetch(solPda)).markQ64);
   const freshMark = await markNow();
   await send(await setMarkIx(authProg, { marketId: MEME_ID, authority: authority.publicKey, markQ64: freshMark }), [authority]); // make the mark fresh right now
-  const fresh = admin("final-mark", "--usd", String(finalUsd));
+  const fresh = admin("final-mark", "--usd", "0.0036"); // inside one update's 20% bound, so only freshness stops it
   assert.notEqual(fresh.status, 0, "a fresh mark is not overwritten without --force");
   assert.match(fresh.stderr, /fresh/);
   const typoUsd = admin("final-mark", "--usd", "0.0001");
-  assert.match(typoUsd.stderr, /more than 50% away/);
+  assert.match(typoUsd.stderr, /more than 20% away/);
   assert.equal(big((await authProg.account.zkMarket.fetch(solPda)).markQ64), solBefore, "the other market's mark never moved");
   const badKey = path.join(tmp, "notakey.json"); writeFileSync(badKey, "super-secret-contents", { mode: 0o600 });
   const bk = spawnSync(process.execPath, [path.join(here, "../scripts/zk-market-admin.mjs"), "close-opens", "--rpc", url, "--program", programId.toBase58(), "--keypair", badKey, "--market-id", String(MEME_ID), "--address", memePda.toBase58()], { encoding: "utf8", cwd: tmp });
@@ -448,7 +448,7 @@ async function run(url, programId, tmp, stubs, upgradeAuthority) {
   assert.ok(!bk.stderr.includes("super-secret") && !bk.stdout.includes("super-secret"), "the key file's contents are never quoted");
   const gone = spawnSync(process.execPath, [path.join(here, "../scripts/zk-market-admin.mjs"), "close-opens", "--rpc", url, "--program", programId.toBase58(), "--keypair", path.join(tmp, "missing.json"), "--market-id", String(MEME_ID), "--address", memePda.toBase58()], { encoding: "utf8", cwd: tmp });
   assert.match(gone.stderr, /cannot read --keypair file/, "a missing key file is not called a bad JSON array");
-  const fm = admin("final-mark", "--usd", String(finalUsd), "--force");
+  const fm = admin("final-mark", "--usd", String(finalUsd), "--force"); // ~26% below the mark: walked in two bounded set_marks
   assert.equal(fm.status, 0, `final-mark failed: ${(fm.stderr || "").split("\n")[0]}`);
   const afterMark = await authProg.account.zkMarket.fetch(memePda);
   assert.equal(big(afterMark.markQ64), usdToMarkQ64(finalUsd), "on-chain mark is the final price");
