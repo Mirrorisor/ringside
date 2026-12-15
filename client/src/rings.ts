@@ -5,6 +5,7 @@
  * programs from a fresh trading account. The flow:
  *
  *   identity wallet --shieldIn--> shielded balance --fundTradingAccount--> trading account
+ *   (the withdrawal is signed by a separate spend key, never by the identity wallet)
  *   trading account --(trade on ringside_perps)--> PnL --shieldOut--> shielded balance
  *
  * Built against @heliuslabs/spr 0.9.0-alpha. The SDK is alpha: names and
@@ -70,21 +71,49 @@ export async function connect(cfg: RingsConfig): Promise<SprClient> {
   });
 }
 
-/** A user's shielded identity: the Ed25519 seed signs both Solana and Rings. */
+/**
+ * A user's keys. Two Ed25519 keys come from one seed and must never meet on chain:
+ *
+ *   `signer`       the identity wallet. It holds the public USDC, so it appears in the
+ *                  shield-in deposit. Nothing after the shield-in may name it.
+ *   `spendSigner`  the Rings spend key (domain-separated from the seed). Shielded balances are
+ *                  owned by `keypair`, which is built from this key, so withdrawals are
+ *                  authorised by it and by nothing public. Its address is not derivable from
+ *                  the identity address without the seed.
+ */
 export interface ShieldedUser {
   signer: KeyPairSigner;
+  spendSigner: KeyPairSigner;
   keypair: ShieldedKeypair;
   wallet: Wallet;
   keys: LocalKeys;
 }
 
+/** The Rings spend seed: SHA-256 over a domain label and the identity seed. */
+export async function deriveSpendSeed(ownerSeed: Bytes32): Promise<Bytes32> {
+  const label = new TextEncoder().encode("ringside/rings-spend/v1");
+  const material = new Uint8Array(label.length + ownerSeed.length);
+  material.set(label, 0);
+  material.set(ownerSeed, label.length);
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", material)) as Bytes32;
+}
+
+/** The keys of a user, with no network access. */
+export async function deriveShieldedUserKeys(ownerSeed: Bytes32): Promise<Pick<ShieldedUser, "signer" | "spendSigner" | "keypair">> {
+  const spendSeed = await deriveSpendSeed(ownerSeed);
+  return {
+    signer: await createKeyPairSignerFromPrivateKeyBytes(ownerSeed),
+    spendSigner: await createKeyPairSignerFromPrivateKeyBytes(spendSeed),
+    keypair: ShieldedKeypair.fromKeypair(SigningKey.fromEd25519Bytes(spendSeed)),
+  };
+}
+
 export async function loadShieldedUser(client: SprClient, ownerSeed: Bytes32): Promise<ShieldedUser> {
-  const signer = await createKeyPairSignerFromPrivateKeyBytes(ownerSeed);
-  const keypair = ShieldedKeypair.fromKeypair(SigningKey.fromEd25519Bytes(ownerSeed));
+  const { signer, spendSigner, keypair } = await deriveShieldedUserKeys(ownerSeed);
   const wallet = new Wallet({ identity: keypair.shieldedAddress() });
   const keys = LocalKeys.fromKeypair(keypair, client.proofService);
   await syncWallet({ client, wallet, keys });
-  return { signer, keypair, wallet, keys };
+  return { signer, spendSigner, keypair, wallet, keys };
 }
 
 function submitter(client: SprClient) {
@@ -139,16 +168,19 @@ async function resync(client: SprClient, u: ShieldedUser, slot: bigint) {
   await syncWallet({ client, wallet: u.wallet, keys: u.keys, config: { requireSlot: slot } });
 }
 
-/** One-time: publish the user's shielded keys so others can pay them privately. */
+/**
+ * One-time: publish the user's shielded keys so others can pay them privately. The record is keyed
+ * by the Rings spend key, never the identity wallet, so it does not tie the two together.
+ */
 export async function register(client: SprClient, u: ShieldedUser, sponsor?: KeyPairSigner) {
   const tx = await buildRegistrationTransaction({
     client,
-    owner: u.signer.address,
+    owner: u.spendSigner.address,
     address: u.keypair.shieldedAddress(),
     payer: sponsor?.address,
   });
   if (tx === undefined) return; // already registered with these keys
-  await submitter(client)(tx, sponsor ? [sponsor, u.signer] : [u.signer]);
+  await submitter(client)(tx, sponsor ? [sponsor, u.spendSigner] : [u.spendSigner]);
 }
 
 /**
@@ -181,10 +213,30 @@ export async function deriveTradingAccount(ownerSeed: Bytes32, index: number): P
   return createKeyPairSignerFromPrivateKeyBytes(digest);
 }
 
+/** Injection points so the funding flow can be tested without a prover, an indexer or a clock. */
+export interface FundingDeps {
+  buildWithdrawal: typeof buildWithdrawalTransaction;
+  sponsor: typeof sponsorTransaction;
+  resync: (client: SprClient, u: ShieldedUser, slot: bigint) => Promise<void>;
+  sleep: (ms: number) => Promise<void>;
+}
+
+export interface FundingOptions {
+  /** Rounding, chunking and delays, as for `planUnlinkableWithdrawal`. */
+  plan?: Parameters<typeof planUnlinkableWithdrawal>[1];
+  deps?: Partial<FundingDeps>;
+}
+
 /**
  * Step 2: withdraw margin from the shielded balance straight into a fresh
  * trading account. Ringside's relayer pays the SOL fee, so the trading account
  * is never funded from a traceable wallet.
+ *
+ * The withdrawal is authorised by the Rings spend key (`u.spendSigner`), which never
+ * held public USDC, and the identity wallet appears nowhere in it. The amount goes through
+ * `planUnlinkableWithdrawal`: rounded down to a multiple of $10, split into at most three
+ * chunks, each after a random delay. The rounding remainder stays shielded. An amount under
+ * one rounding step is refused.
  */
 export async function fundTradingAccount(
   client: SprClient,
@@ -193,18 +245,25 @@ export async function fundTradingAccount(
   amount: bigint,
   relayer: RelayerEndpoint,
   asset: Address = USDC_MINT,
+  opts: FundingOptions = {},
 ) {
-  const tx = await buildWithdrawalTransaction({
-    client,
-    wallet: u.wallet,
-    keys: u.keys,
-    feePayer: relayer.address, // sponsored: owner co-signs, relayer pays
-    recipient: tradingAccount,
-    asset,
-    amount,
-  });
-  const slot = await sponsorTransaction(client, relayer, tx, [u.signer]);
-  await resync(client, u, slot);
+  const d: FundingDeps = { buildWithdrawal: buildWithdrawalTransaction, sponsor: sponsorTransaction, resync, sleep: (ms) => new Promise((r) => setTimeout(r, ms)), ...opts.deps };
+  const plan = planUnlinkableWithdrawal(amount, opts.plan);
+  if (plan.length === 0) throw new Error(`Funding needs at least ${opts.plan?.roundTo ?? 10_000_000n} base units (one rounding step); got ${amount}.`);
+  for (const chunk of plan) {
+    await d.sleep(chunk.delayMs);
+    const tx = await d.buildWithdrawal({
+      client,
+      wallet: u.wallet,
+      keys: u.keys, // proof authority for the shielded balance, derived from the spend key
+      feePayer: relayer.address, // sponsored: the spend key co-signs, the relayer pays
+      recipient: tradingAccount,
+      asset,
+      amount: chunk.amount,
+    });
+    const slot = await d.sponsor(client, relayer, tx, [u.spendSigner]);
+    await d.resync(client, u, slot);
+  }
 }
 
 /**
@@ -254,7 +313,7 @@ export async function payRewardsPrivately(
       asset: USDC_MINT,
       payments: batch,
     });
-    const slot = await submitter(client)(tx, [treasury.signer]);
+    const slot = await submitter(client)(tx, [treasury.signer, treasury.spendSigner]); // fee payer, plus the owner of the spent UTXOs
     await resync(client, treasury, slot);
   }
 }

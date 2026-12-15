@@ -6,7 +6,10 @@
  *   trading account --sponsored shield out--> Rings
  *
  * The identity wallet is the only account that ever pays its own fee (the
- * shield-in). The trading account never holds SOL.
+ * shield-in). The trading account never holds SOL. The withdrawal is signed
+ * by a separate Rings spend key and goes through planUnlinkableWithdrawal
+ * (rounded to $10, split, delayed 1-15 min per chunk; RINGS_FAST=1 shortens
+ * the delays for a quick run, RINGS_FAST is for devnet only).
  *
  * Reads the Helius key from HELIUS_KEY_FILE (default: Documents/helius-key.txt),
  * which may hold the key or a full RPC URL. Needs the relayer and keeper running.
@@ -82,7 +85,7 @@ async function main() {
   }
   if (shielded() < 10) {
     await mintTo(connection, wallet, usdcMint, idUsdc, wallet, 25 * USDC);
-    step("Shield in: identity wallet deposits 20 test USDC into Rings (the only public link)");
+    step("Shield in: identity wallet deposits 20 test USDC into Rings (the only public link; Rings keeps the funds under a separate spend key)");
     await shieldIn(client, user, address(idUsdc.toBase58()), 20n * BigInt(USDC), asset);
     console.log(`  shielded test USDC: $${shielded().toFixed(2)}`);
   }
@@ -95,8 +98,9 @@ async function main() {
   console.log(`\nTrading account ${trader.publicKey.toBase58()} (index ${idx})`);
 
   const relayer = await relayerInfo(relayerUrl);
-  step("Private funding: Rings withdraws 10 test USDC straight to the trading account; the relayer pays");
-  await fundTradingAccount(client, user, address(trader.publicKey.toBase58()), 10n * BigInt(USDC), relayer, asset);
+  step("Private funding: Rings withdraws 10 test USDC straight to the trading account; the relayer pays, the spend key signs, the identity wallet does not");
+  const fast = process.env.RINGS_FAST === "1" ? { minDelayMs: 1_000, maxDelayMs: 3_000 } : {};
+  await fundTradingAccount(client, user, address(trader.publicKey.toBase58()), 10n * BigInt(USDC), relayer, asset, { plan: fast });
   const traderUsdc = getAssociatedTokenAddressSync(usdcMint, trader.publicKey);
   console.log(`  trading account: $${(Number((await getAccount(connection, traderUsdc)).amount) / USDC).toFixed(2)} USDC, ${await connection.getBalance(trader.publicKey)} lamports`);
   console.log(`  shielded test USDC left: $${shielded().toFixed(2)}`);
