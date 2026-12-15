@@ -5,6 +5,10 @@
  *   "Ringside devnet faucet v1\nwallet: <base58>\nday: <YYYY-MM-DD UTC>"
  * Limits per UTC day: 1 per wallet, 2 per IP, 50 globally. Payout: 1,000 test USDC + 0.05 SOL in ONE transaction.
  *
+ * IP privacy: a record keeps HMAC-SHA256(daySalt, ipKey(ip)), never the address. The day salt is 32 random bytes per UTC day, held in memory and in the
+ * claims file for that day only (so a restart the same day keeps the per-IP limits); at the day rollover it is replaced and the old one is gone, so an
+ * old hash cannot be recomputed from an address afterwards.
+ *
  * Crash safety: the payout transaction is built and SIGNED first (so its signature is known), the record is written as "pending"
  * (atomic temp + rename) and only then broadcast. A record still pending after a crash is settled by asking the chain about that exact
  * signature: landed -> sent; blockhash expired without landing -> failed (the wallet may claim again, nothing was paid);
@@ -13,6 +17,7 @@
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isIPv6 } from "node:net";
+import { createHmac, randomBytes } from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
 import { claimMessage, utcDay } from "./faucet-claim.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
@@ -32,7 +37,9 @@ const BALANCES_TIMEOUT_MS = 10_000;
 
 export type ClaimStatus = "pending" | "sent" | "failed";
 export interface ClaimRecord {
-  wallet: string; day: string; ip: string; status: ClaimStatus;
+  wallet: string; day: string;
+  /** HMAC-SHA256(that day's salt, ipKey(ip)), hex. The raw IP is never stored. Absent on records from before the hash (their raw IP is dropped on load). */
+  ipHash?: string; status: ClaimStatus;
   usdcSig?: string; solSig?: string; raw?: string; lastValidBlockHeight?: number;
 }
 export type ChainStatus = "confirmed" | "failed" | "pending" | "expired";
@@ -109,6 +116,7 @@ const short = (w: string) => `${w.slice(0, 4)}..${w.slice(-4)}`;
 
 export class Faucet {
   private records: ClaimRecord[];
+  private salt: { day: string; key: string } | null = null;
   private locks = new Map<string, Promise<unknown>>();
   private readonly chain: FaucetChain; private readonly path: string; private readonly now: () => number;
   private readonly log: (m: string) => void; private readonly limits: { perWallet: number; perIp: number; global: number };
@@ -129,7 +137,34 @@ export class Faucet {
     let j: any;
     try { j = JSON.parse(readFileSync(this.path, "utf8")); } catch { throw new Error("faucet claims file is unreadable; refusing to start (fix or remove it by hand)"); }
     if (!j || !Array.isArray(j.claims)) throw new Error("faucet claims file has an unexpected shape; refusing to start");
-    return j.claims;
+    const today = utcDay(this.now());
+    const s = j.salt;
+    if (s && typeof s.day === "string" && s.day === today && typeof s.key === "string" && /^[0-9a-f]{64}$/.test(s.key)) this.salt = { day: s.day, key: s.key };
+    const out: ClaimRecord[] = []; let migrated = false;
+    for (const r of j.claims as any[]) {
+      if (r && typeof r === "object" && "ip" in r) {
+        // Pre-hash record holding a raw IP. Today's: rehash with today's salt so the limits hold. Older: the IP only mattered for its own day, so drop the
+        // record, except a still-pending payout, which is kept (crash safety) without the address.
+        migrated = true;
+        const { ip, ...rest } = r;
+        if (rest.day === today && typeof ip === "string") out.push({ ...rest, ipHash: this.hashIp(ip, today) });
+        else if (rest.status === "pending") out.push(rest);
+        continue;
+      }
+      out.push(r);
+    }
+    this.records = out;
+    if (migrated) this.save();
+    return this.records;
+  }
+
+  /** The salt for `day`, made on first use (a new UTC day replaces yesterday's, which is then never written again). */
+  private saltFor(day: string): string {
+    if (!this.salt || this.salt.day !== day) this.salt = { day, key: randomBytes(32).toString("hex") };
+    return this.salt.key;
+  }
+  private hashIp(ip: string, day: string): string {
+    return createHmac("sha256", Buffer.from(this.saltFor(day), "hex")).update(ipKey(ip)).digest("hex");
   }
 
   /** Atomic: write a temp file in the same directory, fsync, rename over the real one. */
@@ -138,7 +173,9 @@ export class Faucet {
     this.records = this.records.filter((r) => r.day >= cutoff || r.status === "pending");
     mkdirSync(dirname(this.path), { recursive: true });
     const tmp = join(dirname(this.path), `.claims.${process.pid}.tmp`);
-    writeFileSync(tmp, JSON.stringify({ claims: this.records }));
+    const today = utcDay(this.now());
+    if (this.salt && this.salt.day !== today) this.salt = null; // yesterday's salt is dropped, not carried
+    writeFileSync(tmp, JSON.stringify({ salt: this.salt, claims: this.records }));
     const fd = openSync(tmp, "r"); try { fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(tmp, this.path);
   }
@@ -152,16 +189,15 @@ export class Faucet {
   }
 
   private live(day: string) { return this.records.filter((r) => r.day === day && r.status !== "failed"); }
-  private checkLimits(wallet: string, ip: string, day: string): void {
+  private checkLimits(wallet: string, ipHash: string, day: string): void {
     const l = this.live(day);
     if (l.filter((r) => r.wallet === wallet).length >= this.limits.perWallet) throw new FaucetError("already_claimed");
-    if (l.filter((r) => r.ip === ip).length >= this.limits.perIp) throw new FaucetError("ip_limit");
+    if (l.filter((r) => r.ipHash === ipHash).length >= this.limits.perIp) throw new FaucetError("ip_limit");
     if (l.length >= this.limits.global) throw new FaucetError("global_limit");
   }
 
   async claim(req: ClaimRequest): Promise<{ ok: true; usdc: number; sol: number; signature: string }> {
     const { wallet, day, signature } = req;
-    const ip = typeof req.ip === "string" ? ipKey(req.ip) : req.ip;
     if (typeof wallet !== "string" || wallet.length > 44 || typeof day !== "string" || !DAY_RE.test(day) || typeof signature !== "string" || signature.length > 100
       || Buffer.from(signature, "base64").length !== 64) throw new FaucetError("bad_request");
     try { if (new PublicKey(wallet).toBase58() !== wallet) throw 0; } catch { throw new FaucetError("bad_request"); }
@@ -172,6 +208,7 @@ export class Faucet {
       const today = utcDay(this.now()); // quota day: the server's UTC date, whichever acceptable day was signed
       for (const r of this.live(today).filter((x) => x.wallet === wallet && x.status === "pending")) await this.settle(r);
       if (this.live(today).some((x) => x.wallet === wallet && x.status === "pending")) throw new FaucetError("pending");
+      const ip = this.hashIp(typeof req.ip === "string" ? req.ip : String(req.ip), today);
       this.checkLimits(wallet, ip, today);
       const bal = await this.chain.balances();
       if (!(bal.usdc >= CLAIM_USDC) || !(bal.sol >= CLAIM_SOL + SOL_RESERVE)) {
@@ -183,7 +220,7 @@ export class Faucet {
       try { p = await this.chain.prepare(wallet); } catch { this.log("faucet: could not build the payout"); throw new FaucetError("send_failed"); }
       // No await between this re-check and the pending record, so concurrent claims for other wallets cannot overshoot the IP/global caps.
       this.checkLimits(wallet, ip, today);
-      const rec: ClaimRecord = { wallet, day: today, ip, status: "pending", usdcSig: p.signature, solSig: p.signature, raw: p.raw, lastValidBlockHeight: p.lastValidBlockHeight };
+      const rec: ClaimRecord = { wallet, day: today, ipHash: ip, status: "pending", usdcSig: p.signature, solSig: p.signature, raw: p.raw, lastValidBlockHeight: p.lastValidBlockHeight };
       this.records.push(rec);
       this.save();
       try { await this.chain.broadcast(p.raw); } catch { this.log(`faucet: broadcast failed for ${short(wallet)}, checking the chain`); }

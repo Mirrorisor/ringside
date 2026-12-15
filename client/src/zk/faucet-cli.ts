@@ -20,7 +20,7 @@ import type http from "node:http";
 import { zkProgram } from "./program.js";
 import type { ZkProgram } from "./program.js";
 import { Faucet } from "./faucet.js";
-import { createFaucetServer, faucetMint, loadFaucetKeypair, solanaFaucetChain } from "./faucet-server.js";
+import { createFaucetServer, faucetMint, loadFaucetKeypair, solanaFaucetChain, trustedProxyFromEnv } from "./faucet-server.js";
 import { fetchMarkets, resolveSources } from "./keeper.js";
 
 const RETRY_MS = 60_000;
@@ -50,7 +50,8 @@ async function start(conn: Connection, program: ZkProgram, marketIds: number[], 
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("bad ZK_FAUCET_PORT");
   const faucet = new Faucet({ chain: solanaFaucetChain(conn, kp, mint), storePath: resolve(process.env.ZK_FAUCET_CLAIMS?.trim() || "/data/zk-faucet/claims.json"), log });
   await faucet.reconcile(); // settle anything left pending by a crash before taking requests
-  const server = createFaucetServer({ faucet, log });
+  const proxy = await trustedProxyFromEnv(process.env.FAUCET_TRUSTED_PROXY, 60_000, log); // Caddy only; unset = socket address only
+  const server = createFaucetServer({ faucet, log, trustProxy: proxy.trust });
   server.listen(port, "0.0.0.0");
   setInterval(async () => {
     faucet.reconcile().catch(() => log("faucet: reconcile error"));
