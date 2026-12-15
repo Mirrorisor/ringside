@@ -92,3 +92,11 @@ test("hosted MCP over HTTP: POST /mcp on the indexer, GET refused, junk is a par
   }
   assert.ok(HOSTED_TOOLS.every((t) => !/account|secret|proof/i.test(Object.keys(t.inputSchema.properties).join(","))));
 });
+
+test("hosted MCP: templates name the real token and system programs", async () => {
+  const s = new HostedMcp({ markets, programId: PROGRAM, cluster: "devnet", idl });
+  const t = body(await s.handle(call("tx_template", { instruction: "settle", marketId: 1 }), { overLimit: false }));
+  assert.equal(t.accounts.find((a) => a.name === "token_program").address, "TokenkegQfxyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+  const o = body(await s.handle(call("tx_template", { instruction: "request_open", marketId: 1 }), { overLimit: false }));
+  assert.equal(o.accounts.find((a) => a.name === "system_program").address, "11111111111111111111111111111111");
+});

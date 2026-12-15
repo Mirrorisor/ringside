@@ -12,6 +12,7 @@
  * `params._meta["x402/payment"]`; an unpaid call over the limit returns a tool error whose
  * `_meta["x402/payment-required"]` holds the quote, and a paid one returns `_meta["x402/payment-response"]`.
  */
+import { TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import type { AgentMarket, AgentMarketSource } from "./agent-api.js";
 import type { PaidReads } from "./agent-paid.js";
 
@@ -78,7 +79,7 @@ export class HostedMcp {
     if (typeof name !== "string" || !(name in TEMPLATES)) throw new Error(`instruction must be one of ${Object.keys(TEMPLATES).join(", ")}.`);
     const t = TEMPLATES[name];
     const ix = this.o.idl?.instructions.find((i) => i.name === name);
-    const known: Record<string, string> = { market: m.address, token_program: "TokenkegQfeZyiNwAJbNbGKPFXCWPMNsg9QwBDf5", system_program: "11111111111111111111111111111111" };
+    const known: Record<string, string> = { market: m.address, token_program: TOKEN_PROGRAM_ID.toBase58(), system_program: "11111111111111111111111111111111" };
     return {
       cluster: this.o.cluster, programId: this.o.programId, instruction: name, marketId: m.id,
       accounts: ix ? ix.accounts.map((a) => ({ name: a.name, address: known[a.name] ?? null })) : null,
