@@ -1,0 +1,15 @@
+.anchor
+target
+**/*.rs.bk
+node_modules
+test-ledger
+.yarn
+.surfpool
+encrypted-ixs/arcis_temp_target
+build
+encrypted-ixs/src/main.rs
+artifacts/
+math/target
+*keypair*.json
+results/*.local.*
+results/
