@@ -18,6 +18,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { AGENT_PATHS, llmsTxt, openApi, type AgentMarketSource } from "./agent-api.js";
 import { b64json, readPaymentHeader, type PaidReads } from "./agent-paid.js";
+import { HOSTED_MCP_PATH, type HostedMcp } from "./agent-mcp.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { bundles, holderBalances, insiders, snipers, topHolderConcentration } from "./flags.js";
 import { DEFAULT_CREATOR_COINS, MAX_CREATOR_COINS } from "./creators.js";
@@ -74,6 +75,8 @@ export interface IndexerOptions {
   publicUrl?: string;
   /** Paid agent reads over the free limit (agent access PR 5). Without it, over the limit is a plain 429. */
   paidReads?: PaidReads;
+  /** Hosted read MCP at POST /mcp (agent access PR 8), under the same per-IP limit. */
+  hostedMcp?: HostedMcp;
 }
 
 class HttpError extends Error {
@@ -274,6 +277,16 @@ export function createIndexerServer(opts: IndexerOptions): Server {
     if (path === "/webhooks/helius") {
       if (req.method !== "POST") throw new HttpError(405, "method not allowed");
       return webhook(req, res);
+    }
+    if (path === HOSTED_MCP_PATH && opts.hostedMcp) {
+      if (req.method !== "POST") throw new HttpError(405, "method not allowed");
+      const overLimit = (rl?.take(ipOf(req)) ?? 0) > 0;
+      let msg: unknown;
+      try { msg = JSON.parse(await readBody(req)); } catch (e) { if (e instanceof HttpError) throw e; return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); }
+      if (!msg || typeof msg !== "object" || Array.isArray(msg)) return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Send one JSON-RPC message." } });
+      const reply = await opts.hostedMcp.handle(msg as never, { overLimit });
+      if (!reply) { res.writeHead(202); return res.end(); }
+      return send(res, 200, reply);
     }
     if (req.method !== "GET") throw new HttpError(405, "method not allowed");
     if (path === "/health") return send(res, 200, opts.signerQueue ? { ok: true, signerQueue: opts.signerQueue.stats() } : { ok: true });

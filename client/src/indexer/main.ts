@@ -13,6 +13,7 @@
  *   INDEXER_TRUST_PROXY=1         key clients by the last X-Forwarded-For entry (behind one trusted proxy)
  */
 import { DEVNET_READ_PRICE, PaidReads } from "./agent-paid.js";
+import { HostedMcp } from "./agent-mcp.js";
 import { HttpSettler } from "../credits/issuer.js";
 import { DEVNET_USDC } from "../facilitator.js";
 import { isAddress } from "./helius.js";
@@ -99,10 +100,15 @@ if (process.env.INDEXER_PAID_READS === "1") {
     publicUrl: process.env.INDEXER_PUBLIC_URL!,
   }, new HttpSettler(process.env.INDEXER_FACILITATOR_URL!, process.env.INDEXER_FACILITATOR_TOKEN!));
 }
+// Hosted read MCP (agent access PR 8): on with the agent read API when INDEXER_HOSTED_MCP=1.
+const hostedMcp = agentMarkets && process.env.INDEXER_HOSTED_MCP === "1"
+  ? new HostedMcp({ markets: agentMarkets, programId: zkProgramId, cluster: process.env.INDEXER_CLUSTER ?? "devnet", idl: JSON.parse(readFileSync(process.env.INDEXER_ZK_IDL!, "utf8")), paidReads })
+  : undefined;
 const server = createIndexerServer({
   store,
   agentMarkets,
   paidReads,
+  hostedMcp,
   publicUrl: process.env.INDEXER_PUBLIC_URL,
   signerQueue,
   webhookSecret: secret,

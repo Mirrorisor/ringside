@@ -147,6 +147,13 @@ Read-only (decision 8): market tools and unsigned transaction templates that the
 secret and accepts no signed position call. Free within the per-IP limit; x402 above it and for history (decision 6). Paths and an
 `llms.txt` are listed in an OpenAPI file in A PR3.
 
+Built (A PR8): the indexer serves the hosted read MCP at `POST /mcp` when `INDEXER_HOSTED_MCP=1` (needs the agent read API).
+One JSON-RPC message in, one out, no session. Tools: `markets`, `market` and `tx_template` (`request_open`, `refresh`,
+`request_close`, `settle`, `set_refresher`; the program, the public accounts filled in, and what the kit adds on the trader's
+machine). Any argument named like a secret, proof, signature or position is refused before payment is looked at. Over the free
+limit, a call carries x402 in `params._meta["x402/payment"]`; an unpaid one returns a tool error with
+`_meta["x402/payment-required"]`, and a paid one returns `_meta["x402/payment-response"]`.
+
 ## 9. What each service logs
 
 | Service | Keeps | Never keeps |
