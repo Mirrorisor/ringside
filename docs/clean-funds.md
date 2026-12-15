@@ -262,3 +262,27 @@ payouts U PR6 fixes it), `listfile.ts` (canonical list bytes, `list_hash`, stric
 snapshot and restore; `httpVendorScreen` for the vendor). A vendor error leaves a deposit waiting; it is never approved or refused on a
 fault. The list is published before its root is posted, and a failed post is retried on the next interval. Feeding `Deposited` events
 from the indexer and the real `post_root` call come with the pool (payouts plan) and C PRs 1 to 4, after the outside audit.
+
+## 15. Publishing the list and the postman key (C PR6)
+
+Code: `client/src/operator/publish.ts`, `client/src/operator/keystore.ts`. Tests: `client/test/operator-publish.test.mjs`.
+
+**Publishing.** Before a new approved-set root is posted, the canonical list file is put on every configured publisher and each copy is read back and checked against `list_hash` (`publishList`). If a publisher named as required fails, nothing is posted and the operator retries on its next step, so the chain never points at a root whose list nobody can fetch.
+
+- `kuboPublisher(apiUrl)` adds the file to a local IPFS (Kubo) node with pinning and CID v1, and reads it back with `cat`.
+- Arweave is only an interface for now. An Arweave upload needs a funded wallet, which costs money and is the owner's decision, so no Arweave publisher ships in this PR.
+
+**Postman key.** The key that signs `post_root` is held behind the `PostmanKey` interface, so a hardware or cloud key can replace it later without touching the service. `fileKey(path, cluster)` is the only implementation here, and it refuses to load when:
+
+- the cluster is not devnet (mainnet needs a non-file key, chosen at the key ceremony after the outside audit);
+- the file sits inside the repository;
+- the file can be read by group or others (use `chmod 600`).
+
+**Runbook (devnet).**
+
+1. `solana-keygen new -o ~/.ringside/postman.json && chmod 600 ~/.ringside/postman.json`
+2. Run a Kubo node and set the operator's IPFS API address.
+3. Start the operator with the devnet cluster. Each step publishes the list, checks every copy, then posts the root.
+4. If a step logs a publish failure, the root is not posted; fix the node and the next step retries.
+
+Real `post_root` wiring waits for the ApprovedSet program change (C PRs 1 to 4), which is held until after the outside audit.
