@@ -192,22 +192,21 @@ const FEED = "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d
 const mint2 = Keypair.generate().publicKey.toBase58();
 
 test("OC-04 parseSources: `primary|kind:value` adds a check source; the old syntax is unchanged (no extra fields)", () => {
-  const m = parseSources(`1:hl:SOL,2:hl:BTC|pyth:${FEED.toUpperCase().replace("0X", "0x")},4:paper:${mint}|jup:${mint2},5:paper:${mint}|hl:SOL,6:paper:${mint}|paper:${mint2}`);
+  const m = parseSources(`1:hl:SOL,2:hl:BTC|pyth:${FEED.toUpperCase().replace("0X", "0x")},4:paper:${mint}|jup:${mint2},5:paper:${mint}|hl:SOL`);
   assert.deepEqual(m.get(1), { kind: "hl", coin: "SOL" });
   assert.deepEqual(m.get(2), { kind: "hl", coin: "BTC", check: { kind: "pyth", feedId: FEED } });
   assert.deepEqual(m.get(4), { kind: "paper", mint, check: { kind: "jup", mint: mint2 } });
   assert.deepEqual(m.get(5), { kind: "paper", mint, check: { kind: "hl", coin: "SOL" } });
-  assert.deepEqual(m.get(6), { kind: "paper", mint, check: { kind: "paper", mint: mint2 } });
 });
 
 test("OC-04 parseSources: `~bps` overrides the default deviation (hl/pyth 200, paper 500) and needs a check source", () => {
-  const m = parseSources(`1:hl:SOL|pyth:${FEED}~150,4:paper:${mint}|hl:SOL~300`);
+  const m = parseSources(`1:hl:SOL|pyth:${FEED}~150,4:paper:${mint}|jup:${mint2}~300`);
   assert.equal(m.get(1).maxDevBps, 150);
   assert.equal(m.get(4).maxDevBps, 300);
   assert.equal(maxDeviationBps(parseSources(`1:hl:SOL|pyth:${FEED}`).get(1)), 200);
-  assert.equal(maxDeviationBps(parseSources(`4:paper:${mint}|hl:SOL`).get(4)), 500);
+  assert.equal(maxDeviationBps(parseSources(`4:paper:${mint}|jup:${mint2}`).get(4)), 500);
   assert.equal(maxDeviationBps(m.get(4)), 300);
-  for (const bad of [`1:hl:SOL~100`, `1:hl:SOL|pyth:${FEED}~0`, `1:hl:SOL|pyth:${FEED}~2001`, `1:hl:SOL|pyth:${FEED}~1.5`, `1:hl:SOL|pyth:${FEED}~`, `1:hl:SOL|pyth:${FEED}~1~2`, `1:hl:SOL|pyth:${FEED}~-5`]) {
+  for (const bad of [`1:hl:SOL~100`, `1:hl:SOL|pyth:${FEED}~0`, `1:hl:SOL|pyth:${FEED}~1001`, `4:paper:${mint}|jup:${mint2}~2001`, `1:hl:SOL|pyth:${FEED}~1.5`, `1:hl:SOL|pyth:${FEED}~`, `1:hl:SOL|pyth:${FEED}~1~2`, `1:hl:SOL|pyth:${FEED}~-5`]) {
     assert.throws(() => parseSources(bad), /ZK_MARKET_SOURCES/, bad);
   }
 });
@@ -219,4 +218,40 @@ test("OC-04 parseSources: a bad check source is rejected exactly like a bad prim
     `1:fixed:2|hl:SOL`, `1:pyth:${FEED}|hl:SOL`, `|hl:SOL`,
   ];
   for (const b of bad) assert.throws(() => parseSources(b), /ZK_MARKET_SOURCES/, b);
+});
+
+test("OC-04 round 1 parseSources: a check is never the primary itself, and never paper", () => {
+  for (const b of [`1:hl:SOL|hl:SOL`, `4:paper:${mint}|paper:${mint}`, `4:paper:${mint}|paper:${mint2}`, `1:hl:SOL|paper:${mint}`, `1:hl:BTC|hl:BTC`]) {
+    assert.throws(() => parseSources(b), /ZK_MARKET_SOURCES/, b);
+  }
+  assert.ok(parseSources(`4:paper:${mint}|jup:${mint}`).get(4).check, "the same mint on Jupiter is a different source");
+  assert.ok(parseSources(`4:paper:${mint}|pyth:${FEED}`).get(4).check);
+});
+
+test("OC-04 round 1 parseSources: ~bps caps at 1000 for hl and 2000 for paper primaries", () => {
+  assert.equal(parseSources(`1:hl:SOL|pyth:${FEED}~1000`).get(1).maxDevBps, 1000);
+  assert.throws(() => parseSources(`1:hl:SOL|pyth:${FEED}~1001`), /ZK_MARKET_SOURCES/);
+  assert.equal(parseSources(`4:paper:${mint}|jup:${mint2}~2000`).get(4).maxDevBps, 2000);
+  assert.throws(() => parseSources(`4:paper:${mint}|jup:${mint2}~2001`), /ZK_MARKET_SOURCES/);
+});
+
+test("OC-04 round 1 parseSources: an hl check coin outside SOL, BTC, ETH is rejected at parse time", () => {
+  assert.throws(() => parseSources(`1:hl:SOL|hl:DOGE`), /ZK_MARKET_SOURCES/);
+  assert.ok(parseSources(`1:hl:SOL|hl:BTC`).get(1).check);
+});
+
+test("OC-04 round 1: the SOL, BTC and ETH Pyth feed ids in docs/zk-devnet.md are accepted and match the repo's SOL id", async () => {
+  const { readFileSync } = await import("node:fs");
+  const doc = readFileSync(new URL("../../docs/zk-devnet.md", import.meta.url), "utf8");
+  const ids = {
+    SOL: "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d",
+    BTC: "0xe62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43",
+    ETH: "0xff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
+  };
+  const { SOL_USD_FEED_ID } = await import("../dist/pyth.js");
+  assert.equal(SOL_USD_FEED_ID, ids.SOL);
+  for (const [c, id] of Object.entries(ids)) {
+    assert.ok(doc.includes(id), `${c} feed id is in the docs`);
+    assert.equal(parseSources(`1:hl:${c}|pyth:${id}`).get(1).check.feedId, id);
+  }
 });

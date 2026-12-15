@@ -27,7 +27,7 @@ import {
 import type { ZkProgram } from "./program.js";
 import { usdToMarkQ64, parseSources, paperUsd, hlMids as fetchHlMids, fetchPaperMarkets, maxDeviationBps } from "./sources.js";
 import type { CheckSource, MarketSource, PaperRow } from "./sources.js";
-import { pythFeedAccount, readPythMark, pythFresh, feedIdHex, PYTH_FILL_MAX_AGE_SECS, PYTH_MAX_FUTURE_SECS } from "./pythmark.js";
+import { pythFeedAccount, readPythMark, pythFresh, feedIdHex, PYTH_FILL_MAX_AGE_SECS, PYTH_MAX_FUTURE_SECS, PYTH_MAX_CONF_BPS } from "./pythmark.js";
 
 /** Reads the keeper's keypair file. A bad file gets a generic message: the parser's own text can quote the file's contents, which are a secret. */
 export function loadKeeperKeypair(path: string): Keypair {
@@ -239,6 +239,8 @@ export function planMarkSteps(current: bigint, target: bigint): bigint[] {
 }
 
 export interface MarkBotOptions {
+  /** TEST ONLY. This legacy single-source bot has no check source, so it must be constructed with an explicit `allowUnchecked: true`; production uses `MultiMarkBot`. */
+  allowUnchecked: true;
   /** Returns the USD price (SOL mid). Throwing, NaN, zero or negative all count as a failed fetch. */
   fetchUsd: () => Promise<number>;
   /** Sends `set_mark(markQ64)`. */
@@ -256,7 +258,9 @@ export interface MarkBotOptions {
 export class MarkBot {
   private last: bigint | null = null;
   private lastAt = -Infinity;
-  constructor(private o: MarkBotOptions) {}
+  constructor(private o: MarkBotOptions) {
+    if (o.allowUnchecked !== true) throw new Error("MarkBot posts one unchecked source: pass allowUnchecked: true (tests only), or use MultiMarkBot with check sources");
+  }
   async tick(): Promise<MarkTick> {
     const now = (this.o.nowMs ?? Date.now)();
     if (now - this.lastAt < (this.o.minIntervalMs ?? MARK_INTERVAL_MS)) return "rate-limited";
@@ -699,7 +703,7 @@ export interface MultiMarkBotOptions {
   /** The paper service's public markets by mint; throws when down. */
   paperMarkets: () => Promise<Map<string, PaperRow>>;
   /** Check sources (OC-04): Pyth USD by feed id (0x hex, lower case) with its publish time in unix seconds; Jupiter USD by mint. Absent or throwing = that check is unavailable. */
-  pythPrices?: (feedIds: string[]) => Promise<Map<string, { usd: number; publishTime: number }>>;
+  pythPrices?: (feedIds: string[]) => Promise<Map<string, { usd: number; publishTime: number; conf?: number }>>;
   jupPrices?: (mints: string[]) => Promise<Map<string, number>>;
   /** Sends every given mark (one batch; the sender splits by size). Throwing means none is recorded as posted. */
   send: (marks: MarketMark[]) => Promise<void>;
@@ -709,19 +713,30 @@ export interface MultiMarkBotOptions {
   log?: (m: string) => void;
 }
 
+/** A short, secret-free code for a failed feed call: no message text (it can carry a URL or a response body). */
+function errCode(e: unknown): string {
+  const x = e as { name?: string; code?: unknown; status?: unknown; response?: { status?: unknown } } | null;
+  if (typeof x?.code === "string" && /^[a-z0-9_]{1,24}$/i.test(x.code)) return x.code;
+  const st = typeof x?.status === "number" ? x.status : typeof x?.response?.status === "number" ? x.response.status : undefined;
+  if (st !== undefined) return `http_${st}`;
+  return x?.name === "TimeoutError" || x?.name === "AbortError" ? "timeout" : "error";
+}
+
 /** A checked market's agreement state, for status and logs (OC-04). */
 export type MarketAgreement =
   | { key: string; state: "agree" | "disagree"; primaryUsd: number; checkUsd: number; deviationBps: number }
-  | { key: string; state: "unavailable"; reason: "missing" | "stale" };
+  | { key: string; state: "unavailable"; reason: "missing" | "stale" | "primary" };
 
 /** The check source's USD price, or why there is none. Same freshness rules as a primary: a paper quote under 30 s old, a Pyth publish within PYTH_FILL_MAX_AGE_SECS (and not from the future). */
-function checkUsd(c: CheckSource, f: { mids: Map<string, number> | null; paper: Map<string, PaperRow> | null; pyth: Map<string, { usd: number; publishTime: number }> | null; jup: Map<string, number> | null; nowSecs: number }): { usd: number } | { unavailable: "missing" | "stale" } {
+function checkUsd(c: CheckSource, f: { mids: Map<string, number> | null; paper: Map<string, PaperRow> | null; pyth: Map<string, { usd: number; publishTime: number; conf?: number }> | null; jup: Map<string, number> | null; nowSecs: number }): { usd: number } | { unavailable: "missing" | "stale" } {
   const ok = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
   if (c.kind === "hl") { const v = f.mids?.get(c.coin); return ok(v) ? { usd: v } : { unavailable: "missing" }; }
   if (c.kind === "jup") { const v = f.jup?.get(c.mint); return ok(v) ? { usd: v } : { unavailable: "missing" }; }
   if (c.kind === "pyth") {
     const p = f.pyth?.get(c.feedId);
     if (!p || !ok(p.usd) || typeof p.publishTime !== "number" || !Number.isFinite(p.publishTime)) return { unavailable: "missing" };
+    // The program's own rule (readPythMark): a confidence interval over PYTH_MAX_CONF_BPS of the price is not a usable price, so it counts as stale here.
+    if (p.conf !== undefined && !(Number.isFinite(p.conf) && p.conf >= 0 && p.conf * 10_000 <= p.usd * Number(PYTH_MAX_CONF_BPS))) return { unavailable: "stale" };
     return f.nowSecs - p.publishTime <= PYTH_FILL_MAX_AGE_SECS && p.publishTime <= f.nowSecs + PYTH_MAX_FUTURE_SECS ? { usd: p.usd } : { unavailable: "stale" };
   }
   const row = f.paper?.get(c.mint), sol = f.mids?.get("SOL");
@@ -746,6 +761,15 @@ export class MultiMarkBot {
   private once(key: string, msg: string): void { if (!this.logged.has(key)) { this.logged.add(key); this.o.log?.(msg); } }
   private clear(id: number): void { for (const k of [...this.logged]) if (k.startsWith(`${id}:`)) this.logged.delete(k); }
 
+  private feeds = new Map<string, string>();
+  /** One log line per check feed (Pyth, Jupiter) per state change: a short error code only, never a URL, response body or key. */
+  private feedState(key: string, name: string, r: PromiseSettledResult<unknown>): void {
+    const st = r.status === "fulfilled" ? "ok" : errCode(r.reason);
+    const prev = this.feeds.get(key) ?? "ok";
+    this.feeds.set(key, st);
+    if (st === prev) return;
+    this.o.log?.(st === "ok" ? `mark-bot: ${name} check feed recovered` : `mark-bot: ${name} check feed unavailable (${st})`);
+  }
   /** Each checked market's latest agreement state (markets without a check source are absent). */
   agreement(): Map<number, MarketAgreement> { return new Map(this.agree); }
   /** Records a market's agreement state and logs ONE line when it changes (a first "agree" is silent). */
@@ -777,25 +801,26 @@ export class MultiMarkBot {
     }
     if (!due.length) return done([]);
 
-    let mids: Map<string, number> | null = null;
     const checks = due.flatMap(([, s]) => ((s.kind === "hl" || s.kind === "paper") && s.check ? [s.check] : []));
-    if (due.some(([, s]) => s.kind === "hl" || s.kind === "paper") || checks.some((c) => c.kind === "hl" || c.kind === "paper")) try { mids = await this.o.hlMids(); } catch (e) { this.once("hl", `mark-bot: Hyperliquid prices unavailable (${e instanceof Error ? e.message : "error"})`); }
-    if (mids) this.logged.delete("hl");
-    let paper: Map<string, PaperRow> | null = null;
-    if (due.some(([, s]) => s.kind === "paper") || checks.some((c) => c.kind === "paper")) {
-      try { paper = await this.o.paperMarkets(); this.logged.delete("paper"); } catch (e) { this.once("paper", `mark-bot: paper service unavailable (${e instanceof Error ? e.message : "error"})`); }
-    }
-
-    let pyth: Map<string, { usd: number; publishTime: number }> | null = null;
     const feedIds = [...new Set(checks.flatMap((c) => (c.kind === "pyth" ? [c.feedId] : [])))];
-    if (feedIds.length && this.o.pythPrices) {
-      try { pyth = await this.o.pythPrices(feedIds); } catch { /* every market that needs it logs its own "unavailable" line */ }
-    }
-    let jup: Map<string, number> | null = null;
     const jupMints = [...new Set(checks.flatMap((c) => (c.kind === "jup" ? [c.mint] : [])))];
-    if (jupMints.length && this.o.jupPrices) {
-      try { jup = await this.o.jupPrices(jupMints); } catch { /* as above */ }
-    }
+    const needHl = due.some(([, s]) => s.kind === "hl" || s.kind === "paper") || checks.some((c) => c.kind === "hl" || c.kind === "paper");
+    const needPaper = due.some(([, s]) => s.kind === "paper") || checks.some((c) => c.kind === "paper");
+    // All price sources are fetched at once, so one slow feed does not delay the others; each failure only affects the markets that use that feed.
+    const [rHl, rPaper, rPyth, rJup] = await Promise.allSettled([
+      needHl ? this.o.hlMids() : Promise.resolve(null),
+      needPaper ? this.o.paperMarkets() : Promise.resolve(null),
+      feedIds.length && this.o.pythPrices ? this.o.pythPrices(feedIds) : Promise.resolve(null),
+      jupMints.length && this.o.jupPrices ? this.o.jupPrices(jupMints) : Promise.resolve(null),
+    ]);
+    const mids = rHl.status === "fulfilled" ? rHl.value : null;
+    if (rHl.status === "rejected") this.once("hl", `mark-bot: Hyperliquid prices unavailable (${rHl.reason instanceof Error ? rHl.reason.message : "error"})`); else this.logged.delete("hl");
+    const paper = rPaper.status === "fulfilled" ? rPaper.value : null;
+    if (rPaper.status === "rejected") this.once("paper", `mark-bot: paper service unavailable (${rPaper.reason instanceof Error ? rPaper.reason.message : "error"})`); else this.logged.delete("paper");
+    const pyth = rPyth.status === "fulfilled" ? rPyth.value : null;
+    const jup = rJup.status === "fulfilled" ? rJup.value : null;
+    if (feedIds.length) this.feedState("pyth", "Pyth", this.o.pythPrices ? rPyth : { status: "rejected", reason: Object.assign(new Error("no feed"), { code: "not_configured" }) });
+    if (jupMints.length) this.feedState("jup", "Jupiter", this.o.jupPrices ? rJup : { status: "rejected", reason: Object.assign(new Error("no feed"), { code: "not_configured" }) });
     const nowSecs = now / 1000;
 
     const marks: MarketMark[] = [];
@@ -810,7 +835,12 @@ export class MultiMarkBot {
       }
       let q: bigint | null = null;
       if (usd !== undefined && usd !== null) { try { q = usdToMarkQ64(usd); } catch { q = null; } }
-      if (q === null) { this.once(`${id}:price`, `mark-bot: no usable price for market ${id}, skipped`); continue; }
+      if (q === null) {
+        this.once(`${id}:price`, `mark-bot: no usable price for market ${id}, skipped`);
+        // a checked market with no primary price must not keep showing an old "agree"
+        if ((src.kind === "hl" || src.kind === "paper") && src.check) this.agree.set(id, { key: "unavailable:primary", state: "unavailable", reason: "primary" });
+        continue;
+      }
       this.clear(id);
       if ((src.kind === "hl" || src.kind === "paper") && src.check) {
         // OC-04: fail closed. Nothing below runs (clamp, heartbeat, post) unless the check source is present, fresh and within the deviation.
@@ -865,16 +895,16 @@ export function defaultFeeds(o: { hlUrl?: string; paperUrl: string; pythApiKey?:
       const { HermesClient } = await import("@pythnetwork/hermes-client");
       const hermes = new HermesClient(o.hermesUrl ?? "https://hermes.pyth.network", { accessToken: o.pythApiKey });
       const res = await hermes.getLatestPriceUpdates(feedIds, { parsed: true, encoding: "hex" }, { signal: AbortSignal.timeout(5_000) });
-      const out = new Map<string, { usd: number; publishTime: number }>();
+      const out = new Map<string, { usd: number; publishTime: number; conf?: number }>();
       for (const p of res.parsed ?? []) {
-        const usd = Number(p.price.price) * 10 ** p.price.expo;
-        if (Number.isFinite(usd) && usd > 0) out.set(`0x${p.id.replace(/^0x/, "")}`.toLowerCase(), { usd, publishTime: p.price.publish_time });
+        const scale = 10 ** p.price.expo, usd = Number(p.price.price) * scale, conf = Number(p.price.conf) * scale;
+        if (Number.isFinite(usd) && usd > 0) out.set(`0x${p.id.replace(/^0x/, "")}`.toLowerCase(), { usd, publishTime: p.price.publish_time, conf: Number.isFinite(conf) ? conf : Infinity });
       }
       return out;
     } : undefined,
     jupPrices: o.jupApiKey ? async (mints) => {
       const { Jupiter } = await import("../trade/jupiter.js");
-      const prices = await new Jupiter({ apiKey: o.jupApiKey }).getPrices(mints);
+      const prices = await new Jupiter({ apiKey: o.jupApiKey, timeoutMs: 5_000 }).getPrices(mints);
       const out = new Map<string, number>();
       for (const [mint, p] of Object.entries(prices ?? {})) if (p && typeof p.usdPrice === "number") out.set(mint, p.usdPrice);
       return out;
@@ -904,23 +934,6 @@ export function resolveSources(flags: Record<string, string | true | undefined>,
   const sources = new Map<number, MarketSource>();
   if (flags["mark-bot"]) sources.set(id, { kind: "hl", coin: "SOL" });
   return { sources, marketIds: [id] };
-}
-
-/** Wires the mark-bot to a market: signer must be the market authority. Devnet builds only (the program rejects set_mark elsewhere). */
-export function makeMarkBot(conn: Connection, program: ZkProgram, marketId: number, signer: Keypair, o: { fetchUsd?: () => Promise<number>; log?: (m: string) => void } = {}): MarkBot {
-  return new MarkBot({
-    fetchUsd: o.fetchUsd ?? (() => hyperliquidSolUsd()),
-    log: o.log,
-    onchain: async () => {
-      const m = (await fetchMarkets(conn, program, [marketId])).markets.get(marketId);
-      return m?.markQ64 === undefined ? null : { markQ64: m.markQ64, markSlot: m.markSlot ?? 0, slot: await conn.getSlot("confirmed") };
-    },
-    send: async (markQ64) => {
-      const tx = new Transaction().add(...(await setMarkIx(program, { marketId, authority: signer.publicKey, markQ64 })));
-      await sendAndConfirmTransaction(conn, tx, [signer], { commitment: "confirmed" });
-      o.log?.(`mark-bot: set_mark ok`);
-    },
-  });
 }
 
 export { accountPda };

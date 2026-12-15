@@ -31,8 +31,9 @@ export type CheckSource = { kind: "hl"; coin: string } | { kind: "paper"; mint: 
 /** Default largest primary/check gap (basis points): 2% for an hl primary, 5% for a (thinner) paper primary. */
 export const DEFAULT_MAX_DEV_BPS = 200;
 export const DEFAULT_MAX_DEV_BPS_PAPER = 500;
-/** An `~bps` override is 1..2000 (the program's own per-update move cap). */
-export const MAX_DEV_BPS_LIMIT = 2000;
+/** An `~bps` override is 1..1000 for an hl primary and 1..2000 for a (thinner, noisier) paper primary; the program's own per-update move cap is 2000. */
+export const MAX_DEV_BPS_LIMIT = 1000;
+export const MAX_DEV_BPS_LIMIT_PAPER = 2000;
 export const maxDeviationBps = (s: MarketSource): number =>
   (s.kind === "hl" || s.kind === "paper") && s.maxDevBps !== undefined ? s.maxDevBps : s.kind === "paper" ? DEFAULT_MAX_DEV_BPS_PAPER : DEFAULT_MAX_DEV_BPS;
 
@@ -77,7 +78,7 @@ function parseOne(kind: string, value: string, allowed: readonly string[]): Pars
 
 /**
  * Parses `id:hl:COIN` / `id:paper:MINT` / `id:fixed:USD` / `id:pyth:FEEDID` entries (fixed = a held price for winding a dead market down). An hl or paper
- * entry may carry a check source, `id:hl:BTC|pyth:FEEDID` or `id:paper:MINT|jup:MINT`, and a deviation override in bps, `...|hl:SOL~300` (OC-04).
+ * entry may carry a check source, `id:hl:BTC|pyth:FEEDID` or `id:paper:MINT|jup:MINT`, and a deviation override in bps, `...|pyth:FEEDID~300` (OC-04). A check is never the primary itself, and never `paper` (its USD price is derived from the Hyperliquid SOL mid).
  * Throws on anything malformed (empty list, bad or duplicate id, unknown kind, bad coin or mint, a check on a fixed or pyth entry, `~` without a check).
  */
 export function parseSources(env: string | undefined): Map<number, MarketSource> {
@@ -102,10 +103,16 @@ export function parseSources(env: string | undefined): Map<number, MarketSource>
       if (primary.kind !== "hl" && primary.kind !== "paper") return fail(`market ${id}: a ${primary.kind} entry takes no check source (only hl and paper are posted against one)`);
       const cp = sides[1].split(":");
       if (cp.length !== 2) return bad();
-      primary.check = parseOne(cp[0], cp[1], ["hl", "paper", "pyth", "jup"]) as CheckSource;
+      // `paper` is never a check: a paper USD price is the paper quote times the Hyperliquid SOL mid, so it is not independent of an hl or paper primary.
+      const check = parseOne(cp[0], cp[1], ["hl", "pyth", "jup"]) as CheckSource;
+      if (check.kind === "hl" && !(HL_MID_COINS as readonly string[]).includes(check.coin)) return fail(`market ${id}: bad check coin "${check.coin.slice(0, 24)}" (the keeper reads ${HL_MID_COINS.join(", ")})`);
+      const same = primary.kind === "hl" && check.kind === "hl" && check.coin === primary.coin;
+      if (same) return fail(`market ${id}: the check source is the primary itself`);
+      primary.check = check;
       if (bpsS !== undefined) {
+        const limit = primary.kind === "paper" ? MAX_DEV_BPS_LIMIT_PAPER : MAX_DEV_BPS_LIMIT;
         const bps = /^\d{1,5}$/.test(bpsS) ? Number(bpsS) : NaN;
-        if (!(bps >= 1 && bps <= MAX_DEV_BPS_LIMIT)) return fail(`bad deviation "~${bpsS.slice(0, 12)}" (whole basis points, 1 to ${MAX_DEV_BPS_LIMIT})`);
+        if (!(bps >= 1 && bps <= limit)) return fail(`bad deviation "~${bpsS.slice(0, 12)}" (whole basis points, 1 to ${limit})`);
         primary.maxDevBps = bps;
       }
     } else if (bpsS !== undefined) return fail(`market ${id}: "~bps" needs a check source (id:kind:value|kind:value~bps)`);

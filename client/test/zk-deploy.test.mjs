@@ -119,3 +119,12 @@ test("fix minor 1, 5: the runbook says SOCIAL_DOMAIN must equal the /private hos
   assert.match(d, /`SOCIAL_DOMAIN`[^\n]*must equal the host that serves `\/private`/);
   assert.equal((d.match(/whose price source is not Authority, is (excluded and logged once|logged once and excluded)/g) ?? []).length, 2);
 });
+
+test("OC-04 r1: keeper-only keys come from zk-keeper.env, which only zk-keeper loads (optional); zk-faucet never loads it", () => {
+  const compose = read("deploy/docker-compose.yml");
+  const keeper = compose.slice(compose.indexOf("  zk-keeper:"), compose.indexOf("  zk-faucet:"));
+  const faucet = compose.slice(compose.indexOf("  zk-faucet:"), compose.indexOf("volumes:\n  ringside-data"));
+  assert.match(keeper, /path: zk-keeper\.env\n\s+required: false/);
+  assert.ok(!/zk-keeper\.env/.test(faucet.replace(/\bringside-zk-keeper\b/g, "")), "the faucet does not load zk-keeper.env");
+  assert.ok(!/PYTH_API_KEY|JUPITER_API_KEY/.test(read("deploy/zk.env.example").replace(/^#.*$/gm, "")), "zk.env.example sets no keeper-only key");
+});
