@@ -2085,6 +2085,16 @@
       "code": 6029,
       "name": "RefresherIsOwner",
       "msg": "the owner cannot be their own refresh delegate"
+    },
+    {
+      "code": 6030,
+      "name": "PriceSourceDisabled",
+      "msg": "this price source is disabled"
+    },
+    {
+      "code": 6031,
+      "name": "MarkMoveTooLarge",
+      "msg": "the new mark moves too far from the last one for the slots elapsed"
     }
   ],
   "types": [
