@@ -93,6 +93,30 @@ async fn set_params_bumps_version_and_validates() {
     assert_eq!(env.market().await.params_version, 2);
 }
 
+// ZKP-01: PerpsMarket-priced markets are refused on every build until the launch-pricing fix is merged.
+#[tokio::test]
+async fn zkp01_init_market_refuses_a_perps_market_price_source() {
+    let mut env = setup().await;
+    let mut p = test_params();
+    p.price_source = zk::PriceSource::PerpsMarket(Pubkey::new_unique());
+    p.max_mark_age_slots = 750;
+    let a = env.authority.insecure_clone();
+    let ix = env.init_ix_with(TEST_MARKET_ID, p, a.pubkey(), a.pubkey());
+    let e = env.send(&[ix], &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PriceSourceDisabled));
+}
+
+#[tokio::test]
+async fn zkp01_set_params_refuses_a_perps_market_price_source() {
+    let mut env = setup().await;
+    env.init_market().await;
+    let mut p = test_params();
+    p.price_source = zk::PriceSource::PerpsMarket(Pubkey::new_unique());
+    p.max_mark_age_slots = 750;
+    let e = set_params(&mut env, p).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PriceSourceDisabled));
+}
+
 #[tokio::test]
 async fn verify_accepts_open_long_ok_and_rejects_it_with_one_public_input_changed() {
     let mut env = setup().await;
@@ -1277,8 +1301,7 @@ async fn i2_price_source_is_immutable_and_the_funding_budget_cannot_be_raised_un
     let mut env = setup().await;
     env.open_for_refresh().await;
     let mut p = test_params();
-    p.price_source = zk::PriceSource::PerpsMarket(Pubkey::new_unique());
-    p.max_mark_age_slots = 750;
+    p.price_source = zk::PriceSource::Pyth([7u8; 32]);
     let e = set_params(&mut env, p).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::PriceSourceImmutable));
     // raising max_rate_per_hour (the proofs budgeted the old Fmax) is refused while a position is open
