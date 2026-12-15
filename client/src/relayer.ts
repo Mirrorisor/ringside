@@ -13,12 +13,13 @@
  *   2. The relayer's key may appear in an instruction only where it pays
  *      rent (perps `payer`, Rings transact/merge/register `payer`, ATA `payer`)
  *      or receives a refund. Never as a token authority or a system-transfer
- *      source. An ATA is created only for a sponsored mint and only next to the
- *      order, claim or Rings withdrawal that uses it (the owner can reclaim ATA rent).
+ *      source. An ATA is created only for a sponsored mint and only next to a
+ *      settlement claim or a Rings withdrawal of at least the minimum into that very
+ *      ATA (the owner can reclaim ATA rent, so it is never sponsored beside an order).
  *   3. Simulation, with signatures verified: the relayer's balance may drop
  *      by at most `maxSpendLamports`, fee included, and the network fee alone
  *      is capped.
- *   4. Limits per trading account, per client and per day.
+ *   4. Limits per trading account, per client (count and lamports a day) and global.
  *
  * Privacy: the relayer sees which trading account it sponsors, never which
  * shielded wallet funded it. It keeps no logs that tie an IP to an account.
@@ -69,6 +70,8 @@ export interface RelayerLimits {
   perAccountPerHour: number;
   perAccountDailyLamports: bigint;
   perClientPerHour: number;
+  /** Per-IP (client key) lamports a day, fee and rent included. */
+  perClientDailyLamports: bigint;
   globalDailyLamports: bigint;
 }
 
@@ -78,6 +81,7 @@ export const DEFAULT_LIMITS: RelayerLimits = {
   perAccountPerHour: 20,
   perAccountDailyLamports: 20_000_000n, // 0.02 SOL
   perClientPerHour: 60,
+  perClientDailyLamports: 50_000_000n, // 0.05 SOL
   globalDailyLamports: 5_000_000_000n, // 5 SOL
 };
 
@@ -88,13 +92,13 @@ export type { Accepted, Refusal };
 type Decoded = { ok: true; tx: Transaction; feePayer: Address; instructions: Ix[]; signers: Address[] };
 
 /** Decode and run the static checks. Exported for tests. */
-export function inspect(wireBase64: string, relayer: Address, sponsoredMints: readonly Address[] = DEFAULT_SPONSORED_MINTS): Decoded | Refusal {
+export function inspect(wireBase64: string, relayer: Address, sponsoredMints: readonly Address[] = DEFAULT_SPONSORED_MINTS, minRingsWithdrawal = DEFAULT_RINGS_MIN_SPONSORED_WITHDRAWAL): Decoded | Refusal {
   const d = decodeWire(wireBase64, relayer);
   if (!d.ok) return d;
   const { tx, feePayer, instructions } = d;
   for (const [i, ix] of instructions.entries()) {
     const relayerAt = ix.accounts.flatMap((a, j) => (a.address === relayer ? [j] : []));
-    const verdict = checkInstruction(ix, relayerAt, instructions, sponsoredMints);
+    const verdict = checkInstruction(ix, relayerAt, instructions, sponsoredMints, minRingsWithdrawal);
     if (verdict) return refuse(403, verdict.code, `Instruction ${i}: ${verdict.message}`, { instruction: i });
   }
   const signers = d.signerSlots.filter((a) => a !== relayer);
@@ -119,30 +123,70 @@ const REGISTRY_REGISTER = 0;
 type IxLike = { programAddress: Address; data: Uint8Array; accounts: { address: Address; role: AccountRole }[] };
 const isSigner = (role: AccountRole) => role === AccountRole.READONLY_SIGNER || role === AccountRole.WRITABLE_SIGNER;
 
+/** The Rings pool's CPI authority: the first of the five settlement accounts of an SPL withdrawal. */
+const POOL_CPI_AUTHORITY = address("CaM8DbtJ2mSecgaHYo9xeT7VSKq7AnaqEUm5p7e5LW4a");
+/** Smallest Rings withdrawal whose recipient ATA the relayer will create (5 USDC, 6 decimals). */
+export const DEFAULT_RINGS_MIN_SPONSORED_WITHDRAWAL = 5_000_000n;
+
 /**
- * CreateIdempotent costs the payer rent that the owner can reclaim by closing the ATA, so it is
- * sponsored only for an allowed mint and only when the same transaction is the thing that uses the
- * account: an order or settlement claim signed by the ATA's owner, or a Rings withdrawal that pays
- * into this very ATA.
+ * Total public SPL withdrawal amount in a Rings transact instruction (`interfaceTransfers`, kind 3).
+ * The amount is bound into the proof, so the pool rejects data that lies about it. Layout of the data:
+ * tag u8, expiry u64, txViewingPk 33, salt 16, count u8, then per transfer kind u8, amount u64 LE and,
+ * for the SPL kinds (2, 3), one bump byte. Returns 0 for anything it cannot read.
  */
-function ataVerdict(ix: IxLike, all: IxLike[], mints: readonly Address[]): { code: string; message: string } | null {
+export function poolSplWithdrawalAmount(data: Uint8Array): bigint {
+  const buf = Buffer.from(data);
+  let o = 1 + 8 + 33 + 16;
+  if (buf.length <= o) return 0n;
+  const n = buf[o++]!;
+  let total = 0n;
+  for (let i = 0; i < n; i++) {
+    if (o + 9 > buf.length) return 0n;
+    const kind = buf[o]!;
+    const amount = buf.readBigUInt64LE(o + 1);
+    o += 9;
+    if (kind === 2 || kind === 3) o += 1;
+    if (kind === 3) total += amount;
+  }
+  return total;
+}
+
+/**
+ * The recipient token account of a Rings SPL withdrawal: the settlement block is
+ * [cpi authority, mint, spl interface, recipient token account, token program], so the account is
+ * three after the mint, which must follow the pool's CPI authority and precede the token program.
+ */
+function poolWithdrawalRecipient(o: IxLike, mint: Address): Address | undefined {
+  const k = o.accounts.findIndex((a, j) => a.address === mint && o.accounts[j - 1]?.address === POOL_CPI_AUTHORITY && o.accounts[j + 3]?.address === PROGRAMS.token);
+  return k < 0 ? undefined : o.accounts[k + 2]!.address;
+}
+
+/**
+ * CreateIdempotent costs the payer rent that the owner can reclaim by closing the ATA, so any
+ * sponsorship can be farmed in a create/close loop. It is sponsored only for an allowed mint and only
+ * where the transaction itself moves real value into the account that cannot be had without cost:
+ *   - a claim_settlement signed by the ATA's owner (pays out a stranded ADL payout), or
+ *   - a Rings withdrawal of at least `minRingsWithdrawal` whose recipient token account is this ATA.
+ * An order (request_order) is NOT a reason: the user pays for the ATA of their own order.
+ */
+function ataVerdict(ix: IxLike, all: IxLike[], mints: readonly Address[], minRingsWithdrawal: bigint): { code: string; message: string } | null {
   const [, ata, owner, mint, , tokenProgram] = ix.accounts;
   if (!ata || !owner || !mint || tokenProgram?.address !== PROGRAMS.token) return { code: "ata_instruction", message: "malformed CreateIdempotent" };
   if (!mints.includes(mint.address)) return { code: "ata_mint", message: "ATA rent is sponsored only for the market's USDC mint" };
   const paired = all.some((o) => {
     if (o.programAddress === PROGRAMS.perps) {
       const hex = Buffer.from(o.data.subarray(0, 8)).toString("hex");
-      return (hex === PERPS_IX.requestOrder || hex === PERPS_IX.claimSettlement) && o.accounts[0]?.address === owner.address && isSigner(o.accounts[0].role);
+      return hex === PERPS_IX.claimSettlement && o.accounts[0]?.address === owner.address && isSigner(o.accounts[0].role);
     }
     if (o.programAddress === PROGRAMS.shieldedPool && o.data[0] === POOL_TAG.transact) {
-      return o.accounts.some((a) => a.address === ata.address) && o.accounts.some((a) => a.address === mint.address);
+      return poolWithdrawalRecipient(o, mint.address) === ata.address && poolSplWithdrawalAmount(o.data) >= minRingsWithdrawal;
     }
     return false;
   });
-  return paired ? null : { code: "ata_unpaired", message: "an ATA is sponsored only together with an order or a Rings withdrawal for the same account" };
+  return paired ? null : { code: "ata_unpaired", message: "an ATA is sponsored only with a settlement claim or a Rings withdrawal of at least the minimum, into that account" };
 }
 
-function checkInstruction(ix: IxLike, relayerAt: number[], all: IxLike[] = [], mints: readonly Address[] = DEFAULT_SPONSORED_MINTS): { code: string; message: string } | null {
+function checkInstruction(ix: IxLike, relayerAt: number[], all: IxLike[] = [], mints: readonly Address[] = DEFAULT_SPONSORED_MINTS, minRingsWithdrawal = DEFAULT_RINGS_MIN_SPONSORED_WITHDRAWAL): { code: string; message: string } | null {
   const hex = Buffer.from(ix.data.subarray(0, 8)).toString("hex");
   switch (ix.programAddress) {
     case PROGRAMS.shieldedPool:
@@ -160,7 +204,7 @@ function checkInstruction(ix: IxLike, relayerAt: number[], all: IxLike[] = [], m
       const pos = onlyAt(relayerAt, [0], "the relayer may only pay for the account");
       if (pos) return pos;
       // Not paid by the relayer (the user pays their own rent): nothing to protect.
-      return relayerAt.length ? ataVerdict(ix, all, mints) : null;
+      return relayerAt.length ? ataVerdict(ix, all, mints, minRingsWithdrawal) : null;
     }
     case PROGRAMS.token: {
       // Transfer (3) or TransferChecked (12), never with the relayer as authority.
@@ -234,6 +278,17 @@ export interface RelayerOptions {
   screen?: (accounts: Address[]) => Promise<boolean>;
   /** Mints whose ATAs the relayer may create (the perps market's USDC). Defaults to mainnet USDC. */
   sponsoredMints?: readonly Address[];
+  /** Smallest Rings withdrawal whose recipient ATA is created (base units). Default 5 USDC. */
+  ringsMinWithdrawal?: bigint;
+}
+
+/**
+ * The mints to sponsor ATAs for: SPONSORED_MINTS (comma list) if set, else mainnet USDC on a mainnet
+ * cluster. A devnet market has its own mint, so there it must be set; undefined means refuse to start.
+ */
+export function sponsoredMintsFor(network: "mainnet" | "devnet", env: string | undefined): Address[] | undefined {
+  if (env && env.trim()) return env.split(",").map((m) => address(m.trim()));
+  return network === "mainnet" ? [MAINNET_USDC] : undefined;
 }
 
 export class Relayer {
@@ -263,7 +318,7 @@ export class Relayer {
 
   async sponsor(wireBase64: string, client: string): Promise<Accepted | Refusal> {
     const L = this.limits;
-    const d = inspect(wireBase64, this.signer.address, this.opts.sponsoredMints ?? DEFAULT_SPONSORED_MINTS);
+    const d = inspect(wireBase64, this.signer.address, this.opts.sponsoredMints ?? DEFAULT_SPONSORED_MINTS, this.opts.ringsMinWithdrawal ?? DEFAULT_RINGS_MIN_SPONSORED_WITHDRAWAL);
     if (!d.ok) return d;
     const { tx, signers } = d;
 
@@ -280,6 +335,7 @@ export class Relayer {
       if ((await this.budget.spentToday(`a:${s}`)) + L.maxSpendLamports > L.perAccountDailyLamports) return refuse(429, "account_budget", "This account's daily sponsorship is used up.");
     }
     if ((await this.budget.countLastHour(client)) >= L.perClientPerHour) return refuse(429, "client_rate", "Too many requests. Try later.");
+    if ((await this.budget.spentToday(client)) + L.maxSpendLamports > L.perClientDailyLamports) return refuse(429, "client_budget", "This client's daily sponsorship is used up.");
     if ((await this.budget.spentToday("global")) + L.maxSpendLamports > L.globalDailyLamports) return refuse(503, "global_budget", "Sponsorship is paused for today.");
     if (this.opts.screen && !(await this.opts.screen(signers))) return refuse(403, "screened", "This account can't be sponsored.");
 
@@ -389,7 +445,7 @@ async function main() {
   installLogRedaction();
   const {
     RPC_URL, RELAYER_KEY, RELAYER_KEYPAIR, PORT, ALLOW_ORIGIN, TRUST_PROXY, PINATA_JWT, PINATA_GATEWAY, METADATA_DIR, PUBLIC_URL, NETWORK,
-    REDIS_URL, FEE_RECOVERY_TREASURY, FEE_RECOVERY_MIN, SCREENING_URL, SCREENING_KEY, SPONSORED_MINTS,
+    REDIS_URL, FEE_RECOVERY_TREASURY, FEE_RECOVERY_MIN, SCREENING_URL, SCREENING_KEY, SPONSORED_MINTS, RINGS_MIN_SPONSORED_WITHDRAWAL,
   } = process.env;
   if (!RPC_URL || (!RELAYER_KEY && !RELAYER_KEYPAIR)) {
     console.error("Set RPC_URL and RELAYER_KEY (base58) or RELAYER_KEYPAIR (Solana CLI JSON file). Optional: PORT, ALLOW_ORIGIN, TRUST_PROXY=1");
@@ -410,12 +466,18 @@ async function main() {
   try { assertNetworkMatches(networkFromEnv(), net.network, "relayer"); } catch (e: any) { console.error(`[relayer] ${e.message} Refusing to start.`); process.exit(1); }
   const isMainnet = net.network === "mainnet";
   if (isMainnet && !SCREENING_URL) console.warn("[relayer] WARNING: mainnet without SCREENING_URL — sponsored accounts are not screened");
+  // The perps market's USDC mint(s): mainnet USDC on mainnet; any other cluster must name them.
+  const sponsoredMints = sponsoredMintsFor(net.network, SPONSORED_MINTS);
+  if (!sponsoredMints) {
+    console.error(`[relayer] ${net.network} cluster: set SPONSORED_MINTS to the perps market's USDC mint (comma separated). Refusing to start rather than refusing every ATA.`);
+    process.exit(1);
+  }
   const relayer = new Relayer(rpc as unknown as RelayerRpc, signer, {
     budget: REDIS_URL ? new RedisBudget(new RespClient(REDIS_URL)) : new MemoryBudget(),
     feeRecovery: FEE_RECOVERY_TREASURY ? { treasury: address(FEE_RECOVERY_TREASURY), minAmount: BigInt(FEE_RECOVERY_MIN ?? "10000") } : undefined,
     screen: SCREENING_URL ? httpScreen(SCREENING_URL, SCREENING_KEY) : undefined,
-    // The perps market's USDC mint(s), comma separated. A devnet market uses its own mint, so set this there.
-    sponsoredMints: SPONSORED_MINTS ? SPONSORED_MINTS.split(",").map((m) => address(m.trim())) : undefined,
+    sponsoredMints,
+    ringsMinWithdrawal: RINGS_MIN_SPONSORED_WITHDRAWAL ? BigInt(RINGS_MIN_SPONSORED_WITHDRAWAL) : undefined,
   });
   console.log(`[relayer] limits in ${REDIS_URL ? "Redis (shared)" : "memory (single instance)"}; fee recovery ${FEE_RECOVERY_TREASURY ? `${FEE_RECOVERY_MIN ?? "10000"} to ${FEE_RECOVERY_TREASURY}` : "off"}; screening ${SCREENING_URL ? "on" : "off"}`);
   const metadata = new MetadataStore({

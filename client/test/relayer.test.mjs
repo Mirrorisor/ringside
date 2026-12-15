@@ -15,7 +15,9 @@ import {
   setTransactionMessageFeePayer,
   setTransactionMessageLifetimeUsingBlockhash,
 } from "@solana/kit";
-import { Relayer, PROGRAMS, createRelayerServer } from "../dist/relayer.js";
+import { getTransactInstructionAsync, TransactWithdrawal } from "@heliuslabs/spr/instructions";
+import { SHIELDED_POOL_CPI_AUTHORITY } from "@heliuslabs/spr/interface";
+import { Relayer, PROGRAMS, createRelayerServer, sponsoredMintsFor, poolSplWithdrawalAmount, DEFAULT_LIMITS } from "../dist/relayer.js";
 
 const SYSTEM = "11111111111111111111111111111111";
 const disc = (n) => new Uint8Array(createHash("sha256").update(`global:${n}`).digest().subarray(0, 8));
@@ -124,9 +126,9 @@ test("only CreateIdempotent is sponsored on the ATA program", async () => {
   const { relayer, trader, R, T, mint } = await setupMint();
   const [ata] = await someAddrs(1);
   const ix = (data) => ({ ...ataIx(R, ata, T, mint), data: new Uint8Array(data) });
-  let wire = await build({ feePayer: R, instructions: [ix([0]), await requestOrderIx(T, R)], signers: [trader] });
+  let wire = await build({ feePayer: R, instructions: [ix([0]), claimIx(T)], signers: [trader] });
   assert.equal((await relayer.sponsor(wire, "c")).code, "ata_instruction");
-  wire = await build({ feePayer: R, instructions: [ix([1]), await requestOrderIx(T, R)], signers: [trader] });
+  wire = await build({ feePayer: R, instructions: [ix([1]), claimIx(T)], signers: [trader] });
   assert.equal((await relayer.sponsor(wire, "c")).ok, true);
 });
 
@@ -211,49 +213,130 @@ async function setupMint(rpcOpts) {
   return { ...s, relayer, mint };
 }
 
-test("OC-05: refuses to pay rent for an ATA of an arbitrary mint, even next to an order", async () => {
+const claimIx = (owner) => ({ programAddress: PROGRAMS.perps, accounts: [meta(owner, WS), meta(owner, W)], data: disc("claim_settlement") });
+
+/** A real Rings transact instruction (SDK builder, dummy proof) withdrawing `amount` of `mint` to `ata`. */
+async function ringsWithdrawal({ payer, owner, mint, ata, amount }) {
+  const [inputTree, outputTree, iface] = await someAddrs(3);
+  return getTransactInstructionAsync({
+    payer: { address: payer },
+    inputTree,
+    outputTree,
+    ownerSigners: [{ address: owner }],
+    withdrawal: TransactWithdrawal.spl({ mint, splTokenInterface: iface, recipientTokenAccount: ata, tokenProgram: PROGRAMS.token }),
+    data: {
+      expiryUnixTs: 0n,
+      txViewingPk: new Uint8Array(33),
+      salt: new Uint8Array(16),
+      interfaceTransfers: [{ kind: "splWithdrawal", amount, splInterfaceBump: 254 }],
+      outputs: [],
+      messages: [],
+      privateTxHash: new Uint8Array(32),
+      circuit: { kind: "confidentialSigner", inputs: 1, outputs: 2, publicAssetSlots: 1 },
+      proof: { a: new Uint8Array(32), b: new Uint8Array(128), c: new Uint8Array(32) },
+      inputs: [{ nullifierHash: new Uint8Array(32).fill(7), treeIndex: 0 }],
+      treeContexts: [{ utxoTreeRootIndex: 0, nullifierTreeRootIndex: 0 }],
+    },
+  });
+}
+
+test("OC-05: the pool's CPI authority constant and the withdrawal amount parser match the SDK", async () => {
+  const { R, T, mint } = await setupMint();
+  const [ata] = await someAddrs(1);
+  const ix = await ringsWithdrawal({ payer: R, owner: T, mint, ata, amount: 7_654_321n });
+  assert.equal(poolSplWithdrawalAmount(ix.data), 7_654_321n);
+  assert.ok(ix.accounts.some((a) => a.address === SHIELDED_POOL_CPI_AUTHORITY));
+  assert.equal(ix.accounts.findIndex((a) => a.address === ata), ix.accounts.findIndex((a) => a.address === mint) + 2);
+});
+
+test("OC-05: refuses to pay rent for an ATA of an arbitrary mint, even next to a settlement claim", async () => {
   const { relayer, trader, R, T } = await setupMint();
   const [ata, junkMint] = await someAddrs(2);
-  const wire = await build({ feePayer: R, instructions: [ataIx(R, ata, T, junkMint), await requestOrderIx(T, R)], signers: [trader] });
+  const wire = await build({ feePayer: R, instructions: [ataIx(R, ata, T, junkMint), claimIx(T)], signers: [trader] });
   assert.equal((await relayer.sponsor(wire, "c")).code, "ata_mint");
 });
 
-test("OC-05: refuses an ATA of the right mint with no order or withdrawal behind it", async () => {
-  const { relayer, trader, R, T, mint } = await setupMint();
+test("OC-05: refuses an ATA of the right mint with nothing behind it", async () => {
+  const { relayer, R, T, mint } = await setupMint();
   const [ata] = await someAddrs(1);
   const wire = await build({ feePayer: R, instructions: [ataIx(R, ata, T, mint)], signers: [] });
   assert.equal((await relayer.sponsor(wire, "c")).code, "ata_unpaired");
 });
 
-test("OC-05: refuses an ATA whose owner is not the owner of the order in the same transaction", async () => {
+test("OC-05: refuses an ATA whose owner is not the signer of the claim in the same transaction", async () => {
   const { relayer, trader, R, T, mint } = await setupMint();
   const [ata, victim] = await someAddrs(2);
-  const wire = await build({ feePayer: R, instructions: [ataIx(R, ata, victim, mint), await requestOrderIx(T, R)], signers: [trader] });
+  const wire = await build({ feePayer: R, instructions: [ataIx(R, ata, victim, mint), claimIx(T)], signers: [trader] });
   assert.equal((await relayer.sponsor(wire, "c")).code, "ata_unpaired");
 });
 
-test("OC-05: still sponsors an order together with its own USDC ATA, and records the rent as spend", async () => {
+test("OC-05: still sponsors a settlement claim with its own USDC ATA, and counts the rent as spend", async () => {
   const { relayer, trader, R, T, mint, rpc } = await setupMint({ spend: 2_044_280n });
   const [ata] = await someAddrs(1);
-  const wire = await build({ feePayer: R, instructions: [ataIx(R, ata, T, mint), await requestOrderIx(T, R)], signers: [trader] });
+  const wire = await build({ feePayer: R, instructions: [ataIx(R, ata, T, mint), claimIx(T)], signers: [trader] });
   const out = await relayer.sponsor(wire, "c:ip1");
   assert.equal(out.ok, true, out.code);
   assert.equal(rpc.calls.sent, 1);
-  // The simulated balance drop already includes the 2,039,280 lamports of ATA rent, so the per-IP, per-account and global counters carry it.
+  // The simulated balance drop already includes the 2,039,280 lamports of ATA rent, so every counter carries it.
   assert.equal(out.spentLamports, 2_044_280n);
   assert.equal(await relayer.budget.spentToday("global"), 2_044_280n);
   assert.equal(await relayer.budget.spentToday("c:ip1"), 2_044_280n);
 });
 
-test("OC-05: sponsors the ATA of a Rings withdrawal into that very account, only for an allowed mint", async () => {
+test("OC-05 farming route 1: an ATA next to a decrease (or any) order is not sponsored", async () => {
   const { relayer, trader, R, T, mint } = await setupMint();
-  const [ata, tree, vault, iface] = await someAddrs(4);
-  const transact = poolIx(16, [meta(R, WS), meta(tree, W), meta(PROGRAMS.shieldedPool, R), meta(SYSTEM, R), meta(PROGRAMS.shieldedPool, R), meta(mint, R), meta(iface, W), meta(ata, W), meta(PROGRAMS.token, R), meta(T, AccountRole.READONLY_SIGNER)]);
-  let wire = await build({ feePayer: R, instructions: [ataIx(R, ata, T, mint), transact], signers: [trader] });
-  assert.equal((await relayer.sponsor(wire, "c")).ok, true);
-  const [other] = await someAddrs(1);
-  wire = await build({ feePayer: R, instructions: [ataIx(R, other, T, mint), transact], signers: [trader] });
+  const [ata] = await someAddrs(1);
+  const wire = await build({ feePayer: R, instructions: [ataIx(R, ata, T, mint), await requestOrderIx(T, R)], signers: [trader] });
   assert.equal((await relayer.sponsor(wire, "c")).code, "ata_unpaired");
+});
+
+test("OC-05 farming route 2: an increase order plus a funding transfer does not buy an ATA", async () => {
+  const { relayer, trader, R, T, mint } = await setupMint();
+  const [ata, src] = await someAddrs(2);
+  const fund = { programAddress: PROGRAMS.token, accounts: [meta(src, W), meta(ata, W), meta(T, AccountRole.READONLY_SIGNER)], data: new Uint8Array([3, 1, 0, 0, 0, 0, 0, 0, 0]) };
+  const wire = await build({ feePayer: R, instructions: [ataIx(R, ata, T, mint), fund, await requestOrderIx(T, R)], signers: [trader] });
+  assert.equal((await relayer.sponsor(wire, "c")).code, "ata_unpaired");
+});
+
+test("OC-05 farming route 3: a Rings dust withdrawal does not buy an ATA; a real one into the ATA does", async () => {
+  const { relayer, trader, R, T, mint } = await setupMint();
+  const [ata, other] = await someAddrs(2);
+  const send = async (amount, target = ata) =>
+    relayer.sponsor(await build({ feePayer: R, instructions: [ataIx(R, ata, T, mint), await ringsWithdrawal({ payer: R, owner: T, mint, ata: target, amount })], signers: [trader] }), `c:${amount}:${target}`);
+  assert.equal((await send(1_000_000n)).code, "ata_unpaired");
+  assert.equal((await send(4_999_999n)).code, "ata_unpaired");
+  assert.equal((await send(5_000_000n, other)).code, "ata_unpaired", "the ATA must be the transact's recipient slot");
+  assert.equal((await send(5_000_000n)).ok, true);
+});
+
+test("OC-05: the Rings minimum is configurable", async () => {
+  const s = await setup();
+  const [mint, ata] = await someAddrs(2);
+  const relayer = new Relayer(s.rpc, s.relayerSigner, { sponsoredMints: [mint], ringsMinWithdrawal: 20_000_000n });
+  const wire = await build({ feePayer: s.R, instructions: [ataIx(s.R, ata, s.T, mint), await ringsWithdrawal({ payer: s.R, owner: s.T, mint, ata, amount: 10_000_000n })], signers: [s.trader] });
+  assert.equal((await relayer.sponsor(wire, "c")).code, "ata_unpaired");
+});
+
+test("OC-05: a per-client daily lamport cap stops one IP that rotates trading accounts", async () => {
+  assert.equal(DEFAULT_LIMITS.perClientDailyLamports, 50_000_000n);
+  const s = await setup({ spend: 4_000_000n });
+  const relayer = new Relayer(s.rpc, s.relayerSigner, { limits: { perClientDailyLamports: 10_000_000n } });
+  for (let i = 0; i < 2; i++) {
+    const t = await generateKeyPairSigner(); // a fresh trading account each time
+    const wire = await build({ feePayer: s.R, instructions: [await requestOrderIx(t.address, s.R)], signers: [t] });
+    assert.equal((await relayer.sponsor(wire, "c:one-ip")).ok, true);
+  }
+  const t = await generateKeyPairSigner();
+  const wire = await build({ feePayer: s.R, instructions: [await requestOrderIx(t.address, s.R)], signers: [t] });
+  assert.equal((await relayer.sponsor(wire, "c:one-ip")).code, "client_budget");
+  assert.equal((await relayer.sponsor(wire, "c:other-ip")).ok, true);
+});
+
+test("M1: SPONSORED_MINTS defaults from the cluster; a non-mainnet cluster without it has no default", () => {
+  assert.deepEqual(sponsoredMintsFor("mainnet", undefined), ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"]);
+  assert.equal(sponsoredMintsFor("devnet", undefined), undefined);
+  assert.equal(sponsoredMintsFor("devnet", "  "), undefined);
+  assert.deepEqual(sponsoredMintsFor("devnet", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v, 11111111111111111111111111111111"), ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "11111111111111111111111111111111"]);
 });
 
 test("OC-05: the relayer key at a non-fee-payer position of a Rings instruction is refused", async () => {
