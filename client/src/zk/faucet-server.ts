@@ -4,8 +4,8 @@
  *   POST /zk-faucet/claim  {wallet, day, signature}  signature = base64 of the 64-byte ed25519 signature over the claim message
  *   GET  /zk-faucet/status                            {remainingToday, faucetUsdc, faucetSol}
  *
- * Listens on the compose network only (never published); Caddy proxies /zk-faucet/* here and appends the real client address to
- * X-Forwarded-For. The FIRST hop is used, and only when the TCP peer is the configured trusted proxy (FAUCET_TRUSTED_PROXY, see trustedProxyFromEnv);
+ * Listens on the compose network only (never published); Caddy proxies /zk-faucet/* here and sets X-Forwarded-For to the real client
+ * address (Caddy replaces any value the client sent, it does not append). The FIRST hop is used, and only when the TCP peer is the configured trusted proxy (FAUCET_TRUSTED_PROXY, see trustedProxyFromEnv);
  * with none configured the socket address is used and X-Forwarded-For is ignored.
  * Request bodies are capped at 2 KB and must be JSON. Errors are `{error: code}` and never carry exception text.
  * The faucet keypair is read once; neither its path nor its bytes are ever logged or returned.

@@ -14,7 +14,7 @@
  * signature: landed -> sent; blockhash expired without landing -> failed (the wallet may claim again, nothing was paid);
  * otherwise the same signed transaction is rebroadcast. A new transaction is never built for a record that might still land.
  */
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isIPv6 } from "node:net";
 import { createHmac, randomBytes } from "node:crypto";
@@ -132,6 +132,8 @@ export class Faucet {
   }
 
   private load(): ClaimRecord[] {
+    // Temp files left by a crash before this version may hold raw IPs: remove them.
+    try { for (const n of readdirSync(dirname(this.path))) if (/^\.claims\..*\.tmp$/.test(n)) rmSync(join(dirname(this.path), n), { force: true }); } catch { /* no directory yet */ }
     if (!existsSync(this.path)) return [];
     // A file we cannot parse stops the faucet: overwriting it would forget who has been paid.
     let j: any;
@@ -140,7 +142,9 @@ export class Faucet {
     const today = utcDay(this.now());
     const s = j.salt;
     if (s && typeof s.day === "string" && s.day === today && typeof s.key === "string" && /^[0-9a-f]{64}$/.test(s.key)) this.salt = { day: s.day, key: s.key };
-    const out: ClaimRecord[] = []; let migrated = false;
+    // A salt from an earlier day (or a malformed one) is never kept: rewrite the file without it.
+    let migrated = j.salt !== undefined && j.salt !== null && !this.salt;
+    const out: ClaimRecord[] = [];
     for (const r of j.claims as any[]) {
       if (r && typeof r === "object" && "ip" in r) {
         // Pre-hash record holding a raw IP. Today's: rehash with today's salt so the limits hold. Older: the IP only mattered for its own day, so drop the
@@ -258,6 +262,8 @@ export class Faucet {
 
   /** Settle every pending record (startup and periodic). */
   async reconcile(): Promise<void> {
+    // Rollover scrub: once the UTC day changes, yesterday's salt is dropped even if nobody claims (it would otherwise keep the IP hashes reversible).
+    if (this.salt && this.salt.day !== utcDay(this.now())) { this.salt = null; this.save(); }
     for (const r of this.records.filter((x) => x.status === "pending")) await this.withLock(r.wallet, () => this.settle(r));
   }
 

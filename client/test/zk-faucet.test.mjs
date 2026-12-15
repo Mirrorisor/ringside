@@ -261,6 +261,41 @@ test("OC-08: after the day rolls over the old salt is gone and the old hashes ca
   assert.equal((await f.claim({ wallet: kp2.publicKey.toBase58(), day: d2, signature: sign(kp2, d2), ip: "203.0.113.7" })).ok, true);
 });
 
+test("OC-08: an idle rollover (no claim on the new day) scrubs the old salt from memory and the file on reconcile()", async () => {
+  const dir = tmp(), t = { v: T0 }, f = mkAt(fakeChain(), dir, t);
+  await claim(f, Keypair.generate(), { ip: "203.0.113.7" });
+  const oldKey = JSON.parse(readFileSync(join(dir, "claims.json"), "utf8")).salt.key;
+  assert.equal(f.salt?.key, oldKey);
+  t.v = T0 + DAY_MS + 60_000; // midnight passed; nobody claims
+  await f.reconcile();
+  assert.ok(!readFileSync(join(dir, "claims.json"), "utf8").includes(oldKey), "old salt gone from the file");
+  assert.equal(f.salt, null, "old salt gone from memory");
+  assert.equal(JSON.parse(readFileSync(join(dir, "claims.json"), "utf8")).claims.length, 1, "claims kept");
+});
+
+test("OC-08: a restart on the next day drops yesterday's salt from memory and rewrites the file without it", async () => {
+  const dir = tmp(), t = { v: T0 }, f = mkAt(fakeChain(), dir, t);
+  await claim(f, Keypair.generate(), { ip: "203.0.113.7" });
+  const oldKey = JSON.parse(readFileSync(join(dir, "claims.json"), "utf8")).salt.key;
+  t.v = T0 + DAY_MS;
+  const f2 = mkAt(fakeChain(), dir, t);
+  assert.equal(f2.salt, null);
+  assert.ok(!readFileSync(join(dir, "claims.json"), "utf8").includes(oldKey));
+  // a malformed salt is also scrubbed
+  writeFileSync(join(dir, "claims.json"), JSON.stringify({ salt: { day: "2026-12-11", key: "zz" }, claims: [] }));
+  const f3 = mkAt(fakeChain(), dir, t);
+  assert.equal(f3.salt, null); assert.equal(JSON.parse(readFileSync(join(dir, "claims.json"), "utf8")).salt, null);
+});
+
+test("OC-08: leftover .claims.*.tmp files (possibly holding raw IPs) are removed on load", () => {
+  const dir = tmp();
+  writeFileSync(join(dir, ".claims.123.tmp"), JSON.stringify({ claims: [{ wallet: "w", day: "2026-12-10", ip: "203.0.113.7", status: "sent" }] }));
+  writeFileSync(join(dir, "claims.json"), JSON.stringify({ claims: [] }));
+  writeFileSync(join(dir, "other.txt"), "keep");
+  mkAt(fakeChain(), dir, { v: T0 });
+  assert.deepEqual(readdirSync(dir).sort(), ["claims.json", "other.txt"]);
+});
+
 test("OC-08: old claims files with raw IPs are migrated (today's rehashed, older dropped, pending kept without the IP)", async () => {
   const dir = tmp(), t = { v: T0 }, w = () => Keypair.generate().publicKey.toBase58();
   const old = [
@@ -316,6 +351,7 @@ test("OC-17a: compose sets FAUCET_TRUSTED_PROXY on zk-faucet to the caddy servic
   const c = read("deploy/docker-compose.yml");
   const faucet = c.slice(c.indexOf("  zk-faucet:"), c.indexOf("\nvolumes:\n  ringside-data"));
   assert.match(faucet, /FAUCET_TRUSTED_PROXY:\s*caddy\b/);
+  assert.match(faucet, /depends_on:\s*\n\s*- caddy/);
 });
 
 // ---- HTTP ----------------------------------------------------------------------------------------------------------------------

@@ -114,6 +114,8 @@ services:
     # every minute) and uses the socket address from anyone else, so another container on the network cannot spoof client IPs. Unset = socket address only.
     environment:
       FAUCET_TRUSTED_PROXY: caddy
+    depends_on:
+      - caddy
     # It reads the market list (ZK_MARKET_SOURCES, or ZK_MARKET) only to find the USDC mint (unless ZK_FAUCET_MINT is set) and to check market authorities.
     command:
       - sh
