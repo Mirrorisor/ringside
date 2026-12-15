@@ -300,7 +300,7 @@ export async function shieldOut(
 /**
  * Creator and referral rewards: one shielded transfer to up to 15 registered recipients. Only the
  * amounts are hidden. Recipients are registered wallets and the owner tags of the outputs are public
- * (see the OC-01 warning above), so who is paid is NOT hidden. Only amounts are hidden. Run from Ringside's treasury shielded wallet.
+ * (see the OC-01 warning above), so who is paid is NOT hidden. Run from Ringside's treasury shielded wallet.
  */
 export async function payRewardsPrivately(
   client: SprClient,
@@ -326,7 +326,7 @@ export async function payRewardsPrivately(
  * Unlinkability is only as good as the crowd. A shield-in of 1,234.56 USDC
  * followed by a 1,234.56 withdrawal is trivially linked. This plans a
  * withdrawal as rounded, split chunks with random delays.
-  *
+ *
  * NOTE (OC-01): this hides only the amount pattern. It does not make a withdrawal unlinkable from the
  * deposit: the deposit publishes the recipient's owner tag. It matters only after the ring-program
  * redesign, and nothing calls it today.

@@ -27,7 +27,7 @@ export interface BudgetStore {
 
 /** The day's salt lives 26 h in Redis: the day plus two hours of overlap for clock skew, then it is unrecoverable. */
 export const SALT_TTL_MS = 26 * 3_600_000;
-/** A client (IP-hash) entry's hourly score is set back by a random 1 s to 5 min, so it cannot be joined to an account entry by time. */
+/** A client (IP-hash) entry's hourly score is set FORWARD by a random 1 s to 5 min, so it cannot be joined to an account entry by time and only ever counts longer (a stricter limit). */
 export const CLIENT_SCORE_JITTER_MS = 300_000;
 
 const HOUR = 3_600_000;
@@ -84,8 +84,24 @@ export class RespClient {
   private dead = false;
   private closed = false;
 
-  constructor(private url: string) {
+  /** `timeoutMs` bounds connecting and every command; on expiry the call rejects and the socket is dropped (it reconnects on the next command), so a hung Redis fails requests closed instead of hanging them. */
+  constructor(private url: string, private timeoutMs = 2000) {
     this.open();
+  }
+
+  private withTimeout<T>(p: Promise<T>, what: string): Promise<T> {
+    return new Promise<T>((ok, fail) => {
+      const t = setTimeout(() => {
+        this.dead = true; // reconnect on the next command
+        this.sock.destroy();
+        this.failAll(new Error(`redis ${what} timed out`)); // drop stale waiters so replies stay aligned on the new connection
+        fail(new Error(`redis ${what} timed out after ${this.timeoutMs} ms`));
+      }, this.timeoutMs);
+      p.then(
+        (v) => { clearTimeout(t); ok(v); },
+        (e) => { clearTimeout(t); fail(e); },
+      );
+    });
   }
 
   /** (Re)connects; a dropped connection is reopened on the next command. */
@@ -95,10 +111,13 @@ export class RespClient {
     const u = new URL(this.url);
     const tls = u.protocol === "rediss:";
     const port = Number(u.port || 6379);
-    this.sock = tls ? tlsConnect({ host: u.hostname, port, servername: u.hostname }) : connect({ host: u.hostname, port });
-    this.sock.on("data", (d) => this.onData(d));
-    this.sock.on("error", (e) => this.failAll(e));
-    this.sock.on("close", () => {
+    const sock = tls ? tlsConnect({ host: u.hostname, port, servername: u.hostname }) : connect({ host: u.hostname, port });
+    this.sock = sock;
+    // A replaced socket's late events must not touch the new connection's pending commands.
+    sock.on("data", (d) => { if (sock === this.sock) this.onData(d); });
+    sock.on("error", (e) => { if (sock === this.sock) this.failAll(e); });
+    sock.on("close", () => {
+      if (sock !== this.sock) return;
       this.dead = true;
       this.failAll(new Error("redis connection closed"));
     });
@@ -169,8 +188,8 @@ export class RespClient {
 
   async call(...args: (string | number | bigint)[]): Promise<Reply> {
     if (this.dead && !this.closed) this.open();
-    await this.ready;
-    const r = await this.cmd(args.map(String));
+    await this.withTimeout(this.ready, "connect");
+    const r = await this.withTimeout(this.cmd(args.map(String)), "command");
     if (r instanceof Error) throw r;
     return r;
   }
@@ -308,18 +327,22 @@ export class RedisBudget implements BudgetStore {
   }
   /**
    * Each key is written in its own step with its own clock reading and a random member (no timestamp
-   * in it), and the client (IP-hash, "c:") entry's score is set back by a random 1 s to 5 min. A Redis
-   * snapshot therefore cannot match a client entry to an account entry by score or member. The hourly
-   * limit stays right within that jitter (a client entry counts for at least 55 minutes). Expiry is
-   * pinned to an hour or day boundary rather than "record time + ttl", so the remaining TTL leaks nothing.
+   * in it), and the client (IP-hash, "c:") entry's score is set forward by a random 1 s to 5 min. A Redis
+   * snapshot therefore cannot match a client entry to an account entry by score or member. Forward
+   * dating makes a client entry count for up to 5 min longer than an hour, so the limit is only ever
+   * stricter, never leakier. Each write also trims that key's entries older than an hour, so no set
+   * (including "global") grows without bound. Hourly keys expire at an hour boundary 2 to 3 hours out
+   * (outliving the longest-counting entry), daily keys at a day boundary, rather than "record time +
+   * ttl", so the remaining TTL leaks nothing.
    */
   async record(keys: string[], lamports: bigint) {
     for (const key of keys) {
       const now = Date.now();
-      const back = key.startsWith("c:") ? 1000 + randomInt(CLIENT_SCORE_JITTER_MS - 1000) : 0;
+      const ahead = key.startsWith("c:") ? 1000 + randomInt(CLIENT_SCORE_JITTER_MS - 1000) : 0;
       const h = `${this.prefix}h:${key}`;
-      await this.redis.call("ZADD", h, now - back, randomBytes(8).toString("hex"));
-      await this.redis.call("PEXPIREAT", h, (Math.floor(now / HOUR) + 2) * HOUR);
+      await this.redis.call("ZREMRANGEBYSCORE", h, "-inf", now - HOUR);
+      await this.redis.call("ZADD", h, now + ahead, randomBytes(8).toString("hex"));
+      await this.redis.call("PEXPIREAT", h, (Math.floor(now / HOUR) + 3) * HOUR);
       const d = `${this.prefix}d:${today()}:${key}`;
       await this.redis.call("INCRBY", d, lamports);
       await this.redis.call("PEXPIREAT", d, (today() + 2) * DAY);

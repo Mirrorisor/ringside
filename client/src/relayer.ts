@@ -28,17 +28,27 @@
  * the chain, relayer or not.
  *
  * What is kept, and for how long (the budget store, memory or Redis):
- *   - per trading account ("a:<address>"): hourly request times (about 1 h) and
- *     lamports spent per UTC day (kept 2 days);
+ *   - per trading account ("a:<address>"): hourly request times (entries count
+ *     for an hour; the keys can linger 2 to 3 hours) and lamports spent per UTC
+ *     day (kept 2 days);
  *   - per client ("c:<hash>"): the same, where the hash is HMAC(day salt, IP)
  *     truncated, never the IP. The day salt is 32 random bytes written to the
- *     store with SET NX and a 26 h expiry, so all instances and restarts that
- *     day share it and, once it expires, no one can recompute the hashes (not
- *     even with RELAYER_IP_SECRET, which only adds a second HMAC layer keyed by
- *     a secret of 32+ characters). Memory-only stores use a random in-process
- *     salt. Hourly client entries carry a randomly set-back score and a random
- *     member, written in their own step, so a snapshot cannot match them to an
- *     account's entries by time;
+ *     store on first use (not at start) with SET NX and a 26 h expiry, and
+ *     re-read every minute, so all instances and restarts that day share it
+ *     and, once it expires, the live store cannot recompute the hashes. A
+ *     Redis snapshot or backup taken within those 26 h keeps the salt and the
+ *     c: keys for good, and the IPv4 space can be brute-forced against them
+ *     later: exclude Redis from backups or encrypt them. RELAYER_IP_SECRET (32+
+ *     characters, optional) adds a second HMAC layer keyed by a secret.
+ *     Memory-only stores use a random in-process salt;
+ *   - hourly client entries carry a random member and a score set forward by a
+ *     random 1 s to 5 min, written in their own step, so a snapshot cannot
+ *     match them to an account's entries by time;
+ *   - the daily lamport totals of a client and of an account can still be
+ *     matched by amount, especially when one IP uses one account. This is not
+ *     hidden;
+ *   - the separate sponsor service (sponsor.ts) still writes matching
+ *     timestamps for client and user. Known, out of scope here;
  *   - the relayer logs signatures and refusal codes, not IPs.
  */
 import { createHmac, randomBytes } from "node:crypto";
@@ -310,10 +320,12 @@ export function sponsoredMintsFor(network: "mainnet" | "devnet", env: string | u
   return network === "mainnet" ? [MAINNET_USDC] : undefined;
 }
 
+const SALT_REFRESH_MS = 60_000;
+
 export class Relayer {
   readonly limits: RelayerLimits;
   private budget: BudgetStore;
-  private salt?: { day: number; bytes: Uint8Array };
+  private salt?: { day: number; bytes: Uint8Array; at: number };
 
   constructor(private rpc: RelayerRpc, readonly signer: KeyPairSigner, private opts: RelayerOptions = {}) {
     this.limits = { ...DEFAULT_LIMITS, ...opts.limits };
@@ -328,7 +340,8 @@ export class Relayer {
    */
   async clientKey(ip: string): Promise<string> {
     const day = Math.floor(Date.now() / 86_400_000);
-    if (this.salt?.day !== day) this.salt = { day, bytes: await this.budget.daySalt(day) };
+    // Re-read at least every minute, so instances converge on the store's salt even if Redis lost the key.
+    if (this.salt?.day !== day || Date.now() - this.salt.at > SALT_REFRESH_MS) this.salt = { day, bytes: await this.budget.daySalt(day), at: Date.now() };
     const key = this.opts.ipSecret ? createHmac("sha256", this.opts.ipSecret).update(this.salt.bytes).digest() : this.salt.bytes;
     return "c:" + createHmac("sha256", key).update(ip).digest("hex").slice(0, 32);
   }
@@ -493,6 +506,7 @@ async function main() {
     console.error(`[relayer] ${net.network} cluster: set SPONSORED_MINTS to the perps market's USDC mint (comma separated), or to "none" for a launchpad-only deployment. Refusing to start rather than refusing every ATA.`);
     process.exit(1);
   }
+  if (process.env.RELAYER_IP_SALT) console.warn("[relayer] RELAYER_IP_SALT is set but ignored: it was replaced by RELAYER_IP_SECRET (optional, 32+ characters). The per-IP salt is now random and kept in the budget store.");
   if (RELAYER_IP_SECRET && RELAYER_IP_SECRET.length < 32) { console.error("[relayer] RELAYER_IP_SECRET must be at least 32 characters. Refusing to start."); process.exit(1); }
   if (!REDIS_URL) console.warn("[relayer] no REDIS_URL: the per-IP salt and limits live in this process and reset on restart");
   const relayer = new Relayer(rpc as unknown as RelayerRpc, signer, {

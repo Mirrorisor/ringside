@@ -12,7 +12,7 @@ import { RespClient, RedisBudget } from "../dist/budget.js";
 
 // --- a tiny in-process Redis stand-in for the commands RedisBudget uses -------
 function fakeRedis({ password } = {}) {
-  const z = new Map(), kv = new Map(), log = { zadds: [], sets: [] };
+  const z = new Map(), kv = new Map(), log = { zadds: [], sets: [], hang: false };
   const enc = (v) => v === null ? "$-1\r\n" : typeof v === "number" ? `:${v}\r\n` : `$${Buffer.byteLength(v)}\r\n${v}\r\n`;
   const server = createServer((sock) => {
     let authed = !password, buf = Buffer.alloc(0);
@@ -23,6 +23,7 @@ function fakeRedis({ password } = {}) {
         if (!p) return;
         buf = buf.subarray(p[1]);
         const [cmd, ...a] = p[0];
+        if (log.hang && cmd.toUpperCase() !== "AUTH") continue; // swallow the command: a hung Redis
         const C = cmd.toUpperCase();
         if (C === "AUTH") { authed = a.at(-1) === password; sock.write(authed ? "+OK\r\n" : "-WRONGPASS\r\n"); continue; }
         if (!authed) { sock.write("-NOAUTH\r\n"); continue; }
@@ -41,7 +42,7 @@ function fakeRedis({ password } = {}) {
       }
     });
   });
-  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, kv, log, url: `redis://:${password ?? ""}@127.0.0.1:${server.address().port}` })));
+  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, kv, log, z, url: `redis://:${password ?? ""}@127.0.0.1:${server.address().port}` })));
 }
 
 test("RESP parser handles split and nested replies", () => {
@@ -171,7 +172,7 @@ test("OC-05: one request's client entry cannot be joined to its account entry by
   const acct = log.zadds.find((z) => z.key.endsWith("h:a:ACCT"));
   const client = log.zadds.find((z) => z.key.includes("h:c:"));
   assert.notEqual(client.score, acct.score, "scores differ");
-  assert.ok(acct.score - client.score >= 1000 && acct.score - client.score < 300_000 + 100, "client score is set back by a bounded random amount");
+  assert.ok(client.score - acct.score >= 1000 - 100 && client.score - acct.score < 300_000 + 100, "client score is set forward by a bounded random amount");
   assert.notEqual(client.member, acct.member, "members differ");
   for (const z of [acct, client]) assert.ok(!z.member.includes(String(z.score)) && !z.member.includes(String(acct.score)), "no timestamp in the member");
   // Limits stay correct: both entries count at once.
@@ -179,5 +180,84 @@ test("OC-05: one request's client entry cannot be joined to its account entry by
   assert.equal(await b.countLastHour("c:0123456789abcdef0123456789abcdef"), 1);
   assert.equal(await b.spentToday("c:0123456789abcdef0123456789abcdef"), 1000n);
   c.close();
+  server.close();
+});
+
+async function atTime(t, fn) {
+  const real = Date.now;
+  Date.now = () => t;
+  try { return await fn(); } finally { Date.now = real; }
+}
+
+test("OC-05: the hourly client cap holds: 60 requests at T, a request at T+55 min is refused", async () => {
+  const { server, url } = await fakeRedis();
+  const c = new RespClient(url);
+  const budget = new RedisBudget(c);
+  const relayerSigner = await generateKeyPairSigner(), trader = await generateKeyPairSigner();
+  const relayer = new Relayer(rpc(), relayerSigner, { budget });
+  const T = Date.UTC(2026, 11, 15, 10, 0, 0);
+  await atTime(T, async () => { for (let i = 0; i < 60; i++) await budget.record(["c:burst"], 1n); });
+  const order = { programAddress: PROGRAMS.perps, accounts: [{ address: trader.address, role: WS }, { address: relayerSigner.address, role: WS }, ...(await addrs(8)).map((a) => ({ address: a, role: W }))], data: new Uint8Array([...disc("request_order"), ...new Uint8Array(41)]) };
+  const w = await wire(relayerSigner.address, [order], [trader]);
+  for (const min of [1, 55, 60]) {
+    const out = await atTime(T + min * 60_000, () => relayer.sponsor(w, "c:burst"));
+    assert.equal(out.code, "client_rate", `still refused ${min} min later`);
+  }
+  // Entries are dated forward, so they never stop counting before an hour has passed.
+  assert.equal(await atTime(T + 60 * 60_000, () => budget.countLastHour("c:burst")), 60);
+  c.close();
+  server.close();
+});
+
+test("OC-05: the global hourly set is trimmed on write", async () => {
+  const { server, url, z } = await fakeRedis();
+  const c = new RespClient(url);
+  const budget = new RedisBudget(c);
+  const T = Date.UTC(2026, 11, 15, 10, 0, 0);
+  await atTime(T, () => budget.record(["global"], 1n));
+  await atTime(T + 30 * 60_000, () => budget.record(["global"], 1n));
+  await atTime(T + 80 * 60_000, () => budget.record(["global"], 1n));
+  assert.equal(z.get("ringside:relayer:h:global").size, 2, "the entry from 80 minutes earlier is gone");
+  c.close();
+  server.close();
+});
+
+test("OC-05: the relayer re-reads the day's salt every minute, so instances converge if Redis lost it", async () => {
+  const { server, url, kv } = await fakeRedis();
+  const c1 = new RespClient(url), c2 = new RespClient(url);
+  const signer = await generateKeyPairSigner();
+  const a = new Relayer(rpc(), signer, { budget: new RedisBudget(c1) });
+  const b = new Relayer(rpc(), signer, { budget: new RedisBudget(c2) });
+  const T = Date.UTC(2026, 11, 15, 10, 0, 0);
+  const ka = await atTime(T, () => a.clientKey("203.0.113.9"));
+  assert.equal(await atTime(T, () => b.clientKey("203.0.113.9")), ka);
+  for (const k of [...kv.keys()]) if (k.includes(":salt:")) kv.delete(k); // Redis loses the key mid-day
+  assert.equal(await atTime(T + 30_000, () => a.clientKey("203.0.113.9")), ka, "within the minute the cached salt is used");
+  const ka2 = await atTime(T + 61_000, () => a.clientKey("203.0.113.9"));
+  const kb2 = await atTime(T + 62_000, () => b.clientKey("203.0.113.9"));
+  assert.equal(ka2, kb2, "after the refresh both read the same new salt");
+  assert.notEqual(ka2, ka);
+  c1.close(); c2.close();
+  server.close();
+});
+
+test("OC-05: a hung Redis rejects commands after the timeout instead of hanging", async () => {
+  const { server, url, log } = await fakeRedis();
+  const c = new RespClient(url, 150);
+  const budget = new RedisBudget(c);
+  await budget.record(["k"], 1n);
+  log.hang = true;
+  const t0 = Date.now();
+  await assert.rejects(() => budget.spentToday("k"), /timed out/);
+  assert.ok(Date.now() - t0 < 1500);
+  log.hang = false;
+  assert.equal(await budget.spentToday("k"), 1n, "reconnects on the next command");
+  // A server that never answers the connection at all.
+  const dead = createServer(() => {}).listen(0, "127.0.0.1");
+  await new Promise((r) => dead.once("listening", r));
+  const c2 = new RespClient(`redis://127.0.0.1:${dead.address().port}`, 150);
+  await assert.rejects(() => new RedisBudget(c2).spentToday("k"), /timed out/);
+  c.close(); c2.close();
+  dead.close();
   server.close();
 });
