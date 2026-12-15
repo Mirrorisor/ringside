@@ -80,7 +80,7 @@ export function parseZkMarkets(v: string | undefined): Map<string, string> {
   return m;
 }
 
-export interface ZkStartup { fetchZkAccount: FetchZkAccount; fetchZkMarket: FetchZkMarket; markets: ReadonlyMap<string, string> }
+export interface ZkStartup { programId: string; cluster: "devnet" | "mainnet"; fetchZkAccount: FetchZkAccount; fetchZkMarket: FetchZkMarket; markets: ReadonlyMap<string, string> }
 const PROBE_MS = 8_000;
 
 /**
@@ -101,7 +101,9 @@ export async function startZk(env: NodeJS.ProcessEnv, warn: (line: string) => vo
     const info = await Promise.race([conn.getAccountInfo(new PublicKey(programId), "confirmed"), new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timeout")), PROBE_MS).unref())]);
     if (!info || !info.executable) throw new Error("program not found");
     step = "reader";
-    return { fetchZkAccount: zkChainReader({ rpcUrl, programId, idl, connection: conn }), fetchZkMarket: zkMarketReader({ rpcUrl, programId, idl, connection: conn }), markets };
+    // The cluster named in the view-key text (ZK_CLUSTER, default devnet: the pilot). Must match what the page signs.
+    const cluster = (env.ZK_CLUSTER ?? "devnet").trim() === "mainnet" ? "mainnet" : "devnet";
+    return { programId, cluster, fetchZkAccount: zkChainReader({ rpcUrl, programId, idl, connection: conn }), fetchZkMarket: zkMarketReader({ rpcUrl, programId, idl, connection: conn }), markets };
   } catch {
     warn(`[social] zk disabled: could not start the ZK routes (${step}); the rest of the service is unaffected`);
     return null;
