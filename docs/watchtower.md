@@ -386,3 +386,20 @@ to `Fmax`. A position then needs that much more margin above maintenance to be p
 - Open: whether the upload caps (20 per owner, 2,000 in total) are right for devnet traffic. W PR3 makes them settings.
 - Open: whether the planner should refresh slightly earlier than the page rule (for example at 35% of the half-width) to give the
   watchtower more room during fast moves. It costs ladder depth. W PR2 tests both against recorded marks.
+
+## 15. Self-hosted mode (W PR9)
+
+The same runner on the trader's own machine, for traders who would rather not depend on Ringside's watchtower or who want no band or
+depth limit. It holds the opening of each position (account, market, position secret, salt, side, size) in a file sealed with a
+passphrase (scrypt, then AES-256-GCM, `client/src/zk/watchtower-self.ts`), reads collateral, entry and funding snapshot from the chain
+each pass, and proves the refresh it needs on demand instead of from an uploaded ladder. Ringside's own watchtower never takes an
+opening; only this mode does, and only on the trader's machine.
+
+- Range: the listed width nearest the current one, centred on the mark on the price grid; if the refresh check fails there, the
+  narrowest width that passes. If none passes it alerts `unprovable`: only the owner can add collateral or close.
+- Signing: the key the owner named with `set_refresher`, so it can move a range and nothing else. A position whose refresher or
+  commitment does not match alerts `notDelegated` and is left alone.
+- Logging: short account ids only; secret-named env values are redacted (`installLogRedaction`).
+- CLI: `node dist/zk/watchtower-self-cli.js seal --in openings.json --out openings.sealed`, then
+  `ZK_SELF_PASSWORD=… node dist/zk/watchtower-self-cli.js run --rpc <url> --program <id> --openings openings.sealed --keypair <refresher.json>`.
+- Self-hosted exits (T PR6) run on this runner once `fire_exit` (T PR1) is in the program, after the outside audit.
