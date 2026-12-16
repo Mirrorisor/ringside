@@ -55,6 +55,8 @@ export interface ApiConfig {
   maxUploadsPerOwner?: number;
   /** Uploads one client address may send per window (default 30 per 10 minutes). */
   maxUploadsPerIp?: number;
+  /** Most live keys each limiter table holds (default 10,000). */
+  limiterKeys?: number;
   /** Rate-limit window in seconds (default 600). */
   rateWindowSecs?: number;
 }
@@ -84,6 +86,9 @@ export function ipKey(ip: string): string {
   let a = ip.split("%")[0];
   if (a.toLowerCase().startsWith("::ffff:") && isIP(a.slice(7)) === 4) a = a.slice(7);
   if (isIP(a) !== 6) return a;
+  // A dotted IPv4 tail stands for two groups.
+  const dotted = /^(.*:)(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(a);
+  if (dotted) a = `${dotted[1]}${((+dotted[2] << 8) | +dotted[3]).toString(16)}:${((+dotted[4] << 8) | +dotted[5]).toString(16)}`;
   const [head, tail = ""] = a.toLowerCase().split("::");
   const h = head ? head.split(":") : [], t = tail ? tail.split(":") : [];
   const groups = a.includes("::") ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t] : h;
@@ -99,9 +104,13 @@ function allow(d: ApiDeps, kind: "ip" | "owner", key: string, max: number): bool
   const now = d.now(), win = d.config.rateWindowSecs ?? DEFAULT_RATE_WINDOW_SECS;
   const e = m.get(key);
   if (!e || now - e.start >= win) {
-    if (m.size >= MAX_LIMITER_KEYS) {
+    const cap = d.config.limiterKeys ?? MAX_LIMITER_KEYS;
+    if (m.size >= cap) {
       for (const [k, v] of m) if (now - v.start >= win) m.delete(k);
-      while (m.size >= MAX_LIMITER_KEYS) m.delete(m.keys().next().value as string);
+      // Owners earned their entry with a signature and a clean ladder: when the table is still full of live ones, a new owner waits rather
+      // than pushing another owner's count out. Addresses cost nothing to invent, so for them the oldest goes.
+      if (kind === "owner" && m.size >= cap) return false;
+      while (m.size >= cap) m.delete(m.keys().next().value as string);
     }
     m.delete(key);
     m.set(key, { start: now, n: 1 });
@@ -311,12 +320,15 @@ export async function checkUpload(bytes: Uint8Array, issued: number, signatureB6
  * ok, and anything else gets the same 401, and the answer never says which positions are covered. `clear_refresher` on chain is
  * enough on its own.
  */
-export function checkDelete(account: PublicKey, issued: number, signatureB64: string | undefined, d: ApiDeps, owner?: PublicKey): { ok: true; deleted: boolean } | Refusal {
+export function checkDelete(account: PublicKey, issued: number, signatureB64: string | undefined, d: ApiDeps, owner?: PublicKey, ip?: string, key?: PublicKey): { ok: true; deleted: boolean } | Refusal {
+  // Unauthenticated work is bounded per address, with the same budget as uploads.
+  if (ip !== undefined && !allow(d, "ip", ipKey(ip), d.config.maxUploadsPerIp ?? DEFAULT_UPLOADS_PER_IP)) return refuse(429, "rate");
   const existing = d.store.get(account);
   if (!messageFresh(issued, d.now())) return refuse(401, "stale");
   const claimed = owner ?? existing?.ladder.owner;
   if (!claimed) return refuse(401, "signature");
-  const msg = deleteMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: d.config.watchtower, account }, issued);
+  // One signature check, always: the held ladder's own key, else the key the request names (ours only), else our first key.
+  const msg = deleteMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: existing?.ladder.watchtower ?? (key && key.equals(d.config.watchtower) ? key : d.config.watchtower), account }, issued);
   const good = signedBy(claimed, msg, signatureB64);
   if (!good || (existing && !existing.ladder.owner.equals(claimed))) return refuse(401, "signature");
   return { ok: true, deleted: existing ? d.store.delete(account) : false };
@@ -416,7 +428,8 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
           return send(res, 200, { ladder: s.hash, firstSeq: s.ladder.firstSeq.toString(), depth: s.ladder.depth });
         }
         const claimed = parseKey(header(req, "x-ringside-owner") ?? "");
-        const r = claimed ? checkDelete(account, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d, claimed) : refuse(401, "signature");
+        const named = parseKey(header(req, "x-ringside-watchtower") ?? "");
+        const r = claimed ? checkDelete(account, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d, claimed, clientIp(req), named) : refuse(401, "signature");
         if (!r.ok) return send(res, r.status, { error: r.error });
         return send(res, 204);
       }

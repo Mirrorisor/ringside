@@ -655,3 +655,40 @@ test("round 2 (minor 2): DELETE answers the same whether or not a ladder is held
     server.close();
   }
 });
+
+// ---- Fix round 3 (watchtower-api)
+
+test("round 3 (M-6): an IPv6 address with a dotted IPv4 tail is bucketed like its hex form", () => {
+  assert.equal(ipKey("1:2::3:4:5:6.7.8.9"), ipKey("1:2::3:4:5:607:809"));
+  assert.equal(ipKey("1:2:3:4:5:6:7.8.9.10"), ipKey("1:2:3:4:5:6:708:90a"));
+  assert.equal(ipKey("1:2:3:4:5:6:7.8.9.10"), "v6:1:2:3:4");
+});
+
+test("round 3 (M-4): when the owner table is full of live owners, a new owner waits and nobody's count is pushed out", async () => {
+  const d = deps({ config: { limiterKeys: 3, maxUploadsPerOwner: 1, maxPerOwner: 50 } });
+  const traders = Array.from({ length: 5 }, otherTrader);
+  d.chain.load = async (account) => traders.find((t) => t.account.equals(account))?.state ?? chainState();
+  const go = (t) => checkUpload(t.u.enc, t.u.issued, t.u.sig, d);
+  for (const t of traders.slice(0, 3)) assert.equal((await go(t)).ok, true);
+  assert.equal((await go(traders[3])).error, "rate", "a fourth owner waits for the window");
+  assert.equal((await go(traders[0])).error, "rate", "and the first owner's count is still there");
+  let now = NOW;
+  const later = { ...d, now: () => now };
+  now = NOW + 601;
+  const t3 = otherTrader();
+  t3.u = upload(t3.l, now, t3.kp);
+  later.chain = { load: async () => t3.state };
+  assert.equal((await checkUpload(t3.u.enc, t3.u.issued, t3.u.sig, later)).ok, true, "after the window there is room again");
+});
+
+test("round 3: DELETE is behind the per-address limiter, and checks one signature whatever is held", async () => {
+  const d = deps({ config: { maxUploadsPerIp: 3 } });
+  const msg = (issued) => deleteMessage({ cluster: "devnet", programId: PROGRAM, watchtower: WT, account: ACCOUNT }, issued);
+  const codes = [];
+  for (let i = 0; i < 5; i++) codes.push(checkDelete(ACCOUNT, NOW, sign(msg(NOW)), d, ownerKp.publicKey, "9.9.9.9").status ?? 204);
+  assert.deepEqual(codes, [204, 204, 204, 429, 429]);
+  assert.equal(checkDelete(ACCOUNT, NOW, sign(msg(NOW)), d, ownerKp.publicKey, "8.8.8.8").ok, true, "another address");
+  // A named key that is not ours does not change the message that is checked.
+  const e = deps();
+  assert.equal(checkDelete(ACCOUNT, NOW, sign(msg(NOW)), e, ownerKp.publicKey, undefined, Keypair.generate().publicKey).ok, true);
+});
