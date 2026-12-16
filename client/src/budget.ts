@@ -297,6 +297,48 @@ export class RedisBudget implements BudgetStore {
 export interface SpentStore {
   burn(key: string, ttlSeconds: number): Promise<boolean>;
   isSpent(key: string): Promise<boolean>;
+  /** Frees a burned key, for a payment proven not to have landed. Optional: without it the key stays burned. */
+  release?(key: string): Promise<void>;
+}
+
+/** Small keyed records that outlive a request (an unconfirmed settle's signature, for re-polling). */
+export interface PendingStore {
+  put(key: string, value: string, ttlSeconds: number): Promise<void>;
+  get(key: string): Promise<string | null>;
+  del(key: string): Promise<void>;
+}
+
+export class MemoryPending implements PendingStore {
+  private m = new Map<string, { v: string; until: number }>();
+  async put(key: string, value: string, ttlSeconds: number) {
+    this.m.set(key, { v: value, until: Date.now() + Math.max(1, ttlSeconds) * 1000 });
+  }
+  async get(key: string) {
+    const e = this.m.get(key);
+    if (!e) return null;
+    if (e.until <= Date.now()) {
+      this.m.delete(key);
+      return null;
+    }
+    return e.v;
+  }
+  async del(key: string) {
+    this.m.delete(key);
+  }
+}
+
+export class RedisPending implements PendingStore {
+  constructor(private redis: RedisLike, private prefix = "ringside:pending:") {}
+  async put(key: string, value: string, ttlSeconds: number) {
+    await this.redis.call("SET", this.prefix + key, value, "EX", Math.max(1, Math.ceil(ttlSeconds)));
+  }
+  async get(key: string) {
+    const r = await this.redis.call("GET", this.prefix + key);
+    return typeof r === "string" ? r : null;
+  }
+  async del(key: string) {
+    await this.redis.call("DEL", this.prefix + key);
+  }
 }
 
 /** Single-process spent store (tests, one instance). */
@@ -312,6 +354,9 @@ export class MemorySpent implements SpentStore {
   async isSpent(key: string) {
     const t = this.until.get(key);
     return t !== undefined && t > Date.now();
+  }
+  async release(key: string) {
+    this.until.delete(key);
   }
   async burn(key: string, ttlSeconds: number) {
     const now = Date.now();
@@ -331,6 +376,9 @@ export class RedisSpent implements SpentStore {
 
   async isSpent(key: string) {
     return Number(await this.redis.call("EXISTS", this.prefix + key)) > 0;
+  }
+  async release(key: string) {
+    await this.redis.call("DEL", this.prefix + key);
   }
   async burn(key: string, ttlSeconds: number) {
     const r = await this.redis.call("SET", this.prefix + key, "1", "NX", "EX", Math.max(1, Math.ceil(ttlSeconds)));
