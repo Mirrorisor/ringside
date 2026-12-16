@@ -77,7 +77,7 @@ What the window protects against:
 * **The first buyers selling into the next ones at once.** Nobody holds tokens until the cross, and everyone in the batch gets them at the same moment and price.
 * **The batch selling the curve out by itself.** Its fill is capped at 40% of the curve supply (the program accepts 10% to 40%; the app always asks for 40%), and the SOL the cap leaves unspent goes back to the depositors.
 * **Paying more than you meant to.** A deposit can set a limit price (1.015x to 1.48x the launch price). If a big batch would push the average past it, the deposit fills only in part or not at all, and the rest comes back as SOL.
-* **The creator's dev buy.** It is a deposit at the batch price, held to the same 5% bound as a direct dev buy, and locked for 7 days from its claim. The creator's wallet can't make any other deposit into its own batch, so it has no way round that bound or lock from that wallet.
+* **The creator's dev buy.** It is a deposit at the batch price, held to the same 5% bound as a direct dev buy, and locked for 7 days from its claim. The creator's wallet can't add anything else to its batch deposit. It can still buy on the curve after the cross, with no bound and no lock, like anyone else.
 
 What it does not protect against:
 

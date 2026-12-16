@@ -595,7 +595,9 @@ function renderOpening() {
   }
   if (card.hidden) return;
   const row = (k: string, v: string) => `<div><span>${esc(k)}</span><span>${esc(v)}</span></div>`;
-  ($("oDepositBox") as HTMLElement).hidden = p.phase !== "window";
+  // The program refuses deposits from the creator's wallet (the dev buy is its deposit), so don't offer the box.
+  const creatorWallet = !!c && !!wallet.publicKey && c.creator.equals(wallet.publicKey);
+  ($("oDepositBox") as HTMLElement).hidden = p.phase !== "window" || creatorWallet;
   ($("oCross") as HTMLButtonElement).hidden = p.phase !== "due";
   ($("oClaim") as HTMLButtonElement).hidden = !(p.phase === "crossed" && p.mine);
   ($("oMarket") as HTMLButtonElement).hidden = !(p.phase === "crossed" && needsMarket);
@@ -603,7 +605,7 @@ function renderOpening() {
   if (p.phase === "window") {
     const vsLaunch = (x: bigint) => `${priceText(x)} (${multipleText(x, p.launchLamportsPerMillion)} the launch price)`;
     $("oHead").textContent = `Opening batch · closes in about ${p.countdown}`;
-    $("oNote").textContent = "Trading opens when the window closes. Every deposit buys at the same average price, never above the worst case below; whatever doesn't fill comes back as SOL.";
+    $("oNote").textContent = "Trading opens when the window closes. Every deposit buys at the same average price, never above the worst case below; whatever doesn't fill comes back as SOL." + (creatorWallet ? " This is the creator's wallet: its dev buy is its deposit, and it can't add more." : "");
     setHtml($("oRows"), [
       row("Deposited so far", `${solText(p.total)} from ${p.depositors} wallet${p.depositors === 1n ? "" : "s"}`),
       row("Average price if it closed now", p.lamportsPerMillion > 0n ? vsLaunch(p.lamportsPerMillion) : "–"),
