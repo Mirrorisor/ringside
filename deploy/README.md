@@ -211,6 +211,18 @@ What Advanced Charts itself needs under this policy has not been tested, because
 ### Attribution
 TradingView's license requires its logo / attribution to stay visible. Lightweight Charts shows it in the chart's corner (`attributionLogo` is on; do not turn it off), and the Advanced Charts widget is created without disabling any logo feature. Do not hide either with CSS.
 
+## 9. Agent payment services (devnet only)
+
+The x402 facilitator, the credit issuer and the indexer's paid reads are not part of this droplet's compose file; they run on devnet
+only until the outside audit. When you run them:
+
+- **Facilitator RPC:** `RPC_URL` must be one pinned devnet node that you control, **never a load-balanced URL** such as
+  `api.devnet.solana.com` or a provider pool, run with `--enable-rpc-transaction-history` and keeping ledger for at least the
+  facilitator's history window (1 day by default). The facilitator prints this rule at startup and warns on a known pool host. See
+  `docs/agents.md`, section 5.
+- **Stores:** set `FACILITATOR_REDIS_URL`, `ISSUER_REDIS_URL` and `INDEXER_REDIS_URL` if more than one process of a service runs. The
+  file fallbacks are safe for one process only, and each service says so at startup.
+
 ## Notes
 
 - The browser never talks to Solana RPC in this mode: all RPC and Pyth calls happen on the server, so your Helius key never reaches visitors.

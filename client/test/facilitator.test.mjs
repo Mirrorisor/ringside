@@ -15,7 +15,7 @@ import {
   setTransactionMessageFeePayer,
   setTransactionMessageLifetimeUsingBlockhash,
 } from "@solana/kit";
-import { Facilitator, X402_NETWORKS, MEMO_PROGRAM, DEVNET_USDC, createFacilitatorServer, nonceKey } from "../dist/facilitator.js";
+import { Facilitator, X402_NETWORKS, MEMO_PROGRAM, DEVNET_USDC, createFacilitatorServer, nonceKey, balancedRpcPool } from "../dist/facilitator.js";
 import { SPONSOR_PROGRAMS } from "../dist/sponsor.js";
 import { MemorySpent, RedisSpent, MemoryBudget, MemoryPending, FilePending } from "../dist/budget.js";
 
@@ -697,4 +697,11 @@ test("OC-10 r4 m5/m9: overlapping sweeps do not run twice, and the sweep reads r
   assert.deepEqual([x, y].sort((p, q) => q.checked - p.checked), [{ checked: 1, resolved: 1 }, { checked: 0, resolved: 0 }]);
   // One read per record to guard the outcome write; the listing itself reads no record one by one.
   assert.ok(store.gets <= 1, `gets: ${store.gets}`);
+});
+
+test("OC-10 follow-up: RPC URLs that look like a load-balanced pool are named at startup; a pinned node is not", () => {
+  for (const u of ["https://api.devnet.solana.com", "https://api.mainnet-beta.solana.com", "https://devnet.helius-rpc.com/?api-key=k", "https://x.solana-devnet.quiknode.pro/k/", "https://solana-devnet.g.alchemy.com/v2/k", "https://rpc.ankr.com/solana_devnet", "https://ringside.devnet.rpcpool.com/k"]) {
+    assert.ok(balancedRpcPool(u), u);
+  }
+  for (const u of ["http://10.0.0.5:8899", "https://rpc-node-1.internal.example:8899", "not a url"]) assert.equal(balancedRpcPool(u), null, u);
 });
