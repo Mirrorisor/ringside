@@ -309,6 +309,8 @@ export interface PendingStore {
   get(key: string): Promise<string | null>;
   /** Live keys starting with `prefix` (for a sweep; may be slow on a big store). */
   keys(prefix: string): Promise<string[]>;
+  /** Live entries starting with `prefix`, read in one pass where the store can (a sweep). */
+  entries(prefix: string): Promise<Array<[string, string]>>;
   del(key: string): Promise<void>;
 }
 
@@ -350,6 +352,10 @@ export class MemoryPending implements PendingStore {
   async keys(prefix: string) {
     const now = Date.now();
     return [...this.m].filter(([k, e]) => k.startsWith(prefix) && e.until > now).map(([k]) => k);
+  }
+  async entries(prefix: string): Promise<Array<[string, string]>> {
+    const now = Date.now();
+    return [...this.m].filter(([k, e]) => k.startsWith(prefix) && e.until > now).map(([k, e]) => [k, e.v]);
   }
   async del(key: string) {
     this.m.delete(key);
@@ -393,6 +399,10 @@ export class FilePending implements PendingStore {
     const now = Date.now();
     return Object.entries(this.load()).filter(([k, e]) => k.startsWith(prefix) && e.until > now).map(([k]) => k);
   }
+  async entries(prefix: string): Promise<Array<[string, string]>> {
+    const now = Date.now();
+    return Object.entries(this.load()).filter(([k, e]) => k.startsWith(prefix) && e.until > now).map(([k, e]) => [k, e.v]);
+  }
   async del(key: string) {
     const d = this.load();
     delete d[key];
@@ -420,6 +430,14 @@ export class RedisPending implements PendingStore {
       cursor = String(r[0]);
       for (const k of r[1] ?? []) out.push(k.slice(this.prefix.length));
     } while (cursor !== "0");
+    return out;
+  }
+  async entries(prefix: string): Promise<Array<[string, string]>> {
+    const out: Array<[string, string]> = [];
+    for (const k of await this.keys(prefix)) {
+      const v = await this.get(k);
+      if (v !== null) out.push([k, v]);
+    }
     return out;
   }
   async del(key: string) {
