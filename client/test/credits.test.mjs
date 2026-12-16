@@ -352,6 +352,7 @@ test("OC-10: an unconfirmed settle through the issuer completes on retry with th
     const first = await m.issuer.buy(body, payment);
     assert.equal(first.status, 402);
     assert.equal(first.body.error, "unconfirmed");
+    assert.equal(first.paymentRequired, undefined, "no new quote while the payment may still land");
     status = "confirmed";
     const retry = await m.issuer.buy(body, payment);
     assert.equal(retry.status, 200);

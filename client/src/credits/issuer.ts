@@ -253,6 +253,8 @@ export class Issuer {
       return { status: 503, body: { error: "facilitator_unavailable", message: "Payments are unavailable. Retry shortly." } };
     }
     if (!settled.success) {
+      // Unconfirmed: the payment may still land. Offer no new quote; the buyer retries the same payment.
+      if (settled.errorReason === "unconfirmed") return { status: 402, body: { error: "unconfirmed", message: "The payment is not confirmed yet. Retry the same request with the same payment." } };
       return { status: 402, body: { error: settled.errorReason, message: settled.errorMessage }, paymentRequired: this.paymentRequired(bundle, settled.errorReason) };
     }
     let sigs: Buffer[];
