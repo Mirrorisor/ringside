@@ -584,15 +584,19 @@ pub mod ringside_zk_perps {
     }
 
     /// Owner only: replaces the envelope with the same kind and id, or adds one (six at most).
-    pub fn put_keyring_envelope(ctx: Context<KeyringOwner>, envelope: [u8; 105]) -> Result<()> {
+    /// `expected_version` must be the version the client read.
+    pub fn put_keyring_envelope(ctx: Context<KeyringOwner>, expected_version: u64, envelope: [u8; 105]) -> Result<()> {
         let k = &mut ctx.accounts.keyring;
+        require!(k.version == expected_version, ZkError::KeyringStale);
         keyring::put_envelope(&mut k.envelopes, envelope)?;
         bump_version(k)
     }
 
     /// Owner only: removes the envelope with this kind and id. The last envelope cannot be removed.
-    pub fn remove_keyring_envelope(ctx: Context<KeyringOwner>, kind: u8, id: [u8; 32]) -> Result<()> {
+    /// `expected_version` must be the version the client read.
+    pub fn remove_keyring_envelope(ctx: Context<KeyringOwner>, expected_version: u64, kind: u8, id: [u8; 32]) -> Result<()> {
         let k = &mut ctx.accounts.keyring;
+        require!(k.version == expected_version, ZkError::KeyringStale);
         keyring::remove_envelope(&mut k.envelopes, kind, id)?;
         bump_version(k)
     }
