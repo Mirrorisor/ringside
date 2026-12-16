@@ -28,6 +28,8 @@ pub const KEYRING_SECRETS_LEN: usize = 106;
 pub const KEYRING_ENVELOPE_LEN: usize = 105;
 pub const KEYRING_ENVELOPE_ID_LEN: usize = 32;
 pub const KEYRING_MAX_ENVELOPES: usize = 6;
+/// `init_keyring` starts `version` at the slot times this, leaving room for changes within a slot.
+pub const KEYRING_VERSION_PER_SLOT: u64 = 1 << 20;
 
 pub const ENVELOPE_KIND_PASSKEY: u8 = 1;
 pub const ENVELOPE_KIND_RECOVERY: u8 = 2;
@@ -44,7 +46,7 @@ const _: () = assert!(core::mem::size_of::<KeyringSecrets>() == KEYRING_SECRETS_
 #[derive(InitSpace)]
 pub struct ZkKeyring {
     pub owner: Pubkey,
-    /// Counts changes, starting at the slot of `init_keyring`. Checked by every change after `init_keyring`.
+    /// Counts changes, starting at the creating slot times 2^20. Checked by every change after `init_keyring`.
     pub version: u64,
     pub salt: [u8; 32],
     pub secrets: [u8; 106],

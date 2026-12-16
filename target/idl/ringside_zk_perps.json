@@ -2999,7 +2999,7 @@
           {
             "name": "version",
             "docs": [
-              "Counts changes, starting at the slot of `init_keyring`. Checked by every change after `init_keyring`."
+              "Counts changes, starting at the creating slot times 2^20. Checked by every change after `init_keyring`."
             ],
             "type": "u64"
           },
