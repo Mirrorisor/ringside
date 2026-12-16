@@ -6,6 +6,7 @@ import { rangeAround } from "../dist/zk/math.js";
 import { RefreshBackoff, fmaxFor } from "../dist/zk/watchtower.js";
 import { EVENT_ALERT_MS, operatorConditions, runWatchPass } from "../dist/zk/watchtower-service.js";
 import { authorityClash, refreshInstructions } from "../dist/zk/watchtower-chain.js";
+import { RefreshLog } from "../dist/zk/watchtower-log.js";
 
 const Q64 = 1n << 64n;
 const usd = (x) => BigInt(Math.round(x * 1e6)) * Q64 / 1_000_000n;
@@ -188,4 +189,21 @@ test("the refresh instruction is built from the pass's own read and refuses a mi
   const act = { kind: "refresh", account: a, market: MARKET, hash: "h", seq: 40n, range: 0, lo: 1n, hi: 2n, iProof: 0n, proof: proof(), urgency: 0 };
   await assert.rejects(refreshInstructions({}, WT, act, { entry: null }), /not read/);
   await assert.rejects(refreshInstructions({}, WT, { ...act, account: key(11) }, s), /another account/);
+});
+
+test("with a key pool: a refresh names the position's own key, sends are logged with their signature, and a key out of the pool drops the ladder", async () => {
+  const t = setup([due(key(30)), due(key(31))]);
+  const log = new RefreshLog({ now: () => NOW });
+  t.deps.refreshLog = log;
+  t.deps.watchtower = key(99); // the CLI's first key; the ladders name WT, which is in the pool
+  t.deps.pool = { has: (k) => k.equals(WT) || k.equals(key(99)) };
+  t.deps.send = async (a) => { t.sent.push({ a }); return `sig-${a.account.toBase58().slice(0, 4)}`; };
+  const r = await runWatchPass(t.deps, new Set());
+  assert.equal(r.refreshed, 2);
+  for (const { a } of t.sent) assert.ok(a.refresher.equals(WT));
+  assert.deepEqual(log.page().lines.map((x) => [x.kind, x.key === WT.toBase58(), x.signature?.startsWith("sig-")]), [["refresh", true, true], ["refresh", true, true]]);
+  t.deps.pool = { has: (k) => k.equals(key(99)) };
+  const r2 = await runWatchPass(t.deps, new Set());
+  assert.equal(r2.dropped, 2);
+  assert.deepEqual(log.page(2).lines.map((x) => [x.kind, x.reason]), [["drop", "entry"], ["drop", "entry"]]);
 });

@@ -210,8 +210,8 @@ on-chain entry.
 | Method and path | Body | Answer |
 | --- | --- | --- |
 | `POST /v1/ladder` | the encoded ladder (`application/octet-stream`, at most `MAX_UPLOAD_BYTES`) with headers `x-ringside-issued` (unix seconds) and `x-ringside-signature` (base64 of the 64-byte ed25519 signature, as the faucet takes it) | `201` (`200` when it replaces one) `{"ladder": hash, "firstSeq", "depth"}` or `4xx {"error": code}` |
-| `DELETE /v1/ladder/:account` | none; the same two headers, over the delete message | `204`, also when nothing was stored |
-| `GET /v1/ladder/:account` | none | `{"ladder": hash, "firstSeq", "depth"}` or 404. No band, so the API does not publish the bucket |
+| `DELETE /v1/ladder/:account` | none; `x-ringside-issued`, `x-ringside-owner` (the owner wallet, base58), `x-ringside-watchtower` (the key the message names; needed only when you are deleting something that is no longer held, and only a key of ours counts) and `x-ringside-signature` over the delete message; at most as many per address as uploads | `204` for a good signature by the named owner, whether or not a ladder was stored; `401` for a bad, stale or missing signature or owner, and for a held ladder that belongs to someone else (the same answer for every case, so the API does not say which positions it covers) |
+| `GET /v1/ladder/:account` | the owner's `x-ringside-issued` and `x-ringside-signature` over the log-read message (each read of an account must be signed later than the last one accepted for it, shared with the log read; signatures must be canonical base64), or the operator bearer token | `{"ladder": hash, "firstSeq", "depth"}` or 404 (for the operator or owner); `401` for anyone else, whether or not a ladder is held. No band, so the API does not publish the bucket |
 | `GET /v1/info` | none | `{"cluster", "program", "watchtower", "version": 1, "maxBytes"}`, which the page checks before it builds |
 | `GET /health` | none | the `monitor.ts` health answer |
 
@@ -234,9 +234,12 @@ Checks on upload, in this order, cheapest first, so junk never costs a proof ver
     row). One bad proof refuses the whole ladder.
 
 The store is a directory on the machine's data volume with one file per position, named by its account, holding the encoded ladder as
-signed. Writes are atomic (temp file, fsync, rename). It keeps no IP address, signature or request metadata. A file that no longer
-decodes at start-up is renamed aside, not served. A delete removes the file at once, and a delete for a position with no ladder answers
-`204` too, so the API does not say which positions it covers. Uploads are checked one at a time; more than 8 waiting answer `503 busy`.
+signed, and beside it the upload's signed `issued` time (it only moves forward). Writes are atomic (temp file, fsync, rename). It keeps
+no IP address, signature or other request metadata. A file that no longer decodes at start-up is renamed aside, not served. A delete
+removes the file at once, and a delete for a position with no ladder answers `204` too, so the API does not say which positions it
+covers. A delete signed before the held ladder's upload time also answers `204` and deletes nothing, so a replayed delete cannot remove a
+ladder uploaded after it; a retried delete is still `204`. A client whose clock ran fast when it uploaded may see its delete ignored for
+up to a minute: retry it then, or `clear_refresher` on chain, which is enough on its own. Uploads are checked one at a time; more than 8 waiting answer `503 busy`.
 
 Error codes are short strings the page maps to words: the decoder's codes, then `cluster`, `program`, `watchtower`, `stale`,
 `signature`, `cap`, `account`, `closed`, `owner`, `commitment`, `params`, `entry`, `width`, `seq`, `index`, `fmax`, `proof`, `chain`
@@ -322,6 +325,13 @@ The owner's own refresh uses up one seq. The ladder then continues from the next
 8. **It exits with code 2:** its key is a market's authority. Make a new key (step 1); never reuse the keeper's.
 9. **A ladder file renamed `.bad`:** it no longer decodes. That position is uncovered; the trader uploads again.
 10. **To stop covering everyone:** set `ZK_WATCHTOWER=0` and restart. Ladders stay in the volume. Traders can still refresh by hand.
+
+### Key pool and public log (attack review, stage 3)
+
+The attack review (13 Dec 2026) asked for two service-side changes, which need no program change:
+
+- **Key pool.** `ZK_WATCHTOWER_KEYPAIRS` (comma separated) runs the watchtower with several keys, each covering at most `ZK_WATCHTOWER_MAX_PER_KEY` positions (default 100). `GET /v1/info` returns `watchtower`, a random key with room (null when every key is full), and `keys`, every key in use. The page delegates a new position to the key it is given and builds the ladder for that key; an upload for a full key is refused with 429 `key-cap`. A leaked key then reaches at most one key's positions, and no key's history lists every covered trader. Each key needs its own SOL; the low-SOL alert watches the lowest balance. Keys are added, not swapped: a ladder keeps its key, and a position on a removed key is dropped as `entry`.
+- **Refresh log.** `GET /v1/log` is public as hourly counts per kind (uploads, replacements, deletes, refreshes, failures, drops), with no account, key or exact time. Lines (`?since=N&limit=M&account=A`: account, key, seq, range, a reason, the transaction signature of a sent refresh and an exact time) are served to the operator (`Authorization: Bearer ZK_WATCHTOWER_OPERATOR_TOKEN`) and, for one position, to its owner (`account=A` plus `x-ringside-issued` and `x-ringside-signature` over the log-read message); anything else is 401. A line never holds the owner wallet, an IP address, a proof or a ladder hash. The owner can match sent refreshes against the chain and see a gap where a due refresh is missing. The newest 5,000 lines are kept; every line is also appended to `refresh-log.jsonl` in the data folder.
 
 ## 11. Phase 2: `refresh_ladder` (W PR7)
 

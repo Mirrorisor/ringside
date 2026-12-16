@@ -156,11 +156,14 @@ export async function refreshInstructions(program: ZkProgram, refresher: PublicK
   });
 }
 
-/** Sends one planned refresh, signed only by the watchtower key, and waits for it to confirm. */
-export function refreshSender(conn: Connection, program: ZkProgram, signer: Keypair) {
-  return async (a: RefreshAction, s: WatchedState): Promise<void> => {
+/** Sends one planned refresh, signed only by the watchtower key the position delegated to, and waits for it to confirm. */
+export function refreshSender(conn: Connection, program: ZkProgram, signers: Keypair | readonly Keypair[]) {
+  const byKey = new Map((Array.isArray(signers) ? signers : [signers as Keypair]).map((k) => [k.publicKey.toBase58(), k]));
+  return async (a: RefreshAction, s: WatchedState): Promise<string> => {
+    const signer = byKey.get(a.refresher.toBase58());
+    if (!signer) throw new Error("no keypair for the position's watchtower key");
     const tx = new Transaction().add(...(await refreshInstructions(program, signer.publicKey, a, s)));
-    await sendAndConfirmTransaction(conn, tx, [signer], { commitment: "confirmed" });
+    return sendAndConfirmTransaction(conn, tx, [signer], { commitment: "confirmed" });
   };
 }
 

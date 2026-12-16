@@ -85,6 +85,8 @@ export interface RefreshAction {
   account: PublicKey;
   market: PublicKey;
   hash: string;
+  /** The watchtower key the position delegated to: it signs this refresh. */
+  refresher: PublicKey;
   seq: bigint;
   range: number;
   lo: bigint;
@@ -103,6 +105,8 @@ export type WatchAction = RefreshAction | DropAction | AlertAction | SkipAction;
 export interface WatchPlanInput {
   /** This watchtower's signing key: an entry must name it. */
   watchtower: PublicKey;
+  /** The key pool, when the watchtower signs with several keys: an entry must name the ladder's key and the key must be in the pool. */
+  pool?: { has(k: PublicKey): boolean };
   /** Unix seconds (chain clock). */
   now: number;
   watched: readonly Watched[];
@@ -156,7 +160,7 @@ export function pickRange(l: Pick<Ladder, "anchor" | "widthBps" | "stepBps" | "b
 }
 
 /** One ladder's decision for this pass. */
-export function planOne(w: Watched, watchtower: PublicKey, now: number, blocked?: WatchPlanInput["blocked"]): WatchAction {
+export function planOne(w: Watched, watchtower: PublicKey, now: number, blocked?: WatchPlanInput["blocked"], pool?: WatchPlanInput["pool"]): WatchAction {
   const l = w.ladder;
   const base = { account: l.account, hash: w.hash };
   const a = w.account;
@@ -168,7 +172,8 @@ export function planOne(w: Watched, watchtower: PublicKey, now: number, blocked?
   if (!a.owner.equals(l.owner) || !a.market.equals(l.market)) return drop("owner");
   if (!sameBytes(a.commitment, l.commitment)) return drop("commitment");
   if (a.paramsVersion !== l.paramsVersion) return drop("params");
-  if (!w.entry || !w.entry.refresher.equals(watchtower) || !sameBytes(w.entry.commitment, a.commitment)) return drop("entry");
+  const ours = pool ? pool.has(l.watchtower) : l.watchtower.equals(watchtower);
+  if (!ours || !w.entry || !w.entry.refresher.equals(l.watchtower) || !sameBytes(w.entry.commitment, a.commitment)) return drop("entry");
   if (!a.rangeWidthsBps.includes(l.widthBps)) return drop("width");
 
   // 2. A pending close cannot be refreshed (do_refresh requires Open); the keeper fills it.
@@ -199,7 +204,7 @@ export function planOne(w: Watched, watchtower: PublicKey, now: number, blocked?
   if (blocked?.(l.account, now)) return { kind: "skip", ...base, reason: "backoff" };
   const { lo, hi } = ladderRanges(l.anchor, l.widthBps, l.stepBps, l.bandBps)[range];
   return {
-    kind: "refresh", ...base, market: l.market, seq: a.seq, range, lo, hi, iProof: l.iProof, proof,
+    kind: "refresh", ...base, refresher: l.watchtower, market: l.market, seq: a.seq, range, lo, hi, iProof: l.iProof, proof,
     remaining: m.priceAccounts, urgency: a.outOfRangeSince !== 0 ? 0 : Math.max(0, a.rangeExpiry - now),
   };
 }
@@ -209,7 +214,7 @@ export function planOne(w: Watched, watchtower: PublicKey, now: number, blocked?
  * Drops and alerts come every pass while their cause holds; the loop sends each to the trader once per ladder hash and reason.
  */
 export function planWatch(p: WatchPlanInput): WatchAction[] {
-  const actions = p.watched.map((w) => planOne(w, p.watchtower, p.now, p.blocked));
+  const actions = p.watched.map((w) => planOne(w, p.watchtower, p.now, p.blocked, p.pool));
   const order = (x: WatchAction): number => (x.kind === "refresh" ? 0 : x.kind === "drop" ? 1 : x.kind === "alert" ? 2 : 3);
   return actions.sort((x, y) => order(x) - order(y) || (x.kind === "refresh" && y.kind === "refresh" ? x.urgency - y.urgency : 0));
 }
