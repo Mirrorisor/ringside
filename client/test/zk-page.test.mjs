@@ -632,7 +632,7 @@ test("privacy meter: open positions against the market's minimum, counts only", 
 });
 
 // ---- Pyth-priced markets on the page ------------------------------------------------------------------------------------------------
-import { pagePriceSource, priceRemaining, priceAccounts as pagePriceAccounts, pageMark } from "../dist/zk/page/price.js";
+import { pagePriceSource, priceRemaining, marketPriceRemaining, priceAccounts as pagePriceAccounts, pageMark } from "../dist/zk/page/price.js";
 import { pythFeedAccount as feedAccountOf, pythQ64 as q64Of, PYTH_RECEIVER as RECEIVER } from "../dist/zk/pythmark.js";
 import { priceUnavailableCodes, isPriceUnavailable } from "../dist/zk/page/errors.js";
 import { PublicKey as PK } from "@solana/web3.js";
@@ -653,6 +653,12 @@ function pageUpdate({ feed = PAGE_SOL_FEED, price = 15_000_000_000n, conf = 150_
   return d;
 }
 const pyMarket = { priceSource: { pyth: [[...PAGE_SOL_FEED]] } };
+
+test("Pyth page: request_close takes the same price accounts as request_open and refresh (one helper for all three)", () => {
+  assert.deepEqual(marketPriceRemaining(pyMarket).map(String), priceRemaining(pagePriceSource(pyMarket)).map(String));
+  assert.equal(marketPriceRemaining(pyMarket).length, 1);
+  assert.deepEqual(marketPriceRemaining({ priceSource: { authority: {} } }), []);
+});
 
 test("Pyth page: the source of a decoded market names the feed account; other markets keep their own mark and pass no account", () => {
   const s = pagePriceSource(pyMarket);

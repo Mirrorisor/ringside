@@ -22,6 +22,9 @@ export function pagePriceSource(raw: { priceSource?: Record<string, unknown> | n
 /** The accounts a price-reading instruction takes after its own: the feed account for a Pyth market, none otherwise. */
 export const priceRemaining = (s: PagePriceSource): PublicKey[] => (s.kind === "pyth" ? [s.account] : []);
 
+/** The same accounts for a decoded market account: what every price-reading instruction on it is passed (request_open, refresh, request_close). */
+export const marketPriceRemaining = (raw: { priceSource?: Record<string, unknown> | null }): PublicKey[] => priceRemaining(pagePriceSource(raw));
+
 /** The accounts to fetch along with the market to price it. */
 export const priceAccounts = priceRemaining;
 
