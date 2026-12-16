@@ -136,7 +136,7 @@ export interface FacilitatorOptions {
   log?: (line: string) => void;
 }
 
-type PendingRecord = { signature: string; payer: string; amount: string; blockhash: string; confirmed?: boolean };
+type PendingRecord = { signature: string; payer: string; amount: string; blockhash: string };
 
 type Checked = { ok: true; payer: Address; nonce: string; amount: bigint; signed: Awaited<ReturnType<typeof partiallySignTransaction>>; wire: string; fee: bigint; blockhash: string };
 
@@ -375,7 +375,8 @@ export class Facilitator {
         return fail("transaction_failed", "The payment failed on chain.", r.payer, signature);
       }
       if (outcome === "unknown") return fail("unconfirmed", "The payment was sent but is not confirmed yet. Retry settle with the same quote to check again.", r.payer, signature);
-      await this.pending.put(sigKey, JSON.stringify({ ...rec, signature, confirmed: true }), this.config.nonceTtlSeconds).catch(() => {});
+      // Served now: a later settle of this nonce is a replay and must not return the result again.
+      await this.pending.del(sigKey).catch(() => {});
 
       // Spec section 9: signature, amount, payer, nonce. Nothing about what was bought.
       (this.opts.log ?? console.log)(`[facilitator] settled ${JSON.stringify({ signature, amount: r.amount, payer: r.payer, nonce: r.nonce }, bigintJson)}`);
@@ -396,7 +397,7 @@ export class Facilitator {
   }
 
   /**
-   * A settle of a nonce that was already sent. Returns the stored result once the transaction confirms,
+   * A settle of a nonce whose first settle ended "unconfirmed". Returns the result once, when the transaction confirms,
    * "transaction_failed" or "transaction_dropped" (and frees the nonce) once it is proven not to land,
    * "unconfirmed" while unknown, and undefined when the nonce has no stored payment (a fresh settle).
    */
@@ -415,8 +416,6 @@ export class Facilitator {
     // Only the wallet that paid can read the stored result.
     const s = this.inspect(q.wire, q.amount, q.nonce);
     if (!s.ok || s.payer !== rec.payer) return fail("nonce_spent", "This quote was already paid. Ask for a new quote.", s.ok ? s.payer : undefined);
-    const done = (): SettleResponse => ({ success: true, payer: rec.payer, transaction: rec.signature, network: this.config.network, amount: rec.amount });
-    if (rec.confirmed) return done();
     let outcome = await this.confirm(rec.signature, true);
     if (outcome === "unknown") {
       // Dropped only if the blockhash can no longer land it and the chain has no trace of it.
@@ -438,8 +437,14 @@ export class Facilitator {
       return fail("transaction_failed", "The payment failed on chain.", rec.payer, rec.signature);
     }
     if (outcome === "unknown") return fail("unconfirmed", "The payment is not confirmed yet. Retry settle with the same quote to check again.", rec.payer, rec.signature);
-    await this.pending.put(key, JSON.stringify({ ...rec, confirmed: true }), this.config.nonceTtlSeconds).catch(() => {});
-    return done();
+    // Delivered once: the first retry to see it confirmed gets the result, any later one is a replay.
+    try {
+      if (!(await this.spent.burn(key + ":delivered", this.config.nonceTtlSeconds))) return fail("nonce_spent", "This quote was already paid. Ask for a new quote.", rec.payer);
+      await this.pending.del(key);
+    } catch {
+      return fail("spent_store_unavailable", "Could not record the nonce. Retry shortly.", rec.payer);
+    }
+    return { success: true, payer: rec.payer, transaction: rec.signature, network: this.config.network, amount: rec.amount };
   }
 
   private async confirm(signature: string, retry = false): Promise<"confirmed" | "failed" | "unknown"> {
