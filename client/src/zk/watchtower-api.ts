@@ -11,7 +11,7 @@
  * one upload is checked at a time, so a burst of large ladders cannot pin every core.
  */
 import http from "node:http";
-import { createHash, randomInt, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { PublicKey } from "@solana/web3.js";
@@ -63,6 +63,10 @@ export interface ApiConfig {
   operatorToken?: string;
   /** Wrong bearer tokens one address may send per window before it is refused outright (default 10). */
   maxTokenFailuresPerIp?: number;
+  /** Authenticated reads (log or ladder, with an account) one client address may try per window (default 60). */
+  maxReadsPerIp?: number;
+  /** Most live keys each limiter table holds (default 10,000). */
+  limiterKeys?: number;
   /** Rate-limit window in seconds (default 600). */
   rateWindowSecs?: number;
 }
@@ -78,6 +82,8 @@ export interface ApiDeps {
   refreshLog?: RefreshLog;
   /** True for the one peer allowed to set x-forwarded-for (Caddy). Unset: nothing is trusted and the socket address is used. */
   trustProxy?: (remote: string | undefined) => boolean;
+  /** The read-signature check; a stand-in for tests that count calls. Defaults to `signedBy`. */
+  verifyRead?: typeof signedBy;
   /** Operator notices (one line, no addresses). */
   warn?: (message: string) => void;
 }
@@ -93,6 +99,7 @@ export const DEFAULT_UPLOADS_PER_OWNER = 10;
 export const DEFAULT_UPLOADS_PER_IP = 30;
 export const DEFAULT_RATE_WINDOW_SECS = 600;
 export const DEFAULT_TOKEN_FAILURES_PER_IP = 10;
+export const DEFAULT_READS_PER_IP = 60;
 export const MIN_OPERATOR_TOKEN_CHARS = 32;
 
 /** Most keys any limiter table holds; past it the oldest entry goes, so memory stays bounded whatever addresses a client invents. */
@@ -103,6 +110,9 @@ export function ipKey(ip: string): string {
   let a = ip.split("%")[0];
   if (a.toLowerCase().startsWith("::ffff:") && isIP(a.slice(7)) === 4) a = a.slice(7);
   if (isIP(a) !== 6) return a;
+  // A dotted IPv4 tail stands for two groups.
+  const dotted = /^(.*:)(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(a);
+  if (dotted) a = `${dotted[1]}${((+dotted[2] << 8) | +dotted[3]).toString(16)}:${((+dotted[4] << 8) | +dotted[5]).toString(16)}`;
   const [head, tail = ""] = a.toLowerCase().split("::");
   const h = head ? head.split(":") : [], t = tail ? tail.split(":") : [];
   const groups = a.includes("::") ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t] : h;
@@ -118,9 +128,13 @@ function allow(d: ApiDeps, kind: "ip" | "owner", key: string, max: number): bool
   const now = d.now(), win = d.config.rateWindowSecs ?? DEFAULT_RATE_WINDOW_SECS;
   const e = m.get(key);
   if (!e || now - e.start >= win) {
-    if (m.size >= MAX_LIMITER_KEYS) {
+    const cap = d.config.limiterKeys ?? MAX_LIMITER_KEYS;
+    if (m.size >= cap) {
       for (const [k, v] of m) if (now - v.start >= win) m.delete(k);
-      while (m.size >= MAX_LIMITER_KEYS) m.delete(m.keys().next().value as string);
+      // Owners earned their entry with a signature and a clean ladder: when the table is still full of live ones, a new owner waits rather
+      // than pushing another owner's count out. Addresses cost nothing to invent, so for them the oldest goes.
+      if (kind === "owner" && m.size >= cap) return false;
+      while (m.size >= cap) m.delete(m.keys().next().value as string);
     }
     m.delete(key);
     m.set(key, { start: now, n: 1 });
@@ -172,8 +186,11 @@ export function signedBy(signer: PublicKey, message: Uint8Array, signatureB64: s
   }
 }
 
-/** A valid public key nobody holds the secret for: what a read is checked against when no ladder is held. */
-const NOBODY = new PublicKey(ed25519.getPublicKey(new Uint8Array(32).fill(7)));
+/**
+ * What a read is checked against when no ladder is held, so the check costs the same either way. Its secret is random bytes made at start
+ * and thrown away: nobody holds it, in this process or outside it, and a read is never allowed because of it (`held` must be set too).
+ */
+const NOBODY = new PublicKey(ed25519.getPublicKey(randomBytes(32)));
 
 const unmap = (a: string) => (a.startsWith("::ffff:") ? a.slice(7) : a);
 
@@ -337,15 +354,16 @@ export async function checkUpload(bytes: Uint8Array, issued: number, signatureB6
  * ok, and anything else gets the same 401, and the answer never says which positions are covered. `clear_refresher` on chain is
  * enough on its own.
  */
-export function checkDelete(account: PublicKey, issued: number, signatureB64: string | undefined, d: ApiDeps, owner?: PublicKey): { ok: true; deleted: boolean } | Refusal {
+export function checkDelete(account: PublicKey, issued: number, signatureB64: string | undefined, d: ApiDeps, owner?: PublicKey, ip?: string, key?: PublicKey): { ok: true; deleted: boolean } | Refusal {
+  // Unauthenticated work is bounded per address, with the same budget as uploads.
+  if (ip !== undefined && !allow(d, "ip", ipKey(ip), d.config.maxUploadsPerIp ?? DEFAULT_UPLOADS_PER_IP)) return refuse(429, "rate");
   const existing = d.store.get(account);
   if (!messageFresh(issued, d.now())) return refuse(401, "stale");
   const claimed = owner ?? existing?.ladder.owner;
   if (!claimed) return refuse(401, "signature");
-  // The key in the signed message is the held ladder's own; with nothing held, any key of ours may have been the one named.
-  const keys = existing ? [existing.ladder.watchtower] : (d.config.pool?.keys ?? [d.config.watchtower]);
-  let good = false;
-  for (const k of keys) good = signedBy(claimed, deleteMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: k, account }, issued), signatureB64) || good;
+  // One signature check, always: the held ladder's own key, else the key the request names (one of ours only), else our first key.
+  const msg = deleteMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: existing?.ladder.watchtower ?? (key && ourKey(d.config, key) ? key : d.config.watchtower), account }, issued);
+  const good = signedBy(claimed, msg, signatureB64);
   if (!good || (existing && !existing.ladder.owner.equals(claimed))) return refuse(401, "signature");
   if (!existing) return { ok: true, deleted: false };
   const deleted = d.store.delete(account);
@@ -453,17 +471,22 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
       else f.n++;
     }
     if (account === undefined) return refuse(401, "auth");
+    // Every signature check costs CPU on the thread that sends refreshes, and anyone may ask: bound them per address.
+    if (!allow(d, "ip", `read:${ip}`, d.config.maxReadsPerIp ?? DEFAULT_READS_PER_IP)) return refuse(429, "rate");
     const held = readOwner(account);
     const issued = parseIssued(header(req, "x-ringside-issued")), sig = header(req, "x-ringside-signature");
     if (!sig || !messageFresh(issued, now)) return refuse(401, "auth");
-    const replayKey = `${account.toBase58()}:${issued}`; // one read per issued second per account, however the signature is written
-    if ((usedReads.get(replayKey) ?? 0) > now) return refuse(401, "auth");
-    // The same signature check runs whether or not anything is held (a stand-in key when not), so timing does not say which positions we cover.
+    // The full signature check runs first, whatever the replay cache holds and whether or not anything is held (a stand-in key when not),
+    // so neither the answer nor its timing says that this account was read in this second, or that a ladder is held.
     const msg = logReadMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: held?.key ?? d.config.watchtower, account }, issued);
-    const good = signedBy(held?.owner ?? NOBODY, msg, sig);
-    if (!held || !good) return refuse(401, "auth");
-    if (usedReads.size >= MAX_LIMITER_KEYS) for (const [k, v] of usedReads) if (v <= now) usedReads.delete(k);
-    while (usedReads.size >= MAX_LIMITER_KEYS) usedReads.delete(usedReads.keys().next().value as string);
+    const good = (d.verifyRead ?? signedBy)(held?.owner ?? NOBODY, msg, sig);
+    const replayKey = `${account.toBase58()}:${issued}`; // one read per issued second per account, however the signature is written
+    const used = (usedReads.get(replayKey) ?? 0) > now;
+    if (!held || !good || used) return refuse(401, "auth");
+    const cacheCap = d.config.limiterKeys ?? MAX_LIMITER_KEYS;
+    if (usedReads.size >= cacheCap) for (const [k, v] of usedReads) if (v <= now) usedReads.delete(k);
+    // Full of live entries: refuse rather than push one out, which would let its signature be replayed.
+    if (usedReads.size >= cacheCap) return refuse(429, "rate");
     usedReads.set(replayKey, issued + MESSAGE_MAX_AGE_SECS + 1);
     return "owner";
   };
@@ -520,7 +543,8 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
           return send(res, 200, { ladder: s.hash, firstSeq: s.ladder.firstSeq.toString(), depth: s.ladder.depth });
         }
         const claimed = parseKey(header(req, "x-ringside-owner") ?? "");
-        const r = claimed ? checkDelete(account, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d, claimed) : refuse(401, "signature");
+        const named = parseKey(header(req, "x-ringside-watchtower") ?? "");
+        const r = claimed ? checkDelete(account, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d, claimed, clientIp(req), named) : refuse(401, "signature");
         if (!r.ok) return send(res, r.status, { error: r.error });
         return send(res, 204);
       }

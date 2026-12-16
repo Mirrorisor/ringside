@@ -926,14 +926,115 @@ test("round 2 (minor 1): the compose service and the env example name the truste
   const compose = readFileSync(new URL("../../deploy/docker-compose.yml", import.meta.url), "utf8");
   const svc = compose.slice(compose.indexOf("  zk-watchtower:"), compose.indexOf("\nvolumes:"));
   assert.match(svc, /ZK_WATCHTOWER_TRUSTED_PROXY: caddy/);
-  assert.match(readFileSync(new URL("../../deploy/zk.env.example", import.meta.url), "utf8"), /#ZK_WATCHTOWER_TRUSTED_PROXY=caddy/);
+  assert.match(readFileSync(new URL("../../deploy/zk.env.example", import.meta.url), "utf8"), /fixed to caddy in docker-compose\.yml, which\n# takes precedence/, "the example says compose decides, instead of offering a setting that would be ignored");
 });
 
-test("round 2 (minor 2): DELETE for an unheld position tries each pool key, and a held one uses its own", async () => {
+test("round 2 (minor 2): DELETE for an unheld position checks the named pool key, and a held one uses its own", async () => {
   const OTHER = Keypair.generate().publicKey;
   const pool = new KeyPool([WT, OTHER], 5);
   const d = deps({ config: { pool, watchtower: WT } });
   const msg = (key, issued = NOW) => deleteMessage({ cluster: "devnet", programId: PROGRAM, watchtower: key, account: ACCOUNT }, issued);
-  assert.deepEqual(checkDelete(ACCOUNT, NOW, sign(msg(OTHER)), d, ownerKp.publicKey), { ok: true, deleted: false });
-  assert.equal(checkDelete(ACCOUNT, NOW, sign(msg(PROGRAM)), d, ownerKp.publicKey).status, 401, "a key that is not ours");
+  assert.equal(checkDelete(ACCOUNT, NOW, sign(msg(OTHER)), d, ownerKp.publicKey).status, 401, "one check, against the first key, when no key is named");
+  assert.deepEqual(checkDelete(ACCOUNT, NOW, sign(msg(OTHER)), d, ownerKp.publicKey, undefined, OTHER), { ok: true, deleted: false }, "the named pool key");
+  assert.equal(checkDelete(ACCOUNT, NOW, sign(msg(PROGRAM)), d, ownerKp.publicKey, undefined, PROGRAM).status, 401, "a key that is not ours");
+});
+
+// ---- Fix round 3 (watchtower-api)
+
+test("round 3 (M-6): an IPv6 address with a dotted IPv4 tail is bucketed like its hex form", () => {
+  assert.equal(ipKey("1:2::3:4:5:6.7.8.9"), ipKey("1:2::3:4:5:607:809"));
+  assert.equal(ipKey("1:2:3:4:5:6:7.8.9.10"), ipKey("1:2:3:4:5:6:708:90a"));
+  assert.equal(ipKey("1:2:3:4:5:6:7.8.9.10"), "v6:1:2:3:4");
+});
+
+test("round 3 (M-4): when the owner table is full of live owners, a new owner waits and nobody's count is pushed out", async () => {
+  const d = deps({ config: { limiterKeys: 3, maxUploadsPerOwner: 1, maxPerOwner: 50 } });
+  const traders = Array.from({ length: 5 }, otherTrader);
+  d.chain.load = async (account) => traders.find((t) => t.account.equals(account))?.state ?? chainState();
+  const go = (t) => checkUpload(t.u.enc, t.u.issued, t.u.sig, d);
+  for (const t of traders.slice(0, 3)) assert.equal((await go(t)).ok, true);
+  assert.equal((await go(traders[3])).error, "rate", "a fourth owner waits for the window");
+  assert.equal((await go(traders[0])).error, "rate", "and the first owner's count is still there");
+  let now = NOW;
+  const later = { ...d, now: () => now };
+  now = NOW + 601;
+  const t3 = otherTrader();
+  t3.u = upload(t3.l, now, t3.kp);
+  later.chain = { load: async () => t3.state };
+  assert.equal((await checkUpload(t3.u.enc, t3.u.issued, t3.u.sig, later)).ok, true, "after the window there is room again");
+});
+
+test("round 3: DELETE is behind the per-address limiter, and checks one signature whatever is held", async () => {
+  const d = deps({ config: { maxUploadsPerIp: 3 } });
+  const msg = (issued) => deleteMessage({ cluster: "devnet", programId: PROGRAM, watchtower: WT, account: ACCOUNT }, issued);
+  const codes = [];
+  for (let i = 0; i < 5; i++) codes.push(checkDelete(ACCOUNT, NOW, sign(msg(NOW)), d, ownerKp.publicKey, "9.9.9.9").status ?? 204);
+  assert.deepEqual(codes, [204, 204, 204, 429, 429]);
+  assert.equal(checkDelete(ACCOUNT, NOW, sign(msg(NOW)), d, ownerKp.publicKey, "8.8.8.8").ok, true, "another address");
+  // A named key that is not ours does not change the message that is checked.
+  const e = deps();
+  assert.equal(checkDelete(ACCOUNT, NOW, sign(msg(NOW)), e, ownerKp.publicKey, undefined, Keypair.generate().publicKey).ok, true);
+});
+
+
+// ---- Fix round 3 (keys-log)
+
+async function countingLogServer(over = {}) {
+  const calls = [];
+  const t = await logServer(over);
+  t.d.verifyRead = (signer, message, sig) => { calls.push(signer.toBase58()); return signedBy(signer, message, sig); };
+  return { ...t, calls };
+}
+
+test("round 3 (I-1): the signature check runs before the replay cache, so a used second answers like a fresh one", async () => {
+  const t = await countingLogServer();
+  try {
+    assert.equal((await run(ladder(), t.d)).ok, true);
+    const junk = Buffer.alloc(64, 9).toString("base64");
+    const headers = (issued, sig) => ({ "x-ringside-issued": String(issued), "x-ringside-signature": sig });
+    const read = async (issued, sig) => { const r = await fetch(t.url(), { headers: headers(issued, sig) }); return [r.status, await r.text()]; };
+    assert.equal((await fetch(t.url(), { headers: t.hdr(NOW) })).status, 200, "the owner reads in second NOW");
+    const before = t.calls.length;
+    const used = await read(NOW, junk);   // a used account:issued
+    const fresh = await read(NOW + 7, junk); // an unused one
+    assert.deepEqual(used, fresh, "same status and body");
+    assert.deepEqual(used, [401, JSON.stringify({ error: "auth" })]);
+    assert.equal(t.calls.length - before, 2, "the signature was checked in both cases");
+    // The owner's own replay is also checked first, then refused.
+    const again = await fetch(t.url(), { headers: t.hdr(NOW) });
+    assert.equal(again.status, 401);
+    assert.equal(t.calls.length - before, 3);
+    // Nothing held: the same single check, against a stand-in key that is not the owner's.
+    const none = Keypair.generate().publicKey;
+    const n0 = t.calls.length;
+    const r = await fetch(t.url(none), { headers: headers(NOW, junk) });
+    assert.deepEqual([r.status, await r.text()], used);
+    assert.equal(t.calls.length - n0, 1);
+    assert.notEqual(t.calls[t.calls.length - 1], ownerKp.publicKey.toBase58());
+  } finally {
+    t.server.close();
+  }
+});
+
+test("round 3 (O-1): authenticated reads are limited per address, and a full replay cache refuses instead of forgetting", async () => {
+  const t = await logServer({ config: { maxReadsPerIp: 3 } });
+  try {
+    assert.equal((await run(ladder(), t.d)).ok, true);
+    const junk = { "x-ringside-issued": String(NOW), "x-ringside-signature": Buffer.alloc(64, 9).toString("base64") };
+    const codes = [];
+    for (let i = 0; i < 5; i++) codes.push((await fetch(t.url(), { headers: junk })).status);
+    assert.deepEqual(codes, [401, 401, 401, 429, 429]);
+    assert.equal((await fetch(`${t.base}/v1/log`)).status, 200, "the public counts are not limited by it");
+  } finally {
+    t.server.close();
+  }
+  const full = await logServer({ config: { maxReadsPerIp: 100_000, limiterKeys: 3 } });
+  try {
+    assert.equal((await run(ladder(), full.d)).ok, true);
+    for (let i = 0; i < 3; i++) assert.equal((await fetch(full.logUrl(), { headers: full.hdr(NOW - i) })).status, 200);
+    assert.equal((await fetch(full.logUrl(), { headers: full.hdr(NOW - 3) })).status, 429, "full of live entries: the new read waits");
+    assert.equal((await fetch(full.logUrl(), { headers: full.hdr(NOW) })).status, 401, "and the oldest entry was not pushed out");
+  } finally {
+    full.server.close();
+  }
 });
