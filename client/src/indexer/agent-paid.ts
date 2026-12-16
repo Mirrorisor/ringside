@@ -164,7 +164,7 @@ export class PaidReads {
       return { ok: false, status: 503, body: { error: "facilitator_unavailable", message: "Payments are unavailable. Retry after the limit resets." } };
     }
     if (!settled.success) {
-      const hold = ["unconfirmed", "send_failed", "spent_store_unavailable", "budget_unavailable", "daily_budget"];
+      const hold = ["unconfirmed", "send_failed", "spent_store_unavailable", "budget_unavailable", "daily_budget", "nonce_spent"];
       const proven = ["transaction_dropped", "transaction_failed"].includes(settled.errorReason);
       if (proven || (created && !hold.includes(settled.errorReason))) await this.store.del(ckey).catch(() => {});
       // Unconfirmed: the payment may still land. Offer no new quote; the agent retries the same payment.

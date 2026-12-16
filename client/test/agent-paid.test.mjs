@@ -209,3 +209,12 @@ test("OC-10: a claim lives longer than the facilitator's 7-day record, and a pro
   assert.equal((await p.charge("/agent/markets/1", pay)).body.error, "transaction_dropped");
   assert.equal(await inner.get("read-claim:" + pay.accepted.extra.nonce), null);
 });
+
+test("OC-10 round 3: a claim is not deleted on nonce_spent (a twin of the payment may be in flight)", async () => {
+  const inner = new MemoryPending();
+  const st = { async settle(p, r) { return { success: false, errorReason: "nonce_spent", errorMessage: "x", transaction: "", network: r.network }; } };
+  const p = new PaidReads(cfg, st, { now: () => 1_000_000, store: inner });
+  const pay = payFor(p);
+  assert.equal((await p.charge("/agent/markets/1", pay)).body.error, "nonce_spent");
+  assert.notEqual(await inner.get("read-claim:" + pay.accepted.extra.nonce), null);
+});
