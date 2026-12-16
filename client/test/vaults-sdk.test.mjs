@@ -1,0 +1,110 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { PublicKey } from "@solana/web3.js";
+import {
+  VAULTS_PROGRAM_ID, assetsFor, createVaultIx, decodeDepositor, decodeVault, depositIx, depositorAddress, discriminator, encodeVault, isTightenedBy,
+  lowerFeesIx, mandateProblem, newVaultMaster, pricePerShareQ64, sharesFor, stakeRuleHolds, tightenMandateIx, vaultAddress, vaultAuthority,
+  vaultPositionSecrets, vaultUsdc, withdrawIx,
+} from "../dist/vaults/sdk.js";
+import { positionSecrets } from "../dist/zk/keys.js";
+
+const key = (n) => new PublicKey(Uint8Array.from({ length: 32 }, (_, i) => (i * 13 + n) & 0xff));
+const MANAGER = key(1), MINT = key(2), M1 = key(3), M2 = key(4), WALLET = key(5), USDC = key(6);
+const mandate = (over = {}) => ({
+  markets: [M1, M2], maxTierIndex: 1, maxPositions: 4, maxPositionsPerMarket: 2, maxLevBps: 30_000, maxNotional: 5_000_000_000n, allowedSides: 3,
+  maxDrawdownBps: 2_000, dailyLossBps: 500, maxDailyReopens: 3, maxHoldSecs: 7n * 86_400n, minHoldSecs: 600n, maxMarketShareBps: 1_000, epochSecs: 7n * 86_400n, ...over,
+});
+const fees = { mgmtFeeBpsPerYear: 100, perfFeeBps: 1_000 };
+
+test("vaults sdk: addresses follow the program's seeds", () => {
+  const v = vaultAddress(MANAGER, 7n);
+  const le = Buffer.alloc(8); le.writeBigUInt64LE(7n);
+  assert.ok(v.equals(PublicKey.findProgramAddressSync([Buffer.from("vault"), MANAGER.toBuffer(), le], VAULTS_PROGRAM_ID)[0]));
+  assert.ok(vaultAuthority(v).equals(PublicKey.findProgramAddressSync([Buffer.from("vault_auth"), v.toBuffer()], VAULTS_PROGRAM_ID)[0]));
+  assert.ok(vaultUsdc(v).equals(PublicKey.findProgramAddressSync([Buffer.from("vault_usdc"), v.toBuffer()], VAULTS_PROGRAM_ID)[0]));
+  assert.ok(depositorAddress(v, WALLET).equals(PublicKey.findProgramAddressSync([Buffer.from("vdep"), v.toBuffer(), WALLET.toBuffer()], VAULTS_PROGRAM_ID)[0]));
+});
+
+test("vaults sdk: instruction data is the anchor discriminator and borsh in the program's field order", () => {
+  assert.deepEqual(Buffer.from(discriminator("global", "deposit")), createHash("sha256").update("global:deposit").digest().subarray(0, 8));
+  const c = createVaultIx({ manager: MANAGER, vaultId: 7n, usdcMint: MINT, managerUsdc: USDC, mandate: mandate(), fees, stake: 100_000_000n });
+  // 8 discriminator + 8 id + 304 mandate + 4 fees + 8 stake.
+  assert.equal(c.data.length, 8 + 8 + 304 + 4 + 8);
+  assert.equal(c.data.readBigUInt64LE(8), 7n);
+  assert.ok(new PublicKey(c.data.subarray(16, 48)).equals(M1));
+  assert.ok(new PublicKey(c.data.subarray(16 + 64, 16 + 96)).equals(PublicKey.default), "unused market slots are the default key");
+  assert.equal(c.data.readBigUInt64LE(c.data.length - 8), 100_000_000n);
+  assert.deepEqual(c.keys.map((k) => [k.isSigner, k.isWritable]), [[true, true], [false, true], [false, false], [false, false], [false, true], [false, true], [false, true], [false, false], [false, false]]);
+  const d = depositIx({ wallet: WALLET, vault: vaultAddress(MANAGER, 7n), walletUsdc: USDC, amount: 5n });
+  assert.equal(d.data.readBigUInt64LE(8), 5n);
+  assert.ok(d.keys[3].pubkey.equals(depositorAddress(vaultAddress(MANAGER, 7n), WALLET)));
+  const w = withdrawIx({ wallet: WALLET, vault: vaultAddress(MANAGER, 7n), walletUsdc: USDC, shares: 9n });
+  assert.equal(w.keys[0].isWritable, false, "withdraw's wallet only signs");
+  assert.equal(lowerFeesIx({ manager: MANAGER, vault: key(9), next: { mgmtFeeBpsPerYear: 50, perfFeeBps: 500 } }).data.length, 12);
+  assert.throws(() => depositIx({ wallet: WALLET, vault: key(9), walletUsdc: USDC, amount: 0n }));
+  assert.throws(() => createVaultIx({ manager: MANAGER, vaultId: 7n, usdcMint: MINT, managerUsdc: USDC, mandate: mandate(), fees, stake: 99_999_999n }), /stake/);
+});
+
+test("vaults sdk: mandate and fee checks match the program", () => {
+  assert.equal(mandateProblem(mandate()), undefined);
+  assert.match(mandateProblem(mandate({ markets: [] })), /markets/);
+  assert.match(mandateProblem(mandate({ markets: [M1, M1] })), /twice/);
+  assert.match(mandateProblem(mandate({ maxTierIndex: 3 })), /tier/);
+  assert.match(mandateProblem(mandate({ maxPositionsPerMarket: 5 })), /per market/);
+  assert.match(mandateProblem(mandate({ maxLevBps: 9_999 })), /leverage/);
+  assert.match(mandateProblem(mandate({ allowedSides: 0 })), /long/);
+  assert.match(mandateProblem(mandate({ maxDrawdownBps: 99 })), /drawdown/);
+  assert.match(mandateProblem(mandate({ dailyLossBps: 2_001 })), /daily/);
+  assert.match(mandateProblem(mandate({ minHoldSecs: 7n * 86_400n })), /holding/);
+  assert.equal(mandateProblem(mandate({ maxHoldSecs: 0n, minHoldSecs: 10n ** 6n })), undefined, "max hold off");
+  assert.match(mandateProblem(mandate({ epochSecs: 3_599n })), /epoch/);
+  assert.throws(() => lowerFeesIx({ manager: MANAGER, vault: key(9), next: { mgmtFeeBpsPerYear: 201, perfFeeBps: 0 } }), /management/);
+});
+
+test("vaults sdk: tightening allows only tighter mandates with the same epoch", () => {
+  const cur = mandate();
+  assert.ok(isTightenedBy(cur, cur));
+  assert.ok(isTightenedBy(cur, mandate({ markets: [M2], maxPositions: 3, allowedSides: 1, minHoldSecs: 900n })));
+  assert.ok(!isTightenedBy(cur, mandate({ markets: [M1, key(8)] })));
+  assert.ok(!isTightenedBy(cur, mandate({ dailyLossBps: 0 })), "turning a limit off loosens it");
+  assert.ok(!isTightenedBy(cur, mandate({ maxHoldSecs: 0n })));
+  assert.ok(!isTightenedBy(cur, mandate({ epochSecs: 86_400n })));
+  assert.ok(isTightenedBy(mandate({ dailyLossBps: 0 }), cur), "from off, any limit tightens");
+  assert.throws(() => tightenMandateIx({ manager: MANAGER, vault: key(9), current: cur, next: mandate({ maxLevBps: 40_000 }) }), /tightened/);
+});
+
+test("vaults sdk: share maths rounds as the program does", () => {
+  assert.equal(sharesFor(0n, 0n, 100_000_000n), 100_000_000_000n);
+  assert.equal(assetsFor(100_000_000_000n, 100_000_000n, 100_000_000_000n), 100_000_000n);
+  assert.equal(assetsFor(1_000n, 10n, 100n), 0n, "the vault keeps the rounding");
+  assert.equal(pricePerShareQ64(0n, 0n), (1n << 64n) / 1_000n);
+  assert.ok(stakeRuleHolds(100n, 100n));
+  assert.ok(stakeRuleHolds(1_000n, 50n));
+  assert.ok(!stakeRuleHolds(1_000n, 49n));
+});
+
+test("vaults sdk: vault and depositor accounts decode, and other data is refused", () => {
+  const v = {
+    manager: MANAGER, vaultId: 7n, usdcMint: MINT, usdc: USDC, mandate: mandate(), fees, totalShares: 123n, managerShares: 45n, openPositions: 2,
+    hwmPerShareQ64: (3n << 64n) + 5n, day: 20_000n, dayStartFloor: 99n, dayReopens: 1, epoch: 4, epochStartTs: 1_800_000_000n, status: "Settling",
+    createdTs: 1_700_000_000n, bump: 255, authorityBump: 254, usdcBump: 253,
+  };
+  const data = encodeVault(v);
+  assert.equal(data.length, 8 + 488, "8 + Vault::INIT_SPACE");
+  assert.deepEqual(decodeVault(data), v);
+  assert.throws(() => decodeVault(data.subarray(1)), /not a Vault/);
+  const dep = Buffer.concat([discriminator("account", "Depositor"), key(9).toBuffer(), WALLET.toBuffer(), Buffer.alloc(8 + 16 + 8 + 8 + 1)]);
+  dep.writeBigUInt64LE(77n, 8 + 64);
+  const d = decodeDepositor(dep);
+  assert.equal(d.shares, 77n);
+  assert.ok(d.wallet.equals(WALLET));
+});
+
+test("vaults sdk: the master secret is a field element and position secrets use the trader formula", async () => {
+  const s = newVaultMaster();
+  assert.ok(s > 0n && s < 1n << 248n);
+  assert.notEqual(newVaultMaster(), s);
+  const acct = key(11);
+  assert.deepEqual(await vaultPositionSecrets(s, acct), await positionSecrets(s, acct));
+});

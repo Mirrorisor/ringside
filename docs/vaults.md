@@ -246,3 +246,12 @@ Phases 2 to 5 (clients, keys, side check, research) are in the plan and are not 
   deposit while positions are open; loosening a rule or raising a fee; stranger acting as manager.
 - Invariants (`tests-invariants`): a floor exit never lowers what remaining holders get per share; shares
   never exceed what the USDC backs.
+
+## Client SDK (V PR6)
+
+`client/src/vaults/sdk.ts`: vault, authority, USDC and depositor addresses; instruction builders for `create_vault`, `deposit`,
+`withdraw`, `tighten_mandate` and `lower_fees` (anchor discriminator plus borsh, no IDL file needed); `Vault` and `Depositor`
+readers; the program's mandate, fee, tightening, share and stake-rule checks for previews; and the vault master secret, with
+position secrets made by the same Poseidon formula as a trader's own. Still to come, after the outside audit: the vault authority as
+a position owner in `ringside_zk_perps` (needs V PR1 and V PR3), and wrapping the master secret to trader keys and the guardian
+(V PR9 and V PR10).
