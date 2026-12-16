@@ -128,8 +128,8 @@ wallet signing each step (`programs/ringside_zk_perps/src/session.rs`):
   before a session was revoked and re-created at the same address cannot land on the new one.
 - Which session opened a position is kept in a 40-byte tail after the `ZkAccount` fields (session PDA, then its
   `created_slot`), only on accounts a session opens; the `ZkAccount` layout is unchanged, so accounts from before an
-  upgrade stay readable. Sessions created by an older build do not deserialize under this one: revoke every old-layout
-  session before upgrading a cluster.
+  upgrade stay readable. Sessions created by an older build with up to 3 markets still load (`manage_all` off, `created_slot` 0);
+  one with 4 markets does not, so revoke those before upgrading a cluster. Devnet runs main, which has no sessions.
 - `revoke_session(session_created_slot)` (owner or session key signs, expired or not, not in the creation slot) returns the rest of the float to a token account the
   owner owns, and all rent to the owner.
 

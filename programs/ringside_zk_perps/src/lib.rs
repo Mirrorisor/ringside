@@ -632,7 +632,7 @@ pub mod ringside_zk_perps {
             // Record the opener in the tail (the account was created with room for it, zero-filled).
             let ai = ctx.accounts.account.to_account_info();
             let mut data = ai.try_borrow_mut_data()?;
-            let at = 8 + ZkAccount::INIT_SPACE;
+            let at = OPENER_TAIL_AT;
             data[at..at + 32].copy_from_slice(ctx.accounts.session.key().as_ref());
             data[at + 32..at + OPENER_TAIL_LEN].copy_from_slice(&ctx.accounts.session.created_slot.to_le_bytes());
         }
@@ -1273,7 +1273,7 @@ pub struct RequestOpenSession<'info> {
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
     pub market: Box<Account<'info, ZkMarket>>,
     #[account(
-        init, payer = session_key, space = 8 + ZkAccount::INIT_SPACE + OPENER_TAIL_LEN,
+        init, payer = session_key, space = OPENER_TAIL_AT + OPENER_TAIL_LEN,
         seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), session.owner.as_ref(), &account_id.to_le_bytes()], bump
     )]
     pub account: Box<Account<'info, ZkAccount>>,

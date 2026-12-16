@@ -740,8 +740,6 @@ async fn oc19_a_request_signed_before_revoke_and_recreate_is_refused() {
 #[tokio::test]
 async fn c1_owner_opened_accounts_keep_the_old_size_and_run_the_whole_lifecycle() {
     let mut env = setup().await;
-    let m = env.market;
-    let opk = env.owner.pubkey();
     env.closed_at(TEST_MARK_Q64 * 11_000 / 10_000).await;
     // An account the owner opened is exactly the pre-upgrade size, with no opener.
     assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE);
@@ -759,7 +757,6 @@ async fn c1_owner_opened_accounts_keep_the_old_size_and_run_the_whole_lifecycle(
 #[tokio::test]
 async fn c1_a_session_opened_account_keeps_its_opener_through_the_whole_lifecycle() {
     let mut env = setup().await;
-    let m = env.market;
     let opk = env.owner.pubkey();
     let key = session_open_filled(&mut env).await;
     let session = session_key_of(&env.owner.pubkey(), &key.pubkey());
@@ -803,7 +800,6 @@ async fn c1_the_opener_survives_a_refresh() {
 async fn m1_a_session_cannot_be_revoked_in_the_slot_it_was_created_in() {
     let mut env = setup().await;
     let m = env.market;
-    let opk = env.owner.pubkey();
     env.ready().await;
     let t = terms_for(m);
     let key = create(&mut env, &t).await.unwrap();
@@ -818,7 +814,6 @@ async fn m1_a_session_cannot_be_revoked_in_the_slot_it_was_created_in() {
 async fn m2_a_stale_revoke_cannot_hit_a_recreated_session() {
     let mut env = setup().await;
     let m = env.market;
-    let opk = env.owner.pubkey();
     env.ready().await;
     let t = terms_for(m);
     let key = create(&mut env, &t).await.unwrap();
@@ -869,7 +864,6 @@ async fn m3_settle_session_is_scoped_by_market_tier_and_opener() {
     // Another market, manage_all: refused by market.
     let mut env = setup().await;
     let m = env.market;
-    let opk = env.owner.pubkey();
     env.closed_at(TEST_MARK_Q64 * 11_000 / 10_000).await;
     let dest = env.owner_usdc;
     let key = create(&mut env, &Terms { markets: vec![Pubkey::new_unique()], max_tier_index: 0, manage_all: true, float: USDC, ..terms_for(m) }).await.unwrap();
@@ -891,7 +885,6 @@ async fn m3_settle_session_is_scoped_by_market_tier_and_opener() {
 async fn m3_another_session_cannot_settle_what_a_session_opened() {
     let mut env = setup().await;
     let m = env.market;
-    let opk = env.owner.pubkey();
     let first = closed_by_session(&mut env).await;
     let dest = env.owner_usdc;
     let other = create(&mut env, &terms_for(m)).await.unwrap();
@@ -903,7 +896,6 @@ async fn m3_another_session_cannot_settle_what_a_session_opened() {
 async fn m5_a_regranted_session_cannot_manage_positions_an_earlier_grant_opened() {
     let mut env = setup().await;
     let m = env.market;
-    let opk = env.owner.pubkey();
     let key = session_open_filled(&mut env).await;
     let o = env.owner.insecure_clone();
     env.warp(2).await;
@@ -923,7 +915,6 @@ async fn m5_a_regranted_session_cannot_manage_positions_an_earlier_grant_opened(
 async fn m3_poc_a_foreign_session_closes_the_owners_position_and_the_sweep_never_happens() {
     let mut env = setup().await;
     let m = env.market;
-    let opk = env.owner.pubkey();
     env.open_for_refresh().await;
     let o = env.owner.pubkey();
     let key = create(&mut env, &Terms { markets: vec![Pubkey::new_unique()], max_tier_index: 0, float: USDC, ..terms_for(m) }).await.unwrap();

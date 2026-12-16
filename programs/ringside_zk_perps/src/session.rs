@@ -25,9 +25,14 @@
 //! unchanged, so accounts that exist before an upgrade stay readable; they have no tail and count as opened by
 //! no session. A session of a later grant of the same key (another `created_slot`) never matches an earlier tail.
 //!
-//! Upgrade note: sessions created by an older build have no `manage_all` or `created_slot` fields and do not
-//! deserialize under this one. Any cluster holding old-layout sessions must have them all revoked (old build)
-//! before the upgrade.
+//! Upgrade note: sessions created by an older build have no `manage_all` or `created_slot` fields. Those with up to
+//! 3 markets still load under this build, with `manage_all` off and `created_slot` 0, and can be used and revoked
+//! (naming slot 0). A session with 4 markets does not load, and its float and rent could not be recovered, so any
+//! cluster holding old-layout sessions must revoke the 4-market ones before upgrading. Devnet runs main, which has
+//! no session code, so none exist there today.
+//!
+//! `revoke_session` refuses the slot the session was created in, so a leaked key can act for that one slot before
+//! the owner can revoke it; the rule is what makes `created_slot` unique per grant.
 //!
 //! `revoke_session` (owner or session key) returns whatever is left of the float and all rent to the owner.
 //! An expired session can do nothing but be revoked. A leaked session key can spend the float on positions
@@ -71,6 +76,14 @@ pub struct ZkSession {
     pub created_slot: u64,
 }
 
+/// Where the opener tail starts: right after the discriminator and the `ZkAccount` fields.
+///
+/// This is fixed at 435 for good. Live devnet accounts are exactly this long and are read as `ZkAccount` with
+/// Borsh, which ignores trailing bytes but fails on missing ones, so adding a field to `ZkAccount` would make every
+/// live account unreadable and would misplace every tail. A future layout change needs a migration instead.
+pub const OPENER_TAIL_AT: usize = 435;
+const _: () = assert!(OPENER_TAIL_AT == 8 + <crate::ZkAccount as anchor_lang::Space>::INIT_SPACE);
+
 /// Bytes after a `ZkAccount`'s fields on an account a session opened: session PDA (32) then its `created_slot` (8).
 pub const OPENER_TAIL_LEN: usize = 40;
 
@@ -80,7 +93,7 @@ pub type Opener = (Pubkey, u64);
 /// Reads the opener tail from an account's raw data (with its 8-byte discriminator). Accounts without the tail
 /// (owner-opened, or created before the tail existed) have no opener.
 pub fn read_opener(data: &[u8]) -> Option<Opener> {
-    let at = 8 + crate::ZkAccount::INIT_SPACE;
+    let at = OPENER_TAIL_AT;
     let tail = data.get(at..at + OPENER_TAIL_LEN)?;
     let key = Pubkey::new_from_array(tail[..32].try_into().ok()?);
     if key == Pubkey::default() {
@@ -179,6 +192,14 @@ mod tests {
             manage_all: false,
             created_slot: 7,
         }
+    }
+
+    /// Live devnet `ZkAccount`s are 8 + 427 = 435 bytes, and the opener tail sits right after them. Any change to
+    /// `ZkAccount`'s size breaks this on purpose: it would make every live account unreadable (see `OPENER_TAIL_AT`).
+    #[test]
+    fn zk_account_layout_is_pinned_to_the_live_devnet_size() {
+        assert_eq!(<crate::ZkAccount as anchor_lang::Space>::INIT_SPACE, 427);
+        assert_eq!(OPENER_TAIL_AT, 435);
     }
 
     #[test]
