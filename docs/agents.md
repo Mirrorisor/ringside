@@ -102,6 +102,13 @@ Ringside runs its own (decision 4), for x402 v2 `exact` with USDC on Solana. Pac
 5. Simulation shows the facilitator's balance drops by the fee only.
 6. On mainnet, the paying wallet passes `httpScreen`.
 
+**Running it.** `RPC_URL` must be **one pinned node, never a load-balanced URL** (`api.devnet.solana.com` and most provider URLs are
+balanced), with `--enable-rpc-transaction-history` and enough ledger to cover the history window (1 day by default,
+`historyWindowMs`). A payment left unresolved is declared dropped only from a clean "not found" on a node whose ledger
+(`minimumLedgerSlot`) reaches back to the send slot, read twice; those reads are separate calls, so they must reach the same node.
+The facilitator prints this rule at startup and warns when the URL looks like a known pool. Use `FACILITATOR_REDIS_URL` when more than
+one process runs (the file store is safe for one process only).
+
 ## 6. Credits
 
 Blind RSA signatures, RFC 9474, variant **RSABSSA-SHA384-PSS-Deterministic** with 2,048-bit keys, as in Privacy Pass token type 2
@@ -117,12 +124,25 @@ credit  = key_id ‖ nonce ‖ signature(message)                            32 
 ```
 
 **Keys.** One key per calendar month (UTC). A credit sold in month M is valid until the end of month M+1. The issuer publishes all
-live keys at `/.well-known/ringside-credit-keys.json` with their months. The kit records the list and refuses a key it has not seen
-there, or a list that changed mid-month, so the issuer cannot hand one buyer a key of their own.
+live keys at `/.well-known/ringside-credit-keys.json` with their months. Each release pins the keys in `client/credits/pinned-keys.json`
+(month, key_id and a hash over cluster, month, key_id and key). The kit and every verifier refuse a key that is not pinned, so the issuer
+cannot hand one buyer a key of their own. The kit can also check the list against mirrors at other origins (`mirrors`), which must agree
+key for key; and it still refuses a key that changes after it has been seen.
+
+*Adding a month's key.* Before the month starts, the issuer makes the key (first use, or `KeyStore.getOrCreate`). Take the published entry
+for it and append `pinEntry(cluster, publishedKey)` (from `client/src/credits/pinned.ts`) to `keys` in `pinned-keys.json`, compare the
+key_id with an independent fetch, and ship a release. Wallets and services on older releases refuse the new key until they update, so
+ship before the month turns. Keys for expired months can be dropped one month after their last sale.
 
 **Buying.** The kit blinds a bundle of messages and sends `POST /credits/buy { bundle, blinded: [...] }` with an x402 payment. The issuer
 checks the payment, signs each blinded message and returns the blind signatures; the kit unblinds, checks each and stores them. The
 issuer learns the paying wallet and the bundle size, never the tokens.
+
+*Unresolved purchases.* The kit saves each purchase (mode 600 wallet file) before paying. If the payment ends `unconfirmed` or the answer
+is lost, the purchase is retried with the same payment on every `buy`, and its credits arrive once it lands. It is forgotten only when the
+payment is proven failed or dropped. Once a saved purchase has waited 10 minutes, a new purchase from the same issuer goes ahead beside it
+on a new quote (one carried purchase per issuer; with two unresolved, `buy` pays nothing new). `abandonPurchases({ issuerUrl })` clears
+purchases older than 8 days, when nothing can be collected any more; `force` is for an operator who has checked the payment on chain.
 
 **Spending.** A service takes one credit per request in a header (`Ringside-Credit: base64`), checks the signature against a live key
 and burns `SHA-256(key_id ‖ nonce)` in the spent store. A second spend is refused. A failed request does not refund the credit.

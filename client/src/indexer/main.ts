@@ -12,6 +12,10 @@
  *   INDEXER_SIGNER_MIN_INTERVAL_MS  gap between RPC lookups (default 100)
  *   INDEXER_TRUST_PROXY=1         key clients by the last X-Forwarded-For entry (behind one trusted proxy)
  */
+import { FilePending, RedisPending, RespClient } from "../budget.js";
+import { DEVNET_READ_PRICE, PaidReads } from "./agent-paid.js";
+import { HttpSettler } from "../credits/issuer.js";
+import { DEVNET_USDC } from "../facilitator.js";
 import { isAddress } from "./helius.js";
 import { createIndexerServer, DEFAULT_RATE_LIMIT, DEFAULT_REQUEST_TIMEOUT_MS } from "./server.js";
 import { DEFAULT_SIGNER_MIN_INTERVAL_MS, DEFAULT_SIGNER_QUEUE_MAX, RpcSignerPort, SignerQueue } from "./signers.js";
@@ -78,9 +82,31 @@ if (zkProgramId && rpcUrl && process.env.INDEXER_ZK_IDL) {
     intEnv("INDEXER_AGENT_TTL_MS", 5_000),
   );
 }
+// Paid agent reads over the free limit (agent access PR 5): devnet only, on when INDEXER_PAID_READS=1.
+let paidReads: PaidReads | undefined;
+if (process.env.INDEXER_PAID_READS === "1") {
+  const need = ["INDEXER_FACILITATOR_URL", "INDEXER_FACILITATOR_TOKEN", "INDEXER_TREASURY", "INDEXER_FEE_PAYER", "INDEXER_QUOTE_SECRET", "INDEXER_PUBLIC_URL"];
+  const missing = need.filter((k) => !process.env[k]);
+  if (missing.length || !agentMarkets) throw new Error(`INDEXER_PAID_READS=1 needs the agent read API and ${missing.join(", ") || "nothing else"}.`);
+  if (process.env.INDEXER_CLUSTER && process.env.INDEXER_CLUSTER !== "devnet") throw new Error("Paid agent reads are devnet only until the outside audit.");
+  paidReads = new PaidReads({
+    cluster: "devnet",
+    price: BigInt(process.env.INDEXER_READ_PRICE ?? DEVNET_READ_PRICE.toString()),
+    usdcMint: process.env.INDEXER_USDC_MINT ?? DEVNET_USDC,
+    treasury: process.env.INDEXER_TREASURY!,
+    feePayer: process.env.INDEXER_FEE_PAYER!,
+    quoteSecret: process.env.INDEXER_QUOTE_SECRET!,
+    quoteTtlSeconds: intEnv("INDEXER_QUOTE_TTL_SECS", 120),
+    publicUrl: process.env.INDEXER_PUBLIC_URL!,
+  }, new HttpSettler(process.env.INDEXER_FACILITATOR_URL!, process.env.INDEXER_FACILITATOR_TOKEN!), {
+    store: process.env.INDEXER_REDIS_URL ? new RedisPending(new RespClient(process.env.INDEXER_REDIS_URL), "ringside:indexer-paid:") : new FilePending(`${dbPath}.paid-claims.json`),
+  });
+  if (!process.env.INDEXER_REDIS_URL) console.warn("[indexer] no INDEXER_REDIS_URL: paid-read claims are kept in a file beside the database (they survive a restart), but the file store is safe for one process only: two indexer processes on one file can each serve a paid read for one payment. Run one process, or set INDEXER_REDIS_URL (devnet only).");
+}
 const server = createIndexerServer({
   store,
   agentMarkets,
+  paidReads,
   publicUrl: process.env.INDEXER_PUBLIC_URL,
   signerQueue,
   webhookSecret: secret,

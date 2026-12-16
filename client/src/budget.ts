@@ -297,6 +297,152 @@ export class RedisBudget implements BudgetStore {
 export interface SpentStore {
   burn(key: string, ttlSeconds: number): Promise<boolean>;
   isSpent(key: string): Promise<boolean>;
+  /** Frees a burned key, for a payment proven not to have landed. Optional: without it the key stays burned. */
+  release?(key: string): Promise<void>;
+}
+
+/** Small keyed records that outlive a request (an unconfirmed settle's signature, for re-polling). */
+export interface PendingStore {
+  put(key: string, value: string, ttlSeconds: number): Promise<void>;
+  /** Stores only if the key is absent (atomic: SET NX). True if this call stored it. */
+  add(key: string, value: string, ttlSeconds: number): Promise<boolean>;
+  get(key: string): Promise<string | null>;
+  /** Live keys starting with `prefix` (for a sweep; may be slow on a big store). */
+  keys(prefix: string): Promise<string[]>;
+  /** Live entries starting with `prefix`, read in one pass where the store can (a sweep). */
+  entries(prefix: string): Promise<Array<[string, string]>>;
+  del(key: string): Promise<void>;
+}
+
+export class MemoryPending implements PendingStore {
+  private m = new Map<string, { v: string; until: number }>();
+  private lastSweep = Date.now();
+  /** `maxEntries` bounds memory: past it the oldest entry goes. Expired entries are swept about once a minute. */
+  constructor(private maxEntries = 100_000) {}
+  private sweep(now: number) {
+    if (now - this.lastSweep >= 60_000) {
+      this.lastSweep = now;
+      for (const [k, e] of this.m) if (e.until <= now) this.m.delete(k);
+    }
+    while (this.m.size >= this.maxEntries) this.m.delete(this.m.keys().next().value as string);
+  }
+  async put(key: string, value: string, ttlSeconds: number) {
+    this.sweep(Date.now());
+    this.m.delete(key);
+    this.m.set(key, { v: value, until: Date.now() + Math.max(1, ttlSeconds) * 1000 });
+  }
+  async add(key: string, value: string, ttlSeconds: number) {
+    // Check and set in one synchronous step: two adds in the same tick cannot both win.
+    const e = this.m.get(key);
+    if (e && e.until > Date.now()) return false;
+    this.sweep(Date.now());
+    this.m.delete(key);
+    this.m.set(key, { v: value, until: Date.now() + Math.max(1, ttlSeconds) * 1000 });
+    return true;
+  }
+  async get(key: string) {
+    const e = this.m.get(key);
+    if (!e) return null;
+    if (e.until <= Date.now()) {
+      this.m.delete(key);
+      return null;
+    }
+    return e.v;
+  }
+  async keys(prefix: string) {
+    const now = Date.now();
+    return [...this.m].filter(([k, e]) => k.startsWith(prefix) && e.until > now).map(([k]) => k);
+  }
+  async entries(prefix: string): Promise<Array<[string, string]>> {
+    const now = Date.now();
+    return [...this.m].filter(([k, e]) => k.startsWith(prefix) && e.until > now).map(([k, e]) => [k, e.v]);
+  }
+  async del(key: string) {
+    this.m.delete(key);
+  }
+}
+
+/** One JSON file (mode 600), rewritten atomically: survives a restart of a single instance. */
+export class FilePending implements PendingStore {
+  constructor(private path: string) {}
+  private load(): Record<string, { v: string; until: number }> {
+    try {
+      return JSON.parse(readFileSync(this.path, "utf8"));
+    } catch {
+      return {};
+    }
+  }
+  private save(d: Record<string, { v: string; until: number }>) {
+    const now = Date.now();
+    for (const k of Object.keys(d)) if (d[k].until <= now) delete d[k];
+    const tmp = `${this.path}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(d), { mode: 0o600 });
+    renameSync(tmp, this.path);
+  }
+  async put(key: string, value: string, ttlSeconds: number) {
+    const d = this.load();
+    d[key] = { v: value, until: Date.now() + Math.max(1, ttlSeconds) * 1000 };
+    this.save(d);
+  }
+  async add(key: string, value: string, ttlSeconds: number) {
+    const d = this.load();
+    if (d[key] && d[key].until > Date.now()) return false;
+    d[key] = { v: value, until: Date.now() + Math.max(1, ttlSeconds) * 1000 };
+    this.save(d);
+    return true;
+  }
+  async get(key: string) {
+    const e = this.load()[key];
+    return e && e.until > Date.now() ? e.v : null;
+  }
+  async keys(prefix: string) {
+    const now = Date.now();
+    return Object.entries(this.load()).filter(([k, e]) => k.startsWith(prefix) && e.until > now).map(([k]) => k);
+  }
+  async entries(prefix: string): Promise<Array<[string, string]>> {
+    const now = Date.now();
+    return Object.entries(this.load()).filter(([k, e]) => k.startsWith(prefix) && e.until > now).map(([k, e]) => [k, e.v]);
+  }
+  async del(key: string) {
+    const d = this.load();
+    delete d[key];
+    this.save(d);
+  }
+}
+
+export class RedisPending implements PendingStore {
+  constructor(private redis: RedisLike, private prefix = "ringside:pending:") {}
+  async put(key: string, value: string, ttlSeconds: number) {
+    await this.redis.call("SET", this.prefix + key, value, "EX", Math.max(1, Math.ceil(ttlSeconds)));
+  }
+  async add(key: string, value: string, ttlSeconds: number) {
+    return (await this.redis.call("SET", this.prefix + key, value, "NX", "EX", Math.max(1, Math.ceil(ttlSeconds)))) === "OK";
+  }
+  async get(key: string) {
+    const r = await this.redis.call("GET", this.prefix + key);
+    return typeof r === "string" ? r : null;
+  }
+  async keys(prefix: string) {
+    const out: string[] = [];
+    let cursor = "0";
+    do {
+      const r = (await this.redis.call("SCAN", cursor, "MATCH", this.prefix + prefix + "*", "COUNT", 500)) as [string, string[]];
+      cursor = String(r[0]);
+      for (const k of r[1] ?? []) out.push(k.slice(this.prefix.length));
+    } while (cursor !== "0");
+    return out;
+  }
+  async entries(prefix: string): Promise<Array<[string, string]>> {
+    const out: Array<[string, string]> = [];
+    for (const k of await this.keys(prefix)) {
+      const v = await this.get(k);
+      if (v !== null) out.push([k, v]);
+    }
+    return out;
+  }
+  async del(key: string) {
+    await this.redis.call("DEL", this.prefix + key);
+  }
 }
 
 /** Single-process spent store (tests, one instance). */
@@ -313,10 +459,15 @@ export class MemorySpent implements SpentStore {
     const t = this.until.get(key);
     return t !== undefined && t > Date.now();
   }
+  async release(key: string) {
+    this.until.delete(key);
+  }
   async burn(key: string, ttlSeconds: number) {
     const now = Date.now();
     this.sweep(now);
-    if (await this.isSpent(key)) return false;
+    // No await between the check and the set: two burns of one key in the same tick must not both win.
+    const t = this.until.get(key);
+    if (t !== undefined && t > now) return false;
     this.until.set(key, now + Math.max(1, Math.ceil(ttlSeconds)) * 1000);
     return true;
   }
@@ -331,6 +482,9 @@ export class RedisSpent implements SpentStore {
 
   async isSpent(key: string) {
     return Number(await this.redis.call("EXISTS", this.prefix + key)) > 0;
+  }
+  async release(key: string) {
+    await this.redis.call("DEL", this.prefix + key);
   }
   async burn(key: string, ttlSeconds: number) {
     const r = await this.redis.call("SET", this.prefix + key, "1", "NX", "EX", Math.max(1, Math.ceil(ttlSeconds)));
