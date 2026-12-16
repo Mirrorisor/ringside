@@ -276,6 +276,15 @@ impl Env {
         self.ctx.set_account(&key, &acc.into());
     }
 
+    /// Takes USDC out of the vault's token account without a withdrawal (stands in for a trading loss).
+    async fn patch_usdc_out(&mut self, amount: u64) {
+        let key = self.vault_usdc();
+        let mut acc = self.ctx.banks_client.get_account(key).await.unwrap().unwrap();
+        let bal = u64::from_le_bytes(acc.data[64..72].try_into().unwrap());
+        acc.data[64..72].copy_from_slice(&(bal - amount).to_le_bytes());
+        self.ctx.set_account(&key, &acc.into());
+    }
+
     /// Sends USDC straight to the vault's token account, bypassing the program (a donation).
     async fn donate(&mut self, amount: u64) {
         let ix = spl_token::instruction::transfer(&spl_token::ID, &self.bob.usdc, &self.vault_usdc(), &self.bob.key.pubkey(), &[], amount).unwrap();
@@ -345,6 +354,60 @@ async fn deposits_and_withdrawals_at_a_flat_point_pay_the_exact_share_price() {
     let bob_shares = env.try_depositor(&env.bob.key.pubkey()).await.unwrap().shares;
     assert_eq!(custom_err(env.withdraw(2, bob_shares + 1).await.unwrap_err()), code(VaultError::InsufficientShares));
     assert_eq!(custom_err(env.deposit(2, 0).await.unwrap_err()), code(VaultError::ZeroAmount));
+}
+
+/// F-V1: a depositor who leaves entirely and comes back at a higher share price restarts their
+/// mark at that price, so they never owe a performance fee on gains made while they held nothing.
+#[tokio::test]
+async fn a_depositor_who_exits_and_re_enters_higher_restarts_their_mark() {
+    let mut env = Env::new().await;
+    env.create(1_000 * USDC).await;
+    env.deposit(1, 5_000 * USDC).await.unwrap();
+    let first = env.try_depositor(&env.alice.key.pubkey()).await.unwrap();
+    env.deposit(2, 1_000 * USDC).await.unwrap();
+
+    env.donate(700 * USDC).await;
+    let shares = first.shares;
+    env.withdraw(1, shares).await.unwrap();
+    assert_eq!(env.try_depositor(&env.alice.key.pubkey()).await.unwrap().shares, 0);
+
+    // The price keeps rising while Alice holds nothing, then she re-enters.
+    env.donate(900 * USDC).await;
+    env.deposit(1, 3_000 * USDC).await.unwrap();
+    let v = env.vault_state().await;
+    let assets = env.usdc_balance(env.vault_usdc()).await;
+    let price_now = rv::price_per_share_q64(v.total_shares, assets);
+    let again = env.try_depositor(&env.alice.key.pubkey()).await.unwrap();
+    assert!(again.hwm_per_share_q64 > first.hwm_per_share_q64, "the old mark is gone");
+    assert_eq!(again.hwm_per_share_q64, price_now, "the mark restarts at the price she entered at");
+}
+
+/// F-V1: topping up moves the mark to the share-weighted average of the old mark and the new price.
+#[tokio::test]
+async fn a_top_up_moves_the_mark_to_the_share_weighted_average() {
+    let mut env = Env::new().await;
+    env.create(1_000 * USDC).await;
+    env.deposit(1, 4_000 * USDC).await.unwrap();
+    let a = env.try_depositor(&env.alice.key.pubkey()).await.unwrap();
+
+    env.donate(1_250 * USDC).await;
+    env.deposit(1, 2_000 * USDC).await.unwrap();
+    let v = env.vault_state().await;
+    let assets = env.usdc_balance(env.vault_usdc()).await;
+    let b = env.try_depositor(&env.alice.key.pubkey()).await.unwrap();
+    let top_up = b.shares - a.shares;
+    let price_now = rv::price_per_share_q64(v.total_shares, assets);
+    assert!(price_now > a.hwm_per_share_q64 && top_up > 0);
+
+    let expected = (a.hwm_per_share_q64 * a.shares as u128 + price_now * top_up as u128) / b.shares as u128;
+    assert!(b.hwm_per_share_q64.abs_diff(expected) <= 1, "mark {} expected {}", b.hwm_per_share_q64, expected);
+    assert!(b.hwm_per_share_q64 > a.hwm_per_share_q64 && b.hwm_per_share_q64 < price_now);
+
+    // A top-up below the old mark pulls it down the same way (the price fell back after a loss).
+    env.patch_usdc_out(1_500 * USDC).await;
+    env.deposit(1, 1_000 * USDC).await.unwrap();
+    let c = env.try_depositor(&env.alice.key.pubkey()).await.unwrap();
+    assert!(c.hwm_per_share_q64 < b.hwm_per_share_q64);
 }
 
 #[tokio::test]
