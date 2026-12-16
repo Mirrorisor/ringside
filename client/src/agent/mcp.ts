@@ -25,7 +25,7 @@ export interface Rpc { jsonrpc: "2.0"; id?: number | string | null; method?: str
  * `price(credits)` is what they cost in USDC base units (6 decimals); the confirmation shows it, and a buy without one is refused.
  * `buy(credits, maxPrice)` must not charge more than `maxPrice` (the amount the user was shown): when the real charge would be higher it
  * throws a `BuyFailedError` and pays nothing. It must throw a `BuyFailedError` only when it is certain nothing was paid; any other error
- * (a timeout, an unconfirmed transaction) counts as possibly paid and keeps the daily budget spent. It resolves with the credits bought.
+ * (a timeout, an unconfirmed transaction) counts as possibly paid and keeps the daily budget spent. It resolves with the credits it really bought (it sells whole bundles, so this can be more than asked); the daily budget counts the larger of that and the request.
  */
 export interface CreditsPort { count(): number; buy?(credits: number, maxPrice: bigint): Promise<number>; price?(credits: number): bigint }
 
@@ -111,15 +111,22 @@ export class McpServer {
 
   private get spendFile(): string | undefined { return this.o.dataDir ? join(this.o.dataDir, "buy-guard.json") : undefined; }
 
-  /** Credits bought on `day`. A guard file that exists but cannot be understood counts as the whole budget spent. */
-  private readSpent(day: number, limit: number): number {
-    let st: { day?: unknown; credits?: unknown } = this.memSpent;
+  /** The stored guard state, or undefined when it cannot be understood (which callers treat as the whole budget spent). */
+  private rawSpent(): { day: number; credits: number } | undefined {
+    let st: any = this.memSpent;
     const f = this.spendFile;
     if (f) {
       try { st = JSON.parse(readFileSync(f, "utf8")); }
-      catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") st = { day: -1, credits: 0 }; else return limit; }
+      catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") st = { day: -1, credits: 0 }; else return undefined; }
     }
-    if (!st || typeof st !== "object" || typeof st.day !== "number" || !Number.isInteger(st.day)) return limit;
+    if (!st || typeof st !== "object" || typeof st.day !== "number" || !Number.isInteger(st.day)) return undefined;
+    return { day: st.day, credits: st.credits };
+  }
+
+  /** Credits bought on `day`. A guard file that exists but cannot be understood counts as the whole budget spent. */
+  private readSpent(day: number, limit: number): number {
+    const st = this.rawSpent();
+    if (!st) return limit;
     if (st.day !== day) return 0;
     return typeof st.credits === "number" && Number.isInteger(st.credits) && st.credits >= 0 ? st.credits : limit;
   }
@@ -172,11 +179,17 @@ export class McpServer {
         const bought = this.readSpent(day, limit);
         if (bought + n > limit) throw over(bought);
         this.writeSpent(day, bought + n);
-        try { return { bought: await this.o.credits.buy(n, cost) }; }
-        catch (e) {
-          // Give the budget back only when the buy certainly did not happen; a possible payment stays counted. A refund that cannot be
-          // written leaves the budget spent and must not replace the real error.
-          if (e instanceof BuyFailedError) { try { this.writeSpent(day, Math.max(0, this.readSpent(day, limit) - n)); } catch { /* stays counted */ } }
+        try {
+          const got = await this.o.credits.buy(n, cost);
+          // The payment code says how many credits it really bought (it sells whole bundles). The budget counts the larger of that and the
+          // request, and a figure that makes no sense leaves the request counted.
+          const actual = typeof got === "number" && Number.isInteger(got) && got >= 0 ? got : n;
+          if (actual > n) { try { this.writeSpent(day, this.readSpent(day, limit) - n + actual); } catch { /* stays at the request */ } }
+          return { bought: got };
+        } catch (e) {
+          // Give the budget back only when the buy certainly did not happen, and only inside the day it was reserved in; a possible payment
+          // stays counted. A refund that cannot be written leaves the budget spent and must not replace the real error.
+          if (e instanceof BuyFailedError && this.rawSpent()?.day === day) { try { this.writeSpent(day, Math.max(0, this.readSpent(day, limit) - n)); } catch { /* stays counted */ } }
           throw e;
         }
       }

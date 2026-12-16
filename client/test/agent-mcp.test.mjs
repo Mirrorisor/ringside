@@ -283,3 +283,47 @@ test("round 2 (minor 6): a guard file whose day is not a number fails closed, an
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("round 3 (M-3): the daily budget counts the credits the payment code reports, not just the request", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-guard-"));
+  const now = () => Date.UTC(2026, 11, 16, 9);
+  const count = () => JSON.parse(readFileSync(join(dir, "buy-guard.json"), "utf8")).credits;
+  try {
+    const t = buyer({ dataDir: dir, now, buy: async () => 100 }); // asks for 1, the issuer sells a 100-credit bundle
+    await t.init();
+    await t.answer(call(t.s, "buy_credits", { credits: 1 }, 110));
+    assert.equal(count(), 100, "reconciled up to what was bought");
+    // Ten of those use the whole day.
+    for (let i = 0; i < 9; i++) await t.answer(call(t.s, "buy_credits", { credits: 1 }, 111 + i));
+    assert.equal(count(), 1000);
+    assert.match((await call(t.s, "buy_credits", { credits: 1 }, 130)).result.content[0].text, /daily limit/);
+    // A nonsense figure leaves the request counted; fewer than asked never lowers it.
+    for (const [bad, expect] of [[undefined, 7], [-3, 7], [1.5, 7], ["x", 7], [NaN, 7], [2, 7]]) {
+      writeFileSync(join(dir, "buy-guard.json"), JSON.stringify({ day: Math.floor(now() / 86_400_000), credits: 0 }));
+      const u = buyer({ dataDir: dir, now, buy: async () => bad });
+      await u.init();
+      await u.answer(call(u.s, "buy_credits", { credits: 7 }, 140));
+      assert.equal(count(), expect, String(bad));
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("round 3 (O-4): a refund after the day changed does not overwrite the new day's count", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-guard-"));
+  let t0 = Date.UTC(2026, 11, 16, 23, 59);
+  const day = Math.floor(t0 / 86_400_000);
+  try {
+    const t = buyer({ dataDir: dir, now: () => t0, buy: async () => {
+      // Midnight passes and another buy records 40 credits for the new day while this one is failing.
+      writeFileSync(join(dir, "buy-guard.json"), JSON.stringify({ day: day + 1, credits: 40 }));
+      throw new BuyFailedError("refused before paying");
+    } });
+    await t.init();
+    await t.answer(call(t.s, "buy_credits", { credits: 5 }, 150));
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, "buy-guard.json"), "utf8")), { day: day + 1, credits: 40 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
