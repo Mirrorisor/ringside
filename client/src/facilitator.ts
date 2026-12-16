@@ -696,10 +696,30 @@ export function createFacilitatorServer(f: Facilitator, opts: FacilitatorServerO
   });
 }
 
+/** Hosts whose public URLs are known to spread requests over many nodes. */
+const BALANCED_RPC_HOSTS = [/(^|\.)solana\.com$/, /(^|\.)helius-rpc\.com$/, /(^|\.)quiknode\.pro$/, /(^|\.)alchemy\.com$/, /(^|\.)ankr\.com$/, /(^|\.)rpcpool\.com$/, /(^|\.)triton\.one$/, /(^|\.)chainstack\.com$/, /(^|\.)syndica\.io$/, /(^|\.)publicnode\.com$/];
+
+/**
+ * The RPC URL's host if it looks like a load-balanced provider pool, else null. The drop proof reads a node's ledger
+ * coverage and a transaction's status in separate calls, so both must reach the same node.
+ */
+export function balancedRpcPool(url: string): string | null {
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  return BALANCED_RPC_HOSTS.some((re) => re.test(host)) ? host : null;
+}
+
+const RPC_RULE = "RPC_URL must be one pinned node (never a load-balanced URL) that keeps transaction history (--enable-rpc-transaction-history) and ledger for at least the history window (1 day by default); otherwise a landed payment's drop proof can read the wrong node.";
+
 const USAGE = `Set RPC_URL, FACILITATOR_KEYPAIR_PATH, FACILITATOR_TREASURY, FACILITATOR_TREASURY_USDC and FACILITATOR_TOKEN (>= 32 bytes).
 Optional: FACILITATOR_PORT (default 8790), FACILITATOR_USDC_MINT (default Circle devnet USDC), FACILITATOR_MIN_AMOUNT (base units),
 FACILITATOR_DAILY_LAMPORTS, FACILITATOR_REDIS_URL (shared spent nonces and fee budget) or FACILITATOR_STATE_FILE,
-FACILITATOR_DISABLED=1, FACILITATOR_ALLOW_ANON=1 (devnet only: no token). Devnet only until the outside audit.`;
+FACILITATOR_DISABLED=1, FACILITATOR_ALLOW_ANON=1 (devnet only: no token). Devnet only until the outside audit.
+${RPC_RULE}`;
 
 async function main() {
   installLogRedaction();
@@ -716,6 +736,9 @@ async function main() {
     process.exit(1);
   }
   const anon = truthy(env.FACILITATOR_ALLOW_ANON) && !env.FACILITATOR_TOKEN;
+  console.log(`[facilitator] ${RPC_RULE}`);
+  const pool = balancedRpcPool(RPC_URL);
+  if (pool) console.warn(`[facilitator] WARNING: RPC_URL host ${pool} looks like a load-balanced pool. Point the facilitator at one dedicated node: a balanced URL can answer the ledger-coverage and status reads from different nodes and drop a landed payment.`);
   if (anon) console.warn("[facilitator] WARNING: FACILITATOR_ALLOW_ANON=1 - anyone can ask this fee payer to settle (devnet only).");
 
   let spent: SpentStore;
@@ -730,7 +753,7 @@ async function main() {
     spent = new MemorySpent();
     pending = new FilePending(`${env.FACILITATOR_STATE_FILE ?? "facilitator-state.json"}.pending.json`);
     budget = new FileBudget(env.FACILITATOR_STATE_FILE ?? "facilitator-state.json");
-    console.warn("[facilitator] no FACILITATOR_REDIS_URL: sent payments are kept in a file beside FACILITATOR_STATE_FILE (they survive a restart and bind their nonce), but the spent-nonce set is in memory, and the file store is safe for one process only (devnet only). Use one RPC endpoint, or nodes that agree: a drop is proven from reads that must agree twice, and only where the node's ledger (minimumLedgerSlot) reaches back to the payment's send slot; otherwise the payment stays unconfirmed and its nonce held.");
+    console.warn("[facilitator] no FACILITATOR_REDIS_URL: sent payments are kept in a file beside FACILITATOR_STATE_FILE (they survive a restart and bind their nonce), but the spent-nonce set is in memory, and the file store is safe for one process only (devnet only). A drop is proven from reads that must agree twice, and only where the node's ledger (minimumLedgerSlot) reaches back to the payment's send slot; otherwise the payment stays unconfirmed and its nonce held.");
   }
   const signer = await createKeyPairSignerFromBytes(loadKeypairFile(FACILITATOR_KEYPAIR_PATH));
   const f = new Facilitator(createSolanaRpc(RPC_URL) as unknown as SponsorRpc, signer, {
