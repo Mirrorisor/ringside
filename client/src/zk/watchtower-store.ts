@@ -1,7 +1,8 @@
 /**
  * Where the watchtower keeps ladders (docs/watchtower.md section 8): one file per position, named by the account address, holding the
- * encoded ladder exactly as the owner signed it. Writes are atomic (temp file, fsync, rename), so a crash leaves the old ladder or the
- * new one, never half of one. No IP address, wallet signature or request metadata is kept: only the ladder, which names its owner.
+ * encoded ladder exactly as the owner signed it, beside a small file with the upload's signed time (so a delete signed before it cannot
+ * remove it). Writes are atomic (temp file, fsync, rename), so a crash leaves the old ladder or the new one, never half of one. No IP
+ * address, wallet signature or other request metadata is kept: only the ladder, which names its owner, and that time.
  *
  * The index (account -> owner, hash) is rebuilt from the files at start-up; a file that no longer decodes is moved aside, not served.
  */
@@ -14,13 +15,15 @@ export interface StoredLadder {
   ladder: Ladder;
   hash: string;
   bytes: Uint8Array;
+  /** The latest upload's signed time (unix s); a delete signed before it leaves the ladder alone. 0 when unknown. */
+  issued: number;
 }
 
 /** What the upload checks and the planner need from a store; `LadderDir` is the real one, tests use `MemoryLadderStore`. */
 export interface LadderStore {
   get(account: PublicKey): StoredLadder | undefined;
-  /** Stores (or replaces) the account's ladder. */
-  put(bytes: Uint8Array): StoredLadder;
+  /** Stores (or replaces) the account's ladder, with the upload's signed time. */
+  put(bytes: Uint8Array, issued?: number): StoredLadder;
   /** Removes the account's ladder; true when there was one. */
   delete(account: PublicKey): boolean;
   /** Positions with a ladder for this owner. */
@@ -30,9 +33,23 @@ export interface LadderStore {
 }
 
 const EXT = ".rswl";
+/** The upload time sits beside the ladder in `<account>.rswl.issued`, as decimal unix seconds. */
+const ISSUED = ".issued";
 
-function entry(bytes: Uint8Array): StoredLadder {
-  return { ladder: decodeLadder(bytes), hash: ladderHash(bytes), bytes };
+function entry(bytes: Uint8Array, issued = 0): StoredLadder {
+  return { ladder: decodeLadder(bytes), hash: ladderHash(bytes), bytes, issued };
+}
+
+function writeAtomic(dir: string, name: string, data: Uint8Array): void {
+  const tmp = join(dir, `.${name}.${process.pid}.tmp`);
+  const fd = openSync(tmp, "w", 0o600);
+  try {
+    writeSync(fd, data);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, join(dir, name));
 }
 
 export class MemoryLadderStore implements LadderStore {
@@ -41,8 +58,8 @@ export class MemoryLadderStore implements LadderStore {
   get(account: PublicKey): StoredLadder | undefined {
     return this.rows.get(account.toBase58());
   }
-  put(bytes: Uint8Array): StoredLadder {
-    const e = entry(Uint8Array.from(bytes));
+  put(bytes: Uint8Array, issued = 0): StoredLadder {
+    const e = entry(Uint8Array.from(bytes), issued);
     this.rows.set(e.ladder.account.toBase58(), e);
     return e;
   }
@@ -76,6 +93,12 @@ export class LadderDir extends MemoryLadderStore {
       try {
         const e = entry(new Uint8Array(readFileSync(path)));
         if (`${e.ladder.account.toBase58()}${EXT}` !== name) throw new Error("file name does not match its account");
+        try {
+          const t = readFileSync(`${path}${ISSUED}`, "utf8");
+          if (/^[0-9]{1,12}$/.test(t)) e.issued = Number(t);
+        } catch {
+          // no time recorded: 0, so any fresh delete applies
+        }
         this.rows.set(e.ladder.account.toBase58(), e);
       } catch {
         renameSync(path, `${path}.bad`);
@@ -84,28 +107,24 @@ export class LadderDir extends MemoryLadderStore {
     }
   }
 
-  override put(bytes: Uint8Array): StoredLadder {
-    const e = entry(Uint8Array.from(bytes));
+  override put(bytes: Uint8Array, issued = 0): StoredLadder {
+    const e = entry(Uint8Array.from(bytes), issued);
     const name = `${e.ladder.account.toBase58()}${EXT}`;
-    const tmp = join(this.dir, `.${name}.${process.pid}.tmp`);
-    const fd = openSync(tmp, "w", 0o600);
-    try {
-      writeSync(fd, e.bytes);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmp, join(this.dir, name));
+    // The time first: a crash between the two writes leaves the old ladder with the newer time, which only makes old deletes stricter.
+    writeAtomic(this.dir, `${name}${ISSUED}`, Buffer.from(String(e.issued)));
+    writeAtomic(this.dir, name, e.bytes);
     this.rows.set(e.ladder.account.toBase58(), e);
     return e;
   }
 
   override delete(account: PublicKey): boolean {
     const had = super.delete(account);
-    try {
-      unlinkSync(join(this.dir, `${account.toBase58()}${EXT}`));
-    } catch {
-      // already gone
+    for (const f of [`${account.toBase58()}${EXT}`, `${account.toBase58()}${EXT}${ISSUED}`]) {
+      try {
+        unlinkSync(join(this.dir, f));
+      } catch {
+        // already gone
+      }
     }
     return had;
   }

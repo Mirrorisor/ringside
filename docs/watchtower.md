@@ -222,9 +222,12 @@ Checks on upload, in this order, cheapest first, so junk never costs a proof ver
     row). One bad proof refuses the whole ladder.
 
 The store is a directory on the machine's data volume with one file per position, named by its account, holding the encoded ladder as
-signed. Writes are atomic (temp file, fsync, rename). It keeps no IP address, signature or request metadata. A file that no longer
-decodes at start-up is renamed aside, not served. A delete removes the file at once, and a delete for a position with no ladder answers
-`204` too, so the API does not say which positions it covers. Uploads are checked one at a time; more than 8 waiting answer `503 busy`.
+signed, and beside it the upload's signed `issued` time (it only moves forward). Writes are atomic (temp file, fsync, rename). It keeps
+no IP address, signature or other request metadata. A file that no longer decodes at start-up is renamed aside, not served. A delete
+removes the file at once, and a delete for a position with no ladder answers `204` too, so the API does not say which positions it
+covers. A delete signed before the held ladder's upload time also answers `204` and deletes nothing, so a replayed delete cannot remove a
+ladder uploaded after it; a retried delete is still `204`. A client whose clock ran fast when it uploaded may see its delete ignored for
+up to a minute: retry it then, or `clear_refresher` on chain, which is enough on its own. Uploads are checked one at a time; more than 8 waiting answer `503 busy`.
 
 Error codes are short strings the page maps to words: the decoder's codes, then `cluster`, `program`, `watchtower`, `stale`,
 `signature`, `cap`, `account`, `closed`, `owner`, `commitment`, `params`, `entry`, `width`, `seq`, `index`, `fmax`, `proof`, `chain`

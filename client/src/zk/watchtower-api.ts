@@ -95,6 +95,24 @@ export function ipKey(ip: string): string {
   return "v6:" + groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":");
 }
 
+/** True when the owner (a limiter key, base58) holds a ladder in the store. */
+function holdsLadder(d: ApiDeps, owner: string): boolean {
+  try {
+    return d.store.countByOwner(new PublicKey(owner)) > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The owner table must have room for every owner with a ladder (at most `maxTotal` of them) and one more, so a full table always holds an
+ * owner without one that can be evicted. The handler checks this at start.
+ */
+export function checkApiConfig(cfg: ApiConfig): void {
+  const keys = cfg.limiterKeys ?? MAX_LIMITER_KEYS, total = cfg.maxTotal ?? DEFAULT_MAX_TOTAL;
+  if (!(keys > total)) throw new Error(`watchtower config: limiterKeys (${keys}) must be greater than maxTotal (${total})`);
+}
+
 /** Fixed-window counters per key, one table per kind so a flood of one kind (addresses) cannot push out another's (owners). */
 const rateState = new WeakMap<ApiDeps, Record<"ip" | "owner", Map<string, { start: number; n: number }>>>();
 function allow(d: ApiDeps, kind: "ip" | "owner", key: string, max: number): boolean {
@@ -107,9 +125,18 @@ function allow(d: ApiDeps, kind: "ip" | "owner", key: string, max: number): bool
     const cap = d.config.limiterKeys ?? MAX_LIMITER_KEYS;
     if (m.size >= cap) {
       for (const [k, v] of m) if (now - v.start >= win) m.delete(k);
-      // Owners earned their entry with a signature and a clean ladder: when the table is still full of live ones, a new owner waits rather
-      // than pushing another owner's count out. Addresses cost nothing to invent, so for them the oldest goes.
-      if (kind === "owner" && m.size >= cap) return false;
+      if (kind === "owner") {
+        // A signature from a fresh keypair costs nothing, so a full table of live owners goes oldest first, but only owners without a
+        // ladder: those holding one are never pushed out (there are at most maxTotal of them, fewer than the cap). A holder met on the
+        // way moves to the back with its count unchanged, so the next eviction does not look at it again.
+        for (let seen = 0, n = m.size; m.size >= cap && seen < n; seen++) {
+          const [k, v] = m.entries().next().value as [string, { start: number; n: number }];
+          m.delete(k);
+          if (holdsLadder(d, k)) m.set(k, v);
+        }
+        // Only when every entry holds a ladder, which checkApiConfig rules out.
+        if (m.size >= cap) return false;
+      }
       while (m.size >= cap) m.delete(m.keys().next().value as string);
     }
     m.delete(key);
@@ -202,7 +229,7 @@ export interface PendingUpload { run: () => Promise<UploadResult>; cancel: () =>
  * reads the chain or a proof, so a caller may run it for every request and queue only the ones that return a PendingUpload. At most one
  * upload per owner is pending at a time, and a ladder whose proofs failed is refused again for the rest of the window.
  */
-export function startUpload(bytes: Uint8Array, issued: number, signatureB64: string | undefined, d: ApiDeps, ip?: string): Refusal | PendingUpload {
+export function startUpload(bytes: Uint8Array, issued: number, signatureB64: string | undefined, d: ApiDeps, ip?: string, queueFull?: () => boolean): Refusal | PendingUpload {
   const cfg = d.config;
   // 0. Per client address, before any parsing.
   if (ip !== undefined && !allow(d, "ip", ipKey(ip), cfg.maxUploadsPerIp ?? DEFAULT_UPLOADS_PER_IP)) return refuse(429, "rate");
@@ -231,6 +258,8 @@ export function startUpload(bytes: Uint8Array, issued: number, signatureB64: str
   if (!busy) busyOwners.set(d, (busy = new Set()));
   const who = l.owner.toBase58();
   if (busy.has(who)) return refuse(429, "queued");
+  // A full queue turns the upload away before it takes an owner slot or token.
+  if (queueFull?.()) return refuse(503, "busy");
   if (!allow(d, "owner", who, cfg.maxUploadsPerOwner ?? DEFAULT_UPLOADS_PER_OWNER)) return refuse(429, "rate");
   const capped = capsRefusal(l, existing, d);
   if (capped) return capped;
@@ -240,7 +269,7 @@ export function startUpload(bytes: Uint8Array, issued: number, signatureB64: str
   return {
     cancel: release,
     run: async () => {
-      try { return await finishUpload(bytes, l, hash, d); } finally { release(); }
+      try { return await finishUpload(bytes, l, hash, issued, d); } finally { release(); }
     },
   };
 }
@@ -262,7 +291,7 @@ function shuffled(n: number): number[] {
 }
 
 /** Checks 5 to 10: the chain as it is now, then every proof. Stores the ladder only when all pass. Run one at a time. */
-async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, d: ApiDeps): Promise<UploadResult> {
+async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, issued: number, d: ApiDeps): Promise<UploadResult> {
   const cfg = d.config;
   const existing = d.store.get(l.account);
   if (existing && !existing.ladder.owner.equals(l.owner)) return refuse(409, "owner");
@@ -289,8 +318,10 @@ async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, d: ApiDe
   if (!m) return refuse(503, "chain");
   if (!indexInSlack(l.iProof, projectedIndex(m, d.now()), fmaxFor(m.maxRatePerHour, a.refreshSlackSecs))) return refuse(409, "index");
   if (l.fmax !== refreshFmax(m, a)) return refuse(409, "fmax");
+  // The upload time kept with the ladder only moves forward, so a delete must be signed after every upload it would undo (O-3).
+  const at = Math.max(existing?.issued ?? 0, issued);
   // The same ladder again, and the chain still agrees with it: its proofs were checked when it was stored.
-  if (existing && existing.hash === hash) return { ok: true, stored: existing, replaced: true };
+  if (existing && existing.hash === hash) return { ok: true, stored: at > existing.issued ? d.store.put(bytes, at) : existing, replaced: true };
   // 10. Every proof, with public inputs from the chain, the header and the grid, in a random order. One bad proof refuses the whole ladder.
   const ranges = ladderRanges(l.anchor, l.widthBps, l.stepBps, l.bandBps);
   for (const k of shuffled(l.depth * ranges.length)) {
@@ -305,7 +336,7 @@ async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, d: ApiDe
       return refuse(422, "proof");
     }
   }
-  return { ok: true, stored: d.store.put(bytes), replaced: existing !== undefined };
+  return { ok: true, stored: d.store.put(bytes, at), replaced: existing !== undefined };
 }
 
 /** Every upload check of docs/watchtower.md section 8, in its order. Stores the ladder only when all pass. */
@@ -317,8 +348,9 @@ export async function checkUpload(bytes: Uint8Array, issued: number, signatureB6
 /**
  * Drops a position's ladder on its owner's signed request. The request names the owner (`x-ringside-owner`); the signature is checked
  * against that owner whether or not a ladder is held, and a held ladder must belong to that owner. So a good signature always gets
- * ok, and anything else gets the same 401, and the answer never says which positions are covered. `clear_refresher` on chain is
- * enough on its own.
+ * ok, and anything else gets the same 401, and the answer never says which positions are covered. A delete signed before the held
+ * ladder's upload time (a replay after a re-upload) is answered ok and deletes nothing; a retry of a fresh delete is ok too. A client
+ * whose clock ran fast when it uploaded may see its delete ignored for up to a minute. `clear_refresher` on chain is enough on its own.
  */
 export function checkDelete(account: PublicKey, issued: number, signatureB64: string | undefined, d: ApiDeps, owner?: PublicKey, ip?: string, key?: PublicKey): { ok: true; deleted: boolean } | Refusal {
   // Unauthenticated work is bounded per address, with the same budget as uploads.
@@ -331,6 +363,7 @@ export function checkDelete(account: PublicKey, issued: number, signatureB64: st
   const msg = deleteMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: existing?.ladder.watchtower ?? (key && key.equals(d.config.watchtower) ? key : d.config.watchtower), account }, issued);
   const good = signedBy(claimed, msg, signatureB64);
   if (!good || (existing && !existing.ladder.owner.equals(claimed))) return refuse(401, "signature");
+  if (existing && issued < existing.issued) return { ok: true, deleted: false };
   return { ok: true, deleted: existing ? d.store.delete(account) : false };
 }
 
@@ -360,6 +393,7 @@ export const MAX_QUEUED_UPLOADS = 8;
 
 /** The HTTP handler. It sits behind Caddy on the watchtower's own machine; Caddy terminates TLS and sets the public path prefix. */
 export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: http.ServerResponse) => void {
+  checkApiConfig(d.config);
   const serial = new Serial();
   const send = (res: http.ServerResponse, status: number, body?: unknown) => {
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
@@ -408,12 +442,9 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
         const body = await readBody(req);
         if (body === null) return send(res, 413, { error: "too-large" });
         // Everything cheap runs here, before the queue, so junk and over-limit requests never take one of its slots.
-        const p = startUpload(body, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d, clientIp(req));
+        // A full queue is checked inside, before the owner's slot and token are spent; nothing awaits between that check and the run.
+        const p = startUpload(body, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d, clientIp(req), () => serial.pending > MAX_QUEUED_UPLOADS);
         if (!("run" in p)) return send(res, p.status, { error: p.error });
-        if (serial.pending > MAX_QUEUED_UPLOADS) {
-          p.cancel();
-          return send(res, 503, { error: "busy" });
-        }
         const r = await serial.run(p.run);
         if (!r.ok) return send(res, r.status, { error: r.error });
         const l = r.stored.ladder;
