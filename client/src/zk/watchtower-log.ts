@@ -2,7 +2,7 @@
  * The watchtower's public refresh log (attack review, 13 Dec 2026: "a public refresh log of requests and posts").
  *
  * A trader who hands the watchtower a ladder has to trust that it posts the refreshes it holds. The log lets anyone check that: every
- * accepted or deleted ladder and every refresh sent, failed or dropped gets one line, and GET /v1/log serves the latest lines. Each sent
+ * accepted or deleted ladder and every refresh sent, failed or dropped gets one line, and GET /v1/log serves them to the operator (bearer token) and, for one position, to its owner (signed request); the public gets only hourly counts. Each sent
  * refresh carries its transaction signature, so the line can be matched against the chain, and a refresh that was due but missing shows
  * as a gap between "upload" and "drop: closed".
  *
@@ -50,6 +50,18 @@ export class RefreshLog {
     if (this.lines.length > max) this.lines.splice(0, this.lines.length - max);
     if (this.o.file) { try { appendFileSync(this.o.file, JSON.stringify(line) + "\n", { mode: 0o600 }); } catch { /* the file copy never stops a pass */ } }
     return line;
+  }
+
+    /** Public view: counts per kind per whole hour, newest last. No account, key, signature or exact time. */
+  aggregate(hours = 168): { buckets: Array<{ at: number } & Partial<Record<LogKind, number>>> } {
+    const by = new Map<number, { at: number } & Partial<Record<LogKind, number>>>();
+    for (const l of this.lines) {
+      const at = Math.floor(l.at / 3600) * 3600;
+      const b = by.get(at) ?? { at };
+      b[l.kind] = (b[l.kind] ?? 0) + 1;
+      by.set(at, b);
+    }
+    return { buckets: [...by.values()].sort((a, b) => a.at - b.at).slice(-Math.max(1, hours)) };
   }
 
   /** Lines after `since` (oldest first), at most `limit`; optionally only one account's. */

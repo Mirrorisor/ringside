@@ -11,10 +11,11 @@
  * one upload is checked at a time, so a burst of large ladders cannot pin every core.
  */
 import http from "node:http";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import {
-  LADDER_VERSION, LadderError, MAX_UPLOAD_BYTES, decodeLadder, deleteMessage, ladderHash, ladderRanges, messageFresh, uploadMessage,
+  LADDER_VERSION, LadderError, MAX_UPLOAD_BYTES, decodeLadder, deleteMessage, ladderHash, logReadMessage, ladderRanges, messageFresh, uploadMessage,
   type Ladder, type LadderCluster,
 } from "./ladder.js";
 import type { LadderStore, StoredLadder } from "./watchtower-store.js";
@@ -56,6 +57,8 @@ export interface ApiConfig {
   maxUploadsPerOwner?: number;
   /** Uploads one client address may send per window (default 30 per 10 minutes). */
   maxUploadsPerIp?: number;
+  /** Bearer token for the operator's full view of GET /v1/log. Unset: only owners can read per-position lines. */
+  operatorToken?: string;
   /** Rate-limit window in seconds (default 600). */
   rateWindowSecs?: number;
 }
@@ -207,6 +210,12 @@ export function checkDelete(account: PublicKey, issued: number, signatureB64: st
   return { ok: true, deleted };
 }
 
+/** Constant-time string compare. */
+function sameSecret(a: string, b: string): boolean {
+  const x = createHash("sha256").update(a).digest(), y = createHash("sha256").update(b).digest();
+  return timingSafeEqual(x, y);
+}
+
 function parseKey(s: string): PublicKey | undefined {
   if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) return undefined;
   try {
@@ -283,7 +292,18 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
         const since = Number(q.get("since") ?? 0), limit = Number(q.get("limit") ?? MAX_LOG_PAGE);
         const account = q.get("account") ?? undefined;
         if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit) || (account !== undefined && !parseKey(account))) return send(res, 400, { error: "query" });
-        return send(res, 200, d.refreshLog.page(since, limit, account));
+        // Per-position lines carry exact times of a trader's device: the operator (bearer token) or the position's owner (signature) only.
+        const tok = d.config.operatorToken, auth = header(req, "authorization");
+        if (tok && auth !== undefined && sameSecret(auth, `Bearer ${tok}`)) return send(res, 200, d.refreshLog.page(since, limit, account));
+        if (account !== undefined) {
+          const key = parseKey(account)!;
+          const stored = d.store.get(key);
+          const issued = parseIssued(header(req, "x-ringside-issued"));
+          const msg = logReadMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: stored?.ladder.watchtower ?? d.config.watchtower, account: key }, issued);
+          if (!stored || !messageFresh(issued, d.now()) || !signedBy(stored.ladder.owner, msg, header(req, "x-ringside-signature"))) return send(res, 401, { error: "auth" });
+          return send(res, 200, d.refreshLog.page(since, limit, account));
+        }
+        return send(res, 200, d.refreshLog.aggregate());
       }
       if (req.method === "POST" && url === "/v1/ladder") {
         if (serial.pending > MAX_QUEUED_UPLOADS) return send(res, 503, { error: "busy" });

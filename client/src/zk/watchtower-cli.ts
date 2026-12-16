@@ -13,7 +13,8 @@
  * /app/zk/refresh_vkey.json); ZK_WATCHTOWER_CLUSTER (default devnet); ZK_WATCHTOWER_MAX_PER_OWNER / ZK_WATCHTOWER_MAX_TOTAL (20 / 2000);
  * ZK_WATCHTOWER_MAX_SENDS (refreshes per pass, 20); ZK_WATCHTOWER_HEALTH_PORT (GET /health, default 8794); ZK_WATCHTOWER_WEBHOOK, else
  * ALERT_WEBHOOK_URL (operator alerts).
- * The public refresh log (GET /v1/log) is kept in memory and appended to refresh-log.jsonl in the data folder.
+ * ZK_WATCHTOWER_OPERATOR_TOKEN (optional) is the bearer token for the full GET /v1/log; the public gets hourly counts only.
+ * The refresh log (GET /v1/log) is kept in memory and appended to refresh-log.jsonl in the data folder.
  * Logs short ids only. Neither the key's path nor its bytes nor any proof are logged.
  */
 import { existsSync, readFileSync } from "node:fs";
@@ -97,7 +98,7 @@ async function main() {
   const monitor = new Monitor(process.env.ZK_WATCHTOWER_WEBHOOK?.trim() || process.env.ALERT_WEBHOOK_URL, fetch, "ringside watchtower");
   monitor.serve(healthPort, Math.max(60_000, interval * 6_000));
   const api = createServer(watchtowerHandler({
-    config: { cluster, programId, watchtower: signer.publicKey, pool, maxPerOwner, maxTotal },
+    config: { cluster, programId, watchtower: signer.publicKey, pool, maxPerOwner, maxTotal, operatorToken: process.env.ZK_WATCHTOWER_OPERATOR_TOKEN?.trim() || undefined },
     store, refreshLog, chain: uploadChain(conn, program), verify: refreshVerifier(vkey), now: () => Math.floor(Date.now() / 1000),
   }));
   api.listen(port, "0.0.0.0");

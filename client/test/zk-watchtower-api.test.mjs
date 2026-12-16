@@ -446,3 +446,40 @@ test("OC-09: verification stays bounded over HTTP: the queue turns excess upload
     s2.close();
   }
 });
+
+test("OC-13: /v1/log gives the public only hourly counts, and per-position lines need the owner's signature or the operator token", async () => {
+  const { logReadMessage } = await import("../dist/zk/ladder.js");
+  const log = new RefreshLog({ now: () => NOW + 1234 });
+  const d = { ...deps({ config: { operatorToken: "s3cret-token" } }), refreshLog: log };
+  const server = http.createServer(watchtowerHandler(d));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const l = ladder();
+    const u = upload(l);
+    assert.equal((await run(l, d, u)).ok, true);
+    log.add("refresh", ACCOUNT, WT, { seq: 1n, range: 5, signature: "sig" });
+    // Public: aggregate only. No account, key, signature or exact time anywhere in the body.
+    const pub = await (await fetch(`${base}/v1/log`)).text();
+    assert.deepEqual(JSON.parse(pub), { buckets: [{ at: Math.floor((NOW + 1234) / 3600) * 3600, upload: 1, refresh: 1 }] });
+    for (const needle of [ACCOUNT.toBase58(), WT.toBase58(), "sig", String(NOW + 1234)]) assert.equal(pub.includes(needle), false, needle);
+    // Public per-account: refused.
+    assert.equal((await fetch(`${base}/v1/log?account=${ACCOUNT.toBase58()}`)).status, 401);
+    assert.equal((await fetch(`${base}/v1/log?account=${ACCOUNT.toBase58()}`, { headers: { authorization: "Bearer wrong" } })).status, 401);
+    // Owner: signed, fresh, for their own position.
+    const msg = (issued, kp = WT) => logReadMessage({ cluster: "devnet", programId: PROGRAM, watchtower: kp, account: ACCOUNT }, issued);
+    const own = await fetch(`${base}/v1/log?account=${ACCOUNT.toBase58()}`, { headers: { "x-ringside-issued": String(NOW), "x-ringside-signature": sign(msg(NOW)) } });
+    assert.equal(own.status, 200);
+    assert.deepEqual((await own.json()).lines.map((x) => [x.kind, x.at]), [["upload", NOW + 1234], ["refresh", NOW + 1234]]);
+    const bad = await fetch(`${base}/v1/log?account=${ACCOUNT.toBase58()}`, { headers: { "x-ringside-issued": String(NOW), "x-ringside-signature": sign(msg(NOW), Keypair.generate()) } });
+    assert.equal(bad.status, 401, "another wallet's signature");
+    const stale = await fetch(`${base}/v1/log?account=${ACCOUNT.toBase58()}`, { headers: { "x-ringside-issued": String(NOW - 601), "x-ringside-signature": sign(msg(NOW - 601)) } });
+    assert.equal(stale.status, 401);
+    // Operator: everything with exact times.
+    const op = await (await fetch(`${base}/v1/log`, { headers: { authorization: "Bearer s3cret-token" } })).json();
+    assert.deepEqual(op.lines.map((x) => x.kind), ["upload", "refresh"]);
+    assert.ok(op.lines.every((x) => x.at === NOW + 1234));
+  } finally {
+    server.close();
+  }
+});
