@@ -304,14 +304,33 @@ export interface SpentStore {
 /** Small keyed records that outlive a request (an unconfirmed settle's signature, for re-polling). */
 export interface PendingStore {
   put(key: string, value: string, ttlSeconds: number): Promise<void>;
+  /** Stores only if the key is absent (atomic: SET NX). True if this call stored it. */
+  add(key: string, value: string, ttlSeconds: number): Promise<boolean>;
   get(key: string): Promise<string | null>;
   del(key: string): Promise<void>;
 }
 
 export class MemoryPending implements PendingStore {
   private m = new Map<string, { v: string; until: number }>();
+  private lastSweep = Date.now();
+  /** `maxEntries` bounds memory: past it the oldest entry goes. Expired entries are swept about once a minute. */
+  constructor(private maxEntries = 100_000) {}
+  private sweep(now: number) {
+    if (now - this.lastSweep >= 60_000) {
+      this.lastSweep = now;
+      for (const [k, e] of this.m) if (e.until <= now) this.m.delete(k);
+    }
+    while (this.m.size >= this.maxEntries) this.m.delete(this.m.keys().next().value as string);
+  }
   async put(key: string, value: string, ttlSeconds: number) {
+    this.sweep(Date.now());
+    this.m.delete(key);
     this.m.set(key, { v: value, until: Date.now() + Math.max(1, ttlSeconds) * 1000 });
+  }
+  async add(key: string, value: string, ttlSeconds: number) {
+    if ((await this.get(key)) !== null) return false;
+    await this.put(key, value, ttlSeconds);
+    return true;
   }
   async get(key: string) {
     const e = this.m.get(key);
@@ -327,10 +346,53 @@ export class MemoryPending implements PendingStore {
   }
 }
 
+/** One JSON file (mode 600), rewritten atomically: survives a restart of a single instance. */
+export class FilePending implements PendingStore {
+  constructor(private path: string) {}
+  private load(): Record<string, { v: string; until: number }> {
+    try {
+      return JSON.parse(readFileSync(this.path, "utf8"));
+    } catch {
+      return {};
+    }
+  }
+  private save(d: Record<string, { v: string; until: number }>) {
+    const now = Date.now();
+    for (const k of Object.keys(d)) if (d[k].until <= now) delete d[k];
+    const tmp = `${this.path}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(d), { mode: 0o600 });
+    renameSync(tmp, this.path);
+  }
+  async put(key: string, value: string, ttlSeconds: number) {
+    const d = this.load();
+    d[key] = { v: value, until: Date.now() + Math.max(1, ttlSeconds) * 1000 };
+    this.save(d);
+  }
+  async add(key: string, value: string, ttlSeconds: number) {
+    const d = this.load();
+    if (d[key] && d[key].until > Date.now()) return false;
+    d[key] = { v: value, until: Date.now() + Math.max(1, ttlSeconds) * 1000 };
+    this.save(d);
+    return true;
+  }
+  async get(key: string) {
+    const e = this.load()[key];
+    return e && e.until > Date.now() ? e.v : null;
+  }
+  async del(key: string) {
+    const d = this.load();
+    delete d[key];
+    this.save(d);
+  }
+}
+
 export class RedisPending implements PendingStore {
   constructor(private redis: RedisLike, private prefix = "ringside:pending:") {}
   async put(key: string, value: string, ttlSeconds: number) {
     await this.redis.call("SET", this.prefix + key, value, "EX", Math.max(1, Math.ceil(ttlSeconds)));
+  }
+  async add(key: string, value: string, ttlSeconds: number) {
+    return (await this.redis.call("SET", this.prefix + key, value, "NX", "EX", Math.max(1, Math.ceil(ttlSeconds)))) === "OK";
   }
   async get(key: string) {
     const r = await this.redis.call("GET", this.prefix + key);
