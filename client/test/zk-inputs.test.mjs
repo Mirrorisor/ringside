@@ -6,7 +6,7 @@ import { Keypair, PublicKey, ComputeBudgetProgram } from "@solana/web3.js";
 import * as snarkjs from "snarkjs";
 import { openWitness, refreshWitness, settleWitness } from "../dist/zk/inputs.js";
 import { prove, terminateProver } from "../dist/zk/prove.js";
-import { zkProgram, requestOpenIx, fillOpenIx, withdrawClaimIx, initMarketExtIx, setMarkIx, lpWithdrawIx, repayInsuranceIx, proposeInsuranceSweepIx, cancelInsuranceSweepIx, executeInsuranceSweepIx, settleIx, refreshIx, setRefresherIx, clearRefresherIx, refreshDelegatedIx, refresherPda, marketPda, marketExtPda, claimPda, accountPda, vaultPda } from "../dist/zk/program.js";
+import { zkProgram, requestOpenIx, fillOpenIx, resolveStuckOpenIx, withdrawClaimIx, initMarketExtIx, setMarkIx, lpWithdrawIx, repayInsuranceIx, proposeInsuranceSweepIx, cancelInsuranceSweepIx, executeInsuranceSweepIx, settleIx, refreshIx, setRefresherIx, clearRefresherIx, refreshDelegatedIx, refresherPda, marketPda, marketExtPda, claimPda, accountPda, vaultPda } from "../dist/zk/program.js";
 import { splitKey } from "../../zk/spec/encode.mjs";
 
 const fx = (n) => JSON.parse(readFileSync(new URL(`../../tests/fixtures/zk/${n}.json`, import.meta.url)));
@@ -182,10 +182,18 @@ test("fillOpenIx and withdrawClaimIx account metas match the program's order, wi
   const claim = claimPda(programId, market, owner);
   const [fill] = await fillOpenIx(program, { owner, marketId: 1, accountId: B(m.accountId), filler, usdcMint, ownerUsdc });
   const fo = idl.instructions.find((i) => i.name === "fill_open");
-  assert.deepEqual(fo.accounts.map((a) => a.name), ["filler", "market", "account", "vault", "usdc_mint", "owner_usdc", "claim", "token_program", "system_program"]);
+  assert.deepEqual(fo.accounts.map((a) => a.name), ["filler", "market", "account", "vault", "ext", "usdc_mint", "owner_usdc", "claim", "token_program", "system_program"]);
   assert.deepEqual(fill.keys.map((k) => [k.isSigner, k.isWritable]), fo.accounts.map((a) => [!!a.signer, !!a.writable]));
-  assert.deepEqual(fill.keys.map((k) => k.pubkey.toBase58()).slice(0, 7),
-    [filler, market, pk(m.keys.account), vaultPda(programId, market), usdcMint, ownerUsdc, claim].map((x) => x.toBase58()));
+  assert.deepEqual(fill.keys.map((k) => k.pubkey.toBase58()).slice(0, 8),
+    [filler, market, pk(m.keys.account), vaultPda(programId, market), marketExtPda(programId, market), usdcMint, ownerUsdc, claim].map((x) => x.toBase58()));
+  // OC-07: the authority's backstop takes the same refund accounts, with the authority as signer.
+  const authority = Keypair.generate().publicKey;
+  const [rs] = await resolveStuckOpenIx(program, { owner, marketId: 1, accountId: B(m.accountId), authority, usdcMint, ownerUsdc });
+  const ro = idl.instructions.find((i) => i.name === "resolve_stuck_open");
+  assert.deepEqual(ro.accounts.map((a) => a.name), ["authority", "market", "account", "vault", "ext", "usdc_mint", "owner_usdc", "claim", "token_program", "system_program"]);
+  assert.deepEqual(rs.keys.map((k) => [k.isSigner, k.isWritable]), ro.accounts.map((a) => [!!a.signer, !!a.writable]));
+  assert.deepEqual(rs.keys.slice(0, 8).map((k) => k.pubkey.toBase58()),
+    [authority, market, pk(m.keys.account), vaultPda(programId, market), marketExtPda(programId, market), usdcMint, ownerUsdc, claim].map((x) => x.toBase58()));
   const [wd] = await withdrawClaimIx(program, { owner, marketId: 1, dest });
   const wo = idl.instructions.find((i) => i.name === "withdraw_claim");
   assert.deepEqual(wo.accounts.map((a) => a.name), ["owner", "market", "claim", "dest", "token_program"]);

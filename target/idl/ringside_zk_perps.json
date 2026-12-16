@@ -474,13 +474,16 @@
     {
       "name": "fill_open",
       "docs": [
-        "Permissionless, inside the fill window `[request + fill_delay, request + fill_delay + open_window]`.",
-        "Opens at the current mark if it is inside the proven band and range and the parameters are",
-        "unchanged; otherwise refunds the full escrow and marks `Done`. After the window (with a usable",
-        "price) the position is not opened: the collateral is refunded and the open fee goes to insurance,",
-        "so a request is not a free option on the entry time. A stale, not-newer or (on Pyth) unusable price",
-        "returns the full tier once the stale deadline passes. A refund goes to the owner's token account if it can take it and",
-        "otherwise to their claim account (ZKP-04); the filler pays the rent of a claim account the first time."
+        "Permissionless, from `request_slot + fill_delay_slots` on (OC-07). Each request has one fill price, fixed by the price source's own",
+        "history: on Authority markets the first mark posted after the request (the mark ring), on Pyth the first update of the feed",
+        "published after `max(P0, closed_ts)` (ZKP-06), passed in `rem[0]` from any receiver account. So the outcome is the same whoever",
+        "calls and whenever:",
+        "- no fill price in the window (none, or Pyth published more than `PYTH_TARGET_MAX_SECS` after the request), an unusable one, one",
+        "outside the proven band or range, or changed parameters: the full tier (open fee included) is refunded and the account is Done;",
+        "- otherwise the position opens at the fill price. Executed after the window it opens and its close is requested at once (the",
+        "late path), so letting a request lapse is never a way out of an open.",
+        "A refund goes to the owner's token account if it can take it and otherwise to their claim account (ZKP-04); the filler pays the",
+        "rent of a claim account the first time. PerpsMarket markets (none can be created, ZKP-01) keep the legacy current-mark rule."
       ],
       "discriminator": [
         164,
@@ -577,6 +580,33 @@
                   97,
                   117,
                   108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "ext",
+          "docs": [
+            "The market's extension: the mark ring a fill price on an Authority market is read from (OC-07)."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  107,
+                  116,
+                  101,
+                  120,
                   116
                 ]
               },
@@ -2324,6 +2354,192 @@
       ]
     },
     {
+      "name": "resolve_stuck_open",
+      "docs": [
+        "Authority only (OC-07 backstop): refunds a pending open in full once `STUCK_OPEN_SLOTS` have passed after its open window. This is",
+        "the way out when the fill price can no longer be shown on chain (the mark ring wrapped, a legacy request, lost Pyth evidence), so no",
+        "request stays liable forever (ZKP-04). It can only refund, and only the LP side can call it, so it is no option for the trader."
+      ],
+      "discriminator": [
+        213,
+        51,
+        145,
+        190,
+        180,
+        159,
+        12,
+        176
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "docs": [
+            "The market authority. Pays the rent of the owner's claim account if the refund has to create it."
+          ],
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "market"
+          ]
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "ext",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  107,
+                  116,
+                  101,
+                  120,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "usdc_mint"
+        },
+        {
+          "name": "owner_usdc",
+          "writable": true
+        },
+        {
+          "name": "claim",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  99,
+                  108,
+                  97,
+                  105,
+                  109
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "set_keyring_secrets",
       "docs": [
         "Owner only: replaces the sealed secrets (a new root secret, or dropping the previous one), under the",
@@ -3094,6 +3310,19 @@
       ]
     },
     {
+      "name": "OpenResolved",
+      "discriminator": [
+        234,
+        72,
+        63,
+        207,
+        97,
+        11,
+        56,
+        245
+      ]
+    },
+    {
       "name": "PrivateOk",
       "discriminator": [
         97,
@@ -3337,6 +3566,21 @@
       "code": 6045,
       "name": "NothingToClaim",
       "msg": "the claim balance is zero"
+    },
+    {
+      "code": 6046,
+      "name": "NotFillTarget",
+      "msg": "this price update is not the request's fill price (the first update after the request)"
+    },
+    {
+      "code": 6047,
+      "name": "MarkHistoryWrapped",
+      "msg": "the request's fill price is no longer in the market's mark history"
+    },
+    {
+      "code": 6048,
+      "name": "OpenNotStuck",
+      "msg": "the open request is not stuck long enough for the authority to refund it"
     }
   ],
   "types": [
@@ -3556,6 +3800,53 @@
               "Slots after the earliest fill slot during which a pending open can still be filled."
             ],
             "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OpenOutcome",
+      "docs": [
+        "How a pending open ended (OC-07)."
+      ],
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "Open"
+          },
+          {
+            "name": "LateOpen"
+          },
+          {
+            "name": "Refund"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OpenResolved",
+      "docs": [
+        "Emitted when a pending open ends (`fill_open`, `resolve_stuck_open`). `entry_q64` is 0 for a refund."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "account",
+            "type": "pubkey"
+          },
+          {
+            "name": "outcome",
+            "type": {
+              "defined": {
+                "name": "OpenOutcome"
+              }
+            }
+          },
+          {
+            "name": "entry_q64",
+            "type": "u128"
           }
         ]
       }

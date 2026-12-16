@@ -393,6 +393,12 @@ pub enum ZkError {
     SweepAboveCap,
     #[msg("the claim balance is zero")]
     NothingToClaim,
+    #[msg("this price update is not the request's fill price (the first update after the request)")]
+    NotFillTarget,
+    #[msg("the request's fill price is no longer in the market's mark history")]
+    MarkHistoryWrapped,
+    #[msg("the open request is not stuck long enough for the authority to refund it")]
+    OpenNotStuck,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -622,6 +628,127 @@ pub fn fill_mark(market: &ZkMarket, rem: &[AccountInfo], slot: u64, now: i64) ->
         require!(now.saturating_sub(t) <= PYTH_FILL_MAX_AGE_SECS, ZkError::StaleMark);
     }
     Ok(mk)
+}
+
+/// OC-07: a Pyth fill price must be published within this many seconds of the request time (Pyth publishes about every 0.4 s, so a
+/// longer gap means the feed halted). The first update after the request published later than this is a full refund.
+pub const PYTH_TARGET_MAX_SECS: i64 = 60;
+/// OC-07: slots after the open window before the authority may refund a pending open whose fill price can no longer be shown on chain
+/// (`resolve_stuck_open`; about one day).
+pub const STUCK_OPEN_SLOTS: u64 = 216_000;
+
+/// A Full-verified Pyth PriceUpdateV2 as stored, with no age or confidence check (`parse_pyth_update`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PythUpdate {
+    pub price: i64,
+    pub conf: u64,
+    pub exponent: i32,
+    pub publish_time: i64,
+    pub prev_publish_time: i64,
+}
+
+impl PythUpdate {
+    /// The price as Q64 if it is usable: positive, confidence within 2% (`pyth::MAX_CONF_BPS`), and representable below 2^96.
+    pub fn usable_q64(&self) -> Option<u128> {
+        if self.price <= 0 || (self.conf as u128) * 10_000 > (self.price as u128) * pyth::MAX_CONF_BPS {
+            return None;
+        }
+        pyth_q64(self.price, self.exponent)
+    }
+}
+
+/// Parses a PriceUpdateV2 for `feed_id` held by `ai`: any account owned by the Pyth receiver (the pinned shard-0 account, or one a
+/// caller posted a historical update to). Requires the discriminator, Full verification and the feed id; no age check.
+/// Layout as in `pyth::read_price`; `prev_publish_time` is at offset 41 + 60.
+pub fn parse_pyth_update(ai: &AccountInfo, feed_id: &[u8; 32]) -> Result<PythUpdate> {
+    require_keys_eq!(*ai.owner, pyth::RECEIVER, ZkError::BadPriceAccount);
+    let data = ai.try_borrow_data()?;
+    require!(data.len() >= pyth::PRICE_UPDATE_V2_MIN_LEN && data[..8] == pyth::PRICE_UPDATE_V2_DISC, ZkError::BadPriceAccount);
+    require!(data[40] == 1, ZkError::BadPriceAccount);
+    let o = 41;
+    require!(data[o..o + 32] == feed_id[..], ZkError::BadPriceAccount);
+    let u8s = |a: usize| -> [u8; 8] { data[a..a + 8].try_into().unwrap() };
+    Ok(PythUpdate {
+        price: i64::from_le_bytes(u8s(o + 32)),
+        conf: u64::from_le_bytes(u8s(o + 40)),
+        exponent: i32::from_le_bytes(data[o + 48..o + 52].try_into().unwrap()),
+        publish_time: i64::from_le_bytes(u8s(o + 52)),
+        prev_publish_time: i64::from_le_bytes(u8s(o + 60)),
+    })
+}
+
+/// The time a Pyth fill price must be published after (ZKP-06): the later of the publish time the request read (P0, kept in
+/// `close_mark_q64` while pending; 0 if unknown) and the validator time of the request (`closed_ts` while pending).
+pub fn request_time(a: &ZkAccount) -> i64 {
+    (a.close_mark_q64.min(i64::MAX as u128) as i64).max(a.closed_ts)
+}
+
+/// What a pending open resolves to (OC-07): open at the fill price, or a full refund.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenTarget {
+    /// The fill price (Q64) and its source time (Pyth publish time; 0 for Authority).
+    Price(u128, i64),
+    Refund,
+}
+
+/// Authority: the fill price is the first mark-ring entry with `slot > request_slot`. See `resolve_open_target`.
+pub fn authority_open_target(ext: &ZkMarketExt, request_slot: u64, window_end: u64, slot: u64) -> Result<OpenTarget> {
+    // Legacy: the ring may lack the postings between the request and the extension's creation, and a refund-only outcome is no option.
+    if request_slot < ext.init_slot {
+        return Ok(OpenTarget::Refund);
+    }
+    let len = MARK_RING_LEN as u64;
+    let first = ext.mark_seq - ext.mark_seq.min(len);
+    if ext.mark_seq > len && ext.marks[(first % len) as usize].slot > request_slot {
+        return err!(ZkError::MarkHistoryWrapped);
+    }
+    let found = (first..ext.mark_seq).map(|i| ext.marks[(i % len) as usize]).find(|e| e.slot > request_slot);
+    match found {
+        Some(e) if e.slot <= window_end => Ok(OpenTarget::Price(e.q64, 0)),
+        Some(_) => Ok(OpenTarget::Refund),
+        None if slot > window_end => Ok(OpenTarget::Refund),
+        None => err!(ZkError::PriceNotNewer),
+    }
+}
+
+/// Pyth: the fill price is the unique update `u` of the feed with `u.prev_publish_time <= t_req < u.publish_time`, read from any
+/// receiver account (`pinned`: it is the feed's shard-0 account). See `resolve_open_target`.
+pub fn pyth_open_target(u: &PythUpdate, pinned: bool, t_req: i64, stale_deadline_passed: bool) -> Result<OpenTarget> {
+    if u.prev_publish_time <= t_req && t_req < u.publish_time {
+        if u.publish_time > t_req.saturating_add(PYTH_TARGET_MAX_SECS) {
+            return Ok(OpenTarget::Refund);
+        }
+        return Ok(match u.usable_q64() {
+            Some(q) => OpenTarget::Price(q, u.publish_time),
+            None => OpenTarget::Refund,
+        });
+    }
+    if u.publish_time <= t_req {
+        // The feed has not moved since the request: wait, until the stale deadline shows the source dead.
+        if pinned && stale_deadline_passed {
+            return Ok(OpenTarget::Refund);
+        }
+        return err!(ZkError::PriceNotNewer);
+    }
+    err!(ZkError::NotFillTarget)
+}
+
+/// OC-07: the deterministic outcome of a pending open, the same for every caller and every slot `>= earliest`. Authority markets read
+/// the mark ring; Pyth markets read the update in `rem[0]`. PerpsMarket markets keep the legacy rule (the caller handles them).
+pub fn resolve_open_target(m: &ZkMarket, ext: &ZkMarketExt, a: &ZkAccount, rem: &[AccountInfo], slot: u64) -> Result<OpenTarget> {
+    let earliest = a.request_slot.saturating_add(m.fill_delay_slots);
+    let window_end = earliest.saturating_add(m.open_window_slots);
+    match m.price_source {
+        PriceSource::Authority => authority_open_target(ext, a.request_slot, window_end, slot),
+        PriceSource::Pyth(feed_id) => {
+            let ai = rem.first().ok_or(ZkError::BadPriceAccount)?;
+            let u = parse_pyth_update(ai, &feed_id)?;
+            let pinned = ai.key() == pyth::feed_account(0, &feed_id);
+            let deadline = earliest.saturating_add(m.max_mark_age_slots.saturating_mul(4));
+            pyth_open_target(&u, pinned, request_time(a), slot >= deadline)
+        }
+        PriceSource::PerpsMarket(_) => err!(ZkError::PriceSourceDisabled),
+    }
 }
 
 /// Whether `price` sits inside the market's band around `anchor`: `[anchor*(1e4-b)/1e4, anchor*(1e4+b)/1e4]`, floored as `band_near`
@@ -1388,5 +1515,89 @@ mod tests {
             m.band_bps = 100;
             check_fill_price(&m, &[], 1u128 << 64, 10_000, 0).unwrap();
         }
+    }
+    fn target_code(r: Result<OpenTarget>) -> std::result::Result<OpenTarget, u32> {
+        r.map_err(zk_code)
+    }
+
+    /// OC-07, Authority: the fill price is the first ring entry after the request. These vectors are mirrored by the client's
+    /// filltarget tests.
+    #[test]
+    fn authority_open_target_is_the_first_ring_entry_after_the_request() {
+        let mut e = ext();
+        e.init_slot = 100;
+        let (req, end) = (200u64, 510u64);
+        // Nothing posted yet: wait inside the window, refund after it.
+        assert_eq!(target_code(authority_open_target(&e, req, end, 300)), Err(zk_err(ZkError::PriceNotNewer)));
+        assert_eq!(target_code(authority_open_target(&e, req, end, 511)), Ok(OpenTarget::Refund));
+        e.push_mark(150, 7);
+        e.push_mark(200, 8); // the request's own slot is not after it
+        assert_eq!(target_code(authority_open_target(&e, req, end, 300)), Err(zk_err(ZkError::PriceNotNewer)));
+        e.push_mark(205, 9);
+        e.push_mark(260, 10);
+        assert_eq!(target_code(authority_open_target(&e, req, end, 300)), Ok(OpenTarget::Price(9, 0)));
+        assert_eq!(target_code(authority_open_target(&e, req, end, 9_999)), Ok(OpenTarget::Price(9, 0)), "the same later");
+        // First entry after the window: refund.
+        let mut late = ext();
+        late.init_slot = 100;
+        late.push_mark(511, 9);
+        assert_eq!(target_code(authority_open_target(&late, req, end, 600)), Ok(OpenTarget::Refund));
+        late.init_slot = 201;
+        assert_eq!(target_code(authority_open_target(&late, req, end, 600)), Ok(OpenTarget::Refund), "legacy request");
+        // Wrapped: 65 entries after the request, the target may be gone.
+        let mut w = ext();
+        w.init_slot = 100;
+        for i in 1..=65u64 {
+            w.push_mark(req + i, i as u128);
+        }
+        assert_eq!(target_code(authority_open_target(&w, req, end, 300)), Err(zk_err(ZkError::MarkHistoryWrapped)));
+        // Wrapped, but the oldest retained entry is not after the request: the target is still there.
+        let mut k = ext();
+        k.init_slot = 100;
+        for i in 0..70u64 {
+            k.push_mark(req - 10 + i, i as u128);
+        }
+        assert_eq!(target_code(authority_open_target(&k, req, end, 300)), Ok(OpenTarget::Price(11, 0)));
+    }
+
+    fn upd(publish_time: i64, prev_publish_time: i64, conf: u64) -> PythUpdate {
+        PythUpdate { price: 100_000_000, conf, exponent: -8, publish_time, prev_publish_time }
+    }
+
+    /// OC-07, Pyth: exactly the update with prev <= T_req < publish is the fill price.
+    #[test]
+    fn pyth_open_target_is_the_unique_update_after_the_request() {
+        let t = 1_000;
+        let q = 1u128 << 64;
+        assert_eq!(target_code(pyth_open_target(&upd(1_001, 1_000, 1), false, t, false)), Ok(OpenTarget::Price(q, 1_001)));
+        assert_eq!(target_code(pyth_open_target(&upd(1_005, 990, 1), true, t, false)), Ok(OpenTarget::Price(q, 1_005)));
+        assert_eq!(target_code(pyth_open_target(&upd(1_060, 1_000, 1), false, t, false)), Ok(OpenTarget::Price(q, 1_060)), "60 s is in time");
+        assert_eq!(target_code(pyth_open_target(&upd(1_061, 1_000, 1), false, t, false)), Ok(OpenTarget::Refund), "61 s is not");
+        assert_eq!(target_code(pyth_open_target(&upd(1_001, 1_000, 3_000_000), false, t, false)), Ok(OpenTarget::Refund), "3% conf");
+        let mut neg = upd(1_001, 1_000, 1);
+        neg.price = -1;
+        assert_eq!(target_code(pyth_open_target(&neg, false, t, false)), Ok(OpenTarget::Refund));
+        // A later link of the chain, or one at the request's own second.
+        assert_eq!(target_code(pyth_open_target(&upd(1_002, 1_001, 1), true, t, true)), Err(zk_err(ZkError::NotFillTarget)));
+        assert_eq!(target_code(pyth_open_target(&upd(1_000, 999, 1), false, t, true)), Err(zk_err(ZkError::PriceNotNewer)));
+        // The feed never moved: only the pinned account past the stale deadline proves it.
+        assert_eq!(target_code(pyth_open_target(&upd(1_000, 999, 1), true, t, false)), Err(zk_err(ZkError::PriceNotNewer)));
+        assert_eq!(target_code(pyth_open_target(&upd(1_000, 999, 1), true, t, true)), Ok(OpenTarget::Refund));
+    }
+
+    #[test]
+    fn request_time_is_the_later_of_p0_and_the_validator_time() {
+        let mut a = ZkAccount::try_deserialize(&mut &{
+            let mut d = ZkAccount::DISCRIMINATOR.to_vec();
+            d.extend(vec![0u8; ZkAccount::INIT_SPACE]);
+            d
+        }[..])
+        .unwrap_or_else(|_| panic!("zeroed account"));
+        a.closed_ts = 100;
+        assert_eq!(request_time(&a), 100, "legacy P0 = 0");
+        a.close_mark_q64 = 120;
+        assert_eq!(request_time(&a), 120);
+        a.close_mark_q64 = 90;
+        assert_eq!(request_time(&a), 100);
     }
 }

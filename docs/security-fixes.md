@@ -234,3 +234,21 @@ The comment said 349/365; the code reads the token 0 halves at 341/357 (349/365 
 **Errors.** `PayoutAboveCap` and `FundingNearLimit` are appended to `ZkError` after `StaleAnchor`. Match them by name, not by number.
 
 **Tests.** Unit: `validate_params_bounds_rate_by_fifty_years`, `accrue_funding_saturates_at_the_index_limit`. Integration, in `tests/tests/zk_funding_limit.rs`: `fz4_saturated_index_keeps_close_forfeit_and_set_params_alive` and `request_open_refused_near_the_funding_limit`.
+
+## OC-07 (low) and ZKP-06 (low): the fill of a private open depended on who filled it and when
+
+**What.** `fill_open` opened at whatever mark was current when someone called it inside the open window, so the caller chose among the prices of the window, and a request nobody filled lost its open fee at expiry. On Pyth markets, "a price published after the request" compared Pyth's publish time with the validator clock.
+
+**Fix.**
+- Each pending open has one fill price, fixed by the price source's own history. On Authority markets it is the first mark-ring entry (`ZkMarketExt`) posted after the request slot. On Pyth markets it is the unique update of the feed with `prev_publish_time <= T_req < publish_time`, read from any account owned by the Pyth receiver (a filler may post the historical update). `T_req = max(P0, closed_ts)`, where P0 is the publish time of the price the request read (ZKP-06).
+- Outcome: no fill price in the window (Authority: none before `window_end`; Pyth: published more than `PYTH_TARGET_MAX_SECS` = 60 s after `T_req`), an unusable price, a price outside the proven band or range, or changed parameters refund the whole tier, open fee included. Otherwise the position opens at the fill price. Executed after the window it opens and its close is requested in the same instruction (the late path), so not filling is never a way back to the tier.
+- `fill_close` uses the same `T_req` rule for its "newer price" check. Close fills are otherwise unchanged in this release.
+- `resolve_stuck_open` (authority only, new): after `STUCK_OPEN_SLOTS` (about a day) past the window it refunds a pending open in full. It is the way out when the fill price can no longer be shown on chain (the 64-entry ring wrapped, a request older than the market's extension, lost Pyth evidence).
+- An `OpenResolved` event records each outcome (Open, LateOpen, Refund).
+- PerpsMarket markets, which can no longer be created, keep the old rule.
+
+**Account reuse, no layout change.** While an account is pending, `close_mark_q64` holds P0 (0 if unknown or not Pyth). The open zeroes it, and every refund leaves it 0. `fill_open` also takes `ext` now.
+
+**Errors.** `NotFillTarget`, `MarkHistoryWrapped` and `OpenNotStuck` are appended after `NothingToClaim`. `PriceNotNewer` also means "the fill price has not been published yet". Match by name.
+
+**Tests.** Unit: `authority_open_target_is_the_first_ring_entry_after_the_request`, `pyth_open_target_is_the_unique_update_after_the_request`, `request_time_is_the_later_of_p0_and_the_validator_time`. Integration: `tests/tests/zk_fill_target.rs` (first mark wins, refunds carry the fee, late path, legacy refund, ring wrap and the backstop, outcome independent of slot and caller) and the Pyth cases in `tests/tests/zk_pyth.rs` (P0 stored, chain rule, ZKP-06 clock lag for opens and closes, 60 s rule, unusable fill price, dead source, late path).
