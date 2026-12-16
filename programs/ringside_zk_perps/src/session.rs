@@ -12,13 +12,22 @@
 //!   owner who set `manage_all` at `create_session` lets the key act on positions the owner opened directly or
 //!   another session opened (still inside the listed markets and the tier cap). A settlement pays only into the
 //!   owner's associated token account for the market's mint.
-//! - every instruction the session key signs names the slot the session was created in, so a request signed
+//! - every instruction that acts on a session names the slot the session was created in, so a request signed
 //!   (for example with a durable nonce) before the session was revoked and re-created cannot land afterwards.
 //!
 //! Every position it opens belongs to the owner (`account.owner == session.owner`), so fills, refunds,
 //! forfeits and settlements behave exactly as for a position the owner opened, and refunds go to the owner.
 //! The session key can never withdraw LP capital, close accounts, set a refresh delegate or touch the keyring:
 //! those instructions take the owner as a signer, and the session key is never the owner.
+//!
+//! Which session opened a position is recorded in a 40-byte tail after the `ZkAccount` fields (the session PDA,
+//! then its `created_slot`), written only on accounts `request_open_session` creates. The `ZkAccount` layout is
+//! unchanged, so accounts that exist before an upgrade stay readable; they have no tail and count as opened by
+//! no session. A session of a later grant of the same key (another `created_slot`) never matches an earlier tail.
+//!
+//! Upgrade note: sessions created by an older build have no `manage_all` or `created_slot` fields and do not
+//! deserialize under this one. Any cluster holding old-layout sessions must have them all revoked (old build)
+//! before the upgrade.
 //!
 //! `revoke_session` (owner or session key) returns whatever is left of the float and all rent to the owner.
 //! An expired session can do nothing but be revoked. A leaked session key can spend the float on positions
@@ -62,6 +71,24 @@ pub struct ZkSession {
     pub created_slot: u64,
 }
 
+/// Bytes after a `ZkAccount`'s fields on an account a session opened: session PDA (32) then its `created_slot` (8).
+pub const OPENER_TAIL_LEN: usize = 40;
+
+/// Who opened a position: the session PDA and the slot that session was created in.
+pub type Opener = (Pubkey, u64);
+
+/// Reads the opener tail from an account's raw data (with its 8-byte discriminator). Accounts without the tail
+/// (owner-opened, or created before the tail existed) have no opener.
+pub fn read_opener(data: &[u8]) -> Option<Opener> {
+    let at = 8 + crate::ZkAccount::INIT_SPACE;
+    let tail = data.get(at..at + OPENER_TAIL_LEN)?;
+    let key = Pubkey::new_from_array(tail[..32].try_into().ok()?);
+    if key == Pubkey::default() {
+        return None;
+    }
+    Some((key, u64::from_le_bytes(tail[32..].try_into().ok()?)))
+}
+
 /// Checks the terms the owner asks for in `create_session`.
 pub fn check_session_terms(
     owner: &Pubkey,
@@ -100,10 +127,10 @@ impl ZkSession {
 
     /// Checks that this session (the PDA `me`) may act on `a`: the position is inside the listed markets and
     /// the tier cap, and the session opened it unless the owner allowed `manage_all`.
-    pub fn check_manage(&self, me: &Pubkey, a: &crate::ZkAccount) -> Result<()> {
+    pub fn check_manage(&self, me: &Pubkey, a: &crate::ZkAccount, opener: Option<Opener>) -> Result<()> {
         require!(self.markets.contains(&a.market), ZkError::SessionMarketNotListed);
         require!(a.tier_index <= self.max_tier_index, ZkError::SessionTierTooHigh);
-        require!(self.manage_all || a.opened_by_session == *me, ZkError::SessionNotOpener);
+        require!(self.manage_all || opener == Some((*me, self.created_slot)), ZkError::SessionNotOpener);
         Ok(())
     }
 

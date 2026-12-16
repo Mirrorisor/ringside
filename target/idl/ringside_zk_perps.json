@@ -2512,7 +2512,12 @@
           "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
         }
       ],
-      "args": []
+      "args": [
+        {
+          "name": "session_created_slot",
+          "type": "u64"
+        }
+      ]
     },
     {
       "name": "set_keyring_secrets",
@@ -3516,6 +3521,11 @@
       "code": 6048,
       "name": "SessionStale",
       "msg": "the session was re-created since this request was signed"
+    },
+    {
+      "code": 6049,
+      "name": "SessionTooNew",
+      "msg": "a session cannot be revoked in the slot it was created in"
     }
   ],
   "types": [
@@ -3931,14 +3941,6 @@
           {
             "name": "bump",
             "type": "u8"
-          },
-          {
-            "name": "opened_by_session",
-            "docs": [
-              "The session (its PDA) that opened this account through `request_open_session`; all zeros when the",
-              "owner opened it. A session without `manage_all` may only act on accounts it opened."
-            ],
-            "type": "pubkey"
           }
         ]
       }

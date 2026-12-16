@@ -126,7 +126,11 @@ wallet signing each step (`programs/ringside_zk_perps/src/session.rs`):
   limits). A settlement pays only into the owner's associated token account, and the proof binds that account.
 - Every session instruction also names `session_created_slot`, the slot its session was created in, so a request signed
   before a session was revoked and re-created at the same address cannot land on the new one.
-- `revoke_session` (owner or session key signs, expired or not) returns the rest of the float to a token account the
+- Which session opened a position is kept in a 40-byte tail after the `ZkAccount` fields (session PDA, then its
+  `created_slot`), only on accounts a session opens; the `ZkAccount` layout is unchanged, so accounts from before an
+  upgrade stay readable. Sessions created by an older build do not deserialize under this one: revoke every old-layout
+  session before upgrading a cluster.
+- `revoke_session(session_created_slot)` (owner or session key signs, expired or not, not in the creation slot) returns the rest of the float to a token account the
   owner owns, and all rent to the owner.
 
 Every position a session opens belongs to the owner, so fills, refunds, forfeits and claims work as for any other

@@ -561,10 +561,13 @@ pub mod ringside_zk_perps {
     /// The owner or the session key, at any time (expired or not): returns what is left of the float to
     /// `owner_usdc`, and the rent of the float account and the session to the owner. Positions the session
     /// opened stay the owner's.
-    pub fn revoke_session(ctx: Context<RevokeSession>) -> Result<()> {
+    pub fn revoke_session(ctx: Context<RevokeSession>, session_created_slot: u64) -> Result<()> {
         let s = &ctx.accounts.session;
         let signer = ctx.accounts.signer.key();
         require!(signer == s.owner || signer == s.session_key, ZkError::Unauthorized);
+        s.check_created(session_created_slot)?;
+        // A re-created session is always in a strictly later slot, so `created_slot` tells grants apart.
+        require!(Clock::get()?.slot > s.created_slot, ZkError::SessionTooNew);
         let bump = [s.bump];
         let seeds: &[&[u8]] = &[ZK_SESSION_SEED, s.owner.as_ref(), s.session_key.as_ref(), &bump];
         let left = ctx.accounts.float_account.amount;
@@ -625,7 +628,14 @@ pub mod ringside_zk_perps {
         let terms = OpenTerms { account_id, commitment, tier_index, band_lo, band_hi, lo, hi, memo };
         let paid = do_request_open(&mut ctx.accounts.market, &mut ctx.accounts.account, owner, bump, ctx.remaining_accounts, &terms, &proof)?;
         require!(paid == tier, ZkError::BadTier);
-        ctx.accounts.account.opened_by_session = ctx.accounts.session.key();
+        {
+            // Record the opener in the tail (the account was created with room for it, zero-filled).
+            let ai = ctx.accounts.account.to_account_info();
+            let mut data = ai.try_borrow_mut_data()?;
+            let at = 8 + ZkAccount::INIT_SPACE;
+            data[at..at + 32].copy_from_slice(ctx.accounts.session.key().as_ref());
+            data[at + 32..at + OPENER_TAIL_LEN].copy_from_slice(&ctx.accounts.session.created_slot.to_le_bytes());
+        }
         let sb = [session_bump];
         let seeds: &[&[u8]] = &[ZK_SESSION_SEED, owner.as_ref(), session_key.as_ref(), &sb];
         token::transfer(
@@ -968,10 +978,12 @@ pub struct OpenTerms {
 
 /// What every session action on an existing position checks: the session is live and current, and the position
 /// is one it may manage.
-fn check_session_action(session: &Account<ZkSession>, a: &ZkAccount, created_slot: u64) -> Result<()> {
+fn check_session_action(session: &Account<ZkSession>, account: &Account<ZkAccount>, created_slot: u64) -> Result<()> {
     session.check_live(Clock::get()?.slot)?;
     session.check_created(created_slot)?;
-    session.check_manage(&session.key(), a)
+    let ai = account.to_account_info();
+    let opener = read_opener(&ai.try_borrow_data()?);
+    session.check_manage(&session.key(), account, opener)
 }
 
 /// The body of `request_open` and `request_open_session`: checks the request against the market and the
@@ -1261,7 +1273,7 @@ pub struct RequestOpenSession<'info> {
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
     pub market: Box<Account<'info, ZkMarket>>,
     #[account(
-        init, payer = session_key, space = 8 + ZkAccount::INIT_SPACE,
+        init, payer = session_key, space = 8 + ZkAccount::INIT_SPACE + OPENER_TAIL_LEN,
         seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), session.owner.as_ref(), &account_id.to_le_bytes()], bump
     )]
     pub account: Box<Account<'info, ZkAccount>>,

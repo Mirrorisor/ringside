@@ -5,7 +5,7 @@
 mod zk_common;
 use zk_common::*;
 
-use anchor_lang::{AccountDeserialize, InstructionData, ToAccountMetas};
+use anchor_lang::{AccountDeserialize, InstructionData, Space, ToAccountMetas};
 use solana_program_test::BanksClientError;
 use solana_sdk::{
     account::{Account, AccountSharedData},
@@ -19,7 +19,7 @@ use solana_sdk::{
 
 use ringside_zk_perps as zk;
 use zk::testing::TEST_MARK_Q64;
-use zk::{Status, ZkError, ZkProof, ZkSession};
+use zk::{Status, ZkAccount, ZkError, ZkProof, ZkSession};
 
 const HAS_ONE: u32 = anchor_lang::error::ErrorCode::ConstraintHasOne as u32;
 const NOT_INITIALIZED: u32 = anchor_lang::error::ErrorCode::AccountNotInitialized as u32;
@@ -89,7 +89,11 @@ struct Terms {
 }
 
 fn terms(env: &Env) -> Terms {
-    Terms { markets: vec![env.market], max_tier_index: TIER, max_opens: 3, slots: 10_000, float: 2_500 * USDC, manage_all: false }
+    terms_for(env.market)
+}
+
+fn terms_for(market: Pubkey) -> Terms {
+    Terms { markets: vec![market], max_tier_index: TIER, max_opens: 3, slots: 10_000, float: 2_500 * USDC, manage_all: false }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -128,6 +132,16 @@ async fn create(env: &mut Env, t: &Terms) -> Result<Keypair, BanksClientError> {
     let ix = create_ix(o.pubkey(), env.owner_usdc, mint_key(), key.pubkey(), t, expiry);
     env.send(&[ix], &[&o]).await?;
     Ok(key)
+}
+
+/// The opener tail of account `id`, read from its raw data.
+async fn opener(env: &mut Env, id: u64) -> Option<(Pubkey, u64)> {
+    let a = env.ctx.banks_client.get_account(env.account_key(id)).await.unwrap().unwrap();
+    zk::read_opener(&a.data)
+}
+
+async fn account_len(env: &mut Env, id: u64) -> usize {
+    env.ctx.banks_client.get_account(env.account_key(id)).await.unwrap().unwrap().data.len()
 }
 
 /// The slot the session of `owner` and `key` was created in, as the session key would read it.
@@ -235,7 +249,7 @@ async fn settle(env: &mut Env, key: &Keypair, dest: Pubkey) -> Result<(), BanksC
     env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[key]).await
 }
 
-fn revoke_ix(signer: Pubkey, owner: Pubkey, key: Pubkey, owner_usdc: Pubkey) -> Instruction {
+fn revoke_ix_at(signer: Pubkey, owner: Pubkey, key: Pubkey, owner_usdc: Pubkey, created: u64) -> Instruction {
     let session = session_key_of(&owner, &key);
     Instruction {
         program_id: zk::ID,
@@ -248,8 +262,14 @@ fn revoke_ix(signer: Pubkey, owner: Pubkey, key: Pubkey, owner_usdc: Pubkey) -> 
             token_program: spl_token::ID,
         }
         .to_account_metas(None),
-        data: zk::instruction::RevokeSession {}.data(),
+        data: zk::instruction::RevokeSession { session_created_slot: created }.data(),
     }
+}
+
+/// A revoke naming the session's current creation slot; `to` is where the float goes (the owner's wallet by default).
+async fn revoke_now(env: &mut Env, signer: Pubkey, owner: Pubkey, key: Pubkey, to: Option<Pubkey>) -> Instruction {
+    let created = created_slot(env, &owner, &key).await;
+    revoke_ix_at(signer, owner, key, to.unwrap_or(env.owner_usdc), created)
 }
 
 async fn session(env: &mut Env, key: &Keypair) -> Option<ZkSession> {
@@ -394,7 +414,7 @@ async fn an_expired_session_can_only_be_revoked() {
     env.request_close(1, &owner).await.unwrap();
 
     let before = env.token_balance(env.owner_usdc).await;
-    let ix = revoke_ix(key.pubkey(), o, key.pubkey(), env.owner_usdc);
+    let ix = revoke_now(&mut env, key.pubkey(), o, key.pubkey(), None).await;
     env.send(&[ix], &[&key]).await.unwrap();
     assert_eq!(env.token_balance(env.owner_usdc).await, before + 2_500 * USDC - TIER_USDC);
 }
@@ -406,25 +426,26 @@ async fn revoke_returns_the_float_and_rent_to_the_owner() {
     let t = terms(&env);
     let key = create(&mut env, &t).await.unwrap();
     open(&mut env, &key, 1, TIER).await.unwrap();
+    env.warp(1).await;
     let o = env.owner.insecure_clone();
     let session_addr = session_key_of(&o.pubkey(), &key.pubkey());
     let float_addr = float_key_of(&session_addr);
 
     // A stranger cannot revoke.
     let stranger = funded(&mut env).await;
-    let ix = revoke_ix(stranger.pubkey(), o.pubkey(), key.pubkey(), env.owner_usdc);
+    let ix = revoke_now(&mut env, stranger.pubkey(), o.pubkey(), key.pubkey(), None).await;
     assert_eq!(custom_err(env.send(&[ix], &[&stranger]).await.unwrap_err()), code(ZkError::Unauthorized));
     // The session key cannot send the float to its own wallet, or the rent to itself.
     let theirs = wallet(&mut env, key.pubkey(), 0).await;
-    let ix = revoke_ix(key.pubkey(), o.pubkey(), key.pubkey(), theirs);
+    let ix = revoke_now(&mut env, key.pubkey(), o.pubkey(), key.pubkey(), Some(theirs)).await;
     assert_eq!(custom_err(env.send(&[ix], &[&key]).await.unwrap_err()), TOKEN_OWNER);
-    let mut ix = revoke_ix(key.pubkey(), o.pubkey(), key.pubkey(), env.owner_usdc);
+    let mut ix = revoke_now(&mut env, key.pubkey(), o.pubkey(), key.pubkey(), None).await;
     ix.accounts[1].pubkey = key.pubkey();
     assert!([HAS_ONE, SEEDS].contains(&custom_err(env.send(&[ix], &[&key]).await.unwrap_err())));
 
     let usdc = env.token_balance(env.owner_usdc).await;
     let sol = env.ctx.banks_client.get_balance(o.pubkey()).await.unwrap();
-    let ix = revoke_ix(o.pubkey(), o.pubkey(), key.pubkey(), env.owner_usdc);
+    let ix = revoke_now(&mut env, o.pubkey(), o.pubkey(), key.pubkey(), None).await;
     env.send(&[ix], &[&o]).await.unwrap();
     assert_eq!(env.token_balance(env.owner_usdc).await, usdc + 2_500 * USDC - TIER_USDC, "rest of the float back");
     assert!(env.ctx.banks_client.get_balance(o.pubkey()).await.unwrap() > sol, "rent back to the owner");
@@ -603,7 +624,7 @@ async fn a_leaked_key_loses_at_most_the_float_through_open_and_forfeit() {
 
     // The owner revokes and gets the rest back; the owner's own wallet was never touched by the key.
     let o = env.owner.insecure_clone();
-    let ix = revoke_ix(o.pubkey(), o.pubkey(), key.pubkey(), env.owner_usdc);
+    let ix = revoke_now(&mut env, o.pubkey(), o.pubkey(), key.pubkey(), None).await;
     env.send(&[ix], &[&o]).await.unwrap();
     assert_eq!(env.token_balance(env.owner_usdc).await, owner_before + 500 * USDC);
     assert_eq!(env.account(1).await.owner, o.pubkey(), "the forfeited position is still the owner's to claim");
@@ -655,7 +676,7 @@ async fn zkp03_session_cannot_touch_a_position_it_did_not_open_unless_the_owner_
     env.set_mark(TEST_MARK_Q64).await;
     assert_eq!(custom_err(refresh(&mut env, &key).await.unwrap_err()), code(ZkError::SessionNotOpener));
     assert_eq!(env.account(1).await.status, Status::Open);
-    assert_eq!(env.account(1).await.opened_by_session, Pubkey::default());
+    assert_eq!(opener(&mut env, 1).await, None);
 }
 
 #[tokio::test]
@@ -673,7 +694,9 @@ async fn zkp03_a_session_manages_what_it_opened_and_another_session_does_not() {
     let mut env = setup().await;
     let key = session_open_filled(&mut env).await;
     let session = session_key_of(&env.owner.pubkey(), &key.pubkey());
-    assert_eq!(env.account(1).await.opened_by_session, session);
+    let opk = env.owner.pubkey();
+    let created = created_slot(&mut env, &opk, &key.pubkey()).await;
+    assert_eq!(opener(&mut env, 1).await, Some((session, created)));
     // A second session with the same terms (no manage_all) did not open position 1.
     let t = terms(&env);
     let other = create(&mut env, &t).await.unwrap();
@@ -698,7 +721,7 @@ async fn oc19_a_request_signed_before_revoke_and_recreate_is_refused() {
     };
     // The owner revokes, later grants the same key again with manage_all-free terms; the position is the new session's
     // to manage only if it opened it, so make the new session manage_all to isolate the staleness check.
-    let ix = revoke_ix(o.pubkey(), o.pubkey(), key.pubkey(), env.owner_usdc);
+    let ix = revoke_now(&mut env, o.pubkey(), o.pubkey(), key.pubkey(), None).await;
     env.send(&[ix], &[&o]).await.unwrap();
     env.warp(5).await;
     let t = Terms { manage_all: true, ..terms(&env) };
@@ -710,4 +733,217 @@ async fn oc19_a_request_signed_before_revoke_and_recreate_is_refused() {
     assert_eq!(env.account(1).await.status, Status::Open);
     // The same request naming the new creation slot works.
     request_close(&mut env, &key, o.pubkey()).await.unwrap();
+}
+
+// ---- fix round 1 ----
+
+#[tokio::test]
+async fn c1_owner_opened_accounts_keep_the_old_size_and_run_the_whole_lifecycle() {
+    let mut env = setup().await;
+    let m = env.market;
+    let opk = env.owner.pubkey();
+    env.closed_at(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    // An account the owner opened is exactly the pre-upgrade size, with no opener.
+    assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE);
+    assert_eq!(opener(&mut env, 1).await, None);
+    let o = env.owner.insecure_clone();
+    let (p, proof) = settle_fixture("settle_win");
+    let dest = env.owner_usdc;
+    env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), env.settle_ix(1, o.pubkey(), dest, p, proof)], &[&o]).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Done);
+    let ix = env.close_account_ix(1, o.pubkey());
+    env.send(&[ix], &[&o]).await.unwrap();
+    assert!(env.ctx.banks_client.get_account(env.account_key(1)).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn c1_a_session_opened_account_keeps_its_opener_through_the_whole_lifecycle() {
+    let mut env = setup().await;
+    let m = env.market;
+    let opk = env.owner.pubkey();
+    let key = session_open_filled(&mut env).await;
+    let session = session_key_of(&env.owner.pubkey(), &key.pubkey());
+    let created = created_slot(&mut env, &opk, &key.pubkey()).await;
+    let want = Some((session, created));
+    assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE + 40);
+    assert_eq!(opener(&mut env, 1).await, want, "after open and fill");
+    let o = env.owner.pubkey();
+    request_close(&mut env, &key, o).await.unwrap();
+    assert_eq!(opener(&mut env, 1).await, want, "after request_close");
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.fill_close(1).await.unwrap();
+    assert_eq!(opener(&mut env, 1).await, want, "after fill_close");
+    let dest = env.owner_usdc;
+    settle(&mut env, &key, dest).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Done);
+    assert_eq!(opener(&mut env, 1).await, want, "after settle");
+    assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE + 40);
+    // The owner closes it and the rent comes back.
+    let ow = env.owner.insecure_clone();
+    let ix = env.close_account_ix(1, ow.pubkey());
+    env.send(&[ix], &[&ow]).await.unwrap();
+    assert!(env.ctx.banks_client.get_account(env.account_key(1)).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn c1_the_opener_survives_a_refresh() {
+    let mut env = setup().await;
+    let key = session_open_filled(&mut env).await;
+    let before = opener(&mut env, 1).await;
+    assert!(before.is_some());
+    env.advance_clock(600).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    refresh(&mut env, &key).await.unwrap();
+    assert_eq!(env.account(1).await.seq, 2);
+    assert_eq!(opener(&mut env, 1).await, before);
+}
+
+#[tokio::test]
+async fn m1_a_session_cannot_be_revoked_in_the_slot_it_was_created_in() {
+    let mut env = setup().await;
+    let m = env.market;
+    let opk = env.owner.pubkey();
+    env.ready().await;
+    let t = terms_for(m);
+    let key = create(&mut env, &t).await.unwrap();
+    let o = env.owner.insecure_clone();
+    let ix = revoke_now(&mut env, o.pubkey(), o.pubkey(), key.pubkey(), None).await;
+    assert_eq!(custom_err(env.send(&[ix.clone()], &[&o]).await.unwrap_err()), code(ZkError::SessionTooNew));
+    env.warp(1).await;
+    env.send(&[ix], &[&o]).await.unwrap();
+}
+
+#[tokio::test]
+async fn m2_a_stale_revoke_cannot_hit_a_recreated_session() {
+    let mut env = setup().await;
+    let m = env.market;
+    let opk = env.owner.pubkey();
+    env.ready().await;
+    let t = terms_for(m);
+    let key = create(&mut env, &t).await.unwrap();
+    let o = env.owner.insecure_clone();
+    env.warp(2).await;
+    let old = created_slot(&mut env, &o.pubkey(), &key.pubkey()).await;
+    let stale = revoke_ix_at(o.pubkey(), o.pubkey(), key.pubkey(), env.owner_usdc, old);
+    let ix = revoke_ix_at(o.pubkey(), o.pubkey(), key.pubkey(), env.owner_usdc, old);
+    env.send(&[ix], &[&o]).await.unwrap();
+    env.warp(2).await;
+    let expiry = env.slot().await + t.slots;
+    let ix = create_ix(o.pubkey(), env.owner_usdc, mint_key(), key.pubkey(), &t, expiry);
+    env.send(&[ix], &[&o]).await.unwrap();
+    env.warp(2).await;
+    assert_eq!(custom_err(env.send(&[stale], &[&o]).await.unwrap_err()), code(ZkError::SessionStale));
+    assert!(session(&mut env, &key).await.is_some(), "the new session is untouched");
+}
+
+#[tokio::test]
+async fn m3_a_stale_created_slot_is_refused_on_open() {
+    let mut env = setup().await;
+    let m = env.market;
+    let opk = env.owner.pubkey();
+    env.ready().await;
+    let t = terms_for(m);
+    let key = create(&mut env, &t).await.unwrap();
+    let created = created_slot(&mut env, &opk, &key.pubkey()).await;
+    let f = open_fixture("open_long_ok");
+    let ix = open_ix(&env, key.pubkey(), env.owner.pubkey(), 1, &f, TIER, created + 1);
+    let r = env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&key]).await;
+    assert_eq!(custom_err(r.unwrap_err()), code(ZkError::SessionStale));
+}
+
+/// A position 1 the SESSION opened and settled-ready (closed and filled), then the session's terms are
+/// replaced by a second session `other` for the same owner, to test settle scoping.
+async fn closed_by_session(env: &mut Env) -> Keypair {
+    let key = session_open_filled(env).await;
+    let o = env.owner.pubkey();
+    request_close(env, &key, o).await.unwrap();
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.fill_close(1).await.unwrap();
+    key
+}
+
+#[tokio::test]
+async fn m3_settle_session_is_scoped_by_market_tier_and_opener() {
+    // Another market, manage_all: refused by market.
+    let mut env = setup().await;
+    let m = env.market;
+    let opk = env.owner.pubkey();
+    env.closed_at(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    let dest = env.owner_usdc;
+    let key = create(&mut env, &Terms { markets: vec![Pubkey::new_unique()], max_tier_index: 0, manage_all: true, float: USDC, ..terms_for(m) }).await.unwrap();
+    assert_eq!(custom_err(settle(&mut env, &key, dest).await.unwrap_err()), code(ZkError::SessionMarketNotListed));
+    // Right market, tier cap below the position's, manage_all: refused by tier.
+    let key = create(&mut env, &Terms { markets: vec![m], max_tier_index: 0, manage_all: true, float: USDC, ..terms_for(m) }).await.unwrap();
+    assert_eq!(custom_err(settle(&mut env, &key, dest).await.unwrap_err()), code(ZkError::SessionTierTooHigh));
+    // Right market and tier but the owner opened it and manage_all is off: refused by opener.
+    let key = create(&mut env, &terms_for(m)).await.unwrap();
+    assert_eq!(custom_err(settle(&mut env, &key, dest).await.unwrap_err()), code(ZkError::SessionNotOpener));
+    assert_eq!(env.account(1).await.status, Status::Closed);
+    // With manage_all it settles.
+    let key = create(&mut env, &Terms { manage_all: true, ..terms_for(m) }).await.unwrap();
+    settle(&mut env, &key, dest).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Done);
+}
+
+#[tokio::test]
+async fn m3_another_session_cannot_settle_what_a_session_opened() {
+    let mut env = setup().await;
+    let m = env.market;
+    let opk = env.owner.pubkey();
+    let first = closed_by_session(&mut env).await;
+    let dest = env.owner_usdc;
+    let other = create(&mut env, &terms_for(m)).await.unwrap();
+    assert_eq!(custom_err(settle(&mut env, &other, dest).await.unwrap_err()), code(ZkError::SessionNotOpener));
+    settle(&mut env, &first, dest).await.unwrap();
+}
+
+#[tokio::test]
+async fn m5_a_regranted_session_cannot_manage_positions_an_earlier_grant_opened() {
+    let mut env = setup().await;
+    let m = env.market;
+    let opk = env.owner.pubkey();
+    let key = session_open_filled(&mut env).await;
+    let o = env.owner.insecure_clone();
+    env.warp(2).await;
+    let ix = revoke_now(&mut env, o.pubkey(), o.pubkey(), key.pubkey(), None).await;
+    env.send(&[ix], &[&o]).await.unwrap();
+    env.warp(2).await;
+    let t = terms_for(m);
+    let expiry = env.slot().await + t.slots;
+    let ix = create_ix(o.pubkey(), env.owner_usdc, mint_key(), key.pubkey(), &t, expiry);
+    env.send(&[ix], &[&o]).await.unwrap();
+    // Same key, same PDA, new grant: position 1 belongs to the old grant.
+    assert_eq!(custom_err(request_close(&mut env, &key, o.pubkey()).await.unwrap_err()), code(ZkError::SessionNotOpener));
+    assert_eq!(env.account(1).await.status, Status::Open);
+}
+
+#[tokio::test]
+async fn m3_poc_a_foreign_session_closes_the_owners_position_and_the_sweep_never_happens() {
+    let mut env = setup().await;
+    let m = env.market;
+    let opk = env.owner.pubkey();
+    env.open_for_refresh().await;
+    let o = env.owner.pubkey();
+    let key = create(&mut env, &Terms { markets: vec![Pubkey::new_unique()], max_tier_index: 0, float: USDC, ..terms_for(m) }).await.unwrap();
+    // The close is refused at the request, so the owner keeps the position and it can still be refreshed.
+    assert_eq!(custom_err(request_close(&mut env, &key, o).await.unwrap_err()), code(ZkError::SessionMarketNotListed));
+    assert_eq!(env.account(1).await.status, Status::Open);
+    let ow = env.owner.insecure_clone();
+    let f = refresh_fixture();
+    env.advance_clock(600).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    env.refresh(1, &ow, &f).await.unwrap();
+    // Nothing for a keeper to fill or sweep.
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    assert!(env.fill_close(1).await.is_err());
+    env.advance_clock(test_settle_window() + 1).await;
+    assert!(env.sweep(1).await.is_err());
+    assert_eq!(env.account(1).await.status, Status::Open);
+}
+
+fn test_settle_window() -> i64 {
+    zk::testing::test_params().settle_window_secs
 }
