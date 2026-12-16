@@ -101,6 +101,7 @@ if (process.env.INDEXER_PAID_READS === "1") {
   }, new HttpSettler(process.env.INDEXER_FACILITATOR_URL!, process.env.INDEXER_FACILITATOR_TOKEN!), {
     store: process.env.INDEXER_REDIS_URL ? new RedisPending(new RespClient(process.env.INDEXER_REDIS_URL), "ringside:indexer-paid:") : new FilePending(`${dbPath}.paid-claims.json`),
   });
+  if (!process.env.INDEXER_REDIS_URL) console.warn("[indexer] no INDEXER_REDIS_URL: paid-read claims are kept in a file beside the database (they survive a restart), but the file store is safe for one process only: two indexer processes on one file can each serve a paid read for one payment. Run one process, or set INDEXER_REDIS_URL (devnet only).");
 }
 const server = createIndexerServer({
   store,
