@@ -361,7 +361,9 @@ export class MemorySpent implements SpentStore {
   async burn(key: string, ttlSeconds: number) {
     const now = Date.now();
     this.sweep(now);
-    if (await this.isSpent(key)) return false;
+    // No await between the check and the set: two burns of one key in the same tick must not both win.
+    const t = this.until.get(key);
+    if (t !== undefined && t > now) return false;
     this.until.set(key, now + Math.max(1, Math.ceil(ttlSeconds)) * 1000);
     return true;
   }
