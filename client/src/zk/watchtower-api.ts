@@ -78,6 +78,8 @@ export interface ApiDeps {
   refreshLog?: RefreshLog;
   /** True for the one peer allowed to set x-forwarded-for (Caddy). Unset: nothing is trusted and the socket address is used. */
   trustProxy?: (remote: string | undefined) => boolean;
+  /** Operator notices (one line, no addresses). */
+  warn?: (message: string) => void;
 }
 
 const ourKey = (cfg: ApiConfig, k: PublicKey) => (cfg.pool ? cfg.pool.has(k) : k.equals(cfg.watchtower));
@@ -96,11 +98,23 @@ export const MIN_OPERATOR_TOKEN_CHARS = 32;
 /** Most keys any limiter table holds; past it the oldest entry goes, so memory stays bounded whatever addresses a client invents. */
 export const MAX_LIMITER_KEYS = 10_000;
 
-/** Fixed-window counters per key. State lives per ApiDeps so each handler has its own. */
-const rateState = new WeakMap<ApiDeps, Map<string, { start: number; n: number }>>();
-function allow(d: ApiDeps, key: string, max: number): boolean {
-  let m = rateState.get(d);
-  if (!m) rateState.set(d, (m = new Map()));
+/** An address as a limiter key: IPv4 as is, IPv6 as its /64 (one subscriber holds a whole /64), so inventing addresses inside it buys nothing. */
+export function ipKey(ip: string): string {
+  let a = ip.split("%")[0];
+  if (a.toLowerCase().startsWith("::ffff:") && isIP(a.slice(7)) === 4) a = a.slice(7);
+  if (isIP(a) !== 6) return a;
+  const [head, tail = ""] = a.toLowerCase().split("::");
+  const h = head ? head.split(":") : [], t = tail ? tail.split(":") : [];
+  const groups = a.includes("::") ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t] : h;
+  return "v6:" + groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":");
+}
+
+/** Fixed-window counters per key, one table per kind so a flood of one kind (addresses) cannot push out another's (owners). */
+const rateState = new WeakMap<ApiDeps, Record<"ip" | "owner", Map<string, { start: number; n: number }>>>();
+function allow(d: ApiDeps, kind: "ip" | "owner", key: string, max: number): boolean {
+  let t = rateState.get(d);
+  if (!t) rateState.set(d, (t = { ip: new Map(), owner: new Map() }));
+  const m = t[kind];
   const now = d.now(), win = d.config.rateWindowSecs ?? DEFAULT_RATE_WINDOW_SECS;
   const e = m.get(key);
   if (!e || now - e.start >= win) {
@@ -140,16 +154,26 @@ export type UploadResult = { ok: true; stored: StoredLadder; replaced: boolean }
 const refuse = (status: number, error: string): Refusal => ({ ok: false, status, error });
 const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((x, i) => x === b[i]);
 
+/** The 64 signature bytes of a canonical base64 string (standard alphabet, padded, no stray characters or bits), else undefined. */
+export function decodeSignature(b64: string | undefined): Uint8Array | undefined {
+  if (!b64 || !/^[A-Za-z0-9+/]{86}==$/.test(b64)) return undefined;
+  const buf = Buffer.from(b64, "base64");
+  return buf.length === 64 && buf.toString("base64") === b64 ? Uint8Array.from(buf) : undefined;
+}
+
 /** True when `signatureB64` is `signer`'s ed25519 signature over `message`. Never throws. */
 export function signedBy(signer: PublicKey, message: Uint8Array, signatureB64: string | undefined): boolean {
-  if (!signatureB64 || signatureB64.length > 100) return false;
+  const sig = decodeSignature(signatureB64);
+  if (!sig) return false;
   try {
-    const sig = Uint8Array.from(Buffer.from(signatureB64, "base64"));
-    return sig.length === 64 && ed25519.verify(sig, message, signer.toBytes());
+    return ed25519.verify(sig, message, signer.toBytes());
   } catch {
     return false;
   }
 }
+
+/** A valid public key nobody holds the secret for: what a read is checked against when no ladder is held. */
+const NOBODY = new PublicKey(ed25519.getPublicKey(new Uint8Array(32).fill(7)));
 
 const unmap = (a: string) => (a.startsWith("::ffff:") ? a.slice(7) : a);
 
@@ -194,7 +218,7 @@ export interface PendingUpload { run: () => Promise<UploadResult>; cancel: () =>
 export function startUpload(bytes: Uint8Array, issued: number, signatureB64: string | undefined, d: ApiDeps, ip?: string): Refusal | PendingUpload {
   const cfg = d.config;
   // 0. Per client address, before any parsing.
-  if (ip !== undefined && !allow(d, `ip:${ip}`, cfg.maxUploadsPerIp ?? DEFAULT_UPLOADS_PER_IP)) return refuse(429, "rate");
+  if (ip !== undefined && !allow(d, "ip", ipKey(ip), cfg.maxUploadsPerIp ?? DEFAULT_UPLOADS_PER_IP)) return refuse(429, "rate");
   // 1. Size and format.
   if (bytes.length > MAX_UPLOAD_BYTES) return refuse(413, "too-large");
   let l: Ladder;
@@ -215,13 +239,14 @@ export function startUpload(bytes: Uint8Array, issued: number, signatureB64: str
   const existing = d.store.get(l.account);
   if (existing && !existing.ladder.owner.equals(l.owner)) return refuse(409, "owner");
   if (hasFailed(d, l.owner, hash)) return refuse(422, "proof");
-  if (!allow(d, `owner:${l.owner.toBase58()}`, cfg.maxUploadsPerOwner ?? DEFAULT_UPLOADS_PER_OWNER)) return refuse(429, "rate");
-  const capped = capsRefusal(l, existing, d);
-  if (capped) return capped;
+  // One pending upload per owner, checked before the rate token is spent: a refusal for "busy" costs the owner nothing.
   let busy = busyOwners.get(d);
   if (!busy) busyOwners.set(d, (busy = new Set()));
   const who = l.owner.toBase58();
   if (busy.has(who)) return refuse(429, "queued");
+  if (!allow(d, "owner", who, cfg.maxUploadsPerOwner ?? DEFAULT_UPLOADS_PER_OWNER)) return refuse(429, "rate");
+  const capped = capsRefusal(l, existing, d);
+  if (capped) return capped;
   busy.add(who);
   let released = false;
   const release = () => { if (!released) { released = true; busy!.delete(who); } };
@@ -307,15 +332,22 @@ export async function checkUpload(bytes: Uint8Array, issued: number, signatureB6
 }
 
 /**
- * Drops a position's ladder on its owner's signed request. Answers ok when nothing was stored, so the API does not say which
- * positions it covers; `clear_refresher` on chain is enough on its own.
+ * Drops a position's ladder on its owner's signed request. The request names the owner (`x-ringside-owner`); the signature is checked
+ * against that owner whether or not a ladder is held, and a held ladder must belong to that owner. So a good signature always gets
+ * ok, and anything else gets the same 401, and the answer never says which positions are covered. `clear_refresher` on chain is
+ * enough on its own.
  */
-export function checkDelete(account: PublicKey, issued: number, signatureB64: string | undefined, d: ApiDeps): { ok: true; deleted: boolean } | Refusal {
+export function checkDelete(account: PublicKey, issued: number, signatureB64: string | undefined, d: ApiDeps, owner?: PublicKey): { ok: true; deleted: boolean } | Refusal {
   const existing = d.store.get(account);
-  if (!existing) return { ok: true, deleted: false };
   if (!messageFresh(issued, d.now())) return refuse(401, "stale");
-  const msg = deleteMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: existing.ladder.watchtower, account }, issued);
-  if (!signedBy(existing.ladder.owner, msg, signatureB64)) return refuse(401, "signature");
+  const claimed = owner ?? existing?.ladder.owner;
+  if (!claimed) return refuse(401, "signature");
+  // The key in the signed message is the held ladder's own; with nothing held, any key of ours may have been the one named.
+  const keys = existing ? [existing.ladder.watchtower] : (d.config.pool?.keys ?? [d.config.watchtower]);
+  let good = false;
+  for (const k of keys) good = signedBy(claimed, deleteMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: k, account }, issued), signatureB64) || good;
+  if (!good || (existing && !existing.ladder.owner.equals(claimed))) return refuse(401, "signature");
+  if (!existing) return { ok: true, deleted: false };
   const deleted = d.store.delete(account);
   if (deleted) d.refreshLog?.add("delete", account, existing.ladder.watchtower, { owner: existing.ladder.owner });
   return { ok: true, deleted };
@@ -379,13 +411,18 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
     });
   // Caddy replaces any x-forwarded-for the client sent with the real address, so its first hop is the client; it is read only when the
   // TCP peer is the trusted proxy. Anyone else could write the header themselves, so for them the socket address is used.
+  let warnedXff = false;
   const clientIp = (req: http.IncomingMessage): string => {
     const remote = req.socket.remoteAddress ?? "unknown";
+    if (!warnedXff && header(req, "x-forwarded-for") !== undefined && !d.trustProxy?.(remote)) {
+      warnedXff = true;
+      d.warn?.("x-forwarded-for arrived from a peer that is not the trusted proxy and was ignored; set ZK_WATCHTOWER_TRUSTED_PROXY to the reverse proxy's name so rate limits see real client addresses");
+    }
     if (d.trustProxy?.(remote)) {
       const first = header(req, "x-forwarded-for")?.split(",")[0]?.trim();
-      if (first && isIP(first)) return first;
+      if (first && isIP(first)) return ipKey(first);
     }
-    return remote;
+    return ipKey(remote);
   };
   const header = (req: http.IncomingMessage, name: string): string | undefined => {
     const v = req.headers[name];
@@ -418,11 +455,13 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
     if (account === undefined) return refuse(401, "auth");
     const held = readOwner(account);
     const issued = parseIssued(header(req, "x-ringside-issued")), sig = header(req, "x-ringside-signature");
-    if (!held || !sig || !messageFresh(issued, now)) return refuse(401, "auth");
-    const replayKey = `${account.toBase58()}:${sig}`;
+    if (!sig || !messageFresh(issued, now)) return refuse(401, "auth");
+    const replayKey = `${account.toBase58()}:${issued}`; // one read per issued second per account, however the signature is written
     if ((usedReads.get(replayKey) ?? 0) > now) return refuse(401, "auth");
-    const msg = logReadMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: held.key, account }, issued);
-    if (!signedBy(held.owner, msg, sig)) return refuse(401, "auth");
+    // The same signature check runs whether or not anything is held (a stand-in key when not), so timing does not say which positions we cover.
+    const msg = logReadMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: held?.key ?? d.config.watchtower, account }, issued);
+    const good = signedBy(held?.owner ?? NOBODY, msg, sig);
+    if (!held || !good) return refuse(401, "auth");
     if (usedReads.size >= MAX_LIMITER_KEYS) for (const [k, v] of usedReads) if (v <= now) usedReads.delete(k);
     while (usedReads.size >= MAX_LIMITER_KEYS) usedReads.delete(usedReads.keys().next().value as string);
     usedReads.set(replayKey, issued + MESSAGE_MAX_AGE_SECS + 1);
@@ -480,7 +519,8 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
           if (!s) return send(res, 404, { error: "none" });
           return send(res, 200, { ladder: s.hash, firstSeq: s.ladder.firstSeq.toString(), depth: s.ladder.depth });
         }
-        const r = checkDelete(account, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d);
+        const claimed = parseKey(header(req, "x-ringside-owner") ?? "");
+        const r = claimed ? checkDelete(account, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d, claimed) : refuse(401, "signature");
         if (!r.ok) return send(res, r.status, { error: r.error });
         return send(res, 204);
       }

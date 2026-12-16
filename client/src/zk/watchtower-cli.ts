@@ -102,7 +102,7 @@ async function main() {
   const proxy = await trustedProxyFromEnv(process.env.ZK_WATCHTOWER_TRUSTED_PROXY, 60_000, log); // Caddy only; unset = socket address only
   const api = createServer(watchtowerHandler({
     config: { cluster, programId, watchtower: signer.publicKey, pool, maxPerOwner, maxTotal, operatorToken: process.env.ZK_WATCHTOWER_OPERATOR_TOKEN?.trim() || undefined },
-    trustProxy: proxy.trust,
+    trustProxy: proxy.trust, warn: log,
     store, refreshLog, chain: uploadChain(conn, program), verify: refreshVerifier(vkey), now: () => Math.floor(Date.now() / 1000),
   }));
   api.listen(port, "0.0.0.0");
