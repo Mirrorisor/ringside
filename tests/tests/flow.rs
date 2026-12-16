@@ -2150,7 +2150,8 @@ async fn resize_market_grows_old_account_and_is_noop_on_new_one() {
 
     // Old layout (before `pool`, `grad_price_q64` and the volume window were appended): Market has no slack, so it no longer
     // deserializes until resized.
-    l.env.shrink_account(market, 121).await;
+    // 154 bytes of fields up to `checkpoint_epoch`, plus the 33 of the opening queue (PR 13).
+    l.env.shrink_account(market, 154).await;
     let short = l.env.ctx.banks_client.get_account(market).await.unwrap().unwrap();
     assert!(perps::Market::try_deserialize(&mut short.data.as_slice()).is_err(), "old-size market cannot be read");
     l.env.warp(1).await;
@@ -2158,12 +2159,13 @@ async fn resize_market_grows_old_account_and_is_noop_on_new_one() {
     let grown = l.env.ctx.banks_client.get_account(market).await.unwrap().unwrap();
     assert_eq!(grown.data.len(), full_len);
     assert_eq!(grown.lamports, lamports_new, "payer funded the rent for the extra bytes");
-    assert_eq!(&grown.data[..full_len - 121], &short.data[..]);
-    assert_eq!(&grown.data[full_len - 121..], &[0u8; 121]);
+    assert_eq!(&grown.data[..full_len - 154], &short.data[..]);
+    assert_eq!(&grown.data[full_len - 154..], &[0u8; 154]);
     let after: perps::Market = l.env.get(market).await;
     assert_eq!(after.pool, Pubkey::default(), "new field reads zero: no stored pool");
     assert_eq!((after.grad_price_q64, after.vol_snap_slot, after.vol_snap_fees), (0, 0, 0), "the later fields read zero too");
     assert_eq!(after.creator_fees_locked, before.creator_fees_locked);
+    assert_eq!((after.opening_end_slot, after.queued_orders, after.opening_set), (0, 0, false), "a resized market has no opening queue");
     assert_eq!((after.creator_fees, after.insurance, after.curve), (before.creator_fees, before.insurance, before.curve));
     // The grown market is usable: the early share is claimable.
     let (creator, curve) = (l.creator.insecure_clone(), l.curve);
@@ -2177,7 +2179,7 @@ async fn resize_market_grows_old_account_and_is_noop_on_new_one() {
     assert_eq!(custom_error(e), anchor_lang::error::ErrorCode::AccountDiscriminatorMismatch as u32);
     let fake = Pubkey::new_unique();
     let mut copy = l.env.ctx.banks_client.get_account(market).await.unwrap().unwrap();
-    copy.data.truncate(full_len - 121);
+    copy.data.truncate(full_len - 154);
     l.env.ctx.set_account(&fake, &solana_sdk::account::AccountSharedData::from(copy));
     let e = l.env.send(&[resize_market_ix(payer, fake)], &[]).await.unwrap_err();
     assert_eq!(custom_error(e), anchor_lang::error::ErrorCode::ConstraintSeeds as u32);
@@ -2470,6 +2472,20 @@ impl Orderer {
             data: perps::instruction::RequestOrder { args: perps::OrderArgs { side, kind, collateral, size_usd: size, acceptable_price_q64: acceptable } }.data(),
         }
     }
+    fn queue(&self, fx: &PerpsFx, side: u8, collateral: u64, size: u64, acceptable: u128) -> Instruction {
+        Instruction {
+            program_id: perps::ID,
+            accounts: perps::accounts::RequestOpeningOrder {
+                owner: self.trader.pubkey(), payer: self.trader.pubkey(), vault: fx.vault, vault_usdc: fx.vault_usdc, market: fx.market,
+                position: self.position, order: self.order, owner_usdc: self.usdc, token_program: spl_token::ID, system_program: system_program::ID,
+            }
+            .to_account_metas(None),
+            data: perps::instruction::RequestOpeningOrder {
+                args: perps::OrderArgs { side, kind: perps::ORDER_INCREASE, collateral, size_usd: size, acceptable_price_q64: acceptable },
+            }
+            .data(),
+        }
+    }
     fn execute(&self, fx: &PerpsFx, curve: Pubkey) -> Instruction {
         Instruction {
             program_id: perps::ID,
@@ -2604,7 +2620,7 @@ async fn n2_young_curve_anchors_at_the_launch_price() {
 /// launch price (a big batch would put the first TWAP above the band and refuse opens) and
 /// not a spot pumped by a buy bundled with the create.
 #[tokio::test]
-async fn market_waits_for_the_cross_and_anchors_at_the_post_cross_spot() {
+async fn market_made_after_the_cross_anchors_at_the_post_cross_spot() {
     let mut l = launch_with(150, 4_000, 0).await.unwrap();
     let trader = l.trader.insecure_clone();
     let (mint, global, curve) = (l.mint, l.global, l.curve);
@@ -2613,13 +2629,7 @@ async fn market_waits_for_the_cross_and_anchors_at_the_post_cross_spot() {
     l.env.fund(keeper.pubkey(), 5 * SOL).await;
     let (market, _) = Pubkey::find_program_address(&[perps::SEED_MARKET, mint.as_ref()], &perps::ID);
     let (registry, _) = Pubkey::find_program_address(&[perps::SEED_REGISTRY], &perps::ID);
-
-    // In the window, and after it but before anyone crossed: refused.
-    let e = l.env.send(&[create_market_ix(keeper.pubkey(), curve, market, registry)], &[&keeper]).await.unwrap_err();
-    assert_eq!(custom_error(e), perps::PerpsError::OpeningNotCrossed as u32 + 6000);
     l.env.warp(151).await;
-    let e = l.env.send(&[create_market_ix(keeper.pubkey(), curve, market, registry)], &[&keeper]).await.unwrap_err();
-    assert_eq!(custom_error(e), perps::PerpsError::OpeningNotCrossed as u32 + 6000);
 
     // Cross, pump and create in one transaction.
     let (fee_recipient, insurance) = (l.env.fee_recipient, l.env.insurance);
@@ -2633,6 +2643,120 @@ async fn market_waits_for_the_cross_and_anchors_at_the_post_cross_spot() {
     assert!(c.cross_price_q64() > p0 * 3 / 2, "an 8 SOL batch lifts the price about 1.6x");
     assert!(c.last_price_q64 > c.cross_price_q64() * 2, "spot was pumped after the cross");
     assert_eq!(m.band_anchor_q64, c.cross_price_q64(), "anchored at the post-cross spot");
+    assert_eq!(m.opening_end_slot, 0, "made after the cross: no opening queue");
+}
+
+async fn refresh_sol_price(l: &mut Launched, fx: &PerpsFx) {
+    let authority = l.env.authority.insecure_clone();
+    let ix = Instruction {
+        program_id: perps::ID,
+        accounts: perps::accounts::SetSolPrice { price_authority: authority.pubkey(), vault: fx.vault }.to_account_metas(None),
+        data: perps::instruction::SetSolPrice { price_e6: 150 * USDC }.data(),
+    };
+    l.env.send(&[ix], &[&authority]).await.unwrap();
+}
+
+/// Opening queue (PR 13): a market made during the window takes only queued increases.
+/// They fill right after the cross at the cross price, pro rata per side under the
+/// side's cap whatever order the keeper takes them in; other increases wait for the
+/// queue; an order left past its fill slots is refunded in full.
+#[tokio::test]
+async fn opening_queue_fills_pro_rata_at_the_cross_price() {
+    let mut l = launch_with(150, 4_000, 0).await.unwrap();
+    let trader = l.trader.insecure_clone();
+    let (mint, global, curve) = (l.mint, l.global, l.curve);
+    l.env.send(&[deposit_open_ix(trader.pubkey(), global, mint, 8 * SOL)], &[&trader]).await.unwrap();
+    let fx = perps_empty_market(&mut l).await;
+    let c: launch::Curve = l.env.get(curve).await;
+    let m: perps::Market = l.env.get(fx.market).await;
+    assert_eq!(m.opening_end_slot, c.window_end_slot, "made in the window");
+    assert_eq!(m.band_anchor_q64, launch::initial_price_q64(), "a placeholder until the cross");
+
+    let (long, short) = (perps::SIDE_LONG, perps::SIDE_SHORT);
+    let a = Orderer::new(&mut l, &fx, long).await;
+    let b = Orderer::new(&mut l, &fx, long).await;
+    let s = Orderer::new(&mut l, &fx, short).await;
+    let late = Orderer::new(&mut l, &fx, long).await;
+    let d = Orderer::new(&mut l, &fx, long).await;
+
+    // In the window a plain increase is refused; it has to queue.
+    let e = l.env.send(&[a.request(&fx, long, perps::ORDER_INCREASE, 4_300_000, 8 * USDC, u128::MAX)], &[&a.trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), PERPS_ERR + perps::PerpsError::UseOpeningQueue as u32);
+    // Size has to be backed now: no more than the tier's leverage on the collateral.
+    let e = l.env.send(&[a.queue(&fx, long, 1 * USDC, 3 * USDC, u128::MAX)], &[&a.trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), PERPS_ERR + perps::PerpsError::Leverage as u32);
+    l.env.send(&[a.queue(&fx, long, 4_300_000, 8 * USDC, u128::MAX)], &[&a.trader]).await.unwrap();
+    l.env.send(&[b.queue(&fx, long, 3_200_000, 6 * USDC, u128::MAX)], &[&b.trader]).await.unwrap();
+    l.env.send(&[s.queue(&fx, short, 2_200_000, 4 * USDC, 1)], &[&s.trader]).await.unwrap();
+    l.env.send(&[late.queue(&fx, long, 1_100_000, 2 * USDC, u128::MAX)], &[&late.trader]).await.unwrap();
+    let m: perps::Market = l.env.get(fx.market).await;
+    assert_eq!((m.queued_usd, m.queued_orders), ([16 * USDC, 4 * USDC], 4));
+    assert_eq!(l.env.token_balance(a.usdc).await, 100 * USDC - 4_300_000, "collateral escrowed at the request");
+
+    // Nothing fills, and nobody can pull out, before the cross.
+    l.env.warp(perps::FILL_DELAY_SLOTS).await;
+    let e = l.env.send(&[b.execute(&fx, curve)], &[&b.keeper]).await.unwrap_err();
+    assert_eq!(custom_error(e), PERPS_ERR + perps::PerpsError::OpeningNotCrossed as u32);
+    let e = l.env.send(&[b.cancel(&fx)], &[&b.trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), PERPS_ERR + perps::PerpsError::NotExpired as u32);
+
+    // The window closes: the queue is shut, plain orders are accepted again.
+    l.env.warp(151).await;
+    let e = l.env.send(&[d.queue(&fx, long, 1 * USDC, 1 * USDC, u128::MAX)], &[&d.trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), PERPS_ERR + perps::PerpsError::OpeningQueueClosed as u32);
+    let (fee_recipient, insurance) = (l.env.fee_recipient, l.env.insurance);
+    l.env.send(&[cross_open_ix(global, curve, fee_recipient, insurance)], &[]).await.unwrap();
+    refresh_sol_price(&mut l, &fx).await;
+    let c: launch::Curve = l.env.get(curve).await;
+    let cross = c.cross_price_q64();
+    assert!(cross > launch::initial_price_q64(), "the batch moved the price");
+    l.env.send(&[d.request(&fx, long, perps::ORDER_INCREASE, 1 * USDC, 1 * USDC, u128::MAX)], &[&d.trader]).await.unwrap();
+    l.env.warp(perps::FILL_DELAY_SLOTS).await;
+
+    // The keeper takes B before A: the fill ratio is fixed at the first fill from the totals.
+    l.env.send(&[b.execute(&fx, curve)], &[&b.keeper]).await.unwrap();
+    let m: perps::Market = l.env.get(fx.market).await;
+    assert!(m.opening_set);
+    assert_eq!(m.band_anchor_q64, cross, "re-anchored at the cross price");
+    let [long_bps, short_bps] = m.opening_fill_bps;
+    assert!(long_bps > 0 && long_bps < 10_000, "the long queue is over its cap: {long_bps}");
+    assert_eq!(short_bps, 10_000, "the short queue fits");
+
+    // A plain increase waits while the queue fills.
+    let e = l.env.send(&[d.execute(&fx, curve)], &[&d.keeper]).await.unwrap_err();
+    assert_eq!(custom_error(e), PERPS_ERR + perps::PerpsError::OpeningQueueBusy as u32);
+
+    l.env.send(&[a.execute(&fx, curve)], &[&a.keeper]).await.unwrap();
+    l.env.send(&[s.execute(&fx, curve)], &[&s.keeper]).await.unwrap();
+    let mut long_oi = 0;
+    for (o, size, col) in [(&a, 8 * USDC, 4_300_000u64), (&b, 6 * USDC, 3_200_000)] {
+        let p: perps::Position = l.env.get(o.position).await;
+        let (want_size, want_col) = perps::opening_fill(size, col, long_bps, u64::MAX);
+        let fee = want_size * 30 / 10_000;
+        assert_eq!((p.size_usd, p.collateral, p.entry_price_q64), (want_size, want_col - fee, cross), "pro rata at the cross price");
+        assert_eq!(l.env.token_balance(o.usdc).await, 100 * USDC - want_col, "the unused collateral came back");
+        long_oi += want_size;
+    }
+    let p: perps::Position = l.env.get(s.position).await;
+    assert_eq!((p.size_usd, p.entry_price_q64), (4 * USDC, cross), "the short side filled in full at the same price");
+    let m: perps::Market = l.env.get(fx.market).await;
+    assert_eq!((m.oi_long, m.oi_short), (long_oi, 4 * USDC));
+    assert!(long_oi < 16 * USDC * long_bps as u64 / 10_000 + 1);
+    assert_eq!(m.queued_orders, 1, "the late order is still queued");
+
+    // Past the fill slots the late order is only refunded, in full, and the queue is clear.
+    l.env.warp(perps::OPENING_FILL_SLOTS).await;
+    refresh_sol_price(&mut l, &fx).await;
+    l.env.send(&[late.execute(&fx, curve)], &[&late.keeper]).await.unwrap();
+    let p: perps::Position = l.env.get(late.position).await;
+    assert_eq!(p.size_usd, 0);
+    assert_eq!(l.env.token_balance(late.usdc).await, 100 * USDC);
+    let m: perps::Market = l.env.get(fx.market).await;
+    assert_eq!(m.queued_orders, 0);
+    // And the plain order fills as usual.
+    l.env.send(&[d.execute(&fx, curve)], &[&d.keeper]).await.unwrap();
+    let p: perps::Position = l.env.get(d.position).await;
+    assert_eq!(p.size_usd, 1 * USDC);
 }
 
 #[tokio::test]

@@ -24,16 +24,17 @@ const p = decodePosition("p", bytes(fx.POSITION));
 eq(p.side, 1, "side"); eq(p.collateral, 6n, "col"); eq(p.sizeUsd, 7n, "size"); eq(p.entryQ64, (8n << 64n) + 3n, "entry");
 const o = decodeOrder("o", bytes(fx.ORDER));
 eq(o.kind, 1, "kind"); eq(o.requestSlot, 12345n, "slot"); eq(o.rentPayer, "YMN9Qj5jPNp7j14VPcML1B6xGgcPWVZUGLFU3Mnyfaf", "rentPayer");
+eq(o.opening, true, "order opening"); eq(decodeOrder("o", bytes(fx.ORDER).subarray(0, bytes(fx.ORDER).length - 1)).opening, false, "an order from before the opening flag");
 if (fx.CURVE) {
   const c = decodeCurve("c", bytes(fx.CURVE));
   eq(c.migrated, true, "curve migrated"); eq(c.complete, false, "curve complete"); eq(c.createdTs, 1700000000n, "curve created_ts");
   eq(c.creatorFeesLocked, 424242n, "curve creator_fees_locked");
   eq(c.openingStatus, 1, "curve opening_status"); eq(c.windowEndSlot, 4242n, "curve window_end_slot");
   // An account from before the opening fields keeps creator_fees_locked and reads as no window.
-  const preOpening = decodeCurve("c", bytes(fx.CURVE).subarray(0, bytes(fx.CURVE).length - 73 - 8 * 32));
+  const preOpening = decodeCurve("c", bytes(fx.CURVE).subarray(0, bytes(fx.CURVE).length - 65 - 8 * 32)); // window_end_slot .. dev_deposit_lamports (8 x u64), opening_status, batch_step_lamports
   eq(preOpening.creatorFeesLocked, 424242n, "pre-opening curve"); eq(preOpening.openingStatus, 0, "pre-opening status");
   // An account too short to hold creator_fees_locked (not resized) reads as 0.
-  eq(decodeCurve("c", bytes(fx.CURVE).subarray(0, bytes(fx.CURVE).length - 81)).creatorFeesLocked, 0n, "short curve");
+  eq(decodeCurve("c", bytes(fx.CURVE).subarray(0, bytes(fx.CURVE).length - 65 - 8 * 32 - 8)).creatorFeesLocked, 0n, "short curve");
   eq(decodeMarket("m", bytes(fx.MARKET).subarray(0, 220)).creatorFeesLocked, 0n, "short market");
   eq(decodeMarket("m", bytes(fx.MARKET).subarray(0, 228)).pool, null, "market from before the pool field has none");
 }

@@ -127,6 +127,7 @@ class Reader {
   }
   u8() { return this.d[this.o++]; }
   bool() { return this.u8() !== 0; }
+  boolOrFalse() { return this.o < this.d.byteLength ? this.bool() : false; }
   u64() { const v = this.view().getBigUint64(this.o, true); this.o += 8; return v; }
   i64() { const v = this.view().getBigInt64(this.o, true); this.o += 8; return v; }
   /** Reads a u64, or 0 when the account is too short to hold it (not yet resized). */
@@ -142,7 +143,9 @@ class Reader {
   i128() { const lo = this.u64(); const hi = this.i64(); return (hi << 64n) + lo; }
 }
 
-export interface OrderRequest { key: Address; owner: Address; market: Address; side: number; kind: number; requestSlot: bigint; rentPayer: Address }
+export interface OrderRequest { key: Address; owner: Address; market: Address; side: number; kind: number; requestSlot: bigint; rentPayer: Address;
+  /** Queued in a launch's opening window (PR 13): it waits for the cross, so it is not late before then. False on older accounts. */
+  opening: boolean }
 export interface Position { key: Address; owner: Address; market: Address; side: number; collateral: bigint; sizeUsd: bigint; entryQ64: bigint }
 export interface Market { key: Address; mint: Address; curve: Address; tier: number; reduceOnly: boolean; adlMode: boolean; bandAnchorQ64: bigint; creatorFeesLocked: bigint;
   /** True while the market has open interest (oi_long + oi_short > 0): the checkpoint sweep must refresh such markets. */
@@ -156,7 +159,8 @@ export function decodeOrder(key: Address, d: Uint8Array): OrderRequest {
   r.u64(); r.u64(); r.u128();
   const requestSlot = r.u64();
   r.u8(); // bump
-  return { key, owner, market, side, kind, requestSlot, rentPayer: r.pubkey() };
+  const rentPayer = r.pubkey();
+  return { key, owner, market, side, kind, requestSlot, rentPayer, opening: r.boolOrFalse() };
 }
 
 export function decodePosition(key: Address, d: Uint8Array): Position {
@@ -553,7 +557,8 @@ export class Keeper {
     const perps = this.steps.has("perpsAlerts");
     const v = perps ? await this.readVault() : null;
     const priceAge = v ? Math.floor(Date.now() / 1000) - v.solUsdTs : 0;
-    const lagging = orders.filter((o) => slot > o.requestSlot + FILL_DELAY_SLOTS + FILL_LAG_SLOTS);
+    // A queued opening order waits for its launch's cross (up to the window's length), so it is never "lagging".
+    const lagging = orders.filter((o) => !o.opening && slot > o.requestSlot + FILL_DELAY_SLOTS + FILL_LAG_SLOTS);
     const balance = async (a: Address) => (await this.rpc.getBalance(a, { commitment: "confirmed" }).send()).value;
     const keeperSol = await balance(this.signer.address);
     const conditions: Condition[] = [
