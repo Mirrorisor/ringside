@@ -408,7 +408,7 @@ pub mod ringside_zk_perps {
         require!(mk.newer_than(a.request_slot, a.closed_ts), ZkError::PriceNotNewer);
         let mark = mk.q64;
         // The launch fill rule, as for opens: a close waits (the keeper retries) until the anchor is current. The position stays
-        // PendingClose meanwhile, so it is still watched for range and can still be forfeited.
+        // PendingClose meanwhile and is still watched for range, but it is not marked out of range or forfeited while this check refuses (ZKP-02).
         check_fill_price(m, ctx.remaining_accounts, mark, clock.slot, clock.unix_timestamp)?;
         accrue_funding(m, clock.unix_timestamp)?;
         a.close_mark_q64 = mark;
@@ -431,6 +431,11 @@ pub mod ringside_zk_perps {
         let m = &ctx.accounts.market;
         let Mark { q64: mark, slot: price_slot, .. } = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         if a.out_of_range(mark, clock.unix_timestamp) {
+            // A closing position on a launch-priced market is stuck (it cannot be refreshed or cancelled) while the launch fill rule
+            // refuses its close, so its clock must not start then.
+            if a.status == Status::PendingClose {
+                check_fill_price(m, ctx.remaining_accounts, mark, clock.slot, clock.unix_timestamp)?;
+            }
             // 0 means "in range", so never store slot 0. A gap in observation (the position may have been
             // back in range unseen) restarts the clock instead of continuing it.
             let gap = price_slot.saturating_sub(a.oor_price_slot) > m.max_mark_age_slots;
@@ -458,6 +463,10 @@ pub mod ringside_zk_perps {
         let Mark { q64: mark, slot: price_slot, .. } = fill_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         accrue_funding(m, clock.unix_timestamp)?;
         require!(a.out_of_range_since != 0 && a.out_of_range(mark, clock.unix_timestamp), ZkError::NotOutOfRange);
+        // Not while the launch fill rule refuses this position's close: the owner cannot refresh or cancel it meanwhile.
+        if a.status == Status::PendingClose {
+            check_fill_price(m, ctx.remaining_accounts, mark, clock.slot, clock.unix_timestamp)?;
+        }
         require!(clock.slot.saturating_sub(a.out_of_range_since) >= a.grace_slots, ZkError::GraceNotElapsed);
         // The grace period must have been observed continuously. If the last out-of-range observation is
         // older than the freshness bound, the position may have been back in range unseen: restart the

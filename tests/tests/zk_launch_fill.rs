@@ -206,3 +206,63 @@ async fn private_close_on_a_launch_waits_for_the_anchor_to_catch_up() {
     let a = env.account(1).await;
     assert_eq!((a.status, a.close_mark_q64), (Status::Closed, new_anchor));
 }
+
+/// A launch-priced market with the fixtures' long open (account 1) filled and a close requested; the anchor then trails below the
+/// position's `lo` and spot runs outside the band, so the close cannot fill (the launch fill rule).
+async fn pending_close_stuck_by_the_launch_rule(env: &mut Env) -> (Launch, u128) {
+    let l = env.init_launch_market().await;
+    env.request_launch_open(&l).await;
+    env.step(10).await;
+    env.launch_at(&l, A, A, A).await;
+    env.send(&[with(env.fill_ix(1), &[l.perps, l.curve])], &[]).await.unwrap();
+    env.step(1).await;
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    env.step(10).await;
+    let anchor = env.account(1).await.lo - 1;
+    env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
+    fails_with(env.send(&[with(env.fill_close_ix(1), &[l.perps, l.curve])], &[]).await, ZkError::SpotOutsideBand);
+    (l, anchor)
+}
+
+#[tokio::test]
+async fn pending_close_that_the_launch_rule_refuses_cannot_be_marked_or_forfeited() {
+    let mut env = setup().await;
+    let (l, _) = pending_close_stuck_by_the_launch_rule(&mut env).await;
+    // The owner cannot refresh a PendingClose position, so the clock must not start while the close cannot fill.
+    let o = env.owner.insecure_clone();
+    assert!(env.refresh(1, &o, &refresh_fixture()).await.is_err());
+    fails_with(env.send(&[with(env.oor_ix(1), &[l.perps, l.curve])], &[]).await, ZkError::SpotOutsideBand);
+    assert_eq!(env.account(1).await.out_of_range_since, 0, "the clock did not start");
+    // Without the curve the rule cannot be checked, so the clock does not start either.
+    fails_with(env.send(&[with(env.oor_ix(1), &[l.perps])], &[]).await, ZkError::BadPriceAccount);
+    env.step(test_params().grace_slots).await;
+    let ix = with(env.forfeit_ix(1, env.authority_usdc), &[l.perps, l.curve]);
+    assert!(env.send(&[ix], &[]).await.is_err());
+    assert_eq!(env.account(1).await.status, Status::PendingClose, "still closing, not forfeited");
+}
+
+#[tokio::test]
+async fn pending_close_with_a_running_clock_is_not_forfeited_while_the_launch_rule_refuses_its_close() {
+    let mut env = setup().await;
+    let l = env.init_launch_market().await;
+    env.request_launch_open(&l).await;
+    env.step(10).await;
+    env.launch_at(&l, A, A, A).await;
+    env.send(&[with(env.fill_ix(1), &[l.perps, l.curve])], &[]).await.unwrap();
+    env.step(1).await;
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    env.step(10).await;
+    // The anchor is below lo but spot and TWAP agree with it: the close could fill, and the clock may run.
+    let anchor = env.account(1).await.lo - 1;
+    env.launch_at(&l, anchor, anchor, anchor).await;
+    env.send(&[with(env.oor_ix(1), &[l.perps, l.curve])], &[]).await.unwrap();
+    assert_ne!(env.account(1).await.out_of_range_since, 0);
+    env.step(test_params().grace_slots).await;
+    // Spot then runs away from the anchor: the close is refused, so the forfeit is too.
+    env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
+    let ix = with(env.forfeit_ix(1, env.authority_usdc), &[l.perps, l.curve]);
+    fails_with(env.send(&[ix], &[]).await, ZkError::SpotOutsideBand);
+    assert_eq!(env.account(1).await.status, Status::PendingClose);
+}
