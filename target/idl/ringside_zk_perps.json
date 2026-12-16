@@ -126,7 +126,8 @@
       "name": "close_keyring",
       "docs": [
         "Owner only: deletes the keyring and returns its rent. Whatever it sealed can no longer be opened from",
-        "chain, so the page should only offer this once no position needs it."
+        "chain, so the page should only offer this once no position needs it. `expected_version` must be the",
+        "version the client read."
       ],
       "discriminator": [
         89,
@@ -174,7 +175,12 @@
           }
         }
       ],
-      "args": []
+      "args": [
+        {
+          "name": "expected_version",
+          "type": "u64"
+        }
+      ]
     },
     {
       "name": "crank_funding",
@@ -2993,7 +2999,7 @@
           {
             "name": "version",
             "docs": [
-              "Counts changes, starting at 0. Checked by `set_keyring_secrets` and `rekey_keyring`."
+              "Counts changes, starting at the slot of `init_keyring`. Checked by every change after `init_keyring`."
             ],
             "type": "u64"
           },
