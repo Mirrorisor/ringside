@@ -575,8 +575,9 @@ pub mod ringside_zk_perps {
         check_envelope_set(&envelopes)?;
         let k = &mut ctx.accounts.keyring;
         k.owner = ctx.accounts.owner.key();
-        // Starts at the current slot, so a keyring closed and created again never reuses a version a stale tab read.
-        k.version = Clock::get()?.slot;
+        // Starts at the current slot times 2^20, so a keyring closed and created again starts past any version a
+        // stale tab read, unless the old one saw over a million changes per elapsed slot.
+        k.version = Clock::get()?.slot.checked_mul(KEYRING_VERSION_PER_SLOT).ok_or(ZkError::Overflow)?;
         k.salt = salt;
         k.secrets = secrets;
         k.envelopes = envelopes;

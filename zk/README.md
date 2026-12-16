@@ -123,8 +123,10 @@ read by `client/src/zk/keyring.ts`). The program stores ciphertext only and neve
 
 An envelope's first byte is its kind (1 passkey, 2 recovery code, 3 wallet signature) and the next 32 its id: the hash
 of the passkey's credential id, or zero for the other two kinds, so there is at most one recovery and one wallet
-envelope. `version` counts changes; the two calls that replace the secrets take the version the client read, so a tab
-working from an old copy cannot overwrite a newer root secret.
+envelope. `version` counts changes. It starts at the creating slot times 2^20, not 0, so a keyring closed and created again
+starts past any version an old tab read. Every call except `init_keyring` (put, remove, set, rekey and close) takes the
+`version` the client read and fails with `KeyringStale` otherwise, so a tab working from an old copy cannot overwrite
+newer state.
 
 ## v1 simplifications (to revisit in Plan 3)
 
