@@ -163,9 +163,6 @@ pub mod ringside_zk_perps {
     ) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
-        // ZKP-01 (defence in depth): a market that already has a PerpsMarket source takes no new positions. Closes,
-        // settles and forfeits are untouched, so nobody is stuck.
-        require!(!matches!(m.price_source, PriceSource::PerpsMarket(_)), ZkError::PriceSourceDisabled);
         require!((tier_index as usize) < m.tiers.len(), ZkError::BadTier);
         let tier = m.tiers[tier_index as usize];
         let mark = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?.q64;
@@ -297,6 +294,9 @@ pub mod ringside_zk_perps {
             });
         if provable {
             let mark = mark.unwrap_or_default();
+            // On a market priced from a ringside_perps market, open only while the anchor is current (the launch fill rule): otherwise
+            // this errors and the keeper retries, and an open that never gets a current anchor expires at the end of its window.
+            check_fill_price(m, ctx.remaining_accounts, mark, clock.slot, clock.unix_timestamp)?;
             a.entry_q64 = mark;
             a.max_payout_mult = m.max_payout_mult;
             a.close_fee = m.close_fee;
@@ -396,10 +396,35 @@ pub mod ringside_zk_perps {
     }
 
     /// Owner only: asks to close. A keeper fills it after the fill delay at the then-current mark.
+    /// On a market priced from an account, pass that account (as for `mark_out_of_range`): the request updates the out-of-range clock exactly as
+    /// `mark_out_of_range` would (starts it, restarts it after a gap, resets it when back in range), so asking to close does not make a late
+    /// exit look like an early one. A price the source cannot give right now is skipped (stale; on Pyth also an unusable update in the pinned
+    /// feed account); any other price error fails the request. On a launch (`PerpsMarket`) market an anchor that is stale or not yet rolled to the
+    /// current TWAP window fails with `StaleAnchor` instead: crank the perps market in the same transaction first.
     pub fn request_close(ctx: Context<RequestClose>) -> Result<()> {
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::Open, ZkError::WrongStatus);
         let clock = Clock::get()?;
+        let m = &ctx.accounts.market;
+        match current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp) {
+            // On a launch market the anchor must be in the current window (as a crank leaves it), not just fresh: a crank now would move it.
+            Ok(Mark { slot: price_slot, .. })
+                if matches!(m.price_source, PriceSource::PerpsMarket(_))
+                    && clock.slot.saturating_sub(price_slot) >= ringside_perps::TWAP_WINDOW_SLOTS =>
+            {
+                return err!(ZkError::StaleAnchor)
+            }
+            Ok(Mark { q64: mark, slot: price_slot, .. }) => {
+                a.observe_range(mark, price_slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp)
+            }
+            // On a launch market a stale anchor is the normal state between cranks, and the owner could time the request for it: refuse.
+            Err(e) if is_stale_mark(&e) && matches!(m.price_source, PriceSource::PerpsMarket(_)) => return err!(ZkError::StaleAnchor),
+            Err(e) => {
+                if !no_usable_price(&e, m, ctx.remaining_accounts) {
+                    return Err(e);
+                }
+            }
+        }
         a.status = Status::PendingClose;
         a.request_slot = clock.slot;
         // Until the close fill, the request time (a Pyth fill needs a price published after it).
@@ -419,6 +444,9 @@ pub mod ringside_zk_perps {
         // The close mark must be unknown at request time, like the open fill price.
         require!(mk.newer_than(a.request_slot, a.closed_ts), ZkError::PriceNotNewer);
         let mark = mk.q64;
+        // The launch fill rule, as for opens: a close waits (the keeper retries) until the anchor is current. The position stays
+        // PendingClose meanwhile, so it is still watched for range and can still be forfeited (see `forfeit` for the terms).
+        check_fill_price(m, ctx.remaining_accounts, mark, clock.slot, clock.unix_timestamp)?;
         accrue_funding(m, clock.unix_timestamp)?;
         a.close_mark_q64 = mark;
         a.close_index = m.funding_index;
@@ -439,24 +467,15 @@ pub mod ringside_zk_perps {
         require!(a.status == Status::Open || a.status == Status::PendingClose, ZkError::WrongStatus);
         let m = &ctx.accounts.market;
         let Mark { q64: mark, slot: price_slot, .. } = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
-        if a.out_of_range(mark, clock.unix_timestamp) {
-            // 0 means "in range", so never store slot 0. A gap in observation (the position may have been
-            // back in range unseen) restarts the clock instead of continuing it.
-            let gap = price_slot.saturating_sub(a.oor_price_slot) > m.max_mark_age_slots;
-            if a.out_of_range_since == 0 || gap {
-                a.out_of_range_since = clock.slot.max(1);
-            }
-            a.oor_price_slot = price_slot;
-        } else {
-            a.out_of_range_since = 0;
-            a.oor_price_slot = 0;
-        }
+        a.observe_range(mark, price_slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp);
         Ok(())
     }
 
     /// Permissionless forced close of an open or closing (`PendingClose`) position that stayed out of range (or expired) for `grace_slots`.
-    /// Same bookkeeping as `fill_close` at the current mark; the owner keeps the right to claim (with the
-    /// penalty) until the claim window ends. The keeper is paid `keeper_reward` (or what insurance holds).
+    /// Same bookkeeping as `fill_close` at the current mark, priced at the mark alone for every status (the launch fill rule does not
+    /// apply); the owner keeps the right to claim (with the penalty) until the claim window ends. A `PendingClose` position whose close
+    /// was requested while it was still in range and unexpired is forfeited with no penalty and the settle window instead.
+    /// The keeper is paid `keeper_reward` (or what insurance holds).
     pub fn forfeit(ctx: Context<Forfeit>) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
@@ -475,6 +494,13 @@ pub mod ringside_zk_perps {
             a.out_of_range_since = 0;
             a.oor_price_slot = 0;
             return Ok(());
+        }
+        // A close that was already pending when the position left range (it was requested before the clock started and before the range
+        // expired) is forfeited without the late-claim penalty and keeps the longer settle window (ZKP-02). A close requested after the
+        // position was out of range gets no such relief. `closed_ts` still holds the request time here.
+        if a.status == Status::PendingClose && a.out_of_range_since > a.request_slot && a.closed_ts <= a.range_expiry {
+            a.forfeit_penalty_bps = 0;
+            a.claim_window_secs = a.claim_window_secs.max(a.settle_window_secs);
         }
         a.close_mark_q64 = mark;
         a.close_index = m.funding_index;

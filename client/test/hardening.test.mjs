@@ -274,26 +274,32 @@ test("OC-05: a Redis outage under load does not leave stale timers destroying he
   c["sock"].destroy();
   await new Promise((r) => setTimeout(r, 20));
   let up = null;
+  let upAt = 0;
   const t0 = Date.now();
   const storm = (async () => {
     const results = [];
-    while (Date.now() - t0 < 1500) {
+    // Keeps going for 1.3 s after the recovery, however long the fake server took to start (and stops after 10 s regardless).
+    while ((up === null || Date.now() - upAt < 1300) && Date.now() - t0 < 10_000) {
       for (let i = 0; i < 20; i++) results.push(budget.spentToday("k").then((v) => ({ ok: true, at: Date.now(), v }), () => ({ ok: false, at: Date.now() })));
       await new Promise((r) => setTimeout(r, 40));
     }
     return Promise.all(results);
   })();
   await new Promise((r) => setTimeout(r, 500));
-  up = await fakeRedis({ port }); // recovery after ~0.5 s
-  const upAt = Date.now();
-  const results = await storm;
-  const firstOk = results.filter((r) => r.ok).sort((a, b) => a.at - b.at)[0];
-  assert.ok(firstOk, "some request succeeded after recovery");
-  assert.ok(firstOk.at - upAt < 1000, `recovered within 1 s (took ${firstOk.at - upAt} ms)`);
-  assert.ok(up.log.conns <= 10, `a bounded number of sockets reached the recovered server (${up.log.conns})`);
-  assert.ok(results.filter((r) => r.ok && r.at > upAt + 1000).length > 0, "and it keeps working");
-  c.close();
-  up.server.close();
+  try {
+    up = await fakeRedis({ port }); // recovery after ~0.5 s
+    upAt = Date.now();
+    const results = await storm;
+    const firstOk = results.filter((r) => r.ok).sort((a, b) => a.at - b.at)[0];
+    assert.ok(firstOk, "some request succeeded after recovery");
+    assert.ok(firstOk.at - upAt < 1000, `recovered within 1 s (took ${firstOk.at - upAt} ms)`);
+    assert.ok(up.log.conns <= 10, `a bounded number of sockets reached the recovered server (${up.log.conns})`);
+    assert.ok(results.filter((r) => r.ok && r.at > upAt + 1000).length > 0, "and it keeps working");
+  } finally {
+    // Closed even when an assertion fails, so a failure cannot keep the event loop (and the whole test run) alive.
+    c.close();
+    up?.server.close();
+  }
 });
 
 test("OC-05: a RespClient built while Redis refuses connections does not crash; the first command reports it", async () => {

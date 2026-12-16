@@ -196,3 +196,20 @@ The comment said 349/365; the code reads the token 0 halves at 341/357 (349/365 
 **Upgrade.** Run `resize_withdrawal` on existing requests (`client/scripts/resize-accounts.ts`; `WITHDRAWAL_LEN` is now 81); `cancel_ts` reads as zero (never cancelled).
 
 **Tests.** `n5_cancel_then_re_request_waits_out_the_cooldown`, `n5_adding_to_an_open_request_and_a_first_request_have_no_cooldown`, and `f2_expired_withdrawal_cannot_complete_and_re_request_restarts_the_delay` (expiry cooldown); the layout pin is `withdrawal_request_size_matches_resize_script`.
+
+## Z1 (critical): private fills on a launch market used the lagging band anchor
+
+**What.** A ZK market priced from a ringside_perps market (`PriceSource::PerpsMarket`) filled opens and closes at the perps market's `band_anchor_q64`. The anchor follows the TWAP by at most 15% per 750-slot window, and only when the perps market is touched, while the token trades on the curve at its live price. Anyone who saw the price move could ask to open on the side the anchor was about to follow, and close once it had (attack review of 13 Dec 2026, risk 1). Public perps charge the worse of mark and spot; the ZK program never learns the side, so it cannot.
+
+**Fix.** On these markets `fill_open` and `fill_close` also read the curve (and the pool, observation and vaults from tier 1, as perps' `price_view` does), and fill only while both the TWAP and the spot price lie inside the market's `band_bps` around the anchor they fill at. Otherwise they fail with the new error `SpotOutsideBand` (appended to `ZkError` after the keyring errors, followed by `StaleAnchor`) and the keeper retries. The TWAP check stops one transaction from pushing spot back to the anchor for the fill. An open that never gets a current anchor ends at the end of its window by the existing path (collateral back, open fee to insurance); a pending close waits and is still watched for range. `forfeit` is unchanged: liquidations use the mark, as in public perps. Remaining accounts for fills on these markets are now `[perps market, curve, pool, observation, token vault, wSOL vault]` (the last four from tier 1). No account layout or `MarketParams` change.
+
+**Not in this fix.** The keeper fill reward, the launch-market open-interest cap and the three-window wait after the cross from the same plan. The keeper does not serve perps-priced ZK markets yet, and the page only closes Tier 0 ones (it cranks the perps market in the same transaction).
+
+**Still disabled (ZKP-01).** `validate_params` still refuses a `PerpsMarket` source with `PriceSourceDisabled`, so `init_market` cannot create a launch market (and `set_params` cannot change a market's source at all). Only the `request_open` refusal was lifted. Before a reviewed program upgrade lifts the creation refusal:
+- a launch keeper must observe every launch position at least once per `max_mark_age_slots` (otherwise a gap restarts the out-of-range clock after a late close request, which then gets the penalty waiver) and crank before it fills;
+- `max_mark_age_slots` must be capped at `TWAP_WINDOW_SLOTS` (750) for launch markets, or `current_mark` must refuse an anchor a crank would roll, because `forfeit` and `mark_out_of_range` still read a fresh but unrolled anchor;
+- `keeper_reward <= open_fee + close_fee` must be enforced or on the deploy checklist;
+- the page must be able to close graduated (Tier 1) launch markets;
+- the target cluster must be checked for existing `PerpsMarket` markets, since `request_open` no longer refuses them.
+
+**Tests.** `state.rs` unit tests (`within_band_is_the_floored_band_around_the_anchor`, `launch_fill_rule_*`) and `tests/tests/zk_launch_fill.rs`: an open is refused while spot or the TWAP is 5% from the anchor, without the curve or with another market's curve, and fills at the anchor once both are inside the band; an open that never gets there expires with its window; a close waits the same way and fills at the caught-up anchor.

@@ -1,4 +1,5 @@
 use anchor_lang::prelude::*;
+use ringside_launch::Curve;
 use ringside_perps::pyth;
 use ringside_perps::Market as PerpsMarket;
 
@@ -320,6 +321,10 @@ pub enum ZkError {
     KeyringNeedsEnvelope,
     #[msg("the keyring changed since it was read; read it again")]
     KeyringStale,
+    #[msg("the launch price has moved outside the band around the mark; the fill waits for the mark to catch up")]
+    SpotOutsideBand,
+    #[msg("the launch anchor is stale or not rolled to the current window: crank the perps market in the same transaction before asking to close")]
+    StaleAnchor,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -381,6 +386,22 @@ impl ZkAccount {
     /// A parameter change does not start any clock: a live position keeps the risk terms it opened under.
     pub fn out_of_range(&self, mark: u128, now: i64) -> bool {
         mark < self.lo || mark > self.hi || now > self.range_expiry
+    }
+
+    // One observation of the mark against the range: the grace clock's only writer (`mark_out_of_range` and `request_close` both call it).
+    // Out of range starts the clock, or restarts it after a gap in observation (the position may have been back in range unseen); back
+    // in range and unexpired resets it. Slot 0 means "in range", so a started clock never stores 0.
+    pub fn observe_range(&mut self, mark: u128, price_slot: u64, max_mark_age_slots: u64, slot: u64, now: i64) {
+        if self.out_of_range(mark, now) {
+            let gap = price_slot.saturating_sub(self.oor_price_slot) > max_mark_age_slots;
+            if self.out_of_range_since == 0 || gap {
+                self.out_of_range_since = slot.max(1);
+            }
+            self.oor_price_slot = price_slot;
+        } else {
+            self.out_of_range_since = 0;
+            self.oor_price_slot = 0;
+        }
     }
 
     /// The tier this account escrowed (collateral plus open fee).
@@ -531,6 +552,54 @@ pub fn fill_mark(market: &ZkMarket, rem: &[AccountInfo], slot: u64, now: i64) ->
     Ok(mk)
 }
 
+/// Whether `price` sits inside the market's band around `anchor`: `[anchor*(1e4-b)/1e4, anchor*(1e4+b)/1e4]`, floored as `band_near`
+/// computes a band. Both prices are `< 2^96` here, so the products fit u128.
+pub fn within_band(band_bps: u16, anchor: u128, price: u128) -> bool {
+    let b = band_bps as u128;
+    if b >= 10_000 || anchor >= (1u128 << PRICE_BITS) || price >= (1u128 << PRICE_BITS) {
+        return false;
+    }
+    anchor * (10_000 - b) / 10_000 <= price && price <= anchor * (10_000 + b) / 10_000
+}
+
+/// The launch fill rule (attack review, risk 1), for a fill at `mark` on a `PerpsMarket`-priced market; any other source passes.
+///
+/// There the mark is the perps market's band anchor, which trails the token's price: it follows the TWAP by at most 15% per 750-slot
+/// window, and only moves when the perps market is touched. Anyone who sees the price move knows where the anchor goes next, so a fill
+/// at the anchor is a free option against the LP. Public perps close that gap by charging the worse of mark and spot for the trader. A
+/// private fill cannot, because the program never learns the position's side. So it fills only while the anchor is current: the perps
+/// market's TWAP (which one transaction cannot move) and its spot (which the TWAP trails) must both sit inside the market's band
+/// (`band_bps`) around the anchor. The move the anchor still has to make is then at most the band, which is smaller than the fees of
+/// trading on it. Otherwise this errors with `SpotOutsideBand` and the keeper retries; an open that never gets a current anchor
+/// expires at the end of its open window as usual. Forfeits do not use this rule: like public perps' liquidations they price at the
+/// mark alone, since spot can be pushed inside one transaction to force or block one.
+///
+/// Remaining accounts after the perps market (`rem[0]`, checked by `current_mark`): its curve (`rem[1]`, owned by `ringside_launch`)
+/// and, once the market has graduated (tier 1 and up), the four Raydium pool accounts `ringside_perps::price_view` reads
+/// (`[pool, observation, token vault, wSOL vault]`).
+pub fn check_fill_price(market: &ZkMarket, rem: &[AccountInfo], mark: u128, slot: u64, now: i64) -> Result<()> {
+    let PriceSource::PerpsMarket(key) = market.price_source else { return Ok(()) };
+    let pm_info = rem.first().ok_or(ZkError::BadPriceAccount)?;
+    require_keys_eq!(pm_info.key(), key, ZkError::BadPriceAccount);
+    require_keys_eq!(*pm_info.owner, ringside_perps::ID, ZkError::BadPriceAccount);
+    let pm = Box::new(PerpsMarket::try_deserialize(&mut &pm_info.try_borrow_data()?[..]).map_err(|_| error!(ZkError::BadPriceAccount))?);
+    let curve_info = rem.get(1).ok_or(ZkError::BadPriceAccount)?;
+    require_keys_eq!(curve_info.key(), pm.curve, ZkError::BadPriceAccount);
+    require_keys_eq!(*curve_info.owner, ringside_launch::ID, ZkError::BadPriceAccount);
+    let curve = Box::new(Curve::try_deserialize(&mut &curve_info.try_borrow_data()?[..]).map_err(|_| error!(ZkError::BadPriceAccount))?);
+    let view = ringside_perps::price_view(&pm, &curve, &rem[2..], slot, now).map_err(|_| error!(ZkError::BadPriceAccount))?;
+    require!(
+        within_band(market.band_bps, mark, view.twap) && within_band(market.band_bps, mark, view.spot),
+        ZkError::SpotOutsideBand
+    );
+    Ok(())
+}
+
+/// Whether a `current_mark` error is the price being stale (as opposed to a wrong or unreadable account).
+pub fn is_stale_mark(e: &Error) -> bool {
+    matches!(e, Error::AnchorError(e) if e.error_code_number == anchor_lang::error::ERROR_CODE_OFFSET + ZkError::StaleMark as u32)
+}
+
 /// Whether a `current_mark` error means the market's own price source has no usable price right now, as
 /// opposed to the caller passing a wrong account. A stale price always counts. On Pyth, a fully read but unusable
 /// update in the pinned push-oracle account counts too (confidence over 2%, not fully verified, or a price that
@@ -589,8 +658,10 @@ pub fn validate_params(p: &MarketParams) -> Result<()> {
     require!(p.max_mark_age_slots >= 1 && p.refresh_slack_secs > 0 && p.open_window_slots >= 1, ZkError::BadParams);
     require!(p.oi_insurance_mult_bps >= 1 && p.grace_slots >= 1 && p.fill_delay_slots >= 1, ZkError::BadParams);
     match p.price_source {
-        // ZKP-01: disabled on every build. A PerpsMarket market fills at the lagging TWAP anchor; it stays
-        // refused until the launch-pricing fix (Z1, commit 1afbfd0 on the audit branch) is merged to main.
+        // ZKP-01: new PerpsMarket markets stay refused on every build. The launch-pricing and close fixes (ZKP-02) are in, but
+        // lifting this needs, first: a launch keeper that observes every launch position at least once per `max_mark_age_slots`
+        // and cranks before it fills; `max_mark_age_slots` capped at `TWAP_WINDOW_SLOTS` (750) for launch markets; and `forfeit` and
+        // `mark_out_of_range` no longer reading a fresh but unrolled anchor (see docs/security-fixes.md, Z1).
         PriceSource::PerpsMarket(_) => return err!(ZkError::PriceSourceDisabled),
         // An authority mark can only be posted by `set_mark`, which exists in devnet builds only.
         #[cfg(not(any(feature = "devnet", test)))]
@@ -943,5 +1014,183 @@ mod tests {
         m.max_rate_per_hour = 100_000_000;
         m.range_lifetime_secs = 86_400;
         assert_eq!(fmax(&m), 2_400_000_000);
+    }
+
+    #[test]
+    fn within_band_is_the_floored_band_around_the_anchor() {
+        let a = 1u128 << 64;
+        let (lo, hi) = (a * 9_900 / 10_000, a * 10_100 / 10_000);
+        assert!(within_band(100, a, a));
+        assert!(within_band(100, a, lo) && within_band(100, a, hi), "edges are inside");
+        assert!(!within_band(100, a, lo - 1) && !within_band(100, a, hi + 1));
+        assert!(within_band(0, a, a) && !within_band(0, a, a + 1), "a zero band takes only the anchor itself");
+        assert!(!within_band(10_000, a, a), "a band of 100% or more is refused");
+        assert!(!within_band(100, 1u128 << 96, 1u128 << 96) && !within_band(100, a, 1u128 << 96), "prices must fit the circuits' width");
+    }
+
+    fn zk_code(e: Error) -> u32 {
+        match e {
+            Error::AnchorError(a) => a.error_code_number,
+            Error::ProgramError(p) => panic!("expected a ZkError, got {p:?}"),
+        }
+    }
+
+    fn zk_err(z: ZkError) -> u32 {
+        anchor_lang::error::ERROR_CODE_OFFSET + z as u32
+    }
+
+    /// A launch curve at `spot` (Q64) whose TWAP over the last window is `twap`, at slot `slot`: one observation one slot back holding
+    /// `twap` for that slot.
+    fn curve_bytes(spot: u128, twap: u128, slot: u64) -> Vec<u8> {
+        let mut c = Curve::try_deserialize(&mut &{
+            let mut d = Curve::DISCRIMINATOR.to_vec();
+            d.extend(vec![0u8; Curve::INIT_SPACE]);
+            d
+        }[..])
+        .unwrap();
+        c.virtual_sol = 1;
+        c.virtual_tokens = 1;
+        c.last_price_q64 = spot;
+        c.last_slot = slot;
+        c.price_cumulative = twap;
+        c.observations[0] = ringside_launch::Observation { slot: slot - 1, cumulative: 0 };
+        c.obs_count = 1;
+        let mut raw = vec![0u8; 8 + Curve::INIT_SPACE];
+        let mut w = &mut raw[..];
+        c.try_serialize(&mut w).unwrap();
+        raw
+    }
+
+    fn perps_bytes(curve: Pubkey, anchor: u128, anchor_slot: u64, tier: u8) -> Vec<u8> {
+        let mut pm = PerpsMarket::try_deserialize(&mut &{
+            let mut d = PerpsMarket::DISCRIMINATOR.to_vec();
+            d.extend(vec![0u8; PerpsMarket::INIT_SPACE]);
+            d
+        }[..])
+        .unwrap();
+        pm.curve = curve;
+        pm.tier = tier;
+        pm.band_anchor_q64 = anchor;
+        pm.band_anchor_slot = anchor_slot;
+        let mut raw = vec![0u8; 8 + PerpsMarket::INIT_SPACE];
+        let mut w = &mut raw[..];
+        pm.try_serialize(&mut w).unwrap();
+        raw
+    }
+
+    struct Launch {
+        pm_key: Pubkey,
+        curve_key: Pubkey,
+        pm_owner: Pubkey,
+        curve_owner: Pubkey,
+        pm: Vec<u8>,
+        curve: Vec<u8>,
+    }
+
+    impl Launch {
+        /// A Tier 0 perps market anchored at `anchor` (at `slot`) on a curve at `spot` with TWAP `twap`.
+        fn new(anchor: u128, twap: u128, spot: u128, slot: u64) -> Self {
+            let curve_key = Pubkey::new_unique();
+            Launch {
+                pm_key: Pubkey::new_unique(),
+                curve_key,
+                pm_owner: ringside_perps::ID,
+                curve_owner: ringside_launch::ID,
+                pm: perps_bytes(curve_key, anchor, slot, 0),
+                curve: curve_bytes(spot, twap, slot),
+            }
+        }
+
+        /// `check_fill_price` with the perps market and the curve passed (only the perps market when `with_curve` is false).
+        fn check(&mut self, m: &ZkMarket, mark: u128, slot: u64, with_curve: bool) -> Result<()> {
+            let (mut l1, mut l2) = (1u64, 1u64);
+            let pm = AccountInfo::new(&self.pm_key, false, false, &mut l1, &mut self.pm, &self.pm_owner, false, 0);
+            let curve = AccountInfo::new(&self.curve_key, false, false, &mut l2, &mut self.curve, &self.curve_owner, false, 0);
+            let rem = if with_curve { vec![pm, curve] } else { vec![pm] };
+            check_fill_price(m, &rem, mark, slot, 0)
+        }
+    }
+
+    #[test]
+    fn launch_fill_rule_fills_only_while_twap_and_spot_sit_in_the_band() {
+        let a = 1u128 << 64;
+        let slot = 10_000;
+        let mut l = Launch::new(a, a, a, slot);
+        let mut m = market(PriceSource::PerpsMarket(l.pm_key));
+        m.band_bps = 100;
+        // The curve agrees with the anchor: the fill goes ahead.
+        l.check(&m, a, slot, true).unwrap();
+        // One unit past the band's top edge, in spot or in the TWAP, is refused.
+        let edge = a * 10_100 / 10_000;
+        for (twap, spot) in [(a, edge + 1), (edge + 1, a)] {
+            let mut l = Launch::new(a, twap, spot, slot);
+            m.price_source = PriceSource::PerpsMarket(l.pm_key);
+            assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), zk_err(ZkError::SpotOutsideBand));
+        }
+        // Spot ran ahead (the move a trader can see before the anchor follows): refused, whichever way it went.
+        for spot in [a * 10_500 / 10_000, a * 9_500 / 10_000] {
+            let mut l = Launch::new(a, a, spot, slot);
+            m.price_source = PriceSource::PerpsMarket(l.pm_key);
+            assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), zk_err(ZkError::SpotOutsideBand));
+        }
+        // Spot pushed back next to the anchor inside the transaction, but the TWAP (which one transaction cannot move) is still away:
+        // refused. This is also the anchor held back by the 15% per window clamp.
+        for twap in [a * 11_500 / 10_000, a * 8_500 / 10_000] {
+            let mut l = Launch::new(a, twap, a, slot);
+            m.price_source = PriceSource::PerpsMarket(l.pm_key);
+            assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), zk_err(ZkError::SpotOutsideBand));
+        }
+        // Both inside the band, at its edges: fills.
+        let mut l = Launch::new(a, a * 10_100 / 10_000, a * 9_900 / 10_000, slot);
+        m.price_source = PriceSource::PerpsMarket(l.pm_key);
+        l.check(&m, a, slot, true).unwrap();
+        // A wider band lets the same divergence through: the band is the market's own `band_bps`.
+        let mut l = Launch::new(a, a, a * 10_500 / 10_000, slot);
+        m.price_source = PriceSource::PerpsMarket(l.pm_key);
+        assert!(l.check(&m, a, slot, true).is_err());
+        m.band_bps = 500;
+        l.check(&m, a, slot, true).unwrap();
+    }
+
+    #[test]
+    fn launch_fill_rule_checks_the_perps_market_and_its_curve() {
+        let a = 1u128 << 64;
+        let slot = 10_000;
+        let bad = zk_err(ZkError::BadPriceAccount);
+        let mut l = Launch::new(a, a, a, slot);
+        let mut m = market(PriceSource::PerpsMarket(l.pm_key));
+        m.band_bps = 100;
+        assert_eq!(zk_code(l.check(&m, a, slot, false).unwrap_err()), bad, "the curve is required");
+        // Another curve than the perps market's own.
+        l.curve_key = Pubkey::new_unique();
+        assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), bad, "wrong curve key");
+        // The right key but not owned by the launch program.
+        let mut l = Launch::new(a, a, a, slot);
+        m.price_source = PriceSource::PerpsMarket(l.pm_key);
+        l.curve_owner = Pubkey::new_unique();
+        assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), bad, "wrong curve owner");
+        // Not a curve (wrong discriminator).
+        let mut l = Launch::new(a, a, a, slot);
+        m.price_source = PriceSource::PerpsMarket(l.pm_key);
+        l.curve.iter_mut().take(8).for_each(|b| *b = 7);
+        assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), bad, "not a curve");
+        // Another perps market than the zk market's source.
+        let mut l = Launch::new(a, a, a, slot);
+        m.price_source = PriceSource::PerpsMarket(Pubkey::new_unique());
+        assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), bad, "wrong perps market");
+        // A graduated market prices from its Raydium pool: without the pool accounts the fill cannot go ahead.
+        let mut l = Launch::new(a, a, a, slot);
+        l.pm = perps_bytes(l.curve_key, a, slot, 1);
+        m.price_source = PriceSource::PerpsMarket(l.pm_key);
+        assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), bad, "graduated market without its pool");
+    }
+
+    #[test]
+    fn launch_fill_rule_leaves_other_price_sources_alone() {
+        for source in [PriceSource::Authority, PriceSource::Pyth([1; 32])] {
+            let mut m = market(source);
+            m.band_bps = 100;
+            check_fill_price(&m, &[], 1u128 << 64, 10_000, 0).unwrap();
+        }
     }
 }
