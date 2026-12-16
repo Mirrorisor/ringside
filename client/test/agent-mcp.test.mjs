@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
-import { McpServer, serveStdio, TOOLS } from "../dist/agent/mcp.js";
+import { BuyFailedError, McpServer, serveStdio, TOOLS } from "../dist/agent/mcp.js";
 
 function fakeKit(log) {
   return {
@@ -94,7 +94,8 @@ test("stdio: one JSON message per line in and out, bigints as strings, bad lines
 
 function buyer(opts = {}, capabilities = { elicitation: {} }) {
   const bought = [];
-  const t = session({ credits: { count: () => 0, buy: async (n) => { bought.push(n); return n; } }, ...opts }, capabilities);
+  const { buy: _b, ...rest } = opts;
+  const t = session({ credits: { count: () => 0, price: (n) => BigInt(n) * 2_500_000n, buy: opts.buy ? async (n) => { bought.push(n); return opts.buy(n); } : async (n) => { bought.push(n); return n; } }, ...rest }, capabilities);
   const answer = async (p, action = "accept", content = { confirm: true }) => {
     await new Promise((r) => setImmediate(r));
     const ask = t.out.filter((m) => m.method === "elicitation/create").pop();
@@ -108,7 +109,9 @@ test("OC-12: buy_credits asks the user for each buy and buys only on an accept",
   const { s, init, bought, answer } = buyer();
   await init();
   const a = await answer(call(s, "buy_credits", { bundle: 3 }, 20));
-  assert.match(a.ask.params.message, /buy 3 credit bundles/);
+  assert.match(a.ask.params.message, /7\.5 USDC.*3 credit bundles/);
+  assert.match(a.ask.params.message, /^Buy credits/);
+  assert.equal(a.ask.params.requestedSchema.properties.confirm.title, "Allow this credit purchase");
   assert.deepEqual(bought, [3]);
   const d = await answer(call(s, "buy_credits", { bundle: 1 }, 21), "decline", undefined);
   assert.match(d.r.result.content[0].text, /did not allow/);
@@ -149,4 +152,82 @@ test("OC-12: a daily spend guard is on by default and rolls over at the next UTC
   const small = buyer({ maxBundlesPerDay: 2 });
   await small.init();
   assert.match((await call(small.s, "buy_credits", { bundle: 3 }, 44)).result.content[0].text, /daily limit of 2/);
+});
+
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+test("round 1 (M9): there is no switch for the buy confirmation", async () => {
+  const { s, init, bought, answer, out } = buyer({ confirmEachBuy: false, confirmEachTrade: false });
+  await init();
+  const p = call(s, "buy_credits", { bundle: 1 }, 50);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(out.filter((m) => m.method === "elicitation/create").length, 1, "asked anyway");
+  assert.deepEqual(bought, []);
+  await answer(p, "decline", undefined);
+  assert.deepEqual(bought, []);
+});
+
+test("round 1 (M8): a buy needs a price to show, and shows it", async () => {
+  const t = session({ credits: { count: () => 0, buy: async () => 1 } }, { elicitation: {} });
+  await t.init();
+  assert.match((await call(t.s, "buy_credits", { bundle: 1 }, 60)).result.content[0].text, /needs a price/);
+  assert.equal(t.out.some((m) => m.method === "elicitation/create"), false);
+  const b = buyer();
+  await b.init();
+  const r = await b.answer(call(b.s, "buy_credits", { bundle: 1 }, 61));
+  assert.match(r.ask.params.message, /2\.5 USDC/);
+});
+
+test("round 1 (M7): the day's count survives a restart, and a corrupt guard file counts as spent", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-guard-"));
+  const now = () => Date.UTC(2026, 11, 16, 9);
+  try {
+    const first = buyer({ dataDir: dir, now });
+    await first.init();
+    await first.answer(call(first.s, "buy_credits", { bundle: 8 }, 70));
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, "buy-guard.json"), "utf8")), { day: Math.floor(now() / 86_400_000), bundles: 8 });
+    const second = buyer({ dataDir: dir, now });
+    await second.init();
+    assert.match((await call(second.s, "buy_credits", { bundle: 3 }, 71)).result.content[0].text, /daily limit of 10/);
+    assert.deepEqual(second.bought, []);
+    await second.answer(call(second.s, "buy_credits", { bundle: 2 }, 72));
+    assert.deepEqual(second.bought, [2]);
+    writeFileSync(join(dir, "buy-guard.json"), "{not json");
+    const third = buyer({ dataDir: dir, now });
+    await third.init();
+    assert.match((await call(third.s, "buy_credits", { bundle: 1 }, 73)).result.content[0].text, /daily limit/);
+    writeFileSync(join(dir, "buy-guard.json"), JSON.stringify({ day: Math.floor(now() / 86_400_000), bundles: -50 }));
+    const neg = buyer({ dataDir: dir, now });
+    await neg.init();
+    assert.match((await call(neg.s, "buy_credits", { bundle: 1 }, 74)).result.content[0].text, /daily limit/, "a negative count is not a bigger budget");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("round 1 (M7): only a certain failure gives the budget back, and the count never goes below zero", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-guard-"));
+  const now = () => Date.UTC(2026, 11, 16, 9);
+  const day = Math.floor(now() / 86_400_000);
+  const count = () => JSON.parse(readFileSync(join(dir, "buy-guard.json"), "utf8")).bundles;
+  try {
+    const sure = buyer({ dataDir: dir, now, buy: async () => { throw new BuyFailedError("refused before paying"); } });
+    await sure.init();
+    const r = await sure.answer(call(sure.s, "buy_credits", { bundle: 4 }, 80));
+    assert.match(r.r.result.content[0].text, /refused before paying/);
+    assert.equal(count(), 0, "refunded");
+    const unsure = buyer({ dataDir: dir, now, buy: async () => { throw new Error("timed out waiting for confirmation"); } });
+    await unsure.init();
+    await unsure.answer(call(unsure.s, "buy_credits", { bundle: 4 }, 81));
+    assert.equal(count(), 4, "a possible payment stays spent");
+    // The file is reset under the buy (say, by the user); a certain failure must not take the count below zero.
+    const reset = buyer({ dataDir: dir, now, buy: async () => { writeFileSync(join(dir, "buy-guard.json"), JSON.stringify({ day, bundles: 1 })); throw new BuyFailedError("no"); } });
+    await reset.init();
+    await reset.answer(call(reset.s, "buy_credits", { bundle: 4 }, 82));
+    assert.equal(count(), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
