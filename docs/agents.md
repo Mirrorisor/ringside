@@ -131,6 +131,12 @@ ship before the month turns. Keys for expired months can be dropped one month af
 checks the payment, signs each blinded message and returns the blind signatures; the kit unblinds, checks each and stores them. The
 issuer learns the paying wallet and the bundle size, never the tokens.
 
+*Unresolved purchases.* The kit saves each purchase (mode 600 wallet file) before paying. If the payment ends `unconfirmed` or the answer
+is lost, the purchase is retried with the same payment on every `buy`, and its credits arrive once it lands. It is forgotten only when the
+payment is proven failed or dropped. Once a saved purchase has waited 10 minutes, a new purchase from the same issuer goes ahead beside it
+on a new quote (one carried purchase per issuer; with two unresolved, `buy` pays nothing new). `abandonPurchases({ issuerUrl })` clears
+purchases older than 8 days, when nothing can be collected any more; `force` is for an operator who has checked the payment on chain.
+
 **Spending.** A service takes one credit per request in a header (`Ringside-Credit: base64`), checks the signature against a live key
 and burns `SHA-256(key_id ‖ nonce)` in the spent store. A second spend is refused. A failed request does not refund the credit.
 

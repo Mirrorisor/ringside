@@ -135,11 +135,14 @@ export interface FacilitatorOptions {
   /**
    * How far back the RPC's signature history reliably reaches (default 1 day; use a history-capable RPC and
    * raise it for longer). A record still unresolved and older than this is never called dropped: the answer
-   * stays "unconfirmed" and the nonce stays held. A sweep resolves records long before this.
+   * stays "unconfirmed" and the nonce stays held. A sweep resolves records long before this. A backstop only: a
+   * "not found" also counts only where the node's ledger (minimumLedgerSlot) reaches back to the send slot.
    */
   historyWindowMs?: number;
   /** Gap between the two agreeing reads a drop needs (default 1 s), so one lagging node behind a balancer cannot decide alone. */
   dropGapMs?: number;
+  /** How long a settle that lost the burn to a twin of the same transaction waits for the twin's record (default 1 s). */
+  twinWaitMs?: number;
   now?: () => number;
   /** Settled-payment log line (spec section 9). Defaults to console.log. */
   log?: (line: string) => void;
@@ -152,6 +155,12 @@ type PendingRecord = { signature: string; payer: string; amount: string; blockha
   /** When the payment was first sent (ms). */
   createdAt: number;
   /**
+   * A slot at or before the one the transaction can land in (the context slot of the settle-time
+   * getLatestBlockhash, read before sending). A "not found" proves nothing unless the node's ledger reaches
+   * back to it. Absent or null: a drop can never be proven.
+   */
+  sendSlot?: string | null;
+  /**
    * The final outcome, once resolved, kept for the nonce's life so late retries never depend on RPC history:
    * landed (a repeat settle returns the same success), dropped or failed (the nonce was released).
    */
@@ -163,7 +172,13 @@ const bindOf = (tx: { signatures: Record<string, Uint8Array | null>; messageByte
   msgHash: createHash("sha256").update(tx.messageBytes).digest("base64"),
 });
 
-type Checked = { ok: true; payer: Address; nonce: string; amount: bigint; signed: Awaited<ReturnType<typeof partiallySignTransaction>>; wire: string; fee: bigint; blockhash: string; lastValid: bigint | null };
+type Checked = { ok: true; payer: Address; nonce: string; amount: bigint; signed: Awaited<ReturnType<typeof partiallySignTransaction>>; wire: string; fee: bigint; blockhash: string; lastValid: bigint | null; sendSlot: bigint | null };
+
+/**
+ * Blocks past the stored last valid height before a drop is proven: the bound comes from the newest blockhash
+ * one node knew, and a node that lags the one that validated the payer's blockhash would under-estimate it.
+ */
+const DROP_MARGIN_BLOCKS = 150n;
 
 const u32 = (d: Uint8Array, o: number) => Buffer.from(d.buffer, d.byteOffset, d.byteLength).readUInt32LE(o);
 const u64 = (d: Uint8Array, o: number) => Buffer.from(d.buffer, d.byteOffset, d.byteLength).readBigUInt64LE(o);
@@ -180,6 +195,8 @@ export class Facilitator {
   private inflightLamports = 0n;
   /** Nonce keys whose first settle is still sending or waiting: no retry may call them dropped meanwhile. */
   private settling = new Set<string>();
+  /** A sweep still running: the next interval skips, so sweeps never overlap as concurrent resolvers. */
+  private sweeping = false;
 
   constructor(private rpc: SponsorRpc, readonly signer: KeyPairSigner, private opts: FacilitatorOptions) {
     this.config = { ...DEFAULT_LIMITS, ...opts.config } as FacilitatorConfig;
@@ -323,14 +340,23 @@ export class Facilitator {
       return withPayer(refuse(403, "spend_too_high", `Would cost the facilitator ${sim.spent} lamports, more than the ${sim.fee} fee.`, { details: { spent: sim.spent, fee: sim.fee } }));
     }
     // The newest blockhash's last valid height bounds this one's: it was made no later than the latest confirmed block.
+    // Its context slot is a slot no later than the one this transaction can land in (it is sent after this read).
     let lastValid: bigint | null = null;
-    if (forSettle) try {
-      const latest = await rpcRetry(() => (this.rpc as unknown as { getLatestBlockhash(c: unknown): { send(): Promise<{ value: { lastValidBlockHeight: bigint } }> } }).getLatestBlockhash({ commitment: "confirmed" }).send());
-      lastValid = BigInt(latest.value.lastValidBlockHeight);
-    } catch {
-      /* unknown: a drop can then never be proven, so the payment stays pending */
+    let sendSlot: bigint | null = null;
+    if (forSettle) {
+      for (let i = 0; i < 3 && (lastValid === null || sendSlot === null); i++) {
+        try {
+          const latest = await rpcRetry(() => (this.rpc as unknown as { getLatestBlockhash(c: unknown): { send(): Promise<{ context?: { slot?: bigint | number }; value: { lastValidBlockHeight: bigint } }> } }).getLatestBlockhash({ commitment: "confirmed" }).send());
+          lastValid = BigInt(latest.value.lastValidBlockHeight);
+          sendSlot = latest.context?.slot === undefined || latest.context.slot === null ? null : BigInt(latest.context.slot);
+        } catch {
+          if (i < 2) await sleep(200);
+        }
+      }
+      // Without both, a drop could never be proven and the nonce would be held for its whole life: send nothing.
+      if (lastValid === null || sendSlot === null) return withPayer(refuse(503, "send_failed", "Could not read the chain's current block, so nothing was sent. Retry settle with the same quote."));
     }
-    return { ok: true, payer: s.payer, nonce: q.nonce, amount: q.amount, signed, wire, fee: sim.fee, blockhash: s.blockhash, lastValid };
+    return { ok: true, payer: s.payer, nonce: q.nonce, amount: q.amount, signed, wire, fee: sim.fee, blockhash: s.blockhash, lastValid, sendSlot };
   }
 
   /** POST /verify: read-only, burns nothing. */
@@ -370,7 +396,11 @@ export class Facilitator {
     this.inflightLamports += worst;
     try {
       const r = await this.check(payload, req, true);
-      if (!r.ok) return fail(r.code, r.message, r.payer);
+      if (!r.ok) {
+        // The nonce was burned after this request looked for a stored payment: it may be a twin of this very transaction.
+        if (r.code === "nonce_spent") return (await this.twin(payload, req, fail)) ?? fail(r.code, r.message, r.payer);
+        return fail(r.code, r.message, r.payer);
+      }
 
       // Atomic burn before sending: of two settles of one quote, only one sends.
       let first: boolean;
@@ -380,20 +410,14 @@ export class Facilitator {
         return fail("spent_store_unavailable", "Could not record the nonce. Retry shortly.", r.payer);
       }
       if (!first) {
-        // The twin that won the burn is sending this very transaction: say "unconfirmed" (retry to collect),
-        // never "nonce_spent", so a caller does not treat a payment in flight as lost or refused.
-        try {
-          const raw = await this.pending.get(nonceKey(network, r.nonce));
-          const other = raw ? (JSON.parse(raw) as PendingRecord) : null;
-          const mine = bindOf(r.signed as never, r.payer);
-          if (other && other.payerSig === mine.payerSig && other.msgHash === mine.msgHash && !other.outcome) return fail("unconfirmed", "This payment is already being sent. Retry settle with the same quote to check again.", r.payer, other.signature);
-        } catch { /* fall through */ }
-        return fail("nonce_spent", "This quote was already paid. Ask for a new quote.", r.payer);
+        // If the twin that won the burn is sending this very transaction, answer from its record ("unconfirmed",
+        // or the success once landed), never "nonce_spent", so a caller does not treat a payment in flight as lost.
+        return (await this.twin(payload, req, fail)) ?? fail("nonce_spent", "This quote was already paid. Ask for a new quote.", r.payer);
       }
 
       // Record the signature before sending, so a retry can find the payment however this request ends.
       const sigKey = nonceKey(network, r.nonce);
-      const rec: PendingRecord = { signature: getSignatureFromTransaction(r.signed), payer: r.payer, amount: r.amount.toString(), blockhash: r.blockhash, lastValid: r.lastValid === null ? null : r.lastValid.toString(), createdAt: this.nowMs(), ...bindOf(r.signed as never, r.payer) };
+      const rec: PendingRecord = { signature: getSignatureFromTransaction(r.signed), payer: r.payer, amount: r.amount.toString(), blockhash: r.blockhash, lastValid: r.lastValid === null ? null : r.lastValid.toString(), sendSlot: r.sendSlot === null ? null : r.sendSlot.toString(), createdAt: this.nowMs(), ...bindOf(r.signed as never, r.payer) };
       try {
         await this.pending.put(sigKey, JSON.stringify(rec), this.config.nonceTtlSeconds);
       } catch {
@@ -436,6 +460,20 @@ export class Facilitator {
       }
     } finally {
       this.inflightLamports -= worst;
+    }
+  }
+
+  /**
+   * A settle that lost the nonce to another request: waits briefly for the stored record and answers from it when
+   * it is this very transaction (resume). Undefined if no record of this transaction shows up (another payment).
+   */
+  private async twin(payload: PaymentPayload, req: PaymentRequirements, fail: (code: string, message: string, payer?: string, transaction?: string) => SettleResponse): Promise<SettleResponse | undefined> {
+    const until = Date.now() + (this.opts.twinWaitMs ?? 1_000);
+    for (;;) {
+      const r = await this.resume(payload, req, fail);
+      if (r) return r;
+      if (Date.now() >= until) return undefined;
+      await sleep(25);
     }
   }
 
@@ -495,53 +533,77 @@ export class Facilitator {
   /**
    * Resolves a stored payment to its final outcome and stores it for the nonce's life, so late retries never
    * depend on RPC history. Returns "pending" while unknown. Called by a retry (resolve-on-touch) and by sweep().
-   * A drop is declared only when: the chain has no trace of the transaction, the finalized chain is past the
-   * last height it could land at, the record is within the RPC's history window, and a second read after a
-   * short gap agrees. Anything else, including any RPC error, is pending, and the nonce stays held.
+   * A drop is declared only when: the chain has no trace of the transaction, the node's ledger reaches back
+   * to the send slot, the finalized chain is past the last height it could land at (plus a margin), the
+   * record is within the history window, and a second read after a short gap agrees on all three. Anything
+   * else, including any RPC error, is pending, and the nonce stays held.
    */
   private async resolve(key: string, rec: PendingRecord): Promise<"landed" | "dropped" | "failed" | "pending"> {
     if (rec.outcome) return rec.outcome;
     // The first settle of this nonce is still waiting: it decides, never a retry or a sweep.
     if (this.settling.has(key)) return "pending";
-    const land = async () => {
-      await this.pending.put(key, JSON.stringify({ ...rec, outcome: "landed" }), this.config.nonceTtlSeconds).catch((e) => console.error(`[facilitator] recording a confirmed payment: ${(e as Error)?.message ?? e}`));
-      return "landed" as const;
-    };
-    const fail = async () => {
-      await this.release(key, { ...rec, outcome: "failed" });
-      return "failed" as const;
+    // Every outcome is written only over the very record this resolver read: a resolver that read it before a
+    // newer payment took the released nonce must not overwrite that payment's record or release its burn.
+    const settle = async (outcome: "landed" | "dropped" | "failed") => {
+      let cur: PendingRecord | null;
+      try {
+        const raw = await this.pending.get(key);
+        cur = raw ? (JSON.parse(raw) as PendingRecord) : null;
+      } catch {
+        return "pending" as const;
+      }
+      if (!cur || cur.signature !== rec.signature || cur.payerSig !== rec.payerSig || cur.msgHash !== rec.msgHash) return outcome === "landed" ? outcome : ("pending" as const);
+      if (cur.outcome) return cur.outcome;
+      if (outcome === "landed") await this.pending.put(key, JSON.stringify({ ...rec, outcome }), this.config.nonceTtlSeconds).catch((e) => console.error(`[facilitator] recording a confirmed payment: ${(e as Error)?.message ?? e}`));
+      else await this.release(key, { ...rec, outcome });
+      return outcome;
     };
     const finalizedHeight = async () => BigInt(await rpcRetry(() => (this.rpc as unknown as { getBlockHeight(c: unknown): { send(): Promise<bigint> } }).getBlockHeight({ commitment: "finalized" }).send()));
+    // A "not found" is evidence only if this node's ledger reaches back to the send slot. A node with a short
+    // history, or one booted from a newer snapshot, has simply not seen it. Read with each not-found, so a
+    // failover between the two reads is caught too. A failed call is no proof either.
+    const covered = async () => {
+      try {
+        const min = await rpcRetry(() => (this.rpc as unknown as { getMinimumLedgerSlot(): { send(): Promise<bigint | number> } }).getMinimumLedgerSlot().send());
+        return BigInt(min) <= BigInt(rec.sendSlot as string);
+      } catch {
+        return false;
+      }
+    };
     const first = await this.confirm(rec.signature, true);
-    if (first === "confirmed") return land();
-    if (first === "failed") return fail();
-    if (first !== "none" || rec.lastValid === null) return "pending";
+    if (first === "confirmed") return settle("landed");
+    if (first === "failed") return settle("failed");
+    if (first !== "none" || rec.lastValid === null || rec.sendSlot === undefined || rec.sendSlot === null) return "pending";
     if (this.nowMs() - rec.createdAt > (this.opts.historyWindowMs ?? 86_400_000)) return "pending";
+    const expired = async () => (await finalizedHeight()) > BigInt(rec.lastValid as string) + DROP_MARGIN_BLOCKS;
     try {
-      if ((await finalizedHeight()) <= BigInt(rec.lastValid)) return "pending";
+      if (!(await covered()) || !(await expired())) return "pending";
       await sleep(this.opts.dropGapMs ?? 1_000);
       const second = await this.confirm(rec.signature, true);
-      if (second === "confirmed") return land();
-      if (second === "failed") return fail();
-      if (second !== "none" || (await finalizedHeight()) <= BigInt(rec.lastValid)) return "pending";
+      if (second === "confirmed") return settle("landed");
+      if (second === "failed") return settle("failed");
+      if (second !== "none" || !(await covered()) || !(await expired())) return "pending";
     } catch {
       return "pending";
     }
-    await this.release(key, { ...rec, outcome: "dropped" });
-    return "dropped";
+    return settle("dropped");
   }
 
   /** Resolves every stored payment that is still open. Run it about once a minute (main does), well inside the RPC history window. */
   async sweep(): Promise<{ checked: number; resolved: number }> {
     let checked = 0, resolved = 0;
-    for (const key of await this.pending.keys("x402:")) {
-      if (key.endsWith(":delivered")) continue;
-      const raw = await this.pending.get(key).catch(() => null);
-      if (!raw) continue;
-      const rec = JSON.parse(raw) as PendingRecord;
-      if (rec.outcome) continue;
-      checked++;
-      if ((await this.resolve(key, rec)) !== "pending") resolved++;
+    if (this.sweeping) return { checked, resolved };
+    this.sweeping = true;
+    try {
+      for (const [key, raw] of await this.pending.entries("x402:")) {
+        if (key.endsWith(":delivered")) continue;
+        const rec = JSON.parse(raw) as PendingRecord;
+        if (rec.outcome) continue;
+        checked++;
+        if ((await this.resolve(key, rec)) !== "pending") resolved++;
+      }
+    } finally {
+      this.sweeping = false;
     }
     return { checked, resolved };
   }
@@ -668,7 +730,7 @@ async function main() {
     spent = new MemorySpent();
     pending = new FilePending(`${env.FACILITATOR_STATE_FILE ?? "facilitator-state.json"}.pending.json`);
     budget = new FileBudget(env.FACILITATOR_STATE_FILE ?? "facilitator-state.json");
-    console.warn("[facilitator] no FACILITATOR_REDIS_URL: sent payments are kept in a file beside FACILITATOR_STATE_FILE (they survive a restart and bind their nonce), but the spent-nonce set is in memory, and the file store is safe for one process only (devnet only). Use one RPC endpoint, or nodes that agree: a drop is proven from reads that must agree twice.");
+    console.warn("[facilitator] no FACILITATOR_REDIS_URL: sent payments are kept in a file beside FACILITATOR_STATE_FILE (they survive a restart and bind their nonce), but the spent-nonce set is in memory, and the file store is safe for one process only (devnet only). Use one RPC endpoint, or nodes that agree: a drop is proven from reads that must agree twice, and only where the node's ledger (minimumLedgerSlot) reaches back to the payment's send slot; otherwise the payment stays unconfirmed and its nonce held.");
   }
   const signer = await createKeyPairSignerFromBytes(loadKeypairFile(FACILITATOR_KEYPAIR_PATH));
   const f = new Facilitator(createSolanaRpc(RPC_URL) as unknown as SponsorRpc, signer, {

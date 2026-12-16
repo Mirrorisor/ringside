@@ -503,6 +503,7 @@ async function main() {
   }
   // Claims and results live in the shared store, so a restart or a second instance keeps them.
   const store: PendingStore = env.ISSUER_REDIS_URL ? new RedisPending(new RespClient(env.ISSUER_REDIS_URL), "ringside:issuer:") : new FilePending(join(env.ISSUER_KEY_DIR!, "claims.json"));
+  if (!env.ISSUER_REDIS_URL) console.warn("[issuer] no ISSUER_REDIS_URL: claims and issued results are kept in claims.json beside the keys (they survive a restart), but the file store is safe for one process only: two issuer processes on one file can each issue a batch for one payment. Run one process, or set ISSUER_REDIS_URL (devnet only).");
   const issuer = new Issuer(
     {
       cluster: "devnet",

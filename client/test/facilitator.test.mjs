@@ -30,6 +30,9 @@ const NONCE = "q_0123456789abcdefXYZ";
 function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, blockhashValid = true, status = "confirmed" } = {}) {
   const calls = { sent: 0, simulated: 0 };
   let st = status, ce = chainErr, bv = blockhashValid, statusThrows = false, bvf = true, finalizedHeight = 1_000n, heightThrows = false;
+  // Ledger coverage: the send slot (context of the settle-time getLatestBlockhash) and the node's lowest kept slot.
+  let sendSlot = 500n, minLedger = 0n, minThrows = false, latestThrows = false;
+  calls.minLedger = 0;
   calls.blockhashCommitments = [];
   calls.statusHistory = [];
   const balance = 1_000_000_000n;
@@ -42,7 +45,12 @@ function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, block
     isBlockhashValid: (_h, c) => ({ send: async () => { calls.blockhashCommitments.push(c?.commitment); return { value: c?.commitment === "finalized" ? bvf : bv }; } }),
     getSignatureStatuses: (_s, c) => ({ send: async () => { if (statusThrows) throw new Error("429 Too Many Requests"); calls.statusHistory.push(!!c?.searchTransactionHistory); return { value: [st === null && !ce ? null : { err: ce, confirmationStatus: st }] }; } }),
     setStatusThrows: (v) => { statusThrows = v; },
-    getLatestBlockhash: () => ({ send: async () => ({ value: { blockhash: "x", lastValidBlockHeight: 1_150n } }) }),
+    getLatestBlockhash: () => ({ send: async () => { if (latestThrows) throw new Error("503"); return { context: { slot: sendSlot }, value: { blockhash: "x", lastValidBlockHeight: 1_150n } }; } }),
+    getMinimumLedgerSlot: () => ({ send: async () => { calls.minLedger++; if (minThrows) throw new Error("503"); return typeof minLedger === "function" ? minLedger() : minLedger; } }),
+    setMinLedger: (v) => { minLedger = v; },
+    setMinThrows: (v) => { minThrows = v; },
+    setLatestThrows: (v) => { latestThrows = v; },
+    setSendSlot: (v) => { sendSlot = v; },
     getBlockHeight: () => ({ send: async () => { if (heightThrows) throw new Error("503"); return finalizedHeight; } }),
     setFinalizedHeight: (v) => { finalizedHeight = v; },
     setHeightThrows: (v) => { heightThrows = v; },
@@ -143,7 +151,8 @@ test("two settles of one quote at once: only one is sent", async () => {
   const s = await setup();
   const w = await s.good();
   const outs = await Promise.all([s.f.settle(s.payment(w), s.req()), s.f.settle(s.payment(w), s.req()), s.f.settle(s.payment(w), s.req())]);
-  assert.equal(outs.filter((o) => o.success).length, 1);
+  // Twins of one transaction all get its one result (OC-10 m3, round 4); it is sent once.
+  assert.ok(outs.every((o) => o.success && o.transaction === "FakeSig1"));
   assert.equal(s.rpc.calls.sent, 1);
 });
 
@@ -265,10 +274,10 @@ test("OC-10: an unconfirmed settle proven failed releases the nonce so the quote
 test("OC-10: an unconfirmed settle whose blockhash expired without landing releases the nonce", async () => {
   const s = await setup({ status: null });
   assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "unconfirmed");
-  // Not dropped while the finalized chain has not passed the last valid height (the quote's bound is 1,150).
-  s.rpc.setFinalizedHeight(1_150n);
+  // Not dropped while the finalized chain has not passed the last valid height (the quote's bound is 1,150) plus the 150-block margin.
+  s.rpc.setFinalizedHeight(1_300n);
   assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "unconfirmed");
-  s.rpc.setFinalizedHeight(1_151n);
+  s.rpc.setFinalizedHeight(1_301n);
   const dropped = await s.f.settle(s.payment(await s.good()), s.req());
   assert.equal(dropped.errorReason, "transaction_dropped");
   s.rpc.setStatus("confirmed");
@@ -486,6 +495,9 @@ test("pending stores: add is atomic, memory is bounded, the file store survives 
   const f2 = new FilePending(path);
   assert.equal(await f2.get("k"), "v");
   assert.equal(await f2.add("k", "w", 10), false);
+  await f2.put("x402:z", "zv", 10);
+  assert.deepEqual(await f1.entries("x402:"), [["x402:z", "zv"]], "entries reads keys and values in one pass");
+  await f2.del("x402:z");
   await f2.del("k");
   assert.equal(await f1.get("k"), null);
   assert.equal(statSync(path).mode & 0o777, 0o600);
@@ -512,7 +524,7 @@ test("OC-10 P1b: resolve-on-touch stores the outcome too, and a drop is stored f
   const s = await setup({ status: null });
   const w = await s.good();
   assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
-  s.rpc.setFinalizedHeight(1_200n);
+  s.rpc.setFinalizedHeight(1_400n);
   assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "transaction_dropped");
   // A late retry of the dead payment reads the stored outcome (no lookup) and the nonce can be paid again.
   const calls = s.rpc.calls.statusHistory.length;
@@ -540,7 +552,7 @@ test("OC-10 m1: a drop needs two agreeing reads; a lagging read in between keeps
   const s = await setup({ status: null }, { opts: { dropGapMs: 5 } });
   const w = await s.good();
   assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
-  s.rpc.setFinalizedHeight(1_200n);
+  s.rpc.setFinalizedHeight(1_400n);
   // The second status read (after the gap) sees the transaction: it landed on a node the first read missed.
   let n = 0;
   const orig = s.rpc.getSignatureStatuses;
@@ -556,4 +568,133 @@ test("OC-10 P6 (facilitator): the loser of a burn race on the same transaction i
   assert.ok(outs.every((o) => o.errorReason !== "nonce_spent"), "no twin of the same transaction is told nonce_spent");
   assert.equal(s.rpc.calls.sent, 1);
   assert.equal((await s.f.settle(s.payment(w), s.req())).success, true);
+});
+
+// --- Fix round 4: a "not found" is drop evidence only where the node's ledger covers the send slot ---
+const HOUR = 3_600_000;
+const SLOTS_PER_HOUR = 9_000n; // 0.4 s slots
+
+test("OC-10 r4 PoC F2: a 12 h outage against an RPC keeping 6 h of history answers unconfirmed, never dropped", async () => {
+  const s = await setup({ status: null });
+  const w = await s.good();
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  // The transaction landed at once, but the facilitator was down for 12 h. The node keeps 6 h of ledger,
+  // so its history starts well after the send slot (500) and it no longer knows the transaction.
+  s.clock.t += 12 * HOUR;
+  s.rpc.setFinalizedHeight(1_000n + 12n * SLOTS_PER_HOUR);
+  s.rpc.setMinLedger(500n + 6n * SLOTS_PER_HOUR);
+  assert.deepEqual(await s.f.sweep(), { checked: 1, resolved: 0 });
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  // The nonce stays held: a second payment of the same quote is refused, and nothing more is sent.
+  const other = await s.build([s.ixs.limit(), s.ixs.price(2_000n), s.ixs.transfer(), s.ixs.memo()]);
+  assert.equal((await s.f.settle(s.payment(other), s.req())).errorReason, "nonce_spent");
+  assert.equal(s.rpc.calls.sent, 1);
+  assert.ok(s.rpc.calls.minLedger > 0, "the node's ledger coverage was checked");
+});
+
+test("OC-10 r4: a failover to a node booted from a newer snapshot answers unconfirmed", async () => {
+  const s = await setup({ status: null });
+  const w = await s.good();
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  // A few minutes later the provider fails over to a node whose ledger starts at its snapshot, after the send slot.
+  s.clock.t += 5 * 60_000;
+  s.rpc.setFinalizedHeight(1_400n);
+  s.rpc.setMinLedger(501n);
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  assert.deepEqual(await s.f.sweep(), { checked: 1, resolved: 0 });
+  // The failover lands between the two agreeing reads: the first read is covered, the second is not.
+  let n = 0;
+  s.rpc.setMinLedger(() => (++n % 2 === 1 ? 0n : 900n));
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  // The node cannot say what it keeps: no proof either.
+  s.rpc.setMinLedger(0n);
+  s.rpc.setMinThrows(true);
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  const other = await s.build([s.ixs.limit(), s.ixs.price(2_000n), s.ixs.transfer(), s.ixs.memo()]);
+  assert.equal((await s.f.settle(s.payment(other), s.req())).errorReason, "nonce_spent");
+  // The original node is back: the transaction is found and collected.
+  s.rpc.setMinThrows(false);
+  s.rpc.setStatus("confirmed");
+  assert.equal((await s.f.settle(s.payment(w), s.req())).success, true);
+});
+
+test("OC-10 r4: a real drop still releases: the node covers the send slot on both reads and the blockhash expired at finalized", async () => {
+  const s = await setup({ status: null });
+  const w = await s.good();
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  s.rpc.setMinLedger(500n); // at the send slot: covered
+  s.rpc.setFinalizedHeight(1_301n);
+  const before = s.rpc.calls.minLedger;
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "transaction_dropped");
+  assert.equal(s.rpc.calls.minLedger - before, 2, "coverage is read with each of the two not-found reads");
+  s.rpc.setStatus("confirmed");
+  const fresh = await s.build([s.ixs.limit(), s.ixs.price(2_000n), s.ixs.transfer(), s.ixs.memo()]);
+  assert.equal((await s.f.settle(s.payment(fresh), s.req())).success, true);
+});
+
+test("OC-10 r4 m2: the drop needs the finalized height past the bound plus a margin, for a bound read from a lagging node", async () => {
+  const s = await setup({ status: null });
+  const w = await s.good();
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  s.rpc.setFinalizedHeight(1_200n); // past the stored bound (1,150), inside the margin
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  s.rpc.setStatus("confirmed"); // it was still valid on the node that saw a later blockhash
+  assert.equal((await s.f.settle(s.payment(w), s.req())).success, true);
+});
+
+test("OC-10 r4 m4: with no block-height bound or send slot, settle refuses before burning or sending, and a retry pays", async () => {
+  const s = await setup();
+  s.rpc.setLatestThrows(true);
+  const w = await s.good();
+  const out = await s.f.settle(s.payment(w), s.req());
+  assert.equal(out.errorReason, "send_failed");
+  assert.equal(s.rpc.calls.sent, 0);
+  s.rpc.setLatestThrows(false);
+  assert.equal((await s.f.settle(s.payment(w), s.req())).success, true);
+  assert.equal(s.rpc.calls.sent, 1);
+});
+
+test("OC-10 r4 m3: a twin of the same transaction is told unconfirmed even when the winner's record write is slow", async () => {
+  class SlowPut extends MemoryPending { async put(...a) { await sleep(30); return super.put(...a); } }
+  const s = await setup({ status: null }, { opts: { pending: new SlowPut(), confirm: { timeoutMs: 300, pollMs: 5 } } });
+  const w = await s.good();
+  const outs = await Promise.all([1, 2, 3].map(() => s.f.settle(s.payment(w), s.req())));
+  assert.deepEqual(outs.map((o) => o.errorReason), ["unconfirmed", "unconfirmed", "unconfirmed"]);
+  assert.equal(s.rpc.calls.sent, 1);
+});
+
+test("OC-10 r4 m5: a stale resolver does not overwrite a newer payment's record or release its nonce", async () => {
+  const s = await setup({ status: null }, { opts: { dropGapMs: 60, confirm: { timeoutMs: 120, pollMs: 5 } } });
+  const a = await s.good();
+  assert.equal((await s.f.settle(s.payment(a), s.req())).errorReason, "unconfirmed");
+  s.rpc.setFinalizedHeight(1_400n);
+  // Two retries of the dead payment A resolve it at once; the second is still in its gap when B arrives.
+  const r1 = s.f.settle(s.payment(a), s.req());
+  await sleep(20);
+  const r2 = s.f.settle(s.payment(a), s.req());
+  assert.equal((await r1).errorReason, "transaction_dropped");
+  const b = await s.build([s.ixs.limit(), s.ixs.price(2_000n), s.ixs.transfer(), s.ixs.memo()]);
+  const pb = s.f.settle(s.payment(b), s.req());
+  await r2;
+  assert.equal((await pb).errorReason, "unconfirmed");
+  // B still holds the nonce: a third payment is refused and B's retry is still B's.
+  const c = await s.build([s.ixs.limit(), s.ixs.price(3_000n), s.ixs.transfer(), s.ixs.memo()]);
+  assert.equal((await s.f.settle(s.payment(c), s.req())).errorReason, "nonce_spent");
+  assert.equal(s.rpc.calls.sent, 2);
+  s.rpc.setFinalizedHeight(1_000n);
+  s.rpc.setStatus("confirmed");
+  assert.equal((await s.f.settle(s.payment(b), s.req())).success, true);
+});
+
+test("OC-10 r4 m5/m9: overlapping sweeps do not run twice, and the sweep reads records in one pass", async () => {
+  class Counting extends MemoryPending { gets = 0; async get(k) { this.gets++; return super.get(k); } }
+  const store = new Counting();
+  const s = await setup({ status: null }, { opts: { pending: store, dropGapMs: 30 } });
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "unconfirmed");
+  s.rpc.setFinalizedHeight(1_400n);
+  store.gets = 0;
+  const [x, y] = await Promise.all([s.f.sweep(), s.f.sweep()]);
+  assert.deepEqual([x, y].sort((p, q) => q.checked - p.checked), [{ checked: 1, resolved: 1 }, { checked: 0, resolved: 0 }]);
+  // One read per record to guard the outcome write; the listing itself reads no record one by one.
+  assert.ok(store.gets <= 1, `gets: ${store.gets}`);
 });
