@@ -15,7 +15,8 @@
  *
  * Devnet only until the legal view and the outside audit (decision 9).
  */
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { MemoryPending, type PendingStore } from "../budget.js";
 import type { IncomingMessage } from "node:http";
 import { X402_NETWORKS, type PaymentPayload, type PaymentRequirements, type SettleResponse } from "../facilitator.js";
 import type { PaymentRequiredBody, Settler } from "../credits/issuer.js";
@@ -58,13 +59,18 @@ export function readPaymentHeader(req: IncomingMessage): PaymentPayload | undefi
   }
 }
 
+/** A quote nonce's claim, in the shared store: the path and payment it was first used with, and whether it was served. */
+type ReadClaim = { path: string; pay: string; served?: boolean };
+
 export class PaidReads {
   private network: string;
+  private store: PendingStore;
 
-  constructor(readonly config: PaidReadsConfig, private settler: Settler, private opts: { now?: () => number } = {}) {
+  constructor(readonly config: PaidReadsConfig, private settler: Settler, private opts: { now?: () => number; store?: PendingStore; claimTtlSeconds?: number } = {}) {
     if (Buffer.byteLength(config.quoteSecret) < 32) throw new Error("The quote secret must be at least 32 bytes.");
     if (config.price <= 0n) throw new Error("The read price must be positive.");
     this.network = X402_NETWORKS[config.cluster];
+    this.store = opts.store ?? new MemoryPending();
   }
 
   private now() {
@@ -89,12 +95,17 @@ export class PaidReads {
 
   /** True if this indexer made the nonce at today's price and it has not expired. */
   checkNonce(nonce: unknown): boolean {
-    if (typeof nonce !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(nonce)) return false;
+    const m = this.nonceMac(nonce);
+    return m !== null && m.exp * 1000 >= this.now();
+  }
+
+  /** The nonce's expiry if this indexer made it at today's price (expired or not), else null. */
+  private nonceMac(nonce: unknown): { exp: number } | null {
+    if (typeof nonce !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(nonce)) return null;
     const raw = Buffer.from(nonce, "base64url");
-    if (raw.length !== 32) return false;
+    if (raw.length !== 32) return null;
     const exp = raw.readUInt32BE(12);
-    if (exp * 1000 < this.now()) return false;
-    return timingSafeEqual(raw.subarray(16), this.mac(raw.subarray(0, 12), exp));
+    return timingSafeEqual(raw.subarray(16), this.mac(raw.subarray(0, 12), exp)) ? { exp } : null;
   }
 
   requirements(nonce = this.quoteNonce()): PaymentRequirements {
@@ -119,10 +130,29 @@ export class PaidReads {
     if (!payment) {
       return { ok: false, status: 402, body: { error: "payment_required", message: "Over the free limit. Pay with x402 or retry after the limit resets." }, paymentRequired: this.paymentRequired(path) };
     }
-    const nonce = payment.accepted?.extra?.nonce;
-    if (!this.checkNonce(nonce)) {
-      return { ok: false, status: 402, body: { error: "quote_invalid", message: "The quote expired or was not made here. Pay the new quote." }, paymentRequired: this.paymentRequired(path, "quote_invalid") };
+    const nonce = payment.accepted?.extra?.nonce as string;
+    const quoted = this.nonceMac(nonce);
+    const invalid = (): PaidResult => ({ ok: false, status: 402, body: { error: "quote_invalid", message: "The quote expired or was not made here. Pay the new quote." }, paymentRequired: this.paymentRequired(path, "quote_invalid") });
+    if (!quoted) return invalid();
+    // The nonce is claimed by the first path and payment it is used with (kept across restarts). A retry
+    // of the same request after an unconfirmed settle continues from the claim, even after the quote
+    // has expired; another path or payment is refused; a delivered payment is never served twice.
+    const pay = createHash("sha256").update(String(payment.payload?.transaction ?? "")).digest("hex");
+    const ckey = "read-claim:" + nonce;
+    const ttl = this.opts.claimTtlSeconds ?? 3600;
+    const read = async () => { const r = await this.store.get(ckey); return r ? (JSON.parse(r) as ReadClaim) : null; };
+    let claim = await read();
+    let created = false;
+    if (!claim) {
+      if (quoted.exp * 1000 < this.now()) return invalid();
+      const fresh: ReadClaim = { path, pay };
+      created = await this.store.add(ckey, JSON.stringify(fresh), ttl);
+      claim = created ? fresh : await read();
     }
+    if (!claim || claim.path !== path || claim.pay !== pay) {
+      return { ok: false, status: 402, body: { error: "nonce_bound", message: "This quote is tied to another request. Pay a new quote." } };
+    }
+    if (claim.served) return { ok: false, status: 402, body: { error: "nonce_spent", message: "This payment was already used." } };
     let settled: SettleResponse;
     try {
       settled = await this.settler.settle(payment, this.requirements(nonce as string));
@@ -131,10 +161,13 @@ export class PaidReads {
       return { ok: false, status: 503, body: { error: "facilitator_unavailable", message: "Payments are unavailable. Retry after the limit resets." } };
     }
     if (!settled.success) {
+      const hold = ["unconfirmed", "send_failed", "spent_store_unavailable", "budget_unavailable", "daily_budget"];
+      if (created && !hold.includes(settled.errorReason)) await this.store.del(ckey).catch(() => {});
       // Unconfirmed: the payment may still land. Offer no new quote; the agent retries the same payment.
       if (settled.errorReason === "unconfirmed") return { ok: false, status: 402, body: { error: "unconfirmed", message: "The payment is not confirmed yet. Retry the same request with the same payment." } };
       return { ok: false, status: 402, body: { error: settled.errorReason, message: settled.errorMessage }, paymentRequired: this.paymentRequired(path, settled.errorReason) };
     }
+    await this.store.put(ckey, JSON.stringify({ ...claim, served: true }), ttl);
     return { ok: true, paymentResponse: settled };
   }
 }

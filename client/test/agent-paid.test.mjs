@@ -132,3 +132,48 @@ test("OC-10: an unconfirmed settle offers no new quote, and the same payment is 
     assert.equal((await fetch(`${base}/agent/markets/1`, { headers: { "payment-signature": header } })).status, 402);
   } finally { server.close(); }
 });
+
+// --- Fix round 1 (OC-10 follow-ups) ---
+import { MemoryPending } from "../dist/budget.js";
+
+function flaky() {
+  const st = { landed: false, calls: 0 };
+  st.settle = async (payload, req) => {
+    st.calls++;
+    return st.landed ? { success: true, payer: "Payer", transaction: "Sig", network: req.network, amount: req.amount }
+      : { success: false, errorReason: "unconfirmed", errorMessage: "wait", transaction: "Sig", network: req.network };
+  };
+  return st;
+}
+const payFor = (p, tx = "AAAA", over = {}) => ({ x402Version: 2, accepted: p.requirements(), payload: { transaction: tx }, ...over });
+
+test("OC-10: a paid read survives a restart, is bound to its path and payment, and is served once", async () => {
+  const st = flaky(), store = new MemoryPending();
+  let t = 1_000_000;
+  const a = new PaidReads(cfg, st, { now: () => t, store });
+  const pay = payFor(a);
+  assert.equal((await a.charge("/agent/markets/1", pay)).status, 402);
+  // Restart: the claim is in the shared store. Another path, or the same nonce with different payment bytes, is refused.
+  const b = new PaidReads(cfg, st, { now: () => t, store });
+  assert.equal((await b.charge("/agent/markets/2", pay)).body.error, "nonce_bound");
+  assert.equal((await b.charge("/agent/markets/1", { ...pay, payload: { transaction: "FORGED" } })).body.error, "nonce_bound");
+  const callsBefore = st.calls;
+  // Collected after the quote expired, once the payment lands.
+  st.landed = true;
+  t += 600_000;
+  assert.equal((await b.charge("/agent/markets/1", pay)).ok, true);
+  assert.equal(st.calls, callsBefore + 1);
+  // A replay of the delivered payment is not served again, even through another instance.
+  const c = new PaidReads(cfg, st, { now: () => t, store });
+  const again = await c.charge("/agent/markets/1", pay);
+  assert.equal(again.ok, false);
+  assert.equal(again.body.error, "nonce_spent");
+});
+
+test("OC-10: an expired quote with no claim is refused", async () => {
+  let t = 1_000_000;
+  const p = new PaidReads(cfg, flaky(), { now: () => t, store: new MemoryPending() });
+  const pay = payFor(p);
+  t += 600_000;
+  assert.equal((await p.charge("/agent/markets/1", pay)).body.error, "quote_invalid");
+});

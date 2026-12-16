@@ -12,6 +12,7 @@
  *   INDEXER_SIGNER_MIN_INTERVAL_MS  gap between RPC lookups (default 100)
  *   INDEXER_TRUST_PROXY=1         key clients by the last X-Forwarded-For entry (behind one trusted proxy)
  */
+import { FilePending, RedisPending, RespClient } from "../budget.js";
 import { DEVNET_READ_PRICE, PaidReads } from "./agent-paid.js";
 import { HttpSettler } from "../credits/issuer.js";
 import { DEVNET_USDC } from "../facilitator.js";
@@ -97,7 +98,9 @@ if (process.env.INDEXER_PAID_READS === "1") {
     quoteSecret: process.env.INDEXER_QUOTE_SECRET!,
     quoteTtlSeconds: intEnv("INDEXER_QUOTE_TTL_SECS", 120),
     publicUrl: process.env.INDEXER_PUBLIC_URL!,
-  }, new HttpSettler(process.env.INDEXER_FACILITATOR_URL!, process.env.INDEXER_FACILITATOR_TOKEN!));
+  }, new HttpSettler(process.env.INDEXER_FACILITATOR_URL!, process.env.INDEXER_FACILITATOR_TOKEN!), {
+    store: process.env.INDEXER_REDIS_URL ? new RedisPending(new RespClient(process.env.INDEXER_REDIS_URL), "ringside:indexer-paid:") : new FilePending(`${dbPath}.paid-claims.json`),
+  });
 }
 const server = createIndexerServer({
   store,
