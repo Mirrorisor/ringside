@@ -215,16 +215,16 @@ export async function initKeyringIx(program: ZkProgram, p: {
     .instruction()];
 }
 
-/** Owner only: replaces the envelope with the same kind and id, or adds one. */
-export async function putKeyringEnvelopeIx(program: ZkProgram, p: { owner: PublicKey; envelope: Uint8Array }): Promise<TransactionInstruction[]> {
-  return [await program.methods.putKeyringEnvelope(sizeIs(p.envelope, KEYRING_ACCOUNT_ENVELOPE_LEN, "envelope"))
+/** Owner only: replaces the envelope with the same kind and id, or adds one. `expectedVersion` is the `version` the page read. */
+export async function putKeyringEnvelopeIx(program: ZkProgram, p: { owner: PublicKey; expectedVersion: bigint; envelope: Uint8Array }): Promise<TransactionInstruction[]> {
+  return [await program.methods.putKeyringEnvelope(q(p.expectedVersion), sizeIs(p.envelope, KEYRING_ACCOUNT_ENVELOPE_LEN, "envelope"))
     .accountsPartial({ owner: p.owner, keyring: keyringPda(program.programId, p.owner) })
     .instruction()];
 }
 
-/** Owner only: removes the envelope with this kind (1 passkey, 2 recovery, 3 wallet) and id. Never the last one. */
-export async function removeKeyringEnvelopeIx(program: ZkProgram, p: { owner: PublicKey; kind: number; id: Uint8Array }): Promise<TransactionInstruction[]> {
-  return [await program.methods.removeKeyringEnvelope(p.kind, sizeIs(p.id, 32, "envelope id"))
+/** Owner only: removes the envelope with this kind (1 passkey, 2 recovery, 3 wallet) and id. Never the last one. `expectedVersion` is the `version` the page read. */
+export async function removeKeyringEnvelopeIx(program: ZkProgram, p: { owner: PublicKey; expectedVersion: bigint; kind: number; id: Uint8Array }): Promise<TransactionInstruction[]> {
+  return [await program.methods.removeKeyringEnvelope(q(p.expectedVersion), p.kind, sizeIs(p.id, 32, "envelope id"))
     .accountsPartial({ owner: p.owner, keyring: keyringPda(program.programId, p.owner) })
     .instruction()];
 }

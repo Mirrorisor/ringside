@@ -51,11 +51,13 @@ test("initKeyringIx: owner signs and pays, arguments round trip", async () => {
 });
 
 test("the other builders: owner signs, the keyring is writable, arguments round trip", async () => {
-  const [put] = await putKeyringEnvelopeIx(program, { owner, envelope: envelope(1, 9, 5) });
+  const [put] = await putKeyringEnvelopeIx(program, { owner, expectedVersion: 11n, envelope: envelope(1, 9, 5) });
   assert.equal(decoded(put).name, "putKeyringEnvelope");
+  assert.equal(decoded(put).data.expectedVersion.toString(), "11");
   assert.deepEqual(bytes(decoded(put).data.envelope), envelope(1, 9, 5));
 
-  const [rm] = await removeKeyringEnvelopeIx(program, { owner, kind: 1, id: fill(32, 9) });
+  const [rm] = await removeKeyringEnvelopeIx(program, { owner, expectedVersion: 12n, kind: 1, id: fill(32, 9) });
+  assert.equal(decoded(rm).data.expectedVersion.toString(), "12");
   assert.deepEqual([decoded(rm).data.kind, bytes(decoded(rm).data.id)], [1, fill(32, 9)]);
 
   const [set] = await setKeyringSecretsIx(program, { owner, expectedVersion: 7n, secrets: fill(106, 8) });
@@ -80,8 +82,8 @@ test("builders refuse wrong sizes before anything is signed", async () => {
   await assert.rejects(initKeyringIx(program, { owner, salt: fill(32, 1), secrets: fill(105, 2), envelopes: [envelope(2, 0, 3)] }), /secrets/);
   await assert.rejects(initKeyringIx(program, { owner, salt: fill(32, 1), secrets: fill(106, 2), envelopes: [] }), /1 to 6/);
   await assert.rejects(initKeyringIx(program, { owner, salt: fill(32, 1), secrets: fill(106, 2), envelopes: Array.from({ length: 7 }, (_, i) => envelope(1, i + 1, 0)) }), /1 to 6/);
-  await assert.rejects(putKeyringEnvelopeIx(program, { owner, envelope: fill(104, 1) }), /envelope/);
-  await assert.rejects(removeKeyringEnvelopeIx(program, { owner, kind: 1, id: fill(31, 1) }), /id/);
+  await assert.rejects(putKeyringEnvelopeIx(program, { owner, expectedVersion: 0n, envelope: fill(104, 1) }), /envelope/);
+  await assert.rejects(removeKeyringEnvelopeIx(program, { owner, expectedVersion: 0n, kind: 1, id: fill(31, 1) }), /id/);
 });
 
 test("decodeKeyring reads what anchor's coder writes", async () => {
