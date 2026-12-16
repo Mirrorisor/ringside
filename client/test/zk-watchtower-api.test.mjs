@@ -10,7 +10,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { deleteMessage, encodeLadder, ladderCentres, ladderHash, ladderRanges, maxStepBps, uploadMessage } from "../dist/zk/ladder.js";
 import { LadderDir, MemoryLadderStore } from "../dist/zk/watchtower-store.js";
 import { refreshSignals, refreshVerifier, snarkProof, splitKey } from "../dist/zk/watchtower-verify.js";
-import { checkDelete, checkUpload, parseIssued, signedBy, watchtowerHandler } from "../dist/zk/watchtower-api.js";
+import { checkDelete, checkUpload, parseIssued, signedBy, startUpload, trustedProxyFromEnv, watchtowerHandler, MAX_LIMITER_KEYS } from "../dist/zk/watchtower-api.js";
 import { fmaxFor } from "../dist/zk/watchtower.js";
 
 const fx = JSON.parse(readFileSync(new URL("../../tests/fixtures/zk/refresh_ok.json", import.meta.url)));
@@ -120,12 +120,13 @@ test("a good upload is stored, and every proof is checked with public inputs fro
   assert.equal(d.store.size(), 1);
   assert.equal(d.calls.length, 2 * 11);
   // The anchor range at seq 1 is exactly the fixture's statement.
-  const at = d.calls[5];
+  const at = d.calls.find((c) => c.seq === 1n && c.lo === BigInt(I.lo));
   assert.deepEqual(refreshSignals(at), refreshSignals({
     commitment: COMMITMENT, c: BigInt(I.C), e: BigInt(I.E), iSnap: 0n, iNow: 0n, fmax: BigInt(I.Fmax), lo: BigInt(I.lo), hi: BigInt(I.hi),
     maintBps: 1000, account: ACCOUNT, owner: ownerKp.publicKey, seq: 1n, paramsVersion: 1,
   }));
-  assert.equal(d.calls[11 + 5].seq, 2n, "row 1 binds seq firstSeq + 1");
+  assert.equal(d.calls.filter((c) => c.seq === 2n).length, 11, "row 1 binds seq firstSeq + 1");
+  assert.equal(new Set(d.calls.map((c) => `${c.seq}:${c.lo}`)).size, 22, "every proof checked exactly once");
 });
 
 test("with the real verifier: the pipeline's public inputs make the fixture proof pass, and junk proofs are refused", async () => {
@@ -361,36 +362,197 @@ test("OC-09: a replacement is held to the caps", async () => {
   assert.deepEqual(await run(ladder({ depth: 3 }), deps({ store, config: { maxTotal: 3 } })), { ok: false, status: 429, error: "cap" });
 });
 
-test("OC-09: verification stays bounded over HTTP: the queue turns excess uploads away with 503, and the limiter applies per address", async () => {
-  let release;
-  const gate = new Promise((r) => (release = r));
-  const d = deps({ verify: async () => { await gate; return true; }, config: { maxUploadsPerOwner: 100, maxUploadsPerIp: 100 } });
-  const server = http.createServer(watchtowerHandler(d));
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  try {
-    const u = upload(ladder());
-    const post = () => fetch(`${base}/v1/ladder`, { method: "POST", body: u.enc, headers: { "x-ringside-issued": String(u.issued), "x-ringside-signature": u.sig } });
-    const rs = Array.from({ length: 14 }, post);
-    await new Promise((r) => setTimeout(r, 300));
-    release();
-    const codes = (await Promise.all(rs)).map((r) => r.status);
-    assert.ok(codes.includes(503), `some refused as busy: ${codes}`);
-    assert.ok(codes.filter((c) => c === 503).length <= 5);
-  } finally {
-    release();
-    server.close();
-  }
+test("OC-09: the limiter applies per client address over HTTP", async () => {
   const d2 = deps({ config: { maxUploadsPerIp: 1 } });
   const s2 = http.createServer(watchtowerHandler(d2));
   await new Promise((r) => s2.listen(0, "127.0.0.1", r));
   try {
     const u = upload(ladder());
-    const post = (ip) => fetch(`http://127.0.0.1:${s2.address().port}/v1/ladder`, { method: "POST", body: u.enc, headers: { "x-forwarded-for": `9.9.9.9, ${ip}`, "x-ringside-issued": String(u.issued), "x-ringside-signature": u.sig } });
-    assert.equal((await post("1.1.1.1")).status, 201);
-    assert.equal((await post("1.1.1.1")).status, 429);
-    assert.equal((await post("2.2.2.2")).status, 200, "client-chosen first XFF entry does not matter");
+    const post = () => fetch(`http://127.0.0.1:${s2.address().port}/v1/ladder`, { method: "POST", body: u.enc, headers: { "x-ringside-issued": String(u.issued), "x-ringside-signature": u.sig } });
+    assert.equal((await post()).status, 201);
+    assert.equal((await post()).status, 429);
   } finally {
     s2.close();
   }
+});
+
+// ---- Fix round 1 (important 1, M1, M5)
+
+/** A second honest trader: their own wallet, position and chain state. */
+function otherTrader() {
+  const kp = Keypair.generate();
+  const account = Keypair.generate().publicKey;
+  const l = ladder({ owner: kp.publicKey, account, depth: 1 });
+  return { kp, account, l, u: upload(l, NOW, kp), state: chainState({ account: { address: account, owner: kp.publicKey } }) };
+}
+
+test("round 1: junk and over-limit requests never take a queue slot, so they cannot cause an honest upload's 503", async () => {
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const honest = otherTrader();
+  const d = deps({
+    verify: async () => { await gate; return true; },
+    load: async (account) => (account.equals(honest.account) ? honest.state : chainState()),
+    config: { maxUploadsPerOwner: 100, maxUploadsPerIp: 1000 },
+  });
+  const server = http.createServer(watchtowerHandler(d));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const mine = upload(ladder());
+    const post = (body, issued, sig) => fetch(`${base}/v1/ladder`, { method: "POST", body, headers: { "x-ringside-issued": String(issued), ...(sig ? { "x-ringside-signature": sig } : {}) } });
+    const first = post(mine.enc, mine.issued, mine.sig); // takes the one slot and waits on the gate
+    await new Promise((r) => setTimeout(r, 200));
+    const wrongKey = upload(ladder(), NOW, Keypair.generate());
+    const junk = [];
+    for (let i = 0; i < 25; i++) {
+      junk.push(post(mine.enc, mine.issued, wrongKey.sig)); // bad signature
+      junk.push(post(new Uint8Array(40), NOW, mine.sig)); // not a ladder
+      junk.push(post(upload(ladder({ depth: 3 })).enc, NOW, mine.sig)); // a signature for another ladder
+      junk.push(post(upload(ladder({ depth: 4 })).enc, NOW, undefined)); // unsigned
+    }
+    // The owner's own further uploads while one is pending: refused at once, not queued.
+    const again = upload(ladder({ depth: 3 }));
+    junk.push(post(again.enc, again.issued, again.sig));
+    const codes = (await Promise.all(junk)).map((r) => r.status);
+    assert.equal(codes.includes(503), false, `no junk got a 503: ${[...new Set(codes)]}`);
+    assert.equal(codes[codes.length - 1], 429, "second upload from the same owner while one is pending");
+    const second = post(honest.u.enc, honest.u.issued, honest.u.sig);
+    await new Promise((r) => setTimeout(r, 200));
+    release();
+    assert.equal((await first).status, 201);
+    assert.equal((await second).status, 201, "an honest upload from another owner was queued, not turned away");
+  } finally {
+    release();
+    server.close();
+  }
+});
+
+test("round 1: an over-limit address is refused before the queue, and only real uploads can fill it", async () => {
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const traders = Array.from({ length: 10 }, otherTrader);
+  const d = deps({
+    verify: async () => { await gate; return true; },
+    load: async (account) => traders.find((t) => t.account.equals(account)).state,
+    config: { maxUploadsPerIp: 100 },
+  });
+  const server = http.createServer(watchtowerHandler(d));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const rs = traders.map((t) => fetch(`http://127.0.0.1:${server.address().port}/v1/ladder`, { method: "POST", body: t.u.enc, headers: { "x-ringside-issued": String(t.u.issued), "x-ringside-signature": t.u.sig } }));
+    await new Promise((r) => setTimeout(r, 300));
+    release();
+    const codes = (await Promise.all(rs)).map((r) => r.status).sort();
+    assert.ok(codes.includes(503), "ten real, signed uploads from ten owners do overflow the 8-deep queue");
+    assert.ok(codes.filter((c) => c === 503).length <= 2);
+  } finally {
+    release();
+    server.close();
+  }
+});
+
+test("round 1: at most one upload per owner is pending, and a ladder whose proofs failed is refused again without any work", async () => {
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const d = deps({ verify: async () => { await gate; return true; } });
+  const a = upload(ladder());
+  const p1 = checkUpload(a.enc, a.issued, a.sig, d);
+  await new Promise((r) => setImmediate(r));
+  const b = upload(ladder({ depth: 3 }));
+  assert.deepEqual(await checkUpload(b.enc, b.issued, b.sig, d), { ok: false, status: 429, error: "queued" });
+  release();
+  assert.equal((await p1).ok, true);
+  assert.equal((await checkUpload(b.enc, b.issued, b.sig, d)).ok, true, "the slot is free again afterwards");
+
+  let loads = 0, checks = 0;
+  const bad = deps({ verify: async () => { checks++; return false; }, load: async () => { loads++; return chainState(); } });
+  assert.deepEqual(await run(ladder(), bad), { ok: false, status: 422, error: "proof" });
+  const [l0, c0] = [loads, checks];
+  assert.deepEqual(await run(ladder(), bad), { ok: false, status: 422, error: "proof" });
+  assert.deepEqual([loads, checks], [l0, c0], "the second try did no chain read and no proof check");
+  assert.equal((await run(ladder({ depth: 3 }), bad)).error, "proof", "a different ladder is still looked at");
+  assert.ok(checks > c0);
+  let now = NOW;
+  const timed = { ...bad, now: () => now };
+  now = NOW + 601;
+  await run(ladder(), timed, upload(ladder(), now));
+  assert.ok(loads > l0 + 1, "after the window the same ladder is looked at again");
+});
+
+test("round 1: proofs are checked in a random order", async () => {
+  const orders = new Set();
+  for (let i = 0; i < 5; i++) {
+    const seen = [];
+    const d = deps({ verify: async (p, pub) => { seen.push(`${pub.seq}:${pub.lo}`); return true; } });
+    assert.equal((await run(ladder(), d, upload(ladder(), NOW + i))).ok, true);
+    orders.add(seen.join());
+    assert.equal(new Set(seen).size, 22);
+  }
+  assert.ok(orders.size > 1, "not the same order every time");
+  // A bad proof is found after about half the work on average, wherever it sits.
+  let total = 0;
+  for (let i = 0; i < 20; i++) {
+    let n = 0, calls = 0;
+    const bad = deps({ verify: async (p, pub) => { calls++; return !(pub.seq === 2n && pub.lo === ranges0().lo); } });
+    await run(ladder(), bad, upload(ladder(), NOW + i));
+    total += calls;
+  }
+  assert.ok(total / 20 < 20, `average checks before the bad last row ${total / 20}`);
+});
+function ranges0() { return ladderRanges(ANCHOR, 2500, maxStepBps(2500), 1000)[10]; }
+
+test("round 1 (M5): an identical re-upload still has to pass the chain checks", async () => {
+  const store = new MemoryLadderStore();
+  assert.equal((await run(ladder(), deps({ store }))).ok, true);
+  const closed = deps({ store, chain: { account: { status: "PendingClose" } } });
+  assert.deepEqual(await run(ladder(), closed), { ok: false, status: 409, error: "closed" });
+  const moved = deps({ store, chain: { account: { seq: 3n } } });
+  assert.equal((await run(ladder(), moved)).error, "seq");
+  const ok = deps({ store });
+  assert.equal((await run(ladder(), ok)).replaced, true);
+  assert.equal(ok.calls.length, 0, "and still no proof is re-checked");
+});
+
+test("round 1 (M1): x-forwarded-for counts only from the trusted proxy peer, and only its first hop", async () => {
+  const mk = (trustProxy) => deps({ config: { maxUploadsPerIp: 1 }, ...{} });
+  for (const trusted of [false, true]) {
+    const d = { ...deps({ config: { maxUploadsPerIp: 1 } }), trustProxy: trusted ? (r) => r === "127.0.0.1" || r === "::ffff:127.0.0.1" || r === "::1" : undefined };
+    const server = http.createServer(watchtowerHandler(d));
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const u = upload(ladder());
+    const post = (xff) => fetch(`http://127.0.0.1:${server.address().port}/v1/ladder`, { method: "POST", body: u.enc, headers: { "x-forwarded-for": xff, "x-ringside-issued": String(u.issued), "x-ringside-signature": u.sig } });
+    try {
+      assert.equal((await post("1.1.1.1")).status, 201);
+      // A different claimed address: free of the limit only when the peer is the trusted proxy.
+      assert.equal((await post("2.2.2.2")).status, trusted ? 200 : 429, trusted ? "trusted peer: header used" : "untrusted peer: header ignored");
+      if (trusted) assert.equal((await post("1.1.1.1, 3.3.3.3")).status, 429, "first hop is the client");
+    } finally {
+      server.close();
+    }
+  }
+  void mk;
+});
+
+test("round 1 (M1): the limiter table is bounded, and the trusted proxy list takes IPs and tolerates names that do not resolve", async () => {
+  const d = deps({ config: { maxUploadsPerIp: 1 } });
+  const u = upload(ladder());
+  const hit = (ip) => startUpload(new Uint8Array(1), NOW, undefined, d, ip);
+  hit("first");
+  assert.equal(hit("first").status, 429);
+  for (let i = 0; i < MAX_LIMITER_KEYS + 5; i++) hit(`ip${i}`);
+  assert.notEqual(hit("first").status, 429, "the oldest entry was dropped to keep the table at its cap");
+  void u;
+  const logs = [];
+  const t = await trustedProxyFromEnv("10.1.2.3, ::ffff:10.1.2.4, no-such-host.invalid", 60_000, (m) => logs.push(m));
+  try {
+    assert.equal(t.trust("10.1.2.3"), true);
+    assert.equal(t.trust("::ffff:10.1.2.4"), true);
+    assert.equal(t.trust("10.9.9.9"), false);
+    assert.equal(t.trust(undefined), false);
+    assert.equal(logs.length, 1);
+  } finally {
+    t.stop();
+  }
+  assert.equal((await trustedProxyFromEnv(undefined)).trust("127.0.0.1"), false);
 });

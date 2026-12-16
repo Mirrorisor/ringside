@@ -11,6 +11,9 @@
  * one upload is checked at a time, so a burst of large ladders cannot pin every core.
  */
 import http from "node:http";
+import { randomInt } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { PublicKey } from "@solana/web3.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import {
@@ -63,6 +66,8 @@ export interface ApiDeps {
   verify: RefreshVerifier;
   /** Unix seconds. */
   now: () => number;
+  /** True for the one peer allowed to set x-forwarded-for (Caddy). Unset: nothing is trusted and the socket address is used. */
+  trustProxy?: (remote: string | undefined) => boolean;
 }
 
 export const DEFAULT_MAX_PER_OWNER = 20;
@@ -71,15 +76,22 @@ export const DEFAULT_UPLOADS_PER_OWNER = 10;
 export const DEFAULT_UPLOADS_PER_IP = 30;
 export const DEFAULT_RATE_WINDOW_SECS = 600;
 
+/** Most keys any limiter table holds; past it the oldest entry goes, so memory stays bounded whatever addresses a client invents. */
+export const MAX_LIMITER_KEYS = 10_000;
+
 /** Fixed-window counters per key. State lives per ApiDeps so each handler has its own. */
 const rateState = new WeakMap<ApiDeps, Map<string, { start: number; n: number }>>();
 function allow(d: ApiDeps, key: string, max: number): boolean {
   let m = rateState.get(d);
   if (!m) rateState.set(d, (m = new Map()));
   const now = d.now(), win = d.config.rateWindowSecs ?? DEFAULT_RATE_WINDOW_SECS;
-  if (m.size > 10_000) for (const [k, v] of m) if (now - v.start >= win) m.delete(k);
   const e = m.get(key);
   if (!e || now - e.start >= win) {
+    if (m.size >= MAX_LIMITER_KEYS) {
+      for (const [k, v] of m) if (now - v.start >= win) m.delete(k);
+      while (m.size >= MAX_LIMITER_KEYS) m.delete(m.keys().next().value as string);
+    }
+    m.delete(key);
     m.set(key, { start: now, n: 1 });
     return true;
   }
@@ -87,6 +99,23 @@ function allow(d: ApiDeps, key: string, max: number): boolean {
   e.n++;
   return true;
 }
+
+/** Ladder hashes whose proofs failed, per owner, until the window ends. */
+const failedState = new WeakMap<ApiDeps, Map<string, number>>();
+const failedKey = (owner: PublicKey, hash: string) => `${owner.toBase58()}:${hash}`;
+function hasFailed(d: ApiDeps, owner: PublicKey, hash: string): boolean {
+  const until = failedState.get(d)?.get(failedKey(owner, hash));
+  return until !== undefined && until > d.now();
+}
+function rememberFailed(d: ApiDeps, owner: PublicKey, hash: string): void {
+  let m = failedState.get(d);
+  if (!m) failedState.set(d, (m = new Map()));
+  while (m.size >= MAX_LIMITER_KEYS) m.delete(m.keys().next().value as string);
+  m.set(failedKey(owner, hash), d.now() + (d.config.rateWindowSecs ?? DEFAULT_RATE_WINDOW_SECS));
+}
+
+/** Owners with an upload checked or waiting: at most one each. */
+const busyOwners = new WeakMap<ApiDeps, Set<string>>();
 
 export type Refusal = { ok: false; status: number; error: string };
 export type UploadResult = { ok: true; stored: StoredLadder; replaced: boolean } | Refusal;
@@ -105,13 +134,47 @@ export function signedBy(signer: PublicKey, message: Uint8Array, signatureB64: s
   }
 }
 
+const unmap = (a: string) => (a.startsWith("::ffff:") ? a.slice(7) : a);
+
+/**
+ * The peers allowed to set x-forwarded-for, from a comma-separated list of IPs and/or hostnames (e.g. the compose service name `caddy`).
+ * Hostnames are resolved now and every `refreshMs`; a name that does not resolve trusts nothing until it does. Unset: trust nothing.
+ */
+export async function trustedProxyFromEnv(spec: string | undefined, refreshMs = 60_000, log: (m: string) => void = () => {}): Promise<{ trust: (remote: string | undefined) => boolean; stop: () => void }> {
+  const entries = (spec ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+  const literal = new Set<string>(), names: string[] = [];
+  for (const e of entries) { if (isIP(e)) literal.add(unmap(e)); else names.push(e); }
+  let resolved = new Set<string>();
+  const refresh = async () => {
+    const next = new Set<string>();
+    for (const n of names) {
+      try { for (const r of await lookup(n, { all: true })) next.add(unmap(r.address)); } catch { log("watchtower: could not resolve a trusted proxy name; trusting nothing for it until it resolves"); }
+    }
+    resolved = next;
+  };
+  await refresh();
+  const timer = names.length ? setInterval(() => { refresh().catch(() => {}); }, refreshMs) : null;
+  timer?.unref();
+  return {
+    trust: (remote) => !!remote && (literal.has(unmap(remote)) || resolved.has(unmap(remote))),
+    stop: () => { if (timer) clearInterval(timer); },
+  };
+}
+
 /** Parses `x-ringside-issued`: a whole number of unix seconds, or NaN. */
 export function parseIssued(v: string | undefined): number {
   return v !== undefined && /^[0-9]{1,12}$/.test(v) ? Number(v) : NaN;
 }
 
-/** Every upload check of docs/watchtower.md section 8, in its order. Stores the ladder only when all pass. */
-export async function checkUpload(bytes: Uint8Array, issued: number, signatureB64: string | undefined, d: ApiDeps, ip?: string): Promise<UploadResult> {
+/** What `startUpload` hands back once the cheap checks pass: run it (queued if need be) to do the chain and proof checks. */
+export interface PendingUpload { run: () => Promise<UploadResult>; cancel: () => void }
+
+/**
+ * Upload checks 0 to 4 of docs/watchtower.md section 8: address rate, size and format, target, signature, owner rate and caps. Nothing here
+ * reads the chain or a proof, so a caller may run it for every request and queue only the ones that return a PendingUpload. At most one
+ * upload per owner is pending at a time, and a ladder whose proofs failed is refused again for the rest of the window.
+ */
+export function startUpload(bytes: Uint8Array, issued: number, signatureB64: string | undefined, d: ApiDeps, ip?: string): Refusal | PendingUpload {
   const cfg = d.config;
   // 0. Per client address, before any parsing.
   if (ip !== undefined && !allow(d, `ip:${ip}`, cfg.maxUploadsPerIp ?? DEFAULT_UPLOADS_PER_IP)) return refuse(429, "rate");
@@ -131,16 +194,51 @@ export async function checkUpload(bytes: Uint8Array, issued: number, signatureB6
   if (!messageFresh(issued, d.now())) return refuse(401, "stale");
   const hash = ladderHash(bytes);
   if (!signedBy(l.owner, uploadMessage(l, hash, issued), signatureB64)) return refuse(401, "signature");
-  // 4. Caps and rate. Only the owner's own signed uploads spend the owner's budget, replacements included.
+  // 4. Rate and caps. Only the owner's own signed uploads spend the owner's budget, replacements included.
   const existing = d.store.get(l.account);
   if (existing && !existing.ladder.owner.equals(l.owner)) return refuse(409, "owner");
+  if (hasFailed(d, l.owner, hash)) return refuse(422, "proof");
   if (!allow(d, `owner:${l.owner.toBase58()}`, cfg.maxUploadsPerOwner ?? DEFAULT_UPLOADS_PER_OWNER)) return refuse(429, "rate");
-  // A replacement does not add a position, but it is held to the same caps (so a store over a lowered cap cannot keep growing by replacing).
+  const capped = capsRefusal(l, existing, d);
+  if (capped) return capped;
+  let busy = busyOwners.get(d);
+  if (!busy) busyOwners.set(d, (busy = new Set()));
+  const who = l.owner.toBase58();
+  if (busy.has(who)) return refuse(429, "queued");
+  busy.add(who);
+  let released = false;
+  const release = () => { if (!released) { released = true; busy!.delete(who); } };
+  return {
+    cancel: release,
+    run: async () => {
+      try { return await finishUpload(bytes, l, hash, d); } finally { release(); }
+    },
+  };
+}
+
+/** A replacement does not add a position, but it is held to the same caps (so a store over a lowered cap cannot keep growing by replacing). */
+function capsRefusal(l: Ladder, existing: StoredLadder | undefined, d: ApiDeps): Refusal | undefined {
+  const cfg = d.config;
   const ownerCap = cfg.maxPerOwner ?? DEFAULT_MAX_PER_OWNER, totalCap = cfg.maxTotal ?? DEFAULT_MAX_TOTAL;
   if (d.store.countByOwner(l.owner) + (existing ? 0 : 1) > ownerCap) return refuse(429, "cap");
   if (d.store.size() + (existing ? 0 : 1) > totalCap) return refuse(429, "cap");
-  // The same ladder again: nothing new to verify.
-  if (existing && existing.hash === hash) return { ok: true, stored: existing, replaced: true };
+  return undefined;
+}
+
+/** Fisher-Yates with a CSPRNG, so which proof is checked first cannot be planned around. */
+function shuffled(n: number): number[] {
+  const a = Array.from({ length: n }, (_, i) => i);
+  for (let i = n - 1; i > 0; i--) { const j = randomInt(i + 1); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+}
+
+/** Checks 5 to 10: the chain as it is now, then every proof. Stores the ladder only when all pass. Run one at a time. */
+async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, d: ApiDeps): Promise<UploadResult> {
+  const cfg = d.config;
+  const existing = d.store.get(l.account);
+  if (existing && !existing.ladder.owner.equals(l.owner)) return refuse(409, "owner");
+  const capped = capsRefusal(l, existing, d);
+  if (capped) return capped;
   // 5 to 9. Against the chain as it is now.
   let s: ChainState;
   try {
@@ -162,19 +260,29 @@ export async function checkUpload(bytes: Uint8Array, issued: number, signatureB6
   if (!m) return refuse(503, "chain");
   if (!indexInSlack(l.iProof, projectedIndex(m, d.now()), fmaxFor(m.maxRatePerHour, a.refreshSlackSecs))) return refuse(409, "index");
   if (l.fmax !== refreshFmax(m, a)) return refuse(409, "fmax");
-  // 10. Every proof, with public inputs from the chain, the header and the grid. One bad proof refuses the whole ladder.
+  // The same ladder again, and the chain still agrees with it: its proofs were checked when it was stored.
+  if (existing && existing.hash === hash) return { ok: true, stored: existing, replaced: true };
+  // 10. Every proof, with public inputs from the chain, the header and the grid, in a random order. One bad proof refuses the whole ladder.
   const ranges = ladderRanges(l.anchor, l.widthBps, l.stepBps, l.bandBps);
-  for (let row = 0; row < l.depth; row++) {
-    for (let r = 0; r < ranges.length; r++) {
-      const ok = await d.verify(l.proofs[row][r], {
-        commitment: a.commitment, c: a.collateral, e: a.entryQ64, iSnap: a.fundingSnapshot, iNow: l.iProof, fmax: l.fmax,
-        lo: ranges[r].lo, hi: ranges[r].hi, maintBps: a.maintBps, account: l.account, owner: l.owner,
-        seq: l.firstSeq + BigInt(row), paramsVersion: l.paramsVersion,
-      });
-      if (!ok) return refuse(422, "proof");
+  for (const k of shuffled(l.depth * ranges.length)) {
+    const row = Math.floor(k / ranges.length), r = k % ranges.length;
+    const ok = await d.verify(l.proofs[row][r], {
+      commitment: a.commitment, c: a.collateral, e: a.entryQ64, iSnap: a.fundingSnapshot, iNow: l.iProof, fmax: l.fmax,
+      lo: ranges[r].lo, hi: ranges[r].hi, maintBps: a.maintBps, account: l.account, owner: l.owner,
+      seq: l.firstSeq + BigInt(row), paramsVersion: l.paramsVersion,
+    });
+    if (!ok) {
+      rememberFailed(d, l.owner, hash);
+      return refuse(422, "proof");
     }
   }
   return { ok: true, stored: d.store.put(bytes), replaced: existing !== undefined };
+}
+
+/** Every upload check of docs/watchtower.md section 8, in its order. Stores the ladder only when all pass. */
+export async function checkUpload(bytes: Uint8Array, issued: number, signatureB64: string | undefined, d: ApiDeps, ip?: string): Promise<UploadResult> {
+  const p = startUpload(bytes, issued, signatureB64, d, ip);
+  return "run" in p ? p.run() : p;
 }
 
 /**
@@ -237,11 +345,15 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
       req.on("end", () => resolve(new Uint8Array(Buffer.concat(chunks))));
       req.on("error", reject);
     });
-  // Behind Caddy, which appends the peer address to x-forwarded-for: the last entry is the only one a client cannot choose.
+  // Caddy replaces any x-forwarded-for the client sent with the real address, so its first hop is the client; it is read only when the
+  // TCP peer is the trusted proxy. Anyone else could write the header themselves, so for them the socket address is used.
   const clientIp = (req: http.IncomingMessage): string => {
-    const xff = header(req, "x-forwarded-for");
-    const last = xff?.split(",").pop()?.trim();
-    return last || req.socket.remoteAddress || "unknown";
+    const remote = req.socket.remoteAddress ?? "unknown";
+    if (d.trustProxy?.(remote)) {
+      const first = header(req, "x-forwarded-for")?.split(",")[0]?.trim();
+      if (first && isIP(first)) return first;
+    }
+    return remote;
   };
   const header = (req: http.IncomingMessage, name: string): string | undefined => {
     const v = req.headers[name];
@@ -257,10 +369,16 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
         return send(res, 200, { cluster: c.cluster, program: c.programId.toBase58(), watchtower: c.watchtower.toBase58(), version: LADDER_VERSION, maxBytes: MAX_UPLOAD_BYTES });
       }
       if (req.method === "POST" && url === "/v1/ladder") {
-        if (serial.pending > MAX_QUEUED_UPLOADS) return send(res, 503, { error: "busy" });
         const body = await readBody(req);
         if (body === null) return send(res, 413, { error: "too-large" });
-        const r = await serial.run(() => checkUpload(body, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d, clientIp(req)));
+        // Everything cheap runs here, before the queue, so junk and over-limit requests never take one of its slots.
+        const p = startUpload(body, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d, clientIp(req));
+        if (!("run" in p)) return send(res, p.status, { error: p.error });
+        if (serial.pending > MAX_QUEUED_UPLOADS) {
+          p.cancel();
+          return send(res, 503, { error: "busy" });
+        }
+        const r = await serial.run(p.run);
         if (!r.ok) return send(res, r.status, { error: r.error });
         const l = r.stored.ladder;
         return send(res, r.replaced ? 200 : 201, { ladder: r.stored.hash, firstSeq: l.firstSeq.toString(), depth: l.depth });
