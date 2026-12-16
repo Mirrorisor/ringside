@@ -15,6 +15,10 @@ pub const MAX_MARK_MOVE_BPS_PER_SLOT: u128 = 100;
 pub const MAX_MARK_MOVE_BPS: u128 = 2_000;
 pub const AMOUNT_BITS: u32 = 48;
 pub const INDEX_BITS: u32 = 80;
+/// The largest funding index value: the circuits range-check indices below 2^80.
+pub const INDEX_MAX: u128 = (1u128 << INDEX_BITS) - 1;
+/// F-Z4: `validate_params` bounds `max_rate_per_hour` so the index cannot reach `INDEX_MAX` within 50 years (50 x 365.25 d).
+pub const FUNDING_HORIZON_SECS: i64 = 1_577_880_000;
 pub const BPS_BITS: u32 = 14;
 pub const MAX_LEV_LIMIT: u16 = 100;
 
@@ -325,12 +329,17 @@ pub enum ZkError {
     SpotOutsideBand,
     #[msg("the launch anchor is stale or not rolled to the current window: crank the perps market in the same transaction before asking to close")]
     StaleAnchor,
+    #[msg("the proven payout is above the account's collateral times its payout multiple")]
+    PayoutAboveCap,
+    #[msg("the funding index is too close to its limit for a new position")]
+    FundingNearLimit,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
 /// instruction that reads the index calls this first, so no proof or settlement uses a stale one.
 /// Sub-unit remainders are kept by not moving the clock on a zero step, except at rate 0 (nothing to keep,
-/// and a later rate change must not apply retroactively).
+/// and a later rate change must not apply retroactively). F-Z4: the index saturates at `INDEX_MAX` and this never errors on size, so a
+/// misconfigured market under-charges funding from then on instead of freezing every instruction that accrues.
 pub fn accrue_funding(m: &mut ZkMarket, now: i64) -> Result<()> {
     let dt = now.saturating_sub(m.last_funding_ts);
     if dt <= 0 {
@@ -341,14 +350,12 @@ pub fn accrue_funding(m: &mut ZkMarket, now: i64) -> Result<()> {
         m.last_funding_ts = now;
         return Ok(());
     }
-    let delta = rate.checked_mul(dt as u128).ok_or(ZkError::Overflow)? / 3600;
-    if delta == 0 {
-        return Ok(());
+    let delta = rate.saturating_mul(dt as u128) / 3600;
+    let next = m.funding_index.saturating_add(delta).min(INDEX_MAX);
+    if delta > 0 || next == INDEX_MAX {
+        m.funding_index = next;
+        m.last_funding_ts = now;
     }
-    let next = m.funding_index.checked_add(delta).ok_or(ZkError::FundingOverflow)?;
-    require!(next < (1u128 << INDEX_BITS), ZkError::FundingOverflow);
-    m.funding_index = next;
-    m.last_funding_ts = now;
     Ok(())
 }
 
@@ -374,6 +381,11 @@ pub fn refresh_slack(max_rate_per_hour: u128, refresh_slack_secs: i64) -> u128 {
 /// opened under; summed per account so a later `set_params` cannot free that capital (Ruling R6).
 pub fn reserve(m: &ZkMarket) -> u128 {
     m.liable_payout_total
+}
+
+/// F-Z3: whether a proven payout `p` stays within `collateral * max_payout_mult` (the account's own snapshot).
+pub fn payout_within_cap(p: u64, collateral: u64, max_payout_mult: u16) -> bool {
+    (p as u128) <= (collateral as u128) * (max_payout_mult as u128)
 }
 
 impl ZkAccount {
@@ -675,6 +687,11 @@ pub fn validate_params(p: &MarketParams) -> Result<()> {
     // The refresh proof budgets lifetime + slack; both stay inside the circuit's index width.
     let g = p.max_rate_per_hour.checked_mul(p.refresh_slack_secs as u128).ok_or(ZkError::BadParams)? / 3600;
     require!(f.checked_add(g).ok_or(ZkError::BadParams)? < (1u128 << INDEX_BITS), ZkError::BadParams);
+    // F-Z4: the index (cumulative, never reset) cannot reach its limit within the funding horizon.
+    require!(
+        p.max_rate_per_hour.checked_mul(FUNDING_HORIZON_SECS as u128).ok_or(ZkError::BadParams)? / 3600 <= INDEX_MAX,
+        ZkError::BadParams
+    );
     Ok(())
 }
 
@@ -1183,6 +1200,75 @@ mod tests {
         l.pm = perps_bytes(l.curve_key, a, slot, 1);
         m.price_source = PriceSource::PerpsMarket(l.pm_key);
         assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), bad, "graduated market without its pool");
+    }
+
+    #[test]
+    fn payout_cap_is_collateral_times_mult() {
+        let (c, mult) = (999_000_000u64, 10u16);
+        let cap = (c as u128 * mult as u128) as u64;
+        assert!(payout_within_cap(cap, c, mult));
+        assert!(payout_within_cap(0, c, mult));
+        assert!(!payout_within_cap(cap + 1, c, mult));
+        // The widest operands do not overflow: C = 2^48 - 1, M = u16::MAX.
+        let c = (1u64 << AMOUNT_BITS) - 1;
+        let cap = c as u128 * u16::MAX as u128;
+        assert!(cap > u64::MAX as u128 / 4 && cap < u64::MAX as u128);
+        assert!(payout_within_cap(cap as u64, c, u16::MAX));
+        assert!(!payout_within_cap(cap as u64 + 1, c, u16::MAX));
+        assert!(!payout_within_cap(u64::MAX, c, u16::MAX));
+        // Zero collateral or multiple: nothing above 0 is payable.
+        assert!(!payout_within_cap(1, 0, 10));
+        assert!(!payout_within_cap(1, 1, 0));
+    }
+
+    #[test]
+    fn validate_params_bounds_rate_by_fifty_years() {
+        let mut p = crate::testing::test_params();
+        let limit = INDEX_MAX * 3600 / FUNDING_HORIZON_SECS as u128;
+        p.max_rate_per_hour = limit;
+        validate_params(&p).unwrap();
+        p.max_rate_per_hour = limit + 1;
+        assert_eq!(validate_params(&p).unwrap_err(), error!(ZkError::BadParams));
+        // The rate the audit showed being accepted (it only bounded one lifetime).
+        p.max_rate_per_hour = INDEX_MAX * 3600 / 86_520 - 1;
+        assert_eq!(validate_params(&p).unwrap_err(), error!(ZkError::BadParams));
+        // Multiplication overflow is a BadParams, not a panic.
+        p.max_rate_per_hour = u128::MAX;
+        assert_eq!(validate_params(&p).unwrap_err(), error!(ZkError::BadParams));
+        // Pilot values stay far inside the bound.
+        p.max_rate_per_hour = 100_000_000;
+        validate_params(&p).unwrap();
+    }
+
+    #[test]
+    fn accrue_funding_saturates_at_the_index_limit() {
+        let mut m = market(PriceSource::Authority);
+        m.funding_index = INDEX_MAX - 9;
+        m.rate_per_hour = 1_000_000_000_000;
+        m.max_rate_per_hour = 1_000_000_000_000;
+        m.last_funding_ts = 1_000;
+        accrue_funding(&mut m, 1_000 + 86_520).unwrap();
+        assert_eq!(m.funding_index, INDEX_MAX);
+        assert_eq!(m.last_funding_ts, 1_000 + 86_520);
+        // A second call is a no-op Ok.
+        accrue_funding(&mut m, 1_000 + 2 * 86_520).unwrap();
+        assert_eq!(m.funding_index, INDEX_MAX);
+        // rate x dt overflowing u128 saturates and does not error.
+        let mut m = market(PriceSource::Authority);
+        m.funding_index = 5;
+        m.rate_per_hour = u128::MAX;
+        m.max_rate_per_hour = u128::MAX;
+        m.last_funding_ts = 0;
+        accrue_funding(&mut m, 1_000_000).unwrap();
+        assert_eq!(m.funding_index, INDEX_MAX);
+        assert_eq!(m.last_funding_ts, 1_000_000);
+        // Below the limit it still adds exactly.
+        let mut m = market(PriceSource::Authority);
+        m.rate_per_hour = 3_600;
+        m.max_rate_per_hour = 3_600;
+        m.last_funding_ts = 0;
+        accrue_funding(&mut m, 10).unwrap();
+        assert_eq!(m.funding_index, 10);
     }
 
     #[test]

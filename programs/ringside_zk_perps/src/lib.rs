@@ -165,6 +165,11 @@ pub mod ringside_zk_perps {
         let m = &mut ctx.accounts.market;
         require!((tier_index as usize) < m.tiers.len(), ZkError::BadTier);
         let tier = m.tiers[tier_index as usize];
+        // F-Z4: no new position near the index limit (before the proof; `fill_open` does not re-check).
+        require!(
+            m.funding_index + fmax(m) + refresh_slack(m.max_rate_per_hour, m.refresh_slack_secs) <= INDEX_MAX,
+            ZkError::FundingNearLimit
+        );
         let mark = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?.q64;
         // The band is a fixed public function of a price within half its half-width of the mark (the price the
         // trader read before proving, not chosen from the position), so it leaks nothing.
@@ -555,6 +560,8 @@ pub mod ringside_zk_perps {
     pub fn settle(ctx: Context<Settle>, p: u64, proof: ZkProof) -> Result<()> {
         let m = &mut ctx.accounts.market;
         let a = &mut ctx.accounts.account;
+        // F-Z3: the cap comes first, so a payout above it is refused whatever the proof says.
+        require!(payout_within_cap(p, a.collateral, a.max_payout_mult), ZkError::PayoutAboveCap);
         let forfeited = a.status == Status::Forfeited;
         require!(a.status == Status::Closed || forfeited, ZkError::WrongStatus);
         let now = Clock::get()?.unix_timestamp;

@@ -213,3 +213,24 @@ The comment said 349/365; the code reads the token 0 halves at 341/357 (349/365 
 - the target cluster must be checked for existing `PerpsMarket` markets, since `request_open` no longer refuses them.
 
 **Tests.** `state.rs` unit tests (`within_band_is_the_floored_band_around_the_anchor`, `launch_fill_rule_*`) and `tests/tests/zk_launch_fill.rs`: an open is refused while spot or the TWAP is 5% from the anchor, without the curve or with another market's curve, and fills at the anchor once both are inside the band; an open that never gets there expires with its window; a close waits the same way and fills at the caught-up anchor.
+
+## F-Z3 (low): `settle` had no on-chain payout cap
+
+**What.** The only bound on a settle payout `p` was the settle circuit. If the circuit, the verifier or a verifying key were unsound, one closed account could be paid more than its own cap, out of capital reserved for other accounts.
+
+**Fix.** `settle` first checks `p <= collateral * max_payout_mult` (the account's own snapshot, computed in `u128`) and fails with the new error `PayoutAboveCap` before it reads the proof. A forged settle can then take at most that account's own cap, which is already reserved. No account layout or argument change.
+
+**Tests.** `payout_cap_is_collateral_times_mult` (unit, including the widest operands) and `settle_over_cap_is_refused_before_the_proof` in `tests/tests/zk_settle_cap.rs`: on a Closed account with a junk proof, `C * M + 1` gives `PayoutAboveCap` and `C * M` gives `BadProof`, so the cap runs before the verifier.
+
+## F-Z4 (low): the funding index could reach its limit and freeze the market
+
+**What.** The funding index is cumulative and never reset, and parameter validation bounded the maximum rate over one range lifetime only. A rate that validation accepted could take the index past the circuits' 2^80 limit, after which every instruction that accrues funding (including `set_params`) failed with `FundingOverflow`.
+
+**Fix.**
+- `validate_params` requires `max_rate_per_hour * FUNDING_HORIZON_SECS / 3600 <= INDEX_MAX` (50 years; `INDEX_MAX = 2^80 - 1`). Pilot values pass by many orders of magnitude, and lowering the rate through `set_params` is always valid.
+- `accrue_funding` saturates at `INDEX_MAX` and no longer fails on size, so `crank_funding`, `set_params`, `fill_open`, `fill_close`, `forfeit` and `refresh` keep working. A saturated index under-charges funding from then on, a cost to the LP of a misconfigured market.
+- `request_open` refuses new positions with the new error `FundingNearLimit` when `funding_index + fmax + refresh_slack` would pass `INDEX_MAX`. The check runs before the proof; `fill_open` does not repeat it, and `refresh` stays allowed.
+
+**Errors.** `PayoutAboveCap` and `FundingNearLimit` are appended to `ZkError` after `StaleAnchor`. Match them by name, not by number.
+
+**Tests.** Unit: `validate_params_bounds_rate_by_fifty_years`, `accrue_funding_saturates_at_the_index_limit`. Integration, in `tests/tests/zk_funding_limit.rs`: `fz4_saturated_index_keeps_close_forfeit_and_set_params_alive` and `request_open_refused_near_the_funding_limit`.

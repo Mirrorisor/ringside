@@ -2593,6 +2593,16 @@
       "code": 6039,
       "name": "StaleAnchor",
       "msg": "the launch anchor is stale or not rolled to the current window: crank the perps market in the same transaction before asking to close"
+    },
+    {
+      "code": 6040,
+      "name": "PayoutAboveCap",
+      "msg": "the proven payout is above the account's collateral times its payout multiple"
+    },
+    {
+      "code": 6041,
+      "name": "FundingNearLimit",
+      "msg": "the funding index is too close to its limit for a new position"
     }
   ],
   "types": [

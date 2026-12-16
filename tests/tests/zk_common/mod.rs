@@ -81,6 +81,11 @@ pub fn program_data_account(authority: Option<Pubkey>) -> Account {
 }
 
 pub async fn setup() -> Env {
+    setup_with(vec![]).await
+}
+
+/// `setup` with extra accounts present from genesis (program-test cannot warp after a *new* account is injected with `set_account`).
+pub async fn setup_with(extra: Vec<(Pubkey, Account)>) -> Env {
     let mut pt = ProgramTest::default();
     pt.prefer_bpf(false);
     pt.add_program("ringside_zk_perps", zk::ID, processor!(zk_entry));
@@ -97,6 +102,9 @@ pub async fn setup() -> Env {
     let owner_usdc = spl_associated_token_account::get_associated_token_address(&owner.pubkey(), &mint_key());
     pt.add_account(owner.pubkey(), Account { lamports: 100 * SOL, owner: system_program::ID, ..Account::default() });
     pt.add_account(owner_usdc, packed_token(owner.pubkey(), 10_000 * USDC));
+    for (k, a) in extra {
+        pt.add_account(k, a);
+    }
     let ctx = pt.start_with_context().await;
     let (market, _) = Pubkey::find_program_address(&[b"zkmarket", &TEST_MARKET_ID.to_le_bytes()], &zk::ID);
     let (vault, _) = Pubkey::find_program_address(&[b"zkvault", market.as_ref()], &zk::ID);
@@ -612,5 +620,33 @@ impl Env {
             accounts: zk::accounts::CloseAccount { owner: signer, account: self.account_key(id) }.to_account_metas(None),
             data: zk::instruction::CloseAccount {}.data(),
         }
+    }
+}
+
+// ---- F-Z3 / F-Z4: forcing stored state ----
+
+impl Env {
+    /// Rewrites fields of the stored market account (values `validate_params` or the instructions would refuse, such as a
+    /// funding rate beyond the 50-year bound or an index near its limit).
+    pub async fn force_market(&mut self, f: impl FnOnce(&mut ZkMarket)) {
+        let mut acc = self.ctx.banks_client.get_account(self.market).await.unwrap().expect("market exists");
+        let mut m = ZkMarket::try_deserialize(&mut acc.data.as_slice()).unwrap();
+        f(&mut m);
+        let mut data = Vec::new();
+        m.try_serialize(&mut data).unwrap();
+        acc.data[..data.len()].copy_from_slice(&data);
+        self.ctx.set_account(&self.market, &acc.into());
+    }
+
+    /// Rewrites fields of the stored account `id`.
+    pub async fn force_account(&mut self, id: u64, f: impl FnOnce(&mut ZkAccount)) {
+        let key = self.account_key(id);
+        let mut acc = self.ctx.banks_client.get_account(key).await.unwrap().expect("account exists");
+        let mut a = ZkAccount::try_deserialize(&mut acc.data.as_slice()).unwrap();
+        f(&mut a);
+        let mut data = Vec::new();
+        a.try_serialize(&mut data).unwrap();
+        acc.data[..data.len()].copy_from_slice(&data);
+        self.ctx.set_account(&key, &acc.into());
     }
 }
