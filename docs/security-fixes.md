@@ -252,3 +252,20 @@ The comment said 349/365; the code reads the token 0 halves at 341/357 (349/365 
 **Errors.** `NotFillTarget`, `MarkHistoryWrapped` and `OpenNotStuck` are appended after `NothingToClaim`. `PriceNotNewer` also means "the fill price has not been published yet". Match by name.
 
 **Tests.** Unit: `authority_open_target_is_the_first_ring_entry_after_the_request`, `pyth_open_target_is_the_unique_update_after_the_request`, `request_time_is_the_later_of_p0_and_the_validator_time`. Integration: `tests/tests/zk_fill_target.rs` (first mark wins, refunds carry the fee, late path, legacy refund, ring wrap and the backstop, outcome independent of slot and caller) and the Pyth cases in `tests/tests/zk_pyth.rs` (P0 stored, chain rule, ZKP-06 clock lag for opens and closes, 60 s rule, unusable fill price, dead source, late path).
+
+## ZKP-05: a grace clock observed only at out-of-range moments could forfeit a position that was mostly in range
+
+**What.** The out-of-range grace clock only checked the observations someone chose to send. A position that kept returning to its range between those observations could still be forfeited at the end of grace.
+
+**Fix.**
+- **Authority markets.** Before forfeiting, `forfeit` scans every mark-ring entry posted at or after `out_of_range_since`. One inside `[lo, hi]`, or a ring that no longer reaches back to the clock's start (it wrapped, or the clock started before the market's extension), resets the clock and returns Ok instead of forfeiting. The existing checks (out of range now, grace elapsed, the gap rule, the ZKP-02 relief) run unchanged after it. A clock started by expiry counts every later entry as out.
+- **Pyth markets.** `observe_in_range` (new, permissionless) resets a running clock given one Full-verified update of the feed, from any receiver-owned account, published after the update that started the clock, no later than `range_expiry` and five seconds past the validator time, with usable confidence and a price inside the range. On Authority markets it applies the same ring rule as `forfeit`; PerpsMarket markets get `PriceSourceDisabled`.
+- `observe_range` stays the only thing that starts the clock. When it starts or restarts it, it records the source time (the Pyth publish time, else the validator time) as `oor_since_src`. A refresh, a gap and in-range evidence reset all three clock fields.
+- Residual on Pyth markets: the reset needs someone to post the evidence (the keeper, the owner's page or watchtower). With no defender running at all, a sampled forfeit can still land.
+- Operational note: the ring holds 64 marks. An Authority market that posts more than 64 marks inside one grace period can never show a continuous run, so forfeits keep resetting (fail-safe toward the trader). Keep the mark cadence well under that.
+
+**Account reuse, no layout change.** While an account is Open or PendingClose with a running clock, `close_index` holds `oor_since_src`. A clock started before this release has 0 there: `observe_in_range` refuses it (`NotInRange`) until it restarts, and the forfeit ring check still applies because it uses slots. `forfeit` also takes `ext` now.
+
+**Errors.** `NotInRange` is appended after `OpenNotStuck`. Match by name.
+
+**Tests.** Unit: `ring_grace_verdict_scans_every_mark_since_the_clock_started`, `observe_range_records_the_source_time_only_when_the_clock_starts`. Integration: `tests/tests/zk_observe.rs` (continuous forfeit, ring wrap resets, Pyth evidence resets, stale, out-of-range, unusable, future and expired evidence refused, source time recorded, ZKP-02 relief after a reset, legacy clock), the port `zkp05_selective_out_of_range_observation_forfeits_a_mostly_in_range_position` in `zk_audit_1215.rs`, and `zk_audit.rs` `l1_position_back_in_range_inside_the_grace_is_no_longer_forfeited` (it documented this limitation and now asserts the fix).

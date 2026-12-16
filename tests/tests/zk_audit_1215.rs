@@ -2,6 +2,7 @@
 //! exploit steps, and now asserts that the exploit fails.
 //! Run: cd tests && cargo test --features devnet --test zk_audit_1215
 //!
+//! ZKP-05: a forfeit checks every mark posted during grace, so one in-range spell resets the clock.
 //! ZKP-04: a refund cannot be blocked by the owner's token account, and a request that ends is no longer liable.
 
 mod zk_common;
@@ -76,4 +77,28 @@ async fn zkp04b_dead_request_without_owner_token_account_stays_liable_forever() 
     assert_eq!(m.insurance, insurance0);
     assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(a.collateral + a.open_fee_paid));
     assert_eq!(a.close_mark_q64, 0);
+}
+
+// ---------- ZKP-05: selective observation forfeits a position that was back in range between observations ----------
+
+#[tokio::test]
+async fn zkp05_selective_out_of_range_observation_forfeits_a_mostly_in_range_position() {
+    let mut env = setup().await;
+    let since = env.open_and_out_of_range().await;
+    let lo = env.account(1).await.lo;
+    // The price dips just below lo every ~100 slots and sits back in range in between. A hostile keeper calls mark_out_of_range only
+    // on the dips; nobody happens to observe the in-range spells. The gap rule (<= 150 slots) is satisfied every time.
+    let mut s = since;
+    while s + 100 < since + test_params().grace_slots {
+        env.at(s + 50, A).await; // back in range (mark == centre), unobserved
+        env.at(s + 100, lo - 1).await; // dip
+        env.mark_oor(1).await.unwrap();
+        s += 100;
+    }
+    env.at(s + 50, A).await;
+    env.at(since + test_params().grace_slots, lo - 1).await;
+    // Fixed: the in-range marks are in the ring, so the forfeit resets the clock (Ok) and the position stays open.
+    env.forfeit(1).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.out_of_range_since, a.close_index), (Status::Open, 0, 0));
 }

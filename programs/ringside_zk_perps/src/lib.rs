@@ -580,7 +580,7 @@ pub mod ringside_zk_perps {
             }
             Ok(Mark { q64: mark, slot: price_slot, publish_ts }) => {
                 p0 = publish_ts.map_or(0, |t| t.max(0) as u128);
-                a.observe_range(mark, price_slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp)
+                a.observe_range(mark, price_slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp, publish_ts.unwrap_or(clock.unix_timestamp))
             }
             // On a launch market a stale anchor is the normal state between cranks, and the owner could time the request for it: refuse.
             Err(e) if is_stale_mark(&e) && matches!(m.price_source, PriceSource::PerpsMarket(_)) => return err!(ZkError::StaleAnchor),
@@ -634,8 +634,38 @@ pub mod ringside_zk_perps {
         // PendingClose counts too: asking to close does not stop the liquidation clock.
         require!(a.status == Status::Open || a.status == Status::PendingClose, ZkError::WrongStatus);
         let m = &ctx.accounts.market;
-        let Mark { q64: mark, slot: price_slot, .. } = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
-        a.observe_range(mark, price_slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp);
+        let Mark { q64: mark, slot: price_slot, publish_ts } = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
+        a.observe_range(mark, price_slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp, publish_ts.unwrap_or(clock.unix_timestamp));
+        Ok(())
+    }
+
+    /// Permissionless (ZKP-05): stops a running grace clock on proof that the position was back in range after the clock started.
+    /// - Pyth: `rem[0]` is any Pyth receiver account holding a Full-verified update of the feed, published after the clock's start
+    ///   (`oor_since_src`), no later than now + 5 s and no later than the range expiry, with a usable price inside `[lo, hi]`. Anyone can
+    ///   post such an update from Pyth's history, so defenders (keeper, watchtower, page) can answer a selective observation.
+    /// - Authority: a mark-ring entry posted at or after `out_of_range_since` inside `[lo, hi]` (no remaining accounts), by the same rule
+    ///   `forfeit` applies.
+    /// A clock started before this release (`oor_since_src == 0`) cannot be disproved until it restarts. It never starts a clock.
+    pub fn observe_in_range(ctx: Context<ObserveInRange>) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let m = &ctx.accounts.market;
+        let a = &mut ctx.accounts.account;
+        require!(a.status == Status::Open || a.status == Status::PendingClose, ZkError::WrongStatus);
+        require!(a.out_of_range_since != 0 && a.oor_since_src() != 0, ZkError::NotInRange);
+        let shown = match m.price_source {
+            PriceSource::Pyth(feed_id) => {
+                let ai = ctx.remaining_accounts.first().ok_or(ZkError::BadPriceAccount)?;
+                let u = parse_pyth_update(ai, &feed_id)?;
+                u.publish_time > a.oor_since_src()
+                    && u.publish_time <= now.saturating_add(5)
+                    && u.publish_time <= a.range_expiry
+                    && u.usable_q64().is_some_and(|q| a.lo <= q && q <= a.hi)
+            }
+            PriceSource::Authority => ring_grace_verdict(&ctx.accounts.ext, a) == RingVerdict::InRange,
+            PriceSource::PerpsMarket(_) => return err!(ZkError::PriceSourceDisabled),
+        };
+        require!(shown, ZkError::NotInRange);
+        a.reset_grace_clock();
         Ok(())
     }
 
@@ -659,8 +689,13 @@ pub mod ringside_zk_perps {
         // older than the freshness bound, the position may have been back in range unseen: restart the
         // clock instead of forfeiting. (Returns Ok: an error would revert the reset.)
         if price_slot.saturating_sub(a.oor_price_slot) > m.max_mark_age_slots {
-            a.out_of_range_since = 0;
-            a.oor_price_slot = 0;
+            a.reset_grace_clock();
+            return Ok(());
+        }
+        // ZKP-05: on an Authority market every mark posted during grace is in the ring. One inside the range means the position was back
+        // in range, and a ring that no longer reaches the clock's start cannot show otherwise: either way the clock resets (Ok, as above).
+        if m.price_source == PriceSource::Authority && ring_grace_verdict(&ctx.accounts.ext, a) != RingVerdict::AllOut {
+            a.reset_grace_clock();
             return Ok(());
         }
         // A close that was already pending when the position left range (it was requested before the clock started and before the range
@@ -1151,6 +1186,19 @@ pub struct MarkOutOfRange<'info> {
 }
 
 #[derive(Accounts)]
+pub struct ObserveInRange<'info> {
+    #[account(seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+    #[account(seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
+}
+
+#[derive(Accounts)]
 pub struct Forfeit<'info> {
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
     pub market: Box<Account<'info, ZkMarket>>,
@@ -1161,6 +1209,9 @@ pub struct Forfeit<'info> {
     pub account: Box<Account<'info, ZkAccount>>,
     #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
     pub vault: Box<Account<'info, TokenAccount>>,
+    /// The market's extension: on an Authority market the mark ring `forfeit` checks the grace window against (ZKP-05).
+    #[account(seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
     /// The keeper's reward wallet (any token account of the market's mint except the vault itself, which
     /// would debit insurance without moving funds).
     #[account(mut, token::mint = market.usdc_mint, constraint = keeper_usdc.key() != vault.key() @ ZkError::KeeperIsVault)]
@@ -1247,8 +1298,7 @@ fn do_refresh(
     a.lo = lo;
     a.hi = hi;
     a.range_expiry = clock.unix_timestamp.checked_add(a.range_lifetime_secs).ok_or(ZkError::Overflow)?;
-    a.out_of_range_since = 0;
-    a.oor_price_slot = 0;
+    a.reset_grace_clock();
     Ok(())
 }
 

@@ -399,6 +399,8 @@ pub enum ZkError {
     MarkHistoryWrapped,
     #[msg("the open request is not stuck long enough for the authority to refund it")]
     OpenNotStuck,
+    #[msg("the price given does not show the position back in range after its clock started")]
+    NotInRange,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -466,20 +468,34 @@ impl ZkAccount {
         mark < self.lo || mark > self.hi || now > self.range_expiry
     }
 
-    // One observation of the mark against the range: the grace clock's only writer (`mark_out_of_range` and `request_close` both call it).
+    // One observation of the mark against the range: the grace clock's only starter (`mark_out_of_range` and `request_close` both call it).
     // Out of range starts the clock, or restarts it after a gap in observation (the position may have been back in range unseen); back
-    // in range and unexpired resets it. Slot 0 means "in range", so a started clock never stores 0.
-    pub fn observe_range(&mut self, mark: u128, price_slot: u64, max_mark_age_slots: u64, slot: u64, now: i64) {
+    // in range and unexpired resets it. Slot 0 means "in range", so a started clock never stores 0. ZKP-05: starting or restarting the
+    // clock also records `src_time` (the price's source time: Pyth publish time, otherwise the validator time) in `close_index`, which
+    // holds oor_since_src while Open or PendingClose (0 = not running, or a clock started before this release).
+    pub fn observe_range(&mut self, mark: u128, price_slot: u64, max_mark_age_slots: u64, slot: u64, now: i64, src_time: i64) {
         if self.out_of_range(mark, now) {
             let gap = price_slot.saturating_sub(self.oor_price_slot) > max_mark_age_slots;
             if self.out_of_range_since == 0 || gap {
                 self.out_of_range_since = slot.max(1);
+                self.close_index = src_time.max(1) as u128;
             }
             self.oor_price_slot = price_slot;
         } else {
-            self.out_of_range_since = 0;
-            self.oor_price_slot = 0;
+            self.reset_grace_clock();
         }
+    }
+
+    /// Stops the grace clock (in range again, a gap, or in-range evidence): all three of its fields go to 0.
+    pub fn reset_grace_clock(&mut self) {
+        self.out_of_range_since = 0;
+        self.oor_price_slot = 0;
+        self.close_index = 0;
+    }
+
+    /// ZKP-05: the source time of the observation that started the running grace clock (`close_index` while Open or PendingClose).
+    pub fn oor_since_src(&self) -> i64 {
+        self.close_index.min(i64::MAX as u128) as i64
     }
 
     /// The tier this account escrowed (collateral plus open fee).
@@ -708,6 +724,39 @@ pub fn authority_open_target(ext: &ZkMarketExt, request_slot: u64, window_end: u
         Some(_) => Ok(OpenTarget::Refund),
         None if slot > window_end => Ok(OpenTarget::Refund),
         None => err!(ZkError::PriceNotNewer),
+    }
+}
+
+/// What the mark ring says about a running grace clock on an Authority market (ZKP-05).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingVerdict {
+    /// Every mark posted since the clock started was out of range.
+    AllOut,
+    /// A mark posted since the clock started was inside the range: the position was back in range during grace.
+    InRange,
+    /// The ring no longer reaches back to the clock's start (it wrapped, or the clock started before the ring existed).
+    NotCovered,
+}
+
+/// ZKP-05: checks every ring entry posted at or after `a.out_of_range_since`. An entry counts as in range when its price is inside
+/// `[lo, hi]`, unless the clock was started by expiry (`oor_since_src > range_expiry`), when every later entry counts as out.
+pub fn ring_grace_verdict(ext: &ZkMarketExt, a: &ZkAccount) -> RingVerdict {
+    let since = a.out_of_range_since;
+    let len = MARK_RING_LEN as u64;
+    let first = ext.mark_seq - ext.mark_seq.min(len);
+    if since < ext.init_slot || (ext.mark_seq > len && ext.marks[(first % len) as usize].slot > since) {
+        return RingVerdict::NotCovered;
+    }
+    if a.oor_since_src() > a.range_expiry {
+        return RingVerdict::AllOut;
+    }
+    let back_in = (first..ext.mark_seq)
+        .map(|i| ext.marks[(i % len) as usize])
+        .any(|e| e.slot >= since && a.lo <= e.q64 && e.q64 <= a.hi);
+    if back_in {
+        RingVerdict::InRange
+    } else {
+        RingVerdict::AllOut
     }
 }
 
@@ -1599,5 +1648,58 @@ mod tests {
         assert_eq!(request_time(&a), 120);
         a.close_mark_q64 = 90;
         assert_eq!(request_time(&a), 100);
+    }
+    #[test]
+    fn ring_grace_verdict_scans_every_mark_since_the_clock_started() {
+        let mut e = ext();
+        e.init_slot = 100;
+        let mut a = ZkAccount::try_deserialize(&mut &{
+            let mut d = ZkAccount::DISCRIMINATOR.to_vec();
+            d.extend(vec![0u8; ZkAccount::INIT_SPACE]);
+            d
+        }[..])
+        .unwrap();
+        (a.lo, a.hi, a.range_expiry) = (90, 110, 1_000);
+        a.out_of_range_since = 200;
+        a.close_index = 500; // oor_since_src
+        // An in-range mark before the clock started does not count; out-of-range marks after it keep it running.
+        e.push_mark(150, 100);
+        e.push_mark(200, 80);
+        e.push_mark(250, 120);
+        assert_eq!(ring_grace_verdict(&e, &a), RingVerdict::AllOut);
+        // One mark inside the range during grace: back in range.
+        e.push_mark(260, 95);
+        assert_eq!(ring_grace_verdict(&e, &a), RingVerdict::InRange);
+        // A clock started by expiry: every later mark counts as out.
+        a.close_index = 1_001;
+        assert_eq!(ring_grace_verdict(&e, &a), RingVerdict::AllOut);
+        // A clock older than the ring: it cannot be checked.
+        a.out_of_range_since = 99;
+        assert_eq!(ring_grace_verdict(&e, &a), RingVerdict::NotCovered);
+        // A wrapped ring whose oldest entry is newer than the clock's start: the same.
+        a.out_of_range_since = 200;
+        for i in 0..MARK_RING_LEN as u64 {
+            e.push_mark(300 + i, 80);
+        }
+        assert_eq!(ring_grace_verdict(&e, &a), RingVerdict::NotCovered);
+    }
+
+    #[test]
+    fn observe_range_records_the_source_time_only_when_the_clock_starts() {
+        let mut a = ZkAccount::try_deserialize(&mut &{
+            let mut d = ZkAccount::DISCRIMINATOR.to_vec();
+            d.extend(vec![0u8; ZkAccount::INIT_SPACE]);
+            d
+        }[..])
+        .unwrap();
+        (a.lo, a.hi, a.range_expiry) = (90, 110, i64::MAX);
+        a.observe_range(80, 10, 150, 10, 0, 777);
+        assert_eq!((a.out_of_range_since, a.oor_since_src()), (10, 777));
+        a.observe_range(80, 50, 150, 50, 0, 800);
+        assert_eq!((a.out_of_range_since, a.oor_since_src()), (10, 777), "a running clock keeps its start");
+        a.observe_range(80, 300, 150, 300, 0, 900);
+        assert_eq!((a.out_of_range_since, a.oor_since_src()), (300, 900), "a gap restarts it");
+        a.observe_range(100, 310, 150, 310, 0, 910);
+        assert_eq!((a.out_of_range_since, a.oor_price_slot, a.close_index), (0, 0, 0));
     }
 }
