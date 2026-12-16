@@ -527,6 +527,7 @@ pub mod ringside_zk_perps {
         max_opens: u16,
         expiry_slot: u64,
         float: u64,
+        manage_all: bool,
     ) -> Result<()> {
         let slot = Clock::get()?.slot;
         let owner = ctx.accounts.owner.key();
@@ -542,6 +543,8 @@ pub mod ringside_zk_perps {
         s.expiry_slot = expiry_slot;
         s.bump = ctx.bumps.session;
         s.float_bump = ctx.bumps.float_account;
+        s.manage_all = manage_all;
+        s.created_slot = slot;
         token::transfer(
             CpiContext::new(
                 ctx.accounts.token_program.to_account_info(),
@@ -604,9 +607,11 @@ pub mod ringside_zk_perps {
         hi: u128,
         proof: ZkProof,
         memo: [u8; 64],
+        session_created_slot: u64,
     ) -> Result<()> {
         let slot = Clock::get()?.slot;
         let market_key = ctx.accounts.market.key();
+        ctx.accounts.session.check_created(session_created_slot)?;
         require!(ctx.accounts.market.usdc_mint == ctx.accounts.session.mint, ZkError::SessionWrongMint);
         // The float must cover the tier; checked before the (costly) proof so a drained session fails cheaply.
         let tier = *ctx.accounts.market.tiers.get(tier_index as usize).ok_or(ZkError::BadTier)?;
@@ -620,6 +625,7 @@ pub mod ringside_zk_perps {
         let terms = OpenTerms { account_id, commitment, tier_index, band_lo, band_hi, lo, hi, memo };
         let paid = do_request_open(&mut ctx.accounts.market, &mut ctx.accounts.account, owner, bump, ctx.remaining_accounts, &terms, &proof)?;
         require!(paid == tier, ZkError::BadTier);
+        ctx.accounts.account.opened_by_session = ctx.accounts.session.key();
         let sb = [session_bump];
         let seeds: &[&[u8]] = &[ZK_SESSION_SEED, owner.as_ref(), session_key.as_ref(), &sb];
         token::transfer(
@@ -636,23 +642,30 @@ pub mod ringside_zk_perps {
         )
     }
 
-    /// The session key only, while the session lasts: `refresh` for any of the owner's positions.
-    pub fn refresh_session(ctx: Context<SessionPosition>, lo: u128, hi: u128, i_proof: u128, proof: ZkProof) -> Result<()> {
-        ctx.accounts.session.check_live(Clock::get()?.slot)?;
+    /// The session key only, while the session lasts: `refresh` for a position of the owner's that the session may manage.
+    pub fn refresh_session(
+        ctx: Context<SessionPosition>,
+        lo: u128,
+        hi: u128,
+        i_proof: u128,
+        proof: ZkProof,
+        session_created_slot: u64,
+    ) -> Result<()> {
+        check_session_action(&ctx.accounts.session, &ctx.accounts.account, session_created_slot)?;
         let key = ctx.accounts.account.key();
         do_refresh(&mut ctx.accounts.market, &mut ctx.accounts.account, key, ctx.remaining_accounts, lo, hi, i_proof, &proof)
     }
 
-    /// The session key only, while the session lasts: `request_close` for any of the owner's positions.
-    pub fn request_close_session(ctx: Context<SessionPosition>) -> Result<()> {
-        ctx.accounts.session.check_live(Clock::get()?.slot)?;
+    /// The session key only, while the session lasts: `request_close` for a position of the owner's that the session may manage.
+    pub fn request_close_session(ctx: Context<SessionPosition>, session_created_slot: u64) -> Result<()> {
+        check_session_action(&ctx.accounts.session, &ctx.accounts.account, session_created_slot)?;
         do_request_close(&mut ctx.accounts.account)
     }
 
-    /// The session key only, while the session lasts: `settle` for any of the owner's positions. `dest` must
-    /// be a token account the owner owns, and the proof binds the owner and `dest` as for `settle`.
-    pub fn settle_session(ctx: Context<SettleSession>, p: u64, proof: ZkProof) -> Result<()> {
-        ctx.accounts.session.check_live(Clock::get()?.slot)?;
+    /// The session key only, while the session lasts: `settle` for a position of the owner's that the session may manage. `dest` must
+    /// be the owner's associated token account for the market's mint, and the proof binds the owner and `dest` as for `settle`.
+    pub fn settle_session(ctx: Context<SettleSession>, p: u64, proof: ZkProof, session_created_slot: u64) -> Result<()> {
+        check_session_action(&ctx.accounts.session, &ctx.accounts.account, session_created_slot)?;
         let owner = ctx.accounts.session.owner;
         let dest = ctx.accounts.dest.key();
         let payout = do_settle(&mut ctx.accounts.market, &mut ctx.accounts.account, owner, dest, p, &proof)?;
@@ -951,6 +964,14 @@ pub struct OpenTerms {
     pub lo: u128,
     pub hi: u128,
     pub memo: [u8; 64],
+}
+
+/// What every session action on an existing position checks: the session is live and current, and the position
+/// is one it may manage.
+fn check_session_action(session: &Account<ZkSession>, a: &ZkAccount, created_slot: u64) -> Result<()> {
+    session.check_live(Clock::get()?.slot)?;
+    session.check_created(created_slot)?;
+    session.check_manage(&session.key(), a)
 }
 
 /// The body of `request_open` and `request_open_session`: checks the request against the market and the
@@ -1287,8 +1308,11 @@ pub struct SettleSession<'info> {
     pub account: Box<Account<'info, ZkAccount>>,
     #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
     pub vault: Box<Account<'info, TokenAccount>>,
-    /// The payout wallet: a token account of the market's mint owned by the position's owner; bound into the proof.
-    #[account(mut, token::mint = market.usdc_mint, token::authority = account.owner)]
+    /// The payout wallet: the position owner's associated token account for the market's mint; bound into the proof.
+    #[account(
+        mut, token::mint = market.usdc_mint, token::authority = account.owner,
+        address = anchor_spl::associated_token::get_associated_token_address(&account.owner, &market.usdc_mint) @ ZkError::SessionWrongDest
+    )]
     pub dest: Box<Account<'info, TokenAccount>>,
     pub token_program: Program<'info, Token>,
 }

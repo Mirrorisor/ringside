@@ -114,22 +114,27 @@ because the entry is pinned to the commitment it was set for.
 An owner can hand a short-lived key (an app tab, a bot) a float of USDC and caps, so it can trade without the owner
 wallet signing each step (`programs/ringside_zk_perps/src/session.rs`):
 
-- `create_session(session_key, markets, max_tier_index, max_opens, expiry_slot, float)` (owner signs) creates
+- `create_session(session_key, markets, max_tier_index, max_opens, expiry_slot, float, manage_all)` (owner signs) creates
   `["zksess", owner, session_key]` and moves `float` into `["zksessfloat", session]`, a token account the session PDA owns.
   1 to 4 distinct markets, at least one open, a float above zero, and an expiry within about 7 days (1,512,000 slots).
 - `request_open_session` (session key signs, pays the account's rent) runs exactly what `request_open` runs, for the
   owner, but only on a listed market of the float's mint, at a tier index up to the cap, while opens are left and the
   float can pay the tier. The tier moves from the float to the vault.
 - `refresh_session`, `request_close_session` and `settle_session` (session key signs) run exactly what `refresh`,
-  `request_close` and `settle` run, on any position whose owner is the session's owner. A settlement pays only into a
-  token account the owner owns, and the proof binds that account.
+  `request_close` and `settle` run, on the owner's positions that this session opened, inside its listed markets and
+  tier cap. Only an owner who set `manage_all` lets the key act on positions it did not open (same market and tier
+  limits). A settlement pays only into the owner's associated token account, and the proof binds that account.
+- Every session instruction also names `session_created_slot`, the slot its session was created in, so a request signed
+  before a session was revoked and re-created at the same address cannot land on the new one.
 - `revoke_session` (owner or session key signs, expired or not) returns the rest of the float to a token account the
   owner owns, and all rent to the owner.
 
 Every position a session opens belongs to the owner, so fills, refunds, forfeits and claims work as for any other
 position, and refunds go to the owner, not the float. The session key never signs as the owner, so `lp_withdraw`,
 `close_account`, `set_refresher`, `clear_refresher` and the keyring instructions all refuse it. A leaked session key
-can lose at most the float (tests in `tests/tests/zk_session.rs`, including open and forfeit by the key itself). The
+can lose the float (open and forfeit by the key itself) and can ask to close the positions it may manage: only those
+it opened, or, with `manage_all`, the owner's positions inside its markets and tier cap. A position asked to close can
+no longer be refreshed, and one not settled in time is swept to the LP (tests in `tests/tests/zk_session.rs`). The
 tier cap is an index: `set_params` can change what a tier costs, but never past what is left in the float.
 
 ## Keyring

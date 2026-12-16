@@ -7,8 +7,13 @@
 //! - open positions for the owner (`request_open_session`), on the listed markets only, at tier indexes up to
 //!   `max_tier_index`, at most `max_opens` times, paid from the float only. The session key pays the new
 //!   account's rent; `close_account` still returns it to the owner, like any other account.
-//! - refresh, ask to close and settle any of the owner's positions (`refresh_session`,
-//!   `request_close_session`, `settle_session`). A settlement pays only into a token account the owner owns.
+//! - refresh, ask to close and settle the owner's positions that this session opened (`refresh_session`,
+//!   `request_close_session`, `settle_session`), on the listed markets at tiers up to `max_tier_index`. Only an
+//!   owner who set `manage_all` at `create_session` lets the key act on positions the owner opened directly or
+//!   another session opened (still inside the listed markets and the tier cap). A settlement pays only into the
+//!   owner's associated token account for the market's mint.
+//! - every instruction the session key signs names the slot the session was created in, so a request signed
+//!   (for example with a durable nonce) before the session was revoked and re-created cannot land afterwards.
 //!
 //! Every position it opens belongs to the owner (`account.owner == session.owner`), so fills, refunds,
 //! forfeits and settlements behave exactly as for a position the owner opened, and refunds go to the owner.
@@ -16,8 +21,11 @@
 //! those instructions take the owner as a signer, and the session key is never the owner.
 //!
 //! `revoke_session` (owner or session key) returns whatever is left of the float and all rent to the owner.
-//! An expired session can do nothing but be revoked. The most a leaked session key can cost the owner is the
-//! float: tiers spent on positions that then lose or are forfeited.
+//! An expired session can do nothing but be revoked. A leaked session key can spend the float on positions
+//! that then lose or are forfeited, and can ask to close or refresh the positions it may manage. A position
+//! asked to close can no longer be refreshed, and if the owner does not settle it in time it is swept to the LP,
+//! so the exposure of a `manage_all` session is the owner's positions inside its listed markets and tier cap,
+//! not only the float. Without `manage_all` it is the positions the session itself opened.
 
 use anchor_lang::prelude::*;
 
@@ -48,6 +56,10 @@ pub struct ZkSession {
     pub expiry_slot: u64,
     pub bump: u8,
     pub float_bump: u8,
+    /// The owner opted in to the key acting on positions it did not open (default false).
+    pub manage_all: bool,
+    /// The slot `create_session` ran in; session instructions must name it (see the module docs).
+    pub created_slot: u64,
 }
 
 /// Checks the terms the owner asks for in `create_session`.
@@ -77,6 +89,21 @@ pub fn check_session_terms(
 impl ZkSession {
     pub fn check_live(&self, slot: u64) -> Result<()> {
         require!(slot < self.expiry_slot, ZkError::SessionExpired);
+        Ok(())
+    }
+
+    /// A signed request names the slot its session was created in; a re-created session has another.
+    pub fn check_created(&self, created_slot: u64) -> Result<()> {
+        require!(self.created_slot == created_slot, ZkError::SessionStale);
+        Ok(())
+    }
+
+    /// Checks that this session (the PDA `me`) may act on `a`: the position is inside the listed markets and
+    /// the tier cap, and the session opened it unless the owner allowed `manage_all`.
+    pub fn check_manage(&self, me: &Pubkey, a: &crate::ZkAccount) -> Result<()> {
+        require!(self.markets.contains(&a.market), ZkError::SessionMarketNotListed);
+        require!(a.tier_index <= self.max_tier_index, ZkError::SessionTierTooHigh);
+        require!(self.manage_all || a.opened_by_session == *me, ZkError::SessionNotOpener);
         Ok(())
     }
 
@@ -122,6 +149,8 @@ mod tests {
             expiry_slot: 100,
             bump: 255,
             float_bump: 254,
+            manage_all: false,
+            created_slot: 7,
         }
     }
 

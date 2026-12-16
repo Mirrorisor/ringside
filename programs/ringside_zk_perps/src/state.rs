@@ -143,6 +143,9 @@ pub struct ZkAccount {
     /// the unix time of the request instead: a Pyth price must have been published after it to fill.
     pub closed_ts: i64,
     pub bump: u8,
+    /// The session (its PDA) that opened this account through `request_open_session`; all zeros when the
+    /// owner opened it. A session without `manage_all` may only act on accounts it opened.
+    pub opened_by_session: Pubkey,
 }
 
 #[account]
@@ -332,6 +335,12 @@ pub enum ZkError {
     SessionWrongMint,
     #[msg("the session float cannot pay this tier")]
     SessionFloatTooLow,
+    #[msg("this session did not open the position and may not manage all of the owner's positions")]
+    SessionNotOpener,
+    #[msg("a session settles only into the owner's associated token account")]
+    SessionWrongDest,
+    #[msg("the session was re-created since this request was signed")]
+    SessionStale,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every

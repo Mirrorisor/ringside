@@ -341,6 +341,10 @@
         {
           "name": "float",
           "type": "u64"
+        },
+        {
+          "name": "manage_all",
+          "type": "bool"
         }
       ]
     },
@@ -1508,7 +1512,7 @@
     {
       "name": "refresh_session",
       "docs": [
-        "The session key only, while the session lasts: `refresh` for any of the owner's positions."
+        "The session key only, while the session lasts: `refresh` for a position of the owner's that the session may manage."
       ],
       "discriminator": [
         60,
@@ -1638,6 +1642,10 @@
               "name": "ZkProof"
             }
           }
+        },
+        {
+          "name": "session_created_slot",
+          "type": "u64"
         }
       ]
     },
@@ -1884,7 +1892,7 @@
     {
       "name": "request_close_session",
       "docs": [
-        "The session key only, while the session lasts: `request_close` for any of the owner's positions."
+        "The session key only, while the session lasts: `request_close` for a position of the owner's that the session may manage."
       ],
       "discriminator": [
         16,
@@ -1994,7 +2002,12 @@
           }
         }
       ],
-      "args": []
+      "args": [
+        {
+          "name": "session_created_slot",
+          "type": "u64"
+        }
+      ]
     },
     {
       "name": "request_open",
@@ -2391,6 +2404,10 @@
               64
             ]
           }
+        },
+        {
+          "name": "session_created_slot",
+          "type": "u64"
         }
       ]
     },
@@ -2922,8 +2939,8 @@
     {
       "name": "settle_session",
       "docs": [
-        "The session key only, while the session lasts: `settle` for any of the owner's positions. `dest` must",
-        "be a token account the owner owns, and the proof binds the owner and `dest` as for `settle`."
+        "The session key only, while the session lasts: `settle` for a position of the owner's that the session may manage. `dest` must",
+        "be the owner's associated token account for the market's mint, and the proof binds the owner and `dest` as for `settle`."
       ],
       "discriminator": [
         156,
@@ -3059,7 +3076,7 @@
         {
           "name": "dest",
           "docs": [
-            "The payout wallet: a token account of the market's mint owned by the position's owner; bound into the proof."
+            "The payout wallet: the position owner's associated token account for the market's mint; bound into the proof."
           ],
           "writable": true
         },
@@ -3080,6 +3097,10 @@
               "name": "ZkProof"
             }
           }
+        },
+        {
+          "name": "session_created_slot",
+          "type": "u64"
         }
       ]
     },
@@ -3480,6 +3501,21 @@
       "code": 6045,
       "name": "SessionFloatTooLow",
       "msg": "the session float cannot pay this tier"
+    },
+    {
+      "code": 6046,
+      "name": "SessionNotOpener",
+      "msg": "this session did not open the position and may not manage all of the owner's positions"
+    },
+    {
+      "code": 6047,
+      "name": "SessionWrongDest",
+      "msg": "a session settles only into the owner's associated token account"
+    },
+    {
+      "code": 6048,
+      "name": "SessionStale",
+      "msg": "the session was re-created since this request was signed"
     }
   ],
   "types": [
@@ -3895,6 +3931,14 @@
           {
             "name": "bump",
             "type": "u8"
+          },
+          {
+            "name": "opened_by_session",
+            "docs": [
+              "The session (its PDA) that opened this account through `request_open_session`; all zeros when the",
+              "owner opened it. A session without `manage_all` may only act on accounts it opened."
+            ],
+            "type": "pubkey"
           }
         ]
       }
@@ -4298,6 +4342,20 @@
           {
             "name": "float_bump",
             "type": "u8"
+          },
+          {
+            "name": "manage_all",
+            "docs": [
+              "The owner opted in to the key acting on positions it did not open (default false)."
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "created_slot",
+            "docs": [
+              "The slot `create_session` ran in; session instructions must name it (see the module docs)."
+            ],
+            "type": "u64"
           }
         ]
       }

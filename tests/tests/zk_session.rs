@@ -85,10 +85,11 @@ struct Terms {
     max_opens: u16,
     slots: u64,
     float: u64,
+    manage_all: bool,
 }
 
 fn terms(env: &Env) -> Terms {
-    Terms { markets: vec![env.market], max_tier_index: TIER, max_opens: 3, slots: 10_000, float: 2_500 * USDC }
+    Terms { markets: vec![env.market], max_tier_index: TIER, max_opens: 3, slots: 10_000, float: 2_500 * USDC, manage_all: false }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -113,6 +114,7 @@ fn create_ix(owner: Pubkey, owner_usdc: Pubkey, mint: Pubkey, key: Pubkey, t: &T
             max_opens: t.max_opens,
             expiry_slot,
             float: t.float,
+            manage_all: t.manage_all,
         }
         .data(),
     }
@@ -128,7 +130,15 @@ async fn create(env: &mut Env, t: &Terms) -> Result<Keypair, BanksClientError> {
     Ok(key)
 }
 
-fn open_ix(env: &Env, key: Pubkey, owner: Pubkey, id: u64, f: &OpenFixture, tier_index: u8) -> Instruction {
+/// The slot the session of `owner` and `key` was created in, as the session key would read it.
+async fn created_slot(env: &mut Env, owner: &Pubkey, key: &Pubkey) -> u64 {
+    // A revoked or missing session has no creation slot to name; 0 lets the account checks report it.
+    let acc = env.ctx.banks_client.get_account(session_key_of(owner, key)).await.unwrap();
+    acc.map(|a| ZkSession::try_deserialize(&mut a.data.as_slice()).unwrap().created_slot).unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_ix(env: &Env, key: Pubkey, owner: Pubkey, id: u64, f: &OpenFixture, tier_index: u8, created: u64) -> Instruction {
     let session = session_key_of(&owner, &key);
     let account = Pubkey::find_program_address(&[b"zkacct", env.market.as_ref(), owner.as_ref(), &id.to_le_bytes()], &zk::ID).0;
     Instruction {
@@ -154,6 +164,7 @@ fn open_ix(env: &Env, key: Pubkey, owner: Pubkey, id: u64, f: &OpenFixture, tier
             hi: f.hi,
             proof: f.proof,
             memo: [0u8; 64],
+            session_created_slot: created,
         }
         .data(),
     }
@@ -161,7 +172,8 @@ fn open_ix(env: &Env, key: Pubkey, owner: Pubkey, id: u64, f: &OpenFixture, tier
 
 async fn open(env: &mut Env, key: &Keypair, id: u64, tier_index: u8) -> Result<(), BanksClientError> {
     let f = open_fixture("open_long_ok");
-    let ix = open_ix(env, key.pubkey(), env.owner.pubkey(), id, &f, tier_index);
+    let created = created_slot(env, &env.owner.pubkey(), &key.pubkey()).await;
+    let ix = open_ix(env, key.pubkey(), env.owner.pubkey(), id, &f, tier_index, created);
     env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[key]).await
 }
 
@@ -177,24 +189,28 @@ fn position_accounts(env: &Env, key: Pubkey, session_owner: Pubkey, id: u64) -> 
 
 async fn refresh(env: &mut Env, key: &Keypair) -> Result<(), BanksClientError> {
     let f = refresh_fixture();
+    let created = created_slot(env, &env.owner.pubkey(), &key.pubkey()).await;
     let ix = Instruction {
         program_id: zk::ID,
         accounts: position_accounts(env, key.pubkey(), env.owner.pubkey(), 1),
-        data: zk::instruction::RefreshSession { lo: f.lo, hi: f.hi, i_proof: f.i_now, proof: f.proof }.data(),
+        data: zk::instruction::RefreshSession { lo: f.lo, hi: f.hi, i_proof: f.i_now, proof: f.proof, session_created_slot: created }.data(),
     };
     env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[key]).await
 }
 
 async fn request_close(env: &mut Env, key: &Keypair, session_owner: Pubkey) -> Result<(), BanksClientError> {
+    // A session that does not exist has no creation slot to name; any value reaches the account check.
+    let acc = env.ctx.banks_client.get_account(session_key_of(&session_owner, &key.pubkey())).await.unwrap();
+    let created = acc.map(|a| ZkSession::try_deserialize(&mut a.data.as_slice()).unwrap().created_slot).unwrap_or(0);
     let ix = Instruction {
         program_id: zk::ID,
         accounts: position_accounts(env, key.pubkey(), session_owner, 1),
-        data: zk::instruction::RequestCloseSession {}.data(),
+        data: zk::instruction::RequestCloseSession { session_created_slot: created }.data(),
     };
     env.send(&[ix], &[key]).await
 }
 
-fn settle_ix(env: &Env, key: Pubkey, dest: Pubkey, p: u64, proof: ZkProof) -> Instruction {
+fn settle_ix(env: &Env, key: Pubkey, dest: Pubkey, p: u64, proof: ZkProof, created: u64) -> Instruction {
     let session = session_key_of(&env.owner.pubkey(), &key);
     Instruction {
         program_id: zk::ID,
@@ -208,13 +224,14 @@ fn settle_ix(env: &Env, key: Pubkey, dest: Pubkey, p: u64, proof: ZkProof) -> In
             token_program: spl_token::ID,
         }
         .to_account_metas(None),
-        data: zk::instruction::SettleSession { p, proof }.data(),
+        data: zk::instruction::SettleSession { p, proof, session_created_slot: created }.data(),
     }
 }
 
 async fn settle(env: &mut Env, key: &Keypair, dest: Pubkey) -> Result<(), BanksClientError> {
     let (p, proof) = settle_fixture("settle_win");
-    let ix = settle_ix(env, key.pubkey(), dest, p, proof);
+    let created = created_slot(env, &env.owner.pubkey(), &key.pubkey()).await;
+    let ix = settle_ix(env, key.pubkey(), dest, p, proof, created);
     env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[key]).await
 }
 
@@ -459,15 +476,15 @@ async fn the_session_closes_and_settles_only_into_the_owners_wallet() {
     env.set_mark(TEST_MARK_Q64 * 11_000 / 10_000).await;
     env.fill_close(1).await.unwrap();
 
-    // Any wallet but one the owner owns is refused: the session key's own, a stranger's.
+    // Any wallet but the owner's associated token account is refused: the session key's own, a stranger's.
     let mine = wallet(&mut env, key.pubkey(), 0).await;
-    assert_eq!(custom_err(settle(&mut env, &key, mine).await.unwrap_err()), TOKEN_OWNER);
+    assert_eq!(custom_err(settle(&mut env, &key, mine).await.unwrap_err()), code(ZkError::SessionWrongDest));
     let stranger = Pubkey::new_unique();
     let theirs = wallet(&mut env, stranger, 0).await;
-    assert_eq!(custom_err(settle(&mut env, &key, theirs).await.unwrap_err()), TOKEN_OWNER);
-    // Another wallet of the owner's passes the constraint, but the proof binds the one it was made for.
+    assert_eq!(custom_err(settle(&mut env, &key, theirs).await.unwrap_err()), code(ZkError::SessionWrongDest));
+    // OC-20: another token account of the owner's is refused too; only the owner's associated token account is paid.
     let other = wallet(&mut env, o, 0).await;
-    assert_eq!(custom_err(settle(&mut env, &key, other).await.unwrap_err()), code(ZkError::BadProof));
+    assert_eq!(custom_err(settle(&mut env, &key, other).await.unwrap_err()), code(ZkError::SessionWrongDest));
 
     let before = env.token_balance(env.owner_usdc).await;
     let dest = env.owner_usdc;
@@ -590,4 +607,107 @@ async fn a_leaked_key_loses_at_most_the_float_through_open_and_forfeit() {
     env.send(&[ix], &[&o]).await.unwrap();
     assert_eq!(env.token_balance(env.owner_usdc).await, owner_before + 500 * USDC);
     assert_eq!(env.account(1).await.owner, o.pubkey(), "the forfeited position is still the owner's to claim");
+}
+
+// ---- ZKP-03 / OC-18: session terms apply to close, refresh and settle, not only to opens ----
+
+/// A session listing only `markets`, opened with the given tier cap and `manage_all`, plus the owner's own
+/// position 1 (opened directly, filled, open).
+async fn scoped_session(env: &mut Env, markets: Vec<Pubkey>, max_tier_index: u8, manage_all: bool) -> Keypair {
+    env.open_for_refresh().await;
+    let t = Terms { markets, max_tier_index, manage_all, float: USDC, ..terms(env) };
+    create(env, &t).await.unwrap()
+}
+
+#[tokio::test]
+async fn zkp03_session_for_another_market_cannot_close_or_refresh_the_owners_position() {
+    let mut env = setup().await;
+    let key = scoped_session(&mut env, vec![Pubkey::new_unique()], 0, true).await;
+    let o = env.owner.pubkey();
+    // Even with manage_all, the position's market must be one of the session's.
+    assert_eq!(custom_err(request_close(&mut env, &key, o).await.unwrap_err()), code(ZkError::SessionMarketNotListed));
+    env.advance_clock(600).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    assert_eq!(custom_err(refresh(&mut env, &key).await.unwrap_err()), code(ZkError::SessionMarketNotListed));
+    assert_eq!(env.account(1).await.status, Status::Open);
+}
+
+#[tokio::test]
+async fn zkp03_session_below_the_positions_tier_cannot_close_it() {
+    let mut env = setup().await;
+    // The position is tier 1; the session may only open tier 0 and (manage_all) lists the right market.
+    let m = env.market;
+    let key = scoped_session(&mut env, vec![m], 0, true).await;
+    let o = env.owner.pubkey();
+    assert_eq!(custom_err(request_close(&mut env, &key, o).await.unwrap_err()), code(ZkError::SessionTierTooHigh));
+    assert_eq!(env.account(1).await.status, Status::Open);
+}
+
+#[tokio::test]
+async fn zkp03_session_cannot_touch_a_position_it_did_not_open_unless_the_owner_allows_it() {
+    let mut env = setup().await;
+    // Right market and tier, but the owner opened position 1 directly and did not set manage_all.
+    let m = env.market;
+    let key = scoped_session(&mut env, vec![m], TIER, false).await;
+    let o = env.owner.pubkey();
+    assert_eq!(custom_err(request_close(&mut env, &key, o).await.unwrap_err()), code(ZkError::SessionNotOpener));
+    env.advance_clock(600).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    assert_eq!(custom_err(refresh(&mut env, &key).await.unwrap_err()), code(ZkError::SessionNotOpener));
+    assert_eq!(env.account(1).await.status, Status::Open);
+    assert_eq!(env.account(1).await.opened_by_session, Pubkey::default());
+}
+
+#[tokio::test]
+async fn zkp03_manage_all_lets_the_session_close_a_position_inside_its_terms() {
+    let mut env = setup().await;
+    let m = env.market;
+    let key = scoped_session(&mut env, vec![m], TIER, true).await;
+    let o = env.owner.pubkey();
+    request_close(&mut env, &key, o).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::PendingClose);
+}
+
+#[tokio::test]
+async fn zkp03_a_session_manages_what_it_opened_and_another_session_does_not() {
+    let mut env = setup().await;
+    let key = session_open_filled(&mut env).await;
+    let session = session_key_of(&env.owner.pubkey(), &key.pubkey());
+    assert_eq!(env.account(1).await.opened_by_session, session);
+    // A second session with the same terms (no manage_all) did not open position 1.
+    let t = terms(&env);
+    let other = create(&mut env, &t).await.unwrap();
+    let o = env.owner.pubkey();
+    assert_eq!(custom_err(request_close(&mut env, &other, o).await.unwrap_err()), code(ZkError::SessionNotOpener));
+    request_close(&mut env, &key, o).await.unwrap();
+}
+
+// ---- OC-19: a request signed for a revoked session cannot land on a re-created one ----
+
+#[tokio::test]
+async fn oc19_a_request_signed_before_revoke_and_recreate_is_refused() {
+    let mut env = setup().await;
+    let key = session_open_filled(&mut env).await;
+    let o = env.owner.insecure_clone();
+    let old_slot = created_slot(&mut env, &o.pubkey(), &key.pubkey()).await;
+    // The close request is signed now (as a durable-nonce transaction would be) and held back.
+    let stale = Instruction {
+        program_id: zk::ID,
+        accounts: position_accounts(&env, key.pubkey(), o.pubkey(), 1),
+        data: zk::instruction::RequestCloseSession { session_created_slot: old_slot }.data(),
+    };
+    // The owner revokes, later grants the same key again with manage_all-free terms; the position is the new session's
+    // to manage only if it opened it, so make the new session manage_all to isolate the staleness check.
+    let ix = revoke_ix(o.pubkey(), o.pubkey(), key.pubkey(), env.owner_usdc);
+    env.send(&[ix], &[&o]).await.unwrap();
+    env.warp(5).await;
+    let t = Terms { manage_all: true, ..terms(&env) };
+    let expiry = env.slot().await + t.slots;
+    let ix = create_ix(o.pubkey(), env.owner_usdc, mint_key(), key.pubkey(), &t, expiry);
+    env.send(&[ix], &[&o]).await.unwrap();
+    assert_ne!(created_slot(&mut env, &o.pubkey(), &key.pubkey()).await, old_slot);
+    assert_eq!(custom_err(env.send(&[stale], &[&key]).await.unwrap_err()), code(ZkError::SessionStale));
+    assert_eq!(env.account(1).await.status, Status::Open);
+    // The same request naming the new creation slot works.
+    request_close(&mut env, &key, o.pubkey()).await.unwrap();
 }
