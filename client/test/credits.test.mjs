@@ -16,7 +16,7 @@ import { PinnedKeys, pinEntry } from "../dist/credits/pinned.js";
 import { Issuer, createIssuerServer, KEY_LIST_PATH } from "../dist/credits/issuer.js";
 import { CreditWallet, buildExactPayment, associatedTokenAddress } from "../dist/credits/kit.js";
 import { Facilitator, X402_NETWORKS, DEVNET_USDC } from "../dist/facilitator.js";
-import { MemorySpent, MemoryBudget } from "../dist/budget.js";
+import { MemorySpent, MemoryBudget, MemoryPending } from "../dist/budget.js";
 
 const rsa = () => generateKeyPairSync("rsa", { modulusLength: 2048, publicExponent: 65537 });
 const tmp = () => mkdtempSync(join(tmpdir(), "credits-"));
@@ -417,4 +417,113 @@ test("OC-06: pinned entries bind cluster, month, key id and key; a mirror at ano
     m.server.close();
     other.server.close();
   }
+});
+
+// --- Fix round 1 (OC-10 follow-ups) ---
+
+import { ipBucket } from "../dist/credits/issuer.js";
+
+async function stubbed({ settle, now = { t: DEC }, ...opts } = {}) {
+  const m = await market();
+  const calls = [];
+  const settler = { settle: async (p, r) => { calls.push(r.extra.nonce); return settle(p, r, calls.length); } };
+  const ok = (p, r) => ({ success: true, payer: "Payer", transaction: "Sig", network: r.network, amount: r.amount });
+  const mk = (store = new MemoryPending(), extra = {}) =>
+    new Issuer(m.issuer.config, m.keys, { settle: settler.settle }, { now: () => now.t, log: () => {}, store, ...opts, ...extra });
+  const sell = m.issuer.sellingKey();
+  const keyId = keyIdOf(sell.pub).toString("base64url");
+  const batch = () => ({ bundle: 3, keyId, blinded: Array.from({ length: 3 }, () => blind(sell.pub, randomBytes(64)).blinded.toString("base64")) });
+  const pay = async (issuer, body, tx) => {
+    const q = await issuer.buy(body);
+    const p = await m.pay(q.paymentRequired.accepts[0]);
+    return tx ? { ...p, payload: { transaction: tx } } : p;
+  };
+  return { m, calls, mk, batch, pay, ok, now };
+}
+
+test("OC-10 I4/PoC E: claims and results survive an issuer restart; another batch or payment on the same quote is refused", async () => {
+  const t = await stubbed({ settle: (p, r) => t.ok(p, r) });
+  try {
+    const store = new MemoryPending();
+    const a = t.mk(store);
+    const body = t.batch();
+    const payment = await t.pay(a, body);
+    assert.equal((await a.buy(body, payment)).status, 200);
+    // Restart: a new issuer on the same store. The retry gets the stored result and nothing is settled again.
+    const b = t.mk(store);
+    const again = await b.buy(body, payment);
+    assert.equal(again.status, 200);
+    assert.equal(t.calls.length, 1);
+    // The attacker knows the nonce (it is in the memo) and sends their own batch, or the victim's batch with another payment blob.
+    const evil = t.batch();
+    assert.equal((await b.buy(evil, payment)).status, 409);
+    const forged = { ...payment, payload: { transaction: "AAAA" } };
+    assert.equal((await b.buy(body, forged)).status, 409);
+    assert.equal(t.calls.length, 1);
+  } finally { t.m.server.close(); }
+});
+
+test("OC-10 I4: a failed signing after a settled payment loses nothing", async () => {
+  const t = await stubbed({ settle: (p, r) => t.ok(p, r) });
+  try {
+    let fail = true;
+    const store = new MemoryPending();
+    const issuer = t.mk(store, { sign: (...a) => { if (fail) throw new Error("hsm down"); return blindSign(...a); } });
+    const body = t.batch();
+    const payment = await t.pay(issuer, body);
+    assert.equal((await issuer.buy(body, payment)).status, 500);
+    fail = false;
+    assert.equal((await issuer.buy(body, payment)).status, 200);
+    assert.equal(t.calls.length, 1, "the payment was settled once");
+  } finally { t.m.server.close(); }
+});
+
+test("OC-10 I3: a payment that lands near the quote's expiry can still be collected", async () => {
+  let landed = false;
+  const t = await stubbed({ settle: (p, r) => (landed ? t.ok(p, r) : { success: false, errorReason: "unconfirmed", errorMessage: "wait", transaction: "Sig", network: r.network }) });
+  try {
+    const store = new MemoryPending();
+    const issuer = t.mk(store);
+    const body = t.batch();
+    const payment = await t.pay(issuer, body);
+    assert.equal((await issuer.buy(body, payment)).body.error, "unconfirmed");
+    landed = true;
+    t.now.t += 600_000; // far past the 120 s quote
+    assert.equal((await issuer.buy(body, payment)).status, 200);
+    // A quote that expired with no claim is still refused.
+    const late = t.batch();
+    const p2 = await t.pay(issuer, late);
+    t.now.t += 600_000;
+    assert.equal((await issuer.buy(late, p2)).body.error, "quote_invalid");
+  } finally { t.m.server.close(); }
+});
+
+test("OC-11 M3/M4: slots are reserved before the await; IPv6 buckets by /64", async () => {
+  const t = await stubbed({ settle: async (p, r) => { await new Promise((x) => setTimeout(x, 20)); return { success: false, errorReason: "invalid_payment", errorMessage: "no", transaction: "", network: r.network }; } });
+  try {
+    const issuer = t.mk(new MemoryPending(), { unpaid: { max: 3, windowMs: 60_000 } });
+    const sends = [];
+    for (let i = 0; i < 6; i++) { const b = t.batch(); sends.push([b, await t.pay(t.m.issuer, b)]); }
+    // Junk payments from one address, all at once: at most `max` get in, however many arrive together.
+    const outs = await Promise.all(sends.map(([b, p]) => issuer.buy(b, p, { ip: "3.3.3.3" })));
+    assert.ok(outs.filter((o) => o.status === 429).length >= 3, "the cap held under concurrency");
+    assert.equal(ipBucket("2001:db8:1:2:aaaa::1"), ipBucket("2001:DB8:1:2::ffff"));
+    assert.notEqual(ipBucket("2001:db8:1:2::1"), ipBucket("2001:db8:1:3::1"));
+    assert.equal(ipBucket("::ffff:1.2.3.4"), "1.2.3.4");
+  } finally { t.m.server.close(); }
+});
+
+test("OC-11 M3: paid retries of a claimed quote do not eat the unpaid cap", async () => {
+  let landed = false;
+  const t = await stubbed({ settle: (p, r) => (landed ? t.ok(p, r) : { success: false, errorReason: "unconfirmed", errorMessage: "wait", transaction: "Sig", network: r.network }) });
+  try {
+    const issuer = t.mk(new MemoryPending(), { unpaid: { max: 3, windowMs: 60_000 } });
+    const body = t.batch();
+    const ip = "4.4.4.4";
+    const q = await issuer.buy(body, undefined, { ip });
+    const payment = await t.m.pay(q.paymentRequired.accepts[0]);
+    for (let i = 0; i < 8; i++) assert.equal((await issuer.buy(body, payment, { ip })).body.error, "unconfirmed");
+    landed = true;
+    assert.equal((await issuer.buy(body, payment, { ip })).status, 200);
+  } finally { t.m.server.close(); }
 });

@@ -22,9 +22,11 @@
  * Devnet only until the legal view and the outside audit (decision 9).
  */
 import { createHash, createHmac, createPublicKey, randomBytes, timingSafeEqual } from "node:crypto";
+import { join } from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { address, createSolanaRpc, type Address } from "@solana/kit";
 import { detectCluster } from "../cluster.js";
+import { FilePending, MemoryPending, RedisPending, RespClient, type PendingStore } from "../budget.js";
 import { DEVNET_USDC, X402_NETWORKS, type PaymentPayload, type PaymentRequirements, type SettleResponse } from "../facilitator.js";
 import { clientIp } from "../txpolicy.js";
 import { installLogRedaction } from "../logredact.js";
@@ -90,6 +92,28 @@ const UNPAID_MAX = 20;
 const UNPAID_WINDOW_MS = 10 * 60_000;
 const MAX_TRACKED = 10_000;
 
+/** How long a claim and its result are kept: well past a transaction's blockhash life. */
+const CLAIM_TTL_SECONDS = 3600;
+
+type Claim = {
+  batch: string;
+  pay: string;
+  settled?: SettleResponse;
+  result?: { body: { month: string; keyId: string; blindSignatures: string[] }; paymentResponse: SettleResponse };
+};
+
+/** The rate-limit bucket for an address: IPv6 by its /64 (one subscriber holds the whole range), IPv4 as is. */
+export function ipBucket(ip: string): string {
+  if (!ip.includes(":")) return ip;
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+  if (mapped) return mapped[1];
+  const [head, tail = ""] = ip.split("::");
+  const a = head ? head.split(":") : [];
+  const b = tail ? tail.split(":") : [];
+  const groups = [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill("0"), ...b].map((g) => g.toLowerCase().padStart(4, "0"));
+  return groups.slice(0, 4).join(":") + "::/64";
+}
+
 export interface BuyContext {
   /** The caller's address, for the unpaid-attempt cap. */
   ip?: string;
@@ -97,18 +121,23 @@ export interface BuyContext {
 
 export class Issuer {
   private network: string;
-  /** Quote nonce -> the batch it was claimed for, and the result once paid, so a retry after an unconfirmed settle gets the same signatures and no other batch. */
-  private claims = new Map<string, { batch: string; exp: number; done?: BuyResult & { status: 200 } }>();
-  private unpaid = new Map<string, number[]>();
+  /**
+   * Quote nonce -> the batch and payment it was claimed for, the settle result, and the final result, in the
+   * shared store (survives a restart). A retry gets the same signatures; any other batch or payment is refused.
+   */
+  private store: PendingStore;
+  private unpaid = new Map<string, { t: number }[]>();
+  private lastSweep = 0;
 
   constructor(
     readonly config: IssuerConfig,
     private keys: KeyStore,
     private settler: Settler,
-    private opts: { now?: () => number; log?: (line: string) => void; sign?: typeof blindSign; unpaid?: { max: number; windowMs: number } } = {},
+    private opts: { now?: () => number; log?: (line: string) => void; sign?: typeof blindSign; unpaid?: { max: number; windowMs: number }; store?: PendingStore; claimTtlSeconds?: number } = {},
   ) {
     if (Buffer.byteLength(config.quoteSecret) < 32) throw new Error("The quote secret must be at least 32 bytes.");
     this.network = X402_NETWORKS[config.cluster];
+    this.store = opts.store ?? new MemoryPending();
     for (const [n, price] of Object.entries(config.bundles)) {
       if (!(Number(n) >= 1 && Number(n) <= 1_000 && Number.isInteger(Number(n))) || price <= 0n) throw new Error("bundles are 1 to 1,000 credits at a positive price");
     }
@@ -150,13 +179,18 @@ export class Issuer {
 
   /** True if the issuer made this nonce for this bundle at today's price, and it hasn't expired. */
   checkNonce(nonce: unknown, bundle: number): boolean {
-    if (typeof nonce !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(nonce)) return false;
+    const m = this.nonceMac(nonce, bundle);
+    return m !== null && m.exp * 1000 >= this.now();
+  }
+
+  /** The nonce's expiry if the issuer made it for this bundle at today's price (expired or not), else null. */
+  private nonceMac(nonce: unknown, bundle: number): { exp: number } | null {
+    if (typeof nonce !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(nonce)) return null;
     const raw = Buffer.from(nonce, "base64url");
-    if (raw.length !== 32) return false;
+    if (raw.length !== 32) return null;
     const rand = raw.subarray(0, 12);
     const exp = raw.readUInt32BE(12);
-    if (exp * 1000 < this.now()) return false;
-    return timingSafeEqual(raw.subarray(16), this.mac(rand, exp, bundle, this.config.bundles[bundle]));
+    return timingSafeEqual(raw.subarray(16), this.mac(rand, exp, bundle, this.config.bundles[bundle])) ? { exp } : null;
   }
 
   requirements(bundle: number, nonce = this.quoteNonce(bundle)): PaymentRequirements {
@@ -183,29 +217,65 @@ export class Issuer {
 
   /** POST /credits/buy, transport-free. `payment` is the decoded PAYMENT-SIGNATURE header, if any. */
   async buy(body: unknown, payment: PaymentPayload | undefined, ctx: BuyContext = {}): Promise<BuyResult> {
-    const ip = ctx.ip ?? "unknown";
-    if (this.unpaidCount(ip) >= (this.opts.unpaid?.max ?? UNPAID_MAX)) {
-      return { status: 429, body: { error: "too_many_unpaid", message: "Too many unpaid attempts from this address. Try again later." } };
+    const ip = ipBucket(ctx.ip ?? "unknown");
+    this.sweepUnpaid();
+    // The slot is taken before any await, so concurrent attempts cannot all pass the check.
+    const slot = this.reserveUnpaid(ip);
+    if (!slot) return { status: 429, body: { error: "too_many_unpaid", message: "Too many unpaid attempts from this address. Try again later." } };
+    const meta = { retry: false };
+    let out: BuyResult;
+    try {
+      out = await this.buyInner(body, payment, meta);
+    } catch (e) {
+      this.releaseUnpaid(ip, slot);
+      throw e;
     }
-    const out = await this.buyInner(body, payment);
-    if (out.status !== 200) this.noteUnpaid(ip);
+    // A paid buy, or a retry of a quote that already has a claim, is not an unpaid attempt.
+    if (out.status === 200 || meta.retry) this.releaseUnpaid(ip, slot);
     return out;
   }
 
-  private unpaidCount(ip: string) {
+  private async readClaim(key: string): Promise<Claim | null> {
+    const raw = await this.store.get(key);
+    return raw ? (JSON.parse(raw) as Claim) : null;
+  }
+
+  private reserveUnpaid(ip: string): { t: number } | null {
     const cut = this.now() - (this.opts.unpaid?.windowMs ?? UNPAID_WINDOW_MS);
-    const xs = (this.unpaid.get(ip) ?? []).filter((t) => t > cut);
-    if (xs.length) this.unpaid.set(ip, xs);
-    else this.unpaid.delete(ip);
-    return xs.length;
-  }
-
-  private noteUnpaid(ip: string) {
+    const xs = (this.unpaid.get(ip) ?? []).filter((x) => x.t > cut);
+    if (xs.length >= (this.opts.unpaid?.max ?? UNPAID_MAX)) {
+      this.unpaid.set(ip, xs);
+      return null;
+    }
     if (!this.unpaid.has(ip) && this.unpaid.size >= MAX_TRACKED) this.unpaid.delete(this.unpaid.keys().next().value as string);
-    this.unpaid.set(ip, [...(this.unpaid.get(ip) ?? []), this.now()]);
+    const slot = { t: this.now() };
+    xs.push(slot);
+    this.unpaid.set(ip, xs);
+    return slot;
   }
 
-  private async buyInner(body: unknown, payment: PaymentPayload | undefined): Promise<BuyResult> {
+  private releaseUnpaid(ip: string, slot: { t: number }) {
+    const xs = this.unpaid.get(ip);
+    if (!xs) return;
+    const rest = xs.filter((x) => x !== slot);
+    if (rest.length) this.unpaid.set(ip, rest);
+    else this.unpaid.delete(ip);
+  }
+
+  /** Drops expired windows about once a minute, so the map holds only addresses that were recently active. */
+  private sweepUnpaid() {
+    const now = this.now();
+    if (now - this.lastSweep < 60_000) return;
+    this.lastSweep = now;
+    const cut = now - (this.opts.unpaid?.windowMs ?? UNPAID_WINDOW_MS);
+    for (const [ip, xs] of this.unpaid) {
+      const live = xs.filter((x) => x.t > cut);
+      if (live.length) this.unpaid.set(ip, live);
+      else this.unpaid.delete(ip);
+    }
+  }
+
+  private async buyInner(body: unknown, payment: PaymentPayload | undefined, meta: { retry: boolean }): Promise<BuyResult> {
     const b = body as { bundle?: unknown; keyId?: unknown; blinded?: unknown };
     const bundle = Number(b?.bundle);
     if (!Number.isInteger(bundle) || this.config.bundles[bundle] === undefined) {
@@ -227,49 +297,63 @@ export class Issuer {
     }
 
     if (!payment) return { status: 402, body: { error: "payment_required", message: "Pay with x402." }, paymentRequired: this.paymentRequired(bundle) };
-    const nonce = payment?.accepted?.extra?.nonce;
-    if (!this.checkNonce(nonce, bundle)) {
-      return { status: 402, body: { error: "quote_invalid", message: "The quote expired or was not for this bundle. Pay the new quote." }, paymentRequired: this.paymentRequired(bundle, "quote_invalid") };
-    }
+    const nonce = payment?.accepted?.extra?.nonce as string;
+    const quoted = this.nonceMac(nonce, bundle);
+    const quoteInvalid = (): BuyResult => ({ status: 402, body: { error: "quote_invalid", message: "The quote expired or was not for this bundle. Pay the new quote." }, paymentRequired: this.paymentRequired(bundle, "quote_invalid") });
+    if (!quoted) return quoteInvalid();
 
-    // A nonce is bound to the first batch it is used with: a retry with the same batch (after an
-    // unconfirmed settle) gets the same result, and any other batch is refused.
+    // A nonce is claimed by the first batch and payment it is used with, in the shared store. A retry of
+    // the same request (after an unconfirmed settle, a lost response, a restart) continues from the claim,
+    // even after the quote has expired; any other batch or payment is refused.
     const batch = createHash("sha256").update(keyId).update(Buffer.concat(blinded)).digest("hex");
-    const nowMs = this.now();
-    for (const [k, v] of this.claims) if (v.exp < nowMs) this.claims.delete(k);
-    const claim = this.claims.get(nonce as string);
-    if (claim && claim.batch !== batch) {
-      return { status: 409, body: { error: "nonce_bound", message: "This quote is tied to another batch. Ask for a new quote." } };
+    const pay = createHash("sha256").update(String(payment.payload?.transaction ?? "")).digest("hex");
+    const ckey = "credit-claim:" + nonce;
+    const ttl = this.opts.claimTtlSeconds ?? CLAIM_TTL_SECONDS;
+    let claim = await this.readClaim(ckey);
+    let created = false;
+    if (!claim) {
+      if (quoted.exp * 1000 < this.now()) return quoteInvalid();
+      const fresh: Claim = { batch, pay };
+      created = await this.store.add(ckey, JSON.stringify(fresh), ttl);
+      claim = created ? fresh : await this.readClaim(ckey);
     }
-    if (claim?.done) return claim.done;
-    if (!claim) this.claims.set(nonce as string, { batch, exp: Number(Buffer.from(nonce as string, "base64url").readUInt32BE(12)) * 1000 });
+    meta.retry = !created;
+    if (!claim || claim.batch !== batch || claim.pay !== pay) {
+      return { status: 409, body: { error: "nonce_bound", message: "This quote is tied to another payment. Ask for a new quote." } };
+    }
+    if (claim.result) return { status: 200, body: claim.result.body, paymentResponse: claim.result.paymentResponse };
 
     // Settle first: no RSA private operation happens for a payment that did not settle.
-    let settled: SettleResponse;
-    try {
-      settled = await this.settler.settle(payment, this.requirements(bundle, nonce as string));
-    } catch (e) {
-      console.error(`[issuer] facilitator: ${(e as Error)?.message ?? e}`);
-      return { status: 503, body: { error: "facilitator_unavailable", message: "Payments are unavailable. Retry shortly." } };
-    }
-    if (!settled.success) {
-      // Unconfirmed: the payment may still land. Offer no new quote; the buyer retries the same payment.
-      if (settled.errorReason === "unconfirmed") return { status: 402, body: { error: "unconfirmed", message: "The payment is not confirmed yet. Retry the same request with the same payment." } };
-      return { status: 402, body: { error: settled.errorReason, message: settled.errorMessage }, paymentRequired: this.paymentRequired(bundle, settled.errorReason) };
+    let settled = claim.settled;
+    if (!settled) {
+      try {
+        settled = await this.settler.settle(payment, this.requirements(bundle, nonce));
+      } catch (e) {
+        console.error(`[issuer] facilitator: ${(e as Error)?.message ?? e}`);
+        return { status: 503, body: { error: "facilitator_unavailable", message: "Payments are unavailable. Retry shortly." } };
+      }
+      if (!settled.success) {
+        const hold = ["unconfirmed", "send_failed", "spent_store_unavailable", "budget_unavailable", "daily_budget"];
+        if (created && !hold.includes(settled.errorReason)) await this.store.del(ckey).catch(() => {});
+        // Unconfirmed: the payment may still land. Offer no new quote; the buyer retries the same payment.
+        if (settled.errorReason === "unconfirmed") return { status: 402, body: { error: "unconfirmed", message: "The payment is not confirmed yet. Retry the same request with the same payment." } };
+        return { status: 402, body: { error: settled.errorReason, message: settled.errorMessage }, paymentRequired: this.paymentRequired(bundle, settled.errorReason) };
+      }
+      // Kept before signing: the facilitator hands a payment out once, so a failure below must not lose it.
+      claim = { ...claim, settled };
+      await this.store.put(ckey, JSON.stringify(claim), ttl);
     }
     let sigs: Buffer[];
     try {
       const sign = this.opts.sign ?? blindSign;
       sigs = blinded.map((m) => sign(key.priv, m));
     } catch {
-      // The range check above makes this unreachable; the payment is settled, so a retry with the same quote returns it.
       return { status: 500, body: { error: "sign_failed", message: "Signing failed. Retry with the same quote." } };
     }
     // Spec section 9: payment signature, bundle size, key month.
     (this.opts.log ?? console.log)(`[issuer] sold ${JSON.stringify({ signature: settled.transaction, bundle, month: key.month })}`);
     const ok = { status: 200 as const, body: { month: key.month, keyId, blindSignatures: sigs.map((s) => s.toString("base64")) }, paymentResponse: settled };
-    const c = this.claims.get(nonce as string);
-    if (c) c.done = ok;
+    await this.store.put(ckey, JSON.stringify({ ...claim, result: { body: ok.body, paymentResponse: settled } }), ttl);
     return ok;
   }
 }
@@ -336,7 +420,7 @@ export function createIssuerServer(issuer: Issuer, opts: { trustProxy?: boolean 
 
 const USAGE = `Set RPC_URL (devnet), ISSUER_KEY_DIR (private, mode 700), ISSUER_QUOTE_SECRET (>= 32 bytes), ISSUER_TREASURY,
 ISSUER_FACILITATOR_URL, ISSUER_FACILITATOR_TOKEN, ISSUER_FEE_PAYER (the facilitator's), ISSUER_PUBLIC_URL.
-Optional: ISSUER_PORT (default 8791), ISSUER_TRUST_PROXY=1 (one trusted proxy, for the per-IP cap), ISSUER_USDC_MINT (default Circle devnet USDC). Devnet only until the outside audit.`;
+Optional: ISSUER_REDIS_URL (shared claims; default a claims.json beside the keys), ISSUER_PORT (default 8791), ISSUER_TRUST_PROXY=1 (one trusted proxy, for the per-IP cap), ISSUER_USDC_MINT (default Circle devnet USDC). Devnet only until the outside audit.`;
 
 async function main() {
   installLogRedaction();
@@ -351,6 +435,8 @@ async function main() {
     console.error(`[issuer] This RPC is ${cluster}. The credit issuer runs on devnet only until the legal view and the outside audit.`);
     process.exit(1);
   }
+  // Claims and results live in the shared store, so a restart or a second instance keeps them.
+  const store: PendingStore = env.ISSUER_REDIS_URL ? new RedisPending(new RespClient(env.ISSUER_REDIS_URL), "ringside:issuer:") : new FilePending(join(env.ISSUER_KEY_DIR!, "claims.json"));
   const issuer = new Issuer(
     {
       cluster: "devnet",
@@ -364,6 +450,7 @@ async function main() {
     },
     new KeyStore(env.ISSUER_KEY_DIR!),
     new HttpSettler(env.ISSUER_FACILITATOR_URL!, env.ISSUER_FACILITATOR_TOKEN!),
+    { store },
   );
   const port = Number(env.ISSUER_PORT ?? 8791);
   createIssuerServer(issuer, { trustProxy: /^(1|true)$/i.test(env.ISSUER_TRUST_PROXY ?? "") }).listen(port, () => console.log(`[issuer] devnet, ${Object.keys(DEFAULT_BUNDLES).join("/")}-credit bundles, listening on :${port}`));
