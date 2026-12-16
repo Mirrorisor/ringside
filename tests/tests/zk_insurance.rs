@@ -9,7 +9,8 @@ use solana_sdk::signature::{Keypair, Signer};
 
 use ringside_zk_perps as zk;
 use zk::testing::TEST_MARK_Q64;
-use zk::{Status, ZkError, INSURANCE_SWEEP_DELAY_SECS};
+use zk::testing::test_params;
+use zk::{Status, ZkError, INSURANCE_SWEEP_DELAY_SECS, INSURANCE_SWEEP_WINDOW_SECS};
 
 /// The 1,000 USDC tier's reserve: tier x max_payout_mult (10).
 const RESERVE: u64 = 10_000 * USDC;
@@ -318,5 +319,63 @@ async fn insurance_sweep_floor_holds_with_a_live_request() {
     let before = env.market().await;
     execute(&mut env, &a).await.unwrap();
     assert_eq!(env.market().await.insurance, before.insurance - 35 * USDC, "half of 70 above the 50 USDC floor");
+    assert_invariants(&mut env).await;
+}
+
+// M2: a proposal that reached its eta is executable for a limited window, then expires.
+#[tokio::test]
+async fn insurance_sweep_expires_after_its_window() {
+    let mut env = setup().await;
+    env.short_market(RESERVE, 250 * USDC).await;
+    let a = env.authority.insecure_clone();
+    propose(&mut env, &a, 10 * USDC).await.unwrap();
+    let eta = env.ext().await.sweep_eta;
+    // Past the window: refused, and it no longer blocks a new proposal.
+    env.set_ts(eta + INSURANCE_SWEEP_WINDOW_SECS + 1).await;
+    let e = execute(&mut env, &a).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::SweepExpired));
+    propose(&mut env, &a, 20 * USDC).await.unwrap();
+    let x = env.ext().await;
+    assert_eq!(x.sweep_amount, 20 * USDC);
+    assert!(x.sweep_eta >= eta + INSURANCE_SWEEP_WINDOW_SECS + INSURANCE_SWEEP_DELAY_SECS, "a new full delay");
+    // Its own delay applies; the last second of its window still executes.
+    let e = execute(&mut env, &a).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::SweepNotReady));
+    env.set_ts(x.sweep_eta + INSURANCE_SWEEP_WINDOW_SECS).await;
+    let before = env.market().await.insurance;
+    execute(&mut env, &a).await.unwrap();
+    assert_eq!(env.market().await.insurance, before - 20 * USDC);
+    assert_invariants(&mut env).await;
+}
+
+// M3: lowering keeper_reward does not lower the floor of a sweep already proposed.
+#[tokio::test]
+async fn lowering_the_keeper_reward_does_not_lower_a_pending_sweeps_floor() {
+    let mut env = setup().await;
+    env.short_market(RESERVE, 250 * USDC).await; // floor 50 USDC (50 rewards of 1 USDC): cap 100
+    let a = env.authority.insecure_clone();
+    propose(&mut env, &a, 200 * USDC).await.unwrap();
+    assert_eq!(env.ext().await.sweep_floor_reward, test_params().keeper_reward);
+    let mut p = test_params();
+    p.keeper_reward = 0;
+    tick(&mut env).await;
+    let ix = env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: p }.data());
+    env.send(&[ix], &[&a]).await.unwrap();
+    assert_eq!(env.market().await.keeper_reward, 0);
+    let eta = env.ext().await.sweep_eta;
+    env.set_ts(eta).await;
+    let before = env.market().await.insurance;
+    execute(&mut env, &a).await.unwrap();
+    let m = env.market().await;
+    assert_eq!(before - m.insurance, 100 * USDC, "still capped against the floor of the reward at proposal time");
+    assert!(m.insurance >= 50 * USDC);
+    assert_eq!(env.ext().await.sweep_floor_reward, 0, "cleared with the sweep");
+    // A sweep proposed after the change, a full delay later, uses the new reward.
+    propose(&mut env, &a, 200 * USDC).await.unwrap();
+    let eta = env.ext().await.sweep_eta;
+    env.set_ts(eta).await;
+    let before = env.market().await.insurance;
+    execute(&mut env, &a).await.unwrap();
+    assert_eq!(before - env.market().await.insurance, before / 2, "floor 0 now (no escrowed tiers): half of everything");
     assert_invariants(&mut env).await;
 }

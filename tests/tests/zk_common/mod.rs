@@ -86,9 +86,27 @@ pub async fn setup() -> Env {
 
 /// `setup` with extra accounts present from genesis (program-test cannot warp after a *new* account is injected with `set_account`).
 pub async fn setup_with(extra: Vec<(Pubkey, Account)>) -> Env {
+    setup_inner(extra, false).await
+}
+
+/// `setup` running the built SBF program (`SBF_OUT_DIR`, else `target/deploy`) instead of the native processor, so compute units
+/// and the SBF stack are real (M5). program-test 2.3 cannot load an SBPFv3 build: use a default-arch build, as
+/// `scripts/check-zk-sbf.sh` and CI's `anchor build` do.
+pub async fn setup_sbf() -> Env {
+    if std::env::var_os("SBF_OUT_DIR").is_none() && std::env::var_os("BPF_OUT_DIR").is_none() {
+        std::env::set_var("SBF_OUT_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/../target/deploy"));
+    }
+    setup_inner(vec![], true).await
+}
+
+async fn setup_inner(extra: Vec<(Pubkey, Account)>, sbf: bool) -> Env {
     let mut pt = ProgramTest::default();
-    pt.prefer_bpf(false);
-    pt.add_program("ringside_zk_perps", zk::ID, processor!(zk_entry));
+    pt.prefer_bpf(sbf);
+    if sbf {
+        pt.add_program("ringside_zk_perps", zk::ID, None);
+    } else {
+        pt.add_program("ringside_zk_perps", zk::ID, processor!(zk_entry));
+    }
     let authority = Keypair::new();
     let authority_usdc = Pubkey::new_unique();
     pt.add_account(authority.pubkey(), Account { lamports: 100 * SOL, owner: system_program::ID, ..Account::default() });

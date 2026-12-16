@@ -82,8 +82,8 @@ async fn refund_to_frozen_owner_account_goes_to_claim() {
 }
 
 #[tokio::test]
-async fn refund_to_another_owners_token_account_goes_to_claim() {
-    // A filler cannot steer a refund to a wallet of their own by naming it as the owner's account.
+async fn refund_to_another_owners_token_account_is_refused() {
+    // A filler cannot steer a refund to a wallet of their own by naming it as the owner's account, nor (M4) into the claim account.
     let mut env = setup().await;
     env.ready().await;
     env.request_then_leave_band().await;
@@ -94,10 +94,11 @@ async fn refund_to_another_owners_token_account_goes_to_claim() {
     for m in ix.accounts.iter_mut().filter(|m| m.pubkey == env.owner_usdc) {
         m.pubkey = theirs;
     }
-    let tier = tier_of(&mut env, 1).await;
-    env.send(&[ix], &[]).await.unwrap();
+    let e = env.send(&[ix], &[]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::RefundAccountNotOwners));
     assert_eq!(env.token_balance(theirs).await, 0);
-    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(tier));
+    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, None);
+    assert_eq!(env.account(1).await.status, Status::PendingOpen);
 }
 
 #[tokio::test]

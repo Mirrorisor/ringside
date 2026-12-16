@@ -269,3 +269,15 @@ The comment said 349/365; the code reads the token 0 halves at 341/357 (349/365 
 **Errors.** `NotInRange` is appended after `OpenNotStuck`. Match by name.
 
 **Tests.** Unit: `ring_grace_verdict_scans_every_mark_since_the_clock_started`, `observe_range_records_the_source_time_only_when_the_clock_starts`. Integration: `tests/tests/zk_observe.rs` (continuous forfeit, ring wrap resets, Pyth evidence resets, stale, out-of-range, unusable, future and expired evidence refused, source time recorded, ZKP-02 relief after a reset, legacy clock), the port `zkp05_selective_out_of_range_observation_forfeits_a_mostly_in_range_position` in `zk_audit_1215.rs`, and `zk_audit.rs` `l1_position_back_in_range_inside_the_grace_is_no_longer_forfeited` (it documented this limitation and now asserts the fix).
+
+## Review follow-ups to the market extension, insurance and claim changes (M2 to M6)
+
+- **M2: a ready sweep proposal expires.** `execute_insurance_sweep` runs only within `INSURANCE_SWEEP_WINDOW_SECS` after the eta (1 day; 1 hour in devnet builds). Later it fails with `SweepExpired`, and an expired proposal no longer blocks `propose_insurance_sweep`, which starts a new full delay.
+- **M3: lowering `keeper_reward` does not lower a pending sweep's floor.** The proposal records the keeper reward (`ZkMarketExt.sweep_floor_reward`, taken from `_reserved`, size unchanged), and the floor counts the larger of that and the current reward. A lower reward reaches the floor only through a sweep proposed after the change, so a full delay later.
+- **M4: a filler cannot route a refund to the claim account.** A refund goes to `owner_usdc` when it is usable, and to the claim account only when `owner_usdc` is the owner's associated token account and cannot take it. Any other account fails with `RefundAccountNotOwners`. The owner still cannot block a refund: the ATA address always works.
+- **M5: SBF checks.** `scripts/check-zk-sbf.sh` builds the deploy artifact (SBPFv3) and a default-arch build, fails on stack-frame warnings, and runs `tests/tests/zk_sbf.rs` against the SBF program: compute units of request_open, settle, fill_open (open, and refund into a new claim account), forfeit and observe_in_range over the mark ring, against the client's budgets. CI runs the same tests on the devnet build.
+- **M6: tests that every instruction taking the extension refuses another market's** (`another_markets_ext_account_is_refused`).
+
+**Errors.** `SweepExpired` and `RefundAccountNotOwners` are appended after `NotInRange`. Match by name.
+
+**Tests.** `insurance_sweep_expires_after_its_window`, `lowering_the_keeper_reward_does_not_lower_a_pending_sweeps_floor`, `a_filler_cannot_route_a_refund_to_the_claim_account` (zk.rs, renamed from `fill_refund_goes_only_to_the_owners_token_account`), `refund_to_another_owners_token_account_is_refused` (zk_claim.rs, was `..._goes_to_claim`), `another_markets_ext_account_is_refused`, the `zk_sbf.rs` checks, and unit tests `sweep_floor_keeps_the_reward_from_the_proposal` and `sweep_window_is_one_day_off_devnet_and_one_hour_on_it`.
