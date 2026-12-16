@@ -45,7 +45,7 @@ import {
   type KeyPairSigner,
   type Transaction,
 } from "@solana/kit";
-import { FileBudget, MemoryBudget, MemorySpent, RedisBudget, RedisSpent, RespClient, type BudgetStore, type SpentStore } from "./budget.js";
+import { FileBudget, MemoryBudget, MemoryPending, MemorySpent, RedisBudget, RedisPending, RedisSpent, RespClient, type BudgetStore, type PendingStore, type SpentStore } from "./budget.js";
 import { DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH, detectCluster } from "./cluster.js";
 import { SPONSOR_PROGRAMS, feePayerVerdict, loadKeypairFile, type SponsorRpc } from "./sponsor.js";
 import { bigintJson, decodeWire, quoteAndSimulate, refuse, rpcRetry, type Ix, type Refusal } from "./txpolicy.js";
@@ -123,6 +123,8 @@ export type SettleResponse =
 export interface FacilitatorOptions {
   config: Omit<FacilitatorConfig, keyof typeof DEFAULT_LIMITS> & Partial<Pick<FacilitatorConfig, keyof typeof DEFAULT_LIMITS>>;
   spent?: SpentStore;
+  /** Sent-but-unconfirmed payments, so a retry can re-poll them. Share it like the spent store. */
+  pending?: PendingStore;
   budget?: BudgetStore;
   /** Wallet screening (relayer.ts httpScreen). Required on mainnet. */
   screen?: (addresses: Address[]) => Promise<boolean>;
@@ -134,7 +136,9 @@ export interface FacilitatorOptions {
   log?: (line: string) => void;
 }
 
-type Checked = { ok: true; payer: Address; nonce: string; amount: bigint; signed: Awaited<ReturnType<typeof partiallySignTransaction>>; wire: string; fee: bigint };
+type PendingRecord = { signature: string; payer: string; amount: string; blockhash: string; confirmed?: boolean };
+
+type Checked = { ok: true; payer: Address; nonce: string; amount: bigint; signed: Awaited<ReturnType<typeof partiallySignTransaction>>; wire: string; fee: bigint; blockhash: string };
 
 const u32 = (d: Uint8Array, o: number) => Buffer.from(d.buffer, d.byteOffset, d.byteLength).readUInt32LE(o);
 const u64 = (d: Uint8Array, o: number) => Buffer.from(d.buffer, d.byteOffset, d.byteLength).readBigUInt64LE(o);
@@ -146,12 +150,14 @@ export const nonceKey = (network: string, nonce: string) => "x402:" + createHash
 export class Facilitator {
   readonly config: FacilitatorConfig;
   private spent: SpentStore;
+  private pending: PendingStore;
   private budget: BudgetStore;
   private inflightLamports = 0n;
 
   constructor(private rpc: SponsorRpc, readonly signer: KeyPairSigner, private opts: FacilitatorOptions) {
     this.config = { ...DEFAULT_LIMITS, ...opts.config } as FacilitatorConfig;
     this.spent = opts.spent ?? new MemorySpent();
+    this.pending = opts.pending ?? new MemoryPending();
     this.budget = opts.budget ?? new MemoryBudget();
     const c = this.config;
     if (c.network === X402_NETWORKS.mainnet && !opts.screen) throw new Error("On mainnet the facilitator needs a wallet screen.");
@@ -289,7 +295,7 @@ export class Facilitator {
     if (sim.spent > sim.fee) {
       return withPayer(refuse(403, "spend_too_high", `Would cost the facilitator ${sim.spent} lamports, more than the ${sim.fee} fee.`, { details: { spent: sim.spent, fee: sim.fee } }));
     }
-    return { ok: true, payer: s.payer, nonce: q.nonce, amount: q.amount, signed, wire, fee: sim.fee };
+    return { ok: true, payer: s.payer, nonce: q.nonce, amount: q.amount, signed, wire, fee: sim.fee, blockhash: s.blockhash };
   }
 
   /** POST /verify: read-only, burns nothing. */
@@ -324,6 +330,8 @@ export class Facilitator {
     if (spentToday + this.inflightLamports + worst > this.config.dailyLamports) return fail("daily_budget", "The facilitator's daily fee budget is used up. Try tomorrow.");
     this.inflightLamports += worst;
     try {
+      const resumed = await this.resume(payload, req, fail);
+      if (resumed) return resumed;
       const r = await this.check(payload, req);
       if (!r.ok) return fail(r.code, r.message, r.payer);
 
@@ -336,6 +344,16 @@ export class Facilitator {
       }
       if (!first) return fail("nonce_spent", "This quote was already paid. Ask for a new quote.", r.payer);
 
+      // Record the signature before sending, so a retry can find the payment however this request ends.
+      const sigKey = nonceKey(network, r.nonce);
+      const rec: PendingRecord = { signature: getSignatureFromTransaction(r.signed), payer: r.payer, amount: r.amount.toString(), blockhash: r.blockhash };
+      try {
+        await this.pending.put(sigKey, JSON.stringify(rec), this.config.nonceTtlSeconds);
+      } catch {
+        await this.release(sigKey);
+        return fail("spent_store_unavailable", "Could not record the payment. Retry shortly.", r.payer);
+      }
+
       let signature: string;
       try {
         signature = await rpcRetry(() => this.rpc.sendTransaction(r.wire as never, { encoding: "base64", preflightCommitment: "confirmed" }).send());
@@ -346,10 +364,18 @@ export class Facilitator {
       }
       await this.budget.record(["global"], r.fee);
       signature = signature ?? getSignatureFromTransaction(r.signed);
+      if (signature !== rec.signature) {
+        rec.signature = signature;
+        await this.pending.put(sigKey, JSON.stringify(rec), this.config.nonceTtlSeconds).catch(() => {});
+      }
 
       const outcome = await this.confirm(signature);
-      if (outcome === "failed") return fail("transaction_failed", "The payment failed on chain.", r.payer, signature);
-      if (outcome === "unknown") return fail("unconfirmed", "The payment was sent but is not confirmed yet. Check the transaction before serving.", r.payer, signature);
+      if (outcome === "failed") {
+        await this.release(sigKey);
+        return fail("transaction_failed", "The payment failed on chain.", r.payer, signature);
+      }
+      if (outcome === "unknown") return fail("unconfirmed", "The payment was sent but is not confirmed yet. Retry settle with the same quote to check again.", r.payer, signature);
+      await this.pending.put(sigKey, JSON.stringify({ ...rec, signature, confirmed: true }), this.config.nonceTtlSeconds).catch(() => {});
 
       // Spec section 9: signature, amount, payer, nonce. Nothing about what was bought.
       (this.opts.log ?? console.log)(`[facilitator] settled ${JSON.stringify({ signature, amount: r.amount, payer: r.payer, nonce: r.nonce }, bigintJson)}`);
@@ -359,12 +385,70 @@ export class Facilitator {
     }
   }
 
-  private async confirm(signature: string): Promise<"confirmed" | "failed" | "unknown"> {
+  /** Frees a nonce whose payment is proven not to have landed, so the quote can be paid again. */
+  private async release(key: string) {
+    try {
+      await this.pending.del(key);
+      await this.spent.release?.(key);
+    } catch (e) {
+      console.error(`[facilitator] releasing nonce: ${(e as Error)?.message ?? e}`);
+    }
+  }
+
+  /**
+   * A settle of a nonce that was already sent. Returns the stored result once the transaction confirms,
+   * "transaction_failed" or "transaction_dropped" (and frees the nonce) once it is proven not to land,
+   * "unconfirmed" while unknown, and undefined when the nonce has no stored payment (a fresh settle).
+   */
+  private async resume(payload: PaymentPayload, req: PaymentRequirements, fail: (code: string, message: string, payer?: string, transaction?: string) => SettleResponse): Promise<SettleResponse | undefined> {
+    const q = this.checkRequirements(payload, req);
+    if (!q.ok) return undefined;
+    const key = nonceKey(this.config.network, q.nonce);
+    let raw: string | null;
+    try {
+      raw = await this.pending.get(key);
+    } catch {
+      return undefined;
+    }
+    if (!raw) return undefined;
+    const rec = JSON.parse(raw) as PendingRecord;
+    // Only the wallet that paid can read the stored result.
+    const s = this.inspect(q.wire, q.amount, q.nonce);
+    if (!s.ok || s.payer !== rec.payer) return fail("nonce_spent", "This quote was already paid. Ask for a new quote.", s.ok ? s.payer : undefined);
+    const done = (): SettleResponse => ({ success: true, payer: rec.payer, transaction: rec.signature, network: this.config.network, amount: rec.amount });
+    if (rec.confirmed) return done();
+    let outcome = await this.confirm(rec.signature, true);
+    if (outcome === "unknown") {
+      // Dropped only if the blockhash can no longer land it and the chain has no trace of it.
+      try {
+        const fresh = await rpcRetry(() => this.rpc.isBlockhashValid(rec.blockhash as never, { commitment: "confirmed" }).send());
+        if (fresh.value === false) {
+          outcome = await this.confirm(rec.signature, true);
+          if (outcome === "unknown") {
+            await this.release(key);
+            return fail("transaction_dropped", "The payment never landed. Ask for the same quote again and repay.", rec.payer, rec.signature);
+          }
+        }
+      } catch {
+        /* leave it unknown */
+      }
+    }
+    if (outcome === "failed") {
+      await this.release(key);
+      return fail("transaction_failed", "The payment failed on chain.", rec.payer, rec.signature);
+    }
+    if (outcome === "unknown") return fail("unconfirmed", "The payment is not confirmed yet. Retry settle with the same quote to check again.", rec.payer, rec.signature);
+    await this.pending.put(key, JSON.stringify({ ...rec, confirmed: true }), this.config.nonceTtlSeconds).catch(() => {});
+    return done();
+  }
+
+  private async confirm(signature: string, retry = false): Promise<"confirmed" | "failed" | "unknown"> {
     const { timeoutMs = 30_000, pollMs = 1_000 } = this.opts.confirm ?? {};
-    const deadline = Date.now() + timeoutMs;
+    // A retry checks once (with history) instead of waiting out another full window.
+    const deadline = Date.now() + (retry ? 0 : timeoutMs);
     try {
       for (;;) {
-        const st = (await rpcRetry(() => this.rpc.getSignatureStatuses([signature] as never).send())).value[0];
+        const st = (await rpcRetry(() => (this.rpc.getSignatureStatuses as (...a: unknown[]) => { send(): Promise<{ value: Array<{ err?: unknown; confirmationStatus?: string | null } | null> }> })([signature], ...(retry ? [{ searchTransactionHistory: true }] : [])).send())).value[0];
         if (st?.err) return "failed";
         if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return "confirmed";
         if (Date.now() >= deadline) return "unknown";
@@ -465,13 +549,16 @@ async function main() {
   if (anon) console.warn("[facilitator] WARNING: FACILITATOR_ALLOW_ANON=1 - anyone can ask this fee payer to settle (devnet only).");
 
   let spent: SpentStore;
+  let pending: PendingStore;
   let budget: BudgetStore;
   if (env.FACILITATOR_REDIS_URL) {
     const redis = new RespClient(env.FACILITATOR_REDIS_URL);
     spent = new RedisSpent(redis);
+    pending = new RedisPending(redis);
     budget = new RedisBudget(redis, "ringside:facilitator:");
   } else {
     spent = new MemorySpent();
+    pending = new MemoryPending();
     budget = new FileBudget(env.FACILITATOR_STATE_FILE ?? "facilitator-state.json");
     console.warn("[facilitator] no FACILITATOR_REDIS_URL: settled nonces are kept in memory and forgotten on restart (one instance, devnet only).");
   }
@@ -487,6 +574,7 @@ async function main() {
       ...(env.FACILITATOR_DAILY_LAMPORTS ? { dailyLamports: BigInt(env.FACILITATOR_DAILY_LAMPORTS) } : {}),
     },
     spent,
+    pending,
     budget,
     disabled: () => truthy(process.env.FACILITATOR_DISABLED),
   });

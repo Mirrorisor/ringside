@@ -28,6 +28,7 @@ const NONCE = "q_0123456789abcdefXYZ";
 
 function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, blockhashValid = true, status = "confirmed" } = {}) {
   const calls = { sent: 0, simulated: 0 };
+  let st = status, ce = chainErr, bv = blockhashValid;
   const balance = 1_000_000_000n;
   return {
     calls,
@@ -35,8 +36,11 @@ function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, block
     getFeeForMessage: () => ({ send: async () => ({ value: fee }) }),
     simulateTransaction: () => ({ send: async () => { calls.simulated++; return { value: { err: simErr, accounts: [{ lamports: balance - spend }], logs: [] } }; } }),
     sendTransaction: () => ({ send: async () => { calls.sent++; return "FakeSig" + calls.sent; } }),
-    isBlockhashValid: () => ({ send: async () => ({ value: blockhashValid }) }),
-    getSignatureStatuses: () => ({ send: async () => ({ value: [{ err: chainErr, confirmationStatus: status }] }) }),
+    isBlockhashValid: () => ({ send: async () => ({ value: bv }) }),
+    getSignatureStatuses: () => ({ send: async () => ({ value: [st === null && !ce ? null : { err: ce, confirmationStatus: st }] }) }),
+    setStatus: (v) => { st = v; },
+    setChainErr: (v) => { ce = v; },
+    setBlockhashValid: (v) => { bv = v; },
   };
 }
 
@@ -116,9 +120,9 @@ test("settle sends once, logs only signature, amount, payer and nonce, then refu
   assert.deepEqual(Object.keys(logged).sort(), ["amount", "nonce", "payer", "signature"]);
   assert.ok(!s.lines[0].includes("example.invalid"), "the resource bought is never logged");
 
+  // OC-10: the same payer retrying a settled quote gets the stored result, not a second send.
   const again = await s.f.settle(s.payment(await s.good()), s.req());
-  assert.equal(again.success, false);
-  assert.equal(again.errorReason, "nonce_spent");
+  assert.deepEqual(again, out);
   assert.equal((await s.f.verify(s.payment(await s.good()), s.req())).invalidReason, "nonce_spent");
   assert.equal(s.rpc.calls.sent, 1);
 });
@@ -209,7 +213,60 @@ test("settle reports an on-chain failure or no confirmation as not settled, nonc
   s = await setup({ status: null });
   out = await s.f.settle(s.payment(await s.good()), s.req());
   assert.equal(out.errorReason, "unconfirmed");
-  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "nonce_spent");
+  assert.equal(out.transaction, "FakeSig1");
+});
+
+test("OC-10: an unconfirmed settle can be re-polled with the same nonce and returns the stored result", async () => {
+  const s = await setup({ status: null });
+  const first = await s.f.settle(s.payment(await s.good()), s.req());
+  assert.equal(first.errorReason, "unconfirmed");
+  // Still unknown: the retry reports it again, without sending a second transaction.
+  const again = await s.f.settle(s.payment(await s.good()), s.req());
+  assert.equal(again.errorReason, "unconfirmed");
+  assert.equal(again.transaction, "FakeSig1");
+  // The transaction lands.
+  s.rpc.setStatus("confirmed");
+  const done = await s.f.settle(s.payment(await s.good()), s.req());
+  assert.deepEqual(done, { success: true, payer: s.agent.address, transaction: "FakeSig1", network: NETWORK, amount: "1000000" });
+  assert.equal(s.rpc.calls.sent, 1);
+  // And a later retry still gets the same answer.
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).success, true);
+  assert.equal(s.rpc.calls.sent, 1);
+});
+
+test("OC-10: an unconfirmed settle proven failed releases the nonce so the quote can be paid again", async () => {
+  const s = await setup({ status: null });
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "unconfirmed");
+  s.rpc.setChainErr({ InstructionError: [0, "Custom"] });
+  const failed = await s.f.settle(s.payment(await s.good()), s.req());
+  assert.equal(failed.errorReason, "transaction_failed");
+  s.rpc.setChainErr(null);
+  s.rpc.setStatus("confirmed");
+  const paid = await s.f.settle(s.payment(await s.good()), s.req());
+  assert.equal(paid.success, true);
+  assert.equal(s.rpc.calls.sent, 2);
+});
+
+test("OC-10: an unconfirmed settle whose blockhash expired without landing releases the nonce", async () => {
+  const s = await setup({ status: null });
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "unconfirmed");
+  s.rpc.setBlockhashValid(false);
+  const dropped = await s.f.settle(s.payment(await s.good()), s.req());
+  assert.equal(dropped.errorReason, "transaction_dropped");
+  s.rpc.setBlockhashValid(true);
+  s.rpc.setStatus("confirmed");
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).success, true);
+});
+
+test("OC-10: another wallet cannot read the stored result of a nonce", async () => {
+  const s = await setup({ status: null });
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "unconfirmed");
+  s.rpc.setStatus("confirmed");
+  const other = await generateKeyPairSigner();
+  const w = await s.build([s.ixs.limit(), s.ixs.transfer({ authority: other.address }), s.ixs.memo()], { signers: [other] });
+  const out = await s.f.settle(s.payment(w), s.req());
+  assert.equal(out.success, false);
+  assert.equal(out.errorReason, "nonce_spent");
 });
 
 test("the daily fee budget stops settling once used, and the screen refuses a wallet", async () => {
