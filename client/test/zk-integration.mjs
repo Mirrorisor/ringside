@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
-import { Connection, Keypair, SystemProgram, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
+import { Connection, Keypair, PublicKey, SystemProgram, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getAccount } from "@solana/spl-token";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { BN } from "../dist/perps/anchor.js";
@@ -12,7 +12,7 @@ import {
   prove, terminateProver, needsRefresh, payout, rangeAround, zkProgram, marketPda, accountPda, vaultPda,
   requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, setMarkIx,
 } from "../dist/zk/index.js";
-import { runOnce, usdToMarkQ64, scanZk, runPass, sendMarks } from "../dist/zk/keeper.js";
+import { runOnce, usdToMarkQ64, scanZk, runPass, sendMarks, planMarkSteps } from "../dist/zk/keeper.js";
 import { startLocalnet, fundedKeypair, setupUsdc, IDL } from "../scripts/zk-localnet.mjs";
 
 const idl = JSON.parse(readFileSync(IDL, "utf8"));
@@ -113,7 +113,19 @@ async function run(url, programId, admin) {
   const MID = 1;
   const market = marketPda(programId, MID);
   const authProg = progFor(authority), traderProg = progFor(trader), keeperProg = progFor(keeper);
-  const setMark = async (usd) => send(await setMarkIx(authProg, { marketId: MID, authority: authority.publicKey, markQ64: usdToMarkQ64(usd) }), [authority]);
+  // OC-04: set_mark moves at most 1% per slot elapsed (20% per update). Step towards the target, waiting out the slots each step needs.
+  const setMark = async (usd) => {
+    for (let i = 0; i < 20; i++) {
+      const m = await authProg.account.zkMarket.fetch(market);
+      const cur = BigInt(m.markQ64.toString()), target = usdToMarkQ64(usd);
+      const next = cur === 0n ? target : planMarkSteps(cur, target)[0];
+      if (next === undefined) return;
+      if (cur !== 0n) { const diff = next > cur ? next - cur : cur - next; const need = Number((diff * 10_000n + cur * 100n - 1n) / (cur * 100n)); await waitSlot(Number(m.markSlot.toString()) + Math.max(1, need)); }
+      await send(await setMarkIx(authProg, { marketId: MID, authority: authority.publicKey, markQ64: next }), [authority]);
+      if (next === target) return;
+    }
+    throw new Error("setMark: target not reached");
+  };
   const waitSlot = async (target) => { while ((await conn.getSlot("confirmed")) < target) await sleep(150); };
   const getMarket = async () => authProg.account.zkMarket.fetch(market);
   const getAcct = async (a) => traderProg.account.zkAccount.fetch(a);

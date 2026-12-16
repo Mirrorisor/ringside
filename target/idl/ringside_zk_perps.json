@@ -1442,7 +1442,8 @@
     {
       "name": "set_mark",
       "docs": [
-        "Sets the stored mark of an Authority-priced market. Devnet builds only."
+        "Sets the stored mark of an Authority-priced market. Devnet builds only. After the first mark, a move is bounded",
+        "by `MAX_MARK_MOVE_BPS_PER_SLOT` per elapsed slot and `MAX_MARK_MOVE_BPS` per update (OC-04)."
       ],
       "discriminator": [
         215,
@@ -2085,6 +2086,16 @@
       "code": 6029,
       "name": "RefresherIsOwner",
       "msg": "the owner cannot be their own refresh delegate"
+    },
+    {
+      "code": 6030,
+      "name": "PriceSourceDisabled",
+      "msg": "this price source is disabled"
+    },
+    {
+      "code": 6031,
+      "name": "MarkMoveTooLarge",
+      "msg": "the new mark moves too far from the last one for the slots elapsed"
     }
   ],
   "types": [

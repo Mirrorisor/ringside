@@ -37,7 +37,7 @@ What depends on Solana itself, and is still classical:
 
 - Output is `/opt/ringside/backups/social-YYYYmmdd-HHMMSS.db.gz.age`, mode 600, kept for 14 days. Plaintext only exists in a private temporary directory that is deleted on exit.
 - The recipients file holds **public** keys only. Use a post-quantum one, made with `age-keygen -pq` (it starts with `age1pq1`); it needs age 1.3 or later on the server. Don't add a classical `age1…` recipient to the same file: that would let someone with a quantum computer decrypt the backup through the classical recipient.
-- Without a recipients file, the script still writes a plaintext `.db.gz` and warns. Set `BACKUP_REQUIRE_ENCRYPTION=1` to fail instead.
+- Without a recipients file, the script refuses to write a backup and exits non-zero (`BACKUP_REQUIRE_ENCRYPTION` defaults to 1). A plaintext `.db.gz` is written, with a warning, only when you set `BACKUP_REQUIRE_ENCRYPTION=0` explicitly.
 - Keep the identity (private key) off the server, in at least two places. Without it the backups can't be restored.
 - Off-site copies: pull the `.age` files to the operator's machine (rsync over SSH). An object-storage bucket (DigitalOcean Spaces or S3) with versioning or object lock is the better long-term target.
 

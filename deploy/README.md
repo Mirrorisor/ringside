@@ -113,6 +113,8 @@ age-keygen -y backup-age.key | ssh root@<droplet> 'cat > /opt/ringside/backup-ag
 The server needs `age` 1.3 or later in its PATH (Ubuntu 24.04's package is 1.1, which is too old for `age1pq1` recipients: use the release binary from
 github.com/FiloSottile/age, checking its sha256). From then on every backup is `social-*.db.gz.age`, and no plaintext copy stays on disk.
 
+**Encryption is required.** With no recipients file `backup.sh` refuses to write anything and exits non-zero (the nightly cron then logs the reason in `/var/log/ringside-backup.log`), so set the recipient up before the first backup runs. Plaintext backups are possible only with an explicit `BACKUP_REQUIRE_ENCRYPTION=0` (for example `BACKUP_REQUIRE_ENCRYPTION=0 bash backup.sh`, or in the cron line).
+
 Run one now and list them:
 
 ```bash
