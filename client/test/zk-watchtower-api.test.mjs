@@ -1016,7 +1016,7 @@ test("round 3 (I-1): the signature check runs before the replay cache, so a used
   }
 });
 
-test("round 3 (O-1): authenticated reads are limited per address, and a full replay cache refuses instead of forgetting", async () => {
+test("round 3 (O-1): authenticated reads are limited per address", async () => {
   const t = await logServer({ config: { maxReadsPerIp: 3 } });
   try {
     assert.equal((await run(ladder(), t.d)).ok, true);
@@ -1027,15 +1027,6 @@ test("round 3 (O-1): authenticated reads are limited per address, and a full rep
     assert.equal((await fetch(`${t.base}/v1/log`)).status, 200, "the public counts are not limited by it");
   } finally {
     t.server.close();
-  }
-  const full = await logServer({ config: { maxReadsPerIp: 100_000, limiterKeys: 3, maxTotal: 2 } });
-  try {
-    assert.equal((await run(ladder(), full.d)).ok, true);
-    for (let i = 0; i < 3; i++) assert.equal((await fetch(full.logUrl(), { headers: full.hdr(NOW - i) })).status, 200);
-    assert.equal((await fetch(full.logUrl(), { headers: full.hdr(NOW - 3) })).status, 429, "full of live entries: the new read waits");
-    assert.equal((await fetch(full.logUrl(), { headers: full.hdr(NOW) })).status, 401, "and the oldest entry was not pushed out");
-  } finally {
-    full.server.close();
   }
 });
 
@@ -1173,5 +1164,51 @@ test("round 4 (O-3): the upload time only moves forward, and the directory store
     assert.deepEqual(readdirSync(dir), [], "nothing left behind");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// m-1: one high-water mark per account for read signatures.
+
+test("round 4 (m-1): a read's issued must be later than the account's last accepted read, and one account's reads never refuse another's", async () => {
+  const t = await logServer({ config: { maxReadsPerIp: 100_000, limiterKeys: 3, maxTotal: 2 } });
+  try {
+    assert.equal((await run(ladder(), t.d)).ok, true);
+    const st = async (issued, url = t.logUrl()) => (await fetch(url, { headers: t.hdr(issued) })).status;
+    assert.equal(await st(NOW - 10), 200);
+    assert.equal(await st(NOW - 10, t.url()), 401, "the same second again, on the ladder read too");
+    assert.equal(await st(NOW - 11), 401, "an earlier second, never used, is refused too");
+    assert.equal(await st(NOW - 9, t.url()), 200);
+    // Many reads by one owner use one entry, so they cannot fill anything that others need.
+    for (let i = 0; i < 20; i++) assert.equal(await st(NOW + i), 200);
+    const b = otherTrader();
+    t.d.chain = { load: async () => b.state };
+    assert.equal((await checkUpload(b.u.enc, b.u.issued, b.u.sig, t.d)).ok, true);
+    const r = await fetch(t.logUrl(b.account), { headers: t.hdr(NOW, b.kp, b.account) });
+    assert.equal(r.status, 200, "another owner reads after the first owner's flood");
+    // The signature check still comes first: a junk signature for the used second answers like any other bad read.
+    const junk = { "x-ringside-issued": String(NOW), "x-ringside-signature": Buffer.alloc(64, 9).toString("base64") };
+    assert.deepEqual([(await fetch(t.logUrl(), { headers: junk })).status], [401]);
+  } finally {
+    t.server.close();
+  }
+});
+
+test("round 4 (m-1): when the marks are full, an account no longer held goes first, and a held account's mark is kept", async () => {
+  const t = await logServer({ config: { maxReadsPerIp: 100_000, limiterKeys: 3, maxTotal: 2 }, log: { max: 3 } });
+  const [a, b, c, e] = Array.from({ length: 4 }, () => Keypair.generate().publicKey);
+  const hold = (acct) => t.log.add("upload", acct, WT, { owner: ownerKp.publicKey });
+  const st = async (acct, issued) => (await fetch(t.logUrl(acct), { headers: t.hdr(issued, ownerKp, acct) })).status;
+  try {
+    for (const x of [a, b, c]) hold(x);
+    assert.equal(await st(b, NOW), 200); // b is the oldest mark
+    assert.equal(await st(a, NOW), 200);
+    assert.equal(await st(c, NOW), 200);
+    hold(e); // a's only log line rolls out: a is no longer held
+    assert.equal(await st(e, NOW), 200, "a full set of marks still takes a new account");
+    assert.equal(await st(b, NOW), 401, "the oldest mark was a held account's, and it was kept");
+    assert.equal(await st(c, NOW), 401);
+    assert.equal(await st(e, NOW), 401);
+  } finally {
+    t.server.close();
   }
 });

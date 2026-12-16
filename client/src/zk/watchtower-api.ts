@@ -17,7 +17,7 @@ import { isIP } from "node:net";
 import { PublicKey } from "@solana/web3.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import {
-  LADDER_VERSION, LadderError, MAX_UPLOAD_BYTES, decodeLadder, MESSAGE_MAX_AGE_SECS, deleteMessage, ladderHash, logReadMessage, ladderRanges, messageFresh, uploadMessage,
+  LADDER_VERSION, LadderError, MAX_UPLOAD_BYTES, decodeLadder, deleteMessage, ladderHash, logReadMessage, ladderRanges, messageFresh, uploadMessage,
   type Ladder, type LadderCluster,
 } from "./ladder.js";
 import type { LadderStore, StoredLadder } from "./watchtower-store.js";
@@ -480,8 +480,21 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
     return typeof v === "string" ? v : undefined;
   };
 
-  // Signatures already accepted for a read, until they would be stale anyway, so a captured one cannot be replayed.
-  const usedReads = new Map<string, number>();
+  // The last accepted read time per account: a read must be signed later than it, so a captured signature cannot be replayed. Only held
+  // accounts get a mark, and only through an owner-signed read, so one reader's reads use one entry and cannot crowd out anyone else.
+  const lastRead = new Map<string, number>();
+  const markCap = d.config.limiterKeys ?? MAX_LIMITER_KEYS;
+  /** Makes room for one more mark: drops marks too old to matter and accounts no longer held, oldest first; a held one with a live mark is
+   *  kept (moved to the back) unless every mark is such, which needs more held accounts than the cap (store plus log, 7,000 by default). */
+  const roomForMark = (now: number) => {
+    for (let seen = 0, n = lastRead.size; lastRead.size >= markCap && seen < n; seen++) {
+      const [k, v] = lastRead.entries().next().value as [string, number];
+      lastRead.delete(k);
+      // A mark older than any fresh message refuses nothing that freshness does not already refuse.
+      if (messageFresh(v, now) && readOwner(new PublicKey(k))) lastRead.set(k, v);
+    }
+    while (lastRead.size >= markCap) lastRead.delete(lastRead.keys().next().value as string);
+  };
   const tokenFails = new Map<string, { start: number; n: number }>();
   const tokenFailureCap = d.config.maxTokenFailuresPerIp ?? DEFAULT_TOKEN_FAILURES_PER_IP;
   const readOwner = (account: PublicKey): { owner: PublicKey; key: PublicKey } | undefined => {
@@ -509,18 +522,18 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
     const held = readOwner(account);
     const issued = parseIssued(header(req, "x-ringside-issued")), sig = header(req, "x-ringside-signature");
     if (!sig || !messageFresh(issued, now)) return refuse(401, "auth");
-    // The full signature check runs first, whatever the replay cache holds and whether or not anything is held (a stand-in key when not),
-    // so neither the answer nor its timing says that this account was read in this second, or that a ladder is held.
+    // The full signature check runs first, whatever the account's last read was and whether or not anything is held (a stand-in key when
+    // not), so neither the answer nor its timing says that this account was read in this second, or that a ladder is held.
     const msg = logReadMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: held?.key ?? d.config.watchtower, account }, issued);
     const good = (d.verifyRead ?? signedBy)(held?.owner ?? NOBODY, msg, sig);
-    const replayKey = `${account.toBase58()}:${issued}`; // one read per issued second per account, however the signature is written
-    const used = (usedReads.get(replayKey) ?? 0) > now;
+    const markKey = account.toBase58();
+    const last = lastRead.get(markKey);
+    // Strictly later than the account's last accepted read, however the signature is written.
+    const used = last !== undefined && issued <= last;
     if (!held || !good || used) return refuse(401, "auth");
-    const cacheCap = d.config.limiterKeys ?? MAX_LIMITER_KEYS;
-    if (usedReads.size >= cacheCap) for (const [k, v] of usedReads) if (v <= now) usedReads.delete(k);
-    // Full of live entries: refuse rather than push one out, which would let its signature be replayed.
-    if (usedReads.size >= cacheCap) return refuse(429, "rate");
-    usedReads.set(replayKey, issued + MESSAGE_MAX_AGE_SECS + 1);
+    lastRead.delete(markKey);
+    if (lastRead.size >= markCap) roomForMark(now);
+    lastRead.set(markKey, issued);
     return "owner";
   };
 
