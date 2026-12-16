@@ -3878,6 +3878,18 @@
               "`OPENING_NONE`, `OPENING_WINDOW` or `OPENING_CROSSED`."
             ],
             "type": "u8"
+          },
+          {
+            "name": "batch_step_lamports",
+            "docs": [
+              "Deposited SOL per limit step (index = step, `OPENING_NO_LIMIT_STEP` at the top)."
+            ],
+            "type": {
+              "array": [
+                "u64",
+                32
+              ]
+            }
           }
         ]
       }

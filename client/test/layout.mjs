@@ -30,7 +30,7 @@ if (fx.CURVE) {
   eq(c.creatorFeesLocked, 424242n, "curve creator_fees_locked");
   eq(c.openingStatus, 1, "curve opening_status"); eq(c.windowEndSlot, 4242n, "curve window_end_slot");
   // An account from before the opening fields keeps creator_fees_locked and reads as no window.
-  const preOpening = decodeCurve("c", bytes(fx.CURVE).subarray(0, bytes(fx.CURVE).length - 73));
+  const preOpening = decodeCurve("c", bytes(fx.CURVE).subarray(0, bytes(fx.CURVE).length - 73 - 8 * 32));
   eq(preOpening.creatorFeesLocked, 424242n, "pre-opening curve"); eq(preOpening.openingStatus, 0, "pre-opening status");
   // An account too short to hold creator_fees_locked (not resized) reads as 0.
   eq(decodeCurve("c", bytes(fx.CURVE).subarray(0, bytes(fx.CURVE).length - 81)).creatorFeesLocked, 0n, "short curve");

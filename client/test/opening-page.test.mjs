@@ -1,8 +1,11 @@
 // Launch page panel for an opening batch: the phases, the countdown and the numbers it shows.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CURVE_SUPPLY, ONE_TOKEN, OPENING_CROSSED, OPENING_NONE, OPENING_WINDOW, claimAmounts, openingCapTokens, quoteCross } from "../dist/openingquote.js";
-import { DEFAULT_WINDOW_SLOTS, LAUNCH_CAP_BPS, WINDOW_OPTIONS, countdown, multipleText, openingPanel, priceText, solText, tokenText } from "../dist/openingview.js";
+import {
+  CURVE_SUPPLY, ONE_TOKEN, OPENING_CROSSED, OPENING_LIMIT_STEPS, OPENING_NONE, OPENING_NO_LIMIT_STEP, OPENING_WINDOW, claimAmounts, claimAmountsAt, crossMarginal,
+  openingCapTokens, quoteCross, quoteCrossSteps, stepTotals,
+} from "../dist/openingquote.js";
+import { DEFAULT_WINDOW_SLOTS, LAUNCH_CAP_BPS, LIMIT_OPTIONS, WINDOW_OPTIONS, countdown, limitText, multipleText, openingPanel, priceText, solText, tokenText } from "../dist/openingview.js";
 
 const SOL = 1_000_000_000n;
 const curve = (over = {}) => ({
@@ -84,4 +87,38 @@ test("numbers read like the rest of the page", () => {
   assert.equal(tokenText(320_000_000n * ONE_TOKEN), "320,000,000");
   assert.equal(priceText(27_959_000n), "2.796e-8 SOL");
   assert.equal(multipleText(143n, 100n), "1.43x");
+});
+
+test("the limit choices run from no limit down to 1.015x, and a deposited wallet keeps its own", () => {
+  assert.equal(LIMIT_OPTIONS.length, OPENING_LIMIT_STEPS);
+  assert.deepEqual(LIMIT_OPTIONS[0], { step: OPENING_NO_LIMIT_STEP, label: "No limit" });
+  assert.deepEqual(LIMIT_OPTIONS.at(-1), { step: 0, label: "Up to 1.015x the launch price" });
+  assert.equal(limitText(3), "1.06x");
+  const steps = Array(OPENING_LIMIT_STEPS).fill(0n);
+  steps[OPENING_NO_LIMIT_STEP] = 3n * SOL;
+  const c = curve({ batchGrossLamports: 3n * SOL, batchDepositors: 2n, batchStepLamports: steps });
+  const picked = openingPanel(c, 1_100n, null, SOL, 0);
+  assert.deepEqual([picked.limitStep, picked.limitLocked], [0, false]);
+  assert.deepEqual([picked.preview.tokens, picked.preview.refund], [0n, SOL], "3 SOL with no limit already pass 1.015x");
+  const locked = openingPanel(c, 1_100n, { lamports: SOL, claimed: false, limitStep: 20 }, SOL, 0);
+  assert.deepEqual([locked.limitStep, locked.limitLocked], [20, true]);
+  assert.equal(locked.preview.refund, 0n);
+});
+
+test("after a cross with limits, the wallet's share follows its step", () => {
+  const steps = Array(OPENING_LIMIT_STEPS).fill(0n);
+  steps[OPENING_NO_LIMIT_STEP] = SOL;
+  steps[3] = 3n * SOL;
+  steps[0] = SOL;
+  const gross = 5n * SOL;
+  const base = curve({ batchStepLamports: steps });
+  const totals = stepTotals(gross, steps);
+  const { out, fees } = quoteCrossSteps(base, totals, base.batchCapTokens);
+  assert.equal(crossMarginal(totals, fees.grossIn).step, 3);
+  const c = curve({ openingStatus: OPENING_CROSSED, batchGrossLamports: gross, batchTokensOut: out, batchSpentLamports: fees.grossIn, batchStepLamports: steps });
+  const at = (limitStep) => openingPanel(c, 2_000n, { lamports: SOL, claimed: false, limitStep }, 0n).mine;
+  assert.deepEqual(at(OPENING_NO_LIMIT_STEP), { deposit: SOL, ...claimAmountsAt(SOL, OPENING_NO_LIMIT_STEP, totals, fees.grossIn, out) });
+  assert.equal(at(OPENING_NO_LIMIT_STEP).refund, 0n);
+  assert.ok(at(3).tokens > 0n && at(3).refund > 0n, "the marginal step fills in part");
+  assert.deepEqual([at(0).tokens, at(0).refund], [0n, SOL], "1.015x gets its SOL back");
 });

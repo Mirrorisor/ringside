@@ -36,7 +36,7 @@ const META = new PublicKey("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
 /** Mirrors ringside_launch::CREATOR_FEE_EARLY_BPS and CREATOR_FEE_FORFEIT_SECONDS. */
 const EARLY_BPS = 2_000n;
 const FORFEIT_SECONDS = 30 * 24 * 3600;
-const CURVE_LEN = 1284;
+const CURVE_LEN = 1540;
 const RPC_URL = process.env.ANCHOR_PROVIDER_URL ?? "https://api.devnet.solana.com";
 /** Hides the RPC URL (it can carry an API key in any form) and api-key params. */
 const redact = (s: string) =>
@@ -90,7 +90,7 @@ async function main() {
   await launch.methods.buy(new BN(buyLamports.toString()), new BN(1)).accountsPartial({ trader: payer.publicKey, ...trade,
     traderTokenAccount: getAssociatedTokenAddressSync(mint.publicKey, payer.publicKey) }).rpc();
   const info0 = (await connection.getAccountInfo(curve))!;
-  check(info0.data.length === CURVE_LEN, `curve account is ${CURVE_LEN} bytes (has creator_fees_locked and the opening fields: the programs are upgraded)`);
+  check(info0.data.length === CURVE_LEN, `curve account is ${CURVE_LEN} bytes (has creator_fees_locked, the opening fields and the limit-price steps: the programs are upgraded)`);
   const c0 = await launch.account.curve.fetch(curve);
   check(!c0.complete, `curve not complete (mint ${mint.publicKey.toBase58()})`);
 

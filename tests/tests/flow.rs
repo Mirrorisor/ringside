@@ -1208,11 +1208,12 @@ async fn resize_curve_grows_old_account_and_is_noop_on_new_one() {
     assert_eq!((acc.data.len(), acc.lamports), (full_len, lamports_new));
     assert_eq!(acc.data, data_new);
 
-    // Make it an old-size account, from before creator_fees_locked and the opening-window
-    // fields: those fields did not exist, so their bytes (the last TAIL of the serialized
-    // struct; strings are variable-length, so that is inside the slack) are zero, and the
-    // account is TAIL bytes short with rent for that size. Then resize it.
-    const TAIL: usize = 8 + 8 * 8 + 1;
+    // Make it an old-size account, from before creator_fees_locked, the opening-window
+    // fields and the limit-step totals: those fields did not exist, so their bytes (the
+    // last TAIL of the serialized struct; strings are variable-length, so that is inside
+    // the slack) are zero, and the account is TAIL bytes short with rent for that size.
+    // Then resize it.
+    const TAIL: usize = 8 + 8 * 8 + 1 + 8 * launch::OPENING_LIMIT_STEPS;
     let mut raw = l.env.ctx.banks_client.get_account(curve).await.unwrap().unwrap();
     let mut ser = Vec::new();
     before.try_serialize(&mut ser).unwrap();
@@ -1279,6 +1280,12 @@ fn deposit_open_ix(buyer: Pubkey, global: Pubkey, mint: Pubkey, lamports: u64) -
         .to_account_metas(None),
         data: launch::instruction::DepositOpen { lamports }.data(),
     }
+}
+
+fn deposit_open_limit_ix(buyer: Pubkey, global: Pubkey, mint: Pubkey, lamports: u64, limit_step: u8) -> Instruction {
+    let mut ix = deposit_open_ix(buyer, global, mint, lamports);
+    ix.data = launch::instruction::DepositOpenLimit { lamports, limit_step }.data();
+    ix
 }
 
 fn cross_open_ix(global: Pubkey, curve: Pubkey, fee_recipient: Pubkey, insurance_recipient: Pubkey) -> Instruction {
@@ -1545,6 +1552,112 @@ async fn opening_batch_lifecycle_pays_every_depositor_pro_rata() {
     assert!(refunds <= unspent && unspent - refunds < 4);
     let rent = l.env.ctx.banks_client.get_rent().await.unwrap().minimum_balance(8 + <launch::Curve as anchor_lang::Space>::INIT_SPACE);
     assert_eq!(l.env.lamports(curve).await, rent + d.real_sol + d.creator_fees_owed + d.creator_fees_locked + (unspent - refunds));
+}
+
+/// F-L2: the creator can't deposit into their own opening batch, so the dev buy is the only
+/// way in for the creator's wallet and stays under the 5% cap and the 7-day lock.
+#[tokio::test]
+async fn creator_cannot_deposit_into_own_opening_batch() {
+    let mut l = launch_with(150, 4_000, SOL / 2).await.unwrap();
+    let (curve, mint, global) = (l.curve, l.mint, l.global);
+    let creator = l.creator.insecure_clone();
+    l.env.fund(creator.pubkey(), 150 * SOL).await;
+    let before: launch::Curve = l.env.get(curve).await;
+    for ix in [
+        deposit_open_ix(creator.pubkey(), global, mint, 150 * SOL),
+        deposit_open_limit_ix(creator.pubkey(), global, mint, 150 * SOL, 0),
+    ] {
+        let e = l.env.send(&[ix], &[&creator]).await.unwrap_err();
+        assert_eq!(custom_error(e), launch_err(launch::LaunchError::CreatorCannotDeposit));
+    }
+    let after: launch::Curve = l.env.get(curve).await;
+    assert_eq!((after.batch_gross_lamports, after.batch_depositors), (before.batch_gross_lamports, before.batch_depositors));
+    // Anyone else still deposits.
+    let other = l.trader.insecure_clone();
+    l.env.send(&[deposit_open_ix(other.pubkey(), global, mint, SOL)], &[&other]).await.unwrap();
+}
+
+/// Limit prices (opening batch, part 12): the no-limit deposits fill in full, a deposit
+/// with a 1.06x limit fills only up to that average price, and one with a 1.015x limit,
+/// below what the deposits above it already pay, fills nothing and gets all its SOL back.
+#[tokio::test]
+async fn limit_prices_fill_from_the_top_and_hold_the_average_under_the_limit() {
+    let mut l = launch_with(150, 4_000, SOL).await.unwrap();
+    let (curve, mint, global) = (l.curve, l.mint, l.global);
+    let (fee_recipient, insurance) = (l.env.fee_recipient, l.env.insurance);
+    let keeper = l.env.ctx.payer.pubkey();
+    let (a, b, c) = (Keypair::new(), Keypair::new(), Keypair::new());
+    for k in [&a, &b, &c] {
+        l.env.fund(k.pubkey(), 5 * SOL).await;
+    }
+    const B_STEP: u8 = 3; // 1.06x the launch price
+    const C_STEP: u8 = 0; // 1.015x
+    assert_eq!((launch::opening_limit_bps(B_STEP), launch::opening_limit_bps(C_STEP)), (10_600, 10_150));
+
+    // No limit for a (plain deposit_open); b's limit set by its first deposit and kept.
+    l.env.send(&[deposit_open_ix(a.pubkey(), global, mint, SOL / 5)], &[&a]).await.unwrap();
+    let e = l.env.send(&[deposit_open_limit_ix(b.pubkey(), global, mint, 2 * SOL, 32)], &[&b]).await.unwrap_err();
+    assert_eq!(custom_error(e), launch_err(launch::LaunchError::BadOpeningLimit));
+    l.env.send(&[deposit_open_limit_ix(b.pubkey(), global, mint, 2 * SOL, B_STEP)], &[&b]).await.unwrap();
+    l.env.warp(1).await;
+    let e = l.env.send(&[deposit_open_limit_ix(b.pubkey(), global, mint, SOL, B_STEP + 1)], &[&b]).await.unwrap_err();
+    assert_eq!(custom_error(e), launch_err(launch::LaunchError::OpeningLimitChanged));
+    let e = l.env.send(&[deposit_open_ix(b.pubkey(), global, mint, SOL)], &[&b]).await.unwrap_err();
+    assert_eq!(custom_error(e), launch_err(launch::LaunchError::OpeningLimitChanged), "a plain deposit is the no-limit step");
+    l.env.send(&[deposit_open_limit_ix(b.pubkey(), global, mint, SOL, B_STEP)], &[&b]).await.unwrap();
+    l.env.send(&[deposit_open_limit_ix(c.pubkey(), global, mint, SOL, C_STEP)], &[&c]).await.unwrap();
+
+    let w: launch::Curve = l.env.get(curve).await;
+    let top = launch::OPENING_NO_LIMIT_STEP as usize;
+    assert_eq!(w.batch_step_lamports[top], SOL + SOL / 5, "the dev buy and a's deposit have no limit");
+    assert_eq!((w.batch_step_lamports[B_STEP as usize], w.batch_step_lamports[C_STEP as usize]), (3 * SOL, SOL));
+    assert_eq!((w.batch_gross_lamports, w.batch_depositors), (SOL + SOL / 5 + 4 * SOL, 4));
+    let (bd, _) = Pubkey::find_program_address(&[launch::SEED_OPENING_DEPOSIT, mint.as_ref(), b.pubkey().as_ref()], &launch::ID);
+    let b_dep: launch::OpeningDeposit = l.env.get(bd).await;
+    assert_eq!((b_dep.lamports, b_dep.limit_step), (3 * SOL, B_STEP));
+
+    l.env.warp(151).await;
+    l.env.send(&[cross_open_ix(global, curve, fee_recipient, insurance)], &[]).await.unwrap();
+    let x: launch::Curve = l.env.get(curve).await;
+    let g: launch::Global = l.env.get(global).await;
+    // The 1.06x limit binds before the cap: the cross spends exactly b's limit budget.
+    assert_eq!(x.batch_spent_lamports, w.limit_gross(B_STEP as usize, &g));
+    assert!(x.batch_tokens_out < x.batch_cap_tokens);
+    let (marginal, filled) = x.cross_marginal();
+    assert_eq!((marginal, filled), (B_STEP, x.batch_spent_lamports - (SOL + SOL / 5)));
+    assert!(filled > 0 && filled < 3 * SOL, "b fills in part");
+    // The batch's average curve price (net of fees) is at most 1.06x the launch price,
+    // to within one raw token of rounding.
+    let net = (x.virtual_sol - launch::INITIAL_VIRTUAL_SOL) as u128;
+    let lhs = net * launch::INITIAL_VIRTUAL_TOKENS as u128 * 10_000;
+    let rhs = launch::opening_limit_bps(B_STEP) as u128 * launch::INITIAL_VIRTUAL_SOL as u128 * (x.batch_tokens_out as u128 + 1);
+    assert!(lhs <= rhs, "average above the limit: {lhs} > {rhs}");
+
+    let ata = |k: &Pubkey| get_associated_token_address(k, &mint);
+    let mut paid = 0u64;
+    let mut refunds = 0u64;
+    for (who, lamports, step) in [(&a, SOL / 5, launch::OPENING_NO_LIMIT_STEP), (&b, 3 * SOL, B_STEP), (&c, SOL, C_STEP)] {
+        let before = l.env.lamports(who.pubkey()).await;
+        l.env.send(&[claim_open_ix(keeper, global, mint, who.pubkey(), ata(&who.pubkey()), fee_recipient, insurance)], &[]).await.unwrap();
+        let (t, r) = launch::claim_amounts_at(lamports, step, &x).unwrap();
+        assert_eq!(l.env.token_balance(ata(&who.pubkey())).await, t);
+        assert!(l.env.lamports(who.pubkey()).await >= before + r);
+        paid += t;
+        refunds += r;
+        match step {
+            B_STEP => assert!(t > 0 && r > 0 && r < lamports),
+            C_STEP => assert_eq!((t, r), (0, SOL), "below the marginal step: all SOL back"),
+            _ => assert_eq!(r, 0, "above the marginal step: filled in full"),
+        }
+    }
+    l.env.send(&[claim_open_dev_ix(keeper, global, mint, l.creator.pubkey(), fee_recipient, insurance)], &[]).await.unwrap();
+    let (dev_t, dev_r) = launch::claim_amounts(SOL, &x).unwrap();
+    assert_eq!(dev_r, 0, "the dev buy has no limit and fills in full");
+    paid += dev_t;
+    refunds += dev_r;
+    assert!(paid <= x.batch_tokens_out && x.batch_tokens_out - paid < 4);
+    let unspent = x.batch_gross_lamports - x.batch_spent_lamports;
+    assert!(refunds <= unspent && unspent - refunds < 4);
 }
 
 #[tokio::test]

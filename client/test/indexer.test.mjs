@@ -889,7 +889,7 @@ const lamports = (l) => l / 1e9;
 
 test("Ringside decoder: layouts match target/idl/ringside_launch.json and the program's DECIMALS", () => {
   const idl = JSON.parse(readFileSync(new URL("../../target/idl/ringside_launch.json", import.meta.url), "utf8"));
-  for (const name of ["create_token", "buy", "sell", "migrate", "deposit_open", "cross_open", "claim_open", "claim_open_dev"]) {
+  for (const name of ["create_token", "buy", "sell", "migrate", "deposit_open", "deposit_open_limit", "cross_open", "claim_open", "claim_open_dev"]) {
     const ix = idl.instructions.find((i) => i.name === name);
     assert.deepEqual([...RINGSIDE_LAUNCH_IX[name].discriminator], ix.discriminator, `${name} discriminator`);
     assert.deepEqual([...RINGSIDE_LAUNCH_IX[name].accounts], ix.accounts.map((a) => a.name), `${name} accounts`);
@@ -899,6 +899,7 @@ test("Ringside decoder: layouts match target/idl/ringside_launch.json and the pr
   assert.deepEqual(args("sell"), [["tokens_in", "u64"], ["min_sol_out", "u64"]]);
   assert.deepEqual(args("migrate"), []);
   assert.deepEqual(args("deposit_open"), [["lamports", "u64"]]);
+  assert.deepEqual(args("deposit_open_limit"), [["lamports", "u64"], ["limit_step", "u8"]]);
   for (const n of ["cross_open", "claim_open", "claim_open_dev"]) assert.deepEqual(args(n), [], n);
   assert.deepEqual(args("create_token"), [["args", { defined: { name: "CreateTokenArgs" } }]]);
   const cta = idl.types.find((t) => t.name === "CreateTokenArgs").type.fields.map((f) => [f.name, f.type]);
@@ -1105,6 +1106,21 @@ test("Ringside opening batch: a deposit is the SOL it moves (not the deposit acc
   const [b] = parseTransaction(bundler).trades;
   assert.deepEqual([b.wallet, b.kind], [RS.bundler, "deposit"]);
   close(b.quoteAmount, 0.1);
+});
+
+test("Ringside opening batch: a deposit with a limit price reads the same as a plain one", () => {
+  const [, sniper] = rsFixture("opening");
+  const tx = structuredClone(sniper);
+  const ix = tx.instructions.find((i) => i.programId === RINGSIDE_LAUNCH_PROGRAM);
+  const plain = decodeRingsideLaunchInstruction(ix.data).ix;
+  const data = Buffer.alloc(17);
+  Buffer.from(RINGSIDE_LAUNCH_IX.deposit_open_limit.discriminator).copy(data, 0);
+  data.writeBigUInt64LE(plain.lamports, 8);
+  data[16] = 5;
+  ix.data = data.toString("base64");
+  assert.deepEqual(decodeRingsideLaunchInstruction(ix.data).ix, { kind: "deposit_open", lamports: plain.lamports, limitStep: 5 });
+  assert.deepEqual(parseTransaction(tx).trades, parseTransaction(sniper).trades);
+  assert.equal(decodeRingsideLaunchInstruction(data.subarray(0, 16).toString("base64")), null, "no limit step: malformed");
 });
 
 test("Ringside opening batch: claims are the tokens each depositor got, to the depositor whoever sent them", () => {
