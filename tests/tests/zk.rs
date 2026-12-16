@@ -1007,6 +1007,30 @@ async fn late_claim_pays_p_minus_close_fee_minus_penalty() {
 }
 
 #[tokio::test]
+async fn forfeited_pending_close_claims_without_penalty_in_the_settle_window() {
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_win");
+    env.open_for_refresh().await;
+    // The owner asks to close; only afterwards does the range expire and the clock start.
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    env.warp(1).await;
+    env.advance_clock(86_400 + 1).await;
+    env.set_mark(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.observe_until(since + 300, TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.forfeit(1).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.forfeit_penalty_bps), (Status::Forfeited, 0));
+    assert_eq!(a.claim_window_secs, env.market().await.settle_window_secs);
+    env.warp(1).await;
+    env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
+    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC + p - 500_000, "close fee only, no penalty");
+    assert_eq!(env.market().await.insurance, 500_000);
+}
+
+#[tokio::test]
 async fn late_claim_penalty_is_bounded_by_the_payout() {
     let mut env = setup().await;
     let (p, proof) = settle_fixture("settle_loss_zero");

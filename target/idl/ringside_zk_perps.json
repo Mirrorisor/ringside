@@ -372,8 +372,10 @@
       "name": "forfeit",
       "docs": [
         "Permissionless forced close of an open or closing (`PendingClose`) position that stayed out of range (or expired) for `grace_slots`.",
-        "Same bookkeeping as `fill_close` at the current mark; the owner keeps the right to claim (with the",
-        "penalty) until the claim window ends. The keeper is paid `keeper_reward` (or what insurance holds)."
+        "Same bookkeeping as `fill_close` at the current mark, priced at the mark alone for every status (the launch fill rule does not",
+        "apply); the owner keeps the right to claim (with the penalty) until the claim window ends. A `PendingClose` position whose",
+        "out-of-range clock started after its close was requested is forfeited with no penalty and the settle window instead.",
+        "The keeper is paid `keeper_reward` (or what insurance holds)."
       ],
       "discriminator": [
         80,
