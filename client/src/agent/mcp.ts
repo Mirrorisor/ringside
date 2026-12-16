@@ -21,11 +21,13 @@ type Json = Record<string, any>;
 export interface Rpc { jsonrpc: "2.0"; id?: number | string | null; method?: string; params?: Json; result?: any; error?: { code: number; message: string } }
 
 /**
- * `price` is what `bundle` bundles cost in USDC base units (6 decimals); the confirmation shows it, and a buy without one is refused.
- * `buy` must throw a `BuyFailedError` only when it is certain nothing was paid; any other error (a timeout, an unconfirmed
- * transaction) counts as possibly paid and keeps the daily budget spent.
+ * Credits are the unit throughout: the tool's `credits` argument, the prompt, the daily limit and the guard file all count credits.
+ * `price(credits)` is what they cost in USDC base units (6 decimals); the confirmation shows it, and a buy without one is refused.
+ * `buy(credits, maxPrice)` must not charge more than `maxPrice` (the amount the user was shown): when the real charge would be higher it
+ * throws a `BuyFailedError` and pays nothing. It must throw a `BuyFailedError` only when it is certain nothing was paid; any other error
+ * (a timeout, an unconfirmed transaction) counts as possibly paid and keeps the daily budget spent. It resolves with the credits bought.
  */
-export interface CreditsPort { count(): number; buy?(bundle: number): Promise<number>; price?(bundle: number): bigint }
+export interface CreditsPort { count(): number; buy?(credits: number, maxPrice: bigint): Promise<number>; price?(credits: number): bigint }
 
 /** The purchase definitely did not happen (refused before any payment was sent). */
 export class BuyFailedError extends Error {}
@@ -36,15 +38,15 @@ export interface McpOptions {
   credits?: CreditsPort;
   /** True by default. When true, open and close need the user's yes through the client. */
   confirmEachTrade?: boolean;
-  /** Bundles buy_credits may buy per UTC day; on by default (10). */
-  maxBundlesPerDay?: number;
+  /** Credits buy_credits may buy per UTC day; on by default (1000). */
+  maxCreditsPerDay?: number;
   /** The kit's data folder: today's count is kept in `buy-guard.json` there, so a restart does not give the budget back. Without it the count lives in memory only. */
   dataDir?: string;
   /** Unix milliseconds, for tests. */
   now?: () => number;
 }
 
-export const DEFAULT_MAX_BUNDLES_PER_DAY = 10;
+export const DEFAULT_MAX_CREDITS_PER_DAY = 1000;
 
 const quoteSchema = {
   type: "object",
@@ -65,7 +67,7 @@ export const TOOLS = [
   { name: "settle", description: "Settle a closed or forfeited position to this key's USDC account.", inputSchema: accountSchema },
   { name: "positions", description: "This key's positions with side, size, range and whether the price is inside it.", inputSchema: { type: "object", properties: {} } },
   { name: "credits", description: "Unspent service credits on this machine.", inputSchema: { type: "object", properties: {} } },
-  { name: "buy_credits", description: "Buy one bundle of service credits with the kit's spend wallet.", inputSchema: { type: "object", properties: { bundle: { type: "integer", minimum: 1, maximum: 1000 } }, required: ["bundle"] } },
+  { name: "buy_credits", description: "Buy service credits with the kit's spend wallet. Asks the user first, showing the price.", inputSchema: { type: "object", properties: { credits: { type: "integer", minimum: 1, maximum: 1000 } }, required: ["credits"] } },
 ];
 
 /** USDC base units (6 decimals) as text, e.g. 2500000n -> "2.5". */
@@ -89,7 +91,7 @@ export class McpServer {
   private nextId = 1;
   private pending = new Map<number, (r: Rpc) => void>();
   private canAsk = false;
-  private memSpent = { day: -1, bundles: 0 };
+  private memSpent = { day: -1, credits: 0 };
   constructor(private o: McpOptions, private write: (msg: Rpc) => void) {}
 
   /** Asks the user through the client. Resolves true only on an explicit accept with confirm = true. */
@@ -109,20 +111,21 @@ export class McpServer {
 
   private get spendFile(): string | undefined { return this.o.dataDir ? join(this.o.dataDir, "buy-guard.json") : undefined; }
 
-  /** Bundles bought on `day`. A guard file that exists but cannot be read counts as the whole budget spent. */
+  /** Credits bought on `day`. A guard file that exists but cannot be understood counts as the whole budget spent. */
   private readSpent(day: number, limit: number): number {
-    let st: { day?: unknown; bundles?: unknown } = this.memSpent;
+    let st: { day?: unknown; credits?: unknown } = this.memSpent;
     const f = this.spendFile;
     if (f) {
       try { st = JSON.parse(readFileSync(f, "utf8")); }
-      catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") st = { day: -1, bundles: 0 }; else return limit; }
+      catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") st = { day: -1, credits: 0 }; else return limit; }
     }
+    if (!st || typeof st !== "object" || typeof st.day !== "number" || !Number.isInteger(st.day)) return limit;
     if (st.day !== day) return 0;
-    return Number.isInteger(st.bundles) && (st.bundles as number) >= 0 ? (st.bundles as number) : limit;
+    return typeof st.credits === "number" && Number.isInteger(st.credits) && st.credits >= 0 ? st.credits : limit;
   }
 
-  private writeSpent(day: number, bundles: number): void {
-    const st = { day, bundles: Math.max(0, bundles) };
+  private writeSpent(day: number, credits: number): void {
+    const st = { day, credits: Math.max(0, credits) };
     this.memSpent = st;
     const f = this.spendFile;
     if (!f) return;
@@ -155,24 +158,25 @@ export class McpServer {
       case "credits": return { credits: this.o.credits?.count() ?? 0 };
       case "buy_credits": {
         if (!this.o.credits?.buy) throw new Error("Buying credits is not set up in this kit.");
-        const b = Number(a.bundle);
-        if (!Number.isInteger(b) || b < 1 || b > 1000) throw new Error("bundle must be a whole number from 1 to 1000.");
-        const day = Math.floor((this.o.now ?? Date.now)() / 86_400_000), limit = this.o.maxBundlesPerDay ?? DEFAULT_MAX_BUNDLES_PER_DAY;
-        const over = (bought: number) => new Error(`The daily limit of ${limit} credit bundles would be passed (${bought} bought today).`);
-        if (this.readSpent(day, limit) + b > limit) throw over(this.readSpent(day, limit));
+        const n = Number(a.credits);
+        if (!Number.isInteger(n) || n < 1 || n > 1000) throw new Error("credits must be a whole number from 1 to 1000.");
+        const day = Math.floor((this.o.now ?? Date.now)() / 86_400_000), limit = this.o.maxCreditsPerDay ?? DEFAULT_MAX_CREDITS_PER_DAY;
+        const over = (bought: number) => new Error(`The daily limit of ${limit} credits would be passed (${bought} bought today).`);
+        if (this.readSpent(day, limit) + n > limit) throw over(this.readSpent(day, limit));
         if (!this.o.credits.price) throw new Error("Buying credits needs a price to show the user, and this kit has none.");
-        const cost = this.o.credits.price(b);
+        const cost = this.o.credits.price(n);
         // Always asked, whatever confirm-each-trade says.
-        if (!(await this.askUser(`Buy credits: allow the agent to spend ${usdc(cost)} USDC from the spend wallet on ${b} credit bundle${b === 1 ? "" : "s"}?`, true, "Allow this credit purchase")))
+        if (!(await this.askUser(`Buy credits: allow the agent to spend up to ${usdc(cost)} USDC from the spend wallet on ${n} credit${n === 1 ? "" : "s"}?`, true, "Allow this credit purchase")))
           throw new Error("The user did not allow this purchase.");
         // Reserve before buying so concurrent calls cannot pass the limit together. Nothing awaits between the check and the write.
         const bought = this.readSpent(day, limit);
-        if (bought + b > limit) throw over(bought);
-        this.writeSpent(day, bought + b);
-        try { return { bought: await this.o.credits.buy(b) }; }
+        if (bought + n > limit) throw over(bought);
+        this.writeSpent(day, bought + n);
+        try { return { bought: await this.o.credits.buy(n, cost) }; }
         catch (e) {
-          // Give the budget back only when the buy certainly did not happen; a possible payment stays counted.
-          if (e instanceof BuyFailedError) this.writeSpent(day, Math.max(0, this.readSpent(day, limit) - b));
+          // Give the budget back only when the buy certainly did not happen; a possible payment stays counted. A refund that cannot be
+          // written leaves the budget spent and must not replace the real error.
+          if (e instanceof BuyFailedError) { try { this.writeSpent(day, Math.max(0, this.readSpent(day, limit) - n)); } catch { /* stays counted */ } }
           throw e;
         }
       }

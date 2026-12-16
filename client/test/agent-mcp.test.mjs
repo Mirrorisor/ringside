@@ -73,7 +73,7 @@ test("errors reach the model as their first line only; bad arguments are refused
   const r = await call(s, "refresh", { account: "Acct1" });
   assert.equal(r.result.content[0].text, "This position is no longer open.");
   assert.match((await call(s, "quote", { ...q, side: "up" })).result.content[0].text, /long or short/);
-  assert.match((await call(s, "buy_credits", { bundle: 5 })).result.content[0].text, /not set up/);
+  assert.match((await call(s, "buy_credits", { credits: 5 })).result.content[0].text, /not set up/);
   assert.equal(JSON.parse((await call(s, "credits")).result.content[0].text).credits, 0);
 });
 
@@ -108,14 +108,14 @@ function buyer(opts = {}, capabilities = { elicitation: {} }) {
 test("OC-12: buy_credits asks the user for each buy and buys only on an accept", async () => {
   const { s, init, bought, answer } = buyer();
   await init();
-  const a = await answer(call(s, "buy_credits", { bundle: 3 }, 20));
-  assert.match(a.ask.params.message, /7\.5 USDC.*3 credit bundles/);
+  const a = await answer(call(s, "buy_credits", { credits: 3 }, 20));
+  assert.match(a.ask.params.message, /7\.5 USDC.*3 credits/);
   assert.match(a.ask.params.message, /^Buy credits/);
   assert.equal(a.ask.params.requestedSchema.properties.confirm.title, "Allow this credit purchase");
   assert.deepEqual(bought, [3]);
-  const d = await answer(call(s, "buy_credits", { bundle: 1 }, 21), "decline", undefined);
+  const d = await answer(call(s, "buy_credits", { credits: 1 }, 21), "decline", undefined);
   assert.match(d.r.result.content[0].text, /did not allow/);
-  const c = await answer(call(s, "buy_credits", { bundle: 1 }, 22), "accept", { confirm: false });
+  const c = await answer(call(s, "buy_credits", { credits: 1 }, 22), "accept", { confirm: false });
   assert.match(c.r.result.content[0].text, /did not allow/);
   assert.deepEqual(bought, [3], "no buy without an explicit accept");
 });
@@ -123,13 +123,13 @@ test("OC-12: buy_credits asks the user for each buy and buys only on an accept",
 test("OC-12: confirm-each-trade off does not switch off the buy confirmation, and a client that cannot ask cannot buy", async () => {
   const off = buyer({ confirmEachTrade: false });
   await off.init();
-  const p = call(off.s, "buy_credits", { bundle: 1 }, 30);
+  const p = call(off.s, "buy_credits", { credits: 1 }, 30);
   await new Promise((r) => setImmediate(r));
   assert.ok(off.out.some((m) => m.method === "elicitation/create"), "still asked");
   await off.answer(p);
   const no = buyer({}, {});
   await no.init();
-  const r = await call(no.s, "buy_credits", { bundle: 1 }, 31);
+  const r = await call(no.s, "buy_credits", { credits: 1 }, 31);
   assert.equal(r.result.isError, true);
   assert.match(r.result.content[0].text, /cannot ask the user/);
   assert.deepEqual(no.bought, []);
@@ -139,29 +139,29 @@ test("OC-12: a daily spend guard is on by default and rolls over at the next UTC
   let now = Date.UTC(2026, 11, 16, 12);
   const { s, init, bought, answer, out } = buyer({ now: () => now });
   await init();
-  await answer(call(s, "buy_credits", { bundle: 6 }, 40));
-  await answer(call(s, "buy_credits", { bundle: 4 }, 41));
-  assert.deepEqual(bought, [6, 4]);
+  await answer(call(s, "buy_credits", { credits: 600 }, 40));
+  await answer(call(s, "buy_credits", { credits: 400 }, 41));
+  assert.deepEqual(bought, [600, 400]);
   const asks = out.filter((m) => m.method === "elicitation/create").length;
-  const over = await call(s, "buy_credits", { bundle: 1 }, 42);
-  assert.match(over.result.content[0].text, /daily limit of 10/);
+  const over = await call(s, "buy_credits", { credits: 1 }, 42);
+  assert.match(over.result.content[0].text, /daily limit of 1000 credits/);
   assert.equal(out.filter((m) => m.method === "elicitation/create").length, asks, "refused before bothering the user");
   now += 86_400_000;
-  await answer(call(s, "buy_credits", { bundle: 1 }, 43));
-  assert.deepEqual(bought, [6, 4, 1]);
-  const small = buyer({ maxBundlesPerDay: 2 });
+  await answer(call(s, "buy_credits", { credits: 1 }, 43));
+  assert.deepEqual(bought, [600, 400, 1]);
+  const small = buyer({ maxCreditsPerDay: 2 });
   await small.init();
-  assert.match((await call(small.s, "buy_credits", { bundle: 3 }, 44)).result.content[0].text, /daily limit of 2/);
+  assert.match((await call(small.s, "buy_credits", { credits: 3 }, 44)).result.content[0].text, /daily limit of 2 credits/);
 });
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 test("round 1 (M9): there is no switch for the buy confirmation", async () => {
   const { s, init, bought, answer, out } = buyer({ confirmEachBuy: false, confirmEachTrade: false });
   await init();
-  const p = call(s, "buy_credits", { bundle: 1 }, 50);
+  const p = call(s, "buy_credits", { credits: 1 }, 50);
   await new Promise((r) => setImmediate(r));
   assert.equal(out.filter((m) => m.method === "elicitation/create").length, 1, "asked anyway");
   assert.deepEqual(bought, []);
@@ -172,11 +172,11 @@ test("round 1 (M9): there is no switch for the buy confirmation", async () => {
 test("round 1 (M8): a buy needs a price to show, and shows it", async () => {
   const t = session({ credits: { count: () => 0, buy: async () => 1 } }, { elicitation: {} });
   await t.init();
-  assert.match((await call(t.s, "buy_credits", { bundle: 1 }, 60)).result.content[0].text, /needs a price/);
+  assert.match((await call(t.s, "buy_credits", { credits: 1 }, 60)).result.content[0].text, /needs a price/);
   assert.equal(t.out.some((m) => m.method === "elicitation/create"), false);
   const b = buyer();
   await b.init();
-  const r = await b.answer(call(b.s, "buy_credits", { bundle: 1 }, 61));
+  const r = await b.answer(call(b.s, "buy_credits", { credits: 1 }, 61));
   assert.match(r.ask.params.message, /2\.5 USDC/);
 });
 
@@ -186,22 +186,22 @@ test("round 1 (M7): the day's count survives a restart, and a corrupt guard file
   try {
     const first = buyer({ dataDir: dir, now });
     await first.init();
-    await first.answer(call(first.s, "buy_credits", { bundle: 8 }, 70));
-    assert.deepEqual(JSON.parse(readFileSync(join(dir, "buy-guard.json"), "utf8")), { day: Math.floor(now() / 86_400_000), bundles: 8 });
+    await first.answer(call(first.s, "buy_credits", { credits: 800 }, 70));
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, "buy-guard.json"), "utf8")), { day: Math.floor(now() / 86_400_000), credits: 800 });
     const second = buyer({ dataDir: dir, now });
     await second.init();
-    assert.match((await call(second.s, "buy_credits", { bundle: 3 }, 71)).result.content[0].text, /daily limit of 10/);
+    assert.match((await call(second.s, "buy_credits", { credits: 300 }, 71)).result.content[0].text, /daily limit of 1000 credits/);
     assert.deepEqual(second.bought, []);
-    await second.answer(call(second.s, "buy_credits", { bundle: 2 }, 72));
-    assert.deepEqual(second.bought, [2]);
+    await second.answer(call(second.s, "buy_credits", { credits: 200 }, 72));
+    assert.deepEqual(second.bought, [200]);
     writeFileSync(join(dir, "buy-guard.json"), "{not json");
     const third = buyer({ dataDir: dir, now });
     await third.init();
-    assert.match((await call(third.s, "buy_credits", { bundle: 1 }, 73)).result.content[0].text, /daily limit/);
-    writeFileSync(join(dir, "buy-guard.json"), JSON.stringify({ day: Math.floor(now() / 86_400_000), bundles: -50 }));
+    assert.match((await call(third.s, "buy_credits", { credits: 1 }, 73)).result.content[0].text, /daily limit/);
+    writeFileSync(join(dir, "buy-guard.json"), JSON.stringify({ day: Math.floor(now() / 86_400_000), credits: -50 }));
     const neg = buyer({ dataDir: dir, now });
     await neg.init();
-    assert.match((await call(neg.s, "buy_credits", { bundle: 1 }, 74)).result.content[0].text, /daily limit/, "a negative count is not a bigger budget");
+    assert.match((await call(neg.s, "buy_credits", { credits: 1 }, 74)).result.content[0].text, /daily limit/, "a negative count is not a bigger budget");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -211,22 +211,74 @@ test("round 1 (M7): only a certain failure gives the budget back, and the count 
   const dir = mkdtempSync(join(tmpdir(), "mcp-guard-"));
   const now = () => Date.UTC(2026, 11, 16, 9);
   const day = Math.floor(now() / 86_400_000);
-  const count = () => JSON.parse(readFileSync(join(dir, "buy-guard.json"), "utf8")).bundles;
+  const count = () => JSON.parse(readFileSync(join(dir, "buy-guard.json"), "utf8")).credits;
   try {
     const sure = buyer({ dataDir: dir, now, buy: async () => { throw new BuyFailedError("refused before paying"); } });
     await sure.init();
-    const r = await sure.answer(call(sure.s, "buy_credits", { bundle: 4 }, 80));
+    const r = await sure.answer(call(sure.s, "buy_credits", { credits: 4 }, 80));
     assert.match(r.r.result.content[0].text, /refused before paying/);
     assert.equal(count(), 0, "refunded");
     const unsure = buyer({ dataDir: dir, now, buy: async () => { throw new Error("timed out waiting for confirmation"); } });
     await unsure.init();
-    await unsure.answer(call(unsure.s, "buy_credits", { bundle: 4 }, 81));
+    await unsure.answer(call(unsure.s, "buy_credits", { credits: 4 }, 81));
     assert.equal(count(), 4, "a possible payment stays spent");
     // The file is reset under the buy (say, by the user); a certain failure must not take the count below zero.
-    const reset = buyer({ dataDir: dir, now, buy: async () => { writeFileSync(join(dir, "buy-guard.json"), JSON.stringify({ day, bundles: 1 })); throw new BuyFailedError("no"); } });
+    const reset = buyer({ dataDir: dir, now, buy: async () => { writeFileSync(join(dir, "buy-guard.json"), JSON.stringify({ day, credits: 1 })); throw new BuyFailedError("no"); } });
     await reset.init();
-    await reset.answer(call(reset.s, "buy_credits", { bundle: 4 }, 82));
+    await reset.answer(call(reset.s, "buy_credits", { credits: 4 }, 82));
     assert.equal(count(), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("round 2 (minor 6): the price shown is the most the port may charge", async () => {
+  const seen = [];
+  const t = buyer({ buy: async () => 0 });
+  const port = t.s.o.credits;
+  const real = port.buy;
+  port.buy = async (n, max) => { seen.push([n, max]); return real(n, max); };
+  await t.init();
+  const r = await t.answer(call(t.s, "buy_credits", { credits: 3 }, 90));
+  assert.match(r.ask.params.message, /up to 7\.5 USDC/);
+  assert.deepEqual(seen, [[3, 7_500_000n]]);
+  // A port whose real charge is above what was shown refuses and pays nothing; the budget is given back.
+  const dir = mkdtempSync(join(tmpdir(), "mcp-guard-"));
+  try {
+    const dear = buyer({ dataDir: dir, now: () => Date.UTC(2026, 11, 16, 9) });
+    dear.s.o.credits.buy = async (n, max) => { if (9_000_000n > max) throw new BuyFailedError("the price went up to 9 USDC; nothing was paid"); return n; };
+    await dear.init();
+    const d = await dear.answer(call(dear.s, "buy_credits", { credits: 3 }, 91));
+    assert.match(d.r.result.content[0].text, /price went up/);
+    assert.equal(JSON.parse(readFileSync(join(dir, "buy-guard.json"), "utf8")).credits, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("round 2 (minor 6): a guard file whose day is not a number fails closed, and a failed refund does not hide the real error", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-guard-"));
+  const now = () => Date.UTC(2026, 11, 16, 9);
+  const day = Math.floor(now() / 86_400_000);
+  try {
+    for (const bad of [{ day: "today", credits: 0 }, { day: null, credits: 0 }, { credits: 0 }, { day: 1.5, credits: 0 }, [], null]) {
+      writeFileSync(join(dir, "buy-guard.json"), JSON.stringify(bad));
+      const t = buyer({ dataDir: dir, now });
+      await t.init();
+      assert.match((await call(t.s, "buy_credits", { credits: 1 }, 100)).result.content[0].text, /daily limit/, JSON.stringify(bad));
+    }
+    writeFileSync(join(dir, "buy-guard.json"), JSON.stringify({ day: day - 1, credits: 999 }));
+    const old = buyer({ dataDir: dir, now });
+    await old.init();
+    await old.answer(call(old.s, "buy_credits", { credits: 5 }, 101));
+    assert.deepEqual(old.bought, [5], "yesterday's count is simply a new day");
+    // The refund cannot be written (the guard path turns into a directory): the buy's own error still comes back.
+    writeFileSync(join(dir, "buy-guard.json"), JSON.stringify({ day, credits: 0 }));
+    const t = buyer({ dataDir: dir, now, buy: async () => { rmSync(join(dir, "buy-guard.json")); mkdirSync(join(dir, "buy-guard.json")); throw new BuyFailedError("refused before paying"); } });
+    await t.init();
+    const r = await t.answer(call(t.s, "buy_credits", { credits: 2 }, 102));
+    assert.equal(r.r.result.isError, true);
+    assert.match(r.r.result.content[0].text, /refused before paying/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
