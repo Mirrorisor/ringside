@@ -1554,6 +1554,29 @@ async fn opening_batch_lifecycle_pays_every_depositor_pro_rata() {
     assert_eq!(l.env.lamports(curve).await, rent + d.real_sol + d.creator_fees_owed + d.creator_fees_locked + (unspent - refunds));
 }
 
+/// F-L2: the creator can't deposit into their own opening batch, so the dev buy is the only
+/// way in for the creator's wallet and stays under the 5% cap and the 7-day lock.
+#[tokio::test]
+async fn creator_cannot_deposit_into_own_opening_batch() {
+    let mut l = launch_with(150, 4_000, SOL / 2).await.unwrap();
+    let (curve, mint, global) = (l.curve, l.mint, l.global);
+    let creator = l.creator.insecure_clone();
+    l.env.fund(creator.pubkey(), 150 * SOL).await;
+    let before: launch::Curve = l.env.get(curve).await;
+    for ix in [
+        deposit_open_ix(creator.pubkey(), global, mint, 150 * SOL),
+        deposit_open_limit_ix(creator.pubkey(), global, mint, 150 * SOL, 0),
+    ] {
+        let e = l.env.send(&[ix], &[&creator]).await.unwrap_err();
+        assert_eq!(custom_error(e), launch_err(launch::LaunchError::CreatorCannotDeposit));
+    }
+    let after: launch::Curve = l.env.get(curve).await;
+    assert_eq!((after.batch_gross_lamports, after.batch_depositors), (before.batch_gross_lamports, before.batch_depositors));
+    // Anyone else still deposits.
+    let other = l.trader.insecure_clone();
+    l.env.send(&[deposit_open_ix(other.pubkey(), global, mint, SOL)], &[&other]).await.unwrap();
+}
+
 /// Limit prices (opening batch, part 12): the no-limit deposits fill in full, a deposit
 /// with a 1.06x limit fills only up to that average price, and one with a 1.015x limit,
 /// below what the deposits above it already pay, fills nothing and gets all its SOL back.

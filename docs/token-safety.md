@@ -77,11 +77,11 @@ What the window protects against:
 * **The first buyers selling into the next ones at once.** Nobody holds tokens until the cross, and everyone in the batch gets them at the same moment and price.
 * **The batch selling the curve out by itself.** Its fill is capped at 40% of the curve supply (the program accepts 10% to 40%; the app always asks for 40%), and the SOL the cap leaves unspent goes back to the depositors.
 * **Paying more than you meant to.** A deposit can set a limit price (1.015x to 1.48x the launch price). If a big batch would push the average past it, the deposit fills only in part or not at all, and the rest comes back as SOL.
-* **The creator's dev buy.** It is a deposit at the batch price, held to the same 5% bound as a direct dev buy, and locked for 7 days from its claim.
+* **The creator's dev buy.** It is a deposit at the batch price, held to the same 5% bound as a direct dev buy, and locked for 7 days from its claim. The creator's wallet can't make any other deposit into its own batch, so it has no way round that bound or lock from that wallet.
 
 What it does not protect against:
 
-* **One person with many wallets.** Deposits are not tied to people. Someone who deposits a large share of the batch, from one wallet or many, gets that share of the tokens. Top-holder concentration still counts the claimed tokens, and the same-funder (insider) check still counts a deposit as a buy.
+* **One person with many wallets.** Deposits are not tied to people, so the creator can still deposit from other wallets, with no bound and no lock. Someone who deposits a large share of the batch, from one wallet or many, gets that share of the tokens. Top-holder concentration still counts the claimed tokens, and the same-funder (insider) check still counts a deposit as a buy.
 * **Selling after the claim.** Depositors can sell as soon as they have claimed, and a dev's tokens are only locked for 7 days.
 * **Racing the cross.** The first market buys after the cross are an ordinary race. For a windowed launch the indexer starts its snipe clock at the first open-market trade.
 * **A thin batch.** If few people deposit, the batch price is close to the launch price and the opening is no fairer than without a window.
