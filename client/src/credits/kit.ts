@@ -255,6 +255,17 @@ export class CreditWallet {
     return this.complete(rec, f);
   }
 
+  /**
+   * Drops saved purchases (for one issuer, or all). Only for a purchase you know was never paid: a
+   * dropped purchase that did land cannot be recovered.
+   */
+  abandonPurchases(issuerUrl?: string): number {
+    const before = this.data.pendingBuys?.length ?? 0;
+    this.data.pendingBuys = (this.data.pendingBuys ?? []).filter((p) => issuerUrl !== undefined && p.issuerUrl !== issuerUrl);
+    this.save();
+    return before - this.data.pendingBuys.length;
+  }
+
   /** Purchases paid for but not yet delivered (an "unconfirmed" payment, a lost response, a crash). */
   pendingPurchases(): number {
     return this.data.pendingBuys?.length ?? 0;
@@ -262,8 +273,8 @@ export class CreditWallet {
 
   /**
    * Finishes a pending purchase by sending its stored payment again. The issuer answers with the same
-   * signatures once the payment lands. The purchase is dropped only on a definite refusal (the payment
-   * failed or never landed, or no payment was taken); anything else leaves it for the next call.
+   * signatures once the payment lands. The purchase is dropped only on proof that the payment failed or
+   * never landed (or a refusal before any payment); anything else leaves it for the next call.
    */
   private async complete(rec: PendingBuy, f: typeof fetch): Promise<number> {
     const done = () => {
@@ -283,9 +294,13 @@ export class CreditWallet {
     }
     const out = (await paid.json().catch(() => ({}))) as { month?: string; keyId?: string; blindSignatures?: string[]; error?: string; message?: string };
     if (paid.status !== 200) {
-      const definite = ["transaction_failed", "transaction_dropped", "quote_invalid", "invalid_payment", "bad_blinded", "bad_bundle", "key_rotated"].includes(out.error ?? "");
+      // Forget a purchase only on chain-backed proof that the payment will never land, or on a refusal that
+      // happens before any payment is taken. quote_invalid, key_rotated and the like say nothing about
+      // whether a payment landed, so the purchase stays: the issuer serves a claimed payment regardless.
+      const definite = ["transaction_failed", "transaction_dropped", "bad_blinded", "bad_bundle"].includes(out.error ?? "");
       if (definite) done();
-      throw new Error(`buy refused: ${out.error ?? paid.status} ${out.message ?? ""}${definite ? "" : " (the purchase is saved and will be retried on the next buy)"}`.trim());
+      const age = Math.round((this.now() - rec.startedAt) / 60_000);
+      throw new Error(`buy refused: ${out.error ?? paid.status} ${out.message ?? ""}${definite ? "" : ` (a purchase started ${age} min ago is saved and will be retried on the next buy; abandonPurchases() drops it if you are sure it was never paid)`}`.trim());
     }
     const pub = createPublicKey({ key: Buffer.from(rec.spki, "base64"), format: "der", type: "spki" });
     if (out.month !== rec.month || out.keyId !== rec.keyId || out.blindSignatures?.length !== rec.bundle) throw new Error("the issuer's answer does not match the bundle");

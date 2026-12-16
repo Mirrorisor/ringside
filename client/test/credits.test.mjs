@@ -613,3 +613,189 @@ test("OC-10 I5: a purchase whose payment is proven dropped is forgotten, so a ne
     void nowIssuer;
   } finally { m.server.close(); }
 });
+
+// --- Fix round 2 (reviewer PoCs R1-R5 as tests) ---
+const DEC31 = Date.parse("2026-12-31T23:59:00Z");
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function world({ status = { v: null }, settlerWrap, issuerOpts = {}, finalizedBlockhashValid = true, confirm = { timeoutMs: 30, pollMs: 5 }, bundles = { 3: 30_000n } } = {}) {
+  const feePayer = await generateKeyPairSigner();
+  const treasury = (await generateKeyPairSigner()).address;
+  const treasuryUsdc = await associatedTokenAddress(treasury, DEVNET_USDC);
+  const balance = 1_000_000_000n;
+  const chain = { finalizedHeight: 1_000n };
+  const rpc = {
+    getBalance: () => ({ send: async () => ({ value: balance }) }),
+    getFeeForMessage: () => ({ send: async () => ({ value: 5_000n }) }),
+    simulateTransaction: () => ({ send: async () => ({ value: { err: null, accounts: [{ lamports: balance - 5_000n }], logs: [] } }) }),
+    sendTransaction: () => ({ send: async () => "PaySig1" }),
+    isBlockhashValid: (_h, c) => ({ send: async () => ({ value: c?.commitment === "finalized" ? finalizedBlockhashValid : true }) }),
+    getLatestBlockhash: () => ({ send: async () => ({ value: { blockhash: "x", lastValidBlockHeight: 1_150n } }) }),
+    getBlockHeight: () => ({ send: async () => chain.finalizedHeight }),
+    getSignatureStatuses: () => ({ send: async () => ({ value: [status.v ? { err: null, confirmationStatus: status.v } : null] }) }),
+  };
+  const facilitator = new Facilitator(rpc, feePayer, {
+    config: { network: X402_NETWORKS.devnet, usdcMint: DEVNET_USDC, usdcDecimals: 6, treasury, treasuryUsdc },
+    spent: new MemorySpent(), budget: new MemoryBudget(), confirm, log: () => {},
+  });
+  const keys = new KeyStore(tmp());
+  const clock = { t: DEC31 };
+  const settler = settlerWrap ? settlerWrap(facilitator) : facilitator;
+  const config = { cluster: "devnet", bundles, usdcMint: DEVNET_USDC, treasury, feePayer: feePayer.address, quoteSecret: "s".repeat(32), quoteTtlSeconds: 120, resourceUrl: "https://x.invalid/credits/buy" };
+  const issuer = new Issuer(config, keys, settler, { now: () => clock.t, log: () => {}, store: new MemoryPending(), ...issuerOpts });
+  keys.getOrCreate("2026-12");
+  keys.getOrCreate("2027-01");
+  const pinned = new PinnedKeys("devnet", keys.published("devnet", Date.parse("2027-01-01T00:01:00Z")).keys.map((k) => pinEntry("devnet", k)));
+  const server = createIssuerServer(issuer);
+  await new Promise((r) => server.listen(0, r));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const agent = await generateKeyPairSigner();
+  let payments = 0;
+  const pay = (req) => { payments++; return buildExactPayment(req, agent, { blockhash: "EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k", lastValidBlockHeight: 100n }); };
+  const wallet = new CreditWallet(join(tmp(), "w.json"), "devnet", { now: () => clock.t, pinned });
+  const buy = () => wallet.buy({ issuerUrl: url, bundle: 3, maxPrice: 50_000n, pay });
+  return { issuer, keys, config, url, server, pay, wallet, buy, clock, status, chain, payments: () => payments, pinned };
+}
+
+test("OC-10 I-A (R1): a retry across a month boundary collects the landed purchase", async () => {
+  const w = await world();
+  try {
+    await assert.rejects(w.buy(), /unconfirmed/);
+    assert.equal(w.wallet.pendingPurchases(), 1);
+    w.status.v = "confirmed";
+    w.clock.t = Date.parse("2027-01-01T00:01:00Z");
+    assert.equal(await w.buy(), 3);
+    assert.equal(w.wallet.pendingPurchases(), 0);
+    assert.equal(w.payments(), 1);
+    // The credits are December's, spendable against December's pinned key.
+    const service = new CreditVerifier("devnet", new MemorySpent(), () => w.clock.t, w.pinned);
+    service.load(w.keys.published("devnet", w.clock.t));
+    assert.equal((await service.spend(w.wallet.take())).ok, true);
+  } finally { w.server.close(); }
+});
+
+test("OC-10 I-A (R2): claims outlive the facilitator's 7-day record; a price change or expired quote does not strand a paid retry", async () => {
+  const ttls = [];
+  const store = new MemoryPending();
+  const spy = { add: (k, v, t) => (ttls.push(t), store.add(k, v, t)), put: (k, v, t) => (ttls.push(t), store.put(k, v, t)), get: (k) => store.get(k), del: (k) => store.del(k) };
+  const w = await world({ issuerOpts: { store: spy } });
+  try {
+    await assert.rejects(w.buy(), /unconfirmed/);
+    assert.ok(ttls.length > 0 && ttls.every((t) => t >= 7 * 86_400), "claim ttl is at least 7 days");
+    w.status.v = "confirmed";
+    w.config.bundles[3] = 60_000n; // the price changed in the meantime
+    w.clock.t += 3 * 86_400_000; // three days later, long past the quote
+    assert.equal(await w.buy(), 3);
+  } finally { w.server.close(); }
+});
+
+test("OC-10 I-A: the kit keeps a purchase on key_rotated and quote_invalid, and drops it only on proof", async () => {
+  const w = await world();
+  try {
+    await assert.rejects(w.buy(), /unconfirmed/);
+    for (const [error, keeps] of [["key_rotated", true], ["quote_invalid", true], ["nonce_spent", true], ["invalid_payment", true], ["transaction_dropped", false]]) {
+      const f = async (url, init) => (init?.headers?.["payment-signature"] ? new Response(JSON.stringify({ error, message: "x" }), { status: 402 }) : fetch(url, init));
+      await assert.rejects(w.wallet.buy({ issuerUrl: w.url, bundle: 3, maxPrice: 50_000n, pay: w.pay, fetchImpl: f }), new RegExp(error));
+      assert.equal(w.wallet.pendingPurchases(), keeps ? 1 : 0, error);
+    }
+  } finally { w.server.close(); }
+});
+
+test("OC-10 m4: a stuck purchase can be abandoned on purpose, and the error says how long it has been waiting", async () => {
+  const w = await world();
+  try {
+    await assert.rejects(w.buy(), /unconfirmed/);
+    w.clock.t += 600_000;
+    await assert.rejects(w.buy(), /started 10 min ago.*abandonPurchases/);
+    assert.equal(w.wallet.abandonPurchases("https://other.example"), 0);
+    assert.equal(w.wallet.abandonPurchases(w.url), 1);
+    assert.equal(w.wallet.pendingPurchases(), 0);
+  } finally { w.server.close(); }
+});
+
+test("OC-10 I-B (R3): the facilitator's answer is lost on the way to the issuer; the next retry collects", async () => {
+  let lose = true;
+  const w = await world({
+    status: { v: "confirmed" },
+    settlerWrap: (f) => ({ settle: async (p, r) => { const out = await f.settle(p, r); if (lose) { lose = false; throw new Error("socket hang up"); } return out; } }),
+  });
+  try {
+    await assert.rejects(w.buy(), /facilitator_unavailable/);
+    assert.equal(w.wallet.pendingPurchases(), 1);
+    assert.equal(await w.buy(), 3);
+    assert.equal(w.wallet.pendingPurchases(), 0);
+    assert.equal(w.payments(), 1);
+  } finally { w.server.close(); }
+});
+
+test("OC-10 I-B: a restart after the issuer saved the result still returns the saved result, even if the facilitator forgot", async () => {
+  const w = await world({ status: { v: "confirmed" } });
+  try {
+    const store = new MemoryPending();
+    const a = new Issuer(w.config, w.keys, w.issuer.settler, { now: () => w.clock.t, log: () => {}, store });
+    const sell = a.sellingKey();
+    const keyId = keyIdOf(sell.pub).toString("base64url");
+    const body = { bundle: 3, keyId, blinded: Array.from({ length: 3 }, () => blind(sell.pub, randomBytes(64)).blinded.toString("base64")) };
+    const q = await a.buy(body);
+    const p = await w.pay(q.paymentRequired.accepts[0]);
+    const first = await a.buy(body, p);
+    assert.equal(first.status, 200);
+    const forgetful = { settle: async (_p, r) => ({ success: false, errorReason: "nonce_spent", errorMessage: "forgotten", transaction: "", network: r.network }) };
+    const b = new Issuer(w.config, w.keys, forgetful, { now: () => w.clock.t, log: () => {}, store });
+    const again = await b.buy(body, p);
+    assert.equal(again.status, 200);
+    assert.deepEqual(again.body, first.body);
+  } finally { w.server.close(); }
+});
+
+test("OC-11 m1 (R4): requests on a claimed nonce with another batch still count against the unpaid cap", async () => {
+  const w = await world({ status: { v: "confirmed" }, issuerOpts: { unpaid: { max: 3, windowMs: 600_000 } } });
+  try {
+    const sell = w.issuer.sellingKey();
+    const keyId = keyIdOf(sell.pub).toString("base64url");
+    const batch = () => ({ bundle: 3, keyId, blinded: Array.from({ length: 3 }, () => blind(sell.pub, randomBytes(64)).blinded.toString("base64")) });
+    const body = batch();
+    const q = await w.issuer.buy(body, undefined, { ip: "1.2.3.4" });
+    const p = await w.pay(q.paymentRequired.accepts[0]);
+    assert.equal((await w.issuer.buy(body, p, { ip: "1.2.3.4" })).status, 200);
+    const codes = new Set();
+    for (let i = 0; i < 10; i++) codes.add((await w.issuer.buy(batch(), p, { ip: "1.2.3.4" })).status);
+    assert.ok(codes.has(429), "the cap bites");
+    // The rightful buyer's retry of the same batch is never counted.
+    for (let i = 0; i < 10; i++) assert.equal((await w.issuer.buy(body, p, { ip: "5.6.7.8" })).status, 200);
+  } finally { w.server.close(); }
+});
+
+test("OC-10 I-C (R5): a retry while the first settle is in flight is never called a drop, and the first still delivers", async () => {
+  const w = await world({ finalizedBlockhashValid: false, confirm: { timeoutMs: 400, pollMs: 5 } });
+  try {
+    w.chain.finalizedHeight = 5_000n; // past the bound: only the in-flight guard protects the nonce
+    const sell = w.issuer.sellingKey();
+    const keyId = keyIdOf(sell.pub).toString("base64url");
+    const body = { bundle: 3, keyId, blinded: Array.from({ length: 3 }, () => blind(sell.pub, randomBytes(64)).blinded.toString("base64")) };
+    const q = await w.issuer.buy(body);
+    const p = await w.pay(q.paymentRequired.accepts[0]);
+    const first = w.issuer.buy(body, p);
+    await sleepMs(30);
+    const retry = await w.issuer.buy(body, p);
+    assert.equal(retry.body.error, "unconfirmed");
+    w.status.v = "confirmed";
+    assert.equal((await first).status, 200);
+    assert.equal((await w.issuer.buy(body, p)).status, 200);
+  } finally { w.server.close(); }
+});
+
+test("OC-10 I-C: a drop is proven by block height, so the kit forgets only then", async () => {
+  const w = await world();
+  try {
+    await assert.rejects(w.buy(), /unconfirmed/);
+    w.chain.finalizedHeight = 1_100n; // still inside the validity window
+    await assert.rejects(w.buy(), /unconfirmed/);
+    assert.equal(w.wallet.pendingPurchases(), 1);
+    w.chain.finalizedHeight = 1_151n;
+    await assert.rejects(w.buy(), /transaction_dropped/);
+    assert.equal(w.wallet.pendingPurchases(), 0);
+    w.status.v = "confirmed";
+    assert.equal(await w.buy(), 3, "a new purchase can start after a proven drop");
+  } finally { w.server.close(); }
+});

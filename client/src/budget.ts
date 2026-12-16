@@ -328,8 +328,12 @@ export class MemoryPending implements PendingStore {
     this.m.set(key, { v: value, until: Date.now() + Math.max(1, ttlSeconds) * 1000 });
   }
   async add(key: string, value: string, ttlSeconds: number) {
-    if ((await this.get(key)) !== null) return false;
-    await this.put(key, value, ttlSeconds);
+    // Check and set in one synchronous step: two adds in the same tick cannot both win.
+    const e = this.m.get(key);
+    if (e && e.until > Date.now()) return false;
+    this.sweep(Date.now());
+    this.m.delete(key);
+    this.m.set(key, { v: value, until: Date.now() + Math.max(1, ttlSeconds) * 1000 });
     return true;
   }
   async get(key: string) {
