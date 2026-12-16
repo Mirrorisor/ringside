@@ -108,3 +108,27 @@ test("without paid reads, over the limit is still a plain 429", async () => {
     assert.equal(r.headers.get("payment-required"), null);
   } finally { server.close(); }
 });
+
+test("OC-10: an unconfirmed settle offers no new quote, and the same payment is served once it confirms", async () => {
+  let confirmed = false, served = 0;
+  const st = { async settle(payload, req) {
+    if (!confirmed) return { success: false, errorReason: "unconfirmed", errorMessage: "wait", transaction: "Sig", network: req.network };
+    if (served++) return { success: false, errorReason: "nonce_spent", errorMessage: "spent", transaction: "", network: req.network };
+    return { success: true, payer: "P", transaction: "Sig", network: req.network, amount: "1000" };
+  } };
+  const { server, base } = await serve(new PaidReads(cfg, st));
+  try {
+    await fetch(`${base}/agent/markets`); // the free call
+    const q = await fetch(`${base}/agent/markets`);
+    const required = dec(q.headers.get("payment-required"));
+    const header = enc({ x402Version: 2, accepted: required.accepts[0], payload: { transaction: "AAAA" } });
+    const first = await fetch(`${base}/agent/markets/1`, { headers: { "payment-signature": header } });
+    assert.equal(first.status, 402);
+    assert.equal((await first.json()).error, "unconfirmed");
+    assert.equal(first.headers.get("payment-required"), null);
+    confirmed = true;
+    assert.equal((await fetch(`${base}/agent/markets/1`, { headers: { "payment-signature": header } })).status, 200);
+    // A replay of the delivered payment is not served again.
+    assert.equal((await fetch(`${base}/agent/markets/1`, { headers: { "payment-signature": header } })).status, 402);
+  } finally { server.close(); }
+});

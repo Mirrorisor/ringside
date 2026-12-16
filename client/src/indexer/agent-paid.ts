@@ -39,7 +39,7 @@ export const DEVNET_READ_PRICE = 1_000n;
 
 export type PaidResult =
   | { ok: true; paymentResponse: SettleResponse }
-  | { ok: false; status: 402; body: { error: string; message: string }; paymentRequired: PaymentRequiredBody }
+  | { ok: false; status: 402; body: { error: string; message: string }; paymentRequired?: PaymentRequiredBody }
   | { ok: false; status: 400 | 503; body: { error: string; message: string } };
 
 export const b64json = (v: unknown) => Buffer.from(JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x))).toString("base64");
@@ -131,6 +131,8 @@ export class PaidReads {
       return { ok: false, status: 503, body: { error: "facilitator_unavailable", message: "Payments are unavailable. Retry after the limit resets." } };
     }
     if (!settled.success) {
+      // Unconfirmed: the payment may still land. Offer no new quote; the agent retries the same payment.
+      if (settled.errorReason === "unconfirmed") return { ok: false, status: 402, body: { error: "unconfirmed", message: "The payment is not confirmed yet. Retry the same request with the same payment." } };
       return { ok: false, status: 402, body: { error: settled.errorReason, message: settled.errorMessage }, paymentRequired: this.paymentRequired(path, settled.errorReason) };
     }
     return { ok: true, paymentResponse: settled };
