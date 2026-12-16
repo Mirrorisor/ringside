@@ -78,8 +78,12 @@ services:
       dockerfile: deploy/Dockerfile
       target: zk-keeper
     image: ringside-zk-keeper:local
+    # zk.env is shared with zk-faucet; zk-keeper.env holds the keeper-only keys (PYTH_API_KEY, JUPITER_API_KEY) and is read by this service ONLY.
+    # It is optional: without it the keeper starts as before (keys left in zk.env still work, they are just also visible to zk-faucet).
     env_file:
       - path: zk.env
+        required: false
+      - path: zk-keeper.env
         required: false
     # One pass every ZK_INTERVAL_SECS (default 10): ONE program scan for every market, then fills/forfeits/sweeps, and one batched set_mark transaction.
     # ZK_MARKET_SOURCES (e.g. 1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<mint>,5:pyth:<feed id>) lists the markets and their price sources. An older zk.env that only has
@@ -110,6 +114,12 @@ services:
     env_file:
       - path: zk.env
         required: false
+    # Only Caddy may set X-Forwarded-For: the faucet trusts that header from the peer(s) named here (the compose service name is resolved at start-up and
+    # every minute) and uses the socket address from anyone else, so another container on the network cannot spoof client IPs. Unset = socket address only.
+    environment:
+      FAUCET_TRUSTED_PROXY: caddy
+    depends_on:
+      - caddy
     # It reads the market list (ZK_MARKET_SOURCES, or ZK_MARKET) only to find the USDC mint (unless ZK_FAUCET_MINT is set) and to check market authorities.
     command:
       - sh

@@ -52,7 +52,7 @@ import {
   type KeyPairSigner,
   type Transaction,
 } from "@solana/kit";
-import { FileBudget, MemoryBudget, RedisBudget, RespClient, type BudgetStore } from "./budget.js";
+import { FileBudget, MemoryBudget, RedisBudget, RespClient, recordWithRetry, type BudgetStore } from "./budget.js";
 import { LAUNCH_PROGRAM, PERPS_PROGRAM } from "./graduation.js";
 import { hmacSessionAuth, type Authenticated, type Authenticator } from "./session.js";
 import {
@@ -501,10 +501,10 @@ export class Sponsor {
         signature = await rpcRetry(() => this.rpc.sendTransaction(wire as never, { encoding: "base64", preflightCommitment: "confirmed" }).send());
       } catch (e) {
         // The transaction may have reached a leader anyway: count the spend.
-        await this.budget.record(spendKeys, q.spent);
+        await recordWithRetry(this.budget, spendKeys, q.spent);
         throw e;
       }
-      await this.budget.record(spendKeys, q.spent);
+      await recordWithRetry(this.budget, spendKeys, q.spent);
       signature = signature ?? getSignatureFromTransaction(signed);
       const outcome = this.watch(signature, [...userBase, client, ...walletBase].map((k) => `f:${k}`));
       const out: Accepted = { ok: true, signature, spentLamports: q.spent };
@@ -529,7 +529,7 @@ export class Sponsor {
         const st = (await rpcRetry(() => this.rpc.getSignatureStatuses([signature] as never).send())).value[0];
         if (st?.err) {
           console.warn(`[sponsor] ${signature} failed on chain`);
-          await this.budget.record(failKeys, 0n);
+          await recordWithRetry(this.budget, failKeys, 0n);
           return "failed" as const;
         }
         if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return "confirmed" as const;

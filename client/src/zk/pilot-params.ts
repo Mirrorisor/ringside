@@ -75,7 +75,7 @@ export type MarketParams = {
 };
 
 /**
- * Memecoin tier (paper-sourced markets): lower leverage, a tighter band, a shorter grace, smaller tiers and fees, a 3,000 USDC notional cap.
+ * Memecoin tier (paper-sourced markets): lower leverage, a wider price band (2% vs 1%), a shorter grace, smaller tiers and fees, a 3,000 USDC notional cap.
  * Everything not listed is the SOL pilot's. At maint 10% and band 2%, the leverage the open circuit accepts per range width is 3.0 / 2.9 / 2.1 (long) and
  * 3.0 / 2.4 / 1.7 (short) for 15% / 25% / 40% (see `openLeverageCap` in math.ts; the same for every tier).
  */

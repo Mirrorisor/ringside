@@ -96,7 +96,7 @@ export interface SocialOptions {
    * ZK private-perps social features (src/social/zk.ts): PnL toggle, verified public positions, thesis posts. `fetchZkAccount` reads a ZkAccount (and
    * its market's mark) from chain; unset means the /zk routes do not exist (404).
    */
-  zk?: { fetchZkAccount: FetchZkAccount; /** reads a listed market's params and mark (GET /zk/markets); unset: markets are listed as unavailable */ fetchZkMarket?: FetchZkMarket; /** market account address -> coin label: the only markets accepted (ZK_MARKETS) */ markets: ReadonlyMap<string, string> };
+  zk?: { /** the ZK program and cluster named in the view-key text a wallet signs (OC-02) */ programId: string; cluster: "devnet" | "mainnet"; fetchZkAccount: FetchZkAccount; /** reads a listed market's params and mark (GET /zk/markets); unset: markets are listed as unavailable */ fetchZkMarket?: FetchZkMarket; /** market account address -> coin label: the only markets accepted (ZK_MARKETS) */ markets: ReadonlyMap<string, string> };
   /** Per-user limit on /zk writes (prefs, reveal, thesis). Default 30 per minute. */
   zkWriteRateLimit?: { windowMs: number; max: number } | false;
 }
@@ -125,9 +125,13 @@ function send(res: ServerResponse, status: number, body: unknown, headers: Recor
 }
 
 export function createSocialServer(opts: SocialOptions): Server {
-  const { store, domain } = opts;
+  const { store } = opts;
   if (Buffer.byteLength(opts.secret ?? "", "utf8") < MIN_SECRET_BYTES) throw new Error(`SESSION_SECRET must be at least ${MIN_SECRET_BYTES} bytes`);
-  if (!domain || /[\s/]/.test(domain)) throw new Error("SOCIAL_DOMAIN must be a bare domain such as app.example.com");
+  if (!opts.domain || /[\s/@?#\\]/.test(opts.domain)) throw new Error("SOCIAL_DOMAIN must be a bare domain such as app.example.com");
+  // The sign-in text names the host a browser reports (lower case, default port dropped): normalise the same way, so "App.Example.com:443" cannot lock the page out.
+  let domain: string;
+  try { domain = new URL("https://" + opts.domain).host.toLowerCase(); } catch { throw new Error("SOCIAL_DOMAIN must be a bare domain such as app.example.com"); }
+  if (!domain) throw new Error("SOCIAL_DOMAIN must be a bare domain such as app.example.com");
   const internalSecret = opts.internalSecret ?? "";
   if (internalSecret) {
     if (Buffer.byteLength(internalSecret, "utf8") < MIN_SECRET_BYTES) throw new Error(`SOCIAL_INTERNAL_SECRET must be at least ${MIN_SECRET_BYTES} bytes`);
@@ -156,7 +160,7 @@ export function createSocialServer(opts: SocialOptions): Server {
   const userRl = mk(opts.userRateLimit, { windowMs: 60_000, max: 120 });
   const paperWriteRl = mk(opts.paperWriteRateLimit, { windowMs: 60_000, max: 30 });
   const zkWriteRl = mk(opts.zkWriteRateLimit, { windowMs: 60_000, max: 30 });
-  const zk: ZkSocial | null = opts.zk ? createZkSocial({ store, fetchZkAccount: opts.zk.fetchZkAccount, fetchZkMarket: opts.zk.fetchZkMarket, markets: opts.zk.markets, now }) : null;
+  const zk: ZkSocial | null = opts.zk ? createZkSocial({ programId: opts.zk.programId, cluster: opts.zk.cluster, domain, store, fetchZkAccount: opts.zk.fetchZkAccount, fetchZkMarket: opts.zk.fetchZkMarket, markets: opts.zk.markets, now }) : null;
   const ipOf = (req: IncomingMessage) => {
     const xff = opts.trustProxy ? String(req.headers["x-forwarded-for"] ?? "").split(",").pop()!.trim() : "";
     return clientKey(xff || req.socket.remoteAddress || "unknown");

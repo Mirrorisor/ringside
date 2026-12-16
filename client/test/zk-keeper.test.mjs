@@ -132,7 +132,7 @@ test("usdToMarkQ64: round(usd * 2^64), rejects NaN / non-positive / non-finite /
 
 test("mark-bot: sets once, rate-limits to 20 s, skips unchanged and failed fetches, never sends zero/NaN", async () => {
   let t = 0, price = 150; const sent = []; let fail = false;
-  const bot = new MarkBot({
+  const bot = new MarkBot({ allowUnchecked: true,
     fetchUsd: async () => { if (fail) throw new Error("down"); return price; },
     send: async (q) => { sent.push(q); }, nowMs: () => t,
   });
@@ -145,7 +145,7 @@ test("mark-bot: sets once, rate-limits to 20 s, skips unchanged and failed fetch
   price = 0; assert.equal(await bot.tick(), "fetch-failed");
   price = 152; assert.equal(await bot.tick(), "set"); assert.equal(sent.length, 3);
   // a failed send does not count as sent: retried next tick after the interval
-  t = 80_000; price = 153; const bot2 = new MarkBot({ fetchUsd: async () => price, send: async () => { throw new Error("rpc"); }, nowMs: () => t });
+  t = 80_000; price = 153; const bot2 = new MarkBot({ allowUnchecked: true, fetchUsd: async () => price, send: async () => { throw new Error("rpc"); }, nowMs: () => t });
   assert.equal(await bot2.tick(), "send-failed");
 });
 
@@ -200,7 +200,7 @@ import { MultiMarkBot, chunkIxsBySize, groupAccountsByMarket, resolveSources } f
 
 const signerKey = Keypair.generate().publicKey;
 const other = Keypair.generate().publicKey;
-const mk = (auth = signerKey) => ({ authority: auth });
+const mk = (auth = signerKey, priceSource = { kind: "authority" }) => ({ authority: auth, priceSource });
 const markets = (m) => new Map(Object.entries(m).map(([k, v]) => [Number(k), v]));
 const hlMap = (o = { SOL: 150, BTC: 60000, ETH: 3000 }) => async () => new Map(Object.entries(o));
 const paperRow = (o = {}) => ({ markQ64: (1000n * Q).toString(), decimals: 6, quoteAgeMs: 1000, tradable: false, ...o });
@@ -253,6 +253,22 @@ test("multi mark-bot: a market whose authority is not the signer is excluded and
   await b.tick(m);
   assert.deepEqual(flat(sent).map((x) => x[0]), [1, 1]);
   assert.equal(logs.filter((l) => l.includes("authority")).length, 1);
+});
+
+test("item 12: a market whose price source is not Authority is excluded and logged ONCE, even when the authority matches; the rest still post", async () => {
+  const { b, sent, logs, advance } = bot([[1, { kind: "hl", coin: "SOL" }], [2, { kind: "hl", coin: "BTC" }], [3, { kind: "hl", coin: "ETH" }]]);
+  const perps = { kind: "perps", key: Keypair.generate().publicKey };
+  const m = markets({ 1: mk(), 2: mk(signerKey, perps), 3: { authority: signerKey } }); // 3: price source unknown, so not trusted either
+  assert.deepEqual((await b.tick(m)).posted, [1]);
+  advance(45_000);
+  assert.deepEqual((await b.tick(m)).posted, [1]);
+  assert.deepEqual(flat(sent).map((x) => x[0]), [1, 1], "no set_mark is ever sent for the others");
+  assert.equal(logs.filter((l) => /market 2/.test(l) && /price source/.test(l)).length, 1, logs.join("|"));
+  assert.equal(logs.filter((l) => /market 3/.test(l) && /price source/.test(l)).length, 1);
+  // a market that fails both checks is logged for the authority (the first check) and not twice for the same market per reason
+  const both = bot([[1, { kind: "hl", coin: "SOL" }]]);
+  assert.deepEqual((await both.b.tick(markets({ 1: mk(other, perps) }))).posted, []);
+  assert.equal(both.logs.length, 1);
 });
 
 test("multi mark-bot: a market missing on chain is skipped; per-market rate limit, unchanged skip and heartbeat", async () => {
@@ -626,4 +642,250 @@ test("forEachLimited: starts items in order, never more than the limit at once, 
   const one = [];
   await forEachLimited([1, 2, 3], 0, async (i) => { one.push(i); }); // a limit below 1 still runs, one at a time
   assert.deepEqual(one, [1, 2, 3]);
+});
+
+// ---- OC-04: the bot steps toward a price that moved further than set_mark allows ---------------------------------------------------------
+import { clampMarkStep, MARK_MOVE_BPS_PER_SLOT, MARK_MOVE_BPS_CAP } from "../dist/zk/keeper.js";
+
+test("OC-04 clampMarkStep: free first mark; within the bound passes; beyond it steps to the bound, up or down, never to zero", () => {
+  const old = 1000n * Q;
+  assert.equal(MARK_MOVE_BPS_PER_SLOT, 100n); assert.equal(MARK_MOVE_BPS_CAP, 2000n);
+  assert.equal(clampMarkStep(5n * Q, undefined, 100), 5n * Q, "no on-chain state: send as is");
+  assert.equal(clampMarkStep(5n * Q, { markQ64: 0n, markSlot: 0 }, 100), 5n * Q, "first mark is free");
+  assert.equal(clampMarkStep(old * 1001n / 1000n, { markQ64: old, markSlot: 99 }, 100), old * 1001n / 1000n, "0.1% after 1 slot is inside the 1% bound");
+  // 1 slot elapsed: at most 1%
+  assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 99 }, 100), old + old / 100n);
+  assert.equal(clampMarkStep(old / 2n, { markQ64: old, markSlot: 99 }, 100), old - old / 100n);
+  // 10 slots: 10%; 1000 slots: the 20% cap
+  assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 90 }, 100), old + old / 10n);
+  assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 0 }, 1000), old + old / 5n);
+  assert.equal(clampMarkStep(1n, { markQ64: old, markSlot: 0 }, 1000), old - old / 5n);
+  // no slot has passed since the stored mark (or the clock is behind it): the program refuses any change, so nothing is posted; unchanged is fine
+  assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 100 }, 100), null);
+  assert.equal(clampMarkStep(old + 1n, { markQ64: old, markSlot: 500 }, 100), null);
+  assert.equal(clampMarkStep(old, { markQ64: old, markSlot: 500 }, 100), old);
+  assert.equal(clampMarkStep(old * 2n, { markQ64: old, markSlot: 100 }, undefined), old + old / 100n, "unknown slot: assume 1");
+  // a tiny mark is never frozen: one unit per elapsed slot at least (3 -> 4 and 3 -> 2, 5 -> 6), and the result is never zero
+  assert.equal(clampMarkStep(10n, { markQ64: 3n, markSlot: 0 }, 1), 4n);
+  assert.equal(clampMarkStep(1n, { markQ64: 3n, markSlot: 0 }, 1000), 2n);
+  assert.equal(clampMarkStep(10n, { markQ64: 5n, markSlot: 0 }, 1000), 6n);
+  assert.equal(clampMarkStep(1n, { markQ64: 1n, markSlot: 0 }, 1000), 1n);
+  assert.equal(clampMarkStep(9n, { markQ64: 3n, markSlot: 5 }, 5), null, "same slot: nothing, not even one unit");
+});
+
+test("OC-04 multi mark-bot: a price far from the on-chain mark is posted as a bounded step, and the next tick steps again until it arrives", async () => {
+  const { b, sent, advance } = bot([[1, { kind: "hl", coin: "SOL" }]]);
+  const onchain = { markQ64: 100n * Q, markSlot: 1_000 };
+  const m = () => markets({ 1: { ...mk(), ...onchain } });
+  // the real price is 150, 50% above: the first post is +20% (the per-update cap, 400 slots since the last mark)
+  await b.tick(m(), 1_400);
+  assert.deepEqual(flat(sent), [[1, 120n * Q]]);
+  Object.assign(onchain, { markQ64: 120n * Q, markSlot: 1_400 });
+  advance(25_000);
+  await b.tick(m(), 1_460);
+  assert.deepEqual(flat(sent).at(-1), [1, 144n * Q]);
+  Object.assign(onchain, { markQ64: 144n * Q, markSlot: 1_460 });
+  advance(25_000);
+  await b.tick(m(), 1_520);
+  assert.deepEqual(flat(sent).at(-1), [1, 150n * Q], "the last step lands on the price");
+  // in the slot of the stored mark nothing is posted
+  const same = bot([[1, { kind: "hl", coin: "SOL" }]]);
+  assert.deepEqual((await same.b.tick(markets({ 1: { ...mk(), markQ64: 100n * Q, markSlot: 2_000 } }), 2_000)).posted, []);
+  assert.equal(same.sent.length, 0);
+  // without chain state (or a slot) the bot behaves as before
+  const plain = bot([[1, { kind: "hl", coin: "SOL" }]]);
+  await plain.b.tick(markets({ 1: mk() }));
+  assert.deepEqual(flat(plain.sent), [[1, 150n * Q]]);
+});
+
+test("OC-04 mark-bot: with on-chain state the single-market bot also steps toward a far price", async () => {
+  const sent = [];
+  const bot1 = new MarkBot({ allowUnchecked: true, fetchUsd: async () => 150, send: async (q) => { sent.push(q); }, nowMs: () => 0, onchain: async () => ({ markQ64: 100n * Q, markSlot: 0, slot: 10 }) });
+  assert.equal(await bot1.tick(), "set");
+  assert.deepEqual(sent, [110n * Q]);
+  const sent2 = [];
+  const same = new MarkBot({ allowUnchecked: true, fetchUsd: async () => 150, send: async (q) => { sent2.push(q); }, nowMs: () => 0, onchain: async () => ({ markQ64: 100n * Q, markSlot: 10, slot: 10 }) });
+  assert.equal(await same.tick(), "unchanged");
+  assert.deepEqual(sent2, [], "same slot as the stored mark: nothing is posted");
+});
+
+// ---- OC-04: the mark-bot posts only when a second source agrees -----------------------------------------------------------------------
+const FEED_ID = "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d";
+const nowSecs = () => 1_000_000 / 1000; // the bot() clock starts at 1_000_000 ms
+function bot2(sources, o = {}) {
+  const sent = [], logs = [];
+  let t = 1_000_000;
+  const b = new MultiMarkBot({
+    sources: new Map(sources), signer: signerKey, hlMids: o.hl ?? hlMap(), paperMarkets: o.paper ?? (async () => new Map([[MINT, paperRow()]])),
+    pythPrices: o.pyth, jupPrices: o.jup,
+    send: async (marks) => { sent.push(marks); }, nowMs: () => t, log: (m) => logs.push(m),
+  });
+  return { b, sent, logs, advance: (ms) => { t += ms; } };
+}
+const pythOk = (usd, publishTime = nowSecs()) => async () => new Map([[FEED_ID, { usd, publishTime }]]);
+const hlPyth = [[1, { kind: "hl", coin: "SOL", check: { kind: "pyth", feedId: FEED_ID } }]];
+
+test("OC-04 check: agreeing sources post the PRIMARY price (hl checked by pyth, paper checked by jup)", async () => {
+  const { b, sent } = bot2([...hlPyth, [4, { kind: "paper", mint: MINT, check: { kind: "jup", mint: "J".repeat(44) } }]], { pyth: pythOk(151), jup: async () => new Map([["J".repeat(44), 148]]) });
+  const r = await b.tick(markets({ 1: mk(), 4: mk() }));
+  assert.deepEqual(r.posted, [1, 4]);
+  assert.deepEqual(flat(sent), [[1, usdToMarkQ64(150)], [4, usdToMarkQ64(150)]]);
+});
+
+test("OC-04 check: disagreement beyond the default (2% hl/pyth) does not post; just inside the limit does", async () => {
+  const hi = bot2(hlPyth, { pyth: pythOk(150 / 1.0201) }); // primary/check = 1.0201 > 1.02
+  assert.deepEqual((await hi.b.tick(markets({ 1: mk() }))).posted, []);
+  assert.equal(hi.sent.length, 0);
+  const lo = bot2(hlPyth, { pyth: pythOk(150 / 0.979) });
+  assert.deepEqual((await lo.b.tick(markets({ 1: mk() }))).posted, []);
+  const edge = bot2(hlPyth, { pyth: pythOk(150 / 1.0199) });
+  assert.deepEqual((await edge.b.tick(markets({ 1: mk() }))).posted, [1]);
+});
+
+test("OC-04 check: paper primary defaults to 5%, and `maxDevBps` overrides it", async () => {
+  const src = (extra) => [[4, { kind: "paper", mint: MINT, check: { kind: "hl", coin: "BTC" }, ...extra }]];
+  const hl = (btc) => async () => new Map([["SOL", 150], ["BTC", btc]]);
+  assert.deepEqual((await bot2(src(), { hl: hl(150 / 1.04) }).b.tick(markets({ 4: mk() }))).posted, [4], "4% is inside 5%");
+  assert.deepEqual((await bot2(src(), { hl: hl(150 / 1.06) }).b.tick(markets({ 4: mk() }))).posted, [], "6% is outside 5%");
+  assert.deepEqual((await bot2(src({ maxDevBps: 300 }), { hl: hl(150 / 1.04) }).b.tick(markets({ 4: mk() }))).posted, [], "4% is outside 3%");
+  assert.deepEqual((await bot2(src({ maxDevBps: 800 }), { hl: hl(150 / 1.07) }).b.tick(markets({ 4: mk() }))).posted, [4]);
+});
+
+test("OC-04 check: a missing, throwing, stale, future-dated or non-positive check source fails closed, and only that market is held", async () => {
+  const two = [...hlPyth, [2, { kind: "hl", coin: "BTC" }]];
+  const cases = {
+    "no check feed wired": undefined,
+    "throws": async () => { throw new Error("hermes down"); },
+    "feed absent": async () => new Map(),
+    "stale": pythOk(150, nowSecs() - 31),
+    "future": pythOk(150, nowSecs() + 60),
+    "zero": pythOk(0),
+    "NaN": pythOk(NaN),
+  };
+  for (const [name, pyth] of Object.entries(cases)) {
+    const { b, sent } = bot2(two, { pyth });
+    assert.deepEqual((await b.tick(markets({ 1: mk(), 2: mk() }))).posted, [2], name);
+    assert.deepEqual(flat(sent).map((x) => x[0]), [2], name);
+  }
+  const jupMiss = bot2([[4, { kind: "paper", mint: MINT, check: { kind: "jup", mint: "J".repeat(44) } }]], { jup: async () => new Map() });
+  assert.deepEqual((await jupMiss.b.tick(markets({ 4: mk() }))).posted, []);
+  const paperStale = bot2([[1, { kind: "hl", coin: "SOL", check: { kind: "paper", mint: MINT } }]], { paper: async () => new Map([[MINT, paperRow({ quoteAgeMs: 30_000 })]]) });
+  assert.deepEqual((await paperStale.b.tick(markets({ 1: mk() }))).posted, []);
+  const hlMissing = bot2([[4, { kind: "paper", mint: MINT, check: { kind: "hl", coin: "DOGE" } }]]);
+  assert.deepEqual((await hlMissing.b.tick(markets({ 4: mk() }))).posted, []);
+});
+
+test("OC-04 check: a paper check source agrees when the quotes match", async () => {
+  const m2 = Keypair.generate().publicKey.toBase58();
+  const { b } = bot2([[1, { kind: "paper", mint: MINT, check: { kind: "paper", mint: m2 } }]], { paper: async () => new Map([[MINT, paperRow()], [m2, paperRow({ markQ64: (1010n * Q).toString() })]]) });
+  assert.deepEqual((await b.tick(markets({ 1: mk() }))).posted, [1]);
+});
+
+test("OC-04 check: the heartbeat does NOT re-post an old value while the sources disagree, and posting resumes on agreement", async () => {
+  let checkUsd = 150;
+  let clock = 0; // the check's publish time follows the bot's clock
+  const live = bot2(hlPyth, { pyth: async () => new Map([[FEED_ID, { usd: checkUsd, publishTime: 1000 + clock / 1000 }]]) });
+  assert.deepEqual((await live.b.tick(markets({ 1: mk() }))).posted, [1]);
+  checkUsd = 100; // the sources now disagree
+  for (let i = 0; i < 5; i++) { live.advance(45_000); clock += 45_000; assert.deepEqual((await live.b.tick(markets({ 1: mk() }))).posted, [], `beat ${i}`); }
+  assert.equal(live.sent.length, 1, "nothing was re-posted past the heartbeat while they disagreed");
+  checkUsd = 150;
+  live.advance(1_000); clock += 1_000;
+  assert.deepEqual((await live.b.tick(markets({ 1: mk() }))).posted, [1], "back in agreement: the held value goes out again");
+});
+
+test("OC-04 check: ONE log line per market per state change, with only the two values and the deviation", async () => {
+  let checkUsd = 100, fail = false, clock = 0;
+  const { b, logs: all, advance } = bot2(hlPyth, { pyth: async () => { if (fail) throw new Error("hermes down"); return new Map([[FEED_ID, { usd: checkUsd, publishTime: 1000 + clock / 1000 }]]); } });
+  const logs = { get length() { return all.filter((l) => !/check feed/.test(l)).length; }, join: (x) => all.join(x), 0: null };
+  const step = async (ms = 21_000) => { advance(ms); clock += ms; await b.tick(markets({ 1: mk() })); };
+  await step(); await step(); await step();
+  assert.equal(logs.length, 1, logs.join("|"));
+  assert.match(all[0], /market 1/);
+  assert.match(all[0], /150/); assert.match(all[0], /100/); assert.match(all[0], /50(\.0+)?%/);
+  fail = true; await step(); await step();
+  assert.equal(logs.length, 2, logs.join("|"));
+  assert.match(all.filter((l) => !/check feed/.test(l))[1], /market 1.*check source.*unavailable/);
+  fail = false; checkUsd = 150; await step(); await step();
+  assert.equal(logs.length, 3, logs.join("|"));
+  assert.match(all.filter((l) => !/check feed/.test(l))[2], /market 1.*agree/);
+  checkUsd = 100; await step();
+  assert.equal(logs.length, 4);
+});
+
+test("OC-04 check: the tick reports each checked market's agreement state", async () => {
+  const { b } = bot2([...hlPyth, [2, { kind: "hl", coin: "BTC" }]], { pyth: pythOk(100) });
+  const r = await b.tick(markets({ 1: mk(), 2: mk() }));
+  assert.equal(r.agreement.get(1).state, "disagree");
+  assert.equal(r.agreement.has(2), false, "an unchecked market has no agreement entry");
+  assert.equal(b.agreement().get(1).state, "disagree");
+});
+
+test("OC-04 check: a fixed source takes no check and still posts", async () => {
+  const { b } = bot2([[3, { kind: "fixed", usd: 0.0031 }]]);
+  assert.deepEqual((await b.tick(markets({ 3: mk() }))).posted, [3]);
+});
+
+test("OC-04 check: the wave-1 step clamp still applies after agreement (a far agreed price is approached in bounded steps)", async () => {
+  const { b, sent } = bot2(hlPyth, { pyth: pythOk(150) });
+  const onchain = { authority: signerKey, priceSource: { kind: "authority" }, markQ64: usdToMarkQ64(100), markSlot: 1000 };
+  assert.deepEqual((await b.tick(markets({ 1: onchain }), 1001)).posted, [1]);
+  assert.equal(flat(sent)[0][1], clampMarkStep(usdToMarkQ64(150), onchain, 1001));
+  assert.ok(flat(sent)[0][1] < usdToMarkQ64(150));
+  const none = bot2(hlPyth, { pyth: pythOk(150) });
+  assert.deepEqual((await none.b.tick(markets({ 1: onchain }), 1000)).posted, [], "same slot as the stored mark: nothing may move");
+});
+
+// ---- OC-04 fix round 1 ----------------------------------------------------------------------------------------------------------------
+test("OC-04 r1: the legacy MarkBot refuses to be built without allowUnchecked", () => {
+  assert.throws(() => new MarkBot({ fetchUsd: async () => 1, send: async () => {} }), /allowUnchecked/);
+});
+
+test("OC-04 r1: a Pyth price whose confidence is over 2% of the price counts as stale (the program's rule); exactly 2% passes", async () => {
+  const at = (conf) => async () => new Map([[FEED_ID, { usd: 150, publishTime: nowSecs(), conf }]]);
+  assert.deepEqual((await bot2(hlPyth, { pyth: at(3.01) }).b.tick(markets({ 1: mk() }))).posted, []);
+  assert.deepEqual((await bot2(hlPyth, { pyth: at(3) }).b.tick(markets({ 1: mk() }))).posted, [1]);
+  const w = bot2(hlPyth, { pyth: at(Infinity) });
+  assert.deepEqual((await w.b.tick(markets({ 1: mk() }))).posted, []);
+  assert.equal(w.b.agreement().get(1).reason, "stale");
+});
+
+test("OC-04 r1: no primary price records 'unavailable: primary' instead of a stale 'agree'", async () => {
+  let up = true, clock = 0;
+  const { b, logs, advance } = bot2(hlPyth, { hl: async () => new Map(up ? [["SOL", 150]] : []), pyth: async () => new Map([[FEED_ID, { usd: 150, publishTime: 1000 + clock / 1000 }]]) });
+  await b.tick(markets({ 1: mk() }));
+  assert.equal(b.agreement().get(1).state, "agree");
+  up = false; advance(21_000); clock += 21_000;
+  await b.tick(markets({ 1: mk() }));
+  assert.equal(b.agreement().get(1).state, "unavailable");
+  assert.equal(b.agreement().get(1).reason, "primary");
+  assert.ok(logs.some((l) => /market 1/.test(l) && /no usable price/.test(l)));
+});
+
+test("OC-04 r1: one log line per feed per state change, with a short code and no error text", async () => {
+  let fail = true, clock = 0;
+  const err = Object.assign(new Error("GET https://hermes.example/secret?key=abc 401 body"), { status: 401 });
+  const { b, logs, advance } = bot2(hlPyth, { pyth: async () => { if (fail) throw err; return new Map([[FEED_ID, { usd: 150, publishTime: 1000 + clock / 1000 }]]); } });
+  const step = async () => { advance(21_000); clock += 21_000; await b.tick(markets({ 1: mk() })); };
+  await step(); await step(); await step();
+  const feed = logs.filter((l) => /Pyth check feed/.test(l));
+  assert.equal(feed.length, 1, logs.join("|"));
+  assert.match(feed[0], /http_401/);
+  assert.ok(!/hermes|secret|key|body/.test(logs.join("|")), logs.join("|"));
+  fail = false; await step(); await step();
+  assert.equal(logs.filter((l) => /Pyth check feed/.test(l)).length, 2);
+  assert.match(logs.filter((l) => /Pyth check feed/.test(l))[1], /recovered/);
+});
+
+test("OC-04 r1: price sources are fetched concurrently, and one failing feed does not block the others", async () => {
+  const started = [];
+  const slow = (name, v) => async () => { started.push(name); await new Promise((r) => setTimeout(r, 20)); return v; };
+  const { b } = bot2([[1, { kind: "hl", coin: "SOL", check: { kind: "pyth", feedId: FEED_ID } }], [4, { kind: "paper", mint: MINT, check: { kind: "jup", mint: "J".repeat(44) } }]], {
+    hl: slow("hl", new Map([["SOL", 150]])), paper: slow("paper", new Map([[MINT, paperRow()]])),
+    pyth: async () => { started.push("pyth"); throw new Error("down"); }, jup: slow("jup", new Map([["J".repeat(44), 150]])),
+  });
+  const p = b.tick(markets({ 1: mk(), 4: mk() }));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(started.sort(), ["hl", "jup", "paper", "pyth"], "all four requests are in flight before any returns");
+  assert.deepEqual((await p).posted, [4]);
 });
