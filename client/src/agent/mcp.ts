@@ -182,9 +182,10 @@ export class McpServer {
         try {
           const got = await this.o.credits.buy(n, cost);
           // The payment code says how many credits it really bought (it sells whole bundles). The budget counts the larger of that and the
-          // request, and a figure that makes no sense leaves the request counted.
+          // request, and a figure that makes no sense leaves the request counted. Like the refund, this happens only inside the day the
+          // credits were reserved in, so it never writes over the next day's count.
           const actual = typeof got === "number" && Number.isInteger(got) && got >= 0 ? got : n;
-          if (actual > n) { try { this.writeSpent(day, this.readSpent(day, limit) - n + actual); } catch { /* stays at the request */ } }
+          if (actual > n && this.rawSpent()?.day === day) { try { this.writeSpent(day, this.readSpent(day, limit) - n + actual); } catch { /* stays at the request */ } }
           return { bought: got };
         } catch (e) {
           // Give the budget back only when the buy certainly did not happen, and only inside the day it was reserved in; a possible payment

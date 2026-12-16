@@ -327,3 +327,21 @@ test("round 3 (O-4): a refund after the day changed does not overwrite the new d
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("round 4 (m-2): raising the count to the credits bought after the day changed does not overwrite the new day's count", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-guard-"));
+  const t0 = Date.UTC(2026, 11, 16, 23, 59);
+  const day = Math.floor(t0 / 86_400_000);
+  try {
+    const t = buyer({ dataDir: dir, now: () => t0, buy: async () => {
+      // Midnight passes and another buy records 900 credits for the new day while this one is pending; this one then reports a 100-credit bundle.
+      writeFileSync(join(dir, "buy-guard.json"), JSON.stringify({ day: day + 1, credits: 900 }));
+      return 100;
+    } });
+    await t.init();
+    await t.answer(call(t.s, "buy_credits", { credits: 1 }, 160));
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, "buy-guard.json"), "utf8")), { day: day + 1, credits: 900 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
