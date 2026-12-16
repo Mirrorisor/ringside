@@ -252,6 +252,37 @@ pub fn price_per_share_q64(total_shares: u64, assets: u64) -> u128 {
     ((assets as u128 + VIRTUAL_ASSETS) << 64) / (total_shares as u128 + VIRTUAL_SHARES)
 }
 
+/// `x * mul / div` without overflow for `div > 0`, rounding down; None only if the result is over `u128`.
+fn mul_div_floor(x: u128, mul: u64, div: u64) -> Option<u128> {
+    if div == 0 {
+        return None;
+    }
+    let (mul, div) = (mul as u128, div as u128);
+    let (hi, lo) = (x >> 64, x & u64::MAX as u128);
+    // x = hi * 2^64 + lo; every product below stays under 2^128 because mul and div are below 2^64.
+    let hi_m = hi * mul;
+    let (q_hi, r_hi) = (hi_m / div, hi_m % div);
+    let lo_m = lo * mul;
+    let (q_lo, r_lo) = (lo_m / div, lo_m % div);
+    let (q_carry, r_carry) = ((r_hi << 64) / div, (r_hi << 64) % div);
+    q_hi.checked_shl(64).filter(|v| v >> 64 == q_hi)?.checked_add(q_carry)?.checked_add(q_lo)?.checked_add((r_carry + r_lo) / div)
+}
+
+/// A depositor's high-water mark after adding `new_shares` bought at `price` to `old_shares` that carry `old_hwm`:
+/// the share-weighted average of the two. With no old shares the mark restarts at the current price (a depositor
+/// who left and re-enters owes nothing on gains made while out). Within 1 (Q64) of the exact average.
+pub fn weighted_hwm_q64(old_hwm: u128, old_shares: u64, price: u128, new_shares: u64) -> Option<u128> {
+    if old_shares == 0 {
+        return Some(price);
+    }
+    let total = old_shares.checked_add(new_shares)?;
+    if price >= old_hwm {
+        old_hwm.checked_add(mul_div_floor(price - old_hwm, new_shares, total)?)
+    } else {
+        old_hwm.checked_sub(mul_div_floor(old_hwm - price, new_shares, total)?)
+    }
+}
+
 /// True when the manager may end up with `manager_shares` of `total_shares`: either nobody else is in, or the
 /// manager keeps at least `MANAGER_STAKE_BPS` of all shares.
 pub fn stake_rule_holds(total_shares: u64, manager_shares: u64) -> bool {
@@ -415,6 +446,29 @@ mod tests {
         assert!(stake_rule_holds(1_000, 50), "exactly 5%");
         assert!(!stake_rule_holds(1_000, 49));
         assert!(stake_rule_holds(u64::MAX, u64::MAX / 20 + 1));
+    }
+
+    #[test]
+    fn weighted_hwm_is_the_share_weighted_average() {
+        // No old shares: the mark restarts at the current price, whatever the old mark was.
+        assert_eq!(weighted_hwm_q64(900, 0, 500, 7), Some(500));
+        // 100 shares at 1,000 plus 300 at 2,000 = 1,750.
+        assert_eq!(weighted_hwm_q64(1_000, 100, 2_000, 300), Some(1_750));
+        // Price below the old mark pulls it down by the new shares' weight.
+        assert_eq!(weighted_hwm_q64(2_000, 300, 1_000, 100), Some(1_750));
+        assert_eq!(weighted_hwm_q64(1_000, 5, 1_000, 5), Some(1_000));
+        // Matches exact arithmetic where it fits in u128.
+        for (h, os, p, ns) in [(12_345_678u128, 77u64, 99_999_999u128, 1_001u64), (99_999_999, 1_001, 12_345_678, 77), (1 << 60, 3, 5 << 60, 4)] {
+            let exact = (h * os as u128 + p * ns as u128) / (os as u128 + ns as u128);
+            let got = weighted_hwm_q64(h, os, p, ns).unwrap();
+            assert!(got.abs_diff(exact) <= 1, "{got} vs {exact}");
+        }
+        // Big marks and share counts don't overflow: result stays between the two prices.
+        let (h, p) = (price_per_share_q64(1, u64::MAX), 3u128 << 100);
+        let got = weighted_hwm_q64(h, u64::MAX / 2, p, u64::MAX / 2).unwrap();
+        assert!(got >= h.min(p) && got <= h.max(p));
+        assert_eq!(weighted_hwm_q64(1, u64::MAX - 1, 2, 1), Some(1));
+        assert_eq!(weighted_hwm_q64(5, u64::MAX, 6, 1), None, "share total overflows u64");
     }
 
     #[test]

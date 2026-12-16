@@ -102,8 +102,11 @@ pub mod ringside_vaults {
             d.vault = v.key();
             d.wallet = wallet;
             d.bump = ctx.bumps.depositor;
-            d.hwm_per_share_q64 = price_per_share_q64(v.total_shares, assets.saturating_add(amount));
         }
+        // F-V1: every deposit moves the depositor's mark to the share-weighted average of the old mark (on the
+        // shares held) and the current price (on the new shares); with no shares held it restarts at the price.
+        let price = price_per_share_q64(v.total_shares, assets.saturating_add(amount));
+        d.hwm_per_share_q64 = weighted_hwm_q64(d.hwm_per_share_q64, d.shares, price, shares).ok_or(VaultError::MathOverflow)?;
         d.shares = d.shares.checked_add(shares).ok_or(VaultError::MathOverflow)?;
         emit!(Deposited { vault: v.key(), wallet, amount, shares });
         Ok(())
