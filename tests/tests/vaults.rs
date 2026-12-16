@@ -407,7 +407,22 @@ async fn a_top_up_moves_the_mark_to_the_share_weighted_average() {
     env.patch_usdc_out(1_500 * USDC).await;
     env.deposit(1, 1_000 * USDC).await.unwrap();
     let c = env.try_depositor(&env.alice.key.pubkey()).await.unwrap();
-    assert!(c.hwm_per_share_q64 < b.hwm_per_share_q64);
+    let v = env.vault_state().await;
+    let assets = env.usdc_balance(env.vault_usdc()).await;
+    let price_low = rv::price_per_share_q64(v.total_shares, assets);
+    assert!(price_low < b.hwm_per_share_q64);
+    let added = c.shares - b.shares;
+    let expected = (b.hwm_per_share_q64 * b.shares as u128 + price_low * added as u128) / c.shares as u128;
+    assert!(c.hwm_per_share_q64.abs_diff(expected) <= 1, "mark {} expected {}", c.hwm_per_share_q64, expected);
+}
+
+/// Placeholder for V PR5, which adds the performance fee: with a depositor in profit, a deposit followed by a
+/// withdrawal of the same shares must not lower the fee owed. That holds only if the fee is charged at the
+/// deposit price before the mark is blended (see `weighted_hwm_q64`).
+#[tokio::test]
+#[ignore = "V PR5: needs the performance fee"]
+async fn pr5_round_trip_cannot_lower_the_fee_owed() {
+    unimplemented!("charge the fee, then deposit and withdraw in one transaction, and compare the fee owed");
 }
 
 #[tokio::test]

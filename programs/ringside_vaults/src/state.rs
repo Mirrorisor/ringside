@@ -271,6 +271,13 @@ fn mul_div_floor(x: u128, mul: u64, div: u64) -> Option<u128> {
 /// A depositor's high-water mark after adding `new_shares` bought at `price` to `old_shares` that carry `old_hwm`:
 /// the share-weighted average of the two. With no old shares the mark restarts at the current price (a depositor
 /// who left and re-enters owes nothing on gains made while out). Within 1 (Q64) of the exact average.
+///
+/// Rule for the performance fee (V PR5): a depositor's mark may only be blended right after their fee has been
+/// charged at the deposit price, which leaves `price <= old_hwm`. The fee must never be charged after the blend:
+/// a deposit-then-withdraw round trip in one transaction would pull the mark up to the price and launder the fee
+/// owed on the old shares. The same holds for any other way shares are added (for example share transfers).
+/// A blend below the old mark nets the old shares' loss against the new shares' gain; PR5 decides whether
+/// that is the policy. The test `pr5_round_trip_cannot_lower_the_fee_owed` pins the rule once the fee exists.
 pub fn weighted_hwm_q64(old_hwm: u128, old_shares: u64, price: u128, new_shares: u64) -> Option<u128> {
     if old_shares == 0 {
         return Some(price);

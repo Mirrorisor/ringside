@@ -183,6 +183,16 @@ The floor exit pays out less than the exit is worth, so it never hurts the holde
    fee per depositor above their own high-water mark, then queued withdrawals, then queued deposits, then the
    new epoch starts.
 
+**Rule for the depositor mark.** Each deposit blends the depositor's `hwm_per_share_q64` into the share-weighted
+average of the old mark (on the shares held) and the price (on the new shares); with no shares held the mark
+restarts at the price. That is safe only if the performance fee is charged at the deposit price *before* the
+blend, which leaves price <= mark. Charge it after, or let a blend happen at any other point, and a deposit and
+withdrawal in one transaction pulls the mark up to the price and wipes out the fee owed on the old shares. The
+order in `flip_epoch` above (fee, then withdrawals, then deposits) keeps to this, and so must instant deposits
+and any share transfer. PR5 carries the test `pr5_round_trip_cannot_lower_the_fee_owed` (a placeholder, ignored,
+in `tests/tests/vaults.rs`). A blend below the old mark also nets the old shares' loss against the new shares'
+gain, so the fee can be lower than per-lot accounting would charge; PR5 decides whether that is the policy.
+
 A manager who will not settle can hold the flat point back by up to the 30-day settle window. The floor exit
 stays open meanwhile, and the guardian (V PR10) can settle.
 
