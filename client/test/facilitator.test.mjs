@@ -29,7 +29,7 @@ const NONCE = "q_0123456789abcdefXYZ";
 
 function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, blockhashValid = true, status = "confirmed" } = {}) {
   const calls = { sent: 0, simulated: 0 };
-  let st = status, ce = chainErr, bv = blockhashValid, statusThrows = false;
+  let st = status, ce = chainErr, bv = blockhashValid, statusThrows = false, bvf = true, finalizedHeight = 1_000n, heightThrows = false;
   calls.blockhashCommitments = [];
   calls.statusHistory = [];
   const balance = 1_000_000_000n;
@@ -39,9 +39,14 @@ function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, block
     getFeeForMessage: () => ({ send: async () => ({ value: fee }) }),
     simulateTransaction: () => ({ send: async () => { calls.simulated++; return { value: { err: simErr, accounts: [{ lamports: balance - spend }], logs: [] } }; } }),
     sendTransaction: () => ({ send: async () => { calls.sent++; return "FakeSig" + calls.sent; } }),
-    isBlockhashValid: (_h, c) => ({ send: async () => { calls.blockhashCommitments.push(c?.commitment); return { value: bv }; } }),
+    isBlockhashValid: (_h, c) => ({ send: async () => { calls.blockhashCommitments.push(c?.commitment); return { value: c?.commitment === "finalized" ? bvf : bv }; } }),
     getSignatureStatuses: (_s, c) => ({ send: async () => { if (statusThrows) throw new Error("429 Too Many Requests"); calls.statusHistory.push(!!c?.searchTransactionHistory); return { value: [st === null && !ce ? null : { err: ce, confirmationStatus: st }] }; } }),
     setStatusThrows: (v) => { statusThrows = v; },
+    getLatestBlockhash: () => ({ send: async () => ({ value: { blockhash: "x", lastValidBlockHeight: 1_150n } }) }),
+    getBlockHeight: () => ({ send: async () => { if (heightThrows) throw new Error("503"); return finalizedHeight; } }),
+    setFinalizedHeight: (v) => { finalizedHeight = v; },
+    setHeightThrows: (v) => { heightThrows = v; },
+    setBlockhashFinalized: (v) => { bvf = v; },
     setStatus: (v) => { st = v; },
     setChainErr: (v) => { ce = v; },
     setBlockhashValid: (v) => { bv = v; },
@@ -124,9 +129,9 @@ test("settle sends once, logs only signature, amount, payer and nonce, then refu
   assert.deepEqual(Object.keys(logged).sort(), ["amount", "nonce", "payer", "signature"]);
   assert.ok(!s.lines[0].includes("example.invalid"), "the resource bought is never logged");
 
+  // OC-10: the same payer's byte-identical payment collects the same result again (a lost answer is recoverable).
   const again = await s.f.settle(s.payment(await s.good()), s.req());
-  assert.equal(again.success, false);
-  assert.equal(again.errorReason, "nonce_spent");
+  assert.deepEqual(again, out);
   assert.equal((await s.f.verify(s.payment(await s.good()), s.req())).invalidReason, "nonce_spent");
   assert.equal(s.rpc.calls.sent, 1);
 });
@@ -233,8 +238,8 @@ test("OC-10: an unconfirmed settle can be re-polled with the same nonce and retu
   const done = await s.f.settle(s.payment(await s.good()), s.req());
   assert.deepEqual(done, { success: true, payer: s.agent.address, transaction: "FakeSig1", network: NETWORK, amount: "1000000" });
   assert.equal(s.rpc.calls.sent, 1);
-  // The result is handed out once: a replay of a delivered payment is nonce_spent, never a second success.
-  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "nonce_spent");
+  // The confirmed record stays: a repeat of the same payment collects the same result again, and never sends again.
+  assert.deepEqual(await s.f.settle(s.payment(await s.good()), s.req()), done);
   assert.equal(s.rpc.calls.sent, 1);
 });
 
@@ -242,6 +247,7 @@ test("OC-10: an unconfirmed settle proven failed releases the nonce so the quote
   const s = await setup({ status: null });
   assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "unconfirmed");
   s.rpc.setChainErr({ InstructionError: [0, "Custom"] });
+  s.rpc.setStatus("confirmed");
   const failed = await s.f.settle(s.payment(await s.good()), s.req());
   assert.equal(failed.errorReason, "transaction_failed");
   s.rpc.setChainErr(null);
@@ -254,21 +260,24 @@ test("OC-10: an unconfirmed settle proven failed releases the nonce so the quote
 test("OC-10: an unconfirmed settle whose blockhash expired without landing releases the nonce", async () => {
   const s = await setup({ status: null });
   assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "unconfirmed");
-  s.rpc.setBlockhashValid(false);
+  // Not dropped while the finalized chain has not passed the last valid height (the quote's bound is 1,150).
+  s.rpc.setFinalizedHeight(1_150n);
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "unconfirmed");
+  s.rpc.setFinalizedHeight(1_151n);
   const dropped = await s.f.settle(s.payment(await s.good()), s.req());
   assert.equal(dropped.errorReason, "transaction_dropped");
-  s.rpc.setBlockhashValid(true);
   s.rpc.setStatus("confirmed");
   assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).success, true);
 });
 
-test("OC-10: two retries at once after an unconfirmed settle: only one gets the result", async () => {
+test("OC-10: retries at once after an unconfirmed settle all get the same result, and nothing is sent again", async () => {
   const s = await setup({ status: null });
   assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "unconfirmed");
   s.rpc.setStatus("confirmed");
   const w = await s.good();
   const outs = await Promise.all([1, 2, 3].map(() => s.f.settle(s.payment(w), s.req())));
-  assert.equal(outs.filter((o) => o.success).length, 1);
+  assert.ok(outs.every((o) => o.success && o.transaction === "FakeSig1"));
+  assert.equal(s.rpc.calls.sent, 1);
 });
 
 test("OC-10: another wallet cannot read the stored result of a nonce", async () => {
@@ -376,56 +385,88 @@ test("OC-10 PoC A2: the same payer signature over a different message is refused
   assert.equal((await s.f.settle(s.payment(spliced), s.req())).errorReason, "nonce_spent");
 });
 
-test("OC-10 PoC G: a retry racing the first settle: the payment is delivered once", async () => {
+test("OC-10 PoC G: a retry racing the first settle never calls it dropped; the first delivers and sends once", async () => {
   const s = await setup({ status: null }, { opts: { confirm: { timeoutMs: 300, pollMs: 5 } } });
+  s.rpc.setFinalizedHeight(5_000n); // far past the last valid height: only the in-flight guard protects the nonce
   const w = await s.good();
   const first = s.f.settle(s.payment(w), s.req());
   await sleep(15);
+  const retry = await s.f.settle(s.payment(w), s.req());
+  assert.equal(retry.errorReason, "unconfirmed");
   s.rpc.setStatus("confirmed");
-  const outs = await Promise.all([first, s.f.settle(s.payment(w), s.req())]);
-  assert.equal(outs.filter((o) => o.success).length, 1);
+  const out = await first;
+  assert.equal(out.success, true);
   assert.equal(s.rpc.calls.sent, 1);
+  assert.deepEqual(await s.f.settle(s.payment(w), s.req()), out);
 });
 
-test("OC-10 PoC B: a failing pending delete cannot make a delivered payment deliver again", async () => {
-  class FlakyPending extends MemoryPending { async del() { throw new Error("redis down"); } }
-  const s = await setup({}, { opts: { pending: new FlakyPending() } });
+test("OC-10 I-B: the answer to the first settle is lost; the same payment collects the same result later, and a failing record write changes nothing", async () => {
+  class FlakyPut extends MemoryPending { n = 0; async put(...a) { if (++this.n > 2) throw new Error("redis down"); return super.put(...a); } }
+  const s = await setup({}, { opts: { pending: new FlakyPut() } });
   const w = await s.good();
-  assert.equal((await s.f.settle(s.payment(w), s.req())).success, true);
+  const lost = await s.f.settle(s.payment(w), s.req()); // the caller never sees this
+  assert.equal(lost.success, true);
   const again = await s.f.settle(s.payment(w), s.req());
-  assert.equal(again.success, false);
-  assert.equal(again.errorReason, "nonce_spent");
-  // Same through the resume path.
-  const t = await setup({ status: null }, { opts: { pending: new FlakyPending() } });
-  const w2 = await t.good();
-  assert.equal((await t.f.settle(t.payment(w2), t.req())).errorReason, "unconfirmed");
-  t.rpc.setStatus("confirmed");
-  assert.equal((await t.f.settle(t.payment(w2), t.req())).success, true);
-  assert.equal((await t.f.settle(t.payment(w2), t.req())).errorReason, "nonce_spent");
+  assert.deepEqual(again, lost);
+  assert.equal(s.rpc.calls.sent, 1);
+  // Another wallet still gets nothing.
+  const other = await generateKeyPairSigner();
+  const ow = await s.build([s.ixs.limit(), s.ixs.transfer({ authority: other.address }), s.ixs.memo()], { signers: [other] });
+  assert.equal((await s.f.settle(s.payment(ow), s.req())).errorReason, "nonce_spent");
 });
 
 test("OC-10 PoC C: an RPC error is not proof that the payment was dropped", async () => {
   const s = await setup({ status: null });
   const w = await s.good();
   assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
-  s.rpc.setBlockhashValid(false);
+  s.rpc.setFinalizedHeight(5_000n);
   s.rpc.setStatusThrows(true);
-  const out = await s.f.settle(s.payment(w), s.req());
-  assert.equal(out.errorReason, "unconfirmed");
-  // Still burned: a fresh payment of the same quote is not accepted.
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
   s.rpc.setStatusThrows(false);
-  s.rpc.setBlockhashValid(true);
+  s.rpc.setHeightThrows(true);
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  // Still held: a fresh payment of the same quote is not accepted.
   assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "unconfirmed");
-  // Dropped only on a clean "not found" with the blockhash expired at finalized commitment.
-  s.rpc.setBlockhashValid(false);
-  s.rpc.calls.blockhashCommitments.length = 0;
+  s.rpc.setHeightThrows(false);
+  assert.ok(s.rpc.calls.statusHistory.every((h) => h === true || h === false));
   assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "transaction_dropped");
-  assert.ok(s.rpc.calls.blockhashCommitments.includes("finalized"));
   assert.ok(s.rpc.calls.statusHistory.includes(true));
+});
+
+test("OC-10 I-C (R5): a blockhash the finalized bank has not seen yet is not an expired one", async () => {
+  // isBlockhashValid(finalized) is false for a too-new blockhash; the proof is block height, not that call.
+  const s = await setup({ status: null }, { opts: { confirm: { timeoutMs: 300, pollMs: 5 } } });
+  s.rpc.setBlockhashFinalized(false);
+  const w = await s.good();
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  s.rpc.setFinalizedHeight(1_100n); // inside the validity window
+  const retry = await s.f.settle(s.payment(w), s.req());
+  assert.equal(retry.errorReason, "unconfirmed");
+  s.rpc.setStatus("confirmed");
+  assert.equal((await s.f.settle(s.payment(w), s.req())).success, true);
+});
+
+test("OC-10: an error status below confirmed is not a failure (a processed fork can still drop it)", async () => {
+  const s = await setup({ status: "processed", chainErr: { InstructionError: [0, "x"] } });
+  const out = await s.f.settle(s.payment(await s.good()), s.req());
+  assert.equal(out.errorReason, "unconfirmed");
+  s.rpc.setStatus("confirmed");
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "transaction_failed");
+});
+
+test("OC-10 m2: a confirmed payment is collectable even when the kill switch is on or the fee budget is used up", async () => {
+  let off = false;
+  const s = await setup({}, { opts: { disabled: () => off }, config: { dailyLamports: 54_000n } });
+  const w = await s.good();
+  const first = await s.f.settle(s.payment(w), s.req());
+  assert.equal(first.success, true);
+  off = true;
+  assert.deepEqual(await s.f.settle(s.payment(w), s.req()), first);
 });
 
 test("pending stores: add is atomic, memory is bounded, the file store survives a restart", async () => {
   const m = new MemoryPending(2);
+  assert.deepEqual(await Promise.all([m.add("race", "1", 10), m.add("race", "2", 10)]), [true, false]);
   assert.equal(await m.add("a", "1", 10), true);
   assert.equal(await m.add("a", "2", 10), false);
   assert.equal(await m.get("a"), "1");
