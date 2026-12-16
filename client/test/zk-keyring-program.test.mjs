@@ -72,8 +72,9 @@ test("the other builders: owner signs, the keyring is writable, arguments round 
   for (const ix of [put, rm, set, rekey]) {
     assert.deepEqual(metas(ix), [[owner.toBase58(), true, false], [keyring.toBase58(), false, true]]);
   }
-  const [close] = await closeKeyringIx(program, { owner });
+  const [close] = await closeKeyringIx(program, { owner, expectedVersion: 13n });
   assert.equal(decoded(close).name, "closeKeyring");
+  assert.equal(decoded(close).data.expectedVersion.toString(), "13");
   assert.deepEqual(metas(close), [[owner.toBase58(), true, true], [keyring.toBase58(), false, true]]);
 });
 

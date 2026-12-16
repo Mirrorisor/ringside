@@ -246,7 +246,7 @@ export async function rekeyKeyringIx(program: ZkProgram, p: {
     .instruction()];
 }
 
-/** Owner only: deletes the keyring and returns its rent. */
-export async function closeKeyringIx(program: ZkProgram, p: { owner: PublicKey }): Promise<TransactionInstruction[]> {
-  return [await program.methods.closeKeyring().accountsPartial({ owner: p.owner, keyring: keyringPda(program.programId, p.owner) }).instruction()];
+/** Owner only: deletes the keyring and returns its rent. `expectedVersion` is the `version` the page read. */
+export async function closeKeyringIx(program: ZkProgram, p: { owner: PublicKey; expectedVersion: bigint }): Promise<TransactionInstruction[]> {
+  return [await program.methods.closeKeyring(q(p.expectedVersion)).accountsPartial({ owner: p.owner, keyring: keyringPda(program.programId, p.owner) }).instruction()];
 }
