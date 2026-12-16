@@ -13,7 +13,7 @@
  * 600 and belongs outside the model's working folder, like the kit's other
  * secrets. It holds no key and no payment secret.
  */
-import { createPublicKey, randomBytes, type KeyObject } from "node:crypto";
+import { createHash, createPublicKey, randomBytes, type KeyObject } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import {
   AccountRole,
@@ -100,7 +100,11 @@ export async function buildExactPayment(
   return { x402Version: 2, accepted: req, payload: { transaction: getBase64EncodedWireTransaction(signed) } };
 }
 
-type Stored = { credit: string; month: string; boughtAt: number };
+/** `pay`: the id of the payment that bought it (payIdOf), so one purchase's credits are stored once. */
+type Stored = { credit: string; month: string; boughtAt: number; pay?: string };
+
+/** A payment's identity: the hash of the payer-signed transaction it sent (one per payment, whatever retries it). */
+const payIdOf = (payment: PaymentPayload) => createHash("sha256").update(String((payment?.payload as { transaction?: string } | undefined)?.transaction ?? "")).digest("hex");
 /** A purchase that has been paid for but not delivered: everything needed to finish it later (mode 600 file). */
 type PendingBuy = {
   issuerUrl: string;
@@ -149,6 +153,8 @@ export interface WalletOptions {
 
 export class CreditWallet {
   private data: WalletFile;
+  /** buy() calls on this wallet run one at a time, so the carry cap and the saved-purchase retry are per wallet, not per call. */
+  private buying: Promise<unknown> = Promise.resolve();
 
   /**
    * `minAgeMs`: a credit is not spent until this long after its bundle was
@@ -215,7 +221,13 @@ export class CreditWallet {
   }
 
   /** Buys one bundle. Returns how many credits were stored. */
-  async buy(o: BuyOptions): Promise<number> {
+  buy(o: BuyOptions): Promise<number> {
+    const run = this.buying.then(() => this.buyOne(o));
+    this.buying = run.catch(() => {});
+    return run;
+  }
+
+  private async buyOne(o: BuyOptions): Promise<number> {
     const f = o.fetchImpl ?? fetch;
     // Purchases already paid for come first: finish them rather than pay twice.
     const mine = () => (this.data.pendingBuys ?? []).filter((p) => p.issuerUrl === o.issuerUrl);
@@ -312,8 +324,9 @@ export class CreditWallet {
    * never landed (or a refusal before any payment); anything else leaves it for the next call.
    */
   private async complete(rec: PendingBuy, f: typeof fetch): Promise<number> {
+    const id = payIdOf(rec.payment);
     const done = () => {
-      this.data.pendingBuys = (this.data.pendingBuys ?? []).filter((p) => p !== rec);
+      this.data.pendingBuys = (this.data.pendingBuys ?? []).filter((p) => payIdOf(p.payment) !== id);
       this.save();
     };
     let paid: Response;
@@ -344,8 +357,12 @@ export class CreditWallet {
     const keyId = Buffer.from(rec.keyId, "base64url");
     const nonces = rec.nonces.map((n) => Buffer.from(n, "hex"));
     const sigs = out.blindSignatures.map((s, i) => finalize(pub, creditMessage(this.cluster, keyId, nonces[i]), Buffer.from(s, "base64"), BigInt("0x" + rec.invs[i])));
-    for (const [i, sig] of sigs.entries()) {
-      this.data.credits.push({ credit: encodeCredit(keyId, nonces[i], sig).toString("base64"), month: rec.month, boughtAt: this.now() });
+    // Idempotent per payment: if another call already finished this purchase, its credits are not stored again.
+    const stillSaved = (this.data.pendingBuys ?? []).some((p) => payIdOf(p.payment) === id);
+    if (stillSaved && !this.data.credits.some((c) => c.pay === id)) {
+      for (const [i, sig] of sigs.entries()) {
+        this.data.credits.push({ credit: encodeCredit(keyId, nonces[i], sig).toString("base64"), month: rec.month, boughtAt: this.now(), pay: id });
+      }
     }
     done();
     return sigs.length;

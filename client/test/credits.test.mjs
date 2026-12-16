@@ -959,3 +959,26 @@ test("OC-10 r4 m6: at most one unresolved purchase is carried; with two, the kit
     assert.equal(w.wallet.pendingPurchases(), 0);
   } finally { w.server.close(); }
 });
+
+test("OC-10 follow-up: concurrent buys on one wallet keep the carry cap and store each purchase's credits once", async () => {
+  const w = await world();
+  try {
+    await assert.rejects(w.buy(), /unconfirmed/);
+    w.clock.t += 10 * 60_000;
+    // With one purchase carried, two concurrent buys make one new purchase between them, not two (the cap is per wallet).
+    await Promise.allSettled([w.buy(), w.buy()]);
+    assert.equal(w.payments(), 2);
+    assert.equal(w.wallet.pendingPurchases(), 2);
+    // Both land, and two concurrent buys race to finish the same saved purchases: the first finishes both and stores
+    // each purchase's credits once; the second is a new purchase of its own.
+    w.status.v = "confirmed";
+    const outs = await Promise.all([w.buy(), w.buy()]);
+    assert.deepEqual(outs, [6, 3]);
+    const creds = [];
+    for (let c = w.wallet.take(); c; c = w.wallet.take()) creds.push(c);
+    assert.equal(creds.length, 9);
+    assert.equal(new Set(creds).size, 9, "no credit is stored twice");
+    assert.equal(w.wallet.pendingPurchases(), 0);
+    assert.equal(w.payments(), 3);
+  } finally { w.server.close(); }
+});
