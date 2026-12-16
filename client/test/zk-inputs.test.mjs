@@ -6,7 +6,7 @@ import { Keypair, PublicKey, ComputeBudgetProgram } from "@solana/web3.js";
 import * as snarkjs from "snarkjs";
 import { openWitness, refreshWitness, settleWitness } from "../dist/zk/inputs.js";
 import { prove, terminateProver } from "../dist/zk/prove.js";
-import { zkProgram, requestOpenIx, settleIx, refreshIx, setRefresherIx, clearRefresherIx, refreshDelegatedIx, refresherPda, marketPda, accountPda, vaultPda } from "../dist/zk/program.js";
+import { zkProgram, requestOpenIx, fillOpenIx, withdrawClaimIx, initMarketExtIx, setMarkIx, lpWithdrawIx, repayInsuranceIx, proposeInsuranceSweepIx, cancelInsuranceSweepIx, executeInsuranceSweepIx, settleIx, refreshIx, setRefresherIx, clearRefresherIx, refreshDelegatedIx, refresherPda, marketPda, marketExtPda, claimPda, accountPda, vaultPda } from "../dist/zk/program.js";
 import { splitKey } from "../../zk/spec/encode.mjs";
 
 const fx = (n) => JSON.parse(readFileSync(new URL(`../../tests/fixtures/zk/${n}.json`, import.meta.url)));
@@ -121,9 +121,10 @@ test("requestOpenIx account metas match the program's RequestOpen order", async 
   const reqOpen = idl.instructions.find((i) => i.name === "request_open");
   assert.deepEqual(ix.keys.map((k) => [k.isSigner, k.isWritable]), reqOpen.accounts.map((a) => [!!a.signer, !!a.writable]));
   const [mk, ac, vt] = [market, pk(m.keys.account), vaultPda(programId, market)];
-  assert.deepEqual(ix.keys.slice(0, 5).map((k) => k.pubkey.toBase58()), [owner, mk, ac, vt, ownerUsdc].map((x) => x.toBase58()));
-  assert.equal(ix.keys[5].pubkey.toBase58(), "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
-  assert.equal(ix.keys[6].pubkey.toBase58(), "11111111111111111111111111111111");
+  const ext = marketExtPda(programId, market);
+  assert.deepEqual(ix.keys.slice(0, 6).map((k) => k.pubkey.toBase58()), [owner, mk, ac, ext, vt, ownerUsdc].map((x) => x.toBase58()));
+  assert.equal(ix.keys[6].pubkey.toBase58(), "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+  assert.equal(ix.keys[7].pubkey.toBase58(), "11111111111111111111111111111111");
   const dec = program.coder.instruction.decode(Buffer.from(ix.data));
   assert.equal(dec.name, "requestOpen");
   assert.equal(dec.data.tierIndex, 1);
@@ -170,4 +171,48 @@ test("refresh delegation: the delegate signs, the entry PDA hangs off the positi
   assert.deepEqual(d[1].keys.map((k) => [k.pubkey.toBase58(), k.isSigner]),
     [[keeper.toBase58(), true], [marketPda(programId, 1).toBase58(), false], [account.toBase58(), false], [entry.toBase58(), false], [price.toBase58(), false]]);
   assert.ok(!d[1].keys.some((k) => k.pubkey.equals(owner)), "the owner does not sign or appear");
+});
+
+test("fillOpenIx and withdrawClaimIx account metas match the program's order, with the claim PDA", async () => {
+  const m = fx("open_long_ok").meta;
+  const owner = pk(m.keys.owner);
+  const program = zkProgram(provider, programId, idl);
+  const market = pk(m.keys.market);
+  const [ownerUsdc, filler, usdcMint, dest] = [0, 1, 2, 3].map(() => Keypair.generate().publicKey);
+  const claim = claimPda(programId, market, owner);
+  const [fill] = await fillOpenIx(program, { owner, marketId: 1, accountId: B(m.accountId), filler, usdcMint, ownerUsdc });
+  const fo = idl.instructions.find((i) => i.name === "fill_open");
+  assert.deepEqual(fo.accounts.map((a) => a.name), ["filler", "market", "account", "vault", "usdc_mint", "owner_usdc", "claim", "token_program", "system_program"]);
+  assert.deepEqual(fill.keys.map((k) => [k.isSigner, k.isWritable]), fo.accounts.map((a) => [!!a.signer, !!a.writable]));
+  assert.deepEqual(fill.keys.map((k) => k.pubkey.toBase58()).slice(0, 7),
+    [filler, market, pk(m.keys.account), vaultPda(programId, market), usdcMint, ownerUsdc, claim].map((x) => x.toBase58()));
+  const [wd] = await withdrawClaimIx(program, { owner, marketId: 1, dest });
+  const wo = idl.instructions.find((i) => i.name === "withdraw_claim");
+  assert.deepEqual(wo.accounts.map((a) => a.name), ["owner", "market", "claim", "dest", "token_program"]);
+  assert.deepEqual(wd.keys.map((k) => [k.isSigner, k.isWritable]), wo.accounts.map((a) => [!!a.signer, !!a.writable]));
+  assert.deepEqual(wd.keys.slice(0, 4).map((k) => k.pubkey.toBase58()), [owner, market, claim, dest].map((x) => x.toBase58()));
+  assert.equal(program.coder.instruction.decode(Buffer.from(wd.data)).name, "withdrawClaim");
+});
+
+test("market-level builders pass the ext account and encode their arguments", async () => {
+  const program = zkProgram(provider, programId, idl);
+  const authority = Keypair.generate().publicKey;
+  const market = marketPda(programId, 1);
+  const ext = marketExtPda(programId, market);
+  const keys = (ix) => ix.keys.map((k) => k.pubkey.toBase58());
+  const [init] = await initMarketExtIx(program, { marketId: 1, authority });
+  assert.deepEqual(keys(init).slice(0, 3), [authority, market, ext].map((x) => x.toBase58()));
+  const [mark] = await setMarkIx(program, { marketId: 1, authority, markQ64: 1n << 64n });
+  assert.deepEqual(keys(mark), [authority, market, ext].map((x) => x.toBase58()));
+  const dest = Keypair.generate().publicKey;
+  const [lw] = await lpWithdrawIx(program, { marketId: 1, authority, destination: dest, amount: 5n });
+  assert.deepEqual(keys(lw).slice(0, 3), [authority, market, ext].map((x) => x.toBase58()));
+  const [rp] = await repayInsuranceIx(program, { marketId: 1 });
+  assert.deepEqual(keys(rp), [market, ext].map((x) => x.toBase58()));
+  const [pr] = await proposeInsuranceSweepIx(program, { marketId: 1, authority, amount: 7n });
+  assert.equal(program.coder.instruction.decode(Buffer.from(pr.data)).data.amount.toString(), "7");
+  assert.deepEqual(keys(pr), [authority, market, ext].map((x) => x.toBase58()));
+  const [ca] = await cancelInsuranceSweepIx(program, { marketId: 1, authority });
+  const [ex] = await executeInsuranceSweepIx(program, { marketId: 1, authority });
+  assert.deepEqual([ca, ex].map((i) => program.coder.instruction.decode(Buffer.from(i.data)).name), ["cancelInsuranceSweep", "executeInsuranceSweep"]);
 });

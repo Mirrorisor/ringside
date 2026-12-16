@@ -379,13 +379,13 @@ export async function checkKeeperUsdc(conn: Connection, program: ZkProgram, mark
   if (!acc.owner.equals(signer)) throw new Error("keeper reward account is not owned by the keeper");
 }
 
-async function build(program: ZkProgram, market: ZkMarketView, a: Action, accts: Map<string, ZkAccountView>, keeperUsdc: PublicKey): Promise<TransactionInstruction[]> {
+async function build(program: ZkProgram, market: ZkMarketView, a: Action, accts: Map<string, ZkAccountView>, keeperUsdc: PublicKey, filler: PublicKey): Promise<TransactionInstruction[]> {
   const base = { marketId: market.id, remaining: priceAccounts(market) };
   if (a.kind === "crank") return crankFundingIx(program, base);
   const v = accts.get(a.account!.toBase58())!;
   const acct = { ...base, owner: v.owner!, accountId: v.accountId! };
   switch (a.kind) {
-    case "fillOpen": return fillOpenIx(program, { ...acct, ownerUsdc: await ownerUsdc(program, market, v) });
+    case "fillOpen": return fillOpenIx(program, { ...acct, filler, usdcMint: market.usdcMint, ownerUsdc: await ownerUsdc(program, market, v) });
     case "fillClose": return fillCloseIx(program, acct);
     case "observe": return markOutOfRangeIx(program, acct);
     // Observed in the same transaction: forfeit checks the gap from the last observation to the price it reads, so a new price that
@@ -440,7 +440,7 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
   await forEachLimited(planned, opts.concurrency ?? SEND_CONCURRENCY, async (a) => {
     const tag = `${tagM}${a.kind}${a.account ? ` ${short(a.account)}` : ""}`;
     try {
-      const tx = new Transaction().add(...(await build(program, mv, a, byKey, keeperUsdc)));
+      const tx = new Transaction().add(...(await build(program, mv, a, byKey, keeperUsdc, signer.publicKey)));
       await sendAndConfirmTransaction(conn, tx, [signer], { commitment: "confirmed" });
       res.sent++;
       if (a.account) opts.backoff?.record(a.account, false);
