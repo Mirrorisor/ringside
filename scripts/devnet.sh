@@ -4,8 +4,9 @@
 #   bash scripts/devnet.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
+. scripts/sbf-common.sh
 
-ANCHOR_VERSION=0.31.1
+ANCHOR_VERSION=0.31.3
 NEED_SOL=7   # two program deploys (~3 SOL each) plus test transactions
 RPC=${RPC_URL:-https://api.devnet.solana.com}
 
@@ -24,8 +25,8 @@ fi
 # shellcheck disable=SC1091
 . "$HOME/.cargo/env"
 if ! have solana; then
-  say "Installing the Solana CLI (Agave stable)"
-  sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)"
+  say "Installing the Solana CLI (Agave 4.3.0, which builds SBPFv3)"
+  sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
 fi
 export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
 if ! have anchor || ! anchor --version | grep -q "$ANCHOR_VERSION"; then
@@ -69,9 +70,11 @@ fi
 say "Generating program keys (first run) and syncing program IDs"
 anchor keys sync
 say "Building (SBF)"
+require_sbf_toolchain
 # The zk program has dev verifying keys, so it only builds with --features devnet (CIR-1). `anchor deploy` below
 # also deploys it, so it is built here, with the feature, rather than left out (a stale .so must never be deployed).
-anchor build -p ringside_launch && anchor build -p ringside_perps && anchor build -p ringside_zk_perps -- --features devnet
+anchor build -p ringside_launch --tools-version "$SBF_TOOLS_VERSION" && anchor build -p ringside_perps --tools-version "$SBF_TOOLS_VERSION" && anchor build -p ringside_zk_perps --tools-version "$SBF_TOOLS_VERSION" -- --features devnet
+require_sbpfv3 target/deploy/ringside_launch.so target/deploy/ringside_perps.so target/deploy/ringside_zk_perps.so
 say "Running unit and integration tests"
 cargo test --quiet --workspace --exclude ringside_zk_perps
 cargo test --quiet -p ringside_zk_perps --features devnet   # the zk program needs the feature (CIR-1)

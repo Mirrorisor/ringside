@@ -41,21 +41,23 @@ Inputs: `/workspace/ringside-review/REVIEW.md` (findings 1-9) and `/workspace/ri
 ```
 sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev libudev-dev bzip2 curl git
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y        # box has rustc 1.96.0; repo needs >= 1.84
-curl -sSfL https://release.anza.xyz/stable/install -o agave-install.sh && sh agave-install.sh v2.3.13
-export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"       # solana-cli 2.3.13 (Agave); cargo build-sbf pulls platform-tools v1.48 on first use
-cargo install anchor-cli --version 0.31.1 --locked                              # Anchor.toml pins 0.31.1; ~8 min
+sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
+export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"       # solana-cli 4.3.0 (Agave); cargo build-sbf pulls platform-tools v1.57 on first use
+cargo install anchor-cli --version 0.31.3 --locked                              # Anchor.toml pins 0.31.3; ~8 min
 # Node 20+ for the client:  (cd client && npm ci)
 ```
 `bzip2` is required (platform-tools is a .tar.bz2); without it `cargo build-sbf` fails at "tar (child): bzip2: Cannot exec".
 
+**SBPFv3.** Since SIMD-0500 (devnet early Dec 2026, mainnet 10 Dec 2026) the loader refuses to deploy, upgrade or finalize any program that is not SBPFv3, with "Detected sbpf_version required by the executable which are not enabled". Running programs are unaffected. Anchor 0.31.3 passes `--arch v3` to `cargo build-sbf` by default but defaults to platform-tools v1.46.1, which is too old for these crates, so every build passes `--tools-version v1.57`. `readelf -h target/deploy/<program>.so | grep Flags` must show `0x3`; the deploy scripts check this (`scripts/sbf-common.sh`) and refuse anything else. A refused deploy leaves its buffer account holding SOL: `solana program close --buffers` gets it back.
+
 ## Build and run
 ```
-anchor build -p ringside_launch && anchor build -p ringside_perps   # SBF .so in target/deploy (ringside_launch 593,120 B, ringside_perps ~897 kB); -> OK
+anchor build -p ringside_launch --tools-version v1.57 && anchor build -p ringside_perps --tools-version v1.57   # SBPFv3 .so in target/deploy (ringside_launch 593,120 B, ringside_perps ~897 kB); -> OK
 # A plain `anchor build` now FAILS on ringside_zk_perps ("DEV verifying keys in a non-devnet build") while vk.rs holds the dev keys (CIR-1).
-# The zk program builds for devnet only: anchor build -p ringside_zk_perps -- --features devnet
+# The zk program builds for devnet only: anchor build -p ringside_zk_perps --tools-version v1.57 -- --features devnet
 # and its tests run with: cargo test -p ringside_zk_perps --features devnet
 # NOT `cargo build-sbf` at the workspace root: feature unification (perps depends on launch with `cpi`) strips launch's entrypoint (896-byte .so).
-# Per program it is fine: cargo build-sbf --manifest-path programs/ringside_perps/Cargo.toml
+# Per program it is fine: cargo build-sbf --arch v3 --tools-version v1.57 --manifest-path programs/ringside_perps/Cargo.toml
 local-e2e/run.sh                  # builds, starts solana-test-validator on 127.0.0.1:8899 with both programs (upgradeable, authority = local wallet) + mock Metaplex, runs client/scripts/e2e-local.ts
 ```
 Result of `local-e2e/run.sh` on this box (SBF programs on a real local validator): **E2E OK**. Flow: init launch config -> test USDC -> vault + $5,000 LP -> launch token (0.1 SOL dev buy) -> buy -> `create_market` -> a $20 long refused with `AccountCap` and refunded after expiry -> $5 long filled (`open_positions` 1, `net_oi_total` $5) -> `crank_funding` with writable vault (snapshot = vault total) -> `resize_vault` no-op -> `request_withdrawal` (completion is 24 h away on this build) -> close ($2.57 back of $2.60 collateral after fees) -> all aggregates back to 0. Log: `/workspace/ringside-work-tools/e2e-run.log`.

@@ -7,6 +7,7 @@ set -euo pipefail
 . "$HOME/.cargo/env" 2>/dev/null || true
 export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
 cd "$(dirname "$0")/.."
+. scripts/sbf-common.sh
 
 # LAUNCH_ONLY=1: launchpad-only release. Only ringside_launch is checked and deployed; the perps program is not.
 # The build still covers both programs (`anchor build -p` for each; the zk program is excluded, its dev keys only build with devnet), so the audited launch .so is byte-for-byte what
@@ -15,13 +16,15 @@ LAUNCH_ONLY=${LAUNCH_ONLY:-0}
 case "$LAUNCH_ONLY" in 1|true|yes) PROGRAMS=(ringside_launch); MODE="launch-only";; *) PROGRAMS=(ringside_launch ringside_perps); MODE="full";; esac
 echo "▸ Release mode: $MODE (${PROGRAMS[*]})"
 
-echo "▸ Building for mainnet (no devnet feature)"
-(anchor build -p ringside_launch && anchor build -p ringside_perps) > /tmp/ringside-mainnet-build.log 2>&1 || { tail -30 /tmp/ringside-mainnet-build.log; exit 1; }
+echo "▸ Building for mainnet (no devnet feature, SBPFv3)"
+require_sbf_toolchain
+(anchor build -p ringside_launch --tools-version "$SBF_TOOLS_VERSION" && anchor build -p ringside_perps --tools-version "$SBF_TOOLS_VERSION") > /tmp/ringside-mainnet-build.log 2>&1 || { tail -30 /tmp/ringside-mainnet-build.log; exit 1; }
 if grep -qi "stack offset" /tmp/ringside-mainnet-build.log; then
   grep -i "stack offset" /tmp/ringside-mainnet-build.log | sed -E 's/.*Function ([^ ]+) Stack/\1: Stack/' | sort -u
   echo "✗ A function overflows its 4 KB stack frame. Fix it before deploying."
   exit 1
 fi
+require_sbpfv3 target/deploy/ringside_launch.so target/deploy/ringside_perps.so
 # Program binaries hold addresses as raw bytes, so decode the devnet Raydium ID and search for those.
 if python3 - target/deploy/ringside_launch.so <<'PY'
 import sys

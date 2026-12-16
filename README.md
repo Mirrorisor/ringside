@@ -49,7 +49,7 @@ cargo test -p ringside_perps -p ringside_launch     # unit tests, incl. Pyth par
 (cd tests-graduation && cargo test)                # migrate into real Raydium CPMM, graduate_market, pool dump vs band
 (cd client && npm i && npm test)                   # relayer policy, server and address tests (16)
 python3 sim/replay.py sim/data/launch-data.json    # risk replay on real launch data, ~10 s
-anchor build -- --features devnet                  # SBF build (Anchor 0.31.1); check for stack-frame warnings
+anchor build --tools-version v1.57 -- --features devnet   # SBPFv3 build (Agave 4.3.0, Anchor 0.31.3); check for stack-frame warnings
 ```
 
 The `devnet` feature gives curves 0.5 virtual SOL (so a curve sells out for ~1.5 SOL), uses Raydium's devnet program and config, and allows larger caps for testing. Build without it for mainnet.

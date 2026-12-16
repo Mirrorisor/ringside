@@ -12,8 +12,8 @@ path = "src/lib.rs"
 ringside_launch = { path = "../programs/ringside_launch", features = ["no-entrypoint"] }
 ringside_perps = { path = "../programs/ringside_perps", features = ["no-entrypoint"] }
 ringside_zk_perps = { path = "../programs/ringside_zk_perps", features = ["no-entrypoint", "devnet", "test-hooks"] }
-anchor-lang = "0.31.1"
-anchor-spl = "0.31.1"
+anchor-lang = "0.31.3"
+anchor-spl = "0.31.3"
 solana-program-test = "2.3"
 solana-sdk = "2.3"
 spl-token = { version = "7", features = ["no-entrypoint"] }

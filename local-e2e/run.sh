@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Local end-to-end run of the Ringside programs on solana-test-validator. No devnet/mainnet contact.
-# Prereqs (Ubuntu 22.04/24.04): see HARDENING.md ("Toolchain"): agave 2.3.13, anchor-cli 0.31.1, node 20+, `cd client && npm ci`.
+# Prereqs (Ubuntu 22.04/24.04): see HARDENING.md ("Toolchain"): agave 4.3.0, anchor-cli 0.31.3, node 20+, `cd client && npm ci`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
@@ -12,10 +12,10 @@ PERPS=FdgkU8W4pGfMHSxbL3ZAfAVmuKkP7vRogdZuF3NzRnLw
 MPL=metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s
 
 echo "== build SBF programs (anchor build; features are per program, a plain workspace build-sbf would strip launch's entrypoint)"
-anchor build -p ringside_launch >/dev/null && anchor build -p ringside_perps >/dev/null   # not the zk program: dev keys only build with --features devnet
+anchor build -p ringside_launch --tools-version v1.57 >/dev/null && anchor build -p ringside_perps --tools-version v1.57 >/dev/null   # SBPFv3; not the zk program: dev keys only build with --features devnet
 git checkout -- target/idl 2>/dev/null || true   # keep the committed IDL formatting
 echo "== build the mock Metaplex program"
-(cd local-e2e/mock-metaplex && cargo build-sbf >/dev/null)
+(cd local-e2e/mock-metaplex && cargo build-sbf --arch v3 >/dev/null)
 
 [ -f "$WALLET" ] || solana-keygen new --no-bip39-passphrase --silent -o "$WALLET"
 ME=$(solana-keygen pubkey "$WALLET")

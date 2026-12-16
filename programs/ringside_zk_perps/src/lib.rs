@@ -20,7 +20,7 @@ pub use verify::{verify, ZkProof};
 #[cfg(not(feature = "devnet"))]
 const _: () = assert!(!vk::VK_IS_DEV, "DEV verifying keys in a non-devnet build");
 
-declare_id!("ELWP3hF8aae8fkdDrA8bzG22U6bK27WoAfYa2orEV2pF");
+declare_id!("5W81v1LjznaK8m4cbxLVeFUgzF1w8hjRwze2fzPpPbUM");
 
 #[program]
 pub mod ringside_zk_perps {
