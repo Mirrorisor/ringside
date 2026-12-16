@@ -96,6 +96,12 @@ impl Env {
         self.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await.unwrap();
     }
 
+    /// The owner's close request on a launch market: it reads the anchor, like the out-of-range observation.
+    async fn request_close_on(&mut self, id: u64, owner: &solana_sdk::signature::Keypair, l: &Launch) {
+        let ix = with(self.request_close_ix(id, owner.pubkey()), &[l.perps]);
+        self.send(&[ix], &[owner]).await.unwrap();
+    }
+
     /// Moves one slot at a time (a longer warp right after `set_account` upsets solana-program-test's accounts-hash cache).
     async fn step(&mut self, slots: u64) {
         for _ in 0..slots {
@@ -188,7 +194,7 @@ async fn private_close_on_a_launch_waits_for_the_anchor_to_catch_up() {
     // The token drops 5% and the long asks to close at the anchor that has not followed yet.
     env.step(1).await;
     let o = env.owner.insecure_clone();
-    env.request_close(1, &o).await.unwrap();
+    env.request_close_on(1, &o, &l).await;
     env.step(10).await;
     env.launch_at(&l, A, A, down(500)).await;
     fails_with(env.send(&[with(env.fill_close_ix(1), &[l.perps, l.curve])], &[]).await, ZkError::SpotOutsideBand);
@@ -217,7 +223,7 @@ async fn pending_close_stuck_by_the_launch_rule(env: &mut Env) -> Launch {
     env.send(&[with(env.fill_ix(1), &[l.perps, l.curve])], &[]).await.unwrap();
     env.step(1).await;
     let o = env.owner.insecure_clone();
-    env.request_close(1, &o).await.unwrap();
+    env.request_close_on(1, &o, &l).await;
     env.step(10).await;
     let anchor = env.account(1).await.lo - 1;
     env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
@@ -255,7 +261,7 @@ async fn pending_close_with_a_running_clock_is_forfeited_when_spot_leaves_the_ba
     env.send(&[with(env.fill_ix(1), &[l.perps, l.curve])], &[]).await.unwrap();
     env.step(1).await;
     let o = env.owner.insecure_clone();
-    env.request_close(1, &o).await.unwrap();
+    env.request_close_on(1, &o, &l).await;
     env.step(10).await;
     // The anchor is below lo but spot and TWAP agree with it: the close could fill, and the clock runs.
     let anchor = env.account(1).await.lo - 1;
@@ -287,7 +293,7 @@ async fn a_close_requested_after_the_clock_started_still_pays_the_penalty() {
     env.step(2).await;
     env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
     let o = env.owner.insecure_clone();
-    env.request_close(1, &o).await.unwrap();
+    env.request_close_on(1, &o, &l).await;
     env.step(test_params().grace_slots).await;
     env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
     let ix = with(env.forfeit_ix(1, env.authority_usdc), &[l.perps]);
@@ -314,10 +320,42 @@ async fn pushing_spot_out_of_the_band_cannot_block_a_forfeit() {
     // The owner trades spot out of the band (and may ask to close): liquidation prices at the mark alone and still goes through.
     env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
     let o = env.owner.insecure_clone();
-    env.request_close(1, &o).await.unwrap();
+    env.request_close_on(1, &o, &l).await;
     let ix = with(env.forfeit_ix(1, env.authority_usdc), &[l.perps]);
     env.send(&[ix], &[]).await.unwrap();
     let a = env.account(1).await;
     assert_eq!(a.status, Status::Forfeited);
     assert_eq!(a.forfeit_penalty_bps, test_params().forfeit_penalty_bps, "the clock predates the close request");
+}
+
+#[tokio::test]
+async fn a_close_requested_after_the_mark_left_range_but_before_anyone_observed_it_pays_the_penalty() {
+    let mut env = setup().await;
+    let l = env.init_launch_market().await;
+    env.request_launch_open(&l).await;
+    env.step(10).await;
+    env.launch_at(&l, A, A, A).await;
+    env.send(&[with(env.fill_ix(1), &[l.perps, l.curve])], &[]).await.unwrap();
+    env.step(1).await;
+    // The anchor trails a crash below lo and spot runs further, so the close cannot fill. Nobody has called mark_out_of_range yet.
+    let anchor = env.account(1).await.lo - 1;
+    env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
+    assert_eq!(env.account(1).await.out_of_range_since, 0);
+    // The owner asks to close first: the request itself starts the clock, and is not refused.
+    let o = env.owner.insecure_clone();
+    env.request_close_on(1, &o, &l).await;
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::PendingClose);
+    assert_ne!(a.out_of_range_since, 0, "the request started the clock");
+    // The first observation by anyone, then grace, then the forfeit.
+    env.step(1).await;
+    env.send(&[with(env.oor_ix(1), &[l.perps])], &[]).await.unwrap();
+    env.step(test_params().grace_slots).await;
+    env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
+    let ix = with(env.forfeit_ix(1, env.authority_usdc), &[l.perps]);
+    env.send(&[ix], &[]).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::Forfeited);
+    assert_eq!(a.forfeit_penalty_bps, test_params().forfeit_penalty_bps, "a late close pays the penalty");
+    assert_eq!(a.claim_window_secs, test_params().claim_window_secs, "and gets the normal claim window");
 }

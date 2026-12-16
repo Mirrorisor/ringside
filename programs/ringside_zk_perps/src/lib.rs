@@ -384,10 +384,27 @@ pub mod ringside_zk_perps {
     }
 
     /// Owner only: asks to close. A keeper fills it after the fill delay at the then-current mark.
+    /// On a market priced from an account, pass that account (as for `mark_out_of_range`): if the position is already out of range and its
+    /// clock is not running, the request starts the clock, so asking to close does not make a late exit look like an early one.
+    /// A price that is only stale is skipped; any other price error fails the request.
     pub fn request_close(ctx: Context<RequestClose>) -> Result<()> {
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::Open, ZkError::WrongStatus);
         let clock = Clock::get()?;
+        let m = &ctx.accounts.market;
+        match current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp) {
+            Ok(Mark { q64: mark, slot: price_slot, .. }) => {
+                if a.out_of_range_since == 0 && a.out_of_range(mark, clock.unix_timestamp) {
+                    a.out_of_range_since = clock.slot.max(1);
+                    a.oor_price_slot = price_slot;
+                }
+            }
+            Err(e) => {
+                if !no_usable_price(&e, m, ctx.remaining_accounts) {
+                    return Err(e);
+                }
+            }
+        }
         a.status = Status::PendingClose;
         a.request_slot = clock.slot;
         // Until the close fill, the request time (a Pyth fill needs a price published after it).
@@ -447,8 +464,8 @@ pub mod ringside_zk_perps {
 
     /// Permissionless forced close of an open or closing (`PendingClose`) position that stayed out of range (or expired) for `grace_slots`.
     /// Same bookkeeping as `fill_close` at the current mark, priced at the mark alone for every status (the launch fill rule does not
-    /// apply); the owner keeps the right to claim (with the penalty) until the claim window ends. A `PendingClose` position whose
-    /// out-of-range clock started after its close was requested is forfeited with no penalty and the settle window instead.
+    /// apply); the owner keeps the right to claim (with the penalty) until the claim window ends. A `PendingClose` position whose close
+    /// was requested while it was still in range and unexpired is forfeited with no penalty and the settle window instead.
     /// The keeper is paid `keeper_reward` (or what insurance holds).
     pub fn forfeit(ctx: Context<Forfeit>) -> Result<()> {
         let clock = Clock::get()?;
@@ -469,10 +486,10 @@ pub mod ringside_zk_perps {
             a.oor_price_slot = 0;
             return Ok(());
         }
-        // A close requested before the out-of-range clock started was stuck behind the launch fill rule through no fault of the
-        // owner (ZKP-02): its exit terms were fixed already, so it is forfeited without the late-claim penalty and keeps the
-        // longer settle window. A close requested after the clock started gets no such relief.
-        if a.status == Status::PendingClose && a.out_of_range_since > a.request_slot {
+        // A close that was already pending when the position left range (it was requested before the clock started and before the range
+        // expired) is forfeited without the late-claim penalty and keeps the longer settle window (ZKP-02). A close requested after the
+        // position was out of range gets no such relief. `closed_ts` still holds the request time here.
+        if a.status == Status::PendingClose && a.out_of_range_since > a.request_slot && a.closed_ts <= a.range_expiry {
             a.forfeit_penalty_bps = 0;
             a.claim_window_secs = a.claim_window_secs.max(a.settle_window_secs);
         }

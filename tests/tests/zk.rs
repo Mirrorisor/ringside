@@ -1030,6 +1030,76 @@ async fn forfeited_pending_close_claims_without_penalty_in_the_settle_window() {
     assert_eq!(env.market().await.insurance, 500_000);
 }
 
+/// Honest closer: asked to close while in range and unexpired. The waived forfeit keeps the owner's claim open through the settle window.
+#[tokio::test]
+async fn waived_forfeit_stores_the_longer_window_and_sweep_waits_for_it() {
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_win");
+    env.open_for_refresh().await;
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    env.warp(1).await;
+    env.advance_clock(86_400 + 1).await;
+    let hi = TEST_MARK_Q64 * 11_000 / 10_000;
+    env.set_mark(hi).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.observe_until(since + 300, hi).await;
+    env.forfeit(1).await.unwrap();
+    let (a, m0) = (env.account(1).await, env.market().await);
+    assert_eq!((a.forfeit_penalty_bps, a.claim_window_secs), (0, m0.settle_window_secs));
+    assert!(m0.settle_window_secs > m0.claim_window_secs);
+    // Past the ordinary claim window but inside the settle window: nobody can sweep, and the owner can still settle.
+    let sl = env.slot().await;
+    env.at(sl + 1, hi).await;
+    env.set_ts(a.closed_ts + m0.claim_window_secs + 1).await;
+    assert_eq!(custom_err(env.sweep(1).await.unwrap_err()), code(ZkError::ClaimWindowOpen));
+    env.warp(1).await;
+    env.set_ts(a.closed_ts + m0.claim_window_secs + 2).await;
+    env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Done);
+}
+
+/// The range expired while the owner asked to close: the mark was fresh, so the request itself starts the clock and the exit is late.
+#[tokio::test]
+async fn a_close_requested_after_the_range_expired_pays_the_penalty() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    env.advance_clock(86_400 + 1).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    assert_ne!(env.account(1).await.out_of_range_since, 0, "the request started the clock");
+    env.warp(1).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.observe_until(since + 300, TEST_MARK_Q64).await;
+    env.forfeit(1).await.unwrap();
+    let (a, m) = (env.account(1).await, env.market().await);
+    assert_eq!(a.status, Status::Forfeited);
+    assert_eq!((a.forfeit_penalty_bps, a.claim_window_secs), (m.forfeit_penalty_bps, m.claim_window_secs));
+}
+
+/// Same, but the price was stale at the request (so the request could not read the range): the expiry alone denies the waiver.
+#[tokio::test]
+async fn a_close_requested_after_expiry_on_a_stale_price_still_pays_the_penalty() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    env.warp(200).await; // the mark is now older than max_mark_age_slots
+    env.advance_clock(86_400 + 1).await;
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    assert_eq!(env.account(1).await.out_of_range_since, 0, "nothing could be observed");
+    env.warp(1).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.observe_until(since + 300, TEST_MARK_Q64).await;
+    env.forfeit(1).await.unwrap();
+    let (a, m) = (env.account(1).await, env.market().await);
+    assert_eq!((a.status, a.forfeit_penalty_bps, a.claim_window_secs), (Status::Forfeited, m.forfeit_penalty_bps, m.claim_window_secs));
+}
+
 #[tokio::test]
 async fn late_claim_penalty_is_bounded_by_the_payout() {
     let mut env = setup().await;

@@ -373,8 +373,8 @@
       "docs": [
         "Permissionless forced close of an open or closing (`PendingClose`) position that stayed out of range (or expired) for `grace_slots`.",
         "Same bookkeeping as `fill_close` at the current mark, priced at the mark alone for every status (the launch fill rule does not",
-        "apply); the owner keeps the right to claim (with the penalty) until the claim window ends. A `PendingClose` position whose",
-        "out-of-range clock started after its close was requested is forfeited with no penalty and the settle window instead.",
+        "apply); the owner keeps the right to claim (with the penalty) until the claim window ends. A `PendingClose` position whose close",
+        "was requested while it was still in range and unexpired is forfeited with no penalty and the settle window instead.",
         "The keeper is paid `keeper_reward` (or what insurance holds)."
       ],
       "discriminator": [
@@ -1187,7 +1187,10 @@
     {
       "name": "request_close",
       "docs": [
-        "Owner only: asks to close. A keeper fills it after the fill delay at the then-current mark."
+        "Owner only: asks to close. A keeper fills it after the fill delay at the then-current mark.",
+        "On a market priced from an account, pass that account (as for `mark_out_of_range`): if the position is already out of range and its",
+        "clock is not running, the request starts the clock, so asking to close does not make a late exit look like an early one.",
+        "A price that is only stale is skipped; any other price error fails the request."
       ],
       "discriminator": [
         82,

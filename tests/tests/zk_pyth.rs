@@ -145,7 +145,7 @@ async fn pyth_market_opens_and_closes_only_at_prices_published_after_the_request
 
     // Close: request at T0 + 10, then the same rule for the close price.
     env.step(1, T0 + 10).await;
-    env.request_close(1, &o).await.unwrap();
+    env.send(&[priced(env.request_close_ix(1, o.pubkey()), feed_key())], &[&o]).await.unwrap();
     assert_eq!(env.account(1).await.closed_ts, T0 + 10);
     env.step(10, T0 + 14).await;
     env.post(T0 + 9).await;
