@@ -23,6 +23,8 @@ your entry, or see your size while the trade is live.
 | Side, size, leverage while open, if the owner hands the opening to a refresh delegate | owner and that delegate |
 | That a wallet has a keyring, and how many ways in of each kind (passkey, recovery code, wallet signature); a passkey envelope shows only a hash of its credential id | everyone |
 | Side, size, leverage while open, for anyone who gets one way in: a synced passkey, the recovery code, or the wallet's signature over the site's sign-in text. Moving funds still needs the owner wallet | owner and that person |
+| That an owner has a session key, its terms (markets, tier cap, opens, expiry) and the float left (`ZkSession` and its float account) | everyone |
+| Side, size, leverage of positions a session key opens or settles: the key holder makes their proofs | owner and the session key's holder |
 
 Not post-quantum: Groth16 rests on elliptic-curve pairings.
 
@@ -106,6 +108,38 @@ The delegate can only move the range: it cannot request a close, settle, or move
 needs the position's opening (`posSecret`, side, size, salt), which the owner hands over off chain; that tells the
 delegate the side and size. A new position later opened at the same address does not inherit an old delegate,
 because the entry is pinned to the commitment it was set for.
+
+## Session keys
+
+An owner can hand a short-lived key (an app tab, a bot) a float of USDC and caps, so it can trade without the owner
+wallet signing each step (`programs/ringside_zk_perps/src/session.rs`):
+
+- `create_session(session_key, markets, max_tier_index, max_opens, expiry_slot, float, manage_all)` (owner signs) creates
+  `["zksess", owner, session_key]` and moves `float` into `["zksessfloat", session]`, a token account the session PDA owns.
+  1 to 4 distinct markets, at least one open, a float above zero, and an expiry within about 7 days (1,512,000 slots).
+- `request_open_session` (session key signs, pays the account's rent) runs exactly what `request_open` runs, for the
+  owner, but only on a listed market of the float's mint, at a tier index up to the cap, while opens are left and the
+  float can pay the tier. The tier moves from the float to the vault.
+- `refresh_session`, `request_close_session` and `settle_session` (session key signs) run exactly what `refresh`,
+  `request_close` and `settle` run, on the owner's positions that this session opened, inside its listed markets and
+  tier cap. Only an owner who set `manage_all` lets the key act on positions it did not open (same market and tier
+  limits). A settlement pays only into the owner's associated token account, and the proof binds that account.
+- Every session instruction also names `session_created_slot`, the slot its session was created in, so a request signed
+  before a session was revoked and re-created at the same address cannot land on the new one.
+- Which session opened a position is kept in a 40-byte tail after the `ZkAccount` fields (session PDA, then its
+  `created_slot`), only on accounts a session opens; the `ZkAccount` layout is unchanged, so accounts from before an
+  upgrade stay readable. Sessions created by an older build with up to 3 markets still load (`manage_all` off, `created_slot` 0);
+  one with 4 markets does not, so revoke those before upgrading a cluster. Devnet runs main, which has no sessions.
+- `revoke_session(session_created_slot)` (owner or session key signs, expired or not, not in the creation slot) returns the rest of the float to a token account the
+  owner owns, and all rent to the owner.
+
+Every position a session opens belongs to the owner, so fills, refunds, forfeits and claims work as for any other
+position, and refunds go to the owner, not the float. The session key never signs as the owner, so `lp_withdraw`,
+`close_account`, `set_refresher`, `clear_refresher` and the keyring instructions all refuse it. A leaked session key
+can lose the float (open and forfeit by the key itself) and can ask to close the positions it may manage: only those
+it opened, or, with `manage_all`, the owner's positions inside its markets and tier cap. A position asked to close can
+no longer be refreshed, and one not settled in time is swept to the LP (tests in `tests/tests/zk_session.rs`). The
+tier cap is an index: `set_params` can change what a tier costs, but never past what is left in the float.
 
 ## Keyring
 

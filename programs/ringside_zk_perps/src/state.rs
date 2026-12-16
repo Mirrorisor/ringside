@@ -312,6 +312,34 @@ pub enum ZkError {
     KeyringNeedsEnvelope,
     #[msg("the keyring changed since it was read; read it again")]
     KeyringStale,
+    #[msg("a session key must be a real key other than the owner")]
+    SessionBadKey,
+    #[msg("session terms out of range: 1 to 4 distinct markets, at least one open and a float above zero")]
+    SessionBadTerms,
+    #[msg("a session must end after the current slot and within about 7 days")]
+    SessionBadExpiry,
+    #[msg("this session has expired")]
+    SessionExpired,
+    #[msg("this session may not open on that market")]
+    SessionMarketNotListed,
+    #[msg("this session may not open at that tier")]
+    SessionTierTooHigh,
+    #[msg("this session has used all its opens")]
+    SessionOpensUsed,
+    #[msg("the position does not belong to this session's owner")]
+    SessionWrongOwner,
+    #[msg("the market's mint is not the session float's mint")]
+    SessionWrongMint,
+    #[msg("the session float cannot pay this tier")]
+    SessionFloatTooLow,
+    #[msg("this session did not open the position and may not manage all of the owner's positions")]
+    SessionNotOpener,
+    #[msg("a session settles only into the owner's associated token account")]
+    SessionWrongDest,
+    #[msg("the session was re-created since this request was signed")]
+    SessionStale,
+    #[msg("a session cannot be revoked in the slot it was created in")]
+    SessionTooNew,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
