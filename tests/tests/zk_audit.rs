@@ -55,8 +55,9 @@ fn rated_params() -> MarketParams {
 async fn rated_open(env: &mut Env) -> i64 {
     let t0 = ts(env).await;
     let ix = init_with(env, rated_params());
+    let ext = env.init_ext_ix();
     let a = env.authority.insecure_clone();
-    env.send(&[ix], &[&a]).await.unwrap();
+    env.send(&[ix, ext], &[&a]).await.unwrap();
     env.set_mark(TEST_MARK_Q64).await;
     let ix = env.deposit_ix(300_000 * USDC);
     env.send(&[ix], &[&a]).await.unwrap();

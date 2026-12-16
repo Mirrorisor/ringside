@@ -1,0 +1,77 @@
+//! Audit 15 Dec 2026: proof-of-concept tests, ported so they prove the fixes. Each keeps its original name and its original
+//! exploit steps, and now asserts that the exploit fails.
+//! Run: cd tests && cargo test --features devnet --test zk_audit_1215
+//!
+//! ZKP-04: a refund cannot be blocked by the owner's token account, and a request that ends is no longer liable.
+
+mod zk_common;
+use zk_common::*;
+
+use ringside_zk_perps as zk;
+use zk::testing::{test_params, TEST_MARK_Q64};
+use solana_sdk::signature::Signer;
+use zk::Status;
+
+const A: u128 = TEST_MARK_Q64;
+
+#[tokio::test]
+async fn zkp04_refund_path_blocked_by_missing_owner_token_account() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    let reserved = env.market().await.liable_payout_total;
+    assert!(reserved > 0);
+    let owner_usdc = env.owner_usdc;
+    env.drop_token_account(owner_usdc).await;
+
+    // After the delay the mark is 5% up, outside the proven band: the fill must refund. It no longer needs the owner's token account:
+    // the refund lands in the owner's claim account and the request ends.
+    env.warp(10).await;
+    env.set_mark(A * 10_500 / 10_000).await;
+    env.fill(1).await.expect("the refund does not need the owner's token account");
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::Done);
+    let tier = a.collateral + a.open_fee_paid;
+    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(tier), "the whole tier is waiting in the claim account");
+    assert_eq!(env.market().await.liable_payout_total, 0, "the reserve is released at the refund");
+
+    // The 'open later at a band price' choice is gone: the request is over.
+    env.warp(100).await;
+    env.set_mark(A).await;
+    let e = env.fill(1).await.unwrap_err();
+    assert_eq!(custom_err(e), code(zk::ZkError::WrongStatus));
+    assert_eq!(env.account(1).await.status, Status::Done);
+
+    // The owner can take the refund as soon as they have a token account again.
+    env.ctx.set_account(&owner_usdc, &packed_token(env.owner.pubkey(), 0).into());
+    let o = env.owner.insecure_clone();
+    let ix = env.withdraw_claim_ix(o.pubkey(), owner_usdc);
+    env.send(&[ix], &[&o]).await.unwrap();
+    assert_eq!(env.token_balance(owner_usdc).await, tier);
+    assert_eq!(env.claim_balance(&o.pubkey()).await, Some(0));
+}
+
+#[tokio::test]
+async fn zkp04b_dead_request_without_owner_token_account_stays_liable_forever() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    let liable = env.market().await.liable_payout_total;
+    let insurance0 = env.market().await.insurance;
+    let owner_usdc = env.owner_usdc;
+    env.drop_token_account(owner_usdc).await;
+    // Past the open window and the stale deadline: every fill refunds, and now one can.
+    env.warp(10 + test_params().open_window_slots + 4 * test_params().max_mark_age_slots + 10).await;
+    env.set_mark(A).await;
+    env.fill(1).await.expect("a dead request ends even though the owner has no token account");
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::Done);
+    let m = env.market().await;
+    assert_eq!(m.liable_payout_total, liable - (a.collateral as u128 + a.open_fee_paid as u128) * a.max_payout_mult as u128, "no longer liable");
+    assert_eq!((m.liable_accounts, m.liable_tier_total), (0, 0));
+    // Under today's expiry rule (T3 replaces it) the open fee of an expired request goes to insurance; the collateral is the refund.
+    assert_eq!(m.insurance, insurance0 + a.open_fee_paid);
+    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(a.collateral));
+}

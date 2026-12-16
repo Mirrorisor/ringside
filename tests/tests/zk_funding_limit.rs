@@ -70,7 +70,8 @@ async fn fz4_saturated_index_keeps_close_forfeit_and_set_params_alive() {
     let mut p = test_params();
     p.rate_per_hour = bad_rate;
     p.max_rate_per_hour = bad_rate;
-    assert!(set_params(&mut env, p).await.is_err(), "validate_params refuses the rate");
+    let e = set_params(&mut env, p).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadParams), "validate_params refuses the rate");
 
     // Account 1 asks to close; account 2 goes out of range with its clock started.
     let o = env.owner.insecure_clone();
@@ -147,4 +148,40 @@ async fn request_open_refused_near_the_funding_limit() {
     env.set_mark(TEST_MARK_Q64).await;
     env.request(1, &f, TIER).await.unwrap();
     assert_eq!(env.account(1).await.status, Status::PendingOpen);
+}
+
+/// `request_open` accrues the funding index to now before the near-limit check, so a market nobody has cranked cannot let a
+/// request through on a stale (lower) stored index.
+#[tokio::test]
+async fn request_open_accrues_funding_before_the_near_limit_check() {
+    let mut env = setup().await;
+    env.ready().await;
+    let m = env.market().await;
+    let (fm, slack) = (fmax(&m), refresh_slack(m.max_rate_per_hour, m.refresh_slack_secs));
+    let rate = m.max_rate_per_hour;
+    assert!(rate >= 3600);
+    let f = open_fixture("open_long_ok");
+
+    // The stored index sits exactly one hour of funding below the limit's headroom, and the market has not been cranked for that hour.
+    // The stored value passes the check; the accrued one is `rate` past the headroom.
+    let one_hour = rate; // rate_per_hour x 3600 s / 3600
+    env.force_market(|m| {
+        m.rate_per_hour = rate;
+        m.funding_index = INDEX_MAX - fm - slack - 1;
+        m.last_funding_ts -= 3600;
+    })
+    .await;
+    let e = env.request(1, &f, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::FundingNearLimit), "refused on the accrued index, not the stored one");
+    assert!(env.ctx.banks_client.get_account(env.account_key(1)).await.unwrap().is_none());
+
+    // Control: with the stored index two hours of funding below the headroom the accrued one (about one hour closer) still fits, so the
+    // request goes ahead, and the index is accrued by the request.
+    let stored = INDEX_MAX - fm - slack - 2 * one_hour;
+    env.force_market(|m| m.funding_index = stored).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    env.request(1, &f, TIER).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::PendingOpen);
+    let m = env.market().await;
+    assert!(m.funding_index >= stored + one_hour && m.funding_index <= INDEX_MAX - fm - slack, "request_open accrued the index to now");
 }

@@ -529,16 +529,18 @@ async fn fill_refund_goes_only_to_the_owners_token_account() {
     env.request(1, &f, TIER).await.unwrap();
     env.warp(10).await;
     env.set_mark(TEST_MARK_Q64 / 100 * 102).await;
-    // a keeper redirecting the refund to their own token account is refused by the authority constraint
+    // A keeper naming a token account of their own for the refund gets nothing (ZKP-04: it used to fail, now the refund goes to the
+    // owner's claim account instead): the money can only reach the owner.
     let thief = Pubkey::new_unique();
     env.ctx.set_account(&thief, &packed_token(Pubkey::new_unique(), 0).into());
     let mut ix = env.fill_ix(1);
-    ix.accounts[3].pubkey = thief;
-    let e = env.send(&[ix], &[]).await.unwrap_err();
-    assert!(matches!(e.unwrap(), TransactionError::InstructionError(_, InstructionError::Custom(_))));
-    assert_eq!(env.account(1).await.status, Status::PendingOpen);
-    env.fill(1).await.unwrap();
-    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+    env.redirect_owner_usdc(&mut ix, thief);
+    env.send(&[ix], &[]).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::Done);
+    assert_eq!(env.token_balance(thief).await, 0);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC, "the owner's own account is untouched");
+    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(a.collateral + a.open_fee_paid));
 }
 
 #[tokio::test]
@@ -552,15 +554,15 @@ async fn keeper_fill_opens_without_the_owners_token_account() {
     env.warp(10).await;
     env.set_mark(TEST_MARK_Q64).await;
     let mut ix = env.fill_ix(1);
-    ix.accounts[3].pubkey = Pubkey::new_unique(); // nothing there
+    env.redirect_owner_usdc(&mut ix, Pubkey::new_unique()); // nothing there
     env.send(&[ix], &[]).await.unwrap();
     let a = env.account(1).await;
     assert_eq!((a.status, a.entry_q64), (Status::Open, TEST_MARK_Q64));
 }
 
 #[tokio::test]
-async fn fill_refund_needs_the_owners_token_account() {
-    // A refund still goes only to a token account of the owner: with none there the refund waits.
+async fn fill_refund_without_the_owners_token_account_goes_to_the_claim_account() {
+    // ZKP-04: this used to wait (the refund needed the owner's token account). Now it lands in the owner's claim account.
     let mut env = setup().await;
     env.ready().await;
     let f = open_fixture("open_long_ok");
@@ -568,12 +570,12 @@ async fn fill_refund_needs_the_owners_token_account() {
     env.warp(10).await;
     env.set_mark(TEST_MARK_Q64 / 100 * 102).await;
     let mut ix = env.fill_ix(1);
-    ix.accounts[3].pubkey = Pubkey::new_unique();
-    let e = env.send(&[ix], &[]).await.unwrap_err();
-    assert_eq!(custom_err(e), anchor_lang::error::ErrorCode::AccountOwnedByWrongProgram as u32);
-    assert_eq!(env.account(1).await.status, Status::PendingOpen);
-    env.fill(1).await.unwrap();
-    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+    env.redirect_owner_usdc(&mut ix, Pubkey::new_unique());
+    env.send(&[ix], &[]).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::Done);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC);
+    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(a.collateral + a.open_fee_paid));
 }
 
 #[tokio::test]

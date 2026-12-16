@@ -68,6 +68,12 @@ pub struct MarketParams {
 }
 
 pub const ZK_ACCOUNT_SEED: &[u8] = b"zkacct";
+/// `["zkmktext", market]`: the market's extension account (mark history, insurance bookkeeping).
+pub const ZK_MARKET_EXT_SEED: &[u8] = b"zkmktext";
+/// `["zkclaim", market, owner]`: the owner's claim token account for refunds their own token account could not take (ZKP-04).
+pub const ZK_CLAIM_SEED: &[u8] = b"zkclaim";
+/// How many authority marks `ZkMarketExt` keeps: the last 64 distinct postings, in slot order.
+pub const MARK_RING_LEN: usize = 64;
 
 pub const ZK_REFRESHER_SEED: &[u8] = b"zkrefresher";
 
@@ -152,6 +158,52 @@ pub struct ZkAccount {
     /// the unix time of the request instead: a Pyth price must have been published after it to fill.
     pub closed_ts: i64,
     pub bump: u8,
+}
+
+/// One authority mark posting in `ZkMarketExt::marks`.
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug, Default, InitSpace)]
+pub struct MarkEntry {
+    pub slot: u64,
+    pub q64: u128,
+}
+
+/// Per-market extension (`["zkmktext", market]`), created by `init_market_ext`. A separate account because `ZkMarket`
+/// has no spare bytes and is live on devnet at its current size. 8 + 1672 bytes.
+#[account]
+#[derive(InitSpace)]
+pub struct ZkMarketExt {
+    pub market: Pubkey,
+    /// The slot `init_market_ext` ran: the mark ring is complete from this slot on.
+    pub init_slot: u64,
+    /// Insurance currently moved into `lp_capital` to back the payout reserve (ZKP-09). Repaid ahead of LP withdrawals.
+    pub ins_lent: u64,
+    /// The pending insurance sweep (0 = none) and the time it may run.
+    pub sweep_amount: u64,
+    pub sweep_eta: i64,
+    /// Marks appended since init; entry `i` lives at `marks[i % MARK_RING_LEN]`.
+    pub mark_seq: u64,
+    pub marks: [MarkEntry; MARK_RING_LEN],
+    pub bump: u8,
+    /// Zeroed; room for later fields without a resize.
+    pub _reserved: [u8; 63],
+}
+
+impl ZkMarketExt {
+    /// The most recent ring entry, if any.
+    pub fn last_mark(&self) -> Option<MarkEntry> {
+        (self.mark_seq > 0).then(|| self.marks[((self.mark_seq - 1) % MARK_RING_LEN as u64) as usize])
+    }
+
+    /// Appends a mark posted at `slot` if it is a new posting (a later slot than the last entry, or the ring is empty).
+    /// Returns whether it appended. OC-04 allows only an unchanged mark in the same slot, which appends nothing.
+    pub fn push_mark(&mut self, slot: u64, q64: u128) -> bool {
+        if self.last_mark().is_some_and(|e| slot <= e.slot) {
+            return false;
+        }
+        self.marks[(self.mark_seq % MARK_RING_LEN as u64) as usize] = MarkEntry { slot, q64 };
+        self.mark_seq = self.mark_seq.saturating_add(1);
+        true
+    }
 }
 
 #[account]
@@ -333,6 +385,14 @@ pub enum ZkError {
     PayoutAboveCap,
     #[msg("the funding index is too close to its limit for a new position")]
     FundingNearLimit,
+    #[msg("an insurance sweep is already pending")]
+    SweepPending,
+    #[msg("no insurance sweep is ready (none pending, delay not over, or insurance is backing the reserve)")]
+    SweepNotReady,
+    #[msg("nothing to sweep: insurance is at or below its floor")]
+    SweepAboveCap,
+    #[msg("the claim balance is zero")]
+    NothingToClaim,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -1200,6 +1260,56 @@ mod tests {
         l.pm = perps_bytes(l.curve_key, a, slot, 1);
         m.price_source = PriceSource::PerpsMarket(l.pm_key);
         assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), bad, "graduated market without its pool");
+    }
+
+    /// The live devnet `ZkMarket` (`zk-devnet-deploy-v6`) is 8 + 385 bytes with no spare field; this release adds none.
+    #[test]
+    fn zk_market_layout_is_pinned_to_the_live_devnet_size() {
+        assert_eq!(ZkMarket::INIT_SPACE, 385);
+    }
+
+    /// Likewise `ZkAccount` (8 + 427): bytes after it are claimed by the sessions opener tail, so it must not grow.
+    #[test]
+    fn zk_account_layout_is_pinned_to_the_live_devnet_size() {
+        assert_eq!(ZkAccount::INIT_SPACE, 427);
+    }
+
+    #[test]
+    fn zk_market_ext_layout() {
+        assert_eq!(MarkEntry::INIT_SPACE, 24);
+        // market 32 + init_slot 8 + ins_lent 8 + sweep_amount 8 + sweep_eta 8 + mark_seq 8 + 64 x 24 + bump 1 + reserved 63
+        assert_eq!(ZkMarketExt::INIT_SPACE, 32 + 8 + 8 + 8 + 8 + 8 + MARK_RING_LEN * 24 + 1 + 63);
+        assert_eq!(ZkMarketExt::INIT_SPACE, 1672);
+    }
+
+    fn ext() -> ZkMarketExt {
+        ZkMarketExt::try_deserialize(&mut &{
+            let mut d = ZkMarketExt::DISCRIMINATOR.to_vec();
+            d.extend(vec![0u8; ZkMarketExt::INIT_SPACE]);
+            d
+        }[..])
+        .unwrap_or_else(|_| panic!("zeroed ext"))
+    }
+
+    #[test]
+    fn mark_ring_appends_one_entry_per_slot_and_wraps() {
+        let mut e = ext();
+        assert_eq!(e.last_mark(), None);
+        assert!(e.push_mark(10, 100), "the first posting always appends");
+        assert!(!e.push_mark(10, 100), "same slot: nothing");
+        assert!(!e.push_mark(9, 100), "an earlier slot never appends");
+        assert!(e.push_mark(11, 100), "an unchanged mark in a later slot is a posting");
+        assert_eq!((e.mark_seq, e.last_mark()), (2, Some(MarkEntry { slot: 11, q64: 100 })));
+        // Entry i lives at i % 64; after 70 postings the first 6 are overwritten.
+        let mut e = ext();
+        for i in 0..70u64 {
+            assert!(e.push_mark(1 + i, 1000 + i as u128));
+        }
+        assert_eq!(e.mark_seq, 70);
+        assert_eq!(e.marks[0], MarkEntry { slot: 65, q64: 1064 });
+        assert_eq!(e.marks[5], MarkEntry { slot: 70, q64: 1069 });
+        assert_eq!(e.marks[6], MarkEntry { slot: 7, q64: 1006 });
+        assert_eq!(e.last_mark(), Some(MarkEntry { slot: 70, q64: 1069 }));
     }
 
     #[test]

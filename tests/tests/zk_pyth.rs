@@ -81,7 +81,8 @@ impl Env {
         p.price_source = PriceSource::Pyth(FEED);
         let a = self.authority.insecure_clone();
         let ix = self.init_ix_with(TEST_MARKET_ID, p, a.pubkey(), a.pubkey());
-        self.send(&[ix], &[&a]).await.unwrap();
+        let ext = self.init_ext_ix();
+        self.send(&[ix, ext], &[&a]).await.unwrap();
         let ix = self.deposit_ix(300_000 * USDC);
         self.send(&[ix], &[&a]).await.unwrap();
         self.warp(1).await;

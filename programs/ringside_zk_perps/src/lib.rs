@@ -5,6 +5,7 @@ use anchor_lang::prelude::*;
 use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
 
 pub mod inputs;
+pub mod insurance;
 pub mod keyring;
 pub mod state;
 pub mod verify;
@@ -12,6 +13,7 @@ pub mod vk;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod testing;
 
+pub use insurance::*;
 pub use keyring::*;
 pub use state::*;
 pub use verify::{verify, ZkProof};
@@ -52,9 +54,26 @@ pub mod ringside_zk_perps {
         Ok(())
     }
 
+    /// Authority only: creates the market's extension account (`["zkmktext", market]`), paid by the authority. It starts with an
+    /// empty mark ring and records the slot it was created at. `init_market` is unchanged, so a new market takes both instructions.
+    pub fn init_market_ext(ctx: Context<InitMarketExt>) -> Result<()> {
+        let e = &mut ctx.accounts.ext;
+        e.market = ctx.accounts.market.key();
+        e.init_slot = Clock::get()?.slot;
+        e.ins_lent = 0;
+        e.sweep_amount = 0;
+        e.sweep_eta = 0;
+        e.mark_seq = 0;
+        e.marks = [MarkEntry::default(); MARK_RING_LEN];
+        e.bump = ctx.bumps.ext;
+        e._reserved = [0u8; 63];
+        Ok(())
+    }
+
     /// Sets the stored mark of an Authority-priced market. Devnet builds only. After the first mark, a move is bounded
-    /// by `MAX_MARK_MOVE_BPS_PER_SLOT` per elapsed slot and `MAX_MARK_MOVE_BPS` per update (OC-04).
-    pub fn set_mark(ctx: Context<AuthorityOnly>, mark_q64: u128) -> Result<()> {
+    /// by `MAX_MARK_MOVE_BPS_PER_SLOT` per elapsed slot and `MAX_MARK_MOVE_BPS` per update (OC-04). Every new posting is
+    /// also appended to the market's mark ring (`ZkMarketExt`), at most one per slot.
+    pub fn set_mark(ctx: Context<AuthorityWithExt>, mark_q64: u128) -> Result<()> {
         #[cfg(not(feature = "devnet"))]
         {
             let _ = (&ctx, mark_q64);
@@ -70,13 +89,14 @@ pub mod ringside_zk_perps {
             check_mark_move(m.mark_q64, m.mark_slot, mark_q64, slot)?;
             m.mark_q64 = mark_q64;
             m.mark_slot = slot;
+            ctx.accounts.ext.push_mark(slot, mark_q64);
             Ok(())
         }
     }
 
     /// Replaces the parameters and bumps `params_version`, which invalidates every outstanding open request.
     /// Live positions keep the risk and exit terms they opened under; new terms apply to new positions only.
-    pub fn set_params(ctx: Context<AuthorityOnly>, params: MarketParams) -> Result<()> {
+    pub fn set_params(ctx: Context<AuthorityWithExt>, params: MarketParams) -> Result<()> {
         validate_params(&params)?;
         let m = &mut ctx.accounts.market;
         require!(params.price_source == m.price_source, ZkError::PriceSourceImmutable);
@@ -86,7 +106,8 @@ pub mod ringside_zk_perps {
         accrue_funding(m, Clock::get()?.unix_timestamp)?;
         m.apply(&params);
         m.params_version = m.params_version.checked_add(1).ok_or(ZkError::Overflow)?;
-        // New tiers or payout multiple must stay covered by LP capital.
+        // New tiers or payout multiple must stay covered by LP capital: insurance tops up a shortfall first (ZKP-09).
+        top_up_reserve(m, &mut ctx.accounts.ext)?;
         require!((m.lp_capital as u128) >= reserve(m), ZkError::BelowReserve);
         Ok(())
     }
@@ -122,6 +143,8 @@ pub mod ringside_zk_perps {
         require!(amount > 0, ZkError::ZeroAmount);
         let m = &mut ctx.accounts.market;
         require_keys_eq!(ctx.accounts.authority.key(), m.authority, ZkError::Unauthorized);
+        // ZKP-09: insurance lent to the reserve is senior to the LP, so it is repaid before anything can leave.
+        repay_lent_insurance(m, &mut ctx.accounts.ext);
         m.lp_capital = m.lp_capital.checked_sub(amount).ok_or(ZkError::BelowReserve)?;
         require!((m.lp_capital as u128) >= reserve(m), ZkError::BelowReserve);
         // The published OI bound must keep holding for the capital that stays.
@@ -165,7 +188,9 @@ pub mod ringside_zk_perps {
         let m = &mut ctx.accounts.market;
         require!((tier_index as usize) < m.tiers.len(), ZkError::BadTier);
         let tier = m.tiers[tier_index as usize];
-        // F-Z4: no new position near the index limit (before the proof; `fill_open` does not re-check).
+        // F-Z4: no new position near the index limit (before the proof; `fill_open` does not re-check). The index is accrued to now first,
+        // so a market nobody has cranked cannot pass on a stale value.
+        accrue_funding(m, clock.unix_timestamp)?;
         require!(
             m.funding_index + fmax(m) + refresh_slack(m.max_rate_per_hour, m.refresh_slack_secs) <= INDEX_MAX,
             ZkError::FundingNearLimit
@@ -179,13 +204,16 @@ pub mod ringside_zk_perps {
         // Every liable account (pending ones too) counts against the cap, a superset of open ones.
         let next = m.liable_accounts.checked_add(1).ok_or(ZkError::Overflow)?;
         let tier_total = m.liable_tier_total.checked_add(tier as u128).ok_or(ZkError::Overflow)?;
-        let need = tier_total * (m.max_lev as u128) * 10_000;
-        require!(need <= (m.lp_capital as u128) * (m.oi_insurance_mult_bps as u128), ZkError::OiCapReached);
         m.liable_accounts = next;
         m.liable_tier_total = tier_total;
         m.liable_payout_total = m.liable_payout_total
             .checked_add((tier as u128) * (m.max_payout_mult as u128))
             .ok_or(ZkError::Overflow)?;
+        // ZKP-09: a reserve the LP cannot cover alone is topped up from insurance (keeping ten keeper rewards). The OI cap then sees the
+        // topped-up capital; with no top-up nothing differs from before.
+        top_up_reserve(m, &mut ctx.accounts.ext)?;
+        let need = tier_total * (m.max_lev as u128) * 10_000;
+        require!(need <= (m.lp_capital as u128) * (m.oi_insurance_mult_bps as u128), ZkError::OiCapReached);
         // The LP must be able to cover the maximum payout of every liable account.
         require!((m.lp_capital as u128) >= reserve(m), ZkError::BelowReserve);
 
@@ -261,7 +289,8 @@ pub mod ringside_zk_perps {
     /// unchanged; otherwise refunds the full escrow and marks `Done`. After the window (with a usable
     /// price) the position is not opened: the collateral is refunded and the open fee goes to insurance,
     /// so a request is not a free option on the entry time. A stale, not-newer or (on Pyth) unusable price
-    /// returns the full tier once the stale deadline passes. The owner's token account is only read for a refund.
+    /// returns the full tier once the stale deadline passes. A refund goes to the owner's token account if it can take it and
+    /// otherwise to their claim account (ZKP-04); the filler pays the rent of a claim account the first time.
     pub fn fill_open(ctx: Context<FillOpen>) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
@@ -332,29 +361,102 @@ pub mod ringside_zk_perps {
         } else {
             a.collateral.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?
         };
-        // Checked here, not as an account constraint: a fill that opens never touches the owner's token account,
-        // so an owner who closes it cannot stop the keeper's fill and wait to fill (or not) at a price they like.
-        let owner_usdc = ctx.accounts.owner_usdc.to_account_info();
-        require_keys_eq!(*owner_usdc.owner, token::ID, anchor_lang::error::ErrorCode::AccountOwnedByWrongProgram);
-        let dest = TokenAccount::try_deserialize(&mut &owner_usdc.try_borrow_data()?[..])?;
-        require_keys_eq!(dest.mint, m.usdc_mint, anchor_lang::error::ErrorCode::ConstraintTokenMint);
-        require_keys_eq!(dest.owner, a.owner, anchor_lang::error::ErrorCode::ConstraintTokenOwner);
+        // ZKP-04: nothing here depends on the owner's token account. The reserve and OI share are released first, then the money goes to
+        // the owner's account if it can take it, and otherwise to their claim account (`withdraw_claim`), so a refund never blocks.
         a.status = Status::Done;
         m.release(a.max_liability(), a.tier())?;
+        let terms = RefundTerms {
+            market_key: m.key(),
+            market_id: m.id.to_le_bytes(),
+            market_bump: m.bump,
+            usdc_mint: m.usdc_mint,
+            owner: a.owner,
+            claim_bump: ctx.bumps.claim,
+        };
+        let acc = &ctx.accounts;
+        refund_to_owner_or_claim(
+            &RefundAccounts {
+                market: acc.market.to_account_info(),
+                vault: acc.vault.to_account_info(),
+                owner_usdc: acc.owner_usdc.to_account_info(),
+                claim: acc.claim.to_account_info(),
+                usdc_mint: acc.usdc_mint.to_account_info(),
+                payer: acc.filler.to_account_info(),
+                token_program: acc.token_program.to_account_info(),
+                system_program: acc.system_program.to_account_info(),
+            },
+            &terms,
+            refund,
+        )
+    }
+
+    /// Owner only: withdraws the whole balance of the owner's claim account (refunds their own token account could not take) to `dest`.
+    /// The claim account is never closed, so the next refund reuses it. It touches no market accounting.
+    pub fn withdraw_claim(ctx: Context<WithdrawClaim>) -> Result<()> {
+        let amount = ctx.accounts.claim.amount;
+        require!(amount > 0, ZkError::NothingToClaim);
+        let m = &ctx.accounts.market;
         let id = m.id.to_le_bytes();
         let seeds: &[&[u8]] = &[ZK_MARKET_SEED, &id, &[m.bump]];
         token::transfer(
             CpiContext::new_with_signer(
                 ctx.accounts.token_program.to_account_info(),
                 Transfer {
-                    from: ctx.accounts.vault.to_account_info(),
-                    to: owner_usdc,
+                    from: ctx.accounts.claim.to_account_info(),
+                    to: ctx.accounts.dest.to_account_info(),
                     authority: ctx.accounts.market.to_account_info(),
                 },
                 &[seeds],
             ),
-            refund,
+            amount,
         )
+    }
+
+    /// Permissionless: repays insurance lent to the reserve out of LP capital above it, and writes the loan off when nothing is
+    /// liable and the LP has nothing left (the insurance has then been paid out). Idempotent.
+    pub fn repay_insurance(ctx: Context<RepayInsurance>) -> Result<()> {
+        repay_lent_insurance(&mut ctx.accounts.market, &mut ctx.accounts.ext);
+        Ok(())
+    }
+
+    /// Authority only: proposes moving up to `amount` of insurance to LP capital after `INSURANCE_SWEEP_DELAY_SECS` (7 days; 1 hour in
+    /// devnet builds). One proposal at a time.
+    pub fn propose_insurance_sweep(ctx: Context<AuthorityWithExt>, amount: u64) -> Result<()> {
+        require!(amount > 0, ZkError::ZeroAmount);
+        let ext = &mut ctx.accounts.ext;
+        require!(ext.sweep_amount == 0, ZkError::SweepPending);
+        let eta = Clock::get()?.unix_timestamp.checked_add(INSURANCE_SWEEP_DELAY_SECS).ok_or(ZkError::Overflow)?;
+        ext.sweep_amount = amount;
+        ext.sweep_eta = eta;
+        emit!(InsuranceSweepProposed { market: ext.market, amount, eta });
+        Ok(())
+    }
+
+    /// Authority only: drops the pending sweep.
+    pub fn cancel_insurance_sweep(ctx: Context<AuthorityWithExt>) -> Result<()> {
+        let ext = &mut ctx.accounts.ext;
+        ext.sweep_amount = 0;
+        ext.sweep_eta = 0;
+        Ok(())
+    }
+
+    /// Authority only, once the delay is over and no insurance is lent to the reserve: moves `min(proposed, cap)` from insurance to LP
+    /// capital, where the cap is half of the insurance above its floor (`max(50 keeper rewards, 1% of escrowed tiers)`).
+    pub fn execute_insurance_sweep(ctx: Context<AuthorityWithExt>) -> Result<()> {
+        let m = &mut ctx.accounts.market;
+        let ext = &mut ctx.accounts.ext;
+        require!(ext.sweep_amount > 0 && Clock::get()?.unix_timestamp >= ext.sweep_eta, ZkError::SweepNotReady);
+        // Insurance that is backing the reserve right now cannot leave: it has to be repaid first (`repay_insurance`).
+        require!(ext.ins_lent == 0, ZkError::SweepNotReady);
+        let cap = sweep_cap(m);
+        require!(cap > 0, ZkError::SweepAboveCap);
+        let x = ext.sweep_amount.min(cap);
+        m.lp_capital = m.lp_capital.checked_add(x).ok_or(ZkError::Overflow)?;
+        m.insurance -= x;
+        ext.sweep_amount = 0;
+        ext.sweep_eta = 0;
+        emit!(InsuranceSwept { market: ext.market, amount: x });
+        Ok(())
     }
 
     /// Owner only. Proves the position stays healthy over a new range around the current mark, then
@@ -741,10 +843,47 @@ pub struct InitMarket<'info> {
 }
 
 #[derive(Accounts)]
-pub struct AuthorityOnly<'info> {
+pub struct InitMarketExt<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump, has_one = authority @ ZkError::Unauthorized)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(init, payer = authority, space = 8 + ZkMarketExt::INIT_SPACE, seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
+    pub system_program: Program<'info, System>,
+}
+
+/// The authority, the market and its extension account: `set_mark`, `set_params` and the insurance sweep instructions.
+#[derive(Accounts)]
+pub struct AuthorityWithExt<'info> {
     pub authority: Signer<'info>,
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump, has_one = authority @ ZkError::Unauthorized)]
     pub market: Account<'info, ZkMarket>,
+    #[account(mut, has_one = market, seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
+}
+
+#[derive(Accounts)]
+pub struct RepayInsurance<'info> {
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(mut, has_one = market, seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
+}
+
+#[derive(Accounts)]
+pub struct WithdrawClaim<'info> {
+    pub owner: Signer<'info>,
+    #[account(seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, seeds = [ZK_CLAIM_SEED, market.key().as_ref(), owner.key().as_ref()], bump,
+        token::mint = market.usdc_mint, token::authority = market
+    )]
+    pub claim: Box<Account<'info, TokenAccount>>,
+    #[account(mut, token::mint = market.usdc_mint, token::authority = owner)]
+    pub dest: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
 }
 
 #[derive(Accounts)]
@@ -770,6 +909,8 @@ pub struct LpWithdraw<'info> {
     pub authority: Signer<'info>,
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
     pub market: Account<'info, ZkMarket>,
+    #[account(mut, has_one = market, seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
     #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
     pub vault: Account<'info, TokenAccount>,
     #[account(mut, token::mint = market.usdc_mint)]
@@ -789,6 +930,8 @@ pub struct RequestOpen<'info> {
         seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), owner.key().as_ref(), &account_id.to_le_bytes()], bump
     )]
     pub account: Box<Account<'info, ZkAccount>>,
+    #[account(mut, has_one = market, seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
     #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
     pub vault: Box<Account<'info, TokenAccount>>,
     #[account(mut, token::mint = market.usdc_mint, token::authority = owner)]
@@ -799,6 +942,9 @@ pub struct RequestOpen<'info> {
 
 #[derive(Accounts)]
 pub struct FillOpen<'info> {
+    /// Anyone. Pays the rent of the owner's claim account if a refund has to create it.
+    #[account(mut)]
+    pub filler: Signer<'info>,
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
     pub market: Box<Account<'info, ZkMarket>>,
     #[account(
@@ -808,10 +954,17 @@ pub struct FillOpen<'info> {
     pub account: Box<Account<'info, ZkAccount>>,
     #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
     pub vault: Box<Account<'info, TokenAccount>>,
-    /// CHECK: the owner's token account for refunds; fill_open checks its mint and owner only when it refunds.
+    #[account(address = market.usdc_mint)]
+    pub usdc_mint: Box<Account<'info, Mint>>,
+    /// CHECK: the owner's token account for refunds. It is read only to decide where a refund goes (it must be an initialised, unfrozen
+    /// token account of the market's mint owned by the account's owner), and never fails the fill.
     #[account(mut)]
     pub owner_usdc: UncheckedAccount<'info>,
+    /// CHECK: the owner's claim token account (`["zkclaim", market, owner]`), created by this instruction on the first refund it takes.
+    #[account(mut, seeds = [ZK_CLAIM_SEED, market.key().as_ref(), account.owner.as_ref()], bump)]
+    pub claim: UncheckedAccount<'info>,
     pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
@@ -1009,6 +1162,140 @@ fn do_refresh(
 
 fn emit_private_ok(market: Pubkey, m: &ZkMarket) {
     emit!(PrivateOk { market, open_accounts: m.open_accounts, private_ok: m.open_accounts >= m.min_private_positions });
+}
+
+/// ZKP-09: tops the reserve up from insurance when LP capital falls short of it (a no-op otherwise).
+fn top_up_reserve(m: &mut ZkMarket, ext: &mut ZkMarketExt) -> Result<()> {
+    let d = insurance::top_up(m, ext).ok_or(ZkError::Overflow)?;
+    if d > 0 {
+        emit!(InsuranceTopUp { market: ext.market, amount: d });
+    }
+    Ok(())
+}
+
+/// ZKP-09: repays lent insurance from LP capital above the reserve, then writes off what the LP can no longer repay.
+fn repay_lent_insurance(m: &mut ZkMarket, ext: &mut ZkMarketExt) {
+    insurance::repay(m, ext);
+    let written_off = insurance::write_off(m, ext);
+    if written_off > 0 {
+        emit!(InsuranceWrittenOff { market: ext.market, amount: written_off });
+    }
+}
+
+/// The accounts a refund moves money between.
+struct RefundAccounts<'info> {
+    market: AccountInfo<'info>,
+    vault: AccountInfo<'info>,
+    owner_usdc: AccountInfo<'info>,
+    claim: AccountInfo<'info>,
+    usdc_mint: AccountInfo<'info>,
+    payer: AccountInfo<'info>,
+    token_program: AccountInfo<'info>,
+    system_program: AccountInfo<'info>,
+}
+
+/// What a refund needs to know about the market and the owner.
+struct RefundTerms {
+    market_key: Pubkey,
+    market_id: [u8; 4],
+    market_bump: u8,
+    usdc_mint: Pubkey,
+    owner: Pubkey,
+    claim_bump: u8,
+}
+
+/// Whether `ai` is an initialised token account of `mint` owned by `owner` that is not frozen (so a transfer into it will land).
+fn usable_token_account(ai: &AccountInfo, mint: &Pubkey, owner: &Pubkey) -> bool {
+    if *ai.owner != token::ID {
+        return false;
+    }
+    let Ok(data) = ai.try_borrow_data() else { return false };
+    let Ok(t) = TokenAccount::try_deserialize(&mut &data[..]) else { return false };
+    t.mint == *mint && t.owner == *owner && t.state != anchor_spl::token::spl_token::state::AccountState::Frozen
+}
+
+/// ZKP-04: pays `amount` out of the vault to the owner's token account if it can take it, and otherwise to the owner's claim token
+/// account (`["zkclaim", market, owner]`, authority = the market PDA), which is created on demand with `payer` paying the rent and is
+/// never closed. Nothing here can fail for a reason the owner controls. The claim account is outside the vault, so the vault identity
+/// (`vault = lp + insurance + escrow`) is unchanged by where the refund lands.
+fn refund_to_owner_or_claim(a: &RefundAccounts, t: &RefundTerms, amount: u64) -> Result<()> {
+    if amount == 0 {
+        return Ok(());
+    }
+    let market_seeds: &[&[u8]] = &[ZK_MARKET_SEED, &t.market_id, &[t.market_bump]];
+    let to = if usable_token_account(&a.owner_usdc, &t.usdc_mint, &t.owner) {
+        a.owner_usdc.clone()
+    } else {
+        if *a.claim.owner != token::ID {
+            let claim_seeds: &[&[u8]] = &[ZK_CLAIM_SEED, t.market_key.as_ref(), t.owner.as_ref(), &[t.claim_bump]];
+            let space = TokenAccount::LEN;
+            let rent = Rent::get()?.minimum_balance(space);
+            // Someone may have sent lamports to the address already, which would make `create_account` fail: top up, allocate and assign.
+            if a.claim.lamports() < rent {
+                anchor_lang::system_program::transfer(
+                    CpiContext::new(
+                        a.system_program.clone(),
+                        anchor_lang::system_program::Transfer { from: a.payer.clone(), to: a.claim.clone() },
+                    ),
+                    rent - a.claim.lamports(),
+                )?;
+            }
+            anchor_lang::system_program::allocate(
+                CpiContext::new_with_signer(
+                    a.system_program.clone(),
+                    anchor_lang::system_program::Allocate { account_to_allocate: a.claim.clone() },
+                    &[claim_seeds],
+                ),
+                space as u64,
+            )?;
+            anchor_lang::system_program::assign(
+                CpiContext::new_with_signer(
+                    a.system_program.clone(),
+                    anchor_lang::system_program::Assign { account_to_assign: a.claim.clone() },
+                    &[claim_seeds],
+                ),
+                &token::ID,
+            )?;
+            token::initialize_account3(CpiContext::new(
+                a.token_program.clone(),
+                token::InitializeAccount3 { account: a.claim.clone(), mint: a.usdc_mint.clone(), authority: a.market.clone() },
+            ))?;
+        }
+        a.claim.clone()
+    };
+    token::transfer(
+        CpiContext::new_with_signer(
+            a.token_program.clone(),
+            Transfer { from: a.vault.clone(), to, authority: a.market.clone() },
+            &[market_seeds],
+        ),
+        amount,
+    )
+}
+
+#[event]
+pub struct InsuranceTopUp {
+    pub market: Pubkey,
+    pub amount: u64,
+}
+
+#[event]
+pub struct InsuranceWrittenOff {
+    pub market: Pubkey,
+    pub amount: u64,
+}
+
+#[event]
+pub struct InsuranceSweepProposed {
+    pub market: Pubkey,
+    pub amount: u64,
+    pub eta: i64,
+}
+
+#[event]
+pub struct InsuranceSwept {
+    pub market: Pubkey,
+    pub amount: u64,
 }
 
 #[event]
