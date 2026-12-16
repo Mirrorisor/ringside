@@ -102,6 +102,13 @@ Ringside runs its own (decision 4), for x402 v2 `exact` with USDC on Solana. Pac
 5. Simulation shows the facilitator's balance drops by the fee only.
 6. On mainnet, the paying wallet passes `httpScreen`.
 
+**Running it.** `RPC_URL` must be **one pinned node, never a load-balanced URL** (`api.devnet.solana.com` and most provider URLs are
+balanced), with `--enable-rpc-transaction-history` and enough ledger to cover the history window (1 day by default,
+`historyWindowMs`). A payment left unresolved is declared dropped only from a clean "not found" on a node whose ledger
+(`minimumLedgerSlot`) reaches back to the send slot, read twice; those reads are separate calls, so they must reach the same node.
+The facilitator prints this rule at startup and warns when the URL looks like a known pool. Use `FACILITATOR_REDIS_URL` when more than
+one process runs (the file store is safe for one process only).
+
 ## 6. Credits
 
 Blind RSA signatures, RFC 9474, variant **RSABSSA-SHA384-PSS-Deterministic** with 2,048-bit keys, as in Privacy Pass token type 2
