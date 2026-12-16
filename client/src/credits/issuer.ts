@@ -225,8 +225,12 @@ export class Issuer {
     const ip = ipBucket(ctx.ip ?? "unknown");
     this.sweepUnpaid();
     // The slot is taken before any await, so concurrent attempts cannot all pass the check.
-    const slot = this.reserveUnpaid(ip);
-    if (!slot) return { status: 429, body: { error: "too_many_unpaid", message: "Too many unpaid attempts from this address. Try again later." } };
+    let slot = this.reserveUnpaid(ip);
+    if (!slot) {
+      // A rightful retry of a claimed payment is never throttled by other attempts from a shared address.
+      if (await this.matchesClaim(body, payment)) slot = { t: this.now() };
+      else return { status: 429, body: { error: "too_many_unpaid", message: "Too many unpaid attempts from this address. Try again later." } };
+    }
     const meta = { retry: false };
     let out: BuyResult;
     try {
@@ -240,9 +244,27 @@ export class Issuer {
     return out;
   }
 
+  private async readResult(nonce: string): Promise<{ pay: string; body: { month: string; keyId: string; blindSignatures: string[] }; paymentResponse: SettleResponse } | null> {
+    const raw = await this.store.get("credit-result:" + nonce);
+    return raw ? JSON.parse(raw) : null;
+  }
+
   private async readClaim(key: string): Promise<Claim | null> {
     const raw = await this.store.get(key);
     return raw ? (JSON.parse(raw) as Claim) : null;
+  }
+
+  /** True if this request is a retry of a payment that already has a claim or a saved result (same batch and payment). */
+  private async matchesClaim(body: unknown, payment: PaymentPayload | undefined): Promise<boolean> {
+    const nonce = payment?.accepted?.extra?.nonce;
+    if (typeof nonce !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(nonce)) return false;
+    const pay = createHash("sha256").update(String(payment?.payload?.transaction ?? "")).digest("hex");
+    if ((await this.readResult(nonce))?.pay === pay) return true;
+    const c = await this.readClaim("credit-claim:" + nonce);
+    const b = body as { keyId?: unknown; blinded?: unknown };
+    if (!c || c.pay !== pay || typeof b?.keyId !== "string" || !Array.isArray(b.blinded) || b.blinded.length !== c.bundle) return false;
+    if (!b.blinded.every((x) => typeof x === "string" && x.length <= 400)) return false;
+    return createHash("sha256").update(b.keyId).update(Buffer.concat((b.blinded as string[]).map((x) => Buffer.from(x, "base64")))).digest("hex") === c.batch;
   }
 
   private reserveUnpaid(ip: string): { t: number } | null {
@@ -287,6 +309,13 @@ export class Issuer {
     // once a payment may have landed, the buyer can always collect, whatever the month, quote age or price now.
     const claimedNonce = payment?.accepted?.extra?.nonce;
     if (payment && typeof claimedNonce === "string" && /^[A-Za-z0-9_-]{43}$/.test(claimedNonce)) {
+      // One payment buys one batch, ever: if its result is saved, any request for the same payment (whatever
+      // its batch or quote, even after the claim was lost) gets that result and nothing new is signed.
+      const saved = await this.readResult(claimedNonce);
+      if (saved && saved.pay === createHash("sha256").update(String(payment.payload?.transaction ?? "")).digest("hex")) {
+        meta.retry = true;
+        return { status: 200, body: saved.body, paymentResponse: saved.paymentResponse };
+      }
       const existing = await this.readClaim("credit-claim:" + claimedNonce);
       if (existing) {
         const blinded = Array.isArray(b?.blinded) && b.blinded.length === existing.bundle && b.blinded.every((x) => typeof x === "string" && x.length <= 400) ? (b.blinded as string[]).map((x) => Buffer.from(x, "base64")) : null;
@@ -354,7 +383,8 @@ export class Issuer {
         return { status: 503, body: { error: "facilitator_unavailable", message: "Payments are unavailable. Retry shortly." } };
       }
       if (!settled.success) {
-        const hold = ["unconfirmed", "send_failed", "spent_store_unavailable", "budget_unavailable", "daily_budget"];
+        // nonce_spent is held too: it can mean a twin of this very payment is still in flight.
+        const hold = ["unconfirmed", "send_failed", "spent_store_unavailable", "budget_unavailable", "daily_budget", "nonce_spent"];
         const proven = ["transaction_dropped", "transaction_failed"].includes(settled.errorReason);
         // A proven failure frees the quote for a new payment; other refusals of a fresh claim free it too.
         if (proven || (created && !hold.includes(settled.errorReason))) await this.store.del(ckey).catch(() => {});
@@ -365,6 +395,16 @@ export class Issuer {
       // Kept before signing, so a failure below loses nothing.
       claim = { ...claim, settled };
       await this.store.put(ckey, JSON.stringify(claim), ttl);
+    }
+    // Issued once per payment, whatever happens to the claim: the mark is set atomically before signing.
+    const nonceId = ckey.slice("credit-claim:".length);
+    if (!(await this.store.add("credit-issued:" + nonceId, claim.batch, ttl))) {
+      const first = await this.store.get("credit-issued:" + nonceId);
+      if (first !== claim.batch) {
+        const saved = await this.readResult(nonceId);
+        if (saved && saved.pay === claim.pay) return { status: 200, body: saved.body, paymentResponse: saved.paymentResponse };
+        return { status: 409, body: { error: "issuance_in_progress", message: "This payment is already being issued. Retry shortly with the same request." } };
+      }
     }
     const priv = this.keys.get(claim.month);
     if (!priv) return { status: 500, body: { error: "key_missing", message: `The key for ${claim.month} is not available. Retry later; the payment is kept.` } };
@@ -378,6 +418,7 @@ export class Issuer {
     // Spec section 9: payment signature, bundle size, key month.
     (this.opts.log ?? console.log)(`[issuer] sold ${JSON.stringify({ signature: settled.transaction, bundle: claim.bundle, month: claim.month })}`);
     const ok = { status: 200 as const, body: { month: claim.month, keyId: claim.keyId, blindSignatures: sigs.map((s) => s.toString("base64")) }, paymentResponse: settled };
+    await this.store.put("credit-result:" + nonceId, JSON.stringify({ pay: claim.pay, body: ok.body, paymentResponse: settled }), ttl);
     await this.store.put(ckey, JSON.stringify({ ...claim, result: { body: ok.body, paymentResponse: settled } }), ttl);
     return ok;
   }
