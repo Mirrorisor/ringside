@@ -406,9 +406,9 @@ test("OC-06: pinned entries bind cluster, month, key id and key; a mirror at ano
     const mirrorBad = createServer((req, res) => res.end(JSON.stringify(other.keys.published("devnet", DEC))));
     await new Promise((r) => mirrorBad.listen(0, r));
     const at = (s) => `http://127.0.0.1:${s.address().port}`;
-    const good = new CreditWallet(join(dir, "a.json"), "devnet", { now: () => DEC, pinned: m.pinned, mirrors: [at(mirrorOk)] });
+    const good = new CreditWallet(join(dir, "a.json"), "devnet", { now: () => DEC, pinned: m.pinned, mirrors: [at(mirrorOk)], allowInsecureMirrors: true });
     assert.equal(await good.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 50_000n, pay: m.pay }), 3);
-    const bad = new CreditWallet(join(dir, "b.json"), "devnet", { now: () => DEC, pinned: m.pinned, mirrors: [at(mirrorBad)] });
+    const bad = new CreditWallet(join(dir, "b.json"), "devnet", { now: () => DEC, pinned: m.pinned, mirrors: [at(mirrorBad)], allowInsecureMirrors: true });
     await assert.rejects(bad.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 50_000n, pay: m.pay }), /disagrees/);
     assert.equal(m.calls.sent, 1);
     mirrorOk.close();
@@ -526,4 +526,90 @@ test("OC-11 M3: paid retries of a claimed quote do not eat the unpaid cap", asyn
     landed = true;
     assert.equal((await issuer.buy(body, payment, { ip })).status, 200);
   } finally { t.m.server.close(); }
+});
+
+test("OC-06 M2: mirrors must be https", async () => {
+  const m = await market();
+  try {
+    const w = new CreditWallet(join(tmp(), "w.json"), "devnet", { now: () => DEC, pinned: m.pinned, mirrors: ["http://mirror.example.invalid"] });
+    await assert.rejects(w.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 50_000n, pay: m.pay }), /must be https/);
+    assert.equal(m.calls.sent, 0);
+  } finally { m.server.close(); }
+});
+
+test("OC-06 M1: one unpinned key rejects the whole list and leaves the loaded keys alone", async () => {
+  const ks = new KeyStore(tmp());
+  ks.getOrCreate("2026-12");
+  ks.getOrCreate("2026-11");
+  const only = new PinnedKeys("devnet", ks.published("devnet", DEC).keys.filter((k) => k.month === "2026-12").map((k) => pinEntry("devnet", k)));
+  const v = new CreditVerifier("devnet", new MemorySpent(), () => DEC, only);
+  const good = ks.published("devnet", DEC);
+  assert.equal(good.keys.length, 2);
+  assert.throws(() => v.load(good), /not in this release/);
+  // Nothing was loaded: a credit under the pinned December key is still unknown.
+  const dec = mintCredit(ks.getOrCreate("2026-12"));
+  assert.equal((await v.spend(dec)).code, "credit_unknown_key");
+  v.load({ ...good, keys: good.keys.filter((k) => k.month === "2026-12") });
+  assert.equal((await v.spend(dec)).ok, true);
+});
+
+test("OC-10 I5: a buy that ends unconfirmed is saved and finishes later, without paying twice", async () => {
+  let status = null;
+  const feePayer = await generateKeyPairSigner();
+  const treasury = (await generateKeyPairSigner()).address;
+  const treasuryUsdc = await associatedTokenAddress(treasury, DEVNET_USDC);
+  const balance = 1_000_000_000n;
+  const rpc = {
+    getBalance: () => ({ send: async () => ({ value: balance }) }),
+    getFeeForMessage: () => ({ send: async () => ({ value: 5_000n }) }),
+    simulateTransaction: () => ({ send: async () => ({ value: { err: null, accounts: [{ lamports: balance - 5_000n }], logs: [] } }) }),
+    sendTransaction: () => ({ send: async () => "PaySig1" }),
+    isBlockhashValid: () => ({ send: async () => ({ value: true }) }),
+    getSignatureStatuses: () => ({ send: async () => ({ value: [status ? { err: null, confirmationStatus: status } : null] }) }),
+  };
+  const m = await market({ rpc });
+  const dir = tmp();
+  try {
+    let payed = 0;
+    const pay = (r) => { payed++; return m.pay(r); };
+    const path = join(dir, "w.json");
+    const w1 = new CreditWallet(path, "devnet", { now: () => DEC, pinned: m.pinned });
+    await assert.rejects(w1.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 50_000n, pay }), /unconfirmed/);
+    assert.equal(w1.count(), 0);
+    assert.equal(w1.pendingPurchases(), 1);
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    // Still unconfirmed on the next call, and the issuer restarts in between: still saved, still one payment.
+    const w2 = new CreditWallet(path, "devnet", { now: () => DEC, pinned: m.pinned });
+    await assert.rejects(w2.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 50_000n, pay }), /unconfirmed/);
+    assert.equal(w2.pendingPurchases(), 1);
+    // The payment lands: the next buy call finishes the purchase and every credit verifies.
+    status = "confirmed";
+    const w3 = new CreditWallet(path, "devnet", { now: () => DEC, pinned: m.pinned });
+    assert.equal(await w3.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 50_000n, pay }), 3);
+    assert.equal(w3.count(), 3);
+    assert.equal(w3.pendingPurchases(), 0);
+    assert.equal(payed, 1, "one payment");
+    const service = new CreditVerifier("devnet", new MemorySpent(), () => DEC, m.pinned);
+    service.load(m.keys.published("devnet", DEC));
+    for (const c of [w3.take(), w3.take(), w3.take()]) assert.equal((await service.spend(c)).ok, true);
+  } finally { m.server.close(); }
+});
+
+test("OC-10 I5: a purchase whose payment is proven dropped is forgotten, so a new one can start", async () => {
+  const m = await market();
+  const dir = tmp();
+  try {
+    const w = new CreditWallet(join(dir, "w.json"), "devnet", { now: () => DEC, pinned: m.pinned });
+    // The issuer refuses the stored payment for good (quote expired, nothing was taken).
+    const nowIssuer = m.issuer;
+    let reject = true;
+    const f = async (url, init) => (reject && init?.headers?.["payment-signature"]
+      ? new Response(JSON.stringify({ error: "transaction_dropped", message: "never landed" }), { status: 402 })
+      : fetch(url, init));
+    await assert.rejects(w.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 50_000n, pay: m.pay, fetchImpl: f }), /transaction_dropped/);
+    assert.equal(w.pendingPurchases(), 0);
+    reject = false;
+    assert.equal(await w.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 50_000n, pay: m.pay, fetchImpl: f }), 3);
+    void nowIssuer;
+  } finally { m.server.close(); }
 });

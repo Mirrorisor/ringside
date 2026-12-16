@@ -13,7 +13,7 @@
  * 600 and belongs outside the model's working folder, like the kit's other
  * secrets. It holds no key and no payment secret.
  */
-import { randomBytes, type KeyObject } from "node:crypto";
+import { createPublicKey, randomBytes, type KeyObject } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import {
   AccountRole,
@@ -101,7 +101,21 @@ export async function buildExactPayment(
 }
 
 type Stored = { credit: string; month: string; boughtAt: number };
-type WalletFile = { version: 1; cluster: CreditCluster; pins: Record<string, string>; credits: Stored[] };
+/** A purchase that has been paid for but not delivered: everything needed to finish it later (mode 600 file). */
+type PendingBuy = {
+  issuerUrl: string;
+  bundle: number;
+  month: string;
+  keyId: string;
+  /** base64 SPKI of the key the batch was blinded against. */
+  spki: string;
+  body: string;
+  payment: PaymentPayload;
+  nonces: string[];
+  invs: string[];
+  startedAt: number;
+};
+type WalletFile = { version: 1; cluster: CreditCluster; pins: Record<string, string>; credits: Stored[]; pendingBuys?: PendingBuy[] };
 
 export interface BuyOptions {
   issuerUrl: string;
@@ -118,8 +132,14 @@ export interface WalletOptions {
   minAgeMs?: number;
   /** The release's pinned keys. Defaults to client/credits/pinned-keys.json. */
   pinned?: PinnedKeys;
-  /** Other origins serving the same key list. Every one must agree with the issuer's, key for key. */
+  /**
+   * Other origins serving the same key list (https only). Every one must agree with the issuer's, key for
+   * key. A mirror only helps if it is operated independently of the issuer (another party or host), since
+   * the issuer could otherwise serve the same per-buyer key at both.
+   */
   mirrors?: string[];
+  /** Tests only: allow http mirrors. */
+  allowInsecureMirrors?: boolean;
 }
 
 export class CreditWallet {
@@ -175,6 +195,9 @@ export class CreditWallet {
   /** Second-origin check: each mirror must publish the same key (id and hash) for every month the issuer lists. */
   private async checkMirrors(list: PublishedKeyList, f: typeof fetch) {
     for (const m of this.opts.mirrors ?? []) {
+      // A mirror is only a check if the issuer cannot rewrite it on the wire: https, and run by someone else.
+      const u = new URL(m);
+      if (u.protocol !== "https:" && !(this.opts.allowInsecureMirrors && u.protocol === "http:")) throw new Error(`key list mirror ${m} must be https`);
       const r = await f(new URL(KEY_LIST_PATH, m), { signal: AbortSignal.timeout(10_000) });
       if (!r.ok) throw new Error(`key list mirror ${m}: ${r.status}`);
       const other = (await r.json()) as PublishedKeyList;
@@ -189,6 +212,9 @@ export class CreditWallet {
   /** Buys one bundle. Returns how many credits were stored. */
   async buy(o: BuyOptions): Promise<number> {
     const f = o.fetchImpl ?? fetch;
+    // A purchase already paid for comes first: finish it rather than pay twice.
+    const waiting = (this.data.pendingBuys ?? []).find((p) => p.issuerUrl === o.issuerUrl);
+    if (waiting) return this.complete(waiting, f);
     const listRes = await f(new URL(KEY_LIST_PATH, o.issuerUrl), { signal: AbortSignal.timeout(10_000) });
     if (!listRes.ok) throw new Error(`key list: ${listRes.status}`);
     const list = (await listRes.json()) as PublishedKeyList;
@@ -211,23 +237,67 @@ export class CreditWallet {
     if (BigInt(req.amount) > o.maxPrice) throw new Error(`the quote (${req.amount}) is over your limit (${o.maxPrice})`);
 
     const payment = await o.pay(req);
-    const paid = await f(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", "payment-signature": Buffer.from(JSON.stringify(payment)).toString("base64") },
+    // Saved before the payment is sent: from here on, whatever happens, the purchase can be finished.
+    const rec: PendingBuy = {
+      issuerUrl: o.issuerUrl,
+      bundle: o.bundle,
+      month: key.month,
+      keyId: key.keyId.toString("base64url"),
+      spki: (key.pub.export({ format: "der", type: "spki" }) as Buffer).toString("base64"),
       body,
-      signal: AbortSignal.timeout(90_000),
-    });
-    const out = (await paid.json()) as { month?: string; keyId?: string; blindSignatures?: string[]; error?: string; message?: string };
-    if (paid.status !== 200) throw new Error(`buy refused: ${out.error ?? paid.status} ${out.message ?? ""}`.trim());
-    if (out.month !== key.month || out.keyId !== key.keyId.toString("base64url") || out.blindSignatures?.length !== o.bundle) throw new Error("the issuer's answer does not match the bundle");
-
-    // Every signature must check against the pinned key, or none are kept.
-    const sigs = out.blindSignatures.map((s, i) => finalize(key.pub, msgs[i], Buffer.from(s, "base64"), blinded[i].inv));
-    const boughtAt = this.now();
-    for (const [i, sig] of sigs.entries()) {
-      this.data.credits.push({ credit: encodeCredit(key.keyId, nonces[i], sig).toString("base64"), month: key.month, boughtAt });
-    }
+      payment,
+      nonces: nonces.map((n) => n.toString("hex")),
+      invs: blinded.map((x) => x.inv.toString(16)),
+      startedAt: this.now(),
+    };
+    (this.data.pendingBuys ??= []).push(rec);
     this.save();
+    return this.complete(rec, f);
+  }
+
+  /** Purchases paid for but not yet delivered (an "unconfirmed" payment, a lost response, a crash). */
+  pendingPurchases(): number {
+    return this.data.pendingBuys?.length ?? 0;
+  }
+
+  /**
+   * Finishes a pending purchase by sending its stored payment again. The issuer answers with the same
+   * signatures once the payment lands. The purchase is dropped only on a definite refusal (the payment
+   * failed or never landed, or no payment was taken); anything else leaves it for the next call.
+   */
+  private async complete(rec: PendingBuy, f: typeof fetch): Promise<number> {
+    const done = () => {
+      this.data.pendingBuys = (this.data.pendingBuys ?? []).filter((p) => p !== rec);
+      this.save();
+    };
+    let paid: Response;
+    try {
+      paid = await f(new URL(BUY_PATH, rec.issuerUrl), {
+        method: "POST",
+        headers: { "content-type": "application/json", "payment-signature": Buffer.from(JSON.stringify(rec.payment)).toString("base64") },
+        body: rec.body,
+        signal: AbortSignal.timeout(90_000),
+      });
+    } catch (e) {
+      throw new Error(`the purchase is saved and will be retried: ${(e as Error)?.message ?? e}`);
+    }
+    const out = (await paid.json().catch(() => ({}))) as { month?: string; keyId?: string; blindSignatures?: string[]; error?: string; message?: string };
+    if (paid.status !== 200) {
+      const definite = ["transaction_failed", "transaction_dropped", "quote_invalid", "invalid_payment", "bad_blinded", "bad_bundle", "key_rotated"].includes(out.error ?? "");
+      if (definite) done();
+      throw new Error(`buy refused: ${out.error ?? paid.status} ${out.message ?? ""}${definite ? "" : " (the purchase is saved and will be retried on the next buy)"}`.trim());
+    }
+    const pub = createPublicKey({ key: Buffer.from(rec.spki, "base64"), format: "der", type: "spki" });
+    if (out.month !== rec.month || out.keyId !== rec.keyId || out.blindSignatures?.length !== rec.bundle) throw new Error("the issuer's answer does not match the bundle");
+
+    // Every signature must check against the pinned key, or none are kept (the purchase stays saved).
+    const keyId = Buffer.from(rec.keyId, "base64url");
+    const nonces = rec.nonces.map((n) => Buffer.from(n, "hex"));
+    const sigs = out.blindSignatures.map((s, i) => finalize(pub, creditMessage(this.cluster, keyId, nonces[i]), Buffer.from(s, "base64"), BigInt("0x" + rec.invs[i])));
+    for (const [i, sig] of sigs.entries()) {
+      this.data.credits.push({ credit: encodeCredit(keyId, nonces[i], sig).toString("base64"), month: rec.month, boughtAt: this.now() });
+    }
+    done();
     return sigs.length;
   }
 
