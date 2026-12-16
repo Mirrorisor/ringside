@@ -1028,7 +1028,7 @@ test("round 3 (O-1): authenticated reads are limited per address, and a full rep
   } finally {
     t.server.close();
   }
-  const full = await logServer({ config: { maxReadsPerIp: 100_000, limiterKeys: 3 } });
+  const full = await logServer({ config: { maxReadsPerIp: 100_000, limiterKeys: 3, maxTotal: 2 } });
   try {
     assert.equal((await run(ladder(), full.d)).ok, true);
     for (let i = 0; i < 3; i++) assert.equal((await fetch(full.logUrl(), { headers: full.hdr(NOW - i) })).status, 200);
@@ -1036,5 +1036,142 @@ test("round 3 (O-1): authenticated reads are limited per address, and a full rep
     assert.equal((await fetch(full.logUrl(), { headers: full.hdr(NOW) })).status, 401, "and the oldest entry was not pushed out");
   } finally {
     full.server.close();
+  }
+});
+
+// ---- Fix round 4 (watchtower-api)
+
+/** An owner with a throwaway keypair and a random account: signs correctly, holds nothing, and fails the chain check. */
+function throwaway(issued = NOW) {
+  const kp = Keypair.generate();
+  const l = ladder({ owner: kp.publicKey, account: Keypair.generate().publicKey, depth: 1 });
+  return upload(l, issued, kp);
+}
+
+test("round 4 (I-1r3): a flood of throwaway owners does not stop a real owner, new or returning, from uploading", async () => {
+  let now = NOW;
+  const holder = otherTrader(), fresh = otherTrader();
+  const d = { ...deps({ config: { limiterKeys: 3, maxUploadsPerOwner: 1 } }), now: () => now };
+  d.chain = { load: async (account) => [holder, fresh].find((t) => t.account.equals(account))?.state ?? { entry: null } };
+  const go = (u) => checkUpload(u.enc, u.issued, u.sig, d);
+  assert.equal((await go(holder.u)).ok, true);
+  for (let i = 0; i < 20; i++) assert.equal((await go(throwaway(now))).error, "account");
+  assert.equal((await go(fresh.u)).ok, true, "a new owner gets in while the table is full of throwaway owners");
+  // A new window: the flood comes back and fills the table again, then the holder returns to replace its ladder.
+  now = NOW + 601;
+  for (let i = 0; i < 20; i++) assert.equal((await go(throwaway(now))).error, "account");
+  const replace = upload(ladder({ owner: holder.kp.publicKey, account: holder.account, depth: 2 }), now, holder.kp);
+  assert.equal((await go(replace)).ok, true, "a returning owner gets in too");
+  assert.equal(d.store.get(holder.account).ladder.depth, 2);
+});
+
+test("round 4 (I-1r3): owners holding a ladder are never evicted from the owner table", async () => {
+  const a = otherTrader(), b = otherTrader();
+  const d = deps({ config: { limiterKeys: 3, maxUploadsPerOwner: 1 } });
+  d.chain = { load: async (account) => [a, b].find((t) => t.account.equals(account))?.state ?? { entry: null } };
+  const go = (u) => checkUpload(u.enc, u.issued, u.sig, d);
+  assert.equal((await go(a.u)).ok, true);
+  assert.equal((await go(b.u)).ok, true);
+  for (let i = 0; i < 50; i++) assert.equal((await go(throwaway())).error, "account");
+  for (const t of [a, b]) {
+    const again = upload(ladder({ owner: t.kp.publicKey, account: t.account, depth: 2 }), NOW, t.kp);
+    assert.equal((await go(again)).error, "rate", "the holder's count survived the flood");
+  }
+});
+
+test("round 4 (I-1r3): an upload refused as busy spends neither an owner slot nor a rate token", async () => {
+  // Directly: a full queue answers 503 before the owner's budget is touched.
+  const t = otherTrader();
+  const d = deps({ config: { maxUploadsPerOwner: 1 } });
+  d.chain = { load: async () => t.state };
+  for (let i = 0; i < 3; i++) assert.deepEqual(startUpload(t.u.enc, t.u.issued, t.u.sig, d, undefined, () => true), { ok: false, status: 503, error: "busy" });
+  assert.equal((await checkUpload(t.u.enc, t.u.issued, t.u.sig, d)).ok, true, "the one token was still there");
+  // Over HTTP, as in the review's PoC: a burst of throwaway uploads behind a slow chain read fills the queue and the owner table. An owner
+  // turned away as busy can upload once the queue drains, and a real owner who never tried before is not locked out.
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const turned = otherTrader(), real = otherTrader();
+  const e = deps({ config: { limiterKeys: 5, maxTotal: 4, maxUploadsPerOwner: 1, maxUploadsPerIp: 1000 } });
+  e.chain = { load: async (account) => { await gate; return [turned, real].find((x) => x.account.equals(account))?.state ?? { entry: null }; } };
+  const server = http.createServer(watchtowerHandler(e));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const post = (u) => fetch(`http://127.0.0.1:${server.address().port}/v1/ladder`, { method: "POST", body: u.enc, headers: { "x-ringside-issued": String(u.issued), "x-ringside-signature": u.sig } });
+  try {
+    const flood = Array.from({ length: 11 }, () => post(throwaway()));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal((await post(turned.u)).status, 503, "the queue is full");
+    release();
+    const codes = (await Promise.all(flood)).map((r) => r.status);
+    assert.equal(codes.filter((c) => c === 503).length, 2);
+    assert.equal(codes.filter((c) => c === 409).length, 9);
+    assert.equal((await post(turned.u)).status, 201, "the busy refusal did not spend its one token");
+    assert.equal((await post(real.u)).status, 201, "a new owner is not locked out by the flood");
+  } finally {
+    release();
+    server.close();
+  }
+});
+
+test("round 4 (I-1r3): the handler refuses to start unless the owner table can hold every owner with a ladder and one more", () => {
+  assert.throws(() => watchtowerHandler(deps({ config: { limiterKeys: 2000 } })), /limiterKeys/);
+  assert.throws(() => watchtowerHandler(deps({ config: { limiterKeys: 10, maxTotal: 10 } })), /limiterKeys/);
+  watchtowerHandler(deps());
+  watchtowerHandler(deps({ config: { limiterKeys: 11, maxTotal: 10 } }));
+});
+
+// O-3: a delete is ordered after the upload it would remove.
+const delMsg = (issued, account = ACCOUNT) => deleteMessage({ cluster: "devnet", programId: PROGRAM, watchtower: WT, account }, issued);
+
+test("round 4 (O-3): a replayed old delete after a re-upload leaves the new ladder in place", async () => {
+  const d = deps();
+  assert.equal((await run(ladder(), d, upload(ladder(), NOW - 20))).ok, true);
+  assert.equal(d.store.get(ACCOUNT).issued, NOW - 20);
+  const captured = sign(delMsg(NOW - 10));
+  assert.deepEqual(checkDelete(ACCOUNT, NOW - 10, captured, d, ownerKp.publicKey), { ok: true, deleted: true });
+  assert.equal((await run(ladder({ depth: 3 }), d, upload(ladder({ depth: 3 }), NOW))).ok, true);
+  assert.deepEqual(checkDelete(ACCOUNT, NOW - 10, captured, d, ownerKp.publicKey), { ok: true, deleted: false }, "answered like a delete, deletes nothing");
+  assert.equal(d.store.get(ACCOUNT).ladder.depth, 3);
+  // A delete signed in the same second as the upload, or later, still deletes.
+  assert.deepEqual(checkDelete(ACCOUNT, NOW, sign(delMsg(NOW)), d, ownerKp.publicKey), { ok: true, deleted: true });
+});
+
+test("round 4 (O-3): over HTTP, a retried fresh delete is 204 and a replay after a re-upload is 204 with the ladder kept", async () => {
+  const d = deps();
+  const server = http.createServer(watchtowerHandler(d));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const del = (issued, sig = sign(delMsg(issued))) => fetch(`${base}/v1/ladder/${ACCOUNT.toBase58()}`, { method: "DELETE", headers: { "x-ringside-issued": String(issued), "x-ringside-owner": ownerKp.publicKey.toBase58(), "x-ringside-signature": sig } });
+  try {
+    assert.equal((await run(ladder(), d, upload(ladder(), NOW - 30))).ok, true);
+    const sig = sign(delMsg(NOW - 5));
+    assert.equal((await del(NOW - 5, sig)).status, 204);
+    assert.equal(d.store.get(ACCOUNT), undefined);
+    assert.equal((await del(NOW - 5, sig)).status, 204, "a retry after a lost reply");
+    assert.equal((await run(ladder(), d, upload(ladder(), NOW))).ok, true);
+    assert.equal((await del(NOW - 5, sig)).status, 204);
+    assert.notEqual(d.store.get(ACCOUNT), undefined, "the re-uploaded ladder is still there");
+  } finally {
+    server.close();
+  }
+});
+
+test("round 4 (O-3): the upload time only moves forward, and the directory store keeps it across a restart", async () => {
+  const d = deps();
+  const u1 = upload(ladder(), NOW);
+  assert.equal((await run(ladder(), d, u1)).ok, true);
+  assert.equal((await run(ladder(), d, upload(ladder(), NOW - 50))).ok, true, "the same ladder signed with an earlier time");
+  assert.equal(d.store.get(ACCOUNT).issued, NOW, "an earlier upload time never lowers it");
+  assert.equal((await run(ladder(), d, upload(ladder(), NOW + 30))).ok, true, "the same ladder signed later");
+  assert.equal(d.store.get(ACCOUNT).issued, NOW + 30);
+  assert.deepEqual(checkDelete(ACCOUNT, NOW + 10, sign(delMsg(NOW + 10)), d, ownerKp.publicKey), { ok: true, deleted: false });
+  const dir = mkdtempSync(join(tmpdir(), "wt-store-"));
+  try {
+    const s = new LadderDir(dir);
+    s.put(encodeLadder(ladder()), NOW + 7);
+    assert.equal(new LadderDir(dir).get(ACCOUNT).issued, NOW + 7);
+    assert.equal(new LadderDir(dir).delete(ACCOUNT), true);
+    assert.deepEqual(readdirSync(dir), [], "nothing left behind");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
