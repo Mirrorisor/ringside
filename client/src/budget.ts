@@ -307,6 +307,8 @@ export interface PendingStore {
   /** Stores only if the key is absent (atomic: SET NX). True if this call stored it. */
   add(key: string, value: string, ttlSeconds: number): Promise<boolean>;
   get(key: string): Promise<string | null>;
+  /** Live keys starting with `prefix` (for a sweep; may be slow on a big store). */
+  keys(prefix: string): Promise<string[]>;
   del(key: string): Promise<void>;
 }
 
@@ -344,6 +346,10 @@ export class MemoryPending implements PendingStore {
       return null;
     }
     return e.v;
+  }
+  async keys(prefix: string) {
+    const now = Date.now();
+    return [...this.m].filter(([k, e]) => k.startsWith(prefix) && e.until > now).map(([k]) => k);
   }
   async del(key: string) {
     this.m.delete(key);
@@ -383,6 +389,10 @@ export class FilePending implements PendingStore {
     const e = this.load()[key];
     return e && e.until > Date.now() ? e.v : null;
   }
+  async keys(prefix: string) {
+    const now = Date.now();
+    return Object.entries(this.load()).filter(([k, e]) => k.startsWith(prefix) && e.until > now).map(([k]) => k);
+  }
   async del(key: string) {
     const d = this.load();
     delete d[key];
@@ -401,6 +411,16 @@ export class RedisPending implements PendingStore {
   async get(key: string) {
     const r = await this.redis.call("GET", this.prefix + key);
     return typeof r === "string" ? r : null;
+  }
+  async keys(prefix: string) {
+    const out: string[] = [];
+    let cursor = "0";
+    do {
+      const r = (await this.redis.call("SCAN", cursor, "MATCH", this.prefix + prefix + "*", "COUNT", 500)) as [string, string[]];
+      cursor = String(r[0]);
+      for (const k of r[1] ?? []) out.push(k.slice(this.prefix.length));
+    } while (cursor !== "0");
+    return out;
   }
   async del(key: string) {
     await this.redis.call("DEL", this.prefix + key);
