@@ -10,7 +10,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { deleteMessage, encodeLadder, ladderCentres, ladderHash, ladderRanges, maxStepBps, uploadMessage } from "../dist/zk/ladder.js";
 import { LadderDir, MemoryLadderStore } from "../dist/zk/watchtower-store.js";
 import { refreshSignals, refreshVerifier, snarkProof, splitKey } from "../dist/zk/watchtower-verify.js";
-import { checkDelete, checkUpload, parseIssued, signedBy, startUpload, trustedProxyFromEnv, watchtowerHandler, MAX_LIMITER_KEYS } from "../dist/zk/watchtower-api.js";
+import { checkDelete, checkUpload, decodeSignature, ipKey, parseIssued, signedBy, startUpload, trustedProxyFromEnv, watchtowerHandler, MAX_LIMITER_KEYS } from "../dist/zk/watchtower-api.js";
 import { fmaxFor } from "../dist/zk/watchtower.js";
 
 const fx = JSON.parse(readFileSync(new URL("../../tests/fixtures/zk/refresh_ok.json", import.meta.url)));
@@ -235,7 +235,8 @@ test("delete needs the stored owner's fresh signature, and says nothing about po
   assert.equal(checkDelete(ACCOUNT, NOW - 601, sign(msg(NOW - 601)), d).error, "stale");
   assert.equal(checkDelete(ACCOUNT, NOW, sign(msg(NOW + 1)), d).error, "signature", "signature covers the issued time");
   assert.deepEqual(checkDelete(ACCOUNT, NOW, sign(msg(NOW)), d), { ok: true, deleted: true });
-  assert.deepEqual(checkDelete(ACCOUNT, NOW, undefined, d), { ok: true, deleted: false });
+  assert.equal(checkDelete(ACCOUNT, NOW, undefined, d).status, 401, "nothing held and no proof: the same 401 as a bad signature");
+  assert.deepEqual(checkDelete(ACCOUNT, NOW, sign(msg(NOW)), d, ownerKp.publicKey), { ok: true, deleted: false }, "nothing held, good signature by the named owner");
 });
 
 test("the directory store survives a restart, replaces atomically and sets aside a file it cannot read", () => {
@@ -295,7 +296,7 @@ test("the HTTP API: info, upload, read back without the band, delete, and errors
     const issued = NOW;
     const del = await fetch(`${base}/v1/ladder/${ACCOUNT.toBase58()}`, {
       method: "DELETE",
-      headers: { "x-ringside-issued": String(issued), "x-ringside-signature": sign(deleteMessage({ cluster: "devnet", programId: PROGRAM, watchtower: WT, account: ACCOUNT }, issued)) },
+      headers: { "x-ringside-issued": String(issued), "x-ringside-owner": ownerKp.publicKey.toBase58(), "x-ringside-signature": sign(deleteMessage({ cluster: "devnet", programId: PROGRAM, watchtower: WT, account: ACCOUNT }, issued)) },
     });
     assert.equal(del.status, 204);
     assert.equal((await fetch(`${base}/v1/ladder/${ACCOUNT.toBase58()}`)).status, 404);
@@ -555,4 +556,102 @@ test("round 1 (M1): the limiter table is bounded, and the trusted proxy list tak
     t.stop();
   }
   assert.equal((await trustedProxyFromEnv(undefined)).trust("127.0.0.1"), false);
+});
+
+
+// ---- Fix round 2 (watchtower-api)
+
+test("round 2 (important 1): only the canonical base64 of 64 bytes is a signature", async () => {
+  const msg = new TextEncoder().encode("m");
+  const sig = ed25519.sign(msg, ownerKp.secretKey.subarray(0, 32));
+  const good = Buffer.from(sig).toString("base64");
+  assert.equal(signedBy(ownerKp.publicKey, msg, good), true);
+  const tail = good[good.length - 3]; // the last data character: its low bits are padding
+  const flipped = good.slice(0, -3) + "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".indexOf(tail) ^ 1)] + "==";
+  const variants = {
+    "no padding": good.replace(/=+$/, ""),
+    "url-safe alphabet": good.replace(/\+/g, "-").replace(/\//g, "_"),
+    "flipped tail bits": flipped,
+    "inserted space": good.slice(0, 10) + " " + good.slice(10),
+    "newline": good.slice(0, 10) + "\n" + good.slice(10),
+    "padding doubled": good + "=",
+  };
+  for (const [name, v] of Object.entries(variants)) {
+    if (name === "url-safe alphabet" && v === good) continue; // this signature has no + or /
+    assert.equal(signedBy(ownerKp.publicKey, msg, v), false, name);
+    assert.equal(decodeSignature(v), undefined, name);
+  }
+  assert.equal(decodeSignature(Buffer.from(sig.subarray(0, 63)).toString("base64")), undefined);
+  assert.equal(decodeSignature(Buffer.from([...sig, 0]).toString("base64")), undefined);
+  // An upload signed correctly but sent re-encoded is refused as a bad signature.
+  const l = ladder(), u = upload(l);
+  assert.equal((await checkUpload(u.enc, u.issued, u.sig.replace(/=+$/, ""), deps())).error, "signature");
+});
+
+test("round 2 (important 2): IPv6 addresses share a limit per /64, and owner counters are not pushed out by an address flood", async () => {
+  assert.equal(ipKey("2001:db8:1:2:aaaa::1"), ipKey("2001:0db8:0001:0002:bbbb:cccc:dddd:eeee"));
+  assert.notEqual(ipKey("2001:db8:1:2::1"), ipKey("2001:db8:1:3::1"));
+  assert.equal(ipKey("::ffff:1.2.3.4"), "1.2.3.4");
+  assert.equal(ipKey("1.2.3.4"), "1.2.3.4");
+  assert.equal(ipKey("fe80::1%eth0"), ipKey("fe80::2"));
+  const d = deps({ config: { maxUploadsPerIp: 1 } });
+  const hit = (ip) => startUpload(new Uint8Array(1), NOW, undefined, d, ip);
+  assert.equal(hit("2001:db8:1:2::1").status, 400);
+  assert.equal(hit("2001:db8:1:2:ffff::9").status, 429, "same /64, same budget");
+  assert.equal(hit("2001:db8:1:3::1").status, 400, "another /64");
+  // Owner counter survives a flood of addresses.
+  const e = deps({ config: { maxUploadsPerOwner: 1 } });
+  const l = ladder(), u = upload(l);
+  assert.equal((await checkUpload(u.enc, u.issued, u.sig, e)).ok, true);
+  for (let i = 0; i < MAX_LIMITER_KEYS + 50; i++) startUpload(new Uint8Array(1), NOW, undefined, e, `10.${i >> 16}.${(i >> 8) & 255}.${i & 255}`);
+  assert.equal((await checkUpload(u.enc, u.issued, u.sig, e)).error, "rate", "the owner's count was not evicted");
+});
+
+test("round 2 (minor 4): a refusal for a pending upload does not spend the owner's rate token", async () => {
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const d = deps({ verify: async () => { await gate; return true; }, config: { maxUploadsPerOwner: 2 } });
+  const a = upload(ladder());
+  const p1 = checkUpload(a.enc, a.issued, a.sig, d);
+  await new Promise((r) => setImmediate(r));
+  const b = upload(ladder({ depth: 3 }));
+  for (let i = 0; i < 3; i++) assert.equal((await checkUpload(b.enc, b.issued, b.sig, d)).error, "queued");
+  release();
+  assert.equal((await p1).ok, true);
+  assert.equal((await checkUpload(b.enc, b.issued, b.sig, d)).ok, true, "the second token was still there");
+  assert.equal((await checkUpload(a.enc, a.issued, a.sig, d)).error, "rate");
+});
+
+test("round 2 (minor 2): DELETE answers the same whether or not a ladder is held", async () => {
+  const d = deps();
+  const server = http.createServer(watchtowerHandler(d));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const del = (account, { issued = NOW, kp = ownerKp, owner = ownerKp.publicKey, omitOwner = false } = {}) => fetch(`${base}/v1/ladder/${account.toBase58()}`, {
+    method: "DELETE",
+    headers: { "x-ringside-issued": String(issued), ...(omitOwner ? {} : { "x-ringside-owner": owner.toBase58() }), "x-ringside-signature": sign(deleteMessage({ cluster: "devnet", programId: PROGRAM, watchtower: WT, account }, issued), kp) },
+  });
+  try {
+    const none = Keypair.generate().publicKey;
+    assert.equal((await run(ladder(), d)).ok, true);
+    const cases = [
+      ["good signature", {}, 204],
+      ["wrong signer", { kp: Keypair.generate() }, 401],
+      ["stale", { issued: NOW - 601 }, 401],
+      ["no owner named", { omitOwner: true }, 401],
+    ];
+    for (const [name, o, want] of cases) {
+      const held = await del(ACCOUNT, o);
+      const unheld = await del(none, o);
+      assert.equal(unheld.status, held.status === 204 ? 204 : held.status, name);
+      if (name === "good signature") { assert.equal(held.status, 204); assert.equal(d.store.get(ACCOUNT), undefined, "and it was deleted"); await run(ladder(), d, upload(ladder(), NOW + 1)); }
+      else assert.equal(held.status, want, name);
+    }
+    // Someone else's wallet named as owner of a held ladder: refused.
+    const other = Keypair.generate();
+    assert.equal((await del(ACCOUNT, { kp: other, owner: other.publicKey })).status, 401);
+    assert.equal(d.store.get(ACCOUNT) !== undefined, true);
+  } finally {
+    server.close();
+  }
 });
