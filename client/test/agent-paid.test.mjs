@@ -177,3 +177,35 @@ test("OC-10: an expired quote with no claim is refused", async () => {
   t += 600_000;
   assert.equal((await p.charge("/agent/markets/1", pay)).body.error, "quote_invalid");
 });
+
+// --- Fix round 2 ---
+test("OC-10 I-A/I-B: a claimed paid read is collected after a price change and days later, and concurrent retries serve it once", async () => {
+  const st = flaky(), store = new MemoryPending();
+  let t = 1_000_000;
+  const conf = { ...cfg };
+  const a = new PaidReads(conf, st, { now: () => t, store });
+  const pay = payFor(a);
+  assert.equal((await a.charge("/agent/markets/1", pay)).body.error, "unconfirmed");
+  st.landed = true;
+  conf.price = 5_000n; // the price changed
+  t += 3 * 86_400_000; // days later
+  const b = new PaidReads(conf, st, { now: () => t, store });
+  const outs = await Promise.all([1, 2, 3].map(() => b.charge("/agent/markets/1", pay)));
+  assert.equal(outs.filter((o) => o.ok).length, 1, "served once");
+  assert.ok(outs.filter((o) => !o.ok).every((o) => o.body.error === "nonce_spent"));
+});
+
+test("OC-10: a claim lives longer than the facilitator's 7-day record, and a proven drop frees the quote", async () => {
+  const ttls = [];
+  const inner = new MemoryPending();
+  const store = { add: (k, v, ttl) => (ttls.push(ttl), inner.add(k, v, ttl)), put: (k, v, ttl) => inner.put(k, v, ttl), get: (k) => inner.get(k), del: (k) => inner.del(k) };
+  let dropped = false;
+  const st = { async settle(p, r) { return { success: false, errorReason: dropped ? "transaction_dropped" : "unconfirmed", errorMessage: "x", transaction: "Sig", network: r.network }; } };
+  const p = new PaidReads(cfg, st, { now: () => 1_000_000, store });
+  const pay = payFor(p);
+  await p.charge("/agent/markets/1", pay);
+  assert.ok(ttls.every((x) => x >= 7 * 86_400));
+  dropped = true;
+  assert.equal((await p.charge("/agent/markets/1", pay)).body.error, "transaction_dropped");
+  assert.equal(await inner.get("read-claim:" + pay.accepted.extra.nonce), null);
+});

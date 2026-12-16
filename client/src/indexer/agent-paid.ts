@@ -60,7 +60,10 @@ export function readPaymentHeader(req: IncomingMessage): PaymentPayload | undefi
 }
 
 /** A quote nonce's claim, in the shared store: the path and payment it was first used with, and whether it was served. */
-type ReadClaim = { path: string; pay: string; served?: boolean };
+type ReadClaim = { path: string; pay: string; price: string };
+
+/** Longer than the facilitator's 7-day record. */
+const CLAIM_TTL_SECONDS = 8 * 86_400;
 
 export class PaidReads {
   private network: string;
@@ -108,10 +111,10 @@ export class PaidReads {
     return timingSafeEqual(raw.subarray(16), this.mac(raw.subarray(0, 12), exp)) ? { exp } : null;
   }
 
-  requirements(nonce = this.quoteNonce()): PaymentRequirements {
+  requirements(nonce = this.quoteNonce(), price = this.config.price): PaymentRequirements {
     const c = this.config;
     return {
-      scheme: "exact", network: this.network, amount: c.price.toString(), asset: c.usdcMint, payTo: c.treasury,
+      scheme: "exact", network: this.network, amount: price.toString(), asset: c.usdcMint, payTo: c.treasury,
       maxTimeoutSeconds: c.quoteTtlSeconds, extra: { feePayer: c.feePayer, nonce },
     };
   }
@@ -131,43 +134,47 @@ export class PaidReads {
       return { ok: false, status: 402, body: { error: "payment_required", message: "Over the free limit. Pay with x402 or retry after the limit resets." }, paymentRequired: this.paymentRequired(path) };
     }
     const nonce = payment.accepted?.extra?.nonce as string;
-    const quoted = this.nonceMac(nonce);
     const invalid = (): PaidResult => ({ ok: false, status: 402, body: { error: "quote_invalid", message: "The quote expired or was not made here. Pay the new quote." }, paymentRequired: this.paymentRequired(path, "quote_invalid") });
-    if (!quoted) return invalid();
-    // The nonce is claimed by the first path and payment it is used with (kept across restarts). A retry
-    // of the same request after an unconfirmed settle continues from the claim, even after the quote
-    // has expired; another path or payment is refused; a delivered payment is never served twice.
+    if (typeof nonce !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(nonce)) return invalid();
+    // The nonce is claimed by the first path and payment it is used with (kept across restarts, for longer
+    // than the facilitator's 7-day record). A claimed payment continues from its claim whatever the quote's
+    // age or the price now; another path or payment is refused; a delivered payment is never served twice.
     const pay = createHash("sha256").update(String(payment.payload?.transaction ?? "")).digest("hex");
     const ckey = "read-claim:" + nonce;
-    const ttl = this.opts.claimTtlSeconds ?? 3600;
+    const ttl = this.opts.claimTtlSeconds ?? CLAIM_TTL_SECONDS;
     const read = async () => { const r = await this.store.get(ckey); return r ? (JSON.parse(r) as ReadClaim) : null; };
     let claim = await read();
     let created = false;
     if (!claim) {
-      if (quoted.exp * 1000 < this.now()) return invalid();
-      const fresh: ReadClaim = { path, pay };
+      const quoted = this.nonceMac(nonce);
+      if (!quoted || quoted.exp * 1000 < this.now()) return invalid();
+      const fresh: ReadClaim = { path, pay, price: this.config.price.toString() };
       created = await this.store.add(ckey, JSON.stringify(fresh), ttl);
       claim = created ? fresh : await read();
     }
     if (!claim || claim.path !== path || claim.pay !== pay) {
       return { ok: false, status: 402, body: { error: "nonce_bound", message: "This quote is tied to another request. Pay a new quote." } };
     }
-    if (claim.served) return { ok: false, status: 402, body: { error: "nonce_spent", message: "This payment was already used." } };
+    if (await this.store.get("read-served:" + nonce)) return { ok: false, status: 402, body: { error: "nonce_spent", message: "This payment was already used." } };
     let settled: SettleResponse;
     try {
-      settled = await this.settler.settle(payment, this.requirements(nonce as string));
+      settled = await this.settler.settle(payment, this.requirements(nonce, BigInt(claim.price)));
     } catch (e) {
       console.error(`[agent-paid] facilitator: ${(e as Error)?.message ?? e}`);
       return { ok: false, status: 503, body: { error: "facilitator_unavailable", message: "Payments are unavailable. Retry after the limit resets." } };
     }
     if (!settled.success) {
       const hold = ["unconfirmed", "send_failed", "spent_store_unavailable", "budget_unavailable", "daily_budget"];
-      if (created && !hold.includes(settled.errorReason)) await this.store.del(ckey).catch(() => {});
+      const proven = ["transaction_dropped", "transaction_failed"].includes(settled.errorReason);
+      if (proven || (created && !hold.includes(settled.errorReason))) await this.store.del(ckey).catch(() => {});
       // Unconfirmed: the payment may still land. Offer no new quote; the agent retries the same payment.
       if (settled.errorReason === "unconfirmed") return { ok: false, status: 402, body: { error: "unconfirmed", message: "The payment is not confirmed yet. Retry the same request with the same payment." } };
       return { ok: false, status: 402, body: { error: settled.errorReason, message: settled.errorMessage }, paymentRequired: this.paymentRequired(path, settled.errorReason) };
     }
-    await this.store.put(ckey, JSON.stringify({ ...claim, served: true }), ttl);
+    // Served once: the facilitator repeats a confirmed result, so this atomic mark is what stops a replay.
+    // (A response lost after this point is not served again: 0.001 USDC, and re-serving would let a chain
+    // observer who rebuilds the payment take the read.)
+    if (!(await this.store.add("read-served:" + nonce, "1", ttl))) return { ok: false, status: 402, body: { error: "nonce_spent", message: "This payment was already used." } };
     return { ok: true, paymentResponse: settled };
   }
 }
