@@ -658,8 +658,11 @@ pub fn validate_params(p: &MarketParams) -> Result<()> {
     require!(p.max_mark_age_slots >= 1 && p.refresh_slack_secs > 0 && p.open_window_slots >= 1, ZkError::BadParams);
     require!(p.oi_insurance_mult_bps >= 1 && p.grace_slots >= 1 && p.fill_delay_slots >= 1, ZkError::BadParams);
     match p.price_source {
-        // The perps anchor moves once per TWAP window, so a shorter freshness bound would reject it most of the time.
-        PriceSource::PerpsMarket(_) => require!(p.max_mark_age_slots >= ringside_perps::TWAP_WINDOW_SLOTS, ZkError::BadParams),
+        // ZKP-01: new PerpsMarket markets stay refused on every build. The launch-pricing and close fixes (ZKP-02) are in, but
+        // lifting this needs, first: a launch keeper that observes every launch position at least once per `max_mark_age_slots`
+        // and cranks before it fills; `max_mark_age_slots` capped at `TWAP_WINDOW_SLOTS` (750) for launch markets; and `forfeit` and
+        // `mark_out_of_range` no longer reading a fresh but unrolled anchor (see docs/security-fixes.md, Z1).
+        PriceSource::PerpsMarket(_) => return err!(ZkError::PriceSourceDisabled),
         // An authority mark can only be posted by `set_mark`, which exists in devnet builds only.
         #[cfg(not(any(feature = "devnet", test)))]
         PriceSource::Authority => return err!(ZkError::BadParams),
@@ -958,13 +961,13 @@ mod tests {
         bad(&|p| p.open_window_slots = 0);
         bad(&|p| p.band_bps = 0);
         bad(&|p| p.band_bps = 10_000);
-        // a perps source needs a freshness bound of at least one TWAP window
+        // ZKP-01: a perps source is refused whatever its freshness bound
         let mut p = ok;
         p.price_source = PriceSource::PerpsMarket(Pubkey::new_unique());
-        p.max_mark_age_slots = ringside_perps::TWAP_WINDOW_SLOTS - 1;
-        assert!(validate_params(&p).is_err());
-        p.max_mark_age_slots = ringside_perps::TWAP_WINDOW_SLOTS;
-        validate_params(&p).unwrap();
+        for age in [1, ringside_perps::TWAP_WINDOW_SLOTS - 1, ringside_perps::TWAP_WINDOW_SLOTS, 100_000] {
+            p.max_mark_age_slots = age;
+            assert_eq!(validate_params(&p).unwrap_err(), error!(ZkError::PriceSourceDisabled));
+        }
     }
 
     #[test]

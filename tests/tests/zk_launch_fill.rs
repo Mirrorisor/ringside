@@ -86,12 +86,13 @@ impl Env {
         let l = Launch { perps: Pubkey::new_unique(), curve: Pubkey::new_unique() };
         self.warp(1).await;
         self.launch_at(&l, A, A, A).await;
+        // `init_market` refuses a PerpsMarket source (ZKP-01), so the market is created on the Authority source and then rewritten.
         let mut p = test_params();
-        p.price_source = PriceSource::PerpsMarket(l.perps);
         p.max_mark_age_slots = max_mark_age_slots;
         let a = self.authority.insecure_clone();
         let ix = self.init_ix_with(TEST_MARKET_ID, p, a.pubkey(), a.pubkey());
         self.send(&[ix], &[&a]).await.unwrap();
+        self.force_price_source(PriceSource::PerpsMarket(l.perps)).await;
         let ix = self.deposit_ix(300_000 * USDC);
         self.send(&[ix], &[&a]).await.unwrap();
         l

@@ -156,6 +156,30 @@ async fn oc04_two_set_marks_in_one_transaction_cannot_chain_moves() {
     assert_eq!(custom_err(e), code(ZkError::MarkMoveTooLarge));
 }
 
+// ZKP-01: new PerpsMarket-priced markets stay refused on every build; lifting it needs the preconditions in validate_params.
+#[tokio::test]
+async fn zkp01_init_market_refuses_a_perps_market_price_source() {
+    let mut env = setup().await;
+    let mut p = test_params();
+    p.price_source = zk::PriceSource::PerpsMarket(Pubkey::new_unique());
+    p.max_mark_age_slots = 750;
+    let a = env.authority.insecure_clone();
+    let ix = env.init_ix_with(TEST_MARKET_ID, p, a.pubkey(), a.pubkey());
+    let e = env.send(&[ix], &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PriceSourceDisabled));
+}
+
+#[tokio::test]
+async fn zkp01_set_params_refuses_a_perps_market_price_source() {
+    let mut env = setup().await;
+    env.init_market().await;
+    let mut p = test_params();
+    p.price_source = zk::PriceSource::PerpsMarket(Pubkey::new_unique());
+    p.max_mark_age_slots = 750;
+    let e = set_params(&mut env, p).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PriceSourceDisabled));
+}
+
 #[tokio::test]
 async fn verify_accepts_open_long_ok_and_rejects_it_with_one_public_input_changed() {
     let mut env = setup().await;
