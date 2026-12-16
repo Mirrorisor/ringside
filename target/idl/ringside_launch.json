@@ -3303,6 +3303,11 @@
       "code": 6028,
       "name": "OpeningLimitChanged",
       "msg": "This deposit already has another limit price: deposit from another wallet or with the same limit"
+    },
+    {
+      "code": 6029,
+      "name": "CreatorCannotDeposit",
+      "msg": "The creator can't deposit into their own opening batch: the dev buy is the creator's deposit"
     }
   ],
   "types": [

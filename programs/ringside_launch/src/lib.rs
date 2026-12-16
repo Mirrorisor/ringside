@@ -904,6 +904,8 @@ pub mod ringside_launch {
 fn book_deposit(ctx: Context<DepositOpen>, lamports: u64, limit_step: u8) -> Result<()> {
     require!(!ctx.accounts.global.paused, LaunchError::Paused);
     require!(lamports >= MIN_OPENING_DEPOSIT_LAMPORTS, LaunchError::OpeningDepositTooSmall);
+    // F-L2: only the dev buy (bounded and locked) is the creator's way into the batch.
+    require!(ctx.accounts.buyer.key() != ctx.accounts.curve.creator, LaunchError::CreatorCannotDeposit);
     let slot = Clock::get()?.slot;
     {
         let curve = &ctx.accounts.curve;
@@ -2256,6 +2258,8 @@ pub enum LaunchError {
     BadOpeningLimit,
     #[msg("This deposit already has another limit price: deposit from another wallet or with the same limit")]
     OpeningLimitChanged,
+    #[msg("The creator can't deposit into their own opening batch: the dev buy is the creator's deposit")]
+    CreatorCannotDeposit,
 }
 
 #[cfg(test)]
