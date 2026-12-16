@@ -256,14 +256,19 @@ export class CreditWallet {
   }
 
   /**
-   * Drops saved purchases (for one issuer, or all). Only for a purchase you know was never paid: a
-   * dropped purchase that did land cannot be recovered.
+   * Drops saved purchases for one issuer, or for all with `{ all: true }` (never by default). A purchase
+   * younger than the facilitator's 7-day record may still be collectable, so it is refused unless
+   * `force` is set. Returns the payment signatures dropped, so they can be checked or logged.
    */
-  abandonPurchases(issuerUrl?: string): number {
-    const before = this.data.pendingBuys?.length ?? 0;
-    this.data.pendingBuys = (this.data.pendingBuys ?? []).filter((p) => issuerUrl !== undefined && p.issuerUrl !== issuerUrl);
+  abandonPurchases(which: { issuerUrl: string } | { all: true }, opts: { force?: boolean } = {}): { dropped: string[]; kept: number } {
+    const sel = (p: PendingBuy) => ("all" in which ? true : p.issuerUrl === which.issuerUrl);
+    const old = (p: PendingBuy) => this.now() - p.startedAt >= 8 * 86_400_000;
+    const all = this.data.pendingBuys ?? [];
+    const drop = all.filter((p) => sel(p) && (opts.force || old(p)));
+    this.data.pendingBuys = all.filter((p) => !drop.includes(p));
     this.save();
-    return before - this.data.pendingBuys.length;
+    const sigOf = (p: PendingBuy) => String((p.payment?.payload as { transaction?: string } | undefined)?.transaction ?? "").slice(0, 16);
+    return { dropped: drop.map(sigOf), kept: all.filter((p) => sel(p) && !drop.includes(p)).length };
   }
 
   /** Purchases paid for but not yet delivered (an "unconfirmed" payment, a lost response, a crash). */
@@ -300,7 +305,7 @@ export class CreditWallet {
       const definite = ["transaction_failed", "transaction_dropped", "bad_blinded", "bad_bundle"].includes(out.error ?? "");
       if (definite) done();
       const age = Math.round((this.now() - rec.startedAt) / 60_000);
-      throw new Error(`buy refused: ${out.error ?? paid.status} ${out.message ?? ""}${definite ? "" : ` (a purchase started ${age} min ago is saved and will be retried on the next buy; abandonPurchases() drops it if you are sure it was never paid)`}`.trim());
+      throw new Error(`buy refused: ${out.error ?? paid.status} ${out.message ?? ""}${definite ? "" : ` (a purchase started ${age} min ago is saved and will be retried on the next buy; abandonPurchases({ issuerUrl }, { force: true }) drops it only if you are sure it was never paid; after 8 days it can be abandoned without force)`}`.trim());
     }
     const pub = createPublicKey({ key: Buffer.from(rec.spki, "base64"), format: "der", type: "spki" });
     if (out.month !== rec.month || out.keyId !== rec.keyId || out.blindSignatures?.length !== rec.bundle) throw new Error("the issuer's answer does not match the bundle");

@@ -258,10 +258,10 @@ test("the issuer refuses before taking money: bad bundle, old key, bad blinded m
     assert.equal(again.status, 200);
     assert.deepEqual(again.body, (await m.issuer.buy(body, payment)).body);
     assert.equal(m.calls.sent, 1);
-    // OC-10: but a different batch under the same paid quote is refused.
+    // OC-10: a different batch under the same paid quote gets the saved result of the first, never a new batch.
     const other = await m.issuer.buy({ bundle: 3, keyId, blinded: blinded(3) }, payment);
-    assert.equal(other.status, 409);
-    assert.equal(other.body.error, "nonce_bound");
+    assert.equal(other.status, 200);
+    assert.deepEqual(other.body, (await m.issuer.buy(body, payment)).body);
   } finally {
     m.server.close();
   }
@@ -456,7 +456,8 @@ test("OC-10 I4/PoC E: claims and results survive an issuer restart; another batc
     assert.equal(t.calls.length, 1);
     // The attacker knows the nonce (it is in the memo) and sends their own batch, or the victim's batch with another payment blob.
     const evil = t.batch();
-    assert.equal((await b.buy(evil, payment)).status, 409);
+    // Another batch on the same payment: the saved result of the first, nothing new.
+    assert.deepEqual((await b.buy(evil, payment)).body, again.body);
     const forged = { ...payment, payload: { transaction: "AAAA" } };
     assert.equal((await b.buy(body, forged)).status, 409);
     assert.equal(t.calls.length, 1);
@@ -707,9 +708,17 @@ test("OC-10 m4: a stuck purchase can be abandoned on purpose, and the error says
     await assert.rejects(w.buy(), /unconfirmed/);
     w.clock.t += 600_000;
     await assert.rejects(w.buy(), /started 10 min ago.*abandonPurchases/);
-    assert.equal(w.wallet.abandonPurchases("https://other.example"), 0);
-    assert.equal(w.wallet.abandonPurchases(w.url), 1);
+    // Not by accident: a young purchase is refused without force, and "all" must be explicit.
+    assert.throws(() => w.wallet.abandonPurchases(undefined));
+    assert.deepEqual(w.wallet.abandonPurchases({ issuerUrl: w.url }).dropped, []);
+    assert.equal(w.wallet.pendingPurchases(), 1);
+    assert.equal(w.wallet.abandonPurchases({ issuerUrl: "https://other.example" }, { force: true }).dropped.length, 0);
+    assert.equal(w.wallet.abandonPurchases({ issuerUrl: w.url }, { force: true }).dropped.length, 1);
     assert.equal(w.wallet.pendingPurchases(), 0);
+    // After 8 days no force is needed.
+    await assert.rejects(w.buy(), /unconfirmed/);
+    w.clock.t += 8 * 86_400_000;
+    assert.equal(w.wallet.abandonPurchases({ all: true }).dropped.length, 1);
   } finally { w.server.close(); }
 });
 
@@ -759,7 +768,7 @@ test("OC-11 m1 (R4): requests on a claimed nonce with another batch still count 
     const p = await w.pay(q.paymentRequired.accepts[0]);
     assert.equal((await w.issuer.buy(body, p, { ip: "1.2.3.4" })).status, 200);
     const codes = new Set();
-    for (let i = 0; i < 10; i++) codes.add((await w.issuer.buy(batch(), p, { ip: "1.2.3.4" })).status);
+    for (let i = 0; i < 10; i++) codes.add((await w.issuer.buy(body, { ...p, payload: { transaction: "X" + i } }, { ip: "1.2.3.4" })).status);
     assert.ok(codes.has(429), "the cap bites");
     // The rightful buyer's retry of the same batch is never counted.
     for (let i = 0; i < 10; i++) assert.equal((await w.issuer.buy(body, p, { ip: "5.6.7.8" })).status, 200);
@@ -798,4 +807,92 @@ test("OC-10 I-C: a drop is proven by block height, so the kit forgets only then"
     w.status.v = "confirmed";
     assert.equal(await w.buy(), 3, "a new purchase can start after a proven drop");
   } finally { w.server.close(); }
+});
+
+// --- Fix round 3 ---
+test("OC-10 P6: a creating request that loses the burn cannot cause a second batch for one payment", async () => {
+  let gate;
+  const held = new Promise((r) => (gate = r));
+  const signed = new Set();
+  let n = 0;
+  const t = await stubbed({
+    settle: async (p, r) => {
+      const i = ++n;
+      if (i === 1) return { success: false, errorReason: "nonce_spent", errorMessage: "lost the burn", transaction: "", network: r.network }; // R_a
+      if (i === 2) { await held; return t.ok(p, r); } // R_b: the twin that won, answer in transit
+      return t.ok(p, r); // R_c: the facilitator already repeats the success
+    },
+    sign: (priv, m) => { signed.add(m.toString("base64")); return blindSign(priv, m); },
+  });
+  try {
+    const store = new MemoryPending();
+    const issuer = t.mk(store);
+    const b1 = t.batch(), b2 = t.batch();
+    const payment = await t.pay(issuer, b1);
+    const ra = await issuer.buy(b1, payment);
+    assert.equal(ra.status, 402);
+    const rb = issuer.buy(b1, payment); // in flight
+    await sleepMs(5);
+    const rc = await issuer.buy(b2, payment); // a second batch on the same payment
+    assert.notEqual(rc.status, 200, "no second batch");
+    gate();
+    assert.equal((await rb).status, 200);
+    const sigsFor = (b) => b.blinded.filter((x) => signed.has(Buffer.from(x, "base64").toString("base64"))).length;
+    assert.equal(sigsFor(b1), 3);
+    assert.equal(sigsFor(b2), 0, "batch 2 was never signed");
+  } finally { t.m.server.close(); }
+});
+
+test("OC-10 P2: a lost claim followed by a second batch returns the first result and signs nothing new", async () => {
+  const signed = new Set();
+  const t = await stubbed({ settle: (p, r) => t.ok(p, r), sign: (priv, m) => { signed.add(m.toString("base64")); return blindSign(priv, m); } });
+  try {
+    const store = new MemoryPending();
+    const issuer = t.mk(store);
+    const b1 = t.batch(), b2 = t.batch();
+    const payment = await t.pay(issuer, b1);
+    const first = await issuer.buy(b1, payment);
+    assert.equal(first.status, 200);
+    await store.del("credit-claim:" + payment.accepted.extra.nonce); // the claim is lost
+    const second = await issuer.buy(b2, payment);
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.body, first.body, "the saved result of the first batch");
+    assert.equal(signed.size, 3);
+    // Even with the claim and the saved result both gone, the issued mark refuses a different batch.
+    await store.del("credit-claim:" + payment.accepted.extra.nonce);
+    await store.del("credit-result:" + payment.accepted.extra.nonce);
+    const third = await issuer.buy(b2, payment);
+    assert.notEqual(third.status, 200);
+    assert.equal(signed.size, 3, "still only batch 1 was signed");
+  } finally { t.m.server.close(); }
+});
+
+test("OC-10: concurrent requests on one payment, each with its own batch, sign exactly one batch", async () => {
+  const signed = new Set();
+  const t = await stubbed({ settle: async (p, r) => { await sleepMs(10); return t.ok(p, r); }, sign: (priv, m) => { signed.add(m.toString("base64")); return blindSign(priv, m); } });
+  try {
+    const issuer = t.mk(new MemoryPending());
+    const batches = Array.from({ length: 4 }, () => t.batch());
+    const payment = await t.pay(issuer, batches[0]);
+    const outs = await Promise.all(batches.map((b) => issuer.buy(b, payment)));
+    assert.ok(outs.filter((o) => o.status === 200).length >= 1);
+    assert.equal(signed.size, 3, "exactly one batch was signed");
+  } finally { t.m.server.close(); }
+});
+
+test("OC-10 m6: a rightful retry of a claimed payment is not throttled by a full shared bucket", async () => {
+  let landed = false;
+  const t = await stubbed({ settle: (p, r) => (landed ? t.ok(p, r) : { success: false, errorReason: "unconfirmed", errorMessage: "w", transaction: "S", network: r.network }) });
+  try {
+    const issuer = t.mk(new MemoryPending(), { unpaid: { max: 2, windowMs: 600_000 } });
+    const body = t.batch();
+    const ip = "7.7.7.7";
+    const payment = await t.pay(issuer, body);
+    assert.equal((await issuer.buy(body, payment, { ip })).body.error, "unconfirmed");
+    // Neighbours fill the bucket.
+    for (let i = 0; i < 4; i++) await issuer.buy(t.batch(), undefined, { ip });
+    assert.equal((await issuer.buy(t.batch(), undefined, { ip })).status, 429);
+    landed = true;
+    assert.equal((await issuer.buy(body, payment, { ip })).status, 200);
+  } finally { t.m.server.close(); }
 });
