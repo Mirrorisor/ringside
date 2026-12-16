@@ -48,6 +48,12 @@ export interface ApiConfig {
   maxPerOwner?: number;
   /** Positions covered in total (2,000 on devnet). */
   maxTotal?: number;
+  /** Uploads (new or replacing) one owner may send per window (default 10 per 10 minutes). */
+  maxUploadsPerOwner?: number;
+  /** Uploads one client address may send per window (default 30 per 10 minutes). */
+  maxUploadsPerIp?: number;
+  /** Rate-limit window in seconds (default 600). */
+  rateWindowSecs?: number;
 }
 
 export interface ApiDeps {
@@ -61,6 +67,26 @@ export interface ApiDeps {
 
 export const DEFAULT_MAX_PER_OWNER = 20;
 export const DEFAULT_MAX_TOTAL = 2000;
+export const DEFAULT_UPLOADS_PER_OWNER = 10;
+export const DEFAULT_UPLOADS_PER_IP = 30;
+export const DEFAULT_RATE_WINDOW_SECS = 600;
+
+/** Fixed-window counters per key. State lives per ApiDeps so each handler has its own. */
+const rateState = new WeakMap<ApiDeps, Map<string, { start: number; n: number }>>();
+function allow(d: ApiDeps, key: string, max: number): boolean {
+  let m = rateState.get(d);
+  if (!m) rateState.set(d, (m = new Map()));
+  const now = d.now(), win = d.config.rateWindowSecs ?? DEFAULT_RATE_WINDOW_SECS;
+  if (m.size > 10_000) for (const [k, v] of m) if (now - v.start >= win) m.delete(k);
+  const e = m.get(key);
+  if (!e || now - e.start >= win) {
+    m.set(key, { start: now, n: 1 });
+    return true;
+  }
+  if (e.n >= max) return false;
+  e.n++;
+  return true;
+}
 
 export type Refusal = { ok: false; status: number; error: string };
 export type UploadResult = { ok: true; stored: StoredLadder; replaced: boolean } | Refusal;
@@ -85,8 +111,10 @@ export function parseIssued(v: string | undefined): number {
 }
 
 /** Every upload check of docs/watchtower.md section 8, in its order. Stores the ladder only when all pass. */
-export async function checkUpload(bytes: Uint8Array, issued: number, signatureB64: string | undefined, d: ApiDeps): Promise<UploadResult> {
+export async function checkUpload(bytes: Uint8Array, issued: number, signatureB64: string | undefined, d: ApiDeps, ip?: string): Promise<UploadResult> {
   const cfg = d.config;
+  // 0. Per client address, before any parsing.
+  if (ip !== undefined && !allow(d, `ip:${ip}`, cfg.maxUploadsPerIp ?? DEFAULT_UPLOADS_PER_IP)) return refuse(429, "rate");
   // 1. Size and format.
   if (bytes.length > MAX_UPLOAD_BYTES) return refuse(413, "too-large");
   let l: Ladder;
@@ -103,13 +131,16 @@ export async function checkUpload(bytes: Uint8Array, issued: number, signatureB6
   if (!messageFresh(issued, d.now())) return refuse(401, "stale");
   const hash = ladderHash(bytes);
   if (!signedBy(l.owner, uploadMessage(l, hash, issued), signatureB64)) return refuse(401, "signature");
-  // 4. Caps. A new ladder for a position already covered replaces the old one and does not count again.
+  // 4. Caps and rate. Only the owner's own signed uploads spend the owner's budget, replacements included.
   const existing = d.store.get(l.account);
   if (existing && !existing.ladder.owner.equals(l.owner)) return refuse(409, "owner");
-  if (!existing) {
-    if (d.store.countByOwner(l.owner) >= (cfg.maxPerOwner ?? DEFAULT_MAX_PER_OWNER)) return refuse(429, "cap");
-    if (d.store.size() >= (cfg.maxTotal ?? DEFAULT_MAX_TOTAL)) return refuse(429, "cap");
-  }
+  if (!allow(d, `owner:${l.owner.toBase58()}`, cfg.maxUploadsPerOwner ?? DEFAULT_UPLOADS_PER_OWNER)) return refuse(429, "rate");
+  // A replacement does not add a position, but it is held to the same caps (so a store over a lowered cap cannot keep growing by replacing).
+  const ownerCap = cfg.maxPerOwner ?? DEFAULT_MAX_PER_OWNER, totalCap = cfg.maxTotal ?? DEFAULT_MAX_TOTAL;
+  if (d.store.countByOwner(l.owner) + (existing ? 0 : 1) > ownerCap) return refuse(429, "cap");
+  if (d.store.size() + (existing ? 0 : 1) > totalCap) return refuse(429, "cap");
+  // The same ladder again: nothing new to verify.
+  if (existing && existing.hash === hash) return { ok: true, stored: existing, replaced: true };
   // 5 to 9. Against the chain as it is now.
   let s: ChainState;
   try {
@@ -206,6 +237,12 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
       req.on("end", () => resolve(new Uint8Array(Buffer.concat(chunks))));
       req.on("error", reject);
     });
+  // Behind Caddy, which appends the peer address to x-forwarded-for: the last entry is the only one a client cannot choose.
+  const clientIp = (req: http.IncomingMessage): string => {
+    const xff = header(req, "x-forwarded-for");
+    const last = xff?.split(",").pop()?.trim();
+    return last || req.socket.remoteAddress || "unknown";
+  };
   const header = (req: http.IncomingMessage, name: string): string | undefined => {
     const v = req.headers[name];
     return typeof v === "string" ? v : undefined;
@@ -223,7 +260,7 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
         if (serial.pending > MAX_QUEUED_UPLOADS) return send(res, 503, { error: "busy" });
         const body = await readBody(req);
         if (body === null) return send(res, 413, { error: "too-large" });
-        const r = await serial.run(() => checkUpload(body, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d));
+        const r = await serial.run(() => checkUpload(body, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d, clientIp(req)));
         if (!r.ok) return send(res, r.status, { error: r.error });
         const l = r.stored.ladder;
         return send(res, r.replaced ? 200 : 201, { ladder: r.stored.hash, firstSeq: l.firstSeq.toString(), depth: l.depth });

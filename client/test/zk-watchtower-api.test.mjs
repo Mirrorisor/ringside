@@ -310,3 +310,87 @@ test.after(async () => {
   const c = globalThis.curve_bn128;
   await c?.terminate?.();
 });
+
+test("OC-09: an identical re-upload is accepted without re-verifying any proof", async () => {
+  const d = deps();
+  const l = ladder();
+  assert.equal((await run(l, d)).ok, true);
+  const n = d.calls.length;
+  const r = await run(l, d);
+  assert.deepEqual([r.ok, r.replaced], [true, true]);
+  assert.equal(d.calls.length, n, "no proof checked the second time");
+});
+
+test("OC-09: uploads, replacements included, are rate-limited per owner", async () => {
+  const d = deps({ config: { maxUploadsPerOwner: 3 } });
+  const l = ladder();
+  for (let i = 0; i < 3; i++) assert.equal((await run(l, d)).ok, true);
+  assert.deepEqual(await run(l, d), { ok: false, status: 429, error: "rate" });
+  const later = deps({ config: { maxUploadsPerOwner: 1 } });
+  assert.equal((await run(l, later)).ok, true);
+  assert.equal((await run(ladder({ depth: 3 }), later)).error, "rate", "a changed ladder is refused too");
+});
+
+test("OC-09: the rate window rolls over, and a stranger's bad signature cannot spend the owner's budget", async () => {
+  let now = NOW;
+  const d = { ...deps({ config: { maxUploadsPerOwner: 1 } }), now: () => now };
+  const l = ladder();
+  assert.equal((await run(l, d, upload(l, now))).ok, true);
+  assert.equal((await run(l, d, upload(l, now))).error, "rate");
+  now += 601;
+  assert.equal((await run(l, d, upload(l, now))).ok, true);
+  const d2 = deps({ config: { maxUploadsPerOwner: 1 } });
+  assert.equal((await run(l, d2, upload(l, NOW, Keypair.generate()))).error, "signature");
+  assert.equal((await run(l, d2)).ok, true);
+});
+
+test("OC-09: uploads are rate-limited per client address", async () => {
+  const d = deps({ config: { maxUploadsPerIp: 2 } });
+  const u = upload(ladder());
+  assert.equal((await checkUpload(u.enc, u.issued, u.sig, d, "1.2.3.4")).ok, true);
+  assert.equal((await checkUpload(u.enc, u.issued, u.sig, d, "1.2.3.4")).ok, true);
+  assert.deepEqual(await checkUpload(u.enc, u.issued, u.sig, d, "1.2.3.4"), { ok: false, status: 429, error: "rate" });
+  assert.equal((await checkUpload(u.enc, u.issued, u.sig, d, "5.6.7.8")).ok, true, "another address is unaffected");
+});
+
+test("OC-09: a replacement is held to the caps", async () => {
+  const store = new MemoryLadderStore();
+  for (let i = 0; i < 3; i++) store.put(encodeLadder(ladder({ account: Keypair.generate().publicKey })));
+  store.put(encodeLadder(ladder()));
+  assert.deepEqual(await run(ladder({ depth: 3 }), deps({ store, config: { maxPerOwner: 3 } })), { ok: false, status: 429, error: "cap" });
+  assert.deepEqual(await run(ladder({ depth: 3 }), deps({ store, config: { maxTotal: 3 } })), { ok: false, status: 429, error: "cap" });
+});
+
+test("OC-09: verification stays bounded over HTTP: the queue turns excess uploads away with 503, and the limiter applies per address", async () => {
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const d = deps({ verify: async () => { await gate; return true; }, config: { maxUploadsPerOwner: 100, maxUploadsPerIp: 100 } });
+  const server = http.createServer(watchtowerHandler(d));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const u = upload(ladder());
+    const post = () => fetch(`${base}/v1/ladder`, { method: "POST", body: u.enc, headers: { "x-ringside-issued": String(u.issued), "x-ringside-signature": u.sig } });
+    const rs = Array.from({ length: 14 }, post);
+    await new Promise((r) => setTimeout(r, 300));
+    release();
+    const codes = (await Promise.all(rs)).map((r) => r.status);
+    assert.ok(codes.includes(503), `some refused as busy: ${codes}`);
+    assert.ok(codes.filter((c) => c === 503).length <= 5);
+  } finally {
+    release();
+    server.close();
+  }
+  const d2 = deps({ config: { maxUploadsPerIp: 1 } });
+  const s2 = http.createServer(watchtowerHandler(d2));
+  await new Promise((r) => s2.listen(0, "127.0.0.1", r));
+  try {
+    const u = upload(ladder());
+    const post = (ip) => fetch(`http://127.0.0.1:${s2.address().port}/v1/ladder`, { method: "POST", body: u.enc, headers: { "x-forwarded-for": `9.9.9.9, ${ip}`, "x-ringside-issued": String(u.issued), "x-ringside-signature": u.sig } });
+    assert.equal((await post("1.1.1.1")).status, 201);
+    assert.equal((await post("1.1.1.1")).status, 429);
+    assert.equal((await post("2.2.2.2")).status, 200, "client-chosen first XFF entry does not matter");
+  } finally {
+    s2.close();
+  }
+});
