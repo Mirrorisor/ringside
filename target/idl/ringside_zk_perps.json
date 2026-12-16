@@ -123,6 +123,66 @@
       "args": []
     },
     {
+      "name": "close_keyring",
+      "docs": [
+        "Owner only: deletes the keyring and returns its rent. Whatever it sealed can no longer be opened from",
+        "chain, so the page should only offer this once no position needs it. `expected_version` must be the",
+        "version the client read."
+      ],
+      "discriminator": [
+        89,
+        239,
+        108,
+        160,
+        60,
+        203,
+        218,
+        36
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "keyring"
+          ]
+        },
+        {
+          "name": "keyring",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  107,
+                  101,
+                  121,
+                  114,
+                  105,
+                  110,
+                  103
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "owner"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "expected_version",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "crank_funding",
       "docs": [
         "Permissionless: `funding_index += rate_per_hour * dt / 3600` (rate capped at the maximum).",
@@ -486,6 +546,91 @@
         }
       ],
       "args": []
+    },
+    {
+      "name": "init_keyring",
+      "docs": [
+        "Owner only: creates the owner's keyring (`[\"zkkeyring\", owner]`) with its salt, sealed secrets and 1 to",
+        "6 envelopes. The owner pays the rent for the full six. See `keyring.rs` for what the bytes hold."
+      ],
+      "discriminator": [
+        223,
+        155,
+        65,
+        88,
+        103,
+        113,
+        50,
+        93
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "keyring",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  107,
+                  101,
+                  121,
+                  114,
+                  105,
+                  110,
+                  103
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "owner"
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "salt",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "secrets",
+          "type": {
+            "array": [
+              "u8",
+              106
+            ]
+          }
+        },
+        {
+          "name": "envelopes",
+          "type": {
+            "vec": {
+              "array": [
+                "u8",
+                105
+              ]
+            }
+          }
+        }
+      ]
     },
     {
       "name": "init_market",
@@ -926,6 +1071,73 @@
       "args": []
     },
     {
+      "name": "put_keyring_envelope",
+      "docs": [
+        "Owner only: replaces the envelope with the same kind and id, or adds one (six at most).",
+        "`expected_version` must be the version the client read."
+      ],
+      "discriminator": [
+        138,
+        81,
+        251,
+        83,
+        29,
+        129,
+        220,
+        249
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true,
+          "relations": [
+            "keyring"
+          ]
+        },
+        {
+          "name": "keyring",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  107,
+                  101,
+                  121,
+                  114,
+                  105,
+                  110,
+                  103
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "owner"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "expected_version",
+          "type": "u64"
+        },
+        {
+          "name": "envelope",
+          "type": {
+            "array": [
+              "u8",
+              105
+            ]
+          }
+        }
+      ]
+    },
+    {
       "name": "refresh",
       "docs": [
         "Owner only. Proves the position stays healthy over a new range around the current mark, then",
@@ -1183,6 +1395,164 @@
       ]
     },
     {
+      "name": "rekey_keyring",
+      "docs": [
+        "Owner only: replaces the salt, the sealed secrets and every envelope at once, for a new keyring key",
+        "(after a device is lost or exposed). `expected_version` must be the version the client read."
+      ],
+      "discriminator": [
+        10,
+        76,
+        105,
+        15,
+        247,
+        163,
+        255,
+        249
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true,
+          "relations": [
+            "keyring"
+          ]
+        },
+        {
+          "name": "keyring",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  107,
+                  101,
+                  121,
+                  114,
+                  105,
+                  110,
+                  103
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "owner"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "expected_version",
+          "type": "u64"
+        },
+        {
+          "name": "salt",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "secrets",
+          "type": {
+            "array": [
+              "u8",
+              106
+            ]
+          }
+        },
+        {
+          "name": "envelopes",
+          "type": {
+            "vec": {
+              "array": [
+                "u8",
+                105
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "remove_keyring_envelope",
+      "docs": [
+        "Owner only: removes the envelope with this kind and id. The last envelope cannot be removed.",
+        "`expected_version` must be the version the client read."
+      ],
+      "discriminator": [
+        135,
+        174,
+        76,
+        174,
+        28,
+        124,
+        243,
+        173
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true,
+          "relations": [
+            "keyring"
+          ]
+        },
+        {
+          "name": "keyring",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  107,
+                  101,
+                  121,
+                  114,
+                  105,
+                  110,
+                  103
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "owner"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "expected_version",
+          "type": "u64"
+        },
+        {
+          "name": "kind",
+          "type": "u8"
+        },
+        {
+          "name": "id",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
+    },
+    {
       "name": "request_close",
       "docs": [
         "Owner only: asks to close. A keeper fills it after the fill delay at the then-current mark."
@@ -1434,6 +1804,73 @@
             "array": [
               "u8",
               64
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "set_keyring_secrets",
+      "docs": [
+        "Owner only: replaces the sealed secrets (a new root secret, or dropping the previous one), under the",
+        "same keyring key. `expected_version` must be the version the client read."
+      ],
+      "discriminator": [
+        160,
+        228,
+        174,
+        82,
+        27,
+        133,
+        225,
+        179
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true,
+          "relations": [
+            "keyring"
+          ]
+        },
+        {
+          "name": "keyring",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  107,
+                  101,
+                  121,
+                  114,
+                  105,
+                  110,
+                  103
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "owner"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "expected_version",
+          "type": "u64"
+        },
+        {
+          "name": "secrets",
+          "type": {
+            "array": [
+              "u8",
+              106
             ]
           }
         }
@@ -1895,6 +2332,19 @@
       ]
     },
     {
+      "name": "ZkKeyring",
+      "discriminator": [
+        9,
+        28,
+        170,
+        184,
+        226,
+        119,
+        132,
+        110
+      ]
+    },
+    {
       "name": "ZkMarket",
       "discriminator": [
         98,
@@ -2096,6 +2546,36 @@
       "code": 6031,
       "name": "MarkMoveTooLarge",
       "msg": "the new mark moves too far from the last one for the slots elapsed"
+    },
+    {
+      "code": 6032,
+      "name": "KeyringBadEnvelope",
+      "msg": "keyring envelope has an unknown kind, or an id that does not fit its kind"
+    },
+    {
+      "code": 6033,
+      "name": "KeyringFull",
+      "msg": "the keyring already holds six envelopes"
+    },
+    {
+      "code": 6034,
+      "name": "KeyringDuplicateEnvelope",
+      "msg": "two keyring envelopes have the same kind and id"
+    },
+    {
+      "code": 6035,
+      "name": "KeyringEnvelopeNotFound",
+      "msg": "no keyring envelope has that kind and id"
+    },
+    {
+      "code": 6036,
+      "name": "KeyringNeedsEnvelope",
+      "msg": "a keyring must keep at least one envelope"
+    },
+    {
+      "code": 6037,
+      "name": "KeyringStale",
+      "msg": "the keyring changed since it was read; read it again"
     }
   ],
   "types": [
@@ -2507,6 +2987,61 @@
               "the unix time of the request instead: a Pyth price must have been published after it to fill."
             ],
             "type": "i64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ZkKeyring",
+      "docs": [
+        "One owner's keyring (`[\"zkkeyring\", owner]`). Space is allocated for the full six envelopes up front."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "version",
+            "docs": [
+              "Counts changes, starting at the creating slot times 2^20. Checked by every change after `init_keyring`."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "salt",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "secrets",
+            "type": {
+              "array": [
+                "u8",
+                106
+              ]
+            }
+          },
+          {
+            "name": "envelopes",
+            "type": {
+              "vec": {
+                "array": [
+                  "u8",
+                  105
+                ]
+              }
+            }
           },
           {
             "name": "bump",

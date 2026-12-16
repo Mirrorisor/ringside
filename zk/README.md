@@ -105,6 +105,29 @@ needs the position's opening (`posSecret`, side, size, salt), which the owner ha
 delegate the side and size. A new position later opened at the same address does not inherit an old delegate,
 because the entry is pinned to the commitment it was set for.
 
+## Keyring
+
+An owner can keep their private trading secret on chain, sealed, so a passkey, a recovery code or the wallet opens it
+on any device (`["zkkeyring", owner]`, see `programs/ringside_zk_perps/src/keyring.rs`; the formats are written and
+read by `client/src/zk/keyring.ts`). The program stores ciphertext only and never reads it. The owner signs every call:
+
+- `init_keyring(salt, secrets, envelopes)` creates it with a 32-byte salt, the 106-byte sealed secrets and 1 to 6
+  envelopes of 105 bytes; the owner pays rent for all six up front.
+- `put_keyring_envelope(expected_version, envelope)` replaces the envelope with the same kind and id, or adds one (six at most).
+- `remove_keyring_envelope(expected_version, kind, id)` removes one; the last envelope cannot be removed.
+- `set_keyring_secrets(expected_version, secrets)` replaces the sealed secrets under the same keyring key (a new root
+  secret, or dropping the previous one).
+- `rekey_keyring(expected_version, salt, secrets, envelopes)` replaces everything at once, for a new keyring key after
+  a device is lost or exposed.
+- `close_keyring(expected_version)` deletes it and returns the rent.
+
+An envelope's first byte is its kind (1 passkey, 2 recovery code, 3 wallet signature) and the next 32 its id: the hash
+of the passkey's credential id, or zero for the other two kinds, so there is at most one recovery and one wallet
+envelope. `version` counts changes. It starts at the creating slot times 2^20, not 0, so a keyring closed and created again
+starts past any version an old tab read. Every call except `init_keyring` (put, remove, set, rekey and close) takes the
+`version` the client read and fails with `KeyringStale` otherwise, so a tab working from an old copy cannot overwrite
+newer state.
+
 ## v1 simplifications (to revisit in Plan 3)
 
 1. **Fills use the stored TWAP mark only** (the perps `band_anchor_q64`). The spec's "worst of mark and spot"
