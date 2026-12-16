@@ -8,6 +8,7 @@ import {
   compileTransaction,
   createTransactionMessage,
   generateKeyPairSigner,
+  getTransactionDecoder,
   getBase64EncodedWireTransaction,
   partiallySignTransaction,
   pipe,
@@ -16,7 +17,7 @@ import {
 } from "@solana/kit";
 import { Facilitator, X402_NETWORKS, MEMO_PROGRAM, DEVNET_USDC, createFacilitatorServer, nonceKey } from "../dist/facilitator.js";
 import { SPONSOR_PROGRAMS } from "../dist/sponsor.js";
-import { MemorySpent, RedisSpent, MemoryBudget } from "../dist/budget.js";
+import { MemorySpent, RedisSpent, MemoryBudget, MemoryPending } from "../dist/budget.js";
 
 const W = AccountRole.WRITABLE, WS = AccountRole.WRITABLE_SIGNER, R = AccountRole.READONLY, RS = AccountRole.READONLY_SIGNER;
 const meta = (address, role) => ({ address, role });
@@ -28,7 +29,9 @@ const NONCE = "q_0123456789abcdefXYZ";
 
 function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, blockhashValid = true, status = "confirmed" } = {}) {
   const calls = { sent: 0, simulated: 0 };
-  let st = status, ce = chainErr, bv = blockhashValid;
+  let st = status, ce = chainErr, bv = blockhashValid, statusThrows = false;
+  calls.blockhashCommitments = [];
+  calls.statusHistory = [];
   const balance = 1_000_000_000n;
   return {
     calls,
@@ -36,8 +39,9 @@ function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, block
     getFeeForMessage: () => ({ send: async () => ({ value: fee }) }),
     simulateTransaction: () => ({ send: async () => { calls.simulated++; return { value: { err: simErr, accounts: [{ lamports: balance - spend }], logs: [] } }; } }),
     sendTransaction: () => ({ send: async () => { calls.sent++; return "FakeSig" + calls.sent; } }),
-    isBlockhashValid: () => ({ send: async () => ({ value: bv }) }),
-    getSignatureStatuses: () => ({ send: async () => ({ value: [st === null && !ce ? null : { err: ce, confirmationStatus: st }] }) }),
+    isBlockhashValid: (_h, c) => ({ send: async () => { calls.blockhashCommitments.push(c?.commitment); return { value: bv }; } }),
+    getSignatureStatuses: (_s, c) => ({ send: async () => { if (statusThrows) throw new Error("429 Too Many Requests"); calls.statusHistory.push(!!c?.searchTransactionHistory); return { value: [st === null && !ce ? null : { err: ce, confirmationStatus: st }] }; } }),
+    setStatusThrows: (v) => { statusThrows = v; },
     setStatus: (v) => { st = v; },
     setChainErr: (v) => { ce = v; },
     setBlockhashValid: (v) => { bv = v; },
@@ -339,4 +343,83 @@ test("HTTP: /supported is open, /verify and /settle need the token", async () =>
   } finally {
     server.close();
   }
+});
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** The same payment with the paying wallet's signature replaced by junk (the nonce and message are public). */
+function forge(wire, who, bytes = new Uint8Array(64).fill(7)) {
+  const tx = getTransactionDecoder().decode(Buffer.from(wire, "base64"));
+  return getBase64EncodedWireTransaction({ ...tx, signatures: { ...tx.signatures, [who]: bytes } });
+}
+
+test("OC-10 PoC A: a forged payer signature cannot collect a stored result", async () => {
+  const s = await setup({ status: null });
+  const real = await s.good();
+  assert.equal((await s.f.settle(s.payment(real), s.req())).errorReason, "unconfirmed");
+  s.rpc.setStatus("confirmed");
+  const out = await s.f.settle(s.payment(forge(real, s.agent.address)), s.req());
+  assert.equal(out.success, false);
+  assert.equal(out.errorReason, "nonce_spent");
+  // The genuine payment still collects, once.
+  assert.equal((await s.f.settle(s.payment(real), s.req())).success, true);
+});
+
+test("OC-10 PoC A2: the same payer signature over a different message is refused", async () => {
+  const s = await setup({ status: null });
+  const real = await s.good();
+  assert.equal((await s.f.settle(s.payment(real), s.req())).errorReason, "unconfirmed");
+  s.rpc.setStatus("confirmed");
+  const tx = getTransactionDecoder().decode(Buffer.from(real, "base64"));
+  const other = await s.build([s.ixs.limit(), s.ixs.price(2_000n), s.ixs.transfer(), s.ixs.memo()]);
+  const otherTx = getTransactionDecoder().decode(Buffer.from(other, "base64"));
+  const spliced = getBase64EncodedWireTransaction({ ...otherTx, signatures: { ...otherTx.signatures, [s.agent.address]: tx.signatures[s.agent.address] } });
+  assert.equal((await s.f.settle(s.payment(spliced), s.req())).errorReason, "nonce_spent");
+});
+
+test("OC-10 PoC G: a retry racing the first settle: the payment is delivered once", async () => {
+  const s = await setup({ status: null }, { opts: { confirm: { timeoutMs: 300, pollMs: 5 } } });
+  const w = await s.good();
+  const first = s.f.settle(s.payment(w), s.req());
+  await sleep(15);
+  s.rpc.setStatus("confirmed");
+  const outs = await Promise.all([first, s.f.settle(s.payment(w), s.req())]);
+  assert.equal(outs.filter((o) => o.success).length, 1);
+  assert.equal(s.rpc.calls.sent, 1);
+});
+
+test("OC-10 PoC B: a failing pending delete cannot make a delivered payment deliver again", async () => {
+  class FlakyPending extends MemoryPending { async del() { throw new Error("redis down"); } }
+  const s = await setup({}, { opts: { pending: new FlakyPending() } });
+  const w = await s.good();
+  assert.equal((await s.f.settle(s.payment(w), s.req())).success, true);
+  const again = await s.f.settle(s.payment(w), s.req());
+  assert.equal(again.success, false);
+  assert.equal(again.errorReason, "nonce_spent");
+  // Same through the resume path.
+  const t = await setup({ status: null }, { opts: { pending: new FlakyPending() } });
+  const w2 = await t.good();
+  assert.equal((await t.f.settle(t.payment(w2), t.req())).errorReason, "unconfirmed");
+  t.rpc.setStatus("confirmed");
+  assert.equal((await t.f.settle(t.payment(w2), t.req())).success, true);
+  assert.equal((await t.f.settle(t.payment(w2), t.req())).errorReason, "nonce_spent");
+});
+
+test("OC-10 PoC C: an RPC error is not proof that the payment was dropped", async () => {
+  const s = await setup({ status: null });
+  const w = await s.good();
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  s.rpc.setBlockhashValid(false);
+  s.rpc.setStatusThrows(true);
+  const out = await s.f.settle(s.payment(w), s.req());
+  assert.equal(out.errorReason, "unconfirmed");
+  // Still burned: a fresh payment of the same quote is not accepted.
+  s.rpc.setStatusThrows(false);
+  s.rpc.setBlockhashValid(true);
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "unconfirmed");
+  // Dropped only on a clean "not found" with the blockhash expired at finalized commitment.
+  s.rpc.setBlockhashValid(false);
+  s.rpc.calls.blockhashCommitments.length = 0;
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "transaction_dropped");
+  assert.ok(s.rpc.calls.blockhashCommitments.includes("finalized"));
+  assert.ok(s.rpc.calls.statusHistory.includes(true));
 });

@@ -136,7 +136,13 @@ export interface FacilitatorOptions {
   log?: (line: string) => void;
 }
 
-type PendingRecord = { signature: string; payer: string; amount: string; blockhash: string };
+/** payerSig and msgHash bind the record to the exact transaction the payer signed. */
+type PendingRecord = { signature: string; payer: string; amount: string; blockhash: string; payerSig: string; msgHash: string };
+
+const bindOf = (tx: { signatures: Record<string, Uint8Array | null>; messageBytes: Uint8Array }, payer: string) => ({
+  payerSig: Buffer.from(tx.signatures[payer] ?? new Uint8Array(0)).toString("base64"),
+  msgHash: createHash("sha256").update(tx.messageBytes).digest("base64"),
+});
 
 type Checked = { ok: true; payer: Address; nonce: string; amount: bigint; signed: Awaited<ReturnType<typeof partiallySignTransaction>>; wire: string; fee: bigint; blockhash: string };
 
@@ -346,7 +352,7 @@ export class Facilitator {
 
       // Record the signature before sending, so a retry can find the payment however this request ends.
       const sigKey = nonceKey(network, r.nonce);
-      const rec: PendingRecord = { signature: getSignatureFromTransaction(r.signed), payer: r.payer, amount: r.amount.toString(), blockhash: r.blockhash };
+      const rec: PendingRecord = { signature: getSignatureFromTransaction(r.signed), payer: r.payer, amount: r.amount.toString(), blockhash: r.blockhash, ...bindOf(r.signed as never, r.payer) };
       try {
         await this.pending.put(sigKey, JSON.stringify(rec), this.config.nonceTtlSeconds);
       } catch {
@@ -360,7 +366,7 @@ export class Facilitator {
       } catch (e) {
         // It may have reached a leader: count the fee, keep the nonce burned.
         await this.budget.record(["global"], r.fee);
-        return fail("send_failed", "Could not send the payment. Ask for a new quote.", r.payer, getSignatureFromTransaction(r.signed));
+        return fail("send_failed", "Could not send the payment. Retry settle with the same quote to check again.", r.payer, getSignatureFromTransaction(r.signed));
       }
       await this.budget.record(["global"], r.fee);
       signature = signature ?? getSignatureFromTransaction(r.signed);
@@ -374,9 +380,14 @@ export class Facilitator {
         await this.release(sigKey);
         return fail("transaction_failed", "The payment failed on chain.", r.payer, signature);
       }
-      if (outcome === "unknown") return fail("unconfirmed", "The payment was sent but is not confirmed yet. Retry settle with the same quote to check again.", r.payer, signature);
-      // Served now: a later settle of this nonce is a replay and must not return the result again.
-      await this.pending.del(sigKey).catch(() => {});
+      if (outcome === "unknown" || outcome === "error") return fail("unconfirmed", "The payment was sent but is not confirmed yet. Retry settle with the same quote to check again.", r.payer, signature);
+      // Delivered once, whichever settle sees it confirmed first (this one or a retry): the burn decides.
+      try {
+        if (!(await this.spent.burn(sigKey + ":delivered", this.config.nonceTtlSeconds))) return fail("nonce_spent", "This payment was already delivered.", r.payer, signature);
+      } catch {
+        return fail("spent_store_unavailable", "Could not record the nonce. Retry settle with the same quote.", r.payer, signature);
+      }
+      await this.dropPending(sigKey);
 
       // Spec section 9: signature, amount, payer, nonce. Nothing about what was bought.
       (this.opts.log ?? console.log)(`[facilitator] settled ${JSON.stringify({ signature, amount: r.amount, payer: r.payer, nonce: r.nonce }, bigintJson)}`);
@@ -413,55 +424,76 @@ export class Facilitator {
     }
     if (!raw) return undefined;
     const rec = JSON.parse(raw) as PendingRecord;
-    // Only the wallet that paid can read the stored result.
+    // Only the payer's own transaction can read the stored result: same message, same signature bytes.
     const s = this.inspect(q.wire, q.amount, q.nonce);
-    if (!s.ok || s.payer !== rec.payer) return fail("nonce_spent", "This quote was already paid. Ask for a new quote.", s.ok ? s.payer : undefined);
+    const own = s.ok && s.payer === rec.payer ? bindOf(s.tx as never, s.payer) : undefined;
+    if (!own || own.payerSig !== rec.payerSig || own.msgHash !== rec.msgHash) {
+      return fail("nonce_spent", "This quote was already paid.", s.ok ? s.payer : undefined);
+    }
+    const unconfirmed = () => fail("unconfirmed", "The payment is not confirmed yet. Retry settle with the same quote to check again.", rec.payer, rec.signature);
     let outcome = await this.confirm(rec.signature, true);
-    if (outcome === "unknown") {
-      // Dropped only if the blockhash can no longer land it and the chain has no trace of it.
+    if (outcome === "none") {
+      // Dropped only on proof: the chain has no trace of it (a clean answer, not an error) and its
+      // blockhash is expired at finalized commitment, then a second clean "no trace".
+      let expired: boolean;
       try {
-        const fresh = await rpcRetry(() => this.rpc.isBlockhashValid(rec.blockhash as never, { commitment: "confirmed" }).send());
-        if (fresh.value === false) {
-          outcome = await this.confirm(rec.signature, true);
-          if (outcome === "unknown") {
-            await this.release(key);
-            return fail("transaction_dropped", "The payment never landed. Ask for the same quote again and repay.", rec.payer, rec.signature);
-          }
-        }
+        expired = (await rpcRetry(() => this.rpc.isBlockhashValid(rec.blockhash as never, { commitment: "finalized" } as never).send())).value === false;
       } catch {
-        /* leave it unknown */
+        return unconfirmed();
+      }
+      if (!expired) return unconfirmed();
+      outcome = await this.confirm(rec.signature, true);
+      if (outcome === "none") {
+        await this.release(key);
+        return fail("transaction_dropped", "The payment never landed. Ask for the same quote again and repay.", rec.payer, rec.signature);
       }
     }
     if (outcome === "failed") {
       await this.release(key);
       return fail("transaction_failed", "The payment failed on chain.", rec.payer, rec.signature);
     }
-    if (outcome === "unknown") return fail("unconfirmed", "The payment is not confirmed yet. Retry settle with the same quote to check again.", rec.payer, rec.signature);
-    // Delivered once: the first retry to see it confirmed gets the result, any later one is a replay.
+    if (outcome !== "confirmed") return unconfirmed();
+    // Delivered once: the first settle or retry to see it confirmed gets the result, any other is a replay.
     try {
-      if (!(await this.spent.burn(key + ":delivered", this.config.nonceTtlSeconds))) return fail("nonce_spent", "This quote was already paid. Ask for a new quote.", rec.payer);
-      await this.pending.del(key);
+      if (!(await this.spent.burn(key + ":delivered", this.config.nonceTtlSeconds))) return fail("nonce_spent", "This payment was already delivered.", rec.payer);
     } catch {
-      return fail("spent_store_unavailable", "Could not record the nonce. Retry shortly.", rec.payer);
+      return fail("spent_store_unavailable", "Could not record the nonce. Retry settle with the same quote.", rec.payer);
     }
+    await this.dropPending(key);
     return { success: true, payer: rec.payer, transaction: rec.signature, network: this.config.network, amount: rec.amount };
   }
 
-  private async confirm(signature: string, retry = false): Promise<"confirmed" | "failed" | "unknown"> {
+  /** Removes the stored payment after delivery. The delivered burn is what stops a second delivery, so a failure here is logged, not fatal. */
+  private async dropPending(key: string) {
+    for (let i = 0; i < 2; i++) {
+      try {
+        await this.pending.del(key);
+        return;
+      } catch (e) {
+        if (i === 1) console.error(`[facilitator] could not remove a delivered payment record: ${(e as Error)?.message ?? e}`);
+      }
+    }
+  }
+
+  /**
+   * Polls a signature. "none" is a clean answer from the RPC that it has no such transaction; "error" is
+   * an RPC failure (never proof of anything). A settle waits out the window; a retry checks once with history.
+   */
+  private async confirm(signature: string, retry = false): Promise<"confirmed" | "failed" | "none" | "unknown" | "error"> {
     const { timeoutMs = 30_000, pollMs = 1_000 } = this.opts.confirm ?? {};
-    // A retry checks once (with history) instead of waiting out another full window.
     const deadline = Date.now() + (retry ? 0 : timeoutMs);
+    const statuses = this.rpc.getSignatureStatuses as (...a: unknown[]) => { send(): Promise<{ value: Array<{ err?: unknown; confirmationStatus?: string | null } | null> }> };
     try {
       for (;;) {
-        const st = (await rpcRetry(() => (this.rpc.getSignatureStatuses as (...a: unknown[]) => { send(): Promise<{ value: Array<{ err?: unknown; confirmationStatus?: string | null } | null> }> })([signature], ...(retry ? [{ searchTransactionHistory: true }] : [])).send())).value[0];
+        const st = (await rpcRetry(() => statuses([signature], ...(retry ? [{ searchTransactionHistory: true }] : [])).send())).value[0];
         if (st?.err) return "failed";
         if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return "confirmed";
-        if (Date.now() >= deadline) return "unknown";
+        if (Date.now() >= deadline) return retry && !st ? "none" : "unknown";
         await sleep(pollMs);
       }
     } catch (e) {
       console.error(`[facilitator] confirming ${signature}: ${(e as Error)?.message ?? e}`);
-      return "unknown";
+      return "error";
     }
   }
 }
