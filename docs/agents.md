@@ -117,8 +117,15 @@ credit  = key_id ‖ nonce ‖ signature(message)                            32 
 ```
 
 **Keys.** One key per calendar month (UTC). A credit sold in month M is valid until the end of month M+1. The issuer publishes all
-live keys at `/.well-known/ringside-credit-keys.json` with their months. The kit records the list and refuses a key it has not seen
-there, or a list that changed mid-month, so the issuer cannot hand one buyer a key of their own.
+live keys at `/.well-known/ringside-credit-keys.json` with their months. Each release pins the keys in `client/credits/pinned-keys.json`
+(month, key_id and a hash over cluster, month, key_id and key). The kit and every verifier refuse a key that is not pinned, so the issuer
+cannot hand one buyer a key of their own. The kit can also check the list against mirrors at other origins (`mirrors`), which must agree
+key for key; and it still refuses a key that changes after it has been seen.
+
+*Adding a month's key.* Before the month starts, the issuer makes the key (first use, or `KeyStore.getOrCreate`). Take the published entry
+for it and append `pinEntry(cluster, publishedKey)` (from `client/src/credits/pinned.ts`) to `keys` in `pinned-keys.json`, compare the
+key_id with an independent fetch, and ship a release. Wallets and services on older releases refuse the new key until they update, so
+ship before the month turns. Keys for expired months can be dropped one month after their last sale.
 
 **Buying.** The kit blinds a bundle of messages and sends `POST /credits/buy { bundle, blinded: [...] }` with an x402 payment. The issuer
 checks the payment, signs each blinded message and returns the blind signatures; the kit unblinds, checks each and stores them. The

@@ -3,10 +3,11 @@
  * list, blind a bundle, pay for it with x402, unblind and check every
  * signature, store the credits, and hand out one per request.
  *
- * Key pinning: the wallet records each month's key the first time it sees
- * it, and refuses a list whose key for a month it has already seen is
- * different. So the issuer can't hand one buyer a key of their own to tell
- * their credits apart from everyone else's.
+ * Key pinning: the release carries the monthly keys (pinned.ts). The wallet
+ * refuses any key the release did not pin, and optionally checks the list
+ * against mirrors at other origins. So the issuer can't hand one buyer a key
+ * of their own to tell their credits apart from everyone else's. The wallet
+ * also records what it has seen and refuses a key that changes afterwards.
  *
  * The wallet file holds credits, which are bearer tokens: it is written mode
  * 600 and belongs outside the model's working folder, like the kit's other
@@ -34,6 +35,7 @@ import {
 import { MEMO_PROGRAM, type PaymentPayload, type PaymentRequirements } from "../facilitator.js";
 import { blind, finalize } from "./blindrsa.js";
 import { creditMessage, encodeCredit, monthOf, readPublishedKey, validUntil, type CreditCluster, type PublishedKeyList } from "./keys.js";
+import { PinnedKeys } from "./pinned.js";
 import { BUY_PATH, KEY_LIST_PATH, type PaymentRequiredBody } from "./issuer.js";
 
 const TOKEN_PROGRAM = address("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -111,6 +113,15 @@ export interface BuyOptions {
   fetchImpl?: typeof fetch;
 }
 
+export interface WalletOptions {
+  now?: () => number;
+  minAgeMs?: number;
+  /** The release's pinned keys. Defaults to client/credits/pinned-keys.json. */
+  pinned?: PinnedKeys;
+  /** Other origins serving the same key list. Every one must agree with the issuer's, key for key. */
+  mirrors?: string[];
+}
+
 export class CreditWallet {
   private data: WalletFile;
 
@@ -122,7 +133,7 @@ export class CreditWallet {
   constructor(
     private path: string,
     private cluster: CreditCluster,
-    private opts: { now?: () => number; minAgeMs?: number } = {},
+    private opts: WalletOptions = {},
   ) {
     this.data = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as WalletFile) : { version: 1, cluster, pins: {}, credits: [] };
     if (this.data.version !== 1 || this.data.cluster !== cluster) throw new Error(`${path} is not a ${cluster} credit wallet`);
@@ -146,6 +157,8 @@ export class CreditWallet {
    */
   acceptKeyList(list: PublishedKeyList): { month: string; keyId: Buffer; pub: KeyObject } {
     if (list?.version !== 1 || list.cluster !== this.cluster) throw new Error(`the issuer's key list is not for ${this.cluster}`);
+    // The release decides which keys exist: an unlisted key is refused before it is pinned or used.
+    (this.opts.pinned ?? PinnedKeys.bundled(this.cluster)).checkList(list);
     const read = list.keys.map(readPublishedKey);
     for (const k of read) {
       const pinned = this.data.pins[k.month];
@@ -159,12 +172,28 @@ export class CreditWallet {
     return current;
   }
 
+  /** Second-origin check: each mirror must publish the same key (id and hash) for every month the issuer lists. */
+  private async checkMirrors(list: PublishedKeyList, f: typeof fetch) {
+    for (const m of this.opts.mirrors ?? []) {
+      const r = await f(new URL(KEY_LIST_PATH, m), { signal: AbortSignal.timeout(10_000) });
+      if (!r.ok) throw new Error(`key list mirror ${m}: ${r.status}`);
+      const other = (await r.json()) as PublishedKeyList;
+      if (other?.version !== 1 || other.cluster !== this.cluster) throw new Error(`the key list at ${m} is not for ${this.cluster}`);
+      for (const k of list.keys) {
+        const o = other.keys.find((x) => x.month === k.month);
+        if (!o || o.keyId !== k.keyId || o.spki !== k.spki) throw new Error(`the key list at ${m} disagrees about ${k.month}; not buying`);
+      }
+    }
+  }
+
   /** Buys one bundle. Returns how many credits were stored. */
   async buy(o: BuyOptions): Promise<number> {
     const f = o.fetchImpl ?? fetch;
     const listRes = await f(new URL(KEY_LIST_PATH, o.issuerUrl), { signal: AbortSignal.timeout(10_000) });
     if (!listRes.ok) throw new Error(`key list: ${listRes.status}`);
-    const key = this.acceptKeyList((await listRes.json()) as PublishedKeyList);
+    const list = (await listRes.json()) as PublishedKeyList;
+    await this.checkMirrors(list, f);
+    const key = this.acceptKeyList(list);
 
     const nonces = Array.from({ length: o.bundle }, () => randomBytes(32));
     const msgs = nonces.map((n) => creditMessage(this.cluster, key.keyId, n));
