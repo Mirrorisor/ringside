@@ -575,7 +575,8 @@ pub mod ringside_zk_perps {
         check_envelope_set(&envelopes)?;
         let k = &mut ctx.accounts.keyring;
         k.owner = ctx.accounts.owner.key();
-        k.version = 0;
+        // Starts at the current slot, so a keyring closed and created again never reuses a version a stale tab read.
+        k.version = Clock::get()?.slot;
         k.salt = salt;
         k.secrets = secrets;
         k.envelopes = envelopes;
@@ -630,8 +631,10 @@ pub mod ringside_zk_perps {
     }
 
     /// Owner only: deletes the keyring and returns its rent. Whatever it sealed can no longer be opened from
-    /// chain, so the page should only offer this once no position needs it.
-    pub fn close_keyring(_ctx: Context<CloseKeyring>) -> Result<()> {
+    /// chain, so the page should only offer this once no position needs it. `expected_version` must be the
+    /// version the client read.
+    pub fn close_keyring(ctx: Context<CloseKeyring>, expected_version: u64) -> Result<()> {
+        require!(ctx.accounts.keyring.version == expected_version, ZkError::KeyringStale);
         Ok(())
     }
 

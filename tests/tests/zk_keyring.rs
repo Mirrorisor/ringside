@@ -80,11 +80,11 @@ fn rekey_ix(owner: Pubkey, keyring: Pubkey, expected_version: u64, s: [u8; 32], 
     owner_ix(owner, keyring, zk::instruction::RekeyKeyring { expected_version, salt: s, secrets: box_, envelopes }.data())
 }
 
-fn close_ix(owner: Pubkey, keyring: Pubkey) -> Instruction {
+fn close_ix(owner: Pubkey, keyring: Pubkey, expected_version: u64) -> Instruction {
     Instruction {
         program_id: zk::ID,
         accounts: zk::accounts::CloseKeyring { owner, keyring }.to_account_metas(None),
-        data: zk::instruction::CloseKeyring {}.data(),
+        data: zk::instruction::CloseKeyring { expected_version }.data(),
     }
 }
 
@@ -125,7 +125,8 @@ async fn owner_creates_a_keyring_and_pays_for_six_envelopes() {
     let key = set_up(&mut env).await;
 
     let k = keyring(&mut env, &o).await.expect("keyring exists");
-    assert_eq!((k.owner, k.version, k.salt, k.secrets), (o, 0, salt(1), secrets(2)));
+    assert_eq!((k.owner, k.salt, k.secrets), (o, salt(1), secrets(2)));
+    assert!(k.version > 0, "starts at the creating slot");
     assert_eq!(k.envelopes, vec![env_bytes(RECOVERY, 0, 3), env_bytes(PASSKEY, 7, 4)]);
 
     let acc = env.ctx.banks_client.get_account(key).await.unwrap().unwrap();
@@ -180,29 +181,30 @@ async fn put_replaces_the_same_way_in_or_adds_up_to_six() {
     let mut env = setup().await;
     let o = env.owner.pubkey();
     let key = set_up(&mut env).await;
+    let v0 = keyring(&mut env, &o).await.unwrap().version;
 
     // Re-sealing the passkey's envelope replaces it in place.
-    as_owner(&mut env, put_ix(o, key, 0, env_bytes(PASSKEY, 7, 40))).await.unwrap();
+    as_owner(&mut env, put_ix(o, key, v0, env_bytes(PASSKEY, 7, 40))).await.unwrap();
     let k = keyring(&mut env, &o).await.unwrap();
     assert_eq!(k.envelopes, vec![env_bytes(RECOVERY, 0, 3), env_bytes(PASSKEY, 7, 40)]);
-    assert_eq!(k.version, 1);
+    assert_eq!(k.version, v0 + 1);
 
     // A wallet envelope and three more passkeys fill it to six.
-    as_owner(&mut env, put_ix(o, key, 1, env_bytes(WALLET, 0, 5))).await.unwrap();
+    as_owner(&mut env, put_ix(o, key, v0 + 1, env_bytes(WALLET, 0, 5))).await.unwrap();
     for id in 8u8..=10 {
-        as_owner(&mut env, put_ix(o, key, u64::from(id) - 6, env_bytes(PASSKEY, id, id))).await.unwrap();
+        as_owner(&mut env, put_ix(o, key, v0 + u64::from(id) - 6, env_bytes(PASSKEY, id, id))).await.unwrap();
     }
     let k = keyring(&mut env, &o).await.unwrap();
-    assert_eq!((k.envelopes.len(), k.version), (6, 5));
+    assert_eq!((k.envelopes.len(), k.version), (6, v0 + 5));
 
-    let err = as_owner(&mut env, put_ix(o, key, 5, env_bytes(PASSKEY, 11, 11))).await.unwrap_err();
+    let err = as_owner(&mut env, put_ix(o, key, v0 + 5, env_bytes(PASSKEY, 11, 11))).await.unwrap_err();
     assert_eq!(custom_err(err), code(ZkError::KeyringFull));
     // Replacing still works when full; a malformed envelope never goes in.
-    as_owner(&mut env, put_ix(o, key, 5, env_bytes(WALLET, 0, 50))).await.unwrap();
-    let err = as_owner(&mut env, put_ix(o, key, 6, env_bytes(WALLET, 1, 50))).await.unwrap_err();
+    as_owner(&mut env, put_ix(o, key, v0 + 5, env_bytes(WALLET, 0, 50))).await.unwrap();
+    let err = as_owner(&mut env, put_ix(o, key, v0 + 6, env_bytes(WALLET, 1, 50))).await.unwrap_err();
     assert_eq!(custom_err(err), code(ZkError::KeyringBadEnvelope));
     let k = keyring(&mut env, &o).await.unwrap();
-    assert_eq!((k.envelopes[2], k.version), (env_bytes(WALLET, 0, 50), 6));
+    assert_eq!((k.envelopes[2], k.version), (env_bytes(WALLET, 0, 50), v0 + 6));
 }
 
 #[tokio::test]
@@ -210,17 +212,18 @@ async fn remove_never_leaves_the_keyring_without_a_way_in() {
     let mut env = setup().await;
     let o = env.owner.pubkey();
     let key = set_up(&mut env).await;
+    let v0 = keyring(&mut env, &o).await.unwrap().version;
 
-    let err = as_owner(&mut env, remove_ix(o, key, 0, PASSKEY, 8)).await.unwrap_err();
+    let err = as_owner(&mut env, remove_ix(o, key, v0, PASSKEY, 8)).await.unwrap_err();
     assert_eq!(custom_err(err), code(ZkError::KeyringEnvelopeNotFound));
-    let err = as_owner(&mut env, remove_ix(o, key, 0, WALLET, 0)).await.unwrap_err();
+    let err = as_owner(&mut env, remove_ix(o, key, v0, WALLET, 0)).await.unwrap_err();
     assert_eq!(custom_err(err), code(ZkError::KeyringEnvelopeNotFound));
 
-    as_owner(&mut env, remove_ix(o, key, 0, PASSKEY, 7)).await.unwrap();
+    as_owner(&mut env, remove_ix(o, key, v0, PASSKEY, 7)).await.unwrap();
     let k = keyring(&mut env, &o).await.unwrap();
-    assert_eq!((k.envelopes.clone(), k.version), (vec![env_bytes(RECOVERY, 0, 3)], 1));
+    assert_eq!((k.envelopes.clone(), k.version), (vec![env_bytes(RECOVERY, 0, 3)], v0 + 1));
 
-    let err = as_owner(&mut env, remove_ix(o, key, 1, RECOVERY, 0)).await.unwrap_err();
+    let err = as_owner(&mut env, remove_ix(o, key, v0 + 1, RECOVERY, 0)).await.unwrap_err();
     assert_eq!(custom_err(err), code(ZkError::KeyringNeedsEnvelope));
     assert_eq!(keyring(&mut env, &o).await.unwrap().envelopes.len(), 1);
 }
@@ -230,19 +233,20 @@ async fn secrets_change_only_from_the_version_the_client_read() {
     let mut env = setup().await;
     let o = env.owner.pubkey();
     let key = set_up(&mut env).await;
-    as_owner(&mut env, put_ix(o, key, 0, env_bytes(WALLET, 0, 5))).await.unwrap(); // version 1
+    let v0 = keyring(&mut env, &o).await.unwrap().version;
+    as_owner(&mut env, put_ix(o, key, v0, env_bytes(WALLET, 0, 5))).await.unwrap(); // version 1
 
     // A tab that read version 0 cannot write its old view.
-    let err = as_owner(&mut env, set_secrets_ix(o, key, 0, secrets(20))).await.unwrap_err();
+    let err = as_owner(&mut env, set_secrets_ix(o, key, v0, secrets(20))).await.unwrap_err();
     assert_eq!(custom_err(err), code(ZkError::KeyringStale));
     assert_eq!(keyring(&mut env, &o).await.unwrap().secrets, secrets(2));
 
-    as_owner(&mut env, set_secrets_ix(o, key, 1, secrets(21))).await.unwrap();
+    as_owner(&mut env, set_secrets_ix(o, key, v0 + 1, secrets(21))).await.unwrap();
     let k = keyring(&mut env, &o).await.unwrap();
-    assert_eq!((k.secrets, k.version, k.salt, k.envelopes.len()), (secrets(21), 2, salt(1), 3), "only the secrets changed");
+    assert_eq!((k.secrets, k.version, k.salt, k.envelopes.len()), (secrets(21), v0 + 2, salt(1), 3), "only the secrets changed");
 
     // The same write again is stale now.
-    let err = as_owner(&mut env, set_secrets_ix(o, key, 1, secrets(22))).await.unwrap_err();
+    let err = as_owner(&mut env, set_secrets_ix(o, key, v0 + 1, secrets(22))).await.unwrap_err();
     assert_eq!(custom_err(err), code(ZkError::KeyringStale));
 }
 
@@ -251,19 +255,20 @@ async fn rekey_replaces_everything_at_once() {
     let mut env = setup().await;
     let o = env.owner.pubkey();
     let key = set_up(&mut env).await;
+    let v0 = keyring(&mut env, &o).await.unwrap().version;
     let fresh = vec![env_bytes(RECOVERY, 0, 30), env_bytes(PASSKEY, 9, 31)];
 
-    let err = as_owner(&mut env, rekey_ix(o, key, 1, salt(3), secrets(4), fresh.clone())).await.unwrap_err();
+    let err = as_owner(&mut env, rekey_ix(o, key, v0 + 1, salt(3), secrets(4), fresh.clone())).await.unwrap_err();
     assert_eq!(custom_err(err), code(ZkError::KeyringStale));
-    let err = as_owner(&mut env, rekey_ix(o, key, 0, salt(0), secrets(4), fresh.clone())).await.unwrap_err();
+    let err = as_owner(&mut env, rekey_ix(o, key, v0, salt(0), secrets(4), fresh.clone())).await.unwrap_err();
     assert_eq!(custom_err(err), code(ZkError::BadParams));
-    let err = as_owner(&mut env, rekey_ix(o, key, 0, salt(3), secrets(4), vec![])).await.unwrap_err();
+    let err = as_owner(&mut env, rekey_ix(o, key, v0, salt(3), secrets(4), vec![])).await.unwrap_err();
     assert_eq!(custom_err(err), code(ZkError::KeyringNeedsEnvelope));
-    assert_eq!(keyring(&mut env, &o).await.unwrap().version, 0, "nothing changed");
+    assert_eq!(keyring(&mut env, &o).await.unwrap().version, v0, "nothing changed");
 
-    as_owner(&mut env, rekey_ix(o, key, 0, salt(3), secrets(4), fresh.clone())).await.unwrap();
+    as_owner(&mut env, rekey_ix(o, key, v0, salt(3), secrets(4), fresh.clone())).await.unwrap();
     let k = keyring(&mut env, &o).await.unwrap();
-    assert_eq!((k.salt, k.secrets, k.envelopes, k.version, k.owner), (salt(3), secrets(4), fresh, 1, o));
+    assert_eq!((k.salt, k.secrets, k.envelopes, k.version, k.owner), (salt(3), secrets(4), fresh, v0 + 1, o));
 }
 
 #[tokio::test]
@@ -271,16 +276,17 @@ async fn only_the_owner_changes_or_closes_a_keyring() {
     let mut env = setup().await;
     let o = env.owner.pubkey();
     let key = set_up(&mut env).await;
+    let v0 = keyring(&mut env, &o).await.unwrap().version;
     let thief = funded(&mut env);
     let t = thief.pubkey();
 
     // Pointed at the owner's keyring: the address is not the thief's.
     let attempts = vec![
-        put_ix(t, key, 0, env_bytes(PASSKEY, 66, 66)),
-        remove_ix(t, key, 0, PASSKEY, 7),
-        set_secrets_ix(t, key, 0, secrets(66)),
-        rekey_ix(t, key, 0, salt(66), secrets(66), vec![env_bytes(PASSKEY, 66, 66)]),
-        close_ix(t, key),
+        put_ix(t, key, v0, env_bytes(PASSKEY, 66, 66)),
+        remove_ix(t, key, v0, PASSKEY, 7),
+        set_secrets_ix(t, key, v0, secrets(66)),
+        rekey_ix(t, key, v0, salt(66), secrets(66), vec![env_bytes(PASSKEY, 66, 66)]),
+        close_ix(t, key, v0),
     ];
     for ix in attempts {
         let err = run(&mut env, ix, &thief).await.unwrap_err();
@@ -292,7 +298,7 @@ async fn only_the_owner_changes_or_closes_a_keyring() {
     assert_eq!(custom_err(err), NOT_INITIALIZED);
 
     let k = keyring(&mut env, &o).await.unwrap();
-    assert_eq!((k.version, k.secrets, k.envelopes.len()), (0, secrets(2), 2), "untouched");
+    assert_eq!((k.version, k.secrets, k.envelopes.len()), (v0, secrets(2), 2), "untouched");
 }
 
 #[tokio::test]
@@ -300,16 +306,18 @@ async fn close_returns_the_rent_and_a_new_keyring_can_follow() {
     let mut env = setup().await;
     let o = env.owner.pubkey();
     let key = set_up(&mut env).await;
+    let v0 = keyring(&mut env, &o).await.unwrap().version;
     let rent = env.ctx.banks_client.get_account(key).await.unwrap().unwrap().lamports;
     let before = env.ctx.banks_client.get_balance(o).await.unwrap();
 
-    as_owner(&mut env, close_ix(o, key)).await.unwrap();
+    as_owner(&mut env, close_ix(o, key, v0)).await.unwrap();
     assert!(env.ctx.banks_client.get_account(key).await.unwrap().is_none());
     assert_eq!(env.ctx.banks_client.get_balance(o).await.unwrap(), before + rent);
 
     as_owner(&mut env, init_ix(o, salt(5), secrets(6), vec![env_bytes(RECOVERY, 0, 7)])).await.unwrap();
     let k = keyring(&mut env, &o).await.unwrap();
-    assert_eq!((k.salt, k.version, k.envelopes.len()), (salt(5), 0, 1));
+    assert_eq!((k.salt, k.envelopes.len()), (salt(5), 1));
+    assert!(k.version > v0, "a new keyring starts past the old one's version");
 }
 
 #[tokio::test]
@@ -317,23 +325,51 @@ async fn stale_put_and_remove_are_refused_after_a_rekey() {
     let mut env = setup().await;
     let o = env.owner.pubkey();
     let key = set_up(&mut env).await;
+    let v0 = keyring(&mut env, &o).await.unwrap().version;
     let old_passkey = env_bytes(PASSKEY, 7, 4); // sealed under the pre-rekey keyring key
 
     // Another tab rekeys: version 0 -> 1, new salt, new envelopes.
     let fresh = vec![env_bytes(RECOVERY, 0, 30), env_bytes(PASSKEY, 7, 31)];
-    as_owner(&mut env, rekey_ix(o, key, 0, salt(3), secrets(4), fresh.clone())).await.unwrap();
+    as_owner(&mut env, rekey_ix(o, key, v0, salt(3), secrets(4), fresh.clone())).await.unwrap();
 
     // A tab that read version 0 cannot put back its pre-rekey envelope, nor remove one.
-    let err = as_owner(&mut env, put_ix(o, key, 0, old_passkey)).await.unwrap_err();
+    let err = as_owner(&mut env, put_ix(o, key, v0, old_passkey)).await.unwrap_err();
     assert_eq!(custom_err(err), code(ZkError::KeyringStale));
-    let err = as_owner(&mut env, remove_ix(o, key, 0, PASSKEY, 7)).await.unwrap_err();
+    let err = as_owner(&mut env, remove_ix(o, key, v0, PASSKEY, 7)).await.unwrap_err();
     assert_eq!(custom_err(err), code(ZkError::KeyringStale));
     let k = keyring(&mut env, &o).await.unwrap();
-    assert_eq!((k.envelopes.clone(), k.version), (fresh, 1), "nothing changed");
+    assert_eq!((k.envelopes.clone(), k.version), (fresh, v0 + 1), "nothing changed");
 
     // With the current version both go through, and the version moves on.
-    as_owner(&mut env, put_ix(o, key, 1, env_bytes(WALLET, 0, 5))).await.unwrap();
-    as_owner(&mut env, remove_ix(o, key, 2, PASSKEY, 7)).await.unwrap();
+    as_owner(&mut env, put_ix(o, key, v0 + 1, env_bytes(WALLET, 0, 5))).await.unwrap();
+    as_owner(&mut env, remove_ix(o, key, v0 + 2, PASSKEY, 7)).await.unwrap();
     let k = keyring(&mut env, &o).await.unwrap();
-    assert_eq!((k.envelopes.len(), k.version), (2, 3));
+    assert_eq!((k.envelopes.len(), k.version), (2, v0 + 3));
+}
+
+#[tokio::test]
+async fn close_takes_the_version_and_a_stale_tab_cannot_use_a_recreated_keyring() {
+    let mut env = setup().await;
+    let o = env.owner.pubkey();
+    let key = set_up(&mut env).await;
+    let v0 = keyring(&mut env, &o).await.unwrap().version;
+    as_owner(&mut env, put_ix(o, key, v0, env_bytes(WALLET, 0, 5))).await.unwrap(); // v0 + 1
+
+    // A stale close is refused and the keyring stays.
+    let err = as_owner(&mut env, close_ix(o, key, v0)).await.unwrap_err();
+    assert_eq!(custom_err(err), code(ZkError::KeyringStale));
+    assert!(keyring(&mut env, &o).await.is_some());
+
+    // Close and create again. A tab that still holds the old keyring's versions is refused.
+    as_owner(&mut env, close_ix(o, key, v0 + 1)).await.unwrap();
+    as_owner(&mut env, init_ix(o, salt(5), secrets(6), vec![env_bytes(RECOVERY, 0, 7)])).await.unwrap();
+    let fresh = keyring(&mut env, &o).await.unwrap().version;
+    assert!(fresh > v0 + 1);
+    for stale in [v0, v0 + 1] {
+        let err = as_owner(&mut env, put_ix(o, key, stale, env_bytes(PASSKEY, 7, 4))).await.unwrap_err();
+        assert_eq!(custom_err(err), code(ZkError::KeyringStale));
+        let err = as_owner(&mut env, close_ix(o, key, stale)).await.unwrap_err();
+        assert_eq!(custom_err(err), code(ZkError::KeyringStale));
+    }
+    assert_eq!(keyring(&mut env, &o).await.unwrap().envelopes.len(), 1, "untouched");
 }
