@@ -22,7 +22,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test -p ringside_perps -p ringside_launch -p ringside_zk_perps
+      - run: cargo test -p ringside_perps -p ringside_launch
+      # The zk program refuses to compile without `devnet` while its verifying keys are the dev ones (CIR-1).
+      - run: cargo test -p ringside_zk_perps --features devnet
       - run: cargo test
         working-directory: tests
       - run: cargo test
@@ -30,6 +32,28 @@ jobs:
       # Invariant/fuzz suite (plaintext port of the handlers; the F1-F3 repros run un-ignored).
       - run: cargo test --release
         working-directory: tests-invariants
+
+  # CIR-1: the zk program's verifying keys are single-party dev keys, so a build WITHOUT the devnet
+  # feature must fail to compile, with the guard's message. Invert this job when ceremony keys land
+  # (vk.rs then has VK_IS_DEV = false and the plain build must succeed).
+  vk-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Dev verifying keys must not build without the devnet feature
+        run: |
+          if cargo check -p ringside_zk_perps > vk-guard.log 2>&1; then
+            cat vk-guard.log
+            echo "::error::ringside_zk_perps built without the devnet feature while VK_IS_DEV is true"
+            exit 1
+          fi
+          grep -q "DEV verifying keys in a non-devnet build" vk-guard.log || { tail -30 vk-guard.log; echo "::error::the build failed, but not on the VK_IS_DEV guard"; exit 1; }
+          # exactly one compile error, so a second, unrelated one cannot hide behind the guard
+          grep -q "due to 1 previous error" vk-guard.log || { tail -30 vk-guard.log; echo "::error::the build has more than the one guard error"; exit 1; }
+          echo "guard fired as expected"
+      - name: The same crate builds with the devnet feature
+        run: cargo check -p ringside_zk_perps --features devnet
 
   # SBF builds, mainnet and devnet. Fails on any SBF stack-frame warning (the same
   # rule upgrade.sh and mainnet.sh enforce before deploying), and on committed
@@ -54,10 +78,14 @@ jobs:
       - run: anchor --version && solana --version
       # Mainnet build first: the committed IDLs are the mainnet ones (the devnet
       # feature swaps in Raydium's devnet addresses, which end up in the IDL).
+      # The zk program is excluded from the mainnet build: its verifying keys are dev keys (CIR-1), so
+      # it only builds with the devnet feature. Its IDL is generated with that feature (the instruction
+      # list does not depend on it).
       - name: anchor build (mainnet)
         run: |
           set -o pipefail
-          anchor build 2>&1 | tee build-mainnet.log
+          { anchor build -p ringside_launch && anchor build -p ringside_perps \
+            && anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet; } 2>&1 | tee build-mainnet.log
       - name: anchor build (devnet feature, programs only)
         run: |
           set -o pipefail

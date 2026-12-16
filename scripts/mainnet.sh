@@ -9,14 +9,14 @@ export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
 cd "$(dirname "$0")/.."
 
 # LAUNCH_ONLY=1: launchpad-only release. Only ringside_launch is checked and deployed; the perps program is not.
-# The build still covers both programs (plain `anchor build`), so the audited launch .so is byte-for-byte what
+# The build still covers both programs (`anchor build -p` for each; the zk program is excluded, its dev keys only build with devnet), so the audited launch .so is byte-for-byte what
 # the full release builds and nothing else changes; the perps .so is simply never deployed.
 LAUNCH_ONLY=${LAUNCH_ONLY:-0}
 case "$LAUNCH_ONLY" in 1|true|yes) PROGRAMS=(ringside_launch); MODE="launch-only";; *) PROGRAMS=(ringside_launch ringside_perps); MODE="full";; esac
 echo "▸ Release mode: $MODE (${PROGRAMS[*]})"
 
 echo "▸ Building for mainnet (no devnet feature)"
-anchor build > /tmp/ringside-mainnet-build.log 2>&1 || { tail -30 /tmp/ringside-mainnet-build.log; exit 1; }
+(anchor build -p ringside_launch && anchor build -p ringside_perps) > /tmp/ringside-mainnet-build.log 2>&1 || { tail -30 /tmp/ringside-mainnet-build.log; exit 1; }
 if grep -qi "stack offset" /tmp/ringside-mainnet-build.log; then
   grep -i "stack offset" /tmp/ringside-mainnet-build.log | sed -E 's/.*Function ([^ ]+) Stack/\1: Stack/' | sort -u
   echo "✗ A function overflows its 4 KB stack frame. Fix it before deploying."

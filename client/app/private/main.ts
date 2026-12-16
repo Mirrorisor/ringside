@@ -8,20 +8,21 @@ import { AnchorProvider, type Idl } from "@coral-xyz/anchor";
 import { Connection, PublicKey, Transaction, type TransactionInstruction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import {
-  signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openMemo, sealShare, openShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  payout, rangeAround, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, type ZkProgram, type ProverFiles, type Circuit,
+  signInMessageV1, signInMessageV2, viewKeyFingerprint, deriveKeys, positionSecrets, commitment, sealMemo, openMemo, sealShare, openShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
+  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
-import { initialState, openPreview, positionView, randomAccountId, reduce, sameSignature, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
+import { initialState, marketIdsToRead, marketListed, openPreview, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type KeySet, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
 import { friendlyError, priceErrorCodes, priceUnavailableCodes } from "../../src/zk/page/errors";
-import { createSocialApi, initialSocial, parseShareTarget, reduceSocial, type ReceivedShare, type SocialEvent, type SocialState } from "../../src/zk/page/social";
-import { fallbackMarkets, loadMarketsInfo, marketOwnerOk, resolveMarketId } from "../../src/zk/page/markets";
+import { createSocialApi, createViewKeyPublisher, initialSocial, parseShareTarget, reduceSocial, type ReceivedShare, type SocialEvent, type SocialState } from "../../src/zk/page/social";
+import { resolveDomain } from "../../src/zk/page/domain";
+import { endpointGuard, fallbackMarkets, listUpdate, loadMarketsInfo, marketOwnerOk, resolveMarketId } from "../../src/zk/page/markets";
 import { pageMark, pagePriceSource, priceAccounts, priceRemaining, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
-import { createFaucetClient, FaucetClientError } from "../../src/zk/page/faucet";
+import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
 
 const CLUSTER = "devnet" as const;
 const CHAIN = "solana:devnet";
@@ -32,7 +33,7 @@ const RETRY_AFTER_MS = 60_000;
 // Read import.meta.env literally: Vite only substitutes that exact expression at build time.
 // @ts-ignore Vite replaces these literal expressions at build time
 const cfg = { programId: (import.meta.env.VITE_ZK_PROGRAM_ID ?? "").trim() as string, rpc: (import.meta.env.VITE_ZK_RPC ?? "").trim() as string, market: (import.meta.env.VITE_ZK_MARKET ?? "").trim() as string };
-const missing = (["VITE_ZK_PROGRAM_ID", "VITE_ZK_RPC", "VITE_ZK_MARKET"] as const).filter((k) => !cfg[{ VITE_ZK_PROGRAM_ID: "programId", VITE_ZK_RPC: "rpc", VITE_ZK_MARKET: "market" }[k] as keyof typeof cfg]);
+const missing: string[] = (["VITE_ZK_PROGRAM_ID", "VITE_ZK_RPC", "VITE_ZK_MARKET"] as const).filter((k) => !cfg[{ VITE_ZK_PROGRAM_ID: "programId", VITE_ZK_RPC: "rpc", VITE_ZK_MARKET: "market" }[k] as keyof typeof cfg]);
 let programId: PublicKey | null = null;
 try { if (cfg.programId) programId = new PublicKey(cfg.programId); } catch { missing.push("VITE_ZK_PROGRAM_ID"); }
 // The market authority this build trusts (it posts the marks and decides payouts). Optional; when set, the page opens positions only on markets it runs.
@@ -45,18 +46,28 @@ const socialCfg = ((import.meta.env.VITE_ZK_SOCIAL ?? "") as string).trim();
 const socialBase = socialCfg === "off" ? "" : (socialCfg || `${location.origin}/social`).replace(/\/+$/, "");
 // @ts-ignore Vite replaces this literal expression at build time
 const coin = (((import.meta.env.VITE_ZK_COIN ?? "") as string).trim() || "SOL").toUpperCase();
-// Faucet (keeper service, proxied at /zk-faucet): same origin by default; VITE_ZK_FAUCET overrides; "off" hides it.
+// Faucet (keeper service, proxied at /zk-faucet): same origin by default; VITE_ZK_FAUCET overrides; "off" hides it. Only "off", a same-origin path or an
+// https: URL is accepted; anything else hides the faucet card and logs one console error.
 // @ts-ignore Vite replaces this literal expression at build time
 const faucetCfg = ((import.meta.env.VITE_ZK_FAUCET ?? "") as string).trim();
-const faucetBase = faucetCfg === "off" ? "" : (faucetCfg || `${location.origin}/zk-faucet`).replace(/\/+$/, "");
+const faucetResolved = resolveFaucetBase(faucetCfg, location.origin);
+const faucetBase = faucetResolved.base;
+if (faucetResolved.error) console.error(faucetResolved.error);
 // Markets: from the social service's /zk/markets (ZK_MARKETS), else VITE_ZK_MARKET alone. VITE_ZK_MARKET is only required when there is no social service to ask.
 const fallback = fallbackMarkets(cfg.market, coin);
 if (cfg.market && !fallback.length) missing.push("VITE_ZK_MARKET");
 if (!cfg.market && !socialBase) missing.push("VITE_ZK_MARKET");
+// The domain the unlock text and the view-key text name. Pinned at build time for production (VITE_RINGSIDE_DOMAIN, see docs/zk-devnet.md): it must never
+// change while positions are open, because the keys come from a signature over it. Unset (dev only): this page's own host.
+// @ts-ignore Vite replaces this literal expression at build time
+const pinnedDomain = ((import.meta.env.VITE_RINGSIDE_DOMAIN ?? "") as string).trim();
+const siteDomain = resolveDomain(pinnedDomain, location.host);
+const RINGSIDE_DOMAIN_ERROR = `This page is served from ${location.host}, not ${siteDomain.domain}, so it will not sign anything. Open it at https://${siteDomain.domain}.`;
 const configured = missing.length === 0 && programId !== null;
 
 let state: State = initialState({ ok: configured, missing: [...new Set(missing)], markets: fallback });
-const currentCoin = () => state.markets.find((m) => m.id === state.marketId)?.coin ?? coin;
+/** The coin the social service knows the selected market by, or null (a market only found on chain): no feed or thesis call is made for it. */
+const currentCoin = (): string | null => socialCoin(state);
 const render = mount(document.getElementById("app")!);
 let walletLabel = "";
 let social: SocialState = initialSocial();
@@ -76,7 +87,12 @@ const usable = () => registered.filter((w) => "standard:connect" in w.features &
 
 let external: { wallet: StdWallet; account: StdAccount; owner: PublicKey } | null = null;
 // In-memory only. Lost on reload or disconnect; positions come back from the chain by signing in again.
-let keys: { masterSecret: bigint; memoKey: Uint8Array; viewSecret: Uint8Array } | null = null;
+type KeyMaterial = { masterSecret: bigint; memoKey: Uint8Array; viewSecret: Uint8Array };
+let keys: KeyMaterial | null = null;
+// The v1 key set (OC-03): derived only when the user clicks "Recover positions opened before 16 Dec", never by sign-in. Positions found under it keep
+// keySet "v1"; every action on a position uses the key set that decrypted its memo. New opens always use `keys` (v2).
+let keysV1: KeyMaterial | null = null;
+const keysFor = (set: KeySet): KeyMaterial => { const k = set === "v1" ? keysV1 : keys; if (!k) throw new Error("Sign in again to use this position."); return k; };
 
 let connection: Connection | null = null;
 let program: ZkProgram | null = null;
@@ -143,6 +159,9 @@ const toChain = (pk: PublicKey, a: any): ChainAccount => ({
   maxPayoutMult: a.maxPayoutMult, forfeitPenaltyBps: a.forfeitPenaltyBps, claimWindowSecs: Number(a.claimWindowSecs), settleWindowSecs: Number(a.settleWindowSecs),
 });
 const marketKey = (id: number = state.marketId) => marketPda(programId!, id);
+// /zk/markets entries whose address is not this program's market PDA for their id are dropped. One guard for the page's whole life, so its
+// "already logged" memory survives the minute retries: each bad entry is logged once, not every minute.
+const marketGuard = programId ? endpointGuard((id) => marketKey(id).toBase58(), (m) => console.warn(m)) : undefined;
 /**
  * Reads a market and prices it. A Pyth-priced market's mark is the price in its feed account (read after the market, and the slot after that, so
  * `now` is never older than the price); `mark` says whether a trade can be priced now. When it cannot, the view keeps the last good mark shown.
@@ -166,6 +185,7 @@ async function readMarket(id: number = state.marketId): Promise<{ raw: any; view
 const priced = <T extends { mark: PageMark }>(m: T): T => { if (!m.mark.ok) throw new Error(m.mark.message); return m; };
 
 const unlistedMarkets = new Map<string, number | null>(); // market address -> verified id (null: not a market of this program)
+const unlistedFailed = new Map<string, number>(); // market address -> when its last read failed (ms); not asked again for 60 s
 const commitmentOk = new Map<string, boolean>(); // account -> memo matches the on-chain commitment (checked once per account)
 /** Recover this wallet's positions from the chain alone: every account the wallet owns in this program (one scan, all markets), memo opened with the memo key. */
 async function scan(): Promise<ScanEntry[]> {
@@ -178,34 +198,37 @@ async function scan(): Promise<ScanEntry[]> {
     let marketId = ids.get(mk);
     if (marketId === undefined) {
       // A market missing from the list (its read failed at load, or the list came from the fallback): learn it from the chain so the position is still
-      // shown and auto-refreshed. Accepted only if the market account is the program's, and its id derives back to this very address.
+      // shown and auto-refreshed. Accepted only if the id read from the account derives back to this very address (the PDA equality is the guard;
+      // Anchor's fetch checks the discriminator, not the owner).
       const found = await resolveMarketId(mk, unlistedMarkets,
         async (a) => { const m = await (p.account as any).zkMarket.fetch(new PublicKey(a)); return Number(m.id); },
-        (id) => marketKey(id).toBase58());
+        (id) => marketKey(id).toBase58(), unlistedFailed);
       if (found === null) continue;
       marketId = found; ids.set(mk, found);
       dispatch({ type: "add-markets", markets: [{ id: found, coin: `#${found}`, address: mk }] });
     }
     const chain = toChain(publicKey, account);
+    let keySet: KeySet = "v2";
     let memo = openMemo(keys!.memoKey, publicKey, Uint8Array.from(account.memo));
+    if (!memo && keysV1) { memo = openMemo(keysV1.memoKey, publicKey, Uint8Array.from(account.memo)); if (memo) keySet = "v1"; }
     if (memo) {
       const k = publicKey.toBase58();
       if (!commitmentOk.has(k)) {
-        const sec = await positionSecrets(keys!.masterSecret, publicKey);
+        const sec = await positionSecrets(keysFor(keySet).masterSecret, publicKey);
         const cm = await commitment(sec.posSecret, memo.side, memo.N, sec.salt);
         commitmentOk.set(k, Buffer.from(be32(cm)).equals(Buffer.from(account.commitment)));
       }
       if (!commitmentOk.get(k)) memo = null; // decrypts but does not match the commitment: not a position this sign-in made
     }
-    out.push({ chain, memo, marketId });
+    out.push({ chain, memo, marketId, keySet });
   }
   return out;
 }
 
 /** Reads every listed market (the selected one last, so its slot and time are the ones shown); a market that is not on chain is skipped unless it is the selected one. */
 async function readMarkets() {
-  const sel = state.marketId;
-  const ids = [...state.markets.map((m) => m.id).filter((id) => id !== sel), sel];
+  const ids = marketIdsToRead(state); // empty until the list has loaded: market 0 is never read by default
+  if (!ids.length) return;
   const res = await Promise.allSettled(ids.map((id) => readMarket(id)));
   res.forEach((r, i) => { if (r.status === "fulfilled") dispatch({ type: "market", id: ids[i], market: r.value.view, slot: r.value.slot, now: r.value.now }); });
   const last = res[res.length - 1];
@@ -301,9 +324,12 @@ async function doRefresh(account: string, manual: boolean) {
     const m = priced(await readMarket(marketId));
     const a = await (p.account as any).zkAccount.fetch(pk);
     if (Object.keys(a.status)[0] !== "open") throw new Error("This position is no longer open.");
-    const { posSecret, salt } = await positionSecrets(keys!.masterSecret, pk);
+    const { posSecret, salt } = await positionSecrets(keysFor(pos.keySet).masterSecret, pk);
     const range = rangeAround(m.view.markQ64, pos.widthBps); // same width as at open: no user-chosen skew
-    const iProof = m.view.fundingIndex;
+    // The index the chain will hold when the refresh lands, not the stored one: with funding on and no crank for a while the stored index can
+    // be further behind than the refresh slack, and the refresh would fail until the range expired. Projected to a few seconds before the
+    // chain time read (local time stands in when the node has none), so it never runs ahead of the program's own accrual.
+    const iProof = accruedFundingIndex(big(m.raw.fundingIndex), Number(m.raw.lastFundingTs), big(m.raw.ratePerHour), big(m.raw.maxRatePerHour), m.now - 10);
     const fmax = fmaxFor(big(m.raw.maxRatePerHour), big(a.rangeLifetimeSecs), big(a.refreshSlackSecs));
     const w = await refreshWitness({
       posSecret, salt, side: pos.side, N: pos.N, C: big(a.collateral), account: pk, owner, seq: big(a.seq), paramsVersion: BigInt(a.paramsVersion),
@@ -347,7 +373,7 @@ async function doSettle(account: string) {
     const m = await readMarket(marketId);
     const st = Object.keys(a.status)[0];
     if (st !== "closed" && st !== "forfeited") throw new Error("This position is not ready to settle yet.");
-    const { posSecret, salt } = await positionSecrets(keys!.masterSecret, pk);
+    const { posSecret, salt } = await positionSecrets(keysFor(pos.keySet).masterSecret, pk);
     const mint = new PublicKey(m.raw.usdcMint);
     const dest = ownerUsdc(mint);
     const P = payout({ side: pos.side, N: pos.N, C: big(a.collateral), E: big(a.entryQ64), M: big(a.closeMarkQ64), Iclose: big(a.closeIndex), Isnap: big(a.fundingSnapshot), maxPayoutMult: BigInt(a.maxPayoutMult) });
@@ -380,6 +406,7 @@ async function doReclaim(account: string) {
 // `doReveal`, which only the in-page confirm button calls.
 const socialApi = createSocialApi({
   base: socialBase,
+  domain: location.host, // the sign-in text must name this page's own host
   sign: async (message) => {
     if (!external) throw new Error("Connect a wallet first.");
     const [{ signature }] = await external.wallet.features["solana:signMessage"].signMessage({ account: external.account, message: new TextEncoder().encode(message) });
@@ -389,8 +416,10 @@ const socialApi = createSocialApi({
 const socialMsg = (e: unknown) => String((e as Error)?.message ?? e).split("\n")[0].slice(0, 240);
 
 async function refreshFeed() {
+  const c = currentCoin();
   if (!socialBase || !configured) return;
-  try { sdispatch({ type: "feed", feed: await socialApi.feed(currentCoin()) }); } catch { /* the feed is optional; keep the last one */ }
+  if (c === null) { sdispatch({ type: "feed", feed: { positions: [], theses: [] } }); return; } // not in the service's list: nothing to ask it
+  try { sdispatch({ type: "feed", feed: await socialApi.feed(c) }); } catch { /* the feed is optional; keep the last one */ }
 }
 async function socialSignIn(): Promise<boolean> {
   if (!external) return false;
@@ -412,10 +441,11 @@ async function setShowPnl(on: boolean) {
 async function doReveal(account: string) {
   const pos = state.positions.find((p) => p.account === account);
   if (!pos || !keys || !external || social.busy || social.confirm !== account) return;
+  if (!marketListed(state, pos.marketId)) return; // a market the service does not list refuses the opening: sign nothing, send nothing
   sdispatch({ type: "busy", label: "Making it public…" });
   try {
     if (!(await socialSignIn())) { sdispatch({ type: "busy", label: null }); return; }
-    const { posSecret, salt } = await positionSecrets(keys.masterSecret, new PublicKey(account));
+    const { posSecret, salt } = await positionSecrets(keysFor(pos.keySet).masterSecret, new PublicKey(account));
     await socialApi.reveal(external.account.address, { account, posSecret, side: pos.side === 1 ? 1 : 0, N: pos.N, salt });
     sdispatch({ type: "revealed", account });
     await refreshFeed();
@@ -425,17 +455,30 @@ async function doReveal(account: string) {
 // The box is sealed here, on this device, to the viewer's published view key; only the box reaches the social service. Boxes shared with this
 // wallet are opened here with its own view key and kept in memory only.
 const isAddress = (a: string) => { try { return new PublicKey(a).toBytes().length === 32; } catch { return false; } };
-let viewKeyPublished = false;
+// Publishes the signed view key at most once per sign-in (a decline is not retried by the timers); the "Set up private viewing" button tries again.
+const viewKeys = createViewKeyPublisher(socialApi);
+const viewCtx = () => ({ domain: siteDomain.domain, programId: programId!.toBase58(), cluster: CLUSTER, wallet: external!.owner.toBase58() });
+async function setupViewing(manual: boolean) {
+  if (!keys || !external || !socialApi.signedIn) return;
+  if (!siteDomain.ok) { sdispatch({ type: "viewing", status: "failed", error: RINGSIDE_DOMAIN_ERROR }); return; }
+  const before = viewKeys.status;
+  if (manual && !viewKeys.pending) sdispatch({ type: "viewing", status: "pending", error: null }); // the button waits for the wallet
+  const st = await viewKeys.ensure(viewPublicKey(keys.viewSecret), viewCtx(), manual);
+  if (st !== before || manual) sdispatch({ type: "viewing", status: st, error: viewKeys.error });
+}
 async function syncSharing() {
   if (!keys || !external || !socialApi.signedIn) return;
   try {
-    if (!viewKeyPublished) { await socialApi.setViewKey(viewPublicKey(keys.viewSecret)); viewKeyPublished = true; }
-    const { received, given } = await socialApi.shares();
     const me = external.owner;
+    const mine = viewPublicKey(keys.viewSecret);
+    await setupViewing(false); // signed with the wallet (OC-02); at most one wallet prompt per sign-in
+    sdispatch({ type: "my-fingerprint", fingerprint: viewKeyFingerprint(mine) });
+    const { received, given } = await socialApi.shares();
     const opened: ReceivedShare[] = received.flatMap((r) => {
       let acct: PublicKey;
       try { acct = new PublicKey(r.account); } catch { return []; }
-      const plain = openShare(acct, me, keys!.viewSecret, r.box);
+      // Shares sealed to the old (v1) view key open only after the user recovered v1.
+      const plain = openShare(acct, me, keys!.viewSecret, r.box) ?? (keysV1 ? openShare(acct, me, keysV1.viewSecret, r.box) : null);
       return plain ? [{ account: r.account, owner: r.owner, coin: r.coin, side: plain.side, N: plain.N, tierIndex: plain.tierIndex, sharedAt: r.sharedAt }] : [];
     });
     sdispatch({ type: "shares", received: opened, given });
@@ -445,19 +488,23 @@ async function syncSharing() {
 async function doShare(account: string, viewerInput: string) {
   const pos = state.positions.find((p) => p.account === account);
   if (!pos || !keys || !external || social.busy || social.shareAsk !== account) return;
+  if (!marketListed(state, pos.marketId)) return; // a market the service does not list: seal nothing, send nothing
   const t = parseShareTarget(viewerInput, external.account.address, isAddress);
   if (!t.ok) { sdispatch({ type: "error", message: t.reason }); return; }
   sdispatch({ type: "busy", label: "Sharing…" });
   try {
     if (!(await socialSignIn())) { sdispatch({ type: "busy", label: null }); return; }
-    const viewerPub = await socialApi.viewKeyOf(t.viewer);
-    if (!viewerPub) { sdispatch({ type: "error", message: COPY.shareNoViewKey }); return; }
-    const box = sealShare(new PublicKey(account), new PublicKey(t.viewer), viewerPub, { side: pos.side, N: pos.N, tierIndex: pos.tierIndex, widthBps: pos.widthBps });
+    // The viewer's key must carry the viewer's own wallet signature (OC-02); a key the service substituted fails here, before anything is sealed.
+    const viewer = await socialApi.viewKeyOf(t.viewer, { domain: siteDomain.domain, programId: programId!.toBase58(), cluster: CLUSTER });
+    if (!viewer) { sdispatch({ type: "error", message: COPY.shareNoViewKey }); return; }
+    const box = sealShare(new PublicKey(account), new PublicKey(t.viewer), viewer.key, { side: pos.side, N: pos.N, tierIndex: pos.tierIndex, widthBps: pos.widthBps });
     await socialApi.share(account, t.viewer, box);
-    sdispatch({ type: "shared", account, viewer: t.viewer, at: Date.now() });
+    sdispatch({ type: "shared", account, viewer: t.viewer, at: Date.now(), fingerprint: viewer.fingerprint });
   } catch (e) { sdispatch({ type: "error", message: socialMsg(e) }); }
 }
 async function doUnshare(account: string) {
+  const pos = state.positions.find((p) => p.account === account);
+  if (!pos || !marketListed(state, pos.marketId)) return; // same rule as every other social call
   if (social.busy) return;
   sdispatch({ type: "busy", label: "Stopping…" });
   try { await socialApi.unshare(account); sdispatch({ type: "unshared", account }); }
@@ -465,13 +512,15 @@ async function doUnshare(account: string) {
 }
 
 async function postThesis(body: { coin: string; text: string; target?: number; invalidation?: number; account?: string; seal?: string }) {
+  if (currentCoin() === null || body.coin !== currentCoin()) return; // never a "#id" label, never a coin the page is not showing
   const { seal, ...rest } = body;
   let sealed: { account: string; hash: string } | undefined;
   if (seal) {
     // Sealed here: only the hash of (account, side, nonce) leaves this device. The nonce is rebuilt from the memo key, so nothing is stored.
     const pos = state.positions.find((p) => p.account === seal);
     if (!pos || !keys || pos.chain.status !== "open") { sdispatch({ type: "error", message: "That position is not open any more." }); return; }
-    sealed = { account: seal, hash: sealHash(seal, pos.side === 1 ? 1 : 0, thesisNonce(keys.memoKey, seal)) };
+    if (!marketListed(state, pos.marketId)) return; // only a position in a service-listed market can back a thesis
+    sealed = { account: seal, hash: sealHash(seal, pos.side === 1 ? 1 : 0, thesisNonce(keysFor(pos.keySet).memoKey, seal)) };
   }
   sdispatch({ type: "busy", label: "Posting…" });
   try { await socialApi.thesis({ ...rest, ...(sealed ? { sealed } : {}) }); sdispatch({ type: "busy", label: null }); sdispatch({ type: "notice", message: "Thesis posted." }); await refreshFeed(); }
@@ -481,11 +530,12 @@ async function postThesis(body: { coin: string; text: string; target?: number; i
 async function doProveThesis(id: number, account: string) {
   const pos = state.positions.find((p) => p.account === account);
   if (!pos || !keys || social.busy) return;
+  if (!marketListed(state, pos.marketId)) return; // the service cannot check a position in a market it does not list
   sdispatch({ type: "busy", label: "Showing the side…" });
   try {
     if (!(await socialSignIn())) { sdispatch({ type: "busy", label: null }); return; }
-    const { posSecret, salt } = await positionSecrets(keys.masterSecret, new PublicKey(account));
-    await socialApi.proveThesis({ id, side: pos.side === 1 ? 1 : 0, nonce: thesisNonce(keys.memoKey, account), posSecret, N: pos.N, salt });
+    const { posSecret, salt } = await positionSecrets(keysFor(pos.keySet).masterSecret, new PublicKey(account));
+    await socialApi.proveThesis({ id, side: pos.side === 1 ? 1 : 0, nonce: thesisNonce(keysFor(pos.keySet).memoKey, account), posSecret, N: pos.N, salt });
     sdispatch({ type: "busy", label: null });
     sdispatch({ type: "notice", message: "The thesis now shows the side of the position behind it." });
     await refreshFeed();
@@ -509,6 +559,7 @@ async function refreshFaucet() {
 }
 async function claimFaucet() {
   if (!external || faucet.busy || !faucet.enabled) return;
+  if (!siteDomain.ok) { setFaucet({ error: RINGSIDE_DOMAIN_ERROR, notice: null }); return; } // signs nothing on a host other than the pinned one
   setFaucet({ busy: true, notice: null, error: null });
   try {
     await faucetApi.claim(external.account.address);
@@ -534,25 +585,51 @@ async function connect() {
     external = { wallet: w, account, owner: new PublicKey(account.publicKey) };
     walletLabel = w.name;
     dispatch({ type: "connected", address: account.address });
+    if (!siteDomain.ok) dispatch({ type: "error", message: RINGSIDE_DOMAIN_ERROR });
   } catch (e) { dispatch({ type: "disconnect" }); dispatch({ type: "error", message: msg(e) }); }
 }
 
 async function signIn() {
-  if (!external || !programId) return;
+  if (!external || !programId || !state.markets.length) return; // the Sign in button waits for the market list too
+  if (!siteDomain.ok) { dispatch({ type: "error", message: RINGSIDE_DOMAIN_ERROR }); return; } // nothing is asked of the wallet on another site
+  keysV1 = null; // a new sign-in starts with v2 only; v1 comes back only through the recover button
+  viewKeys.reset(); sdispatch({ type: "viewing", status: "unknown", error: null });
   dispatch({ type: "signing" });
   try {
     const f = external.wallet.features["solana:signMessage"];
-    const message = signInMessage(programId, CLUSTER);
+    const message = signInMessageV2(programId, CLUSTER, siteDomain.domain, external.account.address);
     const [{ signature }] = await f.signMessage({ account: external.account, message });
     // Keys come from this signature, so it must be the same every time. A wallet with randomised signing would give new keys at every sign-in and lock the
     // user out of their own collateral: ask twice, and refuse before anything is opened if the two differ.
     const [{ signature: again }] = await f.signMessage({ account: external.account, message });
-    if (!sameSignature(signature as Uint8Array, again as Uint8Array)) { keys = null; dispatch({ type: "unstable-wallet" }); return; }
+    if (!sameSignature(signature as Uint8Array, again as Uint8Array)) { keys = null; keysV1 = null; dispatch({ type: "unstable-wallet" }); return; }
     keys = await deriveKeys(signature as Uint8Array); // memory only: never stored, logged or sent
     dispatch({ type: "keys-ready" });
     await readMarkets();
     dispatch({ type: "scanned", entries: await scan() });
-  } catch (e) { keys = null; dispatch({ type: "connected", address: external.account.address }); dispatch({ type: "error", message: msg(e) }); }
+  } catch (e) { keys = null; keysV1 = null; dispatch({ type: "connected", address: external.account.address }); dispatch({ type: "error", message: msg(e) }); }
+}
+
+/**
+ * Recovers positions opened under the v1 unlock text (before 16 Dec). The ONLY place the v1 text is signed, and only from the user's own click on the
+ * recover button: sign-in never signs it. The v1 text has no domain, so any site that gets this signature gets the v1 position keys.
+ */
+async function recoverV1() {
+  if (!external || !programId || !keys || state.step !== "ready" || state.v1 || state.busy) return;
+  if (!siteDomain.ok) { dispatch({ type: "error", message: RINGSIDE_DOMAIN_ERROR }); return; } // the older text names no site, so never off the pinned one
+  dispatch({ type: "busy", label: "Recovering earlier positions" });
+  try {
+    const f = external.wallet.features["solana:signMessage"];
+    const message = signInMessageV1(programId, CLUSTER);
+    const [{ signature }] = await f.signMessage({ account: external.account, message });
+    const [{ signature: again }] = await f.signMessage({ account: external.account, message });
+    if (!sameSignature(signature as Uint8Array, again as Uint8Array)) throw new Error(COPY.unstableWallet);
+    keysV1 = await deriveKeys(signature as Uint8Array); // memory only, like the v2 keys
+    dispatch({ type: "v1-keys" });
+    dispatch({ type: "idle" });
+    dispatch({ type: "scanned", entries: await scan() });
+    void syncSharing();
+  } catch (e) { keysV1 = null; dispatch({ type: "error", message: msg(e) }); }
 }
 
 /** Picks a market: the form, the feed and the open button follow it; positions of every market stay listed. */
@@ -563,7 +640,7 @@ function selectMarket(id: number) {
 }
 
 function disconnect() {
-  external = null; keys = null; program = null; connection = null; walletLabel = ""; viewKeyPublished = false;
+  external = null; keys = null; keysV1 = null; program = null; connection = null; walletLabel = ""; viewKeys.reset();
   commitmentOk.clear(); fileCache.clear(); tried.clear();
   socialApi.signOut(); social = reduceSocial(social, { type: "reset" });
   void terminateProver();
@@ -574,6 +651,10 @@ const handlers = {
   connect: () => void connect(),
   disconnect,
   signIn: () => void signIn(),
+  /** Only ever called from the recover button's own click. */
+  recoverV1: () => void recoverV1(),
+  /** Only from the "Set up private viewing" button. */
+  setupViewing: () => void setupViewing(true),
   form: (patch: Partial<State["form"]>) => dispatch({ type: "form", patch }),
   open: () => void doOpen(),
   askConfirm: (kind: ConfirmKind, a: string) => dispatch({ type: "ask-confirm", kind, account: a }),
@@ -602,8 +683,10 @@ const handlers = {
 paint();
 /** Asks for the market list; while it is incomplete (fallback, or a market the service could not read) it is asked again every minute. */
 async function loadMarketList(first: boolean) {
-  const { markets, complete } = await loadMarketsInfo(socialBase, fallback);
-  if (markets.length) dispatch({ type: "markets", markets });
+  const info = await loadMarketsInfo(socialBase, fallback, undefined, marketGuard);
+  const { complete } = info;
+  const list = listUpdate(first, info); // a retry that fell back does not replace a list that came from the service
+  if (list) dispatch({ type: "markets", markets: list });
   else if (first) dispatch({ type: "error", message: "No markets are configured for this page." });
   if (first) void refreshFeed();
   if (!complete && socialBase) setTimeout(() => void loadMarketList(false), 60_000);

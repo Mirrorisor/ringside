@@ -1,7 +1,8 @@
 export { FIELD_P } from "./field.js";
-export { signInMessage, deriveKeys, positionSecrets, splitKey } from "./keys.js";
+export { signInMessage, signInMessageV1, signInMessageV2, RINGSIDE_DOMAIN, deriveKeys, positionSecrets, splitKey } from "./keys.js";
 export { commitment } from "./commit.js";
 export { sealMemo, openMemo, MEMO_LEN } from "./memo.js";
+export { viewKeyMessage, verifyViewKey, viewKeyFingerprint } from "./viewkeymsg.js";
 export { sealShare, openShare, viewPublicKey, SHARE_BOX_LEN, VIEW_KEY_LEN } from "./share.js";
 export type { MemoPlain } from "./memo.js";
 export { openWitness, refreshWitness, settleWitness } from "./inputs.js";
@@ -9,5 +10,5 @@ export type { Witness, Position, OpenParams, RefreshParams, SettleParams } from 
 export { prove, encodeProof, terminateProver } from "./prove.js";
 export type { Circuit, ProverFiles, ZkProofBytes } from "./prove.js";
 export * from "./program.js";
-export { payout, rangeAround, bandNear, rangeOnGrid, openOk, openLeverageCap } from "./math.js";
+export { payout, rangeAround, bandNear, rangeOnGrid, openOk, openLeverageCap, accruedFundingIndex } from "./math.js";
 export { needsRefresh, REFRESH_EDGE_FRACTION_BPS, REFRESH_EXPIRY_SECS } from "./refresh.js";

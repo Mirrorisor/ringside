@@ -93,6 +93,108 @@ async fn set_params_bumps_version_and_validates() {
     assert_eq!(env.market().await.params_version, 2);
 }
 
+// OC-04: set_mark is bounded by constants (1% per slot since the last mark, at most 20% per update).
+#[tokio::test]
+async fn oc04_set_mark_first_mark_is_free_then_moves_are_bounded_by_slots_and_a_cap() {
+    let mut env = setup().await;
+    env.init_market().await;
+    assert_eq!(env.market().await.mark_q64, 0);
+    // the first mark: anything in range
+    env.try_set_mark(TEST_MARK_Q64 * 1000).await.unwrap();
+    env.try_set_mark(TEST_MARK_Q64).await.expect_err("-99.9% in one go is refused");
+    env.force_mark(TEST_MARK_Q64).await;
+    let m0 = env.market().await;
+    assert_eq!(m0.mark_q64, TEST_MARK_Q64);
+    let bad = |e| assert_eq!(custom_err(e), code(ZkError::MarkMoveTooLarge));
+    // 5% after about one slot: refused, in both directions; 1% passes
+    env.warp(1).await;
+    bad(env.try_set_mark(TEST_MARK_Q64 / 100 * 105).await.unwrap_err());
+    bad(env.try_set_mark(TEST_MARK_Q64 / 100 * 95).await.unwrap_err());
+    assert_eq!(env.market().await.mark_q64, TEST_MARK_Q64, "a refused mark leaves the market untouched");
+    env.try_set_mark(TEST_MARK_Q64 / 100 * 101).await.unwrap();
+    // after 25 slots a 20% move (up or down, from the stored mark) passes and 21% does not
+    let base = env.market().await.mark_q64;
+    env.warp(25).await;
+    bad(env.try_set_mark(base * 121 / 100).await.unwrap_err());
+    bad(env.try_set_mark(base * 79 / 100).await.unwrap_err());
+    env.try_set_mark(base * 120 / 100).await.unwrap();
+    let base = env.market().await.mark_q64;
+    env.warp(25).await;
+    bad(env.try_set_mark(base * 79 / 100).await.unwrap_err());
+    env.try_set_mark((base * 80).div_ceil(100)).await.unwrap();
+    // the range check still applies
+    env.warp(25).await;
+    let e = env.try_set_mark(0).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadMark));
+}
+
+// OC-04: every set_mark stamps the slot, so a second change in the same slot (one transaction, many instructions) must be refused.
+#[tokio::test]
+async fn oc04_two_set_marks_in_one_transaction_cannot_chain_moves() {
+    let mut env = setup().await;
+    env.init_market().await;
+    env.try_set_mark(TEST_MARK_Q64).await.unwrap();
+    env.warp(30).await;
+    let a = env.authority.insecure_clone();
+    let one = |env: &Env, m: u128| env.authority_ix(a.pubkey(), zk::instruction::SetMark { mark_q64: m }.data());
+    // +1% then +1% again, in one transaction, in one slot: the first is fine alone, the second is a change in the same slot
+    let m1 = TEST_MARK_Q64 / 100 * 101;
+    let m2 = m1 / 100 * 101;
+    let (i1, i2) = (one(&env, m1), one(&env, m2));
+    let e = env.send(&[i1, i2], &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::MarkMoveTooLarge));
+    assert_eq!(env.market().await.mark_q64, TEST_MARK_Q64, "the whole transaction rolled back");
+    // 35 chained +1% moves are refused the same way
+    let ixs: Vec<_> = (1..=35u32).map(|k| one(&env, TEST_MARK_Q64 + TEST_MARK_Q64 / 100 * k as u128)).collect();
+    let e = env.send(&ixs, &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::MarkMoveTooLarge));
+    // an unchanged value in the same slot is accepted (it only refreshes the slot), a change is not
+    let (i1, i2) = (one(&env, m1), one(&env, m1));
+    env.send(&[i1, i2], &[&a]).await.unwrap();
+    let (i3, i4) = (one(&env, m1), one(&env, m1 + 1));
+    let e = env.send(&[i3, i4], &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::MarkMoveTooLarge));
+}
+
+// Defence in depth for ZKP-01: a market that already has a PerpsMarket source takes no new positions.
+#[tokio::test]
+async fn zkp01_request_open_refuses_an_existing_perps_market_priced_market() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.force_price_source(zk::PriceSource::PerpsMarket(Pubkey::new_unique())).await;
+    let e = env.request(1, &f, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PriceSourceDisabled));
+    // the same request on the normal (Authority) market is accepted
+    let mut env = setup().await;
+    env.ready().await;
+    env.request(1, &f, TIER).await.unwrap();
+}
+
+// ZKP-01: PerpsMarket-priced markets are refused on every build until the launch-pricing fix is merged.
+#[tokio::test]
+async fn zkp01_init_market_refuses_a_perps_market_price_source() {
+    let mut env = setup().await;
+    let mut p = test_params();
+    p.price_source = zk::PriceSource::PerpsMarket(Pubkey::new_unique());
+    p.max_mark_age_slots = 750;
+    let a = env.authority.insecure_clone();
+    let ix = env.init_ix_with(TEST_MARKET_ID, p, a.pubkey(), a.pubkey());
+    let e = env.send(&[ix], &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PriceSourceDisabled));
+}
+
+#[tokio::test]
+async fn zkp01_set_params_refuses_a_perps_market_price_source() {
+    let mut env = setup().await;
+    env.init_market().await;
+    let mut p = test_params();
+    p.price_source = zk::PriceSource::PerpsMarket(Pubkey::new_unique());
+    p.max_mark_age_slots = 750;
+    let e = set_params(&mut env, p).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PriceSourceDisabled));
+}
+
 #[tokio::test]
 async fn verify_accepts_open_long_ok_and_rejects_it_with_one_public_input_changed() {
     let mut env = setup().await;
@@ -449,6 +551,41 @@ async fn fill_refund_goes_only_to_the_owners_token_account() {
     ix.accounts[3].pubkey = thief;
     let e = env.send(&[ix], &[]).await.unwrap_err();
     assert!(matches!(e.unwrap(), TransactionError::InstructionError(_, InstructionError::Custom(_))));
+    assert_eq!(env.account(1).await.status, Status::PendingOpen);
+    env.fill(1).await.unwrap();
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+}
+
+#[tokio::test]
+async fn keeper_fill_opens_without_the_owners_token_account() {
+    // A fill that opens never pays the owner, so an owner who closes (or never had) the token account the keeper
+    // names cannot block the keeper's fill and keep the choice of when, or whether, to fill.
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let mut ix = env.fill_ix(1);
+    ix.accounts[3].pubkey = Pubkey::new_unique(); // nothing there
+    env.send(&[ix], &[]).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.entry_q64), (Status::Open, TEST_MARK_Q64));
+}
+
+#[tokio::test]
+async fn fill_refund_needs_the_owners_token_account() {
+    // A refund still goes only to a token account of the owner: with none there the refund waits.
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.request(1, &f, TIER).await.unwrap();
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64 / 100 * 102).await;
+    let mut ix = env.fill_ix(1);
+    ix.accounts[3].pubkey = Pubkey::new_unique();
+    let e = env.send(&[ix], &[]).await.unwrap_err();
+    assert_eq!(custom_err(e), anchor_lang::error::ErrorCode::AccountOwnedByWrongProgram as u32);
     assert_eq!(env.account(1).await.status, Status::PendingOpen);
     env.fill(1).await.unwrap();
     assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
@@ -1242,8 +1379,7 @@ async fn i2_price_source_is_immutable_and_the_funding_budget_cannot_be_raised_un
     let mut env = setup().await;
     env.open_for_refresh().await;
     let mut p = test_params();
-    p.price_source = zk::PriceSource::PerpsMarket(Pubkey::new_unique());
-    p.max_mark_age_slots = 750;
+    p.price_source = zk::PriceSource::Pyth([7u8; 32]);
     let e = set_params(&mut env, p).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::PriceSourceImmutable));
     // raising max_rate_per_hour (the proofs budgeted the old Fmax) is refused while a position is open

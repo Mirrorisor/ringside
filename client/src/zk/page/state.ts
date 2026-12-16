@@ -32,7 +32,9 @@ export interface ChainAccount {
 }
 export interface MemoPlain { side: number; N: bigint; tierIndex: number; widthBps: number }
 /** `memo` is null when this sign-in's key cannot open it (another sign-in's position). */
-export interface ScanEntry { chain: ChainAccount; memo: MemoPlain | null; /** The market this account belongs to. Omitted: the selected market. */ marketId?: number }
+/** Which unlock a position's memo opened under: the domain-bound v2 text (every new open), or the old fixed v1 text (recovered on request, OC-03). */
+export type KeySet = "v1" | "v2";
+export interface ScanEntry { chain: ChainAccount; memo: MemoPlain | null; /** The key set that opened the memo. Omitted: v2. */ keySet?: KeySet; /** The market this account belongs to. Omitted: the selected market. */ marketId?: number }
 
 /** One entry of the market picker (from GET /social/zk/markets, or the single configured market). */
 export interface MarketEntry { id: number; coin: string; address?: string; /** Found by scanning the wallet's accounts, not in the list from the service: kept across list reloads. */ discovered?: boolean }
@@ -68,6 +70,8 @@ export interface Position {
   widthBps: number;
   /** The market this position is in. */
   marketId: number;
+  /** The key set that decrypts this position's memo; every action on it (refresh, settle, share, thesis) derives from that set. */
+  keySet: KeySet;
   chain: ChainAccount;
 }
 
@@ -106,6 +110,8 @@ export interface State {
   missing: string[];
   address: string | null;
   positions: Position[];
+  /** True once the user chose to recover positions opened under the v1 unlock text (the page then also holds the v1 keys). Never set by sign-in. */
+  v1: boolean;
   notYours: string[];
   /** The open confirmation (close, late claim), or null. Nothing is sent until its confirm button is pressed. */
   confirm: Confirm | null;
@@ -127,6 +133,7 @@ export type Event =
   | { type: "connected"; address: string }
   | { type: "signing" }
   | { type: "keys-ready" }
+  | { type: "v1-keys" }
   | { type: "unstable-wallet" }
   | { type: "ask-confirm"; kind: ConfirmKind; account: string }
   | { type: "cancel-confirm" }
@@ -146,7 +153,7 @@ export type Event =
 export function initialState(cfg: { ok: boolean; missing?: string[]; markets?: MarketEntry[] }): State {
   const markets = cfg.markets ?? [];
   return {
-    step: cfg.ok ? "disconnected" : "unconfigured", missing: cfg.missing ?? [], address: null, positions: [], notYours: [], confirm: null,
+    step: cfg.ok ? "disconnected" : "unconfigured", missing: cfg.missing ?? [], address: null, positions: [], v1: false, notYours: [], confirm: null,
     markets, marketId: markets[0]?.id ?? 0, views: {}, market: null, slot: 0n, now: 0, form: { side: 0, tierIndex: 0, leverage: 2, widthIndex: 0 }, busy: null, error: null,
   };
 }
@@ -189,6 +196,27 @@ export function positionsByMarket(s: State): { marketId: number; coin: string; p
     .filter((g) => g.positions.length > 0);
 }
 
+/** True once the market list is there (from the service, or the build's fallback). Before that the page has no market to read and Sign in waits. */
+export const marketsLoaded = (s: Pick<State, "markets">): boolean => s.markets.length > 0;
+
+/** The market ids to read, the selected one last. Empty while there is no list: the page must not read a market it has not been told about (id 0). */
+export function marketIdsToRead(s: Pick<State, "markets" | "marketId">): number[] {
+  if (!s.markets.length) return [];
+  return [...s.markets.map((m) => m.id).filter((id) => id !== s.marketId), s.marketId];
+}
+
+/** True when the service lists this market (it is in the page's list and was not only discovered on chain): only then may a position there be made public. */
+export const marketListed = (s: Pick<State, "markets">, marketId: number): boolean => s.markets.some((m) => m.id === marketId && !m.discovered);
+
+/**
+ * The coin label the social service knows the selected market by, or null when it does not know it (nothing selected, or a market the page only
+ * discovered from the chain, whose "#id" label is the page's own and not the service's). The feed and thesis calls are made only with this.
+ */
+export function socialCoin(s: Pick<State, "markets" | "marketId">): string | null {
+  const m = s.markets.find((x) => x.id === s.marketId);
+  return m && !m.discovered ? m.coin : null;
+}
+
 function absorb(s: State, entries: ScanEntry[]): State {
   const byId = new Map<string, Position>();
   const notYours = new Set<string>();
@@ -201,7 +229,7 @@ function absorb(s: State, entries: ScanEntry[]): State {
 }
 const byPosition = (a: Position, b: Position) => a.marketId - b.marketId || (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0);
 const toPosition = (e: ScanEntry, selected: number): Position => ({
-  marketId: e.marketId ?? selected, account: e.chain.account, accountId: e.chain.accountId, side: e.memo!.side, N: e.memo!.N, tierIndex: e.memo!.tierIndex, widthBps: e.memo!.widthBps, chain: e.chain,
+  marketId: e.marketId ?? selected, keySet: e.keySet ?? "v2", account: e.chain.account, accountId: e.chain.accountId, side: e.memo!.side, N: e.memo!.N, tierIndex: e.memo!.tierIndex, widthBps: e.memo!.widthBps, chain: e.chain,
 });
 
 export function reduce(s: State, e: Event): State {
@@ -215,7 +243,8 @@ export function reduce(s: State, e: Event): State {
     case "unstable-wallet": return { ...s, step: "unstable-wallet", error: COPY.unstableWallet, busy: null, positions: [], notYours: [], confirm: null };
     case "ask-confirm": return s.busy ? s : { ...s, confirm: { kind: e.kind, account: e.account }, error: null };
     case "cancel-confirm": return { ...s, confirm: null };
-    case "keys-ready": return { ...s, step: "scanning", error: null };
+    case "v1-keys": return { ...s, v1: true, error: null };
+    case "keys-ready": return { ...s, step: "scanning", v1: false, error: null };
     case "scanned": return { ...absorb(s, e.entries), step: "ready" };
     case "account-updated": {
       const rest = s.positions.filter((p) => p.account !== e.entry.chain.account);

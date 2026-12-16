@@ -107,3 +107,16 @@ export function openLeverageCap(a: { side: 0 | 1; mark: bigint; bandBps: number;
   }
   return 0;
 }
+
+/**
+ * The program's `accrue_funding`: the funding index a transaction at chain time `now` will see. A refresh proves against `i_proof`, which the
+ * program accepts only if it is at most the accrued index and within `refresh_slack` of it, so the stored index (which only moves when someone
+ * cranks or trades) can be too old once funding is on. Same rounding and zero-step rule as the program, so the result never exceeds what the
+ * program computes at `now` or later.
+ */
+export function accruedFundingIndex(index: bigint, lastFundingTs: number | bigint, ratePerHour: bigint, maxRatePerHour: bigint, now: number | bigint): bigint {
+  const dt = BigInt(now) - BigInt(lastFundingTs);
+  if (dt <= 0n) return index;
+  const rate = ratePerHour < maxRatePerHour ? ratePerHour : maxRatePerHour;
+  return index + (rate * dt) / 3600n;
+}

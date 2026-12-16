@@ -317,8 +317,8 @@
         "Opens at the current mark if it is inside the proven band and range and the parameters are",
         "unchanged; otherwise refunds the full escrow and marks `Done`. After the window (with a usable",
         "price) the position is not opened: the collateral is refunded and the open fee goes to insurance,",
-        "so a request is not a free option on the entry time. A stale or not-newer price keeps returning",
-        "the full tier once the stale deadline passes."
+        "so a request is not a free option on the entry time. A stale, not-newer or (on Pyth) unusable price",
+        "returns the full tier once the stale deadline passes. The owner's token account is only read for a refund."
       ],
       "discriminator": [
         164,
@@ -1879,7 +1879,8 @@
     {
       "name": "set_mark",
       "docs": [
-        "Sets the stored mark of an Authority-priced market. Devnet builds only."
+        "Sets the stored mark of an Authority-priced market. Devnet builds only. After the first mark, a move is bounded",
+        "by `MAX_MARK_MOVE_BPS_PER_SLOT` per elapsed slot and `MAX_MARK_MOVE_BPS` per update (OC-04)."
       ],
       "discriminator": [
         215,
@@ -2538,31 +2539,41 @@
     },
     {
       "code": 6030,
+      "name": "PriceSourceDisabled",
+      "msg": "this price source is disabled"
+    },
+    {
+      "code": 6031,
+      "name": "MarkMoveTooLarge",
+      "msg": "the new mark moves too far from the last one for the slots elapsed"
+    },
+    {
+      "code": 6032,
       "name": "KeyringBadEnvelope",
       "msg": "keyring envelope has an unknown kind, or an id that does not fit its kind"
     },
     {
-      "code": 6031,
+      "code": 6033,
       "name": "KeyringFull",
       "msg": "the keyring already holds six envelopes"
     },
     {
-      "code": 6032,
+      "code": 6034,
       "name": "KeyringDuplicateEnvelope",
       "msg": "two keyring envelopes have the same kind and id"
     },
     {
-      "code": 6033,
+      "code": 6035,
       "name": "KeyringEnvelopeNotFound",
       "msg": "no keyring envelope has that kind and id"
     },
     {
-      "code": 6034,
+      "code": 6036,
       "name": "KeyringNeedsEnvelope",
       "msg": "a keyring must keep at least one envelope"
     },
     {
-      "code": 6035,
+      "code": 6037,
       "name": "KeyringStale",
       "msg": "the keyring changed since it was read; read it again"
     }
