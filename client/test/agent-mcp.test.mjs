@@ -91,3 +91,62 @@ test("stdio: one JSON message per line in and out, bigints as strings, bad lines
   assert.equal(msgs.find((m) => m.error)?.error.code, -32700);
   assert.match(msgs.find((m) => m.id === 2).result.content[0].text, /"collateral":"5"/);
 });
+
+function buyer(opts = {}, capabilities = { elicitation: {} }) {
+  const bought = [];
+  const t = session({ credits: { count: () => 0, buy: async (n) => { bought.push(n); return n; } }, ...opts }, capabilities);
+  const answer = async (p, action = "accept", content = { confirm: true }) => {
+    await new Promise((r) => setImmediate(r));
+    const ask = t.out.filter((m) => m.method === "elicitation/create").pop();
+    await t.s.handle({ jsonrpc: "2.0", id: ask.id, result: { action, content } });
+    return { ask, r: await p };
+  };
+  return { ...t, bought, answer };
+}
+
+test("OC-12: buy_credits asks the user for each buy and buys only on an accept", async () => {
+  const { s, init, bought, answer } = buyer();
+  await init();
+  const a = await answer(call(s, "buy_credits", { bundle: 3 }, 20));
+  assert.match(a.ask.params.message, /buy 3 credit bundles/);
+  assert.deepEqual(bought, [3]);
+  const d = await answer(call(s, "buy_credits", { bundle: 1 }, 21), "decline", undefined);
+  assert.match(d.r.result.content[0].text, /did not allow/);
+  const c = await answer(call(s, "buy_credits", { bundle: 1 }, 22), "accept", { confirm: false });
+  assert.match(c.r.result.content[0].text, /did not allow/);
+  assert.deepEqual(bought, [3], "no buy without an explicit accept");
+});
+
+test("OC-12: confirm-each-trade off does not switch off the buy confirmation, and a client that cannot ask cannot buy", async () => {
+  const off = buyer({ confirmEachTrade: false });
+  await off.init();
+  const p = call(off.s, "buy_credits", { bundle: 1 }, 30);
+  await new Promise((r) => setImmediate(r));
+  assert.ok(off.out.some((m) => m.method === "elicitation/create"), "still asked");
+  await off.answer(p);
+  const no = buyer({}, {});
+  await no.init();
+  const r = await call(no.s, "buy_credits", { bundle: 1 }, 31);
+  assert.equal(r.result.isError, true);
+  assert.match(r.result.content[0].text, /cannot ask the user/);
+  assert.deepEqual(no.bought, []);
+});
+
+test("OC-12: a daily spend guard is on by default and rolls over at the next UTC day", async () => {
+  let now = Date.UTC(2026, 11, 16, 12);
+  const { s, init, bought, answer, out } = buyer({ now: () => now });
+  await init();
+  await answer(call(s, "buy_credits", { bundle: 6 }, 40));
+  await answer(call(s, "buy_credits", { bundle: 4 }, 41));
+  assert.deepEqual(bought, [6, 4]);
+  const asks = out.filter((m) => m.method === "elicitation/create").length;
+  const over = await call(s, "buy_credits", { bundle: 1 }, 42);
+  assert.match(over.result.content[0].text, /daily limit of 10/);
+  assert.equal(out.filter((m) => m.method === "elicitation/create").length, asks, "refused before bothering the user");
+  now += 86_400_000;
+  await answer(call(s, "buy_credits", { bundle: 1 }, 43));
+  assert.deepEqual(bought, [6, 4, 1]);
+  const small = buyer({ maxBundlesPerDay: 2 });
+  await small.init();
+  assert.match((await call(small.s, "buy_credits", { bundle: 3 }, 44)).result.content[0].text, /daily limit of 2/);
+});

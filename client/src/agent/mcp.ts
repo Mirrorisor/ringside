@@ -26,7 +26,15 @@ export interface McpOptions {
   credits?: CreditsPort;
   /** True by default. When true, open and close need the user's yes through the client. */
   confirmEachTrade?: boolean;
+  /** True by default and separate from confirmEachTrade: every buy_credits needs the user's yes through the client. */
+  confirmEachBuy?: boolean;
+  /** Bundles buy_credits may buy per UTC day; on by default (10). A bought bundle counts even if the user later wastes it. */
+  maxBundlesPerDay?: number;
+  /** Unix milliseconds, for tests. */
+  now?: () => number;
 }
+
+export const DEFAULT_MAX_BUNDLES_PER_DAY = 10;
 
 const quoteSchema = {
   type: "object",
@@ -66,12 +74,13 @@ export class McpServer {
   private nextId = 1;
   private pending = new Map<number, (r: Rpc) => void>();
   private canAsk = false;
+  private spent = { day: -1, bundles: 0 };
   constructor(private o: McpOptions, private write: (msg: Rpc) => void) {}
 
   /** Asks the user through the client. Resolves true only on an explicit accept with confirm = true. */
-  private async askUser(message: string): Promise<boolean> {
-    if (!(this.o.confirmEachTrade ?? true)) return true;
-    if (!this.canAsk) throw new Error("This MCP client cannot ask the user to confirm trades. Use a client with elicitation, or turn off confirm-each-trade in the kit's secrets file.");
+  private async askUser(message: string, always = false): Promise<boolean> {
+    if (!always && !(this.o.confirmEachTrade ?? true)) return true;
+    if (!this.canAsk) throw new Error("This MCP client cannot ask the user to confirm. Use a client with elicitation" + (always ? " to buy credits." : ", or turn off confirm-each-trade in the kit's secrets file."));
     const id = this.nextId++;
     const reply = await new Promise<Rpc>((res) => {
       this.pending.set(id, res);
@@ -109,7 +118,16 @@ export class McpServer {
         if (!this.o.credits?.buy) throw new Error("Buying credits is not set up in this kit.");
         const b = Number(a.bundle);
         if (!Number.isInteger(b) || b < 1 || b > 1000) throw new Error("bundle must be a whole number from 1 to 1000.");
-        return { bought: await this.o.credits.buy(b) };
+        const day = Math.floor((this.o.now ?? Date.now)() / 86_400_000), limit = this.o.maxBundlesPerDay ?? DEFAULT_MAX_BUNDLES_PER_DAY;
+        if (this.spent.day !== day) this.spent = { day, bundles: 0 };
+        if (this.spent.bundles + b > limit) throw new Error(`The daily limit of ${limit} credit bundles would be passed (${this.spent.bundles} bought today).`);
+        if ((this.o.confirmEachBuy ?? true) && !(await this.askUser(`Allow the agent to buy ${b} credit bundle${b === 1 ? "" : "s"} with the spend wallet?`, true)))
+          throw new Error("The user did not allow this purchase.");
+        // Reserve before buying so concurrent calls cannot pass the limit together; give it back if the buy fails.
+        if (this.spent.day !== day) this.spent = { day, bundles: 0 };
+        if (this.spent.bundles + b > limit) throw new Error(`The daily limit of ${limit} credit bundles would be passed (${this.spent.bundles} bought today).`);
+        this.spent.bundles += b;
+        try { return { bought: await this.o.credits.buy(b) }; } catch (e) { this.spent.bundles -= b; throw e; }
       }
       default: throw new Error(`Unknown tool: ${name}`);
     }
