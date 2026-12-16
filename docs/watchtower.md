@@ -211,7 +211,7 @@ on-chain entry.
 | --- | --- | --- |
 | `POST /v1/ladder` | the encoded ladder (`application/octet-stream`, at most `MAX_UPLOAD_BYTES`) with headers `x-ringside-issued` (unix seconds) and `x-ringside-signature` (base64 of the 64-byte ed25519 signature, as the faucet takes it) | `201` (`200` when it replaces one) `{"ladder": hash, "firstSeq", "depth"}` or `4xx {"error": code}` |
 | `DELETE /v1/ladder/:account` | none; the same two headers, over the delete message | `204`, also when nothing was stored |
-| `GET /v1/ladder/:account` | none | `{"ladder": hash, "firstSeq", "depth"}` or 404. No band, so the API does not publish the bucket |
+| `GET /v1/ladder/:account` | the owner's `x-ringside-issued` and `x-ringside-signature` over the log-read message (each signature works once), or the operator bearer token | `{"ladder": hash, "firstSeq", "depth"}` or 404 (for the operator or owner); `401` for anyone else, whether or not a ladder is held. No band, so the API does not publish the bucket |
 | `GET /v1/info` | none | `{"cluster", "program", "watchtower", "version": 1, "maxBytes"}`, which the page checks before it builds |
 | `GET /health` | none | the `monitor.ts` health answer |
 

@@ -17,7 +17,7 @@ import { isIP } from "node:net";
 import { PublicKey } from "@solana/web3.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import {
-  LADDER_VERSION, LadderError, MAX_UPLOAD_BYTES, decodeLadder, deleteMessage, ladderHash, logReadMessage, ladderRanges, messageFresh, uploadMessage,
+  LADDER_VERSION, LadderError, MAX_UPLOAD_BYTES, decodeLadder, MESSAGE_MAX_AGE_SECS, deleteMessage, ladderHash, logReadMessage, ladderRanges, messageFresh, uploadMessage,
   type Ladder, type LadderCluster,
 } from "./ladder.js";
 import type { LadderStore, StoredLadder } from "./watchtower-store.js";
@@ -59,8 +59,10 @@ export interface ApiConfig {
   maxUploadsPerOwner?: number;
   /** Uploads one client address may send per window (default 30 per 10 minutes). */
   maxUploadsPerIp?: number;
-  /** Bearer token for the operator's full view of GET /v1/log. Unset: only owners can read per-position lines. */
+  /** Bearer token (at least 32 characters) for the operator's full view of GET /v1/log and GET /v1/ladder/:account. Unset: owners only. */
   operatorToken?: string;
+  /** Wrong bearer tokens one address may send per window before it is refused outright (default 10). */
+  maxTokenFailuresPerIp?: number;
   /** Rate-limit window in seconds (default 600). */
   rateWindowSecs?: number;
 }
@@ -88,6 +90,8 @@ export const DEFAULT_MAX_TOTAL = 2000;
 export const DEFAULT_UPLOADS_PER_OWNER = 10;
 export const DEFAULT_UPLOADS_PER_IP = 30;
 export const DEFAULT_RATE_WINDOW_SECS = 600;
+export const DEFAULT_TOKEN_FAILURES_PER_IP = 10;
+export const MIN_OPERATOR_TOKEN_CHARS = 32;
 
 /** Most keys any limiter table holds; past it the oldest entry goes, so memory stays bounded whatever addresses a client invents. */
 export const MAX_LIMITER_KEYS = 10_000;
@@ -292,7 +296,7 @@ async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, d: ApiDe
     }
   }
   const stored = d.store.put(bytes);
-  d.refreshLog?.add(existing ? "replace" : "upload", l.account, l.watchtower);
+  d.refreshLog?.add(existing ? "replace" : "upload", l.account, l.watchtower, { owner: l.owner });
   return { ok: true, stored, replaced: existing !== undefined };
 }
 
@@ -313,7 +317,7 @@ export function checkDelete(account: PublicKey, issued: number, signatureB64: st
   const msg = deleteMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: existing.ladder.watchtower, account }, issued);
   if (!signedBy(existing.ladder.owner, msg, signatureB64)) return refuse(401, "signature");
   const deleted = d.store.delete(account);
-  if (deleted) d.refreshLog?.add("delete", account, existing.ladder.watchtower);
+  if (deleted) d.refreshLog?.add("delete", account, existing.ladder.watchtower, { owner: existing.ladder.owner });
   return { ok: true, deleted };
 }
 
@@ -349,6 +353,9 @@ export const MAX_QUEUED_UPLOADS = 8;
 
 /** The HTTP handler. It sits behind Caddy on the watchtower's own machine; Caddy terminates TLS and sets the public path prefix. */
 export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: http.ServerResponse) => void {
+  if (d.config.operatorToken !== undefined && d.config.operatorToken.length < MIN_OPERATOR_TOKEN_CHARS) {
+    throw new Error(`the operator token must be at least ${MIN_OPERATOR_TOKEN_CHARS} characters`);
+  }
   const serial = new Serial();
   const send = (res: http.ServerResponse, status: number, body?: unknown) => {
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
@@ -385,6 +392,43 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
     return typeof v === "string" ? v : undefined;
   };
 
+  // Signatures already accepted for a read, until they would be stale anyway, so a captured one cannot be replayed.
+  const usedReads = new Map<string, number>();
+  const tokenFails = new Map<string, { start: number; n: number }>();
+  const tokenFailureCap = d.config.maxTokenFailuresPerIp ?? DEFAULT_TOKEN_FAILURES_PER_IP;
+  const readOwner = (account: PublicKey): { owner: PublicKey; key: PublicKey } | undefined => {
+    const stored = d.store.get(account);
+    if (stored) return { owner: stored.ladder.owner, key: stored.ladder.watchtower };
+    const h = d.refreshLog?.holder(account.toBase58());
+    return h ? { owner: new PublicKey(h.owner), key: new PublicKey(h.key) } : undefined;
+  };
+  /** "operator" or "owner" when the request proves it, else the refusal to send. */
+  const authorize = (req: http.IncomingMessage, account: PublicKey | undefined): "operator" | "owner" | Refusal => {
+    const now = d.now(), win = d.config.rateWindowSecs ?? DEFAULT_RATE_WINDOW_SECS, ip = clientIp(req);
+    const auth = header(req, "authorization");
+    if (auth !== undefined) {
+      const f = tokenFails.get(ip);
+      if (f && now - f.start < win && f.n >= tokenFailureCap) return refuse(429, "rate");
+      const tok = d.config.operatorToken;
+      if (tok && sameSecret(auth, `Bearer ${tok}`)) return "operator";
+      while (tokenFails.size >= MAX_LIMITER_KEYS && !tokenFails.has(ip)) tokenFails.delete(tokenFails.keys().next().value as string);
+      if (!f || now - f.start >= win) tokenFails.set(ip, { start: now, n: 1 });
+      else f.n++;
+    }
+    if (account === undefined) return refuse(401, "auth");
+    const held = readOwner(account);
+    const issued = parseIssued(header(req, "x-ringside-issued")), sig = header(req, "x-ringside-signature");
+    if (!held || !sig || !messageFresh(issued, now)) return refuse(401, "auth");
+    const replayKey = `${account.toBase58()}:${sig}`;
+    if ((usedReads.get(replayKey) ?? 0) > now) return refuse(401, "auth");
+    const msg = logReadMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: held.key, account }, issued);
+    if (!signedBy(held.owner, msg, sig)) return refuse(401, "auth");
+    if (usedReads.size >= MAX_LIMITER_KEYS) for (const [k, v] of usedReads) if (v <= now) usedReads.delete(k);
+    while (usedReads.size >= MAX_LIMITER_KEYS) usedReads.delete(usedReads.keys().next().value as string);
+    usedReads.set(replayKey, issued + MESSAGE_MAX_AGE_SECS + 1);
+    return "owner";
+  };
+
   return (req, res) => {
     void (async () => {
       const url = (req.url ?? "").split("?")[0];
@@ -404,17 +448,11 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
         const account = q.get("account") ?? undefined;
         if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit) || (account !== undefined && !parseKey(account))) return send(res, 400, { error: "query" });
         // Per-position lines carry exact times of a trader's device: the operator (bearer token) or the position's owner (signature) only.
-        const tok = d.config.operatorToken, auth = header(req, "authorization");
-        if (tok && auth !== undefined && sameSecret(auth, `Bearer ${tok}`)) return send(res, 200, d.refreshLog.page(since, limit, account));
-        if (account !== undefined) {
-          const key = parseKey(account)!;
-          const stored = d.store.get(key);
-          const issued = parseIssued(header(req, "x-ringside-issued"));
-          const msg = logReadMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: stored?.ladder.watchtower ?? d.config.watchtower, account: key }, issued);
-          if (!stored || !messageFresh(issued, d.now()) || !signedBy(stored.ladder.owner, msg, header(req, "x-ringside-signature"))) return send(res, 401, { error: "auth" });
-          return send(res, 200, d.refreshLog.page(since, limit, account));
-        }
-        return send(res, 200, d.refreshLog.aggregate());
+        const who = authorize(req, account === undefined ? undefined : parseKey(account));
+        if (who === "operator") return send(res, 200, d.refreshLog.page(since, limit, account));
+        if (who === "owner") return send(res, 200, d.refreshLog.page(since, limit, account));
+        if (account !== undefined || who.status !== 401) return send(res, who.status, { error: who.error });
+        return send(res, 200, d.refreshLog.aggregate(d.now()));
       }
       if (req.method === "POST" && url === "/v1/ladder") {
         const body = await readBody(req);
@@ -435,6 +473,9 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
         const account = parseKey(m[1]);
         if (!account) return send(res, 400, { error: "account" });
         if (req.method === "GET") {
+          // Whether and when a ladder changed tells when the trader's device was online: the operator or the owner only.
+          const who = authorize(req, account);
+          if (typeof who !== "string") return send(res, who.status, { error: who.error });
           const s = d.store.get(account);
           if (!s) return send(res, 404, { error: "none" });
           return send(res, 200, { ladder: s.hash, firstSeq: s.ladder.firstSeq.toString(), depth: s.ladder.depth });

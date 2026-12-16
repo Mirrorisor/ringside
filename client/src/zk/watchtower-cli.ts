@@ -13,7 +13,9 @@
  * /app/zk/refresh_vkey.json); ZK_WATCHTOWER_CLUSTER (default devnet); ZK_WATCHTOWER_MAX_PER_OWNER / ZK_WATCHTOWER_MAX_TOTAL (20 / 2000);
  * ZK_WATCHTOWER_MAX_SENDS (refreshes per pass, 20); ZK_WATCHTOWER_HEALTH_PORT (GET /health, default 8794); ZK_WATCHTOWER_WEBHOOK, else
  * ALERT_WEBHOOK_URL (operator alerts).
- * ZK_WATCHTOWER_OPERATOR_TOKEN (optional) is the bearer token for the full GET /v1/log; the public gets hourly counts only.
+ * ZK_WATCHTOWER_OPERATOR_TOKEN (optional, at least 32 characters or the service refuses to start) is the bearer token for the full GET /v1/log and
+ * GET /v1/ladder/:account; the public gets hourly counts only. ZK_WATCHTOWER_TRUSTED_PROXY (the Caddy service name or IP) is the one peer whose
+ * x-forwarded-for is believed for rate limits; unset, the socket address is used.
  * The refresh log (GET /v1/log) is kept in memory and appended to refresh-log.jsonl in the data folder.
  * Logs short ids only. Neither the key's path nor its bytes nor any proof are logged.
  */
@@ -27,7 +29,7 @@ import { Monitor } from "../monitor.js";
 import { loadKeeperKeypair } from "./keeper.js";
 import type { LadderCluster } from "./ladder.js";
 import { zkProgram } from "./program.js";
-import { watchtowerHandler } from "./watchtower-api.js";
+import { trustedProxyFromEnv, watchtowerHandler } from "./watchtower-api.js";
 import { authorityClash, readWatched, refreshSender, uploadChain } from "./watchtower-chain.js";
 import { operatorConditions, runWatchPass, type TraderNotice } from "./watchtower-service.js";
 import { LadderDir } from "./watchtower-store.js";
@@ -97,8 +99,10 @@ async function main() {
 
   const monitor = new Monitor(process.env.ZK_WATCHTOWER_WEBHOOK?.trim() || process.env.ALERT_WEBHOOK_URL, fetch, "ringside watchtower");
   monitor.serve(healthPort, Math.max(60_000, interval * 6_000));
+  const proxy = await trustedProxyFromEnv(process.env.ZK_WATCHTOWER_TRUSTED_PROXY, 60_000, log); // Caddy only; unset = socket address only
   const api = createServer(watchtowerHandler({
     config: { cluster, programId, watchtower: signer.publicKey, pool, maxPerOwner, maxTotal, operatorToken: process.env.ZK_WATCHTOWER_OPERATOR_TOKEN?.trim() || undefined },
+    trustProxy: proxy.trust,
     store, refreshLog, chain: uploadChain(conn, program), verify: refreshVerifier(vkey), now: () => Math.floor(Date.now() / 1000),
   }));
   api.listen(port, "0.0.0.0");

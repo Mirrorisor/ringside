@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { deleteMessage, encodeLadder, ladderCentres, ladderHash, ladderRanges, maxStepBps, uploadMessage } from "../dist/zk/ladder.js";
+import { deleteMessage, encodeLadder, ladderCentres, ladderHash, ladderRanges, logReadMessage, maxStepBps, uploadMessage } from "../dist/zk/ladder.js";
 import { LadderDir, MemoryLadderStore } from "../dist/zk/watchtower-store.js";
 import { refreshSignals, refreshVerifier, snarkProof, splitKey } from "../dist/zk/watchtower-verify.js";
 import { checkDelete, checkUpload, keyForNewPosition, parseIssued, signedBy, startUpload, trustedProxyFromEnv, watchtowerHandler, MAX_LIMITER_KEYS } from "../dist/zk/watchtower-api.js";
@@ -26,6 +26,7 @@ const ownerKp = Keypair.fromSeed(Uint8Array.from(params.ownerSeed));
 const PROGRAM = new PublicKey(K.programId), MARKET = new PublicKey(K.market), ACCOUNT = new PublicKey(K.account);
 const WT = Keypair.generate().publicKey;
 const NOW = 1_800_000_000;
+const TOKEN = "operator-token-0123456789-abcdefghijklmnop";
 const MAX_RATE = 100_000_000n;
 const COMMITMENT = bytes(fx.public[0]);
 const ANCHOR = BigInt(I.E); // 2^64, $1
@@ -290,7 +291,8 @@ test("the HTTP API: info, upload, read back without the band, delete, and errors
     assert.equal((await post(u.enc, { "x-ringside-issued": String(u.issued), "x-ringside-signature": u.sig })).status, 200, "replace");
     const bad = await post(u.enc, { "x-ringside-issued": String(u.issued) });
     assert.deepEqual([bad.status, await bad.json()], [401, { error: "signature" }]);
-    const got = await (await fetch(`${base}/v1/ladder/${ACCOUNT.toBase58()}`)).json();
+    const readHdr = (issued, kp = ownerKp) => ({ "x-ringside-issued": String(issued), "x-ringside-signature": sign(logReadMessage({ cluster: "devnet", programId: PROGRAM, watchtower: WT, account: ACCOUNT }, issued), kp) });
+    const got = await (await fetch(`${base}/v1/ladder/${ACCOUNT.toBase58()}`, { headers: readHdr(NOW) })).json();
     assert.deepEqual(got, { ladder: okBody.ladder, firstSeq: "1", depth: 2 });
     assert.equal(JSON.stringify(got).includes("band"), false);
     assert.equal((await fetch(`${base}/v1/ladder/not-a-key`)).status, 400);
@@ -300,7 +302,7 @@ test("the HTTP API: info, upload, read back without the band, delete, and errors
       headers: { "x-ringside-issued": String(issued), "x-ringside-signature": sign(deleteMessage({ cluster: "devnet", programId: PROGRAM, watchtower: WT, account: ACCOUNT }, issued)) },
     });
     assert.equal(del.status, 204);
-    assert.equal((await fetch(`${base}/v1/ladder/${ACCOUNT.toBase58()}`)).status, 404);
+    assert.equal((await fetch(`${base}/v1/ladder/${ACCOUNT.toBase58()}`)).status, 401, "no proof, no answer, whether or not a ladder is held");
     assert.equal((await fetch(`${base}/v1/nothing`)).status, 404);
     const big = await post(new Uint8Array(2_000_000), {}).catch(() => ({ status: 413 }));
     assert.equal(big.status, 413);
@@ -710,9 +712,8 @@ test("OC-09: a replacement is held to the caps", async () => {
 });
 
 test("OC-13: /v1/log gives the public only hourly counts, and per-position lines need the owner's signature or the operator token", async () => {
-  const { logReadMessage } = await import("../dist/zk/ladder.js");
   const log = new RefreshLog({ now: () => NOW + 1234 });
-  const d = { ...deps({ config: { operatorToken: "s3cret-token" } }), refreshLog: log };
+  const d = { ...deps({ config: { operatorToken: TOKEN } }), refreshLog: log };
   const server = http.createServer(watchtowerHandler(d));
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -738,10 +739,105 @@ test("OC-13: /v1/log gives the public only hourly counts, and per-position lines
     const stale = await fetch(`${base}/v1/log?account=${ACCOUNT.toBase58()}`, { headers: { "x-ringside-issued": String(NOW - 601), "x-ringside-signature": sign(msg(NOW - 601)) } });
     assert.equal(stale.status, 401);
     // Operator: everything with exact times.
-    const op = await (await fetch(`${base}/v1/log`, { headers: { authorization: "Bearer s3cret-token" } })).json();
+    const op = await (await fetch(`${base}/v1/log`, { headers: { authorization: `Bearer ${TOKEN}` } })).json();
     assert.deepEqual(op.lines.map((x) => x.kind), ["upload", "refresh"]);
     assert.ok(op.lines.every((x) => x.at === NOW + 1234));
   } finally {
     server.close();
   }
+});
+
+// ---- Fix round 1 on the log branch (important 2, M2, M3, M4, M6)
+
+async function logServer(over = {}) {
+  const log = new RefreshLog({ now: () => NOW + 5, ...(over.log ?? {}) });
+  const d = { ...deps({ config: { operatorToken: TOKEN, ...(over.config ?? {}) } }), refreshLog: log, now: () => over.now?.() ?? NOW };
+  const server = http.createServer(watchtowerHandler(d));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const hdr = (issued, kp = ownerKp, account = ACCOUNT) => ({ "x-ringside-issued": String(issued), "x-ringside-signature": sign(logReadMessage({ cluster: "devnet", programId: PROGRAM, watchtower: WT, account }, issued), kp) });
+  return { d, log, server, base, hdr, url: (a = ACCOUNT) => `${base}/v1/ladder/${a.toBase58()}`, logUrl: (a = ACCOUNT) => `${base}/v1/log?account=${a.toBase58()}` };
+}
+
+test("round 1 (important 2): GET /v1/ladder/:account needs the owner's signature or the operator token, and says the same to everyone else", async () => {
+  const t = await logServer();
+  try {
+    assert.equal((await run(ladder(), t.d)).ok, true);
+    const none = await fetch(t.url());
+    assert.deepEqual([none.status, await none.json()], [401, { error: "auth" }]);
+    const unknown = await fetch(t.url(Keypair.generate().publicKey));
+    assert.equal(unknown.status, 401, "same answer for a position with no ladder");
+    assert.equal((await fetch(t.url(), { headers: t.hdr(NOW, Keypair.generate()) })).status, 401, "another wallet");
+    assert.equal((await fetch(t.url(), { headers: t.hdr(NOW - 601) })).status, 401, "stale");
+    assert.equal((await fetch(t.url(), { headers: { authorization: "Bearer wrong" } })).status, 401);
+    const own = await fetch(t.url(), { headers: t.hdr(NOW) });
+    assert.deepEqual([own.status, (await own.json()).depth], [200, 2]);
+    const op = await fetch(t.url(), { headers: { authorization: `Bearer ${TOKEN}` } });
+    assert.equal(op.status, 200);
+    assert.equal((await fetch(t.url(Keypair.generate().publicKey), { headers: { authorization: `Bearer ${TOKEN}` } })).status, 404, "the operator may learn there is none");
+  } finally {
+    t.server.close();
+  }
+});
+
+test("round 1 (M2): a short operator token stops the service, and wrong tokens are throttled per address", async () => {
+  assert.throws(() => watchtowerHandler({ ...deps({ config: { operatorToken: "short-token" } }) }), /at least 32/);
+  assert.doesNotThrow(() => watchtowerHandler({ ...deps({ config: { operatorToken: TOKEN } }) }));
+  const t = await logServer({ config: { maxTokenFailuresPerIp: 3 } });
+  try {
+    for (let i = 0; i < 3; i++) assert.equal((await fetch(t.url(), { headers: { authorization: `Bearer guess${i}` } })).status, 401);
+    const locked = await fetch(t.url(), { headers: { authorization: `Bearer ${TOKEN}` } });
+    assert.equal(locked.status, 429, "after three misses even the right token waits out the window");
+    assert.equal((await fetch(`${t.base}/v1/log`, { headers: { authorization: "Bearer another" } })).status, 429);
+  } finally {
+    t.server.close();
+  }
+});
+
+test("round 1 (M3): a read signature works once", async () => {
+  const t = await logServer();
+  try {
+    assert.equal((await run(ladder(), t.d)).ok, true);
+    const h = t.hdr(NOW);
+    assert.equal((await fetch(t.logUrl(), { headers: h })).status, 200);
+    assert.equal((await fetch(t.logUrl(), { headers: h })).status, 401, "replayed on the log");
+    assert.equal((await fetch(t.url(), { headers: h })).status, 401, "and on the ladder read");
+    assert.equal((await fetch(t.logUrl(), { headers: t.hdr(NOW + 1) })).status, 200, "a fresh signature is fine");
+  } finally {
+    t.server.close();
+  }
+});
+
+test("round 1 (M4): the owner can still read their lines after the ladder is gone, until the lines are gone too", async () => {
+  const t = await logServer({ log: { max: 3 } });
+  try {
+    assert.equal((await run(ladder(), t.d)).ok, true);
+    const msg = deleteMessage({ cluster: "devnet", programId: PROGRAM, watchtower: WT, account: ACCOUNT }, NOW);
+    assert.deepEqual(checkDelete(ACCOUNT, NOW, sign(msg), t.d), { ok: true, deleted: true });
+    assert.equal(t.d.store.get(ACCOUNT), undefined);
+    const r = await fetch(t.logUrl(), { headers: t.hdr(NOW) });
+    assert.equal(r.status, 200);
+    assert.deepEqual((await r.json()).lines.map((x) => x.kind), ["upload", "delete"]);
+    assert.equal((await fetch(t.logUrl(), { headers: t.hdr(NOW + 1, Keypair.generate()) })).status, 401, "still only the owner");
+    assert.equal(JSON.stringify(t.log.page()).includes(ownerKp.publicKey.toBase58()), false, "lines carry no owner");
+    // Other accounts push this one's lines out of the log: nothing left to read, and the owner link is dropped with them.
+    const other = Keypair.generate().publicKey;
+    for (let i = 0; i < 3; i++) t.log.add("refresh", other, WT);
+    assert.equal(t.log.holder(ACCOUNT.toBase58()), undefined);
+    assert.equal((await fetch(t.logUrl(), { headers: t.hdr(NOW + 2) })).status, 401);
+  } finally {
+    t.server.close();
+  }
+});
+
+test("round 1 (M6): the public counts cover only the last hours asked for", () => {
+  let now = NOW;
+  const log = new RefreshLog({ now: () => now });
+  log.add("upload", ACCOUNT, WT);
+  now = NOW + 3 * 3600;
+  log.add("refresh", ACCOUNT, WT);
+  const at = (t) => Math.floor(t / 3600) * 3600;
+  assert.deepEqual(log.aggregate(NOW + 3 * 3600, 168).buckets.map((b) => b.at), [at(NOW), at(NOW + 3 * 3600)]);
+  assert.deepEqual(log.aggregate(NOW + 3 * 3600, 2).buckets, [{ at: at(NOW + 3 * 3600), refresh: 1 }], "the old bucket is outside two hours, though it is only the second one back");
+  assert.deepEqual(log.aggregate(NOW + 200 * 3600, 168).buckets, [], "nothing recent: nothing shown");
 });
