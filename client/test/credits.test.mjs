@@ -135,6 +135,8 @@ async function market({ bundles = { 3: 30_000n, 100: 1_000_000n }, rpc } = {}) {
     simulateTransaction: () => ({ send: async () => ({ value: { err: null, accounts: [{ lamports: balance - 5_000n }], logs: [] } }) }),
     sendTransaction: () => ({ send: async () => { calls.sent++; return "PaySig" + calls.sent; } }),
     isBlockhashValid: () => ({ send: async () => ({ value: true }) }),
+    getLatestBlockhash: () => ({ send: async () => ({ context: { slot: 500n }, value: { blockhash: "x", lastValidBlockHeight: 1_150n } }) }),
+    getMinimumLedgerSlot: () => ({ send: async () => 0n }),
     getSignatureStatuses: () => ({ send: async () => ({ value: [{ err: null, confirmationStatus: "confirmed" }] }) }),
   };
   const facilitator = new Facilitator(fakeRpc, feePayer, {
@@ -340,6 +342,8 @@ test("OC-10: an unconfirmed settle through the issuer completes on retry with th
     simulateTransaction: () => ({ send: async () => ({ value: { err: null, accounts: [{ lamports: balance - 5_000n }], logs: [] } }) }),
     sendTransaction: () => ({ send: async () => "PaySig1" }),
     isBlockhashValid: () => ({ send: async () => ({ value: true }) }),
+    getLatestBlockhash: () => ({ send: async () => ({ context: { slot: 500n }, value: { blockhash: "x", lastValidBlockHeight: 1_150n } }) }),
+    getMinimumLedgerSlot: () => ({ send: async () => 0n }),
     getSignatureStatuses: () => ({ send: async () => ({ value: [status ? { err: null, confirmationStatus: status } : null] }) }),
   };
   const m = await market({ rpc });
@@ -566,6 +570,8 @@ test("OC-10 I5: a buy that ends unconfirmed is saved and finishes later, without
     simulateTransaction: () => ({ send: async () => ({ value: { err: null, accounts: [{ lamports: balance - 5_000n }], logs: [] } }) }),
     sendTransaction: () => ({ send: async () => "PaySig1" }),
     isBlockhashValid: () => ({ send: async () => ({ value: true }) }),
+    getLatestBlockhash: () => ({ send: async () => ({ context: { slot: 500n }, value: { blockhash: "x", lastValidBlockHeight: 1_150n } }) }),
+    getMinimumLedgerSlot: () => ({ send: async () => 0n }),
     getSignatureStatuses: () => ({ send: async () => ({ value: [status ? { err: null, confirmationStatus: status } : null] }) }),
   };
   const m = await market({ rpc });
@@ -631,7 +637,8 @@ async function world({ status = { v: null }, settlerWrap, issuerOpts = {}, final
     simulateTransaction: () => ({ send: async () => ({ value: { err: null, accounts: [{ lamports: balance - 5_000n }], logs: [] } }) }),
     sendTransaction: () => ({ send: async () => "PaySig1" }),
     isBlockhashValid: (_h, c) => ({ send: async () => ({ value: c?.commitment === "finalized" ? finalizedBlockhashValid : true }) }),
-    getLatestBlockhash: () => ({ send: async () => ({ value: { blockhash: "x", lastValidBlockHeight: 1_150n } }) }),
+    getLatestBlockhash: () => ({ send: async () => ({ context: { slot: 500n }, value: { blockhash: "x", lastValidBlockHeight: 1_150n } }) }),
+    getMinimumLedgerSlot: () => ({ send: async () => 0n }),
     getBlockHeight: () => ({ send: async () => chain.finalizedHeight }),
     getSignatureStatuses: () => ({ send: async () => ({ value: [status.v ? { err: null, confirmationStatus: status.v } : null] }) }),
   };
@@ -706,10 +713,12 @@ test("OC-10 m4: a stuck purchase can be abandoned on purpose, and the error says
   const w = await world();
   try {
     await assert.rejects(w.buy(), /unconfirmed/);
-    w.clock.t += 600_000;
-    await assert.rejects(w.buy(), /started 10 min ago.*abandonPurchases/);
+    w.clock.t += 300_000;
+    await assert.rejects(w.buy(), /started 5 min ago.*abandonPurchases/);
     // Not by accident: a young purchase is refused without force, and "all" must be explicit.
     assert.throws(() => w.wallet.abandonPurchases(undefined));
+    assert.throws(() => w.wallet.abandonPurchases({ all: false }), "all: false selects nothing, it is refused");
+    assert.equal(w.wallet.pendingPurchases(), 1);
     assert.deepEqual(w.wallet.abandonPurchases({ issuerUrl: w.url }).dropped, []);
     assert.equal(w.wallet.pendingPurchases(), 1);
     assert.equal(w.wallet.abandonPurchases({ issuerUrl: "https://other.example" }, { force: true }).dropped.length, 0);
@@ -757,7 +766,7 @@ test("OC-10 I-B: a restart after the issuer saved the result still returns the s
   } finally { w.server.close(); }
 });
 
-test("OC-11 m1 (R4): requests on a claimed nonce with another batch still count against the unpaid cap", async () => {
+test("OC-11 m1 (R4): forged payments on a claimed nonce still count against the unpaid cap; the rightful retry never does", async () => {
   const w = await world({ status: { v: "confirmed" }, issuerOpts: { unpaid: { max: 3, windowMs: 600_000 } } });
   try {
     const sell = w.issuer.sellingKey();
@@ -801,7 +810,7 @@ test("OC-10 I-C: a drop is proven by block height, so the kit forgets only then"
     w.chain.finalizedHeight = 1_100n; // still inside the validity window
     await assert.rejects(w.buy(), /unconfirmed/);
     assert.equal(w.wallet.pendingPurchases(), 1);
-    w.chain.finalizedHeight = 1_151n;
+    w.chain.finalizedHeight = 1_301n; // past the bound plus the 150-block margin, ledger covering the send slot
     await assert.rejects(w.buy(), /transaction_dropped/);
     assert.equal(w.wallet.pendingPurchases(), 0);
     w.status.v = "confirmed";
@@ -898,4 +907,55 @@ test("OC-10 m6: a rightful retry of a claimed payment is not throttled by a full
     landed = true;
     assert.equal((await issuer.buy(body, payment, { ip })).status, 200);
   } finally { t.m.server.close(); }
+});
+
+// --- Fix round 4 ---
+test("OC-10 r4 m6: one unresolved purchase does not block new buys from that issuer; each new buy is a new quote", async () => {
+  const w = await world({ status: { v: "confirmed" } });
+  try {
+    // The first purchase stays unresolved at the issuer (its payment keeps answering unconfirmed).
+    let stuckPay = null;
+    const nonces = new Set();
+    const f = async (url, init) => {
+      const h = init?.headers?.["payment-signature"];
+      if (h) nonces.add(JSON.parse(Buffer.from(h, "base64").toString("utf8")).accepted.extra.nonce);
+      if (h && (stuckPay === null || stuckPay === h)) {
+        stuckPay = h;
+        return new Response(JSON.stringify({ error: "unconfirmed", message: "not yet" }), { status: 402 });
+      }
+      return fetch(url, init);
+    };
+    const buy = () => w.wallet.buy({ issuerUrl: w.url, bundle: 3, maxPrice: 50_000n, pay: w.pay, fetchImpl: f });
+    await assert.rejects(buy(), /unconfirmed/);
+    assert.equal(w.payments(), 1);
+    // Right away: the young purchase is retried and nothing new is paid (it may still land in a moment).
+    await assert.rejects(buy(), /unconfirmed/);
+    assert.equal(w.payments(), 1);
+    // Ten minutes on, still unresolved: it is retried, kept, and a new purchase with a new quote goes ahead.
+    w.clock.t += 10 * 60_000;
+    assert.equal(await buy(), 3);
+    assert.equal(w.payments(), 2);
+    assert.equal(w.wallet.count(), 3);
+    assert.equal(w.wallet.pendingPurchases(), 1, "the unresolved purchase is still saved");
+    assert.equal(nonces.size, 2, "the new purchase paid a new quote, never the unresolved one's again");
+  } finally { w.server.close(); }
+});
+
+test("OC-10 r4 m6: at most one unresolved purchase is carried; with two, the kit pays nothing more", async () => {
+  const w = await world();
+  try {
+    await assert.rejects(w.buy(), /unconfirmed/);
+    w.clock.t += 10 * 60_000;
+    await assert.rejects(w.buy(), /unconfirmed/); // the first is carried, a second is paid and is unconfirmed too
+    assert.equal(w.payments(), 2);
+    assert.equal(w.wallet.pendingPurchases(), 2);
+    w.clock.t += 10 * 60_000;
+    await assert.rejects(w.buy(), /unconfirmed/);
+    assert.equal(w.payments(), 2, "no third payment while two are unresolved");
+    // Both land: the next buy finishes both and pays nothing new.
+    w.status.v = "confirmed";
+    assert.equal(await w.buy(), 6);
+    assert.equal(w.payments(), 2);
+    assert.equal(w.wallet.pendingPurchases(), 0);
+  } finally { w.server.close(); }
 });

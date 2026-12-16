@@ -127,6 +127,11 @@ export interface BuyOptions {
   fetchImpl?: typeof fetch;
 }
 
+/** A saved purchase older than this that is still unresolved no longer blocks a new purchase from its issuer. */
+const CARRY_AFTER_MS = 10 * 60_000;
+/** Unresolved purchases per issuer carried alongside a new one; at this many, buy() pays nothing new. */
+const MAX_CARRIED = 1;
+
 export interface WalletOptions {
   now?: () => number;
   minAgeMs?: number;
@@ -212,9 +217,27 @@ export class CreditWallet {
   /** Buys one bundle. Returns how many credits were stored. */
   async buy(o: BuyOptions): Promise<number> {
     const f = o.fetchImpl ?? fetch;
-    // A purchase already paid for comes first: finish it rather than pay twice.
-    const waiting = (this.data.pendingBuys ?? []).find((p) => p.issuerUrl === o.issuerUrl);
-    if (waiting) return this.complete(waiting, f);
+    // Purchases already paid for come first: finish them rather than pay twice.
+    const mine = () => (this.data.pendingBuys ?? []).filter((p) => p.issuerUrl === o.issuerUrl);
+    const waiting = mine();
+    if (waiting.length) {
+      let got = 0;
+      let firstError: unknown;
+      for (const p of waiting) {
+        try {
+          got += await this.complete(p, f);
+        } catch (e) {
+          firstError ??= e;
+        }
+      }
+      if (got > 0) return got;
+      // Still unresolved (each stays saved and is retried on every buy). One that has been stuck a while is carried
+      // and a new purchase goes ahead on a new quote with a new nonce, so the same quote is never paid twice. A young
+      // one may still land in a moment, and past MAX_CARRIED nothing new is paid.
+      const stuck = mine();
+      const carry = stuck.length > 0 && stuck.length <= MAX_CARRIED && stuck.every((p) => this.now() - p.startedAt >= CARRY_AFTER_MS);
+      if (!carry) throw firstError ?? new Error("a saved purchase is still unresolved");
+    }
     const listRes = await f(new URL(KEY_LIST_PATH, o.issuerUrl), { signal: AbortSignal.timeout(10_000) });
     if (!listRes.ok) throw new Error(`key list: ${listRes.status}`);
     const list = (await listRes.json()) as PublishedKeyList;
@@ -256,12 +279,19 @@ export class CreditWallet {
   }
 
   /**
-   * Drops saved purchases for one issuer, or for all with `{ all: true }` (never by default). A purchase
-   * younger than the facilitator's 7-day record may still be collectable, so it is refused unless
-   * `force` is set. Returns the payment signatures dropped, so they can be checked or logged.
+   * Drops saved purchases for one issuer, or for all with `{ all: true }` (never by default).
+   *
+   * Normally not needed: an unresolved purchase is retried on every buy, and once it has waited 10 minutes a new
+   * purchase from the same issuer goes ahead alongside it (one carried purchase per issuer). Call this only to
+   * clear purchases that will never resolve, after 8 days: past the facilitator's 7-day record and the issuer's
+   * 8-day claim nothing can be collected. A younger purchase may still be collectable, so it is refused unless
+   * `force` is set, which is for an operator who has checked the payment on chain (never for an agent's own
+   * judgement). Returns the payment prefixes dropped, so they can be checked or logged.
    */
   abandonPurchases(which: { issuerUrl: string } | { all: true }, opts: { force?: boolean } = {}): { dropped: string[]; kept: number } {
-    const sel = (p: PendingBuy) => ("all" in which ? true : p.issuerUrl === which.issuerUrl);
+    const all_ = !!which && "all" in which && (which as { all: unknown }).all === true;
+    if (!all_ && typeof (which as { issuerUrl?: unknown } | undefined)?.issuerUrl !== "string") throw new Error("abandonPurchases needs { issuerUrl } or { all: true }");
+    const sel = (p: PendingBuy) => (all_ ? true : p.issuerUrl === (which as { issuerUrl: string }).issuerUrl);
     const old = (p: PendingBuy) => this.now() - p.startedAt >= 8 * 86_400_000;
     const all = this.data.pendingBuys ?? [];
     const drop = all.filter((p) => sel(p) && (opts.force || old(p)));
@@ -305,7 +335,7 @@ export class CreditWallet {
       const definite = ["transaction_failed", "transaction_dropped", "bad_blinded", "bad_bundle"].includes(out.error ?? "");
       if (definite) done();
       const age = Math.round((this.now() - rec.startedAt) / 60_000);
-      throw new Error(`buy refused: ${out.error ?? paid.status} ${out.message ?? ""}${definite ? "" : ` (a purchase started ${age} min ago is saved and will be retried on the next buy; abandonPurchases({ issuerUrl }, { force: true }) drops it only if you are sure it was never paid; after 8 days it can be abandoned without force)`}`.trim());
+      throw new Error(`buy refused: ${out.error ?? paid.status} ${out.message ?? ""}${definite ? "" : ` (a purchase started ${age} min ago is saved and will be retried on every buy; after 10 min a new purchase from this issuer can go ahead alongside it; abandonPurchases({ issuerUrl }) clears it only once it is 8 days old)`}`.trim());
     }
     const pub = createPublicKey({ key: Buffer.from(rec.spki, "base64"), format: "der", type: "spki" });
     if (out.month !== rec.month || out.keyId !== rec.keyId || out.blindSignatures?.length !== rec.bundle) throw new Error("the issuer's answer does not match the bundle");
