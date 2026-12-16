@@ -92,12 +92,17 @@ const UNPAID_MAX = 20;
 const UNPAID_WINDOW_MS = 10 * 60_000;
 const MAX_TRACKED = 10_000;
 
-/** How long a claim and its result are kept: well past a transaction's blockhash life. */
-const CLAIM_TTL_SECONDS = 3600;
+/** How long a claim and its result are kept: past the facilitator's 7-day record, so a paid purchase can always be collected. */
+const CLAIM_TTL_SECONDS = 8 * 86_400;
 
 type Claim = {
   batch: string;
   pay: string;
+  bundle: number;
+  month: string;
+  keyId: string;
+  /** The price quoted, in USDC base units, so a later price change cannot strand a paid retry. */
+  price: string;
   settled?: SettleResponse;
   result?: { body: { month: string; keyId: string; blindSignatures: string[] }; paymentResponse: SettleResponse };
 };
@@ -193,12 +198,12 @@ export class Issuer {
     return timingSafeEqual(raw.subarray(16), this.mac(rand, exp, bundle, this.config.bundles[bundle])) ? { exp } : null;
   }
 
-  requirements(bundle: number, nonce = this.quoteNonce(bundle)): PaymentRequirements {
+  requirements(bundle: number, nonce = this.quoteNonce(bundle), price = this.config.bundles[bundle]): PaymentRequirements {
     const c = this.config;
     return {
       scheme: "exact",
       network: this.network,
-      amount: c.bundles[bundle].toString(),
+      amount: price.toString(),
       asset: c.usdcMint,
       payTo: c.treasury,
       maxTimeoutSeconds: c.quoteTtlSeconds,
@@ -277,6 +282,24 @@ export class Issuer {
 
   private async buyInner(body: unknown, payment: PaymentPayload | undefined, meta: { retry: boolean }): Promise<BuyResult> {
     const b = body as { bundle?: unknown; keyId?: unknown; blinded?: unknown };
+
+    // A payment whose nonce already has a claim is served from the claim, before any key, quote or price check:
+    // once a payment may have landed, the buyer can always collect, whatever the month, quote age or price now.
+    const claimedNonce = payment?.accepted?.extra?.nonce;
+    if (payment && typeof claimedNonce === "string" && /^[A-Za-z0-9_-]{43}$/.test(claimedNonce)) {
+      const existing = await this.readClaim("credit-claim:" + claimedNonce);
+      if (existing) {
+        const blinded = Array.isArray(b?.blinded) && b.blinded.length === existing.bundle && b.blinded.every((x) => typeof x === "string" && x.length <= 400) ? (b.blinded as string[]).map((x) => Buffer.from(x, "base64")) : null;
+        const batch = blinded && typeof b.keyId === "string" ? createHash("sha256").update(b.keyId).update(Buffer.concat(blinded)).digest("hex") : "";
+        const pay = createHash("sha256").update(String(payment.payload?.transaction ?? "")).digest("hex");
+        if (!blinded || existing.batch !== batch || existing.pay !== pay) {
+          return { status: 409, body: { error: "nonce_bound", message: "This quote is tied to another payment. Ask for a new quote." } };
+        }
+        meta.retry = true;
+        return this.finish("credit-claim:" + claimedNonce, existing, payment, claimedNonce, blinded, false);
+      }
+    }
+
     const bundle = Number(b?.bundle);
     if (!Number.isInteger(bundle) || this.config.bundles[bundle] === undefined) {
       return { status: 400, body: { error: "bad_bundle", message: `Bundles on sale: ${Object.keys(this.config.bundles).join(", ")} credits.` } };
@@ -298,61 +321,63 @@ export class Issuer {
 
     if (!payment) return { status: 402, body: { error: "payment_required", message: "Pay with x402." }, paymentRequired: this.paymentRequired(bundle) };
     const nonce = payment?.accepted?.extra?.nonce as string;
-    const quoted = this.nonceMac(nonce, bundle);
-    const quoteInvalid = (): BuyResult => ({ status: 402, body: { error: "quote_invalid", message: "The quote expired or was not for this bundle. Pay the new quote." }, paymentRequired: this.paymentRequired(bundle, "quote_invalid") });
-    if (!quoted) return quoteInvalid();
+    if (!this.checkNonce(nonce, bundle)) {
+      return { status: 402, body: { error: "quote_invalid", message: "The quote expired or was not for this bundle. Pay the new quote." }, paymentRequired: this.paymentRequired(bundle, "quote_invalid") };
+    }
 
-    // A nonce is claimed by the first batch and payment it is used with, in the shared store. A retry of
-    // the same request (after an unconfirmed settle, a lost response, a restart) continues from the claim,
-    // even after the quote has expired; any other batch or payment is refused.
+    // A nonce is claimed by the first batch and payment it is used with, in the shared store.
     const batch = createHash("sha256").update(keyId).update(Buffer.concat(blinded)).digest("hex");
     const pay = createHash("sha256").update(String(payment.payload?.transaction ?? "")).digest("hex");
     const ckey = "credit-claim:" + nonce;
-    const ttl = this.opts.claimTtlSeconds ?? CLAIM_TTL_SECONDS;
-    let claim = await this.readClaim(ckey);
-    let created = false;
-    if (!claim) {
-      if (quoted.exp * 1000 < this.now()) return quoteInvalid();
-      const fresh: Claim = { batch, pay };
-      created = await this.store.add(ckey, JSON.stringify(fresh), ttl);
-      claim = created ? fresh : await this.readClaim(ckey);
-    }
-    meta.retry = !created;
+    const fresh: Claim = { batch, pay, bundle, month: key.month, keyId, price: this.config.bundles[bundle].toString() };
+    const created = await this.store.add(ckey, JSON.stringify(fresh), this.opts.claimTtlSeconds ?? CLAIM_TTL_SECONDS);
+    const claim = created ? fresh : await this.readClaim(ckey);
     if (!claim || claim.batch !== batch || claim.pay !== pay) {
       return { status: 409, body: { error: "nonce_bound", message: "This quote is tied to another payment. Ask for a new quote." } };
     }
+    meta.retry = !created;
+    return this.finish(ckey, claim, payment, nonce, blinded, created);
+  }
+
+  /** Settles (if not yet settled), signs with the claim's month key, and stores the result. Idempotent per claim. */
+  private async finish(ckey: string, claim: Claim, payment: PaymentPayload, nonce: string, blinded: Buffer[], created: boolean): Promise<BuyResult> {
+    const ttl = this.opts.claimTtlSeconds ?? CLAIM_TTL_SECONDS;
     if (claim.result) return { status: 200, body: claim.result.body, paymentResponse: claim.result.paymentResponse };
 
     // Settle first: no RSA private operation happens for a payment that did not settle.
     let settled = claim.settled;
     if (!settled) {
       try {
-        settled = await this.settler.settle(payment, this.requirements(bundle, nonce));
+        settled = await this.settler.settle(payment, this.requirements(claim.bundle, nonce, BigInt(claim.price)));
       } catch (e) {
         console.error(`[issuer] facilitator: ${(e as Error)?.message ?? e}`);
         return { status: 503, body: { error: "facilitator_unavailable", message: "Payments are unavailable. Retry shortly." } };
       }
       if (!settled.success) {
         const hold = ["unconfirmed", "send_failed", "spent_store_unavailable", "budget_unavailable", "daily_budget"];
-        if (created && !hold.includes(settled.errorReason)) await this.store.del(ckey).catch(() => {});
+        const proven = ["transaction_dropped", "transaction_failed"].includes(settled.errorReason);
+        // A proven failure frees the quote for a new payment; other refusals of a fresh claim free it too.
+        if (proven || (created && !hold.includes(settled.errorReason))) await this.store.del(ckey).catch(() => {});
         // Unconfirmed: the payment may still land. Offer no new quote; the buyer retries the same payment.
         if (settled.errorReason === "unconfirmed") return { status: 402, body: { error: "unconfirmed", message: "The payment is not confirmed yet. Retry the same request with the same payment." } };
-        return { status: 402, body: { error: settled.errorReason, message: settled.errorMessage }, paymentRequired: this.paymentRequired(bundle, settled.errorReason) };
+        return { status: 402, body: { error: settled.errorReason, message: settled.errorMessage }, paymentRequired: this.paymentRequired(claim.bundle, settled.errorReason) };
       }
-      // Kept before signing: the facilitator hands a payment out once, so a failure below must not lose it.
+      // Kept before signing, so a failure below loses nothing.
       claim = { ...claim, settled };
       await this.store.put(ckey, JSON.stringify(claim), ttl);
     }
+    const priv = this.keys.get(claim.month);
+    if (!priv) return { status: 500, body: { error: "key_missing", message: `The key for ${claim.month} is not available. Retry later; the payment is kept.` } };
     let sigs: Buffer[];
     try {
       const sign = this.opts.sign ?? blindSign;
-      sigs = blinded.map((m) => sign(key.priv, m));
+      sigs = blinded.map((m) => sign(priv, m));
     } catch {
       return { status: 500, body: { error: "sign_failed", message: "Signing failed. Retry with the same quote." } };
     }
     // Spec section 9: payment signature, bundle size, key month.
-    (this.opts.log ?? console.log)(`[issuer] sold ${JSON.stringify({ signature: settled.transaction, bundle, month: key.month })}`);
-    const ok = { status: 200 as const, body: { month: key.month, keyId, blindSignatures: sigs.map((s) => s.toString("base64")) }, paymentResponse: settled };
+    (this.opts.log ?? console.log)(`[issuer] sold ${JSON.stringify({ signature: settled.transaction, bundle: claim.bundle, month: claim.month })}`);
+    const ok = { status: 200 as const, body: { month: claim.month, keyId: claim.keyId, blindSignatures: sigs.map((s) => s.toString("base64")) }, paymentResponse: settled };
     await this.store.put(ckey, JSON.stringify({ ...claim, result: { body: ok.body, paymentResponse: settled } }), ttl);
     return ok;
   }
