@@ -17,7 +17,7 @@ import {
 } from "@solana/kit";
 import { Facilitator, X402_NETWORKS, MEMO_PROGRAM, DEVNET_USDC, createFacilitatorServer, nonceKey } from "../dist/facilitator.js";
 import { SPONSOR_PROGRAMS } from "../dist/sponsor.js";
-import { MemorySpent, RedisSpent, MemoryBudget, MemoryPending } from "../dist/budget.js";
+import { MemorySpent, RedisSpent, MemoryBudget, MemoryPending, FilePending } from "../dist/budget.js";
 
 const W = AccountRole.WRITABLE, WS = AccountRole.WRITABLE_SIGNER, R = AccountRole.READONLY, RS = AccountRole.READONLY_SIGNER;
 const meta = (address, role) => ({ address, role });
@@ -422,4 +422,25 @@ test("OC-10 PoC C: an RPC error is not proof that the payment was dropped", asyn
   assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "transaction_dropped");
   assert.ok(s.rpc.calls.blockhashCommitments.includes("finalized"));
   assert.ok(s.rpc.calls.statusHistory.includes(true));
+});
+
+test("pending stores: add is atomic, memory is bounded, the file store survives a restart", async () => {
+  const m = new MemoryPending(2);
+  assert.equal(await m.add("a", "1", 10), true);
+  assert.equal(await m.add("a", "2", 10), false);
+  assert.equal(await m.get("a"), "1");
+  await m.put("b", "2", 10);
+  await m.put("c", "3", 10);
+  assert.equal(await m.get("a"), null, "the oldest entry went when the cap was hit");
+  const { mkdtempSync, statSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const path = `${mkdtempSync(`${tmpdir()}/pend-`)}/p.json`;
+  const f1 = new FilePending(path);
+  assert.equal(await f1.add("k", "v", 10), true);
+  const f2 = new FilePending(path);
+  assert.equal(await f2.get("k"), "v");
+  assert.equal(await f2.add("k", "w", 10), false);
+  await f2.del("k");
+  assert.equal(await f1.get("k"), null);
+  assert.equal(statSync(path).mode & 0o777, 0o600);
 });
