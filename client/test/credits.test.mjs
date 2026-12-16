@@ -811,14 +811,15 @@ test("OC-10 I-C: a drop is proven by block height, so the kit forgets only then"
 
 // --- Fix round 3 ---
 test("OC-10 P6: a creating request that loses the burn cannot cause a second batch for one payment", async () => {
-  let gate;
+  let gate, gateA;
   const held = new Promise((r) => (gate = r));
+  const heldA = new Promise((r) => (gateA = r));
   const signed = new Set();
   let n = 0;
   const t = await stubbed({
     settle: async (p, r) => {
       const i = ++n;
-      if (i === 1) return { success: false, errorReason: "nonce_spent", errorMessage: "lost the burn", transaction: "", network: r.network }; // R_a
+      if (i === 1) { await heldA; return { success: false, errorReason: "nonce_spent", errorMessage: "lost the burn", transaction: "", network: r.network }; } // R_a
       if (i === 2) { await held; return t.ok(p, r); } // R_b: the twin that won, answer in transit
       return t.ok(p, r); // R_c: the facilitator already repeats the success
     },
@@ -829,10 +830,12 @@ test("OC-10 P6: a creating request that loses the burn cannot cause a second bat
     const issuer = t.mk(store);
     const b1 = t.batch(), b2 = t.batch();
     const payment = await t.pay(issuer, b1);
-    const ra = await issuer.buy(b1, payment);
-    assert.equal(ra.status, 402);
-    const rb = issuer.buy(b1, payment); // in flight
+    const raP = issuer.buy(b1, payment); // creates the claim, then waits
     await sleepMs(5);
+    const rb = issuer.buy(b1, payment); // reads that claim; its facilitator answer is in transit
+    await sleepMs(5);
+    gateA(); // R_a now loses the burn and gets nonce_spent
+    assert.equal((await raP).status, 402);
     const rc = await issuer.buy(b2, payment); // a second batch on the same payment
     assert.notEqual(rc.status, 200, "no second batch");
     gate();
