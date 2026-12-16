@@ -1191,8 +1191,8 @@
         "On a market priced from an account, pass that account (as for `mark_out_of_range`): the request updates the out-of-range clock exactly as",
         "`mark_out_of_range` would (starts it, restarts it after a gap, resets it when back in range), so asking to close does not make a late",
         "exit look like an early one. A price the source cannot give right now is skipped (stale; on Pyth also an unusable update in the pinned",
-        "feed account); any other price error fails the request. On a launch (`PerpsMarket`) market a stale anchor fails with `StaleAnchor`",
-        "instead: crank the perps market in the same transaction first."
+        "feed account); any other price error fails the request. On a launch (`PerpsMarket`) market an anchor that is stale or not yet rolled to the",
+        "current TWAP window fails with `StaleAnchor` instead: crank the perps market in the same transaction first."
       ],
       "discriminator": [
         82,
@@ -2101,7 +2101,7 @@
     {
       "code": 6031,
       "name": "StaleAnchor",
-      "msg": "the launch anchor is stale: crank the perps market in the same transaction before asking to close"
+      "msg": "the launch anchor is stale or not rolled to the current window: crank the perps market in the same transaction before asking to close"
     }
   ],
   "types": [

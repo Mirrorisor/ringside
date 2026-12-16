@@ -303,7 +303,7 @@ pub enum ZkError {
     RefresherIsOwner,
     #[msg("the launch price has moved outside the band around the mark; the fill waits for the mark to catch up")]
     SpotOutsideBand,
-    #[msg("the launch anchor is stale: crank the perps market in the same transaction before asking to close")]
+    #[msg("the launch anchor is stale or not rolled to the current window: crank the perps market in the same transaction before asking to close")]
     StaleAnchor,
 }
 

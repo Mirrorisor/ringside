@@ -77,13 +77,18 @@ impl Env {
 
     /// A market priced from a fresh perps market at the fixtures' anchor, the LP funded.
     async fn init_launch_market(&mut self) -> Launch {
+        // A perps anchor moves once per TWAP window, so the freshness bound is at least one window.
+        self.init_launch_market_with(ringside_perps::TWAP_WINDOW_SLOTS).await
+    }
+
+    /// As `init_launch_market`, with the given freshness bound for the anchor.
+    async fn init_launch_market_with(&mut self, max_mark_age_slots: u64) -> Launch {
         let l = Launch { perps: Pubkey::new_unique(), curve: Pubkey::new_unique() };
         self.warp(1).await;
         self.launch_at(&l, A, A, A).await;
         let mut p = test_params();
         p.price_source = PriceSource::PerpsMarket(l.perps);
-        // A perps anchor moves once per TWAP window, so the freshness bound is at least one window.
-        p.max_mark_age_slots = ringside_perps::TWAP_WINDOW_SLOTS;
+        p.max_mark_age_slots = max_mark_age_slots;
         let a = self.authority.insecure_clone();
         let ix = self.init_ix_with(TEST_MARKET_ID, p, a.pubkey(), a.pubkey());
         self.send(&[ix], &[&a]).await.unwrap();
@@ -367,8 +372,13 @@ async fn a_close_requested_after_the_mark_left_range_but_before_anyone_observed_
 
 /// A launch market with a position open and no clock running, in a state where the anchor can be made stale (slots well past one window).
 async fn open_launch_position(env: &mut Env) -> Launch {
-    env.warp(ringside_perps::TWAP_WINDOW_SLOTS + 50).await;
-    let l = env.init_launch_market().await;
+    open_launch_position_with(env, ringside_perps::TWAP_WINDOW_SLOTS).await
+}
+
+/// As `open_launch_position`, with the given freshness bound for the anchor.
+async fn open_launch_position_with(env: &mut Env, max_mark_age_slots: u64) -> Launch {
+    env.warp(2 * ringside_perps::TWAP_WINDOW_SLOTS + 50).await;
+    let l = env.init_launch_market_with(max_mark_age_slots).await;
     env.request_launch_open(&l).await;
     env.step(10).await;
     env.launch_at(&l, A, A, A).await;
@@ -432,4 +442,60 @@ async fn requesting_while_the_anchor_is_stale_and_cranking_afterwards_no_longer_
     env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
     env.send(&[with(env.forfeit_ix(1, env.authority_usdc), &[l.perps])], &[]).await.unwrap();
     assert_eq!(env.account(1).await.forfeit_penalty_bps, test_params().forfeit_penalty_bps);
+}
+
+/// The anchor is fresh (`age <= max_mark_age_slots`) but a crank in this slot would roll it: the request must not read it.
+#[tokio::test]
+async fn an_anchor_a_crank_would_roll_refuses_the_close_request() {
+    let mut env = setup().await;
+    let l = open_launch_position(&mut env).await;
+    // Just in range on the old anchor; the TWAP has fallen far enough that the next roll would leave the position out of range.
+    let lo = env.account(1).await.lo;
+    env.launch_at_aged(&l, lo, lo / 2, lo / 2, ringside_perps::TWAP_WINDOW_SLOTS).await;
+    let o = env.owner.insecure_clone();
+    let ix = with(env.request_close_ix(1, o.pubkey()), &[l.perps]);
+    fails_with(env.send(&[ix], &[&o]).await, ZkError::StaleAnchor);
+    assert_eq!(env.account(1).await.status, Status::Open, "nothing was requested");
+}
+
+/// A longer freshness bound does not let the request read an anchor from an earlier window, and the late exit still pays.
+#[tokio::test]
+async fn a_longer_freshness_bound_does_not_reopen_the_unrolled_anchor() {
+    let mut env = setup().await;
+    let max_age = 2 * ringside_perps::TWAP_WINDOW_SLOTS;
+    let l = open_launch_position_with(&mut env, max_age).await;
+    let lo = env.account(1).await.lo;
+    let o = env.owner.insecure_clone();
+    for age in [ringside_perps::TWAP_WINDOW_SLOTS, 1_000, max_age] {
+        env.launch_at_aged(&l, lo, lo / 2, lo / 2, age).await;
+        let ix = with(env.request_close_ix(1, o.pubkey()), &[l.perps]);
+        fails_with(env.send(&[ix], &[&o]).await, ZkError::StaleAnchor);
+        assert_eq!(env.account(1).await.status, Status::Open, "age {age}: nothing was requested");
+        env.step(1).await;
+    }
+    // Someone cranks: the roll moves the anchor below lo, stamped in the current window, and the position is observed out of range.
+    let anchor = lo - 1;
+    env.launch_at_aged(&l, anchor, anchor, anchor * 9_500 / 10_000, 1).await;
+    env.send(&[with(env.oor_ix(1), &[l.perps])], &[]).await.unwrap();
+    env.step(1).await;
+    env.launch_at_aged(&l, anchor, anchor, anchor * 9_500 / 10_000, 2).await;
+    env.request_close_on(1, &o, &l).await;
+    env.step(test_params().grace_slots).await;
+    env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
+    env.send(&[with(env.forfeit_ix(1, env.authority_usdc), &[l.perps])], &[]).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.forfeit_penalty_bps), (Status::Forfeited, test_params().forfeit_penalty_bps), "the late close pays");
+}
+
+/// What a crank leaves: the anchor rolled to `old + k * window`, so up to one window minus a slot old. The request in the same
+/// transaction reads it and passes.
+#[tokio::test]
+async fn crank_then_close_passes_with_the_oldest_anchor_a_crank_leaves() {
+    let mut env = setup().await;
+    let l = open_launch_position_with(&mut env, 2 * ringside_perps::TWAP_WINDOW_SLOTS).await;
+    env.launch_at_aged(&l, A, A, A, ringside_perps::TWAP_WINDOW_SLOTS - 1).await;
+    let o = env.owner.insecure_clone();
+    env.request_close_on(1, &o, &l).await;
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.out_of_range_since), (Status::PendingClose, 0), "in range on the current anchor: no clock");
 }

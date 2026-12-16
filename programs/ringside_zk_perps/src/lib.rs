@@ -387,14 +387,21 @@ pub mod ringside_zk_perps {
     /// On a market priced from an account, pass that account (as for `mark_out_of_range`): the request updates the out-of-range clock exactly as
     /// `mark_out_of_range` would (starts it, restarts it after a gap, resets it when back in range), so asking to close does not make a late
     /// exit look like an early one. A price the source cannot give right now is skipped (stale; on Pyth also an unusable update in the pinned
-    /// feed account); any other price error fails the request. On a launch (`PerpsMarket`) market a stale anchor fails with `StaleAnchor`
-    /// instead: crank the perps market in the same transaction first.
+    /// feed account); any other price error fails the request. On a launch (`PerpsMarket`) market an anchor that is stale or not yet rolled to the
+    /// current TWAP window fails with `StaleAnchor` instead: crank the perps market in the same transaction first.
     pub fn request_close(ctx: Context<RequestClose>) -> Result<()> {
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::Open, ZkError::WrongStatus);
         let clock = Clock::get()?;
         let m = &ctx.accounts.market;
         match current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp) {
+            // On a launch market the anchor must be in the current window (as a crank leaves it), not just fresh: a crank now would move it.
+            Ok(Mark { slot: price_slot, .. })
+                if matches!(m.price_source, PriceSource::PerpsMarket(_))
+                    && clock.slot.saturating_sub(price_slot) >= ringside_perps::TWAP_WINDOW_SLOTS =>
+            {
+                return err!(ZkError::StaleAnchor)
+            }
             Ok(Mark { q64: mark, slot: price_slot, .. }) => {
                 a.observe_range(mark, price_slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp)
             }
