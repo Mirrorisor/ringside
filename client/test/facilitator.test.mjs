@@ -120,9 +120,9 @@ test("settle sends once, logs only signature, amount, payer and nonce, then refu
   assert.deepEqual(Object.keys(logged).sort(), ["amount", "nonce", "payer", "signature"]);
   assert.ok(!s.lines[0].includes("example.invalid"), "the resource bought is never logged");
 
-  // OC-10: the same payer retrying a settled quote gets the stored result, not a second send.
   const again = await s.f.settle(s.payment(await s.good()), s.req());
-  assert.deepEqual(again, out);
+  assert.equal(again.success, false);
+  assert.equal(again.errorReason, "nonce_spent");
   assert.equal((await s.f.verify(s.payment(await s.good()), s.req())).invalidReason, "nonce_spent");
   assert.equal(s.rpc.calls.sent, 1);
 });
@@ -229,8 +229,8 @@ test("OC-10: an unconfirmed settle can be re-polled with the same nonce and retu
   const done = await s.f.settle(s.payment(await s.good()), s.req());
   assert.deepEqual(done, { success: true, payer: s.agent.address, transaction: "FakeSig1", network: NETWORK, amount: "1000000" });
   assert.equal(s.rpc.calls.sent, 1);
-  // And a later retry still gets the same answer.
-  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).success, true);
+  // The result is handed out once: a replay of a delivered payment is nonce_spent, never a second success.
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "nonce_spent");
   assert.equal(s.rpc.calls.sent, 1);
 });
 
@@ -256,6 +256,15 @@ test("OC-10: an unconfirmed settle whose blockhash expired without landing relea
   s.rpc.setBlockhashValid(true);
   s.rpc.setStatus("confirmed");
   assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).success, true);
+});
+
+test("OC-10: two retries at once after an unconfirmed settle: only one gets the result", async () => {
+  const s = await setup({ status: null });
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).errorReason, "unconfirmed");
+  s.rpc.setStatus("confirmed");
+  const w = await s.good();
+  const outs = await Promise.all([1, 2, 3].map(() => s.f.settle(s.payment(w), s.req())));
+  assert.equal(outs.filter((o) => o.success).length, 1);
 });
 
 test("OC-10: another wallet cannot read the stored result of a nonce", async () => {
