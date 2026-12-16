@@ -244,10 +244,15 @@ test("the issuer refuses before taking money: bad bundle, old key, bad blinded m
     // Paid once, the same payment buys nothing more.
     const payment = await m.pay(req);
     assert.equal((await m.issuer.buy(body, payment)).status, 200);
+    // OC-10: the same payment and batch returns the stored result; nothing is sent or signed twice.
     const again = await m.issuer.buy(body, payment);
-    assert.equal(again.status, 402);
-    assert.equal(again.body.error, "nonce_spent");
+    assert.equal(again.status, 200);
+    assert.deepEqual(again.body, (await m.issuer.buy(body, payment)).body);
     assert.equal(m.calls.sent, 1);
+    // OC-10: but a different batch under the same paid quote is refused.
+    const other = await m.issuer.buy({ bundle: 3, keyId, blinded: blinded(3) }, payment);
+    assert.equal(other.status, 409);
+    assert.equal(other.body.error, "nonce_bound");
   } finally {
     m.server.close();
   }
@@ -266,6 +271,82 @@ test("credits wait out the minimum age, and expire with their month", async () =
     now = validUntil("2026-12");
     assert.equal(wallet.count(), 0);
     assert.equal(wallet.take(), null);
+  } finally {
+    m.server.close();
+  }
+});
+
+test("OC-11: no RSA private operation runs before the payment settles", async () => {
+  let signs = 0;
+  const m = await market();
+  try {
+    const sell = m.issuer.sellingKey();
+    const keyId = keyIdOf(sell.pub).toString("base64url");
+    const blinded = Array.from({ length: 3 }, () => blind(sell.pub, randomBytes(64)).blinded.toString("base64"));
+    const body = { bundle: 3, keyId, blinded };
+    const failing = { settle: async () => ({ success: false, errorReason: "invalid_payment", errorMessage: "no", transaction: "", network: "x" }) };
+    const issuer = new Issuer(m.issuer.config, m.keys, failing, { now: () => DEC, log: () => {}, sign: (...a) => { signs++; return blindSign(...a); } });
+    const q = await issuer.buy(body);
+    const out = await issuer.buy(body, await m.pay(q.paymentRequired.accepts[0]));
+    assert.equal(out.status, 402);
+    assert.equal(signs, 0);
+    // A settled payment signs once per blinded message.
+    const ok = new Issuer(m.issuer.config, m.keys, m.facilitator, { now: () => DEC, log: () => {}, sign: (...a) => { signs++; return blindSign(...a); } });
+    const q2 = await ok.buy(body);
+    assert.equal((await ok.buy(body, await m.pay(q2.paymentRequired.accepts[0]))).status, 200);
+    assert.equal(signs, 3);
+  } finally {
+    m.server.close();
+  }
+});
+
+test("OC-11: unpaid quote and buy attempts are capped per IP", async () => {
+  const m = await market();
+  try {
+    const sell = m.issuer.sellingKey();
+    const keyId = keyIdOf(sell.pub).toString("base64url");
+    const body = () => ({ bundle: 3, keyId, blinded: Array.from({ length: 3 }, () => blind(sell.pub, randomBytes(64)).blinded.toString("base64")) });
+    const issuer = new Issuer(m.issuer.config, m.keys, m.facilitator, { now: () => DEC, log: () => {}, unpaid: { max: 3, windowMs: 60_000 } });
+    for (let i = 0; i < 3; i++) assert.equal((await issuer.buy(body(), undefined, { ip: "1.1.1.1" })).status, 402);
+    assert.equal((await issuer.buy(body(), undefined, { ip: "1.1.1.1" })).status, 429);
+    // Another address is unaffected, and a paying buyer on a clean address still gets through.
+    const q = await issuer.buy(body(), undefined, { ip: "2.2.2.2" });
+    assert.equal(q.status, 402);
+    const b = body();
+    assert.equal((await issuer.buy(b, await m.pay(q.paymentRequired.accepts[0]), { ip: "2.2.2.2" })).status, 200);
+  } finally {
+    m.server.close();
+  }
+});
+
+test("OC-10: an unconfirmed settle through the issuer completes on retry with the same signatures", async () => {
+  let status = null;
+  const feePayer = await generateKeyPairSigner();
+  const treasury = (await generateKeyPairSigner()).address;
+  const treasuryUsdc = await associatedTokenAddress(treasury, DEVNET_USDC);
+  const balance = 1_000_000_000n;
+  const rpc = {
+    getBalance: () => ({ send: async () => ({ value: balance }) }),
+    getFeeForMessage: () => ({ send: async () => ({ value: 5_000n }) }),
+    simulateTransaction: () => ({ send: async () => ({ value: { err: null, accounts: [{ lamports: balance - 5_000n }], logs: [] } }) }),
+    sendTransaction: () => ({ send: async () => "PaySig1" }),
+    isBlockhashValid: () => ({ send: async () => ({ value: true }) }),
+    getSignatureStatuses: () => ({ send: async () => ({ value: [status ? { err: null, confirmationStatus: status } : null] }) }),
+  };
+  const m = await market({ rpc });
+  try {
+    const sell = m.issuer.sellingKey();
+    const keyId = keyIdOf(sell.pub).toString("base64url");
+    const body = { bundle: 3, keyId, blinded: Array.from({ length: 3 }, () => blind(sell.pub, randomBytes(64)).blinded.toString("base64")) };
+    const q = await m.issuer.buy(body);
+    const payment = await m.pay(q.paymentRequired.accepts[0]);
+    const first = await m.issuer.buy(body, payment);
+    assert.equal(first.status, 402);
+    assert.equal(first.body.error, "unconfirmed");
+    status = "confirmed";
+    const retry = await m.issuer.buy(body, payment);
+    assert.equal(retry.status, 200);
+    assert.equal(retry.body.blindSignatures.length, 3);
   } finally {
     m.server.close();
   }

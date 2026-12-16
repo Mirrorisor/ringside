@@ -21,11 +21,12 @@
  *
  * Devnet only until the legal view and the outside audit (decision 9).
  */
-import { createHmac, createPublicKey, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, createPublicKey, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { address, createSolanaRpc, type Address } from "@solana/kit";
 import { detectCluster } from "../cluster.js";
 import { DEVNET_USDC, X402_NETWORKS, type PaymentPayload, type PaymentRequirements, type SettleResponse } from "../facilitator.js";
+import { clientIp } from "../txpolicy.js";
 import { installLogRedaction } from "../logredact.js";
 import { blindSign, publicNumbers } from "./blindrsa.js";
 import { KeyStore, keyIdOf, monthOf, type CreditCluster } from "./keys.js";
@@ -84,14 +85,27 @@ export interface PaymentRequiredBody {
 
 const b64json = (v: unknown) => Buffer.from(JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x))).toString("base64");
 
+/** Unpaid quote and buy attempts allowed per client IP per window (OC-11). */
+const UNPAID_MAX = 20;
+const UNPAID_WINDOW_MS = 10 * 60_000;
+const MAX_TRACKED = 10_000;
+
+export interface BuyContext {
+  /** The caller's address, for the unpaid-attempt cap. */
+  ip?: string;
+}
+
 export class Issuer {
   private network: string;
+  /** Quote nonce -> the batch it was claimed for, and the result once paid, so a retry after an unconfirmed settle gets the same signatures and no other batch. */
+  private claims = new Map<string, { batch: string; exp: number; done?: BuyResult & { status: 200 } }>();
+  private unpaid = new Map<string, number[]>();
 
   constructor(
     readonly config: IssuerConfig,
     private keys: KeyStore,
     private settler: Settler,
-    private opts: { now?: () => number; log?: (line: string) => void } = {},
+    private opts: { now?: () => number; log?: (line: string) => void; sign?: typeof blindSign; unpaid?: { max: number; windowMs: number } } = {},
   ) {
     if (Buffer.byteLength(config.quoteSecret) < 32) throw new Error("The quote secret must be at least 32 bytes.");
     this.network = X402_NETWORKS[config.cluster];
@@ -168,7 +182,30 @@ export class Issuer {
   }
 
   /** POST /credits/buy, transport-free. `payment` is the decoded PAYMENT-SIGNATURE header, if any. */
-  async buy(body: unknown, payment: PaymentPayload | undefined): Promise<BuyResult> {
+  async buy(body: unknown, payment: PaymentPayload | undefined, ctx: BuyContext = {}): Promise<BuyResult> {
+    const ip = ctx.ip ?? "unknown";
+    if (this.unpaidCount(ip) >= (this.opts.unpaid?.max ?? UNPAID_MAX)) {
+      return { status: 429, body: { error: "too_many_unpaid", message: "Too many unpaid attempts from this address. Try again later." } };
+    }
+    const out = await this.buyInner(body, payment);
+    if (out.status !== 200) this.noteUnpaid(ip);
+    return out;
+  }
+
+  private unpaidCount(ip: string) {
+    const cut = this.now() - (this.opts.unpaid?.windowMs ?? UNPAID_WINDOW_MS);
+    const xs = (this.unpaid.get(ip) ?? []).filter((t) => t > cut);
+    if (xs.length) this.unpaid.set(ip, xs);
+    else this.unpaid.delete(ip);
+    return xs.length;
+  }
+
+  private noteUnpaid(ip: string) {
+    if (!this.unpaid.has(ip) && this.unpaid.size >= MAX_TRACKED) this.unpaid.delete(this.unpaid.keys().next().value as string);
+    this.unpaid.set(ip, [...(this.unpaid.get(ip) ?? []), this.now()]);
+  }
+
+  private async buyInner(body: unknown, payment: PaymentPayload | undefined): Promise<BuyResult> {
     const b = body as { bundle?: unknown; keyId?: unknown; blinded?: unknown };
     const bundle = Number(b?.bundle);
     if (!Number.isInteger(bundle) || this.config.bundles[bundle] === undefined) {
@@ -195,14 +232,19 @@ export class Issuer {
       return { status: 402, body: { error: "quote_invalid", message: "The quote expired or was not for this bundle. Pay the new quote." }, paymentRequired: this.paymentRequired(bundle, "quote_invalid") };
     }
 
-    // Check every blinded message signs before taking the money.
-    let sigs: Buffer[];
-    try {
-      sigs = blinded.map((m) => blindSign(key.priv, m));
-    } catch {
-      return { status: 400, body: { error: "bad_blinded", message: "A blinded message is not valid for this key." } };
+    // A nonce is bound to the first batch it is used with: a retry with the same batch (after an
+    // unconfirmed settle) gets the same result, and any other batch is refused.
+    const batch = createHash("sha256").update(keyId).update(Buffer.concat(blinded)).digest("hex");
+    const nowMs = this.now();
+    for (const [k, v] of this.claims) if (v.exp < nowMs) this.claims.delete(k);
+    const claim = this.claims.get(nonce as string);
+    if (claim && claim.batch !== batch) {
+      return { status: 409, body: { error: "nonce_bound", message: "This quote is tied to another batch. Ask for a new quote." } };
     }
+    if (claim?.done) return claim.done;
+    if (!claim) this.claims.set(nonce as string, { batch, exp: Number(Buffer.from(nonce as string, "base64url").readUInt32BE(12)) * 1000 });
 
+    // Settle first: no RSA private operation happens for a payment that did not settle.
     let settled: SettleResponse;
     try {
       settled = await this.settler.settle(payment, this.requirements(bundle, nonce as string));
@@ -213,9 +255,20 @@ export class Issuer {
     if (!settled.success) {
       return { status: 402, body: { error: settled.errorReason, message: settled.errorMessage }, paymentRequired: this.paymentRequired(bundle, settled.errorReason) };
     }
+    let sigs: Buffer[];
+    try {
+      const sign = this.opts.sign ?? blindSign;
+      sigs = blinded.map((m) => sign(key.priv, m));
+    } catch {
+      // The range check above makes this unreachable; the payment is settled, so a retry with the same quote returns it.
+      return { status: 500, body: { error: "sign_failed", message: "Signing failed. Retry with the same quote." } };
+    }
     // Spec section 9: payment signature, bundle size, key month.
     (this.opts.log ?? console.log)(`[issuer] sold ${JSON.stringify({ signature: settled.transaction, bundle, month: key.month })}`);
-    return { status: 200, body: { month: key.month, keyId, blindSignatures: sigs.map((s) => s.toString("base64")) }, paymentResponse: settled };
+    const ok = { status: 200 as const, body: { month: key.month, keyId, blindSignatures: sigs.map((s) => s.toString("base64")) }, paymentResponse: settled };
+    const c = this.claims.get(nonce as string);
+    if (c) c.done = ok;
+    return ok;
   }
 }
 
@@ -237,7 +290,8 @@ function readPaymentHeader(req: IncomingMessage): PaymentPayload | undefined | n
   }
 }
 
-export function createIssuerServer(issuer: Issuer) {
+export function createIssuerServer(issuer: Issuer, opts: { trustProxy?: boolean } = {}) {
+  const hops = opts.trustProxy ? 1 : 0;
   const send = (res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
     res.end(JSON.stringify(body));
@@ -264,7 +318,7 @@ export function createIssuerServer(issuer: Issuer) {
         } catch {
           return send(res, 400, { error: "bad_json", message: "Body must be JSON." });
         }
-        const out = await issuer.buy(body, payment);
+        const out = await issuer.buy(body, payment, { ip: clientIp(req, hops) });
         const headers: Record<string, string> = {};
         if ("paymentRequired" in out) headers["payment-required"] = b64json(out.paymentRequired);
         if ("paymentResponse" in out) headers["payment-response"] = b64json(out.paymentResponse);
@@ -280,7 +334,7 @@ export function createIssuerServer(issuer: Issuer) {
 
 const USAGE = `Set RPC_URL (devnet), ISSUER_KEY_DIR (private, mode 700), ISSUER_QUOTE_SECRET (>= 32 bytes), ISSUER_TREASURY,
 ISSUER_FACILITATOR_URL, ISSUER_FACILITATOR_TOKEN, ISSUER_FEE_PAYER (the facilitator's), ISSUER_PUBLIC_URL.
-Optional: ISSUER_PORT (default 8791), ISSUER_USDC_MINT (default Circle devnet USDC). Devnet only until the outside audit.`;
+Optional: ISSUER_PORT (default 8791), ISSUER_TRUST_PROXY=1 (one trusted proxy, for the per-IP cap), ISSUER_USDC_MINT (default Circle devnet USDC). Devnet only until the outside audit.`;
 
 async function main() {
   installLogRedaction();
@@ -310,7 +364,7 @@ async function main() {
     new HttpSettler(env.ISSUER_FACILITATOR_URL!, env.ISSUER_FACILITATOR_TOKEN!),
   );
   const port = Number(env.ISSUER_PORT ?? 8791);
-  createIssuerServer(issuer).listen(port, () => console.log(`[issuer] devnet, ${Object.keys(DEFAULT_BUNDLES).join("/")}-credit bundles, listening on :${port}`));
+  createIssuerServer(issuer, { trustProxy: /^(1|true)$/i.test(env.ISSUER_TRUST_PROXY ?? "") }).listen(port, () => console.log(`[issuer] devnet, ${Object.keys(DEFAULT_BUNDLES).join("/")}-credit bundles, listening on :${port}`));
 }
 
 if (process.argv[1]?.endsWith("issuer.js") || process.argv[1]?.endsWith("issuer.ts")) void main();
