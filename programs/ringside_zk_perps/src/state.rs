@@ -303,6 +303,8 @@ pub enum ZkError {
     RefresherIsOwner,
     #[msg("the launch price has moved outside the band around the mark; the fill waits for the mark to catch up")]
     SpotOutsideBand,
+    #[msg("the launch anchor is stale: crank the perps market in the same transaction before asking to close")]
+    StaleAnchor,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -364,6 +366,22 @@ impl ZkAccount {
     /// A parameter change does not start any clock: a live position keeps the risk terms it opened under.
     pub fn out_of_range(&self, mark: u128, now: i64) -> bool {
         mark < self.lo || mark > self.hi || now > self.range_expiry
+    }
+
+    // One observation of the mark against the range: the grace clock's only writer (`mark_out_of_range` and `request_close` both call it).
+    // Out of range starts the clock, or restarts it after a gap in observation (the position may have been back in range unseen); back
+    // in range and unexpired resets it. Slot 0 means "in range", so a started clock never stores 0.
+    pub fn observe_range(&mut self, mark: u128, price_slot: u64, max_mark_age_slots: u64, slot: u64, now: i64) {
+        if self.out_of_range(mark, now) {
+            let gap = price_slot.saturating_sub(self.oor_price_slot) > max_mark_age_slots;
+            if self.out_of_range_since == 0 || gap {
+                self.out_of_range_since = slot.max(1);
+            }
+            self.oor_price_slot = price_slot;
+        } else {
+            self.out_of_range_since = 0;
+            self.oor_price_slot = 0;
+        }
     }
 
     /// The tier this account escrowed (collateral plus open fee).
@@ -555,6 +573,11 @@ pub fn check_fill_price(market: &ZkMarket, rem: &[AccountInfo], mark: u128, slot
         ZkError::SpotOutsideBand
     );
     Ok(())
+}
+
+/// Whether a `current_mark` error is the price being stale (as opposed to a wrong or unreadable account).
+pub fn is_stale_mark(e: &Error) -> bool {
+    matches!(e, Error::AnchorError(e) if e.error_code_number == anchor_lang::error::ERROR_CODE_OFFSET + ZkError::StaleMark as u32)
 }
 
 /// Whether a `current_mark` error means the market's own price source has no usable price right now, as

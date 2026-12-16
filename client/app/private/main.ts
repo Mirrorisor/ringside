@@ -19,7 +19,8 @@ import { COPY } from "../../src/zk/page/copy";
 import { friendlyError, priceErrorCodes, priceUnavailableCodes } from "../../src/zk/page/errors";
 import { createSocialApi, initialSocial, parseShareTarget, reduceSocial, type ReceivedShare, type SocialEvent, type SocialState } from "../../src/zk/page/social";
 import { fallbackMarkets, loadMarketsInfo, marketOwnerOk, resolveMarketId } from "../../src/zk/page/markets";
-import { pageMark, pagePriceSource, priceAccounts, priceRemaining, marketPriceRemaining, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
+import { pageMark, pagePriceSource, priceAccounts, priceRemaining, closePriceAccess, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
+import { programIds } from "../../src/programids";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError } from "../../src/zk/page/faucet";
 
@@ -334,9 +335,12 @@ async function doClose(account: string) {
   await run("Requesting close", async () => {
     const { program: p } = chainSetup();
     const a = await (p.account as any).zkAccount.fetch(new PublicKey(account));
-    // The program reads the market's price at the request (a close asked for late must start the out-of-range clock), so a Pyth market needs its feed.
+    // The program reads the market's price at the request (a close asked for late must start the out-of-range clock), so a Pyth market needs its
+    // feed and a launch market needs its perps market, with the perps crank in front of the request so the anchor is current.
     const raw = await (p.account as any).zkMarket.fetch(marketKey(marketId));
-    await send(await requestCloseIx(p, { marketId, owner: external!.owner, accountId: big(a.accountId), remaining: marketPriceRemaining(raw) }));
+    const { connection: conn } = chainSetup();
+    const { remaining, pre } = await closePriceAccess(raw, new PublicKey(programIds(CLUSTER).perps), async (k) => (await conn.getAccountInfo(k, "confirmed"))?.data ?? null);
+    await send([...pre, ...(await requestCloseIx(p, { marketId, owner: external!.owner, accountId: big(a.accountId), remaining }))]);
   });
 }
 

@@ -53,11 +53,16 @@ impl Env {
     /// Writes the perps market (anchored at `anchor`, observed now) and its curve (spot `spot`, TWAP `twap` over the last slot), as the
     /// launch and perps programs would leave them.
     async fn launch_at(&mut self, l: &Launch, anchor: u128, twap: u128, spot: u128) {
+        self.launch_at_aged(l, anchor, twap, spot, 0).await;
+    }
+
+    /// As `launch_at`, but the anchor was last moved `age` slots ago (no one has cranked the perps market since).
+    async fn launch_at_aged(&mut self, l: &Launch, anchor: u128, twap: u128, spot: u128, age: u64) {
         let slot = self.slot().await;
         let mut pm: PerpsMarket = zeroed(PerpsMarket::INIT_SPACE);
         pm.curve = l.curve;
         pm.band_anchor_q64 = anchor;
-        pm.band_anchor_slot = slot;
+        pm.band_anchor_slot = slot - age;
         self.ctx.set_account(&l.perps, &packed(&pm, PerpsMarket::INIT_SPACE, ringside_perps::ID));
         let mut c: Curve = zeroed(Curve::INIT_SPACE);
         c.virtual_sol = 1;
@@ -358,4 +363,73 @@ async fn a_close_requested_after_the_mark_left_range_but_before_anyone_observed_
     assert_eq!(a.status, Status::Forfeited);
     assert_eq!(a.forfeit_penalty_bps, test_params().forfeit_penalty_bps, "a late close pays the penalty");
     assert_eq!(a.claim_window_secs, test_params().claim_window_secs, "and gets the normal claim window");
+}
+
+/// A launch market with a position open and no clock running, in a state where the anchor can be made stale (slots well past one window).
+async fn open_launch_position(env: &mut Env) -> Launch {
+    env.warp(ringside_perps::TWAP_WINDOW_SLOTS + 50).await;
+    let l = env.init_launch_market().await;
+    env.request_launch_open(&l).await;
+    env.step(10).await;
+    env.launch_at(&l, A, A, A).await;
+    env.send(&[with(env.fill_ix(1), &[l.perps, l.curve])], &[]).await.unwrap();
+    env.step(1).await;
+    l
+}
+
+const STALE: u64 = ringside_perps::TWAP_WINDOW_SLOTS + 1;
+
+#[tokio::test]
+async fn a_stale_anchor_refuses_the_close_request() {
+    let mut env = setup().await;
+    let l = open_launch_position(&mut env).await;
+    let anchor = env.account(1).await.lo - 1;
+    env.launch_at_aged(&l, anchor, anchor, anchor * 9_500 / 10_000, STALE).await;
+    let o = env.owner.insecure_clone();
+    let ix = with(env.request_close_ix(1, o.pubkey()), &[l.perps]);
+    fails_with(env.send(&[ix], &[&o]).await, ZkError::StaleAnchor);
+    assert_eq!(env.account(1).await.status, Status::Open, "nothing was requested");
+}
+
+#[tokio::test]
+async fn crank_then_close_starts_the_clock_at_the_request_and_the_exit_is_late() {
+    let mut env = setup().await;
+    let l = open_launch_position(&mut env).await;
+    let anchor = env.account(1).await.lo - 1;
+    env.launch_at_aged(&l, anchor, anchor, anchor * 9_500 / 10_000, STALE).await;
+    // The crank (modelled as the anchor being rolled to the current window) and then the request.
+    env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
+    let o = env.owner.insecure_clone();
+    env.request_close_on(1, &o, &l).await;
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.out_of_range_since), (Status::PendingClose, a.request_slot));
+    env.step(1).await;
+    env.send(&[with(env.oor_ix(1), &[l.perps])], &[]).await.unwrap();
+    env.step(test_params().grace_slots).await;
+    env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
+    env.send(&[with(env.forfeit_ix(1, env.authority_usdc), &[l.perps])], &[]).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.forfeit_penalty_bps), (Status::Forfeited, test_params().forfeit_penalty_bps));
+}
+
+#[tokio::test]
+async fn requesting_while_the_anchor_is_stale_and_cranking_afterwards_no_longer_earns_the_waiver() {
+    let mut env = setup().await;
+    let l = open_launch_position(&mut env).await;
+    let anchor = env.account(1).await.lo - 1;
+    env.launch_at_aged(&l, anchor, anchor, anchor * 9_500 / 10_000, STALE).await;
+    let o = env.owner.insecure_clone();
+    let ix = with(env.request_close_ix(1, o.pubkey()), &[l.perps]);
+    fails_with(env.send(&[ix], &[&o]).await, ZkError::StaleAnchor);
+    // Someone cranks, and the position is observed out of range: the clock predates any request the owner can now make.
+    env.step(1).await;
+    env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
+    env.send(&[with(env.oor_ix(1), &[l.perps])], &[]).await.unwrap();
+    env.step(2).await;
+    env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
+    env.request_close_on(1, &o, &l).await;
+    env.step(test_params().grace_slots).await;
+    env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
+    env.send(&[with(env.forfeit_ix(1, env.authority_usdc), &[l.perps])], &[]).await.unwrap();
+    assert_eq!(env.account(1).await.forfeit_penalty_bps, test_params().forfeit_penalty_bps);
 }

@@ -1100,6 +1100,56 @@ async fn a_close_requested_after_expiry_on_a_stale_price_still_pays_the_penalty(
     assert_eq!((a.status, a.forfeit_penalty_bps, a.claim_window_secs), (Status::Forfeited, m.forfeit_penalty_bps, m.claim_window_secs));
 }
 
+/// A clock left running but gone stale (nobody observed for longer than the freshness bound) is restarted by the request, exactly as
+/// `mark_out_of_range` would: the close was asked for while the position was out of range, so the exit is late.
+#[tokio::test]
+async fn a_close_requested_over_a_gap_in_observation_is_late_and_pays_the_penalty() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    let lo = env.account(1).await.lo;
+    env.set_mark(lo - 1).await;
+    env.mark_oor(1).await.unwrap();
+    let s0 = env.account(1).await.out_of_range_since;
+    // Observation lapses for longer than max_mark_age_slots; the mark stays out of range.
+    env.at(s0 + 200, lo - 1).await;
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    let a = env.account(1).await;
+    assert!(a.out_of_range_since > s0 && a.out_of_range_since == a.request_slot, "the request restarted the clock");
+    env.warp(1).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.observe_until(since + 300, lo - 1).await;
+    env.forfeit(1).await.unwrap();
+    let (a, m) = (env.account(1).await, env.market().await);
+    assert_eq!((a.status, a.forfeit_penalty_bps, a.claim_window_secs), (Status::Forfeited, m.forfeit_penalty_bps, m.claim_window_secs));
+}
+
+/// The price came back into range unobserved and an honest closer asks to close then: the request resets the stale clock (as an
+/// observation would), so a later exit from range starts a new clock after the request and the closer gets the waiver.
+#[tokio::test]
+async fn a_close_requested_during_an_unobserved_return_to_range_gets_the_waiver() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    let lo = env.account(1).await.lo;
+    env.set_mark(lo - 1).await;
+    env.mark_oor(1).await.unwrap();
+    assert_ne!(env.account(1).await.out_of_range_since, 0);
+    env.warp(20).await;
+    env.set_mark(TEST_MARK_Q64).await; // back in range, unobserved
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    assert_eq!(env.account(1).await.out_of_range_since, 0, "the request saw it in range and reset the clock");
+    env.warp(20).await;
+    env.set_mark(lo - 1).await; // out of range again, after the request
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.observe_until(since + 300, lo - 1).await;
+    env.forfeit(1).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.forfeit_penalty_bps), (Status::Forfeited, 0));
+}
+
 #[tokio::test]
 async fn late_claim_penalty_is_bounded_by_the_payout() {
     let mut env = setup().await;

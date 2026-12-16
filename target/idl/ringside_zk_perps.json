@@ -1188,9 +1188,11 @@
       "name": "request_close",
       "docs": [
         "Owner only: asks to close. A keeper fills it after the fill delay at the then-current mark.",
-        "On a market priced from an account, pass that account (as for `mark_out_of_range`): if the position is already out of range and its",
-        "clock is not running, the request starts the clock, so asking to close does not make a late exit look like an early one.",
-        "A price that is only stale is skipped; any other price error fails the request."
+        "On a market priced from an account, pass that account (as for `mark_out_of_range`): the request updates the out-of-range clock exactly as",
+        "`mark_out_of_range` would (starts it, restarts it after a gap, resets it when back in range), so asking to close does not make a late",
+        "exit look like an early one. A price the source cannot give right now is skipped (stale; on Pyth also an unusable update in the pinned",
+        "feed account); any other price error fails the request. On a launch (`PerpsMarket`) market a stale anchor fails with `StaleAnchor`",
+        "instead: crank the perps market in the same transaction first."
       ],
       "discriminator": [
         82,
@@ -2095,6 +2097,11 @@
       "code": 6030,
       "name": "SpotOutsideBand",
       "msg": "the launch price has moved outside the band around the mark; the fill waits for the mark to catch up"
+    },
+    {
+      "code": 6031,
+      "name": "StaleAnchor",
+      "msg": "the launch anchor is stale: crank the perps market in the same transaction before asking to close"
     }
   ],
   "types": [

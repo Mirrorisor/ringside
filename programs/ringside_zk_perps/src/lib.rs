@@ -384,9 +384,11 @@ pub mod ringside_zk_perps {
     }
 
     /// Owner only: asks to close. A keeper fills it after the fill delay at the then-current mark.
-    /// On a market priced from an account, pass that account (as for `mark_out_of_range`): if the position is already out of range and its
-    /// clock is not running, the request starts the clock, so asking to close does not make a late exit look like an early one.
-    /// A price that is only stale is skipped; any other price error fails the request.
+    /// On a market priced from an account, pass that account (as for `mark_out_of_range`): the request updates the out-of-range clock exactly as
+    /// `mark_out_of_range` would (starts it, restarts it after a gap, resets it when back in range), so asking to close does not make a late
+    /// exit look like an early one. A price the source cannot give right now is skipped (stale; on Pyth also an unusable update in the pinned
+    /// feed account); any other price error fails the request. On a launch (`PerpsMarket`) market a stale anchor fails with `StaleAnchor`
+    /// instead: crank the perps market in the same transaction first.
     pub fn request_close(ctx: Context<RequestClose>) -> Result<()> {
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::Open, ZkError::WrongStatus);
@@ -394,11 +396,10 @@ pub mod ringside_zk_perps {
         let m = &ctx.accounts.market;
         match current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp) {
             Ok(Mark { q64: mark, slot: price_slot, .. }) => {
-                if a.out_of_range_since == 0 && a.out_of_range(mark, clock.unix_timestamp) {
-                    a.out_of_range_since = clock.slot.max(1);
-                    a.oor_price_slot = price_slot;
-                }
+                a.observe_range(mark, price_slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp)
             }
+            // On a launch market a stale anchor is the normal state between cranks, and the owner could time the request for it: refuse.
+            Err(e) if is_stale_mark(&e) && matches!(m.price_source, PriceSource::PerpsMarket(_)) => return err!(ZkError::StaleAnchor),
             Err(e) => {
                 if !no_usable_price(&e, m, ctx.remaining_accounts) {
                     return Err(e);
@@ -447,18 +448,7 @@ pub mod ringside_zk_perps {
         require!(a.status == Status::Open || a.status == Status::PendingClose, ZkError::WrongStatus);
         let m = &ctx.accounts.market;
         let Mark { q64: mark, slot: price_slot, .. } = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
-        if a.out_of_range(mark, clock.unix_timestamp) {
-            // 0 means "in range", so never store slot 0. A gap in observation (the position may have been
-            // back in range unseen) restarts the clock instead of continuing it.
-            let gap = price_slot.saturating_sub(a.oor_price_slot) > m.max_mark_age_slots;
-            if a.out_of_range_since == 0 || gap {
-                a.out_of_range_since = clock.slot.max(1);
-            }
-            a.oor_price_slot = price_slot;
-        } else {
-            a.out_of_range_since = 0;
-            a.oor_price_slot = 0;
-        }
+        a.observe_range(mark, price_slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp);
         Ok(())
     }
 

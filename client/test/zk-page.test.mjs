@@ -632,10 +632,12 @@ test("privacy meter: open positions against the market's minimum, counts only", 
 });
 
 // ---- Pyth-priced markets on the page ------------------------------------------------------------------------------------------------
-import { pagePriceSource, priceRemaining, marketPriceRemaining, priceAccounts as pagePriceAccounts, pageMark } from "../dist/zk/page/price.js";
+import { pagePriceSource, priceRemaining, marketPriceRemaining, closePriceAccess, perpsCrankIx, priceAccounts as pagePriceAccounts, pageMark } from "../dist/zk/page/price.js";
 import { pythFeedAccount as feedAccountOf, pythQ64 as q64Of, PYTH_RECEIVER as RECEIVER } from "../dist/zk/pythmark.js";
 import { priceUnavailableCodes, isPriceUnavailable } from "../dist/zk/page/errors.js";
 import { PublicKey as PK } from "@solana/web3.js";
+import { createHash } from "node:crypto";
+const PublicKey = PK;
 
 const PAGE_SOL_FEED = Buffer.from("ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d", "hex");
 /** A PriceUpdateV2 as the Pyth receiver lays it out: $150.00000000 with a 1% confidence interval by default. */
@@ -658,6 +660,29 @@ test("Pyth page: request_close takes the same price accounts as request_open and
   assert.deepEqual(marketPriceRemaining(pyMarket).map(String), priceRemaining(pagePriceSource(pyMarket)).map(String));
   assert.equal(marketPriceRemaining(pyMarket).length, 1);
   assert.deepEqual(marketPriceRemaining({ priceSource: { authority: {} } }), []);
+});
+
+test("launch market close: the request is passed the perps market and the perps crank goes in front of it", async () => {
+  const perpsProgram = PK.unique(); const perps = PK.unique(); const curve = PK.unique();
+  const data = new Uint8Array(400); data.set(curve.toBytes(), 40); // tier 0 at offset 104
+  const raw = { priceSource: { perpsMarket: [perps] } };
+  assert.deepEqual(marketPriceRemaining(raw).map(String), [perps.toBase58()]);
+  const got = await closePriceAccess(raw, perpsProgram, async (k) => (k.equals(perps) ? data : null));
+  assert.deepEqual(got.remaining.map(String), [perps.toBase58()]);
+  assert.equal(got.pre.length, 1);
+  const ix = got.pre[0];
+  assert.ok(ix.programId.equals(perpsProgram));
+  assert.deepEqual(ix.keys.map((k) => [k.pubkey.toBase58(), k.isWritable]), [
+    [PublicKey.findProgramAddressSync([Buffer.from("vault")], perpsProgram)[0].toBase58(), true], [perps.toBase58(), true], [curve.toBase58(), false],
+  ]);
+  assert.equal(Buffer.from(ix.data).toString("hex"), createHash("sha256").update("global:crank_funding").digest().subarray(0, 8).toString("hex"));
+  // Pyth and authority markets need no crank.
+  assert.deepEqual((await closePriceAccess(pyMarket, perpsProgram, async () => null)).pre, []);
+  assert.deepEqual((await closePriceAccess({ priceSource: { authority: {} } }, perpsProgram, async () => null)).remaining, []);
+  // A graduated launch market (tier 1+) needs pool accounts the page does not have: refused in words, not sent.
+  const grad = new Uint8Array(data); grad[104] = 1;
+  assert.throws(() => perpsCrankIx(perpsProgram, perps, grad), /pool/);
+  await assert.rejects(closePriceAccess(raw, perpsProgram, async () => null));
 });
 
 test("Pyth page: the source of a decoded market names the feed account; other markets keep their own mark and pass no account", () => {
