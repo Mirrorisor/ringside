@@ -1067,7 +1067,8 @@
     {
       "name": "put_keyring_envelope",
       "docs": [
-        "Owner only: replaces the envelope with the same kind and id, or adds one (six at most)."
+        "Owner only: replaces the envelope with the same kind and id, or adds one (six at most).",
+        "`expected_version` must be the version the client read."
       ],
       "discriminator": [
         138,
@@ -1115,6 +1116,10 @@
         }
       ],
       "args": [
+        {
+          "name": "expected_version",
+          "type": "u64"
+        },
         {
           "name": "envelope",
           "type": {
@@ -1473,7 +1478,8 @@
     {
       "name": "remove_keyring_envelope",
       "docs": [
-        "Owner only: removes the envelope with this kind and id. The last envelope cannot be removed."
+        "Owner only: removes the envelope with this kind and id. The last envelope cannot be removed.",
+        "`expected_version` must be the version the client read."
       ],
       "discriminator": [
         135,
@@ -1521,6 +1527,10 @@
         }
       ],
       "args": [
+        {
+          "name": "expected_version",
+          "type": "u64"
+        },
         {
           "name": "kind",
           "type": "u8"
