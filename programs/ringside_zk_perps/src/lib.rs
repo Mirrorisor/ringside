@@ -66,7 +66,8 @@ pub mod ringside_zk_perps {
         e.mark_seq = 0;
         e.marks = [MarkEntry::default(); MARK_RING_LEN];
         e.bump = ctx.bumps.ext;
-        e._reserved = [0u8; 63];
+        e.sweep_floor_reward = 0;
+        e._reserved = [0u8; 55];
         Ok(())
     }
 
@@ -482,11 +483,14 @@ pub mod ringside_zk_perps {
     /// devnet builds). One proposal at a time.
     pub fn propose_insurance_sweep(ctx: Context<AuthorityWithExt>, amount: u64) -> Result<()> {
         require!(amount > 0, ZkError::ZeroAmount);
+        let now = Clock::get()?.unix_timestamp;
         let ext = &mut ctx.accounts.ext;
-        require!(ext.sweep_amount == 0, ZkError::SweepPending);
-        let eta = Clock::get()?.unix_timestamp.checked_add(INSURANCE_SWEEP_DELAY_SECS).ok_or(ZkError::Overflow)?;
+        // An expired proposal (M2) no longer blocks a new one.
+        require!(ext.sweep_amount == 0 || sweep_expired(ext, now), ZkError::SweepPending);
+        let eta = now.checked_add(INSURANCE_SWEEP_DELAY_SECS).ok_or(ZkError::Overflow)?;
         ext.sweep_amount = amount;
         ext.sweep_eta = eta;
+        ext.sweep_floor_reward = ctx.accounts.market.keeper_reward;
         emit!(InsuranceSweepProposed { market: ext.market, amount, eta });
         Ok(())
     }
@@ -496,24 +500,30 @@ pub mod ringside_zk_perps {
         let ext = &mut ctx.accounts.ext;
         ext.sweep_amount = 0;
         ext.sweep_eta = 0;
+        ext.sweep_floor_reward = 0;
         Ok(())
     }
 
-    /// Authority only, once the delay is over and no insurance is lent to the reserve: moves `min(proposed, cap)` from insurance to LP
+    /// Authority only, once the delay is over (and before the proposal expires, `INSURANCE_SWEEP_WINDOW_SECS` after its eta) and no
+    /// insurance is lent to the reserve: moves `min(proposed, cap)` from insurance to LP
     /// capital, where the cap is half of the insurance above its floor (`max(50 keeper rewards, 1% of escrowed tiers)`).
     pub fn execute_insurance_sweep(ctx: Context<AuthorityWithExt>) -> Result<()> {
         let m = &mut ctx.accounts.market;
         let ext = &mut ctx.accounts.ext;
-        require!(ext.sweep_amount > 0 && Clock::get()?.unix_timestamp >= ext.sweep_eta, ZkError::SweepNotReady);
+        let now = Clock::get()?.unix_timestamp;
+        require!(ext.sweep_amount > 0 && now >= ext.sweep_eta, ZkError::SweepNotReady);
+        // M2: a proposal is executable for INSURANCE_SWEEP_WINDOW_SECS after its eta, then it expires (propose again).
+        require!(!sweep_expired(ext, now), ZkError::SweepExpired);
         // Insurance that is backing the reserve right now cannot leave: it has to be repaid first (`repay_insurance`).
         require!(ext.ins_lent == 0, ZkError::SweepNotReady);
-        let cap = sweep_cap(m);
+        let cap = sweep_cap(m, ext.sweep_floor_reward);
         require!(cap > 0, ZkError::SweepAboveCap);
         let x = ext.sweep_amount.min(cap);
         m.lp_capital = m.lp_capital.checked_add(x).ok_or(ZkError::Overflow)?;
         m.insurance -= x;
         ext.sweep_amount = 0;
         ext.sweep_eta = 0;
+        ext.sweep_floor_reward = 0;
         emit!(InsuranceSwept { market: ext.market, amount: x });
         Ok(())
     }
@@ -1396,7 +1406,7 @@ fn usable_token_account(ai: &AccountInfo, mint: &Pubkey, owner: &Pubkey) -> bool
 
 /// ZKP-04: pays `amount` out of the vault to the owner's token account if it can take it, and otherwise to the owner's claim token
 /// account (`["zkclaim", market, owner]`, authority = the market PDA), which is created on demand with `payer` paying the rent and is
-/// never closed. Nothing here can fail for a reason the owner controls. The claim account is outside the vault, so the vault identity
+/// never closed, but only when `owner_usdc` is the owner's associated token account (M4). Nothing here can fail for a reason the owner controls. The claim account is outside the vault, so the vault identity
 /// (`vault = lp + insurance + escrow`) is unchanged by where the refund lands.
 fn refund_to_owner_or_claim(a: &RefundAccounts, t: &RefundTerms, amount: u64) -> Result<()> {
     if amount == 0 {
@@ -1406,6 +1416,13 @@ fn refund_to_owner_or_claim(a: &RefundAccounts, t: &RefundTerms, amount: u64) ->
     let to = if usable_token_account(&a.owner_usdc, &t.usdc_mint, &t.owner) {
         a.owner_usdc.clone()
     } else {
+        // M4: the claim account is the fallback only for the owner's associated token account. Any other unusable account is refused,
+        // so the caller cannot steer a refund away from an owner whose token account works.
+        require_keys_eq!(
+            a.owner_usdc.key(),
+            anchor_spl::associated_token::get_associated_token_address(&t.owner, &t.usdc_mint),
+            ZkError::RefundAccountNotOwners
+        );
         if *a.claim.owner != token::ID {
             let claim_seeds: &[&[u8]] = &[ZK_CLAIM_SEED, t.market_key.as_ref(), t.owner.as_ref(), &[t.claim_bump]];
             let space = TokenAccount::LEN;

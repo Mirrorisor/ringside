@@ -5,10 +5,11 @@ mod zk_common;
 use zk_common::*;
 
 use anchor_lang::InstructionData;
+use solana_sdk::compute_budget::ComputeBudgetInstruction;
 use solana_sdk::signature::{Keypair, Signer};
 
 use ringside_zk_perps as zk;
-use zk::testing::TEST_MARK_Q64;
+use zk::testing::{test_params, TEST_MARKET_ID, TEST_MARK_Q64};
 use zk::{ZkError, MARK_RING_LEN};
 
 #[tokio::test]
@@ -26,7 +27,7 @@ async fn init_market_ext_creates_an_empty_ring_stamped_with_the_slot() {
     assert_eq!(e.init_slot, slot);
     assert_eq!((e.mark_seq, e.ins_lent, e.sweep_amount, e.sweep_eta), (0, 0, 0, 0));
     assert!(e.marks.iter().all(|m| m.slot == 0 && m.q64 == 0));
-    assert_eq!(e._reserved, [0u8; 63]);
+    assert_eq!((e.sweep_floor_reward, e._reserved), (0, [0u8; 55]));
     let acc = env.ctx.banks_client.get_account(env.ext_key()).await.unwrap().unwrap();
     assert_eq!(acc.data.len(), 8 + 1672);
     assert_eq!(acc.owner, zk::ID);
@@ -130,4 +131,64 @@ async fn the_ring_keeps_the_last_sixty_four_postings() {
         }
     }
     assert_eq!(e.last_mark().map(|x| x.slot), Some(posted.last().unwrap().0));
+}
+
+// M6: every instruction that takes the market extension refuses another market's.
+#[tokio::test]
+async fn another_markets_ext_account_is_refused() {
+    let mut env = setup().await;
+    env.open_for_refresh().await; // market TEST_MARKET_ID with account 1 open
+    // A second market (same authority) with its own extension.
+    let a = env.authority.insecure_clone();
+    let (m1, v1) = (env.market, env.vault);
+    let id2 = TEST_MARKET_ID + 1;
+    env.market = solana_sdk::pubkey::Pubkey::find_program_address(&[b"zkmarket", &id2.to_le_bytes()], &zk::ID).0;
+    env.vault = solana_sdk::pubkey::Pubkey::find_program_address(&[b"zkvault", env.market.as_ref()], &zk::ID).0;
+    let ix = env.init_ix_with(id2, test_params(), a.pubkey(), a.pubkey());
+    let ext = env.init_ext_ix();
+    env.send(&[ix, ext], &[&a]).await.unwrap();
+    let other = env.ext_key();
+    (env.market, env.vault) = (m1, v1);
+    let own = env.ext_key();
+    assert_ne!(own, other);
+
+    let swap = |mut ix: solana_sdk::instruction::Instruction| {
+        for m in ix.accounts.iter_mut().filter(|m| m.pubkey == own) {
+            m.pubkey = other;
+        }
+        ix
+    };
+    let refused = |e: solana_program_test::BanksClientError| {
+        let c = custom_err(e);
+        // ConstraintHasOne (2001) or ConstraintSeeds (2006): either way the account is not this market's.
+        assert!(c == 2001 || c == 2006, "unexpected error {c}");
+    };
+    let lo = env.account(1).await.lo;
+    let ix = swap(env.authority_ix(a.pubkey(), zk::instruction::SetMark { mark_q64: lo - 1 }.data()));
+    refused(env.send(&[ix], &[&a]).await.unwrap_err());
+    let ix = swap(env.authority_ix(a.pubkey(), zk::instruction::ProposeInsuranceSweep { amount: 1 }.data()));
+    refused(env.send(&[ix], &[&a]).await.unwrap_err());
+    let ix = swap(env.observe_in_range_ix(1));
+    refused(env.send(&[ix], &[]).await.unwrap_err());
+    let ix = swap(env.forfeit_ix(1, env.authority_usdc));
+    refused(env.send(&[ix], &[]).await.unwrap_err());
+    let ix = swap(env.fill_ix(1));
+    refused(env.send(&[ix], &[]).await.unwrap_err());
+    let ix = swap(env.resolve_stuck_ix(1, a.pubkey()));
+    refused(env.send(&[ix], &[&a]).await.unwrap_err());
+    let o = env.owner.insecure_clone();
+    let ix = swap(env.request_ix(2, &open_fixture("open_long_ok"), TIER));
+    refused(env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await.unwrap_err());
+    let ix = swap(env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: test_params() }.data()));
+    refused(env.send(&[ix], &[&a]).await.unwrap_err());
+    let ix = swap(env.withdraw_ix(1));
+    refused(env.send(&[ix], &[&a]).await.unwrap_err());
+    let ix = swap(env.authority_ix(a.pubkey(), zk::instruction::CancelInsuranceSweep {}.data()));
+    refused(env.send(&[ix], &[&a]).await.unwrap_err());
+    let ix = swap(env.authority_ix(a.pubkey(), zk::instruction::ExecuteInsuranceSweep {}.data()));
+    refused(env.send(&[ix], &[&a]).await.unwrap_err());
+    let ix = swap(env.repay_insurance_ix());
+    refused(env.send(&[ix], &[]).await.unwrap_err());
+    // With its own extension the same set_mark goes through.
+    env.set_mark(TEST_MARK_Q64 + 1).await;
 }

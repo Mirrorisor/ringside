@@ -184,8 +184,11 @@ pub struct ZkMarketExt {
     pub mark_seq: u64,
     pub marks: [MarkEntry; MARK_RING_LEN],
     pub bump: u8,
+    /// The keeper reward when the pending sweep was proposed; its floor counts at least this reward (M3). 0 on extensions created
+    /// before this field (taken from `_reserved`, which was zero).
+    pub sweep_floor_reward: u64,
     /// Zeroed; room for later fields without a resize.
-    pub _reserved: [u8; 63],
+    pub _reserved: [u8; 55],
 }
 
 impl ZkMarketExt {
@@ -401,6 +404,10 @@ pub enum ZkError {
     OpenNotStuck,
     #[msg("the price given does not show the position back in range after its clock started")]
     NotInRange,
+    #[msg("the pending insurance sweep was not executed in time and has expired")]
+    SweepExpired,
+    #[msg("a refund goes to the owner's token account, or to their claim account only when their associated token account cannot take it")]
+    RefundAccountNotOwners,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -1456,7 +1463,7 @@ mod tests {
     fn zk_market_ext_layout() {
         assert_eq!(MarkEntry::INIT_SPACE, 24);
         // market 32 + init_slot 8 + ins_lent 8 + sweep_amount 8 + sweep_eta 8 + mark_seq 8 + 64 x 24 + bump 1 + reserved 63
-        assert_eq!(ZkMarketExt::INIT_SPACE, 32 + 8 + 8 + 8 + 8 + 8 + MARK_RING_LEN * 24 + 1 + 63);
+        assert_eq!(ZkMarketExt::INIT_SPACE, 32 + 8 + 8 + 8 + 8 + 8 + MARK_RING_LEN * 24 + 1 + 8 + 55);
         assert_eq!(ZkMarketExt::INIT_SPACE, 1672);
     }
 

@@ -522,25 +522,31 @@ async fn open_proof_cannot_be_replayed_onto_another_account_or_twice() {
 }
 
 #[tokio::test]
-async fn fill_refund_goes_only_to_the_owners_token_account() {
+async fn a_filler_cannot_route_a_refund_to_the_claim_account() {
     let mut env = setup().await;
     env.ready().await;
     let f = open_fixture("open_long_ok");
     env.request(1, &f, TIER).await.unwrap();
     env.warp(10).await;
     env.set_mark(TEST_MARK_Q64 / 100 * 102).await;
-    // A keeper naming a token account of their own for the refund gets nothing (ZKP-04: it used to fail, now the refund goes to the
-    // owner's claim account instead): the money can only reach the owner.
+    // M4: a filler naming any account other than the owner's (here a token account of someone else, then nothing at all) used to
+    // send the refund to the owner's claim account. It is refused; the claim account is only for an unusable associated token account.
     let thief = Pubkey::new_unique();
     env.ctx.set_account(&thief, &packed_token(Pubkey::new_unique(), 0).into());
-    let mut ix = env.fill_ix(1);
-    env.redirect_owner_usdc(&mut ix, thief);
-    env.send(&[ix], &[]).await.unwrap();
+    for to in [thief, Pubkey::new_unique()] {
+        let mut ix = env.fill_ix(1);
+        env.redirect_owner_usdc(&mut ix, to);
+        let e = env.send(&[ix], &[]).await.unwrap_err();
+        assert_eq!(custom_err(e), code(ZkError::RefundAccountNotOwners));
+    }
+    assert_eq!(env.account(1).await.status, Status::PendingOpen);
+    assert_eq!(env.token_balance(thief).await, 0);
+    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, None, "no claim account was made");
+    // With the owner's account the refund lands there.
+    env.fill(1).await.unwrap();
     let a = env.account(1).await;
     assert_eq!(a.status, Status::Done);
-    assert_eq!(env.token_balance(thief).await, 0);
-    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC, "the owner's own account is untouched");
-    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(a.collateral + a.open_fee_paid));
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC, "the whole tier, back in the owner's own account");
 }
 
 #[tokio::test]
@@ -569,12 +575,13 @@ async fn fill_refund_without_the_owners_token_account_goes_to_the_claim_account(
     env.request(1, &f, TIER).await.unwrap();
     env.warp(10).await;
     env.set_mark(TEST_MARK_Q64 / 100 * 102).await;
-    let mut ix = env.fill_ix(1);
-    env.redirect_owner_usdc(&mut ix, Pubkey::new_unique());
-    env.send(&[ix], &[]).await.unwrap();
+    // The owner closed their associated token account (same lamports, no longer a token account).
+    let key = env.owner_usdc;
+    let lamports = env.ctx.banks_client.get_account(key).await.unwrap().unwrap().lamports;
+    env.ctx.set_account(&key, &solana_sdk::account::Account { lamports, owner: solana_sdk::system_program::ID, ..Default::default() }.into());
+    env.fill(1).await.unwrap();
     let a = env.account(1).await;
     assert_eq!(a.status, Status::Done);
-    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC);
     assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(a.collateral + a.open_fee_paid));
 }
 

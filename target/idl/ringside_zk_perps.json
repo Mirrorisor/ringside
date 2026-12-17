@@ -311,7 +311,8 @@
     {
       "name": "execute_insurance_sweep",
       "docs": [
-        "Authority only, once the delay is over and no insurance is lent to the reserve: moves `min(proposed, cap)` from insurance to LP",
+        "Authority only, once the delay is over (and before the proposal expires, `INSURANCE_SWEEP_WINDOW_SECS` after its eta) and no",
+        "insurance is lent to the reserve: moves `min(proposed, cap)` from insurance to LP",
         "capital, where the cap is half of the insurance above its floor (`max(50 keeper rewards, 1% of escrowed tiers)`)."
       ],
       "discriminator": [
@@ -3724,6 +3725,16 @@
       "code": 6049,
       "name": "NotInRange",
       "msg": "the price given does not show the position back in range after its clock started"
+    },
+    {
+      "code": 6050,
+      "name": "SweepExpired",
+      "msg": "the pending insurance sweep was not executed in time and has expired"
+    },
+    {
+      "code": 6051,
+      "name": "RefundAccountNotOwners",
+      "msg": "a refund goes to the owner's token account, or to their claim account only when their associated token account cannot take it"
     }
   ],
   "types": [
@@ -4606,6 +4617,14 @@
             "type": "u8"
           },
           {
+            "name": "sweep_floor_reward",
+            "docs": [
+              "The keeper reward when the pending sweep was proposed; its floor counts at least this reward (M3). 0 on extensions created",
+              "before this field (taken from `_reserved`, which was zero)."
+            ],
+            "type": "u64"
+          },
+          {
             "name": "_reserved",
             "docs": [
               "Zeroed; room for later fields without a resize."
@@ -4613,7 +4632,7 @@
             "type": {
               "array": [
                 "u8",
-                63
+                55
               ]
             }
           }

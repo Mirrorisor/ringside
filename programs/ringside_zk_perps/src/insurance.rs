@@ -17,6 +17,22 @@ pub const INSURANCE_SWEEP_DELAY_SECS: i64 = sweep_delay_secs(cfg!(feature = "dev
 #[cfg(not(feature = "devnet"))]
 const _: () = assert!(INSURANCE_SWEEP_DELAY_SECS == 604_800);
 
+/// How long a sweep stays executable after its eta (M2): a proposal nobody executed in time expires and a new one has to be made,
+/// with a new delay. 1 day; 1 hour in devnet builds.
+pub const fn sweep_window_secs(devnet: bool) -> i64 {
+    if devnet {
+        3_600
+    } else {
+        86_400
+    }
+}
+pub const INSURANCE_SWEEP_WINDOW_SECS: i64 = sweep_window_secs(cfg!(feature = "devnet"));
+
+/// Whether the pending sweep (if any) has passed its execution window.
+pub fn sweep_expired(ext: &ZkMarketExt, now: i64) -> bool {
+    ext.sweep_amount > 0 && now > ext.sweep_eta.saturating_add(INSURANCE_SWEEP_WINDOW_SECS)
+}
+
 /// A sweep moves at most this share of the insurance above the floor.
 pub const INSURANCE_SWEEP_MAX_BPS: u128 = 5_000;
 /// The floor insurance keeps: at least this many keeper rewards...
@@ -26,14 +42,17 @@ pub const INSURANCE_FLOOR_TIER_BPS: u128 = 100;
 /// A reserve top-up leaves this many keeper rewards in insurance.
 pub const INSURANCE_TOPUP_KEEP_REWARDS: u64 = 10;
 
-/// The insurance a sweep must leave: `max(50 keeper rewards, 1% of the escrowed tiers)`.
-pub fn insurance_floor(m: &ZkMarket) -> u128 {
-    (INSURANCE_FLOOR_REWARDS * m.keeper_reward as u128).max(m.liable_tier_total * INSURANCE_FLOOR_TIER_BPS / 10_000)
+/// The insurance a sweep must leave: `max(50 keeper rewards, 1% of the escrowed tiers)`. The keeper reward counted is the larger of
+/// the current one and `reward_floor`, the reward when the sweep was proposed (M3): lowering the reward lowers the floor only for
+/// sweeps proposed afterwards, so never sooner than one sweep delay.
+pub fn insurance_floor(m: &ZkMarket, reward_floor: u64) -> u128 {
+    let reward = m.keeper_reward.max(reward_floor) as u128;
+    (INSURANCE_FLOOR_REWARDS * reward).max(m.liable_tier_total * INSURANCE_FLOOR_TIER_BPS / 10_000)
 }
 
 /// The most one sweep can move now: half of the insurance above the floor.
-pub fn sweep_cap(m: &ZkMarket) -> u64 {
-    let excess = (m.insurance as u128).saturating_sub(insurance_floor(m));
+pub fn sweep_cap(m: &ZkMarket, reward_floor: u64) -> u64 {
+    let excess = (m.insurance as u128).saturating_sub(insurance_floor(m, reward_floor));
     (excess * INSURANCE_SWEEP_MAX_BPS / 10_000) as u64
 }
 
@@ -111,18 +130,35 @@ mod tests {
     #[test]
     fn floor_is_the_larger_of_fifty_rewards_and_one_percent_of_tiers() {
         // 50 rewards = 50 USDC; 1% of 10,000 USDC of tiers = 100 USDC.
-        assert_eq!(insurance_floor(&market(0, 0, 0, 1_000_000_000, 1_000_000)), 50_000_000);
-        assert_eq!(insurance_floor(&market(0, 0, 0, 10_000_000_000, 1_000_000)), 100_000_000);
-        assert_eq!(insurance_floor(&market(0, 0, 0, 0, 1_000_000)), 50_000_000);
+        assert_eq!(insurance_floor(&market(0, 0, 0, 1_000_000_000, 1_000_000), 0), 50_000_000);
+        assert_eq!(insurance_floor(&market(0, 0, 0, 10_000_000_000, 1_000_000), 0), 100_000_000);
+        assert_eq!(insurance_floor(&market(0, 0, 0, 0, 1_000_000), 0), 50_000_000);
+    }
+
+    #[test]
+    fn sweep_floor_keeps_the_reward_from_the_proposal() {
+        // Reward lowered to 0 after the proposal: the floor still counts the proposal's reward.
+        let m = market(0, 250_000_000, 0, 0, 0);
+        assert_eq!(insurance_floor(&m, 1_000_000), 50_000_000);
+        assert_eq!(sweep_cap(&m, 1_000_000), 100_000_000);
+        assert_eq!(sweep_cap(&m, 0), 125_000_000, "a sweep proposed after the change uses the new reward");
+        // A higher current reward wins.
+        assert_eq!(insurance_floor(&market(0, 0, 0, 0, 2_000_000), 1_000_000), 100_000_000);
+    }
+
+    #[test]
+    fn sweep_window_is_one_day_off_devnet_and_one_hour_on_it() {
+        assert_eq!(sweep_window_secs(false), 86_400);
+        assert_eq!(sweep_window_secs(true), 3_600);
     }
 
     #[test]
     fn sweep_cap_is_half_the_excess_over_the_floor() {
         let m = market(0, 250_000_000, 0, 0, 1_000_000); // floor 50 USDC, excess 200
-        assert_eq!(sweep_cap(&m), 100_000_000);
-        assert_eq!(sweep_cap(&market(0, 50_000_000, 0, 0, 1_000_000)), 0, "at the floor");
-        assert_eq!(sweep_cap(&market(0, 10_000_000, 0, 0, 1_000_000)), 0, "below the floor");
-        assert_eq!(sweep_cap(&market(0, 51_000_001, 0, 0, 1_000_000)), 500_000, "rounds down");
+        assert_eq!(sweep_cap(&m, 0), 100_000_000);
+        assert_eq!(sweep_cap(&market(0, 50_000_000, 0, 0, 1_000_000), 0), 0, "at the floor");
+        assert_eq!(sweep_cap(&market(0, 10_000_000, 0, 0, 1_000_000), 0), 0, "below the floor");
+        assert_eq!(sweep_cap(&market(0, 51_000_001, 0, 0, 1_000_000), 0), 500_000, "rounds down");
     }
 
     #[test]
