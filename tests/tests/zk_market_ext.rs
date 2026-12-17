@@ -5,6 +5,7 @@ mod zk_common;
 use zk_common::*;
 
 use anchor_lang::InstructionData;
+use solana_sdk::compute_budget::ComputeBudgetInstruction;
 use solana_sdk::signature::{Keypair, Signer};
 
 use ringside_zk_perps as zk;
@@ -175,6 +176,19 @@ async fn another_markets_ext_account_is_refused() {
     refused(env.send(&[ix], &[]).await.unwrap_err());
     let ix = swap(env.resolve_stuck_ix(1, a.pubkey()));
     refused(env.send(&[ix], &[&a]).await.unwrap_err());
+    let o = env.owner.insecure_clone();
+    let ix = swap(env.request_ix(2, &open_fixture("open_long_ok"), TIER));
+    refused(env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await.unwrap_err());
+    let ix = swap(env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: test_params() }.data()));
+    refused(env.send(&[ix], &[&a]).await.unwrap_err());
+    let ix = swap(env.withdraw_ix(1));
+    refused(env.send(&[ix], &[&a]).await.unwrap_err());
+    let ix = swap(env.authority_ix(a.pubkey(), zk::instruction::CancelInsuranceSweep {}.data()));
+    refused(env.send(&[ix], &[&a]).await.unwrap_err());
+    let ix = swap(env.authority_ix(a.pubkey(), zk::instruction::ExecuteInsuranceSweep {}.data()));
+    refused(env.send(&[ix], &[&a]).await.unwrap_err());
+    let ix = swap(env.repay_insurance_ix());
+    refused(env.send(&[ix], &[]).await.unwrap_err());
     // With its own extension the same set_mark goes through.
     env.set_mark(TEST_MARK_Q64 + 1).await;
 }
