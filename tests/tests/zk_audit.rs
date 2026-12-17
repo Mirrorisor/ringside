@@ -222,7 +222,7 @@ async fn m2b_mark_out_of_range_accepts_pending_close() {
 // =====================================================================================
 
 #[tokio::test]
-async fn m3_pending_open_expires_and_late_fill_costs_the_open_fee() {
+async fn m3_pending_open_expires_and_late_fill_cannot_open_at_a_later_mark() {
     let mut env = setup().await;
     env.ready().await;
     let f = open_fixture("open_long_ok");
@@ -235,9 +235,11 @@ async fn m3_pending_open_expires_and_late_fill_costs_the_open_fee() {
     env.at(s + 10, TEST_MARK_Q64 * 10_050 / 10_000).await;
     env.fill(1).await.unwrap();
     let a = env.account(1).await;
+    // OC-07: the fill price is the first mark after the request (2x, posted after the window), so the outcome was fixed before the owner
+    // looked: a refund, whoever calls and whenever. The refund carries the open fee, and no position opens at the later mark.
     assert_eq!(a.status, Status::Done, "SAFE: no position opened after the window");
-    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC - USDC, "collateral back, fee kept");
-    assert_eq!(env.market().await.insurance, USDC);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC, "the whole tier back: the outcome left no choice");
+    assert_eq!(env.market().await.insurance, 0);
 }
 
 // =====================================================================================

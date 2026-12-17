@@ -70,10 +70,21 @@ export async function fillOpenIx(program: ZkProgram, p: Acct & { filler: PublicK
   const c = ctx(program, p);
   return [await program.methods.fillOpen()
     .accountsPartial({
-      filler: p.filler, market: c.market, account: c.account, vault: c.vault, usdcMint: p.usdcMint, ownerUsdc: p.ownerUsdc,
-      claim: claimPda(program.programId, c.market, p.owner), tokenProgram: TOKEN_PROGRAM_ID,
+      filler: p.filler, market: c.market, account: c.account, vault: c.vault, ext: marketExtPda(program.programId, c.market), usdcMint: p.usdcMint,
+      ownerUsdc: p.ownerUsdc, claim: claimPda(program.programId, c.market, p.owner), tokenProgram: TOKEN_PROGRAM_ID,
     })
     .remainingAccounts(rest(p.remaining)).instruction()];
+}
+
+/** Authority only (OC-07 backstop): refunds a pending open in full once STUCK_OPEN_SLOTS have passed after its open window. */
+export async function resolveStuckOpenIx(program: ZkProgram, p: Acct & { authority: PublicKey; usdcMint: PublicKey; ownerUsdc: PublicKey }): Promise<TransactionInstruction[]> {
+  const c = ctx(program, p);
+  return [await program.methods.resolveStuckOpen()
+    .accountsPartial({
+      authority: p.authority, market: c.market, account: c.account, vault: c.vault, ext: marketExtPda(program.programId, c.market), usdcMint: p.usdcMint,
+      ownerUsdc: p.ownerUsdc, claim: claimPda(program.programId, c.market, p.owner), tokenProgram: TOKEN_PROGRAM_ID,
+    })
+    .instruction()];
 }
 
 /** Owner only: withdraws the whole claim balance (refunds their own token account could not take) to `dest`, a token account of the market's mint they own. */

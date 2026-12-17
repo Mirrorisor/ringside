@@ -62,7 +62,8 @@ async fn zkp04b_dead_request_without_owner_token_account_stays_liable_forever() 
     let insurance0 = env.market().await.insurance;
     let owner_usdc = env.owner_usdc;
     env.drop_token_account(owner_usdc).await;
-    // Past the open window and the stale deadline: every fill refunds, and now one can.
+    // Past the open window and the stale deadline. The only mark after the request comes after the window, so the fill price is a
+    // refund (OC-07), and now one can be paid.
     env.warp(10 + test_params().open_window_slots + 4 * test_params().max_mark_age_slots + 10).await;
     env.set_mark(A).await;
     env.fill(1).await.expect("a dead request ends even though the owner has no token account");
@@ -71,7 +72,8 @@ async fn zkp04b_dead_request_without_owner_token_account_stays_liable_forever() 
     let m = env.market().await;
     assert_eq!(m.liable_payout_total, liable - (a.collateral as u128 + a.open_fee_paid as u128) * a.max_payout_mult as u128, "no longer liable");
     assert_eq!((m.liable_accounts, m.liable_tier_total), (0, 0));
-    // Under today's expiry rule (T3 replaces it) the open fee of an expired request goes to insurance; the collateral is the refund.
-    assert_eq!(m.insurance, insurance0 + a.open_fee_paid);
-    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(a.collateral));
+    // OC-07: a refund returns the open fee too, so the claim is the full tier and insurance is unchanged.
+    assert_eq!(m.insurance, insurance0);
+    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(a.collateral + a.open_fee_paid));
+    assert_eq!(a.close_mark_q64, 0);
 }

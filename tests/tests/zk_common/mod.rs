@@ -394,6 +394,7 @@ impl Env {
                 market: self.market,
                 account: self.account_key(id),
                 vault: self.vault,
+                ext: self.ext_key(),
                 usdc_mint: mint_key(),
                 owner_usdc: self.owner_usdc,
                 claim: self.claim_key(&self.owner.pubkey()),
@@ -451,6 +452,27 @@ impl Env {
             }
             .to_account_metas(None),
             data: zk::instruction::WithdrawClaim {}.data(),
+        }
+    }
+
+    /// `resolve_stuck_open` signed by `signer` (the market authority, or someone else to test the refusal).
+    pub fn resolve_stuck_ix(&self, id: u64, signer: Pubkey) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::ResolveStuckOpen {
+                authority: signer,
+                market: self.market,
+                account: self.account_key(id),
+                vault: self.vault,
+                ext: self.ext_key(),
+                usdc_mint: mint_key(),
+                owner_usdc: self.owner_usdc,
+                claim: self.claim_key(&self.owner.pubkey()),
+                token_program: spl_token::ID,
+                system_program: system_program::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::ResolveStuckOpen {}.data(),
         }
     }
 
