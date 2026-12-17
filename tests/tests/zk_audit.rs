@@ -247,7 +247,7 @@ async fn m3_pending_open_expires_and_late_fill_cannot_open_at_a_later_mark() {
 // =====================================================================================
 
 #[tokio::test]
-async fn doc_l1_known_limitation_position_back_in_range_inside_the_grace_is_still_forfeited() {
+async fn l1_position_back_in_range_inside_the_grace_is_no_longer_forfeited() {
     let mut env = setup().await;
     let since = env.open_and_out_of_range().await;
     let a = env.account(1).await;
@@ -259,8 +259,10 @@ async fn doc_l1_known_limitation_position_back_in_range_inside_the_grace_is_stil
     env.mark_oor(1).await.unwrap();
     assert_eq!(env.account(1).await.out_of_range_since, since, "clock not restarted");
     env.observe_until(since + 300, a.lo - 1).await;
+    // ZKP-05: the in-range marks are in the mark ring, so the forfeit resets the clock instead.
     env.forfeit(1).await.unwrap();
-    assert_eq!(env.account(1).await.status, Status::Forfeited, "documented: only ~160 of the 300 grace slots were out of range");
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.out_of_range_since), (Status::Open, 0), "SAFE: only ~160 of the 300 grace slots were out of range");
 }
 
 // =====================================================================================

@@ -674,6 +674,20 @@ impl Env {
         self.send(&[ix], &[]).await
     }
 
+    /// `observe_in_range` for account `id` (ZKP-05); Pyth callers push the update account onto it.
+    pub fn observe_in_range_ix(&self, id: u64) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::ObserveInRange { market: self.market, account: self.account_key(id), ext: self.ext_key() }.to_account_metas(None),
+            data: zk::instruction::ObserveInRange {}.data(),
+        }
+    }
+
+    pub async fn observe_in_range(&mut self, id: u64) -> Result<(), BanksClientError> {
+        let ix = self.observe_in_range_ix(id);
+        self.send(&[ix], &[]).await
+    }
+
     pub fn forfeit_ix(&self, id: u64, keeper_usdc: Pubkey) -> Instruction {
         Instruction {
             program_id: zk::ID,
@@ -681,6 +695,7 @@ impl Env {
                 market: self.market,
                 account: self.account_key(id),
                 vault: self.vault,
+                ext: self.ext_key(),
                 keeper_usdc,
                 token_program: spl_token::ID,
             }

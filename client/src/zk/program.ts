@@ -157,10 +157,19 @@ export async function markOutOfRangeIx(program: ZkProgram, p: Acct): Promise<Tra
     .remainingAccounts(rest(p.remaining)).instruction()];
 }
 
+/** Permissionless (ZKP-05): resets a running grace clock with evidence the position was back in range. Authority markets read the
+ *  mark ring; Pyth markets pass one receiver-owned update for the feed in `remaining`, published after the clock started. */
+export async function observeInRangeIx(program: ZkProgram, p: Acct): Promise<TransactionInstruction[]> {
+  const c = ctx(program, p);
+  return [await program.methods.observeInRange()
+    .accountsPartial({ market: c.market, account: c.account, ext: marketExtPda(program.programId, c.market) })
+    .remainingAccounts(rest(p.remaining)).instruction()];
+}
+
 export async function forfeitIx(program: ZkProgram, p: Acct & { keeperUsdc: PublicKey }): Promise<TransactionInstruction[]> {
   const c = ctx(program, p);
   return [await program.methods.forfeit()
-    .accountsPartial({ market: c.market, account: c.account, vault: c.vault, keeperUsdc: p.keeperUsdc, tokenProgram: TOKEN_PROGRAM_ID })
+    .accountsPartial({ market: c.market, account: c.account, vault: c.vault, ext: marketExtPda(program.programId, c.market), keeperUsdc: p.keeperUsdc, tokenProgram: TOKEN_PROGRAM_ID })
     .remainingAccounts(rest(p.remaining)).instruction()];
 }
 

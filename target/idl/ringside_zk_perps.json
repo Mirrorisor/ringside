@@ -774,6 +774,33 @@
           }
         },
         {
+          "name": "ext",
+          "docs": [
+            "The market's extension: on an Authority market the mark ring `forfeit` checks the grace window against (ZKP-05)."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  107,
+                  116,
+                  101,
+                  120,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
           "name": "keeper_usdc",
           "docs": [
             "The keeper's reward wallet (any token account of the market's mint except the vault itself, which",
@@ -1414,6 +1441,116 @@
                 "kind": "account",
                 "path": "account.account_id",
                 "account": "ZkAccount"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "observe_in_range",
+      "docs": [
+        "Permissionless (ZKP-05): stops a running grace clock on proof that the position was back in range after the clock started.",
+        "- Pyth: `rem[0]` is any Pyth receiver account holding a Full-verified update of the feed, published after the clock's start",
+        "(`oor_since_src`), no later than now + 5 s and no later than the range expiry, with a usable price inside `[lo, hi]`. Anyone can",
+        "post such an update from Pyth's history, so defenders (keeper, watchtower, page) can answer a selective observation.",
+        "- Authority: a mark-ring entry posted at or after `out_of_range_since` inside `[lo, hi]` (no remaining accounts), by the same rule",
+        "`forfeit` applies.",
+        "A clock started before this release (`oor_since_src == 0`) cannot be disproved until it restarts. It never starts a clock."
+      ],
+      "discriminator": [
+        33,
+        197,
+        206,
+        220,
+        102,
+        73,
+        103,
+        209
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        },
+        {
+          "name": "ext",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  107,
+                  116,
+                  101,
+                  120,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
               }
             ]
           }
@@ -3582,6 +3719,11 @@
       "code": 6048,
       "name": "OpenNotStuck",
       "msg": "the open request is not stuck long enough for the authority to refund it"
+    },
+    {
+      "code": 6049,
+      "name": "NotInRange",
+      "msg": "the price given does not show the position back in range after its clock started"
     }
   ],
   "types": [
