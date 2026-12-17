@@ -7,12 +7,45 @@
 mod zk_common;
 use zk_common::*;
 
+use ringside_perps::pyth;
 use solana_sdk::{
-    compute_budget::ComputeBudgetInstruction, instruction::Instruction, signature::Keypair, signature::Signer, transaction::Transaction,
+    account::{Account, AccountSharedData},
+    compute_budget::ComputeBudgetInstruction,
+    instruction::{AccountMeta, Instruction},
+    pubkey::Pubkey,
+    signature::Keypair,
+    signature::Signer,
+    transaction::Transaction,
 };
 use ringside_zk_perps as zk;
-use zk::testing::{test_params, TEST_MARK_Q64};
-use zk::Status;
+use zk::testing::{test_params, TEST_MARKET_ID, TEST_MARK_Q64};
+use zk::{PriceSource, Status, MARK_RING_LEN};
+
+const FEED: [u8; 32] = [0xe6; 32];
+const T0: i64 = 1_800_000_000;
+
+/// A Full-verified PriceUpdateV2 for `FEED` at `price` (8 decimals), published at `publish` after an update at `prev`, posted at `slot`.
+fn pyth_update(price: i64, publish: i64, prev: i64, slot: u64) -> Vec<u8> {
+    let mut d = pyth::PRICE_UPDATE_V2_DISC.to_vec();
+    d.extend([0u8; 32]);
+    d.push(1);
+    d.extend(FEED);
+    d.extend(price.to_le_bytes());
+    d.extend(100_000u64.to_le_bytes());
+    d.extend((-8i32).to_le_bytes());
+    d.extend(publish.to_le_bytes());
+    d.extend(prev.to_le_bytes());
+    d.extend(price.to_le_bytes());
+    d.extend(100_000u64.to_le_bytes());
+    d.extend(slot.to_le_bytes());
+    d
+}
+
+async fn inject(env: &mut Env, key: Pubkey, price: i64, publish: i64, prev: i64) {
+    let slot = env.slot().await;
+    let acc = Account { lamports: 10_000_000, data: pyth_update(price, publish, prev, slot), owner: pyth::RECEIVER, executable: false, rent_epoch: u64::MAX };
+    env.ctx.set_account(&key, &AccountSharedData::from(acc));
+}
 
 const PROOF_BUDGET: u64 = 400_000;
 const DEFAULT_BUDGET: u64 = 200_000;
@@ -85,10 +118,13 @@ async fn sbf_forfeit_and_observe_scan_the_ring_within_the_default_budget() {
     let mut env = setup_sbf().await;
     let since = env.open_and_out_of_range().await;
     let lo = env.account(1).await.lo;
-    // Fill most of the ring with out-of-range marks during grace, observed often enough for the gap rule.
-    let n = 40u64;
+    // Worst case: every one of the ring's entries is an out-of-range mark posted since the clock started (the first at `since`, the
+    // last at the end of grace), observed often enough for the gap rule, so both scans read the whole ring.
+    let n = MARK_RING_LEN as u64 - 2;
+    let step = test_params().grace_slots / (n + 1);
+    assert!(step >= 1);
     for i in 1..=n {
-        env.at(since + 7 * i, lo - 1).await;
+        env.at(since + step * i, lo - 1).await;
         if i % 10 == 0 {
             env.mark_oor(1).await.unwrap();
         }
@@ -101,10 +137,58 @@ async fn sbf_forfeit_and_observe_scan_the_ring_within_the_default_budget() {
     let tx = Transaction::new_signed_with_payer(&[ix], Some(&payer.pubkey()), &[&payer], bh);
     let sim = env.ctx.banks_client.simulate_transaction(tx).await.unwrap();
     let units = sim.simulation_details.expect("details").units_consumed;
-    println!("CU observe_in_range (full scan, refused): {units}");
+    println!("CU observe_in_range (whole ring, refused): {units}");
     assert!(sim.result.unwrap().is_err(), "every mark was out of range");
     assert!(units <= DEFAULT_BUDGET);
     let ix = env.forfeit_ix(1, env.authority_usdc);
     assert!(measured(&mut env, "forfeit (ring scan)", &[ix], &[]).await <= DEFAULT_BUDGET);
     assert_eq!(env.account(1).await.status, Status::Forfeited);
+}
+
+#[tokio::test]
+#[ignore = "needs the SBF build (scripts/check-zk-sbf.sh)"]
+async fn sbf_request_open_with_an_insurance_top_up_fits_the_proof_budget() {
+    let mut env = setup_sbf().await;
+    // LP 5 USDC short of the reserve of one request; insurance lends the difference.
+    env.short_market(10_000 * USDC - 5 * USDC, 100 * USDC).await;
+    let f = open_fixture("open_long_ok");
+    let ix = env.request_ix(1, &f, TIER);
+    let o = env.owner.insecure_clone();
+    assert!(measured(&mut env, "request_open (insurance top-up)", &[ix], &[&o]).await <= PROOF_BUDGET);
+    assert!(env.ext().await.ins_lent > 0, "the top-up ran");
+}
+
+#[tokio::test]
+#[ignore = "needs the SBF build (scripts/check-zk-sbf.sh)"]
+async fn sbf_pyth_late_fill_fits_the_default_budget() {
+    let mut env = setup_sbf().await;
+    let mut p = test_params();
+    p.price_source = PriceSource::Pyth(FEED);
+    let a = env.authority.insecure_clone();
+    let ix = env.init_ix_with(TEST_MARKET_ID, p.clone(), a.pubkey(), a.pubkey());
+    let ext = env.init_ext_ix();
+    env.send(&[ix, ext], &[&a]).await.unwrap();
+    let ix = env.deposit_ix(300_000 * USDC);
+    env.send(&[ix], &[&a]).await.unwrap();
+    env.warp(1).await;
+    env.set_ts(T0).await;
+    let feed = pyth::feed_account(0, &FEED);
+    inject(&mut env, feed, 100_000_000, T0, T0 - 1).await;
+    let f = open_fixture("open_long_ok");
+    let o = env.owner.insecure_clone();
+    let mut ix = env.request_ix(1, &f, TIER);
+    ix.accounts.push(AccountMeta::new_readonly(feed, false));
+    env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await.unwrap();
+    // Past the window: the late path (parse the update, open at it, request the close).
+    let window_end = env.account(1).await.request_slot + p.fill_delay_slots + p.open_window_slots;
+    while env.slot().await <= window_end {
+        env.warp(1).await;
+    }
+    env.set_ts(T0 + 200).await;
+    let hist = Pubkey::new_unique();
+    inject(&mut env, hist, 100_200_000, T0 + 1, T0).await;
+    let mut ix = env.fill_ix(1);
+    ix.accounts.push(AccountMeta::new_readonly(hist, false));
+    assert!(measured(&mut env, "fill_open (Pyth, late path)", &[ix], &[]).await <= DEFAULT_BUDGET);
+    assert_eq!(env.account(1).await.status, Status::PendingClose);
 }
