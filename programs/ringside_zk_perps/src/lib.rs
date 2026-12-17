@@ -403,9 +403,10 @@ pub mod ringside_zk_perps {
         )
     }
 
-    /// Authority only (OC-07 backstop): refunds a pending open in full once `STUCK_OPEN_SLOTS` have passed after its open window. This is
-    /// the way out when the fill price can no longer be shown on chain (the mark ring wrapped, a legacy request, lost Pyth evidence), so no
-    /// request stays liable forever (ZKP-04). It can only refund, and only the LP side can call it, so it is no option for the trader.
+    /// Authority only (OC-07 backstop): ends a pending open once `STUCK_OPEN_SLOTS` have passed after its open window, returning the
+    /// collateral; the open fee goes to insurance. This is the way out when the fill price can no longer be shown on chain (the mark ring
+    /// wrapped, a legacy request, lost Pyth evidence), so no request stays liable forever (ZKP-04). Keeping the fee means waiting for this
+    /// path is never free for the trader.
     pub fn resolve_stuck_open(ctx: Context<ResolveStuckOpen>) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
@@ -413,7 +414,9 @@ pub mod ringside_zk_perps {
         require!(a.status == Status::PendingOpen, ZkError::WrongStatus);
         let window_end = a.request_slot.saturating_add(m.fill_delay_slots).saturating_add(m.open_window_slots);
         require!(clock.slot > window_end.saturating_add(STUCK_OPEN_SLOTS), ZkError::OpenNotStuck);
-        let refund = a.collateral.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?;
+        // The collateral goes back and the open fee is kept as insurance (unlike a fill_open refund, which returns both).
+        m.insurance = m.insurance.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?;
+        let refund = a.collateral;
         // ZKP-04: nothing here depends on the owner's token account. The reserve and OI share are released first, then the money goes to
         // the owner's account if it can take it, and otherwise to their claim account (`withdraw_claim`), so a refund never blocks.
         a.status = Status::Done;

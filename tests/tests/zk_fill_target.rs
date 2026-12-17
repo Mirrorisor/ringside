@@ -44,6 +44,18 @@ impl Env {
     }
 
     /// Asserts account 1 ended in a full refund (tier back, insurance untouched, no liability left).
+    /// After `resolve_stuck_open`: the collateral is back and the open fee is insurance.
+    async fn assert_collateral_refund(&mut self) {
+        let a = self.account(1).await;
+        assert_eq!(a.status, Status::Done);
+        assert_eq!(a.close_mark_q64, 0);
+        let fee = test_params().open_fee;
+        assert_eq!(self.token_balance(self.owner_usdc).await, 10_000 * USDC - fee, "the collateral is back, the open fee is not");
+        let m = self.market().await;
+        assert_eq!(m.insurance, fee, "the open fee is kept as insurance");
+        assert_eq!((m.liable_accounts, m.liable_payout_total, m.liable_tier_total, m.open_accounts), (0, 0, 0, 0));
+    }
+
     async fn assert_full_refund(&mut self, insurance_before: u64) {
         let a = self.account(1).await;
         assert_eq!(a.status, Status::Done);
@@ -189,7 +201,22 @@ async fn ring_wrap_needs_the_authority_backstop() {
     assert_eq!(custom_err(env.resolve_stuck_as(1, &auth).await.unwrap_err()), code(ZkError::OpenNotStuck));
     env.to_slot(window_end + STUCK_OPEN_SLOTS + 1).await;
     env.resolve_stuck_as(1, &auth).await.unwrap();
-    env.assert_full_refund(0).await;
+    env.assert_collateral_refund().await;
+}
+
+/// The backstop returns the collateral and keeps the open fee as insurance on every path that reaches it: a wrapped ring (above), a
+/// request made before the market's extension (legacy), and a request nobody filled at all.
+#[tokio::test]
+async fn resolve_stuck_open_returns_the_collateral_and_keeps_the_open_fee() {
+    let mut env = setup().await;
+    env.ready().await;
+    let (r, _, window_end) = env.request_one().await;
+    // The fill price exists and is inside the band, but nobody fills the request.
+    env.at(r + 3, A * 10_010 / 10_000).await;
+    env.to_slot(window_end + STUCK_OPEN_SLOTS + 1).await;
+    let auth = env.authority.insecure_clone();
+    env.resolve_stuck_as(1, &auth).await.unwrap();
+    env.assert_collateral_refund().await;
 }
 
 #[tokio::test]
@@ -203,7 +230,7 @@ async fn resolve_stuck_open_refunds_to_the_claim_account_when_the_owner_has_none
     let auth = env.authority.insecure_clone();
     env.resolve_stuck_as(1, &auth).await.unwrap();
     assert_eq!(env.account(1).await.status, Status::Done);
-    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(tier()));
+    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(tier() - test_params().open_fee));
     // A second call finds nothing pending.
     env.warp(1).await;
     assert_eq!(custom_err(env.resolve_stuck_as(1, &auth).await.unwrap_err()), code(ZkError::WrongStatus));

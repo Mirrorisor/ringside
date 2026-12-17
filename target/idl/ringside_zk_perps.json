@@ -2493,9 +2493,10 @@
     {
       "name": "resolve_stuck_open",
       "docs": [
-        "Authority only (OC-07 backstop): refunds a pending open in full once `STUCK_OPEN_SLOTS` have passed after its open window. This is",
-        "the way out when the fill price can no longer be shown on chain (the mark ring wrapped, a legacy request, lost Pyth evidence), so no",
-        "request stays liable forever (ZKP-04). It can only refund, and only the LP side can call it, so it is no option for the trader."
+        "Authority only (OC-07 backstop): ends a pending open once `STUCK_OPEN_SLOTS` have passed after its open window, returning the",
+        "collateral; the open fee goes to insurance. This is the way out when the fill price can no longer be shown on chain (the mark ring",
+        "wrapped, a legacy request, lost Pyth evidence), so no request stays liable forever (ZKP-04). Keeping the fee means waiting for this",
+        "path is never free for the trader."
       ],
       "discriminator": [
         213,

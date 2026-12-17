@@ -333,7 +333,8 @@ async fn pyth_fill_needs_the_first_update_after_the_request() {
     env.inject(partial, raw_update(FEED, 100_000_000, 100_000, T0 + 1, T0, false)).await;
     fails_with(env.fill_with(partial).await, ZkError::BadPriceAccount);
     let other = Pubkey::new_unique();
-    env.inject(other, raw_update([0x11; 32], 100_000_000, 100_000, T0 + 1, T0, true));
+    env.inject(other, raw_update([0x11; 32], 100_000_000, 100_000, T0 + 1, T0, true)).await;
+    assert!(env.ctx.banks_client.get_account(other).await.unwrap().is_some(), "the other feed's update exists, so the feed id check is what refuses it");
     fails_with(env.fill_with(other).await, ZkError::BadPriceAccount);
     // A receiver account not owned by the receiver is refused.
     let fake = Pubkey::new_unique();

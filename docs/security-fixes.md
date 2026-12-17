@@ -214,17 +214,17 @@ The comment said 349/365; the code reads the token 0 halves at 341/357 (349/365 
 
 **Tests.** `state.rs` unit tests (`within_band_is_the_floored_band_around_the_anchor`, `launch_fill_rule_*`) and `tests/tests/zk_launch_fill.rs`: an open is refused while spot or the TWAP is 5% from the anchor, without the curve or with another market's curve, and fills at the anchor once both are inside the band; an open that never gets there expires with its window; a close waits the same way and fills at the caught-up anchor.
 
-## F-Z3 (low): `settle` had no on-chain payout cap
+## F-Z3: `settle` checks the payout cap on chain
 
-**What.** The only bound on a settle payout `p` was the settle circuit. If the circuit, the verifier or a verifying key were unsound, one closed account could be paid more than its own cap, out of capital reserved for other accounts.
+**What.** A settle payout is now bounded by the program itself, not only by the settle circuit: no account is paid more than its own cap.
 
 **Fix.** `settle` first checks `p <= collateral * max_payout_mult` (the account's own snapshot, computed in `u128`) and fails with the new error `PayoutAboveCap` before it reads the proof. A forged settle can then take at most that account's own cap, which is already reserved. No account layout or argument change.
 
 **Tests.** `payout_cap_is_collateral_times_mult` (unit, including the widest operands) and `settle_over_cap_is_refused_before_the_proof` in `tests/tests/zk_settle_cap.rs`: on a Closed account with a junk proof, `C * M + 1` gives `PayoutAboveCap` and `C * M` gives `BadProof`, so the cap runs before the verifier.
 
-## F-Z4 (low): the funding index could reach its limit and freeze the market
+## F-Z4: the funding rate is bounded over 50 years and the funding index saturates
 
-**What.** The funding index is cumulative and never reset, and parameter validation bounded the maximum rate over one range lifetime only. A rate that validation accepted could take the index past the circuits' 2^80 limit, after which every instruction that accrues funding (including `set_params`) failed with `FundingOverflow`.
+**What.** The cumulative funding index stays within the circuits' 2^80 limit: parameter validation bounds the rate over a long horizon, the index saturates instead of failing, and new positions are refused close to the limit.
 
 **Fix.**
 - `validate_params` requires `max_rate_per_hour * FUNDING_HORIZON_SECS / 3600 <= INDEX_MAX` (50 years; `INDEX_MAX = 2^80 - 1`). Pilot values pass by many orders of magnitude, and lowering the rate through `set_params` is always valid.
@@ -235,15 +235,16 @@ The comment said 349/365; the code reads the token 0 halves at 341/357 (349/365 
 
 **Tests.** Unit: `validate_params_bounds_rate_by_fifty_years`, `accrue_funding_saturates_at_the_index_limit`. Integration, in `tests/tests/zk_funding_limit.rs`: `fz4_saturated_index_keeps_close_forfeit_and_set_params_alive` and `request_open_refused_near_the_funding_limit`.
 
-## OC-07 (low) and ZKP-06 (low): the fill of a private open depended on who filled it and when
+## OC-07 and ZKP-06: each private open has one fill price, fixed by the price source's history
 
-**What.** `fill_open` opened at whatever mark was current when someone called it inside the open window, so the caller chose among the prices of the window, and a request nobody filled lost its open fee at expiry. On Pyth markets, "a price published after the request" compared Pyth's publish time with the validator clock.
+**What.** A pending open now fills at the first price its source published after the request, whoever fills it and whenever. A request that cannot open at that price is refunded, and on Pyth markets "after the request" is measured in Pyth's own publish times.
 
 **Fix.**
 - Each pending open has one fill price, fixed by the price source's own history. On Authority markets it is the first mark-ring entry (`ZkMarketExt`) posted after the request slot. On Pyth markets it is the unique update of the feed with `prev_publish_time <= T_req < publish_time`, read from any account owned by the Pyth receiver (a filler may post the historical update). `T_req = max(P0, closed_ts)`, where P0 is the publish time of the price the request read (ZKP-06).
-- Outcome: no fill price in the window (Authority: none before `window_end`; Pyth: published more than `PYTH_TARGET_MAX_SECS` = 60 s after `T_req`), an unusable price, a price outside the proven band or range, or changed parameters refund the whole tier, open fee included. Otherwise the position opens at the fill price. Executed after the window it opens and its close is requested in the same instruction (the late path), so not filling is never a way back to the tier.
+- Outcome: no fill price in the window (Authority: none before `window_end`; Pyth: published more than `PYTH_TARGET_MAX_SECS` = 60 s after `T_req`), an unusable price, a price outside the proven band or range, or changed parameters refund the whole tier, open fee included. Otherwise the position opens at the fill price. Executed after the window it opens and its close is requested in the same instruction (the late path).
 - `fill_close` uses the same `T_req` rule for its "newer price" check. Close fills are otherwise unchanged in this release.
-- `resolve_stuck_open` (authority only, new): after `STUCK_OPEN_SLOTS` (about a day) past the window it refunds a pending open in full. It is the way out when the fill price can no longer be shown on chain (the 64-entry ring wrapped, a request older than the market's extension, lost Pyth evidence).
+- `resolve_stuck_open` (authority only, new): after `STUCK_OPEN_SLOTS` (about a day) past the window it ends a pending open, returning the collateral; the open fee goes to insurance. It is the way out when the fill price can no longer be shown on chain (the 64-entry ring wrapped, a request older than the market's extension, lost Pyth evidence). A request that `fill_open` refunds still gets the whole tier back; only a request ended by this backstop keeps its fee as insurance.
+- The late path opens at the fill price and requests the close at once. It does not observe the price at execution, so the range, its expiry and funding do not apply between the fill price and the execution; the payout is still capped at collateral times the cap multiple, and the close fills at the next newer price.
 - An `OpenResolved` event records each outcome (Open, LateOpen, Refund).
 - PerpsMarket markets, which can no longer be created, keep the old rule.
 
@@ -251,17 +252,17 @@ The comment said 349/365; the code reads the token 0 halves at 341/357 (349/365 
 
 **Errors.** `NotFillTarget`, `MarkHistoryWrapped` and `OpenNotStuck` are appended after `NothingToClaim`. `PriceNotNewer` also means "the fill price has not been published yet". Match by name.
 
-**Tests.** Unit: `authority_open_target_is_the_first_ring_entry_after_the_request`, `pyth_open_target_is_the_unique_update_after_the_request`, `request_time_is_the_later_of_p0_and_the_validator_time`. Integration: `tests/tests/zk_fill_target.rs` (first mark wins, refunds carry the fee, late path, legacy refund, ring wrap and the backstop, outcome independent of slot and caller) and the Pyth cases in `tests/tests/zk_pyth.rs` (P0 stored, chain rule, ZKP-06 clock lag for opens and closes, 60 s rule, unusable fill price, dead source, late path).
+**Tests.** Unit: `authority_open_target_is_the_first_ring_entry_after_the_request`, `pyth_open_target_is_the_unique_update_after_the_request`, `request_time_is_the_later_of_p0_and_the_validator_time`. Integration: `tests/tests/zk_fill_target.rs` (first mark wins, refunds carry the fee, late path, legacy refund, ring wrap and the backstop, `resolve_stuck_open_returns_the_collateral_and_keeps_the_open_fee`, outcome independent of slot and caller) and the Pyth cases in `tests/tests/zk_pyth.rs` (P0 stored, chain rule, ZKP-06 clock lag for opens and closes, 60 s rule, unusable fill price, dead source, late path).
 
-## ZKP-05: a grace clock observed only at out-of-range moments could forfeit a position that was mostly in range
+## ZKP-05: forfeit checks every mark posted during grace, and in-range evidence resets the grace clock
 
-**What.** The out-of-range grace clock only checked the observations someone chose to send. A position that kept returning to its range between those observations could still be forfeited at the end of grace.
+**What.** A position is forfeited only if the price stayed out of its range for the whole grace period. On Authority markets `forfeit` checks the mark history itself; on Pyth markets anyone can reset a running clock with a later in-range price update.
 
 **Fix.**
 - **Authority markets.** Before forfeiting, `forfeit` scans every mark-ring entry posted at or after `out_of_range_since`. One inside `[lo, hi]`, or a ring that no longer reaches back to the clock's start (it wrapped, or the clock started before the market's extension), resets the clock and returns Ok instead of forfeiting. The existing checks (out of range now, grace elapsed, the gap rule, the ZKP-02 relief) run unchanged after it. A clock started by expiry counts every later entry as out.
 - **Pyth markets.** `observe_in_range` (new, permissionless) resets a running clock given one Full-verified update of the feed, from any receiver-owned account, published after the update that started the clock, no later than `range_expiry` and five seconds past the validator time, with usable confidence and a price inside the range. On Authority markets it applies the same ring rule as `forfeit`; PerpsMarket markets get `PriceSourceDisabled`.
 - `observe_range` stays the only thing that starts the clock. When it starts or restarts it, it records the source time (the Pyth publish time, else the validator time) as `oor_since_src`. A refresh, a gap and in-range evidence reset all three clock fields.
-- Residual on Pyth markets: the reset needs someone to post the evidence (the keeper, the owner's page or watchtower). With no defender running at all, a sampled forfeit can still land.
+- On Pyth markets the reset needs someone to post the evidence. Ringside's keeper does this for every running Pyth clock (it needs Hermes access, `PYTH_API_KEY`); the page does not. With no defender running, a Pyth position can still be forfeited after a grace period that was not continuously out of range. On Authority markets the check is in `forfeit` itself and needs no defender.
 - Operational note: the ring holds 64 marks. An Authority market that posts more than 64 marks inside one grace period can never show a continuous run, so forfeits keep resetting (fail-safe toward the trader). Keep the mark cadence well under that.
 
 **Account reuse, no layout change.** While an account is Open or PendingClose with a running clock, `close_index` holds `oor_since_src`. A clock started before this release has 0 there: `observe_in_range` refuses it (`NotInRange`) until it restarts, and the forfeit ring check still applies because it uses slots. `forfeit` also takes `ext` now.
