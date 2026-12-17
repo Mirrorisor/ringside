@@ -10,7 +10,7 @@ import { BN } from "../dist/perps/anchor.js";
 import {
   signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openMemo, openWitness, refreshWitness, settleWitness,
   prove, terminateProver, needsRefresh, payout, rangeAround, zkProgram, marketPda, accountPda, vaultPda,
-  requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, setMarkIx,
+  requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, setMarkIx, initMarketExtIx,
 } from "../dist/zk/index.js";
 import { runOnce, usdToMarkQ64, scanZk, runPass, sendMarks, planMarkSteps } from "../dist/zk/keeper.js";
 import { startLocalnet, fundedKeypair, setupUsdc, IDL } from "../scripts/zk-localnet.mjs";
@@ -145,6 +145,7 @@ async function run(url, programId, admin) {
   await authProg.methods.initMarket(MID, params).accountsPartial({
     authority: authority.publicKey, admin: admin.publicKey, programData, market, usdcMint: mint, vault: vaultPda(programId, market), tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
   }).signers([authority, admin]).rpc();
+  await send(await initMarketExtIx(authProg, { marketId: MID, authority: authority.publicKey }), [authority]);
   await authProg.methods.lpDeposit(bn(100_000_000_000)).accountsPartial({
     depositor: authority.publicKey, market, vault: vaultPda(programId, market), depositorUsdc: atas.get(authority.publicKey.toBase58()), tokenProgram: TOKEN_PROGRAM_ID,
   }).signers([authority]).rpc();

@@ -85,6 +85,13 @@ const LABELS: Record<Status, string> = {
   done: "Done: reclaim rent",
 };
 export const statusLabel = (s: Status): string => LABELS[s];
+/** OC-07: a late open is opened at its fill price after its window, with the close requested in the same step. */
+export const LATE_OPEN_LABEL = "Late open: closing at the next price";
+/** OC-07: why the fill does not depend on who fills it. */
+export const FILL_PRICE_NOTE = "Your open fills at the first price posted after your request, whoever sends the fill: the keeper, or this page after about 12 seconds. With no price in the open window, the whole tier comes back, fee included.";
+/** ZKP-04: a refund the wallet's own token account could not take waits in its claim account. */
+export const refundWaitingText = (usdc: string): string => `Refund waiting: ${usdc} USDC`;
+export const REFUND_WAITING_NOTE = "A refund could not go to your USDC account, so it is held for you. Withdraw sends it to your USDC account (created if missing; your wallet pays the small rent).";
 
 export const shortAddr = (a: string): string => (a.length > 9 ? `${a.slice(0, 4)}…${a.slice(-4)}` : a);
 

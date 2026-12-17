@@ -6,14 +6,14 @@
 import "../polyfills";
 import { AnchorProvider, type Idl } from "@coral-xyz/anchor";
 import { Connection, PublicKey, Transaction, type TransactionInstruction } from "@solana/web3.js";
-import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
+import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import {
   signInMessageV1, signInMessageV2, viewKeyFingerprint, deriveKeys, positionSecrets, commitment, sealMemo, openMemo, sealShare, openShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, type ZkProgram, type ProverFiles, type Circuit,
+  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, fillOpenIx, withdrawClaimIx, claimPda, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
-import { initialState, marketIdsToRead, marketListed, openPreview, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type KeySet, type MarketView, type ScanEntry, type State, type Status } from "./state";
+import { selfFillTargets, initialState, marketIdsToRead, marketListed, openPreview, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type KeySet, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
 import { friendlyError, priceErrorCodes, priceUnavailableCodes } from "../../src/zk/page/errors";
@@ -151,13 +151,14 @@ const toMarketView = (m: any): MarketView => ({
   markQ64: big(m.markQ64), fundingIndex: big(m.fundingIndex), maxLev: m.maxLev, maintBps: m.maintBps, maxNotional: big(m.maxNotional), bandBps: m.bandBps,
   tiers: m.tiers.map(big), openFee: big(m.openFee), rangeWidthsBps: [...m.rangeWidthsBps], forfeitPenaltyBps: m.forfeitPenaltyBps,
   closeFee: big(m.closeFee), rangeLifetimeSecs: Number(m.rangeLifetimeSecs), maxRatePerHour: big(m.maxRatePerHour),
-  openAccounts: Number(m.openAccounts), minPrivatePositions: Number(m.minPrivatePositions),
+  openAccounts: Number(m.openAccounts), minPrivatePositions: Number(m.minPrivatePositions), fillDelaySlots: Number(m.fillDelaySlots),
 });
 const toChain = (pk: PublicKey, a: any): ChainAccount => ({
   account: pk.toBase58(), accountId: big(a.accountId), status: Object.keys(a.status)[0] as Status, collateral: big(a.collateral), openFeePaid: big(a.openFeePaid),
   entryQ64: big(a.entryQ64), lo: big(a.lo), hi: big(a.hi), rangeExpiry: Number(a.rangeExpiry), outOfRangeSince: big(a.outOfRangeSince), graceSlots: big(a.graceSlots),
   closeMarkQ64: big(a.closeMarkQ64), closedTs: Number(a.closedTs), closeFee: big(a.closeFee), fundingSnapshot: big(a.fundingSnapshot), closeIndex: big(a.closeIndex),
   maxPayoutMult: a.maxPayoutMult, forfeitPenaltyBps: a.forfeitPenaltyBps, claimWindowSecs: Number(a.claimWindowSecs), settleWindowSecs: Number(a.settleWindowSecs),
+  requestSlot: big(a.requestSlot),
 });
 const marketKey = (id: number = state.marketId) => marketPda(programId!, id);
 // /zk/markets entries whose address is not this program's market PDA for their id are dropped. One guard for the page's whole life, so its
@@ -242,6 +243,8 @@ async function poll() {
     await readMarkets();
     dispatch({ type: "scanned", entries: await scan() });
     void autoRefresh();
+    void selfFill();
+    void readClaims();
   } catch (e) { if (state.step === "scanning") dispatch({ type: "error", message: msg(e) }); }
 }
 
@@ -393,6 +396,61 @@ async function doSettle(account: string) {
     const ata = createAssociatedTokenAccountIdempotentInstruction(owner, dest, owner, mint);
     await send([ata, ...(await settleIx(p, { marketId, owner, accountId: big(a.accountId), dest, p: P, proof }))]);
   });
+}
+
+// ---- OC-07 self-fill and ZKP-04 claims --------------------------------------------------------------------------------------------
+const selfFillTried = new Map<string, number>(); // account -> last attempt (ms): a fill that cannot go yet is tried again after 30 s
+/**
+ * Fills this wallet's own pending opens that nobody filled within ~12 s of the earliest fill slot (and, on load, any stale one: that runs the
+ * late path or the refund). The outcome is fixed by the price source's history, so this only saves waiting; the wallet pays the fee and any
+ * claim-account rent. A Pyth market's fill passes the feed account; when the fill price is an older update, the keeper posts it instead.
+ */
+async function selfFill() {
+  if (!external || state.busy) return;
+  const { program: p } = chainSetup();
+  for (const t of selfFillTargets(state)) {
+    const last = selfFillTried.get(t.account) ?? 0;
+    if (Date.now() - last < 30_000) continue;
+    selfFillTried.set(t.account, Date.now());
+    try {
+      const m = await readMarket(t.marketId);
+      const a = await (p.account as any).zkAccount.fetch(new PublicKey(t.account));
+      if (Object.keys(a.status)[0] !== "pendingOpen") continue;
+      await send(await fillOpenIx(p, { marketId: t.marketId, owner: external.owner, accountId: big(a.accountId), filler: external.owner, usdcMint: m.raw.usdcMint, ownerUsdc: ownerUsdc(m.raw.usdcMint), remaining: priceRemaining(m.source) }));
+      selfFillTried.delete(t.account);
+      await poll();
+    } catch { /* not fillable by the page right now (e.g. the keeper must post an older Pyth update): the keeper handles it */ }
+  }
+}
+
+/** Reads this wallet's claim account in every listed market (one request). */
+async function readClaims() {
+  if (!external || !programId) return;
+  const { connection: conn } = chainSetup();
+  const ids = state.markets.map((x) => x.id);
+  if (!ids.length) return;
+  const infos = await conn.getMultipleAccountsInfo(ids.map((id) => claimPda(programId!, marketKey(id), external!.owner)), "confirmed");
+  const claims: Record<number, bigint> = {};
+  infos.forEach((info, i) => {
+    if (!info) return;
+    try { claims[ids[i]] = unpackAccount(claimPda(programId!, marketKey(ids[i]), external!.owner), info).amount; } catch { /* not a token account */ }
+  });
+  const prev = state.claims ?? {};
+  if (JSON.stringify(Object.entries(prev).map(([k, v]) => [k, v.toString()])) !== JSON.stringify(Object.entries(claims).map(([k, v]) => [k, v.toString()]))) dispatch({ type: "claims", claims });
+}
+
+/** Withdraws a market's claim balance to this wallet's USDC account, creating it first if missing (the wallet pays its rent). */
+async function doWithdrawClaim(marketId: number) {
+  await run("Withdrawing your refund", async () => {
+    const { program: p } = chainSetup();
+    const raw = await (p.account as any).zkMarket.fetch(marketKey(marketId));
+    const dest = ownerUsdc(raw.usdcMint);
+    await send([
+      createAssociatedTokenAccountIdempotentInstruction(external!.owner, dest, external!.owner, raw.usdcMint),
+      ...(await withdrawClaimIx(p, { marketId, owner: external!.owner, dest })),
+    ]);
+  });
+  await readClaims();
 }
 
 async function doReclaim(account: string) {
@@ -671,6 +729,7 @@ const handlers = {
   /** Settle and collect has no penalty and goes straight to the wallet; a late claim of a forfeited position is only called from its confirm button. */
   settle: (a: string) => void doSettle(a),
   reclaim: (a: string) => void doReclaim(a),
+  withdrawClaim: (id: number) => void doWithdrawClaim(id),
   socialSignIn: () => void socialSignIn(),
   setShowPnl: (on: boolean) => void setShowPnl(on),
   askReveal: (a: string) => sdispatch({ type: "ask-reveal", account: a }),

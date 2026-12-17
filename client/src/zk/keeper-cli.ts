@@ -18,8 +18,8 @@ import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction } from "@solana/spl-token";
 import { zkProgram } from "./program.js";
-import { KeeperBackoff, KeeperUsdcAccounts, loadKeeperKeypair, MultiMarkBot, PythFeedPusher, defaultFeeds, fetchMarkets, afterMarksPosted, chainClock, pythKeyProblem, checkKeyProblem, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
-import { hermesFeedPoster } from "./pythpush.js";
+import { KeeperBackoff, KeeperMemory, KeeperUsdcAccounts, loadKeeperKeypair, MultiMarkBot, PythFeedPusher, defaultFeeds, fetchMarkets, afterMarksPosted, chainClock, pythKeyProblem, checkKeyProblem, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
+import { hermesFeedPoster, hermesHistory, historicalPoster } from "./pythpush.js";
 
 function parse(argv: string[]) {
   const o: Record<string, string | true> = {};
@@ -82,6 +82,11 @@ async function main() {
   let stop = false;
   for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => { stop = true; log(`${sig}: stopping after this pass`); setTimeout(() => process.exit(0), 3_000).unref(); });
   const backoff = new KeeperBackoff();
+  // OC-07 / ZKP-05: Pyth fill prices and in-range evidence come from Hermes history and are posted through the receiver.
+  const pyth = pythKey ? { hermes: hermesHistory({ apiKey: pythKey, hermesUrl: hermesUrl || undefined }), post: historicalPoster(conn, signer) } : undefined;
+  const memory = new KeeperMemory();
+  // resolve_stuck_open is the market authority's backstop; run only with ZK_RESOLVE_STUCK=1 and the authority key.
+  const resolveStuck = process.env.ZK_RESOLVE_STUCK === "1";
   const warned = new Set<string>();
   while (!stop) {
     try {
@@ -95,7 +100,7 @@ async function main() {
         // The marks (or Pyth updates) just posted, for the plan (one getMultipleAccountsInfo, no second scan), with a slot read after them.
         scan = await afterMarksPosted(scan, () => fetchMarkets(conn, program, marketIds), () => chainClock(conn));
       }
-      const rs = await runPass(conn, program, scan, signer, { log, backoff, sources }, warned);
+      const rs = await runPass(conn, program, scan, signer, { log, backoff, sources, pyth, memory, resolveStuck }, warned);
       let sent = 0, noops = 0, failed = 0, planned = 0;
       for (const r of rs.values()) { sent += r.sent; noops += r.noops; failed += r.failed; planned += r.planned.length; }
       if (planned) log(`pass: ${sent} sent, ${noops} noop, ${failed} failed`);

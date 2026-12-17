@@ -1,6 +1,6 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
-import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel } from "./copy";
-import { lateClaim, leverageCap, marketListed, marketsLoaded, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
+import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
+import { claimRows, lateClaim, leverageCap, marketListed, marketsLoaded, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
 import { isMemecoinMarket, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedFingerprint, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
 
@@ -36,6 +36,8 @@ export interface Handlers {
   refresh(account: string): void;
   settle(account: string): void;
   reclaim(account: string): void;
+  /** ZKP-04: withdraws the claim balance of a market to the wallet's USDC account. */
+  withdrawClaim(marketId: number): void;
   /** Social (all optional features of the pilot): see src/zk/page/social.ts. */
   socialSignIn(): void;
   setShowPnl(on: boolean): void;
@@ -191,10 +193,15 @@ export function mount(root: HTMLElement) {
     const confirmChanged = keys.get("pos-confirm") !== ck;
     keys.set("pos-confirm", ck);
     const views = s.positions.map((p) => positionView(s, p));
-    const pkey = JSON.stringify([s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer, g.fingerprint]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
+    const claims = claimRows(s);
+    const pkey = JSON.stringify([claims.map((c) => [c.marketId, c.amount.toString()]), s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer, g.fingerprint]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
     paint("positions", pkey, () => {
       if (s.step !== "ready") return [];
       const out: Node[] = [h("h2", null, "Your positions")];
+      for (const c of claims) out.push(h("section", { class: "card", "aria-label": "Refund waiting" },
+        h("header", null, h("h3", null, `${c.coin}: ${refundWaitingText(fmtUsdc(c.amount))}`)),
+        h("p", { class: "muted" }, REFUND_WAITING_NOTE),
+        h("button", { class: "primary", disabled: !!s.busy, onclick: () => hd.withdrawClaim(c.marketId) }, "Withdraw")));
       if (!views.length) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, "No positions on this wallet yet.")));
       const byAccount = new Map(views.map((v) => [v.position.account, v]));
       const groups = positionsByMarket(s);
@@ -219,8 +226,9 @@ function sel(id: string, opts: [string, string][], value: string, on: (v: string
 function card(s: State, v: PositionView, hd: Handlers, soc: SocialView, coin: string): HTMLElement {
   const p = v.position, c = p.chain;
   const kids: Child[] = [
-    h("header", null, h("h3", null, `${p.side === 0 ? "Long" : "Short"} ${coin} · ${shortAddr(p.account)}`), h("span", { class: "pill" }, statusLabel(c.status))),
+    h("header", null, h("h3", null, `${p.side === 0 ? "Long" : "Short"} ${coin} · ${shortAddr(p.account)}`), h("span", { class: "pill" }, v.lateOpen ? LATE_OPEN_LABEL : statusLabel(c.status))),
   ];
+  if (c.status === "pendingOpen") kids.push(h("p", { class: "muted" }, FILL_PRICE_NOTE));
   if (v.graceSecs !== null) kids.push(h("div", { class: "grace", role: "alert" }, h("span", null, "Grace left"), h("b", null, graceText(v.graceSecs)), h("span", null, COPY.graceWarning)));
   kids.push(
     h("div", { class: `range${v.bar.outside ? " out" : ""}`, role: "img", "aria-label": `Mark ${usd(v.mark)} between ${usd(c.lo)} and ${usd(c.hi)}` }, h("i", { style: `left:${v.bar.markPct}%` })),
