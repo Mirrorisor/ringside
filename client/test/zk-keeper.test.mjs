@@ -944,7 +944,7 @@ test("defender posts in-range evidence before grace ends", async () => {
   const hermes = { async getPriceUpdatesAtTimestamp(ts) {
     asked.push(ts);
     const inRange = ts >= 1_000_003;
-    return { binary: { data: [`u${ts}`] }, parsed: [{ price: { price: inRange ? "15500000000" : "15000000000", conf: "1000000", expo: -8, publish_time: ts }, metadata: { prev_publish_time: ts - 1 } }] };
+    return { binary: { data: [`u${ts}`] }, parsed: [{ id: "0xfeed", price: { price: inRange ? "15500000000" : "15000000000", conf: "1000000", expo: -8, publish_time: ts }, metadata: { prev_publish_time: ts - 1 } }] };
   } };
   const clock = { outOfRangeSince: 9_900, oorSinceSrc: 1_000_000, lo: 151n * Q, hi: 160n * Q, rangeExpiry: 2_000_000 };
   const r = await pythInRangeEvidence(hermes, "0xfeed", clock, 1_000_001, 1_000_100);
@@ -961,4 +961,145 @@ test("repay_insurance is planned while insurance is lent and LP capital is above
   assert.deepEqual(kinds(st({ market: m, ext: ring([], { insLent: 50n }) })), ["repay"]);
   assert.deepEqual(kinds(st({ market: m, ext: ring([], { insLent: 0n }) })), []);
   assert.deepEqual(kinds(st({ market: market({ lpCapital: 900n, liablePayoutTotal: 900n }), ext: ring([], { insLent: 50n }) })), []);
+});
+
+// ---- review fixes: Hermes is never a reason to forfeit; the defender, stuck requests, repay and memory ----
+import { buildAction, NothingToSend, overdueOpens, OVERDUE_OPEN_SLOTS, KeeperMemory } from "../dist/zk/keeper.js";
+import { zkProgram } from "../dist/zk/program.js";
+import { readFileSync as rfs } from "node:fs";
+const kIdl = JSON.parse(rfs(new URL("../../target/idl/ringside_zk_perps.json", import.meta.url)));
+const kSigner = Keypair.generate().publicKey;
+const kProgram = zkProgram({ connection: {}, publicKey: kSigner, wallet: { publicKey: kSigner } }, new PublicKey(kIdl.address), kIdl);
+const noWait = { sleep: async () => {} };
+/** Hermes history for the SOL feed: `priceAt(ts)` (in 1e-8 USD) or an Error to throw. */
+const hermesOf = (priceAt) => ({ async getPriceUpdatesAtTimestamp(ts) {
+  const p = priceAt(ts);
+  if (p instanceof Error) throw p;
+  return { binary: { data: [`u${ts}`] }, parsed: [{ id: feedIdHex(SOL_FEED), price: { price: String(p), conf: "1000000", expo: -8, publish_time: ts }, metadata: { prev_publish_time: ts - 1 } }] };
+} });
+const pythCtx = (hermes, o = {}) => {
+  const posted = [];
+  const logs = [];
+  const c = { conn: {}, now: 1_000_100, slot: 10_000, signer: kSigner, keeperUsdc: Keypair.generate().publicKey,
+    opts: { keeperUsdc: kSigner, log: (m) => logs.push(m), memory: new KeeperMemory(), ...(hermes ? { pyth: { hermes, post: async (u, feed, consumer) => { posted.push({ ts: u.info.publishTime, ixs: await consumer(Keypair.generate().publicKey) }); } } } : {}), ...o } };
+  return { c, posted, logs };
+};
+const pythAcct = (status, o = {}) => acct(status, { owner: Keypair.generate().publicKey, accountId: 1n, lo: 151n * Q, hi: 160n * Q, outOfRangeSince: 9_000, oorPriceSlot: 9_990, closeIndex: 1_000_000n, ...o });
+const act = (kind, a) => ({ kind, account: a.address });
+const accMap = (a) => new Map([[a.address.toBase58(), a]]);
+
+test("Pyth forfeit: no Hermes, or a Hermes failure anywhere in the scan, never forfeits (alert, nothing sent, the failed second is asked again)", async () => {
+  const m = pythView();
+  const a = pythAcct("Open");
+  const none = pythCtx(undefined);
+  await assert.rejects(buildAction(kProgram, m, act("forfeit", a), accMap(a), none.c), NothingToSend);
+  let down = true;
+  const h = hermesOf((ts) => (ts === 1_000_040 && down ? new Error("503") : 15_000_000_000));
+  const { c, posted, logs } = pythCtx(h);
+  // the retries back off for real here (250 ms, 500 ms): the point is that it is not skipped
+  await assert.rejects(buildAction(kProgram, m, act("forfeit", a), accMap(a), c), NothingToSend);
+  assert.equal(posted.length, 0);
+  assert.ok(logs.some((l) => /^alert m5 forfeit .*incomplete.*Hermes failed/.test(l)), logs.join("|"));
+  // Next pass Hermes answers, and 1_000_040 was in range: the evidence is posted (observe_in_range), not a forfeit.
+  down = false;
+  const h2 = hermesOf((ts) => (ts === 1_000_040 ? 15_500_000_000 : 15_000_000_000));
+  c.opts.pyth.hermes = h2;
+  assert.equal(await buildAction(kProgram, m, act("forfeit", a), accMap(a), c), "sent");
+  assert.equal(posted[0].ts, 1_000_040);
+});
+
+test("Pyth forfeit: only a complete scan with every update out of range forfeits; the scan stops a few seconds before the chain's time", async () => {
+  const m = pythView();
+  const a = pythAcct("Open");
+  const asked = [];
+  const h = { async getPriceUpdatesAtTimestamp(ts) { asked.push(ts); return hermesOf(() => 15_000_000_000).getPriceUpdatesAtTimestamp(ts); } };
+  const { c, posted } = pythCtx(h);
+  const ixs = await buildAction(kProgram, m, act("forfeit", a), accMap(a), c);
+  assert.ok(Array.isArray(ixs) && ixs.length === 2, "mark_out_of_range + forfeit");
+  assert.equal(posted.length, 0);
+  assert.equal(Math.max(...asked), c.now - 5);
+});
+
+test("Pyth defend: Hermes failing posts nothing and keeps the cursor on the failed second", async () => {
+  const m = pythView();
+  const a = pythAcct("Open");
+  const { c } = pythCtx(hermesOf((ts) => (ts >= 1_000_010 ? new Error("timeout") : 15_000_000_000)), {});
+  await assert.rejects(buildAction(kProgram, m, act("defend", a), accMap(a), c), /Hermes unavailable/);
+  assert.deepEqual([...c.opts.memory.scanned.values()], [1_000_010]);
+});
+
+test("Pyth resolve_stuck: fills at Hermes' fill price when it has it, waits when Hermes fails, refunds only when the history lacks it", async () => {
+  const m = pythView();
+  const a = pythAcct("PendingOpen", { closedTs: 999_000, closeIndex: 0n, outOfRangeSince: 0 });
+  const has = pythCtx(hermesOf(() => 15_000_000_000));
+  assert.equal(await buildAction(kProgram, m, act("resolveStuck", a), accMap(a), has.c), "sent");
+  assert.equal(has.posted.length, 1, "filled, not refunded");
+  const down = pythCtx(hermesOf(() => new Error("503")));
+  await assert.rejects(buildAction(kProgram, m, act("resolveStuck", a), accMap(a), down.c), /Hermes unavailable/);
+  // Hermes answers only with updates whose prev_publish_time is past T_req: the fill price is gone from its history.
+  const gone = pythCtx({ async getPriceUpdatesAtTimestamp() { return { binary: { data: ["x"] }, parsed: [{ id: feedIdHex(SOL_FEED), price: { price: "15000000000", conf: "1000000", expo: -8, publish_time: 999_500 }, metadata: { prev_publish_time: 999_400 } }] }; } });
+  const ixs = await buildAction(kProgram, m, act("resolveStuck", a), accMap(a), gone.c);
+  assert.ok(Array.isArray(ixs) && ixs.length === 1);
+  assert.equal(gone.posted.length, 0);
+  await assert.rejects(buildAction(kProgram, m, act("resolveStuck", a), accMap(a), pythCtx(undefined).c), NothingToSend);
+});
+
+test("Pyth: a fill without Hermes is a no-op (except the dead-source refund from the pinned account)", async () => {
+  const m = pythView();
+  const a = pythAcct("PendingOpen", { closedTs: 999_000, closeIndex: 0n, outOfRangeSince: 0 });
+  await assert.rejects(buildAction(kProgram, m, act("fillOpen", a), accMap(a), pythCtx(undefined).c), NothingToSend);
+  const dead = pythAcct("PendingOpen", { closedTs: 2_000_000, closeIndex: 0n, outOfRangeSince: 0 });
+  const ixs = await buildAction(kProgram, m, act("fillOpen", dead), accMap(dead), pythCtx(undefined).c);
+  assert.ok(Array.isArray(ixs));
+});
+
+test("Pyth plan: a stuck request is resolveStuck only (never also fillOpen); otherwise fillOpen", () => {
+  const m = pythView({ publish: 1_000_090 });
+  const s = (accounts, o = {}) => st({ market: m, mark: m.markQ64, markSlot: m.markSlot, markTs: m.markTs, accounts, ...o });
+  const a = acct("PendingOpen", { requestSlot: 100, closedTs: 999_000 });
+  assert.deepEqual(forAcct(s([a]), a), ["fillOpen"]);
+  assert.deepEqual(forAcct(s([a], { resolveStuck: true }), a), ["fillOpen"], "not stuck yet");
+  assert.deepEqual(forAcct(s([a], { resolveStuck: true, slot: 100 + 2 + 100 + 216_001 }), a), ["resolveStuck"]);
+});
+
+test("Pyth plan: the defender runs when the keeper's price is stale, and a forfeit is never planned next to a defend", () => {
+  const fresh = pythView({ publish: 1_000_090 });
+  const s = (m, accounts) => st({ market: m, mark: m.markQ64, markSlot: m.markSlot, markTs: m.markTs, accounts });
+  const a = pythAcct("Open", { outOfRangeSince: 9_000, graceSlots: 300 });
+  assert.deepEqual(forAcct(s(fresh, [a]), a), ["forfeit"], "grace over: forfeit alone (its build scans for evidence first)");
+  const young = pythAcct("Open", { outOfRangeSince: 9_900, oorPriceSlot: 9_950, graceSlots: 300 });
+  assert.deepEqual(forAcct(s(fresh, [young]), young).sort(), ["defend", "observe"]);
+  const stale = pythView({ publish: 999_000 });
+  assert.deepEqual(forAcct(s(stale, [a]), a), ["defend"], "a stale keeper price does not stop the defender");
+});
+
+test("repay: planned for a write-off once nothing is liable and the LP has nothing left", () => {
+  const ext = ring([], { insLent: 50n });
+  assert.deepEqual(kinds(st({ market: market({ lpCapital: 0n, liablePayoutTotal: 0n, liableAccounts: 0 }), ext })), ["repay"]);
+  assert.deepEqual(kinds(st({ market: market({ lpCapital: 0n, liablePayoutTotal: 0n, liableAccounts: 2 }), ext })), []);
+});
+
+test("overdue opens: a pending open unfilled more than OVERDUE_OPEN_SLOTS past its window is reported", () => {
+  const m = market();
+  const late = acct("PendingOpen", { requestSlot: 1_000 });
+  const fine = acct("PendingOpen", { requestSlot: 10_000 - 2 - 100 - OVERDUE_OPEN_SLOTS });
+  const r = overdueOpens({ slot: 10_000, market: m, accounts: [late, fine, acct("Open", { requestSlot: 1 })] });
+  assert.deepEqual(r.map((x) => x.account.toBase58()), [late.address.toBase58()]);
+  assert.ok(r[0].slotsLate > OVERDUE_OPEN_SLOTS);
+});
+
+test("keeper memory: scan cursors and alerts are dropped once the clock stops or the open is resolved, per market", () => {
+  const mem = new KeeperMemory();
+  const running = pythAcct("Open", { outOfRangeSince: 9_000 });
+  const stopped = pythAcct("Open", { outOfRangeSince: 9_000 });
+  const pending = acct("PendingOpen");
+  const filled = acct("PendingOpen");
+  mem.scanned.set(`5:${running.address.toBase58()}:9000`, 1);
+  mem.scanned.set(`5:${stopped.address.toBase58()}:9000`, 1);
+  mem.scanned.set(`6:${stopped.address.toBase58()}:9000`, 1);
+  mem.alerted.set(`5:${pending.address.toBase58()}`, 1);
+  mem.alerted.set(`5:${filled.address.toBase58()}`, 1);
+  mem.prune(5, [running, { ...stopped, outOfRangeSince: 0 }, pending, { ...filled, status: "Open" }]);
+  assert.deepEqual([...mem.scanned.keys()].sort(), [`5:${running.address.toBase58()}:9000`, `6:${stopped.address.toBase58()}:9000`].sort());
+  assert.deepEqual([...mem.alerted.keys()], [`5:${pending.address.toBase58()}`]);
 });

@@ -91,63 +91,110 @@ export function pythUsableQ64(u: PythUpdateInfo): bigint | null {
   return pythQ64(u.price, u.expo);
 }
 
-/** The subset of @pythnetwork/hermes-client this module uses. */
+/**
+ * The subset of @pythnetwork/hermes-client this module uses. `parsed[0].id` must be the feed id the reply is for: the keeper's client
+ * (pythpush.ts `hermesHistory`) rebuilds `parsed` from the signed binary, so what is checked here is what gets posted.
+ */
 export interface HermesHistory {
   getPriceUpdatesAtTimestamp(publishTime: number, ids: string[], options?: { encoding?: "base64" | "hex"; parsed?: boolean }): Promise<{
     binary: { data: string[] };
-    parsed?: { price: { price: string; conf: string; expo: number; publish_time: number }; metadata: { prev_publish_time?: number | null } }[] | null;
+    parsed?: { id?: string; price: { price: string; conf: string; expo: number; publish_time: number }; metadata: { prev_publish_time?: number | null } }[] | null;
   }>;
 }
 
 /** A Hermes update: the bytes to post, and what they say. */
 export interface HermesUpdate { binary: string; info: PythUpdateInfo }
 
-async function updateAt(hermes: HermesHistory, feedHex: string, ts: number): Promise<HermesUpdate | null> {
-  const r = await hermes.getPriceUpdatesAtTimestamp(ts, [feedHex], { encoding: "base64", parsed: true });
+const hexOf = (h: string): string => h.toLowerCase().replace(/^0x/, "");
+
+/** Hermes failed or answered with something unusable (another feed, no binary): not evidence of anything. */
+export class HermesError extends Error {}
+
+/** One Hermes query: the first update published at or after `ts`. Throws HermesError on any failure or a reply for another feed. */
+async function updateAt(hermes: HermesHistory, feedHex: string, ts: number): Promise<HermesUpdate> {
+  let r;
+  try { r = await hermes.getPriceUpdatesAtTimestamp(ts, [feedHex], { encoding: "base64", parsed: true }); }
+  catch (e) { throw new HermesError(e instanceof Error ? e.message : String(e)); }
   const p = r.parsed?.[0];
   const binary = r.binary?.data?.[0];
-  if (!p || !binary || p.metadata?.prev_publish_time == null) return null;
-  return { binary, info: { publishTime: p.price.publish_time, prevPublishTime: p.metadata.prev_publish_time, price: BigInt(p.price.price), conf: BigInt(p.price.conf), expo: p.price.expo } };
+  if (!p || !binary) throw new HermesError("Hermes reply without an update");
+  if (p.id === undefined || hexOf(p.id) !== hexOf(feedHex)) throw new HermesError("Hermes reply for another feed");
+  return { binary, info: { publishTime: p.price.publish_time, prevPublishTime: p.metadata?.prev_publish_time ?? Number.MAX_SAFE_INTEGER, price: BigInt(p.price.price), conf: BigInt(p.price.conf), expo: p.price.expo } };
 }
 
-export type PythTarget = { kind: "update"; update: HermesUpdate } | { kind: "wait" } | { kind: "unavailable" };
+/** Retry and backoff for Hermes queries. `sleep` is injectable for tests. */
+export interface HermesRetry { tries?: number; baseMs?: number; sleep?: (ms: number) => Promise<void> }
+const defaultSleep = (ms: number) => new Promise<void>((res) => setTimeout(res, ms));
+
+async function updateWithRetry(hermes: HermesHistory, feedHex: string, ts: number, o: HermesRetry = {}): Promise<HermesUpdate> {
+  const tries = o.tries ?? 3;
+  for (let i = 0; ; i++) {
+    try { return await updateAt(hermes, feedHex, ts); }
+    catch (e) {
+      if (i + 1 >= tries) throw e;
+      await (o.sleep ?? defaultSleep)((o.baseMs ?? 250) * 2 ** i);
+    }
+  }
+}
+
+/**
+ * "update": the fill price. "wait": Hermes has nothing published after T_req yet. "unavailable": Hermes answered, but never with the update
+ * that follows T_req (its history does not have it): only then may the authority's resolve_stuck_open end the request. "error": Hermes could
+ * not be asked; nothing can be concluded and the request is left to a later pass.
+ */
+export type PythTarget = { kind: "update"; update: HermesUpdate } | { kind: "wait" } | { kind: "unavailable" } | { kind: "error" };
 
 /**
  * The request's fill-price update from Hermes: asks for the update at T_req + 1 and CHECKS prev_publish_time <= T_req < publish_time. A reply
- * that fails the check is never returned (posting it would only fail with NotFillTarget): after `retries` tries it is "unavailable", and the
- * request is left to a later pass (or, at worst, the authority's resolve_stuck_open). "wait": Hermes has nothing published after T_req yet.
+ * that fails the check is never returned (posting it would only fail with NotFillTarget).
  */
-export async function pythTarget(hermes: HermesHistory, feedHex: string, tReq: number, retries = 3): Promise<PythTarget> {
+export async function pythTarget(hermes: HermesHistory, feedHex: string, tReq: number, retries = 3, o: HermesRetry = {}): Promise<PythTarget> {
+  let answered = false;
   for (let i = 0; i < retries; i++) {
-    let u: HermesUpdate | null;
-    try { u = await updateAt(hermes, feedHex, tReq + 1); } catch { u = null; }
-    if (!u) continue;
+    let u: HermesUpdate;
+    try { u = await updateAt(hermes, feedHex, tReq + 1); }
+    catch {
+      if (i + 1 < retries) await (o.sleep ?? defaultSleep)((o.baseMs ?? 250) * 2 ** i);
+      continue;
+    }
+    answered = true;
     if (isPythTarget(u.info, tReq)) return { kind: "update", update: u };
     if (u.info.publishTime <= tReq) return { kind: "wait" };
   }
-  return { kind: "unavailable" };
+  return answered ? { kind: "unavailable" } : { kind: "error" };
 }
 
+/** Seconds behind the chain's time that a defender scan stops at: Hermes may not have the newest second yet. */
+export const HERMES_LAG_SECS = 5;
+
 /**
- * ZKP-05 defender: the first update published in (oorSinceSrc, until] whose price is usable and inside [lo, hi], scanning Hermes at `stepSecs`
- * steps from `from` (pass a cursor to resume a scan). Returns the update, or the next timestamp to scan from.
+ * The result of a ZKP-05 evidence scan. `complete`: every update published in [from, until] was looked at and none was in range (only then
+ * may a keeper forfeit the position itself). `next`: where the next scan resumes; after a Hermes failure it is the timestamp that failed,
+ * so no second is ever skipped.
+ */
+export interface EvidenceScan { update: HermesUpdate | null; next: number; complete: boolean; failed: boolean }
+
+/**
+ * ZKP-05 defender: the first update published in (oorSinceSrc, min(until, rangeExpiry)] whose price is usable and inside [lo, hi]. Hermes
+ * returns the first update at or after the asked time, so the scan steps from one update to the next and sees all of them.
  */
 export async function pythInRangeEvidence(
-  hermes: HermesHistory, feedHex: string, a: GraceClock, from: number, until: number, opts: { stepSecs?: number; maxQueries?: number } = {},
-): Promise<{ update: HermesUpdate | null; next: number }> {
-  const step = opts.stepSecs ?? 1;
+  hermes: HermesHistory, feedHex: string, a: GraceClock, from: number, until: number, opts: { maxQueries?: number } & HermesRetry = {},
+): Promise<EvidenceScan> {
   let ts = Math.max(from, a.oorSinceSrc + 1);
   const last = Math.min(until, a.rangeExpiry);
   for (let q = 0; ts <= last && q < (opts.maxQueries ?? 30); q++) {
-    let u: HermesUpdate | null = null;
-    try { u = await updateAt(hermes, feedHex, ts); } catch { /* try the next step */ }
-    if (u && u.info.publishTime > a.oorSinceSrc && u.info.publishTime <= last) {
+    let u: HermesUpdate;
+    try { u = await updateWithRetry(hermes, feedHex, ts, opts); }
+    catch { return { update: null, next: ts, complete: false, failed: true }; }
+    if (u.info.publishTime > last) return { update: null, next: last + 1, complete: true, failed: false };
+    if (u.info.publishTime > a.oorSinceSrc) {
       const q64 = pythUsableQ64(u.info);
-      if (q64 !== null && a.lo <= q64 && q64 <= a.hi) return { update: u, next: u.info.publishTime + 1 };
-      ts = Math.max(ts + step, u.info.publishTime + 1);
-    } else ts += step;
+      if (q64 !== null && a.lo <= q64 && q64 <= a.hi) return { update: u, next: u.info.publishTime + 1, complete: false, failed: false };
+    }
+    ts = Math.max(ts, u.info.publishTime) + 1;
   }
-  return { update: null, next: ts };
+  return { update: null, next: ts, complete: ts > last, failed: false };
 }
 
 /**

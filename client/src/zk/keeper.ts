@@ -27,8 +27,8 @@ import {
   vaultPda, marketPda, accountPda, marketExtPda,
 } from "./program.js";
 import {
-  authorityTarget, authorityInRangeSince, extView, pythInRangeEvidence, pythTarget, requestTime, windowEnd, STUCK_OPEN_SLOTS,
-  type ExtView, type GraceClock, type HermesHistory, type PostAndRun,
+  authorityTarget, authorityInRangeSince, extView, pythInRangeEvidence, pythTarget, requestTime, windowEnd, STUCK_OPEN_SLOTS, HERMES_LAG_SECS,
+  type EvidenceScan, type ExtView, type GraceClock, type HermesHistory, type HermesUpdate, type PostAndRun,
 } from "./filltarget.js";
 import type { ZkProgram } from "./program.js";
 import { usdToMarkQ64, parseSources, paperUsd, hlMids as fetchHlMids, fetchPaperMarkets, maxDeviationBps } from "./sources.js";
@@ -66,6 +66,8 @@ export interface ZkMarketView {
   /** LP capital and the payout reserve (liable_payout_total), for the repay crank. */
   lpCapital?: bigint;
   liablePayoutTotal?: bigint;
+  /** Accounts with an unsettled escrow (insurance write-off needs 0). */
+  liableAccounts?: number;
 }
 
 /** The public account fields the keeper uses (no commitment, no memo). */
@@ -124,8 +126,12 @@ export function planActions(s: PlanState): Action[] {
   const newer = (a: ZkAccountView) => markSlot > a.requestSlot && (markTs === undefined || markTs > a.closedTs);
 
   if (m.ratePerHour > 0n && now - m.lastFundingTs >= CRANK_AFTER_SECS) out.push({ kind: "crank" });
-  // Lent insurance is repaid out of LP capital above the reserve whenever there is some (the keeper throttles this to hourly).
-  if (s.ext && s.ext.insLent > 0n && m.lpCapital !== undefined && m.liablePayoutTotal !== undefined && BigInt(m.lpCapital) > m.liablePayoutTotal) out.push({ kind: "repay" });
+  // Lent insurance is repaid out of LP capital above the reserve whenever there is some, or written off once nothing is liable and the LP
+  // has nothing left (the keeper throttles this to hourly after a repay that landed).
+  if (s.ext && s.ext.insLent > 0n && m.lpCapital !== undefined && m.liablePayoutTotal !== undefined) {
+    const lp = BigInt(m.lpCapital);
+    if (lp > m.liablePayoutTotal || (lp === 0n && m.liableAccounts === 0)) out.push({ kind: "repay" });
+  }
   const src = m.priceSource?.kind ?? "authority";
 
   for (const a of s.accounts) {
@@ -144,9 +150,11 @@ export function planActions(s: PlanState): Action[] {
         } else if (src === "pyth") {
           // The fill price exists once the feed has published after T_req (the pinned account shows it), or the source is dead past the stale
           // deadline (the pinned account then refunds). The update itself comes from Hermes at build time.
+          // A stuck request is planned as resolveStuck ONLY, never next to a fill: its build fills it when Hermes has the fill price and
+          // refunds it only when Hermes' history does not (see build).
           const deadline = earliest + maxAge * 4;
-          if ((markTs !== undefined && markTs > requestTime(a)) || slot >= deadline) out.push({ kind: "fillOpen", account: a.address });
           if (stuck) out.push({ kind: "resolveStuck", account: a.address });
+          else if ((markTs !== undefined && markTs > requestTime(a)) || slot >= deadline) out.push({ kind: "fillOpen", account: a.address });
         } else {
           // Launch (PerpsMarket) markets keep the old rule.
           const deadline = earliest + maxAge * 4;
@@ -162,25 +170,29 @@ export function planActions(s: PlanState): Action[] {
       }
       case "PendingClose":
       case "Open": {
-        if (!markFresh) break;
+        // ZKP-05 defender, planned whatever the keeper's own price: a running clock the position was back in range during is reset with that
+        // evidence (Authority: from the mark ring; Pyth: from Hermes at build time).
+        const running = a.outOfRangeSince !== 0 && (a.closeIndex ?? 0n) !== 0n;
+        if (running && src === "authority" && s.ext && authorityInRangeSince(s.ext, clockOf(a))) { out.push({ kind: "defend", account: a.address }); break; }
+        const pythDefend = running && src === "pyth";
+        if (!markFresh) { if (pythDefend) out.push({ kind: "defend", account: a.address }); break; }
         if (a.status === "PendingClose" && fillFresh && slot >= a.requestSlot + m.fillDelaySlots && newer(a)) {
           out.push({ kind: "fillClose", account: a.address });
           break;
         }
         const oor = mark < a.lo || mark > a.hi || now > a.rangeExpiry;
         const lastObs = Math.max(0, markSlot - a.oorPriceSlot);
-        // ZKP-05 defender: a running clock the position was back in range during is reset with that evidence, before anyone can forfeit.
-        if (oor && a.outOfRangeSince !== 0 && (a.closeIndex ?? 0n) !== 0n) {
-          if (src === "authority" && s.ext && authorityInRangeSince(s.ext, clockOf(a))) { out.push({ kind: "defend", account: a.address }); break; }
-          if (src === "pyth") out.push({ kind: "defend", account: a.address });
-        }
         if (oor) {
           const graceElapsed = a.outOfRangeSince !== 0 && slot - a.outOfRangeSince >= a.graceSlots;
+          // On Pyth a forfeit is planned alone: its build scans for evidence first, so the same update is never posted twice in one pass.
           if (graceElapsed && lastObs <= maxAge && fillFresh) out.push({ kind: "forfeit", account: a.address });
-          // Every new price slot is observed while the clock runs: the program restarts the clock when two observed prices are more than
-          // max_mark_age_slots apart, and prices do not come at even intervals, so skipping one (as "every maxAge/2" did) can let the
-          // next one land too late and restart a grace period that was really continuous.
-          else if (a.outOfRangeSince === 0 || markSlot > a.oorPriceSlot) out.push({ kind: "observe", account: a.address });
+          else {
+            if (pythDefend) out.push({ kind: "defend", account: a.address });
+            // Every new price slot is observed while the clock runs: the program restarts the clock when two observed prices are more than
+            // max_mark_age_slots apart, and prices do not come at even intervals, so skipping one (as "every maxAge/2" did) can let the
+            // next one land too late and restart a grace period that was really continuous.
+            if (a.outOfRangeSince === 0 || markSlot > a.oorPriceSlot) out.push({ kind: "observe", account: a.address });
+          }
         } else if (a.outOfRangeSince !== 0) {
           out.push({ kind: "observe", account: a.address }); // back in range: resets the clock
         }
@@ -194,6 +206,20 @@ export function planActions(s: PlanState): Action[] {
   // forfeits that must land within max_mark_age_slots, then fills, then sweeps. Stable within a class.
   return out.map((a, i) => ({ a, i })).sort((x, y) => PRIORITY[x.a.kind] - PRIORITY[y.a.kind] || x.i - y.i).map((x) => x.a);
 }
+/** A pending open this many slots past its window that is still unfilled is reported (about a minute). */
+export const OVERDUE_OPEN_SLOTS = 150;
+
+/**
+ * Pending opens still unfilled OVERDUE_OPEN_SLOTS after their open window. Normal operation fills every request inside its window, so one of
+ * these means fills are failing (the keeper's own, or every filler's), and the operator should look before the mark ring wraps past it.
+ */
+export function overdueOpens(s: Pick<PlanState, "slot" | "market" | "accounts">, marginSlots = OVERDUE_OPEN_SLOTS): { account: PublicKey; slotsLate: number }[] {
+  return s.accounts
+    .filter((a) => a.status === "PendingOpen")
+    .map((a) => ({ account: a.address, slotsLate: s.slot - windowEnd(a.requestSlot, s.market) }))
+    .filter((x) => x.slotsLate > marginSlots);
+}
+
 const PRIORITY: Record<Action["kind"], number> = { crank: 0, defend: 1, forfeit: 1, observe: 1, fillOpen: 2, fillClose: 2, resolveStuck: 3, repay: 3, sweep: 3 };
 
 /** Consecutive non-benign failures of one account before it is skipped, and for how many passes. */
@@ -356,6 +382,7 @@ export function marketView(raw: any): ZkMarketView {
     ratePerHour: b(raw.ratePerHour), lastFundingTs: n(raw.lastFundingTs),
     markQ64: pyth ? undefined : b(raw.markQ64), markSlot: pyth ? undefined : n(raw.markSlot),
     lpCapital: raw.lpCapital === undefined ? undefined : b(raw.lpCapital), liablePayoutTotal: raw.liablePayoutTotal === undefined ? undefined : b(raw.liablePayoutTotal),
+    liableAccounts: raw.liableAccounts === undefined ? undefined : Number(raw.liableAccounts),
   };
 }
 
@@ -425,11 +452,27 @@ export interface RunOptions {
   memory?: KeeperMemory;
 }
 
-/** What the keeper remembers between passes: when it last sent repay_insurance per market, and how far it has scanned Hermes per account. */
+/**
+ * What the keeper remembers between passes: when a repay_insurance last landed per market, how far it has scanned Hermes per running Pyth
+ * clock (keyed by market, account and clock start), when it last reported an overdue open, and which one-time warnings it gave. Entries of an
+ * account are dropped once its clock stops or the open is resolved (`prune`), so a long-running keeper does not grow.
+ */
 export class KeeperMemory {
   readonly lastRepay = new Map<number, number>();
   readonly scanned = new Map<string, number>();
+  readonly alerted = new Map<string, number>();
+  readonly warned = new Set<string>();
+  /** Keeps only this market's entries for clocks still running and opens still pending. */
+  prune(marketId: number, views: ZkAccountView[]): void {
+    const live = new Set(views.filter((v) => (v.status === "Open" || v.status === "PendingClose") && v.outOfRangeSince !== 0).map((v) => scanKey(marketId, v)));
+    const pending = new Set(views.filter((v) => v.status === "PendingOpen").map((v) => `${marketId}:${v.address.toBase58()}`));
+    for (const k of this.scanned.keys()) if (k.startsWith(`${marketId}:`) && !live.has(k)) this.scanned.delete(k);
+    for (const k of this.alerted.keys()) if (k.startsWith(`${marketId}:`) && !pending.has(k)) this.alerted.delete(k);
+  }
 }
+const scanKey = (marketId: number, v: ZkAccountView): string => `${marketId}:${v.address.toBase58()}:${v.outOfRangeSince}`;
+/** Report an overdue open again at most this often (seconds). */
+export const ALERT_EVERY_SECS = 3_600;
 /** repay_insurance at most this often per market (seconds). */
 export const REPAY_EVERY_SECS = 3_600;
 
@@ -445,9 +488,12 @@ export async function checkKeeperUsdc(conn: Connection, program: ZkProgram, mark
   if (!acc.owner.equals(signer)) throw new Error("keeper reward account is not owned by the keeper");
 }
 
-interface BuildCtx { conn: Connection; now: number; slot: number; signer: PublicKey; keeperUsdc: PublicKey; opts: RunOptions }
 
 /** The instructions for one action, or "sent" when the action had to go out with a posted Pyth update (posted, run and closed together). */
+export async function buildAction(program: ZkProgram, market: ZkMarketView, a: Action, accts: Map<string, ZkAccountView>, c: BuildCtx): Promise<TransactionInstruction[] | "sent"> {
+  return build(program, market, a, accts, c);
+}
+export interface BuildCtx { conn: Connection; now: number; slot: number; signer: PublicKey; keeperUsdc: PublicKey; opts: RunOptions }
 async function build(program: ZkProgram, market: ZkMarketView, a: Action, accts: Map<string, ZkAccountView>, c: BuildCtx): Promise<TransactionInstruction[] | "sent"> {
   const base = { marketId: market.id, remaining: priceAccounts(market) };
   if (a.kind === "crank") return crankFundingIx(program, base);
@@ -459,46 +505,80 @@ async function build(program: ZkProgram, market: ZkMarketView, a: Action, accts:
   switch (a.kind) {
     case "fillOpen": {
       const fill = async (remaining?: PublicKey[]) => fillOpenIx(program, { ...acct, remaining, filler: c.signer, usdcMint: market.usdcMint, ownerUsdc: await ownerUsdc(program, market, v) });
-      if (ps?.kind !== "pyth" || !c.opts.pyth) return fill(base.remaining);
+      if (ps?.kind !== "pyth") return fill(base.remaining);
       const tReq = requestTime(v);
       // Dead source: the pinned account still at or before T_req refunds past the stale deadline.
       if (market.markTs === undefined || market.markTs <= tReq) return fill(base.remaining);
-      const t = await pythTarget(c.opts.pyth.hermes, feedHex, tReq);
-      if (t.kind !== "update") throw new NothingToSend(t.kind === "wait" ? "fill price not published yet" : "fill price not available from Hermes yet");
-      await c.opts.pyth.post(t.update, feedHex, (k) => fill([k]));
-      return "sent";
+      if (!c.opts.pyth) throw new NothingToSend("Pyth fills need Hermes (PYTH_API_KEY)");
+      return postPythFill(market, feedHex, tReq, fill, c);
     }
     case "defend": {
       if (ps?.kind !== "pyth") return observeInRangeIx(program, { ...acct, remaining: undefined });
-      return defendPyth(program, market, v, acct, feedHex, c);
+      const scan = await scanEvidence(market, v, feedHex, c, 30);
+      if (!scan.update) throw new NothingToSend(scan.failed ? "Hermes unavailable; the scan resumes next pass" : "no in-range update since the clock started");
+      return postEvidence(program, scan.update, feedHex, acct, c);
     }
     case "fillClose": return fillCloseIx(program, acct);
     case "observe": return markOutOfRangeIx(program, acct);
     // Observed in the same transaction: forfeit checks the gap from the last observation to the price it reads, so a new price that
     // landed after the plan would otherwise turn the forfeit into a clock reset (which returns Ok and looks like success).
     case "forfeit": {
-      // Pyth (ZKP-05): the keeper is a neutral defender too. Evidence the position was back in range is posted instead of forfeiting.
-      if (ps?.kind === "pyth" && c.opts.pyth && (v.closeIndex ?? 0n) !== 0n) {
-        try { return await defendPyth(program, market, v, acct, feedHex, c, 400); } catch (e) { if (!(e instanceof NothingToSend)) throw e; }
+      // Pyth (ZKP-05): the keeper is a neutral defender too. It forfeits a position only after looking at EVERY update since the clock
+      // started (up to a few seconds ago) and finding none in range; evidence found is posted instead, and a scan Hermes could not finish
+      // means no forfeit from this keeper (reported, and resumed next pass).
+      if (ps?.kind === "pyth" && (v.closeIndex ?? 0n) !== 0n) {
+        if (!c.opts.pyth) throw new NothingToSend("not forfeiting a Pyth position without Hermes to check for in-range updates (PYTH_API_KEY)");
+        const scan = await scanEvidence(market, v, feedHex, c, 400);
+        if (scan.update) return postEvidence(program, scan.update, feedHex, acct, c);
+        if (!scan.complete) {
+          c.opts.log?.(`alert m${market.id} forfeit ${short(v.address)}: in-range check incomplete (${scan.failed ? "Hermes failed" : "more history to scan"}); not forfeiting this pass`);
+          throw new NothingToSend("in-range check incomplete");
+        }
       }
       return [...(await markOutOfRangeIx(program, acct)), ...(await forfeitIx(program, { ...acct, keeperUsdc: c.keeperUsdc }))];
     }
     case "sweep": return sweepIx(program, acct);
-    case "resolveStuck": return resolveStuckOpenIx(program, { ...acct, authority: c.signer, usdcMint: market.usdcMint, ownerUsdc: await ownerUsdc(program, market, v) });
+    case "resolveStuck": {
+      const refund = async () => resolveStuckOpenIx(program, { ...acct, authority: c.signer, usdcMint: market.usdcMint, ownerUsdc: await ownerUsdc(program, market, v) });
+      if (ps?.kind !== "pyth") return refund();
+      // Pyth: the authority's refund (collateral only) is for a request whose fill price Hermes' history no longer has. If Hermes has it, the
+      // request is filled at it instead; if Hermes cannot be asked, nothing is concluded.
+      if (!c.opts.pyth) throw new NothingToSend("resolve_stuck_open on Pyth needs Hermes (PYTH_API_KEY)");
+      const fill = async (remaining?: PublicKey[]) => fillOpenIx(program, { ...acct, remaining, filler: c.signer, usdcMint: market.usdcMint, ownerUsdc: await ownerUsdc(program, market, v) });
+      const t = await pythTarget(c.opts.pyth.hermes, feedHex, requestTime(v));
+      if (t.kind === "update") { await c.opts.pyth.post(t.update, feedHex, (k) => fill([k])); return "sent"; }
+      if (t.kind !== "unavailable") throw new NothingToSend(t.kind === "wait" ? "fill price not published yet" : "Hermes unavailable");
+      return refund();
+    }
     default: throw new Error(`unknown action ${a.kind}`);
   }
 }
 
-/** Scans Hermes from where the last pass stopped for an in-range update after the clock started; posts it with observe_in_range, or throws NothingToSend. */
-async function defendPyth(program: ZkProgram, market: ZkMarketView, v: ZkAccountView, acct: { marketId: number; owner: PublicKey; accountId: bigint }, feedHex: string, c: BuildCtx, maxQueries = 30): Promise<"sent"> {
+/** Fills a Pyth request at its fill price from Hermes (posted, used and closed together), or throws NothingToSend. */
+async function postPythFill(market: ZkMarketView, feedHex: string, tReq: number, fill: (remaining?: PublicKey[]) => Promise<TransactionInstruction[]>, c: BuildCtx): Promise<"sent"> {
+  const t = await pythTarget(c.opts.pyth!.hermes, feedHex, tReq);
+  if (t.kind !== "update") throw new NothingToSend(t.kind === "wait" ? "fill price not published yet" : t.kind === "error" ? "Hermes unavailable" : "fill price not in Hermes' history");
+  await c.opts.pyth!.post(t.update, feedHex, (k) => fill([k]));
+  return "sent";
+}
+
+/**
+ * Scans Hermes for in-range evidence from where the last pass stopped, up to HERMES_LAG_SECS before the chain's time. The cursor only moves
+ * past seconds Hermes answered for: a failed query is asked again next pass.
+ */
+async function scanEvidence(market: ZkMarketView, v: ZkAccountView, feedHex: string, c: BuildCtx, maxQueries: number): Promise<EvidenceScan> {
   if (!c.opts.pyth) throw new NothingToSend("no Hermes configured");
   const clock = clockOf(v);
-  const key = `${v.address.toBase58()}:${v.outOfRangeSince}`; // a restarted clock starts a new scan
+  const key = scanKey(market.id, v); // a restarted clock starts a new scan
   const from = c.opts.memory?.scanned.get(key) ?? clock.oorSinceSrc + 1;
-  const r = await pythInRangeEvidence(c.opts.pyth.hermes, feedHex, clock, from, c.now, { maxQueries });
-  c.opts.memory?.scanned.set(key, r.next);
-  if (!r.update) throw new NothingToSend("no in-range update since the clock started");
-  await c.opts.pyth.post(r.update, feedHex, (k) => observeInRangeIx(program, { ...acct, remaining: [k] }));
+  const r = await pythInRangeEvidence(c.opts.pyth.hermes, feedHex, clock, from, c.now - HERMES_LAG_SECS, { maxQueries });
+  // Evidence found is not skipped: the cursor stays on it until observe_in_range lands (the clock then restarts under a new key).
+  c.opts.memory?.scanned.set(key, r.update ? r.update.info.publishTime : r.next);
+  return r;
+}
+
+async function postEvidence(program: ZkProgram, update: HermesUpdate, feedHex: string, acct: { marketId: number; owner: PublicKey; accountId: bigint }, c: BuildCtx): Promise<"sent"> {
+  await c.opts.pyth!.post(update, feedHex, (k) => observeInRangeIx(program, { ...acct, remaining: [k] }));
   return "sent";
 }
 async function ownerUsdc(program: ZkProgram, market: ZkMarketView, v: ZkAccountView): Promise<PublicKey> {
@@ -544,10 +624,23 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
   const tagM = `m${mv.id} `;
   const resolveStuck = opts.resolveStuck === true && mv.authority !== undefined && mv.authority.equals(signer.publicKey);
   let planned = selectActions(planActions({ slot, now, mark: mv.markQ64 ?? 0n, markSlot: mv.markSlot ?? 0, markTs: mv.markTs, market: mv, accounts: views, ext, resolveStuck }), opts.backoff, opts.maxActions ?? 20);
-  // repay_insurance hourly per market.
+  // repay_insurance at most hourly per market, counted from the last one that landed (a failed send is tried again next pass).
   const lastRepay = opts.memory?.lastRepay.get(mv.id);
   if (lastRepay !== undefined && now - lastRepay < REPAY_EVERY_SECS) planned = planned.filter((a) => a.kind !== "repay");
-  else if (planned.some((a) => a.kind === "repay")) opts.memory?.lastRepay.set(mv.id, now);
+  const mem = opts.memory;
+  mem?.prune(mv.id, views);
+  if (mv.priceSource?.kind === "pyth" && !opts.pyth && mem && !mem.warned.has(`nokey:${mv.id}`)) {
+    mem.warned.add(`nokey:${mv.id}`);
+    log(`pyth m${mv.id}: no Hermes (PYTH_API_KEY): this keeper will not fill its requests (except dead-source refunds), defend its positions, or forfeit positions whose clock can be disproved`);
+  }
+  // OC-07: requests still pending well after their window mean fills are failing; report them (hourly per request) before the ring wraps.
+  for (const o of overdueOpens({ slot, market: mv, accounts: views })) {
+    const k = `${mv.id}:${o.account.toBase58()}`;
+    const last = mem?.alerted.get(k);
+    if (last !== undefined && now - last < ALERT_EVERY_SECS) continue;
+    mem?.alerted.set(k, now);
+    log(`alert ${tagM}pending open ${short(o.account)} unfilled ${o.slotsLate} slots past its window`);
+  }
   const byKey = new Map(views.map((v) => [v.address.toBase58(), v]));
   const res: RunResult = { planned, sent: 0, noops: 0, failed: 0 };
   if (planned.some((a) => a.kind === "forfeit")) {
@@ -568,6 +661,7 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
       const ixs = await build(program, mv, a, byKey, { conn, now, slot, signer: signer.publicKey, keeperUsdc, opts });
       if (ixs !== "sent") await sendAndConfirmTransaction(conn, new Transaction().add(...ixs), [signer], { commitment: "confirmed" });
       res.sent++;
+      if (a.kind === "repay") mem?.lastRepay.set(mv.id, now);
       if (a.account) opts.backoff?.record(a.account, false);
       log(`ok ${tag}`);
     } catch (e) {
