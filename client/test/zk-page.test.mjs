@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   initialState, reduce, randomAccountId, sameSignature, openPreview, positionView, rangeBar, graceSecondsLeft, lateClaim, SLOT_SECS,
+  selfFillDue, selfFillTargets, selfFillOffer, isLateOpen, claimRows, SELF_FILL_AFTER_SLOTS, STUCK_OPEN_SLOTS, SELF_FILL_FINAL_ERRORS,
 } from "../dist/zk/page/state.js";
 import { COPY, REQUIRED_STATEMENTS, statusLabel, graceText, shortAddr, fmtUsdc } from "../dist/zk/page/copy.js";
 
@@ -1031,4 +1032,67 @@ test("OC-03: the recover button has its own label and the warning, and appears o
   assert.match(view, /if \(s\.step === "ready" && !s\.v1\) out\.push\(.*COPY\.recoverV1Title.*COPY\.recoverV1Warning.*COPY\.recoverV1Body[\s\S]*?COPY\.recoverV1Button/);
   // The ordinary sign-in copy does not mention the old text, and the sign-in button is a different handler.
   assert.match(view, /onclick: hd\.signIn,/);
+});
+
+// ---- OC-07 self-fill, late opens and ZKP-04 claim rows ----------------------------------------------------------------------------
+const pendingAt = (slot, o = {}) => {
+  let s = reduce(initialState({ ok: true }), { type: "connected", address: "Trader1" });
+  s = reduce(s, { type: "keys-ready" });
+  s = reduce(s, { type: "market", market: { ...market, fillDelaySlots: 2, openWindowSlots: 100, priceKind: "authority", ...o }, slot, now: 10_000 });
+  return reduce(s, { type: "scanned", entries: [{ chain: chain({ status: "pendingOpen", requestSlot: 1_000n }), memo: memo() }] });
+};
+
+test("the page offers 'Fill it now' 30 slots after the earliest fill slot, only while the open is pending", () => {
+  assert.equal(SELF_FILL_AFTER_SLOTS, 30n);
+  assert.deepEqual(selfFillTargets(pendingAt(1_031)), [], "one slot early: the keeper still has time");
+  assert.deepEqual(selfFillTargets(pendingAt(1_032)), [{ account: "AcctA", marketId: 0 }]);
+  const filled = reduce(pendingAt(1_032), { type: "scanned", entries: [{ chain: chain({ status: "open", requestSlot: 1_000n }), memo: memo() }] });
+  assert.deepEqual(selfFillTargets(filled), [], "an open position is never filled again");
+  assert.equal(selfFillDue(chain({ status: "pendingOpen", requestSlot: 1_000n }), {}, 5_000n), false, "no fill delay read yet: wait");
+});
+
+test("no fill offer on a Pyth market, for a request in the stuck range, or after a final answer", () => {
+  assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: "pyth" })), [], "Pyth fills need a posted update: the keeper does them");
+  assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: undefined })), [], "unknown source: no offer");
+  const end = 1_000 + 2 + 100;
+  assert.equal(selfFillTargets(pendingAt(end + Number(STUCK_OPEN_SLOTS))).length, 1, "a late fill or a refund is still the fill's own path");
+  assert.deepEqual(selfFillTargets(pendingAt(end + Number(STUCK_OPEN_SLOTS) + 1)), [], "the authority's resolve_stuck_open range");
+  const s = reduce(pendingAt(1_032), { type: "self-fill-final", account: "AcctA" });
+  assert.equal(selfFillOffer(s, s.positions[0]), false);
+  assert.deepEqual(SELF_FILL_FINAL_ERRORS, ["MarkHistoryWrapped", "NotFillTarget", "WrongStatus"]);
+});
+
+test("the page never fills on its own: only the button does, after a simulation, while busy", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const poll = main.slice(main.indexOf("async function poll"), main.indexOf("\n}\n", main.indexOf("async function poll")));
+  assert.ok(poll.length > 0 && !/selfFill|fillOpenIx/i.test(poll), "nothing in the poll loop fills");
+  const fill = main.slice(main.indexOf("async function doSelfFill"), main.indexOf("\n}\n", main.indexOf("async function doSelfFill")));
+  assert.match(fill, /await run\(/, "runs as a busy action");
+  assert.ok(fill.indexOf("simulateTransaction") > 0 && fill.indexOf("simulateTransaction") < fill.indexOf("await send("), "simulated before the wallet is asked");
+  assert.match(fill, /self-fill-final/);
+  assert.match(main, /fillNow: \(a: string\) => void doSelfFill\(a\)/);
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  assert.match(view, /selfFillOffer\(s, p\)[\s\S]{0,400}hd\.fillNow/);
+});
+
+test("a late open is labelled from its own close request", () => {
+  const view = { rangeLifetimeSecs: 86_400 };
+  assert.equal(isLateOpen(chain({ status: "pendingClose", closedTs: 5_000, rangeExpiry: 91_400 }), view), true);
+  assert.equal(isLateOpen(chain({ status: "pendingClose", closedTs: 5_000, rangeExpiry: 90_000 }), view), false, "an ordinary close");
+  assert.equal(isLateOpen(chain({ status: "open", closedTs: 0, rangeExpiry: 86_400 }), view), false);
+  // The position's own range lifetime decides it (a position opened before a parameter change keeps its old one).
+  assert.equal(isLateOpen(chain({ status: "pendingClose", closedTs: 5_000, rangeExpiry: 8_600, rangeLifetimeSecs: 3_600 }), view), true);
+  assert.equal(isLateOpen(chain({ status: "pendingClose", closedTs: 5_000, rangeExpiry: 91_400, rangeLifetimeSecs: 3_600 }), view), false);
+});
+
+test("a claim balance shows a withdraw row per market, and a withdrawn claim drops it", () => {
+  let s = reduce(initialState({ ok: true, markets: [{ id: 0, coin: "SOL" }, { id: 3, coin: "BTC" }] }), { type: "connected", address: "Trader1" });
+  s = reduce(s, { type: "claims", claims: { 3: 2_500_000n, 0: 0n } });
+  assert.deepEqual(claimRows(s), [{ marketId: 3, coin: "BTC", amount: 2_500_000n }], "an empty claim account shows nothing");
+  s = reduce(s, { type: "claims", claims: { 3: 0n } });
+  assert.deepEqual(claimRows(s), []);
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  assert.match(view, /withdrawClaim\(/, "the row's button withdraws the claim");
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.match(main, /createAssociatedTokenAccountIdempotentInstruction\(external!\.owner, dest/, "the withdraw creates the wallet's USDC account first");
 });

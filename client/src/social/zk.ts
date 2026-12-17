@@ -334,6 +334,7 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
         return { ...base, status: v.status, markQ64: v.markQ64.toString(), pnlHidden: false, ...(v.markQ64 > 0n ? { livePnl: quantoPnl(r.side, N, E, v.markQ64).toString() } : {}) };
       }
       const show = showPnl(r.owner);
+      // close_mark_q64 is read only once settled: while pending it holds a publish time (P0), and a refunded request leaves it 0 (OC-07).
       return { ...base, status: v.status, pnlHidden: !show, ...(show && v.closeMarkQ64 > 0n ? { closedPnl: quantoPnl(r.side, N, E, v.closeMarkQ64).toString() } : {}) };
     }
     // Only theses about a listed market: one posted before a market was delisted is hidden, as its positions are.

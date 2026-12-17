@@ -10,6 +10,8 @@
  * The tester faucet is NOT served here: it runs as its own process (faucet-cli.ts, compose service `zk-faucet`), so the public faucet endpoint
  * never shares a process with this key, the market authority. `--faucet` / ZK_FAUCET=1 are accepted and only logged (an older zk.env keeps working).
  * Logs actions with short account ids only. The keypair is read once and never printed.
+ * `--pyth-cleanup`: closes receiver accounts (posted Pyth updates and their VAAs) this key left open, then exits. With PYTH_API_KEY set the
+ * keeper also does this at startup and hourly, so an interrupted post never keeps its rent.
  */
 import { readFileSync, existsSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
@@ -18,8 +20,8 @@ import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction } from "@solana/spl-token";
 import { zkProgram } from "./program.js";
-import { KeeperBackoff, KeeperUsdcAccounts, loadKeeperKeypair, MultiMarkBot, PythFeedPusher, defaultFeeds, fetchMarkets, afterMarksPosted, chainClock, pythKeyProblem, checkKeyProblem, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
-import { hermesFeedPoster } from "./pythpush.js";
+import { KeeperBackoff, KeeperMemory, KeeperUsdcAccounts, loadKeeperKeypair, MultiMarkBot, PythFeedPusher, defaultFeeds, fetchMarkets, afterMarksPosted, chainClock, pythKeyProblem, checkKeyProblem, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
+import { closeLeftoverPythAccounts, hermesFeedPoster, hermesHistory, historicalPoster } from "./pythpush.js";
 
 function parse(argv: string[]) {
   const o: Record<string, string | true> = {};
@@ -27,7 +29,7 @@ function parse(argv: string[]) {
     const a = argv[i];
     if (!a.startsWith("--")) throw new Error(`unexpected argument ${a}`);
     const k = a.slice(2);
-    if (k === "mark-bot" || k === "faucet") o[k] = true;
+    if (k === "mark-bot" || k === "faucet" || k === "pyth-cleanup") o[k] = true;
     else { const v = argv[++i]; if (v === undefined) throw new Error(`--${k} needs a value`); o[k] = v; }
   }
   return o;
@@ -49,6 +51,8 @@ async function main() {
   const conn = new Connection(rpc, "confirmed");
   const program = zkProgram(new AnchorProvider(conn, new Wallet(signer), { commitment: "confirmed" }), programId, idl);
   const log = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
+  // Cleanup only: reads nothing else and sends nothing but closes of accounts this key posted.
+  if (f["pyth-cleanup"] === true) { await closeLeftoverPythAccounts(conn, signer, log); return; }
 
   const first = await fetchMarkets(conn, program, marketIds);
   const keyProblem = pythKeyProblem(sources, first.markets, process.env.PYTH_API_KEY);
@@ -82,8 +86,18 @@ async function main() {
   let stop = false;
   for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => { stop = true; log(`${sig}: stopping after this pass`); setTimeout(() => process.exit(0), 3_000).unref(); });
   const backoff = new KeeperBackoff();
+  // OC-07 / ZKP-05: Pyth fill prices and in-range evidence come from Hermes history and are posted through the receiver.
+  const pyth = pythKey ? { hermes: hermesHistory({ apiKey: pythKey, hermesUrl: hermesUrl || undefined }), post: historicalPoster(conn, signer, log) } : undefined;
+  let lastCleanup = 0;
+  const memory = new KeeperMemory();
+  // resolve_stuck_open is the market authority's backstop; run only with ZK_RESOLVE_STUCK=1 and the authority key.
+  const resolveStuck = process.env.ZK_RESOLVE_STUCK === "1";
   const warned = new Set<string>();
   while (!stop) {
+    if (pyth && Date.now() - lastCleanup > 3_600_000) {
+      lastCleanup = Date.now();
+      try { await closeLeftoverPythAccounts(conn, signer, log); } catch (e) { log(`pyth cleanup error: ${e instanceof Error ? e.message.split("\n")[0] : "error"}`); }
+    }
     try {
       let scan = await scanZk(conn, program, marketIds);
       await rewards.ensure(scan.markets.values()); // a market created after startup gets its reward account before its first forfeit
@@ -95,7 +109,7 @@ async function main() {
         // The marks (or Pyth updates) just posted, for the plan (one getMultipleAccountsInfo, no second scan), with a slot read after them.
         scan = await afterMarksPosted(scan, () => fetchMarkets(conn, program, marketIds), () => chainClock(conn));
       }
-      const rs = await runPass(conn, program, scan, signer, { log, backoff, sources }, warned);
+      const rs = await runPass(conn, program, scan, signer, { log, backoff, sources, pyth, memory, resolveStuck }, warned);
       let sent = 0, noops = 0, failed = 0, planned = 0;
       for (const r of rs.values()) { sent += r.sent; noops += r.noops; failed += r.failed; planned += r.planned.length; }
       if (planned) log(`pass: ${sent} sent, ${noops} noop, ${failed} failed`);

@@ -235,6 +235,36 @@ The comment said 349/365; the code reads the token 0 halves at 341/357 (349/365 
 
 **Tests.** Unit: `validate_params_bounds_rate_by_fifty_years`, `accrue_funding_saturates_at_the_index_limit`. Integration, in `tests/tests/zk_funding_limit.rs`: `fz4_saturated_index_keeps_close_forfeit_and_set_params_alive` and `request_open_refused_near_the_funding_limit`.
 
+## ZKP-04: refunds no longer depend on the owner's token account
+
+**What.** A refund that cannot be paid to the owner's USDC account is now held for the owner in a claim account, and the request ends either way.
+
+**Fix.**
+- Every refund releases the reserve and the OI share first, then routes the money. It goes to `owner_usdc` when that account is usable (token program, initialized, the market's USDC mint, owned by the owner, not frozen), and otherwise to the owner's **claim account** `["zkclaim", market, owner]`: a program-held USDC token account whose authority is the market PDA, created on demand and paid by the filler (one account per market and owner, never closed by the program, so its rent cannot be farmed).
+- `withdraw_claim` (new, signed by the owner) moves the whole claim balance to a USDC account of the owner's. A zero balance gives `NothingToClaim`. It works for any account status and touches no market accounting.
+- Claim balances are outside the vault, so the vault identity `vault = lp_capital + insurance + escrow` is unchanged.
+- A request that nobody can fill is ended by the deterministic fill (OC-07 below) or, at worst, `resolve_stuck_open`; in every case its liability is released when it ends. See also M4 below (only the owner's ATA can fall back to the claim account).
+
+**Client.** `claimPda` and `withdrawClaimIx` in `client/src/zk/program.ts`. The page reads each listed market's claim account and shows a "Refund waiting" row with a **Withdraw** button, which creates the wallet's USDC account in the same transaction when it is missing.
+
+**Tests.** `zkp04_refund_path_blocked_by_missing_owner_token_account` and `zkp04b_dead_request_without_owner_token_account_stays_liable_forever` (in `zk_audit_1215.rs`, now asserting the fixed behaviour), and `tests/tests/zk_claim.rs`: `refund_goes_to_owner_token_account_when_usable`, `refund_to_frozen_owner_account_goes_to_claim`, `withdraw_claim_pays_owner_and_leaves_account_open`, `claim_rent_is_paid_by_the_filler_once`, `lamports_sent_to_the_claim_address_do_not_block_the_refund`, `a_claim_account_that_is_not_the_owners_pda_is_refused`, `vault_invariant_holds_with_claims`. Page: `a claim balance shows a withdraw row per market, and a withdrawn claim drops it`.
+
+## ZKP-09: insurance tops up the payout reserve, is repaid first, and has a capped, delayed sweep
+
+**What.** Insurance now lends to LP capital when the payout reserve would be short, is repaid before LP withdrawals, and can be moved to LP capital only through a delayed, capped sweep.
+
+**Fix.**
+- **Top-up.** When `request_open` or `set_params` would leave `lp_capital` below the payout reserve, insurance lends the shortfall to `lp_capital` (keeping 10 keeper rewards) before the `BelowReserve` check; the OI-cap check runs after the top-up. The amount lent is recorded in `ZkMarketExt.ins_lent` and an `InsuranceTopUp` event is emitted.
+- **Repay.** Lent insurance is senior to the LP. `lp_withdraw` repays it first (as much as `lp_capital` above the reserve allows), and `repay_insurance` is a permissionless crank that does the same. If every liability has ended and `lp_capital` is 0, the loan is written off (`InsuranceWrittenOff`).
+- **Capped, delayed sweep.** The authority can move insurance to `lp_capital` only through `propose_insurance_sweep(amount)`, then `execute_insurance_sweep` after `INSURANCE_SWEEP_DELAY_SECS` (7 days; 1 hour in devnet builds), or `cancel_insurance_sweep`. One sweep is pending at a time, nothing can be swept while insurance is lent, and each sweep moves at most half of the insurance above a floor of max(50 keeper rewards, 1% of escrowed tiers). See also M2 and M3 below.
+- All of these move value between `lp_capital` and `insurance` only, so the vault identity is unchanged.
+
+**Errors.** `SweepPending`, `SweepNotReady` and `SweepAboveCap` are appended. Match by name.
+
+**Client.** Builders in `client/src/zk/program.ts`. `client/scripts/zk-market-admin.mjs` has `propose-sweep`, `cancel-sweep`, `execute-sweep` and `repay`, and the keeper runs `repay_insurance` when lent insurance can be repaid, or written off once nothing is liable and LP capital is 0. After a repay lands it waits an hour before the next one for that market; a failed repay is tried again on the next pass.
+
+**Tests.** `tests/tests/zk_insurance.rs`: `insurance_tops_up_the_reserve_when_lp_is_short`, `top_up_also_lets_the_oi_cap_see_the_topped_up_capital`, `top_up_keeps_ten_keeper_rewards`, `lp_withdraw_repays_lent_insurance_first`, `lp_withdraw_is_limited_to_capital_above_the_reserve`, `repay_insurance_crank_is_permissionless_and_idempotent`, `lent_insurance_absorbs_payouts_and_is_written_off`, `insurance_sweep_waits_for_its_delay_and_is_capped`, `insurance_sweep_refused_while_insurance_is_lent`, `insurance_sweep_with_nothing_above_floor_fails`, `insurance_sweep_floor_holds_with_a_live_request`. Keeper: the repay crank tests in `client/test/zk-keeper.test.mjs`.
+
 ## OC-07 and ZKP-06: each private open has one fill price, fixed by the price source's history
 
 **What.** A pending open now fills at the first price its source published after the request, whoever fills it and whenever. A request that cannot open at that price is refunded, and on Pyth markets "after the request" is measured in Pyth's own publish times.
@@ -254,6 +284,11 @@ The comment said 349/365; the code reads the token 0 halves at 341/357 (349/365 
 
 **Tests.** Unit: `authority_open_target_is_the_first_ring_entry_after_the_request`, `pyth_open_target_is_the_unique_update_after_the_request`, `request_time_is_the_later_of_p0_and_the_validator_time`. Integration: `tests/tests/zk_fill_target.rs` (first mark wins, refunds carry the fee, late path, legacy refund, ring wrap and the backstop, `resolve_stuck_open_returns_the_collateral_and_keeps_the_open_fee`, outcome independent of slot and caller) and the Pyth cases in `tests/tests/zk_pyth.rs` (P0 stored, chain rule, ZKP-06 clock lag for opens and closes, 60 s rule, unusable fill price, dead source, late path).
 
+**Client (OC-07).** `client/src/zk/filltarget.ts` computes the same fill price as the program (the ring entry, or the Pyth update found through Hermes' history and posted with the Pyth receiver before the fill). The keeper fills a pending open only once its fill price exists or its window has passed, and reports (hourly) any pending open still unfilled a minute past its window. With `ZK_RESOLVE_STUCK=1` and the authority key it runs `resolve_stuck_open`; on Pyth markets only when Hermes answers but no longer has the fill price (if Hermes has it, the request is filled at it; if Hermes cannot be reached, nothing is done that pass). The keeper decides on the signed update it posts (the binary Hermes returns, decoded and checked against the feed id), not on Hermes' JSON. Pyth fills need Hermes (`PYTH_API_KEY`), except the refund of a dead source.
+- On Authority markets the page offers a **Fill it now** button for its owner's pending open about 12 s after the earliest fill slot if nobody has filled it. Nothing is sent until the owner clicks; the fill is simulated first and the wallet is asked only if the simulation passes. The button is not offered on Pyth markets (the keeper fills those), for a request in the `resolve_stuck_open` range, or after the program has answered `MarkHistoryWrapped`, `NotFillTarget` or `WrongStatus`.
+- Every Pyth update the keeper posts is closed afterwards, whether the post or the instruction that used it succeeded or failed (rent returns to the keeper). `npm run zk:keeper -- --pyth-cleanup` closes any posted accounts left by an interrupted run; the keeper also does this at startup and hourly when Hermes is configured.
+- Tests: `client/test/zk-filltarget.test.mjs`, the planning and build tests in `zk-keeper.test.mjs`, and the fill-button tests in `zk-page.test.mjs`.
+
 ## ZKP-05: forfeit checks every mark posted during grace, and in-range evidence resets the grace clock
 
 **What.** A position is forfeited only if the price stayed out of its range for the whole grace period. On Authority markets `forfeit` checks the mark history itself; on Pyth markets anyone can reset a running clock with a later in-range price update.
@@ -270,6 +305,8 @@ The comment said 349/365; the code reads the token 0 halves at 341/357 (349/365 
 **Errors.** `NotInRange` is appended after `OpenNotStuck`. Match by name.
 
 **Tests.** Unit: `ring_grace_verdict_scans_every_mark_since_the_clock_started`, `observe_range_records_the_source_time_only_when_the_clock_starts`, `an_expiry_started_clock_records_no_earlier_than_the_expiry`. Integration: `tests/tests/zk_observe.rs` (evidence from before an expiry refused, continuous forfeit, ring wrap resets, Pyth evidence resets, stale, out-of-range, unusable, future and expired evidence refused, source time recorded, ZKP-02 relief after a reset, legacy clock), the port `zkp05_selective_out_of_range_observation_forfeits_a_mostly_in_range_position` in `zk_audit_1215.rs`, and `zk_audit.rs` `l1_position_back_in_range_inside_the_grace_is_no_longer_forfeited` (it documented this limitation and now asserts the fix).
+
+**Client (ZKP-05).** On Pyth markets the keeper scans Hermes' history for every running clock, from where its last scan stopped up to five seconds before the chain's time, and posts the first in-range update it finds with `observe_in_range`. It does this whatever its own price, and before any forfeit. It forfeits a Pyth position only after a complete scan found no in-range update. A Hermes error is retried with backoff; if it persists, the keeper logs an alert, sends nothing, and asks for the same second again next pass. A Pyth market without `PYTH_API_KEY` gets no fills, defends or forfeits from the keeper, and it logs that once. Tests: the defender and forfeit tests in `client/test/zk-keeper.test.mjs` and the evidence-scan tests in `zk-filltarget.test.mjs`.
 
 ## Review follow-ups to the market extension, insurance and claim changes (M2 to M6)
 
