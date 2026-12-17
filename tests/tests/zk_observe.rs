@@ -1,4 +1,4 @@
-//! ZKP-05: a grace clock that was observed only at its out-of-range moments cannot forfeit a position that was back in range.
+//! ZKP-05: a position is forfeited only if the price stayed out of its range for the whole grace period.
 //! Authority markets: the forfeit checks every mark posted during grace (the mark ring). Pyth markets: anyone can post in-range
 //! evidence published after the clock started (observe_in_range).
 
@@ -232,6 +232,26 @@ async fn observe_in_range_resets_with_a_later_in_range_pyth_update() {
     env.observe_with(pyth_update(IN, 100_000, T0 + 11, T0 + 10)).await.unwrap();
     env.assert_clock_reset().await;
     assert_eq!(env.account(1).await.status, Status::Open);
+}
+
+/// A clock started because the range expired records no earlier than the expiry, even when the pinned price was published before it:
+/// an in-range price from before the expiry is not evidence for it.
+#[tokio::test]
+async fn an_expiry_started_clock_takes_no_evidence_from_before_the_expiry() {
+    let mut env = setup().await;
+    env.pyth_open_out_of_range().await;
+    env.step(1, T0 + 12).await;
+    env.observe_with(pyth_update(IN, 100_000, T0 + 11, T0 + 10)).await.unwrap();
+    env.assert_clock_reset().await;
+    env.force_account(1, |a| a.range_expiry = T0 + 20).await;
+    env.step(1, T0 + 25).await;
+    // In range, but expired by validator time; the pinned price was published before the expiry.
+    env.pyth_oor(IN, T0 + 15, T0 + 11).await;
+    let a = env.account(1).await;
+    assert!(a.out_of_range_since > 0, "expiry starts the clock");
+    assert_eq!(a.close_index, (T0 + 20) as u128, "the clock's source time is the expiry");
+    fails_with(env.observe_with(pyth_update(IN, 100_000, T0 + 18, T0 + 15)).await, ZkError::NotInRange);
+    fails_with(env.observe_with(pyth_update(IN, 100_000, T0 + 22, T0 + 18)).await, ZkError::NotInRange);
 }
 
 #[tokio::test]
