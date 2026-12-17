@@ -479,13 +479,15 @@ impl ZkAccount {
     // Out of range starts the clock, or restarts it after a gap in observation (the position may have been back in range unseen); back
     // in range and unexpired resets it. Slot 0 means "in range", so a started clock never stores 0. ZKP-05: starting or restarting the
     // clock also records `src_time` (the price's source time: Pyth publish time, otherwise the validator time) in `close_index`, which
-    // holds oor_since_src while Open or PendingClose (0 = not running, or a clock started before this release).
+    // holds oor_since_src while Open or PendingClose (0 = not running, or a clock started before this release). A clock started by expiry
+    // records no earlier than `range_expiry`, so a price from before the expiry is never in-range evidence for it.
     pub fn observe_range(&mut self, mark: u128, price_slot: u64, max_mark_age_slots: u64, slot: u64, now: i64, src_time: i64) {
         if self.out_of_range(mark, now) {
             let gap = price_slot.saturating_sub(self.oor_price_slot) > max_mark_age_slots;
             if self.out_of_range_since == 0 || gap {
                 self.out_of_range_since = slot.max(1);
-                self.close_index = src_time.max(1) as u128;
+                let src = if now > self.range_expiry { src_time.max(self.range_expiry) } else { src_time };
+                self.close_index = src.max(1) as u128;
             }
             self.oor_price_slot = price_slot;
         } else {
@@ -1708,5 +1710,27 @@ mod tests {
         assert_eq!((a.out_of_range_since, a.oor_since_src()), (300, 900), "a gap restarts it");
         a.observe_range(100, 310, 150, 310, 0, 910);
         assert_eq!((a.out_of_range_since, a.oor_price_slot, a.close_index), (0, 0, 0));
+    }
+
+    #[test]
+    fn an_expiry_started_clock_records_no_earlier_than_the_expiry() {
+        let mut a = ZkAccount::try_deserialize(&mut &{
+            let mut d = ZkAccount::DISCRIMINATOR.to_vec();
+            d.extend(vec![0u8; ZkAccount::INIT_SPACE]);
+            d
+        }[..])
+        .unwrap();
+        (a.lo, a.hi, a.range_expiry) = (90, 110, 1_000);
+        // In range but expired, observed with a price published 100 s before the expiry: the clock's source time is the expiry.
+        a.observe_range(100, 10, 150, 10, 1_005, 900);
+        assert_eq!((a.out_of_range_since, a.oor_since_src()), (10, 1_000));
+        a.reset_grace_clock();
+        // A price published after the expiry keeps its own time.
+        a.observe_range(100, 20, 150, 20, 1_020, 1_010);
+        assert_eq!(a.oor_since_src(), 1_010);
+        a.reset_grace_clock();
+        // Out of range and unexpired: unchanged rule.
+        a.observe_range(80, 30, 150, 30, 990, 950);
+        assert_eq!(a.oor_since_src(), 950);
     }
 }
