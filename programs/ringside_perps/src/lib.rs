@@ -25,6 +25,22 @@ pub const TWAP_WINDOW_SLOTS: u64 = 750; // ~5 minutes
 pub const BAND_BPS: u128 = 1_500; // mark moves at most 15% per window
 pub const FILL_DELAY_SLOTS: u64 = 2;
 pub const ORDER_EXPIRY_SLOTS: u64 = 150;
+/// Opening queue (PR 13, devnet only until the outside audit and a risk review):
+/// increases requested during a launch's opening window fill together right
+/// after its cross, at the cross price, pro rata per side under a cap.
+/// Slots after the cross during which queued orders fill; later ones are refunded,
+/// and new increases on the market wait while queued orders are left (bounded by this).
+pub const OPENING_FILL_SLOTS: u64 = 50;
+/// Each side's opening interest is capped at this share of the market's OI cap
+/// at the first fill (and never above the skew cap). Equal to one account's share,
+/// so a single queued order is never cut by the account cap more than by the ratio.
+pub const OPENING_OI_BPS: u128 = MAX_ACCOUNT_SHARE_BPS;
+/// Queued orders fill only while the mark is within this distance of the cross price.
+pub const OPENING_FILL_BAND_BPS: u128 = 500;
+/// A queued order's owner may cancel it only this long after requesting it: the
+/// longest window (750 slots) plus the usual expiry. Before that anyone can clear it
+/// through `execute_order`, which refunds it once the fill slots have passed.
+pub const OPENING_CANCEL_SLOTS: u64 = 750 + ORDER_EXPIRY_SLOTS;
 pub const FUNDING_SCALE: i128 = 1_000_000_000_000; // 1e12
 pub const FUNDING_BASE_PER_HOUR: i128 = 500_000_000; // 0.05% at full skew
 pub const FUNDING_MAX_PER_HOUR: i128 = 5_000_000_000; // 0.5%
@@ -442,9 +458,10 @@ pub mod ringside_perps {
         let clock = Clock::get()?;
         let curve = &ctx.accounts.curve;
         require!(!curve.complete, PerpsError::CurveGraduated);
-        // A market made during the opening window would anchor at a launch price the
-        // cross is about to leave. It waits for the cross (the first trade or the keeper).
-        require!(curve.opening_status != ringside_launch::OPENING_WINDOW, PerpsError::OpeningNotCrossed);
+        // A market made during the opening window takes queued orders only
+        // (`request_opening_order`) and re-anchors at the cross price once the cross
+        // happens (`anchor_at_cross`), so it never trades at the launch price.
+        let in_window = curve.opening_status == ringside_launch::OPENING_WINDOW;
         let reg = &mut ctx.accounts.registry;
         if reg.max_live_tier0 == 0 {
             reg.max_live_tier0 = DEFAULT_MAX_LIVE_TIER0;
@@ -473,6 +490,7 @@ pub mod ringside_perps {
         m.grad_price_q64 = 0;
         m.vol_snap_slot = clock.slot;
         m.vol_snap_fees = curve.creator_fees_locked;
+        m.opening_end_slot = if in_window { curve.window_end_slot } else { 0 };
         m.open_positions = 0;
         m.units_long = 0;
         m.units_short = 0;
@@ -492,6 +510,8 @@ pub mod ringside_perps {
         // by anyone at whatever price the market shows at that moment.
         require!(args.acceptable_price_q64 > 0, PerpsError::AcceptablePriceRequired);
         let slot = Clock::get()?.slot;
+        // During the opening window an increase goes through `request_opening_order`.
+        require!(args.kind != ORDER_INCREASE || slot >= ctx.accounts.market.opening_end_slot, PerpsError::UseOpeningQueue);
 
         if args.kind == ORDER_INCREASE {
             require!(!ctx.accounts.vault.paused, PerpsError::Paused);
@@ -532,13 +552,74 @@ pub mod ringside_perps {
         o.request_slot = slot;
         o.bump = ctx.bumps.order;
         o.rent_payer = ctx.accounts.payer.key();
+        o.opening = false;
+        Ok(())
+    }
+
+    /// Opening queue (PR 13): an increase requested during the launch's opening
+    /// window. Its collateral is escrowed now; it fills right after the cross at the
+    /// cross price, pro rata with the other queued orders on its side under the
+    /// side's opening cap (`execute_order`). Public orders only: private (ZK)
+    /// markets have no queue.
+    pub fn request_opening_order(ctx: Context<RequestOpeningOrder>, args: OrderArgs) -> Result<()> {
+        require!(args.side <= 1 && args.kind == ORDER_INCREASE, PerpsError::BadArgs);
+        require!(args.acceptable_price_q64 > 0, PerpsError::AcceptablePriceRequired);
+        require!(args.size_usd > 0 && args.collateral > 0, PerpsError::ZeroAmount);
+        let slot = Clock::get()?.slot;
+        let m = &mut ctx.accounts.market;
+        require!(slot < m.opening_end_slot, PerpsError::OpeningQueueClosed);
+        require!(!ctx.accounts.vault.paused, PerpsError::Paused);
+        require!(!m.reduce_only, PerpsError::ReduceOnly);
+        // Size counts toward the side's pro-rata total, so it has to be backed now:
+        // within the tier's leverage on the escrowed collateral.
+        require!((args.collateral as u128) * tier_params(m.tier).max_leverage >= args.size_usd as u128, PerpsError::Leverage);
+        token::transfer(
+            CpiContext::new(
+                ctx.accounts.token_program.to_account_info(),
+                Transfer {
+                    from: ctx.accounts.owner_usdc.to_account_info(),
+                    to: ctx.accounts.vault_usdc.to_account_info(),
+                    authority: ctx.accounts.owner.to_account_info(),
+                },
+            ),
+            args.collateral,
+        )?;
+        ctx.accounts.vault.trader_collateral += args.collateral;
+        let side = args.side as usize;
+        m.queued_usd[side] = m.queued_usd[side].saturating_add(args.size_usd);
+        m.queued_orders += 1;
+
+        let p = &mut ctx.accounts.position;
+        if p.owner == Pubkey::default() {
+            p.owner = ctx.accounts.owner.key();
+            p.market = m.key();
+            p.side = args.side;
+            p.bump = ctx.bumps.position;
+        }
+        let o = &mut ctx.accounts.order;
+        o.owner = ctx.accounts.owner.key();
+        o.market = m.key();
+        o.side = args.side;
+        o.kind = ORDER_INCREASE;
+        o.collateral = args.collateral;
+        o.size_usd = args.size_usd;
+        o.acceptable_price_q64 = args.acceptable_price_q64;
+        o.request_slot = slot;
+        o.bump = ctx.bumps.order;
+        o.rent_payer = ctx.accounts.payer.key();
+        o.opening = true;
+        emit!(OpeningOrderQueued { owner: o.owner, market: o.market, side: o.side, size_usd: o.size_usd, collateral: o.collateral });
         Ok(())
     }
 
     /// Owner can reclaim escrowed collateral from an order no keeper filled.
     pub fn cancel_order(ctx: Context<CancelOrder>) -> Result<()> {
         let slot = Clock::get()?.slot;
-        require!(slot >= ctx.accounts.order.request_slot + ORDER_EXPIRY_SLOTS, PerpsError::NotExpired);
+        let o = &ctx.accounts.order;
+        // A queued order is part of its side's pro-rata total until it is filled or
+        // refunded, so its owner can't pull it out around the cross.
+        let wait = if o.opening { OPENING_CANCEL_SLOTS } else { ORDER_EXPIRY_SLOTS };
+        require!(slot >= o.request_slot + wait, PerpsError::NotExpired);
         let amount = ctx.accounts.order.collateral;
         if amount > 0 {
             ctx.accounts.vault.trader_collateral -= amount;
@@ -552,7 +633,17 @@ pub mod ringside_perps {
         let clock = Clock::get()?;
         let order = &ctx.accounts.order;
         require!(clock.slot >= order.request_slot + FILL_DELAY_SLOTS, PerpsError::TooEarly);
-        if clock.slot >= order.request_slot + ORDER_EXPIRY_SLOTS {
+        let cross_slot = ctx.accounts.curve.opened_slot;
+        let expired = if order.opening {
+            // A queued order waits for the cross, then has OPENING_FILL_SLOTS to fill.
+            require!(ctx.accounts.curve.opening_status == ringside_launch::OPENING_CROSSED, PerpsError::OpeningNotCrossed);
+            // Every way out of this call (fill or refund) closes the order.
+            ctx.accounts.market.queued_orders = ctx.accounts.market.queued_orders.saturating_sub(1);
+            clock.slot >= cross_slot + OPENING_FILL_SLOTS
+        } else {
+            clock.slot >= order.request_slot + ORDER_EXPIRY_SLOTS
+        };
+        if expired {
             // An expired order is never filled: the price it was placed against is
             // stale, and a late fill would let anyone choose the moment. Anyone may
             // clear it, and the escrow always goes back to the owner (cancel_order
@@ -579,6 +670,12 @@ pub mod ringside_perps {
             PerpsError::OpeningNotCrossed
         );
         let market = &mut ctx.accounts.market;
+        // New increases wait while the opening queue fills, so they can't take its room.
+        require!(
+            order.opening || order.kind != ORDER_INCREASE || !opening_queue_busy(market, &ctx.accounts.curve, clock.slot),
+            PerpsError::OpeningQueueBusy
+        );
+        anchor_at_cross(market, &ctx.accounts.curve);
         let view = price_view(market, &ctx.accounts.curve, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         accrue_funding(market, &ctx.accounts.vault, view.sol_reserve, clock.unix_timestamp)?;
         let (mark, clamped) = mark_price(market, &view, clock.slot);
@@ -586,7 +683,34 @@ pub mod ringside_perps {
         let pos = &mut ctx.accounts.position;
         let vault = &mut ctx.accounts.vault;
         let is_long = order.side == SIDE_LONG;
-        let px = execution_price(mark, view.spot, is_long, order.kind == ORDER_INCREASE);
+        let px = if order.opening {
+            // Every queued order fills at the one price the batch discovered.
+            let cross = ctx.accounts.curve.cross_price_q64();
+            if !within_bps(mark, cross, OPENING_FILL_BAND_BPS) {
+                refund_order(vault, order, &ctx.accounts.vault_usdc, &ctx.accounts.owner_usdc, &ctx.accounts.token_program, REJECT_PRICE)?;
+                return Ok(());
+            }
+            if !market.opening_set {
+                // First queued fill: fix each side's fill ratio from the queue totals and
+                // the caps now, so the order the keeper fills them in changes nothing.
+                let lp_value = lp_assets(vault, ctx.accounts.vault_usdc.amount);
+                let cap = oi_cap(market, vault, view.sol_reserve, clock.unix_timestamp)?.min(lp_oi_cap(lp_value));
+                let side_cap = opening_side_cap(cap, vault.skew_cap_bps);
+                market.opening_fill_bps = [opening_fill_bps(side_cap, market.queued_usd[0]), opening_fill_bps(side_cap, market.queued_usd[1])];
+                market.opening_set = true;
+                emit!(OpeningFillSet {
+                    market: market.key(),
+                    price_q64: cross,
+                    queued_long_usd: market.queued_usd[0],
+                    queued_short_usd: market.queued_usd[1],
+                    fill_bps_long: market.opening_fill_bps[0],
+                    fill_bps_short: market.opening_fill_bps[1],
+                });
+            }
+            cross
+        } else {
+            execution_price(mark, view.spot, is_long, order.kind == ORDER_INCREASE)
+        };
 
         // Always bounded: request_order refuses a zero price.
         let within = if (order.kind == ORDER_INCREASE) == is_long {
@@ -613,13 +737,32 @@ pub mod ringside_perps {
             // new risk gets smaller caps, lower leverage and a fee surcharge. Closes never do.
             roll_vol_ref(market, view.twap, clock.slot);
             let vp = vol_params(vol_level(view.twap, vol_baseline(market, view.twap)));
-            let fee = mul_bps(order.size_usd, tp.fee_bps + vp.fee_surcharge_bps);
+            let cap = oi_cap(market, vault, view.sol_reserve, clock.unix_timestamp)?.min(lp_oi_cap(lp_value));
+            let cap = (cap as u128 * vp.cap_bps / BPS) as u64;
+            // A queued order fills at its side's ratio, and never past one account's share
+            // of the cap; the collateral that isn't used goes back to its owner.
+            let (size_usd, collateral) = if order.opening {
+                let room = ((cap as u128) * MAX_ACCOUNT_SHARE_BPS / BPS) as u64;
+                opening_fill(order.size_usd, order.collateral, market.opening_fill_bps[order.side as usize], room.saturating_sub(pos.size_usd))
+            } else {
+                (order.size_usd, order.collateral)
+            };
+            if size_usd == 0 {
+                refund_order(vault, order, &ctx.accounts.vault_usdc, &ctx.accounts.owner_usdc, &ctx.accounts.token_program, REJECT_OPENING_CAP)?;
+                return Ok(());
+            }
+            let fee = mul_bps(size_usd, tp.fee_bps + vp.fee_surcharge_bps);
             // F2: collateral that can't even pay the open fee is refunded, not an arithmetic abort that
             // would block the keeper until the order expires. Checked before anything is realised.
             let owed_now = if pos.size_usd > 0 { funding_owed(pos, market.funding_index) } else { 0 };
-            if (pos.collateral as i128) - owed_now + (order.collateral as i128) < fee as i128 {
+            if (pos.collateral as i128) - owed_now + (collateral as i128) < fee as i128 {
                 refund_order(vault, order, &ctx.accounts.vault_usdc, &ctx.accounts.owner_usdc, &ctx.accounts.token_program, REJECT_COLLATERAL)?;
                 return Ok(());
+            }
+            let unused = order.collateral - collateral;
+            if unused > 0 {
+                vault.trader_collateral -= unused;
+                pay_from_vault(vault, &ctx.accounts.vault_usdc, &ctx.accounts.owner_usdc, &ctx.accounts.token_program, unused)?;
             }
             // Realise funding into collateral before changing size.
             if pos.size_usd > 0 {
@@ -627,16 +770,14 @@ pub mod ringside_perps {
                 pos.collateral = apply_signed(pos.collateral, -owed)?;
                 vault.trader_collateral = apply_signed(vault.trader_collateral, -owed)?;
             }
-            let new_collateral = pos.collateral + order.collateral - fee;
-            let new_size = pos.size_usd + order.size_usd;
+            let new_collateral = pos.collateral + collateral - fee;
+            let new_size = pos.size_usd + size_usd;
             require!((new_collateral as u128) * tp.max_leverage.min(vp.max_leverage) >= new_size as u128, PerpsError::Leverage);
 
-            let cap = oi_cap(market, vault, view.sol_reserve, clock.unix_timestamp)?.min(lp_oi_cap(lp_value));
-            let cap = (cap as u128 * vp.cap_bps / BPS) as u64;
             let side_oi = if is_long { market.oi_long } else { market.oi_short };
-            require!(side_oi + order.size_usd <= cap.saturating_mul(GROSS_CAP_MULT), PerpsError::OiCap);
+            require!(side_oi + size_usd <= cap.saturating_mul(GROSS_CAP_MULT), PerpsError::OiCap);
             require!((new_size as u128) * BPS <= (cap as u128) * MAX_ACCOUNT_SHARE_BPS, PerpsError::AccountCap);
-            let delta = if is_long { order.size_usd as i128 } else { -(order.size_usd as i128) };
+            let delta = if is_long { size_usd as i128 } else { -(size_usd as i128) };
             let net_after = market.oi_long as i128 - market.oi_short as i128 + delta;
             // An order that reduces the net exposure is never refused for it, even when a tightened
             // cap (volatility guard, small vault) leaves the market above the skew limit.
@@ -647,7 +788,7 @@ pub mod ringside_perps {
             pos.entry_price_q64 = if pos.size_usd == 0 {
                 px
             } else {
-                let units = ((pos.size_usd as u128) << 64) / pos.entry_price_q64 + ((order.size_usd as u128) << 64) / px;
+                let units = ((pos.size_usd as u128) << 64) / pos.entry_price_q64 + ((size_usd as u128) << 64) / px;
                 // F3: dust sizes at a high price floor both terms to 0: no average to take, use the fill price.
                 if units == 0 { px } else { ((new_size as u128) << 64) / units }
             };
@@ -655,7 +796,7 @@ pub mod ringside_perps {
             pos.collateral = new_collateral;
             pos.funding_snapshot = market.funding_index;
             pos.opened_slot = clock.slot;
-            if is_long { market.oi_long += order.size_usd } else { market.oi_short += order.size_usd }
+            if is_long { market.oi_long += size_usd } else { market.oi_short += size_usd }
             sync_position(vault, market, order.side, (old_size, old_entry), (pos.size_usd, pos.entry_price_q64), net0);
             // Only an open that adds net exposure is gated; one that reduces it never is.
             require!(net_oi(market) <= net0 || net_within_lp(vault.net_oi_total, lp_value), PerpsError::OiUtilization);
@@ -693,6 +834,7 @@ pub mod ringside_perps {
         let clock = Clock::get()?;
         let lp_value = lp_assets(&ctx.accounts.vault, ctx.accounts.vault_usdc.amount);
         let market = &mut ctx.accounts.market;
+        anchor_at_cross(market, &ctx.accounts.curve);
         let view = price_view(market, &ctx.accounts.curve, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         accrue_funding(market, &ctx.accounts.vault, view.sol_reserve, clock.unix_timestamp)?;
         let (mark, _) = mark_price(market, &view, clock.slot);
@@ -749,6 +891,7 @@ pub mod ringside_perps {
         // refreshed at it BEFORE the budget check. Both used to be read from the last crank, so a stale
         // snapshot (the price moved back since) let anyone push a healthy market into ADL and a sticky
         // reduce-only. `lp_assets` subtracts `vault.unrealised_profit`, which the refresh changes.
+        anchor_at_cross(market, &ctx.accounts.curve);
         let view = price_view(market, &ctx.accounts.curve, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         accrue_funding(market, vault, view.sol_reserve, clock.unix_timestamp)?;
         let (mark, _) = mark_price(market, &view, clock.slot);
@@ -1208,6 +1351,59 @@ pub const ORDER_CLOSE: u8 = 1;
 /// attacker liquidate healthy positions and swap back.
 pub fn execution_price(mark: u128, spot: u128, is_long: bool, opening: bool) -> u128 {
     if is_long == opening { mark.max(spot) } else { mark.min(spot) }
+}
+
+/// A market made during its launch's opening window (`opening_end_slot > 0`) was
+/// anchored before any price existed. The first time anything prices it after the
+/// cross, its band anchor moves to the cross price and its volatility references
+/// restart, so neither compares the market with the launch price nobody traded at.
+pub fn anchor_at_cross(m: &mut Market, curve: &Curve) {
+    if m.opening_end_slot == 0 || curve.opening_status != ringside_launch::OPENING_CROSSED || m.band_anchor_slot >= curve.opened_slot {
+        return;
+    }
+    m.band_anchor_q64 = curve.cross_price_q64();
+    m.band_anchor_slot = curve.opened_slot;
+    m.vol_ref_q64 = 0;
+    m.vol_ref_slot = 0;
+    m.vol_prev_q64 = 0;
+}
+
+/// True while queued opening orders are left and still inside their fill slots:
+/// other increases wait (at most OPENING_FILL_SLOTS after the cross).
+pub fn opening_queue_busy(m: &Market, curve: &Curve, slot: u64) -> bool {
+    m.queued_orders > 0 && curve.opening_status == ringside_launch::OPENING_CROSSED && slot < curve.opened_slot + OPENING_FILL_SLOTS
+}
+
+/// Each side's opening cap: OPENING_OI_BPS of the market's OI cap, never above the
+/// skew cap, so a queue on one side only can still fill in full up to it.
+pub fn opening_side_cap(cap: u64, skew_cap_bps: u16) -> u64 {
+    ((cap as u128) * OPENING_OI_BPS.min(skew_cap_bps as u128) / BPS) as u64
+}
+
+/// The share (bps) of every queued order on a side that fills: all of it when the
+/// side's queue fits its cap, else cap / queue, rounded down so the side never
+/// goes over.
+pub fn opening_fill_bps(side_cap: u64, queued: u64) -> u16 {
+    if queued == 0 {
+        return BPS as u16;
+    }
+    ((side_cap as u128) * BPS / (queued as u128)).min(BPS) as u16
+}
+
+/// A queued order's fill: its size at the side's ratio, no larger than `room`
+/// (what is left of one account's share), and the collateral in the same
+/// proportion (rounded down: leverage never rises).
+pub fn opening_fill(size: u64, collateral: u64, fill_bps: u16, room: u64) -> (u64, u64) {
+    let filled = (((size as u128) * fill_bps as u128 / BPS) as u64).min(room);
+    if size == 0 {
+        return (0, 0);
+    }
+    (filled, ((collateral as u128) * filled as u128 / size as u128) as u64)
+}
+
+/// True when `a` is within `bps` of `b`.
+pub fn within_bps(a: u128, b: u128, bps: u128) -> bool {
+    a.abs_diff(b).saturating_mul(BPS) <= b.saturating_mul(bps)
 }
 
 /// On-chain subset of the paper engine's volatility overlay (docs/vol-risk.md). The paper
@@ -1671,6 +1867,9 @@ pub const REJECT_WARMUP: u8 = 2;
 pub const REJECT_PAUSED: u8 = 3;
 /// F2: an increase whose collateral (with the position's, net of funding) is below its open fee.
 pub const REJECT_COLLATERAL: u8 = 4;
+/// A queued opening order with nothing left to fill: its side's opening cap was zero,
+/// or its owner's account share was used up.
+pub const REJECT_OPENING_CAP: u8 = 5;
 
 /// Returns an order's escrowed collateral to its owner and reports the rejection.
 fn refund_order<'info>(
@@ -1958,6 +2157,7 @@ pub fn note_lp_needed(v: &mut Vault, m: &Market) {
 /// The refresh `crank_funding` does, shared with the checkpoint.
 #[inline(never)]
 fn crank_market(v: &mut Vault, m: &mut Market, curve: &Curve, rem: &[AccountInfo], clock: &Clock) -> Result<()> {
+    anchor_at_cross(m, curve);
     let view = price_view(m, curve, rem, clock.slot, clock.unix_timestamp)?;
     accrue_funding(m, v, view.sol_reserve, clock.unix_timestamp)?;
     let (mark, _) = mark_price(m, &view, clock.slot);
@@ -2234,6 +2434,18 @@ pub struct Market {
     /// Epoch of the checkpoint sweep that last counted this market (0 = none, or it left the active set
     /// since). APPENDED after `vol_prev_q64`; `resize_market` grows older markets.
     pub checkpoint_epoch: u64,
+    /// Opening queue (PR 13). APPENDED after `checkpoint_epoch`. The launch's
+    /// `window_end_slot` for a market made during its opening window, else 0
+    /// (markets made after the cross, and older markets once resized).
+    pub opening_end_slot: u64,
+    /// Total size queued per side (long, short): the denominator of the pro-rata fill.
+    pub queued_usd: [u64; 2],
+    /// Queued orders not yet filled or refunded.
+    pub queued_orders: u32,
+    /// True once the first queued order filled and fixed `opening_fill_bps`.
+    pub opening_set: bool,
+    /// Share (bps) of every queued order that fills, per side.
+    pub opening_fill_bps: [u16; 2],
 }
 
 #[account]
@@ -2266,6 +2478,9 @@ pub struct OrderRequest {
     pub request_slot: u64,
     pub bump: u8,
     pub rent_payer: Pubkey,
+    /// Requested during the opening window (`request_opening_order`). APPENDED:
+    /// upgrade with no orders open, since a shorter account doesn't read.
+    pub opening: bool,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
@@ -2494,6 +2709,36 @@ pub struct RequestOrder<'info> {
     pub vault: Box<Account<'info, Vault>>,
     #[account(mut, seeds = [SEED_VAULT_USDC], bump)]
     pub vault_usdc: Box<Account<'info, TokenAccount>>,
+    pub market: Box<Account<'info, Market>>,
+    #[account(
+        init_if_needed, payer = payer, space = 8 + Position::INIT_SPACE,
+        seeds = [SEED_POSITION, owner.key().as_ref(), market.key().as_ref(), &[args.side]], bump
+    )]
+    pub position: Box<Account<'info, Position>>,
+    #[account(
+        init, payer = payer, space = 8 + OrderRequest::INIT_SPACE,
+        seeds = [SEED_ORDER, owner.key().as_ref(), market.key().as_ref(), &[args.side]], bump
+    )]
+    pub order: Box<Account<'info, OrderRequest>>,
+    #[account(mut, token::mint = vault.usdc_mint, token::authority = owner)]
+    pub owner_usdc: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(args: OrderArgs)]
+pub struct RequestOpeningOrder<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    /// Pays rent for the order and, the first time, the position, as in `request_order`.
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(mut, seeds = [SEED_VAULT], bump = vault.bump)]
+    pub vault: Box<Account<'info, Vault>>,
+    #[account(mut, seeds = [SEED_VAULT_USDC], bump)]
+    pub vault_usdc: Box<Account<'info, TokenAccount>>,
+    #[account(mut)]
     pub market: Box<Account<'info, Market>>,
     #[account(
         init_if_needed, payer = payer, space = 8 + Position::INIT_SPACE,
@@ -2819,6 +3064,25 @@ pub struct SettlementClaimed {
 }
 
 #[event]
+pub struct OpeningOrderQueued {
+    pub owner: Pubkey,
+    pub market: Pubkey,
+    pub side: u8,
+    pub size_usd: u64,
+    pub collateral: u64,
+}
+
+#[event]
+pub struct OpeningFillSet {
+    pub market: Pubkey,
+    pub price_q64: u128,
+    pub queued_long_usd: u64,
+    pub queued_short_usd: u64,
+    pub fill_bps_long: u16,
+    pub fill_bps_short: u16,
+}
+
+#[event]
 pub struct OrderRejected {
     pub owner: Pubkey,
     pub market: Pubkey,
@@ -2966,6 +3230,13 @@ pub enum PerpsError {
     PositionOpen,
     #[msg("The launch is still in its opening window: wait for the cross")]
     OpeningNotCrossed,
+    /// Appended (PR 13).
+    #[msg("The launch is in its opening window: queue the order with request_opening_order")]
+    UseOpeningQueue,
+    #[msg("The opening window has closed: use request_order")]
+    OpeningQueueClosed,
+    #[msg("Queued opening orders are still filling: try again in a few slots")]
+    OpeningQueueBusy,
 }
 
 /// Off-chain test hooks: thin public wrappers over the program's private pure helpers so the
@@ -3029,6 +3300,106 @@ mod tests {
         assert_eq!(graduated_sol_reserve(&c, 0), 0);
     }
 
+    fn opening_curve(status: u8, opened_slot: u64, batch_tokens_out: u64) -> Curve {
+        use ringside_launch::{Observation, OBSERVATIONS};
+        Curve {
+            mint: Pubkey::default(), creator: Pubkey::default(), name: String::new(), symbol: String::new(), uri: String::new(),
+            virtual_sol: 1, virtual_tokens: 1, real_sol: 0, real_tokens: 0, creator_fees_owed: 0, dev_locked_tokens: 0, dev_unlock_ts: 0,
+            complete: false, migrated: false, created_slot: 0, created_ts: 0, price_cumulative: 0, last_price_q64: 0, last_slot: 0,
+            observations: [Observation::default(); OBSERVATIONS], obs_index: 0, obs_count: 1, bump: 0, creator_fees_locked: 0,
+            window_end_slot: 300, batch_cap_tokens: 0, batch_gross_lamports: 0, batch_depositors: 0, batch_tokens_out,
+            batch_spent_lamports: 0, opened_slot, dev_deposit_lamports: 0, opening_status: status, batch_step_lamports: [0; 32],
+        }
+    }
+
+    #[test]
+    fn opening_fill_ratio_is_pro_rata_and_never_over_the_cap() {
+        assert_eq!(opening_fill_bps(1_000, 0), 10_000, "an empty side fills in full");
+        assert_eq!(opening_fill_bps(1_000, 800), 10_000, "a queue under the cap fills in full");
+        assert_eq!(opening_fill_bps(1_000, 4_000), 2_500);
+        assert_eq!(opening_fill_bps(0, 4_000), 0, "no cap: nothing fills");
+        assert_eq!(opening_fill_bps(1, 3), 3_333, "rounded down");
+        // Whatever the split, the filled sizes on a side add up to the cap at most.
+        for (cap, sizes) in [(1_000u64, vec![333u64, 333, 334, 1_000]), (7, vec![1, 1, 1, 1, 1, 1, 1, 1, 1]), (999_999, vec![u64::MAX / 4, 1, 77])] {
+            let queued = sizes.iter().fold(0u64, |a, b| a.saturating_add(*b));
+            let bps = opening_fill_bps(cap, queued);
+            let filled: u128 = sizes.iter().map(|s| opening_fill(*s, *s / 2, bps, u64::MAX).0 as u128).sum();
+            assert!(filled <= cap as u128, "{filled} > {cap}");
+        }
+    }
+
+    #[test]
+    fn opening_fill_keeps_the_collateral_in_proportion() {
+        assert_eq!(opening_fill(1_000, 500, 10_000, u64::MAX), (1_000, 500));
+        assert_eq!(opening_fill(1_000, 500, 2_500, u64::MAX), (250, 125));
+        assert_eq!(opening_fill(1_000, 500, 2_500, 100), (100, 50), "an account's share caps it");
+        assert_eq!(opening_fill(1_000, 500, 0, u64::MAX), (0, 0));
+        assert_eq!(opening_fill(3, 2, 10_000, 1), (1, 0), "collateral rounds down: leverage never rises");
+        assert_eq!(opening_fill(0, 0, 10_000, 5), (0, 0));
+    }
+
+    #[test]
+    fn opening_side_cap_stays_under_the_skew_cap() {
+        assert_eq!(opening_side_cap(10_000, 2_500), 2_000, "OPENING_OI_BPS");
+        assert_eq!(opening_side_cap(10_000, 1_000), 1_000, "a tighter skew cap wins");
+        // A one-sided queue filled to its side cap passes the execute-time skew check.
+        let cap = 1_234_567u64;
+        let side = opening_side_cap(cap, DEFAULT_SKEW_CAP_BPS);
+        assert!((side as u128) * BPS <= (cap as u128) * DEFAULT_SKEW_CAP_BPS as u128);
+        assert!((side as u128) * BPS <= (cap as u128) * MAX_ACCOUNT_SHARE_BPS);
+    }
+
+    #[test]
+    fn a_queued_order_cannot_be_cancelled_before_the_longest_window_and_its_fill_slots() {
+        let longest = *ringside_launch::OPENING_WINDOW_CHOICES.iter().max().unwrap();
+        assert!(OPENING_CANCEL_SLOTS >= longest + ORDER_EXPIRY_SLOTS);
+        assert!(ORDER_EXPIRY_SLOTS >= OPENING_FILL_SLOTS);
+    }
+
+    #[test]
+    fn within_bps_measures_from_the_reference() {
+        assert!(within_bps(105, 100, 500) && within_bps(95, 100, 500));
+        assert!(!within_bps(106, 100, 500) && !within_bps(94, 100, 500));
+        assert!(within_bps(u128::MAX, u128::MAX, 0));
+    }
+
+    #[test]
+    fn a_window_market_reanchors_at_the_cross_once() {
+        let mut m = market(0);
+        m.opening_end_slot = 300;
+        (m.band_anchor_q64, m.band_anchor_slot) = (77, 10);
+        (m.vol_ref_q64, m.vol_ref_slot, m.vol_prev_q64) = (5, 6, 7);
+        // Before the cross nothing moves.
+        anchor_at_cross(&mut m, &opening_curve(ringside_launch::OPENING_WINDOW, 0, 0));
+        assert_eq!((m.band_anchor_q64, m.band_anchor_slot, m.vol_ref_q64), (77, 10, 5));
+        let crossed = opening_curve(ringside_launch::OPENING_CROSSED, 305, 50_000_000_000_000);
+        anchor_at_cross(&mut m, &crossed);
+        assert_eq!((m.band_anchor_q64, m.band_anchor_slot), (crossed.cross_price_q64(), 305));
+        assert!(m.band_anchor_q64 > ringside_launch::initial_price_q64(), "a batch that bought moves the price up");
+        assert_eq!((m.vol_ref_q64, m.vol_ref_slot, m.vol_prev_q64), (0, 0, 0));
+        // Later windows move the anchor as usual; the cross never resets it again.
+        m.band_anchor_slot = 305 + TWAP_WINDOW_SLOTS;
+        m.band_anchor_q64 = 99;
+        anchor_at_cross(&mut m, &crossed);
+        assert_eq!(m.band_anchor_q64, 99);
+        // A market made after the cross (or before PR 13) is never touched.
+        let mut later = market(0);
+        later.band_anchor_q64 = 42;
+        anchor_at_cross(&mut later, &crossed);
+        assert_eq!(later.band_anchor_q64, 42);
+    }
+
+    #[test]
+    fn the_queue_holds_other_increases_only_for_its_fill_slots() {
+        let mut m = market(0);
+        let crossed = opening_curve(ringside_launch::OPENING_CROSSED, 305, 1);
+        assert!(!opening_queue_busy(&m, &crossed, 306), "nothing queued");
+        m.queued_orders = 2;
+        assert!(opening_queue_busy(&m, &crossed, 306));
+        assert!(!opening_queue_busy(&m, &crossed, 305 + OPENING_FILL_SLOTS), "after the fill slots, never");
+        assert!(!opening_queue_busy(&m, &opening_curve(ringside_launch::OPENING_WINDOW, 0, 0), 10), "before the cross the window guard applies");
+    }
+
     fn pos(side: u8, size: u64, collateral: u64, entry: u128) -> Position {
         Position { owner: Pubkey::default(), market: Pubkey::default(), side, collateral, size_usd: size, entry_price_q64: entry, funding_snapshot: 0, opened_slot: 0, bump: 0 }
     }
@@ -3053,6 +3424,7 @@ mod tests {
             band_anchor_q64: entry, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
             reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(),
             grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false, vol_ref_q64: 0, vol_ref_slot: 0, vol_prev_q64: 0, checkpoint_epoch: 0,
+            opening_end_slot: 0, queued_usd: [0; 2], queued_orders: 0, opening_set: false, opening_fill_bps: [0; 2],
         };
         let (payout, realized) = settle_close(&p, &m, entry / 10, 3_000_000).unwrap();
         assert_eq!(payout, 0);
@@ -3332,6 +3704,7 @@ mod tests {
             oi_long: 0, oi_short: 0, oi_cap_override: 0, funding_index: 0, last_funding_ts: 0,
             band_anchor_q64: 0, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
             reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(), grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false, vol_ref_q64: 0, vol_ref_slot: 0, vol_prev_q64: 0, checkpoint_epoch: 0,
+            opening_end_slot: 0, queued_usd: [0; 2], queued_orders: 0, opening_set: false, opening_fill_bps: [0; 2],
         }
     }
 
@@ -3655,6 +4028,7 @@ mod oracle_tests {
             band_anchor_q64: 1, band_anchor_slot: 0, trader_net_pnl: 0, insurance: 0, creator_fees: 0,
             reduce_only: false, adl_mode: false, bump: 0, creator_fees_locked: 0, pool: Pubkey::default(),
             grad_price_q64: 0, vol_snap_slot: 0, vol_snap_fees: 0, open_positions: 0, units_long: 0, units_short: 0, upnl_snap: 0, upnl_slot: 0, oi_counted: false, vol_ref_q64: 0, vol_ref_slot: 0, vol_prev_q64: 0, checkpoint_epoch: 0,
+            opening_end_slot: 0, queued_usd: [0; 2], queued_orders: 0, opening_set: false, opening_fill_bps: [0; 2],
         };
         use ringside_launch::{Curve, Observation, OBSERVATIONS};
         let mut c = Curve {
@@ -3706,6 +4080,7 @@ mod layout_fixture {
             mint: k(1), curve: k(2), creator: k(3), tier: 1, created_slot: 9, oi_long: 10, oi_short: 11, oi_cap_override: 12,
             funding_index: -13, last_funding_ts: 14, band_anchor_q64: 15u128 << 64, band_anchor_slot: 16, trader_net_pnl: -17,
             insurance: 18, creator_fees: 19, reduce_only: true, adl_mode: true, bump: 254, creator_fees_locked: 20, pool: k(21), grad_price_q64: (22u128 << 64) + 1, vol_snap_slot: 23, vol_snap_fees: 24, open_positions: 25, units_long: 26, units_short: 27, upnl_snap: 28, upnl_slot: 29, oi_counted: true, vol_ref_q64: 30, vol_ref_slot: 31, vol_prev_q64: 32, checkpoint_epoch: 33,
+            opening_end_slot: 34, queued_usd: [35, 36], queued_orders: 37, opening_set: true, opening_fill_bps: [38, 39],
         }.try_serialize(&mut out).unwrap();
         println!("MARKET {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
         let mut out = Vec::new();
@@ -3720,7 +4095,7 @@ mod layout_fixture {
             .try_serialize(&mut out).unwrap();
         println!("POSITION {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
         let mut out = Vec::new();
-        OrderRequest { owner: k(6), market: k(7), side: 0, kind: 1, collateral: 2, size_usd: 3, acceptable_price_q64: 4, request_slot: 12345, bump: 1, rent_payer: k(8) }
+        OrderRequest { owner: k(6), market: k(7), side: 0, kind: 1, collateral: 2, size_usd: 3, acceptable_price_q64: 4, request_slot: 12345, bump: 1, rent_payer: k(8), opening: true }
             .try_serialize(&mut out).unwrap();
         println!("ORDER {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
     }
@@ -3728,7 +4103,7 @@ mod layout_fixture {
     /// predate the `pool` field. Update both together.
     #[test]
     fn market_account_size_matches_resize_script() {
-        assert_eq!(8 + Market::INIT_SPACE, 393);
+        assert_eq!(8 + Market::INIT_SPACE, 426);
     }
     /// Same for `VAULT_LEN`.
     #[test]

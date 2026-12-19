@@ -77,6 +77,7 @@ What the window protects against:
 * **The first buyers selling into the next ones at once.** Nobody holds tokens until the cross, and everyone in the batch gets them at the same moment and price.
 * **The batch selling the curve out by itself.** Its fill is capped at 40% of the curve supply (the program accepts 10% to 40%; the app always asks for 40%), and the SOL the cap leaves unspent goes back to the depositors.
 * **Paying more than you meant to.** A deposit can set a limit price (1.015x to 1.48x the launch price). If a big batch would push the average past it, the deposit fills only in part or not at all, and the rest comes back as SOL.
+  Rounding (F-L1): the cross buys through `quote_buy`, which rounds the curve's new token reserve up, so the batch gets up to just under one token base unit fewer tokens than the exact curve amount. The limit is set from the exact amount, so the batch's average curve price can end up slightly above a limit step's limit, by less than one token base unit's worth of lamports.
 * **The creator's dev buy.** It is a deposit at the batch price, held to the same 5% bound as a direct dev buy, and locked for 7 days from its claim. The creator's wallet can't add anything else to its batch deposit. It can still buy on the curve after the cross, with no bound and no lock, like anyone else.
 
 What it does not protect against:
@@ -86,6 +87,12 @@ What it does not protect against:
 * **Racing the cross.** The first market buys after the cross are an ordinary race. For a windowed launch the indexer starts its snipe clock at the first open-market trade.
 * **A thin batch.** If few people deposit, the batch price is close to the launch price and the opening is no fairer than without a window.
 * **Launches without a window.** The program still allows them, and they open as before.
+
+Queued perp orders (devnet only, waiting on a risk review; README, step 6) add their own risks:
+
+* **The vault takes the first side of a token with no price history.** Every queued order fills at the cross price, and that price is only as good as the batch behind it. Each side is capped at 20% of the market's OI cap and fills only while the mark is within 5% of the cross price, but a thin batch gives a weak price with real positions on it.
+* **One person with many wallets can crowd a side.** Pro-rata filling cuts everyone on a side by the same share, so large queued orders dilute small ones. Queued size has to be backed by collateral at the tier's leverage, and the owner can't cancel before the queue is settled, but the collateral that isn't used is refunded, so crowding costs a wallet only the time its money is escrowed.
+* **Other traders wait.** New increases on the market are refused until the queue is done, for up to 50 slots after the cross.
 
 ## Known gaps and trade-offs
 
