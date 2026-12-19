@@ -24,6 +24,58 @@ your entry, or see your size while the trade is live.
 
 Not post-quantum: Groth16 rests on elliptic-curve pairings.
 
+### Privacy at settle (CIR-2)
+
+"Hidden while open" holds up to the close. At settle, the public inputs are the commitment, the collateral `C`, the
+entry mark `E`, the close mark `M`, the funding indices and the payout `P` (`circuits/settle.circom`). Side and size are
+not among them, but `P` is a fixed function of the size for each side, and the client picks the size from the collateral
+and a leverage in tenths (`openSize` in `client/src/zk/math.ts`). So unless the payout is 0 or hits the cap
+`C * max_payout_mult`, `P` together with the public marks determines the side, size and leverage of the settled position.
+The entry mark is also stored on chain from the fill on (`ZkAccount.entry_q64`, written by `fill_open`), so anyone can
+read it from the fill onward. In short, side, size and leverage are private while a position is open and become public
+once it settles; keeping them private after close would need a different settle, for example one that pays into a
+shielded note.
+
+### The position commitment (CIR-4)
+
+The commitment is `Poseidon(posSecret, side, N, salt)` (`circuits/lib/common.circom`). The client derives
+`posSecret = Poseidon(masterSecret, accountHi, accountLo)` and `salt = Poseidon(posSecret, 1)`
+(`positionSecrets` in `client/src/zk/keys.ts`), so the salt adds no randomness beyond `posSecret`, and the commitment's
+hiding rests on `posSecret` alone. `N` comes from a small set (the collateral is public and leverage is in tenths), so
+anyone who learns one account's `posSecret` can recover that account's side and size from its on-chain commitment by
+trying the possible values. The commitment itself does not include the collateral, the account key or `seq`; proofs are
+still bound to one account, owner and market because the program puts the account PDA and the owner key into every
+proof's public inputs.
+
+Making a position public sends its opening, `posSecret` included, to the social server (`POST /zk/reveal`), and so does
+proving a thesis side after close (`POST /zk/thesis/prove`). The server checks the opening against the commitment and
+stores only the public side, size and entry. After a reveal, side and size are public anyway, but `posSecret` is the
+value the commitment's hiding depends on, so it should be treated as exposed to the server from then on.
+
+### The client's open check and the circuit's domain (CIR-3)
+
+`openOk` and `openLeverageCap` in `client/src/zk/math.ts`, and `openOk` in `spec/math.mjs`, apply the open circuit's size
+and health inequalities, but not its domain checks: `side` in {0, 1}; `1 <= N < 2^48`; `C < 2^48`;
+`maxNotional < 2^48`; `maxLev < 2^7` and at most 100; `1 <= E, m < 2^96`; `Fmax < 2^80`; `maintBps < 2^14`
+(`circuits/open.circom`, `HealthAt` in `circuits/lib/common.circom`). They also treat any side other than 0 as short.
+Inside the domain the client and the circuit agree. Outside it the client can accept an open that the circuit cannot
+prove, never the reverse, so the effect is a failed or misleading open in the page, not an accepted invalid proof. A
+fractional `maxLev` makes `openOk` throw. Market parameters are validated on chain (`validate_params`) and prices are
+bounded below `2^96`, which keeps real opens inside the domain, except that the band check (`band_near`) does not refuse
+a band edge of 0 for a very small mark.
+
+### Post-quantum limits (CIR-6)
+
+Groth16 proofs on BN254 (this branch) rest on elliptic-curve pairings. A large quantum computer running Shor's
+algorithm could recover the setup secrets from the public proving and verifying keys and forge proofs, so the proofs
+are not post-quantum sound. Groth16 is zero-knowledge, so recorded proofs do not reveal the hidden side and size, even
+later. Commitment hiding rests on Poseidon and `posSecret`, which Shor's algorithm does not affect.
+
+Shared positions are sealed to the viewer's X25519 view key (`client/src/zk/share.ts`). A share box that is recorded
+today could be opened later, once such a computer exists (harvest now, decrypt later). The planned direction is a
+hybrid X25519 + ML-KEM-768 key exchange for shares, and a hash-based or FRI-based proof system if post-quantum
+soundness becomes a requirement. Transport, backups and server secrets are covered in [`docs/security.md`](../docs/security.md).
+
 ## DEV keys: not for mainnet
 
 The proving and verifying keys in this repository come from a **single-contributor, local** setup
