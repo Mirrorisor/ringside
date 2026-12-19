@@ -92,7 +92,8 @@ pub enum Status {
     Done,
 }
 
-/// One private position. Side, size and entry are never stored, only the commitment to them.
+/// One private position. Side and size are never stored, only the commitment to them; the entry mark
+/// is stored in `entry_q64` from the fill on.
 #[account]
 #[derive(InitSpace)]
 pub struct ZkAccount {

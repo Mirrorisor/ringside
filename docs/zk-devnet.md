@@ -520,7 +520,7 @@ These lines are the page's own text (`client/src/zk/page/copy.ts`), word for wor
 - This is a devnet pilot. Nothing here is real money, and it may be reset at any time.
 - The proving keys are DEV keys from a single-contributor setup. Do not trust them with anything of value.
 - What is public: your collateral tier, the entry and exit times, your price range, and your settled PnL on chain.
-- What stays private: your side and size, while you do not make the position public. Proofs are made on this device only.
+- What stays private: your side and size, while the position is open and you do not make it public. Settling it reveals them too, unless the payout is 0 or reaches its cap. Proofs are made on this device only.
 - If you make a position public, its side, size and entry become public permanently, and anyone can then work out its PnL, including after it closes.
 - Ringside's capital is the LP: you trade against it, not against other traders.
 - The admin controls the devnet price. It is set by a bot (Hyperliquid mid prices for SOL, BTC and ETH; see the memecoin note for memecoins) and is not an oracle.
