@@ -21,7 +21,7 @@ import {
   type Ladder, type LadderCluster,
 } from "./ladder.js";
 import { uploadAfterDelete, type LadderStore, type StoredLadder } from "./watchtower-store.js";
-import type { ApiStateStore } from "./watchtower-state.js";
+import type { ApiStateStore, SavedState } from "./watchtower-state.js";
 import type { KeyPool } from "./watchtower-keys.js";
 import { MAX_LOG_PAGE, type RefreshLog } from "./watchtower-log.js";
 import type { RefreshVerifier } from "./watchtower-verify.js";
@@ -70,6 +70,10 @@ export interface ApiConfig {
   limiterKeys?: number;
   /** Rate-limit window in seconds (default 600). */
   rateWindowSecs?: number;
+  /** After an accepted read, how long (ms) the state file may lag behind before it is written, so a burst is one write (default 1,000). */
+  stateSaveMs?: number;
+  /** After a change to the limiter tables only (a counted request), how long (ms) before the state file is written (default 5,000). */
+  stateLimiterSaveMs?: number;
 }
 
 export interface ApiDeps {
@@ -163,9 +167,15 @@ function limiterTables(d: ApiDeps): Record<"ip" | "owner", Map<string, Window>> 
 }
 /** Deps whose limiter tables changed since they were last saved. */
 const limiterChanged = new WeakSet<ApiDeps>();
+/** Asks the handler to write the state soon; set by `watchtowerHandler`, so a caller without a handler (tests) writes nothing. */
+const saveSoon = new WeakMap<ApiDeps, (marks: boolean) => void>();
+/** A limiter table really changed (a count moved, a window began or a hash was recorded): it is written within the debounce window. */
+function limitersChangedNow(d: ApiDeps): void {
+  limiterChanged.add(d);
+  saveSoon.get(d)?.(false);
+}
 function allow(d: ApiDeps, kind: "ip" | "owner", key: string, max: number): boolean {
   const t = limiterTables(d);
-  limiterChanged.add(d);
   // Address keys are counted under a keyed hash when the tables are saved, so the saved file holds no address.
   if (kind === "ip" && d.state) key = d.state.keyFor("ip", key);
   const m = t[kind];
@@ -191,10 +201,13 @@ function allow(d: ApiDeps, kind: "ip" | "owner", key: string, max: number): bool
     }
     m.delete(key);
     m.set(key, { start: now, n: 1 });
+    limitersChangedNow(d);
     return true;
   }
+  // A refusal changes nothing, so it is not written.
   if (e.n >= max) return false;
   e.n++;
+  limitersChangedNow(d);
   return true;
 }
 
@@ -216,13 +229,21 @@ function hasFailed(d: ApiDeps, owner: PublicKey, hash: string): boolean {
 }
 function rememberFailed(d: ApiDeps, owner: PublicKey, hash: string): void {
   const m = failedTable(d);
-  limiterChanged.add(d);
+  limitersChangedNow(d);
   while (m.size >= MAX_LIMITER_KEYS) m.delete(m.keys().next().value as string);
   m.set(failedKey(owner, hash), d.now() + (d.config.rateWindowSecs ?? DEFAULT_RATE_WINDOW_SECS));
 }
 
 /** Owners with an upload checked or waiting: at most one each. */
 const busyOwners = new WeakMap<ApiDeps, Set<string>>();
+
+/**
+ * An upload between its cheap checks and its store, found by account and owner. `deleteAt` is set when the owner's delete of the account
+ * arrives meanwhile (W-M1): the upload is then refused as deleted if it was signed at or before that delete.
+ */
+interface Inflight { issued: number; deleteAt?: number }
+const inflightUploads = new WeakMap<ApiDeps, Map<string, Inflight>>();
+const inflightKey = (account: PublicKey, owner: PublicKey) => `${account.toBase58()}:${owner.toBase58()}`;
 
 export type Refusal = { ok: false; status: number; error: string };
 export type UploadResult = { ok: true; stored: StoredLadder; replaced: boolean } | Refusal;
@@ -319,7 +340,7 @@ export function startUpload(bytes: Uint8Array, issued: number, signatureB64: str
   if (existing && !existing.ladder.owner.equals(l.owner)) return refuse(409, "owner");
   if (hasFailed(d, l.owner, hash)) return refuse(422, "proof");
   // An upload signed before the owner's delete of this ladder does not put it back.
-  if (!existing && !uploadAfterDelete(issued, d.store.tombstone(l.account))) return refuse(409, "deleted");
+  if (!existing && !uploadAfterDelete(issued, d.store.tombstone(l.account), l.owner)) return refuse(409, "deleted");
   // One pending upload per owner, checked before the rate token is spent: a refusal for "busy" costs the owner nothing.
   let busy = busyOwners.get(d);
   if (!busy) busyOwners.set(d, (busy = new Set()));
@@ -331,12 +352,17 @@ export function startUpload(bytes: Uint8Array, issued: number, signatureB64: str
   const capped = capsRefusal(l, existing, d);
   if (capped) return capped;
   busy.add(who);
+  let flights = inflightUploads.get(d);
+  if (!flights) inflightUploads.set(d, (flights = new Map()));
+  const flightKey = inflightKey(l.account, l.owner);
+  const flight: Inflight = { issued };
+  flights.set(flightKey, flight);
   let released = false;
-  const release = () => { if (!released) { released = true; busy!.delete(who); } };
+  const release = () => { if (!released) { released = true; busy!.delete(who); if (flights!.get(flightKey) === flight) flights!.delete(flightKey); } };
   return {
     cancel: release,
     run: async () => {
-      try { return await finishUpload(bytes, l, hash, issued, d); } finally { release(); }
+      try { return await finishUpload(bytes, l, hash, issued, d, flight); } finally { release(); }
     },
   };
 }
@@ -359,14 +385,36 @@ function shuffled(n: number): number[] {
   return a;
 }
 
-/** Checks 5 to 10: the chain as it is now, then every proof. Stores the ladder only when all pass. Run one at a time. */
-async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, issued: number, d: ApiDeps): Promise<UploadResult> {
-  const cfg = d.config;
+/**
+ * The last look before a ladder is stored (W-M1): what the store holds for the account right now, and whether the owner has deleted it
+ * since this upload began. It runs after every await of the upload (the chain read, the proof checks, a payment) and with nothing
+ * awaited between it and the store's `put`; `checkDelete` is synchronous too, so a delete is either wholly before this (and refuses the
+ * upload) or wholly after it (and removes what it stored). A delete and a commit for one account never interleave.
+ */
+function settle(l: Ladder, issued: number, d: ApiDeps, flight: Inflight): Refusal | { ok: true; existing: StoredLadder | undefined } {
   const existing = d.store.get(l.account);
   if (existing && !existing.ladder.owner.equals(l.owner)) return refuse(409, "owner");
-  // Checked again here: the owner may have deleted the ladder while this upload waited or was being checked.
-  if (!existing && !uploadAfterDelete(issued, d.store.tombstone(l.account))) return refuse(409, "deleted");
+  // The owner's delete came while this upload was checked and no ladder was held, so nothing was kept then (a stranger's would be
+  // kept as well). The chain has since shown the signer owns the account: keep the delete now, so it holds after this upload is refused.
+  if (flight.deleteAt !== undefined && issued <= flight.deleteAt) {
+    d.store.markDeleted(l.account, flight.deleteAt, l.owner);
+    return refuse(409, "deleted");
+  }
+  // An upload signed at or before the owner's delete does not put the ladder back, whether or not a ladder was held when it began.
+  if (!uploadAfterDelete(issued, d.store.tombstone(l.account), l.owner)) return refuse(409, "deleted");
   const capped = capsRefusal(l, existing, d);
+  if (capped) return capped;
+  return { ok: true, existing };
+}
+
+/** Checks 5 to 10: the chain as it is now, then every proof. Stores the ladder only when all pass. Run one at a time. */
+async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, issued: number, d: ApiDeps, flight: Inflight): Promise<UploadResult> {
+  const cfg = d.config;
+  const first = d.store.get(l.account);
+  if (first && !first.ladder.owner.equals(l.owner)) return refuse(409, "owner");
+  // Checked again here: the owner may have deleted the ladder while this upload waited in the queue.
+  if (!first && !uploadAfterDelete(issued, d.store.tombstone(l.account), l.owner)) return refuse(409, "deleted");
+  const capped = capsRefusal(l, first, d);
   if (capped) return capped;
   // 5 to 9. Against the chain as it is now.
   let s: ChainState;
@@ -389,10 +437,14 @@ async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, issued: 
   if (!m) return refuse(503, "chain");
   if (!indexInSlack(l.iProof, projectedIndex(m, d.now()), fmaxFor(m.maxRatePerHour, a.refreshSlackSecs))) return refuse(409, "index");
   if (l.fmax !== refreshFmax(m, a)) return refuse(409, "fmax");
-  // The upload time kept with the ladder only moves forward, so a delete must be signed after every upload it would undo (O-3).
-  const at = Math.max(existing?.issued ?? 0, issued);
+  // The chain read was awaited: what the store holds may have changed, or been deleted, since this upload began.
+  const now = settle(l, issued, d, flight);
+  if (!now.ok) return now;
   // The same ladder again, and the chain still agrees with it: its proofs were checked when it was stored.
-  if (existing && existing.hash === hash) return { ok: true, stored: at > existing.issued ? d.store.put(bytes, at) : existing, replaced: true };
+  if (now.existing && now.existing.hash === hash) {
+    const held = now.existing, at = Math.max(held.issued, issued);
+    return { ok: true, stored: at > held.issued ? d.store.put(bytes, at) : held, replaced: true };
+  }
   // 10. Every proof, with public inputs from the chain, the header and the grid, in a random order. One bad proof refuses the whole ladder.
   const ranges = ladderRanges(l.anchor, l.widthBps, l.stepBps, l.bandBps);
   for (const k of shuffled(l.depth * ranges.length)) {
@@ -407,6 +459,12 @@ async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, issued: 
       return refuse(422, "proof");
     }
   }
+  // The proof checks were awaited too. The commit below follows this with no await between, so no delete can land in the gap.
+  const last = settle(l, issued, d, flight);
+  if (!last.ok) return last;
+  const existing = last.existing;
+  // The upload time kept with the ladder only moves forward, so a delete must be signed after every upload it would undo (O-3).
+  const at = Math.max(existing?.issued ?? 0, issued);
   const stored = d.store.put(bytes, at);
   d.refreshLog?.add(existing ? "replace" : "upload", l.account, l.watchtower, { owner: l.owner });
   return { ok: true, stored, replaced: existing !== undefined };
@@ -436,7 +494,19 @@ export function checkDelete(account: PublicKey, issued: number, signatureB64: st
   const msg = deleteMessage({ cluster: d.config.cluster, programId: d.config.programId, watchtower: existing?.ladder.watchtower ?? (key && ourKey(d.config, key) ? key : d.config.watchtower), account }, issued);
   const good = signedBy(claimed, msg, signatureB64);
   if (!good || (existing && !existing.ladder.owner.equals(claimed))) return refuse(401, "signature");
-  if (!existing || issued < existing.issued) return { ok: true, deleted: false };
+  if (!existing) {
+    // No ladder yet. If this owner's first upload of the account is being checked, the delete must stop it (W-M1): the tombstone is
+    // written now, before the answer, so the delete is durable when acknowledged. Anyone else's delete of an account with no ladder keeps
+    // nothing, as before; and another owner's kept delete is never replaced here (that one would be a stranger's, planted).
+    const flight = inflightUploads.get(d)?.get(inflightKey(account, claimed));
+    if (flight && issued >= flight.issued) {
+      flight.deleteAt = Math.max(flight.deleteAt ?? 0, issued);
+      const kept = d.store.tombstone(account);
+      if (!kept || kept.owner.equals(claimed)) d.store.markDeleted(account, issued, claimed);
+    }
+    return { ok: true, deleted: false };
+  }
+  if (issued < existing.issued) return { ok: true, deleted: false };
   // Kept after the ladder is gone, so an upload signed before this delete cannot store it again.
   d.store.markDeleted(account, issued, claimed);
   const deleted = d.store.delete(account);
@@ -477,11 +547,19 @@ export const MAX_QUEUED_UPLOADS = 8;
 /** How often, at most, deletes older than any fresh message are forgotten (unix s). */
 const PRUNE_EVERY_SECS = 60;
 
-/** Writes the read marks and limiter tables to the state store, when there is one and something changed. */
+/**
+ * Writes the read marks and limiter tables to the state store now and marks the file as cleanly stopped. The service calls it when it
+ * stops. A change after it is written at once (as in the old, write-per-change days) until the process ends, so nothing is lost if the
+ * caller kept the handler running.
+ */
 const savers = new WeakMap<ApiDeps, () => void>();
 export function saveApiState(d: ApiDeps): void {
   savers.get(d)?.();
 }
+
+/** Debounce defaults (ms): accepted reads are written within a second, limiter-only changes within five. */
+export const DEFAULT_STATE_SAVE_MS = 1_000;
+export const DEFAULT_STATE_LIMITER_SAVE_MS = 5_000;
 
 /** The HTTP handler. It sits behind Caddy on the watchtower's own machine; Caddy terminates TLS and sets the public path prefix. */
 export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: http.ServerResponse) => void {
@@ -544,6 +622,13 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
     if (loaded.status === "ok") {
       for (const [k, v] of loaded.marks) lastRead.set(k, v);
       readFloor = loaded.floor;
+      // The file says the last run was still going: it died, and reads it accepted since its last write (a second at most) are not in
+      // the marks. Every such read was signed at most MESSAGE_MAX_SKEW_SECS after the moment it died, which is not after this start, so
+      // refusing reads signed up to start + that skew refuses every one of them, whatever was lost.
+      if (d.state.wasOpen?.()) {
+        readFloor = Math.max(readFloor ?? 0, start + MESSAGE_MAX_SKEW_SECS);
+        d.warn?.(`the last run did not stop cleanly; owner reads signed up to ${MESSAGE_MAX_SKEW_SECS} s after this start are refused`);
+      }
     } else if (loaded.status === "bad") {
       readFloor = start + MESSAGE_MAX_SKEW_SECS;
       marksDirty = true;
@@ -555,6 +640,8 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
       marksDirty = true;
     }
     if (readFloor !== undefined && start - readFloor > MESSAGE_MAX_AGE_SECS) readFloor = undefined;
+    // Whatever the file said, it must say "running" from now on, so a death before the first debounced write is seen as one.
+    marksDirty = true;
   }
   const markCap = d.config.limiterKeys ?? MAX_LIMITER_KEYS;
   /** Makes room for one more mark: drops marks too old to matter and accounts no longer held, oldest first; a held one with a live mark is
@@ -595,7 +682,7 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
       while (tokenFails.size >= MAX_LIMITER_KEYS && !tokenFails.has(slot)) tokenFails.delete(tokenFails.keys().next().value as string);
       if (!f || now - f.start >= win) tokenFails.set(slot, { start: now, n: 1 });
       else f.n++;
-      limiterChanged.add(d);
+      limitersChangedNow(d);
     }
     if (account === undefined) return refuse(401, "auth");
     // Every signature check costs CPU on the thread that sends refreshes, and anyone may ask: bound them per address.
@@ -616,32 +703,86 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
     if (lastRead.size >= markCap) roomForMark(now);
     lastRead.set(markKey, issued);
     marksDirty = true;
-    saveState();
+    // Written within the debounce window, not before the answer: a death before then loses this mark, which the start-up cut-off covers.
+    schedule(true);
     return "owner";
   };
 
-  // Saved after each request that changed something, and by the service when it stops. A failed write is logged once per failure and
-  // never fails the request: the in-memory state still applies until the next restart.
-  let saveWarned = false;
-  const saveState = () => {
-    if (!d.state || (!marksDirty && !limiterChanged.has(d))) return;
+  // Written soon after something changed, never in the request that changed it, and by the service when it stops. A failed write is
+  // logged once per failure and never fails the request: the in-memory state still applies until the next restart.
+  //
+  // What a death inside the debounce window loses is bounded and safe. Read marks: see the start-up check above. Limiter windows and
+  // counts: a second or five of them, which only lets a client a few more requests after a restart. Failed-proof hashes: one more proof
+  // check. Deletes are not here at all: the ladder store writes and fsyncs its tombstone before `checkDelete` returns.
+  const marksDelay = d.config.stateSaveMs ?? DEFAULT_STATE_SAVE_MS, limitersDelay = d.config.stateLimiterSaveMs ?? DEFAULT_STATE_LIMITER_SAVE_MS;
+  let saveWarned = false, timer: NodeJS.Timeout | undefined, due = Infinity, writing = false, stopped = false;
+  const dirty = () => marksDirty || limiterChanged.has(d);
+  const snapshot = (open: boolean): SavedState => {
     const t = limiterTables(d);
+    return {
+      marks: [...lastRead.entries()],
+      ...(readFloor !== undefined && d.now() - readFloor <= MESSAGE_MAX_AGE_SECS ? { floor: readFloor } : {}),
+      limiters: { ip: [...t.ip.entries()], owner: [...t.owner.entries()], tokenFails: [...tokenFails.entries()], failed: [...failedTable(d).entries()] },
+      open,
+    };
+  };
+  const clean = () => { marksDirty = false; limiterChanged.delete(d); };
+  const failed = () => {
+    marksDirty = true;
+    if (!saveWarned) d.warn?.("could not save the watchtower API state; read marks and rate limits may be forgotten on a restart");
+    saveWarned = true;
+  };
+  /** The write on the calling thread: at start, at stop, and for anything that changes after a stop. */
+  const saveNow = (open: boolean) => {
+    if (!d.state) return;
+    const s = snapshot(open);
     try {
-      d.state.save({
-        marks: [...lastRead.entries()],
-        ...(readFloor !== undefined && d.now() - readFloor <= MESSAGE_MAX_AGE_SECS ? { floor: readFloor } : {}),
-        limiters: { ip: [...t.ip.entries()], owner: [...t.owner.entries()], tokenFails: [...tokenFails.entries()], failed: [...failedTable(d).entries()] },
-      });
-      marksDirty = false;
-      limiterChanged.delete(d);
+      d.state.save(s);
+      clean();
       saveWarned = false;
     } catch {
-      if (!saveWarned) d.warn?.("could not save the watchtower API state; read marks and rate limits may be forgotten on a restart");
-      saveWarned = true;
+      failed();
     }
   };
-  savers.set(d, saveState);
-  saveState();
+  const flush = () => {
+    timer = undefined;
+    due = Infinity;
+    if (!d.state || stopped || !dirty()) return;
+    if (writing) return; // the write in flight schedules the next one when it ends
+    const s = snapshot(true);
+    // Everything changed from here on is dirty again, so it is written by the next one.
+    clean();
+    writing = true;
+    const state = d.state;
+    (state.saveAsync ? state.saveAsync(s) : Promise.resolve().then(() => state.save(s)))
+      .then(() => { saveWarned = false; }, () => { failed(); })
+      .finally(() => {
+        writing = false;
+        if (!stopped && dirty()) arm(marksDelay);
+      });
+  };
+  const arm = (ms: number) => {
+    const at = Date.now() + ms;
+    if (timer && due <= at) return;
+    if (timer) clearTimeout(timer);
+    due = at;
+    timer = setTimeout(flush, ms);
+    timer.unref();
+  };
+  const schedule = (marks: boolean) => {
+    if (!d.state) return;
+    if (stopped) return saveNow(true);
+    arm(marks ? marksDelay : limitersDelay);
+  };
+  saveSoon.set(d, schedule);
+  savers.set(d, () => {
+    if (timer) clearTimeout(timer);
+    timer = undefined;
+    due = Infinity;
+    stopped = true;
+    saveNow(false);
+  });
+  saveNow(true);
   let lastPrune = d.now();
 
   return (req, res) => {
@@ -708,7 +849,6 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
         lastPrune = d.now();
         try { d.store.pruneDeleted(lastPrune, MESSAGE_MAX_AGE_SECS + MESSAGE_MAX_SKEW_SECS); } catch { /* pruning never fails a request */ }
       }
-      saveState();
     });
   };
 }

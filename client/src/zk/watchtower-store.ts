@@ -6,7 +6,7 @@
  *
  * The index (account -> owner, hash) is rebuilt from the files at start-up; a file that no longer decodes is moved aside, not served.
  */
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { PublicKey } from "@solana/web3.js";
 import { decodeLadder, ladderHash, type Ladder } from "./ladder.js";
@@ -28,8 +28,12 @@ export interface Tombstone {
   owner: PublicKey;
 }
 
-/** True when an upload signed at `issued` is later than the owner's delete `t`, so it may store the ladder again. */
-export function uploadAfterDelete(issued: number, t: Tombstone | undefined): boolean {
+/**
+ * True when an upload signed at `issued` is later than the owner's delete `t`, so it may store the ladder again. With `owner` (the
+ * upload's signer) given, a delete that someone else signed does not count: it is not that owner's delete to be bound by (W-L1).
+ */
+export function uploadAfterDelete(issued: number, t: Tombstone | undefined, owner?: PublicKey): boolean {
+  if (t && owner && !t.owner.equals(owner)) return true;
   return !t || issued > t.issued;
 }
 
@@ -42,7 +46,10 @@ export interface LadderStore {
   delete(account: PublicKey): boolean;
   /** The owner's delete of the account's ladder, kept after the ladder is gone (see `Tombstone`). */
   tombstone(account: PublicKey): Tombstone | undefined;
-  /** Records the owner's delete of the account's ladder, signed at `issued`, by `owner`. `now` is the service clock. */
+  /**
+   * Records the owner's delete of the account's ladder, signed at `issued`, by `owner`. Durable when it returns. It moves forward only for
+   * the same owner; a delete by another owner replaces the one kept.
+   */
   markDeleted(account: PublicKey, issued: number, owner: PublicKey): void;
   /** Forgets deletes signed more than `olderThanSecs` before `now`; returns how many went. */
   pruneDeleted(now: number, olderThanSecs: number): number;
@@ -78,6 +85,19 @@ function entry(bytes: Uint8Array, issued = 0): StoredLadder {
   return { ladder: decodeLadder(bytes), hash: ladderHash(bytes), bytes, issued };
 }
 
+/** Makes the directory entries made by a rename durable. Best effort: a platform that cannot open a directory keeps the old behaviour. */
+export function fsyncDir(dir: string): void {
+  let fd: number | undefined;
+  try {
+    fd = openSync(dir, constants.O_RDONLY);
+    fsyncSync(fd);
+  } catch {
+    // not supported here
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 function writeAtomic(dir: string, name: string, data: Uint8Array): void {
   const tmp = join(dir, `.${name}.${process.pid}.tmp`);
   const fd = openSync(tmp, "w", 0o600);
@@ -88,6 +108,7 @@ function writeAtomic(dir: string, name: string, data: Uint8Array): void {
     closeSync(fd);
   }
   renameSync(tmp, join(dir, name));
+  fsyncDir(dir);
 }
 
 export class MemoryLadderStore implements LadderStore {
@@ -99,8 +120,8 @@ export class MemoryLadderStore implements LadderStore {
   }
   markDeleted(account: PublicKey, issued: number, owner: PublicKey): void {
     const prev = this.gone.get(account.toBase58());
-    // Only moves forward, like the upload time kept with a ladder.
-    if (prev && prev.issued >= issued) return;
+    // Only moves forward for one owner, like the upload time kept with a ladder. Another owner's delete is replaced.
+    if (prev && prev.owner.equals(owner) && prev.issued >= issued) return;
     this.gone.set(account.toBase58(), { issued, owner });
   }
   pruneDeleted(now: number, olderThanSecs: number): number {
@@ -120,8 +141,14 @@ export class MemoryLadderStore implements LadderStore {
   put(bytes: Uint8Array, issued = 0): StoredLadder {
     const e = entry(Uint8Array.from(bytes), issued);
     this.rows.set(e.ladder.account.toBase58(), e);
-    this.gone.delete(e.ladder.account.toBase58());
+    this.dropDeleteIfNewer(e.ladder.account.toBase58(), e.issued);
     return e;
+  }
+  /** A stored ladder clears the kept delete only when it was signed after that delete; an older one leaves it in force. */
+  protected dropDeleteIfNewer(account: string, issued: number): boolean {
+    const t = this.gone.get(account);
+    if (!t || issued <= t.issued) return false;
+    return this.gone.delete(account);
   }
   delete(account: PublicKey): boolean {
     return this.rows.delete(account.toBase58());
@@ -158,6 +185,8 @@ export class LadderDir extends MemoryLadderStore {
         const account = name.slice(0, -DELETED.length);
         // A delete file that does not read is kept as it is; it names no account we could trust.
         if (t && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(account) && !this.rows.has(account)) this.gone.set(account, t);
+        // The ladder was stored again and a crash came before the delete file was removed (W-I1): it no longer applies.
+        else if (t && this.rows.has(account)) { try { unlinkSync(join(dir, name)); } catch { /* gone */ } }
         continue;
       }
       if (!name.endsWith(EXT)) continue;
@@ -189,7 +218,7 @@ export class LadderDir extends MemoryLadderStore {
     writeAtomic(this.dir, name, e.bytes);
     this.rows.set(e.ladder.account.toBase58(), e);
     const k = e.ladder.account.toBase58();
-    if (this.gone.delete(k)) {
+    if (this.dropDeleteIfNewer(k, e.issued)) {
       try { unlinkSync(join(this.dir, k + DELETED)); } catch { /* already gone */ }
     }
     return e;

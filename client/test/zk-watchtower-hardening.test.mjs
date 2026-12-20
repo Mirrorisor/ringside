@@ -194,6 +194,7 @@ test("read marks are saved, so a read signature accepted before a restart is ref
     assert.equal((await run(ladder(), d1)).ok, true);
     d1.clock.now = NOW + 100;
     assert.equal(await s1.read(NOW + 90), 200);
+    saveApiState(d1); // the service stopping
     await s1.close();
 
     const d2 = deps({ store: d1.store, state: new ApiStateFile(dir), refreshLog: d1.refreshLog, now: NOW + 101 });
@@ -228,6 +229,7 @@ test("with no saved read marks, owner reads signed up to a minute after the star
       d1.clock.now = NOW + 61;
       assert.equal(await s1.read(NOW + 61), 200, "signed after the cut-off");
     } finally {
+      saveApiState(d1); // the service stopping
       await s1.close();
     }
     // The cut-off is saved, so the next restart keeps it rather than moving it.
@@ -321,6 +323,7 @@ test("the per-address upload limit survives a restart, and the saved file holds 
     const l = ladder();
     assert.equal((await s1.post(upload(l, NOW))).status, 201);
     assert.equal((await s1.post(upload(l, NOW))).status, 429);
+    saveApiState(d1); // the service stopping
     await s1.close();
 
     const text = readFileSync(join(dir, "api-state.json"), "utf8");
@@ -352,6 +355,7 @@ test("wrong operator-token counts survive a restart", async () => {
     assert.equal(await wrong(s1), 401);
     assert.equal(await wrong(s1), 401);
     assert.equal(await right(s1), 429);
+    saveApiState(d1); // the service stopping
     await s1.close();
     const d2 = deps({ store, refreshLog: log, state: new ApiStateFile(dir), config: { operatorToken: TOKEN, maxTokenFailuresPerIp: 2 } });
     const s2 = await serve(d2);
@@ -375,4 +379,417 @@ test("without a state store nothing is written and limits live in memory only", 
     await s.close();
   }
   saveApiState(d);
+});
+
+// ---- 4. A delete that lands while an upload is being checked (W-M1)
+
+/** A gate an async stand-in waits at: `entered` resolves once something is waiting, `release()` lets it go. */
+function gated() {
+  let release, enter;
+  const gate = new Promise((r) => { release = r; });
+  const entered = new Promise((r) => { enter = r; });
+  return { gate, release, entered, enter };
+}
+const DELETED = { ok: false, status: 409, error: "deleted" };
+
+test("W-M1: a delete during a replacement's chain read is not undone by the replacement", async () => {
+  const g = gated();
+  const d = deps({ load: async () => { g.enter(); await g.gate; return chainState(); } });
+  d.store.put(encodeLadder(ladder()), NOW - 100);
+  const u2 = upload(ladder({ depth: 3 }), NOW - 50);
+  const pending = checkUpload(u2.enc, u2.issued, u2.sig, d);
+  await g.entered;
+  assert.deepEqual(del(d, NOW), { ok: true, deleted: true });
+  g.release();
+  assert.deepEqual(await pending, DELETED, "refused like any upload signed before the delete");
+  assert.equal(d.store.get(ACCOUNT), undefined, "still deleted");
+  assert.equal(d.store.tombstone(ACCOUNT)?.issued, NOW, "the kept delete is still there");
+});
+
+test("W-M1: a delete during a replacement's proof checks is not undone by the replacement", async () => {
+  const g = gated();
+  const d = deps({ verify: async () => { g.enter(); await g.gate; return true; } });
+  d.store.put(encodeLadder(ladder()), NOW - 100);
+  const u2 = upload(ladder({ depth: 3 }), NOW - 50);
+  const pending = checkUpload(u2.enc, u2.issued, u2.sig, d);
+  await g.entered;
+  assert.deepEqual(del(d, NOW), { ok: true, deleted: true });
+  g.release();
+  assert.deepEqual(await pending, DELETED);
+  assert.equal(d.store.get(ACCOUNT), undefined);
+  assert.equal(d.store.tombstone(ACCOUNT)?.issued, NOW);
+});
+
+test("W-M1: the same ladder sent again during a delete does not bring it back either", async () => {
+  const g = gated();
+  const d = deps({ load: async () => { g.enter(); await g.gate; return chainState(); } });
+  d.store.put(encodeLadder(ladder()), NOW - 100);
+  const u2 = upload(ladder(), NOW - 50);
+  const pending = checkUpload(u2.enc, u2.issued, u2.sig, d);
+  await g.entered;
+  assert.deepEqual(del(d, NOW), { ok: true, deleted: true });
+  g.release();
+  assert.deepEqual(await pending, DELETED);
+  assert.equal(d.store.get(ACCOUNT), undefined);
+});
+
+test("W-M1: a replacement signed after the delete still stores, and clears the kept delete", async () => {
+  const g = gated();
+  const d = deps({ load: async () => { g.enter(); await g.gate; return chainState(); } });
+  d.store.put(encodeLadder(ladder()), NOW - 100);
+  const u2 = upload(ladder({ depth: 3 }), NOW - 50);
+  const pending = checkUpload(u2.enc, u2.issued, u2.sig, d);
+  await g.entered;
+  assert.deepEqual(del(d, NOW - 70), { ok: true, deleted: true });
+  g.release();
+  const r = await pending;
+  assert.equal(r.ok, true, "the owner uploaded after signing that delete");
+  assert.equal(r.replaced, false, "the ladder it replaced was deleted meanwhile");
+  assert.notEqual(d.store.get(ACCOUNT), undefined);
+  assert.equal(d.store.tombstone(ACCOUNT), undefined);
+});
+
+test("W-M1: a delete during the owner's first upload leaves nothing stored", async () => {
+  const g = gated();
+  const d = deps({ load: async () => { g.enter(); await g.gate; return chainState(); } });
+  const u = upload(ladder(), NOW - 5);
+  const pending = checkUpload(u.enc, u.issued, u.sig, d);
+  await g.entered;
+  assert.equal(d.store.get(ACCOUNT), undefined, "no ladder yet");
+  assert.deepEqual(del(d, NOW), { ok: true, deleted: false }, "the answer is the one a delete of nothing gets");
+  g.release();
+  assert.deepEqual(await pending, DELETED);
+  assert.equal(d.store.get(ACCOUNT), undefined);
+  assert.equal(d.store.tombstone(ACCOUNT)?.issued, NOW);
+});
+
+test("W-M1: a delete during the first upload's proof checks leaves nothing stored", async () => {
+  const g = gated();
+  const d = deps({ verify: async () => { g.enter(); await g.gate; return true; } });
+  const u = upload(ladder(), NOW - 5);
+  const pending = checkUpload(u.enc, u.issued, u.sig, d);
+  await g.entered;
+  assert.deepEqual(del(d, NOW), { ok: true, deleted: false });
+  g.release();
+  assert.deepEqual(await pending, DELETED);
+  assert.equal(d.store.get(ACCOUNT), undefined);
+});
+
+test("W-M1: a delete signed before the first upload, or by someone else, does not stop it", async () => {
+  const g = gated();
+  const d = deps({ load: async () => { g.enter(); await g.gate; return chainState(); } });
+  const u = upload(ladder(), NOW - 5);
+  const pending = checkUpload(u.enc, u.issued, u.sig, d);
+  await g.entered;
+  const other = Keypair.generate();
+  assert.deepEqual(checkDelete(ACCOUNT, NOW, sign(delMsg(NOW), other), d, other.publicKey), { ok: true, deleted: false });
+  assert.equal(d.store.tombstone(ACCOUNT), undefined, "a stranger's delete of someone else's account keeps nothing");
+  assert.deepEqual(del(d, NOW - 10), { ok: true, deleted: false });
+  assert.equal(d.store.tombstone(ACCOUNT), undefined, "a delete signed before the upload keeps nothing");
+  g.release();
+  assert.equal((await pending).ok, true);
+  assert.notEqual(d.store.get(ACCOUNT), undefined);
+});
+
+test("W-M1: a delete signed with no upload in flight keeps nothing (a stranger cannot plant one)", () => {
+  const d = deps();
+  assert.deepEqual(del(d, NOW), { ok: true, deleted: false });
+  assert.equal(d.store.tombstone(ACCOUNT), undefined);
+});
+
+test("W-M1: over HTTP, a delete during a first upload is durable before its 204, and the upload answers 409 deleted", async () => {
+  const dir = tmp();
+  try {
+    const g = gated();
+    const d = deps({ store: new LadderDir(dir), load: async () => { g.enter(); await g.gate; return chainState(); } });
+    const s = await serve(d);
+    try {
+      const post = s.post(upload(ladder(), NOW - 5));
+      await g.entered;
+      const r = await fetch(`${s.base}/v1/ladder/${ACCOUNT.toBase58()}`, {
+        method: "DELETE",
+        headers: { "x-ringside-issued": String(NOW), "x-ringside-signature": sign(delMsg(NOW)), "x-ringside-owner": ownerKp.publicKey.toBase58() },
+      });
+      assert.equal(r.status, 204);
+      // Read back from the disk the moment the 204 has arrived: no timer has had a chance to run.
+      assert.equal(new LadderDir(dir).tombstone(ACCOUNT)?.issued, NOW, "the delete is on disk before it is acknowledged");
+      g.release();
+      const resp = await post;
+      assert.equal(resp.status, 409);
+      assert.deepEqual(await resp.json(), { error: "deleted" });
+    } finally {
+      await s.close();
+    }
+    assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith(".rswl")), [], "no ladder file");
+    assert.equal(new LadderDir(dir).get(ACCOUNT), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W-M1: over HTTP, a delete during a replacement is durable before its 204 and the ladder stays gone after a restart", async () => {
+  const dir = tmp();
+  try {
+    const g = gated();
+    const store = new LadderDir(dir);
+    store.put(encodeLadder(ladder()), NOW - 100);
+    const d = deps({ store, load: async () => { g.enter(); await g.gate; return chainState(); } });
+    const s = await serve(d);
+    try {
+      const post = s.post(upload(ladder({ depth: 3 }), NOW - 50));
+      await g.entered;
+      const r = await fetch(`${s.base}/v1/ladder/${ACCOUNT.toBase58()}`, {
+        method: "DELETE",
+        headers: { "x-ringside-issued": String(NOW), "x-ringside-signature": sign(delMsg(NOW)), "x-ringside-owner": ownerKp.publicKey.toBase58() },
+      });
+      assert.equal(r.status, 204);
+      const onDisk = new LadderDir(dir);
+      assert.equal(onDisk.tombstone(ACCOUNT)?.issued, NOW);
+      assert.equal(onDisk.get(ACCOUNT), undefined);
+      g.release();
+      assert.equal((await post).status, 409);
+    } finally {
+      await s.close();
+    }
+    const after = new LadderDir(dir);
+    assert.equal(after.get(ACCOUNT), undefined, "deleted after a restart too");
+    assert.equal(after.tombstone(ACCOUNT)?.issued, NOW);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W-L1: a kept delete only applies to uploads from the owner who signed it", async () => {
+  const d = deps();
+  d.store.markDeleted(ACCOUNT, NOW, ownerKp.publicKey);
+  const stranger = Keypair.generate();
+  const r = await run(ladder({ owner: stranger.publicKey }), d, upload(ladder({ owner: stranger.publicKey }), NOW - 5, stranger));
+  assert.deepEqual(r, { ok: false, status: 409, error: "owner" }, "refused by the chain check, not by the kept delete");
+});
+
+test("the store keeps a delete when a ladder signed at or before it is put (defence in depth)", () => {
+  const store = new MemoryLadderStore();
+  store.markDeleted(ACCOUNT, NOW, ownerKp.publicKey);
+  store.put(encodeLadder(ladder()), NOW - 1);
+  assert.equal(store.tombstone(ACCOUNT)?.issued, NOW, "an older ladder does not erase it");
+  store.put(encodeLadder(ladder()), NOW + 1);
+  assert.equal(store.tombstone(ACCOUNT), undefined, "a newer one does");
+});
+
+// ---- 5. What a request writes to api-state.json (W-M2)
+
+/** The real state file with its writes counted: `sync` (the request thread blocks) and `async` (off it). */
+function countedState(dir) {
+  const real = new ApiStateFile(dir);
+  const c = {
+    sync: 0, async: 0,
+    get total() { return this.sync + this.async; },
+    loadMarks: () => real.loadMarks(),
+    loadLimiters: () => real.loadLimiters(),
+    keyFor: (k, v) => real.keyFor(k, v),
+    wasOpen: () => real.wasOpen(),
+    save: (s) => { c.sync++; return real.save(s); },
+    saveAsync: (s) => { c.async++; return real.saveAsync(s); },
+  };
+  return c;
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const FAST = { stateSaveMs: 30, stateLimiterSaveMs: 30 };
+const savedFile = (dir) => JSON.parse(readFileSync(join(dir, "api-state.json"), "utf8"));
+const junkPost = (s) => fetch(`${s.base}/v1/ladder`, { method: "POST", body: "junk", headers: { "x-ringside-issued": String(NOW), "x-ringside-signature": "x" } }).then((r) => r.status);
+
+test("W-M2: junk requests write nothing while the debounce window is open", async () => {
+  const dir = tmp();
+  try {
+    const st = countedState(dir);
+    const d = deps({ state: st, config: { stateSaveMs: 5_000, stateLimiterSaveMs: 5_000 } });
+    const s = await serve(d);
+    try {
+      const base = st.total;
+      const codes = await Promise.all(Array.from({ length: 100 }, () => junkPost(s)));
+      assert.ok(codes.every((c) => c === 400 || c === 429));
+      assert.equal(st.total, base, "no request wrote the file");
+    } finally {
+      await s.close();
+      saveApiState(d);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W-M2: a refusal that changed nothing (429) never makes the state dirty", async () => {
+  const dir = tmp();
+  try {
+    const st = countedState(dir);
+    const d = deps({ state: st, config: { ...FAST, maxUploadsPerIp: 1 } });
+    const s = await serve(d);
+    try {
+      assert.equal(await junkPost(s), 400, "the first request spends the address's one token");
+      await sleep(150);
+      const settled = st.total;
+      const codes = await Promise.all(Array.from({ length: 60 }, () => junkPost(s)));
+      assert.ok(codes.every((c) => c === 429));
+      await sleep(150);
+      assert.equal(st.total, settled, "60 refusals, no write");
+    } finally {
+      await s.close();
+      saveApiState(d);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W-M2: a burst of accepted reads coalesces into one write, made off the request thread", async () => {
+  const dir = tmp();
+  try {
+    const st = countedState(dir);
+    const log = new RefreshLog({ now: () => NOW });
+    const store = new MemoryLadderStore();
+    assert.equal((await run(ladder(), deps({ store, refreshLog: log }))).ok, true);
+    const d = deps({ store, refreshLog: log, state: st, config: { stateSaveMs: 700, stateLimiterSaveMs: 700, maxReadsPerIp: 1000 } });
+    const s = await serve(d);
+    try {
+      d.clock.now = NOW + 300;
+      const before = { sync: st.sync, async: st.async };
+      for (let i = 0; i < 40; i++) assert.equal(await s.read(NOW + 100 + i), 200);
+      assert.deepEqual({ sync: st.sync, async: st.async }, before, "40 accepted reads, still no write");
+      await sleep(900);
+      assert.equal(st.sync, before.sync, "nothing wrote on the request thread");
+      assert.equal(st.async, before.async + 1, "one coalesced write");
+      assert.deepEqual(savedFile(dir).marks, [[ACCOUNT.toBase58(), NOW + 139]], "holding the latest mark");
+    } finally {
+      await s.close();
+      saveApiState(d);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W-M2: the service's stop saves what is pending at once, and an older write still in flight cannot undo it", async () => {
+  const dir = tmp();
+  try {
+    const st = countedState(dir);
+    const log = new RefreshLog({ now: () => NOW });
+    const store = new MemoryLadderStore();
+    assert.equal((await run(ladder(), deps({ store, refreshLog: log }))).ok, true);
+    const d = deps({ store, refreshLog: log, state: st, config: { stateSaveMs: 1, stateLimiterSaveMs: 1, maxReadsPerIp: 1000 } });
+    const s = await serve(d);
+    try {
+      d.clock.now = NOW + 300;
+      assert.equal(await s.read(NOW + 100), 200);
+      await sleep(10); // the write for this mark has started
+      assert.equal(await s.read(NOW + 101), 200);
+      saveApiState(d); // stop
+      await sleep(150); // let the first write finish
+      const f = savedFile(dir);
+      assert.deepEqual(f.marks, [[ACCOUNT.toBase58(), NOW + 101]], "the stop's copy is the one on disk");
+      assert.equal(f.open, undefined, "marked as stopped cleanly");
+      const n = st.total;
+      await sleep(100);
+      assert.equal(st.total, n, "nothing is written after the stop");
+    } finally {
+      await s.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W-M2: after a crash inside the debounce window, reads signed up to a minute after the restart are refused, so no lost mark can be replayed", async () => {
+  const dir = tmp();
+  try {
+    const log = new RefreshLog({ now: () => NOW });
+    const store = new MemoryLadderStore();
+    assert.equal((await run(ladder(), deps({ store, refreshLog: log }))).ok, true);
+    // First run: a read accepted at NOW+100 whose mark is still inside the debounce window when the process dies (no stop, no flush).
+    const d1 = deps({ store, refreshLog: log, state: new ApiStateFile(dir), config: { stateSaveMs: 60_000, stateLimiterSaveMs: 60_000 } });
+    const s1 = await serve(d1);
+    d1.clock.now = NOW + 161;
+    assert.equal(await s1.read(NOW + 162), 200);
+    await s1.close();
+    assert.equal(savedFile(dir).open, true, "the file says the last run did not stop cleanly");
+
+    const d2 = deps({ store, refreshLog: log, state: new ApiStateFile(dir), now: NOW + 170 });
+    const s2 = await serve(d2);
+    try {
+      assert.equal(await s2.read(NOW + 162), 401, "the lost read cannot be replayed");
+      assert.equal(await s2.read(NOW + 200), 401, "signed inside the minute after the restart");
+      assert.equal(await s2.read(NOW + 230), 401, "up to the cut-off: start + 60");
+      d2.clock.now = NOW + 231;
+      assert.equal(await s2.read(NOW + 231), 200, "after it, reads work again");
+    } finally {
+      await s2.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W-M2: after a clean stop, marks are kept and there is no extra cut-off", async () => {
+  const dir = tmp();
+  try {
+    const log = new RefreshLog({ now: () => NOW });
+    const store = new MemoryLadderStore();
+    assert.equal((await run(ladder(), deps({ store, refreshLog: log }))).ok, true);
+    const d1 = deps({ store, refreshLog: log, state: new ApiStateFile(dir) });
+    const s1 = await serve(d1);
+    d1.clock.now = NOW + 161;
+    assert.equal(await s1.read(NOW + 162), 200);
+    saveApiState(d1);
+    await s1.close();
+    const d2 = deps({ store, refreshLog: log, state: new ApiStateFile(dir), now: NOW + 170 });
+    const s2 = await serve(d2);
+    try {
+      assert.equal(await s2.read(NOW + 162), 401, "the mark survived");
+      assert.equal(await s2.read(NOW + 163), 200, "no cut-off after a clean stop");
+    } finally {
+      await s2.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W-M2: a delete is on disk before its 204 whatever the state of the debounce timers", async () => {
+  const dir = tmp();
+  try {
+    const store = new LadderDir(dir);
+    store.put(encodeLadder(ladder()), NOW - 100);
+    const d = deps({ store, state: new ApiStateFile(dir), config: { stateSaveMs: 60_000, stateLimiterSaveMs: 60_000 } });
+    const s = await serve(d);
+    try {
+      const r = await fetch(`${s.base}/v1/ladder/${ACCOUNT.toBase58()}`, {
+        method: "DELETE",
+        headers: { "x-ringside-issued": String(NOW), "x-ringside-signature": sign(delMsg(NOW)), "x-ringside-owner": ownerKp.publicKey.toBase58() },
+      });
+      assert.equal(r.status, 204);
+      const fresh = new LadderDir(dir);
+      assert.equal(fresh.tombstone(ACCOUNT)?.issued, NOW);
+      assert.equal(fresh.get(ACCOUNT), undefined);
+    } finally {
+      await s.close();
+      saveApiState(d);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W-M2: ApiStateFile.saveAsync writes the same file as save, atomically, and leaves no temp file", async () => {
+  const dir = tmp();
+  try {
+    const f = new ApiStateFile(dir);
+    await f.saveAsync({ marks: [[ACCOUNT.toBase58(), NOW]], limiters: { ip: [], owner: [], tokenFails: [], failed: [] }, open: true });
+    assert.deepEqual(savedFile(dir).marks, [[ACCOUNT.toBase58(), NOW]]);
+    assert.equal(savedFile(dir).open, true);
+    assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith(".tmp")), []);
+    assert.equal(new ApiStateFile(dir).wasOpen(), true);
+    f.save({ marks: [], limiters: { ip: [], owner: [], tokenFails: [], failed: [] } });
+    assert.equal(new ApiStateFile(dir).wasOpen(), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
