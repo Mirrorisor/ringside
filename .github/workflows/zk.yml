@@ -32,3 +32,6 @@ jobs:
       # fixtures and verifying keys. They do not need the dev zkeys, so there is no setup step here:
       # `npm run build:circuits` would run a local powers-of-tau and take far longer for nothing.
       - run: npm test
+      # Differential and edge-value fuzzing of the three circuits against the spec (accepted witnesses must satisfy the bounded
+      # spec, and in-domain spec-true inputs must be accepted), and the commitment and settle-hint audits. About 35 s.
+      - run: node --test test/audit/*.audit.mjs
