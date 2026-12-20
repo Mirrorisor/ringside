@@ -316,6 +316,19 @@ export function deleteMessage(p: { cluster: LadderCluster; programId: PublicKey;
   );
 }
 
+/** The text an owner signs to read their own position's lines of the watchtower log (exact times). */
+export function logReadMessage(p: { cluster: LadderCluster; programId: PublicKey; watchtower: PublicKey; account: PublicKey }, issuedSecs: number): Uint8Array {
+  return new TextEncoder().encode(
+    "Ringside watchtower: show me this position's log lines\n" +
+      `cluster: ${p.cluster}\n` +
+      `program: ${p.programId.toBase58()}\n` +
+      `watchtower: ${p.watchtower.toBase58()}\n` +
+      `position: ${p.account.toBase58()}\n` +
+      `issued: ${issuedSecs}\n` +
+      "Only sign it on a Ringside page.",
+  );
+}
+
 /** Whether a signed message's `issued` time is acceptable now (both in unix seconds). */
 export function messageFresh(issuedSecs: number, nowSecs: number): boolean {
   return Number.isSafeInteger(issuedSecs) && issuedSecs <= nowSecs + MESSAGE_MAX_SKEW_SECS && nowSecs - issuedSecs <= MESSAGE_MAX_AGE_SECS;

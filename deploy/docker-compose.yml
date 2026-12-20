@@ -141,6 +141,9 @@ services:
     env_file:
       - path: zk.env
         required: false
+    environment:
+      # The one peer whose x-forwarded-for the upload rate limits believe (Caddy, once the public route exists). Resolved at start and every 60 s.
+      ZK_WATCHTOWER_TRUSTED_PROXY: caddy
     command:
       - sh
       - -c
