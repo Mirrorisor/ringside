@@ -92,7 +92,14 @@ impl Env {
         let mut all: Vec<&Keypair> = vec![&payer];
         all.extend_from_slice(signers);
         let bh = self.ctx.banks_client.get_latest_blockhash().await.unwrap();
-        let tx = Transaction::new_signed_with_payer(ixs, Some(&payer.pubkey()), &all, bh);
+        let mut tx = Transaction::new_signed_with_payer(ixs, Some(&payer.pubkey()), &all, bh);
+        // A transaction byte-for-byte equal to one already processed (same instructions, signers and blockhash) is not run
+        // again: the bank returns the first result for that signature. Tests that repeat a call after changing state would then
+        // see a stale result, so take a newer blockhash whenever the signature has been seen.
+        if self.ctx.banks_client.get_transaction_status(tx.signatures[0]).await.unwrap().is_some() {
+            let fresh = self.ctx.get_new_latest_blockhash().await.unwrap();
+            tx = Transaction::new_signed_with_payer(ixs, Some(&payer.pubkey()), &all, fresh);
+        }
         self.ctx.banks_client.process_transaction(tx).await
     }
 
@@ -3884,7 +3891,6 @@ async fn close_position_legacy_position_without_payer_returns_rent_to_owner_and_
     let err = l.env.send(&[close_position_ix(trader.pubkey(), trader.pubkey(), fx.market, side, sponsor.pubkey())], &[&trader]).await.unwrap_err();
     assert_eq!(custom_error(err), perr(perps::PerpsError::SettlementUnclaimed));
     edit::<perps::Position>(&mut l.env, pos_key, |p| p.collateral = 0).await;
-    let pp: perps::Position = l.env.get(pos_key).await;
 
     // Make it look like a position created before this release: old size, no payer tail.
     let mut acc = l.env.ctx.banks_client.get_account(pos_key).await.unwrap().unwrap();
@@ -3892,7 +3898,9 @@ async fn close_position_legacy_position_without_payer_returns_rent_to_owner_and_
     let rent = l.env.ctx.banks_client.get_rent().await.unwrap().minimum_balance(perps::POSITION_LEN);
     acc.lamports = rent;
     l.env.ctx.set_account(&pos_key, &acc.into());
-    let aa = l.env.ctx.banks_client.get_account(pos_key).await.unwrap().unwrap();
+    // The next close is byte-for-byte the transaction refused above; a new slot gives it a new blockhash so the
+    // bank runs it instead of returning the cached result for the same signature.
+    l.env.warp(1).await;
     let err = l.env.send(&[close_position_ix(trader.pubkey(), trader.pubkey(), fx.market, side, sponsor.pubkey())], &[&trader]).await.unwrap_err();
     assert_eq!(custom_error(err), perr(perps::PerpsError::WrongRentPayer), "legacy rent goes to the owner");
     let before = l.env.ctx.banks_client.get_balance(trader.pubkey()).await.unwrap();
