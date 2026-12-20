@@ -26,3 +26,13 @@ jobs:
       - run: npm ci --prefix ../zk
       - run: npx tsc --noEmit
       - run: npm test
+      # Dependency audit for client/ and zk/. The full report is printed for visibility; the job fails only on a critical
+      # advisory, because the remaining advisories have no non-breaking upstream fix yet. Raise the level once they are resolved.
+      - name: npm audit (client)
+        run: |
+          npm audit || true
+          npm audit --audit-level=critical
+      - name: npm audit (zk)
+        run: |
+          npm audit --prefix ../zk || true
+          npm audit --prefix ../zk --audit-level=critical
