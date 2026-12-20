@@ -113,7 +113,13 @@ The facilitator prints this rule at startup and then checks the node before it l
 - A history search the node refuses (transaction history not enabled) refuses the start.
 - The oldest block the node keeps must be at least the history window old. A node that cannot report its oldest slot (`minimumLedgerSlot`) is refused.
 
-The drop proof still checks ledger coverage on every read, so the startup check is an early warning, not the only guard.
+The startup check is an early warning, not the only guard (P-H1). Every drop proof re-checks the node itself: `getIdentity` must still equal the
+identity pinned at startup (read before the second status read and again at the end; a change answers `unconfirmed` and raises an alert), the
+node's oldest slot must reach the send slot on both status reads, and the node must hold every block of the landing window. The last is read as
+`getBlocks(send slot, a slot at or past the block at the last valid height)` plus `getBlock` of the first and last block: the block before the first
+must lie before the send slot, the last block must be at or past the last valid height, and the number of blocks listed must equal the span of
+their block heights (skipped slots are not holes). Any gap, or any failed read, leaves the payment `unconfirmed` and the nonce held.
+**Mainnet needs an operator-run node.** A provider endpoint can fail over between the reads of one proof, which no client-side check can fully see.
 
 **Stores.** The facilitator, the credit issuer and the indexer's paid reads need `FACILITATOR_REDIS_URL`, `ISSUER_REDIS_URL` or
 `INDEXER_REDIS_URL` so several instances share one store. Without Redis a service starts only with `FACILITATOR_SINGLE_INSTANCE=1`,

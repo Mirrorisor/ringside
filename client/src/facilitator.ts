@@ -139,6 +139,13 @@ export interface FacilitatorOptions {
    * "not found" also counts only where the node's ledger (minimumLedgerSlot) reaches back to the send slot.
    */
   historyWindowMs?: number;
+  /**
+   * The RPC node identity pinned at startup (checkRpcNode). With it set, every drop proof reads getIdentity again
+   * and answers "unconfirmed" (and calls alert) when it no longer matches: the URL now reaches another node.
+   */
+  pinnedIdentity?: string;
+  /** Operator alert for a node that changed under a drop proof (P-H1). Defaults to console.error. */
+  alert?: (message: string) => void;
   /** Gap between the two agreeing reads a drop needs (default 1 s), so one lagging node behind a balancer cannot decide alone. */
   dropGapMs?: number;
   /** How long a settle that lost the burn to a twin of the same transaction waits for the twin's record (default 1 s). */
@@ -535,7 +542,9 @@ export class Facilitator {
    * depend on RPC history. Returns "pending" while unknown. Called by a retry (resolve-on-touch) and by sweep().
    * A drop is declared only when: the chain has no trace of the transaction, the node's ledger reaches back
    * to the send slot, the finalized chain is past the last height it could land at (plus a margin), the
-   * record is within the history window, and a second read after a short gap agrees on all three. Anything
+   * record is within the history window, and a second read after a short gap agrees on all three. The same
+   * proof also shows that the node is still the one pinned at startup (getIdentity) and that its ledger has
+   * every block of the landing window, send slot to last valid height, with no gap (P-H1). Anything
    * else, including any RPC error, is pending, and the nonce stays held.
    */
   private async resolve(key: string, rec: PendingRecord): Promise<"landed" | "dropped" | "failed" | "pending"> {
@@ -558,14 +567,64 @@ export class Facilitator {
       else await this.release(key, { ...rec, outcome });
       return outcome;
     };
-    const finalizedHeight = async () => BigInt(await rpcRetry(() => (this.rpc as unknown as { getBlockHeight(c: unknown): { send(): Promise<bigint> } }).getBlockHeight({ commitment: "finalized" }).send()));
+    const rpcx = this.rpc as unknown as {
+      getBlockHeight(c: unknown): { send(): Promise<bigint | number> };
+      getSlot(c: unknown): { send(): Promise<bigint | number> };
+      getMinimumLedgerSlot(): { send(): Promise<bigint | number> };
+      getIdentity(): { send(): Promise<{ identity: string }> };
+      getBlocks(a: bigint, b: bigint, c: unknown): { send(): Promise<Array<bigint | number>> };
+      getBlock(slot: bigint, c: unknown): { send(): Promise<{ blockHeight: bigint | number | null; parentSlot: bigint | number } | null> };
+    };
+    const finalizedHeight = async () => BigInt(await rpcRetry(() => rpcx.getBlockHeight({ commitment: "finalized" }).send()));
     // A "not found" is evidence only if this node's ledger reaches back to the send slot. A node with a short
     // history, or one booted from a newer snapshot, has simply not seen it. Read with each not-found, so a
     // failover between the two reads is caught too. A failed call is no proof either.
     const covered = async () => {
       try {
-        const min = await rpcRetry(() => (this.rpc as unknown as { getMinimumLedgerSlot(): { send(): Promise<bigint | number> } }).getMinimumLedgerSlot().send());
+        const min = await rpcRetry(() => rpcx.getMinimumLedgerSlot().send());
         return BigInt(min) <= BigInt(rec.sendSlot as string);
+      } catch {
+        return false;
+      }
+    };
+    // The node is still the one pinned at startup. Checked inside every proof (P-H1): the startup check cannot
+    // see a failover, a re-pointed DNS name or a balancer that sends later reads to another node.
+    const sameNode = async () => {
+      const pinned = this.opts.pinnedIdentity;
+      if (pinned === undefined) return true;
+      try {
+        const id = String((await rpcRetry(() => rpcx.getIdentity().send())).identity);
+        if (id === pinned) return true;
+        this.alertNodeChanged(`the RPC node answering is ${id}, not the ${pinned} pinned at startup`);
+      } catch {
+        /* an unreadable identity proves nothing */
+      }
+      return false;
+    };
+    // No hole in the node's ledger across the landing window: every block from the send slot up to the block at
+    // the last valid height is present, so a transaction that landed in any of them would be found. Skipped slots
+    // (no block was produced) are not holes, so the proof counts blocks by height, not slots: the blocks listed must
+    // equal the span of their block heights, the block before the first must lie before the send slot, and the last
+    // block must be at or past the last valid height.
+    const windowPresent = async () => {
+      try {
+        const start = BigInt(rec.sendSlot as string);
+        const lastValid = BigInt(rec.lastValid as string);
+        const fh = await finalizedHeight();
+        const fs = BigInt(await rpcRetry(() => rpcx.getSlot({ commitment: "finalized" }).send()));
+        // Slots are at least as many as blocks, so the block at the last valid height sits at or before this slot.
+        let end = fs - (fh - lastValid) + 32n;
+        if (end > fs) end = fs;
+        if (end < start) return false;
+        const blocks = (await rpcRetry(() => rpcx.getBlocks(start, end, { commitment: "finalized" }).send())).map(BigInt);
+        if (blocks.length === 0) return false;
+        const cfg = { commitment: "finalized", transactionDetails: "none", rewards: false, maxSupportedTransactionVersion: 0 };
+        const first = await rpcRetry(() => rpcx.getBlock(blocks[0], cfg).send());
+        const last = await rpcRetry(() => rpcx.getBlock(blocks[blocks.length - 1], cfg).send());
+        if (!first || !last || first.blockHeight === null || last.blockHeight === null) return false;
+        if (BigInt(first.parentSlot) >= start) return false; // a block between the send slot and the first listed one is missing
+        if (BigInt(last.blockHeight) < lastValid) return false; // the window is not covered to the last valid height
+        return BigInt(last.blockHeight) - BigInt(first.blockHeight) + 1n === BigInt(blocks.length);
       } catch {
         return false;
       }
@@ -577,16 +636,29 @@ export class Facilitator {
     if (this.nowMs() - rec.createdAt > (this.opts.historyWindowMs ?? 86_400_000)) return "pending";
     const expired = async () => (await finalizedHeight()) > BigInt(rec.lastValid as string) + DROP_MARGIN_BLOCKS;
     try {
-      if (!(await covered()) || !(await expired())) return "pending";
+      if (!(await sameNode()) || !(await covered()) || !(await expired())) return "pending";
       await sleep(this.opts.dropGapMs ?? 1_000);
       const second = await this.confirm(rec.signature, true);
       if (second === "confirmed") return settle("landed");
       if (second === "failed") return settle("failed");
-      if (second !== "none" || !(await covered()) || !(await expired())) return "pending";
+      if (second !== "none" || !(await sameNode()) || !(await covered()) || !(await expired())) return "pending";
+      // Last, so the proof's evidence is the node's whole answer to this proof: the blocks, then the node again.
+      if (!(await windowPresent()) || !(await sameNode())) return "pending";
     } catch {
       return "pending";
     }
     return settle("dropped");
+  }
+
+  private lastNodeAlert = 0;
+  private alertNodeChanged(detail: string) {
+    // One alert a minute at most: a sweep re-proves every open payment each minute.
+    const now = Date.now();
+    if (now - this.lastNodeAlert < 60_000) return;
+    this.lastNodeAlert = now;
+    const msg = "RPC node identity changed under a drop proof: " + detail + ". No payment is called dropped until it matches again.";
+    if (this.opts.alert) this.opts.alert(msg);
+    else console.error("[facilitator] ALERT: " + msg);
   }
 
   /** Resolves every stored payment that is still open. Run it about once a minute (main does), well inside the RPC history window. */
@@ -713,7 +785,9 @@ export function balancedRpcPool(url: string): string | null {
   return BALANCED_RPC_HOSTS.some((re) => re.test(host)) ? host : null;
 }
 
-const RPC_RULE = "RPC_URL must be one pinned node (never a load-balanced URL) that keeps transaction history (--enable-rpc-transaction-history) and ledger for at least the history window (1 day by default); otherwise a landed payment's drop proof can read the wrong node.";
+// Mainnet needs an operator-run node: a provider endpoint is a pool that can fail over to another node at any time, and the
+// drop proof's reads (identity, ledger coverage, blocks, status) must all come from one node whose ledger the operator controls.
+const RPC_RULE = "RPC_URL must be one pinned node (never a load-balanced URL) that keeps transaction history (--enable-rpc-transaction-history) and ledger for at least the history window (1 day by default); otherwise a landed payment's drop proof can read the wrong node. The proof re-checks the node's identity and its ledger on every drop, but a provider endpoint can still fail over mid-proof: mainnet needs an operator-run node.";
 
 // ---------------------------------------------------------------------------
 // Startup checks: one pinned RPC node with enough ledger, and a shared store for several instances
@@ -887,6 +961,7 @@ async function main() {
     budget,
     disabled: () => truthy(process.env.FACILITATOR_DISABLED),
     ...(historyWindowMs !== undefined ? { historyWindowMs } : {}),
+    ...(rpcCheck.identity ? { pinnedIdentity: rpcCheck.identity } : {}),
   });
   const port = Number(env.FACILITATOR_PORT ?? 8790);
   // Resolve open payments soon after their last valid height passes, long before any RPC's history runs out.
