@@ -3903,3 +3903,103 @@ async fn close_position_legacy_position_without_payer_returns_rent_to_owner_and_
     let fee_paid = before + rent - after;
     assert!(fee_paid < rent, "owner received the legacy rent (fee {fee_paid})");
 }
+
+// --- A-H1: positions created before CR-07 (130 bytes) keep working ------------------
+
+/// Rewrites the fixture's open position into the pre-CR-07 layout: 130 bytes, no payer tail, rent for 130 bytes.
+async fn make_legacy_position(l: &mut Launched, pos_key: Pubkey) {
+    let mut acc = l.env.ctx.banks_client.get_account(pos_key).await.unwrap().unwrap();
+    acc.data.truncate(perps::POSITION_LEN);
+    acc.lamports = l.env.ctx.banks_client.get_rent().await.unwrap().minimum_balance(perps::POSITION_LEN);
+    l.env.ctx.set_account(&pos_key, &acc.into());
+    let back = l.env.ctx.banks_client.get_account(pos_key).await.unwrap().unwrap();
+    assert_eq!(back.data.len(), 130, "fixture is the old layout");
+}
+
+#[tokio::test]
+async fn a_h1_legacy_130_byte_open_position_can_be_closed_with_an_order() {
+    let (mut l, fx) = perps_market().await;
+    let trader = l.trader.insecure_clone();
+    let sponsor = fx.sponsor.insecure_clone();
+    make_legacy_position(&mut l, fx.position).await;
+    let before = l.env.ctx.banks_client.get_account(fx.position).await.unwrap().unwrap();
+    let sponsor_before = l.env.ctx.banks_client.get_balance(sponsor.pubkey()).await.unwrap();
+    let order_rent = l.env.ctx.banks_client.get_rent().await.unwrap().minimum_balance(8 + <perps::OrderRequest as anchor_lang::Space>::INIT_SPACE);
+
+    l.env.skip_clock_slots(5).await;
+    l.env.send(&[order_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG, perps::ORDER_CLOSE, 0, 0)], &[&trader, &sponsor]).await.unwrap();
+    // Nobody is charged for the position: the payer only funds the order.
+    let acc = l.env.ctx.banks_client.get_account(fx.position).await.unwrap().unwrap();
+    assert_eq!(acc.data.len(), 130, "a legacy position is read as it is, not grown");
+    assert_eq!(acc.lamports, before.lamports);
+    assert_eq!(perps::position_rent_payer(&acc.data), None);
+    let sponsor_after = l.env.ctx.banks_client.get_balance(sponsor.pubkey()).await.unwrap();
+    assert_eq!(sponsor_before - sponsor_after, order_rent);
+
+    l.env.skip_clock_slots(3).await;
+    l.env.send(&[execute_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG)], &[&fx.keeper]).await.unwrap();
+    assert_eq!((l.env.get::<perps::Position>(fx.position).await).size_usd, 0, "flat");
+}
+
+#[tokio::test]
+async fn a_h1_legacy_130_byte_open_position_can_be_increased() {
+    let (mut l, fx) = perps_market().await;
+    let trader = l.trader.insecure_clone();
+    let sponsor = fx.sponsor.insecure_clone();
+    make_legacy_position(&mut l, fx.position).await;
+    let old: perps::Position = l.env.get(fx.position).await;
+
+    l.env.skip_clock_slots(5).await;
+    l.env.send(&[order_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG, perps::ORDER_INCREASE, 1_000_000, 2 * USDC)], &[&trader, &sponsor]).await.unwrap();
+    l.env.skip_clock_slots(3).await;
+    l.env.send(&[execute_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_LONG)], &[&fx.keeper]).await.unwrap();
+    let p: perps::Position = l.env.get(fx.position).await;
+    assert_eq!(p.size_usd, old.size_usd + 2 * USDC);
+    assert_eq!(p.owner, trader.pubkey());
+    let acc = l.env.ctx.banks_client.get_account(fx.position).await.unwrap().unwrap();
+    assert_eq!(acc.data.len(), 130);
+}
+
+#[tokio::test]
+async fn a_h1_legacy_130_byte_open_position_can_be_liquidated_and_closed_afterwards() {
+    let (mut l, fx) = perps_market().await;
+    let keeper = fx.keeper.insecure_clone();
+    let trader = l.trader.insecure_clone();
+    make_legacy_position(&mut l, fx.position).await;
+    set_position_collateral(&mut l, &fx, 1_000_000).await;
+    l.env.warp(1).await;
+    l.env.send(&[position_ix(&l, &fx, fx.position, fx.trader_usdc, true)], &[&keeper]).await.unwrap();
+    assert_eq!((l.env.get::<perps::Position>(fx.position).await).size_usd, 0);
+    // The flat legacy position is closed by its owner, who gets the rent back (no payer is recorded).
+    l.env.send(&[close_position_ix(trader.pubkey(), trader.pubkey(), fx.market, perps::SIDE_LONG, trader.pubkey())], &[&trader]).await.unwrap();
+    assert!(l.env.ctx.banks_client.get_account(fx.position).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_h1_a_new_position_is_still_created_at_162_bytes_with_the_payer_recorded() {
+    let (mut l, fx) = perps_market().await;
+    let trader = l.trader.insecure_clone();
+    let sponsor = fx.sponsor.insecure_clone();
+    // The other side has no position yet.
+    l.env.skip_clock_slots(5).await;
+    l.env.send(&[order_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_SHORT, perps::ORDER_INCREASE, 1_000_000, 2 * USDC)], &[&trader, &sponsor]).await.unwrap();
+    let key = pda_position(&trader.pubkey(), &fx.market, perps::SIDE_SHORT);
+    let acc = l.env.ctx.banks_client.get_account(key).await.unwrap().unwrap();
+    assert_eq!(acc.data.len(), perps::POSITION_LEN_WITH_PAYER);
+    assert_eq!(perps::position_rent_payer(&acc.data), Some(sponsor.pubkey()));
+}
+
+#[tokio::test]
+async fn a_h1_a_position_address_that_was_sent_lamports_first_can_still_be_created() {
+    let (mut l, fx) = perps_market().await;
+    let trader = l.trader.insecure_clone();
+    let sponsor = fx.sponsor.insecure_clone();
+    let key = pda_position(&trader.pubkey(), &fx.market, perps::SIDE_SHORT);
+    l.env.send(&[system_instruction::transfer(&sponsor.pubkey(), &key, 1_000_000)], &[&sponsor]).await.unwrap();
+    l.env.skip_clock_slots(5).await;
+    l.env.send(&[order_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, perps::SIDE_SHORT, perps::ORDER_INCREASE, 1_000_000, 2 * USDC)], &[&trader, &sponsor]).await.unwrap();
+    let acc = l.env.ctx.banks_client.get_account(key).await.unwrap().unwrap();
+    assert_eq!(acc.data.len(), perps::POSITION_LEN_WITH_PAYER);
+    assert_eq!(acc.owner, perps::ID);
+    assert_eq!(perps::position_rent_payer(&acc.data), Some(sponsor.pubkey()));
+}
