@@ -1,0 +1,268 @@
+//! Pure-function properties of the ZK perps program (`ringside_zk_perps`): funding accrual, the authority mark-move bound, the
+//! mark ring, the grace clock, the price band and range grid the client builds, Pyth price conversion, the payout cap, and the
+//! fixed account layouts the client and keeper read. Case counts: `PROPTEST_CASES` (default 10_000 here).
+
+use anchor_lang::{AccountDeserialize, AccountSerialize, Discriminator, Space};
+use proptest::prelude::*;
+use ringside_zk_perps as zk;
+use zk::{MarkEntry, ZkAccount, ZkMarket, ZkMarketExt, INDEX_MAX, MARK_RING_LEN, PRICE_BITS};
+
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000)
+}
+fn cfg() -> ProptestConfig {
+    ProptestConfig { cases: cases(), max_shrink_iters: 20_000, max_global_rejects: 10_000_000, ..ProptestConfig::default() }
+}
+
+/// A zeroed account of type `T`, as the program creates it (discriminator then zeros).
+fn zeroed<T: AccountDeserialize + Discriminator + Space>() -> T {
+    let mut raw = T::DISCRIMINATOR.to_vec();
+    raw.extend(vec![0u8; T::INIT_SPACE]);
+    T::try_deserialize(&mut &raw[..]).unwrap()
+}
+fn serialized<T: AccountSerialize>(v: &T) -> Vec<u8> {
+    let mut out = Vec::new();
+    v.try_serialize(&mut out).unwrap();
+    out
+}
+
+/// Q64 prices the program accepts: 1 <= p < 2^96. Realistic marks are near 2^64 (1 USD); this covers 2^40..2^95.
+fn price() -> impl Strategy<Value = u128> {
+    (40u32..95, any::<u64>()).prop_map(|(e, m)| (1u128 << e) + (m as u128 % (1u128 << e)))
+}
+
+fn market(rate: u128, max_rate: u128, index: u128, ts: i64) -> ZkMarket {
+    let mut m: ZkMarket = zeroed();
+    m.rate_per_hour = rate;
+    m.max_rate_per_hour = max_rate;
+    m.funding_index = index;
+    m.last_funding_ts = ts;
+    m
+}
+
+proptest! {
+    #![proptest_config(cfg())]
+
+    /// The funding index never decreases, never passes INDEX_MAX, and its clock never goes back, whatever order of times it sees.
+    #[test]
+    fn funding_index_is_monotone_and_bounded(
+        rate in 0u128..(1u128 << 70), max_rate in 0u128..(1u128 << 70), start in 0u128..INDEX_MAX,
+        steps in prop::collection::vec(-100_000i64..10_000_000, 1..40),
+    ) {
+        let mut m = market(rate, max_rate, start, 1_700_000_000);
+        let mut now = 1_700_000_000i64;
+        for dt in steps {
+            now = now.saturating_add(dt);
+            let (i0, t0) = (m.funding_index, m.last_funding_ts);
+            zk::accrue_funding(&mut m, now).unwrap();
+            prop_assert!(m.funding_index >= i0 && m.funding_index <= INDEX_MAX);
+            prop_assert!(m.last_funding_ts >= t0);
+        }
+    }
+
+    /// Splitting an accrual in two charges at most one unit less than one accrual over the whole span, and never more:
+    /// a zero step keeps the clock (so its remainder carries), a non-zero step drops a remainder below one unit.
+    #[test]
+    fn funding_split_loses_at_most_one_unit_per_cut(
+        rate in 0u128..(1u128 << 60), start in 0u128..(1u128 << 70), cuts in prop::collection::vec(1i64..2_000_000, 1..20),
+    ) {
+        let t0 = 1_700_000_000i64;
+        let mut split = market(rate, u128::MAX, start, t0);
+        let mut now = t0;
+        for c in &cuts {
+            now += c;
+            zk::accrue_funding(&mut split, now).unwrap();
+        }
+        let mut whole = market(rate, u128::MAX, start, t0);
+        zk::accrue_funding(&mut whole, now).unwrap();
+        prop_assert!(split.funding_index <= whole.funding_index);
+        prop_assert!(whole.funding_index - split.funding_index <= cuts.len() as u128 - 1);
+    }
+
+    /// The rate used is capped at max_rate_per_hour: one hour adds exactly min(rate, max) (below the index limit).
+    #[test]
+    fn funding_rate_is_capped(rate in 0u128..(1u128 << 60), max_rate in 0u128..(1u128 << 60)) {
+        let mut m = market(rate, max_rate, 0, 0);
+        zk::accrue_funding(&mut m, 3600).unwrap();
+        prop_assert_eq!(m.funding_index, rate.min(max_rate));
+    }
+
+    /// OC-04: an unchanged mark is always accepted; in the same slot (or with the clock behind) no change is accepted.
+    #[test]
+    fn mark_move_same_slot_and_unchanged(old in price(), new in price(), old_slot in 0u64..1_000_000, back in 0u64..1_000) {
+        prop_assert!(zk::check_mark_move(old, old_slot, old, old_slot.saturating_sub(back)).is_ok());
+        prop_assume!(new != old);
+        prop_assert!(zk::check_mark_move(old, old_slot, new, old_slot.saturating_sub(back)).is_err());
+    }
+
+    /// OC-04: after 20 slots or more the cap is 20%: a move of floor(old/5) passes and one unit more fails (moves of one unit
+    /// always pass once a slot has passed).
+    #[test]
+    fn mark_move_caps_at_twenty_percent(old in price(), slots in 20u64..10_000, up in any::<bool>()) {
+        let d = old / 5;
+        let at = |d: u128| if up { old + d } else { old - d };
+        prop_assert!(zk::check_mark_move(old, 0, at(d), slots).is_ok());
+        prop_assert!(zk::check_mark_move(old, 0, at(d + 1), slots).is_err());
+        prop_assert!(zk::check_mark_move(old, 0, at(1), 1).is_ok());
+    }
+
+    /// OC-04: the allowed move only grows with elapsed slots and shrinks with the size of the move.
+    #[test]
+    fn mark_move_is_monotone(old in price(), d in 0u128..(1u128 << 90), e in 1u64..40) {
+        prop_assume!(d < old);
+        let new = old - d;
+        if zk::check_mark_move(old, 0, new, e).is_ok() {
+            prop_assert!(zk::check_mark_move(old, 0, new, e + 1).is_ok());
+            prop_assert!(zk::check_mark_move(old, 0, old - d / 2, e).is_ok());
+        }
+    }
+
+    /// The mark ring keeps the latest entry as `last_mark`, only appends strictly later slots, and the entries it holds are the
+    /// last min(n, 64) postings in slot order.
+    #[test]
+    fn mark_ring_keeps_the_latest_postings_in_order(posts in prop::collection::vec((0u64..5, price()), 1..200)) {
+        let mut ext: ZkMarketExt = zeroed();
+        let mut slot = 1u64;
+        let mut accepted: Vec<MarkEntry> = Vec::new();
+        for (gap, q) in posts {
+            slot += gap;
+            let before = (ext.mark_seq, ext.marks);
+            let appended = ext.push_mark(slot, q);
+            prop_assert_eq!(appended, accepted.last().is_none_or(|e| slot > e.slot));
+            if appended {
+                accepted.push(MarkEntry { slot, q64: q });
+            } else {
+                prop_assert_eq!((ext.mark_seq, ext.marks), before);
+            }
+            prop_assert_eq!(ext.last_mark(), accepted.last().copied());
+        }
+        let n = accepted.len().min(MARK_RING_LEN);
+        let held: Vec<MarkEntry> = (0..n as u64).map(|k| ext.marks[((ext.mark_seq - n as u64 + k) % MARK_RING_LEN as u64) as usize]).collect();
+        prop_assert_eq!(&held[..], &accepted[accepted.len() - n..]);
+    }
+
+    /// The grace clock: an in-range, unexpired observation stops it (all three fields 0); an out-of-range one starts it at a
+    /// non-zero slot with a non-zero source time, and later out-of-range observations without a gap leave its start alone.
+    #[test]
+    fn grace_clock_starts_once_and_resets_in_range(
+        lo in price(), width in 1u128..(1u128 << 60), below in any::<bool>(), slot in 0u64..1_000_000, max_age in 1u64..1_000,
+        later in prop::collection::vec(0u64..1_000, 1..10), src in 0i64..2_000_000_000,
+    ) {
+        let hi = lo.saturating_add(width).min((1u128 << PRICE_BITS) - 1);
+        prop_assume!(lo > 1 && hi > lo);
+        let mut a: ZkAccount = zeroed();
+        (a.lo, a.hi, a.range_expiry) = (lo, hi, i64::MAX);
+        let out = if below { lo - 1 } else { hi + 1 };
+        a.observe_range(out, slot, max_age, slot, 0, src);
+        prop_assert!(a.out_of_range_since >= 1 && a.oor_since_src() >= 1 && a.oor_price_slot == slot);
+        let (since, since_src) = (a.out_of_range_since, a.close_index);
+        let mut s = slot;
+        for step in later {
+            let step = step.min(max_age);
+            s += step;
+            a.observe_range(out, s, max_age, s, 0, src + 1);
+            prop_assert_eq!((a.out_of_range_since, a.close_index), (since, since_src), "no gap: the clock keeps its start");
+        }
+        a.observe_range(lo, s + 1, max_age, s + 1, 0, src);
+        prop_assert_eq!((a.out_of_range_since, a.oor_price_slot, a.close_index), (0, 0, 0));
+        // The edges are inside the range.
+        prop_assert!(!a.out_of_range(lo, 0) && !a.out_of_range(hi, 0));
+    }
+
+    /// A clock started by the range expiring records a source time no earlier than the expiry.
+    #[test]
+    fn expiry_clock_never_predates_the_expiry(expiry in 1i64..2_000_000_000, late in 1i64..1_000_000, src in 0i64..2_000_000_000) {
+        let mut a: ZkAccount = zeroed();
+        (a.lo, a.hi, a.range_expiry) = (10, 1_000, expiry);
+        a.observe_range(500, 7, 100, 7, expiry + late, src);
+        prop_assert!(a.out_of_range_since == 7 && a.oor_since_src() >= expiry);
+    }
+
+    /// The band the client builds from an anchor price (floored `a*(1e4-b)/1e4`, `a*(1e4+b)/1e4`) is accepted at that anchor,
+    /// and at any mark within half the band's half-width of it, while a mark outside the band never is.
+    #[test]
+    fn client_band_is_accepted(a in price(), b in 1u16..2_000, off in 0u128..9_000) {
+        let (down, up) = (10_000 - b as u128, 10_000 + b as u128);
+        let (lo, hi) = (a * down / 10_000, a * up / 10_000);
+        prop_assume!(hi < (1u128 << PRICE_BITS));
+        prop_assert!(zk::band_near(b, lo, hi, a));
+        // a mark up to 90% of half the half-width below the anchor (the allowance is measured against the mark)
+        let mark = a - a * b as u128 / 20_000 * off / 10_000;
+        prop_assert!(zk::band_near(b, lo, hi, mark));
+        prop_assert!(!zk::band_near(b, lo, hi, lo - 1) && !zk::band_near(b, lo, hi, hi + 1));
+        prop_assert!(zk::within_band(b, a, lo) && zk::within_band(b, a, hi) && zk::within_band(b, a, a));
+        prop_assert!(!zk::within_band(b, a, lo - 1) && !zk::within_band(b, a, hi + 1));
+    }
+
+    /// A range of one of the market's widths, centred on the mark as the client builds it, is on the grid.
+    #[test]
+    fn client_range_is_on_the_grid(mark in price(), pick in 0usize..3) {
+        let widths = [1500u16, 2500, 4000];
+        let w = widths[pick] as u128;
+        let (lo, hi) = (mark * (10_000 - w) / 10_000, mark * (10_000 + w) / 10_000);
+        prop_assume!(hi < (1u128 << PRICE_BITS));
+        prop_assert!(zk::range_on_grid(&widths, lo, hi, mark));
+        prop_assert!(!zk::range_on_grid(&widths, hi, lo, mark), "reversed bounds are refused");
+    }
+
+    /// Pyth prices: `price x 10^exp` as Q64, defined exactly when the price is positive and the result is in [1, 2^96)
+    /// (floored for negative exponents), and monotone in the price.
+    #[test]
+    fn pyth_prices_convert_exactly(p in any::<i64>(), q in any::<i64>(), exp in -18i32..=6) {
+        let expected = |p: i64| -> Option<u128> {
+            if p <= 0 { return None; }
+            let v = if exp < 0 {
+                ((p as u128) << 64) / 10u128.pow(exp.unsigned_abs())
+            } else {
+                let whole = (p as u128).checked_mul(10u128.pow(exp as u32))?;
+                if whole >= 1u128 << (PRICE_BITS - 64) { return None; }
+                whole << 64
+            };
+            (v >= 1 && v < (1u128 << PRICE_BITS)).then_some(v)
+        };
+        prop_assert_eq!(zk::pyth_q64(p, exp), expected(p));
+        if let (Some(a), Some(b)) = (zk::pyth_q64(p.min(q), exp), zk::pyth_q64(p.max(q), exp)) {
+            prop_assert!(a <= b);
+        }
+    }
+
+    /// F-Z3: the payout cap is exactly p <= collateral * max_payout_mult, with no overflow at the extremes.
+    #[test]
+    fn payout_cap_is_exact(p in any::<u64>(), c in any::<u64>(), m in any::<u16>()) {
+        prop_assert_eq!(zk::payout_within_cap(p, c, m), (p as u128) <= (c as u128) * (m as u128));
+    }
+
+    /// The extension keeps its size and the byte offsets the client reads (CR-04 pending authority at 1625..1657, CR-05 paused at
+    /// 1657), and round-trips any field values.
+    #[test]
+    fn market_ext_layout_round_trips(key in any::<[u8; 32]>(), paused in any::<bool>(), seq in any::<u64>(), reward in any::<u64>(), slot in any::<u64>(), q in any::<u128>()) {
+        let mut e: ZkMarketExt = zeroed();
+        e.pending_authority = anchor_lang::prelude::Pubkey::new_from_array(key);
+        e.paused = paused;
+        e.mark_seq = seq;
+        e.sweep_floor_reward = reward;
+        e.marks[MARK_RING_LEN - 1] = MarkEntry { slot, q64: q };
+        let raw = serialized(&e);
+        prop_assert_eq!(raw.len(), 8 + 1672);
+        prop_assert_eq!(&raw[1625..1657], &key[..]);
+        prop_assert_eq!(raw[1657], paused as u8);
+        prop_assert!(raw[1658..].iter().all(|b| *b == 0), "reserved bytes stay zero");
+        let back = ZkMarketExt::try_deserialize(&mut &raw[..]).unwrap();
+        prop_assert_eq!(serialized(&back), raw);
+    }
+
+    /// ZkAccount and ZkMarket keep the sizes the client and keeper decode (8 + 427 and 8 + 385) for any field values.
+    #[test]
+    fn account_and_market_sizes_are_fixed(c in any::<u64>(), lo in any::<u128>(), hi in any::<u128>(), idx in any::<u128>(), seq in any::<u64>()) {
+        let mut a: ZkAccount = zeroed();
+        (a.collateral, a.lo, a.hi, a.close_index, a.seq) = (c, lo, hi, idx, seq);
+        let raw = serialized(&a);
+        prop_assert_eq!(raw.len(), 8 + 427);
+        prop_assert_eq!(serialized(&ZkAccount::try_deserialize(&mut &raw[..]).unwrap()), raw);
+        let mut m: ZkMarket = zeroed();
+        (m.funding_index, m.mark_q64, m.mark_slot) = (idx, hi, seq);
+        let raw = serialized(&m);
+        prop_assert_eq!(raw.len(), 8 + 385);
+        prop_assert_eq!(serialized(&ZkMarket::try_deserialize(&mut &raw[..]).unwrap()), raw);
+    }
+}
