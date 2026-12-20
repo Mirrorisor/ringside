@@ -26,7 +26,7 @@ import {
   signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openWitness, refreshWitness, settleWitness,
   prove, terminateProver, payout, rangeAround, zkProgram, marketPda, accountPda, vaultPda,
   requestOpenIx, fillOpenIx, refreshIx, setRefresherIx, refreshDelegatedIx, requestCloseIx, fillCloseIx, settleIx,
-  markOutOfRangeIx, forfeitIx, closeAccountIx, crankFundingIx, setMarkIx, initMarketExtIx,
+  markOutOfRangeIx, forfeitIx, closeAccountIx, crankFundingIx, setMarkIx, initMarketExtIx, lpWithdrawIx, marketExtPda,
 } from "../dist/zk/index.js";
 import { usdToMarkQ64, chunkIxsBySize, planMarkSteps } from "../dist/zk/keeper.js";
 import { startLocalnet, fundedKeypair, setupUsdc, IDL, SO } from "./zk-localnet.mjs";
@@ -383,6 +383,32 @@ async function run(net) {
 
   // ---- market upkeep ----------------------------------------------------------------------------------------------------------------------
   record("crank_funding", "as sent today (anyone)", 1, await sendLegacy(await crankFundingIx(keeperProg, { marketId: MID }), [keeper]));
+
+  // ---- request_open with an insurance top-up ----------------------------------------------------------------------------------------
+  // The heaviest open: the LP is a few USDC short of the reserve the new position adds, so request_open lends from insurance first
+  // (ZKP-09). pos[0]'s account was closed above, so it opens again at seq 0.
+  {
+    step("request_open with an insurance top-up (LP withdrawn to just under the reserve the open adds)");
+    m = await getMarket();
+    const liability = big(m.tiers[0]) * BigInt(m.maxPayoutMult);
+    const spare = big(m.insurance) - 10n * big(m.keeperReward);
+    const short = spare < 5_000_000n ? spare : 5_000_000n;
+    if (short < 1n) throw new Error(`insurance holds too little to lend (${m.insurance})`);
+    const target = big(m.liablePayoutTotal) + liability - short;
+    await sendLegacy(await lpWithdrawIx(authProg, { marketId: MID, authority: authority.publicKey, destination: atas.get(authority.publicKey.toBase58()), amount: big(m.lpCapital) - target }), [authority]);
+    const p = pos[0];
+    const markNow = big(m.markQ64);
+    const bandNow = rangeAround(markNow, m.bandBps), range = rangeAround(markNow, p.widthBps);
+    const C = big(m.tiers[p.tierIndex]) - big(m.openFee);
+    const w = await openWitness({ ...baseW(p), C, seq: 0n, paramsVersion: BigInt(m.paramsVersion), bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: big(m.maxNotional) });
+    const cm = await commitment(p.posSecret, p.side, p.N, p.salt);
+    const memo = sealMemo(p.memoKey, p.account, { side: p.side, N: p.N, tierIndex: p.tierIndex, widthBps: p.widthBps });
+    const proof = await prove("open", w, files("open"));
+    const ixs = await requestOpenIx(p.prog, { ...acct(p), ownerUsdc: p.usdc, commitment: be32(cm), tierIndex: p.tierIndex, bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, proof, memo });
+    record("request_open", "with an insurance top-up (owner, 400k budget)", 1, await sendLegacy(ixs, [p.t]));
+    const ext = await authProg.account.zkMarketExt.fetch(marketExtPda(programId, market));
+    if (big(ext.insLent) === 0n) throw new Error("the top-up did not run");
+  }
 
   // ---- how many fit in one transaction ---------------------------------------------------------------------------------------------------
   // Built for made-up owners (only addresses are derived), so every action brings its own position and owner accounts, as on devnet.
