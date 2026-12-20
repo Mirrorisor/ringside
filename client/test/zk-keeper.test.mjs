@@ -638,7 +638,7 @@ test("pyth: fills and forfeits wait for a price published in the last 30 s; obse
   }
   assert.deepEqual(forAcct(s([forfeiting], 1_000_100 - 30), forfeiting), ["forfeit"]);
   assert.deepEqual(forAcct(s([open], 1_000_100 - 31), open), ["fillOpen"], "31 s old: the fill price comes from Hermes, no push needed (OC-07)");
-  assert.deepEqual(forAcct(s([close], 1_000_100 - 31), close), ["observe"], "no close fill yet; it is out of range, so its clock starts");
+  assert.deepEqual(forAcct(s([close], 1_000_100 - 31), close), ["fillClose"], "31 s old: the close price is the first update after the request, from Hermes, no fresh push needed");
   assert.notDeepEqual(forAcct(s([forfeiting], 1_000_100 - 31), forfeiting), ["forfeit"]);
   const watching = acct("Open", { lo: 151n * Q });
   assert.deepEqual(forAcct(s([watching], 1_000_100 - 60), watching), ["observe"], "60 s old still starts a clock");

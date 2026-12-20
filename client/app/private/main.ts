@@ -22,6 +22,8 @@ import { resolveDomain } from "../../src/zk/page/domain";
 import { endpointGuard, fallbackMarkets, listUpdate, loadMarketsInfo, marketOwnerOk, resolveMarketId } from "../../src/zk/page/markets";
 import { pageMark, pagePriceSource, priceAccounts, priceRemaining, closePriceAccess, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
 import { programIds } from "../../src/programids";
+import { lateOpenFromHistory } from "../../src/zk/page/lateopen";
+import { isLateOpen } from "../../src/zk/page/state";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
 
@@ -159,7 +161,7 @@ const toChain = (pk: PublicKey, a: any): ChainAccount => ({
   entryQ64: big(a.entryQ64), lo: big(a.lo), hi: big(a.hi), rangeExpiry: Number(a.rangeExpiry), outOfRangeSince: big(a.outOfRangeSince), graceSlots: big(a.graceSlots),
   closeMarkQ64: big(a.closeMarkQ64), closedTs: Number(a.closedTs), closeFee: big(a.closeFee), fundingSnapshot: big(a.fundingSnapshot), closeIndex: big(a.closeIndex),
   maxPayoutMult: a.maxPayoutMult, forfeitPenaltyBps: a.forfeitPenaltyBps, claimWindowSecs: Number(a.claimWindowSecs), settleWindowSecs: Number(a.settleWindowSecs),
-  requestSlot: big(a.requestSlot), rangeLifetimeSecs: Number(a.rangeLifetimeSecs),
+  requestSlot: big(a.requestSlot), rangeLifetimeSecs: Number(a.rangeLifetimeSecs), seq: big(a.seq),
 });
 const marketKey = (id: number = state.marketId) => marketPda(programId!, id);
 // /zk/markets entries whose address is not this program's market PDA for their id are dropped. One guard for the page's whole life, so its
@@ -211,6 +213,12 @@ async function scan(): Promise<ScanEntry[]> {
       dispatch({ type: "add-markets", markets: [{ id: found, coin: `#${found}`, address: mk }] });
     }
     const chain = toChain(publicKey, account);
+    // A pending close that looks like a late open by its timing may be an ordinary close requested in the same second as the fill: the
+    // account's OpenResolved event tells them apart (looked up once per account).
+    if (chain.status === "pendingClose" && isLateOpen(chain, null)) {
+      const late = await lateOpenFromHistory(chainSetup().connection, publicKey);
+      if (late !== null) chain.lateOpenEvent = late;
+    }
     let keySet: KeySet = "v2";
     let memo = openMemo(keys!.memoKey, publicKey, Uint8Array.from(account.memo));
     if (!memo && keysV1) { memo = openMemo(keysV1.memoKey, publicKey, Uint8Array.from(account.memo)); if (memo) keySet = "v1"; }

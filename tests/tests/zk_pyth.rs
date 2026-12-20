@@ -205,7 +205,8 @@ async fn pyth_market_opens_and_closes_only_at_prices_published_after_the_request
     env.post(T0 + 9).await;
     fails_with(env.send(&[priced(env.fill_close_ix(1), feed_key())], &[]).await, ZkError::PriceNotNewer);
     env.step(1, T0 + 14).await;
-    env.post(T0 + 13).await;
+    // The first update after the request (published at T0 + 11, after the one at T0 + 10 the request read).
+    env.inject(feed_key(), chained(T0 + 11, T0 + 10)).await;
     env.send(&[priced(env.fill_close_ix(1), feed_key())], &[]).await.unwrap();
     let a = env.account(1).await;
     assert_eq!((a.status, a.close_mark_q64, a.closed_ts), (Status::Closed, TEST_MARK_Q64, T0 + 14));

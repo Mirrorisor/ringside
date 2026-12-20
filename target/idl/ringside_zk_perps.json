@@ -394,7 +394,12 @@
       "name": "fill_close",
       "docs": [
         "Permissionless, after the fill delay: records the close mark and the (freshly accrued) funding",
-        "index. The position stops counting toward open interest; its tier stays escrowed until `settle`."
+        "index. The position stops counting toward open interest; its tier stays escrowed until `settle`.",
+        "Like a pending open, a pending close has one close price, fixed by the price source's own history, so it is the same whoever",
+        "fills and whenever: on Authority markets the first mark-ring entry posted after the request slot (from `ext`), on Pyth the first",
+        "update of the feed published after `max(P0, closed_ts)` (ZKP-06), passed in `rem[0]` from any receiver account. When the ring can",
+        "no longer show that mark (the request predates the extension, or the ring wrapped past it) an Authority close falls back to the",
+        "current-mark rule. PerpsMarket markets (none can be created, ZKP-01) keep the current-mark rule."
       ],
       "discriminator": [
         62,
@@ -435,6 +440,33 @@
           "relations": [
             "account"
           ]
+        },
+        {
+          "name": "ext",
+          "docs": [
+            "The market's extension: the mark ring the close price on an Authority market is read from."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  107,
+                  116,
+                  101,
+                  120,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
         },
         {
           "name": "account",

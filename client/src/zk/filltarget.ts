@@ -60,6 +60,19 @@ export function authorityTarget(ext: ExtView, requestSlot: number, windowEndSlot
 }
 
 /** T_req (program: request_time): the later of P0 (the publish time the request read, held in close_mark_q64 while pending) and closed_ts. */
+/**
+ * Authority markets (program: authority_close_target): the close price of a pending close is the first ring entry posted after the close
+ * request slot. "price": that entry. "wait": nothing posted after the request yet. "current": the ring cannot show it (the request predates
+ * the extension, or the ring wrapped past it), and the program falls back to the current-mark rule.
+ */
+export function authorityCloseTarget(ext: ExtView, requestSlot: number): { kind: "price"; q64: bigint; slot: number } | { kind: "wait" } | { kind: "current" } {
+  if (requestSlot < ext.initSlot) return { kind: "current" };
+  const { entries, wrapped } = ringEntries(ext);
+  if (wrapped && entries[0].slot > requestSlot) return { kind: "current" };
+  const e = entries.find((x) => x.slot > requestSlot);
+  return e ? { kind: "price", q64: e.q64, slot: e.slot } : { kind: "wait" };
+}
+
 export const requestTime = (a: { closeMarkQ64?: bigint; closedTs: number }): number => Math.max(Number(a.closeMarkQ64 ?? 0n), a.closedTs);
 
 /** The fields of a running grace clock (ZKP-05). `oorSinceSrc` is close_index while Open or PendingClose (0: a clock started before it was recorded). */

@@ -298,7 +298,7 @@ async fn doc_l3_known_limitation_pending_close_is_stuck_without_a_fresh_price() 
     env.request_close(1, &o).await.unwrap();
     env.warp(1_000_000).await; // the price source died (no new mark)
     let e = env.fill_close(1).await.unwrap_err();
-    assert_eq!(custom_err(e), code(ZkError::StaleMark));
+    assert_eq!(custom_err(e), code(ZkError::PriceNotNewer));
     let e = env.forfeit(1).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::StaleMark), "forfeit needs a fresh price too");
     assert_eq!(env.account(1).await.status, Status::PendingClose, "documented: escrow frozen until a price returns");

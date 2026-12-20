@@ -614,17 +614,35 @@ pub mod ringside_zk_perps {
 
     /// Permissionless, after the fill delay: records the close mark and the (freshly accrued) funding
     /// index. The position stops counting toward open interest; its tier stays escrowed until `settle`.
+    /// Like a pending open, a pending close has one close price, fixed by the price source's own history, so it is the same whoever
+    /// fills and whenever: on Authority markets the first mark-ring entry posted after the request slot (from `ext`), on Pyth the first
+    /// update of the feed published after `max(P0, closed_ts)` (ZKP-06), passed in `rem[0]` from any receiver account. When the ring can
+    /// no longer show that mark (the request predates the extension, or the ring wrapped past it) an Authority close falls back to the
+    /// current-mark rule. PerpsMarket markets (none can be created, ZKP-01) keep the current-mark rule.
     pub fn fill_close(ctx: Context<FillClose>) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
         let a = &mut ctx.accounts.account;
         require!(a.status == Status::PendingClose, ZkError::WrongStatus);
         require!(clock.slot >= a.request_slot.saturating_add(m.fill_delay_slots), ZkError::FillTooEarly);
-        let mk = fill_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
-        // The close mark must be unknown at request time, like the open fill price. ZKP-06: on Pyth it must be published after
-        // max(P0, closed_ts), so a lagging validator clock cannot admit a price the requester already saw.
-        require!(mk.newer_than(a.request_slot, request_time(a)), ZkError::PriceNotNewer);
-        let mark = mk.q64;
+        let current_rule = || -> Result<u128> {
+            let mk = fill_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
+            // The close mark must be unknown at request time, like the open fill price. ZKP-06: on Pyth it must be published after
+            // max(P0, closed_ts), so a lagging validator clock cannot admit a price the requester already saw.
+            require!(mk.newer_than(a.request_slot, request_time(a)), ZkError::PriceNotNewer);
+            Ok(mk.q64)
+        };
+        let mark = match m.price_source {
+            PriceSource::Authority => match authority_close_target(&ctx.accounts.ext, a.request_slot)? {
+                CloseTarget::Price(q) => q,
+                CloseTarget::NotShown => current_rule()?,
+            },
+            PriceSource::Pyth(feed_id) => {
+                let ai = ctx.remaining_accounts.first().ok_or(ZkError::BadPriceAccount)?;
+                pyth_close_target(&parse_pyth_update(ai, &feed_id)?, request_time(a))?
+            }
+            PriceSource::PerpsMarket(_) => current_rule()?,
+        };
         // The launch fill rule, as for opens: a close waits (the keeper retries) until the anchor is current. The position stays
         // PendingClose meanwhile, so it is still watched for range and can still be forfeited (see `forfeit` for the terms).
         check_fill_price(m, ctx.remaining_accounts, mark, clock.slot, clock.unix_timestamp)?;
@@ -1180,6 +1198,9 @@ pub struct RequestClose<'info> {
 pub struct FillClose<'info> {
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
     pub market: Box<Account<'info, ZkMarket>>,
+    /// The market's extension: the mark ring the close price on an Authority market is read from.
+    #[account(seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
     #[account(
         mut, has_one = market,
         seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump

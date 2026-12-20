@@ -1096,3 +1096,26 @@ test("a claim balance shows a withdraw row per market, and a withdrawn claim dro
   const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
   assert.match(main, /createAssociatedTokenAccountIdempotentInstruction\(external!\.owner, dest/, "the withdraw creates the wallet's USDC account first");
 });
+
+// ---- Same-second late-open label ---------------------------------------------------------------------------------------------------
+test("an ordinary close requested in the same second as the fill is not labelled a late open when the event or seq says so", async () => {
+  const { openOutcomeInLogs } = await import("../dist/zk/page/lateopen.js");
+  const { PublicKey } = await import("@solana/web3.js");
+  const view = { rangeLifetimeSecs: 86_400 };
+  const sameSecond = { status: "pendingClose", closedTs: 5_000, rangeExpiry: 91_400 };
+  assert.equal(isLateOpen(chain(sameSecond), view), true, "timing alone cannot tell them apart");
+  assert.equal(isLateOpen(chain({ ...sameSecond, lateOpenEvent: false }), view), false, "the event says it opened in its window");
+  assert.equal(isLateOpen(chain({ ...sameSecond, lateOpenEvent: true }), view), true, "the event says late open");
+  assert.equal(isLateOpen(chain({ ...sameSecond, seq: 3n }), view), false, "a refreshed position is never a late open");
+  assert.equal(isLateOpen(chain({ ...sameSecond, seq: 1n }), view), true);
+  assert.equal(isLateOpen(chain({ status: "open", closedTs: 5_000, rangeExpiry: 91_400, lateOpenEvent: true }), view), false, "only while PendingClose");
+
+  const acct = PublicKey.unique();
+  const ev = (outcome, who = acct) => "Program data: " + Buffer.concat([Buffer.from([234, 72, 63, 207, 97, 11, 56, 245]), who.toBuffer(), Buffer.from([outcome]), Buffer.alloc(16)]).toString("base64");
+  assert.equal(openOutcomeInLogs(["Program log: Instruction: FillOpen", ev(1)], acct), "late");
+  assert.equal(openOutcomeInLogs([ev(0)], acct), "open");
+  assert.equal(openOutcomeInLogs([ev(2)], acct), "refund");
+  assert.equal(openOutcomeInLogs([ev(1, PublicKey.unique())], acct), null, "another account's event");
+  assert.equal(openOutcomeInLogs(["Program data: AAAA", "Program log: x"], acct), null);
+  assert.equal(openOutcomeInLogs(null, acct), null);
+});

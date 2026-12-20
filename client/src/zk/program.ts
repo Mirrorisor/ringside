@@ -138,7 +138,7 @@ export async function requestCloseIx(program: ZkProgram, p: Acct): Promise<Trans
 export async function fillCloseIx(program: ZkProgram, p: Acct): Promise<TransactionInstruction[]> {
   const c = ctx(program, p);
   return [await program.methods.fillClose()
-    .accountsPartial({ market: c.market, account: c.account })
+    .accountsPartial({ market: c.market, ext: marketExtPda(program.programId, c.market), account: c.account })
     .remainingAccounts(rest(p.remaining)).instruction()];
 }
 
