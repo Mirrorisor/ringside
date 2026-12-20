@@ -30,10 +30,18 @@ services:
       SOCIAL_TRUST_PROXY: "1"
       # The sign-in message names this domain; it must be the domain people visit.
       SOCIAL_DOMAIN: ${SOCIAL_DOMAIN:-${APP_DOMAIN}}
-    volumes:
-      - ringside-data:/data
     expose:
       - "8791"
+    # Read-only root. /tmp is a small volume rather than a tmpfs because the nightly backup (backup.sh) writes its copy to
+    # /tmp/ringside-backup.db inside this container and copies it out with `docker compose cp`, which does not see files on a tmpfs.
+    read_only: true
+    volumes:
+      - ringside-data:/data
+      - social-tmp:/tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 256
     restart: unless-stopped
     logging: *logging
 
@@ -64,6 +72,22 @@ services:
       - /opt/ringside/zk-pilot:/srv/zk-pilot:ro
     depends_on:
       - social
+    read_only: true
+    tmpfs:
+      - /tmp
+    # Caddy runs as root in its image and binds ports 80/443, which needs NET_BIND_SERVICE once every other capability is dropped.
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 128
+    # Caddy's local admin endpoint (127.0.0.1:2019) answers once the configuration is loaded. curl is in the Caddy image.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
     restart: unless-stopped
     logging: *logging
 
@@ -97,6 +121,15 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 128
+    # The keeper has no listener: healthy while its node process (PID 1 after the shell execs it) is running. The image has no curl/ps, so node reads /proc.
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.exit(require('fs').readFileSync('/proc/1/cmdline','utf8').includes('keeper-cli')?0:1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     restart: unless-stopped
     logging: *logging
 
@@ -134,11 +167,22 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    mem_limit: 192m
+    pids_limit: 128
+    # Healthy while the faucet's node process (PID 1) is running. Not an HTTP check: when ZK_FAUCET is not 1, or while it waits to start, the faucet
+    # idles on purpose without listening, and that is not a failure.
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.exit(require('fs').readFileSync('/proc/1/cmdline','utf8').includes('faucet-cli')?0:1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     restart: unless-stopped
     logging: *logging
 
 volumes:
   ringside-data:
+  social-tmp:
   caddy_data:
   caddy_config:
   zk-faucet-data:
