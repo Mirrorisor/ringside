@@ -737,6 +737,45 @@ pub fn authority_open_target(ext: &ZkMarketExt, request_slot: u64, window_end: u
     }
 }
 
+/// The close price of a pending close (deterministic close fills): the first price its source published after the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseTarget {
+    /// The close price (Q64).
+    Price(u128),
+    /// The first price after the request can no longer be shown from the mark ring (the request predates the extension, or the ring
+    /// wrapped past it). The caller falls back to the current-mark rule.
+    NotShown,
+}
+
+/// Authority: the close price is the first mark-ring entry with a slot after the request, whenever it is filled.
+pub fn authority_close_target(ext: &ZkMarketExt, request_slot: u64) -> Result<CloseTarget> {
+    if request_slot < ext.init_slot {
+        return Ok(CloseTarget::NotShown);
+    }
+    let len = MARK_RING_LEN as u64;
+    let first = ext.mark_seq - ext.mark_seq.min(len);
+    if ext.mark_seq > len && ext.marks[(first % len) as usize].slot > request_slot {
+        return Ok(CloseTarget::NotShown);
+    }
+    match (first..ext.mark_seq).map(|i| ext.marks[(i % len) as usize]).find(|e| e.slot > request_slot) {
+        Some(e) => Ok(CloseTarget::Price(e.q64)),
+        None => err!(ZkError::PriceNotNewer),
+    }
+}
+
+/// Pyth: the close price is the unique update of the feed with prev_publish_time <= t_req < publish_time, read from any receiver
+/// account, whenever it is filled. An unusable one (non-positive, confidence over 2%, not representable) is BadMark: the close waits
+/// and the position is still watched for range.
+pub fn pyth_close_target(u: &PythUpdate, t_req: i64) -> Result<u128> {
+    if u.prev_publish_time <= t_req && t_req < u.publish_time {
+        return u.usable_q64().ok_or_else(|| error!(ZkError::BadMark));
+    }
+    if u.publish_time <= t_req {
+        return err!(ZkError::PriceNotNewer);
+    }
+    err!(ZkError::NotFillTarget)
+}
+
 /// What the mark ring says about a running grace clock on an Authority market (ZKP-05).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RingVerdict {

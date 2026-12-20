@@ -33,6 +33,13 @@ export interface ChainAccount {
   requestSlot?: bigint;
   /** The range lifetime the position opened under (0 before its fill). */
   rangeLifetimeSecs?: number;
+  /** Refresh proofs accepted so far plus one (1 from the open; a late open is never refreshed). */
+  seq?: bigint;
+  /**
+   * From the account's OpenResolved event: true if the late path opened it, false if it opened in its window. Undefined when unknown
+   * (not looked up, or the history does not show it).
+   */
+  lateOpenEvent?: boolean;
 }
 export interface MemoPlain { side: number; N: bigint; tierIndex: number; widthBps: number }
 /** `memo` is null when this sign-in's key cannot open it (another sign-in's position). */
@@ -442,11 +449,16 @@ export const SELF_FILL_FINAL_ERRORS = ["MarkHistoryWrapped", "NotFillTarget", "W
 
 /**
  * A late open (OC-07): PendingClose whose close was requested by the fill itself, so its range expiry is exactly the position's own range
- * lifetime after the close request. (An ordinary close requested in the same second as the fill or a refresh looks the same; the page cannot
- * tell those apart, and the label only explains why the position is closing.)
+ * lifetime after the close request. An ordinary close requested in the same second as the fill looks the same on the account, so when the
+ * account's OpenResolved event is known (`lateOpenEvent`, lateopen.ts) it decides, and a refreshed position (`seq` > 1) is never a late open.
+ * Without either, the timing rule is used, and the label only explains why the position is closing.
  */
 export function isLateOpen(c: ChainAccount, view: Pick<MarketView, "rangeLifetimeSecs"> | null | undefined): boolean {
   if (c.status !== "pendingClose") return false;
+  // The event decides when it is known, so an ordinary close requested in the same second as the fill is not labelled.
+  if (c.lateOpenEvent !== undefined) return c.lateOpenEvent;
+  // A late open is never refreshed (it goes straight from the fill to PendingClose), so a refreshed position is an ordinary close.
+  if (c.seq !== undefined && c.seq > 1n) return false;
   const lifetime = c.rangeLifetimeSecs || view?.rangeLifetimeSecs;
   return lifetime !== undefined && lifetime > 0 && c.rangeExpiry - c.closedTs === lifetime;
 }

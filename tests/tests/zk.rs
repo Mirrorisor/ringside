@@ -743,10 +743,10 @@ async fn close_is_two_step_fill_close_records_mark_and_index_and_drops_oi() {
     let e = env.fill_close(1).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::FillTooEarly));
 
-    // a dead price source blocks the fill until a fresh mark is posted
+    // no mark posted after the request: the close waits for one (the close price is the first mark after the request)
     env.warp(160).await;
     let e = env.fill_close(1).await.unwrap_err();
-    assert_eq!(custom_err(e), code(ZkError::StaleMark));
+    assert_eq!(custom_err(e), code(ZkError::PriceNotNewer));
     assert_eq!(env.account(1).await.status, Status::PendingClose);
 
     env.set_mark(TEST_MARK_Q64 * 11_000 / 10_000).await;

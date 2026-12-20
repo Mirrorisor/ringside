@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  authorityTarget, ringGraceVerdict, authorityInRangeSince, requestTime, windowEnd, isPythTarget, pythUsableQ64, pythTarget, pythInRangeEvidence, MARK_RING_LEN,
+  authorityTarget, authorityCloseTarget, ringGraceVerdict, authorityInRangeSince, requestTime, windowEnd, isPythTarget, pythUsableQ64, pythTarget, pythInRangeEvidence, MARK_RING_LEN,
 } from "../dist/zk/filltarget.js";
 import { bindToBinary, runThenClose } from "../dist/zk/pythpush.js";
 
@@ -172,4 +172,18 @@ test("posted Pyth accounts are closed when the post or its consumer fails, and t
   assert.equal(logs.length, 1);
   await runThenClose(async () => {}, [async () => closed.push("again")]);
   assert.deepEqual(closed, ["vaa", "update", "again"]);
+});
+
+// ---- Deterministic close fills ---------------------------------------------------------------------------------------------------
+test("authorityCloseTarget: the first ring entry after the close request; wait before one; current-mark fallback when the ring cannot show it", () => {
+  const e = ext(100);
+  push(e, 100, 5n * Q); push(e, 110, 6n * Q); push(e, 120, 7n * Q);
+  assert.deepEqual(authorityCloseTarget(e, 105), { kind: "price", q64: 6n * Q, slot: 110 });
+  assert.deepEqual(authorityCloseTarget(e, 110), { kind: "price", q64: 7n * Q, slot: 120 }, "a mark in the request slot is not after it");
+  assert.deepEqual(authorityCloseTarget(e, 120), { kind: "wait" });
+  assert.deepEqual(authorityCloseTarget(e, 99), { kind: "current" }, "requested before the extension existed");
+  const w = ext(0);
+  for (let i = 1; i <= 70; i++) push(w, i * 10, BigInt(i) * Q);
+  assert.deepEqual(authorityCloseTarget(w, 5), { kind: "current" }, "the ring wrapped past the request");
+  assert.deepEqual(authorityCloseTarget(w, 75), { kind: "price", q64: 8n * Q, slot: 80 });
 });

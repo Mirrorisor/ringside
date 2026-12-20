@@ -27,7 +27,7 @@ import {
   vaultPda, marketPda, accountPda, marketExtPda,
 } from "./program.js";
 import {
-  authorityTarget, authorityInRangeSince, extView, pythInRangeEvidence, pythTarget, requestTime, windowEnd, STUCK_OPEN_SLOTS, HERMES_LAG_SECS,
+  authorityTarget, authorityCloseTarget, authorityInRangeSince, extView, pythInRangeEvidence, pythTarget, requestTime, windowEnd, STUCK_OPEN_SLOTS, HERMES_LAG_SECS,
   type EvidenceScan, type ExtView, type GraceClock, type HermesHistory, type HermesUpdate, type PostAndRun,
 } from "./filltarget.js";
 import type { ZkProgram } from "./program.js";
@@ -175,8 +175,20 @@ export function planActions(s: PlanState): Action[] {
         const running = a.outOfRangeSince !== 0 && (a.closeIndex ?? 0n) !== 0n;
         if (running && src === "authority" && s.ext && authorityInRangeSince(s.ext, clockOf(a))) { out.push({ kind: "defend", account: a.address }); break; }
         const pythDefend = running && src === "pyth";
+        // Close fills are deterministic: the close price is the first price after the request, so a close whose price is known is filled
+        // even when the current mark has gone stale (Authority: the mark ring; Pyth: the feed published after T_req, posted from Hermes).
+        const due = a.status === "PendingClose" && slot >= a.requestSlot + m.fillDelaySlots;
+        if (due && src === "authority" && s.ext) {
+          const t = authorityCloseTarget(s.ext, a.requestSlot);
+          if (t.kind === "price") { out.push({ kind: "fillClose", account: a.address }); break; }
+          if (t.kind === "wait") { if (!markFresh) { if (pythDefend) out.push({ kind: "defend", account: a.address }); break; } }
+          else if (markFresh && fillFresh && newer(a)) { out.push({ kind: "fillClose", account: a.address }); break; }
+        } else if (due && src === "pyth" && ((markTs !== undefined && markTs > requestTime(a)) || (markFresh && fillFresh && newer(a)))) {
+          out.push({ kind: "fillClose", account: a.address });
+          break;
+        }
         if (!markFresh) { if (pythDefend) out.push({ kind: "defend", account: a.address }); break; }
-        if (a.status === "PendingClose" && fillFresh && slot >= a.requestSlot + m.fillDelaySlots && newer(a)) {
+        if (due && src !== "authority" && src !== "pyth" && fillFresh && newer(a)) {
           out.push({ kind: "fillClose", account: a.address });
           break;
         }
@@ -518,7 +530,18 @@ async function build(program: ZkProgram, market: ZkMarketView, a: Action, accts:
       if (!scan.update) throw new NothingToSend(scan.failed ? "Hermes unavailable; the scan resumes next pass" : "no in-range update since the clock started");
       return postEvidence(program, scan.update, feedHex, acct, c);
     }
-    case "fillClose": return fillCloseIx(program, acct);
+    case "fillClose": {
+      const close = async (remaining?: PublicKey[]) => fillCloseIx(program, { ...acct, remaining });
+      if (ps?.kind !== "pyth" || market.markTs === undefined || market.markTs <= requestTime(v)) return close(base.remaining);
+      // The pinned account moved past T_req, so the close price exists; post it from Hermes unless the pinned account still holds it.
+      if (!c.opts.pyth) return close(base.remaining);
+      const t = await pythTarget(c.opts.pyth.hermes, feedHex, requestTime(v));
+      // Hermes could not say: the pinned account may still be the close price, so try it (the program refuses a later one).
+      if (t.kind !== "update") return close(base.remaining);
+      if (t.update.info.publishTime === market.markTs) return close(base.remaining);
+      await c.opts.pyth.post(t.update, feedHex, (k) => close([k]));
+      return "sent";
+    }
     case "observe": return markOutOfRangeIx(program, acct);
     // Observed in the same transaction: forfeit checks the gap from the last observation to the price it reads, so a new price that
     // landed after the plan would otherwise turn the forfeit into a clock reset (which returns Ok and looks like success).

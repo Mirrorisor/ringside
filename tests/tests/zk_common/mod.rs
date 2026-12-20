@@ -626,7 +626,7 @@ impl Env {
     pub fn fill_close_ix(&self, id: u64) -> Instruction {
         Instruction {
             program_id: zk::ID,
-            accounts: zk::accounts::FillClose { market: self.market, account: self.account_key(id) }.to_account_metas(None),
+            accounts: zk::accounts::FillClose { market: self.market, ext: self.ext_key(), account: self.account_key(id) }.to_account_metas(None),
             data: zk::instruction::FillClose {}.data(),
         }
     }
