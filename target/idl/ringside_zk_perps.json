@@ -3526,6 +3526,11 @@
       "code": 6049,
       "name": "SessionTooNew",
       "msg": "a session cannot be revoked in the slot it was created in"
+    },
+    {
+      "code": 6050,
+      "name": "PayoutAboveCap",
+      "msg": "the proven payout is above the account's collateral times its payout multiple"
     }
   ],
   "types": [

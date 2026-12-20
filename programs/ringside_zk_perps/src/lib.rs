@@ -676,6 +676,9 @@ pub mod ringside_zk_perps {
     /// be the owner's associated token account for the market's mint, and the proof binds the owner and `dest` as for `settle`.
     pub fn settle_session(ctx: Context<SettleSession>, p: u64, proof: ZkProof, session_created_slot: u64) -> Result<()> {
         check_session_action(&ctx.accounts.session, &ctx.accounts.account, session_created_slot)?;
+        // F-Z3: the cap comes before the proof, so a payout above it is refused whatever the proof says.
+        let a = &ctx.accounts.account;
+        require!(payout_within_cap(p, a.collateral, a.max_payout_mult), ZkError::PayoutAboveCap);
         let owner = ctx.accounts.session.owner;
         let dest = ctx.accounts.dest.key();
         let payout = do_settle(&mut ctx.accounts.market, &mut ctx.accounts.account, owner, dest, p, &proof)?;

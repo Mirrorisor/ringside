@@ -5,7 +5,7 @@
 mod zk_common;
 use zk_common::*;
 
-use anchor_lang::{AccountDeserialize, InstructionData, Space, ToAccountMetas};
+use anchor_lang::{AccountDeserialize, AccountSerialize, InstructionData, Space, ToAccountMetas};
 use solana_program_test::BanksClientError;
 use solana_sdk::{
     account::{Account, AccountSharedData},
@@ -937,4 +937,192 @@ async fn m3_poc_a_foreign_session_closes_the_owners_position_and_the_sweep_never
 
 fn test_settle_window() -> i64 {
     zk::testing::test_params().settle_window_secs
+}
+
+// ---- F-Z3: settle_session refuses a payout above collateral * max_payout_mult before the proof ----
+
+async fn settle_with(
+    env: &mut Env,
+    key: &Keypair,
+    dest: Pubkey,
+    p: u64,
+    proof: ZkProof,
+) -> Result<(), BanksClientError> {
+    let created = created_slot(env, &env.owner.pubkey(), &key.pubkey()).await;
+    let ix = settle_ix(env, key.pubkey(), dest, p, proof, created);
+    env.send(
+        &[
+            ComputeBudgetInstruction::set_compute_unit_limit(400_000),
+            ix,
+        ],
+        &[key],
+    )
+    .await
+}
+
+/// Rewrites fields of the stored account 1 (to move its own cap snapshot).
+async fn force_account_1(env: &mut Env, f: impl FnOnce(&mut ZkAccount)) {
+    let key = env.account_key(1);
+    let mut acc = env
+        .ctx
+        .banks_client
+        .get_account(key)
+        .await
+        .unwrap()
+        .expect("account exists");
+    let mut a = ZkAccount::try_deserialize(&mut acc.data.as_slice()).unwrap();
+    f(&mut a);
+    let mut data = Vec::new();
+    a.try_serialize(&mut data).unwrap();
+    acc.data[..data.len()].copy_from_slice(&data);
+    env.ctx.set_account(&key, &AccountSharedData::from(acc));
+}
+
+fn cap_of(a: &ZkAccount) -> u64 {
+    ((a.collateral as u128) * (a.max_payout_mult as u128)) as u64
+}
+
+#[tokio::test]
+async fn fz3_settle_session_over_cap_is_refused_before_the_proof() {
+    let mut env = setup().await;
+    let key = closed_by_session(&mut env).await;
+    let dest = env.owner_usdc;
+    // Any proof will do: none of the amounts below is the one it was made for.
+    let (_, junk) = settle_fixture("settle_win");
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::Closed);
+    let cap = cap_of(&a);
+    assert_eq!(cap, 999 * USDC * 10);
+    let mult = a.max_payout_mult;
+    let (lp0, vault0, owner0) = (
+        env.market().await.lp_capital,
+        env.token_balance(env.vault).await,
+        env.token_balance(dest).await,
+    );
+
+    // One unit above the cap: the cap answers, so it ran before the proof.
+    let e = settle_with(&mut env, &key, dest, cap + 1, junk)
+        .await
+        .unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PayoutAboveCap));
+    for p in [cap * 26 / 10, u64::MAX] {
+        let e = settle_with(&mut env, &key, dest, p, junk)
+            .await
+            .unwrap_err();
+        assert_eq!(custom_err(e), code(ZkError::PayoutAboveCap));
+    }
+    // Exactly at the cap the cap passes and the proof is what fails.
+    let e = settle_with(&mut env, &key, dest, cap, junk)
+        .await
+        .unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadProof));
+
+    // The cap is the account's own snapshot: lowering its multiple lowers the cap.
+    force_account_1(&mut env, |a| a.max_payout_mult = 2).await;
+    let low = a.collateral * 2;
+    let e = settle_with(&mut env, &key, dest, low + 1, junk)
+        .await
+        .unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PayoutAboveCap));
+    let e = settle_with(&mut env, &key, dest, low, junk)
+        .await
+        .unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadProof));
+    force_account_1(&mut env, |a| a.max_payout_mult = mult).await;
+
+    // Nothing moved.
+    assert_eq!(env.account(1).await.status, Status::Closed);
+    assert_eq!(env.market().await.lp_capital, lp0);
+    assert_eq!(env.token_balance(env.vault).await, vault0);
+    assert_eq!(env.token_balance(dest).await, owner0);
+}
+
+#[tokio::test]
+async fn fz3_settle_session_within_the_cap_succeeds() {
+    let mut env = setup().await;
+    let key = closed_by_session(&mut env).await;
+    let dest = env.owner_usdc;
+    let (p, proof) = settle_fixture("settle_win");
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::Closed);
+    assert!(p <= cap_of(&a), "the fixture payout is within the cap");
+    let before = env.token_balance(dest).await;
+    settle_with(&mut env, &key, dest, p, proof).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Done);
+    assert_eq!(
+        env.token_balance(dest).await,
+        before + p - a.close_fee.min(p)
+    );
+}
+
+#[tokio::test]
+async fn fz3_a_valid_proof_above_the_cap_is_refused_by_the_cap() {
+    let mut env = setup().await;
+    let key = closed_by_session(&mut env).await;
+    let dest = env.owner_usdc;
+    let (p, proof) = settle_fixture("settle_win");
+    // Lower the account's own cap below the proven payout: the valid proof is refused by the cap.
+    force_account_1(&mut env, |a| {
+        a.max_payout_mult = 1;
+        a.collateral = p - 1;
+    })
+    .await;
+    assert_eq!(cap_of(&env.account(1).await), p - 1);
+    let e = settle_with(&mut env, &key, dest, p, proof)
+        .await
+        .unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PayoutAboveCap));
+    assert_eq!(env.account(1).await.status, Status::Closed);
+}
+
+#[tokio::test]
+async fn fz3_settle_session_for_an_owner_opened_position_with_manage_all_is_capped_too() {
+    let mut env = setup().await;
+    let m = env.market;
+    env.closed_at(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    let dest = env.owner_usdc;
+    let key = create(
+        &mut env,
+        &Terms {
+            manage_all: true,
+            ..terms_for(m)
+        },
+    )
+    .await
+    .unwrap();
+    let (p, proof) = settle_fixture("settle_win");
+    let (_, junk) = settle_fixture("settle_win");
+    let cap = cap_of(&env.account(1).await);
+    let e = settle_with(&mut env, &key, dest, cap + 1, junk)
+        .await
+        .unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PayoutAboveCap));
+    let e = settle_with(&mut env, &key, dest, cap, junk)
+        .await
+        .unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadProof));
+    assert_eq!(env.account(1).await.status, Status::Closed);
+    settle_with(&mut env, &key, dest, p, proof).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Done);
+}
+
+#[tokio::test]
+async fn fz3_session_scope_is_checked_before_the_cap() {
+    let mut env = setup().await;
+    let first = closed_by_session(&mut env).await;
+    let m = env.market;
+    let dest = env.owner_usdc;
+    let (_, junk) = settle_fixture("settle_win");
+    let over = cap_of(&env.account(1).await) + 1;
+    // Another session of the owner that did not open the position: refused by the session terms, not the cap.
+    let other = create(&mut env, &terms_for(m)).await.unwrap();
+    let e = settle_with(&mut env, &other, dest, over, junk)
+        .await
+        .unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::SessionNotOpener));
+    let e = settle_with(&mut env, &first, dest, over, junk)
+        .await
+        .unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PayoutAboveCap));
+    assert_eq!(env.account(1).await.status, Status::Closed);
 }
