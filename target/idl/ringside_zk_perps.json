@@ -7,6 +7,84 @@
   },
   "instructions": [
     {
+      "name": "accept_market_authority",
+      "docs": [
+        "CR-04, step 2: the proposed successor signs to accept, so a typo cannot hand the market to a key nobody holds.",
+        "The new authority takes over every authority instruction; the old one loses them. The proposal is cleared."
+      ],
+      "discriminator": [
+        147,
+        221,
+        80,
+        152,
+        170,
+        143,
+        134,
+        149
+      ],
+      "accounts": [
+        {
+          "name": "new_authority",
+          "signer": true
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "ext"
+          ]
+        },
+        {
+          "name": "ext",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  107,
+                  116,
+                  101,
+                  120,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "cancel_insurance_sweep",
       "docs": [
         "Authority only: drops the pending sweep."
@@ -1678,6 +1756,92 @@
       ]
     },
     {
+      "name": "propose_market_authority",
+      "docs": [
+        "CR-04, step 1. Authority only: names the next market authority (on mainnet, the multisig vault). Nothing changes until",
+        "the successor accepts. Proposing again replaces an earlier proposal; proposing the default key cancels it."
+      ],
+      "discriminator": [
+        13,
+        245,
+        242,
+        143,
+        57,
+        27,
+        163,
+        13
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true,
+          "relations": [
+            "market"
+          ]
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "ext"
+          ]
+        },
+        {
+          "name": "ext",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  107,
+                  116,
+                  101,
+                  120,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "new_authority",
+          "type": "pubkey"
+        }
+      ]
+    },
+    {
       "name": "put_keyring_envelope",
       "docs": [
         "Owner only: replaces the envelope with the same kind and id, or adds one (six at most).",
@@ -2955,6 +3119,92 @@
       ]
     },
     {
+      "name": "set_paused",
+      "docs": [
+        "CR-05. Authority only: pauses or resumes new open requests. Unlike set_params, this does not bump params_version,",
+        "so pending opens are not refunded by it. While paused only request_open is refused."
+      ],
+      "discriminator": [
+        91,
+        60,
+        125,
+        192,
+        176,
+        225,
+        166,
+        218
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true,
+          "relations": [
+            "market"
+          ]
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "ext"
+          ]
+        },
+        {
+          "name": "ext",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  107,
+                  116,
+                  101,
+                  120,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "paused",
+          "type": "bool"
+        }
+      ]
+    },
+    {
       "name": "set_refresher",
       "docs": [
         "Owner only: lets `refresher` move this position's range with `refresh_delegated`, for example a",
@@ -3481,6 +3731,45 @@
       ]
     },
     {
+      "name": "MarketAuthorityAccepted",
+      "discriminator": [
+        95,
+        99,
+        97,
+        243,
+        230,
+        153,
+        204,
+        149
+      ]
+    },
+    {
+      "name": "MarketAuthorityProposed",
+      "discriminator": [
+        204,
+        60,
+        246,
+        191,
+        130,
+        246,
+        244,
+        123
+      ]
+    },
+    {
+      "name": "MarketPausedSet",
+      "discriminator": [
+        226,
+        125,
+        174,
+        206,
+        23,
+        215,
+        209,
+        45
+      ]
+    },
+    {
       "name": "OpenResolved",
       "discriminator": [
         234,
@@ -3767,6 +4056,16 @@
       "code": 6051,
       "name": "RefundAccountNotOwners",
       "msg": "a refund goes to the owner's token account, or to their claim account only when their associated token account cannot take it"
+    },
+    {
+      "code": 6052,
+      "name": "NotPendingMarketAuthority",
+      "msg": "only the proposed new market authority can accept the handover"
+    },
+    {
+      "code": 6053,
+      "name": "MarketPaused",
+      "msg": "the market is paused: no new open requests"
     }
   ],
   "types": [
@@ -3853,6 +4152,42 @@
           {
             "name": "q64",
             "type": "u128"
+          }
+        ]
+      }
+    },
+    {
+      "name": "MarketAuthorityAccepted",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "previous",
+            "type": "pubkey"
+          },
+          {
+            "name": "authority",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "MarketAuthorityProposed",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "new_authority",
+            "type": "pubkey"
           }
         ]
       }
@@ -3986,6 +4321,22 @@
               "Slots after the earliest fill slot during which a pending open can still be filled."
             ],
             "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "MarketPausedSet",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "paused",
+            "type": "bool"
           }
         ]
       }
@@ -4658,6 +5009,22 @@
             "type": "u64"
           },
           {
+            "name": "pending_authority",
+            "docs": [
+              "CR-04: the proposed next market authority (two-step handover), or the default key when none is proposed. Taken from",
+              "the start of the old reserved bytes (zero), so extensions created before this field read \"no proposal\". Account bytes 1625..1657."
+            ],
+            "type": "pubkey"
+          },
+          {
+            "name": "paused",
+            "docs": [
+              "CR-05: while set, request_open is refused; every other instruction (fills, refunds, refresh, close, settle, forfeit)",
+              "keeps working so traders can always leave. Taken from the old reserved bytes (zero = not paused). Account byte 1657."
+            ],
+            "type": "bool"
+          },
+          {
             "name": "_reserved",
             "docs": [
               "Zeroed; room for later fields without a resize."
@@ -4665,7 +5032,7 @@
             "type": {
               "array": [
                 "u8",
-                55
+                22
               ]
             }
           }

@@ -6,6 +6,7 @@ use zk_common::*;
 
 use anchor_lang::InstructionData;
 use solana_sdk::compute_budget::ComputeBudgetInstruction;
+use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::{Keypair, Signer};
 
 use ringside_zk_perps as zk;
@@ -27,7 +28,7 @@ async fn init_market_ext_creates_an_empty_ring_stamped_with_the_slot() {
     assert_eq!(e.init_slot, slot);
     assert_eq!((e.mark_seq, e.ins_lent, e.sweep_amount, e.sweep_eta), (0, 0, 0, 0));
     assert!(e.marks.iter().all(|m| m.slot == 0 && m.q64 == 0));
-    assert_eq!((e.sweep_floor_reward, e._reserved), (0, [0u8; 55]));
+    assert_eq!((e.sweep_floor_reward, e.pending_authority, e.paused, e._reserved), (0, Pubkey::default(), false, [0u8; 22]));
     let acc = env.ctx.banks_client.get_account(env.ext_key()).await.unwrap().unwrap();
     assert_eq!(acc.data.len(), 8 + 1672);
     assert_eq!(acc.owner, zk::ID);

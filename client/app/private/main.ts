@@ -19,6 +19,7 @@ import { COPY } from "../../src/zk/page/copy";
 import { friendlyError, priceErrorCodes, priceUnavailableCodes } from "../../src/zk/page/errors";
 import { createSocialApi, createViewKeyPublisher, initialSocial, parseShareTarget, reduceSocial, type ReceivedShare, type SocialEvent, type SocialState } from "../../src/zk/page/social";
 import { resolveDomain } from "../../src/zk/page/domain";
+import { resolveCluster } from "../../src/zk/page/cluster";
 import { endpointGuard, fallbackMarkets, listUpdate, loadMarketsInfo, marketOwnerOk, resolveMarketId } from "../../src/zk/page/markets";
 import { pageMark, pagePriceSource, priceAccounts, priceRemaining, closePriceAccess, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
 import { programIds } from "../../src/programids";
@@ -27,8 +28,11 @@ import { isLateOpen } from "../../src/zk/page/state";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
 
-const CLUSTER = "devnet" as const;
-const CHAIN = "solana:devnet";
+// CR-14: build-time cluster (VITE_ZK_CLUSTER), devnet unless the build sets mainnet.
+// @ts-ignore Vite replaces this literal expression at build time
+const clusterSetting = resolveCluster(import.meta.env.VITE_ZK_CLUSTER as string | undefined);
+const CLUSTER = clusterSetting.cluster;
+const CHAIN = clusterSetting.chain;
 const POLL_MS = 4000;
 const RETRY_AFTER_MS = 60_000;
 
@@ -66,6 +70,7 @@ if (!cfg.market && !socialBase) missing.push("VITE_ZK_MARKET");
 const pinnedDomain = ((import.meta.env.VITE_RINGSIDE_DOMAIN ?? "") as string).trim();
 const siteDomain = resolveDomain(pinnedDomain, location.host);
 const RINGSIDE_DOMAIN_ERROR = `This page is served from ${location.host}, not ${siteDomain.domain}, so it will not sign anything. Open it at https://${siteDomain.domain}.`;
+if (!clusterSetting.ok) missing.push("VITE_ZK_CLUSTER");
 const configured = missing.length === 0 && programId !== null;
 
 let state: State = initialState({ ok: configured, missing: [...new Set(missing)], markets: fallback });

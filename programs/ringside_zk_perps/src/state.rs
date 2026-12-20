@@ -188,8 +188,14 @@ pub struct ZkMarketExt {
     /// The keeper reward when the pending sweep was proposed; its floor counts at least this reward (M3). 0 on extensions created
     /// before this field (taken from `_reserved`, which was zero).
     pub sweep_floor_reward: u64,
+    /// CR-04: the proposed next market authority (two-step handover), or the default key when none is proposed. Taken from
+    /// the start of the old reserved bytes (zero), so extensions created before this field read "no proposal". Account bytes 1625..1657.
+    pub pending_authority: Pubkey,
+    /// CR-05: while set, request_open is refused; every other instruction (fills, refunds, refresh, close, settle, forfeit)
+    /// keeps working so traders can always leave. Taken from the old reserved bytes (zero = not paused). Account byte 1657.
+    pub paused: bool,
     /// Zeroed; room for later fields without a resize.
-    pub _reserved: [u8; 55],
+    pub _reserved: [u8; 22],
 }
 
 impl ZkMarketExt {
@@ -409,6 +415,12 @@ pub enum ZkError {
     SweepExpired,
     #[msg("a refund goes to the owner's token account, or to their claim account only when their associated token account cannot take it")]
     RefundAccountNotOwners,
+    /// Appended (CR-04): codes of the variants above are unchanged.
+    #[msg("only the proposed new market authority can accept the handover")]
+    NotPendingMarketAuthority,
+    /// Appended (CR-05).
+    #[msg("the market is paused: no new open requests")]
+    MarketPaused,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -1503,8 +1515,29 @@ mod tests {
     fn zk_market_ext_layout() {
         assert_eq!(MarkEntry::INIT_SPACE, 24);
         // market 32 + init_slot 8 + ins_lent 8 + sweep_amount 8 + sweep_eta 8 + mark_seq 8 + 64 x 24 + bump 1 + reserved 63
-        assert_eq!(ZkMarketExt::INIT_SPACE, 32 + 8 + 8 + 8 + 8 + 8 + MARK_RING_LEN * 24 + 1 + 8 + 55);
+        assert_eq!(ZkMarketExt::INIT_SPACE, 32 + 8 + 8 + 8 + 8 + 8 + MARK_RING_LEN * 24 + 1 + 8 + 32 + 1 + 22);
         assert_eq!(ZkMarketExt::INIT_SPACE, 1672);
+    }
+
+    /// CR-04 / CR-05: pending_authority and paused sit in the old reserved bytes (zero on older extensions), at fixed offsets,
+    /// and the extension keeps its size.
+    #[test]
+    fn ext_handover_and_pause_fields_sit_in_the_old_reserved_bytes() {
+        let d = ZkMarketExt::DISCRIMINATOR.to_vec();
+        let mut raw = d.clone();
+        raw.extend(vec![0u8; ZkMarketExt::INIT_SPACE]);
+        let e = ZkMarketExt::try_deserialize(&mut &raw[..]).unwrap();
+        assert_eq!((e.pending_authority, e.paused, e._reserved), (Pubkey::default(), false, [0u8; 22]));
+        let key = Pubkey::new_from_array([7u8; 32]);
+        let mut raw = d;
+        raw.extend(vec![0u8; ZkMarketExt::INIT_SPACE]);
+        raw[1625..1657].copy_from_slice(key.as_ref());
+        raw[1657] = 1;
+        let e = ZkMarketExt::try_deserialize(&mut &raw[..]).unwrap();
+        assert_eq!((e.pending_authority, e.paused), (key, true));
+        let mut out = Vec::new();
+        e.try_serialize(&mut out).unwrap();
+        assert_eq!(out, raw);
     }
 
     fn ext() -> ZkMarketExt {

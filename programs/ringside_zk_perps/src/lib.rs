@@ -67,7 +67,9 @@ pub mod ringside_zk_perps {
         e.marks = [MarkEntry::default(); MARK_RING_LEN];
         e.bump = ctx.bumps.ext;
         e.sweep_floor_reward = 0;
-        e._reserved = [0u8; 55];
+        e.pending_authority = Pubkey::default();
+        e.paused = false;
+        e._reserved = [0u8; 22];
         Ok(())
     }
 
@@ -110,6 +112,36 @@ pub mod ringside_zk_perps {
         // New tiers or payout multiple must stay covered by LP capital: insurance tops up a shortfall first (ZKP-09).
         top_up_reserve(m, &mut ctx.accounts.ext)?;
         require!((m.lp_capital as u128) >= reserve(m), ZkError::BelowReserve);
+        Ok(())
+    }
+
+    /// CR-04, step 1. Authority only: names the next market authority (on mainnet, the multisig vault). Nothing changes until
+    /// the successor accepts. Proposing again replaces an earlier proposal; proposing the default key cancels it.
+    pub fn propose_market_authority(ctx: Context<AuthorityWithExt>, new_authority: Pubkey) -> Result<()> {
+        ctx.accounts.ext.pending_authority = new_authority;
+        emit!(MarketAuthorityProposed { market: ctx.accounts.market.key(), new_authority });
+        Ok(())
+    }
+
+    /// CR-04, step 2: the proposed successor signs to accept, so a typo cannot hand the market to a key nobody holds.
+    /// The new authority takes over every authority instruction; the old one loses them. The proposal is cleared.
+    pub fn accept_market_authority(ctx: Context<AcceptMarketAuthority>) -> Result<()> {
+        let ext = &mut ctx.accounts.ext;
+        let signer = ctx.accounts.new_authority.key();
+        require!(ext.pending_authority != Pubkey::default() && ext.pending_authority == signer, ZkError::NotPendingMarketAuthority);
+        let m = &mut ctx.accounts.market;
+        let previous = m.authority;
+        m.authority = signer;
+        ext.pending_authority = Pubkey::default();
+        emit!(MarketAuthorityAccepted { market: m.key(), previous, authority: signer });
+        Ok(())
+    }
+
+    /// CR-05. Authority only: pauses or resumes new open requests. Unlike set_params, this does not bump params_version,
+    /// so pending opens are not refunded by it. While paused only request_open is refused.
+    pub fn set_paused(ctx: Context<AuthorityWithExt>, paused: bool) -> Result<()> {
+        ctx.accounts.ext.paused = paused;
+        emit!(MarketPausedSet { market: ctx.accounts.market.key(), paused });
         Ok(())
     }
 
@@ -186,6 +218,8 @@ pub mod ringside_zk_perps {
         memo: [u8; 64],
     ) -> Result<()> {
         let clock = Clock::get()?;
+        // CR-05: a paused market takes no new open requests. Pending opens can still be filled or refunded.
+        require!(!ctx.accounts.ext.paused, ZkError::MarketPaused);
         let m = &mut ctx.accounts.market;
         require!((tier_index as usize) < m.tiers.len(), ZkError::BadTier);
         let tier = m.tiers[tier_index as usize];
@@ -988,6 +1022,35 @@ pub struct AuthorityWithExt<'info> {
     pub market: Account<'info, ZkMarket>,
     #[account(mut, has_one = market, seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
     pub ext: Box<Account<'info, ZkMarketExt>>,
+}
+
+/// CR-04 step 2: the proposed successor, the market and its extension.
+#[derive(Accounts)]
+pub struct AcceptMarketAuthority<'info> {
+    pub new_authority: Signer<'info>,
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(mut, has_one = market, seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
+}
+
+#[event]
+pub struct MarketAuthorityProposed {
+    pub market: Pubkey,
+    pub new_authority: Pubkey,
+}
+
+#[event]
+pub struct MarketAuthorityAccepted {
+    pub market: Pubkey,
+    pub previous: Pubkey,
+    pub authority: Pubkey,
+}
+
+#[event]
+pub struct MarketPausedSet {
+    pub market: Pubkey,
+    pub paused: bool,
 }
 
 #[derive(Accounts)]
