@@ -26,8 +26,8 @@ import { join } from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { address, createSolanaRpc, type Address } from "@solana/kit";
 import { detectCluster } from "../cluster.js";
-import { FilePending, MemoryPending, RedisPending, RespClient, type PendingStore } from "../budget.js";
-import { DEVNET_USDC, X402_NETWORKS, type PaymentPayload, type PaymentRequirements, type SettleResponse } from "../facilitator.js";
+import { FileAttempts, FilePending, MemoryAttempts, RedisAttempts, MemoryPending, RedisPending, RespClient, lockStateFile, type AttemptSlot, type AttemptStore, type PendingStore } from "../budget.js";
+import { DEVNET_USDC, X402_NETWORKS, storeChoiceProblem, type PaymentPayload, type PaymentRequirements, type SettleResponse } from "../facilitator.js";
 import { clientIp } from "../txpolicy.js";
 import { installLogRedaction } from "../logredact.js";
 import { blindSign, publicNumbers } from "./blindrsa.js";
@@ -131,18 +131,23 @@ export class Issuer {
    * shared store (survives a restart). A retry gets the same signatures; any other batch or payment is refused.
    */
   private store: PendingStore;
-  private unpaid = new Map<string, { t: number }[]>();
-  private lastSweep = 0;
+  /**
+   * Unpaid attempts per address bucket, in the attempt store: in memory by default, or the file or Redis store
+   * main() gives it, so the cap holds across a restart and across instances that share Redis. Keys are keyed
+   * hashes of the bucket, never the address.
+   */
+  private unpaid: AttemptStore;
 
   constructor(
     readonly config: IssuerConfig,
     private keys: KeyStore,
     private settler: Settler,
-    private opts: { now?: () => number; log?: (line: string) => void; sign?: typeof blindSign; unpaid?: { max: number; windowMs: number }; store?: PendingStore; claimTtlSeconds?: number } = {},
+    private opts: { now?: () => number; log?: (line: string) => void; sign?: typeof blindSign; unpaid?: { max: number; windowMs: number }; store?: PendingStore; claimTtlSeconds?: number; attempts?: AttemptStore; maxTracked?: number } = {},
   ) {
     if (Buffer.byteLength(config.quoteSecret) < 32) throw new Error("The quote secret must be at least 32 bytes.");
     this.network = X402_NETWORKS[config.cluster];
     this.store = opts.store ?? new MemoryPending();
+    this.unpaid = opts.attempts ?? new MemoryAttempts();
     for (const [n, price] of Object.entries(config.bundles)) {
       if (!(Number(n) >= 1 && Number(n) <= 1_000 && Number.isInteger(Number(n))) || price <= 0n) throw new Error("bundles are 1 to 1,000 credits at a positive price");
     }
@@ -222,25 +227,34 @@ export class Issuer {
 
   /** POST /credits/buy, transport-free. `payment` is the decoded PAYMENT-SIGNATURE header, if any. */
   async buy(body: unknown, payment: PaymentPayload | undefined, ctx: BuyContext = {}): Promise<BuyResult> {
-    const ip = ipBucket(ctx.ip ?? "unknown");
-    this.sweepUnpaid();
-    // The slot is taken before any await, so concurrent attempts cannot all pass the check.
-    let slot = this.reserveUnpaid(ip);
+    const ip = this.attemptKey(ipBucket(ctx.ip ?? "unknown"));
+    // The slot is taken in one atomic step of the store, so concurrent attempts cannot all pass the check.
+    let slot: AttemptSlot | null;
+    let counted = true;
+    try {
+      slot = await this.reserveUnpaid(ip);
+    } catch {
+      // The counter store cannot be read: the attempt is refused unless it is a rightful retry of a claimed payment.
+      slot = null;
+      counted = false;
+    }
     if (!slot) {
       // A rightful retry of a claimed payment is never throttled by other attempts from a shared address.
-      if (await this.matchesClaim(body, payment)) slot = { t: this.now() };
-      else return { status: 429, body: { error: "too_many_unpaid", message: "Too many unpaid attempts from this address. Try again later." } };
+      if (await this.matchesClaim(body, payment)) {
+        slot = { id: "", t: this.now() };
+        counted = false;
+      } else return { status: 429, body: { error: "too_many_unpaid", message: "Too many unpaid attempts from this address. Try again later." } };
     }
     const meta = { retry: false };
     let out: BuyResult;
     try {
       out = await this.buyInner(body, payment, meta);
     } catch (e) {
-      this.releaseUnpaid(ip, slot);
+      if (counted) await this.releaseUnpaid(ip, slot);
       throw e;
     }
     // A paid buy, or a retry of a quote that already has a claim, is not an unpaid attempt.
-    if (out.status === 200 || meta.retry) this.releaseUnpaid(ip, slot);
+    if (counted && (out.status === 200 || meta.retry)) await this.releaseUnpaid(ip, slot);
     return out;
   }
 
@@ -267,39 +281,20 @@ export class Issuer {
     return createHash("sha256").update(b.keyId).update(Buffer.concat((b.blinded as string[]).map((x) => Buffer.from(x, "base64")))).digest("hex") === c.batch;
   }
 
-  private reserveUnpaid(ip: string): { t: number } | null {
-    const cut = this.now() - (this.opts.unpaid?.windowMs ?? UNPAID_WINDOW_MS);
-    const xs = (this.unpaid.get(ip) ?? []).filter((x) => x.t > cut);
-    if (xs.length >= (this.opts.unpaid?.max ?? UNPAID_MAX)) {
-      this.unpaid.set(ip, xs);
-      return null;
-    }
-    if (!this.unpaid.has(ip) && this.unpaid.size >= MAX_TRACKED) this.unpaid.delete(this.unpaid.keys().next().value as string);
-    const slot = { t: this.now() };
-    xs.push(slot);
-    this.unpaid.set(ip, xs);
-    return slot;
+  /** The counter key for an address bucket: a keyed hash, so no stored counter names an address. */
+  private attemptKey(bucket: string) {
+    return createHmac("sha256", this.config.quoteSecret).update("ringside-credit-unpaid-v1").update(bucket).digest("hex").slice(0, 32);
   }
 
-  private releaseUnpaid(ip: string, slot: { t: number }) {
-    const xs = this.unpaid.get(ip);
-    if (!xs) return;
-    const rest = xs.filter((x) => x !== slot);
-    if (rest.length) this.unpaid.set(ip, rest);
-    else this.unpaid.delete(ip);
+  private reserveUnpaid(ip: string): Promise<AttemptSlot | null> {
+    return this.unpaid.reserve(ip, this.opts.unpaid?.max ?? UNPAID_MAX, this.opts.unpaid?.windowMs ?? UNPAID_WINDOW_MS, this.now(), {
+      key: "overflow",
+      maxKeys: this.opts.maxTracked ?? MAX_TRACKED,
+    });
   }
 
-  /** Drops expired windows about once a minute, so the map holds only addresses that were recently active. */
-  private sweepUnpaid() {
-    const now = this.now();
-    if (now - this.lastSweep < 60_000) return;
-    this.lastSweep = now;
-    const cut = now - (this.opts.unpaid?.windowMs ?? UNPAID_WINDOW_MS);
-    for (const [ip, xs] of this.unpaid) {
-      const live = xs.filter((x) => x.t > cut);
-      if (live.length) this.unpaid.set(ip, live);
-      else this.unpaid.delete(ip);
-    }
+  private async releaseUnpaid(ip: string, slot: AttemptSlot) {
+    await this.unpaid.release(ip, slot).catch(() => {});
   }
 
   private async buyInner(body: unknown, payment: PaymentPayload | undefined, meta: { retry: boolean }): Promise<BuyResult> {
@@ -486,7 +481,7 @@ export function createIssuerServer(issuer: Issuer, opts: { trustProxy?: boolean 
 
 const USAGE = `Set RPC_URL (devnet), ISSUER_KEY_DIR (private, mode 700), ISSUER_QUOTE_SECRET (>= 32 bytes), ISSUER_TREASURY,
 ISSUER_FACILITATOR_URL, ISSUER_FACILITATOR_TOKEN, ISSUER_FEE_PAYER (the facilitator's), ISSUER_PUBLIC_URL.
-Optional: ISSUER_REDIS_URL (shared claims; default a claims.json beside the keys), ISSUER_PORT (default 8791), ISSUER_TRUST_PROXY=1 (one trusted proxy, for the per-IP cap), ISSUER_USDC_MINT (default Circle devnet USDC). Devnet only until the outside audit.`;
+Optional: ISSUER_REDIS_URL (shared claims and unpaid-attempt counts; needed for more than one instance) or ISSUER_SINGLE_INSTANCE=1 (files beside the keys, for exactly one process), ISSUER_PORT (default 8791), ISSUER_TRUST_PROXY=1 (one trusted proxy, for the per-IP cap), ISSUER_USDC_MINT (default Circle devnet USDC). Devnet only until the outside audit.`;
 
 async function main() {
   installLogRedaction();
@@ -501,9 +496,25 @@ async function main() {
     console.error(`[issuer] This RPC is ${cluster}. The credit issuer runs on devnet only until the legal view and the outside audit.`);
     process.exit(1);
   }
+  const storeProblem = storeChoiceProblem("ISSUER", env.ISSUER_REDIS_URL, env.ISSUER_SINGLE_INSTANCE);
+  if (storeProblem) {
+    console.error(`[issuer] ${storeProblem}`);
+    process.exit(1);
+  }
   // Claims and results live in the shared store, so a restart or a second instance keeps them.
-  const store: PendingStore = env.ISSUER_REDIS_URL ? new RedisPending(new RespClient(env.ISSUER_REDIS_URL), "ringside:issuer:") : new FilePending(join(env.ISSUER_KEY_DIR!, "claims.json"));
-  if (!env.ISSUER_REDIS_URL) console.warn("[issuer] no ISSUER_REDIS_URL: claims and issued results are kept in claims.json beside the keys (they survive a restart), but the file store is safe for one process only: two issuer processes on one file can each issue a batch for one payment. Run one process, or set ISSUER_REDIS_URL (devnet only).");
+  let store: PendingStore;
+  let attempts: AttemptStore;
+  if (env.ISSUER_REDIS_URL) {
+    const redis = new RespClient(env.ISSUER_REDIS_URL);
+    store = new RedisPending(redis, "ringside:issuer:");
+    attempts = new RedisAttempts(redis, "ringside:issuer-unpaid:");
+  } else {
+    const claims = join(env.ISSUER_KEY_DIR!, "claims.json");
+    lockStateFile(claims);
+    store = new FilePending(claims);
+    attempts = new FileAttempts(join(env.ISSUER_KEY_DIR!, "unpaid.json"));
+    console.warn("[issuer] ISSUER_SINGLE_INSTANCE=1 and no ISSUER_REDIS_URL: claims, issued results and unpaid-attempt counts are kept in files beside the keys (they survive a restart). The lock on claims.json refuses a second process on the same key directory. Use ISSUER_REDIS_URL to run more than one instance.");
+  }
   const issuer = new Issuer(
     {
       cluster: "devnet",
@@ -517,7 +528,7 @@ async function main() {
     },
     new KeyStore(env.ISSUER_KEY_DIR!),
     new HttpSettler(env.ISSUER_FACILITATOR_URL!, env.ISSUER_FACILITATOR_TOKEN!),
-    { store },
+    { store, attempts },
   );
   const port = Number(env.ISSUER_PORT ?? 8791);
   createIssuerServer(issuer, { trustProxy: /^(1|true)$/i.test(env.ISSUER_TRUST_PROXY ?? "") }).listen(port, () => console.log(`[issuer] devnet, ${Object.keys(DEFAULT_BUNDLES).join("/")}-credit bundles, listening on :${port}`));
