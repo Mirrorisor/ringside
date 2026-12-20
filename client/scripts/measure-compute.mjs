@@ -26,9 +26,9 @@ import {
   signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openWitness, refreshWitness, settleWitness,
   prove, terminateProver, payout, rangeAround, zkProgram, marketPda, accountPda, vaultPda,
   requestOpenIx, fillOpenIx, refreshIx, setRefresherIx, refreshDelegatedIx, requestCloseIx, fillCloseIx, settleIx,
-  markOutOfRangeIx, forfeitIx, closeAccountIx, crankFundingIx, setMarkIx,
+  markOutOfRangeIx, forfeitIx, closeAccountIx, crankFundingIx, setMarkIx, initMarketExtIx,
 } from "../dist/zk/index.js";
-import { usdToMarkQ64, chunkIxsBySize } from "../dist/zk/keeper.js";
+import { usdToMarkQ64, chunkIxsBySize, planMarkSteps } from "../dist/zk/keeper.js";
 import { startLocalnet, fundedKeypair, setupUsdc, IDL, SO } from "./zk-localnet.mjs";
 
 // ---- options -------------------------------------------------------------------------------------------------------------------
@@ -47,6 +47,7 @@ const be32 = (x) => Uint8Array.from(Buffer.from(BigInt(x).toString(16).padStart(
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const step = (m) => console.info(`[measure] ${m}`);
 
+const MARK_RING_LEN = 64; // programs/ringside_zk_perps/src/state.rs
 const LEGACY_MAX = 1232, V1_MAX = 4096, V1_MAX_ACCOUNTS = 64, CU_MAX = 1_400_000;
 const V1_LOADED_BYTES = 64 * 1024 * 1024; // v1 budgets zero loaded bytes when unset; the cap is set so loading never limits a measurement
 const BUDGET_ID = ComputeBudgetProgram.programId;
@@ -183,7 +184,7 @@ async function run(net) {
   const getMarket = () => authProg.account.zkMarket.fetch(market);
   const getAcct = (a) => authProg.account.zkAccount.fetch(a);
 
-  step("init_market (Authority price source) + lp_deposit");
+  step("init_market (Authority price source) + lp_deposit + init_market_ext");
   const params = {
     priceSource: { authority: {} }, maxMarkAgeSlots: bn(600), ratePerHour: bn(100_000_000), maxRatePerHour: bn(100_000_000),
     rangeLifetimeSecs: bn(86_400), rangeWidthsBps: [1500, 2500, 4000], graceSlots: bn(20), fillDelaySlots: bn(5),
@@ -199,11 +200,29 @@ async function run(net) {
   await authProg.methods.lpDeposit(bn(300_000_000_000)).accountsPartial({
     depositor: authority.publicKey, market, vault: vaultPda(programId, market), depositorUsdc: atas.get(authority.publicKey.toBase58()), tokenProgram: TOKEN_PROGRAM_ID,
   }).signers([authority]).rpc();
+  // The market extension (mark ring) is required by set_mark and the Authority fills since it was added.
+  await sendLegacy(await initMarketExtIx(authProg, { marketId: MID, authority: authority.publicKey }), [authority]);
 
+  // OC-04: set_mark moves at most 1% per elapsed slot (20% per update), so a large move is posted in steps, waiting out the
+  // slots each step needs. Only the last step is recorded.
   const setMark = async (usd, how = "") => {
-    const r = await sendLegacy(await setMarkIx(authProg, { marketId: MID, authority: authority.publicKey, markQ64: usdToMarkQ64(usd) }), [authority]);
-    if (how) record("set_mark", how, 1, r);
-    return r;
+    const target = usdToMarkQ64(usd);
+    for (let i = 0; i < 40; i++) {
+      const m = await getMarket();
+      const cur = big(m.markQ64);
+      const next = cur === 0n ? target : (planMarkSteps(cur, target)[0] ?? target);
+      if (cur !== 0n && next !== cur) {
+        const diff = next > cur ? next - cur : cur - next;
+        const need = Number((diff * 10_000n + cur * 100n - 1n) / (cur * 100n));
+        await waitSlot(Number(big(m.markSlot)) + Math.max(1, need));
+      }
+      const r = await sendLegacy(await setMarkIx(authProg, { marketId: MID, authority: authority.publicKey, markQ64: next }), [authority]);
+      if (next === target) {
+        if (how) record("set_mark", how, 1, r);
+        return r;
+      }
+    }
+    throw new Error("setMark: target not reached");
   };
 
   // one position per trader (different owners, as on devnet: each owner brings its own USDC account into a fill)
@@ -246,7 +265,7 @@ async function run(net) {
   step("fill_open: singles, a legacy batch, a v1 batch (keeper signs)");
   await setMark(100.2, "as sent today (authority)");
   await waitSlot(lastRequestSlot + 6);
-  const fillOpen = async (p) => fillOpenIx(keeperProg, { ...acct(p), ownerUsdc: p.usdc });
+  const fillOpen = async (p) => fillOpenIx(keeperProg, { ...acct(p), filler: keeper.publicKey, usdcMint: mint, ownerUsdc: p.usdc });
   const split = (list) => { const h = Math.ceil(list.length / 2); return [list.slice(0, h), list.slice(h)]; };
   const fillSet = pos.slice(2);
   const [fLegacy, fV1] = split(fillSet);
@@ -336,7 +355,7 @@ async function run(net) {
 
   // ---- out of range: mark_out_of_range and forfeit --------------------------------------------------------------------------------------
   const oor = pos.slice(12);
-  step(`mark_out_of_range and forfeit x${oor.length} (mark moved to 150, outside every range)`);
+  step(`mark_out_of_range and forfeit x${oor.length} (mark moved to 150, outside every range; forfeits scan a full ring)`);
   await setMark(150);
   const markIx = (p) => markOutOfRangeIx(keeperProg, acct(p));
   const forfeit = (p) => forfeitIx(keeperProg, { ...acct(p), keeperUsdc });
@@ -345,10 +364,17 @@ async function run(net) {
   record("mark_out_of_range", "single, v1", 1, await sendV1(await markIx(oor[1]), [keeper]));
   record("mark_out_of_range", "batch, legacy", ml.length, await sendLegacy([budgetIx(CU_MAX), ...(await Promise.all(ml.map(markIx))).flat()], [keeper]));
   record("mark_out_of_range", "batch, v1", mv.length, await sendV1((await Promise.all(mv.map(markIx))).flat(), [keeper]));
+  // Worst case for forfeit's ring scan: the ring holds the 150 mark posted before the clocks started (its oldest entry, so the ring
+  // still reaches every clock's start) and MARK_RING_LEN - 1 more out-of-range marks posted after, one per slot (an unchanged mark is
+  // always accepted). Every forfeit then scans the whole ring. No mark is posted after these, or the oldest entry would drop out.
+  for (let i = 0; i < MARK_RING_LEN - 1; i++) {
+    const s0 = await conn.getSlot("confirmed");
+    await waitSlot(s0 + 1);
+    await setMark(150);
+  }
   let since = 0;
   for (const p of oor) since = Math.max(since, Number((await getAcct(p.account)).outOfRangeSince));
   await waitSlot(since + Number(params.graceSlots) + 1);
-  await setMark(150);
   record("forfeit", "as sent today (keeper, no budget ix)", 1, await sendLegacy(await forfeit(oor[0]), [keeper]));
   record("forfeit", "single, v1", 1, await sendV1(await forfeit(oor[1]), [keeper]));
   record("forfeit", "batch, legacy", ml.length, await sendLegacy([budgetIx(CU_MAX), ...(await Promise.all(ml.map(forfeit))).flat()], [keeper]));
@@ -367,7 +393,7 @@ async function run(net) {
     return b.length ? Math.max(...b) : Math.max(...rows.filter((r) => r.action === action).map((r) => r.cuPerAction));
   };
   const builders = {
-    fill_open: (f) => fillOpenIx(keeperProg, { marketId: MID, owner: f.owner, accountId: 1n, ownerUsdc: f.usdc }),
+    fill_open: (f) => fillOpenIx(keeperProg, { marketId: MID, owner: f.owner, accountId: 1n, filler: keeper.publicKey, usdcMint: mint, ownerUsdc: f.usdc }),
     fill_close: (f) => fillCloseIx(keeperProg, { marketId: MID, owner: f.owner, accountId: 1n }),
     mark_out_of_range: (f) => markOutOfRangeIx(keeperProg, { marketId: MID, owner: f.owner, accountId: 1n }),
     forfeit: (f) => forfeitIx(keeperProg, { marketId: MID, owner: f.owner, accountId: 1n, keeperUsdc }),

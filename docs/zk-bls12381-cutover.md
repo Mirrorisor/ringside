@@ -52,7 +52,7 @@ swept. There is no pause instruction, so keep new opens from arriving while you 
    zkeys, then the same `vite build` and `rsync`, then `docker compose --profile zk up -d --build zk-keeper`. Compare
    the zkeys on the droplet with `zkeys.sha256`.
 6. **Verify.** `docs/zk-devnet.md` step 9 and P3.8: open the smallest tier, wait for the fill, refresh, close, settle.
-   The page's proof is now 192 bytes; a `request_open` transaction is about 778 bytes.
+   The page's proof is now 192 bytes; a `request_open` transaction is about 811 bytes (`docs/zk-bls12381.md`, 20 Dec).
 
 Rollback: before anyone opens a BLS12-381 position, redeploy the previous BN254 build with the same command and
 restore the previous page and keeper. After that, rolling back strands those positions the same way, so don't.
