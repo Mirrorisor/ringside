@@ -17,10 +17,11 @@ import { isIP } from "node:net";
 import { PublicKey } from "@solana/web3.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import {
-  LADDER_VERSION, LadderError, MAX_UPLOAD_BYTES, decodeLadder, deleteMessage, ladderHash, logReadMessage, ladderRanges, messageFresh, uploadMessage,
+  LADDER_VERSION, LadderError, MAX_UPLOAD_BYTES, MESSAGE_MAX_AGE_SECS, MESSAGE_MAX_SKEW_SECS, decodeLadder, deleteMessage, ladderHash, logReadMessage, ladderRanges, messageFresh, uploadMessage,
   type Ladder, type LadderCluster,
 } from "./ladder.js";
-import type { LadderStore, StoredLadder } from "./watchtower-store.js";
+import { uploadAfterDelete, type LadderStore, type StoredLadder } from "./watchtower-store.js";
+import type { ApiStateStore } from "./watchtower-state.js";
 import type { KeyPool } from "./watchtower-keys.js";
 import { MAX_LOG_PAGE, type RefreshLog } from "./watchtower-log.js";
 import type { RefreshVerifier } from "./watchtower-verify.js";
@@ -86,6 +87,11 @@ export interface ApiDeps {
   verifyRead?: typeof signedBy;
   /** Operator notices (one line, no addresses). */
   warn?: (message: string) => void;
+  /**
+   * Where the read marks and the limiter tables are kept across restarts (the data folder). Unset: they live in memory only, and a
+   * restart forgets them.
+   */
+  state?: ApiStateStore;
 }
 
 const ourKey = (cfg: ApiConfig, k: PublicKey) => (cfg.pool ? cfg.pool.has(k) : k.equals(cfg.watchtower));
@@ -138,10 +144,30 @@ export function checkApiConfig(cfg: ApiConfig): void {
 }
 
 /** Fixed-window counters per key, one table per kind so a flood of one kind (addresses) cannot push out another's (owners). */
-const rateState = new WeakMap<ApiDeps, Record<"ip" | "owner", Map<string, { start: number; n: number }>>>();
-function allow(d: ApiDeps, kind: "ip" | "owner", key: string, max: number): boolean {
+type Window = { start: number; n: number };
+const rateState = new WeakMap<ApiDeps, Record<"ip" | "owner", Map<string, Window>>>();
+/** Loads saved limiter tables once per deps, dropping windows that have ended. */
+function limiterTables(d: ApiDeps): Record<"ip" | "owner", Map<string, Window>> {
   let t = rateState.get(d);
-  if (!t) rateState.set(d, (t = { ip: new Map(), owner: new Map() }));
+  if (!t) {
+    t = { ip: new Map(), owner: new Map() };
+    rateState.set(d, t);
+    const saved = d.state?.loadLimiters();
+    if (saved) {
+      const win = d.config.rateWindowSecs ?? DEFAULT_RATE_WINDOW_SECS, now = d.now();
+      for (const kind of ["ip", "owner"] as const) for (const [k, v] of saved[kind] ?? []) if (now - v.start < win) t[kind].set(k, { start: v.start, n: v.n });
+    }
+    limiterChanged.add(d);
+  }
+  return t;
+}
+/** Deps whose limiter tables changed since they were last saved. */
+const limiterChanged = new WeakSet<ApiDeps>();
+function allow(d: ApiDeps, kind: "ip" | "owner", key: string, max: number): boolean {
+  const t = limiterTables(d);
+  limiterChanged.add(d);
+  // Address keys are counted under a keyed hash when the tables are saved, so the saved file holds no address.
+  if (kind === "ip" && d.state) key = d.state.keyFor("ip", key);
   const m = t[kind];
   const now = d.now(), win = d.config.rateWindowSecs ?? DEFAULT_RATE_WINDOW_SECS;
   const e = m.get(key);
@@ -174,14 +200,23 @@ function allow(d: ApiDeps, kind: "ip" | "owner", key: string, max: number): bool
 
 /** Ladder hashes whose proofs failed, per owner, until the window ends. */
 const failedState = new WeakMap<ApiDeps, Map<string, number>>();
+function failedTable(d: ApiDeps): Map<string, number> {
+  let m = failedState.get(d);
+  if (!m) {
+    m = new Map();
+    failedState.set(d, m);
+    for (const [k, until] of d.state?.loadLimiters()?.failed ?? []) if (until > d.now()) m.set(k, until);
+  }
+  return m;
+}
 const failedKey = (owner: PublicKey, hash: string) => `${owner.toBase58()}:${hash}`;
 function hasFailed(d: ApiDeps, owner: PublicKey, hash: string): boolean {
-  const until = failedState.get(d)?.get(failedKey(owner, hash));
+  const until = failedTable(d).get(failedKey(owner, hash));
   return until !== undefined && until > d.now();
 }
 function rememberFailed(d: ApiDeps, owner: PublicKey, hash: string): void {
-  let m = failedState.get(d);
-  if (!m) failedState.set(d, (m = new Map()));
+  const m = failedTable(d);
+  limiterChanged.add(d);
   while (m.size >= MAX_LIMITER_KEYS) m.delete(m.keys().next().value as string);
   m.set(failedKey(owner, hash), d.now() + (d.config.rateWindowSecs ?? DEFAULT_RATE_WINDOW_SECS));
 }
@@ -283,6 +318,8 @@ export function startUpload(bytes: Uint8Array, issued: number, signatureB64: str
   const existing = d.store.get(l.account);
   if (existing && !existing.ladder.owner.equals(l.owner)) return refuse(409, "owner");
   if (hasFailed(d, l.owner, hash)) return refuse(422, "proof");
+  // An upload signed before the owner's delete of this ladder does not put it back.
+  if (!existing && !uploadAfterDelete(issued, d.store.tombstone(l.account))) return refuse(409, "deleted");
   // One pending upload per owner, checked before the rate token is spent: a refusal for "busy" costs the owner nothing.
   let busy = busyOwners.get(d);
   if (!busy) busyOwners.set(d, (busy = new Set()));
@@ -327,6 +364,8 @@ async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, issued: 
   const cfg = d.config;
   const existing = d.store.get(l.account);
   if (existing && !existing.ladder.owner.equals(l.owner)) return refuse(409, "owner");
+  // Checked again here: the owner may have deleted the ladder while this upload waited or was being checked.
+  if (!existing && !uploadAfterDelete(issued, d.store.tombstone(l.account))) return refuse(409, "deleted");
   const capped = capsRefusal(l, existing, d);
   if (capped) return capped;
   // 5 to 9. Against the chain as it is now.
@@ -398,6 +437,8 @@ export function checkDelete(account: PublicKey, issued: number, signatureB64: st
   const good = signedBy(claimed, msg, signatureB64);
   if (!good || (existing && !existing.ladder.owner.equals(claimed))) return refuse(401, "signature");
   if (!existing || issued < existing.issued) return { ok: true, deleted: false };
+  // Kept after the ladder is gone, so an upload signed before this delete cannot store it again.
+  d.store.markDeleted(account, issued, claimed);
   const deleted = d.store.delete(account);
   if (deleted) d.refreshLog?.add("delete", account, existing.ladder.watchtower, { owner: existing.ladder.owner });
   return { ok: true, deleted };
@@ -432,6 +473,15 @@ class Serial {
 
 /** Uploads waiting behind the one being checked before new ones are turned away with 503 "busy". */
 export const MAX_QUEUED_UPLOADS = 8;
+
+/** How often, at most, deletes older than any fresh message are forgotten (unix s). */
+const PRUNE_EVERY_SECS = 60;
+
+/** Writes the read marks and limiter tables to the state store, when there is one and something changed. */
+const savers = new WeakMap<ApiDeps, () => void>();
+export function saveApiState(d: ApiDeps): void {
+  savers.get(d)?.();
+}
 
 /** The HTTP handler. It sits behind Caddy on the watchtower's own machine; Caddy terminates TLS and sets the public path prefix. */
 export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: http.ServerResponse) => void {
@@ -483,6 +533,29 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
   // The last accepted read time per account: a read must be signed later than it, so a captured signature cannot be replayed. Only held
   // accounts get a mark, and only through an owner-signed read, so one reader's reads use one entry and cannot crowd out anyone else.
   const lastRead = new Map<string, number>();
+  // Start-up check of the saved read marks. With them, a read signature accepted before a restart stays refused. Without a readable copy,
+  // every owner read signed at or before the start (plus the clock skew) is refused instead, so none accepted before can be used again;
+  // that cut-off is saved, so a later restart keeps it.
+  let readFloor: number | undefined;
+  let marksDirty = false;
+  if (d.state) {
+    const loaded = d.state.loadMarks();
+    const start = d.now();
+    if (loaded.status === "ok") {
+      for (const [k, v] of loaded.marks) lastRead.set(k, v);
+      readFloor = loaded.floor;
+    } else if (loaded.status === "bad") {
+      readFloor = start + MESSAGE_MAX_SKEW_SECS;
+      marksDirty = true;
+      d.warn?.(`saved read marks could not be read (${loaded.reason}); owner reads signed up to ${MESSAGE_MAX_SKEW_SECS} s after this start are refused`);
+    } else {
+      // No saved marks: a first start, or a start after the state file was lost. Treated the same way, which costs owners nothing but a
+      // fresh signature once the skew has passed.
+      readFloor = start + MESSAGE_MAX_SKEW_SECS;
+      marksDirty = true;
+    }
+    if (readFloor !== undefined && start - readFloor > MESSAGE_MAX_AGE_SECS) readFloor = undefined;
+  }
   const markCap = d.config.limiterKeys ?? MAX_LIMITER_KEYS;
   /** Makes room for one more mark: drops marks too old to matter and accounts no longer held, oldest first; a held one with a live mark is
    *  kept (moved to the back) unless every mark is such, which needs more held accounts than the cap (store plus log, 7,000 by default). */
@@ -495,7 +568,13 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
     }
     while (lastRead.size >= markCap) lastRead.delete(lastRead.keys().next().value as string);
   };
-  const tokenFails = new Map<string, { start: number; n: number }>();
+  const tokenFails = new Map<string, Window>();
+  if (d.state) {
+    const win = d.config.rateWindowSecs ?? DEFAULT_RATE_WINDOW_SECS;
+    for (const [k, v] of d.state.loadLimiters()?.tokenFails ?? []) if (d.now() - v.start < win) tokenFails.set(k, { start: v.start, n: v.n });
+  }
+  /** The key an address is counted under: a keyed hash when the tables are saved, so the file holds no address. */
+  const tokenSlot = (ip: string) => (d.state ? d.state.keyFor("token", ip) : ip);
   const tokenFailureCap = d.config.maxTokenFailuresPerIp ?? DEFAULT_TOKEN_FAILURES_PER_IP;
   const readOwner = (account: PublicKey): { owner: PublicKey; key: PublicKey } | undefined => {
     const stored = d.store.get(account);
@@ -508,13 +587,15 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
     const now = d.now(), win = d.config.rateWindowSecs ?? DEFAULT_RATE_WINDOW_SECS, ip = clientIp(req);
     const auth = header(req, "authorization");
     if (auth !== undefined) {
-      const f = tokenFails.get(ip);
+      const slot = tokenSlot(ip);
+      const f = tokenFails.get(slot);
       if (f && now - f.start < win && f.n >= tokenFailureCap) return refuse(429, "rate");
       const tok = d.config.operatorToken;
       if (tok && sameSecret(auth, `Bearer ${tok}`)) return "operator";
-      while (tokenFails.size >= MAX_LIMITER_KEYS && !tokenFails.has(ip)) tokenFails.delete(tokenFails.keys().next().value as string);
-      if (!f || now - f.start >= win) tokenFails.set(ip, { start: now, n: 1 });
+      while (tokenFails.size >= MAX_LIMITER_KEYS && !tokenFails.has(slot)) tokenFails.delete(tokenFails.keys().next().value as string);
+      if (!f || now - f.start >= win) tokenFails.set(slot, { start: now, n: 1 });
       else f.n++;
+      limiterChanged.add(d);
     }
     if (account === undefined) return refuse(401, "auth");
     // Every signature check costs CPU on the thread that sends refreshes, and anyone may ask: bound them per address.
@@ -529,13 +610,39 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
     const markKey = account.toBase58();
     const last = lastRead.get(markKey);
     // Strictly later than the account's last accepted read, however the signature is written.
-    const used = last !== undefined && issued <= last;
+    const used = (last !== undefined && issued <= last) || (readFloor !== undefined && issued <= readFloor);
     if (!held || !good || used) return refuse(401, "auth");
     lastRead.delete(markKey);
     if (lastRead.size >= markCap) roomForMark(now);
     lastRead.set(markKey, issued);
+    marksDirty = true;
+    saveState();
     return "owner";
   };
+
+  // Saved after each request that changed something, and by the service when it stops. A failed write is logged once per failure and
+  // never fails the request: the in-memory state still applies until the next restart.
+  let saveWarned = false;
+  const saveState = () => {
+    if (!d.state || (!marksDirty && !limiterChanged.has(d))) return;
+    const t = limiterTables(d);
+    try {
+      d.state.save({
+        marks: [...lastRead.entries()],
+        ...(readFloor !== undefined && d.now() - readFloor <= MESSAGE_MAX_AGE_SECS ? { floor: readFloor } : {}),
+        limiters: { ip: [...t.ip.entries()], owner: [...t.owner.entries()], tokenFails: [...tokenFails.entries()], failed: [...failedTable(d).entries()] },
+      });
+      marksDirty = false;
+      limiterChanged.delete(d);
+      saveWarned = false;
+    } catch {
+      if (!saveWarned) d.warn?.("could not save the watchtower API state; read marks and rate limits may be forgotten on a restart");
+      saveWarned = true;
+    }
+  };
+  savers.set(d, saveState);
+  saveState();
+  let lastPrune = d.now();
 
   return (req, res) => {
     void (async () => {
@@ -595,6 +702,13 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
     })().catch(() => {
       if (!res.headersSent) send(res, 500, { error: "internal" });
       else res.end();
+    }).finally(() => {
+      // Deletes older than any fresh message are forgotten now and then.
+      if (d.now() - lastPrune >= PRUNE_EVERY_SECS) {
+        lastPrune = d.now();
+        try { d.store.pruneDeleted(lastPrune, MESSAGE_MAX_AGE_SECS + MESSAGE_MAX_SKEW_SECS); } catch { /* pruning never fails a request */ }
+      }
+      saveState();
     });
   };
 }

@@ -29,7 +29,8 @@ import { Monitor } from "../monitor.js";
 import { loadKeeperKeypair } from "./keeper.js";
 import type { LadderCluster } from "./ladder.js";
 import { zkProgram } from "./program.js";
-import { trustedProxyFromEnv, watchtowerHandler } from "./watchtower-api.js";
+import { saveApiState, trustedProxyFromEnv, watchtowerHandler } from "./watchtower-api.js";
+import { ApiStateFile } from "./watchtower-state.js";
 import { authorityClash, readWatched, refreshSender, uploadChain } from "./watchtower-chain.js";
 import { operatorConditions, runWatchPass, type TraderNotice } from "./watchtower-service.js";
 import { LadderDir } from "./watchtower-store.js";
@@ -62,7 +63,8 @@ const CLUSTERS: readonly LadderCluster[] = ["devnet", "mainnet", "localnet"];
 async function main() {
   const log = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
   const idle = setInterval(() => {}, 1 << 30); // keeps the container up while off
-  for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => { log(`${sig}: stopping`); process.exit(0); });
+  for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => { log(`${sig}: stopping`); if (apiDeps) saveApiState(apiDeps); process.exit(0); });
+  let apiDeps: Parameters<typeof saveApiState>[0] | undefined;
   if (process.env.ZK_WATCHTOWER !== "1") { log("watchtower off (set ZK_WATCHTOWER=1 in zk.env to turn it on)"); return; }
   clearInterval(idle);
 
@@ -100,11 +102,14 @@ async function main() {
   const monitor = new Monitor(process.env.ZK_WATCHTOWER_WEBHOOK?.trim() || process.env.ALERT_WEBHOOK_URL, fetch, "ringside watchtower");
   monitor.serve(healthPort, Math.max(60_000, interval * 6_000));
   const proxy = await trustedProxyFromEnv(process.env.ZK_WATCHTOWER_TRUSTED_PROXY, 60_000, log); // Caddy only; unset = socket address only
-  const api = createServer(watchtowerHandler({
+  apiDeps = {
     config: { cluster, programId, watchtower: signer.publicKey, pool, maxPerOwner, maxTotal, operatorToken: process.env.ZK_WATCHTOWER_OPERATOR_TOKEN?.trim() || undefined },
     trustProxy: proxy.trust, warn: log,
     store, refreshLog, chain: uploadChain(conn, program), verify: refreshVerifier(vkey), now: () => Math.floor(Date.now() / 1000),
-  }));
+    // Read marks and rate limits survive a restart (api-state.json in the data folder).
+    state: new ApiStateFile(dataDir),
+  };
+  const api = createServer(watchtowerHandler(apiDeps));
   api.listen(port, "0.0.0.0");
   log(`watchtower up on :${port} (${cluster}, ${pool ? `${signers.length} keys, ${maxPerKey} positions each` : `key ${signer.publicKey.toBase58().slice(0, 4)}..`}, ${store.size()} ladder${store.size() === 1 ? "" : "s"}), every ${interval}s`);
 
