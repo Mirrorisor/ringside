@@ -12,6 +12,11 @@ permissions:
 env:
   AGAVE_VERSION: v2.3.13
   ANCHOR_VERSION: 0.31.1
+  SBF_TOOLS_VERSION: v1.57
+  # CR-06: SHA-256 of the release downloads below, computed from the exact release files and, where GitHub
+  # publishes an asset digest (Agave), matched against it.
+  AGAVE_SHA256: c43539ebdf6942472e8b87635d6ea55f428a51e3d0219f7b6f720fc6b19fade0
+  ANCHOR_SHA256: 5e5f8fc0f75f2c3dc5cceb082a7f735d09be2207540291ffad370eb5b2dc959b
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -66,11 +71,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/agave" "$HOME/.local/bin"
-          curl -sSfL "https://github.com/anza-xyz/agave/releases/download/$AGAVE_VERSION/solana-release-x86_64-unknown-linux-gnu.tar.bz2" \
-            | tar -xj -C "$RUNNER_TEMP/agave"
+          # CR-06: download to a file and check its SHA-256 before unpacking or running it.
+          curl -sSfL -o "$RUNNER_TEMP/solana-release.tar.bz2" \
+            "https://github.com/anza-xyz/agave/releases/download/$AGAVE_VERSION/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          echo "$AGAVE_SHA256  $RUNNER_TEMP/solana-release.tar.bz2" | sha256sum -c -
+          tar -xj -f "$RUNNER_TEMP/solana-release.tar.bz2" -C "$RUNNER_TEMP/agave"
           echo "$RUNNER_TEMP/agave/solana-release/bin" >> "$GITHUB_PATH"
           curl -sSfL -o "$HOME/.local/bin/anchor" \
             "https://github.com/solana-foundation/anchor/releases/download/v$ANCHOR_VERSION/anchor-$ANCHOR_VERSION-x86_64-unknown-linux-gnu"
+          echo "$ANCHOR_SHA256  $HOME/.local/bin/anchor" | sha256sum -c -
           chmod +x "$HOME/.local/bin/anchor"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           rustup toolchain install stable --profile minimal
@@ -81,17 +90,34 @@ jobs:
       # The zk program is excluded from the mainnet build: its verifying keys are dev keys (CIR-1), so
       # it only builds with the devnet feature. Its IDL is generated with that feature (the instruction
       # list does not depend on it).
-      - name: anchor build (mainnet)
+      # CR-02: programs are built as SBPFv3. Anchor 0.31.1 emits SBPFv0 by default and its IDL step rejects --arch,
+      # so the programs build with --no-idl and --arch v3, and the IDLs are generated separately.
+      - name: anchor build (mainnet, SBPFv3)
         run: |
           set -o pipefail
-          { anchor build -p ringside_launch && anchor build -p ringside_perps \
+          . scripts/sbf-common.sh
+          { sbf_build -p ringside_launch && sbf_build -p ringside_perps \
+            && anchor idl build -p ringside_launch -o target/idl/ringside_launch.json \
+            && anchor idl build -p ringside_perps -o target/idl/ringside_perps.json \
             && anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet; } 2>&1 | tee build-mainnet.log
-      - name: anchor build (devnet feature, programs only)
+      - name: anchor build (devnet feature, programs only, SBPFv3)
         run: |
           set -o pipefail
+          . scripts/sbf-common.sh
           cp -r target/idl "$RUNNER_TEMP/idl-mainnet"
-          anchor build --no-idl -- --features devnet 2>&1 | tee build-devnet.log
+          mkdir -p "$RUNNER_TEMP/so-mainnet" && cp target/deploy/*.so "$RUNNER_TEMP/so-mainnet/"
+          sbf_build -- --features devnet 2>&1 | tee build-devnet.log
           rm -rf target/idl && cp -r "$RUNNER_TEMP/idl-mainnet" target/idl
+      # CR-02: every built program, mainnet and devnet, must be an SBPFv3 ELF (e_flags 0x3).
+      - name: Every program is SBPFv3 (ELF e_flags 0x3), mainnet and devnet builds
+        run: |
+          set -euo pipefail
+          . scripts/sbf-common.sh
+          ls "$RUNNER_TEMP"/so-mainnet/*.so target/deploy/*.so
+          require_sbpfv3 "$RUNNER_TEMP"/so-mainnet/*.so target/deploy/*.so
+          for f in "$RUNNER_TEMP"/so-mainnet/*.so target/deploy/*.so; do echo "$f: $(readelf -h "$f" | grep Flags)"; done
+          echo "SHA-256 of the devnet-feature SBPFv3 builds:"
+          sha256sum target/deploy/*.so
       - name: No SBF stack-frame warnings
         run: |
           if grep -qi "stack offset" build-mainnet.log build-devnet.log; then
@@ -101,11 +127,15 @@ jobs:
           fi
       # M5: the devnet build of the zk program under program-test: compute units of the heaviest paths against the client's budgets,
       # and any run-time SBF stack overflow. (Ignored in the native test job; it needs this build.)
+      # program-test 2.3 cannot load SBPFv3 ("Unsupported program id"), so these checks run a default-arch (SBPFv0)
+      # build of the same devnet-feature source, as scripts/check-zk-sbf.sh does; the deploy builds above stay SBPFv3.
       - name: zk program SBF compute-unit checks
         run: |
           rustup default stable
-          SBF_OUT_DIR="$GITHUB_WORKSPACE/target/deploy" cargo test --test zk_sbf -- --ignored --nocapture
-        working-directory: tests
+          cargo-build-sbf --manifest-path programs/ringside_zk_perps/Cargo.toml --features devnet \
+            --tools-version "$SBF_TOOLS_VERSION" --sbf-out-dir "$RUNNER_TEMP/so-zk-v0"
+          cd tests
+          SBF_OUT_DIR="$RUNNER_TEMP/so-zk-v0" cargo test --test zk_sbf -- --ignored --nocapture
       # Always saved, so the IDLs can be taken from CI when no local machine can
       # run Anchor's IDL step (it needs a nightly toolchain).
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
