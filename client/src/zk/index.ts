@@ -12,3 +12,8 @@ export type { Circuit, ProverFiles, ZkProofBytes } from "./prove.js";
 export * from "./program.js";
 export { payout, rangeAround, bandNear, rangeOnGrid, openOk, openLeverageCap, accruedFundingIndex } from "./math.js";
 export { needsRefresh, REFRESH_EDGE_FRACTION_BPS, REFRESH_EXPIRY_SECS } from "./refresh.js";
+export {
+  MARK_RING_LEN, PYTH_TARGET_MAX_SECS, STUCK_OPEN_SLOTS, SELF_FILL_AFTER_SLOTS, extView, ringEntries, windowEnd, authorityTarget, requestTime, ringGraceVerdict,
+  authorityInRangeSince, isPythTarget, pythUsableQ64, pythTarget, pythInRangeEvidence,
+} from "./filltarget.js";
+export type { ExtView, MarkEntry, OpenTarget, GraceClock, PythUpdateInfo, HermesHistory, HermesUpdate, PythTarget, PostAndRun } from "./filltarget.js";

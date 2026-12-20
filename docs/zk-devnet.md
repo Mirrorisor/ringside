@@ -493,6 +493,42 @@ Both are covered by the local end-to-end test below.
 cd ~/ringside-zk/client && ZK_LOCALNET_SO=<path to the v0 build .so> npm run test:zk-int-multi
 ```
 
+## Upgrade: deterministic fills, claims and insurance (market extension)
+
+This release adds a per-market extension account (`ZkMarketExt`: the mark ring, insurance and sweep state). Existing accounts are not resized or rewritten, and nothing moves at the upgrade. Do it in one maintenance window.
+
+**[laptop]** Set the two values the commands below use (the program id is the one from step 2 of the deploy):
+```bash
+RPC=https://api.devnet.solana.com
+ID=<program id>
+```
+
+1. **[droplet]** Optional but kind: put up the page's maintenance banner and let the keeper drain pending opens for about 4 minutes, so no user sees a surprise refund. (Pending opens are safe either way: an Authority request made before the extension existed refunds in full at its next fill, and a Pyth request is resolved by the fill-price rule.) Then stop the old keeper, which does not know the new accounts: `cd /opt/ringside/ringside/deploy && docker compose --profile zk stop zk-keeper`.
+2. **[laptop]** Upgrade the program (same program id) with the devnet build.
+3. **[laptop]** **Straight after the upgrade, before restarting anything**, create the extension of every live market:
+   ```bash
+   cd ~/ringside-zk/client && npm run build && node scripts/zk-market-admin.mjs init-ext --rpc "$RPC" --program "$ID" --keypair ~/zk-devnet/authority.json --all
+   ```
+   It creates one extension per market of this program whose authority is the signer and that has none yet, and prints each. Until it runs, `set_mark`, `request_open`, `fill_open`, `forfeit`, `lp_withdraw` and `set_params` fail with `AccountNotInitialized`; nothing is lost, they wait. Running it again is harmless.
+4. **[droplet]** Start the keeper again with the new client: `docker compose --profile zk up -d --build zk-keeper`. In `deploy/zk-keeper.env`:
+   - `PYTH_API_KEY` is required when any market is Pyth-priced: the keeper refuses to start without it, because Pyth fills, the in-range defence and forfeits all need Hermes' history. Without Hermes the keeper fills, defends and forfeits nothing on a Pyth market.
+   - `ZK_RESOLVE_STUCK=1` is recommended for the pilot (the keeper holds the authority key). It lets the keeper end a request whose fill price can no longer be shown on chain, about a day after its window. `resolve_stuck_open` returns the collateral; the open fee goes to insurance. Requests that `fill_open` refunds still get the whole tier back.
+   - Watch the log for `alert` lines: a pending open still unfilled a minute past its window (repeated hourly), or a Pyth forfeit the keeper held back because Hermes could not be checked.
+5. **[droplet]** Deploy the new page (the "Fill it now" button, the refund row, the new `fill_open` accounts). An old page fails closed on `request_open` rather than misbehaving.
+
+**Posted Pyth accounts.** The keeper closes every Pyth update account it posts, also when the transaction that used it fails, and with `PYTH_API_KEY` set it closes any left over (for example after a crash) at startup and every hour. To do it by hand, without running a pass:
+```bash
+cd /opt/ringside/ringside/deploy && docker compose --profile zk run --rm zk-keeper sh -c 'exec node dist/zk/keeper-cli.js --rpc "$ZK_RPC_URL" --program "$ZK_PROGRAM_ID" --keypair /run/zk/keeper.json --pyth-cleanup'
+```
+It closes only receiver accounts whose write authority is the keeper key, logs each, and exits.
+
+After the upgrade:
+- Running grace clocks get `NotInRange` from `observe_in_range` until they restart, and the forfeit ring check starts with an empty ring, so a clock started before the extension resets rather than forfeits.
+- Existing insurance stays where it is; it can be swept only through `propose-sweep` and `execute-sweep` after the delay (1 hour on the devnet build), within the window that follows. `repay` is a permissionless crank that the keeper also runs.
+- Claim accounts appear only when a refund cannot go to the owner's USDC account.
+- **Rollback:** the old binary reads the same layouts and ignores extension and claim accounts, but claim balances can only be withdrawn by a build that has `withdraw_claim`, so keep one.
+- `scripts/zk-devnet-init.mjs` now creates the extension of a market it initialises (or finds without one), and the local end-to-end test creates it too.
+
 ## Known limitations of the pilot
 
 - **The pilot shares the app's origin.** The page (snarkjs, circomlibjs and Anchor in its bundle) runs on the paper app's origin (`https://<app domain>/private`), so a compromised pilot dependency could read the paper app's browser storage and session on that origin. Acceptable for a short devnet pilot; a separate subdomain would remove the exposure and is the better setup before anything bigger. Caddy sends the pilot its own stricter CSP on its paths only.

@@ -91,7 +91,8 @@ impl Env {
         p.max_mark_age_slots = max_mark_age_slots;
         let a = self.authority.insecure_clone();
         let ix = self.init_ix_with(TEST_MARKET_ID, p, a.pubkey(), a.pubkey());
-        self.send(&[ix], &[&a]).await.unwrap();
+        let ext = self.init_ext_ix();
+        self.send(&[ix, ext], &[&a]).await.unwrap();
         self.force_price_source(PriceSource::PerpsMarket(l.perps)).await;
         let ix = self.deposit_ix(300_000 * USDC);
         self.send(&[ix], &[&a]).await.unwrap();

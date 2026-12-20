@@ -3,6 +3,8 @@ import type { Status } from "./state.js";
 
 export const COPY = {
   title: "Private positions",
+  selfFillFinal: "This request can't be filled from this page any more. The keeper or the market's authority will resolve it.",
+  selfFillNotYet: "This request can't be filled yet. Try again in a few seconds.",
   banner: "This is a devnet pilot. Nothing here is real money, and it may be reset at any time.",
   keys: "The proving keys are DEV keys from a single-contributor setup. Do not trust them with anything of value.",
   publicList: [
@@ -85,6 +87,16 @@ const LABELS: Record<Status, string> = {
   done: "Done: reclaim rent",
 };
 export const statusLabel = (s: Status): string => LABELS[s];
+/** OC-07: a late open is opened at its fill price after its window, with the close requested in the same step. */
+export const LATE_OPEN_LABEL = "Late open: closing at the next price";
+/** OC-07: why the fill does not depend on who fills it. */
+export const FILL_PRICE_NOTE = "Your open fills at the first price posted after your request, whoever sends the fill. With no price in the open window, the whole tier comes back, fee included.";
+/** Shown with the "Fill it now" button on a pending open nobody filled yet. */
+export const SELF_FILL_NOTE = "Nobody has filled this request yet. You can fill it yourself: the price is the same whoever fills, and your wallet pays the network fee.";
+export const SELF_FILL_BUTTON = "Fill it now";
+/** ZKP-04: a refund the wallet's own token account could not take waits in its claim account. */
+export const refundWaitingText = (usdc: string): string => `Refund waiting: ${usdc} USDC`;
+export const REFUND_WAITING_NOTE = "A refund could not go to your USDC account, so it is held for you. Withdraw sends it to your USDC account (created if missing; your wallet pays the small rent).";
 
 export const shortAddr = (a: string): string => (a.length > 9 ? `${a.slice(0, 4)}…${a.slice(-4)}` : a);
 

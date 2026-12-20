@@ -522,23 +522,31 @@ async fn open_proof_cannot_be_replayed_onto_another_account_or_twice() {
 }
 
 #[tokio::test]
-async fn fill_refund_goes_only_to_the_owners_token_account() {
+async fn a_filler_cannot_route_a_refund_to_the_claim_account() {
     let mut env = setup().await;
     env.ready().await;
     let f = open_fixture("open_long_ok");
     env.request(1, &f, TIER).await.unwrap();
     env.warp(10).await;
     env.set_mark(TEST_MARK_Q64 / 100 * 102).await;
-    // a keeper redirecting the refund to their own token account is refused by the authority constraint
+    // M4: a filler naming any account other than the owner's (here a token account of someone else, then nothing at all) used to
+    // send the refund to the owner's claim account. It is refused; the claim account is only for an unusable associated token account.
     let thief = Pubkey::new_unique();
     env.ctx.set_account(&thief, &packed_token(Pubkey::new_unique(), 0).into());
-    let mut ix = env.fill_ix(1);
-    ix.accounts[3].pubkey = thief;
-    let e = env.send(&[ix], &[]).await.unwrap_err();
-    assert!(matches!(e.unwrap(), TransactionError::InstructionError(_, InstructionError::Custom(_))));
+    for to in [thief, Pubkey::new_unique()] {
+        let mut ix = env.fill_ix(1);
+        env.redirect_owner_usdc(&mut ix, to);
+        let e = env.send(&[ix], &[]).await.unwrap_err();
+        assert_eq!(custom_err(e), code(ZkError::RefundAccountNotOwners));
+    }
     assert_eq!(env.account(1).await.status, Status::PendingOpen);
+    assert_eq!(env.token_balance(thief).await, 0);
+    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, None, "no claim account was made");
+    // With the owner's account the refund lands there.
     env.fill(1).await.unwrap();
-    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::Done);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC, "the whole tier, back in the owner's own account");
 }
 
 #[tokio::test]
@@ -552,28 +560,29 @@ async fn keeper_fill_opens_without_the_owners_token_account() {
     env.warp(10).await;
     env.set_mark(TEST_MARK_Q64).await;
     let mut ix = env.fill_ix(1);
-    ix.accounts[3].pubkey = Pubkey::new_unique(); // nothing there
+    env.redirect_owner_usdc(&mut ix, Pubkey::new_unique()); // nothing there
     env.send(&[ix], &[]).await.unwrap();
     let a = env.account(1).await;
     assert_eq!((a.status, a.entry_q64), (Status::Open, TEST_MARK_Q64));
 }
 
 #[tokio::test]
-async fn fill_refund_needs_the_owners_token_account() {
-    // A refund still goes only to a token account of the owner: with none there the refund waits.
+async fn fill_refund_without_the_owners_token_account_goes_to_the_claim_account() {
+    // ZKP-04: this used to wait (the refund needed the owner's token account). Now it lands in the owner's claim account.
     let mut env = setup().await;
     env.ready().await;
     let f = open_fixture("open_long_ok");
     env.request(1, &f, TIER).await.unwrap();
     env.warp(10).await;
     env.set_mark(TEST_MARK_Q64 / 100 * 102).await;
-    let mut ix = env.fill_ix(1);
-    ix.accounts[3].pubkey = Pubkey::new_unique();
-    let e = env.send(&[ix], &[]).await.unwrap_err();
-    assert_eq!(custom_err(e), anchor_lang::error::ErrorCode::AccountOwnedByWrongProgram as u32);
-    assert_eq!(env.account(1).await.status, Status::PendingOpen);
+    // The owner closed their associated token account (same lamports, no longer a token account).
+    let key = env.owner_usdc;
+    let lamports = env.ctx.banks_client.get_account(key).await.unwrap().unwrap().lamports;
+    env.ctx.set_account(&key, &solana_sdk::account::Account { lamports, owner: solana_sdk::system_program::ID, ..Default::default() }.into());
     env.fill(1).await.unwrap();
-    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::Done);
+    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(a.collateral + a.open_fee_paid));
 }
 
 #[tokio::test]
@@ -592,22 +601,22 @@ async fn refund_never_touches_insurance() {
 }
 
 #[tokio::test]
-async fn stale_price_past_the_deadline_refunds_before_it_fill_fails() {
+async fn no_mark_after_the_request_waits_then_refunds_in_full_after_the_window() {
     let mut env = setup().await;
     env.ready().await;
     let f = open_fixture("open_long_ok");
     env.request(1, &f, TIER).await.unwrap();
     let a = env.account(1).await;
-    // deadline = request_slot + fill_delay (10) + 4 * max_mark_age (150)
-    let deadline = a.request_slot + 10 + 4 * 150;
-    env.ctx.warp_to_slot(a.request_slot + 200).unwrap(); // mark is stale (> 150 old), deadline far
+    // OC-07: the fill price is the first mark after the request. None yet: retry until the window ends, then the whole tier comes back.
+    let window_end = a.request_slot + 10 + 300;
+    env.ctx.warp_to_slot(a.request_slot + 200).unwrap();
     let e = env.fill(1).await.unwrap_err();
-    assert_eq!(custom_err(e), code(ZkError::StaleMark));
-    env.ctx.warp_to_slot(deadline - 5).unwrap();
+    assert_eq!(custom_err(e), code(ZkError::PriceNotNewer));
+    env.ctx.warp_to_slot(window_end).unwrap();
     let e = env.fill(1).await.unwrap_err();
-    assert_eq!(custom_err(e), code(ZkError::StaleMark));
+    assert_eq!(custom_err(e), code(ZkError::PriceNotNewer));
     assert_eq!(env.account(1).await.status, Status::PendingOpen);
-    env.ctx.warp_to_slot(deadline + 5).unwrap();
+    env.ctx.warp_to_slot(window_end + 1).unwrap();
     env.fill(1).await.unwrap();
     let m = env.market().await;
     assert_eq!(env.account(1).await.status, Status::Done);
@@ -1695,20 +1704,20 @@ async fn refresh_i_proof_must_not_be_ahead_of_the_index_and_must_be_the_one_prov
 }
 
 #[tokio::test]
-async fn pending_open_after_the_window_refunds_the_collateral_and_the_fee_goes_to_insurance() {
+async fn pending_open_whose_first_mark_is_after_the_window_refunds_the_full_tier() {
     let mut env = setup().await;
     env.ready().await;
     let f = open_fixture("open_long_ok");
     env.request(1, &f, TIER).await.unwrap();
     let a = env.account(1).await;
     let window_end = a.request_slot + 10 + 300;
-    // one slot past the window, with a fresh in-band price: no longer fillable
+    // The first mark after the request is one slot past the window, so no fill price came in time (OC-07): the whole tier comes back.
     env.at(window_end + 1, TEST_MARK_Q64).await;
     env.fill(1).await.unwrap();
     let (a, m) = (env.account(1).await, env.market().await);
     assert_eq!(a.status, Status::Done);
-    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC - USDC, "collateral back, open fee kept");
-    assert_eq!((m.insurance, m.liable_accounts, m.open_accounts, m.liable_tier_total), (USDC, 0, 0, 0));
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC, "collateral and open fee back");
+    assert_eq!((m.insurance, m.liable_accounts, m.open_accounts, m.liable_tier_total), (0, 0, 0, 0));
 }
 
 #[tokio::test]

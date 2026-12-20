@@ -5,6 +5,7 @@ use anchor_lang::prelude::*;
 use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
 
 pub mod inputs;
+pub mod insurance;
 pub mod keyring;
 pub mod state;
 pub mod verify;
@@ -12,6 +13,7 @@ pub mod vk;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod testing;
 
+pub use insurance::*;
 pub use keyring::*;
 pub use state::*;
 pub use verify::{verify, ZkProof};
@@ -52,9 +54,27 @@ pub mod ringside_zk_perps {
         Ok(())
     }
 
+    /// Authority only: creates the market's extension account (`["zkmktext", market]`), paid by the authority. It starts with an
+    /// empty mark ring and records the slot it was created at. `init_market` is unchanged, so a new market takes both instructions.
+    pub fn init_market_ext(ctx: Context<InitMarketExt>) -> Result<()> {
+        let e = &mut ctx.accounts.ext;
+        e.market = ctx.accounts.market.key();
+        e.init_slot = Clock::get()?.slot;
+        e.ins_lent = 0;
+        e.sweep_amount = 0;
+        e.sweep_eta = 0;
+        e.mark_seq = 0;
+        e.marks = [MarkEntry::default(); MARK_RING_LEN];
+        e.bump = ctx.bumps.ext;
+        e.sweep_floor_reward = 0;
+        e._reserved = [0u8; 55];
+        Ok(())
+    }
+
     /// Sets the stored mark of an Authority-priced market. Devnet builds only. After the first mark, a move is bounded
-    /// by `MAX_MARK_MOVE_BPS_PER_SLOT` per elapsed slot and `MAX_MARK_MOVE_BPS` per update (OC-04).
-    pub fn set_mark(ctx: Context<AuthorityOnly>, mark_q64: u128) -> Result<()> {
+    /// by `MAX_MARK_MOVE_BPS_PER_SLOT` per elapsed slot and `MAX_MARK_MOVE_BPS` per update (OC-04). Every new posting is
+    /// also appended to the market's mark ring (`ZkMarketExt`), at most one per slot.
+    pub fn set_mark(ctx: Context<AuthorityWithExt>, mark_q64: u128) -> Result<()> {
         #[cfg(not(feature = "devnet"))]
         {
             let _ = (&ctx, mark_q64);
@@ -70,13 +90,14 @@ pub mod ringside_zk_perps {
             check_mark_move(m.mark_q64, m.mark_slot, mark_q64, slot)?;
             m.mark_q64 = mark_q64;
             m.mark_slot = slot;
+            ctx.accounts.ext.push_mark(slot, mark_q64);
             Ok(())
         }
     }
 
     /// Replaces the parameters and bumps `params_version`, which invalidates every outstanding open request.
     /// Live positions keep the risk and exit terms they opened under; new terms apply to new positions only.
-    pub fn set_params(ctx: Context<AuthorityOnly>, params: MarketParams) -> Result<()> {
+    pub fn set_params(ctx: Context<AuthorityWithExt>, params: MarketParams) -> Result<()> {
         validate_params(&params)?;
         let m = &mut ctx.accounts.market;
         require!(params.price_source == m.price_source, ZkError::PriceSourceImmutable);
@@ -86,7 +107,8 @@ pub mod ringside_zk_perps {
         accrue_funding(m, Clock::get()?.unix_timestamp)?;
         m.apply(&params);
         m.params_version = m.params_version.checked_add(1).ok_or(ZkError::Overflow)?;
-        // New tiers or payout multiple must stay covered by LP capital.
+        // New tiers or payout multiple must stay covered by LP capital: insurance tops up a shortfall first (ZKP-09).
+        top_up_reserve(m, &mut ctx.accounts.ext)?;
         require!((m.lp_capital as u128) >= reserve(m), ZkError::BelowReserve);
         Ok(())
     }
@@ -122,6 +144,8 @@ pub mod ringside_zk_perps {
         require!(amount > 0, ZkError::ZeroAmount);
         let m = &mut ctx.accounts.market;
         require_keys_eq!(ctx.accounts.authority.key(), m.authority, ZkError::Unauthorized);
+        // ZKP-09: insurance lent to the reserve is senior to the LP, so it is repaid before anything can leave.
+        repay_lent_insurance(m, &mut ctx.accounts.ext);
         m.lp_capital = m.lp_capital.checked_sub(amount).ok_or(ZkError::BelowReserve)?;
         require!((m.lp_capital as u128) >= reserve(m), ZkError::BelowReserve);
         // The published OI bound must keep holding for the capital that stays.
@@ -165,7 +189,15 @@ pub mod ringside_zk_perps {
         let m = &mut ctx.accounts.market;
         require!((tier_index as usize) < m.tiers.len(), ZkError::BadTier);
         let tier = m.tiers[tier_index as usize];
-        let mark = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?.q64;
+        // F-Z4: no new position near the index limit (before the proof; `fill_open` does not re-check). The index is accrued to now first,
+        // so a market nobody has cranked cannot pass on a stale value.
+        accrue_funding(m, clock.unix_timestamp)?;
+        require!(
+            m.funding_index + fmax(m) + refresh_slack(m.max_rate_per_hour, m.refresh_slack_secs) <= INDEX_MAX,
+            ZkError::FundingNearLimit
+        );
+        let mk = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
+        let mark = mk.q64;
         // The band is a fixed public function of a price within half its half-width of the mark (the price the
         // trader read before proving, not chosen from the position), so it leaks nothing.
         require!(band_near(m.band_bps, band_lo, band_hi, mark), ZkError::BadBand);
@@ -174,13 +206,16 @@ pub mod ringside_zk_perps {
         // Every liable account (pending ones too) counts against the cap, a superset of open ones.
         let next = m.liable_accounts.checked_add(1).ok_or(ZkError::Overflow)?;
         let tier_total = m.liable_tier_total.checked_add(tier as u128).ok_or(ZkError::Overflow)?;
-        let need = tier_total * (m.max_lev as u128) * 10_000;
-        require!(need <= (m.lp_capital as u128) * (m.oi_insurance_mult_bps as u128), ZkError::OiCapReached);
         m.liable_accounts = next;
         m.liable_tier_total = tier_total;
         m.liable_payout_total = m.liable_payout_total
             .checked_add((tier as u128) * (m.max_payout_mult as u128))
             .ok_or(ZkError::Overflow)?;
+        // ZKP-09: a reserve the LP cannot cover alone is topped up from insurance (keeping ten keeper rewards). The OI cap then sees the
+        // topped-up capital; with no top-up nothing differs from before.
+        top_up_reserve(m, &mut ctx.accounts.ext)?;
+        let need = tier_total * (m.max_lev as u128) * 10_000;
+        require!(need <= (m.lp_capital as u128) * (m.oi_insurance_mult_bps as u128), ZkError::OiCapReached);
         // The LP must be able to cover the maximum payout of every liable account.
         require!((m.lp_capital as u128) >= reserve(m), ZkError::BelowReserve);
 
@@ -232,7 +267,9 @@ pub mod ringside_zk_perps {
         a.band_lo = band_lo;
         a.band_hi = band_hi;
         a.request_slot = clock.slot;
-        a.close_mark_q64 = 0;
+        // ZKP-06: while pending, close_mark_q64 holds P0, the Pyth publish time this request read (0 on other sources). The fill price
+        // must be published after max(P0, closed_ts), so Pyth's own clock is used on both sides.
+        a.close_mark_q64 = mk.publish_ts.map_or(0, |t| t.max(0) as u128);
         a.close_index = 0;
         // Until a close fill, the request time (a Pyth fill needs a price published after it).
         a.closed_ts = clock.unix_timestamp;
@@ -251,12 +288,16 @@ pub mod ringside_zk_perps {
         )
     }
 
-    /// Permissionless, inside the fill window `[request + fill_delay, request + fill_delay + open_window]`.
-    /// Opens at the current mark if it is inside the proven band and range and the parameters are
-    /// unchanged; otherwise refunds the full escrow and marks `Done`. After the window (with a usable
-    /// price) the position is not opened: the collateral is refunded and the open fee goes to insurance,
-    /// so a request is not a free option on the entry time. A stale, not-newer or (on Pyth) unusable price
-    /// returns the full tier once the stale deadline passes. The owner's token account is only read for a refund.
+    /// Permissionless, from `request_slot + fill_delay_slots` on (OC-07). Each request has one fill price, fixed by the price source's own
+    /// history: on Authority markets the first mark posted after the request (the mark ring), on Pyth the first update of the feed
+    /// published after `max(P0, closed_ts)` (ZKP-06), passed in `rem[0]` from any receiver account. So the outcome is the same whoever
+    /// calls and whenever:
+    /// - no fill price in the window (none, or Pyth published more than `PYTH_TARGET_MAX_SECS` after the request), an unusable one, one
+    ///   outside the proven band or range, or changed parameters: the full tier (open fee included) is refunded and the account is Done;
+    /// - otherwise the position opens at the fill price. Executed after the window it opens and its close is requested at once (the
+    ///   late path), so letting a request lapse is never a way out of an open.
+    /// A refund goes to the owner's token account if it can take it and otherwise to their claim account (ZKP-04); the filler pays the
+    /// rent of a claim account the first time. PerpsMarket markets (none can be created, ZKP-01) keep the legacy current-mark rule.
     pub fn fill_open(ctx: Context<FillOpen>) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
@@ -266,37 +307,25 @@ pub mod ringside_zk_perps {
         require!(clock.slot >= earliest, ZkError::FillTooEarly);
         accrue_funding(m, clock.unix_timestamp)?;
         let window_end = earliest.saturating_add(m.open_window_slots);
-        // A price that is stale, or was observed no later than the request (the fill price must be unknown
-        // when the owner asks), errors so the keeper retries, until the stale deadline; after it the escrow is
-        // refunded in full so the owner is never stuck behind a dead or frozen price source.
-        let deadline = earliest.saturating_add(m.max_mark_age_slots.saturating_mul(4));
-        let mark = match fill_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp) {
-            Ok(mk) if mk.newer_than(a.request_slot, a.closed_ts) => Some(mk.q64),
-            Ok(_) => {
-                require!(clock.slot >= deadline, ZkError::PriceNotNewer);
-                None
+        let legacy = matches!(m.price_source, PriceSource::PerpsMarket(_));
+        // The fill price and its source time, or None for a refund; and whether a refund forfeits the open fee (PerpsMarket legacy only).
+        let (target, fee_forfeited) = if legacy {
+            legacy_open_price(m, a, ctx.remaining_accounts, &clock, earliest, window_end)?
+        } else {
+            match resolve_open_target(m, &ctx.accounts.ext, a, ctx.remaining_accounts, clock.slot)? {
+                OpenTarget::Price(q, t) => (Some((q, t)), false),
+                OpenTarget::Refund => (None, false),
             }
-            // No usable price from the market's own source (stale, or on Pyth a pinned update that is not usable,
-            // such as confidence over 2%): the keeper retries until the deadline, then the full tier comes back.
-            // A wrong price account is never this case, so a caller cannot force the refund.
-            Err(e) if no_usable_price(&e, m, ctx.remaining_accounts) => {
-                if clock.slot < deadline {
-                    return Err(e);
-                }
-                None
-            }
-            Err(e) => return Err(e),
         };
-        let expired = mark.is_some() && clock.slot > window_end;
-        let provable = !expired
-            && mark.is_some_and(|mark| {
-                a.params_version == m.params_version && a.band_lo <= mark && mark <= a.band_hi && a.lo <= mark && mark <= a.hi
-            });
-        if provable {
-            let mark = mark.unwrap_or_default();
-            // On a market priced from a ringside_perps market, open only while the anchor is current (the launch fill rule): otherwise
-            // this errors and the keeper retries, and an open that never gets a current anchor expires at the end of its window.
-            check_fill_price(m, ctx.remaining_accounts, mark, clock.slot, clock.unix_timestamp)?;
+        let provable = target.filter(|&(q, _)| {
+            a.params_version == m.params_version && a.band_lo <= q && q <= a.band_hi && a.lo <= q && q <= a.hi
+        });
+        if let Some((mark, src_time)) = provable {
+            if legacy {
+                // On a market priced from a ringside_perps market, open only while the anchor is current (the launch fill rule): otherwise
+                // this errors and the keeper retries, and an open that never gets a current anchor expires at the end of its window.
+                check_fill_price(m, ctx.remaining_accounts, mark, clock.slot, clock.unix_timestamp)?;
+            }
             a.entry_q64 = mark;
             a.max_payout_mult = m.max_payout_mult;
             a.close_fee = m.close_fee;
@@ -313,43 +342,190 @@ pub mod ringside_zk_perps {
             a.range_expiry = clock.unix_timestamp.checked_add(m.range_lifetime_secs).ok_or(ZkError::Overflow)?;
             a.out_of_range_since = 0;
             a.oor_price_slot = 0;
+            a.close_mark_q64 = 0;
+            a.close_index = 0;
             a.status = Status::Open;
-            // The open fee is earned only now; a refund never touches insurance (except after the window).
+            let late = !legacy && clock.slot > window_end;
+            if late {
+                // The late path: what `request_close` does, without the owner. The close was requested in range and unexpired, so the ZKP-02
+                // relief applies if it is forfeited before the close fills. P0 of this close is the fill price's source time.
+                a.status = Status::PendingClose;
+                a.request_slot = clock.slot;
+                a.closed_ts = clock.unix_timestamp;
+                a.close_mark_q64 = src_time.max(0) as u128;
+            }
+            // The open fee is earned only now; a refund never touches insurance (except a legacy expiry).
             m.insurance = m.insurance.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?;
             m.open_accounts = m.open_accounts.checked_add(1).ok_or(ZkError::Overflow)?;
             emit_private_ok(m.key(), m);
+            emit!(OpenResolved {
+                account: a.key(),
+                outcome: if late { OpenOutcome::LateOpen } else { OpenOutcome::Open },
+                entry_q64: mark,
+            });
             return Ok(());
         }
-        // Refund what was paid; after the window the open fee is forfeited to insurance.
-        let refund = if expired {
+        // OC-07: a refund returns the whole tier, open fee included (a legacy PerpsMarket expiry still forfeits the fee to insurance).
+        let refund = if fee_forfeited {
             m.insurance = m.insurance.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?;
             a.collateral
         } else {
             a.collateral.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?
         };
-        // Checked here, not as an account constraint: a fill that opens never touches the owner's token account,
-        // so an owner who closes it cannot stop the keeper's fill and wait to fill (or not) at a price they like.
-        let owner_usdc = ctx.accounts.owner_usdc.to_account_info();
-        require_keys_eq!(*owner_usdc.owner, token::ID, anchor_lang::error::ErrorCode::AccountOwnedByWrongProgram);
-        let dest = TokenAccount::try_deserialize(&mut &owner_usdc.try_borrow_data()?[..])?;
-        require_keys_eq!(dest.mint, m.usdc_mint, anchor_lang::error::ErrorCode::ConstraintTokenMint);
-        require_keys_eq!(dest.owner, a.owner, anchor_lang::error::ErrorCode::ConstraintTokenOwner);
+        // ZKP-04: nothing here depends on the owner's token account. The reserve and OI share are released first, then the money goes to
+        // the owner's account if it can take it, and otherwise to their claim account (`withdraw_claim`), so a refund never blocks.
         a.status = Status::Done;
+        // P0 is not a mark: a Done account's close_mark_q64 is 0 after a refund.
+        a.close_mark_q64 = 0;
         m.release(a.max_liability(), a.tier())?;
+        emit!(OpenResolved { account: a.key(), outcome: OpenOutcome::Refund, entry_q64: 0 });
+        let terms = RefundTerms {
+            market_key: m.key(),
+            market_id: m.id.to_le_bytes(),
+            market_bump: m.bump,
+            usdc_mint: m.usdc_mint,
+            owner: a.owner,
+            claim_bump: ctx.bumps.claim,
+        };
+        let acc = &ctx.accounts;
+        refund_to_owner_or_claim(
+            &RefundAccounts {
+                market: acc.market.to_account_info(),
+                vault: acc.vault.to_account_info(),
+                owner_usdc: acc.owner_usdc.to_account_info(),
+                claim: acc.claim.to_account_info(),
+                usdc_mint: acc.usdc_mint.to_account_info(),
+                payer: acc.filler.to_account_info(),
+                token_program: acc.token_program.to_account_info(),
+                system_program: acc.system_program.to_account_info(),
+            },
+            &terms,
+            refund,
+        )
+    }
+
+    /// Authority only (OC-07 backstop): ends a pending open once `STUCK_OPEN_SLOTS` have passed after its open window, returning the
+    /// collateral; the open fee goes to insurance. This is the way out when the fill price can no longer be shown on chain (the mark ring
+    /// wrapped, a legacy request, lost Pyth evidence), so no request stays liable forever (ZKP-04). Keeping the fee means waiting for this
+    /// path is never free for the trader.
+    pub fn resolve_stuck_open(ctx: Context<ResolveStuckOpen>) -> Result<()> {
+        let clock = Clock::get()?;
+        let m = &mut ctx.accounts.market;
+        let a = &mut ctx.accounts.account;
+        require!(a.status == Status::PendingOpen, ZkError::WrongStatus);
+        let window_end = a.request_slot.saturating_add(m.fill_delay_slots).saturating_add(m.open_window_slots);
+        require!(clock.slot > window_end.saturating_add(STUCK_OPEN_SLOTS), ZkError::OpenNotStuck);
+        // The collateral goes back and the open fee is kept as insurance (unlike a fill_open refund, which returns both).
+        m.insurance = m.insurance.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?;
+        let refund = a.collateral;
+        // ZKP-04: nothing here depends on the owner's token account. The reserve and OI share are released first, then the money goes to
+        // the owner's account if it can take it, and otherwise to their claim account (`withdraw_claim`), so a refund never blocks.
+        a.status = Status::Done;
+        // P0 is not a mark: a Done account's close_mark_q64 is 0 after a refund.
+        a.close_mark_q64 = 0;
+        m.release(a.max_liability(), a.tier())?;
+        emit!(OpenResolved { account: a.key(), outcome: OpenOutcome::Refund, entry_q64: 0 });
+        let terms = RefundTerms {
+            market_key: m.key(),
+            market_id: m.id.to_le_bytes(),
+            market_bump: m.bump,
+            usdc_mint: m.usdc_mint,
+            owner: a.owner,
+            claim_bump: ctx.bumps.claim,
+        };
+        let acc = &ctx.accounts;
+        refund_to_owner_or_claim(
+            &RefundAccounts {
+                market: acc.market.to_account_info(),
+                vault: acc.vault.to_account_info(),
+                owner_usdc: acc.owner_usdc.to_account_info(),
+                claim: acc.claim.to_account_info(),
+                usdc_mint: acc.usdc_mint.to_account_info(),
+                payer: acc.authority.to_account_info(),
+                token_program: acc.token_program.to_account_info(),
+                system_program: acc.system_program.to_account_info(),
+            },
+            &terms,
+            refund,
+        )
+    }
+
+    /// Owner only: withdraws the whole balance of the owner's claim account (refunds their own token account could not take) to `dest`.
+    /// The claim account is never closed, so the next refund reuses it. It touches no market accounting.
+    pub fn withdraw_claim(ctx: Context<WithdrawClaim>) -> Result<()> {
+        let amount = ctx.accounts.claim.amount;
+        require!(amount > 0, ZkError::NothingToClaim);
+        let m = &ctx.accounts.market;
         let id = m.id.to_le_bytes();
         let seeds: &[&[u8]] = &[ZK_MARKET_SEED, &id, &[m.bump]];
         token::transfer(
             CpiContext::new_with_signer(
                 ctx.accounts.token_program.to_account_info(),
                 Transfer {
-                    from: ctx.accounts.vault.to_account_info(),
-                    to: owner_usdc,
+                    from: ctx.accounts.claim.to_account_info(),
+                    to: ctx.accounts.dest.to_account_info(),
                     authority: ctx.accounts.market.to_account_info(),
                 },
                 &[seeds],
             ),
-            refund,
+            amount,
         )
+    }
+
+    /// Permissionless: repays insurance lent to the reserve out of LP capital above it, and writes the loan off when nothing is
+    /// liable and the LP has nothing left (the insurance has then been paid out). Idempotent.
+    pub fn repay_insurance(ctx: Context<RepayInsurance>) -> Result<()> {
+        repay_lent_insurance(&mut ctx.accounts.market, &mut ctx.accounts.ext);
+        Ok(())
+    }
+
+    /// Authority only: proposes moving up to `amount` of insurance to LP capital after `INSURANCE_SWEEP_DELAY_SECS` (7 days; 1 hour in
+    /// devnet builds). One proposal at a time.
+    pub fn propose_insurance_sweep(ctx: Context<AuthorityWithExt>, amount: u64) -> Result<()> {
+        require!(amount > 0, ZkError::ZeroAmount);
+        let now = Clock::get()?.unix_timestamp;
+        let ext = &mut ctx.accounts.ext;
+        // An expired proposal (M2) no longer blocks a new one.
+        require!(ext.sweep_amount == 0 || sweep_expired(ext, now), ZkError::SweepPending);
+        let eta = now.checked_add(INSURANCE_SWEEP_DELAY_SECS).ok_or(ZkError::Overflow)?;
+        ext.sweep_amount = amount;
+        ext.sweep_eta = eta;
+        ext.sweep_floor_reward = ctx.accounts.market.keeper_reward;
+        emit!(InsuranceSweepProposed { market: ext.market, amount, eta });
+        Ok(())
+    }
+
+    /// Authority only: drops the pending sweep.
+    pub fn cancel_insurance_sweep(ctx: Context<AuthorityWithExt>) -> Result<()> {
+        let ext = &mut ctx.accounts.ext;
+        ext.sweep_amount = 0;
+        ext.sweep_eta = 0;
+        ext.sweep_floor_reward = 0;
+        Ok(())
+    }
+
+    /// Authority only, once the delay is over (and before the proposal expires, `INSURANCE_SWEEP_WINDOW_SECS` after its eta) and no
+    /// insurance is lent to the reserve: moves `min(proposed, cap)` from insurance to LP
+    /// capital, where the cap is half of the insurance above its floor (`max(50 keeper rewards, 1% of escrowed tiers)`).
+    pub fn execute_insurance_sweep(ctx: Context<AuthorityWithExt>) -> Result<()> {
+        let m = &mut ctx.accounts.market;
+        let ext = &mut ctx.accounts.ext;
+        let now = Clock::get()?.unix_timestamp;
+        require!(ext.sweep_amount > 0 && now >= ext.sweep_eta, ZkError::SweepNotReady);
+        // M2: a proposal is executable for INSURANCE_SWEEP_WINDOW_SECS after its eta, then it expires (propose again).
+        require!(!sweep_expired(ext, now), ZkError::SweepExpired);
+        // Insurance that is backing the reserve right now cannot leave: it has to be repaid first (`repay_insurance`).
+        require!(ext.ins_lent == 0, ZkError::SweepNotReady);
+        let cap = sweep_cap(m, ext.sweep_floor_reward);
+        require!(cap > 0, ZkError::SweepAboveCap);
+        let x = ext.sweep_amount.min(cap);
+        m.lp_capital = m.lp_capital.checked_add(x).ok_or(ZkError::Overflow)?;
+        m.insurance -= x;
+        ext.sweep_amount = 0;
+        ext.sweep_eta = 0;
+        ext.sweep_floor_reward = 0;
+        emit!(InsuranceSwept { market: ext.market, amount: x });
+        Ok(())
     }
 
     /// Owner only. Proves the position stays healthy over a new range around the current mark, then
@@ -406,6 +582,7 @@ pub mod ringside_zk_perps {
         require!(a.status == Status::Open, ZkError::WrongStatus);
         let clock = Clock::get()?;
         let m = &ctx.accounts.market;
+        let mut p0: u128 = 0;
         match current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp) {
             // On a launch market the anchor must be in the current window (as a crank leaves it), not just fresh: a crank now would move it.
             Ok(Mark { slot: price_slot, .. })
@@ -414,8 +591,9 @@ pub mod ringside_zk_perps {
             {
                 return err!(ZkError::StaleAnchor)
             }
-            Ok(Mark { q64: mark, slot: price_slot, .. }) => {
-                a.observe_range(mark, price_slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp)
+            Ok(Mark { q64: mark, slot: price_slot, publish_ts }) => {
+                p0 = publish_ts.map_or(0, |t| t.max(0) as u128);
+                a.observe_range(mark, price_slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp, publish_ts.unwrap_or(clock.unix_timestamp))
             }
             // On a launch market a stale anchor is the normal state between cranks, and the owner could time the request for it: refuse.
             Err(e) if is_stale_mark(&e) && matches!(m.price_source, PriceSource::PerpsMarket(_)) => return err!(ZkError::StaleAnchor),
@@ -427,8 +605,10 @@ pub mod ringside_zk_perps {
         }
         a.status = Status::PendingClose;
         a.request_slot = clock.slot;
-        // Until the close fill, the request time (a Pyth fill needs a price published after it).
+        // Until the close fill, the request time (a Pyth fill needs a price published after it), and P0 (ZKP-06; 0 when no usable Pyth
+        // price was read).
         a.closed_ts = clock.unix_timestamp;
+        a.close_mark_q64 = p0;
         Ok(())
     }
 
@@ -441,8 +621,9 @@ pub mod ringside_zk_perps {
         require!(a.status == Status::PendingClose, ZkError::WrongStatus);
         require!(clock.slot >= a.request_slot.saturating_add(m.fill_delay_slots), ZkError::FillTooEarly);
         let mk = fill_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
-        // The close mark must be unknown at request time, like the open fill price.
-        require!(mk.newer_than(a.request_slot, a.closed_ts), ZkError::PriceNotNewer);
+        // The close mark must be unknown at request time, like the open fill price. ZKP-06: on Pyth it must be published after
+        // max(P0, closed_ts), so a lagging validator clock cannot admit a price the requester already saw.
+        require!(mk.newer_than(a.request_slot, request_time(a)), ZkError::PriceNotNewer);
         let mark = mk.q64;
         // The launch fill rule, as for opens: a close waits (the keeper retries) until the anchor is current. The position stays
         // PendingClose meanwhile, so it is still watched for range and can still be forfeited (see `forfeit` for the terms).
@@ -466,8 +647,38 @@ pub mod ringside_zk_perps {
         // PendingClose counts too: asking to close does not stop the liquidation clock.
         require!(a.status == Status::Open || a.status == Status::PendingClose, ZkError::WrongStatus);
         let m = &ctx.accounts.market;
-        let Mark { q64: mark, slot: price_slot, .. } = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
-        a.observe_range(mark, price_slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp);
+        let Mark { q64: mark, slot: price_slot, publish_ts } = current_mark(m, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
+        a.observe_range(mark, price_slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp, publish_ts.unwrap_or(clock.unix_timestamp));
+        Ok(())
+    }
+
+    /// Permissionless (ZKP-05): stops a running grace clock on proof that the position was back in range after the clock started.
+    /// - Pyth: `rem[0]` is any Pyth receiver account holding a Full-verified update of the feed, published after the clock's start
+    ///   (`oor_since_src`), no later than now + 5 s and no later than the range expiry, with a usable price inside `[lo, hi]`. Anyone can
+    ///   post such an update from Pyth's history, so defenders (keeper, watchtower, page) can answer a selective observation.
+    /// - Authority: a mark-ring entry posted at or after `out_of_range_since` inside `[lo, hi]` (no remaining accounts), by the same rule
+    ///   `forfeit` applies.
+    /// A clock started before this release (`oor_since_src == 0`) cannot be disproved until it restarts. It never starts a clock.
+    pub fn observe_in_range(ctx: Context<ObserveInRange>) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let m = &ctx.accounts.market;
+        let a = &mut ctx.accounts.account;
+        require!(a.status == Status::Open || a.status == Status::PendingClose, ZkError::WrongStatus);
+        require!(a.out_of_range_since != 0 && a.oor_since_src() != 0, ZkError::NotInRange);
+        let shown = match m.price_source {
+            PriceSource::Pyth(feed_id) => {
+                let ai = ctx.remaining_accounts.first().ok_or(ZkError::BadPriceAccount)?;
+                let u = parse_pyth_update(ai, &feed_id)?;
+                u.publish_time > a.oor_since_src()
+                    && u.publish_time <= now.saturating_add(5)
+                    && u.publish_time <= a.range_expiry
+                    && u.usable_q64().is_some_and(|q| a.lo <= q && q <= a.hi)
+            }
+            PriceSource::Authority => ring_grace_verdict(&ctx.accounts.ext, a) == RingVerdict::InRange,
+            PriceSource::PerpsMarket(_) => return err!(ZkError::PriceSourceDisabled),
+        };
+        require!(shown, ZkError::NotInRange);
+        a.reset_grace_clock();
         Ok(())
     }
 
@@ -491,8 +702,13 @@ pub mod ringside_zk_perps {
         // older than the freshness bound, the position may have been back in range unseen: restart the
         // clock instead of forfeiting. (Returns Ok: an error would revert the reset.)
         if price_slot.saturating_sub(a.oor_price_slot) > m.max_mark_age_slots {
-            a.out_of_range_since = 0;
-            a.oor_price_slot = 0;
+            a.reset_grace_clock();
+            return Ok(());
+        }
+        // ZKP-05: on an Authority market every mark posted during grace is in the ring. One inside the range means the position was back
+        // in range, and a ring that no longer reaches the clock's start cannot show otherwise: either way the clock resets (Ok, as above).
+        if m.price_source == PriceSource::Authority && ring_grace_verdict(&ctx.accounts.ext, a) != RingVerdict::AllOut {
+            a.reset_grace_clock();
             return Ok(());
         }
         // A close that was already pending when the position left range (it was requested before the clock started and before the range
@@ -555,6 +771,8 @@ pub mod ringside_zk_perps {
     pub fn settle(ctx: Context<Settle>, p: u64, proof: ZkProof) -> Result<()> {
         let m = &mut ctx.accounts.market;
         let a = &mut ctx.accounts.account;
+        // F-Z3: the cap comes first, so a payout above it is refused whatever the proof says.
+        require!(payout_within_cap(p, a.collateral, a.max_payout_mult), ZkError::PayoutAboveCap);
         let forfeited = a.status == Status::Forfeited;
         require!(a.status == Status::Closed || forfeited, ZkError::WrongStatus);
         let now = Clock::get()?.unix_timestamp;
@@ -734,10 +952,47 @@ pub struct InitMarket<'info> {
 }
 
 #[derive(Accounts)]
-pub struct AuthorityOnly<'info> {
+pub struct InitMarketExt<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump, has_one = authority @ ZkError::Unauthorized)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(init, payer = authority, space = 8 + ZkMarketExt::INIT_SPACE, seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
+    pub system_program: Program<'info, System>,
+}
+
+/// The authority, the market and its extension account: `set_mark`, `set_params` and the insurance sweep instructions.
+#[derive(Accounts)]
+pub struct AuthorityWithExt<'info> {
     pub authority: Signer<'info>,
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump, has_one = authority @ ZkError::Unauthorized)]
     pub market: Account<'info, ZkMarket>,
+    #[account(mut, has_one = market, seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
+}
+
+#[derive(Accounts)]
+pub struct RepayInsurance<'info> {
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(mut, has_one = market, seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
+}
+
+#[derive(Accounts)]
+pub struct WithdrawClaim<'info> {
+    pub owner: Signer<'info>,
+    #[account(seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, seeds = [ZK_CLAIM_SEED, market.key().as_ref(), owner.key().as_ref()], bump,
+        token::mint = market.usdc_mint, token::authority = market
+    )]
+    pub claim: Box<Account<'info, TokenAccount>>,
+    #[account(mut, token::mint = market.usdc_mint, token::authority = owner)]
+    pub dest: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
 }
 
 #[derive(Accounts)]
@@ -763,6 +1018,8 @@ pub struct LpWithdraw<'info> {
     pub authority: Signer<'info>,
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
     pub market: Account<'info, ZkMarket>,
+    #[account(mut, has_one = market, seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
     #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
     pub vault: Account<'info, TokenAccount>,
     #[account(mut, token::mint = market.usdc_mint)]
@@ -782,6 +1039,8 @@ pub struct RequestOpen<'info> {
         seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), owner.key().as_ref(), &account_id.to_le_bytes()], bump
     )]
     pub account: Box<Account<'info, ZkAccount>>,
+    #[account(mut, has_one = market, seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
     #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
     pub vault: Box<Account<'info, TokenAccount>>,
     #[account(mut, token::mint = market.usdc_mint, token::authority = owner)]
@@ -792,6 +1051,9 @@ pub struct RequestOpen<'info> {
 
 #[derive(Accounts)]
 pub struct FillOpen<'info> {
+    /// Anyone. Pays the rent of the owner's claim account if a refund has to create it.
+    #[account(mut)]
+    pub filler: Signer<'info>,
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
     pub market: Box<Account<'info, ZkMarket>>,
     #[account(
@@ -801,10 +1063,48 @@ pub struct FillOpen<'info> {
     pub account: Box<Account<'info, ZkAccount>>,
     #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
     pub vault: Box<Account<'info, TokenAccount>>,
-    /// CHECK: the owner's token account for refunds; fill_open checks its mint and owner only when it refunds.
+    /// The market's extension: the mark ring a fill price on an Authority market is read from (OC-07).
+    #[account(seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
+    #[account(address = market.usdc_mint)]
+    pub usdc_mint: Box<Account<'info, Mint>>,
+    /// CHECK: the owner's token account for refunds. It is read only to decide where a refund goes (it must be an initialised, unfrozen
+    /// token account of the market's mint owned by the account's owner), and never fails the fill.
     #[account(mut)]
     pub owner_usdc: UncheckedAccount<'info>,
+    /// CHECK: the owner's claim token account (`["zkclaim", market, owner]`), created by this instruction on the first refund it takes.
+    #[account(mut, seeds = [ZK_CLAIM_SEED, market.key().as_ref(), account.owner.as_ref()], bump)]
+    pub claim: UncheckedAccount<'info>,
     pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct ResolveStuckOpen<'info> {
+    /// The market authority. Pays the rent of the owner's claim account if the refund has to create it.
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(mut, has_one = authority @ ZkError::Unauthorized, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+    #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
+    pub vault: Box<Account<'info, TokenAccount>>,
+    #[account(seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
+    #[account(address = market.usdc_mint)]
+    pub usdc_mint: Box<Account<'info, Mint>>,
+    /// CHECK: the owner's token account; read only to decide where the refund goes, as in `fill_open`.
+    #[account(mut)]
+    pub owner_usdc: UncheckedAccount<'info>,
+    /// CHECK: the owner's claim token account (`["zkclaim", market, owner]`), created on demand.
+    #[account(mut, seeds = [ZK_CLAIM_SEED, market.key().as_ref(), account.owner.as_ref()], bump)]
+    pub claim: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
@@ -899,6 +1199,19 @@ pub struct MarkOutOfRange<'info> {
 }
 
 #[derive(Accounts)]
+pub struct ObserveInRange<'info> {
+    #[account(seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+    #[account(seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
+}
+
+#[derive(Accounts)]
 pub struct Forfeit<'info> {
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
     pub market: Box<Account<'info, ZkMarket>>,
@@ -909,6 +1222,9 @@ pub struct Forfeit<'info> {
     pub account: Box<Account<'info, ZkAccount>>,
     #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
     pub vault: Box<Account<'info, TokenAccount>>,
+    /// The market's extension: on an Authority market the mark ring `forfeit` checks the grace window against (ZKP-05).
+    #[account(seeds = [ZK_MARKET_EXT_SEED, market.key().as_ref()], bump = ext.bump)]
+    pub ext: Box<Account<'info, ZkMarketExt>>,
     /// The keeper's reward wallet (any token account of the market's mint except the vault itself, which
     /// would debit insurance without moving funds).
     #[account(mut, token::mint = market.usdc_mint, constraint = keeper_usdc.key() != vault.key() @ ZkError::KeeperIsVault)]
@@ -995,13 +1311,205 @@ fn do_refresh(
     a.lo = lo;
     a.hi = hi;
     a.range_expiry = clock.unix_timestamp.checked_add(a.range_lifetime_secs).ok_or(ZkError::Overflow)?;
-    a.out_of_range_since = 0;
-    a.oor_price_slot = 0;
+    a.reset_grace_clock();
     Ok(())
+}
+
+/// The legacy fill rule, kept for PerpsMarket markets only (ZKP-01 keeps new ones from being created): the current mark, if fresh and
+/// observed after the request. Returns (the fill price, whether a refund forfeits the open fee). After the window a usable price expires
+/// the request (fee to insurance); with no usable price the full tier comes back once the stale deadline passes.
+fn legacy_open_price(
+    m: &ZkMarket,
+    a: &ZkAccount,
+    rem: &[AccountInfo],
+    clock: &Clock,
+    earliest: u64,
+    window_end: u64,
+) -> Result<(Option<(u128, i64)>, bool)> {
+    let deadline = earliest.saturating_add(m.max_mark_age_slots.saturating_mul(4));
+    let mark = match fill_mark(m, rem, clock.slot, clock.unix_timestamp) {
+        Ok(mk) if mk.newer_than(a.request_slot, a.closed_ts) => Some(mk.q64),
+        Ok(_) => {
+            require!(clock.slot >= deadline, ZkError::PriceNotNewer);
+            None
+        }
+        // No usable price from the market's own source: the keeper retries until the deadline, then the full tier comes back. A wrong
+        // price account is never this case, so a caller cannot force the refund.
+        Err(e) if no_usable_price(&e, m, rem) => {
+            if clock.slot < deadline {
+                return Err(e);
+            }
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    match mark {
+        Some(_) if clock.slot > window_end => Ok((None, true)),
+        Some(q) => Ok((Some((q, 0)), false)),
+        None => Ok((None, false)),
+    }
 }
 
 fn emit_private_ok(market: Pubkey, m: &ZkMarket) {
     emit!(PrivateOk { market, open_accounts: m.open_accounts, private_ok: m.open_accounts >= m.min_private_positions });
+}
+
+/// ZKP-09: tops the reserve up from insurance when LP capital falls short of it (a no-op otherwise).
+fn top_up_reserve(m: &mut ZkMarket, ext: &mut ZkMarketExt) -> Result<()> {
+    let d = insurance::top_up(m, ext).ok_or(ZkError::Overflow)?;
+    if d > 0 {
+        emit!(InsuranceTopUp { market: ext.market, amount: d });
+    }
+    Ok(())
+}
+
+/// ZKP-09: repays lent insurance from LP capital above the reserve, then writes off what the LP can no longer repay.
+fn repay_lent_insurance(m: &mut ZkMarket, ext: &mut ZkMarketExt) {
+    insurance::repay(m, ext);
+    let written_off = insurance::write_off(m, ext);
+    if written_off > 0 {
+        emit!(InsuranceWrittenOff { market: ext.market, amount: written_off });
+    }
+}
+
+/// The accounts a refund moves money between.
+struct RefundAccounts<'info> {
+    market: AccountInfo<'info>,
+    vault: AccountInfo<'info>,
+    owner_usdc: AccountInfo<'info>,
+    claim: AccountInfo<'info>,
+    usdc_mint: AccountInfo<'info>,
+    payer: AccountInfo<'info>,
+    token_program: AccountInfo<'info>,
+    system_program: AccountInfo<'info>,
+}
+
+/// What a refund needs to know about the market and the owner.
+struct RefundTerms {
+    market_key: Pubkey,
+    market_id: [u8; 4],
+    market_bump: u8,
+    usdc_mint: Pubkey,
+    owner: Pubkey,
+    claim_bump: u8,
+}
+
+/// Whether `ai` is an initialised token account of `mint` owned by `owner` that is not frozen (so a transfer into it will land).
+fn usable_token_account(ai: &AccountInfo, mint: &Pubkey, owner: &Pubkey) -> bool {
+    if *ai.owner != token::ID {
+        return false;
+    }
+    let Ok(data) = ai.try_borrow_data() else { return false };
+    let Ok(t) = TokenAccount::try_deserialize(&mut &data[..]) else { return false };
+    t.mint == *mint && t.owner == *owner && t.state != anchor_spl::token::spl_token::state::AccountState::Frozen
+}
+
+/// ZKP-04: pays `amount` out of the vault to the owner's token account if it can take it, and otherwise to the owner's claim token
+/// account (`["zkclaim", market, owner]`, authority = the market PDA), which is created on demand with `payer` paying the rent and is
+/// never closed, but only when `owner_usdc` is the owner's associated token account (M4). Nothing here can fail for a reason the owner controls. The claim account is outside the vault, so the vault identity
+/// (`vault = lp + insurance + escrow`) is unchanged by where the refund lands.
+fn refund_to_owner_or_claim(a: &RefundAccounts, t: &RefundTerms, amount: u64) -> Result<()> {
+    if amount == 0 {
+        return Ok(());
+    }
+    let market_seeds: &[&[u8]] = &[ZK_MARKET_SEED, &t.market_id, &[t.market_bump]];
+    let to = if usable_token_account(&a.owner_usdc, &t.usdc_mint, &t.owner) {
+        a.owner_usdc.clone()
+    } else {
+        // M4: the claim account is the fallback only for the owner's associated token account. Any other unusable account is refused,
+        // so the caller cannot steer a refund away from an owner whose token account works.
+        require_keys_eq!(
+            a.owner_usdc.key(),
+            anchor_spl::associated_token::get_associated_token_address(&t.owner, &t.usdc_mint),
+            ZkError::RefundAccountNotOwners
+        );
+        if *a.claim.owner != token::ID {
+            let claim_seeds: &[&[u8]] = &[ZK_CLAIM_SEED, t.market_key.as_ref(), t.owner.as_ref(), &[t.claim_bump]];
+            let space = TokenAccount::LEN;
+            let rent = Rent::get()?.minimum_balance(space);
+            // Someone may have sent lamports to the address already, which would make `create_account` fail: top up, allocate and assign.
+            if a.claim.lamports() < rent {
+                anchor_lang::system_program::transfer(
+                    CpiContext::new(
+                        a.system_program.clone(),
+                        anchor_lang::system_program::Transfer { from: a.payer.clone(), to: a.claim.clone() },
+                    ),
+                    rent - a.claim.lamports(),
+                )?;
+            }
+            anchor_lang::system_program::allocate(
+                CpiContext::new_with_signer(
+                    a.system_program.clone(),
+                    anchor_lang::system_program::Allocate { account_to_allocate: a.claim.clone() },
+                    &[claim_seeds],
+                ),
+                space as u64,
+            )?;
+            anchor_lang::system_program::assign(
+                CpiContext::new_with_signer(
+                    a.system_program.clone(),
+                    anchor_lang::system_program::Assign { account_to_assign: a.claim.clone() },
+                    &[claim_seeds],
+                ),
+                &token::ID,
+            )?;
+            token::initialize_account3(CpiContext::new(
+                a.token_program.clone(),
+                token::InitializeAccount3 { account: a.claim.clone(), mint: a.usdc_mint.clone(), authority: a.market.clone() },
+            ))?;
+        }
+        a.claim.clone()
+    };
+    token::transfer(
+        CpiContext::new_with_signer(
+            a.token_program.clone(),
+            Transfer { from: a.vault.clone(), to, authority: a.market.clone() },
+            &[market_seeds],
+        ),
+        amount,
+    )
+}
+
+/// How a pending open ended (OC-07).
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpenOutcome {
+    Open,
+    /// Opened at the fill price after the window, with its close requested in the same instruction.
+    LateOpen,
+    Refund,
+}
+
+/// Emitted when a pending open ends (`fill_open`, `resolve_stuck_open`). `entry_q64` is 0 for a refund.
+#[event]
+pub struct OpenResolved {
+    pub account: Pubkey,
+    pub outcome: OpenOutcome,
+    pub entry_q64: u128,
+}
+
+#[event]
+pub struct InsuranceTopUp {
+    pub market: Pubkey,
+    pub amount: u64,
+}
+
+#[event]
+pub struct InsuranceWrittenOff {
+    pub market: Pubkey,
+    pub amount: u64,
+}
+
+#[event]
+pub struct InsuranceSweepProposed {
+    pub market: Pubkey,
+    pub amount: u64,
+    pub eta: i64,
+}
+
+#[event]
+pub struct InsuranceSwept {
+    pub market: Pubkey,
+    pub amount: u64,
 }
 
 #[event]

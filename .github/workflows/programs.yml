@@ -99,6 +99,13 @@ jobs:
             echo "::error::A program function overflows the 4 KB SBF stack frame"
             exit 1
           fi
+      # M5: the devnet build of the zk program under program-test: compute units of the heaviest paths against the client's budgets,
+      # and any run-time SBF stack overflow. (Ignored in the native test job; it needs this build.)
+      - name: zk program SBF compute-unit checks
+        run: |
+          rustup default stable
+          SBF_OUT_DIR="$GITHUB_WORKSPACE/target/deploy" cargo test --test zk_sbf -- --ignored --nocapture
+        working-directory: tests
       # Always saved, so the IDLs can be taken from CI when no local machine can
       # run Anchor's IDL step (it needs a nightly toolchain).
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

@@ -29,6 +29,10 @@ export interface ChainAccount {
   forfeitPenaltyBps: number;
   claimWindowSecs: number;
   settleWindowSecs: number;
+  /** The request's slot (open or close request; a late open sets it to the fill's slot). */
+  requestSlot?: bigint;
+  /** The range lifetime the position opened under (0 before its fill). */
+  rangeLifetimeSecs?: number;
 }
 export interface MemoPlain { side: number; N: bigint; tierIndex: number; widthBps: number }
 /** `memo` is null when this sign-in's key cannot open it (another sign-in's position). */
@@ -53,6 +57,11 @@ export interface MarketView {
   forfeitPenaltyBps: number;
   closeFee: bigint;
   rangeLifetimeSecs: number;
+  /** Slots after a request before it can be filled. */
+  fillDelaySlots?: number;
+  openWindowSlots?: number;
+  /** The market's price source ("authority", "pyth" or "perpsMarket"). */
+  priceKind?: string;
   /** Funding rate ceiling per hour: with the range lifetime it fixes the proofs' funding headroom Fmax. */
   maxRatePerHour: bigint;
   /** Positions open in this market now, and the count the market calls private enough (the privacy meter). Unset on an older read. */
@@ -126,6 +135,10 @@ export interface State {
   form: Form;
   busy: string | null;
   error: string | null;
+  /** ZKP-04: refunds waiting in this wallet's claim account, by market id (only markets read so far; 0 or absent = none). */
+  claims?: Record<number, bigint>;
+  /** Pending opens the page found it cannot fill (a final program answer): it does not offer to fill them again. */
+  selfFillFinal?: string[];
 }
 
 export type Event =
@@ -148,6 +161,8 @@ export type Event =
   | { type: "busy"; label: string }
   | { type: "idle" }
   | { type: "error"; message: string }
+  | { type: "claims"; claims: Record<number, bigint> }
+  | { type: "self-fill-final"; account: string }
   | { type: "disconnect" };
 
 export function initialState(cfg: { ok: boolean; missing?: string[]; markets?: MarketEntry[] }): State {
@@ -279,6 +294,8 @@ export function reduce(s: State, e: Event): State {
     case "busy": return { ...s, busy: e.label, error: null, confirm: null };
     case "idle": return { ...s, busy: null };
     case "error": return { ...s, busy: null, error: e.message };
+    case "claims": return { ...s, claims: e.claims };
+    case "self-fill-final": return { ...s, selfFillFinal: [...new Set([...(s.selfFillFinal ?? []), e.account])] };
     case "disconnect": return { ...initialState({ ok: true, markets: s.markets }), marketId: s.marketId, views: s.views, form: s.form, market: s.market, slot: s.slot, now: s.now };
   }
 }
@@ -335,6 +352,8 @@ export function lateClaim(c: Pick<ChainAccount, "status" | "closeFee" | "collate
 export interface PositionView {
   position: Position;
   statusLabelKey: Status;
+  /** OC-07 late path: opened after its window at its fill price, with the close requested at once ("closing at the next price"). */
+  lateOpen: boolean;
   mark: bigint;
   bar: { markPct: number; outside: boolean };
   refreshDue: boolean;
@@ -365,6 +384,7 @@ export function positionView(s: State, p: Position): PositionView {
   return {
     position: p,
     statusLabelKey: c.status,
+    lateOpen: isLateOpen(c, view),
     mark,
     bar: rangeBar(c.lo, mark, c.hi),
     refreshDue,
@@ -383,4 +403,58 @@ export function positionView(s: State, p: Position): PositionView {
 function payoutFor(p: Position, M: bigint, index: bigint, c: ChainAccount): bigint | null {
   if (c.entryQ64 === 0n || M === 0n) return null;
   return payout({ side: p.side, N: p.N, C: c.collateral, E: c.entryQ64, M, Iclose: index, Isnap: c.fundingSnapshot, maxPayoutMult: BigInt(c.maxPayoutMult) });
+}
+
+// ---- OC-07 self-fill, ZKP-04 claim row -------------------------------------------------------------------------------------------
+
+/** The page offers to fill its owner's pending open this many slots after the earliest fill slot if nobody has (filltarget.ts SELF_FILL_AFTER_SLOTS). */
+export const SELF_FILL_AFTER_SLOTS = 30n;
+/** Slots past the open window after which only the market authority can end a request (program STUCK_OPEN_SLOTS). */
+export const STUCK_OPEN_SLOTS = 216_000n;
+
+/** Still PendingOpen at `request_slot + fill_delay + 30` or later. */
+export function selfFillDue(c: ChainAccount, view: Pick<MarketView, "fillDelaySlots"> | null | undefined, slot: bigint): boolean {
+  if (c.status !== "pendingOpen" || c.requestSlot === undefined || view?.fillDelaySlots === undefined) return false;
+  return slot >= c.requestSlot + BigInt(view.fillDelaySlots) + SELF_FILL_AFTER_SLOTS;
+}
+
+/**
+ * Whether the page shows "Fill it now" for a pending open. The wallet is only ever asked after that click, and only after a simulation passed.
+ * Offered when the request is due and still pending, on an Authority-priced market (a Pyth fill needs the historical update posted first,
+ * which the page cannot do yet; the keeper does), not yet in the authority's stuck range, and not already answered with a final error.
+ */
+export function selfFillOffer(s: State, p: { account: string; marketId: number; chain: ChainAccount }): boolean {
+  const view = s.views[p.marketId] ?? (p.marketId === s.marketId ? s.market : null);
+  if (!view || view.priceKind !== "authority" || !selfFillDue(p.chain, view, s.slot)) return false;
+  if ((s.selfFillFinal ?? []).includes(p.account)) return false;
+  if (view.openWindowSlots === undefined || p.chain.requestSlot === undefined) return false;
+  const end = p.chain.requestSlot + BigInt(view.fillDelaySlots ?? 0) + BigInt(view.openWindowSlots);
+  return s.slot <= end + STUCK_OPEN_SLOTS;
+}
+
+/** The owner's pending opens the page offers to fill now. */
+export function selfFillTargets(s: State): { account: string; marketId: number }[] {
+  return s.positions.filter((p) => selfFillOffer(s, p)).map((p) => ({ account: p.account, marketId: p.marketId }));
+}
+
+/** Program errors after which the page stops offering a fill: the request can only be ended by someone else (or is already ended). */
+export const SELF_FILL_FINAL_ERRORS = ["MarkHistoryWrapped", "NotFillTarget", "WrongStatus"] as const;
+
+/**
+ * A late open (OC-07): PendingClose whose close was requested by the fill itself, so its range expiry is exactly the position's own range
+ * lifetime after the close request. (An ordinary close requested in the same second as the fill or a refresh looks the same; the page cannot
+ * tell those apart, and the label only explains why the position is closing.)
+ */
+export function isLateOpen(c: ChainAccount, view: Pick<MarketView, "rangeLifetimeSecs"> | null | undefined): boolean {
+  if (c.status !== "pendingClose") return false;
+  const lifetime = c.rangeLifetimeSecs || view?.rangeLifetimeSecs;
+  return lifetime !== undefined && lifetime > 0 && c.rangeExpiry - c.closedTs === lifetime;
+}
+
+/** "Refund waiting" rows: markets where this wallet's claim account holds a balance. */
+export function claimRows(s: State): { marketId: number; coin: string; amount: bigint }[] {
+  return Object.entries(s.claims ?? {})
+    .filter(([, v]) => v > 0n)
+    .map(([id, amount]) => ({ marketId: Number(id), coin: s.markets.find((m) => m.id === Number(id))?.coin ?? `#${id}`, amount }))
+    .sort((a, b) => a.marketId - b.marketId);
 }

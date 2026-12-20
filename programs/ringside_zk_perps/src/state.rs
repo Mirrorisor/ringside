@@ -15,6 +15,10 @@ pub const MAX_MARK_MOVE_BPS_PER_SLOT: u128 = 100;
 pub const MAX_MARK_MOVE_BPS: u128 = 2_000;
 pub const AMOUNT_BITS: u32 = 48;
 pub const INDEX_BITS: u32 = 80;
+/// The largest funding index value: the circuits range-check indices below 2^80.
+pub const INDEX_MAX: u128 = (1u128 << INDEX_BITS) - 1;
+/// F-Z4: `validate_params` bounds `max_rate_per_hour` so the index cannot reach `INDEX_MAX` within 50 years (50 x 365.25 d).
+pub const FUNDING_HORIZON_SECS: i64 = 1_577_880_000;
 pub const BPS_BITS: u32 = 14;
 pub const MAX_LEV_LIMIT: u16 = 100;
 
@@ -64,6 +68,12 @@ pub struct MarketParams {
 }
 
 pub const ZK_ACCOUNT_SEED: &[u8] = b"zkacct";
+/// `["zkmktext", market]`: the market's extension account (mark history, insurance bookkeeping).
+pub const ZK_MARKET_EXT_SEED: &[u8] = b"zkmktext";
+/// `["zkclaim", market, owner]`: the owner's claim token account for refunds their own token account could not take (ZKP-04).
+pub const ZK_CLAIM_SEED: &[u8] = b"zkclaim";
+/// How many authority marks `ZkMarketExt` keeps: the last 64 distinct postings, in slot order.
+pub const MARK_RING_LEN: usize = 64;
 
 pub const ZK_REFRESHER_SEED: &[u8] = b"zkrefresher";
 
@@ -149,6 +159,55 @@ pub struct ZkAccount {
     /// the unix time of the request instead: a Pyth price must have been published after it to fill.
     pub closed_ts: i64,
     pub bump: u8,
+}
+
+/// One authority mark posting in `ZkMarketExt::marks`.
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug, Default, InitSpace)]
+pub struct MarkEntry {
+    pub slot: u64,
+    pub q64: u128,
+}
+
+/// Per-market extension (`["zkmktext", market]`), created by `init_market_ext`. A separate account because `ZkMarket`
+/// has no spare bytes and is live on devnet at its current size. 8 + 1672 bytes.
+#[account]
+#[derive(InitSpace)]
+pub struct ZkMarketExt {
+    pub market: Pubkey,
+    /// The slot `init_market_ext` ran: the mark ring is complete from this slot on.
+    pub init_slot: u64,
+    /// Insurance currently moved into `lp_capital` to back the payout reserve (ZKP-09). Repaid ahead of LP withdrawals.
+    pub ins_lent: u64,
+    /// The pending insurance sweep (0 = none) and the time it may run.
+    pub sweep_amount: u64,
+    pub sweep_eta: i64,
+    /// Marks appended since init; entry `i` lives at `marks[i % MARK_RING_LEN]`.
+    pub mark_seq: u64,
+    pub marks: [MarkEntry; MARK_RING_LEN],
+    pub bump: u8,
+    /// The keeper reward when the pending sweep was proposed; its floor counts at least this reward (M3). 0 on extensions created
+    /// before this field (taken from `_reserved`, which was zero).
+    pub sweep_floor_reward: u64,
+    /// Zeroed; room for later fields without a resize.
+    pub _reserved: [u8; 55],
+}
+
+impl ZkMarketExt {
+    /// The most recent ring entry, if any.
+    pub fn last_mark(&self) -> Option<MarkEntry> {
+        (self.mark_seq > 0).then(|| self.marks[((self.mark_seq - 1) % MARK_RING_LEN as u64) as usize])
+    }
+
+    /// Appends a mark posted at `slot` if it is a new posting (a later slot than the last entry, or the ring is empty).
+    /// Returns whether it appended. OC-04 allows only an unchanged mark in the same slot, which appends nothing.
+    pub fn push_mark(&mut self, slot: u64, q64: u128) -> bool {
+        if self.last_mark().is_some_and(|e| slot <= e.slot) {
+            return false;
+        }
+        self.marks[(self.mark_seq % MARK_RING_LEN as u64) as usize] = MarkEntry { slot, q64 };
+        self.mark_seq = self.mark_seq.saturating_add(1);
+        true
+    }
 }
 
 #[account]
@@ -326,12 +385,37 @@ pub enum ZkError {
     SpotOutsideBand,
     #[msg("the launch anchor is stale or not rolled to the current window: crank the perps market in the same transaction before asking to close")]
     StaleAnchor,
+    #[msg("the proven payout is above the account's collateral times its payout multiple")]
+    PayoutAboveCap,
+    #[msg("the funding index is too close to its limit for a new position")]
+    FundingNearLimit,
+    #[msg("an insurance sweep is already pending")]
+    SweepPending,
+    #[msg("no insurance sweep is ready (none pending, delay not over, or insurance is backing the reserve)")]
+    SweepNotReady,
+    #[msg("nothing to sweep: insurance is at or below its floor")]
+    SweepAboveCap,
+    #[msg("the claim balance is zero")]
+    NothingToClaim,
+    #[msg("this price update is not the request's fill price (the first update after the request)")]
+    NotFillTarget,
+    #[msg("the request's fill price is no longer in the market's mark history")]
+    MarkHistoryWrapped,
+    #[msg("the open request is not stuck long enough for the authority to refund it")]
+    OpenNotStuck,
+    #[msg("the price given does not show the position back in range after its clock started")]
+    NotInRange,
+    #[msg("the pending insurance sweep was not executed in time and has expired")]
+    SweepExpired,
+    #[msg("a refund goes to the owner's token account, or to their claim account only when their associated token account cannot take it")]
+    RefundAccountNotOwners,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
 /// instruction that reads the index calls this first, so no proof or settlement uses a stale one.
 /// Sub-unit remainders are kept by not moving the clock on a zero step, except at rate 0 (nothing to keep,
-/// and a later rate change must not apply retroactively).
+/// and a later rate change must not apply retroactively). F-Z4: the index saturates at `INDEX_MAX` and this never errors on size, so a
+/// misconfigured market under-charges funding from then on instead of freezing every instruction that accrues.
 pub fn accrue_funding(m: &mut ZkMarket, now: i64) -> Result<()> {
     let dt = now.saturating_sub(m.last_funding_ts);
     if dt <= 0 {
@@ -342,14 +426,12 @@ pub fn accrue_funding(m: &mut ZkMarket, now: i64) -> Result<()> {
         m.last_funding_ts = now;
         return Ok(());
     }
-    let delta = rate.checked_mul(dt as u128).ok_or(ZkError::Overflow)? / 3600;
-    if delta == 0 {
-        return Ok(());
+    let delta = rate.saturating_mul(dt as u128) / 3600;
+    let next = m.funding_index.saturating_add(delta).min(INDEX_MAX);
+    if delta > 0 || next == INDEX_MAX {
+        m.funding_index = next;
+        m.last_funding_ts = now;
     }
-    let next = m.funding_index.checked_add(delta).ok_or(ZkError::FundingOverflow)?;
-    require!(next < (1u128 << INDEX_BITS), ZkError::FundingOverflow);
-    m.funding_index = next;
-    m.last_funding_ts = now;
     Ok(())
 }
 
@@ -377,6 +459,11 @@ pub fn reserve(m: &ZkMarket) -> u128 {
     m.liable_payout_total
 }
 
+/// F-Z3: whether a proven payout `p` stays within `collateral * max_payout_mult` (the account's own snapshot).
+pub fn payout_within_cap(p: u64, collateral: u64, max_payout_mult: u16) -> bool {
+    (p as u128) <= (collateral as u128) * (max_payout_mult as u128)
+}
+
 impl ZkAccount {
     /// What this account can at most be paid: its tier (collateral plus open fee) times its own cap multiple.
     pub fn max_liability(&self) -> u128 {
@@ -389,20 +476,36 @@ impl ZkAccount {
         mark < self.lo || mark > self.hi || now > self.range_expiry
     }
 
-    // One observation of the mark against the range: the grace clock's only writer (`mark_out_of_range` and `request_close` both call it).
+    // One observation of the mark against the range: the grace clock's only starter (`mark_out_of_range` and `request_close` both call it).
     // Out of range starts the clock, or restarts it after a gap in observation (the position may have been back in range unseen); back
-    // in range and unexpired resets it. Slot 0 means "in range", so a started clock never stores 0.
-    pub fn observe_range(&mut self, mark: u128, price_slot: u64, max_mark_age_slots: u64, slot: u64, now: i64) {
+    // in range and unexpired resets it. Slot 0 means "in range", so a started clock never stores 0. ZKP-05: starting or restarting the
+    // clock also records `src_time` (the price's source time: Pyth publish time, otherwise the validator time) in `close_index`, which
+    // holds oor_since_src while Open or PendingClose (0 = not running, or a clock started before this release). A clock started by expiry
+    // records no earlier than `range_expiry`, so a price from before the expiry is never in-range evidence for it.
+    pub fn observe_range(&mut self, mark: u128, price_slot: u64, max_mark_age_slots: u64, slot: u64, now: i64, src_time: i64) {
         if self.out_of_range(mark, now) {
             let gap = price_slot.saturating_sub(self.oor_price_slot) > max_mark_age_slots;
             if self.out_of_range_since == 0 || gap {
                 self.out_of_range_since = slot.max(1);
+                let src = if now > self.range_expiry { src_time.max(self.range_expiry) } else { src_time };
+                self.close_index = src.max(1) as u128;
             }
             self.oor_price_slot = price_slot;
         } else {
-            self.out_of_range_since = 0;
-            self.oor_price_slot = 0;
+            self.reset_grace_clock();
         }
+    }
+
+    /// Stops the grace clock (in range again, a gap, or in-range evidence): all three of its fields go to 0.
+    pub fn reset_grace_clock(&mut self) {
+        self.out_of_range_since = 0;
+        self.oor_price_slot = 0;
+        self.close_index = 0;
+    }
+
+    /// ZKP-05: the source time of the observation that started the running grace clock (`close_index` while Open or PendingClose).
+    pub fn oor_since_src(&self) -> i64 {
+        self.close_index.min(i64::MAX as u128) as i64
     }
 
     /// The tier this account escrowed (collateral plus open fee).
@@ -553,6 +656,160 @@ pub fn fill_mark(market: &ZkMarket, rem: &[AccountInfo], slot: u64, now: i64) ->
     Ok(mk)
 }
 
+/// OC-07: a Pyth fill price must be published within this many seconds of the request time (Pyth publishes about every 0.4 s, so a
+/// longer gap means the feed halted). The first update after the request published later than this is a full refund.
+pub const PYTH_TARGET_MAX_SECS: i64 = 60;
+/// OC-07: slots after the open window before the authority may refund a pending open whose fill price can no longer be shown on chain
+/// (`resolve_stuck_open`; about one day).
+pub const STUCK_OPEN_SLOTS: u64 = 216_000;
+
+/// A Full-verified Pyth PriceUpdateV2 as stored, with no age or confidence check (`parse_pyth_update`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PythUpdate {
+    pub price: i64,
+    pub conf: u64,
+    pub exponent: i32,
+    pub publish_time: i64,
+    pub prev_publish_time: i64,
+}
+
+impl PythUpdate {
+    /// The price as Q64 if it is usable: positive, confidence within 2% (`pyth::MAX_CONF_BPS`), and representable below 2^96.
+    pub fn usable_q64(&self) -> Option<u128> {
+        if self.price <= 0 || (self.conf as u128) * 10_000 > (self.price as u128) * pyth::MAX_CONF_BPS {
+            return None;
+        }
+        pyth_q64(self.price, self.exponent)
+    }
+}
+
+/// Parses a PriceUpdateV2 for `feed_id` held by `ai`: any account owned by the Pyth receiver (the pinned shard-0 account, or one a
+/// caller posted a historical update to). Requires the discriminator, Full verification and the feed id; no age check.
+/// Layout as in `pyth::read_price`; `prev_publish_time` is at offset 41 + 60.
+pub fn parse_pyth_update(ai: &AccountInfo, feed_id: &[u8; 32]) -> Result<PythUpdate> {
+    require_keys_eq!(*ai.owner, pyth::RECEIVER, ZkError::BadPriceAccount);
+    let data = ai.try_borrow_data()?;
+    require!(data.len() >= pyth::PRICE_UPDATE_V2_MIN_LEN && data[..8] == pyth::PRICE_UPDATE_V2_DISC, ZkError::BadPriceAccount);
+    require!(data[40] == 1, ZkError::BadPriceAccount);
+    let o = 41;
+    require!(data[o..o + 32] == feed_id[..], ZkError::BadPriceAccount);
+    let u8s = |a: usize| -> [u8; 8] { data[a..a + 8].try_into().unwrap() };
+    Ok(PythUpdate {
+        price: i64::from_le_bytes(u8s(o + 32)),
+        conf: u64::from_le_bytes(u8s(o + 40)),
+        exponent: i32::from_le_bytes(data[o + 48..o + 52].try_into().unwrap()),
+        publish_time: i64::from_le_bytes(u8s(o + 52)),
+        prev_publish_time: i64::from_le_bytes(u8s(o + 60)),
+    })
+}
+
+/// The time a Pyth fill price must be published after (ZKP-06): the later of the publish time the request read (P0, kept in
+/// `close_mark_q64` while pending; 0 if unknown) and the validator time of the request (`closed_ts` while pending).
+pub fn request_time(a: &ZkAccount) -> i64 {
+    (a.close_mark_q64.min(i64::MAX as u128) as i64).max(a.closed_ts)
+}
+
+/// What a pending open resolves to (OC-07): open at the fill price, or a full refund.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenTarget {
+    /// The fill price (Q64) and its source time (Pyth publish time; 0 for Authority).
+    Price(u128, i64),
+    Refund,
+}
+
+/// Authority: the fill price is the first mark-ring entry with `slot > request_slot`. See `resolve_open_target`.
+pub fn authority_open_target(ext: &ZkMarketExt, request_slot: u64, window_end: u64, slot: u64) -> Result<OpenTarget> {
+    // Legacy: the ring may lack the postings between the request and the extension's creation, and a refund-only outcome is no option.
+    if request_slot < ext.init_slot {
+        return Ok(OpenTarget::Refund);
+    }
+    let len = MARK_RING_LEN as u64;
+    let first = ext.mark_seq - ext.mark_seq.min(len);
+    if ext.mark_seq > len && ext.marks[(first % len) as usize].slot > request_slot {
+        return err!(ZkError::MarkHistoryWrapped);
+    }
+    let found = (first..ext.mark_seq).map(|i| ext.marks[(i % len) as usize]).find(|e| e.slot > request_slot);
+    match found {
+        Some(e) if e.slot <= window_end => Ok(OpenTarget::Price(e.q64, 0)),
+        Some(_) => Ok(OpenTarget::Refund),
+        None if slot > window_end => Ok(OpenTarget::Refund),
+        None => err!(ZkError::PriceNotNewer),
+    }
+}
+
+/// What the mark ring says about a running grace clock on an Authority market (ZKP-05).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingVerdict {
+    /// Every mark posted since the clock started was out of range.
+    AllOut,
+    /// A mark posted since the clock started was inside the range: the position was back in range during grace.
+    InRange,
+    /// The ring no longer reaches back to the clock's start (it wrapped, or the clock started before the ring existed).
+    NotCovered,
+}
+
+/// ZKP-05: checks every ring entry posted at or after `a.out_of_range_since`. An entry counts as in range when its price is inside
+/// `[lo, hi]`, unless the clock was started by expiry (`oor_since_src > range_expiry`), when every later entry counts as out.
+pub fn ring_grace_verdict(ext: &ZkMarketExt, a: &ZkAccount) -> RingVerdict {
+    let since = a.out_of_range_since;
+    let len = MARK_RING_LEN as u64;
+    let first = ext.mark_seq - ext.mark_seq.min(len);
+    if since < ext.init_slot || (ext.mark_seq > len && ext.marks[(first % len) as usize].slot > since) {
+        return RingVerdict::NotCovered;
+    }
+    if a.oor_since_src() > a.range_expiry {
+        return RingVerdict::AllOut;
+    }
+    let back_in = (first..ext.mark_seq)
+        .map(|i| ext.marks[(i % len) as usize])
+        .any(|e| e.slot >= since && a.lo <= e.q64 && e.q64 <= a.hi);
+    if back_in {
+        RingVerdict::InRange
+    } else {
+        RingVerdict::AllOut
+    }
+}
+
+/// Pyth: the fill price is the unique update `u` of the feed with `u.prev_publish_time <= t_req < u.publish_time`, read from any
+/// receiver account (`pinned`: it is the feed's shard-0 account). See `resolve_open_target`.
+pub fn pyth_open_target(u: &PythUpdate, pinned: bool, t_req: i64, stale_deadline_passed: bool) -> Result<OpenTarget> {
+    if u.prev_publish_time <= t_req && t_req < u.publish_time {
+        if u.publish_time > t_req.saturating_add(PYTH_TARGET_MAX_SECS) {
+            return Ok(OpenTarget::Refund);
+        }
+        return Ok(match u.usable_q64() {
+            Some(q) => OpenTarget::Price(q, u.publish_time),
+            None => OpenTarget::Refund,
+        });
+    }
+    if u.publish_time <= t_req {
+        // The feed has not moved since the request: wait, until the stale deadline shows the source dead.
+        if pinned && stale_deadline_passed {
+            return Ok(OpenTarget::Refund);
+        }
+        return err!(ZkError::PriceNotNewer);
+    }
+    err!(ZkError::NotFillTarget)
+}
+
+/// OC-07: the deterministic outcome of a pending open, the same for every caller and every slot `>= earliest`. Authority markets read
+/// the mark ring; Pyth markets read the update in `rem[0]`. PerpsMarket markets keep the legacy rule (the caller handles them).
+pub fn resolve_open_target(m: &ZkMarket, ext: &ZkMarketExt, a: &ZkAccount, rem: &[AccountInfo], slot: u64) -> Result<OpenTarget> {
+    let earliest = a.request_slot.saturating_add(m.fill_delay_slots);
+    let window_end = earliest.saturating_add(m.open_window_slots);
+    match m.price_source {
+        PriceSource::Authority => authority_open_target(ext, a.request_slot, window_end, slot),
+        PriceSource::Pyth(feed_id) => {
+            let ai = rem.first().ok_or(ZkError::BadPriceAccount)?;
+            let u = parse_pyth_update(ai, &feed_id)?;
+            let pinned = ai.key() == pyth::feed_account(0, &feed_id);
+            let deadline = earliest.saturating_add(m.max_mark_age_slots.saturating_mul(4));
+            pyth_open_target(&u, pinned, request_time(a), slot >= deadline)
+        }
+        PriceSource::PerpsMarket(_) => err!(ZkError::PriceSourceDisabled),
+    }
+}
+
 /// Whether `price` sits inside the market's band around `anchor`: `[anchor*(1e4-b)/1e4, anchor*(1e4+b)/1e4]`, floored as `band_near`
 /// computes a band. Both prices are `< 2^96` here, so the products fit u128.
 pub fn within_band(band_bps: u16, anchor: u128, price: u128) -> bool {
@@ -676,6 +933,11 @@ pub fn validate_params(p: &MarketParams) -> Result<()> {
     // The refresh proof budgets lifetime + slack; both stay inside the circuit's index width.
     let g = p.max_rate_per_hour.checked_mul(p.refresh_slack_secs as u128).ok_or(ZkError::BadParams)? / 3600;
     require!(f.checked_add(g).ok_or(ZkError::BadParams)? < (1u128 << INDEX_BITS), ZkError::BadParams);
+    // F-Z4: the index (cumulative, never reset) cannot reach its limit within the funding horizon.
+    require!(
+        p.max_rate_per_hour.checked_mul(FUNDING_HORIZON_SECS as u128).ok_or(ZkError::BadParams)? / 3600 <= INDEX_MAX,
+        ZkError::BadParams
+    );
     Ok(())
 }
 
@@ -1186,6 +1448,125 @@ mod tests {
         assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), bad, "graduated market without its pool");
     }
 
+    /// The live devnet `ZkMarket` (`zk-devnet-deploy-v6`) is 8 + 385 bytes with no spare field; this release adds none.
+    #[test]
+    fn zk_market_layout_is_pinned_to_the_live_devnet_size() {
+        assert_eq!(ZkMarket::INIT_SPACE, 385);
+    }
+
+    /// Likewise `ZkAccount` (8 + 427): bytes after it are claimed by the sessions opener tail, so it must not grow.
+    #[test]
+    fn zk_account_layout_is_pinned_to_the_live_devnet_size() {
+        assert_eq!(ZkAccount::INIT_SPACE, 427);
+    }
+
+    #[test]
+    fn zk_market_ext_layout() {
+        assert_eq!(MarkEntry::INIT_SPACE, 24);
+        // market 32 + init_slot 8 + ins_lent 8 + sweep_amount 8 + sweep_eta 8 + mark_seq 8 + 64 x 24 + bump 1 + reserved 63
+        assert_eq!(ZkMarketExt::INIT_SPACE, 32 + 8 + 8 + 8 + 8 + 8 + MARK_RING_LEN * 24 + 1 + 8 + 55);
+        assert_eq!(ZkMarketExt::INIT_SPACE, 1672);
+    }
+
+    fn ext() -> ZkMarketExt {
+        ZkMarketExt::try_deserialize(&mut &{
+            let mut d = ZkMarketExt::DISCRIMINATOR.to_vec();
+            d.extend(vec![0u8; ZkMarketExt::INIT_SPACE]);
+            d
+        }[..])
+        .unwrap_or_else(|_| panic!("zeroed ext"))
+    }
+
+    #[test]
+    fn mark_ring_appends_one_entry_per_slot_and_wraps() {
+        let mut e = ext();
+        assert_eq!(e.last_mark(), None);
+        assert!(e.push_mark(10, 100), "the first posting always appends");
+        assert!(!e.push_mark(10, 100), "same slot: nothing");
+        assert!(!e.push_mark(9, 100), "an earlier slot never appends");
+        assert!(e.push_mark(11, 100), "an unchanged mark in a later slot is a posting");
+        assert_eq!((e.mark_seq, e.last_mark()), (2, Some(MarkEntry { slot: 11, q64: 100 })));
+        // Entry i lives at i % 64; after 70 postings the first 6 are overwritten.
+        let mut e = ext();
+        for i in 0..70u64 {
+            assert!(e.push_mark(1 + i, 1000 + i as u128));
+        }
+        assert_eq!(e.mark_seq, 70);
+        assert_eq!(e.marks[0], MarkEntry { slot: 65, q64: 1064 });
+        assert_eq!(e.marks[5], MarkEntry { slot: 70, q64: 1069 });
+        assert_eq!(e.marks[6], MarkEntry { slot: 7, q64: 1006 });
+        assert_eq!(e.last_mark(), Some(MarkEntry { slot: 70, q64: 1069 }));
+    }
+
+    #[test]
+    fn payout_cap_is_collateral_times_mult() {
+        let (c, mult) = (999_000_000u64, 10u16);
+        let cap = (c as u128 * mult as u128) as u64;
+        assert!(payout_within_cap(cap, c, mult));
+        assert!(payout_within_cap(0, c, mult));
+        assert!(!payout_within_cap(cap + 1, c, mult));
+        // The widest operands do not overflow: C = 2^48 - 1, M = u16::MAX.
+        let c = (1u64 << AMOUNT_BITS) - 1;
+        let cap = c as u128 * u16::MAX as u128;
+        assert!(cap > u64::MAX as u128 / 4 && cap < u64::MAX as u128);
+        assert!(payout_within_cap(cap as u64, c, u16::MAX));
+        assert!(!payout_within_cap(cap as u64 + 1, c, u16::MAX));
+        assert!(!payout_within_cap(u64::MAX, c, u16::MAX));
+        // Zero collateral or multiple: nothing above 0 is payable.
+        assert!(!payout_within_cap(1, 0, 10));
+        assert!(!payout_within_cap(1, 1, 0));
+    }
+
+    #[test]
+    fn validate_params_bounds_rate_by_fifty_years() {
+        let mut p = crate::testing::test_params();
+        let limit = INDEX_MAX * 3600 / FUNDING_HORIZON_SECS as u128;
+        p.max_rate_per_hour = limit;
+        validate_params(&p).unwrap();
+        p.max_rate_per_hour = limit + 1;
+        assert_eq!(validate_params(&p).unwrap_err(), error!(ZkError::BadParams));
+        // The rate the audit showed being accepted (it only bounded one lifetime).
+        p.max_rate_per_hour = INDEX_MAX * 3600 / 86_520 - 1;
+        assert_eq!(validate_params(&p).unwrap_err(), error!(ZkError::BadParams));
+        // Multiplication overflow is a BadParams, not a panic.
+        p.max_rate_per_hour = u128::MAX;
+        assert_eq!(validate_params(&p).unwrap_err(), error!(ZkError::BadParams));
+        // Pilot values stay far inside the bound.
+        p.max_rate_per_hour = 100_000_000;
+        validate_params(&p).unwrap();
+    }
+
+    #[test]
+    fn accrue_funding_saturates_at_the_index_limit() {
+        let mut m = market(PriceSource::Authority);
+        m.funding_index = INDEX_MAX - 9;
+        m.rate_per_hour = 1_000_000_000_000;
+        m.max_rate_per_hour = 1_000_000_000_000;
+        m.last_funding_ts = 1_000;
+        accrue_funding(&mut m, 1_000 + 86_520).unwrap();
+        assert_eq!(m.funding_index, INDEX_MAX);
+        assert_eq!(m.last_funding_ts, 1_000 + 86_520);
+        // A second call is a no-op Ok.
+        accrue_funding(&mut m, 1_000 + 2 * 86_520).unwrap();
+        assert_eq!(m.funding_index, INDEX_MAX);
+        // rate x dt overflowing u128 saturates and does not error.
+        let mut m = market(PriceSource::Authority);
+        m.funding_index = 5;
+        m.rate_per_hour = u128::MAX;
+        m.max_rate_per_hour = u128::MAX;
+        m.last_funding_ts = 0;
+        accrue_funding(&mut m, 1_000_000).unwrap();
+        assert_eq!(m.funding_index, INDEX_MAX);
+        assert_eq!(m.last_funding_ts, 1_000_000);
+        // Below the limit it still adds exactly.
+        let mut m = market(PriceSource::Authority);
+        m.rate_per_hour = 3_600;
+        m.max_rate_per_hour = 3_600;
+        m.last_funding_ts = 0;
+        accrue_funding(&mut m, 10).unwrap();
+        assert_eq!(m.funding_index, 10);
+    }
+
     #[test]
     fn launch_fill_rule_leaves_other_price_sources_alone() {
         for source in [PriceSource::Authority, PriceSource::Pyth([1; 32])] {
@@ -1193,5 +1574,164 @@ mod tests {
             m.band_bps = 100;
             check_fill_price(&m, &[], 1u128 << 64, 10_000, 0).unwrap();
         }
+    }
+    fn target_code(r: Result<OpenTarget>) -> std::result::Result<OpenTarget, u32> {
+        r.map_err(zk_code)
+    }
+
+    /// OC-07, Authority: the fill price is the first ring entry after the request. These vectors are mirrored by the client's
+    /// filltarget tests.
+    #[test]
+    fn authority_open_target_is_the_first_ring_entry_after_the_request() {
+        let mut e = ext();
+        e.init_slot = 100;
+        let (req, end) = (200u64, 510u64);
+        // Nothing posted yet: wait inside the window, refund after it.
+        assert_eq!(target_code(authority_open_target(&e, req, end, 300)), Err(zk_err(ZkError::PriceNotNewer)));
+        assert_eq!(target_code(authority_open_target(&e, req, end, 511)), Ok(OpenTarget::Refund));
+        e.push_mark(150, 7);
+        e.push_mark(200, 8); // the request's own slot is not after it
+        assert_eq!(target_code(authority_open_target(&e, req, end, 300)), Err(zk_err(ZkError::PriceNotNewer)));
+        e.push_mark(205, 9);
+        e.push_mark(260, 10);
+        assert_eq!(target_code(authority_open_target(&e, req, end, 300)), Ok(OpenTarget::Price(9, 0)));
+        assert_eq!(target_code(authority_open_target(&e, req, end, 9_999)), Ok(OpenTarget::Price(9, 0)), "the same later");
+        // First entry after the window: refund.
+        let mut late = ext();
+        late.init_slot = 100;
+        late.push_mark(511, 9);
+        assert_eq!(target_code(authority_open_target(&late, req, end, 600)), Ok(OpenTarget::Refund));
+        late.init_slot = 201;
+        assert_eq!(target_code(authority_open_target(&late, req, end, 600)), Ok(OpenTarget::Refund), "legacy request");
+        // Wrapped: 65 entries after the request, the target may be gone.
+        let mut w = ext();
+        w.init_slot = 100;
+        for i in 1..=65u64 {
+            w.push_mark(req + i, i as u128);
+        }
+        assert_eq!(target_code(authority_open_target(&w, req, end, 300)), Err(zk_err(ZkError::MarkHistoryWrapped)));
+        // Wrapped, but the oldest retained entry is not after the request: the target is still there.
+        let mut k = ext();
+        k.init_slot = 100;
+        for i in 0..70u64 {
+            k.push_mark(req - 10 + i, i as u128);
+        }
+        assert_eq!(target_code(authority_open_target(&k, req, end, 300)), Ok(OpenTarget::Price(11, 0)));
+    }
+
+    fn upd(publish_time: i64, prev_publish_time: i64, conf: u64) -> PythUpdate {
+        PythUpdate { price: 100_000_000, conf, exponent: -8, publish_time, prev_publish_time }
+    }
+
+    /// OC-07, Pyth: exactly the update with prev <= T_req < publish is the fill price.
+    #[test]
+    fn pyth_open_target_is_the_unique_update_after_the_request() {
+        let t = 1_000;
+        let q = 1u128 << 64;
+        assert_eq!(target_code(pyth_open_target(&upd(1_001, 1_000, 1), false, t, false)), Ok(OpenTarget::Price(q, 1_001)));
+        assert_eq!(target_code(pyth_open_target(&upd(1_005, 990, 1), true, t, false)), Ok(OpenTarget::Price(q, 1_005)));
+        assert_eq!(target_code(pyth_open_target(&upd(1_060, 1_000, 1), false, t, false)), Ok(OpenTarget::Price(q, 1_060)), "60 s is in time");
+        assert_eq!(target_code(pyth_open_target(&upd(1_061, 1_000, 1), false, t, false)), Ok(OpenTarget::Refund), "61 s is not");
+        assert_eq!(target_code(pyth_open_target(&upd(1_001, 1_000, 3_000_000), false, t, false)), Ok(OpenTarget::Refund), "3% conf");
+        let mut neg = upd(1_001, 1_000, 1);
+        neg.price = -1;
+        assert_eq!(target_code(pyth_open_target(&neg, false, t, false)), Ok(OpenTarget::Refund));
+        // A later link of the chain, or one at the request's own second.
+        assert_eq!(target_code(pyth_open_target(&upd(1_002, 1_001, 1), true, t, true)), Err(zk_err(ZkError::NotFillTarget)));
+        assert_eq!(target_code(pyth_open_target(&upd(1_000, 999, 1), false, t, true)), Err(zk_err(ZkError::PriceNotNewer)));
+        // The feed never moved: only the pinned account past the stale deadline proves it.
+        assert_eq!(target_code(pyth_open_target(&upd(1_000, 999, 1), true, t, false)), Err(zk_err(ZkError::PriceNotNewer)));
+        assert_eq!(target_code(pyth_open_target(&upd(1_000, 999, 1), true, t, true)), Ok(OpenTarget::Refund));
+    }
+
+    #[test]
+    fn request_time_is_the_later_of_p0_and_the_validator_time() {
+        let mut a = ZkAccount::try_deserialize(&mut &{
+            let mut d = ZkAccount::DISCRIMINATOR.to_vec();
+            d.extend(vec![0u8; ZkAccount::INIT_SPACE]);
+            d
+        }[..])
+        .unwrap_or_else(|_| panic!("zeroed account"));
+        a.closed_ts = 100;
+        assert_eq!(request_time(&a), 100, "legacy P0 = 0");
+        a.close_mark_q64 = 120;
+        assert_eq!(request_time(&a), 120);
+        a.close_mark_q64 = 90;
+        assert_eq!(request_time(&a), 100);
+    }
+    #[test]
+    fn ring_grace_verdict_scans_every_mark_since_the_clock_started() {
+        let mut e = ext();
+        e.init_slot = 100;
+        let mut a = ZkAccount::try_deserialize(&mut &{
+            let mut d = ZkAccount::DISCRIMINATOR.to_vec();
+            d.extend(vec![0u8; ZkAccount::INIT_SPACE]);
+            d
+        }[..])
+        .unwrap();
+        (a.lo, a.hi, a.range_expiry) = (90, 110, 1_000);
+        a.out_of_range_since = 200;
+        a.close_index = 500; // oor_since_src
+        // An in-range mark before the clock started does not count; out-of-range marks after it keep it running.
+        e.push_mark(150, 100);
+        e.push_mark(200, 80);
+        e.push_mark(250, 120);
+        assert_eq!(ring_grace_verdict(&e, &a), RingVerdict::AllOut);
+        // One mark inside the range during grace: back in range.
+        e.push_mark(260, 95);
+        assert_eq!(ring_grace_verdict(&e, &a), RingVerdict::InRange);
+        // A clock started by expiry: every later mark counts as out.
+        a.close_index = 1_001;
+        assert_eq!(ring_grace_verdict(&e, &a), RingVerdict::AllOut);
+        // A clock older than the ring: it cannot be checked.
+        a.out_of_range_since = 99;
+        assert_eq!(ring_grace_verdict(&e, &a), RingVerdict::NotCovered);
+        // A wrapped ring whose oldest entry is newer than the clock's start: the same.
+        a.out_of_range_since = 200;
+        for i in 0..MARK_RING_LEN as u64 {
+            e.push_mark(300 + i, 80);
+        }
+        assert_eq!(ring_grace_verdict(&e, &a), RingVerdict::NotCovered);
+    }
+
+    #[test]
+    fn observe_range_records_the_source_time_only_when_the_clock_starts() {
+        let mut a = ZkAccount::try_deserialize(&mut &{
+            let mut d = ZkAccount::DISCRIMINATOR.to_vec();
+            d.extend(vec![0u8; ZkAccount::INIT_SPACE]);
+            d
+        }[..])
+        .unwrap();
+        (a.lo, a.hi, a.range_expiry) = (90, 110, i64::MAX);
+        a.observe_range(80, 10, 150, 10, 0, 777);
+        assert_eq!((a.out_of_range_since, a.oor_since_src()), (10, 777));
+        a.observe_range(80, 50, 150, 50, 0, 800);
+        assert_eq!((a.out_of_range_since, a.oor_since_src()), (10, 777), "a running clock keeps its start");
+        a.observe_range(80, 300, 150, 300, 0, 900);
+        assert_eq!((a.out_of_range_since, a.oor_since_src()), (300, 900), "a gap restarts it");
+        a.observe_range(100, 310, 150, 310, 0, 910);
+        assert_eq!((a.out_of_range_since, a.oor_price_slot, a.close_index), (0, 0, 0));
+    }
+
+    #[test]
+    fn an_expiry_started_clock_records_no_earlier_than_the_expiry() {
+        let mut a = ZkAccount::try_deserialize(&mut &{
+            let mut d = ZkAccount::DISCRIMINATOR.to_vec();
+            d.extend(vec![0u8; ZkAccount::INIT_SPACE]);
+            d
+        }[..])
+        .unwrap();
+        (a.lo, a.hi, a.range_expiry) = (90, 110, 1_000);
+        // In range but expired, observed with a price published 100 s before the expiry: the clock's source time is the expiry.
+        a.observe_range(100, 10, 150, 10, 1_005, 900);
+        assert_eq!((a.out_of_range_since, a.oor_since_src()), (10, 1_000));
+        a.reset_grace_clock();
+        // A price published after the expiry keeps its own time.
+        a.observe_range(100, 20, 150, 20, 1_020, 1_010);
+        assert_eq!(a.oor_since_src(), 1_010);
+        a.reset_grace_clock();
+        // Out of range and unexpired: unchanged rule.
+        a.observe_range(80, 30, 150, 30, 990, 950);
+        assert_eq!(a.oor_since_src(), 950);
     }
 }

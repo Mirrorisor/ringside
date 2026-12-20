@@ -13,21 +13,51 @@ const acct = (status, o = {}) => ({
   address: Keypair.generate().publicKey, status, requestSlot: 0, graceSlots: 300, outOfRangeSince: 0, oorPriceSlot: 0,
   rangeExpiry: 2_000_000, lo: 90n * Q, hi: 110n * Q, closedTs: 0, claimWindowSecs: 1000, settleWindowSecs: 500, ...o,
 });
-const st = (o = {}) => ({ slot: 10_000, now: 1_000_100, mark: 100n * Q, markSlot: 9_990, market: market(), accounts: [], ...o });
+/** A market extension whose ring holds `entries` ([slot, q64] pairs, oldest first). */
+const ring = (entries, o = {}) => {
+  const marks = Array.from({ length: 64 }, () => ({ slot: 0, q64: 0n }));
+  entries.forEach(([slot, q64], i) => { marks[i % 64] = { slot, q64 }; });
+  return { initSlot: 0, markSeq: entries.length, marks, insLent: 0n, sweepAmount: 0n, sweepEta: 0, ...o };
+};
+// The default ring has a mark at 8_950 and one at 9_950: a request before either has its fill price.
+const st = (o = {}) => ({ slot: 10_000, now: 1_000_100, mark: 100n * Q, markSlot: 9_990, market: market(), accounts: [], ext: ring([[8_950, 100n * Q], [9_950, 100n * Q]]), ...o });
 const kinds = (s) => planActions(s).map((a) => a.kind);
 const forAcct = (s, a) => planActions(s).filter((x) => x.account && x.account.equals(a.address)).map((x) => x.kind);
 
-test("pending open past the delay -> fillOpen; before the delay or with an old price -> nothing", () => {
+test("pending open past the delay -> fillOpen once the ring has its fill price; before the delay or before any later mark -> nothing", () => {
   const a = acct("PendingOpen", { requestSlot: 9_900 });
   assert.deepEqual(forAcct(st({ accounts: [a] }), a), ["fillOpen"]);
   const early = acct("PendingOpen", { requestSlot: 9_999 });
   assert.deepEqual(forAcct(st({ accounts: [early] }), early), []);
-  // price observed no later than the request: the program errors (PriceNotNewer) until the stale deadline
-  const same = acct("PendingOpen", { requestSlot: 9_995 });
-  assert.deepEqual(forAcct(st({ accounts: [same] }), same), []);
-  // after the deadline (earliest + 4*maxAge) even a stale mark yields the refund path
-  const dead = acct("PendingOpen", { requestSlot: 1_000 });
-  assert.deepEqual(forAcct(st({ accounts: [dead], markSlot: 1 }), dead), ["fillOpen"]);
+  // nothing posted after the request yet, inside the window: wait
+  const waiting = acct("PendingOpen", { requestSlot: 9_960 });
+  assert.deepEqual(forAcct(st({ accounts: [waiting] }), waiting), []);
+  // no extension read: nothing (the program needs it)
+  assert.deepEqual(forAcct(st({ accounts: [a], ext: undefined }), a), []);
+});
+
+test("OC-07: plans fillOpen for the late path and for no-mark refunds, and no longer waits for a fresh price", () => {
+  // The fill price (9_950) is inside the window, the window is over: the late path opens and requests the close in one call.
+  const late = acct("PendingOpen", { requestSlot: 9_890 });
+  assert.deepEqual(forAcct(st({ accounts: [late], slot: 10_050 }), late), ["fillOpen"]);
+  // No mark in the window (the next one came after it): refund in full.
+  const missed = acct("PendingOpen", { requestSlot: 8_960 });
+  assert.deepEqual(forAcct(st({ accounts: [missed] }), missed), ["fillOpen"]);
+  // No mark at all after the request and the window is over: refund in full, even with a stale current mark.
+  const dead = acct("PendingOpen", { requestSlot: 9_960 });
+  assert.deepEqual(forAcct(st({ accounts: [dead], slot: 10_100, markSlot: 1 }), dead), ["fillOpen"]);
+  // A stale current mark does not hold a fill back: the ring decides.
+  const a = acct("PendingOpen", { requestSlot: 9_900 });
+  assert.deepEqual(forAcct(st({ accounts: [a], markSlot: 1 }), a), ["fillOpen"]);
+});
+
+test("OC-07: a ring that wrapped past the request is left to the authority's resolve_stuck_open, and only when asked and past the stuck delay", () => {
+  const entries = Array.from({ length: 70 }, (_, i) => [5_000 + i, 100n * Q]);
+  const ext = ring(entries);
+  const a = acct("PendingOpen", { requestSlot: 4_000 });
+  assert.deepEqual(forAcct(st({ accounts: [a], ext }), a), []);
+  assert.deepEqual(forAcct(st({ accounts: [a], ext, resolveStuck: true }), a), [], "not stuck long enough");
+  assert.deepEqual(forAcct(st({ accounts: [a], ext, resolveStuck: true, slot: 4_102 + 216_001 }), a), ["resolveStuck"]);
 });
 
 test("pending close past the delay with a newer price -> fillClose", () => {
@@ -365,9 +395,9 @@ test("F1: the keeper key loader gives generic errors that never quote the file",
 });
 
 test("after the mark-bot posts, the plan uses a slot read after the fresh marks, so the market is not skipped that pass", async () => {
-  const a = acct("PendingOpen", { requestSlot: 9_900 });
+  const a = acct("Open", { lo: 102n * Q });
   const before = { slot: 10_000, now: 1_000_100, markets: new Map([[1, market({ markQ64: 100n * Q, markSlot: 9_000 })]]), accounts: new Map([[1, [a]]]), missing: [] };
-  const plan = (sc) => { const m = sc.markets.get(1); return planActions({ slot: sc.slot, now: sc.now, mark: m.markQ64, markSlot: m.markSlot, market: m, accounts: sc.accounts.get(1) }).map((x) => x.kind); };
+  const plan = (sc) => { const m = sc.markets.get(1); return planActions({ slot: sc.slot, now: sc.now, mark: m.markQ64, markSlot: m.markSlot, market: m, accounts: sc.accounts.get(1), ext: ring([]) }).map((x) => x.kind); };
   assert.deepEqual(plan(before), [], "the scan's own mark is stale");
   const posted = market({ markQ64: 101n * Q, markSlot: 10_003 });
   const order = [];
@@ -378,7 +408,7 @@ test("after the mark-bot posts, the plan uses a slot read after the fresh marks,
   assert.equal(after.slot, 10_004);
   assert.equal(after.now, 1_000_102);
   assert.equal(after.accounts, before.accounts, "accounts are kept from the scan");
-  assert.deepEqual(plan(after), ["fillOpen"]);
+  assert.deepEqual(plan(after), ["observe"]);
   // The old way (fresh marks, the scan's older slot) saw the new mark as from the future and planned nothing.
   assert.deepEqual(plan({ ...before, markets: new Map([[1, posted]]) }), []);
 });
@@ -607,7 +637,7 @@ test("pyth: fills and forfeits wait for a price published in the last 30 s; obse
     assert.deepEqual(forAcct(s([a], 1_000_100 - 30), a), [a.status === "PendingOpen" ? "fillOpen" : "fillClose"], "30 s old fills");
   }
   assert.deepEqual(forAcct(s([forfeiting], 1_000_100 - 30), forfeiting), ["forfeit"]);
-  assert.deepEqual(forAcct(s([open], 1_000_100 - 31), open), [], "31 s old: wait for a push");
+  assert.deepEqual(forAcct(s([open], 1_000_100 - 31), open), ["fillOpen"], "31 s old: the fill price comes from Hermes, no push needed (OC-07)");
   assert.deepEqual(forAcct(s([close], 1_000_100 - 31), close), ["observe"], "no close fill yet; it is out of range, so its clock starts");
   assert.notDeepEqual(forAcct(s([forfeiting], 1_000_100 - 31), forfeiting), ["forfeit"]);
   const watching = acct("Open", { lo: 151n * Q });
@@ -888,4 +918,188 @@ test("OC-04 r1: price sources are fetched concurrently, and one failing feed doe
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(started.sort(), ["hl", "jup", "paper", "pyth"], "all four requests are in flight before any returns");
   assert.deepEqual((await p).posted, [4]);
+});
+
+test("ZKP-05: the defender plans observe_in_range for a clock the position was back in range during (Authority ring)", () => {
+  const a = acct("Open", { lo: 101n * Q, outOfRangeSince: 9_600, oorPriceSlot: 9_950, closeIndex: 1_000_000n });
+  // The ring has an in-range mark (100 is inside [101, 110]? no) -> make one inside.
+  const ext = ring([[9_700, 105n * Q], [9_950, 100n * Q]]);
+  assert.deepEqual(forAcct(st({ accounts: [a], ext }), a), ["defend"]);
+  // Every mark since the clock started out of range: no defence, the forfeit is planned.
+  assert.deepEqual(forAcct(st({ accounts: [a], ext: ring([[9_700, 100n * Q], [9_950, 100n * Q]]) }), a), ["forfeit"]);
+  // A clock older than the source-time field (close_index 0) cannot be disproved with observe_in_range.
+  const legacy = { ...a, closeIndex: 0n };
+  assert.deepEqual(forAcct(st({ accounts: [legacy], ext }), legacy), ["forfeit"]);
+});
+
+test("defender posts in-range evidence before grace ends", async () => {
+  const { pythInRangeEvidence } = await import("../dist/zk/filltarget.js");
+  const m = pythView();
+  const s = (accounts) => st({ market: m, mark: m.markQ64, markSlot: m.markSlot, markTs: m.markTs, accounts });
+  // Out of range now and the clock running (started at publish time 1_000_000), grace not over: the defender is planned for it.
+  const a = acct("Open", { lo: 151n * Q, hi: 160n * Q, outOfRangeSince: 9_900, oorPriceSlot: 9_990, closeIndex: 1_000_000n });
+  assert.deepEqual(forAcct(s([a]), a), ["defend"]);
+  // Hermes history: out of range, then one in-range update at +3 s; the scan stops there.
+  const asked = [];
+  const hermes = { async getPriceUpdatesAtTimestamp(ts) {
+    asked.push(ts);
+    const inRange = ts >= 1_000_003;
+    return { binary: { data: [`u${ts}`] }, parsed: [{ id: "0xfeed", price: { price: inRange ? "15500000000" : "15000000000", conf: "1000000", expo: -8, publish_time: ts }, metadata: { prev_publish_time: ts - 1 } }] };
+  } };
+  const clock = { outOfRangeSince: 9_900, oorSinceSrc: 1_000_000, lo: 151n * Q, hi: 160n * Q, rangeExpiry: 2_000_000 };
+  const r = await pythInRangeEvidence(hermes, "0xfeed", clock, 1_000_001, 1_000_100);
+  assert.equal(r.update?.info.publishTime, 1_000_003);
+  assert.deepEqual(asked, [1_000_001, 1_000_002, 1_000_003]);
+  // Nothing published after the clock started counts, and a scan resumes where it stopped.
+  const none = await pythInRangeEvidence(hermes, "0xfeed", clock, 1_000_001, 1_000_002);
+  assert.equal(none.update, null);
+  assert.equal(none.next, 1_000_003);
+});
+
+test("repay_insurance is planned while insurance is lent and LP capital is above the reserve", () => {
+  const m = market({ lpCapital: 1_000n, liablePayoutTotal: 900n });
+  assert.deepEqual(kinds(st({ market: m, ext: ring([], { insLent: 50n }) })), ["repay"]);
+  assert.deepEqual(kinds(st({ market: m, ext: ring([], { insLent: 0n }) })), []);
+  assert.deepEqual(kinds(st({ market: market({ lpCapital: 900n, liablePayoutTotal: 900n }), ext: ring([], { insLent: 50n }) })), []);
+});
+
+// ---- review fixes: Hermes is never a reason to forfeit; the defender, stuck requests, repay and memory ----
+import { buildAction, NothingToSend, overdueOpens, OVERDUE_OPEN_SLOTS, KeeperMemory } from "../dist/zk/keeper.js";
+import { zkProgram } from "../dist/zk/program.js";
+import { readFileSync as rfs } from "node:fs";
+const kIdl = JSON.parse(rfs(new URL("../../target/idl/ringside_zk_perps.json", import.meta.url)));
+const kSigner = Keypair.generate().publicKey;
+const kProgram = zkProgram({ connection: {}, publicKey: kSigner, wallet: { publicKey: kSigner } }, new PublicKey(kIdl.address), kIdl);
+const noWait = { sleep: async () => {} };
+/** Hermes history for the SOL feed: `priceAt(ts)` (in 1e-8 USD) or an Error to throw. */
+const hermesOf = (priceAt) => ({ async getPriceUpdatesAtTimestamp(ts) {
+  const p = priceAt(ts);
+  if (p instanceof Error) throw p;
+  return { binary: { data: [`u${ts}`] }, parsed: [{ id: feedIdHex(SOL_FEED), price: { price: String(p), conf: "1000000", expo: -8, publish_time: ts }, metadata: { prev_publish_time: ts - 1 } }] };
+} });
+const pythCtx = (hermes, o = {}) => {
+  const posted = [];
+  const logs = [];
+  const c = { conn: {}, now: 1_000_100, slot: 10_000, signer: kSigner, keeperUsdc: Keypair.generate().publicKey,
+    opts: { keeperUsdc: kSigner, log: (m) => logs.push(m), memory: new KeeperMemory(), ...(hermes ? { pyth: { hermes, post: async (u, feed, consumer) => { posted.push({ ts: u.info.publishTime, ixs: await consumer(Keypair.generate().publicKey) }); } } } : {}), ...o } };
+  return { c, posted, logs };
+};
+const pythAcct = (status, o = {}) => acct(status, { owner: Keypair.generate().publicKey, accountId: 1n, lo: 151n * Q, hi: 160n * Q, outOfRangeSince: 9_000, oorPriceSlot: 9_990, closeIndex: 1_000_000n, ...o });
+const act = (kind, a) => ({ kind, account: a.address });
+const accMap = (a) => new Map([[a.address.toBase58(), a]]);
+
+test("Pyth forfeit: no Hermes, or a Hermes failure anywhere in the scan, never forfeits (alert, nothing sent, the failed second is asked again)", async () => {
+  const m = pythView();
+  const a = pythAcct("Open");
+  const none = pythCtx(undefined);
+  await assert.rejects(buildAction(kProgram, m, act("forfeit", a), accMap(a), none.c), NothingToSend);
+  let down = true;
+  const h = hermesOf((ts) => (ts === 1_000_040 && down ? new Error("503") : 15_000_000_000));
+  const { c, posted, logs } = pythCtx(h);
+  // the retries back off for real here (250 ms, 500 ms): the point is that it is not skipped
+  await assert.rejects(buildAction(kProgram, m, act("forfeit", a), accMap(a), c), NothingToSend);
+  assert.equal(posted.length, 0);
+  assert.ok(logs.some((l) => /^alert m5 forfeit .*incomplete.*Hermes failed/.test(l)), logs.join("|"));
+  // Next pass Hermes answers, and 1_000_040 was in range: the evidence is posted (observe_in_range), not a forfeit.
+  down = false;
+  const h2 = hermesOf((ts) => (ts === 1_000_040 ? 15_500_000_000 : 15_000_000_000));
+  c.opts.pyth.hermes = h2;
+  assert.equal(await buildAction(kProgram, m, act("forfeit", a), accMap(a), c), "sent");
+  assert.equal(posted[0].ts, 1_000_040);
+});
+
+test("Pyth forfeit: only a complete scan with every update out of range forfeits; the scan stops a few seconds before the chain's time", async () => {
+  const m = pythView();
+  const a = pythAcct("Open");
+  const asked = [];
+  const h = { async getPriceUpdatesAtTimestamp(ts) { asked.push(ts); return hermesOf(() => 15_000_000_000).getPriceUpdatesAtTimestamp(ts); } };
+  const { c, posted } = pythCtx(h);
+  const ixs = await buildAction(kProgram, m, act("forfeit", a), accMap(a), c);
+  assert.ok(Array.isArray(ixs) && ixs.length === 2, "mark_out_of_range + forfeit");
+  assert.equal(posted.length, 0);
+  assert.equal(Math.max(...asked), c.now - 5);
+});
+
+test("Pyth defend: Hermes failing posts nothing and keeps the cursor on the failed second", async () => {
+  const m = pythView();
+  const a = pythAcct("Open");
+  const { c } = pythCtx(hermesOf((ts) => (ts >= 1_000_010 ? new Error("timeout") : 15_000_000_000)), {});
+  await assert.rejects(buildAction(kProgram, m, act("defend", a), accMap(a), c), /Hermes unavailable/);
+  assert.deepEqual([...c.opts.memory.scanned.values()], [1_000_010]);
+});
+
+test("Pyth resolve_stuck: fills at Hermes' fill price when it has it, waits when Hermes fails, refunds only when the history lacks it", async () => {
+  const m = pythView();
+  const a = pythAcct("PendingOpen", { closedTs: 999_000, closeIndex: 0n, outOfRangeSince: 0 });
+  const has = pythCtx(hermesOf(() => 15_000_000_000));
+  assert.equal(await buildAction(kProgram, m, act("resolveStuck", a), accMap(a), has.c), "sent");
+  assert.equal(has.posted.length, 1, "filled, not refunded");
+  const down = pythCtx(hermesOf(() => new Error("503")));
+  await assert.rejects(buildAction(kProgram, m, act("resolveStuck", a), accMap(a), down.c), /Hermes unavailable/);
+  // Hermes answers only with updates whose prev_publish_time is past T_req: the fill price is gone from its history.
+  const gone = pythCtx({ async getPriceUpdatesAtTimestamp() { return { binary: { data: ["x"] }, parsed: [{ id: feedIdHex(SOL_FEED), price: { price: "15000000000", conf: "1000000", expo: -8, publish_time: 999_500 }, metadata: { prev_publish_time: 999_400 } }] }; } });
+  const ixs = await buildAction(kProgram, m, act("resolveStuck", a), accMap(a), gone.c);
+  assert.ok(Array.isArray(ixs) && ixs.length === 1);
+  assert.equal(gone.posted.length, 0);
+  await assert.rejects(buildAction(kProgram, m, act("resolveStuck", a), accMap(a), pythCtx(undefined).c), NothingToSend);
+});
+
+test("Pyth: a fill without Hermes is a no-op (except the dead-source refund from the pinned account)", async () => {
+  const m = pythView();
+  const a = pythAcct("PendingOpen", { closedTs: 999_000, closeIndex: 0n, outOfRangeSince: 0 });
+  await assert.rejects(buildAction(kProgram, m, act("fillOpen", a), accMap(a), pythCtx(undefined).c), NothingToSend);
+  const dead = pythAcct("PendingOpen", { closedTs: 2_000_000, closeIndex: 0n, outOfRangeSince: 0 });
+  const ixs = await buildAction(kProgram, m, act("fillOpen", dead), accMap(dead), pythCtx(undefined).c);
+  assert.ok(Array.isArray(ixs));
+});
+
+test("Pyth plan: a stuck request is resolveStuck only (never also fillOpen); otherwise fillOpen", () => {
+  const m = pythView({ publish: 1_000_090 });
+  const s = (accounts, o = {}) => st({ market: m, mark: m.markQ64, markSlot: m.markSlot, markTs: m.markTs, accounts, ...o });
+  const a = acct("PendingOpen", { requestSlot: 100, closedTs: 999_000 });
+  assert.deepEqual(forAcct(s([a]), a), ["fillOpen"]);
+  assert.deepEqual(forAcct(s([a], { resolveStuck: true }), a), ["fillOpen"], "not stuck yet");
+  assert.deepEqual(forAcct(s([a], { resolveStuck: true, slot: 100 + 2 + 100 + 216_001 }), a), ["resolveStuck"]);
+});
+
+test("Pyth plan: the defender runs when the keeper's price is stale, and a forfeit is never planned next to a defend", () => {
+  const fresh = pythView({ publish: 1_000_090 });
+  const s = (m, accounts) => st({ market: m, mark: m.markQ64, markSlot: m.markSlot, markTs: m.markTs, accounts });
+  const a = pythAcct("Open", { outOfRangeSince: 9_000, graceSlots: 300 });
+  assert.deepEqual(forAcct(s(fresh, [a]), a), ["forfeit"], "grace over: forfeit alone (its build scans for evidence first)");
+  const young = pythAcct("Open", { outOfRangeSince: 9_900, oorPriceSlot: 9_950, graceSlots: 300 });
+  assert.deepEqual(forAcct(s(fresh, [young]), young).sort(), ["defend", "observe"]);
+  const stale = pythView({ publish: 999_000 });
+  assert.deepEqual(forAcct(s(stale, [a]), a), ["defend"], "a stale keeper price does not stop the defender");
+});
+
+test("repay: planned for a write-off once nothing is liable and the LP has nothing left", () => {
+  const ext = ring([], { insLent: 50n });
+  assert.deepEqual(kinds(st({ market: market({ lpCapital: 0n, liablePayoutTotal: 0n, liableAccounts: 0 }), ext })), ["repay"]);
+  assert.deepEqual(kinds(st({ market: market({ lpCapital: 0n, liablePayoutTotal: 0n, liableAccounts: 2 }), ext })), []);
+});
+
+test("overdue opens: a pending open unfilled more than OVERDUE_OPEN_SLOTS past its window is reported", () => {
+  const m = market();
+  const late = acct("PendingOpen", { requestSlot: 1_000 });
+  const fine = acct("PendingOpen", { requestSlot: 10_000 - 2 - 100 - OVERDUE_OPEN_SLOTS });
+  const r = overdueOpens({ slot: 10_000, market: m, accounts: [late, fine, acct("Open", { requestSlot: 1 })] });
+  assert.deepEqual(r.map((x) => x.account.toBase58()), [late.address.toBase58()]);
+  assert.ok(r[0].slotsLate > OVERDUE_OPEN_SLOTS);
+});
+
+test("keeper memory: scan cursors and alerts are dropped once the clock stops or the open is resolved, per market", () => {
+  const mem = new KeeperMemory();
+  const running = pythAcct("Open", { outOfRangeSince: 9_000 });
+  const stopped = pythAcct("Open", { outOfRangeSince: 9_000 });
+  const pending = acct("PendingOpen");
+  const filled = acct("PendingOpen");
+  mem.scanned.set(`5:${running.address.toBase58()}:9000`, 1);
+  mem.scanned.set(`5:${stopped.address.toBase58()}:9000`, 1);
+  mem.scanned.set(`6:${stopped.address.toBase58()}:9000`, 1);
+  mem.alerted.set(`5:${pending.address.toBase58()}`, 1);
+  mem.alerted.set(`5:${filled.address.toBase58()}`, 1);
+  mem.prune(5, [running, { ...stopped, outOfRangeSince: 0 }, pending, { ...filled, status: "Open" }]);
+  assert.deepEqual([...mem.scanned.keys()].sort(), [`5:${running.address.toBase58()}:9000`, `6:${stopped.address.toBase58()}:9000`].sort());
+  assert.deepEqual([...mem.alerted.keys()], [`5:${pending.address.toBase58()}`]);
 });
