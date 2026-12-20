@@ -11,7 +11,8 @@
 import type { KeyObject } from "node:crypto";
 import type { SpentStore } from "../budget.js";
 import { verifySignature } from "./blindrsa.js";
-import { burnKey, creditMessage, decodeCredit, monthStart, readPublishedKey, validUntil, type CreditCluster, type PublishedKeyList } from "./keys.js";
+import { PinnedKeys } from "./pinned.js";
+import { burnKey, publishKey, creditMessage, decodeCredit, monthStart, readPublishedKey, validUntil, type CreditCluster, type PublishedKeyList } from "./keys.js";
 
 export const CREDIT_HEADER = "ringside-credit";
 
@@ -22,11 +23,17 @@ type LiveKey = { month: string; pub: KeyObject };
 export class CreditVerifier {
   private keys = new Map<string, LiveKey>();
 
-  constructor(private cluster: CreditCluster, private spent: SpentStore, private now: () => number = Date.now) {}
+  private pinned: PinnedKeys;
+
+  /** `pinned`: the release's pinned keys (default: the committed list). Any key not in it is refused. */
+  constructor(private cluster: CreditCluster, private spent: SpentStore, private now: () => number = Date.now, pinned?: PinnedKeys) {
+    this.pinned = pinned ?? PinnedKeys.bundled(cluster);
+  }
 
   /** Replaces the known keys with a published list (checked key by key). */
   load(list: PublishedKeyList) {
     if (list?.version !== 1 || list.cluster !== this.cluster) throw new Error(`expected a version 1 key list for ${this.cluster}`);
+    this.pinned.checkList(list);
     const next = new Map<string, LiveKey>();
     for (const k of list.keys) {
       const r = readPublishedKey(k);
@@ -37,6 +44,7 @@ export class CreditVerifier {
 
   /** Adds one key directly (tests, or a service that shares the issuer's store). */
   add(month: string, keyId: Uint8Array, pub: KeyObject) {
+    this.pinned.check(publishKey(month, pub));
     this.keys.set(Buffer.from(keyId).toString("hex"), { month, pub });
   }
 

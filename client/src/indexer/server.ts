@@ -301,8 +301,8 @@ export function createIndexerServer(opts: IndexerOptions): Server {
       const r = await opts.paidReads.charge(path, payment);
       if (!r.ok) {
         const h: Record<string, string> = { "retry-after": String(wait) };
-        if (r.status === 402) h["payment-required"] = b64json(r.paymentRequired);
-        return send(res, r.status, r.status === 402 ? { ...r.body, ...r.paymentRequired } : r.body, h);
+        if (r.status === 402 && r.paymentRequired) h["payment-required"] = b64json(r.paymentRequired);
+        return send(res, r.status, r.status === 402 && r.paymentRequired ? { ...r.body, ...r.paymentRequired } : r.body, h);
       }
       paid["payment-response"] = b64json(r.paymentResponse);
     } else if (wait) return send(res, 429, { error: "rate limited" }, { "retry-after": String(wait) });
