@@ -33,6 +33,15 @@ function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, block
   // Ledger coverage: the send slot (context of the settle-time getLatestBlockhash) and the node's lowest kept slot.
   let sendSlot = 500n, minLedger = 0n, minThrows = false, latestThrows = false;
   calls.minLedger = 0;
+  calls.blocks = 0;
+  calls.identity = 0;
+  // A tiny chain: one block per slot, block height = slot - 400 - (skipped slots below it). "skipped" slots never had a
+  // block (normal); "holes" are blocks the chain has but this node's ledger lacks (a gap after a restart from a snapshot).
+  let identity = "NodeA", identityThrows = false, blocksThrows = false;
+  const skipped = new Set(), holes = new Set();
+  const heightOf = (slot) => { let h = slot - 400n; for (const k of skipped) if (k < slot) h--; return h; };
+  const finalizedSlot = () => finalizedHeight + 400n + BigInt(skipped.size);
+  const present = (slot) => slot <= finalizedSlot() && !skipped.has(slot) && !holes.has(slot) && slot >= (typeof minLedger === "function" ? minLedger() : minLedger);
   calls.blockhashCommitments = [];
   calls.statusHistory = [];
   const balance = 1_000_000_000n;
@@ -54,6 +63,21 @@ function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, block
     getBlockHeight: () => ({ send: async () => { if (heightThrows) throw new Error("503"); return finalizedHeight; } }),
     setFinalizedHeight: (v) => { finalizedHeight = v; },
     setHeightThrows: (v) => { heightThrows = v; },
+    getIdentity: () => ({ send: async () => { calls.identity++; if (identityThrows) throw new Error("503"); return { identity }; } }),
+    setIdentity: (v) => { identity = v; },
+    setIdentityThrows: (v) => { identityThrows = v; },
+    getSlot: () => ({ send: async () => finalizedSlot() }),
+    getBlocks: (a, b) => ({ send: async () => { calls.blocks++; if (blocksThrows) throw new Error("503"); const out = []; for (let x = BigInt(a); x <= BigInt(b); x++) if (present(x)) out.push(x); return out; } }),
+    getBlock: (slot) => ({ send: async () => {
+      slot = BigInt(slot);
+      if (!present(slot)) throw new Error("Block not available for slot " + slot);
+      let parent = slot - 1n;
+      while (parent >= 0n && skipped.has(parent)) parent--;
+      return { blockHeight: heightOf(slot), parentSlot: parent };
+    } }),
+    setSkipped: (xs) => { skipped.clear(); xs.forEach((x) => skipped.add(x)); },
+    setHoles: (xs) => { holes.clear(); xs.forEach((x) => holes.add(x)); },
+    setBlocksThrows: (v) => { blocksThrows = v; },
     setBlockhashFinalized: (v) => { bvf = v; },
     setStatus: (v) => { st = v; },
     setChainErr: (v) => { ce = v; },
@@ -67,6 +91,7 @@ async function setup(rpcOpts = {}, extra = {}) {
   const [treasury, treasuryUsdc, agentUsdc] = await Promise.all([0, 1, 2].map(async () => (await generateKeyPairSigner()).address));
   const rpc = fakeRpc(rpcOpts);
   const lines = [];
+  const alerts = [];
   const clock = { t: Date.now() };
   const f = new Facilitator(rpc, feePayer, {
     config: { network: NETWORK, usdcMint: DEVNET_USDC, usdcDecimals: 6, treasury, treasuryUsdc, ...(extra.config ?? {}) },
@@ -74,6 +99,8 @@ async function setup(rpcOpts = {}, extra = {}) {
     budget: extra.budget ?? new MemoryBudget(),
     confirm: { timeoutMs: 50, pollMs: 5 },
     dropGapMs: 0,
+    pinnedIdentity: "NodeA",
+    alert: (m) => alerts.push(m),
     now: () => clock.t,
     log: (l) => lines.push(l),
     ...(extra.opts ?? {}),
@@ -110,7 +137,7 @@ async function setup(rpcOpts = {}, extra = {}) {
   };
   const payment = (wire, r = req()) => ({ x402Version: 2, accepted: r, payload: { transaction: wire }, resource: { url: "https://example.invalid/credits/buy" } });
   const good = () => build([ixs.limit(), ixs.price(), ixs.transfer(), ixs.memo()]);
-  return { clock, f, rpc, feePayer, agent, treasury, treasuryUsdc, agentUsdc, req, ixs, build, payment, good, lines };
+  return { clock, f, rpc, feePayer, agent, treasury, treasuryUsdc, agentUsdc, req, ixs, build, payment, good, lines, alerts };
 }
 
 test("/supported names x402 v2 exact on devnet with this fee payer", async () => {
@@ -704,4 +731,72 @@ test("OC-10 follow-up: RPC URLs that look like a load-balanced pool are named at
     assert.ok(balancedRpcPool(u), u);
   }
   for (const u of ["http://10.0.0.5:8899", "https://rpc-node-1.internal.example:8899", "not a url"]) assert.equal(balancedRpcPool(u), null, u);
+});
+
+// --- P-H1: the ledger and node checks run inside every drop proof, not only at startup ---
+
+async function unconfirmed(s) {
+  const w = await s.good();
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  return w;
+}
+
+test("P-H1: a ledger hole inside the landing window, after startup, answers unconfirmed and holds the nonce", async () => {
+  const s = await setup({ status: null });
+  const w = await unconfirmed(s);
+  // minimumLedgerSlot still looks fine (it covers the send slot), but the node lacks one block of the window.
+  s.rpc.setMinLedger(0n);
+  s.rpc.setFinalizedHeight(1_301n);
+  s.rpc.setHoles([700n]);
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  assert.deepEqual(await s.f.sweep(), { checked: 1, resolved: 0 });
+  const other = await s.build([s.ixs.limit(), s.ixs.price(2_000n), s.ixs.transfer(), s.ixs.memo()]);
+  assert.equal((await s.f.settle(s.payment(other), s.req())).errorReason, "nonce_spent");
+  assert.ok(s.rpc.calls.blocks > 0, "the blocks of the landing window were read in the drop proof");
+  // Gaps at either end of the window count too: a missing first block, and a missing last block.
+  for (const hole of [500n, 1_550n, 1_580n]) {
+    s.rpc.setHoles([hole]);
+    assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed", "hole at " + hole);
+  }
+  // A node that cannot list the blocks proves nothing.
+  s.rpc.setHoles([]);
+  s.rpc.setBlocksThrows(true);
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  // The hole is repaired: the proof now holds and the nonce is released.
+  s.rpc.setBlocksThrows(false);
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "transaction_dropped");
+});
+
+test("P-H1: skipped slots (no block was ever produced) are not holes; a real drop with full coverage still releases", async () => {
+  const s = await setup({ status: null });
+  const w = await unconfirmed(s);
+  s.rpc.setSkipped([510n, 511n, 900n, 1_200n]);
+  s.rpc.setFinalizedHeight(1_301n);
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "transaction_dropped");
+  const fresh = await s.build([s.ixs.limit(), s.ixs.price(2_000n), s.ixs.transfer(), s.ixs.memo()]);
+  s.rpc.setStatus("confirmed");
+  assert.equal((await s.f.settle(s.payment(fresh), s.req())).success, true, "the nonce was freed");
+});
+
+test("P-H1: the node's identity is checked against the one pinned at startup in every proof; a change answers unconfirmed and alerts", async () => {
+  const s = await setup({ status: null });
+  const w = await unconfirmed(s);
+  s.rpc.setFinalizedHeight(1_301n);
+  s.rpc.setIdentity("NodeB"); // a failover or a re-pointed DNS name after startup
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  assert.ok(s.alerts.length >= 1 && /identity/i.test(s.alerts[0]), "an alert was raised");
+  const other = await s.build([s.ixs.limit(), s.ixs.price(2_000n), s.ixs.transfer(), s.ixs.memo()]);
+  assert.equal((await s.f.settle(s.payment(other), s.req())).errorReason, "nonce_spent");
+  // A node whose identity cannot be read proves nothing either.
+  s.rpc.setIdentity("NodeA");
+  s.rpc.setIdentityThrows(true);
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  // A swap between the two reads of one proof (the identity is read again after the second read and after the blocks).
+  s.rpc.setIdentityThrows(false);
+  let reads = 0;
+  const real = s.rpc.getIdentity;
+  s.rpc.getIdentity = () => ({ send: async () => { reads++; return reads >= 2 ? { identity: "NodeB" } : { identity: "NodeA" }; } });
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  s.rpc.getIdentity = real;
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "transaction_dropped", "the pinned node is back: the proof holds");
 });

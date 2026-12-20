@@ -91,6 +91,8 @@ const b64json = (v: unknown) => Buffer.from(JSON.stringify(v, (_, x) => (typeof 
 const UNPAID_MAX = 20;
 const UNPAID_WINDOW_MS = 10 * 60_000;
 const MAX_TRACKED = 10_000;
+/** A prefix bucket (used only while the table is full) allows this many times one address's cap: it serves a whole /48 or /24. */
+const OVERFLOW_PREFIX_FACTOR = 5;
 
 /** How long a claim and its result are kept: past the facilitator's 7-day record, so a paid purchase can always be collected. */
 const CLAIM_TTL_SECONDS = 8 * 86_400;
@@ -117,6 +119,17 @@ export function ipBucket(ip: string): string {
   const b = tail ? tail.split(":") : [];
   const groups = [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill("0"), ...b].map((g) => g.toLowerCase().padStart(4, "0"));
   return groups.slice(0, 4).join(":") + "::/64";
+}
+
+/**
+ * The overflow bucket for an address: the IPv6 /48 or the IPv4 /24 around it. When the table of tracked addresses is
+ * full, a new address is counted under this bucket, so a flood from one prefix fills only its own bucket (P-M1).
+ */
+export function ipOverflowBucket(ip: string): string {
+  const b = ipBucket(ip);
+  if (b.endsWith("::/64")) return b.split(":").slice(0, 3).join(":") + "::/48";
+  const v4 = /^(\d+\.\d+\.\d+)\.\d+$/.exec(b);
+  return v4 ? v4[1] + ".0/24" : b;
 }
 
 export interface BuyContext {
@@ -228,11 +241,12 @@ export class Issuer {
   /** POST /credits/buy, transport-free. `payment` is the decoded PAYMENT-SIGNATURE header, if any. */
   async buy(body: unknown, payment: PaymentPayload | undefined, ctx: BuyContext = {}): Promise<BuyResult> {
     const ip = this.attemptKey(ipBucket(ctx.ip ?? "unknown"));
+    const prefix = this.attemptKey("prefix:" + ipOverflowBucket(ctx.ip ?? "unknown"));
     // The slot is taken in one atomic step of the store, so concurrent attempts cannot all pass the check.
     let slot: AttemptSlot | null;
     let counted = true;
     try {
-      slot = await this.reserveUnpaid(ip);
+      slot = await this.reserveUnpaid(ip, prefix);
     } catch {
       // The counter store cannot be read: the attempt is refused unless it is a rightful retry of a claimed payment.
       slot = null;
@@ -286,10 +300,13 @@ export class Issuer {
     return createHmac("sha256", this.config.quoteSecret).update("ringside-credit-unpaid-v1").update(bucket).digest("hex").slice(0, 32);
   }
 
-  private reserveUnpaid(ip: string): Promise<AttemptSlot | null> {
-    return this.unpaid.reserve(ip, this.opts.unpaid?.max ?? UNPAID_MAX, this.opts.unpaid?.windowMs ?? UNPAID_WINDOW_MS, this.now(), {
-      key: "overflow",
+  private reserveUnpaid(ip: string, prefix: string): Promise<AttemptSlot | null> {
+    const max = this.opts.unpaid?.max ?? UNPAID_MAX;
+    // A full table counts a new address under its own /48 (IPv6) or /24 (IPv4), never under one bucket shared by everybody.
+    return this.unpaid.reserve(ip, max, this.opts.unpaid?.windowMs ?? UNPAID_WINDOW_MS, this.now(), {
+      key: prefix,
       maxKeys: this.opts.maxTracked ?? MAX_TRACKED,
+      max: max * OVERFLOW_PREFIX_FACTOR,
     });
   }
 

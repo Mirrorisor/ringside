@@ -12,7 +12,9 @@
 import { connect, type Socket } from "node:net";
 import { connect as tlsConnect } from "node:tls";
 import { randomBytes } from "node:crypto";
-import { closeSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
+import { resolve as resolvePath } from "node:path";
 
 export interface BudgetStore {
   countLastHour(key: string): Promise<number>;
@@ -164,41 +166,17 @@ export class RespClient {
 
 /**
  * MemoryBudget persisted to a small JSON file after every record, so a restart
- * does not reset the day's spend. Takes an exclusive lock file
- * (`<path>.lock`, holding the PID) so a second instance on the same state
- * refuses to start; a lock left by a dead process is taken over. Writes are
- * atomic (temp file + rename). Single instance only: use RedisBudget to share.
+ * does not reset the day's spend. Takes the single-instance lock `<path>.lock`
+ * (see lockStateFile) so a second instance on the same state refuses to start.
+ * Writes are atomic (temp file + rename). Single instance only: use RedisBudget to share.
  */
 export class FileBudget extends MemoryBudget {
-  private lock: string;
-  private locked = false;
+  private lock: StateLock;
 
-  constructor(private path: string) {
+  constructor(private path: string, lockOptions?: LockOptions) {
     super();
-    this.lock = `${path}.lock`;
-    this.acquire();
+    this.lock = lockStateFile(path, lockOptions);
     this.load();
-    process.once("exit", () => this.close());
-  }
-
-  private acquire() {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const fd = openSync(this.lock, "wx", 0o600);
-        writeFileSync(fd, String(process.pid));
-        closeSync(fd);
-        this.locked = true;
-        return;
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-        const pid = Number(readFileSync(this.lock, "utf8").trim());
-        if (Number.isInteger(pid) && pid > 0 && alive(pid)) {
-          throw new Error(`Another instance (pid ${pid}) holds ${this.lock}. Run one instance, or share limits through Redis.`);
-        }
-        unlinkSync(this.lock); // stale: its process is gone
-      }
-    }
-    throw new Error(`Could not take the lock ${this.lock}.`);
   }
 
   private load() {
@@ -238,24 +216,9 @@ export class FileBudget extends MemoryBudget {
     this.save();
   }
 
-  /** Releases the lock (also done on process exit). */
+  /** Releases the lock (also done on process exit and on SIGTERM or SIGINT). */
   close() {
-    if (!this.locked) return;
-    this.locked = false;
-    try {
-      unlinkSync(this.lock);
-    } catch {
-      /* already gone */
-    }
-  }
-}
-
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
+    this.lock.release();
   }
 }
 
@@ -497,17 +460,20 @@ export class RedisSpent implements SpentStore {
 // ---------------------------------------------------------------------------
 
 /** One reserved attempt: "id" names it so it can be given back, "t" is when it was reserved (ms). */
-export type AttemptSlot = { id: string; t: number };
+export type AttemptSlot = { id: string; t: number; /** The bucket the attempt was counted under. */ under?: string; /** True if that is an overflow (prefix) bucket. */ ov?: boolean };
 
 /**
  * Sliding-window attempt counters per key, for limits that must hold across instances and restarts.
  * reserve counts the live attempts of key; if fewer than max are live it records one more and returns its
  * slot, else null. release gives a slot back (an attempt that turned out not to count).
- * overflow, when set, takes the attempts of a key that is not tracked yet once maxKeys keys are tracked,
- * so a full table never forgets a tracked key's attempts.
+ * overflow, when set, takes the attempts of a key that is not tracked yet once maxKeys keys are tracked:
+ * they are counted under overflow.key, which the caller derives from the key's address prefix (a /48 for IPv6, a /24
+ * for IPv4), so a flood from one prefix fills only that prefix's bucket (cap overflow.max, default max). Never one bucket
+ * for everybody. Overflow buckets are bounded too (maxOverflowKeys, default 4 x maxKeys): past that a new prefix is refused.
+ * A full table never forgets a tracked key's attempts: only buckets with no live attempt are evicted, oldest first.
  */
 export interface AttemptStore {
-  reserve(key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number }): Promise<AttemptSlot | null>;
+  reserve(key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number; max?: number; maxOverflowKeys?: number }): Promise<AttemptSlot | null>;
   release(key: string, slot: AttemptSlot): Promise<void>;
 }
 
@@ -517,153 +483,263 @@ function liveOf(xs: AttemptSlot[] | undefined, windowMs: number, now: number) {
   return (xs ?? []).filter((x) => x.t > now - windowMs);
 }
 
-function reserveIn(m: Windows, key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number }): AttemptSlot | null {
-  if (overflow && !liveOf(m.get(key), windowMs, now).length) {
-    let tracked = 0;
-    for (const [k, xs] of m) if (k !== overflow.key && liveOf(xs, windowMs, now).length) tracked++;
-    if (tracked >= overflow.maxKeys) key = overflow.key;
-  }
-  const xs = liveOf(m.get(key), windowMs, now);
-  if (xs.length >= max) {
-    if (xs.length) m.set(key, xs);
-    else m.delete(key);
-    return null;
-  }
-  const slot = { id: randomBytes(8).toString("hex"), t: now };
-  xs.push(slot);
-  m.set(key, xs);
-  return slot;
+/** Work counters, so tests can show that the cost of a request does not grow with the table. */
+export interface AttemptStats {
+  /** Entries looked at while evicting idle ones. */
+  visited: number;
+  bytesWritten: number;
+  appends: number;
+  compactions: number;
 }
 
-function releaseIn(m: Windows, slot: AttemptSlot) {
-  // The attempt may have been counted under the overflow key, so look for its id everywhere.
-  for (const [k, xs] of m) {
-    if (!xs.some((x) => x.id === slot.id)) continue;
-    const rest = xs.filter((x) => x.id !== slot.id);
-    if (rest.length) m.set(k, rest);
-    else m.delete(k);
-    return;
-  }
-}
-
-function sweepWindows(m: Windows, windowMs: number, now: number) {
-  if (!windowMs) return;
-  for (const [k, xs] of m) {
-    const live = liveOf(xs, windowMs, now);
-    if (live.length) m.set(k, live);
-    else m.delete(k);
-  }
-}
-
-/** Single-process attempt counters, in memory. */
+/**
+ * Single-process attempt counters, in memory.
+ * Address buckets (m) and overflow buckets (o, one per address prefix) are each kept in the order they were last used,
+ * oldest first, so idle ones (no live attempt) are evicted from the front in O(1) each, and the table size is the count.
+ */
 export class MemoryAttempts implements AttemptStore {
   protected m: Windows = new Map();
-  private lastSweep = 0;
-  async reserve(key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number }) {
-    if (now - this.lastSweep >= 60_000) {
-      this.lastSweep = now;
-      sweepWindows(this.m, windowMs, now);
-    }
-    // No await before the slot is taken: concurrent callers in one process are counted one after another.
-    return reserveIn(this.m, key, max, windowMs, now, overflow);
-  }
-  async release(key: string, slot: AttemptSlot) {
-    releaseIn(this.m, slot);
-  }
-  get size() {
-    return this.m.size;
-  }
-}
+  protected o: Windows = new Map();
+  readonly stats: AttemptStats = { visited: 0, bytesWritten: 0, appends: 0, compactions: 0 };
 
-/** Attempt counters in one JSON file (mode 600), rewritten atomically: a restart of a single process keeps them. */
-export class FileAttempts extends MemoryAttempts {
-  private windowMs = 0;
-  private lastNow = 0;
-  constructor(private path: string) {
-    super();
-    this.load();
-  }
-  private load() {
-    let raw: string;
-    try {
-      raw = readFileSync(this.path, "utf8");
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
-      // An unreadable file starts empty rather than stopping the service; the windows are short.
-      console.warn("[attempts] cannot read " + this.path + ": starting with empty counters");
-      return;
-    }
-    try {
-      const s = JSON.parse(raw) as Record<string, AttemptSlot[]>;
-      for (const [k, xs] of Object.entries(s)) {
-        const ok = (Array.isArray(xs) ? xs : []).filter((x) => x && typeof x.id === "string" && typeof x.t === "number");
-        if (ok.length) this.m.set(k, ok);
+  /** Drops idle buckets (no live attempt) from the old end. A bucket with a live attempt is never dropped, so no limit is reset. */
+  protected evictIdle(windowMs: number, now: number) {
+    for (const w of [this.m, this.o]) {
+      for (const [k, xs] of w) {
+        this.stats.visited++;
+        if (liveOf(xs, windowMs, now).length) break;
+        w.delete(k);
       }
-    } catch {
-      console.warn("[attempts] cannot parse " + this.path + ": starting with empty counters");
     }
   }
-  private save(now: number) {
-    sweepWindows(this.m, this.windowMs, now);
-    const out: Record<string, AttemptSlot[]> = {};
-    for (const [k, xs] of this.m) out[k] = xs;
-    const tmp = this.path + "." + process.pid + ".tmp";
-    writeFileSync(tmp, JSON.stringify(out), { mode: 0o600 });
-    renameSync(tmp, this.path);
-  }
-  async reserve(key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number }) {
-    this.windowMs = Math.max(this.windowMs, windowMs);
-    this.lastNow = Math.max(this.lastNow, now);
-    const slot = await super.reserve(key, max, windowMs, now, overflow);
-    this.save(now);
+
+  protected take(key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number; max?: number; maxOverflowKeys?: number }): AttemptSlot | null {
+    let w = this.m, k = key, cap = max, ov = false;
+    let xs = liveOf(w.get(k), windowMs, now);
+    // A key with live attempts of its own is always counted under its own key. A new key goes to its prefix's
+    // bucket once the table is full, and that bucket is shared only by the addresses of that prefix.
+    if (overflow && !xs.length && this.m.size >= overflow.maxKeys) {
+      w = this.o;
+      k = overflow.key;
+      cap = overflow.max ?? max;
+      ov = true;
+      xs = liveOf(w.get(k), windowMs, now);
+      // Both tables full of live prefixes: refuse the new one (fail closed) rather than share one global bucket.
+      if (!xs.length && w.size >= (overflow.maxOverflowKeys ?? overflow.maxKeys * 4)) return null;
+    }
+    if (xs.length >= cap) {
+      if (xs.length) w.set(k, xs);
+      else w.delete(k);
+      return null;
+    }
+    const slot: AttemptSlot = { id: randomBytes(8).toString("hex"), t: now, under: k, ...(ov ? { ov: true } : {}) };
+    xs.push(slot);
+    w.delete(k); // move to the young end
+    w.set(k, xs);
     return slot;
   }
+
+  protected drop(slot: AttemptSlot) {
+    const find = (w: Windows, k: string | undefined) => {
+      if (k === undefined) return false;
+      const xs = w.get(k);
+      if (!xs || !xs.some((x) => x.id === slot.id)) return false;
+      const rest = xs.filter((x) => x.id !== slot.id);
+      if (rest.length) w.set(k, rest);
+      else w.delete(k);
+      return true;
+    };
+    if (find(slot.ov ? this.o : this.m, slot.under)) return;
+    // A slot from before a restart carries no bucket: look for its id.
+    for (const w of [this.m, this.o]) for (const k of [...w.keys()]) if (find(w, k)) return;
+  }
+
+  async reserve(key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number; max?: number; maxOverflowKeys?: number }) {
+    this.evictIdle(windowMs, now);
+    // No await before the slot is taken: concurrent callers in one process are counted one after another.
+    return this.take(key, max, windowMs, now, overflow);
+  }
   async release(key: string, slot: AttemptSlot) {
-    await super.release(key, slot);
-    // Sweep against the latest time a caller gave, not the wall clock: the two can differ in tests.
-    this.save(this.lastNow);
+    this.drop(slot);
+  }
+  get size() {
+    return this.m.size + this.o.size;
   }
 }
 
 /**
- * Reserve script: drop the key's attempts older than the window, then add one if fewer than max are live.
- * KEYS[1] the key, KEYS[2] the overflow key (the key itself for none); ARGV: now, window, max, maxKeys, slot id, prefix glob.
- * Returns the key the attempt was counted under, or false when the cap is reached.
+ * Attempt counters kept in an append-only log (mode 600): one line per reserve or release, so an attempt costs one small
+ * append however big the table is. The log is replayed at start, so a restart of a single process keeps the limits, and
+ * it is rewritten from the live attempts (temp file + rename) when as many lines again as it held at the last rewrite
+ * have been appended, which keeps its size bounded by the live table. A torn last line (a crash mid-append) is skipped.
  */
-const RESERVE_LUA = [
-  "local now, win, max, maxk = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])",
-  "local key = KEYS[1]",
-  "redis.call('ZREMRANGEBYSCORE', key, '-inf', now - win)",
-  "if KEYS[2] ~= KEYS[1] and redis.call('ZCARD', key) == 0 then",
-  "  local n = 0",
-  "  local cur = '0'",
-  "  repeat",
-  "    local r = redis.call('SCAN', cur, 'MATCH', ARGV[6], 'COUNT', 1000)",
-  "    cur = r[1]",
-  "    for _, k in ipairs(r[2]) do if k ~= KEYS[2] then n = n + 1 end end",
-  "  until cur == '0'",
-  "  if n >= maxk then key = KEYS[2]; redis.call('ZREMRANGEBYSCORE', key, '-inf', now - win) end",
-  "end",
-  "if redis.call('ZCARD', key) >= max then return false end",
-  "redis.call('ZADD', key, now, ARGV[5])",
-  "redis.call('PEXPIRE', key, win)",
-  "return key",
-].join("\n");
-
-/** Shared attempt counters in Redis: each key is a sorted set of attempt times, and one script reserves atomically. */
-export class RedisAttempts implements AttemptStore {
-  constructor(private redis: RedisLike, private prefix = "ringside:attempts:") {}
-  async reserve(key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number }) {
-    const slot: AttemptSlot & { under?: string } = { id: randomBytes(8).toString("hex"), t: now };
-    const k1 = this.prefix + key;
-    const r = await this.redis.call("EVAL", RESERVE_LUA, 2, k1, overflow ? this.prefix + overflow.key : k1, now, windowMs, max, overflow?.maxKeys ?? 0, slot.id, this.prefix + "*");
-    if (r === null || r === undefined || r === false || r === 0) return null;
-    slot.under = String(r).slice(this.prefix.length);
+export class FileAttempts extends MemoryAttempts {
+  private windowMs = 0;
+  private lastNow = 0;
+  private linesSince = 0;
+  private baseLines = 0;
+  private compactEvery: number;
+  constructor(private path: string, opts: { compactEvery?: number } = {}) {
+    super();
+    this.compactEvery = Math.max(1, opts.compactEvery ?? 1_000);
+    if (this.load()) this.rewrite(); // a torn line or an old snapshot: leave a clean log to append to
+  }
+  /** Replays the log. True if the file needs rewriting (anything but clean log lines). */
+  private load(): boolean {
+    let raw: string;
+    try {
+      raw = readFileSync(this.path, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
+      // An unreadable file starts empty rather than stopping the service; the windows are short.
+      console.warn("[attempts] cannot read " + this.path + ": starting with empty counters");
+      return false;
+    }
+    let dirty = raw.length > 0 && !raw.endsWith("\n");
+    const put = (w: Windows, k: string, slot: AttemptSlot) => {
+      const xs = w.get(k) ?? [];
+      xs.push(slot);
+      w.delete(k);
+      w.set(k, xs);
+    };
+    for (const line of raw.split("\n")) {
+      if (!line) continue;
+      let r: unknown;
+      try {
+        r = JSON.parse(line);
+      } catch {
+        dirty = true;
+        continue;
+      }
+      const o = r as { op?: string; k?: string; id?: string; t?: number; ov?: number };
+      if (o && o.op === "r" && typeof o.k === "string" && typeof o.id === "string" && typeof o.t === "number") {
+        put(o.ov ? this.o : this.m, o.k, { id: o.id, t: o.t, under: o.k, ...(o.ov ? { ov: true } : {}) });
+        this.baseLines++;
+      } else if (o && o.op === "x" && typeof o.id === "string") {
+        this.drop({ id: o.id, t: 0 });
+        this.baseLines++;
+      } else if (o && typeof o === "object" && !o.op) {
+        // The old format: one snapshot object of key -> slots.
+        dirty = true;
+        for (const [k, xs] of Object.entries(o as Record<string, unknown>)) {
+          const ok = (Array.isArray(xs) ? xs : []).filter((x) => x && typeof x.id === "string" && typeof x.t === "number") as AttemptSlot[];
+          if (ok.length) this.m.set(k, ok.map((x) => ({ ...x, under: k })));
+        }
+      } else dirty = true;
+    }
+    return dirty;
+  }
+  private append(rec: object) {
+    const line = JSON.stringify(rec) + "\n";
+    appendFileSync(this.path, line, { mode: 0o600 });
+    this.stats.appends++;
+    this.stats.bytesWritten += Buffer.byteLength(line);
+    this.linesSince++;
+  }
+  /** Rewrites the log from the live attempts. Costs one pass over the table, once per as many appends as the table holds. */
+  private rewrite() {
+    if (this.windowMs) {
+      for (const w of [this.m, this.o]) {
+        for (const [k, xs] of w) {
+          const live = liveOf(xs, this.windowMs, this.lastNow);
+          if (live.length) w.set(k, live);
+          else w.delete(k);
+        }
+      }
+    }
+    const lines: string[] = [];
+    for (const [w, ov] of [[this.m, 0], [this.o, 1]] as const) for (const [k, xs] of w) for (const x of xs) lines.push(JSON.stringify({ op: "r", k, id: x.id, t: x.t, ...(ov ? { ov } : {}) }));
+    const body = lines.length ? lines.join("\n") + "\n" : "";
+    const tmp = this.path + "." + process.pid + ".tmp";
+    writeFileSync(tmp, body, { mode: 0o600 });
+    renameSync(tmp, this.path);
+    this.stats.compactions++;
+    this.stats.bytesWritten += Buffer.byteLength(body);
+    this.baseLines = lines.length;
+    this.linesSince = 0;
+  }
+  private maybeRewrite() {
+    if (this.windowMs && this.linesSince >= Math.max(this.compactEvery, this.baseLines)) this.rewrite();
+  }
+  async reserve(key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number; max?: number; maxOverflowKeys?: number }) {
+    this.windowMs = Math.max(this.windowMs, windowMs);
+    this.lastNow = Math.max(this.lastNow, now);
+    const slot = await super.reserve(key, max, windowMs, now, overflow);
+    if (!slot) return null;
+    try {
+      this.append({ op: "r", k: slot.under, id: slot.id, t: slot.t, ...(slot.ov ? { ov: 1 } : {}) });
+    } catch (e) {
+      this.drop(slot); // never report an attempt that was not saved
+      throw e;
+    }
+    this.maybeRewrite();
     return slot;
   }
   async release(key: string, slot: AttemptSlot) {
-    const under = (slot as AttemptSlot & { under?: string }).under ?? key;
-    await this.redis.call("ZREM", this.prefix + under, slot.id);
+    await super.release(key, slot);
+    this.append({ op: "x", id: slot.id });
+    this.maybeRewrite();
+  }
+}
+
+/**
+ * Reserve script, O(log n) in the table size: no SCAN. Each address bucket is a sorted set of attempt times, and an index
+ * sorted set (bucket -> time last used) says which buckets are live: idle ones are dropped from it by score, and its size is the
+ * table size. A new address goes to its prefix's overflow bucket once the table is full; a bucket with live attempts is never dropped.
+ * KEYS: 1 the address bucket, 2 the address index, 3 the overflow bucket (the address bucket itself for none), 4 the overflow index.
+ * ARGV: now, window, max, maxKeys, slot id, overflow cap, maxOverflowKeys.
+ * Returns {bucket, 0 or 1 for overflow}, or false when a cap is reached.
+ */
+const RESERVE_LUA = [
+  "local now, win, max, maxk = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])",
+  "local omax, maxo = tonumber(ARGV[6]), tonumber(ARGV[7])",
+  "local cut = now - win",
+  "redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cut)",
+  "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', cut)",
+  "if KEYS[3] ~= KEYS[1] and redis.call('ZCARD', KEYS[1]) == 0 and redis.call('ZCARD', KEYS[2]) >= maxk then",
+  "  redis.call('ZREMRANGEBYSCORE', KEYS[4], '-inf', cut)",
+  "  redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', cut)",
+  "  local n = redis.call('ZCARD', KEYS[3])",
+  "  if n == 0 and redis.call('ZCARD', KEYS[4]) >= maxo then return false end",
+  "  if n >= omax then return false end",
+  "  redis.call('ZADD', KEYS[3], now, ARGV[5])",
+  "  redis.call('PEXPIRE', KEYS[3], win)",
+  "  redis.call('ZADD', KEYS[4], now, KEYS[3])",
+  "  redis.call('PEXPIRE', KEYS[4], win)",
+  "  return {KEYS[3], 1}",
+  "end",
+  "if redis.call('ZCARD', KEYS[1]) >= max then return false end",
+  "redis.call('ZADD', KEYS[1], now, ARGV[5])",
+  "redis.call('PEXPIRE', KEYS[1], win)",
+  "redis.call('ZADD', KEYS[2], now, KEYS[1])",
+  "redis.call('PEXPIRE', KEYS[2], win)",
+  "return {KEYS[1], 0}",
+].join("\n");
+
+/** Give a slot back; when its bucket is then empty, take it out of the index. KEYS: bucket, index. ARGV: slot id. */
+const RELEASE_LUA = [
+  "redis.call('ZREM', KEYS[1], ARGV[1])",
+  "if redis.call('ZCARD', KEYS[1]) == 0 then redis.call('ZREM', KEYS[2], KEYS[1]) end",
+  "return 1",
+].join("\n");
+
+/** Shared attempt counters in Redis: each bucket is a sorted set of attempt times, and one script reserves atomically. */
+export class RedisAttempts implements AttemptStore {
+  constructor(private redis: RedisLike, private prefix = "ringside:attempts:") {}
+  private get idxA() { return this.prefix + "~idx:a"; }
+  private get idxO() { return this.prefix + "~idx:o"; }
+  async reserve(key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number; max?: number; maxOverflowKeys?: number }) {
+    const slot: AttemptSlot = { id: randomBytes(8).toString("hex"), t: now };
+    const k1 = this.prefix + key;
+    const r = await this.redis.call("EVAL", RESERVE_LUA, 4, k1, this.idxA, overflow ? this.prefix + overflow.key : k1, this.idxO, now, windowMs, max, overflow?.maxKeys ?? 0, slot.id, overflow?.max ?? max, overflow ? (overflow.maxOverflowKeys ?? overflow.maxKeys * 4) : 0);
+    if (!Array.isArray(r) || r.length < 2) return null;
+    slot.under = String(r[0]).slice(this.prefix.length);
+    if (Number(r[1])) slot.ov = true;
+    return slot;
+  }
+  async release(key: string, slot: AttemptSlot) {
+    const under = slot.under ?? key;
+    await this.redis.call("EVAL", RELEASE_LUA, 2, this.prefix + under, slot.ov ? this.idxO : this.idxA, slot.id);
   }
 }
 
@@ -721,33 +797,250 @@ export class FileSpent implements SpentStore {
 // One process per state file
 // ---------------------------------------------------------------------------
 
+export interface LockOptions {
+  /** A lock whose heartbeat is older than this is stale and may be taken over (default 15 s, RINGSIDE_LOCK_STALE_SECONDS). */
+  staleMs?: number;
+  /** How often the holder refreshes its heartbeat (default a third of staleMs). */
+  heartbeatMs?: number;
+  /** Names this machine (default: hostname plus the machine id when there is one; RINGSIDE_HOST_ID overrides). */
+  hostId?: string;
+  /** Names this boot (default: the kernel's boot id). */
+  bootId?: string;
+  pid?: number;
+  now?: () => number;
+  /** Called when the lock was lost (another process took it: this one stalled for longer than staleMs). Default: log and exit. */
+  onLost?: (why: string) => void;
+}
+
+export interface StateLock {
+  readonly path: string;
+  /** Gives the lock up (only if it is still ours). Safe to call twice. */
+  release(): void;
+}
+
+type LockRecord = { hostId: string; bootId: string; pid: number; instanceId: string; startedAt: number; heartbeat: number };
+
+function defaultHostId(): string {
+  if (process.env.RINGSIDE_HOST_ID) return process.env.RINGSIDE_HOST_ID;
+  let machine = "";
+  try {
+    machine = readFileSync("/etc/machine-id", "utf8").trim().slice(0, 12);
+  } catch {
+    /* none (a container, or not Linux) */
+  }
+  return machine ? `${hostname()}:${machine}` : hostname();
+}
+
+function defaultBootId(): string {
+  try {
+    return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+  } catch {
+    return "unknown";
+  }
+}
+
+const heldLocks = new Set<HeldLock>();
+let lockHooksInstalled = false;
+
 /**
- * Takes an exclusive lock file (path + ".lock", holding the PID) so a second process on the same state refuses
- * to start; a lock left by a dead process is taken over. Released on process exit.
+ * Releases every held lock when the process exits, and on SIGTERM or SIGINT. Node's default for those signals does not
+ * run exit handlers, so a stopped container used to leave its lock behind. With no other handler for the signal this one
+ * releases and then re-raises it (the process still ends by the signal). Where a service installs its own handler (it
+ * drains, then exits), that handler owns shutdown and the exit event releases the lock.
  */
-export function lockStateFile(path: string): void {
-  const lock = path + ".lock";
-  for (let attempt = 0; attempt < 2; attempt++) {
+function installLockHooks() {
+  if (lockHooksInstalled) return;
+  lockHooksInstalled = true;
+  process.on("exit", () => {
+    for (const l of [...heldLocks]) l.release();
+  });
+  for (const sig of ["SIGTERM", "SIGINT"] as const) {
+    const h = () => {
+      if (process.listenerCount(sig) > 1) return;
+      for (const l of [...heldLocks]) l.release();
+      process.removeListener(sig, h);
+      process.kill(process.pid, sig);
+    };
+    process.on(sig, h);
+  }
+}
+
+class HeldLock implements StateLock {
+  private timer: NodeJS.Timeout | undefined;
+  private done = false;
+  constructor(readonly path: string, private rec: LockRecord, private o: { staleMs: number; heartbeatMs: number; now: () => number; onLost: (why: string) => void }) {
+    heldLocks.add(this);
+    installLockHooks();
+    this.timer = setInterval(() => this.beat(), o.heartbeatMs);
+    this.timer.unref();
+  }
+  private ours(): boolean {
     try {
-      const fd = openSync(lock, "wx", 0o600);
-      writeFileSync(fd, String(process.pid));
-      closeSync(fd);
-      process.once("exit", () => {
-        try {
-          if (readFileSync(lock, "utf8").trim() === String(process.pid)) unlinkSync(lock);
-        } catch {
-          /* already gone */
-        }
-      });
-      return;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      const pid = Number(readFileSync(lock, "utf8").trim());
-      if (Number.isInteger(pid) && pid > 0 && alive(pid)) {
-        throw new Error("Another instance (pid " + pid + ") holds " + lock + ". Run one instance, or share state through Redis.");
-      }
-      unlinkSync(lock); // stale: its process is gone
+      return (JSON.parse(readFileSync(this.path, "utf8")) as LockRecord).instanceId === this.rec.instanceId;
+    } catch {
+      return false;
     }
   }
-  throw new Error("Could not take the lock " + lock + ".");
+  private beat() {
+    if (this.done) return;
+    try {
+      if (!this.ours()) {
+        // Gone or replaced. Replaced means another process took over while this one stalled: it must stop.
+        let present = true;
+        try {
+          statSync(this.path);
+        } catch {
+          present = false;
+        }
+        if (present) return this.lost("the lock now belongs to another process");
+        // Deleted by hand: take it back if nobody else did.
+        const fd = openSync(this.path, "wx", 0o600);
+        writeFileSync(fd, JSON.stringify(this.rec));
+        closeSync(fd);
+        console.warn("[lock] " + this.path + " was removed; taken again");
+      }
+      this.rec = { ...this.rec, heartbeat: this.o.now() };
+      const tmp = this.path + "." + this.rec.instanceId + ".tmp";
+      writeFileSync(tmp, JSON.stringify(this.rec), { mode: 0o600 });
+      renameSync(tmp, this.path);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") return this.lost("the lock was taken by another process");
+      console.error("[lock] cannot refresh the heartbeat of " + this.path + ": " + (e as Error).message);
+    }
+  }
+  private lost(why: string) {
+    this.done = true;
+    clearInterval(this.timer);
+    heldLocks.delete(this);
+    this.o.onLost("lost the single-instance lock " + this.path + ": " + why);
+  }
+  release() {
+    if (this.done) return;
+    this.done = true;
+    clearInterval(this.timer);
+    heldLocks.delete(this);
+    try {
+      if (this.ours()) unlinkSync(this.path);
+    } catch {
+      /* already gone */
+    }
+  }
+  get pid() {
+    return this.rec.pid;
+  }
+}
+
+/** What a lock file says: a record, a bare PID from an older version, or unreadable; plus when it was last touched. */
+function readLockFile(lock: string): { rec: Partial<LockRecord> | null; last: number } | null {
+  let raw: string, mtime: number;
+  try {
+    raw = readFileSync(lock, "utf8");
+    mtime = statSync(lock).mtimeMs;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw e;
+  }
+  let rec: Partial<LockRecord> | null = null;
+  try {
+    const j = JSON.parse(raw);
+    if (j && typeof j === "object") rec = j as Partial<LockRecord>;
+    else if (Number.isInteger(j) && j > 0) rec = { pid: j };
+  } catch {
+    /* half-written or garbage: only its mtime tells */
+  }
+  // The newer of the heartbeat the holder wrote and the file's mtime (set by the file system's clock): a clock that
+  // differs between hosts cannot make a live holder look dead.
+  const beat = typeof rec?.heartbeat === "number" ? rec.heartbeat : 0;
+  return { rec, last: Math.max(beat, mtime) };
+}
+
+/**
+ * Takes the single-instance lock for a state file: `<path>.lock`, created exclusively (O_EXCL), holding
+ * {hostId, bootId, pid, instanceId, startedAt, heartbeat}. The holder refreshes the heartbeat every few seconds.
+ * - A lock whose heartbeat is older than staleMs is stale and is taken over, whatever its PID is: a PID means nothing
+ *   after a container restart (the new process can have the old one's PID) or across hosts.
+ * - A lock with a fresh heartbeat refuses the start. If it names another host, the state directory is shared between hosts: refused.
+ * - A stale takeover is serialized by a second exclusive file, and re-checked inside it, so two starters cannot both win.
+ * - Released on process exit, SIGTERM and SIGINT. After a kill -9 the lock is stale staleMs after the last heartbeat.
+ * File stores need local, non-shared storage.
+ */
+export function lockStateFile(path: string, opts: LockOptions = {}): StateLock {
+  const lock = path + ".lock";
+  const staleMs = opts.staleMs ?? (Number(process.env.RINGSIDE_LOCK_STALE_SECONDS) > 0 ? Number(process.env.RINGSIDE_LOCK_STALE_SECONDS) * 1000 : 15_000);
+  const now = opts.now ?? Date.now;
+  const heartbeatMs = opts.heartbeatMs ?? Math.max(50, Math.floor(staleMs / 3));
+  const rec: LockRecord = { hostId: opts.hostId ?? defaultHostId(), bootId: opts.bootId ?? defaultBootId(), pid: opts.pid ?? process.pid, instanceId: randomBytes(8).toString("hex"), startedAt: now(), heartbeat: now() };
+  const refuse = (held: Partial<LockRecord> | null, last: number) => {
+    const ago = Math.max(0, Math.round((now() - last) / 1000));
+    const who = held?.pid !== undefined ? `pid ${held.pid}` : "an unknown process";
+    if (held?.hostId && held.hostId !== rec.hostId) {
+      return new Error(`Another instance on another host (${held.hostId}, ${who}) holds ${lock}, last heartbeat ${ago} s ago. Two hosts must not share one state directory: run one instance, or share state through Redis.`);
+    }
+    return new Error(`Another instance (${who}) holds ${lock}, last heartbeat ${ago} s ago. Run one instance, or share state through Redis. A killed instance's lock goes stale ${Math.round(staleMs / 1000)} s after its last heartbeat.`);
+  };
+  if ([...heldLocks].some((l) => resolvePath(l.path) === resolvePath(lock))) throw new Error(`Another instance (pid ${process.pid}, this process) holds ${lock}.`);
+  const create = () => {
+    const fd = openSync(lock, "wx", 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify(rec));
+    } finally {
+      closeSync(fd);
+    }
+  };
+  const done = () => new HeldLock(lock, rec, { staleMs, heartbeatMs, now, onLost: opts.onLost ?? ((why) => { console.error("[lock] " + why + ": stopping."); process.exit(1); }) });
+  try {
+    create();
+    return done();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+  }
+  const seen = readLockFile(lock);
+  if (seen && now() - seen.last < staleMs) throw refuse(seen.rec, seen.last);
+  // Stale (or just removed): take over under a second exclusive file, and look again inside it.
+  const mutex = lock + ".takeover";
+  let have = false;
+  for (let i = 0; i < 2 && !have; i++) {
+    try {
+      closeSync(openSync(mutex, "wx", 0o600));
+      have = true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      let age = 0;
+      try {
+        age = now() - statSync(mutex).mtimeMs;
+      } catch {
+        continue; // it just went away: try again
+      }
+      if (age >= staleMs) {
+        try {
+          unlinkSync(mutex); // a starter died inside the takeover
+        } catch {
+          /* someone else did */
+        }
+      } else break;
+    }
+  }
+  if (!have) throw new Error(`Another instance is starting on ${lock}. Run one instance, or share state through Redis.`);
+  try {
+    const again = readLockFile(lock);
+    if (again && now() - again.last < staleMs) throw refuse(again.rec, again.last);
+    try {
+      unlinkSync(lock);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    }
+    try {
+      create();
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`Another instance took ${lock} first.`);
+      throw e;
+    }
+    return done();
+  } finally {
+    try {
+      unlinkSync(mutex);
+    } catch {
+      /* gone */
+    }
+  }
 }
