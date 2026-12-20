@@ -239,11 +239,11 @@ no IP address, signature or other request metadata. A file that no longer decode
 removes the file at once, and a delete for a position with no ladder answers `204` too, so the API does not say which positions it
 covers. A delete signed before the held ladder's upload time also answers `204` and deletes nothing, so a replayed delete cannot remove a
 ladder uploaded after it; a retried delete is still `204`. A client whose clock ran fast when it uploaded may see its delete ignored for
-up to a minute: retry it then, or `clear_refresher` on chain, which is enough on its own. Uploads are checked one at a time; more than 8 waiting answer `503 busy`.
+up to a minute: retry it then, or `clear_refresher` on chain, which is enough on its own. An owner's delete is also kept after the ladder is gone, as `<account>.deleted` (the delete's signed time and the owner), so an upload signed at or before that delete is refused with `409 deleted` and cannot put the ladder back, across restarts too. A later upload by the owner stores the ladder and clears it. A ladder dropped by the scan loop is not kept this way. Kept deletes are forgotten once no message signed before them is fresh. Uploads are checked one at a time; more than 8 waiting answer `503 busy`.
 
 Error codes are short strings the page maps to words: the decoder's codes, then `cluster`, `program`, `watchtower`, `stale`,
 `signature`, `cap`, `account`, `closed`, `owner`, `commitment`, `params`, `entry`, `width`, `seq`, `index`, `fmax`, `proof`, `chain`
-(the RPC could not be read, `503`) and `busy`. Statuses: `400` format, `401` signature or time, `409` chain state, `413` size, `422`
+(the RPC could not be read, `503`), `busy` and `deleted`. Statuses: `400` format, `401` signature or time, `409` chain state, `413` size, `422`
 proof, `429` cap.
 
 ## 9. Planner (W PR2)
@@ -288,7 +288,8 @@ The owner's own refresh uses up one seq. The ladder then continues from the next
 - **Listeners.** Uploads on 8793 (section 8) and `GET /health` on 8794, both on the compose network only. The public route for the pilot
   page comes with the page change (W PR5).
 - **Data.** Ladders are files in the `zk-watchtower-data` volume (section 8). The refresh verifying key is copied into the image at
-  `/app/zk/refresh_vkey.json`.
+  `/app/zk/refresh_vkey.json`. The upload API also keeps `api-state.json` there: the last accepted read time per account, and the rate-limit windows per address, per owner and for wrong operator tokens, plus ladder hashes whose proofs failed. It is written after each request that changes it and when the service stops, atomically and owner-only. Addresses are kept as keyed hashes, never as addresses.
+- **Restarts.** Saved read marks mean a read signature accepted before a restart is still refused after it. If the state file is missing (a first start, or the file was lost) or cannot be read, the service logs a warning when it is unreadable and refuses owner reads signed at or before one minute after the start, so no read accepted before the restart can be used again; the owner signs a later read. That cut-off is saved. Saved rate limits continue where they were, and windows that have ended are dropped.
 - **One pass every 5 s** (`ZK_WATCHTOWER_INTERVAL_SECS`), in `watchtower-service.ts`:
   1. Read every covered position, its refresher entry and its market in batched `getMultipleAccountsInfo` calls, then the slot and its
      time (`watchtower-chain.ts`). A mark is usable only as the program would take it: an authority mark within `max_mark_age_slots`, a
