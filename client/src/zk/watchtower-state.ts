@@ -6,11 +6,16 @@
  *
  * Without it a restart forgot all of these, so a read signature accepted before the restart could be used again while still fresh, and
  * every rate limit started over. Address keys are stored as keyed hashes (a random salt kept in the same file), never as addresses.
- * Writes are atomic (temp file, fsync, rename) and owner-only, like the ladder files.
+ * Writes are atomic (temp file, fsync, rename, then fsync of the folder) and owner-only, like the ladder files.
+ *
+ * While the service runs the file carries `open: true`; a clean stop writes it without. A file found open means the last run died, and
+ * whatever it had accepted since its last write is lost (see watchtower-api.ts, where a start after that refuses reads for a minute).
  */
 import { createHmac, randomBytes } from "node:crypto";
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { open as openAsync, unlink as unlinkAsync } from "node:fs/promises";
 import { join } from "node:path";
+import { fsyncDir } from "./watchtower-store.js";
 
 export interface Window {
   start: number;
@@ -34,6 +39,8 @@ export interface SavedState {
   /** Owner reads signed at or before this time are refused (set when the saved marks could not be read at start-up). */
   floor?: number;
   limiters: SavedLimiters;
+  /** True for every write made while the service runs; a clean stop writes false. */
+  open?: boolean;
 }
 
 export interface ApiStateStore {
@@ -41,7 +48,15 @@ export interface ApiStateStore {
   loadLimiters(): SavedLimiters | undefined;
   /** The key an address (or other limiter key) is stored under. */
   keyFor(kind: "ip" | "token", key: string): string;
+  /** Writes the state now, on the calling thread, and returns when it is on disk. */
   save(s: SavedState): void;
+  /**
+   * Writes the state without blocking the calling thread. The copy is taken when it is called; a later `save` or `saveAsync` wins over
+   * one still running, which then leaves the file alone.
+   */
+  saveAsync?(s: SavedState): Promise<void>;
+  /** True when the file read at start says the last run was still going (it did not stop cleanly). */
+  wasOpen?(): boolean;
 }
 
 const FILE = "api-state.json";
@@ -61,8 +76,10 @@ function windows(v: unknown): [string, Window][] | undefined {
 /** The API state file in `dir` (the watchtower's data folder). */
 export class ApiStateFile implements ApiStateStore {
   private salt: string;
-  private cache: { marks?: unknown; floor?: unknown; limiters?: unknown } | undefined;
+  private cache: { marks?: unknown; floor?: unknown; limiters?: unknown; open?: unknown } | undefined;
   private bad: string | undefined;
+  /** Counts writes; a write still running when a newer one starts does not replace the file. */
+  private epoch = 0;
 
   constructor(private readonly dir: string) {
     let text: string | undefined;
@@ -121,8 +138,19 @@ export class ApiStateFile implements ApiStateStore {
     return createHmac("sha256", Buffer.from(this.salt, "hex")).update(`${kind}:${key}`).digest("hex").slice(0, 32);
   }
 
+  wasOpen(): boolean {
+    return this.cache?.open === true;
+  }
+
+  private body(s: SavedState): string {
+    return JSON.stringify({
+      v: 1, salt: this.salt, ...(s.open ? { open: true } : {}), marks: s.marks, ...(s.floor !== undefined ? { floor: s.floor } : {}), limiters: s.limiters,
+    });
+  }
+
   save(s: SavedState): void {
-    const body = JSON.stringify({ v: 1, salt: this.salt, marks: s.marks, ...(s.floor !== undefined ? { floor: s.floor } : {}), limiters: s.limiters });
+    this.epoch++;
+    const body = this.body(s);
     const tmp = join(this.dir, `.${FILE}.${process.pid}.tmp`);
     const fd = openSync(tmp, "w", 0o600);
     try {
@@ -132,6 +160,40 @@ export class ApiStateFile implements ApiStateStore {
       closeSync(fd);
     }
     renameSync(tmp, join(this.dir, FILE));
+    fsyncDir(this.dir);
     this.bad = undefined;
+  }
+
+  async saveAsync(s: SavedState): Promise<void> {
+    const mine = ++this.epoch;
+    const body = this.body(s); // the copy: later changes to the tables do not reach this write
+    const tmp = join(this.dir, `.${FILE}.${process.pid}.${mine}.tmp`);
+    try {
+      const f = await openAsync(tmp, "w", 0o600);
+      try {
+        await f.writeFile(body);
+        await f.sync();
+      } finally {
+        await f.close();
+      }
+      // A newer write (a stop's save, usually) started meanwhile: this copy is older, so it must not replace theirs. The check and the
+      // rename run together, with nothing awaited between, and `save` runs on this same thread.
+      if (this.epoch !== mine) {
+        await unlinkAsync(tmp).catch(() => {});
+        return;
+      }
+      renameSync(tmp, join(this.dir, FILE));
+      this.bad = undefined;
+    } catch (e) {
+      await unlinkAsync(tmp).catch(() => {});
+      throw e;
+    }
+    // The folder's own fsync, off this thread like the file's. A platform that cannot open a folder keeps the file's fsync only.
+    try {
+      const dirHandle = await openAsync(this.dir, "r");
+      try { await dirHandle.sync(); } finally { await dirHandle.close(); }
+    } catch {
+      // not supported here
+    }
   }
 }
