@@ -108,3 +108,113 @@ test("without paid reads, over the limit is still a plain 429", async () => {
     assert.equal(r.headers.get("payment-required"), null);
   } finally { server.close(); }
 });
+
+test("OC-10: an unconfirmed settle offers no new quote, and the same payment is served once it confirms", async () => {
+  let confirmed = false, served = 0;
+  const st = { async settle(payload, req) {
+    if (!confirmed) return { success: false, errorReason: "unconfirmed", errorMessage: "wait", transaction: "Sig", network: req.network };
+    if (served++) return { success: false, errorReason: "nonce_spent", errorMessage: "spent", transaction: "", network: req.network };
+    return { success: true, payer: "P", transaction: "Sig", network: req.network, amount: "1000" };
+  } };
+  const { server, base } = await serve(new PaidReads(cfg, st));
+  try {
+    await fetch(`${base}/agent/markets`); // the free call
+    const q = await fetch(`${base}/agent/markets`);
+    const required = dec(q.headers.get("payment-required"));
+    const header = enc({ x402Version: 2, accepted: required.accepts[0], payload: { transaction: "AAAA" } });
+    const first = await fetch(`${base}/agent/markets/1`, { headers: { "payment-signature": header } });
+    assert.equal(first.status, 402);
+    assert.equal((await first.json()).error, "unconfirmed");
+    assert.equal(first.headers.get("payment-required"), null);
+    confirmed = true;
+    assert.equal((await fetch(`${base}/agent/markets/1`, { headers: { "payment-signature": header } })).status, 200);
+    // A replay of the delivered payment is not served again.
+    assert.equal((await fetch(`${base}/agent/markets/1`, { headers: { "payment-signature": header } })).status, 402);
+  } finally { server.close(); }
+});
+
+// --- Fix round 1 (OC-10 follow-ups) ---
+import { MemoryPending } from "../dist/budget.js";
+
+function flaky() {
+  const st = { landed: false, calls: 0 };
+  st.settle = async (payload, req) => {
+    st.calls++;
+    return st.landed ? { success: true, payer: "Payer", transaction: "Sig", network: req.network, amount: req.amount }
+      : { success: false, errorReason: "unconfirmed", errorMessage: "wait", transaction: "Sig", network: req.network };
+  };
+  return st;
+}
+const payFor = (p, tx = "AAAA", over = {}) => ({ x402Version: 2, accepted: p.requirements(), payload: { transaction: tx }, ...over });
+
+test("OC-10: a paid read survives a restart, is bound to its path and payment, and is served once", async () => {
+  const st = flaky(), store = new MemoryPending();
+  let t = 1_000_000;
+  const a = new PaidReads(cfg, st, { now: () => t, store });
+  const pay = payFor(a);
+  assert.equal((await a.charge("/agent/markets/1", pay)).status, 402);
+  // Restart: the claim is in the shared store. Another path, or the same nonce with different payment bytes, is refused.
+  const b = new PaidReads(cfg, st, { now: () => t, store });
+  assert.equal((await b.charge("/agent/markets/2", pay)).body.error, "nonce_bound");
+  assert.equal((await b.charge("/agent/markets/1", { ...pay, payload: { transaction: "FORGED" } })).body.error, "nonce_bound");
+  const callsBefore = st.calls;
+  // Collected after the quote expired, once the payment lands.
+  st.landed = true;
+  t += 600_000;
+  assert.equal((await b.charge("/agent/markets/1", pay)).ok, true);
+  assert.equal(st.calls, callsBefore + 1);
+  // A replay of the delivered payment is not served again, even through another instance.
+  const c = new PaidReads(cfg, st, { now: () => t, store });
+  const again = await c.charge("/agent/markets/1", pay);
+  assert.equal(again.ok, false);
+  assert.equal(again.body.error, "nonce_spent");
+});
+
+test("OC-10: an expired quote with no claim is refused", async () => {
+  let t = 1_000_000;
+  const p = new PaidReads(cfg, flaky(), { now: () => t, store: new MemoryPending() });
+  const pay = payFor(p);
+  t += 600_000;
+  assert.equal((await p.charge("/agent/markets/1", pay)).body.error, "quote_invalid");
+});
+
+// --- Fix round 2 ---
+test("OC-10 I-A/I-B: a claimed paid read is collected after a price change and days later, and concurrent retries serve it once", async () => {
+  const st = flaky(), store = new MemoryPending();
+  let t = 1_000_000;
+  const conf = { ...cfg };
+  const a = new PaidReads(conf, st, { now: () => t, store });
+  const pay = payFor(a);
+  assert.equal((await a.charge("/agent/markets/1", pay)).body.error, "unconfirmed");
+  st.landed = true;
+  conf.price = 5_000n; // the price changed
+  t += 3 * 86_400_000; // days later
+  const b = new PaidReads(conf, st, { now: () => t, store });
+  const outs = await Promise.all([1, 2, 3].map(() => b.charge("/agent/markets/1", pay)));
+  assert.equal(outs.filter((o) => o.ok).length, 1, "served once");
+  assert.ok(outs.filter((o) => !o.ok).every((o) => o.body.error === "nonce_spent"));
+});
+
+test("OC-10: a claim lives longer than the facilitator's 7-day record, and a proven drop frees the quote", async () => {
+  const ttls = [];
+  const inner = new MemoryPending();
+  const store = { add: (k, v, ttl) => (ttls.push(ttl), inner.add(k, v, ttl)), put: (k, v, ttl) => inner.put(k, v, ttl), get: (k) => inner.get(k), del: (k) => inner.del(k) };
+  let dropped = false;
+  const st = { async settle(p, r) { return { success: false, errorReason: dropped ? "transaction_dropped" : "unconfirmed", errorMessage: "x", transaction: "Sig", network: r.network }; } };
+  const p = new PaidReads(cfg, st, { now: () => 1_000_000, store });
+  const pay = payFor(p);
+  await p.charge("/agent/markets/1", pay);
+  assert.ok(ttls.every((x) => x >= 7 * 86_400));
+  dropped = true;
+  assert.equal((await p.charge("/agent/markets/1", pay)).body.error, "transaction_dropped");
+  assert.equal(await inner.get("read-claim:" + pay.accepted.extra.nonce), null);
+});
+
+test("OC-10 round 3: a claim is not deleted on nonce_spent (a twin of the payment may be in flight)", async () => {
+  const inner = new MemoryPending();
+  const st = { async settle(p, r) { return { success: false, errorReason: "nonce_spent", errorMessage: "x", transaction: "", network: r.network }; } };
+  const p = new PaidReads(cfg, st, { now: () => 1_000_000, store: inner });
+  const pay = payFor(p);
+  assert.equal((await p.charge("/agent/markets/1", pay)).body.error, "nonce_spent");
+  assert.notEqual(await inner.get("read-claim:" + pay.accepted.extra.nonce), null);
+});
