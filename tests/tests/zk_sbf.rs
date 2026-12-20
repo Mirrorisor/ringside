@@ -1,7 +1,12 @@
 //! M5: the zk program as built for SBF, run under program-test, with the compute units of its heaviest paths checked against the
 //! budgets the client sets (400k for proof-verifying instructions, the 200k default otherwise). A stack-frame overflow in SBF also
 //! fails these at run time. Ignored by default: they need the SBF build.
-//! Run: scripts/check-zk-sbf.sh (builds, checks stack warnings, then runs these), or after a build:
+//!
+//! Since the switch to BLS12-381 these cannot run: every case opens a position with a proof, and the verifier calls Solana's
+//! BLS12-381 syscalls (SIMD-0388), which this program-test (2.3) does not provide. The compute checks now run the SBPFv3 build on a
+//! local solana-test-validator 4.3.0 (scripts/check-zk-compute.sh, CI job `zk-compute`), including forfeit over a full mark ring.
+//! Not covered there yet: the insurance top-up open, the refund into a new claim account and the Pyth late fill. They are kept
+//! here for when the test suite moves to a program-test with those syscalls.
 //!   cd tests && cargo test --test zk_sbf -- --ignored --nocapture
 
 mod zk_common;
