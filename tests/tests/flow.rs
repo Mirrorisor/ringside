@@ -3884,7 +3884,6 @@ async fn close_position_legacy_position_without_payer_returns_rent_to_owner_and_
     let err = l.env.send(&[close_position_ix(trader.pubkey(), trader.pubkey(), fx.market, side, sponsor.pubkey())], &[&trader]).await.unwrap_err();
     assert_eq!(custom_error(err), perr(perps::PerpsError::SettlementUnclaimed));
     edit::<perps::Position>(&mut l.env, pos_key, |p| p.collateral = 0).await;
-    let pp: perps::Position = l.env.get(pos_key).await;
 
     // Make it look like a position created before this release: old size, no payer tail.
     let mut acc = l.env.ctx.banks_client.get_account(pos_key).await.unwrap().unwrap();
@@ -3892,7 +3891,9 @@ async fn close_position_legacy_position_without_payer_returns_rent_to_owner_and_
     let rent = l.env.ctx.banks_client.get_rent().await.unwrap().minimum_balance(perps::POSITION_LEN);
     acc.lamports = rent;
     l.env.ctx.set_account(&pos_key, &acc.into());
-    let aa = l.env.ctx.banks_client.get_account(pos_key).await.unwrap().unwrap();
+    // The next close is byte-for-byte the transaction refused above; a new slot gives it a new blockhash so the
+    // bank runs it instead of returning the cached result for the same signature.
+    l.env.warp(1).await;
     let err = l.env.send(&[close_position_ix(trader.pubkey(), trader.pubkey(), fx.market, side, sponsor.pubkey())], &[&trader]).await.unwrap_err();
     assert_eq!(custom_error(err), perr(perps::PerpsError::WrongRentPayer), "legacy rent goes to the owner");
     let before = l.env.ctx.banks_client.get_balance(trader.pubkey()).await.unwrap();
