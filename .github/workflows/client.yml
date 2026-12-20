@@ -11,6 +11,21 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # CR-13: a live Redis for Redis-backed tests. The payments tests (payments stack) start their own redis-server
+    # and skip when the binary is missing, so redis-server is installed on the runner below; REDIS_URL points at
+    # this service for tests that connect to an existing server.
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      REDIS_URL: redis://127.0.0.1:6379
     defaults:
       run:
         working-directory: client
@@ -24,6 +39,12 @@ jobs:
       - run: npm ci
       # zk/spec/math.mjs (the reference maths some client tests compare against) needs zk's own deps
       - run: npm ci --prefix ../zk
+      - name: Install redis-server and check the Redis service
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q redis-server
+          redis-server --version
+          for i in $(seq 1 30); do [ "$(redis-cli -u "$REDIS_URL" ping 2>/dev/null)" = PONG ] && break; sleep 1; done
+          redis-cli -u "$REDIS_URL" ping | grep -qx PONG
       - run: npx tsc --noEmit
       - run: npm test
       # Dependency audit for client/ and zk/. The full report is printed for visibility; the job fails only on a critical

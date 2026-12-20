@@ -6,12 +6,16 @@
 # Usage: scripts/check-zk-sbf.sh   (from anywhere; needs cargo-build-sbf)
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
+. "$root/scripts/sbf-common.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 cd "$root/programs/ringside_zk_perps"
 cargo-build-sbf --features devnet --arch v3 --tools-version v1.57 2>&1 | tee "$tmp/build-v3.log"
 cargo-build-sbf --features devnet --tools-version v1.57 --sbf-out-dir "$tmp/so" 2>&1 | tee "$tmp/build-test.log"
+# The deploy build must be SBPFv3 (ELF e_flags 0x3).
+require_sbpfv3 "$root/target/deploy/ringside_zk_perps.so"
+
 if grep -qi "stack offset" "$tmp/build-v3.log" "$tmp/build-test.log"; then
   grep -i "stack offset" "$tmp/build-v3.log" "$tmp/build-test.log" | sort -u
   echo "error: a zk program function overflows the 4 KB SBF stack frame" >&2
