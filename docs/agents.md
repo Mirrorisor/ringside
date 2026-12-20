@@ -104,10 +104,27 @@ Ringside runs its own (decision 4), for x402 v2 `exact` with USDC on Solana. Pac
 
 **Running it.** `RPC_URL` must be **one pinned node, never a load-balanced URL** (`api.devnet.solana.com` and most provider URLs are
 balanced), with `--enable-rpc-transaction-history` and enough ledger to cover the history window (1 day by default,
-`historyWindowMs`). A payment left unresolved is declared dropped only from a clean "not found" on a node whose ledger
+`historyWindowMs`, `FACILITATOR_HISTORY_WINDOW_HOURS`). A payment left unresolved is declared dropped only from a clean "not found" on a node whose ledger
 (`minimumLedgerSlot`) reaches back to the send slot, read twice; those reads are separate calls, so they must reach the same node.
-The facilitator prints this rule at startup and warns when the URL looks like a known pool. Use `FACILITATOR_REDIS_URL` when more than
-one process runs (the file store is safe for one process only).
+The facilitator prints this rule at startup and then checks the node before it listens:
+
+- It reads the node's identity (`getIdentity`) five times. Two different identities mean the URL reaches more than one node, and the start is refused.
+- A host known to be a load-balanced pool is refused. `FACILITATOR_ALLOW_RPC_POOL=1` turns that refusal into a note, for devnet only; the identity check still runs.
+- A history search the node refuses (transaction history not enabled) refuses the start.
+- The oldest block the node keeps must be at least the history window old. A node that cannot report its oldest slot (`minimumLedgerSlot`) is refused.
+
+The drop proof still checks ledger coverage on every read, so the startup check is an early warning, not the only guard.
+
+**Stores.** The facilitator, the credit issuer and the indexer's paid reads need `FACILITATOR_REDIS_URL`, `ISSUER_REDIS_URL` or
+`INDEXER_REDIS_URL` so several instances share one store. Without Redis a service starts only with `FACILITATOR_SINGLE_INSTANCE=1`,
+`ISSUER_SINGLE_INSTANCE=1` or `INDEXER_SINGLE_INSTANCE=1`, and then keeps its state in files for exactly one process. In that mode the
+facilitator also keeps burned nonces in a file beside `FACILITATOR_STATE_FILE`, so a restart does not forget them, and the issuer and the
+indexer take a lock file that refuses a second process on the same state (the facilitator's fee budget file already did).
+
+**Unpaid-attempt cap.** The issuer's per-address cap on unpaid attempts (20 per 10 minutes) is counted in the same store: Redis when
+`ISSUER_REDIS_URL` is set, else `unpaid.json` beside the keys. Addresses are stored only as keyed hashes. The table tracks up to
+`MAX_TRACKED` (10,000) addresses; when it is full, attempts from addresses not yet tracked share one overflow count with the same cap,
+instead of pushing out a tracked address, so filling the table does not reset an address that is already capped.
 
 ## 6. Credits
 

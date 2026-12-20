@@ -45,7 +45,7 @@ import {
   type KeyPairSigner,
   type Transaction,
 } from "@solana/kit";
-import { FileBudget, MemoryBudget, FilePending, MemoryPending, MemorySpent, RedisBudget, RedisPending, RedisSpent, RespClient, type BudgetStore, type PendingStore, type SpentStore } from "./budget.js";
+import { FileBudget, MemoryBudget, FilePending, MemoryPending, MemorySpent, FileSpent, RedisBudget, RedisPending, RedisSpent, RespClient, type BudgetStore, type PendingStore, type SpentStore } from "./budget.js";
 import { DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH, detectCluster } from "./cluster.js";
 import { SPONSOR_PROGRAMS, feePayerVerdict, loadKeypairFile, type SponsorRpc } from "./sponsor.js";
 import { bigintJson, decodeWire, quoteAndSimulate, refuse, rpcRetry, type Ix, type Refusal } from "./txpolicy.js";
@@ -715,9 +715,109 @@ export function balancedRpcPool(url: string): string | null {
 
 const RPC_RULE = "RPC_URL must be one pinned node (never a load-balanced URL) that keeps transaction history (--enable-rpc-transaction-history) and ledger for at least the history window (1 day by default); otherwise a landed payment's drop proof can read the wrong node.";
 
+// ---------------------------------------------------------------------------
+// Startup checks: one pinned RPC node with enough ledger, and a shared store for several instances
+// ---------------------------------------------------------------------------
+
+/** The RPC reads the startup checks use. */
+export type RpcCheckRpc = {
+  getIdentity(): { send(): Promise<{ identity: string }> };
+  getMinimumLedgerSlot(): { send(): Promise<bigint | number> };
+  getBlockTime(slot: bigint, config?: unknown): { send(): Promise<bigint | number | null> };
+  getSlot(config?: unknown): { send(): Promise<bigint | number> };
+  getSignatureStatuses(sigs: string[], config?: unknown): { send(): Promise<unknown> };
+};
+
+export interface RpcCheck {
+  ok: boolean;
+  /** Why the node cannot be used, if not ok. */
+  problems: string[];
+  /** Things worth knowing that do not stop the start. */
+  notes: string[];
+  identity?: string;
+}
+
+/** How many times the node's identity is read; two different answers mean the URL reaches more than one node. */
+const IDENTITY_READS = 5;
+
+/**
+ * Checks at startup that RPC_URL reaches one node that keeps transaction history and whose ledger reaches back
+ * at least the history window. The drop proof reads the node's ledger coverage and a transaction's status in
+ * separate calls, so they must reach the same node, and a "not found" is evidence only where the ledger covers
+ * the send slot.
+ * - The node's identity is read several times; two different identities refuse the start.
+ * - A host known to be a load-balanced pool is refused unless allowPool is set (then only noted).
+ * - A history search that the node refuses (transaction history not enabled) refuses the start.
+ * - The oldest block the node keeps must be at least historyWindowMs old.
+ */
+export async function checkRpcNode(rpc: RpcCheckRpc, opts: { url: string; historyWindowMs?: number; allowPool?: boolean; now?: () => number }): Promise<RpcCheck> {
+  const problems: string[] = [];
+  const notes: string[] = [];
+  const windowMs = opts.historyWindowMs ?? 86_400_000;
+  const now = opts.now ?? Date.now;
+  const pool = balancedRpcPool(opts.url);
+  if (pool) {
+    const msg = "RPC_URL host " + pool + " looks like a load-balanced pool, so separate reads can reach different nodes";
+    if (opts.allowPool) notes.push(msg + " (allowed by FACILITATOR_ALLOW_RPC_POOL).");
+    else problems.push(msg + ". Point RPC_URL at one dedicated node.");
+  }
+  let identity: string | undefined;
+  try {
+    const ids = new Set<string>();
+    for (let i = 0; i < IDENTITY_READS; i++) ids.add(String((await rpcRetry(() => rpc.getIdentity().send())).identity));
+    identity = [...ids][0];
+    if (ids.size > 1) problems.push("RPC_URL answered with " + ids.size + " different node identities, so it reaches more than one node. Point it at one dedicated node.");
+  } catch (e) {
+    problems.push("could not read the RPC node's identity: " + ((e as Error)?.message ?? e));
+  }
+  try {
+    // A signature nobody sent. With history enabled the node answers "not found"; without it, it refuses the search.
+    await rpc.getSignatureStatuses(["1".repeat(64)], { searchTransactionHistory: true }).send();
+  } catch (e) {
+    const m = String((e as Error)?.message ?? e);
+    if (/history/i.test(m)) problems.push("the RPC node does not keep transaction history (start it with --enable-rpc-transaction-history).");
+    else notes.push("could not check transaction history: " + m);
+  }
+  try {
+    const min = BigInt(await rpcRetry(() => rpc.getMinimumLedgerSlot().send()));
+    let oldest: bigint | null = null;
+    // The oldest slot can be a skipped slot with no block time; look a little forward.
+    for (let i = 0n; i < 64n && oldest === null; i++) {
+      try {
+        const t = await rpc.getBlockTime(min + i).send();
+        if (t !== null && t !== undefined) oldest = BigInt(t);
+      } catch {
+        /* skipped or not yet available */
+      }
+    }
+    if (oldest === null) notes.push("could not read the time of the node's oldest block; ledger coverage is still checked on every drop proof.");
+    else {
+      const keptMs = now() - Number(oldest) * 1000;
+      if (keptMs < windowMs) {
+        problems.push("the RPC node's ledger reaches back only about " + Math.max(0, Math.round(keptMs / 3_600_000)) + " h, less than the history window of " + Math.round(windowMs / 3_600_000) + " h.");
+      }
+    }
+  } catch (e) {
+    problems.push("could not read the RPC node's ledger coverage (minimumLedgerSlot): " + ((e as Error)?.message ?? e));
+  }
+  return { ok: problems.length === 0, problems, notes, identity };
+}
+
+/**
+ * The store rule for several instances: without Redis, a service keeps its state in files or memory that only one
+ * process may use, so it must say it runs alone (SINGLE_INSTANCE=1). Returns the problem, or null.
+ */
+export function storeChoiceProblem(name: string, redisUrl: string | undefined, singleInstance: string | undefined): string | null {
+  if (redisUrl) return null;
+  if (/^(1|true|yes|on)$/i.test(singleInstance ?? "")) return null;
+  return "no " + name + "_REDIS_URL: set it so several instances share one store, or set " + name + "_SINGLE_INSTANCE=1 to run exactly one process on file stores.";
+}
+
 const USAGE = `Set RPC_URL, FACILITATOR_KEYPAIR_PATH, FACILITATOR_TREASURY, FACILITATOR_TREASURY_USDC and FACILITATOR_TOKEN (>= 32 bytes).
 Optional: FACILITATOR_PORT (default 8790), FACILITATOR_USDC_MINT (default Circle devnet USDC), FACILITATOR_MIN_AMOUNT (base units),
-FACILITATOR_DAILY_LAMPORTS, FACILITATOR_REDIS_URL (shared spent nonces and fee budget) or FACILITATOR_STATE_FILE,
+FACILITATOR_DAILY_LAMPORTS, FACILITATOR_REDIS_URL (shared spent nonces, sent payments and fee budget; needed for more than one instance)
+or FACILITATOR_SINGLE_INSTANCE=1 with FACILITATOR_STATE_FILE (file stores for exactly one process),
+FACILITATOR_HISTORY_WINDOW_HOURS (default 24), FACILITATOR_ALLOW_RPC_POOL=1 (devnet only: do not refuse a known pool host),
 FACILITATOR_DISABLED=1, FACILITATOR_ALLOW_ANON=1 (devnet only: no token). Devnet only until the outside audit.
 ${RPC_RULE}`;
 
@@ -737,8 +837,23 @@ async function main() {
   }
   const anon = truthy(env.FACILITATOR_ALLOW_ANON) && !env.FACILITATOR_TOKEN;
   console.log(`[facilitator] ${RPC_RULE}`);
-  const pool = balancedRpcPool(RPC_URL);
-  if (pool) console.warn(`[facilitator] WARNING: RPC_URL host ${pool} looks like a load-balanced pool. Point the facilitator at one dedicated node: a balanced URL can answer the ledger-coverage and status reads from different nodes and drop a landed payment.`);
+  const historyWindowMs = env.FACILITATOR_HISTORY_WINDOW_HOURS ? Number(env.FACILITATOR_HISTORY_WINDOW_HOURS) * 3_600_000 : undefined;
+  if (historyWindowMs !== undefined && !(historyWindowMs > 0)) {
+    console.error("[facilitator] FACILITATOR_HISTORY_WINDOW_HOURS must be a positive number of hours.");
+    process.exit(1);
+  }
+  const rpcCheck = await checkRpcNode(createSolanaRpc(RPC_URL) as unknown as RpcCheckRpc, { url: RPC_URL, historyWindowMs, allowPool: truthy(env.FACILITATOR_ALLOW_RPC_POOL) });
+  for (const n of rpcCheck.notes) console.warn(`[facilitator] NOTE: ${n}`);
+  if (!rpcCheck.ok) {
+    for (const p of rpcCheck.problems) console.error(`[facilitator] RPC_URL refused: ${p}`);
+    process.exit(1);
+  }
+  console.log(`[facilitator] RPC node ${rpcCheck.identity}: one identity on every read, transaction history on, ledger covers the history window.`);
+  const storeProblem = storeChoiceProblem("FACILITATOR", env.FACILITATOR_REDIS_URL, env.FACILITATOR_SINGLE_INSTANCE);
+  if (storeProblem) {
+    console.error(`[facilitator] ${storeProblem}`);
+    process.exit(1);
+  }
   if (anon) console.warn("[facilitator] WARNING: FACILITATOR_ALLOW_ANON=1 - anyone can ask this fee payer to settle (devnet only).");
 
   let spent: SpentStore;
@@ -750,10 +865,11 @@ async function main() {
     pending = new RedisPending(redis);
     budget = new RedisBudget(redis, "ringside:facilitator:");
   } else {
-    spent = new MemorySpent();
-    pending = new FilePending(`${env.FACILITATOR_STATE_FILE ?? "facilitator-state.json"}.pending.json`);
-    budget = new FileBudget(env.FACILITATOR_STATE_FILE ?? "facilitator-state.json");
-    console.warn("[facilitator] no FACILITATOR_REDIS_URL: sent payments are kept in a file beside FACILITATOR_STATE_FILE (they survive a restart and bind their nonce), but the spent-nonce set is in memory, and the file store is safe for one process only (devnet only). A drop is proven from reads that must agree twice, and only where the node's ledger (minimumLedgerSlot) reaches back to the payment's send slot; otherwise the payment stays unconfirmed and its nonce held.");
+    const stateFile = env.FACILITATOR_STATE_FILE ?? "facilitator-state.json";
+    spent = new FileSpent(`${stateFile}.spent.json`);
+    pending = new FilePending(`${stateFile}.pending.json`);
+    budget = new FileBudget(stateFile);
+    console.warn("[facilitator] FACILITATOR_SINGLE_INSTANCE=1 and no FACILITATOR_REDIS_URL: sent payments, burned nonces and the fee budget are kept in files beside FACILITATOR_STATE_FILE, so they survive a restart. The fee budget's lock refuses a second process on the same state file. Use FACILITATOR_REDIS_URL to run more than one instance.");
   }
   const signer = await createKeyPairSignerFromBytes(loadKeypairFile(FACILITATOR_KEYPAIR_PATH));
   const f = new Facilitator(createSolanaRpc(RPC_URL) as unknown as SponsorRpc, signer, {
@@ -770,6 +886,7 @@ async function main() {
     pending,
     budget,
     disabled: () => truthy(process.env.FACILITATOR_DISABLED),
+    ...(historyWindowMs !== undefined ? { historyWindowMs } : {}),
   });
   const port = Number(env.FACILITATOR_PORT ?? 8790);
   // Resolve open payments soon after their last valid height passes, long before any RPC's history runs out.

@@ -218,10 +218,13 @@ only until the outside audit. When you run them:
 
 - **Facilitator RPC:** `RPC_URL` must be one pinned devnet node that you control, **never a load-balanced URL** such as
   `api.devnet.solana.com` or a provider pool, run with `--enable-rpc-transaction-history` and keeping ledger for at least the
-  facilitator's history window (1 day by default). The facilitator prints this rule at startup and warns on a known pool host. See
-  `docs/agents.md`, section 5.
-- **Stores:** set `FACILITATOR_REDIS_URL`, `ISSUER_REDIS_URL` and `INDEXER_REDIS_URL` if more than one process of a service runs. The
-  file fallbacks are safe for one process only, and each service says so at startup.
+  facilitator's history window (1 day by default). At startup the facilitator checks this: it refuses a known pool host, a URL that
+  answers with more than one node identity, a node without transaction history, and a node whose ledger is shorter than the history
+  window. See `docs/agents.md`, section 5.
+- **Stores:** set `FACILITATOR_REDIS_URL`, `ISSUER_REDIS_URL` and `INDEXER_REDIS_URL` so several instances of a service share one store.
+  Without Redis, a service starts only with `FACILITATOR_SINGLE_INSTANCE=1`, `ISSUER_SINGLE_INSTANCE=1` or `INDEXER_SINGLE_INSTANCE=1`,
+  which keeps state in files for exactly one process; a lock file refuses a second process on the same state. The issuer keeps its
+  unpaid-attempt counts in the same store.
 
 ## Notes
 
