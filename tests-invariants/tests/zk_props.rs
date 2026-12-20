@@ -5,7 +5,7 @@
 use anchor_lang::{AccountDeserialize, AccountSerialize, Discriminator, Space};
 use proptest::prelude::*;
 use ringside_zk_perps as zk;
-use zk::{MarkEntry, ZkAccount, ZkMarket, ZkMarketExt, INDEX_MAX, MARK_RING_LEN, PRICE_BITS};
+use zk::{MarkEntry, ZkAccount, ZkMarket, ZkMarketExt, INDEX_MAX, INSURANCE_TOPUP_KEEP_REWARDS, MARK_RING_LEN, PRICE_BITS};
 
 fn cases() -> u32 {
     std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000)
@@ -224,6 +224,53 @@ proptest! {
         if let (Some(a), Some(b)) = (zk::pyth_q64(p.min(q), exp), zk::pyth_q64(p.max(q), exp)) {
             prop_assert!(a <= b);
         }
+    }
+
+    /// ZKP-09 insurance moves value only between `lp_capital` and `insurance`: a top-up or a repayment keeps their sum, a top-up
+    /// never lifts LP capital past the reserve nor leaves insurance below its keep (10 keeper rewards), a repayment never takes LP
+    /// capital below the reserve nor repays more than was lent, and a repayment right after a top-up repays nothing.
+    #[test]
+    fn insurance_moves_conserve_value(
+        lp in 0u64..(1u64 << 50), ins in 0u64..(1u64 << 50), reward in 0u64..(1u64 << 30), reserve in 0u128..(1u128 << 51), lent in 0u64..(1u64 << 50),
+    ) {
+        let mut m: ZkMarket = zeroed();
+        (m.lp_capital, m.insurance, m.keeper_reward, m.liable_payout_total) = (lp, ins, reward, reserve);
+        let mut ext: ZkMarketExt = zeroed();
+        ext.ins_lent = lent;
+        let sum = m.lp_capital as u128 + m.insurance as u128;
+
+        let d = zk::top_up(&mut m, &mut ext).unwrap();
+        prop_assert_eq!(m.lp_capital as u128 + m.insurance as u128, sum);
+        prop_assert_eq!(ext.ins_lent, lent + d);
+        if d > 0 {
+            prop_assert!(m.lp_capital as u128 <= reserve.max(lp as u128), "top-up past the reserve");
+            prop_assert!(m.insurance >= INSURANCE_TOPUP_KEEP_REWARDS.saturating_mul(reward).min(ins), "top-up below the keep");
+            // Right after a top-up the LP capital is at or under the reserve, so nothing is repaid.
+            let (lp1, ins1, lent1) = (m.lp_capital, m.insurance, ext.ins_lent);
+            prop_assert_eq!(zk::repay(&mut m, &mut ext), 0);
+            prop_assert_eq!((m.lp_capital, m.insurance, ext.ins_lent), (lp1, ins1, lent1));
+        }
+
+        let (lp2, lent2) = (m.lp_capital, ext.ins_lent);
+        let r = zk::repay(&mut m, &mut ext);
+        prop_assert_eq!(m.lp_capital as u128 + m.insurance as u128, sum, "repay conserves (no saturation at these sizes)");
+        prop_assert!(r <= lent2 && ext.ins_lent == lent2 - r);
+        prop_assert!(m.lp_capital as u128 >= reserve.min(lp2 as u128), "repay took LP capital below the reserve");
+    }
+
+    /// A sweep never takes insurance below its floor, and moves at most half of what is above it.
+    #[test]
+    fn insurance_sweep_respects_the_floor(ins in 0u64..(1u64 << 50), reward in 0u64..(1u64 << 30), floor_reward in 0u64..(1u64 << 30), tiers in 0u128..(1u128 << 60)) {
+        let mut m: ZkMarket = zeroed();
+        (m.insurance, m.keeper_reward, m.liable_tier_total) = (ins, reward, tiers);
+        let floor = zk::insurance_floor(&m, floor_reward);
+        let cap = zk::sweep_cap(&m, floor_reward);
+        prop_assert!(cap as u128 * 2 <= (ins as u128).saturating_sub(floor));
+        prop_assert!(ins as u128 - cap as u128 >= floor.min(ins as u128));
+        // Lowering the current reward never lowers the floor below the proposal-time reward's.
+        let mut lower = m.clone();
+        lower.keeper_reward = 0;
+        prop_assert!(zk::insurance_floor(&lower, floor_reward) >= zk::insurance_floor(&lower, 0));
     }
 
     /// F-Z3: the payout cap is exactly p <= collateral * max_payout_mult, with no overflow at the extremes.
