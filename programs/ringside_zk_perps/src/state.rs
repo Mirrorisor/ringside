@@ -340,6 +340,8 @@ pub enum ZkError {
     SessionStale,
     #[msg("a session cannot be revoked in the slot it was created in")]
     SessionTooNew,
+    #[msg("the proven payout is above the account's collateral times its payout multiple")]
+    PayoutAboveCap,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -389,6 +391,11 @@ pub fn refresh_slack(max_rate_per_hour: u128, refresh_slack_secs: i64) -> u128 {
 /// opened under; summed per account so a later `set_params` cannot free that capital (Ruling R6).
 pub fn reserve(m: &ZkMarket) -> u128 {
     m.liable_payout_total
+}
+
+/// F-Z3: whether a proven payout `p` stays within `collateral * max_payout_mult` (the account's own snapshot).
+pub fn payout_within_cap(p: u64, collateral: u64, max_payout_mult: u16) -> bool {
+    (p as u128) <= (collateral as u128) * (max_payout_mult as u128)
 }
 
 impl ZkAccount {
@@ -852,5 +859,24 @@ mod tests {
         m.max_rate_per_hour = 100_000_000;
         m.range_lifetime_secs = 86_400;
         assert_eq!(fmax(&m), 2_400_000_000);
+    }
+
+    #[test]
+    fn payout_cap_is_collateral_times_mult() {
+        let (c, mult) = (999_000_000u64, 10u16);
+        let cap = (c as u128 * mult as u128) as u64;
+        assert!(payout_within_cap(cap, c, mult));
+        assert!(payout_within_cap(0, c, mult));
+        assert!(!payout_within_cap(cap + 1, c, mult));
+        // The widest operands do not overflow: C = 2^48 - 1, M = u16::MAX.
+        let c = (1u64 << AMOUNT_BITS) - 1;
+        let cap = c as u128 * u16::MAX as u128;
+        assert!(cap > u64::MAX as u128 / 4 && cap < u64::MAX as u128);
+        assert!(payout_within_cap(cap as u64, c, u16::MAX));
+        assert!(!payout_within_cap(cap as u64 + 1, c, u16::MAX));
+        assert!(!payout_within_cap(u64::MAX, c, u16::MAX));
+        // Zero collateral or multiple: nothing above 0 is payable.
+        assert!(!payout_within_cap(1, 0, 10));
+        assert!(!payout_within_cap(1, 1, 0));
     }
 }
