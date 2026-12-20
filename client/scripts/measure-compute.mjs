@@ -14,7 +14,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
 import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
-import { TOKEN_PROGRAM_ID } from "@solana/spl-token";
+import { TOKEN_PROGRAM_ID, createTransferInstruction, createCloseAccountInstruction } from "@solana/spl-token";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import {
   address, appendTransactionMessageInstructions, compileTransaction, createKeyPairFromBytes, createTransactionMessage,
@@ -26,7 +26,7 @@ import {
   signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openWitness, refreshWitness, settleWitness,
   prove, terminateProver, payout, rangeAround, zkProgram, marketPda, accountPda, vaultPda,
   requestOpenIx, fillOpenIx, refreshIx, setRefresherIx, refreshDelegatedIx, requestCloseIx, fillCloseIx, settleIx,
-  markOutOfRangeIx, forfeitIx, closeAccountIx, crankFundingIx, setMarkIx, initMarketExtIx, lpWithdrawIx, marketExtPda,
+  markOutOfRangeIx, forfeitIx, closeAccountIx, crankFundingIx, setMarkIx, initMarketExtIx, lpWithdrawIx, marketExtPda, claimPda,
 } from "../dist/zk/index.js";
 import { usdToMarkQ64, chunkIxsBySize, planMarkSteps } from "../dist/zk/keeper.js";
 import { startLocalnet, fundedKeypair, setupUsdc, IDL, SO } from "./zk-localnet.mjs";
@@ -408,6 +408,38 @@ async function run(net) {
     record("request_open", "with an insurance top-up (owner, 400k budget)", 1, await sendLegacy(ixs, [p.t]));
     const ext = await authProg.account.zkMarketExt.fetch(marketExtPda(programId, market));
     if (big(ext.insLent) === 0n) throw new Error("the top-up did not run");
+  }
+
+  // ---- fill_open refunding into a new claim account ------------------------------------------------------------------------------
+  // The heaviest fill: the fill price is outside the open's band, so the open is refunded, and the owner's token account is gone, so
+  // the refund creates their claim account. pos[1]'s account was closed above, so it opens again at seq 0.
+  {
+    step("fill_open refunding into a new claim account (mark moved out of the band, owner's token account closed)");
+    const p = pos[1];
+    // The top-up above left the LP at the reserve: put capital back so this open passes the reserve check.
+    await authProg.methods.lpDeposit(bn(10_000_000_000)).accountsPartial({
+      depositor: authority.publicKey, market, vault: vaultPda(programId, market), depositorUsdc: atas.get(authority.publicKey.toBase58()), tokenProgram: TOKEN_PROGRAM_ID,
+    }).signers([authority]).rpc();
+    m = await getMarket();
+    const markNow = big(m.markQ64);
+    const bandNow = rangeAround(markNow, m.bandBps), range = rangeAround(markNow, p.widthBps);
+    const C = big(m.tiers[p.tierIndex]) - big(m.openFee);
+    const w = await openWitness({ ...baseW(p), C, seq: 0n, paramsVersion: BigInt(m.paramsVersion), bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: big(m.maxNotional) });
+    const cm = await commitment(p.posSecret, p.side, p.N, p.salt);
+    const memo = sealMemo(p.memoKey, p.account, { side: p.side, N: p.N, tierIndex: p.tierIndex, widthBps: p.widthBps });
+    const proof = await prove("open", w, files("open"));
+    await sendLegacy(await requestOpenIx(p.prog, { ...acct(p), ownerUsdc: p.usdc, commitment: be32(cm), tierIndex: p.tierIndex, bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, proof, memo }), [p.t]);
+    // The first mark after the request is 2% up, outside the 1% band: the fill refunds.
+    await setMark(Number(markNow * 102n / 100n) / 2 ** 64);
+    // Empty and close the owner's token account, so the refund has to go to a new claim account.
+    const bal = BigInt((await conn.getTokenAccountBalance(p.usdc)).value.amount);
+    const authUsdc = atas.get(authority.publicKey.toBase58());
+    await sendLegacy([createTransferInstruction(p.usdc, authUsdc, p.t.publicKey, bal), createCloseAccountInstruction(p.usdc, p.t.publicKey, p.t.publicKey)], [p.t]);
+    await waitSlot(Number((await getAcct(p.account)).requestSlot) + Number(params.fillDelaySlots) + 1);
+    record("fill_open", "refund into a new claim account (keeper, no budget ix)", 1, await sendLegacy(await fillOpenIx(keeperProg, { ...acct(p), filler: keeper.publicKey, usdcMint: mint, ownerUsdc: p.usdc }), [keeper]));
+    const a = await getAcct(p.account);
+    if (!a.status.done) throw new Error(`expected a refund (Done), got ${JSON.stringify(a.status)}`);
+    if (!(await conn.getAccountInfo(claimPda(programId, market, p.t.publicKey)))) throw new Error("the refund did not create the claim account");
   }
 
   // ---- how many fit in one transaction ---------------------------------------------------------------------------------------------------
