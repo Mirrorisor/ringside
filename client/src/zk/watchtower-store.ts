@@ -1,7 +1,8 @@
 /**
  * Where the watchtower keeps ladders (docs/watchtower.md section 8): one file per position, named by the account address, holding the
- * encoded ladder exactly as the owner signed it. Writes are atomic (temp file, fsync, rename), so a crash leaves the old ladder or the
- * new one, never half of one. No IP address, wallet signature or request metadata is kept: only the ladder, which names its owner.
+ * encoded ladder exactly as the owner signed it, beside a small file with the upload's signed time (so a delete signed before it cannot
+ * remove it). Writes are atomic (temp file, fsync, rename), so a crash leaves the old ladder or the new one, never half of one. No IP
+ * address, wallet signature or other request metadata is kept: only the ladder, which names its owner, and that time.
  *
  * The index (account -> owner, hash) is rebuilt from the files at start-up; a file that no longer decodes is moved aside, not served.
  */
@@ -14,15 +15,37 @@ export interface StoredLadder {
   ladder: Ladder;
   hash: string;
   bytes: Uint8Array;
+  /** The latest upload's signed time (unix s); a delete signed before it leaves the ladder alone. 0 when unknown. */
+  issued: number;
+}
+
+/**
+ * What is kept of an owner's delete once the ladder is gone, so an upload signed before the delete cannot put the ladder back.
+ * `issued` is the delete's signed time and `owner` signed it. An upload signed at or before `issued` does not store the ladder again.
+ */
+export interface Tombstone {
+  issued: number;
+  owner: PublicKey;
+}
+
+/** True when an upload signed at `issued` is later than the owner's delete `t`, so it may store the ladder again. */
+export function uploadAfterDelete(issued: number, t: Tombstone | undefined): boolean {
+  return !t || issued > t.issued;
 }
 
 /** What the upload checks and the planner need from a store; `LadderDir` is the real one, tests use `MemoryLadderStore`. */
 export interface LadderStore {
   get(account: PublicKey): StoredLadder | undefined;
-  /** Stores (or replaces) the account's ladder. */
-  put(bytes: Uint8Array): StoredLadder;
+  /** Stores (or replaces) the account's ladder, with the upload's signed time. */
+  put(bytes: Uint8Array, issued?: number): StoredLadder;
   /** Removes the account's ladder; true when there was one. */
   delete(account: PublicKey): boolean;
+  /** The owner's delete of the account's ladder, kept after the ladder is gone (see `Tombstone`). */
+  tombstone(account: PublicKey): Tombstone | undefined;
+  /** Records the owner's delete of the account's ladder, signed at `issued`, by `owner`. `now` is the service clock. */
+  markDeleted(account: PublicKey, issued: number, owner: PublicKey): void;
+  /** Forgets deletes signed more than `olderThanSecs` before `now`; returns how many went. */
+  pruneDeleted(now: number, olderThanSecs: number): number;
   /** Positions with a ladder for this owner. */
   countByOwner(owner: PublicKey): number;
   /** Positions whose ladder names watchtower key `key`. */
@@ -32,20 +55,72 @@ export interface LadderStore {
 }
 
 const EXT = ".rswl";
+/** The upload time sits beside the ladder in `<account>.rswl.issued`, as decimal unix seconds. */
+const ISSUED = ".issued";
+/** A delete is kept in `<account>.deleted`, as "<delete issued> <owner>", until no signed message from before it is fresh. */
+const DELETED = ".deleted";
 
-function entry(bytes: Uint8Array): StoredLadder {
-  return { ladder: decodeLadder(bytes), hash: ladderHash(bytes), bytes };
+function tombstoneText(t: Tombstone): string {
+  return `${t.issued} ${t.owner.toBase58()}`;
+}
+
+function parseTombstone(text: string): Tombstone | undefined {
+  const m = /^([0-9]{1,12}) ([1-9A-HJ-NP-Za-km-z]{32,44})\n?$/.exec(text);
+  if (!m) return undefined;
+  try {
+    return { issued: Number(m[1]), owner: new PublicKey(m[2]) };
+  } catch {
+    return undefined;
+  }
+}
+
+function entry(bytes: Uint8Array, issued = 0): StoredLadder {
+  return { ladder: decodeLadder(bytes), hash: ladderHash(bytes), bytes, issued };
+}
+
+function writeAtomic(dir: string, name: string, data: Uint8Array): void {
+  const tmp = join(dir, `.${name}.${process.pid}.tmp`);
+  const fd = openSync(tmp, "w", 0o600);
+  try {
+    writeSync(fd, data);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, join(dir, name));
 }
 
 export class MemoryLadderStore implements LadderStore {
   protected readonly rows = new Map<string, StoredLadder>();
+  protected readonly gone = new Map<string, Tombstone>();
+
+  tombstone(account: PublicKey): Tombstone | undefined {
+    return this.gone.get(account.toBase58());
+  }
+  markDeleted(account: PublicKey, issued: number, owner: PublicKey): void {
+    const prev = this.gone.get(account.toBase58());
+    // Only moves forward, like the upload time kept with a ladder.
+    if (prev && prev.issued >= issued) return;
+    this.gone.set(account.toBase58(), { issued, owner });
+  }
+  pruneDeleted(now: number, olderThanSecs: number): number {
+    let n = 0;
+    for (const [k, t] of this.gone) {
+      if (now - t.issued > olderThanSecs) {
+        this.gone.delete(k);
+        n++;
+      }
+    }
+    return n;
+  }
 
   get(account: PublicKey): StoredLadder | undefined {
     return this.rows.get(account.toBase58());
   }
-  put(bytes: Uint8Array): StoredLadder {
-    const e = entry(Uint8Array.from(bytes));
+  put(bytes: Uint8Array, issued = 0): StoredLadder {
+    const e = entry(Uint8Array.from(bytes), issued);
     this.rows.set(e.ladder.account.toBase58(), e);
+    this.gone.delete(e.ladder.account.toBase58());
     return e;
   }
   delete(account: PublicKey): boolean {
@@ -78,12 +153,27 @@ export class LadderDir extends MemoryLadderStore {
     super();
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     for (const name of readdirSync(dir)) {
+      if (name.endsWith(DELETED)) {
+        const t = (() => { try { return parseTombstone(readFileSync(join(dir, name), "utf8")); } catch { return undefined; } })();
+        const account = name.slice(0, -DELETED.length);
+        // A delete file that does not read is kept as it is; it names no account we could trust.
+        if (t && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(account) && !this.rows.has(account)) this.gone.set(account, t);
+        continue;
+      }
       if (!name.endsWith(EXT)) continue;
       const path = join(dir, name);
       try {
         const e = entry(new Uint8Array(readFileSync(path)));
         if (`${e.ladder.account.toBase58()}${EXT}` !== name) throw new Error("file name does not match its account");
+        try {
+          const t = readFileSync(`${path}${ISSUED}`, "utf8");
+          if (/^[0-9]{1,12}$/.test(t)) e.issued = Number(t);
+        } catch {
+          // no time recorded: 0, so any fresh delete applies
+        }
         this.rows.set(e.ladder.account.toBase58(), e);
+        // A ladder stored again after its delete: the delete no longer applies, whatever order the files were read in.
+        if (this.gone.delete(e.ladder.account.toBase58())) { try { unlinkSync(join(dir, e.ladder.account.toBase58() + DELETED)); } catch { /* gone */ } }
       } catch {
         renameSync(path, `${path}.bad`);
         this.quarantined.push(name);
@@ -91,28 +181,42 @@ export class LadderDir extends MemoryLadderStore {
     }
   }
 
-  override put(bytes: Uint8Array): StoredLadder {
-    const e = entry(Uint8Array.from(bytes));
+  override put(bytes: Uint8Array, issued = 0): StoredLadder {
+    const e = entry(Uint8Array.from(bytes), issued);
     const name = `${e.ladder.account.toBase58()}${EXT}`;
-    const tmp = join(this.dir, `.${name}.${process.pid}.tmp`);
-    const fd = openSync(tmp, "w", 0o600);
-    try {
-      writeSync(fd, e.bytes);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmp, join(this.dir, name));
+    // The time first: a crash between the two writes leaves the old ladder with the newer time, which only makes old deletes stricter.
+    writeAtomic(this.dir, `${name}${ISSUED}`, Buffer.from(String(e.issued)));
+    writeAtomic(this.dir, name, e.bytes);
     this.rows.set(e.ladder.account.toBase58(), e);
+    const k = e.ladder.account.toBase58();
+    if (this.gone.delete(k)) {
+      try { unlinkSync(join(this.dir, k + DELETED)); } catch { /* already gone */ }
+    }
     return e;
+  }
+
+  override markDeleted(account: PublicKey, issued: number, owner: PublicKey): void {
+    const before = this.gone.get(account.toBase58());
+    super.markDeleted(account, issued, owner);
+    const t = this.gone.get(account.toBase58())!;
+    if (t !== before) writeAtomic(this.dir, account.toBase58() + DELETED, Buffer.from(tombstoneText(t)));
+  }
+
+  override pruneDeleted(now: number, olderThanSecs: number): number {
+    const before = [...this.gone.keys()];
+    const n = super.pruneDeleted(now, olderThanSecs);
+    for (const k of before) if (!this.gone.has(k)) { try { unlinkSync(join(this.dir, k + DELETED)); } catch { /* already gone */ } }
+    return n;
   }
 
   override delete(account: PublicKey): boolean {
     const had = super.delete(account);
-    try {
-      unlinkSync(join(this.dir, `${account.toBase58()}${EXT}`));
-    } catch {
-      // already gone
+    for (const f of [`${account.toBase58()}${EXT}`, `${account.toBase58()}${EXT}${ISSUED}`]) {
+      try {
+        unlinkSync(join(this.dir, f));
+      } catch {
+        // already gone
+      }
     }
     return had;
   }
