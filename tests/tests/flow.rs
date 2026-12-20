@@ -2307,8 +2307,9 @@ async fn edit<T: AccountSerialize + AccountDeserialize>(env: &mut Env, key: Pubk
     f(&mut v);
     let mut out = Vec::new();
     v.try_serialize(&mut out).unwrap();
-    assert_eq!(out.len(), acc.data.len());
-    acc.data = out;
+    // CR-07: positions created by this release carry 32 extra bytes (the recorded rent payer); keep them.
+    assert!(out.len() <= acc.data.len());
+    acc.data[..out.len()].copy_from_slice(&out);
     env.ctx.set_account(&key, &solana_sdk::account::AccountSharedData::from(acc));
 }
 
@@ -3767,4 +3768,138 @@ fn claim_settlement_ix(fx: &PerpsFx, owner: Pubkey, owner_usdc: Pubkey, side: u8
             .to_account_metas(None),
         data: perps::instruction::ClaimSettlement {}.data(),
     }
+}
+
+// ---- CR-07: close_position returns a flat position's rent ----
+
+fn close_position_ix(signer: Pubkey, owner: Pubkey, market: Pubkey, side: u8, rent_payer: Pubkey) -> Instruction {
+    Instruction {
+        program_id: perps::ID,
+        accounts: perps::accounts::ClosePosition {
+            signer,
+            position: pda_position(&owner, &market, side),
+            order: pda_order(&owner, &market, side),
+            rent_payer,
+        }
+        .to_account_metas(None),
+        data: perps::instruction::ClosePosition {}.data(),
+    }
+}
+
+fn cancel_ix(fx: &PerpsFx, owner: Pubkey, owner_usdc: Pubkey, side: u8) -> Instruction {
+    Instruction {
+        program_id: perps::ID,
+        accounts: perps::accounts::CancelOrder {
+            owner,
+            vault: fx.vault,
+            vault_usdc: fx.vault_usdc,
+            rent_payer: fx.sponsor.pubkey(),
+            order: pda_order(&owner, &fx.market, side),
+            owner_usdc,
+            token_program: spl_token::ID,
+        }
+        .to_account_metas(None),
+        data: perps::instruction::CancelOrder {}.data(),
+    }
+}
+
+#[tokio::test]
+async fn close_position_returns_rent_to_the_recorded_payer_once_flat() {
+    let mut l = launch_only().await;
+    let fx = perps_with_accrued_fees(&mut l).await;
+    let trader = l.trader.insecure_clone();
+    let sponsor = fx.sponsor.insecure_clone();
+    let side = perps::SIDE_LONG;
+    let pos_key = fx.position;
+    let acc = l.env.ctx.banks_client.get_account(pos_key).await.unwrap().unwrap();
+    assert_eq!(acc.data.len(), perps::POSITION_LEN_WITH_PAYER, "new positions carry the payer tail");
+    assert_eq!(perps::position_rent_payer(&acc.data), Some(sponsor.pubkey()));
+    let rent = acc.lamports;
+
+    // Still open: refused.
+    let err = l.env.send(&[close_position_ix(trader.pubkey(), trader.pubkey(), fx.market, side, sponsor.pubkey())], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(err), perr(perps::PerpsError::PositionOpen));
+
+    l.env.warp(5).await;
+    l.env.send(&[order_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, side, perps::ORDER_CLOSE, 0, 0)], &[&trader, &sponsor]).await.unwrap();
+
+    // Fill the close: the position is flat.
+    l.env.warp(3).await;
+    l.env.send(&[execute_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, side)], &[&fx.keeper]).await.unwrap();
+    let p: perps::Position = l.env.get(pos_key).await;
+    assert_eq!((p.size_usd, p.collateral), (0, 0));
+    let acc = l.env.ctx.banks_client.get_account(pos_key).await.unwrap().unwrap();
+    assert_eq!(perps::position_rent_payer(&acc.data), Some(sponsor.pubkey()), "the tail survives fills");
+
+    // A stranger cannot close it.
+    let stranger = Keypair::new();
+    l.env.fund(stranger.pubkey(), SOL).await;
+    let err = l.env.send(&[close_position_ix(stranger.pubkey(), trader.pubkey(), fx.market, side, sponsor.pubkey())], &[&stranger]).await.unwrap_err();
+    assert_eq!(custom_error(err), perr(perps::PerpsError::NotPositionCloser));
+    // Rent cannot be sent anywhere but the recorded payer.
+    let err = l.env.send(&[close_position_ix(trader.pubkey(), trader.pubkey(), fx.market, side, trader.pubkey())], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(err), perr(perps::PerpsError::WrongRentPayer));
+
+    // The sponsor (recorded payer) closes it and gets the rent back.
+    let before = l.env.ctx.banks_client.get_balance(sponsor.pubkey()).await.unwrap();
+    l.env.send(&[close_position_ix(sponsor.pubkey(), trader.pubkey(), fx.market, side, sponsor.pubkey())], &[&sponsor]).await.unwrap();
+    assert!(l.env.ctx.banks_client.get_account(pos_key).await.unwrap().is_none(), "position closed");
+    let after = l.env.ctx.banks_client.get_balance(sponsor.pubkey()).await.unwrap();
+    assert_eq!(after, before + rent, "rent back to the payer");
+
+    // The owner can trade again: the position is recreated, with the payer recorded again.
+    l.env.send(&[order_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, side, perps::ORDER_INCREASE, 4_300_000, 8 * USDC)], &[&trader, &sponsor]).await.unwrap();
+    let acc = l.env.ctx.banks_client.get_account(pos_key).await.unwrap().unwrap();
+    assert_eq!(perps::position_rent_payer(&acc.data), Some(sponsor.pubkey()));
+    // An open order blocks closing even a flat position.
+    let err = l.env.send(&[close_position_ix(trader.pubkey(), trader.pubkey(), fx.market, side, sponsor.pubkey())], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(err), perr(perps::PerpsError::OrderPending));
+    l.env.warp(perps::ORDER_EXPIRY_SLOTS + 1).await;
+    l.env.send(&[cancel_ix(&fx, trader.pubkey(), fx.trader_usdc, side)], &[&trader]).await.unwrap();
+    // Flat (never filled) and no order: the owner can close it too.
+    let p: perps::Position = l.env.get(pos_key).await;
+    assert_eq!(p.size_usd, 0);
+    let rent = l.env.ctx.banks_client.get_account(pos_key).await.unwrap().unwrap().lamports;
+    let before = l.env.ctx.banks_client.get_balance(sponsor.pubkey()).await.unwrap();
+    l.env.send(&[close_position_ix(trader.pubkey(), trader.pubkey(), fx.market, side, sponsor.pubkey())], &[&trader]).await.unwrap();
+    let after = l.env.ctx.banks_client.get_balance(sponsor.pubkey()).await.unwrap();
+    assert_eq!(after, before + rent);
+}
+
+#[tokio::test]
+async fn close_position_legacy_position_without_payer_returns_rent_to_owner_and_keeps_unclaimed_settlement() {
+    let mut l = launch_only().await;
+    let fx = perps_with_accrued_fees(&mut l).await;
+    let trader = l.trader.insecure_clone();
+    let sponsor = fx.sponsor.insecure_clone();
+    let side = perps::SIDE_LONG;
+    let pos_key = fx.position;
+    l.env.warp(5).await;
+    l.env.send(&[order_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, side, perps::ORDER_CLOSE, 0, 0)], &[&trader, &sponsor]).await.unwrap();
+    l.env.warp(3).await;
+    l.env.send(&[execute_ix(&l, &fx, trader.pubkey(), fx.trader_usdc, side)], &[&fx.keeper]).await.unwrap();
+
+    // An unclaimed settlement (RT-02) on the flat position must not be lost.
+    edit::<perps::Position>(&mut l.env, pos_key, |p| p.collateral = 1_000).await;
+    let err = l.env.send(&[close_position_ix(trader.pubkey(), trader.pubkey(), fx.market, side, sponsor.pubkey())], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(err), perr(perps::PerpsError::SettlementUnclaimed));
+    edit::<perps::Position>(&mut l.env, pos_key, |p| p.collateral = 0).await;
+    let pp: perps::Position = l.env.get(pos_key).await;
+
+    // Make it look like a position created before this release: old size, no payer tail.
+    let mut acc = l.env.ctx.banks_client.get_account(pos_key).await.unwrap().unwrap();
+    acc.data.truncate(perps::POSITION_LEN);
+    let rent = l.env.ctx.banks_client.get_rent().await.unwrap().minimum_balance(perps::POSITION_LEN);
+    acc.lamports = rent;
+    l.env.ctx.set_account(&pos_key, &acc.into());
+    let aa = l.env.ctx.banks_client.get_account(pos_key).await.unwrap().unwrap();
+    let err = l.env.send(&[close_position_ix(trader.pubkey(), trader.pubkey(), fx.market, side, sponsor.pubkey())], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(err), perr(perps::PerpsError::WrongRentPayer), "legacy rent goes to the owner");
+    let before = l.env.ctx.banks_client.get_balance(trader.pubkey()).await.unwrap();
+    l.env.send(&[close_position_ix(trader.pubkey(), trader.pubkey(), fx.market, side, trader.pubkey())], &[&trader]).await.unwrap();
+    assert!(l.env.ctx.banks_client.get_account(pos_key).await.unwrap().is_none());
+    let after = l.env.ctx.banks_client.get_balance(trader.pubkey()).await.unwrap();
+    // The trader paid the transaction fee (the payer wallet signs too, but the fee comes from the tx payer).
+    let fee_paid = before + rent - after;
+    assert!(fee_paid < rent, "owner received the legacy rent (fee {fee_paid})");
 }
