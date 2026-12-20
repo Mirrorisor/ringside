@@ -220,10 +220,10 @@ only until the outside audit. When you run them:
   `api.devnet.solana.com` or a provider pool, run with `--enable-rpc-transaction-history` and keeping ledger for at least the
   facilitator's history window (1 day by default). At startup the facilitator checks this: it refuses a known pool host, a URL that
   answers with more than one node identity, a node without transaction history, and a node whose ledger is shorter than the history
-  window. See `docs/agents.md`, section 5.
+  window. Every drop proof re-checks the node's identity and ledger too. Mainnet needs an operator-run node. See `docs/agents.md`, section 5.
 - **Stores:** set `FACILITATOR_REDIS_URL`, `ISSUER_REDIS_URL` and `INDEXER_REDIS_URL` so several instances of a service share one store.
   Without Redis, a service starts only with `FACILITATOR_SINGLE_INSTANCE=1`, `ISSUER_SINGLE_INSTANCE=1` or `INDEXER_SINGLE_INSTANCE=1`,
-  which keeps state in files for exactly one process; a lock file refuses a second process on the same state. The issuer keeps its
+  which keeps state in files for exactly one process; a lock file with a heartbeat refuses a second process on the same state (and a fresh lock from another host), and goes stale 15 s after its holder dies. File stores need local, non-shared storage. The issuer keeps its
   unpaid-attempt counts in the same store.
 
 ## Notes

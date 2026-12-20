@@ -126,11 +126,20 @@ their block heights (skipped slots are not holes). Any gap, or any failed read, 
 `ISSUER_SINGLE_INSTANCE=1` or `INDEXER_SINGLE_INSTANCE=1`, and then keeps its state in files for exactly one process. In that mode the
 facilitator also keeps burned nonces in a file beside `FACILITATOR_STATE_FILE`, so a restart does not forget them, and the issuer and the
 indexer take a lock file that refuses a second process on the same state (the facilitator's fee budget file already did).
+The lock (`<state file>.lock`, created exclusively) holds the host id, boot id, PID and a heartbeat that the holder refreshes every few
+seconds. A lock is stale when its heartbeat is older than 15 s (`RINGSIDE_LOCK_STALE_SECONDS`), whatever its PID is, so a container restart
+that reuses PID 1 is not refused; a stale takeover is serialized so two starters cannot both win; and a fresh lock from another host
+refuses the start (two hosts must not share one state directory). The lock is released on exit, SIGTERM and SIGINT. After a `kill -9` or an
+OOM kill the next start waits for the lock to go stale (up to 15 s). File stores need local, non-shared storage.
 
 **Unpaid-attempt cap.** The issuer's per-address cap on unpaid attempts (20 per 10 minutes) is counted in the same store: Redis when
 `ISSUER_REDIS_URL` is set, else `unpaid.json` beside the keys. Addresses are stored only as keyed hashes. The table tracks up to
-`MAX_TRACKED` (10,000) addresses; when it is full, attempts from addresses not yet tracked share one overflow count with the same cap,
-instead of pushing out a tracked address, so filling the table does not reset an address that is already capped.
+`MAX_TRACKED` (10,000) addresses; when it is full, an address not yet tracked is counted under its own IPv6 /48 (IPv4 /24) bucket,
+with five times the per-address cap, so a flood from one prefix fills only that prefix's bucket and clients in other prefixes are still served
+(P-M1). Only addresses with no live attempt are evicted, oldest first, so filling the table does not reset an address that is already capped.
+The prefix buckets are bounded too (4 x `MAX_TRACKED`); past that a new prefix is refused. Redis keeps an index of live buckets (a sorted set), so
+a reserve is O(log n) with no `SCAN`; `unpaid.json` is an append-only log (one line per attempt, replayed at start, rewritten when it has
+doubled), so an attempt costs one small append (P-M2).
 
 ## 6. Credits
 
