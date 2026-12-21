@@ -1129,3 +1129,235 @@ async fn fz3_session_scope_is_checked_before_the_cap() {
     assert_eq!(custom_err(e), code(ZkError::PayoutAboveCap));
     assert_eq!(env.account(1).await.status, Status::Closed);
 }
+
+// ---- S-H1: session opens and session close requests go through the same checks as the owner's ----
+
+/// Account 1 does not exist (a refused open stores nothing).
+async fn no_account_1(env: &mut Env) -> bool {
+    env.ctx.banks_client.get_account(env.account_key(1)).await.unwrap().is_none()
+}
+
+#[tokio::test]
+async fn sh1_a_session_cannot_open_on_a_paused_market() {
+    let mut env = setup().await;
+    env.ready().await;
+    let t = terms(&env);
+    let key = create(&mut env, &t).await.unwrap();
+    let a = env.authority.insecure_clone();
+    let ix = env.authority_ix(a.pubkey(), zk::instruction::SetPaused { paused: true }.data());
+    env.send(&[ix], &[&a]).await.unwrap();
+
+    // CR-05: refused like the owner's request_open, before the proof; nothing moves out of the float.
+    let e = open(&mut env, &key, 1, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::MarketPaused));
+    assert!(no_account_1(&mut env).await);
+    assert_eq!(float(&mut env, &key).await, 2_500 * USDC);
+    assert_eq!(session(&mut env, &key).await.unwrap().opens, 0, "a refused open uses none of the session's opens");
+
+    // Unpaused, the same session opens.
+    env.warp(1).await;
+    let ix = env.authority_ix(a.pubkey(), zk::instruction::SetPaused { paused: false }.data());
+    env.send(&[ix], &[&a]).await.unwrap();
+    env.set_mark(TEST_MARK_Q64).await;
+    open(&mut env, &key, 1, TIER).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::PendingOpen);
+}
+
+#[tokio::test]
+async fn sh1_a_session_open_near_the_funding_limit_is_refused() {
+    let mut env = setup().await;
+    env.ready().await;
+    let t = terms(&env);
+    let key = create(&mut env, &t).await.unwrap();
+    let m = env.market().await;
+    let (fm, slack) = (zk::fmax(&m), zk::refresh_slack(m.max_rate_per_hour, m.refresh_slack_secs));
+
+    // F-Z4: one unit past the headroom is refused, as for request_open.
+    env.force_market(|m| m.funding_index = zk::INDEX_MAX - fm - slack + 1).await;
+    let e = open(&mut env, &key, 1, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::FundingNearLimit));
+    assert!(no_account_1(&mut env).await);
+
+    // The index is accrued to now before the check: a stored value one hour of funding inside the headroom, on a market nobody
+    // cranked for that hour, is refused on the accrued value.
+    let rate = m.max_rate_per_hour;
+    env.force_market(|m| {
+        m.rate_per_hour = rate;
+        m.funding_index = zk::INDEX_MAX - fm - slack - 1;
+        m.last_funding_ts -= 3600;
+    })
+    .await;
+    env.warp(1).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let e = open(&mut env, &key, 1, TIER).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::FundingNearLimit), "refused on the accrued index, not the stored one");
+    assert!(no_account_1(&mut env).await);
+
+    // Exactly at the headroom (accrued to now, rate 0): the session opens.
+    env.force_market(|m| {
+        m.rate_per_hour = 0;
+        m.funding_index = zk::INDEX_MAX - fm - slack;
+    })
+    .await;
+    env.warp(1).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    open(&mut env, &key, 1, TIER).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::PendingOpen);
+}
+
+#[tokio::test]
+async fn sh1_a_session_open_tops_up_the_reserve_from_insurance() {
+    // ZKP-09: LP 5 USDC short of the 10,000 USDC reserve of one 1,000 USDC request; 100 USDC of insurance.
+    const RESERVE: u64 = 10_000 * USDC;
+    let mut env = setup().await;
+    env.short_market(RESERVE - 5 * USDC, 100 * USDC).await;
+    let t = terms(&env);
+    let key = create(&mut env, &t).await.unwrap();
+    open(&mut env, &key, 1, TIER).await.unwrap();
+    let (m, x) = (env.market().await, env.ext().await);
+    assert_eq!(m.liable_payout_total, RESERVE as u128);
+    assert_eq!(m.lp_capital, RESERVE, "the LP is topped up to exactly the reserve");
+    assert_eq!((m.insurance, x.ins_lent), (95 * USDC, 5 * USDC), "insurance lent exactly the deficit");
+    env.assert_conserved().await;
+}
+
+/// Position 1, opened by a session and filled, with the mark now below its range and no clock running.
+async fn session_open_then_out_of_range(env: &mut Env) -> (Keypair, u128) {
+    let key = session_open_filled(env).await;
+    let lo = env.account(1).await.lo;
+    env.set_mark(lo - 1).await;
+    assert_eq!(env.account(1).await.out_of_range_since, 0);
+    (key, lo)
+}
+
+#[tokio::test]
+async fn sh1_a_session_close_request_starts_the_out_of_range_clock_like_request_close() {
+    let mut env = setup().await;
+    let (key, lo) = session_open_then_out_of_range(&mut env).await;
+    let o = env.owner.pubkey();
+    request_close(&mut env, &key, o).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::PendingClose);
+    assert!(a.out_of_range_since != 0 && a.out_of_range_since == a.request_slot, "ZKP-02: the request itself started the clock");
+
+    // So the keeper's later observation does not move the clock past the request, and the forfeit pays the penalty.
+    env.warp(1).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    assert_eq!(since, a.request_slot);
+    env.observe_until(since + test_params_grace(), lo - 1).await;
+    env.forfeit(1).await.unwrap();
+    let (a, m) = (env.account(1).await, env.market().await);
+    assert_eq!(a.status, Status::Forfeited);
+    assert_eq!((a.forfeit_penalty_bps, a.claim_window_secs), (m.forfeit_penalty_bps, m.claim_window_secs), "no relief for a late exit");
+}
+
+#[tokio::test]
+async fn sh1_a_session_close_request_resets_a_clock_the_price_left_unobserved() {
+    let mut env = setup().await;
+    let (key, lo) = session_open_then_out_of_range(&mut env).await;
+    env.mark_oor(1).await.unwrap();
+    assert_ne!(env.account(1).await.out_of_range_since, 0);
+    env.warp(20).await;
+    env.set_mark(TEST_MARK_Q64).await; // back in range, unobserved
+    let o = env.owner.pubkey();
+    request_close(&mut env, &key, o).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.out_of_range_since, a.oor_since_src()), (Status::PendingClose, 0, 0), "the request saw it in range");
+    // Out of range again after the request: the honest closer keeps the relief.
+    env.warp(20).await;
+    env.set_mark(lo - 1).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.observe_until(since + test_params_grace(), lo - 1).await;
+    env.forfeit(1).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.forfeit_penalty_bps), (Status::Forfeited, 0));
+}
+
+fn test_params_grace() -> u64 {
+    zk::testing::test_params().grace_slots
+}
+
+// ---- Session-opened positions take main's fill, refund and backstop paths unchanged ----
+
+/// Moves to `slot` without moving the wall clock backwards.
+async fn to_slot(env: &mut Env, slot: u64) {
+    let ts = env.ctx.banks_client.get_sysvar::<solana_sdk::clock::Clock>().await.unwrap().unix_timestamp;
+    env.ctx.warp_to_slot(slot).unwrap();
+    env.set_ts(ts).await;
+}
+
+#[tokio::test]
+async fn a_session_opened_refund_goes_to_the_owners_claim_when_their_account_cannot_take_it() {
+    let mut env = setup().await;
+    env.ready().await;
+    let t = terms(&env);
+    let key = create(&mut env, &t).await.unwrap();
+    open(&mut env, &key, 1, TIER).await.unwrap();
+    let float_before = float(&mut env, &key).await;
+    let owner_usdc = env.owner_usdc;
+    let owner_before = env.token_balance(owner_usdc).await;
+    env.freeze_token_account(owner_usdc).await;
+    // The first mark after the request is outside the proven band: the fill refunds the whole tier (ZKP-04 routing).
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64 / 2).await;
+    env.fill(1).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.close_mark_q64), (Status::Done, 0));
+    assert_eq!(env.token_balance(owner_usdc).await, owner_before, "the frozen account is untouched");
+    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(TIER_USDC), "the owner's claim account holds the tier");
+    assert_eq!(float(&mut env, &key).await, float_before, "nothing goes back to the float");
+}
+
+#[tokio::test]
+async fn a_session_opened_request_filled_after_its_window_opens_late_and_keeps_its_opener() {
+    let mut env = setup().await;
+    env.ready().await;
+    let t = terms(&env);
+    let key = create(&mut env, &t).await.unwrap();
+    open(&mut env, &key, 1, TIER).await.unwrap();
+    let tail = opener(&mut env, 1).await;
+    assert!(tail.is_some());
+    let r = env.account(1).await.request_slot;
+    let p = zk::testing::test_params();
+    let window_end = r + p.fill_delay_slots + p.open_window_slots;
+    env.at(r + 5, TEST_MARK_Q64).await;
+    to_slot(&mut env, window_end + 5).await;
+    env.fill(1).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.entry_q64), (Status::PendingClose, TEST_MARK_Q64), "OC-07 late path: opened at the fill price, close requested");
+    assert_eq!(opener(&mut env, 1).await, tail, "the opener tail survives the fill");
+    // The session still manages it.
+    to_slot(&mut env, window_end + 5 + p.fill_delay_slots).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    env.fill_close(1).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Closed);
+}
+
+#[tokio::test]
+async fn resolve_stuck_open_refunds_a_session_opened_request_to_the_owner() {
+    let mut env = setup().await;
+    env.ready().await;
+    let t = terms(&env);
+    let key = create(&mut env, &t).await.unwrap();
+    open(&mut env, &key, 1, TIER).await.unwrap();
+    let float_before = float(&mut env, &key).await;
+    let owner_before = env.token_balance(env.owner_usdc).await;
+    let r = env.account(1).await.request_slot;
+    let p = zk::testing::test_params();
+    // The ring wraps past the request, so the fill price can no longer be shown and only the authority's backstop ends it.
+    for i in 1..=65u64 {
+        env.at(r + i, TEST_MARK_Q64).await;
+    }
+    to_slot(&mut env, r + 70).await;
+    assert_eq!(custom_err(env.fill(1).await.unwrap_err()), code(ZkError::MarkHistoryWrapped));
+    let window_end = r + p.fill_delay_slots + p.open_window_slots;
+    to_slot(&mut env, window_end + zk::STUCK_OPEN_SLOTS + 1).await;
+    let auth = env.authority.insecure_clone();
+    let ix = env.resolve_stuck_ix(1, auth.pubkey());
+    env.send(&[ix], &[&auth]).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Done);
+    assert_eq!(env.token_balance(env.owner_usdc).await, owner_before + TIER_USDC - p.open_fee, "the collateral goes to the owner");
+    assert_eq!(float(&mut env, &key).await, float_before, "not to the float");
+}
