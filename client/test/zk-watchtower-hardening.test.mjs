@@ -497,11 +497,11 @@ test("W-M1: a delete signed with no upload in flight keeps nothing (a stranger c
   assert.equal(d.store.tombstone(ACCOUNT), undefined);
 });
 
-test("W-M1: over HTTP, a delete during a first upload is durable before its 204, and the upload answers 409 deleted", async () => {
+test("W-M1: over HTTP, a delete during a first upload's proof checks is durable before its 204, and the upload answers 409 deleted", async () => {
   const dir = tmp();
   try {
     const g = gated();
-    const d = deps({ store: new LadderDir(dir), load: async () => { g.enter(); await g.gate; return chainState(); } });
+    const d = deps({ store: new LadderDir(dir), verify: async () => { g.enter(); await g.gate; return true; } });
     const s = await serve(d);
     try {
       const post = s.post(upload(ladder(), NOW - 5));
@@ -789,6 +789,168 @@ test("W-M2: ApiStateFile.saveAsync writes the same file as save, atomically, and
     assert.equal(new ApiStateFile(dir).wasOpen(), true);
     f.save({ marks: [], limiters: { ip: [], owner: [], tokenFails: [], failed: [] } });
     assert.equal(new ApiStateFile(dir).wasOpen(), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- 7. Fix round 1: what a delete during an upload may write (F4-M1, F4-L1, F4-L2, F4-L3, F4-L4, F4-I1)
+
+/** A store that counts tombstone writes. */
+class CountingStore extends MemoryLadderStore {
+  writes = 0;
+  markDeleted(account, issued, owner) { const before = this.tombstone(account); super.markDeleted(account, issued, owner); if (this.tombstone(account) !== before) this.writes++; }
+}
+const strangerDelete = (d, kp, issued) => checkDelete(ACCOUNT, issued, sign(delMsg(issued), kp), d, kp.publicKey);
+const strangerLadder = (kp) => ladder({ owner: kp.publicKey });
+
+test("F4-M1: deletes by someone who does not own the account write nothing, however many arrive during their upload", async () => {
+  const dir = tmp();
+  try {
+    const g = gated();
+    const store = new LadderDir(dir);
+    const d = deps({ store, load: async () => { g.enter(); await g.gate; return chainState(); } });
+    const kp = Keypair.generate();
+    const u = upload(strangerLadder(kp), NOW - 5, kp);
+    const pending = checkUpload(u.enc, u.issued, u.sig, d);
+    await g.entered;
+    for (let i = 0; i < 50; i++) assert.deepEqual(strangerDelete(d, kp, NOW - 5 + i), { ok: true, deleted: false });
+    assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith(".deleted")), [], "nothing on disk");
+    assert.equal(store.tombstone(ACCOUNT), undefined);
+    g.release();
+    assert.equal((await pending).error, "owner", "the chain says it is not theirs");
+    assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith(".deleted")), [], "nothing on disk afterwards either");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("F4-M1: an owner's burst of deletes during one upload writes the tombstone once", async () => {
+  const g = gated();
+  const store = new CountingStore();
+  const d = deps({ store, verify: async () => { g.enter(); await g.gate; return true; } });
+  const u = upload(ladder(), NOW - 70);
+  const pending = checkUpload(u.enc, u.issued, u.sig, d);
+  await g.entered; // the chain has shown the signer owns the account
+  for (let i = 0; i < 30; i++) assert.deepEqual(del(d, NOW - 60 + i), { ok: true, deleted: false });
+  assert.equal(store.writes, 1, "one write for 30 deletes");
+  g.release();
+  assert.deepEqual(await pending, DELETED);
+  assert.equal(store.writes, 1, "and refusing the upload writes nothing more");
+  assert.equal(store.tombstone(ACCOUNT)?.issued, NOW - 60, "the first delete's time is kept: it already refuses this upload and any older one");
+});
+
+test("F4-M1: a delete before the chain has confirmed the owner is kept when it does, once", async () => {
+  const g = gated();
+  const store = new CountingStore();
+  const d = deps({ store, load: async () => { g.enter(); await g.gate; return chainState(); } });
+  const u = upload(ladder(), NOW - 5);
+  const pending = checkUpload(u.enc, u.issued, u.sig, d);
+  await g.entered;
+  for (let i = 0; i < 10; i++) del(d, NOW - 4 + i);
+  assert.equal(store.writes, 0, "nothing is written for a signer the chain has not confirmed");
+  g.release();
+  assert.deepEqual(await pending, DELETED);
+  assert.equal(store.writes, 1);
+  assert.equal(store.tombstone(ACCOUNT)?.issued, NOW + 5, "the latest delete the upload saw");
+});
+
+test("F4-L1: a stranger cannot take the owner's slot, so the owner's first-upload delete is on disk at its 204 and holds after a crash", async () => {
+  const dir = tmp();
+  try {
+    const g = gated(), g2 = gated();
+    const store = new LadderDir(dir);
+    let calls = 0;
+    const d = deps({ store, load: async () => { if (calls++ === 0) { g.enter(); await g.gate; } return chainState(); }, verify: async () => { g2.enter(); await g2.gate; return true; } });
+    const kp = Keypair.generate();
+    const us = upload(strangerLadder(kp), NOW - 5, kp);
+    const ps = checkUpload(us.enc, us.issued, us.sig, d);
+    await g.entered;
+    strangerDelete(d, kp, NOW + 30);
+    const captured = upload(ladder(), NOW - 5);
+    const po = checkUpload(captured.enc, captured.issued, captured.sig, d);
+    g.release();
+    await g2.entered;
+    assert.equal((await ps).error, "owner");
+    assert.deepEqual(del(d, NOW), { ok: true, deleted: false });
+    const onDisk = new LadderDir(dir).tombstone(ACCOUNT);
+    assert.equal(onDisk?.issued, NOW, "the owner's delete, at the owner's time");
+    assert.ok(onDisk.owner.equals(ownerKp.publicKey));
+    // The process dies here. After a restart the captured upload is refused.
+    const d2 = deps({ store: new LadderDir(dir) });
+    assert.deepEqual(await run(ladder(), d2, captured), DELETED);
+    g2.release();
+    await po;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("F4-L2: a replacement that stays in flight past the pruning of the delete is still refused", async () => {
+  const g = gated();
+  const d = deps({ load: async () => { g.enter(); await g.gate; return chainState(); } });
+  d.store.put(encodeLadder(ladder()), NOW - 100);
+  const u2 = upload(ladder({ depth: 3 }), NOW - 50);
+  const pending = checkUpload(u2.enc, u2.issued, u2.sig, d);
+  await g.entered;
+  assert.deepEqual(del(d, NOW), { ok: true, deleted: true });
+  assert.equal(d.store.pruneDeleted(NOW + 700, 660), 1, "the kept delete is forgotten");
+  g.release();
+  assert.deepEqual(await pending, DELETED);
+  assert.equal(d.store.get(ACCOUNT), undefined);
+});
+
+test("F4-L3: if the start-up write fails, owner reads are refused until a write succeeds, so a crash cannot leave a clean-looking file", async () => {
+  const dir = tmp();
+  try {
+    const log = new RefreshLog({ now: () => NOW });
+    const store = new MemoryLadderStore();
+    assert.equal((await run(ladder(), deps({ store, refreshLog: log }))).ok, true);
+    // A clean file from the last run, then a start whose writes fail at first.
+    const first = deps({ store, refreshLog: log, state: new ApiStateFile(dir) });
+    saveApiState(first);
+    const real = new ApiStateFile(dir);
+    let failing = true;
+    const st = {
+      loadMarks: () => real.loadMarks(), loadLimiters: () => real.loadLimiters(), keyFor: (k, v) => real.keyFor(k, v), wasOpen: () => real.wasOpen(),
+      save: (x) => { if (failing) throw new Error("read-only"); return real.save(x); },
+      saveAsync: async (x) => { if (failing) throw new Error("read-only"); return real.saveAsync(x); },
+    };
+    const warnings = [];
+    const d = { ...deps({ store, refreshLog: log, state: st, config: { stateSaveMs: 40, stateLimiterSaveMs: 40, maxReadsPerIp: 1000 } }), warn: (m) => warnings.push(m) };
+    const s = await serve(d);
+    try {
+      d.clock.now = NOW + 200;
+      assert.equal(await s.read(NOW + 200), 401, "refused while the file cannot be written");
+      assert.equal(warnings.length >= 1, true);
+      failing = false;
+      await sleep(250);
+      assert.equal(await s.read(NOW + 201), 200, "accepted once a write has gone through");
+      assert.equal(savedFile(dir).open, true);
+    } finally {
+      await s.close();
+      saveApiState(d);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("F4-I1: after a write, limiter-only changes wait the limiter delay, not the read delay", async () => {
+  const dir = tmp();
+  try {
+    const st = countedState(dir);
+    const d = deps({ state: st, config: { stateSaveMs: 20, stateLimiterSaveMs: 400, maxUploadsPerIp: 100_000 } });
+    const s = await serve(d);
+    try {
+      const base = st.async;
+      const end = Date.now() + 900;
+      while (Date.now() < end) { await junkPost(s); }
+      assert.ok(st.async - base <= 3, `writes in 900 ms: ${st.async - base}`);
+    } finally {
+      await s.close();
+      saveApiState(d);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
