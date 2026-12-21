@@ -37,6 +37,13 @@ impl Env {
         self.send(&[ix], &[signer]).await
     }
 
+    /// Posts 65 marks after slot `r`, so the 64-entry ring no longer holds the first mark after the request.
+    async fn wrap_ring_after(&mut self, r: u64) {
+        for i in 1..=65u64 {
+            self.at(r + i, A).await;
+        }
+    }
+
     async fn to_slot(&mut self, slot: u64) {
         let ts = self.ctx.banks_client.get_sysvar::<solana_sdk::clock::Clock>().await.unwrap().unix_timestamp;
         self.ctx.warp_to_slot(slot).unwrap();
@@ -201,13 +208,12 @@ async fn ring_wrap_needs_the_authority_backstop() {
     assert_eq!(custom_err(env.resolve_stuck_as(1, &auth).await.unwrap_err()), code(ZkError::OpenNotStuck));
     env.to_slot(window_end + STUCK_OPEN_SLOTS + 1).await;
     env.resolve_stuck_as(1, &auth).await.unwrap();
-    env.assert_collateral_refund().await;
+    env.assert_collateral_refund().await;    env.assert_conserved().await;
 }
 
-/// The backstop returns the collateral and keeps the open fee as insurance on every path that reaches it: a wrapped ring (above), a
-/// request made before the market's extension (legacy), and a request nobody filled at all.
+/// A-M1: while the fill price can still be shown from the ring, the backstop is refused; the request is ended by `fill_open`.
 #[tokio::test]
-async fn resolve_stuck_open_returns_the_collateral_and_keeps_the_open_fee() {
+async fn authority_stuck_open_with_the_ring_not_wrapped_is_refused() {
     let mut env = setup().await;
     env.ready().await;
     let (r, _, window_end) = env.request_one().await;
@@ -215,15 +221,51 @@ async fn resolve_stuck_open_returns_the_collateral_and_keeps_the_open_fee() {
     env.at(r + 3, A * 10_010 / 10_000).await;
     env.to_slot(window_end + STUCK_OPEN_SLOTS + 1).await;
     let auth = env.authority.insecure_clone();
+    assert_eq!(custom_err(env.resolve_stuck_as(1, &auth).await.unwrap_err()), code(ZkError::FillEvidenceAvailable));
+    assert_eq!(env.account(1).await.status, Status::PendingOpen, "nothing moved");
+    env.assert_conserved().await;
+    // The request is still ended by the deterministic fill (late path: it opens at the first mark and requests its close).
+    env.fill(1).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.entry_q64), (Status::PendingClose, A * 10_010 / 10_000));
+    env.assert_conserved().await;
+}
+
+/// The same with no mark posted at all after the request: `fill_open` proves the refund, so the backstop is not needed.
+#[tokio::test]
+async fn authority_stuck_open_with_no_mark_posted_is_refused_and_fill_open_refunds_in_full() {
+    let mut env = setup().await;
+    env.ready().await;
+    let (_, _, window_end) = env.request_one().await;
+    env.to_slot(window_end + STUCK_OPEN_SLOTS + 1).await;
+    let auth = env.authority.insecure_clone();
+    assert_eq!(custom_err(env.resolve_stuck_as(1, &auth).await.unwrap_err()), code(ZkError::FillEvidenceAvailable));
+    env.fill(1).await.unwrap();
+    env.assert_full_refund(0).await;
+    env.assert_conserved().await;
+}
+
+/// A-M1: a request made before the market's extension cannot be shown from the ring: the backstop keeps the legacy refund
+/// (collateral back, open fee to insurance).
+#[tokio::test]
+async fn legacy_stuck_open_returns_the_collateral_only() {
+    let mut env = setup().await;
+    env.ready().await;
+    let (r, _, window_end) = env.request_one().await;
+    env.force_ext(|e| e.init_slot = r + 1).await;
+    env.to_slot(window_end + STUCK_OPEN_SLOTS + 1).await;
+    let auth = env.authority.insecure_clone();
     env.resolve_stuck_as(1, &auth).await.unwrap();
     env.assert_collateral_refund().await;
+    env.assert_conserved().await;
 }
 
 #[tokio::test]
 async fn resolve_stuck_open_refunds_to_the_claim_account_when_the_owner_has_none() {
     let mut env = setup().await;
     env.ready().await;
-    let (_, _, window_end) = env.request_one().await;
+    let (r, _, window_end) = env.request_one().await;
+    env.wrap_ring_after(r).await;
     let owner_usdc = env.owner_usdc;
     env.drop_token_account(owner_usdc).await;
     env.to_slot(window_end + STUCK_OPEN_SLOTS + 1).await;
@@ -231,6 +273,7 @@ async fn resolve_stuck_open_refunds_to_the_claim_account_when_the_owner_has_none
     env.resolve_stuck_as(1, &auth).await.unwrap();
     assert_eq!(env.account(1).await.status, Status::Done);
     assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(tier() - test_params().open_fee));
+    env.assert_conserved().await;
     // A second call finds nothing pending.
     env.warp(1).await;
     assert_eq!(custom_err(env.resolve_stuck_as(1, &auth).await.unwrap_err()), code(ZkError::WrongStatus));

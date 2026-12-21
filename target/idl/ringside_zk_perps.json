@@ -477,7 +477,10 @@
         "fills and whenever: on Authority markets the first mark-ring entry posted after the request slot (from `ext`), on Pyth the first",
         "update of the feed published after `max(P0, closed_ts)` (ZKP-06), passed in `rem[0]` from any receiver account. When the ring can",
         "no longer show that mark (the request predates the extension, or the ring wrapped past it) an Authority close falls back to the",
-        "current-mark rule. PerpsMarket markets (none can be created, ZKP-01) keep the current-mark rule."
+        "current-mark rule. PerpsMarket markets (none can be created, ZKP-01) keep the current-mark rule.",
+        "A-M2: on Pyth, if the update given is provably this close's one target and is unusable (confidence over 2%, price <= 0, not",
+        "representable), the close can never fill, so anyone may put the account back to Open here (`CloseReverted`; the owner can request",
+        "again). The grace clock is not touched, and it is not done while a forfeit of this close would carry the ZKP-02 relief."
       ],
       "discriminator": [
         62,
@@ -2690,10 +2693,16 @@
     {
       "name": "resolve_stuck_open",
       "docs": [
-        "Authority only (OC-07 backstop): ends a pending open once `STUCK_OPEN_SLOTS` have passed after its open window, returning the",
-        "collateral; the open fee goes to insurance. This is the way out when the fill price can no longer be shown on chain (the mark ring",
-        "wrapped, a legacy request, lost Pyth evidence), so no request stays liable forever (ZKP-04). Keeping the fee means waiting for this",
-        "path is never free for the trader."
+        "Authority only (OC-07 backstop): ends a pending open once `STUCK_OPEN_SLOTS` have passed after its open window, so no request",
+        "stays liable forever (ZKP-04). It refunds without a fill price, so what it may do depends on what the program can prove:",
+        "- Authority markets: only when the fill price can no longer be shown on chain, that is the mark ring wrapped past the request or",
+        "the request predates the market's extension (`FillEvidenceAvailable` otherwise: while the evidence exists anyone ends the",
+        "request with `fill_open`). It returns the collateral and the open fee goes to insurance, so waiting for it is never free.",
+        "- Pyth markets: the program cannot prove that no qualifying update exists, so it is available after the delay and returns the",
+        "whole tier, open fee included. Only the authority can call it and it refunds in full whatever the price did, so it gives the",
+        "trader no option and the LP side none either.",
+        "- PerpsMarket markets (none can be created, ZKP-01): refused with `PriceSourceDisabled`. Their `fill_open` always ends a",
+        "request itself (a usable price or the expiry rule), so they never need it."
       ],
       "discriminator": [
         213,
@@ -3679,6 +3688,19 @@
   ],
   "events": [
     {
+      "name": "CloseReverted",
+      "discriminator": [
+        86,
+        82,
+        158,
+        158,
+        123,
+        243,
+        62,
+        209
+      ]
+    },
+    {
       "name": "InsuranceSweepProposed",
       "discriminator": [
         251,
@@ -4066,9 +4088,29 @@
       "code": 6053,
       "name": "MarketPaused",
       "msg": "the market is paused: no new open requests"
+    },
+    {
+      "code": 6054,
+      "name": "FillEvidenceAvailable",
+      "msg": "the request's fill price can still be shown on chain: it is ended by fill_open, not by the backstop"
     }
   ],
   "types": [
+    {
+      "name": "CloseReverted",
+      "docs": [
+        "Emitted when `fill_close` puts a pending Pyth close back to Open because its one target update is unusable (A-M2)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "account",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
     {
       "name": "InsuranceSweepProposed",
       "type": {

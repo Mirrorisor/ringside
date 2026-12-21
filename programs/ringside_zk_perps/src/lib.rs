@@ -438,10 +438,16 @@ pub mod ringside_zk_perps {
         )
     }
 
-    /// Authority only (OC-07 backstop): ends a pending open once `STUCK_OPEN_SLOTS` have passed after its open window, returning the
-    /// collateral; the open fee goes to insurance. This is the way out when the fill price can no longer be shown on chain (the mark ring
-    /// wrapped, a legacy request, lost Pyth evidence), so no request stays liable forever (ZKP-04). Keeping the fee means waiting for this
-    /// path is never free for the trader.
+    /// Authority only (OC-07 backstop): ends a pending open once `STUCK_OPEN_SLOTS` have passed after its open window, so no request
+    /// stays liable forever (ZKP-04). It refunds without a fill price, so what it may do depends on what the program can prove:
+    /// - Authority markets: only when the fill price can no longer be shown on chain, that is the mark ring wrapped past the request or
+    ///   the request predates the market's extension (`FillEvidenceAvailable` otherwise: while the evidence exists anyone ends the
+    ///   request with `fill_open`). It returns the collateral and the open fee goes to insurance, so waiting for it is never free.
+    /// - Pyth markets: the program cannot prove that no qualifying update exists, so it is available after the delay and returns the
+    ///   whole tier, open fee included. Only the authority can call it and it refunds in full whatever the price did, so it gives the
+    ///   trader no option and the LP side none either.
+    /// - PerpsMarket markets (none can be created, ZKP-01): refused with `PriceSourceDisabled`. Their `fill_open` always ends a
+    ///   request itself (a usable price or the expiry rule), so they never need it.
     pub fn resolve_stuck_open(ctx: Context<ResolveStuckOpen>) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
@@ -449,9 +455,22 @@ pub mod ringside_zk_perps {
         require!(a.status == Status::PendingOpen, ZkError::WrongStatus);
         let window_end = a.request_slot.saturating_add(m.fill_delay_slots).saturating_add(m.open_window_slots);
         require!(clock.slot > window_end.saturating_add(STUCK_OPEN_SLOTS), ZkError::OpenNotStuck);
-        // The collateral goes back and the open fee is kept as insurance (unlike a fill_open refund, which returns both).
-        m.insurance = m.insurance.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?;
-        let refund = a.collateral;
+        let keep_fee = match m.price_source {
+            PriceSource::Authority => {
+                require!(authority_open_evidence_lost(&ctx.accounts.ext, a.request_slot), ZkError::FillEvidenceAvailable);
+                true
+            }
+            PriceSource::Pyth(_) => false,
+            PriceSource::PerpsMarket(_) => return err!(ZkError::PriceSourceDisabled),
+        };
+        // Authority: the collateral goes back and the open fee is kept as insurance (unlike a fill_open refund, which returns both).
+        // Pyth: the whole tier goes back.
+        let refund = if keep_fee {
+            m.insurance = m.insurance.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?;
+            a.collateral
+        } else {
+            a.collateral.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?
+        };
         // ZKP-04: nothing here depends on the owner's token account. The reserve and OI share are released first, then the money goes to
         // the owner's account if it can take it, and otherwise to their claim account (`withdraw_claim`), so a refund never blocks.
         a.status = Status::Done;
@@ -653,6 +672,9 @@ pub mod ringside_zk_perps {
     /// update of the feed published after `max(P0, closed_ts)` (ZKP-06), passed in `rem[0]` from any receiver account. When the ring can
     /// no longer show that mark (the request predates the extension, or the ring wrapped past it) an Authority close falls back to the
     /// current-mark rule. PerpsMarket markets (none can be created, ZKP-01) keep the current-mark rule.
+    /// A-M2: on Pyth, if the update given is provably this close's one target and is unusable (confidence over 2%, price <= 0, not
+    /// representable), the close can never fill, so anyone may put the account back to Open here (`CloseReverted`; the owner can request
+    /// again). The grace clock is not touched, and it is not done while a forfeit of this close would carry the ZKP-02 relief.
     pub fn fill_close(ctx: Context<FillClose>) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
@@ -673,7 +695,16 @@ pub mod ringside_zk_perps {
             },
             PriceSource::Pyth(feed_id) => {
                 let ai = ctx.remaining_accounts.first().ok_or(ZkError::BadPriceAccount)?;
-                pyth_close_target(&parse_pyth_update(ai, &feed_id)?, request_time(a))?
+                let u = parse_pyth_update(ai, &feed_id)?;
+                // A-M2: the one update that can be this close's price is unusable, so the close can never fill. Anyone may put the
+                // account back to Open; the owner can ask again. Not while the close would be forfeited with relief: the revert would
+                // drop it, so that case waits as before (`BadMark`; the clock runs on and `forfeit` ends it).
+                if pyth_close_target_unusable(&u, request_time(a)) && !a.close_forfeit_relief() {
+                    a.revert_close();
+                    emit!(CloseReverted { account: a.key() });
+                    return Ok(());
+                }
+                pyth_close_target(&u, request_time(a))?
             }
             PriceSource::PerpsMarket(_) => current_rule()?,
         };
@@ -766,7 +797,7 @@ pub mod ringside_zk_perps {
         // A close that was already pending when the position left range (it was requested before the clock started and before the range
         // expired) is forfeited without the late-claim penalty and keeps the longer settle window (ZKP-02). A close requested after the
         // position was out of range gets no such relief. `closed_ts` still holds the request time here.
-        if a.status == Status::PendingClose && a.out_of_range_since > a.request_slot && a.closed_ts <= a.range_expiry {
+        if a.close_forfeit_relief() {
             a.forfeit_penalty_bps = 0;
             a.claim_window_secs = a.claim_window_secs.max(a.settle_window_secs);
         }
@@ -1569,6 +1600,12 @@ pub struct OpenResolved {
     pub account: Pubkey,
     pub outcome: OpenOutcome,
     pub entry_q64: u128,
+}
+
+/// Emitted when `fill_close` puts a pending Pyth close back to Open because its one target update is unusable (A-M2).
+#[event]
+pub struct CloseReverted {
+    pub account: Pubkey,
 }
 
 #[event]

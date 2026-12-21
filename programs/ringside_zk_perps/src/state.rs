@@ -421,6 +421,9 @@ pub enum ZkError {
     /// Appended (CR-05).
     #[msg("the market is paused: no new open requests")]
     MarketPaused,
+    /// Appended (A-M1).
+    #[msg("the request's fill price can still be shown on chain: it is ended by fill_open, not by the backstop")]
+    FillEvidenceAvailable,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -506,6 +509,22 @@ impl ZkAccount {
         } else {
             self.reset_grace_clock();
         }
+    }
+
+    /// ZKP-02: whether a forced close of this `PendingClose` position carries no penalty and keeps the longer settle window. The close was
+    /// requested before the grace clock started and before the range expired. (`closed_ts` holds the request time while pending.)
+    pub fn close_forfeit_relief(&self) -> bool {
+        self.status == Status::PendingClose && self.out_of_range_since > self.request_slot && self.closed_ts <= self.range_expiry
+    }
+
+    /// A-M2: puts a `PendingClose` account back to Open when its one close target proved unusable. It undoes what `request_close` set
+    /// for the close itself: the status and P0 (`close_mark_q64`, 0 while Open). The grace clock (`out_of_range_since`,
+    /// `oor_price_slot`, `close_index`) is left exactly as it stands, as a `mark_out_of_range` call would leave it, so a revert neither
+    /// starts, resets nor dodges a clock. `request_slot` and `closed_ts` are not read while Open (the next `request_close`, `fill_close`
+    /// or `forfeit` writes them) and the values from before the request are not kept anywhere, so they stay as they are.
+    pub fn revert_close(&mut self) {
+        self.status = Status::Open;
+        self.close_mark_q64 = 0;
     }
 
     /// Stops the grace clock (in range again, a gap, or in-range evidence): all three of its fields go to 0.
@@ -729,17 +748,32 @@ pub enum OpenTarget {
     Refund,
 }
 
+/// Whether the mark ring has wrapped past a request: its oldest entry is already after `request_slot`, so the first mark after the
+/// request is no longer shown (`fill_open` answers `MarkHistoryWrapped`).
+pub fn authority_ring_wrapped(ext: &ZkMarketExt, request_slot: u64) -> bool {
+    let len = MARK_RING_LEN as u64;
+    let first = ext.mark_seq - ext.mark_seq.min(len);
+    ext.mark_seq > len && ext.marks[(first % len) as usize].slot > request_slot
+}
+
+/// A-M1: on an Authority market, whether the evidence for a pending open's fill price is lost for good: the request predates the
+/// extension (legacy), or the ring wrapped past it. Only then may the authority's backstop end the request. While it is not lost,
+/// anyone can end the request with `fill_open`.
+pub fn authority_open_evidence_lost(ext: &ZkMarketExt, request_slot: u64) -> bool {
+    request_slot < ext.init_slot || authority_ring_wrapped(ext, request_slot)
+}
+
 /// Authority: the fill price is the first mark-ring entry with `slot > request_slot`. See `resolve_open_target`.
 pub fn authority_open_target(ext: &ZkMarketExt, request_slot: u64, window_end: u64, slot: u64) -> Result<OpenTarget> {
     // Legacy: the ring may lack the postings between the request and the extension's creation, and a refund-only outcome is no option.
     if request_slot < ext.init_slot {
         return Ok(OpenTarget::Refund);
     }
-    let len = MARK_RING_LEN as u64;
-    let first = ext.mark_seq - ext.mark_seq.min(len);
-    if ext.mark_seq > len && ext.marks[(first % len) as usize].slot > request_slot {
+    if authority_ring_wrapped(ext, request_slot) {
         return err!(ZkError::MarkHistoryWrapped);
     }
+    let len = MARK_RING_LEN as u64;
+    let first = ext.mark_seq - ext.mark_seq.min(len);
     let found = (first..ext.mark_seq).map(|i| ext.marks[(i % len) as usize]).find(|e| e.slot > request_slot);
     match found {
         Some(e) if e.slot <= window_end => Ok(OpenTarget::Price(e.q64, 0)),
@@ -786,6 +820,13 @@ pub fn pyth_close_target(u: &PythUpdate, t_req: i64) -> Result<u128> {
         return err!(ZkError::PriceNotNewer);
     }
     err!(ZkError::NotFillTarget)
+}
+
+/// A-M2: whether `u` is provably the close target of a request made at `t_req` (the one update with `prev_publish_time <= t_req <
+/// publish_time`) and cannot be used as a price (confidence over 2%, price <= 0, or not representable). Any other update, usable or
+/// not, is not.
+pub fn pyth_close_target_unusable(u: &PythUpdate, t_req: i64) -> bool {
+    u.prev_publish_time <= t_req && t_req < u.publish_time && u.usable_q64().is_none()
 }
 
 /// What the mark ring says about a running grace clock on an Authority market (ZKP-05).
@@ -1805,5 +1846,53 @@ mod tests {
         // Out of range and unexpired: unchanged rule.
         a.observe_range(80, 30, 150, 30, 990, 950);
         assert_eq!(a.oor_since_src(), 950);
+    }
+
+    fn zero_account() -> ZkAccount {
+        let mut d = ZkAccount::DISCRIMINATOR.to_vec();
+        d.extend(vec![0u8; ZkAccount::INIT_SPACE]);
+        ZkAccount::try_deserialize(&mut &d[..]).unwrap()
+    }
+
+    fn upd4(price: i64, conf: u64, publish: i64, prev: i64) -> PythUpdate {
+        PythUpdate { price, conf, exponent: -8, publish_time: publish, prev_publish_time: prev }
+    }
+
+    #[test]
+    fn pyth_close_target_unusable_is_only_the_unusable_target() {
+        // The target (prev <= t < publish) with a wide confidence, a zero price or a negative one.
+        assert!(pyth_close_target_unusable(&upd4(100_000_000, 3_000_000, 11, 10), 10));
+        assert!(pyth_close_target_unusable(&upd4(0, 1, 11, 10), 10));
+        assert!(pyth_close_target_unusable(&upd4(-5, 1, 11, 9), 10));
+        // A usable target is not.
+        assert!(!pyth_close_target_unusable(&upd4(100_000_000, 100_000, 11, 10), 10));
+        // An unusable update that is not the target (later, or not after the request) is not.
+        assert!(!pyth_close_target_unusable(&upd4(0, 1, 31, 30), 10));
+        assert!(!pyth_close_target_unusable(&upd4(0, 1, 10, 9), 10));
+    }
+
+    #[test]
+    fn revert_close_restores_open_and_leaves_the_grace_clock() {
+        let mut a = zero_account();
+        (a.status, a.close_mark_q64, a.request_slot, a.closed_ts) = (Status::PendingClose, 77, 50, 1_000);
+        (a.out_of_range_since, a.oor_price_slot, a.close_index) = (60, 61, 999);
+        a.revert_close();
+        assert_eq!((a.status, a.close_mark_q64), (Status::Open, 0));
+        assert_eq!((a.out_of_range_since, a.oor_price_slot, a.close_index), (60, 61, 999), "the clock is untouched");
+    }
+
+    #[test]
+    fn close_forfeit_relief_needs_a_close_pending_before_the_clock_started() {
+        let mut a = zero_account();
+        (a.status, a.request_slot, a.closed_ts, a.range_expiry, a.out_of_range_since) = (Status::PendingClose, 50, 1_000, 2_000, 60);
+        assert!(a.close_forfeit_relief());
+        a.out_of_range_since = 40; // the clock started before the request
+        assert!(!a.close_forfeit_relief());
+        a.out_of_range_since = 60;
+        a.closed_ts = 3_000; // requested after the range expired
+        assert!(!a.close_forfeit_relief());
+        a.closed_ts = 1_000;
+        a.status = Status::Open;
+        assert!(!a.close_forfeit_relief());
     }
 }
