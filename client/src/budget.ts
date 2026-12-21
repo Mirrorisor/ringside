@@ -12,7 +12,7 @@
 import { connect, type Socket } from "node:net";
 import { connect as tlsConnect } from "node:tls";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, closeSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { resolve as resolvePath } from "node:path";
 
@@ -173,9 +173,10 @@ export class RespClient {
 export class FileBudget extends MemoryBudget {
   private lock: StateLock;
 
-  constructor(private path: string, lockOptions?: LockOptions) {
+  /** Takes the lock itself, or uses one the caller already holds (the facilitator takes it before it loads any state). */
+  constructor(private path: string, lock?: StateLock | LockOptions) {
     super();
-    this.lock = lockStateFile(path, lockOptions);
+    this.lock = lock && "release" in lock ? lock : lockStateFile(path, lock);
     this.load();
   }
 
@@ -197,6 +198,7 @@ export class FileBudget extends MemoryBudget {
   }
 
   private save() {
+    this.lock.assertHeld();
     const cut = Date.now() - HOUR;
     const hourly: Record<string, number[]> = {};
     for (const [k, ts] of this.hourly) {
@@ -327,7 +329,8 @@ export class MemoryPending implements PendingStore {
 
 /** One JSON file (mode 600), rewritten atomically: survives a restart of a single instance. */
 export class FilePending implements PendingStore {
-  constructor(private path: string) {}
+  /** With a lock, every write first checks that the lock is still this process's. */
+  constructor(private path: string, private lock?: StateLock) {}
   private load(): Record<string, { v: string; until: number }> {
     try {
       return JSON.parse(readFileSync(this.path, "utf8"));
@@ -336,6 +339,7 @@ export class FilePending implements PendingStore {
     }
   }
   private save(d: Record<string, { v: string; until: number }>) {
+    this.lock?.assertHeld();
     const now = Date.now();
     for (const k of Object.keys(d)) if (d[k].until <= now) delete d[k];
     const tmp = `${this.path}.${process.pid}.tmp`;
@@ -374,37 +378,73 @@ export class FilePending implements PendingStore {
 }
 
 export class RedisPending implements PendingStore {
+  private backfilled = false;
   constructor(private redis: RedisLike, private prefix = "ringside:pending:") {}
+  /** Index of live keys, scored by expiry time: a sweep reads this instead of walking the keyspace. */
+  private get index() {
+    return this.prefix + "~index";
+  }
+  private async track(key: string, ttlSeconds: number) {
+    await this.backfill();
+    await this.redis.call("ZADD", this.index, Date.now() + Math.max(1, Math.ceil(ttlSeconds)) * 1000, key);
+  }
   async put(key: string, value: string, ttlSeconds: number) {
+    await this.track(key, ttlSeconds); // indexed first: an index entry with no record is dropped when it is read
     await this.redis.call("SET", this.prefix + key, value, "EX", Math.max(1, Math.ceil(ttlSeconds)));
   }
   async add(key: string, value: string, ttlSeconds: number) {
-    return (await this.redis.call("SET", this.prefix + key, value, "NX", "EX", Math.max(1, Math.ceil(ttlSeconds)))) === "OK";
+    const ok = (await this.redis.call("SET", this.prefix + key, value, "NX", "EX", Math.max(1, Math.ceil(ttlSeconds)))) === "OK";
+    if (ok) await this.track(key, ttlSeconds);
+    return ok;
   }
   async get(key: string) {
     const r = await this.redis.call("GET", this.prefix + key);
     return typeof r === "string" ? r : null;
   }
+  /** Records written before the index existed are found once by a SCAN and indexed. */
+  private async backfill() {
+    if (this.backfilled) return;
+    if (Number(await this.redis.call("EXISTS", this.index)) === 0) {
+      let cursor = "0";
+      do {
+        const r = (await this.redis.call("SCAN", cursor, "MATCH", this.prefix + "*", "COUNT", 500)) as [string, string[]];
+        cursor = String(r[0]);
+        for (const k of r[1] ?? []) {
+          if (k === this.index) continue;
+          const ttl = Number(await this.redis.call("PTTL", k));
+          if (ttl > 0) await this.redis.call("ZADD", this.index, Date.now() + ttl, k.slice(this.prefix.length));
+        }
+      } while (cursor !== "0");
+      // Mark the index as made even when nothing was found, so this runs once.
+      await this.redis.call("ZADD", this.index, Date.now() + 365 * 86_400_000, "~backfilled");
+    }
+    this.backfilled = true;
+  }
   async keys(prefix: string) {
-    const out: string[] = [];
-    let cursor = "0";
-    do {
-      const r = (await this.redis.call("SCAN", cursor, "MATCH", this.prefix + prefix + "*", "COUNT", 500)) as [string, string[]];
-      cursor = String(r[0]);
-      for (const k of r[1] ?? []) out.push(k.slice(this.prefix.length));
-    } while (cursor !== "0");
-    return out;
+    await this.backfill();
+    await this.redis.call("ZREMRANGEBYSCORE", this.index, "-inf", Date.now());
+    const all = (await this.redis.call("ZRANGEBYSCORE", this.index, "(" + Date.now(), "+inf")) as string[];
+    return (all ?? []).filter((k) => k !== "~backfilled" && k.startsWith(prefix));
   }
   async entries(prefix: string): Promise<Array<[string, string]>> {
+    const keys = await this.keys(prefix);
     const out: Array<[string, string]> = [];
-    for (const k of await this.keys(prefix)) {
-      const v = await this.get(k);
-      if (v !== null) out.push([k, v]);
+    for (let i = 0; i < keys.length; i += 200) {
+      const batch = keys.slice(i, i + 200);
+      const vals = (await this.redis.call("MGET", ...batch.map((k) => this.prefix + k))) as Array<string | null>;
+      const gone: string[] = [];
+      batch.forEach((k, j) => {
+        const v = vals?.[j];
+        if (typeof v === "string") out.push([k, v]);
+        else gone.push(k);
+      });
+      if (gone.length) await this.redis.call("ZREM", this.index, ...gone); // expired or deleted by another process
     }
     return out;
   }
   async del(key: string) {
     await this.redis.call("DEL", this.prefix + key);
+    await this.redis.call("ZREM", this.index, key);
   }
 }
 
@@ -460,20 +500,42 @@ export class RedisSpent implements SpentStore {
 // ---------------------------------------------------------------------------
 
 /** One reserved attempt: "id" names it so it can be given back, "t" is when it was reserved (ms). */
-export type AttemptSlot = { id: string; t: number; /** The bucket the attempt was counted under. */ under?: string; /** True if that is an overflow (prefix) bucket. */ ov?: boolean };
+export type AttemptSlot = { id: string; t: number; /** The buckets that counted the attempt, as [table, key]: table 0 is the address, 1 and up are overflow tiers. */ b?: Array<[number, string]> };
+
+/** One overflow tier: a bucket for an address prefix (the key is derived from the prefix by the caller). */
+export interface AttemptTier {
+  key: string;
+  /** Cap of this bucket (default: the address cap). */
+  max?: number;
+  /** How many buckets of this tier may be live at once; past that, a prefix not yet live here is not admitted by this tier. Omit for a single, unbounded bucket. */
+  maxKeys?: number;
+  /** A last-resort bucket counts only when no other tier admitted the attempt. */
+  lastResort?: boolean;
+}
+export interface AttemptOverflow {
+  /** The address table is "full" at this many live addresses. */
+  maxKeys: number;
+  /** Shadow entries (the address's own bucket, kept for attempts counted under overflow) stop being added at this many addresses (default 2 x maxKeys). */
+  maxOwnKeys?: number;
+  tiers?: AttemptTier[];
+  /** One tier, the first form: key, cap max (default the address cap) and table size maxOverflowKeys (default 4 x maxKeys). */
+  key?: string;
+  max?: number;
+  maxOverflowKeys?: number;
+}
 
 /**
  * Sliding-window attempt counters per key, for limits that must hold across instances and restarts.
  * reserve counts the live attempts of key; if fewer than max are live it records one more and returns its
  * slot, else null. release gives a slot back (an attempt that turned out not to count).
- * overflow, when set, takes the attempts of a key that is not tracked yet once maxKeys keys are tracked:
- * they are counted under overflow.key, which the caller derives from the key's address prefix (a /48 for IPv6, a /24
- * for IPv4), so a flood from one prefix fills only that prefix's bucket (cap overflow.max, default max). Never one bucket
- * for everybody. Overflow buckets are bounded too (maxOverflowKeys, default 4 x maxKeys): past that a new prefix is refused.
- * A full table never forgets a tracked key's attempts: only buckets with no live attempt are evicted, oldest first.
+ * overflow, when set, says what a full table does with a key that is not tracked: once maxKeys addresses are live, the attempt
+ * is counted under buckets for the key's address prefixes (tiers: a /48 and a /32 for IPv6, a /24 and a /16 for IPv4, then a large
+ * last-resort bucket), each with its own cap and its own bounded table, and it also counts against the address's own cap.
+ * A flood from one prefix therefore fills only its own buckets. A full table never forgets a live count: only buckets
+ * with no live attempt are evicted, oldest first.
  */
 export interface AttemptStore {
-  reserve(key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number; max?: number; maxOverflowKeys?: number }): Promise<AttemptSlot | null>;
+  reserve(key: string, max: number, windowMs: number, now: number, overflow?: AttemptOverflow): Promise<AttemptSlot | null>;
   release(key: string, slot: AttemptSlot): Promise<void>;
 }
 
@@ -487,24 +549,39 @@ function liveOf(xs: AttemptSlot[] | undefined, windowMs: number, now: number) {
 export interface AttemptStats {
   /** Entries looked at while evicting idle ones. */
   visited: number;
+  /** Releases that had to search the whole table for their bucket (none, when the slot names its buckets). */
+  scans: number;
   bytesWritten: number;
   appends: number;
   compactions: number;
 }
 
+/** The tiers a full table counts a new address under (see AttemptStore). */
+function tiersOf(o: AttemptOverflow, max: number): AttemptTier[] {
+  if (o.tiers) return o.tiers;
+  return o.key === undefined ? [] : [{ key: o.key, max: o.max ?? max, maxKeys: o.maxOverflowKeys ?? o.maxKeys * 4 }];
+}
+
 /**
  * Single-process attempt counters, in memory.
- * Address buckets (m) and overflow buckets (o, one per address prefix) are each kept in the order they were last used,
- * oldest first, so idle ones (no live attempt) are evicted from the front in O(1) each, and the table size is the count.
+ * Table 0 holds address buckets and table i the buckets of overflow tier i. Each is kept in the order its buckets were last
+ * used, oldest first, so idle buckets (no live attempt) are evicted from the front in O(1) each, and a table's size is its count.
  */
 export class MemoryAttempts implements AttemptStore {
-  protected m: Windows = new Map();
-  protected o: Windows = new Map();
-  readonly stats: AttemptStats = { visited: 0, bytesWritten: 0, appends: 0, compactions: 0 };
+  protected tabs: Windows[] = [new Map()];
+  readonly stats: AttemptStats = { visited: 0, scans: 0, bytesWritten: 0, appends: 0, compactions: 0 };
+
+  protected get m(): Windows {
+    return this.tabs[0];
+  }
+  protected tab(i: number): Windows {
+    while (this.tabs.length <= i) this.tabs.push(new Map());
+    return this.tabs[i];
+  }
 
   /** Drops idle buckets (no live attempt) from the old end. A bucket with a live attempt is never dropped, so no limit is reset. */
   protected evictIdle(windowMs: number, now: number) {
-    for (const w of [this.m, this.o]) {
+    for (const w of this.tabs) {
       for (const [k, xs] of w) {
         this.stats.visited++;
         if (liveOf(xs, windowMs, now).length) break;
@@ -513,35 +590,52 @@ export class MemoryAttempts implements AttemptStore {
     }
   }
 
-  protected take(key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number; max?: number; maxOverflowKeys?: number }): AttemptSlot | null {
-    let w = this.m, k = key, cap = max, ov = false;
-    let xs = liveOf(w.get(k), windowMs, now);
-    // A key with live attempts of its own is always counted under its own key. A new key goes to its prefix's
-    // bucket once the table is full, and that bucket is shared only by the addresses of that prefix.
-    if (overflow && !xs.length && this.m.size >= overflow.maxKeys) {
-      w = this.o;
-      k = overflow.key;
-      cap = overflow.max ?? max;
-      ov = true;
-      xs = liveOf(w.get(k), windowMs, now);
-      // Both tables full of live prefixes: refuse the new one (fail closed) rather than share one global bucket.
-      if (!xs.length && w.size >= (overflow.maxOverflowKeys ?? overflow.maxKeys * 4)) return null;
-    }
-    if (xs.length >= cap) {
-      if (xs.length) w.set(k, xs);
-      else w.delete(k);
+  protected take(key: string, max: number, windowMs: number, now: number, overflow?: AttemptOverflow): AttemptSlot | null {
+    const tiers = overflow ? tiersOf(overflow, max) : [];
+    const own = liveOf(this.m.get(key), windowMs, now);
+    // An address is always held to its own cap, whichever bucket also counts the attempt.
+    if (own.length >= max) {
+      if (own.length) this.m.set(key, own);
       return null;
     }
-    const slot: AttemptSlot = { id: randomBytes(8).toString("hex"), t: now, under: k, ...(ov ? { ov: true } : {}) };
-    xs.push(slot);
-    w.delete(k); // move to the young end
-    w.set(k, xs);
+    const full = overflow !== undefined && tiers.length > 0 && this.m.size >= overflow.maxKeys;
+    const slot: AttemptSlot = { id: randomBytes(8).toString("hex"), t: now };
+    const put = (w: Windows, k: string, xs: AttemptSlot[]) => {
+      xs.push({ ...slot, b: slot.b });
+      w.delete(k); // move to the young end
+      w.set(k, xs);
+    };
+    if (!full) {
+      slot.b = [[0, key]];
+      put(this.m, key, own);
+      return slot;
+    }
+    // The table is full. A bucket per prefix counts the attempt, each with its own cap: a tier admits a prefix that is
+    // already live there or has room in its (bounded) table. The last-resort tier counts only when no other tier could.
+    const picks: Array<[number, AttemptTier, AttemptSlot[]]> = [];
+    let any = false;
+    for (let i = 0; i < tiers.length; i++) {
+      const t = tiers[i], w = this.tab(i + 1);
+      const xs = liveOf(w.get(t.key), windowMs, now);
+      let admit = xs.length > 0 || t.maxKeys === undefined || w.size < t.maxKeys;
+      if (t.lastResort && any) admit = false;
+      if (!admit) continue;
+      if (xs.length >= (t.max ?? max)) return null;
+      picks.push([i + 1, t, xs]);
+      if (!t.lastResort) any = true;
+    }
+    // Both tables full and no last resort: fail closed rather than share one bucket by accident.
+    if (!picks.length) return null;
+    slot.b = picks.map(([i, t]) => [i, t.key] as [number, string]);
+    // Counted against the address's own bucket too, while there is room for such shadow entries (twice the table).
+    if (own.length || this.m.size < (overflow!.maxOwnKeys ?? overflow!.maxKeys * 2)) slot.b.push([0, key]);
+    for (const [i, t, xs] of picks) put(this.tab(i), t.key, xs);
+    if (slot.b.some(([i]) => i === 0)) put(this.m, key, own);
     return slot;
   }
 
   protected drop(slot: AttemptSlot) {
-    const find = (w: Windows, k: string | undefined) => {
-      if (k === undefined) return false;
+    const find = (w: Windows, k: string) => {
       const xs = w.get(k);
       if (!xs || !xs.some((x) => x.id === slot.id)) return false;
       const rest = xs.filter((x) => x.id !== slot.id);
@@ -549,12 +643,16 @@ export class MemoryAttempts implements AttemptStore {
       else w.delete(k);
       return true;
     };
-    if (find(slot.ov ? this.o : this.m, slot.under)) return;
-    // A slot from before a restart carries no bucket: look for its id.
-    for (const w of [this.m, this.o]) for (const k of [...w.keys()]) if (find(w, k)) return;
+    if (slot.b) {
+      for (const [i, k] of slot.b) find(this.tab(i), k);
+      return;
+    }
+    // A slot that names no buckets (an old log line): look for its id everywhere.
+    this.stats.scans++;
+    for (const w of this.tabs) for (const k of [...w.keys()]) find(w, k);
   }
 
-  async reserve(key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number; max?: number; maxOverflowKeys?: number }) {
+  async reserve(key: string, max: number, windowMs: number, now: number, overflow?: AttemptOverflow) {
     this.evictIdle(windowMs, now);
     // No await before the slot is taken: concurrent callers in one process are counted one after another.
     return this.take(key, max, windowMs, now, overflow);
@@ -563,7 +661,7 @@ export class MemoryAttempts implements AttemptStore {
     this.drop(slot);
   }
   get size() {
-    return this.m.size + this.o.size;
+    return this.tabs.reduce((n, w) => n + w.size, 0);
   }
 }
 
@@ -572,6 +670,7 @@ export class MemoryAttempts implements AttemptStore {
  * append however big the table is. The log is replayed at start, so a restart of a single process keeps the limits, and
  * it is rewritten from the live attempts (temp file + rename) when as many lines again as it held at the last rewrite
  * have been appended, which keeps its size bounded by the live table. A torn last line (a crash mid-append) is skipped.
+ * With a lock, every write first checks that the lock is still this process's.
  */
 export class FileAttempts extends MemoryAttempts {
   private windowMs = 0;
@@ -579,8 +678,10 @@ export class FileAttempts extends MemoryAttempts {
   private linesSince = 0;
   private baseLines = 0;
   private compactEvery: number;
-  constructor(private path: string, opts: { compactEvery?: number } = {}) {
+  private lock?: StateLock;
+  constructor(private path: string, opts: { compactEvery?: number; lock?: StateLock } = {}) {
     super();
+    this.lock = opts.lock;
     this.compactEvery = Math.max(1, opts.compactEvery ?? 1_000);
     if (this.load()) this.rewrite(); // a torn line or an old snapshot: leave a clean log to append to
   }
@@ -596,11 +697,10 @@ export class FileAttempts extends MemoryAttempts {
       return false;
     }
     let dirty = raw.length > 0 && !raw.endsWith("\n");
-    const put = (w: Windows, k: string, slot: AttemptSlot) => {
-      const xs = w.get(k) ?? [];
-      xs.push(slot);
-      w.delete(k);
-      w.set(k, xs);
+    const buckets = (o: { b?: unknown; k?: unknown; ov?: unknown }): Array<[number, string]> | undefined => {
+      if (Array.isArray(o.b)) return (o.b as unknown[]).filter((x): x is [number, string] => Array.isArray(x) && typeof x[0] === "number" && typeof x[1] === "string");
+      if (typeof o.k === "string") return [[o.ov ? 1 : 0, o.k]]; // the first log format
+      return undefined;
     };
     for (const line of raw.split("\n")) {
       if (!line) continue;
@@ -611,25 +711,33 @@ export class FileAttempts extends MemoryAttempts {
         dirty = true;
         continue;
       }
-      const o = r as { op?: string; k?: string; id?: string; t?: number; ov?: number };
-      if (o && o.op === "r" && typeof o.k === "string" && typeof o.id === "string" && typeof o.t === "number") {
-        put(o.ov ? this.o : this.m, o.k, { id: o.id, t: o.t, under: o.k, ...(o.ov ? { ov: true } : {}) });
+      const o = r as { op?: string; id?: string; t?: number; b?: unknown; k?: unknown; ov?: unknown };
+      if (o && o.op === "r" && typeof o.id === "string" && typeof o.t === "number" && buckets(o)) {
+        const b = buckets(o)!;
+        for (const [i, k] of b) {
+          const w = this.tab(i);
+          const xs = w.get(k) ?? [];
+          xs.push({ id: o.id, t: o.t, b });
+          w.delete(k);
+          w.set(k, xs);
+        }
         this.baseLines++;
       } else if (o && o.op === "x" && typeof o.id === "string") {
-        this.drop({ id: o.id, t: 0 });
+        this.drop({ id: o.id, t: 0, b: buckets(o) });
         this.baseLines++;
       } else if (o && typeof o === "object" && !o.op) {
-        // The old format: one snapshot object of key -> slots.
+        // The very first format: one snapshot object of key -> slots.
         dirty = true;
         for (const [k, xs] of Object.entries(o as Record<string, unknown>)) {
           const ok = (Array.isArray(xs) ? xs : []).filter((x) => x && typeof x.id === "string" && typeof x.t === "number") as AttemptSlot[];
-          if (ok.length) this.m.set(k, ok.map((x) => ({ ...x, under: k })));
+          if (ok.length) this.m.set(k, ok.map((x) => ({ id: x.id, t: x.t, b: [[0, k]] as Array<[number, string]> })));
         }
       } else dirty = true;
     }
     return dirty;
   }
   private append(rec: object) {
+    this.lock?.assertHeld();
     const line = JSON.stringify(rec) + "\n";
     appendFileSync(this.path, line, { mode: 0o600 });
     this.stats.appends++;
@@ -638,8 +746,9 @@ export class FileAttempts extends MemoryAttempts {
   }
   /** Rewrites the log from the live attempts. Costs one pass over the table, once per as many appends as the table holds. */
   private rewrite() {
+    this.lock?.assertHeld();
     if (this.windowMs) {
-      for (const w of [this.m, this.o]) {
+      for (const w of this.tabs) {
         for (const [k, xs] of w) {
           const live = liveOf(xs, this.windowMs, this.lastNow);
           if (live.length) w.set(k, live);
@@ -647,8 +756,9 @@ export class FileAttempts extends MemoryAttempts {
         }
       }
     }
-    const lines: string[] = [];
-    for (const [w, ov] of [[this.m, 0], [this.o, 1]] as const) for (const [k, xs] of w) for (const x of xs) lines.push(JSON.stringify({ op: "r", k, id: x.id, t: x.t, ...(ov ? { ov } : {}) }));
+    const seen = new Map<string, AttemptSlot>();
+    for (const w of this.tabs) for (const xs of w.values()) for (const x of xs) if (!seen.has(x.id)) seen.set(x.id, x);
+    const lines = [...seen.values()].map((x) => JSON.stringify({ op: "r", id: x.id, t: x.t, b: x.b }));
     const body = lines.length ? lines.join("\n") + "\n" : "";
     const tmp = this.path + "." + process.pid + ".tmp";
     writeFileSync(tmp, body, { mode: 0o600 });
@@ -661,13 +771,14 @@ export class FileAttempts extends MemoryAttempts {
   private maybeRewrite() {
     if (this.windowMs && this.linesSince >= Math.max(this.compactEvery, this.baseLines)) this.rewrite();
   }
-  async reserve(key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number; max?: number; maxOverflowKeys?: number }) {
+  async reserve(key: string, max: number, windowMs: number, now: number, overflow?: AttemptOverflow) {
     this.windowMs = Math.max(this.windowMs, windowMs);
     this.lastNow = Math.max(this.lastNow, now);
+    this.lock?.assertHeld(); // before anything is counted
     const slot = await super.reserve(key, max, windowMs, now, overflow);
     if (!slot) return null;
     try {
-      this.append({ op: "r", k: slot.under, id: slot.id, t: slot.t, ...(slot.ov ? { ov: 1 } : {}) });
+      this.append({ op: "r", id: slot.id, t: slot.t, b: slot.b });
     } catch (e) {
       this.drop(slot); // never report an attempt that was not saved
       throw e;
@@ -676,70 +787,110 @@ export class FileAttempts extends MemoryAttempts {
     return slot;
   }
   async release(key: string, slot: AttemptSlot) {
+    this.lock?.assertHeld();
     await super.release(key, slot);
-    this.append({ op: "x", id: slot.id });
+    this.append({ op: "x", id: slot.id, b: slot.b });
     this.maybeRewrite();
   }
 }
 
 /**
- * Reserve script, O(log n) in the table size: no SCAN. Each address bucket is a sorted set of attempt times, and an index
- * sorted set (bucket -> time last used) says which buckets are live: idle ones are dropped from it by score, and its size is the
- * table size. A new address goes to its prefix's overflow bucket once the table is full; a bucket with live attempts is never dropped.
- * KEYS: 1 the address bucket, 2 the address index, 3 the overflow bucket (the address bucket itself for none), 4 the overflow index.
- * ARGV: now, window, max, maxKeys, slot id, overflow cap, maxOverflowKeys.
- * Returns {bucket, 0 or 1 for overflow}, or false when a cap is reached.
+ * Reserve script, O(log n) in the table sizes (no SCAN). Each bucket is a sorted set of attempt times, and each table has an
+ * index sorted set (bucket -> time last used): idle buckets are dropped from it by score and its size is the table size.
+ * When the address table is full, a tier admits a prefix that is live there or has room in its table, and every admitting tier
+ * counts the attempt under its own cap (a last-resort tier only when no other tier admitted); the address's own bucket also
+ * counts it. Nothing is evicted but idle buckets, so no live count is reset.
+ * KEYS: 1 the address bucket, 2 the address index, then (bucket, index) for each tier.
+ * ARGV: now, window, max, maxKeys (0: no overflow), slot id, address hard cap, tier count, then (cap, maxKeys or 0, last resort 0/1) for each tier.
+ * Returns {table, bucket, table, bucket, ...} for every bucket that counted the attempt, or false when a cap is reached.
  */
 const RESERVE_LUA = [
-  "local now, win, max, maxk = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])",
-  "local omax, maxo = tonumber(ARGV[6]), tonumber(ARGV[7])",
+  "local now, win, max, maxk, hard, n = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4]), tonumber(ARGV[6]), tonumber(ARGV[7])",
   "local cut = now - win",
   "redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', cut)",
   "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', cut)",
-  "if KEYS[3] ~= KEYS[1] and redis.call('ZCARD', KEYS[1]) == 0 and redis.call('ZCARD', KEYS[2]) >= maxk then",
-  "  redis.call('ZREMRANGEBYSCORE', KEYS[4], '-inf', cut)",
-  "  redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', cut)",
-  "  local n = redis.call('ZCARD', KEYS[3])",
-  "  if n == 0 and redis.call('ZCARD', KEYS[4]) >= maxo then return false end",
-  "  if n >= omax then return false end",
-  "  redis.call('ZADD', KEYS[3], now, ARGV[5])",
-  "  redis.call('PEXPIRE', KEYS[3], win)",
-  "  redis.call('ZADD', KEYS[4], now, KEYS[3])",
-  "  redis.call('PEXPIRE', KEYS[4], win)",
-  "  return {KEYS[3], 1}",
+  "local own = redis.call('ZCARD', KEYS[1])",
+  "if own >= max then return false end",
+  "local full = maxk > 0 and n > 0 and redis.call('ZCARD', KEYS[2]) >= maxk",
+  "if not full then",
+  "  redis.call('ZADD', KEYS[1], now, ARGV[5])",
+  "  redis.call('PEXPIRE', KEYS[1], win)",
+  "  redis.call('ZADD', KEYS[2], now, KEYS[1])",
+  "  redis.call('PEXPIRE', KEYS[2], win)",
+  "  return {0, KEYS[1]}",
   "end",
-  "if redis.call('ZCARD', KEYS[1]) >= max then return false end",
-  "redis.call('ZADD', KEYS[1], now, ARGV[5])",
-  "redis.call('PEXPIRE', KEYS[1], win)",
-  "redis.call('ZADD', KEYS[2], now, KEYS[1])",
-  "redis.call('PEXPIRE', KEYS[2], win)",
-  "return {KEYS[1], 0}",
+  "local picks, any = {}, false",
+  "for i = 1, n do",
+  "  local b, ix = KEYS[1 + 2 * i], KEYS[2 + 2 * i]",
+  "  local cap, mk, lr = tonumber(ARGV[7 + 3 * (i - 1) + 1]), tonumber(ARGV[7 + 3 * (i - 1) + 2]), tonumber(ARGV[7 + 3 * (i - 1) + 3])",
+  "  redis.call('ZREMRANGEBYSCORE', ix, '-inf', cut)",
+  "  redis.call('ZREMRANGEBYSCORE', b, '-inf', cut)",
+  "  local c = redis.call('ZCARD', b)",
+  "  local admit = c > 0 or mk == 0 or redis.call('ZCARD', ix) < mk",
+  "  if lr == 1 and any then admit = false end",
+  "  if admit then",
+  "    if c >= cap then return false end",
+  "    picks[#picks + 1] = i",
+  "    if lr == 0 then any = true end",
+  "  end",
+  "end",
+  "if #picks == 0 then return false end",
+  "local out = {}",
+  "for _, i in ipairs(picks) do",
+  "  local b, ix = KEYS[1 + 2 * i], KEYS[2 + 2 * i]",
+  "  redis.call('ZADD', b, now, ARGV[5])",
+  "  redis.call('PEXPIRE', b, win)",
+  "  redis.call('ZADD', ix, now, b)",
+  "  redis.call('PEXPIRE', ix, win)",
+  "  out[#out + 1] = i",
+  "  out[#out + 1] = b",
+  "end",
+  "if own > 0 or redis.call('ZCARD', KEYS[2]) < hard then",
+  "  redis.call('ZADD', KEYS[1], now, ARGV[5])",
+  "  redis.call('PEXPIRE', KEYS[1], win)",
+  "  redis.call('ZADD', KEYS[2], now, KEYS[1])",
+  "  redis.call('PEXPIRE', KEYS[2], win)",
+  "  out[#out + 1] = 0",
+  "  out[#out + 1] = KEYS[1]",
+  "end",
+  "return out",
 ].join("\n");
 
-/** Give a slot back; when its bucket is then empty, take it out of the index. KEYS: bucket, index. ARGV: slot id. */
+/** Give a slot back from every bucket that counted it; an emptied bucket leaves its index. KEYS: (bucket, index) pairs. ARGV: slot id. */
 const RELEASE_LUA = [
-  "redis.call('ZREM', KEYS[1], ARGV[1])",
-  "if redis.call('ZCARD', KEYS[1]) == 0 then redis.call('ZREM', KEYS[2], KEYS[1]) end",
+  "for i = 1, #KEYS, 2 do",
+  "  redis.call('ZREM', KEYS[i], ARGV[1])",
+  "  if redis.call('ZCARD', KEYS[i]) == 0 then redis.call('ZREM', KEYS[i + 1], KEYS[i]) end",
+  "end",
   "return 1",
 ].join("\n");
 
-/** Shared attempt counters in Redis: each bucket is a sorted set of attempt times, and one script reserves atomically. */
+/** Shared attempt counters in Redis. Not for Redis Cluster: the script's keys are in different hash slots. */
 export class RedisAttempts implements AttemptStore {
   constructor(private redis: RedisLike, private prefix = "ringside:attempts:") {}
-  private get idxA() { return this.prefix + "~idx:a"; }
-  private get idxO() { return this.prefix + "~idx:o"; }
-  async reserve(key: string, max: number, windowMs: number, now: number, overflow?: { key: string; maxKeys: number; max?: number; maxOverflowKeys?: number }) {
+  private idx(i: number) {
+    return this.prefix + "~idx:" + i;
+  }
+  async reserve(key: string, max: number, windowMs: number, now: number, overflow?: AttemptOverflow) {
     const slot: AttemptSlot = { id: randomBytes(8).toString("hex"), t: now };
-    const k1 = this.prefix + key;
-    const r = await this.redis.call("EVAL", RESERVE_LUA, 4, k1, this.idxA, overflow ? this.prefix + overflow.key : k1, this.idxO, now, windowMs, max, overflow?.maxKeys ?? 0, slot.id, overflow?.max ?? max, overflow ? (overflow.maxOverflowKeys ?? overflow.maxKeys * 4) : 0);
+    const tiers = overflow ? tiersOf(overflow, max) : [];
+    const keys = [this.prefix + key, this.idx(0)];
+    const args: Array<string | number> = [now, windowMs, max, overflow && tiers.length ? overflow.maxKeys : 0, slot.id, overflow ? (overflow.maxOwnKeys ?? overflow.maxKeys * 2) : 0, tiers.length];
+    tiers.forEach((t, i) => {
+      keys.push(this.prefix + t.key, this.idx(i + 1));
+      args.push(t.max ?? max, t.maxKeys ?? 0, t.lastResort ? 1 : 0);
+    });
+    const r = await this.redis.call("EVAL", RESERVE_LUA, keys.length, ...keys, ...args);
     if (!Array.isArray(r) || r.length < 2) return null;
-    slot.under = String(r[0]).slice(this.prefix.length);
-    if (Number(r[1])) slot.ov = true;
+    slot.b = [];
+    for (let i = 0; i + 1 < r.length; i += 2) slot.b.push([Number(r[i]), String(r[i + 1]).slice(this.prefix.length)]);
     return slot;
   }
   async release(key: string, slot: AttemptSlot) {
-    const under = slot.under ?? key;
-    await this.redis.call("EVAL", RELEASE_LUA, 2, this.prefix + under, slot.ov ? this.idxO : this.idxA, slot.id);
+    const b = slot.b ?? [[0, key]];
+    const keys: string[] = [];
+    for (const [i, k] of b) keys.push(this.prefix + k, this.idx(i));
+    await this.redis.call("EVAL", RELEASE_LUA, keys.length, ...keys, slot.id);
   }
 }
 
@@ -750,7 +901,9 @@ export class RedisAttempts implements AttemptStore {
 /** Single-process spent store kept in one JSON file (mode 600), so a restart does not forget burned keys. */
 export class FileSpent implements SpentStore {
   private until = new Map<string, number>();
-  constructor(private path: string) {
+  /** Take the lock before constructing this: the spent set is read here, and with a lock every write first checks that the lock is still this process's. */
+  constructor(private path: string, private lock?: StateLock) {
+    lock?.assertHeld();
     try {
       const s = JSON.parse(readFileSync(path, "utf8")) as Record<string, number>;
       const now = Date.now();
@@ -760,6 +913,7 @@ export class FileSpent implements SpentStore {
     }
   }
   private save() {
+    this.lock?.assertHeld();
     const now = Date.now();
     const out: Record<string, number> = {};
     for (const [k, t] of this.until) {
@@ -816,6 +970,13 @@ export interface StateLock {
   readonly path: string;
   /** Gives the lock up (only if it is still ours). Safe to call twice. */
   release(): void;
+  /**
+   * Throws unless this process still holds the lock: re-reads the lock file and compares host id, boot id, pid and the
+   * instance nonce. Every write to the state the lock guards calls it first, so a process that was paused past the stale
+   * time (SIGSTOP, a VM pause, a long stall) and resumed writes nothing of its own over its successor's state. On a loss it
+   * also calls onLost (the default stops the process). A pause between this check and the write that follows is not covered.
+   */
+  assertHeld(): void;
 }
 
 type LockRecord = { hostId: string; bootId: string; pid: number; instanceId: string; startedAt: number; heartbeat: number };
@@ -868,6 +1029,7 @@ function installLockHooks() {
 class HeldLock implements StateLock {
   private timer: NodeJS.Timeout | undefined;
   private done = false;
+  private lostWhy: string | undefined;
   constructor(readonly path: string, private rec: LockRecord, private o: { staleMs: number; heartbeatMs: number; now: () => number; onLost: (why: string) => void }) {
     heldLocks.add(this);
     installLockHooks();
@@ -876,11 +1038,13 @@ class HeldLock implements StateLock {
   }
   private ours(): boolean {
     try {
-      return (JSON.parse(readFileSync(this.path, "utf8")) as LockRecord).instanceId === this.rec.instanceId;
+      const cur = JSON.parse(readFileSync(this.path, "utf8")) as Partial<LockRecord>;
+      return cur.instanceId === this.rec.instanceId && cur.hostId === this.rec.hostId && cur.bootId === this.rec.bootId && cur.pid === this.rec.pid;
     } catch {
       return false;
     }
   }
+  /** The heartbeat only touches the lock file's mtime. It never rewrites the file, so a holder that was paused can never overwrite its successor's lock. */
   private beat() {
     if (this.done) return;
     try {
@@ -899,16 +1063,24 @@ class HeldLock implements StateLock {
         closeSync(fd);
         console.warn("[lock] " + this.path + " was removed; taken again");
       }
-      this.rec = { ...this.rec, heartbeat: this.o.now() };
-      const tmp = this.path + "." + this.rec.instanceId + ".tmp";
-      writeFileSync(tmp, JSON.stringify(this.rec), { mode: 0o600 });
-      renameSync(tmp, this.path);
+      const t = new Date(this.o.now());
+      utimesSync(this.path, t, t);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "EEXIST") return this.lost("the lock was taken by another process");
       console.error("[lock] cannot refresh the heartbeat of " + this.path + ": " + (e as Error).message);
     }
   }
+  assertHeld() {
+    if (this.lostWhy) throw new Error("lost the single-instance lock " + this.path + ": " + this.lostWhy);
+    if (this.done) throw new Error("the single-instance lock " + this.path + " was released");
+    if (!this.ours()) {
+      this.lost("the lock file no longer names this process");
+      throw new Error("lost the single-instance lock " + this.path + ": " + this.lostWhy);
+    }
+  }
   private lost(why: string) {
+    if (this.lostWhy) return;
+    this.lostWhy = why;
     this.done = true;
     clearInterval(this.timer);
     heldLocks.delete(this);
@@ -948,10 +1120,8 @@ function readLockFile(lock: string): { rec: Partial<LockRecord> | null; last: nu
   } catch {
     /* half-written or garbage: only its mtime tells */
   }
-  // The newer of the heartbeat the holder wrote and the file's mtime (set by the file system's clock): a clock that
-  // differs between hosts cannot make a live holder look dead.
-  const beat = typeof rec?.heartbeat === "number" ? rec.heartbeat : 0;
-  return { rec, last: Math.max(beat, mtime) };
+  // The heartbeat is the file's mtime, which the holder keeps touching.
+  return { rec, last: mtime };
 }
 
 /**
@@ -999,25 +1169,13 @@ export function lockStateFile(path: string, opts: LockOptions = {}): StateLock {
   // Stale (or just removed): take over under a second exclusive file, and look again inside it.
   const mutex = lock + ".takeover";
   let have = false;
-  for (let i = 0; i < 2 && !have; i++) {
+  for (let i = 0; i < 3 && !have; i++) {
     try {
       closeSync(openSync(mutex, "wx", 0o600));
       have = true;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      let age = 0;
-      try {
-        age = now() - statSync(mutex).mtimeMs;
-      } catch {
-        continue; // it just went away: try again
-      }
-      if (age >= staleMs) {
-        try {
-          unlinkSync(mutex); // a starter died inside the takeover
-        } catch {
-          /* someone else did */
-        }
-      } else break;
+      if (!reapStale(mutex, staleMs, now)) break;
     }
   }
   if (!have) throw new Error(`Another instance is starting on ${lock}. Run one instance, or share state through Redis.`);
@@ -1043,4 +1201,48 @@ export function lockStateFile(path: string, opts: LockOptions = {}): StateLock {
       /* gone */
     }
   }
+}
+
+/**
+ * Removes a takeover mutex that its starter died holding. Several starters can find the same stale mutex at once, and a plain
+ * unlink by a slow one could remove a fresh mutex another starter just created. So the reaper first takes an exclusive marker
+ * named after the very stale file it saw (inode and mtime), then checks that file is still the one it saw, and only then unlinks it.
+ * Returns true if the mutex is gone (so the caller may try to create it), false if it is fresh or another starter is reaping it.
+ */
+function reapStale(mutex: string, staleMs: number, now: () => number): boolean {
+  let st;
+  try {
+    st = statSync(mutex);
+  } catch {
+    return true; // it just went away
+  }
+  if (now() - st.mtimeMs < staleMs) return false;
+  const marker = `${mutex}.reap.${st.ino}-${st.mtimeMs}`;
+  try {
+    closeSync(openSync(marker, "wx", 0o600));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    // Another starter is reaping this very file. A marker its owner died holding goes stale itself.
+    try {
+      if (now() - statSync(marker).mtimeMs >= staleMs) unlinkSync(marker);
+    } catch {
+      /* gone */
+    }
+    return false;
+  }
+  try {
+    try {
+      const again = statSync(mutex);
+      if (again.ino === st.ino && again.mtimeMs === st.mtimeMs) unlinkSync(mutex); // still the stale one
+    } catch {
+      /* gone already */
+    }
+  } finally {
+    try {
+      unlinkSync(marker);
+    } catch {
+      /* gone */
+    }
+  }
+  return true;
 }

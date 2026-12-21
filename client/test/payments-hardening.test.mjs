@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { generateKeyPairSigner } from "@solana/kit";
-import { RespClient, RedisAttempts, FileAttempts, MemoryAttempts, FileSpent, MemorySpent, FileBudget, lockStateFile } from "../dist/budget.js";
+import { RespClient, RedisAttempts, RedisPending, FilePending, FileAttempts, MemoryAttempts, FileSpent, MemorySpent, FileBudget, lockStateFile } from "../dist/budget.js";
 import { checkRpcNode, storeChoiceProblem, balancedRpcPool } from "../dist/facilitator.js";
 import { Issuer } from "../dist/credits/issuer.js";
 import { KeyStore, keyIdOf } from "../dist/credits/keys.js";
@@ -439,7 +439,7 @@ function runChild(code, ...args) {
   p.stdout.on("data", (d) => out.push(String(d)));
   const done = new Promise((r) => p.on("exit", (code, sig) => r({ code, sig, out: out.join("") })));
   const line = (re) => new Promise((ok) => { const t = setInterval(() => { if (re.test(out.join(""))) { clearInterval(t); ok(); } }, 10); });
-  return { p, done, line };
+  return { p, done, line, out };
 }
 const HOLD = `import { lockStateFile } from "${new URL("../dist/budget.js", import.meta.url).href}";
 try { lockStateFile(process.argv[1], { staleMs: Number(process.argv[2] ?? 600), heartbeatMs: 100 }); console.log("LOCKED"); } catch (e) { console.log("REFUSED " + e.message); process.exit(3); }
@@ -454,8 +454,10 @@ test("P-M3: the lock record holds host id, boot id, pid and a heartbeat that kee
   assert.ok(a.hostId.length > 0);
   assert.equal(typeof a.bootId, "string");
   assert.equal(typeof a.heartbeat, "number");
-  await new Promise((r) => setTimeout(r, 200));
-  assert.ok(readLock(p).heartbeat > a.heartbeat, "the heartbeat advanced");
+  const m0 = statSync(p + ".lock").mtimeMs, raw0 = readFileSync(p + ".lock", "utf8");
+  await new Promise((r) => setTimeout(r, 250));
+  assert.ok(statSync(p + ".lock").mtimeMs > m0, "the heartbeat (the lock's mtime) advanced");
+  assert.equal(readFileSync(p + ".lock", "utf8"), raw0, "the heartbeat never rewrites the lock's contents");
   lock.release();
 });
 
@@ -542,4 +544,198 @@ test("P-M3: a lock written by the previous version (a bare PID) is respected whi
   const old = (Date.now() - 10_000) / 1000;
   utimesSync(p + ".lock", old, old);
   lockStateFile(p, { staleMs: 1_000 }).release();
+});
+
+// --- fix round 1 -------------------------------------------------------------------------------------------
+
+const tiersFor = (i, big = false) => ({
+  maxKeys: 20,
+  tiers: [
+    { key: "p48:" + i, max: 5, maxKeys: 20 },
+    { key: "p32:" + (big ? "A" : i), max: 50, maxKeys: 20 },
+    { key: "global", max: 400, lastResort: true },
+  ],
+});
+
+async function slashThirtyTwoFlood(store) {
+  const t0 = Date.now(), W = 600_000;
+  // One /32 (every address has its own /48 and /64) floods far past both tables.
+  for (let i = 0; i < 3_000; i++) await store.reserve("flood" + i, 3, W, t0 + i, tiersFor("f" + i, true));
+  let ok = 0;
+  for (let i = 0; i < 40; i++) if (await store.reserve("honest" + i, 3, W, t0 + 5_000 + i, tiersFor("h" + i))) ok++;
+  return ok;
+}
+
+test("P-M1-M: a /32 flood does not lock out clients in other /32s, even when both prefix tables are full (store level)", async () => {
+  for (const store of [new MemoryAttempts(), new FileAttempts(join(tmp(), "t.json"))]) {
+    assert.equal(await slashThirtyTwoFlood(store), 40);
+  }
+});
+
+test("P-M1-M: past both tables a large global last-resort bucket serves, then refuses", async () => {
+  const store = new MemoryAttempts();
+  const t0 = 1_000, W = 600_000;
+  const ov = (i) => ({ maxKeys: 2, tiers: [{ key: "a" + i, max: 5, maxKeys: 2 }, { key: "b" + i, max: 5, maxKeys: 2 }, { key: "global", max: 10, lastResort: true }] });
+  let ok = 0;
+  for (let i = 0; i < 100; i++) if (await store.reserve("k" + i, 3, W, t0 + i, ov(i))) ok++;
+  // 2 tracked + 2 /48 buckets + 2 /32 buckets, one attempt each, then the global bucket takes 10.
+  assert.equal(ok, 14, "served: " + ok);
+});
+
+test("P-M1-L1: attempts made under an overflow bucket also count against the address's own cap", async () => {
+  for (const store of [new MemoryAttempts(), new FileAttempts(join(tmp(), "own.json"))]) {
+    const t0 = 1_000_000, W = 600_000;
+    const ov = { maxKeys: 2, tiers: [{ key: "p", max: 100, maxKeys: 50 }] };
+    for (const k of ["a", "b"]) assert.ok(await store.reserve(k, 3, W, t0, ov)); // the table is full
+    for (let i = 0; i < 3; i++) assert.ok(await store.reserve("x", 3, W, t0 + 1 + i, ov), "x " + i);
+    assert.equal(await store.reserve("x", 3, W, t0 + 10, ov), null, "x used its own cap of 3 inside the overflow bucket");
+    // The address stays capped when the table has room again (the others' attempts have left the window).
+    assert.equal(await store.reserve("x", 3, W, t0 + 20, { maxKeys: 50, tiers: [] }), null, "and the count follows it into the table");
+  }
+});
+
+test("P-M1-M issuer: one IPv6 /32 and one IPv4 /16 flooding their prefix tables do not lock out other prefixes", async () => {
+  const f = await issuerFixture({ unpaid: { max: 3, windowMs: 600_000 }, maxTracked: 20 });
+  const a = f.mk();
+  const hex = (n) => n.toString(16);
+  for (let i = 0; i < 3_000; i++) await a.buy(f.body(), undefined, { ip: "2001:db8:" + hex(i + 1) + ":1::1" }); // one /32, 3,000 /48s
+  assert.equal((await a.buy(f.body(), undefined, { ip: "2001:db9:1:1::1" })).status, 402, "another /32");
+  assert.equal((await a.buy(f.body(), undefined, { ip: "2a02:1:2:3::4" })).status, 402);
+  assert.equal((await a.buy(f.body(), undefined, { ip: "198.51.100.7" })).status, 402, "IPv4");
+  for (let i = 0; i < 3_000; i++) await a.buy(f.body(), undefined, { ip: "10.1." + (i % 250) + "." + (((i / 250) | 0) + 1) }); // one IPv4 /16, 250 /24s
+  assert.equal((await a.buy(f.body(), undefined, { ip: "203.0.113.9" })).status, 402, "an IPv4 client elsewhere");
+  assert.equal((await a.buy(f.body(), undefined, { ip: "2001:db8:ffff:1::1" })).status, 429, "the flooding /32 is capped");
+});
+
+test("P-M1-M Redis: the same /32 flood, and the own cap inside overflow, hold in Redis", { skip: !haveRedis && "redis-server not installed" }, async () => {
+  const r = await startRedis();
+  try {
+    const store = new RedisAttempts(r.client(), "pm1m:");
+    assert.equal(await slashThirtyTwoFlood(store), 40);
+    const t0 = Date.now(), W = 600_000;
+    const ov = { maxKeys: 2, tiers: [{ key: "p", max: 100, maxKeys: 50 }] };
+    const s2 = new RedisAttempts(r.client(), "own:");
+    for (const k of ["a", "b"]) assert.ok(await s2.reserve(k, 3, W, t0, ov));
+    for (let i = 0; i < 3; i++) assert.ok(await s2.reserve("x", 3, W, t0 + 1 + i, ov));
+    assert.equal(await s2.reserve("x", 3, W, t0 + 10, ov), null);
+    // A released overflow attempt frees the prefix bucket, the own bucket and the index.
+    const slot = await s2.reserve("y", 3, W, t0 + 11, ov);
+    assert.ok(slot);
+    await s2.release("y", slot);
+    assert.ok(await s2.reserve("y", 3, W, t0 + 12, ov));
+  } finally {
+    r.stop();
+  }
+});
+
+test("P-M2-L2: replaying release lines against a big table does not scan it", async () => {
+  const path = join(tmp(), "rel.json");
+  const a = new FileAttempts(path);
+  const t0 = Date.now(), W = 600_000;
+  const slots = [];
+  for (let i = 0; i < 2_000; i++) slots.push(await a.reserve("k" + i, 5, W, t0 + i));
+  for (let i = 0; i < 500; i++) await a.release("k" + i, slots[i]);
+  const b = new FileAttempts(path);
+  assert.equal(b.stats.scans, 0, "each release found its bucket directly");
+  assert.ok(await b.reserve("k0", 1, W, t0 + 5_000), "a released attempt stayed released");
+  assert.equal(await b.reserve("k1999", 1, W, t0 + 5_001), null, "an unreleased one stayed counted");
+});
+
+test("P-M2-L1: RedisPending keeps an index, so a sweep needs no SCAN; entries are batched; expired and deleted keys leave the index", { skip: !haveRedis && "redis-server not installed" }, async () => {
+  const r = await startRedis();
+  try {
+    const c = r.client();
+    const scans = async () => Number(/cmdstat_scan:calls=(\d+)/.exec(String(await c.call("INFO", "commandstats")))?.[1] ?? 0);
+    const pend = new RedisPending(r.client(), "pp:");
+    // A record written before the index existed is picked up once (backfill), then everything is indexed.
+    await c.call("SET", "pp:x402:old", "v-old", "EX", 100);
+    for (let i = 0; i < 50; i++) await pend.put("x402:k" + i, "v" + i, 100);
+    await pend.put("other:z", "z", 100);
+    await pend.put("x402:short", "s", 1);
+    const first = await pend.entries("x402:");
+    assert.equal(first.length, 52);
+    const before = await scans();
+    const again = await pend.entries("x402:");
+    assert.equal(again.length, 52);
+    assert.equal(await scans() - before, 0, "no SCAN after the backfill");
+    await pend.del("x402:k0");
+    assert.equal((await pend.keys("x402:")).includes("x402:k0"), false);
+    assert.equal(await pend.add("x402:new", "n", 100), true);
+    assert.equal(await pend.add("x402:new", "n2", 100), false);
+    assert.ok((await pend.keys("x402:")).includes("x402:new"));
+    await new Promise((r) => setTimeout(r, 1_200));
+    assert.equal((await pend.keys("x402:")).includes("x402:short"), false, "an expired record is not listed");
+    assert.deepEqual((await pend.entries("other:")).map((e) => e[1]), ["z"]);
+  } finally {
+    r.stop();
+  }
+});
+
+// --- P-M3-M: the lock is fenced ---
+
+test("P-M3-M: assertHeld fails after the lock was taken over, and stores refuse to write", async () => {
+  const p = lockPath();
+  let lostWhy = "";
+  const a = lockStateFile(p, { staleMs: 300, heartbeatMs: 10_000, onLost: (w) => { lostWhy = w; } });
+  const spent = new FileSpent(p + ".spent.json", a);
+  const pend = new FilePending(p + ".pending.json", a);
+  const att = new FileAttempts(p + ".att.json", { lock: a });
+  assert.equal(await spent.burn("k1", 60), true);
+  a.assertHeld();
+  // The holder stalls: a successor (another process) takes the lock over; here its record is written over the old one.
+  const rec = readLock(p);
+  writeFileSync(p + ".lock", JSON.stringify({ ...rec, instanceId: "successor", pid: rec.pid + 1 }));
+  assert.throws(() => a.assertHeld(), /lock/i);
+  assert.match(lostWhy, /lost/);
+  await assert.rejects(spent.burn("k2", 60), /lock/i);
+  assert.equal(await spent.isSpent("k2"), false, "the refused burn left no trace in memory");
+  await assert.rejects(pend.put("a", "b", 60), /lock/i);
+  await assert.rejects(att.reserve("z", 3, 60_000, Date.now()), /lock/i);
+  assert.equal(existsSync(p + ".spent.json") && readFileSync(p + ".spent.json", "utf8").includes("k2"), false);
+});
+
+test("P-M3-M: a holder paused with SIGSTOP and resumed after a successor took over writes nothing and exits; no nonce is burned twice", async () => {
+  const p = lockPath();
+  const code = `import { lockStateFile, FileSpent } from "${new URL("../dist/budget.js", import.meta.url).href}";
+const p = process.argv[1];
+const lock = lockStateFile(p, { staleMs: 600, heartbeatMs: 100 });
+const spent = new FileSpent(p + ".spent.json", lock);
+console.log("LOCKED");
+let i = 0;
+setInterval(async () => { const n = i++; try { await spent.burn("child-" + n, 3600); console.log("burned " + n); } catch (e) { console.log("ERR " + n); } }, 50);`;
+  const child = runChild(code, p);
+  await child.line(/burned 3/);
+  child.p.kill("SIGSTOP");
+  await new Promise((r) => setTimeout(r, 100));
+  const seenBeforeStop = [...child.out.join("").matchAll(/burned (\d+)/g)].map((m) => Number(m[1]));
+  await new Promise((r) => setTimeout(r, 1_100));
+  const lock = lockStateFile(p, { staleMs: 600 }); // takes over the stale lock
+  const spent = new FileSpent(p + ".spent.json", lock);
+  assert.equal(await spent.burn("successor-1", 3600), true);
+  assert.equal(await spent.burn("child-0", 3600), false, "what the holder burned before the pause is known to the successor");
+  const mark = child.out.join("").length;
+  child.p.kill("SIGCONT");
+  const r = await child.done;
+  assert.notEqual(r.code, 0, "the resumed holder exited");
+  assert.equal(child.out.join("").slice(mark).includes("burned"), false, "and burned nothing after the resume");
+  const file = readFileSync(p + ".spent.json", "utf8");
+  assert.ok(file.includes("successor-1"), "the successor's burn was not overwritten");
+  const last = Math.max(...seenBeforeStop);
+  assert.equal(file.includes("child-" + (last + 3)), false, "the resumed holder wrote nothing");
+  lock.release();
+});
+
+test("P-M3-L2: a stale takeover mutex left by a dead starter is cleared by exactly one starter; eight racing starters, one winner", async () => {
+  const p = lockPath();
+  const old = Date.now() - 60_000;
+  writeFileSync(p + ".lock", JSON.stringify({ hostId: "h", bootId: "b", pid: 7, instanceId: "dead", startedAt: old, heartbeat: old }));
+  writeFileSync(p + ".lock.takeover", "");
+  for (const f of [".lock", ".lock.takeover"]) utimesSync(p + f, old / 1000, old / 1000);
+  const kids = Array.from({ length: 8 }, () => runChild(HOLD, p, "5000"));
+  await new Promise((r) => setTimeout(r, 1_500));
+  const locked = kids.filter((k) => k.p.exitCode === null).length;
+  for (const k of kids) k.p.kill("SIGKILL");
+  await Promise.all(kids.map((k) => k.done));
+  assert.equal(locked, 1);
+  assert.equal(existsSync(p + ".lock.takeover"), false, "no mutex left behind");
 });

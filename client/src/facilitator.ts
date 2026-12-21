@@ -45,7 +45,7 @@ import {
   type KeyPairSigner,
   type Transaction,
 } from "@solana/kit";
-import { FileBudget, MemoryBudget, FilePending, MemoryPending, MemorySpent, FileSpent, RedisBudget, RedisPending, RedisSpent, RespClient, type BudgetStore, type PendingStore, type SpentStore } from "./budget.js";
+import { FileBudget, lockStateFile, MemoryBudget, FilePending, MemoryPending, MemorySpent, FileSpent, RedisBudget, RedisPending, RedisSpent, RespClient, type BudgetStore, type PendingStore, type SpentStore } from "./budget.js";
 import { DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH, detectCluster } from "./cluster.js";
 import { SPONSOR_PROGRAMS, feePayerVerdict, loadKeypairFile, type SponsorRpc } from "./sponsor.js";
 import { bigintJson, decodeWire, quoteAndSimulate, refuse, rpcRetry, type Ix, type Refusal } from "./txpolicy.js";
@@ -967,9 +967,17 @@ async function main() {
     budget = new RedisBudget(redis, "ringside:facilitator:");
   } else {
     const stateFile = env.FACILITATOR_STATE_FILE ?? "facilitator-state.json";
-    spent = new FileSpent(`${stateFile}.spent.json`);
-    pending = new FilePending(`${stateFile}.pending.json`);
-    budget = new FileBudget(stateFile);
+    // The lock first: the spent set is read only once this process owns the state, and every write re-checks the lock.
+    let lock;
+    try {
+      lock = lockStateFile(stateFile);
+    } catch (e) {
+      console.error(`[facilitator] ${(e as Error).message}`);
+      process.exit(1);
+    }
+    spent = new FileSpent(`${stateFile}.spent.json`, lock);
+    pending = new FilePending(`${stateFile}.pending.json`, lock);
+    budget = new FileBudget(stateFile, lock);
     console.warn("[facilitator] FACILITATOR_SINGLE_INSTANCE=1 and no FACILITATOR_REDIS_URL: sent payments, burned nonces and the fee budget are kept in files beside FACILITATOR_STATE_FILE, so they survive a restart. The fee budget's lock refuses a second process on the same state file. Use FACILITATOR_REDIS_URL to run more than one instance.");
   }
   const signer = await createKeyPairSignerFromBytes(loadKeypairFile(FACILITATOR_KEYPAIR_PATH));
