@@ -421,7 +421,7 @@ pub enum ZkError {
     /// Appended (CR-05).
     #[msg("the market is paused: no new open requests")]
     MarketPaused,
-    /// Appended (A-M1).
+    /// Appended: the stuck-open backstop.
     #[msg("the request's fill price can still be shown on chain: it is ended by fill_open, not by the backstop")]
     FillEvidenceAvailable,
 }
@@ -517,7 +517,12 @@ impl ZkAccount {
         self.status == Status::PendingClose && self.out_of_range_since > self.request_slot && self.closed_ts <= self.range_expiry
     }
 
-    /// A-M2: puts a `PendingClose` account back to Open when its one close target proved unusable. It undoes what `request_close` set
+    /// Whether the program requested this pending close itself (the late path), not the owner.
+    pub fn close_requested_by_program(&self) -> bool {
+        self.close_mark_q64 & LATE_CLOSE_FLAG != 0
+    }
+
+    /// Puts a `PendingClose` account back to Open when its one close target proved unusable. It undoes what `request_close` set
     /// for the close itself: the status and P0 (`close_mark_q64`, 0 while Open). The grace clock (`out_of_range_since`,
     /// `oor_price_slot`, `close_index`) is left exactly as it stands, as a `mark_out_of_range` call would leave it, so a revert neither
     /// starts, resets nor dodges a clock. `request_slot` and `closed_ts` are not read while Open (the next `request_close`, `fill_close`
@@ -737,8 +742,12 @@ pub fn parse_pyth_update(ai: &AccountInfo, feed_id: &[u8; 32]) -> Result<PythUpd
 /// The time a Pyth fill price must be published after (ZKP-06): the later of the publish time the request read (P0, kept in
 /// `close_mark_q64` while pending; 0 if unknown) and the validator time of the request (`closed_ts` while pending).
 pub fn request_time(a: &ZkAccount) -> i64 {
-    (a.close_mark_q64.min(i64::MAX as u128) as i64).max(a.closed_ts)
+    ((a.close_mark_q64 & !LATE_CLOSE_FLAG).min(i64::MAX as u128) as i64).max(a.closed_ts)
 }
+
+/// Bit 127 of `close_mark_q64` while a Pyth close is pending: set when the program itself requested the close (the late path of
+/// `fill_open`), not the owner. P0 is a Unix time, so it never uses that bit. A close the program requested is never sent back to Open.
+pub const LATE_CLOSE_FLAG: u128 = 1 << 127;
 
 /// What a pending open resolves to (OC-07): open at the fill price, or a full refund.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -756,7 +765,7 @@ pub fn authority_ring_wrapped(ext: &ZkMarketExt, request_slot: u64) -> bool {
     ext.mark_seq > len && ext.marks[(first % len) as usize].slot > request_slot
 }
 
-/// A-M1: on an Authority market, whether the evidence for a pending open's fill price is lost for good: the request predates the
+/// On an Authority market, whether the evidence for a pending open's fill price is lost for good: the request predates the
 /// extension (legacy), or the ring wrapped past it. Only then may the authority's backstop end the request. While it is not lost,
 /// anyone can end the request with `fill_open`.
 pub fn authority_open_evidence_lost(ext: &ZkMarketExt, request_slot: u64) -> bool {
@@ -798,11 +807,11 @@ pub fn authority_close_target(ext: &ZkMarketExt, request_slot: u64) -> Result<Cl
     if request_slot < ext.init_slot {
         return Ok(CloseTarget::NotShown);
     }
-    let len = MARK_RING_LEN as u64;
-    let first = ext.mark_seq - ext.mark_seq.min(len);
-    if ext.mark_seq > len && ext.marks[(first % len) as usize].slot > request_slot {
+    if authority_ring_wrapped(ext, request_slot) {
         return Ok(CloseTarget::NotShown);
     }
+    let len = MARK_RING_LEN as u64;
+    let first = ext.mark_seq - ext.mark_seq.min(len);
     match (first..ext.mark_seq).map(|i| ext.marks[(i % len) as usize]).find(|e| e.slot > request_slot) {
         Some(e) => Ok(CloseTarget::Price(e.q64)),
         None => err!(ZkError::PriceNotNewer),
@@ -822,7 +831,7 @@ pub fn pyth_close_target(u: &PythUpdate, t_req: i64) -> Result<u128> {
     err!(ZkError::NotFillTarget)
 }
 
-/// A-M2: whether `u` is provably the close target of a request made at `t_req` (the one update with `prev_publish_time <= t_req <
+/// Whether `u` is provably the close target of a request made at `t_req` (the one update with `prev_publish_time <= t_req <
 /// publish_time`) and cannot be used as a price (confidence over 2%, price <= 0, or not representable). Any other update, usable or
 /// not, is not.
 pub fn pyth_close_target_unusable(u: &PythUpdate, t_req: i64) -> bool {
@@ -1894,5 +1903,16 @@ mod tests {
         a.closed_ts = 1_000;
         a.status = Status::Open;
         assert!(!a.close_forfeit_relief());
+    }
+
+    #[test]
+    fn the_late_close_flag_is_not_part_of_the_request_time() {
+        let mut a = zero_account();
+        (a.close_mark_q64, a.closed_ts) = (1_000, 900);
+        assert_eq!((request_time(&a), a.close_requested_by_program()), (1_000, false));
+        a.close_mark_q64 |= LATE_CLOSE_FLAG;
+        assert_eq!((request_time(&a), a.close_requested_by_program()), (1_000, true));
+        a.revert_close();
+        assert!(!a.close_requested_by_program());
     }
 }

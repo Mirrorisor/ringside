@@ -208,10 +208,11 @@ async fn ring_wrap_needs_the_authority_backstop() {
     assert_eq!(custom_err(env.resolve_stuck_as(1, &auth).await.unwrap_err()), code(ZkError::OpenNotStuck));
     env.to_slot(window_end + STUCK_OPEN_SLOTS + 1).await;
     env.resolve_stuck_as(1, &auth).await.unwrap();
-    env.assert_collateral_refund().await;    env.assert_conserved().await;
+    env.assert_collateral_refund().await;
+    env.assert_conserved().await;
 }
 
-/// A-M1: while the fill price can still be shown from the ring, the backstop is refused; the request is ended by `fill_open`.
+/// While the fill price can still be shown from the ring, the backstop is refused; the request is ended by `fill_open`.
 #[tokio::test]
 async fn authority_stuck_open_with_the_ring_not_wrapped_is_refused() {
     let mut env = setup().await;
@@ -245,7 +246,7 @@ async fn authority_stuck_open_with_no_mark_posted_is_refused_and_fill_open_refun
     env.assert_conserved().await;
 }
 
-/// A-M1: a request made before the market's extension cannot be shown from the ring: the backstop keeps the legacy refund
+/// A request made before the market's extension cannot be shown from the ring: the backstop keeps the legacy refund
 /// (collateral back, open fee to insurance).
 #[tokio::test]
 async fn legacy_stuck_open_returns_the_collateral_only() {

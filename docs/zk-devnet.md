@@ -540,6 +540,11 @@ After the upgrade:
 - **The faucet stores who claimed (Part 3).** For 7 days it keeps each claimant's wallet address, IP key (the IPv4 address or IPv6 /64) and day in the `zk-faucet-data` volume. Positions on chain were already linked to the wallet that opened them; side and size stay private.
 - **The page is whatever the operator uploaded (OC-16).** Caddy serves `/private` and the pilot files from `/opt/ringside/zk-pilot`, which the operator fills by hand (step 8). Nothing lets a visitor check that the served JavaScript is the reviewed build: the scripts carry no integrity attribute, no reproducible-build hash of the page is published, and there is no signed release. The pilot's CSP allows `connect-src 'self'`, so code served from this origin can send data back to it, including keys held in the page. Pilot users trust the operator to serve the reviewed build. The zkey comparison in step 8 checks the proving keys, not the page code. Publishing build hashes, or offering a pinned or locally built copy, would let users check.
 
+## Before mainnet
+
+- **Traders must be able to post the Pyth fill themselves, or the keeper and the LP must be separate parties.** Today only the operator's keeper posts the Pyth update that fills a request or a close (Hermes needs a key the page does not hold, and the page's content security policy blocks it). Until that changes, whoever runs the keeper decides when a request is filled. After the stuck period (`STUCK_OPEN_SLOTS`) the authority can still choose between a late fill at the original price and the full-tier refund of `resolve_stuck_open`; the refund removes only the fee bonus of holding a request back, not that choice. Either let the page post Pyth updates (for example through a same-origin Hermes proxy) so any trader can fill their own request, or keep the keeper and the LP capital with different parties. The keeper already reports pending opens left unfilled past their window.
+- On Authority markets (devnet only) the authority also controls when the mark ring wraps, so the backstop there trusts the authority as the mark setter is trusted.
+
 ## Stop and rollback
 
 - Stop the faucet: `docker compose --profile zk stop zk-faucet` (`/zk-faucet/*` answers 502 until it is started again; the keeper is not affected).

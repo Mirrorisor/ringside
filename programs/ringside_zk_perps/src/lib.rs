@@ -387,6 +387,10 @@ pub mod ringside_zk_perps {
                 a.request_slot = clock.slot;
                 a.closed_ts = clock.unix_timestamp;
                 a.close_mark_q64 = src_time.max(0) as u128;
+                if matches!(m.price_source, PriceSource::Pyth(_)) {
+                    // Marks the close as the program's, not the owner's: an unusable close target never sends it back to Open.
+                    a.close_mark_q64 |= LATE_CLOSE_FLAG;
+                }
             }
             // The open fee is earned only now; a refund never touches insurance (except a legacy expiry).
             m.insurance = m.insurance.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?;
@@ -444,8 +448,8 @@ pub mod ringside_zk_perps {
     ///   the request predates the market's extension (`FillEvidenceAvailable` otherwise: while the evidence exists anyone ends the
     ///   request with `fill_open`). It returns the collateral and the open fee goes to insurance, so waiting for it is never free.
     /// - Pyth markets: the program cannot prove that no qualifying update exists, so it is available after the delay and returns the
-    ///   whole tier, open fee included. Only the authority can call it and it refunds in full whatever the price did, so it gives the
-    ///   trader no option and the LP side none either.
+    ///   whole tier, open fee included. Only the authority can call it, so the trader has no option. The full refund removes only the fee
+    ///   bonus: while only the operator's keeper can post Pyth fills, the operator still chooses between a late fill and this refund.
     /// - PerpsMarket markets (none can be created, ZKP-01): refused with `PriceSourceDisabled`. Their `fill_open` always ends a
     ///   request itself (a usable price or the expiry rule), so they never need it.
     pub fn resolve_stuck_open(ctx: Context<ResolveStuckOpen>) -> Result<()> {
@@ -672,9 +676,11 @@ pub mod ringside_zk_perps {
     /// update of the feed published after `max(P0, closed_ts)` (ZKP-06), passed in `rem[0]` from any receiver account. When the ring can
     /// no longer show that mark (the request predates the extension, or the ring wrapped past it) an Authority close falls back to the
     /// current-mark rule. PerpsMarket markets (none can be created, ZKP-01) keep the current-mark rule.
-    /// A-M2: on Pyth, if the update given is provably this close's one target and is unusable (confidence over 2%, price <= 0, not
-    /// representable), the close can never fill, so anyone may put the account back to Open here (`CloseReverted`; the owner can request
-    /// again). The grace clock is not touched, and it is not done while a forfeit of this close would carry the ZKP-02 relief.
+    /// On Pyth, if the update given is provably this close's one target and is unusable (confidence over 2%, price <= 0, not
+    /// representable), the close can never fill. The call then observes the range from the pinned feed account in `rem[1]` (as
+    /// `mark_out_of_range` does) and, only if the position is in range and unexpired and the owner requested the close (not the late
+    /// path), puts the account back to Open (`CloseReverted`; the owner can request again). Otherwise it leaves the close pending and
+    /// returns Ok, so a later forfeit keeps the ZKP-02 relief.
     pub fn fill_close(ctx: Context<FillClose>) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
@@ -696,12 +702,21 @@ pub mod ringside_zk_perps {
             PriceSource::Pyth(feed_id) => {
                 let ai = ctx.remaining_accounts.first().ok_or(ZkError::BadPriceAccount)?;
                 let u = parse_pyth_update(ai, &feed_id)?;
-                // A-M2: the one update that can be this close's price is unusable, so the close can never fill. Anyone may put the
-                // account back to Open; the owner can ask again. Not while the close would be forfeited with relief: the revert would
-                // drop it, so that case waits as before (`BadMark`; the clock runs on and `forfeit` ends it).
-                if pyth_close_target_unusable(&u, request_time(a)) && !a.close_forfeit_relief() {
-                    a.revert_close();
-                    emit!(CloseReverted { account: a.key() });
+                // The one update that can be this close's price is unusable, so the close can never fill. It is put back to Open only
+                // when no relief could apply, that is the owner asked for it, and the position is in range and unexpired. The range is
+                // observed first, exactly as `mark_out_of_range` would (the pinned feed account is `rem[1]`), so the grace clock starts
+                // or restarts as the rules say before anything is decided. In every other case the close stays pending and the call
+                // returns Ok (an error would revert the observation): a later forfeit then carries the ZKP-02 relief where it applies.
+                if pyth_close_target_unusable(&u, request_time(a)) {
+                    let seen = current_mark(m, ctx.remaining_accounts.get(1..).unwrap_or(&[]), clock.slot, clock.unix_timestamp).ok();
+                    if let Some(mk) = &seen {
+                        a.observe_range(mk.q64, mk.slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp, mk.publish_ts.unwrap_or(clock.unix_timestamp));
+                    }
+                    let in_range = seen.is_some_and(|mk| !a.out_of_range(mk.q64, clock.unix_timestamp));
+                    if in_range && !a.close_requested_by_program() {
+                        a.revert_close();
+                        emit!(CloseReverted { account: a.key() });
+                    }
                     return Ok(());
                 }
                 pyth_close_target(&u, request_time(a))?
@@ -1602,7 +1617,7 @@ pub struct OpenResolved {
     pub entry_q64: u128,
 }
 
-/// Emitted when `fill_close` puts a pending Pyth close back to Open because its one target update is unusable (A-M2).
+/// Emitted when `fill_close` puts a pending Pyth close back to Open because its one target update is unusable.
 #[event]
 pub struct CloseReverted {
     pub account: Pubkey,

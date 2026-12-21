@@ -461,14 +461,17 @@ async fn pyth_late_path_opens_at_the_target() {
     env.fill_with(hist).await.unwrap();
     let a = env.account(1).await;
     assert_eq!((a.status, a.entry_q64), (Status::PendingClose, zk::pyth_q64(100_200_000, -8).unwrap()));
-    assert_eq!(a.close_mark_q64, (T0 + 1) as u128, "the late close's P0 is the fill price's publish time");
+    assert_eq!(a.close_mark_q64 & !zk::LATE_CLOSE_FLAG, (T0 + 1) as u128, "the late close's P0 is the fill price's publish time");
+    assert!(a.close_requested_by_program(), "and the close is marked as the program's");
     assert_eq!(env.market().await.insurance, test_params().open_fee);
 }
 
-// ---- A-M1: the backstop on Pyth markets ---------------------------------------------------------------------------------------
+// ---- the stuck-open backstop on Pyth markets ---------------------------------------------------------------------------------------
 
 /// The program cannot prove that no qualifying update exists, so on Pyth the authority's backstop stays available after
-/// `STUCK_OPEN_SLOTS` and returns the whole tier, open fee included: it gives the trader no option and the LP side none either.
+/// `STUCK_OPEN_SLOTS` and returns the whole tier, open fee included. The trader cannot call it. The refund removes only the fee bonus of
+/// holding a request back: while only the operator's keeper posts Pyth fills, the operator still chooses between a late fill and
+/// this refund after the stuck period.
 #[tokio::test]
 async fn pyth_stuck_open_refunds_the_full_tier() {
     // The feed account exists from genesis: program-test cannot make a long warp after a new account is injected with `set_account`.

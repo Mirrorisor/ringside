@@ -478,9 +478,11 @@
         "update of the feed published after `max(P0, closed_ts)` (ZKP-06), passed in `rem[0]` from any receiver account. When the ring can",
         "no longer show that mark (the request predates the extension, or the ring wrapped past it) an Authority close falls back to the",
         "current-mark rule. PerpsMarket markets (none can be created, ZKP-01) keep the current-mark rule.",
-        "A-M2: on Pyth, if the update given is provably this close's one target and is unusable (confidence over 2%, price <= 0, not",
-        "representable), the close can never fill, so anyone may put the account back to Open here (`CloseReverted`; the owner can request",
-        "again). The grace clock is not touched, and it is not done while a forfeit of this close would carry the ZKP-02 relief."
+        "On Pyth, if the update given is provably this close's one target and is unusable (confidence over 2%, price <= 0, not",
+        "representable), the close can never fill. The call then observes the range from the pinned feed account in `rem[1]` (as",
+        "`mark_out_of_range` does) and, only if the position is in range and unexpired and the owner requested the close (not the late",
+        "path), puts the account back to Open (`CloseReverted`; the owner can request again). Otherwise it leaves the close pending and",
+        "returns Ok, so a later forfeit keeps the ZKP-02 relief."
       ],
       "discriminator": [
         62,
@@ -2699,8 +2701,8 @@
         "the request predates the market's extension (`FillEvidenceAvailable` otherwise: while the evidence exists anyone ends the",
         "request with `fill_open`). It returns the collateral and the open fee goes to insurance, so waiting for it is never free.",
         "- Pyth markets: the program cannot prove that no qualifying update exists, so it is available after the delay and returns the",
-        "whole tier, open fee included. Only the authority can call it and it refunds in full whatever the price did, so it gives the",
-        "trader no option and the LP side none either.",
+        "whole tier, open fee included. Only the authority can call it, so the trader has no option. The full refund removes only the fee",
+        "bonus: while only the operator's keeper can post Pyth fills, the operator still chooses between a late fill and this refund.",
         "- PerpsMarket markets (none can be created, ZKP-01): refused with `PriceSourceDisabled`. Their `fill_open` always ends a",
         "request itself (a usable price or the expiry rule), so they never need it."
       ],
@@ -4099,7 +4101,7 @@
     {
       "name": "CloseReverted",
       "docs": [
-        "Emitted when `fill_close` puts a pending Pyth close back to Open because its one target update is unusable (A-M2)."
+        "Emitted when `fill_close` puts a pending Pyth close back to Open because its one target update is unusable."
       ],
       "type": {
         "kind": "struct",
