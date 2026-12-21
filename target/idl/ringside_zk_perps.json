@@ -603,7 +603,12 @@
         "fills and whenever: on Authority markets the first mark-ring entry posted after the request slot (from `ext`), on Pyth the first",
         "update of the feed published after `max(P0, closed_ts)` (ZKP-06), passed in `rem[0]` from any receiver account. When the ring can",
         "no longer show that mark (the request predates the extension, or the ring wrapped past it) an Authority close falls back to the",
-        "current-mark rule. PerpsMarket markets (none can be created, ZKP-01) keep the current-mark rule."
+        "current-mark rule. PerpsMarket markets (none can be created, ZKP-01) keep the current-mark rule.",
+        "On Pyth, if the update given is provably this close's one target and is unusable (confidence over 2%, price <= 0, not",
+        "representable), the close can never fill. The call then observes the range from the pinned feed account in `rem[1]` (as",
+        "`mark_out_of_range` does, on a price no older than a fill accepts) and puts the account back to Open (`CloseReverted`; the owner",
+        "can request again) unless the program requested the close itself (the late path) or a ZKP-02 relief applies to it, in which",
+        "case the close stays pending and a later forfeit keeps the relief. With no usable pinned price nothing changes. It returns Ok."
       ],
       "discriminator": [
         62,
@@ -3342,10 +3347,16 @@
     {
       "name": "resolve_stuck_open",
       "docs": [
-        "Authority only (OC-07 backstop): ends a pending open once `STUCK_OPEN_SLOTS` have passed after its open window, returning the",
-        "collateral; the open fee goes to insurance. This is the way out when the fill price can no longer be shown on chain (the mark ring",
-        "wrapped, a legacy request, lost Pyth evidence), so no request stays liable forever (ZKP-04). Keeping the fee means waiting for this",
-        "path is never free for the trader."
+        "Authority only (OC-07 backstop): ends a pending open once `STUCK_OPEN_SLOTS` have passed after its open window, so no request",
+        "stays liable forever (ZKP-04). It refunds without a fill price, so what it may do depends on what the program can prove:",
+        "- Authority markets: only when the fill price can no longer be shown on chain, that is the mark ring wrapped past the request or",
+        "the request predates the market's extension (`FillEvidenceAvailable` otherwise: while the evidence exists anyone ends the",
+        "request with `fill_open`). It returns the collateral and the open fee goes to insurance, so waiting for it is never free.",
+        "- Pyth markets: the program cannot prove that no qualifying update exists, so it is available after the delay and returns the",
+        "whole tier, open fee included. Only the authority can call it, so the trader has no option. The full refund removes only the fee",
+        "bonus: while only the operator's keeper can post Pyth fills, the operator still chooses between a late fill and this refund.",
+        "- PerpsMarket markets (none can be created, ZKP-01): refused with `PriceSourceDisabled`. Their `fill_open` always ends a",
+        "request itself (a usable price or the expiry rule), so they never need it."
       ],
       "discriminator": [
         213,
@@ -4620,6 +4631,19 @@
   ],
   "events": [
     {
+      "name": "CloseReverted",
+      "discriminator": [
+        86,
+        82,
+        158,
+        158,
+        123,
+        243,
+        62,
+        209
+      ]
+    },
+    {
       "name": "InsuranceSweepProposed",
       "discriminator": [
         251,
@@ -5010,76 +5034,96 @@
     },
     {
       "code": 6054,
+      "name": "FillEvidenceAvailable",
+      "msg": "the request's fill price can still be shown on chain: it is ended by fill_open, not by the backstop"
+    },
+    {
+      "code": 6055,
       "name": "SessionBadKey",
       "msg": "a session key must be a real key other than the owner"
     },
     {
-      "code": 6055,
+      "code": 6056,
       "name": "SessionBadTerms",
       "msg": "session terms out of range: 1 to 4 distinct markets, at least one open and a float above zero"
     },
     {
-      "code": 6056,
+      "code": 6057,
       "name": "SessionBadExpiry",
       "msg": "a session must end after the current slot and within about 7 days"
     },
     {
-      "code": 6057,
+      "code": 6058,
       "name": "SessionExpired",
       "msg": "this session has expired"
     },
     {
-      "code": 6058,
+      "code": 6059,
       "name": "SessionMarketNotListed",
       "msg": "this session may not open on that market"
     },
     {
-      "code": 6059,
+      "code": 6060,
       "name": "SessionTierTooHigh",
       "msg": "this session may not open at that tier"
     },
     {
-      "code": 6060,
+      "code": 6061,
       "name": "SessionOpensUsed",
       "msg": "this session has used all its opens"
     },
     {
-      "code": 6061,
+      "code": 6062,
       "name": "SessionWrongOwner",
       "msg": "the position does not belong to this session's owner"
     },
     {
-      "code": 6062,
+      "code": 6063,
       "name": "SessionWrongMint",
       "msg": "the market's mint is not the session float's mint"
     },
     {
-      "code": 6063,
+      "code": 6064,
       "name": "SessionFloatTooLow",
       "msg": "the session float cannot pay this tier"
     },
     {
-      "code": 6064,
+      "code": 6065,
       "name": "SessionNotOpener",
       "msg": "this session did not open the position and may not manage all of the owner's positions"
     },
     {
-      "code": 6065,
+      "code": 6066,
       "name": "SessionWrongDest",
       "msg": "a session settles only into the owner's associated token account"
     },
     {
-      "code": 6066,
+      "code": 6067,
       "name": "SessionStale",
       "msg": "the session was re-created since this request was signed"
     },
     {
-      "code": 6067,
+      "code": 6068,
       "name": "SessionTooNew",
       "msg": "a session cannot be revoked in the slot it was created in"
     }
   ],
   "types": [
+    {
+      "name": "CloseReverted",
+      "docs": [
+        "Emitted when `fill_close` puts a pending Pyth close back to Open because its one target update is unusable."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "account",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
     {
       "name": "InsuranceSweepProposed",
       "type": {

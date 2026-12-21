@@ -23,7 +23,7 @@ import { resolveCluster } from "../../src/zk/page/cluster";
 import { endpointGuard, fallbackMarkets, listUpdate, loadMarketsInfo, marketOwnerOk, resolveMarketId } from "../../src/zk/page/markets";
 import { pageMark, pagePriceSource, priceAccounts, priceRemaining, closePriceAccess, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
 import { programIds } from "../../src/programids";
-import { lateOpenFromHistory } from "../../src/zk/page/lateopen";
+import { lateOpenFromHistory, forgetLateOpen } from "../../src/zk/page/lateopen";
 import { isLateOpen } from "../../src/zk/page/state";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
@@ -302,6 +302,7 @@ async function scan(): Promise<ScanEntry[]> {
     const chain = toChain(publicKey, account);
     // A pending close that looks like a late open by its timing may be an ordinary close requested in the same second as the fill: the
     // account's OpenResolved event tells them apart (looked up once per account).
+    if (chain.status !== "pendingClose") forgetLateOpen(publicKey);
     if (chain.status === "pendingClose" && isLateOpen(chain, null)) {
       const late = await lateOpenFromHistory(chainSetup().connection, publicKey);
       if (late !== null) chain.lateOpenEvent = late;

@@ -26,6 +26,9 @@ export function openOutcomeInLogs(logs: readonly string[] | null | undefined, ac
 /** Answers already found, by account: the outcome of a pending open never changes afterwards. */
 const known = new Map<string, boolean>();
 
+/** Drops the cached answer for an account that is not a pending close any more: a later close request on it (after a revert to Open) is an ordinary one. */
+export function forgetLateOpen(account: PublicKey): void { known.delete(account.toBase58()); }
+
 /**
  * Whether the account was opened by the late path, from its OpenResolved event; null when the history does not show it (pruned, or the
  * lookup failed). Looks through the account's signatures, newest first, at most a few pages.
