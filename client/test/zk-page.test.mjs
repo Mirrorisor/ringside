@@ -1051,8 +1051,12 @@ test("the page offers 'Fill it now' 30 slots after the earliest fill slot, only 
   assert.equal(selfFillDue(chain({ status: "pendingOpen", requestSlot: 1_000n }), {}, 5_000n), false, "no fill delay read yet: wait");
 });
 
-test("no fill offer on a Pyth market, for a request in the stuck range, or after a final answer", () => {
-  assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: "pyth" })), [], "Pyth fills need a posted update: the keeper does them");
+test("the fill offer on a Pyth market; none for a request in the stuck range, or after a final answer", () => {
+  assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: "pyth" })), [{ account: "AcctA", marketId: 0 }], "Pyth: the page posts the update itself");
+  assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: "perpsMarket" })), []);
+  const closing = (priceKind) => selfFillTargets({ ...ready([{ chain: chain({ status: "pendingClose", requestSlot: 1_000n }), memo: memo() }]), slot: 1_032n, views: { 0: { ...market, fillDelaySlots: 2, openWindowSlots: 150, priceKind } } });
+  assert.deepEqual(closing("pyth"), [{ account: "AcctA", marketId: 0 }], "a pending close on a Pyth market");
+  assert.deepEqual(closing("authority"), [], "Authority closes stay with the keeper");
   assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: undefined })), [], "unknown source: no offer");
   const end = 1_000 + 2 + 100;
   assert.equal(selfFillTargets(pendingAt(end + Number(STUCK_OPEN_SLOTS))).length, 1, "a late fill or a refund is still the fill's own path");

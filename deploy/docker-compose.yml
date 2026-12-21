@@ -180,6 +180,41 @@ services:
     restart: unless-stopped
     logging: *logging
 
+  # Same-origin Hermes proxy for the /private page (Caddy `/hermes/*`), so traders can post the Pyth update that fills their own request. It holds
+  # PYTH_API_KEY (deploy/zk-hermes.env, this service only) and nothing else: no keypair, no volume. It serves only the configured Pyth feeds:
+  # ZK_HERMES_FEEDS, or else the `pyth:` feeds of ZK_MARKET_SOURCES in zk.env. Start: `docker compose --profile zk up -d zk-hermes-proxy`.
+  zk-hermes-proxy:
+    profiles: ["zk"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: zk-keeper
+    image: ringside-zk-keeper:local
+    env_file:
+      - path: zk.env
+        required: false
+      - path: zk-hermes.env
+        required: false
+    # As for the faucet: X-Forwarded-For is trusted from Caddy only. Port 8793 on the compose network only: no ports: here.
+    environment:
+      HERMES_TRUSTED_PROXY: caddy
+    depends_on:
+      - caddy
+    command: ["node", "dist/zk/hermes-proxy-cli.js"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+(process.env.ZK_HERMES_PORT||8793)+'/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    restart: unless-stopped
+    logging: *logging
+
 volumes:
   ringside-data:
   social-tmp:

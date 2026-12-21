@@ -61,4 +61,5 @@ client/app/public/zk/
 # ZK pilot settings (RPC URLs can carry keys); only the .example files are tracked
 deploy/zk.env
 deploy/zk-keeper.env
+deploy/zk-hermes.env
 deploy/zk-social.env

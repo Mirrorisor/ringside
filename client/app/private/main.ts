@@ -9,7 +9,7 @@ import { Connection, PublicKey, Transaction, TransactionMessage, VersionedTransa
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import {
   signInMessageV1, signInMessageV2, viewKeyFingerprint, deriveKeys, positionSecrets, commitment, sealMemo, openMemo, sealShare, openShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, fillOpenIx, withdrawClaimIx, claimPda, type ZkProgram, type ProverFiles, type Circuit,
+  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, fillOpenIx, fillCloseIx, withdrawClaimIx, claimPda, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
@@ -26,6 +26,9 @@ import { programIds } from "../../src/programids";
 import { lateOpenFromHistory, forgetLateOpen } from "../../src/zk/page/lateopen";
 import { isLateOpen } from "../../src/zk/page/state";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
+import { PythSolanaReceiver } from "@pythnetwork/pyth-solana-receiver";
+import { requestTime } from "../../src/zk/filltarget";
+import { proxyHermes, pythSelfFill, type ReceiverLike } from "../../src/zk/page/pythfill";
 import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
 
 // CR-14: build-time cluster (VITE_ZK_CLUSTER), devnet unless the build sets mainnet.
@@ -414,7 +417,8 @@ async function doSettle(account: string) {
 
 // ---- OC-07 self-fill and ZKP-04 claims --------------------------------------------------------------------------------------------
 /**
- * "Fill it now" (OC-07): fills this wallet's own pending open on an Authority market, only from the button's click. The fill is simulated
+ * "Fill it now" (OC-07): fills this wallet's own pending request, only from the button's click. On a Pyth market see `doPythSelfFill`; on an
+ * Authority market (a pending open) the fill is simulated
  * first and the wallet is asked to sign only if it would succeed; a final answer (the price can no longer be shown, or the request is already
  * resolved) stops the offer. The outcome is fixed by the mark history, so this only saves waiting; the wallet pays the fee and any
  * claim-account rent.
@@ -426,6 +430,7 @@ async function doSelfFill(account: string) {
     const { program: p, connection: conn } = chainSetup();
     const m = await readMarket(pos.marketId);
     const a = await (p.account as any).zkAccount.fetch(new PublicKey(account));
+    if (m.source.kind === "pyth") return doPythSelfFill(pos.marketId, m.raw, m.source, a);
     if (Object.keys(a.status)[0] !== "pendingOpen") return;
     const ixs = await fillOpenIx(p, { marketId: pos.marketId, owner: external!.owner, accountId: big(a.accountId), filler: external!.owner, usdcMint: m.raw.usdcMint, ownerUsdc: ownerUsdc(m.raw.usdcMint), remaining: priceRemaining(m.source) });
     const bh = await conn.getLatestBlockhash("confirmed");
@@ -438,6 +443,41 @@ async function doSelfFill(account: string) {
     }
     await send(ixs);
   });
+}
+
+/**
+ * A Pyth market: the fill price is one historical Pyth update, fetched through this site's Hermes proxy, posted and used by this wallet
+ * (src/zk/page/pythfill.ts, the keeper's fill-target rule). The accounts the post creates are closed afterwards.
+ */
+async function doPythSelfFill(marketId: number, raw: any, source: Extract<PagePriceSource, { kind: "pyth" }>, a: any) {
+  const { connection: conn, program: p } = chainSetup();
+  const status = Object.keys(a.status)[0];
+  if (status !== "pendingOpen" && status !== "pendingClose") return;
+  const kind = status === "pendingOpen" ? ("open" as const) : ("close" as const);
+  const owner = external!.owner;
+  const acct = { marketId, owner, accountId: big(a.accountId) };
+  const receiver = new PythSolanaReceiver({
+    connection: conn,
+    wallet: { publicKey: owner, signTransaction: signTx, signAllTransactions: async (txs: Transaction[]) => { const out: Transaction[] = []; for (const t of txs) out.push(await signTx(t)); return out; } } as never,
+  });
+  const done = await pythSelfFill({
+    kind, hermes: proxyHermes(`${location.origin}/hermes`), feedHex: Buffer.from(source.feedId).toString("hex"),
+    tReq: requestTime({ closeMarkQ64: big(a.closeMarkQ64), closedTs: Number(a.closedTs) }),
+    receiver: receiver as unknown as ReceiverLike, wallet: owner, zkProgramId: programId!, sign: signTx,
+    chain: {
+      latestBlockhash: () => conn.getLatestBlockhash("confirmed"),
+      simulate: async (tx) => (await conn.simulateTransaction(new VersionedTransaction(tx.compileMessage()), { sigVerify: false, commitment: "confirmed" })).value,
+      send: async (bytes, bh) => {
+        const sig = await conn.sendRawTransaction(bytes, { skipPreflight: false });
+        if ((await conn.confirmTransaction({ signature: sig, ...bh }, "confirmed")).value.err) throw new Error("The transaction failed on chain.");
+      },
+      exists: async (keys) => (await conn.getMultipleAccountsInfo(keys, "confirmed")).map((i) => i !== null),
+    },
+    consumer: async (priceUpdate) => (kind === "open"
+      ? await fillOpenIx(p, { ...acct, remaining: [priceUpdate], filler: owner, usdcMint: raw.usdcMint, ownerUsdc: ownerUsdc(raw.usdcMint) })
+      : await fillCloseIx(p, { ...acct, remaining: [priceUpdate, source.account] }))[0],
+  });
+  if (!done.closed) throw new Error(COPY.pythRentLeft);
 }
 
 /** Reads this wallet's claim account in every listed market (one request). */

@@ -1,5 +1,5 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
-import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
+import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, PYTH_SELF_FILL_NOTE, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
 import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
 import { isMemecoinMarket, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedFingerprint, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
@@ -38,7 +38,7 @@ export interface Handlers {
   reclaim(account: string): void;
   /** ZKP-04: withdraws the claim balance of a market to the wallet's USDC account. */
   withdrawClaim(marketId: number): void;
-  /** Only from a pending open's "Fill it now" button: the one way the page asks the wallet to fill. */
+  /** Only from a pending request's "Fill it now" button: the one way the page asks the wallet to fill. */
   fillNow(account: string): void;
   /** Social (all optional features of the pilot): see src/zk/page/social.ts. */
   socialSignIn(): void;
@@ -258,8 +258,9 @@ function card(s: State, v: PositionView, hd: Handlers, soc: SocialView, coin: st
   if (v.refreshDue || c.status === "open") acts.push(h("button", { disabled: !!s.busy, onclick: () => hd.refresh(p.account) }, v.refreshDue ? "Refresh range now" : "Refresh range"));
   const asking = s.confirm?.account === p.account ? s.confirm.kind : null;
   if (c.status === "open" && asking !== "close") acts.push(h("button", { class: "primary", disabled: !v.canClose, onclick: () => hd.askConfirm("close", p.account) }, "Close…"));
-  if (c.status === "pendingOpen" && selfFillOffer(s, p)) {
+  if (selfFillOffer(s, p)) {
     kids.push(h("p", { class: "muted" }, SELF_FILL_NOTE));
+    if ((s.views[p.marketId] ?? s.market)?.priceKind === "pyth") kids.push(h("p", { class: "muted" }, PYTH_SELF_FILL_NOTE));
     acts.push(h("button", { disabled: !!s.busy, onclick: () => hd.fillNow(p.account) }, SELF_FILL_BUTTON));
   } else if (c.status === "pendingOpen" || c.status === "pendingClose") acts.push(h("span", { class: "muted" }, "Waiting for the keeper to fill. This takes a few seconds."));
   if (v.canSettle && v.forfeited && asking !== "claim-late") acts.push(h("button", { class: "primary", onclick: () => hd.askConfirm("claim-late", p.account) }, "Claim late (penalty applies)…"));

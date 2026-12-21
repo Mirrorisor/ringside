@@ -148,3 +148,15 @@ test("OC-17b: backup.sh refuses to write a plaintext backup unless BACKUP_REQUIR
   assert.match(p.stderr, /UNENCRYPTED/, "explicit 0 allows plaintext (with a warning)");
   assert.ok(existsSync(join(dir, "docker.log")), "explicit 0 proceeds to the dump");
 });
+
+test("the Hermes proxy service: hardened, never published, and the only new holder of a Hermes key file", () => {
+  const compose = read("deploy/docker-compose.yml");
+  const svc = compose.slice(compose.indexOf("  zk-hermes-proxy:"), compose.indexOf("volumes:\n  ringside-data"));
+  for (const need of [/profiles: \["zk"\]/, /target: zk-keeper/, /read_only: true/, /cap_drop: \[ALL\]/, /no-new-privileges:true/, /mem_limit: /, /pids_limit: /, /healthcheck:/, /HERMES_TRUSTED_PROXY: caddy/, /path: zk-hermes\.env\n\s+required: false/])
+    assert.match(svc, need);
+  assert.ok(!/^\s+(ports|volumes):/m.test(svc), "no published port, no mounted key");
+  assert.ok(!/zk-keeper\.env/.test(svc));
+  assert.equal(compose.split("path: zk-hermes.env").length, 2, "no other service reads it");
+  assert.ok(!/^PYTH_API_KEY=./m.test(read("deploy/zk-hermes.env.example")), "the example holds no key");
+  assert.match(read(".gitignore"), /^deploy\/zk-hermes\.env$/m);
+});

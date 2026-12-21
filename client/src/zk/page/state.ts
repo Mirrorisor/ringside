@@ -421,25 +421,26 @@ export const STUCK_OPEN_SLOTS = 216_000n;
 
 /** Still PendingOpen at `request_slot + fill_delay + 30` or later. */
 export function selfFillDue(c: ChainAccount, view: Pick<MarketView, "fillDelaySlots"> | null | undefined, slot: bigint): boolean {
-  if (c.status !== "pendingOpen" || c.requestSlot === undefined || view?.fillDelaySlots === undefined) return false;
+  if ((c.status !== "pendingOpen" && c.status !== "pendingClose") || c.requestSlot === undefined || view?.fillDelaySlots === undefined) return false;
   return slot >= c.requestSlot + BigInt(view.fillDelaySlots) + SELF_FILL_AFTER_SLOTS;
 }
 
 /**
- * Whether the page shows "Fill it now" for a pending open. The wallet is only ever asked after that click, and only after a simulation passed.
- * Offered when the request is due and still pending, on an Authority-priced market (a Pyth fill needs the historical update posted first,
- * which the page cannot do yet; the keeper does), not yet in the authority's stuck range, and not already answered with a final error.
+ * Whether the page shows "Fill it now". The wallet is only ever asked after that click, and only after a simulation passed. Offered when the
+ * request is due and still pending and not already answered with a final error: a pending open on an Authority or Pyth market, not yet in the
+ * authority's stuck range, and a pending close on a Pyth market (where the page posts the price itself, pythfill.ts).
  */
 export function selfFillOffer(s: State, p: { account: string; marketId: number; chain: ChainAccount }): boolean {
   const view = s.views[p.marketId] ?? (p.marketId === s.marketId ? s.market : null);
-  if (!view || view.priceKind !== "authority" || !selfFillDue(p.chain, view, s.slot)) return false;
+  if (!view || (view.priceKind !== "authority" && view.priceKind !== "pyth") || !selfFillDue(p.chain, view, s.slot)) return false;
   if ((s.selfFillFinal ?? []).includes(p.account)) return false;
+  if (p.chain.status === "pendingClose") return view.priceKind === "pyth";
   if (view.openWindowSlots === undefined || p.chain.requestSlot === undefined) return false;
   const end = p.chain.requestSlot + BigInt(view.fillDelaySlots ?? 0) + BigInt(view.openWindowSlots);
   return s.slot <= end + STUCK_OPEN_SLOTS;
 }
 
-/** The owner's pending opens the page offers to fill now. */
+/** The owner's pending requests the page offers to fill now. */
 export function selfFillTargets(s: State): { account: string; marketId: number }[] {
   return s.positions.filter((p) => selfFillOffer(s, p)).map((p) => ({ account: p.account, marketId: p.marketId }));
 }
