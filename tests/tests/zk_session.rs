@@ -1328,10 +1328,21 @@ async fn a_session_opened_request_filled_after_its_window_opens_late_and_keeps_i
     let a = env.account(1).await;
     assert_eq!((a.status, a.entry_q64), (Status::PendingClose, TEST_MARK_Q64), "OC-07 late path: opened at the fill price, close requested");
     assert_eq!(opener(&mut env, 1).await, tail, "the opener tail survives the fill");
-    // The session still manages it.
+    // The close fills (permissionless), and the session that opened it still manages it: settle_session passes the session's scope and
+    // reaches the cap and then the proof, while another session of the owner's is refused as not the opener.
     to_slot(&mut env, window_end + 5 + p.fill_delay_slots).await;
     env.set_mark(TEST_MARK_Q64).await;
     env.fill_close(1).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Closed);
+    env.warp(1).await;
+    let dest = env.owner_usdc;
+    let (_, junk) = settle_fixture("settle_win");
+    let cap = cap_of(&env.account(1).await);
+    let t = terms(&env);
+    let other = create(&mut env, &t).await.unwrap();
+    assert_eq!(custom_err(settle_with(&mut env, &other, dest, cap, junk).await.unwrap_err()), code(ZkError::SessionNotOpener));
+    assert_eq!(custom_err(settle_with(&mut env, &key, dest, cap + 1, junk).await.unwrap_err()), code(ZkError::PayoutAboveCap));
+    assert_eq!(custom_err(settle_with(&mut env, &key, dest, cap, junk).await.unwrap_err()), code(ZkError::BadProof));
     assert_eq!(env.account(1).await.status, Status::Closed);
 }
 
