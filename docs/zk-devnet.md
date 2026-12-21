@@ -253,9 +253,11 @@ The social image carries the program IDL (`/target/idl/ringside_zk_perps.json`),
 
 ### Hermes proxy (traders post Pyth fills)
 
-On a Pyth-priced market a request is filled by posting the one historical Pyth update that follows it. Hermes, which keeps that history, needs `PYTH_API_KEY`, so the page asks this site's `/hermes/*` and the `zk-hermes-proxy` service adds the key. The key never reaches the browser. The page then offers "Fill it now" on a pending open or close that nobody has filled: the trader's wallet posts the update (Wormhole proof, Pyth receiver), fills, and closes the two temporary accounts. The keeper still posts and fills as before; if the proxy is down, the page says the keeper will fill. The defence of running grace clocks and forfeits stay with the keeper.
+On a Pyth-priced market a request is filled by posting the one historical Pyth update that follows it. Hermes, which keeps that history, needs `PYTH_API_KEY`, so the page asks this site's `/hermes/*` and the `zk-hermes-proxy` service adds the key. The key never reaches the browser. The page then offers "Fill it now" on a pending open or close that nobody has filled: the trader's wallet posts the update (Wormhole proof, Pyth receiver), fills, and closes the two temporary accounts. The keeper still posts and fills as before; if the proxy is down, the page says the keeper will fill. Defending running grace clocks, and forfeiting, remain the keeper's job. If the clean-up does not happen (tab closed, prompt declined, a late transaction), the page notes the two public addresses in that browser's storage and offers "Recover temporary rent" on the next visit.
 
-The proxy serves two Hermes endpoints (the price update at a time, and the latest) for the configured feeds only, limits each client (an IPv6 /64 is one client) to 60 requests a minute and everyone together to 600, bounds reply size and time, and keeps past updates for 30 seconds. It serves every `pyth:` feed in `ZK_MARKET_SOURCES` (`zk.env`), or `ZK_HERMES_FEEDS` if set; a market whose feed is in neither is refused, so after adding a Pyth market restart the proxy.
+The proxy serves one Hermes endpoint (the price update at a time, no older than 2 days) for the configured feeds only, and bounds reply size and time. Limits per minute: 12 requests per client (an IPv6 /64 is one client), 60 upstream requests per IPv6 /48 or IPv4 /24, and 600 upstream requests in all; refused and cached requests use none of the last two, and past half of the 600 a client that already had 3 is held back. Past updates are kept for 30 seconds. It serves only requests that come through Caddy.
+
+It reads `zk-hermes.env` only. Without `ZK_HERMES_FEEDS` there it serves the pilot's SOL, BTC and ETH feeds; for a Pyth-priced market on another feed, set `ZK_HERMES_FEEDS` (every feed to serve) and restart the proxy.
 
 **[droplet]** create its env file (a Hermes key of its own keeps the page's traffic off the keeper's quota; the command prompts for the key, so it stays out of the shell history):
 
@@ -267,7 +269,7 @@ Then build and start it. `caddy` is rebuilt too, because the `/hermes/*` route i
 
 ```bash
 cd /opt/ringside/ringside/deploy && docker compose --profile zk up -d --build zk-hermes-proxy caddy
-docker compose logs zk-hermes-proxy      # expect: "hermes proxy up on :8793: N feed(s)"
+docker compose logs zk-hermes-proxy      # expect: "hermes proxy up on :8794: 3 feed(s)"
 ```
 
 The page calls `/hermes` on its own origin, so the pilot CSP and `ZK_CONNECT_SRC` stay as they are. Rebuild and copy the page as in step 8.
@@ -567,7 +569,7 @@ After the upgrade:
 
 ## Before mainnet
 
-- **Done: traders can post the Pyth fill themselves.** The page posts the update that fills a trader's own pending open or close through the same-origin Hermes proxy (see "Hermes proxy"), so filling no longer depends on the operator's keeper. The keeper still posts too. After the stuck period (`STUCK_OPEN_SLOTS`) the authority can still refund in full a pending open that nobody has filled, including by the trader. The keeper reports pending opens left unfilled past their window.
+- **Partly addressed: traders must be able to post the Pyth fill themselves, or the keeper and the LP must be separate parties.** The page can now post the update that fills a trader's own pending open or close, so a fill does not need the keeper. Every such fill still goes through the operator's Hermes proxy, which uses the operator's key, serves the feeds the operator lists and applies the operator's limits, and the page can reach no other source, so the operator can still delay or withhold a fill. Before mainnet, give traders a source the operator does not control (for example their own Hermes endpoint or key, or a command-line path), or keep the keeper, the proxy and the LP capital with different parties. After the stuck period (`STUCK_OPEN_SLOTS`) the authority can still refund in full a pending open that nobody has filled. The keeper reports pending opens left unfilled past their window.
 - On Authority markets (devnet only) the authority also controls when the mark ring wraps, so the backstop there trusts the authority as the mark setter is trusted.
 
 ## Stop and rollback

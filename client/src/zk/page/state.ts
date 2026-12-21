@@ -144,6 +144,8 @@ export interface State {
   error: string | null;
   /** ZKP-04: refunds waiting in this wallet's claim account, by market id (only markets read so far; 0 or absent = none). */
   claims?: Record<number, bigint>;
+  /** Pyth self-fills of this wallet whose temporary accounts are still open (pythleftovers.ts). */
+  pythLeftovers?: number;
   /** Pending opens the page found it cannot fill (a final program answer): it does not offer to fill them again. */
   selfFillFinal?: string[];
 }
@@ -170,6 +172,7 @@ export type Event =
   | { type: "error"; message: string }
   | { type: "claims"; claims: Record<number, bigint> }
   | { type: "self-fill-final"; account: string }
+  | { type: "pyth-leftovers"; count: number }
   | { type: "disconnect" };
 
 export function initialState(cfg: { ok: boolean; missing?: string[]; markets?: MarketEntry[] }): State {
@@ -302,6 +305,7 @@ export function reduce(s: State, e: Event): State {
     case "idle": return { ...s, busy: null };
     case "error": return { ...s, busy: null, error: e.message };
     case "claims": return { ...s, claims: e.claims };
+    case "pyth-leftovers": return { ...s, pythLeftovers: e.count };
     case "self-fill-final": return { ...s, selfFillFinal: [...new Set([...(s.selfFillFinal ?? []), e.account])] };
     case "disconnect": return { ...initialState({ ok: true, markets: s.markets }), marketId: s.marketId, views: s.views, form: s.form, market: s.market, slot: s.slot, now: s.now };
   }

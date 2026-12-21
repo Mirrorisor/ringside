@@ -4,15 +4,13 @@
  * put in a URL.
  *
  *   GET /hermes/v2/updates/price/{publish_time}?ids[]=<feed>&encoding=base64&parsed=true
- *   GET /hermes/v2/updates/price/latest?ids[]=<feed>&encoding=base64&parsed=true
  *
- * Nothing else is forwarded, only for the configured feed ids, and nothing of the client's request beyond the validated values. Replies are
+ * Nothing else is forwarded, only for a recent publish_time, only for the configured feed ids, and nothing of the client's request beyond the validated values. Replies are
  * bounded in size and time, must be JSON, and are sent with this server's own headers.
  */
 import http from "node:http";
 import { isIP } from "node:net";
 import { ipKey } from "./faucet.js";
-import { parseSources } from "./sources.js";
 
 export const DEFAULT_HERMES = "https://hermes.pyth.network";
 const MAX_BYTES = 128 * 1024;
@@ -22,32 +20,31 @@ const CACHE_ENTRIES = 256;
 /** A timestamp at least this far in the past has its update already: the reply will not change. */
 const SETTLED_SECS = 5;
 const MAX_AHEAD_SECS = 60;
+/** A request is filled within about a day of it; older history is not served. */
+const MAX_AGE_SECS = 2 * 86_400;
+/** Once half the global budget is used, a client that already had this many upstream requests in the window waits for the next one. */
+const RESERVE_SHARE = 3;
+/** Served when ZK_HERMES_FEEDS is unset: the pilot's SOL, BTC and ETH feeds (docs/zk-devnet.md). */
+const DEFAULT_FEEDS = [
+  "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d",
+  "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43",
+  "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
+];
 const MAX_IDS = 8;
 const MAX_CLIENTS = 10_000;
 const MAX_IN_FLIGHT = 16;
 const FEED = /^(0x)?[0-9a-fA-F]{64}$/;
-const PATH = /^\/hermes\/v2\/updates\/price\/(latest|\d{1,10})$/;
+const PATH = /^\/hermes\/v2\/updates\/price\/(\d{1,10})$/;
 
 const bare = (id: string): string => id.toLowerCase().replace(/^0x/, "");
 
-/**
- * The feed ids (bare hex) the proxy serves: ZK_HERMES_FEEDS (comma separated) when set, otherwise every `pyth:` feed (price or check source)
- * in the keeper's ZK_MARKET_SOURCES.
- */
-export function allowedFeeds(env: { ZK_HERMES_FEEDS?: string; ZK_MARKET_SOURCES?: string }): Set<string> {
+/** The feed ids (bare hex) the proxy serves: ZK_HERMES_FEEDS (comma separated) when set, otherwise the pilot's three majors. */
+export function allowedFeeds(env: { ZK_HERMES_FEEDS?: string }): Set<string> {
   const own = env.ZK_HERMES_FEEDS?.trim();
-  if (own) {
-    const ids = own.split(",").map((x) => x.trim()).filter(Boolean);
-    if (!ids.every((id) => FEED.test(id))) throw new Error("ZK_HERMES_FEEDS must be a comma separated list of Pyth feed ids (64 hex digits)");
-    return new Set(ids.map(bare));
-  }
-  const out = new Set<string>();
-  if (!env.ZK_MARKET_SOURCES?.trim()) return out;
-  for (const s of parseSources(env.ZK_MARKET_SOURCES).values()) {
-    if (s.kind === "pyth") out.add(bare(s.feedId));
-    else if ((s.kind === "hl" || s.kind === "paper") && s.check?.kind === "pyth") out.add(bare(s.check.feedId));
-  }
-  return out;
+  if (!own) return new Set(DEFAULT_FEEDS);
+  const ids = own.split(",").map((x) => x.trim()).filter(Boolean);
+  if (!ids.every((id) => FEED.test(id))) throw new Error("ZK_HERMES_FEEDS must be a comma separated list of Pyth feed ids (64 hex digits)");
+  return new Set(ids.map(bare));
 }
 
 /** HERMES_URL, https only and without credentials, query or fragment, so the key only ever travels over TLS to that base. */
@@ -69,11 +66,22 @@ export interface HermesProxyOpts {
   log?: (m: string) => void;
   /** Which socket peer may name the client in X-Forwarded-For (faucet-server.ts `trustedProxyFromEnv`). Default: nobody. */
   trustProxy?: (remote: string | undefined) => boolean;
-  /** Requests per window: per client (an IPv6 /64 is one client) and for everyone together (the key's quota). */
-  limits?: { perIp: number; global: number; windowMs: number };
+  /** Refuse (503) a peer that is not the trusted proxy, or that names no client, rather than count everyone as that one address. */
+  requireProxy?: boolean;
+  /**
+   * Per window. `perIp`: valid requests of one client (an IPv6 /64 is one client). `perNet`: requests to Hermes from one IPv6 /48 or IPv4 /24.
+   * `global`: requests to Hermes from everyone (the key's quota). Refused and cached requests cost no quota and are not counted to the last two.
+   */
+  limits?: { perIp: number; perNet: number; global: number; windowMs: number };
   maxBytes?: number;
   timeoutMs?: number;
   cacheMs?: number;
+}
+
+/** The /48 of an IPv6 client key (ipKey gives its /64) or the /24 of an IPv4 one. */
+function netKey(client: string): string {
+  if (client.endsWith("::/64")) return client.split(":").slice(0, 3).join(":");
+  return isIP(client) === 4 ? client.split(".").slice(0, 3).join(".") : client;
 }
 
 class Upstream extends Error { constructor(readonly status: number, readonly why: string) { super(why); } }
@@ -82,10 +90,11 @@ export function createHermesProxy(o: HermesProxyOpts): http.Server {
   const fetchFn = o.fetch ?? fetch, now = o.now ?? Date.now, log = o.log ?? (() => {});
   const trust = o.trustProxy ?? (() => false);
   const upstream = o.upstream ?? DEFAULT_HERMES;
-  const limits = o.limits ?? { perIp: 60, global: 600, windowMs: 60_000 };
+  const limits = o.limits ?? { perIp: 12, perNet: 60, global: 600, windowMs: 60_000 };
   const maxBytes = o.maxBytes ?? MAX_BYTES, timeoutMs = o.timeoutMs ?? TIMEOUT_MS, cacheMs = o.cacheMs ?? CACHE_MS;
   const cache = new Map<string, { until: number; body: Buffer }>();
-  const seen = new Map<string, number>(); // client -> requests in this window
+  // This window's counts: every valid request by client; the ones that went to Hermes by client, by network and in total.
+  const seen = new Map<string, number>(), asked = new Map<string, number>(), nets = new Map<string, number>();
   let windowStart = now(), total = 0, inFlight = 0;
 
   const send = (res: http.ServerResponse, code: number, body: Buffer | object) => {
@@ -93,23 +102,36 @@ export function createHermesProxy(o: HermesProxyOpts): http.Server {
     res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store", "content-length": b.length, "x-content-type-options": "nosniff" });
     res.end(b);
   };
-  const client = (req: http.IncomingMessage): string => {
+  /** The client's key, or null when a proxy is required and this request did not come through it. */
+  const client = (req: http.IncomingMessage): string | null => {
     const remote = req.socket.remoteAddress ?? "unknown";
     if (trust(remote)) {
       const xff = req.headers["x-forwarded-for"];
       const first = (Array.isArray(xff) ? xff[0] : xff)?.split(",")[0]?.trim();
       if (first && isIP(first)) return ipKey(first);
     }
-    return ipKey(remote);
+    return o.requireProxy ? null : ipKey(remote);
   };
-  const limited = (req: http.IncomingMessage): boolean => {
-    if (now() - windowStart >= limits.windowMs) { windowStart = now(); total = 0; seen.clear(); }
-    const key = client(req);
+  const roll = () => {
+    if (now() - windowStart < limits.windowMs) return;
+    windowStart = now(); total = 0; seen.clear(); asked.clear(); nets.clear();
+  };
+  /** Counts a valid request of `key`; false when the client is over its limit. A full table forgets its oldest entry, it never locks new clients out. */
+  const admit = (key: string): boolean => {
     const n = seen.get(key) ?? 0;
-    if (n >= limits.perIp || total >= limits.global || (n === 0 && seen.size >= MAX_CLIENTS)) return true;
+    if (n >= limits.perIp) return false;
+    if (n === 0 && seen.size >= MAX_CLIENTS) seen.delete(seen.keys().next().value!);
     seen.set(key, n + 1);
+    return true;
+  };
+  /** Counts a request about to go to Hermes; false when the network's share or the global budget does not allow it. */
+  const spend = (key: string): boolean => {
+    const net = netKey(key), mine = asked.get(key) ?? 0, theirs = nets.get(net) ?? 0;
+    if (total >= limits.global || theirs >= limits.perNet || (total >= limits.global / 2 && mine >= RESERVE_SHARE)) return false;
+    asked.set(key, mine + 1);
+    nets.set(net, theirs + 1);
     total++;
-    return false;
+    return true;
   };
 
   /** One Hermes request. Errors carry a fixed reason only: never the upstream body or an exception text (either could quote the key). */
@@ -145,7 +167,6 @@ export function createHermesProxy(o: HermesProxyOpts): http.Server {
     const [path, ...rest] = (req.url ?? "").split("?");
     if (path === "/health") return send(res, 200, { ok: true });
     if (req.method !== "GET") return send(res, 405, { error: "method_not_allowed" });
-    if (limited(req)) return send(res, 429, { error: "rate_limited" });
     const at = PATH.exec(path)?.[1];
     if (at === undefined) return send(res, 404, { error: "not_found" });
     const q = new URLSearchParams(rest.join("?"));
@@ -154,19 +175,24 @@ export function createHermesProxy(o: HermesProxyOpts): http.Server {
       || encoding.length > 1 || (encoding[0] ?? "base64") !== "base64" || parsed.length > 1 || !["true", "false"].includes(parsed[0] ?? "true"))
       return send(res, 400, { error: "bad_request" });
     if (!ids.every((id) => FEED.test(id) && o.feeds.has(bare(id)))) return send(res, 403, { error: "feed_not_allowed" });
-    const secs = Math.floor(now() / 1000);
-    if (at !== "latest" && Number(at) > secs + MAX_AHEAD_SECS) return send(res, 400, { error: "bad_request" });
+    const secs = Math.floor(now() / 1000), ts = Number(at);
+    if (ts > secs + MAX_AHEAD_SECS || ts < secs - MAX_AGE_SECS) return send(res, 400, { error: "bad_request" });
     if (!o.apiKey) return send(res, 503, { error: "unavailable" });
 
     const out = new URLSearchParams();
     for (const id of ids) out.append("ids[]", bare(id));
     out.append("encoding", "base64");
     out.append("parsed", parsed[0] ?? "true");
-    const url = `${upstream}/v2/updates/price/${at === "latest" ? at : Number(at)}?${out}`;
-    const settled = at !== "latest" && Number(at) <= secs - SETTLED_SECS;
+    const url = `${upstream}/v2/updates/price/${ts}?${out}`;
+    const settled = ts <= secs - SETTLED_SECS;
+    roll();
+    const key = client(req);
+    if (key === null) return send(res, 503, { error: "unavailable" });
+    if (!admit(key)) return send(res, 429, { error: "rate_limited" });
     const hit = cache.get(url);
     if (hit && hit.until > now()) return send(res, 200, hit.body);
     if (inFlight >= MAX_IN_FLIGHT) return send(res, 503, { error: "busy" });
+    if (!spend(key)) return send(res, 429, { error: "rate_limited" });
     inFlight++;
     try {
       const body = await ask(url);

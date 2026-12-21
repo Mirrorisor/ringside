@@ -47,7 +47,7 @@
 	# Same-origin Hermes proxy (compose service zk-hermes-proxy, profile `zk`): the /private page fetches Pyth updates here, so the Hermes key stays
 	# on the server and the page's CSP (`connect-src 'self' ...`) needs no other origin. Only /hermes/* answers 502 while the service is not running.
 	handle /hermes/* {
-		reverse_proxy zk-hermes-proxy:8793
+		reverse_proxy zk-hermes-proxy:8794
 	}
 
 	# TradingView Advanced Charts: files the operator copied to /opt/ringside/charting_library on the host (mounted read-only at /srv/charting_library, see

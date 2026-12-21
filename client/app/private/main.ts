@@ -27,7 +27,8 @@ import { lateOpenFromHistory, forgetLateOpen } from "../../src/zk/page/lateopen"
 import { isLateOpen } from "../../src/zk/page/state";
 import { PythSolanaReceiver } from "@pythnetwork/pyth-solana-receiver";
 import { requestTime } from "../../src/zk/filltarget";
-import { proxyHermes, pythSelfFill, type ReceiverLike } from "../../src/zk/page/pythfill";
+import { proxyHermes, pythSelfFill, type FillChain, type ReceiverLike } from "../../src/zk/page/pythfill";
+import { liveLeftovers, recoverLeftovers } from "../../src/zk/page/pythleftovers";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
 
@@ -262,6 +263,7 @@ async function poll() {
     dispatch({ type: "scanned", entries: await scan() });
     void autoRefresh();
     void readClaims();
+    void readLeftovers();
   } catch (e) { if (state.step === "scanning") dispatch({ type: "error", message: msg(e) }); }
 }
 
@@ -463,20 +465,44 @@ async function doPythSelfFill(marketId: number, raw: any, source: Extract<PagePr
     kind, hermes: proxyHermes(`${location.origin}/hermes`), feedHex: Buffer.from(source.feedId).toString("hex"),
     tReq: requestTime({ closeMarkQ64: big(a.closeMarkQ64), closedTs: Number(a.closedTs) }),
     receiver: receiver as unknown as ReceiverLike, wallet: owner, zkProgramId: programId!, sign: signTx,
-    chain: {
-      latestBlockhash: () => conn.getLatestBlockhash("confirmed"),
-      simulate: async (tx) => (await conn.simulateTransaction(new VersionedTransaction(tx.compileMessage()), { sigVerify: false, commitment: "confirmed" })).value,
-      send: async (bytes, bh) => {
-        const sig = await conn.sendRawTransaction(bytes, { skipPreflight: false });
-        if ((await conn.confirmTransaction({ signature: sig, ...bh }, "confirmed")).value.err) throw new Error("The transaction failed on chain.");
-      },
-      exists: async (keys) => (await conn.getMultipleAccountsInfo(keys, "confirmed")).map((i) => i !== null),
-    },
+    chain: fillChain(), store: window.localStorage,
     consumer: async (priceUpdate) => (kind === "open"
       ? await fillOpenIx(p, { ...acct, remaining: [priceUpdate], filler: owner, usdcMint: raw.usdcMint, ownerUsdc: ownerUsdc(raw.usdcMint) })
       : await fillCloseIx(p, { ...acct, remaining: [priceUpdate, source.account] }))[0],
   });
+  await readLeftovers();
   if (!done.closed) throw new Error(COPY.pythRentLeft);
+}
+
+function fillChain(): FillChain {
+  const { connection: conn } = chainSetup();
+  return {
+    latestBlockhash: () => conn.getLatestBlockhash("confirmed"),
+    simulate: async (tx) => (await conn.simulateTransaction(new VersionedTransaction(tx.compileMessage()), { sigVerify: false, commitment: "confirmed" })).value,
+    send: async (bytes, bh) => {
+      const sig = await conn.sendRawTransaction(bytes, { skipPreflight: false });
+      if ((await conn.confirmTransaction({ signature: sig, ...bh }, "confirmed")).value.err) throw new Error("The transaction failed on chain.");
+    },
+    exists: async (keys) => (await conn.getMultipleAccountsInfo(keys, "confirmed")).map((i) => i !== null),
+  };
+}
+
+/** How many of this wallet's earlier Pyth fills left accounts open (noted in this browser; only public addresses). Asks the wallet nothing. */
+async function readLeftovers() {
+  if (!external) return;
+  try {
+    const count = (await liveLeftovers({ store: window.localStorage, wallet: external.owner, chain: fillChain() })).length;
+    if (count !== (state.pythLeftovers ?? 0)) dispatch({ type: "pyth-leftovers", count });
+  } catch { /* asked again on the next poll */ }
+}
+
+/** Only from the "Recover temporary rent" button: closes those accounts, rent back to this wallet. */
+async function doRecoverRent() {
+  await run("Recovering temporary rent", async () => {
+    const left = await recoverLeftovers({ store: window.localStorage, wallet: external!.owner, chain: fillChain(), sign: signTx });
+    dispatch({ type: "pyth-leftovers", count: left });
+    if (left) throw new Error(COPY.pythRentStillLeft);
+  });
 }
 
 /** Reads this wallet's claim account in every listed market (one request). */
@@ -788,6 +814,8 @@ const handlers = {
   /** Only from a pending open's "Fill it now" button. */
   fillNow: (a: string) => void doSelfFill(a),
   withdrawClaim: (id: number) => void doWithdrawClaim(id),
+  /** Only from the "Recover temporary rent" button. */
+  recoverRent: () => void doRecoverRent(),
   socialSignIn: () => void socialSignIn(),
   setShowPnl: (on: boolean) => void setShowPnl(on),
   askReveal: (a: string) => sdispatch({ type: "ask-reveal", account: a }),

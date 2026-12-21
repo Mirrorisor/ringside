@@ -7,6 +7,7 @@ import { Connection, Keypair, PublicKey, SystemProgram, Transaction, Transaction
 import { fillCloseIx, fillOpenIx, zkProgram } from "../dist/zk/index.js";
 import { createHermesProxy } from "../dist/zk/hermes-proxy.js";
 import { PythFillStopped, WORMHOLE_ID, checkPythTransactions, proxyHermes, pythSelfFill } from "../dist/zk/page/pythfill.js";
+import { closeInstructions, leftoversFor, liveLeftovers, recoverLeftovers, rememberLeftover, LEFTOVER_SETTLE_MS } from "../dist/zk/page/pythleftovers.js";
 import { PYTH_RECEIVER } from "../dist/zk/pythmark.js";
 
 const require_ = createRequire(import.meta.url);
@@ -43,7 +44,7 @@ const fillClose = async (pu) => (await fillCloseIx(program, { ...acct, remaining
 /** The real proxy in front of a mocked Hermes. */
 async function viaProxy(update, o = {}) {
   const seen = [];
-  const server = createHermesProxy({ apiKey: "k-test", feeds: new Set([FEED]), fetch: async (url) => {
+  const server = createHermesProxy({ apiKey: "k-test", feeds: new Set([FEED]), now: () => (T_REQ + 60) * 1000, fetch: async (url) => {
     seen.push(String(url));
     if (o.down) throw new Error("down");
     return new Response(JSON.stringify({ binary: { encoding: "base64", data: [update.b64] } }), { status: 200, headers: { "content-type": "application/json" } });
@@ -79,7 +80,7 @@ const disc = (n) => createHash("sha256").update(`global:${n}`).digest().subarray
 
 const run = (p, chain, o = {}) => pythSelfFill({
   kind: "open", hermes: p.hermes, feedHex: FEED, tReq: T_REQ, receiver: o.receiver ?? receiver, chain, wallet: wallet.publicKey, zkProgramId: PROGRAM,
-  sign: async (tx) => { o.signed?.push(tx); tx.partialSign(wallet); return tx; }, consumer: o.consumer ?? fillOpen, sleep: async () => {},
+  sign: o.sign ?? (async (tx) => { o.signed?.push(tx); tx.partialSign(wallet); return tx; }), consumer: o.consumer ?? fillOpen, sleep: async () => {}, store: o.store,
 });
 
 for (const [kind, consumer, name] of [["open", fillOpen, "fill_open"], ["close", fillClose, "fill_close"]]) {
@@ -182,4 +183,77 @@ test("a foreign instruction, wherever it comes from, is refused before signing",
   assert.equal(f.sent.length, 0);
   assert.equal(typeof checkPythTransactions, "function");
   p.close();
+});
+
+const memStore = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => void m.set(k, v) }; };
+const sign = async (tx) => { tx.partialSign(wallet); return tx; };
+
+test("the clean-up instructions are the receiver SDK's own", async () => {
+  const b = receiver.newTransactionBuilder({ closeUpdateAccounts: false });
+  await b.addPostPriceUpdates([accumulator().b64]);
+  const sdk = b.closeInstructions.map((c) => c.instruction);
+  const vaaKey = sdk[0].keys[1].pubkey, priceKey = sdk[1].keys[1].pubkey;
+  const flat = (ixs) => ixs.map((i) => [i.programId.toBase58(), i.data.toString("hex"), i.keys.map((k) => [k.pubkey.toBase58(), k.isSigner, k.isWritable])]);
+  assert.deepEqual(flat(closeInstructions(wallet.publicKey, vaaKey, priceKey, [true, true])), flat(sdk));
+});
+
+test("the temporary addresses are saved before the first prompt and forgotten once both accounts are gone", async () => {
+  const p = await viaProxy(accumulator());
+  const f = fakeChain(), store = memStore();
+  const atPrompt = [];
+  await run(p, f.chain, { store, sign: async (tx) => { atPrompt.push(leftoversFor(store, wallet.publicKey).length); return sign(tx); } });
+  assert.equal(atPrompt[0], 1);
+  assert.equal(leftoversFor(store, wallet.publicKey).length, 0);
+  p.close();
+});
+
+test("a declined first prompt leaves nothing to recover", async () => {
+  const p = await viaProxy(accumulator());
+  const store = memStore();
+  await assert.rejects(() => run(p, fakeChain().chain, { store, sign: async () => { throw new Error("declined"); } }), /declined/);
+  assert.equal(leftoversFor(store, wallet.publicKey).length, 0);
+  p.close();
+});
+
+test("rent left behind is remembered and recovered on the next visit, back to the wallet only", async () => {
+  const p = await viaProxy(accumulator());
+  const f = fakeChain(), store = memStore();
+  let prompts = 0;
+  // The user declines the clean-up prompt (the last one).
+  const res = await run(p, f.chain, { store, sign: async (tx) => { if (tx.instructions.some((i) => i.data.equals(disc("reclaim_rent")))) throw new Error("declined"); prompts++; return sign(tx); } });
+  assert.equal(res.closed, false);
+  assert.ok(prompts > 0);
+  assert.equal(f.live.size, 2);
+  assert.equal((await liveLeftovers({ store, wallet: wallet.publicKey, chain: f.chain })).length, 1);
+  assert.equal(leftoversFor(store, Keypair.generate().publicKey).length, 0, "only this wallet's");
+  const before = f.sent.length;
+  assert.equal(await recoverLeftovers({ store, wallet: wallet.publicKey, chain: f.chain, sign }), 0);
+  assert.equal(f.sent.length, before + 1);
+  const ixs = f.sent.at(-1).instructions.filter((i) => !i.programId.toBase58().startsWith("ComputeBudget"));
+  for (const i of ixs) assert.ok(i.keys[0].pubkey.equals(wallet.publicKey));
+  assert.equal(f.live.size, 0);
+  assert.equal(leftoversFor(store, wallet.publicKey).length, 0);
+  p.close();
+});
+
+test("a send that may still land keeps its entry until it is old enough to be sure", async () => {
+  const p = await viaProxy(accumulator());
+  const f = fakeChain({ failAt: 1 }), store = memStore();
+  await assert.rejects(() => run(p, f.chain, { store }), /send failed/);
+  assert.equal(leftoversFor(store, wallet.publicKey).length, 1);
+  const at0 = leftoversFor(store, wallet.publicKey)[0].at;
+  assert.equal((await liveLeftovers({ store, wallet: wallet.publicKey, chain: f.chain, now: () => at0 + 1000 })).length, 0);
+  assert.equal(leftoversFor(store, wallet.publicKey).length, 1);
+  await liveLeftovers({ store, wallet: wallet.publicKey, chain: f.chain, now: () => at0 + LEFTOVER_SETTLE_MS + 1 });
+  assert.equal(leftoversFor(store, wallet.publicKey).length, 0);
+  p.close();
+});
+
+test("damaged or unavailable storage does not break anything", async () => {
+  const bad = { getItem: () => "{not json", setItem: () => { throw new Error("quota"); } };
+  assert.deepEqual(leftoversFor(bad, wallet.publicKey), []);
+  rememberLeftover(bad, { wallet: wallet.publicKey.toBase58(), encodedVaa: "x", priceUpdate: "y", at: 1 });
+  const junk = memStore();
+  rememberLeftover(junk, { wallet: wallet.publicKey.toBase58(), encodedVaa: "not a key", priceUpdate: "y", at: 1 });
+  assert.deepEqual(leftoversFor(junk, wallet.publicKey), []);
 });

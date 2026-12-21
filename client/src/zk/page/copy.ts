@@ -7,7 +7,8 @@ export const COPY = {
   selfFillNotYet: "This request can't be filled yet. Try again in a few seconds.",
   pythKeeperWillFill: "This request can't be filled from this page right now. The keeper will fill it.",
   pythCheckFailed: "The check before signing failed, so that step was not sent. Try again in a few seconds, or wait for the keeper.",
-  pythRentLeft: "Filled. The temporary price accounts were not closed, so their rent (about 0.01 SOL) has not come back to your wallet.",
+  pythRentLeft: "Filled. The temporary price accounts were not closed, so their rent (about 0.01 SOL) has not come back to your wallet. Use \"Recover temporary rent\" to get it.",
+  pythRentStillLeft: "Some temporary rent is still not recovered. Try again in a minute.",
   banner: "This is a devnet pilot. Nothing here is real money, and it may be reset at any time.",
   keys: "The proving keys are DEV keys from a single-contributor setup. Do not trust them with anything of value.",
   publicList: [
@@ -122,3 +123,6 @@ export function durationText(secs: number): string {
   if (secs < 86_400) return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`;
   return `${Math.floor(secs / 86_400)}d ${Math.floor((secs % 86_400) / 3600)}h`;
 }
+/** Shown when this browser noted price accounts of this wallet that are still open. */
+export const PYTH_LEFTOVER_NOTE = "An earlier fill left temporary price accounts open. Closing them returns their rent to your wallet.";
+export const PYTH_LEFTOVER_BUTTON = "Recover temporary rent";
