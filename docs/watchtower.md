@@ -243,7 +243,7 @@ up to a minute: retry it then, or `clear_refresher` on chain, which is enough on
 
 Error codes are short strings the page maps to words: the decoder's codes, then `cluster`, `program`, `watchtower`, `stale`,
 `signature`, `cap`, `account`, `closed`, `owner`, `commitment`, `params`, `entry`, `width`, `seq`, `index`, `fmax`, `proof`, `chain`
-(the RPC could not be read, `503`), `busy` and `deleted`. Statuses: `400` format, `401` signature or time, `409` chain state, `413` size, `422`
+(the RPC could not be read, `503`), `busy`, `deleted`, `changed` (paid plans: the same ladder sent again, whose held copy was removed by an older delete while its credits were being spent; send it again) and `retry` (a delete that could not wait for its upload's chain read, `503` with `Retry-After`). Statuses: `400` format, `401` signature or time, `409` chain state, `413` size, `422`
 proof, `429` cap.
 
 ## 9. Planner (W PR2)
