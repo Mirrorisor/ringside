@@ -28,7 +28,7 @@ export {
 export type { SetupDraft, SetupResult, SetupErrorCode, SetupStep, SetupState, SetupAction, EnrollParams } from "./setup.js";
 export {
   unlockOrder, unlockWithPasskey, unlockWithRecoveryCode, addPasskey, startNewRecoveryCode, confirmNewRecoveryCode, newRecoveryEnvelope,
-  checkRemoval, changeKey, dropPrevious, findKeySet, lock, readLastUse, recordUse, lastUseKey, UnlockError, UNLOCK_ERROR_COPY, ENVELOPE_KIND_BYTE,
+  checkRemoval, changeKey, dropPrevious, sealV1Seed, findKeySet, lock, readLastUse, recordUse, lastUseKey, UnlockError, UNLOCK_ERROR_COPY, ENVELOPE_KIND_BYTE,
   addWalletWayIn, unlockWithWallet, canGoPasskeyOnly,
 } from "./waysin.js";
 export type { KeyringData, Unlocked, UnlockErrorCode, NewCodeDraft, StorageLike, SignMessage } from "./waysin.js";

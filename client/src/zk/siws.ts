@@ -4,12 +4,12 @@
  * The keyring's wallet envelope is sealed under a key from the wallet's signature over this text, so the text must be
  * exactly the same at every unlock: it has no nonce and no issued-at time, only the site's address, the wallet, the
  * program and the cluster. Because it is laid out as a SIWS message and names the site, a wallet that checks SIWS
- * domains (Phantom does) refuses to sign it for any other site, which is what makes this way in stronger than the old
- * wallet sign-in text, whose signature any page could ask for.
+ * domains (Phantom does) refuses to sign it for any other site, which is what makes this way in stronger than the v1
+ * unlock text (no site named, signed only from the page's recover button), whose signature any page could ask for.
  *
  * Two things here are not yet checked against real wallets (the plan's open questions, to be answered by the PR 0 spike):
  * whether Phantom accepts a SIWS text with no nonce or issued-at time, and whether Backpack and Solflare check the
- * domain at all. On a wallet that doesn't check, this way in is as exposed to a look-alike site as the old sign-in,
+ * domain at all. On a wallet that doesn't check, this way in is as exposed to a look-alike site as the v1 text,
  * which is why the page labels it as the weaker way in and offers to make the wallet passkey-only.
  *
  * Layout follows @solana/wallet-standard-util's createSignInMessageText, so a wallet parses it as SIWS.

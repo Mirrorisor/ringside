@@ -1,6 +1,6 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
-import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
+import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, showRecoverV1, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
 import { isMemecoinMarket, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedFingerprint, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
 import { KEYRING_COPY, walletSignInAllowed, type KeyringPanel } from "../../src/zk/page/keyring";
@@ -92,6 +92,9 @@ export interface Handlers {
     manageRemove(): void;
     manageCancel(): void;
     manageDropOld(): void;
+    /** M-1: only from the "Save to keyring" button, after a recovery of v1 in this tab. One transaction, no message signature. */
+    sealV1(): void;
+    skipSealV1(): void;
   };
 }
 
@@ -101,6 +104,9 @@ export interface KeyringView {
   code: string | null;
   /** Present once the keyring is open in this tab. `code` is a new recovery code, only while it is shown. */
   manage?: { panel: ManagePanel; ways: WayIn[]; canDropOld: boolean; canAddWallet: boolean; passkeyOnly: boolean; code: string | null } | null;
+  /** M-1: the one-time offer to seal the recovered v1 key into the keyring (null: no offer). `notice` is shown once it is saved. */
+  sealV1?: { busy: boolean; error: string | null } | null;
+  sealV1Notice?: string | null;
 }
 
 /** What the social sections need beyond the page state. `enabled` is false when no social service is configured. */
@@ -150,10 +156,10 @@ export function mount(root: HTMLElement) {
         h("p", { class: "muted" }, COPY.admin)),
     ]);
 
-    paint("keyring", JSON.stringify([kr.panel, kr.code, kr.manage ?? null, s.step]), () => keyringCard(kr, hd), false);
+    paint("keyring", JSON.stringify([kr.panel, kr.code, kr.manage ?? null, kr.sealV1 ?? null, kr.sealV1Notice ?? null, s.step]), () => keyringCard(kr, hd), false);
 
     const signInShown = walletSignInAllowed(kr.panel);
-    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${walletLabel}|${marketsLoaded(s)}|${s.v1}|${signInShown}`, () => {
+    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${walletLabel}|${marketsLoaded(s)}|${showRecoverV1(s)}|${signInShown}`, () => {
       const out: Node[] = [];
       if (s.step === "unconfigured") out.push(h("section", { class: "card" }, h("h2", null, "Not configured"), h("p", null, COPY.notConfigured), s.missing.length ? h("p", { class: "muted" }, `Missing: ${s.missing.join(", ")}`) : null));
       else if (s.step === "disconnected" || s.step === "connecting") out.push(h("section", { class: "card" }, h("h2", null, "Connect"), h("p", null, "Connect a Solana wallet on devnet to see or open private positions."), walletLabel ? h("p", { class: "muted" }, walletLabel) : null));
@@ -162,7 +168,7 @@ export function mount(root: HTMLElement) {
       else if (s.step === "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("h2", null, "This wallet can't hold private positions"), h("p", { class: "err" }, COPY.unstableWallet)));
       else if (s.step === "scanning") out.push(h("section", { class: "card" }, h("p", null, "Looking for your positions on chain…")));
       // The older (v1) unlock is its own button with its own warning: nothing signs it except this click.
-      if (s.step === "ready" && !s.v1) out.push(h("section", { class: "card", "aria-labelledby": "v1-h" }, h("h2", { id: "v1-h" }, COPY.recoverV1Title), h("p", { role: "note" }, h("b", null, `${COPY.recoverV1Warning}. `), COPY.recoverV1Body),
+      if (showRecoverV1(s)) out.push(h("section", { class: "card", "aria-labelledby": "v1-h" }, h("h2", { id: "v1-h" }, COPY.recoverV1Title), h("p", { role: "note" }, h("b", null, `${COPY.recoverV1Warning}. `), COPY.recoverV1Body),
         h("button", { disabled: !!s.busy, onclick: hd.recoverV1 }, COPY.recoverV1Button)));
       if (s.busy) out.push(h("section", { class: "card", role: "status" }, h("p", null, h("b", null, s.busy))));
       if (s.error && s.step !== "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("p", { class: "err" }, s.error)));
@@ -486,6 +492,18 @@ function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialVi
   });
 }
 
+/** M-1: the one-time offer to keep the recovered v1 key in the keyring, and its notice once saved. */
+function sealV1Card(kr: KeyringView, hd: Handlers): Node[] {
+  if (kr.sealV1Notice) return [h("section", { class: "card", role: "status" }, h("p", null, kr.sealV1Notice))];
+  const o = kr.sealV1;
+  if (!o) return [];
+  return [h("section", { class: "card", "aria-labelledby": "seal-v1-h" },
+    h("h2", { id: "seal-v1-h" }, COPY.sealV1Title), h("p", null, COPY.sealV1Body),
+    o.error ? h("p", { class: "err", role: "alert" }, o.error) : null,
+    h("button", { class: "primary", disabled: o.busy, onclick: hd.keyring.sealV1 }, o.busy ? "Waiting for your wallet…" : COPY.sealV1Button),
+    h("button", { disabled: o.busy, onclick: hd.keyring.skipSealV1 }, COPY.sealV1Skip))];
+}
+
 /** The passkey card: set-up for a new wallet, unlock for a wallet with a keyring. Nothing when the feature is off. */
 function keyringCard(kr: KeyringView, hd: Handlers): Node[] {
   const p = kr.panel;
@@ -499,7 +517,7 @@ function keyringCard(kr: KeyringView, hd: Handlers): Node[] {
     if (p.canMove) return card(h("h2", null, "Passkey"), h("p", null, KEYRING_COPY.moveOffer), h("button", { onclick: k.move }, KEYRING_COPY.moveButton));
     return card(h("h2", null, "Passkey"), h("p", { class: "muted" }, KEYRING_COPY.hasPositions));
   }
-  if (p.mode === "unlocked") return kr.manage ? manageCard(kr.manage, hd) : [];
+  if (p.mode === "unlocked") return [...sealV1Card(kr, hd), ...(kr.manage ? manageCard(kr.manage, hd) : [])];
   if (p.mode === "unlock") {
     if (!p.order.length) return card(h("h2", null, KEYRING_COPY.unlockTitle), err(p.error ?? KEYRING_COPY.noWays), h("button", { onclick: k.retryCheck }, "Try again"));
     let codeInput: HTMLInputElement | null = null;

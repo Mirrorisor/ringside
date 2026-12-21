@@ -13,8 +13,8 @@ import {
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
-import { SELF_FILL_FINAL_ERRORS, initialState, marketIdsToRead, marketListed, openPreview, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type KeySet, type MarketView, type ScanEntry, type State, type Status } from "./state";
-import { mount, type FaucetView } from "./view";
+import { SELF_FILL_FINAL_ERRORS, offerSealV1, showRecoverV1, initialState, marketIdsToRead, marketListed, openPreview, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type KeySet, type MarketView, type ScanEntry, type State, type Status } from "./state";
+import { mount, type FaucetView, type KeyringView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
 import { friendlyError, priceErrorCodes, priceUnavailableCodes } from "../../src/zk/page/errors";
 import { createSocialApi, createViewKeyPublisher, initialSocial, parseShareTarget, reduceSocial, type ReceivedShare, type SocialEvent, type SocialState } from "../../src/zk/page/social";
@@ -31,7 +31,7 @@ import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../
 import {
   keyringPda, decodeKeyring, initKeyringIx, checkPasskeySite, RINGSIDE_PASSKEY_RP_ID, startSetup, enrollPasskey, confirmRecoveryCode, finishSetup, wipeSetup, unlockOrder,
   unlockWithPasskey, unlockWithRecoveryCode, lock, recordUse, passkeyEnvelopeId, findKeySet, legacySeed, openShareAny,
-  addPasskey, startNewRecoveryCode, confirmNewRecoveryCode, newRecoveryEnvelope, checkRemoval, dropPrevious, readLastUse,
+  addPasskey, startNewRecoveryCode, confirmNewRecoveryCode, newRecoveryEnvelope, checkRemoval, dropPrevious, sealV1Seed, readLastUse,
   addWalletWayIn, unlockWithWallet, canGoPasskeyOnly, isSiwsDomain, type SignMessage,
   putKeyringEnvelopeIx, removeKeyringEnvelopeIx, setKeyringSecretsIx, ENVELOPE_KIND_BYTE, UNLOCK_ERROR_COPY, type NewCodeDraft, type EnvelopeKind, PasskeyError, SetupError, UnlockError, SETUP_ERROR_COPY, MEMO_KEY_V1,
   type KeyringAccount, type SetupDraft, type SetupResult, type Unlocked, type MemoKeyVersion, type StorageLike, type MemoKey, type ZkKeys,
@@ -121,8 +121,16 @@ const keysOf = (account: string | PublicKey): ZkKeys => keySets[keyFor.get(typeo
 let keysV1: ZkKeys | null = null;
 let v1Index = -1;
 const v1Entry = (k: ZkKeys) => ({ keys: k, memo: { memoKey: k.memoKey, keyVersion: MEMO_KEY_V1 } as MemoKey });
-/** Forgets the recovered v1 set (a new sign-in or unlock starts without it). */
-const dropV1 = () => { if (v1Index >= 0) keySets = keySets.filter((_, i) => i !== v1Index); keysV1 = null; v1Index = -1; };
+/** The v1 seed, memory only, held from a recovery until it is sealed into the keyring (M-1), the offer is declined or the wallet goes. */
+let v1Seed: Uint8Array | null = null;
+const wipeV1Seed = () => { v1Seed?.fill(0); v1Seed = null; };
+// M-1: the one-time offer to seal the recovered v1 seed into the keyring.
+let sealV1Busy = false;
+let sealV1Error: string | null = null;
+let sealV1Declined = false;
+let sealV1Notice: string | null = null;
+/** Forgets the recovered v1 set (a new sign-in or unlock starts without it). Which set opened each account is matched again on the next scan. */
+const dropV1 = () => { if (v1Index >= 0) keySets = keySets.filter((_, i) => i !== v1Index); keysV1 = null; v1Index = -1; keyFor.clear(); wipeV1Seed(); };
 // Migration only: the legacy seed of this wallet's sign-in, held in memory from a wallet sign-in until it is sealed into a keyring or the wallet disconnects.
 let legacy: Uint8Array | null = null;
 const dropLegacy = () => { legacy?.fill(0); legacy = null; };
@@ -153,7 +161,7 @@ let newCodeEnvelope: Uint8Array | null = null;
 const mdispatch = (e: ManageEvent) => { manage = reduceManage(manage, e); paint(); };
 /** Positions this wallet still has on the key from wallet sign-in (any status: a closed one still needs it to settle). */
 const oldKeyCount = () => state.positions.filter((p) => p.oldKey).length;
-function keyringView(): { panel: KeyringPanel; code: string | null; manage: { panel: ManagePanel; ways: WayIn[]; canDropOld: boolean; canAddWallet: boolean; passkeyOnly: boolean; code: string | null } | null } {
+function keyringView(): KeyringView {
   const showing = keyringPanel.mode === "setup" && keyringPanel.setup.step === "show-code";
   const open = keyringPanel.mode === "unlocked" || (keyringPanel.mode === "setup" && keyringPanel.setup.step === "done");
   const used = storage();
@@ -165,7 +173,14 @@ function keyringView(): { panel: KeyringPanel; code: string | null; manage: { pa
     passkeyOnly: canGoPasskeyOnly(keyringData.envelopes),
     code: manage.view === "new-code" && manage.step === "show" && newCode ? newCode.code : null,
   } : null;
-  return { panel: keyringPanel, code: showing && setupDraft ? setupDraft.recovery.code : null, manage: m };
+  const offer = !!v1Seed && offerSealV1({
+    keyringOpen: open && !!unlocked && !!keyringData && !!external, v1Recovered: !!keysV1 && state.v1, slotTaken: !!unlocked?.payload.prev,
+    slotStillUsed: oldKeyCount(), declined: sealV1Declined,
+  });
+  return {
+    panel: keyringPanel, code: showing && setupDraft ? setupDraft.recovery.code : null, manage: m,
+    sealV1: offer ? { busy: sealV1Busy, error: sealV1Error } : null, sealV1Notice: open ? sealV1Notice : null,
+  };
 }
 
 let connection: Connection | null = null;
@@ -777,7 +792,8 @@ async function signIn() {
  * recover button: sign-in never signs it. The v1 text has no domain, so any site that gets this signature gets the v1 position keys.
  */
 async function recoverV1() {
-  if (!external || !programId || !keys || state.step !== "ready" || state.v1 || state.busy) return;
+  // M-1: only while the scan shows accounts no key held opens (the card's own rule), so the v1 text is never asked for without a reason.
+  if (!external || !programId || !keys || !showRecoverV1(state) || state.busy) return;
   if (!siteDomain.ok) { dispatch({ type: "error", message: RINGSIDE_DOMAIN_ERROR }); return; } // the older text names no site, so never off the pinned one
   dispatch({ type: "busy", label: "Recovering earlier positions" });
   try {
@@ -787,6 +803,8 @@ async function recoverV1() {
     const [{ signature: again }] = await f.signMessage({ account: external.account, message });
     if (!sameSignature(signature as Uint8Array, again as Uint8Array)) throw new Error(COPY.unstableWallet);
     keysV1 = await deriveKeys(signature as Uint8Array); // memory only, like the v2 keys
+    // With a keyring open, the seed is kept (memory only) so the page can offer once to seal it into the keyring (M-1).
+    if (unlocked) { wipeV1Seed(); v1Seed = legacySeed(signature as Uint8Array); sealV1Error = null; }
     keySets = [...keySets, v1Entry(keysV1)];
     v1Index = keySets.length - 1;
     dispatch({ type: "v1-keys" });
@@ -872,7 +890,7 @@ async function setupSave() {
     } catch (e) {
       if (!(await setupLanded(r))) throw e;
     }
-    keySets = [...r.keySets]; keysV1 = null; v1Index = -1;
+    keySets = [...r.keySets]; keysV1 = null; v1Index = -1; wipeV1Seed();
     keys = r.keys;
     memoVersion = r.memo.keyVersion;
     keyFor.clear(); commitmentOk.clear(); viewKeys.reset(); sdispatch({ type: "viewing", status: "unknown", error: null }); // the view key is now the new key's: publish it again
@@ -997,6 +1015,7 @@ async function manageDropOld() {
     await send(await setKeyringSecretsIx(chainSetup().program, { owner: external!.owner, expectedVersion: out.expectedVersion, secrets: out.secrets }));
     unlocked!.payload.prev?.secret.fill(0);
     unlocked!.payload = out.payload;
+    unlocked!.secretsSeen = out.secrets;
     // Keep a recovered v1 set; the indices move, so every position is matched again on the next scan.
     keySets = keysV1 ? [keySets[0], v1Entry(keysV1)] : keySets.slice(0, 1);
     v1Index = keysV1 ? 1 : -1;
@@ -1004,6 +1023,31 @@ async function manageDropOld() {
     keyringData = (await readKeyring()) ?? keyringData;
     mdispatch({ type: "done", notice: MANAGE_COPY.droppedOld });
   } catch (e) { mdispatch({ type: "failed", message: keyMsg(e) }); }
+}
+
+/**
+ * M-1: seals the recovered v1 seed into the keyring's previous-key slot (only from the offer's button). One transaction, no message signature.
+ * Afterwards a passkey or recovery-code unlock opens the v1 positions, so the v1 text is never asked for again while they are open.
+ */
+async function doSealV1() {
+  if (!unlocked || !keyringData || !external || !programId || !v1Seed || !keysV1 || sealV1Busy) return;
+  sealV1Busy = true; sealV1Error = null; paint();
+  try {
+    keyringData = (await readKeyring()) ?? keyringData;
+    const out = sealV1Seed(kctx(), keyringData!, unlocked, v1Seed, oldKeyCount());
+    await send(await setKeyringSecretsIx(chainSetup().program, { owner: external.owner, expectedVersion: out.expectedVersion, secrets: out.secrets }));
+    unlocked.payload.prev?.secret.fill(0);
+    unlocked.payload = out.payload;
+    unlocked.secretsSeen = out.secrets;
+    // The v1 set is now the keyring's previous set: positions it opens count as the keyring's older key from here on.
+    unlocked.keySets = [unlocked.keySets[0], v1Entry(keysV1)];
+    keySets = [...unlocked.keySets]; keysV1 = null; v1Index = -1; wipeV1Seed();
+    keyFor.clear(); commitmentOk.clear();
+    keyringData = (await readKeyring()) ?? keyringData;
+    sealV1Notice = COPY.sealV1Done;
+  } catch (e) { sealV1Error = keyMsg(e); }
+  sealV1Busy = false; paint();
+  void poll();
 }
 
 function manageCancel() {
@@ -1015,7 +1059,7 @@ function manageCancel() {
 async function useUnlocked(u: Unlocked) {
   // The keyring may also carry the key of positions opened before (a move from wallet sign-in, or a change of key): scan uses every set.
   unlocked = u;
-  keySets = [...u.keySets]; keysV1 = null; v1Index = -1;
+  keySets = [...u.keySets]; keysV1 = null; v1Index = -1; wipeV1Seed(); sealV1Notice = null;
   keyFor.clear(); commitmentOk.clear(); viewKeys.reset(); sdispatch({ type: "viewing", status: "unknown", error: null });
   keys = u.keySets[0].keys;
   memoVersion = u.keySets[0].memo.keyVersion;
@@ -1070,7 +1114,7 @@ function disconnect() {
   if (unlocked) lock(unlocked);
   if (setupDraft) wipeSetup(setupDraft);
   unlocked = null; setupDraft = null; setupResult = null; keyringData = null; memoVersion = MEMO_KEY_V1; keyringPanel = initialKeyringPanel;
-  dropLegacy(); keySets = []; keysV1 = null; v1Index = -1; keyFor.clear(); wipeNewCode(); manage = initialManage;
+  dropLegacy(); keySets = []; keysV1 = null; v1Index = -1; wipeV1Seed(); sealV1Declined = false; sealV1Notice = null; sealV1Error = null; keyFor.clear(); wipeNewCode(); manage = initialManage;
   external = null; keys = null; program = null; connection = null; walletLabel = ""; viewKeys.reset();
   commitmentOk.clear(); fileCache.clear(); tried.clear();
   socialApi.signOut(); social = reduceSocial(social, { type: "reset" });
@@ -1110,6 +1154,8 @@ const handlers = {
     manageRemove: () => void manageRemove(),
     manageCancel: () => manageCancel(),
     manageDropOld: () => void manageDropOld(),
+    sealV1: () => void doSealV1(),
+    skipSealV1: () => { sealV1Declined = true; wipeV1Seed(); paint(); },
   },
   form: (patch: Partial<State["form"]>) => dispatch({ type: "form", patch }),
   open: () => void doOpen(),

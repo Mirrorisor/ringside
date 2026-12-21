@@ -21,7 +21,7 @@
  */
 import {
   passkeyPrfInput, passkeyEnvelopeId, deriveKek, sealEnvelope, sealSecrets, unlock, parseEnvelope, hasEnoughWaysIn, waysIn,
-  keysFromPayload, rotatePayload, newRoot, newRecoveryCode, parseRecoveryCode, MAX_ENVELOPES,
+  keysFromPayload, rotatePayload, migrationPayload, newRoot, newRecoveryCode, parseRecoveryCode, MAX_ENVELOPES,
   type EnvelopeKind, type KeyringContext, type KeyringPayload,
 } from "./keyring.js";
 import { createPasskey, getPasskeyPrf, iosWithPrfBug, type CredentialsLike } from "./passkey.js";
@@ -36,7 +36,7 @@ export interface KeyringData { version: bigint; salt: Uint8Array; secrets: Uint8
 
 export type UnlockErrorCode =
   | "not-in-keyring" | "wrong-code" | "code-length" | "code-character" | "code-checksum" | "damaged"
-  | "keyring-full" | "would-lock-out" | "not-found" | "has-previous"
+  | "keyring-full" | "would-lock-out" | "not-found" | "has-previous" | "slot-in-use" | "keyring-changed"
   | "wallet-none" | "wallet-wrong" | "wallet-unstable" | "wallet-bad-signature" | "wallet-site";
 
 export const UNLOCK_ERROR_COPY: Record<UnlockErrorCode, string> = {
@@ -50,6 +50,8 @@ export const UNLOCK_ERROR_COPY: Record<UnlockErrorCode, string> = {
   "would-lock-out": "Removing this would leave you without a recovery code and one other way in, so it isn't allowed.",
   "not-found": "That way in isn't in this wallet's keyring any more.",
   "has-previous": "Close the positions opened with your previous key before changing your key again.",
+  "slot-in-use": "Your keyring already carries the key of positions that are still open. Close those first, then save the older key.",
+  "keyring-changed": "This wallet's keyring was changed elsewhere since you unlocked it. Unlock again, then try once more.",
   "wallet-none": "This wallet's keyring has no wallet-signature way in. Use your passkey or your recovery code.",
   "wallet-wrong": "That signature doesn't open this keyring. If the site's address changed, use your passkey or your recovery code.",
   "wallet-unstable": "Your wallet gives a different signature each time, so it can't be a way in. Your passkey and recovery code still work.",
@@ -73,6 +75,11 @@ export interface Unlocked {
   id: Uint8Array;
   /** Keys for new positions first, then the keys of positions opened before (v1 keys after migration, the old root after a change of key). */
   keySets: { keys: ZkKeys; memo: MemoKey }[];
+  /**
+   * The sealed secrets this payload was opened from (or last written as). A write of new secrets is refused unless the keyring still holds
+   * these: the on-chain version check alone would pass on a fresh read even after another device re-sealed the keyring (rekey, new key).
+   */
+  secretsSeen: Uint8Array;
 }
 
 function opened(ctx: KeyringContext, k: KeyringData, kind: EnvelopeKind, kek: Uint8Array, rawId?: Uint8Array): Unlocked | null {
@@ -83,7 +90,7 @@ function opened(ctx: KeyringContext, k: KeyringData, kind: EnvelopeKind, kek: Ui
   if (previous && r.payload.prev) {
     keySets.push({ keys: previous, memo: { memoKey: previous.memoKey, keyVersion: r.payload.prev.kind === "v1-seed" ? MEMO_KEY_V1 : MEMO_KEY_V2 } });
   }
-  return { payload: r.payload, keyringKey: r.keyringKey, kind, id: parseEnvelope(k.envelopes[r.index])!.id, keySets };
+  return { payload: r.payload, keyringKey: r.keyringKey, kind, id: parseEnvelope(k.envelopes[r.index])!.id, keySets, secretsSeen: k.secrets.slice() };
 }
 
 /** Which ways in to offer, in the plan's order. Kinds with no envelope are left out. */
@@ -269,6 +276,7 @@ export const ENVELOPE_KIND_BYTE: Record<EnvelopeKind, number> = { passkey: 1, re
  */
 export function changeKey(ctx: KeyringContext, k: KeyringData, u: Unlocked): { expectedVersion: bigint; secrets: Uint8Array; payload: KeyringPayload } {
   if (u.payload.prev) throw new UnlockError("has-previous");
+  unchangedSince(k, u);
   const payload = rotatePayload(u.payload, newRoot());
   return { expectedVersion: k.version, secrets: sealSecrets(ctx, u.keyringKey, payload), payload };
 }
@@ -283,8 +291,28 @@ export function dropPrevious(
 ): { expectedVersion: bigint; secrets: Uint8Array; payload: KeyringPayload } {
   if (!u.payload.prev) throw new Error("this keyring carries no previous key");
   if (openWithPrevious !== 0) throw new Error("close the positions opened with the previous key first");
+  unchangedSince(k, u);
   const payload: KeyringPayload = { root: u.payload.root, prev: null };
   return { expectedVersion: k.version, secrets: sealSecrets(ctx, u.keyringKey, payload), payload };
+}
+
+/**
+ * Seals the v1 seed (the hash of the wallet's signature over the v1 unlock text, from the page's recover button) as the keyring's previous
+ * secret, so a passkey or recovery-code unlock opens the positions made with v1 keys and the v1 text never has to be signed again. Only
+ * into an empty slot, or one whose previous key no position uses any more (`openWithPrevious` 0). Bytes for setKeyringSecretsIx.
+ */
+export function sealV1Seed(
+  ctx: KeyringContext, k: KeyringData, u: Unlocked, seed: Uint8Array, openWithPrevious: number,
+): { expectedVersion: bigint; secrets: Uint8Array; payload: KeyringPayload } {
+  if (u.payload.prev && openWithPrevious !== 0) throw new UnlockError("slot-in-use");
+  unchangedSince(k, u);
+  const payload = migrationPayload(u.payload.root, seed.slice());
+  return { expectedVersion: k.version, secrets: sealSecrets(ctx, u.keyringKey, payload), payload };
+}
+
+/** Refuses a secrets write when the keyring no longer holds the secrets `u` was opened from (L-1). */
+function unchangedSince(k: KeyringData, u: Unlocked): void {
+  if (!sameBytes(k.secrets, u.secretsSeen)) throw new UnlockError("keyring-changed");
 }
 
 /**

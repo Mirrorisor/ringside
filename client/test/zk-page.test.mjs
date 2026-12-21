@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import {
   initialState, reduce, randomAccountId, sameSignature, openPreview, positionView, rangeBar, graceSecondsLeft, lateClaim, SLOT_SECS,
   selfFillDue, selfFillTargets, selfFillOffer, isLateOpen, claimRows, SELF_FILL_AFTER_SLOTS, STUCK_OPEN_SLOTS, SELF_FILL_FINAL_ERRORS,
+  showRecoverV1, offerSealV1,
 } from "../dist/zk/page/state.js";
 import { COPY, REQUIRED_STATEMENTS, statusLabel, graceText, shortAddr, fmtUsdc } from "../dist/zk/page/copy.js";
 
@@ -1025,6 +1026,15 @@ test("OC-03: every action on a position uses the key set that decrypted it; a ne
   assert.ok(scan.includes("findKeySet(keySets,") && scan.includes("keyFor.set(k, found.index)"), "the set that decrypted the memo and matched the commitment");
   assert.match(scan, /keySet: idx === v1Index \? "v1" : "v2"/);
   // v1 joins the key sets only from the recover button, after the current set.
+  // v1 enters the key sets in exactly three places: the recover button's own function, the drop of the keyring's old key (which keeps an
+  // already recovered set) and the seal into the keyring (which moves the recovered set into the keyring's slot).
+  const v1Sites = [...main.matchAll(/v1Entry\(keysV1\)/g)].map((m) => m.index);
+  assert.equal(v1Sites.length, 3);
+  for (const [i, name] of [[0, "recoverV1"], [1, "manageDropOld"], [2, "doSealV1"]]) {
+    const b = fn(name), at = main.indexOf(b);
+    assert.ok(at <= v1Sites[i] && v1Sites[i] < at + b.length, `v1Entry inside ${name}`);
+  }
+  assert.ok(fn("manageDropOld").includes("keysV1 ? [keySets[0], v1Entry(keysV1)]"), "drop keeps only an already recovered set");
   const rec = fn("recoverV1");
   assert.ok(rec.indexOf("keySets = [...keySets, v1Entry(keysV1)]") > rec.indexOf("keysV1 = await deriveKeys(") && rec.includes("v1Index = keySets.length - 1"));
   // close and reclaim need no secret: they do not touch either key set.
@@ -1035,7 +1045,7 @@ test("OC-03: the recover button has its own label and the warning, and appears o
   assert.equal(COPY.recoverV1Button, "Recover positions opened before 16 Dec");
   assert.equal(COPY.recoverV1Warning, "Only do this on app.ringsideperps.com");
   const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
-  assert.match(view, /if \(s\.step === "ready" && !s\.v1\) out\.push\(.*COPY\.recoverV1Title.*COPY\.recoverV1Warning.*COPY\.recoverV1Body[\s\S]*?COPY\.recoverV1Button/);
+  assert.match(view, /if \(showRecoverV1\(s\)\) out\.push\(.*COPY\.recoverV1Title.*COPY\.recoverV1Warning.*COPY\.recoverV1Body[\s\S]*?COPY\.recoverV1Button/);
   // The ordinary sign-in copy does not mention the old text, and the sign-in button is a different handler.
   assert.match(view, /onclick: hd\.signIn,/);
 });
@@ -1124,4 +1134,56 @@ test("an ordinary close requested in the same second as the fill is not labelled
   assert.equal(openOutcomeInLogs([ev(1, PublicKey.unique())], acct), null, "another account's event");
   assert.equal(openOutcomeInLogs(["Program data: AAAA", "Program log: x"], acct), null);
   assert.equal(openOutcomeInLogs(null, acct), null);
+});
+
+// ---- M-1: the v1 recover card only for accounts no key opens; one offer to keep v1 in the keyring ------------------------------------
+test("M-1: a new keyring user (every account opens, or none yet) sees no recover card", () => {
+  assert.equal(showRecoverV1(ready([])), false, "no accounts at all");
+  assert.equal(showRecoverV1(ready([{ chain: chain(), memo: memo() }])), false, "every account opened with the keys held");
+  // Before the scan, or while busy scanning, nothing is shown either.
+  let s = reduce(initialState({ ok: true }), { type: "connected", address: "Trader1" });
+  s = reduce(s, { type: "keys-ready" });
+  assert.equal(showRecoverV1(s), false);
+});
+
+test("M-1: a wallet with an account no key opens sees the card, until v1 is recovered", () => {
+  const s = ready([{ chain: chain(), memo: memo() }, { chain: chain({ account: "OldOne", accountId: 2n }), memo: null }]);
+  assert.deepEqual(s.notYours, ["OldOne"]);
+  assert.equal(showRecoverV1(s), true);
+  assert.equal(showRecoverV1(reduce(s, { type: "v1-keys" })), false, "recovered: no second ask");
+  // A later scan where that account opens (v1 now carried, for example by the keyring) hides it for good.
+  assert.equal(showRecoverV1(reduce(s, { type: "scanned", entries: [{ chain: chain({ account: "OldOne", accountId: 2n }), memo: memo(), oldKey: true }] })), false);
+});
+
+test("M-1: the card and recoverV1 use the same rule, so the v1 text is never signed without an unopened account", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  const fn = (name) => { const a = main.indexOf(`async function ${name}(`); assert.ok(a >= 0, name); return main.slice(a, main.indexOf("\n}\n", a)); };
+  const rec = fn("recoverV1");
+  assert.ok(rec.indexOf("!showRecoverV1(state)") > 0 && rec.indexOf("!showRecoverV1(state)") < rec.indexOf("signMessage"), "refused before any signature");
+  assert.ok(rec.indexOf("!siteDomain.ok") > 0 && rec.indexOf("!siteDomain.ok") < rec.indexOf("signMessage"), "the origin refusal stays");
+  assert.match(view, /if \(showRecoverV1\(s\)\) out\.push\(/);
+});
+
+test("M-1: the seal offer shows once, only with a keyring open, v1 recovered and a free (or unused) slot", () => {
+  const base = { keyringOpen: true, v1Recovered: true, slotTaken: false, slotStillUsed: 0, declined: false };
+  assert.equal(offerSealV1(base), true);
+  assert.equal(offerSealV1({ ...base, keyringOpen: false }), false, "wallet sign-in users have no keyring to seal into");
+  assert.equal(offerSealV1({ ...base, v1Recovered: false }), false);
+  assert.equal(offerSealV1({ ...base, declined: true }), false, "declined: not offered again");
+  assert.equal(offerSealV1({ ...base, slotTaken: true, slotStillUsed: 0 }), true, "the old key no position uses can be replaced");
+  assert.equal(offerSealV1({ ...base, slotTaken: true, slotStillUsed: 2 }), false, "never over a key open positions still need");
+});
+
+test("M-1: sealing signs no message: one setKeyringSecrets transaction, and the seed is wiped afterwards or when declined", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const fn = (name) => { const a = main.indexOf(`async function ${name}(`); assert.ok(a >= 0, name); return main.slice(a, main.indexOf("\n}\n", a)); };
+  const seal = fn("doSealV1");
+  assert.ok(!seal.includes("signMessage") && !seal.includes("signInMessageV1"));
+  assert.ok(seal.includes("sealV1Seed(kctx(), keyringData!, unlocked, v1Seed, oldKeyCount())") && seal.includes("setKeyringSecretsIx("));
+  assert.ok(seal.includes("unlocked.secretsSeen = out.secrets") && seal.includes("wipeV1Seed()"));
+  assert.match(main, /skipSealV1: \(\) => \{ sealV1Declined = true; wipeV1Seed\(\); paint\(\); \}/);
+  // The seed is kept only when a keyring is open, and only from the recover button's own signature.
+  assert.equal([...main.matchAll(/v1Seed = legacySeed\(/g)].length, 1);
+  assert.ok(fn("recoverV1").includes("if (unlocked) { wipeV1Seed(); v1Seed = legacySeed(signature as Uint8Array);"));
 });

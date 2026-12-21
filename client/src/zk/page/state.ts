@@ -227,6 +227,21 @@ export function positionsByMarket(s: State): { marketId: number; coin: string; p
 /** True once the market list is there (from the service, or the build's fallback). Before that the page has no market to read and Sign in waits. */
 export const marketsLoaded = (s: Pick<State, "markets">): boolean => s.markets.length > 0;
 
+/**
+ * M-1: the "Recover positions opened before 16 Dec" card shows only when the scan found accounts of this wallet that no key it holds opens
+ * (`notYours`), and v1 is not recovered yet. A wallet whose every account opens (a new keyring user, or one whose keyring carries the v1
+ * key) never sees it, so the page does not ask for the v1 text, which names no site, without a reason.
+ */
+export const showRecoverV1 = (s: Pick<State, "step" | "v1" | "notYours">): boolean => s.step === "ready" && !s.v1 && s.notYours.length > 0;
+
+/**
+ * M-1: after a keyring user recovers v1 in this tab, the page offers once to seal the v1 seed into the keyring's previous-key slot. Only
+ * when the slot is empty or no position uses its key any more (so nothing still open loses its key), and not after the user declined.
+ */
+export function offerSealV1(o: { keyringOpen: boolean; v1Recovered: boolean; slotTaken: boolean; slotStillUsed: number; declined: boolean }): boolean {
+  return o.keyringOpen && o.v1Recovered && !o.declined && (!o.slotTaken || o.slotStillUsed === 0);
+}
+
 /** The market ids to read, the selected one last. Empty while there is no list: the page must not read a market it has not been told about (id 0). */
 export function marketIdsToRead(s: Pick<State, "markets" | "marketId">): number[] {
   if (!s.markets.length) return [];
