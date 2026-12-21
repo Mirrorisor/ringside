@@ -92,7 +92,7 @@ if (process.env.INDEXER_PAID_READS === "1") {
   if (process.env.INDEXER_CLUSTER && process.env.INDEXER_CLUSTER !== "devnet") throw new Error("Paid agent reads are devnet only until the outside audit.");
   const storeProblem = storeChoiceProblem("INDEXER", process.env.INDEXER_REDIS_URL, process.env.INDEXER_SINGLE_INSTANCE);
   if (storeProblem) throw new Error(storeProblem);
-  if (!process.env.INDEXER_REDIS_URL) lockStateFile(`${dbPath}.paid-claims.json`);
+  const claimsLock = process.env.INDEXER_REDIS_URL ? undefined : lockStateFile(`${dbPath}.paid-claims.json`);
   paidReads = new PaidReads({
     cluster: "devnet",
     price: BigInt(process.env.INDEXER_READ_PRICE ?? DEVNET_READ_PRICE.toString()),
@@ -103,7 +103,7 @@ if (process.env.INDEXER_PAID_READS === "1") {
     quoteTtlSeconds: intEnv("INDEXER_QUOTE_TTL_SECS", 120),
     publicUrl: process.env.INDEXER_PUBLIC_URL!,
   }, new HttpSettler(process.env.INDEXER_FACILITATOR_URL!, process.env.INDEXER_FACILITATOR_TOKEN!), {
-    store: process.env.INDEXER_REDIS_URL ? new RedisPending(new RespClient(process.env.INDEXER_REDIS_URL), "ringside:indexer-paid:") : new FilePending(`${dbPath}.paid-claims.json`),
+    store: process.env.INDEXER_REDIS_URL ? new RedisPending(new RespClient(process.env.INDEXER_REDIS_URL), "ringside:indexer-paid:") : new FilePending(`${dbPath}.paid-claims.json`, claimsLock),
   });
   if (!process.env.INDEXER_REDIS_URL) console.warn("[indexer] INDEXER_SINGLE_INSTANCE=1 and no INDEXER_REDIS_URL: paid-read claims are kept in a file beside the database (they survive a restart), but the file store is safe for one process only: two indexer processes on one file can each serve a paid read for one payment. Run one process, or set INDEXER_REDIS_URL (devnet only).");
 }

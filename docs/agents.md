@@ -115,10 +115,11 @@ The facilitator prints this rule at startup and then checks the node before it l
 
 The startup check is an early warning, not the only guard (P-H1). Every drop proof re-checks the node itself: `getIdentity` must still equal the
 identity pinned at startup (read before the second status read and again at the end; a change answers `unconfirmed` and raises an alert), the
-node's oldest slot must reach the send slot on both status reads, and the node must hold every block of the landing window. The last is read as
-`getBlocks(send slot, a slot at or past the block at the last valid height)` plus `getBlock` of the first and last block: the block before the first
-must lie before the send slot, the last block must be at or past the last valid height, and the number of blocks listed must equal the span of
-their block heights (skipped slots are not holes). Any gap, or any failed read, leaves the payment `unconfirmed` and the nonce held.
+node's oldest slot must reach the send slot on both status reads, and the node must serve every block of the landing window. That is read
+directly: `getBlocks` lists the window (send slot to the block at the last valid height plus the 150-block margin; one listing more than 4,096
+blocks is not trusted), then every listed block is fetched with `getBlock(..., signatures)`, eight at a time, and searched for the signature
+(found: the payment landed). A listed block that fails to fetch or has no signature list, a parent or height that does not follow the previous block,
+or a last block short of the margin leaves the payment `unconfirmed` and the nonce held. The last status read comes after this scan.
 **Mainnet needs an operator-run node.** A provider endpoint can fail over between the reads of one proof, which no client-side check can fully see.
 
 **Stores.** The facilitator, the credit issuer and the indexer's paid reads need `FACILITATOR_REDIS_URL`, `ISSUER_REDIS_URL` or
@@ -126,20 +127,28 @@ their block heights (skipped slots are not holes). Any gap, or any failed read, 
 `ISSUER_SINGLE_INSTANCE=1` or `INDEXER_SINGLE_INSTANCE=1`, and then keeps its state in files for exactly one process. In that mode the
 facilitator also keeps burned nonces in a file beside `FACILITATOR_STATE_FILE`, so a restart does not forget them, and the issuer and the
 indexer take a lock file that refuses a second process on the same state (the facilitator's fee budget file already did).
-The lock (`<state file>.lock`, created exclusively) holds the host id, boot id, PID and a heartbeat that the holder refreshes every few
-seconds. A lock is stale when its heartbeat is older than 15 s (`RINGSIDE_LOCK_STALE_SECONDS`), whatever its PID is, so a container restart
-that reuses PID 1 is not refused; a stale takeover is serialized so two starters cannot both win; and a fresh lock from another host
-refuses the start (two hosts must not share one state directory). The lock is released on exit, SIGTERM and SIGINT. After a `kill -9` or an
-OOM kill the next start waits for the lock to go stale (up to 15 s). File stores need local, non-shared storage.
+The lock (`<state file>.lock`, created exclusively) holds the host id, boot id, PID and an instance nonce. The holder keeps its heartbeat by
+touching the lock file's mtime every few seconds; it never rewrites the file. A lock is stale when its mtime is older than 15 s
+(`RINGSIDE_LOCK_STALE_SECONDS`), whatever its PID is, so a container restart that reuses PID 1 is not refused. A stale takeover is serialized by an exclusive
+takeover file (a dead starter's leftover is cleared by exactly one starter), and a fresh lock from another host refuses the start (two hosts must not
+share one state directory). The lock is released on exit, SIGTERM and SIGINT. After a `kill -9` or an OOM kill the next start waits for the lock to go
+stale (up to 15 s). The facilitator takes the lock before it reads any state, and every write to the spent file, the pending file, the fee budget and the
+attempt log first checks that the lock still names this process (host id, boot id, PID, nonce): a holder that was paused past the stale time (SIGSTOP, a VM
+pause) and resumed writes nothing and exits. A pause between that check and the write itself (microseconds) is not covered. File stores need local,
+non-shared storage, and clocks within a few seconds of each other if the state directory is shared at all (it should not be).
 
 **Unpaid-attempt cap.** The issuer's per-address cap on unpaid attempts (20 per 10 minutes) is counted in the same store: Redis when
 `ISSUER_REDIS_URL` is set, else `unpaid.json` beside the keys. Addresses are stored only as keyed hashes. The table tracks up to
-`MAX_TRACKED` (10,000) addresses; when it is full, an address not yet tracked is counted under its own IPv6 /48 (IPv4 /24) bucket,
-with five times the per-address cap, so a flood from one prefix fills only that prefix's bucket and clients in other prefixes are still served
-(P-M1). Only addresses with no live attempt are evicted, oldest first, so filling the table does not reset an address that is already capped.
-The prefix buckets are bounded too (4 x `MAX_TRACKED`); past that a new prefix is refused. Redis keeps an index of live buckets (a sorted set), so
-a reserve is O(log n) with no `SCAN`; `unpaid.json` is an append-only log (one line per attempt, replayed at start, rewritten when it has
-doubled), so an attempt costs one small append (P-M2).
+`MAX_TRACKED` (10,000) addresses. When it is full, an attempt from an address that is not tracked yet is counted under its IPv6 /48 (IPv4 /24)
+bucket (cap 5 x) and under the /32 (IPv4 /16) bucket around it (cap 25 x), each bucket table bounded at 4 x `MAX_TRACKED`, so a flood from one prefix, or from
+one large allocation, fills only its own buckets and cannot take the whole prefix table. Only when both tables are full does a large last-resort bucket
+(250 x) count. An attempt counted under an overflow bucket also counts against the address's own cap (a shadow entry in its own bucket, kept
+while there is room for twice `MAX_TRACKED` addresses), so the address keeps its count when the table has room again. Only addresses and buckets with no live
+attempt are evicted, oldest first, so filling the table does not reset a count that is live. Redis keeps an index sorted set per table (a reserve is O(log n),
+no `SCAN`); `unpaid.json` is an append-only log (one line per attempt, replayed at start, rewritten when it has doubled). The Redis script needs one Redis
+node: its keys are in different hash slots, so **Redis Cluster is not supported**. `RedisPending` (claims, pending payments) keeps an index of keys by
+expiry, so the facilitator's sweep and the indexer need no `SCAN` (it reads the records in batches). A sweep still reads every record kept for the nonce's
+7 days, resolved ones included, in batches; an index of open records only would remove that.
 
 ## 6. Credits
 

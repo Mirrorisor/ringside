@@ -38,7 +38,7 @@ function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, block
   // A tiny chain: one block per slot, block height = slot - 400 - (skipped slots below it). "skipped" slots never had a
   // block (normal); "holes" are blocks the chain has but this node's ledger lacks (a gap after a restart from a snapshot).
   let identity = "NodeA", identityThrows = false, blocksThrows = false;
-  const skipped = new Set(), holes = new Set();
+  const skipped = new Set(), holes = new Set(), unfetchable = new Set(), emptyData = new Set(), blockSigs = new Map();
   const heightOf = (slot) => { let h = slot - 400n; for (const k of skipped) if (k < slot) h--; return h; };
   const finalizedSlot = () => finalizedHeight + 400n + BigInt(skipped.size);
   const present = (slot) => slot <= finalizedSlot() && !skipped.has(slot) && !holes.has(slot) && slot >= (typeof minLedger === "function" ? minLedger() : minLedger);
@@ -73,8 +73,14 @@ function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, block
       if (!present(slot)) throw new Error("Block not available for slot " + slot);
       let parent = slot - 1n;
       while (parent >= 0n && skipped.has(parent)) parent--;
-      return { blockHeight: heightOf(slot), parentSlot: parent };
+      if (unfetchable.has(slot)) throw new Error("Slot " + slot + " was skipped, or missing in long-term storage");
+      // A block the node lists but whose transaction data is not there: no signatures field at all.
+      if (emptyData.has(slot)) return { blockHeight: heightOf(slot), parentSlot: parent };
+      return { blockHeight: heightOf(slot), parentSlot: parent, signatures: blockSigs.get(slot) ?? [] };
     } }),
+    setUnfetchable: (xs) => { unfetchable.clear(); xs.forEach((x) => unfetchable.add(x)); },
+    setEmptyData: (xs) => { emptyData.clear(); xs.forEach((x) => emptyData.add(x)); },
+    setBlockSigs: (slot, sigs) => { blockSigs.set(slot, sigs); },
     setSkipped: (xs) => { skipped.clear(); xs.forEach((x) => skipped.add(x)); },
     setHoles: (xs) => { holes.clear(); xs.forEach((x) => holes.add(x)); },
     setBlocksThrows: (v) => { blocksThrows = v; },
@@ -799,4 +805,58 @@ test("P-H1: the node's identity is checked against the one pinned at startup in 
   assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
   s.rpc.getIdentity = real;
   assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "transaction_dropped", "the pinned node is back: the proof holds");
+});
+
+// --- fix round 1: the proof reads every block of the window ---
+
+test("P-H1-M: a block that is listed but cannot be fetched, or has no transaction data, answers unconfirmed", async () => {
+  const s = await setup({ status: null });
+  const w = await unconfirmed(s);
+  s.rpc.setFinalizedHeight(1_301n);
+  for (const slot of [900n, 501n, 1_549n]) {
+    s.rpc.setUnfetchable([slot]);
+    assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed", "unfetchable " + slot);
+    s.rpc.setUnfetchable([]);
+    s.rpc.setEmptyData([slot]);
+    assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed", "no data " + slot);
+    s.rpc.setEmptyData([]);
+  }
+  s.rpc.setUnfetchable([900n]);
+  assert.deepEqual(await s.f.sweep(), { checked: 1, resolved: 0 });
+  const other = await s.build([s.ixs.limit(), s.ixs.price(2_000n), s.ixs.transfer(), s.ixs.memo()]);
+  assert.equal((await s.f.settle(s.payment(other), s.req())).errorReason, "nonce_spent");
+  s.rpc.setUnfetchable([]);
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "transaction_dropped", "all blocks readable and clean: the proof holds");
+});
+
+test("P-H1-M: a signature found in a block of the window means landed, even when the status index says not found", async () => {
+  const s = await setup({ status: null });
+  const w = await unconfirmed(s);
+  s.rpc.setFinalizedHeight(1_301n);
+  s.rpc.setBlockSigs(1_000n, ["FakeSig1"]);
+  const r = await s.f.settle(s.payment(w), s.req());
+  assert.equal(r.success, true);
+  assert.equal(r.transaction, "FakeSig1");
+});
+
+test("P-H1-L1: a hole between the stored last valid height and the margin above it answers unconfirmed", async () => {
+  const s = await setup({ status: null });
+  const w = await unconfirmed(s);
+  s.rpc.setFinalizedHeight(1_301n);
+  s.rpc.setHoles([1_590n]); // height 1,190: above the stored 1,150, inside the 150-block margin
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  s.rpc.setHoles([]);
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "transaction_dropped");
+});
+
+test("P-H1-L2: the last status read comes after the block scan", async () => {
+  const s = await setup({ status: null });
+  const w = await unconfirmed(s);
+  s.rpc.setFinalizedHeight(1_301n);
+  const order = [];
+  const gb = s.rpc.getBlocks, gs = s.rpc.getSignatureStatuses;
+  s.rpc.getBlocks = (...a) => { order.push("blocks"); return gb(...a); };
+  s.rpc.getSignatureStatuses = (...a) => { order.push("status"); return gs(...a); };
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "transaction_dropped");
+  assert.ok(order.lastIndexOf("status") > order.lastIndexOf("blocks"), order.join(","));
 });

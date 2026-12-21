@@ -93,6 +93,10 @@ const UNPAID_WINDOW_MS = 10 * 60_000;
 const MAX_TRACKED = 10_000;
 /** A prefix bucket (used only while the table is full) allows this many times one address's cap: it serves a whole /48 or /24. */
 const OVERFLOW_PREFIX_FACTOR = 5;
+/** A /32 (IPv6) or /16 (IPv4) bucket, which bounds how much of the prefix table one big allocation can use. */
+const OVERFLOW_WIDE_FACTOR = 25;
+/** The last-resort bucket, used only when both prefix tables are full. */
+const OVERFLOW_LAST_RESORT_FACTOR = 250;
 
 /** How long a claim and its result are kept: past the facilitator's 7-day record, so a paid purchase can always be collected. */
 const CLAIM_TTL_SECONDS = 8 * 86_400;
@@ -130,6 +134,14 @@ export function ipOverflowBucket(ip: string): string {
   if (b.endsWith("::/64")) return b.split(":").slice(0, 3).join(":") + "::/48";
   const v4 = /^(\d+\.\d+\.\d+)\.\d+$/.exec(b);
   return v4 ? v4[1] + ".0/24" : b;
+}
+
+/** The wider bucket above ipOverflowBucket: the IPv6 /32 or the IPv4 /16. */
+export function ipWideBucket(ip: string): string {
+  const b = ipBucket(ip);
+  if (b.endsWith("::/64")) return b.split(":").slice(0, 2).join(":") + "::/32";
+  const v4 = /^(\d+\.\d+)\.\d+\.\d+$/.exec(b);
+  return v4 ? v4[1] + ".0.0/16" : b;
 }
 
 export interface BuyContext {
@@ -242,11 +254,12 @@ export class Issuer {
   async buy(body: unknown, payment: PaymentPayload | undefined, ctx: BuyContext = {}): Promise<BuyResult> {
     const ip = this.attemptKey(ipBucket(ctx.ip ?? "unknown"));
     const prefix = this.attemptKey("prefix:" + ipOverflowBucket(ctx.ip ?? "unknown"));
+    const wide = this.attemptKey("wide:" + ipWideBucket(ctx.ip ?? "unknown"));
     // The slot is taken in one atomic step of the store, so concurrent attempts cannot all pass the check.
     let slot: AttemptSlot | null;
     let counted = true;
     try {
-      slot = await this.reserveUnpaid(ip, prefix);
+      slot = await this.reserveUnpaid(ip, prefix, wide);
     } catch {
       // The counter store cannot be read: the attempt is refused unless it is a rightful retry of a claimed payment.
       slot = null;
@@ -300,13 +313,19 @@ export class Issuer {
     return createHmac("sha256", this.config.quoteSecret).update("ringside-credit-unpaid-v1").update(bucket).digest("hex").slice(0, 32);
   }
 
-  private reserveUnpaid(ip: string, prefix: string): Promise<AttemptSlot | null> {
+  private reserveUnpaid(ip: string, prefix: string, wide: string): Promise<AttemptSlot | null> {
     const max = this.opts.unpaid?.max ?? UNPAID_MAX;
-    // A full table counts a new address under its own /48 (IPv6) or /24 (IPv4), never under one bucket shared by everybody.
+    const maxKeys = this.opts.maxTracked ?? MAX_TRACKED;
+    // A full table counts a new address under its /48 (IPv6) or /24 (IPv4) and under the /32 or /16 around that, each with its own
+    // cap and its own bounded table, so a flood from one prefix, or from one big allocation, fills only its own buckets. Only when
+    // both tables are full does the last-resort bucket count, with a large cap. The address's own cap applies throughout.
     return this.unpaid.reserve(ip, max, this.opts.unpaid?.windowMs ?? UNPAID_WINDOW_MS, this.now(), {
-      key: prefix,
-      maxKeys: this.opts.maxTracked ?? MAX_TRACKED,
-      max: max * OVERFLOW_PREFIX_FACTOR,
+      maxKeys,
+      tiers: [
+        { key: prefix, max: max * OVERFLOW_PREFIX_FACTOR, maxKeys: maxKeys * 4 },
+        { key: wide, max: max * OVERFLOW_WIDE_FACTOR, maxKeys: maxKeys * 4 },
+        { key: this.attemptKey("last-resort"), max: max * OVERFLOW_LAST_RESORT_FACTOR, lastResort: true },
+      ],
     });
   }
 
@@ -527,9 +546,9 @@ async function main() {
     attempts = new RedisAttempts(redis, "ringside:issuer-unpaid:");
   } else {
     const claims = join(env.ISSUER_KEY_DIR!, "claims.json");
-    lockStateFile(claims);
-    store = new FilePending(claims);
-    attempts = new FileAttempts(join(env.ISSUER_KEY_DIR!, "unpaid.json"));
+    const lock = lockStateFile(claims);
+    store = new FilePending(claims, lock);
+    attempts = new FileAttempts(join(env.ISSUER_KEY_DIR!, "unpaid.json"), { lock });
     console.warn("[issuer] ISSUER_SINGLE_INSTANCE=1 and no ISSUER_REDIS_URL: claims, issued results and unpaid-attempt counts are kept in files beside the keys (they survive a restart). The lock on claims.json refuses a second process on the same key directory. Use ISSUER_REDIS_URL to run more than one instance.");
   }
   const issuer = new Issuer(
