@@ -5086,7 +5086,7 @@
     {
       "name": "ZkProof",
       "docs": [
-        "A Groth16 proof in `groth16-solana` layout: `a` is already negated, big-endian affine coordinates."
+        "A Groth16 proof over BLS12-381, compressed (Zcash / IETF encoding), with `a` already negated."
       ],
       "type": {
         "kind": "struct",
@@ -5096,7 +5096,7 @@
             "type": {
               "array": [
                 "u8",
-                64
+                48
               ]
             }
           },
@@ -5105,7 +5105,7 @@
             "type": {
               "array": [
                 "u8",
-                128
+                96
               ]
             }
           },
@@ -5114,7 +5114,7 @@
             "type": {
               "array": [
                 "u8",
-                64
+                48
               ]
             }
           }

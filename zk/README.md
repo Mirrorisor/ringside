@@ -95,6 +95,42 @@ cd zk && npm ci && npm test
 `npm test` compiles the circuits itself (circom2 wasm via a shim) and checks the spec, the committed fixtures
 and verifying keys. It does not need the dev zkeys, so a fresh checkout is enough.
 
+## The proof curve
+
+`spec/curve.json` names the curve every circuit, key and proof here is built for (`bn254` or `bls12381`).
+`spec/curve.mjs` reads it and gives the circom prime, the snarkjs curve and both fields; `setup-dev.mjs`, the
+circuit tests and the fixture checks all take the curve from there, and `client/src/zk/curve.ts` must name the
+same curve (a client test checks). `test/curve.test.mjs` checks every comparison and range-check width in the
+circuits on both curves (the health inequality stays below 2^240; BN254's field is about 2^254, BLS12-381's about
+2^255). Changing the curve changes every commitment, position secret and key: settle or close live positions
+first, then regenerate everything below.
+
+The curve is **BLS12-381** (it was BN254 until the switch). The program verifies proofs with Solana's BLS12-381
+syscalls (SIMD-0388) in `programs/ringside_zk_perps/src/verify_bls.rs`; `verify.rs` re-exports it as `verify` and
+`ZkProof`. A proof on the wire is compressed (Zcash / IETF encoding): `a` = -A (48 bytes), `b` = B (96), `c` = C (48),
+192 bytes in all, the same size the payouts spec assumes. `spec/bls12381.mjs` (`proofToWire`, `vkToProgram`) and
+`client/src/zk/prove.ts` (`encodeProof`) write that encoding, and `scripts/export-vk.mjs` writes the keys as
+`BlsVerifyingKey` constants with uncompressed points. SIMD-0388 must be active on the cluster before this program
+is deployed there: `solana feature status b1sgUiJ3qu7hYm3tNDyyqZNQd6gLGJmJppnLNa93PCQ -u devnet`.
+
+### Poseidon on BLS12-381
+
+circomlib's Poseidon only has BN254 constants, so on BLS12-381 the circuits use `circuits/lib/poseidon_ref.circom`
+(Poseidon as its authors' reference writes it, 3 constraints per S-box: 300 constraints for 4 inputs, against
+circomlib's optimised ~240 on BN254) with `circuits/lib/poseidon_constants_bls12381.circom`. The JS spec is
+`spec/poseidon-ref.mjs` with `spec/poseidon-bls12381.json`, and the client has the same numbers in
+`client/src/zk/poseidon-bls12381.ts`. All three are written by `node scripts/make-poseidon.mjs` from
+`spec/poseidon-grain.mjs`, a port of the reference parameter scripts (Grain LFSR constants, Cauchy MDS matrix,
+round numbers): x^5, R_F = 8, R_P = 56, 57, 56, 60 for 1 to 4 inputs. `test/poseidon.test.mjs` checks that the
+port reproduces circomlib's BN254 constants exactly, that the BLS12-381 parameters give the authors' published
+test vectors (poseidonperm_x5_255_3 and _5), that the circom template equals the JS spec on both curves, and that
+the generated files and `spec/poseidon-bls12381-vectors.json` (shared with the client tests) are current.
+
+For the auditor: the reference script's quick MDS check (the minimal polynomial of M^i is irreducible for
+i = 1..2t) holds for the 3-input width only; for 1, 2 and 4 inputs the reference falls back to its algorithms 1-3
+(invariant subspace trails), which are not ported here. The matrices are the reference script's own (they give
+its test vectors), but an outside review of these parameters is still wanted before mainnet.
+
 ## Regenerating keys and fixtures
 
 Needed only when a circuit, the public-input layout, the test parameters or the dev keys change.
