@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  authorityTarget, authorityCloseTarget, ringGraceVerdict, authorityInRangeSince, requestTime, windowEnd, isPythTarget, pythUsableQ64, pythTarget, pythInRangeEvidence, MARK_RING_LEN,
+  authorityTarget, authorityCloseTarget, ringGraceVerdict, authorityInRangeSince, requestTime, closeRequestedByProgram, closeReliefApplies, LATE_CLOSE_FLAG, windowEnd, isPythTarget, pythUsableQ64, pythTarget, pythInRangeEvidence, MARK_RING_LEN,
 } from "../dist/zk/filltarget.js";
 import { bindToBinary, runThenClose } from "../dist/zk/pythpush.js";
 
@@ -186,4 +186,18 @@ test("authorityCloseTarget: the first ring entry after the close request; wait b
   for (let i = 1; i <= 70; i++) push(w, i * 10, BigInt(i) * Q);
   assert.deepEqual(authorityCloseTarget(w, 5), { kind: "current" }, "the ring wrapped past the request");
   assert.deepEqual(authorityCloseTarget(w, 75), { kind: "price", q64: 8n * Q, slot: 80 });
+});
+
+test("a close the program requested is marked in bit 127 of closeMarkQ64 and the mark is not part of the request time", () => {
+  const a = { closeMarkQ64: 1_000n, closedTs: 900 };
+  assert.deepEqual([requestTime(a), closeRequestedByProgram(a)], [1_000, false]);
+  const late = { closeMarkQ64: LATE_CLOSE_FLAG | 1_000n, closedTs: 900 };
+  assert.deepEqual([requestTime(late), closeRequestedByProgram(late)], [1_000, true]);
+});
+
+test("the ZKP-02 relief needs the clock to have started after the request, and a request made before the expiry", () => {
+  const a = { outOfRangeSince: 60, requestSlot: 50, closedTs: 1_000, rangeExpiry: 2_000 };
+  assert.equal(closeReliefApplies(a), true);
+  assert.equal(closeReliefApplies({ ...a, outOfRangeSince: 40 }), false);
+  assert.equal(closeReliefApplies({ ...a, closedTs: 3_000 }), false);
 });
