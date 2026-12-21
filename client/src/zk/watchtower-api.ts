@@ -71,6 +71,8 @@ export interface ApiConfig {
   limiterKeys?: number;
   /** Rate-limit window in seconds (default 600). */
   rateWindowSecs?: number;
+  /** Longest (ms) a delete waits for its upload to reach the chain read, which may be queued behind others (default 30,000). */
+  deleteQueueMs?: number;
   /** Longest (ms) a delete waits for the chain read of the same owner's upload of that account before answering 503 (default 10,000). */
   deleteHoldMs?: number;
   /** After an accepted read, how long (ms) the state file may lag behind before it is written, so a burst is one write (default 1,000). */
@@ -289,6 +291,11 @@ interface Inflight {
   verdict: Promise<Verdict>;
   decide: (v: Verdict) => void;
   decided: boolean;
+  /** Resolves when the chain read begins (or the upload ends): the wait for a verdict is counted from then, not from the queue (F4r1-L1). */
+  started: Promise<void>;
+  start: () => void;
+  /** Deletes waiting on the verdict now; past MAX_HELD_DELETES the rest are told to retry (F4r1-L2). */
+  waiters: number;
 }
 type Verdict = "owner" | "other" | "error";
 const inflightUploads = new WeakMap<ApiDeps, Map<string, Inflight>>();
@@ -406,10 +413,12 @@ export function startUpload(bytes: Uint8Array, issued: number, signatureB64: str
   const flightKey = inflightKey(l.account, l.owner);
   let decide!: (v: Verdict) => void;
   const verdict = new Promise<Verdict>((r) => { decide = r; });
-  const flight: Inflight = { issued, verdict, decided: false, decide: (v) => { if (!flight.decided) { flight.decided = true; decide(v); } } };
+  let start!: () => void;
+  const started = new Promise<void>((r) => { start = r; });
+  const flight: Inflight = { issued, verdict, decided: false, decide: (v) => { if (!flight.decided) { flight.decided = true; decide(v); } }, started, start, waiters: 0 };
   flights.set(flightKey, flight);
   let released = false;
-  const release = () => { if (!released) { released = true; flight.decide("error"); busy!.delete(who); if (flights!.get(flightKey) === flight) flights!.delete(flightKey); } };
+  const release = () => { if (!released) { released = true; flight.start(); flight.decide("error"); busy!.delete(who); if (flights!.get(flightKey) === flight) flights!.delete(flightKey); } };
   return {
     cancel: release,
     run: async (creditHeader = credit) => {
@@ -430,13 +439,34 @@ function capsRefusal(l: Ladder, existing: StoredLadder | undefined, d: ApiDeps):
 }
 
 /**
- * For a delete just accepted by `checkDelete` with no ladder held: the promise to wait for when the signer's own upload of the account is
- * still waiting on the chain read, else undefined. Resolves "owner" once the delete is on disk, "other" when the signer does not own the
- * account (nothing is written, as for any stranger), "error" when the read failed. It is the same wait for the owner and a stranger.
+ * For a delete just accepted by `checkDelete` with no ladder held: the signer's own upload of the account, if it is still waiting on the
+ * chain read (or in the queue before it), else undefined. Its verdict resolves "owner" once the delete is on disk, "other" when the signer
+ * does not own the account (nothing is written, as for any stranger), "error" when the read failed. Same wait for the owner and a stranger.
  */
-export function heldDelete(d: ApiDeps, account: PublicKey, owner: PublicKey, issued: number): Promise<Verdict> | undefined {
+export function heldDelete(d: ApiDeps, account: PublicKey, owner: PublicKey, issued: number): Inflight | undefined {
   const f = inflightUploads.get(d)?.get(inflightKey(account, owner));
-  return f && !f.decided && issued >= f.issued ? f.verdict : undefined;
+  return f && !f.decided && issued >= f.issued ? f : undefined;
+}
+
+/** Most deletes that wait on one upload; the rest are answered 503 at once. One signed delete can be sent any number of times. */
+export const MAX_HELD_DELETES = 4;
+/** Longest (ms) a delete waits for its upload to reach the chain read, which may be queued behind others, before 503. */
+export const DEFAULT_DELETE_QUEUE_MS = 30_000;
+
+/** Waits for `f`'s verdict: up to `queueMs` for the chain read to begin, then up to `holdMs` for it to end. "error" means answer 503. */
+async function awaitVerdict(f: Inflight, holdMs: number, queueMs: number): Promise<Verdict> {
+  if (f.waiters >= MAX_HELD_DELETES) return "error";
+  f.waiters++;
+  const timers: NodeJS.Timeout[] = [];
+  const limit = (ms: number) => new Promise<"limit">((resolve) => { timers.push(setTimeout(() => resolve("limit"), ms)); });
+  try {
+    if ((await Promise.race([f.started.then(() => "go" as const), limit(queueMs)])) === "limit") return "error";
+    const v = await Promise.race([f.verdict, limit(holdMs)]);
+    return v === "limit" ? "error" : v;
+  } finally {
+    f.waiters--;
+    for (const t of timers) clearTimeout(t);
+  }
 }
 
 /** Fisher-Yates with a CSPRNG, so which proof is checked first cannot be planned around. */
@@ -459,7 +489,7 @@ function settle(l: Ladder, issued: number, d: ApiDeps, flight: Inflight): Refusa
   // (a replacement in flight for more than the pruning horizon, F4-L2). If the delete arrived before the chain had shown who owns the
   // account, nothing was written then; the signer is confirmed now, so it is kept now (once).
   if (flight.deleteAt !== undefined && issued <= flight.deleteAt) {
-    if (!flight.kept) { flight.kept = true; d.store.markDeleted(l.account, flight.deleteAt, l.owner); }
+    if (!flight.kept) { d.store.markDeleted(l.account, flight.deleteAt, l.owner); flight.kept = true; }
     return refuse(409, "deleted");
   }
   // An upload signed at or before the owner's delete does not put the ladder back, whether or not a ladder was held when it began.
@@ -480,6 +510,7 @@ async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, issued: 
   if (capped) return capped;
   // 5 to 9. Against the chain as it is now.
   let s: ChainState;
+  flight.start();
   try {
     s = await d.chain.load(l.account, l.market);
   } catch {
@@ -600,8 +631,8 @@ export function checkDelete(account: PublicKey, issued: number, signatureB64: st
     if (flight && issued >= flight.issued) {
       flight.deleteAt = Math.max(flight.deleteAt ?? 0, issued);
       if (flight.verified && !flight.kept) {
-        flight.kept = true;
         d.store.markDeleted(account, issued, claimed);
+        flight.kept = true; // after the write, so one that failed is tried again
       }
     }
     return { ok: true, deleted: false };
@@ -611,7 +642,12 @@ export function checkDelete(account: PublicKey, issued: number, signatureB64: st
   d.store.markDeleted(account, issued, claimed);
   // A replacement of this ladder in flight must stay refused even if the kept delete is pruned before it ends (F4-L2).
   const replacing = inflightUploads.get(d)?.get(inflightKey(account, claimed));
-  if (replacing) { replacing.deleteAt = Math.max(replacing.deleteAt ?? 0, issued); replacing.kept = true; }
+  if (replacing) {
+    replacing.deleteAt = Math.max(replacing.deleteAt ?? 0, issued);
+    // Only a delete signed at or after the replacement covers it. An older one (another device's) must not stand in for the owner's later
+    // delete, which still has to write its own (F4r1-M1).
+    if (issued >= replacing.issued) replacing.kept = true;
+  }
   const deleted = d.store.delete(account);
   if (deleted) d.refreshLog?.add("delete", account, existing.ladder.watchtower, { owner: existing.ladder.owner });
   return { ok: true, deleted };
@@ -955,10 +991,8 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
         // The signer's own upload of this account is waiting on the chain read: the answer waits too, so a 204 means the delete is durable.
         const hold = !r.deleted && claimed ? heldDelete(d, account, claimed, parseIssued(header(req, "x-ringside-issued"))) : undefined;
         if (hold) {
-          let timer: NodeJS.Timeout | undefined;
-          const v = await Promise.race([hold, new Promise<Verdict>((resolve) => { timer = setTimeout(() => resolve("error"), d.config.deleteHoldMs ?? DEFAULT_DELETE_HOLD_MS); })]);
-          clearTimeout(timer);
-          if (v === "error") return send(res, 503, { error: "chain" }, { "retry-after": "5" });
+          const v = await awaitVerdict(hold, d.config.deleteHoldMs ?? DEFAULT_DELETE_HOLD_MS, d.config.deleteQueueMs ?? DEFAULT_DELETE_QUEUE_MS);
+          if (v === "error") return send(res, 503, { error: "retry" }, { "retry-after": "5" });
         }
         return send(res, 204);
       }
