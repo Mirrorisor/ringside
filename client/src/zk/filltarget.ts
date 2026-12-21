@@ -73,7 +73,14 @@ export function authorityCloseTarget(ext: ExtView, requestSlot: number): { kind:
   return e ? { kind: "price", q64: e.q64, slot: e.slot } : { kind: "wait" };
 }
 
-export const requestTime = (a: { closeMarkQ64?: bigint; closedTs: number }): number => Math.max(Number(a.closeMarkQ64 ?? 0n), a.closedTs);
+/** Bit 127 of `close_mark_q64` on a pending close the program itself requested (the late path): the program's `LATE_CLOSE_FLAG`. */
+export const LATE_CLOSE_FLAG = 1n << 127n;
+export const closeRequestedByProgram = (a: { closeMarkQ64?: bigint }): boolean => ((a.closeMarkQ64 ?? 0n) & LATE_CLOSE_FLAG) !== 0n;
+/** The program's `close_forfeit_relief` for a PendingClose: the grace clock started after the request, and the request was in time. */
+export const closeReliefApplies = (a: { outOfRangeSince: number; requestSlot: number; closedTs: number; rangeExpiry: number }): boolean =>
+  a.outOfRangeSince > a.requestSlot && a.closedTs <= a.rangeExpiry;
+
+export const requestTime = (a: { closeMarkQ64?: bigint; closedTs: number }): number => Math.max(Number((a.closeMarkQ64 ?? 0n) & (LATE_CLOSE_FLAG - 1n)), a.closedTs);
 
 /** The fields of a running grace clock (ZKP-05). `oorSinceSrc` is close_index while Open or PendingClose (0: a clock started before it was recorded). */
 export interface GraceClock { outOfRangeSince: number; oorSinceSrc: number; lo: bigint; hi: bigint; rangeExpiry: number }

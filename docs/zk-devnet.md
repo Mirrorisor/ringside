@@ -71,8 +71,10 @@ Put `$ID` in these places in the repo (`git checkout -b zk-devnet-deploy` first)
 
 ```bash
 cd <repo>
-anchor build -p ringside_zk_perps -- --features devnet
+( . scripts/sbf-common.sh && require_sbf_toolchain && sbf_build -p ringside_zk_perps -- --features devnet && require_sbpfv3 target/deploy/ringside_zk_perps.so )
 ```
+
+Do not use a plain `anchor build` here: it produces an SBPFv0 binary, which devnet refuses to deploy or upgrade (SIMD-0500). `sbf_build` (from `scripts/sbf-common.sh`) is `anchor build --no-idl` with `--arch v3 --tools-version v1.57` passed to `cargo build-sbf`, and `require_sbpfv3` stops unless the ELF reports SBPFv3 (`e_flags` 3). Run it in the parentheses (a subshell) so a failed check does not close your terminal. It needs a Solana CLI whose `cargo-build-sbf` has `--arch` (Agave 2.3.13 or later); the check says so if it does not.
 
 Only a `--features devnet` build can use the Authority price source (`set_mark`); a mainnet build refuses it in `validate_params`.
 
@@ -504,7 +506,7 @@ ID=<program id>
 ```
 
 1. **[droplet]** Optional but kind: put up the page's maintenance banner and let the keeper drain pending opens for about 4 minutes, so no user sees a surprise refund. (Pending opens are safe either way: an Authority request made before the extension existed refunds in full at its next fill, and a Pyth request is resolved by the fill-price rule.) Then stop the old keeper, which does not know the new accounts: `cd /opt/ringside/ringside/deploy && docker compose --profile zk stop zk-keeper`.
-2. **[laptop]** Upgrade the program (same program id) with the devnet build.
+2. **[laptop]** Upgrade the program (same program id) with the devnet build from step 2 of the deploy, the SBPFv3 one (`sbf_build` followed by `require_sbpfv3`; a plain `anchor build` output is refused by devnet). Check it again right before upgrading: `( . scripts/sbf-common.sh && require_sbpfv3 target/deploy/ringside_zk_perps.so )`.
 3. **[laptop]** **Straight after the upgrade, before restarting anything**, create the extension of every live market:
    ```bash
    cd ~/ringside-zk/client && npm run build && node scripts/zk-market-admin.mjs init-ext --rpc "$RPC" --program "$ID" --keypair ~/zk-devnet/authority.json --all
@@ -512,7 +514,7 @@ ID=<program id>
    It creates one extension per market of this program whose authority is the signer and that has none yet, and prints each. Until it runs, `set_mark`, `request_open`, `fill_open`, `forfeit`, `lp_withdraw` and `set_params` fail with `AccountNotInitialized`; nothing is lost, they wait. Running it again is harmless.
 4. **[droplet]** Start the keeper again with the new client: `docker compose --profile zk up -d --build zk-keeper`. In `deploy/zk-keeper.env`:
    - `PYTH_API_KEY` is required when any market is Pyth-priced: the keeper refuses to start without it, because Pyth fills, the in-range defence and forfeits all need Hermes' history. Without Hermes the keeper fills, defends and forfeits nothing on a Pyth market.
-   - `ZK_RESOLVE_STUCK=1` is recommended for the pilot (the keeper holds the authority key). It lets the keeper end a request whose fill price can no longer be shown on chain, about a day after its window. `resolve_stuck_open` returns the collateral; the open fee goes to insurance. Requests that `fill_open` refunds still get the whole tier back.
+   - `ZK_RESOLVE_STUCK=1` is recommended for the pilot (the keeper holds the authority key). It lets the keeper end a request whose fill price can no longer be shown on chain, about a day after its window. On Authority markets `resolve_stuck_open` works only once the mark ring wrapped past the request (or the request predates the extension) and returns the collateral, with the open fee going to insurance; before that, `fill_open` ends the request. On Pyth markets it returns the whole tier. Requests that `fill_open` refunds still get the whole tier back.
    - Watch the log for `alert` lines: a pending open still unfilled a minute past its window (repeated hourly), or a Pyth forfeit the keeper held back because Hermes could not be checked.
 5. **[droplet]** Deploy the new page (the "Fill it now" button, the refund row, the new `fill_open` accounts). An old page fails closed on `request_open` rather than misbehaving.
 
@@ -539,6 +541,11 @@ After the upgrade:
 - **The faucet makes Sybil wallets cheap (Part 3).** Any number of fresh wallets can claim, one claim each per day. The caps (2 per IP per day, with an IPv6 address counted by its /64, and 50 claims per day overall) bound the damage, not prevent it.
 - **The faucet stores who claimed (Part 3).** For 7 days it keeps each claimant's wallet address, IP key (the IPv4 address or IPv6 /64) and day in the `zk-faucet-data` volume. Positions on chain were already linked to the wallet that opened them; side and size stay private.
 - **The page is whatever the operator uploaded (OC-16).** Caddy serves `/private` and the pilot files from `/opt/ringside/zk-pilot`, which the operator fills by hand (step 8). Nothing lets a visitor check that the served JavaScript is the reviewed build: the scripts carry no integrity attribute, no reproducible-build hash of the page is published, and there is no signed release. The pilot's CSP allows `connect-src 'self'`, so code served from this origin can send data back to it, including keys held in the page. Pilot users trust the operator to serve the reviewed build. The zkey comparison in step 8 checks the proving keys, not the page code. Publishing build hashes, or offering a pinned or locally built copy, would let users check.
+
+## Before mainnet
+
+- **Traders must be able to post the Pyth fill themselves, or the keeper and the LP must be separate parties.** Today only the operator's keeper posts the Pyth update that fills a request or a close (Hermes needs a key the page does not hold, and the page's content security policy blocks it). Until that changes, whoever runs the keeper decides when a request is filled. After the stuck period (`STUCK_OPEN_SLOTS`) the authority can still choose between a late fill at the original price and the full-tier refund of `resolve_stuck_open`; the refund removes only the fee bonus of holding a request back, not that choice. Either let the page post Pyth updates (for example through a same-origin Hermes proxy) so any trader can fill their own request, or keep the keeper and the LP capital with different parties. The keeper already reports pending opens left unfilled past their window.
+- On Authority markets (devnet only) the authority also controls when the mark ring wraps, so the backstop there trusts the authority as the mark setter is trusted.
 
 ## Stop and rollback
 

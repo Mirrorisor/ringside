@@ -27,7 +27,7 @@ import {
   vaultPda, marketPda, accountPda, marketExtPda,
 } from "./program.js";
 import {
-  authorityTarget, authorityCloseTarget, authorityInRangeSince, extView, pythInRangeEvidence, pythTarget, requestTime, windowEnd, STUCK_OPEN_SLOTS, HERMES_LAG_SECS,
+  authorityTarget, authorityCloseTarget, authorityInRangeSince, extView, pythInRangeEvidence, pythTarget, pythUsableQ64, requestTime, closeRequestedByProgram, closeReliefApplies, windowEnd, STUCK_OPEN_SLOTS, HERMES_LAG_SECS,
   type EvidenceScan, type ExtView, type GraceClock, type HermesHistory, type HermesUpdate, type PostAndRun,
 } from "./filltarget.js";
 import type { ZkProgram } from "./program.js";
@@ -100,8 +100,28 @@ export interface Action { kind: "fillOpen" | "fillClose" | "observe" | "forfeit"
 /**
  * `markTs`: Pyth markets only, the price's publish time; it must pass the program's age check. `ext`: the market's extension (mark ring,
  * lent insurance); without it nothing that needs it is planned. `resolveStuck`: plan resolve_stuck_open (only when run as the market authority).
+ * `unusableClose`: pending Pyth closes (`closeKey`) whose one target update the keeper found unusable; a fill_close for one that cannot be
+ * reverted is not planned again (the position is observed and forfeited instead).
  */
-export interface PlanState { slot: number; now: number; mark: bigint; markSlot: number; markTs?: number; market: ZkMarketView; accounts: ZkAccountView[]; ext?: ExtView; resolveStuck?: boolean }
+export interface PlanState { slot: number; now: number; mark: bigint; markSlot: number; markTs?: number; market: ZkMarketView; accounts: ZkAccountView[]; ext?: ExtView; resolveStuck?: boolean; unusableClose?: ReadonlySet<string> }
+
+/** What the program sees when `fill_close` observes the range from the pinned feed account (`fill_mark`: a price no older than a fill takes). */
+export interface CloseObservation { fillFresh: boolean; mark: bigint; markSlot: number; slot: number; now: number; maxAge: number }
+/**
+ * Mirrors `fill_close` on an unusable Pyth target: the close is "held" (stays pending) when the program requested it (late path), when
+ * there is no fresh price to observe, or when the observation leaves a ZKP-02 relief in place (the position is out of range or expired and
+ * the clock then runs from after the request, and the request was before the expiry). Otherwise it is sent back to Open.
+ */
+export function closeHeld(a: ZkAccountView, o: CloseObservation): boolean {
+  if (closeRequestedByProgram(a)) return true;
+  if (!o.fillFresh) return true;
+  const out = o.mark < a.lo || o.mark > a.hi || o.now > a.rangeExpiry;
+  if (!out) return false; // in range: the observation resets the clock, so no relief
+  const starts = a.outOfRangeSince === 0 || Math.max(0, o.markSlot - a.oorPriceSlot) > o.maxAge;
+  const since = starts ? Math.max(o.slot, 1) : a.outOfRangeSince;
+  return since > a.requestSlot && a.closedTs <= a.rangeExpiry;
+}
+export const closeKey = (a: ZkAccountView): string => `${a.address.toBase58()}:${a.requestSlot}`;
 
 const clockOf = (a: ZkAccountView): GraceClock => ({ outOfRangeSince: a.outOfRangeSince, oorSinceSrc: Number(a.closeIndex ?? 0n), lo: a.lo, hi: a.hi, rangeExpiry: a.rangeExpiry });
 
@@ -178,14 +198,24 @@ export function planActions(s: PlanState): Action[] {
         // Close fills are deterministic: the close price is the first price after the request, so a close whose price is known is filled
         // even when the current mark has gone stale (Authority: the mark ring; Pyth: the feed published after T_req, posted from Hermes).
         const due = a.status === "PendingClose" && slot >= a.requestSlot + m.fillDelaySlots;
+        let holdForfeit = false;
         if (due && src === "authority" && s.ext) {
           const t = authorityCloseTarget(s.ext, a.requestSlot);
           if (t.kind === "price") { out.push({ kind: "fillClose", account: a.address }); break; }
           if (t.kind === "wait") { if (!markFresh) { if (pythDefend) out.push({ kind: "defend", account: a.address }); break; } }
           else if (markFresh && fillFresh && newer(a)) { out.push({ kind: "fillClose", account: a.address }); break; }
         } else if (due && src === "pyth" && ((markTs !== undefined && markTs > requestTime(a)) || (markFresh && fillFresh && newer(a)))) {
-          out.push({ kind: "fillClose", account: a.address });
-          break;
+          // An unusable target sends an in-range, unexpired close the owner requested back to Open (fill_close reverts it). For any
+          // other close (the program's own late-path request, a running ZKP-02 relief clock, out of range, expired, or no fresh price to
+          // observe) it stays pending, so such a close is also watched and forfeited as an Open account is, and a fill_close already
+          // known to be unable to succeed is not planned again.
+          const held = closeHeld(a, { fillFresh, mark, markSlot, slot, now, maxAge });
+          const fillUnknown = !(held && s.unusableClose?.has(closeKey(a)));
+          if (fillUnknown) out.push({ kind: "fillClose", account: a.address });
+          if (!held) break;
+          // A held close with a fill still to try is not forfeited yet: a usable target closes it at that price with no penalty, so the
+          // forfeit waits until the fill is known to fail (the outcome must not depend on which transaction lands first).
+          holdForfeit = fillUnknown;
         }
         if (!markFresh) { if (pythDefend) out.push({ kind: "defend", account: a.address }); break; }
         if (due && src !== "authority" && src !== "pyth" && fillFresh && newer(a)) {
@@ -197,7 +227,7 @@ export function planActions(s: PlanState): Action[] {
         if (oor) {
           const graceElapsed = a.outOfRangeSince !== 0 && slot - a.outOfRangeSince >= a.graceSlots;
           // On Pyth a forfeit is planned alone: its build scans for evidence first, so the same update is never posted twice in one pass.
-          if (graceElapsed && lastObs <= maxAge && fillFresh) out.push({ kind: "forfeit", account: a.address });
+          if (graceElapsed && lastObs <= maxAge && fillFresh && !holdForfeit) out.push({ kind: "forfeit", account: a.address });
           else {
             if (pythDefend) out.push({ kind: "defend", account: a.address });
             // Every new price slot is observed while the clock runs: the program restarts the clock when two observed prices are more than
@@ -434,7 +464,7 @@ export function accountView(address: PublicKey, raw: any): ZkAccountView {
 }
 
 /** Errors that mean another keeper (or time) got there first: expected, never fatal. */
-export const BENIGN_ERRORS = ["WrongStatus", "NotOutOfRange", "GraceNotElapsed", "FillTooEarly", "PriceNotNewer", "StaleMark", "NotInRange", "OpenNotStuck"] as const;
+export const BENIGN_ERRORS = ["WrongStatus", "NotOutOfRange", "GraceNotElapsed", "FillTooEarly", "PriceNotNewer", "StaleMark", "NotInRange", "OpenNotStuck", "FillEvidenceAvailable"] as const;
 
 /** True when the failure is one of the benign program errors (matched by name in logs/message, or by its custom code from the IDL). */
 export function isBenign(e: unknown, program: ZkProgram): boolean {
@@ -474,11 +504,15 @@ export class KeeperMemory {
   readonly scanned = new Map<string, number>();
   readonly alerted = new Map<string, number>();
   readonly warned = new Set<string>();
+  /** Pending Pyth closes (`closeKey`) whose one target update is unusable and cannot be reverted: not filled again, see `planActions`. */
+  readonly unusableClose = new Set<string>();
   /** Keeps only this market's entries for clocks still running and opens still pending. */
   prune(marketId: number, views: ZkAccountView[]): void {
     const live = new Set(views.filter((v) => (v.status === "Open" || v.status === "PendingClose") && v.outOfRangeSince !== 0).map((v) => scanKey(marketId, v)));
     const pending = new Set(views.filter((v) => v.status === "PendingOpen").map((v) => `${marketId}:${v.address.toBase58()}`));
     for (const k of this.scanned.keys()) if (k.startsWith(`${marketId}:`) && !live.has(k)) this.scanned.delete(k);
+    const closing = new Set(views.filter((v) => v.status === "PendingClose").map(closeKey));
+    for (const k of this.unusableClose) if (!closing.has(k)) this.unusableClose.delete(k);
     for (const k of this.alerted.keys()) if (k.startsWith(`${marketId}:`) && !pending.has(k)) this.alerted.delete(k);
   }
 }
@@ -531,15 +565,32 @@ async function build(program: ZkProgram, market: ZkMarketView, a: Action, accts:
       return postEvidence(program, scan.update, feedHex, acct, c);
     }
     case "fillClose": {
-      const close = async (remaining?: PublicKey[]) => fillCloseIx(program, { ...acct, remaining });
-      if (ps?.kind !== "pyth" || market.markTs === undefined || market.markTs <= requestTime(v)) return close(base.remaining);
+      // On Pyth rem[1] is the pinned feed account: an unusable target is acted on only after the program has observed the range from it.
+      const pinned = base.remaining?.[0];
+      const close = async (first?: PublicKey) => fillCloseIx(program, { ...acct, remaining: ps?.kind === "pyth" && pinned ? [first ?? pinned, pinned] : base.remaining });
+      if (ps?.kind !== "pyth" || market.markTs === undefined || market.markTs <= requestTime(v)) return close();
       // The pinned account moved past T_req, so the close price exists; post it from Hermes unless the pinned account still holds it.
-      if (!c.opts.pyth) return close(base.remaining);
+      // A target the program finds unusable sends an in-range, unexpired owner close back to Open and otherwise leaves it pending;
+      // pythTarget does not filter on usability, so posting the target is also how the keeper triggers that.
+      if (!c.opts.pyth) return close();
       const t = await pythTarget(c.opts.pyth.hermes, feedHex, requestTime(v));
       // Hermes could not say: the pinned account may still be the close price, so try it (the program refuses a later one).
-      if (t.kind !== "update") return close(base.remaining);
-      if (t.update.info.publishTime === market.markTs) return close(base.remaining);
-      await c.opts.pyth.post(t.update, feedHex, (k) => close([k]));
+      if (t.kind !== "update") return close();
+      if (t.update.info.publishTime === market.markTs) return close();
+      // The same observation the program makes: a price no older than a fill takes (see `planActions`' fillFresh).
+      const mk = market.markQ64 ?? 0n;
+      const maxAge = market.maxMarkAgeSlots;
+      const fillFresh = mk >= 1n && mk < 1n << 96n && c.slot >= (market.markSlot ?? 0) && c.slot - (market.markSlot ?? 0) <= maxAge
+        && pythFresh(market.markTs, c.now) && c.now - market.markTs <= PYTH_FILL_MAX_AGE_SECS;
+      const unusable = pythUsableQ64(t.update.info) === null;
+      const held = closeHeld(v, { fillFresh, mark: mk, markSlot: market.markSlot ?? 0, slot: c.slot, now: c.now, maxAge });
+      if (held && unusable) {
+        // It cannot fill and cannot be reverted: stop trying and let the observe and forfeit logic end it.
+        c.opts.memory?.unusableClose.add(closeKey(v));
+        throw new NothingToSend("close target is unusable and the close cannot be reverted; observing and forfeiting instead");
+      }
+      if (unusable) c.opts.log?.(`alert m${market.id} close ${short(v.address)}: its target price is unusable, so the program sends the position back to Open; the owner has to request the close again`);
+      await c.opts.pyth.post(t.update, feedHex, (k) => close(k));
       return "sent";
     }
     case "observe": return markOutOfRangeIx(program, acct);
@@ -564,7 +615,7 @@ async function build(program: ZkProgram, market: ZkMarketView, a: Action, accts:
     case "resolveStuck": {
       const refund = async () => resolveStuckOpenIx(program, { ...acct, authority: c.signer, usdcMint: market.usdcMint, ownerUsdc: await ownerUsdc(program, market, v) });
       if (ps?.kind !== "pyth") return refund();
-      // Pyth: the authority's refund (collateral only) is for a request whose fill price Hermes' history no longer has. If Hermes has it, the
+      // Pyth: the authority's refund (the whole tier, open fee included) is for a request whose fill price Hermes' history no longer has. If Hermes has it, the
       // request is filled at it instead; if Hermes cannot be asked, nothing is concluded.
       if (!c.opts.pyth) throw new NothingToSend("resolve_stuck_open on Pyth needs Hermes (PYTH_API_KEY)");
       const fill = async (remaining?: PublicKey[]) => fillOpenIx(program, { ...acct, remaining, filler: c.signer, usdcMint: market.usdcMint, ownerUsdc: await ownerUsdc(program, market, v) });
@@ -646,7 +697,7 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
   const log = opts.log ?? (() => {});
   const tagM = `m${mv.id} `;
   const resolveStuck = opts.resolveStuck === true && mv.authority !== undefined && mv.authority.equals(signer.publicKey);
-  let planned = selectActions(planActions({ slot, now, mark: mv.markQ64 ?? 0n, markSlot: mv.markSlot ?? 0, markTs: mv.markTs, market: mv, accounts: views, ext, resolveStuck }), opts.backoff, opts.maxActions ?? 20);
+  let planned = selectActions(planActions({ slot, now, mark: mv.markQ64 ?? 0n, markSlot: mv.markSlot ?? 0, markTs: mv.markTs, market: mv, accounts: views, ext, resolveStuck, unusableClose: opts.memory?.unusableClose }), opts.backoff, opts.maxActions ?? 20);
   // repay_insurance at most hourly per market, counted from the last one that landed (a failed send is tried again next pass).
   const lastRepay = opts.memory?.lastRepay.get(mv.id);
   if (lastRepay !== undefined && now - lastRepay < REPAY_EVERY_SECS) planned = planned.filter((a) => a.kind !== "repay");
