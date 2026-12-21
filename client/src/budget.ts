@@ -211,6 +211,7 @@ export class FileBudget extends MemoryBudget {
     const tmp = `${this.path}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify({ day: this.day, daily, hourly }), { mode: 0o600 });
     renameSync(tmp, this.path);
+    this.lock.assertHeld(); // a holder that stalled inside the write notices at once
   }
 
   async record(keys: string[], lamports: bigint) {
@@ -332,11 +333,21 @@ export class FilePending implements PendingStore {
   /** With a lock, every write first checks that the lock is still this process's. */
   constructor(private path: string, private lock?: StateLock) {}
   private load(): Record<string, { v: string; until: number }> {
+    let raw: string;
     try {
-      return JSON.parse(readFileSync(this.path, "utf8"));
-    } catch {
-      return {};
+      raw = readFileSync(this.path, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
+      throw new Error("Cannot read the pending file " + this.path + ": " + (e as Error).message);
     }
+    try {
+      const d = JSON.parse(raw);
+      if (d && typeof d === "object" && !Array.isArray(d)) return d;
+    } catch {
+      /* fall through */
+    }
+    // Never treat a damaged file as empty: the next write would overwrite every stored payment with one record.
+    throw new Error("Cannot read the pending file " + this.path + ": it is damaged. Restore it, or move it aside to start empty.");
   }
   private save(d: Record<string, { v: string; until: number }>) {
     this.lock?.assertHeld();
@@ -345,6 +356,7 @@ export class FilePending implements PendingStore {
     const tmp = `${this.path}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(d), { mode: 0o600 });
     renameSync(tmp, this.path);
+    this.lock?.assertHeld(); // a holder that stalled inside the write notices at once
   }
   async put(key: string, value: string, ttlSeconds: number) {
     const d = this.load();
@@ -598,7 +610,8 @@ export class MemoryAttempts implements AttemptStore {
       if (own.length) this.m.set(key, own);
       return null;
     }
-    const full = overflow !== undefined && tiers.length > 0 && this.m.size >= overflow.maxKeys;
+    // An address that already has live attempts of its own is tracked: it counts only against its own entry, never in a prefix bucket.
+    const full = overflow !== undefined && tiers.length > 0 && own.length === 0 && this.m.size >= overflow.maxKeys;
     const slot: AttemptSlot = { id: randomBytes(8).toString("hex"), t: now };
     const put = (w: Windows, k: string, xs: AttemptSlot[]) => {
       xs.push({ ...slot, b: slot.b });
@@ -628,7 +641,7 @@ export class MemoryAttempts implements AttemptStore {
     if (!picks.length) return null;
     slot.b = picks.map(([i, t]) => [i, t.key] as [number, string]);
     // Counted against the address's own bucket too, while there is room for such shadow entries (twice the table).
-    if (own.length || this.m.size < (overflow!.maxOwnKeys ?? overflow!.maxKeys * 2)) slot.b.push([0, key]);
+    if (this.m.size < (overflow!.maxOwnKeys ?? overflow!.maxKeys * 2)) slot.b.push([0, key]);
     for (const [i, t, xs] of picks) put(this.tab(i), t.key, xs);
     if (slot.b.some(([i]) => i === 0)) put(this.m, key, own);
     return slot;
@@ -797,7 +810,7 @@ export class FileAttempts extends MemoryAttempts {
 /**
  * Reserve script, O(log n) in the table sizes (no SCAN). Each bucket is a sorted set of attempt times, and each table has an
  * index sorted set (bucket -> time last used): idle buckets are dropped from it by score and its size is the table size.
- * When the address table is full, a tier admits a prefix that is live there or has room in its table, and every admitting tier
+ * A tracked address (live attempts of its own) counts only in its own bucket. When the address table is full, a new address goes to the tiers: a tier admits a prefix that is live there or has room in its table, and every admitting tier
  * counts the attempt under its own cap (a last-resort tier only when no other tier admitted); the address's own bucket also
  * counts it. Nothing is evicted but idle buckets, so no live count is reset.
  * KEYS: 1 the address bucket, 2 the address index, then (bucket, index) for each tier.
@@ -811,7 +824,7 @@ const RESERVE_LUA = [
   "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', cut)",
   "local own = redis.call('ZCARD', KEYS[1])",
   "if own >= max then return false end",
-  "local full = maxk > 0 and n > 0 and redis.call('ZCARD', KEYS[2]) >= maxk",
+  "local full = own == 0 and maxk > 0 and n > 0 and redis.call('ZCARD', KEYS[2]) >= maxk",
   "if not full then",
   "  redis.call('ZADD', KEYS[1], now, ARGV[5])",
   "  redis.call('PEXPIRE', KEYS[1], win)",
@@ -845,7 +858,7 @@ const RESERVE_LUA = [
   "  out[#out + 1] = i",
   "  out[#out + 1] = b",
   "end",
-  "if own > 0 or redis.call('ZCARD', KEYS[2]) < hard then",
+  "if redis.call('ZCARD', KEYS[2]) < hard then",
   "  redis.call('ZADD', KEYS[1], now, ARGV[5])",
   "  redis.call('PEXPIRE', KEYS[1], win)",
   "  redis.call('ZADD', KEYS[2], now, KEYS[1])",
@@ -923,6 +936,7 @@ export class FileSpent implements SpentStore {
     const tmp = this.path + "." + process.pid + ".tmp";
     writeFileSync(tmp, JSON.stringify(out), { mode: 0o600 });
     renameSync(tmp, this.path);
+    this.lock?.assertHeld(); // a holder that stalled inside the write notices at once
   }
   async isSpent(key: string) {
     const t = this.until.get(key);
@@ -979,7 +993,7 @@ export interface StateLock {
   assertHeld(): void;
 }
 
-type LockRecord = { hostId: string; bootId: string; pid: number; instanceId: string; startedAt: number; heartbeat: number };
+type LockRecord = { hostId: string; bootId: string; pid: number; instanceId: string; startedAt: number };
 
 function defaultHostId(): string {
   if (process.env.RINGSIDE_HOST_ID) return process.env.RINGSIDE_HOST_ID;
@@ -1126,7 +1140,7 @@ function readLockFile(lock: string): { rec: Partial<LockRecord> | null; last: nu
 
 /**
  * Takes the single-instance lock for a state file: `<path>.lock`, created exclusively (O_EXCL), holding
- * {hostId, bootId, pid, instanceId, startedAt, heartbeat}. The holder refreshes the heartbeat every few seconds.
+ * {hostId, bootId, pid, instanceId, startedAt}. The holder keeps its heartbeat by touching the file's mtime every few seconds.
  * - A lock whose heartbeat is older than staleMs is stale and is taken over, whatever its PID is: a PID means nothing
  *   after a container restart (the new process can have the old one's PID) or across hosts.
  * - A lock with a fresh heartbeat refuses the start. If it names another host, the state directory is shared between hosts: refused.
@@ -1139,7 +1153,7 @@ export function lockStateFile(path: string, opts: LockOptions = {}): StateLock {
   const staleMs = opts.staleMs ?? (Number(process.env.RINGSIDE_LOCK_STALE_SECONDS) > 0 ? Number(process.env.RINGSIDE_LOCK_STALE_SECONDS) * 1000 : 15_000);
   const now = opts.now ?? Date.now;
   const heartbeatMs = opts.heartbeatMs ?? Math.max(50, Math.floor(staleMs / 3));
-  const rec: LockRecord = { hostId: opts.hostId ?? defaultHostId(), bootId: opts.bootId ?? defaultBootId(), pid: opts.pid ?? process.pid, instanceId: randomBytes(8).toString("hex"), startedAt: now(), heartbeat: now() };
+  const rec: LockRecord = { hostId: opts.hostId ?? defaultHostId(), bootId: opts.bootId ?? defaultBootId(), pid: opts.pid ?? process.pid, instanceId: randomBytes(8).toString("hex"), startedAt: now() };
   const refuse = (held: Partial<LockRecord> | null, last: number) => {
     const ago = Math.max(0, Math.round((now() - last) / 1000));
     const who = held?.pid !== undefined ? `pid ${held.pid}` : "an unknown process";

@@ -453,7 +453,8 @@ test("P-M3: the lock record holds host id, boot id, pid and a heartbeat that kee
   assert.equal(typeof a.hostId, "string");
   assert.ok(a.hostId.length > 0);
   assert.equal(typeof a.bootId, "string");
-  assert.equal(typeof a.heartbeat, "number");
+  assert.equal(typeof a.startedAt, "number");
+  assert.equal("heartbeat" in a, false, "the heartbeat is the file's mtime, not a field that goes stale");
   const m0 = statSync(p + ".lock").mtimeMs, raw0 = readFileSync(p + ".lock", "utf8");
   await new Promise((r) => setTimeout(r, 250));
   assert.ok(statSync(p + ".lock").mtimeMs > m0, "the heartbeat (the lock's mtime) advanced");
@@ -738,4 +739,60 @@ test("P-M3-L2: a stale takeover mutex left by a dead starter is cleared by exact
   await Promise.all(kids.map((k) => k.done));
   assert.equal(locked, 1);
   assert.equal(existsSync(p + ".lock.takeover"), false, "no mutex left behind");
+});
+
+// --- fix round 2 ---
+
+async function trackedStaysServed(store, W = 600_000) {
+  const t0 = Date.now();
+  const ov = (i, p16 = "w") => ({ maxKeys: 3, tiers: [{ key: "n" + i, max: 5, maxKeys: 500 }, { key: p16, max: 20, maxKeys: 500 }, { key: "g", max: 100, lastResort: true }] });
+  // Tracked clients, each with one attempt, before the table fills (they are in the table, with cap 3).
+  for (const k of ["t1", "t2"]) assert.ok(await store.reserve(k, 3, W, t0, ov(0)));
+  assert.ok(await store.reserve("filler", 3, W, t0, ov(1))); // table is full (3)
+  // Flood one /16 and one /32 (the wide bucket) with new addresses until it refuses.
+  let accepted = 0;
+  for (let i = 0; i < 500; i++) if (await store.reserve("flood" + i, 3, W, t0 + 1 + i, ov(100 + i))) accepted++;
+  assert.ok(accepted >= 20 && accepted < 100, "the wide bucket filled: " + accepted);
+  assert.equal(await store.reserve("new-in-range", 3, W, t0 + 900, ov(900)), null, "a new address in the flooded range is refused");
+  // Tracked clients under their own cap still pass: they count only against their own entry.
+  for (const k of ["t1", "t2"]) {
+    assert.ok(await store.reserve(k, 3, W, t0 + 1_000, ov(0)), k + " second attempt");
+    assert.ok(await store.reserve(k, 3, W, t0 + 1_001, ov(0)), k + " third attempt");
+    assert.equal(await store.reserve(k, 3, W, t0 + 1_002, ov(0)), null, k + " is capped by its own cap");
+  }
+}
+
+test("F5r1-M1: tracked addresses count only against their own entry; a flooded /16 does not lock them out (memory, file)", async () => {
+  await trackedStaysServed(new MemoryAttempts());
+  await trackedStaysServed(new FileAttempts(join(tmp(), "m1.json")));
+});
+
+test("F5r1-M1 Redis: the same, in Redis", { skip: !haveRedis && "redis-server not installed" }, async () => {
+  const r = await startRedis();
+  try {
+    await trackedStaysServed(new RedisAttempts(r.client(), "m1:"));
+  } finally {
+    r.stop();
+  }
+});
+
+test("F5r1-M1 issuer: a tracked buyer is still served after a full table and a flooded /16", async () => {
+  const f = await issuerFixture({ unpaid: { max: 3, windowMs: 600_000 }, maxTracked: 20 });
+  const a = f.mk();
+  assert.equal((await a.buy(f.body(), undefined, { ip: "203.0.113.5" })).status, 402);
+  for (let i = 0; i < 25; i++) await a.buy(f.body(), undefined, { ip: "2001:db8:aaaa:" + (i + 1).toString(16) + "::1" }); // the table fills
+  for (let i = 0; i < 400; i++) await a.buy(f.body(), undefined, { ip: "203.0." + (i % 40) + "." + ((i / 40) | 0) + 1 }); // one /16, many /24s
+  assert.equal((await a.buy(f.body(), undefined, { ip: "203.0.113.5" })).status, 402, "the tracked buyer is served");
+  assert.equal((await a.buy(f.body(), undefined, { ip: "203.0.113.5" })).status, 402);
+  assert.equal((await a.buy(f.body(), undefined, { ip: "203.0.113.5" })).status, 429, "up to its own cap of 3");
+  assert.equal((await a.buy(f.body(), undefined, { ip: "198.51.100.7" })).status, 402, "another /16 is served");
+});
+
+test("F5r1-L5: a corrupt pending file is an error, never an empty store that the next write would overwrite", async () => {
+  const path = join(tmp(), "pend.json");
+  writeFileSync(path, "{not json");
+  const pend = new FilePending(path);
+  await assert.rejects(pend.put("a", "b", 60), /pending/i);
+  assert.equal(readFileSync(path, "utf8"), "{not json", "the file was left alone");
+  assert.equal(await new FilePending(join(tmp(), "none.json")).get("x"), null, "a missing file is just empty");
 });
