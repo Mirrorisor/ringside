@@ -1077,3 +1077,114 @@ test("held delete: with no upload in flight, or the chain already answered, noth
     await s.close();
   }
 });
+
+// ---- 9. Fix round 2 (F4r1-M1, F4r1-L1, F4r1-L2, F4r1-L3)
+
+test("F4r1-M1: an older delete during a replacement does not stop a later owner delete from writing its tombstone, and the replacement cannot be replayed", async () => {
+  const dir = tmp();
+  try {
+    const g = gated();
+    const store = new LadderDir(dir);
+    store.put(encodeLadder(ladder()), NOW - 100);
+    const d = deps({ store, load: async () => { g.enter(); await g.gate; return chainState(); } });
+    const s = await serve(d);
+    const v2 = upload(ladder({ depth: 3 }), NOW - 50);
+    try {
+      const post = s.post(v2);
+      await g.entered;
+      assert.equal((await httpDelete(s, NOW - 70)).status, 204, "an older delete (another device): it removes v1 but does not cover v2");
+      assert.equal(store.tombstone(ACCOUNT)?.issued, NOW - 70);
+      const later = httpDelete(s, NOW); // no ladder now: held until the chain read ends
+      assert.equal(await settledWithin(later, 150), false);
+      g.release();
+      assert.equal((await later).status, 204);
+      assert.equal(new LadderDir(dir).tombstone(ACCOUNT)?.issued, NOW, "the later delete is on disk when its 204 arrives");
+      assert.equal((await post).status, 409);
+      assert.equal(d.store.get(ACCOUNT), undefined);
+      // The captured replacement is refused again, with the process up and after a restart.
+      assert.equal((await s.post(v2)).status, 409, "replay, same process");
+    } finally {
+      await s.close();
+    }
+    const d2 = deps({ store: new LadderDir(dir) });
+    assert.deepEqual(await run(ladder({ depth: 3 }), d2, v2), DELETED, "replay after a restart");
+    assert.equal(d2.store.get(ACCOUNT), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("F4r1-L3: a tombstone write that fails is not counted as written, so a retry writes it", async () => {
+  const g = gated();
+  class FlakyStore extends MemoryLadderStore {
+    fail = true;
+    markDeleted(a, i, o) { if (this.fail) { this.fail = false; throw new Error("disk full"); } super.markDeleted(a, i, o); }
+  }
+  const store = new FlakyStore();
+  const d = deps({ store, verify: async () => { g.enter(); await g.gate; return true; } });
+  const u = upload(ladder(), NOW - 70);
+  const pending = checkUpload(u.enc, u.issued, u.sig, d);
+  await g.entered;
+  assert.throws(() => del(d, NOW - 60), /disk full/);
+  assert.equal(store.tombstone(ACCOUNT), undefined);
+  assert.deepEqual(del(d, NOW - 59), { ok: true, deleted: false });
+  assert.equal(store.tombstone(ACCOUNT)?.issued, NOW - 59, "the retry wrote it");
+  g.release();
+  assert.deepEqual(await pending, DELETED);
+});
+
+test("F4r1-L2: at most a few deletes wait on one upload; the rest are told to retry at once", async () => {
+  const g = gated();
+  const d = deps({ load: async () => { g.enter(); await g.gate; return chainState(); } });
+  const s = await serve(d);
+  try {
+    const kp = Keypair.generate();
+    const post = s.post(upload(strangerLadder(kp), NOW - 5, kp));
+    await g.entered;
+    const all = Array.from({ length: 10 }, () => httpDelete(s, NOW, kp));
+    await sleep(250);
+    const early = [];
+    await Promise.all(all.map((p, i) => settledWithin(p, 1).then((done) => { if (done) early.push(i); })));
+    assert.equal(early.length, 6, "10 deletes, 4 wait, 6 are answered at once");
+    for (const i of early) {
+      const r = await all[i];
+      assert.equal(r.status, 503);
+      assert.ok(Number(r.headers.get("retry-after")) > 0);
+    }
+    g.release();
+    const rest = await Promise.all(all.filter((_, i) => !early.includes(i)));
+    assert.deepEqual(rest.map((r) => r.status), [204, 204, 204, 204]);
+    await post;
+  } finally {
+    await s.close();
+  }
+});
+
+test("F4r1-L1: the wait limit counts from the chain read, not from the queue: a queued owner's delete is not timed out by the queue", async () => {
+  const dir = tmp();
+  try {
+    const g = gated();
+    let calls = 0;
+    const d = deps({ store: new LadderDir(dir), load: async () => { if (calls++ === 0) { g.enter(); await g.gate; } return chainState(); }, config: { deleteHoldMs: 150 } });
+    const s = await serve(d);
+    try {
+      const kp = Keypair.generate();
+      const slow = s.post(upload(strangerLadder(kp), NOW - 5, kp)); // takes the queue's one slot, waiting on the chain
+      await g.entered;
+      const post = s.post(upload(ladder(), NOW - 5)); // the owner's, queued behind it
+      await sleep(50);
+      const del1 = httpDelete(s, NOW);
+      await sleep(500);
+      assert.equal(await settledWithin(del1, 1), false, "still waiting after 3 hold limits, because its own chain read has not begun");
+      g.release();
+      assert.equal((await del1).status, 204);
+      assert.equal(new LadderDir(dir).tombstone(ACCOUNT)?.issued, NOW);
+      await slow;
+      assert.equal((await post).status, 409);
+    } finally {
+      await s.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
