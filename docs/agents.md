@@ -115,10 +115,11 @@ The facilitator prints this rule at startup and then checks the node before it l
 
 The startup check is an early warning, not the only guard (P-H1). Every drop proof re-checks the node itself: `getIdentity` must still equal the
 identity pinned at startup (read before the second status read and again at the end; a change answers `unconfirmed` and raises an alert), the
-node's oldest slot must reach the send slot on both status reads, and the node must hold every block of the landing window. The last is read as
-`getBlocks(send slot, a slot at or past the block at the last valid height)` plus `getBlock` of the first and last block: the block before the first
-must lie before the send slot, the last block must be at or past the last valid height, and the number of blocks listed must equal the span of
-their block heights (skipped slots are not holes). Any gap, or any failed read, leaves the payment `unconfirmed` and the nonce held.
+node's oldest slot must reach the send slot on both status reads, and the node must serve every block of the landing window. That is read
+directly: `getBlocks` lists the window (send slot to the block at the last valid height plus the 150-block margin; one listing more than 4,096
+blocks is not trusted), then every listed block is fetched with `getBlock(..., signatures)`, eight at a time, and searched for the signature
+(found: the payment landed). A listed block that fails to fetch or has no signature list, a parent or height that does not follow the previous block,
+or a last block short of the margin leaves the payment `unconfirmed` and the nonce held. The last status read comes after this scan.
 **Mainnet needs an operator-run node.** A provider endpoint can fail over between the reads of one proof, which no client-side check can fully see.
 
 **Stores.** The facilitator, the credit issuer and the indexer's paid reads need `FACILITATOR_REDIS_URL`, `ISSUER_REDIS_URL` or

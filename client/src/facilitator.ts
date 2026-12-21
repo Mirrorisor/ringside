@@ -186,6 +186,9 @@ type Checked = { ok: true; payer: Address; nonce: string; amount: bigint; signed
  * one node knew, and a node that lags the one that validated the payer's blockhash would under-estimate it.
  */
 const DROP_MARGIN_BLOCKS = 150n;
+/** The most blocks a drop proof will read: a blockhash is valid for about 150 blocks, plus the margin. Far more means the window is not trusted. */
+const MAX_WINDOW_BLOCKS = 4_096;
+const BLOCK_FETCH_CONCURRENCY = 8;
 
 const u32 = (d: Uint8Array, o: number) => Buffer.from(d.buffer, d.byteOffset, d.byteLength).readUInt32LE(o);
 const u64 = (d: Uint8Array, o: number) => Buffer.from(d.buffer, d.byteOffset, d.byteLength).readBigUInt64LE(o);
@@ -573,7 +576,7 @@ export class Facilitator {
       getMinimumLedgerSlot(): { send(): Promise<bigint | number> };
       getIdentity(): { send(): Promise<{ identity: string }> };
       getBlocks(a: bigint, b: bigint, c: unknown): { send(): Promise<Array<bigint | number>> };
-      getBlock(slot: bigint, c: unknown): { send(): Promise<{ blockHeight: bigint | number | null; parentSlot: bigint | number } | null> };
+      getBlock(slot: bigint, c: unknown): { send(): Promise<unknown> };
     };
     const finalizedHeight = async () => BigInt(await rpcRetry(() => rpcx.getBlockHeight({ commitment: "finalized" }).send()));
     // A "not found" is evidence only if this node's ledger reaches back to the send slot. A node with a short
@@ -601,32 +604,54 @@ export class Facilitator {
       }
       return false;
     };
-    // No hole in the node's ledger across the landing window: every block from the send slot up to the block at
-    // the last valid height is present, so a transaction that landed in any of them would be found. Skipped slots
-    // (no block was produced) are not holes, so the proof counts blocks by height, not slots: the blocks listed must
-    // equal the span of their block heights, the block before the first must lie before the send slot, and the last
-    // block must be at or past the last valid height.
-    const windowPresent = async () => {
+    // The direct block scan (P-H1-M): every block from the send slot to the block at lastValid + the drop margin is read
+    // and searched for the signature. "listed" is not "present": a block that is listed (rooted) but whose data or
+    // transaction statuses are missing would read as "not found" and pass any count check. So any block that fails to
+    // fetch, or comes back without its signature list, is no proof; a block that holds the signature is the answer (landed).
+    // Heights and parents are checked on the fetched blocks themselves: each block's parent is the previous listed block,
+    // the first block's parent lies before the send slot, heights are consecutive, and the last is at or past lastValid + margin.
+    // Skipped slots (no block produced) are not holes, so slots are never counted. The window is bounded by the blockhash's
+    // validity (about 150 blocks) plus the margin; one that lists far more blocks than that is not proven.
+    const scanWindow = async (): Promise<"landed" | "clean" | "unproven"> => {
       try {
         const start = BigInt(rec.sendSlot as string);
-        const lastValid = BigInt(rec.lastValid as string);
+        const through = BigInt(rec.lastValid as string) + DROP_MARGIN_BLOCKS;
         const fh = await finalizedHeight();
         const fs = BigInt(await rpcRetry(() => rpcx.getSlot({ commitment: "finalized" }).send()));
-        // Slots are at least as many as blocks, so the block at the last valid height sits at or before this slot.
-        let end = fs - (fh - lastValid) + 32n;
+        if (fh <= through) return "unproven";
+        // Slots are at least as many as blocks, so the block at `through` sits at or before this slot (plus slack for the two reads).
+        let end = fs - (fh - through) + 32n;
         if (end > fs) end = fs;
-        if (end < start) return false;
+        if (end < start) return "unproven";
         const blocks = (await rpcRetry(() => rpcx.getBlocks(start, end, { commitment: "finalized" }).send())).map(BigInt);
-        if (blocks.length === 0) return false;
-        const cfg = { commitment: "finalized", transactionDetails: "none", rewards: false, maxSupportedTransactionVersion: 0 };
-        const first = await rpcRetry(() => rpcx.getBlock(blocks[0], cfg).send());
-        const last = await rpcRetry(() => rpcx.getBlock(blocks[blocks.length - 1], cfg).send());
-        if (!first || !last || first.blockHeight === null || last.blockHeight === null) return false;
-        if (BigInt(first.parentSlot) >= start) return false; // a block between the send slot and the first listed one is missing
-        if (BigInt(last.blockHeight) < lastValid) return false; // the window is not covered to the last valid height
-        return BigInt(last.blockHeight) - BigInt(first.blockHeight) + 1n === BigInt(blocks.length);
+        if (blocks.length === 0 || blocks.length > MAX_WINDOW_BLOCKS) return "unproven";
+        const cfg = { commitment: "finalized", transactionDetails: "signatures", rewards: false, maxSupportedTransactionVersion: 0 };
+        const got: Array<{ blockHeight: bigint | number | null; parentSlot: bigint | number; signatures?: string[] } | null> = new Array(blocks.length).fill(null);
+        let next = 0, bad = false, found = false;
+        const worker = async () => {
+          while (!bad && !found) {
+            const i = next++;
+            if (i >= blocks.length) return;
+            const blk = (await rpcRetry(() => rpcx.getBlock(blocks[i], cfg).send())) as (typeof got)[number];
+            if (!blk || !Array.isArray(blk.signatures) || blk.blockHeight === null || blk.blockHeight === undefined) {
+              bad = true;
+              return;
+            }
+            if (blk.signatures.includes(rec.signature)) found = true;
+            got[i] = blk;
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(BLOCK_FETCH_CONCURRENCY, blocks.length) }, worker));
+        if (found) return "landed";
+        if (bad) return "unproven";
+        if (BigInt(got[0]!.parentSlot) >= start) return "unproven"; // a block between the send slot and the first listed one is missing
+        for (let i = 1; i < blocks.length; i++) {
+          if (BigInt(got[i]!.parentSlot) !== blocks[i - 1]) return "unproven";
+          if (BigInt(got[i]!.blockHeight as bigint) !== BigInt(got[i - 1]!.blockHeight as bigint) + 1n) return "unproven";
+        }
+        return BigInt(got[blocks.length - 1]!.blockHeight as bigint) >= through ? "clean" : "unproven";
       } catch {
-        return false;
+        return "unproven";
       }
     };
     const first = await this.confirm(rec.signature, true);
@@ -637,13 +662,15 @@ export class Facilitator {
     const expired = async () => (await finalizedHeight()) > BigInt(rec.lastValid as string) + DROP_MARGIN_BLOCKS;
     try {
       if (!(await sameNode()) || !(await covered()) || !(await expired())) return "pending";
+      // The block scan comes before the last status read, so that read cannot be older than the evidence it is checked against.
+      const scan = await scanWindow();
+      if (scan === "landed") return settle("landed");
+      if (scan !== "clean") return "pending";
       await sleep(this.opts.dropGapMs ?? 1_000);
       const second = await this.confirm(rec.signature, true);
       if (second === "confirmed") return settle("landed");
       if (second === "failed") return settle("failed");
       if (second !== "none" || !(await sameNode()) || !(await covered()) || !(await expired())) return "pending";
-      // Last, so the proof's evidence is the node's whole answer to this proof: the blocks, then the node again.
-      if (!(await windowPresent()) || !(await sameNode())) return "pending";
     } catch {
       return "pending";
     }

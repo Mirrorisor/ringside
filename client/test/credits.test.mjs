@@ -643,7 +643,7 @@ async function world({ status = { v: null }, settlerWrap, issuerOpts = {}, final
     // A complete ledger: one block per slot, block height = slot - 400.
     getSlot: () => ({ send: async () => chain.finalizedHeight + 400n }),
     getBlocks: (a, b) => ({ send: async () => { const out = []; for (let x = BigInt(a); x <= BigInt(b); x++) out.push(x); return out; } }),
-    getBlock: (slot) => ({ send: async () => ({ blockHeight: BigInt(slot) - 400n, parentSlot: BigInt(slot) - 1n }) }),
+    getBlock: (slot) => ({ send: async () => ({ blockHeight: BigInt(slot) - 400n, parentSlot: BigInt(slot) - 1n, signatures: [] }) }),
     getSignatureStatuses: () => ({ send: async () => ({ value: [status.v ? { err: null, confirmationStatus: status.v } : null] }) }),
   };
   const facilitator = new Facilitator(rpc, feePayer, {
