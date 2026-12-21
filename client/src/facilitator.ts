@@ -682,7 +682,7 @@ export class Facilitator {
     const expired = async () => (await finalizedHeight()) > BigInt(rec.lastValid as string) + DROP_MARGIN_BLOCKS;
     // The drop proof is heavy (a read of every block of the window), so it runs once at a time per record, a finished
     // proof's "not proven" answer is reused for a while, and only so many run at once. The cheap status read above runs every time.
-    return this.proveDrop(key, async () => {
+    return this.proveDrop(key, rec.payer, async () => {
       try {
         if (!(await sameNode()) || !(await covered()) || !(await expired())) return "pending";
         // The block scan comes before the last status read, so that read cannot be older than the evidence it is checked against.
@@ -706,15 +706,21 @@ export class Facilitator {
   private lastProof = new Map<string, number>();
   private proofsRunning = 0;
   /** Single-flight per record, a short memory of "not proven", and a bound on proofs running at once. */
-  private proveDrop(key: string, run: () => Promise<"landed" | "dropped" | "failed" | "pending">): Promise<"landed" | "dropped" | "failed" | "pending"> {
+  private proofPayers = new Set<string>();
+  private proveDrop(key: string, payer: string, run: () => Promise<"landed" | "dropped" | "failed" | "pending">): Promise<"landed" | "dropped" | "failed" | "pending"> {
     const running = this.proofs.get(key);
     if (running) return running;
     const interval = this.opts.proofIntervalMs ?? 30_000;
     const last = this.lastProof.get(key);
     if (interval > 0 && last !== undefined && Date.now() - last < interval) return Promise.resolve("pending");
     if (this.proofsRunning >= (this.opts.maxConcurrentProofs ?? 4)) return Promise.resolve("pending");
+    // One payer holds at most one slot: records signed with nearly expired blockhashes are cheap to make, and many of
+    // them must not take every slot from other payers' records. The others wait for their next try.
+    if (this.proofPayers.has(payer)) return Promise.resolve("pending");
+    this.proofPayers.add(payer);
     this.proofsRunning++;
     const p = run().finally(() => {
+      this.proofPayers.delete(payer);
       this.proofsRunning--;
       this.proofs.delete(key);
       if (this.lastProof.size > 10_000) this.lastProof.clear();
@@ -765,8 +771,11 @@ export class Facilitator {
     try {
       for (;;) {
         const st = (await rpcRetry(() => statuses([signature], ...(retry ? [{ searchTransactionHistory: true }] : [])).send())).value[0];
-        if (st && st.err !== null && st.err !== undefined && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return "failed";
-        if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return "confirmed";
+        const settled = st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized");
+        if (st && settled && st.err !== null && st.err !== undefined) return "failed";
+        // Paid only when the node says so outright: an err field that is present and null. A status with no err field (a
+        // non-conforming layer in front of the node) is neither paid nor evidence of anything: it stays unknown.
+        if (st && settled && "err" in st) return "confirmed";
         if (Date.now() >= deadline) return retry && !st ? "none" : "unknown";
         await sleep(pollMs);
       }
