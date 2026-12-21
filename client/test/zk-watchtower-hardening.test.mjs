@@ -1044,3 +1044,125 @@ test("F4-L4 (credits): the same ladder sent again after a delete signed earlier,
   assert.deepEqual(await pending, { ok: false, status: 409, error: "changed" }, "nothing stored; the owner sends it again");
   assert.equal(d.store.get(ACCOUNT), undefined);
 });
+
+// ---- 8. A delete that arrives while the chain read is pending waits for it (durable before the 204)
+
+const httpDelete = (s, issued, kp = ownerKp) => fetch(`${s.base}/v1/ladder/${ACCOUNT.toBase58()}`, {
+  method: "DELETE",
+  headers: { "x-ringside-issued": String(issued), "x-ringside-signature": sign(delMsg(issued), kp), "x-ringside-owner": kp.publicKey.toBase58() },
+});
+const settledWithin = (p, ms) => Promise.race([p.then(() => true), sleep(ms).then(() => false)]);
+const tombstones = (dir) => readdirSync(dir).filter((n) => n.endsWith(".deleted"));
+
+test("held delete: during a pending chain read the 204 waits, and arrives only after the tombstone is on disk", async () => {
+  const dir = tmp();
+  try {
+    const g = gated();
+    const d = deps({ store: new LadderDir(dir), load: async () => { g.enter(); await g.gate; return chainState(); } });
+    const s = await serve(d);
+    try {
+      const post = s.post(upload(ladder(), NOW - 5));
+      await g.entered;
+      const del1 = httpDelete(s, NOW);
+      assert.equal(await settledWithin(del1, 200), false, "no answer while the chain read is pending");
+      assert.deepEqual(tombstones(dir), [], "nothing written yet");
+      g.release();
+      const r = await del1;
+      assert.equal(r.status, 204);
+      assert.equal(new LadderDir(dir).tombstone(ACCOUNT)?.issued, NOW, "on disk when the 204 arrives");
+      assert.equal((await post).status, 409);
+    } finally {
+      await s.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("held delete: a stranger's delete during its own pending chain read gets the same 204 once the chain answers, and writes nothing", async () => {
+  const dir = tmp();
+  try {
+    const g = gated();
+    const d = deps({ store: new LadderDir(dir), load: async () => { g.enter(); await g.gate; return chainState(); } });
+    const s = await serve(d);
+    try {
+      const kp = Keypair.generate();
+      const post = s.post(upload(strangerLadder(kp), NOW - 5, kp));
+      await g.entered;
+      const del1 = httpDelete(s, NOW, kp);
+      assert.equal(await settledWithin(del1, 150), false);
+      g.release();
+      assert.equal((await del1).status, 204, "the answer a stranger's delete always gets");
+      assert.deepEqual(tombstones(dir), [], "nothing on disk");
+      assert.equal((await post).status, 409);
+      assert.deepEqual(tombstones(dir), []);
+    } finally {
+      await s.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("held delete: a chain read that fails answers 503 with Retry-After, and the upload stays refused", async () => {
+  const dir = tmp();
+  try {
+    const g = gated();
+    const d = deps({ store: new LadderDir(dir), load: async () => { g.enter(); await g.gate; throw new Error("rpc"); } });
+    const s = await serve(d);
+    try {
+      const post = s.post(upload(ladder(), NOW - 5));
+      await g.entered;
+      const del1 = httpDelete(s, NOW);
+      await sleep(100); // the delete has reached the server and is waiting
+      g.release();
+      const r = await del1;
+      assert.equal(r.status, 503);
+      assert.ok(Number(r.headers.get("retry-after")) > 0);
+      assert.equal((await post).status, 503, "the upload ends with the chain error and stores nothing");
+      assert.equal(d.store.get(ACCOUNT), undefined);
+      assert.equal((await httpDelete(s, NOW + 1)).status, 204, "a retry, with nothing in flight, is answered as any delete");
+    } finally {
+      await s.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("held delete: past the hold limit the answer is 503 with Retry-After, and the upload is still refused when the chain answers", async () => {
+  const dir = tmp();
+  try {
+    const g = gated();
+    const d = deps({ store: new LadderDir(dir), load: async () => { g.enter(); await g.gate; return chainState(); }, config: { deleteHoldMs: 150 } });
+    const s = await serve(d);
+    try {
+      const post = s.post(upload(ladder(), NOW - 5));
+      await g.entered;
+      const r = await httpDelete(s, NOW);
+      assert.equal(r.status, 503);
+      assert.ok(Number(r.headers.get("retry-after")) > 0);
+      g.release();
+      const resp = await post;
+      assert.equal(resp.status, 409);
+      assert.deepEqual(await resp.json(), { error: "deleted" });
+      assert.equal(d.store.get(ACCOUNT), undefined);
+    } finally {
+      await s.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("held delete: with no upload in flight, or the chain already answered, nothing waits", async () => {
+  const d = deps();
+  const s = await serve(d);
+  try {
+    const t = Date.now();
+    assert.equal((await httpDelete(s, NOW)).status, 204);
+    assert.ok(Date.now() - t < 500);
+  } finally {
+    await s.close();
+  }
+});

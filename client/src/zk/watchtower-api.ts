@@ -71,6 +71,8 @@ export interface ApiConfig {
   limiterKeys?: number;
   /** Rate-limit window in seconds (default 600). */
   rateWindowSecs?: number;
+  /** Longest (ms) a delete waits for the chain read of the same owner's upload of that account before answering 503 (default 10,000). */
+  deleteHoldMs?: number;
   /** After an accepted read, how long (ms) the state file may lag behind before it is written, so a burst is one write (default 1,000). */
   stateSaveMs?: number;
   /** After a change to the limiter tables only (a counted request), how long (ms) before the state file is written (default 5,000). */
@@ -277,7 +279,18 @@ const busyOwners = new WeakMap<ApiDeps, Set<string>>();
  *   stranger's uploads, which never get that far, can never make the watchtower write or take the owner's place (F4-L1).
  * - `kept` is set when this upload's delete has been written: at most one write per upload.
  */
-interface Inflight { issued: number; deleteAt?: number; verified?: boolean; kept?: boolean }
+interface Inflight {
+  issued: number; deleteAt?: number; verified?: boolean; kept?: boolean;
+  /**
+   * What the chain read said about the signer, once it has: "owner" (the signer owns the account; a delete noted before that is on disk by
+   * now), "other", or "error" (the read failed, or the upload ended without one). A delete that arrives before then waits for it, so it
+   * is answered only when it can be made durable, or known not to need it.
+   */
+  verdict: Promise<Verdict>;
+  decide: (v: Verdict) => void;
+  decided: boolean;
+}
+type Verdict = "owner" | "other" | "error";
 const inflightUploads = new WeakMap<ApiDeps, Map<string, Inflight>>();
 const inflightKey = (account: PublicKey, owner: PublicKey) => `${account.toBase58()}:${owner.toBase58()}`;
 
@@ -391,10 +404,12 @@ export function startUpload(bytes: Uint8Array, issued: number, signatureB64: str
   let flights = inflightUploads.get(d);
   if (!flights) inflightUploads.set(d, (flights = new Map()));
   const flightKey = inflightKey(l.account, l.owner);
-  const flight: Inflight = { issued };
+  let decide!: (v: Verdict) => void;
+  const verdict = new Promise<Verdict>((r) => { decide = r; });
+  const flight: Inflight = { issued, verdict, decided: false, decide: (v) => { if (!flight.decided) { flight.decided = true; decide(v); } } };
   flights.set(flightKey, flight);
   let released = false;
-  const release = () => { if (!released) { released = true; busy!.delete(who); if (flights!.get(flightKey) === flight) flights!.delete(flightKey); } };
+  const release = () => { if (!released) { released = true; flight.decide("error"); busy!.delete(who); if (flights!.get(flightKey) === flight) flights!.delete(flightKey); } };
   return {
     cancel: release,
     run: async (creditHeader = credit) => {
@@ -412,6 +427,16 @@ function capsRefusal(l: Ladder, existing: StoredLadder | undefined, d: ApiDeps):
   if (d.store.countByOwner(l.owner) + (existing ? 0 : 1) > ownerCap) return refuse(429, "cap");
   if (d.store.size() + (existing ? 0 : 1) > totalCap) return refuse(429, "cap");
   return undefined;
+}
+
+/**
+ * For a delete just accepted by `checkDelete` with no ladder held: the promise to wait for when the signer's own upload of the account is
+ * still waiting on the chain read, else undefined. Resolves "owner" once the delete is on disk, "other" when the signer does not own the
+ * account (nothing is written, as for any stranger), "error" when the read failed. It is the same wait for the owner and a stranger.
+ */
+export function heldDelete(d: ApiDeps, account: PublicKey, owner: PublicKey, issued: number): Promise<Verdict> | undefined {
+  const f = inflightUploads.get(d)?.get(inflightKey(account, owner));
+  return f && !f.decided && issued >= f.issued ? f.verdict : undefined;
 }
 
 /** Fisher-Yates with a CSPRNG, so which proof is checked first cannot be planned around. */
@@ -458,13 +483,27 @@ async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, issued: 
   try {
     s = await d.chain.load(l.account, l.market);
   } catch {
+    flight.decide("error");
     return refuse(503, "chain");
   }
   const a = s.account;
+  // The chain has answered, so a delete waiting on it can be settled: made durable if the signer owns the account, else left alone.
+  if (!a || !a.owner.equals(l.owner)) flight.decide("other");
+  else {
+    flight.verified = true;
+    if (flight.deleteAt !== undefined && !flight.kept) {
+      try {
+        d.store.markDeleted(l.account, flight.deleteAt, l.owner);
+        flight.kept = true;
+      } catch {
+        flight.decide("error"); // not on disk: the waiting delete is not acknowledged; settle tries again before this upload ends
+      }
+    }
+    flight.decide("owner");
+  }
   if (!a) return refuse(409, "account");
   if (a.status !== "Open") return refuse(409, "closed");
   if (!a.owner.equals(l.owner) || !a.market.equals(l.market)) return refuse(409, "owner");
-  flight.verified = true;
   if (!sameBytes(a.commitment, l.commitment)) return refuse(409, "commitment");
   if (a.paramsVersion !== l.paramsVersion) return refuse(409, "params");
   if (!s.entry || !s.entry.refresher.equals(l.watchtower) || !sameBytes(s.entry.commitment, a.commitment)) return refuse(409, "entry");
@@ -621,6 +660,9 @@ export function saveApiState(d: ApiDeps): void {
   savers.get(d)?.();
 }
 
+/** How long a delete waits for a pending chain read before 503 (ms). */
+export const DEFAULT_DELETE_HOLD_MS = 10_000;
+
 /** Debounce defaults (ms): accepted reads are written within a second, limiter-only changes within five. */
 export const DEFAULT_STATE_SAVE_MS = 1_000;
 export const DEFAULT_STATE_LIMITER_SAVE_MS = 5_000;
@@ -632,8 +674,8 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
   }
   checkApiConfig(d.config);
   const serial = new Serial();
-  const send = (res: http.ServerResponse, status: number, body?: unknown) => {
-    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+  const send = (res: http.ServerResponse, status: number, body?: unknown, extra?: Record<string, string>) => {
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...extra });
     res.end(body === undefined ? undefined : JSON.stringify(body));
   };
   const readBody = (req: http.IncomingMessage) =>
@@ -910,6 +952,14 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
         const named = parseKey(header(req, "x-ringside-watchtower") ?? "");
         const r = claimed ? checkDelete(account, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d, claimed, clientIp(req), named) : refuse(401, "signature");
         if (!r.ok) return send(res, r.status, { error: r.error });
+        // The signer's own upload of this account is waiting on the chain read: the answer waits too, so a 204 means the delete is durable.
+        const hold = !r.deleted && claimed ? heldDelete(d, account, claimed, parseIssued(header(req, "x-ringside-issued"))) : undefined;
+        if (hold) {
+          let timer: NodeJS.Timeout | undefined;
+          const v = await Promise.race([hold, new Promise<Verdict>((resolve) => { timer = setTimeout(() => resolve("error"), d.config.deleteHoldMs ?? DEFAULT_DELETE_HOLD_MS); })]);
+          clearTimeout(timer);
+          if (v === "error") return send(res, 503, { error: "chain" }, { "retry-after": "5" });
+        }
         return send(res, 204);
       }
       return send(res, 404, { error: "route" });
