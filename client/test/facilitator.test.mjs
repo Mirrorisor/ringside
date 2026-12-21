@@ -38,7 +38,8 @@ function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, block
   // A tiny chain: one block per slot, block height = slot - 400 - (skipped slots below it). "skipped" slots never had a
   // block (normal); "holes" are blocks the chain has but this node's ledger lacks (a gap after a restart from a snapshot).
   let identity = "NodeA", identityThrows = false, blocksThrows = false;
-  const skipped = new Set(), holes = new Set(), unfetchable = new Set(), emptyData = new Set(), blockSigs = new Map();
+  const skipped = new Set(), holes = new Set(), unfetchable = new Set(), emptyData = new Set(), blockSigs = new Map(), blockErrs = new Map(), noMeta = new Set();
+  calls.getBlock = 0;
   const heightOf = (slot) => { let h = slot - 400n; for (const k of skipped) if (k < slot) h--; return h; };
   const finalizedSlot = () => finalizedHeight + 400n + BigInt(skipped.size);
   const present = (slot) => slot <= finalizedSlot() && !skipped.has(slot) && !holes.has(slot) && slot >= (typeof minLedger === "function" ? minLedger() : minLedger);
@@ -68,7 +69,8 @@ function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, block
     setIdentityThrows: (v) => { identityThrows = v; },
     getSlot: () => ({ send: async () => finalizedSlot() }),
     getBlocks: (a, b) => ({ send: async () => { calls.blocks++; if (blocksThrows) throw new Error("503"); const out = []; for (let x = BigInt(a); x <= BigInt(b); x++) if (present(x)) out.push(x); return out; } }),
-    getBlock: (slot) => ({ send: async () => {
+    getBlock: (slot, cfg) => ({ send: async () => {
+      calls.getBlock++;
       slot = BigInt(slot);
       if (!present(slot)) throw new Error("Block not available for slot " + slot);
       let parent = slot - 1n;
@@ -76,8 +78,14 @@ function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, block
       if (unfetchable.has(slot)) throw new Error("Slot " + slot + " was skipped, or missing in long-term storage");
       // A block the node lists but whose transaction data is not there: no signatures field at all.
       if (emptyData.has(slot)) return { blockHeight: heightOf(slot), parentSlot: parent };
+      if (cfg?.transactionDetails === "accounts") {
+        // The same block with each transaction's meta (err), as the node returns it.
+        return { blockHeight: heightOf(slot), parentSlot: parent, transactions: (blockSigs.get(slot) ?? []).map((sig) => ({ transaction: { signatures: [sig] }, meta: noMeta.has(sig) ? null : { err: blockErrs.get(sig) ?? null } })) };
+      }
       return { blockHeight: heightOf(slot), parentSlot: parent, signatures: blockSigs.get(slot) ?? [] };
     } }),
+    setBlockErr: (sig, err) => { blockErrs.set(sig, err); },
+    setNoMeta: (sig) => { noMeta.add(sig); },
     setUnfetchable: (xs) => { unfetchable.clear(); xs.forEach((x) => unfetchable.add(x)); },
     setEmptyData: (xs) => { emptyData.clear(); xs.forEach((x) => emptyData.add(x)); },
     setBlockSigs: (slot, sigs) => { blockSigs.set(slot, sigs); },
@@ -105,6 +113,7 @@ async function setup(rpcOpts = {}, extra = {}) {
     budget: extra.budget ?? new MemoryBudget(),
     confirm: { timeoutMs: 50, pollMs: 5 },
     dropGapMs: 0,
+    proofIntervalMs: 0,
     pinnedIdentity: "NodeA",
     alert: (m) => alerts.push(m),
     now: () => clock.t,
@@ -859,4 +868,85 @@ test("P-H1-L2: the last status read comes after the block scan", async () => {
   s.rpc.getSignatureStatuses = (...a) => { order.push("status"); return gs(...a); };
   assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "transaction_dropped");
   assert.ok(order.lastIndexOf("status") > order.lastIndexOf("blocks"), order.join(","));
+});
+
+// --- fix round 2 ---
+
+test("F5r1-M2: a transaction that failed on chain and is found by the block scan is failed, never paid (the status read lags)", async () => {
+  const s = await setup({ status: null });
+  const w = await unconfirmed(s);
+  s.rpc.setFinalizedHeight(1_301n);
+  s.rpc.setBlockSigs(1_000n, ["FakeSig1"]);
+  s.rpc.setBlockErr("FakeSig1", { InstructionError: [2, { Custom: 1 }] });
+  const r = await s.f.settle(s.payment(w), s.req());
+  assert.notEqual(r.success, true, "a failed payment is never reported paid");
+  assert.equal(r.errorReason, "transaction_failed");
+  // The nonce was released as not paid: the quote can be paid again.
+  s.rpc.setBlockSigs(1_000n, []);
+  s.rpc.setStatus("confirmed");
+  const fresh = await s.build([s.ixs.limit(), s.ixs.price(2_000n), s.ixs.transfer(), s.ixs.memo()]);
+  assert.equal((await s.f.settle(s.payment(fresh), s.req())).success, true);
+});
+
+test("F5r1-M2: a found transaction whose meta is missing is unproven; one that succeeded is landed; a failed status is failed", async () => {
+  const s = await setup({ status: null });
+  const w = await unconfirmed(s);
+  s.rpc.setFinalizedHeight(1_301n);
+  s.rpc.setBlockSigs(1_000n, ["FakeSig1"]);
+  s.rpc.setNoMeta("FakeSig1");
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  const s2 = await setup({ status: null });
+  const w2 = await unconfirmed(s2);
+  s2.rpc.setFinalizedHeight(1_301n);
+  s2.rpc.setBlockSigs(1_000n, ["FakeSig1"]);
+  assert.equal((await s2.f.settle(s2.payment(w2), s2.req())).success, true);
+  const s3 = await setup({ status: "confirmed", chainErr: { InstructionError: [0, "x"] } });
+  assert.equal((await s3.f.settle(s3.payment(await s3.good()), s3.req())).errorReason, "transaction_failed");
+});
+
+test("F5r1-M3: 40 concurrent retries of one record make one proof's worth of getBlock calls", async () => {
+  const one = await setup({ status: null });
+  const w1 = await unconfirmed(one);
+  one.rpc.setFinalizedHeight(1_301n);
+  assert.equal((await one.f.settle(one.payment(w1), one.req())).errorReason, "transaction_dropped");
+  const perProof = one.rpc.calls.getBlock;
+  assert.ok(perProof > 100);
+  const s = await setup({ status: null });
+  const w = await unconfirmed(s);
+  s.rpc.setFinalizedHeight(1_301n);
+  const outs = await Promise.all(Array.from({ length: 40 }, () => s.f.settle(s.payment(w), s.req())));
+  assert.ok(outs.every((o) => o.errorReason === "transaction_dropped" || o.errorReason === "unconfirmed"));
+  assert.ok(s.rpc.calls.getBlock <= perProof + 8, "getBlock calls: " + s.rpc.calls.getBlock + " vs one proof " + perProof);
+});
+
+test("F5r1-M3: a proof that ended unproven is not repeated within the interval, but a landed payment is still collected at once", async () => {
+  const s = await setup({ status: null }, { opts: { proofIntervalMs: 60_000 } });
+  const w = await unconfirmed(s);
+  s.rpc.setFinalizedHeight(1_301n);
+  s.rpc.setHoles([700n]);
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  const n = s.rpc.calls.getBlock + s.rpc.calls.blocks;
+  for (let i = 0; i < 5; i++) assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+  assert.equal(s.rpc.calls.getBlock + s.rpc.calls.blocks, n, "no further scans inside the interval");
+  s.rpc.setStatus("confirmed");
+  assert.equal((await s.f.settle(s.payment(w), s.req())).success, true, "the cheap status read still runs every time");
+});
+
+test("F5r1-M3: the number of proofs running at once is bounded", async () => {
+  const s = await setup({ status: null }, { opts: { maxConcurrentProofs: 1 } });
+  const NONCE2 = "q_0123456789abcdefXYA";
+  const w1 = await unconfirmed(s);
+  const w2 = await s.build([s.ixs.limit(), s.ixs.price(), s.ixs.transfer(), s.ixs.memo(NONCE2)]);
+  const req2 = s.req({ extra: { feePayer: s.feePayer.address, nonce: NONCE2 } });
+  assert.equal((await s.f.settle(s.payment(w2, req2), req2)).errorReason, "unconfirmed");
+  s.rpc.setFinalizedHeight(1_301n);
+  const outs = await Promise.all([s.f.settle(s.payment(w1), s.req()), s.f.settle(s.payment(w2, req2), req2)]);
+  assert.deepEqual(outs.map((o) => o.errorReason).sort(), ["transaction_dropped", "unconfirmed"], "one proof ran, the other waited");
+});
+
+test("F5r1-L1: with minBlockSignatures set, a block with an empty list is not proof", async () => {
+  const s = await setup({ status: null }, { opts: { minBlockSignatures: 1 } });
+  const w = await unconfirmed(s);
+  s.rpc.setFinalizedHeight(1_301n);
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
 });

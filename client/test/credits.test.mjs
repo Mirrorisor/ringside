@@ -648,7 +648,7 @@ async function world({ status = { v: null }, settlerWrap, issuerOpts = {}, final
   };
   const facilitator = new Facilitator(rpc, feePayer, {
     config: { network: X402_NETWORKS.devnet, usdcMint: DEVNET_USDC, usdcDecimals: 6, treasury, treasuryUsdc },
-    spent: new MemorySpent(), budget: new MemoryBudget(), confirm, log: () => {},
+    spent: new MemorySpent(), budget: new MemoryBudget(), confirm, proofIntervalMs: 0, log: () => {},
   });
   const keys = new KeyStore(tmp());
   const clock = { t: DEC31 };

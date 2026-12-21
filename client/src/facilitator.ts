@@ -144,6 +144,12 @@ export interface FacilitatorOptions {
    * and answers "unconfirmed" (and calls alert) when it no longer matches: the URL now reaches another node.
    */
   pinnedIdentity?: string;
+  /** Least time between two drop proofs of one record (default 30 s). A proof that ends "not proven" is not repeated sooner; the cheap status read still runs on every retry. */
+  proofIntervalMs?: number;
+  /** Most drop proofs running at once (default 4); past it a record stays unconfirmed until a later try. */
+  maxConcurrentProofs?: number;
+  /** A block with fewer signatures than this is not proof (0 by default; the service sets 1, as every real block carries vote transactions). */
+  minBlockSignatures?: number;
   /** Operator alert for a node that changed under a drop proof (P-H1). Defaults to console.error. */
   alert?: (message: string) => void;
   /** Gap between the two agreeing reads a drop needs (default 1 s), so one lagging node behind a balancer cannot decide alone. */
@@ -612,7 +618,7 @@ export class Facilitator {
     // the first block's parent lies before the send slot, heights are consecutive, and the last is at or past lastValid + margin.
     // Skipped slots (no block produced) are not holes, so slots are never counted. The window is bounded by the blockhash's
     // validity (about 150 blocks) plus the margin; one that lists far more blocks than that is not proven.
-    const scanWindow = async (): Promise<"landed" | "clean" | "unproven"> => {
+    const scanWindow = async (): Promise<"landed" | "failed" | "clean" | "unproven"> => {
       try {
         const start = BigInt(rec.sendSlot as string);
         const through = BigInt(rec.lastValid as string) + DROP_MARGIN_BLOCKS;
@@ -626,30 +632,44 @@ export class Facilitator {
         const blocks = (await rpcRetry(() => rpcx.getBlocks(start, end, { commitment: "finalized" }).send())).map(BigInt);
         if (blocks.length === 0 || blocks.length > MAX_WINDOW_BLOCKS) return "unproven";
         const cfg = { commitment: "finalized", transactionDetails: "signatures", rewards: false, maxSupportedTransactionVersion: 0 };
-        const got: Array<{ blockHeight: bigint | number | null; parentSlot: bigint | number; signatures?: string[] } | null> = new Array(blocks.length).fill(null);
-        let next = 0, bad = false, found = false;
+        // Streamed: each block's signature list is searched and dropped at once; only its parent and height are kept for the continuity check.
+        const parents: bigint[] = new Array(blocks.length);
+        const heights: bigint[] = new Array(blocks.length);
+        const minSigs = this.opts.minBlockSignatures ?? 0;
+        let next = 0, bad = false, hit = -1;
         const worker = async () => {
-          while (!bad && !found) {
+          while (!bad && hit < 0) {
             const i = next++;
             if (i >= blocks.length) return;
-            const blk = (await rpcRetry(() => rpcx.getBlock(blocks[i], cfg).send())) as (typeof got)[number];
-            if (!blk || !Array.isArray(blk.signatures) || blk.blockHeight === null || blk.blockHeight === undefined) {
+            const blk = (await rpcRetry(() => rpcx.getBlock(blocks[i], cfg).send())) as { blockHeight?: bigint | number | null; parentSlot?: bigint | number; signatures?: string[] } | null;
+            if (!blk || !Array.isArray(blk.signatures) || blk.signatures.length < minSigs || blk.blockHeight === null || blk.blockHeight === undefined || blk.parentSlot === undefined) {
               bad = true;
               return;
             }
-            if (blk.signatures.includes(rec.signature)) found = true;
-            got[i] = blk;
+            if (blk.signatures.includes(rec.signature)) {
+              hit = i;
+              return;
+            }
+            parents[i] = BigInt(blk.parentSlot);
+            heights[i] = BigInt(blk.blockHeight);
           }
         };
         await Promise.all(Array.from({ length: Math.min(BLOCK_FETCH_CONCURRENCY, blocks.length) }, worker));
-        if (found) return "landed";
-        if (bad) return "unproven";
-        if (BigInt(got[0]!.parentSlot) >= start) return "unproven"; // a block between the send slot and the first listed one is missing
-        for (let i = 1; i < blocks.length; i++) {
-          if (BigInt(got[i]!.parentSlot) !== blocks[i - 1]) return "unproven";
-          if (BigInt(got[i]!.blockHeight as bigint) !== BigInt(got[i - 1]!.blockHeight as bigint) + 1n) return "unproven";
+        if (hit >= 0) {
+          // Found. A transaction in a block can have failed (the fee is charged, nothing moves): only err == null is paid.
+          // The block is read again with each transaction's meta; no meta is no answer.
+          const full = (await rpcRetry(() => rpcx.getBlock(blocks[hit], { commitment: "finalized", transactionDetails: "accounts", rewards: false, maxSupportedTransactionVersion: 0 }).send())) as { transactions?: Array<{ transaction?: { signatures?: string[] }; meta?: { err?: unknown } | null }> } | null;
+          const tx = full?.transactions?.find((t) => t.transaction?.signatures?.includes(rec.signature));
+          if (!tx || !tx.meta || typeof tx.meta !== "object" || !("err" in tx.meta)) return "unproven";
+          return tx.meta.err === null ? "landed" : "failed";
         }
-        return BigInt(got[blocks.length - 1]!.blockHeight as bigint) >= through ? "clean" : "unproven";
+        if (bad) return "unproven";
+        if (parents[0] >= start) return "unproven"; // a block between the send slot and the first listed one is missing
+        for (let i = 1; i < blocks.length; i++) {
+          if (parents[i] !== blocks[i - 1]) return "unproven";
+          if (heights[i] !== heights[i - 1] + 1n) return "unproven";
+        }
+        return heights[blocks.length - 1] >= through ? "clean" : "unproven";
       } catch {
         return "unproven";
       }
@@ -660,21 +680,48 @@ export class Facilitator {
     if (first !== "none" || rec.lastValid === null || rec.sendSlot === undefined || rec.sendSlot === null) return "pending";
     if (this.nowMs() - rec.createdAt > (this.opts.historyWindowMs ?? 86_400_000)) return "pending";
     const expired = async () => (await finalizedHeight()) > BigInt(rec.lastValid as string) + DROP_MARGIN_BLOCKS;
-    try {
-      if (!(await sameNode()) || !(await covered()) || !(await expired())) return "pending";
-      // The block scan comes before the last status read, so that read cannot be older than the evidence it is checked against.
-      const scan = await scanWindow();
-      if (scan === "landed") return settle("landed");
-      if (scan !== "clean") return "pending";
-      await sleep(this.opts.dropGapMs ?? 1_000);
-      const second = await this.confirm(rec.signature, true);
-      if (second === "confirmed") return settle("landed");
-      if (second === "failed") return settle("failed");
-      if (second !== "none" || !(await sameNode()) || !(await covered()) || !(await expired())) return "pending";
-    } catch {
-      return "pending";
-    }
-    return settle("dropped");
+    // The drop proof is heavy (a read of every block of the window), so it runs once at a time per record, a finished
+    // proof's "not proven" answer is reused for a while, and only so many run at once. The cheap status read above runs every time.
+    return this.proveDrop(key, async () => {
+      try {
+        if (!(await sameNode()) || !(await covered()) || !(await expired())) return "pending";
+        // The block scan comes before the last status read, so that read cannot be older than the evidence it is checked against.
+        const scan = await scanWindow();
+        if (scan === "landed") return settle("landed");
+        if (scan === "failed") return settle("failed");
+        if (scan !== "clean") return "pending";
+        await sleep(this.opts.dropGapMs ?? 1_000);
+        const second = await this.confirm(rec.signature, true);
+        if (second === "confirmed") return settle("landed");
+        if (second === "failed") return settle("failed");
+        if (second !== "none" || !(await sameNode()) || !(await covered()) || !(await expired())) return "pending";
+      } catch {
+        return "pending";
+      }
+      return settle("dropped");
+    });
+  }
+
+  private proofs = new Map<string, Promise<"landed" | "dropped" | "failed" | "pending">>();
+  private lastProof = new Map<string, number>();
+  private proofsRunning = 0;
+  /** Single-flight per record, a short memory of "not proven", and a bound on proofs running at once. */
+  private proveDrop(key: string, run: () => Promise<"landed" | "dropped" | "failed" | "pending">): Promise<"landed" | "dropped" | "failed" | "pending"> {
+    const running = this.proofs.get(key);
+    if (running) return running;
+    const interval = this.opts.proofIntervalMs ?? 30_000;
+    const last = this.lastProof.get(key);
+    if (interval > 0 && last !== undefined && Date.now() - last < interval) return Promise.resolve("pending");
+    if (this.proofsRunning >= (this.opts.maxConcurrentProofs ?? 4)) return Promise.resolve("pending");
+    this.proofsRunning++;
+    const p = run().finally(() => {
+      this.proofsRunning--;
+      this.proofs.delete(key);
+      if (this.lastProof.size > 10_000) this.lastProof.clear();
+      this.lastProof.set(key, Date.now());
+    });
+    this.proofs.set(key, p);
+    return p;
   }
 
   private lastNodeAlert = 0;
@@ -718,7 +765,7 @@ export class Facilitator {
     try {
       for (;;) {
         const st = (await rpcRetry(() => statuses([signature], ...(retry ? [{ searchTransactionHistory: true }] : [])).send())).value[0];
-        if (st?.err && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return "failed";
+        if (st && st.err !== null && st.err !== undefined && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return "failed";
         if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return "confirmed";
         if (Date.now() >= deadline) return retry && !st ? "none" : "unknown";
         await sleep(pollMs);
@@ -997,6 +1044,7 @@ async function main() {
     disabled: () => truthy(process.env.FACILITATOR_DISABLED),
     ...(historyWindowMs !== undefined ? { historyWindowMs } : {}),
     ...(rpcCheck.identity ? { pinnedIdentity: rpcCheck.identity } : {}),
+    minBlockSignatures: 1,
   });
   const port = Number(env.FACILITATOR_PORT ?? 8790);
   // Resolve open payments soon after their last valid height passes, long before any RPC's history runs out.
