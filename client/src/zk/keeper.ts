@@ -105,8 +105,22 @@ export interface Action { kind: "fillOpen" | "fillClose" | "observe" | "forfeit"
  */
 export interface PlanState { slot: number; now: number; mark: bigint; markSlot: number; markTs?: number; market: ZkMarketView; accounts: ZkAccountView[]; ext?: ExtView; resolveStuck?: boolean; unusableClose?: ReadonlySet<string> }
 
-/** A pending Pyth close is "held" when an unusable target would leave it pending: see `planActions`. `inRangeFresh`: observed in range, unexpired, fresh. */
-export const closeHeld = (a: ZkAccountView, inRangeFresh: boolean): boolean => closeRequestedByProgram(a) || closeReliefApplies(a) || !inRangeFresh;
+/** What the program sees when `fill_close` observes the range from the pinned feed account (`fill_mark`: a price no older than a fill takes). */
+export interface CloseObservation { fillFresh: boolean; mark: bigint; markSlot: number; slot: number; now: number; maxAge: number }
+/**
+ * Mirrors `fill_close` on an unusable Pyth target: the close is "held" (stays pending) when the program requested it (late path), when
+ * there is no fresh price to observe, or when the observation leaves a ZKP-02 relief in place (the position is out of range or expired and
+ * the clock then runs from after the request, and the request was before the expiry). Otherwise it is sent back to Open.
+ */
+export function closeHeld(a: ZkAccountView, o: CloseObservation): boolean {
+  if (closeRequestedByProgram(a)) return true;
+  if (!o.fillFresh) return true;
+  const out = o.mark < a.lo || o.mark > a.hi || o.now > a.rangeExpiry;
+  if (!out) return false; // in range: the observation resets the clock, so no relief
+  const starts = a.outOfRangeSince === 0 || Math.max(0, o.markSlot - a.oorPriceSlot) > o.maxAge;
+  const since = starts ? Math.max(o.slot, 1) : a.outOfRangeSince;
+  return since > a.requestSlot && a.closedTs <= a.rangeExpiry;
+}
 export const closeKey = (a: ZkAccountView): string => `${a.address.toBase58()}:${a.requestSlot}`;
 
 const clockOf = (a: ZkAccountView): GraceClock => ({ outOfRangeSince: a.outOfRangeSince, oorSinceSrc: Number(a.closeIndex ?? 0n), lo: a.lo, hi: a.hi, rangeExpiry: a.rangeExpiry });
@@ -184,6 +198,7 @@ export function planActions(s: PlanState): Action[] {
         // Close fills are deterministic: the close price is the first price after the request, so a close whose price is known is filled
         // even when the current mark has gone stale (Authority: the mark ring; Pyth: the feed published after T_req, posted from Hermes).
         const due = a.status === "PendingClose" && slot >= a.requestSlot + m.fillDelaySlots;
+        let holdForfeit = false;
         if (due && src === "authority" && s.ext) {
           const t = authorityCloseTarget(s.ext, a.requestSlot);
           if (t.kind === "price") { out.push({ kind: "fillClose", account: a.address }); break; }
@@ -194,9 +209,13 @@ export function planActions(s: PlanState): Action[] {
           // other close (the program's own late-path request, a running ZKP-02 relief clock, out of range, expired, or no fresh price to
           // observe) it stays pending, so such a close is also watched and forfeited as an Open account is, and a fill_close already
           // known to be unable to succeed is not planned again.
-          const held = closeHeld(a, markFresh && mark >= a.lo && mark <= a.hi && now <= a.rangeExpiry);
-          if (!(held && s.unusableClose?.has(closeKey(a)))) out.push({ kind: "fillClose", account: a.address });
+          const held = closeHeld(a, { fillFresh, mark, markSlot, slot, now, maxAge });
+          const fillUnknown = !(held && s.unusableClose?.has(closeKey(a)));
+          if (fillUnknown) out.push({ kind: "fillClose", account: a.address });
           if (!held) break;
+          // A held close with a fill still to try is not forfeited yet: a usable target closes it at that price with no penalty, so the
+          // forfeit waits until the fill is known to fail (the outcome must not depend on which transaction lands first).
+          holdForfeit = fillUnknown;
         }
         if (!markFresh) { if (pythDefend) out.push({ kind: "defend", account: a.address }); break; }
         if (due && src !== "authority" && src !== "pyth" && fillFresh && newer(a)) {
@@ -208,7 +227,7 @@ export function planActions(s: PlanState): Action[] {
         if (oor) {
           const graceElapsed = a.outOfRangeSince !== 0 && slot - a.outOfRangeSince >= a.graceSlots;
           // On Pyth a forfeit is planned alone: its build scans for evidence first, so the same update is never posted twice in one pass.
-          if (graceElapsed && lastObs <= maxAge && fillFresh) out.push({ kind: "forfeit", account: a.address });
+          if (graceElapsed && lastObs <= maxAge && fillFresh && !holdForfeit) out.push({ kind: "forfeit", account: a.address });
           else {
             if (pythDefend) out.push({ kind: "defend", account: a.address });
             // Every new price slot is observed while the clock runs: the program restarts the clock when two observed prices are more than
@@ -558,13 +577,19 @@ async function build(program: ZkProgram, market: ZkMarketView, a: Action, accts:
       // Hermes could not say: the pinned account may still be the close price, so try it (the program refuses a later one).
       if (t.kind !== "update") return close();
       if (t.update.info.publishTime === market.markTs) return close();
+      // The same observation the program makes: a price no older than a fill takes (see `planActions`' fillFresh).
       const mk = market.markQ64 ?? 0n;
-      const held = closeHeld(v, mk >= v.lo && mk <= v.hi && c.now <= v.rangeExpiry);
-      if (held && pythUsableQ64(t.update.info) === null) {
+      const maxAge = market.maxMarkAgeSlots;
+      const fillFresh = mk >= 1n && mk < 1n << 96n && c.slot >= (market.markSlot ?? 0) && c.slot - (market.markSlot ?? 0) <= maxAge
+        && pythFresh(market.markTs, c.now) && c.now - market.markTs <= PYTH_FILL_MAX_AGE_SECS;
+      const unusable = pythUsableQ64(t.update.info) === null;
+      const held = closeHeld(v, { fillFresh, mark: mk, markSlot: market.markSlot ?? 0, slot: c.slot, now: c.now, maxAge });
+      if (held && unusable) {
         // It cannot fill and cannot be reverted: stop trying and let the observe and forfeit logic end it.
         c.opts.memory?.unusableClose.add(closeKey(v));
         throw new NothingToSend("close target is unusable and the close cannot be reverted; observing and forfeiting instead");
       }
+      if (unusable) c.opts.log?.(`alert m${market.id} close ${short(v.address)}: its target price is unusable, so the program sends the position back to Open; the owner has to request the close again`);
       await c.opts.pyth.post(t.update, feedHex, (k) => close(k));
       return "sent";
     }

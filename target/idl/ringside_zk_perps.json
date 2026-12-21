@@ -480,9 +480,9 @@
         "current-mark rule. PerpsMarket markets (none can be created, ZKP-01) keep the current-mark rule.",
         "On Pyth, if the update given is provably this close's one target and is unusable (confidence over 2%, price <= 0, not",
         "representable), the close can never fill. The call then observes the range from the pinned feed account in `rem[1]` (as",
-        "`mark_out_of_range` does) and, only if the position is in range and unexpired and the owner requested the close (not the late",
-        "path), puts the account back to Open (`CloseReverted`; the owner can request again). Otherwise it leaves the close pending and",
-        "returns Ok, so a later forfeit keeps the ZKP-02 relief."
+        "`mark_out_of_range` does, on a price no older than a fill accepts) and puts the account back to Open (`CloseReverted`; the owner",
+        "can request again) unless the program requested the close itself (the late path) or a ZKP-02 relief applies to it, in which",
+        "case the close stays pending and a later forfeit keeps the relief. With no usable pinned price nothing changes. It returns Ok."
       ],
       "discriminator": [
         62,

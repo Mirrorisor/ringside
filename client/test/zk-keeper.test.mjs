@@ -661,11 +661,20 @@ test("pyth close: a close an unusable target cannot revert is also observed and 
   const out = acct("PendingClose", { requestSlot: 9_900, closedTs: 1_000_000 });
   assert.deepEqual(forAcct(s([out]), out), ["observe", "fillClose"]);
   assert.deepEqual(forAcct(s([out], { unusableClose: new Set([key(out)]) }), out), ["observe"]);
-  // A ZKP-02 relief clock (started after the request) that has run its grace: the forfeit is planned next to the fill, and alone once the
-  // fill is known to fail.
+  // A ZKP-02 relief clock (started after the request) that has run its grace: while the fill is still to be tried the forfeit waits (a
+  // usable target closes the position at its price, no penalty), and once the fill is known to fail the forfeit is planned alone.
   const relief = acct("PendingClose", { requestSlot: 9_000, closedTs: 1_000_000, outOfRangeSince: 9_500, oorPriceSlot: 9_950 });
-  assert.deepEqual(forAcct(s([relief]), relief), ["forfeit", "fillClose"]);
+  assert.deepEqual(forAcct(s([relief]), relief), ["observe", "fillClose"]);
   assert.deepEqual(forAcct(s([relief], { unusableClose: new Set([key(relief)]) }), relief), ["forfeit"]);
+  // Out of range with a clock that started BEFORE the request, or requested after the range expired: no relief is possible, so an
+  // unusable target sends it back to Open. Not held, so only the fill is planned.
+  const oldClock = acct("PendingClose", { requestSlot: 9_900, closedTs: 1_000_000, outOfRangeSince: 9_500, oorPriceSlot: 9_950 });
+  assert.deepEqual(forAcct(s([oldClock], { unusableClose: new Set([key(oldClock)]) }), oldClock), ["fillClose"]);
+  const afterExpiry = acct("PendingClose", { requestSlot: 9_900, closedTs: 1_000_050, rangeExpiry: 1_000_040 });
+  assert.deepEqual(forAcct(s([afterExpiry], { unusableClose: new Set([key(afterExpiry)]) }), afterExpiry), ["fillClose"]);
+  // No fresh price to observe: held (the program decides nothing), and nothing is planned beyond the fill.
+  const stale = s([plain], { markTs: 1_000_100 - 31 });
+  assert.deepEqual(forAcct({ ...stale, unusableClose: new Set([key(plain)]) }, plain), [], "known to fail: not retried");
 });
 
 test("pyth: the keeper will not start for a Pyth market without PYTH_API_KEY", () => {

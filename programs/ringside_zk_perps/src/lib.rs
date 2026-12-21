@@ -678,9 +678,9 @@ pub mod ringside_zk_perps {
     /// current-mark rule. PerpsMarket markets (none can be created, ZKP-01) keep the current-mark rule.
     /// On Pyth, if the update given is provably this close's one target and is unusable (confidence over 2%, price <= 0, not
     /// representable), the close can never fill. The call then observes the range from the pinned feed account in `rem[1]` (as
-    /// `mark_out_of_range` does) and, only if the position is in range and unexpired and the owner requested the close (not the late
-    /// path), puts the account back to Open (`CloseReverted`; the owner can request again). Otherwise it leaves the close pending and
-    /// returns Ok, so a later forfeit keeps the ZKP-02 relief.
+    /// `mark_out_of_range` does, on a price no older than a fill accepts) and puts the account back to Open (`CloseReverted`; the owner
+    /// can request again) unless the program requested the close itself (the late path) or a ZKP-02 relief applies to it, in which
+    /// case the close stays pending and a later forfeit keeps the relief. With no usable pinned price nothing changes. It returns Ok.
     pub fn fill_close(ctx: Context<FillClose>) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
@@ -702,20 +702,22 @@ pub mod ringside_zk_perps {
             PriceSource::Pyth(feed_id) => {
                 let ai = ctx.remaining_accounts.first().ok_or(ZkError::BadPriceAccount)?;
                 let u = parse_pyth_update(ai, &feed_id)?;
-                // The one update that can be this close's price is unusable, so the close can never fill. It is put back to Open only
-                // when no relief could apply, that is the owner asked for it, and the position is in range and unexpired. The range is
-                // observed first, exactly as `mark_out_of_range` would (the pinned feed account is `rem[1]`), so the grace clock starts
-                // or restarts as the rules say before anything is decided. In every other case the close stays pending and the call
-                // returns Ok (an error would revert the observation): a later forfeit then carries the ZKP-02 relief where it applies.
+                // The one update that can be this close's price is unusable, so the close can never fill. The range is observed first,
+                // exactly as `mark_out_of_range` would (the pinned feed account is `rem[1]`), so the grace clock starts or restarts as the
+                // rules say. Then, unless the program itself requested the close (the late path), the close is put back to Open when no
+                // ZKP-02 relief applies, so a revert never takes relief away: a close that gets it stays pending and a later forfeit
+                // carries it. The observation uses the price age a fill or forfeit accepts (`fill_mark`, 30 s), not the 120 s of
+                // `mark_out_of_range`: a revert gives up the chance of relief, so the price deciding it must be as recent as the ones that
+                // end a position, which keeps a stale in-range price from being used ahead of a later break. With no such price nothing is
+                // decided. The call returns Ok in every case (an error would undo the observation).
                 if pyth_close_target_unusable(&u, request_time(a)) {
-                    let seen = current_mark(m, ctx.remaining_accounts.get(1..).unwrap_or(&[]), clock.slot, clock.unix_timestamp).ok();
+                    let seen = fill_mark(m, ctx.remaining_accounts.get(1..).unwrap_or(&[]), clock.slot, clock.unix_timestamp).ok();
                     if let Some(mk) = &seen {
                         a.observe_range(mk.q64, mk.slot, m.max_mark_age_slots, clock.slot, clock.unix_timestamp, mk.publish_ts.unwrap_or(clock.unix_timestamp));
-                    }
-                    let in_range = seen.is_some_and(|mk| !a.out_of_range(mk.q64, clock.unix_timestamp));
-                    if in_range && !a.close_requested_by_program() {
-                        a.revert_close();
-                        emit!(CloseReverted { account: a.key() });
+                        if !a.close_requested_by_program() && !a.close_forfeit_relief() {
+                            a.revert_close();
+                            emit!(CloseReverted { account: a.key() });
+                        }
                     }
                     return Ok(());
                 }
