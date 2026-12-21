@@ -1,6 +1,6 @@
 // Program error codes are append-only: clients, the keeper and the page match on the numbers, so an error may be added at the
-// end but never renumbered, renamed or removed. test/fixtures/error-codes.json pins every code as of 20 Dec 2026 (main at
-// 5b334c0); each committed IDL must still carry each pinned code under the same name, and any new code must come after them.
+// end but never renumbered, renamed or removed. test/fixtures/error-codes.json pins every code as of 21 Dec 2026 (main at
+// b3b3442); each committed IDL must still carry each pinned code under the same name, and any new code must come after them.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

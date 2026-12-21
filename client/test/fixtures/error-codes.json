@@ -121,6 +121,7 @@
   "6050": "SweepExpired",
   "6051": "RefundAccountNotOwners",
   "6052": "NotPendingMarketAuthority",
-  "6053": "MarketPaused"
+  "6053": "MarketPaused",
+  "6054": "FillEvidenceAvailable"
  }
 }
