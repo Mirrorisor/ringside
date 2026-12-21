@@ -141,3 +141,12 @@ test("rangeOnGrid: grid widths, mark inside, centre within 5% of the half-width 
   assert.ok(!rangeOnGrid(widths, lo, hi, mark + (hi - lo) / 10n));
   assert.ok(!rangeOnGrid(widths, 0n, hi, mark));
 });
+
+test("accruedFundingIndex mirrors the program's accrue_funding (rate capped, floor, zero step, no time travel)", async () => {
+  const { accruedFundingIndex } = await import("../dist/zk/math.js");
+  assert.equal(accruedFundingIndex(1_000n, 100, 3_600n, 10_000n, 700), 1_600n, "600 s at 3600/h");
+  assert.equal(accruedFundingIndex(1_000n, 100, 50_000n, 10_000n, 460), 2_000n, "rate capped at max_rate_per_hour");
+  assert.equal(accruedFundingIndex(1_000n, 100, 7n, 10_000n, 101), 1_000n, "rounds down to a zero step");
+  assert.equal(accruedFundingIndex(1_000n, 100, 0n, 10_000n, 10_000), 1_000n, "funding off");
+  assert.equal(accruedFundingIndex(1_000n, 100, 3_600n, 10_000n, 50), 1_000n, "before the last accrual: unchanged");
+});

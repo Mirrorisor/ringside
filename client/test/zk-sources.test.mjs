@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Keypair } from "@solana/web3.js";
-import { parseSources, usdToMarkQ64, paperUsd, fetchPaperMarkets, hlMids, PAPER_FRESH_MS } from "../dist/zk/sources.js";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseSources, maxDeviationBps, usdToMarkQ64, paperUsd, fetchPaperMarkets, hlMids, PAPER_FRESH_MS } from "../dist/zk/sources.js";
 import { usdToMarkQ64 as fromKeeper } from "../dist/zk/keeper.js";
 
 const Q = 2 ** 64;
@@ -114,16 +118,138 @@ test("parseSources: fixed:<usd> holds a price; non-positive, non-finite and garb
   }
 });
 
-import { finalMarkRefusal, markUsd } from "../dist/zk/admin-guards.js";
-test("final-mark guards: >50% jump and a fresh mark are refused; a stale, close price passes; --force overrides", () => {
+import { finalMarkRefusal, markUsd, MAX_MARK_JUMP } from "../dist/zk/admin-guards.js";
+test("final-mark guards: >20% jump (the program's per-update bound) and a fresh mark are refused; a stale, close price passes; --force overrides", () => {
   const cur = usdToMarkQ64(0.0042);
-  const base = { usd: 0.0031, currentMarkQ64: cur, markSlot: 1000n, slot: 5000n, maxMarkAgeSlots: 300n, force: false };
+  const base = { usd: 0.0036, currentMarkQ64: cur, markSlot: 1000n, slot: 5000n, maxMarkAgeSlots: 300n, force: false };
   assert.ok(Math.abs(markUsd(cur) - 0.0042) < 1e-12);
   assert.equal(finalMarkRefusal(base), null);
-  assert.match(finalMarkRefusal({ ...base, usd: 0.0001 }), /more than 50% away/);
-  assert.match(finalMarkRefusal({ ...base, usd: 0.0064 }), /more than 50% away/);
+  assert.match(finalMarkRefusal({ ...base, usd: 0.0001 }), /more than 20% away/);
+  assert.match(finalMarkRefusal({ ...base, usd: 0.0064 }), /more than 20% away/);
+  assert.match(finalMarkRefusal({ ...base, usd: 0.0031 }), /more than 20% away/, "26% is more than one set_mark may move");
+  assert.equal(finalMarkRefusal({ ...base, usd: 0.0042 * 1.19 }), null);
+  assert.equal(MAX_MARK_JUMP, 0.2);
   assert.match(finalMarkRefusal({ ...base, slot: 1200n }), /fresh/);
   assert.match(finalMarkRefusal({ ...base, slot: 1300n }), /fresh/); // exactly max_mark_age old is still fresh
   assert.equal(finalMarkRefusal({ ...base, slot: 1301n }), null);
   assert.equal(finalMarkRefusal({ ...base, usd: 0.0001, slot: 1200n, force: true }), null);
+});
+
+import { readKeypairFile } from "../dist/zk/admin-guards.js";
+test("item 15: a missing or unreadable keypair file says 'cannot read <flag> file'; a bad one says 'not a JSON byte array'; contents are never quoted", () => {
+  const dir = mkdtempSync(join(tmpdir(), "zkkp-"));
+  const kp = Keypair.generate();
+  const good = join(dir, "good.json"); writeFileSync(good, JSON.stringify(Array.from(kp.secretKey)));
+  assert.ok(readKeypairFile(good, "--keypair").publicKey.equals(kp.publicKey));
+  assert.throws(() => readKeypairFile(join(dir, "nope.json"), "--keypair"), (e) => e.message === "cannot read --keypair file");
+  assert.throws(() => readKeypairFile(join(dir, "nope.json"), "--admin-keypair"), (e) => e.message === "cannot read --admin-keypair file");
+  mkdirSync(join(dir, "adir"));
+  assert.throws(() => readKeypairFile(join(dir, "adir"), "--keypair"), (e) => e.message === "cannot read --keypair file", "EISDIR");
+  for (const code of ["ENOENT", "EACCES"]) {
+    const read = () => { throw Object.assign(new Error(`${code}: open '/secret/path/with-contents'`), { code }); };
+    assert.throws(() => readKeypairFile("/x", "--keypair", read), (e) => e.message === "cannot read --keypair file" && !/secret/.test(e.message + (e.cause ?? "")), code);
+  }
+  const bad = join(dir, "bad.json"); writeFileSync(bad, "super-secret-contents");
+  assert.throws(() => readKeypairFile(bad, "--keypair"), (e) => e.message === "--keypair file is not a JSON byte array" && !/super-secret/.test(e.message));
+  const short = join(dir, "short.json"); writeFileSync(short, "[1,2,3]");
+  assert.throws(() => readKeypairFile(short, "--admin-keypair"), (e) => e.message === "--admin-keypair file is not a JSON byte array");
+});
+
+test("item 15: both scripts report a missing keypair file as 'cannot read ... file' (offline: nothing is sent)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "zkkp-"));
+  const missing = join(dir, "missing.json");
+  const pk = Keypair.generate().publicKey.toBase58();
+  const base = ["--rpc", "http://127.0.0.1:1", "--program", pk, "--market-id", "2"];
+  const admin = spawnSync(process.execPath, [new URL("../scripts/zk-market-admin.mjs", import.meta.url).pathname, "close-opens", ...base, "--keypair", missing, "--address", pk], { encoding: "utf8", cwd: dir });
+  assert.notEqual(admin.status, 0);
+  assert.match(admin.stderr, /cannot read --keypair file/);
+  const init = spawnSync(process.execPath, [new URL("../scripts/zk-devnet-init.mjs", import.meta.url).pathname, ...base, "--mint", pk, "--keypair", missing, "--tier", "memecoin"], { encoding: "utf8", cwd: dir });
+  assert.notEqual(init.status, 0);
+  assert.match(init.stderr, /cannot read --keypair file/);
+  const good = join(dir, "good.json"); writeFileSync(good, JSON.stringify(Array.from(Keypair.generate().secretKey)));
+  const init2 = spawnSync(process.execPath, [new URL("../scripts/zk-devnet-init.mjs", import.meta.url).pathname, ...base, "--mint", pk, "--keypair", good, "--admin-keypair", missing, "--tier", "memecoin"], { encoding: "utf8", cwd: dir });
+  assert.match(init2.stderr, /cannot read --admin-keypair file/);
+});
+
+import { planMarkSteps, MARK_FULL_STEP_SLOTS } from "../dist/zk/keeper.js";
+test("final-mark walk: a far target is reached in bounded steps, each at most 20% of the one before, ending exactly on the target", () => {
+  assert.equal(MARK_FULL_STEP_SLOTS, 20n);
+  const cur = usdToMarkQ64(0.0042), tgt = usdToMarkQ64(0.0031);
+  const steps = planMarkSteps(cur, tgt);
+  assert.equal(steps.length, 2);
+  assert.equal(steps.at(-1), tgt);
+  let prev = cur;
+  for (const q of steps) { assert.ok((q > prev ? q - prev : prev - q) * 10_000n <= prev * 2000n); prev = q; }
+  assert.deepEqual(planMarkSteps(cur, cur * 11n / 10n), [cur * 11n / 10n], "inside the bound: one update");
+  assert.deepEqual(planMarkSteps(cur, cur), []);
+  const up = planMarkSteps(usdToMarkQ64(1), usdToMarkQ64(1000));
+  assert.ok(up.length >= 38 && up.length <= 40, `${up.length} steps for x1000`);
+  assert.equal(up.at(-1), usdToMarkQ64(1000));
+});
+
+// ---- OC-04: an optional check source on an entry ------------------------------------------------------------------------------------
+const FEED = "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d";
+const mint2 = Keypair.generate().publicKey.toBase58();
+
+test("OC-04 parseSources: `primary|kind:value` adds a check source; the old syntax is unchanged (no extra fields)", () => {
+  const m = parseSources(`1:hl:SOL,2:hl:BTC|pyth:${FEED.toUpperCase().replace("0X", "0x")},4:paper:${mint}|jup:${mint2}`);
+  assert.deepEqual(m.get(1), { kind: "hl", coin: "SOL" });
+  assert.deepEqual(m.get(2), { kind: "hl", coin: "BTC", check: { kind: "pyth", feedId: FEED } });
+  assert.deepEqual(m.get(4), { kind: "paper", mint, check: { kind: "jup", mint: mint2 } });
+});
+
+test("OC-04 parseSources: `~bps` overrides the default deviation (hl/pyth 200, paper 500) and needs a check source", () => {
+  const m = parseSources(`1:hl:SOL|pyth:${FEED}~150,4:paper:${mint}|jup:${mint2}~300`);
+  assert.equal(m.get(1).maxDevBps, 150);
+  assert.equal(m.get(4).maxDevBps, 300);
+  assert.equal(maxDeviationBps(parseSources(`1:hl:SOL|pyth:${FEED}`).get(1)), 200);
+  assert.equal(maxDeviationBps(parseSources(`4:paper:${mint}|jup:${mint2}`).get(4)), 500);
+  assert.equal(maxDeviationBps(m.get(4)), 300);
+  for (const bad of [`1:hl:SOL~100`, `1:hl:SOL|pyth:${FEED}~0`, `1:hl:SOL|pyth:${FEED}~1001`, `4:paper:${mint}|jup:${mint2}~2001`, `1:hl:SOL|pyth:${FEED}~1.5`, `1:hl:SOL|pyth:${FEED}~`, `1:hl:SOL|pyth:${FEED}~1~2`, `1:hl:SOL|pyth:${FEED}~-5`]) {
+    assert.throws(() => parseSources(bad), /ZK_MARKET_SOURCES/, bad);
+  }
+});
+
+test("OC-04 parseSources: a bad check source is rejected exactly like a bad primary; fixed and pyth primaries take none", () => {
+  const bad = [
+    `1:hl:SOL|`, `1:hl:SOL|hl`, `1:hl:SOL|hl:`, `1:hl:SOL|hl:b@d`, `1:hl:SOL|pyth:0x12`, `1:hl:SOL|pyth:0x${"0".repeat(64)}`, `1:hl:SOL|paper:notamint`,
+    `1:hl:SOL|jup:notamint`, `1:hl:SOL|fixed:1`, `1:hl:SOL|bogus:x`, `1:hl:SOL|pyth:${FEED}|jup:${mint}`, `1:hl:SOL|hl:SOL:x`,
+    `1:fixed:2|hl:SOL`, `1:pyth:${FEED}|hl:SOL`, `|hl:SOL`,
+  ];
+  for (const b of bad) assert.throws(() => parseSources(b), /ZK_MARKET_SOURCES/, b);
+});
+
+test("OC-04 round 1 parseSources: a check is never the primary itself, and never paper", () => {
+  for (const b of [`1:hl:SOL|hl:SOL`, `4:paper:${mint}|paper:${mint}`, `4:paper:${mint}|paper:${mint2}`, `1:hl:SOL|paper:${mint}`, `1:hl:BTC|hl:BTC`, `1:hl:SOL|hl:BTC`]) {
+    assert.throws(() => parseSources(b), /ZK_MARKET_SOURCES/, b);
+  }
+  assert.ok(parseSources(`4:paper:${mint}|jup:${mint}`).get(4).check, "the same mint on Jupiter is a different source");
+  assert.ok(parseSources(`4:paper:${mint}|pyth:${FEED}`).get(4).check);
+});
+
+test("OC-04 round 1 parseSources: ~bps caps at 1000 for hl and 2000 for paper primaries", () => {
+  assert.equal(parseSources(`1:hl:SOL|pyth:${FEED}~1000`).get(1).maxDevBps, 1000);
+  assert.throws(() => parseSources(`1:hl:SOL|pyth:${FEED}~1001`), /ZK_MARKET_SOURCES/);
+  assert.equal(parseSources(`4:paper:${mint}|jup:${mint2}~2000`).get(4).maxDevBps, 2000);
+  assert.throws(() => parseSources(`4:paper:${mint}|jup:${mint2}~2001`), /ZK_MARKET_SOURCES/);
+});
+
+test("OC-04 round 1 parseSources: hl is no longer a check kind at all (hl vs hl, hl vs another coin, paper vs a major)", () => {
+  for (const b of [`1:hl:SOL|hl:DOGE`, `1:hl:SOL|hl:BTC`, `1:hl:SOL|hl:SOL`, `4:paper:${mint}|hl:SOL`, `4:paper:${mint}|hl:BTC`]) assert.throws(() => parseSources(b), /ZK_MARKET_SOURCES/, b);
+});
+
+test("OC-04 round 1: the SOL, BTC and ETH Pyth feed ids in docs/zk-devnet.md are accepted and match the repo's SOL id", async () => {
+  const { readFileSync } = await import("node:fs");
+  const doc = readFileSync(new URL("../../docs/zk-devnet.md", import.meta.url), "utf8");
+  const ids = {
+    SOL: "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d",
+    BTC: "0xe62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43",
+    ETH: "0xff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
+  };
+  const { SOL_USD_FEED_ID } = await import("../dist/pyth.js");
+  assert.equal(SOL_USD_FEED_ID, ids.SOL);
+  for (const [c, id] of Object.entries(ids)) {
+    assert.ok(doc.includes(id), `${c} feed id is in the docs`);
+    assert.equal(parseSources(`1:hl:${c}|pyth:${id}`).get(1).check.feedId, id);
+  }
 });

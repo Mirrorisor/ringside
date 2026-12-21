@@ -127,8 +127,10 @@ async fn a_wallet_that_is_not_the_delegate_cannot_refresh() {
     let stranger = Keypair::new();
     let err = refresh_as(&mut env, &stranger).await.unwrap_err();
     assert_eq!(custom_err(err), NOT_INITIALIZED);
-    // A delegate, but someone else signs.
+    // A delegate, but someone else signs. The refresh below is byte-for-byte the one refused above; a new slot gives it a new
+    // blockhash so the bank runs it instead of returning the cached result for the same signature.
     set(&mut env, Keypair::new().pubkey()).await.unwrap();
+    env.warp(1).await;
     let err = refresh_as(&mut env, &stranger).await.unwrap_err();
     assert_eq!(custom_err(err), HAS_ONE);
     assert_eq!(env.account(1).await.seq, 1);

@@ -78,3 +78,14 @@ test('vk.rs matches the committed vkeys and exposes OPEN_VK, REFRESH_VK, SETTLE_
     assert.match(src, new RegExp(`${c.toUpperCase()}_VK[\\s\\S]*?nr_pubinputs: ${order.length},`));
   }
 });
+
+test('vk.rs carries VK_IS_DEV = true for the dev keys, and a --ceremony export flips only that flag (CIR-1)', async () => {
+  const { vkRs } = await import('../scripts/export-vk.mjs');
+  const src = fs.readFileSync(path.join(root, 'programs/ringside_zk_perps/src/vk.rs'), 'utf8');
+  assert.match(src, /pub const VK_IS_DEV: bool = true;/);
+  assert.equal(vkRs(), src, 'the committed vk.rs is exactly what the dev export writes');
+  const ceremony = vkRs({ ceremony: true });
+  assert.match(ceremony, /pub const VK_IS_DEV: bool = false;/);
+  const keys = (t) => t.slice(t.indexOf('#[rustfmt::skip]'));
+  assert.equal(keys(ceremony), keys(src), 'key bytes are identical either way');
+});

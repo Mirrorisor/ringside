@@ -4,11 +4,41 @@ import { FIELD_P, bytesToBigBE, poseidon } from "./field.js";
 
 const enc = new TextEncoder();
 
-export function signInMessage(programId: PublicKey, cluster: "devnet" | "mainnet"): Uint8Array {
+/** The production domain the v2 unlock text names. The page passes its own `location.host`; this is the value a production page shows. */
+export const RINGSIDE_DOMAIN = "app.ringsideperps.com";
+
+/**
+ * v1 unlock text (fixed, no domain). Kept only so positions opened before 16 Dec can be recovered: the page signs it only when the user clicks the
+ * recover button (OC-03). Do not use it for new sign-ins.
+ */
+export function signInMessageV1(programId: PublicKey, cluster: "devnet" | "mainnet"): Uint8Array {
   return enc.encode(
     `Ringside private positions v1\nprogram: ${programId.toBase58()}\ncluster: ${cluster}\n` +
       `This signature unlocks your private positions. Only sign it on a Ringside page.`,
   );
+}
+/** Same function as `signInMessageV1` (the original name, kept for the v1 recovery path and its tests). */
+export const signInMessage = signInMessageV1;
+
+/**
+ * v2 unlock text (OC-03): Sign-In-With-Solana shaped so a wallet can show and check the domain. It must stay deterministic (the keys come from
+ * its signature), so it has no nonce and no issued-at; the domain, wallet, cluster and program make it specific to one page and one user.
+ */
+export function signInMessageV2(programId: PublicKey, cluster: "devnet" | "mainnet", domain: string, wallet: PublicKey | string): Uint8Array {
+  const address = typeof wallet === "string" ? wallet : wallet.toBase58();
+  return enc.encode([
+    `${domain} wants you to sign in with your Solana account:`,
+    address,
+    "",
+    `Unlock your Ringside private positions. Only sign this on ${domain}.`,
+    "",
+    `URI: https://${domain}`,
+    "Version: 1",
+    `Chain ID: ${cluster}`,
+    "Resources:",
+    "- ringside:private-positions:v2",
+    `- ringside:program:${programId.toBase58()}`,
+  ].join("\n"));
 }
 
 function tagged(tag: string, seed: Uint8Array): Uint8Array {

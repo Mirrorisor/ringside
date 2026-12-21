@@ -315,13 +315,35 @@ pub mod ringside_perps {
         Ok(())
     }
 
-    /// Fallback price push by the price authority (devnet; disabled on mainnet
-    /// by setting the authority to an unheld key).
+    /// Fallback price push by the price authority. CR-08: devnet builds only (as the ZK program's set_mark); a mainnet
+    /// SBF build does not contain this instruction, so the SOL price can only come from Pyth. Native (non-SBF) builds keep it
+    /// so the program-test suite, which runs the mainnet program ID without the devnet feature, can still set a price.
+    #[cfg(any(feature = "devnet", not(target_os = "solana")))]
     pub fn set_sol_price(ctx: Context<SetSolPrice>, price_e6: u64) -> Result<()> {
         require!(price_e6 > 0, PerpsError::BadPrice);
         let v = &mut ctx.accounts.vault;
         v.sol_usd_e6 = price_e6;
         v.sol_usd_ts = Clock::get()?.unix_timestamp;
+        Ok(())
+    }
+
+    /// CR-07: closes a flat position (size_usd == 0, no unclaimed settlement on it, no open order for it) and returns its
+    /// rent to whoever paid it (the recorded payer; the owner for a position created before the payer was recorded).
+    /// The owner or the recorded rent payer may sign. The position PDA can be created again by the next request_order.
+    pub fn close_position(ctx: Context<ClosePosition>) -> Result<()> {
+        let pos = &ctx.accounts.position;
+        require!(pos.size_usd == 0, PerpsError::PositionOpen);
+        require!(pos.collateral == 0, PerpsError::SettlementUnclaimed);
+        let recorded = position_rent_payer(&ctx.accounts.position.to_account_info().try_borrow_data()?);
+        let recipient = recorded.unwrap_or(pos.owner);
+        let signer = ctx.accounts.signer.key();
+        require!(signer == pos.owner || signer == recipient, PerpsError::NotPositionCloser);
+        require_keys_eq!(ctx.accounts.rent_payer.key(), recipient, PerpsError::WrongRentPayer);
+        let order = &ctx.accounts.order;
+        {
+            require!(order.lamports() == 0 || order.owner == &anchor_lang::system_program::ID, PerpsError::OrderPending);
+        }
+        emit!(PositionRentReclaimed { owner: pos.owner, market: pos.market, side: pos.side, rent_payer: recipient });
         Ok(())
     }
 
@@ -524,6 +546,11 @@ pub mod ringside_perps {
             p.market = ctx.accounts.market.key();
             p.side = args.side;
             p.bump = ctx.bumps.position;
+            // CR-07: record who paid the position's rent, in the bytes after the position.
+            let info = p.to_account_info();
+            if info.data_len() >= POSITION_LEN_WITH_PAYER {
+                info.try_borrow_mut_data()?[POSITION_LEN..POSITION_LEN_WITH_PAYER].copy_from_slice(ctx.accounts.payer.key().as_ref());
+            }
         }
 
         let o = &mut ctx.accounts.order;
@@ -2237,6 +2264,23 @@ pub struct Position {
     pub bump: u8,
 }
 
+/// CR-07: bytes appended after a Position (8 + 122 = 130 bytes before). Positions created by this release are 32 bytes
+/// longer and store the payer that paid the position's rent there, as OrderRequest::rent_payer does for orders.
+/// Older positions keep their old size; they read as having no recorded payer, and close_position returns their rent
+/// to the owner. The struct itself is unchanged, so every instruction still reads both sizes (Anchor ignores trailing bytes).
+pub const POSITION_PAYER_LEN: usize = 32;
+pub const POSITION_LEN: usize = 8 + 122;
+pub const POSITION_LEN_WITH_PAYER: usize = POSITION_LEN + POSITION_PAYER_LEN;
+
+/// The rent payer recorded after the position, or None for an older position (or a zeroed tail).
+pub fn position_rent_payer(data: &[u8]) -> Option<Pubkey> {
+    if data.len() < POSITION_LEN_WITH_PAYER {
+        return None;
+    }
+    let key = Pubkey::try_from(&data[POSITION_LEN..POSITION_LEN_WITH_PAYER]).ok()?;
+    (key != Pubkey::default()).then_some(key)
+}
+
 #[account]
 #[derive(InitSpace)]
 pub struct OrderRequest {
@@ -2429,6 +2473,26 @@ pub struct CompleteWithdrawal<'info> {
 }
 
 #[derive(Accounts)]
+pub struct ClosePosition<'info> {
+    /// The position owner, or the recorded rent payer.
+    pub signer: Signer<'info>,
+    #[account(
+        mut,
+        close = rent_payer,
+        seeds = [SEED_POSITION, position.owner.as_ref(), position.market.as_ref(), &[position.side]], bump = position.bump
+    )]
+    pub position: Box<Account<'info, Position>>,
+    /// The order PDA for this position's owner, market and side. It must not hold an open order.
+    /// CHECK: address checked against the position; only its owner and lamports are read.
+    #[account(seeds = [SEED_ORDER, position.owner.as_ref(), position.market.as_ref(), &[position.side]], bump)]
+    pub order: UncheckedAccount<'info>,
+    /// CHECK: receives the rent; the handler checks it is the recorded payer (or the owner for an older position).
+    #[account(mut)]
+    pub rent_payer: UncheckedAccount<'info>,
+}
+
+#[cfg(any(feature = "devnet", not(target_os = "solana")))]
+#[derive(Accounts)]
 pub struct SetSolPrice<'info> {
     pub price_authority: Signer<'info>,
     #[account(mut, seeds = [SEED_VAULT], bump = vault.bump, has_one = price_authority)]
@@ -2480,7 +2544,7 @@ pub struct RequestOrder<'info> {
     pub vault_usdc: Box<Account<'info, TokenAccount>>,
     pub market: Box<Account<'info, Market>>,
     #[account(
-        init_if_needed, payer = payer, space = 8 + Position::INIT_SPACE,
+        init_if_needed, payer = payer, space = POSITION_LEN_WITH_PAYER,
         seeds = [SEED_POSITION, owner.key().as_ref(), market.key().as_ref(), &[args.side]], bump
     )]
     pub position: Box<Account<'info, Position>>,
@@ -2762,6 +2826,15 @@ pub struct PositionChanged {
     pub mark_q64: u128,
 }
 
+/// CR-07: a flat position was closed and its rent returned.
+#[event]
+pub struct PositionRentReclaimed {
+    pub owner: Pubkey,
+    pub market: Pubkey,
+    pub side: u8,
+    pub rent_payer: Pubkey,
+}
+
 #[event]
 pub struct PositionClosed {
     pub owner: Pubkey,
@@ -2948,6 +3021,15 @@ pub enum PerpsError {
     /// Appended (RT-02): codes of the variants above are unchanged.
     #[msg("The position is still open: close it first")]
     PositionOpen,
+    /// Appended (CR-07): codes of the variants above are unchanged.
+    #[msg("The flat position still holds an unclaimed settlement; claim it first")]
+    SettlementUnclaimed,
+    #[msg("Only the position owner or its recorded rent payer can close it")]
+    NotPositionCloser,
+    #[msg("Rent must go back to the position's recorded rent payer (or its owner)")]
+    WrongRentPayer,
+    #[msg("The position has an open order; fill or cancel it first")]
+    OrderPending,
 }
 
 /// Off-chain test hooks: thin public wrappers over the program's private pure helpers so the

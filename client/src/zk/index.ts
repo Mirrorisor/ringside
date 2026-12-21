@@ -1,5 +1,5 @@
 export { FIELD_P } from "./field.js";
-export { signInMessage, deriveKeys, deriveKeysFromSeed, legacySeed, positionSecrets, splitKey } from "./keys.js";
+export { signInMessage, signInMessageV1, signInMessageV2, RINGSIDE_DOMAIN, deriveKeys, deriveKeysFromSeed, legacySeed, positionSecrets, splitKey } from "./keys.js";
 export type { ZkKeys } from "./keys.js";
 export {
   newRoot, newKeyringKey, newKeyringSalt, deriveKeysV2, passkeyPrfInput, passkeyEnvelopeId, deriveKek, sealEnvelope, parseEnvelope,
@@ -11,6 +11,7 @@ export type { EnvelopeKind, Cluster, KeyringContext, KeyringPayload, ParsedEnvel
 export { commitment } from "./commit.js";
 export { sealMemo, openMemo, openMemoAny, MEMO_LEN, MEMO_KEY_V1, MEMO_KEY_V2 } from "./memo.js";
 export type { MemoKey, MemoKeyVersion } from "./memo.js";
+export { viewKeyMessage, verifyViewKey, viewKeyFingerprint } from "./viewkeymsg.js";
 export { sealShare, openShare, openShareAny, viewPublicKey, SHARE_BOX_LEN, VIEW_KEY_LEN } from "./share.js";
 export type { MemoPlain } from "./memo.js";
 export { openWitness, refreshWitness, settleWitness } from "./inputs.js";
@@ -32,5 +33,10 @@ export {
 } from "./waysin.js";
 export type { KeyringData, Unlocked, UnlockErrorCode, NewCodeDraft, StorageLike, SignMessage } from "./waysin.js";
 export { walletKeyText, walletKeyMessage, isSiwsDomain } from "./siws.js";
-export { payout, rangeAround, bandNear, rangeOnGrid, openOk, openLeverageCap } from "./math.js";
+export { payout, rangeAround, bandNear, rangeOnGrid, openOk, openLeverageCap, accruedFundingIndex } from "./math.js";
 export { needsRefresh, REFRESH_EDGE_FRACTION_BPS, REFRESH_EXPIRY_SECS } from "./refresh.js";
+export {
+  MARK_RING_LEN, PYTH_TARGET_MAX_SECS, STUCK_OPEN_SLOTS, SELF_FILL_AFTER_SLOTS, extView, ringEntries, windowEnd, authorityTarget, requestTime, ringGraceVerdict,
+  authorityInRangeSince, isPythTarget, pythUsableQ64, pythTarget, pythInRangeEvidence,
+} from "./filltarget.js";
+export type { ExtView, MarkEntry, OpenTarget, GraceClock, PythUpdateInfo, HermesHistory, HermesUpdate, PythTarget, PostAndRun } from "./filltarget.js";

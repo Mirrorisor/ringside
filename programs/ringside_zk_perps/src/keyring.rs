@@ -14,7 +14,7 @@
 //!
 //! The owner signs every change. `put_keyring_envelope` replaces the envelope with the same kind and id, or
 //! adds one. A keyring always keeps at least one envelope, so no single call can leave it unopenable.
-//! `set_keyring_secrets` and `rekey_keyring` take the `version` the client read, so a tab working from an
+//! Every change but `init_keyring` (including `close_keyring`) takes the `version` the client read, so a tab working from an
 //! old copy cannot overwrite a newer root secret.
 
 use anchor_lang::prelude::*;
@@ -28,6 +28,8 @@ pub const KEYRING_SECRETS_LEN: usize = 106;
 pub const KEYRING_ENVELOPE_LEN: usize = 105;
 pub const KEYRING_ENVELOPE_ID_LEN: usize = 32;
 pub const KEYRING_MAX_ENVELOPES: usize = 6;
+/// `init_keyring` starts `version` at the slot times this, leaving room for changes within a slot.
+pub const KEYRING_VERSION_PER_SLOT: u64 = 1 << 20;
 
 pub const ENVELOPE_KIND_PASSKEY: u8 = 1;
 pub const ENVELOPE_KIND_RECOVERY: u8 = 2;
@@ -44,7 +46,7 @@ const _: () = assert!(core::mem::size_of::<KeyringSecrets>() == KEYRING_SECRETS_
 #[derive(InitSpace)]
 pub struct ZkKeyring {
     pub owner: Pubkey,
-    /// Counts changes, starting at 0. Checked by `set_keyring_secrets` and `rekey_keyring`.
+    /// Counts changes, starting at the creating slot times 2^20. Checked by every change after `init_keyring`.
     pub version: u64,
     pub salt: [u8; 32],
     pub secrets: [u8; 106],

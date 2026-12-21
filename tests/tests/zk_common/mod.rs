@@ -18,7 +18,7 @@ use solana_sdk::{
 
 use ringside_zk_perps as zk;
 use zk::testing::{test_params, TEST_MARKET_ID, TEST_MARK_Q64};
-use zk::{Status, ZkAccount, ZkError, ZkMarket, ZkProof};
+use zk::{Status, ZkAccount, ZkError, ZkMarket, ZkMarketExt, ZkProof};
 
 pub const SOL: u64 = 1_000_000_000;
 pub const USDC: u64 = 1_000_000;
@@ -81,9 +81,32 @@ pub fn program_data_account(authority: Option<Pubkey>) -> Account {
 }
 
 pub async fn setup() -> Env {
+    setup_with(vec![]).await
+}
+
+/// `setup` with extra accounts present from genesis (program-test cannot warp after a *new* account is injected with `set_account`).
+pub async fn setup_with(extra: Vec<(Pubkey, Account)>) -> Env {
+    setup_inner(extra, false).await
+}
+
+/// `setup` running the built SBF program (`SBF_OUT_DIR`, else `target/deploy`) instead of the native processor, so compute units
+/// and the SBF stack are real (M5). program-test 2.3 cannot load an SBPFv3 build: use a default-arch build, as
+/// `scripts/check-zk-sbf.sh` and CI's `anchor build` do.
+pub async fn setup_sbf() -> Env {
+    if std::env::var_os("SBF_OUT_DIR").is_none() && std::env::var_os("BPF_OUT_DIR").is_none() {
+        std::env::set_var("SBF_OUT_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/../target/deploy"));
+    }
+    setup_inner(vec![], true).await
+}
+
+async fn setup_inner(extra: Vec<(Pubkey, Account)>, sbf: bool) -> Env {
     let mut pt = ProgramTest::default();
-    pt.prefer_bpf(false);
-    pt.add_program("ringside_zk_perps", zk::ID, processor!(zk_entry));
+    pt.prefer_bpf(sbf);
+    if sbf {
+        pt.add_program("ringside_zk_perps", zk::ID, None);
+    } else {
+        pt.add_program("ringside_zk_perps", zk::ID, processor!(zk_entry));
+    }
     let authority = Keypair::new();
     let authority_usdc = Pubkey::new_unique();
     pt.add_account(authority.pubkey(), Account { lamports: 100 * SOL, owner: system_program::ID, ..Account::default() });
@@ -97,6 +120,9 @@ pub async fn setup() -> Env {
     let owner_usdc = spl_associated_token_account::get_associated_token_address(&owner.pubkey(), &mint_key());
     pt.add_account(owner.pubkey(), Account { lamports: 100 * SOL, owner: system_program::ID, ..Account::default() });
     pt.add_account(owner_usdc, packed_token(owner.pubkey(), 10_000 * USDC));
+    for (k, a) in extra {
+        pt.add_account(k, a);
+    }
     let ctx = pt.start_with_context().await;
     let (market, _) = Pubkey::find_program_address(&[b"zkmarket", &TEST_MARKET_ID.to_le_bytes()], &zk::ID);
     let (vault, _) = Pubkey::find_program_address(&[b"zkvault", market.as_ref()], &zk::ID);
@@ -109,7 +135,14 @@ impl Env {
         let mut all: Vec<&Keypair> = vec![&payer];
         all.extend_from_slice(signers);
         let bh = self.ctx.banks_client.get_latest_blockhash().await.unwrap();
-        let tx = Transaction::new_signed_with_payer(ixs, Some(&payer.pubkey()), &all, bh);
+        let mut tx = Transaction::new_signed_with_payer(ixs, Some(&payer.pubkey()), &all, bh);
+        // A transaction byte-for-byte equal to one already processed (same instructions, signers and blockhash) is not run
+        // again: the bank returns the first result for that signature. Tests that repeat a call after changing state would then
+        // see a stale result, so take a newer blockhash whenever the signature has been seen.
+        if self.ctx.banks_client.get_transaction_status(tx.signatures[0]).await.unwrap().is_some() {
+            let fresh = self.ctx.get_new_latest_blockhash().await.unwrap();
+            tx = Transaction::new_signed_with_payer(ixs, Some(&payer.pubkey()), &all, fresh);
+        }
         self.ctx.banks_client.process_transaction(tx).await?;
         // After every successful step the vault must still match the ledger.
         self.assert_conserved().await;
@@ -133,7 +166,8 @@ impl Env {
                 _ => a.collateral as u128,
             };
         }
-        assert_eq!(vault, m.lp_capital as u128 + m.insurance as u128 + escrow, "vault must equal lp + insurance + escrow");
+        assert_eq!(vault, m.lp_capital as u128 + m.insurance as u128 + escrow, "INV-Z1: vault must equal lp + insurance + escrow");
+        assert!(m.lp_capital as u128 >= m.liable_payout_total, "INV-Z1b: lp_capital must cover liable_payout_total");
     }
 
     pub async fn market(&mut self) -> ZkMarket {
@@ -181,14 +215,56 @@ impl Env {
         }
     }
 
+    /// Creates the market and its extension account (the admin script sends both in one transaction).
     pub async fn init_market(&mut self) {
         let ix = self.init_ix();
+        let ext = self.init_ext_ix();
         let a = self.authority.insecure_clone();
-        self.send(&[ix], &[&a]).await.unwrap();
+        self.send(&[ix, ext], &[&a]).await.unwrap();
     }
 
+    pub fn ext_key(&self) -> Pubkey {
+        Pubkey::find_program_address(&[b"zkmktext", self.market.as_ref()], &zk::ID).0
+    }
+
+    pub fn init_ext_ix(&self) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::InitMarketExt {
+                authority: self.authority.pubkey(),
+                market: self.market,
+                ext: self.ext_key(),
+                system_program: system_program::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::InitMarketExt {}.data(),
+        }
+    }
+
+    pub async fn ext(&mut self) -> ZkMarketExt {
+        let acc = self.ctx.banks_client.get_account(self.ext_key()).await.unwrap().expect("ext exists");
+        ZkMarketExt::try_deserialize(&mut acc.data.as_slice()).unwrap()
+    }
+
+    /// Rewrites fields of the stored extension account.
+    pub async fn force_ext(&mut self, f: impl FnOnce(&mut ZkMarketExt)) {
+        let key = self.ext_key();
+        let mut acc = self.ctx.banks_client.get_account(key).await.unwrap().expect("ext exists");
+        let mut e = ZkMarketExt::try_deserialize(&mut acc.data.as_slice()).unwrap();
+        f(&mut e);
+        let mut data = Vec::new();
+        e.try_serialize(&mut data).unwrap();
+        acc.data[..data.len()].copy_from_slice(&data);
+        self.ctx.set_account(&key, &acc.into());
+    }
+
+    /// `set_mark`, `set_params` and the insurance sweep instructions: authority, market, ext.
     pub fn authority_ix(&self, authority: Pubkey, data: Vec<u8>) -> Instruction {
-        Instruction { program_id: zk::ID, accounts: zk::accounts::AuthorityOnly { authority, market: self.market }.to_account_metas(None), data }
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::AuthorityWithExt { authority, market: self.market, ext: self.ext_key() }.to_account_metas(None),
+            data,
+        }
     }
 
     pub fn crank_ix(&self) -> Instruction {
@@ -220,6 +296,7 @@ impl Env {
             accounts: zk::accounts::LpWithdraw {
                 authority: self.authority.pubkey(),
                 market: self.market,
+                ext: self.ext_key(),
                 vault: self.vault,
                 destination: self.authority_usdc,
                 token_program: spl_token::ID,
@@ -229,10 +306,54 @@ impl Env {
         }
     }
 
-    pub async fn set_mark(&mut self, mark: u128) {
+    /// The real `set_mark` instruction. Returns its result, so tests can assert on the OC-04 move bound.
+    pub async fn try_set_mark(&mut self, mark: u128) -> Result<(), BanksClientError> {
         let a = self.authority.insecure_clone();
         let ix = self.authority_ix(a.pubkey(), zk::instruction::SetMark { mark_q64: mark }.data());
-        self.send(&[ix], &[&a]).await.unwrap();
+        self.send(&[ix], &[&a]).await
+    }
+
+    /// Posts a mark for a test scenario. Goes through the real instruction; a move larger than the OC-04 bound
+    /// (many scenarios here jump the price by more than 20% in one step) is written straight into the market
+    /// account instead, stamped with the current slot exactly as the instruction would.
+    pub async fn set_mark(&mut self, mark: u128) {
+        match self.try_set_mark(mark).await {
+            Ok(()) => {}
+            Err(e) => match e.unwrap() {
+                TransactionError::InstructionError(_, InstructionError::Custom(c)) if c == code(ZkError::MarkMoveTooLarge) => self.force_mark(mark).await,
+                other => panic!("set_mark: {other:?}"),
+            },
+        }
+    }
+
+    /// Rewrites the stored price source of the market account (a market of a kind `init_market` no longer creates).
+    pub async fn force_price_source(&mut self, ps: zk::PriceSource) {
+        let mut acc = self.ctx.banks_client.get_account(self.market).await.unwrap().expect("market exists");
+        let mut m = ZkMarket::try_deserialize(&mut acc.data.as_slice()).unwrap();
+        m.price_source = ps;
+        let mut data = Vec::new();
+        m.try_serialize(&mut data).unwrap();
+        acc.data[..data.len()].copy_from_slice(&data);
+        self.ctx.set_account(&self.market, &acc.into());
+    }
+
+    pub async fn force_mark(&mut self, mark: u128) {
+        let clock: solana_sdk::clock::Clock = self.ctx.banks_client.get_sysvar().await.unwrap();
+        let mut acc = self.ctx.banks_client.get_account(self.market).await.unwrap().expect("market exists");
+        let mut m = ZkMarket::try_deserialize(&mut acc.data.as_slice()).unwrap();
+        m.mark_q64 = mark;
+        m.mark_slot = clock.slot;
+        let mut data = Vec::new();
+        m.try_serialize(&mut data).unwrap();
+        acc.data[..data.len()].copy_from_slice(&data);
+        self.ctx.set_account(&self.market, &acc.into());
+        // The real instruction appends every new posting to the mark ring, so a forced one does too.
+        if self.ctx.banks_client.get_account(self.ext_key()).await.unwrap().is_some() {
+            self.force_ext(|e| {
+                e.push_mark(clock.slot, mark);
+            })
+            .await;
+        }
     }
 
     pub fn account_key(&self, id: u64) -> Pubkey {
@@ -256,6 +377,7 @@ impl Env {
                 owner: self.owner.pubkey(),
                 market: self.market,
                 account: self.account_key(id),
+                ext: self.ext_key(),
                 vault: self.vault,
                 owner_usdc: self.owner_usdc,
                 token_program: spl_token::ID,
@@ -283,18 +405,107 @@ impl Env {
         self.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&o]).await
     }
 
+    /// `fill_open` by the test payer (the keeper), refunding to the owner's usual token account.
     pub fn fill_ix(&self, id: u64) -> Instruction {
+        self.fill_ix_as(id, self.ctx.payer.pubkey())
+    }
+
+    /// `fill_open` with `filler` as the signer that pays any claim-account rent (it must sign the transaction).
+    pub fn fill_ix_as(&self, id: u64, filler: Pubkey) -> Instruction {
         Instruction {
             program_id: zk::ID,
             accounts: zk::accounts::FillOpen {
+                filler,
                 market: self.market,
                 account: self.account_key(id),
                 vault: self.vault,
+                ext: self.ext_key(),
+                usdc_mint: mint_key(),
                 owner_usdc: self.owner_usdc,
+                claim: self.claim_key(&self.owner.pubkey()),
                 token_program: spl_token::ID,
+                system_program: system_program::ID,
             }
             .to_account_metas(None),
             data: zk::instruction::FillOpen {}.data(),
+        }
+    }
+
+    /// Names `to` instead of the owner's usual token account in a `fill_open` instruction (what a keeper or a griefing filler could do).
+    pub fn redirect_owner_usdc(&self, ix: &mut Instruction, to: Pubkey) {
+        for m in ix.accounts.iter_mut().filter(|m| m.pubkey == self.owner_usdc) {
+            m.pubkey = to;
+        }
+    }
+
+    /// The owner's claim token account for this market.
+    pub fn claim_key(&self, owner: &Pubkey) -> Pubkey {
+        Pubkey::find_program_address(&[b"zkclaim", self.market.as_ref(), owner.as_ref()], &zk::ID).0
+    }
+
+    /// The claim balance, or `None` if the claim account does not exist.
+    pub async fn claim_balance(&mut self, owner: &Pubkey) -> Option<u64> {
+        let key = self.claim_key(owner);
+        let acc = self.ctx.banks_client.get_account(key).await.unwrap()?;
+        Some(spl_token::state::Account::unpack(&acc.data).unwrap().amount)
+    }
+
+    /// What closing a token account looks like to the program: same lamports, no data, owned by the system program.
+    pub async fn drop_token_account(&mut self, key: Pubkey) {
+        let acc = self.ctx.banks_client.get_account(key).await.unwrap().unwrap();
+        self.ctx.set_account(&key, &Account { lamports: acc.lamports, data: vec![], owner: system_program::ID, executable: false, rent_epoch: 0 }.into());
+    }
+
+    /// Freezes a token account (the mint's freeze authority did).
+    pub async fn freeze_token_account(&mut self, key: Pubkey) {
+        let mut acc = self.ctx.banks_client.get_account(key).await.unwrap().unwrap();
+        let mut t = spl_token::state::Account::unpack(&acc.data).unwrap();
+        t.state = spl_token::state::AccountState::Frozen;
+        spl_token::state::Account::pack(t, &mut acc.data).unwrap();
+        self.ctx.set_account(&key, &acc.into());
+    }
+
+    pub fn withdraw_claim_ix(&self, signer: Pubkey, dest: Pubkey) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::WithdrawClaim {
+                owner: signer,
+                market: self.market,
+                claim: self.claim_key(&signer),
+                dest,
+                token_program: spl_token::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::WithdrawClaim {}.data(),
+        }
+    }
+
+    /// `resolve_stuck_open` signed by `signer` (the market authority, or someone else to test the refusal).
+    pub fn resolve_stuck_ix(&self, id: u64, signer: Pubkey) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::ResolveStuckOpen {
+                authority: signer,
+                market: self.market,
+                account: self.account_key(id),
+                vault: self.vault,
+                ext: self.ext_key(),
+                usdc_mint: mint_key(),
+                owner_usdc: self.owner_usdc,
+                claim: self.claim_key(&self.owner.pubkey()),
+                token_program: spl_token::ID,
+                system_program: system_program::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::ResolveStuckOpen {}.data(),
+        }
+    }
+
+    pub fn repay_insurance_ix(&self) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::RepayInsurance { market: self.market, ext: self.ext_key() }.to_account_metas(None),
+            data: zk::instruction::RepayInsurance {}.data(),
         }
     }
 
@@ -422,7 +633,7 @@ impl Env {
     pub fn fill_close_ix(&self, id: u64) -> Instruction {
         Instruction {
             program_id: zk::ID,
-            accounts: zk::accounts::FillClose { market: self.market, account: self.account_key(id) }.to_account_metas(None),
+            accounts: zk::accounts::FillClose { market: self.market, ext: self.ext_key(), account: self.account_key(id) }.to_account_metas(None),
             data: zk::instruction::FillClose {}.data(),
         }
     }
@@ -488,6 +699,20 @@ impl Env {
         self.send(&[ix], &[]).await
     }
 
+    /// `observe_in_range` for account `id` (ZKP-05); Pyth callers push the update account onto it.
+    pub fn observe_in_range_ix(&self, id: u64) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::ObserveInRange { market: self.market, account: self.account_key(id), ext: self.ext_key() }.to_account_metas(None),
+            data: zk::instruction::ObserveInRange {}.data(),
+        }
+    }
+
+    pub async fn observe_in_range(&mut self, id: u64) -> Result<(), BanksClientError> {
+        let ix = self.observe_in_range_ix(id);
+        self.send(&[ix], &[]).await
+    }
+
     pub fn forfeit_ix(&self, id: u64, keeper_usdc: Pubkey) -> Instruction {
         Instruction {
             program_id: zk::ID,
@@ -495,6 +720,7 @@ impl Env {
                 market: self.market,
                 account: self.account_key(id),
                 vault: self.vault,
+                ext: self.ext_key(),
                 keeper_usdc,
                 token_program: spl_token::ID,
             }
@@ -575,5 +801,78 @@ impl Env {
             accounts: zk::accounts::CloseAccount { owner: signer, account: self.account_key(id) }.to_account_metas(None),
             data: zk::instruction::CloseAccount {}.data(),
         }
+    }
+}
+
+// ---- F-Z3 / F-Z4: forcing stored state ----
+
+impl Env {
+    /// Rewrites fields of the stored market account (values `validate_params` or the instructions would refuse, such as a
+    /// funding rate beyond the 50-year bound or an index near its limit).
+    pub async fn force_market(&mut self, f: impl FnOnce(&mut ZkMarket)) {
+        let mut acc = self.ctx.banks_client.get_account(self.market).await.unwrap().expect("market exists");
+        let mut m = ZkMarket::try_deserialize(&mut acc.data.as_slice()).unwrap();
+        f(&mut m);
+        let mut data = Vec::new();
+        m.try_serialize(&mut data).unwrap();
+        acc.data[..data.len()].copy_from_slice(&data);
+        self.ctx.set_account(&self.market, &acc.into());
+    }
+
+    /// Rewrites fields of the stored account `id`.
+    pub async fn force_account(&mut self, id: u64, f: impl FnOnce(&mut ZkAccount)) {
+        let key = self.account_key(id);
+        let mut acc = self.ctx.banks_client.get_account(key).await.unwrap().expect("account exists");
+        let mut a = ZkAccount::try_deserialize(&mut acc.data.as_slice()).unwrap();
+        f(&mut a);
+        let mut data = Vec::new();
+        a.try_serialize(&mut data).unwrap();
+        acc.data[..data.len()].copy_from_slice(&data);
+        self.ctx.set_account(&key, &acc.into());
+    }
+}
+
+// ---- ZKP-09 / ZKP-04: insurance and claim helpers ----
+
+impl Env {
+    /// Credits `amount` to the market's insurance and to the vault together (as earlier fees would have), so the vault identity still holds.
+    pub async fn donate_insurance(&mut self, amount: u64) {
+        self.force_market(|m| m.insurance += amount).await;
+        let mut v = self.ctx.banks_client.get_account(self.vault).await.unwrap().unwrap();
+        let mut tok = spl_token::state::Account::unpack(&v.data).unwrap();
+        tok.amount += amount;
+        spl_token::state::Account::pack(tok, &mut v.data).unwrap();
+        self.ctx.set_account(&self.vault, &v.into());
+        self.assert_conserved().await;
+    }
+
+    /// A market with `lp_usdc` of LP capital and `insurance_usdc` of insurance, and the mark set: for the reserve top-up tests.
+    pub async fn short_market(&mut self, lp_usdc: u64, insurance_usdc: u64) {
+        self.init_market().await;
+        self.set_mark(TEST_MARK_Q64).await;
+        let a = self.authority.insecure_clone();
+        let ix = self.deposit_ix(lp_usdc);
+        self.send(&[ix], &[&a]).await.unwrap();
+        self.donate_insurance(insurance_usdc).await;
+        self.warp(1).await;
+    }
+
+    pub async fn lp_withdraw(&mut self, amount: u64) -> Result<(), BanksClientError> {
+        let a = self.authority.insecure_clone();
+        let ix = self.withdraw_ix(amount);
+        self.send(&[ix], &[&a]).await
+    }
+
+    pub async fn repay_insurance(&mut self) -> Result<(), BanksClientError> {
+        let ix = self.repay_insurance_ix();
+        self.send(&[ix], &[]).await
+    }
+
+    /// Account 1 requested (the 1,000 USDC tier) and then pushed out of its band by a mark 5% up, so the next fill refunds it in full.
+    pub async fn request_then_leave_band(&mut self) {
+        let f = open_fixture("open_long_ok");
+        self.request(1, &f, TIER).await.unwrap();
+        self.warp(10).await;
+        self.set_mark(TEST_MARK_Q64 * 10_500 / 10_000).await;
     }
 }

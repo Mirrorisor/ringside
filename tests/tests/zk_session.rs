@@ -162,6 +162,7 @@ fn open_ix(env: &Env, key: Pubkey, owner: Pubkey, id: u64, f: &OpenFixture, tier
             session,
             market: env.market,
             account,
+            ext: env.ext_key(),
             vault: env.vault,
             float_account: float_key_of(&session),
             token_program: spl_token::ID,
@@ -547,7 +548,7 @@ async fn the_session_key_cannot_use_owner_only_instructions() {
     let ix = Instruction {
         program_id: zk::ID,
         accounts: zk::accounts::KeyringOwner { owner: k, keyring }.to_account_metas(None),
-        data: zk::instruction::PutKeyringEnvelope { envelope: [0u8; 105] }.data(),
+        data: zk::instruction::PutKeyringEnvelope { expected_version: 0, envelope: [0u8; 105] }.data(),
     };
     assert!(env.send(&[ix], &[&key]).await.is_err());
     assert_eq!(env.account(1).await.status, Status::Open);
@@ -606,6 +607,8 @@ async fn a_leaked_key_loses_at_most_the_float_through_open_and_forfeit() {
     env.warp(10).await;
     env.set_mark(TEST_MARK_Q64).await;
     env.fill(1).await.unwrap();
+    // ZKP-05: the fill's in-range mark must sit in an earlier slot than the clock's start, or the ring shows the position in range.
+    env.warp(1).await;
     let lo = env.account(1).await.lo;
     env.set_mark(lo - 1).await;
     env.mark_oor(1).await.unwrap();

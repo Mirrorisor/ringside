@@ -12,7 +12,7 @@ PERPS=FdgkU8W4pGfMHSxbL3ZAfAVmuKkP7vRogdZuF3NzRnLw
 MPL=metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s
 
 echo "== build SBF programs (anchor build; features are per program, a plain workspace build-sbf would strip launch's entrypoint)"
-anchor build >/dev/null
+anchor build -p ringside_launch >/dev/null && anchor build -p ringside_perps >/dev/null   # not the zk program: dev keys only build with --features devnet
 git checkout -- target/idl 2>/dev/null || true   # keep the committed IDL formatting
 echo "== build the mock Metaplex program"
 (cd local-e2e/mock-metaplex && cargo build-sbf >/dev/null)

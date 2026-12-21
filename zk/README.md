@@ -28,6 +28,58 @@ your entry, or see your size while the trade is live.
 
 Not post-quantum: Groth16 rests on elliptic-curve pairings.
 
+### Privacy at settle (CIR-2)
+
+"Hidden while open" holds up to the close. At settle, the public inputs are the commitment, the collateral `C`, the
+entry mark `E`, the close mark `M`, the funding indices and the payout `P` (`circuits/settle.circom`). Side and size are
+not among them, but `P` is a fixed function of the size for each side, and the client picks the size from the collateral
+and a leverage in tenths (`openSize` in `client/src/zk/math.ts`). So unless the payout is 0 or hits the cap
+`C * max_payout_mult`, `P` together with the public marks determines the side, size and leverage of the settled position.
+The entry mark is also stored on chain from the fill on (`ZkAccount.entry_q64`, written by `fill_open`), so anyone can
+read it from the fill onward. In short, side, size and leverage are private while a position is open and become public
+once it settles; keeping them private after close would need a different settle, for example one that pays into a
+shielded note.
+
+### The position commitment (CIR-4)
+
+The commitment is `Poseidon(posSecret, side, N, salt)` (`circuits/lib/common.circom`). The client derives
+`posSecret = Poseidon(masterSecret, accountHi, accountLo)` and `salt = Poseidon(posSecret, 1)`
+(`positionSecrets` in `client/src/zk/keys.ts`), so the salt adds no randomness beyond `posSecret`, and the commitment's
+hiding rests on `posSecret` alone. `N` comes from a small set (the collateral is public and leverage is in tenths), so
+anyone who learns one account's `posSecret` can recover that account's side and size from its on-chain commitment by
+trying the possible values. The commitment itself does not include the collateral, the account key or `seq`; proofs are
+still bound to one account, owner and market because the program puts the account PDA and the owner key into every
+proof's public inputs.
+
+Making a position public sends its opening, `posSecret` included, to the social server (`POST /zk/reveal`), and so does
+proving a thesis side after close (`POST /zk/thesis/prove`). The server checks the opening against the commitment and
+stores only the public side, size and entry. After a reveal, side and size are public anyway, but `posSecret` is the
+value the commitment's hiding depends on, so it should be treated as exposed to the server from then on.
+
+### The client's open check and the circuit's domain (CIR-3)
+
+`openOk` and `openLeverageCap` in `client/src/zk/math.ts`, and `openOk` in `spec/math.mjs`, apply the open circuit's size
+and health inequalities, but not its domain checks: `side` in {0, 1}; `1 <= N < 2^48`; `C < 2^48`;
+`maxNotional < 2^48`; `maxLev < 2^7` and at most 100; `1 <= E, m < 2^96`; `Fmax < 2^80`; `maintBps < 2^14`
+(`circuits/open.circom`, `HealthAt` in `circuits/lib/common.circom`). They also treat any side other than 0 as short.
+Inside the domain the client and the circuit agree. Outside it the client can accept an open that the circuit cannot
+prove, never the reverse, so the effect is a failed or misleading open in the page, not an accepted invalid proof. A
+fractional `maxLev` makes `openOk` throw. Market parameters are validated on chain (`validate_params`) and prices are
+bounded below `2^96`, which keeps real opens inside the domain, except that the band check (`band_near`) does not refuse
+a band edge of 0 for a very small mark.
+
+### Post-quantum limits (CIR-6)
+
+Groth16 proofs on BN254 (this branch) rest on elliptic-curve pairings. A large quantum computer running Shor's
+algorithm could recover the setup secrets from the public proving and verifying keys and forge proofs, so the proofs
+are not post-quantum sound. Groth16 is zero-knowledge, so recorded proofs do not reveal the hidden side and size, even
+later. Commitment hiding rests on Poseidon and `posSecret`, which Shor's algorithm does not affect.
+
+Shared positions are sealed to the viewer's X25519 view key (`client/src/zk/share.ts`). A share box that is recorded
+today could be opened later, once such a computer exists (harvest now, decrypt later). The planned direction is a
+hybrid X25519 + ML-KEM-768 key exchange for shares, and a hash-based or FRI-based proof system if post-quantum
+soundness becomes a requirement. Transport, backups and server secrets are covered in [`docs/security.md`](../docs/security.md).
+
 ## DEV keys: not for mainnet
 
 The proving and verifying keys in this repository come from a **single-contributor, local** setup
@@ -53,7 +105,7 @@ Needed only when a circuit, the public-input layout, the test parameters or the 
 
 ```
 cd zk
-npm run setup:dev      # compile circuits, local setup into zk/build/, write spec/vkeys/*, then
+npm run setup:dev      # (dev keys: vk.rs gets VK_IS_DEV = true; `node scripts/export-vk.mjs --ceremony` writes false) compile circuits, local setup into zk/build/, write spec/vkeys/*, then
                        # scripts/export-vk.mjs rewrites programs/ringside_zk_perps/src/vk.rs
 npm run params         # only if the test parameters change: rewrites spec/test-params.json
                        # (needs the gitignored dev keypair target/deploy/ringside_zk_perps-keypair.json)
@@ -61,7 +113,7 @@ npm run fixtures       # rewrites tests/fixtures/zk/*.json (open, refresh, settl
 ```
 
 Then update `testing::test_params()` in the program if the parameters changed (a unit test asserts it equals
-`spec/test-params.json`), and rerun `cargo test -p ringside_zk_perps` and `cd tests && cargo test --test zk --test zk_attacks`.
+`spec/test-params.json`), and rerun `cargo test -p ringside_zk_perps --features devnet` and `cd tests && cargo test --test zk --test zk_attacks`.
 Fixtures are bound to the program id, market, account PDA, owner, payout wallet, `seq` and `params_version`,
 so any change to those requires regenerating them.
 
@@ -119,11 +171,14 @@ wallet signing each step (`programs/ringside_zk_perps/src/session.rs`):
   1 to 4 distinct markets, at least one open, a float above zero, and an expiry within about 7 days (1,512,000 slots).
 - `request_open_session` (session key signs, pays the account's rent) runs exactly what `request_open` runs, for the
   owner, but only on a listed market of the float's mint, at a tier index up to the cap, while opens are left and the
-  float can pay the tier. The tier moves from the float to the vault.
+  float can pay the tier. The tier moves from the float to the vault. It takes the market's extension account (`ext`) like
+  `request_open`, and both call one shared body, so the pause, the funding-limit check and the reserve top-up apply to it.
 - `refresh_session`, `request_close_session` and `settle_session` (session key signs) run exactly what `refresh`,
   `request_close` and `settle` run, on the owner's positions that this session opened, inside its listed markets and
   tier cap. Only an owner who set `manage_all` lets the key act on positions it did not open (same market and tier
   limits). A settlement pays only into the owner's associated token account, and the proof binds that account.
+  `request_close_session` takes the market's price account as a remaining account, as `request_close` does: the request
+  updates the out-of-range clock, and on a launch market a stale anchor is refused.
 - Every session instruction also names `session_created_slot`, the slot its session was created in, so a request signed
   before a session was revoked and re-created at the same address cannot land on the new one.
 - Which session opened a position is kept in a 40-byte tail after the `ZkAccount` fields (session PDA, then its
@@ -149,18 +204,20 @@ read by `client/src/zk/keyring.ts`). The program stores ciphertext only and neve
 
 - `init_keyring(salt, secrets, envelopes)` creates it with a 32-byte salt, the 106-byte sealed secrets and 1 to 6
   envelopes of 105 bytes; the owner pays rent for all six up front.
-- `put_keyring_envelope(envelope)` replaces the envelope with the same kind and id, or adds one (six at most).
-- `remove_keyring_envelope(kind, id)` removes one; the last envelope cannot be removed.
+- `put_keyring_envelope(expected_version, envelope)` replaces the envelope with the same kind and id, or adds one (six at most).
+- `remove_keyring_envelope(expected_version, kind, id)` removes one; the last envelope cannot be removed.
 - `set_keyring_secrets(expected_version, secrets)` replaces the sealed secrets under the same keyring key (a new root
   secret, or dropping the previous one).
 - `rekey_keyring(expected_version, salt, secrets, envelopes)` replaces everything at once, for a new keyring key after
   a device is lost or exposed.
-- `close_keyring()` deletes it and returns the rent.
+- `close_keyring(expected_version)` deletes it and returns the rent.
 
 An envelope's first byte is its kind (1 passkey, 2 recovery code, 3 wallet signature) and the next 32 its id: the hash
 of the passkey's credential id, or zero for the other two kinds, so there is at most one recovery and one wallet
-envelope. `version` counts changes; the two calls that replace the secrets take the version the client read, so a tab
-working from an old copy cannot overwrite a newer root secret.
+envelope. `version` counts changes. It starts at the creating slot times 2^20, not 0, so a keyring closed and created again
+starts past any version an old tab read. Every call except `init_keyring` (put, remove, set, rekey and close) takes the
+`version` the client read and fails with `KeyringStale` otherwise, so a tab working from an old copy cannot overwrite
+newer state.
 
 The wallet-signature envelope is optional. Its key comes from the wallet's signature over a fixed Sign In With Solana
 text that names the site's host, the wallet, the program and the cluster, with no nonce or time

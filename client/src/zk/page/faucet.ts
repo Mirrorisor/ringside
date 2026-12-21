@@ -30,6 +30,25 @@ export function faucetErrorText(code: string): string {
   }
 }
 
+/**
+ * The faucet base URL from `VITE_ZK_FAUCET` (`cfg`, already trimmed) and the page's origin. Empty: the same-origin default `/zk-faucet`. `off`: no
+ * faucet. A same-origin path (`/x`, not `//x`, no backslash, dot segment, space or control character) is joined to the origin; an `https:` URL
+ * (no credentials) is normalised to its origin and path, without a trailing slash. Anything else gives no faucet and an `error` for the console (one line, without the value).
+ */
+export function resolveFaucetBase(cfg: string, origin: string): { base: string; error?: string } {
+  const none = (): { base: string; error: string } => ({ base: "", error: "VITE_ZK_FAUCET must be \"off\", a path on this site (/...) or an https:// URL, so the faucet is hidden." });
+  if (cfg === "") return { base: `${origin}/zk-faucet` };
+  if (cfg === "off") return { base: "" };
+  if (cfg.startsWith("/")) {
+    if (cfg.startsWith("//") || /[\\\s\u0000-\u001f\u007f?#]/.test(cfg) || cfg.split("/").some((seg) => seg === "." || seg === "..")) return none();
+    return { base: `${origin}${cfg}`.replace(/\/+$/, "") };
+  }
+  let u: URL;
+  try { u = new URL(cfg); } catch { return none(); }
+  if (u.protocol !== "https:" || !u.hostname || u.username || u.password || u.search || u.hash || /[\s\\]/.test(cfg)) return none();
+  return { base: (u.origin + u.pathname).replace(/\/+$/, "") }; // normalised: lower-case host, no default port, no trailing slash
+}
+
 const b64 = (u: Uint8Array) => { let s = ""; for (const b of u) s += String.fromCharCode(b); return btoa(s); };
 
 export function createFaucetClient(o: { base: string; fetch?: Fetch; now?: () => number; sign(message: string): Promise<Uint8Array> }) {

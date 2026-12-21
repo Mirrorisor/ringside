@@ -3,18 +3,20 @@ import type { Status } from "./state.js";
 
 export const COPY = {
   title: "Private positions",
+  selfFillFinal: "This request can't be filled from this page any more. The keeper or the market's authority will resolve it.",
+  selfFillNotYet: "This request can't be filled yet. Try again in a few seconds.",
   banner: "This is a devnet pilot. Nothing here is real money, and it may be reset at any time.",
   keys: "The proving keys are DEV keys from a single-contributor setup. Do not trust them with anything of value.",
   publicList: [
     "What is public: your collateral tier, the entry and exit times, your price range, and your settled PnL on chain.",
-    "What stays private: your side and size, while you do not make the position public. Proofs are made on this device only.",
+    "What stays private: your side and size, while the position is open and you do not make it public. Settling it reveals them too, unless the payout is 0 or reaches its cap. Proofs are made on this device only.",
     "If you make a position public, its side, size and entry become public permanently, and anyone can then work out its PnL, including after it closes.",
   ],
   lp: "Ringside's capital is the LP: you trade against it, not against other traders.",
   admin: "The admin controls the devnet price. It is set by a bot (Hyperliquid mid prices for SOL, BTC and ETH; see the memecoin note for memecoins) and is not an oracle.",
-  memecoin: "This is a memecoin market. Compared with SOL it has lower leverage, wider ranges and a shorter grace period before an out-of-range position is forfeited, because memecoin prices move fast. The mark is the paper app's TWAP of mainnet pools, posted by Ringside's bot, so it is admin-controlled and not an oracle. Anyone willing to spend real money in a thin mainnet pool can move it (up to 15% per TWAP window, more if sustained). Paper-app trades do not move it. Only test USDC is at stake here.",
+  memecoin: "This is a memecoin market. Compared with SOL it has lower leverage, a wider price band and a shorter grace period before an out-of-range position is forfeited, because memecoin prices move fast. The mark is the paper app's TWAP of mainnet pools, posted by Ringside's bot, so it is admin-controlled and not an oracle. Anyone willing to spend real money in a thin mainnet pool can move it (up to 15% per TWAP window, more if sustained). Paper-app trades do not move it. Only test USDC is at stake here.",
   leverageCap: "The most this range width and side allow. Higher leverage would not pass the proof's safety check, so it is not offered.",
-  faucetIntro: "Need devnet USDC to try this? The faucet gives 1,000 test USDC and 0.05 SOL, once per wallet per day. Your wallet signs a free message; no transaction is sent from your wallet. The faucet keeps your wallet and IP address for 7 days to enforce its limits.",
+  faucetIntro: "Need devnet USDC to try this? The faucet gives 1,000 test USDC and 0.05 SOL, once per wallet per day. Your wallet signs a free message; no transaction is sent from your wallet. The faucet keeps your wallet and IP address for 7 days to enforce its limits, and a faucet is cheap to farm with fresh wallets; the daily caps bound that. Your positions on chain were already linked to your wallet; side and size stay private.",
   notYours: "A position on this wallet that this sign-in cannot open: it was made by another sign-in, so it is not yours to manage here.",
   signIn: "Sign one message to unlock your private positions. It costs nothing and sends no transaction. Only sign it on a Ringside page.",
   keysMemory: "Your keys stay in this tab's memory. Closing the tab forgets them; signing in again brings your positions back from the chain.",
@@ -33,6 +35,14 @@ export const COPY = {
   revealCancel: "Cancel, keep it private",
   shareTitle: "Share this position with one wallet?",
   shareBody: "That wallet will see this position's side, size and collateral tier while it is open. Nobody else will, and Ringside's server cannot read it: it is locked on this device to that wallet's own key. You can stop sharing later, but the wallet may keep what it already saw. Sharing again with another wallet replaces this one.",
+  recoverV1Title: "Positions opened before 16 Dec",
+  recoverV1Warning: "Only do this on app.ringsideperps.com",
+  recoverV1Body: "Earlier positions were locked with an older unlock message that does not name a website. A site that gets this older signature can read those positions. Signing it here only reads them back: new positions always use the new unlock.",
+  recoverV1Button: "Recover positions opened before 16 Dec",
+  viewingButton: "Set up private viewing",
+  viewingFailed: "Private viewing could not be set up. Use the button to try again.",
+  viewKeyFingerprint: "View key fingerprint",
+  viewKeyFingerprintNote: "Compare this with the other person out of band (a message or a call) to be sure you share with the right key.",
   shareNoViewKey: "That wallet has not set up private viewing yet. Ask its owner to open this page and unlock their private positions once, then share again.",
   sharedWithYou: "Shared with you",
   sharedWithYouNote: "Positions other wallets chose to show you. Only you can read them, and only on this device after you unlock your private positions.",
@@ -48,6 +58,7 @@ export const COPY = {
   claimConfirmYes: "Yes, claim with the penalty",
   confirmCancel: "Cancel",
   thesisNote: "Theses are public and show your wallet address. To post one you need at least one position made public, and you can post up to 10 a day. You can only cite a position that you have made public.",
+  socialUnlisted: "This market is not in the social service's list, so public positions and theses are not available for it.",
   thesisSealNote: "Back it with one of your open private positions: readers see that you have a live position in this market, not its side. Once it closes, you can show which side it was, checked against the chain.",
   thesisSealed: "Backed by a live private position. Its side stays hidden until the position closes.",
   thesisProveNote: "Your position has closed, so its side follows from the public settle anyway. Showing it sends this one position's opening to Ringside's server once to check it; only the side is kept.",
@@ -76,6 +87,16 @@ const LABELS: Record<Status, string> = {
   done: "Done: reclaim rent",
 };
 export const statusLabel = (s: Status): string => LABELS[s];
+/** OC-07: a late open is opened at its fill price after its window, with the close requested in the same step. */
+export const LATE_OPEN_LABEL = "Late open: closing at the next price";
+/** OC-07: why the fill does not depend on who fills it. */
+export const FILL_PRICE_NOTE = "Your open fills at the first price posted after your request, whoever sends the fill. With no price in the open window, the whole tier comes back, fee included.";
+/** Shown with the "Fill it now" button on a pending open nobody filled yet. */
+export const SELF_FILL_NOTE = "Nobody has filled this request yet. You can fill it yourself: the price is the same whoever fills, and your wallet pays the network fee.";
+export const SELF_FILL_BUTTON = "Fill it now";
+/** ZKP-04: a refund the wallet's own token account could not take waits in its claim account. */
+export const refundWaitingText = (usdc: string): string => `Refund waiting: ${usdc} USDC`;
+export const REFUND_WAITING_NOTE = "A refund could not go to your USDC account, so it is held for you. Withdraw sends it to your USDC account (created if missing; your wallet pays the small rent).";
 
 export const shortAddr = (a: string): string => (a.length > 9 ? `${a.slice(0, 4)}…${a.slice(-4)}` : a);
 
