@@ -71,8 +71,10 @@ Put `$ID` in these places in the repo (`git checkout -b zk-devnet-deploy` first)
 
 ```bash
 cd <repo>
-anchor build -p ringside_zk_perps -- --features devnet
+( . scripts/sbf-common.sh && require_sbf_toolchain && sbf_build -p ringside_zk_perps -- --features devnet && require_sbpfv3 target/deploy/ringside_zk_perps.so )
 ```
+
+Do not use a plain `anchor build` here: it produces an SBPFv0 binary, which devnet refuses to deploy or upgrade (SIMD-0500). `sbf_build` (from `scripts/sbf-common.sh`) is `anchor build --no-idl` with `--arch v3 --tools-version v1.57` passed to `cargo build-sbf`, and `require_sbpfv3` stops unless the ELF reports SBPFv3 (`e_flags` 3). Run it in the parentheses (a subshell) so a failed check does not close your terminal. It needs a Solana CLI whose `cargo-build-sbf` has `--arch` (Agave 2.3.13 or later); the check says so if it does not.
 
 Only a `--features devnet` build can use the Authority price source (`set_mark`); a mainnet build refuses it in `validate_params`.
 
@@ -504,7 +506,7 @@ ID=<program id>
 ```
 
 1. **[droplet]** Optional but kind: put up the page's maintenance banner and let the keeper drain pending opens for about 4 minutes, so no user sees a surprise refund. (Pending opens are safe either way: an Authority request made before the extension existed refunds in full at its next fill, and a Pyth request is resolved by the fill-price rule.) Then stop the old keeper, which does not know the new accounts: `cd /opt/ringside/ringside/deploy && docker compose --profile zk stop zk-keeper`.
-2. **[laptop]** Upgrade the program (same program id) with the devnet build.
+2. **[laptop]** Upgrade the program (same program id) with the devnet build from step 2 of the deploy, the SBPFv3 one (`sbf_build` followed by `require_sbpfv3`; a plain `anchor build` output is refused by devnet). Check it again right before upgrading: `( . scripts/sbf-common.sh && require_sbpfv3 target/deploy/ringside_zk_perps.so )`.
 3. **[laptop]** **Straight after the upgrade, before restarting anything**, create the extension of every live market:
    ```bash
    cd ~/ringside-zk/client && npm run build && node scripts/zk-market-admin.mjs init-ext --rpc "$RPC" --program "$ID" --keypair ~/zk-devnet/authority.json --all
