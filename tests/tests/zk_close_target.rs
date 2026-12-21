@@ -320,13 +320,159 @@ async fn pyth_close_refuses_a_partial_update_or_another_feed() {
     fails_with(fill_close_with(&mut env, other).await, ZkError::BadPriceAccount);
 }
 
+/// The unusable updates a close target can be: confidence over 2%, price 0, a negative price.
+fn unusable_targets(publish: i64, prev: i64) -> Vec<Vec<u8>> {
+    vec![
+        raw_update(FEED, 100_000_000, 3_000_000, publish, prev, true),
+        raw_update(FEED, 0, 100_000, publish, prev, true),
+        raw_update(FEED, -5, 100_000, publish, prev, true),
+    ]
+}
+
+/// A-M2: the one update that can be the close price is unusable. Anyone may send it to `fill_close`, which puts the account back
+/// to Open (instead of leaving it PendingClose for good); the owner then asks again and closes at the next target.
 #[tokio::test]
-async fn pyth_close_at_an_unusable_first_update_waits() {
+async fn pyth_close_at_an_unusable_target_reverts_to_open_and_the_owner_can_close_again() {
+    for bad in unusable_targets(T0 + 11, T0 + 10) {
+        let mut env = setup().await;
+        pyth_open_and_request_close(&mut env).await;
+        let before = env.account(1).await;
+        let m0 = env.market().await;
+        assert_eq!((before.status, before.close_mark_q64), (Status::PendingClose, (T0 + 10) as u128));
+        env.step(10, T0 + 20).await;
+        let hist = Pubkey::new_unique();
+        env.inject(hist, bad).await;
+        // Too early is still too early; a stranger's call then reverts it.
+        fill_close_with(&mut env, hist).await.unwrap();
+        let a = env.account(1).await;
+        assert_eq!(a.status, Status::Open, "back to Open");
+        assert_eq!(a.close_mark_q64, 0, "P0 is not left behind");
+        assert_eq!((a.out_of_range_since, a.oor_price_slot, a.close_index), (0, 0, 0), "an in-range position has no clock");
+        assert_eq!((a.collateral, a.entry_q64, a.lo, a.hi, a.range_expiry), (before.collateral, before.entry_q64, before.lo, before.hi, before.range_expiry));
+        let m = env.market().await;
+        assert_eq!((m.open_accounts, m.liable_payout_total, m.liable_tier_total, m.insurance), (m0.open_accounts, m0.liable_payout_total, m0.liable_tier_total, m0.insurance));
+        env.assert_conserved().await;
+        // The same update cannot be replayed, and a close cannot be filled on an Open account.
+        env.warp(1).await;
+        fails_with(fill_close_with(&mut env, hist).await, ZkError::WrongStatus);
+        // The owner asks again, against the feed as it stands now, and the next target closes it.
+        env.step(1, T0 + 30).await;
+        env.inject(feed_key(), chained(T0 + 30, T0 + 29)).await;
+        let o = env.owner.insecure_clone();
+        env.send(&[priced(env.request_close_ix(1, o.pubkey()), feed_key())], &[&o]).await.unwrap();
+        assert_eq!(env.account(1).await.status, Status::PendingClose);
+        env.step(10, T0 + 40).await;
+        let next = Pubkey::new_unique();
+        env.inject(next, raw_update(FEED, 100_200_000, 100_000, T0 + 31, T0 + 30, true)).await;
+        fill_close_with(&mut env, next).await.unwrap();
+        let a = env.account(1).await;
+        assert_eq!((a.status, a.close_mark_q64), (Status::Closed, zk::pyth_q64(100_200_000, -8).unwrap()));
+        env.assert_conserved().await;
+    }
+}
+
+/// A usable target still closes (the revert is only for an unusable one).
+#[tokio::test]
+async fn pyth_close_at_a_usable_target_still_closes() {
     let mut env = setup().await;
     pyth_open_and_request_close(&mut env).await;
     env.step(10, T0 + 20).await;
-    let wide = Pubkey::new_unique();
-    env.inject(wide, raw_update(FEED, 100_000_000, 3_000_000, T0 + 11, T0 + 10, true)).await;
-    fails_with(fill_close_with(&mut env, wide).await, ZkError::BadMark);
+    let good = Pubkey::new_unique();
+    env.inject(good, chained(T0 + 11, T0 + 10)).await;
+    fill_close_with(&mut env, good).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.close_mark_q64), (Status::Closed, TEST_MARK_Q64));
+    env.assert_conserved().await;
+}
+
+/// An unusable update that is not the close target never reverts anything: it is the same error as a usable one.
+#[tokio::test]
+async fn pyth_close_non_target_unusable_updates_are_not_a_revert() {
+    let mut env = setup().await;
+    pyth_open_and_request_close(&mut env).await;
+    env.step(10, T0 + 20).await;
+    // Published after the target (prev > T_req): not the target.
+    let later = Pubkey::new_unique();
+    env.inject(later, raw_update(FEED, 100_000_000, 3_000_000, T0 + 30, T0 + 29, true)).await;
+    fails_with(fill_close_with(&mut env, later).await, ZkError::NotFillTarget);
+    // Not published after the request: the same as for any update.
+    let old = Pubkey::new_unique();
+    env.inject(old, raw_update(FEED, 0, 100_000, T0 + 10, T0 + 9, true)).await;
+    fails_with(fill_close_with(&mut env, old).await, ZkError::PriceNotNewer);
+    // Another feed, or a partial update, is refused before anything else.
+    let other = Pubkey::new_unique();
+    env.inject(other, raw_update([0x11; 32], 100_000_000, 3_000_000, T0 + 11, T0 + 10, true)).await;
+    fails_with(fill_close_with(&mut env, other).await, ZkError::BadPriceAccount);
+    let partial = Pubkey::new_unique();
+    env.inject(partial, raw_update(FEED, 100_000_000, 3_000_000, T0 + 11, T0 + 10, false)).await;
+    fails_with(fill_close_with(&mut env, partial).await, ZkError::BadPriceAccount);
+    assert_eq!(env.account(1).await.status, Status::PendingClose);
+}
+
+/// The revert never touches the grace clock: a clock the close request started (out of range) keeps running with the same start,
+/// last observation and source time, so a revert can neither reset nor dodge a forfeit.
+#[tokio::test]
+async fn pyth_close_revert_leaves_a_running_grace_clock_alone() {
+    let mut env = setup().await;
+    env.init_pyth_market().await;
+    env.inject(feed_key(), chained(T0, T0 - 1)).await;
+    env.pyth_request().await;
+    env.step(10, T0 + 4).await;
+    env.inject(feed_key(), chained(T0 + 1, T0)).await;
+    env.fill_with(feed_key()).await.unwrap();
+    env.step(1, T0 + 10).await;
+    // The close is requested against a price already below the range: the request starts the clock.
+    let lo = env.account(1).await.lo;
+    let out = ((lo * 100_000_000) >> 64) as i64 - 1_000;
+    env.inject(feed_key(), raw_update(FEED, out, 100_000, T0 + 10, T0 + 9, true)).await;
+    let o = env.owner.insecure_clone();
+    env.send(&[priced(env.request_close_ix(1, o.pubkey()), feed_key())], &[&o]).await.unwrap();
+    let before = env.account(1).await;
+    assert_eq!(before.status, Status::PendingClose);
+    assert!(before.out_of_range_since > 0 && before.close_index == (T0 + 10) as u128, "the request started the clock");
+    env.step(10, T0 + 20).await;
+    let bad = Pubkey::new_unique();
+    env.inject(bad, raw_update(FEED, 100_000_000, 3_000_000, T0 + 11, T0 + 10, true)).await;
+    fill_close_with(&mut env, bad).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::Open);
+    assert_eq!(
+        (a.out_of_range_since, a.oor_price_slot, a.close_index),
+        (before.out_of_range_since, before.oor_price_slot, before.close_index),
+        "the clock is exactly as the request left it"
+    );
+    env.assert_conserved().await;
+}
+
+/// A close that was requested in range and whose clock started after the request would be forfeited without penalty (ZKP-02 relief).
+/// A revert to Open would drop that relief, so while it applies the unusable target is refused as before and the account stays
+/// PendingClose.
+#[tokio::test]
+async fn pyth_close_with_a_relief_clock_running_is_not_reverted() {
+    let mut env = setup().await;
+    pyth_open_and_request_close(&mut env).await;
+    // The price leaves the range after the request: the clock starts after it.
+    env.step(2, T0 + 12).await;
+    let lo = env.account(1).await.lo;
+    let out = ((lo * 100_000_000) >> 64) as i64 - 1_000;
+    env.inject(feed_key(), raw_update(FEED, out, 100_000, T0 + 12, T0 + 11, true)).await;
+    env.send(&[priced(env.oor_ix(1), feed_key())], &[]).await.unwrap();
+    let a = env.account(1).await;
+    assert!(a.out_of_range_since > a.request_slot, "the clock started after the request");
+    env.step(10, T0 + 22).await;
+    let bad = Pubkey::new_unique();
+    env.inject(bad, raw_update(FEED, 100_000_000, 3_000_000, T0 + 11, T0 + 10, true)).await;
+    fails_with(fill_close_with(&mut env, bad).await, ZkError::BadMark);
+    assert_eq!(env.account(1).await.status, Status::PendingClose);
+}
+
+/// A revert does not wait for anything but the fill delay.
+#[tokio::test]
+async fn pyth_close_revert_is_not_available_before_the_fill_delay() {
+    let mut env = setup().await;
+    pyth_open_and_request_close(&mut env).await;
+    let bad = Pubkey::new_unique();
+    env.inject(bad, raw_update(FEED, 100_000_000, 3_000_000, T0 + 11, T0 + 10, true)).await;
+    fails_with(fill_close_with(&mut env, bad).await, ZkError::FillTooEarly);
     assert_eq!(env.account(1).await.status, Status::PendingClose);
 }

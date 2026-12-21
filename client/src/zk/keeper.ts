@@ -434,7 +434,7 @@ export function accountView(address: PublicKey, raw: any): ZkAccountView {
 }
 
 /** Errors that mean another keeper (or time) got there first: expected, never fatal. */
-export const BENIGN_ERRORS = ["WrongStatus", "NotOutOfRange", "GraceNotElapsed", "FillTooEarly", "PriceNotNewer", "StaleMark", "NotInRange", "OpenNotStuck"] as const;
+export const BENIGN_ERRORS = ["WrongStatus", "NotOutOfRange", "GraceNotElapsed", "FillTooEarly", "PriceNotNewer", "StaleMark", "NotInRange", "OpenNotStuck", "FillEvidenceAvailable"] as const;
 
 /** True when the failure is one of the benign program errors (matched by name in logs/message, or by its custom code from the IDL). */
 export function isBenign(e: unknown, program: ZkProgram): boolean {
@@ -534,6 +534,8 @@ async function build(program: ZkProgram, market: ZkMarketView, a: Action, accts:
       const close = async (remaining?: PublicKey[]) => fillCloseIx(program, { ...acct, remaining });
       if (ps?.kind !== "pyth" || market.markTs === undefined || market.markTs <= requestTime(v)) return close(base.remaining);
       // The pinned account moved past T_req, so the close price exists; post it from Hermes unless the pinned account still holds it.
+      // The program sends back to Open a close whose one target update is unusable (A-M2), so posting the target is also how the keeper
+      // reverts such a close: pythTarget does not filter on usability, and fill_close succeeds either way.
       if (!c.opts.pyth) return close(base.remaining);
       const t = await pythTarget(c.opts.pyth.hermes, feedHex, requestTime(v));
       // Hermes could not say: the pinned account may still be the close price, so try it (the program refuses a later one).
@@ -564,7 +566,7 @@ async function build(program: ZkProgram, market: ZkMarketView, a: Action, accts:
     case "resolveStuck": {
       const refund = async () => resolveStuckOpenIx(program, { ...acct, authority: c.signer, usdcMint: market.usdcMint, ownerUsdc: await ownerUsdc(program, market, v) });
       if (ps?.kind !== "pyth") return refund();
-      // Pyth: the authority's refund (collateral only) is for a request whose fill price Hermes' history no longer has. If Hermes has it, the
+      // Pyth: the authority's refund (the whole tier, open fee included) is for a request whose fill price Hermes' history no longer has. If Hermes has it, the
       // request is filled at it instead; if Hermes cannot be asked, nothing is concluded.
       if (!c.opts.pyth) throw new NothingToSend("resolve_stuck_open on Pyth needs Hermes (PYTH_API_KEY)");
       const fill = async (remaining?: PublicKey[]) => fillOpenIx(program, { ...acct, remaining, filler: c.signer, usdcMint: market.usdcMint, ownerUsdc: await ownerUsdc(program, market, v) });
