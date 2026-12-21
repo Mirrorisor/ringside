@@ -29,7 +29,7 @@ const NONCE = "q_0123456789abcdefXYZ";
 
 function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, blockhashValid = true, status = "confirmed" } = {}) {
   const calls = { sent: 0, simulated: 0 };
-  let st = status, ce = chainErr, bv = blockhashValid, statusThrows = false, bvf = true, finalizedHeight = 1_000n, heightThrows = false;
+  let statusNoErr = false, st = status, ce = chainErr, bv = blockhashValid, statusThrows = false, bvf = true, finalizedHeight = 1_000n, heightThrows = false;
   // Ledger coverage: the send slot (context of the settle-time getLatestBlockhash) and the node's lowest kept slot.
   let sendSlot = 500n, minLedger = 0n, minThrows = false, latestThrows = false;
   calls.minLedger = 0;
@@ -53,7 +53,8 @@ function fakeRpc({ spend = FEE, fee = FEE, simErr = null, chainErr = null, block
     simulateTransaction: () => ({ send: async () => { calls.simulated++; return { value: { err: simErr, accounts: [{ lamports: balance - spend }], logs: [] } }; } }),
     sendTransaction: () => ({ send: async () => { calls.sent++; return "FakeSig" + calls.sent; } }),
     isBlockhashValid: (_h, c) => ({ send: async () => { calls.blockhashCommitments.push(c?.commitment); return { value: c?.commitment === "finalized" ? bvf : bv }; } }),
-    getSignatureStatuses: (_s, c) => ({ send: async () => { if (statusThrows) throw new Error("429 Too Many Requests"); calls.statusHistory.push(!!c?.searchTransactionHistory); return { value: [st === null && !ce ? null : { err: ce, confirmationStatus: st }] }; } }),
+    getSignatureStatuses: (_s, c) => ({ send: async () => { if (statusThrows) throw new Error("429 Too Many Requests"); calls.statusHistory.push(!!c?.searchTransactionHistory); if (statusNoErr && st) return { value: [{ confirmationStatus: st }] }; return { value: [st === null && !ce ? null : { err: ce, confirmationStatus: st }] }; } }),
+    setStatusNoErr: (v) => { statusNoErr = v; },
     setStatusThrows: (v) => { statusThrows = v; },
     getLatestBlockhash: () => ({ send: async () => { if (latestThrows) throw new Error("503"); return { context: { slot: sendSlot }, value: { blockhash: "x", lastValidBlockHeight: 1_150n } }; } }),
     getMinimumLedgerSlot: () => ({ send: async () => { calls.minLedger++; if (minThrows) throw new Error("503"); return typeof minLedger === "function" ? minLedger() : minLedger; } }),
@@ -949,4 +950,43 @@ test("F5r1-L1: with minBlockSignatures set, a block with an empty list is not pr
   const w = await unconfirmed(s);
   s.rpc.setFinalizedHeight(1_301n);
   assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "unconfirmed");
+});
+
+// --- fix round 3 ---
+
+test("F5r2-L1: a status with no err field is unconfirmed, never paid, and never evidence of a drop", async () => {
+  const s = await setup({ status: "finalized" });
+  s.rpc.setStatusNoErr(true);
+  const r = await s.f.settle(s.payment(await s.good()), s.req());
+  assert.notEqual(r.success, true);
+  assert.equal(r.errorReason, "unconfirmed");
+  // A retry with history, after expiry, still never calls it paid or dropped.
+  s.rpc.setFinalizedHeight(1_301n);
+  const again = await s.f.settle(s.payment(await s.good()), s.req());
+  assert.equal(again.errorReason, "unconfirmed");
+  assert.deepEqual(await s.f.sweep(), { checked: 1, resolved: 0 });
+  // The node answers properly again: now it is paid.
+  s.rpc.setStatusNoErr(false);
+  assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).success, true);
+});
+
+test("F5r2-L3: one payer holds at most one proof slot, so a payer with many open records cannot starve others", async () => {
+  const s = await setup({ status: null });
+  const N2 = "q_0123456789abcdefXYA", N3 = "q_0123456789abcdefXYB";
+  const w1 = await unconfirmed(s);
+  const mk = async (nonce, signer) => {
+    const r = s.req({ extra: { feePayer: s.feePayer.address, nonce } });
+    const authority = signer.address;
+    const wire = await s.build([s.ixs.limit(), s.ixs.price(), s.ixs.transfer({ authority }), s.ixs.memo(nonce)], { signers: [signer] });
+    assert.equal((await s.f.settle(s.payment(wire, r), r)).errorReason, "unconfirmed");
+    return [wire, r];
+  };
+  const [w2, r2] = await mk(N2, s.agent); // the same payer as the first record
+  const other = await generateKeyPairSigner();
+  const [w3, r3] = await mk(N3, other); // another payer
+  s.rpc.setFinalizedHeight(1_301n);
+  const outs = await Promise.all([s.f.settle(s.payment(w1), s.req()), s.f.settle(s.payment(w2, r2), r2), s.f.settle(s.payment(w3, r3), r3)]);
+  const got = outs.map((o) => o.errorReason).sort();
+  assert.deepEqual(got, ["transaction_dropped", "transaction_dropped", "unconfirmed"], "the second record of one payer waited; the other payer's proof ran");
+  assert.equal(outs[2].errorReason, "transaction_dropped");
 });
