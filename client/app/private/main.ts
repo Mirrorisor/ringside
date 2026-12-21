@@ -25,10 +25,10 @@ import { pageMark, pagePriceSource, priceAccounts, priceRemaining, closePriceAcc
 import { programIds } from "../../src/programids";
 import { lateOpenFromHistory, forgetLateOpen } from "../../src/zk/page/lateopen";
 import { isLateOpen } from "../../src/zk/page/state";
-// The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { PythSolanaReceiver } from "@pythnetwork/pyth-solana-receiver";
 import { requestTime } from "../../src/zk/filltarget";
 import { proxyHermes, pythSelfFill, type ReceiverLike } from "../../src/zk/page/pythfill";
+// The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
 
 // CR-14: build-time cluster (VITE_ZK_CLUSTER), devnet unless the build sets mainnet.
@@ -418,10 +418,9 @@ async function doSettle(account: string) {
 // ---- OC-07 self-fill and ZKP-04 claims --------------------------------------------------------------------------------------------
 /**
  * "Fill it now" (OC-07): fills this wallet's own pending request, only from the button's click. On a Pyth market see `doPythSelfFill`; on an
- * Authority market (a pending open) the fill is simulated
- * first and the wallet is asked to sign only if it would succeed; a final answer (the price can no longer be shown, or the request is already
- * resolved) stops the offer. The outcome is fixed by the mark history, so this only saves waiting; the wallet pays the fee and any
- * claim-account rent.
+ * Authority market (a pending open) the fill is simulated first and the wallet is asked to sign only if it would succeed; a final answer (the
+ * price can no longer be shown, or the request is already resolved) stops the offer. The outcome is fixed by the mark history, so this only
+ * saves waiting; the wallet pays the fee and any claim-account rent.
  */
 async function doSelfFill(account: string) {
   const pos = state.positions.find((p) => p.account === account);
