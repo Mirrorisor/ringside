@@ -12,6 +12,7 @@
  *   INDEXER_SIGNER_MIN_INTERVAL_MS  gap between RPC lookups (default 100)
  *   INDEXER_TRUST_PROXY=1         key clients by the last X-Forwarded-For entry (behind one trusted proxy)
  */
+import { detectCluster } from "../cluster.js";
 import { FilePending, RedisPending, RespClient, lockStateFile } from "../budget.js";
 import { DEVNET_READ_PRICE, PaidReads } from "./agent-paid.js";
 import { HostedMcp } from "./agent-mcp.js";
@@ -65,12 +66,24 @@ const signerQueue = rpcUrl
 // Agent read API (agent access PR 3): on when INDEXER_ZK_PROGRAM_ID, INDEXER_ZK_IDL and INDEXER_RPC_URL are set.
 let agentMarkets: AgentMarketSource | undefined;
 const zkProgramId = process.env.INDEXER_ZK_PROGRAM_ID ?? "";
-if (zkProgramId && rpcUrl && process.env.INDEXER_ZK_IDL) {
+const agentApiOn = !!(zkProgramId && rpcUrl && process.env.INDEXER_ZK_IDL);
+if (!agentApiOn && (process.env.INDEXER_HOSTED_MCP === "1" || process.env.INDEXER_PAID_READS === "1")) {
+  throw new Error("INDEXER_HOSTED_MCP and INDEXER_PAID_READS need the agent read API: set INDEXER_ZK_PROGRAM_ID, INDEXER_ZK_IDL and INDEXER_RPC_URL.");
+}
+// The read API, and the hosted MCP and paid reads built on it, are devnet only until the outside audit: the RPC itself decides.
+if (agentApiOn) {
+  const declared = process.env.INDEXER_CLUSTER;
+  const actual = await detectCluster(() => new Connection(rpcUrl, "confirmed").getGenesisHash());
+  if ((declared && declared !== "devnet") || actual !== "devnet") {
+    throw new Error(`The agent read API is devnet only: the RPC is ${actual}${declared ? `, INDEXER_CLUSTER is ${declared}` : ""}.`);
+  }
+}
+if (agentApiOn) {
   const conn = new Connection(rpcUrl, "confirmed");
   const pid = new PublicKey(zkProgramId);
   const ro = new PublicKey(new Uint8Array(32));
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const program: any = zkProgram({ connection: conn, publicKey: ro, wallet: { publicKey: ro } } as never, pid, JSON.parse(readFileSync(process.env.INDEXER_ZK_IDL, "utf8")));
+  const program: any = zkProgram({ connection: conn, publicKey: ro, wallet: { publicKey: ro } } as never, pid, JSON.parse(readFileSync(process.env.INDEXER_ZK_IDL!, "utf8")));
   agentMarkets = scanningSource(
     async () => (await program.account.zkMarket.all()).map((m: { publicKey: PublicKey; account: unknown }) => ({ address: m.publicKey.toBase58(), raw: m.account })),
     async (raw) => {
@@ -89,7 +102,6 @@ if (process.env.INDEXER_PAID_READS === "1") {
   const need = ["INDEXER_FACILITATOR_URL", "INDEXER_FACILITATOR_TOKEN", "INDEXER_TREASURY", "INDEXER_FEE_PAYER", "INDEXER_QUOTE_SECRET", "INDEXER_PUBLIC_URL"];
   const missing = need.filter((k) => !process.env[k]);
   if (missing.length || !agentMarkets) throw new Error(`INDEXER_PAID_READS=1 needs the agent read API and ${missing.join(", ") || "nothing else"}.`);
-  if (process.env.INDEXER_CLUSTER && process.env.INDEXER_CLUSTER !== "devnet") throw new Error("Paid agent reads are devnet only until the outside audit.");
   const storeProblem = storeChoiceProblem("INDEXER", process.env.INDEXER_REDIS_URL, process.env.INDEXER_SINGLE_INSTANCE);
   if (storeProblem) throw new Error(storeProblem);
   const claimsLock = process.env.INDEXER_REDIS_URL ? undefined : lockStateFile(`${dbPath}.paid-claims.json`);
@@ -109,7 +121,7 @@ if (process.env.INDEXER_PAID_READS === "1") {
 }
 // Hosted read MCP (agent access PR 8): on with the agent read API when INDEXER_HOSTED_MCP=1.
 const hostedMcp = agentMarkets && process.env.INDEXER_HOSTED_MCP === "1"
-  ? new HostedMcp({ markets: agentMarkets, programId: zkProgramId, cluster: process.env.INDEXER_CLUSTER ?? "devnet", idl: JSON.parse(readFileSync(process.env.INDEXER_ZK_IDL!, "utf8")), paidReads })
+  ? new HostedMcp({ markets: agentMarkets, programId: zkProgramId, cluster: "devnet", idl: JSON.parse(readFileSync(process.env.INDEXER_ZK_IDL!, "utf8")), paidReads })
   : undefined;
 const server = createIndexerServer({
   store,

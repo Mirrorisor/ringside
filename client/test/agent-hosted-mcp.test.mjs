@@ -100,3 +100,13 @@ test("hosted MCP: templates name the real token and system programs", async () =
   const o = body(await s.handle(call("tx_template", { instruction: "request_open", marketId: 1 }), { overLimit: false }));
   assert.equal(o.accounts.find((a) => a.name === "system_program").address, "11111111111111111111111111111111");
 });
+
+test("hosted MCP: the close and refresh templates say which price accounts the kit appends", async () => {
+  const s = new HostedMcp({ markets, programId: PROGRAM, cluster: "devnet", idl });
+  for (const instruction of ["request_close", "refresh", "request_open"]) {
+    const t = body(await s.handle(call("tx_template", { instruction, marketId: 1 }), { overLimit: false }));
+    assert.ok(t.fillLocally.some((x) => /price account/.test(x)), instruction);
+  }
+  const close = body(await s.handle(call("tx_template", { instruction: "request_close", marketId: 1 }), { overLimit: false }));
+  assert.match(close.note, /crank/);
+});

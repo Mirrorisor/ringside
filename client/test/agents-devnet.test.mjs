@@ -1,0 +1,129 @@
+// Every agent and payment service is off unless asked for, and refuses to run against anything but devnet.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { readFileSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Keypair } from "@solana/web3.js";
+import { MAINNET_GENESIS_HASH, DEVNET_GENESIS_HASH } from "../dist/cluster.js";
+import { SqliteStore } from "../dist/indexer/store.js";
+import { createIndexerServer } from "../dist/indexer/server.js";
+
+const dist = (p) => new URL(`../dist/${p}`, import.meta.url).pathname;
+const idlPath = new URL("../../target/idl/ringside_zk_perps.json", import.meta.url).pathname;
+const tmp = () => mkdtempSync(join(tmpdir(), "agents-devnet-"));
+const address = () => Keypair.generate().publicKey.toBase58();
+
+/** A JSON-RPC node that only knows its genesis hash. */
+async function node(genesis) {
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      const { id, method } = JSON.parse(body);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(method === "getGenesisHash" ? { jsonrpc: "2.0", id, result: genesis } : { jsonrpc: "2.0", id, error: { code: -32601, message: "no" } }));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return { server, url: `http://127.0.0.1:${server.address().port}` };
+}
+
+/** Runs an entry point until it exits or prints that it is listening. */
+function run(script, env) {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, [dist(script)], { env: { PATH: process.env.PATH, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    const done = (code) => { clearTimeout(timer); p.kill("SIGKILL"); resolve({ code, out }); };
+    const timer = setTimeout(() => done("timeout"), 20_000);
+    const read = (d) => { out += d; if (/listening on/.test(out)) done("listening"); };
+    p.stdout.on("data", read);
+    p.stderr.on("data", read);
+    p.on("exit", (code) => done(code));
+  });
+}
+
+const indexerEnv = (rpc, extra = {}) => ({
+  INDEXER_PORT: "0", INDEXER_DB: join(tmp(), "i.db"), HELIUS_WEBHOOK_SECRET: "s".repeat(16), INDEXER_RPC_URL: rpc, ...extra,
+});
+const agentEnv = () => ({ INDEXER_ZK_PROGRAM_ID: address(), INDEXER_ZK_IDL: idlPath });
+const paidEnv = () => ({ INDEXER_PAID_READS: "1", INDEXER_FACILITATOR_URL: "http://127.0.0.1:1", INDEXER_FACILITATOR_TOKEN: "t", INDEXER_TREASURY: address(),
+  INDEXER_FEE_PAYER: address(), INDEXER_QUOTE_SECRET: "q".repeat(32), INDEXER_PUBLIC_URL: "https://api.example/", INDEXER_SINGLE_INSTANCE: "1" });
+
+test("the indexer's read API, hosted MCP and paid reads refuse to start on anything but devnet", async () => {
+  for (const [genesis, name] of [[MAINNET_GENESIS_HASH, "mainnet"], ["11111111111111111111111111111111", "unknown"]]) {
+    const n = await node(genesis);
+    try {
+      for (const extra of [{}, { INDEXER_HOSTED_MCP: "1" }, paidEnv()]) {
+        const r = await run("indexer/main.js", indexerEnv(n.url, { ...agentEnv(), ...extra }));
+        assert.equal(r.code, 1, `${name} ${Object.keys(extra)}: ${r.out}`);
+        assert.match(r.out, /devnet only/);
+      }
+    } finally { n.server.close(); }
+  }
+});
+
+test("on devnet they start; a declared cluster other than devnet is refused; without them the indexer runs on any cluster", async () => {
+  const dev = await node(DEVNET_GENESIS_HASH), main = await node(MAINNET_GENESIS_HASH);
+  try {
+    assert.equal((await run("indexer/main.js", indexerEnv(dev.url, { ...agentEnv(), INDEXER_HOSTED_MCP: "1", ...paidEnv() }))).code, "listening");
+    for (const extra of [{}, { INDEXER_HOSTED_MCP: "1" }]) {
+      const r = await run("indexer/main.js", indexerEnv(dev.url, { ...agentEnv(), ...extra, INDEXER_CLUSTER: "mainnet" }));
+      assert.equal(r.code, 1, r.out);
+    }
+    assert.equal((await run("indexer/main.js", indexerEnv(main.url))).code, "listening");
+  } finally { dev.server.close(); main.server.close(); }
+});
+
+test("asking for the hosted MCP or paid reads without the read API is an error, not silently off", async () => {
+  for (const extra of [{ INDEXER_HOSTED_MCP: "1" }, paidEnv()]) {
+    const r = await run("indexer/main.js", indexerEnv("", extra));
+    assert.equal(r.code, 1, r.out);
+  }
+});
+
+test("off by default: an indexer with no agent settings serves no agent path", async () => {
+  const server = createIndexerServer({ store: new SqliteStore(":memory:"), webhookSecret: "s" });
+  await new Promise((r) => server.listen(0, r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    for (const path of ["/agent/markets", "/agent/markets/1", "/llms.txt", "/agent/openapi.json"]) assert.equal((await fetch(base + path)).status, 404, path);
+    assert.equal((await fetch(`${base}/mcp`, { method: "POST", body: "{}" })).status, 405);
+  } finally { server.close(); }
+});
+
+test("the facilitator and the credit issuer refuse a mainnet RPC", async () => {
+  const n = await node(MAINNET_GENESIS_HASH);
+  const dir = tmp();
+  try {
+    const f = await run("facilitator.js", { RPC_URL: n.url, FACILITATOR_KEYPAIR_PATH: join(dir, "k.json"), FACILITATOR_TREASURY: address(), FACILITATOR_TREASURY_USDC: address() });
+    assert.equal(f.code, 1, f.out);
+    assert.match(f.out, /devnet only/);
+    const i = await run("credits/issuer.js", { RPC_URL: n.url, ISSUER_KEY_DIR: dir, ISSUER_QUOTE_SECRET: "q".repeat(32), ISSUER_TREASURY: address(),
+      ISSUER_FACILITATOR_URL: "http://127.0.0.1:1", ISSUER_FACILITATOR_TOKEN: "t", ISSUER_FEE_PAYER: address(), ISSUER_PUBLIC_URL: "https://c.example/" });
+    assert.equal(i.code, 1, i.out);
+    assert.match(i.out, /devnet only/);
+  } finally { n.server.close(); }
+});
+
+test("the kit's MCP process refuses a mainnet RPC and a mainnet secrets file", async () => {
+  const main = await node(MAINNET_GENESIS_HASH), dev = await node(DEVNET_GENESIS_HASH);
+  const dir = tmp(), work = tmp();
+  try {
+    for (const [cluster, rpc] of [["devnet", main.url], ["mainnet", dev.url]]) {
+      const file = join(dir, `${cluster}.json`);
+      writeFileSync(file, JSON.stringify({ cluster, rpc, programId: address(), keypair: [...Keypair.generate().secretKey], markets: [1], zkDir: dir, idlPath,
+        guard: { maxCollateralPerOpen: "1", maxOpensPerDay: 1, maxOpenCollateral: "1" } }), { mode: 0o600 });
+      const r = await run("agent/mcp-cli.js", { RINGSIDE_AGENT_SECRETS: file, PWD: work });
+      assert.equal(r.code, 1, r.out);
+      assert.match(r.out, /devnet only/);
+    }
+  } finally { main.server.close(); dev.server.close(); }
+});
+
+test("off by default: no deploy compose profile runs an agent or payment service", () => {
+  const compose = readFileSync(new URL("../../deploy/docker-compose.yml", import.meta.url), "utf8");
+  assert.doesNotMatch(compose, /facilitator|issuer|INDEXER_|mcp-cli|indexer\/main/i);
+});

@@ -27,9 +27,9 @@ export interface HostedRpc { jsonrpc: "2.0"; id?: number | string | null; method
 
 /** Instructions a template is offered for, and the arguments the kit fills locally. Admin and keeper calls are left out. */
 const TEMPLATES: Record<string, { local: string[]; note: string }> = {
-  request_open: { local: ["owner (signer)", "account (new keypair or PDA)", "owner_usdc", "account_id", "commitment", "tier_index", "band_lo", "band_hi", "lo", "hi", "proof", "memo"], note: "The proof and commitment are made on the trader's machine from the position's secret." },
-  refresh: { local: ["owner (signer)", "account", "lo", "hi", "i_proof", "proof"], note: "Move a range; prove on the trader's machine." },
-  request_close: { local: ["owner (signer)", "account"], note: "Ask for a close at the next fill." },
+  request_open: { local: ["owner (signer)", "account (new keypair or PDA)", "owner_usdc", "account_id", "commitment", "tier_index", "band_lo", "band_hi", "lo", "hi", "proof", "memo", "the market's price accounts, as remaining accounts"], note: "The proof and commitment are made on the trader's machine from the position's secret." },
+  refresh: { local: ["owner (signer)", "account", "lo", "hi", "i_proof", "proof", "the market's price accounts, as remaining accounts"], note: "Move a range; prove on the trader's machine." },
+  request_close: { local: ["owner (signer)", "account", "the market's price accounts, as remaining accounts"], note: "Ask for a close at the next fill. On a market priced by a launch's perps market, put the perps crank in front in the same transaction." },
   settle: { local: ["owner (signer)", "account", "dest", "p", "proof"], note: "Settle a filled close to a USDC account." },
   set_refresher: { local: ["owner (signer)", "account", "refresher_entry", "refresher"], note: "Name a refresher key, such as a watchtower's." },
 };
