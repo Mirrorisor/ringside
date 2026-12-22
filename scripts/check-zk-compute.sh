@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compute units of every ZK perps action on a local validator, checked against the client's budgets (400k for proof-verifying
-# actions, the 200k default otherwise).
+# actions, the 200k default otherwise), on an Authority-priced market and on a Pyth-priced one (prices written by a local stand-in
+# for the Pyth receiver, local-e2e/mock-pyth-receiver).
 #
 # The program verifies BLS12-381 proofs with Solana's BLS12-381 syscalls (SIMD-0388). solana-program-test 2.3, which the Rust
 # test suite uses, has no such syscalls and cannot load SBPFv3, so these checks run the SBPFv3 deploy build on a real
@@ -37,6 +38,9 @@ grep -q "^declare_id!(\"$pid\");" programs/ringside_zk_perps/src/lib.rs
 
 sbf_build -p ringside_zk_perps -- --features devnet 2>&1 | tee "$tmp/build.log"
 require_sbpfv3 target/deploy/ringside_zk_perps.so
+# The local stand-in for the Pyth receiver the measurement's Pyth market reads its prices from (never deployed anywhere).
+(cd local-e2e/mock-pyth-receiver && cargo-build-sbf --arch "$SBF_ARCH" --tools-version "$SBF_TOOLS_VERSION")
+require_sbpfv3 local-e2e/mock-pyth-receiver/target/deploy/mock_pyth_receiver.so
 if grep -qi "stack offset" "$tmp/build.log"; then
   grep -i "stack offset" "$tmp/build.log" | sort -u
   echo "error: a zk program function overflows the 4 KB SBF stack frame" >&2

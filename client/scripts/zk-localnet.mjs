@@ -36,8 +36,9 @@ export function programIdFromKeypair() {
 }
 
 /** Starts a fresh validator and waits until it answers getHealth "ok" and produces slots. */
-export async function startLocalnet({ rpcPort = 18899 + Math.floor(Math.random() * 500) * 3, quiet = true, so = process.env.ZK_LOCALNET_SO || SO } = {}) {
-  // `so` (or env ZK_LOCALNET_SO) loads another build; target/deploy is never touched.
+export async function startLocalnet({ rpcPort = 18899 + Math.floor(Math.random() * 500) * 3, quiet = true, so = process.env.ZK_LOCALNET_SO || SO, extraArgs = [] } = {}) {
+  // `so` (or env ZK_LOCALNET_SO) loads another build; target/deploy is never touched. `extraArgs` go to solana-test-validator as they are
+  // (more programs or preloaded accounts, e.g. measure-compute.mjs's Pyth receiver stand-in).
   const validator = validatorBin();
   if (!existsSync(so)) throw new Error(`missing ${so}: build it first (docs/zk-devnet.md step 2)`);
   const programId = process.env.ZK_LOCALNET_PROGRAM_ID ? new PublicKey(process.env.ZK_LOCALNET_PROGRAM_ID) : programIdFromKeypair();
@@ -47,7 +48,7 @@ export async function startLocalnet({ rpcPort = 18899 + Math.floor(Math.random()
   const admin = Keypair.generate();
   const args = [
     "--reset", "--quiet", "--ledger", ledger, "--rpc-port", String(rpcPort), "--faucet-port", String(rpcPort + 2),
-    "--bind-address", "127.0.0.1", "--upgradeable-program", programId.toBase58(), so, admin.publicKey.toBase58(),
+    "--bind-address", "127.0.0.1", "--upgradeable-program", programId.toBase58(), so, admin.publicKey.toBase58(), ...extraArgs,
   ];
   const proc = spawn(validator, args, { stdio: quiet ? "ignore" : "inherit", detached: true });
   let stopped = false;
