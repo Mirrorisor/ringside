@@ -6,8 +6,8 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PublicKey } from "@solana/web3.js";
-import { deriveKeys, positionSecrets } from "../dist/zk/keys.js";
-import { commitment } from "../dist/zk/commit.js";
+import { deriveKeys } from "../dist/zk/keys.js";
+import { newOpening } from "../dist/zk/opening.js";
 import { classifyOpening, legacyCommitment, legacyMasterSecret } from "../dist/zk/legacy.js";
 import { initialState, reduce, preUpgradeView } from "../dist/zk/page/state.js";
 import { COPY } from "../dist/zk/page/copy.js";
@@ -30,13 +30,15 @@ test("the old commitment is recomputed exactly as the pre-upgrade client made it
 
 test("an opening is current, pre-upgrade or foreign", async () => {
   const keys = await keysOf(SIG);
-  const sec = await positionSecrets(keys.masterSecret, ACCOUNT);
-  const now = hex(await commitment(sec.posSecret, MEMO.side, MEMO.N, sec.salt));
-  assert.equal(await classifyOpening(keys, ACCOUNT, MEMO, now), "current");
-  assert.equal(await classifyOpening(keys, ACCOUNT, MEMO, OLD), "preUpgrade");
-  assert.equal(await classifyOpening(await keysOf(new Uint8Array(64).fill(8)), ACCOUNT, MEMO, OLD), "foreign", "another sign-in");
-  assert.equal(await classifyOpening(keys, ACCOUNT, { ...MEMO, side: 0 }, OLD), "foreign", "a memo that disagrees with the commitment");
-  assert.equal(await classifyOpening(keys, ACCOUNT, MEMO, new Uint8Array(32)), "foreign");
+  const o = await newOpening(keys, ACCOUNT, MEMO);
+  const now = hex(o.commitment);
+  const classify = (k, memo, stored, bytes = o.memo) => classifyOpening(k, ACCOUNT, memo, bytes, stored);
+  assert.equal(await classify(keys, MEMO, now), "current");
+  assert.equal(await classify(keys, MEMO, OLD), "preUpgrade");
+  assert.equal(await classify(await keysOf(new Uint8Array(64).fill(8)), MEMO, OLD), "foreign", "another sign-in");
+  assert.equal(await classify(keys, { ...MEMO, side: 0 }, OLD), "foreign", "a memo that disagrees with the commitment");
+  assert.equal(await classify(keys, MEMO, new Uint8Array(32)), "foreign");
+  assert.equal(await classify(keys, MEMO, now, (await newOpening(keys, ACCOUNT, MEMO)).memo), "foreign", "the salt is this memo's");
 });
 
 const chain = (o = {}) => ({

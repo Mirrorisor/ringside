@@ -28,7 +28,7 @@ try {
   const params = loadParams(JSON.parse(fs.readFileSync(path.join(zkRoot, 'spec/poseidon-bls12381.json'), 'utf8')));
   const proofs = [];
   for (const [x, y, z] of [[3n, 5n, 7n], [123456789n, 2n ** 200n, 0n]]) {
-    const input = { h: hash([x, y], params), k: x * y, z, x, y };
+    const input = { h: hash([x, y], params, 0n), k: x * y, z, x, y };
     const { proof, publicSignals } = await snarkjs.groth16.fullProve(input, path.join(tmp, 't_BlsSample_js/t_BlsSample.wasm'), zf);
     if (!(await snarkjs.groth16.verify(vkey, publicSignals, proof))) throw new Error('sample proof does not verify');
     const w = proofToWire(proof);

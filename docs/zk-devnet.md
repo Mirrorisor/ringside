@@ -82,7 +82,7 @@ Only a `--features devnet` build can use the Authority price source (`set_mark`)
 
 ### 3. DEV proving keys (rule, Ruling R1)
 
-The `zk/build/*_final.zkey` files must be the ones that produced `programs/ringside_zk_perps/src/vk.rs`. **Never rerun `npm run setup:dev` in `zk/` without regenerating `vk.rs` and redeploying the program**, or every proof fails on chain. Check before deploying (uses the same zkeys and the `.so` you just built, at the id it declares; needs the local validator tooling):
+The `zk/build/*_final.zkey` files must be the ones that produced `programs/ringside_zk_perps/src/vk.rs`. They are not in git: copy the kept files (the folder `circuit-freeze-v1`, proof version 1) into `zk/build/` after `sha256sum -c SHA256SUMS` in that folder. **Do not run `npm run setup:dev` to get them**: it makes new random keys, and every proof made with those fails on chain. Check before deploying (uses the same zkeys and the `.so` you just built, at the id it declares; needs the local validator tooling):
 
 ```bash
 cd client && ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int
@@ -509,10 +509,10 @@ cd ~/ringside-zk/client && npm run test:zk-int-multi
 
 **Drain first: follow `docs/zk-bls12381-cutover.md`.** The build that adds the per-market extension account (`ZkMarketExt`: the mark ring, insurance and sweep state) is also the build that switches to BLS12-381 proofs. Accounts that are not `Done` cannot be settled after the switch. There is one order, given in full with its commands in that runbook:
 
-1. Announce a deadline and delist the markets; keep the old page and keeper up.
-2. Block new opens on chain: `zk-market-admin.mjs block-opens` for every market, with the deployed build's IDL.
+1. Block new opens on chain, before announcing anything: `zk-market-admin.mjs block-opens` for every market, with the deployed build's IDL.
+2. Announce a deadline and delist the markets; keep the old page and keeper up.
 3. Wait until every account is `Done`.
-4. Build keys, `vk.rs`, the SBPFv3 program, page, keeper and social images from one commit (`require_sbpfv3` must pass).
+4. Copy the kept proving files and build the SBPFv3 program, page, keeper and social images from one commit (`require_sbpfv3` must pass).
 5. Take the page down, stop the keeper, run `zk-cutover-check.mjs`.
 6. Upgrade with `scripts/zk-upgrade.sh`.
 7. Straight away, `zk-market-admin.mjs init-ext --all`.
@@ -545,6 +545,7 @@ After the upgrade:
 - **The pilot shares the app's origin.** The page (snarkjs, circomlibjs and Anchor in its bundle) runs on the paper app's origin (`https://<app domain>/private`), so a compromised pilot dependency could read the paper app's browser storage and session on that origin. Acceptable for a short devnet pilot; a separate subdomain would remove the exposure and is the better setup before anything bigger. Caddy sends the pilot its own stricter CSP on its paths only.
 - **The sign-in message is static.** Your private keys come from your wallet's signature over one fixed message (no domain in it, no rotation counter), so anyone who tricks you into signing that exact text on another site gets the keys for every position of that wallet on this program, past and future, and there is no way to rotate them. The wallet shows the requesting site, so check it. **Use a fresh wallet for the pilot**, never a wallet that holds anything else.
 - **Wallets that sign differently each time cannot be used.** The page asks the wallet to sign twice at sign-in and refuses to enable private trading if the two signatures differ (some threshold and embedded wallets do this), because the keys would change at every sign-in. Use Phantom, Backpack or Solflare.
+- **An upgrade that changes the proof system ends open positions at their collateral.** After it, the program accepts no proof for a position opened before it. Such a position can only be refunded: its owner gets the collateral back, with no profit and no loss (a request that was never filled gets its open fee back too, and a forfeited position still pays its recorded penalty). A profit that was not settled before the upgrade is not paid. The operator, who is also the LP in this pilot, chooses the date. The rule is that new opens are blocked and the date is announced first, and that the upgrade waits until every position is closed. **Close and settle before the announced date.** If you have a position that can only be refunded, take the refund at once: waiting gains nothing.
 - Public positions are permanent, and once public anyone can compute the PnL, including after close. The "Show PnL" toggle only controls whether Ringside displays it.
 - **Memecoin marks are movable and admin-controlled (Part 3).** A memecoin market's mark is the paper app's TWAP of mainnet pool prices, posted on chain by Ringside's bot with the authority key, so the admin controls it and it is not an oracle. Anyone willing to spend real money in a thin mainnet pool can move the underlying price, and with it the mark (up to 15% per TWAP window, more if sustained). Paper-app trades do not move it. On devnet only test USDC is at stake; this is not acceptable for real money.
 - **The faucet makes Sybil wallets cheap (Part 3).** Any number of fresh wallets can claim, one claim each per day. The caps (2 per IP per day, with an IPv6 address counted by its /64, and 50 claims per day overall) bound the damage, not prevent it.
@@ -553,6 +554,7 @@ After the upgrade:
 
 ## Before mainnet
 
+- **The upgrade authority must be a multisig with a delay longer than the settle window.** An upgrade can cancel unsettled profit (see the limitations above), so traders need time to close and settle after an upgrade is proposed and before it can land.
 - **Traders must be able to post the Pyth fill themselves, or the keeper and the LP must be separate parties.** Today only the operator's keeper posts the Pyth update that fills a request or a close (Hermes needs a key the page does not hold, and the page's content security policy blocks it). Until that changes, whoever runs the keeper decides when a request is filled. After the stuck period (`STUCK_OPEN_SLOTS`) the authority can still choose between a late fill at the original price and the full-tier refund of `resolve_stuck_open`; the refund removes only the fee bonus of holding a request back, not that choice. Either let the page post Pyth updates (for example through a same-origin Hermes proxy) so any trader can fill their own request, or keep the keeper and the LP capital with different parties. The keeper already reports pending opens left unfilled past their window.
 - On Authority markets (devnet only) the authority also controls when the mark ring wraps, so the backstop there trusts the authority as the mark setter is trusted.
 

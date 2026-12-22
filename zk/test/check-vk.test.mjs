@@ -10,6 +10,7 @@ import { tempTree, remove, readJson, writeJson, VK_RS } from './helpers/tree.mjs
 const load = () => import('../scripts/check-vk.mjs');
 const keys = () => import('../scripts/vk-common.mjs');
 const MANIFEST = 'zk/spec/ceremony-manifest.json';
+const VERSIONS = 'zk/spec/proof-versions.json';
 
 function withTree(fn) {
   return async () => {
@@ -21,7 +22,7 @@ function withTree(fn) {
 // Turns the tree into what landing ceremony keys would look like. The "ceremony" keys are the committed points
 // shuffled (delta := gamma): valid points, different key bytes.
 async function landSynthetic(root) {
-  const { vkeyHash } = await keys();
+  const { vkeyHash, addProofVersion } = await keys();
   const { vkRs } = await import('../scripts/export-vk.mjs');
   const hashes = readJson(root, 'zk/spec/build-hashes.json');
   const manifest = { round: 1, phase1: { file: 'phase1.ptau', blake2b: 'ab'.repeat(64) }, circuits: {} };
@@ -40,7 +41,8 @@ async function landSynthetic(root) {
   }
   writeJson(root, MANIFEST, manifest);
   writeJson(root, 'zk/spec/vkey-provenance.json', provenance);
-  fs.writeFileSync(path.join(root, VK_RS), vkRs({ ceremony: true, vkeys: path.join(root, 'zk/spec/vkeys') }));
+  addProofVersion(root, 'synthetic ceremony');
+  fs.writeFileSync(path.join(root, VK_RS), vkRs({ ceremony: true, vkeys: path.join(root, 'zk/spec/vkeys'), proofVersions: path.join(root, VERSIONS) }));
   return manifest;
 }
 
@@ -128,7 +130,8 @@ test('a vkey that changed without its provenance record fails', withTree(async (
   vk.vk_delta_2 = vk.vk_gamma_2;
   writeJson(root, rel, vk);
   const { vkRs } = await import('../scripts/export-vk.mjs');
-  fs.writeFileSync(path.join(root, VK_RS), vkRs({ vkeys: path.join(root, 'zk/spec/vkeys') }));
+  (await keys()).addProofVersion(root, 'changed key');
+  fs.writeFileSync(path.join(root, VK_RS), vkRs({ vkeys: path.join(root, 'zk/spec/vkeys'), proofVersions: path.join(root, VERSIONS) }));
   assert.throws(() => checkVk(root), /open: vkey .*provenance/);
 }));
 

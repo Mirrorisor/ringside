@@ -3,9 +3,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import {
-  signInMessage, signInMessageV1, signInMessageV2, RINGSIDE_DOMAIN, deriveKeys, positionSecrets, commitment, splitKey, sealMemo, openMemo, FIELD_P,
+  signInMessage, signInMessageV1, signInMessageV2, RINGSIDE_DOMAIN, deriveKeys, positionSecret, commitment, splitKey, openMemo, FIELD_P,
 } from "../dist/zk/index.js";
+import { sealMemo } from "../dist/zk/memo.js";
 import { splitKey as refSplit } from "../../zk/spec/encode.mjs";
+import { poseidon as poseidonRef } from "../../zk/spec/poseidon.mjs";
+import { poseidon } from "../dist/zk/field.js";
 
 const sig = (n) => Uint8Array.from({ length: 64 }, (_, i) => (i * 7 + n) & 255);
 const acct = () => Keypair.generate().publicKey;
@@ -27,14 +30,22 @@ test("deriveKeys is deterministic and domain-separated (master ≠ memo key)", a
   assert.notEqual(asBig % FIELD_P, a.masterSecret);
 });
 
-test("positionSecrets differ per account and are deterministic", async () => {
+test("positionSecret differs per account, is deterministic and is tagged", async () => {
   const { masterSecret } = await deriveKeys(sig(1));
   const x = acct(), y = acct();
-  const p1 = await positionSecrets(masterSecret, x), p2 = await positionSecrets(masterSecret, x), p3 = await positionSecrets(masterSecret, y);
-  assert.deepEqual(p1, p2);
-  assert.notEqual(p1.posSecret, p3.posSecret);
-  assert.notEqual(p1.salt, p3.salt);
-  assert.notEqual(p1.posSecret, p1.salt);
+  const p1 = await positionSecret(masterSecret, x), p2 = await positionSecret(masterSecret, x), p3 = await positionSecret(masterSecret, y);
+  assert.equal(p1, p2);
+  assert.notEqual(p1, p3);
+  assert.equal(p1, poseidonRef("ringside/zk/possecret/v1", [masterSecret, ...refSplit(x.toBytes())]));
+});
+
+test("poseidon: registry names give the known answers; an unknown name or wrong arity is refused", async () => {
+  assert.equal(await poseidon("ringside/zk/possecret/v1", [1n, 2n, 3n]), 0x1d25f87e12c75a136f4cc86d61e4cce1f9b3450520e85b9d90ce918712c8de07n);
+  assert.equal(await commitment(1n, 0, 3n, 4n), 0x153e01ac3c8ebf08660b9bd9572e94ba1141aaffdd0240a714ba60265960a48bn);
+  await assert.rejects(poseidon("ringside/zk/nothing/v1", [1n]), /unknown domain/);
+  await assert.rejects(poseidon("toString", [1n]), /unknown domain/);
+  await assert.rejects(poseidon("ringside/zk/commit/v1", [1n, 2n, 3n]), /takes 4 inputs/);
+  await assert.rejects(poseidon("ringside/zk/possecret/v1", [1n, 2n, 3n, 4n]), /takes 3 inputs/);
 });
 
 test("splitKey equals zk/spec/encode.mjs", () => {

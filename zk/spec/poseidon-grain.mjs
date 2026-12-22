@@ -47,9 +47,10 @@ function takeInt(gen, n) {
 /**
  * Round constants (rejection-sampled below p) and a Cauchy MDS matrix, in the reference order.
  * The reference script also loops while its three MDS security algorithms reject a matrix; this port
- * takes the first matrix, and those algorithms are not ported or tested here (see zk/README.md).
- * test/poseidon.test.mjs checks the published constants and test vectors, that each matrix is invertible, and that
- * the recorded result of minpolyCondition below (a sufficient condition only) is reproduced.
+ * takes the first matrix, and those algorithms are not ported (see zk/README.md).
+ * test/poseidon.test.mjs checks the published constants and test vectors, that each matrix is invertible, that the
+ * recorded result of minpolyCondition below (a sufficient condition only) is reproduced, and that
+ * noShortSubspaceTrails below holds.
  */
 export function grainParams({ p, t, RF, RP }) {
   const n = p.toString(2).length;
@@ -219,6 +220,43 @@ export function minpolyCondition(M, p) {
   for (let i = 1; i <= 2 * t; i++) {
     if (!isIrreducible(charPoly(Mi, p), p)) return false;
     Mi = mul(M, Mi);
+  }
+  return true;
+}
+
+// ---- MDS check: subspace trails through the single S-box ----
+
+/** Rank over F_p of v, Av, A^2 v, ...: the dimension of the smallest A-invariant subspace holding v. */
+export function krylovRank(A, v, p) {
+  const basis = []; // [pivot, row], each row zero before its pivot and 1 at it
+  let x = v.map((a) => mod(a, p));
+  for (;;) {
+    let r = x;
+    for (const [k, row] of basis) if (r[k] !== 0n) { const c = r[k]; r = r.map((a, i) => mod(a - c * row[i], p)); }
+    const k = r.findIndex((a) => a !== 0n);
+    if (k < 0) return basis.length;
+    const s = inv(r[k], p);
+    basis.push([k, r.map((a) => mod(a * s, p))]);
+    basis.sort((a, b) => a[0] - b[0]);
+    x = A.map((row) => row.reduce((acc, m, j) => mod(acc + m * x[j], p), 0n));
+  }
+}
+
+/**
+ * A partial round's one S-box keeps a subspace V only if e0 is in V or V lies in {x0 = 0}. A trail of period r is such a
+ * V with M^r V = V. There is none, other than the whole space and 0, when e0 generates the whole space under M^r
+ * (nothing proper holds e0) and under its transpose (nothing non-zero stays in {x0 = 0}). Checked for r = 1..4t, the
+ * periods the reference script's algorithm 3 covers. Stricter than needed, so false means "look", not "broken".
+ */
+export function noShortSubspaceTrails(M, p) {
+  const t = M.length;
+  const mul = (X, Y) => X.map((row) => Y[0].map((_, j) => row.reduce((s, x, k) => mod(s + x * Y[k][j], p), 0n)));
+  const e0 = M.map((_, i) => (i === 0 ? 1n : 0n));
+  let Mr = M;
+  for (let r = 1; r <= 4 * t; r++) {
+    const transpose = Mr.map((_, i) => Mr.map((row) => row[i]));
+    if (krylovRank(Mr, e0, p) !== t || krylovRank(transpose, e0, p) !== t) return false;
+    Mr = mul(M, Mr);
   }
   return true;
 }

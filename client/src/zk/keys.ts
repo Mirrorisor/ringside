@@ -1,4 +1,5 @@
 import { PublicKey } from "@solana/web3.js";
+import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { FIELD_P, bytesToBigBE, poseidon } from "./field.js";
 
@@ -54,13 +55,17 @@ export const masterSeed = (signature: Uint8Array): bigint => bytesToBigBE(tagged
 
 /** Never log or transmit the result. */
 /** `viewSecret` is the X25519 secret of the wallet's view key (see share.ts): positions shared with this wallet are sealed to its public half. */
+/** The master secret each derived memo key belongs to, so that halves of two sign-ins are not put together. A copy of a key carries no tag. */
+const derivedWith = new WeakMap<Uint8Array, bigint>();
+/** False only for a memo key `deriveKeys` made together with another master secret. */
+export const sameKeySet = (masterSecret: bigint, memoKey: Uint8Array): boolean => (derivedWith.get(memoKey) ?? masterSecret) === masterSecret;
+
 export async function deriveKeys(signature: Uint8Array): Promise<{ masterSecret: bigint; memoKey: Uint8Array; viewSecret: Uint8Array }> {
   const seed = sha256(signature);
-  return {
-    masterSecret: masterSeed(signature) % FIELD_P,
-    memoKey: tagged("ringside-zk-memo", seed),
-    viewSecret: tagged("ringside-zk-view", seed),
-  };
+  const masterSecret = masterSeed(signature) % FIELD_P;
+  const memoKey = tagged("ringside-zk-memo", seed);
+  derivedWith.set(memoKey, masterSecret);
+  return { masterSecret, memoKey, viewSecret: tagged("ringside-zk-view", seed) };
 }
 
 /** Same encoding as zk/spec/encode.mjs: big-endian 128-bit halves (hi = first 16 bytes). */
@@ -69,9 +74,15 @@ export function splitKey(key: PublicKey): [bigint, bigint] {
   return [bytesToBigBE(b.slice(0, 16)), bytesToBigBE(b.slice(16))];
 }
 
-export async function positionSecrets(masterSecret: bigint, account: PublicKey): Promise<{ posSecret: bigint; salt: bigint }> {
-  const [hi, lo] = splitKey(account);
-  const posSecret = await poseidon([masterSecret, hi, lo]);
-  const salt = await poseidon([posSecret, 1n]);
-  return { posSecret, salt };
+/** The position's secret, the circuits' `ownerSecret`. Its salt does not come from it: see opening.ts. Never log or transmit it. */
+export async function positionSecret(masterSecret: bigint, account: PublicKey): Promise<bigint> {
+  return poseidon("ringside/zk/possecret/v1", [masterSecret, ...splitKey(account)]);
+}
+
+/**
+ * The key for one position's sealed-exits backup (32 bytes). It comes from the memo key, not the position secret, which
+ * a refresh delegate, a watchtower file or a reveal hands out. Never log or transmit it.
+ */
+export function exitsBackupKey(memoKey: Uint8Array, account: PublicKey): Uint8Array {
+  return hkdf(sha256, memoKey, enc.encode("ringside-exits-backup-key v1"), account.toBytes(), 32);
 }

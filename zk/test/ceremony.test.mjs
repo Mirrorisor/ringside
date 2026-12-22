@@ -93,6 +93,14 @@ test('a missing or uncommitted manifest is refused', async () => {
   await assert.rejects(verify(), /not committed/);
 });
 
+test('an uncommitted proof version record is refused', async () => {
+  await restore();
+  const rel = 'zk/spec/proof-versions.json', good = readJson(root, rel);
+  writeJson(root, rel, [...good, { version: good.length + 1, sha256: 'ab'.repeat(32), note: 'not committed' }]);
+  await assert.rejects(verify(), /proof-versions\.json is not committed/);
+  writeJson(root, rel, good);
+});
+
 test('missing phase-1 or zkey files are refused', async () => {
   for (const f of ['phase1.ptau', 'second_final.zkey']) {
     await restore();

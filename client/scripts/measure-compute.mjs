@@ -23,7 +23,7 @@ import {
 } from "@solana/kit";
 import { BN } from "../dist/perps/anchor.js";
 import {
-  signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openWitness, refreshWitness, settleWitness,
+  signInMessage, deriveKeys, newOpening, openWitness, refreshWitness, settleWitness,
   prove, terminateProver, payout, rangeAround, zkProgram, marketPda, accountPda, vaultPda,
   requestOpenIx, fillOpenIx, refreshIx, setRefresherIx, refreshDelegatedIx, requestCloseIx, fillCloseIx, settleIx,
   markOutOfRangeIx, forfeitIx, closeAccountIx, crankFundingIx, setMarkIx, initMarketExtIx, lpWithdrawIx, marketExtPda, claimPda,
@@ -232,11 +232,12 @@ async function run(net) {
     const { masterSecret, memoKey } = await deriveKeys(ed25519.sign(msg, t.secretKey.slice(0, 32)));
     const accountId = 1n;
     const account = accountPda(programId, market, t.publicKey, accountId);
-    const { posSecret, salt } = await positionSecrets(masterSecret, account);
-    pos.push({ t, prog: progFor(t), usdc: atas.get(t.publicKey.toBase58()), accountId, account, posSecret, salt, memoKey, side: pos.length % 2, N: 50_000_000n + BigInt(pos.length) * 1_000_003n, tierIndex: 0, widthBps: 1500 });
+    pos.push({ t, prog: progFor(t), usdc: atas.get(t.publicKey.toBase58()), accountId, account, keys: { masterSecret, memoKey }, side: pos.length % 2, N: 50_000_000n + BigInt(pos.length) * 1_000_003n, tierIndex: 0, widthBps: 1500 });
   }
   const acct = (p) => ({ marketId: MID, owner: p.t.publicKey, accountId: p.accountId });
-  const baseW = (p, m) => ({ posSecret: p.posSecret, salt: p.salt, side: p.side, N: p.N, account: p.account, owner: p.t.publicKey });
+  // A new memo, salt and commitment for each open; refresh and settle use the ones of the position's latest open.
+  const reopen = async (p) => Object.assign(p, await newOpening(p.keys, p.account, { side: p.side, N: p.N, tierIndex: p.tierIndex, widthBps: p.widthBps }));
+  const baseW = (p) => ({ posSecret: p.posSecret, salt: p.salt, side: p.side, N: p.N, account: p.account, owner: p.t.publicKey });
 
   // ---- open -------------------------------------------------------------------------------------------------------------------
   step(`request_open x${POSITIONS} (owner signs; proof each)`);
@@ -249,11 +250,10 @@ async function run(net) {
   for (const p of pos) {
     const range = rangeAround(mark0, p.widthBps);
     const C = big(m.tiers[p.tierIndex]) - big(m.openFee);
+    await reopen(p);
     const w = await openWitness({ ...baseW(p), C, seq: 0n, paramsVersion: BigInt(m.paramsVersion), bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: big(m.maxNotional) });
-    const cm = await commitment(p.posSecret, p.side, p.N, p.salt);
-    const memo = sealMemo(p.memoKey, p.account, { side: p.side, N: p.N, tierIndex: p.tierIndex, widthBps: p.widthBps });
     const proof = await prove("open", w, files("open"));
-    const ixs = await requestOpenIx(p.prog, { ...acct(p), ownerUsdc: p.usdc, commitment: be32(cm), tierIndex: p.tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo });
+    const ixs = await requestOpenIx(p.prog, { ...acct(p), ownerUsdc: p.usdc, commitment: be32(p.commitment), tierIndex: p.tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo: p.memo });
     record("request_open", "as sent today (owner, 400k budget)", 1, await sendLegacy(ixs, [p.t]));
     const a = await getAcct(p.account);
     lastRequestSlot = Math.max(lastRequestSlot, Number(a.requestSlot));
@@ -400,11 +400,10 @@ async function run(net) {
     const markNow = big(m.markQ64);
     const bandNow = rangeAround(markNow, m.bandBps), range = rangeAround(markNow, p.widthBps);
     const C = big(m.tiers[p.tierIndex]) - big(m.openFee);
+    await reopen(p);
     const w = await openWitness({ ...baseW(p), C, seq: 0n, paramsVersion: BigInt(m.paramsVersion), bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: big(m.maxNotional) });
-    const cm = await commitment(p.posSecret, p.side, p.N, p.salt);
-    const memo = sealMemo(p.memoKey, p.account, { side: p.side, N: p.N, tierIndex: p.tierIndex, widthBps: p.widthBps });
     const proof = await prove("open", w, files("open"));
-    const ixs = await requestOpenIx(p.prog, { ...acct(p), ownerUsdc: p.usdc, commitment: be32(cm), tierIndex: p.tierIndex, bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, proof, memo });
+    const ixs = await requestOpenIx(p.prog, { ...acct(p), ownerUsdc: p.usdc, commitment: be32(p.commitment), tierIndex: p.tierIndex, bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, proof, memo: p.memo });
     record("request_open", "with an insurance top-up (owner, 400k budget)", 1, await sendLegacy(ixs, [p.t]));
     const ext = await authProg.account.zkMarketExt.fetch(marketExtPda(programId, market));
     if (big(ext.insLent) === 0n) throw new Error("the top-up did not run");
@@ -424,11 +423,10 @@ async function run(net) {
     const markNow = big(m.markQ64);
     const bandNow = rangeAround(markNow, m.bandBps), range = rangeAround(markNow, p.widthBps);
     const C = big(m.tiers[p.tierIndex]) - big(m.openFee);
+    await reopen(p);
     const w = await openWitness({ ...baseW(p), C, seq: 0n, paramsVersion: BigInt(m.paramsVersion), bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: big(m.maxNotional) });
-    const cm = await commitment(p.posSecret, p.side, p.N, p.salt);
-    const memo = sealMemo(p.memoKey, p.account, { side: p.side, N: p.N, tierIndex: p.tierIndex, widthBps: p.widthBps });
     const proof = await prove("open", w, files("open"));
-    await sendLegacy(await requestOpenIx(p.prog, { ...acct(p), ownerUsdc: p.usdc, commitment: be32(cm), tierIndex: p.tierIndex, bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, proof, memo }), [p.t]);
+    await sendLegacy(await requestOpenIx(p.prog, { ...acct(p), ownerUsdc: p.usdc, commitment: be32(p.commitment), tierIndex: p.tierIndex, bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, proof, memo: p.memo }), [p.t]);
     // The first mark after the request is 2% up, outside the 1% band: the fill refunds.
     await setMark(Number(markNow * 102n / 100n) / 2 ** 64);
     // Empty and close the owner's token account, so the refund has to go to a new claim account.

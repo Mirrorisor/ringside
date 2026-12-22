@@ -23,8 +23,10 @@ cd "$tmp"
 . scripts/sbf-common.sh
 require_sbf_toolchain
 
-# Fresh DEV keys and the vk.rs that matches them (scratch copy only).
-(cd zk && npm ci --no-audit --no-fund && node scripts/setup-dev.mjs && node scripts/export-vk.mjs)
+# Fresh DEV keys and the vk.rs that matches them (scratch copy only). New keys need a proof version of their own, or
+# export-vk refuses them.
+(cd zk && npm ci --no-audit --no-fund && node scripts/setup-dev.mjs \
+  && node scripts/new-proof-version.mjs "scratch keys for the compute check" && node scripts/export-vk.mjs)
 
 # A scratch program id: the measurement loads the program at the address of target/deploy's keypair.
 mkdir -p target/deploy

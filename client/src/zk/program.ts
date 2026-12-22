@@ -87,6 +87,21 @@ export async function resolveStuckOpenIx(program: ZkProgram, p: Acct & { authori
     .instruction()];
 }
 
+/**
+ * Refunds a position opened under an earlier proof version: its collateral goes to the owner's token account, or to their claim account.
+ * `caller` signs and pays the rent of a new claim account; the owner may call at any time, anyone else only after the owner's windows
+ * (at once for a pending open). Takes no price account.
+ */
+export async function refundOutdatedIx(program: ZkProgram, p: Acct & { caller: PublicKey; usdcMint: PublicKey; ownerUsdc: PublicKey }): Promise<TransactionInstruction[]> {
+  const c = ctx(program, p);
+  return [await program.methods.refundOutdated()
+    .accountsPartial({
+      caller: p.caller, market: c.market, account: c.account, vault: c.vault, usdcMint: p.usdcMint,
+      ownerUsdc: p.ownerUsdc, claim: claimPda(program.programId, c.market, p.owner), tokenProgram: TOKEN_PROGRAM_ID,
+    })
+    .instruction()];
+}
+
 /** Owner only: withdraws the whole claim balance (refunds their own token account could not take) to `dest`, a token account of the market's mint they own. */
 export async function withdrawClaimIx(program: ZkProgram, p: Base & { owner: PublicKey; dest: PublicKey }): Promise<TransactionInstruction[]> {
   const c = ctx(program, p);

@@ -1,4 +1,10 @@
 import test from "node:test";
+import { Keypair } from "@solana/web3.js";
+import { deriveKeys } from "../dist/zk/keys.js";
+import { newOpening, positionOpening } from "../dist/zk/opening.js";
+import { openMemo } from "../dist/zk/memo.js";
+import { commitment } from "../dist/zk/commit.js";
+import { openWitness } from "../dist/zk/inputs.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
@@ -1084,4 +1090,42 @@ test("with a social service the build's market is not offered before the list ar
   const asked = [];
   await loadMarketsInfo("https://x/social", fallback, async (url, init) => { asked.push(init?.signal); return { status: 500, json: async () => null }; });
   assert.ok(asked[0] instanceof AbortSignal, "the request carries a timeout");
+});
+
+// ---- the opening of a new position ----------------------------------------------------------------------------------------------
+test("zk-page: open seals the memo before proving", async () => {
+  const src = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("async function doOpen("), src.indexOf("const COPY_PROVING"));
+  const at = (s) => { const i = body.indexOf(s); assert.ok(i > 0, `doOpen: ${s}`); return i; };
+  assert.ok(at("newOpening(") < at("openWitness(") && at("openWitness(") < at('prove("open"') && at('prove("open"') < at("send(await requestOpenIx("));
+  assert.match(body, /commitment: be32\(opening\.commitment\)/);
+  assert.match(body, /memo: opening\.memo/);
+  assert.ok(!src.includes("sealMemo"), "the memo is sealed only inside newOpening");
+  assert.ok(!src.includes("positionSecrets"), "no position secret and salt derived apart from a memo");
+  // What doOpen does with those values: the witness commitment is the one sent, and the sent memo rebuilds it.
+  const keys = await deriveKeys(new Uint8Array(64).fill(4));
+  const account = Keypair.generate().publicKey, owner = Keypair.generate().publicKey;
+  const plain = { side: 1, N: 250_000_000n, tierIndex: 1, widthBps: 1500 };
+  const opening = await newOpening(keys, account, plain);
+  const w = await openWitness({ posSecret: opening.posSecret, salt: opening.salt, side: plain.side, N: plain.N, C: 99_000_000n, account, owner,
+    seq: 0n, paramsVersion: 1n, bandLo: 1n, bandHi: 1n, lo: 1n, hi: 1n, Fmax: 0n, maintBps: 1000n, maxLev: 5n, maxNotional: 1_000_000_000n });
+  assert.equal(w.commitment, opening.commitment.toString());
+  const memo = openMemo(keys.memoKey, account, opening.memo);
+  const back = await positionOpening(keys, account, opening.memo);
+  assert.equal(await commitment(back.posSecret, memo.side, memo.N, back.salt), opening.commitment);
+});
+
+test("zk-page: refresh, settle, reveal and prove-thesis take the opening from the account's own memo", () => {
+  const src = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  for (const name of ["doRefresh", "doSettle"]) {
+    const a = src.indexOf(`async function ${name}(`), body = src.slice(a, src.indexOf("\n}\n", a));
+    assert.match(body, /positionOpening\(unlocked\(\), pk, Uint8Array\.from\(a\.memo\)\)/, name);
+  }
+  for (const name of ["doReveal", "doProveThesis"]) {
+    const a = src.indexOf(`async function ${name}(`), body = src.slice(a, src.indexOf("\n}\n", a));
+    assert.match(body, /await openingOf\(account\)/, name);
+  }
+  const a = src.indexOf("async function openingOf(");
+  assert.ok(a > 0);
+  assert.match(src.slice(a, src.indexOf("\n}\n", a)), /zkAccount\.fetch\(pk\)[\s\S]*positionOpening\(unlocked\(\), pk, Uint8Array\.from\(a\.memo\)\)/);
 });

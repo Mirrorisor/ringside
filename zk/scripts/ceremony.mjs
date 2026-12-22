@@ -64,7 +64,7 @@ function compileR1cs(root) {
 /** Returns the r1cs sha256 of each circuit once everything has checked out. */
 export async function verifyCeremony({ root, dir, circuits = CIRCUITS, compile = compileR1cs(root) }) {
   const p = paths(root);
-  for (const f of [p.manifest, p.devPins, p.buildHashes]) requireCommitted(f);
+  for (const f of [p.manifest, p.devPins, p.buildHashes, p.proofVersions]) requireCommitted(f);
   const manifest = readManifest(p.manifest, circuits);
   const pins = readDevPins(p.devPins);
   const built = rd(p.buildHashes).circuits;

@@ -8,15 +8,16 @@ import { AnchorProvider, type Idl } from "@coral-xyz/anchor";
 import { Connection, PublicKey, Transaction, TransactionMessage, VersionedTransaction, type TransactionInstruction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import {
-  signInMessageV2, viewKeyFingerprint, deriveKeys, positionSecrets, commitment, sealMemo, openMemo, sealShare, openShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, fillOpenIx, withdrawClaimIx, claimPda, type ZkProgram, type ProverFiles, type Circuit,
+  signInMessageV2, viewKeyFingerprint, deriveKeys, newOpening, positionOpening, openMemo, sealShare, openShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
+  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
 import { SELF_FILL_FINAL_ERRORS, initialState, marketIdsToRead, marketListed, openOffered, openPreview, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
-import { friendlyError, priceErrorCodes, priceUnavailableCodes, proofRefusedCodes } from "../../src/zk/page/errors";
+import { refundChecks as newRefundChecks, refundOutdatedPosition } from "../../src/zk/page/outdated";
+import { friendlyError, outdatedCodes, priceErrorCodes, priceUnavailableCodes, proofRefusedCodes } from "../../src/zk/page/errors";
 import { classifyOpening, legacyMasterSecret, type Opening } from "../../src/zk/legacy";
 import { fetchProvingFile } from "../../src/zk/page/provingfiles";
 import { createSocialApi, createViewKeyPublisher, initialSocial, parseShareTarget, reduceSocial, type ReceivedShare, type SocialEvent, type SocialState } from "../../src/zk/page/social";
@@ -194,6 +195,7 @@ const priced = <T extends { mark: PageMark }>(m: T): T => { if (!m.mark.ok) thro
 const unlistedMarkets = new Map<string, number | null>(); // market address -> verified id (null: not a market of this program)
 const unlistedFailed = new Map<string, number>(); // market address -> when its last read failed (ms); not asked again for 60 s
 const openings = new Map<string, Opening>(); // account -> what its commitment matches (checked once per account)
+const refundChecks = newRefundChecks(); // account -> the program's answer about a refund
 /** Recover this wallet's positions from the chain alone: every account the wallet owns in this program (one scan, all markets), memo opened with the memo key. */
 async function scan(): Promise<ScanEntry[]> {
   const { program: p } = chainSetup();
@@ -222,11 +224,18 @@ async function scan(): Promise<ScanEntry[]> {
       const late = await lateOpenFromHistory(chainSetup().connection, publicKey);
       if (late !== null) chain.lateOpenEvent = late;
     }
+    // Its proof version or keys differ from this page's IDL: the page makes no proof for it, and the program is asked whether it is outdated
+    // (the IDL may be the stale one). Sorted out before the memo, which neither a refund nor a close needs.
+    if (proofOutdated(account, proofOfIdl(p.idl))) {
+      const refundCheck = chain.status === "done" ? "unknown" : await refundChecks.get(chain.account, refundProbe(marketId, publicKey));
+      out.push({ chain, memo: null, outdated: true, refundCheck, marketId });
+      continue;
+    }
     let memo = openMemo(keys!.memoKey, publicKey, Uint8Array.from(account.memo));
     let preUpgrade = false;
     if (memo) {
       const k = publicKey.toBase58();
-      if (!openings.has(k)) openings.set(k, await classifyOpening(keys!, publicKey, memo, Uint8Array.from(account.commitment)));
+      if (!openings.has(k)) openings.set(k, await classifyOpening(keys!, publicKey, memo, Uint8Array.from(account.memo), Uint8Array.from(account.commitment)));
       preUpgrade = openings.get(k) === "preUpgrade";
       if (openings.get(k) === "foreign") memo = null; // decrypts but matches neither commitment: not a position this sign-in made
     }
@@ -260,7 +269,8 @@ async function poll() {
 const PRICE_CODES = priceErrorCodes(idl as unknown as { errors?: { code: number; name: string }[] });
 const UNAVAILABLE_CODES = priceUnavailableCodes(idl as unknown as { errors?: { code: number; name: string }[] });
 const REFUSED_CODES = proofRefusedCodes(idl as unknown as { errors?: { code: number; name: string }[] });
-const msg = (e: unknown) => friendlyError(String((e as Error)?.message ?? e).split("\n")[0].slice(0, 240), PRICE_CODES, UNAVAILABLE_CODES, REFUSED_CODES);
+const OUTDATED_CODES = outdatedCodes(idl as unknown as { errors?: { code: number; name: string }[] });
+const msg = (e: unknown) => friendlyError(String((e as Error)?.message ?? e).split("\n")[0].slice(0, 240), PRICE_CODES, UNAVAILABLE_CODES, REFUSED_CODES, OUTDATED_CODES);
 const ownerUsdc = (mint: PublicKey) => getAssociatedTokenAddressSync(mint, external!.owner);
 const fmaxFor = (maxRate: bigint, lifetime: bigint, slackSecs = 0n) => (maxRate * lifetime) / 3600n + (maxRate * slackSecs) / 3600n;
 
@@ -284,7 +294,7 @@ async function doOpen() {
     const mint0 = new PublicKey(m0.raw.usdcMint);
     const usdc = ownerUsdc(mint0);
     if (!(await conn.getAccountInfo(usdc))) throw new Error("This wallet has no devnet USDC account for this market's mint.");
-    // A fresh random account id (never highest+1: a reused id is a reused address, secret and salt). Retry while the address is taken.
+    // A fresh random account id (never highest+1: a reused id is a reused address and position secret). Retry while the address is taken.
     let accountId = randomAccountId(), account = accountPda(programId!, marketKey(marketId), owner, accountId);
     for (let i = 0; i < 8 && (await conn.getAccountInfo(account)); i++) { accountId = randomAccountId(); account = accountPda(programId!, marketKey(marketId), owner, accountId); }
     if (await conn.getAccountInfo(account)) throw new Error("Could not find a free account address. Try again.");
@@ -296,7 +306,6 @@ async function doOpen() {
     const o = openPreview(state);
     if (!o.ok) throw new Error(o.reason ?? "The open form is not valid.");
     const mint = new PublicKey(m.raw.usdcMint);
-    const { posSecret, salt } = await positionSecrets(keys!.masterSecret, account);
     const side = state.form.side, tierIndex = state.form.tierIndex;
     const band = rangeAround(m.view.markQ64, m.view.bandBps);
     const range = rangeAround(m.view.markQ64, o.widthBps);
@@ -304,12 +313,12 @@ async function doOpen() {
     // The same check the circuit makes, before spending a minute proving: a failing witness would only give an opaque prover error.
     if (!openOk({ side, N: o.N, C: o.C, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.raw.maintBps), maxLev: BigInt(m.raw.maxLev), maxNotional: big(m.raw.maxNotional) }))
       throw new Error("The proof's safety check would refuse this position at the current price. Lower the leverage or pick a narrower range and try again.");
+    // The memo is sealed first: the salt comes from its nonce. newOpening reads the memo back and throws if it is wrong, before any signature.
+    const opening = await newOpening(unlocked(), account, { side, N: o.N, tierIndex, widthBps: o.widthBps });
     const w = await openWitness({
-      posSecret, salt, side, N: o.N, C: o.C, account, owner, seq: 0n, paramsVersion: BigInt(m.raw.paramsVersion),
+      posSecret: opening.posSecret, salt: opening.salt, side, N: o.N, C: o.C, account, owner, seq: 0n, paramsVersion: BigInt(m.raw.paramsVersion),
       bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.raw.maintBps), maxLev: BigInt(m.raw.maxLev), maxNotional: big(m.raw.maxNotional),
     });
-    const cm = await commitment(posSecret, side, o.N, salt);
-    const memo = sealMemo(keys!.memoKey, account, { side, N: o.N, tierIndex, widthBps: o.widthBps });
     dispatch({ type: "busy", label: COPY_PROVING });
     const proof = await prove("open", w, await files("open"));
     // The band and range were built around the mark we read. The program accepts them after a small move (band_near, range_on_grid);
@@ -318,7 +327,7 @@ async function doOpen() {
     if (!bandNear(m2.view.bandBps, band.lo, band.hi, m2.view.markQ64) || !rangeOnGrid(m2.view.rangeWidthsBps, range.lo, range.hi, m2.view.markQ64))
       throw new Error(COPY.priceMoved);
     dispatch({ type: "busy", label: "Sending to the chain" });
-    await send(await requestOpenIx(p, { marketId, owner, accountId, ownerUsdc: usdc, commitment: be32(cm), tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo, remaining: priceRemaining(m.source) }));
+    await send(await requestOpenIx(p, { marketId, owner, accountId, ownerUsdc: usdc, commitment: be32(opening.commitment), tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo: opening.memo, remaining: priceRemaining(m.source) }));
   });
 }
 const COPY_PROVING = COPY.proving;
@@ -337,7 +346,7 @@ async function doRefresh(account: string, manual: boolean) {
     const m = priced(await readMarket(marketId));
     const a = await (p.account as any).zkAccount.fetch(pk);
     if (Object.keys(a.status)[0] !== "open") throw new Error("This position is no longer open.");
-    const { posSecret, salt } = await positionSecrets(unlocked().masterSecret, pk);
+    const { posSecret, salt } = await positionOpening(unlocked(), pk, Uint8Array.from(a.memo));
     const range = rangeAround(m.view.markQ64, pos.widthBps); // same width as at open: no user-chosen skew
     // The index the chain will hold when the refresh lands, not the stored one: with funding on and no crank for a while the stored index can
     // be further behind than the refresh slack, and the refresh would fail until the range expired. Projected to a few seconds before the
@@ -365,7 +374,8 @@ function autoRefresh() {
 }
 
 async function doClose(account: string) {
-  const marketId = state.positions.find((p) => p.account === account)?.marketId;
+  // The close needs no proof or memo: also offered for a position this page or this sign-in cannot otherwise manage.
+  const marketId = [...state.positions, ...state.outdated, ...state.closable].find((p) => p.account === account)?.marketId;
   if (marketId === undefined) return;
   await run("Requesting close", async () => {
     const { program: p } = chainSetup();
@@ -391,7 +401,7 @@ async function doSettle(account: string) {
     const m = await readMarket(marketId);
     const st = Object.keys(a.status)[0];
     if (st !== "closed" && st !== "forfeited") throw new Error("This position is not ready to settle yet.");
-    const { posSecret, salt } = await positionSecrets(unlocked().masterSecret, pk);
+    const { posSecret, salt } = await positionOpening(unlocked(), pk, Uint8Array.from(a.memo));
     const mint = new PublicKey(m.raw.usdcMint);
     const dest = ownerUsdc(mint);
     const P = payout({ side: pos.side, N: pos.N, C: big(a.collateral), E: big(a.entryQ64), M: big(a.closeMarkQ64), Iclose: big(a.closeIndex), Isnap: big(a.fundingSnapshot), maxPayoutMult: BigInt(a.maxPayoutMult) });
@@ -465,8 +475,35 @@ async function doWithdrawClaim(marketId: number) {
   await readClaims();
 }
 
+/** What the refund of one position reads and simulates with. */
+function refundProbe(marketId: number, pk: PublicKey) {
+  const { program: p, connection: conn } = chainSetup();
+  const owner = external!.owner;
+  return {
+    program: p, owner, marketId, account: pk,
+    fetchAccount: () => (p.account as any).zkAccount.fetch(pk),
+    fetchMarket: () => (p.account as any).zkMarket.fetch(marketKey(marketId)),
+    simulate: async (ixs: TransactionInstruction[]) => {
+      const bh = await conn.getLatestBlockhash("confirmed");
+      const tx = new VersionedTransaction(new TransactionMessage({ payerKey: owner, recentBlockhash: bh.blockhash, instructions: ixs }).compileToV0Message());
+      return (await conn.simulateTransaction(tx, { sigVerify: false, commitment: "confirmed" })).value;
+    },
+  };
+}
+
+/** Takes back the collateral of a position the program confirmed as outdated. Only from its button's click; simulated before the wallet is asked. */
+async function doRefundOutdated(account: string) {
+  const pos = state.outdated.find((p) => p.account === account);
+  if (!pos || !external) return;
+  await run("Refunding your position", async () => {
+    try { await refundOutdatedPosition({ ...refundProbe(pos.marketId, new PublicKey(account)), send }); }
+    catch (e) { refundChecks.forget(account); throw e; }
+  });
+  await readClaims();
+}
+
 async function doReclaim(account: string) {
-  const marketId = [...state.positions, ...state.preUpgrade, ...state.reclaimable].find((p) => p.account === account)?.marketId;
+  const marketId = [...state.positions, ...state.preUpgrade, ...state.outdated, ...state.reclaimable].find((p) => p.account === account)?.marketId;
   if (marketId === undefined) return;
   await run("Reclaiming rent", async () => {
     const { program: p } = chainSetup();
@@ -513,6 +550,12 @@ async function setShowPnl(on: boolean) {
   try { sdispatch({ type: "prefs", showPnl: await socialApi.setShowPnl(on) }); }
   catch (e) { sdispatch({ type: "prefs", showPnl: social.showPnl }); sdispatch({ type: "error", message: socialMsg(e) }); }
 }
+/** This one position's opening, rebuilt from the memo its account holds on chain. */
+async function openingOf(account: string) {
+  const pk = new PublicKey(account);
+  const a = await (chainSetup().program.account as any).zkAccount.fetch(pk); // eslint-disable-line @typescript-eslint/no-explicit-any
+  return positionOpening(unlocked(), pk, Uint8Array.from(a.memo));
+}
 /** Called only by the confirm button. Derives this one position's opening, signs the reveal message and sends it. */
 async function doReveal(account: string) {
   const pos = state.positions.find((p) => p.account === account);
@@ -521,7 +564,7 @@ async function doReveal(account: string) {
   sdispatch({ type: "busy", label: "Making it public…" });
   try {
     if (!(await socialSignIn())) { sdispatch({ type: "busy", label: null }); return; }
-    const { posSecret, salt } = await positionSecrets(unlocked().masterSecret, new PublicKey(account));
+    const { posSecret, salt } = await openingOf(account);
     await socialApi.reveal(external.account.address, { account, posSecret, side: pos.side === 1 ? 1 : 0, N: pos.N, salt });
     sdispatch({ type: "revealed", account });
     await refreshFeed();
@@ -609,7 +652,7 @@ async function doProveThesis(id: number, account: string) {
   sdispatch({ type: "busy", label: "Showing the side…" });
   try {
     if (!(await socialSignIn())) { sdispatch({ type: "busy", label: null }); return; }
-    const { posSecret, salt } = await positionSecrets(unlocked().masterSecret, new PublicKey(account));
+    const { posSecret, salt } = await openingOf(account);
     await socialApi.proveThesis({ id, side: pos.side === 1 ? 1 : 0, nonce: thesisNonce(unlocked().memoKey, account), posSecret, N: pos.N, salt });
     sdispatch({ type: "busy", label: null });
     sdispatch({ type: "notice", message: "The thesis now shows the side of the position behind it." });
@@ -693,7 +736,7 @@ function selectMarket(id: number) {
 
 function disconnect() {
   external = null; keys = null; program = null; connection = null; walletLabel = ""; viewKeys.reset();
-  openings.clear(); fileCache.clear(); tried.clear();
+  openings.clear(); refundChecks.clear(); fileCache.clear(); tried.clear();
   socialApi.signOut(); social = reduceSocial(social, { type: "reset" });
   void terminateProver();
   dispatch({ type: "disconnect" });
@@ -715,6 +758,7 @@ const handlers = {
   /** Settle and collect has no penalty and goes straight to the wallet; a late claim of a forfeited position is only called from its confirm button. */
   settle: (a: string) => void doSettle(a),
   reclaim: (a: string) => void doReclaim(a),
+  refundOutdated: (a: string) => void doRefundOutdated(a),
   /** Only from a pending open's "Fill it now" button. */
   fillNow: (a: string) => void doSelfFill(a),
   withdrawClaim: (id: number) => void doWithdrawClaim(id),

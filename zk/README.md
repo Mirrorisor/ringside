@@ -38,38 +38,70 @@ shielded note.
 
 ### The position commitment (CIR-4)
 
-The commitment is `Poseidon(posSecret, side, N, salt)` (`circuits/lib/common.circom`). The client derives
-`posSecret = Poseidon(masterSecret, accountHi, accountLo)` and `salt = Poseidon(posSecret, 1)`
-(`positionSecrets` in `client/src/zk/keys.ts`), so the salt adds no randomness beyond `posSecret`, and the commitment's
-hiding rests on `posSecret` alone. `N` comes from a small set (the collateral is public and leverage is in tenths), so
-anyone who learns one account's `posSecret` can recover that account's side and size from its on-chain commitment by
-trying the possible values. The commitment itself does not include the collateral, the account key or `seq`; proofs are
-still bound to one account, owner and market because the program puts the account PDA and the owner key into every
-proof's public inputs.
+The commitment is `Poseidon(posSecret, side, N, salt)` in the domain `ringside/zk/commit/v1`
+(`circuits/lib/common.circom`; see Poseidon domains below). The client (`client/src/zk/keys.ts`, `opening.ts`) derives:
 
-Making a position public sends its opening, `posSecret` included, to the social server (`POST /zk/reveal`), and so does
-proving a thesis side after close (`POST /zk/thesis/prove`). The server checks the opening against the commitment and
-stores only the public side, size and entry. After a reveal, side and size are public anyway, but `posSecret` is the
-value the commitment's hiding depends on, so it should be treated as exposed to the server from then on.
+- `posSecret = Poseidon(masterSecret, accountHi, accountLo)` in the domain `ringside/zk/possecret/v1`;
+- `salt = HKDF-SHA256(ikm = memoKey, salt = "ringside-zk-salt v1", info = account || nonce, 31 bytes)`, where `nonce` is
+  the first 24 bytes of the position memo: random at every open and stored on chain in the clear. The salt is stored
+  nowhere, and nothing in it comes from `posSecret`.
+
+`N` comes from a small set (the collateral is public and leverage is in tenths), so the salt is what keeps someone who
+has a position secret from trying every side and size against the commitment. What it does and does not do:
+
+- Hidden while open, from someone holding only the position secret or only the master secret.
+- Not hidden from anyone given the full opening: a delegate that proves for you, a self-hosted watchtower file, or the
+  server that checks a reveal.
+- Not hidden after settle. The payout is public and pins side and leverage in almost every case (CIR-2).
+- Entry, range, collateral tier and timing are public throughout.
+
+It does not help if the memo key, the unlock signature or a keyring root leaks: each of those opens the memo itself,
+which holds the side and size.
+
+The commitment itself does not include the collateral, the account key or `seq`; proofs are still bound to one account,
+owner and market because the program puts the account PDA and the owner key into every proof's public inputs.
+
+Making a position public sends its opening, `posSecret` and `salt` included, to the social server
+(`POST /zk/reveal`), and so does proving a thesis side after close (`POST /zk/thesis/prove`). The server checks the
+opening against the commitment and stores only the public side, size and entry.
+
+Commitments made by clients from before the domain tags and this salt are not the ones this client computes, so it
+cannot make proofs for those positions.
+
+#### A lost or unreadable memo
+
+The program writes the memo in the same instruction as the commitment and never changes it, so a bad memo can only come
+from the client that sent it. Before a wallet is asked to sign, `newOpening` seals the memo, reads it back and builds the
+commitment from what it read. It throws if the memo does not read back as written, or if the master secret and memo key
+come from two different `deriveKeys` results. It cannot see keys mixed after being copied or loaded from elsewhere, a
+memo changed after it returns, or an account address that does not belong to the program and market. A client that opens
+positions should use it.
+
+- The memo does not decrypt but its nonce is intact: `recoverOpening` (`client/src/zk/opening.ts`, a library function;
+  the page has no button for it) rebuilds `posSecret` and `salt` from the sign-in and tries a list of sides and sizes
+  against the commitment. The page's sizes are the collateral times a leverage in tenths, capped at the market's maximum
+  notional. A size chosen off that grid needs that client's own list; searching all sizes is not practical.
+- The nonce bytes are wrong too: the salt cannot be rebuilt. The owner can close the position (the page offers this for
+  an open position of the wallet whose memo it cannot open) but cannot settle it, and the escrow is swept to the LP
+  after the settle window.
 
 ### The client's open check and the circuit's domain (CIR-3)
 
-`openOk` and `openLeverageCap` in `client/src/zk/math.ts`, and `openOk` in `spec/math.mjs`, apply the open circuit's size
-and health inequalities, but not its domain checks: `side` in {0, 1}; `1 <= N < 2^48`; `C < 2^48`;
-`maxNotional < 2^48`; `maxLev < 2^7` and at most 100; `1 <= E, m < 2^96`; `Fmax < 2^80`; `maintBps < 2^14`
-(`circuits/open.circom`, `HealthAt` in `circuits/lib/common.circom`). They also treat any side other than 0 as short.
-Inside the domain the client and the circuit agree. Outside it the client can accept an open that the circuit cannot
-prove, never the reverse, so the effect is a failed or misleading open in the page, not an accepted invalid proof. A
-fractional `maxLev` makes `openOk` throw. Market parameters are validated on chain (`validate_params`) and prices are
-bounded below `2^96`, which keeps real opens inside the domain, except that the band check (`band_near`) does not refuse
-a band edge of 0 for a very small mark.
+`openOk` in `spec/math.mjs` and in `client/src/zk/math.ts` apply the open circuit's domain checks as well as its size and
+health inequalities, and return false outside them: `side` in {0, 1}; `1 <= N < 2^48`; `C < 2^48`; `maxNotional < 2^48`;
+an integer `maxLev` at most 100; `1 <= E, m < 2^96`; `Fmax < 2^80`; `maintBps < 2^14` (`circuits/open.circom`, `HealthAt`
+in `circuits/lib/common.circom`). `test/spec.test.mjs` compares the spec with the circuit on both sides of each limit, and
+`client/test/zk-math.test.mjs` compares the client with the spec. So `openLeverageCap` offers no leverage where the circuit
+could not prove it, for example when a very small mark gives a band edge of 0, which the program's `band_near` does not
+refuse.
 
 ### Post-quantum limits (CIR-6)
 
 Groth16 proofs on BLS12-381 rest on elliptic-curve pairings. A large quantum computer running Shor's
 algorithm could recover the setup secrets from the public proving and verifying keys and forge proofs, so the proofs
 are not post-quantum sound. Groth16 is zero-knowledge, so recorded proofs do not reveal the hidden side and size, even
-later. Commitment hiding rests on Poseidon and `posSecret`, which Shor's algorithm does not affect.
+later. Commitment hiding rests on Poseidon and
+the salt, which comes from the memo key through HKDF-SHA256; Shor's algorithm affects neither.
 
 Shared positions are sealed to the viewer's X25519 view key (`client/src/zk/share.ts`). A share box that is recorded
 today could be opened later, once such a computer exists (harvest now, decrypt later). The planned direction is a
@@ -95,7 +127,7 @@ cd zk && npm ci && npm test
 `npm test` compiles the circuits itself (circom2 wasm via a shim) and checks the spec, the committed fixtures
 and verifying keys. It does not need the dev zkeys, so a fresh checkout is enough. It also rebuilds the circuits and
 compares them with `spec/build-hashes.json`, and runs `scripts/check-vk.mjs`, which ties each committed vkey to its
-circuit's hash. After an intended circuit change, `npm run setup:dev` updates the hashes and the keys together.
+circuit's hash. After an intended circuit change, follow [Regenerating keys and fixtures](#regenerating-keys-and-fixtures).
 
 ## The proof curve
 
@@ -115,6 +147,26 @@ syscalls (SIMD-0388) in `programs/ringside_zk_perps/src/verify_bls.rs`; `verify.
 `BlsVerifyingKey` constants with uncompressed points. SIMD-0388 must be active on the cluster before this program
 is deployed there: `solana feature status b1sgUiJ3qu7hYm3tNDyyqZNQd6gLGJmJppnLNa93PCQ -u devnet`.
 
+### Poseidon domains
+
+Every production hash is tagged by purpose, so that a value made for one use is never a valid value for another. The
+tag fills the capacity element: the state is `[domain, inputs...]` and the output is `state[0]`. The tag is the purpose's
+ASCII name read as a big-endian integer. The parameters and the constraint counts are the same as without a tag.
+
+`spec/domains.json` is the registry:
+
+| Name | Inputs | Status |
+|---|---|---|
+| `ringside/zk/possecret/v1` | 3 | used |
+| `ringside/zk/commit/v1` | 4 | used |
+| `ringside/zk/nullifier/v1` | 2 | reserved |
+
+A name stands for one purpose and one number of inputs, for ever; a changed meaning gets a new name (`/v2`). Names are
+unique, printable ASCII, 1 to 31 bytes, and start with `ringside/zk/`. Tag 0 is only for the published reference vectors
+and the verifier test sample. Adding a name changes no existing hash. `node scripts/make-poseidon.mjs` writes the tags to
+`circuits/lib/domains.circom` and `client/src/zk/domains.ts`; `test/domains.test.mjs` checks these rules and that every
+hash in the circuits takes a registry constant.
+
 ### Poseidon on BLS12-381
 
 circomlib's Poseidon only has BN254 constants, so on BLS12-381 the circuits use `circuits/lib/poseidon_ref.circom`
@@ -125,13 +177,30 @@ circomlib's optimised ~240 on BN254) with `circuits/lib/poseidon_constants_bls12
 `spec/poseidon-grain.mjs`, a port of the reference parameter scripts (Grain LFSR constants, Cauchy MDS matrix,
 round numbers): x^5, R_F = 8, R_P = 56, 57, 56, 60 for 1 to 4 inputs. `test/poseidon.test.mjs` checks that the
 port reproduces circomlib's BN254 constants exactly, that the BLS12-381 parameters give the authors' published
-test vectors (poseidonperm_x5_255_3 and _5), that the circom template equals the JS spec on both curves, and that
-the generated files and `spec/poseidon-bls12381-vectors.json` (shared with the client tests) are current.
+test vectors (poseidonperm_x5_255_3 and _5), that the circom template equals the JS spec on both curves (tagged and
+untagged), and that the generated files and `spec/poseidon-bls12381-vectors.json` (shared with the client tests) are
+current.
 
 For the auditor: the reference script's quick MDS check (the minimal polynomial of M^i is irreducible for
 i = 1..2t) holds for the 3-input width only; for 1, 2 and 4 inputs the reference falls back to its algorithms 1-3
-(invariant subspace trails), which are not ported here. The matrices are the reference script's own (they give
-its test vectors), but an outside review of these parameters is still wanted before mainnet.
+(invariant subspace trails), which are not ported here. `test/poseidon.test.mjs` instead checks a sufficient condition
+for all four widths: e0 generates the whole space under M^r and under its transpose for r = 1..4t, so no proper
+subspace passes the single S-box and returns to itself within that many rounds. A new width must pass it too. The
+matrices are the reference script's own (they give its test vectors), but an outside review of these parameters is
+still wanted before mainnet.
+
+## Proof versions
+
+Every set of verifying keys has a number in `spec/proof-versions.json` (append-only, with a sha256 of the three keys).
+`vk.rs` carries the last one as `PROOF_VERSION` and the first 8 bytes of its sha256 as `KEYS_FINGERPRINT`. Each position
+records both when it is opened, and `export-vk.mjs` and `check-vk.mjs` refuse keys that the last entry does not name.
+Whenever keys change (a circuit change, new development keys or the ceremony's), run
+`node scripts/new-proof-version.mjs "<what changed>"` before `node scripts/export-vk.mjs`. When the public-input encoding
+changes under the same keys, add `--same-keys`; without it, keys that already have a version are refused. Number keys on
+`main` only. After the program is upgraded, positions whose version or fingerprint differs cannot be refreshed or settled: `refund_outdated` returns their collateral,
+with no profit or loss (a profit fixed but not settled is not paid). The open fee comes back only for a request that was
+never filled, and a forfeited position loses its recorded late-claim penalty. Drain before upgrading. The page and keeper
+compare each position with the constants in the IDL, so regenerate and commit it with every new version.
 
 ## Regenerating keys and fixtures
 
@@ -140,8 +209,10 @@ Needed only when a circuit, the public-input layout, the test parameters or the 
 ```
 cd zk
 npm run setup:dev      # DEV keys only (VK_IS_DEV = true): records the circuit hashes, local setup into zk/build/,
-                       # writes spec/vkeys/*, spec/dev-vkeys.json and spec/vkey-provenance.json, then
-                       # scripts/export-vk.mjs rewrites programs/ringside_zk_perps/src/vk.rs
+                       # writes spec/vkeys/*, spec/dev-vkeys.json and spec/vkey-provenance.json, then prints the next two
+                       # commands. It replaces the zkeys in zk/build: keep the old ones if anything deployed uses them
+node scripts/new-proof-version.mjs "what changed"   # appends the new keys to spec/proof-versions.json
+node scripts/export-vk.mjs                          # rewrites programs/ringside_zk_perps/src/vk.rs
 npm run params         # only if the test parameters change: rewrites spec/test-params.json
                        # (needs the gitignored dev keypair target/deploy/ringside_zk_perps-keypair.json)
 npm run fixtures       # rewrites tests/fixtures/zk/*.json (open, refresh, settle proofs)
@@ -193,8 +264,9 @@ An owner can let one other wallet, for example a keeper, keep a position's range
 
 The delegate can only move the range: it cannot request a close, settle, or move money. To make refresh proofs it
 needs the position's opening (`posSecret`, side, size, salt), which the owner hands over off chain; that tells the
-delegate the side and size. A new position later opened at the same address does not inherit an old delegate,
-because the entry is pinned to the commitment it was set for.
+delegate the side and size. A new position later opened at the same address does not inherit an old delegate:
+the entry is pinned to the commitment it was set for, and every open has a fresh salt, so a new one differs even
+with the same side and size.
 
 ## Keyring
 

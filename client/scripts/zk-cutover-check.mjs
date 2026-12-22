@@ -10,7 +10,8 @@
 //             already built into the page (app/public/zk, dist-app/zk); and programs/ringside_zk_perps/src/vk.rs is what scripts/export-vk.mjs writes.
 // The drain (every account Done) and the local key check are needed only when the proofs change. With --so (the build about to be deployed; the
 // deploy scripts pass it), the drain is not asked for when every verifying key of vk.rs is in the deployed program's data account AND in that
-// build, and every account has the length and the address the new build's IDL expects (a ZkAccount may carry the 40-byte session opener tail
+// build, both carry the same proof marker (the proof version and key fingerprint, programs/ringside_zk_perps/src/proof.rs), which vk.rs and the
+// IDL name too, and every account has the length and the address the new build's IDL expects (a ZkAccount may carry the 40-byte session opener tail
 // only if that IDL has sessions). The local key check is skipped when the keys match. Anything missing or unreadable requires the drain.
 // --strand-accounts overrides ONLY the accounts that are not Done, and prints how many would be stranded. Every other check still applies.
 // --allow-new is for a first deploy (nothing to drain): no account at the id and none at its program data address. It still needs --so, a ZK perps
@@ -28,6 +29,7 @@ import { BN } from "../dist/perps/anchor.js";
 import { zkProgram } from "../dist/zk/program.js";
 import { SIMD_0388_FEATURE, featureState, cutoverReadiness, STATUSES } from "../dist/zk/cutover.js";
 import { vkPieces, missingKeys } from "../dist/zk/vkbytes.js";
+import { proofOfBinary, proofOfIdl, proofOfVkRs, proofText, sameProof } from "../dist/zk/proofid.js";
 import { opensBlockedBy } from "../dist/zk/admin-guards.js";
 import { provingProblems, zkeyProblem } from "./zk-proving-check.mjs";
 
@@ -148,6 +150,7 @@ async function onChain(rpc, programId, idlPath, o) {
   const markets = await accountsOf(conn, program, idl, "zkMarket", PROBED_IDS.map((id) => derive("zkMarket", { id }, programId)));
   const exts = await accountsOf(conn, program, idl, "zkMarketExt", markets.rows.map((m) => derive("zkMarketExt", { market: m.key }, programId)));
   return {
+    idl,
     ...cutoverReadiness(feature, accounts.rows.map(statusName)),
     data,
     markets: markets.rows.length,
@@ -158,19 +161,34 @@ async function onChain(rpc, programId, idlPath, o) {
   };
 }
 
-/** Whether the deployed program and the new build both carry vk.rs's keys. Anything unclear is a no, with the reason. */
-function sameKeys(data, soPath) {
+/** Why the proofs change (or cannot be told not to), from the proof markers of both builds; null when both name the pair in vk.rs and the IDL. */
+function proofChange(deployed, so, vkRs, idl) {
+  const [a, b] = [proofOfBinary(deployed), proofOfBinary(so)];
+  if (!("id" in a)) return `the deployed program's proof version is not known: ${a.why}`;
+  if (!("id" in b)) return `the new build's proof version is not known: ${b.why}`;
+  if (!sameProof(a.id, b.id)) return `the deployed program accepts proofs of ${proofText(a.id)}, and the new build of ${proofText(b.id)}`;
+  for (const [where, id] of [["vk.rs", proofOfVkRs(vkRs)], ["the IDL", proofOfIdl(idl)]]) {
+    if (!id || !sameProof(id, b.id)) return `the new build accepts proofs of ${proofText(b.id)}, but ${where} names ${id ? proofText(id) : "none"}`;
+  }
+  return null;
+}
+
+/** Whether the deployed program and the new build both accept the same proofs, those of vk.rs. Anything unclear is a no, with the reason. */
+function sameKeys(data, soPath, idl) {
   try {
     if (!soPath) return { same: false, why: "no --so: the build to be deployed is not known" };
-    const pieces = vkPieces(readFileSync(p("programs/ringside_zk_perps/src/vk.rs"), "utf8"));
+    const vkRs = readFileSync(p("programs/ringside_zk_perps/src/vk.rs"), "utf8");
+    const pieces = vkPieces(vkRs);
     if (!pieces) return { same: false, why: "vk.rs could not be read as three verifying keys" };
     const deployed = data.subarray(45); // tag, slot and upgrade authority come first
     if (deployed.subarray(0, 4).toString("latin1") !== "\x7fELF") return { same: false, why: "the program data holds no ELF" };
-    for (const [where, elf] of [["the deployed program", deployed], [soPath, readFileSync(soPath)]]) {
+    const so = readFileSync(soPath);
+    for (const [where, elf] of [["the deployed program", deployed], [soPath, so]]) {
       const missing = missingKeys(elf, pieces);
       if (missing.length) return { same: false, why: `${missing.length} of ${pieces.length} verifying-key blocks of vk.rs are not in ${where} (${missing[0]})` };
     }
-    return { same: true };
+    const why = proofChange(deployed, so, vkRs, idl);
+    return why ? { same: false, why } : { same: true, proof: proofText(proofOfBinary(so).id) };
   } catch (e) {
     return { same: false, why: `the keys could not be compared: ${redact(e)}` };
   }
@@ -181,12 +199,16 @@ const redact = (e) => String(e?.message ?? e).replace(/api-key=[A-Za-z0-9-]+/g, 
 /** Whether the build about to be deployed for the first time is a ZK perps build holding every verifying key of vk.rs. */
 function buildProblems(soPath) {
   if (!soPath) return ["a first deploy needs --so <the build to be deployed>"];
-  const pieces = vkPieces(readFileSync(p("programs/ringside_zk_perps/src/vk.rs"), "utf8"));
+  const vkRs = readFileSync(p("programs/ringside_zk_perps/src/vk.rs"), "utf8");
+  const pieces = vkPieces(vkRs);
   if (!pieces) return ["vk.rs could not be read as three verifying keys"];
   const elf = readFileSync(soPath);
   if (!isZkBuild(elf)) return [`${soPath} is not a ZK perps build`];
   const missing = missingKeys(elf, pieces);
-  return missing.length ? [`${missing.length} of ${pieces.length} verifying-key blocks of vk.rs are not in ${soPath} (build again after export-vk)`] : [];
+  if (missing.length) return [`${missing.length} of ${pieces.length} verifying-key blocks of vk.rs are not in ${soPath} (build again after export-vk)`];
+  const built = proofOfBinary(elf), want = proofOfVkRs(vkRs);
+  if (!("id" in built)) return [`${soPath}: ${built.why}`];
+  return want && sameProof(built.id, want) ? [] : [`the proof marker of ${soPath} (${proofText(built.id)}) is not the one in vk.rs (build again after export-vk)`];
 }
 
 export async function local({ pageDirs = [p("client/app/public/zk"), p("client/dist-app/zk")] } = {}) {
@@ -195,7 +217,7 @@ export async function local({ pageDirs = [p("client/app/public/zk"), p("client/d
   if (curve !== "bls12381") problems.push(`zk/spec/curve.json says ${curve}, not bls12381`);
   for (const c of ["open", "refresh", "settle"]) {
     const zkey = join(p("zk/build"), `${c}_final.zkey`);
-    if (!existsSync(zkey)) { problems.push(`zk/build/${c}_final.zkey is missing (cd zk && npm run setup:dev, or the ceremony's keys)`); continue; }
+    if (!existsSync(zkey)) { problems.push(`zk/build/${c}_final.zkey is missing (copy the kept proving files that match vk.rs, or the ceremony's, into zk/build)`); continue; }
     const why = await zkeyProblem(zkey, c);
     if (why) problems.push(why);
   }
@@ -226,7 +248,7 @@ export async function run(argv, { local: localCheck = local, log = console.log }
     }
     log(`${r.markets} market(s). ZkAccounts by status: ` + STATUSES.map((s) => `${s} ${r.counts[s]}`).join(", "));
     if (r.markets) log(r.open.length ? `New opens are NOT blocked on market(s) ${r.open.join(", ")}.` : "New opens are blocked on every market.");
-    keys = sameKeys(r.data, o.so);
+    keys = sameKeys(r.data, o.so, r.idl);
     localProblems = keys.same || o["skip-local"] ? [] : await localCheck();
   } catch (e) {
     log(`NOT READY: the check could not complete: ${redact(e)}`);
@@ -235,13 +257,15 @@ export async function run(argv, { local: localCheck = local, log = console.log }
   const drain = !keys.same || r.misfits.length > 0;
   if (!keys.same) log(`Drain required: ${keys.why}.`);
   else if (drain) log(`Drain required: the keys are unchanged, but the account layout does not fit the new build (${r.misfits.length} account(s), e.g. ${r.misfits[0]}).`);
-  else log(`KEYS UNCHANGED: every verifying key of all three circuits in vk.rs is in the deployed program and in ${o.so}, and every account fits the new build's layout. No drain is needed.`);
+  else log(`KEYS UNCHANGED: every verifying key of all three circuits in vk.rs is in the deployed program and in ${o.so}, both carry the proof marker ${keys.proof}, and every account fits the new build's layout. No drain is needed.`);
   const override = drain && o["strand-accounts"] && r.blocking > 0;
   const problems = [...r.unusable.map((x) => `${x}: the new build cannot use it, and a drain does not change that`), ...r.countProblems, ...r.reasons.filter((x) => !((!drain || override) && x === r.blockingReason)), ...localProblems];
   for (const x of problems) log(`NOT READY: ${x}`);
   if (problems.length) return 1;
   const note = r.markets ? "" : " The program has no market yet.";
-  if (override) log(`OVERRIDE (--strand-accounts): ${r.blocking} account(s) would be stranded by this upgrade. They could not be settled afterwards.${note}`);
+  if (override) log(`OVERRIDE (--strand-accounts): ${r.blocking} account(s) would be stranded by this upgrade. They could not be refreshed or settled afterwards: `
+    + (r.misfits.length ? `the new build cannot read ${r.misfits.length} of the program's accounts, so those could not be refunded either (redeploying the old build is the only way back). For any it can read, the owner gets` : "their owners get")
+    + ` the collateral back, with no profit or loss.${note}`);
   else if (!drain) log(`READY: SIMD-0388 is active, and the proof keys and account layout do not change.${note}`);
   else log(`READY: SIMD-0388 is active and every account is Done${o["skip-local"] ? " (local keys not checked)" : ", and the local keys, vkeys and vk.rs agree"}.${note}`);
   return 0;

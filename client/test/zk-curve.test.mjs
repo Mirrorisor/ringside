@@ -23,10 +23,22 @@ test("client curve constants equal the zk spec's", async () => {
   }
 });
 
-test("client BLS12-381 Poseidon matches the zk spec's shared vectors", async () => {
+test("client BLS12-381 Poseidon matches the zk spec's shared vectors, tagged and untagged", async () => {
   const { poseidonBls12381 } = await import("../dist/zk/poseidon-ref.js");
   const vectors = JSON.parse(fs.readFileSync(path.join(repo, "zk/spec/poseidon-bls12381-vectors.json"), "utf8"));
-  assert.ok(vectors.length >= 5);
-  for (const { inputs, out } of vectors) assert.equal(poseidonBls12381(inputs.map((x) => BigInt(x))), BigInt(out), inputs.join(","));
-  assert.throws(() => poseidonBls12381([ZK_CURVES.bls12381.r]), /not a field element/);
+  assert.ok(vectors.some((v) => v.domain === "0") && vectors.some((v) => v.domain !== "0"));
+  for (const { domain, inputs, out } of vectors) {
+    assert.equal(poseidonBls12381(BigInt(domain), inputs.map((x) => BigInt(x))), BigInt(out), `${domain}: ${inputs.join(",")}`);
+  }
+  assert.throws(() => poseidonBls12381(0n, [ZK_CURVES.bls12381.r]), /not a field element/);
+  assert.throws(() => poseidonBls12381(ZK_CURVES.bls12381.r, [1n]), /domain/);
+});
+
+test("client domain tags equal the zk registry", async () => {
+  const { DOMAINS } = await import("../dist/zk/domains.js");
+  const spec = await import(path.join(repo, "zk/spec/domains.mjs"));
+  assert.deepEqual(
+    Object.entries(DOMAINS).map(([name, d]) => [name, d.arity, d.value]),
+    spec.DOMAINS.map((d) => [d.name, d.arity, spec.domainValue(d.name)]),
+  );
 });

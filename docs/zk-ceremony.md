@@ -40,7 +40,14 @@ differs. Contributors and the public verifier check that the r1cs they are given
 circuit cannot change while its old key stays. The record is written by `setup-dev.mjs` and by the ceremony export;
 it is a statement, not a proof. Only `zkey verify` on the ceremony files proves it.
 
-Constraint counts today: `open` 5,635, `refresh` 3,365, `settle` 2,216.
+The circuits today, including the Poseidon domain tags (`zk/spec/domains.json`). These are the r1cs contributors
+would be asked to sign for; `build-hashes.json` is what CI checks, so update this table with it.
+
+| Circuit | Constraints | r1cs sha256 |
+|---|---|---|
+| `open` | 5,635 | `028cc5b9bce81d3b3cf5135b8b97394b34441299adc100956c65d9bcdd2e274c` |
+| `refresh` | 3,365 | `d27750e745ee1cda8b1ddfabae096ac4122a679116358ad0cd7d4240a0b95c4c` |
+| `settle` | 2,216 | `18fbfc8f76c5463f654bbd56e60a6127bf6b6011a27c667514254b49b6e74a79` |
 
 ## Phase 1
 
@@ -120,12 +127,26 @@ with the round's verifying keys in `zk/spec/vkeys/`, before the export runs.
 carries them (`vkeyHash` in `zk/scripts/vk-common.mjs`), not of the JSON file.
 
 ```
-cd zk && node scripts/export-vk.mjs --ceremony <folder with the phase 1 file and the final zkeys>
+cd zk && node scripts/new-proof-version.mjs "ceremony round <N> keys"
+git add spec/proof-versions.json && git commit      # with the manifest and vkeys, if they are not committed yet
+node scripts/export-vk.mjs --ceremony <folder with the phase 1 file and the final zkeys>
+cd .. && anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet   # regenerate the IDL
+git add target/idl/ringside_zk_perps.json && git commit                # with vk.rs
 ```
+
+Regenerate and commit the IDL after every export: it names the proof version and key fingerprint that the page and keeper
+compare positions with, `sbf_build` does not write it, and the pilot page build fails while it differs from `vk.rs`.
+
+The first command comes before every export of changed keys: it appends an entry to `zk/spec/proof-versions.json` for
+the keys now in `zk/spec/vkeys`, and `export-vk.mjs` refuses keys that the last entry does not name. The entry's number
+is `PROOF_VERSION` in `vk.rs`, which every position records when it is opened. After an upgrade to the new keys, a
+position with another number or other keys cannot be refreshed or settled: its owner gets the collateral back
+(`refund_outdated`), so drain first. The export needs `proof-versions.json` committed. The list
+is append-only.
 
 The export writes `VK_IS_DEV = false` only if all of this holds:
 
-- the manifest, `build-hashes.json` and `dev-vkeys.json` are committed as they stand;
+- the manifest, `build-hashes.json`, `dev-vkeys.json` and `proof-versions.json` are committed as they stand;
 - the phase 1 file has the manifest's hash, passes `powersoftau verify` and carries no development contribution;
 - each circuit, compiled from the checkout, has the r1cs hash in both the manifest and `build-hashes.json`;
 - each final zkey has the manifest's hash and passes `zkey verify` against that r1cs and the phase 1 file;
@@ -151,7 +172,7 @@ public verifier and to review of the manifest and transcript.
 
 ## Landing the keys
 
-- The export above writes `vk.rs`; the final zkey hashes are in the committed manifest. A non-devnet build of the
+- The export above writes `vk.rs` with the new proof version; the final zkey hashes are in the committed manifest. A non-devnet build of the
   program refuses DEV keys.
 - To build: the page loads prover files named by their hash and checks the hash before proving, so a browser cannot
   keep a stale file after keys change.

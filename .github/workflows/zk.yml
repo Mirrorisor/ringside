@@ -8,6 +8,7 @@ on:
       - 'tests/fixtures/zk/**'
       - 'tests/fixtures/zk-bls12381/**'
       - 'client/src/zk/poseidon-*.ts'
+      - 'client/src/zk/domains.ts'
       - '.github/workflows/zk.yml'
   push:
     branches: [main]
@@ -17,6 +18,7 @@ on:
       - 'tests/fixtures/zk/**'
       - 'tests/fixtures/zk-bls12381/**'
       - 'client/src/zk/poseidon-*.ts'
+      - 'client/src/zk/domains.ts'
       - '.github/workflows/zk.yml'
 
 permissions:

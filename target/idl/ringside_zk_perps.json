@@ -599,7 +599,10 @@
         "- otherwise the position opens at the fill price. Executed after the window it opens and its close is requested at once (the",
         "late path), so letting a request lapse is never a way out of an open.",
         "A refund goes to the owner's token account if it can take it and otherwise to their claim account (ZKP-04); the filler pays the",
-        "rent of a claim account the first time. PerpsMarket markets (none can be created, ZKP-01) keep the legacy current-mark rule."
+        "rent of a claim account the first time. PerpsMarket markets (none can be created, ZKP-01) keep the legacy current-mark rule.",
+        "",
+        "A request made under an earlier proof version (`ZkAccount::proof_outdated`) never opens, since nobody could prove its close: it is",
+        "refunded in full on every market, and no price account is read."
       ],
       "discriminator": [
         164,
@@ -2169,6 +2172,173 @@
           }
         }
       ]
+    },
+    {
+      "name": "refund_outdated",
+      "docs": [
+        "Ends a position opened under an earlier proof version and returns its collateral to the owner, with no profit or loss. After an",
+        "upgrade that changes the verifying keys no proof for it can verify, so it can neither refresh nor settle; every instruction that",
+        "would run a deadline against it refuses it instead (`ProofOutdated`). `ProofNotOutdated` for a current position.",
+        "- Pending open: the whole tier, open fee included. Forfeited: the collateral less the penalty already recorded, which goes to",
+        "insurance. Any other live status: the collateral. A `Done` position has nothing left (`WrongStatus`).",
+        "- The owner may call at any time. Anyone else at once for a pending open, and otherwise only after the owner's windows",
+        "(`ZkAccount::outdated_refund_opens_after`; `ClaimWindowOpen` until then), so an absent owner does not hold LP reserve for ever.",
+        "- Whoever calls, the money goes to the owner's token account, or to their claim account when that cannot take it (ZKP-04).",
+        "",
+        "It takes no price and no market extension, so neither a stale market nor a pause can hold it up."
+      ],
+      "discriminator": [
+        132,
+        56,
+        2,
+        244,
+        47,
+        89,
+        88,
+        70
+      ],
+      "accounts": [
+        {
+          "name": "caller",
+          "docs": [
+            "The position's owner, or anyone once the owner's time is over. Pays the rent of the owner's claim account if the refund has to",
+            "create it. Never receives any of the refund unless they are the owner."
+          ],
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "market",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market.id",
+                "account": "ZkMarket"
+              }
+            ]
+          },
+          "relations": [
+            "account"
+          ]
+        },
+        {
+          "name": "account",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  97,
+                  99,
+                  99,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              },
+              {
+                "kind": "account",
+                "path": "account.account_id",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              }
+            ]
+          }
+        },
+        {
+          "name": "usdc_mint"
+        },
+        {
+          "name": "owner_usdc",
+          "writable": true
+        },
+        {
+          "name": "claim",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  122,
+                  107,
+                  99,
+                  108,
+                  97,
+                  105,
+                  109
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "market"
+              },
+              {
+                "kind": "account",
+                "path": "account.owner",
+                "account": "ZkAccount"
+              }
+            ]
+          }
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
     },
     {
       "name": "rekey_keyring",
@@ -3807,6 +3977,19 @@
       ]
     },
     {
+      "name": "OutdatedRefunded",
+      "discriminator": [
+        217,
+        34,
+        57,
+        3,
+        75,
+        6,
+        164,
+        84
+      ]
+    },
+    {
       "name": "PrivateOk",
       "discriminator": [
         97,
@@ -4095,6 +4278,16 @@
       "code": 6054,
       "name": "FillEvidenceAvailable",
       "msg": "the request's fill price can still be shown on chain: it is ended by fill_open, not by the backstop"
+    },
+    {
+      "code": 6055,
+      "name": "ProofOutdated",
+      "msg": "this position was opened under an earlier proof version: use refund_outdated"
+    },
+    {
+      "code": 6056,
+      "name": "ProofNotOutdated",
+      "msg": "this position was opened under the current proof version: it has nothing to refund here"
     }
   ],
   "types": [
@@ -4433,6 +4626,25 @@
       }
     },
     {
+      "name": "OutdatedRefunded",
+      "docs": [
+        "Emitted when `refund_outdated` ends a position. `amount` is what the owner got back (micro-USDC)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "account",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
       "name": "PriceSource",
       "type": {
         "kind": "enum",
@@ -4712,6 +4924,38 @@
           {
             "name": "bump",
             "type": "u8"
+          },
+          {
+            "name": "proof_version",
+            "docs": [
+              "The proof version (`vk::PROOF_VERSION`) this position was opened under. 0 is never valid."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "keys_fingerprint",
+            "docs": [
+              "The fingerprint of the verifying keys (`vk::KEYS_FINGERPRINT`) this position was opened under. Two key sets that were given the",
+              "same version number still differ here."
+            ],
+            "type": {
+              "array": [
+                "u8",
+                8
+              ]
+            }
+          },
+          {
+            "name": "_reserved",
+            "docs": [
+              "Zeroed; room for later fields without a resize."
+            ],
+            "type": {
+              "array": [
+                "u8",
+                7
+              ]
+            }
           }
         ]
       }
@@ -5160,6 +5404,30 @@
           }
         ]
       }
+    }
+  ],
+  "constants": [
+    {
+      "name": "KEYS_FINGERPRINT",
+      "docs": [
+        "The first 8 bytes of the sha256 of the three verifying keys (zk/spec/proof-versions.json), also stored in every position."
+      ],
+      "type": {
+        "array": [
+          "u8",
+          8
+        ]
+      },
+      "value": "[66, 102, 110, 98, 178, 154, 169, 164]"
+    },
+    {
+      "name": "PROOF_VERSION",
+      "docs": [
+        "The proof version new positions are opened under, in the IDL so that off-chain readers can tell an outdated position",
+        "(`ZkAccount::proof_version` or `keys_fingerprint` differs) from a current one."
+      ],
+      "type": "u8",
+      "value": "1"
     }
   ]
 }

@@ -16,6 +16,8 @@
  *               max_mark_age_slots of the current price slot; otherwise it resets and returns Ok (we would pay for a no-op), so we only plan
  *               it when it would really forfeit.
  *   sweep       Closed after settle_window_secs, Forfeited after claim_window_secs (the account's snapshots), measured from closed_ts, strictly after.
+ *   refund_outdated  The ONLY thing done for an account opened under another proof version or other keys (an upgrade retired its proofs; the program refuses
+ *               everything else): returns the collateral to its owner. By a keeper at once for PendingOpen, otherwise after the owner's windows.
  */
 import { readFileSync } from "node:fs";
 import { utils } from "@coral-xyz/anchor";
@@ -23,14 +25,16 @@ import { Keypair, PublicKey, Transaction, sendAndConfirmTransaction } from "@sol
 import type { Connection, TransactionInstruction } from "@solana/web3.js";
 import { getAccount, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import {
-  crankFundingIx, fillCloseIx, fillOpenIx, forfeitIx, markOutOfRangeIx, observeInRangeIx, repayInsuranceIx, resolveStuckOpenIx, setMarkIx, sweepIx,
+  crankFundingIx, fillCloseIx, fillOpenIx, forfeitIx, markOutOfRangeIx, observeInRangeIx, refundOutdatedIx, repayInsuranceIx, resolveStuckOpenIx, setMarkIx, sweepIx,
   vaultPda, marketPda, accountPda, marketExtPda,
 } from "./program.js";
+
 import {
   authorityTarget, authorityCloseTarget, authorityInRangeSince, extView, pythInRangeEvidence, pythTarget, pythUsableQ64, requestTime, closeRequestedByProgram, closeReliefApplies, windowEnd, STUCK_OPEN_SLOTS, HERMES_LAG_SECS,
   type EvidenceScan, type ExtView, type GraceClock, type HermesHistory, type HermesUpdate, type PostAndRun,
 } from "./filltarget.js";
 import type { ZkProgram } from "./program.js";
+import { proofOfIdl, proofOutdated, type ProofId } from "./proofid.js";
 import { usdToMarkQ64, parseSources, paperUsd, hlMids as fetchHlMids, fetchPaperMarkets, maxDeviationBps } from "./sources.js";
 import type { CheckSource, MarketSource, PaperRow } from "./sources.js";
 import { pythFeedAccount, readPythMark, pythFresh, feedIdHex, PYTH_FILL_MAX_AGE_SECS, PYTH_MAX_FUTURE_SECS, PYTH_MAX_CONF_BPS } from "./pythmark.js";
@@ -90,13 +94,16 @@ export interface ZkAccountView {
   closeMarkQ64?: bigint;
   /** Open/PendingClose: the source time that started the grace clock (ZKP-05; 0 = none or a clock older than the field). */
   closeIndex?: bigint;
+  /** Opened under another proof version or other verifying keys than the program's: no proof for it can verify, so it can only be refunded. */
+  outdated?: boolean;
 }
 
 /**
  * defend: post in-range evidence for a running grace clock (observe_in_range, ZKP-05). repay: the permissionless repay_insurance crank.
  * resolveStuck: the authority's refund of a pending open whose fill price can no longer be shown (opt-in, run as the market authority).
+ * refundOutdated: the owner's collateral back from a position of an earlier proof version.
  */
-export interface Action { kind: "fillOpen" | "fillClose" | "observe" | "forfeit" | "sweep" | "crank" | "defend" | "repay" | "resolveStuck"; account?: PublicKey }
+export interface Action { kind: "fillOpen" | "fillClose" | "observe" | "forfeit" | "sweep" | "crank" | "defend" | "repay" | "resolveStuck" | "refundOutdated"; account?: PublicKey }
 /**
  * `markTs`: Pyth markets only, the price's publish time; it must pass the program's age check. `ext`: the market's extension (mark ring,
  * lent insurance); without it nothing that needs it is planned. `resolveStuck`: plan resolve_stuck_open (only when run as the market authority).
@@ -124,6 +131,15 @@ export function closeHeld(a: ZkAccountView, o: CloseObservation): boolean {
 export const closeKey = (a: ZkAccountView): string => `${a.address.toBase58()}:${a.requestSlot}`;
 
 const clockOf = (a: ZkAccountView): GraceClock => ({ outOfRangeSince: a.outOfRangeSince, oorSinceSrc: Number(a.closeIndex ?? 0n), lo: a.lo, hi: a.hi, rangeExpiry: a.rangeExpiry });
+
+/** Whether someone other than the owner may send `refund_outdated` for this account now (the program's `outdated_refund_opens_after`). */
+export function outdatedRefundOpen(a: ZkAccountView, now: number): boolean {
+  if (a.status === "Done") return false;
+  if (a.status === "PendingOpen") return true;
+  if (a.status === "Open") return now > a.rangeExpiry + a.claimWindowSecs;
+  if (a.status === "Forfeited") return now > a.closedTs + a.claimWindowSecs;
+  return now > a.closedTs + Math.max(a.settleWindowSecs, a.claimWindowSecs);
+}
 
 /** Call crank_funding when the market accrues funding and the index is older than this (seconds). */
 export const CRANK_AFTER_SECS = 300;
@@ -155,6 +171,10 @@ export function planActions(s: PlanState): Action[] {
   const src = m.priceSource?.kind ?? "authority";
 
   for (const a of s.accounts) {
+    if (a.outdated) {
+      if (outdatedRefundOpen(a, now)) out.push({ kind: "refundOutdated", account: a.address });
+      continue;
+    }
     switch (a.status) {
       case "PendingOpen": {
         const earliest = a.requestSlot + m.fillDelaySlots;
@@ -257,12 +277,12 @@ export const OVERDUE_OPEN_SLOTS = 150;
  */
 export function overdueOpens(s: Pick<PlanState, "slot" | "market" | "accounts">, marginSlots = OVERDUE_OPEN_SLOTS): { account: PublicKey; slotsLate: number }[] {
   return s.accounts
-    .filter((a) => a.status === "PendingOpen")
+    .filter((a) => a.status === "PendingOpen" && !a.outdated) // an outdated one is refunded, never filled
     .map((a) => ({ account: a.address, slotsLate: s.slot - windowEnd(a.requestSlot, s.market) }))
     .filter((x) => x.slotsLate > marginSlots);
 }
 
-const PRIORITY: Record<Action["kind"], number> = { crank: 0, defend: 1, forfeit: 1, observe: 1, fillOpen: 2, fillClose: 2, resolveStuck: 3, repay: 3, sweep: 3 };
+const PRIORITY: Record<Action["kind"], number> = { crank: 0, defend: 1, forfeit: 1, observe: 1, fillOpen: 2, fillClose: 2, resolveStuck: 3, repay: 3, sweep: 3, refundOutdated: 3 };
 
 /** Consecutive non-benign failures of one account before it is skipped, and for how many passes. */
 export const BACKOFF_FAILURES = 3;
@@ -452,14 +472,15 @@ export function withPythMarks(markets: Map<number, ZkMarketView>, infos: Map<str
   }
   return out;
 }
-/** Anchor-decoded `ZkAccount` -> view (commitment and memo are deliberately not carried). */
-export function accountView(address: PublicKey, raw: any): ZkAccountView {
+/** Anchor-decoded `ZkAccount` -> view (commitment and memo are deliberately not carried). `proof`: what the program accepts now (`proofOfIdl`). */
+export function accountView(address: PublicKey, raw: any, proof?: ProofId): ZkAccountView {
   return {
     address, owner: raw.owner, accountId: b(raw.accountId), status: statusOf(raw.status),
     requestSlot: n(raw.requestSlot), graceSlots: n(raw.graceSlots), outOfRangeSince: n(raw.outOfRangeSince), oorPriceSlot: n(raw.oorPriceSlot),
     rangeExpiry: n(raw.rangeExpiry), lo: b(raw.lo), hi: b(raw.hi), closedTs: n(raw.closedTs),
     claimWindowSecs: n(raw.claimWindowSecs), settleWindowSecs: n(raw.settleWindowSecs),
     closeMarkQ64: raw.closeMarkQ64 === undefined ? undefined : b(raw.closeMarkQ64), closeIndex: raw.closeIndex === undefined ? undefined : b(raw.closeIndex),
+    outdated: proofOutdated(raw, proof),
   };
 }
 
@@ -612,6 +633,7 @@ async function build(program: ZkProgram, market: ZkMarketView, a: Action, accts:
       return [...(await markOutOfRangeIx(program, acct)), ...(await forfeitIx(program, { ...acct, keeperUsdc: c.keeperUsdc }))];
     }
     case "sweep": return sweepIx(program, acct);
+    case "refundOutdated": return refundOutdatedIx(program, { ...acct, caller: c.signer, usdcMint: market.usdcMint, ownerUsdc: await ownerUsdc(program, market, v) });
     case "resolveStuck": {
       const refund = async () => resolveStuckOpenIx(program, { ...acct, authority: c.signer, usdcMint: market.usdcMint, ownerUsdc: await ownerUsdc(program, market, v) });
       if (ps?.kind !== "pyth") return refund();
@@ -673,7 +695,7 @@ export async function runOnce(conn: Connection, program: ZkProgram, marketId: nu
   if (!mv) throw new Error(`market ${marketId} not found on chain`);
   if (mv.priceSource?.kind === "perps") throw new Error("keeper does not serve perps-priced markets yet");
   const accs = (await ac.zkAccount.all([{ memcmp: { offset: 8, bytes: marketKey.toBase58() } }])) as { publicKey: PublicKey; account: unknown }[];
-  const views = accs.map((x) => accountView(x.publicKey, x.account));
+  const views = accs.map((x) => accountView(x.publicKey, x.account, proofOfIdl(program.idl)));
   const ext = (await fetchExts(conn, program, [marketId])).get(marketId);
   const { slot, now } = await chainClock(conn); // read after the market and its price, so the slot is never older than the price
   opts.backoff?.beginPass();
@@ -843,7 +865,7 @@ export async function scanZk(conn: Connection, program: ZkProgram, ids: number[]
   }
   const grouped = groupAccountsByMarket(decoded);
   const accounts = new Map<number, ZkAccountView[]>();
-  for (const [key, id] of wanted) accounts.set(id, (grouped.get(key) ?? []).map((x) => accountView(x.address, x.raw)));
+  for (const [key, id] of wanted) accounts.set(id, (grouped.get(key) ?? []).map((x) => accountView(x.address, x.raw, proofOfIdl(program.idl))));
   const now = (await conn.getBlockTime(slot)) ?? Math.floor(Date.now() / 1000);
   return { slot, now, markets, accounts, missing, exts };
 }
@@ -940,7 +962,7 @@ export function feedsNeedingPush(scan: Pick<ZkScan, "slot" | "now" | "markets" |
     const hex = feedIdHex(m.priceSource.feedId);
     if (m.pythStatus !== "ok" || m.markTs === undefined || scan.now - m.markTs > PYTH_PUSH_AFTER_SECS) { out.add(hex); continue; }
     const waiting = (scan.accounts.get(id) ?? []).some((a) =>
-      (a.status === "PendingOpen" || a.status === "PendingClose") && scan.slot >= a.requestSlot + m.fillDelaySlots
+      !a.outdated && (a.status === "PendingOpen" || a.status === "PendingClose") && scan.slot >= a.requestSlot + m.fillDelaySlots
       && !((m.markSlot ?? 0) > a.requestSlot && m.markTs! > a.closedTs));
     if (waiting) out.add(hex);
   }

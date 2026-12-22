@@ -10,7 +10,7 @@ template BlsSample() {
     signal input z;
     signal input x;
     signal input y;
-    component p = PoseidonRef(2);
+    component p = PoseidonRef(2, 0);
     p.inputs[0] <== x;
     p.inputs[1] <== y;
     h === p.out;

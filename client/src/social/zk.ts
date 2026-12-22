@@ -29,7 +29,7 @@
  *      `Ringside reveal v1\naccount: <account>\nowner: <owner>\nposition: public`, built HERE from the request's account and the session wallet,
  *      so a signature made for another account, another owner or another wallet fails;
  *   2. the on-chain `ZkAccount.owner` must equal that wallet;
- *   3. Poseidon4(posSecret, side, N, salt) must equal the on-chain commitment.
+ *   3. `commitment(posSecret, side, N, salt)` (src/zk/commit.ts) must equal the on-chain commitment.
  * Thesis proofs (src/zk/thesisseal.ts): a sealed thesis shows only that the author held a live position in that market when posting. The side is
  * proved later, only once the position has closed (when it follows from the public settle anyway): the seal's hash must match, and the opening
  * must match the commitment the account held at posting. The opening is checked and dropped, as in a reveal.
@@ -70,6 +70,8 @@ export interface ZkAccountView {
   collateral: bigint;
   tierIndex: number;
   status: ZkStatus;
+  /** Its proof version or keys differ from the IDL's: it cannot be settled, only refunded without PnL. */
+  outdated?: boolean;
   closeMarkQ64: bigint;
   /** The market's current public mark (Q64). */
   markQ64: bigint;
@@ -333,6 +335,8 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
       if (!v) return { ...base, status: "unknown", pnlHidden: false };
       const N = BigInt(r.N), E = BigInt(r.entryQ64);
       const settled = v.status === "closed" || v.status === "forfeited" || v.status === "done";
+      // An outdated position is never paid its PnL. A Done one may have been settled before the upgrade.
+      if (v.outdated && v.status !== "done") return { ...base, status: v.status, pnlHidden: false };
       if (!settled) {
         return { ...base, status: v.status, markQ64: v.markQ64.toString(), pnlHidden: false, ...(v.markQ64 > 0n ? { livePnl: quantoPnl(r.side, N, E, v.markQ64).toString() } : {}) };
       }

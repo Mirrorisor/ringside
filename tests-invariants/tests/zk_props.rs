@@ -5,7 +5,7 @@
 use anchor_lang::{AccountDeserialize, AccountSerialize, Discriminator, Space};
 use proptest::prelude::*;
 use ringside_zk_perps as zk;
-use zk::{MarkEntry, ZkAccount, ZkMarket, ZkMarketExt, INDEX_MAX, INSURANCE_TOPUP_KEEP_REWARDS, MARK_RING_LEN, PRICE_BITS};
+use zk::{MarkEntry, Status, ZkAccount, ZkMarket, ZkMarketExt, INDEX_MAX, KEYS_FINGERPRINT, PROOF_VERSION, INSURANCE_TOPUP_KEEP_REWARDS, MARK_RING_LEN, PRICE_BITS};
 
 fn cases() -> u32 {
     std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000)
@@ -298,18 +298,244 @@ proptest! {
         prop_assert_eq!(serialized(&back), raw);
     }
 
-    /// ZkAccount and ZkMarket keep the sizes the client and keeper decode (8 + 427 and 8 + 385) for any field values.
+    /// ZkAccount and ZkMarket keep the sizes the client and keeper decode (8 + 443 and 8 + 385) for any field values. The proof
+    /// version is byte 435, right after the fields the first devnet program id had, then the key fingerprint; the last 7 bytes stay zero.
     #[test]
-    fn account_and_market_sizes_are_fixed(c in any::<u64>(), lo in any::<u128>(), hi in any::<u128>(), idx in any::<u128>(), seq in any::<u64>()) {
+    fn account_and_market_sizes_are_fixed(c in any::<u64>(), lo in any::<u128>(), hi in any::<u128>(), idx in any::<u128>(), seq in any::<u64>(), version in prop_oneof![Just(PROOF_VERSION), any::<u8>()], keys in prop_oneof![Just(KEYS_FINGERPRINT), any::<[u8; 8]>()]) {
         let mut a: ZkAccount = zeroed();
         (a.collateral, a.lo, a.hi, a.close_index, a.seq) = (c, lo, hi, idx, seq);
+        (a.proof_version, a.keys_fingerprint) = (version, keys);
         let raw = serialized(&a);
-        prop_assert_eq!(raw.len(), 8 + 427);
+        prop_assert_eq!(raw.len(), 8 + 443);
+        prop_assert_eq!(raw[435], version);
+        prop_assert_eq!(&raw[436..444], &keys[..]);
+        prop_assert!(raw[444..].iter().all(|b| *b == 0), "reserved bytes stay zero");
+        let current = version == PROOF_VERSION && keys == KEYS_FINGERPRINT;
+        prop_assert_eq!(a.proof_outdated(), !current);
+        prop_assert_eq!(a.require_current_proof().is_err(), !current);
         prop_assert_eq!(serialized(&ZkAccount::try_deserialize(&mut &raw[..]).unwrap()), raw);
         let mut m: ZkMarket = zeroed();
         (m.funding_index, m.mark_q64, m.mark_slot) = (idx, hi, seq);
         let raw = serialized(&m);
         prop_assert_eq!(raw.len(), 8 + 385);
         prop_assert_eq!(serialized(&ZkMarket::try_deserialize(&mut &raw[..]).unwrap()), raw);
+    }
+}
+
+// ---- outdated positions: a model of one market with many accounts ----
+
+const T0: i64 = 1_800_000_000;
+const STATUSES: [Status; 6] = [Status::PendingOpen, Status::Open, Status::PendingClose, Status::Closed, Status::Forfeited, Status::Done];
+
+/// One market with its accounts and the vault's token balance. Refunds, the insurance loan and `release` are the program's own
+/// functions; the token transfers are the model's.
+struct Model {
+    m: ZkMarket,
+    ext: ZkMarketExt,
+    accounts: Vec<ZkAccount>,
+    vault: u128,
+    /// What left the vault for each account's owner.
+    paid: Vec<u64>,
+    /// LP capital less what insurance lent it.
+    lp_own: i128,
+}
+
+fn escrow(a: &ZkAccount) -> u128 {
+    match a.status {
+        Status::Done => 0,
+        Status::PendingOpen => a.tier(),
+        _ => a.collateral as u128,
+    }
+}
+
+impl Model {
+    fn check(&self) -> Result<(), TestCaseError> {
+        let m = &self.m;
+        let live: Vec<&ZkAccount> = self.accounts.iter().filter(|a| a.status != Status::Done).collect();
+        let held: u128 = live.iter().map(|a| escrow(a)).sum();
+        prop_assert_eq!(self.vault, m.lp_capital as u128 + m.insurance as u128 + held, "INV-Z1");
+        prop_assert!(m.lp_capital as u128 >= m.liable_payout_total, "INV-Z1b");
+        prop_assert_eq!(m.liable_accounts as usize, live.len());
+        prop_assert_eq!(m.liable_tier_total, live.iter().map(|a| a.tier()).sum::<u128>());
+        prop_assert_eq!(m.liable_payout_total, live.iter().map(|a| a.max_liability()).sum::<u128>());
+        prop_assert_eq!(m.open_accounts as usize, live.iter().filter(|a| matches!(a.status, Status::Open | Status::PendingClose)).count());
+        prop_assert_eq!(m.lp_capital as i128 - self.ext.ins_lent as i128, self.lp_own, "the LP's own capital changes only by a current account's end");
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    /// `refund_outdated` on account `i` at `T0 + at`.
+    Refund { i: usize, by_owner: bool, at: i64 },
+    /// `sweep_unclaimed` on account `i`, long after every window.
+    Sweep { i: usize },
+    /// An upgrade: account `i`'s keys, or its version alone, stop being the program's.
+    Outdate { i: usize, keys: bool },
+    TopUp,
+    Repay,
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    let i = 0usize..8;
+    prop_oneof![
+        6 => (i.clone(), any::<bool>(), 0i64..6_000_000).prop_map(|(i, by_owner, at)| Op::Refund { i, by_owner, at }),
+        2 => i.clone().prop_map(|i| Op::Sweep { i }),
+        2 => (i, any::<bool>()).prop_map(|(i, keys)| Op::Outdate { i, keys }),
+        1 => Just(Op::TopUp),
+        1 => Just(Op::Repay),
+    ]
+}
+
+/// The fields of a stored account the refund rules read (`ZkAccount` has no `Debug`, which a failing case needs).
+#[derive(Clone, Debug)]
+struct Spec {
+    status: Status,
+    collateral: u64,
+    fee: u64,
+    mult: u16,
+    bps: u16,
+    version: u8,
+    keys: [u8; 8],
+    claim: i64,
+    settle: i64,
+    closed: i64,
+    expiry: i64,
+}
+
+impl Spec {
+    fn build(&self) -> ZkAccount {
+        let mut a: ZkAccount = zeroed();
+        a.status = self.status;
+        (a.collateral, a.open_fee_paid, a.max_payout_mult, a.forfeit_penalty_bps) = (self.collateral, self.fee, self.mult, self.bps);
+        (a.claim_window_secs, a.settle_window_secs) = (self.claim, self.settle);
+        (a.closed_ts, a.range_expiry, a.proof_version) = (T0 + self.closed, T0 + self.expiry, self.version);
+        a.keys_fingerprint = self.keys;
+        a.close_mark_q64 = 77;
+        a
+    }
+}
+
+prop_compose! {
+    fn account()(
+        status in 0usize..6, collateral in 0u64..(1u64 << 48), fee in 0u64..(1u64 << 32), mult in 1u16..100, bps in 0u16..=10_000,
+        version in prop_oneof![3 => Just(PROOF_VERSION), 1 => any::<u8>()], keys in prop_oneof![3 => Just(KEYS_FINGERPRINT), 1 => any::<[u8; 8]>()], claim in 1i64..3_000_000, settle in 1i64..3_000_000,
+        closed in 0i64..100_000, expiry in 0i64..100_000,
+    ) -> Spec {
+        Spec { status: STATUSES[status], collateral, fee, mult, bps, version, keys, claim, settle, closed, expiry }
+    }
+}
+
+proptest! {
+    #![proptest_config(cfg())]
+
+    /// Any order of refunds (by the owner or a stranger, early or late), sweeps, upgrades and insurance moves over accounts in every
+    /// status: the vault identity, the reserve and every counter hold after each step; an outdated account's escrow leaves only as its
+    /// owner's refund, of the amount its state fixes, once; a current account is never refunded.
+    #[test]
+    fn outdated_refunds_keep_the_books(
+        accounts in prop::collection::vec(account(), 1..8), spare in 0u64..(1u64 << 40), insurance in 0u64..(1u64 << 40), lent in 0u64..(1u64 << 40),
+        reward in 0u64..(1u64 << 20), ops in prop::collection::vec(op(), 1..40),
+    ) {
+        let accounts: Vec<ZkAccount> = accounts.iter().map(Spec::build).collect();
+        let mut m: ZkMarket = zeroed();
+        for a in accounts.iter().filter(|a| a.status != Status::Done) {
+            m.liable_accounts += 1;
+            m.liable_tier_total += a.tier();
+            m.liable_payout_total += a.max_liability();
+            m.open_accounts += u32::from(matches!(a.status, Status::Open | Status::PendingClose));
+        }
+        m.lp_capital = m.liable_payout_total as u64 + spare;
+        (m.insurance, m.keeper_reward) = (insurance, reward);
+        let mut ext: ZkMarketExt = zeroed();
+        ext.ins_lent = lent.min(m.lp_capital);
+        let vault = m.lp_capital as u128 + insurance as u128 + accounts.iter().map(escrow).sum::<u128>();
+        let lp_own = m.lp_capital as i128 - ext.ins_lent as i128;
+        let paid = vec![0; accounts.len()];
+        let mut w = Model { m, ext, accounts, vault, paid, lp_own };
+        w.check()?;
+
+        for op in ops {
+            match op {
+                Op::Refund { i, by_owner, at } => {
+                    let i = i % w.accounts.len();
+                    let (before, m0) = (w.accounts[i].clone(), serialized(&w.m));
+                    let (outdated, status, now) = (before.proof_outdated(), before.status, T0 + at);
+                    let penalty = if status == Status::Forfeited {
+                        (before.tier() * before.forfeit_penalty_bps as u128 / 10_000).min(before.collateral as u128) as u64
+                    } else { 0 };
+                    let early = !by_owner && match status {
+                        Status::PendingOpen => false,
+                        Status::Open => now <= before.range_expiry + before.claim_window_secs,
+                        Status::Forfeited => now <= before.closed_ts + before.claim_window_secs,
+                        _ => now <= before.closed_ts + before.claim_window_secs.max(before.settle_window_secs),
+                    };
+                    match w.m.end_outdated(&mut w.accounts[i], by_owner, now) {
+                        Ok(refund) => {
+                            prop_assert!(outdated && status != Status::Done && !early);
+                            prop_assert_eq!(refund as u128 + penalty as u128, escrow(&before), "the whole escrow, less the recorded penalty");
+                            prop_assert_eq!(w.paid[i], 0, "refunded once");
+                            prop_assert_eq!((w.accounts[i].status, w.accounts[i].close_mark_q64), (Status::Done, 0));
+                            w.paid[i] = refund;
+                            w.vault -= refund as u128;
+                        }
+                        Err(_) => {
+                            prop_assert!(!outdated || status == Status::Done || early);
+                            prop_assert_eq!(serialized(&w.m), m0, "a refusal changes nothing");
+                            prop_assert_eq!(serialized(&w.accounts[i]), serialized(&before));
+                        }
+                    }
+                }
+                Op::Sweep { i } => {
+                    let i = i % w.accounts.len();
+                    let a = &mut w.accounts[i];
+                    // What the instruction does, behind the program's own guard.
+                    if a.require_current_proof().is_ok() && matches!(a.status, Status::Closed | Status::Forfeited) {
+                        w.m.lp_capital += a.collateral;
+                        w.lp_own += a.collateral as i128;
+                        w.m.release(a.max_liability(), a.tier()).unwrap();
+                        a.status = Status::Done;
+                    }
+                }
+                Op::Outdate { i, keys } => {
+                    let i = i % w.accounts.len();
+                    if keys {
+                        w.accounts[i].keys_fingerprint[0] ^= 1;
+                    } else {
+                        w.accounts[i].proof_version = PROOF_VERSION.wrapping_add(1);
+                    }
+                }
+                Op::TopUp => { zk::top_up(&mut w.m, &mut w.ext).unwrap(); }
+                Op::Repay => { zk::repay(&mut w.m, &mut w.ext); }
+            }
+            w.check()?;
+        }
+        // Whatever is still outdated can be ended by its owner now, and once nothing is liable the loan is repaid as far as the capital goes.
+        for i in 0..w.accounts.len() {
+            w.accounts[i].proof_version = 0;
+            if w.accounts[i].status != Status::Done {
+                let refund = w.m.end_outdated(&mut w.accounts[i], true, T0).unwrap();
+                w.vault -= refund as u128;
+                w.check()?;
+            }
+        }
+        prop_assert_eq!((w.m.open_accounts, w.m.liable_accounts, w.m.liable_tier_total, w.m.liable_payout_total), (0, 0, 0, 0));
+        zk::repay(&mut w.m, &mut w.ext);
+        prop_assert!(w.ext.ins_lent == 0 || w.m.lp_capital == 0);
+        w.check()?;
+    }
+
+    /// The windows never overflow, and the owner is never held to one.
+    #[test]
+    fn a_refund_deadline_never_wraps(spec in account(), window in any::<i64>(), ts in any::<i64>(), far in any::<i64>(), near in prop::option::of(-2i64..=2)) {
+        let mut a = spec.build();
+        let now = near.map_or(far, |off| ts.saturating_add(window).saturating_add(off));
+        prop_assume!(a.status != Status::Done && window > 0 && ts >= 0);
+        (a.claim_window_secs, a.settle_window_secs, a.closed_ts, a.range_expiry, a.proof_version) = (window, 1, ts, ts, 0);
+        let mut m: ZkMarket = zeroed();
+        (m.open_accounts, m.liable_accounts, m.liable_tier_total, m.liable_payout_total) = (1, 1, a.tier(), a.max_liability());
+        let late = a.status == Status::PendingOpen || now as i128 > ts as i128 + window as i128;
+        prop_assert_eq!(m.clone().end_outdated(&mut a.clone(), false, now).is_ok(), late);
+        prop_assert!(m.end_outdated(&mut a, true, now).is_ok());
     }
 }

@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildHashes, hashesPath } from '../scripts/build-hashes.mjs';
-import { zkRoot } from '../scripts/common.mjs';
+import { zkRoot, CIRCUITS } from '../scripts/common.mjs';
+import { load } from './helpers/tester.mjs';
 
 test('pinned zk tool versions are exact', () => {
   const deps = JSON.parse(fs.readFileSync(path.join(zkRoot, 'package.json'), 'utf8')).dependencies;
@@ -15,4 +16,15 @@ test('pinned zk tool versions are exact', () => {
 test('circuits compile to the committed r1cs and wasm hashes', () => {
   const want = JSON.parse(fs.readFileSync(hashesPath, 'utf8'));
   assert.deepEqual(buildHashes(), want, 'run `npm run build-hashes` and commit spec/build-hashes.json if the change is intended');
+});
+
+// The constraint counts the ceremony documents quote. The domain tags add none.
+test('constraint counts are unchanged', async () => {
+  const counts = {};
+  for (const c of CIRCUITS) {
+    const t = await load(`../../circuits/${c}.circom`);
+    await t.loadConstraints();
+    counts[c] = t.constraints.length;
+  }
+  assert.deepEqual(counts, { open: 5635, refresh: 3365, settle: 2216 });
 });
