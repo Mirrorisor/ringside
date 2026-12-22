@@ -40,7 +40,14 @@ differs. Contributors and the public verifier check that the r1cs they are given
 circuit cannot change while its old key stays. The record is written by `setup-dev.mjs` and by the ceremony export;
 it is a statement, not a proof. Only `zkey verify` on the ceremony files proves it.
 
-Constraint counts today: `open` 5,635, `refresh` 3,365, `settle` 2,216.
+The circuits today, including the Poseidon domain tags (`zk/spec/domains.json`). These are the r1cs contributors
+would be asked to sign for; `build-hashes.json` is what CI checks, so update this table with it.
+
+| Circuit | Constraints | r1cs sha256 |
+|---|---|---|
+| `open` | 5,635 | `028cc5b9bce81d3b3cf5135b8b97394b34441299adc100956c65d9bcdd2e274c` |
+| `refresh` | 3,365 | `d27750e745ee1cda8b1ddfabae096ac4122a679116358ad0cd7d4240a0b95c4c` |
+| `settle` | 2,216 | `18fbfc8f76c5463f654bbd56e60a6127bf6b6011a27c667514254b49b6e74a79` |
 
 ## Phase 1
 

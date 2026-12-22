@@ -1,17 +1,17 @@
 {
-  "madeBy": "recorded from repository history (circuits and keys last changed together); not checked against a zkey",
+  "madeBy": "setup-dev (development only)",
   "circuits": {
     "open": {
-      "r1cs": "ad3a2eeae9db0f9466075cd7af9941363f68bd7e5050152c75fe10bcd2c07afb",
-      "vkey": "806ae969a08b36925488468496622ec02edd6caf5c0385519d260f08498aff4d"
+      "r1cs": "028cc5b9bce81d3b3cf5135b8b97394b34441299adc100956c65d9bcdd2e274c",
+      "vkey": "19a932fde0142c5f451eec680712d3b01b3ab97145d4cb74e22521898aab6bfd"
     },
     "refresh": {
-      "r1cs": "3f0a01222c230e5904e6e0e247ffbbbb9e96b6815d4de023bf40a61ac1f16c3a",
-      "vkey": "8a6caafe313c499693b67fa1d7381c3193220d5ae9812ddcedd1a503bf0896c0"
+      "r1cs": "d27750e745ee1cda8b1ddfabae096ac4122a679116358ad0cd7d4240a0b95c4c",
+      "vkey": "c839ec347f33a4b334dac5bd7debd5ba0205217fc0f645b02454dcb248298a75"
     },
     "settle": {
-      "r1cs": "aab93a21244ad4c3b2d81bdb20edbafbddd2c50285aa1ef4034c1c008cb40b16",
-      "vkey": "bce3e1b92e69376434adaa0138363ef0e377062846d6a93c46bb269c194f014d"
+      "r1cs": "18fbfc8f76c5463f654bbd56e60a6127bf6b6011a27c667514254b49b6e74a79",
+      "vkey": "e4a9dc7c4773c1609a3315024b5ab3b5b78c91fb88d152f71aca5bd276553413"
     }
   }
 }
