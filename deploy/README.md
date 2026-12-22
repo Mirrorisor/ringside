@@ -223,8 +223,10 @@ TradingView's license requires its logo / attribution to stay visible. Lightweig
 
 ## 9. Agent payment services (devnet only)
 
-The x402 facilitator, the credit issuer and the indexer's paid reads are not part of this droplet's compose file; they run on devnet
-only until the outside audit. When you run them:
+The x402 facilitator, the credit issuer and the indexer's read API, hosted MCP and paid reads are not part of this droplet's compose
+file, so nothing here starts them. They run on devnet only until the outside audit: each one asks its RPC for the genesis hash and does
+not start on mainnet (the indexer checks only when its agent read API is configured). `docs/agents.md`, section 8, lists what turns each
+one on. If one is ever added to the compose file, give it the same limits and hardening as the other services. When you run them:
 
 - **Facilitator RPC:** `RPC_URL` must be one pinned devnet node that you control, **never a load-balanced URL** such as
   `api.devnet.solana.com` or a provider pool, run with `--enable-rpc-transaction-history` and keeping ledger for at least the

@@ -58,8 +58,11 @@ Required` is refused with an error to the model, never paid. A PR9 tests this.
 
 An SDK and a stdio MCP server, open source, run on the agent's machine.
 
+**Devnet only.** The kit refuses a mainnet configuration with any kind of key, its process refuses a mainnet RPC or one that is not the
+cluster the secrets file names, and it signs nothing for a mainnet RPC.
+
 **Keys** (decision 2): a passkey plan `ZkSession` key for a person's own agent, a mandate vault trader key for vaults, or a plain test
-wallet on devnet only. The master secret and passkey never reach the kit. Secrets live in a file outside the model's working folder,
+wallet. So far only the plain wallet is built. The master secret and passkey never reach the kit. Secrets live in a file outside the model's working folder,
 readable by the kit process only.
 
 **A separate spend wallet** pays x402. The kit makes it, tells the user to fund it, and refuses to use it if it owns a `ZkAccount` or is
@@ -74,12 +77,28 @@ the session's USDC float.
 | `open` | Builds the open proof locally and sends `request_open` | Own fee or credits |
 | `refresh` | New range, refresh proof, send | Own fee or credits |
 | `close`, `settle` | Request close; settle once filled | Own fee or credits |
+| `refund` | Takes back the collateral of a position the program no longer accepts proofs for | Own fee |
 | `positions` | The key's positions with ranges and health | Free (local plus public reads) |
 | `buy_credits` | Buys one bundle (section 6) | x402 |
 | `credits` | Unspent credits and their expiry | Local |
 
 **Guards.** A local spending guard mirrors the on-chain caps (session float, mandate limits) and refuses before sending. An optional
-confirm-each-trade mode asks the user before every `open` and `close`; it is on by default for a new kit.
+confirm-each-trade mode asks the user before every `open`, `close` and `refund`; it is on by default for a new kit. `buy_credits` always
+asks.
+
+**One spending limit.** `guard.maxUsdcPerDay` (USDC base units, any rolling 24 hours; unset means the same as `maxOpenCollateral`)
+covers every way the kit spends: the collateral and fee of an `open`, a `buy_credits` purchase, and every x402 payment the kit signs,
+paid reads included (`buildExactPayment` takes the limit and signs nothing without one, for devnet and the USDC mint only). An amount
+is reserved before anything is sent. It is given back only when nothing was certainly paid; a send or a payment that may have gone
+through stays counted. A purchase finished later from a saved payment may be counted twice. `buy_credits` also has its own daily limit
+in credits (`maxCreditsPerDay`, default 1,000). Both are kept in the data folder (`spend-guard.json`, `buy-guard.json`; default: the
+secrets file's folder), one kit process per folder, and a file that cannot be read counts as the whole budget spent. Network fees and
+account rent in SOL are not counted.
+
+**Openings, upgrades and prices.** The kit makes openings as the page does (`client/src/zk/opening.ts`). Before an open it reads the
+program's proof version and key fingerprint and refuses unless they match its IDL. A position opened under other proofs is listed as
+`outdated`; `refresh`, `close` and `settle` refuse it and `refund` returns its collateral. A close carries the market's price accounts.
+With `authority` in the secrets file, the kit opens only on markets run by that key.
 
 ## 5. Ringside x402 facilitator
 
@@ -203,6 +222,14 @@ connection for each spend. The page and the kit's docs say plainly that devnet v
 The spent store is shared Redis: a burn is `SET key 1 NX EX <seconds to the key's expiry>`. A missing reply counts as spent.
 
 ## 8. Hosted read MCP and API
+
+**Off by default, devnet only.** The indexer serves the read API only when `INDEXER_ZK_PROGRAM_ID`, `INDEXER_ZK_IDL` and
+`INDEXER_RPC_URL` are all set; the hosted MCP also needs `INDEXER_HOSTED_MCP=1` and paid reads `INDEXER_PAID_READS=1` (either one
+without the read API stops the start). With the read API on, the indexer asks the RPC for its genesis hash and does not start unless it
+is devnet, or if `INDEXER_CLUSTER` names another cluster. The facilitator and the credit issuer are separate processes that do not start
+on anything but devnet. None of them is in `deploy/docker-compose.yml`.
+
+The read API and the hosted MCP serve market accounts only: no trade, wallet, leaderboard or position data.
 
 Read-only (decision 8): market tools and unsigned transaction templates that the kit fills, proves and signs locally. It takes no
 secret and accepts no signed position call. Free within the per-IP limit; x402 above it and for history (decision 6). Paths and an
