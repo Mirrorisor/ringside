@@ -5,8 +5,9 @@
 //! Since the switch to BLS12-381 these cannot run: every case opens a position with a proof, and the verifier calls Solana's
 //! BLS12-381 syscalls (SIMD-0388), which this program-test (2.3) does not provide. The compute checks now run the SBPFv3 build on a
 //! local solana-test-validator 4.3.0 (scripts/check-zk-compute.sh, CI job `zk-compute`), including forfeit over a full mark ring
-//! an open with an insurance top-up and a fill refunding into a new claim account. Not covered there yet: the Pyth late fill. They are kept
-//! here for when the test suite moves to a program-test with those syscalls.
+//! an open with an insurance top-up and a fill refunding into a new claim account, and on a Pyth-priced market (a local stand-in writes
+//! the price updates): open, fill in the window and on the late path, close, out of range and forfeit. They are kept here for when the
+//! test suite moves to a program-test with those syscalls.
 //!   cd tests && cargo test --test zk_sbf -- --ignored --nocapture
 
 mod zk_common;
