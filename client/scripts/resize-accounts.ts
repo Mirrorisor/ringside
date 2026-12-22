@@ -18,6 +18,9 @@
  * does not matter, and the instructions are built by hand because the IDL is stale until
  * `anchor build` regenerates it.
  *
+ * `--curves-only` resizes the launch curves and nothing else: upgrade.sh runs that between the launch
+ * and the perps upgrade, before the perps program has to read a curve.
+ *
  * Env: ANCHOR_PROVIDER_URL, ANCHOR_WALLET. Exits 1 if any account could not be resized.
  */
 import { createHash } from "node:crypto";
@@ -101,8 +104,13 @@ async function main() {
   PERPS = new PublicKey(ids.perps);
   console.log(`network ${network}${detected === "unknown" ? " (from NETWORK; RPC cluster not identified)" : ""}`);
   console.log(`payer ${payer.publicKey.toBase58()}`);
-  const left =
-    (await resizeAll("curves", LAUNCH, "Curve", "resize_curve", CURVE_LEN)) +
+  const curvesLeft = await resizeAll("curves", LAUNCH, "Curve", "resize_curve", CURVE_LEN);
+  if (process.argv.includes("--curves-only")) {
+    if (curvesLeft > 0) throw new Error(`${curvesLeft} curve(s) are still the old size; re-run, or check the launch program is upgraded`);
+    console.log("All curves are at the current size.");
+    return;
+  }
+  const left = curvesLeft +
     (await resizeAll("vault", PERPS, "Vault", "resize_vault", VAULT_LEN)) +
     (await resizeAll("markets", PERPS, "Market", "resize_market", MARKET_LEN)) +
     (await resizeAll("withdrawal requests", PERPS, "WithdrawalRequest", "resize_withdrawal", WITHDRAWAL_LEN));

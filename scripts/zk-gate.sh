@@ -11,3 +11,13 @@ zk_drain_gate() {
   printf '%s\n' "$out"
   [ "$rc" -eq 0 ] && printf '%s\n' "$out" | tail -n 1 | grep -Eq '^(READY:|OVERRIDE )'
 }
+
+# The zk program reads launch curves behind a perps market at their current size only: a build from this tree must not
+# be deployed while any curve is still the old size (client/scripts/zk-curve-size-check.mjs).
+# zk_curve_gate <repo root> <rpc url>
+zk_curve_gate() {
+  local repo="$1" rpc="$2" out rc=0
+  out=$(node "$repo/client/scripts/zk-curve-size-check.mjs" --rpc "$rpc") || rc=$?
+  printf '%s\n' "$out"
+  [ "$rc" -eq 0 ] && printf '%s\n' "$out" | tail -n 1 | grep -q '^READY:'
+}

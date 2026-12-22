@@ -111,6 +111,8 @@ solana program show "$ID" --url devnet
 bash scripts/zk-upgrade.sh --program "$ID" --keypair ~/zk-devnet/deploy-wallet.json
 ```
 
+**Resize the launch curves first.** A zk build from this tree reads a launch curve at its current size only, so it must not be deployed while any curve is still the old size. `bash scripts/upgrade.sh` upgrades the launch program and resizes them; `zk-upgrade.sh` and `devnet.sh` check this and refuse to deploy otherwise (`client/scripts/zk-curve-size-check.mjs`).
+
 ### 5. Devnet USDC-like mint
 
 The pilot authority is the mint authority, so it can top up testers.

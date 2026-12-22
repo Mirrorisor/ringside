@@ -84,10 +84,11 @@ fi
 say "Generating program keys (first run) and syncing program IDs"
 anchor keys sync
 say "Building (SBF, SBPFv3)"
+# Every program with the devnet feature: devnet program ids and constants, and opening windows allowed.
 # The zk program has dev verifying keys, so it only builds with --features devnet (CIR-1). `anchor deploy` below
 # also deploys it, so it is built here, with the feature, rather than left out (a stale .so must never be deployed).
 require_sbf_toolchain
-sbf_build -p ringside_launch && sbf_build -p ringside_perps && sbf_build -p ringside_zk_perps -- --features devnet
+sbf_build -p ringside_launch -- --features devnet && sbf_build -p ringside_perps -- --features devnet && sbf_build -p ringside_zk_perps -- --features devnet
 require_sbpfv3 target/deploy/ringside_launch.so target/deploy/ringside_perps.so target/deploy/ringside_zk_perps.so
 say "Running unit and integration tests"
 cargo test --quiet --workspace --exclude ringside_zk_perps
@@ -96,6 +97,9 @@ say "Checking that no ZK position would be stranded"
 # The same public devnet that `--provider.cluster devnet` deploys to, whatever RPC_URL says.
 zk_drain_gate . https://api.devnet.solana.com "$(solana address -k target/deploy/ringside_zk_perps-keypair.json)" --so "$PWD/target/deploy/ringside_zk_perps.so" --allow-new $STRAND $NOMARKETS \
   || { echo "Not deploying: the drain check did not pass (see docs/zk-bls12381-cutover.md)." >&2; exit 1; }
+say "Checking that every launch curve is at the current size"
+zk_curve_gate . https://api.devnet.solana.com \
+  || { echo "Not deploying: resize the curves first (bash scripts/upgrade.sh)." >&2; exit 1; }
 say "Deploying to devnet"
 anchor deploy --provider.cluster devnet
 
