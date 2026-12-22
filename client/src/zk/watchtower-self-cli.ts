@@ -18,6 +18,7 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import { installLogRedaction } from "../logredact.js";
 import { loadKeeperKeypair } from "./keeper.js";
 import { zkProgram } from "./program.js";
+import { proofOfIdl } from "./proofid.js";
 import { prove } from "./prove.js";
 import { readWatched, refreshSender } from "./watchtower-chain.js";
 import { RefreshBackoff } from "./watchtower.js";
@@ -58,9 +59,11 @@ async function main() {
   const openings = openOpenings(readFileSync(need("openings")), password);
   const signer = loadKeeperKeypair(need("keypair"));
   const idl = JSON.parse(readFileSync(f.idl ?? resolve(here, "../../../target/idl/ringside_zk_perps.json"), "utf8"));
+  const proof = proofOfIdl(idl);
+  if (!proof) throw new Error("this IDL does not say which proofs the program accepts; use the current target/idl file");
   const files = {
     wasm: process.env.ZK_SELF_WASM?.trim() || resolve(here, "../../../zk/build/refresh_js/refresh.wasm"),
-    zkey: process.env.ZK_SELF_ZKEY?.trim() || resolve(here, "../../../zk/build/refresh.zkey"),
+    zkey: process.env.ZK_SELF_ZKEY?.trim() || resolve(here, "../../../zk/build/refresh_final.zkey"),
   };
   const interval = Math.max(1, Number(process.env.ZK_SELF_INTERVAL_SECS ?? 10) || 10);
   const conn = new Connection(need("rpc"), "confirmed");
@@ -73,7 +76,7 @@ async function main() {
   for (;;) {
     try {
       const r = await runSelfPass({
-        openings, keys: [signer.publicKey], backoff, log, send,
+        openings, keys: [signer.publicKey], proof, backoff, log, send,
         read: (wanted) => readWatched(conn, program, wanted),
         prove: async (w) => { const p = await prove("refresh", w, files); return { a: p.a, b: p.b, c: p.c }; },
       }, told);

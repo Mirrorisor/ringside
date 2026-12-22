@@ -17,13 +17,13 @@ const LIFETIME = 86_400, SLACK_SECS = 120;
 const FMAX = fmaxFor(MAX_RATE, LIFETIME) + fmaxFor(MAX_RATE, SLACK_SECS);
 const WT = key(5), MARKET = key(2), OWNER = key(4);
 const commitment = Uint8Array.from({ length: 32 }, (_, i) => 200 - i);
-const proof = () => ({ a: new Uint8Array(64), b: new Uint8Array(128), c: new Uint8Array(64) });
+const proof = () => ({ a: new Uint8Array(48), b: new Uint8Array(96), c: new Uint8Array(48) });
 
 function ladder(acct) {
   const anchor = usd(150), widthBps = 1500, bandBps = 2000, depth = 4;
   const n = ladderCentres(anchor, widthBps, maxStepBps(widthBps), bandBps).length;
   return {
-    version: 1, kind: 0, cluster: "devnet", programId: key(1), market: MARKET, account: acct, owner: OWNER, watchtower: WT,
+    version: 2, kind: 0, cluster: "devnet", programId: key(1), market: MARKET, account: acct, owner: OWNER, watchtower: WT,
     commitment, paramsVersion: 3, widthBps, stepBps: maxStepBps(widthBps), bandBps, depth, firstSeq: 40n, anchor, iProof: 0n, fmax: FMAX,
     proofs: Array.from({ length: depth }, () => Array.from({ length: n }, proof)),
   };
@@ -163,7 +163,7 @@ test("operator alerts: repeated failures, low SOL, and events that clear after a
   const a = key(10);
   for (let i = 0; i < 3; i++) backoff.failed(a, NOW);
   const events = new Map();
-  const r = { now: NOW, covered: 1, refreshed: 0, failed: 1, dropped: 1, forfeited: [key(11)], fmaxChanged: [MARKET], deferred: 0 };
+  const r = { now: NOW, covered: 1, refreshed: 0, failed: 1, dropped: 1, forfeited: [key(11)], outdated: [], fmaxChanged: [MARKET], deferred: 0 };
   const c = operatorConditions(r, { balanceLamports: 100_000_000n, backoff, covered: [a], nowMs: 0, events });
   const on = (k) => c.find((x) => x.key === k)?.active;
   assert.equal(on("low-sol"), true);

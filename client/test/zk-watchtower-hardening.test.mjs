@@ -28,7 +28,7 @@ const ANCHOR = BigInt(I.E);
 
 function junk(seed) {
   const b = (len, k) => Uint8Array.from({ length: len }, (_, i) => (i * 29 + seed * 11 + k) & 0xff);
-  return { a: b(64, 1), b: b(128, 2), c: b(64, 3) };
+  return { a: b(48, 1), b: b(96, 2), c: b(48, 3) };
 }
 
 function ladder(over = {}) {
@@ -36,7 +36,7 @@ function ladder(over = {}) {
   const stepBps = maxStepBps(widthBps);
   const n = ladderCentres(ANCHOR, widthBps, stepBps, bandBps).length;
   return {
-    version: 1, kind: 0, cluster: "devnet", programId: PROGRAM, market: MARKET, account: ACCOUNT, owner: ownerKp.publicKey, watchtower: WT,
+    version: 2, kind: 0, cluster: "devnet", programId: PROGRAM, market: MARKET, account: ACCOUNT, owner: ownerKp.publicKey, watchtower: WT,
     commitment: COMMITMENT, paramsVersion: 1, widthBps, stepBps, bandBps, depth, firstSeq: 1n, anchor: ANCHOR, iProof: 0n,
     fmax: BigInt(I.Fmax), proofs: Array.from({ length: depth }, (_, s) => Array.from({ length: n }, (_, r) => junk(s * 100 + r))),
     ...over,

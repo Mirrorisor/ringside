@@ -4,7 +4,10 @@
  * injected (`prove` in prove.ts with the refresh wasm and zkey, ideally inside a worker) so the position's secrets never leave the device.
  */
 import { PublicKey } from "@solana/web3.js";
+import { commitment } from "./commit.js";
 import { refreshWitness, type Position, type Witness } from "./inputs.js";
+import { positionOpening, type OpeningKeys } from "./opening.js";
+import { proofOutdated, type ProofId } from "./proofid.js";
 import {
   DEFAULT_DEPTH, LADDER_KIND_SEQ, LADDER_VERSION, MAX_DEPTH, encodeLadder, ladderHash, ladderRanges, maxStepBps, uploadMessage,
   type BandBps, type Ladder, type LadderCluster,
@@ -18,8 +21,12 @@ export { coverBand, healthyAt, refreshProvable } from "./ladder-cover.js";
 
 const BPS = 10_000n;
 
-/** What the builder needs about the position: its secrets (from keys.ts) and the on-chain values the proofs bind. */
-export interface BuildPosition extends Omit<Position, "seq" | "paramsVersion"> {
+/**
+ * What the builder needs about the position: the sign-in's keys, the side and size, and the on-chain values the proofs bind. The position
+ * secret and salt are worked out from the keys and the memo of the account as it was just read (opening.ts), never passed in.
+ */
+export interface BuildPosition extends Omit<Position, "seq" | "paramsVersion" | "posSecret" | "salt"> {
+  keys: OpeningKeys;
   /** Entry price (Q64), the account's `entry_q64`. */
   E: bigint;
   /** The account's `funding_snapshot`. */
@@ -30,7 +37,10 @@ export interface BuildChain {
   cluster: LadderCluster;
   programId: PublicKey;
   market: WatchMarket;
-  account: WatchAccount & { maintBps: number };
+  /** Read just before building. */
+  account: WatchAccount & { maintBps: number; memo: Uint8Array };
+  /** The proof version and key fingerprint the program accepts (`proofOfIdl`). */
+  proof: ProofId | undefined;
   /** The key the owner named with `set_refresher`. */
   watchtower: PublicKey;
 }
@@ -84,7 +94,7 @@ export interface BuildOptions {
 }
 
 export class BuildError extends Error {
-  constructor(readonly code: "band" | "depth" | "aborted" | "status", message: string) { super(message); }
+  constructor(readonly code: "band" | "depth" | "aborted" | "status" | "outdated" | "opening", message: string) { super(message); }
 }
 
 /** Builds a whole ladder for the account's current seq onward. Throws `BuildError("band")` when no bucket is provable. */
@@ -92,9 +102,16 @@ export async function buildLadder(pos: BuildPosition, chain: BuildChain, o: Buil
   const depth = o.depth ?? DEFAULT_DEPTH;
   if (!Number.isInteger(depth) || depth < 1 || depth > MAX_DEPTH) throw new BuildError("depth", `depth must be 1 to ${MAX_DEPTH}`);
   if (chain.account.status !== "Open") throw new BuildError("status", "only an open position can be covered");
+  if (proofOutdated(chain.account, chain.proof)) throw new BuildError("outdated", "opened under other proofs than the program accepts: it can only be refunded");
   const band = chooseBand(pos, chain, o.now, o.widthBps);
   if (!band) throw new BuildError("band", "too close to liquidation to cover: no band is provable");
   const a = chain.account;
+  const { posSecret, salt } = await positionOpening(pos.keys, a.address, a.memo);
+  // A wrong opening would fail only after every proof had been made and uploaded.
+  const want = (await commitment(posSecret, BigInt(pos.side), pos.N, salt)).toString(16).padStart(64, "0");
+  if (want !== Array.from(a.commitment, (x) => x.toString(16).padStart(2, "0")).join("")) {
+    throw new BuildError("opening", "these keys, side and size do not open the position on chain");
+  }
   const total = depth * band.ranges.length;
   let done = 0;
   const proofs: ProofBytes[][] = [];
@@ -103,7 +120,7 @@ export async function buildLadder(pos: BuildPosition, chain: BuildChain, o: Buil
     for (const r of band.ranges) {
       if (o.signal?.aborted) throw new BuildError("aborted", "stopped");
       const w = await refreshWitness({
-        posSecret: pos.posSecret, salt: pos.salt, side: pos.side, N: pos.N, C: pos.C, account: a.address, owner: a.owner,
+        posSecret, salt, side: pos.side, N: pos.N, C: pos.C, account: a.address, owner: a.owner,
         seq: a.seq + BigInt(s), paramsVersion: BigInt(a.paramsVersion),
         E: pos.E, Isnap: pos.Isnap, Inow: band.iProof, Fmax: band.fmax, lo: r.lo, hi: r.hi, maintBps: BigInt(a.maintBps),
       });

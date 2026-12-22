@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -14,6 +14,9 @@ import { checkDelete, checkUpload, decodeSignature, ipKey, keyForNewPosition, pa
 import { KeyPool } from "../dist/zk/watchtower-keys.js";
 import { RefreshLog } from "../dist/zk/watchtower-log.js";
 import { fmaxFor } from "../dist/zk/watchtower.js";
+import { terminateProver } from "../dist/zk/prove.js";
+
+after(() => terminateProver()); // the real verifier keeps snarkjs's worker threads alive
 
 const fx = JSON.parse(readFileSync(new URL("../../tests/fixtures/zk/refresh_ok.json", import.meta.url)));
 const vkey = JSON.parse(readFileSync(new URL("../../zk/spec/vkeys/refresh_vkey.json", import.meta.url)));
@@ -36,7 +39,7 @@ assert.ok(ownerKp.publicKey.equals(new PublicKey(K.owner)), "test-params owner s
 
 function junk(seed) {
   const b = (len, k) => Uint8Array.from({ length: len }, (_, i) => (i * 29 + seed * 11 + k) & 0xff);
-  return { a: b(64, 1), b: b(128, 2), c: b(64, 3) };
+  return { a: b(48, 1), b: b(96, 2), c: b(48, 3) };
 }
 
 function ladder(over = {}) {
@@ -44,7 +47,7 @@ function ladder(over = {}) {
   const stepBps = maxStepBps(widthBps);
   const n = ladderCentres(ANCHOR, widthBps, stepBps, bandBps).length;
   return {
-    version: 1, kind: 0, cluster: "devnet", programId: PROGRAM, market: MARKET, account: ACCOUNT, owner: ownerKp.publicKey, watchtower: WT,
+    version: 2, kind: 0, cluster: "devnet", programId: PROGRAM, market: MARKET, account: ACCOUNT, owner: ownerKp.publicKey, watchtower: WT,
     commitment: COMMITMENT, paramsVersion: 1, widthBps, stepBps, bandBps, depth, firstSeq: 1n, anchor: ANCHOR, iProof: 0n,
     fmax: BigInt(I.Fmax), proofs: Array.from({ length: depth }, (_, s) => Array.from({ length: n }, (_, r) => junk(s * 100 + r))),
     ...over,
@@ -100,7 +103,7 @@ test("the verifier accepts the program's own refresh fixture and refuses any cha
     assert.equal(await v(FIXTURE_PROOF, { ...pub, [k]: val }), false, k);
   }
   assert.equal(await v(junk(1), pub), false, "junk bytes");
-  assert.equal(await v({ ...FIXTURE_PROOF, a: FIXTURE_PROOF.a.subarray(0, 63) }, pub), false, "short part, no throw");
+  assert.equal(await v({ ...FIXTURE_PROOF, a: FIXTURE_PROOF.a.subarray(0, 47) }, pub), false, "short part, no throw");
   const sp = snarkProof(FIXTURE_PROOF);
   assert.equal(sp.pi_a.length, 3);
   const [hi, lo] = splitKey(ACCOUNT);
@@ -281,7 +284,7 @@ test("the HTTP API: info, upload, read back without the band, delete, and errors
   try {
     const info = await (await fetch(`${base}/v1/info`)).json();
     assert.equal(info.watchtower, WT.toBase58());
-    assert.equal(info.version, 1);
+    assert.equal(info.version, 2);
     const l = ladder();
     const u = upload(l);
     const post = (body, h) => fetch(`${base}/v1/ladder`, { method: "POST", body, headers: { "content-type": "application/octet-stream", ...h } });

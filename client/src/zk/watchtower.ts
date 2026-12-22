@@ -8,6 +8,7 @@
 import type { PublicKey } from "@solana/web3.js";
 import { ladderRanges, proofFor, type Ladder } from "./ladder.js";
 import { rangeOnGrid } from "./math.js";
+import { proofOutdated, type ProofId } from "./proofid.js";
 import type { ProofBytes } from "./program.js";
 import { needsRefresh } from "./refresh.js";
 import type { ZkStatus } from "./keeper.js";
@@ -31,6 +32,9 @@ export interface WatchAccount {
   owner: PublicKey;
   market: PublicKey;
   status: ZkStatus;
+  /** The proof version and key fingerprint the position was opened under. */
+  proofVersion?: number;
+  keysFingerprint?: ArrayLike<number>;
   seq: bigint;
   commitment: Uint8Array;
   paramsVersion: number;
@@ -65,6 +69,7 @@ export interface Watched {
 export type DropReason =
   | "gone" // the account no longer exists
   | "closed" // not Open and not PendingClose: closed, forfeited, settled
+  | "outdated" // opened under other proofs than the program accepts: the program refuses every refresh of it
   | "owner" // the account's owner or market differs from the ladder's
   | "commitment" // the position's commitment changed (a new position under the same account)
   | "params" // the position's params_version differs from the ladder's
@@ -107,6 +112,8 @@ export interface WatchPlanInput {
   watchtower: PublicKey;
   /** The key pool, when the watchtower signs with several keys: an entry must name the ladder's key and the key must be in the pool. */
   pool?: { has(k: PublicKey): boolean };
+  /** The proof version and key fingerprint the program accepts (`proofOfIdl`). Unset: nothing is judged outdated. */
+  proof?: ProofId;
   /** Unix seconds (chain clock). */
   now: number;
   watched: readonly Watched[];
@@ -160,7 +167,7 @@ export function pickRange(l: Pick<Ladder, "anchor" | "widthBps" | "stepBps" | "b
 }
 
 /** One ladder's decision for this pass. */
-export function planOne(w: Watched, watchtower: PublicKey, now: number, blocked?: WatchPlanInput["blocked"], pool?: WatchPlanInput["pool"]): WatchAction {
+export function planOne(w: Watched, watchtower: PublicKey, now: number, blocked?: WatchPlanInput["blocked"], pool?: WatchPlanInput["pool"], accepted?: ProofId): WatchAction {
   const l = w.ladder;
   const base = { account: l.account, hash: w.hash };
   const a = w.account;
@@ -169,6 +176,7 @@ export function planOne(w: Watched, watchtower: PublicKey, now: number, blocked?
   // 1. Ladders that can never be used again.
   if (!a) return drop("gone");
   if (a.status !== "Open" && a.status !== "PendingClose") return drop("closed");
+  if (proofOutdated(a, accepted)) return drop("outdated");
   if (!a.owner.equals(l.owner) || !a.market.equals(l.market)) return drop("owner");
   if (!sameBytes(a.commitment, l.commitment)) return drop("commitment");
   if (a.paramsVersion !== l.paramsVersion) return drop("params");
@@ -214,7 +222,7 @@ export function planOne(w: Watched, watchtower: PublicKey, now: number, blocked?
  * Drops and alerts come every pass while their cause holds; the loop sends each to the trader once per ladder hash and reason.
  */
 export function planWatch(p: WatchPlanInput): WatchAction[] {
-  const actions = p.watched.map((w) => planOne(w, p.watchtower, p.now, p.blocked, p.pool));
+  const actions = p.watched.map((w) => planOne(w, p.watchtower, p.now, p.blocked, p.pool, p.proof));
   const order = (x: WatchAction): number => (x.kind === "refresh" ? 0 : x.kind === "drop" ? 1 : x.kind === "alert" ? 2 : 3);
   return actions.sort((x, y) => order(x) - order(y) || (x.kind === "refresh" && y.kind === "refresh" ? x.urgency - y.urgency : 0));
 }

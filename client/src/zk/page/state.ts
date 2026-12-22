@@ -385,6 +385,14 @@ export function watchtowerCover(s: State): number | null {
   return band ?? 0;
 }
 
+/**
+ * The open card's watchtower warning, or null. `configured` is whether this build names a watchtower (VITE_ZK_WATCHTOWER=1): without one
+ * the page says nothing about it.
+ */
+export function watchtowerWarning(s: State, configured: boolean): string | null {
+  return configured && watchtowerCover(s) === 0 ? COPY.watchtowerNoCover : null;
+}
+
 /** Where the mark sits on the lo..hi bar, 0..100 (clamped) and whether it is outside. */
 export function rangeBar(lo: bigint, mark: bigint, hi: bigint): { markPct: number; outside: boolean } {
   if (hi <= lo) return { markPct: 50, outside: false };

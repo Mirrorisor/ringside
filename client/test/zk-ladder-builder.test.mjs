@@ -8,6 +8,9 @@ import { decodeLadder, ladderRanges, maxStepBps } from "../dist/zk/ladder.js";
 import { BuildError, buildLadder, chooseBand, healthyAt, refreshProvable, signedUpload, uploadLadder } from "../dist/zk/ladder-builder.js";
 import { MemoryLadderStore } from "../dist/zk/watchtower-store.js";
 import { commitment } from "../dist/zk/commit.js";
+import { sealMemo } from "../dist/zk/memo.js";
+import { positionOpening } from "../dist/zk/opening.js";
+import { deriveKeys } from "../dist/zk/keys.js";
 import { refreshSignals } from "../dist/zk/watchtower-verify.js";
 import { checkUpload, watchtowerHandler } from "../dist/zk/watchtower-api.js";
 
@@ -22,14 +25,17 @@ const NOW = 1_800_000_000;
 const ANCHOR = BigInt(I.E);
 const PUBLIC_NAMES = ["commitment", "C", "E", "Isnap", "Inow", "Fmax", "lo", "hi", "maintBps", "accountHi", "accountLo", "ownerHi", "ownerLo", "seq", "paramsVersion"];
 
-// The fixture's secrets and collateral at 2x long on $1, 10% maintenance, 25% range width. (The fixture's own 3x is too close to
+// An opening as the page makes it (keys from a sign-in, salt from the memo's nonce), with the fixture's collateral at 2x long on $1, 10% maintenance, 25% range width. (The fixture's own 3x is too close to
 // liquidation for even a +/-10% band: its 25% range sits right at the maintenance line.)
 const N2 = BigInt(I.C) * 2n;
+const KEYS = await deriveKeys(new Uint8Array(64).fill(9));
+const MEMO = sealMemo(KEYS.memoKey, ACCOUNT, { side: 0, N: N2, tierIndex: 0, widthBps: 2500 });
+const OPENING = await positionOpening(KEYS, ACCOUNT, MEMO);
 const pos = (over = {}) => ({
-  posSecret: BigInt(I.ownerSecret), salt: BigInt(I.salt), side: 0, N: N2, C: BigInt(I.C), account: ACCOUNT, owner: ownerKp.publicKey,
+  keys: KEYS, side: 0, N: N2, C: BigInt(I.C), account: ACCOUNT, owner: ownerKp.publicKey,
   E: BigInt(I.E), Isnap: BigInt(I.Isnap), ...over,
 });
-const cm = await commitment(BigInt(I.ownerSecret), 0n, N2, BigInt(I.salt));
+const cm = await commitment(OPENING.posSecret, 0n, N2, OPENING.salt);
 const COMMITMENT = Uint8Array.from(Buffer.from(cm.toString(16).padStart(64, "0"), "hex"));
 
 function chain(over = {}) {
@@ -40,7 +46,7 @@ function chain(over = {}) {
     account: {
       address: ACCOUNT, owner: ownerKp.publicKey, market: MARKET, status: "Open", seq: 1n, commitment: Uint8Array.from(COMMITMENT), paramsVersion: 1,
       rangeWidthsBps: [1500, 2500, 4000], lo: r.lo, hi: r.hi, rangeExpiry: NOW + 3600, outOfRangeSince: 0, rangeLifetimeSecs: 86_400,
-      refreshSlackSecs: 120, maintBps: 1000, ...(over.account ?? {}),
+      refreshSlackSecs: 120, maintBps: 1000, memo: MEMO, ...(over.account ?? {}),
     },
   };
 }
@@ -59,9 +65,9 @@ function fakeProver() {
     prove: async (w) => {
       const i = made.length;
       made.push(w);
-      const a = new Uint8Array(64);
+      const a = new Uint8Array(48);
       new DataView(a.buffer).setUint32(0, i);
-      return { a, b: new Uint8Array(128), c: new Uint8Array(64) };
+      return { a, b: new Uint8Array(96), c: new Uint8Array(48) };
     },
     signals: (proof) => PUBLIC_NAMES.map((k) => made[new DataView(proof.a.buffer, proof.a.byteOffset).getUint32(0)][k]),
   };
@@ -115,7 +121,9 @@ test("builds depth x ranges proofs, one per (seq, range), with the band's Fmax a
   // The witness for seq 1 at the fixture's range matches the fixture's inputs except the size and the commitment it implies.
   const w = p.made.find((x) => x.seq === "1" && x.lo === I.lo && x.hi === I.hi);
   assert.ok(w, "the anchor range is on the grid");
-  for (const k of ["C", "E", "Isnap", "Inow", "Fmax", "lo", "hi", "maintBps", "seq", "paramsVersion", "side", "salt", "ownerSecret"]) assert.equal(w[k], I[k], k);
+  for (const k of ["C", "E", "Isnap", "Inow", "Fmax", "lo", "hi", "maintBps", "seq", "paramsVersion", "side"]) assert.equal(w[k], I[k], k);
+  assert.equal(w.salt, OPENING.salt.toString());
+  assert.equal(w.ownerSecret, OPENING.posSecret.toString());
   assert.equal(w.N, N2.toString());
   assert.equal(w.commitment, cm.toString());
   // With funding accruing, the proofs are made at the index the program would reach now.
@@ -137,9 +145,13 @@ test("the upload checks accept what the builder makes: every public input the wa
   assert.equal(r.ok, true, r.error);
   assert.equal(checked, p.made.length);
   assert.equal(decodeLadder(up.bytes).bandBps, l.bandBps);
-  // A ladder proved with another size would not match the chain's commitment.
+  // A ladder proved with another size would not match the chain's commitment. The builder refuses to make one, so this one is made
+  // against that size's commitment and then labelled with the chain's.
   const q = fakeProver();
-  const wrong = await buildLadder(pos({ N: N2 - 1n }), chain(), { prove: q.prove, depth: 1, now: NOW });
+  const other = Uint8Array.from(Buffer.from((await commitment(OPENING.posSecret, 0n, N2 - 1n, OPENING.salt)).toString(16).padStart(64, "0"), "hex"));
+  await assert.rejects(buildLadder(pos({ N: N2 - 1n }), chain(), { prove: q.prove, depth: 1, now: NOW }), (e) => e.code === "opening");
+  const wrong = await buildLadder(pos({ N: N2 - 1n }), chain({ account: { commitment: other } }), { prove: q.prove, depth: 1, now: NOW });
+  wrong.commitment = Uint8Array.from(COMMITMENT);
   const up2 = await signedUpload(wrong, async (m) => ed25519.sign(m, ownerKp.secretKey.subarray(0, 32)), NOW);
   const r2 = await checkUpload(up2.bytes, NOW, up2.headers["x-ringside-signature"], { ...d, store: new MemoryLadderStore(), verify: async (proof, pub) => JSON.stringify(refreshSignals(pub)) === JSON.stringify(q.signals(proof)) });
   assert.equal(r2.error, "proof");

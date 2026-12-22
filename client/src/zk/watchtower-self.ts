@@ -14,6 +14,7 @@ import { ladderRanges, maxStepBps } from "./ladder.js";
 import { refreshProvable } from "./ladder-cover.js";
 import { rangeOnGrid } from "./math.js";
 import type { ProofBytes } from "./program.js";
+import { proofOutdated, type ProofId } from "./proofid.js";
 import { needsRefresh } from "./refresh.js";
 import { projectedIndex, refreshFmax, type RefreshAction, type RefreshBackoff } from "./watchtower.js";
 import type { WatchedState } from "./watchtower-chain.js";
@@ -84,7 +85,7 @@ export function openOpenings(bytes: Uint8Array, passphrase: string): Opening[] {
 }
 
 export type SelfSkip = "notDue" | "pendingClose" | "noMark" | "market" | "backoff";
-export type SelfAlert = "gone" | "closed" | "wrongMarket" | "notDelegated" | "unprovable";
+export type SelfAlert = "gone" | "closed" | "outdated" | "wrongMarket" | "notDelegated" | "unprovable";
 
 export type SelfPlan =
   | { kind: "refresh"; account: PublicKey; refresher: PublicKey; seq: bigint; lo: bigint; hi: bigint; iProof: bigint; fmax: bigint; urgency: number }
@@ -126,10 +127,12 @@ export function selfRange(
 }
 
 /** One opening's decision for this pass. Pure. */
-export function planSelf(o: Opening, s: WatchedState | undefined, keys: readonly PublicKey[], now: number, blocked?: (a: PublicKey, now: number) => boolean): SelfPlan {
+export function planSelf(o: Opening, s: WatchedState | undefined, keys: readonly PublicKey[], now: number, blocked?: (a: PublicKey, now: number) => boolean, proof?: ProofId): SelfPlan {
   const base = { account: o.account };
   const a = s?.account;
   if (!a) return { kind: "alert", ...base, reason: "gone" };
+  // The program refuses every refresh of it; only a refund (the pilot page) helps.
+  if ((a.status === "Open" || a.status === "PendingClose") && proofOutdated(a, proof)) return { kind: "alert", ...base, reason: "outdated" };
   if (a.status === "PendingClose") return { kind: "skip", ...base, reason: "pendingClose" };
   if (a.status !== "Open") return { kind: "alert", ...base, reason: "closed" };
   if (!a.market.equals(o.market)) return { kind: "alert", ...base, reason: "wrongMarket" };
@@ -161,6 +164,8 @@ export interface SelfDeps {
   openings: readonly Opening[];
   /** The keys this runner signs with (the ones named by `set_refresher`). */
   keys: readonly PublicKey[];
+  /** The proof version and key fingerprint the program accepts (`proofOfIdl`). */
+  proof: ProofId | undefined;
   backoff: RefreshBackoff;
   read: (wanted: { account: PublicKey; market: PublicKey }[]) => Promise<{ now: number; states: Map<string, WatchedState> }>;
   prove: (w: Witness) => Promise<ProofBytes>;
@@ -182,7 +187,7 @@ export async function runSelfPass(d: SelfDeps, told: Set<string>): Promise<SelfR
   res.now = now;
   const plans = d.openings.map((o) => {
     const s = states.get(o.account.toBase58());
-    return { o, s, p: planSelf(o, s, d.keys, now, d.backoff.blocked) };
+    return { o, s, p: planSelf(o, s, d.keys, now, d.backoff.blocked, d.proof) };
   });
   plans.sort((x, y) => (x.p.kind === "refresh" && y.p.kind === "refresh" ? x.p.urgency - y.p.urgency : x.p.kind === "refresh" ? -1 : y.p.kind === "refresh" ? 1 : 0));
   for (const { o, s, p } of plans) {

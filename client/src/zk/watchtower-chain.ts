@@ -19,6 +19,8 @@ const accountName = (program: ZkProgram, lower: string): string =>
 /** A position as the watchtower reads it, with the two numbers `refresh_delegated` needs to name it. */
 export interface WatchedAccount extends ChainAccount {
   accountId: bigint;
+  /** The position's memo as stored on chain: what a ladder builder takes the opening from. */
+  memo: Uint8Array;
 }
 
 /** A market as the watchtower reads it. */
@@ -37,6 +39,7 @@ export interface WatchedState extends ChainState {
 export function watchedAccount(address: PublicKey, raw: any): WatchedAccount {
   return {
     address, owner: raw.owner, market: raw.market, accountId: b(raw.accountId), status: statusOf(raw.status), seq: b(raw.seq),
+    proofVersion: n(raw.proofVersion), keysFingerprint: Uint8Array.from(raw.keysFingerprint as number[]), memo: Uint8Array.from(raw.memo as number[]),
     commitment: Uint8Array.from(raw.commitment as number[]), paramsVersion: n(raw.paramsVersion),
     rangeWidthsBps: (raw.rangeWidthsBps as { toString(): string }[]).map(n), lo: b(raw.lo), hi: b(raw.hi), rangeExpiry: n(raw.rangeExpiry),
     outOfRangeSince: n(raw.outOfRangeSince), rangeLifetimeSecs: n(raw.rangeLifetimeSecs), refreshSlackSecs: n(raw.refreshSlackSecs),

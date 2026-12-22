@@ -16,7 +16,7 @@ const key = (n) => new PublicKey(Uint8Array.from({ length: 32 }, (_, i) => (i * 
 
 function fakeProof(seed) {
   const b = (len, k) => Uint8Array.from({ length: len }, (_, i) => (i * 31 + seed * 17 + k) & 0xff);
-  return { a: b(64, 1), b: b(128, 2), c: b(64, 3) };
+  return { a: b(48, 1), b: b(96, 2), c: b(48, 3) };
 }
 
 function sampleLadder(over = {}) {
@@ -24,7 +24,7 @@ function sampleLadder(over = {}) {
   const p = { ...base, ...over };
   const ranges = ladderCentres(p.anchor, p.widthBps, p.stepBps, p.bandBps).length;
   return {
-    version: 1, kind: 0, cluster: "devnet",
+    version: 2, kind: 0, cluster: "devnet",
     programId: key(1), market: key(2), account: key(3), owner: key(4), watchtower: key(5),
     commitment: Uint8Array.from({ length: 32 }, (_, i) => 200 - i),
     paramsVersion: 3, widthBps: p.widthBps, stepBps: p.stepBps, bandBps: p.bandBps, depth: p.depth,
@@ -120,15 +120,15 @@ test("the encoding is pinned: header offsets and little-endian integers", () => 
   const bytes = encodeLadder(sampleLadder());
   const view = new DataView(bytes.buffer);
   assert.equal(new TextDecoder().decode(bytes.subarray(0, 4)), "RSWL");
-  assert.deepEqual([...bytes.subarray(4, 8)], [1, 0, 0, 0]);
+  assert.deepEqual([...bytes.subarray(4, 8)], [2, 0, 0, 0]);
   assert.deepEqual(bytes.subarray(72, 104), key(3).toBytes(), "account at 72");
   assert.deepEqual(bytes.subarray(136, 168), key(5).toBytes(), "watchtower at 136");
   assert.equal(view.getUint32(200, true), 3);
   assert.deepEqual([view.getUint16(204, true), view.getUint16(206, true), view.getUint16(208, true), view.getUint16(210, true), view.getUint16(212, true)], [1500, 135, 2000, 3, 32]);
   assert.equal(view.getBigUint64(216, true), 7n);
   assert.equal(view.getBigUint64(240, true), 123_456n, "iProof low word");
-  assert.deepEqual(bytes.subarray(HEADER_BYTES, HEADER_BYTES + 64), fakeProof(0).a, "first proof is seq 0, lowest range");
-  assert.deepEqual(bytes.subarray(HEADER_BYTES + PROOF_BYTES, HEADER_BYTES + PROOF_BYTES + 64), fakeProof(1).a, "range-major within a seq");
+  assert.deepEqual(bytes.subarray(HEADER_BYTES, HEADER_BYTES + 48), fakeProof(0).a, "first proof is seq 0, lowest range");
+  assert.deepEqual(bytes.subarray(HEADER_BYTES + PROOF_BYTES, HEADER_BYTES + PROOF_BYTES + 48), fakeProof(1).a, "range-major within a seq");
 });
 
 const code = (fn) => { try { fn(); } catch (e) { assert.ok(e instanceof LadderError, String(e)); return e.code; } return "ok"; };
@@ -139,7 +139,9 @@ test("decoding refuses anything malformed", () => {
   assert.equal(code(() => decodeLadder(good.subarray(0, 100))), "short");
   assert.equal(code(() => decodeLadder(new Uint8Array(MAX_LADDER_BYTES + 1))), "too-large");
   assert.equal(code(() => decodeLadder(edit((b) => { b[0] = 0x58; }))), "magic");
-  assert.equal(code(() => decodeLadder(edit((b) => { b[4] = 2; }))), "version");
+  assert.equal(code(() => decodeLadder(edit((b) => { b[4] = 3; }))), "version");
+  assert.equal(code(() => decodeLadder(edit((b) => { b[4] = 1; }))), "version", "a version 1 ladder holds proofs the program no longer takes");
+  assert.equal(PROOF_BYTES, 48 + 96 + 48);
   assert.equal(code(() => decodeLadder(edit((b) => { b[5] = LADDER_KIND_EPOCH; }))), "kind", "phase 2 ladders are refused by v1");
   assert.equal(code(() => decodeLadder(edit((b) => { b[6] = 9; }))), "cluster");
   assert.equal(code(() => decodeLadder(edit((b) => { b[7] = 1; }))), "reserved");

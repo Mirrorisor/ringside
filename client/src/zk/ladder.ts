@@ -11,10 +11,11 @@ import { rangeAround, rangeOnGrid } from "./math.js";
 import type { ProofBytes } from "./program.js";
 
 export const LADDER_MAGIC = "RSWL";
-export const LADDER_VERSION = 1;
+/** 2: BLS12-381 proofs (192 bytes each). Version 1 held 256-byte proofs the program no longer takes. */
+export const LADDER_VERSION = 2;
 /** Phase 1: proofs bind the account's own `seq` (`refresh_delegated`, no program change). */
 export const LADDER_KIND_SEQ = 0;
-/** Phase 2 (reserved): proofs bind a ladder epoch (`refresh_ladder`). Version 1 decoders refuse it. */
+/** Phase 2 (reserved): proofs bind a ladder epoch (`refresh_ladder`). This version refuses it. */
 export const LADDER_KIND_EPOCH = 1;
 
 export type LadderCluster = "devnet" | "mainnet" | "localnet";
@@ -28,8 +29,9 @@ export type BandBps = (typeof BAND_BUCKETS_BPS)[number];
 export const DEFAULT_DEPTH = 10;
 export const MAX_DEPTH = 20;
 export const MAX_RANGES = 64;
-/** a (64) || b (128) || c (64), the encoding `encodeProof` makes and the program verifies. */
-export const PROOF_BYTES = 256;
+/** a (48) || b (96) || c (48): the compressed BLS12-381 points `encodeProof` makes and the program verifies. */
+const A_BYTES = 48, B_BYTES = 96, C_BYTES = 48;
+export const PROOF_BYTES = A_BYTES + B_BYTES + C_BYTES;
 export const HEADER_BYTES = 272;
 export const MAX_LADDER_BYTES = HEADER_BYTES + MAX_DEPTH * MAX_RANGES * PROOF_BYTES;
 
@@ -187,7 +189,7 @@ export function encodeLadder(l: Ladder): Uint8Array {
   putUint(view, 256, l.fmax, 16);
   let o = HEADER_BYTES;
   for (const row of l.proofs) for (const p of row) {
-    out.set(p.a, o); out.set(p.b, o + 64); out.set(p.c, o + 192);
+    out.set(p.a, o); out.set(p.b, o + A_BYTES); out.set(p.c, o + A_BYTES + B_BYTES);
     o += PROOF_BYTES;
   }
   return out;
@@ -233,7 +235,7 @@ export function decodeLadder(bytes: Uint8Array): Ladder {
   for (let s = 0; s < depth; s++) {
     const row: ProofBytes[] = [];
     for (let r = 0; r < rangeCount; r++) {
-      row.push({ a: bytes.slice(o, o + 64), b: bytes.slice(o + 64, o + 192), c: bytes.slice(o + 192, o + 256) });
+      row.push({ a: bytes.slice(o, o + A_BYTES), b: bytes.slice(o + A_BYTES, o + A_BYTES + B_BYTES), c: bytes.slice(o + A_BYTES + B_BYTES, o + PROOF_BYTES) });
       o += PROOF_BYTES;
     }
     l.proofs.push(row);
@@ -258,7 +260,7 @@ function checkLadder(l: Ladder): number {
   if (ranges === 0) fail("grid", `the grid would need more than ${MAX_RANGES} ranges`);
   if (l.proofs.length !== l.depth || l.proofs.some((row) => row.length !== ranges)) fail("proofs", "proofs must be depth x ranges");
   for (const row of l.proofs) for (const p of row) {
-    if (p.a.length !== 64 || p.b.length !== 128 || p.c.length !== 64) fail("proof", "a proof must be 64 + 128 + 64 bytes");
+    if (p.a.length !== A_BYTES || p.b.length !== B_BYTES || p.c.length !== C_BYTES) fail("proof", "a proof must be 48 + 96 + 48 bytes");
   }
   return ranges;
 }

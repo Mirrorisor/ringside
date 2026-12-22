@@ -29,6 +29,7 @@ import { Monitor } from "../monitor.js";
 import { loadKeeperKeypair } from "./keeper.js";
 import type { LadderCluster } from "./ladder.js";
 import { zkProgram } from "./program.js";
+import { proofOfIdl } from "./proofid.js";
 import { saveApiState, trustedProxyFromEnv, watchtowerHandler } from "./watchtower-api.js";
 import { ApiStateFile } from "./watchtower-state.js";
 import { authorityClash, readWatched, refreshSender, uploadChain } from "./watchtower-chain.js";
@@ -91,6 +92,8 @@ async function main() {
   const signer = signers[0];
   const pool = signers.length > 1 ? new KeyPool(signers.map((k) => k.publicKey), maxPerKey) : undefined;
   const idl = JSON.parse(readFileSync(f.idl ?? resolve(here, "../../../target/idl/ringside_zk_perps.json"), "utf8"));
+  const proof = proofOfIdl(idl);
+  if (!proof) throw new Error("this IDL does not say which proofs the program accepts; use the current target/idl file");
   const vkey = JSON.parse(readFileSync(process.env.ZK_WATCHTOWER_VKEY?.trim() || resolve(here, "../../zk/refresh_vkey.json"), "utf8"));
   const conn = new Connection(rpc, "confirmed");
   const program = zkProgram(new AnchorProvider(conn, new Wallet(signer), { commitment: "confirmed" }), programId, idl);
@@ -103,7 +106,7 @@ async function main() {
   monitor.serve(healthPort, Math.max(60_000, interval * 6_000));
   const proxy = await trustedProxyFromEnv(process.env.ZK_WATCHTOWER_TRUSTED_PROXY, 60_000, log); // Caddy only; unset = socket address only
   apiDeps = {
-    config: { cluster, programId, watchtower: signer.publicKey, pool, maxPerOwner, maxTotal, operatorToken: process.env.ZK_WATCHTOWER_OPERATOR_TOKEN?.trim() || undefined },
+    config: { cluster, programId, proof, watchtower: signer.publicKey, pool, maxPerOwner, maxTotal, operatorToken: process.env.ZK_WATCHTOWER_OPERATOR_TOKEN?.trim() || undefined },
     trustProxy: proxy.trust, warn: log,
     store, refreshLog, chain: uploadChain(conn, program), verify: refreshVerifier(vkey), now: () => Math.floor(Date.now() / 1000),
     // Read marks and rate limits survive a restart (api-state.json in the data folder).
@@ -122,7 +125,7 @@ async function main() {
   for (;;) {
     try {
       const r = await runWatchPass({
-        store, watchtower: signer.publicKey, pool, refreshLog, backoff, notify, log, maxSends,
+        store, watchtower: signer.publicKey, proof, pool, refreshLog, backoff, notify, log, maxSends,
         read: async (wanted) => {
           const read = await readWatched(conn, program, wanted);
           const clash = signers.flatMap((k) => authorityClash(read.states.values(), k.publicKey));

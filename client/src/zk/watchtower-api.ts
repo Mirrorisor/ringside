@@ -24,6 +24,7 @@ import {
 import { uploadAfterDelete, type LadderStore, type StoredLadder } from "./watchtower-store.js";
 import type { ApiStateStore, SavedState } from "./watchtower-state.js";
 import type { KeyPool } from "./watchtower-keys.js";
+import { proofOutdated, type ProofId } from "./proofid.js";
 import { MAX_LOG_PAGE, type RefreshLog } from "./watchtower-log.js";
 import type { RefreshVerifier } from "./watchtower-verify.js";
 import { fmaxFor, indexInSlack, projectedIndex, refreshFmax, type WatchAccount, type WatchEntry, type WatchMarket } from "./watchtower.js";
@@ -51,6 +52,11 @@ export interface ApiConfig {
   cluster: LadderCluster;
   programId: PublicKey;
   watchtower: PublicKey;
+  /**
+   * The proof version and key fingerprint the program accepts (`proofOfIdl`): a position opened under others is refused as "outdated"
+   * before any proof check or payment. The service will not start without it.
+   */
+  proof: ProofId | undefined;
   /** Several signing keys with a cap each (attack review). Without it, `watchtower` is the only key. */
   pool?: KeyPool;
   /** Positions one owner may have covered at once (decision: 20 on devnet). */
@@ -535,6 +541,8 @@ async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, issued: 
   if (!a) return refuse(409, "account");
   if (a.status !== "Open") return refuse(409, "closed");
   if (!a.owner.equals(l.owner) || !a.market.equals(l.market)) return refuse(409, "owner");
+  // Nothing can ever refresh it: said before any proof is checked or any credit spent.
+  if (proofOutdated(a, cfg.proof)) return refuse(409, "outdated");
   if (!sameBytes(a.commitment, l.commitment)) return refuse(409, "commitment");
   if (a.paramsVersion !== l.paramsVersion) return refuse(409, "params");
   if (!s.entry || !s.entry.refresher.equals(l.watchtower) || !sameBytes(s.entry.commitment, a.commitment)) return refuse(409, "entry");

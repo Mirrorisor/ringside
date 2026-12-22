@@ -7,6 +7,7 @@
  */
 import type { PublicKey } from "@solana/web3.js";
 import type { Condition } from "../monitor.js";
+import type { ProofId } from "./proofid.js";
 import type { LadderStore } from "./watchtower-store.js";
 import type { RefreshLog } from "./watchtower-log.js";
 import type { WatchedState } from "./watchtower-chain.js";
@@ -23,6 +24,8 @@ export interface TraderNotice {
 export interface ServiceDeps {
   store: LadderStore;
   watchtower: PublicKey;
+  /** The proof version and key fingerprint the program accepts (`proofOfIdl`). */
+  proof: ProofId | undefined;
   backoff: RefreshBackoff;
   read: (wanted: { account: PublicKey; market: PublicKey }[]) => Promise<{ slot: number; now: number; states: Map<string, WatchedState> }>;
   /** Builds, signs (with `a.refresher`) and confirms one `refresh_delegated`. Returns the transaction signature; throws on failure. */
@@ -45,6 +48,8 @@ export interface PassResult {
   dropped: number;
   /** Accounts whose ladder was dropped because the position was forfeited: each one is a missed job. */
   forfeited: PublicKey[];
+  /** Accounts whose ladder was dropped because they were opened under other proofs than this build's. */
+  outdated: PublicKey[];
   /** Markets whose ladders were all dropped for an Fmax change (the max rate was lowered). */
   fmaxChanged: PublicKey[];
   /** Refreshes due but not sent this pass because of `maxSends`. */
@@ -61,7 +66,7 @@ export const DEFAULT_MAX_SENDS = 20;
 export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<PassResult> {
   const log = d.log ?? (() => {});
   const stored = d.store.all();
-  const res: PassResult = { now: 0, covered: stored.length, refreshed: 0, failed: 0, dropped: 0, forfeited: [], fmaxChanged: [], deferred: 0 };
+  const res: PassResult = { now: 0, covered: stored.length, refreshed: 0, failed: 0, dropped: 0, forfeited: [], outdated: [], fmaxChanged: [], deferred: 0 };
   const live = new Set(stored.map((s) => s.hash));
   for (const k of told) if (!live.has(k.split(":")[0])) told.delete(k);
   if (!stored.length) return res;
@@ -81,7 +86,7 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
   };
 
   const max = d.maxSends ?? DEFAULT_MAX_SENDS;
-  for (const a of planWatch({ watchtower: d.watchtower, pool: d.pool, now, watched, blocked: d.backoff.blocked })) {
+  for (const a of planWatch({ watchtower: d.watchtower, pool: d.pool, proof: d.proof, now, watched, blocked: d.backoff.blocked })) {
     const st = states.get(a.account.toBase58()) ?? { entry: null };
     if (a.kind === "refresh") {
       if (res.refreshed + res.failed >= max) { res.deferred++; continue; }
@@ -106,6 +111,7 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
       res.dropped++;
       const forfeited = a.reason === "closed" && st.account?.status === "Forfeited";
       if (forfeited) res.forfeited.push(a.account);
+      if (a.reason === "outdated") res.outdated.push(a.account);
       if (a.reason === "fmax" && st.market && !res.fmaxChanged.some((m) => m.equals(st.market!.address))) res.fmaxChanged.push(st.market.address);
       log(`dropped ${short(a.account)}: ${forfeited ? "forfeited" : a.reason}`);
       if (gone?.hash === a.hash) d.refreshLog?.add("drop", a.account, gone.ladder.watchtower, { reason: forfeited ? "forfeited" : a.reason });
@@ -129,6 +135,8 @@ export function operatorConditions(
 ): Condition[] {
   for (const a of r.forfeited) o.events.set(`forfeit:${a.toBase58()}`, { at: o.nowMs, message: `watched position ${short(a)} was forfeited: a missed refresh` });
   for (const m of r.fmaxChanged) o.events.set(`fmax:${m.toBase58()}`, { at: o.nowMs, message: `market ${short(m)}: max rate changed, its ladders were dropped; check traders were alerted` });
+  // Expected once after a program upgrade; otherwise this build's IDL is older than the program and drops positions it should cover.
+  for (const a of r.outdated) o.events.set(`outdated:${a.toBase58()}`, { at: o.nowMs, message: `position ${short(a)} was opened under other proofs than this build's and was dropped: if the program was not just upgraded, rebuild the watchtower` });
   const out: Condition[] = [];
   for (const [key, e] of o.events) {
     const active = o.nowMs - e.at < EVENT_ALERT_MS;
