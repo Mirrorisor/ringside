@@ -1,12 +1,15 @@
 // Indexer: Helius webhook ingest, sqlite store, wallet stats, token flags, read API.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { normalizeTransaction as normTx, parseSwap, parseTransaction, parseNormalizedTransaction, needsSignerLookup, inferPumpLaunch, ringsideLaunchParser, RINGSIDE_LAUNCH_PROGRAM } from "../dist/indexer/helius.js";
 import { SqliteStore, WASH_MIN_FUNDING_LAMPORTS } from "../dist/indexer/store.js";
 import { SignerQueue, RpcSignerPort } from "../dist/indexer/signers.js";
 import { DEAD_PRICE_DROP, SERIAL_RUGGER_MIN_LAUNCHES, SERIAL_RUGGER_MIN_DEAD_RATE, DEAD_WINDOW_SECONDS } from "../dist/indexer/creators.js";
-import { walletStats } from "../dist/indexer/stats.js";
+import { walletStats, windowStats } from "../dist/indexer/stats.js";
 import { bundles, holderBalances, insiders, snipers, topHolderConcentration, SNIPER_MAX_SLOTS, BUNDLE_MIN_WALLETS, INSIDER_MIN_FUNDING_LAMPORTS, TOP_HOLDERS } from "../dist/indexer/flags.js";
 import { createIndexerServer, secretMatches, MAX_FEED_LIMIT, LEADERBOARD_MIN_TRADES, LEADERBOARD_MIN_VOLUME_SOL, RateLimiter, clientKey } from "../dist/indexer/server.js";
 
@@ -375,10 +378,6 @@ test("M4/M5: leaderboard over 60k trades / 12k wallets is ranked in SQL from inc
 });
 
 test("M5: aggregates are exact when trades arrive out of order, and rebuild on upgrade", async () => {
-  const { mkdtempSync, rmSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { DatabaseSync } = await import("node:sqlite");
   const dir = mkdtempSync(join(tmpdir(), "idx-"));
   const path = join(dir, "i.db");
   try {
@@ -1145,6 +1144,7 @@ const OPEN = {
   slot: RS.slot + 40,
   keeper: "FNfcdQpedmKNsSaXZpdYNDCFwTqCWUYHnRXCwoGJA8DY",
   claims: { sniper: 177_777_777_777_777, bundler: 118_518_518_518_518, dev: 23_703_703_703_703 },
+  refunds: { sniper: 30_761_279, bundler: 20_507_519, dev: 4_101_503 },
 };
 
 test("Ringside opening batch: a windowed create is a launch with its window; the dev buy is a deposit", () => {
@@ -1195,8 +1195,9 @@ test("Ringside opening batch: claims are the tokens each depositor got, to the d
   assert.deepEqual(Object.keys(by).sort(), [RS.creator, RS.sniper, RS.bundler].sort(), "the keeper that sent the claims is nobody's buyer");
   for (const [wallet, raw] of [[RS.sniper, OPEN.claims.sniper], [RS.bundler, OPEN.claims.bundler], [RS.creator, OPEN.claims.dev]]) {
     const t = by[wallet];
-    assert.deepEqual([t.mint, t.side, t.quoteAmount, t.kind, t.exact, t.source], [OPEN.mint, "buy", 0, "batch", true, RINGSIDE_LAUNCH_BATCH_SOURCE], wallet);
+    assert.deepEqual([t.mint, t.side, t.kind, t.exact, t.source], [OPEN.mint, "buy", "batch", true, RINGSIDE_LAUNCH_BATCH_SOURCE], wallet);
     close(t.tokenAmount, tokens(raw), wallet);
+    close(t.quoteAmount, -lamports(OPEN.refunds[wallet === RS.sniper ? "sniper" : wallet === RS.bundler ? "bundler" : "dev"]), "the refund comes off the cost");
   }
   // The tokens come from the claim's own transfer, not from a summary that could be another's.
   // Without the transfer summaries (which carry the mint) the mint comes from the balance changes.
@@ -1235,7 +1236,7 @@ test("Ringside sell beside a claim on the same curve: the claim's refund leaves 
   }
 });
 
-test("Ringside opening batch: cost basis is the deposit, prices skip the batch, flags look at the market only", async () => {
+test("Ringside opening batch: cost basis is the deposit less the refund, prices skip the batch, flags look at the market only", async () => {
   const s = await startServer();
   try {
     assert.equal((await s.post(rsFixture("opening"))).status, 200);
@@ -1244,14 +1245,15 @@ test("Ringside opening batch: cost basis is the deposit, prices skip the batch, 
     const trades = s.store.mintTrades(OPEN.mint);
     assert.equal(trades.length, 7, "3 deposits, 3 claims, 1 market buy");
 
-    // The sniper: deposit 0.15 SOL, then the claim. Cost basis is the gross deposit (the refund is not
-    // in either trade), so the average cost is on or above the batch price, never below.
+    // The sniper: deposit 0.15 SOL, then the claim, which takes the refund back off the cost.
     const w = await s.get(`/wallet/${RS.sniper}`);
     assert.equal(w.status, 200);
     const [pos] = w.body.openPositions;
     assert.equal(pos.mint, OPEN.mint);
     close(pos.tokenAmount, tokens(OPEN.claims.sniper));
-    close(pos.costBasis, 0.15);
+    const paid = 0.15 - lamports(OPEN.refunds.sniper);
+    close(pos.costBasis, paid);
+    for (const w_ of Object.values(w.body.windows)) if (w_.trades === 2) close(w_.volume.SOL, paid);
 
     // Three wallets put SOL into the batch in the creation slot, and the first buyers got the batch
     // price: neither is a bundle or a snipe. The market opens at the cross, so the first market buy
@@ -1284,10 +1286,6 @@ test("Ringside opening batch: a claim's zero SOL never sets a price", () => {
 });
 
 test("Ringside opening batch: a launches table from an older indexer gains window_slots", async () => {
-  const { mkdtempSync, rmSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { DatabaseSync } = await import("node:sqlite");
   const dir = mkdtempSync(join(tmpdir(), "rs-launches-"));
   const path = join(dir, "old.db");
   try {
@@ -1304,5 +1302,118 @@ test("Ringside opening batch: a launches table from an older indexer gains windo
     store.ingestMany([parseTransaction(rsFixture("opening")[0])]);
     assert.equal(store.launch(OPEN.mint).windowSlots, OPEN.windowSlots);
     store.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- the refund of an opening claim, and batch rows apart from curve trades -------------------------
+const claimsOf = (t) => Object.fromEntries(t.trades.filter((x) => x.kind === "batch").map((x) => [x.wallet, x]));
+const acctChange = (tx, account, d) => { const a = tx.accountData.find((x) => x.account === account); if (a) a.nativeBalanceChange += d; else tx.accountData.push({ account, nativeBalanceChange: d, tokenBalanceChanges: [] }); };
+const systemTransfer = (from, to, amount) => {
+  const d = Buffer.alloc(12); d.writeUInt32LE(2, 0); d.writeBigUInt64LE(BigInt(amount), 4);
+  return { programId: "11111111111111111111111111111111", accounts: [from, to], data: b58(d), innerInstructions: [] };
+};
+
+test("Opening claim refund: what else moved the buyer's SOL is taken out of the balance change", () => {
+  const base = rsFixture("opening")[3];
+  // The buyer sends the claim themselves (pays the fee) and funds an account in the same transaction.
+  const self = structuredClone(base);
+  self.feePayer = RS.sniper;
+  acctChange(self, RS.sniper, -self.fee - 2_039_280);
+  acctChange(self, OPEN.keeper, self.fee);
+  self.instructions.unshift(systemTransfer(RS.sniper, RS.whale, 2_039_280));
+  close(claimsOf(parseTransaction(self))[RS.sniper].quoteAmount, -lamports(OPEN.refunds.sniper), "fee and rent are not the refund");
+  // Someone sends the buyer SOL beside the claim.
+  const gift = structuredClone(base);
+  gift.instructions.push(systemTransfer(RS.whale, RS.sniper, 5_000_000));
+  acctChange(gift, RS.sniper, 5_000_000);
+  close(claimsOf(parseTransaction(gift))[RS.sniper].quoteAmount, -lamports(OPEN.refunds.sniper), "a transfer in is not the refund");
+});
+
+test("Opening claim refund: when it cannot be told apart, the cost stays gross and the claim is not exact", () => {
+  const base = rsFixture("opening")[3];
+  const other = structuredClone(base);
+  other.instructions.push({ programId: RS.whale, accounts: [RS.sniper], data: "", innerInstructions: [] });
+  const t = claimsOf(parseTransaction(other))[RS.sniper];
+  assert.deepEqual([Math.abs(t.quoteAmount), t.exact], [0, false], "a program that can move lamports unseen");
+  const none = structuredClone(base);
+  none.accountData = none.accountData.filter((a) => a.account !== RS.sniper);
+  const u = claimsOf(parseTransaction(none))[RS.sniper];
+  assert.deepEqual([Math.abs(u.quoteAmount), u.exact], [0, false], "no balance change to read");
+  const big = structuredClone(base);
+  acctChange(big, RS.sniper, 10_000_000_000);
+  const v = claimsOf(parseTransaction(big))[RS.sniper];
+  assert.deepEqual([Math.abs(v.quoteAmount), v.exact], [0, false], "more than the curve paid out");
+});
+
+test("Opening claim refund: stats, windows and leaderboard count what was paid, in either arrival order", () => {
+  const raw = rsFixture("opening").map((t) => parseTransaction(t));
+  const paid = 0.15 - lamports(OPEN.refunds.sniper);
+  const lb = (s) => s.leaderboard({ sinceTimestamp: 0, by: "volume", limit: 10, minVolumeSol: 0, minTrades: 1 }).find((r) => r.wallet === RS.sniper);
+  for (const order of [[1, 3], [3, 1]]) {
+    const store = new SqliteStore(":memory:");
+    try {
+      for (const i of order) store.ingest(raw[i]);
+      close(lb(store).volume.SOL, paid);
+      close(walletStats(RS.sniper, store.walletTrades(RS.sniper), raw[3].timestamp).openPositions[0].costBasis, paid);
+      store.rebuildAggregates();
+      close(lb(store).volume.SOL, paid);
+    } finally { store.close(); }
+  }
+  // A window holding the claim but not the deposit never shows a negative volume.
+  const since = raw[3].timestamp;
+  assert.equal(windowStats(raw[3].trades.filter((t) => t.wallet === RS.sniper), [], since).volume.SOL, 0);
+  const store = new SqliteStore(":memory:");
+  try {
+    store.ingest(raw[3]);
+    assert.equal(lb(store).volume.SOL, 0);
+    assert.equal(walletStats(RS.sniper, store.walletTrades(RS.sniper), since).openPositions[0].costBasis, 0, "no deposit indexed: cost 0, not below");
+  } finally { store.close(); }
+});
+
+/** A claim and a sell of what it delivered, in one transaction. */
+function claimAndSell() {
+  const sell = parseTransaction(rsFixture("sell")[0]).trades[0];
+  return { sell, batch: { ...sell, side: "buy", tokenAmount: sell.tokenAmount * 2, quoteAmount: -0.01, source: RINGSIDE_LAUNCH_BATCH_SOURCE, kind: "batch" } };
+}
+
+test("Opening claim beside a sell: two rows, the claim applied first", () => {
+  const tx = structuredClone(rsFixture("sell")[0]);
+  const curve = "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj";
+  const claim = structuredClone(rsFixture("opening")[3].instructions.find((i) => decodeRingsideLaunchInstruction(i.data)?.ix.kind === "claim_open" && i.accounts[4] === RS.sniper));
+  const [sell] = parseTransaction(tx).trades;
+  claim.accounts[2] = curve;
+  claim.innerInstructions[0].accounts = claim.innerInstructions[0].accounts.slice();
+  tx.instructions.unshift(claim);
+  const [vault, ata] = [claim.accounts[5], claim.accounts[6]];
+  tx.tokenTransfers.push({ fromTokenAccount: vault, toTokenAccount: ata, mint: sell.mint, tokenAmount: 1000 });
+  const rows = parseTransaction(tx).trades.filter((t) => t.wallet === RS.sniper);
+  assert.deepEqual(rows.map((t) => [t.side, t.source]), [["buy", RINGSIDE_LAUNCH_BATCH_SOURCE], ["sell", RINGSIDE_LAUNCH_SOURCE]]);
+});
+
+test("Opening claim beside a sell: the store keeps both, and a database keyed the old way is upgraded", async () => {
+  const { sell, batch } = claimAndSell();
+  const dir = mkdtempSync(join(tmpdir(), "ringside-idx-"));
+  const path = join(dir, "i.db");
+  try {
+    new SqliteStore(path).close();
+    const old = new DatabaseSync(path);
+    old.exec(`DROP TABLE trades; CREATE TABLE trades (signature TEXT NOT NULL, wallet TEXT NOT NULL, mint TEXT NOT NULL, side TEXT NOT NULL CHECK (side IN ('buy','sell')),
+      token_amount REAL NOT NULL, quote TEXT NOT NULL CHECK (quote IN ('SOL','USDC')), quote_amount REAL NOT NULL, slot INTEGER NOT NULL, timestamp INTEGER NOT NULL,
+      source TEXT NOT NULL, PRIMARY KEY (signature, wallet, mint))`);
+    old.prepare("INSERT INTO trades VALUES (?, ?, ?, 'buy', 5, 'SOL', 1, 1, 1, 'x')").run("old", batch.wallet, batch.mint);
+    old.close();
+    const store = new SqliteStore(path);
+    try {
+      assert.equal(store.walletTrades(batch.wallet).length, 1, "the old row survives");
+      assert.equal(store.addTrades([batch, sell]), 2);
+      assert.equal(store.walletTrades(batch.wallet).length, 3);
+      assert.deepEqual(store.walletTrades(batch.wallet).filter((t) => t.signature === sell.signature).map((t) => t.side), ["buy", "sell"]);
+      assert.equal(store.addTrades([batch, sell]), 0, "still idempotent");
+      const [pos] = walletStats(batch.wallet, [sell, batch], sell.timestamp).openPositions;
+      close(pos.tokenAmount, sell.tokenAmount, "the claim is applied before the sell whatever the input order");
+    } finally { store.close(); }
+    const again = new SqliteStore(path);
+    assert.equal(again.walletTrades(batch.wallet).length, 3);
+    again.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

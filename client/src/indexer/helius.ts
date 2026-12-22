@@ -17,7 +17,7 @@
  * below, including the trader attribution rules, is shared.
  */
 import { programIdsFromEnv } from "../programids.js";
-import { LAMPORTS_PER_SOL, SOL_MINT, USDC_MINT } from "./types.js";
+import { LAMPORTS_PER_SOL, RINGSIDE_LAUNCH_BATCH_SOURCE, SOL_MINT, USDC_MINT } from "./types.js";
 import type { Graduation, HeliusEnhancedTransaction, HeliusInstruction, HeliusParsedEvent, HeliusParsedInstruction, HeliusSwapEvent, Launch, LaunchTradeKind, ParsedTx, Quote, SolTransfer, Trade } from "./types.js";
 
 export const RINGSIDE_LAUNCH_PROGRAM = programIdsFromEnv().launch;
@@ -85,11 +85,11 @@ export interface ProgramParser {
  *  - `deposit_open` and `deposit_open_limit` (and a windowed `create_token`'s dev buy, which is booked
  *    as a deposit): a buy
  *    with the SOL and no tokens yet, `kind: "deposit"`. SOL is EXACT: the argument is moved in full.
- *  - `claim_open` / `claim_open_dev`: a buy with the tokens and no SOL, `kind: "batch"`, attributed to
- *    the depositor (or the creator) whoever sent it. Tokens are EXACT, from the token transfer out of
- *    the curve vault. The refund the claim pays back is not subtracted (it moves by a direct lamport
- *    edit, and the deposit it belongs to is not in the claim's transaction), so a batch buyer's cost
- *    basis is its gross deposit: on or above the true cost, never below.
+ *  - `claim_open` / `claim_open_dev`: a buy with the tokens, `kind: "batch"`, attributed to the
+ *    depositor (or the creator) whoever sent it. Tokens are EXACT, from the token transfer out of the
+ *    curve vault. Its SOL is NEGATIVE: the refund the claim paid back (`claimRefund`), so the deposit
+ *    and the claim together cost what was really spent. When the refund cannot be told apart from
+ *    other movements the SOL is 0 and the trade is not exact: the cost stays the gross deposit.
  *  - `cross_open` moves no tokens to anyone and decodes to nothing.
  *
  * The trades table keys on (signature, wallet, mint), so one wallet's trades of one mint in one
@@ -98,8 +98,7 @@ export interface ProgramParser {
  * skipped, and a transaction with nothing decoded returns null.
  */
 export const RINGSIDE_LAUNCH_SOURCE = "RINGSIDE_LAUNCH";
-/** `source` of opening-batch deposits and claims: risk flags leave them out of snipes and bundles. */
-export const RINGSIDE_LAUNCH_BATCH_SOURCE = "RINGSIDE_LAUNCH_BATCH";
+export { RINGSIDE_LAUNCH_BATCH_SOURCE };
 /** `DECIMALS` in programs/ringside_launch/src/lib.rs: every Ringside launch mint has 6. */
 export const RINGSIDE_TOKEN_DECIMALS = 6;
 
@@ -422,7 +421,45 @@ function curveSellPayout(tx: HeliusEnhancedTransaction, wallet: string, curve: s
   return Number.isSafeInteger(n) ? n : undefined;
 }
 
-/** One decoded trade before per-wallet merging; signed: tokens > 0 on a buy, sol < 0 on a buy. */
+const MEMO_PROGRAM = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+const COMPUTE_BUDGET_PROGRAM = "ComputeBudget111111111111111111111111111111";
+const ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+
+/**
+ * The SOL a claim paid back to its depositor, in lamports. The program moves it by a direct lamport
+ * edit, so it is read from the depositor's balance change, less the closed deposit account's rent
+ * and every other movement this decoder can see (the fee, system transfers and account funding).
+ * Undefined unless that accounts for all of it: the wallet is named by no other launch instruction,
+ * no program outside a short list runs, and the result is something the curve can have paid.
+ */
+function claimRefund(tx: HeliusEnhancedTransaction, programId: string, enc: DataEncoding, sites: readonly { site: LaunchSite }[],
+  claim: { wallet: string; curve: string; deposit?: string; recipients: readonly (string | undefined)[] }): number | undefined {
+  const { wallet, curve, deposit } = claim;
+  if (sites.filter((s) => Array.isArray(s.site.ix.accounts) && s.site.ix.accounts.includes(wallet)).length !== 1) return undefined;
+  if (wallet === curve || claim.recipients.includes(wallet)) return undefined;
+  const allowed = new Set([programId, SYSTEM_PROGRAM, COMPUTE_BUDGET_PROGRAM, ASSOCIATED_TOKEN_PROGRAM, MEMO_PROGRAM]);
+  if (!(tx.instructions ?? []).every((ix) => isIx(ix) && allowed.has(ix.programId as string))) return undefined;
+  const change = (account: string) => {
+    const n = (tx.accountData ?? []).find((a) => a && a.account === account)?.nativeBalanceChange;
+    return typeof n === "number" ? n : undefined;
+  };
+  const own = change(wallet), paidOut = change(curve), closed = deposit === undefined ? 0 : change(deposit);
+  if (own === undefined || paidOut === undefined || closed === undefined || closed > 0) return undefined;
+  let n = own + closed;
+  if (typeof tx.feePayer !== "string") return undefined;
+  if (tx.feePayer === wallet) {
+    if (typeof tx.fee !== "number") return undefined;
+    n += tx.fee;
+  }
+  for (const ix of allInstructions(tx)) {
+    const m = systemMove(ix, enc);
+    if (m) n += (m.from === wallet ? Number(m.lamports) : 0) - (m.to === wallet ? Number(m.lamports) : 0);
+    else if (ix.programId === SYSTEM_PROGRAM && Array.isArray(ix.accounts) && ix.accounts.includes(wallet)) return undefined;
+  }
+  return Number.isSafeInteger(n) && n >= 0 && n <= -paidOut ? n : undefined;
+}
+
+/** One decoded trade before per-wallet merging; signed: tokens > 0 on a buy, sol < 0 on a buy (a claim's refund is sol > 0). */
 interface LaunchFill { wallet: string; mint: string; kind: LaunchTradeKind; tokens: number; sol: number; exact: boolean }
 
 /**
@@ -449,18 +486,15 @@ function claimedTokens(tx: HeliusEnhancedTransaction, site: LaunchSite, enc: Dat
 }
 
 /**
- * Opening-batch trades. A deposit (SOL, no tokens) and a claim (tokens, no SOL) cannot be netted
- * into one trade like the rest, so each (wallet, mint) of them becomes its own trade, summed. If the
- * same wallet also traded the mint on the curve in this transaction (a claim and a sell together),
- * the trades table holds one row per (signature, wallet, mint), so the batch part folds into that
- * trade instead.
+ * Opening-batch trades. A deposit (SOL, no tokens) and a claim (tokens, and a refund of unspent SOL
+ * as a negative cost) cannot be netted into one trade like the rest, so each (wallet, mint) of them
+ * becomes its own trade, summed. It stays apart from a curve trade of the same wallet and mint in the
+ * same transaction: the trades table tells them apart by `source`.
  */
-function batchTrades(batch: LaunchFill[], fills: LaunchFill[], base: { signature: string; slot: number; timestamp: number }): Trade[] {
-  const open = new Set(fills.map((f) => `${f.wallet}|${f.mint}`));
+function batchTrades(batch: LaunchFill[], base: { signature: string; slot: number; timestamp: number }): Trade[] {
   const groups = new Map<string, LaunchFill[]>();
   for (const f of batch) {
     const k = `${f.wallet}|${f.mint}`;
-    if (open.has(k)) { fills.push(f); continue; }
     const g = groups.get(k);
     if (g) g.push(f);
     else groups.set(k, [f]);
@@ -479,7 +513,7 @@ function batchTrades(batch: LaunchFill[], fills: LaunchFill[], base: { signature
   return out;
 }
 
-/** Merges fills per (wallet, mint), the trades table's key within a transaction. */
+/** Merges curve fills per (wallet, mint): one row of them in the trades table per transaction. */
 function mergeFills(fills: LaunchFill[], base: { signature: string; slot: number; timestamp: number }): Trade[] {
   const groups = new Map<string, LaunchFill[]>();
   for (const f of fills) {
@@ -608,12 +642,18 @@ export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: st
       const vault = dev ? accountOf(site.ix, "claim_open_dev", "curve_token_vault") : accountOf(site.ix, "claim_open", "curve_token_vault");
       const to = dev ? accountOf(site.ix, "claim_open_dev", "dev_lock_vault") : accountOf(site.ix, "claim_open", "buyer_token_account");
       const got = wallet && vault && to ? claimedTokens(tx, site, enc, vault, to) : undefined;
-      if (wallet && got) batch.push({ wallet, mint: got.mint, kind: "batch", tokens: got.tokens, sol: 0, exact: true });
+      const curve = dev ? accountOf(site.ix, "claim_open_dev", "curve") : accountOf(site.ix, "claim_open", "curve");
+      if (!wallet || !got || !curve) continue;
+      const recipients = dev
+        ? [accountOf(site.ix, "claim_open_dev", "fee_recipient"), accountOf(site.ix, "claim_open_dev", "insurance_recipient")]
+        : [accountOf(site.ix, "claim_open", "fee_recipient"), accountOf(site.ix, "claim_open", "insurance_recipient")];
+      const deposit = dev ? undefined : accountOf(site.ix, "claim_open", "deposit");
+      const refund = dev || deposit ? claimRefund(tx, programId, enc, sites, { wallet, curve, deposit, recipients }) : undefined;
+      batch.push({ wallet, mint: got.mint, kind: "batch", tokens: got.tokens, sol: lamportsToSol(refund ?? 0), exact: refund !== undefined });
     }
   }
-  // batchTrades first: it moves batch parts that share a key with a curve fill into `fills`.
-  const batchOnly = batchTrades(batch, fills, base);
-  return { trades: [...mergeFills(fills, base), ...batchOnly], launches, graduations };
+  // Batch rows first: a claim is applied before a sell of what it delivered in the same transaction.
+  return { trades: [...batchTrades(batch, base), ...mergeFills(fills, base)], launches, graduations };
 }
 
 /**

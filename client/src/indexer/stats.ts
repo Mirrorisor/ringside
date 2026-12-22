@@ -11,6 +11,7 @@
  * Win rate is per token: of the (mint, quote) positions with any realised
  * PnL in the window, the share whose realised PnL in the window is > 0.
  */
+import { RINGSIDE_LAUNCH_BATCH_SOURCE } from "./types.js";
 import type { Quote, Trade } from "./types.js";
 
 export const WINDOWS = { "24h": 86_400, "7d": 604_800, "30d": 2_592_000 } as const;
@@ -40,7 +41,8 @@ export function applyTrade(p: PositionState, t: Pick<Trade, "side" | "tokenAmoun
   if (!isPositionTrade(t)) return null;
   if (t.side === "buy") {
     p.tokenAmount += t.tokenAmount;
-    p.costBasis += t.quoteAmount;
+    // A claim's refund is a negative cost. Without its deposit indexed the cost stops at zero.
+    p.costBasis = Math.max(0, p.costBasis + t.quoteAmount);
     return null;
   }
   const sold = Math.min(t.tokenAmount, p.tokenAmount);
@@ -55,19 +57,23 @@ export function applyTrade(p: PositionState, t: Pick<Trade, "side" | "tokenAmoun
 
 /**
  * Whether a trade moves a position. Normally that needs tokens; an opening-batch deposit is the
- * exception, a buy with SOL and no tokens yet (they arrive with its claim, a buy with tokens and no
- * SOL), so it adds cost only. The claim's refund of unspent SOL is not in either trade, so a batch
- * buyer's cost basis is its gross deposit: never below what it really paid.
+ * exception, a buy with SOL and no tokens yet (they arrive with its claim, a buy with tokens and the
+ * refund of unspent SOL as a negative amount), so it adds cost only.
  */
 export function isPositionTrade(t: Pick<Trade, "side" | "tokenAmount" | "quoteAmount">): boolean {
-  if (!(t.tokenAmount >= 0) || !(t.quoteAmount >= 0)) return false;
+  if (!(t.tokenAmount >= 0) || !Number.isFinite(t.quoteAmount)) return false;
+  if (t.quoteAmount < 0) return t.side === "buy" && t.tokenAmount > 0;
   return t.tokenAmount > 0 || (t.side === "buy" && t.quoteAmount > 0);
 }
 
-/** Trade order used everywhere: timestamp, slot, then signature (binary, like SQLite). */
-export function compareTrades(a: Pick<Trade, "timestamp" | "slot" | "signature">, b: Pick<Trade, "timestamp" | "slot" | "signature">): number {
-  return a.timestamp - b.timestamp || a.slot - b.slot || (a.signature < b.signature ? -1 : a.signature > b.signature ? 1 : 0);
+/**
+ * Trade order used everywhere: timestamp, slot, signature (binary, like SQLite), then an opening
+ * batch row before a curve trade of the same transaction.
+ */
+export function compareTrades(a: Pick<Trade, "timestamp" | "slot" | "signature"> & { source?: string }, b: Pick<Trade, "timestamp" | "slot" | "signature"> & { source?: string }): number {
+  return a.timestamp - b.timestamp || a.slot - b.slot || (a.signature < b.signature ? -1 : a.signature > b.signature ? 1 : 0) || rank(a) - rank(b);
 }
+const rank = (t: { source?: string }) => (t.source === RINGSIDE_LAUNCH_BATCH_SOURCE ? 0 : 1);
 
 /** Replays trades (any order) into open positions and per-sell realisations. */
 export function replay(trades: Trade[]): { positions: Map<string, OpenPosition>; realisations: Realisation[] } {
@@ -88,8 +94,16 @@ export function replay(trades: Trade[]): { positions: Map<string, OpenPosition>;
 
 export function windowStats(trades: Trade[], realisations: Realisation[], since: number): WindowStats {
   const inWin = trades.filter((t) => t.timestamp >= since);
+  // Per coin and never below zero: a window can hold a claim's refund without the deposit it came from.
+  const perCoin = new Map<string, { quote: Trade["quote"]; sum: number }>();
+  for (const t of inWin) {
+    const key = `${t.mint}:${t.quote}`;
+    const c = perCoin.get(key) ?? { quote: t.quote, sum: 0 };
+    c.sum += t.quoteAmount;
+    perCoin.set(key, c);
+  }
   const volume = zero();
-  for (const t of inWin) volume[t.quote] += t.quoteAmount;
+  for (const c of perCoin.values()) volume[c.quote] += Math.max(0, c.sum);
   const realisedPnl = zero();
   const perToken = new Map<string, number>();
   for (const r of realisations) {

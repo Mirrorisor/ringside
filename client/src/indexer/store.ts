@@ -119,7 +119,8 @@ CREATE TABLE IF NOT EXISTS trades (
   slot INTEGER NOT NULL,
   timestamp INTEGER NOT NULL,
   source TEXT NOT NULL,
-  PRIMARY KEY (signature, wallet, mint)
+  -- source: an opening claim and a curve trade of one coin in one transaction are two rows.
+  PRIMARY KEY (signature, wallet, mint, source)
 );
 CREATE INDEX IF NOT EXISTS trades_wallet_time ON trades (wallet, timestamp DESC);
 -- Position rebuilds (out-of-order trades, upgrades) look up by (wallet, mint, quote).
@@ -201,7 +202,7 @@ const METRIC_SQL: Record<LeaderboardMetric, string> = {
 const LEADERBOARD_SQL = (metric: string) => `
 WITH pos AS (
   SELECT h.wallet AS wallet, h.mint AS mint, h.quote AS quote,
-    SUM(h.volume) AS volume, SUM(h.trades) AS trades, SUM(h.buys) AS buys, SUM(h.sells) AS sells,
+    MAX(SUM(h.volume), 0) AS volume, SUM(h.trades) AS trades, SUM(h.buys) AS buys, SUM(h.sells) AS sells,
     SUM(h.pnl) AS pnl, MAX(h.realised) AS realised, (x.wallet IS NOT NULL) AS wash
   FROM agg_hourly h LEFT JOIN wash_positions x ON x.wallet = h.wallet AND x.mint = h.mint
   WHERE h.hour >= ?
@@ -268,10 +269,31 @@ export class SqliteStore implements Store {
     }
     this.db = new DatabaseSync(path);
     this.db.exec(SCHEMA);
+    if (!this.tradesKeyedBySource()) this.rekeyTrades();
     // Files from before the opening batch: CREATE TABLE IF NOT EXISTS leaves their launches table as it was.
     if (!this.hasLaunchWindow()) this.db.exec("ALTER TABLE launches ADD COLUMN window_slots INTEGER");
     const v = this.db.prepare("SELECT value FROM meta WHERE key = 'agg_version'").get() as Row | undefined;
     if (v?.value !== AGG_VERSION) this.rebuildAggregates();
+  }
+
+  private tradesKeyedBySource(): boolean {
+    return (this.db.prepare("PRAGMA table_info(trades)").all() as Row[]).some((c) => c.name === "source" && Number(c.pk) > 0);
+  }
+
+  /** Files whose trades table is keyed without `source`: SQLite cannot alter a key, so the table is copied. */
+  private rekeyTrades() {
+    const create = SCHEMA.slice(SCHEMA.indexOf("CREATE TABLE IF NOT EXISTS trades ("), SCHEMA.indexOf("CREATE INDEX IF NOT EXISTS trades_wallet_time"));
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.exec(`ALTER TABLE trades RENAME TO trades_old; ${create}
+        INSERT INTO trades (${TRADE_COLS}) SELECT ${TRADE_COLS} FROM trades_old; DROP TABLE trades_old;`);
+      // The indexes went with the old table.
+      this.db.exec(SCHEMA.slice(SCHEMA.indexOf("CREATE INDEX IF NOT EXISTS trades_wallet_time")));
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
   }
 
   private hasLaunchWindow(): boolean {
@@ -492,11 +514,11 @@ export class SqliteStore implements Store {
   }
 
   walletTrades(wallet: string): Trade[] {
-    return this.q(`SELECT ${TRADE_COLS} FROM trades WHERE wallet = ? ORDER BY timestamp, slot, signature`).all(wallet).map(toTrade);
+    return this.q(`SELECT ${TRADE_COLS} FROM trades WHERE wallet = ? ORDER BY timestamp, slot, signature, source DESC`).all(wallet).map(toTrade);
   }
 
   mintTrades(mint: string): Trade[] {
-    return this.q(`SELECT ${TRADE_COLS} FROM trades WHERE mint = ? ORDER BY slot, timestamp, signature`).all(mint).map(toTrade);
+    return this.q(`SELECT ${TRADE_COLS} FROM trades WHERE mint = ? ORDER BY slot, timestamp, signature, source DESC`).all(mint).map(toTrade);
   }
 
   launch(mint: string): Launch | undefined {

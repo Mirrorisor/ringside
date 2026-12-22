@@ -116,6 +116,9 @@ export type Side = "buy" | "sell";
 export type Quote = "SOL" | "USDC";
 
 /** One wallet's swap of one token against SOL or USDC. Amounts are UI units. */
+/** `source` of opening-batch deposits and claims: risk flags leave them out of snipes and bundles. */
+export const RINGSIDE_LAUNCH_BATCH_SOURCE = "RINGSIDE_LAUNCH_BATCH";
+
 export interface Trade {
   signature: string;
   wallet: string;
@@ -123,7 +126,7 @@ export interface Trade {
   side: Side;
   tokenAmount: number;
   quote: Quote;
-  /** SOL (not lamports) or USDC spent on a buy / received on a sell. */
+  /** SOL (not lamports) or USDC spent on a buy / received on a sell. Negative on an opening claim: its refund. */
   quoteAmount: number;
   slot: number;
   timestamp: number; // unix seconds
