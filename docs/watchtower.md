@@ -1,6 +1,6 @@
 # Watchtower spec (W PR0)
 
-Status: draft, for review. Phase 1 (devnet, no program change). Written 13 Dec 2026 against main `dad2834`.
+Status: draft, for review. Phase 1 (devnet, no program change). Written 13 Dec 2026 against main `dad2834`; updated 22 Dec 2026 for main `09fb431` (BLS12-381 proofs, proof versions, openings bound to the memo).
 
 The watchtower keeps an away trader's private position fresh so it is not forfeited. It never sees the position. The trader's device
 proves a **ladder** of future refreshes ahead of time and hands over the proofs only; the watchtower picks the proof that fits the mark
@@ -26,7 +26,14 @@ token account in its account list.
 
 ## 2. Code facts the design rests on
 
-All checked in `programs/ringside_zk_perps/src/lib.rs` and `state.rs` at `dad2834`.
+All checked in `programs/ringside_zk_perps/src/lib.rs` and `state.rs` at `09fb431`.
+
+- Proofs are Groth16 over BLS12-381, 192 bytes compressed (`-A` 48, `B` 96, `C` 48). The commitment is Poseidon in its own tagged domain,
+  and its salt is derived from the memo key, the account and the memo's nonce (`client/src/zk/opening.ts`).
+- Every position stores the proof version and key fingerprint it was opened under. `do_refresh` first requires both to be the program's
+  (`require_current_proof`); a position opened under others can only be refunded (`refund_outdated`). `ZkAccount` is 451 bytes.
+- `refresh_delegated` takes the refresher, the market, the position and the `ZkRefresher` entry, plus the price account. It takes no
+  `ZkMarketExt`. It costs about 164,000 compute units (`docs/zk-bls12381.md`); the client asks for 400,000.
 
 - `do_refresh` requires `status == Open`. A position with a pending close cannot be refreshed but can still be forfeited.
 - The new range must pass `range_on_grid(a.range_widths_bps, lo, hi, mark)` with the market's **current** mark, for any of the
@@ -98,11 +105,11 @@ for each width and band at several price scales, from 2×10^-5 USD to 97,000 USD
 
 | Half-width | ±10% | ±20% | ±30% |
 | --- | --- | --- | --- |
-| 15% (step 1.35%) | 17 ranges, 43.8 KB | 32 ranges, 82.2 KB | 48 ranges, 123.2 KB |
-| 25% (step 2.25%) | 11 ranges, 28.4 KB | 21 ranges, 54.0 KB | 30 ranges, 77.1 KB |
-| 40% (step 3.6%) | 7 ranges, 18.2 KB | 14 ranges, 36.1 KB | 20 ranges, 51.5 KB |
+| 15% (step 1.35%) | 17 ranges, 32.9 KB | 32 ranges, 61.7 KB | 48 ranges, 92.4 KB |
+| 25% (step 2.25%) | 11 ranges, 21.4 KB | 21 ranges, 40.6 KB | 30 ranges, 57.9 KB |
+| 40% (step 3.6%) | 7 ranges, 13.7 KB | 14 ranges, 27.2 KB | 20 ranges, 38.7 KB |
 
-A depth-10 ladder is 70 to 480 proofs. The largest is under 130 KB, which the upload API accepts in one request.
+A depth-10 ladder is 70 to 480 proofs. The largest is under 93 KB, which the upload API accepts in one request.
 
 ## 5. The band rule
 
@@ -126,15 +133,15 @@ leverage the watchtower cannot cover: the open card runs the same check (`coverB
 anchor = mark, no funding accrued, and Fmax = the market's lifetime headroom plus its refresh slack) and shows a warning when no bucket
 passes.
 
-## 6. Ladder format (version 1)
+## 6. Ladder format (version 2)
 
 Binary, little-endian, made by `encodeLadder` and read by `decodeLadder`.
 
 | Offset | Size | Field | Notes |
 | --- | --- | --- | --- |
 | 0 | 4 | magic | ASCII `RSWL` |
-| 4 | 1 | version | 1 |
-| 5 | 1 | kind | 0 = seq-bound (phase 1). 1 = epoch-bound, reserved for phase 2 and refused by version 1 readers |
+| 4 | 1 | version | 2 (version 1 held 256-byte proofs the program no longer takes, and is refused) |
+| 5 | 1 | kind | 0 = seq-bound (phase 1). 1 = epoch-bound, reserved for phase 2 and refused by version 2 readers |
 | 6 | 1 | cluster | 0 devnet, 1 mainnet, 2 localnet |
 | 7 | 1 | reserved | 0 |
 | 8 | 32 | programId | the `ringside_zk_perps` program |
@@ -154,9 +161,9 @@ Binary, little-endian, made by `encodeLadder` and read by `decodeLadder`.
 | 224 | 16 | anchor | u128, Q64.64 USD mark the grid is built around |
 | 240 | 16 | iProof | u128, the funding index every proof was made at, below 2^80 |
 | 256 | 16 | fmax | u128, the Fmax every proof binds, below 2^80 |
-| 272 | 256 × depth × rangeCount | proofs | seq-major, then range ascending. Each proof is `a (64) ‖ b (128) ‖ c (64)` as `encodeProof` makes it |
+| 272 | 192 × depth × rangeCount | proofs | seq-major, then range ascending. Each proof is `a (48) ‖ b (96) ‖ c (48)` as `encodeProof` makes it |
 
-The proof for seq `s` and range `r` is at `272 + ((s - firstSeq) × rangeCount + r) × 256` (`proofFor`). The ladder's id is
+The proof for seq `s` and range `r` is at `272 + ((s - firstSeq) × rangeCount + r) × 192` (`proofFor`). The ladder's id is
 `sha256(encoded bytes)` in lowercase hex (`ladderHash`).
 
 A reader refuses, with a stable error code: a body under 272 bytes or over the maximum (`short`, `too-large`); wrong magic, version,
@@ -212,7 +219,7 @@ on-chain entry.
 | `POST /v1/ladder` | the encoded ladder (`application/octet-stream`, at most `MAX_UPLOAD_BYTES`) with headers `x-ringside-issued` (unix seconds) and `x-ringside-signature` (base64 of the 64-byte ed25519 signature, as the faucet takes it) | `201` (`200` when it replaces one) `{"ladder": hash, "firstSeq", "depth"}` or `4xx {"error": code}` |
 | `DELETE /v1/ladder/:account` | none; `x-ringside-issued`, `x-ringside-owner` (the owner wallet, base58), `x-ringside-watchtower` (the key the message names; needed only when you are deleting something that is no longer held, and only a key of ours counts) and `x-ringside-signature` over the delete message; at most as many per address as uploads | `204` for a good signature by the named owner, whether or not a ladder was stored; `401` for a bad, stale or missing signature or owner, and for a held ladder that belongs to someone else (the same answer for every case, so the API does not say which positions it covers) |
 | `GET /v1/ladder/:account` | the owner's `x-ringside-issued` and `x-ringside-signature` over the log-read message (each read of an account must be signed later than the last one accepted for it, shared with the log read; signatures must be canonical base64), or the operator bearer token | `{"ladder": hash, "firstSeq", "depth"}` or 404 (for the operator or owner); `401` for anyone else, whether or not a ladder is held. No band, so the API does not publish the bucket |
-| `GET /v1/info` | none | `{"cluster", "program", "watchtower", "version": 1, "maxBytes"}`, which the page checks before it builds |
+| `GET /v1/info` | none | `{"cluster", "program", "watchtower", "version": 2, "maxBytes"}`, which the page checks before it builds |
 | `GET /health` | none | the `monitor.ts` health answer |
 
 Checks on upload, in this order, cheapest first, so junk never costs a proof verification or takes space:
@@ -222,14 +229,15 @@ Checks on upload, in this order, cheapest first, so junk never costs a proof ver
 3. `issued` is fresh, then the owner's signature over the rebuilt upload message verifies.
 4. Caps: at most one ladder per account (a new upload replaces the old one), at most 20 positions per owner, at most 2,000 positions in
    total on devnet. Over a cap answers `429`.
-5. On chain: the account exists, is `Open`, its owner and market match the header, and its commitment and `params_version` match.
+5. On chain: the account exists, is `Open`, its owner and market match the header, it was opened under the proofs the program accepts
+   (otherwise `outdated`, before any proof is checked or any credit spent), and its commitment and `params_version` match.
 6. The `ZkRefresher` entry for the account exists, names this watchtower and holds the same commitment.
 7. `widthBps` is one of the account's `range_widths_bps`.
 8. The row for the account's seq is in the ladder: `firstSeq <= account.seq < firstSeq + depth`. A ladder built before the owner's
    own last refresh is still taken with the rows it has left; one that starts at a seq the account has not reached is refused.
 9. `iProof` is within the market's slack of the funding index projected to now, and `fmax` equals `fmax_for(max_rate_per_hour,
    range_lifetime_secs) + slack` for the market now.
-10. Every proof verifies against the refresh verifying key with public inputs built from chain (`commitment, C, E, Isnap, maint_bps,
+10. Every proof is the canonical encoding of its points and verifies against the refresh verifying key with public inputs built from chain (`commitment, C, E, Isnap, maint_bps,
     account, owner, params_version`), the header (`Inow = iProof`, `Fmax = fmax`) and the grid (`lo, hi` of its range, `seq` of its
     row). One bad proof refuses the whole ladder.
 
@@ -242,7 +250,8 @@ ladder uploaded after it; a retried delete is still `204`. A client whose clock 
 up to a minute: retry it then, or `clear_refresher` on chain, which is enough on its own. An owner's delete is also kept after the ladder is gone, as `<account>.deleted` (the delete's signed time and the owner), so an upload signed at or before that delete is refused with `409 deleted` and cannot put the ladder back, across restarts too. A delete signed while the same owner's own upload of the account is being checked refuses that upload too; it is written to disk (once per upload, and only after the chain has shown the signer owns the account) before the 204, so deletes from anyone else never write. A delete that arrives while that upload's chain read is still pending is answered only when the read ends (204 once it is on disk, or at once for a signer who owns nothing); the wait is counted from the start of that read (up to `deleteQueueMs`, 30 s, for the upload to reach it in the queue), at most 4 deletes wait on one upload, and past `deleteHoldMs` (10 s), on a failed read or beyond those 4 it is `503` with `Retry-After`. After a timeout the upload stays refused; after a failed read the upload ends with its own `503`, and the owner's retry is answered like any delete. A later upload by the owner stores the ladder and clears it. A ladder dropped by the scan loop is not kept this way. Kept deletes are forgotten once no message signed before them is fresh. Uploads are checked one at a time; more than 8 waiting answer `503 busy`.
 
 Error codes are short strings the page maps to words: the decoder's codes, then `cluster`, `program`, `watchtower`, `stale`,
-`signature`, `cap`, `account`, `closed`, `owner`, `commitment`, `params`, `entry`, `width`, `seq`, `index`, `fmax`, `proof`, `chain`
+`signature`, `cap`, `account`, `closed`, `owner`, `outdated` (opened under other proofs than the program accepts; it can only be
+refunded, on the pilot page), `commitment`, `params`, `entry`, `width`, `seq`, `index`, `fmax`, `proof`, `chain`
 (the RPC could not be read, `503`), `busy`, `deleted`, `changed` (paid plans: the same ladder sent again, whose held copy was removed by an older delete while its credits were being spent; send it again) and `retry` (a delete that could not wait for its upload's chain read, `503` with `Retry-After`). Statuses: `400` format, `401` signature or time, `409` chain state, `413` size, `422`
 proof, `429` cap.
 
@@ -252,8 +261,8 @@ A pure function, `planWatch({ watchtower, now, watched }) -> actions`, so it is 
 the keeper's, plus the fields a refresh binds (seq, commitment, params_version, widths, funding index, max rate). For each stored ladder,
 in this order, the first rule that applies decides:
 
-1. **Drop** the ladder when the account is gone or not `Open` or `PendingClose`; its owner, market, commitment or `params_version`
-   differs from the ladder's; the refresher entry is gone, names another key or holds another commitment; or the ladder's width is not
+1. **Drop** the ladder when the account is gone or not `Open` or `PendingClose`; it was opened under other proofs than the program
+   accepts (`outdated`: nothing is ever sent for it); its owner, market, commitment or `params_version` differs from the ladder's; the refresher entry is gone, names another key or holds another commitment; or the ladder's width is not
    one of the position's.
 2. **Skip** a `PendingClose` account. It cannot be refreshed. If its close is not filled within the keeper's usual time, the loop alerts
    the operator (keeper fill lag).
@@ -288,7 +297,13 @@ The owner's own refresh uses up one seq. The ladder then continues from the next
 - **Listeners.** Uploads on 8793 (section 8) and `GET /health` on 8794, both on the compose network only. The public route for the pilot
   page comes with the page change (W PR5).
 - **Data.** Ladders are files in the `zk-watchtower-data` volume (section 8). The refresh verifying key is copied into the image at
-  `/app/zk/refresh_vkey.json`. The upload API also keeps `api-state.json` there: the last accepted read time per account, and the rate-limit windows per address, per owner and for wrong operator tokens, plus ladder hashes whose proofs failed. It is written at most about once a second after an accepted read (five seconds when only a rate-limit count changed), off the request thread, and again when the service stops; requests that change nothing (junk, 429) write nothing. Every write is atomic (temp file, fsync, rename, folder fsync) and owner-only. While the service runs the file is marked open; a start that finds it open (the last run died) refuses owner reads signed up to 60 s after that start, which covers any read mark lost in the last second. A delete's tombstone is not part of this file: it is written and fsynced before the delete is acknowledged. Addresses are kept as keyed hashes, never as addresses.
+  `/app/zk/refresh_vkey.json`, from the committed `zk/spec/vkeys/refresh_vkey.json`; the service refuses a key for another curve. The upload API also keeps `api-state.json` there: the last accepted read time per account, and the rate-limit windows per address, per owner and for wrong operator tokens, plus ladder hashes whose proofs failed. It is written at most about once a second after an accepted read (five seconds when only a rate-limit count changed), off the request thread, and again when the service stops; requests that change nothing (junk, 429) write nothing. Every write is atomic (temp file, fsync, rename, folder fsync) and owner-only. While the service runs the file is marked open; a start that finds it open (the last run died) refuses owner reads signed up to 60 s after that start, which covers any read mark lost in the last second. A delete's tombstone is not part of this file: it is written and fsynced before the delete is acknowledged. Addresses are kept as keyed hashes, never as addresses.
+- **Which proofs.** The service reads `PROOF_VERSION` and `KEYS_FINGERPRINT` from its IDL and will not start without them. Rebuild the
+  image with every program upgrade: a watchtower built before one treats positions opened after it as `outdated` and drops their ladders.
+- **The page.** The pilot page mentions the watchtower (the warning of section 5) only when it is built with `VITE_ZK_WATCHTOWER=1`.
+  Unset, which is the default, the page is unchanged. Set it only once a watchtower is running for that deployment.
+- **Container.** Read-only root, no added capabilities, `no-new-privileges`, uid 1000, 512 MB and 128 processes, healthy while its
+  process runs, no published port.
 - **Restarts.** Saved read marks mean a read signature accepted before a restart is still refused after it. If the state file is missing (a first start, or the file was lost) or cannot be read, the service logs a warning when it is unreadable and refuses owner reads signed at or before one minute after the start, so no read accepted before the restart can be used again; the owner signs a later read. That cut-off is saved. Saved rate limits continue where they were, and windows that have ended are dropped.
 - **One pass every 5 s** (`ZK_WATCHTOWER_INTERVAL_SECS`), in `watchtower-service.ts`:
   1. Read every covered position, its refresher entry and its market in batched `getMultipleAccountsInfo` calls, then the slot and its
@@ -326,6 +341,8 @@ The owner's own refresh uses up one seq. The ladder then continues from the next
 8. **It exits with code 2:** its key is a market's authority. Make a new key (step 1); never reuse the keeper's.
 9. **A ladder file renamed `.bad`:** it no longer decodes. That position is uncovered; the trader uploads again.
 10. **To stop covering everyone:** set `ZK_WATCHTOWER=0` and restart. Ladders stay in the volume. Traders can still refresh by hand.
+11. **An `outdated` alert:** expected once after a program upgrade, for positions opened before it; their owners refund them on the pilot
+    page. At any other time the image is older than the program: rebuild it, and the owners upload again.
 
 ### Key pool and public log (attack review, stage 3)
 
@@ -354,7 +371,7 @@ to `Fmax`. A position then needs that much more margin above maintenance to be p
 
 - **More ranges.** The plan estimated `20 × B / w + 1` ranges per seq (28 for 15% and ±20%, 16 for 40% and ±30%). With a safe step
   (90% of the limit), steps measured from each centre, and both band edges included, the grid has 32 and 20. The worst ladder is 48
-  ranges, 480 proofs at depth 10 and 123 KB, not "under 100 KB". Proving time scales with that; W PR1 measures it.
+  ranges, 480 proofs at depth 10 and 92 KB with 192-byte proofs. Proving time scales with that; W PR1 measures it.
 - **Phase 2 is bounded by the lag budget**, section 11.
 - **The ladder carries no range list.** The plan left this open. A fixed grid stops a builder from leaking side through which ranges it
   chose, and makes the upload checks mechanical.
@@ -381,7 +398,8 @@ to `Fmax`. A position then needs that much more margin above maintenance to be p
   covered ("about N refreshes within ±B") and push alerts must arrive before coverage ends.
 - Phone proving time is unmeasured. A ±30% ladder on a 15% width is 480 proofs. The builder takes its prover as an argument so the page
   can run it in a worker; the worker, the timing bench and the offer to build on a laptop come with the page (W PR5), where the refresh
-  wasm and zkey are served. The repository holds neither, so W PR1 is tested with a fake prover plus the real verifier check in W PR3.
+  wasm and zkey are served. The repository holds neither, so CI tests the builder with a fake prover plus the real verifier check in W PR3; with the proving files
+  in `zk/build`, `zk-watchtower-current.test.mjs` also proves a ladder for real and uploads it.
 - Coverage is narrow at pilot leverage (section 5): a 3x long, the pilot fixture's own position, cannot be covered at a 25% width. The
   page warns at open now (decided 14 Dec 2026). Later work: add a ±5% bucket (500 bps) so higher leverage gets some cover, with less
   room per ladder. That changes `BAND_BUCKETS_BPS`, the ladder format's allowed bands and the upload check, so it comes as its own PR.
@@ -395,7 +413,8 @@ to `Fmax`. A position then needs that much more margin above maintenance to be p
 
 The same runner on the trader's own machine, for traders who would rather not depend on Ringside's watchtower or who want no band or
 depth limit. It holds the opening of each position (account, market, position secret, salt, side, size) in a file sealed with a
-passphrase (scrypt, then AES-256-GCM, `client/src/zk/watchtower-self.ts`), reads collateral, entry and funding snapshot from the chain
+passphrase (scrypt, then AES-256-GCM, `client/src/zk/watchtower-self.ts`). The position secret and salt are what `positionOpening`
+(`client/src/zk/opening.ts`) gives for the account and its stored memo; no tool writes this file yet. It reads collateral, entry and funding snapshot from the chain
 each pass, and proves the refresh it needs on demand instead of from an uploaded ladder. Ringside's own watchtower never takes an
 opening; only this mode does, and only on the trader's machine.
 
@@ -403,6 +422,8 @@ opening; only this mode does, and only on the trader's machine.
   narrowest width that passes. If none passes it alerts `unprovable`: only the owner can add collateral or close.
 - Signing: the key the owner named with `set_refresher`, so it can move a range and nothing else. A position whose refresher or
   commitment does not match alerts `notDelegated` and is left alone.
+- A position opened under other proofs than the program's alerts `outdated` and is never sent for. The IDL must name the proofs.
+- Proving files: `zk/build/refresh_js/refresh.wasm` and `zk/build/refresh_final.zkey`, or `ZK_SELF_WASM` / `ZK_SELF_ZKEY`.
 - Logging: short account ids only; secret-named env values are redacted (`installLogRedaction`).
 - CLI: `node dist/zk/watchtower-self-cli.js seal --in openings.json --out openings.sealed`, then
   `ZK_SELF_PASSWORD=… node dist/zk/watchtower-self-cli.js run --rpc <url> --program <id> --openings openings.sealed --keypair <refresher.json>`.
