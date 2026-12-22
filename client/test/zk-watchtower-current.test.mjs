@@ -14,7 +14,8 @@ import { commitment } from "../dist/zk/commit.js";
 import { sealMemo } from "../dist/zk/memo.js";
 import { positionOpening } from "../dist/zk/opening.js";
 import { deriveKeys } from "../dist/zk/keys.js";
-import { proofOfIdl } from "../dist/zk/proofid.js";
+import { proofOfIdl, proofOfVkRs } from "../dist/zk/proofid.js";
+import { vkeySetFingerprint } from "../dist/zk/watchtower-vkeys.js";
 import { prove, terminateProver } from "../dist/zk/prove.js";
 import { zkProgram, refresherPda } from "../dist/zk/program.js";
 import { vkPieces } from "../dist/zk/vkbytes.js";
@@ -31,6 +32,7 @@ import { RefreshLog } from "../dist/zk/watchtower-log.js";
 import { initialState, reduce, watchtowerWarning } from "../dist/zk/page/state.js";
 import { COPY } from "../dist/zk/page/copy.js";
 import { vkToProgram } from "../../zk/spec/bls12381.mjs";
+import { vkeySetHash } from "../../zk/scripts/vk-common.mjs";
 
 after(() => terminateProver());
 
@@ -282,10 +284,10 @@ const service = () => {
   return c.slice(at, c.indexOf("\nvolumes:\n", at));
 };
 
-test("off by default: the compose service is behind the zk profile, publishes nothing and is locked down like the others", () => {
+test("off by default: the compose service is behind its own profile, publishes nothing and is locked down like the others", () => {
   const s = service();
   for (const line of [
-    'profiles: ["zk"]', "read_only: true", "cap_drop: [ALL]", 'security_opt: ["no-new-privileges:true"]', "restart: unless-stopped", "logging: *logging",
+    'profiles: ["watchtower"]', "read_only: true", "cap_drop: [ALL]", 'security_opt: ["no-new-privileges:true"]', "restart: unless-stopped", "logging: *logging",
   ]) assert.ok(s.includes(line), line);
   assert.match(s, /^ {4}mem_limit: \d+m$/m);
   assert.match(s, /^ {4}pids_limit: \d+$/m);
@@ -296,6 +298,83 @@ test("off by default: the compose service is behind the zk profile, publishes no
   assert.equal(stage.match(/^USER \w+$/gm).at(-1), "USER node", "non-root");
   assert.match(text("deploy/zk.env.example"), /^#ZK_WATCHTOWER=1$/m);
   assert.ok(!/^\s*ZK_WATCHTOWER\w*=/m.test(text("deploy/zk.env.example")), "every watchtower setting is commented out");
+});
+
+test("no other profile starts the watchtower, and every documented command names its profile", () => {
+  const compose = text("deploy/docker-compose.yml");
+  assert.equal(compose.match(/^ {4}profiles: \[[^\]]*"watchtower"[^\]]*\]$/gm).length, 1, "one service in the watchtower profile");
+  assert.match(service(), /^ {4}profiles: \["watchtower"\]$/m, "and in no other");
+  for (const p of ["deploy/docker-compose.yml", "deploy/zk.env.example", "docs/watchtower.md", "docs/zk-devnet.md"]) {
+    for (const [command] of text(p).matchAll(/docker compose [^`\n]*zk-watchtower[^`\n]*/g)) {
+      if (/ (up|down|stop|build|pull|run|create|start) /.test(command)) assert.match(command, /--profile watchtower /, `${p}: ${command}`);
+    }
+  }
+  assert.match(text("docs/watchtower.md"), /docker compose --profile watchtower up -d zk-watchtower/);
+});
+
+test("a missing key file stops the container being created instead of becoming a directory", () => {
+  const s = service();
+  assert.match(s, /- type: bind\n {8}source: \/opt\/ringside\/zk-watchtower\.json\n {8}target: \/run\/zk\/watchtower\.json\n {8}read_only: true\n {8}bind:\n {10}create_host_path: false\n/);
+  assert.ok(!/- \/opt\/ringside\//.test(s), "no short-form host mount, which creates what is missing");
+});
+
+const CIRCUITS = ["open", "refresh", "settle"];
+const vkeys = () => Object.fromEntries(CIRCUITS.map((c) => [c, json(`zk/spec/vkeys/${c}_vkey.json`)]));
+
+test("the key fingerprint is the one the key scripts, vk.rs and the IDL name", () => {
+  const k = vkeys();
+  const got = vkeySetFingerprint(k.open, k.refresh, k.settle);
+  assert.equal(got, vkeySetHash(fileURLToPath(root("zk/spec/vkeys"))).slice(0, 16));
+  assert.equal(got, proofOfVkRs(text("programs/ringside_zk_perps/src/vk.rs")).fingerprint);
+  assert.equal(got, PROOF.fingerprint);
+});
+
+test("the image holds all three keys the fingerprint covers", () => {
+  const d = text("deploy/Dockerfile");
+  for (const c of CIRCUITS) assert.match(d, new RegExp(`^COPY zk/spec/vkeys/${c}_vkey\\.json /app/zk/${c}_vkey\\.json$`, "m"));
+});
+
+/** Starts the service on a key folder and an IDL laid out as in the image. */
+async function startWith({ keys = vkeys(), idlFile = idl } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "wt-keys-"));
+  try {
+    writeFileSync(join(dir, "key.json"), JSON.stringify([...Keypair.generate().secretKey]));
+    writeFileSync(join(dir, "idl.json"), JSON.stringify(idlFile));
+    for (const [c, k] of Object.entries(keys)) writeFileSync(join(dir, `${c}_vkey.json`), JSON.stringify(k));
+    const port = 20_000 + Math.floor(Math.random() * 20_000);
+    const env = {
+      ZK_WATCHTOWER: "1", ZK_WATCHTOWER_KEYPAIR: join(dir, "key.json"), ZK_WATCHTOWER_DATA: join(dir, "data"),
+      ZK_WATCHTOWER_VKEY: join(dir, "refresh_vkey.json"), ZK_WATCHTOWER_PORT: String(port), ZK_WATCHTOWER_HEALTH_PORT: String(port + 1),
+    };
+    return await run(env, ["--rpc", "http://127.0.0.1:1", "--program", PROGRAM.toBase58(), "--idl", join(dir, "idl.json")], /watchtower up/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const refused = (r, why) => {
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, why);
+  assert.ok(!/watchtower up/.test(r.out));
+};
+
+test("the service starts on the keys its IDL names", async () => {
+  const r = await startWith();
+  assert.match(r.out, /watchtower up/);
+});
+
+test("the service will not start when any one of the three keys is not the IDL's", async () => {
+  for (const c of CIRCUITS) {
+    const keys = vkeys();
+    keys[c] = { ...keys[c], vk_delta_2: keys[c].vk_gamma_2 };
+    refused(await startWith({ keys }), /verifying keys .* are not the ones the IDL names/);
+  }
+});
+
+test("the service will not start when the IDL names another fingerprint, or a key is missing", async () => {
+  const other = { ...idl, constants: idl.constants.map((x) => (x.name === "KEYS_FINGERPRINT" ? { ...x, value: "[1, 1, 1, 1, 1, 1, 1, 1]" } : x)) };
+  refused(await startWith({ idlFile: other }), /verifying keys .* are not the ones the IDL names/);
+  const { open: _, ...rest } = vkeys();
+  refused(await startWith({ keys: rest }), /open_vkey\.json/);
 });
 
 const cli = fileURLToPath(new URL("../dist/zk/watchtower-cli.js", import.meta.url));

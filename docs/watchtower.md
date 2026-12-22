@@ -287,18 +287,22 @@ The owner's own refresh uses up one seq. The ladder then continues from the next
 
 ## 10. Running it (W PR4)
 
-`client/src/zk/watchtower-cli.ts`, compose service `zk-watchtower` in the `zk` profile, same image as `zk-keeper` and `zk-faucet`.
+`client/src/zk/watchtower-cli.ts`, compose service `zk-watchtower` in its own `watchtower` profile (the `zk` profile does not start it), same image as `zk-keeper` and
+`zk-faucet`.
 
 - **Its own key.** `/opt/ringside/zk-watchtower.json` on the host, mounted read-only at `/run/zk/watchtower.json` in this service only.
   It is a new key, never the keeper's or the faucet's. Each pass checks every watched market's authority; if it is the watchtower key the
-  service logs why and exits with code 2. A path inside the repository is refused.
+  service logs why and exits with code 2. A path inside the repository is refused. If the file is missing on the host, compose refuses to
+  create the container (`create_host_path: false`); it does not make a directory in its place.
 - **About 0.5 SOL on the key**, topped up by hand. A stolen key can only send proofs traders uploaded, and spend that SOL.
 - **Off unless `ZK_WATCHTOWER=1`** in `deploy/zk.env`; otherwise it logs one line and idles without reading the key.
 - **Listeners.** Uploads on 8793 (section 8) and `GET /health` on 8794, both on the compose network only. The public route for the pilot
   page comes with the page change (W PR5).
-- **Data.** Ladders are files in the `zk-watchtower-data` volume (section 8). The refresh verifying key is copied into the image at
-  `/app/zk/refresh_vkey.json`, from the committed `zk/spec/vkeys/refresh_vkey.json`; the service refuses a key for another curve. The upload API also keeps `api-state.json` there: the last accepted read time per account, and the rate-limit windows per address, per owner and for wrong operator tokens, plus ladder hashes whose proofs failed. It is written at most about once a second after an accepted read (five seconds when only a rate-limit count changed), off the request thread, and again when the service stops; requests that change nothing (junk, 429) write nothing. Every write is atomic (temp file, fsync, rename, folder fsync) and owner-only. While the service runs the file is marked open; a start that finds it open (the last run died) refuses owner reads signed up to 60 s after that start, which covers any read mark lost in the last second. A delete's tombstone is not part of this file: it is written and fsynced before the delete is acknowledged. Addresses are kept as keyed hashes, never as addresses.
-- **Which proofs.** The service reads `PROOF_VERSION` and `KEYS_FINGERPRINT` from its IDL and will not start without them. Rebuild the
+- **Data.** Ladders are files in the `zk-watchtower-data` volume (section 8). The three committed verifying keys
+  (`zk/spec/vkeys/`) are copied into the image under `/app/zk/`. The upload API also keeps `api-state.json` there: the last accepted read time per account, and the rate-limit windows per address, per owner and for wrong operator tokens, plus ladder hashes whose proofs failed. It is written at most about once a second after an accepted read (five seconds when only a rate-limit count changed), off the request thread, and again when the service stops; requests that change nothing (junk, 429) write nothing. Every write is atomic (temp file, fsync, rename, folder fsync) and owner-only. While the service runs the file is marked open; a start that finds it open (the last run died) refuses owner reads signed up to 60 s after that start, which covers any read mark lost in the last second. A delete's tombstone is not part of this file: it is written and fsynced before the delete is acknowledged. Addresses are kept as keyed hashes, never as addresses.
+- **Which proofs.** The service reads `PROOF_VERSION` and `KEYS_FINGERPRINT` from its IDL and will not start without them, or if its
+  three verifying keys do not have that fingerprint (computed as `zk/scripts/vk-common.mjs` does). `ZK_WATCHTOWER_VKEY` names the
+  refresh key; the open and settle keys are read from the same folder. Rebuild the
   image with every program upgrade: a watchtower built before one treats positions opened after it as `outdated` and drops their ladders.
 - **The page.** The pilot page mentions the watchtower (the warning of section 5) only when it is built with `VITE_ZK_WATCHTOWER=1`.
   Unset, which is the default, the page is unchanged. Set it only once a watchtower is running for that deployment.
@@ -331,7 +335,7 @@ The owner's own refresh uses up one seq. The ladder then continues from the next
    `/opt/ringside/zk-watchtower.json`, then `chown 1000:1000` and `chmod 400` it. Send it about 0.5 devnet SOL.
 2. In `deploy/zk.env`, set `ZK_WATCHTOWER=1` (and `ZK_WATCHTOWER_WEBHOOK` for alerts). `ZK_RPC_URL` and `ZK_PROGRAM_ID` are shared with
    the keeper.
-3. `docker compose --profile zk up -d zk-watchtower`. The log shows `watchtower up on :8793 (devnet, key AbCd.., N ladders)`.
+3. `docker compose --profile watchtower up -d zk-watchtower`. The log shows `watchtower up on :8793 (devnet, key AbCd.., N ladders)`.
 4. Check it: `docker compose exec zk-watchtower node -e "fetch('http://localhost:8794/health').then(r=>r.text()).then(console.log)"`.
 5. **A low-SOL alert:** top the key up. Refreshes fail without fees, and each failure backs off.
 6. **A refresh keeps failing:** read the log line for that position's short id. A refused proof usually means the position moved on
@@ -340,7 +344,8 @@ The owner's own refresh uses up one seq. The ladder then continues from the next
    trader they can claim within 7 days.
 8. **It exits with code 2:** its key is a market's authority. Make a new key (step 1); never reuse the keeper's.
 9. **A ladder file renamed `.bad`:** it no longer decodes. That position is uncovered; the trader uploads again.
-10. **To stop covering everyone:** set `ZK_WATCHTOWER=0` and restart. Ladders stay in the volume. Traders can still refresh by hand.
+10. **To stop covering everyone:** set `ZK_WATCHTOWER=0` and run step 3 again. Ladders stay in the volume. Traders can still refresh by
+    hand. To remove the container: `docker compose --profile watchtower down zk-watchtower`.
 11. **An `outdated` alert:** expected once after a program upgrade, for positions opened before it; their owners refund them on the pilot
     page. At any other time the image is older than the program: rebuild it, and the owners upload again.
 

@@ -9,8 +9,8 @@
  *
  * Settings (env): ZK_WATCHTOWER=1 to run (otherwise it logs one line and idles without reading the key); ZK_WATCHTOWER_KEYPAIR (default
  * /run/zk/watchtower.json), or ZK_WATCHTOWER_KEYPAIRS (comma separated paths) for a key pool with ZK_WATCHTOWER_MAX_PER_KEY positions per
- * key (default 100; each new position is given a random key with room, GET /v1/info); ZK_WATCHTOWER_DATA (ladders, default /data/zk-watchtower); ZK_WATCHTOWER_VKEY (default the image's
- * /app/zk/refresh_vkey.json); ZK_WATCHTOWER_CLUSTER (default devnet); ZK_WATCHTOWER_MAX_PER_OWNER / ZK_WATCHTOWER_MAX_TOTAL (20 / 2000);
+ * key (default 100; each new position is given a random key with room, GET /v1/info); ZK_WATCHTOWER_DATA (ladders, default /data/zk-watchtower); ZK_WATCHTOWER_VKEY (the refresh key, default the image's
+ * /app/zk/refresh_vkey.json, with open_vkey.json and settle_vkey.json beside it; the three must match the IDL's KEYS_FINGERPRINT); ZK_WATCHTOWER_CLUSTER (default devnet); ZK_WATCHTOWER_MAX_PER_OWNER / ZK_WATCHTOWER_MAX_TOTAL (20 / 2000);
  * ZK_WATCHTOWER_MAX_SENDS (refreshes per pass, 20); ZK_WATCHTOWER_HEALTH_PORT (GET /health, default 8794); ZK_WATCHTOWER_WEBHOOK, else
  * ALERT_WEBHOOK_URL (operator alerts).
  * ZK_WATCHTOWER_OPERATOR_TOKEN (optional, at least 32 characters or the service refuses to start) is the bearer token for the full GET /v1/log and
@@ -38,6 +38,7 @@ import { LadderDir } from "./watchtower-store.js";
 import { DEFAULT_MAX_PER_KEY, KeyPool } from "./watchtower-keys.js";
 import { RefreshLog } from "./watchtower-log.js";
 import { refreshVerifier } from "./watchtower-verify.js";
+import { loadRefreshVkey } from "./watchtower-vkeys.js";
 import { RefreshBackoff } from "./watchtower.js";
 
 function parse(argv: string[]) {
@@ -94,7 +95,8 @@ async function main() {
   const idl = JSON.parse(readFileSync(f.idl ?? resolve(here, "../../../target/idl/ringside_zk_perps.json"), "utf8"));
   const proof = proofOfIdl(idl);
   if (!proof) throw new Error("this IDL does not say which proofs the program accepts; use the current target/idl file");
-  const vkey = JSON.parse(readFileSync(process.env.ZK_WATCHTOWER_VKEY?.trim() || resolve(here, "../../zk/refresh_vkey.json"), "utf8"));
+  // All three keys must be the ones the IDL names, before anything listens or is sent.
+  const vkey = loadRefreshVkey(process.env.ZK_WATCHTOWER_VKEY?.trim() || resolve(here, "../../zk/refresh_vkey.json"), proof);
   const conn = new Connection(rpc, "confirmed");
   const program = zkProgram(new AnchorProvider(conn, new Wallet(signer), { commitment: "confirmed" }), programId, idl);
   const dataDir = resolve(process.env.ZK_WATCHTOWER_DATA?.trim() || "/data/zk-watchtower");
