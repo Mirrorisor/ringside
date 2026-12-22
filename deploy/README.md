@@ -66,7 +66,15 @@ docker compose up -d --build
 docker compose ps
 ```
 
-Both `social` and `caddy` should be `running`, and `social` should become `healthy` within about a minute.
+Both `social` and `caddy` should be `running`, and both should become `healthy` within about a minute (with `--profile zk`, `zk-keeper` and `zk-faucet` too).
+
+### Container limits and hardening
+
+Every service runs with a read-only root filesystem, with all Linux capabilities dropped (Caddy keeps only `NET_BIND_SERVICE`, which it needs to bind ports 80 and 443) and with `no-new-privileges`. `social` and `caddy` get a writable `/tmp` (`social` uses a small `social-tmp` volume, because the nightly backup copies its file out of `/tmp` and `docker compose cp` does not see files on a tmpfs). Each service also has a memory and process limit sized for the 1 GB droplet: `social` 512 MB / 256 processes, `caddy` 128 MB / 128, `zk-keeper` 256 MB / 128, `zk-faucet` 192 MB / 128. These are ceilings, not reservations. If a container is killed for exceeding its memory limit (`docker inspect <container>` shows `OOMKilled: true`), raise its `mem_limit` in `docker-compose.yml`.
+
+Healthchecks: `social` calls its `/health` endpoint, `caddy` calls its local admin endpoint, and `zk-keeper` and `zk-faucet` are healthy while their node process is running (the faucet idles on purpose, without listening, when `ZK_FAUCET` is not `1`). `docker compose ps` shows the health of each container.
+
+The Node base image in `Dockerfile` is pinned by digest, like Caddy. CI also runs `npm audit` for `client/` and `zk/` and fails only on a critical advisory.
 
 ```bash
 curl -s https://app.ringsideperps.com/social/health
@@ -112,6 +120,8 @@ age-keygen -y backup-age.key | ssh root@<droplet> 'cat > /opt/ringside/backup-ag
 
 The server needs `age` 1.3 or later in its PATH (Ubuntu 24.04's package is 1.1, which is too old for `age1pq1` recipients: use the release binary from
 github.com/FiloSottile/age, checking its sha256). From then on every backup is `social-*.db.gz.age`, and no plaintext copy stays on disk.
+
+**Encryption is required.** With no recipients file `backup.sh` refuses to write anything and exits non-zero (the nightly cron then logs the reason in `/var/log/ringside-backup.log`), so set the recipient up before the first backup runs. Plaintext backups are possible only with an explicit `BACKUP_REQUIRE_ENCRYPTION=0` (for example `BACKUP_REQUIRE_ENCRYPTION=0 bash backup.sh`, or in the cron line).
 
 Run one now and list them:
 

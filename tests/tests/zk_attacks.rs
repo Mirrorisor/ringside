@@ -28,7 +28,8 @@ async fn open_proof_replayed_on_a_second_market() {
     env.vault = vault2;
     let init = init_ix_for(&env, 2);
     let a = env.authority.insecure_clone();
-    env.send(&[init], &[&a]).await.unwrap();
+    let ext = env.init_ext_ix();
+    env.send(&[init, ext], &[&a]).await.unwrap();
     env.set_mark(TEST_MARK_Q64).await;
     let ix = env.deposit_ix(300_000 * USDC);
     env.send(&[ix], &[&a]).await.unwrap();
@@ -270,6 +271,7 @@ async fn lp_withdraw_by_non_authority_while_public_lp_is_false() {
         accounts: zk::accounts::LpWithdraw {
             authority: stranger.pubkey(),
             market: env.market,
+            ext: env.ext_key(),
             vault: env.vault,
             destination: theirs,
             token_program: spl_token::ID,

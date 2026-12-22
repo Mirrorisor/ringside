@@ -5,7 +5,8 @@
 #   /opt/ringside/backup-age.pub (override with BACKUP_AGE_RECIPIENTS) holds one or more age PUBLIC recipients, ideally a post-quantum
 #   hybrid one (`age-keygen -pq`, starts with age1pq1; needs age >= 1.3 here). The backup is then written as
 #   /opt/ringside/backups/social-YYYYmmdd-HHMMSS.db.gz.age and no plaintext copy is left on disk. The private key never lives on the server.
-# Without a recipients file it falls back to the old plaintext social-*.db.gz (with a warning), unless BACKUP_REQUIRE_ENCRYPTION=1.
+# Without a recipients file it REFUSES to write a backup and exits non-zero (BACKUP_REQUIRE_ENCRYPTION defaults to 1).
+# A plaintext social-*.db.gz is written only with an explicit BACKUP_REQUIRE_ENCRYPTION=0 (with a warning).
 #
 # Deletes backups (encrypted or not) older than KEEP_DAYS (14).
 # setup.sh installs a nightly cron entry:  17 3 * * * root bash /opt/ringside/ringside/deploy/backup.sh
@@ -31,8 +32,8 @@ if [ -s "$RECIPIENTS" ]; then
     fi
   fi
   ENCRYPT=1
-elif [ "${BACKUP_REQUIRE_ENCRYPTION:-0}" = "1" ]; then
-  echo "backup: BACKUP_REQUIRE_ENCRYPTION=1 but no recipients file at $RECIPIENTS" >&2; exit 1
+elif [ "${BACKUP_REQUIRE_ENCRYPTION:-1}" != "0" ]; then
+  echo "backup: refusing to write an unencrypted backup: no age recipients file at $RECIPIENTS (see deploy/README.md, Backups). Add a recipient, or set BACKUP_REQUIRE_ENCRYPTION=0 to allow plaintext." >&2; exit 1
 else
   echo "backup: WARNING: no age recipients file at $RECIPIENTS, writing an UNENCRYPTED backup (see docs/security.md)" >&2
 fi

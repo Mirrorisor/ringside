@@ -1,7 +1,10 @@
 // Deploy files for the ZK pilot: static checks that pin the fix-wave decisions (no network, no docker).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, writeFileSync, chmodSync, readdirSync, existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const read = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), "utf8");
 
@@ -118,4 +121,61 @@ test("fix minor 1, 5: the runbook says SOCIAL_DOMAIN must equal the /private hos
   const d = read("docs/zk-devnet.md");
   assert.match(d, /`SOCIAL_DOMAIN`[^\n]*must equal the host that serves `\/private`/);
   assert.equal((d.match(/whose price source is not Authority, is (excluded and logged once|logged once and excluded)/g) ?? []).length, 2);
+});
+
+test("OC-04 r1: keeper-only keys come from zk-keeper.env, which only zk-keeper loads (optional); zk-faucet never loads it", () => {
+  const compose = read("deploy/docker-compose.yml");
+  const keeper = compose.slice(compose.indexOf("  zk-keeper:"), compose.indexOf("  zk-faucet:"));
+  const faucet = compose.slice(compose.indexOf("  zk-faucet:"), compose.indexOf("volumes:\n  ringside-data"));
+  assert.match(keeper, /path: zk-keeper\.env\n\s+required: false/);
+  assert.ok(!/zk-keeper\.env/.test(faucet.replace(/\bringside-zk-keeper\b/g, "")), "the faucet does not load zk-keeper.env");
+  assert.ok(!/PYTH_API_KEY|JUPITER_API_KEY/.test(read("deploy/zk.env.example").replace(/^#.*$/gm, "")), "zk.env.example sets no keeper-only key");
+});
+
+test("OC-17b: backup.sh refuses to write a plaintext backup unless BACKUP_REQUIRE_ENCRYPTION=0 is explicit", () => {
+  const dir = mkdtempSync(join(tmpdir(), "bk-")), bin = join(dir, "bin"), dest = join(dir, "backups");
+  spawnSync("mkdir", ["-p", bin]);
+  writeFileSync(join(bin, "docker"), `#!/bin/sh\necho "$@" >> ${join(dir, "docker.log")}\nexit 3\n`); chmodSync(join(bin, "docker"), 0o755);
+  const script = new URL("../../deploy/backup.sh", import.meta.url).pathname;
+  const run = (extra) => spawnSync("bash", [script], { encoding: "utf8", env: { PATH: `${bin}:${process.env.PATH}`, BACKUP_DIR: dest, BACKUP_AGE_RECIPIENTS: join(dir, "none.pub"), ...extra } });
+  const r = run({});
+  assert.notEqual(r.status, 0, "no recipient, default settings: non-zero exit");
+  assert.match(r.stderr, /refusing to write an unencrypted backup/);
+  assert.ok(!existsSync(join(dir, "docker.log")), "it stops before touching the database");
+  assert.deepEqual(readdirSync(dest), [], "nothing written");
+  assert.notEqual(run({ BACKUP_REQUIRE_ENCRYPTION: "1" }).status, 0);
+  const p = run({ BACKUP_REQUIRE_ENCRYPTION: "0" });
+  assert.match(p.stderr, /UNENCRYPTED/, "explicit 0 allows plaintext (with a warning)");
+  assert.ok(existsSync(join(dir, "docker.log")), "explicit 0 proceeds to the dump");
+});
+
+import { startLocalnet } from "../scripts/zk-localnet.mjs";
+
+test("the local validator tests refuse a validator without the BLS12-381 syscalls", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "val-"));
+  writeFileSync(join(dir, "solana-test-validator"), "#!/bin/sh\necho 'solana-test-validator 2.3.13 (src:x)'\n"); chmodSync(join(dir, "solana-test-validator"), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}:${path}`;
+  try { await assert.rejects(startLocalnet(), /4\.3\.0 or later.*2\.3\.13/); } finally { process.env.PATH = path; }
+  assert.doesNotMatch(read("docs/zk-devnet.md"), /local 2\.3 validator can load/);
+});
+
+test("only asset paths fall back to the pilot builds, and a missing asset is not cached as immutable", () => {
+  const c = readFileSync(new URL("../../deploy/Caddyfile", import.meta.url), "utf8");
+  const assets = /handle \/assets\/\* \{[\s\S]*?\n\t\}/.exec(c)?.[0] ?? "";
+  assert.match(assets, /try_files \{path\} \/zk-pilot\{path\} \/zk-pilot-old\{path\}\n/);
+  assert.match(assets, /@built file \{path\} \/zk-pilot\{path\} \/zk-pilot-old\{path\}\n\t\theader @built Cache-Control "public, max-age=31536000, immutable"/);
+  assert.match(c, /try_files \{path\} \/index\.html/);
+});
+
+test("the runbooks: the local validator test runs against the new id before the deploy, which goes through the check", () => {
+  const read = (f) => readFileSync(new URL(`../../docs/${f}`, import.meta.url), "utf8");
+  const d = read("zk-bls12381-cutover.md");
+  const at = (s) => { const i = d.indexOf(s); assert.ok(i >= 0, s); return i; };
+  assert.ok(at("declare_id!") < at("ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int"));
+  assert.ok(at("ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int") < at("--program-id ~/zk-devnet/new-program.json"));
+  assert.match(d, /zk-cutover-check\.mjs [^\n]*--so \.\.\/target\/deploy\/ringside_zk_perps\.so --allow-new && cd \.\./);
+  for (const [cmd] of d.matchAll(/zk-market-admin\.mjs (block-opens|restore-tiers) --rpc[^`]*?\n```/g)) assert.match(cmd, /--yes/, cmd);
+  assert.match(read("zk-devnet.md"), /ZK_LOCALNET_PROGRAM_ID=\$ID npm run test:zk-int/);
+  assert.match(readFileSync(new URL("../scripts/zk-localnet.mjs", import.meta.url), "utf8"), /ZK_LOCALNET_PROGRAM_ID/);
 });

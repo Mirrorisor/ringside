@@ -75,7 +75,7 @@ export class SocialStore implements SocialPort, RevocationPort {
       CREATE TRIGGER IF NOT EXISTS zk_positions_no_delete BEFORE DELETE ON zk_positions BEGIN SELECT RAISE(ABORT, 'a public reveal is permanent'); END;
       CREATE TABLE IF NOT EXISTS zk_theses (id INTEGER PRIMARY KEY AUTOINCREMENT, wallet TEXT NOT NULL, coin TEXT NOT NULL, text TEXT NOT NULL, target REAL, invalidation REAL, account TEXT, created_at INTEGER NOT NULL, commitment TEXT);
       CREATE INDEX IF NOT EXISTS zk_theses_coin ON zk_theses (coin, id);
-      CREATE TABLE IF NOT EXISTS zk_viewkeys (wallet TEXT PRIMARY KEY, view_key TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS zk_viewkeys (wallet TEXT PRIMARY KEY, view_key TEXT NOT NULL, updated_at INTEGER NOT NULL, view_sig TEXT);
       CREATE TABLE IF NOT EXISTS zk_shares (account TEXT PRIMARY KEY, owner TEXT NOT NULL, viewer TEXT NOT NULL, market TEXT NOT NULL, coin TEXT NOT NULL,
         commitment TEXT NOT NULL, box TEXT NOT NULL, shared_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS zk_shares_viewer ON zk_shares (viewer, shared_at);
@@ -88,6 +88,9 @@ export class SocialStore implements SocialPort, RevocationPort {
     for (const [c, t] of [["sealed_account", "TEXT"], ["sealed_commitment", "TEXT"], ["sealed_hash", "TEXT"], ["proved_side", "INTEGER"], ["proved_at", "INTEGER"]] as const) {
       if (!thesisCols.includes(c)) this.db.exec(`ALTER TABLE zk_theses ADD COLUMN ${c} ${t}`);
     }
+    // OC-02: a view key is only used with the wallet's signature over it. Keys stored before the column existed have none and read as missing.
+    const vkCols = (this.db.prepare("PRAGMA table_info(zk_viewkeys)").all() as { name: string }[]).map((c) => c.name);
+    if (!vkCols.includes("view_sig")) this.db.exec("ALTER TABLE zk_viewkeys ADD COLUMN view_sig TEXT");
     if (!cols.includes("ip_hash")) this.db.exec("ALTER TABLE nonces ADD COLUMN ip_hash TEXT NOT NULL DEFAULT ''");
     this.migratePrivacy();
   }
@@ -326,12 +329,13 @@ export class SocialStore implements SocialPort, RevocationPort {
   }
 
   // ---- zk private sharing ----
-  /** The wallet's published view key (base64 of 32 bytes), or null. */
-  getZkViewKey(wallet: string): string | null {
-    return (this.db.prepare("SELECT view_key FROM zk_viewkeys WHERE wallet = ?").get(wallet) as { view_key: string } | undefined)?.view_key ?? null;
+  /** The wallet's published view key and the wallet's signature over it (both base64), or null. A key stored without a signature reads as missing. */
+  getZkViewKey(wallet: string): { viewKey: string; signature: string } | null {
+    const r = this.db.prepare("SELECT view_key, view_sig FROM zk_viewkeys WHERE wallet = ?").get(wallet) as { view_key: string; view_sig: string | null } | undefined;
+    return r && r.view_sig ? { viewKey: r.view_key, signature: r.view_sig } : null;
   }
-  setZkViewKey(wallet: string, viewKey: string, at: number): void {
-    this.db.prepare("INSERT INTO zk_viewkeys (wallet, view_key, updated_at) VALUES (?, ?, ?) ON CONFLICT (wallet) DO UPDATE SET view_key = excluded.view_key, updated_at = excluded.updated_at").run(wallet, viewKey, at);
+  setZkViewKey(wallet: string, viewKey: string, signature: string, at: number): void {
+    this.db.prepare("INSERT INTO zk_viewkeys (wallet, view_key, updated_at, view_sig) VALUES (?, ?, ?, ?) ON CONFLICT (wallet) DO UPDATE SET view_key = excluded.view_key, updated_at = excluded.updated_at, view_sig = excluded.view_sig").run(wallet, viewKey, at, signature);
   }
   /** One viewer per position: sharing an account again replaces the earlier share. */
   putZkShare(s: ZkShare): void {

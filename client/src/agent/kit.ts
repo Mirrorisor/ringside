@@ -14,7 +14,7 @@
 import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction } from "@solana/spl-token";
 import {
-  positionSecrets, commitment, sealMemo, openMemo, openWitness, refreshWitness, settleWitness,
+  positionOpening, newOpening, commitment, openMemo, openWitness, refreshWitness, settleWitness,
   payout, rangeAround, bandNear, rangeOnGrid, openOk, accruedFundingIndex,
   marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx,
   type ZkProgram, type Witness, type Circuit, type ZkProofBytes,
@@ -145,7 +145,7 @@ export class AgentKit {
       const memo = openMemo(this.o.keys.memoKey, publicKey, Uint8Array.from(a.memo));
       let ok = false;
       if (memo) {
-        const sec = await positionSecrets(this.o.keys.masterSecret, publicKey);
+        const sec = await positionOpening(this.o.keys, publicKey, Uint8Array.from(a.memo));
         ok = Buffer.from(be32(await commitment(sec.posSecret, memo.side, memo.N, sec.salt))).equals(Buffer.from(a.commitment));
       }
       const mk = (a.market as PublicKey).toBase58();
@@ -184,10 +184,9 @@ export class AgentKit {
     const fmax = fmaxFor(big(m.raw.maxRatePerHour), big(m.raw.rangeLifetimeSecs));
     const chk = { side, N, C, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.raw.maintBps), maxLev: BigInt(m.raw.maxLev), maxNotional: big(m.raw.maxNotional) };
     if (!openOk(chk)) throw new Error("The proof's safety check would refuse this position at the current price.");
-    const { posSecret, salt } = await positionSecrets(this.o.keys.masterSecret, account);
+    // The memo is sealed first: the salt comes from its fresh nonce. newOpening reads it back and throws if it is wrong, before any proof or signature.
+    const { memo, posSecret, salt, commitment: cm } = await newOpening(this.o.keys, account, { side, N, tierIndex: q.tierIndex, widthBps: quote.widthBps });
     const w = await openWitness({ posSecret, salt, account, owner, seq: 0n, paramsVersion: BigInt(m.raw.paramsVersion), ...chk });
-    const cm = await commitment(posSecret, side, N, salt);
-    const memo = sealMemo(this.o.keys.memoKey, account, { side, N, tierIndex: q.tierIndex, widthBps: quote.widthBps });
     const proof = await this.o.prover.prove("open", w);
     const m2 = await this.priced(q.marketId);
     if (!bandNear(m2.view.bandBps, band.lo, band.hi, m2.markQ64) || !rangeOnGrid(m2.view.rangeWidthsBps, range.lo, range.hi, m2.markQ64))
@@ -221,7 +220,7 @@ export class AgentKit {
     const range = rangeAround(m.markQ64, memo.widthBps);
     const iProof = accruedFundingIndex(big(m.raw.fundingIndex), Number(m.raw.lastFundingTs), big(m.raw.ratePerHour), big(m.raw.maxRatePerHour), m.now - 10);
     const fmax = fmaxFor(big(m.raw.maxRatePerHour), big(a.rangeLifetimeSecs), big(a.refreshSlackSecs));
-    const { posSecret, salt } = await positionSecrets(this.o.keys.masterSecret, pk);
+    const { posSecret, salt } = await positionOpening(this.o.keys, pk, Uint8Array.from(a.memo));
     const w = await refreshWitness({
       posSecret, salt, side: memo.side, N: memo.N, C: big(a.collateral), account: pk, owner: this.o.owner, seq: big(a.seq), paramsVersion: BigInt(a.paramsVersion),
       E: big(a.entryQ64), Isnap: big(a.fundingSnapshot), Inow: iProof, Fmax: fmax, lo: range.lo, hi: range.hi, maintBps: BigInt(a.maintBps),
@@ -246,7 +245,7 @@ export class AgentKit {
     const mint = new PublicKey(m.raw.usdcMint);
     const dest = getAssociatedTokenAddressSync(mint, this.o.owner);
     const P = payout({ side: memo.side, N: memo.N, C: big(a.collateral), E: big(a.entryQ64), M: big(a.closeMarkQ64), Iclose: big(a.closeIndex), Isnap: big(a.fundingSnapshot), maxPayoutMult: BigInt(a.maxPayoutMult) });
-    const { posSecret, salt } = await positionSecrets(this.o.keys.masterSecret, pk);
+    const { posSecret, salt } = await positionOpening(this.o.keys, pk, Uint8Array.from(a.memo));
     const w = await settleWitness({
       posSecret, salt, side: memo.side, N: memo.N, C: big(a.collateral), account: pk, owner: this.o.owner, seq: big(a.seq), paramsVersion: BigInt(a.paramsVersion),
       E: big(a.entryQ64), M: big(a.closeMarkQ64), Isnap: big(a.fundingSnapshot), Iclose: big(a.closeIndex), P, maxPayoutMult: BigInt(a.maxPayoutMult), dest,

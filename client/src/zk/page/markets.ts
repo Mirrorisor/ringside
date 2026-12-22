@@ -5,7 +5,9 @@
 import type { MarketEntry, MarketView } from "./state.js";
 import { MAJOR_PARAMS } from "../pilot-params.js";
 
-type Fetch = (url: string) => Promise<{ status: number; json(): Promise<unknown> }>;
+type Fetch = (url: string, init?: { signal: AbortSignal }) => Promise<{ status: number; json(): Promise<unknown> }>;
+/** How long a request for the market list may take before the page treats it as failed and asks again later. */
+const LIST_TIMEOUT_MS = 10_000;
 
 /** Market ids the program accepts (u32). Anything else in a response is dropped. */
 const isId = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 0xffff_ffff;
@@ -58,11 +60,17 @@ export function fallbackMarkets(marketId: string, coin: string): MarketEntry[] {
  * (or it was dropped by the guard). `fromService` is true only when `markets` is the service's own list.
  */
 export interface LoadedMarkets { markets: MarketEntry[]; complete: boolean; fromService: boolean }
+/**
+ * The build's own market, before (or without) the service's list. With a service to ask it is only read, so existing positions stay manageable:
+ * it is not listed, and no open is offered on it.
+ */
+export const startMarkets = (base: string, fallback: MarketEntry[]): MarketEntry[] => (base ? fallback.map((m) => ({ ...m, discovered: true as const })) : fallback);
+
 export async function loadMarketsInfo(base: string, fallback: MarketEntry[], f?: Fetch, guard?: EndpointGuard): Promise<LoadedMarkets> {
-  const fell = { markets: fallback, complete: false, fromService: false };
+  const fell = { markets: startMarkets(base, fallback), complete: false, fromService: false };
   if (!base) return fell;
   try {
-    const r = await (f ?? ((u: string) => fetch(u)))(`${base}/zk/markets`);
+    const r = await (f ?? ((u: string, init?: { signal: AbortSignal }) => fetch(u, init)))(`${base}/zk/markets`, { signal: AbortSignal.timeout(LIST_TIMEOUT_MS) });
     if (r.status !== 200) return fell;
     const json = await r.json();
     const list = parseMarkets(json, guard);

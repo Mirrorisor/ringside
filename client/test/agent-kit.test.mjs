@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { AgentKit, SpendGuard } from "../dist/agent/kit.js";
 import { loadSecrets, kitKeys } from "../dist/agent/node.js";
-import { zkProgram, marketPda, accountPda, deriveKeys, sealMemo, commitment, positionSecrets, signInMessage } from "../dist/zk/index.js";
+import { zkProgram, marketPda, accountPda, deriveKeys, newOpening, signInMessage } from "../dist/zk/index.js";
 
 const Q = 1n << 64n;
 const idl = JSON.parse(readFileSync(new URL("../../target/idl/ringside_zk_perps.json", import.meta.url)));
@@ -83,12 +83,11 @@ test("the spending guard refuses above the per-open and open-at-once limits", as
 async function ourAccount(status = { open: {} }) {
   const market = marketPda(programId, 1);
   const pk = accountPda(programId, market, owner, 7n);
-  const sec = await positionSecrets(keys.masterSecret, pk);
   const N = 198_000_000n;
-  const cm = await commitment(sec.posSecret, 0, N, sec.salt);
-  const be = Buffer.from(cm.toString(16).padStart(64, "0"), "hex");
+  const op = await newOpening(keys, pk, { side: 0, N, tierIndex: 0, widthBps: 1500 });
+  const be = Buffer.from(op.commitment.toString(16).padStart(64, "0"), "hex");
   return [pk.toBase58(), {
-    market, owner, accountId: 7n, commitment: [...be], memo: sealMemo(keys.memoKey, pk, { side: 0, N, tierIndex: 0, widthBps: 1500 }), status,
+    market, owner, accountId: 7n, commitment: [...be], memo: op.memo, status,
     collateral: 99_000_000n, lo: 85n * Q, hi: 115n * Q, rangeExpiry: 90_000, entryQ64: 100n * Q, fundingSnapshot: 0n, closeIndex: 0n, closeMarkQ64: 110n * Q,
     seq: 1n, paramsVersion: 1, maintBps: 1000, rangeLifetimeSecs: 86_400n, refreshSlackSecs: 0n, maxPayoutMult: 10,
   }];

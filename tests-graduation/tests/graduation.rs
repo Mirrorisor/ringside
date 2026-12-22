@@ -63,7 +63,7 @@ async fn sold_out_curve_graduates_into_a_raydium_pool_with_lp_burned() {
             fee_recipient, insurance_recipient: fee_recipient, metadata: launch::metaplex::metadata_address(&m), token_metadata_program: launch::metaplex::PROGRAM, token_program: spl_token::ID,
             associated_token_program: spl_associated_token_account::ID, system_program: system_program::ID,
         }.to_account_metas(None),
-        data: launch::instruction::CreateToken { args: launch::CreateTokenArgs { name: "Grad".into(), symbol: "GRAD".into(), uri: String::new(), dev_buy_lamports: 0 } }.data(),
+        data: launch::instruction::CreateToken { args: launch::CreateTokenArgs { name: "Grad".into(), symbol: "GRAD".into(), uri: String::new(), dev_buy_lamports: 0, window_slots: 0, cap_bps: 0 } }.data(),
     }], &[&creator, &mint]).await;
 
     // Perps vault and the token's market, live from launch.
@@ -321,4 +321,81 @@ async fn sold_out_curve_graduates_into_a_raydium_pool_with_lp_burned() {
     assert!(pool_move < -0.5, "the dump moved the pool a lot");
     assert!(moved < -0.25, "mark follows the pool down");
     assert!(moved >= -0.2776, "but no faster than 15% per window (two windows)");
+}
+
+/// An opening batch that crosses at the cap, then sells out and migrates: the pool opens at
+/// the curve's final price as without a batch, and the batch's tokens and refunds, which
+/// migration doesn't touch, are still claimed in full afterwards.
+#[tokio::test]
+async fn batched_launch_graduates_and_leftover_claims_still_pay() {
+    let mut f = Fx::new_with(150, 2_500, 0).await;
+    let depositors: Vec<(Keypair, u64)> = vec![(Keypair::new(), SOL / 10), (Keypair::new(), 3 * SOL / 10), (Keypair::new(), SOL / 2)];
+    for (k, lamports) in &depositors {
+        f.fund(k.pubkey(), SOL).await;
+        f.deposit(k, *lamports).await;
+    }
+    let gross: u64 = depositors.iter().map(|d| d.1).sum();
+    let c = f.curve_state().await;
+    assert_eq!((c.opening_status, c.batch_gross_lamports, c.batch_depositors), (launch::OPENING_WINDOW, gross, 3));
+
+    // The first claim waits for the window; a claim after it crosses the batch.
+    let first = depositors[0].0.pubkey();
+    assert!(f.try_send(&[f.claim_ix(first)], &[]).await.is_err(), "no claim in the window");
+    let slot = f.ctx.banks_client.get_root_slot().await.unwrap();
+    f.ctx.warp_to_slot(slot + 200).unwrap();
+    f.try_send(&[f.claim_ix(first)], &[]).await.expect("first claim crosses");
+    let crossed = f.curve_state().await;
+    assert_eq!(crossed.opening_status, launch::OPENING_CROSSED);
+    assert_eq!(crossed.batch_tokens_out, launch::opening_cap_tokens(2_500), "the 25% cap binds on the devnet curve");
+    assert!(crossed.batch_spent_lamports < gross);
+
+    // The market opens once selling does; the curve sells out and migrates.
+    let slot = f.ctx.banks_client.get_root_slot().await.unwrap();
+    f.ctx.warp_to_slot(slot + launch::SELL_PAUSE_SLOTS).unwrap();
+    f.create_market().await;
+    let done = f.sell_out().await;
+    let ours = PoolKeys::new(launch::launch_pool_address(&f.mint), f.mint);
+    f.migrate(&ours).await.expect("migrate");
+    let pool_sol = token_amount(&mut f.ctx, ours.sol_vault).await;
+    let pool_tokens = token_amount(&mut f.ctx, ours.tok_vault).await;
+    let curve_final = ((done.virtual_sol as u128) << 64) / done.virtual_tokens as u128;
+    let pool_open = ((pool_sol as u128) << 64) / pool_tokens as u128;
+    assert!(pool_open.abs_diff(curve_final) * 10_000 / curve_final <= 1, "pool opens at the curve price");
+
+    // The vault still holds exactly what the other two depositors are owed, and they're paid in full.
+    let (t0, _) = launch::claim_amounts(depositors[0].1, &crossed).unwrap();
+    let left = crossed.batch_tokens_out - t0;
+    assert_eq!(token_amount(&mut f.ctx, f.curve_vault).await, left);
+    for (k, lamports) in &depositors[1..] {
+        let before = f.ctx.banks_client.get_balance(k.pubkey()).await.unwrap();
+        f.try_send(&[f.claim_ix(k.pubkey())], &[]).await.expect("claim after migration");
+        let (t, r) = launch::claim_amounts(*lamports, &crossed).unwrap();
+        assert_eq!(token_amount(&mut f.ctx, get_associated_token_address(&k.pubkey(), &f.mint)).await, t);
+        assert!(f.ctx.banks_client.get_balance(k.pubkey()).await.unwrap() >= before + r, "refund paid after migration");
+    }
+    let dust = token_amount(&mut f.ctx, f.curve_vault).await;
+    assert!(dust < 3, "only rounding dust stays in the vault: {dust}");
+    let m = f.curve_state().await;
+    assert!(m.migrated && m.real_sol == 0);
+}
+
+/// H2: a curve that sells out during the sell pause migrates only once the pause is over, so the
+/// pool is no way round it.
+#[tokio::test]
+async fn a_curve_that_sells_out_during_the_sell_pause_waits_to_migrate() {
+    let mut f = Fx::new_with(150, 2_500, 0).await;
+    let k = Keypair::new();
+    f.fund(k.pubkey(), SOL).await;
+    f.deposit(&k, SOL / 2).await;
+    let slot = f.ctx.banks_client.get_root_slot().await.unwrap();
+    f.ctx.warp_to_slot(slot + 200).unwrap();
+    f.try_send(&[f.claim_ix(k.pubkey())], &[]).await.unwrap();
+    let opened = f.curve_state().await.opened_slot;
+    let done = f.sell_out().await;
+    assert!(done.complete);
+    let ours = PoolKeys::new(launch::launch_pool_address(&f.mint), f.mint);
+    let e = f.migrate(&ours).await.expect_err("sold out during the pause");
+    assert!(format!("{e:?}").contains(&format!("Custom({})", launch::LaunchError::NotReadyToMigrate as u32 + 6000)), "{e:?}");
+    f.ctx.warp_to_slot(opened + launch::SELL_PAUSE_SLOTS).unwrap();
+    f.migrate(&ours).await.expect("migrate once selling is open");
 }

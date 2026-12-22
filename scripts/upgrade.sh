@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Ringside devnet upgrade: graduation to Raydium + live Pyth SOL/USD.
 #   1. Builds both programs with the devnet feature (0.5 virtual SOL curves).
-#   2. Upgrades both programs in place (same IDs), one at a time, checking SOL
-#      before each and extending the program accounts if they grew.
-#   3. Resizes existing curves and markets for the creator_fees_locked field (resize-accounts.ts).
+#   2. Upgrades the launch program in place (same ID), then resizes every existing curve
+#      (resize-accounts.ts; the new window fields read as no window), then upgrades perps.
+#      It stops if a curve is left at the old size. SOL is checked before each upgrade and
+#      the program accounts are extended if they grew.
+#   3. Resizes existing markets and withdrawal requests to the current layout.
 #   4. Restarts the keeper (now on Pyth) and relayer.
 #   5. Sets devnet fees/caps, runs the graduation test and the creator-fee test.
 # Safe to re-run: every step picks up where it left off.
@@ -11,6 +13,7 @@ set -euo pipefail
 . "$HOME/.cargo/env" 2>/dev/null || true
 export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
 cd "$(dirname "$0")/.."
+. scripts/sbf-common.sh
 say() { printf '\n\033[1m▸ %s\033[0m\n' "$*"; }
 
 KEYFILE=${HELIUS_KEY_FILE:-/mnt/c/Users/glyde/Documents/helius-key.txt}
@@ -26,7 +29,7 @@ WALLET="$HOME/.config/solana/id.json"
 redact() { sed -E 's/api-key=[A-Za-z0-9-]+/api-key=<redacted>/g'; }
 
 build() { # build [anchor args...]
-  anchor build "$@" -- --features devnet 2>&1 | redact > /tmp/ringside-build.log || { tail -30 /tmp/ringside-build.log; exit 1; }
+  sbf_build "$@" -- --features devnet 2>&1 | redact > /tmp/ringside-build.log || { tail -30 /tmp/ringside-build.log; exit 1; }
   tail -3 /tmp/ringside-build.log
   stack_check
 }
@@ -40,8 +43,10 @@ if grep -qi "stack offset" /tmp/ringside-build.log; then
   exit 1
 fi
 }
-say "Building with the devnet feature"
+say "Building with the devnet feature (SBPFv3)"
+require_sbf_toolchain
 build
+require_sbpfv3 target/deploy/ringside_perps.so target/deploy/ringside_launch.so
 
 # --- Upgrade, one program at a time ---------------------------------------------------
 # Each upgrade temporarily holds about the program's size in SOL (refunded when it
@@ -94,14 +99,20 @@ for p in ringside_perps ringside_launch; do
   fi
 done
 
-for p in ringside_perps ringside_launch; do
+# Order: launch, resize the curves, perps. The new programs read a curve at its new size only, so
+# until a curve is resized neither can load it (buys, sells and, in perps, liquidations fail). Old
+# perps reads a resized curve fine (extra bytes at the end are ignored), so resizing before the
+# perps upgrade means the new perps never meets an old curve. The opening batch needs both programs,
+# so a failed step stops here and this script is re-run.
+upgrade_program() { # upgrade_program <name>
+  local p=$1
   id=$(solana address -k target/deploy/$p-keypair.json)
   size=$(stat -c%s target/deploy/$p.so)
   cur=$(solana program show "$id" --url "$RPC" --output json | node -pe 'JSON.parse(require("fs").readFileSync(0)).dataLen')
   grow=$(( size > cur ? size - cur + 4096 : 0 ))
   if solana program dump "$id" /tmp/$p.onchain.so --url "$RPC" >/dev/null 2>&1 && cmp -s -n "$size" target/deploy/$p.so /tmp/$p.onchain.so; then
     say "$p is already up to date on devnet"
-    continue
+    return 0
   fi
   say "Upgrading $p ($size bytes, on chain $cur)"
   need=$(( (grow + size + 400) * lamports_per_byte + 20000000 ))
@@ -111,6 +122,7 @@ for p in ringside_perps ringside_launch; do
     CARGO_PROFILE_RELEASE_OPT_LEVEL=s build -p "$p"
     size=$(stat -c%s target/deploy/$p.so)
     grow=$(( size > cur ? size - cur + 4096 : 0 ))
+    require_sbpfv3 target/deploy/$p.so
     echo "  $p is now $size bytes"
   fi
   ensure $(( (grow + size + 400) * lamports_per_byte + 20000000 )) "the $p upgrade"
@@ -125,12 +137,21 @@ for p in ringside_perps ringside_launch; do
     sleep 5
     [ $try = 3 ] && { echo "Upgrade failed after 3 tries. Run this again."; exit 1; }
   done
-done
-# Layout migration: Curve and Market gained creator_fees_locked (8 bytes). Grow the existing
-# accounts before anything that reads them runs (the keeper and relayer restart below).
-# Re-runs are harmless: accounts already at full size are skipped. A failure stops the upgrade here.
-say "Resizing existing curves and markets (creator_fees_locked field)"
-(cd client && ANCHOR_PROVIDER_URL=$RPC ANCHOR_WALLET=$WALLET npx tsx scripts/resize-accounts.ts 2>&1 | sed -u -E 's/api-key=[A-Za-z0-9-]+/api-key=<redacted>/g' | tee "$LOG/resize.log")
+}
+
+resize() { # resize <log name> [resize-accounts args...]
+  local log=$1; shift
+  (cd client && ANCHOR_PROVIDER_URL=$RPC ANCHOR_WALLET=$WALLET npx tsx scripts/resize-accounts.ts "$@" 2>&1 | sed -u -E 's/api-key=[A-Za-z0-9-]+/api-key=<redacted>/g' | tee "$LOG/$log")
+}
+
+upgrade_program ringside_launch
+# A failure stops the upgrade here (set -e, pipefail). Re-runs are harmless: full-size accounts are skipped.
+say "Resizing existing curves"
+resize resize-curves.log --curves-only
+upgrade_program ringside_perps
+# Grow these before anything that reads them runs (the keeper and relayer restart below).
+say "Resizing existing markets and withdrawal requests"
+resize resize.log
 
 GRAD_TEST=1
 if [ "$(bal)" -lt 2100000000 ]; then
