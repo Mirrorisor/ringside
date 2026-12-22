@@ -148,3 +148,14 @@ test("OC-17b: backup.sh refuses to write a plaintext backup unless BACKUP_REQUIR
   assert.match(p.stderr, /UNENCRYPTED/, "explicit 0 allows plaintext (with a warning)");
   assert.ok(existsSync(join(dir, "docker.log")), "explicit 0 proceeds to the dump");
 });
+
+import { startLocalnet } from "../scripts/zk-localnet.mjs";
+
+test("the local validator tests refuse a validator without the BLS12-381 syscalls", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "val-"));
+  writeFileSync(join(dir, "solana-test-validator"), "#!/bin/sh\necho 'solana-test-validator 2.3.13 (src:x)'\n"); chmodSync(join(dir, "solana-test-validator"), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}:${path}`;
+  try { await assert.rejects(startLocalnet(), /4\.3\.0 or later.*2\.3\.13/); } finally { process.env.PATH = path; }
+  assert.doesNotMatch(read("docs/zk-devnet.md"), /local 2\.3 validator can load/);
+});

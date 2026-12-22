@@ -261,6 +261,7 @@ async fn lp_withdraw_below_reserve_fails() {
 /// Build first: `cargo build-sbf --manifest-path programs/ringside_zk_perps/Cargo.toml --features test-hooks --sbf-out-dir /tmp/zk-sbf-test`
 /// (or set `ZK_SBF_DIR`). Skipped when the .so is missing.
 #[tokio::test]
+#[ignore = "solana-program-test 2.3 has no BLS12-381 syscalls; scripts/check-zk-compute.sh measures compute on a 4.3.0 validator"]
 async fn verify_cu_on_sbf() {
     let dir = std::env::var("ZK_SBF_DIR").unwrap_or_else(|_| "/tmp/zk-sbf-test".into());
     if !std::path::Path::new(&dir).join("ringside_zk_perps.so").exists() {

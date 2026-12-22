@@ -1,8 +1,9 @@
 // Local validator for the ZK perps integration test.
 //   node scripts/zk-localnet.mjs start   (foreground; Ctrl-C stops it and removes the ledger)
 // or import { startLocalnet } and call `await net.stop()` (also stops on exit / SIGINT / SIGTERM / uncaught error).
-// Loads the devnet-feature .so (build: anchor build -p ringside_zk_perps -- --features devnet) at the dev program id.
-import { spawn } from "node:child_process";
+// Loads the devnet-feature SBPFv3 .so (build: docs/zk-devnet.md step 2) at the dev program id. Needs solana-test-validator 4.3.0 or later:
+// older runtimes lack the BLS12-381 syscalls, so no proof verifies on them.
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -22,6 +23,12 @@ function findBin(name) {
   for (const d of dirs) if (d && existsSync(path.join(d, name))) return path.join(d, name);
   throw new Error(`${name} not found on PATH`);
 }
+function validatorBin() {
+  const bin = findBin("solana-test-validator");
+  const version = /(\d+)\.(\d+)\.(\d+)/.exec(execFileSync(bin, ["--version"], { encoding: "utf8" }));
+  if (!version || Number(version[1]) * 1000 + Number(version[2]) < 4003) throw new Error(`solana-test-validator 4.3.0 or later is needed (BLS12-381 syscalls); found ${version?.[0] ?? "an unknown version"}`);
+  return bin;
+}
 /** The program id is the dev keypair's public key (the keypair file is never read into a log or committed). */
 export function programIdFromKeypair() {
   return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(PROGRAM_KEYPAIR, "utf8")))).publicKey;
@@ -29,8 +36,9 @@ export function programIdFromKeypair() {
 
 /** Starts a fresh validator and waits until it answers getHealth "ok" and produces slots. */
 export async function startLocalnet({ rpcPort = 18899 + Math.floor(Math.random() * 500) * 3, quiet = true, so = process.env.ZK_LOCALNET_SO || SO } = {}) {
-  // `so` (or env ZK_LOCALNET_SO) loads another build, e.g. the v0 (sbpf-solana-solana) one, which the 2.3 validator can load; target/deploy is never touched.
-  if (!existsSync(so)) throw new Error(`missing ${so}: build it first (anchor build -p ringside_zk_perps -- --features devnet)`);
+  // `so` (or env ZK_LOCALNET_SO) loads another build; target/deploy is never touched.
+  const validator = validatorBin();
+  if (!existsSync(so)) throw new Error(`missing ${so}: build it first (docs/zk-devnet.md step 2)`);
   const programId = programIdFromKeypair();
   const ledger = mkdtempSync(path.join(tmpdir(), "zk-ledger-"));
   const url = `http://127.0.0.1:${rpcPort}`;
@@ -40,7 +48,7 @@ export async function startLocalnet({ rpcPort = 18899 + Math.floor(Math.random()
     "--reset", "--quiet", "--ledger", ledger, "--rpc-port", String(rpcPort), "--faucet-port", String(rpcPort + 2),
     "--bind-address", "127.0.0.1", "--upgradeable-program", programId.toBase58(), so, admin.publicKey.toBase58(),
   ];
-  const proc = spawn(findBin("solana-test-validator"), args, { stdio: quiet ? "ignore" : "inherit", detached: true });
+  const proc = spawn(validator, args, { stdio: quiet ? "ignore" : "inherit", detached: true });
   let stopped = false;
   let exited = false;
   proc.on("exit", () => { exited = true; });
