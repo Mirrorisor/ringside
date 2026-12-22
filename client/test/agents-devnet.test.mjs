@@ -127,3 +127,27 @@ test("off by default: no deploy compose profile runs an agent or payment service
   const compose = readFileSync(new URL("../../deploy/docker-compose.yml", import.meta.url), "utf8");
   assert.doesNotMatch(compose, /facilitator|issuer|INDEXER_|mcp-cli|indexer\/main/i);
 });
+
+test("the kit's process needs a market list and a whole guard, and says when no authority is set", async () => {
+  const dev = await node(DEVNET_GENESIS_HASH);
+  try {
+    const good = {
+      cluster: "devnet", rpc: dev.url, programId: address(), keypair: [...Keypair.generate().secretKey], markets: [1], zkDir: tmp(), idlPath,
+      guard: { maxCollateralPerOpen: "1", maxOpensPerDay: 1, maxOpenCollateral: "1" },
+    };
+    const start = async (s) => {
+      const file = join(tmp(), "secrets.json");
+      writeFileSync(file, JSON.stringify(s), { mode: 0o600 });
+      return run("agent/mcp-cli.js", { RINGSIDE_AGENT_SECRETS: file });
+    };
+    const ok = await start(good);
+    assert.equal(ok.code, 0, ok.out);
+    assert.match(ok.out, /authority/);
+    assert.doesNotMatch((await start({ ...good, authority: address() })).out, /authority/);
+    for (const [bad, why] of [[{ markets: undefined }, /markets/], [{ markets: [] }, /markets/], [{ guard: { maxCollateralPerOpen: "1", maxOpenCollateral: "1" } }, /guard/]]) {
+      const r = await start({ ...good, ...bad });
+      assert.equal(r.code, 1, r.out);
+      assert.match(r.out, why);
+    }
+  } finally { dev.server.close(); }
+});

@@ -15,6 +15,7 @@ import { LiveProof } from "../zk/watchtower-live.js";
 import { detectCluster } from "../cluster.js";
 import { programIds } from "../programids.js";
 import type { ChainPort, KitProver } from "./kit.js";
+import type { GuardLimits } from "./limit.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -26,7 +27,10 @@ export function loadSecrets(path: string, workDir: string = process.cwd()): KitS
   const rel = relative(resolve(workDir), abs);
   if (!rel.startsWith("..") && !isAbsolute(rel)) throw new Error("Keep the kit's secrets file outside the working folder the model can read.");
   if (process.platform !== "win32" && (statSync(abs).mode & 0o077) !== 0) throw new Error("The kit's secrets file must be readable by its owner only (chmod 600).");
-  const s = JSON.parse(readFileSync(abs, "utf8")) as KitSecrets;
+  const raw = readFileSync(abs, "utf8");
+  let s: KitSecrets;
+  // The parser's own message quotes the file, which holds the key.
+  try { s = JSON.parse(raw) as KitSecrets; } catch { throw new Error("The kit's secrets file is not valid JSON."); }
   if (!["devnet", "localnet", "mainnet"].includes(s.cluster)) throw new Error("Unknown cluster in the secrets file.");
   if (!Array.isArray(s.keypair) || s.keypair.length !== 64) throw new Error("The secrets file has no 64-byte keypair.");
   return s;
@@ -34,9 +38,33 @@ export function loadSecrets(path: string, workDir: string = process.cwd()): KitS
 
 /** Refuses to run against mainnet, or against a cluster other than the one the secrets file names. A failed lookup is not devnet. */
 export async function assertKitCluster(declared: KitSecrets["cluster"], getGenesisHash: () => Promise<string>): Promise<void> {
-  const actual = await detectCluster(getGenesisHash);
+  let genesis: string;
+  try { genesis = await getGenesisHash(); } catch { throw new Error("The RPC's cluster could not be read, so it is not confirmed as devnet."); }
+  const actual = await detectCluster(async () => genesis);
   if (declared === "mainnet" || actual === "mainnet") throw new Error("The agent kit is devnet only until the outside audit.");
   if (declared === "devnet" && actual !== "devnet") throw new Error("The secrets file says devnet, but the RPC could not be confirmed as devnet.");
+}
+
+const GUARD_FIELDS = ["maxCollateralPerOpen", "maxOpensPerDay", "maxOpenCollateral", "maxUsdcPerDay", "maxLamportsPerDay"];
+
+/** The secrets file's guard: three limits are required, unknown names are refused, amounts are whole base units. */
+export function parseGuard(g: unknown): GuardLimits {
+  const bad = (what: string) => new Error(`The secrets file's guard is not valid: ${what}.`);
+  if (!g || typeof g !== "object" || Array.isArray(g)) throw bad("it is missing");
+  const o = g as Record<string, unknown>;
+  const unknown = Object.keys(o).find((k) => !GUARD_FIELDS.includes(k));
+  if (unknown) throw bad(`unknown field "${unknown.slice(0, 40)}"`);
+  const amount = (k: string): bigint => {
+    const v = o[k];
+    if ((typeof v === "string" && /^\d{1,20}$/.test(v)) || (Number.isSafeInteger(v) && (v as number) >= 0)) return BigInt(v as string | number);
+    throw bad(`${k} must be a whole number of base units`);
+  };
+  if (!Number.isSafeInteger(o.maxOpensPerDay) || (o.maxOpensPerDay as number) < 0) throw bad("maxOpensPerDay must be a whole number");
+  return {
+    maxCollateralPerOpen: amount("maxCollateralPerOpen"), maxOpensPerDay: o.maxOpensPerDay as number, maxOpenCollateral: amount("maxOpenCollateral"),
+    ...(o.maxUsdcPerDay === undefined ? {} : { maxUsdcPerDay: amount("maxUsdcPerDay") }),
+    ...(o.maxLamportsPerDay === undefined ? {} : { maxLamportsPerDay: amount("maxLamportsPerDay") }),
+  };
 }
 
 /** Signs the page's own sign-in message with the kit's key, so the kit finds the same positions the page would. */
@@ -45,7 +73,7 @@ export async function kitKeys(kp: Keypair, programId: PublicKey, cluster: KitSec
   return deriveKeys(ed25519.sign(msg, kp.secretKey.slice(0, 32)));
 }
 
-export function anchorChain(connection: Connection, program: any, signer: Keypair): ChainPort {
+export function anchorChain(connection: Connection, program: any, signer: Keypair, declared: KitSecrets["cluster"] = "devnet"): ChainPort {
   const programId: PublicKey = program.programId;
   const proofs = proofOfIdl(program.idl);
   const live = proofs ? new LiveProof(connection, programId, proofs) : undefined;
@@ -57,12 +85,8 @@ export function anchorChain(connection: Connection, program: any, signer: Keypai
     tx.sign(signer);
     return { tx, bh };
   };
-  // Whatever the caller declared, nothing is signed for mainnet.
-  let cluster: Promise<string> | undefined;
-  const notMainnet = async () => {
-    cluster ??= connection.getGenesisHash();
-    if ((await detectCluster(() => cluster!)) === "mainnet") throw new Error("The agent kit is devnet only until the outside audit.");
-  };
+  // Read before every signature, never remembered: the RPC behind a URL can change, and a failed read is not an answer.
+  const notMainnet = () => assertKitCluster(declared, () => connection.getGenesisHash());
   return {
     async proofStatus() { return live ? live.check() : { status: "unreadable" as const, why: "the IDL names no proofs" }; },
     async simulate(ixs) {

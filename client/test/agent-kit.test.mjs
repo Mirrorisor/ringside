@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { AgentKit, SpendGuard } from "../dist/agent/kit.js";
-import { loadSecrets, kitKeys, nodeProver, assertKitCluster, anchorChain } from "../dist/agent/node.js";
+import { loadSecrets, kitKeys, nodeProver, assertKitCluster, anchorChain, parseGuard } from "../dist/agent/node.js";
 import * as snarkjs from "snarkjs";
 import { generateKeyPairSigner } from "@solana/kit";
 import { buildExactPayment } from "../dist/credits/kit.js";
@@ -304,6 +304,128 @@ test("the kit's process refuses a mainnet RPC, or one that is not what the secre
   await assert.rejects(assertKitCluster("devnet", async () => { throw new Error("down"); }), /devnet/);
   await assertKitCluster("devnet", is(DEVNET_GENESIS_HASH));
   await assertKitCluster("localnet", is("SomeOtherGenesis"));
+  await assert.rejects(assertKitCluster("localnet", async () => { throw new Error("down"); }), /could not be read/);
+});
+
+// ---- the kit's own limits and files --------------------------------------------------------------------------------------------------
+
+test("the chain port signs nothing when the cluster cannot be read, and asks again each time", async () => {
+  let genesis = async () => { throw new Error("down"); }, reads = 0, built = 0;
+  const connection = {
+    getGenesisHash: () => { reads++; return genesis(); },
+    getLatestBlockhash: async () => { built++; throw new Error("reached the send"); },
+  };
+  const ix = [{ programId: program.programId, keys: [], data: Buffer.alloc(0) }];
+  for (const declared of ["devnet", "localnet"]) {
+    const port = anchorChain(connection, program, Keypair.generate(), declared);
+    genesis = async () => { throw new Error("down"); };
+    await assert.rejects(port.send(ix), /could not be read/);
+    genesis = async () => "SomeOtherGenesis";
+    if (declared === "devnet") await assert.rejects(port.send(ix), /confirmed as devnet/);
+    else await assert.rejects(port.send(ix), /reached the send/);
+    genesis = async () => DEVNET_GENESIS_HASH;
+    await assert.rejects(port.send(ix), /reached the send/);
+    genesis = async () => MAINNET_GENESIS_HASH;
+    await assert.rejects(port.send(ix), /devnet only/);
+  }
+  assert.equal(reads, 8);
+  assert.equal(built, 3);
+});
+
+test("a second kit on the same spending file is refused until the first lets go", () => {
+  const ledgerFile = join(mkdtempSync(join(tmpdir(), "kit-lock-")), "data", "spend-guard.json");
+  const first = kit(fakeChain(), { ledgerFile });
+  assert.throws(() => kit(fakeChain(), { ledgerFile }), /holds/);
+  first.release();
+  kit(fakeChain(), { ledgerFile }).release();
+});
+
+test("the kit quotes and opens only on the markets in its list", async () => {
+  const c = fakeChain(); const asked = [];
+  const k = kit(c, { marketIds: [1], confirm: async (w) => { asked.push(w); return true; } });
+  await assert.rejects(k.quote({ ...q, marketId: 7 }), /not in the kit's list/);
+  await assert.rejects(k.open({ ...q, marketId: 7 }), /not in the kit's list/);
+  assert.equal(asked.length + c.sent.length, 0);
+  await k.open(q);
+});
+
+test("a market of an authority the kit does not trust is refused before anyone is asked", async () => {
+  const asked = [];
+  await assert.rejects(kit(fakeChain(), { expectedAuthority: Keypair.generate().publicKey.toBase58(), confirm: async (w) => { asked.push(w); return true; } }).open(q), /authority/);
+  assert.equal(asked.length, 0);
+});
+
+test("a guard with a missing or malformed limit is refused, never unlimited", () => {
+  const good = { maxCollateralPerOpen: "200000000", maxOpensPerDay: 2, maxOpenCollateral: "300000000" };
+  assert.deepEqual(parseGuard(good), guard);
+  assert.equal(parseGuard({ ...good, maxUsdcPerDay: 0 }).maxUsdcPerDay, 0n);
+  assert.equal(parseGuard({ ...good, maxLamportsPerDay: "7" }).maxLamportsPerDay, 7n);
+  for (const bad of [
+    undefined, {}, { ...good, maxOpensPerDay: undefined }, { ...good, maxOpensPerDay: "2" }, { ...good, maxOpensPerDay: -1 }, { ...good, maxOpensPerDay: 1.5 },
+    { ...good, maxCollateralPerOpen: undefined }, { ...good, maxOpenCollateral: "1e9" }, { ...good, maxUsdcPerDay: "" }, { ...good, maxUsdcPerDay: -1 },
+    { ...good, maxOpenPerDay: 2 },
+  ]) assert.throws(() => parseGuard(bad), /guard/, JSON.stringify(bad));
+  assert.throws(() => new SpendGuard({ maxCollateralPerOpen: 1n, maxOpenCollateral: 1n }), /guard/);
+  assert.equal(new SpendGuard({ ...guard, maxUsdcPerDay: 0n }).overDaily(1n) === null, false);
+});
+
+test("a clock that jumps forward and back does not erase what was spent", () => {
+  const file = join(mkdtempSync(join(tmpdir(), "kit-clock-")), "spend-guard.json");
+  const day = 86_400_000; let now = 100 * day;
+  const g = new SpendGuard({ ...guard, maxUsdcPerDay: 100n }, () => now, file);
+  g.reserve(100n);
+  now += 2 * day;
+  g.reserve(1n);
+  now -= 2 * day;
+  assert.throws(() => g.reserve(1n), /daily spending limit/);
+  assert.equal(g.spentToday(), 100n, "the refused reading is the whole budget");
+  now += 3 * day;
+  assert.equal(g.spentToday(), 0n);
+});
+
+test("the daily SOL limit covers opens with their rent, and refreshes, and keeps enough back to close", async () => {
+  const rent = 4_029_840n;
+  const two = fakeChain();
+  const k = kit(two, { guard: { ...roomy, maxLamportsPerDay: rent + 5_000n + 1_000_000n } });
+  await k.open(q);
+  await assert.rejects(k.open(q), /SOL/);
+  assert.equal(two.sent.length, 1);
+
+  const [key, a] = await ourAccount();
+  const c = fakeChain(new Map([[key, a]]));
+  const r = kit(c, { guard: { ...roomy, maxLamportsPerDay: 210_000n } });
+  await r.refresh(key);
+  await r.refresh(key);
+  await assert.rejects(r.refresh(key), /SOL/);
+  await r.close(key);
+  assert.equal(c.sent.length, 3);
+});
+
+test("an open that is proven never to have landed gives its SOL back", async () => {
+  const c = timingOut();
+  const k = kit(c, { guard: { ...roomy, maxLamportsPerDay: 4_034_840n + 1_000_000n } });
+  await assert.rejects(k.open(q), /timed out/);
+  c.expired = async () => true;
+  await assert.rejects(k.open(q), /timed out/);
+  assert.equal(c.sent.length, 2);
+});
+
+test("reclaim closes a settled account of this key and nothing else", async () => {
+  const [key, done] = await ourAccount({ done: {} });
+  const c = fakeChain(new Map([[key, done]]));
+  await kit(c).reclaim(key);
+  assert.equal(c.sent.length, 1);
+  assert.equal(c.sent[0][0].programId.equals(programId), true);
+  const [k2, open] = await ourAccount();
+  await assert.rejects(kit(fakeChain(new Map([[k2, open]]))).reclaim(k2), /not settled/);
+  const [k3, theirs] = await ourAccount({ done: {} });
+  await assert.rejects(kit(fakeChain(new Map([[k3, { ...theirs, owner: Keypair.generate().publicKey }]]))).reclaim(k3), /another key/);
+});
+
+test("a damaged secrets file is refused without quoting any of it", () => {
+  const f = join(mkdtempSync(join(tmpdir(), "kit-bad-")), "s.json");
+  writeFileSync(f, '{"keypair":[23,60,97,,134,171,2]}', { mode: 0o600 });
+  assert.throws(() => loadSecrets(f, "/nowhere"), (e) => /not valid JSON/.test(e.message) && !/23|134|\[/.test(e.message));
 });
 
 // ---- real proofs ----------------------------------------------------------------------------------------------------------------------

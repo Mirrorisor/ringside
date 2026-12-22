@@ -408,3 +408,43 @@ test("the question for an open is the kit's own plan of what it will send, asked
   assert.match((await p).result.content[0].text, /did not allow/);
   assert.deepEqual(t.log, []);
 });
+
+test("open and quote refuse a market that is not in the list, before the user is asked", async () => {
+  const { s, out, log, init } = session({}, { elicitation: {} });
+  await init();
+  for (const name of ["quote", "open"]) assert.match((await call(s, name, { ...q, marketId: 7 })).result.content[0].text, /not in the kit's list/, name);
+  assert.equal(out.length + log.length, 0);
+});
+
+test("a credit question answered after midnight counts in the day it is answered", async () => {
+  let now = 10 * 86_400_000 - 1000;
+  const bought = [];
+  const credits = { count: () => 0, price: (n) => BigInt(n), buy: async (n) => { bought.push(n); return n; } };
+  const { s, out, init } = session({ credits, now: () => now, maxCreditsPerDay: 1000 }, { elicitation: {} });
+  await init();
+  const answer = async (p, later = 0) => {
+    await new Promise((r) => setImmediate(r));
+    now += later;
+    const ask = out.filter((m) => m.method === "elicitation/create").at(-1);
+    await s.handle({ jsonrpc: "2.0", id: ask.id, result: { action: "accept", content: { confirm: true } } });
+    return p;
+  };
+  const late = call(s, "buy_credits", { credits: 100 }, 80);
+  await new Promise((r) => setImmediate(r));
+  now += 2000;
+  const early = call(s, "buy_credits", { credits: 1000 }, 81);
+  await answer(early);
+  const first = out.find((m) => m.method === "elicitation/create");
+  await s.handle({ jsonrpc: "2.0", id: first.id, result: { action: "accept", content: { confirm: true } } });
+  assert.match((await late).result.content[0].text, /daily limit/);
+  assert.deepEqual(bought, [1000]);
+});
+
+test("the reclaim tool returns a settled account's rent without asking", async () => {
+  const log = [];
+  const k = { ...fakeKit(log), reclaim: async (a) => { log.push(`reclaim ${a}`); return { signature: "s" }; } };
+  const s = new McpServer({ kit: k, marketIds: [1] }, () => {});
+  assert.ok(TOOLS.some((t) => t.name === "reclaim"));
+  assert.equal((await call(s, "reclaim", { account: "Acct1" })).result.isError, undefined);
+  assert.deepEqual(log, ["reclaim Acct1"]);
+});

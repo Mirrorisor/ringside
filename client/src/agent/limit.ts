@@ -3,7 +3,9 @@
  * collateral and fee of an open, a credit purchase, and any x402 payment it signs (paid reads included).
  *
  * With a ledger file the last 24 hours survive a restart. The file is read before every decision and a ledger that
- * cannot be understood counts as the whole budget spent. One process per ledger file: it is not locked.
+ * cannot be understood counts as the whole budget spent. The guard does not lock the file itself: AgentKit takes the lock and hands it in.
+ * Entries are kept for 30 days though only the last 24 hours count, and a ledger with an entry from the future is refused, so a clock
+ * that jumps forward and back does not erase the record. SOL (network fees and account rent) has its own daily limit.
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -17,15 +19,26 @@ export interface GuardLimits {
   maxOpenCollateral: bigint;
   /** Most USDC the kit may spend in any rolling 24 hours, in base units. Unset: the same as `maxOpenCollateral`. */
   maxUsdcPerDay?: bigint;
+  /** Most SOL the kit's transactions may cost in fees and rent in any rolling 24 hours, in lamports. Unset: 0.05 SOL. */
+  maxLamportsPerDay?: bigint;
 }
+
+export const DEFAULT_MAX_LAMPORTS_PER_DAY = 50_000_000n;
+/** Kept back from the SOL limit: opens leave this much for refreshes and exits, refreshes leave less for exits (close, settle, refund). */
+export const SOL_KEPT_BACK = { open: 1_000_000n, refresh: 200_000n, exit: 0n } as const;
+export type SolUse = keyof typeof SOL_KEPT_BACK;
 
 /** What anything that signs a payment draws on. `reserve` throws when the amount does not fit; the function it returns gives it back. */
 export interface SpendLimit { reserve(amount: bigint): () => void }
 
 const DAY_MS = 86_400_000;
+const KEEP_MS = 30 * DAY_MS;
+/** How far ahead of the clock an entry may be before the ledger is refused. */
+const SKEW_MS = 300_000;
 /** One open the kit has sent or is sending. `resolved` once the chain shows its account: from then on the chain counts its collateral. */
-export interface OpenEntry { at: number; account: string; collateral: bigint; lastValid: number | null; resolved: boolean }
-type Ledger = { opens: OpenEntry[]; spends: { at: number; amount: bigint }[] };
+export interface OpenEntry { at: number; account: string; collateral: bigint; lamports: bigint; lastValid: number | null; resolved: boolean }
+type Entry = { at: number; amount: bigint };
+type Ledger = { opens: OpenEntry[]; spends: Entry[]; sol: Entry[] };
 
 const amountOf = (v: unknown): bigint => {
   if (typeof v !== "string" || !/^\d{1,20}$/.test(v)) throw new Error("bad entry");
@@ -50,43 +63,67 @@ export function allowance(max: bigint): SpendLimit {
 
 /** Local spending guard. It mirrors the on-chain caps the key has, and refuses before sending. */
 export class SpendGuard implements SpendLimit {
-  private memory: Ledger = { opens: [], spends: [] };
-  constructor(private limits: GuardLimits, private now: () => number = Date.now, private file?: string) {}
+  private memory: Ledger = { opens: [], spends: [], sol: [] };
+  /** Set by AgentKit: nothing is written once the lock on the ledger file is lost. */
+  lock?: { assertHeld(): void };
+  constructor(private limits: GuardLimits, private now: () => number = Date.now, private file?: string) {
+    // A limit that is missing or malformed must stop the kit: compared with undefined it would never refuse.
+    const l = (limits ?? {}) as Partial<GuardLimits>;
+    const amount = (v: unknown) => typeof v === "bigint" && v >= 0n;
+    if (
+      !amount(l.maxCollateralPerOpen) || !amount(l.maxOpenCollateral) || !Number.isSafeInteger(l.maxOpensPerDay) || (l.maxOpensPerDay as number) < 0 ||
+      (l.maxUsdcPerDay !== undefined && !amount(l.maxUsdcPerDay)) || (l.maxLamportsPerDay !== undefined && !amount(l.maxLamportsPerDay))
+    ) throw new Error("The kit's guard limits are missing or malformed.");
+  }
 
   private get maxPerDay(): bigint { return this.limits.maxUsdcPerDay ?? this.limits.maxOpenCollateral; }
 
-  /** The last 24 hours, or undefined when the ledger file cannot be understood. */
+  /** The stored record, or undefined when the ledger file cannot be understood or holds an entry from the future. */
   private read(): Ledger | undefined {
     let l = this.memory;
     if (this.file) {
       try {
         const st = JSON.parse(readFileSync(this.file, "utf8"));
         if (st?.v !== 2) return undefined;
+        const entries = (xs: unknown[][]) => xs.map(([at, amount]) => ({ at: timeOf(at), amount: amountOf(amount) }));
         l = {
-          opens: st.opens.map(([at, account, collateral, lastValid, resolved]: unknown[]) => {
+          opens: st.opens.map(([at, account, collateral, lamports, lastValid, resolved]: unknown[]) => {
             if (typeof account !== "string" || (lastValid !== null && !Number.isInteger(lastValid))) throw new Error("bad entry");
-            return { at: timeOf(at), account, collateral: amountOf(collateral), lastValid: lastValid as number | null, resolved: resolved === true };
+            return { at: timeOf(at), account, collateral: amountOf(collateral), lamports: amountOf(lamports), lastValid: lastValid as number | null, resolved: resolved === true };
           }),
-          spends: st.spends.map(([at, amount]: unknown[]) => ({ at: timeOf(at), amount: amountOf(amount) })),
+          spends: entries(st.spends),
+          sol: entries(st.sol),
         };
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
-        l = { opens: [], spends: [] };
+        l = { opens: [], spends: [], sol: [] };
       }
     }
-    const since = this.now() - DAY_MS;
-    return { opens: l.opens.filter((o) => o.at > since), spends: l.spends.filter((s) => s.at > since) };
+    const now = this.now();
+    if ([...l.opens, ...l.spends, ...l.sol].some((x) => x.at > now + SKEW_MS)) return undefined;
+    const kept = <T extends { at: number }>(xs: T[]) => xs.filter((x) => x.at > now - KEEP_MS);
+    return { opens: kept(l.opens), spends: kept(l.spends), sol: kept(l.sol) };
   }
 
+  private today<T extends { at: number }>(xs: T[]): T[] {
+    const since = this.now() - DAY_MS;
+    return xs.filter((x) => x.at > since);
+  }
+
+  private total(xs: Entry[]): bigint { return this.today(xs).reduce((s, x) => s + x.amount, 0n); }
+
   private write(l: Ledger): void {
+    this.lock?.assertHeld();
     this.memory = l;
     if (!this.file) return;
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
     const tmp = `${this.file}.${process.pid}.tmp`;
+    const pairs = (xs: Entry[]) => xs.map((s) => [s.at, s.amount.toString()]);
     writeFileSync(tmp, JSON.stringify({
       v: 2,
-      opens: l.opens.map((o) => [o.at, o.account, o.collateral.toString(), o.lastValid, o.resolved]),
-      spends: l.spends.map((s) => [s.at, s.amount.toString()]),
+      opens: l.opens.map((o) => [o.at, o.account, o.collateral.toString(), o.lamports.toString(), o.lastValid, o.resolved]),
+      spends: pairs(l.spends),
+      sol: pairs(l.sol),
     }), { mode: 0o600 });
     renameSync(tmp, this.file);
   }
@@ -94,15 +131,31 @@ export class SpendGuard implements SpendLimit {
   /** USDC base units spent or reserved in the last 24 hours. */
   spentToday(): bigint {
     const l = this.read();
-    return l ? l.spends.reduce((s, x) => s + x.amount, 0n) : this.maxPerDay;
+    return l ? this.total(l.spends) : this.maxPerDay;
   }
 
   /** Why `amount` cannot be spent now, or null. */
   overDaily(amount: bigint): string | null {
     const l = this.read();
-    const spent = l ? l.spends.reduce((s, x) => s + x.amount, 0n) : this.maxPerDay;
+    const spent = l ? this.total(l.spends) : this.maxPerDay;
     return l && amount >= 0n && spent + amount <= this.maxPerDay ? null
       : `The kit's daily spending limit of ${this.maxPerDay} USDC base units would be passed (${spent} spent in the last 24 hours).`;
+  }
+
+  /** Why a transaction costing `lamports` cannot be sent now, or null. */
+  overSol(use: SolUse, lamports: bigint): string | null {
+    const l = this.read();
+    const max = this.limits.maxLamportsPerDay ?? DEFAULT_MAX_LAMPORTS_PER_DAY;
+    return l && this.total(l.sol) + lamports <= max - SOL_KEPT_BACK[use] ? null
+      : `The kit's daily SOL limit for fees and rent (${max} lamports) would be passed.`;
+  }
+
+  /** Counts a transaction's SOL before it is sent. It stays counted: a send that fails may still have cost its fee. */
+  reserveSol(use: SolUse, lamports: bigint): void {
+    const why = this.overSol(use, lamports);
+    if (why) throw new Error(why);
+    const l = this.read()!;
+    this.write({ ...l, sol: [...l.sol, { at: this.now(), amount: lamports }] });
   }
 
   reserve(amount: bigint): () => void {
@@ -123,27 +176,28 @@ export class SpendGuard implements SpendLimit {
     if (collateral > this.limits.maxCollateralPerOpen) return "This open is above the kit's per-open limit.";
     if (openCollateral + collateral > this.limits.maxOpenCollateral) return "This open would take the kit above its limit for collateral open at once.";
     const l = this.read();
-    if (!l || l.opens.length >= this.limits.maxOpensPerDay) return "The kit has reached its limit of opens for the last 24 hours.";
+    if (!l || this.today(l.opens).length >= this.limits.maxOpensPerDay) return "The kit has reached its limit of opens for the last 24 hours.";
     return null;
   }
 
   /** Opens sent or being sent whose account the chain has not yet shown. Their collateral counts as open. */
   pendingOpens(): OpenEntry[] {
-    return this.read()?.opens.filter((o) => !o.resolved) ?? [];
+    return this.today(this.read()?.opens ?? []).filter((o) => !o.resolved);
   }
 
   /**
    * Reserves an open before it is sent: one of the day's opens, its collateral as open, and `spend` USDC. All or nothing, in one write
    * with no await in between. `openCollateral` is everything already counted as open, the pending opens included.
    */
-  reserveOpen(open: { account: string; collateral: bigint; spend: bigint }, openCollateral: bigint): void {
-    const why = this.check(open.spend, openCollateral) ?? this.overDaily(open.spend);
+  reserveOpen(open: { account: string; collateral: bigint; spend: bigint; lamports: bigint }, openCollateral: bigint): void {
+    const why = this.check(open.spend, openCollateral) ?? this.overDaily(open.spend) ?? this.overSol("open", open.lamports);
     if (why) throw new Error(why);
     const l = this.read()!;
     const at = this.now();
     this.write({
-      opens: [...l.opens, { at, account: open.account, collateral: open.collateral, lastValid: null, resolved: false }],
+      opens: [...l.opens, { at, account: open.account, collateral: open.collateral, lamports: open.lamports, lastValid: null, resolved: false }],
       spends: [...l.spends, { at, amount: open.spend }],
+      sol: [...l.sol, { at, amount: open.lamports }],
     });
   }
 
@@ -171,6 +225,8 @@ export class SpendGuard implements SpendLimit {
       const [o] = l.opens.splice(i, 1);
       const spent = l.spends.findIndex((s) => s.at === o.at);
       if (spent >= 0) l.spends.splice(spent, 1);
+      const sol = l.sol.findIndex((s) => s.at === o.at && s.amount === o.lamports);
+      if (sol >= 0) l.sol.splice(sol, 1);
     });
   }
 }

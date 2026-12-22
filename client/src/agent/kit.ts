@@ -12,19 +12,22 @@
  * asks the user before every open, close and refund. Nothing is opened unless the program on chain accepts the
  * proofs this kit's IDL names; a position opened under other proofs can only be refunded.
  */
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction } from "@solana/spl-token";
 import {
   positionOpening, newOpening, commitment, openMemo, openWitness, refreshWitness, settleWitness,
   payout, rangeAround, bandNear, rangeOnGrid, openOk, accruedFundingIndex,
-  marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, proofOfIdl, proofOutdated,
+  marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, proofOfIdl, proofOutdated,
   type ZkProgram, type Witness, type Circuit, type ZkProofBytes,
 } from "../zk/index.js";
 import { initialState, reduce, openPreview, randomAccountId, type MarketView } from "../zk/page/state.js";
 import { refundOutdatedPosition } from "../zk/page/outdated.js";
 import { marketOwnerOk } from "../zk/page/markets.js";
 import type { LiveStatus } from "../zk/watchtower-live.js";
-import { SpendGuard, type GuardLimits } from "./limit.js";
+import { SpendGuard, type GuardLimits, type SolUse } from "./limit.js";
+import { lockStateFile, type StateLock } from "../budget.js";
 export { SpendGuard, type GuardLimits, type SpendLimit } from "./limit.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -91,6 +94,8 @@ export interface PositionInfo {
 }
 
 const big = (x: { toString(): string }) => BigInt(x.toString());
+/** The network fee of a transaction with one signature, which is what the kit sends. */
+const TX_FEE = 5_000n;
 
 export interface OpenPlan {
   marketId: number; side: "long" | "short"; tierIndex: number; leverage: number; widthBps: number;
@@ -135,6 +140,20 @@ export class AgentKit {
   constructor(private o: KitOptions) {
     if (o.cluster !== "devnet" && o.cluster !== "localnet") throw new Error("The agent kit is devnet only until the outside audit.");
     this.guard = new SpendGuard(o.guard, o.now, o.ledgerFile);
+    if (o.ledgerFile) {
+      // One kit per spending file. A killed kit's lock goes stale 15 s after its last heartbeat.
+      mkdirSync(dirname(o.ledgerFile), { recursive: true, mode: 0o700 });
+      this.lock = lockStateFile(o.ledgerFile);
+      this.guard.lock = this.lock;
+    }
+  }
+  private lock?: StateLock;
+
+  /** Gives up the spending file (also done on process exit). */
+  release(): void { this.lock?.release(); }
+
+  private listed(marketId: number) {
+    if (this.o.marketIds && !this.o.marketIds.includes(marketId)) throw new Error("This market is not in the kit's list.");
   }
 
   private async priced(marketId: number) {
@@ -155,6 +174,7 @@ export class AgentKit {
 
   /** What an open would commit to at the current mark. Free; sends nothing. */
   async quote(q: QuoteInput): Promise<Quote> {
+    this.listed(q.marketId);
     const m = await this.priced(q.marketId);
     let s = initialState({ ok: true, markets: [{ id: q.marketId, coin: `#${q.marketId}` }] });
     s = reduce(s, { type: "market", market: m.view, slot: 0, now: m.now, id: q.marketId });
@@ -194,7 +214,6 @@ export class AgentKit {
 
   /** Everything an open will do, read from one market state. The user approves this, and exactly this is sent. */
   private async plan(q: QuoteInput): Promise<OpenPlan> {
-    if (this.o.marketIds && !this.o.marketIds.includes(q.marketId)) throw new Error("This market is not in the kit's list.");
     const quote = await this.quote(q);
     if (!quote.ok) throw new Error(`The open is refused: ${quote.reason ?? "not valid"}.`);
     const { raw } = await this.priced(q.marketId);
@@ -247,7 +266,8 @@ export class AgentKit {
 
   private async openOne(q: QuoteInput & { ownerUsdc?: PublicKey }, approve?: (what: string) => Promise<boolean>): Promise<{ account: string; signature: string }> {
     const plan = await this.plan(q);
-    const refused = this.guard.check(plan.total, await this.openCollateral()) ?? this.guard.overDaily(plan.total);
+    const lamports = TX_FEE + plan.rentLamports;
+    const refused = this.guard.check(plan.total, await this.openCollateral()) ?? this.guard.overDaily(plan.total) ?? this.guard.overSol("open", lamports);
     if (refused) throw new Error(refused);
     const proofs = await this.o.chain.proofStatus();
     if (proofs.status !== "match") throw new Error(`Nothing was opened: the program's proofs ${proofs.status === "mismatch" ? "differ from this kit's" : "could not be read"} (${proofs.why}).`);
@@ -288,7 +308,7 @@ export class AgentKit {
     if (sim.spent > plan.total) throw new Error("Nothing was sent: the transaction would take more than the total you approved.");
     // Reserved before the send. A send that fails or times out keeps it until the chain shows the outcome (openCollateral).
     const id = account.toBase58();
-    this.guard.reserveOpen({ account: id, collateral: C, spend: plan.total }, await this.openCollateral());
+    this.guard.reserveOpen({ account: id, collateral: C, spend: plan.total, lamports }, await this.openCollateral());
     const signature = await this.o.chain.send(ixs, ({ lastValid }) => this.guard.sentOpen(id, lastValid));
     return { account: id, signature };
   }
@@ -310,6 +330,24 @@ export class AgentKit {
     return { pk, a, memo, marketId };
   }
 
+  /** Sends with the transaction's fee counted against the daily SOL limit. */
+  private submit(use: SolUse, ixs: TransactionInstruction[]): Promise<string> {
+    this.guard.reserveSol(use, TX_FEE);
+    return this.o.chain.send(ixs);
+  }
+
+  /** Closes this key's settled position account, which returns its rent. Moves no USDC, so it asks nothing. */
+  async reclaim(account: string): Promise<{ signature: string }> {
+    const pk = new PublicKey(account);
+    const a = await this.o.chain.account(pk);
+    if (!a) throw new Error("No such position.");
+    if (!(a.owner as PublicKey).equals(this.o.owner)) throw new Error("This position belongs to another key.");
+    const marketId = await this.marketId(a.market as PublicKey);
+    if (marketId === null) throw new Error("This position's market is not a market of this program.");
+    if (Object.keys(a.status)[0] !== "done") throw new Error("This position is not settled yet.");
+    return { signature: await this.submit("exit", await closeAccountIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId) })) };
+  }
+
   /** Takes back the collateral of a position opened under other proofs than the program's (refund_outdated). Needs no proof or memo. */
   async refund(account: string): Promise<{ signature: string }> {
     const pk = new PublicKey(account);
@@ -325,7 +363,7 @@ export class AgentKit {
       fetchAccount: () => this.o.chain.account(pk),
       fetchMarket: async () => (await this.o.chain.market(marketId)).raw,
       simulate: (ixs) => this.o.chain.simulate(ixs),
-      send: async (ixs) => { signature = await this.o.chain.send(ixs); },
+      send: async (ixs) => { signature = await this.submit("exit", ixs); },
     });
     return { signature };
   }
@@ -344,7 +382,7 @@ export class AgentKit {
       E: big(a.entryQ64), Isnap: big(a.fundingSnapshot), Inow: iProof, Fmax: fmax, lo: range.lo, hi: range.hi, maintBps: BigInt(a.maintBps),
     });
     const proof = await this.o.prover.prove("refresh", w);
-    return { signature: await this.o.chain.send(await refreshIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), lo: range.lo, hi: range.hi, iProof, proof, remaining: m.remaining })) };
+    return { signature: await this.submit("refresh", await refreshIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), lo: range.lo, hi: range.hi, iProof, proof, remaining: m.remaining })) };
   }
 
   async close(account: string): Promise<{ signature: string }> {
@@ -353,7 +391,7 @@ export class AgentKit {
     await this.ask(`Close position ${account} on market ${marketId}.`);
     // The program reads the market's price at the request, so it needs the price accounts as they are now.
     const { remaining, pre } = await this.o.chain.closeAccess((await this.o.chain.market(marketId)).raw);
-    return { signature: await this.o.chain.send([...pre, ...(await requestCloseIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), remaining }))]) };
+    return { signature: await this.submit("exit", [...pre, ...(await requestCloseIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), remaining }))]) };
   }
 
   /** Proves the payout and settles once the close has filled (or after a forfeit). */
@@ -372,7 +410,7 @@ export class AgentKit {
     });
     const proof = await this.o.prover.prove("settle", w);
     const ata = createAssociatedTokenAccountIdempotentInstruction(this.o.owner, dest, this.o.owner, mint);
-    const signature = await this.o.chain.send([ata, ...(await settleIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), dest, p: P, proof }))]);
+    const signature = await this.submit("exit", [ata, ...(await settleIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), dest, p: P, proof }))]);
     return { signature, payout: P.toString() };
   }
 }

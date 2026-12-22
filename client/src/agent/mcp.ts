@@ -67,6 +67,7 @@ export const TOOLS = [
   { name: "refresh", description: "Move a position's range around the current price.", inputSchema: accountSchema },
   { name: "close", description: "Request a close. Asks the user first.", inputSchema: accountSchema },
   { name: "refund", description: "Take back the collateral of a position the program no longer accepts proofs for. Asks the user first.", inputSchema: accountSchema },
+  { name: "reclaim", description: "Close a settled position's account and take its SOL rent back.", inputSchema: accountSchema },
   { name: "settle", description: "Settle a closed or forfeited position to this key's USDC account.", inputSchema: accountSchema },
   { name: "positions", description: "This key's positions with side, size, range and whether the price is inside it.", inputSchema: { type: "object", properties: {} } },
   { name: "credits", description: "Unspent service credits on this machine.", inputSchema: { type: "object", properties: {} } },
@@ -112,6 +113,11 @@ export class McpServer {
     return reply.result?.action === "accept" && reply.result?.content?.confirm === true;
   }
 
+  private listed(q: QuoteInput): QuoteInput {
+    if (!this.o.marketIds.includes(q.marketId)) throw new Error("This market is not in the kit's list.");
+    return q;
+  }
+
   private get spendFile(): string | undefined { return this.o.dataDir ? join(this.o.dataDir, "buy-guard.json") : undefined; }
 
   /** The stored guard state, or undefined when it cannot be understood (which callers treat as the whole budget spent). */
@@ -148,10 +154,10 @@ export class McpServer {
     const kit = this.o.kit;
     switch (name) {
       case "markets": return { markets: this.o.marketIds };
-      case "quote": return kit.quote(quoteArgs(a));
+      case "quote": return kit.quote(this.listed(quoteArgs(a)));
       case "open": {
         // The kit asks, so the question is made from the very plan it sends.
-        return kit.open(quoteArgs(a), (what) => this.askUser(`Allow the agent to ${what}`));
+        return kit.open(this.listed(quoteArgs(a)), (what) => this.askUser(`Allow the agent to ${what}`));
       }
       case "refresh": return kit.refresh(accountArg(a));
       case "close": {
@@ -165,13 +171,16 @@ export class McpServer {
         return kit.refund(acct);
       }
       case "settle": return kit.settle(accountArg(a));
+      case "reclaim": return kit.reclaim(accountArg(a));
       case "positions": return { positions: await kit.positions() };
       case "credits": return { credits: this.o.credits?.count() ?? 0 };
       case "buy_credits": {
         if (!this.o.credits?.buy) throw new Error("Buying credits is not set up in this kit.");
         const n = Number(a.credits);
         if (!Number.isInteger(n) || n < 1 || n > 1000) throw new Error("credits must be a whole number from 1 to 1000.");
-        const day = Math.floor((this.o.now ?? Date.now)() / 86_400_000), limit = this.o.maxCreditsPerDay ?? DEFAULT_MAX_CREDITS_PER_DAY;
+        const today = () => Math.floor((this.o.now ?? Date.now)() / 86_400_000);
+        let day = today();
+        const limit = this.o.maxCreditsPerDay ?? DEFAULT_MAX_CREDITS_PER_DAY;
         const over = (bought: number) => new Error(`The daily limit of ${limit} credits would be passed (${bought} bought today).`);
         if (this.readSpent(day, limit) + n > limit) throw over(this.readSpent(day, limit));
         if (!this.o.credits.price) throw new Error("Buying credits needs a price to show the user, and this kit has none.");
@@ -183,6 +192,7 @@ export class McpServer {
         if (!(await this.askUser(`Buy credits: allow the agent to spend up to ${usdc(cost)} USDC from the spend wallet on ${n} credit${n === 1 ? "" : "s"}?`, true, "Allow this credit purchase")))
           throw new Error("The user did not allow this purchase.");
         // Reserve before buying so concurrent calls cannot pass the limit together. Nothing awaits between the check and the write.
+        day = today(); // the answer may come after midnight
         const bought = this.readSpent(day, limit);
         if (bought + n > limit) throw over(bought);
         const release = this.o.kit.guard.reserve(cost);

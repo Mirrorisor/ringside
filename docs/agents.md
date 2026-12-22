@@ -51,8 +51,10 @@ The kit decides by an allowlist, not a denylist: an x402 payment is attached onl
 | Relayed sends (open, refresh, close, settle, pool calls) | Credits | Names a position |
 | Anything carrying an account address, commitment, proof or a signed `ringside_zk_perps` instruction | Credits or own fee | Names a position |
 
-The kit's x402 client is bound to the two paid hosts and paths above. A request to any other path that comes back `402 Payment
-Required` is refused with an error to the model, never paid. A PR9 tests this.
+**Planned, not built.** The kit's x402 client is to be bound to the two paid hosts and paths above, and to pin the treasury and fee
+payer, with any other `402 Payment Required` refused. Today `buildExactPayment` signs for whatever `payTo`, fee payer and memo the
+caller passes; it holds only the cluster (devnet), the mint (USDC) and the amount (the spending limit). The shipped kit process has no
+credits port and makes no x402 payment, so `buy_credits` answers "not set up".
 
 ## 4. Local agent kit (`@ringside/agent`)
 
@@ -65,8 +67,12 @@ cluster the secrets file names, and it signs nothing for a mainnet RPC.
 wallet. So far only the plain wallet is built. The master secret and passkey never reach the kit. Secrets live in a file outside the model's working folder,
 readable by the kit process only.
 
-**A separate spend wallet** pays x402. The kit makes it, tells the user to fund it, and refuses to use it if it owns a `ZkAccount` or is
-the session's USDC float.
+**A separate spend wallet** pays x402 (**planned, not built**): the kit is to make it, tell the user to fund it, and refuse one that
+owns a `ZkAccount` or is the session's USDC float. Until then, whoever wires up payments must not pay from the key that trades: that
+links the payer to its positions on chain.
+
+**Wallet advice.** Use a key made for the kit, holding little SOL (enough for a few opens' rent and fees) and only the USDC you are
+ready to commit. The limits below are kept on this machine by the kit itself; what is in the wallet is the only limit nothing can pass.
 
 **MCP tools.** Every tool returns results, never a secret, key, witness or proof.
 
@@ -80,6 +86,7 @@ the session's USDC float.
 | `refund` | Takes back the collateral of a position the program no longer accepts proofs for | Own fee |
 | `positions` | The key's positions with ranges and health | Free (local plus public reads) |
 | `buy_credits` | Buys one bundle (section 6) | x402 |
+| `reclaim` | Closes a settled position's account and returns its SOL rent | Own fee |
 | `credits` | Unspent credits and their expiry | Local |
 
 **Guards.** A local spending guard mirrors the on-chain caps (session float, mandate limits) and refuses before sending. An optional
@@ -92,8 +99,17 @@ paid reads included (`buildExactPayment` takes the limit and signs nothing witho
 is reserved before anything is sent. It is given back only when nothing was certainly paid; a send or a payment that may have gone
 through stays counted. A purchase finished later from a saved payment may be counted twice. `buy_credits` also has its own daily limit
 in credits (`maxCreditsPerDay`, default 1,000). Both are kept in the data folder (`spend-guard.json`, `buy-guard.json`; default: the
-secrets file's folder), one kit process per folder, and a file that cannot be read counts as the whole budget spent. Network fees and
-account rent in SOL are not counted.
+secrets file's folder), and a file that cannot be read counts as the whole budget spent.
+
+**SOL.** `guard.maxLamportsPerDay` (default 50,000,000, that is 0.05 SOL) counts each transaction's fee before it is sent and each
+open's account rent (about 0.004 SOL). Opens stop 1,000,000 lamports short of it and refreshes 200,000 short, so closing and settling
+still fit. Rent returned by `reclaim` is not credited back. Creating the key's USDC account again, after closing it, is not counted.
+
+**The kit's settings are checked at start.** `markets` must list at least one market id, and the kit quotes and opens on no other.
+`guard` needs `maxCollateralPerOpen`, `maxOpensPerDay` and `maxOpenCollateral`; a missing, malformed or unknown field stops the kit.
+Without `authority` it warns that a market run by any key is accepted. One kit process per data folder: a second one refuses to start,
+and a killed one's lock goes stale after 15 s. The record is kept for 30 days and refused while it holds an entry from the future, so
+a clock that jumps forward and back does not reset it. A clock set forward and left there does.
 
 **What is approved for an open.** The question names the market, side, size, range, collateral, open fee, the total the program takes
 and the rent. The kit builds it from one read of the market and refuses if the tier, fee, parameter version, market authority or USDC

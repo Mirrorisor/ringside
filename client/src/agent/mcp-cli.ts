@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import { AgentKit } from "./kit.js";
-import { anchorChain, assertKitCluster, kitKeys, loadSecrets, nodeProgram, nodeProver } from "./node.js";
+import { anchorChain, assertKitCluster, kitKeys, loadSecrets, nodeProgram, nodeProver, parseGuard } from "./node.js";
 import { serveStdio } from "./mcp.js";
 
 async function main() {
@@ -17,8 +17,12 @@ async function main() {
   if (!path) throw new Error("Set RINGSIDE_AGENT_SECRETS to the kit's secrets file.");
   const s = loadSecrets(path) as ReturnType<typeof loadSecrets> & {
     markets: number[]; zkDir: string; idlPath: string; confirmEachTrade?: boolean; authority?: string; dataDir?: string;
-    guard: { maxCollateralPerOpen: string; maxOpensPerDay: number; maxOpenCollateral: string; maxUsdcPerDay?: string };
+    guard: unknown;
   };
+  const guard = parseGuard(s.guard);
+  if (!Array.isArray(s.markets) || s.markets.length === 0 || !s.markets.every((m) => Number.isSafeInteger(m) && m >= 0))
+    throw new Error("List the market ids this kit may trade on in the secrets file's markets.");
+  if (!s.authority) process.stderr.write("ringside-agent: no authority is set in the secrets file, so a market run by any key is accepted.\n");
   const kp = Keypair.fromSecretKey(Uint8Array.from(s.keypair));
   const programId = new PublicKey(s.programId);
   const connection = new Connection(s.rpc, "confirmed");
@@ -26,12 +30,10 @@ async function main() {
   const dataDir = resolve(s.dataDir ?? dirname(path));
   const program = nodeProgram(connection, programId, JSON.parse(readFileSync(s.idlPath, "utf8")), kp);
   const kit = new AgentKit({
-    cluster: s.cluster, program, chain: anchorChain(connection, program, kp), prover: nodeProver(s.zkDir),
+    cluster: s.cluster, program, chain: anchorChain(connection, program, kp, s.cluster), prover: nodeProver(s.zkDir),
     owner: kp.publicKey, keys: await kitKeys(kp, programId, s.cluster), keyKind: "wallet",
-    guard: {
-      maxCollateralPerOpen: BigInt(s.guard.maxCollateralPerOpen), maxOpensPerDay: s.guard.maxOpensPerDay, maxOpenCollateral: BigInt(s.guard.maxOpenCollateral),
-      ...(s.guard.maxUsdcPerDay ? { maxUsdcPerDay: BigInt(s.guard.maxUsdcPerDay) } : {}),
-    },
+    guard,
+    marketIds: s.markets,
     ledgerFile: join(dataDir, "spend-guard.json"),
     expectedAuthority: s.authority,
   });
