@@ -1,0 +1,5 @@
+[
+  { "name": "ringside/zk/possecret/v1", "arity": 3, "status": "used" },
+  { "name": "ringside/zk/commit/v1", "arity": 4, "status": "used" },
+  { "name": "ringside/zk/nullifier/v1", "arity": 2, "status": "reserved" }
+]

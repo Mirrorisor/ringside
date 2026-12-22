@@ -4,14 +4,16 @@
  *   POST /zk-faucet/claim  {wallet, day, signature}  signature = base64 of the 64-byte ed25519 signature over the claim message
  *   GET  /zk-faucet/status                            {remainingToday, faucetUsdc, faucetSol}
  *
- * Listens on the compose network only (never published); Caddy proxies /zk-faucet/* here and appends the real client address to
- * X-Forwarded-For. The FIRST hop is used, and only when the connection comes from a private/loopback address (the proxy).
+ * Listens on the compose network only (never published); Caddy proxies /zk-faucet/* here and sets X-Forwarded-For to the real client
+ * address (Caddy replaces any value the client sent, it does not append). The FIRST hop is used, and only when the TCP peer is the configured trusted proxy (FAUCET_TRUSTED_PROXY, see trustedProxyFromEnv);
+ * with none configured the socket address is used and X-Forwarded-For is ignored.
  * Request bodies are capped at 2 KB and must be JSON. Errors are `{error: code}` and never carry exception text.
  * The faucet keypair is read once; neither its path nor its bytes are ever logged or returned.
  */
 import http from "node:http";
 import { statSync, readFileSync } from "node:fs";
 import { isIP } from "node:net";
+import { lookup } from "node:dns/promises";
 import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction, createTransferCheckedInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { CLAIM_SOL, CLAIM_USDC, Faucet, FaucetError } from "./faucet.js";
@@ -98,20 +100,39 @@ export function solanaFaucetChain(conn: Connection, kp: Keypair, mint: PublicKey
   };
 }
 
-const PRIVATE_V4 = /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/;
-/** The compose network / loopback: where Caddy (the only thing in front) connects from. */
-export function isPrivateAddress(addr: string | undefined): boolean {
-  if (!addr) return false;
-  const a = addr.startsWith("::ffff:") ? addr.slice(7) : addr;
-  if (isIP(a) === 4) return PRIVATE_V4.test(a);
-  return a === "::1" || /^f[cd][0-9a-f]{2}:/i.test(a);
+const unmap = (a: string) => (a.startsWith("::ffff:") ? a.slice(7) : a).toLowerCase();
+
+/**
+ * The one peer allowed to set X-Forwarded-For: Caddy, named by FAUCET_TRUSTED_PROXY (comma-separated IPs and/or hostnames, e.g. the compose service
+ * name `caddy`). Hostnames are resolved now and again every `refreshMs` (a restarted Caddy gets a new address); a name that does not resolve trusts
+ * nothing until it does. Unset or empty: nothing is trusted and the socket address is used. Call `stop()` to end the refresh timer.
+ */
+export async function trustedProxyFromEnv(spec: string | undefined, refreshMs = 60_000, log: (m: string) => void = () => {}): Promise<{ trust: (remote: string | undefined) => boolean; stop: () => void }> {
+  const entries = (spec ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+  const literal = new Set<string>(), names: string[] = [];
+  for (const e of entries) { if (isIP(e)) literal.add(unmap(e)); else names.push(e); }
+  let resolved = new Set<string>();
+  const refresh = async () => {
+    const next = new Set<string>();
+    for (const n of names) {
+      try { for (const r of await lookup(n, { all: true })) next.add(unmap(r.address)); } catch { log("faucet: could not resolve a trusted proxy name; trusting nothing for it until it resolves"); }
+    }
+    resolved = next;
+  };
+  await refresh();
+  const timer = names.length ? setInterval(() => { refresh().catch(() => {}); }, refreshMs) : null;
+  timer?.unref();
+  return {
+    trust: (remote) => !!remote && (literal.has(unmap(remote)) || resolved.has(unmap(remote))),
+    stop: () => { if (timer) clearInterval(timer); },
+  };
 }
 
 export interface ServerOpts { faucet: Faucet; log?: (m: string) => void; trustProxy?: (remote: string | undefined) => boolean }
 
 export function createFaucetServer(o: ServerOpts): http.Server {
   const log = o.log ?? (() => {});
-  const trust = o.trustProxy ?? isPrivateAddress;
+  const trust = o.trustProxy ?? (() => false); // no trusted proxy configured: the socket address only
   const send = (res: http.ServerResponse, code: number, body: unknown) => {
     const s = JSON.stringify(body);
     res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store", "content-length": Buffer.byteLength(s), "x-content-type-options": "nosniff" });

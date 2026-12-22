@@ -315,13 +315,35 @@ pub mod ringside_perps {
         Ok(())
     }
 
-    /// Fallback price push by the price authority (devnet; disabled on mainnet
-    /// by setting the authority to an unheld key).
+    /// Fallback price push by the price authority. CR-08: devnet builds only (as the ZK program's set_mark); a mainnet
+    /// SBF build does not contain this instruction, so the SOL price can only come from Pyth. Native (non-SBF) builds keep it
+    /// so the program-test suite, which runs the mainnet program ID without the devnet feature, can still set a price.
+    #[cfg(any(feature = "devnet", not(target_os = "solana")))]
     pub fn set_sol_price(ctx: Context<SetSolPrice>, price_e6: u64) -> Result<()> {
         require!(price_e6 > 0, PerpsError::BadPrice);
         let v = &mut ctx.accounts.vault;
         v.sol_usd_e6 = price_e6;
         v.sol_usd_ts = Clock::get()?.unix_timestamp;
+        Ok(())
+    }
+
+    /// CR-07: closes a flat position (size_usd == 0, no unclaimed settlement on it, no open order for it) and returns its
+    /// rent to whoever paid it (the recorded payer; the owner for a position created before the payer was recorded).
+    /// The owner or the recorded rent payer may sign. The position PDA can be created again by the next request_order.
+    pub fn close_position(ctx: Context<ClosePosition>) -> Result<()> {
+        let pos = &ctx.accounts.position;
+        require!(pos.size_usd == 0, PerpsError::PositionOpen);
+        require!(pos.collateral == 0, PerpsError::SettlementUnclaimed);
+        let recorded = position_rent_payer(&ctx.accounts.position.to_account_info().try_borrow_data()?);
+        let recipient = recorded.unwrap_or(pos.owner);
+        let signer = ctx.accounts.signer.key();
+        require!(signer == pos.owner || signer == recipient, PerpsError::NotPositionCloser);
+        require_keys_eq!(ctx.accounts.rent_payer.key(), recipient, PerpsError::WrongRentPayer);
+        let order = &ctx.accounts.order;
+        {
+            require!(order.lamports() == 0 || order.owner == &anchor_lang::system_program::ID, PerpsError::OrderPending);
+        }
+        emit!(PositionRentReclaimed { owner: pos.owner, market: pos.market, side: pos.side, rent_payer: recipient });
         Ok(())
     }
 
@@ -509,16 +531,30 @@ pub mod ringside_perps {
                 args.collateral,
             )?;
             ctx.accounts.vault.trader_collateral += args.collateral;
-        } else {
-            require!(ctx.accounts.position.size_usd > 0, PerpsError::NoPosition);
         }
 
-        let p = &mut ctx.accounts.position;
+        let mut position = load_or_create_position(
+            &ctx.accounts.position,
+            &ctx.accounts.payer,
+            &ctx.accounts.system_program,
+            &[SEED_POSITION, ctx.accounts.owner.key().as_ref(), ctx.accounts.market.key().as_ref(), &[args.side], &[ctx.bumps.position]],
+        )?;
+        if args.kind != ORDER_INCREASE {
+            require!(position.size_usd > 0, PerpsError::NoPosition);
+        }
+
+        let p = &mut position;
         if p.owner == Pubkey::default() {
             p.owner = ctx.accounts.owner.key();
             p.market = ctx.accounts.market.key();
             p.side = args.side;
             p.bump = ctx.bumps.position;
+            // CR-07: record who paid the position's rent, in the bytes after the position.
+            // Only a position this call created has the tail; an existing one is never grown or written past its struct.
+            let info = ctx.accounts.position.to_account_info();
+            if info.data_len() >= POSITION_LEN_WITH_PAYER {
+                info.try_borrow_mut_data()?[POSITION_LEN..POSITION_LEN_WITH_PAYER].copy_from_slice(ctx.accounts.payer.key().as_ref());
+            }
         }
 
         let o = &mut ctx.accounts.order;
@@ -532,6 +568,7 @@ pub mod ringside_perps {
         o.request_slot = slot;
         o.bump = ctx.bumps.order;
         o.rent_payer = ctx.accounts.payer.key();
+        store_position(&ctx.accounts.position, &position)?;
         Ok(())
     }
 
@@ -2253,6 +2290,88 @@ pub struct Position {
     pub bump: u8,
 }
 
+/// CR-07: bytes appended after a Position (8 + 122 = 130 bytes before). Positions created by this release are 32 bytes
+/// longer and store the payer that paid the position's rent there, as OrderRequest::rent_payer does for orders.
+/// Older positions keep their old size; they read as having no recorded payer, and close_position returns their rent
+/// to the owner. The struct itself is unchanged, so every instruction reads both sizes (Anchor ignores trailing bytes);
+/// request_order, the only one that can create the account, loads an existing position at its own size (A-H1).
+pub const POSITION_PAYER_LEN: usize = 32;
+pub const POSITION_LEN: usize = 8 + 122;
+pub const POSITION_LEN_WITH_PAYER: usize = POSITION_LEN + POSITION_PAYER_LEN;
+
+/// Loads the position for `request_order`, creating it when it does not exist yet.
+///
+/// A new position is created at POSITION_LEN_WITH_PAYER and `payer` funds its rent. An existing one is loaded as it is,
+/// at its own size: a position created before CR-07 (POSITION_LEN) stays that size, nobody is charged to grow it, its tail
+/// is never written, and it keeps reading as having no recorded rent payer (see `position_rent_payer`). Growing it here would
+/// either bill `payer` for rent that `close_position` then hands to the owner, or hand the owner's old rent to `payer`.
+/// `init_if_needed` can't do this: its `space` check refuses any existing account of another size (error 2019).
+/// The caller writes the result back with `store_position`.
+fn load_or_create_position<'info>(
+    position: &UncheckedAccount<'info>,
+    payer: &Signer<'info>,
+    system_program: &Program<'info, System>,
+    signer_seeds: &[&[u8]],
+) -> Result<Position> {
+    let info = position.to_account_info();
+    if info.owner == &anchor_lang::system_program::ID {
+        let space = POSITION_LEN_WITH_PAYER;
+        let required = Rent::get()?.minimum_balance(space);
+        let signer: &[&[&[u8]]] = &[signer_seeds];
+        if info.lamports() == 0 {
+            anchor_lang::system_program::create_account(
+                CpiContext::new_with_signer(
+                    system_program.to_account_info(),
+                    anchor_lang::system_program::CreateAccount { from: payer.to_account_info(), to: info.clone() },
+                    signer,
+                ),
+                required,
+                space as u64,
+                &crate::ID,
+            )?;
+        } else {
+            // Someone sent lamports to the address first. Top up, then allocate and assign, as `init` does.
+            let top_up = required.saturating_sub(info.lamports());
+            if top_up > 0 {
+                anchor_lang::system_program::transfer(
+                    CpiContext::new(system_program.to_account_info(), anchor_lang::system_program::Transfer { from: payer.to_account_info(), to: info.clone() }),
+                    top_up,
+                )?;
+            }
+            anchor_lang::system_program::allocate(
+                CpiContext::new_with_signer(system_program.to_account_info(), anchor_lang::system_program::Allocate { account_to_allocate: info.clone() }, signer),
+                space as u64,
+            )?;
+            anchor_lang::system_program::assign(
+                CpiContext::new_with_signer(system_program.to_account_info(), anchor_lang::system_program::Assign { account_to_assign: info.clone() }, signer),
+                &crate::ID,
+            )?;
+        }
+        // Zeroed data: the discriminator is written by `store_position`, and an all-zero owner marks "not initialised yet".
+        Position::try_deserialize_unchecked(&mut &info.try_borrow_data()?[..])
+    } else {
+        require_keys_eq!(*info.owner, crate::ID, ErrorCode::AccountOwnedByWrongProgram);
+        // Checks the discriminator and reads the first POSITION_LEN bytes, whatever the account's length.
+        Position::try_deserialize(&mut &info.try_borrow_data()?[..])
+    }
+}
+
+/// Writes the position back over the front of its account. Bytes after POSITION_LEN (the recorded payer) are not touched.
+fn store_position(position: &UncheckedAccount, value: &Position) -> Result<()> {
+    let info = position.to_account_info();
+    let mut data = info.try_borrow_mut_data()?;
+    value.try_serialize(&mut &mut data[..])
+}
+
+/// The rent payer recorded after the position, or None for an older position (or a zeroed tail).
+pub fn position_rent_payer(data: &[u8]) -> Option<Pubkey> {
+    if data.len() < POSITION_LEN_WITH_PAYER {
+        return None;
+    }
+    let key = Pubkey::try_from(&data[POSITION_LEN..POSITION_LEN_WITH_PAYER]).ok()?;
+    (key != Pubkey::default()).then_some(key)
+}
+
 #[account]
 #[derive(InitSpace)]
 pub struct OrderRequest {
@@ -2445,6 +2564,26 @@ pub struct CompleteWithdrawal<'info> {
 }
 
 #[derive(Accounts)]
+pub struct ClosePosition<'info> {
+    /// The position owner, or the recorded rent payer.
+    pub signer: Signer<'info>,
+    #[account(
+        mut,
+        close = rent_payer,
+        seeds = [SEED_POSITION, position.owner.as_ref(), position.market.as_ref(), &[position.side]], bump = position.bump
+    )]
+    pub position: Box<Account<'info, Position>>,
+    /// The order PDA for this position's owner, market and side. It must not hold an open order.
+    /// CHECK: address checked against the position; only its owner and lamports are read.
+    #[account(seeds = [SEED_ORDER, position.owner.as_ref(), position.market.as_ref(), &[position.side]], bump)]
+    pub order: UncheckedAccount<'info>,
+    /// CHECK: receives the rent; the handler checks it is the recorded payer (or the owner for an older position).
+    #[account(mut)]
+    pub rent_payer: UncheckedAccount<'info>,
+}
+
+#[cfg(any(feature = "devnet", not(target_os = "solana")))]
+#[derive(Accounts)]
 pub struct SetSolPrice<'info> {
     pub price_authority: Signer<'info>,
     #[account(mut, seeds = [SEED_VAULT], bump = vault.bump, has_one = price_authority)]
@@ -2495,11 +2634,14 @@ pub struct RequestOrder<'info> {
     #[account(mut, seeds = [SEED_VAULT_USDC], bump)]
     pub vault_usdc: Box<Account<'info, TokenAccount>>,
     pub market: Box<Account<'info, Market>>,
+    // Created at POSITION_LEN_WITH_PAYER when it does not exist, otherwise loaded as it is, at either size
+    // (see `load_or_create_position`). Not `init_if_needed`: its space check refuses a 130-byte position.
+    /// CHECK: the position PDA, seeds checked here and the owner and discriminator checked on load.
     #[account(
-        init_if_needed, payer = payer, space = 8 + Position::INIT_SPACE,
+        mut,
         seeds = [SEED_POSITION, owner.key().as_ref(), market.key().as_ref(), &[args.side]], bump
     )]
-    pub position: Box<Account<'info, Position>>,
+    pub position: UncheckedAccount<'info>,
     #[account(
         init, payer = payer, space = 8 + OrderRequest::INIT_SPACE,
         seeds = [SEED_ORDER, owner.key().as_ref(), market.key().as_ref(), &[args.side]], bump
@@ -2778,6 +2920,15 @@ pub struct PositionChanged {
     pub mark_q64: u128,
 }
 
+/// CR-07: a flat position was closed and its rent returned.
+#[event]
+pub struct PositionRentReclaimed {
+    pub owner: Pubkey,
+    pub market: Pubkey,
+    pub side: u8,
+    pub rent_payer: Pubkey,
+}
+
 #[event]
 pub struct PositionClosed {
     pub owner: Pubkey,
@@ -2964,6 +3115,16 @@ pub enum PerpsError {
     /// Appended (RT-02): codes of the variants above are unchanged.
     #[msg("The position is still open: close it first")]
     PositionOpen,
+    /// Appended (CR-07): codes of the variants above are unchanged.
+    #[msg("The flat position still holds an unclaimed settlement; claim it first")]
+    SettlementUnclaimed,
+    #[msg("Only the position owner or its recorded rent payer can close it")]
+    NotPositionCloser,
+    #[msg("Rent must go back to the position's recorded rent payer (or its owner)")]
+    WrongRentPayer,
+    #[msg("The position has an open order; fill or cancel it first")]
+    OrderPending,
+    /// Appended (opening batch): codes of the variants above are unchanged.
     #[msg("The launch is still in its opening window: wait for the cross")]
     OpeningNotCrossed,
 }

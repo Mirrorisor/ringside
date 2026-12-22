@@ -988,7 +988,7 @@ test("Ringside buy: called through another program (CPI) and without inner instr
   close(b.tokenAmount, tokens(395_852_183_186_950), "min_tokens_out");
 });
 
-test("Ringside sell: tokens from the arg, SOL from the trader's balance change (fee, rent refund)", () => {
+test("Ringside sell: tokens from the arg, SOL from the curve's payout (net of fee and insurance, rent refund excluded)", () => {
   const [part, rest] = rsFixture("sell");
   const [a] = parseTransaction(part).trades;
   assert.deepEqual([a.wallet, a.mint, a.side, a.kind, a.exact], [RS.sniper, RS.mintA, "sell", "sell", true]);
@@ -1002,10 +1002,73 @@ test("Ringside sell: tokens from the arg, SOL from the trader's balance change (
   const [c] = parseTransaction({ ...part, accountData: [] }).trades;
   assert.deepEqual([c.exact, c.side], [false, "sell"]);
   close(c.quoteAmount, lamports(129_103_223));
-  // Proceeds below min_sol_out are impossible on chain: the balance attribution is rejected.
+  // Proceeds below min_sol_out are impossible on chain: the curve attribution is rejected.
   const off = structuredClone(part);
-  off.accountData.find((x) => x.account === RS.sniper).nativeBalanceChange = 1000;
+  off.accountData.find((x) => x.account === "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj").nativeBalanceChange = -1000;
   assert.equal(parseTransaction(off).trades[0].exact, false);
+});
+
+// B-M1: lamports reaching the seller from other programs in the same transaction are not proceeds.
+const SYSTEM = "11111111111111111111111111111111";
+const STAKE = "Stake11111111111111111111111111111111111111";
+const EXTRA = 1_000_000_000_000; // 1,000 SOL moved to the seller by something other than the curve
+const withExtraInflow = (tx, source, ix) => {
+  const t = structuredClone(tx);
+  t.accountData.find((x) => x.account === RS.sniper).nativeBalanceChange += EXTRA;
+  const row = t.accountData.find((x) => x.account === source);
+  if (row) row.nativeBalanceChange -= EXTRA;
+  else t.accountData.push({ account: source, nativeBalanceChange: -EXTRA, tokenBalanceChanges: [] });
+  if (ix) t.instructions.push(ix);
+  return t;
+};
+const NONCE = "GkVRwWDXwgbbSJgSbZWhmZqJhnmA9WQ4Y7mWjJ1u9X3q";
+const STAKE_ACC = "8opHzTAnfzRpPEx21XtnrVTX28YQuCpAjcn1PczScKh";
+const le64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
+const b58 = (buf) => { // minimal base58 encoder for the test data
+  const A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  let n = BigInt("0x" + (buf.toString("hex") || "0")), out = "";
+  while (n > 0n) { out = A[Number(n % 58n)] + out; n /= 58n; }
+  for (const x of buf) { if (x === 0) out = "1" + out; else break; }
+  return out;
+};
+const bundledSells = () => {
+  const [part] = rsFixture("sell");
+  const expected = lamports(130_407_296); // the curve's payout to the seller, net of its fee and insurance cuts
+  const nonce = { programId: SYSTEM, accounts: [NONCE, RS.sniper, "SysvarRecentB1ockHashes11111111111111111111", "SysvarRent111111111111111111111111111111111", RS.sniper], data: b58(Buffer.concat([Buffer.from([5, 0, 0, 0]), le64(EXTRA)])), innerInstructions: [] };
+  const stake = { programId: STAKE, accounts: [STAKE_ACC, RS.sniper, "SysvarC1ock11111111111111111111111111111111", "SysvarStakeHistory1111111111111111111111111", RS.sniper], data: b58(Buffer.concat([Buffer.from([4, 0, 0, 0]), le64(EXTRA)])), innerInstructions: [] };
+  return {
+    expected,
+    nonce: withExtraInflow(part, NONCE, nonce),
+    stake: withExtraInflow(part, STAKE_ACC, stake),
+    close: withExtraInflow(part, "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zDtBMwk", null), // Anchor `close = owner`: a direct lamport edit, no instruction
+  };
+};
+for (const kind of ["nonce", "stake", "close"]) {
+  test(`Ringside sell bundled with a ${kind} withdraw/close that pays the seller: proceeds are only the curve payout (B-M1)`, () => {
+    const b = bundledSells();
+    const [t] = parseTransaction(b[kind]).trades;
+    assert.equal(t.side, "sell");
+    assert.ok(t.quoteAmount < 1, `recorded ${t.quoteAmount} SOL`);
+    if (t.exact) close(t.quoteAmount, b.expected, "exact proceeds are the curve payout");
+    else assert.ok(t.quoteAmount <= b.expected + 1e-9, "inexact falls back to a bound");
+  });
+}
+
+test("Ringside sell: proceeds come from the curve's payout; a tampered curve or fee leg is inexact (B-M1)", () => {
+  const [part, rest] = rsFixture("sell");
+  for (const [tx, want] of [[part, 130_407_296], [rest, 163_622_706]]) {
+    const [t] = parseTransaction(tx).trades;
+    assert.equal(t.exact, true);
+    close(t.quoteAmount, lamports(want));
+  }
+  // Curve leg missing from the balance changes: cannot attribute, so inexact (min_sol_out).
+  const noCurve = structuredClone(part);
+  noCurve.accountData = noCurve.accountData.filter((x) => x.account !== "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj");
+  assert.equal(parseTransaction(noCurve).trades[0].exact, false);
+  // A System transfer into the curve in the same transaction muddies its balance change: inexact.
+  const muddy = structuredClone(part);
+  muddy.instructions.push({ programId: SYSTEM, accounts: [BOB, "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj"], data: b58(Buffer.concat([Buffer.from([2, 0, 0, 0]), le64(5)])), innerInstructions: [] });
+  assert.equal(parseTransaction(muddy).trades[0].exact, false);
 });
 
 test("Ringside migrate: a graduation with the Raydium pool; no trades", () => {

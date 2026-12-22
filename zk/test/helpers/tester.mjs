@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { CURVE } from '../../spec/curve.mjs';
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -19,7 +20,9 @@ process.on('exit', () => fs.rmSync(shimDir, { recursive: true, force: true }));
 const wasm_tester = require('circom_tester').wasm;
 const circuitsDir = path.join(root, 'test/circuits');
 
-export async function load(name) {
-  return wasm_tester(path.join(circuitsDir, name), { include: [path.join(root, 'node_modules')] });
+/** Compile a test circuit (a name in test/circuits, or an absolute path); opts.prime overrides the curve's prime. */
+export async function load(name, opts = {}) {
+  const file = path.isAbsolute(name) ? name : path.join(circuitsDir, name);
+  return wasm_tester(file, { include: [path.join(root, 'node_modules')], prime: opts.prime ?? CURVE.circomPrime });
 }
-export const FIELD = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
+export const FIELD = CURVE.r;

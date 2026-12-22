@@ -12,6 +12,11 @@ permissions:
 env:
   AGAVE_VERSION: v2.3.13
   ANCHOR_VERSION: 0.31.1
+  SBF_TOOLS_VERSION: v1.57
+  # CR-06: SHA-256 of the release downloads below, computed from the exact release files and, where GitHub
+  # publishes an asset digest (Agave), matched against it.
+  AGAVE_SHA256: c43539ebdf6942472e8b87635d6ea55f428a51e3d0219f7b6f720fc6b19fade0
+  ANCHOR_SHA256: 5e5f8fc0f75f2c3dc5cceb082a7f735d09be2207540291ffad370eb5b2dc959b
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -22,7 +27,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test -p ringside_perps -p ringside_launch -p ringside_zk_perps
+      - run: cargo test -p ringside_perps -p ringside_launch
+      # The zk program refuses to compile without `devnet` while its verifying keys are the dev ones (CIR-1).
+      - run: cargo test -p ringside_zk_perps --features devnet
       - run: cargo test
         working-directory: tests
       - run: cargo test
@@ -30,6 +37,28 @@ jobs:
       # Invariant/fuzz suite (plaintext port of the handlers; the F1-F3 repros run un-ignored).
       - run: cargo test --release
         working-directory: tests-invariants
+
+  # CIR-1: the zk program's verifying keys are single-party dev keys, so a build WITHOUT the devnet
+  # feature must fail to compile, with the guard's message. Invert this job when ceremony keys land
+  # (vk.rs then has VK_IS_DEV = false and the plain build must succeed).
+  vk-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Dev verifying keys must not build without the devnet feature
+        run: |
+          if cargo check -p ringside_zk_perps > vk-guard.log 2>&1; then
+            cat vk-guard.log
+            echo "::error::ringside_zk_perps built without the devnet feature while VK_IS_DEV is true"
+            exit 1
+          fi
+          grep -q "DEV verifying keys in a non-devnet build" vk-guard.log || { tail -30 vk-guard.log; echo "::error::the build failed, but not on the VK_IS_DEV guard"; exit 1; }
+          # exactly one compile error, so a second, unrelated one cannot hide behind the guard
+          grep -q "due to 1 previous error" vk-guard.log || { tail -30 vk-guard.log; echo "::error::the build has more than the one guard error"; exit 1; }
+          echo "guard fired as expected"
+      - name: The same crate builds with the devnet feature
+        run: cargo check -p ringside_zk_perps --features devnet
 
   # SBF builds, mainnet and devnet. Fails on any SBF stack-frame warning (the same
   # rule upgrade.sh and mainnet.sh enforce before deploying), and on committed
@@ -42,11 +71,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/agave" "$HOME/.local/bin"
-          curl -sSfL "https://github.com/anza-xyz/agave/releases/download/$AGAVE_VERSION/solana-release-x86_64-unknown-linux-gnu.tar.bz2" \
-            | tar -xj -C "$RUNNER_TEMP/agave"
+          # CR-06: download to a file and check its SHA-256 before unpacking or running it.
+          curl -sSfL -o "$RUNNER_TEMP/solana-release.tar.bz2" \
+            "https://github.com/anza-xyz/agave/releases/download/$AGAVE_VERSION/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          echo "$AGAVE_SHA256  $RUNNER_TEMP/solana-release.tar.bz2" | sha256sum -c -
+          tar -xj -f "$RUNNER_TEMP/solana-release.tar.bz2" -C "$RUNNER_TEMP/agave"
           echo "$RUNNER_TEMP/agave/solana-release/bin" >> "$GITHUB_PATH"
           curl -sSfL -o "$HOME/.local/bin/anchor" \
             "https://github.com/solana-foundation/anchor/releases/download/v$ANCHOR_VERSION/anchor-$ANCHOR_VERSION-x86_64-unknown-linux-gnu"
+          echo "$ANCHOR_SHA256  $HOME/.local/bin/anchor" | sha256sum -c -
           chmod +x "$HOME/.local/bin/anchor"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           rustup toolchain install stable --profile minimal
@@ -54,16 +87,37 @@ jobs:
       - run: anchor --version && solana --version
       # Mainnet build first: the committed IDLs are the mainnet ones (the devnet
       # feature swaps in Raydium's devnet addresses, which end up in the IDL).
-      - name: anchor build (mainnet)
+      # The zk program is excluded from the mainnet build: its verifying keys are dev keys (CIR-1), so
+      # it only builds with the devnet feature. Its IDL is generated with that feature (the instruction
+      # list does not depend on it).
+      # CR-02: programs are built as SBPFv3. Anchor 0.31.1 emits SBPFv0 by default and its IDL step rejects --arch,
+      # so the programs build with --no-idl and --arch v3, and the IDLs are generated separately.
+      - name: anchor build (mainnet, SBPFv3)
         run: |
           set -o pipefail
-          anchor build 2>&1 | tee build-mainnet.log
-      - name: anchor build (devnet feature, programs only)
+          . scripts/sbf-common.sh
+          { sbf_build -p ringside_launch && sbf_build -p ringside_perps \
+            && anchor idl build -p ringside_launch -o target/idl/ringside_launch.json \
+            && anchor idl build -p ringside_perps -o target/idl/ringside_perps.json \
+            && anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet; } 2>&1 | tee build-mainnet.log
+      - name: anchor build (devnet feature, programs only, SBPFv3)
         run: |
           set -o pipefail
+          . scripts/sbf-common.sh
           cp -r target/idl "$RUNNER_TEMP/idl-mainnet"
-          anchor build --no-idl -- --features devnet 2>&1 | tee build-devnet.log
+          mkdir -p "$RUNNER_TEMP/so-mainnet" && cp target/deploy/*.so "$RUNNER_TEMP/so-mainnet/"
+          sbf_build -- --features devnet 2>&1 | tee build-devnet.log
           rm -rf target/idl && cp -r "$RUNNER_TEMP/idl-mainnet" target/idl
+      # CR-02: every built program, mainnet and devnet, must be an SBPFv3 ELF (e_flags 0x3).
+      - name: Every program is SBPFv3 (ELF e_flags 0x3), mainnet and devnet builds
+        run: |
+          set -euo pipefail
+          . scripts/sbf-common.sh
+          ls "$RUNNER_TEMP"/so-mainnet/*.so target/deploy/*.so
+          require_sbpfv3 "$RUNNER_TEMP"/so-mainnet/*.so target/deploy/*.so
+          for f in "$RUNNER_TEMP"/so-mainnet/*.so target/deploy/*.so; do echo "$f: $(readelf -h "$f" | grep Flags)"; done
+          echo "SHA-256 of the devnet-feature SBPFv3 builds:"
+          sha256sum target/deploy/*.so
       - name: No SBF stack-frame warnings
         run: |
           if grep -qi "stack offset" build-mainnet.log build-devnet.log; then
@@ -95,6 +149,54 @@ jobs:
             echo "::error::target/idl is stale: run anchor build and commit target/idl (or take the idl artifact from this run)"
             exit 1
           fi
+
+  # M5 on BLS12-381: compute units of every zk action against the client's budgets. The verifier calls Solana's BLS12-381
+  # syscalls (SIMD-0388), which program-test 2.3 does not have (it cannot load SBPFv3 either), so the SBPFv3 devnet build
+  # runs on a local solana-test-validator 4.3.0 with fresh DEV keys and a scratch program id (scripts/check-zk-compute.sh).
+  zk-compute:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      VALIDATOR_AGAVE_VERSION: v4.3.0
+      # Computed from the release file on 20 Dec 2026 (GitHub's asset digest was not read for this one).
+      VALIDATOR_AGAVE_SHA256: c97289a8abb1d0efb497d8b5cb285baabd9b7f8ea6647f5d145c5dc8ff3611e8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Install Agave (build tools and validator) and Anchor
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/agave" "$RUNNER_TEMP/agave-validator" "$HOME/.local/bin"
+          # CR-06: every download is checked against its pinned SHA-256 before it is unpacked or run.
+          curl -sSfL -o "$RUNNER_TEMP/solana-release.tar.bz2" \
+            "https://github.com/anza-xyz/agave/releases/download/$AGAVE_VERSION/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          echo "$AGAVE_SHA256  $RUNNER_TEMP/solana-release.tar.bz2" | sha256sum -c -
+          tar -xj -f "$RUNNER_TEMP/solana-release.tar.bz2" -C "$RUNNER_TEMP/agave"
+          echo "$RUNNER_TEMP/agave/solana-release/bin" >> "$GITHUB_PATH"
+          curl -sSfL -o "$RUNNER_TEMP/validator-release.tar.bz2" \
+            "https://github.com/anza-xyz/agave/releases/download/$VALIDATOR_AGAVE_VERSION/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          echo "$VALIDATOR_AGAVE_SHA256  $RUNNER_TEMP/validator-release.tar.bz2" | sha256sum -c -
+          tar -xj -f "$RUNNER_TEMP/validator-release.tar.bz2" -C "$RUNNER_TEMP/agave-validator"
+          echo "VALIDATOR_BIN=$RUNNER_TEMP/agave-validator/solana-release/bin" >> "$GITHUB_ENV"
+          curl -sSfL -o "$HOME/.local/bin/anchor" \
+            "https://github.com/solana-foundation/anchor/releases/download/v$ANCHOR_VERSION/anchor-$ANCHOR_VERSION-x86_64-unknown-linux-gnu"
+          echo "$ANCHOR_SHA256  $HOME/.local/bin/anchor" | sha256sum -c -
+          chmod +x "$HOME/.local/bin/anchor"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal
+      - name: zk compute units on a local 4.3.0 validator, against the client's budgets
+        run: |
+          rustup default stable
+          "$VALIDATOR_BIN/solana-test-validator" --version
+          scripts/check-zk-compute.sh "$RUNNER_TEMP/zk-compute.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: zk-compute
+          path: ${{ runner.temp }}/zk-compute.json
+          if-no-files-found: ignore
 
   scripts:
     runs-on: ubuntu-latest

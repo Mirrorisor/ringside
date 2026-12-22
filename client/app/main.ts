@@ -90,7 +90,8 @@ const localWallet = loadKey("ringside.devnet.wallet");
 // ---------------------------------------------------------------------------
 // Browser wallet (Wallet Standard: Phantom, Backpack, Solflare…). Until one is
 // connected, the devnet browser key above signs. The trading account stays a
-// separate fresh key either way (funded privately through Rings).
+// separate fresh key either way. Funding it through Rings is currently linkable to the
+// depositor and disabled as a private path (see client/src/rings.ts).
 // ---------------------------------------------------------------------------
 const CHAIN = NET.chain; // not overridable by link
 type StdAccount = { address: string; publicKey: Uint8Array };

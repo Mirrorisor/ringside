@@ -1,4 +1,5 @@
-// AUDIT PoC (L-1, L-2): the commitment binds only (ownerSecret, side, N, salt).
+// Documented behaviour (audit L-1, L-2): the commitment binds only (ownerSecret, side, N, salt), under the commitment
+// domain. Proofs are bound to one account by their public inputs, not by the commitment.
 // 1. One commitment is accepted by open with different collateral C and for different accounts/owners/seq.
 // 2. The design's reveal tuple (side, size, entry, salt) cannot recompute the commitment without ownerSecret,
 //    and the entry is not committed at all.
@@ -12,7 +13,7 @@ import { commitment } from '../../spec/math.mjs';
 const Q = 1n << 64n;
 const ok = async (c, input) => { await c.checkConstraints(await c.calculateWitness(input, true)); };
 
-test('same commitment opens under different C, account, owner (C/entry/seq/account not committed)', async () => {
+test('by design: one commitment opens under different C, account, owner (C/entry/seq/account not committed)', async () => {
   const c = await load('../../circuits/open.circom');
   const pos = { ownerSecret: 12345n, side: 0n, N: 3_000_000n, salt: 777n };
   const cm = commitment(pos);

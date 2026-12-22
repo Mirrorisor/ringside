@@ -8,8 +8,9 @@ export type Witness = Record<string, string>;
 const str = (o: Record<string, bigint>): Witness => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v.toString()]));
 
 export interface Position {
-  /** Poseidon3(masterSecret, accountHi, accountLo); the circuits call it `ownerSecret`. Never leaves the device. */
+  /** `positionSecret` (keys.ts); the circuits call it `ownerSecret`. Never leaves the device. */
   posSecret: bigint;
+  /** `commitSalt` of the position's memo (opening.ts). */
   salt: bigint;
   side: bigint | number;
   N: bigint;

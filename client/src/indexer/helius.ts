@@ -356,14 +356,6 @@ function tokenMove(ix: HeliusInstruction, enc: DataEncoding): { source: string; 
   return isAddress(source) && isAddress(destination) ? { source, destination, amount } : null;
 }
 
-/** An SPL token CloseAccount: the closed account and where its rent goes. */
-function tokenClose(ix: HeliusInstruction, enc: DataEncoding): { account: string; destination: string } | null {
-  if (!TOKEN_PROGRAMS.has(ix.programId ?? "") || !Array.isArray(ix.accounts)) return null;
-  const b = decodeData(ix.data, enc);
-  const [account, destination] = ix.accounts;
-  return b && b[0] === 9 && isAddress(account) && isAddress(destination) ? { account, destination } : null;
-}
-
 const lamportsToSol = (l: bigint | number) => Number(l) / LAMPORTS_PER_SOL;
 const rawToTokens = (raw: bigint | number) => Number(raw) / 10 ** RINGSIDE_TOKEN_DECIMALS;
 
@@ -399,30 +391,33 @@ function lamportsPaid(tx: HeliusEnhancedTransaction, site: LaunchSite, enc: Data
 }
 
 /**
- * Lamports the program paid `wallet` by direct lamport edits (a sell's proceeds): the wallet's
- * balance change, plus the fee it paid and every System move out of it, minus System moves into it
- * and token-account rent refunded to it. Undefined when `accountData` lacks what this needs.
+ * Lamports the launch program paid `wallet` for a sell (direct lamport edits, so no transfer
+ * instruction exists): what left the curve, minus what the program routed to its fee and insurance
+ * recipients. Only those program-controlled accounts are read, never the wallet's own balance, so
+ * anything else that pays the wallet in the same transaction (nonce or stake withdraw, account
+ * close) is not counted. Undefined when this cannot be attributed: a missing balance change, the
+ * wallet doubling as one of the accounts, a recipient that is the curve, or any System move touching the curve or recipients.
  */
-function directLamportsReceived(tx: HeliusEnhancedTransaction, wallet: string, enc: DataEncoding): number | undefined {
+function curveSellPayout(tx: HeliusEnhancedTransaction, wallet: string, curve: string, recipients: readonly (string | undefined)[], enc: DataEncoding): number | undefined {
+  const accounts = recipients.filter(isAddress);
+  if (accounts.length !== recipients.length) return undefined;
+  const legs = new Set([curve, ...accounts]);
+  if (legs.has(wallet) || accounts.includes(curve)) return undefined;
   const change = new Map<string, number>();
   for (const a of tx.accountData ?? []) if (a && isAddress(a.account) && typeof a.nativeBalanceChange === "number") change.set(a.account, a.nativeBalanceChange);
-  const delta = change.get(wallet);
-  if (delta === undefined) return undefined;
-  let n = delta;
-  if (tx.feePayer === wallet) {
-    if (typeof tx.fee !== "number" || !Number.isFinite(tx.fee)) return undefined;
-    n += tx.fee;
+  const out = change.get(curve);
+  if (out === undefined) return undefined;
+  let n = -out;
+  for (const r of new Set(accounts)) {
+    const c = change.get(r);
+    if (c === undefined) return undefined;
+    n -= c;
   }
   for (const ix of allInstructions(tx)) {
     const m = systemMove(ix, enc);
-    if (m && m.from === wallet && m.to !== wallet) n += Number(m.lamports);
-    if (m && m.to === wallet && m.from !== wallet) n -= Number(m.lamports);
-    const c = tokenClose(ix, enc);
-    if (c && c.destination === wallet) {
-      const closed = change.get(c.account);
-      if (closed === undefined) return undefined;
-      n += closed; // the closed account's change is minus the rent it handed over
-    }
+    if (m && (legs.has(m.from) || legs.has(m.to))) return undefined;
+    // Instructions this decoder does not read (System tags other than 0/2/11) that list a leg writable are not attributable either.
+    if (ix.programId === SYSTEM_PROGRAM && !m && Array.isArray(ix.accounts) && ix.accounts.some((a) => legs.has(a))) return undefined;
   }
   return Number.isSafeInteger(n) ? n : undefined;
 }
@@ -590,7 +585,7 @@ export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: st
         const sol = paid !== undefined ? lamportsToSol(paid) : lamportsToSol(ix.solIn);
         fills.push({ wallet: trader, mint, kind: "buy", tokens, sol: -sol, exact: paid !== undefined && got !== undefined });
       } else {
-        const received = one ? directLamportsReceived(tx, trader, enc) : undefined;
+        const received = one ? curveSellPayout(tx, trader, curve, [accountOf(site.ix, "sell", "fee_recipient"), accountOf(site.ix, "sell", "insurance_recipient")], enc) : undefined;
         const ok = received !== undefined && received > 0 && BigInt(received) >= ix.minSolOut;
         const sol = ok ? lamportsToSol(received!) : lamportsToSol(ix.minSolOut);
         fills.push({ wallet: trader, mint, kind: "sell", tokens: -rawToTokens(ix.tokensIn), sol, exact: ok });

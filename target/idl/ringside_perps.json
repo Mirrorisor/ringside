@@ -800,6 +800,48 @@
       "args": []
     },
     {
+      "name": "close_position",
+      "docs": [
+        "CR-07: closes a flat position (size_usd == 0, no unclaimed settlement on it, no open order for it) and returns its",
+        "rent to whoever paid it (the recorded payer; the owner for a position created before the payer was recorded).",
+        "The owner or the recorded rent payer may sign. The position PDA can be created again by the next request_order."
+      ],
+      "discriminator": [
+        123,
+        134,
+        81,
+        0,
+        49,
+        68,
+        98,
+        98
+      ],
+      "accounts": [
+        {
+          "name": "signer",
+          "docs": [
+            "The position owner, or the recorded rent payer."
+          ],
+          "signer": true
+        },
+        {
+          "name": "position",
+          "writable": true
+        },
+        {
+          "name": "order",
+          "docs": [
+            "The order PDA for this position's owner, market and side. It must not hold an open order."
+          ]
+        },
+        {
+          "name": "rent_payer",
+          "writable": true
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "compound_protocol_fees",
       "docs": [
         "Permissionless (the keeper runs it): turns ALL accrued protocol fees into",
@@ -2779,8 +2821,9 @@
     {
       "name": "set_sol_price",
       "docs": [
-        "Fallback price push by the price authority (devnet; disabled on mainnet",
-        "by setting the authority to an unheld key)."
+        "Fallback price push by the price authority. CR-08: devnet builds only (as the ZK program's set_mark); a mainnet",
+        "SBF build does not contain this instruction, so the SOL price can only come from Pyth. Native (non-SBF) builds keep it",
+        "so the program-test suite, which runs the mainnet program ID without the devnet feature, can still set a price."
       ],
       "discriminator": [
         151,
@@ -3339,6 +3382,19 @@
       ]
     },
     {
+      "name": "PositionRentReclaimed",
+      "discriminator": [
+        173,
+        222,
+        226,
+        85,
+        167,
+        42,
+        112,
+        182
+      ]
+    },
+    {
       "name": "ProtocolFeesCompounded",
       "discriminator": [
         34,
@@ -3620,6 +3676,26 @@
     },
     {
       "code": 6040,
+      "name": "SettlementUnclaimed",
+      "msg": "The flat position still holds an unclaimed settlement; claim it first"
+    },
+    {
+      "code": 6041,
+      "name": "NotPositionCloser",
+      "msg": "Only the position owner or its recorded rent payer can close it"
+    },
+    {
+      "code": 6042,
+      "name": "WrongRentPayer",
+      "msg": "Rent must go back to the position's recorded rent payer (or its owner)"
+    },
+    {
+      "code": 6043,
+      "name": "OrderPending",
+      "msg": "The position has an open order; fill or cancel it first"
+    },
+    {
+      "code": 6044,
       "name": "OpeningNotCrossed",
       "msg": "The launch is still in its opening window: wait for the cross"
     }
@@ -4470,6 +4546,33 @@
               "0 = close, 1 = liquidation, 2 = ADL"
             ],
             "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PositionRentReclaimed",
+      "docs": [
+        "CR-07: a flat position was closed and its rent returned."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "side",
+            "type": "u8"
+          },
+          {
+            "name": "rent_payer",
+            "type": "pubkey"
           }
         ]
       }

@@ -19,6 +19,7 @@
  *   ZK_ENABLED=1              enable the /zk routes (PnL toggle, public positions, theses). Needs ZK_RPC_URL, ZK_PROGRAM_ID, ZK_MARKETS
  *                             (comma list of <marketPubkey>:<COIN>, the only markets accepted) and the IDL (ZK_IDL_PATH, default ../target/idl/ringside_zk_perps.json).
  *                             Any problem logs one warning and leaves /zk disabled (404); the rest of the service always starts. Keep these in deploy/zk.env.
+ *   ZK_CLUSTER                devnet (default) or mainnet: the cluster named in the view-key text a wallet signs (must match the page's build).
  *   ZK_WRITE_RATE_LIMIT       /zk writes per user per minute (default 30; 0 disables)
  *   PAPER_ENABLED=0           turn the paper-perps simulation off (default on); its other variables (PAPER_*) are listed in src/paper/setup.ts
  */
