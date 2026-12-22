@@ -221,7 +221,7 @@ Fund its wallet with devnet SOL and test USDC in the markets' mint (its own toke
 
 ### 8. Build and serve the page at `/private`
 
-Run `zk:artifacts` before `vite build`, and copy both outputs together: the page records a hash of each proving file when it is built, and asks the user to reload rather than use any other file. The page is built only with `VITE_ZK_PILOT=1`; without it `private.html` is not an entry and no zk or proving files are in the output (the default and the paper-only production build are unchanged). Build on the laptop, where `zk/build` exists:
+Run `zk:artifacts` before `vite build`, and copy both outputs together: the page records a hash of each proving file when it is built, and asks the user to reload rather than use any other file. The page is built only with `VITE_ZK_PILOT=1`, and that build fails if the six proving files are not there (`VITE_ZK_ALLOW_NO_PROVING=1` builds a page that cannot prove, for tests); without `VITE_ZK_PILOT` `private.html` is not an entry and no zk or proving files are in the output (the default and the paper-only production build are unchanged). Build on the laptop, where `zk/build` exists:
 
 ```bash
 cd client
@@ -232,6 +232,8 @@ rsync -a dist-app/private.html dist-app/zk dist-app/assets root@<droplet>:/opt/r
 ```
 
 The `VITE_*` values are inlined into the built files under `assets/` at build time, so the copy on the droplet carries whatever the laptop's shell and `client/.env` had when you built: check them first (`VITE_ZK_PROGRAM_ID`, `VITE_ZK_RPC`, `VITE_ZK_MARKET`, `VITE_ZK_AUTHORITY`, and that `VITE_ZK_SOCIAL` is what you want), and rebuild if you change one. `VITE_ZK_AUTHORITY` is the pilot authority's public key (`solana-keygen pubkey ~/zk-devnet/authority.json`): with it set, the page opens new positions only on markets that key runs, and shows "not run by Ringside's key" on any other (existing positions there can still be refreshed, closed and settled). It is optional, but leave it out only for a local test. `VITE_ZK_RPC` is public (it is in the browser bundle): use the public devnet RPC or a key restricted to your domain. If it is not `api.devnet.solana.com`, set `ZK_CONNECT_SRC` in `zk.env` to its https and wss origins and `docker compose up -d caddy`. Then compare the zkeys: `sha256sum /opt/ringside/zk-pilot/zk/*_final.zkey` against `zkeys.sha256`.
+
+The page offers new positions only on markets the social service lists (`/social/zk/markets`): an emptied `ZK_MARKETS`, or a service that is down, leaves existing positions manageable and shows no open form. **If the social ZK routes are not turned on, build with `VITE_ZK_SOCIAL=off`**, or no open form shows.
 
 `VITE_RINGSIDE_DOMAIN` pins the website name that the unlock message and the view-key message carry (wallets show it and warn when it does not match the page). **It must never change while any position is open:** the position keys come from a signature over that text, so a different domain gives different keys and locks you out of those positions. Set it to the production host, and make sure it equals the social service's `SOCIAL_DOMAIN`, and that `ZK_CLUSTER` there (default `devnet`; only `devnet` or `mainnet` are accepted) matches the page's cluster. Without it the page falls back to its own host, for local development only. If the page is served from a host other than the pinned one, it shows a warning and signs nothing.
 
@@ -506,13 +508,13 @@ cd ~/ringside-zk/client && npm run test:zk-int-multi
 **Drain first: follow `docs/zk-bls12381-cutover.md`.** The build that adds the per-market extension account (`ZkMarketExt`: the mark ring, insurance and sweep state) is also the build that switches to BLS12-381 proofs. Accounts that are not `Done` cannot be settled after the switch. There is one order, given in full with its commands in that runbook:
 
 1. Announce a deadline and delist the markets; keep the old page and keeper up.
-2. Block new opens on chain: `zk-market-admin.mjs lp-withdraw` with the deployed build's IDL.
+2. Block new opens on chain: `zk-market-admin.mjs block-opens` for every market, with the deployed build's IDL.
 3. Wait until every account is `Done`.
 4. Build keys, `vk.rs`, the SBPFv3 program, page, keeper and social images from one commit (`require_sbpfv3` must pass).
-5. Take the page down, stop the keeper, wait more than 150 slots, run `zk-cutover-check.mjs`.
+5. Take the page down, stop the keeper, run `zk-cutover-check.mjs`.
 6. Upgrade with `scripts/zk-upgrade.sh`.
 7. Straight away, `zk-market-admin.mjs init-ext --all`.
-8. Restore LP capital (`lp-deposit`), then start the new keeper, social service and page together.
+8. Start the new keeper, social service and page together, then `zk-market-admin.mjs restore-tiers`.
 9. Open, refresh, close and settle the smallest tier.
 
 If waiting for the drain is not acceptable, deploy to a fresh program id instead (path B there).

@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { Keypair } from "@solana/web3.js";
 import { MARK_MOVE_BPS_CAP } from "./keeper.js";
+import { BN } from "../perps/anchor.js";
 
 /**
  * Guards of scripts/zk-market-admin.mjs `final-mark`: refuse a mark that looks like a typo or that would overwrite a live feed, unless forced.
@@ -31,6 +32,31 @@ export function lpWithdrawable(m: { lpCapital: bigint; liablePayoutTotal: bigint
   const oi = m.liableTierTotal === 0n ? 0n : (m.liableTierTotal * BigInt(m.maxLev) * 10_000n + mult - 1n) / mult;
   const floor = oi > m.liablePayoutTotal ? oi : m.liablePayoutTotal;
   return m.lpCapital > floor ? m.lpCapital - floor : 0n;
+}
+
+/**
+ * The lasting block on new opens for a build with no pause: every tier set to the largest amount `validate_params` accepts, so any open fails the
+ * open-interest or reserve check however much capital a settle frees. Live positions keep the terms they opened under; `set_params` bumps
+ * `params_version`, so a pending open is refunded.
+ */
+export const BLOCKING_TIER = (1n << 48n) - 1n;
+
+/** Whether `tiers` refuse every open on this market: even the smallest, alone, is over the open-interest bound of all of `lpCapital`. */
+export function opensBlockedBy(tiers: bigint[], m: { lpCapital: bigint; maxLev: number; oiInsuranceMultBps: bigint }): boolean {
+  const smallest = tiers.reduce((a, b) => (b < a ? b : a));
+  return smallest * BigInt(m.maxLev) * 10_000n > m.lpCapital * m.oiInsuranceMultBps;
+}
+
+/** The `set_params` argument that re-sends every parameter exactly as the market account holds it, with these tiers. */
+export function paramsWithTiers(idl: { types?: unknown }, market: Record<string, unknown>, tiers: bigint[]): Record<string, unknown> {
+  const def = (idl.types as { name: string; type: { fields: { name: string }[] } }[]).find((t) => t.name.toLowerCase() === "marketparams");
+  if (!def) throw new Error("IDL has no MarketParams");
+  return Object.fromEntries(def.type.fields.map((f) => {
+    const name = f.name.replace(/_(\w)/g, (_, c: string) => c.toUpperCase());
+    if (name === "tiers") return [name, tiers.map((t) => new BN(t.toString()))];
+    if (market[name] === undefined || market[name] === null) throw new Error(`market account has no ${name}`);
+    return [name, market[name]];
+  }));
 }
 
 /**

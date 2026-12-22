@@ -14,12 +14,18 @@ leave the old program as it is and deploy to a fresh program id (path B).
 upgrades it too) runs `client/scripts/zk-cutover-check.mjs` against that program and stops if it fails or cannot read the chain. Do
 not run `solana program deploy` on a deployed program id by hand.
 
+Before anything else the gate confirms that it is looking at the program and at all of its accounts: the id is an upgradeable program,
+it has at least one `ZkMarket`, and each market's `liable_accounts` equals the number of its accounts that are not `Done`. Any mismatch
+stops it, and no flag overrides that. A program that is deployed but not yet set up (no market, no account) needs `--no-markets-yet`. If
+accounts are moving while it reads, the counts can differ for a moment: run it again.
+
 The gate asks for a drain only when the proofs change. It reads the deployed program's data account and looks for the verifying keys of
 all three circuits, byte for byte as this checkout's `vk.rs` holds them, there and in the build about to be deployed. If all are in both,
-it prints `KEYS UNCHANGED`, needs no drain and no local `zk/build` keys, and passes. If any is missing, or anything cannot be read, it
-requires the drain. **Unchanged keys do not show that the rest of an upgrade is compatible:** a change to the account layout or to how
-the program builds a proof's public inputs can strand accounts too, and the gate does not see it. This switch changes the keys, so the
-drain applies.
+and every account has the length and the address the new build's IDL expects, it prints `KEYS UNCHANGED`, needs no drain and no local
+`zk/build` keys, and passes. (An account may carry the 40-byte session opener tail only if the new IDL has sessions.) If a key is
+missing from either, an account does not fit, or anything cannot be read, it requires the drain. **Unchanged keys and a fitting layout do
+not show that the rest of an upgrade is compatible:** two fields of equal size swapped, or a change to how the program builds a proof's
+public inputs, can strand accounts too, and the gate does not see it. This switch changes the keys, so the drain applies.
 
 `--strand-accounts` goes ahead although a drain is required and accounts are not `Done`, after printing how many would be stranded. It
 overrides nothing else.
@@ -45,7 +51,7 @@ node scripts/zk-cutover-check.mjs --rpc "$RPC" --program "$ID" --skip-local
 It signs nothing and takes no keypair. Run like this, without `--so`, it cannot know what will be deployed and always requires the
 drain (the deploy scripts pass `--so`). It prints the program's accounts by status and says READY only when:
 
-- there is a program at the id;
+- the id is an upgradeable program, it has a market, and the markets' counts match the accounts listed;
 - **SIMD-0388 is active on the cluster.** The verifier calls Solana's BLS12-381 syscalls. The same fact by hand:
   `solana feature status b1sgUiJ3qu7hYm3tNDyyqZNQd6gLGJmJppnLNa93PCQ -u devnet`. If it is not active, stop: `solana program deploy`
   refuses the program (do not pass `--skip-feature-verify`);
@@ -63,25 +69,28 @@ settle with those. Do not run `deploy/update.sh` or rebuild an image there durin
 
 Tell testers the date, and that they must close and settle before it. **[droplet]** remove the markets from `ZK_MARKETS` in
 `deploy/zk-social.env`, then `docker compose up -d social`. Keep the page and keeper up, and leave `ZK_MARKET_SOURCES` as it is.
-Delisting only hides the markets: step 2 is what stops new opens.
+Delisting is not a block: the deployed page falls back to its build's market and keeps that open form up. Step 2 is what stops new opens.
 
 ### 2. Block new opens on chain
 
-The deployed build has no pause instruction. Withdraw each market's LP capital down to what its liable accounts need: every further
-`request_open` then fails the payout reserve or the open-interest check, and what is owed stays covered. (This is from reading the
-deployed build's code; it has not been run.)
+The deployed build has no pause instruction. `block-opens` sends one `set_params` with every parameter as it is and every tier at the
+largest amount the program accepts (2^48 - 1). Every open then fails the open-interest cap, and stays failing after closes, settles and
+sweeps free capital. Positions keep the terms they opened under: refresh, close, forfeit, settle, claim and sweep work as before. A
+pending open is refunded at its fill, in full if the keeper fills it inside its window. This was run with the program of
+`zk-devnet-deploy-v6` in a local Rust bank (`solana-program-test`, under the test program id), not on devnet or with the deployed binary.
 
-The deployed program's `lp_withdraw` has no market extension account, so the tool needs the **deployed** build's IDL, taken from the
-branch the program was built from (`zk-devnet-deploy-v6` at the time of writing). **[laptop]**
+The deployed program's accounts differ from this checkout's, so the tool needs the **deployed** build's IDL, taken from the branch the
+program was built from. **[laptop]**
 
 ```bash
 git fetch origin && git show origin/zk-devnet-deploy-v6:target/idl/ringside_zk_perps.json > ~/zk-devnet/live-idl.json
-cd client && node scripts/zk-market-admin.mjs lp-withdraw --rpc "$RPC" --program "$ID" --keypair ~/zk-devnet/authority.json \
+cd client && node scripts/zk-market-admin.mjs block-opens --rpc "$RPC" --program "$ID" --keypair ~/zk-devnet/authority.json \
   --market-id <MARKET_ID> --address <MARKET_ADDRESS> --idl ~/zk-devnet/live-idl.json
 ```
 
-Run it once per market, and write down each amount (step 8 puts it back). Run it again every day or so: capital that accrues or is no
-longer needed makes room for new opens until it is withdrawn too.
+Run it once for **every** market of the program, listed or not, and write down the tiers it prints for each (step 8 puts them back).
+It moves no money. While it stands, the deployed page shows the tiers as 281,474,976.710655 USDC (in the open form and the public
+feed), and an open attempt fails with the open-interest message.
 
 ### 3. Wait until every account is `Done`
 
@@ -116,7 +125,7 @@ cd .. && sha256sum zk/build/open_final.zkey zk/build/refresh_final.zkey zk/build
 **[droplet]** get the same commit onto the droplet's deploy branch and build the images, without starting them:
 
 ```bash
-cd /opt/ringside/ringside/deploy && docker compose --profile zk build social zk-keeper zk-faucet
+cd /opt/ringside/ringside/deploy && docker compose --profile zk build social zk-keeper zk-faucet caddy
 ```
 
 ### 5. Take the page down, stop the keeper, check
@@ -128,8 +137,7 @@ rm -rf /opt/ringside/zk-pilot/*
 cd /opt/ringside/ringside/deploy && docker compose --profile zk stop zk-keeper zk-faucet
 ```
 
-Wait at least two minutes (more than 150 slots), so that every mark is stale and nobody can open by calling the program directly.
-**[laptop]** run the check without `--skip-local`. Go on only on READY:
+Nobody can have opened since step 2. **[laptop]** run the check without `--skip-local`. Go on only on READY:
 
 ```bash
 cd client && node scripts/zk-cutover-check.mjs --rpc "$RPC" --program "$ID"
@@ -160,19 +168,12 @@ cd client && node scripts/zk-market-admin.mjs init-ext --rpc "$RPC" --program "$
 Until it has run, `set_mark`, `request_open`, `fill_open`, `forfeit`, `lp_withdraw` and `set_params` fail with
 `AccountNotInitialized`; nothing is lost. Running it again is harmless.
 
-### 8. Restore LP capital, then start keeper, social service and page together
-
-**[laptop]** per market, with the amount written down in step 2 (this build's IDL, so no `--idl`):
-
-```bash
-cd client && node scripts/zk-market-admin.mjs lp-deposit --rpc "$RPC" --program "$ID" --keypair ~/zk-devnet/authority.json \
-  --market-id <MARKET_ID> --address <MARKET_ADDRESS> --amount <USDC_BASE_UNITS>
-```
+### 8. Start keeper, social service and page together, then restore the tiers
 
 **[droplet]** put the markets back in `ZK_MARKETS`, then:
 
 ```bash
-cd /opt/ringside/ringside/deploy && docker compose --profile zk up -d social zk-keeper zk-faucet
+cd /opt/ringside/ringside/deploy && docker compose --profile zk up -d social zk-keeper zk-faucet caddy
 ```
 
 **[laptop]** and at the same time:
@@ -183,6 +184,13 @@ cd client && rsync -a dist-app/private.html dist-app/zk dist-app/assets root@<dr
 
 The keeper, the social service and the page must all be the new build: each recomputes commitments or reads the new accounts. See the
 keeper's settings in `docs/zk-devnet.md`, "Upgrade". Compare `sha256sum /opt/ringside/zk-pilot/zk/*_final.zkey` with `zkeys.sha256`.
+
+**[laptop]** once they are up, open the markets again: per market, the tiers written down in step 2 (this build's IDL, so no `--idl`):
+
+```bash
+cd client && node scripts/zk-market-admin.mjs restore-tiers --rpc "$RPC" --program "$ID" --keypair ~/zk-devnet/authority.json \
+  --market-id <MARKET_ID> --address <MARKET_ADDRESS> --tiers <TIER_0>,<TIER_1>,<TIER_2>
+```
 
 ### 9. Verify
 
@@ -201,10 +209,13 @@ A rollback between two builds with the same keys is not held back by the gate.
 
 Use it when positions are still open and waiting is not acceptable. The old program is not touched; the new one starts empty.
 
-**What it costs.** Ringside's page, social service and keeper image move to the new id. From then on, owners of positions on the old
-program that are not `Done` cannot close or settle them from Ringside's page. Tell them to settle first.
+**What it costs.** Ringside's social service and keeper move to the new id, and so does the page at `/private`. Owners on the old program
+use the old page build, kept at `/private-old/`, until every old account is `Done`. Public positions and theses do not work there (the
+social service follows the new program). Not tried on the droplet.
 
-1. **[droplet]** before building anything new, keep the old keeper image and run it for the old id, so that the old program's fills,
+1. **[laptop]** block new opens on the **old** program: path A step 2, `block-opens` for every market with `--idl ~/zk-devnet/live-idl.json`
+   and `--program <OLD_ID>`. It stays for good.
+2. **[droplet]** before building anything new, keep the old keeper image and run it for the old id, so that the old program's fills,
    forfeits and sweeps continue (not tested; use the old `ZK_MARKET_SOURCES` value, and pass `--env-file zk-keeper.env` if you have one):
 
    ```bash
@@ -218,9 +229,26 @@ program that are not `Done` cannot close or settle them from Ringside's page. Te
    docker logs --tail 20 zk-keeper-old
    ```
 
-2. **[laptop]** create a new program keypair and use its address as the new `$ID`:
+3. **[droplet]** keep the old page. Copy the build that is being served, with its own proving files, **before** anything new is copied
+   into `zk-pilot`. Then get the release commit onto the deploy branch and rebuild only the web server, which adds the `/private-old/`
+   route (`deploy/Caddyfile`) and its volume (`deploy/docker-compose.yml`). It reads `ZK_CONNECT_SRC` from `zk.env` as `/private` does.
+
+   ```bash
+   mkdir -p /opt/ringside/zk-pilot-old
+   cp -a /opt/ringside/zk-pilot/. /opt/ringside/zk-pilot-old/
+   # get the release commit here, then:
+   cd /opt/ringside/ringside/deploy && docker compose up -d --build --no-deps caddy
+   sha256sum /opt/ringside/zk-pilot/zk/*_final.zkey /opt/ringside/zk-pilot-old/zk/*_final.zkey   # the two sets must be equal now
+   curl -sI https://app.ringsideperps.com/private-old/ | head -1
+   curl -sI https://app.ringsideperps.com/private-old/zk/open_final.zkey | head -1
+   ```
+
+   Open `https://app.ringsideperps.com/private-old/` with a wallet that has a position and check that it is listed. Then tell users:
+   **positions opened before the switch are at `https://app.ringsideperps.com/private-old/`** (same wallet, same sign-in). Its open form
+   still shows, and every open there is refused.
+4. **[laptop]** create a new program keypair and use its address as the new `$ID`:
    `solana-keygen new --no-bip39-passphrase -o ~/zk-devnet/new-program.json`, then `ID=$(solana address -k ~/zk-devnet/new-program.json)`.
-3. Change the program id in **every** one of these places:
+5. Change the program id in **every** one of these places:
 
    | Where | What |
    |---|---|
@@ -229,21 +257,22 @@ program that are not `Done` cannot close or settle them from Ringside's page. Te
    | **[droplet]** `deploy/zk.env` | `ZK_PROGRAM_ID` (keeper and faucet) |
    | **[droplet]** `deploy/zk-social.env` | `ZK_PROGRAM_ID`, and every address in `ZK_MARKETS` (market addresses derive from the program id) |
    | **[laptop]** page build | `VITE_ZK_PROGRAM_ID` |
-   | every command in this runbook and `docs/zk-devnet.md` | `--program` |
+   | every later command in this runbook and `docs/zk-devnet.md` | `--program` |
 
    `client/src/programids.ts` does not list the ZK program, and the client replaces the address inside the IDL with the one it is
    given. `zk/spec/test-params.json`, `tests/fixtures/zk` and `[programs.localnet]` are for tests only: leave them.
-4. Build as in path A step 4. Then deploy for the first time (`docs/zk-devnet.md` step 4, with `--program-id ~/zk-devnet/new-program.json`):
+6. Build as in path A step 4. Then deploy for the first time (`docs/zk-devnet.md` step 4, with `--program-id ~/zk-devnet/new-program.json`):
 
    ```bash
    solana program deploy target/deploy/ringside_zk_perps.so --program-id ~/zk-devnet/new-program.json \
      --keypair ~/zk-devnet/deploy-wallet.json --url devnet
    ```
 
-5. **[laptop]** set up the markets and LP again (`docs/zk-devnet.md` step 6 and P3.3; the mint can be reused). This also creates each
+7. **[laptop]** set up the markets and LP again (`docs/zk-devnet.md` step 6 and P3.3; the mint can be reused). This also creates each
    market's extension. Keep the same market ids, or update `ZK_MARKET_SOURCES` and `VITE_ZK_MARKET` to match.
-6. Start the new keeper, faucet, social service and page together (path A step 8, without `lp-deposit`), then verify (step 9).
-7. **[droplet]** once every old account is `Done`: `docker rm -f zk-keeper-old`.
+8. Start the new keeper, faucet, social service and page together (path A step 8, without `restore-tiers`), then verify (step 9).
+9. **[droplet]** once every old account is `Done` (`node scripts/zk-cutover-check.mjs --rpc "$RPC" --program <OLD_ID> --skip-local` prints
+   the counts): `docker rm -f zk-keeper-old` and `rm -rf /opt/ringside/zk-pilot-old/*`.
 
 ## Mainnet
 

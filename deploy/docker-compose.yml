@@ -70,6 +70,8 @@ services:
       # ZK devnet pilot page (optional, docs/zk-devnet.md): private.html + zk/ + assets/ built on the founder's laptop and copied here. Absent or empty
       # (the default) changes nothing: Caddy only serves /private when /opt/ringside/zk-pilot/private.html exists.
       - /opt/ringside/zk-pilot:/srv/zk-pilot:ro
+      # The previous pilot build at /private-old/, only while positions on an older program drain (docs/zk-bls12381-cutover.md, path B).
+      - /opt/ringside/zk-pilot-old:/srv/zk-pilot-old:ro
     depends_on:
       - social
     read_only: true
