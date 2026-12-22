@@ -191,7 +191,7 @@ export function mount(root: HTMLElement) {
     keys.set("pos-confirm", ck);
     const views = s.positions.map((p) => positionView(s, p));
     const claims = claimRows(s);
-    const pkey = JSON.stringify([claims.map((c) => [c.marketId, c.amount.toString()]), s.selfFillFinal, s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, s.preUpgrade.map((x) => [x.account, x.chain.status, x.chain.outOfRangeSince.toString()]), soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer, g.fingerprint]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
+    const pkey = JSON.stringify([claims.map((c) => [c.marketId, c.amount.toString()]), s.selfFillFinal, s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, s.reclaimable, s.preUpgrade.map((x) => [x.account, x.chain.status, x.chain.outOfRangeSince.toString()]), soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer, g.fingerprint]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
     paint("positions", pkey, () => {
       if (s.step !== "ready") return [];
       const out: Node[] = [h("h2", null, "Your positions")];
@@ -201,14 +201,16 @@ export function mount(root: HTMLElement) {
         h("button", { class: "primary", disabled: !!s.busy, onclick: () => hd.withdrawClaim(c.marketId) }, "Withdraw")));
       if (s.preUpgrade.length) out.push(h("section", { class: "card", role: "alert" }, h("h3", null, COPY.preUpgradeTitle), h("p", null, COPY.preUpgradeBody)),
         ...s.preUpgrade.map((x) => preUpgradeCard(preUpgradeView(s, x), hd, s.markets.find((m) => m.id === x.marketId)?.coin ?? `Market ${x.marketId}`)));
-      if (!views.length && !s.preUpgrade.length) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, "No positions on this wallet yet.")));
+      if (!views.length && !s.preUpgrade.length && !s.notYours.length) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, "No positions on this wallet yet.")));
       const byAccount = new Map(views.map((v) => [v.position.account, v]));
       const groups = positionsByMarket(s);
       for (const g of groups) {
         if (groups.length > 1 || s.markets.length > 1) out.push(h("h3", null, `${g.coin} positions`));
         for (const p of g.positions) out.push(card(s, byAccount.get(p.account)!, hd, soc, g.coin));
       }
-      if (s.notYours.length) out.push(h("section", { class: "card" }, h("h3", null, `${s.notYours.length} not yours`), h("p", { class: "muted" }, COPY.notYours), h("p", { class: "muted" }, s.notYours.map(shortAddr).join(", "))));
+      if (s.notYours.length) out.push(h("section", { class: "card" }, h("h3", null, `${s.notYours.length} this sign-in can't open`), h("p", { class: "muted" }, COPY.notYours), h("p", { class: "muted" }, s.notYours.map(shortAddr).join(", ")),
+        s.reclaimable.length ? h("p", { class: "muted" }, COPY.notYoursReclaim) : null,
+        s.reclaimable.length ? h("div", { class: "actions" }, ...s.reclaimable.map((r) => h("button", { disabled: !!s.busy, onclick: () => hd.reclaim(r.account) }, `Reclaim rent · ${shortAddr(r.account)}`))) : null));
       return out;
     }, !confirmChanged && !!(active && posBox.contains(active) && active.tagName === "BUTTON"));
 

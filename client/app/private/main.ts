@@ -465,7 +465,7 @@ async function doWithdrawClaim(marketId: number) {
 }
 
 async function doReclaim(account: string) {
-  const marketId = [...state.positions, ...state.preUpgrade].find((p) => p.account === account)?.marketId;
+  const marketId = [...state.positions, ...state.preUpgrade, ...state.reclaimable].find((p) => p.account === account)?.marketId;
   if (marketId === undefined) return;
   await run("Reclaiming rent", async () => {
     const { program: p } = chainSetup();

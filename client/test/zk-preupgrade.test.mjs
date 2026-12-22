@@ -152,7 +152,7 @@ test("the page shows the state with status and deadline, and Reclaim only when D
   const open = draw({ status: "open" });
   assert.ok(open.text.includes(COPY.preUpgradeTitle) && open.text.includes(COPY.preUpgradeAdvice.open), open.text);
   assert.match(open.text, /Range expires in\s+22h 13m/);
-  assert.ok(!open.text.includes("not yours"));
+  assert.doesNotMatch(open.text, /can't open/);
   assert.deepEqual(open.buttons, [], "no refresh, close, settle, share or publish");
   const closed = draw({ status: "closed", closedTs: 10_000 });
   assert.match(closed.text, /Settle window ends in\s+30d 0h/);
@@ -161,4 +161,28 @@ test("the page shows the state with status and deadline, and Reclaim only when D
   assert.equal(done.buttons.length, 1);
   done.buttons[0].on.click();
   assert.deepEqual(reclaimed, ["OldA"]);
+});
+
+test("a position this sign-in can't open is not called someone else's, and a finished one can be reclaimed", async () => {
+  const entries = (o) => [{ chain: chain({ account: "Closed111111111", status: "closed" }), memo: null, marketId: 1 }, { chain: chain({ account: "Done2222222222", status: "done", ...o }), memo: null, marketId: 1 }];
+  let s = ready(entries());
+  assert.deepEqual(s.reclaimable, [{ account: "Done2222222222", marketId: 1 }]);
+  assert.equal(s.notYours.length, 2);
+  assert.deepEqual(reduce(s, { type: "account-gone", account: "Done2222222222" }).reclaimable, []);
+  assert.deepEqual(reduce(s, { type: "disconnect" }).reclaimable, []);
+
+  const { tsImport } = await import("tsx/esm/api");
+  const { mount } = await tsImport("../app/private/view.ts", import.meta.url);
+  const reclaimed = [];
+  const hd = new Proxy({}, { get: (_, k) => (k === "reclaim" ? (a) => reclaimed.push(a) : () => {}) });
+  const soc = { enabled: false, coin: null, state: { confirm: null, shareAsk: null, revealed: [], busy: null, given: [], feed: null, session: "none", received: [] } };
+  const root = new El("div");
+  mount(root)(s, hd, "", soc, { enabled: false, remaining: null, busy: false, notice: null, error: null });
+  const box = root.querySelector("#positions");
+  assert.ok(box.textContent.includes(COPY.notYours));
+  assert.doesNotMatch(box.textContent, /not yours|No positions on this wallet/);
+  const buttons = box.all().filter((e) => e.tag === "button");
+  assert.equal(buttons.length, 1, "only the finished one");
+  buttons[0].on.click();
+  assert.deepEqual(reclaimed, ["Done2222222222"]);
 });

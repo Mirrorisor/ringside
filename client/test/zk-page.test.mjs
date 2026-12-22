@@ -66,11 +66,13 @@ test("a position is recovered from its chain account and decrypted memo", () => 
   assert.equal("nextAccountId" in s, false, "no highest+1 counter: ids are random");
 });
 
-test("a memo that does not open is reported as not yours, without a crash", () => {
+test("a memo that does not open is reported as one this sign-in cannot open, without a crash", () => {
   const s = ready([{ chain: chain({ account: "Foreign1", accountId: 7n }), memo: null }, { chain: chain(), memo: memo() }]);
   assert.deepEqual(s.notYours, ["Foreign1"]);
   assert.equal(s.positions.length, 1);
-  assert.match(COPY.notYours, /not yours/i);
+  assert.match(COPY.notYours, /this sign-in can't open/i);
+  assert.match(COPY.notYours, /earlier sign-in or to someone else/i);
+  assert.doesNotMatch(COPY.notYours, /not yours/i, "it may well be the owner's, from the older unlock");
   assert.equal(s.error, null);
 });
 
