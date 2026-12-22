@@ -75,6 +75,11 @@ pub const ZK_CLAIM_SEED: &[u8] = b"zkclaim";
 /// How many authority marks `ZkMarketExt` keeps: the last 64 distinct postings, in slot order.
 pub const MARK_RING_LEN: usize = 64;
 
+/// The proof version new positions are opened under, as the IDL's `PROOF_VERSION` constant so that off-chain readers can tell an
+/// outdated position (`ZkAccount::proof_version` differs) from a current one.
+#[constant]
+pub const PROOF_VERSION: u8 = crate::vk::PROOF_VERSION;
+
 pub const ZK_REFRESHER_SEED: &[u8] = b"zkrefresher";
 
 /// A refresh delegate for one position (`["zkrefresher", account]`). The delegate may call
@@ -159,6 +164,10 @@ pub struct ZkAccount {
     /// the unix time of the request instead: a Pyth price must have been published after it to fill.
     pub closed_ts: i64,
     pub bump: u8,
+    /// The proof version (`vk::PROOF_VERSION`) this position was opened under. 0 is never valid.
+    pub proof_version: u8,
+    /// Zeroed; room for later fields without a resize.
+    pub _reserved: [u8; 15],
 }
 
 /// One authority mark posting in `ZkMarketExt::marks`.
@@ -279,6 +288,36 @@ impl ZkMarket {
         self.liable_tier_total = self.liable_tier_total.checked_sub(tier).ok_or(ZkError::Overflow)?;
         self.liable_payout_total = self.liable_payout_total.checked_sub(liability).ok_or(ZkError::Overflow)?;
         Ok(())
+    }
+
+    /// The bookkeeping of `refund_outdated`: ends an outdated position and returns what its owner gets back. The amount depends only on
+    /// what the account already records, never on a price or on who calls or when. `by_owner`: the owner signed; anyone else has to wait
+    /// (`outdated_refund_opens_after`). The money is the account's own escrow, so `lp_capital` does not move; a forfeited position's
+    /// recorded penalty goes to insurance, as at settle. Nothing is changed when this errors in a transaction (it is rolled back).
+    pub fn end_outdated(&mut self, a: &mut ZkAccount, by_owner: bool, now: i64) -> Result<u64> {
+        require!(a.proof_outdated(), ZkError::ProofNotOutdated);
+        let (refund, penalty) = match a.status {
+            // Never opened: the whole tier, open fee included, as every `fill_open` refund.
+            Status::PendingOpen => (a.collateral.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?, 0),
+            Status::Open | Status::PendingClose | Status::Closed => (a.collateral, 0),
+            Status::Forfeited => {
+                let penalty = a.late_claim_penalty(a.collateral);
+                (a.collateral - penalty, penalty)
+            }
+            Status::Done => return err!(ZkError::WrongStatus),
+        };
+        if !by_owner {
+            require!(a.outdated_refund_opens_after().is_none_or(|t| now > t), ZkError::ClaimWindowOpen);
+        }
+        if matches!(a.status, Status::Open | Status::PendingClose) {
+            self.open_accounts = self.open_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
+        }
+        self.insurance = self.insurance.checked_add(penalty).ok_or(ZkError::Overflow)?;
+        self.release(a.max_liability(), a.tier())?;
+        // Neither a close mark nor P0 describes a refund: a Done account's close_mark_q64 is 0 after one.
+        a.close_mark_q64 = 0;
+        a.status = Status::Done;
+        Ok(refund)
     }
 
     pub fn apply(&mut self, p: &MarketParams) {
@@ -424,6 +463,11 @@ pub enum ZkError {
     /// Appended: the stuck-open backstop.
     #[msg("the request's fill price can still be shown on chain: it is ended by fill_open, not by the backstop")]
     FillEvidenceAvailable,
+    /// Appended: a position whose proofs an upgrade retired.
+    #[msg("this position was opened under an earlier proof version: use refund_outdated")]
+    ProofOutdated,
+    #[msg("this position was opened under the current proof version: it has nothing to refund here")]
+    ProofNotOutdated,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -483,6 +527,36 @@ impl ZkAccount {
     /// What this account can at most be paid: its tier (collateral plus open fee) times its own cap multiple.
     pub fn max_liability(&self) -> u128 {
         (self.collateral as u128 + self.open_fee_paid as u128) * (self.max_payout_mult as u128)
+    }
+
+    /// Whether this position was opened under other verifying keys than the program carries now, so none of its proofs can verify. True
+    /// from the first slot after such an upgrade, with no operator step. Only a refund can end it (`refund_outdated`, or `fill_open`
+    /// while the open is pending).
+    pub fn proof_outdated(&self) -> bool {
+        self.proof_version != PROOF_VERSION
+    }
+
+    /// Every instruction that needs a proof, or moves a position along towards one, calls this first: an outdated position must not run
+    /// into a deadline its owner can no longer meet.
+    pub fn require_current_proof(&self) -> Result<()> {
+        require!(!self.proof_outdated(), ZkError::ProofOutdated);
+        Ok(())
+    }
+
+    /// When someone other than the owner may send an outdated position's refund: strictly after this time, or at once (`None`) for a
+    /// pending open. The owner's claim and settle windows run out first, so an owner who would rather wait for the old build is not cut
+    /// short, while an owner who never returns does not hold LP reserve for good.
+    pub fn outdated_refund_opens_after(&self) -> Option<i64> {
+        match self.status {
+            Status::PendingOpen => None,
+            Status::Open => Some(self.range_expiry.saturating_add(self.claim_window_secs)),
+            _ => Some(self.closed_ts.saturating_add(self.settle_window_secs.max(self.claim_window_secs))),
+        }
+    }
+
+    /// The late-claim penalty of a forfeited position: `tier x forfeit_penalty_bps`, bounded by `left`, what there is to take it from.
+    pub fn late_claim_penalty(&self, left: u64) -> u64 {
+        (self.tier() * (self.forfeit_penalty_bps as u128) / 10_000).min(left as u128) as u64
     }
 
     /// Out of range now: mark below `lo` or above `hi` (the edges are inside), or the range has expired.
@@ -1549,16 +1623,70 @@ mod tests {
         assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), bad, "graduated market without its pool");
     }
 
-    /// The live devnet `ZkMarket` (`zk-devnet-deploy-v6`) is 8 + 385 bytes with no spare field; this release adds none.
+    /// `ZkMarket` is 8 + 385 bytes with no spare field.
     #[test]
     fn zk_market_layout_is_pinned_to_the_live_devnet_size() {
         assert_eq!(ZkMarket::INIT_SPACE, 385);
     }
 
-    /// Likewise `ZkAccount` (8 + 427): bytes after it are claimed by the sessions opener tail, so it must not grow.
+    /// `ZkAccount` is 8 + 443 bytes: the 427 of the first devnet program id, unmoved, then the proof version and 15 reserved bytes.
+    /// The sessions opener tail starts right after it (byte 451), so it must not grow again.
     #[test]
-    fn zk_account_layout_is_pinned_to_the_live_devnet_size() {
-        assert_eq!(ZkAccount::INIT_SPACE, 427);
+    fn zk_account_layout_is_pinned() {
+        assert_eq!(ZkAccount::INIT_SPACE, 443);
+        let mut a = zero_account();
+        a.market = Pubkey::new_from_array([1; 32]);
+        a.owner = Pubkey::new_from_array([2; 32]);
+        a.account_id = u64::from_le_bytes([3; 8]);
+        a.commitment = [4; 32];
+        a.memo = [5; 64];
+        a.tier_index = 6;
+        a.collateral = u64::from_le_bytes([7; 8]);
+        a.entry_q64 = u128::from_le_bytes([8; 16]);
+        a.status = Status::Done;
+        a.closed_ts = i64::from_le_bytes([9; 8]);
+        a.bump = 10;
+        a.proof_version = 11;
+        a._reserved = [12; 15];
+        let mut raw = Vec::new();
+        a.try_serialize(&mut raw).unwrap();
+        assert_eq!(raw.len(), 451);
+        let at = |from: usize, n: usize, v: u8| assert!(raw[from..from + n].iter().all(|b| *b == v), "bytes {from}..{}", from + n);
+        at(8, 32, 1);
+        at(40, 32, 2);
+        at(72, 8, 3);
+        at(80, 32, 4);
+        at(112, 64, 5);
+        at(176, 1, 6);
+        at(177, 8, 7);
+        at(257, 16, 8);
+        at(353, 1, Status::Done as u8);
+        at(426, 8, 9);
+        at(434, 1, 10);
+        at(435, 1, 11);
+        at(436, 15, 12);
+    }
+
+    /// `PROOF_VERSION` belongs to the keys in vk.rs: the last entry of the append-only zk/spec/proof-versions.json names both. New keys
+    /// without a new version would leave open positions with proofs that cannot verify and nothing marking them.
+    #[test]
+    fn proof_version_is_the_recorded_one_for_these_keys() {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../zk/spec/proof-versions.json");
+        let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let last = j.as_array().unwrap().last().unwrap();
+        assert_eq!(last["version"].as_u64().unwrap(), PROOF_VERSION as u64);
+        assert_ne!(PROOF_VERSION, 0);
+        let mut bytes: Vec<u8> = Vec::new();
+        for vk in [&crate::vk::OPEN_VK, &crate::vk::REFRESH_VK, &crate::vk::SETTLE_VK] {
+            bytes.extend(vk.alpha_g1);
+            bytes.extend(vk.beta_g2);
+            bytes.extend(vk.gamma_g2);
+            bytes.extend(vk.delta_g2);
+            vk.ic.iter().for_each(|p| bytes.extend(p));
+        }
+        let hash = anchor_lang::solana_program::hash::hash(&bytes).to_bytes();
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(last["sha256"].as_str().unwrap(), hex);
     }
 
     #[test]

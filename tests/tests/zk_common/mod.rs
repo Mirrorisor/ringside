@@ -876,3 +876,82 @@ impl Env {
         self.set_mark(TEST_MARK_Q64 * 10_500 / 10_000).await;
     }
 }
+
+// ---- outdated positions (refund_outdated) ----
+
+impl Env {
+    /// `refund_outdated` signed by `caller`, naming the owner's usual token account.
+    pub fn refund_outdated_ix(&self, id: u64, caller: Pubkey) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::RefundOutdated {
+                caller,
+                market: self.market,
+                account: self.account_key(id),
+                vault: self.vault,
+                usdc_mint: mint_key(),
+                owner_usdc: self.owner_usdc,
+                claim: self.claim_key(&self.owner.pubkey()),
+                token_program: spl_token::ID,
+                system_program: system_program::ID,
+            }
+            .to_account_metas(None),
+            data: zk::instruction::RefundOutdated {}.data(),
+        }
+    }
+
+    pub async fn refund_outdated(&mut self, id: u64, caller: &Keypair) -> Result<(), BanksClientError> {
+        let ix = self.refund_outdated_ix(id, caller.pubkey());
+        self.send(&[ix], &[caller]).await
+    }
+
+    /// What a program upgrade with new verifying keys does to a stored position: its version is no longer the program's.
+    pub async fn make_outdated(&mut self, id: u64) {
+        self.force_account(id, |a| a.proof_version = 0).await;
+    }
+
+    /// Writes `a` at account `id` with its share of the escrow, the open count and the liabilities, as if it had been opened normally.
+    pub async fn plant_account(&mut self, id: u64, a: &ZkAccount) {
+        let mut data = Vec::new();
+        a.try_serialize(&mut data).unwrap();
+        self.ctx.set_account(&self.account_key(id), &Account { lamports: SOL, data, owner: zk::ID, ..Account::default() }.into());
+        let (tier, liability) = (a.tier(), a.max_liability());
+        let is_open = matches!(a.status, Status::Open | Status::PendingClose);
+        self.force_market(|m| {
+            m.liable_accounts += 1;
+            m.liable_tier_total += tier;
+            m.liable_payout_total += liability;
+            m.open_accounts += u32::from(is_open);
+        })
+        .await;
+        let mut v = self.ctx.banks_client.get_account(self.vault).await.unwrap().unwrap();
+        let mut tok = spl_token::state::Account::unpack(&v.data).unwrap();
+        tok.amount += if a.status == Status::PendingOpen { tier as u64 } else { a.collateral };
+        spl_token::state::Account::pack(tok, &mut v.data).unwrap();
+        self.ctx.set_account(&self.vault, &v.into());
+    }
+
+    /// The market's counters recomputed from the stored accounts: every open-interest, open-account and liability counter must equal
+    /// what the accounts add up to (so nothing was released twice or not at all), besides INV-Z1 and Z1b.
+    pub async fn assert_ledger(&mut self) {
+        self.assert_conserved().await;
+        let m = self.market().await;
+        let (mut open, mut liable, mut tiers, mut payouts) = (0u32, 0u32, 0u128, 0u128);
+        for id in 1..=8u64 {
+            let Some(acc) = self.ctx.banks_client.get_account(self.account_key(id)).await.unwrap() else { continue };
+            let a = ZkAccount::try_deserialize(&mut acc.data.as_slice()).unwrap();
+            if a.status == Status::Done {
+                continue;
+            }
+            liable += 1;
+            tiers += a.tier();
+            payouts += a.max_liability();
+            open += u32::from(matches!(a.status, Status::Open | Status::PendingClose));
+        }
+        assert_eq!(
+            (m.open_accounts, m.liable_accounts, m.liable_tier_total, m.liable_payout_total),
+            (open, liable, tiers, payouts),
+            "market counters must equal the accounts' sums"
+        );
+    }
+}

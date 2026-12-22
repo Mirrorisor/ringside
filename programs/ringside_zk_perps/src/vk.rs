@@ -5,6 +5,9 @@ use crate::verify_bls::BlsVerifyingKey;
 
 pub const VK_LABEL: &str = "DEV single-contributor";
 pub const VK_IS_DEV: bool = true;
+/// Stored in every position opened under these keys (zk/spec/proof-versions.json). A position with another version is
+/// outdated: its proofs no longer verify and only a refund ends it. 0 is never valid.
+pub const PROOF_VERSION: u8 = 1;
 
 /// open: 16 public inputs.
 #[rustfmt::skip]

@@ -311,6 +311,8 @@ pub mod ringside_zk_perps {
         // Until a close fill, the request time (a Pyth fill needs a price published after it).
         a.closed_ts = clock.unix_timestamp;
         a.bump = ctx.bumps.account;
+        a.proof_version = PROOF_VERSION;
+        a._reserved = [0; 15];
 
         token::transfer(
             CpiContext::new(
@@ -335,6 +337,9 @@ pub mod ringside_zk_perps {
     ///   late path), so letting a request lapse is never a way out of an open.
     /// A refund goes to the owner's token account if it can take it and otherwise to their claim account (ZKP-04); the filler pays the
     /// rent of a claim account the first time. PerpsMarket markets (none can be created, ZKP-01) keep the legacy current-mark rule.
+    ///
+    /// A request made under an earlier proof version (`ZkAccount::proof_outdated`) never opens, since nobody could prove its close: it is
+    /// refunded in full on every market, and no price account is read.
     pub fn fill_open(ctx: Context<FillOpen>) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
@@ -346,7 +351,9 @@ pub mod ringside_zk_perps {
         let window_end = earliest.saturating_add(m.open_window_slots);
         let legacy = matches!(m.price_source, PriceSource::PerpsMarket(_));
         // The fill price and its source time, or None for a refund; and whether a refund forfeits the open fee (PerpsMarket legacy only).
-        let (target, fee_forfeited) = if legacy {
+        let (target, fee_forfeited) = if a.proof_outdated() {
+            (None, false)
+        } else if legacy {
             legacy_open_price(m, a, ctx.remaining_accounts, &clock, earliest, window_end)?
         } else {
             match resolve_open_target(m, &ctx.accounts.ext, a, ctx.remaining_accounts, clock.slot)? {
@@ -459,6 +466,7 @@ pub mod ringside_zk_perps {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
         let a = &mut ctx.accounts.account;
+        a.require_current_proof()?;
         require!(a.status == Status::PendingOpen, ZkError::WrongStatus);
         let window_end = a.request_slot.saturating_add(m.fill_delay_slots).saturating_add(m.open_window_slots);
         require!(clock.slot > window_end.saturating_add(STUCK_OPEN_SLOTS), ZkError::OpenNotStuck);
@@ -502,6 +510,52 @@ pub mod ringside_zk_perps {
                 claim: acc.claim.to_account_info(),
                 usdc_mint: acc.usdc_mint.to_account_info(),
                 payer: acc.authority.to_account_info(),
+                token_program: acc.token_program.to_account_info(),
+                system_program: acc.system_program.to_account_info(),
+            },
+            &terms,
+            refund,
+        )
+    }
+
+    /// Ends a position opened under an earlier proof version and returns its collateral to the owner, with no profit or loss. After an
+    /// upgrade that changes the verifying keys no proof for it can verify, so it can neither refresh nor settle; every instruction that
+    /// would run a deadline against it refuses it instead (`ProofOutdated`). `ProofNotOutdated` for a current position.
+    /// - Pending open: the whole tier, open fee included. Forfeited: the collateral less the penalty already recorded, which goes to
+    ///   insurance. Any other live status: the collateral. A `Done` position has nothing left (`WrongStatus`).
+    /// - The owner may call at any time. Anyone else at once for a pending open, and otherwise only after the owner's windows
+    ///   (`ZkAccount::outdated_refund_opens_after`; `ClaimWindowOpen` until then), so an absent owner does not hold LP reserve for ever.
+    /// - Whoever calls, the money goes to the owner's token account, or to their claim account when that cannot take it (ZKP-04).
+    ///
+    /// It takes no price and no market extension, so neither a stale market nor a pause can hold it up.
+    pub fn refund_outdated(ctx: Context<RefundOutdated>) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let m = &mut ctx.accounts.market;
+        let a = &mut ctx.accounts.account;
+        let by_owner = ctx.accounts.caller.key() == a.owner;
+        let was_open = m.open_accounts;
+        let refund = m.end_outdated(a, by_owner, now)?;
+        if m.open_accounts != was_open {
+            emit_private_ok(m.key(), m);
+        }
+        emit!(OutdatedRefunded { account: a.key(), amount: refund });
+        let terms = RefundTerms {
+            market_key: m.key(),
+            market_id: m.id.to_le_bytes(),
+            market_bump: m.bump,
+            usdc_mint: m.usdc_mint,
+            owner: a.owner,
+            claim_bump: ctx.bumps.claim,
+        };
+        let acc = &ctx.accounts;
+        refund_to_owner_or_claim(
+            &RefundAccounts {
+                market: acc.market.to_account_info(),
+                vault: acc.vault.to_account_info(),
+                owner_usdc: acc.owner_usdc.to_account_info(),
+                claim: acc.claim.to_account_info(),
+                usdc_mint: acc.usdc_mint.to_account_info(),
+                payer: acc.caller.to_account_info(),
                 token_program: acc.token_program.to_account_info(),
                 system_program: acc.system_program.to_account_info(),
             },
@@ -607,6 +661,7 @@ pub mod ringside_zk_perps {
     /// after `clear_refresher`. The delegate gets no other power over the position.
     pub fn set_refresher(ctx: Context<SetRefresher>, refresher: Pubkey) -> Result<()> {
         let a = &ctx.accounts.account;
+        a.require_current_proof()?;
         require!(refresher != a.owner, ZkError::RefresherIsOwner);
         require!(matches!(a.status, Status::PendingOpen | Status::Open), ZkError::WrongStatus);
         let r = &mut ctx.accounts.refresher_entry;
@@ -639,6 +694,7 @@ pub mod ringside_zk_perps {
     /// current TWAP window fails with `StaleAnchor` instead: crank the perps market in the same transaction first.
     pub fn request_close(ctx: Context<RequestClose>) -> Result<()> {
         let a = &mut ctx.accounts.account;
+        a.require_current_proof()?;
         require!(a.status == Status::Open, ZkError::WrongStatus);
         let clock = Clock::get()?;
         let m = &ctx.accounts.market;
@@ -688,6 +744,7 @@ pub mod ringside_zk_perps {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
         let a = &mut ctx.accounts.account;
+        a.require_current_proof()?;
         require!(a.status == Status::PendingClose, ZkError::WrongStatus);
         require!(clock.slot >= a.request_slot.saturating_add(m.fill_delay_slots), ZkError::FillTooEarly);
         let current_rule = || -> Result<u128> {
@@ -747,6 +804,7 @@ pub mod ringside_zk_perps {
     pub fn mark_out_of_range(ctx: Context<MarkOutOfRange>) -> Result<()> {
         let clock = Clock::get()?;
         let a = &mut ctx.accounts.account;
+        a.require_current_proof()?;
         // PendingClose counts too: asking to close does not stop the liquidation clock.
         require!(a.status == Status::Open || a.status == Status::PendingClose, ZkError::WrongStatus);
         let m = &ctx.accounts.market;
@@ -766,6 +824,7 @@ pub mod ringside_zk_perps {
         let now = Clock::get()?.unix_timestamp;
         let m = &ctx.accounts.market;
         let a = &mut ctx.accounts.account;
+        a.require_current_proof()?;
         require!(a.status == Status::Open || a.status == Status::PendingClose, ZkError::WrongStatus);
         require!(a.out_of_range_since != 0 && a.oor_since_src() != 0, ZkError::NotInRange);
         let shown = match m.price_source {
@@ -794,6 +853,8 @@ pub mod ringside_zk_perps {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
         let a = &mut ctx.accounts.account;
+        // An outdated position could not claim afterwards, so it is never forfeited: its collateral goes back with `refund_outdated`.
+        a.require_current_proof()?;
         // A pending close is not an escape from liquidation: it is forfeited the same way (it is counted in
         // `open_accounts` until `fill_close` or this forfeit, so the decrement below matches either way).
         require!(a.status == Status::Open || a.status == Status::PendingClose, ZkError::WrongStatus);
@@ -856,6 +917,8 @@ pub mod ringside_zk_perps {
         let now = Clock::get()?.unix_timestamp;
         let m = &mut ctx.accounts.market;
         let a = &mut ctx.accounts.account;
+        // The owner of an outdated position had no way to settle or claim in time, so its escrow never goes to the LP.
+        a.require_current_proof()?;
         let window = match a.status {
             Status::Forfeited => a.claim_window_secs,
             Status::Closed => a.settle_window_secs,
@@ -874,7 +937,8 @@ pub mod ringside_zk_perps {
     pub fn settle(ctx: Context<Settle>, p: u64, proof: ZkProof) -> Result<()> {
         let m = &mut ctx.accounts.market;
         let a = &mut ctx.accounts.account;
-        // F-Z3: the cap comes first, so a payout above it is refused whatever the proof says.
+        a.require_current_proof()?;
+        // F-Z3: the cap comes before the proof, so a payout above it is refused whatever the proof says.
         require!(payout_within_cap(p, a.collateral, a.max_payout_mult), ZkError::PayoutAboveCap);
         let forfeited = a.status == Status::Forfeited;
         require!(a.status == Status::Closed || forfeited, ZkError::WrongStatus);
@@ -901,12 +965,7 @@ pub mod ringside_zk_perps {
         // The close fee comes out of the payout; when the payout is smaller, all of it is the fee.
         // A late claim on a forfeited position also loses `tier x forfeit_penalty_bps`, bounded by what is left.
         let fee = a.close_fee.min(p);
-        let penalty = if forfeited {
-            let tier = (a.collateral as u128) + (a.open_fee_paid as u128);
-            ((tier * (a.forfeit_penalty_bps as u128) / 10_000).min((p - fee) as u128)) as u64
-        } else {
-            0
-        };
+        let penalty = if forfeited { a.late_claim_penalty(p - fee) } else { 0 };
         let taken = fee + penalty;
         let payout = p - taken;
         let lp = (m.lp_capital as i128) + (a.collateral as i128) - (p as i128);
@@ -1240,6 +1299,33 @@ pub struct ResolveStuckOpen<'info> {
 }
 
 #[derive(Accounts)]
+pub struct RefundOutdated<'info> {
+    /// The position's owner, or anyone once the owner's time is over. Pays the rent of the owner's claim account if the refund has to
+    /// create it. Never receives any of the refund unless they are the owner.
+    #[account(mut)]
+    pub caller: Signer<'info>,
+    #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
+    pub market: Box<Account<'info, ZkMarket>>,
+    #[account(
+        mut, has_one = market,
+        seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), account.owner.as_ref(), &account.account_id.to_le_bytes()], bump = account.bump
+    )]
+    pub account: Box<Account<'info, ZkAccount>>,
+    #[account(mut, seeds = [ZK_VAULT_SEED, market.key().as_ref()], bump)]
+    pub vault: Box<Account<'info, TokenAccount>>,
+    #[account(address = market.usdc_mint)]
+    pub usdc_mint: Box<Account<'info, Mint>>,
+    /// CHECK: the owner's token account; read only to decide where the refund goes, as in `fill_open`.
+    #[account(mut)]
+    pub owner_usdc: UncheckedAccount<'info>,
+    /// CHECK: the owner's claim token account (`["zkclaim", market, owner]`), created on demand.
+    #[account(mut, seeds = [ZK_CLAIM_SEED, market.key().as_ref(), account.owner.as_ref()], bump)]
+    pub claim: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
 pub struct Refresh<'info> {
     pub owner: Signer<'info>,
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
@@ -1420,6 +1506,7 @@ fn do_refresh(
     proof: &ZkProof,
 ) -> Result<()> {
     let clock = Clock::get()?;
+    a.require_current_proof()?;
     require!(a.status == Status::Open, ZkError::WrongStatus);
     let mark = current_mark(m, remaining, clock.slot, clock.unix_timestamp)?.q64;
     require!(range_on_grid(&a.range_widths_bps, lo, hi, mark), ZkError::BadRange);
@@ -1626,6 +1713,13 @@ pub struct OpenResolved {
 #[event]
 pub struct CloseReverted {
     pub account: Pubkey,
+}
+
+/// Emitted when `refund_outdated` ends a position. `amount` is what the owner got back (micro-USDC).
+#[event]
+pub struct OutdatedRefunded {
+    pub account: Pubkey,
+    pub amount: u64,
 }
 
 #[event]

@@ -1,5 +1,5 @@
 // The cheap key check. Needs no zkeys or powers of tau, so CI runs it on every change (test/check-vk.test.mjs).
-//  - vk.rs is exactly the export of zk/spec/vkeys;
+//  - vk.rs is exactly the export of zk/spec/vkeys, which are the keys of the last entry of proof-versions.json;
 //  - each vkey is recorded as made for the r1cs that zk/spec/build-hashes.json names, so a circuit cannot change
 //    under an old key;
 //  - with VK_IS_DEV = true every key is a pinned development key; with false there is a ceremony manifest that
@@ -21,7 +21,7 @@ export function checkVk(root = repoRoot) {
   const isDev = flags[0][1] === 'true';
   const manifest = isDev ? null : readManifest(p.manifest);
   const pins = readDevPins(p.devPins);
-  if (src !== vkRs({ ceremony: !isDev, vkeys: p.vkeys, devPins: p.devPins })) {
+  if (src !== vkRs({ ceremony: !isDev, vkeys: p.vkeys, devPins: p.devPins, proofVersions: p.proofVersions })) {
     throw new Error('vk.rs is not the export of zk/spec/vkeys: run node scripts/export-vk.mjs');
   }
 

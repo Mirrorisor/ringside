@@ -1,5 +1,5 @@
 // What the key scripts agree on: the hash that identifies a verifying key, and the committed records beside the
-// keys (development-key pins, vkey provenance, ceremony manifest). All paths hang off a repository root.
+// keys (development-key pins, proof versions, vkey provenance, ceremony manifest). All paths hang off a repository root.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,16 +13,66 @@ export const paths = (root) => {
     buildHashes: path.join(spec, 'build-hashes.json'),
     provenance: path.join(spec, 'vkey-provenance.json'),
     devPins: path.join(spec, 'dev-vkeys.json'),
+    proofVersions: path.join(spec, 'proof-versions.json'),
     manifest: path.join(spec, 'ceremony-manifest.json'),
     vkRs: path.join(root, 'programs/ringside_zk_perps/src/vk.rs'),
   };
 };
 
+/** The key bytes the program carries, in the order of its fields. */
+function vkeyBytes(json) {
+  const vk = vkToProgram(json);
+  return Buffer.concat([vk.alpha_g1, vk.beta_g2, vk.gamma_g2, vk.delta_g2, ...vk.ic].map((b) => Buffer.from(b)));
+}
+
 /** sha256 of the key bytes the program carries, so reformatting the JSON does not change it. */
 export function vkeyHash(json) {
-  const vk = vkToProgram(json);
-  const bytes = [vk.alpha_g1, vk.beta_g2, vk.gamma_g2, vk.delta_g2, ...vk.ic].map((b) => Buffer.from(b));
-  return crypto.createHash('sha256').update(Buffer.concat(bytes)).digest('hex');
+  return crypto.createHash('sha256').update(vkeyBytes(json)).digest('hex');
+}
+
+/** sha256 of the three keys' bytes together (open, refresh, settle): what one proof version stands for. */
+export function vkeySetHash(vkeys) {
+  const hash = crypto.createHash('sha256');
+  for (const c of CIRCUITS) hash.update(vkeyBytes(rd(path.join(vkeys, `${c}_vkey.json`))));
+  return hash.digest('hex');
+}
+
+/**
+ * spec/proof-versions.json: `[{version, sha256, note}]`, append-only, numbered 1, 2, 3, ... The last entry is the
+ * current one. A position stores the version it was opened under in one byte, and 0 is never valid.
+ */
+export function readProofVersions(file) {
+  const name = path.basename(file);
+  if (!fs.existsSync(file)) throw new Error(`${name} is missing`);
+  const all = rd(file);
+  if (!Array.isArray(all) || all.length === 0 || all.length > 255) throw new Error(`${name}: expected 1 to 255 entries`);
+  all.forEach((e, i) => {
+    if (e?.version !== i + 1) throw new Error(`${name}: entry ${i + 1} must have version ${i + 1}`);
+    if (typeof e.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(e.sha256)) throw new Error(`${name}: version ${e.version} has no sha256`);
+    if (typeof e.note !== 'string' || e.note.trim() === '') throw new Error(`${name}: version ${e.version} has no note`);
+  });
+  return all;
+}
+
+/** The version the keys in `vkeys` are released under: the last entry, which must name exactly these keys. */
+export function currentProofVersion(vkeys, file) {
+  const last = readProofVersions(file).at(-1);
+  if (vkeySetHash(vkeys) !== last.sha256) {
+    throw new Error(`${path.basename(file)}: the verifying keys are not those of version ${last.version}. New keys need a new `
+      + 'proof version, which makes every open position outdated: node scripts/new-proof-version.mjs "<what changed>"');
+  }
+  return last.version;
+}
+
+/** Appends an entry for the keys now in spec/vkeys and returns it. */
+export function addProofVersion(root, note) {
+  if (typeof note !== 'string' || note.trim() === '') throw new Error('a note saying what changed is required');
+  const p = paths(root);
+  const all = readProofVersions(p.proofVersions);
+  const entry = { version: all.length + 1, sha256: vkeySetHash(p.vkeys), note };
+  if (entry.version > 255) throw new Error('proof versions are used up: the program stores one byte');
+  fs.writeFileSync(p.proofVersions, JSON.stringify([...all, entry], null, 2) + '\n');
+  return entry;
 }
 
 /** Hashes of every development key that has been committed. No list means no answer, so it must not be empty. */
