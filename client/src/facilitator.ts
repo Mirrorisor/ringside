@@ -74,13 +74,13 @@ export interface FacilitatorConfig {
   treasury: Address;
   /** The treasury's USDC token account, where every payment must land. */
   treasuryUsdc: Address;
-  /** Smallest quote accepted, in USDC base units (so a payment always outweighs the fee it costs). */
+  /** Smallest quote accepted, in USDC base units. Whether it outweighs the fee (at most maxFeeLamports) depends on the SOL price. */
   minAmount: bigint;
   maxComputeUnits: number;
   maxMicroLamportsPerCu: bigint;
   /** Max network fee (base plus priority) the RPC quotes. */
   maxFeeLamports: bigint;
-  /** Lamports the facilitator may spend on fees per UTC day, all instances together when the budget is shared. */
+  /** Lamports the facilitator may spend on fees per UTC day, all instances together when the budget is shared. Counted when the chain charged them. */
   dailyLamports: bigint;
   /** How long a settled nonce stays burned. */
   nonceTtlSeconds: number;
@@ -89,8 +89,8 @@ export interface FacilitatorConfig {
 export const DEFAULT_LIMITS = {
   minAmount: 1_000n, // 0.001 USDC, the devnet paid-read price (spec section 10)
   maxComputeUnits: 200_000,
-  maxMicroLamportsPerCu: 200_000n,
-  maxFeeLamports: 50_000n, // two 5k signatures plus at most 40k priority
+  maxMicroLamportsPerCu: 25_000n,
+  maxFeeLamports: 15_000n, // two 5k signatures plus at most 5k priority
   dailyLamports: 200_000_000n, // 0.2 SOL
   nonceTtlSeconds: 7 * 86_400,
 };
@@ -163,6 +163,8 @@ export interface FacilitatorOptions {
 
 /** payerSig and msgHash bind the record to the exact transaction the payer signed. */
 type PendingRecord = { signature: string; payer: string; amount: string; blockhash: string; payerSig: string; msgHash: string;
+  /** The network fee, in lamports, added to the day's budget once the transaction is on chain (landed or failed). */
+  fee?: string;
   /** An upper bound on the last block height at which this transaction can still land (null if the RPC could not say). */
   lastValid: string | null;
   /** When the payment was first sent (ms). */
@@ -433,7 +435,7 @@ export class Facilitator {
 
       // Record the signature before sending, so a retry can find the payment however this request ends.
       const sigKey = nonceKey(network, r.nonce);
-      const rec: PendingRecord = { signature: getSignatureFromTransaction(r.signed), payer: r.payer, amount: r.amount.toString(), blockhash: r.blockhash, lastValid: r.lastValid === null ? null : r.lastValid.toString(), sendSlot: r.sendSlot === null ? null : r.sendSlot.toString(), createdAt: this.nowMs(), ...bindOf(r.signed as never, r.payer) };
+      const rec: PendingRecord = { signature: getSignatureFromTransaction(r.signed), payer: r.payer, amount: r.amount.toString(), blockhash: r.blockhash, lastValid: r.lastValid === null ? null : r.lastValid.toString(), sendSlot: r.sendSlot === null ? null : r.sendSlot.toString(), createdAt: this.nowMs(), fee: r.fee.toString(), ...bindOf(r.signed as never, r.payer) };
       try {
         await this.pending.put(sigKey, JSON.stringify(rec), this.config.nonceTtlSeconds);
       } catch {
@@ -447,11 +449,9 @@ export class Facilitator {
       try {
         signature = await rpcRetry(() => this.rpc.sendTransaction(r.wire as never, { encoding: "base64", preflightCommitment: "confirmed" }).send());
       } catch (e) {
-        // It may have reached a leader: count the fee, keep the nonce burned.
-        await recordWithRetry(this.budget, ["global"], r.fee);
+        // It may have reached a leader: keep the nonce burned. The fee is counted if it turns out to be on chain.
         return fail("send_failed", "Could not send the payment. Retry settle with the same quote to check again.", r.payer, getSignatureFromTransaction(r.signed));
       }
-      await recordWithRetry(this.budget, ["global"], r.fee);
       signature = signature ?? getSignatureFromTransaction(r.signed);
       if (signature !== rec.signature) {
         rec.signature = signature;
@@ -459,6 +459,7 @@ export class Facilitator {
       }
 
       const outcome = await this.confirm(signature);
+      if (outcome === "failed" || outcome === "confirmed") await this.countFee(rec);
       if (outcome === "failed") {
         await this.release(sigKey, { ...rec, outcome: "failed" });
         return fail("transaction_failed", "The payment failed on chain.", r.payer, signature);
@@ -491,6 +492,15 @@ export class Facilitator {
       if (Date.now() >= until) return undefined;
       await sleep(25);
     }
+  }
+
+  private counted = new Set<string>();
+  /** Adds a transaction's fee to the day's budget, once per signature in this process. Only what the chain charged is counted. */
+  private async countFee(rec: PendingRecord) {
+    if (!rec.fee || this.counted.has(rec.signature)) return;
+    if (this.counted.size > 100_000) this.counted.clear();
+    this.counted.add(rec.signature);
+    await recordWithRetry(this.budget, ["global"], BigInt(rec.fee));
   }
 
   /** Frees a nonce whose payment is proven not to have landed, so the quote can be paid again. */
@@ -572,6 +582,7 @@ export class Facilitator {
       }
       if (!cur || cur.signature !== rec.signature || cur.payerSig !== rec.payerSig || cur.msgHash !== rec.msgHash) return outcome === "landed" ? outcome : ("pending" as const);
       if (cur.outcome) return cur.outcome;
+      if (outcome !== "dropped") await this.countFee(rec);
       if (outcome === "landed") await this.pending.put(key, JSON.stringify({ ...rec, outcome }), this.config.nonceTtlSeconds).catch((e) => console.error(`[facilitator] recording a confirmed payment: ${(e as Error)?.message ?? e}`));
       else await this.release(key, { ...rec, outcome });
       return outcome;

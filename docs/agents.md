@@ -142,12 +142,17 @@ Ringside runs its own (decision 4), for x402 v2 `exact` with USDC on Solana. Pac
 **Checks**, each a refusal with a reason (reusing `decodeWire` and the sponsor's fee-payer verdict):
 
 1. The fee payer is the facilitator and appears in no instruction.
-2. Instructions are only compute budget (unit limit ≤ 200,000, price ≤ a set cap), one SPL `TransferChecked` of the USDC mint, and one
+2. Instructions are only compute budget (unit limit ≤ 200,000, price ≤ 25,000 micro-lamports), one SPL `TransferChecked` of the USDC mint, and one
    Memo.
 3. The transfer goes to the treasury's USDC account for exactly the quoted amount.
 4. The memo is the quote's nonce, and that nonce was never settled before (burned in the spent store, section 7).
 5. Simulation shows the facilitator's balance drops by the fee only.
 6. On mainnet, the paying wallet passes `httpScreen`.
+
+**Fees.** The priority price cap is 25,000 micro-lamports a unit, so a settle costs at most 15,000 lamports; whether 0.001 USDC
+covers that depends on the SOL price. A fee is added to the day's budget once the chain shows the transaction (landed or failed), so a
+payment that never lands uses none of it. Sends still waiting for confirmation are therefore not yet counted, and the day can end
+slightly over the budget. Paid reads and credit sales share one budget; a payment does not say which it is.
 
 **Running it.** `RPC_URL` must be **one pinned node, never a load-balanced URL** (`api.devnet.solana.com` and most provider URLs are
 balanced), with `--enable-rpc-transaction-history` and enough ledger to cover the history window (1 day by default,

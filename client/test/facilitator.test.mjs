@@ -350,7 +350,7 @@ test("OC-10: another wallet cannot read the stored result of a nonce", async () 
 
 test("the daily fee budget stops settling once used, and the screen refuses a wallet", async () => {
   const budget = new MemoryBudget();
-  let s = await setup({}, { budget, config: { dailyLamports: 54_000n } });
+  let s = await setup({}, { budget, config: { dailyLamports: 54_000n, maxFeeLamports: 50_000n } });
   assert.equal((await s.f.settle(s.payment(await s.good()), s.req())).success, true);
   const n2 = s.req({ extra: { feePayer: s.feePayer.address, nonce: "q_secondQuoteNonce0001" } });
   const w2 = await s.build([s.ixs.limit(), s.ixs.transfer(), s.ixs.memo("q_secondQuoteNonce0001")]);
@@ -513,7 +513,7 @@ test("OC-10: an error status below confirmed is not a failure (a processed fork 
 
 test("OC-10 m2: a confirmed payment is collectable even when the kill switch is on or the fee budget is used up", async () => {
   let off = false;
-  const s = await setup({}, { opts: { disabled: () => off }, config: { dailyLamports: 54_000n } });
+  const s = await setup({}, { opts: { disabled: () => off }, config: { dailyLamports: 54_000n, maxFeeLamports: 50_000n } });
   const w = await s.good();
   const first = await s.f.settle(s.payment(w), s.req());
   assert.equal(first.success, true);
@@ -1002,4 +1002,87 @@ test("a spend record that fails once after the send is retried, and the payment 
     assert.equal(out.success, true, `${broken} failed writes`);
     assert.equal(recorded, broken === 1 ? 1 : 0);
   }
+});
+
+// --- AG-L12: the fee budget counts what the chain charged, and the priority fee is capped low ---
+
+const spentOf = async (budget) => budget.spentToday("global");
+
+test("AG-L12: a payment that never lands is not charged to the fee budget", async () => {
+  const budget = new MemoryBudget();
+  const s = await setup({ status: null }, { budget });
+  const w = await unconfirmed(s);
+  assert.equal(await spentOf(budget), 0n);
+  s.rpc.setFinalizedHeight(1_301n);
+  assert.equal((await s.f.settle(s.payment(w), s.req())).errorReason, "transaction_dropped");
+  assert.equal(await spentOf(budget), 0n);
+  const failing = await setup({}, { budget });
+  failing.rpc.sendTransaction = () => ({ send: async () => { throw new Error("refused"); } });
+  assert.equal((await failing.f.settle(failing.payment(await failing.good()), failing.req())).errorReason, "send_failed");
+  assert.equal(await spentOf(budget), 0n);
+});
+
+test("AG-L12: a landed or failed payment is charged once, however it is found", async () => {
+  for (const chainErr of [null, "InstructionError"]) {
+    const budget = new MemoryBudget();
+    const s = await setup({ chainErr }, { budget });
+    const w = await s.good();
+    await s.f.settle(s.payment(w), s.req());
+    await s.f.settle(s.payment(w), s.req());
+    assert.equal(await spentOf(budget), FEE, String(chainErr));
+  }
+  for (const by of ["retry", "sweep"]) {
+    const budget = new MemoryBudget();
+    const s = await setup({ status: null }, { budget });
+    const w = await unconfirmed(s);
+    s.rpc.setStatus("confirmed");
+    if (by === "sweep") await s.f.sweep();
+    assert.equal((await s.f.settle(s.payment(w), s.req())).success, true);
+    await s.f.sweep();
+    await s.f.settle(s.payment(w), s.req());
+    assert.equal(await spentOf(budget), FEE, by);
+  }
+});
+
+test("AG-L12: the priority fee cap keeps a settle's cost low", async () => {
+  const s = await setup();
+  const at = async (p) => (await s.f.verify(s.payment(await s.build([s.ixs.limit(200_000), s.ixs.price(p), s.ixs.transfer(), s.ixs.memo()])), s.req()));
+  assert.equal((await at(25_000n)).isValid, true);
+  assert.equal((await at(25_001n)).invalidReason, "priority_fee_too_high");
+  assert.equal(s.f.config.maxFeeLamports, 15_000n);
+});
+
+test("at most 4 drop proofs run at once; the others wait for a later try", async () => {
+  const s = await setup({ status: null });
+  const records = [];
+  for (let i = 0; i < 7; i++) {
+    const signer = await generateKeyPairSigner(), nonce = `q_0123456789abcdefXY${i}`;
+    const r = s.req({ extra: { feePayer: s.feePayer.address, nonce } });
+    const wire = await s.build([s.ixs.limit(), s.ixs.price(), s.ixs.transfer({ authority: signer.address }), s.ixs.memo(nonce)], { signers: [signer] });
+    assert.equal((await s.f.settle(s.payment(wire, r), r)).errorReason, "unconfirmed");
+    records.push([wire, r]);
+  }
+  s.rpc.setFinalizedHeight(1_301n);
+  let running = 0, most = 0;
+  const gb = s.rpc.getBlocks;
+  s.rpc.getBlocks = (...a) => ({ send: async () => { most = Math.max(most, ++running); await sleep(30); running--; return gb(...a).send(); } });
+  const again = () => Promise.all(records.map(([w, r]) => s.f.settle(s.payment(w, r), r)));
+  const first = (await again()).map((o) => o.errorReason);
+  assert.equal(most, 4);
+  assert.equal(first.filter((x) => x === "transaction_dropped").length, 4);
+  assert.equal(first.filter((x) => x === "unconfirmed").length, 3);
+  const later = await again();
+  assert.ok(later.every((o) => o.errorReason === "transaction_dropped"), "the three that waited are proven on the next try");
+  assert.equal(most, 4);
+});
+
+test("AG-L12: a payment whose outcome could not be stored is still charged once", async () => {
+  class NoOutcome extends MemoryPending { async put(k, v, t) { if (v.includes('"outcome":"landed"')) throw new Error("down"); return super.put(k, v, t); } }
+  const budget = new MemoryBudget();
+  const s = await setup({}, { budget, opts: { pending: new NoOutcome() } });
+  const w = await s.good();
+  await s.f.settle(s.payment(w), s.req());
+  await s.f.settle(s.payment(w), s.req());
+  await s.f.sweep();
+  assert.equal(await spentOf(budget), FEE);
 });
