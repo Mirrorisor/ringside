@@ -194,7 +194,7 @@ export function mount(root: HTMLElement) {
     keys.set("pos-confirm", ck);
     const views = s.positions.map((p) => positionView(s, p));
     const claims = claimRows(s);
-    const pkey = JSON.stringify([claims.map((c) => [c.marketId, c.amount.toString()]), s.selfFillFinal, s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, s.reclaimable, s.outdated.map((x) => [x.account, x.chain.status]), s.preUpgrade.map((x) => [x.account, x.chain.status, x.chain.outOfRangeSince.toString()]), soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer, g.fingerprint]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
+    const pkey = JSON.stringify([claims.map((c) => [c.marketId, c.amount.toString()]), s.selfFillFinal, s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, s.reclaimable, s.closable, s.outdated.map((x) => [x.account, x.chain.status, x.check]), s.preUpgrade.map((x) => [x.account, x.chain.status, x.chain.outOfRangeSince.toString()]), soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer, g.fingerprint]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
     paint("positions", pkey, () => {
       if (s.step !== "ready") return [];
       const out: Node[] = [h("h2", null, "Your positions")];
@@ -202,8 +202,15 @@ export function mount(root: HTMLElement) {
         h("header", null, h("h3", null, `${c.coin}: ${refundWaitingText(fmtUsdc(c.amount))}`)),
         h("p", { class: "muted" }, REFUND_WAITING_NOTE),
         h("button", { class: "primary", disabled: !!s.busy, onclick: () => hd.withdrawClaim(c.marketId) }, "Withdraw")));
-      if (s.outdated.length) out.push(h("section", { class: "card", role: "alert" }, h("h3", null, COPY.outdatedTitle), h("p", null, COPY.outdatedBody)),
-        ...s.outdated.map((x) => outdatedCard(outdatedView(s, x), hd, s.markets.find((m) => m.id === x.marketId)?.coin ?? `Market ${x.marketId}`)));
+      // The refund is shown only for what the program confirmed. The rest of the list differs from this page's IDL, which may be the stale one.
+      const coinOf = (id: number) => s.markets.find((m) => m.id === id)?.coin ?? `Market ${id}`;
+      const refundable = s.outdated.filter((x) => x.check === "confirmed" || x.chain.status === "done");
+      const unconfirmed = s.outdated.filter((x) => !refundable.includes(x));
+      if (refundable.some((x) => x.chain.status !== "done")) out.push(h("section", { class: "card", role: "alert" }, h("h3", null, COPY.outdatedTitle), h("p", null, COPY.outdatedBody)));
+      out.push(...refundable.map((x) => outdatedCard(outdatedView(s, x), hd, coinOf(x.marketId))));
+      if (unconfirmed.length) out.push(h("section", { class: "card", role: "alert" }, h("h3", null, COPY.unconfirmedTitle), h("p", null, COPY.versionsDiffer), h("p", { class: "muted" }, COPY.unconfirmedClose),
+        unconfirmed.some((x) => x.check === "noSol") ? h("p", { class: "err" }, COPY.outdatedNoSol) : null),
+        ...unconfirmed.map((x) => unconfirmedCard(s, outdatedView(s, x), hd, coinOf(x.marketId))));
       if (s.preUpgrade.length) out.push(h("section", { class: "card", role: "alert" }, h("h3", null, COPY.preUpgradeTitle), h("p", null, COPY.preUpgradeBody)),
         ...s.preUpgrade.map((x) => preUpgradeCard(preUpgradeView(s, x), hd, s.markets.find((m) => m.id === x.marketId)?.coin ?? `Market ${x.marketId}`)));
       if (!views.length && !s.preUpgrade.length && !s.outdated.length && !s.notYours.length) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, "No positions on this wallet yet.")));
@@ -214,6 +221,9 @@ export function mount(root: HTMLElement) {
         for (const p of g.positions) out.push(card(s, byAccount.get(p.account)!, hd, soc, g.coin));
       }
       if (s.notYours.length) out.push(h("section", { class: "card" }, h("h3", null, `${s.notYours.length} this sign-in can't open`), h("p", { class: "muted" }, COPY.notYours), h("p", { class: "muted" }, s.notYours.map(shortAddr).join(", ")),
+        s.closable.length ? h("p", { class: "muted" }, COPY.notYoursClose) : null,
+        s.closable.length ? h("div", { class: "actions" }, ...s.closable.map((r) => h("button", { disabled: !!s.busy, onclick: () => hd.askConfirm("close", r.account) }, `Close… ${shortAddr(r.account)}`))) : null,
+        ...s.closable.filter((r) => s.confirm?.account === r.account && s.confirm.kind === "close").map((r) => confirmBox(s, hd, r.account, "close", COPY.notYoursCloseWarning)),
         s.reclaimable.length ? h("p", { class: "muted" }, COPY.notYoursReclaim) : null,
         s.reclaimable.length ? h("div", { class: "actions" }, ...s.reclaimable.map((r) => h("button", { disabled: !!s.busy, onclick: () => hd.reclaim(r.account) }, `Reclaim rent · ${shortAddr(r.account)}`))) : null));
       return out;
@@ -271,15 +281,7 @@ function card(s: State, v: PositionView, hd: Handlers, soc: SocialView, coin: st
   if (v.canReclaim) acts.push(h("button", { onclick: () => hd.reclaim(p.account) }, "Done: reclaim rent"));
   if (acts.length) kids.push(h("div", { class: "actions" }, ...acts));
   // In-page confirmation for the two actions that cannot be taken back (no browser dialogs); only the confirm button reaches the wallet.
-  if (asking) {
-    const late = asking === "claim-late";
-    kids.push(h("div", { class: "grace", role: "alertdialog", "aria-labelledby": `cf-${p.account}`, "aria-describedby": `cfd-${p.account}` },
-      h("b", { id: `cf-${p.account}`, style: "font-size:18px" }, late ? COPY.claimConfirmTitle : COPY.closeConfirmTitle),
-      h("span", { id: `cfd-${p.account}` }, late ? COPY.claimConfirmBody : COPY.closeConfirmBody),
-      h("div", { class: "actions" },
-        h("button", { onclick: hd.cancelConfirm }, COPY.confirmCancel),
-        h("button", { class: "short", disabled: !!s.busy, onclick: () => (late ? hd.settle(p.account) : hd.close(p.account)) }, late ? COPY.claimConfirmYes : COPY.closeConfirmYes))));
-  }
+  if (asking) kids.push(confirmBox(s, hd, p.account, asking));
   // Make public: one-way. A button opens an in-page confirmation (no browser dialogs); only its confirm button sends anything.
   if (soc.enabled && c.status !== "pendingOpen" && marketListed(s, p.marketId)) {
     if (isPublic(soc.state, p.account)) kids.push(h("p", { class: "muted" }, h("span", { class: "pill" }, "Public"), " This position is public and cannot be made private again."));
@@ -315,7 +317,18 @@ function card(s: State, v: PositionView, hd: Handlers, soc: SocialView, coin: st
   return h("section", { class: "card pos" }, ...kids);
 }
 
-/** A position of an earlier proof version: what comes back, and the one button. */
+function confirmBox(s: State, hd: Handlers, account: string, kind: "close" | "claim-late", warning?: string): HTMLElement {
+  const late = kind === "claim-late";
+  return h("div", { class: "grace", role: "alertdialog", "aria-labelledby": `cf-${account}`, "aria-describedby": `cfd-${account}` },
+    h("b", { id: `cf-${account}`, style: "font-size:18px" }, late ? COPY.claimConfirmTitle : COPY.closeConfirmTitle),
+    h("span", { id: `cfd-${account}` }, late ? COPY.claimConfirmBody : COPY.closeConfirmBody),
+    warning ? h("span", null, warning) : null,
+    h("div", { class: "actions" },
+      h("button", { onclick: hd.cancelConfirm }, COPY.confirmCancel),
+      h("button", { class: "short", disabled: !!s.busy, onclick: () => (late ? hd.settle(account) : hd.close(account)) }, late ? COPY.claimConfirmYes : COPY.closeConfirmYes)));
+}
+
+/** A position the program confirmed as outdated (or a finished one): what comes back, and the one button. */
 function outdatedCard(v: OutdatedView, hd: Handlers, coin: string): HTMLElement {
   const p = v.position, c = p.chain;
   return h("section", { class: "card pos" },
@@ -323,9 +336,21 @@ function outdatedCard(v: OutdatedView, hd: Handlers, coin: string): HTMLElement 
     h("div", { class: "rows" },
       c.status === "done" ? null : row("You get back", `${fmtUsdc(v.refund)} USDC`),
       v.penalty ? row("Late-claim penalty already recorded", `-${fmtUsdc(v.penalty)} USDC`, "down") : null),
+    h("p", { class: "muted" }, COPY.outdatedNote[c.status]),
     h("div", { class: "actions" }, c.status === "done"
       ? h("button", { disabled: !v.canReclaim, onclick: () => hd.reclaim(p.account) }, "Done: reclaim rent")
       : h("button", { class: "primary", disabled: !v.canRefund, onclick: () => hd.refundOutdated(p.account) }, COPY.outdatedRefund)));
+}
+
+/** A position this page makes no proof for and the program has not called outdated: its status, and a close if it is open. */
+function unconfirmedCard(s: State, v: OutdatedView, hd: Handlers, coin: string): HTMLElement {
+  const p = v.position, c = p.chain;
+  const asking = s.confirm?.account === p.account && s.confirm.kind === "close";
+  return h("section", { class: "card pos" },
+    h("header", null, h("h3", null, `${coin} · ${shortAddr(p.account)}`), h("span", { class: "pill" }, statusLabel(c.status))),
+    h("div", { class: "rows" }, row("Collateral", `${fmtUsdc(c.collateral)} USDC`)),
+    c.status === "open" && !asking ? h("div", { class: "actions" }, h("button", { class: "primary", disabled: !v.canClose, onclick: () => hd.askConfirm("close", p.account) }, "Close…")) : null,
+    c.status === "open" && asking ? confirmBox(s, hd, p.account, "close") : null);
 }
 
 /** A position from before the proof upgrade: what it is, where it stands, its deadline and what to do. Reclaim is the only action. */

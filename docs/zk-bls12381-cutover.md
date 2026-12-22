@@ -143,7 +143,14 @@ cd client && ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int   # proves on a loca
 `zk/spec/vkeys` with new random keys, which the committed `vk.rs` does not accept. The `.zkey` files are not in git and cannot be made again.
 
 A later release that changes the keys makes them, gives them their version (`node scripts/new-proof-version.mjs "<what changed>"`, then
-`node scripts/export-vk.mjs` and `npm run fixtures`), regenerates the IDL, which names both, and lands it all on `main` first, with the
+`node scripts/export-vk.mjs` and `npm run fixtures`), then regenerates and commits the IDL, which names both:
+
+```bash
+anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet
+git add target/idl/ringside_zk_perps.json && git commit
+```
+
+`sbf_build` does not write the IDL, and the pilot page build fails while it is stale. Land it all on `main` first, with the
 proving files kept. Never number keys on a
 deploy branch: two branches would use the same number. (The fingerprint still tells such keys apart, but the record would not.)
 

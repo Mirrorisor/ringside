@@ -16,7 +16,7 @@ import idl from "../../../target/idl/ringside_zk_perps.json";
 import { SELF_FILL_FINAL_ERRORS, initialState, marketIdsToRead, marketListed, openOffered, openPreview, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
-import { refundOutdatedPosition } from "../../src/zk/page/outdated";
+import { refundChecks as newRefundChecks, refundOutdatedPosition } from "../../src/zk/page/outdated";
 import { friendlyError, outdatedCodes, priceErrorCodes, priceUnavailableCodes, proofRefusedCodes } from "../../src/zk/page/errors";
 import { classifyOpening, legacyMasterSecret, type Opening } from "../../src/zk/legacy";
 import { fetchProvingFile } from "../../src/zk/page/provingfiles";
@@ -195,6 +195,7 @@ const priced = <T extends { mark: PageMark }>(m: T): T => { if (!m.mark.ok) thro
 const unlistedMarkets = new Map<string, number | null>(); // market address -> verified id (null: not a market of this program)
 const unlistedFailed = new Map<string, number>(); // market address -> when its last read failed (ms); not asked again for 60 s
 const openings = new Map<string, Opening>(); // account -> what its commitment matches (checked once per account)
+const refundChecks = newRefundChecks(); // account -> the program's answer about a refund
 /** Recover this wallet's positions from the chain alone: every account the wallet owns in this program (one scan, all markets), memo opened with the memo key. */
 async function scan(): Promise<ScanEntry[]> {
   const { program: p } = chainSetup();
@@ -223,8 +224,13 @@ async function scan(): Promise<ScanEntry[]> {
       const late = await lateOpenFromHistory(chainSetup().connection, publicKey);
       if (late !== null) chain.lateOpenEvent = late;
     }
-    // Another proof version or other keys: no proof for it can verify, so it is only refunded. Sorted out before the memo, which a refund does not need.
-    if (proofOutdated(account, proofOfIdl(p.idl))) { out.push({ chain, memo: null, outdated: true, marketId }); continue; }
+    // Its proof version or keys differ from this page's IDL: the page makes no proof for it, and the program is asked whether it is outdated
+    // (the IDL may be the stale one). Sorted out before the memo, which neither a refund nor a close needs.
+    if (proofOutdated(account, proofOfIdl(p.idl))) {
+      const refundCheck = chain.status === "done" ? "unknown" : await refundChecks.get(chain.account, refundProbe(marketId, publicKey));
+      out.push({ chain, memo: null, outdated: true, refundCheck, marketId });
+      continue;
+    }
     let memo = openMemo(keys!.memoKey, publicKey, Uint8Array.from(account.memo));
     let preUpgrade = false;
     if (memo) {
@@ -368,7 +374,8 @@ function autoRefresh() {
 }
 
 async function doClose(account: string) {
-  const marketId = state.positions.find((p) => p.account === account)?.marketId;
+  // The close needs no proof or memo: also offered for a position this page or this sign-in cannot otherwise manage.
+  const marketId = [...state.positions, ...state.outdated, ...state.closable].find((p) => p.account === account)?.marketId;
   if (marketId === undefined) return;
   await run("Requesting close", async () => {
     const { program: p } = chainSetup();
@@ -468,25 +475,29 @@ async function doWithdrawClaim(marketId: number) {
   await readClaims();
 }
 
-/** Takes back the collateral of a position of an earlier proof version. Only from its button's click; simulated before the wallet is asked. */
+/** What the refund of one position reads and simulates with. */
+function refundProbe(marketId: number, pk: PublicKey) {
+  const { program: p, connection: conn } = chainSetup();
+  const owner = external!.owner;
+  return {
+    program: p, owner, marketId, account: pk,
+    fetchAccount: () => (p.account as any).zkAccount.fetch(pk),
+    fetchMarket: () => (p.account as any).zkMarket.fetch(marketKey(marketId)),
+    simulate: async (ixs: TransactionInstruction[]) => {
+      const bh = await conn.getLatestBlockhash("confirmed");
+      const tx = new VersionedTransaction(new TransactionMessage({ payerKey: owner, recentBlockhash: bh.blockhash, instructions: ixs }).compileToV0Message());
+      return (await conn.simulateTransaction(tx, { sigVerify: false, commitment: "confirmed" })).value;
+    },
+  };
+}
+
+/** Takes back the collateral of a position the program confirmed as outdated. Only from its button's click; simulated before the wallet is asked. */
 async function doRefundOutdated(account: string) {
   const pos = state.outdated.find((p) => p.account === account);
   if (!pos || !external) return;
   await run("Refunding your position", async () => {
-    const { program: p, connection: conn } = chainSetup();
-    const owner = external!.owner;
-    const pk = new PublicKey(account);
-    await refundOutdatedPosition({
-      program: p, owner, marketId: pos.marketId, account: pk,
-      fetchAccount: () => (p.account as any).zkAccount.fetch(pk),
-      fetchMarket: () => (p.account as any).zkMarket.fetch(marketKey(pos.marketId)),
-      simulate: async (ixs) => {
-        const bh = await conn.getLatestBlockhash("confirmed");
-        const tx = new VersionedTransaction(new TransactionMessage({ payerKey: owner, recentBlockhash: bh.blockhash, instructions: ixs }).compileToV0Message());
-        return (await conn.simulateTransaction(tx, { sigVerify: false, commitment: "confirmed" })).value;
-      },
-      send,
-    });
+    try { await refundOutdatedPosition({ ...refundProbe(pos.marketId, new PublicKey(account)), send }); }
+    catch (e) { refundChecks.forget(account); throw e; }
   });
   await readClaims();
 }
@@ -725,7 +736,7 @@ function selectMarket(id: number) {
 
 function disconnect() {
   external = null; keys = null; program = null; connection = null; walletLabel = ""; viewKeys.reset();
-  openings.clear(); fileCache.clear(); tried.clear();
+  openings.clear(); refundChecks.clear(); fileCache.clear(); tried.clear();
   socialApi.signOut(); social = reduceSocial(social, { type: "reset" });
   void terminateProver();
   dispatch({ type: "disconnect" });

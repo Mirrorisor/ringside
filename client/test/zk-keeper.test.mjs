@@ -1150,16 +1150,16 @@ const rawAcct = (o = {}) => ({
 test("the current proofs come from the IDL, and an account that differs in the version or the keys is outdated", () => {
   const cur = proofOfIdl(kProgram.idl);
   assert.deepEqual(cur, proofOfIdl(kIdl), "camel-cased or not");
-  assert.equal(cur.version, 1);
   const recorded = JSON.parse(rfs(new URL("../../zk/spec/proof-versions.json", import.meta.url))).at(-1);
   assert.deepEqual(cur, { version: recorded.version, fingerprint: recorded.sha256.slice(0, 16) });
   const keys = [...Buffer.from(cur.fingerprint, "hex")], others = [...keys.slice(0, 7), keys[7] ^ 1];
   const outdated = (proofVersion, keysFingerprint, current = cur) => accountView(other, rawAcct({ proofVersion, keysFingerprint }), current).outdated;
-  assert.deepEqual([outdated(1, keys), outdated(1, others), outdated(2, keys), outdated(0, Array(8).fill(0))], [false, true, true, true]);
+  const v = cur.version, next = v + 1;
+  assert.deepEqual([outdated(v, keys), outdated(v, others), outdated(next, keys), outdated(0, Array(8).fill(0))], [false, true, true, true]);
   // An IDL without the constants or the fields says nothing about it, and the program decides.
   assert.equal(proofOfIdl({}), undefined);
   assert.equal(proofOfIdl({ constants: kIdl.constants.filter((c) => c.name === "PROOF_VERSION") }), undefined);
-  assert.deepEqual([outdated(2, others, null), proofOutdated({}, cur)], [false, false]);
+  assert.deepEqual([outdated(next, others, null), proofOutdated({}, cur)], [false, false]);
 });
 
 test("an outdated position is only ever refunded, and only once anyone may", () => {

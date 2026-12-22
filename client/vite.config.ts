@@ -3,6 +3,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { provingHashes } from "./scripts/zk-proving-hashes.mjs";
 import { provingProblems } from "./scripts/zk-proving-check.mjs";
+import { idlProblem } from "./src/zk/proofid";
 
 // Helius key stays on this machine: the dev server adds it to proxied requests,
 // so the browser only ever talks to /helius on this page's own address.
@@ -46,6 +47,10 @@ const pilotEntry = (): Plugin => ({
   // Nor one whose files are not those of zk/spec/vkeys: the program would refuse every proof. VITE_ZK_ALLOW_NO_PROVING excuses neither a wrong file.
   async buildStart() {
     if (!pilotOn()) return;
+    // The page tells positions apart by the IDL's proof version and key fingerprint, so they must be the program's (vk.rs).
+    const read = (f: string) => readFileSync(resolve(__dirname, "..", f), "utf8");
+    const stale = idlProblem(JSON.parse(read("target/idl/ringside_zk_perps.json")), read("programs/ringside_zk_perps/src/vk.rs"));
+    if (stale) this.error(stale);
     const dir = resolve(__dirname, "app/public/zk");
     const wrong = await provingProblems(dir, { specDir: resolve(__dirname, "../zk/spec"), requireAll: false });
     if (wrong.length) this.error(`wrong proving files (run \`npm run zk:artifacts\` after the keys are set up):\n  ${wrong.join("\n  ")}`);

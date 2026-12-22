@@ -35,6 +35,17 @@ export function proofOfVkRs(vkRs: string): ProofId | undefined {
   return version && keys ? proofId(Number(version), keys.split(", ").map((x) => parseInt(x, 10))) : undefined;
 }
 
+/** How to bring the committed IDL up to date: the program builds (`sbf_build`) leave it alone. */
+export const IDL_COMMAND = "anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet";
+
+/** Why the IDL cannot be built against: it does not name the same proofs as vk.rs. Null when it does. */
+export function idlProblem(idl: unknown, vkRs: string): string | null {
+  const inIdl = proofOfIdl(idl), inVk = proofOfVkRs(vkRs);
+  if (inIdl && inVk && sameProof(inIdl, inVk)) return null;
+  return `stale IDL: target/idl/ringside_zk_perps.json names ${inIdl ? proofText(inIdl) : "no proofs"}, programs/ringside_zk_perps/src/vk.rs ${inVk ? proofText(inVk) : "names none"}. `
+    + `Regenerate it with \`${IDL_COMMAND}\` and commit it.`;
+}
+
 const MAGIC = new TextEncoder().encode("ringside-zk-proof-marker");
 
 /** The pair in a built program, or why it cannot be told: no marker, an unreadable one, or several that disagree. */

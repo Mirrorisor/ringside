@@ -130,13 +130,18 @@ carries them (`vkeyHash` in `zk/scripts/vk-common.mjs`), not of the JSON file.
 cd zk && node scripts/new-proof-version.mjs "ceremony round <N> keys"
 git add spec/proof-versions.json && git commit      # with the manifest and vkeys, if they are not committed yet
 node scripts/export-vk.mjs --ceremony <folder with the phase 1 file and the final zkeys>
+cd .. && anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet   # regenerate the IDL
+git add target/idl/ringside_zk_perps.json && git commit                # with vk.rs
 ```
+
+Regenerate and commit the IDL after every export: it names the proof version and key fingerprint that the page and keeper
+compare positions with, `sbf_build` does not write it, and the pilot page build fails while it differs from `vk.rs`.
 
 The first command comes before every export of changed keys: it appends an entry to `zk/spec/proof-versions.json` for
 the keys now in `zk/spec/vkeys`, and `export-vk.mjs` refuses keys that the last entry does not name. The entry's number
 is `PROOF_VERSION` in `vk.rs`, which every position records when it is opened. After an upgrade to the new keys, a
 position with another number or other keys cannot be refreshed or settled: its owner gets the collateral back
-(`refund_outdated`), so drain first. The export needs `proof-versions.json` committed; commit `vk.rs` after it. The list
+(`refund_outdated`), so drain first. The export needs `proof-versions.json` committed. The list
 is append-only.
 
 The export writes `VK_IS_DEV = false` only if all of this holds:
