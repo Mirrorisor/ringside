@@ -3,6 +3,8 @@ use ringside_launch::Curve;
 use ringside_perps::pyth;
 use ringside_perps::Market as PerpsMarket;
 
+use crate::proof::{KEYS_FINGERPRINT, PROOF_VERSION};
+
 pub const ZK_MARKET_SEED: &[u8] = b"zkmarket";
 pub const ZK_VAULT_SEED: &[u8] = b"zkvault";
 
@@ -74,11 +76,6 @@ pub const ZK_MARKET_EXT_SEED: &[u8] = b"zkmktext";
 pub const ZK_CLAIM_SEED: &[u8] = b"zkclaim";
 /// How many authority marks `ZkMarketExt` keeps: the last 64 distinct postings, in slot order.
 pub const MARK_RING_LEN: usize = 64;
-
-/// The proof version new positions are opened under, as the IDL's `PROOF_VERSION` constant so that off-chain readers can tell an
-/// outdated position (`ZkAccount::proof_version` differs) from a current one.
-#[constant]
-pub const PROOF_VERSION: u8 = crate::vk::PROOF_VERSION;
 
 pub const ZK_REFRESHER_SEED: &[u8] = b"zkrefresher";
 
@@ -166,8 +163,11 @@ pub struct ZkAccount {
     pub bump: u8,
     /// The proof version (`vk::PROOF_VERSION`) this position was opened under. 0 is never valid.
     pub proof_version: u8,
+    /// The fingerprint of the verifying keys (`vk::KEYS_FINGERPRINT`) this position was opened under. Two key sets that were given the
+    /// same version number still differ here.
+    pub keys_fingerprint: [u8; 8],
     /// Zeroed; room for later fields without a resize.
-    pub _reserved: [u8; 15],
+    pub _reserved: [u8; 7],
 }
 
 /// One authority mark posting in `ZkMarketExt::marks`.
@@ -529,11 +529,12 @@ impl ZkAccount {
         (self.collateral as u128 + self.open_fee_paid as u128) * (self.max_payout_mult as u128)
     }
 
-    /// Whether this position was opened under other verifying keys than the program carries now, so none of its proofs can verify. True
-    /// from the first slot after such an upgrade, with no operator step. Only a refund can end it (`refund_outdated`, or `fill_open`
+    /// Whether this position was opened under another proof version or other verifying keys than the program carries now, so none of its
+    /// proofs can verify. Either difference is enough: the version is a hand-counted number, so two key sets can share one, and the keys
+    /// can stay while the public inputs change. True from the first slot after such an upgrade, with no operator step. Only a refund can end it (`refund_outdated`, or `fill_open`
     /// while the open is pending).
     pub fn proof_outdated(&self) -> bool {
-        self.proof_version != PROOF_VERSION
+        self.proof_version != PROOF_VERSION || self.keys_fingerprint != KEYS_FINGERPRINT
     }
 
     /// Every instruction that needs a proof, or moves a position along towards one, calls this first: an outdated position must not run
@@ -544,12 +545,14 @@ impl ZkAccount {
     }
 
     /// When someone other than the owner may send an outdated position's refund: strictly after this time, or at once (`None`) for a
-    /// pending open. The owner's claim and settle windows run out first, so an owner who would rather wait for the old build is not cut
-    /// short, while an owner who never returns does not hold LP reserve for good.
+    /// pending open. The owner's own window to claim or settle runs out first, so an owner who would rather wait for the old build is not
+    /// cut short, while an owner who never returns does not hold LP reserve for good. A forfeited position waits for its claim window
+    /// only: if the old build came back after that, the owner could not claim any more and anyone could sweep the collateral.
     pub fn outdated_refund_opens_after(&self) -> Option<i64> {
         match self.status {
             Status::PendingOpen => None,
             Status::Open => Some(self.range_expiry.saturating_add(self.claim_window_secs)),
+            Status::Forfeited => Some(self.closed_ts.saturating_add(self.claim_window_secs)),
             _ => Some(self.closed_ts.saturating_add(self.settle_window_secs.max(self.claim_window_secs))),
         }
     }
@@ -1629,7 +1632,8 @@ mod tests {
         assert_eq!(ZkMarket::INIT_SPACE, 385);
     }
 
-    /// `ZkAccount` is 8 + 443 bytes: the 427 of the first devnet program id, unmoved, then the proof version and 15 reserved bytes.
+    /// `ZkAccount` is 8 + 443 bytes: the 427 of the first devnet program id, unmoved, then the proof version, the key fingerprint and 7
+    /// reserved bytes.
     /// The sessions opener tail starts right after it (byte 451), so it must not grow again.
     #[test]
     fn zk_account_layout_is_pinned() {
@@ -1647,7 +1651,8 @@ mod tests {
         a.closed_ts = i64::from_le_bytes([9; 8]);
         a.bump = 10;
         a.proof_version = 11;
-        a._reserved = [12; 15];
+        a.keys_fingerprint = [13; 8];
+        a._reserved = [12; 7];
         let mut raw = Vec::new();
         a.try_serialize(&mut raw).unwrap();
         assert_eq!(raw.len(), 451);
@@ -1664,7 +1669,39 @@ mod tests {
         at(426, 8, 9);
         at(434, 1, 10);
         at(435, 1, 11);
-        at(436, 15, 12);
+        at(436, 8, 13);
+        at(444, 7, 12);
+    }
+
+    #[test]
+    fn outdated_when_the_version_or_the_keys_differ() {
+        let mut a = zero_account();
+        assert!(a.proof_outdated(), "a zeroed account is never current");
+        for (version, keys, outdated) in [
+            (PROOF_VERSION, KEYS_FINGERPRINT, false),
+            (PROOF_VERSION + 1, KEYS_FINGERPRINT, true),
+            (PROOF_VERSION, [0; 8], true),
+            (PROOF_VERSION + 1, [0; 8], true),
+        ] {
+            (a.proof_version, a.keys_fingerprint) = (version, keys);
+            assert_eq!((a.proof_outdated(), a.require_current_proof().is_err()), (outdated, outdated));
+        }
+        // Every byte of the fingerprint counts.
+        for i in 0..8 {
+            (a.proof_version, a.keys_fingerprint) = (PROOF_VERSION, KEYS_FINGERPRINT);
+            a.keys_fingerprint[i] ^= 1;
+            assert!(a.proof_outdated(), "byte {i}");
+        }
+    }
+
+    /// The layout the upgrade gate reads from a built program, and what new positions are stamped with.
+    #[test]
+    fn proof_marker_holds_the_version_and_the_fingerprint() {
+        use crate::proof::{current_proof, PROOF_MARKER, PROOF_MARKER_MAGIC};
+        assert_eq!(PROOF_MARKER[..24], PROOF_MARKER_MAGIC);
+        assert_eq!(PROOF_MARKER[24], PROOF_VERSION);
+        assert_eq!(PROOF_MARKER[25..], KEYS_FINGERPRINT);
+        assert_eq!(current_proof(), (PROOF_VERSION, KEYS_FINGERPRINT));
     }
 
     /// `PROOF_VERSION` belongs to the keys in vk.rs: the last entry of the append-only zk/spec/proof-versions.json names both. New keys
@@ -1687,6 +1724,7 @@ mod tests {
         let hash = anchor_lang::solana_program::hash::hash(&bytes).to_bytes();
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(last["sha256"].as_str().unwrap(), hex);
+        assert_eq!(hash[..8], KEYS_FINGERPRINT);
     }
 
     #[test]

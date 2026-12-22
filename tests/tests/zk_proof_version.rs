@@ -19,7 +19,7 @@ use solana_sdk::{
 
 use ringside_zk_perps as zk;
 use zk::testing::TEST_MARK_Q64;
-use zk::{Status, ZkError, PROOF_VERSION};
+use zk::{Status, ZkError, KEYS_FINGERPRINT, PROOF_VERSION};
 
 const LIVE: [Status; 5] = [Status::PendingOpen, Status::Open, Status::PendingClose, Status::Closed, Status::Forfeited];
 /// 10% of the 1,000 USDC tier.
@@ -60,6 +60,25 @@ async fn env_at(status: Status) -> Env {
 async fn outdated_at(status: Status) -> Env {
     let mut env = env_at(status).await;
     env.make_outdated(1).await;
+    env
+}
+
+/// The two ways an upgrade retires proofs while the other mark stays the same: other keys under the same number (two branches both
+/// counted to it), and a new number for the same keys (the public inputs changed).
+#[derive(Clone, Copy, Debug)]
+enum Retired {
+    OtherKeys,
+    OtherVersion,
+}
+const RETIRED: [Retired; 2] = [Retired::OtherKeys, Retired::OtherVersion];
+
+async fn retired_at(status: Status, how: Retired) -> Env {
+    let mut env = env_at(status).await;
+    env.force_account(1, |a| match how {
+        Retired::OtherKeys => a.keys_fingerprint[7] ^= 1,
+        Retired::OtherVersion => a.proof_version += 1,
+    })
+    .await;
     env
 }
 
@@ -153,13 +172,14 @@ async fn new_positions_carry_the_current_proof_version() {
     let data = env.ctx.banks_client.get_account(key).await.unwrap().unwrap().data;
     assert_eq!(data.len(), 451);
     assert_eq!(data[435], PROOF_VERSION);
-    assert_eq!(data[436..451], [0u8; 15]);
+    assert_eq!(data[436..444], KEYS_FINGERPRINT);
+    assert_eq!(data[444..451], [0u8; 7]);
     // The fill keeps it.
     env.warp(10).await;
     env.set_mark(TEST_MARK_Q64).await;
     env.fill(1).await.unwrap();
     let a = env.account(1).await;
-    assert_eq!((a.status, a.proof_version, a._reserved), (Status::Open, PROOF_VERSION, [0u8; 15]));
+    assert_eq!((a.status, a.proof_version, a.keys_fingerprint, a._reserved), (Status::Open, PROOF_VERSION, KEYS_FINGERPRINT, [0u8; 7]));
 }
 
 /// Every instruction of the refusal table, on an outdated account in every status: `ProofOutdated`, with nothing changed. The
@@ -168,8 +188,8 @@ async fn new_positions_carry_the_current_proof_version() {
 async fn outdated_account_refuses_every_proof_and_timing_instruction() {
     let (win, settle_proof) = settle_fixture("settle_win");
     let rf = refresh_fixture();
-    for status in LIVE.into_iter().chain([Status::Done]) {
-        let mut env = outdated_at(status).await;
+    for (status, how) in LIVE.into_iter().chain([Status::Done]).flat_map(|s| RETIRED.map(|how| (s, how))) {
+        let mut env = retired_at(status, how).await;
         let (o, a) = (env.owner.insecure_clone(), env.authority.insecure_clone());
         let (delegate, none) = (Keypair::new(), Keypair::new().pubkey());
         let set = set_refresher_ix(&env, none);
@@ -193,7 +213,7 @@ async fn outdated_account_refuses_every_proof_and_timing_instruction() {
             let before = snapshot(&mut env).await;
             let budget = ComputeBudgetInstruction::set_compute_unit_limit(400_000);
             let e = env.send(&[budget, ix], &signers).await.expect_err(name);
-            assert_eq!(custom_err(e), code(ZkError::ProofOutdated), "{name} on {status:?}");
+            assert_eq!(custom_err(e), code(ZkError::ProofOutdated), "{name} on {status:?}, {how:?}");
             assert_eq!(snapshot(&mut env).await, before, "{name} on {status:?} changed something");
         }
         env.assert_ledger().await;
@@ -208,7 +228,7 @@ async fn restoring_the_version_restores_the_position() {
     let (p, proof) = settle_fixture("settle_win");
     let dest = env.owner_usdc;
     assert_eq!(custom_err(env.settle(1, &o, dest, p, proof).await.unwrap_err()), code(ZkError::ProofOutdated));
-    env.force_account(1, |a| a.proof_version = PROOF_VERSION).await;
+    env.force_account(1, |a| (a.proof_version, a.keys_fingerprint) = (PROOF_VERSION, KEYS_FINGERPRINT)).await;
     tick(&mut env).await;
     env.settle(1, &o, dest, p, proof).await.unwrap();
     assert_eq!(env.account(1).await.status, Status::Done);
@@ -216,15 +236,15 @@ async fn restoring_the_version_restores_the_position() {
 
     let mut env = outdated_at(Status::Open).await;
     let o = env.owner.insecure_clone();
-    env.force_account(1, |a| a.proof_version = PROOF_VERSION).await;
+    env.force_account(1, |a| (a.proof_version, a.keys_fingerprint) = (PROOF_VERSION, KEYS_FINGERPRINT)).await;
     env.refresh(1, &o, &refresh_fixture()).await.unwrap();
     assert_eq!(env.account(1).await.seq, 2);
 }
 
 #[tokio::test]
 async fn sweep_and_forfeit_cannot_take_outdated_escrow() {
-    for status in [Status::Open, Status::PendingClose, Status::Closed, Status::Forfeited] {
-        let mut env = outdated_at(status).await;
+    for (status, how) in [Status::Open, Status::PendingClose, Status::Closed, Status::Forfeited].into_iter().flat_map(|s| RETIRED.map(|how| (s, how))) {
+        let mut env = retired_at(status, how).await;
         // Out of range with the grace period long over, the range expired and both windows ended.
         env.force_account(1, |a| {
             if matches!(a.status, Status::Open | Status::PendingClose) {
@@ -350,12 +370,14 @@ async fn stranger_cannot_refund_early_and_never_receives_funds() {
         for long_claim in [false, true] {
             let mut env = outdated_at(status).await;
             if long_claim {
-                // The later of the two windows counts after a close, whichever it is.
+                // The later of the two windows counts for a close, whichever it is; only the claim window for a forfeit.
                 env.force_account(1, |a| (a.claim_window_secs, a.settle_window_secs) = (a.settle_window_secs, a.claim_window_secs)).await;
             }
             let a = env.account(1).await;
             let deadline = match status {
                 Status::Open => a.range_expiry + a.claim_window_secs,
+                // The owner's own window to claim, and no longer.
+                Status::Forfeited => a.closed_ts + a.claim_window_secs,
                 _ => a.closed_ts + a.settle_window_secs.max(a.claim_window_secs),
             };
             let stranger = funded_key(&mut env).await;

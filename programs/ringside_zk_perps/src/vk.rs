@@ -5,9 +5,11 @@ use crate::verify_bls::BlsVerifyingKey;
 
 pub const VK_LABEL: &str = "DEV single-contributor";
 pub const VK_IS_DEV: bool = true;
-/// Stored in every position opened under these keys (zk/spec/proof-versions.json). A position with another version is
-/// outdated: its proofs no longer verify and only a refund ends it. 0 is never valid.
+/// Both are stored in every position opened under these keys (zk/spec/proof-versions.json). A position that differs in either
+/// is outdated: its proofs no longer verify and only a refund ends it. Version 0 is never valid.
 pub const PROOF_VERSION: u8 = 1;
+/// The first 8 bytes of the sha256 of the three keys, so two key sets given the same number are still told apart.
+pub const KEYS_FINGERPRINT: [u8; 8] = [66u8, 102u8, 110u8, 98u8, 178u8, 154u8, 169u8, 164u8];
 
 /// open: 16 public inputs.
 #[rustfmt::skip]

@@ -5,7 +5,7 @@
 use anchor_lang::{AccountDeserialize, AccountSerialize, Discriminator, Space};
 use proptest::prelude::*;
 use ringside_zk_perps as zk;
-use zk::{MarkEntry, Status, ZkAccount, ZkMarket, ZkMarketExt, INDEX_MAX, PROOF_VERSION, INSURANCE_TOPUP_KEEP_REWARDS, MARK_RING_LEN, PRICE_BITS};
+use zk::{MarkEntry, Status, ZkAccount, ZkMarket, ZkMarketExt, INDEX_MAX, KEYS_FINGERPRINT, PROOF_VERSION, INSURANCE_TOPUP_KEEP_REWARDS, MARK_RING_LEN, PRICE_BITS};
 
 fn cases() -> u32 {
     std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000)
@@ -299,17 +299,20 @@ proptest! {
     }
 
     /// ZkAccount and ZkMarket keep the sizes the client and keeper decode (8 + 443 and 8 + 385) for any field values. The proof
-    /// version is byte 435, right after the fields the first devnet program id had, and the 15 bytes after it stay zero.
+    /// version is byte 435, right after the fields the first devnet program id had, then the key fingerprint; the last 7 bytes stay zero.
     #[test]
-    fn account_and_market_sizes_are_fixed(c in any::<u64>(), lo in any::<u128>(), hi in any::<u128>(), idx in any::<u128>(), seq in any::<u64>(), version in any::<u8>()) {
+    fn account_and_market_sizes_are_fixed(c in any::<u64>(), lo in any::<u128>(), hi in any::<u128>(), idx in any::<u128>(), seq in any::<u64>(), version in prop_oneof![Just(PROOF_VERSION), any::<u8>()], keys in prop_oneof![Just(KEYS_FINGERPRINT), any::<[u8; 8]>()]) {
         let mut a: ZkAccount = zeroed();
-        (a.collateral, a.lo, a.hi, a.close_index, a.seq, a.proof_version) = (c, lo, hi, idx, seq, version);
+        (a.collateral, a.lo, a.hi, a.close_index, a.seq) = (c, lo, hi, idx, seq);
+        (a.proof_version, a.keys_fingerprint) = (version, keys);
         let raw = serialized(&a);
         prop_assert_eq!(raw.len(), 8 + 443);
         prop_assert_eq!(raw[435], version);
-        prop_assert!(raw[436..].iter().all(|b| *b == 0), "reserved bytes stay zero");
-        prop_assert_eq!(a.proof_outdated(), version != PROOF_VERSION);
-        prop_assert_eq!(a.require_current_proof().is_err(), version != PROOF_VERSION);
+        prop_assert_eq!(&raw[436..444], &keys[..]);
+        prop_assert!(raw[444..].iter().all(|b| *b == 0), "reserved bytes stay zero");
+        let current = version == PROOF_VERSION && keys == KEYS_FINGERPRINT;
+        prop_assert_eq!(a.proof_outdated(), !current);
+        prop_assert_eq!(a.require_current_proof().is_err(), !current);
         prop_assert_eq!(serialized(&ZkAccount::try_deserialize(&mut &raw[..]).unwrap()), raw);
         let mut m: ZkMarket = zeroed();
         (m.funding_index, m.mark_q64, m.mark_slot) = (idx, hi, seq);
@@ -367,8 +370,8 @@ enum Op {
     Refund { i: usize, by_owner: bool, at: i64 },
     /// `sweep_unclaimed` on account `i`, long after every window.
     Sweep { i: usize },
-    /// An upgrade: account `i`'s version stops being the program's.
-    Outdate { i: usize },
+    /// An upgrade: account `i`'s keys, or its version alone, stop being the program's.
+    Outdate { i: usize, keys: bool },
     TopUp,
     Repay,
 }
@@ -378,7 +381,7 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         6 => (i.clone(), any::<bool>(), 0i64..6_000_000).prop_map(|(i, by_owner, at)| Op::Refund { i, by_owner, at }),
         2 => i.clone().prop_map(|i| Op::Sweep { i }),
-        2 => i.prop_map(|i| Op::Outdate { i }),
+        2 => (i, any::<bool>()).prop_map(|(i, keys)| Op::Outdate { i, keys }),
         1 => Just(Op::TopUp),
         1 => Just(Op::Repay),
     ]
@@ -393,6 +396,7 @@ struct Spec {
     mult: u16,
     bps: u16,
     version: u8,
+    keys: [u8; 8],
     claim: i64,
     settle: i64,
     closed: i64,
@@ -406,6 +410,7 @@ impl Spec {
         (a.collateral, a.open_fee_paid, a.max_payout_mult, a.forfeit_penalty_bps) = (self.collateral, self.fee, self.mult, self.bps);
         (a.claim_window_secs, a.settle_window_secs) = (self.claim, self.settle);
         (a.closed_ts, a.range_expiry, a.proof_version) = (T0 + self.closed, T0 + self.expiry, self.version);
+        a.keys_fingerprint = self.keys;
         a.close_mark_q64 = 77;
         a
     }
@@ -414,10 +419,10 @@ impl Spec {
 prop_compose! {
     fn account()(
         status in 0usize..6, collateral in 0u64..(1u64 << 48), fee in 0u64..(1u64 << 32), mult in 1u16..100, bps in 0u16..=10_000,
-        version in prop_oneof![Just(PROOF_VERSION), any::<u8>()], claim in 1i64..3_000_000, settle in 1i64..3_000_000,
+        version in prop_oneof![3 => Just(PROOF_VERSION), 1 => any::<u8>()], keys in prop_oneof![3 => Just(KEYS_FINGERPRINT), 1 => any::<[u8; 8]>()], claim in 1i64..3_000_000, settle in 1i64..3_000_000,
         closed in 0i64..100_000, expiry in 0i64..100_000,
     ) -> Spec {
-        Spec { status: STATUSES[status], collateral, fee, mult, bps, version, claim, settle, closed, expiry }
+        Spec { status: STATUSES[status], collateral, fee, mult, bps, version, keys, claim, settle, closed, expiry }
     }
 }
 
@@ -462,6 +467,7 @@ proptest! {
                     let early = !by_owner && match status {
                         Status::PendingOpen => false,
                         Status::Open => now <= before.range_expiry + before.claim_window_secs,
+                        Status::Forfeited => now <= before.closed_ts + before.claim_window_secs,
                         _ => now <= before.closed_ts + before.claim_window_secs.max(before.settle_window_secs),
                     };
                     match w.m.end_outdated(&mut w.accounts[i], by_owner, now) {
@@ -491,9 +497,13 @@ proptest! {
                         a.status = Status::Done;
                     }
                 }
-                Op::Outdate { i } => {
+                Op::Outdate { i, keys } => {
                     let i = i % w.accounts.len();
-                    w.accounts[i].proof_version = PROOF_VERSION.wrapping_add(1);
+                    if keys {
+                        w.accounts[i].keys_fingerprint[0] ^= 1;
+                    } else {
+                        w.accounts[i].proof_version = PROOF_VERSION.wrapping_add(1);
+                    }
                 }
                 Op::TopUp => { zk::top_up(&mut w.m, &mut w.ext).unwrap(); }
                 Op::Repay => { zk::repay(&mut w.m, &mut w.ext); }

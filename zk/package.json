@@ -5,7 +5,7 @@
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "build:circuits": "node scripts/setup-dev.mjs",
-    "setup:dev": "node scripts/build-hashes.mjs && node scripts/setup-dev.mjs && node scripts/export-vk.mjs",
+    "setup:dev": "node scripts/build-hashes.mjs && node scripts/setup-dev.mjs",
     "fixtures": "node scripts/make-fixtures.mjs",
     "params": "node scripts/make-params.mjs",
     "poseidon": "node scripts/make-poseidon.mjs",

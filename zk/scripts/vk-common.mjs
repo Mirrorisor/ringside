@@ -54,22 +54,31 @@ export function readProofVersions(file) {
   return all;
 }
 
-/** The version the keys in `vkeys` are released under: the last entry, which must name exactly these keys. */
+/** The entry the keys in `vkeys` are released under: the last one, which must name exactly these keys. */
 export function currentProofVersion(vkeys, file) {
   const last = readProofVersions(file).at(-1);
   if (vkeySetHash(vkeys) !== last.sha256) {
     throw new Error(`${path.basename(file)}: the verifying keys are not those of version ${last.version}. New keys need a new `
       + 'proof version, which makes every open position outdated: node scripts/new-proof-version.mjs "<what changed>"');
   }
-  return last.version;
+  return last;
 }
 
-/** Appends an entry for the keys now in spec/vkeys and returns it. */
-export function addProofVersion(root, note) {
+/**
+ * Appends an entry for the keys now in spec/vkeys and returns it. Keys that already have an entry are refused unless
+ * `sameKeys` says it is meant (the public input encoding changed): a second number for them would make every open
+ * position outdated for nothing.
+ */
+export function addProofVersion(root, note, { sameKeys = false } = {}) {
   if (typeof note !== 'string' || note.trim() === '') throw new Error('a note saying what changed is required');
   const p = paths(root);
   const all = readProofVersions(p.proofVersions);
   const entry = { version: all.length + 1, sha256: vkeySetHash(p.vkeys), note };
+  const earlier = all.find((e) => e.sha256 === entry.sha256);
+  if (earlier && !sameKeys) {
+    throw new Error(`these keys are already version ${earlier.version} and need no new one. If the public input encoding `
+      + 'changed under the same keys, pass --same-keys');
+  }
   if (entry.version > 255) throw new Error('proof versions are used up: the program stores one byte');
   fs.writeFileSync(p.proofVersions, JSON.stringify([...all, entry], null, 2) + '\n');
   return entry;

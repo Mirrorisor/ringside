@@ -39,6 +39,8 @@ test('vk.rs carries the last recorded version, and that entry hashes the committ
   const last = readProofVersions(paths(repoRoot).proofVersions).at(-1);
   assert.equal(last.sha256, vkeySetHash(paths(repoRoot).vkeys));
   assert.match(vkSource(repoRoot), new RegExp(`^pub const PROOF_VERSION: u8 = ${last.version};$`, 'm'));
+  const eight = Array.from(Buffer.from(last.sha256, 'hex').subarray(0, 8), (b) => `${b}u8`).join(', ');
+  assert.ok(vkSource(repoRoot).includes(`\npub const KEYS_FINGERPRINT: [u8; 8] = [${eight}];\n`));
 });
 
 test('released entries are never edited, removed or reordered', () => {
@@ -77,6 +79,37 @@ test('going back to an earlier entry\'s keys needs a new version too', withTree(
   addProofVersion(root, 'other keys');
   writeJson(root, 'zk/spec/vkeys/open_vkey.json', original);
   assert.notEqual(runExport(root).status, 0);
+}));
+
+test('the same number for two key sets still gives two fingerprints', withTree((root) => {
+  const line = (src) => /^pub const KEYS_FINGERPRINT.*$/m.exec(src)?.[0];
+  const before = line(vkSource(root));
+  changeKeys(root);
+  // Another branch numbered its keys 1 as well.
+  const e = readJson(root, RECORD)[0];
+  writeJson(root, RECORD, [{ ...e, sha256: vkeySetHash(paths(root).vkeys) }]);
+  assert.equal(runExport(root).status, 0);
+  assert.match(vkSource(root), /PROOF_VERSION: u8 = 1;/);
+  assert.ok(before && line(vkSource(root)) && line(vkSource(root)) !== before);
+}));
+
+test('keys that already have a version get another only when the caller says why', withTree((root) => {
+  const cli = (...args) => spawnSync(process.execPath, [path.join(root, 'zk/scripts/new-proof-version.mjs'), ...args], { encoding: 'utf8' });
+  const file = path.join(root, RECORD), before = fs.readFileSync(file, 'utf8');
+  const r = cli('again');
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /version 1 .*--same-keys/);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.equal(cli('--same-keys', 'the settle inputs changed').status, 0);
+  assert.equal(readProofVersions(file).length, 2);
+}));
+
+test('setup:dev stops after the keys and names the next commands', withTree((root) => {
+  const pkg = readJson(root, 'zk/package.json');
+  assert.doesNotMatch(pkg.scripts['setup:dev'], /export-vk/, 'new keys have no version yet, so the export could only fail');
+  const src = fs.readFileSync(path.join(root, 'zk/scripts/setup-dev.mjs'), 'utf8');
+  const end = src.slice(src.indexOf('recordDevKeys(repoRoot'));
+  assert.ok(end.indexOf('new-proof-version.mjs') > 0 && end.indexOf('new-proof-version.mjs') < end.indexOf('export-vk.mjs'));
 }));
 
 test('a vk.rs whose version is not the recorded one fails the check', withTree((root) => {

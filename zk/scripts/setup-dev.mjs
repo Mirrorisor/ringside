@@ -59,3 +59,7 @@ for (const c of CIRCUITS) {
 }
 recordDevKeys(repoRoot, r1csHashes);
 console.log(`setup-dev: done (${LABEL}, ${CURVE.name}); zkeys in ${path.relative(zkRoot, buildDir)}/`);
+console.log(`setup-dev: vk.rs still holds the previous keys. New keys need a proof version of their own, which makes every open
+position outdated once the program is upgraded. Next, in zk/:
+  node scripts/new-proof-version.mjs "<what changed>"
+  node scripts/export-vk.mjs`);

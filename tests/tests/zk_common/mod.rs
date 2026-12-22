@@ -905,9 +905,9 @@ impl Env {
         self.send(&[ix], &[caller]).await
     }
 
-    /// What a program upgrade with new verifying keys does to a stored position: its version is no longer the program's.
+    /// What a program upgrade with new verifying keys does to a stored position: neither its version nor its keys are the program's.
     pub async fn make_outdated(&mut self, id: u64) {
-        self.force_account(id, |a| a.proof_version = 0).await;
+        self.force_account(id, |a| (a.proof_version, a.keys_fingerprint) = (0, [0; 8])).await;
     }
 
     /// Writes `a` at account `id` with its share of the escrow, the open count and the liabilities, as if it had been opened normally.

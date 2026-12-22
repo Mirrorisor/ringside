@@ -4933,6 +4933,19 @@
             "type": "u8"
           },
           {
+            "name": "keys_fingerprint",
+            "docs": [
+              "The fingerprint of the verifying keys (`vk::KEYS_FINGERPRINT`) this position was opened under. Two key sets that were given the",
+              "same version number still differ here."
+            ],
+            "type": {
+              "array": [
+                "u8",
+                8
+              ]
+            }
+          },
+          {
             "name": "_reserved",
             "docs": [
               "Zeroed; room for later fields without a resize."
@@ -4940,7 +4953,7 @@
             "type": {
               "array": [
                 "u8",
-                15
+                7
               ]
             }
           }
@@ -5395,10 +5408,23 @@
   ],
   "constants": [
     {
+      "name": "KEYS_FINGERPRINT",
+      "docs": [
+        "The first 8 bytes of the sha256 of the three verifying keys (zk/spec/proof-versions.json), also stored in every position."
+      ],
+      "type": {
+        "array": [
+          "u8",
+          8
+        ]
+      },
+      "value": "[66, 102, 110, 98, 178, 154, 169, 164]"
+    },
+    {
       "name": "PROOF_VERSION",
       "docs": [
-        "The proof version new positions are opened under, as the IDL's `PROOF_VERSION` constant so that off-chain readers can tell an",
-        "outdated position (`ZkAccount::proof_version` differs) from a current one."
+        "The proof version new positions are opened under, in the IDL so that off-chain readers can tell an outdated position",
+        "(`ZkAccount::proof_version` or `keys_fingerprint` differs) from a current one."
       ],
       "type": "u8",
       "value": "1"

@@ -28,9 +28,12 @@ export function vkRs({ ceremony = false, vkeys = vkeyDir, devPins = paths(repoRo
   for (const [c, json] of keys) {
     if (pins?.has(vkeyHash(json))) throw new Error(`${c}: this is a pinned development key; it cannot be exported as a ceremony key`);
   }
-  out += `/// Stored in every position opened under these keys (zk/spec/proof-versions.json). A position with another version is\n`;
-  out += `/// outdated: its proofs no longer verify and only a refund ends it. 0 is never valid.\n`;
-  out += `pub const PROOF_VERSION: u8 = ${currentProofVersion(vkeys, proofVersions)};\n\n`;
+  const { version, sha256 } = currentProofVersion(vkeys, proofVersions);
+  out += `/// Both are stored in every position opened under these keys (zk/spec/proof-versions.json). A position that differs in either\n`;
+  out += `/// is outdated: its proofs no longer verify and only a refund ends it. Version 0 is never valid.\n`;
+  out += `pub const PROOF_VERSION: u8 = ${version};\n`;
+  out += `/// The first 8 bytes of the sha256 of the three keys, so two key sets given the same number are still told apart.\n`;
+  out += `pub const KEYS_FINGERPRINT: [u8; 8] = ${arr(Buffer.from(sha256, 'hex').subarray(0, 8))};\n\n`;
   for (const [c, json] of keys) {
     const vk = vkToProgram(json);
     if (vk.ic.length !== json.nPublic + 1) throw new Error(`${c}: nPublic mismatch`);

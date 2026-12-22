@@ -8,6 +8,7 @@ pub mod bls;
 pub mod inputs;
 pub mod insurance;
 pub mod keyring;
+pub mod proof;
 pub mod state;
 pub mod verify;
 pub mod verify_bls;
@@ -17,6 +18,7 @@ pub mod testing;
 
 pub use insurance::*;
 pub use keyring::*;
+pub use proof::*;
 pub use state::*;
 pub use verify::{verify, ZkProof};
 
@@ -311,8 +313,8 @@ pub mod ringside_zk_perps {
         // Until a close fill, the request time (a Pyth fill needs a price published after it).
         a.closed_ts = clock.unix_timestamp;
         a.bump = ctx.bumps.account;
-        a.proof_version = PROOF_VERSION;
-        a._reserved = [0; 15];
+        (a.proof_version, a.keys_fingerprint) = current_proof();
+        a._reserved = [0; 7];
 
         token::transfer(
             CpiContext::new(
