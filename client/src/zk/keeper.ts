@@ -16,7 +16,7 @@
  *               max_mark_age_slots of the current price slot; otherwise it resets and returns Ok (we would pay for a no-op), so we only plan
  *               it when it would really forfeit.
  *   sweep       Closed after settle_window_secs, Forfeited after claim_window_secs (the account's snapshots), measured from closed_ts, strictly after.
- *   refund_outdated  The ONLY thing done for an account opened under another proof version (an upgrade retired its proofs; the program refuses
+ *   refund_outdated  The ONLY thing done for an account opened under another proof version or other keys (an upgrade retired its proofs; the program refuses
  *               everything else): returns the collateral to its owner. By a keeper at once for PendingOpen, otherwise after the owner's windows.
  */
 import { readFileSync } from "node:fs";
@@ -26,15 +26,15 @@ import type { Connection, TransactionInstruction } from "@solana/web3.js";
 import { getAccount, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import {
   crankFundingIx, fillCloseIx, fillOpenIx, forfeitIx, markOutOfRangeIx, observeInRangeIx, refundOutdatedIx, repayInsuranceIx, resolveStuckOpenIx, setMarkIx, sweepIx,
-  vaultPda, marketPda, accountPda, marketExtPda, currentProofVersion,
+  vaultPda, marketPda, accountPda, marketExtPda,
 } from "./program.js";
 
-export { currentProofVersion };
 import {
   authorityTarget, authorityCloseTarget, authorityInRangeSince, extView, pythInRangeEvidence, pythTarget, pythUsableQ64, requestTime, closeRequestedByProgram, closeReliefApplies, windowEnd, STUCK_OPEN_SLOTS, HERMES_LAG_SECS,
   type EvidenceScan, type ExtView, type GraceClock, type HermesHistory, type HermesUpdate, type PostAndRun,
 } from "./filltarget.js";
 import type { ZkProgram } from "./program.js";
+import { proofOfIdl, proofOutdated, type ProofId } from "./proofid.js";
 import { usdToMarkQ64, parseSources, paperUsd, hlMids as fetchHlMids, fetchPaperMarkets, maxDeviationBps } from "./sources.js";
 import type { CheckSource, MarketSource, PaperRow } from "./sources.js";
 import { pythFeedAccount, readPythMark, pythFresh, feedIdHex, PYTH_FILL_MAX_AGE_SECS, PYTH_MAX_FUTURE_SECS, PYTH_MAX_CONF_BPS } from "./pythmark.js";
@@ -94,7 +94,7 @@ export interface ZkAccountView {
   closeMarkQ64?: bigint;
   /** Open/PendingClose: the source time that started the grace clock (ZKP-05; 0 = none or a clock older than the field). */
   closeIndex?: bigint;
-  /** Opened under another proof version than the program's: no proof for it can verify, so it can only be refunded. */
+  /** Opened under another proof version or other verifying keys than the program's: no proof for it can verify, so it can only be refunded. */
   outdated?: boolean;
 }
 
@@ -137,6 +137,7 @@ export function outdatedRefundOpen(a: ZkAccountView, now: number): boolean {
   if (a.status === "Done") return false;
   if (a.status === "PendingOpen") return true;
   if (a.status === "Open") return now > a.rangeExpiry + a.claimWindowSecs;
+  if (a.status === "Forfeited") return now > a.closedTs + a.claimWindowSecs;
   return now > a.closedTs + Math.max(a.settleWindowSecs, a.claimWindowSecs);
 }
 
@@ -276,7 +277,7 @@ export const OVERDUE_OPEN_SLOTS = 150;
  */
 export function overdueOpens(s: Pick<PlanState, "slot" | "market" | "accounts">, marginSlots = OVERDUE_OPEN_SLOTS): { account: PublicKey; slotsLate: number }[] {
   return s.accounts
-    .filter((a) => a.status === "PendingOpen")
+    .filter((a) => a.status === "PendingOpen" && !a.outdated) // an outdated one is refunded, never filled
     .map((a) => ({ account: a.address, slotsLate: s.slot - windowEnd(a.requestSlot, s.market) }))
     .filter((x) => x.slotsLate > marginSlots);
 }
@@ -471,15 +472,15 @@ export function withPythMarks(markets: Map<number, ZkMarketView>, infos: Map<str
   }
   return out;
 }
-/** Anchor-decoded `ZkAccount` -> view (commitment and memo are deliberately not carried). `proofVersion`: `currentProofVersion`. */
-export function accountView(address: PublicKey, raw: any, proofVersion?: number): ZkAccountView {
+/** Anchor-decoded `ZkAccount` -> view (commitment and memo are deliberately not carried). `proof`: what the program accepts now (`proofOfIdl`). */
+export function accountView(address: PublicKey, raw: any, proof?: ProofId): ZkAccountView {
   return {
     address, owner: raw.owner, accountId: b(raw.accountId), status: statusOf(raw.status),
     requestSlot: n(raw.requestSlot), graceSlots: n(raw.graceSlots), outOfRangeSince: n(raw.outOfRangeSince), oorPriceSlot: n(raw.oorPriceSlot),
     rangeExpiry: n(raw.rangeExpiry), lo: b(raw.lo), hi: b(raw.hi), closedTs: n(raw.closedTs),
     claimWindowSecs: n(raw.claimWindowSecs), settleWindowSecs: n(raw.settleWindowSecs),
     closeMarkQ64: raw.closeMarkQ64 === undefined ? undefined : b(raw.closeMarkQ64), closeIndex: raw.closeIndex === undefined ? undefined : b(raw.closeIndex),
-    outdated: proofVersion !== undefined && raw.proofVersion !== undefined && Number(raw.proofVersion) !== proofVersion,
+    outdated: proofOutdated(raw, proof),
   };
 }
 
@@ -694,7 +695,7 @@ export async function runOnce(conn: Connection, program: ZkProgram, marketId: nu
   if (!mv) throw new Error(`market ${marketId} not found on chain`);
   if (mv.priceSource?.kind === "perps") throw new Error("keeper does not serve perps-priced markets yet");
   const accs = (await ac.zkAccount.all([{ memcmp: { offset: 8, bytes: marketKey.toBase58() } }])) as { publicKey: PublicKey; account: unknown }[];
-  const views = accs.map((x) => accountView(x.publicKey, x.account, currentProofVersion(program)));
+  const views = accs.map((x) => accountView(x.publicKey, x.account, proofOfIdl(program.idl)));
   const ext = (await fetchExts(conn, program, [marketId])).get(marketId);
   const { slot, now } = await chainClock(conn); // read after the market and its price, so the slot is never older than the price
   opts.backoff?.beginPass();
@@ -864,7 +865,7 @@ export async function scanZk(conn: Connection, program: ZkProgram, ids: number[]
   }
   const grouped = groupAccountsByMarket(decoded);
   const accounts = new Map<number, ZkAccountView[]>();
-  for (const [key, id] of wanted) accounts.set(id, (grouped.get(key) ?? []).map((x) => accountView(x.address, x.raw, currentProofVersion(program))));
+  for (const [key, id] of wanted) accounts.set(id, (grouped.get(key) ?? []).map((x) => accountView(x.address, x.raw, proofOfIdl(program.idl))));
   const now = (await conn.getBlockTime(slot)) ?? Math.floor(Date.now() / 1000);
   return { slot, now, markets, accounts, missing, exts };
 }

@@ -64,11 +64,16 @@ const KEYS = ["OPEN_VK", "REFRESH_VK", "SETTLE_VK"].map((c) => {
 const elfHeader = () => { const e = Buffer.alloc(64); e.write("\x7fELF", "latin1"); e.writeUInt32LE(3, 48); return e; };
 /** A ZK perps build holds its market seed; the other programs of this repo do not. */
 const zkElf = () => Buffer.concat([elfHeader(), Buffer.from("zkmarket"), Buffer.alloc(100)]);
-/** `change` is [circuit, piece]: that constant differs by one byte. */
-function program(change) {
+// The proof version and key fingerprint of vk.rs, and the block that holds both in a built program (programs/ringside_zk_perps/src/proof.rs).
+const VERSION = Number(/PROOF_VERSION: u8 = (\d+);/.exec(vkRs)[1]);
+const FINGERPRINT = bytesOf(/KEYS_FINGERPRINT: \[u8; 8\] = \[([^\]]*)\]/.exec(vkRs)[1]);
+const OTHER_KEYS = Buffer.from("0102030405060708", "hex");
+const marker = (version = VERSION, keys = FINGERPRINT) => Buffer.concat([Buffer.from("ringside-zk-proof-marker"), Buffer.from([version]), keys]);
+/** `change` is [circuit, piece]: that constant differs by one byte. `markers` are the build's proof markers. */
+function program(change, markers = [marker()]) {
   const keys = KEYS.map((k) => k.map((b) => Buffer.from(b)));
   if (change) keys[change[0]][change[1]][5] ^= 1;
-  return Buffer.concat([elfHeader(), Buffer.from("zkmarket"), ...keys.flat().flatMap((b) => [b, Buffer.alloc(7)])]);
+  return Buffer.concat([elfHeader(), Buffer.from("zkmarket"), ...markers.flatMap((b) => [b, Buffer.alloc(3)]), ...keys.flat().flatMap((b) => [b, Buffer.alloc(7)])]);
 }
 const scratch = [];
 const tmp = (prefix) => { const d = mkdtempSync(join(tmpdir(), prefix)); scratch.push(d); return d; };
@@ -231,6 +236,73 @@ test("anything unclear about the deployed program or the new build requires the 
   assert.equal((await check({ statuses: ["done"], fail: "programData" }, ["--so", so])).code, 1, "a program whose data cannot be read is not passed at all");
 });
 
+// ---- the proof version and the key fingerprint ----
+test("the same key bytes under another proof version or fingerprint require the drain, whichever side differs", async () => {
+  const other = [["another version", marker(VERSION + 1)], ["another fingerprint", marker(VERSION, OTHER_KEYS)]];
+  for (const [why, m] of other) {
+    for (const [deployed, built] of [[program(null, [m]), program()], [program(), program(null, [m])], [program(null, [m]), program(null, [m])]]) {
+      const flags = ["--so", soFile(built)];
+      const r = await check({ statuses: ["open"], elf: deployed }, flags);
+      refused(r, /Drain required/);
+      assert.match(r.text, /NOT READY: 1 account/, why);
+      assert.doesNotMatch(r.text, /KEYS UNCHANGED/, why);
+      assert.equal((await check({ statuses: ["done"], elf: deployed }, flags)).code, 0, `${why}: a drain answers it`);
+      assert.match((await check({ statuses: ["open"], elf: deployed }, [...flags, "--strand-accounts"])).text, /^OVERRIDE .*1 account/m);
+    }
+  }
+  const r = await check({ statuses: ["open"], elf: program(null, [marker(VERSION + 1)]) }, ["--so", soFile(program())]);
+  assert.match(r.text, new RegExp(`deployed program .*version ${VERSION + 1}.*version ${VERSION},`), "both are named");
+});
+
+test("a proof marker that is missing, cut off, invalid or contradicted requires the drain", async () => {
+  const cases = [
+    ["missing", [], /no proof marker/],
+    ["version 0", [marker(0)], /cannot be read/],
+    ["two that disagree", [marker(), marker(VERSION + 1)], /disagree/],
+    ["two that disagree on the keys", [marker(VERSION, OTHER_KEYS), marker()], /disagree/],
+    ["one good, one invalid", [marker(), marker(0)], /cannot be read/],
+  ];
+  for (const [why, markers, message] of cases) {
+    for (const [deployed, built] of [[program(null, markers), program()], [program(), program(null, markers)]]) {
+      const r = await check({ statuses: ["open"], elf: deployed }, ["--so", soFile(built)]);
+      refused(r, message);
+      assert.match(r.text, /Drain required/, why);
+    }
+  }
+  const cut = Buffer.concat([program(null, []), marker().subarray(0, 30)]);
+  refused(await check({ statuses: ["open"], elf: cut }, ["--so", soFile(program())]), /cannot be read/);
+  const twice = program(null, [marker(), marker()]);
+  assert.equal((await check({ statuses: ["open"], elf: twice }, ["--so", soFile(twice)], notNeeded)).code, 0, "the same marker twice says one thing");
+});
+
+test("an IDL that names other proofs than the build requires the drain", async () => {
+  for (const change of [(c) => { c.find((x) => x.name === "PROOF_VERSION").value = String(VERSION + 1); }, (c) => { c.find((x) => x.name === "KEYS_FINGERPRINT").value = "[1, 2, 3, 4, 5, 6, 7, 8]"; }, (c) => { c.length = 0; }]) {
+    const other = structuredClone(idl);
+    change(other.constants);
+    const file = join(tmp("idl-"), "idl.json");
+    writeFileSync(file, JSON.stringify(other));
+    refused(await check({ statuses: ["open"], elf: program() }, ["--so", soFile(program()), "--idl", file]), /Drain required: .*IDL/);
+  }
+});
+
+test("--strand-accounts says what becomes of the accounts, and that a build which cannot read them cannot refund them", async () => {
+  const so = soFile(program(null, [marker(VERSION + 1)]));
+  const fits = await check({ statuses: ["open"], elf: program() }, ["--so", so, "--strand-accounts"]);
+  assert.match(fits.text, /^OVERRIDE .*collateral back, with no profit or loss/m);
+  assert.doesNotMatch(fits.text, /could not be refunded/);
+  const misfit = await check({ statuses: ["open"], elf: program(), tweak: longer(16) }, ["--so", so, "--strand-accounts"]);
+  assert.match(misfit.text, /^OVERRIDE .*could not be refunded/m);
+});
+
+test("the check for a real build: vk.rs's keys and its proof marker must both be in it", async () => {
+  const tool = (elf) => sh2([join(root, "client/scripts/zk-vk-in-binary.mjs"), soFile(elf)]);
+  const ok = await tool(program());
+  assert.equal(ok.status, 0, ok.out);
+  assert.match(ok.out, new RegExp(`version ${VERSION}, keys ${FINGERPRINT.toString("hex")}`));
+  for (const bad of [program(null, []), program(null, [marker(VERSION + 1)]), program(null, [marker(VERSION, OTHER_KEYS)]), program([0, 3])]) assert.notEqual((await tool(bad)).status, 0);
+  assert.match(readFileSync(join(root, "scripts/check-zk-compute.sh"), "utf8"), /^node scripts\/zk-vk-in-binary\.mjs \.\.\/target\/deploy\/ringside_zk_perps\.so$/m, "CI runs it on the SBF build");
+});
+
 test("vk.rs that cannot be read as three keys never counts as unchanged", () => {
   assert.equal(vkPieces(vkRs).length, 15);
   for (const bad of ["", vkRs.replace("pub const SETTLE_VK", "pub const OTHER_VK"), vkRs.replace("alpha_g1: [", "alpha_g1: [999u8, "), vkRs.replace("ic: &[", "ic: OTHER[")]) assert.equal(vkPieces(bad), null);
@@ -247,6 +319,13 @@ test("zk-upgrade.sh: with unchanged keys it deploys over undrained accounts, on 
 });
 
 // ---- the scripts that deploy ----
+const sh2 = (args) => new Promise((resolve) => {
+  const p = spawn("node", args);
+  let out = "";
+  p.stdout.on("data", (c) => { out += c; });
+  p.stderr.on("data", (c) => { out += c; });
+  p.on("close", (status) => resolve({ status, out }));
+});
 const sh = (args, opts) => new Promise((resolve) => {
   const p = spawn("bash", args, opts);
   let out = "";
@@ -494,6 +573,8 @@ test("a first deploy needs the build, with vk.rs's keys in it, and the local key
   refused(await first([]), /--so/);
   refused(await first(["--so", "/nowhere.so"]), /NOT READY/);
   refused(await first(["--so", soFile(program([1, 3]))]), /not in/);
+  refused(await first(["--so", soFile(program(null, []))]), /no proof marker/);
+  refused(await first(["--so", soFile(program(null, [marker(VERSION + 1)]))]), /not the one in vk\.rs/);
   refused(await first(["--so", soFile(Buffer.concat([elfHeader(), ...KEYS.flat()]))]), /not a ZK perps build/);
   assert.equal((await first(["--so", soFile(program()), "--skip-local"], notNeeded)).code, 0);
 });
@@ -540,6 +621,17 @@ test("zk-upgrade.sh: exit 0 without a READY line deploys nothing; --no-markets-y
 });
 
 // ---- step 2 of the runbook: the lasting block ----
+test("the runbook blocks opens before it announces, deploys the kept proving files, and states what an override costs", () => {
+  const d = readFileSync(join(root, "docs/zk-bls12381-cutover.md"), "utf8");
+  const at = (x) => { const i = d.indexOf(x); assert.ok(i > 0, x); return i; };
+  assert.ok(at("### 1. Block new opens on chain") < at("### 2. Announce a deadline"));
+  assert.doesNotMatch(d, /^(npm run setup:dev|node scripts\/setup-dev)/m, "new keys would not match the committed vk.rs");
+  assert.match(d, /sha256sum -c SHA256SUMS/);
+  assert.match(d.slice(at("Know what it costs before using it"), at("## Values used below")), /lose their profit[\s\S]*opposite positions[\s\S]*cannot be refunded either/);
+  assert.match(d.slice(at("### Rollback"), at("## Path B")), /Do not restore an old build while refundable positions are left/);
+  assert.match(readFileSync(join(root, "docs/zk-devnet.md"), "utf8"), /collateral back, with no profit and no loss/);
+});
+
 test("block-opens: every parameter is re-sent as read, only the tiers change", async () => {
   const data = await encode("zkMarket", { id: 1, maxLev: 5, oiInsuranceMultBps: 50_000, lpCapital: new BN("1000000000000"), tiers: [new BN(1), new BN(2), new BN(3)], openFee: new BN(7) });
   const market = coder.decode("zkMarket", data);

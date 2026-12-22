@@ -188,11 +188,12 @@ still wanted before mainnet.
 ## Proof versions
 
 Every set of verifying keys has a number in `spec/proof-versions.json` (append-only, with a sha256 of the three keys).
-`vk.rs` carries the last one as `PROOF_VERSION`, each position records it when it is opened, and `export-vk.mjs` and
-`check-vk.mjs` refuse keys that the last entry does not name. Whenever keys change (a circuit change, new development
-keys or the ceremony's), or the public-input encoding changes under the same keys, run
-`node scripts/new-proof-version.mjs "<what changed>"` before `node scripts/export-vk.mjs`. After the program is upgraded,
-positions opened under an earlier version cannot be refreshed or settled: `refund_outdated` returns their collateral,
+`vk.rs` carries the last one as `PROOF_VERSION` and the first 8 bytes of its sha256 as `KEYS_FINGERPRINT`. Each position
+records both when it is opened, and `export-vk.mjs` and `check-vk.mjs` refuse keys that the last entry does not name.
+Whenever keys change (a circuit change, new development keys or the ceremony's), run
+`node scripts/new-proof-version.mjs "<what changed>"` before `node scripts/export-vk.mjs`. When the public-input encoding
+changes under the same keys, add `--same-keys`; without it, keys that already have a version are refused. Number keys on
+`main` only. After the program is upgraded, positions whose version or fingerprint differs cannot be refreshed or settled: `refund_outdated` returns their collateral,
 with no profit or loss. Drain before upgrading.
 
 ## Regenerating keys and fixtures
@@ -202,8 +203,8 @@ Needed only when a circuit, the public-input layout, the test parameters or the 
 ```
 cd zk
 npm run setup:dev      # DEV keys only (VK_IS_DEV = true): records the circuit hashes, local setup into zk/build/,
-                       # writes spec/vkeys/*, spec/dev-vkeys.json and spec/vkey-provenance.json. With new keys its
-                       # last step, export-vk, refuses and the command fails; that is expected. Go on:
+                       # writes spec/vkeys/*, spec/dev-vkeys.json and spec/vkey-provenance.json, then prints the next two
+                       # commands. It replaces the zkeys in zk/build: keep the old ones if anything deployed uses them
 node scripts/new-proof-version.mjs "what changed"   # appends the new keys to spec/proof-versions.json
 node scripts/export-vk.mjs                          # rewrites programs/ringside_zk_perps/src/vk.rs
 npm run params         # only if the test parameters change: rewrites spec/test-params.json

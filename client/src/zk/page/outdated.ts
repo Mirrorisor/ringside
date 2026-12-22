@@ -5,7 +5,8 @@
  */
 import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
-import { accountPda, currentProofVersion, marketPda, refundOutdatedIx, type ZkProgram } from "../program.js";
+import { accountPda, marketPda, refundOutdatedIx, type ZkProgram } from "../program.js";
+import { proofOfIdl, proofOutdated } from "../proofid.js";
 import { COPY } from "./copy.js";
 
 export interface OutdatedRefund {
@@ -15,7 +16,7 @@ export interface OutdatedRefund {
   marketId: number;
   account: PublicKey;
   /** Read just before building: the anchor-decoded `ZkAccount` and `ZkMarket`. */
-  fetchAccount(): Promise<{ owner: PublicKey; accountId: { toString(): string }; proofVersion: number; status: object }>;
+  fetchAccount(): Promise<{ owner: PublicKey; accountId: { toString(): string }; proofVersion: number; keysFingerprint: ArrayLike<number>; status: object }>;
   fetchMarket(): Promise<{ usdcMint: PublicKey }>;
   simulate(ixs: TransactionInstruction[]): Promise<{ err: unknown }>;
   send(ixs: TransactionInstruction[]): Promise<unknown>;
@@ -27,7 +28,7 @@ export async function refundOutdatedPosition(r: OutdatedRefund): Promise<void> {
   if (!a.owner.equals(r.owner) || !accountPda(r.program.programId, marketPda(r.program.programId, r.marketId), r.owner, accountId).equals(r.account)) {
     throw new Error(COPY.outdatedNotYours);
   }
-  if (Object.keys(a.status)[0] === "done" || Number(a.proofVersion) === currentProofVersion(r.program)) throw new Error(COPY.outdatedRefused);
+  if (Object.keys(a.status)[0] === "done" || !proofOutdated(a, proofOfIdl(r.program.idl))) throw new Error(COPY.outdatedRefused);
   const { usdcMint } = await r.fetchMarket();
   const ownerUsdc = getAssociatedTokenAddressSync(usdcMint, r.owner);
   const ixs = [

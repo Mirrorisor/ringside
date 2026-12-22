@@ -1138,7 +1138,8 @@ test("keeper memory: scan cursors and alerts are dropped once the clock stops or
 });
 
 // ---- outdated positions (opened under an earlier proof version) -------------------------------------------------------------------
-import { accountView, currentProofVersion } from "../dist/zk/keeper.js";
+import { accountView } from "../dist/zk/keeper.js";
+import { proofOfIdl, proofOutdated } from "../dist/zk/proofid.js";
 import { refundOutdatedIx, claimPda, accountPda, marketPda, vaultPda } from "../dist/zk/program.js";
 
 const rawAcct = (o = {}) => ({
@@ -1146,13 +1147,19 @@ const rawAcct = (o = {}) => ({
   lo: 1n, hi: 2n, closedTs: 0, claimWindowSecs: 1000, settleWindowSecs: 500, closeMarkQ64: 0n, closeIndex: 0n, ...o,
 });
 
-test("the current proof version comes from the IDL, and an account of any other version is outdated", () => {
-  assert.equal(currentProofVersion(kProgram), 1);
-  assert.equal(currentProofVersion({ idl: {} }), undefined);
-  const outdated = (proofVersion, current) => accountView(other, rawAcct({ proofVersion }), current).outdated;
-  assert.deepEqual([outdated(1, 1), outdated(0, 1), outdated(2, 1)], [false, true, true]);
-  // An IDL without the constant or the field says nothing about it, and the program decides.
-  assert.deepEqual([outdated(0, undefined), outdated(undefined, 1)], [false, false]);
+test("the current proofs come from the IDL, and an account that differs in the version or the keys is outdated", () => {
+  const cur = proofOfIdl(kProgram.idl);
+  assert.deepEqual(cur, proofOfIdl(kIdl), "camel-cased or not");
+  assert.equal(cur.version, 1);
+  const recorded = JSON.parse(rfs(new URL("../../zk/spec/proof-versions.json", import.meta.url))).at(-1);
+  assert.deepEqual(cur, { version: recorded.version, fingerprint: recorded.sha256.slice(0, 16) });
+  const keys = [...Buffer.from(cur.fingerprint, "hex")], others = [...keys.slice(0, 7), keys[7] ^ 1];
+  const outdated = (proofVersion, keysFingerprint, current = cur) => accountView(other, rawAcct({ proofVersion, keysFingerprint }), current).outdated;
+  assert.deepEqual([outdated(1, keys), outdated(1, others), outdated(2, keys), outdated(0, Array(8).fill(0))], [false, true, true, true]);
+  // An IDL without the constants or the fields says nothing about it, and the program decides.
+  assert.equal(proofOfIdl({}), undefined);
+  assert.equal(proofOfIdl({ constants: kIdl.constants.filter((c) => c.name === "PROOF_VERSION") }), undefined);
+  assert.deepEqual([outdated(2, others, null), proofOutdated({}, cur)], [false, false]);
 });
 
 test("an outdated position is only ever refunded, and only once anyone may", () => {
@@ -1166,8 +1173,12 @@ test("an outdated position is only ever refunded, and only once anyone may", () 
   const open = (rangeExpiry) => acct("Open", { lo: 101n * Q, outOfRangeSince: 100, oorPriceSlot: 9_980, closeIndex: 5n, rangeExpiry, outdated: true });
   assert.deepEqual(at(open(now - 1000)), []);
   assert.deepEqual(at(open(now - 1001)), refund);
-  // Any other live status: strictly after closed_ts plus the longer of the two windows.
-  for (const status of ["PendingClose", "Closed", "Forfeited"]) {
+  // Forfeited: strictly after closed_ts plus the claim window alone. Closing or closed: plus the longer of the two windows.
+  for (const settleWindowSecs of [500, 5000]) {
+    const a = (closedTs) => acct("Forfeited", { closedTs, outdated: true, claimWindowSecs: 1000, settleWindowSecs });
+    assert.deepEqual([at(a(now - 1000)), at(a(now - 1001))], [[], refund]);
+  }
+  for (const status of ["PendingClose", "Closed"]) {
     for (const w of [{ claimWindowSecs: 1000, settleWindowSecs: 500 }, { claimWindowSecs: 500, settleWindowSecs: 1000 }]) {
       const a = (closedTs) => acct(status, { closedTs, rangeExpiry: 0, outdated: true, ...w });
       assert.deepEqual(at(a(now - 1000)), [], `${status}: a current account would be swept or filled here`);
@@ -1180,6 +1191,11 @@ test("an outdated position is only ever refunded, and only once anyone may", () 
   const old = acct("Closed", { closedTs: 0, outdated: true });
   const plan = planActions(st({ accounts: [old, cur] }));
   assert.deepEqual(plan.map((x) => [x.kind, x.account.equals(old.address)]), [["refundOutdated", true], ["sweep", false]]);
+});
+
+test("an outdated pending open is not reported as a late fill", () => {
+  const late = (o) => overdueOpens({ slot: 10_000, market: market(), accounts: [acct("PendingOpen", { requestSlot: 100, ...o })] }).length;
+  assert.deepEqual([late({}), late({ outdated: true })], [1, 0]);
 });
 
 test("an outdated request never asks for a Pyth push", () => {

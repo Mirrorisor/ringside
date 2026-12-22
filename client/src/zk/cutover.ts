@@ -54,7 +54,7 @@ export function cutoverReadiness(feature: FeatureState, statuses: ZkStatus[]): C
   const blocking = statuses.length - counts.Done;
   const reasons: string[] = [];
   if (!feature.active) reasons.push(feature.exists ? "SIMD-0388 (BLS12-381 syscalls) is not active on this cluster yet" : "SIMD-0388 feature account not found on this cluster");
-  const blockingReason = blocking > 0 ? `${blocking} account(s) still need a proof from the deployed build (every status but Done); settle or sweep them first, or deploy to a fresh program id` : undefined;
+  const blockingReason = blocking > 0 ? `${blocking} account(s) still need a proof from the deployed build (every status but Done); settle, refund or sweep them first, or deploy to a fresh program id` : undefined;
   if (blockingReason) reasons.push(blockingReason);
   return { counts, blocking, ready: reasons.length === 0, reasons, blockingReason };
 }

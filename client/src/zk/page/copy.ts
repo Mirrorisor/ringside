@@ -49,7 +49,7 @@ export const COPY = {
     done: "Nothing is owed on it. You can reclaim the account's rent.",
   },
   outdatedTitle: "Positions that can only be refunded",
-  outdatedBody: "These were opened under a different version of the proof system from the one the program uses now, so it accepts no proof for them: they cannot be refreshed, closed or settled. You can take the collateral back, with no profit or loss. The refund goes to this wallet's USDC account, and your wallet pays the network fee.",
+  outdatedBody: "These were opened under a different version of the proof system from the one the program uses now, so it accepts no proof for them: they cannot be refreshed, closed or settled. You can take the collateral back, with no profit or loss. Take it now: waiting gains nothing. The refund goes to this wallet's USDC account, and your wallet pays the network fee.",
   outdatedRefund: "Refund to this wallet",
   outdatedRefused: "The program would not refund this position now. Reload the page and check it again.",
   outdatedNotYours: "This position does not belong to the connected wallet.",

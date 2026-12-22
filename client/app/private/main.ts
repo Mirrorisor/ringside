@@ -9,7 +9,7 @@ import { Connection, PublicKey, Transaction, TransactionMessage, VersionedTransa
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import {
   signInMessageV2, viewKeyFingerprint, deriveKeys, newOpening, positionOpening, openMemo, sealShare, openShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, fillOpenIx, withdrawClaimIx, claimPda, currentProofVersion, type ZkProgram, type ProverFiles, type Circuit,
+  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
@@ -223,8 +223,8 @@ async function scan(): Promise<ScanEntry[]> {
       const late = await lateOpenFromHistory(chainSetup().connection, publicKey);
       if (late !== null) chain.lateOpenEvent = late;
     }
-    // Another proof version: no proof for it can verify, so it is only refunded. Sorted out before the memo, which a refund does not need.
-    if (Number(account.proofVersion) !== currentProofVersion(p)) { out.push({ chain, memo: null, outdated: true, marketId }); continue; }
+    // Another proof version or other keys: no proof for it can verify, so it is only refunded. Sorted out before the memo, which a refund does not need.
+    if (proofOutdated(account, proofOfIdl(p.idl))) { out.push({ chain, memo: null, outdated: true, marketId }); continue; }
     let memo = openMemo(keys!.memoKey, publicKey, Uint8Array.from(account.memo));
     let preUpgrade = false;
     if (memo) {

@@ -14,6 +14,8 @@ export type { Witness, Position, OpenParams, RefreshParams, SettleParams } from 
 export { prove, encodeProof, terminateProver } from "./prove.js";
 export type { Circuit, ProverFiles, ZkProofBytes } from "./prove.js";
 export * from "./program.js";
+export { proofOfIdl, proofOutdated } from "./proofid.js";
+export type { ProofId } from "./proofid.js";
 export { payout, rangeAround, bandNear, rangeOnGrid, openOk, openLeverageCap, accruedFundingIndex } from "./math.js";
 export { needsRefresh, REFRESH_EDGE_FRACTION_BPS, REFRESH_EXPIRY_SECS } from "./refresh.js";
 export {

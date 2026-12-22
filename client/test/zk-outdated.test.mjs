@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
-import { zkProgram, currentProofVersion, marketPda, accountPda, vaultPda, claimPda } from "../dist/zk/program.js";
-import { currentProofVersion as keeperVersion } from "../dist/zk/keeper.js";
+import { zkProgram, marketPda, accountPda, vaultPda, claimPda } from "../dist/zk/program.js";
+import { proofOfIdl } from "../dist/zk/proofid.js";
 import { initialState, reduce, outdatedView } from "../dist/zk/page/state.js";
 import { refundOutdatedPosition } from "../dist/zk/page/outdated.js";
 import { COPY } from "../dist/zk/page/copy.js";
@@ -16,10 +16,8 @@ const programId = new PublicKey(idl.address);
 const wallet = Keypair.generate().publicKey;
 const program = zkProgram({ connection: {}, publicKey: wallet, wallet: { publicKey: wallet } }, programId, idl);
 
-test("the page and the keeper read the same current proof version from the IDL", () => {
-  assert.equal(currentProofVersion(program), 1);
-  assert.equal(keeperVersion, currentProofVersion);
-});
+const current = proofOfIdl(idl);
+const KEYS = [...Buffer.from(current.fingerprint, "hex")];
 
 const chain = (o = {}) => ({
   account: "OutA", accountId: 1n, status: "open", collateral: 99_000_000n, openFeePaid: 1_000_000n, entryQ64: 1n << 70n,
@@ -72,7 +70,7 @@ function deps(over = {}, onChain = {}) {
     log,
     d: {
       program, owner: wallet, marketId, account,
-      fetchAccount: async () => ({ owner: wallet, accountId: { toString: () => String(accountId) }, proofVersion: 0, status: { open: {} }, ...onChain }),
+      fetchAccount: async () => ({ owner: wallet, accountId: { toString: () => String(accountId) }, proofVersion: current.version, keysFingerprint: Array(8).fill(0), status: { open: {} }, ...onChain }),
       fetchMarket: async () => ({ usdcMint: MINT }),
       simulate: async (ixs) => { log.push(["simulate", ixs]); return { err: null }; },
       send: async (ixs) => { log.push(["send", ixs]); return "sig"; },
@@ -114,7 +112,7 @@ test("nothing is sent when the simulation fails", async () => {
 test("nothing is simulated for another wallet's account, a current or finished position, or an address that does not match", async () => {
   const cases = [
     [{}, { owner: Keypair.generate().publicKey }],
-    [{}, { proofVersion: 1 }],
+    [{}, { keysFingerprint: KEYS }],
     [{}, { status: { done: {} } }],
     [{ account: Keypair.generate().publicKey }, {}],
   ];
@@ -135,7 +133,7 @@ test("the page: the refund runs only from its button, under the busy flag, and t
   assert.match(body, /simulateTransaction\(/);
   assert.match(body, /owner: external!\.owner|const owner = external!\.owner/);
   const scan = main.slice(main.indexOf("async function scan("), main.indexOf("async function readMarkets("));
-  assert.ok(scan.indexOf("currentProofVersion(") > 0 && scan.indexOf("outdated: true") < scan.indexOf("openMemo("), "no memo is needed to refund");
+  assert.ok(scan.indexOf("proofOutdated(") > 0 && scan.indexOf("outdated: true") < scan.indexOf("openMemo("), "no memo is needed to refund");
   const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
   assert.match(view, /disabled: !v\.canRefund, onclick: \(\) => hd\.refundOutdated\(p\.account\)/);
   assert.match(view, /s\.outdated\.map\(/);

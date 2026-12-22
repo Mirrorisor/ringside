@@ -1,5 +1,6 @@
 // Copies the ZK circuit artifacts (wasm + proving keys) into client/app/public/zk/ so Vite serves them as-is.
-// These are the DEV keys that match programs/ringside_zk_perps/src/vk.rs: never rerun `setup:dev` without regenerating vk.rs and redeploying.
+// These are the DEV keys that match programs/ringside_zk_perps/src/vk.rs: copy the kept files into zk/build (docs/zk-devnet.md step 3).
+// `setup:dev` makes other keys, which this program refuses.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +13,7 @@ const wanted = circuits.flatMap((c) => [[path.join(build, `${c}_js/${c}.wasm`), 
 
 const missing = wanted.filter(([src]) => !fs.existsSync(src)).map(([src]) => src);
 if (missing.length) {
-  console.error(`zk-artifacts: missing circuit artifacts:\n  ${missing.join("\n  ")}\nBuild them first (cd zk && npm run setup:dev), then rerun.`);
+  console.error(`zk-artifacts: missing circuit artifacts:\n  ${missing.join("\n  ")}\nCopy the kept proving files that match vk.rs into zk/build first (docs/zk-devnet.md step 3), then rerun.`);
   process.exit(1);
 }
 fs.mkdirSync(out, { recursive: true });
