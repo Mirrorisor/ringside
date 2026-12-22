@@ -12,6 +12,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentKit, QuoteInput } from "./kit.js";
+import { allowance, type SpendLimit } from "./limit.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -23,11 +24,12 @@ export interface Rpc { jsonrpc: "2.0"; id?: number | string | null; method?: str
 /**
  * Credits are the unit throughout: the tool's `credits` argument, the prompt, the daily limit and the guard file all count credits.
  * `price(credits)` is what they cost in USDC base units (6 decimals); the confirmation shows it, and a buy without one is refused.
- * `buy(credits, maxPrice)` must not charge more than `maxPrice` (the amount the user was shown): when the real charge would be higher it
+ * `buy(credits, maxPrice, limit)` must sign its payment under `limit` (buildExactPayment takes it), an allowance of `maxPrice` already
+ * taken from the kit's daily spending limit. It must not charge more than `maxPrice` (the amount the user was shown): when the real charge would be higher it
  * throws a `BuyFailedError` and pays nothing. It must throw a `BuyFailedError` only when it is certain nothing was paid; any other error
  * (a timeout, an unconfirmed transaction) counts as possibly paid and keeps the daily budget spent. It resolves with the credits it really bought (it sells whole bundles, so this can be more than asked); the daily budget counts the larger of that and the request.
  */
-export interface CreditsPort { count(): number; buy?(credits: number, maxPrice: bigint): Promise<number>; price?(credits: number): bigint }
+export interface CreditsPort { count(): number; buy?(credits: number, maxPrice: bigint, limit: SpendLimit): Promise<number>; price?(credits: number): bigint }
 
 /** The purchase definitely did not happen (refused before any payment was sent). */
 export class BuyFailedError extends Error {}
@@ -64,6 +66,7 @@ export const TOOLS = [
   { name: "open", description: "Open a private position. Proves on this machine; asks the user first.", inputSchema: quoteSchema },
   { name: "refresh", description: "Move a position's range around the current price.", inputSchema: accountSchema },
   { name: "close", description: "Request a close. Asks the user first.", inputSchema: accountSchema },
+  { name: "refund", description: "Take back the collateral of a position the program no longer accepts proofs for. Asks the user first.", inputSchema: accountSchema },
   { name: "settle", description: "Settle a closed or forfeited position to this key's USDC account.", inputSchema: accountSchema },
   { name: "positions", description: "This key's positions with side, size, range and whether the price is inside it.", inputSchema: { type: "object", properties: {} } },
   { name: "credits", description: "Unspent service credits on this machine.", inputSchema: { type: "object", properties: {} } },
@@ -160,6 +163,11 @@ export class McpServer {
         if (!(await this.askUser(`Allow the agent to close position ${acct}?`))) throw new Error("The user did not allow this trade.");
         return kit.close(acct);
       }
+      case "refund": {
+        const acct = accountArg(a);
+        if (!(await this.askUser(`Allow the agent to take back the collateral of outdated position ${acct}?`))) throw new Error("The user did not allow this refund.");
+        return kit.refund(acct);
+      }
       case "settle": return kit.settle(accountArg(a));
       case "positions": return { positions: await kit.positions() };
       case "credits": return { credits: this.o.credits?.count() ?? 0 };
@@ -172,15 +180,19 @@ export class McpServer {
         if (this.readSpent(day, limit) + n > limit) throw over(this.readSpent(day, limit));
         if (!this.o.credits.price) throw new Error("Buying credits needs a price to show the user, and this kit has none.");
         const cost = this.o.credits.price(n);
+        // The kit's one spending limit, before the user is asked about a purchase it would refuse.
+        const tooMuch = this.o.kit.guard.overDaily(cost);
+        if (tooMuch) throw new Error(tooMuch);
         // Always asked, whatever confirm-each-trade says.
         if (!(await this.askUser(`Buy credits: allow the agent to spend up to ${usdc(cost)} USDC from the spend wallet on ${n} credit${n === 1 ? "" : "s"}?`, true, "Allow this credit purchase")))
           throw new Error("The user did not allow this purchase.");
         // Reserve before buying so concurrent calls cannot pass the limit together. Nothing awaits between the check and the write.
         const bought = this.readSpent(day, limit);
         if (bought + n > limit) throw over(bought);
+        const release = this.o.kit.guard.reserve(cost);
         this.writeSpent(day, bought + n);
         try {
-          const got = await this.o.credits.buy(n, cost);
+          const got = await this.o.credits.buy(n, cost, allowance(cost));
           // The payment code says how many credits it really bought (it sells whole bundles). The budget counts the larger of that and the
           // request, and a figure that makes no sense leaves the request counted. Like the refund, this happens only inside the day the
           // credits were reserved in, so it never writes over the next day's count.
@@ -190,6 +202,7 @@ export class McpServer {
         } catch (e) {
           // Give the budget back only when the buy certainly did not happen, and only inside the day it was reserved in; a possible payment
           // stays counted. A refund that cannot be written leaves the budget spent and must not replace the real error.
+          if (e instanceof BuyFailedError) release();
           if (e instanceof BuyFailedError && this.rawSpent()?.day === day) { try { this.writeSpent(day, Math.max(0, this.readSpent(day, limit) - n)); } catch { /* stays counted */ } }
           throw e;
         }

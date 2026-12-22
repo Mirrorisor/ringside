@@ -3,9 +3,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { BuyFailedError, McpServer, serveStdio, TOOLS } from "../dist/agent/mcp.js";
+import { SpendGuard } from "../dist/agent/kit.js";
 
-function fakeKit(log) {
+function fakeKit(log, guard = new SpendGuard({ maxCollateralPerOpen: 1n, maxOpensPerDay: 1, maxOpenCollateral: 1n, maxUsdcPerDay: 100_000_000_000n })) {
   return {
+    guard,
+    refund: async (a) => { log.push(`refund ${a}`); return { signature: "sig" }; },
     quote: async (q) => ({ ok: true, collateral: "99000000", notional: "198000000", leverage: q.leverage, widthBps: 1500, openFee: "1000000", capped: false }),
     open: async () => { log.push("open"); return { account: "Acct1", signature: "sig" }; },
     close: async (a) => { log.push(`close ${a}`); return { signature: "sig" }; },
@@ -344,4 +347,48 @@ test("round 4 (m-2): raising the count to the credits bought after the day chang
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const capped = (usdc) => new SpendGuard({ maxCollateralPerOpen: 1n, maxOpensPerDay: 1, maxOpenCollateral: 1n, maxUsdcPerDay: usdc });
+
+test("buy_credits draws on the kit's one spending limit, and gives the port an allowance of the price shown", async () => {
+  const guard = capped(10_000_000n);
+  const limits = [];
+  const t = buyer();
+  t.s.o.kit = { ...t.s.o.kit, guard };
+  t.s.o.credits.buy = async (n, max, limit) => { limits.push(limit); assert.throws(() => limit.reserve(max + 1n), /allowance|limit/); limit.reserve(max); return n; };
+  await t.init();
+  await t.answer(call(t.s, "buy_credits", { credits: 3 }, 100)); // 7.5 USDC
+  assert.equal(guard.spentToday(), 7_500_000n);
+  assert.equal(limits.length, 1);
+  const asked = t.out.filter((m) => m.method === "elicitation/create").length;
+  const r = await call(t.s, "buy_credits", { credits: 2 }, 101);
+  assert.match(r.result.content[0].text, /daily spending limit/);
+  assert.equal(t.out.filter((m) => m.method === "elicitation/create").length, asked, "not asked about a purchase that would be refused");
+});
+
+test("buy_credits gives the limit back on a certain failure or a refusal, and keeps it when a payment may have gone", async () => {
+  const run = async (buy, action = "accept") => {
+    const guard = capped(10_000_000n);
+    const t = buyer({ buy });
+    t.s.o.kit = { ...t.s.o.kit, guard };
+    await t.init();
+    await t.answer(call(t.s, "buy_credits", { credits: 3 }, 102), action);
+    return guard.spentToday();
+  };
+  assert.equal(await run(async () => { throw new BuyFailedError("nothing paid"); }), 0n);
+  assert.equal(await run(async (n) => n, "decline"), 0n);
+  assert.equal(await run(async () => { throw new Error("timed out"); }), 7_500_000n);
+});
+
+test("refund asks the user, like a close", async () => {
+  const t = session({}, { elicitation: {} });
+  await t.init();
+  assert.ok(TOOLS.some((x) => x.name === "refund"));
+  const p = call(t.s, "refund", { account: "Acct1" }, 103);
+  await new Promise((r) => setImmediate(r));
+  const ask = t.out.find((m) => m.method === "elicitation/create");
+  await t.s.handle({ jsonrpc: "2.0", id: ask.id, result: { action: "decline" } });
+  assert.match((await p).result.content[0].text, /did not allow/);
+  assert.deepEqual(t.log, []);
 });

@@ -32,7 +32,8 @@ import {
   type Blockhash,
   type KeyPairSigner,
 } from "@solana/kit";
-import { MEMO_PROGRAM, type PaymentPayload, type PaymentRequirements } from "../facilitator.js";
+import { DEVNET_USDC, MEMO_PROGRAM, X402_NETWORKS, type PaymentPayload, type PaymentRequirements } from "../facilitator.js";
+import type { SpendLimit } from "../agent/limit.js";
 import { blind, finalize } from "./blindrsa.js";
 import { creditMessage, encodeCredit, monthOf, readPublishedKey, validUntil, type CreditCluster, type PublishedKeyList } from "./keys.js";
 import { PinnedKeys } from "./pinned.js";
@@ -54,13 +55,21 @@ export async function associatedTokenAddress(owner: Address, mint: Address): Pro
  * a compute limit and price, one USDC TransferChecked from the wallet's
  * token account to the treasury's, and a memo with the quote's nonce. The
  * facilitator named in the quote is the fee payer and signs at settle.
+ *
+ * Every payment the kit signs comes through here, so this is where the spending
+ * limit is taken: the amount is reserved on `limit` before signing. Only devnet,
+ * and only the USDC mint, so the limit is counted in one unit.
  */
 export async function buildExactPayment(
   req: PaymentRequirements,
   wallet: KeyPairSigner,
   lifetime: { blockhash: string; lastValidBlockHeight: bigint },
-  opts: { decimals?: number; microLamportsPerCu?: bigint } = {},
+  opts: { limit: SpendLimit; usdcMint?: string; decimals?: number; microLamportsPerCu?: bigint },
 ): Promise<PaymentPayload> {
+  if (!opts?.limit) throw new Error("a payment needs the spending limit it is counted against (the kit's guard)");
+  if (req.network !== X402_NETWORKS.devnet) throw new Error("the kit pays on devnet only until the outside audit");
+  if (req.asset !== (opts.usdcMint ?? DEVNET_USDC)) throw new Error("the kit pays in its USDC mint only");
+  if (!/^[0-9]{1,19}$/.test(req.amount)) throw new Error("the quoted amount is not a whole number");
   const feePayer = req.extra?.feePayer;
   const nonce = req.extra?.nonce;
   if (req.scheme !== "exact" || typeof feePayer !== "string" || typeof nonce !== "string") throw new Error("not an exact quote with a fee payer and nonce");
@@ -96,7 +105,14 @@ export async function buildExactPayment(
     (m) => setTransactionMessageLifetimeUsingBlockhash({ blockhash: lifetime.blockhash as Blockhash, lastValidBlockHeight: lifetime.lastValidBlockHeight }, m),
     (m) => appendTransactionMessageInstructions(instructions, m),
   );
-  const signed = await partiallySignTransaction([wallet.keyPair], compileTransaction(msg));
+  const release = opts.limit.reserve(BigInt(req.amount));
+  let signed;
+  try {
+    signed = await partiallySignTransaction([wallet.keyPair], compileTransaction(msg));
+  } catch (e) {
+    release();
+    throw e;
+  }
   return { x402Version: 2, accepted: req, payload: { transaction: getBase64EncodedWireTransaction(signed) } };
 }
 

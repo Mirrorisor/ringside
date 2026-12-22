@@ -9,8 +9,11 @@ import { readFileSync, statSync } from "node:fs";
 import { resolve, relative, isAbsolute } from "node:path";
 import { Connection, Keypair, PublicKey, Transaction, type TransactionInstruction } from "@solana/web3.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { signInMessage, deriveKeys, zkProgram, marketPda, prove, type Circuit, type Witness } from "../zk/index.js";
-import { pagePriceSource, pageMark, priceRemaining } from "../zk/page/price.js";
+import { signInMessage, deriveKeys, zkProgram, marketPda, prove, proofOfIdl, type Circuit, type Witness } from "../zk/index.js";
+import { pagePriceSource, pageMark, priceRemaining, closePriceAccess } from "../zk/page/price.js";
+import { LiveProof } from "../zk/watchtower-live.js";
+import { detectCluster } from "../cluster.js";
+import { programIds } from "../programids.js";
 import type { ChainPort, KitProver } from "./kit.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -29,6 +32,13 @@ export function loadSecrets(path: string, workDir: string = process.cwd()): KitS
   return s;
 }
 
+/** Refuses to run against mainnet, or against a cluster other than the one the secrets file names. A failed lookup is not devnet. */
+export async function assertKitCluster(declared: KitSecrets["cluster"], getGenesisHash: () => Promise<string>): Promise<void> {
+  const actual = await detectCluster(getGenesisHash);
+  if (declared === "mainnet" || actual === "mainnet") throw new Error("The agent kit is devnet only until the outside audit.");
+  if (declared === "devnet" && actual !== "devnet") throw new Error("The secrets file says devnet, but the RPC could not be confirmed as devnet.");
+}
+
 /** Signs the page's own sign-in message with the kit's key, so the kit finds the same positions the page would. */
 export async function kitKeys(kp: Keypair, programId: PublicKey, cluster: KitSecrets["cluster"]) {
   const msg = signInMessage(programId, cluster === "mainnet" ? "mainnet" : "devnet");
@@ -37,7 +47,33 @@ export async function kitKeys(kp: Keypair, programId: PublicKey, cluster: KitSec
 
 export function anchorChain(connection: Connection, program: any, signer: Keypair): ChainPort {
   const programId: PublicKey = program.programId;
+  const proofs = proofOfIdl(program.idl);
+  const live = proofs ? new LiveProof(connection, programId, proofs) : undefined;
+  const build = async (ixs: TransactionInstruction[]) => {
+    const tx = new Transaction().add(...ixs);
+    tx.feePayer = signer.publicKey;
+    const bh = await connection.getLatestBlockhash("confirmed");
+    tx.recentBlockhash = bh.blockhash;
+    tx.sign(signer);
+    return { tx, bh };
+  };
+  // Whatever the caller declared, nothing is signed for mainnet.
+  let cluster: Promise<string> | undefined;
+  const notMainnet = async () => {
+    cluster ??= connection.getGenesisHash();
+    if ((await detectCluster(() => cluster!)) === "mainnet") throw new Error("The agent kit is devnet only until the outside audit.");
+  };
   return {
+    async proofStatus() { return live ? live.check() : { status: "unreadable" as const, why: "the IDL names no proofs" }; },
+    async simulate(ixs) {
+      await notMainnet();
+      const { tx } = await build(ixs);
+      const r = await connection.simulateTransaction(tx);
+      return { err: r.value.err, logs: r.value.logs };
+    },
+    async closeAccess(raw) {
+      return closePriceAccess(raw, new PublicKey(programIds("devnet").perps), async (k) => (await connection.getAccountInfo(k, "confirmed"))?.data ?? null);
+    },
     async market(id) {
       const raw = await program.account.zkMarket.fetch(marketPda(programId, id));
       const source = pagePriceSource(raw);
@@ -55,11 +91,8 @@ export function anchorChain(connection: Connection, program: any, signer: Keypai
     },
     async owned(owner) { return program.account.zkAccount.all([{ memcmp: { offset: 8 + 32, bytes: owner.toBase58() } }]); },
     async send(ixs: TransactionInstruction[]) {
-      const tx = new Transaction().add(...ixs);
-      tx.feePayer = signer.publicKey;
-      const bh = await connection.getLatestBlockhash("confirmed");
-      tx.recentBlockhash = bh.blockhash;
-      tx.sign(signer);
+      await notMainnet();
+      const { tx, bh } = await build(ixs);
       const sig = await connection.sendRawTransaction(tx.serialize(), { skipPreflight: false });
       const res = await connection.confirmTransaction({ signature: sig, ...bh }, "confirmed");
       if (res.value.err) throw new Error("The transaction failed on chain.");

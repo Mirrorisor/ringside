@@ -15,6 +15,7 @@ import { CreditVerifier } from "../dist/credits/spend.js";
 import { PinnedKeys, pinEntry } from "../dist/credits/pinned.js";
 import { Issuer, createIssuerServer, KEY_LIST_PATH } from "../dist/credits/issuer.js";
 import { CreditWallet, buildExactPayment, associatedTokenAddress } from "../dist/credits/kit.js";
+import { spendCredits } from "../dist/zk/watchtower-api.js";
 import { Facilitator, X402_NETWORKS, DEVNET_USDC } from "../dist/facilitator.js";
 import { MemorySpent, MemoryBudget, MemoryPending } from "../dist/budget.js";
 
@@ -160,7 +161,7 @@ async function market({ bundles = { 3: 30_000n, 100: 1_000_000n }, rpc } = {}) {
   await new Promise((r) => server.listen(0, r));
   const url = `http://127.0.0.1:${server.address().port}`;
   const agent = await generateKeyPairSigner();
-  const pay = (req) => buildExactPayment(req, agent, { blockhash: "EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k", lastValidBlockHeight: 100n });
+  const pay = (req) => buildExactPayment(req, agent, { blockhash: "EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k", lastValidBlockHeight: 100n }, { limit: { reserve: () => () => {} } });
   return { issuer, keys, pinned, url, server, pay, agent, calls, logs, setNow: (t) => (now = t), facilitator };
 }
 
@@ -663,7 +664,7 @@ async function world({ status = { v: null }, settlerWrap, issuerOpts = {}, final
   const url = `http://127.0.0.1:${server.address().port}`;
   const agent = await generateKeyPairSigner();
   let payments = 0;
-  const pay = (req) => { payments++; return buildExactPayment(req, agent, { blockhash: "EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k", lastValidBlockHeight: 100n }); };
+  const pay = (req) => { payments++; return buildExactPayment(req, agent, { blockhash: "EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k", lastValidBlockHeight: 100n }, { limit: { reserve: () => () => {} } }); };
   const wallet = new CreditWallet(join(tmp(), "w.json"), "devnet", { now: () => clock.t, pinned });
   const buy = () => wallet.buy({ issuerUrl: url, bundle: 3, maxPrice: 50_000n, pay });
   return { issuer, keys, config, url, server, pay, wallet, buy, clock, status, chain, payments: () => payments, pinned };
@@ -985,4 +986,20 @@ test("OC-10 follow-up: concurrent buys on one wallet keep the carry cap and stor
     assert.equal(w.wallet.pendingPurchases(), 0);
     assert.equal(w.payments(), 3);
   } finally { w.server.close(); }
+});
+
+test("the watchtower's paid plans take these credits through the same verifier, once each", async () => {
+  const m = await market();
+  const dir = tmp();
+  try {
+    const wallet = new CreditWallet(join(dir, "w.json"), "devnet", { now: () => DEC, pinned: m.pinned });
+    await wallet.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 50_000n, pay: m.pay });
+    const verifier = new CreditVerifier("devnet", new MemorySpent(), () => DEC, m.pinned);
+    verifier.load(await (await fetch(m.url + KEY_LIST_PATH)).json());
+    const header = [wallet.take(), wallet.take()].join(",");
+    assert.equal(await spendCredits(verifier, header, 2), undefined);
+    assert.equal((await spendCredits(verifier, header, 2)).error, "credit_spent");
+  } finally {
+    m.server.close();
+  }
 });

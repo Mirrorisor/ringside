@@ -1,13 +1,20 @@
 // Agent access plan PR 1: the local kit's SDK, against a fake chain and a fake prover.
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync, mkdtempSync, chmodSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdtempSync, chmodSync, existsSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { AgentKit, SpendGuard } from "../dist/agent/kit.js";
-import { loadSecrets, kitKeys } from "../dist/agent/node.js";
-import { zkProgram, marketPda, accountPda, deriveKeys, newOpening, signInMessage } from "../dist/zk/index.js";
+import { loadSecrets, kitKeys, nodeProver, assertKitCluster, anchorChain } from "../dist/agent/node.js";
+import * as snarkjs from "snarkjs";
+import { generateKeyPairSigner } from "@solana/kit";
+import { buildExactPayment } from "../dist/credits/kit.js";
+import { PaidReads, DEVNET_READ_PRICE } from "../dist/indexer/agent-paid.js";
+import { HostedMcp } from "../dist/indexer/agent-mcp.js";
+import { DEVNET_USDC, X402_NETWORKS } from "../dist/facilitator.js";
+import { MAINNET_GENESIS_HASH, DEVNET_GENESIS_HASH } from "../dist/cluster.js";
+import { zkProgram, marketPda, accountPda, deriveKeys, newOpening, positionOpening, openMemo, commitment, signInMessage, terminateProver } from "../dist/zk/index.js";
 
 const Q = 1n << 64n;
 const idl = JSON.parse(readFileSync(new URL("../../target/idl/ringside_zk_perps.json", import.meta.url)));
@@ -34,14 +41,17 @@ function fakeChain(accounts = new Map()) {
     marketIdOf: async (m) => (m.equals(marketPda(programId, 1)) ? 1 : null),
     owned: async () => [...accounts].map(([k, account]) => ({ publicKey: new PublicKey(k), account })),
     send: async (ixs) => { sent.push(ixs); return `sig${sent.length}`; },
+    proofStatus: async () => ({ status: "match" }),
+    simulate: async () => ({ err: null }),
+    closeAccess: async () => ({ remaining: [], pre: [] }),
   };
 }
 const kit = (chain, o = {}) => new AgentKit({ cluster: "devnet", program, chain, prover: { prove: async () => proof }, owner, keys, keyKind: "wallet", guard, ...o });
 const q = { marketId: 1, side: "long", tierIndex: 0, leverage: 2, widthIndex: 0 };
 
-test("a plain wallet is refused on mainnet", () => {
-  assert.throws(() => kit(fakeChain(), { cluster: "mainnet" }), /devnet only/);
-  assert.doesNotThrow(() => kit(fakeChain(), { cluster: "mainnet", keyKind: "session" }));
+test("the kit is refused on mainnet with every kind of key", () => {
+  for (const keyKind of ["wallet", "session", "vault-trader"]) assert.throws(() => kit(fakeChain(), { cluster: "mainnet", keyKind }), /devnet only/, keyKind);
+  assert.doesNotThrow(() => kit(fakeChain(), { cluster: "localnet" }));
 });
 
 test("quote gives collateral and size and sends nothing", async () => {
@@ -134,4 +144,199 @@ test("the secrets file must be outside the work folder and mode 600; keys match 
   const sig = sign(null, Buffer.from(signInMessage(programId, "devnet")), createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" }));
   const a = await kitKeys(kp, programId, "devnet"), b = await deriveKeys(new Uint8Array(sig));
   assert.equal(a.masterSecret, b.masterSecret);
+});
+
+// ---- what main changed since the kit was written ----------------------------------------------------------------------------------
+
+const noProver = { prove: async () => assert.fail("nothing is to be proved") };
+
+test("an open sends the memo whose nonce its commitment was made with, and never the same one twice", async () => {
+  const c = fakeChain(); const k = kit(c);
+  const sent = [];
+  for (let i = 0; i < 2; i++) {
+    const r = await k.open(q);
+    const { data } = program.coder.instruction.decode(Buffer.from(c.sent[i].at(-1).data));
+    const account = new PublicKey(r.account), memo = Uint8Array.from(data.memo);
+    const plain = openMemo(keys.memoKey, account, memo);
+    const { posSecret, salt } = await positionOpening(keys, account, memo);
+    assert.equal(Buffer.from(data.commitment).toString("hex"), (await commitment(posSecret, plain.side, plain.N, salt)).toString(16).padStart(64, "0"));
+    sent.push([Buffer.from(memo.subarray(0, 24)).toString("hex"), salt]);
+  }
+  assert.notEqual(sent[0][0], sent[1][0]);
+  assert.notEqual(sent[0][1], sent[1][1]);
+});
+
+test("nothing is opened against a program whose proofs do not match, or cannot be read", async () => {
+  for (const status of ["mismatch", "unreadable"]) {
+    const c = { ...fakeChain(), proofStatus: async () => ({ status, why: "other keys" }) };
+    await assert.rejects(kit(c, { prover: noProver }).open(q), /proofs/, status);
+    assert.equal(c.sent.length, 0);
+  }
+});
+
+const oldProofs = { proofVersion: 250, keysFingerprint: [1, 2, 3, 4, 5, 6, 7, 8] };
+const holding = async (status, extra = {}) => {
+  const [k, a] = await ourAccount(status);
+  return { k, a: { ...a, ...extra }, chain: (o = {}) => ({ ...fakeChain(new Map([[k, { ...a, ...extra }]])), ...o }) };
+};
+
+test("an outdated position is listed as such, and is refunded instead of proved", async () => {
+  for (const [status, call] of [[{ open: {} }, "refresh"], [{ open: {} }, "close"], [{ closed: {} }, "settle"]]) {
+    const h = await holding(status, oldProofs);
+    const c = h.chain();
+    const k = kit(c, { prover: noProver });
+    assert.equal((await k.positions())[0].outdated, true);
+    await assert.rejects(k[call](h.k), /refund/, call);
+    assert.equal(c.sent.length, 0);
+  }
+});
+
+test("refund asks, then returns an outdated position's collateral with refund_outdated; a current one is refused", async () => {
+  const h = await holding({ open: {} }, oldProofs);
+  const c = h.chain(); const asked = [];
+  await assert.rejects(kit(c, { confirm: async () => false }).refund(h.k), /did not confirm/);
+  assert.equal(c.sent.length, 0);
+  await kit(c, { prover: noProver, confirm: async (w) => { asked.push(w); return true; } }).refund(h.k);
+  assert.match(asked[0], /back/);
+  assert.equal(program.coder.instruction.decode(Buffer.from(c.sent[0].at(-1).data)).name, "refundOutdated");
+  const cur = await holding({ open: {} });
+  const c2 = cur.chain();
+  await assert.rejects(kit(c2).refund(cur.k), /not outdated|current/);
+  assert.equal(c2.sent.length, 0);
+});
+
+test("a close request carries the market's price accounts, and the crank in front where the chain port gives one", async () => {
+  const h = await holding({ open: {} });
+  const feed = Keypair.generate().publicKey, crank = Keypair.generate().publicKey;
+  const pre = { programId: crank, keys: [], data: Buffer.alloc(0) };
+  const c = h.chain({ closeAccess: async () => ({ remaining: [feed], pre: [pre] }) });
+  await kit(c).close(h.k);
+  assert.equal(c.sent[0][0], pre);
+  assert.ok(c.sent[0].at(-1).keys.some((m) => m.pubkey.equals(feed)));
+});
+
+test("an open is refused on a market run by another key than the one the kit trusts", async () => {
+  const authority = Keypair.generate().publicKey;
+  const c = fakeChain();
+  const mk = c.market;
+  c.market = async (id) => ({ ...(await mk(id)), raw: { ...rawMarket, authority: Keypair.generate().publicKey } });
+  await assert.rejects(kit(c, { prover: noProver, expectedAuthority: authority.toBase58() }).open(q), /authority|trust/i);
+  assert.equal(c.sent.length, 0);
+  c.market = async (id) => ({ ...(await mk(id)), raw: { ...rawMarket, authority } });
+  await kit(c, { expectedAuthority: authority.toBase58() }).open(q);
+  assert.equal(c.sent.length, 1);
+});
+
+// ---- one spending limit -------------------------------------------------------------------------------------------------------------
+
+const roomy = { maxCollateralPerOpen: 200_000_000n, maxOpensPerDay: 50, maxOpenCollateral: 10_000_000_000n };
+const ledger = () => join(mkdtempSync(join(tmpdir(), "spend-")), "spend-guard.json");
+
+test("an open counts collateral and fee against the day's USDC limit, and is refused before asking or proving when over it", async () => {
+  const c = fakeChain(); let asked = 0;
+  const k = kit(c, { guard: { ...roomy, maxUsdcPerDay: 150_000_000n }, confirm: async () => { asked++; return true; } });
+  await k.open(q); // 99 collateral + 1 fee
+  assert.equal(k.guard.spentToday(), 100_000_000n);
+  await assert.rejects(k.open(q), /daily spending limit/);
+  assert.equal(asked, 1);
+  assert.equal(c.sent.length, 1);
+});
+
+test("with no daily limit given, a day's spending stops at the open-at-once limit", () => {
+  const g = new SpendGuard(guard, () => 0);
+  g.reserve(300_000_000n);
+  assert.throws(() => g.reserve(1n), /daily spending limit/);
+});
+
+test("the day's spending survives a restart, ages out after 24 hours, and a damaged ledger counts as spent", () => {
+  const file = ledger(); let t = 1_000_000_000;
+  const make = () => new SpendGuard({ ...roomy, maxUsdcPerDay: 100n }, () => t, file);
+  const release = make().reserve(60n);
+  assert.throws(() => make().reserve(50n), /daily spending limit/);
+  release();
+  make().reserve(100n);
+  t += 86_400_001;
+  make().reserve(100n);
+  writeFileSync(file, "{not json");
+  assert.throws(() => make().reserve(1n), /daily spending limit/);
+  writeFileSync(file, JSON.stringify({ v: 1, opens: [], spends: [[t, "-500"]] }));
+  assert.throws(() => make().reserve(1n), /daily spending limit/);
+});
+
+// The hosted MCP's quote for a paid read, signed with the kit: one limit for opens, credits and paid reads.
+const wallet = await generateKeyPairSigner();
+const feePayer = (await generateKeyPairSigner()).address, treasury = (await generateKeyPairSigner()).address;
+const lifetime = { blockhash: "EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k", lastValidBlockHeight: 100n };
+const paidReads = () => new PaidReads({ cluster: "devnet", price: DEVNET_READ_PRICE, usdcMint: DEVNET_USDC, treasury, feePayer,
+  quoteSecret: "x".repeat(32), quoteTtlSeconds: 120, publicUrl: "https://api.example/" }, { settle: async (p, r) => ({ success: true, payer: "P", transaction: "S", network: r.network, amount: r.amount }) });
+
+test("a paid read over the hosted MCP spends the same day's limit as an open", async () => {
+  const k = kit(fakeChain(), { guard: { ...roomy, maxUsdcPerDay: 100_000_000n + DEVNET_READ_PRICE } });
+  const reads = paidReads();
+  const server = new HostedMcp({ markets: { markets: async () => [] }, programId: programId.toBase58(), cluster: "devnet", paidReads: reads });
+  const rpc = (meta) => server.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "markets", arguments: {}, ...(meta ? { _meta: meta } : {}) } }, { overLimit: true });
+  const quote = (await rpc()).result._meta["x402/payment-required"].accepts[0];
+  const paid = await rpc({ "x402/payment": await buildExactPayment(quote, wallet, lifetime, { limit: k.guard }) });
+  assert.ok(paid.result._meta["x402/payment-response"]);
+  assert.equal(k.guard.spentToday(), DEVNET_READ_PRICE);
+  await k.open(q);
+  const next = (await rpc()).result._meta["x402/payment-required"].accepts[0];
+  await assert.rejects(buildExactPayment(next, wallet, lifetime, { limit: k.guard }), /daily spending limit/);
+});
+
+test("the kit signs no payment without a limit, for mainnet, or in another token", async () => {
+  const g = new SpendGuard(roomy);
+  const req = paidReads().requirements();
+  await assert.rejects(buildExactPayment(req, wallet, lifetime), /limit/);
+  await assert.rejects(buildExactPayment({ ...req, network: X402_NETWORKS.mainnet }, wallet, lifetime, { limit: g }), /devnet/);
+  await assert.rejects(buildExactPayment({ ...req, asset: treasury }, wallet, lifetime, { limit: g }), /USDC/);
+  assert.equal(g.spentToday(), 0n);
+});
+
+test("the kit's process refuses a mainnet RPC, or one that is not what the secrets file says", async () => {
+  const is = (h) => async () => h;
+  await assert.rejects(assertKitCluster("devnet", is(MAINNET_GENESIS_HASH)), /devnet only/);
+  await assert.rejects(assertKitCluster("localnet", is(MAINNET_GENESIS_HASH)), /devnet only/);
+  await assert.rejects(assertKitCluster("mainnet", is(DEVNET_GENESIS_HASH)), /devnet only/);
+  await assert.rejects(assertKitCluster("devnet", is("SomeOtherGenesis")), /devnet/);
+  await assert.rejects(assertKitCluster("devnet", async () => { throw new Error("down"); }), /devnet/);
+  await assertKitCluster("devnet", is(DEVNET_GENESIS_HASH));
+  await assertKitCluster("localnet", is("SomeOtherGenesis"));
+});
+
+// ---- real proofs ----------------------------------------------------------------------------------------------------------------------
+
+const build = new URL("../../zk/build/", import.meta.url).pathname;
+const noKeys = !existsSync(`${build}open_final.zkey`) && "zk/build (DEV proving keys) not present";
+after(() => terminateProver());
+
+test("the kit's open, refresh and settle prove with the current circuit files and verify against the program's keys", { skip: noKeys }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "circuits-"));
+  for (const c of ["open", "refresh", "settle"]) { symlinkSync(`${build}${c}_js/${c}.wasm`, `${dir}/${c}.wasm`); symlinkSync(`${build}${c}_final.zkey`, `${dir}/${c}_final.zkey`); }
+  const real = nodeProver(dir);
+  const proved = [];
+  const prover = { prove: async (c, w) => {
+    const { proof: p, publicSignals } = await snarkjs.groth16.fullProve(w, `${dir}/${c}.wasm`, `${dir}/${c}_final.zkey`);
+    const vk = JSON.parse(readFileSync(new URL(`../../zk/spec/vkeys/${c}_vkey.json`, import.meta.url)));
+    assert.equal(await snarkjs.groth16.verify(vk, publicSignals, p), true, c);
+    const out = await real.prove(c, w);
+    assert.deepEqual(out.publicSignals, publicSignals);
+    proved.push(c);
+    return out;
+  } };
+  await kit(fakeChain(), { prover }).open(q);
+  const openPos = await holding({ open: {} });
+  await kit(openPos.chain(), { prover }).refresh(openPos.k);
+  const closed = await holding({ closed: {} });
+  await kit(closed.chain(), { prover }).settle(closed.k);
+  assert.deepEqual(proved, ["open", "refresh", "settle"]);
+});
+
+test("the real chain port signs and simulates nothing on a mainnet RPC, whatever was declared", async () => {
+  let touched = 0;
+  const connection = { getGenesisHash: async () => MAINNET_GENESIS_HASH, getLatestBlockhash: async () => { touched++; throw new Error("not reached"); } };
+  const port = anchorChain(connection, program, Keypair.generate());
+  await assert.rejects(port.send([]), /devnet only/);
+  await assert.rejects(port.simulate([]), /devnet only/);
+  assert.equal(touched, 0);
 });
