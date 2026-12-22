@@ -175,6 +175,15 @@ export async function claimOpenDevIx(caller: Address, mint: Address, creator: Ad
   };
 }
 
+/** The associated-token program's idempotent create: `payer` pays the rent, nothing happens if it exists. */
+export async function createAtaIdempotentIx(payer: Address, owner: Address, mint: Address): Promise<Instruction> {
+  return {
+    programAddress: ATA_PROGRAM,
+    accounts: [{ address: payer, role: AccountRole.WRITABLE_SIGNER }, w(await ata(owner, mint)), ro(owner), ro(mint), ro(SYSTEM_PROGRAM), ro(TOKEN_PROGRAM)],
+    data: Uint8Array.of(1),
+  };
+}
+
 // --- Keeper plan -----------------------------------------------------------------
 
 export interface OpeningWork {
@@ -211,21 +220,4 @@ export function batches<T extends { mint: Address }>(items: T[], n = CLAIMS_PER_
   const out: T[][] = [];
   for (let i = 0; i < sorted.length; i += n) out.push(sorted.slice(i, i + n));
   return out;
-}
-
-/**
- * Sends `group` as one transaction; if it fails, splits it in halves and tries again, down to single
- * instructions, so one bad claim (or a transaction too large) never holds the rest up. Returns the
- * items that failed alone.
- */
-export async function sendWithSplit<T>(group: T[], send: (items: T[]) => Promise<void>): Promise<T[]> {
-  if (group.length === 0) return [];
-  try {
-    await send(group);
-    return [];
-  } catch {
-    if (group.length === 1) return group;
-    const mid = Math.ceil(group.length / 2);
-    return [...(await sendWithSplit(group.slice(0, mid), send)), ...(await sendWithSplit(group.slice(mid), send))];
-  }
 }

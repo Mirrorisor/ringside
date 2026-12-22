@@ -8,7 +8,7 @@ import { getAddressDecoder, getAddressEncoder } from "@solana/kit";
 import {
   CURVE_SUPPLY, MAX_DEV_BUY_TOKENS, ONE_TOKEN, OPENING_CROSSED, OPENING_DEPOSIT_LEN, OPENING_LIMIT_STEPS, OPENING_NONE, OPENING_NO_LIMIT_STEP, OPENING_WINDOW,
   batches, claimAmounts, claimAmountsAt, crossBudget, crossMarginal, depositOpenLimitIx, limitGross, openingLimitBps, quoteCrossSteps, stepTotals, claimOpenDevIx, claimOpenIx, crossOpenIx, curveAddress, decodeOpening, decodeOpeningDeposit,
-  depositOpenIx, openingCapTokens, openingDepositAddress, openingWork, previewDeposit, quoteBuy, quoteCross, sendWithSplit,
+  depositOpenIx, openingCapTokens, openingDepositAddress, openingWork, previewDeposit, quoteBuy, quoteCross,
 } from "../dist/opening.js";
 
 const lines = readFileSync(new URL("./fixtures/opening-vectors.txt", import.meta.url), "utf8").split("\n").filter((l) => l && !l.startsWith("#"));
@@ -209,17 +209,9 @@ test("the keeper crosses due windows, waits on open ones and claims crossed batc
   assert.deepEqual(work.devClaims.map((x) => x.mint).sort(), [a, c].sort());
 });
 
-test("claims go a few to a transaction and a failed one splits down to the bad claim", async () => {
+test("claims go a few to a transaction", () => {
   const items = Array.from({ length: 13 }, (_, i) => ({ mint: addr(i % 2 ? 1 : 2), n: i }));
-  const groups = batches(items, 6);
-  assert.deepEqual(groups.map((g) => g.length), [6, 6, 1]);
-  const sent = [];
-  const failed = await sendWithSplit(groups[0], async (xs) => {
-    if (xs.some((x) => x.n === groups[0][3].n)) throw new Error("bad claim");
-    sent.push(...xs.map((x) => x.n));
-  });
-  assert.deepEqual(failed.map((x) => x.n), [groups[0][3].n]);
-  assert.equal(sent.length, 5);
+  assert.deepEqual(batches(items, 6).map((g) => g.length), [6, 6, 1]);
 });
 
 test("with no windowed curve the keeper has nothing to send", () => {
