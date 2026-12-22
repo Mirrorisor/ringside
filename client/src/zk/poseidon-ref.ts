@@ -1,5 +1,6 @@
 // The reference Poseidon permutation (x^5, R_F = 8 split 4 + 4, full MDS each round) and circomlib's sponge
-// convention (state = [0, inputs...], output state[0]). Mirrors zk/spec/poseidon-ref.mjs; used on BLS12-381.
+// convention (state = [domain, inputs...], output state[0]; the domain tags are in domains.ts). Mirrors
+// zk/spec/poseidon-ref.mjs; used on BLS12-381.
 import { POSEIDON_BLS12381 } from "./poseidon-bls12381.js";
 
 interface Instance { RP: number; C: bigint[]; M: bigint[][] }
@@ -34,9 +35,10 @@ function permute(state: bigint[], params: Params): bigint[] {
   return s;
 }
 
-/** Poseidon over the BLS12-381 scalar field, 1 to 4 inputs, each already below the field order. */
-export function poseidonBls12381(inputs: bigint[]): bigint {
+/** Poseidon over the BLS12-381 scalar field, 1 to 4 inputs. The domain tag and the inputs are already below the field order. */
+export function poseidonBls12381(domain: bigint, inputs: bigint[]): bigint {
   const params = blsParams();
+  if (domain < 0n || domain >= params.p) throw new Error("poseidon: domain is not a field element");
   for (const x of inputs) if (x < 0n || x >= params.p) throw new Error("poseidon: input is not a field element");
-  return permute([0n, ...inputs], params)[0];
+  return permute([domain, ...inputs], params)[0];
 }

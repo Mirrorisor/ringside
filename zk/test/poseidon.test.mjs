@@ -6,7 +6,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildPoseidon } from 'circomlibjs';
 import { CURVES } from '../spec/curve.mjs';
-import { grainParams, roundNumbers, roundUpToMultiple, minpolyCondition, charPoly, isIrreducible } from '../spec/poseidon-grain.mjs';
+import { grainParams, roundNumbers, roundUpToMultiple, minpolyCondition, charPoly, isIrreducible, krylovRank, noShortSubspaceTrails } from '../spec/poseidon-grain.mjs';
+import { DOMAINS, domainValue } from '../spec/domains.mjs';
+import { poseidon } from '../spec/poseidon.mjs';
 import { loadParams, permute, hash } from '../spec/poseidon-ref.mjs';
 import { buildParams, OUTPUTS, WIDTHS } from '../scripts/make-poseidon.mjs';
 import { load } from './helpers/tester.mjs';
@@ -81,6 +83,29 @@ describe('parameter generator', () => {
   });
 });
 
+describe('MDS subspace trails', () => {
+  // With one S-box per partial round, a subspace passes it only if it contains e0 or has first coordinate zero.
+  // If e0 generates the whole space under M^r and under its transpose, no proper subspace of either kind is
+  // invariant under M^r. Checked for r = 1..4t.
+  test('every committed matrix has no subspace trail of period up to 4t', () => {
+    const p = CURVES.bls12381.r;
+    for (const t of WIDTHS) assert.equal(noShortSubspaceTrails(BLS.instances[t].M, p), true, `t=${t}`);
+  });
+
+  test('planted weak matrices are caught', () => {
+    const p = CURVES.bls12381.r;
+    // e1 is an invariant line with x0 = 0.
+    const inactive = [[1n, 0n, 1n], [1n, 2n, 1n], [1n, 0n, 3n]];
+    // e0 is an invariant line, so the S-box subspace maps to itself.
+    const absorbing = [[2n, 1n, 1n], [0n, 1n, 1n], [0n, 1n, 3n]];
+    // a swap of e1 and e2 is harmless for M but M^2 is the identity.
+    const periodic = [[0n, 1n, 0n], [1n, 0n, 0n], [0n, 0n, 1n]];
+    for (const M of [inactive, absorbing, periodic]) assert.equal(noShortSubspaceTrails(M, p), false);
+    assert.equal(krylovRank([[2n, 0n], [0n, 3n]], [1n, 1n], p), 2);
+    assert.equal(krylovRank([[2n, 0n], [0n, 3n]], [1n, 0n], p), 1);
+  });
+});
+
 describe('JS spec', () => {
   test('with circomlib parameters it equals circomlib Poseidon (1 to 4 inputs)', async () => {
     const circomlib = await buildPoseidon();
@@ -88,13 +113,13 @@ describe('JS spec', () => {
     for (const t of WIDTHS) bn.instances[t] = { RP: BN_RP[t], ...grainParams({ p: CURVES.bn254.r, t, RF: 8, RP: BN_RP[t] }) };
     for (let n = 1; n <= 4; n++) {
       const inputs = Array.from({ length: n }, (_, i) => 1234567n * BigInt(i + 3) ** 40n % CURVES.bn254.r);
-      assert.equal(hash(inputs, bn), circomlib.F.toObject(circomlib(inputs)), `${n} inputs`);
+      assert.equal(hash(inputs, bn, 0n), circomlib.F.toObject(circomlib(inputs)), `${n} inputs`);
     }
   });
 
   test('rejects inputs outside the field', () => {
-    assert.throws(() => hash([CURVES.bls12381.r], BLS), /not a field element/);
-    assert.throws(() => hash([-1n], BLS), /not a field element/);
+    assert.throws(() => hash([CURVES.bls12381.r], BLS, 0n), /not a field element/);
+    assert.throws(() => hash([-1n], BLS, 0n), /not a field element/);
   });
 });
 
@@ -113,7 +138,7 @@ describe('circom template', () => {
         const inputs = inputsFor(n, CURVES.bls12381.r, seed);
         const w = await c.calculateWitness({ inputs }, true);
         await c.checkConstraints(w);
-        assert.equal(w[1], hash(inputs, BLS));
+        assert.equal(w[1], hash(inputs, BLS, 0n));
       }
       assert.equal(c.constraints.length, 3 * (8 * (n + 1) + BLS.instances[n + 1].RP));
     });
@@ -124,7 +149,7 @@ describe('circom template', () => {
     const { renderCircom } = await import('../scripts/make-poseidon.mjs');
     const consts = renderCircom({ ...bn, instances: Object.fromEntries(WIDTHS.map((t) => [t, t === 5 ? bn.instances[5] : { RP: BN_RP[t], ...grainParams({ p: CURVES.bn254.r, t, RF: 8, RP: BN_RP[t] }) }])) });
     fs.writeFileSync(path.join(tmp, 'consts.circom'), consts);
-    fs.writeFileSync(path.join(tmp, 'main.circom'), `pragma circom 2.1.0;\ninclude "../../../circuits/lib/poseidon_ref.circom";\ninclude "consts.circom";\ncomponent main = PoseidonRef(4);\n`);
+    fs.writeFileSync(path.join(tmp, 'main.circom'), `pragma circom 2.1.0;\ninclude "../../../circuits/lib/poseidon_ref.circom";\ninclude "consts.circom";\ncomponent main = PoseidonRef(4, 0);\n`);
     const c = await load(path.join(tmp, 'main.circom'), { prime: 'bn128' });
     const circomlib = await buildPoseidon();
     const inputs = inputsFor(4, CURVES.bn254.r, 5);
@@ -134,11 +159,65 @@ describe('circom template', () => {
   });
 });
 
-// Vectors shared with the client test (client/test/zk-poseidon.test.mjs reads this list through hash()).
-export const SHARED_INPUTS = [[1n], [1n, 2n], [1n, 2n, 3n], [1n, 2n, 3n, 4n], [CURVES.bls12381.r - 1n, 0n, 7n, 2n ** 200n]];
+// Vectors shared with the client test (client/test/zk-curve.test.mjs). Untagged rows keep the reference values;
+// tagged rows cover every registry name at 1 to 4 inputs, the same inputs under two tags, and the known answers.
+const R = CURVES.bls12381.r;
+export const SHARED_INPUTS = [[1n], [1n, 2n], [1n, 2n, 3n], [1n, 2n, 3n, 4n], [R - 1n, 0n, 7n, 2n ** 200n]];
+const EDGES = [[R - 1n], [0n, 1n], [0n, 1n, R - 1n], [R - 1n, 0n, 1n, R - 1n]];
+const COMMIT = 'ringside/zk/commit/v1';
+const POSSECRET = 'ringside/zk/possecret/v1';
+function vectorRows() {
+  const row = (name, inputs) => {
+    const tag = name ? domainValue(name) : 0n;
+    return {
+      ...(name ? { name } : {}), domain: name ? '0x' + tag.toString(16) : '0',
+      inputs: inputs.map((x) => '0x' + x.toString(16)), out: '0x' + hash(inputs, BLS, tag).toString(16),
+    };
+  };
+  return [
+    ...SHARED_INPUTS.map((inputs) => row(null, inputs)),
+    row(null, [1n, 0n, 3n, 4n]),
+    ...DOMAINS.flatMap((d) => EDGES.map((inputs) => row(d.name, inputs))),
+    row(POSSECRET, [1n, 2n, 3n]),
+    row(COMMIT, [1n, 0n, 3n, 4n]),
+    row(POSSECRET, [1n, 0n, 3n, 4n]),
+  ];
+}
+const vectorsFile = path.join(root, 'spec/poseidon-bls12381-vectors.json');
+
 test('shared vectors file is up to date', () => {
-  const want = SHARED_INPUTS.map((inputs) => ({ inputs: inputs.map((x) => '0x' + x.toString(16)), out: '0x' + hash(inputs, BLS).toString(16) }));
-  const file = path.join(root, 'spec/poseidon-bls12381-vectors.json');
-  if (process.env.WRITE_VECTORS) fs.writeFileSync(file, JSON.stringify(want, null, 1) + '\n');
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), want);
+  const want = vectorRows();
+  if (process.env.WRITE_VECTORS) fs.writeFileSync(vectorsFile, JSON.stringify(want, null, 1) + '\n');
+  assert.deepEqual(JSON.parse(fs.readFileSync(vectorsFile, 'utf8')), want);
+});
+
+// Computed apart from the repository's code.
+test('known answers', () => {
+  assert.equal(poseidon(POSSECRET, [1n, 2n, 3n]), 0x1d25f87e12c75a136f4cc86d61e4cce1f9b3450520e85b9d90ce918712c8de07n);
+  assert.equal(poseidon(COMMIT, [1n, 0n, 3n, 4n]), 0x153e01ac3c8ebf08660b9bd9572e94ba1141aaffdd0240a714ba60265960a48bn);
+  assert.equal(hash([1n, 0n, 3n, 4n], BLS, 0n), 0x3cf3fd2abb37adefeaa929f5097a48752338db0a9c508a261c67f799d9c8555fn);
+});
+
+describe('tagged vectors in circom', () => {
+  const tmp = fs.mkdtempSync(path.join(root, 'test/circuits/tmp-domains-'));
+  after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const fnName = (name) => `DOMAIN_${name.split('/')[2].toUpperCase()}()`;
+
+  for (const name of [COMMIT, POSSECRET, 'ringside/zk/nullifier/v1']) {
+    for (let n = 1; n <= 4; n++) {
+      test(`${name}, ${n} input(s): circom equals the shared vectors`, async () => {
+        const file = path.join(tmp, `${name.split('/')[2]}${n}.circom`);
+        fs.writeFileSync(file, `pragma circom 2.1.0;\ninclude "../../../circuits/lib/poseidon_ref.circom";\ninclude "../../../circuits/lib/poseidon_constants_bls12381.circom";\ninclude "../../../circuits/lib/domains.circom";\ncomponent main = PoseidonRef(${n}, ${fnName(name)});\n`);
+        const c = await load(file, { prime: 'bls12381' });
+        const rows = vectorRows().filter((v) => v.name === name && v.inputs.length === n);
+        assert.ok(rows.length > 0);
+        for (const v of rows) {
+          const w = await c.calculateWitness({ inputs: v.inputs.map(BigInt) }, true);
+          await c.checkConstraints(w);
+          assert.equal(w[1], BigInt(v.out));
+        }
+        assert.equal(c.constraints.length, 3 * (8 * (n + 1) + BLS.instances[n + 1].RP), 'the tag costs no constraints');
+      });
+    }
+  }
 });

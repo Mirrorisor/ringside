@@ -1,6 +1,7 @@
 // Poseidon as defined by its authors' reference (hadeshash poseidonperm_x5_*), x^5 S-boxes, R_F = 8 full rounds
 // split 4 + 4 around the partial rounds, a Cauchy MDS matrix, and circomlib's sponge convention: state =
-// [0, inputs...], output state[0]. With circomlib's BN254 parameters this equals circomlib's Poseidon; with the
+// [domain, inputs...], output state[0], where the domain tag fills the capacity element (spec/domains.mjs). With
+// domain 0 and circomlib's BN254 parameters this equals circomlib's Poseidon; with the
 // BLS12-381 parameters in poseidon-bls12381.json it is the Poseidon used on BLS12-381 (scripts/make-poseidon.mjs).
 
 const toBig = (x) => (typeof x === 'bigint' ? x : BigInt(x));
@@ -35,11 +36,12 @@ export function permute(state, params) {
   return s;
 }
 
-/** Poseidon hash of 1..(maxT - 1) field elements: permute([0, ...inputs])[0]. Inputs must already be < p. */
-export function hash(inputs, params) {
+/** Poseidon hash of 1..(maxT - 1) field elements: permute([domain, ...inputs])[0]. All must already be < p. */
+export function hash(inputs, params, domain) {
+  if (typeof domain !== 'bigint' || domain < 0n || domain >= params.p) throw new Error('poseidon: domain must be a field element (bigint)');
   for (const x of inputs) {
     const v = toBig(x);
     if (v < 0n || v >= params.p) throw new Error('poseidon: input is not a field element');
   }
-  return permute([0n, ...inputs.map(toBig)], params)[0];
+  return permute([domain, ...inputs.map(toBig)], params)[0];
 }

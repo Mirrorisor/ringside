@@ -12,7 +12,8 @@ let poseidonP: ReturnType<typeof buildPoseidon> | null = null;
  * BLS12-381: the reference parameters in poseidon-bls12381.ts, as zk/spec/poseidon.mjs and the circuits use.
  */
 export async function poseidon(inputs: bigint[]): Promise<bigint> {
-  if (ZK_CURVE.name === "bls12381") return poseidonBls12381(inputs);
+  // Untagged, so not yet what the circuits compute: each caller still has to name its domain (domains.ts).
+  if (ZK_CURVE.name === "bls12381") return poseidonBls12381(0n, inputs);
   poseidonP ??= buildPoseidon();
   const p = await poseidonP;
   return p.F.toObject(p(inputs));

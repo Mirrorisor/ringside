@@ -38,7 +38,8 @@ shielded note.
 
 ### The position commitment (CIR-4)
 
-The commitment is `Poseidon(posSecret, side, N, salt)` (`circuits/lib/common.circom`). The client derives
+The commitment is `Poseidon(posSecret, side, N, salt)` in the domain `ringside/zk/commit/v1`
+(`circuits/lib/common.circom`; see Poseidon domains below). The client derives
 `posSecret = Poseidon(masterSecret, accountHi, accountLo)` and `salt = Poseidon(posSecret, 1)`
 (`positionSecrets` in `client/src/zk/keys.ts`), so the salt adds no randomness beyond `posSecret`, and the commitment's
 hiding rests on `posSecret` alone. `N` comes from a small set (the collateral is public and leverage is in tenths), so
@@ -54,8 +55,9 @@ value the commitment's hiding depends on, so it should be treated as exposed to 
 
 ### The client's open check and the circuit's domain (CIR-3)
 
-`openOk` and `openLeverageCap` in `client/src/zk/math.ts`, and `openOk` in `spec/math.mjs`, apply the open circuit's size
-and health inequalities, but not its domain checks: `side` in {0, 1}; `1 <= N < 2^48`; `C < 2^48`;
+`openOk` in `spec/math.mjs` applies the open circuit's domain checks as well as its size and health inequalities, and
+returns false outside them (`test/spec.test.mjs` compares it with the circuit on both sides of each limit). `openOk` and
+`openLeverageCap` in `client/src/zk/math.ts` apply the inequalities, but not the domain checks: `side` in {0, 1}; `1 <= N < 2^48`; `C < 2^48`;
 `maxNotional < 2^48`; `maxLev < 2^7` and at most 100; `1 <= E, m < 2^96`; `Fmax < 2^80`; `maintBps < 2^14`
 (`circuits/open.circom`, `HealthAt` in `circuits/lib/common.circom`). They also treat any side other than 0 as short.
 Inside the domain the client and the circuit agree. Outside it the client can accept an open that the circuit cannot
@@ -115,6 +117,26 @@ syscalls (SIMD-0388) in `programs/ringside_zk_perps/src/verify_bls.rs`; `verify.
 `BlsVerifyingKey` constants with uncompressed points. SIMD-0388 must be active on the cluster before this program
 is deployed there: `solana feature status b1sgUiJ3qu7hYm3tNDyyqZNQd6gLGJmJppnLNa93PCQ -u devnet`.
 
+### Poseidon domains
+
+Every production hash is tagged by purpose, so that a value made for one use is never a valid value for another. The
+tag fills the capacity element: the state is `[domain, inputs...]` and the output is `state[0]`. The tag is the purpose's
+ASCII name read as a big-endian integer. The parameters and the constraint counts are the same as without a tag.
+
+`spec/domains.json` is the registry:
+
+| Name | Inputs | Status |
+|---|---|---|
+| `ringside/zk/possecret/v1` | 3 | used |
+| `ringside/zk/commit/v1` | 4 | used |
+| `ringside/zk/nullifier/v1` | 2 | reserved |
+
+A name stands for one purpose and one number of inputs, for ever; a changed meaning gets a new name (`/v2`). Names are
+unique, printable ASCII, 1 to 31 bytes, and start with `ringside/zk/`. Tag 0 is only for the published reference vectors
+and the verifier test sample. Adding a name changes no existing hash. `node scripts/make-poseidon.mjs` writes the tags to
+`circuits/lib/domains.circom` and `client/src/zk/domains.ts`; `test/domains.test.mjs` checks these rules and that every
+hash in the circuits takes a registry constant.
+
 ### Poseidon on BLS12-381
 
 circomlib's Poseidon only has BN254 constants, so on BLS12-381 the circuits use `circuits/lib/poseidon_ref.circom`
@@ -125,13 +147,17 @@ circomlib's optimised ~240 on BN254) with `circuits/lib/poseidon_constants_bls12
 `spec/poseidon-grain.mjs`, a port of the reference parameter scripts (Grain LFSR constants, Cauchy MDS matrix,
 round numbers): x^5, R_F = 8, R_P = 56, 57, 56, 60 for 1 to 4 inputs. `test/poseidon.test.mjs` checks that the
 port reproduces circomlib's BN254 constants exactly, that the BLS12-381 parameters give the authors' published
-test vectors (poseidonperm_x5_255_3 and _5), that the circom template equals the JS spec on both curves, and that
-the generated files and `spec/poseidon-bls12381-vectors.json` (shared with the client tests) are current.
+test vectors (poseidonperm_x5_255_3 and _5), that the circom template equals the JS spec on both curves (tagged and
+untagged), and that the generated files and `spec/poseidon-bls12381-vectors.json` (shared with the client tests) are
+current.
 
 For the auditor: the reference script's quick MDS check (the minimal polynomial of M^i is irreducible for
 i = 1..2t) holds for the 3-input width only; for 1, 2 and 4 inputs the reference falls back to its algorithms 1-3
-(invariant subspace trails), which are not ported here. The matrices are the reference script's own (they give
-its test vectors), but an outside review of these parameters is still wanted before mainnet.
+(invariant subspace trails), which are not ported here. `test/poseidon.test.mjs` instead checks a sufficient condition
+for all four widths: e0 generates the whole space under M^r and under its transpose for r = 1..4t, so no proper
+subspace passes the single S-box and returns to itself within that many rounds. A new width must pass it too. The
+matrices are the reference script's own (they give its test vectors), but an outside review of these parameters is
+still wanted before mainnet.
 
 ## Regenerating keys and fixtures
 

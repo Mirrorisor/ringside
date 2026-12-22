@@ -1,11 +1,13 @@
 // Poseidon, written the way its authors' reference describes it: x^5 S-boxes, 4 full rounds, R_P partial
-// rounds, 4 full rounds, the full MDS matrix in every round, state = [0, inputs...], out = state[0].
+// rounds, 4 full rounds, the full MDS matrix in every round, state = [domain, inputs...], out = state[0].
+// `domain` fills the capacity element and separates one use of the hash from another: production uses take a
+// DOMAIN_*() constant from domains.circom; 0 is for the reference vectors and the verifier test sample.
 // The constants come from functions POSEIDON_REF_RP(t), POSEIDON_REF_C(t), POSEIDON_REF_M(t), which the
 // including file provides (poseidon_constants_bls12381.circom for Ringside). Not circomlib's optimised form,
 // so it costs 3 constraints per S-box: 3 * (8t + R_P) in all, 300 for 4 inputs.
 pragma circom 2.0.0;
 
-template PoseidonRef(nInputs) {
+template PoseidonRef(nInputs, domain) {
     signal input inputs[nInputs];
     signal output out;
 
@@ -21,7 +23,7 @@ template PoseidonRef(nInputs) {
     signal x5[nS];
 
     var state[t];
-    state[0] = 0;
+    state[0] = domain;
     for (var i = 0; i < nInputs; i++) state[i + 1] = inputs[i];
 
     var k = 0;
