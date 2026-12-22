@@ -10,6 +10,7 @@
  * SOL/USD: the sponsored Pyth feed account on the same RPC (parsed like the program's `pyth::read_sol_usd`), then Hermes when a
  * key is configured (PYTH_API_KEY, as client/src/pyth.ts), then the configured fallback (PAPER_SOL_USD). It only sizes OI caps.
  */
+import { OPENING_CROSSED, OPENING_WINDOW, decodeOpening } from "../opening.js";
 import { orderMints, WSOL_MINT, decodeCurve, launchPoolAddress, canonicalPoolAddress, poolAccounts, LAUNCH_PROGRAM, NETWORK } from "../graduation.js";
 import { poolFeeTotal, poolTwapObs, POOL_TWAP_SECONDS, netOfFees } from "../perps/pool.js";
 import { TWAP_WINDOW_SLOTS, SOL_PRICE_MAX_AGE } from "../perps/math.js";
@@ -28,6 +29,8 @@ export function b58(b: Uint8Array): string {
 export interface TokenQuote {
   mint: string; curve: string; creator: string; name: string; symbol: string;
   createdSlot: bigint; createdTs: bigint;
+  /** Set for a launch with an opening window (absent: it trades from its creation). */
+  opening?: CurveOpening;
   /** The curve sold out (Tier 0 markets then only reduce). */ complete: boolean;
   /** The curve migrated to a Raydium pool (the market is Tier 1). */ migrated: boolean;
   virtualSol: bigint; virtualTokens: bigint;
@@ -91,7 +94,10 @@ export interface CurveFull {
   complete: boolean; migrated: boolean; createdSlot: bigint; createdTs: bigint;
   priceCumulative: bigint; lastPriceQ64: bigint; lastSlot: bigint;
   observations: { slot: bigint; cumulative: bigint }[]; obsCount: number;
+  opening?: CurveOpening;
 }
+/** A launch with an opening window: whether its batch has crossed, and if so when and for how many tokens. */
+export type CurveOpening = { crossed: false } | { crossed: true; openedSlot: bigint; batchTokensOut: bigint };
 /** Curve account layout (graduation.ts `decodeCurve` documents it): the fields the TWAP needs, which `decodeCurve` skips. */
 export function decodeCurveFull(key: string, d: Uint8Array): CurveFull {
   const base = decodeCurve(key as never, d);
@@ -106,7 +112,11 @@ export function decodeCurveFull(key: string, d: Uint8Array): CurveFull {
   const obsAt = o + 58;
   const observations = Array.from({ length: OBSERVATIONS }, (_, i) => ({ slot: v.getBigUint64(obsAt + i * 24, true), cumulative: u128(v, obsAt + i * 24 + 8) }));
   const obsCount = d[obsAt + OBSERVATIONS * 24 + 1];
+  const o2 = decodeOpening(key as never, d);
+  const opening: CurveOpening | undefined = o2.openingStatus === OPENING_CROSSED ? { crossed: true, openedSlot: o2.openedSlot, batchTokensOut: o2.batchTokensOut }
+    : o2.openingStatus === OPENING_WINDOW ? { crossed: false } : undefined;
   return {
+    ...(opening ? { opening } : {}),
     mint: base.mint, creator, name: strs[0], symbol: strs[1], virtualSol: base.virtualSol, virtualTokens: base.virtualTokens, realSol: base.realSol,
     complete: base.complete, migrated: base.migrated, createdSlot, createdTs: base.createdTs, priceCumulative, lastPriceQ64, lastSlot, observations, obsCount,
   };
@@ -129,6 +139,17 @@ export function curveTwapQ64(c: CurveFull, now: bigint, window: bigint = TWAP_WI
 /** `ringside_launch::initial_price_q64`: the curve's launch price (30 virtual SOL on mainnet, 0.5 on devnet). */
 export const initialPriceQ64 = (network: "mainnet" | "devnet" = NETWORK): bigint =>
   ((network === "mainnet" ? 30_000_000_000n : 500_000_000n) << 64n) / (1_073_000_000n * 1_000_000n);
+
+/**
+ * `ringside_launch::Curve::cross_price_q64`: the curve's price right after a cross that bought
+ * `batchTokensOut` (the launch price if it bought nothing).
+ */
+export function crossPriceQ64(batchTokensOut: bigint, network: "mainnet" | "devnet" = NETWORK): bigint {
+  if (batchTokensOut === 0n) return initialPriceQ64(network);
+  const vs = network === "mainnet" ? 30_000_000_000n : 500_000_000n, vt = 1_073_000_000n * 1_000_000n;
+  const y = vt - batchTokensOut, x = (vs * vt + y - 1n) / y;
+  return (x << 64n) / y;
+}
 
 /** `price_view` for a market on its curve (Tier 0). */
 export const curveView = (c: CurveFull, slot: bigint): PriceView => ({ twap: curveTwapQ64(c, slot), spot: c.lastPriceQ64, solReserve: c.virtualSol, warming: false });
@@ -304,7 +325,7 @@ export class RpcPriceSource implements PriceSource {
 
   private toQuote(c: CurveFull, key: string, view: PriceView, slot: bigint): TokenQuote {
     return {
-      mint: c.mint, curve: key, creator: c.creator, name: c.name, symbol: c.symbol, createdSlot: c.createdSlot, createdTs: c.createdTs,
+      mint: c.mint, curve: key, creator: c.creator, name: c.name, symbol: c.symbol, createdSlot: c.createdSlot, createdTs: c.createdTs, ...(c.opening ? { opening: c.opening } : {}),
       complete: c.complete, migrated: c.migrated, virtualSol: c.virtualSol, virtualTokens: c.virtualTokens, view, curveTwapQ64: curveTwapQ64(c, slot),
     };
   }

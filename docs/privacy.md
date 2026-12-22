@@ -60,3 +60,22 @@ Nobody is public or copyable until they opt in again. Existing follows are kept 
 - The leaderboard shows trade counts, PnL and ROI per pseudonym. Someone who knows your results can still recognise your row.
 - Wallets that trade very little may be recognisable from timing, even with the delay. A small market or board gives less cover.
 - On-chain positions, orders and events are public (README, privacy section). A real private-perps design is out of scope here.
+
+## What the server keeps about sign-ins (OC-14)
+
+The social service keeps a little network information with sign-ins, for rate limits and invite anti-abuse:
+
+- **Invite anti-abuse.** On every sign-in the growth module stores, per wallet, the network prefix of the first and the latest sign-in: the IPv4 /24 or the IPv6 /48 (`ipPrefix`, `growth_signins` in `client/src/growth/referrals.ts`). It stores an HMAC-SHA256 of the prefix, never the address itself. A referral is counted only if the referred wallet's first prefix differs from the referrer's latest one.
+- **Sign-in nonces.** Each nonce row keeps the wallet and an HMAC-SHA256 of the requesting client address (IPv4 address, or IPv6 /64), so a nonce can only be used from the same address (`SOCIAL_NONCE_BIND_IP`, on by default). Used and expired nonce rows are deleted.
+
+Both HMACs are keyed with the service's `SESSION_SECRET`, which does not change on a schedule. The prefix hashes are cleared 30 days after the sign-in they belong to (`RETENTION_SEC`), by a purge that runs at most once an hour while sign-ins happen. A prefix is a small space, so whoever holds the database and `SESSION_SECRET` can match a stored hash back to its prefix by trying prefixes. The database is part of the nightly backup (`deploy/backup.sh`).
+
+## What third parties see (OC-15)
+
+Some requests leave Ringside's own servers:
+
+- **Screening.** When `SCREENING_URL` is set, the relayer sends the signer addresses of each sponsored transaction it has not screened in the last hour to that screening service (`httpScreen` in `client/src/relayer.ts`, `SCREENING_KEY` sent as a bearer token). The service learns which addresses ask for sponsorship, and when.
+- **The ZK pilot page.** The browser calls the RPC named by `VITE_ZK_RPC` directly, so that RPC provider sees the visitor's IP address together with the accounts and transactions the page reads and sends.
+- **Rings.** `client/src/rings.ts` calls the Helius RPC, with the API key in the URL, and the Photon indexer and prover (or the Helius `/v1/spr` gateway). Those services see the caller's IP address together with the shielded requests. Rings funding is linkable today and disabled as a private path (README, Privacy).
+
+Sending RPC traffic through Ringside's own endpoint, and screening in batches rather than per request, would narrow what these services can link.

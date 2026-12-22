@@ -1,0 +1,17 @@
+{
+  "madeBy": "setup-dev (development only)",
+  "circuits": {
+    "open": {
+      "r1cs": "028cc5b9bce81d3b3cf5135b8b97394b34441299adc100956c65d9bcdd2e274c",
+      "vkey": "19a932fde0142c5f451eec680712d3b01b3ab97145d4cb74e22521898aab6bfd"
+    },
+    "refresh": {
+      "r1cs": "d27750e745ee1cda8b1ddfabae096ac4122a679116358ad0cd7d4240a0b95c4c",
+      "vkey": "c839ec347f33a4b334dac5bd7debd5ba0205217fc0f645b02454dcb248298a75"
+    },
+    "settle": {
+      "r1cs": "18fbfc8f76c5463f654bbd56e60a6127bf6b6011a27c667514254b49b6e74a79",
+      "vkey": "e4a9dc7c4773c1609a3315024b5ab3b5b78c91fb88d152f71aca5bd276553413"
+    }
+  }
+}

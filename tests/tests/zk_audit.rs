@@ -55,8 +55,9 @@ fn rated_params() -> MarketParams {
 async fn rated_open(env: &mut Env) -> i64 {
     let t0 = ts(env).await;
     let ix = init_with(env, rated_params());
+    let ext = env.init_ext_ix();
     let a = env.authority.insecure_clone();
-    env.send(&[ix], &[&a]).await.unwrap();
+    env.send(&[ix, ext], &[&a]).await.unwrap();
     env.set_mark(TEST_MARK_Q64).await;
     let ix = env.deposit_ix(300_000 * USDC);
     env.send(&[ix], &[&a]).await.unwrap();
@@ -221,7 +222,7 @@ async fn m2b_mark_out_of_range_accepts_pending_close() {
 // =====================================================================================
 
 #[tokio::test]
-async fn m3_pending_open_expires_and_late_fill_costs_the_open_fee() {
+async fn m3_pending_open_expires_and_late_fill_cannot_open_at_a_later_mark() {
     let mut env = setup().await;
     env.ready().await;
     let f = open_fixture("open_long_ok");
@@ -234,9 +235,11 @@ async fn m3_pending_open_expires_and_late_fill_costs_the_open_fee() {
     env.at(s + 10, TEST_MARK_Q64 * 10_050 / 10_000).await;
     env.fill(1).await.unwrap();
     let a = env.account(1).await;
+    // OC-07: the fill price is the first mark after the request (2x, posted after the window), so the outcome was fixed before the owner
+    // looked: a refund, whoever calls and whenever. The refund carries the open fee, and no position opens at the later mark.
     assert_eq!(a.status, Status::Done, "SAFE: no position opened after the window");
-    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC - USDC, "collateral back, fee kept");
-    assert_eq!(env.market().await.insurance, USDC);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC, "the whole tier back: the outcome left no choice");
+    assert_eq!(env.market().await.insurance, 0);
 }
 
 // =====================================================================================
@@ -244,7 +247,7 @@ async fn m3_pending_open_expires_and_late_fill_costs_the_open_fee() {
 // =====================================================================================
 
 #[tokio::test]
-async fn doc_l1_known_limitation_position_back_in_range_inside_the_grace_is_still_forfeited() {
+async fn l1_position_back_in_range_inside_the_grace_is_no_longer_forfeited() {
     let mut env = setup().await;
     let since = env.open_and_out_of_range().await;
     let a = env.account(1).await;
@@ -256,8 +259,10 @@ async fn doc_l1_known_limitation_position_back_in_range_inside_the_grace_is_stil
     env.mark_oor(1).await.unwrap();
     assert_eq!(env.account(1).await.out_of_range_since, since, "clock not restarted");
     env.observe_until(since + 300, a.lo - 1).await;
+    // ZKP-05: the in-range marks are in the mark ring, so the forfeit resets the clock instead.
     env.forfeit(1).await.unwrap();
-    assert_eq!(env.account(1).await.status, Status::Forfeited, "documented: only ~160 of the 300 grace slots were out of range");
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.out_of_range_since), (Status::Open, 0), "SAFE: only ~160 of the 300 grace slots were out of range");
 }
 
 // =====================================================================================
@@ -293,7 +298,7 @@ async fn doc_l3_known_limitation_pending_close_is_stuck_without_a_fresh_price() 
     env.request_close(1, &o).await.unwrap();
     env.warp(1_000_000).await; // the price source died (no new mark)
     let e = env.fill_close(1).await.unwrap_err();
-    assert_eq!(custom_err(e), code(ZkError::StaleMark));
+    assert_eq!(custom_err(e), code(ZkError::PriceNotNewer));
     let e = env.forfeit(1).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::StaleMark), "forfeit needs a fresh price too");
     assert_eq!(env.account(1).await.status, Status::PendingClose, "documented: escrow frozen until a price returns");

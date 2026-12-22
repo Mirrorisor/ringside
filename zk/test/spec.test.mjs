@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { load } from './helpers/tester.mjs';
 import { pnlScaled, healthyAt, healthyOverRange, openOk, payout, commitment } from '../spec/math.mjs';
 import { splitKey, toBytes32BE } from '../spec/encode.mjs';
 
@@ -55,4 +56,45 @@ test('splitKey round-trips 32 bytes', () => {
   assert.equal(lo >> 128n, 0n);
   assert.deepEqual(toBytes32BE((hi << 128n) | lo), k);
   assert.equal(hi, BigInt('0x' + Buffer.from(k.slice(0, 16)).toString('hex')));
+});
+
+test('openOk refuses values outside the circuit domain, and agrees with the circuit on both sides of each limit', async () => {
+  const c = await load('../../circuits/open.circom');
+  const accepts = async (p) => {
+    const input = { ...p, ownerSecret: 1n, salt: 2n, accountHi: 1n, accountLo: 2n, ownerHi: 3n, ownerLo: 4n, seq: 5n, paramsVersion: 6n };
+    // A negative or fractional value has no commitment in the spec; the circuit is then given any one.
+    try { input.commitment = commitment(input); } catch { input.commitment = 0n; }
+    try { await c.checkConstraints(await c.calculateWitness(input, true)); return true; } catch { return false; }
+  };
+  const E = 1n << 32n;
+  const ok = { side: 0n, N: 1n, C: 1_000_000n, bandLo: E, bandHi: E, lo: E, hi: E, Fmax: 0n, maintBps: 500n, maxLev: 5n, maxNotional: 10n ** 9n };
+  const max = (bits) => (1n << bits) - 1n;
+  const top = { N: max(48n), C: max(48n), maxLev: 100n, maxNotional: max(48n) };
+  const prices = (v) => ({ bandLo: v, bandHi: v, lo: v, hi: v });
+  const inside = [
+    ok, { ...ok, side: 1n }, { ...ok, ...top }, { ...ok, ...prices(max(96n)) }, { ...ok, ...prices(1n) },
+    { ...ok, C: max(48n), Fmax: max(80n) }, { ...ok, maintBps: max(14n) }, { ...ok, maxLev: 100n }, { ...ok, maxNotional: max(48n) },
+  ];
+  const outside = [
+    { ...ok, side: 2n }, { ...ok, side: -1n },
+    { ...ok, ...top, N: 1n << 48n, maxNotional: 1n << 48n },
+    { ...ok, C: 1n << 48n },
+    ...['bandLo', 'bandHi', 'lo', 'hi'].flatMap((k) => [{ ...ok, ...prices(max(96n)), [k]: 1n << 96n }, { ...ok, [k]: 0n }]),
+    { ...ok, C: max(48n), Fmax: 1n << 80n }, { ...ok, Fmax: -1n },
+    { ...ok, maintBps: 1n << 14n }, { ...ok, maintBps: -1n },
+    { ...ok, maxLev: 101n }, { ...ok, maxNotional: 1n << 48n },
+  ];
+  for (const [want, cases] of [[true, inside], [false, outside]]) {
+    for (const p of cases) {
+      const show = JSON.stringify(p, (_, v) => (typeof v === 'bigint' ? v.toString() : v));
+      assert.equal(openOk(p), want, `openOk ${show}`);
+      assert.equal(await accepts(p), want, `circuit ${show}`);
+    }
+  }
+});
+
+test('openOk returns false, not an error, for a maxLev that is not a whole number', () => {
+  const p = { side: 0n, N: 1n, C: 100n, bandLo: 100n, bandHi: 100n, lo: 100n, hi: 100n, Fmax: 0n, maintBps: 100n, maxNotional: 10n ** 9n };
+  assert.equal(openOk({ ...p, maxLev: 2.5 }), false);
+  assert.equal(openOk({ ...p, maxLev: 5 }), true);
 });

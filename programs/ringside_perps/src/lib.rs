@@ -315,13 +315,35 @@ pub mod ringside_perps {
         Ok(())
     }
 
-    /// Fallback price push by the price authority (devnet; disabled on mainnet
-    /// by setting the authority to an unheld key).
+    /// Fallback price push by the price authority. CR-08: devnet builds only (as the ZK program's set_mark); a mainnet
+    /// SBF build does not contain this instruction, so the SOL price can only come from Pyth. Native (non-SBF) builds keep it
+    /// so the program-test suite, which runs the mainnet program ID without the devnet feature, can still set a price.
+    #[cfg(any(feature = "devnet", not(target_os = "solana")))]
     pub fn set_sol_price(ctx: Context<SetSolPrice>, price_e6: u64) -> Result<()> {
         require!(price_e6 > 0, PerpsError::BadPrice);
         let v = &mut ctx.accounts.vault;
         v.sol_usd_e6 = price_e6;
         v.sol_usd_ts = Clock::get()?.unix_timestamp;
+        Ok(())
+    }
+
+    /// CR-07: closes a flat position (size_usd == 0, no unclaimed settlement on it, no open order for it) and returns its
+    /// rent to whoever paid it (the recorded payer; the owner for a position created before the payer was recorded).
+    /// The owner or the recorded rent payer may sign. The position PDA can be created again by the next request_order.
+    pub fn close_position(ctx: Context<ClosePosition>) -> Result<()> {
+        let pos = &ctx.accounts.position;
+        require!(pos.size_usd == 0, PerpsError::PositionOpen);
+        require!(pos.collateral == 0, PerpsError::SettlementUnclaimed);
+        let recorded = position_rent_payer(&ctx.accounts.position.to_account_info().try_borrow_data()?);
+        let recipient = recorded.unwrap_or(pos.owner);
+        let signer = ctx.accounts.signer.key();
+        require!(signer == pos.owner || signer == recipient, PerpsError::NotPositionCloser);
+        require_keys_eq!(ctx.accounts.rent_payer.key(), recipient, PerpsError::WrongRentPayer);
+        let order = &ctx.accounts.order;
+        {
+            require!(order.lamports() == 0 || order.owner == &anchor_lang::system_program::ID, PerpsError::OrderPending);
+        }
+        emit!(PositionRentReclaimed { owner: pos.owner, market: pos.market, side: pos.side, rent_payer: recipient });
         Ok(())
     }
 
@@ -442,6 +464,10 @@ pub mod ringside_perps {
         let clock = Clock::get()?;
         let curve = &ctx.accounts.curve;
         require!(!curve.complete, PerpsError::CurveGraduated);
+        // A market made during the opening window would anchor at a launch price the
+        // cross is about to leave, and one made before selling opens would let a short
+        // stand in for a sell. It waits for the cross and the pause after it.
+        require!(!curve.sells_paused(clock.slot), PerpsError::OpeningNotCrossed);
         let reg = &mut ctx.accounts.registry;
         if reg.max_live_tier0 == 0 {
             reg.max_live_tier0 = DEFAULT_MAX_LIVE_TIER0;
@@ -460,15 +486,7 @@ pub mod ringside_perps {
         m.oi_cap_override = 0;
         m.funding_index = 0;
         m.last_funding_ts = clock.unix_timestamp;
-        // The curve's TWAP, not its instantaneous price: whoever calls first can't
-        // pump, create and sell back to park the band anchor far from fair value.
-        // A curve younger than one window has no real history (in its creation slot
-        // the "TWAP" is the live price): anchor at its launch price instead.
-        m.band_anchor_q64 = if clock.slot.saturating_sub(curve.created_slot) < TWAP_WINDOW_SLOTS {
-            ringside_launch::initial_price_q64()
-        } else {
-            curve.twap_q64(clock.slot, TWAP_WINDOW_SLOTS)
-        };
+        m.band_anchor_q64 = band_anchor_at_create(curve, clock.slot);
         m.band_anchor_slot = clock.slot;
         m.trader_net_pnl = 0;
         m.insurance = 0;
@@ -514,16 +532,30 @@ pub mod ringside_perps {
                 args.collateral,
             )?;
             ctx.accounts.vault.trader_collateral += args.collateral;
-        } else {
-            require!(ctx.accounts.position.size_usd > 0, PerpsError::NoPosition);
         }
 
-        let p = &mut ctx.accounts.position;
+        let mut position = load_or_create_position(
+            &ctx.accounts.position,
+            &ctx.accounts.payer,
+            &ctx.accounts.system_program,
+            &[SEED_POSITION, ctx.accounts.owner.key().as_ref(), ctx.accounts.market.key().as_ref(), &[args.side], &[ctx.bumps.position]],
+        )?;
+        if args.kind != ORDER_INCREASE {
+            require!(position.size_usd > 0, PerpsError::NoPosition);
+        }
+
+        let p = &mut position;
         if p.owner == Pubkey::default() {
             p.owner = ctx.accounts.owner.key();
             p.market = ctx.accounts.market.key();
             p.side = args.side;
             p.bump = ctx.bumps.position;
+            // CR-07: record who paid the position's rent, in the bytes after the position.
+            // Only a position this call created has the tail; an existing one is never grown or written past its struct.
+            let info = ctx.accounts.position.to_account_info();
+            if info.data_len() >= POSITION_LEN_WITH_PAYER {
+                info.try_borrow_mut_data()?[POSITION_LEN..POSITION_LEN_WITH_PAYER].copy_from_slice(ctx.accounts.payer.key().as_ref());
+            }
         }
 
         let o = &mut ctx.accounts.order;
@@ -537,6 +569,7 @@ pub mod ringside_perps {
         o.request_slot = slot;
         o.bump = ctx.bumps.order;
         o.rent_payer = ctx.accounts.payer.key();
+        store_position(&ctx.accounts.position, &position)?;
         Ok(())
     }
 
@@ -577,6 +610,12 @@ pub mod ringside_perps {
             return Ok(());
         }
 
+        // A market exists only for a curve without a window or after its cross, so this
+        // is a guard, not a path: no increase fills at a launch price nobody can trade at.
+        require!(
+            order.kind != ORDER_INCREASE || ctx.accounts.curve.opening_status != ringside_launch::OPENING_WINDOW,
+            PerpsError::OpeningNotCrossed
+        );
         let market = &mut ctx.accounts.market;
         let view = price_view(market, &ctx.accounts.curve, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         accrue_funding(market, &ctx.accounts.vault, view.sol_reserve, clock.unix_timestamp)?;
@@ -1273,6 +1312,21 @@ pub fn vol_params(level: u8) -> VolParams {
         1 => VolParams { cap_bps: 6_000, max_leverage: 5, fee_surcharge_bps: 10 },
         2 => VolParams { cap_bps: 3_500, max_leverage: 3, fee_surcharge_bps: 30 },
         _ => VolParams { cap_bps: 1_500, max_leverage: 2, fee_surcharge_bps: 75 },
+    }
+}
+
+/// A new market's band anchor. The curve's TWAP, not its instantaneous price: whoever
+/// calls first can't pump, create and sell back to park the anchor far from fair value.
+/// A curve that has traded for less than one window has no real history (in its
+/// opening slot the "TWAP" is the live price): anchor at the price it opened at, the
+/// post-cross spot for a launch with an opening window and the launch price without.
+/// Anchoring a big batch at the launch price instead would put the first TWAP above
+/// the band and refuse opens, as after a snipe.
+pub fn band_anchor_at_create(curve: &Curve, slot: u64) -> u128 {
+    if slot.saturating_sub(curve.trading_opened_slot()) < TWAP_WINDOW_SLOTS {
+        curve.cross_price_q64()
+    } else {
+        curve.twap_q64(slot, TWAP_WINDOW_SLOTS)
     }
 }
 
@@ -2237,6 +2291,88 @@ pub struct Position {
     pub bump: u8,
 }
 
+/// CR-07: bytes appended after a Position (8 + 122 = 130 bytes before). Positions created by this release are 32 bytes
+/// longer and store the payer that paid the position's rent there, as OrderRequest::rent_payer does for orders.
+/// Older positions keep their old size; they read as having no recorded payer, and close_position returns their rent
+/// to the owner. The struct itself is unchanged, so every instruction reads both sizes (Anchor ignores trailing bytes);
+/// request_order, the only one that can create the account, loads an existing position at its own size (A-H1).
+pub const POSITION_PAYER_LEN: usize = 32;
+pub const POSITION_LEN: usize = 8 + 122;
+pub const POSITION_LEN_WITH_PAYER: usize = POSITION_LEN + POSITION_PAYER_LEN;
+
+/// Loads the position for `request_order`, creating it when it does not exist yet.
+///
+/// A new position is created at POSITION_LEN_WITH_PAYER and `payer` funds its rent. An existing one is loaded as it is,
+/// at its own size: a position created before CR-07 (POSITION_LEN) stays that size, nobody is charged to grow it, its tail
+/// is never written, and it keeps reading as having no recorded rent payer (see `position_rent_payer`). Growing it here would
+/// either bill `payer` for rent that `close_position` then hands to the owner, or hand the owner's old rent to `payer`.
+/// `init_if_needed` can't do this: its `space` check refuses any existing account of another size (error 2019).
+/// The caller writes the result back with `store_position`.
+fn load_or_create_position<'info>(
+    position: &UncheckedAccount<'info>,
+    payer: &Signer<'info>,
+    system_program: &Program<'info, System>,
+    signer_seeds: &[&[u8]],
+) -> Result<Position> {
+    let info = position.to_account_info();
+    if info.owner == &anchor_lang::system_program::ID {
+        let space = POSITION_LEN_WITH_PAYER;
+        let required = Rent::get()?.minimum_balance(space);
+        let signer: &[&[&[u8]]] = &[signer_seeds];
+        if info.lamports() == 0 {
+            anchor_lang::system_program::create_account(
+                CpiContext::new_with_signer(
+                    system_program.to_account_info(),
+                    anchor_lang::system_program::CreateAccount { from: payer.to_account_info(), to: info.clone() },
+                    signer,
+                ),
+                required,
+                space as u64,
+                &crate::ID,
+            )?;
+        } else {
+            // Someone sent lamports to the address first. Top up, then allocate and assign, as `init` does.
+            let top_up = required.saturating_sub(info.lamports());
+            if top_up > 0 {
+                anchor_lang::system_program::transfer(
+                    CpiContext::new(system_program.to_account_info(), anchor_lang::system_program::Transfer { from: payer.to_account_info(), to: info.clone() }),
+                    top_up,
+                )?;
+            }
+            anchor_lang::system_program::allocate(
+                CpiContext::new_with_signer(system_program.to_account_info(), anchor_lang::system_program::Allocate { account_to_allocate: info.clone() }, signer),
+                space as u64,
+            )?;
+            anchor_lang::system_program::assign(
+                CpiContext::new_with_signer(system_program.to_account_info(), anchor_lang::system_program::Assign { account_to_assign: info.clone() }, signer),
+                &crate::ID,
+            )?;
+        }
+        // Zeroed data: the discriminator is written by `store_position`, and an all-zero owner marks "not initialised yet".
+        Position::try_deserialize_unchecked(&mut &info.try_borrow_data()?[..])
+    } else {
+        require_keys_eq!(*info.owner, crate::ID, ErrorCode::AccountOwnedByWrongProgram);
+        // Checks the discriminator and reads the first POSITION_LEN bytes, whatever the account's length.
+        Position::try_deserialize(&mut &info.try_borrow_data()?[..])
+    }
+}
+
+/// Writes the position back over the front of its account. Bytes after POSITION_LEN (the recorded payer) are not touched.
+fn store_position(position: &UncheckedAccount, value: &Position) -> Result<()> {
+    let info = position.to_account_info();
+    let mut data = info.try_borrow_mut_data()?;
+    value.try_serialize(&mut &mut data[..])
+}
+
+/// The rent payer recorded after the position, or None for an older position (or a zeroed tail).
+pub fn position_rent_payer(data: &[u8]) -> Option<Pubkey> {
+    if data.len() < POSITION_LEN_WITH_PAYER {
+        return None;
+    }
+    let key = Pubkey::try_from(&data[POSITION_LEN..POSITION_LEN_WITH_PAYER]).ok()?;
+    (key != Pubkey::default()).then_some(key)
+}
+
 #[account]
 #[derive(InitSpace)]
 pub struct OrderRequest {
@@ -2429,6 +2565,26 @@ pub struct CompleteWithdrawal<'info> {
 }
 
 #[derive(Accounts)]
+pub struct ClosePosition<'info> {
+    /// The position owner, or the recorded rent payer.
+    pub signer: Signer<'info>,
+    #[account(
+        mut,
+        close = rent_payer,
+        seeds = [SEED_POSITION, position.owner.as_ref(), position.market.as_ref(), &[position.side]], bump = position.bump
+    )]
+    pub position: Box<Account<'info, Position>>,
+    /// The order PDA for this position's owner, market and side. It must not hold an open order.
+    /// CHECK: address checked against the position; only its owner and lamports are read.
+    #[account(seeds = [SEED_ORDER, position.owner.as_ref(), position.market.as_ref(), &[position.side]], bump)]
+    pub order: UncheckedAccount<'info>,
+    /// CHECK: receives the rent; the handler checks it is the recorded payer (or the owner for an older position).
+    #[account(mut)]
+    pub rent_payer: UncheckedAccount<'info>,
+}
+
+#[cfg(any(feature = "devnet", not(target_os = "solana")))]
+#[derive(Accounts)]
 pub struct SetSolPrice<'info> {
     pub price_authority: Signer<'info>,
     #[account(mut, seeds = [SEED_VAULT], bump = vault.bump, has_one = price_authority)]
@@ -2479,11 +2635,14 @@ pub struct RequestOrder<'info> {
     #[account(mut, seeds = [SEED_VAULT_USDC], bump)]
     pub vault_usdc: Box<Account<'info, TokenAccount>>,
     pub market: Box<Account<'info, Market>>,
+    // Created at POSITION_LEN_WITH_PAYER when it does not exist, otherwise loaded as it is, at either size
+    // (see `load_or_create_position`). Not `init_if_needed`: its space check refuses a 130-byte position.
+    /// CHECK: the position PDA, seeds checked here and the owner and discriminator checked on load.
     #[account(
-        init_if_needed, payer = payer, space = 8 + Position::INIT_SPACE,
+        mut,
         seeds = [SEED_POSITION, owner.key().as_ref(), market.key().as_ref(), &[args.side]], bump
     )]
-    pub position: Box<Account<'info, Position>>,
+    pub position: UncheckedAccount<'info>,
     #[account(
         init, payer = payer, space = 8 + OrderRequest::INIT_SPACE,
         seeds = [SEED_ORDER, owner.key().as_ref(), market.key().as_ref(), &[args.side]], bump
@@ -2762,6 +2921,15 @@ pub struct PositionChanged {
     pub mark_q64: u128,
 }
 
+/// CR-07: a flat position was closed and its rent returned.
+#[event]
+pub struct PositionRentReclaimed {
+    pub owner: Pubkey,
+    pub market: Pubkey,
+    pub side: u8,
+    pub rent_payer: Pubkey,
+}
+
 #[event]
 pub struct PositionClosed {
     pub owner: Pubkey,
@@ -2948,6 +3116,18 @@ pub enum PerpsError {
     /// Appended (RT-02): codes of the variants above are unchanged.
     #[msg("The position is still open: close it first")]
     PositionOpen,
+    /// Appended (CR-07): codes of the variants above are unchanged.
+    #[msg("The flat position still holds an unclaimed settlement; claim it first")]
+    SettlementUnclaimed,
+    #[msg("Only the position owner or its recorded rent payer can close it")]
+    NotPositionCloser,
+    #[msg("Rent must go back to the position's recorded rent payer (or its owner)")]
+    WrongRentPayer,
+    #[msg("The position has an open order; fill or cancel it first")]
+    OrderPending,
+    /// Appended (opening batch): codes of the variants above are unchanged.
+    #[msg("The launch's opening batch has not crossed, or selling has not opened yet: wait")]
+    OpeningNotCrossed,
 }
 
 /// Off-chain test hooks: thin public wrappers over the program's private pure helpers so the
@@ -2990,6 +3170,8 @@ mod tests {
             virtual_sol: 1, virtual_tokens: 1, real_sol: 0, real_tokens: 0, creator_fees_owed: 0, dev_locked_tokens: 0, dev_unlock_ts: 0,
             complete: true, migrated: true, created_slot: 0, created_ts: 0, price_cumulative: 0, last_price_q64: 0, last_slot: 0,
             observations: [Observation::default(); OBSERVATIONS], obs_index: 0, obs_count: 1, bump: 0, creator_fees_locked: 0,
+            window_end_slot: 0, batch_cap_tokens: 0, batch_gross_lamports: 0, batch_depositors: 0, batch_tokens_out: 0,
+            batch_spent_lamports: 0, opened_slot: 0, dev_deposit_lamports: 0, opening_status: ringside_launch::OPENING_NONE, batch_step_lamports: [0; 32],
         };
         let k = (ringside_launch::INITIAL_VIRTUAL_SOL as u128) * (ringside_launch::INITIAL_VIRTUAL_TOKENS as u128);
         c.virtual_tokens = ringside_launch::INITIAL_VIRTUAL_TOKENS - ringside_launch::CURVE_SUPPLY;
@@ -3642,6 +3824,8 @@ mod oracle_tests {
             virtual_sol: 1, virtual_tokens: 1, real_sol: 0, real_tokens: 0, creator_fees_owed: 0, dev_locked_tokens: 0, dev_unlock_ts: 0,
             complete: false, migrated: false, created_slot: 0, created_ts: 0, price_cumulative: 0, last_price_q64: 0, last_slot: 0,
             observations: [Observation::default(); OBSERVATIONS], obs_index: 0, obs_count: 1, bump: 0, creator_fees_locked: 0,
+            window_end_slot: 0, batch_cap_tokens: 0, batch_gross_lamports: 0, batch_depositors: 0, batch_tokens_out: 0,
+            batch_spent_lamports: 0, opened_slot: 0, dev_deposit_lamports: 0, opening_status: ringside_launch::OPENING_NONE, batch_step_lamports: [0; 32],
         };
         // No window started: not quiet, and a crank starts it.
         assert!(!volume_window_quiet(&m, &c, 10 * RETIRE_IDLE_SLOTS));
@@ -3674,8 +3858,14 @@ mod layout_fixture {
     use super::*;
     use anchor_lang::AccountSerialize;
 
-    /// Prints serialized accounts so the TypeScript keeper's decoders can be
-    /// checked against the real layout (client/test/layout.mjs).
+    /// Checks that the accounts in client/test/fixtures/layout.txt, which client/test/layout.mjs
+    /// decodes, are what the program serializes, and prints them.
+    fn check(name: &str, bytes: &[u8]) {
+        let line = format!("{name} {}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        println!("{line}");
+        assert!(include_str!("../../../client/test/fixtures/layout.txt").lines().any(|l| l == line), "update client/test/fixtures/layout.txt: {name}");
+    }
+
     #[test]
     fn print_fixtures() {
         let k = |b: u8| Pubkey::new_from_array([b; 32]);
@@ -3685,22 +3875,22 @@ mod layout_fixture {
             funding_index: -13, last_funding_ts: 14, band_anchor_q64: 15u128 << 64, band_anchor_slot: 16, trader_net_pnl: -17,
             insurance: 18, creator_fees: 19, reduce_only: true, adl_mode: true, bump: 254, creator_fees_locked: 20, pool: k(21), grad_price_q64: (22u128 << 64) + 1, vol_snap_slot: 23, vol_snap_fees: 24, open_positions: 25, units_long: 26, units_short: 27, upnl_snap: 28, upnl_slot: 29, oi_counted: true, vol_ref_q64: 30, vol_ref_slot: 31, vol_prev_q64: 32, checkpoint_epoch: 33,
         }.try_serialize(&mut out).unwrap();
-        println!("MARKET {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        check("MARKET", &out);
         let mut out = Vec::new();
         Vault {
             authority: k(1), price_authority: k(2), usdc_mint: k(3), total_shares: 4, trader_collateral: 5, reserved: 6, protocol_fees: 7, sol_usd_e6: 8, sol_usd_ts: 9,
             tier0_cap_bps: 10, skew_cap_bps: 11, paused: false, bump: 255, net_oi_total: 12, unrealised_profit: 13, oi_markets: 14,
             checkpoint_epoch_slot: 15, checkpoint_count: 16, upnl_checked_slot: 17, lp_needed_sweep: 18, lp_needed_checked: 19, lp_needed_epoch: 20,
         }.try_serialize(&mut out).unwrap();
-        println!("VAULT {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        check("VAULT", &out);
         let mut out = Vec::new();
         Position { owner: k(4), market: k(5), side: 1, collateral: 6, size_usd: 7, entry_price_q64: (8u128 << 64) + 3, funding_snapshot: -9, opened_slot: 10, bump: 255 }
             .try_serialize(&mut out).unwrap();
-        println!("POSITION {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        check("POSITION", &out);
         let mut out = Vec::new();
         OrderRequest { owner: k(6), market: k(7), side: 0, kind: 1, collateral: 2, size_usd: 3, acceptable_price_q64: 4, request_slot: 12345, bump: 1, rent_payer: k(8) }
             .try_serialize(&mut out).unwrap();
-        println!("ORDER {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        check("ORDER", &out);
     }
     /// `client/scripts/resize-accounts.ts` hard-codes this size to find accounts that
     /// predate the `pool` field. Update both together.

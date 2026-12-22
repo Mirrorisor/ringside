@@ -3,8 +3,9 @@
 #   web     Caddy with the static paper-only app baked in (TLS, security headers, /social/* reverse proxy)
 # Node 22: the backend uses node:sqlite, which is built in from 22.13 (CI uses 22 too).
 
+# Node is pinned the same way as Caddy below (multi-arch index digest of node:22-bookworm-slim). Bump deliberately: check the new digest, then rebuild.
 # ---- build: compile the backend and the web app --------------------------------------------------------------------
-FROM node:22-bookworm-slim AS build
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
 # A 1 GB droplet builds slowly but fits with the swapfile that setup.sh adds.
 ENV NODE_OPTIONS=--max-old-space-size=1024
 WORKDIR /repo/client
@@ -19,13 +20,13 @@ RUN npx tsc --outDir dist \
  && test -f /repo/client/dist-app/index.html
 
 # ---- production dependencies only -----------------------------------------------------------------------------------
-FROM node:22-bookworm-slim AS prod-deps
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS prod-deps
 WORKDIR /app
 COPY client/package.json client/package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
 # ---- social: the backend ---------------------------------------------------------------------------------------------
-FROM node:22-bookworm-slim AS social
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS social
 ENV NODE_ENV=production \
     SOCIAL_HOST=0.0.0.0 \
     SOCIAL_PORT=8791 \

@@ -26,6 +26,12 @@ test('Commit matches spec.commitment', async () => {
   }
 });
 
+test('Commit matches the known answer for the commitment domain', async () => {
+  const c = await load('t_Commit.circom');
+  const w = await passes(c, { ownerSecret: 1n, side: 0n, N: 3n, salt: 4n });
+  assert.equal(w[1], 0x153e01ac3c8ebf08660b9bd9572e94ba1141aaffdd0240a714ba60265960a48bn);
+});
+
 const base = { side: 0n, N: 1000n, C: 100n, E: 100n, m: 100n, dI: 0n, Fmax: 0n, maintBps: 1000n };
 test('HealthAt accepts the boundary case and rejects one-less', async () => {
   const c = await load('t_HealthAt.circom');

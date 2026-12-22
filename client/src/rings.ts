@@ -7,6 +7,14 @@
  *   identity wallet --shieldIn--> shielded balance --fundTradingAccount--> trading account
  *   trading account --(trade on ringside_perps)--> PnL --shieldOut--> shielded balance
  *
+ * WARNING (OC-01): with @heliuslabs/spr 0.9.0-alpha these rails are NOT unlinkable. The
+ * shield-in deposit writes the recipient's owner tag (its Ed25519 spend public key) and its
+ * owner hash into the deposit instruction data, and a withdrawal then names the same key as a
+ * signer or as a proof public input. Whoever pays in is therefore tied to whatever is paid out,
+ * whichever key signs. The SDK's anonymous-ring rail hides the owner only for UTXOs bound to a
+ * ring program, which needs a deployed ring program this repo does not have. So funding a trading
+ * account refuses, and shieldIn, shieldOut and the linkable funding path need `allowLinkable: true`.
+ *
  * Built against @heliuslabs/spr 0.9.0-alpha. The SDK is alpha: names and
  * behaviour may change, so pin the version.
  */
@@ -87,6 +95,26 @@ export async function loadShieldedUser(client: SprClient, ownerSeed: Bytes32): P
   return { signer, keypair, wallet, keys };
 }
 
+/** Thrown by anything on the Rings rails that would tie a public wallet to a trading account. */
+export class RingsLinkableError extends Error {
+  constructor(what: string) {
+    super(
+      `${what}: Rings funding is not unlinkable in @heliuslabs/spr 0.9.0-alpha. The deposit publishes the recipient's spend key ` +
+        `and the withdrawal names it again, so the depositor can be tied to the trading account. Pass { allowLinkable: true } only if that is acceptable.`,
+    );
+    this.name = "RingsLinkableError";
+  }
+}
+
+/** Callers must opt in, by name, to the rails that link a public wallet to the shielded balance. */
+export interface LinkableOptions {
+  allowLinkable: true;
+}
+
+function requireLinkable(what: string, opts: Partial<LinkableOptions> | undefined): void {
+  if (opts?.allowLinkable !== true) throw new RingsLinkableError(what);
+}
+
 function submitter(client: SprClient) {
   const sendAndConfirm = sendAndConfirmTransactionFactory({
     rpc: client.solanaRpc,
@@ -139,23 +167,37 @@ async function resync(client: SprClient, u: ShieldedUser, slot: bigint) {
   await syncWallet({ client, wallet: u.wallet, keys: u.keys, config: { requireSlot: slot } });
 }
 
-/** One-time: publish the user's shielded keys so others can pay them privately. */
-export async function register(client: SprClient, u: ShieldedUser, sponsor?: KeyPairSigner) {
+/**
+ * One-time: publish the user's shielded keys under the identity wallet, so others can pay it. This
+ * is public and ties that wallet to its shielded keys; it is not a privacy step. A sponsor (the
+ * relayer-funded payer) is required, so the identity wallet does not pay for its own record.
+ */
+export async function register(client: SprClient, u: ShieldedUser, sponsor: KeyPairSigner) {
+  if (!sponsor) throw new Error("register needs a sponsor to pay the fee");
   const tx = await buildRegistrationTransaction({
     client,
     owner: u.signer.address,
     address: u.keypair.shieldedAddress(),
-    payer: sponsor?.address,
+    payer: sponsor.address,
   });
   if (tx === undefined) return; // already registered with these keys
-  await submitter(client)(tx, sponsor ? [sponsor, u.signer] : [u.signer]);
+  await submitter(client)(tx, [sponsor, u.signer]);
 }
 
 /**
  * Step 1 (public): move USDC from the identity wallet into the shielded pool.
- * This is the only Ringside transaction the identity wallet ever signs.
+ * This is the only Ringside transaction the identity wallet ever signs, and it is public: the deposit
+ * data carries the owner tag of the shielded recipient (see the warning at the top of this file).
  */
-export async function shieldIn(client: SprClient, u: ShieldedUser, sourceUsdcAccount: Address, amount: bigint, asset: Address = USDC_MINT) {
+export async function shieldIn(
+  client: SprClient,
+  u: ShieldedUser,
+  sourceUsdcAccount: Address,
+  amount: bigint,
+  asset: Address = USDC_MINT,
+  opts?: Partial<LinkableOptions>,
+) {
+  requireLinkable("shieldIn", opts);
   const tx = await buildDepositTransaction({
     client,
     feePayer: u.signer.address,
@@ -182,18 +224,36 @@ export async function deriveTradingAccount(ownerSeed: Bytes32, index: number): P
 }
 
 /**
- * Step 2: withdraw margin from the shielded balance straight into a fresh
- * trading account. Ringside's relayer pays the SOL fee, so the trading account
- * is never funded from a traceable wallet.
+ * Step 2 would be: withdraw margin from the shielded balance straight into a fresh trading account.
+ * It refuses (OC-01). With this SDK version the withdrawal can be tied to the shield-in, whichever
+ * key signs, so presenting it as private funding would be false. Use `fundTradingAccountLinkable`
+ * for devnet tests, where that link is acceptable.
  */
 export async function fundTradingAccount(
+  _client: SprClient,
+  _u: ShieldedUser,
+  _tradingAccount: Address,
+  _amount: bigint,
+  _relayer: RelayerEndpoint,
+  _asset: Address = USDC_MINT,
+): Promise<never> {
+  throw new RingsLinkableError("fundTradingAccount");
+}
+
+/**
+ * The withdrawal fundTradingAccount used to make: the relayer pays the fee, the identity key signs.
+ * LINKABLE: anyone reading the chain can tie the trading account to the identity wallet.
+ */
+export async function fundTradingAccountLinkable(
   client: SprClient,
   u: ShieldedUser,
   tradingAccount: Address,
   amount: bigint,
   relayer: RelayerEndpoint,
   asset: Address = USDC_MINT,
+  opts?: Partial<LinkableOptions>,
 ) {
+  requireLinkable("fundTradingAccountLinkable", opts);
   const tx = await buildWithdrawalTransaction({
     client,
     wallet: u.wallet,
@@ -221,7 +281,9 @@ export async function shieldOut(
   amount: bigint,
   relayer: RelayerEndpoint,
   asset: Address = USDC_MINT,
+  opts?: Partial<LinkableOptions>,
 ) {
+  requireLinkable("shieldOut", opts);
   const tx = await buildDepositTransaction({
     client,
     feePayer: relayer.address,
@@ -236,8 +298,9 @@ export async function shieldOut(
 }
 
 /**
- * Creator and referral rewards: one private transfer to up to 15 registered
- * recipients, amounts hidden. Run from Ringside's treasury shielded wallet.
+ * Creator and referral rewards: one shielded transfer to up to 15 registered recipients. Only the
+ * amounts are hidden. Recipients are registered wallets and the owner tags of the outputs are public
+ * (see the OC-01 warning above), so who is paid is NOT hidden. Run from Ringside's treasury shielded wallet.
  */
 export async function payRewardsPrivately(
   client: SprClient,
@@ -263,6 +326,10 @@ export async function payRewardsPrivately(
  * Unlinkability is only as good as the crowd. A shield-in of 1,234.56 USDC
  * followed by a 1,234.56 withdrawal is trivially linked. This plans a
  * withdrawal as rounded, split chunks with random delays.
+ *
+ * NOTE (OC-01): this hides only the amount pattern. It does not make a withdrawal unlinkable from the
+ * deposit: the deposit publishes the recipient's owner tag. It matters only after the ring-program
+ * redesign, and nothing calls it today.
  */
 export function planUnlinkableWithdrawal(
   amount: bigint,

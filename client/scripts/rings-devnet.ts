@@ -1,5 +1,11 @@
 /**
- * Full private path on devnet, with Helius Rings:
+ * LINKABLE path on devnet, with Helius Rings. This is a plumbing test of the relayer and the keeper,
+ * NOT a privacy demo: with @heliuslabs/spr 0.9.0-alpha the shield-in deposit publishes the
+ * shielded recipient's owner tag and the withdrawal names it again, so the identity wallet and the
+ * trading account can be tied together by anyone reading the chain (OC-01). The script passes
+ * allowLinkable: true for that reason. Not yet run after the OC-05 relayer changes: needs a devnet run.
+ *
+ * Flow:
  *
  *   identity wallet --shield in--> Rings --sponsored withdrawal--> fresh trading account
  *   trading account --perp open/close via relayer, keeper fills--> PnL
@@ -19,7 +25,7 @@ import { acceptablePrice } from "../src/perps/order.js";
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync, getOrCreateAssociatedTokenAccount, mintTo, getAccount } from "@solana/spl-token";
 import { address } from "@solana/kit";
-import { connect, loadShieldedUser, relayerInfo, shieldIn, fundTradingAccount, shieldOut } from "../src/rings.js";
+import { connect, loadShieldedUser, relayerInfo, shieldIn, fundTradingAccountLinkable, shieldOut } from "../src/rings.js";
 import { programIds, withProgramAddress } from "../src/programids.js";
 
 /** devnet-only script: the committed IDL is the mainnet build, so its address is overridden. */
@@ -82,8 +88,8 @@ async function main() {
   }
   if (shielded() < 10) {
     await mintTo(connection, wallet, usdcMint, idUsdc, wallet, 25 * USDC);
-    step("Shield in: identity wallet deposits 20 test USDC into Rings (the only public link)");
-    await shieldIn(client, user, address(idUsdc.toBase58()), 20n * BigInt(USDC), asset);
+    step("Shield in: identity wallet deposits 20 test USDC into Rings (public, and linkable to the later withdrawal)");
+    await shieldIn(client, user, address(idUsdc.toBase58()), 20n * BigInt(USDC), asset, { allowLinkable: true });
     console.log(`  shielded test USDC: $${shielded().toFixed(2)}`);
   }
 
@@ -95,8 +101,8 @@ async function main() {
   console.log(`\nTrading account ${trader.publicKey.toBase58()} (index ${idx})`);
 
   const relayer = await relayerInfo(relayerUrl);
-  step("Private funding: Rings withdraws 10 test USDC straight to the trading account; the relayer pays");
-  await fundTradingAccount(client, user, address(trader.publicKey.toBase58()), 10n * BigInt(USDC), relayer, asset);
+  step("LINKABLE funding (see header): Rings withdraws 10 test USDC straight to the trading account; the relayer pays");
+  await fundTradingAccountLinkable(client, user, address(trader.publicKey.toBase58()), 10n * BigInt(USDC), relayer, asset, { allowLinkable: true });
   const traderUsdc = getAssociatedTokenAddressSync(usdcMint, trader.publicKey);
   console.log(`  trading account: $${(Number((await getAccount(connection, traderUsdc)).amount) / USDC).toFixed(2)} USDC, ${await connection.getBalance(trader.publicKey)} lamports`);
   console.log(`  shielded test USDC left: $${shielded().toFixed(2)}`);
@@ -141,7 +147,7 @@ async function main() {
 
   step("Shield out: trading account deposits everything back into Rings; the relayer pays");
   const traderSigner = await (await import("@solana/kit")).createKeyPairSignerFromPrivateKeyBytes(tradingSeed);
-  await shieldOut(client, user, traderSigner, address(traderUsdc.toBase58()), BigInt(back), relayer, asset);
+  await shieldOut(client, user, traderSigner, address(traderUsdc.toBase58()), BigInt(back), relayer, asset, { allowLinkable: true });
   const sol = await connection.getBalance(trader.publicKey);
   console.log(`  shielded test USDC now: $${shielded().toFixed(2)}`);
   console.log(`\nTrading account SOL: ${sol} lamports (should be 0)`);

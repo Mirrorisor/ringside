@@ -67,6 +67,29 @@ Where each applies: discovery (`pickPools`), "search any coin" (`resolve.ts`, th
 
 Live check, 3 Dec 2026: of the top PumpSwap pools by 24 h volume on GeckoTerminal, **most were this Jellykit family** (about 2,000 buyers, 10 to 40 sellers, tens of millions of dollars of volume, liquidity about 0). The honeypot signature check refuses them; in the sample of 48 top pools no ordinary pool tripped the activity checks.
 
+## The opening batch on Ringside launches
+
+**Opening windows are devnet-only for now**, until an outside audit: the mainnet build of the launch program refuses them, so nothing in this section applies to a mainnet launch.
+
+Ringside's own launches can open with a deposit window instead of a race (how it works: README, "How a launch opens"). This section says what that changes for the risks in the table at the top.
+
+What the window protects against:
+
+* **Block-zero snipers and launch bundles buying cheaper than everyone else.** Nobody can buy on the curve during the window, and every deposit, the creator's included, gets the same price. Being first in the window, or landing several wallets in the creation slot, buys nothing extra. So the indexer leaves the batch out of its snipe and bundle flags.
+* **A sell in the same moment as the cross.** Everyone in the batch buys at one price, and the curve takes no sells for 300 slots (about 2 minutes) after the cross, so claims can be paid first. This reduces an early seller's edge; it does not remove it (below).
+* **The batch selling the curve out by itself.** Its fill is capped at 25% of the curve supply (the program accepts 10% to 25%; the app always asks for 25%), and the SOL the cap leaves unspent goes back to the depositors.
+* **Paying more than you meant to.** A deposit can set a limit price (on the page, from 1.015x to 1.225x the launch price). If a big batch would push the average past it, the deposit fills only in part or not at all, and the rest comes back as SOL.
+* **The creator's dev buy.** It is a deposit at the batch price, held to the same 5% bound as a direct dev buy, and locked for 7 days from its claim. The creator's wallet can't add anything else to its batch deposit. It can still buy on the curve after the cross, with no bound and no lock, like anyone else.
+
+What it does not protect against:
+
+* **One person with many wallets.** Deposits are not tied to people, so the creator can still deposit from other wallets, with no bound and no lock. Someone who deposits a large share of the batch, from one wallet or many, gets that share of the tokens. Top-holder concentration still counts the claimed tokens, and the same-funder (insider) check still counts a deposit as a buy.
+* **The first seller's edge.** The price right after the cross is above the batch average (about 1.23 times it at a full 25% cap, before fees), and whoever sells first once the pause is over gets the better price. Those who sell later get less, possibly less than they paid. Claims are paid one at a time, not all at once. A dev's tokens are only locked for 7 days.
+* **Trading claimed tokens elsewhere.** The pause is on Ringside's curve. Claimed tokens are ordinary tokens: they can be moved, or traded somewhere else, during it.
+* **Racing the cross.** The first market buys after the cross are an ordinary race. For a windowed launch the indexer starts its snipe clock at the first open-market trade.
+* **A thin batch.** If few people deposit, the batch price is close to the launch price and the opening is no fairer than without a window.
+* **Launches without a window.** The program still allows them, and they open as before.
+
 ## Known gaps and trade-offs
 
 * **Mint authority** is refused by default. Real memecoins launched through pump.fun revoke it; some legitimate tokens keep one (stake-pool LSTs, bridged assets: LSTs are excluded from discovery anyway). Set `PAPER_EXTERNAL_BLOCK_MINT_AUTH=0` to allow them.

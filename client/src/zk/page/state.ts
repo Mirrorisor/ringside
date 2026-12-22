@@ -3,6 +3,7 @@ import { needsRefresh } from "../refresh.js";
 import { openLeverageCap, openOk, openSize, payout, rangeAround } from "../math.js";
 import { COPY } from "./copy.js";
 import { coverBand } from "../ladder-cover.js";
+import type { RefundCheck } from "./outdated.js";
 
 export type Status = "pendingOpen" | "open" | "pendingClose" | "closed" | "forfeited" | "done";
 export const SLOT_SECS = 0.4;
@@ -30,13 +31,32 @@ export interface ChainAccount {
   forfeitPenaltyBps: number;
   claimWindowSecs: number;
   settleWindowSecs: number;
+  /** The request's slot (open or close request; a late open sets it to the fill's slot). */
+  requestSlot?: bigint;
+  /** The range lifetime the position opened under (0 before its fill). */
+  rangeLifetimeSecs?: number;
+  /** Refresh proofs accepted so far plus one (1 from the open; a late open is never refreshed). */
+  seq?: bigint;
+  /**
+   * From the account's OpenResolved event: true if the late path opened it, false if it opened in its window. Undefined when unknown
+   * (not looked up, or the history does not show it).
+   */
+  lateOpenEvent?: boolean;
 }
 export interface MemoPlain { side: number; N: bigint; tierIndex: number; widthBps: number }
 /** `memo` is null when this sign-in's key cannot open it (another sign-in's position). */
-export interface ScanEntry { chain: ChainAccount; memo: MemoPlain | null; /** The market this account belongs to. Omitted: the selected market. */ marketId?: number }
+/** `preUpgrade`: the memo opens with this sign-in, but the commitment is the one the previous proof system made (legacy.ts). */
+/**
+ * `outdated`: its proof version or keys differ from this page's IDL, so the page makes no proof for it and needs no memo. `refundCheck` is
+ * the program's answer to a simulated refund: only "confirmed" means it is outdated.
+ */
+export interface ScanEntry { chain: ChainAccount; memo: MemoPlain | null; outdated?: boolean; refundCheck?: RefundCheck; preUpgrade?: boolean; /** The market this account belongs to. Omitted: the selected market. */ marketId?: number }
 
 /** One entry of the market picker (from GET /social/zk/markets, or the single configured market). */
 export interface MarketEntry { id: number; coin: string; address?: string; /** Found by scanning the wallet's accounts, not in the list from the service: kept across list reloads. */ discovered?: boolean }
+
+/** A position this page makes no proof for: what the chain says of it, nothing from its memo. */
+export interface Outdated { account: string; accountId: bigint; marketId: number; chain: ChainAccount; check: RefundCheck }
 
 export interface MarketView {
   markQ64: bigint;
@@ -52,6 +72,11 @@ export interface MarketView {
   forfeitPenaltyBps: number;
   closeFee: bigint;
   rangeLifetimeSecs: number;
+  /** Slots after a request before it can be filled. */
+  fillDelaySlots?: number;
+  openWindowSlots?: number;
+  /** The market's price source ("authority", "pyth" or "perpsMarket"). */
+  priceKind?: string;
   /** Funding rate ceiling per hour: with the range lifetime it fixes the proofs' funding headroom Fmax. */
   maxRatePerHour: bigint;
   /** How far a refresh proof's funding index may lag (adds to a refresh's Fmax). Unset on an older read: treated as 0. */
@@ -85,7 +110,7 @@ export interface Confirm { kind: ConfirmKind; account: string }
 
 /**
  * A fresh random u64 account id (never highest+1, never an id from before: a reused id would reuse the account address and so the position
- * secret and salt). `getRandomValues` is injectable for tests. Zero is skipped. The caller checks the PDA is free and retries.
+ * secret). `getRandomValues` is injectable for tests. Zero is skipped. The caller checks the PDA is free and retries.
  */
 export function randomAccountId(fill: (b: Uint8Array) => Uint8Array = (b) => crypto.getRandomValues(b)): bigint {
   for (;;) {
@@ -109,7 +134,16 @@ export interface State {
   missing: string[];
   address: string | null;
   positions: Position[];
+  /** This sign-in's positions from before the proof upgrade. Kept apart so that nothing which proves or publishes ever picks one up. */
+  preUpgrade: Position[];
+  /** This wallet's positions whose proofs differ from this page's. Kept apart for the same reason. */
+  outdated: Outdated[];
+  /** Accounts of this wallet that this sign-in can't open (an earlier sign-in's, or another's). */
   notYours: string[];
+  /** Those of `notYours` that are Done: closing one needs only the owner wallet's signature. */
+  reclaimable: { account: string; marketId: number }[];
+  /** Those of `notYours` that are open: a close request needs only the owner wallet's signature. */
+  closable: { account: string; marketId: number }[];
   /** The open confirmation (close, late claim), or null. Nothing is sent until its confirm button is pressed. */
   confirm: Confirm | null;
   /** The market picker's entries and the selected id. Positions of every market stay in `positions`. */
@@ -123,6 +157,10 @@ export interface State {
   form: Form;
   busy: string | null;
   error: string | null;
+  /** ZKP-04: refunds waiting in this wallet's claim account, by market id (only markets read so far; 0 or absent = none). */
+  claims?: Record<number, bigint>;
+  /** Pending opens the page found it cannot fill (a final program answer): it does not offer to fill them again. */
+  selfFillFinal?: string[];
 }
 
 export type Event =
@@ -144,12 +182,14 @@ export type Event =
   | { type: "busy"; label: string }
   | { type: "idle" }
   | { type: "error"; message: string }
+  | { type: "claims"; claims: Record<number, bigint> }
+  | { type: "self-fill-final"; account: string }
   | { type: "disconnect" };
 
 export function initialState(cfg: { ok: boolean; missing?: string[]; markets?: MarketEntry[] }): State {
   const markets = cfg.markets ?? [];
   return {
-    step: cfg.ok ? "disconnected" : "unconfigured", missing: cfg.missing ?? [], address: null, positions: [], notYours: [], confirm: null,
+    step: cfg.ok ? "disconnected" : "unconfigured", missing: cfg.missing ?? [], address: null, positions: [], preUpgrade: [], outdated: [], notYours: [], reclaimable: [], closable: [], confirm: null,
     markets, marketId: markets[0]?.id ?? 0, views: {}, market: null, slot: 0n, now: 0, form: { side: 0, tierIndex: 0, leverage: 2, widthIndex: 0 }, busy: null, error: null,
   };
 }
@@ -192,17 +232,54 @@ export function positionsByMarket(s: State): { marketId: number; coin: string; p
     .filter((g) => g.positions.length > 0);
 }
 
-function absorb(s: State, entries: ScanEntry[]): State {
-  const byId = new Map<string, Position>();
-  const notYours = new Set<string>();
-  for (const e of entries) {
-    if (!e.memo) { notYours.add(e.chain.account); continue; }
-    byId.set(e.chain.account, toPosition(e, s.marketId));
-  }
-  const positions = [...byId.values()].sort(byPosition);
-  return { ...s, positions, notYours: [...notYours] };
+/** True once the market list is there (from the service, or the build's fallback). Before that the page has no market to read and Sign in waits. */
+export const marketsLoaded = (s: Pick<State, "markets">): boolean => s.markets.length > 0;
+
+/** The market ids to read, the selected one last. Empty while there is no list: the page must not read a market it has not been told about (id 0). */
+export function marketIdsToRead(s: Pick<State, "markets" | "marketId">): number[] {
+  if (!s.markets.length) return [];
+  return [...s.markets.map((m) => m.id).filter((id) => id !== s.marketId), s.marketId];
 }
-const byPosition = (a: Position, b: Position) => a.marketId - b.marketId || (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0);
+
+/** Whether the page offers to open on the selected market. With a social service, only on a market it lists; a build without one offers its own market. */
+export const openOffered = (s: Pick<State, "markets" | "marketId">, social: boolean): boolean => !social || marketListed(s, s.marketId);
+
+/** True when the service lists this market (it is in the page's list and was not only discovered on chain): only then may a position there be made public. */
+export const marketListed = (s: Pick<State, "markets">, marketId: number): boolean => s.markets.some((m) => m.id === marketId && !m.discovered);
+
+/**
+ * The coin label the social service knows the selected market by, or null when it does not know it (nothing selected, or a market the page only
+ * discovered from the chain, whose "#id" label is the page's own and not the service's). The feed and thesis calls are made only with this.
+ */
+export function socialCoin(s: Pick<State, "markets" | "marketId">): string | null {
+  const m = s.markets.find((x) => x.id === s.marketId);
+  return m && !m.discovered ? m.coin : null;
+}
+
+function absorb(s: State, entries: ScanEntry[]): State {
+  const byId = new Map<string, ScanEntry>();
+  const notYours = new Set<string>();
+  const reclaimable = new Map<string, State["reclaimable"][number]>();
+  const outdated = new Map<string, Outdated>();
+  const closable = new Map<string, State["closable"][number]>();
+  for (const e of entries) {
+    if (e.outdated) {
+      outdated.set(e.chain.account, toOutdated(e, s.marketId));
+      continue;
+    }
+    if (!e.memo) {
+      notYours.add(e.chain.account);
+      if (e.chain.status === "done") reclaimable.set(e.chain.account, { account: e.chain.account, marketId: e.marketId ?? s.marketId });
+      if (e.chain.status === "open") closable.set(e.chain.account, { account: e.chain.account, marketId: e.marketId ?? s.marketId });
+      continue;
+    }
+    byId.set(e.chain.account, e);
+  }
+  const listed = (preUpgrade: boolean) => [...byId.values()].filter((e) => !!e.preUpgrade === preUpgrade).map((e) => toPosition(e, s.marketId)).sort(byPosition);
+  return { ...s, positions: listed(false), preUpgrade: listed(true), outdated: [...outdated.values()].sort(byPosition), notYours: [...notYours], reclaimable: [...reclaimable.values()], closable: [...closable.values()] };
+}
+const toOutdated = (e: ScanEntry, selected: number): Outdated => ({ marketId: e.marketId ?? selected, account: e.chain.account, accountId: e.chain.accountId, chain: e.chain, check: e.refundCheck ?? "unknown" });
+const byPosition = (a: Pick<Position, "marketId" | "accountId">, b: Pick<Position, "marketId" | "accountId">) => a.marketId - b.marketId || (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0);
 const toPosition = (e: ScanEntry, selected: number): Position => ({
   marketId: e.marketId ?? selected, account: e.chain.account, accountId: e.chain.accountId, side: e.memo!.side, N: e.memo!.N, tierIndex: e.memo!.tierIndex, widthBps: e.memo!.widthBps, chain: e.chain,
 });
@@ -215,18 +292,28 @@ export function reduce(s: State, e: Event): State {
     case "connecting": return { ...s, step: "connecting", error: null };
     case "connected": return { ...s, step: "needs-signin", address: e.address, error: null };
     case "signing": return { ...s, step: "signing", error: null };
-    case "unstable-wallet": return { ...s, step: "unstable-wallet", error: COPY.unstableWallet, busy: null, positions: [], notYours: [], confirm: null };
+    case "unstable-wallet": return { ...s, step: "unstable-wallet", error: COPY.unstableWallet, busy: null, positions: [], preUpgrade: [], outdated: [], notYours: [], reclaimable: [], closable: [], confirm: null };
     case "ask-confirm": return s.busy ? s : { ...s, confirm: { kind: e.kind, account: e.account }, error: null };
     case "cancel-confirm": return { ...s, confirm: null };
     case "keys-ready": return { ...s, step: "scanning", error: null };
     case "scanned": return { ...absorb(s, e.entries), step: "ready" };
     case "account-updated": {
-      const rest = s.positions.filter((p) => p.account !== e.entry.chain.account);
-      if (!e.entry.memo) return { ...s, positions: rest, notYours: [...new Set([...s.notYours, e.entry.chain.account])] };
-      const positions = [...rest, toPosition(e.entry, s.marketId)].sort(byPosition);
-      return { ...s, positions };
+      const id = e.entry.chain.account;
+      const without = (list: Position[]) => list.filter((p) => p.account !== id);
+      const next = { ...s, positions: without(s.positions), preUpgrade: without(s.preUpgrade), outdated: s.outdated.filter((p) => p.account !== id), reclaimable: s.reclaimable.filter((r) => r.account !== id), closable: s.closable.filter((r) => r.account !== id) };
+      if (e.entry.outdated) return { ...next, outdated: [...next.outdated, toOutdated(e.entry, s.marketId)].sort(byPosition) };
+      if (!e.entry.memo) {
+        const done = e.entry.chain.status === "done" ? [{ account: id, marketId: e.entry.marketId ?? s.marketId }] : [];
+        const open = e.entry.chain.status === "open" ? [{ account: id, marketId: e.entry.marketId ?? s.marketId }] : [];
+        return { ...next, notYours: [...new Set([...s.notYours, id])], reclaimable: [...next.reclaimable, ...done], closable: [...next.closable, ...open] };
+      }
+      const key = e.entry.preUpgrade ? "preUpgrade" : "positions";
+      return { ...next, [key]: [...next[key], toPosition(e.entry, s.marketId)].sort(byPosition) };
     }
-    case "account-gone": return { ...s, positions: s.positions.filter((p) => p.account !== e.account), notYours: s.notYours.filter((a) => a !== e.account) };
+    case "account-gone": {
+      const without = (list: Position[]) => list.filter((p) => p.account !== e.account);
+      return { ...s, positions: without(s.positions), preUpgrade: without(s.preUpgrade), outdated: s.outdated.filter((p) => p.account !== e.account), notYours: s.notYours.filter((a) => a !== e.account), reclaimable: s.reclaimable.filter((r) => r.account !== e.account), closable: s.closable.filter((r) => r.account !== e.account) };
+    }
     case "add-markets": {
       const fresh = e.markets.filter((m) => !s.markets.some((x) => x.id === m.id)).map((m) => ({ ...m, discovered: true as const }));
       return fresh.length ? { ...s, markets: [...s.markets, ...fresh] } : s;
@@ -253,6 +340,8 @@ export function reduce(s: State, e: Event): State {
     case "busy": return { ...s, busy: e.label, error: null, confirm: null };
     case "idle": return { ...s, busy: null };
     case "error": return { ...s, busy: null, error: e.message };
+    case "claims": return { ...s, claims: e.claims };
+    case "self-fill-final": return { ...s, selfFillFinal: [...new Set([...(s.selfFillFinal ?? []), e.account])] };
     case "disconnect": return { ...initialState({ ok: true, markets: s.markets }), marketId: s.marketId, views: s.views, form: s.form, market: s.market, slot: s.slot, now: s.now };
   }
 }
@@ -325,6 +414,8 @@ export function lateClaim(c: Pick<ChainAccount, "status" | "closeFee" | "collate
 export interface PositionView {
   position: Position;
   statusLabelKey: Status;
+  /** OC-07 late path: opened after its window at its fill price, with the close requested at once ("closing at the next price"). */
+  lateOpen: boolean;
   mark: bigint;
   bar: { markPct: number; outside: boolean };
   refreshDue: boolean;
@@ -355,6 +446,7 @@ export function positionView(s: State, p: Position): PositionView {
   return {
     position: p,
     statusLabelKey: c.status,
+    lateOpen: isLateOpen(c, view),
     mark,
     bar: rangeBar(c.lo, mark, c.hi),
     refreshDue,
@@ -369,8 +461,115 @@ export function positionView(s: State, p: Position): PositionView {
   };
 }
 
+export interface PreUpgradeView {
+  position: Position;
+  /** Seconds to the deadline of its status (range expiry, settle or claim window), or null when nothing is running out. */
+  secsLeft: number | null;
+  deadlineLabel: string;
+  graceSecs: number | null;
+  advice: string;
+  /** Closing a Done account needs no proof. Nothing else is offered. */
+  canReclaim: boolean;
+}
+
+export function preUpgradeView(s: State, p: Position): PreUpgradeView {
+  const c = p.chain;
+  const live = c.status === "open" || c.status === "pendingClose";
+  const window = c.status === "closed" ? c.settleWindowSecs : c.status === "forfeited" ? c.claimWindowSecs : null;
+  return {
+    position: p,
+    secsLeft: live ? c.rangeExpiry - s.now : window === null ? null : c.closedTs + window - s.now,
+    deadlineLabel: live ? "Range expires in" : c.status === "forfeited" ? "Claim window ends in" : "Settle window ends in",
+    graceSecs: live ? graceSecondsLeft(c, s.slot) : null,
+    advice: COPY.preUpgradeAdvice[c.status],
+    canReclaim: c.status === "done" && !s.busy,
+  };
+}
+
+export interface OutdatedView {
+  position: Outdated;
+  /** What `refund_outdated` pays for its status (the program's `end_outdated`), and the recorded late-claim penalty taken off it. */
+  refund: bigint;
+  penalty: bigint;
+  /** Only when the program confirmed it. */
+  canRefund: boolean;
+  /** Unconfirmed and open: a close request needs no proof. */
+  canClose: boolean;
+  /** Closing a Done account needs no proof. */
+  canReclaim: boolean;
+}
+
+export function outdatedView(s: State, p: Outdated): OutdatedView {
+  const c = p.chain;
+  const tier = c.collateral + c.openFeePaid;
+  const raw = (tier * BigInt(c.forfeitPenaltyBps)) / 10_000n;
+  const penalty = c.status !== "forfeited" ? 0n : raw < c.collateral ? raw : c.collateral;
+  const refund = c.status === "done" ? 0n : c.status === "pendingOpen" ? tier : c.collateral - penalty;
+  const confirmed = p.check === "confirmed";
+  return { position: p, refund, penalty, canRefund: confirmed && c.status !== "done" && !s.busy, canClose: !confirmed && c.status === "open" && !s.busy, canReclaim: c.status === "done" && !s.busy };
+}
+
 // Funding index at close is on chain for a closed account; for a live estimate the market's current index stands in.
 function payoutFor(p: Position, M: bigint, index: bigint, c: ChainAccount): bigint | null {
   if (c.entryQ64 === 0n || M === 0n) return null;
   return payout({ side: p.side, N: p.N, C: c.collateral, E: c.entryQ64, M, Iclose: index, Isnap: c.fundingSnapshot, maxPayoutMult: BigInt(c.maxPayoutMult) });
+}
+
+// ---- OC-07 self-fill, ZKP-04 claim row -------------------------------------------------------------------------------------------
+
+/** The page offers to fill its owner's pending open this many slots after the earliest fill slot if nobody has (filltarget.ts SELF_FILL_AFTER_SLOTS). */
+export const SELF_FILL_AFTER_SLOTS = 30n;
+/** Slots past the open window after which only the market authority can end a request (program STUCK_OPEN_SLOTS). */
+export const STUCK_OPEN_SLOTS = 216_000n;
+
+/** Still PendingOpen at `request_slot + fill_delay + 30` or later. */
+export function selfFillDue(c: ChainAccount, view: Pick<MarketView, "fillDelaySlots"> | null | undefined, slot: bigint): boolean {
+  if (c.status !== "pendingOpen" || c.requestSlot === undefined || view?.fillDelaySlots === undefined) return false;
+  return slot >= c.requestSlot + BigInt(view.fillDelaySlots) + SELF_FILL_AFTER_SLOTS;
+}
+
+/**
+ * Whether the page shows "Fill it now" for a pending open. The wallet is only ever asked after that click, and only after a simulation passed.
+ * Offered when the request is due and still pending, on an Authority-priced market (a Pyth fill needs the historical update posted first,
+ * which the page cannot do yet; the keeper does), not yet in the authority's stuck range, and not already answered with a final error.
+ */
+export function selfFillOffer(s: State, p: { account: string; marketId: number; chain: ChainAccount }): boolean {
+  const view = s.views[p.marketId] ?? (p.marketId === s.marketId ? s.market : null);
+  if (!view || view.priceKind !== "authority" || !selfFillDue(p.chain, view, s.slot)) return false;
+  if ((s.selfFillFinal ?? []).includes(p.account)) return false;
+  if (view.openWindowSlots === undefined || p.chain.requestSlot === undefined) return false;
+  const end = p.chain.requestSlot + BigInt(view.fillDelaySlots ?? 0) + BigInt(view.openWindowSlots);
+  return s.slot <= end + STUCK_OPEN_SLOTS;
+}
+
+/** The owner's pending opens the page offers to fill now. */
+export function selfFillTargets(s: State): { account: string; marketId: number }[] {
+  return s.positions.filter((p) => selfFillOffer(s, p)).map((p) => ({ account: p.account, marketId: p.marketId }));
+}
+
+/** Program errors after which the page stops offering a fill: the request can only be ended by someone else (or is already ended). */
+export const SELF_FILL_FINAL_ERRORS = ["MarkHistoryWrapped", "NotFillTarget", "WrongStatus"] as const;
+
+/**
+ * A late open (OC-07): PendingClose whose close was requested by the fill itself, so its range expiry is exactly the position's own range
+ * lifetime after the close request. An ordinary close requested in the same second as the fill looks the same on the account, so when the
+ * account's OpenResolved event is known (`lateOpenEvent`, lateopen.ts) it decides, and a refreshed position (`seq` > 1) is never a late open.
+ * Without either, the timing rule is used, and the label only explains why the position is closing.
+ */
+export function isLateOpen(c: ChainAccount, view: Pick<MarketView, "rangeLifetimeSecs"> | null | undefined): boolean {
+  if (c.status !== "pendingClose") return false;
+  // The event decides when it is known, so an ordinary close requested in the same second as the fill is not labelled.
+  if (c.lateOpenEvent !== undefined) return c.lateOpenEvent;
+  // A late open is never refreshed (it goes straight from the fill to PendingClose), so a refreshed position is an ordinary close.
+  if (c.seq !== undefined && c.seq > 1n) return false;
+  const lifetime = c.rangeLifetimeSecs || view?.rangeLifetimeSecs;
+  return lifetime !== undefined && lifetime > 0 && c.rangeExpiry - c.closedTs === lifetime;
+}
+
+/** "Refund waiting" rows: markets where this wallet's claim account holds a balance. */
+export function claimRows(s: State): { marketId: number; coin: string; amount: bigint }[] {
+  return Object.entries(s.claims ?? {})
+    .filter(([, v]) => v > 0n)
+    .map(([id, amount]) => ({ marketId: Number(id), coin: s.markets.find((m) => m.id === Number(id))?.coin ?? `#${id}`, amount }))
+    .sort((a, b) => a.marketId - b.marketId);
 }

@@ -5,20 +5,30 @@
  * MemoryBudget keeps them in this process (one relayer). RedisBudget keeps
  * them in Redis so several relayer instances share the same limits; it speaks
  * the Redis protocol directly over TCP (no client library), using only
- * ZADD / ZREMRANGEBYSCORE / ZCARD / PEXPIRE for hourly counts and INCRBY /
- * GET / PEXPIRE for daily spend. Limits are soft across instances: two
+ * ZADD / ZREMRANGEBYSCORE / ZCARD / PEXPIREAT for hourly counts and INCRBY /
+ * GET / PEXPIREAT for daily spend, plus SET NX PX for the day's client-key salt. Limits are soft across instances: two
  * relayers can both pass a check in the same instant, by at most one request.
  */
 import { connect, type Socket } from "node:net";
 import { connect as tlsConnect } from "node:tls";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import { closeSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 
 export interface BudgetStore {
   countLastHour(key: string): Promise<number>;
   spentToday(key: string): Promise<bigint>;
   record(keys: string[], lamports: bigint): Promise<void>;
+  /**
+   * The random salt for the client-key (IP) hashes of UTC day `day`. Shared by everything that uses
+   * this store that day, gone after SALT_TTL_MS, never derivable from a secret.
+   */
+  daySalt(day: number): Promise<Uint8Array>;
 }
+
+/** The day's salt lives 26 h in Redis: the day plus two hours of overlap for clock skew, then it is unrecoverable. */
+export const SALT_TTL_MS = 26 * 3_600_000;
+/** A client (IP-hash) entry's hourly score is set FORWARD by a random 1 s to 5 min, so it cannot be joined to an account entry by time and only ever counts longer (a stricter limit). */
+export const CLIENT_SCORE_JITTER_MS = 300_000;
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -28,6 +38,15 @@ export class MemoryBudget implements BudgetStore {
   protected hourly = new Map<string, number[]>();
   protected daily = new Map<string, bigint>();
   protected day = today();
+  private salts = new Map<number, Uint8Array>();
+
+  /** A random in-process salt per day. Forgotten with the process. */
+  async daySalt(day: number) {
+    for (const d of this.salts.keys()) if (d < day - 1) this.salts.delete(d);
+    let salt = this.salts.get(day);
+    if (!salt) this.salts.set(day, (salt = randomBytes(32)));
+    return salt;
+  }
 
   protected roll() {
     if (today() !== this.day) {
@@ -65,8 +84,29 @@ export class RespClient {
   private dead = false;
   private closed = false;
 
-  constructor(private url: string) {
+  /** `timeoutMs` bounds connecting and every command; on expiry the call rejects and the socket is dropped (it reconnects on the next command), so a hung Redis fails requests closed instead of hanging them. */
+  constructor(private url: string, private timeoutMs = 2000) {
     this.open();
+  }
+
+  private withTimeout<T>(p: Promise<T>, what: string): Promise<T> {
+    const sock = this.sock; // the connection this call belongs to
+    return new Promise<T>((ok, fail) => {
+      const t = setTimeout(() => {
+        // Only the connection this call used may be dropped. If it was already replaced, a healthy
+        // newer socket must not be destroyed by a stale timer.
+        if (sock === this.sock) {
+          this.dead = true; // reconnect on the next command
+          sock.destroy();
+          this.failAll(new Error(`redis ${what} timed out`)); // drop stale waiters so replies stay aligned on the new connection
+        }
+        fail(new Error(`redis ${what} timed out after ${this.timeoutMs} ms`));
+      }, this.timeoutMs);
+      p.then(
+        (v) => { clearTimeout(t); ok(v); },
+        (e) => { clearTimeout(t); fail(e); },
+      );
+    });
   }
 
   /** (Re)connects; a dropped connection is reopened on the next command. */
@@ -76,22 +116,30 @@ export class RespClient {
     const u = new URL(this.url);
     const tls = u.protocol === "rediss:";
     const port = Number(u.port || 6379);
-    this.sock = tls ? tlsConnect({ host: u.hostname, port, servername: u.hostname }) : connect({ host: u.hostname, port });
-    this.sock.on("data", (d) => this.onData(d));
-    this.sock.on("error", (e) => this.failAll(e));
-    this.sock.on("close", () => {
+    const sock = tls ? tlsConnect({ host: u.hostname, port, servername: u.hostname }) : connect({ host: u.hostname, port });
+    this.sock = sock;
+    // A replaced socket's late events must not touch the new connection's pending commands.
+    sock.on("data", (d) => { if (sock === this.sock) this.onData(d); });
+    sock.on("error", (e) => { if (sock === this.sock) this.failAll(e); });
+    sock.on("close", () => {
+      if (sock !== this.sock) return;
       this.dead = true;
       this.failAll(new Error("redis connection closed"));
     });
     this.ready = new Promise<void>((ok, fail) => {
-      this.sock.once(tls ? "secureConnect" : "connect", () => ok());
-      this.sock.once("error", fail);
+      sock.once(tls ? "secureConnect" : "connect", () => ok());
+      sock.once("error", fail);
+      // A socket destroyed while still connecting emits no "error": settle on close so no waiter hangs.
+      sock.once("close", () => fail(new Error("redis connection closed")));
     }).then(async () => {
       if (u.password) {
         const r = await this.cmd(u.username ? ["AUTH", decodeURIComponent(u.username), decodeURIComponent(u.password)] : ["AUTH", decodeURIComponent(u.password)]);
         if (r instanceof Error) throw r;
       }
     });
+    // Nobody may be awaiting `ready` yet (Redis down at construction): the first command surfaces the
+    // error instead of an unhandled rejection killing the process.
+    this.ready.catch(() => {});
   }
 
   private failAll(e: Error) {
@@ -150,8 +198,8 @@ export class RespClient {
 
   async call(...args: (string | number | bigint)[]): Promise<Reply> {
     if (this.dead && !this.closed) this.open();
-    await this.ready;
-    const r = await this.cmd(args.map(String));
+    await this.withTimeout(this.ready, "connect");
+    const r = await this.withTimeout(this.cmd(args.map(String)), "command");
     if (r instanceof Error) throw r;
     return r;
   }
@@ -276,15 +324,55 @@ export class RedisBudget implements BudgetStore {
     const v = await this.redis.call("GET", `${this.prefix}d:${today()}:${key}`);
     return v === null ? 0n : BigInt(v as string);
   }
+  /**
+   * SET NX then GET: every instance and every restart that day reads the same random salt; once the
+   * key expires nothing can recreate it. Rotation is not derived from any secret.
+   */
+  async daySalt(day: number) {
+    const k = `${this.prefix}salt:${day}`;
+    await this.redis.call("SET", k, randomBytes(32).toString("base64"), "NX", "PX", SALT_TTL_MS);
+    const v = await this.redis.call("GET", k);
+    if (typeof v !== "string") throw new Error("Redis returned no salt");
+    return new Uint8Array(Buffer.from(v, "base64"));
+  }
+  /**
+   * Each key is written in its own step with its own clock reading and a random member (no timestamp
+   * in it), and the client (IP-hash, "c:") entry's score is set forward by a random 1 s to 5 min. A Redis
+   * snapshot therefore cannot match a client entry to an account entry by score or member. Forward
+   * dating makes a client entry count for up to 5 min longer than an hour, so the limit is only ever
+   * stricter, never leakier. Each write also trims that key's entries older than an hour, so no set
+   * (including "global") grows without bound. Hourly keys expire at an hour boundary 2 to 3 hours out
+   * (outliving the longest-counting entry), daily keys at a day boundary, rather than "record time +
+   * ttl", so the remaining TTL leaks nothing.
+   */
   async record(keys: string[], lamports: bigint) {
-    const now = Date.now();
     for (const key of keys) {
+      const now = Date.now();
+      const ahead = key.startsWith("c:") ? 1000 + randomInt(CLIENT_SCORE_JITTER_MS - 1000) : 0;
       const h = `${this.prefix}h:${key}`;
-      await this.redis.call("ZADD", h, now, `${now}:${randomBytes(4).toString("hex")}`);
-      await this.redis.call("PEXPIRE", h, HOUR);
+      await this.redis.call("ZREMRANGEBYSCORE", h, "-inf", now - HOUR);
+      await this.redis.call("ZADD", h, now + ahead, randomBytes(8).toString("hex"));
+      await this.redis.call("PEXPIREAT", h, (Math.floor(now / HOUR) + 3) * HOUR);
       const d = `${this.prefix}d:${today()}:${key}`;
       await this.redis.call("INCRBY", d, lamports);
-      await this.redis.call("PEXPIRE", d, 2 * DAY);
+      await this.redis.call("PEXPIREAT", d, (today() + 2) * DAY);
+    }
+  }
+}
+
+/**
+ * Record spend after a transaction was already sent. A failed write (for example a Redis timeout) is
+ * retried once after a short delay; if it still fails, one log line without any client identifier is
+ * written and the caller carries on, because the transaction cannot be unsent.
+ */
+export async function recordWithRetry(store: BudgetStore, keys: string[], lamports: bigint, delayMs = 250): Promise<void> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await store.record(keys, lamports);
+      return;
+    } catch (e) {
+      if (attempt === 0) await new Promise((r) => setTimeout(r, delayMs));
+      else console.error(`[budget] spend record lost after one retry (${keys.length} keys, ${lamports} lamports): ${(e as Error).message}`);
     }
   }
 }

@@ -7,20 +7,62 @@ set -euo pipefail
 . "$HOME/.cargo/env" 2>/dev/null || true
 export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
 cd "$(dirname "$0")/.."
+. scripts/sbf-common.sh
 
 # LAUNCH_ONLY=1: launchpad-only release. Only ringside_launch is checked and deployed; the perps program is not.
-# The build still covers both programs (plain `anchor build`), so the audited launch .so is byte-for-byte what
+# The build still covers both programs (`anchor build -p` for each; the zk program is excluded, its dev keys only build with devnet), so the audited launch .so is byte-for-byte what
 # the full release builds and nothing else changes; the perps .so is simply never deployed.
 LAUNCH_ONLY=${LAUNCH_ONLY:-0}
 case "$LAUNCH_ONLY" in 1|true|yes) PROGRAMS=(ringside_launch); MODE="launch-only";; *) PROGRAMS=(ringside_launch ringside_perps); MODE="full";; esac
 echo "▸ Release mode: $MODE (${PROGRAMS[*]})"
 
-echo "▸ Building for mainnet (no devnet feature)"
-anchor build > /tmp/ringside-mainnet-build.log 2>&1 || { tail -30 /tmp/ringside-mainnet-build.log; exit 1; }
+echo "▸ Building for mainnet (no devnet feature, SBPFv3)"
+require_sbf_toolchain
+(sbf_build -p ringside_launch && sbf_build -p ringside_perps) > /tmp/ringside-mainnet-build.log 2>&1 || { tail -30 /tmp/ringside-mainnet-build.log; exit 1; }
 if grep -qi "stack offset" /tmp/ringside-mainnet-build.log; then
   grep -i "stack offset" /tmp/ringside-mainnet-build.log | sed -E 's/.*Function ([^ ]+) Stack/\1: Stack/' | sort -u
   echo "✗ A function overflows its 4 KB stack frame. Fix it before deploying."
   exit 1
+fi
+require_sbpfv3 target/deploy/ringside_launch.so target/deploy/ringside_perps.so
+
+# CR-06: verified build. VERIFIABLE=1 rebuilds the programs with solana-verify build (Docker, pinned build image)
+# from a tagged commit with a clean tree, as docs/ADMIN-MULTISIG-RUNBOOK.md asks for mainnet releases, and checks the
+# result is SBPFv3. Without VERIFIABLE=1 the plain build above is kept, and the verified-build command is printed.
+VERIFIABLE=${VERIFIABLE:-0}
+case "$VERIFIABLE" in 1|true|yes) VERIFIABLE=1;; *) VERIFIABLE=0;; esac
+RELEASE_TAG=$(git describe --tags --exact-match HEAD 2>/dev/null || true)
+if [ "$VERIFIABLE" = 1 ]; then
+  command -v solana-verify >/dev/null 2>&1 || { echo "✗ VERIFIABLE=1 needs solana-verify (cargo install solana-verify --locked) and Docker."; exit 1; }
+  command -v docker >/dev/null 2>&1 || { echo "✗ VERIFIABLE=1 needs Docker for solana-verify build."; exit 1; }
+  [ -n "$RELEASE_TAG" ] || { echo "✗ VERIFIABLE=1 builds from a tagged commit, and HEAD ($(git rev-parse --short HEAD)) has no tag. Tag the release commit first."; exit 1; }
+  if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+    echo "✗ VERIFIABLE=1 needs a clean tree at tag $RELEASE_TAG (tracked files are modified)."
+    exit 1
+  fi
+  echo "▸ Verified build of tag $RELEASE_TAG ($(git rev-parse HEAD)) with solana-verify"
+  for p in ringside_launch ringside_perps; do
+    solana-verify build --library-name "$p" --arch v3 --cargo-build-sbf-args="--tools-version $SBF_TOOLS_VERSION" > "/tmp/ringside-verify-$p.log" 2>&1 \
+      || { tail -30 "/tmp/ringside-verify-$p.log"; echo "✗ solana-verify build failed for $p"; exit 1; }
+  done
+  require_sbpfv3 target/deploy/ringside_launch.so target/deploy/ringside_perps.so
+fi
+
+# CR-06: record the SHA-256 of every built program, so audits and multisig signers can compare bytes.
+HASH_FILE=target/deploy/mainnet-sha256.txt
+{
+  echo "# commit $(git rev-parse HEAD) tag ${RELEASE_TAG:-none} mode $MODE build $([ "$VERIFIABLE" = 1 ] && echo solana-verify || echo anchor)"
+  for p in "${PROGRAMS[@]}"; do sha256sum "target/deploy/$p.so"; done
+} > "$HASH_FILE"
+echo "▸ SHA-256 of the built programs (written to $HASH_FILE)"
+sed 's/^/  /' "$HASH_FILE"
+if [ "$VERIFIABLE" = 1 ]; then
+  echo "  Verify later against the deployed programs:"
+  for p in "${PROGRAMS[@]}"; do
+    echo "    solana-verify verify-from-repo -u mainnet-beta --library-name $p --arch v3 --commit-hash $(git rev-parse HEAD) <PROGRAM_ID> https://github.com/Mirrorisor/ringside --cargo-build-sbf-args="--tools-version $SBF_TOOLS_VERSION""
+  done
+else
+  echo "  For a verified build from a tagged commit: VERIFIABLE=1 bash scripts/mainnet.sh"
 fi
 # Program binaries hold addresses as raw bytes, so decode the devnet Raydium ID and search for those.
 if python3 - target/deploy/ringside_launch.so <<'PY'

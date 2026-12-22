@@ -1,6 +1,6 @@
 # Ringside
 
-A Solana token launchpad that gives every token a perpetual futures market from its first block. Tokens graduate to Raydium when their curve sells out, and Helius Solana Privacy Rings handle private funding and payouts.
+A Solana token launchpad that gives every token a perpetual futures market from its first block. Tokens graduate to Raydium when their curve sells out, and Helius Solana Privacy Rings are wired in for shielded balances. Rings funding is currently linkable (the depositor can be tied to the trading account) and is disabled as a private path pending a ring-program redesign.
 
 **Status: running end to end on devnet, not audited.** Don't deploy to mainnet with real funds until the launch checklist in the spec (Roadmap → Mainnet launch checklist) is complete.
 
@@ -13,7 +13,7 @@ This code is public and **unaudited**. Treat it as a reference for review, not s
 - **Mainnet keys:** upgrade authority, admin and treasury go to a Squads multisig; the manual SOL price authority goes to a key nobody holds. `initialize_global` and `initialize_vault` accept only the program's upgrade authority, so initialize first (deployer key) and then hand the upgrade authority to the multisig; `init-mainnet.ts` checks every field of anything already initialized. Fixes from the pre-audit review are listed in [docs/security-fixes.md](docs/security-fixes.md).
 - **Transport, secrets, backups and post-quantum posture:** HTTPS is TLS 1.3 only with the post-quantum hybrid X25519MLKEM768 (checked in CI and daily against the live site), SSH is keys only with post-quantum key exchange, server secrets are 256-bit HMAC keys and backups are age-encrypted to a post-quantum recipient. User wallets stay Ed25519 until Solana's own migration, so this is "post-quantum encrypted, PQ-ready", not "quantum proof". See [docs/security.md](docs/security.md).
 - **Paper-app privacy:** profiles are private by default, the leaderboard shows per-season pseudonyms instead of wallets (with a configurable delay), PnL cards never show a wallet and copy trading needs the leader's explicit opt-in; existing profiles were made private by a one-time migration. See [docs/privacy.md](docs/privacy.md). The on-chain programs are unchanged and public.
-- **Privacy:** Helius Rings' first mainnet ring hides amounts, not who sent to whom. Don't rely on Ringside's private funding to unlink wallets until that's verified on chain.
+- **Privacy:** Rings funding is linkable today. With `@heliuslabs/spr` 0.9.0-alpha the shield-in deposit publishes the recipient's owner key and the withdrawal names it again, so anyone reading the chain can tie a trading account to its depositor, whichever key signs. `fundTradingAccount` therefore refuses, and `shieldIn`/`shieldOut` need `allowLinkable: true`. Do not present Rings funding as private until a ring-program design (owner hidden inside a ring) replaces it. Rings hide amounts, not who paid whom.
 - **No licence.** All rights reserved; you may read the code, not reuse it.
 
 ## What works on devnet today
@@ -22,19 +22,35 @@ This code is public and **unaudited**. Treat it as a reference for review, not s
 | --- | --- |
 | Launch a token on the bonding curve, buy and sell | App click-through and smoke test |
 | Perp market from launch: open and close through the relayer (trading account holds 0 SOL), keeper fills | App click-through, sponsored-order test |
-| Private funding with Rings: shield in, fund a fresh trading account, trade, shield out | `rings-devnet.ts` |
+| Linkable Rings plumbing test (not private): shield in, fund a fresh trading account, trade, shield out | `rings-devnet.ts` |
 | Graduation: curve sells out → keeper migrates to a Raydium CPMM pool at the curve's final price, LP burned → perp market moves to Tier 1 and prices from the pool | `graduation-devnet.ts`, plus buy/sell on Raydium and a perp round trip on a graduated token in the app |
 | SOL/USD from Pyth (sponsored feed, or the keeper's own verified update) | `graduation-devnet.ts` step 2 |
+
+## How a launch opens
+
+A token can open with an **opening batch** instead of a first-come race on the curve.
+
+**Opening windows are devnet-only for now**, until an outside audit. A launch program built without the `devnet` feature refuses `create_token` with a window, and the app offers none on mainnet: there every launch opens at once.
+
+1. **Window.** The creator picks a window when launching: 150, 300 or 750 slots (about 1, 2 or 5 minutes; the app's default is 2 minutes). The program also allows no window, which is the old instant opening. During the window nobody can buy or sell on the curve. Anyone can deposit SOL (`deposit_open`, at least 0.01 SOL on mainnet), and the creator's dev buy is a deposit too, at the same price as everyone.
+2. **Cross.** Once the window has ended, anyone can cross the batch (`cross_open`; the keeper does it, and the first claim does it if nobody has). The whole batch is one buy on the curve at one price, with the normal fees. Its fill is capped at 25% of the curve supply (the program accepts a cap of 10% to 25%), so the batch alone can't sell the curve out. When the cap binds, the SOL it didn't spend goes back to the depositors pro rata. With the 25% cap the batch's average price, fees included, is at most about 1.24 times the launch price, and the price right after the cross at most about 1.51 times.
+3. **Claims.** Each deposit claims its share of the tokens and of the unspent SOL (`claim_open`, permissionless, both floored). The tokens can only go to the depositor's own token account and the SOL and the deposit account's rent only to the depositor. The creator's share goes into the dev lock and stays locked for 7 days from the claim (`claim_open_dev`). That last claim fails if the creator's wallet is empty and the refund is under the rent minimum of an empty account (about 0.0009 SOL); sending the wallet a little SOL clears it.
+4. **Limit prices.** A deposit can name the highest average price it will pay (`deposit_open_limit`), from 32 steps of 1.5% between 1.015 and 1.48 times the launch price (the app offers those a batch can reach, up to 1.225x); a plain deposit has no limit. The cross fills the highest limits first and stops where the batch's average curve price (before fees) would pass the limit of the next deposits in line: those fill in part, pro rata, and the ones below get all their SOL back. Every deposit that fills pays the same average price. A wallet's later deposits keep the limit of its first. The 25% cap still applies on top, and it cuts the lowest limits that fill first.
+5. **Market.** The curve opens for ordinary buys at the cross. **Selling opens 300 slots (about 2 minutes) later**; claims stay open meanwhile. A sell during the pause is refused, and a sell never crosses a batch. The pause gives claims time to be paid (they are paid one at a time) and, with the 25% cap, reduces the edge of whoever sells first, without removing it: the price after the cross is above the batch average, and the first to sell after the pause gets the better price. A curve that sells out during the pause migrates once it is over. A coin that sells out before selling opens gets no perps market: none can be made before the pause is over, or for a curve that is sold out. The perps program refuses a new market or an increase order on a token until selling has opened. A market created within 750 slots of the cross starts its price band at the price right after the cross. Heavy buying during the pause can leave the average price outside the 15% band, so new perps positions wait for the band to catch up. If much of the batch is sold at once, the average price can sit outside the 15% band for a while, and new perps positions are refused until the band has caught up (it moves at most 15% per 750 slots).
+
+**Pause.** While the launch program is paused nothing crosses a batch: `cross_open`, buys, sells and both claim instructions refuse, and no new deposit is taken. Deposits already made wait in the curve until it is unpaused. Claims of a batch that had already crossed keep working.
+
+What this protects against, and what it doesn't, is in [docs/token-safety.md](docs/token-safety.md#the-opening-batch-on-ringside-launches).
 
 ## Layout
 
 | Path | What it is |
 | --- | --- |
-| `programs/ringside_launch` | Token creation, 800M-token constant-product bonding curve, TWAP accumulator, 7-day dev-buy lock, permissionless `migrate` into Raydium CPMM |
+| `programs/ringside_launch` | Token creation, opening batch (deposit window, one cross price, pro-rata claims), 800M-token constant-product bonding curve, TWAP accumulator, 7-day dev-buy lock, permissionless `migrate` into Raydium CPMM |
 | `programs/ringside_perps` | USDC vault, per-token markets, two-step orders, funding, liquidation, risk budget, ADL, `graduate_market` (pool TWAP pricing), `refresh_sol_price` (Pyth) |
 | `client/src/keeper.ts` | Fills orders, liquidates, cranks funding and the band, runs ADL, refreshes Pyth, migrates sold-out curves and graduates their markets, forfeits non-graduated creator fees after 30 days |
 | `client/src/relayer.ts` | Fee relayer: co-signs for trading accounts after policy checks and a simulated spend cap |
-| `client/src/rings.ts` | Rings privacy rails: shield in, fund a trading account, shield out, private payouts |
+| `client/src/rings.ts` | Rings rails: shield in, fund a trading account, shield out, shielded payouts. Linkable today; funding is disabled as a private path (see Privacy) |
 | `client/src/graduation.ts`, `client/src/pyth.ts` | Raydium addresses and migrate/graduate instructions; Pyth poster |
 | `client/app` | Devnet web app (Vite): launch, spot (curve or Raydium), perps via the relayer, positions, faucet |
 | `tests/tests/flow.rs` | End-to-end test: launch, buy, LP deposit, market, caps, open, close, skew cap, crash and liquidation |
@@ -45,11 +61,12 @@ This code is public and **unaudited**. Treat it as a reference for review, not s
 
 ```sh
 cargo test -p ringside_perps -p ringside_launch     # unit tests, incl. Pyth parsing on live account bytes and pool TWAP
-(cd tests && cargo test)                           # end-to-end perps flow
+(cd tests && cargo test)                           # end-to-end perps flow (launch built as for mainnet)
+(cd tests && cargo test --test flow --features opening-tests)   # the same, with opening windows
 (cd tests-graduation && cargo test)                # migrate into real Raydium CPMM, graduate_market, pool dump vs band
 (cd client && npm i && npm test)                   # relayer policy, server and address tests (16)
 python3 sim/replay.py sim/data/launch-data.json    # risk replay on real launch data, ~10 s
-anchor build -- --features devnet                  # SBF build (Anchor 0.31.1); check for stack-frame warnings
+( . scripts/sbf-common.sh && require_sbf_toolchain && sbf_build -- --features devnet && require_sbpfv3 target/deploy/*.so )   # SBPFv3 build with the ELF check; check for stack-frame warnings. Plain `anchor build` emits SBPFv0, which devnet refuses
 ```
 
 The `devnet` feature gives curves 0.5 virtual SOL (so a curve sells out for ~1.5 SOL), uses Raydium's devnet program and config, and allows larger caps for testing. Build without it for mainnet.
@@ -71,7 +88,7 @@ The fetcher is tested against hand-written fixtures of GeckoTerminal's documente
 ## Devnet
 
 - `bash scripts/devnet.sh` — first-time setup: toolchain, wallet, build, deploy, smoke test.
-- `bash scripts/upgrade.sh` — rebuilds with the devnet feature, **refuses to deploy if any function overflows the 4 KB SBF stack frame**, upgrades only programs that changed, restarts the keeper and relayer, and runs the graduation and Pyth test.
+- `bash scripts/upgrade.sh` — rebuilds with the devnet feature, **refuses to deploy if any function overflows the 4 KB SBF stack frame**, upgrades only programs that changed, restarts the keeper and relayer, and runs the graduation and Pyth test. It upgrades the launch program, resizes every curve, and only then upgrades perps. Do not deploy a zk build from this tree before the curves are resized (`zk-upgrade.sh` and `devnet.sh` check).
 - `bash scripts/services.sh` / `scripts/app.sh` — keeper and relayer, then the web app on :5173. `services.sh start|stop|status indexer|social|sponsor` manages the backend services (see Services).
 - On Windows, run these in WSL (Ubuntu) from a copy in the Linux home; the `.bat` launchers in Documents do that.
 
@@ -129,6 +146,8 @@ Launch-only build: `VITE_PERPS=0 VITE_NETWORK=mainnet npx vite build`; keeper: `
 - **Creator-fee forfeit.** The keeper forfeits the locked 80% of creator fees on curves that have not graduated 30 days after launch (every 10 minutes at most, `FORFEIT_EVERY_MS`; `FORFEIT_CRANK=0` turns it off).
 - **Forfeited SOL becomes protocol-owned liquidity.** `npx tsx scripts/treasury.ts forfeits [--dry-run]` (also the first step of `sweep`) scans the launch program's finalized transactions for `CreatorFeesForfeited`, and when the running wallet is the `fee_recipient` swaps exactly the forfeited-but-unconverted SOL to USDC (mainnet, Jupiter, keeping `SOL_RESERVE`) and calls `deposit_to_treasury`. Cursor, running totals and processed signatures live in `FORFEIT_STATE_FILE` (default `./forfeit-state.json`; keep it between runs, it is the audit trail). `--dry-run` / `FORFEIT_DRY_RUN=1` reports without sending or writing. **First run:** with no state file it refuses to read the launch program's whole history; set `FORFEIT_START_SIGNATURE` (any launch-program transaction signature from before the first forfeit, which can only happen 30 days after the 20/80 upgrade; it becomes the cursor) or `FORFEIT_START_SLOT` (older transactions are ignored). Both are ignored once the state file exists.
 - **Sponsorship fee.** With `FEE_RECOVERY_TREASURY` set, the relayer requires a small USDC transfer to that treasury in each sponsored order; the app adds it automatically from `/v1/info`.
+- **Relayer ATA and per-IP settings.** `SPONSORED_MINTS` (comma list of the perps market's USDC mint) is required on any non-mainnet cluster; mainnet defaults to USDC. Use `SPONSORED_MINTS=none` for a launchpad-only deployment (no ATA is ever sponsored); `scripts/services.sh` passes the market's USDC when perps is on and `none` otherwise. `RINGS_MIN_SPONSORED_WITHDRAWAL` (base units, default 5 USDC) is the smallest Rings withdrawal whose ATA is created. Per-IP limits: 60 requests an hour and `perClientDailyLamports`, default 0.05 SOL a day (fee and rent included). Users behind a shared IP (office, mobile carrier NAT) can hit that cap and see `client_budget` refusals; it is configurable through `RelayerLimits.perClientDailyLamports`.
+- **What the relayer keeps, and for how long.** Per trading account (`a:<address>`): hourly request times (entries count for an hour; the keys can linger 2 to 3 hours) and lamports spent per UTC day (2 days). Per client (`c:<hash>`): the same, where the hash is an HMAC of the IP under that day's salt, never the IP. With `REDIS_URL` the salt is 32 random bytes written on first use (not at start) with `SET NX` and a 26 hour expiry, re-read every minute, so every instance and restart that day shares it and the live store cannot recreate it after it expires; without Redis it is a random in-process salt, so per-IP limits reset on restart and are not shared. **A Redis snapshot or backup taken within those 26 hours keeps the salt and the `c:` keys permanently, and the IPv4 space can then be brute-forced against them. Exclude Redis from backups, or encrypt them.** `RELAYER_IP_SECRET` (32+ characters, optional) adds a second HMAC layer keyed by the secret (the old `RELAYER_IP_SALT` is ignored, and the relayer warns if it is still set). Hourly client entries are written separately with a random member and a score set forward by 1 second to 5 minutes, so a snapshot cannot match them to an account's entries by time, and the hourly limit is never looser. Daily lamport totals of a client and of an account can still be matched by amount, especially when one IP uses one account; this is not hidden. The separate sponsor service (`sponsor.ts`) still writes matching timestamps for client and user: known, out of scope for this fix. The relayer logs signatures and refusal codes, not IPs.
 - **Protocol-owned liquidity ($RING).** The keeper compounds protocol fees into treasury LP shares hourly (`COMPOUND_PROTOCOL_FEES=0` turns it off). `npx tsx scripts/treasury.ts sweep` (treasury key as `ANCHOR_WALLET`, `RING_MINT` set) claims $RING's creator fees and deposits them; `treasury.ts limits <mint> 0 1` keeps $RING's market reduce-only. See the spec's $RING section.
 
 ## Services
@@ -149,6 +168,8 @@ The backend for the social trading app lives in `client/src`. Build once with `c
 Receives Helius webhooks, stores trades, SOL transfers and launches in SQLite, and serves the feed, wallet stats, token risk flags and leaderboard. Payloads in Helius's enhanced-transaction format and in the newer parsed-events format are both parsed. Sponsor, relayer and fee wallets (`INDEXER_SPONSOR_ADDRESSES`) are never taken as the trader.
 
 Run: `HELIUS_WEBHOOK_SECRET=... node dist/indexer/main.js`. Routes: `POST /webhooks/helius`, `GET /feed`, `/wallet/:addr`, `/token/:mint/flags`, `/leaderboard`, `/health`.
+
+Opening batches: a deposit is stored as a buy with SOL and no tokens, and its claim as a buy with tokens, both with `source` `RINGSIDE_LAUNCH_BATCH` (a creator's windowed dev buy is a deposit too). The claim's `quoteAmount` is negative: the SOL it refunded, so cost basis and volume count what was really spent (never below zero). A claim that delivered no tokens is recorded as the whole deposit coming back; its coin is found from the curve, once the deposit is indexed. When the refund of a claim cannot be told apart from other balance changes in the transaction, that wallet's batch rows for the coin are left out of volume, cost and realised PnL (trade counts still include them; curve trades count as usual). The program's `OpeningClaimed` event is in the logs only, which the webhook payloads do not carry. A batch row is kept apart from a curve trade of the same coin in the same transaction (the trades table is keyed by `source` too; an older database is converted on start). A batch buy counts as two trades in trade counts. Launches keep their window (`launches.window_slots`, added to an older database on start). `/token/:mint/flags` leaves the batch out of snipers and bundles, gives `openingWindowSlots`, and for a windowed launch starts the snipe clock at the first open-market trade, because the market only opens at the cross.
 
 | Variable | Default | Required | Purpose |
 | --- | --- | --- | --- |
@@ -420,7 +441,7 @@ The shared Ringside perps client, used by the copy engine and the app: PDA deriv
 - **Graduation is permissionless and cannot be pre-empted.** Anyone can call `migrate` and `graduate_market`. The pool is created at a PDA of the launch program (`[raydium_pool, mint]`) that signs Raydium's `initialize`, so creating Raydium's canonical pool first does not block it; perps stores the pool in the market at `graduate_market` and checks every Raydium account against it. Markets that graduated earlier keep the canonical pool.
 - **Fee caps, fixed recipients (launch program).** `set_fees` and `initialize_global` refuse a launch fee above 0.5 SOL or a graduation fee above 2 SOL (0.1 SOL with the `devnet` feature), and never above 10% of what a curve raises, so the pool is always funded; `migrate` clamps a stored fee to the same bound. Mainnet uses 0.02 SOL and 1.5 SOL, devnet 0.05 SOL. The trade fee rates (0.5% protocol, 0.3% creator, 0.2% insurance) and both recipients are set once at `initialize_global` (total capped at 5%) and have no setter: the recipients must be the treasury / multisig from the start (`init-mainnet.ts` refuses the deployer key and the system address). `migration_authority` is stored but unused; it grants no power. Changing any of these needs a program upgrade, which the multisig controls.
 - **Graduation reserve.** `migrate` keeps 0.2 SOL (`POOL_CREATION_RESERVE`) out of the raised SOL for Raydium's create-pool fee (0.15 SOL today, read from Raydium's AmmConfig) plus about 0.045 SOL of rent; whatever is left is swept to the fee recipient. If Raydium raises the fee so that fee + 0.05 SOL (`RAYDIUM_RENT_ALLOWANCE`) no longer fits, `migrate` fails up front with `PoolReserveTooSmall` and moves nothing. The fix is a program upgrade that raises `POOL_CREATION_RESERVE`; curves that already sold out stay migratable afterwards.
-- **Rings for unlinkability, not hidden positions.** Positions are public; Rings break the link between a trader's identity wallet and their trading account.
+- **Positions are public, and Rings funding is not unlinkable yet.** The intent was for Rings to break the link between a trader's identity wallet and their trading account. With the current SDK the link is in the deposit itself, so that is disabled until a ring-program redesign.
 
 ## Lessons from devnet (kept here so they aren't relearned)
 
