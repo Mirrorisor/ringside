@@ -49,12 +49,15 @@ function tagged(tag: string, seed: Uint8Array): Uint8Array {
   return sha256(buf);
 }
 
+/** The master secret before it is reduced into the proof curve's field (legacy.ts reduces it into the old one). Never log or transmit it. */
+export const masterSeed = (signature: Uint8Array): bigint => bytesToBigBE(tagged("ringside-zk-master", sha256(signature)));
+
 /** Never log or transmit the result. */
 /** `viewSecret` is the X25519 secret of the wallet's view key (see share.ts): positions shared with this wallet are sealed to its public half. */
 export async function deriveKeys(signature: Uint8Array): Promise<{ masterSecret: bigint; memoKey: Uint8Array; viewSecret: Uint8Array }> {
   const seed = sha256(signature);
   return {
-    masterSecret: bytesToBigBE(tagged("ringside-zk-master", seed)) % FIELD_P,
+    masterSecret: masterSeed(signature) % FIELD_P,
     memoKey: tagged("ringside-zk-memo", seed),
     viewSecret: tagged("ringside-zk-view", seed),
   };

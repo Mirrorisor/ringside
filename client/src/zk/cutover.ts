@@ -40,6 +40,8 @@ export interface CutoverReadiness {
   blocking: number;
   ready: boolean;
   reasons: string[];
+  /** The reason in `reasons` for accounts not Done: the only one an operator may override (`--strand-accounts`). */
+  blockingReason?: string;
 }
 
 /** Whether an upgrade in place may go ahead: the feature is active and no account still needs a BN254 proof. */
@@ -52,6 +54,7 @@ export function cutoverReadiness(feature: FeatureState, statuses: ZkStatus[]): C
   const blocking = statuses.length - counts.Done;
   const reasons: string[] = [];
   if (!feature.active) reasons.push(feature.exists ? "SIMD-0388 (BLS12-381 syscalls) is not active on this cluster yet" : "SIMD-0388 feature account not found on this cluster");
-  if (blocking > 0) reasons.push(`${blocking} account(s) still need a BN254 proof (every status but Done); settle or sweep them first, or deploy to a fresh program id`);
-  return { counts, blocking, ready: reasons.length === 0, reasons };
+  const blockingReason = blocking > 0 ? `${blocking} account(s) still need a proof from the deployed build (every status but Done); settle or sweep them first, or deploy to a fresh program id` : undefined;
+  if (blockingReason) reasons.push(blockingReason);
+  return { counts, blocking, ready: reasons.length === 0, reasons, blockingReason };
 }

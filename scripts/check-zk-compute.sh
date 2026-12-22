@@ -44,6 +44,8 @@ fi
 cd client
 npm ci --no-audit --no-fund
 npm run build
+# The upgrade gate finds the verifying keys in the program by their bytes: prove that on this real build and its vk.rs.
+node scripts/zk-vk-in-binary.mjs ../target/deploy/ringside_zk_perps.so
 PATH="${VALIDATOR_BIN:+$VALIDATOR_BIN:}$PATH" node scripts/measure-compute.mjs --out "$out"
 node scripts/check-compute-budgets.mjs "$out"
 echo "zk compute checks passed ($out)"

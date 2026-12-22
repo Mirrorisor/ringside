@@ -27,6 +27,14 @@ const hasCode = (message: string, codes: number[]): boolean =>
 /** True when the error is StaleMark or BadPriceAccount (by name or by number). */
 export const isPriceUnavailable = (message: string, codes: number[]): boolean => /\b(StaleMark|BadPriceAccount)\b/.test(message) || hasCode(message, codes);
 
-/** What to show for a failed action: plain copy for a moved or unavailable price, otherwise the message unchanged. */
-export const friendlyError = (message: string, codes: number[], unavailableCodes: number[] = []): string =>
-  isPriceMoved(message, codes) ? COPY.priceMoved : isPriceUnavailable(message, unavailableCodes) ? COPY.priceUnavailable : message;
+/** Anchor custom error number of BadProof: what a tab left open across a program upgrade gets. */
+export function proofRefusedCodes(idl: { errors?: { code: number; name: string }[] }): number[] {
+  return (idl.errors ?? []).filter((e) => e.name === "BadProof").map((e) => e.code);
+}
+
+/** What to show for a failed action: plain copy for a moved or unavailable price or a refused proof, otherwise the message unchanged. */
+export const friendlyError = (message: string, codes: number[], unavailableCodes: number[] = [], refusedCodes: number[] = []): string =>
+  isPriceMoved(message, codes) ? COPY.priceMoved
+    : isPriceUnavailable(message, unavailableCodes) ? COPY.priceUnavailable
+    : /\bBadProof\b/.test(message) || hasCode(message, refusedCodes) ? COPY.proofRefused
+    : message;
