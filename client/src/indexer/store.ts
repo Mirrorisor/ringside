@@ -33,7 +33,8 @@
  *  - /wallet stats are unaffected (they show the wallet's raw history).
  */
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { applyTrade, compareTrades, type LeaderboardMetric } from "./stats.js";
+import { applyTrade, isUncosted, compareTrades, type LeaderboardMetric } from "./stats.js";
+import { RINGSIDE_LAUNCH_BATCH_SOURCE } from "./types.js";
 import { DEAD_PRICE_DROP, DEAD_QUIET_AFTER_SECONDS, DEAD_WINDOW_SECONDS, GRADUATED_SOURCE, isSerialRugger, type CoinStatus, type CreatorCoin, type CreatorStats } from "./creators.js";
 import type { Launch, ParsedTx, Quote, SolTransfer, Trade } from "./types.js";
 
@@ -84,6 +85,8 @@ export interface Store {
    * traded). Idempotent per (signature, wallet, mint); returns how many were new.
    */
   addTrades(trades: Trade[]): number;
+  /** Mints whose opening-batch refund to `wallet` could not be read (see `isUncosted` in stats.ts). */
+  unknownRefunds(wallet: string): string[];
   /** A creator's launch history, as SQL aggregates over launches and per-mint stats. */
   creatorStats(creator: string, nowSec: number): CreatorStats;
   /** A creator's most recent coins, newest first. */
@@ -108,6 +111,15 @@ CREATE TABLE IF NOT EXISTS transactions (
   timestamp INTEGER NOT NULL,
   ingested_at INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- Curves of opening batches and their coins: a claim names only the curve.
+CREATE TABLE IF NOT EXISTS opening_curves (curve TEXT PRIMARY KEY, mint TEXT NOT NULL);
+-- Claims with no tokens whose coin, or deposit, is not indexed yet.
+CREATE TABLE IF NOT EXISTS empty_claims (
+  curve TEXT NOT NULL, wallet TEXT NOT NULL, signature TEXT NOT NULL, refund REAL, slot INTEGER NOT NULL, timestamp INTEGER NOT NULL,
+  PRIMARY KEY (curve, wallet, signature)
+);
+-- (wallet, coin) whose opening-batch refund could not be read: their batch rows carry no volume or cost.
+CREATE TABLE IF NOT EXISTS unknown_refunds (wallet TEXT NOT NULL, mint TEXT NOT NULL, PRIMARY KEY (wallet, mint));
 CREATE TABLE IF NOT EXISTS trades (
   signature TEXT NOT NULL,
   wallet TEXT NOT NULL,
@@ -338,11 +350,17 @@ export class SqliteStore implements Store {
   private ingestOne(tx: ParsedTx): boolean {
     const r = this.q("INSERT OR IGNORE INTO transactions (signature, slot, timestamp, ingested_at) VALUES (?, ?, ?, ?)").run(tx.signature, tx.slot, tx.timestamp, Date.now());
     if (Number(r.changes) === 0) return false;
-    const ins = this.q(`INSERT OR IGNORE INTO trades (${TRADE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    for (const t of tx.trades) {
-      const tr = ins.run(t.signature, t.wallet, t.mint, t.side, t.tokenAmount, t.quote, t.quoteAmount, t.slot, t.timestamp, t.source);
-      if (Number(tr.changes) > 0) { this.aggregateTrade(t); this.updateTokenStats(t); }
-    }
+    const cur = this.q("INSERT OR IGNORE INTO opening_curves (curve, mint) VALUES (?, ?)");
+    for (const c of tx.curves ?? []) cur.run(c.curve, c.mint);
+    const unknown = tx.trades.filter((t) => t.source === RINGSIDE_LAUNCH_BATCH_SOURCE && t.exact === false)
+      .filter((t) => Number(this.q("INSERT OR IGNORE INTO unknown_refunds (wallet, mint) VALUES (?, ?)").run(t.wallet, t.mint).changes) > 0);
+    for (const t of tx.trades) this.insertTrade(t);
+    // Rows of these coins already counted are counted again, without the batch.
+    for (const t of unknown) this.dropBatchFromAggregates(t.wallet, t.mint);
+    const pending = this.q("INSERT OR IGNORE INTO empty_claims (curve, wallet, signature, refund, slot, timestamp) VALUES (?, ?, ?, ?, ?, ?)");
+    for (const c of tx.emptyClaims ?? []) pending.run(c.curve, c.wallet, c.signature, c.refund ?? null, c.slot, c.timestamp);
+    const touched = [...(tx.curves ?? []), ...(tx.emptyClaims ?? [])].map((c) => c.curve);
+    if (touched.length) this.recordEmptyClaims(touched);
     const trs = this.q("INSERT OR IGNORE INTO sol_transfers (signature, idx, from_addr, to_addr, lamports, slot, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)");
     tx.transfers.forEach((t, i) => {
       trs.run(t.signature, i, t.from, t.to, t.lamports, t.slot, t.timestamp);
@@ -358,17 +376,56 @@ export class SqliteStore implements Store {
     let n = 0;
     db.exec("BEGIN IMMEDIATE");
     try {
-      const ins = this.q(`INSERT OR IGNORE INTO trades (${TRADE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-      for (const t of trades) {
-        const tr = ins.run(t.signature, t.wallet, t.mint, t.side, t.tokenAmount, t.quote, t.quoteAmount, t.slot, t.timestamp, t.source);
-        if (Number(tr.changes) > 0) { this.aggregateTrade(t); this.updateTokenStats(t); n++; }
-      }
+      for (const t of trades) if (this.insertTrade(t)) n++;
       db.exec("COMMIT");
       return n;
     } catch (e) {
       db.exec("ROLLBACK");
       throw e;
     }
+  }
+
+  /** Inserts one trade and folds it into the aggregates; false if it was there already. */
+  private insertTrade(t: Trade): boolean {
+    const r = this.q(`INSERT OR IGNORE INTO trades (${TRADE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(t.signature, t.wallet, t.mint, t.side, t.tokenAmount, t.quote, t.quoteAmount, t.slot, t.timestamp, t.source);
+    if (Number(r.changes) === 0) return false;
+    this.aggregateTrade(t);
+    this.updateTokenStats(t);
+    return true;
+  }
+
+  /**
+   * Turns claims with no tokens on `curves` into trades once their coin is known. The whole deposit
+   * came back, so where the transaction does not show the refund it is what the wallet deposited.
+   */
+  private recordEmptyClaims(curves: string[]) {
+    const rows = this.q(`SELECT e.curve, e.wallet, e.signature, e.refund, e.slot, e.timestamp, c.mint FROM empty_claims e
+      JOIN opening_curves c ON c.curve = e.curve WHERE e.curve IN (SELECT value FROM json_each(?))`).all(JSON.stringify(curves)) as Row[];
+    for (const r of rows) {
+      const [wallet, mint] = [r.wallet as string, r.mint as string];
+      const deposited = () => (this.q("SELECT SUM(quote_amount) AS s FROM trades WHERE wallet = ? AND mint = ? AND quote = 'SOL' AND source = ? AND token_amount = 0 AND quote_amount > 0")
+        .get(wallet, mint, RINGSIDE_LAUNCH_BATCH_SOURCE) as Row).s as number | null;
+      const refund = (r.refund as number | null) ?? deposited();
+      if (!(refund! > 0)) continue;
+      this.insertTrade({ signature: r.signature as string, wallet, mint, side: "buy", tokenAmount: 0, quote: "SOL", quoteAmount: -refund!, slot: r.slot as number, timestamp: r.timestamp as number, source: RINGSIDE_LAUNCH_BATCH_SOURCE });
+      this.q("DELETE FROM empty_claims WHERE curve = ? AND wallet = ? AND signature = ?").run(r.curve as string, wallet, r.signature as string);
+    }
+  }
+
+  unknownRefunds(wallet: string): string[] {
+    return this.q("SELECT mint FROM unknown_refunds WHERE wallet = ? ORDER BY mint").all(wallet).map((r) => r.mint as string);
+  }
+
+  private uncosted(wallet: string, mint: string): ReadonlySet<string> {
+    return this.q("SELECT 1 FROM unknown_refunds WHERE wallet = ? AND mint = ?").get(wallet, mint) ? new Set([mint]) : new Set();
+  }
+
+  private dropBatchFromAggregates(wallet: string, mint: string) {
+    this.q(`UPDATE agg_hourly SET volume = (SELECT COALESCE(SUM(t.quote_amount), 0) FROM trades t INDEXED BY trades_wallet_mint
+        WHERE t.wallet = agg_hourly.wallet AND t.mint = agg_hourly.mint AND t.quote = agg_hourly.quote AND t.timestamp / ${AGG_BUCKET_SECONDS} = agg_hourly.hour AND t.source <> ?)
+      WHERE wallet = ? AND mint = ?`).run(RINGSIDE_LAUNCH_BATCH_SOURCE, wallet, mint);
+    this.rebuildPosition(wallet, mint, "SOL");
   }
 
   /** Folds one new (already inserted) trade into its mint's stats; an earlier first trade recomputes the mint. */
@@ -425,16 +482,17 @@ export class SqliteStore implements Store {
   /** Volume, counts and (in trade order) realised PnL of one new trade. */
   private aggregateTrade(t: Trade) {
     const hour = hourOf(t.timestamp);
+    const uncosted = t.source === RINGSIDE_LAUNCH_BATCH_SOURCE && isUncosted(t, this.uncosted(t.wallet, t.mint));
     this.q(`INSERT INTO agg_hourly (wallet, mint, quote, hour, volume, trades, buys, sells) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
       ON CONFLICT (wallet, mint, quote, hour) DO UPDATE SET volume = volume + excluded.volume, trades = trades + 1, buys = buys + excluded.buys, sells = sells + excluded.sells`)
-      .run(t.wallet, t.mint, t.quote, hour, Number.isFinite(t.quoteAmount) ? t.quoteAmount : 0, t.side === "buy" ? 1 : 0, t.side === "sell" ? 1 : 0);
+      .run(t.wallet, t.mint, t.quote, hour, !uncosted && Number.isFinite(t.quoteAmount) ? t.quoteAmount : 0, t.side === "buy" ? 1 : 0, t.side === "sell" ? 1 : 0);
     const p = this.q("SELECT token_amount, cost_basis, last_ts, last_slot, last_sig FROM positions WHERE wallet = ? AND mint = ? AND quote = ?").get(t.wallet, t.mint, t.quote) as PositionRow | undefined;
     if (p && compareTrades(t, { timestamp: p.last_ts, slot: p.last_slot, signature: p.last_sig }) < 0) {
       this.rebuildPosition(t.wallet, t.mint, t.quote);
       return;
     }
     const state = { tokenAmount: p?.token_amount ?? 0, costBasis: p?.cost_basis ?? 0 };
-    const pnl = applyTrade(state, t);
+    const pnl = uncosted ? null : applyTrade(state, t);
     if (pnl !== null) this.addPnl(t.wallet, t.mint, t.quote, hour, pnl);
     this.savePosition(t.wallet, t.mint, t.quote, state, t);
     if (!p) this.markWashForNewPosition(t.wallet, t.mint);
@@ -456,7 +514,9 @@ export class SqliteStore implements Store {
     this.q("UPDATE agg_hourly SET pnl = 0, realised = 0 WHERE wallet = ? AND mint = ? AND quote = ?").run(wallet, mint, quote);
     const trades = this.q(`SELECT ${TRADE_COLS} FROM trades INDEXED BY trades_wallet_mint WHERE wallet = ? AND mint = ? AND quote = ?`).all(wallet, mint, quote).map(toTrade).sort(compareTrades);
     const state = { tokenAmount: 0, costBasis: 0 };
+    const unknown = this.uncosted(wallet, mint);
     for (const t of trades) {
+      if (isUncosted(t, unknown)) continue;
       const pnl = applyTrade(state, t);
       if (pnl !== null) this.addPnl(wallet, mint, quote, hourOf(t.timestamp), pnl);
     }
@@ -490,7 +550,8 @@ export class SqliteStore implements Store {
     try {
       db.exec("DELETE FROM positions; DELETE FROM agg_hourly; DELETE FROM funding_links; DELETE FROM wash_positions; DELETE FROM token_stats;");
       db.exec(`INSERT INTO agg_hourly (wallet, mint, quote, hour, volume, trades, buys, sells)
-        SELECT wallet, mint, quote, timestamp / ${AGG_BUCKET_SECONDS}, SUM(quote_amount), COUNT(*), SUM(side = 'buy'), SUM(side = 'sell')
+        SELECT wallet, mint, quote, timestamp / ${AGG_BUCKET_SECONDS},
+          SUM(CASE WHEN source = '${RINGSIDE_LAUNCH_BATCH_SOURCE}' AND EXISTS (SELECT 1 FROM unknown_refunds u WHERE u.wallet = trades.wallet AND u.mint = trades.mint) THEN 0 ELSE quote_amount END), COUNT(*), SUM(side = 'buy'), SUM(side = 'sell')
         FROM trades GROUP BY wallet, mint, quote, timestamp / ${AGG_BUCKET_SECONDS}`);
       for (const r of this.db.prepare("SELECT DISTINCT wallet, mint, quote FROM trades").all()) this.rebuildPosition(r.wallet as string, r.mint as string, r.quote as string);
       for (const r of db.prepare("SELECT DISTINCT mint FROM trades").all()) this.rebuildTokenStats(r.mint as string);

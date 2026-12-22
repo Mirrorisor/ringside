@@ -18,7 +18,7 @@
  */
 import { programIdsFromEnv } from "../programids.js";
 import { LAMPORTS_PER_SOL, RINGSIDE_LAUNCH_BATCH_SOURCE, SOL_MINT, USDC_MINT } from "./types.js";
-import type { Graduation, HeliusEnhancedTransaction, HeliusInstruction, HeliusParsedEvent, HeliusParsedInstruction, HeliusSwapEvent, Launch, LaunchTradeKind, ParsedTx, Quote, SolTransfer, Trade } from "./types.js";
+import type { CurveMint, EmptyClaim, Graduation, HeliusEnhancedTransaction, HeliusInstruction, HeliusParsedEvent, HeliusParsedInstruction, HeliusSwapEvent, Launch, LaunchTradeKind, ParsedTx, Quote, SolTransfer, Trade } from "./types.js";
 
 export const RINGSIDE_LAUNCH_PROGRAM = programIdsFromEnv().launch;
 
@@ -38,7 +38,7 @@ export interface ProgramParser {
    * it decodes nothing. Trades it returns replace the generic swap parse for
    * this transaction (the program decoder is authoritative).
    */
-  parse(tx: HeliusEnhancedTransaction): { trades?: Trade[]; launches?: Launch[]; graduations?: Graduation[] } | null;
+  parse(tx: HeliusEnhancedTransaction): { trades?: Trade[]; launches?: Launch[]; graduations?: Graduation[]; curves?: CurveMint[]; emptyClaims?: EmptyClaim[] } | null;
 }
 
 /**
@@ -90,7 +90,11 @@ export interface ProgramParser {
  *    curve vault. Its SOL is NEGATIVE: the refund the claim paid back (`claimRefund`), so the deposit
  *    and the claim together cost what was really spent. When the refund cannot be told apart from
  *    other movements the SOL is 0 and the trade is not exact: the cost stays the gross deposit.
+ *  - a claim with no tokens (nothing filled: the whole deposit comes back) makes no token transfer,
+ *    so nothing in it names the coin: it is handed on as an `EmptyClaim` for the store to match by
+ *    curve. `ParsedTx.curves` carries the curve of each windowed create and deposit for that.
  *  - `cross_open` moves no tokens to anyone and decodes to nothing.
+ * The program's `OpeningClaimed` event is only in the logs, which the webhook payloads do not carry.
  *
  * The trades table keys on (signature, wallet, mint), so one wallet's trades of one mint in one
  * transaction are merged into one trade (summed, or netted for a buy and a sell); a round trip
@@ -485,6 +489,13 @@ function claimedTokens(tx: HeliusEnhancedTransaction, site: LaunchSite, enc: Dat
   return undefined;
 }
 
+/** Whether anything shows tokens leaving `vault` for `to` in a claim. */
+function movedFrom(tx: HeliusEnhancedTransaction, site: LaunchSite, enc: DataEncoding, vault: string, to: string): boolean {
+  return site.cpis.some((c) => tokenMove(c, enc)?.source === vault)
+    || (tx.tokenTransfers ?? []).some((t) => t && t.fromTokenAccount === vault && t.toTokenAccount === to)
+    || (tx.accountData ?? []).some((a) => ((a && a.tokenBalanceChanges) || []).some((c) => c && c.tokenAccount === to && num(c.rawTokenAmount?.tokenAmount) > 0));
+}
+
 /**
  * Opening-batch trades. A deposit (SOL, no tokens) and a claim (tokens, and a refund of unspent SOL
  * as a negative cost) cannot be netted into one trade like the rest, so each (wallet, mint) of them
@@ -546,7 +557,7 @@ function mergeFills(fills: LaunchFill[], base: { signature: string; slot: number
 }
 
 /** Decodes the Ringside launch program's create / buy / sell / migrate and opening-batch instructions in `tx`. */
-export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: string = RINGSIDE_LAUNCH_PROGRAM): { trades: Trade[]; launches: Launch[]; graduations: Graduation[] } | null {
+export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: string = RINGSIDE_LAUNCH_PROGRAM): { trades: Trade[]; launches: Launch[]; graduations: Graduation[]; curves: CurveMint[]; emptyClaims: EmptyClaim[] } | null {
   if (!isValidTx(tx) || tx.transactionError != null) return null;
   const base = { signature: tx.signature, slot: tx.slot!, timestamp: tx.timestamp! };
   const sites: { site: LaunchSite; dec: DecodedLaunchIx }[] = [];
@@ -583,6 +594,8 @@ export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: st
 
   const launches: Launch[] = [];
   const graduations: Graduation[] = [];
+  const curves: CurveMint[] = [];
+  const emptyClaims: EmptyClaim[] = [];
   const fills: LaunchFill[] = [];
   const batch: LaunchFill[] = [];
   for (const { site, dec } of sites) {
@@ -592,6 +605,8 @@ export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: st
       const mint = accountOf(site.ix, "create_token", "mint");
       if (!creator || !mint || creator === mint) continue;
       launches.push({ mint, creator, ...base, ...(ix.windowSlots > 0n ? { windowSlots: Number(ix.windowSlots) } : {}) });
+      const curve = accountOf(site.ix, "create_token", "curve");
+      if (ix.windowSlots > 0n && curve) curves.push({ curve, mint });
       if (ix.devBuyLamports === 0n) continue;
       if (ix.windowSlots > 0n) {
         // With a window the dev buy is booked as a deposit; its tokens come with claim_open_dev.
@@ -634,6 +649,8 @@ export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: st
     } else if (ix.kind === "deposit_open") {
       const buyer = accountOf(site.ix, "deposit_open", "buyer");
       const mint = accountOf(site.ix, "deposit_open", "mint");
+      const curve = accountOf(site.ix, "deposit_open", "curve");
+      if (mint && curve) curves.push({ curve, mint });
       if (buyer && mint) batch.push({ wallet: buyer, mint, kind: "deposit", tokens: 0, sol: -lamportsToSol(ix.lamports), exact: true });
     } else if (ix.kind === "claim_open" || ix.kind === "claim_open_dev") {
       // The mint is not among a claim's accounts: it is the curve vault's mint, read from the transfer.
@@ -643,17 +660,22 @@ export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: st
       const to = dev ? accountOf(site.ix, "claim_open_dev", "dev_lock_vault") : accountOf(site.ix, "claim_open", "buyer_token_account");
       const got = wallet && vault && to ? claimedTokens(tx, site, enc, vault, to) : undefined;
       const curve = dev ? accountOf(site.ix, "claim_open_dev", "curve") : accountOf(site.ix, "claim_open", "curve");
-      if (!wallet || !got || !curve) continue;
+      if (!wallet || !vault || !to || !curve) continue;
       const recipients = dev
         ? [accountOf(site.ix, "claim_open_dev", "fee_recipient"), accountOf(site.ix, "claim_open_dev", "insurance_recipient")]
         : [accountOf(site.ix, "claim_open", "fee_recipient"), accountOf(site.ix, "claim_open", "insurance_recipient")];
       const deposit = dev ? undefined : accountOf(site.ix, "claim_open", "deposit");
       const refund = dev || deposit ? claimRefund(tx, programId, enc, sites, { wallet, curve, deposit, recipients }) : undefined;
+      if (!got) {
+        // No token left the vault at all: a claim with no tokens. (A transfer that cannot be read is skipped.)
+        if (!movedFrom(tx, site, enc, vault, to)) emptyClaims.push({ wallet, curve, ...(refund !== undefined ? { refund: lamportsToSol(refund) } : {}), ...base });
+        continue;
+      }
       batch.push({ wallet, mint: got.mint, kind: "batch", tokens: got.tokens, sol: lamportsToSol(refund ?? 0), exact: refund !== undefined });
     }
   }
   // Batch rows first: a claim is applied before a sell of what it delivered in the same transaction.
-  return { trades: [...batchTrades(batch, base), ...mergeFills(fills, base)], launches, graduations };
+  return { trades: [...batchTrades(batch, base), ...mergeFills(fills, base)], launches, graduations, curves, emptyClaims };
 }
 
 /**
@@ -1049,6 +1071,8 @@ export function parseNormalizedTransaction(tx: HeliusEnhancedTransaction | null,
     if (!r) continue;
     for (const l of r.launches ?? []) if (isAddress(l.mint) && isAddress(l.creator)) out.launches.push(l);
     for (const g of r.graduations ?? []) if (isAddress(g.mint) && isAddress(g.pool)) (out.graduations ??= []).push(g);
+    for (const c of r.curves ?? []) if (isAddress(c.curve) && isAddress(c.mint)) (out.curves ??= []).push(c);
+    for (const c of r.emptyClaims ?? []) if (isAddress(c.wallet) && isAddress(c.curve)) (out.emptyClaims ??= []).push(c);
     if (r.trades) {
       programTrades ??= [];
       for (const t of r.trades) programTrades.push(t);

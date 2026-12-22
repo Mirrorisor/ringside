@@ -62,7 +62,8 @@ export function applyTrade(p: PositionState, t: Pick<Trade, "side" | "tokenAmoun
  */
 export function isPositionTrade(t: Pick<Trade, "side" | "tokenAmount" | "quoteAmount">): boolean {
   if (!(t.tokenAmount >= 0) || !Number.isFinite(t.quoteAmount)) return false;
-  if (t.quoteAmount < 0) return t.side === "buy" && t.tokenAmount > 0;
+  // A claim's refund, with its tokens or, when nothing filled, without.
+  if (t.quoteAmount < 0) return t.side === "buy";
   return t.tokenAmount > 0 || (t.side === "buy" && t.quoteAmount > 0);
 }
 
@@ -130,10 +131,21 @@ function maxTimestamp(trades: Trade[]): number | null {
   return m;
 }
 
-export function walletStats(wallet: string, trades: Trade[], nowSec: number): WalletStats {
-  const { positions, realisations } = replay(trades);
+/**
+ * Whether `t` is left out of volume and PnL: an opening-batch row of a coin whose refund to this wallet
+ * is unknown (`unknown`), so that what was paid is not known either. Counts of trades still include it.
+ */
+export const isUncosted = (t: Pick<Trade, "mint" | "source">, unknown: ReadonlySet<string>) => t.source === RINGSIDE_LAUNCH_BATCH_SOURCE && unknown.has(t.mint);
+
+export function walletStats(wallet: string, trades: Trade[], nowSec: number, unknownRefunds: ReadonlySet<string> = new Set()): WalletStats {
+  const costed = trades.filter((t) => !isUncosted(t, unknownRefunds));
+  const { positions, realisations } = replay(costed);
   const windows = {} as Record<Window, WindowStats>;
-  for (const w of Object.keys(WINDOWS) as Window[]) windows[w] = windowStats(trades, realisations, nowSec - WINDOWS[w]);
+  for (const w of Object.keys(WINDOWS) as Window[]) {
+    const since = nowSec - WINDOWS[w];
+    const all = windowStats(trades, realisations, since);
+    windows[w] = { ...all, volume: windowStats(costed, realisations, since).volume };
+  }
   return {
     wallet,
     openPositions: [...positions.values()].filter((p) => p.tokenAmount > EPS),

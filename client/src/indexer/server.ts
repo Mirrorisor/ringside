@@ -282,7 +282,7 @@ export function createIndexerServer(opts: IndexerOptions): Server {
     let m = /^\/wallet\/([^/]+)$/.exec(path);
     if (m) {
       if (!isAddress(m[1])) throw new HttpError(400, "invalid wallet address");
-      return send(res, 200, walletStats(m[1], store.walletTrades(m[1]), now()));
+      return send(res, 200, walletStats(m[1], store.walletTrades(m[1]), now(), new Set(store.unknownRefunds(m[1]))));
     }
     m = /^\/creator\/([^/]+)$/.exec(path);
     if (m) {

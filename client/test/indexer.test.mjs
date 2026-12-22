@@ -1417,3 +1417,86 @@ test("Opening claim beside a sell: the store keeps both, and a database keyed th
     again.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ---- claims with no tokens, and claims whose refund cannot be read ----
+const [SNIPER_DEPOSIT, FULL] = [0.15, 150_000_000];
+/** The claims transaction with the sniper's claim delivering nothing: the whole deposit comes back. */
+function emptyClaim() {
+  const tx = structuredClone(rsFixture("opening")[3]);
+  const claim = tx.instructions.find((i) => decodeRingsideLaunchInstruction(i.data)?.ix.kind === "claim_open" && i.accounts[4] === RS.sniper);
+  const ata = claim.accounts[6];
+  claim.innerInstructions = [];
+  tx.tokenTransfers = tx.tokenTransfers.filter((t) => t.toTokenAccount !== ata);
+  for (const a of tx.accountData) a.tokenBalanceChanges = (a.tokenBalanceChanges ?? []).filter((c) => c.tokenAccount !== ata);
+  const more = FULL - OPEN.refunds.sniper;
+  acctChange(tx, RS.sniper, more);
+  acctChange(tx, claim.accounts[2], -more);
+  return { tx, curve: claim.accounts[2] };
+}
+const withAnotherProgram = (tx) => { const t = structuredClone(tx); t.instructions.push({ programId: RS.whale, accounts: [RS.sniper], data: "", innerInstructions: [] }); return t; };
+const rankedVolume = (s, wallet) => s.leaderboard({ sinceTimestamp: 0, by: "volume", limit: 10, minVolumeSol: 0, minTrades: 1 }).find((r) => r.wallet === wallet);
+const statsOf = (s, wallet, now) => walletStats(wallet, s.walletTrades(wallet), now, new Set(s.unknownRefunds(wallet)));
+
+test("Opening claim with no tokens: recorded as the whole deposit coming back", () => {
+  const [, deposit] = rsFixture("opening");
+  const { tx, curve } = emptyClaim();
+  assert.deepEqual(parseTransaction(deposit).curves, [{ curve, mint: OPEN.mint }]);
+  const p = parseTransaction(tx);
+  assert.equal(p.trades.filter((t) => t.wallet === RS.sniper).length, 0, "the decoder does not know the coin of a claim without a transfer");
+  assert.deepEqual(p.emptyClaims.map((c) => [c.wallet, c.curve, Math.round(c.refund * 1e9)]), [[RS.sniper, curve, FULL]]);
+  for (const claim of [tx, withAnotherProgram(tx)]) for (const order of [[deposit, claim], [claim, deposit]]) {
+    const store = new SqliteStore(":memory:");
+    try {
+      for (const t of order) store.ingest(parseTransaction(t));
+      const rows = store.walletTrades(RS.sniper);
+      assert.deepEqual(rows.map((t) => [t.mint, t.tokenAmount, t.source]), Array(2).fill([OPEN.mint, 0, RINGSIDE_LAUNCH_BATCH_SOURCE]));
+      close(rows.reduce((s, t) => s + t.quoteAmount, 0), 0);
+      assert.equal(rankedVolume(store, RS.sniper).volume.SOL, 0);
+      const w = statsOf(store, RS.sniper, claim.timestamp);
+      assert.equal(w.windows["30d"].volume.SOL, 0);
+      assert.deepEqual(w.openPositions, []);
+      store.rebuildAggregates();
+      assert.equal(rankedVolume(store, RS.sniper).volume.SOL, 0);
+      assert.equal(store.ingest(parseTransaction(claim)), false);
+      assert.equal(store.walletTrades(RS.sniper).length, 2);
+    } finally { store.close(); }
+  }
+});
+
+test("Opening claim whose refund cannot be read: that wallet's batch rows for the coin are left out of volume and PnL", () => {
+  const [, deposit] = rsFixture("opening");
+  const claim = withAnotherProgram(rsFixture("opening")[3]);
+  const sale = { ...parseTransaction(rsFixture("sell")[0]).trades[0], signature: "later", wallet: RS.sniper, mint: OPEN.mint, tokenAmount: 50, quoteAmount: 1, timestamp: claim.timestamp + 10, slot: claim.slot + 10 };
+  const bought = { ...sale, signature: "curve", side: "buy", quoteAmount: 0.4, timestamp: claim.timestamp + 5, slot: claim.slot + 5 };
+  for (const order of [[deposit, claim], [claim, deposit]]) {
+    const store = new SqliteStore(":memory:");
+    try {
+      for (const t of order) store.ingest(parseTransaction(t));
+      assert.deepEqual(store.unknownRefunds(RS.sniper), [OPEN.mint]);
+      assert.equal(rankedVolume(store, RS.sniper).volume.SOL, 0, "not the gross deposit");
+      assert.equal(statsOf(store, RS.sniper, claim.timestamp).windows["30d"].volume.SOL, 0);
+      // Curve trades of the same coin still count, against their own cost.
+      store.addTrades([bought, sale]);
+      for (const again of [false, true]) {
+        if (again) store.rebuildAggregates();
+        close(rankedVolume(store, RS.sniper).volume.SOL, 1.4);
+        close(rankedVolume(store, RS.sniper).realisedPnl.SOL, 0.6);
+        const w = statsOf(store, RS.sniper, sale.timestamp);
+        close(w.windows["30d"].volume.SOL, 1.4);
+        close(w.windows["30d"].realisedPnl.SOL, 0.6);
+      }
+      // Only wallets that claimed in it.
+      assert.deepEqual(store.unknownRefunds(RS.whale), []);
+    } finally { store.close(); }
+  }
+});
+
+test("Opening claim whose refund cannot be read: the wallet endpoint leaves it out too", async () => {
+  const s = await startServer(undefined);
+  try {
+    s.store.ingest(parseTransaction(rsFixture("opening")[1]));
+    s.store.ingest(parseTransaction(withAnotherProgram(rsFixture("opening")[3])));
+    const w = await s.get(`/wallet/${RS.sniper}`);
+    assert.equal(w.body.windows["30d"].volume.SOL, 0);
+  } finally { s.stop(); }
+});

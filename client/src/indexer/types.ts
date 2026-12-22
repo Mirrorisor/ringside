@@ -168,7 +168,18 @@ export interface Graduation { mint: string; pool: string; slot: number; timestam
  * What one transaction contributes to the index. `graduations` is present only when the
  * transaction graduated a curve (so records without one keep their old shape).
  */
-export interface ParsedTx { signature: string; slot: number; timestamp: number; trades: Trade[]; transfers: SolTransfer[]; launches: Launch[]; graduations?: Graduation[] }
+export interface ParsedTx {
+  signature: string; slot: number; timestamp: number; trades: Trade[]; transfers: SolTransfer[]; launches: Launch[]; graduations?: Graduation[];
+  /** Curves of opening batches and their coins: a claim names only the curve. */
+  curves?: CurveMint[];
+  emptyClaims?: EmptyClaim[];
+}
+export interface CurveMint { curve: string; mint: string }
+/**
+ * An opening claim that delivered no tokens, so the whole deposit came back and nothing in it names the
+ * coin: the store finds that from the curve. `refund` in SOL, when the transaction shows it.
+ */
+export interface EmptyClaim { wallet: string; curve: string; refund?: number; signature: string; slot: number; timestamp: number }
 
 export const SOL_MINT = "So11111111111111111111111111111111111111112";
 export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
