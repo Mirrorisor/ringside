@@ -1,21 +1,27 @@
 // Read-only preflight for upgrading a deployed ZK perps program (docs/zk-bls12381-cutover.md). The deploy scripts run it as their gate
 // (scripts/zk-gate.sh), and stop on a non-zero exit.
-//   node scripts/zk-cutover-check.mjs --rpc <url> --program <programId> [--so <path>] [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new]
+//   node scripts/zk-cutover-check.mjs --rpc <url> --program <programId> [--so <path>] [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new] [--no-markets-yet]
 // Checks, and exits 1 if any fails (also when the RPC cannot be read):
-//   on chain: there is a program at the id; SIMD-0388 (BLS12-381 syscalls) is active; every ZkAccount is Done (counts per status).
+//   on chain: the id is an upgradeable program (loader-owned program and program data accounts); it has at least one ZkMarket, and each market's
+//             liable_accounts equals the number of its ZkAccounts that are not Done, so a short or empty account list cannot pass; SIMD-0388
+//             (BLS12-381 syscalls) is active; every ZkAccount is Done (counts per status).
 //   locally:  zk/spec/curve.json says bls12381; each zk/build/*_final.zkey gives the verifying key in zk/spec/vkeys; and
 //             programs/ringside_zk_perps/src/vk.rs is what scripts/export-vk.mjs writes from those keys.
 // The drain (every account Done) and the local key check are needed only when the proofs change. With --so (the build about to be deployed; the
-// deploy scripts pass it), both are skipped when every verifying key of vk.rs is in the deployed program's data account AND in that build. If a key
-// is missing from either, or either cannot be read, they are required.
+// deploy scripts pass it), the drain is not asked for when every verifying key of vk.rs is in the deployed program's data account AND in that
+// build, and every account has the length and the address the new build's IDL expects (a ZkAccount may carry the 40-byte session opener tail
+// only if that IDL has sessions). The local key check is skipped when the keys match. Anything missing or unreadable requires the drain.
 // --strand-accounts overrides ONLY the accounts that are not Done, and prints how many would be stranded. Every other check still applies.
-// --allow-new passes when the program is not deployed yet (a first deploy has nothing to drain).
+// --allow-new passes when the program is not deployed yet (a first deploy has nothing to drain): no account at the id and none at its program data address.
+// --no-markets-yet passes a deployed program that has no market and no ZkAccount (deployed, not yet set up).
+// A pass always ends with a line starting READY or OVERRIDE; scripts/zk-gate.sh requires it.
 // It signs and sends nothing, takes no keypair, and prints only public account counts.
 // Run after `npm run build` (reads dist/).
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Connection, PublicKey } from "@solana/web3.js";
 import { utils } from "@coral-xyz/anchor";
+import { BN } from "../dist/perps/anchor.js";
 import * as snarkjs from "snarkjs";
 import { zkProgram } from "../dist/zk/program.js";
 import { SIMD_0388_FEATURE, featureState, cutoverReadiness, STATUSES } from "../dist/zk/cutover.js";
@@ -24,7 +30,7 @@ import { vkPieces, missingKeys } from "../dist/zk/vkbytes.js";
 const root = new URL("../../", import.meta.url);
 const p = (rel) => fileURLToPath(new URL(rel, root));
 
-const SWITCHES = ["skip-local", "strand-accounts", "allow-new"];
+const SWITCHES = ["skip-local", "strand-accounts", "allow-new", "no-markets-yet"];
 const VALUES = ["rpc", "program", "idl", "so"];
 const LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
 function parse(argv) {
@@ -40,45 +46,104 @@ function parse(argv) {
   return o;
 }
 
+const programDataAddress = (programId) => PublicKey.findProgramAddressSync([programId.toBuffer()], new PublicKey(LOADER))[0];
+
+/** The program data of the upgradeable program at the id, or null when there is no account at the id. Throws when it is anything else. */
+async function programData(conn, programId) {
+  const program = await conn.getAccountInfo(programId);
+  if (!program) return null;
+  if (program.owner.toBase58() !== LOADER || !program.executable || program.data.length !== 36 || program.data.readUInt32LE(0) !== 2)
+    throw new Error(`${programId.toBase58()} is not an upgradeable program`);
+  const key = new PublicKey(program.data.subarray(4, 36));
+  const data = await conn.getAccountInfo(key);
+  if (!data || data.owner.toBase58() !== LOADER || data.data.length < 45 || data.data.readUInt32LE(0) !== 3)
+    throw new Error(`${key.toBase58()} is not the program data of ${programId.toBase58()}`);
+  return data.data;
+}
+
+const u64le = (bn, size) => bn.toArrayLike(Buffer, "le", size);
+/** How each account type is addressed (its PDA seeds). */
+const SEEDS = {
+  zkAccount: (a) => [Buffer.from("zkacct"), a.market.toBuffer(), a.owner.toBuffer(), u64le(a.accountId, 8)],
+  zkMarket: (a) => [Buffer.from("zkmarket"), new BN(a.id).toArrayLike(Buffer, "le", 4)],
+  zkMarketExt: (a) => [Buffer.from("zkmktext"), a.market.toBuffer()],
+};
+const OPENER_TAIL = 40;
+
+/**
+ * Every account of one type, decoded with the new build's IDL, and what does not fit that build: a length it does not expect, or an address its
+ * fields do not derive. A row that cannot be decoded throws.
+ */
+async function accountsOf(conn, program, idl, name) {
+  const disc = idl.accounts.find((x) => x.name.toLowerCase() === name.toLowerCase())?.discriminator;
+  if (!disc) {
+    if (name === "zkMarketExt") return { rows: [], misfits: [] }; // a build from before the extension
+    throw new Error(`IDL has no ${name}`);
+  }
+  const rows = await conn.getProgramAccounts(program.programId, { filters: [{ memcmp: { offset: 0, bytes: utils.bytes.bs58.encode(Uint8Array.from(disc)) } }] });
+  const size = program.coder.accounts.size(name);
+  const sessions = idl.instructions.some((i) => i.name === "request_open_session");
+  const sizes = name === "zkAccount" && sessions ? [size, size + OPENER_TAIL] : [size];
+  const misfits = [];
+  const out = rows.map((r) => {
+    const a = program.coder.accounts.decode(name, r.account.data);
+    if (!sizes.includes(r.account.data.length)) misfits.push(`${name} ${r.pubkey.toBase58()} is ${r.account.data.length} bytes, not ${sizes.join(" or ")}`);
+    else if (!PublicKey.findProgramAddressSync(SEEDS[name](a), program.programId)[0].equals(r.pubkey)) misfits.push(`${name} ${r.pubkey.toBase58()} is not at the address its fields derive`);
+    return { key: r.pubkey, ...a };
+  });
+  return { rows: out, misfits };
+}
+
+const statusName = (a) => Object.keys(a.status)[0].replace(/^./, (c) => c.toUpperCase());
+
+/** Why the account list cannot be trusted as complete: the markets count their own accounts that are not Done. */
+function countProblems(markets, accounts, noMarketsYet) {
+  if (!markets.length) {
+    if (noMarketsYet && !accounts.length) return [];
+    return [accounts.length ? `the program lists ${accounts.length} ZkAccount(s) but no ZkMarket` : "there is no ZkMarket at this program (wrong --program? A program deployed but not yet set up needs --no-markets-yet)"];
+  }
+  const live = accounts.filter((a) => statusName(a) !== "Done");
+  const problems = markets.map((m) => {
+    const listed = live.filter((a) => a.market.equals(m.key)).length;
+    return Number(m.liableAccounts) === listed ? null : `market ${m.id} counts ${m.liableAccounts} account(s) not Done, the listing has ${listed} (an incomplete read, or accounts changing right now: run again)`;
+  }).filter(Boolean);
+  const stray = live.filter((a) => !markets.some((m) => m.key.equals(a.market))).length;
+  if (stray) problems.push(`${stray} account(s) belong to a market that was not listed`);
+  return problems;
+}
+
 /** Null when there is no program at the id. Any failed read throws. */
-async function onChain(rpc, programId, idlPath) {
+async function onChain(rpc, programId, idlPath, o) {
   const conn = new Connection(rpc, "confirmed");
-  if (!(await conn.getAccountInfo(programId))) return null;
+  const data = await programData(conn, programId);
+  if (!data) {
+    if (await conn.getAccountInfo(programDataAddress(programId))) throw new Error("there is no program account at the id, yet its program data exists: the read cannot be trusted");
+    return null;
+  }
   const feature = featureState(await conn.getAccountInfo(SIMD_0388_FEATURE));
   const idl = JSON.parse(readFileSync(idlPath, "utf8"));
   const program = zkProgram({ connection: conn }, programId, idl);
-  const disc = idl.accounts.find((x) => x.name.toLowerCase() === "zkaccount")?.discriminator;
-  if (!disc) throw new Error("IDL has no ZkAccount");
-  const rows = await conn.getProgramAccounts(programId, { filters: [{ memcmp: { offset: 0, bytes: utils.bytes.bs58.encode(Uint8Array.from(disc)) } }] });
-  const statuses = rows.map((r) => {
-    const raw = program.coder.accounts.decode("zkAccount", r.account.data);
-    return Object.keys(raw.status)[0].replace(/^./, (c) => c.toUpperCase());
-  });
-  return cutoverReadiness(feature, statuses);
-}
-
-/** The ELF of an upgradeable program, from its program data account. Throws when anything about it is not as expected. */
-async function deployedElf(conn, programId) {
-  const read = async (key, tag, min) => {
-    const a = await conn.getAccountInfo(key);
-    if (!a || a.owner.toBase58() !== LOADER || a.data.length < min || a.data.readUInt32LE(0) !== tag) throw new Error(`${key.toBase58()} is not the expected loader account`);
-    return a.data;
+  const accounts = await accountsOf(conn, program, idl, "zkAccount");
+  const markets = await accountsOf(conn, program, idl, "zkMarket");
+  const exts = await accountsOf(conn, program, idl, "zkMarketExt");
+  return {
+    ...cutoverReadiness(feature, accounts.rows.map(statusName)),
+    data,
+    markets: markets.rows.length,
+    misfits: [...accounts.misfits, ...markets.misfits, ...exts.misfits],
+    countProblems: countProblems(markets.rows, accounts.rows, o["no-markets-yet"]),
   };
-  const program = await read(programId, 2, 36);
-  const data = await read(new PublicKey(program.subarray(4, 36)), 3, 45 + 64);
-  const elf = data.subarray(45); // tag, slot and upgrade authority come first
-  if (elf.subarray(0, 4).toString("latin1") !== "\x7fELF") throw new Error("the program data holds no ELF");
-  return elf;
 }
 
 /** Whether the deployed program and the new build both carry vk.rs's keys. Anything unclear is a no, with the reason. */
-async function sameKeys(rpc, programId, soPath) {
+function sameKeys(data, soPath) {
   try {
     if (!soPath) return { same: false, why: "no --so: the build to be deployed is not known" };
     const pieces = vkPieces(readFileSync(p("programs/ringside_zk_perps/src/vk.rs"), "utf8"));
     if (!pieces) return { same: false, why: "vk.rs could not be read as three verifying keys" };
-    const elfs = { "the deployed program": await deployedElf(new Connection(rpc, "confirmed"), programId), [soPath]: readFileSync(soPath) };
-    for (const [where, elf] of Object.entries(elfs)) {
+    const deployed = data.subarray(45); // tag, slot and upgrade authority come first
+    if (deployed.subarray(0, 4).toString("latin1") !== "\x7fELF") return { same: false, why: "the program data holds no ELF" };
+    for (const [where, elf] of [["the deployed program", deployed], [soPath, readFileSync(soPath)]]) {
       const missing = missingKeys(elf, pieces);
       if (missing.length) return { same: false, why: `${missing.length} of ${pieces.length} verifying-key blocks of vk.rs are not in ${where} (${missing[0]})` };
     }
@@ -111,35 +176,40 @@ async function local() {
 /** The whole check. Returns the exit code; only a bad command line throws. `local` is injectable for tests. */
 export async function run(argv, { local: localCheck = local, log = console.log } = {}) {
   const o = parse(argv);
-  if (!o.rpc || !o.program) throw new Error("usage: --rpc <url> --program <programId> [--so <path>] [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new]");
+  if (!o.rpc || !o.program) throw new Error("usage: --rpc <url> --program <programId> [--so <path>] [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new] [--no-markets-yet]");
   const programId = new PublicKey(o.program);
   let r, keys, localProblems;
   try {
-    r = await onChain(o.rpc, programId, o.idl ?? p("target/idl/ringside_zk_perps.json"));
+    r = await onChain(o.rpc, programId, o.idl ?? p("target/idl/ringside_zk_perps.json"), o);
     if (r === null) {
-      if (o["allow-new"]) { log(`${programId.toBase58()} is not deployed on this cluster: a first deploy, nothing to drain.`); return 0; }
+      if (o["allow-new"]) { log(`READY: ${programId.toBase58()} is not deployed on this cluster: a first deploy, nothing to drain.`); return 0; }
       log(`NOT READY: there is no program at ${programId.toBase58()} on this cluster (wrong --program or --rpc?)`);
       return 1;
     }
-    log("ZkAccounts by status: " + STATUSES.map((s) => `${s} ${r.counts[s]}`).join(", "));
-    keys = await sameKeys(o.rpc, programId, o.so);
-    if (keys.same) log(`KEYS UNCHANGED: every verifying key of all three circuits in vk.rs is in the deployed program and in ${o.so}. The proof keys do not change, so no drain is needed.`);
-    else log(`Drain required: ${keys.why}.`);
+    log(`${r.markets} market(s). ZkAccounts by status: ` + STATUSES.map((s) => `${s} ${r.counts[s]}`).join(", "));
+    keys = sameKeys(r.data, o.so);
     localProblems = keys.same || o["skip-local"] ? [] : await localCheck();
   } catch (e) {
     log(`NOT READY: the check could not complete: ${redact(e)}`);
     return 1;
   }
-  const override = !keys.same && o["strand-accounts"] && r.blocking > 0;
-  const problems = [...r.reasons.filter((x) => !((keys.same || override) && x === r.blockingReason)), ...localProblems];
+  const drain = !keys.same || r.misfits.length > 0;
+  if (!keys.same) log(`Drain required: ${keys.why}.`);
+  else if (drain) log(`Drain required: the keys are unchanged, but the account layout does not fit the new build (${r.misfits.length} account(s), e.g. ${r.misfits[0]}).`);
+  else log(`KEYS UNCHANGED: every verifying key of all three circuits in vk.rs is in the deployed program and in ${o.so}, and every account fits the new build's layout. No drain is needed.`);
+  const override = drain && o["strand-accounts"] && r.blocking > 0;
+  const problems = [...r.countProblems, ...r.reasons.filter((x) => !((!drain || override) && x === r.blockingReason)), ...localProblems];
   for (const x of problems) log(`NOT READY: ${x}`);
   if (problems.length) return 1;
-  if (override) log(`OVERRIDE (--strand-accounts): ${r.blocking} account(s) would be stranded by an upgrade that changes the proof system or keys. They could not be settled afterwards.`);
-  else if (keys.same) log("READY: SIMD-0388 is active and the proof keys do not change.");
-  else log(`READY: SIMD-0388 is active and every account is Done${o["skip-local"] ? " (local keys not checked)" : ", and the local keys, vkeys and vk.rs agree"}.`);
+  const note = r.markets ? "" : " The program has no market yet.";
+  if (override) log(`OVERRIDE (--strand-accounts): ${r.blocking} account(s) would be stranded by this upgrade. They could not be settled afterwards.${note}`);
+  else if (!drain) log(`READY: SIMD-0388 is active, and the proof keys and account layout do not change.${note}`);
+  else log(`READY: SIMD-0388 is active and every account is Done${o["skip-local"] ? " (local keys not checked)" : ", and the local keys, vkeys and vk.rs agree"}.${note}`);
   return 0;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+const isMain = () => { try { return !!process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]); } catch { return false; } };
+if (isMain()) {
+  process.exitCode = 1; // a promise that never settles must not read as a pass
   run(process.argv.slice(2)).then((code) => { process.exitCode = code; }, (e) => { console.error(e.message ?? e); process.exitCode = 1; });
 }

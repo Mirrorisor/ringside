@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # Ringside: build, deploy to Solana devnet and run the smoke test.
 # Run from the repo root in Linux, macOS or WSL (Ubuntu) on Windows:
-#   bash scripts/devnet.sh [--strand-accounts]
+#   bash scripts/devnet.sh [--strand-accounts] [--no-markets-yet]
 # If the ZK program is already deployed, `anchor deploy` below upgrades it, so the drain check (scripts/zk-gate.sh) must pass first.
 # It asks for a drain (and local zk/build keys) only when the verifying keys change, or it cannot tell.
 # --strand-accounts goes ahead although ZK accounts are not Done, after printing how many would be stranded.
+# --no-markets-yet: the ZK program is already deployed but has no market yet (e.g. a re-run before the first one is created).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/sbf-common.sh
 . scripts/zk-gate.sh
-STRAND=
+STRAND= NOMARKETS=
 for a in "$@"; do
   case "$a" in
     --strand-accounts) STRAND=--strand-accounts ;;
-    *) echo "usage: bash scripts/devnet.sh [--strand-accounts]" >&2; exit 2 ;;
+    --no-markets-yet) NOMARKETS=--no-markets-yet ;;
+    *) echo "usage: bash scripts/devnet.sh [--strand-accounts] [--no-markets-yet]" >&2; exit 2 ;;
   esac
 done
 
@@ -91,7 +93,7 @@ cargo test --quiet --workspace --exclude ringside_zk_perps
 cargo test --quiet -p ringside_zk_perps --features devnet   # the zk program needs the feature (CIR-1)
 say "Checking that no ZK position would be stranded"
 # The same public devnet that `--provider.cluster devnet` deploys to, whatever RPC_URL says.
-zk_drain_gate . https://api.devnet.solana.com "$(solana address -k target/deploy/ringside_zk_perps-keypair.json)" --so "$PWD/target/deploy/ringside_zk_perps.so" --allow-new $STRAND \
+zk_drain_gate . https://api.devnet.solana.com "$(solana address -k target/deploy/ringside_zk_perps-keypair.json)" --so "$PWD/target/deploy/ringside_zk_perps.so" --allow-new $STRAND $NOMARKETS \
   || { echo "Not deploying: the drain check did not pass (see docs/zk-bls12381-cutover.md)." >&2; exit 1; }
 say "Deploying to devnet"
 anchor deploy --provider.cluster devnet

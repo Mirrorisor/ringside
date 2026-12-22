@@ -9,9 +9,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import { utils } from "@coral-xyz/anchor";
 import { BN } from "../dist/perps/anchor.js";
 import { zkProgram, lpWithdrawIx } from "../dist/zk/program.js";
-import { lpWithdrawable } from "../dist/zk/admin-guards.js";
+import { lpWithdrawable, paramsWithTiers, opensBlockedBy, BLOCKING_TIER } from "../dist/zk/admin-guards.js";
 import { vkPieces } from "../dist/zk/vkbytes.js";
 import { run } from "../scripts/zk-cutover-check.mjs";
 
@@ -20,21 +21,32 @@ const idl = JSON.parse(readFileSync(join(root, "target/idl/ringside_zk_perps.jso
 const PROGRAM = Keypair.generate().publicKey;
 const coder = zkProgram({ connection: new Connection("http://127.0.0.1:1") }, PROGRAM, idl).coder.accounts;
 
-/** An encoded ZkAccount with the given status, every other field zero. */
-async function zkAccount(status) {
-  const def = idl.types.find((t) => t.name.toLowerCase() === "zkaccount");
-  const zero = (t) => {
-    if (t === "pubkey") return PublicKey.default;
-    if (t === "bool") return false;
-    if (/^[ui](8|16|32)$/.test(t)) return 0;
-    if (/^[ui](64|128)$/.test(t)) return new BN(0);
-    if (t.array) return Array.from({ length: t.array[1] }, () => zero(t.array[0]));
-    throw new Error(`no zero for ${JSON.stringify(t)}`);
-  };
-  const camel = (s) => s.replace(/_(\w)/g, (_, c) => c.toUpperCase());
-  const o = Object.fromEntries(def.type.fields.map((f) => [camel(f.name), f.name === "status" ? { [status]: {} } : zero(f.type)]));
-  return coder.encode("zkAccount", o);
+const camel = (s) => s.replace(/_(\w)/g, (_, c) => c.toUpperCase());
+const typeDef = (name) => idl.types.find((t) => t.name.toLowerCase() === name.toLowerCase());
+const zero = (t) => {
+  if (t === "pubkey") return PublicKey.default;
+  if (t === "bool") return false;
+  if (/^[ui](8|16|32)$/.test(t)) return 0;
+  if (/^[ui](64|128)$/.test(t)) return new BN(0);
+  if (t.array) return Array.from({ length: t.array[1] }, () => zero(t.array[0]));
+  if (t.defined?.name === "PriceSource") return { authority: {} };
+  if (t.defined?.name === "Status") return { done: {} };
+  throw new Error(`no zero for ${JSON.stringify(t)}`);
+};
+const encode = (name, over) => coder.encode(name, { ...Object.fromEntries(typeDef(name).type.fields.map((f) => [camel(f.name), zero(f.type)])), ...over });
+const le = (n, size) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b.subarray(0, size); };
+const pda = (...seeds) => PublicKey.findProgramAddressSync(seeds.map((x) => (typeof x === "string" ? Buffer.from(x) : x)), PROGRAM)[0];
+const marketAddress = (id) => pda("zkmarket", le(id, 4));
+
+/** One ZkAccount of market `marketId` at its own PDA. */
+async function zkAccount(status, n = 0, marketId = 1) {
+  const market = marketAddress(marketId), owner = Keypair.generate().publicKey, accountId = new BN(n + 1);
+  return { pubkey: pda("zkacct", market.toBuffer(), owner.toBuffer(), le(n + 1, 8)), market,
+    data: await encode("zkAccount", { market, owner, accountId, status: { [status]: {} } }) };
 }
+// On chain an account is allocated at its full size; borsh writes the short Authority price source, the rest stays zero.
+const sized = (name, data) => Buffer.concat([data, Buffer.alloc(coder.size(name) - data.length)]);
+const zkMarket = async (id, liable) => ({ pubkey: marketAddress(id), data: sized("zkMarket", await encode("zkMarket", { id, liableAccounts: liable })) });
 
 const b64 = (data, owner) => ({ data: [Buffer.from(data).toString("base64"), "base64"], executable: false, lamports: 1, owner, rentEpoch: 0 });
 // ---- built programs: an SBPFv3 ELF header followed by the constants of this checkout's vk.rs, read here independently of the check ----
@@ -62,12 +74,23 @@ const soFile = (bytes) => { const f = join(tmp("so-"), "p.so"); writeFileSync(f,
 const LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
 const PROGRAM_DATA = Keypair.generate().publicKey;
 const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
+/** Where the loader keeps this program's data (derived from the id); the fake program account names PROGRAM_DATA. */
+const pda0 = PublicKey.findProgramAddressSync([PROGRAM.toBuffer()], new PublicKey(LOADER))[0];
 const programAccount = () => Buffer.concat([u32(2), PROGRAM_DATA.toBuffer()]);
 const dataAccount = (elf) => Buffer.concat([u32(3), Buffer.alloc(8), Buffer.from([1]), Buffer.alloc(32), elf]);
 
 /** A fake cluster: `statuses` of the program's accounts; `fail` names a method that errors; `elf` is the deployed program. */
-async function fakeRpc({ statuses = [], fail = null, deployed = true, feature = true, elf = Buffer.concat([elfHeader(), Buffer.alloc(100)]), data = dataAccount(elf), dataOwner = LOADER } = {}) {
-  const rows = await Promise.all(statuses.map(async (s) => ({ pubkey: Keypair.generate().publicKey.toBase58(), account: b64(await zkAccount(s), PROGRAM.toBase58()) })));
+// `markets` 0 is a program with no market; `omit` leaves accounts out of the listing (the market still counts them); `tweak` edits one row's bytes or
+// address; `programValue` replaces the account at the program id.
+async function fakeRpc({ statuses = [], fail = null, deployed = true, feature = true, elf = Buffer.concat([elfHeader(), Buffer.alloc(100)]), data = dataAccount(elf), dataOwner = LOADER,
+  markets = 1, omit = [], tweak = null, tweakMarket = null, marketOf = () => 1, programValue, leftover = false } = {}) {
+  const accounts = await Promise.all(statuses.map((s, n) => zkAccount(s, n, marketOf(n))));
+  const liable = (id) => statuses.filter((s, n) => s !== "done" && marketOf(n) === id).length;
+  const marketRows = await Promise.all(Array.from({ length: markets }, (_, i) => zkMarket(i + 1, liable(i + 1))));
+  if (tweakMarket) Object.assign(marketRows[0], tweakMarket(marketRows[0]));
+  if (tweak) Object.assign(accounts[0], tweak(accounts[0]));
+  const asRow = (a) => ({ pubkey: a.pubkey.toBase58(), account: b64(a.data, PROGRAM.toBase58()) });
+  const listed = [...accounts.filter((_, n) => !omit.includes(n)), ...marketRows];
   const server = createServer((req, res) => {
     let body = "";
     req.on("data", (c) => { body += c; });
@@ -76,16 +99,20 @@ async function fakeRpc({ statuses = [], fail = null, deployed = true, feature = 
       const reply = (x) => res.end(JSON.stringify({ jsonrpc: "2.0", id, ...x }));
       res.setHeader("content-type", "application/json");
       if (fail === method) return reply({ error: { code: -32000, message: `${method} failed` } });
-      if (method === "getProgramAccounts") return reply({ result: rows });
+      if (method === "getProgramAccounts") {
+        const disc = utils.bytes.bs58.decode(params[1].filters[0].memcmp.bytes);
+        return reply({ result: listed.filter((a) => a.data.subarray(0, 8).equals(Buffer.from(disc))).map(asRow) });
+      }
       if (method === "getAccountInfo") {
         const isProgram = params[0] === PROGRAM.toBase58();
         const slot = new Uint8Array(9); slot[0] = 1; slot[1] = 5;
-        if (params[0] === PROGRAM_DATA.toBase58()) {
+        if (params[0] === PROGRAM_DATA.toBase58() || params[0] === pda0.toBase58()) {
+          if (params[0] === pda0.toBase58() && !deployed) return reply({ result: { context: { slot: 1 }, value: leftover ? b64(data, LOADER) : null } });
           if (fail === "programData") return reply({ error: { code: -32000, message: "program data failed" } });
           return reply({ result: { context: { slot: 1 }, value: data && b64(data, dataOwner) } });
         }
         const value = isProgram
-          ? (deployed ? { ...b64(programAccount(), LOADER), executable: true } : null)
+          ? (programValue !== undefined ? programValue : deployed ? { ...b64(programAccount(), LOADER), executable: true } : null)
           : (feature ? b64(slot, "Feature111111111111111111111111111111111111") : null);
         return reply({ result: { context: { slot: 1 }, value } });
       }
@@ -153,7 +180,7 @@ test("unchanged keys: no drain, and no local zkeys needed", async () => {
   const r = await check({ statuses: ["open", "closed"], elf: program() }, ["--so", so], notNeeded);
   assert.equal(r.code, 0, r.text);
   assert.match(r.text, /KEYS UNCHANGED/);
-  assert.match(r.text, /open|Open 1/);
+  assert.match(r.text, /Open 1/);
   assert.doesNotMatch(r.text, /OVERRIDE/);
   assert.equal((await check({ statuses: ["open"], elf: program(), feature: false }, ["--so", so], notNeeded)).code, 1, "SIMD-0388 still counts");
 });
@@ -185,10 +212,10 @@ test("anything unclear about the deployed program or the new build requires the 
   for (const [why, opts] of cases) {
     const r = await check({ statuses: ["open"], elf: same, ...opts }, ["--so", so]);
     assert.equal(r.code, 1, `${why}: ${r.text}`);
-    assert.match(r.text, /Drain required/, why);
+    assert.match(r.text, /Drain required|NOT READY/, why);
   }
   for (const flags of [[], ["--so", "/nowhere.so"]]) assert.equal((await check({ statuses: ["open"], elf: same }, flags)).code, 1, `${flags}`);
-  assert.equal((await check({ statuses: ["done"], fail: "programData" }, ["--so", so])).code, 0, "a drained program passes as before");
+  assert.equal((await check({ statuses: ["done"], fail: "programData" }, ["--so", so])).code, 1, "a program whose data cannot be read is not passed at all");
 });
 
 test("vk.rs that cannot be read as three keys never counts as unchanged", () => {
@@ -217,7 +244,7 @@ const sh = (args, opts) => new Promise((resolve) => {
 const stub = (bin, name, body) => { writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, name), 0o755); };
 
 /** A copy of the deploy scripts with a fake `solana` that records its calls. `nodeExit` also stubs node and npm. */
-function sandbox({ nodeExit } = {}) {
+function sandbox({ nodeExit, silent = false } = {}) {
   const dir = tmp("gate-"), bin = join(dir, "bin"), log = join(dir, "calls.log");
   for (const d of ["bin", "scripts", "target/deploy"]) mkdirSync(join(dir, d), { recursive: true });
   for (const f of ["zk-upgrade.sh", "zk-gate.sh", "sbf-common.sh", "devnet.sh"]) if (existsSync(join(root, "scripts", f))) copyFileSync(join(root, "scripts", f), join(dir, "scripts", f));
@@ -231,7 +258,7 @@ function sandbox({ nodeExit } = {}) {
   } else {
     mkdirSync(join(dir, "client/node_modules"), { recursive: true });
     stub(bin, "npm", "exit 0");
-    stub(bin, "node", `case "$*" in *zk-cutover-check*) echo "node $*" >> ${log}; exit ${nodeExit};; -p*) echo 22;; esac`);
+    stub(bin, "node", `case "$*" in *zk-cutover-check*) echo "node $*" >> ${log}; ${nodeExit === 0 && !silent ? "echo READY: stub;" : ""} exit ${nodeExit};; -p*) echo 22;; esac`);
   }
   const env = { PATH: `${bin}:${process.env.PATH}`, HOME: dir };
   return { dir, bin, log, env, calls: () => (existsSync(log) ? readFileSync(log, "utf8") : "") };
@@ -318,4 +345,145 @@ test("lp-withdraw: with the live build's IDL (no market extension) the instructi
     { marketId: 1, authority: key(), destination: key(), amount: 5n }))[0];
   assert.equal((await build(live)).keys.length, 5);
   assert.equal((await build(idl)).keys.length, 6);
+});
+
+// ---- before READY: an upgradeable program, at least one market, and every account the markets count ----
+test("an id that is not this program is refused, never read as drained", async () => {
+  const wallet = { ...b64(Buffer.alloc(0), "11111111111111111111111111111111") };
+  for (const flags of [[], ["--allow-new"], ["--strand-accounts"], ["--no-markets-yet"]]) {
+    const r = await check({ programValue: wallet, markets: 0 }, flags);
+    assert.equal(r.code, 1, `wallet ${flags}: ${r.text}`);
+    assert.match(r.text, /not an upgradeable program/);
+  }
+  assert.equal((await check({ programValue: { ...b64(programAccount(), "11111111111111111111111111111111"), executable: true } })).code, 1, "another owner");
+  // a wrong --program: an upgradeable program, but nothing of ours in it
+  const other = await check({ markets: 0 });
+  assert.equal(other.code, 1, other.text);
+  assert.match(other.text, /no ZkMarket/);
+});
+
+test("a short or partial account list is refused: the markets count what must be there", async () => {
+  for (const flags of [[], ["--strand-accounts"]]) {
+    const r = await check({ statuses: ["done", "open", "closed"], omit: [1, 2] }, flags);
+    assert.equal(r.code, 1, r.text);
+    assert.match(r.text, /market 1 counts 2 account\(s\) not Done, the listing has 0/);
+    assert.doesNotMatch(r.text, /^READY|OVERRIDE/m);
+  }
+  assert.equal((await check({ statuses: ["open", "open"], omit: [0] }, ["--strand-accounts"])).code, 1);
+  const unknown = await check({ statuses: ["open"], marketOf: () => 7 }, ["--strand-accounts"]);
+  assert.equal(unknown.code, 1, "an account of a market that was not listed: " + unknown.text);
+  assert.equal((await check({ statuses: ["open", "open", "done"], markets: 2, marketOf: (n) => n + 1 > 2 ? 2 : n + 1 }, ["--strand-accounts"])).code, 0);
+});
+
+test("a program with no market needs the explicit first-deploy flag, and that flag passes nothing else", async () => {
+  assert.equal((await check({ markets: 0 })).code, 1);
+  const first = await check({ markets: 0 }, ["--no-markets-yet"]);
+  assert.equal(first.code, 0, first.text);
+  assert.match(first.text, /^READY:.*no market/m);
+  assert.equal((await check({ markets: 0, statuses: ["done"] }, ["--no-markets-yet"])).code, 1, "accounts without a market");
+  assert.equal((await check({ statuses: ["open"] }, ["--no-markets-yet"])).code, 1, "a market with an open account still counts");
+});
+
+test("--allow-new: a null program account is not a first deploy while its program data exists", async () => {
+  const r = await check({ deployed: false, leftover: true }, ["--allow-new"]);
+  assert.equal(r.code, 1, r.text);
+});
+
+// ---- unchanged keys, changed layout ----
+const longer = (n) => (a) => ({ data: Buffer.concat([a.data, Buffer.alloc(n)]) });
+test("unchanged keys do not excuse accounts the new build cannot read", async () => {
+  const so = soFile(program()), base = { statuses: ["open"], elf: program() };
+  const cases = [
+    ["40 bytes longer", { tweak: longer(40) }],
+    ["one byte longer", { tweak: longer(1) }],
+    ["not at the address its fields derive", { tweak: () => ({ pubkey: Keypair.generate().publicKey }) }],
+    ["a longer market", { tweakMarket: longer(8) }],
+    ["a market elsewhere", { markets: 2, tweakMarket: () => ({ pubkey: Keypair.generate().publicKey }), marketOf: () => 2 }],
+  ];
+  for (const [why, opts] of cases) {
+    const r = await check({ ...base, ...opts }, ["--so", so], notNeeded);
+    assert.equal(r.code, 1, `${why}: ${r.text}`);
+    assert.match(r.text, /Drain required: .*layout/, why);
+  }
+  const drained = await check({ statuses: ["done"], elf: program(), tweak: longer(40) }, ["--so", so], notNeeded);
+  assert.equal(drained.code, 0, "drained accounts satisfy the drain: " + drained.text);
+});
+
+test("the 40-byte session opener tail is allowed only when the new build has sessions", async () => {
+  const withSessions = structuredClone(idl);
+  withSessions.instructions.push({ name: "request_open_session", discriminator: [1, 2, 3, 4, 5, 6, 7, 8], accounts: [], args: [] });
+  const file = join(tmp("idl-"), "idl.json");
+  writeFileSync(file, JSON.stringify(withSessions));
+  const flags = ["--so", soFile(program()), "--idl", file], base = { statuses: ["open"], elf: program() };
+  assert.equal((await check({ ...base, tweak: longer(40) }, flags, notNeeded)).code, 0);
+  assert.equal((await check({ ...base, tweak: longer(41) }, flags, notNeeded)).code, 1);
+});
+
+// ---- the check cannot pass by not running ----
+test("run through a symlink, the check still runs", async () => {
+  const dir = tmp("link-"), rpc = await fakeRpc({ statuses: ["open"] });
+  symlinkSync(join(root, "client"), join(dir, "client"));
+  const r = await new Promise((resolve) => {
+    const p = spawn("node", [join(dir, "client/scripts/zk-cutover-check.mjs"), "--rpc", rpc.url, "--program", PROGRAM.toBase58(), "--skip-local"]);
+    let out = ""; p.stdout.on("data", (c) => { out += c; }); p.stderr.on("data", (c) => { out += c; });
+    p.on("close", (status) => resolve({ status, out }));
+  });
+  await rpc.close();
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /NOT READY/);
+});
+
+test("zk-upgrade.sh: exit 0 without a READY line deploys nothing; --no-markets-yet is passed on", async () => {
+  const quiet = sandbox({ nodeExit: 0, silent: true });
+  const r = await sh(upgradeArgs("http://rpc.test"), { cwd: quiet.dir, env: quiet.env });
+  assert.notEqual(r.status, 0, r.out);
+  assert.doesNotMatch(quiet.calls(), /program deploy/);
+  const box = sandbox({ nodeExit: 0 });
+  assert.equal((await sh(upgradeArgs("http://rpc.test", ["--no-markets-yet"]), { cwd: box.dir, env: box.env })).status, 0);
+  assert.match(box.calls(), /zk-cutover-check\.mjs .* --no-markets-yet$/m);
+  assert.match(readFileSync(join(root, "scripts/devnet.sh"), "utf8"), /--no-markets-yet/);
+});
+
+// ---- step 2 of the runbook: the lasting block ----
+test("block-opens: every parameter is re-sent as read, only the tiers change", async () => {
+  const data = await encode("zkMarket", { id: 1, maxLev: 5, oiInsuranceMultBps: 50_000, lpCapital: new BN("1000000000000"), tiers: [new BN(1), new BN(2), new BN(3)], openFee: new BN(7) });
+  const market = coder.decode("zkMarket", data);
+  const sent = paramsWithTiers(idl, market, [BLOCKING_TIER, BLOCKING_TIER, BLOCKING_TIER]);
+  const names = typeDef("MarketParams").type.fields.map((f) => camel(f.name));
+  assert.deepEqual(Object.keys(sent), names);
+  for (const k of names.filter((k) => k !== "tiers")) assert.equal(sent[k], market[k], k);
+  assert.deepEqual(sent.tiers.map(String), Array(3).fill("281474976710655"));
+  assert.throws(() => paramsWithTiers(idl, { ...market, openFee: undefined }, [1n, 2n, 3n]), /openFee/);
+});
+
+test("block-opens: it says whether the block holds for this market's capital", () => {
+  const m = { lpCapital: 1_000_000_000_000n, maxLev: 5, oiInsuranceMultBps: 50_000n };
+  assert.equal(opensBlockedBy([BLOCKING_TIER, BLOCKING_TIER, BLOCKING_TIER], m), true);
+  assert.equal(opensBlockedBy([BLOCKING_TIER, 100_000_000n, BLOCKING_TIER], m), false, "one small tier is still openable");
+  assert.equal(opensBlockedBy([BLOCKING_TIER, BLOCKING_TIER, BLOCKING_TIER], { ...m, lpCapital: 2n ** 60n }), false);
+});
+
+test("zk-market-admin.mjs knows block-opens and restore-tiers, and the runbook uses them", () => {
+  const admin = readFileSync(join(root, "client/scripts/zk-market-admin.mjs"), "utf8");
+  assert.match(admin, /"block-opens", "restore-tiers"/);
+  const d = readFileSync(join(root, "docs/zk-bls12381-cutover.md"), "utf8");
+  assert.match(d, /zk-market-admin\.mjs block-opens [^`]*--idl ~\/zk-devnet\/live-idl\.json/);
+  assert.match(d, /zk-market-admin\.mjs restore-tiers [^`]*--tiers/);
+});
+
+// ---- path B: owners on the old program keep a page ----
+test("the old pilot build is served at /private-old/ with its own proving files, and the runbook keeps it", () => {
+  const c = readFileSync(join(root, "deploy/Caddyfile"), "utf8");
+  assert.match(c, /redir \/private-old \/private-old\/ 308/, "without the slash the page's ./zk/ would be the new keys");
+  const block = /handle_path \/private-old\/\* \{[\s\S]*?\n\t\}/.exec(c)?.[0] ?? "";
+  assert.match(block, /root \* \/srv\/zk-pilot-old/);
+  assert.match(block, /rewrite \/ \/private\.html/);
+  const csp = c.split("\n").filter((l) => l.includes("header >Content-Security-Policy"));
+  assert.equal(csp.length, 2);
+  assert.equal(csp[0].trim(), csp[1].trim(), "the same policy for both pages");
+  assert.match(c, /handle \/zk-pilot-old\/\* \{\s*respond 404\s*\}/);
+  assert.match(c, /try_files \{path\} \/zk-pilot\{path\} \/zk-pilot-old\{path\} \/index\.html/, "the old page's hashed chunks");
+  assert.match(readFileSync(join(root, "deploy/docker-compose.yml"), "utf8"), /\/opt\/ringside\/zk-pilot-old:\/srv\/zk-pilot-old:ro/);
+  const b = readFileSync(join(root, "docs/zk-bls12381-cutover.md"), "utf8").split("## Path B")[1];
+  for (const want of [/block-opens/, /cp -a \/opt\/ringside\/zk-pilot\/\. \/opt\/ringside\/zk-pilot-old\//, /\/private-old\//, /zk-keeper-old/]) assert.match(b, want);
 });
