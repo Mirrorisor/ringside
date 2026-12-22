@@ -185,3 +185,19 @@ async fn request_open_accrues_funding_before_the_near_limit_check() {
     let m = env.market().await;
     assert!(m.funding_index >= stored + one_hour && m.funding_index <= INDEX_MAX - fm - slack, "request_open accrued the index to now");
 }
+
+/// The same request sent again right after a state change runs again: `send` must not reuse the first one's blockhash, or the bank
+/// answers with the first result.
+#[tokio::test]
+async fn a_repeated_send_sees_the_new_state() {
+    let mut env = setup().await;
+    env.ready().await;
+    let f = open_fixture("open_long_ok");
+    env.force_market(|m| m.funding_index = INDEX_MAX).await;
+    for round in 0..60 {
+        env.force_ext(|e| e.paused = round % 2 == 1).await;
+        let expected = if round % 2 == 1 { ZkError::MarketPaused } else { ZkError::FundingNearLimit };
+        let e = env.request(1, &f, TIER).await.unwrap_err();
+        assert_eq!(custom_err(e), code(expected), "round {round}");
+    }
+}
