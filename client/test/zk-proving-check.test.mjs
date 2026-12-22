@@ -17,6 +17,13 @@ const vkey = (c) => JSON.parse(readFileSync(join(specDir, `vkeys/${c}_vkey.json`
 const scratch = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), "proving-")); scratch.push(d); return d; };
 after(() => scratch.forEach((d) => rmSync(d, { recursive: true, force: true })));
+/** The committed vkeys without build-hashes.json: the wasm here is a stand-in, and its hash check has its own test below. */
+const keysOnly = () => {
+  const spec = tmp();
+  mkdirSync(join(spec, "vkeys"));
+  for (const c of CIRCUITS) copyFileSync(join(specDir, `vkeys/${c}_vkey.json`), join(spec, `vkeys/${c}_vkey.json`));
+  return spec;
+};
 
 /** The header and IC sections of a Groth16 zkey that give `vk` on `curve`. */
 async function zkeyOf(vk, curve) {
@@ -46,12 +53,12 @@ async function files(keys = {}) {
 }
 
 test("the six files that match zk/spec/vkeys pass", { timeout: 120_000 }, async () => {
-  assert.deepEqual(await provingProblems(await files(), { specDir }), []);
+  assert.deepEqual(await provingProblems(await files(), { specDir: keysOnly() }), []);
 });
 
 test("a proving key of another setup is named", { timeout: 120_000 }, async () => {
   const other = { ...vkey("open"), vk_delta_2: vkey("open").vk_gamma_2 };
-  const problems = await provingProblems(await files({ open: other }), { specDir });
+  const problems = await provingProblems(await files({ open: other }), { specDir: keysOnly() });
   assert.equal(problems.length, 1, problems.join("\n"));
   assert.match(problems[0], /open_final\.zkey does not give .*open_vkey\.json/);
 });
@@ -63,21 +70,20 @@ test("keys of another curve, junk, a wrong name and junk wasm do not pass", { ti
   await curve.terminate();
   writeFileSync(join(dir, "refresh_final.zkey"), "junk");
   writeFileSync(join(dir, "settle.wasm"), "junk");
-  const text = (await provingProblems(dir, { specDir })).join("\n");
+  const spec = keysOnly();
+  const text = (await provingProblems(dir, { specDir: spec })).join("\n");
   assert.match(text, /open_final\.zkey does not give/);
   assert.match(text, /refresh_final\.zkey .*not a proving key/);
   assert.match(text, /settle\.wasm is not a WebAssembly file/);
   const six = await files();
   copyFileSync(join(six, "open.wasm"), join(six, "extra.wasm"));
   rmSync(join(six, "settle.wasm"));
-  assert.match((await provingProblems(six, { specDir })).join("\n"), /settle\.wasm is missing/, "six files are not enough: these six");
-  assert.deepEqual(await provingProblems(six, { specDir, requireAll: false }), [], "only what is there is compared");
+  assert.match((await provingProblems(six, { specDir: spec })).join("\n"), /settle\.wasm is missing/, "six files are not enough: these six");
+  assert.deepEqual(await provingProblems(six, { specDir: spec, requireAll: false }), [], "only what is there is compared");
 });
 
 test("wasm hashes are checked when the repository records them", { timeout: 120_000 }, async () => {
-  const dir = await files(), spec = tmp();
-  mkdirSync(join(spec, "vkeys"));
-  for (const c of CIRCUITS) copyFileSync(join(specDir, `vkeys/${c}_vkey.json`), join(spec, `vkeys/${c}_vkey.json`));
+  const dir = await files(), spec = keysOnly();
   const sha = createHash("sha256").update(WASM).digest("hex");
   const record = (open) => writeFileSync(join(spec, "build-hashes.json"), JSON.stringify({ circuits: { open: { wasm: open }, refresh: { wasm: sha }, settle: { wasm: sha } } }));
   record(sha);
