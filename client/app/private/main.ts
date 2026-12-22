@@ -22,7 +22,7 @@ import { fetchProvingFile } from "../../src/zk/page/provingfiles";
 import { createSocialApi, createViewKeyPublisher, initialSocial, parseShareTarget, reduceSocial, type ReceivedShare, type SocialEvent, type SocialState } from "../../src/zk/page/social";
 import { resolveDomain } from "../../src/zk/page/domain";
 import { resolveCluster } from "../../src/zk/page/cluster";
-import { endpointGuard, fallbackMarkets, listUpdate, loadMarketsInfo, marketOwnerOk, resolveMarketId } from "../../src/zk/page/markets";
+import { endpointGuard, fallbackMarkets, listUpdate, loadMarketsInfo, marketOwnerOk, resolveMarketId, startMarkets } from "../../src/zk/page/markets";
 import { pageMark, pagePriceSource, priceAccounts, priceRemaining, closePriceAccess, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
 import { programIds } from "../../src/programids";
 import { lateOpenFromHistory, forgetLateOpen } from "../../src/zk/page/lateopen";
@@ -75,7 +75,7 @@ const RINGSIDE_DOMAIN_ERROR = `This page is served from ${location.host}, not ${
 if (!clusterSetting.ok) missing.push("VITE_ZK_CLUSTER");
 const configured = missing.length === 0 && programId !== null;
 
-let state: State = initialState({ ok: configured, missing: [...new Set(missing)], markets: fallback });
+let state: State = initialState({ ok: configured, missing: [...new Set(missing)], markets: startMarkets(socialBase, fallback) });
 /** The coin the social service knows the selected market by, or null (a market only found on chain): no feed or thesis call is made for it. */
 const currentCoin = (): string | null => socialCoin(state);
 const render = mount(document.getElementById("app")!);

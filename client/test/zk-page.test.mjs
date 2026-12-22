@@ -1073,3 +1073,15 @@ test("no open form on a market the social service does not list; a page without 
   assert.equal(openOffered(s([{ id: 1, coin: "SOL", discovered: true }]), false), true, "no social service: the build's market");
   assert.equal(openOffered(s([{ id: 1, coin: "SOL" }]), false), true);
 });
+
+// ---- before the service has answered ----
+import { startMarkets } from "../dist/zk/page/markets.js";
+
+test("with a social service the build's market is not offered before the list arrives, and a list request that hangs gives up", async () => {
+  const fallback = [{ id: 1, coin: "SOL" }];
+  assert.equal(openOffered(initialState({ ok: true, markets: startMarkets("https://x/social", fallback) }), true), false);
+  assert.equal(openOffered(initialState({ ok: true, markets: startMarkets("", fallback) }), false), true);
+  const asked = [];
+  await loadMarketsInfo("https://x/social", fallback, async (url, init) => { asked.push(init?.signal); return { status: 500, json: async () => null }; });
+  assert.ok(asked[0] instanceof AbortSignal, "the request carries a timeout");
+});

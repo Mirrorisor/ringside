@@ -91,15 +91,20 @@
 		respond 404
 	}
 
+	# Hashed assets only: the app's, then the pilot page's chunks (absent unless the pilot build was copied there), then the previous pilot build's.
+	# A missing one is a 404, never the app's index, and is not marked immutable.
+	handle /assets/* {
+		root * /srv
+		@built file {path} /zk-pilot{path} /zk-pilot-old{path}
+		header @built Cache-Control "public, max-age=31536000, immutable"
+		try_files {path} /zk-pilot{path} /zk-pilot-old{path}
+		file_server
+	}
+
 	handle {
 		root * /srv
-		@assets path /assets/*
-		header @assets Cache-Control "public, max-age=31536000, immutable"
-		@html not path /assets/*
-		header @html Cache-Control "no-cache"
-		# /zk-pilot{path}: the pilot page's hashed chunks (absent unless the pilot build was copied there), /zk-pilot-old{path} the previous pilot
-		# build's, then the app's index.
-		try_files {path} /zk-pilot{path} /zk-pilot-old{path} /index.html
+		header Cache-Control "no-cache"
+		try_files {path} /index.html
 		file_server
 	}
 }

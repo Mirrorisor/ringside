@@ -1435,3 +1435,14 @@ test("follow-up 2: the faucet claim refuses on a host other than the pinned one,
   assert.ok(body.indexOf("!siteDomain.ok") < body.indexOf("busy: true"), "before the busy state");
   assert.match(body, /RINGSIDE_DOMAIN_ERROR/);
 });
+
+test("a public position of a market that is no longer listed is left out, also when its account cannot be found", async () => {
+  const s = await setup();
+  try {
+    const u = await s.publicUser();
+    assert.equal((await s.call("GET", "/zk/public")).json.positions.length, 1);
+    s.store.database.prepare("UPDATE zk_positions SET market = ?").run("MarketOfAnOlderProgram");
+    s.chain.delete(u.account);
+    assert.deepEqual((await s.call("GET", "/zk/public")).json.positions, []);
+  } finally { s.close(); }
+});
