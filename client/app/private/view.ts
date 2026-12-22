@@ -1,10 +1,11 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
-import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openOffered, openPreview, positionsByMarket, positionView, preUpgradeView, outdatedView, type OutdatedView, type PositionView, type PreUpgradeView, type State } from "./state";
+import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openOffered, openPreview, positionsByMarket, positionView, watchtowerWarning, preUpgradeView, outdatedView, type OutdatedView, type PositionView, type PreUpgradeView, type State } from "./state";
 import { isMemecoinMarket, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedFingerprint, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
 
 type Child = Node | string | null | false | undefined;
+const watchtowerNote = (text: string | null): Child => (text ? h("p", { class: "warn", role: "note", id: "watchtower-cover" }, text) : null);
 function h(tag: string, attrs: Record<string, unknown> | null, ...kids: Child[]): HTMLElement {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs ?? {})) {
@@ -75,7 +76,7 @@ const usd = (q: bigint): string => {
 const row = (k: string, v: string, cls = "") => h("div", null, h("span", { class: "muted" }, k), h("span", { class: cls }, v));
 const section = (id: string, root: HTMLElement) => root.querySelector<HTMLElement>(`#${id}`) ?? root.appendChild(h("div", { id }));
 
-export function mount(root: HTMLElement) {
+export function mount(root: HTMLElement, watchtowerConfigured = false) {
   const keys = new Map<string, string>();
   const paint = (id: string, key: string, build: () => Node[], skip = false) => {
     const box = section(id, root);
@@ -156,7 +157,7 @@ export function mount(root: HTMLElement) {
 
     const ready = s.step === "ready" && s.market !== null;
     const o = openPreview(s);
-    paint("open", `${ready}|${openOffered(s, soc.enabled)}|${s.marketId}|${JSON.stringify(s.form)}|${s.busy}|${s.market?.maxLev}|${s.market?.maintBps}|${s.market?.tiers.join()}|${s.market?.rangeWidthsBps.join()}|${s.market?.maxNotional}|${s.market?.openFee}|${s.market?.markQ64}|${s.market?.bandBps}|${s.market?.maxRatePerHour}`, () => {
+    paint("open", `${ready}|${openOffered(s, soc.enabled)}|${s.marketId}|${JSON.stringify(s.form)}|${s.busy}|${s.market?.maxLev}|${s.market?.maintBps}|${s.market?.tiers.join()}|${s.market?.rangeWidthsBps.join()}|${s.market?.maxNotional}|${s.market?.openFee}|${s.market?.markQ64}|${s.market?.bandBps}|${s.market?.maxRatePerHour}|${s.market?.refreshSlackSecs}`, () => {
       if (!ready || !s.market) return [];
       if (!openOffered(s, soc.enabled)) return [h("section", { class: "card" }, h("p", { class: "muted" }, COPY.openNotListed))];
       const m = s.market;
@@ -181,6 +182,7 @@ export function mount(root: HTMLElement) {
           row("Open fee", `${fmtUsdc(m.openFee)} USDC`),
           row("Close fee", `${fmtUsdc(m.closeFee)} USDC`)),
         o.capped ? h("p", { class: "muted" }, "Size is capped at the market's maximum.") : null,
+        watchtowerNote(watchtowerWarning(s, watchtowerConfigured)),
         h("p", { class: "muted" }, COPY.proving),
         h("button", { class: f.side === 0 ? "long" : "short", disabled: !o.ok || !!s.busy, onclick: hd.open }, `Open ${f.side === 0 ? "long" : "short"}`))];
     });

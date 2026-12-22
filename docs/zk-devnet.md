@@ -422,6 +422,7 @@ Every variable Part 3 added or changed:
 | `ZK_FAUCET_MINT` | `zk.env` | optional; the faucet's test-USDC mint, default the markets' mint |
 | `ZK_FAUCET_KEYPAIR`, `ZK_FAUCET_CLAIMS`, `ZK_FAUCET_PORT` | `zk.env` | optional; defaults `/run/zk/faucet.json`, `/data/zk-faucet/claims.json`, `8792`. The compose file mounts the key and the claims volume at those paths: leave them alone |
 | `VITE_ZK_FAUCET` | laptop, at page build time | where the page's faucet card talks to; default `<origin>/zk-faucet` (what Caddy proxies); `off` hides the card |
+| `VITE_ZK_WATCHTOWER` | laptop, at page build time | `1` makes the page warn before an open the watchtower could not cover (docs/watchtower.md); unset (default), the page says nothing about it |
 | `VITE_ZK_AUTHORITY` | laptop, at page build time | the pilot authority's public key; the page opens new positions only on markets it runs (unset: no check) |
 
 ### P3.7 Rebuild the keeper and the page

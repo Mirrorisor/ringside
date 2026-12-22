@@ -97,6 +97,8 @@ impl Env {
         // again: the bank returns the first result for that signature. Tests that repeat a call after changing state would then
         // see a stale result, so take a newer blockhash whenever the signature has been seen.
         if self.ctx.banks_client.get_transaction_status(tx.signatures[0]).await.unwrap().is_some() {
+            // Newer than `bh`: the context compares with the blockhash it last remembered, which may be older than that.
+            self.ctx.last_blockhash = bh;
             let fresh = self.ctx.get_new_latest_blockhash().await.unwrap();
             tx = Transaction::new_signed_with_payer(ixs, Some(&payer.pubkey()), &all, fresh);
         }

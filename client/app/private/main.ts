@@ -79,7 +79,10 @@ const configured = missing.length === 0 && programId !== null;
 let state: State = initialState({ ok: configured, missing: [...new Set(missing)], markets: startMarkets(socialBase, fallback) });
 /** The coin the social service knows the selected market by, or null (a market only found on chain): no feed or thesis call is made for it. */
 const currentCoin = (): string | null => socialCoin(state);
-const render = mount(document.getElementById("app")!);
+// Off unless the build names a watchtower: without one the page says nothing about it (docs/watchtower.md section 10).
+// @ts-ignore Vite replaces this literal expression at build time
+const watchtowerConfigured = ((import.meta.env.VITE_ZK_WATCHTOWER ?? "") as string).trim() === "1";
+const render = mount(document.getElementById("app")!, watchtowerConfigured);
 let walletLabel = "";
 let social: SocialState = initialSocial();
 const dispatch = (e: PageEvent) => { state = reduce(state, e); paint(); };
@@ -156,6 +159,7 @@ const toMarketView = (m: any): MarketView => ({
   markQ64: big(m.markQ64), fundingIndex: big(m.fundingIndex), maxLev: m.maxLev, maintBps: m.maintBps, maxNotional: big(m.maxNotional), bandBps: m.bandBps,
   tiers: m.tiers.map(big), openFee: big(m.openFee), rangeWidthsBps: [...m.rangeWidthsBps], forfeitPenaltyBps: m.forfeitPenaltyBps,
   closeFee: big(m.closeFee), rangeLifetimeSecs: Number(m.rangeLifetimeSecs), maxRatePerHour: big(m.maxRatePerHour),
+  refreshSlackSecs: Number(m.refreshSlackSecs ?? 0),
   openAccounts: Number(m.openAccounts), minPrivatePositions: Number(m.minPrivatePositions), fillDelaySlots: Number(m.fillDelaySlots),
   openWindowSlots: Number(m.openWindowSlots), priceKind: Object.keys(m.priceSource ?? {})[0],
 });

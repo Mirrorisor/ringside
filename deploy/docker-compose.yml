@@ -182,9 +182,58 @@ services:
     restart: unless-stopped
     logging: *logging
 
+  # ZK watchtower (docs/watchtower.md; ZK_WATCHTOWER=1 in zk.env, otherwise it logs "watchtower off" and idles without reading its key). Its OWN
+  # service and its OWN fee-paying key: it only ever signs `refresh_delegated`, and it stops if its key is any watched market's authority.
+  # It has its OWN profile, so a host running the `zk` profile never starts it: `docker compose --profile watchtower up -d zk-watchtower`. Listens on 8793 (uploads) and 8794 (/health) on the compose network only:
+  # no ports: here, and no public route yet (the pilot page's Caddy route comes with the page change).
+  zk-watchtower:
+    profiles: ["watchtower"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: zk-keeper
+    image: ringside-zk-keeper:local
+    env_file:
+      - path: zk.env
+        required: false
+    environment:
+      # The one peer whose x-forwarded-for the upload rate limits believe (Caddy, once the public route exists). Resolved at start and every 60 s.
+      ZK_WATCHTOWER_TRUSTED_PROXY: caddy
+    command:
+      - sh
+      - -c
+      - 'test -n "$$ZK_RPC_URL" && test -n "$$ZK_PROGRAM_ID" || { echo "set ZK_RPC_URL and ZK_PROGRAM_ID in deploy/zk.env" >&2; exit 2; }; exec node dist/zk/watchtower-cli.js --rpc "$$ZK_RPC_URL" --program "$$ZK_PROGRAM_ID"'
+    volumes:
+      # The watchtower's keypair, read-only, in THIS service only. Create /opt/ringside/zk-watchtower.json on the host first (a NEW key, never the
+      # keeper's: chown 1000:1000, chmod 400) and fund it with devnet SOL for fees. If it is missing, compose refuses to create the container
+      # (create_host_path: false) instead of making a directory there. Ladders are kept on a named volume.
+      - type: bind
+        source: /opt/ringside/zk-watchtower.json
+        target: /run/zk/watchtower.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - zk-watchtower-data:/data/zk-watchtower
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 128
+    # With ZK_WATCHTOWER=1, healthy while GET /health says passes are finishing. Otherwise it idles on purpose without listening, and
+    # healthy means the node process (PID 1) is running.
+    healthcheck:
+      test: ["CMD", "node", "-e", "if(process.env.ZK_WATCHTOWER==='1'){fetch('http://127.0.0.1:'+(process.env.ZK_WATCHTOWER_HEALTH_PORT||8794)+'/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))}else{process.exit(require('fs').readFileSync('/proc/1/cmdline','utf8').includes('watchtower-cli')?0:1)}"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+    logging: *logging
+
 volumes:
   ringside-data:
   social-tmp:
   caddy_data:
   caddy_config:
   zk-faucet-data:
+  zk-watchtower-data:
