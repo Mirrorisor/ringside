@@ -7,7 +7,7 @@
  */
 import { readFileSync, statSync } from "node:fs";
 import { resolve, relative, isAbsolute } from "node:path";
-import { Connection, Keypair, PublicKey, Transaction, type TransactionInstruction } from "@solana/web3.js";
+import { Connection, Keypair, PublicKey, Transaction, VersionedTransaction, type TransactionInstruction } from "@solana/web3.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { signInMessage, deriveKeys, zkProgram, marketPda, prove, proofOfIdl, type Circuit, type Witness } from "../zk/index.js";
 import { pagePriceSource, pageMark, priceRemaining, closePriceAccess } from "../zk/page/price.js";
@@ -90,9 +90,23 @@ export function anchorChain(connection: Connection, program: any, signer: Keypai
       try { return Number((await program.account.zkMarket.fetch(market)).id); } catch { return null; }
     },
     async owned(owner) { return program.account.zkAccount.all([{ memcmp: { offset: 8 + 32, bytes: owner.toBase58() } }]); },
-    async send(ixs: TransactionInstruction[]) {
+    async spendOf(ixs, tokenAccount) {
+      await notMainnet();
+      const amount = (data: Uint8Array | undefined) => (data && data.length >= 72 ? Buffer.from(data).readBigUInt64LE(64) : undefined);
+      const { tx } = await build(ixs);
+      const before = amount((await connection.getAccountInfo(tokenAccount, "confirmed"))?.data);
+      const r = await connection.simulateTransaction(new VersionedTransaction(tx.compileMessage() as never), { sigVerify: false, commitment: "confirmed", accounts: { encoding: "base64", addresses: [tokenAccount.toBase58()] } });
+      const data = r.value.accounts?.[0]?.data?.[0];
+      const after = amount(data ? Buffer.from(data, "base64") : undefined);
+      // Without both balances there is no answer, and no answer is not an approval.
+      if (before === undefined || after === undefined) return { err: r.value.err ?? "the token balance could not be read", spent: 0n };
+      return { err: r.value.err, spent: before - after };
+    },
+    async expired(lastValid) { return (await connection.getBlockHeight("finalized")) > lastValid; },
+    async send(ixs: TransactionInstruction[], built?: (tx: { lastValid: number }) => void) {
       await notMainnet();
       const { tx, bh } = await build(ixs);
+      built?.({ lastValid: bh.lastValidBlockHeight });
       const sig = await connection.sendRawTransaction(tx.serialize(), { skipPreflight: false });
       const res = await connection.confirmTransaction({ signature: sig, ...bh }, "confirmed");
       if (res.value.err) throw new Error("The transaction failed on chain.");

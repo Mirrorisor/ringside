@@ -43,8 +43,12 @@ export interface ChainPort {
   marketIdOf(market: PublicKey): Promise<number | null>;
   /** Every ZkAccount the owner holds in this program. */
   owned(owner: PublicKey): Promise<{ publicKey: PublicKey; account: any }[]>;
-  /** Signs with the kit's signer, sends and confirms. Returns the signature. */
-  send(ixs: TransactionInstruction[]): Promise<string>;
+  /** Signs with the kit's signer, sends and confirms. Returns the signature. `built` hears the blockhash's last valid height before the send. */
+  send(ixs: TransactionInstruction[], built?: (tx: { lastValid: number }) => void): Promise<string>;
+  /** Simulates the instructions: whether they would fail, and what they would take from this token account. */
+  spendOf(ixs: TransactionInstruction[], tokenAccount: PublicKey): Promise<{ err: unknown; spent: bigint }>;
+  /** Whether a transaction with this last valid block height can no longer land (finalized). */
+  expired(lastValid: number): Promise<boolean>;
   /** Whether the program on chain accepts the proofs this kit's IDL names (watchtower-live.ts). */
   proofStatus(): Promise<LiveStatus>;
   /** Runs the instructions without sending them (the refund check). */
@@ -67,6 +71,8 @@ export interface KitOptions {
   guard: GuardLimits;
   /** Where the guard keeps the last 24 hours of opens and spending. Unset: memory only, so a restart forgets them. */
   ledgerFile?: string;
+  /** The only market ids this kit opens on. Unset: any market of the program. */
+  marketIds?: number[];
   /** The key that runs the markets this kit opens on (the page's VITE_ZK_AUTHORITY). Unset: any market of the program. */
   expectedAuthority?: string;
   /** Asked before every open and close when set. Return false to refuse. Leave undefined only to turn the mode off on purpose. */
@@ -85,6 +91,32 @@ export interface PositionInfo {
 }
 
 const big = (x: { toString(): string }) => BigInt(x.toString());
+
+export interface OpenPlan {
+  marketId: number; side: "long" | "short"; tierIndex: number; leverage: number; widthBps: number;
+  /** USDC base units. `total` is what the program takes from the wallet: the tier, which is collateral plus open fee. */
+  size: bigint; collateral: bigint; openFee: bigint; total: bigint;
+  /** Rent of the position's account, paid in SOL and returned when the settled account is closed. */
+  rentLamports: bigint;
+  paramsVersion: number; authority: string; usdcMint: string;
+}
+
+/** Base units as a decimal amount, e.g. 2500000n at 6 places is "2.5". */
+export const decimalAmount = (v: bigint, places: number): string => {
+  const unit = 10n ** BigInt(places);
+  const frac = (v % unit).toString().padStart(places, "0").replace(/0+$/, "");
+  return `${v / unit}${frac ? `.${frac}` : ""}`;
+};
+const usdcText = (v: bigint) => `${decimalAmount(v, 6)} USDC`;
+
+/** Rent-exempt minimum of an account of the program's ZkAccount size (the network's 6,960 lamports a byte, 128 bytes of overhead). */
+export const accountRent = (program: ZkProgram): bigint => BigInt(128 + (program.account as any).zkAccount.size) * 6_960n;
+
+/** The question put to the user, in full: what is opened, what is taken, what rent is locked. */
+export const openText = (p: OpenPlan): string =>
+  `open a ${p.side} on market ${p.marketId}: size ${usdcText(p.size)} at ${p.leverage}x, range ±${p.widthBps / 100}%, `
+  + `collateral ${usdcText(p.collateral)} plus open fee ${usdcText(p.openFee)}. ${usdcText(p.total)} is taken from your wallet, `
+  + `and about rent ${decimalAmount(p.rentLamports, 9)} SOL is locked in the position's account.`;
 const be32 = (x: bigint) => { const out = new Uint8Array(32); let v = x; for (let i = 31; i >= 0; i--) { out[i] = Number(v & 0xffn); v >>= 8n; } return out; };
 const fmaxFor = (maxRate: bigint, lifetime: bigint, slackSecs = 0n) => (maxRate * lifetime) / 3600n + (maxRate * slackSecs) / 3600n;
 const sideNum = (s: "long" | "short"): 0 | 1 => (s === "long" ? 0 : 1);
@@ -115,6 +147,8 @@ export class AgentKit {
     const id = await this.o.chain.marketIdOf(market);
     return id !== null && marketPda(this.o.program.programId, id).equals(market) ? id : null;
   }
+  private opening: Promise<unknown> = Promise.resolve();
+
   private async ask(what: string) {
     if (this.o.confirm && !(await this.o.confirm(what))) throw new Error("The user did not confirm this trade.");
   }
@@ -158,18 +192,68 @@ export class AgentKit {
     return out;
   }
 
-  /** Builds the open proof here and sends request_open. Asks first when confirm-each-trade is on. */
-  async open(q: QuoteInput & { ownerUsdc?: PublicKey }): Promise<{ account: string; signature: string }> {
+  /** Everything an open will do, read from one market state. The user approves this, and exactly this is sent. */
+  private async plan(q: QuoteInput): Promise<OpenPlan> {
+    if (this.o.marketIds && !this.o.marketIds.includes(q.marketId)) throw new Error("This market is not in the kit's list.");
     const quote = await this.quote(q);
     if (!quote.ok) throw new Error(`The open is refused: ${quote.reason ?? "not valid"}.`);
-    const C = BigInt(quote.collateral), N = BigInt(quote.notional);
-    const openNow = (await this.positions()).filter((p) => p.status === "open" || p.status === "pendingOpen").reduce((s, p) => s + BigInt(p.collateral), 0n);
-    const spend = C + BigInt(quote.openFee);
-    const refused = this.guard.check(C, openNow) ?? this.guard.overDaily(spend);
+    const { raw } = await this.priced(q.marketId);
+    const collateral = BigInt(quote.collateral), openFee = BigInt(quote.openFee);
+    const plan: OpenPlan = {
+      marketId: q.marketId, side: q.side, tierIndex: q.tierIndex, leverage: quote.leverage, widthBps: quote.widthBps,
+      size: BigInt(quote.notional), collateral, openFee, total: collateral + openFee,
+      rentLamports: accountRent(this.o.program), paramsVersion: Number(raw.paramsVersion),
+      authority: raw.authority?.toBase58() ?? "", usdcMint: raw.usdcMint.toBase58(),
+    };
+    this.stillAs(plan, raw);
+    if (this.o.expectedAuthority && !marketOwnerOk(plan.authority, this.o.expectedAuthority)) throw new Error("This market is not run by the authority this kit trusts.");
+    return plan;
+  }
+
+  /**
+   * Refuses when the market no longer matches what was approved. The proof is made under the approved `params_version` and collateral, so
+   * a change after this check makes the program refuse it: only `set_params` changes a tier or a fee, and it bumps the version.
+   */
+  private stillAs(plan: OpenPlan, raw: any): void {
+    if (
+      Number(raw.paramsVersion) !== plan.paramsVersion || big(raw.tiers[plan.tierIndex]) !== plan.total || big(raw.openFee) !== plan.openFee ||
+      (raw.authority?.toBase58() ?? "") !== plan.authority || raw.usdcMint.toBase58() !== plan.usdcMint
+    ) throw new Error("The market changed since the open was shown. Nothing was sent; ask again.");
+  }
+
+  /**
+   * Builds the open proof here and sends request_open. `approve` is asked about the plan when given (the MCP server passes its question
+   * to the user); `confirm` from the options is asked too when set. Opens run one at a time.
+   */
+  open(q: QuoteInput & { ownerUsdc?: PublicKey }, approve?: (what: string) => Promise<boolean>): Promise<{ account: string; signature: string }> {
+    const run = this.opening.then(() => this.openOne(q, approve));
+    this.opening = run.catch(() => {});
+    return run;
+  }
+
+  /** The collateral the chain shows as open plus what is reserved for opens it does not show yet. Settles old reservations on the way. */
+  private async openCollateral(): Promise<bigint> {
+    // An absence is read as final only after the blockhash has expired, so the expiry is asked before the account is looked for.
+    const gone: string[] = [];
+    for (const p of this.guard.pendingOpens()) if (p.lastValid !== null && (await this.o.chain.expired(p.lastValid))) gone.push(p.account);
+    const listed = await this.positions();
+    for (const p of this.guard.pendingOpens()) {
+      if (listed.some((x) => x.account === p.account)) this.guard.seenOpen(p.account);
+      else if (gone.includes(p.account) && !(await this.o.chain.account(new PublicKey(p.account)))) this.guard.droppedOpen(p.account);
+    }
+    const onChain = listed.filter((p) => p.status === "open" || p.status === "pendingOpen" || p.status === "pendingClose").reduce((s, p) => s + BigInt(p.collateral), 0n);
+    return this.guard.pendingOpens().reduce((s, p) => s + p.collateral, onChain);
+  }
+
+  private async openOne(q: QuoteInput & { ownerUsdc?: PublicKey }, approve?: (what: string) => Promise<boolean>): Promise<{ account: string; signature: string }> {
+    const plan = await this.plan(q);
+    const refused = this.guard.check(plan.total, await this.openCollateral()) ?? this.guard.overDaily(plan.total);
     if (refused) throw new Error(refused);
     const proofs = await this.o.chain.proofStatus();
     if (proofs.status !== "match") throw new Error(`Nothing was opened: the program's proofs ${proofs.status === "mismatch" ? "differ from this kit's" : "could not be read"} (${proofs.why}).`);
-    await this.ask(`Open a ${q.side} on market ${q.marketId}: collateral ${C}, size ${N}, leverage ${quote.leverage}x.`);
+    const what = openText(plan);
+    if (approve && !(await approve(what))) throw new Error("The user did not allow this trade.");
+    await this.ask(what.charAt(0).toUpperCase() + what.slice(1));
 
     const { program, owner } = this.o;
     const marketKey = marketPda(program.programId, q.marketId);
@@ -178,32 +262,35 @@ export class AgentKit {
     if (await this.o.chain.account(account)) throw new Error("Could not find a free account address. Try again.");
 
     const m = await this.priced(q.marketId);
-    if (this.o.expectedAuthority && !marketOwnerOk(m.raw.authority.toBase58(), this.o.expectedAuthority)) throw new Error("This market is not run by the authority this kit trusts.");
-    const side = sideNum(q.side);
-    const band = rangeAround(m.markQ64, m.view.bandBps), range = rangeAround(m.markQ64, quote.widthBps);
+    this.stillAs(plan, m.raw);
+    const side = sideNum(q.side), N = plan.size, C = plan.collateral;
+    const band = rangeAround(m.markQ64, m.view.bandBps), range = rangeAround(m.markQ64, plan.widthBps);
     const fmax = fmaxFor(big(m.raw.maxRatePerHour), big(m.raw.rangeLifetimeSecs));
     const chk = { side, N, C, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.raw.maintBps), maxLev: BigInt(m.raw.maxLev), maxNotional: big(m.raw.maxNotional) };
     if (!openOk(chk)) throw new Error("The proof's safety check would refuse this position at the current price.");
     // The memo is sealed first: the salt comes from its fresh nonce. newOpening reads it back and throws if it is wrong, before any proof or signature.
-    const { memo, posSecret, salt, commitment: cm } = await newOpening(this.o.keys, account, { side, N, tierIndex: q.tierIndex, widthBps: quote.widthBps });
-    const w = await openWitness({ posSecret, salt, account, owner, seq: 0n, paramsVersion: BigInt(m.raw.paramsVersion), ...chk });
+    const { memo, posSecret, salt, commitment: cm } = await newOpening(this.o.keys, account, { side, N, tierIndex: q.tierIndex, widthBps: plan.widthBps });
+    const w = await openWitness({ posSecret, salt, account, owner, seq: 0n, paramsVersion: BigInt(plan.paramsVersion), ...chk });
     const proof = await this.o.prover.prove("open", w);
     const m2 = await this.priced(q.marketId);
+    this.stillAs(plan, m2.raw);
     if (!bandNear(m2.view.bandBps, band.lo, band.hi, m2.markQ64) || !rangeOnGrid(m2.view.rangeWidthsBps, range.lo, range.hi, m2.markQ64))
       throw new Error("The price moved too far while proving. Try again.");
-    const usdc = q.ownerUsdc ?? getAssociatedTokenAddressSync(new PublicKey(m.raw.usdcMint), owner);
+    const usdc = q.ownerUsdc ?? getAssociatedTokenAddressSync(new PublicKey(plan.usdcMint), owner);
     const ixs = await requestOpenIx(program, {
       marketId: q.marketId, owner, accountId, ownerUsdc: usdc, commitment: be32(cm), tierIndex: q.tierIndex,
       bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo, remaining: m.remaining,
     });
-    // Checked again and reserved in one step, after the proof: another call may have spent meanwhile. A send that fails
-    // keeps the amount reserved, because it may still have landed.
-    const now = this.guard.check(C, openNow);
-    if (now) throw new Error(now);
-    this.guard.reserve(spend);
-    const signature = await this.o.chain.send(ixs);
-    this.guard.record();
-    return { account: account.toBase58(), signature };
+    // Last look before signing: the market once more, and what the transaction would take from the token account.
+    this.stillAs(plan, (await this.o.chain.market(q.marketId)).raw);
+    const sim = await this.o.chain.spendOf(ixs, usdc);
+    if (sim.err) throw new Error("Nothing was sent: the simulation of the open failed.");
+    if (sim.spent > plan.total) throw new Error("Nothing was sent: the transaction would take more than the total you approved.");
+    // Reserved before the send. A send that fails or times out keeps it until the chain shows the outcome (openCollateral).
+    const id = account.toBase58();
+    this.guard.reserveOpen({ account: id, collateral: C, spend: plan.total }, await this.openCollateral());
+    const signature = await this.o.chain.send(ixs, ({ lastValid }) => this.guard.sentOpen(id, lastValid));
+    return { account: id, signature };
   }
 
   private outdated(a: any): boolean {

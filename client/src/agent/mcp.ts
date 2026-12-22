@@ -150,12 +150,8 @@ export class McpServer {
       case "markets": return { markets: this.o.marketIds };
       case "quote": return kit.quote(quoteArgs(a));
       case "open": {
-        const q = quoteArgs(a);
-        const quote = await kit.quote(q);
-        if (!quote.ok) throw new Error(`The open is refused: ${quote.reason ?? "not valid"}.`);
-        if (!(await this.askUser(`Allow the agent to open a ${q.side} on market ${q.marketId}, locking ${quote.collateral} USDC base units at ${quote.leverage}x?`)))
-          throw new Error("The user did not allow this trade.");
-        return kit.open(q);
+        // The kit asks, so the question is made from the very plan it sends.
+        return kit.open(quoteArgs(a), (what) => this.askUser(`Allow the agent to ${what}`));
       }
       case "refresh": return kit.refresh(accountArg(a));
       case "close": {

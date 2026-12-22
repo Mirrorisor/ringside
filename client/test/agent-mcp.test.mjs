@@ -10,7 +10,10 @@ function fakeKit(log, guard = new SpendGuard({ maxCollateralPerOpen: 1n, maxOpen
     guard,
     refund: async (a) => { log.push(`refund ${a}`); return { signature: "sig" }; },
     quote: async (q) => ({ ok: true, collateral: "99000000", notional: "198000000", leverage: q.leverage, widthBps: 1500, openFee: "1000000", capped: false }),
-    open: async () => { log.push("open"); return { account: "Acct1", signature: "sig" }; },
+    open: async (q, approve) => {
+      if (approve && !(await approve(`open a ${q.side} on market ${q.marketId}: total 100 USDC is taken`))) throw new Error("The user did not allow this trade.");
+      log.push("open"); return { account: "Acct1", signature: "sig" };
+    },
     close: async (a) => { log.push(`close ${a}`); return { signature: "sig" }; },
     refresh: async () => { throw new Error("This position is no longer open.\nstack line that must not leak"); },
     settle: async () => ({ signature: "s", payout: "1" }),
@@ -389,6 +392,19 @@ test("refund asks the user, like a close", async () => {
   await new Promise((r) => setImmediate(r));
   const ask = t.out.find((m) => m.method === "elicitation/create");
   await t.s.handle({ jsonrpc: "2.0", id: ask.id, result: { action: "decline" } });
+  assert.match((await p).result.content[0].text, /did not allow/);
+  assert.deepEqual(t.log, []);
+});
+
+test("the question for an open is the kit's own plan of what it will send, asked once", async () => {
+  const t = session({}, { elicitation: {} });
+  await t.init();
+  const p = call(t.s, "open", q, 120);
+  await new Promise((r) => setImmediate(r));
+  const asks = t.out.filter((m) => m.method === "elicitation/create");
+  assert.equal(asks.length, 1);
+  assert.match(asks[0].params.message, /total 100 USDC is taken/);
+  await t.s.handle({ jsonrpc: "2.0", id: asks[0].id, result: { action: "decline" } });
   assert.match((await p).result.content[0].text, /did not allow/);
   assert.deepEqual(t.log, []);
 });

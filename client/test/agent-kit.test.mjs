@@ -44,6 +44,8 @@ function fakeChain(accounts = new Map()) {
     proofStatus: async () => ({ status: "match" }),
     simulate: async () => ({ err: null }),
     closeAccess: async () => ({ remaining: [], pre: [] }),
+    spendOf: async () => ({ err: null, spent: 0n }),
+    expired: async () => false,
   };
 }
 const kit = (chain, o = {}) => new AgentKit({ cluster: "devnet", program, chain, prover: { prove: async () => proof }, owner, keys, keyKind: "wallet", guard, ...o });
@@ -339,4 +341,129 @@ test("the real chain port signs and simulates nothing on a mainnet RPC, whatever
   await assert.rejects(port.send([]), /devnet only/);
   await assert.rejects(port.simulate([]), /devnet only/);
   assert.equal(touched, 0);
+});
+
+test("what a transaction takes is read from the token account before and in the simulation", async () => {
+  const account = (amount) => { const d = Buffer.alloc(165); d.writeBigUInt64LE(amount, 64); return d; };
+  let after = account(400_000_000n), asked;
+  const connection = {
+    getGenesisHash: async () => DEVNET_GENESIS_HASH,
+    getLatestBlockhash: async () => ({ blockhash: Keypair.generate().publicKey.toBase58(), lastValidBlockHeight: 9 }),
+    getAccountInfo: async () => ({ data: account(500_000_000n) }),
+    simulateTransaction: async (_tx, config) => { asked = config; return { value: { err: null, accounts: after ? [{ data: [after.toString("base64"), "base64"] }] : null } }; },
+  };
+  const signer = Keypair.generate(), ata = Keypair.generate().publicKey;
+  const port = anchorChain(connection, program, signer);
+  const ix = [{ programId: program.programId, keys: [], data: Buffer.alloc(0) }];
+  assert.deepEqual(await port.spendOf(ix, ata), { err: null, spent: 100_000_000n });
+  assert.deepEqual(asked.accounts.addresses, [ata.toBase58()]);
+  after = null;
+  assert.ok((await port.spendOf(ix, ata)).err, "no balance in the answer is not an approval");
+});
+
+// ---- the yes is for exactly what is sent (AG-M1) ------------------------------------------------------------------------------------
+
+/** A chain whose market can be changed while a test runs. `reads` counts market reads. */
+function moving(change = {}) {
+  const c = fakeChain();
+  const state = { raw: { ...rawMarket, ...change }, reads: 0 };
+  c.market = async () => { state.reads++; c.onRead?.(state); return { raw: state.raw, markQ64: state.raw.markQ64, now: 10_000, remaining: [] }; };
+  return { c, state };
+}
+const dearer = { tiers: [1_000_000_000n, 1_000_000_000n, 10_000_000_000n], openFee: 901_000_000n, paramsVersion: 2 };
+
+test("the question shows the market, side, size, collateral, fee, the total taken and the rent", async () => {
+  const asked = [];
+  await kit(fakeChain(), { confirm: async (w) => { asked.push(w); return true; } }).open(q);
+  for (const part of [/long on market 1/, /size 198 USDC/, /2x/, /collateral 99 USDC/, /open fee 1 USDC/, /100 USDC is taken/, /rent 0\.00\d+ SOL/]) assert.match(asked[0], part);
+});
+
+for (const [when, at] of [["while the user is asked", "ask"], ["between the quote and the proof", 2], ["while proving", "prove"], ["just before sending", "send"]]) {
+  test(`a tier, fee or version change ${when} is refused, and nothing is sent`, async () => {
+    const { c, state } = moving();
+    let proved = false;
+    if (at === 2) c.onRead = (s) => { if (s.reads === 2) s.raw = { ...s.raw, ...dearer }; };
+    if (at === "send") c.onRead = (s) => { if (proved && s.reads >= 4) s.raw = { ...s.raw, ...dearer }; };
+    const k = kit(c, {
+      guard: { ...roomy },
+      confirm: async () => { if (at === "ask") state.raw = { ...state.raw, tiers: [400_000_000n, 1n, 1n] , paramsVersion: 2 }; return true; },
+      prover: { prove: async () => { proved = true; if (at === "prove") state.raw = { ...state.raw, ...dearer }; return proof; } },
+    });
+    await assert.rejects(k.open(q), /changed since/);
+    assert.equal(c.sent.length, 0);
+    assert.equal(k.guard.spentToday(), 0n);
+  });
+}
+
+test("a change of the market's authority after the yes is refused too", async () => {
+  const { c, state } = moving({ authority: Keypair.generate().publicKey });
+  const k = kit(c, { confirm: async () => { state.raw = { ...state.raw, authority: Keypair.generate().publicKey }; return true; } });
+  await assert.rejects(k.open(q), /changed since/);
+  assert.equal(c.sent.length, 0);
+});
+
+test("a simulation that takes more than the approved total, or fails, sends nothing", async () => {
+  for (const [answer, why] of [[{ err: null, spent: 100_000_001n }, /more than/], [{ err: { InstructionError: [1, "x"] }, spent: 0n }, /simulation/]]) {
+    const c = { ...fakeChain(), spendOf: async () => answer };
+    const k = kit(c);
+    await assert.rejects(k.open(q), why);
+    assert.equal(c.sent.length, 0);
+    assert.equal(k.guard.spentToday(), 0n);
+  }
+});
+
+test("the per-open limit counts the fee", async () => {
+  const { c } = moving({ tiers: [300_000_000n, 1_000_000_000n, 10_000_000_000n], openFee: 150_000_000n });
+  await assert.rejects(kit(c, { guard: { ...roomy, maxCollateralPerOpen: 200_000_000n } }).open(q), /per-open/);
+});
+
+// ---- opens per day and collateral open at once (AG-M2) --------------------------------------------------------------------------------
+
+const five = async (k) => (await Promise.allSettled([1, 2, 3, 4, 5].map(() => k.open(q)))).filter((r) => r.status === "fulfilled").length;
+
+test("five opens at once cannot pass the opens-per-day limit", async () => {
+  const c = fakeChain();
+  assert.equal(await five(kit(c, { guard: { ...roomy, maxOpensPerDay: 1 } })), 1);
+  assert.equal(c.sent.length, 1);
+});
+
+test("five opens at once cannot pass the collateral-open-at-once limit", async () => {
+  const c = fakeChain();
+  assert.equal(await five(kit(c, { guard: { ...roomy, maxOpenCollateral: 150_000_000n, maxUsdcPerDay: 10_000_000_000n } })), 1);
+  assert.equal(c.sent.length, 1);
+});
+
+const timingOut = () => {
+  const c = fakeChain();
+  c.send = async (ixs, built) => { c.sent.push(ixs); built?.({ lastValid: 500 }); throw new Error("confirmation timed out"); };
+  return c;
+};
+
+test("a send that times out stays counted while the chain has not shown its outcome", async () => {
+  const c = timingOut();
+  const k = kit(c, { guard: { ...roomy, maxOpensPerDay: 1 } });
+  await assert.rejects(k.open(q), /timed out/);
+  await assert.rejects(k.open(q), /limit of opens/);
+  assert.equal(c.sent.length, 1);
+  assert.equal(k.guard.spentToday(), 100_000_000n);
+});
+
+test("once the blockhash has expired with no account on chain, the reservation is given back", async () => {
+  const c = timingOut();
+  const k = kit(c, { guard: { ...roomy, maxOpensPerDay: 1 } });
+  await assert.rejects(k.open(q), /timed out/);
+  c.expired = async (lastValid) => { assert.equal(lastValid, 500); return true; };
+  await assert.rejects(k.open(q), /timed out/);
+  assert.equal(c.sent.length, 2);
+  assert.equal(k.guard.spentToday(), 100_000_000n);
+});
+
+test("an open that did land is counted from the chain, not twice", async () => {
+  const accounts = new Map();
+  const c = fakeChain(accounts);
+  const k = kit(c, { guard: { ...roomy, maxOpenCollateral: 200_000_000n, maxUsdcPerDay: 10_000_000_000n } });
+  const first = await k.open(q);
+  accounts.set(first.account, (await ourAccount({ pendingOpen: {} }))[1]);
+  await k.open(q); // 99 on chain + 99 reserved would be over 200 if counted twice
+  assert.equal(c.sent.length, 2);
 });

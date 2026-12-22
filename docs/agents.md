@@ -95,6 +95,18 @@ in credits (`maxCreditsPerDay`, default 1,000). Both are kept in the data folder
 secrets file's folder), one kit process per folder, and a file that cannot be read counts as the whole budget spent. Network fees and
 account rent in SOL are not counted.
 
+**What is approved for an open.** The question names the market, side, size, range, collateral, open fee, the total the program takes
+and the rent. The kit builds it from one read of the market and refuses if the tier, fee, parameter version, market authority or USDC
+mint differs after the yes, after proving, or just before sending. It proves under the approved parameter version and collateral, so
+the program itself refuses a later change of tier or fee. It also simulates and refuses if the token account would lose more than the
+approved total. Opens run one at a time. The day's open count, the open collateral and the USDC are reserved together before the send,
+and kept through a timeout until the chain shows the account, or shows that the blockhash has expired and there is none.
+
+What remains: `request_open` has no maximum argument, and the kit sees the chain only through its RPC. An RPC that lies, in the
+market read and in the simulation, could matter for a market whose real tier and fee at that version differ from those shown while
+their difference (the collateral) is the same. It could also report a landed open as expired and so free its reservation. Point the
+kit at an RPC you trust, set `authority`, and keep no more in the kit's token account than you are ready to commit.
+
 **Openings, upgrades and prices.** The kit makes openings as the page does (`client/src/zk/opening.ts`). Before an open it reads the
 program's proof version and key fingerprint and refuses unless they match its IDL. A position opened under other proofs is listed as
 `outdated`; `refresh`, `close` and `settle` refuse it and `refund` returns its collateral. A close carries the market's price accounts.

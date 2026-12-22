@@ -23,7 +23,18 @@ export interface GuardLimits {
 export interface SpendLimit { reserve(amount: bigint): () => void }
 
 const DAY_MS = 86_400_000;
-type Ledger = { opens: number[]; spends: { at: number; amount: bigint }[] };
+/** One open the kit has sent or is sending. `resolved` once the chain shows its account: from then on the chain counts its collateral. */
+export interface OpenEntry { at: number; account: string; collateral: bigint; lastValid: number | null; resolved: boolean }
+type Ledger = { opens: OpenEntry[]; spends: { at: number; amount: bigint }[] };
+
+const amountOf = (v: unknown): bigint => {
+  if (typeof v !== "string" || !/^\d{1,20}$/.test(v)) throw new Error("bad entry");
+  return BigInt(v);
+};
+const timeOf = (v: unknown): number => {
+  if (!Number.isFinite(v)) throw new Error("bad entry");
+  return v as number;
+};
 
 /** A part of a limit already reserved, for one purchase: whatever is paid with it cannot exceed it. */
 export function allowance(max: bigint): SpendLimit {
@@ -50,13 +61,13 @@ export class SpendGuard implements SpendLimit {
     if (this.file) {
       try {
         const st = JSON.parse(readFileSync(this.file, "utf8"));
-        if (st?.v !== 1 || !st.opens.every((t: unknown) => Number.isFinite(t))) return undefined;
+        if (st?.v !== 2) return undefined;
         l = {
-          opens: st.opens,
-          spends: st.spends.map(([at, amount]: [unknown, unknown]) => {
-            if (!Number.isFinite(at) || typeof amount !== "string" || !/^\d{1,20}$/.test(amount)) throw new Error("bad entry");
-            return { at: at as number, amount: BigInt(amount) };
+          opens: st.opens.map(([at, account, collateral, lastValid, resolved]: unknown[]) => {
+            if (typeof account !== "string" || (lastValid !== null && !Number.isInteger(lastValid))) throw new Error("bad entry");
+            return { at: timeOf(at), account, collateral: amountOf(collateral), lastValid: lastValid as number | null, resolved: resolved === true };
           }),
+          spends: st.spends.map(([at, amount]: unknown[]) => ({ at: timeOf(at), amount: amountOf(amount) })),
         };
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
@@ -64,7 +75,7 @@ export class SpendGuard implements SpendLimit {
       }
     }
     const since = this.now() - DAY_MS;
-    return { opens: l.opens.filter((t) => t > since), spends: l.spends.filter((s) => s.at > since) };
+    return { opens: l.opens.filter((o) => o.at > since), spends: l.spends.filter((s) => s.at > since) };
   }
 
   private write(l: Ledger): void {
@@ -72,7 +83,11 @@ export class SpendGuard implements SpendLimit {
     if (!this.file) return;
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
     const tmp = `${this.file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ v: 1, opens: l.opens, spends: l.spends.map((s) => [s.at, s.amount.toString()]) }), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify({
+      v: 2,
+      opens: l.opens.map((o) => [o.at, o.account, o.collateral.toString(), o.lastValid, o.resolved]),
+      spends: l.spends.map((s) => [s.at, s.amount.toString()]),
+    }), { mode: 0o600 });
     renameSync(tmp, this.file);
   }
 
@@ -112,8 +127,50 @@ export class SpendGuard implements SpendLimit {
     return null;
   }
 
-  record(): void {
+  /** Opens sent or being sent whose account the chain has not yet shown. Their collateral counts as open. */
+  pendingOpens(): OpenEntry[] {
+    return this.read()?.opens.filter((o) => !o.resolved) ?? [];
+  }
+
+  /**
+   * Reserves an open before it is sent: one of the day's opens, its collateral as open, and `spend` USDC. All or nothing, in one write
+   * with no await in between. `openCollateral` is everything already counted as open, the pending opens included.
+   */
+  reserveOpen(open: { account: string; collateral: bigint; spend: bigint }, openCollateral: bigint): void {
+    const why = this.check(open.spend, openCollateral) ?? this.overDaily(open.spend);
+    if (why) throw new Error(why);
+    const l = this.read()!;
+    const at = this.now();
+    this.write({
+      opens: [...l.opens, { at, account: open.account, collateral: open.collateral, lastValid: null, resolved: false }],
+      spends: [...l.spends, { at, amount: open.spend }],
+    });
+  }
+
+  private change(account: string, fn: (l: Ledger, i: number) => void): void {
     const l = this.read();
-    if (l) this.write({ ...l, opens: [...l.opens, this.now()] });
+    const i = l?.opens.findIndex((o) => o.account === account) ?? -1;
+    if (!l || i < 0) return;
+    fn(l, i);
+    this.write(l);
+  }
+
+  /** The last block height the open's transaction is valid at, so that its absence can later be proven. */
+  sentOpen(account: string, lastValid: number): void {
+    this.change(account, (l, i) => { l.opens[i].lastValid = lastValid; });
+  }
+
+  /** The chain shows the account: it counts the collateral from here on. The open still counts towards the day. */
+  seenOpen(account: string): void {
+    this.change(account, (l, i) => { l.opens[i].resolved = true; });
+  }
+
+  /** The chain proves the open never landed: everything reserved for it is given back. */
+  droppedOpen(account: string): void {
+    this.change(account, (l, i) => {
+      const [o] = l.opens.splice(i, 1);
+      const spent = l.spends.findIndex((s) => s.at === o.at);
+      if (spent >= 0) l.spends.splice(spent, 1);
+    });
   }
 }
