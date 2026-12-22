@@ -2331,8 +2331,8 @@ mod tests {
         }
     }
 
-    /// Prints a serialized Curve so the TypeScript decoder can be checked against the real
-    /// layout (client/test/layout.mjs, line `CURVE <hex>`).
+    /// Checks that the Curve in client/test/fixtures/layout.txt, which client/test/layout.mjs
+    /// decodes, is what the program serializes, and prints it (line `CURVE <hex>`).
     #[test]
     fn print_curve_fixture() {
         use anchor_lang::AccountSerialize;
@@ -2349,7 +2349,9 @@ mod tests {
         c.opening_status = OPENING_WINDOW;
         let mut out = Vec::new();
         c.try_serialize(&mut out).unwrap();
-        println!("CURVE {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let line = format!("CURVE {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        println!("{line}");
+        assert!(include_str!("../../../client/test/fixtures/layout.txt").lines().any(|l| l == line), "update client/test/fixtures/layout.txt");
     }
 
     #[test]

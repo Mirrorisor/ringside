@@ -1266,6 +1266,80 @@ async fn resize_curve_grows_old_account_and_is_noop_on_new_one() {
     assert_eq!(custom_error(e), anchor_lang::error::ErrorCode::ConstraintSeeds as u32);
 }
 
+// --- Accounts created before the opening batch ----------------------------------
+
+/// The bytes the opening batch appends after `creator_fees_locked`: 8 u64 fields, the status byte and the limit steps.
+const OPENING_TAIL: usize = 8 * 8 + 1 + 8 * launch::OPENING_LIMIT_STEPS;
+
+/// Turns a curve into the layout a curve without a window had before the opening batch (1219 bytes).
+async fn make_pre_opening_curve(env: &mut Env, curve: Pubkey) -> Vec<u8> {
+    let parsed: launch::Curve = env.get(curve).await;
+    let mut ser = Vec::new();
+    parsed.try_serialize(&mut ser).unwrap();
+    let n = ser.len();
+    let mut raw = env.ctx.banks_client.get_account(curve).await.unwrap().unwrap();
+    raw.data[n - OPENING_TAIL..n].fill(0);
+    env.ctx.set_account(&curve, &solana_sdk::account::AccountSharedData::from(raw));
+    env.shrink_account(curve, OPENING_TAIL).await;
+    let short = env.ctx.banks_client.get_account(curve).await.unwrap().unwrap().data;
+    assert_eq!(short.len(), 1219);
+    short
+}
+
+#[tokio::test]
+async fn a_curve_from_before_the_opening_batch_needs_resize_curve_and_then_trades_as_before() {
+    let mut l = launch_only().await;
+    let curve = l.curve;
+    let trader = l.trader.insecure_clone();
+    let ix = (l.buy_ix)(5 * SOL);
+    l.env.send(&[ix], &[&trader]).await.unwrap();
+    let before: launch::Curve = l.env.get(curve).await;
+    let lamports = l.env.lamports(curve).await;
+    let short = make_pre_opening_curve(&mut l.env, curve).await;
+
+    // Until it is resized the upgraded program cannot load it.
+    l.env.warp(1).await;
+    let ix = (l.buy_ix)(SOL);
+    let e = l.env.send(&[ix], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), anchor_lang::error::ErrorCode::AccountDidNotDeserialize as u32);
+
+    let payer = l.env.ctx.payer.pubkey();
+    l.env.send(&[resize_curve_ix(payer, curve)], &[]).await.unwrap();
+    let grown = l.env.ctx.banks_client.get_account(curve).await.unwrap().unwrap();
+    assert_eq!(&grown.data[..short.len()], &short[..], "existing bytes untouched");
+    assert_eq!(grown.lamports, lamports);
+    let after: launch::Curve = l.env.get(curve).await;
+    assert_eq!((after.opening_status, after.window_end_slot, after.opened_slot), (launch::OPENING_NONE, 0, 0));
+    assert_eq!(after.creator_fees_locked, before.creator_fees_locked);
+    assert_eq!((after.real_sol, after.real_tokens), (before.real_sol, before.real_tokens));
+    assert_eq!(after.trading_opened_slot(), after.created_slot, "no window: it opened at creation");
+
+    l.env.warp(1).await;
+    let ix = (l.buy_ix)(SOL + 1);
+    l.env.send(&[ix], &[&trader]).await.unwrap();
+    let ix = (l.sell_ix)(1_000_000);
+    l.env.send(&[ix], &[&trader]).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_market_from_before_the_opening_batch_is_unchanged_and_works_once_its_curve_is_resized() {
+    let (mut l, fx) = perps_market().await;
+    let (creator, curve) = (l.creator.insecure_clone(), l.curve);
+    // The opening batch adds no Market field: a market created before it is already the current size.
+    let market = l.env.ctx.banks_client.get_account(fx.market).await.unwrap().unwrap().data;
+    assert_eq!(market.len(), 393);
+    make_pre_opening_curve(&mut l.env, curve).await;
+
+    l.env.warp(1).await;
+    assert!(l.env.send(&[perps_claim_ix(creator.pubkey(), &fx, curve)], &[&creator]).await.is_err(), "the curve is not resized yet");
+    let payer = l.env.ctx.payer.pubkey();
+    l.env.send(&[resize_curve_ix(payer, curve)], &[]).await.unwrap();
+    assert_eq!(l.env.ctx.banks_client.get_account(fx.market).await.unwrap().unwrap().data, market);
+    l.env.warp(1).await;
+    let tweak = system_instruction::transfer(&payer, &creator.pubkey(), 1);
+    l.env.send(&[perps_claim_ix(creator.pubkey(), &fx, curve), tweak], &[&creator]).await.unwrap();
+}
+
 // --- Opening window (opening batch, part 3) ------------------------------------
 
 fn deposit_open_ix(buyer: Pubkey, global: Pubkey, mint: Pubkey, lamports: u64) -> Instruction {

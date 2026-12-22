@@ -3857,8 +3857,14 @@ mod layout_fixture {
     use super::*;
     use anchor_lang::AccountSerialize;
 
-    /// Prints serialized accounts so the TypeScript keeper's decoders can be
-    /// checked against the real layout (client/test/layout.mjs).
+    /// Checks that the accounts in client/test/fixtures/layout.txt, which client/test/layout.mjs
+    /// decodes, are what the program serializes, and prints them.
+    fn check(name: &str, bytes: &[u8]) {
+        let line = format!("{name} {}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        println!("{line}");
+        assert!(include_str!("../../../client/test/fixtures/layout.txt").lines().any(|l| l == line), "update client/test/fixtures/layout.txt: {name}");
+    }
+
     #[test]
     fn print_fixtures() {
         let k = |b: u8| Pubkey::new_from_array([b; 32]);
@@ -3868,22 +3874,22 @@ mod layout_fixture {
             funding_index: -13, last_funding_ts: 14, band_anchor_q64: 15u128 << 64, band_anchor_slot: 16, trader_net_pnl: -17,
             insurance: 18, creator_fees: 19, reduce_only: true, adl_mode: true, bump: 254, creator_fees_locked: 20, pool: k(21), grad_price_q64: (22u128 << 64) + 1, vol_snap_slot: 23, vol_snap_fees: 24, open_positions: 25, units_long: 26, units_short: 27, upnl_snap: 28, upnl_slot: 29, oi_counted: true, vol_ref_q64: 30, vol_ref_slot: 31, vol_prev_q64: 32, checkpoint_epoch: 33,
         }.try_serialize(&mut out).unwrap();
-        println!("MARKET {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        check("MARKET", &out);
         let mut out = Vec::new();
         Vault {
             authority: k(1), price_authority: k(2), usdc_mint: k(3), total_shares: 4, trader_collateral: 5, reserved: 6, protocol_fees: 7, sol_usd_e6: 8, sol_usd_ts: 9,
             tier0_cap_bps: 10, skew_cap_bps: 11, paused: false, bump: 255, net_oi_total: 12, unrealised_profit: 13, oi_markets: 14,
             checkpoint_epoch_slot: 15, checkpoint_count: 16, upnl_checked_slot: 17, lp_needed_sweep: 18, lp_needed_checked: 19, lp_needed_epoch: 20,
         }.try_serialize(&mut out).unwrap();
-        println!("VAULT {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        check("VAULT", &out);
         let mut out = Vec::new();
         Position { owner: k(4), market: k(5), side: 1, collateral: 6, size_usd: 7, entry_price_q64: (8u128 << 64) + 3, funding_snapshot: -9, opened_slot: 10, bump: 255 }
             .try_serialize(&mut out).unwrap();
-        println!("POSITION {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        check("POSITION", &out);
         let mut out = Vec::new();
         OrderRequest { owner: k(6), market: k(7), side: 0, kind: 1, collateral: 2, size_usd: 3, acceptable_price_q64: 4, request_slot: 12345, bump: 1, rent_payer: k(8) }
             .try_serialize(&mut out).unwrap();
-        println!("ORDER {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        check("ORDER", &out);
     }
     /// `client/scripts/resize-accounts.ts` hard-codes this size to find accounts that
     /// predate the `pool` field. Update both together.
