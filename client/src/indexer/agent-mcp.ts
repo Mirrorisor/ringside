@@ -56,7 +56,7 @@ export interface HostedMcpOptions {
   paidReads?: PaidReads;
 }
 
-export interface CallContext { overLimit: boolean }
+export interface CallContext { overLimit: boolean; ip?: string }
 
 const text = (v: unknown, isError = false, meta?: Json) => ({
   content: [{ type: "text", text: typeof v === "string" ? v : JSON.stringify(v) }],
@@ -67,6 +67,9 @@ const text = (v: unknown, isError = false, meta?: Json) => ({
 export class HostedMcp {
   constructor(private o: HostedMcpOptions) {}
 
+  /** Whether a call over the free limit can be paid for. */
+  get takesPayment(): boolean { return !!this.o.paidReads; }
+
   private async market(id: unknown): Promise<AgentMarket> {
     const n = Number(id);
     if (!Number.isInteger(n) || n < 0) throw new Error("id must be a whole number.");
@@ -76,7 +79,7 @@ export class HostedMcp {
   }
 
   private template(name: unknown, m: AgentMarket) {
-    if (typeof name !== "string" || !(name in TEMPLATES)) throw new Error(`instruction must be one of ${Object.keys(TEMPLATES).join(", ")}.`);
+    if (typeof name !== "string" || !Object.hasOwn(TEMPLATES, name)) throw new Error(`instruction must be one of ${Object.keys(TEMPLATES).join(", ")}.`);
     const t = TEMPLATES[name];
     const ix = this.o.idl?.instructions.find((i) => i.name === name);
     const known: Record<string, string> = { market: m.address, token_program: TOKEN_PROGRAM_ID.toBase58(), system_program: "11111111111111111111111111111111" };
@@ -117,17 +120,29 @@ export class HostedMcp {
     const bad = Object.keys(args).find((k) => FORBIDDEN_ARG.test(k));
     if (bad) return text("This server takes no secrets and no position. Use the kit on your own machine for that.", true);
     if (!HOSTED_TOOLS.some((t) => t.name === name)) return text(`Unknown tool: ${name}`, true);
-    let meta: Json | undefined;
+    const oneLine = (e: unknown) => (e instanceof Error ? e.message : String(e)).split("\n")[0].slice(0, 300);
+    const paidPath = `${HOSTED_MCP_PATH}/${name}`;
+    const payment = p._meta?.["x402/payment"];
     if (ctx.overLimit) {
       if (!this.o.paidReads) return text("Over the free limit. Retry later.", true);
-      const r = await this.o.paidReads.charge(`${HOSTED_MCP_PATH}/${name}`, p._meta?.["x402/payment"]);
+      if (!payment) {
+        const r = await this.o.paidReads.charge(paidPath, undefined);
+        if (!r.ok) return text(r.body.message, true, r.status === 402 ? { "x402/payment-required": r.paymentRequired } : undefined);
+      }
+    }
+    // Read first, charge second: a call that cannot be answered costs nothing.
+    let answer: unknown;
+    try {
+      answer = await this.call(name, args);
+    } catch (e) {
+      return text(oneLine(e), true);
+    }
+    let meta: Json | undefined;
+    if (ctx.overLimit) {
+      const r = await this.o.paidReads!.charge(paidPath, payment, ctx.ip);
       if (!r.ok) return text(r.body.message, true, r.status === 402 ? { "x402/payment-required": r.paymentRequired } : undefined);
       meta = { "x402/payment-response": r.paymentResponse };
     }
-    try {
-      return text(await this.call(name, args), false, meta);
-    } catch (e) {
-      return text((e instanceof Error ? e.message : String(e)).split("\n")[0].slice(0, 300), true, meta);
-    }
+    return text(answer, false, meta);
   }
 }

@@ -218,3 +218,98 @@ test("OC-10 round 3: a claim is not deleted on nonce_spent (a twin of the paymen
   assert.equal((await p.charge("/agent/markets/1", pay)).body.error, "nonce_spent");
   assert.notEqual(await inner.get("read-claim:" + pay.accepted.extra.nonce), null);
 });
+
+// --- AG-M3, AG-L11: nothing is kept or taken for a payment that cannot be served ---
+import { HttpSettler } from "../dist/credits/issuer.js";
+
+/** A facilitator with /verify: `state` says what each call answers. */
+function checking(state = {}) {
+  const calls = { verify: 0, settle: 0 };
+  return { calls, state,
+    async verify(payload) { calls.verify++; if (state.down) throw new Error("down"); return state.invalid ? { isValid: false, invalidReason: "invalid_memo", invalidMessage: "no" } : { isValid: true, payer: "P" }; },
+    async settle(payload, req) { calls.settle++; if (state.throws) throw new Error("timed out");
+      return state.refuse ? { success: false, errorReason: state.refuse, errorMessage: "no", transaction: "", network: req.network } : { success: true, payer: "P", transaction: "Sig", network: req.network, amount: req.amount }; },
+  };
+}
+function paidWith(st, o = {}) {
+  const store = new MemoryPending();
+  const p = new PaidReads(cfg, st, { store, ...o });
+  const make = (transaction = "AAAA") => { const accepted = p.requirements(); return { x402Version: 2, accepted, payload: { transaction } }; };
+  const claim = (pay) => store.get("read-claim:" + pay.accepted.extra.nonce);
+  return { p, make, claim };
+}
+
+test("AG-M3: a payment the facilitator would refuse, or cannot check, leaves no claim", async () => {
+  const st = checking({ invalid: true });
+  const { p, make, claim } = paidWith(st);
+  for (const junk of [undefined, "", "x".repeat(9_000), 7]) {
+    const pay = make(); pay.payload = { transaction: junk };
+    assert.equal((await p.charge("/agent/markets", pay)).ok, false);
+    assert.equal(await claim(pay), null);
+  }
+  assert.equal(st.calls.verify, 0, "a malformed payment is not even sent for checking");
+  const bad = make();
+  const r = await p.charge("/agent/markets", bad);
+  assert.deepEqual([r.ok, r.status, r.body.error], [false, 402, "invalid_memo"]);
+  assert.equal(await claim(bad), null);
+  st.state.invalid = false; st.state.down = true;
+  const unreachable = make();
+  assert.equal((await p.charge("/agent/markets", unreachable)).status, 503);
+  assert.equal(await claim(unreachable), null);
+  assert.equal(st.calls.settle, 0);
+});
+
+test("AG-M3: a fresh claim is dropped when the facilitator sent nothing for lack of budget; an older claim is kept", async () => {
+  for (const reason of ["daily_budget", "budget_unavailable"]) {
+    const st = checking({ refuse: reason });
+    const { p, make, claim } = paidWith(st);
+    const pay = make();
+    assert.equal((await p.charge("/agent/markets", pay)).ok, false);
+    assert.equal(await claim(pay), null, reason);
+    st.state.refuse = "unconfirmed";
+    await p.charge("/agent/markets", pay);
+    st.state.refuse = reason;
+    await p.charge("/agent/markets", pay);
+    assert.ok(await claim(pay), `${reason} after an unconfirmed send`);
+    st.state.refuse = undefined;
+    assert.equal((await p.charge("/agent/markets", pay)).ok, true);
+  }
+});
+
+test("AG-M3: unpaid attempts are capped per address; paid ones are not counted", async () => {
+  const st = checking();
+  const { p, make } = paidWith(st, { unpaid: { max: 3, windowMs: 60_000 } });
+  for (let i = 0; i < 5; i++) assert.equal((await p.charge("/agent/markets", make(), "10.0.0.1")).ok, true);
+  st.state.invalid = true;
+  for (let i = 0; i < 3; i++) assert.equal((await p.charge("/agent/markets", make(), "10.0.0.1")).status, 402);
+  const over = await p.charge("/agent/markets", make(), "10.0.0.1");
+  assert.equal(over.status, 429);
+  assert.equal(st.calls.verify, 8);
+  assert.equal((await p.charge("/agent/markets", make(), "10.0.0.2")).status, 402);
+});
+
+test("AG-M3: the HTTP settler checks a payment at /verify", async () => {
+  const seen = [];
+  const h = new HttpSettler("http://f.example", "t", async (url, init) => { seen.push([String(url), init.headers.authorization]); return { ok: true, json: async () => ({ isValid: true, payer: "P" }) }; });
+  assert.equal((await h.verify({}, {})).isValid, true);
+  assert.deepEqual(seen, [["http://f.example/verify", "Bearer t"]]);
+});
+
+test("AG-L11: a read that cannot be served is not charged", async () => {
+  const st = settler();
+  let down = false;
+  const src = { markets: async () => { if (down) throw new Error("source down"); return [summarizeMarket("A", raw, 100n * Q, 1)]; } };
+  const server = createIndexerServer({ store: new SqliteStore(":memory:"), webhookSecret: "s", agentMarkets: src, paidReads: new PaidReads(cfg, st), rateLimit: { windowMs: 60_000, max: 1 } });
+  server.listen(0); await new Promise((r) => server.once("listening", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    await fetch(`${base}/agent/markets`);
+    const required = dec((await fetch(`${base}/agent/markets`)).headers.get("payment-required"));
+    const header = enc({ x402Version: 2, accepted: required.accepts[0], payload: { transaction: "AAAA" } });
+    down = true;
+    for (const path of ["/agent/markets", "/agent/markets/1"]) assert.equal((await fetch(base + path, { headers: { "payment-signature": header } })).status, 500);
+    assert.equal(st.calls.length, 0);
+    down = false;
+    assert.equal((await fetch(`${base}/agent/markets`, { headers: { "payment-signature": header } })).status, 200);
+  } finally { server.close(); }
+});

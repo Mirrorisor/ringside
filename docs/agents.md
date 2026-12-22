@@ -268,7 +268,12 @@ One JSON-RPC message in, one out, no session. Tools: `markets`, `market` and `tx
 `request_close`, `settle`, `set_refresher`; the program, the public accounts filled in, and what the kit adds on the trader's
 machine). Any argument named like a secret, proof, signature or position is refused before payment is looked at. Over the free
 limit, a call carries x402 in `params._meta["x402/payment"]`; an unpaid one returns a tool error with
-`_meta["x402/payment-required"]`, and a paid one returns `_meta["x402/payment-response"]`.
+`_meta["x402/payment-required"]`, and a paid one returns `_meta["x402/payment-response"]`. `/mcp` takes bodies up to 32 KB; over the
+limit it answers 429 to everything but a tool call that can be paid for.
+
+**Paid calls.** A call is read first and charged second, so one that cannot be answered costs nothing. Before anything is stored for a
+payment, the facilitator's `/verify` checks it; a payment it refuses or cannot check leaves no claim, and so does one refused for
+lack of fee budget on its first try. Each address has a cap on payments offered and not served (20 in 10 minutes, then 429).
 
 ## 9. What each service logs
 

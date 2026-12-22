@@ -27,7 +27,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { address, createSolanaRpc, type Address } from "@solana/kit";
 import { detectCluster } from "../cluster.js";
 import { FileAttempts, FilePending, MemoryAttempts, RedisAttempts, MemoryPending, RedisPending, RespClient, lockStateFile, type AttemptSlot, type AttemptStore, type PendingStore } from "../budget.js";
-import { DEVNET_USDC, X402_NETWORKS, storeChoiceProblem, type PaymentPayload, type PaymentRequirements, type SettleResponse } from "../facilitator.js";
+import { DEVNET_USDC, X402_NETWORKS, storeChoiceProblem, type PaymentPayload, type PaymentRequirements, type SettleResponse, type VerifyResponse } from "../facilitator.js";
 import { clientIp } from "../txpolicy.js";
 import { installLogRedaction } from "../logredact.js";
 import { blindSign, publicNumbers } from "./blindrsa.js";
@@ -39,20 +39,28 @@ export const BUY_PATH = "/credits/buy";
 /** What the issuer needs from the facilitator: an in-process Facilitator or HttpSettler. */
 export interface Settler {
   settle(payload: PaymentPayload, req: PaymentRequirements): Promise<SettleResponse>;
+  /** Checks a payment without sending it (the facilitator's /verify). A seller that keeps state per payment asks this first. */
+  verify?(payload: PaymentPayload, req: PaymentRequirements): Promise<VerifyResponse>;
 }
 
 /** Calls the facilitator's /settle over HTTP with its bearer token. */
 export class HttpSettler implements Settler {
   constructor(private url: string, private token: string, private fetchImpl: typeof fetch = fetch) {}
   async settle(payload: PaymentPayload, req: PaymentRequirements): Promise<SettleResponse> {
-    const r = await this.fetchImpl(new URL("/settle", this.url), {
+    return this.post("/settle", payload, req, 60_000) as Promise<SettleResponse>;
+  }
+  async verify(payload: PaymentPayload, req: PaymentRequirements): Promise<VerifyResponse> {
+    return this.post("/verify", payload, req, 15_000) as Promise<VerifyResponse>;
+  }
+  private async post(path: string, payload: PaymentPayload, req: PaymentRequirements, timeoutMs: number): Promise<unknown> {
+    const r = await this.fetchImpl(new URL(path, this.url), {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${this.token}` },
       body: JSON.stringify({ x402Version: 2, paymentPayload: payload, paymentRequirements: req }),
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!r.ok) throw new Error(`facilitator answered ${r.status}`);
-    return (await r.json()) as SettleResponse;
+    return r.json();
   }
 }
 

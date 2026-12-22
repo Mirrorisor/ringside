@@ -154,14 +154,17 @@ class ResponseCache {
   }
 }
 
-async function readBody(req: IncomingMessage): Promise<string> {
+/** A hosted MCP message is a method name and a few small arguments, and at most one payment. */
+const MAX_MCP_BODY_BYTES = 32 * 1024;
+
+async function readBody(req: IncomingMessage, max = MAX_BODY_BYTES): Promise<string> {
   const declared = Number(req.headers["content-length"]);
-  if (declared > MAX_BODY_BYTES) throw new HttpError(413, "body too large");
+  if (declared > max) throw new HttpError(413, "body too large");
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const c of req) {
     size += (c as Buffer).length;
-    if (size > MAX_BODY_BYTES) throw new HttpError(413, "body too large");
+    if (size > max) throw new HttpError(413, "body too large");
     chunks.push(c as Buffer);
   }
   return Buffer.concat(chunks).toString("utf8");
@@ -286,11 +289,15 @@ export function createIndexerServer(opts: IndexerOptions): Server {
     }
     if (path === HOSTED_MCP_PATH && opts.hostedMcp) {
       if (req.method !== "POST") throw new HttpError(405, "method not allowed");
-      const overLimit = (rl?.take(ipOf(req)) ?? 0) > 0;
+      const wait = rl?.take(ipOf(req)) ?? 0;
+      const limited = () => send(res, 429, { error: "rate limited" }, { "retry-after": String(wait) });
+      // Over the limit only a tool call that can be paid for is worth reading.
+      if (wait && !opts.hostedMcp.takesPayment) return limited();
       let msg: unknown;
-      try { msg = JSON.parse(await readBody(req)); } catch (e) { if (e instanceof HttpError) throw e; return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); }
+      try { msg = JSON.parse(await readBody(req, MAX_MCP_BODY_BYTES)); } catch (e) { if (e instanceof HttpError) throw e; return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); }
       if (!msg || typeof msg !== "object" || Array.isArray(msg)) return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Send one JSON-RPC message." } });
-      const reply = await opts.hostedMcp.handle(msg as never, { overLimit });
+      if (wait && (msg as { method?: unknown }).method !== "tools/call") return limited();
+      const reply = await opts.hostedMcp.handle(msg as never, { overLimit: wait > 0, ip: ipOf(req) });
       if (!reply) { res.writeHead(202); return res.end(); }
       return send(res, 200, reply);
     }
@@ -299,12 +306,18 @@ export function createIndexerServer(opts: IndexerOptions): Server {
     const wait = rl?.take(ipOf(req)) ?? 0;
     const agentData = !!opts.agentMarkets && (path === AGENT_PATHS.markets || /^\/agent\/markets\/\d{1,10}$/.test(path));
     const paid: Record<string, string> = {};
+    // The markets are read once, and before any charge: a read that cannot be served costs nothing.
+    let listed: Awaited<ReturnType<NonNullable<typeof opts.agentMarkets>["markets"]>> | undefined;
+    const markets = async () => (listed ??= await opts.agentMarkets!.markets());
     if (wait && agentData && opts.paidReads) {
       const payment = readPaymentHeader(req);
       if (payment === null) return send(res, 400, { error: "bad_payment_header", message: "PAYMENT-SIGNATURE must be base64 JSON." });
       const one = /^\/agent\/markets\/(\d{1,10})$/.exec(path);
-      if (one && !(await opts.agentMarkets!.markets()).some((x) => x.id === Number(one[1]))) throw new HttpError(404, "no such market");
-      const r = await opts.paidReads.charge(path, payment);
+      if (payment || one) {
+        const all = await markets();
+        if (one && !all.some((x) => x.id === Number(one[1]))) throw new HttpError(404, "no such market");
+      }
+      const r = await opts.paidReads.charge(path, payment, ipOf(req));
       if (!r.ok) {
         const h: Record<string, string> = { "retry-after": String(wait) };
         if (r.status === 402 && r.paymentRequired) h["payment-required"] = b64json(r.paymentRequired);
@@ -315,10 +328,10 @@ export function createIndexerServer(opts: IndexerOptions): Server {
     if (opts.agentMarkets) {
       if (path === AGENT_PATHS.llms) { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end(llmsTxt(opts.publicUrl, opts.paidReads?.config.price)); }
       if (path === AGENT_PATHS.openapi) return send(res, 200, openApi(opts.publicUrl));
-      if (path === AGENT_PATHS.markets) return send(res, 200, { markets: await opts.agentMarkets.markets() }, paid);
+      if (path === AGENT_PATHS.markets) return send(res, 200, { markets: await markets() }, paid);
       const am = /^\/agent\/markets\/(\d{1,10})$/.exec(path);
       if (am) {
-        const one = (await opts.agentMarkets.markets()).find((x) => x.id === Number(am[1]));
+        const one = (await markets()).find((x) => x.id === Number(am[1]));
         if (!one) throw new HttpError(404, "no such market");
         return send(res, 200, one, paid);
       }

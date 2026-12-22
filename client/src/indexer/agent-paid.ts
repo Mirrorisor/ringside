@@ -13,13 +13,15 @@
  * Logs (spec section 9): nothing beyond the indexer's usual lines. The facilitator logs the payment;
  * the indexer never logs it next to the path, so no single log joins a payment to what it bought.
  *
+ * A payment is checked (the facilitator's /verify) before anything is stored for it, and unpaid attempts are capped per address.
+ *
  * Devnet only until the legal view and the outside audit (decision 9).
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { MemoryPending, type PendingStore } from "../budget.js";
+import { MemoryAttempts, MemoryPending, type AttemptSlot, type AttemptStore, type PendingStore } from "../budget.js";
 import type { IncomingMessage } from "node:http";
 import { X402_NETWORKS, type PaymentPayload, type PaymentRequirements, type SettleResponse } from "../facilitator.js";
-import type { PaymentRequiredBody, Settler } from "../credits/issuer.js";
+import { ipBucket, ipOverflowBucket, ipWideBucket, type PaymentRequiredBody, type Settler } from "../credits/issuer.js";
 
 export interface PaidReadsConfig {
   cluster: keyof typeof X402_NETWORKS;
@@ -41,7 +43,12 @@ export const DEVNET_READ_PRICE = 1_000n;
 export type PaidResult =
   | { ok: true; paymentResponse: SettleResponse }
   | { ok: false; status: 402; body: { error: string; message: string }; paymentRequired?: PaymentRequiredBody }
-  | { ok: false; status: 400 | 503; body: { error: string; message: string } };
+  | { ok: false; status: 400 | 429 | 503; body: { error: string; message: string } };
+
+/** Payments per client address and window that were offered and not served, and how many addresses are tracked. */
+const UNPAID_MAX = 20;
+const UNPAID_WINDOW_MS = 10 * 60_000;
+const MAX_TRACKED = 10_000;
 
 export const b64json = (v: unknown) => Buffer.from(JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x))).toString("base64");
 
@@ -68,8 +75,9 @@ const CLAIM_TTL_SECONDS = 8 * 86_400;
 export class PaidReads {
   private network: string;
   private store: PendingStore;
+  private unpaid: AttemptStore = new MemoryAttempts();
 
-  constructor(readonly config: PaidReadsConfig, private settler: Settler, private opts: { now?: () => number; store?: PendingStore; claimTtlSeconds?: number } = {}) {
+  constructor(readonly config: PaidReadsConfig, private settler: Settler, private opts: { now?: () => number; store?: PendingStore; claimTtlSeconds?: number; unpaid?: { max: number; windowMs: number } } = {}) {
     if (Buffer.byteLength(config.quoteSecret) < 32) throw new Error("The quote secret must be at least 32 bytes.");
     if (config.price <= 0n) throw new Error("The read price must be positive.");
     this.network = X402_NETWORKS[config.cluster];
@@ -128,8 +136,36 @@ export class PaidReads {
     };
   }
 
+  /** Counts an attempt to pay against its address, or null when the address has used its share. In memory: never an address on disk. */
+  private reserveAttempt(ip: string): Promise<AttemptSlot | null> {
+    const max = this.opts.unpaid?.max ?? UNPAID_MAX;
+    return this.unpaid.reserve(ipBucket(ip), max, this.opts.unpaid?.windowMs ?? UNPAID_WINDOW_MS, this.now(), {
+      maxKeys: MAX_TRACKED,
+      tiers: [
+        { key: "prefix:" + ipOverflowBucket(ip), max: max * 5, maxKeys: MAX_TRACKED * 4 },
+        { key: "wide:" + ipWideBucket(ip), max: max * 25, maxKeys: MAX_TRACKED * 4 },
+        { key: "last-resort", max: max * 250, lastResort: true },
+      ],
+    });
+  }
+
+  /** Why a payment that has no claim yet cannot start one, or null. Nothing is stored for a payment refused here. */
+  private async precheck(path: string, payment: PaymentPayload, req: PaymentRequirements): Promise<PaidResult | null> {
+    if (!this.settler.verify) return null;
+    const refused = (error: string, message: string): PaidResult => ({ ok: false, status: 402, body: { error, message }, paymentRequired: this.paymentRequired(path, error) });
+    const tx: unknown = payment.payload?.transaction;
+    if (typeof tx !== "string" || tx.length === 0 || tx.length > 8_192) return refused("invalid_payload", "Send the signed transaction as payload.transaction (base64).");
+    try {
+      const v = await this.settler.verify(payment, req);
+      return v.isValid ? null : refused(v.invalidReason, v.invalidMessage);
+    } catch (e) {
+      console.error(`[agent-paid] facilitator: ${(e as Error)?.message ?? e}`);
+      return { ok: false, status: 503, body: { error: "facilitator_unavailable", message: "Payments are unavailable. Retry after the limit resets." } };
+    }
+  }
+
   /** Takes payment for one call over the free limit. `payment` is the decoded PAYMENT-SIGNATURE header. */
-  async charge(path: string, payment: PaymentPayload | undefined): Promise<PaidResult> {
+  async charge(path: string, payment: PaymentPayload | undefined, ip = "unknown"): Promise<PaidResult> {
     if (!payment) {
       return { ok: false, status: 402, body: { error: "payment_required", message: "Over the free limit. Pay with x402 or retry after the limit resets." }, paymentRequired: this.paymentRequired(path) };
     }
@@ -145,9 +181,14 @@ export class PaidReads {
     const read = async () => { const r = await this.store.get(ckey); return r ? (JSON.parse(r) as ReadClaim) : null; };
     let claim = await read();
     let created = false;
+    let slot: AttemptSlot | null = null;
     if (!claim) {
       const quoted = this.nonceMac(nonce);
       if (!quoted || quoted.exp * 1000 < this.now()) return invalid();
+      slot = await this.reserveAttempt(ip);
+      if (!slot) return { ok: false, status: 429, body: { error: "too_many_unpaid", message: "Too many unpaid attempts from this address. Try again later." } };
+      const bad = await this.precheck(path, payment, this.requirements(nonce));
+      if (bad) return bad;
       const fresh: ReadClaim = { path, pay, price: this.config.price.toString() };
       created = await this.store.add(ckey, JSON.stringify(fresh), ttl);
       claim = created ? fresh : await read();
@@ -164,7 +205,10 @@ export class PaidReads {
       return { ok: false, status: 503, body: { error: "facilitator_unavailable", message: "Payments are unavailable. Retry after the limit resets." } };
     }
     if (!settled.success) {
-      const hold = ["unconfirmed", "send_failed", "spent_store_unavailable", "budget_unavailable", "daily_budget", "nonce_spent"];
+      // Reasons under which the payment may have been sent, so the claim must stay. With no budget nothing was: a claim made by this
+      // request goes, an older one (its payment may be in flight) stays.
+      const hold = ["unconfirmed", "send_failed", "spent_store_unavailable", "nonce_spent"];
+      if (!created) hold.push("budget_unavailable", "daily_budget");
       const proven = ["transaction_dropped", "transaction_failed"].includes(settled.errorReason);
       if (proven || (created && !hold.includes(settled.errorReason))) await this.store.del(ckey).catch(() => {});
       // Unconfirmed: the payment may still land. Offer no new quote; the agent retries the same payment.
@@ -175,6 +219,7 @@ export class PaidReads {
     // (A response lost after this point is not served again: 0.001 USDC, and re-serving would let a chain
     // observer who rebuilds the payment take the read.)
     if (!(await this.store.add("read-served:" + nonce, "1", ttl))) return { ok: false, status: 402, body: { error: "nonce_spent", message: "This payment was already used." } };
+    if (slot) await this.unpaid.release(ipBucket(ip), slot).catch(() => {});
     return { ok: true, paymentResponse: settled };
   }
 }

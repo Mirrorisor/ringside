@@ -110,3 +110,42 @@ test("hosted MCP: the close and refresh templates say which price accounts the k
   const close = body(await s.handle(call("tx_template", { instruction: "request_close", marketId: 1 }), { overLimit: false }));
   assert.match(close.note, /crank/);
 });
+
+test("AG-L11: a tool call that fails is not charged", async () => {
+  const st = settler();
+  let down = false;
+  const src = { markets: async () => { if (down) throw new Error("source down"); return markets.markets(); } };
+  const s = new HostedMcp({ markets: src, programId: PROGRAM, cluster: "devnet", idl, paidReads: new PaidReads(cfg, st) });
+  for (const [name, args] of [["market", { id: 9 }], ["tx_template", { instruction: "constructor", marketId: 1 }], ["markets", {}]]) {
+    const req = (await s.handle(call(name, args), { overLimit: true })).result._meta["x402/payment-required"];
+    down = name === "markets";
+    const r = await s.handle(call(name, args, { "x402/payment": { x402Version: 2, accepted: req.accepts[0], payload: { transaction: "tx" } } }), { overLimit: true });
+    assert.equal(r.result.isError, true, name);
+  }
+  assert.equal(st.calls.length, 0);
+});
+
+const serveMcp = async (opts = {}) => {
+  const hostedMcp = new HostedMcp({ markets, programId: PROGRAM, cluster: "devnet", idl, ...opts });
+  const server = createIndexerServer({ store: new SqliteStore(":memory:"), webhookSecret: "s", agentMarkets: markets, hostedMcp, paidReads: opts.paidReads, rateLimit: { windowMs: 60_000, max: 1 } });
+  server.listen(0); await new Promise((r) => server.once("listening", r));
+  const post = async (msg) => (await fetch(`http://127.0.0.1:${server.address().port}/mcp`, { method: "POST", body: typeof msg === "string" ? msg : JSON.stringify(msg) })).status;
+  return { server, post };
+};
+
+test("AG-L10: /mcp takes small bodies only, and refuses callers over the limit", async () => {
+  const free = await serveMcp(), paid = await serveMcp({ paidReads: new PaidReads(cfg, settler()) });
+  const init = { jsonrpc: "2.0", id: 1, method: "initialize", params: {} };
+  try {
+    for (const s of [free, paid]) {
+      assert.equal(await s.post(" ".repeat(33 * 1024) + JSON.stringify(init)), 413);
+    }
+    // The first request used the whole limit of one.
+    for (const method of ["initialize", "ping", "tools/list"]) {
+      assert.equal(await free.post({ ...init, method }), 429, method);
+      assert.equal(await paid.post({ ...init, method }), 429, method);
+    }
+    assert.equal(await free.post(call("markets")), 429);
+    assert.equal(await paid.post(call("markets")), 200, "a paid call is offered its quote");
+  } finally { free.server.close(); paid.server.close(); }
+});
