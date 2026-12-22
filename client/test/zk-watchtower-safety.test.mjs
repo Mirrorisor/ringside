@@ -1124,3 +1124,11 @@ test("R4: a set-aside copy of a position that then finishes is deleted", async (
     assert.deepEqual(files(dir), []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("R4: replacing a ladder that was read as dead takes a place like a new one", async () => {
+  const d = deps({ config: { maxPerOwner: 1 } });
+  d.store.put(encodeLadder(ladder({ account: DEAD })), NOW - 100);
+  d.store.get(DEAD).dead = true; // as the pass marks it
+  assert.equal((await put(d, upload(ladder({ account: LIVE })))).ok, true);
+  assert.deepEqual(await put(d, upload(ladder({ account: DEAD }), NOW + 1)), { ok: false, status: 429, error: "cap" });
+});

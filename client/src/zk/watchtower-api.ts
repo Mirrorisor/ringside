@@ -531,11 +531,13 @@ export function startUpload(bytes: Uint8Array, issued: number, signatureB64: str
 /** A replacement does not add a position, but it is held to the same caps (so a store over a lowered cap cannot keep growing by replacing). */
 export function capsRefusal(l: LadderHeader, existing: StoredLadder | undefined, d: Pick<ApiDeps, "config" | "store">, size: number): Refusal | undefined {
   const cfg = d.config;
-  const sameKey = existing?.ladder.watchtower.equals(l.watchtower) ?? false;
+  // A ladder the chain read as dead holds no place, so replacing it takes one.
+  const held = existing && !existing.dead ? existing : undefined;
+  const sameKey = held?.ladder.watchtower.equals(l.watchtower) ?? false;
   if (cfg.pool && !sameKey && d.store.countByKey(l.watchtower) >= cfg.pool.maxPerKey) return refuse(429, "key-cap");
   const ownerCap = cfg.maxPerOwner ?? DEFAULT_MAX_PER_OWNER, totalCap = cfg.maxTotal ?? DEFAULT_MAX_TOTAL;
-  if (d.store.countByOwner(l.owner) + (existing ? 0 : 1) > ownerCap) return refuse(429, "cap");
-  if (d.store.countLive() + (existing ? 0 : 1) > totalCap) return refuse(429, "cap");
+  if (d.store.countByOwner(l.owner) + (held ? 0 : 1) > ownerCap) return refuse(429, "cap");
+  if (d.store.countLive() + (held ? 0 : 1) > totalCap) return refuse(429, "cap");
   if (d.store.storedBytes() - (existing?.size ?? 0) + size > (cfg.maxStoredBytes ?? DEFAULT_MAX_STORED_BYTES)) return refuse(429, "cap");
   return undefined;
 }
