@@ -1,7 +1,8 @@
 // Local validator for the ZK perps integration test.
 //   node scripts/zk-localnet.mjs start   (foreground; Ctrl-C stops it and removes the ledger)
 // or import { startLocalnet } and call `await net.stop()` (also stops on exit / SIGINT / SIGTERM / uncaught error).
-// Loads the devnet-feature SBPFv3 .so (build: docs/zk-devnet.md step 2) at the dev program id. Needs solana-test-validator 4.3.0 or later:
+// Loads the devnet-feature SBPFv3 .so (build: docs/zk-devnet.md step 2) at the dev program id, or at ZK_LOCALNET_PROGRAM_ID: a build whose
+// declare_id! is another id only runs at that id. Needs solana-test-validator 4.3.0 or later:
 // older runtimes lack the BLS12-381 syscalls, so no proof verifies on them.
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -39,7 +40,7 @@ export async function startLocalnet({ rpcPort = 18899 + Math.floor(Math.random()
   // `so` (or env ZK_LOCALNET_SO) loads another build; target/deploy is never touched.
   const validator = validatorBin();
   if (!existsSync(so)) throw new Error(`missing ${so}: build it first (docs/zk-devnet.md step 2)`);
-  const programId = programIdFromKeypair();
+  const programId = process.env.ZK_LOCALNET_PROGRAM_ID ? new PublicKey(process.env.ZK_LOCALNET_PROGRAM_ID) : programIdFromKeypair();
   const ledger = mkdtempSync(path.join(tmpdir(), "zk-ledger-"));
   const url = `http://127.0.0.1:${rpcPort}`;
   // Loaded as an upgradeable program so it has a ProgramData account: init_market must be co-signed by its upgrade authority (`admin`).

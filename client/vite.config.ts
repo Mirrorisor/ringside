@@ -2,6 +2,7 @@ import { defineConfig, loadEnv, type Plugin } from "vite";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { provingHashes } from "./scripts/zk-proving-hashes.mjs";
+import { provingProblems } from "./scripts/zk-proving-check.mjs";
 
 // Helius key stays on this machine: the dev server adds it to proxied requests,
 // so the browser only ever talks to /helius on this page's own address.
@@ -42,8 +43,13 @@ const pilotEntry = (): Plugin => ({
     if (!pilotOn() && outDir) rmSync(resolve(outDir, "zk"), { recursive: true, force: true });
   },
   // A pilot page without its proving files can never prove, and tells each user to reload: fail the build. CI builds the entry without keys.
-  buildStart() {
-    if (!pilotOn() || Object.keys(provingHashes(resolve(__dirname, "app/public/zk"))).length === 6) return;
+  // Nor one whose files are not those of zk/spec/vkeys: the program would refuse every proof. VITE_ZK_ALLOW_NO_PROVING excuses neither a wrong file.
+  async buildStart() {
+    if (!pilotOn()) return;
+    const dir = resolve(__dirname, "app/public/zk");
+    const wrong = await provingProblems(dir, { specDir: resolve(__dirname, "../zk/spec"), requireAll: false });
+    if (wrong.length) this.error(`wrong proving files (run \`npm run zk:artifacts\` after the keys are set up):\n  ${wrong.join("\n  ")}`);
+    if (Object.keys(provingHashes(dir)).length === 6) return;
     const why = "pilot build without the six proving files (run `npm run zk:artifacts`, then build again)";
     if (!flagOn("VITE_ZK_ALLOW_NO_PROVING")) this.error(`${why}; VITE_ZK_ALLOW_NO_PROVING=1 builds it anyway`);
     this.warn(`${why}: the page will refuse to prove`);

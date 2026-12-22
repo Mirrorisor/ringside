@@ -3,6 +3,9 @@
 The runbook for the founder's laptop and the droplet. It has not been run against devnet: these are the steps and the checks, not a
 record. It builds on `docs/zk-devnet.md`. Each command says where it runs: **[laptop]** (the repo checkout) or **[droplet]**.
 
+**We are taking path B: a fresh program id.** The old program is left as it is. Path A stays here for a later change that keeps the id.
+Path B uses path A's step 2 (block opens) and step 4 (build and test).
+
 **What changes for a running pilot.** The deployed build takes BN254 proofs and has no market extension account. This build takes
 BLS12-381 proofs and needs the extension. Every commitment, position secret, proving key and verifying key changes with the curve.
 
@@ -14,10 +17,16 @@ leave the old program as it is and deploy to a fresh program id (path B).
 upgrades it too) runs `client/scripts/zk-cutover-check.mjs` against that program and stops if it fails or cannot read the chain. Do
 not run `solana program deploy` on a deployed program id by hand.
 
-Before anything else the gate confirms that it is looking at the program and at all of its accounts: the id is an upgradeable program,
-it has at least one `ZkMarket`, and each market's `liable_accounts` equals the number of its accounts that are not `Done`. Any mismatch
-stops it, and no flag overrides that. A program that is deployed but not yet set up (no market, no account) needs `--no-markets-yet`. If
-accounts are moving while it reads, the counts can differ for a moment: run it again.
+Before anything else the gate confirms that it is looking at the program and at all of its accounts: the id is an upgradeable program
+holding a ZK perps build, it has at least one `ZkMarket`, and each market's `liable_accounts` equals the number of its accounts that are
+not `Done`. It reads the markets at the addresses of ids 1 to 64 itself, as well as those the listing gives. Every `ZkMarket` and
+`ZkMarketExt` must also have the length and address the new build expects: markets outlive a drain, so no drain and no flag excuses one
+that does not. Any mismatch stops it, and no flag overrides that. A program that is deployed but not yet set up (no market, no account)
+needs `--no-markets-yet`, which is refused if a market exists. If accounts are moving while it reads, the counts can differ for a
+moment: run it again. It also says which markets still take new opens.
+
+A first deploy (`--allow-new`) has nothing to drain, but the gate still requires `--so`, a ZK perps build holding every verifying key of
+`vk.rs`, and the local key check.
 
 The gate asks for a drain only when the proofs change. It reads the deployed program's data account and looks for the verifying keys of
 all three circuits, byte for byte as this checkout's `vk.rs` holds them, there and in the build about to be deployed. If all are in both,
@@ -57,8 +66,8 @@ drain (the deploy scripts pass `--so`). It prints the program's accounts by stat
   refuses the program (do not pass `--skip-feature-verify`);
 - **every account is `Done`**;
 - **the laptop's keys agree with the repository** (left out with `--skip-local`): `zk/build/*_final.zkey` must give
-  `zk/spec/vkeys/*.json`, and `vk.rs` must be what `zk/scripts/export-vk.mjs` writes from them. The `.zkey` files are not in git, so
-  this part fails until step 4.
+  `zk/spec/vkeys/*.json`, so must any proving file already in `client/app/public/zk` or `client/dist-app/zk`, and `vk.rs` must be what
+  `zk/scripts/export-vk.mjs` writes from the vkeys. The `.zkey` files are not in git, so this part fails until step 4.
 
 ## Path A: drain, then upgrade in place (same program id, markets and LP kept)
 
@@ -85,10 +94,12 @@ program was built from. **[laptop]**
 ```bash
 git fetch origin && git show origin/zk-devnet-deploy-v6:target/idl/ringside_zk_perps.json > ~/zk-devnet/live-idl.json
 cd client && node scripts/zk-market-admin.mjs block-opens --rpc "$RPC" --program "$ID" --keypair ~/zk-devnet/authority.json \
-  --market-id <MARKET_ID> --address <MARKET_ADDRESS> --idl ~/zk-devnet/live-idl.json
+  --market-id <MARKET_ID> --address <MARKET_ADDRESS> --idl ~/zk-devnet/live-idl.json --yes
 ```
 
-Run it once for **every** market of the program, listed or not, and write down the tiers it prints for each (step 8 puts them back).
+Without `--yes` it only prints the change. Run it once for **every** market of the program, listed or not, and write down the tiers it
+prints for each (step 8 puts them back). The check (above) says which markets still take new opens: go on when it says they are all
+blocked.
 It moves no money. While it stands, the deployed page shows the tiers as 281,474,976.710655 USDC (in the open form and the public
 feed), and an open attempt fails with the open-interest message.
 
@@ -98,22 +109,23 @@ Run the check (above) to watch the counts. Owners close and settle on the page. 
 nobody touches is swept to the LP once its window ends: 30 days for `Closed`, 7 days for `Forfeited`. An `Open` position whose owner
 keeps refreshing it has no such limit, so chase those owners. If waiting is not acceptable, take path B.
 
-### 4. Build everything from one commit
+### 4. Build and test everything from one commit
 
-**[laptop]** on a new deploy branch from the commit being released:
+**[laptop]** on a new deploy branch from the commit being released. First set `declare_id!` to `$ID` and `Anchor.toml` as in
+`docs/zk-devnet.md` step 1 (path B: `$ID` is the new one), so that the program tested here is the program deployed:
 
 ```bash
 cd zk && npm ci && npm run setup:dev     # BLS12-381 DEV keys into zk/build, writes zk/spec/vkeys and vk.rs
 npm run fixtures                          # tests/fixtures/zk, bound to the dev program id
 cd .. && ( . scripts/sbf-common.sh && require_sbf_toolchain && sbf_build -p ringside_zk_perps -- --features devnet && require_sbpfv3 target/deploy/ringside_zk_perps.so )
-cd client && npm run test:zk-int          # proves on a local validator (4.3.0 or later) with these keys
+cd client && ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int   # proves on a local validator (4.3.0 or later), at $ID, with these keys
 ```
 
-The DEV-key rule of `docs/zk-devnet.md` step 3 applies: single-contributor keys, devnet only. Then set `declare_id!` to `$ID` and
-`Anchor.toml` as in `docs/zk-devnet.md` step 1, commit, and build the program again (the same `sbf_build` line). That ELF check must
-pass: devnet refuses anything but SBPFv3.
+The DEV-key rule of `docs/zk-devnet.md` step 3 applies: single-contributor keys, devnet only. The ELF check must pass: devnet refuses
+anything but SBPFv3. Go on only if `test:zk-int` passes, then commit. Do not run `setup:dev` or change the program after this.
 
-Build the page and keep the zkey hashes. The page only accepts the proving files it was built with, so run `zk:artifacts` first:
+Build the page and keep the zkey hashes. The page only accepts the proving files it was built with, so run `zk:artifacts` first. The build
+stops if a proving file is missing or does not belong to `zk/spec/vkeys`:
 
 ```bash
 cd client && npm run zk:artifacts
@@ -189,8 +201,10 @@ keeper's settings in `docs/zk-devnet.md`, "Upgrade". Compare `sha256sum /opt/rin
 
 ```bash
 cd client && node scripts/zk-market-admin.mjs restore-tiers --rpc "$RPC" --program "$ID" --keypair ~/zk-devnet/authority.json \
-  --market-id <MARKET_ID> --address <MARKET_ADDRESS> --tiers <TIER_0>,<TIER_1>,<TIER_2>
+  --market-id <MARKET_ID> --address <MARKET_ADDRESS> --tiers <TIER_0>,<TIER_1>,<TIER_2> --yes
 ```
+
+It refuses a market that is not blocked.
 
 ### 9. Verify
 
@@ -205,26 +219,29 @@ accounts that are not `Done`. If an upgrade ever went ahead with old accounts st
 windows end should let them settle again (not tested); that needs `--strand-accounts`, and it strands whatever was opened in between.
 A rollback between two builds with the same keys is not held back by the gate.
 
-## Path B: a fresh program id
+## Path B: a fresh program id (the path we are using)
 
-Use it when positions are still open and waiting is not acceptable. The old program is not touched; the new one starts empty.
+Positions can stay open: the old program is not touched, and the new one starts empty.
 
 **What it costs.** Ringside's social service and keeper move to the new id, and so does the page at `/private`. Owners on the old program
-use the old page build, kept at `/private-old/`, until every old account is `Done`. Public positions and theses do not work there (the
-social service follows the new program). Not tried on the droplet.
+use the old page build, kept at `/private-old/`, until every old account is `Done`. The social service follows the new program, so a
+position of the old one cannot be made public or shared, and the public feed leaves out those made public before. Not tried on the droplet.
 
 1. **[laptop]** block new opens on the **old** program: path A step 2, `block-opens` for every market with `--idl ~/zk-devnet/live-idl.json`
    and `--program <OLD_ID>`. It stays for good.
 2. **[droplet]** before building anything new, keep the old keeper image and run it for the old id, so that the old program's fills,
-   forfeits and sweeps continue (not tested; use the old `ZK_MARKET_SOURCES` value, and pass `--env-file zk-keeper.env` if you have one):
+   forfeits and sweeps continue (not tested; use the old `ZK_MARKET_SOURCES` and `ZK_RPC_URL` values from `zk.env`, and leave out
+   `--env-file zk-keeper.env` if there is no such file):
 
    ```bash
    cd /opt/ringside/ringside/deploy
    docker tag ringside-zk-keeper:local ringside-zk-keeper:old
    docker compose --profile zk stop zk-keeper
    docker run -d --name zk-keeper-old --restart unless-stopped --network ringside_default \
+     --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 256m --pids-limit 128 \
+     --log-opt max-size=10m --log-opt max-file=3 --env-file zk.env --env-file zk-keeper.env \
      -v /opt/ringside/zk-keeper.json:/run/zk/keeper.json:ro ringside-zk-keeper:old \
-     node dist/zk/keeper-cli.js --rpc https://api.devnet.solana.com --program <OLD_ID> --keypair /run/zk/keeper.json \
+     node dist/zk/keeper-cli.js --rpc "<OLD_ZK_RPC_URL>" --program <OLD_ID> --keypair /run/zk/keeper.json \
      --sources "<OLD_ZK_MARKET_SOURCES>" --interval 10
    docker logs --tail 20 zk-keeper-old
    ```
@@ -261,9 +278,11 @@ social service follows the new program). Not tried on the droplet.
 
    `client/src/programids.ts` does not list the ZK program, and the client replaces the address inside the IDL with the one it is
    given. `zk/spec/test-params.json`, `tests/fixtures/zk` and `[programs.localnet]` are for tests only: leave them.
-6. Build as in path A step 4. Then deploy for the first time (`docs/zk-devnet.md` step 4, with `--program-id ~/zk-devnet/new-program.json`):
+6. Build and test as in path A step 4 (`test:zk-int` runs at the new `$ID`, before anything is deployed). Then check the build and the
+   keys, and deploy for the first time only on READY (the `&&` stops the deploy otherwise):
 
    ```bash
+   cd client && node scripts/zk-cutover-check.mjs --rpc "$RPC" --program "$ID" --so ../target/deploy/ringside_zk_perps.so --allow-new && cd .. && \
    solana program deploy target/deploy/ringside_zk_perps.so --program-id ~/zk-devnet/new-program.json \
      --keypair ~/zk-devnet/deploy-wallet.json --url devnet
    ```

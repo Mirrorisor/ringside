@@ -14,7 +14,7 @@ import { BN } from "../dist/perps/anchor.js";
 import { zkProgram, lpWithdrawIx } from "../dist/zk/program.js";
 import { lpWithdrawable, paramsWithTiers, opensBlockedBy, BLOCKING_TIER } from "../dist/zk/admin-guards.js";
 import { vkPieces } from "../dist/zk/vkbytes.js";
-import { run } from "../scripts/zk-cutover-check.mjs";
+import { run, local as realLocal } from "../scripts/zk-cutover-check.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const idl = JSON.parse(readFileSync(join(root, "target/idl/ringside_zk_perps.json"), "utf8"));
@@ -46,7 +46,9 @@ async function zkAccount(status, n = 0, marketId = 1) {
 }
 // On chain an account is allocated at its full size; borsh writes the short Authority price source, the rest stays zero.
 const sized = (name, data) => Buffer.concat([data, Buffer.alloc(coder.size(name) - data.length)]);
-const zkMarket = async (id, liable) => ({ pubkey: marketAddress(id), data: sized("zkMarket", await encode("zkMarket", { id, liableAccounts: liable })) });
+/** Too big for Anchor's encoder: the discriminator, the market, and zeros. */
+const extData = (market) => sized("zkMarketExt", Buffer.concat([Buffer.from(idl.accounts.find((a) => a.name === "ZkMarketExt").discriminator), market.toBuffer()]));
+const zkMarket = async (id, liable, over = {}) => ({ pubkey: marketAddress(id), data: sized("zkMarket", await encode("zkMarket", { id, liableAccounts: liable, ...over })) });
 
 const b64 = (data, owner) => ({ data: [Buffer.from(data).toString("base64"), "base64"], executable: false, lamports: 1, owner, rentEpoch: 0 });
 // ---- built programs: an SBPFv3 ELF header followed by the constants of this checkout's vk.rs, read here independently of the check ----
@@ -60,11 +62,13 @@ const KEYS = ["OPEN_VK", "REFRESH_VK", "SETTLE_VK"].map((c) => {
   return [...points, ic];
 });
 const elfHeader = () => { const e = Buffer.alloc(64); e.write("\x7fELF", "latin1"); e.writeUInt32LE(3, 48); return e; };
+/** A ZK perps build holds its market seed; the other programs of this repo do not. */
+const zkElf = () => Buffer.concat([elfHeader(), Buffer.from("zkmarket"), Buffer.alloc(100)]);
 /** `change` is [circuit, piece]: that constant differs by one byte. */
 function program(change) {
   const keys = KEYS.map((k) => k.map((b) => Buffer.from(b)));
   if (change) keys[change[0]][change[1]][5] ^= 1;
-  return Buffer.concat([elfHeader(), ...keys.flat().flatMap((b) => [b, Buffer.alloc(7)])]);
+  return Buffer.concat([elfHeader(), Buffer.from("zkmarket"), ...keys.flat().flatMap((b) => [b, Buffer.alloc(7)])]);
 }
 const scratch = [];
 const tmp = (prefix) => { const d = mkdtempSync(join(tmpdir(), prefix)); scratch.push(d); return d; };
@@ -81,16 +85,24 @@ const dataAccount = (elf) => Buffer.concat([u32(3), Buffer.alloc(8), Buffer.from
 
 /** A fake cluster: `statuses` of the program's accounts; `fail` names a method that errors; `elf` is the deployed program. */
 // `markets` 0 is a program with no market; `omit` leaves accounts out of the listing (the market still counts them); `tweak` edits one row's bytes or
-// address; `programValue` replaces the account at the program id.
-async function fakeRpc({ statuses = [], fail = null, deployed = true, feature = true, elf = Buffer.concat([elfHeader(), Buffer.alloc(100)]), data = dataAccount(elf), dataOwner = LOADER,
-  markets = 1, omit = [], tweak = null, tweakMarket = null, marketOf = () => 1, programValue, leftover = false } = {}) {
+// address; `programValue` replaces the account at the program id. `hidden` market ids exist at their addresses but are left out of the listing
+// (`hideAccounts` with them their accounts); `ids` names the markets; `exts` are extensions `{ id, listed, tweak }`; `twice` lists every row twice.
+async function fakeRpc({ statuses = [], fail = null, deployed = true, feature = true, elf = zkElf(), data = dataAccount(elf), dataOwner = LOADER,
+  markets = 1, omit = [], tweak = null, tweakMarket = null, marketOf = () => 1, programValue, leftover = false, marketFields = {}, ids = null, hidden = [], hideAccounts = false, exts = [], twice = false } = {}) {
   const accounts = await Promise.all(statuses.map((s, n) => zkAccount(s, n, marketOf(n))));
   const liable = (id) => statuses.filter((s, n) => s !== "done" && marketOf(n) === id).length;
-  const marketRows = await Promise.all(Array.from({ length: markets }, (_, i) => zkMarket(i + 1, liable(i + 1))));
+  const marketRows = await Promise.all((ids ?? Array.from({ length: markets }, (_, i) => i + 1)).map(async (id) => ({ id, ...(await zkMarket(id, liable(id), marketFields)) })));
+  const extRows = await Promise.all(exts.map(async ({ id, listed = true, tweak: change }) => {
+    const market = marketAddress(id);
+    const row = { listed, pubkey: pda("zkmktext", market.toBuffer()), data: extData(market) };
+    return change ? { ...row, ...change(row) } : row;
+  }));
   if (tweakMarket) Object.assign(marketRows[0], tweakMarket(marketRows[0]));
   if (tweak) Object.assign(accounts[0], tweak(accounts[0]));
   const asRow = (a) => ({ pubkey: a.pubkey.toBase58(), account: b64(a.data, PROGRAM.toBase58()) });
-  const listed = [...accounts.filter((_, n) => !omit.includes(n)), ...marketRows];
+  const shown = [...accounts.filter((_, n) => !omit.includes(n) && !(hideAccounts && hidden.includes(marketOf(n)))), ...marketRows.filter((m) => !hidden.includes(m.id)), ...extRows.filter((e) => e.listed)];
+  const listed = twice ? [...shown, ...shown] : shown;
+  const atAddress = new Map([...marketRows, ...extRows].map((r) => [r.pubkey.toBase58(), r.data]));
   const server = createServer((req, res) => {
     let body = "";
     req.on("data", (c) => { body += c; });
@@ -103,6 +115,7 @@ async function fakeRpc({ statuses = [], fail = null, deployed = true, feature = 
         const disc = utils.bytes.bs58.decode(params[1].filters[0].memcmp.bytes);
         return reply({ result: listed.filter((a) => a.data.subarray(0, 8).equals(Buffer.from(disc))).map(asRow) });
       }
+      if (method === "getMultipleAccounts") return reply({ result: { context: { slot: 1 }, value: params[0].map((k) => (atAddress.has(k) ? b64(atAddress.get(k), PROGRAM.toBase58()) : null)) } });
       if (method === "getAccountInfo") {
         const isProgram = params[0] === PROGRAM.toBase58();
         const slot = new Uint8Array(9); slot[0] = 1; slot[1] = 5;
@@ -166,7 +179,7 @@ test("gate: --strand-accounts is explicit, counts what would be stranded, and ov
 
 test("gate: no program at the id is a refusal, unless a first deploy is allowed", async () => {
   assert.equal((await check({ deployed: false })).code, 1);
-  const fresh = await check({ deployed: false }, ["--allow-new"]);
+  const fresh = await check({ deployed: false }, ["--allow-new", "--so", soFile(program())]);
   assert.equal(fresh.code, 0, fresh.text);
   assert.match(fresh.text, /not deployed/);
   assert.equal((await check({ statuses: ["open"] }, ["--allow-new"])).code, 1, "an existing program is still checked");
@@ -397,8 +410,6 @@ test("unchanged keys do not excuse accounts the new build cannot read", async ()
     ["40 bytes longer", { tweak: longer(40) }],
     ["one byte longer", { tweak: longer(1) }],
     ["not at the address its fields derive", { tweak: () => ({ pubkey: Keypair.generate().publicKey }) }],
-    ["a longer market", { tweakMarket: longer(8) }],
-    ["a market elsewhere", { markets: 2, tweakMarket: () => ({ pubkey: Keypair.generate().publicKey }), marketOf: () => 2 }],
   ];
   for (const [why, opts] of cases) {
     const r = await check({ ...base, ...opts }, ["--so", so], notNeeded);
@@ -417,6 +428,90 @@ test("the 40-byte session opener tail is allowed only when the new build has ses
   const flags = ["--so", soFile(program()), "--idl", file], base = { statuses: ["open"], elf: program() };
   assert.equal((await check({ ...base, tweak: longer(40) }, flags, notNeeded)).code, 0);
   assert.equal((await check({ ...base, tweak: longer(41) }, flags, notNeeded)).code, 1);
+});
+
+// ---- markets are read at their own addresses, not only from the listing ----
+const refused = (r, why) => { assert.equal(r.code, 1, r.text); assert.match(r.text, why); assert.doesNotMatch(r.text, /^READY|^OVERRIDE/m); };
+
+test("a deployed program that is not a ZK perps build is never READY", async () => {
+  const other = Buffer.concat([elfHeader(), Buffer.alloc(100)]);
+  for (const flags of [["--no-markets-yet"], ["--allow-new"], ["--strand-accounts"], []]) refused(await check({ elf: other, markets: 0 }, flags), /not a ZK perps build/);
+  refused(await check({ elf: other, statuses: ["done"] }), /not a ZK perps build/);
+});
+
+test("--no-markets-yet is refused while a market exists at any of ids 1 to 64, listed or not", async () => {
+  for (const id of [1, 64]) refused(await check({ ids: [id], hidden: [id] }, ["--no-markets-yet"]), new RegExp(`--no-markets-yet, but market ${id} exists`));
+  refused(await check({}, ["--no-markets-yet"]), /--no-markets-yet, but market 1 exists/);
+});
+
+test("a market left out of the listing, with its accounts, is still counted", async () => {
+  const opts = { statuses: ["done", "open"], markets: 2, marketOf: (n) => n + 1, hidden: [2], hideAccounts: true };
+  refused(await check(opts), /market 2 counts 1 account\(s\) not Done, the listing has 0/);
+  refused(await check(opts, ["--strand-accounts"]), /market 2 counts/);
+  refused(await check({ statuses: ["done"], marketOf: () => 900 }), /1 account\(s\) belong to a market that was not found/);
+});
+
+test("an account listed twice is counted once", async () => {
+  const r = await check({ statuses: ["open"], twice: true }, ["--strand-accounts"]);
+  assert.equal(r.code, 0, r.text);
+  assert.match(r.text, /1 market\(s\).*Open 1/);
+  assert.match(r.text, /1 account\(s\) would be stranded/);
+});
+
+test("a market or extension the new build cannot use is refused: no drain and no flag excuses it", async () => {
+  const elsewhere = () => ({ pubkey: Keypair.generate().publicKey });
+  const ok = await check({ statuses: ["done"], exts: [{ id: 1 }] });
+  assert.equal(ok.code, 0, ok.text);
+  const cases = [
+    ["a longer market", { tweakMarket: longer(8) }, /zkMarket \S+ is \d+ bytes, not \d+/],
+    ["a market elsewhere", { markets: 2, tweakMarket: elsewhere, marketOf: () => 2 }, /zkMarket \S+ is not at the address its fields derive/],
+    ["a longer extension", { exts: [{ id: 1, tweak: longer(8) }] }, /zkMarketExt \S+ is \d+ bytes, not \d+/],
+    ["a longer extension that is not listed", { exts: [{ id: 1, listed: false, tweak: longer(8) }] }, /zkMarketExt \S+ is \d+ bytes/],
+    ["an extension elsewhere", { exts: [{ id: 1, tweak: elsewhere }] }, /zkMarketExt \S+ is not at the address/],
+  ];
+  const so = soFile(program());
+  for (const [why, opts, message] of cases) {
+    for (const [keys, flags] of [["changed", []], ["unchanged", ["--so", so]]]) {
+      for (const strand of [[], ["--strand-accounts"]]) {
+        const r = await check({ statuses: ["done"], elf: program(), ...opts }, [...flags, ...strand]);
+        assert.equal(r.code, 1, `${why}, keys ${keys} ${strand}: ${r.text}`);
+        assert.match(r.text, message, why);
+        assert.doesNotMatch(r.text, /^READY|^OVERRIDE/m);
+      }
+    }
+  }
+});
+
+// ---- a first deploy: the build and the local keys are checked too ----
+test("a first deploy needs the build, with vk.rs's keys in it, and the local key check", async () => {
+  const first = (flags, local) => check({ deployed: false }, ["--allow-new", ...flags], local);
+  let asked = 0;
+  const ok = await first(["--so", soFile(program())], async () => { asked++; return []; });
+  assert.equal(ok.code, 0, ok.text);
+  assert.equal(asked, 1, "the local keys were checked");
+  assert.match(ok.text, /^READY:.*first deploy/m);
+  refused(await first(["--so", soFile(program())], async () => ["zk/build/open_final.zkey does not match"]), /open_final\.zkey does not match/);
+  refused(await first([]), /--so/);
+  refused(await first(["--so", "/nowhere.so"]), /NOT READY/);
+  refused(await first(["--so", soFile(program([1, 3]))]), /not in/);
+  refused(await first(["--so", soFile(Buffer.concat([elfHeader(), ...KEYS.flat()]))]), /not a ZK perps build/);
+  assert.equal((await first(["--so", soFile(program()), "--skip-local"], notNeeded)).code, 0);
+});
+
+test("the local key check also looks at the proving files already built into the page", async () => {
+  const dir = tmp("page-");
+  writeFileSync(join(dir, "open_final.zkey"), "junk");
+  const problems = await realLocal({ pageDirs: [dir, join(dir, "absent")] });
+  assert.ok(problems.some((x) => x.includes(join(dir, "open_final.zkey"))), problems.join("\n"));
+});
+
+// ---- blocked markets are listed ----
+test("the check says which markets still take new opens", async () => {
+  const open = await check({ statuses: ["done"] });
+  assert.match(open.text, /New opens are NOT blocked on market\(s\) 1\b/);
+  const top = new BN(BLOCKING_TIER.toString());
+  const blocked = await check({ statuses: ["done"], tweakMarket: () => ({}), marketFields: { tiers: [top, top, top], maxLev: 5, oiInsuranceMultBps: new BN(1), lpCapital: new BN(1) } });
+  assert.match(blocked.text, /New opens are blocked on every market/);
 });
 
 // ---- the check cannot pass by not running ----
@@ -471,6 +566,58 @@ test("zk-market-admin.mjs knows block-opens and restore-tiers, and the runbook u
   assert.match(d, /zk-market-admin\.mjs restore-tiers [^`]*--tiers/);
 });
 
+// ---- the tier commands print first, send only with --yes, and read back ----
+/** Runs zk-market-admin.mjs against a fake RPC holding one market with these tiers. */
+async function admin(cmd, tiers, extra = []) {
+  const signer = Keypair.generate(), dir = tmp("admin-"), keyFile = join(dir, "k.json");
+  writeFileSync(keyFile, JSON.stringify(Array.from(signer.secretKey)), { mode: 0o600 });
+  const market = marketAddress(1), methods = [];
+  const data = sized("zkMarket", await encode("zkMarket", { id: 1, authority: signer.publicKey, maxLev: 5, oiInsuranceMultBps: new BN(50_000), lpCapital: new BN("1000000000"), tiers: tiers.map((t) => new BN(t.toString())) }));
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      const { id, method } = JSON.parse(body);
+      methods.push(method);
+      res.setHeader("content-type", "application/json");
+      const context = { slot: 1 };
+      const result = method === "getAccountInfo" ? { context, value: b64(data, PROGRAM.toBase58()) }
+        : method === "getLatestBlockhash" ? { context, value: { blockhash: PublicKey.default.toBase58(), lastValidBlockHeight: 100 } } : null;
+      res.end(JSON.stringify(result ? { jsonrpc: "2.0", id, result } : { jsonrpc: "2.0", id, error: { code: -32000, message: `${method} refused` } }));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const args = [join(root, "client/scripts/zk-market-admin.mjs"), cmd, "--rpc", `http://127.0.0.1:${server.address().port}`, "--program", PROGRAM.toBase58(),
+    "--keypair", keyFile, "--market-id", "1", "--address", market.toBase58(), ...extra];
+  const r = await new Promise((resolve) => {
+    const p = spawn("node", args);
+    let out = ""; p.stdout.on("data", (c) => { out += c; }); p.stderr.on("data", (c) => { out += c; });
+    p.on("close", (status) => resolve({ status, out }));
+  });
+  await new Promise((r2) => server.close(r2));
+  return { ...r, sent: methods.includes("sendTransaction") || methods.includes("getLatestBlockhash") };
+}
+
+test("block-opens and restore-tiers send nothing without --yes", { timeout: 60_000 }, async () => {
+  const top = BLOCKING_TIER;
+  for (const [cmd, tiers, extra] of [["block-opens", [1n, 2n, 3n], []], ["restore-tiers", [top, top, top], ["--tiers", "1,2,3"]]]) {
+    const dry = await admin(cmd, tiers, extra);
+    assert.equal(dry.status, 0, dry.out);
+    assert.match(dry.out, /tiers .* -> /);
+    assert.match(dry.out, /nothing sent.*--yes/);
+    assert.equal(dry.sent, false, cmd);
+    const real = await admin(cmd, tiers, [...extra, "--yes"]);
+    assert.equal(real.sent, true, `${cmd}: ${real.out}`);
+  }
+});
+
+test("restore-tiers only puts tiers back on a blocked market", { timeout: 60_000 }, async () => {
+  const r = await admin("restore-tiers", [1n, 2n, 3n], ["--tiers", "4,5,6", "--yes"]);
+  assert.notEqual(r.status, 0, r.out);
+  assert.match(r.out, /not blocked/);
+  assert.equal(r.sent, false);
+});
+
 // ---- path B: owners on the old program keep a page ----
 test("the old pilot build is served at /private-old/ with its own proving files, and the runbook keeps it", () => {
   const c = readFileSync(join(root, "deploy/Caddyfile"), "utf8");
@@ -482,7 +629,7 @@ test("the old pilot build is served at /private-old/ with its own proving files,
   assert.equal(csp.length, 2);
   assert.equal(csp[0].trim(), csp[1].trim(), "the same policy for both pages");
   assert.match(c, /handle \/zk-pilot-old\/\* \{\s*respond 404\s*\}/);
-  assert.match(c, /try_files \{path\} \/zk-pilot\{path\} \/zk-pilot-old\{path\} \/index\.html/, "the old page's hashed chunks");
+  assert.match(c, /try_files \{path\} \/zk-pilot\{path\} \/zk-pilot-old\{path\}\n/, "the old page's hashed chunks");
   assert.match(readFileSync(join(root, "deploy/docker-compose.yml"), "utf8"), /\/opt\/ringside\/zk-pilot-old:\/srv\/zk-pilot-old:ro/);
   const b = readFileSync(join(root, "docs/zk-bls12381-cutover.md"), "utf8").split("## Path B")[1];
   for (const want of [/block-opens/, /cp -a \/opt\/ringside\/zk-pilot\/\. \/opt\/ringside\/zk-pilot-old\//, /\/private-old\//, /zk-keeper-old/]) assert.match(b, want);

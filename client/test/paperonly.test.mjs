@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -85,6 +85,19 @@ test("pilot gate: private.html is built only with VITE_ZK_PILOT=1 (also on top o
     assert.ok(!existsSync(join(off, "private.html")), "no private.html without VITE_ZK_PILOT");
     assert.ok(!existsSync(join(off, "zk")), "no proving files without VITE_ZK_PILOT");
   } finally { rmSync(on, { recursive: true, force: true }); rmSync(off, { recursive: true, force: true }); }
+});
+
+// Six files are not enough: they must be the proving files of the committed verifying keys. Runs only where app/public/zk does not exist yet,
+// so it never touches a developer's own files.
+const provingDir = fileURLToPath(new URL("../app/public/zk", import.meta.url));
+test("pilot gate: proving files that do not match zk/spec/vkeys stop the build, also with VITE_ZK_ALLOW_NO_PROVING", { timeout: 600_000, skip: existsSync(provingDir) && "app/public/zk exists" }, () => {
+  mkdirSync(provingDir, { recursive: true });
+  try {
+    for (const c of ["open", "refresh", "settle"]) { writeFileSync(join(provingDir, `${c}.wasm`), "junk"); writeFileSync(join(provingDir, `${c}_final.zkey`), "junk"); }
+    for (const env of [{ VITE_ZK_PILOT: "1" }, { VITE_ZK_PILOT: "1", VITE_ZK_ALLOW_NO_PROVING: "1" }]) {
+      assert.throws(() => viteBuild(env), (e) => /open_final\.zkey is not a proving key/.test(`${e.stdout}${e.stderr}`));
+    }
+  } finally { rmSync(provingDir, { recursive: true, force: true }); }
 });
 
 test("the same markers do exist in the zk sources (the check above is not vacuous)", () => {

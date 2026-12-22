@@ -82,10 +82,10 @@ Only a `--features devnet` build can use the Authority price source (`set_mark`)
 
 ### 3. DEV proving keys (rule, Ruling R1)
 
-The `zk/build/*_final.zkey` files must be the ones that produced `programs/ringside_zk_perps/src/vk.rs`. **Never rerun `npm run setup:dev` in `zk/` without regenerating `vk.rs` and redeploying the program**, or every proof fails on chain. Check before deploying (uses the same zkeys and the `.so` you just built; needs the local validator tooling and the .so at the dev id, so run it on the unmodified branch if you changed `declare_id!`):
+The `zk/build/*_final.zkey` files must be the ones that produced `programs/ringside_zk_perps/src/vk.rs`. **Never rerun `npm run setup:dev` in `zk/` without regenerating `vk.rs` and redeploying the program**, or every proof fails on chain. Check before deploying (uses the same zkeys and the `.so` you just built, at the id it declares; needs the local validator tooling):
 
 ```bash
-cd client && npm run test:zk-int
+cd client && ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int
 cd .. && sha256sum zk/build/open_final.zkey zk/build/refresh_final.zkey zk/build/settle_final.zkey > ~/zk-devnet/zkeys.sha256
 ```
 
@@ -97,6 +97,8 @@ Keep `zkeys.sha256`; after copying to the droplet (step 8) compare with `sha256s
 # Every command names the cluster itself (--url devnet): do NOT run `solana config set --url devnet`, which would change the global CLI config that
 # your other (mainnet) scripts also read.
 solana airdrop 5 ~/zk-devnet/deploy-wallet.json --url devnet   # or use a devnet faucet; repeat if rate limited
+# Checks that this build, vk.rs and the local keys match. Deploy only on READY.
+(cd client && npm run build && node scripts/zk-cutover-check.mjs --rpc https://api.devnet.solana.com --program "$ID" --so ../target/deploy/ringside_zk_perps.so --allow-new) && \
 solana program deploy target/deploy/ringside_zk_perps.so \
   --program-id ~/zk-devnet/program-keypair.json \
   --keypair ~/zk-devnet/deploy-wallet.json --url devnet

@@ -17,7 +17,8 @@
 // Blocking new opens while a market drains (--idl must be the IDL of the build that is DEPLOYED):
 //   node scripts/zk-market-admin.mjs block-opens   --rpc <url> --program <id> --keypair <authority> --market-id N --address <market address> [--idl <path>]
 //     One set_params with every parameter as read and every tier at 2^48 - 1: all new opens are refused for as long as it stands. Prints the old tiers.
-//   node scripts/zk-market-admin.mjs restore-tiers ...same flags --tiers <a>,<b>,<c> (USDC base units, as block-opens printed them)
+//   node scripts/zk-market-admin.mjs restore-tiers ...same flags --tiers <a>,<b>,<c> (USDC base units, as block-opens printed them; only on a blocked market)
+//     Both only print the change unless --yes is given.
 // LP capital:
 //   node scripts/zk-market-admin.mjs lp-withdraw   --rpc <url> --program <id> --keypair <authority> --market-id N --address <market address> [--amount <USDC base units>] [--idl <path>]
 //     Without --amount: everything the program allows (above the payout reserve and the open-interest bound), so every new open is refused.
@@ -39,7 +40,7 @@ import { finalMarkRefusal, markUsd, readKeypairFile, lpWithdrawable, paramsWithT
 import { validateParams } from "../dist/zk/pilot-params.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const USAGE = "usage: zk-market-admin.mjs final-mark|close-opens|init-ext|propose-sweep|cancel-sweep|execute-sweep|repay|lp-withdraw|lp-deposit|block-opens|restore-tiers --rpc <url> --program <id> --keypair <path> (--market-id N --address <market address> | --all for init-ext) [--usd X] [--amount N] [--tiers a,b,c] [--force] [--idl <path>]";
+const USAGE = "usage: zk-market-admin.mjs final-mark|close-opens|init-ext|propose-sweep|cancel-sweep|execute-sweep|repay|lp-withdraw|lp-deposit|block-opens|restore-tiers --rpc <url> --program <id> --keypair <path> (--market-id N --address <market address> | --all for init-ext) [--usd X] [--amount N] [--tiers a,b,c] [--yes] [--force] [--idl <path>]";
 const COMMANDS = ["final-mark", "close-opens", "init-ext", "propose-sweep", "cancel-sweep", "execute-sweep", "repay", "lp-withdraw", "lp-deposit", "block-opens", "restore-tiers"];
 const usdc = (v) => `${(Number(BigInt(v.toString())) / 1e6).toFixed(6)} USDC`;
 const MIN_OPEN_WINDOW_SLOTS = 1n; // validate_params: open_window_slots >= 1
@@ -49,6 +50,7 @@ function parse(argv) {
     if (!argv[i].startsWith("--")) throw new Error(`unexpected argument ${argv[i]}`);
     if (argv[i] === "--force") { o.force = true; continue; }
     if (argv[i] === "--all") { o.all = true; continue; }
+    if (argv[i] === "--yes") { o.yes = true; continue; }
     const v = argv[++i]; if (v === undefined) throw new Error(`${argv[i - 1]} needs a value`);
     o[argv[i - 1].slice(2)] = v;
   }
@@ -104,8 +106,10 @@ async function main() {
     if (!list && !opensBlockedBy(tiers, { lpCapital: BigInt(m.lpCapital.toString()), maxLev: m.maxLev, oiInsuranceMultBps: BigInt(m.oiInsuranceMultBps.toString()) }))
       throw new Error(`market ${marketId} has so much LP capital that even the largest tier would open: withdraw some first. Nothing sent`);
     if (tiers.every((t, i) => t === current[i])) { console.log(`market ${marketId}: tiers are already ${tiers.join(",")}`); return; }
+    if (list && !current.every((t) => t === BLOCKING_TIER)) throw new Error(`market ${marketId} is not blocked (tiers ${current.join(",")}): nothing sent`);
     console.log(`market ${marketId}: tiers ${current.join(",")} -> ${tiers.join(",")}`);
     if (!list) console.log(`to restore: restore-tiers --market-id ${marketId} --address ${market.toBase58()} --tiers ${current.join(",")}`);
+    if (!f.yes) { console.log(`nothing sent: run again with --yes to make this change`); return; }
     const ix = await program.methods.setParams(paramsWithTiers(idl, m, tiers)).accountsPartial({ authority: signer.publicKey, market }).instruction();
     return sendIxs(conn, signer, [ix], `set_params: market ${marketId}`, async () => `tiers now ${(await program.account.zkMarket.fetch(market)).tiers.join(",")}`);
   }

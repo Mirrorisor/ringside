@@ -3,7 +3,8 @@
 # Run from the repo root in Linux, macOS or WSL (Ubuntu) on Windows:
 #   bash scripts/devnet.sh [--strand-accounts] [--no-markets-yet]
 # If the ZK program is already deployed, `anchor deploy` below upgrades it, so the drain check (scripts/zk-gate.sh) must pass first.
-# It asks for a drain (and local zk/build keys) only when the verifying keys change, or it cannot tell.
+# It asks for a drain only when the verifying keys change, or it cannot tell. The local zk/build keys are needed for that, and for a first
+# deploy, which is checked too: the build must hold vk.rs's keys and those must be the local keys'.
 # --strand-accounts goes ahead although ZK accounts are not Done, after printing how many would be stranded.
 # --no-markets-yet: the ZK program is already deployed but has no market yet (e.g. a re-run before the first one is created).
 set -euo pipefail
