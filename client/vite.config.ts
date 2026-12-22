@@ -40,7 +40,13 @@ const pilotEntry = (): Plugin => ({
   configResolved(c) { outDir = resolve(c.root, c.build.outDir); },
   closeBundle() {
     if (!pilotOn() && outDir) rmSync(resolve(outDir, "zk"), { recursive: true, force: true });
-    if (pilotOn() && Object.keys(provingHashes(resolve(__dirname, "app/public/zk"))).length < 6) console.warn("pilot build without the six proving files: the page will refuse to prove (run `npm run zk:artifacts`, then build again)");
+  },
+  // A pilot page without its proving files can never prove, and tells each user to reload: fail the build. CI builds the entry without keys.
+  buildStart() {
+    if (!pilotOn() || Object.keys(provingHashes(resolve(__dirname, "app/public/zk"))).length === 6) return;
+    const why = "pilot build without the six proving files (run `npm run zk:artifacts`, then build again)";
+    if (!flagOn("VITE_ZK_ALLOW_NO_PROVING")) this.error(`${why}; VITE_ZK_ALLOW_NO_PROVING=1 builds it anyway`);
+    this.warn(`${why}: the page will refuse to prove`);
   },
 });
 const inputs = (): Record<string, string> => ({ main: resolve(__dirname, "app/index.html"), ...(pilotOn() ? { private: resolve(__dirname, "app/private.html") } : {}) });

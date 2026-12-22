@@ -74,7 +74,10 @@ function viteBuild(env) {
   return out;
 }
 test("pilot gate: private.html is built only with VITE_ZK_PILOT=1 (also on top of the paper-only build)", { timeout: 600_000 }, () => {
-  const on = viteBuild({ VITE_PAPER_ONLY: "1", VITE_ZK_PILOT: "1" });
+  // a pilot page without its six proving files could never prove, so it is not built unless asked for (CI has no keys)
+  const proving = fileURLToPath(new URL("../app/public/zk", import.meta.url));
+  if (!existsSync(join(proving, "open_final.zkey"))) assert.throws(() => viteBuild({ VITE_ZK_PILOT: "1" }), (e) => /six proving files/.test(`${e.stdout}${e.stderr}`));
+  const on = viteBuild({ VITE_PAPER_ONLY: "1", VITE_ZK_PILOT: "1", VITE_ZK_ALLOW_NO_PROVING: "1" });
   const off = viteBuild({});
   try {
     assert.ok(existsSync(join(on, "private.html")), "private.html is built with VITE_ZK_PILOT=1");

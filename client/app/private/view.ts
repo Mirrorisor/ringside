@@ -1,6 +1,6 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
-import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openPreview, positionsByMarket, positionView, preUpgradeView, type PositionView, type PreUpgradeView, type State } from "./state";
+import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openOffered, openPreview, positionsByMarket, positionView, preUpgradeView, type PositionView, type PreUpgradeView, type State } from "./state";
 import { isMemecoinMarket, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedFingerprint, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
 
@@ -154,8 +154,9 @@ export function mount(root: HTMLElement) {
 
     const ready = s.step === "ready" && s.market !== null;
     const o = openPreview(s);
-    paint("open", `${ready}|${s.marketId}|${JSON.stringify(s.form)}|${s.busy}|${s.market?.maxLev}|${s.market?.maintBps}|${s.market?.tiers.join()}|${s.market?.rangeWidthsBps.join()}|${s.market?.maxNotional}|${s.market?.openFee}|${s.market?.markQ64}|${s.market?.bandBps}|${s.market?.maxRatePerHour}`, () => {
+    paint("open", `${ready}|${openOffered(s, soc.enabled)}|${s.marketId}|${JSON.stringify(s.form)}|${s.busy}|${s.market?.maxLev}|${s.market?.maintBps}|${s.market?.tiers.join()}|${s.market?.rangeWidthsBps.join()}|${s.market?.maxNotional}|${s.market?.openFee}|${s.market?.markQ64}|${s.market?.bandBps}|${s.market?.maxRatePerHour}`, () => {
       if (!ready || !s.market) return [];
+      if (!openOffered(s, soc.enabled)) return [h("section", { class: "card" }, h("p", { class: "muted" }, COPY.openNotListed))];
       const m = s.market;
       const f = s.form;
       const cap = leverageCap(m, f.side, m.rangeWidthsBps[f.widthIndex], f.tierIndex);

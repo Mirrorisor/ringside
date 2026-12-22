@@ -609,9 +609,11 @@ test("T6 fix: the market list is called incomplete (and so asked again) after a 
   const part = await loadMarketsInfo("https://x", fb, resp([a, { id: null, coin: "WIF", available: false }]));
   assert.equal(part.complete, false);
   assert.deepEqual(part.markets.map((m) => m.id), [1]);
-  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => { throw new Error("down"); }), { markets: fb, complete: false, fromService: false });
+  // with a social service, the build's fallback market is read for existing positions but is not one the service lists
+  const off = fb.map((m) => ({ ...m, discovered: true }));
+  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => { throw new Error("down"); }), { markets: off, complete: false, fromService: false });
   assert.deepEqual(await loadMarketsInfo("", fb, resp([a])), { markets: fb, complete: false, fromService: false });
-  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => ({ status: 404, json: async () => ({}) })), { markets: fb, complete: false, fromService: false });
+  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => ({ status: 404, json: async () => ({}) })), { markets: off, complete: false, fromService: false });
 });
 
 test("market owner: with VITE_ZK_AUTHORITY set, only that authority's markets take new positions", () => {
@@ -651,7 +653,7 @@ test("item 2: a /zk/markets entry whose address is not the market PDA of its id 
   assert.equal(info.complete, false, "a dropped entry keeps the list incomplete, so it is asked again");
   assert.equal(info.fromService, true);
   const allBad = await loadMarketsInfo("https://x", fb, async () => ({ status: 200, json: async () => ({ markets: [{ id: 4, coin: "WIF", address: "PDA5", available: true }] }) }), guard);
-  assert.deepEqual(allBad, { markets: fb, complete: false, fromService: false });
+  assert.deepEqual(allBad, { markets: fb.map((m) => ({ ...m, discovered: true })), complete: false, fromService: false });
 });
 
 test("item 3: memecoin is decided from the market's chain params, the label is only a fallback while they load", () => {
@@ -1060,4 +1062,14 @@ test("an ordinary close requested in the same second as the fill is not labelled
   assert.equal(openOutcomeInLogs([ev(1, PublicKey.unique())], acct), null, "another account's event");
   assert.equal(openOutcomeInLogs(["Program data: AAAA", "Program log: x"], acct), null);
   assert.equal(openOutcomeInLogs(null, acct), null);
+});
+
+import { openOffered } from "../dist/zk/page/state.js";
+test("no open form on a market the social service does not list; a page without the service offers it", () => {
+  const s = (markets, marketId = 1) => ({ markets, marketId });
+  assert.equal(openOffered(s([{ id: 1, coin: "SOL" }]), true), true);
+  assert.equal(openOffered(s([{ id: 1, coin: "SOL", discovered: true }]), true), false, "ZK_MARKETS emptied: the fallback market");
+  assert.equal(openOffered(s([{ id: 2, coin: "BTC" }, { id: 1, coin: "#1", discovered: true }]), true), false, "a delisted market found on chain");
+  assert.equal(openOffered(s([{ id: 1, coin: "SOL", discovered: true }]), false), true, "no social service: the build's market");
+  assert.equal(openOffered(s([{ id: 1, coin: "SOL" }]), false), true);
 });

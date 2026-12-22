@@ -226,6 +226,9 @@ export function marketIdsToRead(s: Pick<State, "markets" | "marketId">): number[
   return [...s.markets.map((m) => m.id).filter((id) => id !== s.marketId), s.marketId];
 }
 
+/** Whether the page offers to open on the selected market. With a social service, only on a market it lists; a build without one offers its own market. */
+export const openOffered = (s: Pick<State, "markets" | "marketId">, social: boolean): boolean => !social || marketListed(s, s.marketId);
+
 /** True when the service lists this market (it is in the page's list and was not only discovered on chain): only then may a position there be made public. */
 export const marketListed = (s: Pick<State, "markets">, marketId: number): boolean => s.markets.some((m) => m.id === marketId && !m.discovered);
 

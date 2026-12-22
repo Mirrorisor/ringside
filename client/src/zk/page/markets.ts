@@ -59,7 +59,8 @@ export function fallbackMarkets(marketId: string, coin: string): MarketEntry[] {
  */
 export interface LoadedMarkets { markets: MarketEntry[]; complete: boolean; fromService: boolean }
 export async function loadMarketsInfo(base: string, fallback: MarketEntry[], f?: Fetch, guard?: EndpointGuard): Promise<LoadedMarkets> {
-  const fell = { markets: fallback, complete: false, fromService: false };
+  // With a service to ask, the build's market is only read (existing positions stay manageable): it is not listed, so no open is offered on it.
+  const fell = { markets: base ? fallback.map((m) => ({ ...m, discovered: true as const })) : fallback, complete: false, fromService: false };
   if (!base) return fell;
   try {
     const r = await (f ?? ((u: string) => fetch(u)))(`${base}/zk/markets`);
