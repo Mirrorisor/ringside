@@ -3308,6 +3308,11 @@
       "code": 6029,
       "name": "CreatorCannotDeposit",
       "msg": "The creator can't deposit into their own opening batch: the dev buy is the creator's deposit"
+    },
+    {
+      "code": 6030,
+      "name": "OpeningNotEnabled",
+      "msg": "Opening windows are not enabled in this build: launch with window_slots = 0"
     }
   ],
   "types": [

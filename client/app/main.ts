@@ -18,7 +18,7 @@ import launchIdl from "../../target/idl/ringside_launch.json";
 import { feeView, type FeeInput } from "../src/creatorfees";
 import { OPENING_CROSSED, OPENING_NO_LIMIT_STEP, OPENING_WINDOW } from "../src/openingquote";
 import {
-  DEFAULT_WINDOW_SLOTS, LAUNCH_CAP_BPS, LIMIT_OPTIONS, MIN_DEPOSIT_LAMPORTS, countdown, limitText, multipleText, openingPanel, priceText, solText, tokenText,
+  LIMIT_OPTIONS, MIN_DEPOSIT_LAMPORTS, countdown, launchWindow, limitText, multipleText, openingPanel, openingWindows, priceText, solText, tokenText,
   type MyDeposit, type OpeningCurve, type OpeningPanel,
 } from "../src/openingview";
 import {
@@ -37,6 +37,9 @@ const params = new URLSearchParams(location.search);
 const env = (import.meta as unknown as { env: Record<string, string | undefined> }).env ?? {};
 const NETWORK = (params.get("network") ?? env.VITE_NETWORK ?? "devnet") === "mainnet" ? "mainnet" : "devnet";
 const MAINNET = NETWORK === "mainnet";
+// Opening windows are devnet-only: on mainnet nothing about them shows and launches are sent without one.
+const OPENING = openingWindows(NETWORK);
+if (OPENING) document.querySelectorAll<HTMLElement>("[data-opening]").forEach((e) => (e.hidden = false));
 // Launchpad-only release: ?perps=0 (or VITE_PERPS=0 at build time) hides every perps screen, makes "launch" a plain
 // create_token, and never loads the perps IDL or derives a perps PDA. Spot, launch, creator SOL fees and social stay.
 // A build with VITE_PERPS=0 is final (a link cannot turn perps back on, and the perps IDL is not even in the bundle);
@@ -378,7 +381,7 @@ function openingCurve(c: any): OpeningCurve {
     batchStepLamports: Array.isArray(c.batchStepLamports) ? c.batchStepLamports.map(bn) : undefined,
   };
 }
-const inWindow = (c: any) => Number(c?.openingStatus ?? 0) === OPENING_WINDOW;
+const inWindow = (c: any) => OPENING && Number(c?.openingStatus ?? 0) === OPENING_WINDOW;
 /** The limit step picked in the deposit form (no limit until one is picked). */
 function pickedLimitStep(): number {
   const v = Number(($("oLimit") as HTMLSelectElement).value);
@@ -584,9 +587,9 @@ function render() {
 /** The opening batch card: deposits and a countdown during the window, then the cross, then this wallet's claim. */
 function renderOpening() {
   const c = st.curve;
-  const p: OpeningPanel = c && !c.migrated ? openingPanel(openingCurve(c), st.slot, st.myDeposit, typedLamports(), pickedLimitStep()) : { phase: "none" };
+  const p: OpeningPanel = OPENING && c && !c.migrated ? openingPanel(openingCurve(c), st.slot, st.myDeposit, typedLamports(), pickedLimitStep()) : { phase: "none" };
   // A launch with a window opens its perp market only after the cross (the perps program refuses it before).
-  const needsMarket = PERPS && !!c && !st.market && Number(c.openingStatus ?? 0) === OPENING_CROSSED;
+  const needsMarket = OPENING && PERPS && !!c && !st.market && Number(c.openingStatus ?? 0) === OPENING_CROSSED;
   const card = $("openCard") as HTMLElement;
   card.hidden = p.phase === "none" || (p.phase === "crossed" && !p.mine && !needsMarket);
   for (const id of ["buy", "sell"]) {
@@ -834,7 +837,7 @@ async function launchToken(e: Event) {
   e.preventDefault();
   const name = ($("lName") as HTMLInputElement).value.trim(), symbol = ($("lSym") as HTMLInputElement).value.trim().toUpperCase();
   const dev = parseFloat(($("lDev") as HTMLInputElement).value) || 0;
-  const windowSlots = Number(($("lWin") as HTMLSelectElement).value) || DEFAULT_WINDOW_SLOTS;
+  const { windowSlots, capBps } = launchWindow(NETWORK, Number(($("lWin") as HTMLSelectElement).value));
   const description = ($("lDesc") as HTMLTextAreaElement).value.trim();
   const file = ($("lImg") as HTMLInputElement).files?.[0];
   if (!name || !symbol) return;
@@ -854,7 +857,7 @@ async function launchToken(e: Event) {
     const mint = Keypair.generate();
     const curve = pda([enc("curve"), mint.publicKey.toBuffer()], launch.programId);
     const sig = await launch.methods
-      .createToken({ name, symbol, uri, devBuyLamports: new BN(Math.floor(dev * LAMPORTS_PER_SOL)), windowSlots: new BN(windowSlots), capBps: LAUNCH_CAP_BPS })
+      .createToken({ name, symbol, uri, devBuyLamports: new BN(Math.floor(dev * LAMPORTS_PER_SOL)), windowSlots: new BN(windowSlots), capBps })
       .accountsPartial({
         creator: wallet.publicKey, global: GLOBAL, mint: mint.publicKey, curve,
         curveTokenVault: getAssociatedTokenAddressSync(mint.publicKey, curve, true),
@@ -864,8 +867,8 @@ async function launchToken(e: Event) {
         tokenProgram: TOKEN_PROGRAM_ID, associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
       })
       .signers([mint]).rpc();
-    log(`Launched $${symbol}: deposits are open for about ${countdown(BigInt(windowSlots))}`, sig);
-    if (PERPS) log(`The $${symbol} perp market opens after the opening batch crosses.`);
+    log(windowSlots ? `Launched $${symbol}: deposits are open for about ${countdown(BigInt(windowSlots))}` : `Launched $${symbol}`, sig);
+    if (PERPS && windowSlots) log(`The $${symbol} perp market opens after the opening batch crosses.`);
     if (PERPS && windowSlots === 0) {
       const sig2 = await perps.methods.createMarket()
         .accountsPartial({ payer: wallet.publicKey, curve, market: marketPda(perps.programId, mint.publicKey), systemProgram: SystemProgram.programId })

@@ -1340,6 +1340,83 @@ async fn a_market_from_before_the_opening_batch_is_unchanged_and_works_once_its_
     l.env.send(&[perps_claim_ix(creator.pubkey(), &fx, curve), tweak], &[&creator]).await.unwrap();
 }
 
+// --- Opening windows are devnet-only --------------------------------------------
+
+/// A launch without a window: create with a dev buy, a buy and a sell. Every number the trade leaves behind,
+/// with the curve account's rent (which depends on its size) taken out.
+async fn no_window_scenario() -> [u128; 14] {
+    let mut l = launch_with(0, 0, SOL / 10).await.unwrap();
+    let (curve, trader, creator) = (l.curve, l.trader.insecure_clone(), l.creator.pubkey());
+    let ix = (l.buy_ix)(5 * SOL);
+    l.env.send(&[ix], &[&trader]).await.unwrap();
+    let ix = (l.sell_ix)(1_000_000 * 1_000_000);
+    l.env.send(&[ix], &[&trader]).await.unwrap();
+    let c: launch::Curve = l.env.get(curve).await;
+    assert_eq!(c.dev_unlock_ts - c.created_ts, launch::DEV_LOCK_SECONDS);
+    let len = l.env.ctx.banks_client.get_account(curve).await.unwrap().unwrap().data.len();
+    let rent = l.env.ctx.banks_client.get_rent().await.unwrap().minimum_balance(len);
+    let ata = get_associated_token_address(&trader.pubkey(), &l.mint);
+    let (fee_recipient, insurance) = (l.env.fee_recipient, l.env.insurance);
+    [
+        c.virtual_sol as u128, c.virtual_tokens as u128, c.real_sol as u128, c.real_tokens as u128,
+        c.creator_fees_owed as u128, c.creator_fees_locked as u128, c.dev_locked_tokens as u128, c.last_price_q64,
+        l.env.token_balance(ata).await as u128,
+        (l.env.lamports(curve).await - rent) as u128,
+        (l.env.lamports(creator).await + rent) as u128,
+        l.env.lamports(trader.pubkey()).await as u128,
+        l.env.lamports(fee_recipient).await as u128,
+        l.env.lamports(insurance).await as u128,
+    ]
+}
+
+/// `window_slots = 0` leaves exactly what a launch on main left before the opening batch: these numbers were
+/// recorded by running the same scenario against main's program (faa557e).
+#[tokio::test]
+async fn a_launch_without_a_window_behaves_as_it_did_before_the_opening_batch() {
+    assert_eq!(
+        no_window_scenario().await,
+        [35010879581, 919428485834119, 5010879581, 646428485834119, 3082872, 12331489, 3529253463570, 702432810573905,
+         150042260702311, 5026293942, 4864459840, 295035699936, 100045690602, 100010276240]
+    );
+}
+
+/// Run by a plain `cargo test`, which builds the launch program as for mainnet.
+#[cfg(not(feature = "opening-tests"))]
+#[tokio::test]
+async fn a_build_without_devnet_refuses_every_opening_window() {
+    for window in launch::OPENING_WINDOW_CHOICES {
+        for dev_buy in [0, SOL / 10] {
+            let err = launch_with(window, launch::MAX_OPENING_CAP_BPS, dev_buy).await.err();
+            assert_eq!(err, Some(6000 + launch::LaunchError::OpeningNotEnabled as u32), "{window} slots, dev buy {dev_buy}");
+        }
+    }
+}
+
+/// Every other batch instruction needs a windowed curve, so none does anything on a curve without one.
+#[tokio::test]
+async fn batch_instructions_fail_cleanly_on_a_curve_without_a_window() {
+    let mut l = launch_only().await;
+    let (global, mint, curve) = (l.global, l.mint, l.curve);
+    let trader = l.trader.insecure_clone();
+    let creator = l.creator.insecure_clone();
+    let no_window = 6000 + launch::LaunchError::NoOpeningWindow as u32;
+    let before = l.env.ctx.banks_client.get_account(curve).await.unwrap().unwrap();
+    let closed = 6000 + launch::LaunchError::OpeningWindowClosed as u32;
+    for ix in [deposit_open_ix(trader.pubkey(), global, mint, SOL), deposit_open_limit_ix(trader.pubkey(), global, mint, SOL, 3)] {
+        let e = l.env.send(&[ix], &[&trader]).await.unwrap_err();
+        assert_eq!(custom_error(e), closed);
+    }
+    let e = l.env.send(&[cross_open_ix(global, curve, l.env.fee_recipient, l.env.insurance)], &[]).await.unwrap_err();
+    assert_eq!(custom_error(e), no_window);
+    // No deposit account can exist for a claim to read.
+    let e = l.env.send(&[claim_open_ix(trader.pubkey(), global, mint, trader.pubkey(), get_associated_token_address(&trader.pubkey(), &mint), l.env.fee_recipient, l.env.insurance)], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), anchor_lang::error::ErrorCode::AccountNotInitialized as u32);
+    let e = l.env.send(&[claim_open_dev_ix(trader.pubkey(), global, mint, creator.pubkey(), l.env.fee_recipient, l.env.insurance)], &[&trader]).await.unwrap_err();
+    assert!([no_window, 6000 + launch::LaunchError::NothingToClaim as u32].contains(&custom_error(e)));
+    let after = l.env.ctx.banks_client.get_account(curve).await.unwrap().unwrap();
+    assert_eq!((after.data, after.lamports), (before.data, before.lamports));
+}
+
 // --- Opening window (opening batch, part 3) ------------------------------------
 
 fn deposit_open_ix(buyer: Pubkey, global: Pubkey, mint: Pubkey, lamports: u64) -> Instruction {
@@ -1425,6 +1502,7 @@ fn launch_err(e: launch::LaunchError) -> u32 {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn windowed_launch_takes_deposits_then_crosses() {
     let mut l = launch_with(300, 4_000, SOL).await.unwrap();
     let (curve, mint, global) = (l.curve, l.mint, l.global);
@@ -1499,6 +1577,7 @@ async fn windowed_launch_takes_deposits_then_crosses() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn first_buy_after_the_window_crosses_inline() {
     let mut l = launch_with(150, 4_000, 0).await.unwrap();
     let (curve, mint, global) = (l.curve, l.mint, l.global);
@@ -1520,6 +1599,7 @@ async fn first_buy_after_the_window_crosses_inline() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn cross_stops_at_the_cap_and_keeps_the_rest_for_refunds() {
     let mut l = launch_with(150, 1_000, 0).await.unwrap(); // 10% cap: 80M tokens, about 2.4 SOL
     let (curve, mint, global) = (l.curve, l.mint, l.global);
@@ -1537,6 +1617,7 @@ async fn cross_stops_at_the_cap_and_keeps_the_rest_for_refunds() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn empty_window_crosses_to_an_open_curve() {
     let mut l = launch_with(150, 4_000, 0).await.unwrap();
     let (curve, global) = (l.curve, l.global);
@@ -1555,6 +1636,7 @@ async fn empty_window_crosses_to_an_open_curve() {
 /// The whole opening batch: dev buy and three depositors, a 10% cap so the batch is cut back,
 /// claims pushed by a keeper (the first one crosses), each paid pro rata, nothing paid twice.
 #[tokio::test]
+#[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn opening_batch_lifecycle_pays_every_depositor_pro_rata() {
     let mut l = launch_with(150, 1_000, SOL).await.unwrap();
     let (curve, mint, global) = (l.curve, l.mint, l.global);
@@ -1638,6 +1720,7 @@ async fn opening_batch_lifecycle_pays_every_depositor_pro_rata() {
 /// F-L2: the creator can't deposit into their own opening batch, so the dev buy is the only
 /// way in for the creator's wallet and stays under the 5% cap and the 7-day lock.
 #[tokio::test]
+#[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn creator_cannot_deposit_into_own_opening_batch() {
     let mut l = launch_with(150, 4_000, SOL / 2).await.unwrap();
     let (curve, mint, global) = (l.curve, l.mint, l.global);
@@ -1662,6 +1745,7 @@ async fn creator_cannot_deposit_into_own_opening_batch() {
 /// with a 1.06x limit fills only up to that average price, and one with a 1.015x limit,
 /// below what the deposits above it already pay, fills nothing and gets all its SOL back.
 #[tokio::test]
+#[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn limit_prices_fill_from_the_top_and_hold_the_average_under_the_limit() {
     let mut l = launch_with(150, 4_000, SOL).await.unwrap();
     let (curve, mint, global) = (l.curve, l.mint, l.global);
@@ -1755,6 +1839,7 @@ async fn curve_without_window_refuses_deposits() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn opening_window_arguments_are_checked() {
     use launch::LaunchError as E;
     for (window, cap, dev, want) in [
@@ -2685,6 +2770,7 @@ async fn n2_young_curve_anchors_at_the_launch_price() {
 /// launch price (a big batch would put the first TWAP above the band and refuse opens) and
 /// not a spot pumped by a buy bundled with the create.
 #[tokio::test]
+#[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn market_waits_for_the_cross_and_anchors_at_the_post_cross_spot() {
     let mut l = launch_with(150, 4_000, 0).await.unwrap();
     let trader = l.trader.insecure_clone();

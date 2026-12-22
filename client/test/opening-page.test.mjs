@@ -5,7 +5,8 @@ import {
   CURVE_SUPPLY, ONE_TOKEN, OPENING_CROSSED, OPENING_LIMIT_STEPS, OPENING_NONE, OPENING_NO_LIMIT_STEP, OPENING_WINDOW, claimAmounts, claimAmountsAt, crossMarginal,
   openingCapTokens, quoteCross, quoteCrossSteps, stepTotals,
 } from "../dist/openingquote.js";
-import { DEFAULT_WINDOW_SLOTS, LAUNCH_CAP_BPS, LIMIT_OPTIONS, WINDOW_OPTIONS, countdown, limitText, multipleText, openingPanel, priceText, solText, tokenText } from "../dist/openingview.js";
+import { readFileSync } from "node:fs";
+import { DEFAULT_WINDOW_SLOTS, LAUNCH_CAP_BPS, LIMIT_OPTIONS, WINDOW_OPTIONS, countdown, launchWindow, limitText, multipleText, openingPanel, openingWindows, priceText, solText, tokenText } from "../dist/openingview.js";
 
 const SOL = 1_000_000_000n;
 const curve = (over = {}) => ({
@@ -121,4 +122,36 @@ test("after a cross with limits, the wallet's share follows its step", () => {
   assert.equal(at(OPENING_NO_LIMIT_STEP).refund, 0n);
   assert.ok(at(3).tokens > 0n && at(3).refund > 0n, "the marginal step fills in part");
   assert.deepEqual([at(0).tokens, at(0).refund], [0n, SOL], "1.015x gets its SOL back");
+});
+
+// ---- opening windows are devnet-only ----
+const read = (f) => readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
+
+test("windows are offered on devnet and local only; on mainnet the form sends no window", () => {
+  assert.deepEqual(["devnet", "local", "mainnet", "mainnet-beta", ""].map(openingWindows), [true, true, false, false, false]);
+  assert.deepEqual(launchWindow("devnet", 750), { windowSlots: 750, capBps: LAUNCH_CAP_BPS });
+  assert.deepEqual(launchWindow("local", 0), { windowSlots: DEFAULT_WINDOW_SLOTS, capBps: LAUNCH_CAP_BPS });
+  assert.deepEqual(launchWindow("mainnet", 750), { windowSlots: 0, capBps: 0 });
+});
+
+test("the page's markup shows no opening text until it is switched on", () => {
+  const html = read("app/index.html");
+  // What a mainnet visitor gets: every element marked data-opening, and the batch card, start hidden and stay so.
+  const visible = html
+    .replace(/<(span|label|select)\b[^>]*\bdata-opening\b[^>]*\bhidden\b[^>]*>[\s\S]*?<\/\1>/g, "")
+    .replace(/<div data-launch class="card" id="openCard" hidden>[\s\S]*?id="oMarket"[\s\S]*?<\/div>/, "")
+    .replace(/<style>[\s\S]*?<\/style>/g, "").replace(/<!--[\s\S]*?-->/g, "");
+  assert.doesNotMatch(visible, /opening (batch|window)|everyone who deposits|joins the opening/i);
+  assert.match(html, /\[data-opening\]\[hidden\]\{display:none!important\}/, "the page CSS sets display on labels");
+  assert.match(visible, /Dev buy \(SOL, locked 7 days\)/, "the mainnet label is the one from before");
+  assert.equal(html.match(/<[^>]*\sdata-opening\s[^>]*>/g).length, 3, "the label's extra words, the window label and its select");
+});
+
+test("the page wires the network gate into the form, the card and the list", () => {
+  const main = read("app/main.ts");
+  assert.match(main, /const OPENING = openingWindows\(NETWORK\);/);
+  assert.match(main, /launchWindow\(NETWORK, /);
+  assert.match(main, /\[data-opening\]/);
+  assert.match(main, /const inWindow = \(c: any\) => OPENING && /);
+  assert.match(main, /OPENING && c && !c\.migrated \? openingPanel\(/);
 });

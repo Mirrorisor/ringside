@@ -221,3 +221,9 @@ test("claims go a few to a transaction and a failed one splits down to the bad c
   assert.deepEqual(failed.map((x) => x.n), [groups[0][3].n]);
   assert.equal(sent.length, 5);
 });
+
+test("with no windowed curve the keeper has nothing to send", () => {
+  const curve = (n, extra = {}) => ({ key: addr(n), mint: addr(n), creator: addr(2), openingStatus: OPENING_NONE, windowEndSlot: 0n, devDepositLamports: 0n, complete: false, ...extra });
+  const short = decodeOpening(addr(3), curveBytes({ status: OPENING_NONE }).subarray(0, 1219));
+  assert.deepEqual(openingWork([curve(11), curve(12, { complete: true }), short], [], 1_000_000n), { cross: [], claims: [], devClaims: [] });
+});

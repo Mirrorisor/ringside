@@ -28,7 +28,9 @@ This code is public and **unaudited**. Treat it as a reference for review, not s
 
 ## How a launch opens
 
-A token can open with an **opening batch** instead of a first-come race on the curve:
+A token can open with an **opening batch** instead of a first-come race on the curve.
+
+**Opening windows are devnet-only for now**, until an outside audit. A launch program built without the `devnet` feature refuses `create_token` with a window, and the app offers none on mainnet: there every launch opens at once.
 
 1. **Window.** The creator picks a window when launching: 150, 300 or 750 slots (about 1, 2 or 5 minutes; the app's default is 2 minutes). The program also allows no window, which is the old instant opening. During the window nobody can buy or sell on the curve. Anyone can deposit SOL (`deposit_open`, at least 0.01 SOL on mainnet), and the creator's dev buy is a deposit too, at the same price as everyone.
 2. **Cross.** Once the window has ended, anyone can cross the batch (`cross_open`; the keeper does it, and the first claim does it if nobody has). The whole batch is one buy on the curve at one price, with the normal fees. Its fill is capped at 40% of the curve supply (the program accepts a cap of 10% to 40%), so the batch alone can't sell the curve out. When the cap binds, the SOL it didn't spend goes back to the depositors pro rata. With the 40% cap the batch's average price, fees included, is at most about 1.44 times the launch price.
@@ -57,7 +59,8 @@ What this protects against, and what it doesn't, is in [docs/token-safety.md](do
 
 ```sh
 cargo test -p ringside_perps -p ringside_launch     # unit tests, incl. Pyth parsing on live account bytes and pool TWAP
-(cd tests && cargo test)                           # end-to-end perps flow
+(cd tests && cargo test)                           # end-to-end perps flow (launch built as for mainnet)
+(cd tests && cargo test --test flow --features opening-tests)   # the same, with opening windows
 (cd tests-graduation && cargo test)                # migrate into real Raydium CPMM, graduate_market, pool dump vs band
 (cd client && npm i && npm test)                   # relayer policy, server and address tests (16)
 python3 sim/replay.py sim/data/launch-data.json    # risk replay on real launch data, ~10 s
@@ -83,7 +86,7 @@ The fetcher is tested against hand-written fixtures of GeckoTerminal's documente
 ## Devnet
 
 - `bash scripts/devnet.sh` — first-time setup: toolchain, wallet, build, deploy, smoke test.
-- `bash scripts/upgrade.sh` — rebuilds with the devnet feature, **refuses to deploy if any function overflows the 4 KB SBF stack frame**, upgrades only programs that changed, restarts the keeper and relayer, and runs the graduation and Pyth test.
+- `bash scripts/upgrade.sh` — rebuilds with the devnet feature, **refuses to deploy if any function overflows the 4 KB SBF stack frame**, upgrades only programs that changed, restarts the keeper and relayer, and runs the graduation and Pyth test. It upgrades the launch program, resizes every curve, and only then upgrades perps. Do not deploy a zk build from this tree before the curves are resized (`zk-upgrade.sh` and `devnet.sh` check).
 - `bash scripts/services.sh` / `scripts/app.sh` — keeper and relayer, then the web app on :5173. `services.sh start|stop|status indexer|social|sponsor` manages the backend services (see Services).
 - On Windows, run these in WSL (Ubuntu) from a copy in the Linux home; the `.bat` launchers in Documents do that.
 

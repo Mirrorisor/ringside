@@ -58,6 +58,7 @@ th,td{padding:8px 6px;border-bottom:1px solid var(--line)}.n{text-align:right;wh
 .note{font-size:12px;color:var(--soft);margin-top:10px}
 .stack{display:grid;gap:16px;align-content:start}
 main[hidden],#social[hidden]{display:none}
+[data-opening][hidden]{display:none!important}
 .tabs{display:flex;gap:6px;padding:8px max(3vw,16px);background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
 .tabs button{flex:1;position:relative;min-height:44px}.tabs button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 .badge{position:absolute;top:2px;right:4px;background:var(--rope);color:#fff;border-radius:99px;font-size:11px;padding:0 6px;line-height:18px}
@@ -404,8 +405,8 @@ html.paper-only{color-scheme:dark;--bg:#0b0d10;--panel:#12161b;--ink:#eef1f4;--s
         <label for="lSym">Ticker</label><input id="lSym" maxlength="10" required>
         <label for="lDesc">Description (optional)</label><textarea id="lDesc" maxlength="500" rows="2"></textarea>
         <label for="lImg">Image (PNG, JPEG, GIF or WebP, up to 1 MB)</label><input id="lImg" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
-        <label for="lDev">Dev buy (SOL, joins the opening batch, tokens locked 7 days)</label><input id="lDev" class="num" inputmode="decimal" value="0.05">
-        <label for="lWin">Opening window: everyone who deposits pays one price</label><select id="lWin"><option value="150">1 minute</option><option value="300" selected>2 minutes</option><option value="750">5 minutes</option></select>
+        <label for="lDev">Dev buy (SOL, <span data-opening hidden>joins the opening batch, tokens </span>locked 7 days)</label><input id="lDev" class="num" inputmode="decimal" value="0.05">
+        <label for="lWin" data-opening hidden>Opening window: everyone who deposits pays one price</label><select id="lWin" data-opening hidden><option value="150">1 minute</option><option value="300" selected>2 minutes</option><option value="750">5 minutes</option></select>
         <button class="primary" style="width:100%;margin-top:12px"><span data-perps>Launch with perps</span><span data-perps-off>Launch</span></button>
       </form>
     </div>

@@ -97,11 +97,17 @@ pub fn opening_limit_bps(step: u8) -> u64 {
     BPS + OPENING_LIMIT_STEP_BPS * (step as u64 + 1)
 }
 
+/// Opening windows are devnet-only until the outside audit: a build without
+/// `devnet` refuses `window_slots != 0`. `opening-tests` opens them for the native
+/// program tests, which run on mainnet constants.
+pub const OPENING_ENABLED: bool = cfg!(any(feature = "devnet", feature = "opening-tests"));
+#[cfg(all(target_os = "solana", feature = "opening-tests", not(feature = "devnet")))]
+compile_error!("opening-tests is for native tests: a deployed build without devnet must refuse opening windows");
+
 /// Checks `CreateTokenArgs.window_slots` and `cap_bps`. A window must be one of
-/// the choices, with a cap inside the bounds. `window_slots = 0` (no window, cap
-/// 0) is accepted for now so the existing flows keep working until the cross
-/// lands (PR 4); the decided design turns the window on for every launch, and
-/// that option goes once the program tests move to windowed launches (PR 7).
+/// the choices, with a cap inside the bounds; `window_slots = 0` (cap 0) is a
+/// launch without a window. Whether this build allows windows at all is
+/// `OPENING_ENABLED`, checked by `create_token`.
 pub fn check_opening_args(window_slots: u64, cap_bps: u16) -> Result<()> {
     if window_slots == 0 {
         require!(cap_bps == 0, LaunchError::BadOpeningCap);
@@ -306,6 +312,7 @@ pub mod ringside_launch {
         require!(!global.paused, LaunchError::Paused);
         require!(args.name.len() <= 32 && args.symbol.len() <= 10 && args.uri.len() <= 200, LaunchError::MetadataTooLong);
         check_opening_args(args.window_slots, args.cap_bps)?;
+        require!(args.window_slots == 0 || OPENING_ENABLED, LaunchError::OpeningNotEnabled);
 
         // Launch fee to the protocol.
         system_program::transfer(
@@ -2260,6 +2267,8 @@ pub enum LaunchError {
     OpeningLimitChanged,
     #[msg("The creator can't deposit into their own opening batch: the dev buy is the creator's deposit")]
     CreatorCannotDeposit,
+    #[msg("Opening windows are not enabled in this build: launch with window_slots = 0")]
+    OpeningNotEnabled,
 }
 
 #[cfg(test)]
@@ -2337,6 +2346,7 @@ mod tests {
     fn print_curve_fixture() {
         use anchor_lang::AccountSerialize;
         let mut c = fresh_curve();
+        c.virtual_sol = 30_000_000_000; // the committed bytes are the same in every build
         c.mint = Pubkey::new_from_array([1; 32]);
         c.name = "Name".into();
         c.symbol = "SYM".into();

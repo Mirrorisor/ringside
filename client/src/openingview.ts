@@ -19,6 +19,11 @@ export const WINDOW_OPTIONS = [
 export const DEFAULT_WINDOW_SLOTS = 300;
 /** The cap the launch page sets: 40% of the curve supply, the cap decided on 11 Dec 2026. */
 export const LAUNCH_CAP_BPS = 4_000;
+/** Opening windows are devnet-only until the outside audit: a mainnet build of the launch program refuses one. */
+export const openingWindows = (network: string): boolean => network === "devnet" || network === "local";
+/** The window arguments the launch form sends with `create_token` (`picked` 0 means the default). */
+export const launchWindow = (network: string, picked: number): { windowSlots: number; capBps: number } =>
+  openingWindows(network) ? { windowSlots: picked || DEFAULT_WINDOW_SLOTS, capBps: LAUNCH_CAP_BPS } : { windowSlots: 0, capBps: 0 };
 /** Smallest deposit the program takes (`MIN_OPENING_DEPOSIT_LAMPORTS`), mainnet and devnet builds. */
 export const MIN_DEPOSIT_LAMPORTS = { mainnet: 10_000_000n, devnet: 1_000_000n } as const;
 

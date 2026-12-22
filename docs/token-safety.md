@@ -69,6 +69,8 @@ Live check, 3 Dec 2026: of the top PumpSwap pools by 24 h volume on GeckoTermina
 
 ## The opening batch on Ringside launches
 
+**Opening windows are devnet-only for now**, until an outside audit: the mainnet build of the launch program refuses them, so nothing in this section applies to a mainnet launch.
+
 Ringside's own launches can open with a deposit window instead of a race (how it works: README, "How a launch opens"). This section says what that changes for the risks in the table at the top.
 
 What the window protects against:
