@@ -1,0 +1,17 @@
+{
+  "madeBy": "recorded from repository history (circuits and keys last changed together); not checked against a zkey",
+  "circuits": {
+    "open": {
+      "r1cs": "ad3a2eeae9db0f9466075cd7af9941363f68bd7e5050152c75fe10bcd2c07afb",
+      "vkey": "806ae969a08b36925488468496622ec02edd6caf5c0385519d260f08498aff4d"
+    },
+    "refresh": {
+      "r1cs": "3f0a01222c230e5904e6e0e247ffbbbb9e96b6815d4de023bf40a61ac1f16c3a",
+      "vkey": "8a6caafe313c499693b67fa1d7381c3193220d5ae9812ddcedd1a503bf0896c0"
+    },
+    "settle": {
+      "r1cs": "aab93a21244ad4c3b2d81bdb20edbafbddd2c50285aa1ef4034c1c008cb40b16",
+      "vkey": "bce3e1b92e69376434adaa0138363ef0e377062846d6a93c46bb269c194f014d"
+    }
+  }
+}

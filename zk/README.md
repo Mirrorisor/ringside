@@ -66,7 +66,7 @@ a band edge of 0 for a very small mark.
 
 ### Post-quantum limits (CIR-6)
 
-Groth16 proofs on BN254 (this branch) rest on elliptic-curve pairings. A large quantum computer running Shor's
+Groth16 proofs on BLS12-381 rest on elliptic-curve pairings. A large quantum computer running Shor's
 algorithm could recover the setup secrets from the public proving and verifying keys and forge proofs, so the proofs
 are not post-quantum sound. Groth16 is zero-knowledge, so recorded proofs do not reveal the hidden side and size, even
 later. Commitment hiding rests on Poseidon and `posSecret`, which Shor's algorithm does not affect.
@@ -83,8 +83,8 @@ The proving and verifying keys in this repository come from a **single-contribut
 "DEV single contributor"). Whoever ran it could have kept the toxic waste and forge proofs. The verifying keys
 (`spec/vkeys/`, `programs/ringside_zk_perps/src/vk.rs`) and fixture proofs (`tests/fixtures/zk/`) are committed;
 the `.zkey` and `.ptau` files are generated and gitignored. Before any mainnet deployment, run a public
-multi-party ceremony (a public phase 1 plus independent phase-2 contributors per circuit) and regenerate
-`vk.rs` and the fixtures. The program's `set_mark` only works in `devnet` builds (an Authority-priced test market).
+multi-party ceremony as specified in [`docs/zk-ceremony.md`](../docs/zk-ceremony.md) and regenerate `vk.rs` and
+the fixtures. The program's `set_mark` only works in `devnet` builds (an Authority-priced test market).
 
 ## Tests
 
@@ -93,7 +93,9 @@ cd zk && npm ci && npm test
 ```
 
 `npm test` compiles the circuits itself (circom2 wasm via a shim) and checks the spec, the committed fixtures
-and verifying keys. It does not need the dev zkeys, so a fresh checkout is enough.
+and verifying keys. It does not need the dev zkeys, so a fresh checkout is enough. It also rebuilds the circuits and
+compares them with `spec/build-hashes.json`, and runs `scripts/check-vk.mjs`, which ties each committed vkey to its
+circuit's hash. After an intended circuit change, `npm run setup:dev` updates the hashes and the keys together.
 
 ## The proof curve
 
@@ -137,7 +139,8 @@ Needed only when a circuit, the public-input layout, the test parameters or the 
 
 ```
 cd zk
-npm run setup:dev      # (dev keys: vk.rs gets VK_IS_DEV = true; `node scripts/export-vk.mjs --ceremony` writes false) compile circuits, local setup into zk/build/, write spec/vkeys/*, then
+npm run setup:dev      # DEV keys only (VK_IS_DEV = true): records the circuit hashes, local setup into zk/build/,
+                       # writes spec/vkeys/*, spec/dev-vkeys.json and spec/vkey-provenance.json, then
                        # scripts/export-vk.mjs rewrites programs/ringside_zk_perps/src/vk.rs
 npm run params         # only if the test parameters change: rewrites spec/test-params.json
                        # (needs the gitignored dev keypair target/deploy/ringside_zk_perps-keypair.json)
