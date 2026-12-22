@@ -425,6 +425,10 @@ export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: st
     }
   }
   const unique = (kind: "buy" | "sell", w: string) => counts.get(`${kind === "buy" ? "pay" : "sell"}|${w}`) === 1;
+  // A curve's balance change is one sell's payout only when no other launch instruction here lists that curve (another
+  // wallet's sell, a creator fee claim, or anything this decoder does not read).
+  const launchIxs = launchSites(tx, programId);
+  const alone = (curve: string) => launchIxs.filter((s) => Array.isArray(s.ix.accounts) && s.ix.accounts.includes(curve)).length === 1;
 
   const launches: Launch[] = [];
   const graduations: Graduation[] = [];
@@ -461,7 +465,7 @@ export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: st
         const sol = paid !== undefined ? lamportsToSol(paid) : lamportsToSol(ix.solIn);
         fills.push({ wallet: trader, mint, kind: "buy", tokens, sol: -sol, exact: paid !== undefined && got !== undefined });
       } else {
-        const received = one ? curveSellPayout(tx, trader, curve, [accountOf(site.ix, "sell", "fee_recipient"), accountOf(site.ix, "sell", "insurance_recipient")], enc) : undefined;
+        const received = one && alone(curve) ? curveSellPayout(tx, trader, curve, [accountOf(site.ix, "sell", "fee_recipient"), accountOf(site.ix, "sell", "insurance_recipient")], enc) : undefined;
         const ok = received !== undefined && received > 0 && BigInt(received) >= ix.minSolOut;
         const sol = ok ? lamportsToSol(received!) : lamportsToSol(ix.minSolOut);
         fills.push({ wallet: trader, mint, kind: "sell", tokens: -rawToTokens(ix.tokensIn), sol, exact: ok });

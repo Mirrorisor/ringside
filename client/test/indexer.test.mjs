@@ -1,6 +1,7 @@
 // Indexer: Helius webhook ingest, sqlite store, wallet stats, token flags, read API.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { normalizeTransaction as normTx, parseSwap, parseTransaction, parseNormalizedTransaction, needsSignerLookup, inferPumpLaunch, ringsideLaunchParser, RINGSIDE_LAUNCH_PROGRAM } from "../dist/indexer/helius.js";
 import { SqliteStore, WASH_MIN_FUNDING_LAMPORTS } from "../dist/indexer/store.js";
@@ -1065,6 +1066,49 @@ test("Ringside sell: proceeds come from the curve's payout; a tampered curve or 
   const muddy = structuredClone(part);
   muddy.instructions.push({ programId: SYSTEM, accounts: [BOB, "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj"], data: b58(Buffer.concat([Buffer.from([2, 0, 0, 0]), le64(5)])), innerInstructions: [] });
   assert.equal(parseTransaction(muddy).trades[0].exact, false);
+});
+
+// Another launch instruction on the same curve can move its lamports too: the curve's balance change is then not one sell's payout.
+const SELL_CURVE = "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj";
+const launchDisc = (name) => createHash("sha256").update(`global:${name}`).digest().subarray(0, 8);
+const addPayout = (tx, wallet, lamportsOut) => {
+  tx.accountData.find((x) => x.account === SELL_CURVE).nativeBalanceChange -= lamportsOut;
+  const row = tx.accountData.find((x) => x.account === wallet);
+  if (row) row.nativeBalanceChange += lamportsOut;
+  else tx.accountData.push({ account: wallet, nativeBalanceChange: lamportsOut, tokenBalanceChanges: [] });
+};
+
+test("Ringside sell: two wallets selling on one curve in one transaction are both inexact", () => {
+  const [part] = rsFixture("sell");
+  const tx = structuredClone(part);
+  const first = tx.instructions.find((i) => i.programId === RINGSIDE_LAUNCH_PROGRAM);
+  const second = structuredClone(first);
+  second.accounts = second.accounts.map((a) => (a === RS.sniper ? BOB : a));
+  tx.instructions.push(second);
+  addPayout(tx, BOB, 130_407_296);
+  const trades = parseTransaction(tx).trades;
+  assert.deepEqual(trades.map((t) => t.wallet).sort(), [RS.sniper, BOB].sort());
+  for (const t of trades) {
+    assert.equal(t.exact, false, t.wallet);
+    close(t.quoteAmount, lamports(129_103_223), "min_sol_out, not both payouts");
+  }
+});
+
+test("Ringside sell beside a creator fee claim on the same curve is inexact", () => {
+  const [part] = rsFixture("sell");
+  const claim = (curve) => ({ programId: RINGSIDE_LAUNCH_PROGRAM, accounts: [BOB, curve], data: b58(launchDisc("claim_creator_fees")), innerInstructions: [] });
+  const tx = structuredClone(part);
+  tx.instructions.push(claim(SELL_CURVE));
+  addPayout(tx, BOB, 40_000_000);
+  const [t] = parseTransaction(tx).trades;
+  assert.equal(t.exact, false);
+  close(t.quoteAmount, lamports(129_103_223), "min_sol_out, not the payout plus the claimed fees");
+  // A claim on another curve leaves the sell's attribution alone.
+  const other = structuredClone(part);
+  other.instructions.push(claim(BOB));
+  const [u] = parseTransaction(other).trades;
+  assert.equal(u.exact, true);
+  close(u.quoteAmount, lamports(130_407_296));
 });
 
 test("Ringside migrate: a graduation with the Raydium pool; no trades", () => {
