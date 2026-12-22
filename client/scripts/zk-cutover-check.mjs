@@ -1,10 +1,13 @@
 // Read-only preflight for upgrading a deployed ZK perps program (docs/zk-bls12381-cutover.md). The deploy scripts run it as their gate
 // (scripts/zk-gate.sh), and stop on a non-zero exit.
-//   node scripts/zk-cutover-check.mjs --rpc <url> --program <programId> [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new]
+//   node scripts/zk-cutover-check.mjs --rpc <url> --program <programId> [--so <path>] [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new]
 // Checks, and exits 1 if any fails (also when the RPC cannot be read):
 //   on chain: there is a program at the id; SIMD-0388 (BLS12-381 syscalls) is active; every ZkAccount is Done (counts per status).
 //   locally:  zk/spec/curve.json says bls12381; each zk/build/*_final.zkey gives the verifying key in zk/spec/vkeys; and
 //             programs/ringside_zk_perps/src/vk.rs is what scripts/export-vk.mjs writes from those keys.
+// The drain (every account Done) and the local key check are needed only when the proofs change. With --so (the build about to be deployed; the
+// deploy scripts pass it), both are skipped when every verifying key of vk.rs is in the deployed program's data account AND in that build. If a key
+// is missing from either, or either cannot be read, they are required.
 // --strand-accounts overrides ONLY the accounts that are not Done, and prints how many would be stranded. Every other check still applies.
 // --allow-new passes when the program is not deployed yet (a first deploy has nothing to drain).
 // It signs and sends nothing, takes no keypair, and prints only public account counts.
@@ -16,12 +19,14 @@ import { utils } from "@coral-xyz/anchor";
 import * as snarkjs from "snarkjs";
 import { zkProgram } from "../dist/zk/program.js";
 import { SIMD_0388_FEATURE, featureState, cutoverReadiness, STATUSES } from "../dist/zk/cutover.js";
+import { vkPieces, missingKeys } from "../dist/zk/vkbytes.js";
 
 const root = new URL("../../", import.meta.url);
 const p = (rel) => fileURLToPath(new URL(rel, root));
 
 const SWITCHES = ["skip-local", "strand-accounts", "allow-new"];
-const VALUES = ["rpc", "program", "idl"];
+const VALUES = ["rpc", "program", "idl", "so"];
+const LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
 function parse(argv) {
   const o = {};
   for (let i = 0; i < argv.length; i++) {
@@ -52,6 +57,39 @@ async function onChain(rpc, programId, idlPath) {
   return cutoverReadiness(feature, statuses);
 }
 
+/** The ELF of an upgradeable program, from its program data account. Throws when anything about it is not as expected. */
+async function deployedElf(conn, programId) {
+  const read = async (key, tag, min) => {
+    const a = await conn.getAccountInfo(key);
+    if (!a || a.owner.toBase58() !== LOADER || a.data.length < min || a.data.readUInt32LE(0) !== tag) throw new Error(`${key.toBase58()} is not the expected loader account`);
+    return a.data;
+  };
+  const program = await read(programId, 2, 36);
+  const data = await read(new PublicKey(program.subarray(4, 36)), 3, 45 + 64);
+  const elf = data.subarray(45); // tag, slot and upgrade authority come first
+  if (elf.subarray(0, 4).toString("latin1") !== "\x7fELF") throw new Error("the program data holds no ELF");
+  return elf;
+}
+
+/** Whether the deployed program and the new build both carry vk.rs's keys. Anything unclear is a no, with the reason. */
+async function sameKeys(rpc, programId, soPath) {
+  try {
+    if (!soPath) return { same: false, why: "no --so: the build to be deployed is not known" };
+    const pieces = vkPieces(readFileSync(p("programs/ringside_zk_perps/src/vk.rs"), "utf8"));
+    if (!pieces) return { same: false, why: "vk.rs could not be read as three verifying keys" };
+    const elfs = { "the deployed program": await deployedElf(new Connection(rpc, "confirmed"), programId), [soPath]: readFileSync(soPath) };
+    for (const [where, elf] of Object.entries(elfs)) {
+      const missing = missingKeys(elf, pieces);
+      if (missing.length) return { same: false, why: `${missing.length} of ${pieces.length} verifying-key blocks of vk.rs are not in ${where} (${missing[0]})` };
+    }
+    return { same: true };
+  } catch (e) {
+    return { same: false, why: `the keys could not be compared: ${redact(e)}` };
+  }
+}
+
+const redact = (e) => String(e?.message ?? e).replace(/api-key=[A-Za-z0-9-]+/g, "api-key=<redacted>");
+
 async function local() {
   const problems = [];
   const curve = JSON.parse(readFileSync(p("zk/spec/curve.json"), "utf8")).curve;
@@ -73,9 +111,9 @@ async function local() {
 /** The whole check. Returns the exit code; only a bad command line throws. `local` is injectable for tests. */
 export async function run(argv, { local: localCheck = local, log = console.log } = {}) {
   const o = parse(argv);
-  if (!o.rpc || !o.program) throw new Error("usage: --rpc <url> --program <programId> [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new]");
+  if (!o.rpc || !o.program) throw new Error("usage: --rpc <url> --program <programId> [--so <path>] [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new]");
   const programId = new PublicKey(o.program);
-  let r, localProblems;
+  let r, keys, localProblems;
   try {
     r = await onChain(o.rpc, programId, o.idl ?? p("target/idl/ringside_zk_perps.json"));
     if (r === null) {
@@ -84,16 +122,20 @@ export async function run(argv, { local: localCheck = local, log = console.log }
       return 1;
     }
     log("ZkAccounts by status: " + STATUSES.map((s) => `${s} ${r.counts[s]}`).join(", "));
-    localProblems = o["skip-local"] ? [] : await localCheck();
+    keys = await sameKeys(o.rpc, programId, o.so);
+    if (keys.same) log(`KEYS UNCHANGED: every verifying key of all three circuits in vk.rs is in the deployed program and in ${o.so}. The proof keys do not change, so no drain is needed.`);
+    else log(`Drain required: ${keys.why}.`);
+    localProblems = keys.same || o["skip-local"] ? [] : await localCheck();
   } catch (e) {
-    log(`NOT READY: the check could not complete: ${String(e?.message ?? e).replace(/api-key=[A-Za-z0-9-]+/g, "api-key=<redacted>")}`);
+    log(`NOT READY: the check could not complete: ${redact(e)}`);
     return 1;
   }
-  const override = o["strand-accounts"] && r.blocking > 0;
-  const problems = [...r.reasons.filter((x) => !(override && x === r.blockingReason)), ...localProblems];
+  const override = !keys.same && o["strand-accounts"] && r.blocking > 0;
+  const problems = [...r.reasons.filter((x) => !((keys.same || override) && x === r.blockingReason)), ...localProblems];
   for (const x of problems) log(`NOT READY: ${x}`);
   if (problems.length) return 1;
   if (override) log(`OVERRIDE (--strand-accounts): ${r.blocking} account(s) would be stranded by an upgrade that changes the proof system or keys. They could not be settled afterwards.`);
+  else if (keys.same) log("READY: SIMD-0388 is active and the proof keys do not change.");
   else log(`READY: SIMD-0388 is active and every account is Done${o["skip-local"] ? " (local keys not checked)" : ", and the local keys, vkeys and vk.rs agree"}.`);
   return 0;
 }

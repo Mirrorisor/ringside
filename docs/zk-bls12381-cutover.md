@@ -12,8 +12,17 @@ leave the old program as it is and deploy to a fresh program id (path B).
 
 **Every upgrade of a deployed ZK program goes through a gate.** `scripts/zk-upgrade.sh` (and `scripts/devnet.sh`, whose `anchor deploy`
 upgrades it too) runs `client/scripts/zk-cutover-check.mjs` against that program and stops if it fails or cannot read the chain. Do
-not run `solana program deploy` on a deployed program id by hand. `--strand-accounts` goes ahead although accounts are not `Done`,
-after printing how many would be stranded. It overrides nothing else.
+not run `solana program deploy` on a deployed program id by hand.
+
+The gate asks for a drain only when the proofs change. It reads the deployed program's data account and looks for the verifying keys of
+all three circuits, byte for byte as this checkout's `vk.rs` holds them, there and in the build about to be deployed. If all are in both,
+it prints `KEYS UNCHANGED`, needs no drain and no local `zk/build` keys, and passes. If any is missing, or anything cannot be read, it
+requires the drain. **Unchanged keys do not show that the rest of an upgrade is compatible:** a change to the account layout or to how
+the program builds a proof's public inputs can strand accounts too, and the gate does not see it. This switch changes the keys, so the
+drain applies.
+
+`--strand-accounts` goes ahead although a drain is required and accounts are not `Done`, after printing how many would be stranded. It
+overrides nothing else.
 
 ## Values used below
 
@@ -33,7 +42,8 @@ cd client && npm ci && npm run build
 node scripts/zk-cutover-check.mjs --rpc "$RPC" --program "$ID" --skip-local
 ```
 
-It signs nothing and takes no keypair. It prints the program's accounts by status and says READY only when:
+It signs nothing and takes no keypair. Run like this, without `--so`, it cannot know what will be deployed and always requires the
+drain (the deploy scripts pass `--so`). It prints the program's accounts by status and says READY only when:
 
 - there is a program at the id;
 - **SIMD-0388 is active on the cluster.** The verifier calls Solana's BLS12-381 syscalls. The same fact by hand:
@@ -185,6 +195,7 @@ Only before anyone opens a position on the new build: put `live-before-upgrade.s
 `target/deploy/ringside_zk_perps.so` first), and restore the previous page, keeper and social images. The check refuses once there are
 accounts that are not `Done`. If an upgrade ever went ahead with old accounts still waiting, redeploying the previous build before their
 windows end should let them settle again (not tested); that needs `--strand-accounts`, and it strands whatever was opened in between.
+A rollback between two builds with the same keys is not held back by the gate.
 
 ## Path B: a fresh program id
 

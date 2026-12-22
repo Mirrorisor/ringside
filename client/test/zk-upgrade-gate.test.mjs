@@ -1,10 +1,10 @@
 // The drain gate in front of every upgrade of a deployed ZK program (client/scripts/zk-cutover-check.mjs, scripts/zk-gate.sh,
 // scripts/zk-upgrade.sh, scripts/devnet.sh), against a local fake RPC. Nothing here reaches a real cluster.
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +12,7 @@ import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import { BN } from "../dist/perps/anchor.js";
 import { zkProgram, lpWithdrawIx } from "../dist/zk/program.js";
 import { lpWithdrawable } from "../dist/zk/admin-guards.js";
+import { vkPieces } from "../dist/zk/vkbytes.js";
 import { run } from "../scripts/zk-cutover-check.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -36,8 +37,36 @@ async function zkAccount(status) {
 }
 
 const b64 = (data, owner) => ({ data: [Buffer.from(data).toString("base64"), "base64"], executable: false, lamports: 1, owner, rentEpoch: 0 });
-/** A fake cluster: `statuses` of the program's accounts; `fail` names a method that errors. */
-async function fakeRpc({ statuses = [], fail = null, deployed = true, feature = true } = {}) {
+// ---- built programs: an SBPFv3 ELF header followed by the constants of this checkout's vk.rs, read here independently of the check ----
+const vkRs = readFileSync(join(root, "programs/ringside_zk_perps/src/vk.rs"), "utf8");
+const bytesOf = (list) => Buffer.from(list.split(",").map((x) => x.trim()).filter(Boolean).map((x) => Number(x.replace(/u8$/, ""))));
+/** Per circuit: the four points and the IC table as one block, as the compiler lays them out. */
+const KEYS = ["OPEN_VK", "REFRESH_VK", "SETTLE_VK"].map((c) => {
+  const body = vkRs.slice(vkRs.indexOf(`pub const ${c}`)).split("\n};")[0];
+  const points = ["alpha_g1", "beta_g2", "gamma_g2", "delta_g2"].map((f) => bytesOf(new RegExp(`${f}: \\[([^\\]]*)\\]`).exec(body)[1]));
+  const ic = Buffer.concat([...body.slice(body.indexOf("ic: &[") + 6).matchAll(/\[([^\[\]]+)\]/g)].map((m) => bytesOf(m[1])));
+  return [...points, ic];
+});
+const elfHeader = () => { const e = Buffer.alloc(64); e.write("\x7fELF", "latin1"); e.writeUInt32LE(3, 48); return e; };
+/** `change` is [circuit, piece]: that constant differs by one byte. */
+function program(change) {
+  const keys = KEYS.map((k) => k.map((b) => Buffer.from(b)));
+  if (change) keys[change[0]][change[1]][5] ^= 1;
+  return Buffer.concat([elfHeader(), ...keys.flat().flatMap((b) => [b, Buffer.alloc(7)])]);
+}
+const scratch = [];
+const tmp = (prefix) => { const d = mkdtempSync(join(tmpdir(), prefix)); scratch.push(d); return d; };
+after(() => scratch.forEach((d) => rmSync(d, { recursive: true, force: true })));
+const soFile = (bytes) => { const f = join(tmp("so-"), "p.so"); writeFileSync(f, bytes); return f; };
+
+const LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
+const PROGRAM_DATA = Keypair.generate().publicKey;
+const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
+const programAccount = () => Buffer.concat([u32(2), PROGRAM_DATA.toBuffer()]);
+const dataAccount = (elf) => Buffer.concat([u32(3), Buffer.alloc(8), Buffer.from([1]), Buffer.alloc(32), elf]);
+
+/** A fake cluster: `statuses` of the program's accounts; `fail` names a method that errors; `elf` is the deployed program. */
+async function fakeRpc({ statuses = [], fail = null, deployed = true, feature = true, elf = Buffer.concat([elfHeader(), Buffer.alloc(100)]), data = dataAccount(elf), dataOwner = LOADER } = {}) {
   const rows = await Promise.all(statuses.map(async (s) => ({ pubkey: Keypair.generate().publicKey.toBase58(), account: b64(await zkAccount(s), PROGRAM.toBase58()) })));
   const server = createServer((req, res) => {
     let body = "";
@@ -51,8 +80,12 @@ async function fakeRpc({ statuses = [], fail = null, deployed = true, feature = 
       if (method === "getAccountInfo") {
         const isProgram = params[0] === PROGRAM.toBase58();
         const slot = new Uint8Array(9); slot[0] = 1; slot[1] = 5;
+        if (params[0] === PROGRAM_DATA.toBase58()) {
+          if (fail === "programData") return reply({ error: { code: -32000, message: "program data failed" } });
+          return reply({ result: { context: { slot: 1 }, value: data && b64(data, dataOwner) } });
+        }
         const value = isProgram
-          ? (deployed ? { ...b64(new Uint8Array(36), "BPFLoaderUpgradeab1e11111111111111111111111"), executable: true } : null)
+          ? (deployed ? { ...b64(programAccount(), LOADER), executable: true } : null)
           : (feature ? b64(slot, "Feature111111111111111111111111111111111111") : null);
         return reply({ result: { context: { slot: 1 }, value } });
       }
@@ -112,6 +145,67 @@ test("gate: no program at the id is a refusal, unless a first deploy is allowed"
   assert.equal((await check({ statuses: ["open"] }, ["--allow-new"])).code, 1, "an existing program is still checked");
 });
 
+// ---- the drain is only asked for when the proof keys change ----
+const notNeeded = async () => { throw new Error("local keys were asked for"); };
+
+test("unchanged keys: no drain, and no local zkeys needed", async () => {
+  const so = soFile(program());
+  const r = await check({ statuses: ["open", "closed"], elf: program() }, ["--so", so], notNeeded);
+  assert.equal(r.code, 0, r.text);
+  assert.match(r.text, /KEYS UNCHANGED/);
+  assert.match(r.text, /open|Open 1/);
+  assert.doesNotMatch(r.text, /OVERRIDE/);
+  assert.equal((await check({ statuses: ["open"], elf: program(), feature: false }, ["--so", so], notNeeded)).code, 1, "SIMD-0388 still counts");
+});
+
+test("one changed key, in the deployed program or in the new build, requires the drain", async () => {
+  for (const circuit of [0, 1, 2]) {
+    for (const piece of [3, 4]) { // delta and the IC table differ per circuit
+      for (const [deployed, built] of [[program([circuit, piece]), program()], [program(), program([circuit, piece])]]) {
+        const r = await check({ statuses: ["open"], elf: deployed }, ["--so", soFile(built)]);
+        assert.equal(r.code, 1, `${circuit} ${piece}: ${r.text}`);
+        assert.match(r.text, /Drain required/);
+        assert.match(r.text, /NOT READY: 1 account/);
+      }
+    }
+  }
+});
+
+test("anything unclear about the deployed program or the new build requires the drain", async () => {
+  const same = program(), so = soFile(same);
+  const cases = [
+    ["program data read fails", { fail: "programData" }],
+    ["no program data", { data: null }],
+    ["truncated", { data: dataAccount(same.subarray(0, same.length - 200)) }],
+    ["header only", { data: dataAccount(same).subarray(0, 30) }],
+    ["not a program data account", { data: Buffer.concat([u32(1), dataAccount(same).subarray(4)]) }],
+    ["another owner", { dataOwner: "11111111111111111111111111111111" }],
+    ["not an ELF", { elf: Buffer.concat([Buffer.from("junk"), same.subarray(4)]) }],
+  ];
+  for (const [why, opts] of cases) {
+    const r = await check({ statuses: ["open"], elf: same, ...opts }, ["--so", so]);
+    assert.equal(r.code, 1, `${why}: ${r.text}`);
+    assert.match(r.text, /Drain required/, why);
+  }
+  for (const flags of [[], ["--so", "/nowhere.so"]]) assert.equal((await check({ statuses: ["open"], elf: same }, flags)).code, 1, `${flags}`);
+  assert.equal((await check({ statuses: ["done"], fail: "programData" }, ["--so", so])).code, 0, "a drained program passes as before");
+});
+
+test("vk.rs that cannot be read as three keys never counts as unchanged", () => {
+  assert.equal(vkPieces(vkRs).length, 15);
+  for (const bad of ["", vkRs.replace("pub const SETTLE_VK", "pub const OTHER_VK"), vkRs.replace("alpha_g1: [", "alpha_g1: [999u8, "), vkRs.replace("ic: &[", "ic: OTHER[")]) assert.equal(vkPieces(bad), null);
+});
+
+test("zk-upgrade.sh: with unchanged keys it deploys over undrained accounts, on a machine without zk/build", { timeout: 300_000 }, async () => {
+  const box = sandbox(), rpc = await fakeRpc({ statuses: ["open"], elf: program() });
+  writeFileSync(join(box.dir, "target/deploy/ringside_zk_perps.so"), program());
+  const r = await sh(upgradeArgs(rpc.url), { cwd: box.dir, env: box.env });
+  await rpc.close();
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /KEYS UNCHANGED/);
+  assert.match(box.calls(), /program deploy/);
+});
+
 // ---- the scripts that deploy ----
 const sh = (args, opts) => new Promise((resolve) => {
   const p = spawn("bash", args, opts);
@@ -124,7 +218,7 @@ const stub = (bin, name, body) => { writeFileSync(join(bin, name), `#!/bin/sh\n$
 
 /** A copy of the deploy scripts with a fake `solana` that records its calls. `nodeExit` also stubs node and npm. */
 function sandbox({ nodeExit } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "gate-")), bin = join(dir, "bin"), log = join(dir, "calls.log");
+  const dir = tmp("gate-"), bin = join(dir, "bin"), log = join(dir, "calls.log");
   for (const d of ["bin", "scripts", "target/deploy"]) mkdirSync(join(dir, d), { recursive: true });
   for (const f of ["zk-upgrade.sh", "zk-gate.sh", "sbf-common.sh", "devnet.sh"]) if (existsSync(join(root, "scripts", f))) copyFileSync(join(root, "scripts", f), join(dir, "scripts", f));
   const elf = Buffer.alloc(64); elf.write("\x7fELF", "latin1"); elf.writeUInt32LE(3, 48);
@@ -164,7 +258,7 @@ test("zk-upgrade.sh: deploys only after the check passes, on the same program an
   const r = await sh(upgradeArgs("http://rpc.test"), { cwd: box.dir, env: box.env });
   assert.equal(r.status, 0, r.out);
   const [gate, deploy] = box.calls().trim().split("\n");
-  assert.match(gate, new RegExp(`zk-cutover-check\\.mjs --rpc http://rpc\\.test --program ${PROGRAM.toBase58()}$`), "no bypass flag unless asked");
+  assert.match(gate, new RegExp(`zk-cutover-check\\.mjs --rpc http://rpc\\.test --program ${PROGRAM.toBase58()} --so \\S+/target/deploy/ringside_zk_perps\\.so$`), "no bypass flag unless asked");
   assert.equal(deploy, `solana program deploy target/deploy/ringside_zk_perps.so --program-id ${PROGRAM.toBase58()} --keypair /nowhere/wallet.json --url http://rpc.test`);
 
   const over = sandbox({ nodeExit: 0 });
@@ -193,7 +287,7 @@ test("devnet.sh: anchor deploy (which upgrades a deployed ZK program) runs only 
     const r = await sh(["scripts/devnet.sh", ...args], { cwd: box.dir, env: box.env });
     assert.equal(r.status === 0, deploys, r.out);
     assert.equal(/anchor deploy/.test(box.calls()), deploys, box.calls());
-    assert.match(box.calls(), new RegExp(`zk-cutover-check\\.mjs --rpc https://api\\.devnet\\.solana\\.com --program ${PROGRAM.toBase58()} --allow-new${args.length ? " --strand-accounts" : ""}$`, "m"));
+    assert.match(box.calls(), new RegExp(`zk-cutover-check\\.mjs --rpc https://api\\.devnet\\.solana\\.com --program ${PROGRAM.toBase58()} --so \\S+/target/deploy/ringside_zk_perps\\.so --allow-new${args.length ? " --strand-accounts" : ""}$`, "m"));
   }
 });
 

@@ -2,6 +2,7 @@
 # Upgrades an already deployed ringside_zk_perps program with target/deploy/ringside_zk_perps.so.
 #   bash scripts/zk-upgrade.sh --program <program id> --keypair <upgrade authority keypair> [--url <rpc url>] [--strand-accounts]
 # Order: the .so must be SBPFv3; the drain check must pass against that program on that cluster; then `solana program deploy`.
+# The check asks for a drain only when the verifying keys change (or it cannot tell); otherwise it says so and passes.
 # --strand-accounts goes ahead although accounts are not Done, after printing how many would be stranded. It overrides nothing else.
 # Build first (docs/zk-devnet.md step 2). This never does a first deploy.
 set -euo pipefail
@@ -28,5 +29,5 @@ cd "$(dirname "$0")/.."
 SO=target/deploy/ringside_zk_perps.so
 
 require_sbpfv3 "$SO"
-zk_drain_gate . "$URL" "$ID" $STRAND || { echo "Not deploying: the drain check did not pass." >&2; exit 1; }
+zk_drain_gate . "$URL" "$ID" --so "$PWD/$SO" $STRAND || { echo "Not deploying: the drain check did not pass." >&2; exit 1; }
 solana program deploy "$SO" --program-id "$ID" --keypair "$KEYPAIR" --url "$URL"

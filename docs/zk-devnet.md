@@ -103,7 +103,7 @@ solana program deploy target/deploy/ringside_zk_perps.so \
 solana program show "$ID" --url devnet
 ```
 
-`--keypair` is the devnet deploy wallet created above, never a mainnet key. **The command above is for the first deploy only.** To upgrade a deployed program (the deploy wallet is the upgrade authority), use the script, which refuses while any account could be stranded or the chain cannot be read (`docs/zk-bls12381-cutover.md`):
+`--keypair` is the devnet deploy wallet created above, never a mainnet key. **The command above is for the first deploy only.** To upgrade a deployed program (the deploy wallet is the upgrade authority), use the script. When the verifying keys change (or it cannot tell), it refuses while any account is not `Done` or the chain cannot be read; when they do not, it says so and goes ahead (`docs/zk-bls12381-cutover.md`):
 
 ```bash
 bash scripts/zk-upgrade.sh --program "$ID" --keypair ~/zk-devnet/deploy-wallet.json
