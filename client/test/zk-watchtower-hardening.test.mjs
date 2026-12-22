@@ -1249,22 +1249,22 @@ test("F4r1-L2: at most a few deletes wait on one upload; the rest are told to re
   }
 });
 
-// The wait used to include the queue. A delete now reads the chain for itself, so it waits for nobody else's upload at all.
+// The wait used to include the queue. The chain is now read before an upload queues, so a queued upload's delete waits for nobody else's.
 test("F4r1-L1: a queued owner's delete is not timed out by the queue: it is answered while the queue is still busy", async () => {
   const dir = tmp();
   try {
     const g = gated();
-    let calls = 0;
-    const d = deps({ store: new LadderDir(dir), load: async () => { if (calls++ === 0) { g.enter(); await g.gate; } return chainState(); }, config: { deleteHoldMs: 150 } });
+    const kp = Keypair.generate();
+    let reads = 0; // the first upload's position is the stranger's, so it reaches its proofs
+    const d = deps({ store: new LadderDir(dir), load: async () => chainState(reads++ === 0 ? { account: { owner: kp.publicKey } } : {}), verify: async () => { g.enter(); await g.gate; return true; }, config: { deleteHoldMs: 150 } });
     const s = await serve(d);
     try {
-      const kp = Keypair.generate();
-      const slow = s.post(upload(strangerLadder(kp), NOW - 5, kp)); // takes the queue's one slot, waiting on the chain
+      const slow = s.post(upload(strangerLadder(kp), NOW - 5, kp)); // takes the queue's one place, its proofs being checked
       await g.entered;
       const post = s.post(upload(ladder(), NOW - 5)); // the owner's, queued behind it
       await sleep(50);
       const del1 = httpDelete(s, NOW);
-      assert.equal(await settledWithin(del1, 500), true, "answered while the other upload is still on the chain");
+      assert.equal(await settledWithin(del1, 500), true, "answered while the other upload's proofs are still being checked");
       assert.equal((await del1).status, 204);
       assert.equal(new LadderDir(dir).tombstone(ACCOUNT)?.issued, NOW);
       g.release();

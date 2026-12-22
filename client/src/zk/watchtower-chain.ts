@@ -184,7 +184,9 @@ export function computeUnitPrice(setting: string | undefined): number {
 /** How long one send waits for confirmation (ms) before the next pass's read is left to say whether it landed. */
 export const CONFIRM_MS = 5_000;
 /** A transaction that was sent and not confirmed in time. It may still land. */
-export class Unconfirmed extends Error {}
+export class Unconfirmed extends Error {
+  constructor(message: string, readonly signature?: string) { super(message); }
+}
 
 const errorName = (program: { idl?: unknown }, err: unknown): string => {
   const code = /"Custom":\s*(\d+)/.exec(JSON.stringify(err))?.[1];
@@ -199,7 +201,7 @@ export async function confirmFor(conn: Pick<Connection, "getSignatureStatuses">,
     const status = (await conn.getSignatureStatuses([signature])).value[0];
     if (status?.err) throw new Error(`transaction failed: ${errorName(program, status.err)}`);
     if (status?.confirmationStatus === "confirmed" || status?.confirmationStatus === "finalized") return signature;
-    if (Date.now() >= end) throw new Unconfirmed("not confirmed in time");
+    if (Date.now() >= end) throw new Unconfirmed("not confirmed in time", signature);
     await new Promise((r) => setTimeout(r, Math.min(400, ms)));
   }
 }

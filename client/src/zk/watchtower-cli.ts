@@ -35,6 +35,7 @@ import { DEFAULT_MAX_STORED_BYTES, capsRefusal, saveApiState, trustedProxyFromEn
 import { ApiStateFile } from "./watchtower-state.js";
 import { authorityClash, computeUnitPrice, readWatched, refreshSender, uploadChain } from "./watchtower-chain.js";
 import { LiveProof } from "./watchtower-live.js";
+import { within } from "./within.js";
 import { DEFAULT_CONCURRENCY, operatorConditions, runWatchPass, type TraderNotice } from "./watchtower-service.js";
 import { LadderDir } from "./watchtower-store.js";
 import { DEFAULT_MAX_PER_KEY, KeyPool } from "./watchtower-keys.js";
@@ -152,14 +153,21 @@ async function main() {
           return read;
         },
         send,
+        landed: async (signature) => {
+          const s = (await conn.getSignatureStatuses([signature], { searchTransactionHistory: true })).value[0];
+          return !!s && !s.err;
+        },
       }, told);
       if (r.halted) log(`halted: ${r.halted}`);
-      if (r.refreshed || r.failed || r.dropped || r.restored || r.unconfirmed) log(`pass: ${r.covered} covered, ${r.refreshed} refreshed, ${r.failed} failed, ${r.unconfirmed} unconfirmed, ${r.dropped} set aside, ${r.restored} restored`);
+      if (r.unjudged) log(`program not read, nothing dropped or restored: ${r.unjudged}`);
+      if (r.refreshed || r.failed || r.dropped || r.restored || r.unconfirmed) log(`pass: ${r.covered} covered, ${r.refreshed} refreshed, ${r.failed} failed, ${r.unconfirmed} unconfirmed, ${r.dropped} dropped, ${r.restored} restored`);
       // The lowest balance across the keys raises the low-SOL alert: any key that runs dry stops its positions' refreshes.
-      const balances = await Promise.all(signers.map((k) => conn.getBalance(k.publicKey, "confirmed")));
-      const balance = BigInt(Math.min(...balances));
+      // A balance that cannot be read holds back no other alert.
+      const balance = await within(10_000, Promise.all(signers.map((k) => conn.getBalance(k.publicKey, "confirmed"))))
+        .then((balances) => BigInt(Math.min(...balances)), () => undefined);
       await monitor.update(operatorConditions(r, { balanceLamports: balance, backoff, covered: store.all().map((s) => s.ladder.account), nowMs: Date.now(), events }));
-      monitor.tickSucceeded();
+      // A halted pass refreshed nothing: /health says so.
+      if (!r.halted) monitor.tickSucceeded();
     } catch (e) {
       monitor.tickFailed(e instanceof Error ? e : new Error("error"));
       log(`pass error: ${firstLine(e)}`);

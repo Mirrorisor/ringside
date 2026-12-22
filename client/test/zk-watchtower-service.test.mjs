@@ -47,6 +47,8 @@ class FakeStore {
   put() { throw new Error("not used"); }
   delete(a) { return this.rows.delete(a.toBase58()); }
   setAside(a) { return this.rows.delete(a.toBase58()); }
+  asideAll() { return []; }
+  pruneAside() {}
   countByOwner() { return this.rows.size; }
   size() { return this.rows.size; }
   all() { return [...this.rows.values()]; }

@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -130,12 +130,12 @@ const gate = (c) => new live.LiveProof(c, PROGRAM, PROOF);
 test("H-1: the live marker matches, and a program upgrade is seen on the next check", async () => {
   const c = fakeChain(), g = gate(c);
   assert.equal((await g.check()).status, "match");
-  assert.equal(g.ok, true);
+  assert.equal(g.halted, false);
   await g.check();
   assert.equal(c.reads, 1, "the program data is not read whole again while its deploy slot stands");
   c.slot = 6; c.mark = marker(2, "1111111111111111");
   assert.equal((await g.check()).status, "mismatch");
-  assert.equal(g.ok, false);
+  assert.equal(g.halted, true);
 });
 
 test("H-1: an unreadable marker, another owner or another program data address is not a match", async () => {
@@ -147,16 +147,15 @@ test("H-1: an unreadable marker, another owner or another program data address i
     break_(c);
     const g = gate(c);
     assert.equal((await g.check()).status, "unreadable", name);
-    assert.equal(g.ok, false, name);
   }
 });
 
-const off = { ok: false, check: async () => ({ status: "mismatch" }) };
+const off = { halted: true, check: async () => ({ status: "mismatch" }) };
 
 test("H-1: while the program does not match, a pass sends nothing and deletes nothing, and a matched pass refreshes it", async () => {
   const { dir, store } = storedDir([ACCOUNT]);
   try {
-    const g = { ok: false, check: async () => ({ status: g.ok ? "match" : "mismatch" }) };
+    const g = { ok: false, get halted() { return !g.ok; }, check: async () => ({ status: g.ok ? "match" : "mismatch" }) };
     const w = passer(store, { live: g });
     w.state = (a) => healthy(a, { keysFingerprint: new Array(8).fill(9) });
     const r = await w.passes(8);
@@ -175,12 +174,12 @@ test("H-1: while the program does not match, a pass sends nothing and deletes no
 test("H-1: the marker is read again before a position is treated as outdated", async () => {
   const { dir, store } = storedDir([ACCOUNT]);
   try {
-    let forced = 0;
-    const g = { ok: true, check: async (force) => { if (force) { forced++; g.ok = false; } return { status: g.ok ? "match" : "mismatch" }; } };
+    let checks = 0; // matched at the start of each pass, not when it looks again
+    const g = { halted: false, check: async () => ({ status: ++checks % 2 ? "match" : "mismatch" }) };
     const w = passer(store, { live: g });
     w.state = (a) => healthy(a, { keysFingerprint: new Array(8).fill(9) });
     await w.passes(8);
-    assert.ok(forced >= 1);
+    assert.equal(checks, 16);
     assert.equal(store.size(), 1);
     assert.equal(store.asideAll().length, 0);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -189,10 +188,10 @@ test("H-1: the marker is read again before a position is treated as outdated", a
 test("H-1: while the program does not match, an upload is refused as retry, never as outdated", async () => {
   const d = deps({ live: off, load: async (a) => ({ ...healthy(a, { keysFingerprint: new Array(8).fill(9) }), slot: 1 }) });
   assert.deepEqual(await put(d, upload(ladder())), { ok: false, status: 503, error: "retry" });
-  let forced = 0;
-  const g = { ok: true, check: async (force) => { if (force) { forced++; g.ok = false; } return { status: "mismatch" }; } };
+  let checks = 0;
+  const g = { halted: false, check: async () => { checks++; return { status: "mismatch" }; } };
   assert.deepEqual(await put(deps({ live: g, load: d.chain.load }), upload(ladder())), { ok: false, status: 503, error: "retry" });
-  assert.equal(forced, 1);
+  assert.equal(checks, 1);
 });
 
 // ---- M-1: drops are confirmed, set aside and reversible ----------------------------------------------------------------------------------
@@ -304,7 +303,7 @@ test("M-1: a kept delete wins over a ladder file left behind by a crash", () => 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("M-1: set-aside copies are bounded in number, never pushed out early, and expire", () => {
+test("M-1: set-aside copies are bounded in number, the oldest going first, and expire", () => {
   const dir = tmp();
   try {
     const store = new storeMod.LadderDir(dir, { asideMax: 3, asideKeepSecs: 100 });
@@ -313,10 +312,10 @@ test("M-1: set-aside copies are bounded in number, never pushed out early, and e
       store.put(encodeLadder(ladder({ account: key(20 + i) })), NOW);
       done.push(store.setAside(key(20 + i), "gone", NOW + i));
     }
-    assert.deepEqual(done, [true, true, true, false, false]);
-    assert.equal(store.asideAll().length, 3);
-    assert.equal(store.size(), 2, "with no room the ladder stays where it is");
-    store.pruneAside(NOW + 101); // ages 101, 100 and 99
+    assert.deepEqual(done, [true, true, true, true, true]);
+    assert.deepEqual(store.asideAll().map((a) => a.at - NOW).sort(), [2, 3, 4]);
+    assert.equal(store.size(), 0);
+    store.pruneAside(NOW + 103); // ages 101, 100 and 99
     assert.equal(store.asideAll().length, 1);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -411,6 +410,7 @@ async function serve(d) {
   return {
     post: (u) => fetch(`${base}/v1/ladder`, { method: "POST", body: u.enc, headers: { "x-ringside-issued": String(u.issued), "x-ringside-signature": u.sig } }),
     del: (a, kp) => fetch(`${base}/v1/ladder/${a.toBase58()}`, { method: "DELETE", headers: { "x-ringside-issued": String(NOW), "x-ringside-owner": kp.publicKey.toBase58(), "x-ringside-signature": delSig(a, NOW, kp) } }),
+    get: (a, kp) => fetch(`${base}/v1/ladder/${a.toBase58()}`, { headers: { "x-ringside-issued": String(NOW), "x-ringside-signature": sign(ladderMod.logReadMessage({ cluster: "devnet", programId: PROGRAM, watchtower: WT, account: a }, NOW), kp) } }),
     close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }),
   };
 }
@@ -645,4 +645,435 @@ test("the service wires the live marker and the limits", () => {
   assert.match(cli, /new LiveProof\(conn, programId, proof\)/);
   assert.match(cli, /ZK_WATCHTOWER_PRIORITY_FEE/);
   assert.match(cli, /ZK_WATCHTOWER_CONCURRENCY/);
+});
+
+// ---- R3-H1: nothing about one ladder stops the pass ----------------------------------------------------------------------------------
+
+const full = () => { throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" }); };
+const DEAD = key(150), LIVE = key(151);
+const deadAndLive = (w, dead = { status: "Closed" }) => { w.state = (a) => (a.equals(DEAD) ? healthy(a, dead) : healthy(a)); };
+
+for (const [name, dead] of [["a finished position", { status: "Closed" }], ["a set-aside one", { paramsVersion: 9 }]]) {
+  test(`R3-H1: a full disk under ${name} does not stop a healthy position's refresh`, async () => {
+    class Full extends storeMod.LadderDir { setAside() { return full(); } delete() { return full(); } }
+    const dir = tmp();
+    try {
+      const store = new Full(dir);
+      for (const a of [DEAD, LIVE]) store.put(encodeLadder(ladder({ account: a })), NOW - 100);
+      const w = passer(store);
+      deadAndLive(w, dead);
+      let r;
+      for (let i = 0; i < 6; i++) { r = await w.pass(); w.slot += 100; }
+      assert.equal(w.sent.length, 6);
+      assert.ok(r.errors > 0);
+      assert.ok(service.operatorConditions(r, { backoff: w.deps.backoff, covered: [], nowMs: 0, events: new Map() }).some((c) => c.key === "pass-errors" && c.active));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+for (const [name, dead] of [["finished", { status: "Closed" }], ["set aside", { paramsVersion: 9 }]]) {
+  test(`R3-H1: a missing file under a position to be ${name} counts as already gone`, async () => {
+    const { dir, store } = storedDir([DEAD, LIVE]);
+    try {
+      rmSync(join(dir, `${DEAD.toBase58()}.rswl`));
+      const w = passer(store);
+      deadAndLive(w, dead);
+      await w.passes(5);
+      assert.equal(w.sent.length, 5);
+      assert.equal(store.size(), 1);
+      assert.equal(store.asideAll().length, 0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+test("R3-H1: a set-aside file that is gone, or cannot be moved back, does not stop the pass", async () => {
+  const { dir, store } = storedDir([DEAD, LIVE]);
+  try {
+    store.setAside(DEAD, "entry", NOW);
+    rmSync(join(dir, `${DEAD.toBase58()}.aside`));
+    const w = passer(store);
+    await w.passes(3);
+    assert.equal(w.sent.length, 3);
+    assert.equal(store.asideAll().length, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R3-H1: a log that cannot be written neither fails a refresh nor stops the pass", async () => {
+  const { dir, store } = storedDir([ACCOUNT]);
+  try {
+    const w = passer(store, { refreshLog: new logMod.RefreshLog({ file: dir }) }); // appending to a directory fails
+    const r = await w.pass();
+    assert.equal(r.refreshed, 1);
+    assert.equal(r.failed, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R3-H1: a ladder that cannot be planned is left out of the pass, alone", async () => {
+  const { dir, store } = storedDir([DEAD, LIVE]);
+  try {
+    const w = passer(store);
+    deadAndLive(w, { rangeWidthsBps: null });
+    const r = await w.pass();
+    assert.equal(w.sent.length, 1);
+    assert.equal(r.errors, 1);
+    assert.equal(store.size(), 2);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R3-H1: sends go before drops and restores", async () => {
+  const order = [];
+  class Seen extends storeMod.LadderDir {
+    delete(a) { order.push("delete"); return super.delete(a); }
+    restore(a) { order.push("restore"); return super.restore(a); }
+  }
+  const dir = tmp();
+  try {
+    const store = new Seen(dir);
+    for (const a of [DEAD, LIVE, ACCOUNT]) store.put(encodeLadder(ladder({ account: a })), NOW - 100);
+    store.setAside(ACCOUNT, "entry", NOW);
+    const w = passer(store, { send: async () => { order.push("send"); return "sig"; } });
+    deadAndLive(w);
+    await w.passes(2, 100);
+    order.length = 0;
+    await w.pass();
+    assert.equal(order[0], "send", order.join());
+    assert.ok(order.includes("delete"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R3-H1: a chain read that never returns ends the pass with an error, not never", async () => {
+  const { dir, store } = storedDir([ACCOUNT]);
+  try {
+    const w = passer(store, { read: () => new Promise(() => {}), readTimeoutMs: 30 });
+    await assert.rejects(w.pass(), /in time/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- R3-M1: finished positions go for good, dead rows cost nobody a place ----------------------------------------------------------------
+
+for (const status of ["Closed", "Forfeited", "Done"]) {
+  test(`R3-M1: a position read as ${status} for the same commitment and owner is deleted after several reads`, async () => {
+    const { dir, store } = storedDir([ACCOUNT]);
+    try {
+      const w = passer(store);
+      w.state = (a) => healthy(a, { status });
+      await w.passes(2);
+      assert.equal(store.size(), 1, "not on the first reads");
+      await w.passes(2);
+      assert.equal(store.size(), 0);
+      assert.equal(store.asideAll().length, 0);
+      assert.ok(!files(dir).some((f) => f.includes(".rswl") || f.includes("aside")), files(dir).join());
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+test("R3-M1: a final status under another commitment or owner is only set aside", async () => {
+  for (const over of [{ commitment: new Uint8Array(32) }, { owner: key(9) }]) {
+    const { dir, store } = storedDir([ACCOUNT]);
+    try {
+      const w = passer(store);
+      w.state = (a) => healthy(a, { status: "Done", ...over });
+      await w.passes(5);
+      assert.equal(store.asideAll().length, 1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("R3-M1: a ladder the chain reads as dead counts against no position cap while it is still held", async () => {
+  const d = deps({ config: { maxTotal: 1, maxPerOwner: 1 } });
+  d.store.put(encodeLadder(ladder({ account: DEAD })), NOW - 100);
+  const w = passer(d.store);
+  assert.equal((await put(d, upload(ladder({ account: LIVE })))).error, "cap");
+  w.state = (a) => healthy(a, { status: "Closed" });
+  await w.pass();
+  assert.equal(d.store.size(), 1, "still held");
+  assert.equal((await put(d, upload(ladder({ account: LIVE })))).ok, true);
+});
+
+test("R3-M1: set-aside copies are limited per owner, the owner's oldest going first", () => {
+  const other = ownerOf(31).publicKey;
+  const store = new storeMod.MemoryLadderStore({ asidePerOwner: 2 });
+  store.put(encodeLadder(ladder({ account: key(160), owner: other })), NOW);
+  store.setAside(key(160), "entry", NOW - 50);
+  for (let i = 1; i <= 3; i++) {
+    store.put(encodeLadder(ladder({ account: key(160 + i) })), NOW);
+    store.setAside(key(160 + i), "entry", NOW + i);
+  }
+  assert.deepEqual(store.asideAll().map((a) => a.at - NOW).sort((a, b) => a - b), [-50, 2, 3]);
+});
+
+test("R3-M1: the RPC-fault rule counts only positions newly missing since the last good read", async () => {
+  const accounts = [key(10), key(11), key(12), key(13), key(14)];
+  const { dir, store } = storedDir(accounts);
+  try {
+    const w = passer(store);
+    const gone = new Set();
+    w.state = (a) => (gone.has(a.toBase58()) ? missing() : healthy(a));
+    for (const a of accounts.slice(0, 3)) { gone.add(a.toBase58()); const r = await w.pass(); w.slot += 10; assert.equal(r.rpcFault, false); }
+    await w.passes(5);
+    assert.equal(store.size(), 2);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R3-M1: a restore depends only on its own healthy read, also while most others read missing", async () => {
+  const accounts = [key(10), key(11), key(12), key(13)];
+  const { dir, store } = storedDir(accounts);
+  try {
+    store.setAside(accounts[0], "entry", NOW);
+    const w = passer(store);
+    w.state = (a) => (a.equals(accounts[0]) ? healthy(a) : missing());
+    const r = await w.pass();
+    assert.equal(r.rpcFault, true);
+    assert.equal(r.restored, 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- R3-M2: what an unreadable marker stops --------------------------------------------------------------------------------------------
+
+test("R3-M2: a failed read keeps the last confirmed answer, and the program is read whole only after a new deploy", async () => {
+  const c = fakeChain(), g = gate(c);
+  await g.check();
+  c.down = true;
+  assert.equal((await g.check()).status, "unreadable");
+  assert.equal(g.halted, false);
+  c.down = false;
+  assert.equal((await g.check()).status, "match");
+  assert.equal(c.reads, 1);
+  c.slot = 6; c.mark = marker(2, "1111111111111111");
+  assert.equal((await g.check()).status, "mismatch");
+  c.down = true;
+  assert.equal((await g.check()).status, "mismatch");
+  assert.equal(g.halted, true);
+  assert.equal(c.reads, 2);
+});
+
+test("R3-M2: between deploys only the header and the marker are read", async () => {
+  const c = fakeChain(), g = gate(c);
+  await g.check();
+  const sizes = [];
+  const inner = c.getAccountInfo;
+  c.getAccountInfo = async (k, cfg) => { const r = await inner(k, cfg); sizes.push(r.data.length); return r; };
+  assert.equal((await g.check()).status, "match");
+  assert.deepEqual(sizes, [45, 33]);
+});
+
+const unreadable = { halted: false, check: async () => ({ status: "unreadable", why: "429" }) };
+
+test("R3-M2: an unreadable marker stops drops, restores and outdated answers, not sends", async () => {
+  const accounts = [DEAD, LIVE, ACCOUNT, key(152)];
+  const { dir, store } = storedDir(accounts);
+  try {
+    store.setAside(ACCOUNT, "entry", NOW);
+    const w = passer(store, { live: unreadable });
+    w.state = (a) => (a.equals(DEAD) ? healthy(a, { status: "Closed" }) : a.equals(key(152)) ? healthy(a, { keysFingerprint: new Array(8).fill(9) }) : healthy(a));
+    const r = await w.passes(8);
+    assert.equal(w.sent.length, 8);
+    assert.equal(store.size(), 3, "nothing dropped");
+    assert.equal(store.asideAll().length, 1, "nothing restored");
+    assert.equal(r.halted, undefined);
+    assert.ok(service.operatorConditions(r, { backoff: w.deps.backoff, covered: [], nowMs: 0, events: new Map() }).some((c) => c.key === "program-proof" && c.active));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R3-M2: with an unreadable marker a good upload is taken and an outdated one is told to retry", async () => {
+  assert.equal((await put(deps({ live: unreadable }), upload(ladder()))).ok, true);
+  const d = deps({ live: unreadable, load: async (a) => ({ ...healthy(a, { keysFingerprint: new Array(8).fill(9) }), slot: 1 }) });
+  assert.deepEqual(await put(d, upload(ladder())), { ok: false, status: 503, error: "retry" });
+});
+
+test("R3-M2: a halted pass does not count for /health", () => {
+  assert.match(readFileSync(root("client/src/zk/watchtower-cli.ts"), "utf8"), /if \(!r\.halted\) monitor\.tickSucceeded\(\)/);
+});
+
+// ---- R3-M3: a delete's 204 -------------------------------------------------------------------------------------------------------------
+
+/** Posts `u` and says whether it has been answered yet. */
+function posted(s, u) {
+  const p = { status: undefined };
+  p.done = s.post(u).then(async (r) => { p.status = r.status; p.body = await r.json(); return p; });
+  return p;
+}
+
+for (const crash of [false, true]) {
+  test(`R3-M3: a 204 means durable, or nothing stored and nothing in flight, with the RPC failing${crash ? " and then a crash" : ""}`, async () => {
+    const dir = tmp();
+    const owners = new Map(), accounts = [key(170), key(171)];
+    accounts.forEach((a, i) => owners.set(a.toBase58(), ownerOf(90 + i)));
+    const g = gated(owners);
+    g.d.store = new storeMod.LadderDir(dir);
+    const inner = g.d.chain.load;
+    g.d.chain.load = async (a, m) => { if (a.equals(accounts[1])) throw new Error("rpc down"); return inner(a, m); };
+    const kp = owners.get(accounts[1].toBase58());
+    const up = (i) => { const k = owners.get(accounts[i].toBase58()); return upload(ladder({ account: accounts[i], owner: k.publicKey }), NOW, k); };
+    const s = await serve(g.d);
+    try {
+      const first = posted(s, up(0));
+      await settle();
+      const second = posted(s, up(1));
+      await settle();
+      await s.del(accounts[1], kp);
+      if (crash) {
+        // The process dies here: a new one holds only what is on disk, and nothing in flight.
+        const after = await serve(deps({ store: new storeMod.LadderDir(dir) }));
+        try { assert.equal((await after.del(accounts[1], kp)).status, 204); } finally { await after.close(); }
+        assert.equal(new storeMod.LadderDir(dir).get(accounts[1]), undefined);
+      } else {
+        const again = await s.del(accounts[1], kp);
+        assert.equal(again.status, 204);
+        await settle();
+        const durable = new storeMod.LadderDir(dir).tombstone(accounts[1]) !== undefined;
+        assert.ok(durable || second.status !== undefined, "204 while the upload could still be stored");
+      }
+      g.open();
+      await first.done; await second.done;
+      assert.notEqual(second.status, 201);
+      assert.equal(new storeMod.LadderDir(dir).get(accounts[1]), undefined);
+    } finally { await s.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+test("R3-M3: while the chain read of an upload is pending, no delete of it is answered 204", async () => {
+  let fail, open;
+  const read = new Promise((r, j) => { open = r; fail = j; });
+  const d = deps({ config: { deleteHoldMs: 100 }, load: async (a) => { await read; return { ...healthy(a), slot: 1 }; } });
+  const s = await serve(d);
+  try {
+    const up = posted(s, upload(ladder()));
+    await settle();
+    assert.equal((await s.del(ACCOUNT, ownerKp)).status, 503);
+    assert.equal((await s.del(ACCOUNT, ownerKp)).status, 503);
+    open();
+    await up.done;
+    assert.equal(up.status, 409);
+    assert.equal(d.store.tombstone(ACCOUNT).issued, NOW);
+    assert.equal(d.store.size(), 0);
+  } finally { await s.close(); }
+});
+
+// ---- R3-M4: the chain read comes before a place in the proof queue -----------------------------------------------------------------------
+
+const many = (from, n) => Array.from({ length: n }, (_, i) => ({ a: key(from + i), kp: ownerOf(100 + (from + i) % 150) }));
+const upOf = ({ a, kp }, over = {}) => upload(ladder({ account: a, owner: kp.publicKey, ...over }), NOW, kp);
+function world(list, extra = {}) {
+  const owners = new Map(list.map((x) => [x.a.toBase58(), x.kp]));
+  const g = gated(owners);
+  Object.assign(g.d.config, extra);
+  return g;
+}
+
+test("R3-M4: uploads for made-up accounts are answered without a place in the queue", async () => {
+  const real = many(180, 2), fake = many(200, 6);
+  const g = world([...real, ...fake]);
+  const inner = g.d.chain.load;
+  g.d.chain.load = async (a, m) => (fake.some((f) => f.a.equals(a)) ? missing() : inner(a, m));
+  const s = await serve(g.d);
+  try {
+    const first = posted(s, upOf(real[0]));
+    await settle();
+    const junkUps = fake.map((f) => posted(s, upOf(f)));
+    await settle();
+    assert.deepEqual(junkUps.map((p) => p.status), fake.map(() => 409), "answered while proofs of another upload are being checked");
+    g.open();
+    await first.done;
+  } finally { await s.close(); }
+});
+
+test("R3-M4: urgency is the account's, and the second queue is served at least every third job", async () => {
+  const held = many(10, 2), fresh = many(20, 5);
+  const g = world([...held, ...fresh]);
+  for (const x of held) g.d.store.put(encodeLadder(ladder({ account: x.a, owner: x.kp.publicKey, depth: 1 })), NOW - 100);
+  // The first fresh owner also has another, usable ladder: its new account is still urgent.
+  g.d.store.put(encodeLadder(ladder({ account: key(99), owner: fresh[0].kp.publicKey })), NOW - 100);
+  const s = await serve(g.d);
+  try {
+    const all = [posted(s, upOf(fresh[4]))];
+    await settle();
+    for (const x of [...held, ...fresh.slice(0, 4)]) { all.push(posted(s, upOf(x))); await settle(); }
+    g.open();
+    await Promise.all(all.map((p) => p.done));
+    assert.deepEqual(g.checked, [fresh[4], fresh[0], fresh[1], held[0], fresh[2], fresh[3], held[1]].map((x) => x.a.toBase58()));
+  } finally { await s.close(); }
+});
+
+test("R3-M4: chain reads for uploads are few at once, per address fewer, and end", async () => {
+  let active = 0, peak = 0, open;
+  const hold = new Promise((r) => { open = r; });
+  const list = many(30, 8);
+  const d = deps({ load: async (a) => { peak = Math.max(peak, ++active); await hold; active--; return missing(); } });
+  const send = (x, ip) => { const u = upOf(x); return api.checkUpload(u.enc, u.issued, u.sig, d, ip); };
+  const one = list.slice(0, 3).map((x) => send(x, "203.0.113.1"));
+  const rest = list.slice(3).map((x, i) => send(x, `203.0.113.${10 + i}`));
+  await settle();
+  assert.equal(peak, api.CHAIN_READS);
+  assert.deepEqual(await one[2], { ok: false, status: 503, error: "busy" });
+  open();
+  await Promise.all([...one, ...rest]);
+  const slow = deps({ config: { chainTimeoutMs: 30 }, load: () => new Promise(() => {}) });
+  assert.deepEqual(await put(slow, upload(ladder())), { ok: false, status: 503, error: "chain" });
+});
+
+// ---- R3-L1 to L4 -------------------------------------------------------------------------------------------------------------------------
+
+test("R3-L1: a refresh confirmed late is logged and its count cleared", async () => {
+  const { dir, store } = storedDir([ACCOUNT]);
+  try {
+    const w = passer(store, {
+      send: async () => { throw new chainMod.Unconfirmed("not confirmed in time", "late-sig"); },
+      landed: async (sig) => sig === "late-sig",
+    });
+    await w.passes(3);
+    assert.equal(w.deps.backoff.unconfirmed(ACCOUNT), 3);
+    w.state = (a) => healthy(a, { seq: 2n, rangeExpiry: NOW + 80_000 });
+    await w.pass();
+    assert.equal(w.deps.backoff.unconfirmed(ACCOUNT), 0);
+    const lines = w.deps.refreshLog.page(0, 100).lines.filter((l) => l.kind === "refresh");
+    assert.deepEqual(lines.map((l) => [l.seq, l.signature]), [["1", "late-sig"]]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R3-L1: a send that answers after the pass stopped waiting is logged too", async () => {
+  const { dir, store } = storedDir([ACCOUNT]);
+  try {
+    const w = passer(store, { sendTimeoutMs: 10, send: () => new Promise((r) => setTimeout(() => r("slow-sig"), 50)) });
+    await w.pass();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(w.deps.refreshLog.page(0, 100).lines.map((l) => l.signature), ["slow-sig"]);
+    assert.equal(w.deps.backoff.unconfirmed(ACCOUNT), 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R3-L2: a delete that could not be written is written when it is tried again", () => {
+  const { dir, store } = storedDir([ACCOUNT]);
+  try {
+    const block = join(dir, `${ACCOUNT.toBase58()}.deleted`);
+    mkdirSync(block);
+    const d = deps({ store });
+    const del = () => api.checkDelete(ACCOUNT, NOW, delSig(ACCOUNT), d, ownerKp.publicKey);
+    assert.throws(del);
+    assert.equal(store.tombstone(ACCOUNT), undefined);
+    assert.equal(store.size(), 1);
+    assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".tmp")), [], "no half-written file stays");
+    rmSync(block, { recursive: true });
+    assert.equal(del().ok, true);
+    assert.equal(new storeMod.LadderDir(dir).tombstone(ACCOUNT).issued, NOW);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R3-L3: the owner is told that their ladder is set aside", async () => {
+  const d = deps();
+  d.store.put(encodeLadder(ladder()), NOW - 100);
+  d.store.setAside(ACCOUNT, "entry", NOW);
+  const s = await serve(d);
+  try {
+    const r = await s.get(ACCOUNT, ownerKp);
+    assert.equal(r.status, 404);
+    assert.deepEqual(await r.json(), { error: "set-aside", reason: "entry", at: NOW });
+  } finally { await s.close(); }
+});
+
+test("R3-L4: storage that throws does not lose a finished ladder", async () => {
+  const p = await position(2n * C);
+  const buckets = builder.storedBuckets({ getItem: () => { throw new Error("denied"); }, setItem: () => { throw new Error("quota"); } });
+  const l = await build(p, Q64, { buckets, confirmUnknownBucket: () => true });
+  assert.equal(l.depth, 1);
 });

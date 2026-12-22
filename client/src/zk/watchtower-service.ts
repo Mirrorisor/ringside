@@ -12,6 +12,7 @@ import type { LadderStore } from "./watchtower-store.js";
 import type { RefreshLog } from "./watchtower-log.js";
 import { Unconfirmed, type WatchedState } from "./watchtower-chain.js";
 import type { LiveStatus } from "./watchtower-live.js";
+import { within } from "./within.js";
 import { uploadAfterDelete } from "./watchtower-store.js";
 import type { LadderHeader } from "./ladder.js";
 import { planOne, planWatch, type AlertReason, type DropAction, type DropReason, type RefreshAction, type RefreshBackoff, type Watched } from "./watchtower.js";
@@ -47,8 +48,15 @@ export interface ServiceDeps {
   sendTimeoutMs?: number;
   /** Longest (ms) a send that has not returned keeps its position from being sent again. */
   inFlightMaxMs?: number;
-  /** The program on chain against this build's IDL (`LiveProof`). Without a match nothing is sent or set aside. */
-  live?: { check(force?: boolean): Promise<LiveStatus> };
+  /**
+   * The program on chain against this build's IDL (`LiveProof`). On a mismatch nothing happens; while it cannot be read, refreshes are
+   * sent but nothing is dropped or restored.
+   */
+  live?: { check(): Promise<LiveStatus> };
+  /** Longest (ms) a pass waits for its chain read (default 30,000). */
+  readTimeoutMs?: number;
+  /** Whether a sent transaction landed, for a refresh that was not confirmed in time. */
+  landed?: (signature: string) => Promise<boolean>;
   /** Whether a set-aside ladder still fits the caps. */
   room?: (ladder: LadderHeader, size: number) => boolean;
 }
@@ -71,8 +79,12 @@ export interface PassResult {
   unconfirmed?: number;
   /** Set-aside ladders put back. */
   restored?: number;
-  /** Why the pass did nothing: the program on chain does not match this build, or could not be read. */
+  /** Why the pass did nothing: the program on chain does not match this build. */
   halted?: string;
+  /** Why nothing was dropped or restored: the program on chain could not be read. */
+  unjudged?: string;
+  /** Ladder steps that failed (disk, or a ladder that could not be planned); the rest of the pass went on. */
+  errors?: number;
   /** Most positions read as missing at once: nothing was set aside on that read. */
   rpcFault?: boolean;
 }
@@ -83,6 +95,9 @@ export const DEFAULT_CONCURRENCY = 8;
 export const DEFAULT_SEND_TIMEOUT_MS = 8_000;
 /** Shorter than any grace: a hung request must not keep a position from its refresh. */
 export const DEFAULT_IN_FLIGHT_MAX_MS = 30_000;
+export const DEFAULT_READ_TIMEOUT_MS = 30_000;
+/** A position in one of these states never opens again. */
+const FINAL: readonly string[] = ["Closed", "Forfeited", "Done"];
 /** A drop reason must hold on this many reads, this many slots apart from first to last, before the ladder is set aside. */
 export const DROP_PASSES = 3;
 export const DROP_SLOTS = 150;
@@ -92,11 +107,16 @@ interface Memory {
   drops: Map<string, { reason: DropReason; hash: string; reads: number; first: number; last: number }>;
   /** Position -> when a send that has not returned stops counting (ms). */
   inFlight: Map<string, number>;
+  /** Positions that read as missing on the last read that did not look like an RPC fault. */
+  missing: Set<string>;
+  /** Position -> a refresh sent and not yet known to have landed. */
+  sent: Map<string, Sent>;
 }
+interface Sent { hash: string; seq: bigint; range: number; refresher: PublicKey; signatures: string[] }
 const memories = new WeakMap<LadderStore, Memory>();
 function memoryOf(store: LadderStore): Memory {
   let m = memories.get(store);
-  if (!m) memories.set(store, (m = { drops: new Map(), inFlight: new Map() }));
+  if (!m) memories.set(store, (m = { drops: new Map(), inFlight: new Map(), missing: new Set(), sent: new Map() }));
   return m;
 }
 
@@ -113,28 +133,43 @@ const staleMark = (e: unknown): boolean => `${e instanceof Error ? e.message : e
 
 /**
  * Runs one pass. `told` remembers which notices went out (ladder hash and reason), so each goes to the trader once; entries for ladders
- * no longer stored are forgotten.
+ * no longer stored are forgotten. Refreshes are sent before anything is dropped or restored, and a step that fails for one ladder
+ * (a full disk, a file that is gone) is counted and leaves the others alone.
  */
 export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<PassResult> {
   const log = d.log ?? (() => {});
   const memory = memoryOf(d.store);
   let stored = d.store.all();
-  const res: PassResult = { now: 0, covered: stored.length, refreshed: 0, failed: 0, dropped: 0, forfeited: [], outdated: [], fmaxChanged: [], deferred: 0, unconfirmed: 0, restored: 0 };
-  const halt = (s: LiveStatus): PassResult => {
-    memory.drops.clear();
-    res.halted = s.status === "match" ? undefined : `${s.status}: ${s.why}`;
-    return res;
+  const res: PassResult = { now: 0, covered: stored.length, refreshed: 0, failed: 0, dropped: 0, forfeited: [], outdated: [], fmaxChanged: [], deferred: 0, unconfirmed: 0, restored: 0, errors: 0 };
+  const step = <T>(what: string, account: PublicKey, work: () => T): T | undefined => {
+    try {
+      return work();
+    } catch (e) {
+      res.errors!++;
+      log(`${what} failed for ${short(account)}: ${e instanceof Error ? e.message.split("\n")[0] : "error"}`);
+      return undefined;
+    }
   };
-  if (d.live) {
+
+  /** False: the program accepts other proofs, and the pass stops. Sets `judge`. */
+  let judge = true;
+  const look = async (): Promise<boolean> => {
+    if (!d.live) return true;
     const s = await d.live.check();
-    if (s.status !== "match") return halt(s);
-  }
-  const aside = d.store.asideAll?.() ?? [];
-  const live = new Set(stored.map((s) => s.hash));
-  for (const k of told) if (!live.has(k.split(":")[0])) told.delete(k);
+    if (s.status === "match") return true;
+    judge = false;
+    memory.drops.clear();
+    if (s.status === "unreadable") { res.unjudged = s.why; return true; }
+    res.halted = `${s.status}: ${s.why}`;
+    return false;
+  };
+  if (!(await look())) return res;
+  const aside = d.store.asideAll();
+  const hashes = new Set(stored.map((s) => s.hash));
+  for (const k of told) if (!hashes.has(k.split(":")[0])) told.delete(k);
   if (!stored.length && !aside.length) return res;
 
-  const read = await d.read([...stored, ...aside].map((s) => ({ account: s.ladder.account, market: s.ladder.market })));
+  const read = await within(d.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS, d.read([...stored, ...aside].map((s) => ({ account: s.ladder.account, market: s.ladder.market }))));
   const { now, states } = read;
   res.now = now;
   // Uploads and deletes may have come while the chain was read.
@@ -142,55 +177,61 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
   const stateOf = (account: PublicKey): WatchedState => states.get(account.toBase58()) ?? { entry: null };
   const watched: Watched[] = stored.filter((s) => states.has(s.ladder.account.toBase58())).map((s) => {
     const st = stateOf(s.ladder.account);
-    return {
-      ladder: s.ladder, hash: s.hash, account: st.account, entry: st.entry, market: st.market,
-      // A store that holds whole ladders (a test's) needs no read.
-      proofAt: d.store.proof ? (seq, range) => d.store.proof(s.ladder.account, seq, range) : undefined,
-    };
+    return { ladder: s.ladder, hash: s.hash, account: st.account, entry: st.entry, market: st.market, proofAt: (seq, range) => d.store.proof(s.ladder.account, seq, range) };
   });
   const actions = planWatch({ watchtower: d.watchtower, pool: d.pool, proof: d.proof, now, watched, blocked: d.backoff.blocked });
+  res.errors! += actions.filter((a) => a.kind === "skip" && a.reason === "error").length;
   // "Outdated" rests on this build's idea of the current proofs: look at the program again before acting on it.
-  if (d.live && actions.some((a) => a.kind === "drop" && a.reason === "outdated")) {
-    const s = await d.live.check(true);
-    if (s.status !== "match") return halt(s);
-  }
-  const missing = watched.filter((w) => !w.account || !w.entry).length;
-  res.rpcFault = missing >= 2 && missing * 2 > watched.length;
+  if (judge && actions.some((a) => a.kind === "drop" && a.reason === "outdated") && !(await look())) return res;
 
-  const owners = new Map(stored.map((s) => [s.hash, s.ladder.owner]));
+  // Most positions vanishing between two reads is the RPC's doing. Those already missing on the last good read do not count.
+  const gone = watched.filter((w) => (!w.account || !w.entry) && !(w.account && FINAL.includes(w.account.status))).map((w) => w.ladder.account.toBase58());
+  const fresh = gone.filter((k) => !memory.missing.has(k)).length;
+  res.rpcFault = fresh >= 2 && fresh * 2 > watched.length - (gone.length - fresh);
+  if (!res.rpcFault) memory.missing = new Set(gone);
+
+  const owners = new Map([...stored, ...aside].map((s) => [s.hash, s.ladder.owner]));
   const tell = async (account: PublicKey, hash: string, reason: TraderNotice["reason"], once = true) => {
     const key = `${hash}:${reason}`;
     if (once && told.has(key)) return;
     told.add(key);
     try { await d.notify?.({ account, owner: owners.get(hash)!, hash, reason }); } catch { /* a notice never stops the pass */ }
   };
+  const refreshed = async (account: PublicKey, s: Sent, signature: string | undefined) => {
+    memory.sent.delete(account.toBase58());
+    d.backoff.succeeded(account);
+    d.refreshLog?.add("refresh", account, s.refresher, { seq: s.seq, range: s.range, signature });
+    res.refreshed++;
+    log(`refreshed ${short(account)} seq ${s.seq} range ${s.range}`);
+    await tell(account, s.hash, "refreshed", false);
+  };
+
+  // A refresh that was not confirmed in time, on a position whose seq has moved since: was it ours?
+  for (const [k, s] of memory.sent) {
+    const held = stored.find((x) => x.ladder.account.toBase58() === k);
+    if (!held) { memory.sent.delete(k); continue; }
+    const account = states.get(k)?.account;
+    if (!account || account.seq <= s.seq) continue;
+    try {
+      let signature: string | undefined;
+      for (const sig of s.signatures) if (!d.landed || (await within(DEFAULT_SEND_TIMEOUT_MS, d.landed(sig)))) signature = sig;
+      if (signature) await refreshed(held.ladder.account, s, signature);
+      else { memory.sent.delete(k); d.backoff.succeeded(held.ladder.account); }
+    } catch {
+      // asked again on the next pass
+    }
+  }
 
   const due: RefreshAction[] = [];
+  const drops: DropAction[] = [];
   for (const a of actions) {
-    const st = stateOf(a.account);
     const held = d.store.get(a.account);
-    const slot = st.slot ?? read.slot;
-    if (a.kind === "drop") {
-      // Only the ladder this pass looked at, only on a read no older than its upload's, and never on a read that looks broken.
-      if (held?.hash !== a.hash) continue;
-      if (res.rpcFault) { memory.drops.delete(a.account.toBase58()); continue; }
-      if (slot < (held.slot ?? 0) || !confirmed(memory, a, slot)) continue;
-      // With no room to set it aside, the ladder stays where it is; nothing is sent from it while the reason holds.
-      if (!d.store.setAside(a.account, a.reason, now)) continue;
-      memory.drops.delete(a.account.toBase58());
-      d.backoff.succeeded(a.account);
-      res.dropped++;
-      const forfeited = a.reason === "closed" && st.account?.status === "Forfeited";
-      if (forfeited) res.forfeited.push(a.account);
-      if (a.reason === "outdated") res.outdated.push(a.account);
-      if (a.reason === "fmax" && st.market && !res.fmaxChanged.some((m) => m.equals(st.market!.address))) res.fmaxChanged.push(st.market.address);
-      log(`dropped ${short(a.account)}: ${forfeited ? "forfeited" : a.reason} (set aside)`);
-      d.refreshLog?.add("drop", a.account, held.ladder.watchtower, { reason: forfeited ? "forfeited" : a.reason });
-      await tell(a.account, a.hash, forfeited ? "forfeited" : a.reason);
-      continue;
+    if (held?.hash === a.hash) {
+      held.dead = a.kind === "drop" && (judge || a.reason !== "outdated");
+      held.spent = a.kind === "alert" && (a.reason === "exhausted" || a.reason === "ahead");
     }
+    if (a.kind === "drop") { drops.push(a); continue; }
     memory.drops.delete(a.account.toBase58());
-    if (held?.hash === a.hash) held.spent = a.kind === "alert" && (a.reason === "exhausted" || a.reason === "ahead");
     if (a.kind === "refresh") due.push(a);
     else if (a.kind === "alert") await tell(a.account, a.hash, a.reason);
   }
@@ -206,22 +247,24 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
     const sending = Promise.resolve().then(() => d.send(a, stateOf(a.account)));
     // A later send of the same position has its own mark, which an old one returning late leaves alone.
     void sending.finally(() => { if (memory.inFlight.get(k) === until) memory.inFlight.delete(k); }).catch(() => {});
-    let timer: NodeJS.Timeout | undefined;
+    const before = memory.sent.get(k);
+    const mine: Sent = { hash: a.hash, seq: a.seq, range: a.range, refresher: a.refresher, signatures: before?.seq === a.seq ? before.signatures.slice(-3) : [] };
+    let timer: NodeJS.Timeout | undefined, stopped = false;
     try {
       const sig = await Promise.race([
         sending,
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Unconfirmed("not confirmed in time")), d.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS); }),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => { stopped = true; reject(new Unconfirmed("not confirmed in time")); }, d.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS); }),
       ]);
-      d.refreshLog?.add("refresh", a.account, a.refresher, { seq: a.seq, range: a.range, signature: sig || undefined });
-      d.backoff.succeeded(a.account);
-      res.refreshed++;
-      log(`refreshed ${short(a.account)} seq ${a.seq} range ${a.range}`);
-      await tell(a.account, a.hash, "refreshed", false);
+      await refreshed(a.account, mine, sig || undefined);
     } catch (e) {
       if (e instanceof Unconfirmed) {
+        if (e.signature) mine.signatures.push(e.signature);
+        memory.sent.set(k, mine);
         d.backoff.noConfirmation(a.account);
         res.unconfirmed!++;
         log(`refresh not confirmed yet ${short(a.account)} seq ${a.seq}`);
+        // A send that answers after the pass stopped waiting has confirmed.
+        if (stopped) void sending.then((sig) => (memory.sent.get(k) === mine ? refreshed(a.account, mine, sig || undefined) : undefined)).catch(() => {});
         return;
       }
       // A mark that went stale under the transaction is no fault of the position: the next fresh mark is tried at once.
@@ -238,22 +281,51 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
     while (next < queue.length) await one(queue[next++]);
   }));
 
-  // Set-aside ladders come back when a read no older than their upload's finds nothing against them.
-  if (!res.rpcFault) {
-    for (const s of d.store.asideAll?.() ?? []) {
-      const account = s.ladder.account;
-      if (!states.has(account.toBase58()) || d.store.get(account)) continue;
+  // Dead ladders. A finished position's goes for good; a reason a bad read could produce only sets it aside.
+  for (const a of judge ? drops : []) {
+    const held = d.store.get(a.account);
+    const st = stateOf(a.account);
+    const slot = st.slot ?? read.slot;
+    // Only the ladder this pass looked at, on a read no older than its upload's.
+    if (held?.hash !== a.hash || slot < held.slot) continue;
+    const final = !!st.account && FINAL.includes(st.account.status) && st.account.owner.equals(held.ladder.owner)
+      && st.account.commitment.length === held.ladder.commitment.length && st.account.commitment.every((x, i) => x === held.ladder.commitment[i]);
+    if (!final && res.rpcFault) { memory.drops.delete(a.account.toBase58()); continue; }
+    if (!confirmed(memory, a, slot)) continue;
+    const forfeited = a.reason === "closed" && st.account?.status === "Forfeited";
+    const reason = forfeited ? "forfeited" : a.reason;
+    if (!step(final ? "delete" : "set aside", a.account, () => (final ? d.store.delete(a.account) : d.store.setAside(a.account, a.reason, now)))) continue;
+    memory.drops.delete(a.account.toBase58());
+    d.backoff.succeeded(a.account);
+    res.dropped++;
+    if (forfeited) res.forfeited.push(a.account);
+    if (a.reason === "outdated") res.outdated.push(a.account);
+    if (a.reason === "fmax" && st.market && !res.fmaxChanged.some((m) => m.equals(st.market!.address))) res.fmaxChanged.push(st.market.address);
+    log(`dropped ${short(a.account)}: ${reason} (${final ? "deleted" : "set aside"})`);
+    d.refreshLog?.add("drop", a.account, held.ladder.watchtower, { reason });
+    await tell(a.account, a.hash, reason);
+  }
+
+  // Set-aside ladders come back when their own read, no older than their upload's, finds nothing against them.
+  for (const s of judge ? d.store.asideAll() : []) {
+    const account = s.ladder.account;
+    if (!states.has(account.toBase58()) || d.store.get(account)) continue;
+    step("restore", account, () => {
       const st = stateOf(account);
-      if (!st.market || (st.slot ?? read.slot) < s.slot) continue;
+      if (!st.market || (st.slot ?? read.slot) < s.slot) return;
       const a = planOne({ ladder: s.ladder, hash: s.hash, account: st.account, entry: st.entry, market: st.market, proofAt: () => undefined }, d.watchtower, now, undefined, d.pool, d.proof);
-      if (a.kind === "drop" || !uploadAfterDelete(s.issued, d.store.tombstone(account), s.ladder.owner) || d.room?.(s.ladder, s.size) === false) continue;
-      if (!d.store.restore(account)) continue;
+      if (a.kind === "drop" || !uploadAfterDelete(s.issued, d.store.tombstone(account), s.ladder.owner) || d.room?.(s.ladder, s.size) === false) return;
+      if (!d.store.restore(account)) return;
       res.restored!++;
       log(`restored ${short(account)}: it reads healthy again`);
       d.refreshLog?.add("restore", account, s.ladder.watchtower);
-    }
+    });
   }
-  d.store.pruneAside?.(now);
+  try {
+    d.store.pruneAside(now);
+  } catch {
+    res.errors!++;
+  }
   return res;
 }
 
@@ -276,7 +348,11 @@ export function operatorConditions(
     out.push({ key, active, message: e.message });
     if (!active) o.events.delete(key);
   }
-  out.push({ key: "program-proof", active: !!r.halted, message: `watchtower halted, nothing is refreshed: ${r.halted ?? ""}` });
+  out.push({
+    key: "program-proof", active: !!(r.halted || r.unjudged),
+    message: r.halted ? `watchtower halted, nothing is refreshed: ${r.halted}` : `the program could not be read, nothing is dropped or restored: ${r.unjudged ?? ""}`,
+  });
+  out.push({ key: "pass-errors", active: !!r.errors, message: `${r.errors ?? 0} ladder steps failed in one pass: check the disk and the log` });
   out.push({ key: "rpc-fault", active: !!r.rpcFault, message: "most covered positions read as missing at once: check the RPC and its cluster" });
   if (o.balanceLamports !== undefined) {
     out.push({ key: "low-sol", active: o.balanceLamports < LOW_WATCHTOWER_SOL_LAMPORTS, message: `watchtower key balance is ${Number(o.balanceLamports) / 1e9} SOL (top up above 0.2)` });

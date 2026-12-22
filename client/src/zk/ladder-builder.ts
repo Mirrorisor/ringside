@@ -65,11 +65,15 @@ export interface BucketMemory {
 export function storedBuckets(storage: { getItem(k: string): string | null; setItem(k: string, v: string): void }): BucketMemory {
   const name = (position: string) => `ringside.watchtower.bucket.${position}`;
   return {
+    // Storage may be switched off or full: an unread bucket is asked about, an unwritten one does not cost the ladder just proved.
     get: (position) => {
-      const v = Number(storage.getItem(name(position)));
+      let v = 0;
+      try { v = Number(storage.getItem(name(position))); } catch { /* unknown */ }
       return (BAND_BUCKETS_BPS as readonly number[]).includes(v) ? (v as BandBps) : undefined;
     },
-    set: (position, bandBps) => storage.setItem(name(position), String(bandBps)),
+    set: (position, bandBps) => {
+      try { storage.setItem(name(position), String(bandBps)); } catch { /* unknown next time */ }
+    },
   };
 }
 
@@ -171,7 +175,7 @@ export async function buildLadder(pos: BuildPosition, chain: BuildChain, o: Buil
     }
     proofs.push(row);
   }
-  o.buckets?.set(position, band.bandBps);
+  try { o.buckets?.set(position, band.bandBps); } catch { /* the ladder is made; next time it asks */ }
   return {
     version: LADDER_VERSION, kind: LADDER_KIND_SEQ, cluster: chain.cluster, programId: chain.programId, market: chain.market.address,
     account: a.address, owner: a.owner, watchtower: chain.watchtower, commitment: Uint8Array.from(a.commitment), paramsVersion: a.paramsVersion,

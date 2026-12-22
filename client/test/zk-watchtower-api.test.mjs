@@ -10,7 +10,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { deleteMessage, encodeLadder, ladderCentres, ladderHash, ladderRanges, logReadMessage, maxStepBps, uploadMessage } from "../dist/zk/ladder.js";
 import { LadderDir, MemoryLadderStore } from "../dist/zk/watchtower-store.js";
 import { refreshSignals, refreshVerifier, snarkProof, splitKey } from "../dist/zk/watchtower-verify.js";
-import { checkDelete, checkUpload, decodeSignature, ipKey, keyForNewPosition, parseIssued, signedBy, spendCredits, startUpload, trustedProxyFromEnv, watchtowerHandler, MAX_LIMITER_KEYS } from "../dist/zk/watchtower-api.js";
+import { checkDelete, checkUpload, decodeSignature, ipKey, keyForNewPosition, parseIssued, signedBy, spendCredits, startUpload, trustedProxyFromEnv, watchtowerHandler, MAX_LIMITER_KEYS, CHAIN_READS, CHAIN_WAITING } from "../dist/zk/watchtower-api.js";
 import { KeyPool } from "../dist/zk/watchtower-keys.js";
 import { RefreshLog } from "../dist/zk/watchtower-log.js";
 import { fmaxFor } from "../dist/zk/watchtower.js";
@@ -1155,18 +1155,20 @@ test("round 4 (I-1r3): an upload refused as busy spends neither an owner slot no
   const gate = new Promise((r) => (release = r));
   const turned = otherTrader(), real = otherTrader();
   const e = deps({ config: { limiterKeys: 5, maxTotal: 4, maxUploadsPerOwner: 1, maxUploadsPerIp: 1000 } });
+  // Each throwaway from its own address, as many as can be reading the chain or waiting to.
+  e.trustProxy = () => true;
+  let address = 0;
   e.chain = { load: async (account) => { await gate; return [turned, real].find((x) => x.account.equals(account))?.state ?? { entry: null }; } };
   const server = http.createServer(watchtowerHandler(e));
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const post = (u) => fetch(`http://127.0.0.1:${server.address().port}/v1/ladder`, { method: "POST", body: u.enc, headers: { "x-ringside-issued": String(u.issued), "x-ringside-signature": u.sig } });
+  const post = (u) => fetch(`http://127.0.0.1:${server.address().port}/v1/ladder`, { method: "POST", body: u.enc, headers: { "x-forwarded-for": `198.51.100.${++address}`, "x-ringside-issued": String(u.issued), "x-ringside-signature": u.sig } });
   try {
-    const flood = Array.from({ length: 11 }, () => post(throwaway()));
+    const flood = Array.from({ length: CHAIN_READS + CHAIN_WAITING }, () => post(throwaway()));
     await new Promise((r) => setTimeout(r, 300));
     assert.equal((await post(turned.u)).status, 503, "the queue is full");
     release();
     const codes = (await Promise.all(flood)).map((r) => r.status);
-    assert.equal(codes.filter((c) => c === 503).length, 2);
-    assert.equal(codes.filter((c) => c === 409).length, 9);
+    assert.equal(codes.filter((c) => c === 409).length, CHAIN_READS + CHAIN_WAITING);
     assert.equal((await post(turned.u)).status, 201, "the busy refusal did not spend its one token");
     assert.equal((await post(real.u)).status, 201, "a new owner is not locked out by the flood");
   } finally {

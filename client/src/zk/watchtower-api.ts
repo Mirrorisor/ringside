@@ -24,6 +24,7 @@ import {
 import { uploadAfterDelete, type LadderStore, type StoredLadder } from "./watchtower-store.js";
 import type { ApiStateStore, SavedState } from "./watchtower-state.js";
 import type { KeyPool } from "./watchtower-keys.js";
+import { within } from "./within.js";
 import { proofOutdated, type ProofId } from "./proofid.js";
 import { MAX_LOG_PAGE, type RefreshLog } from "./watchtower-log.js";
 import type { RefreshVerifier } from "./watchtower-verify.js";
@@ -85,8 +86,8 @@ export interface ApiConfig {
   limiterKeys?: number;
   /** Rate-limit window in seconds (default 600). */
   rateWindowSecs?: number;
-  /** Longest (ms) a delete waits for its upload to reach the chain read, which may be queued behind others (default 30,000). */
-  deleteQueueMs?: number;
+  /** Longest (ms) an upload waits for its chain read before it is answered 503 (default 10,000). */
+  chainTimeoutMs?: number;
   /** Longest (ms) a delete waits for the chain read of the same owner's upload of that account before answering 503 (default 10,000). */
   deleteHoldMs?: number;
   /** After an accepted read, how long (ms) the state file may lag behind before it is written, so a burst is one write (default 1,000). */
@@ -102,8 +103,11 @@ export interface ApiDeps {
   verify: RefreshVerifier;
   /** Unix seconds. */
   now: () => number;
-  /** The program on chain against this build's IDL (`LiveProof`). Without a match, uploads are refused as "retry". */
-  live?: { readonly ok: boolean; check(force?: boolean): Promise<{ status: string }> };
+  /**
+   * The program on chain against this build's IDL (`LiveProof`). On a mismatch uploads are refused as "retry"; so is a position that
+   * looks outdated while the program cannot be read.
+   */
+  live?: { readonly halted: boolean; check(): Promise<{ status: string }> };
   /** The refresh log (GET /v1/log). */
   refreshLog?: RefreshLog;
   /** Paid plans (agents plan, A PR7): with this set, every upload spends `perUpload` credits. Without it uploads are free. */
@@ -317,23 +321,46 @@ interface Inflight {
   /**
    * What the chain read said about the signer, once it has: "owner" (the signer owns the account; a delete noted before that is on disk by
    * now), "other", or "error" (the read failed, or the upload ended without one). A delete that arrives before then waits for it, so it
-   * is answered only when it can be made durable, or known not to need it.
+   * is answered 204 only when it is durable, or nothing of the upload can be stored.
    */
   verdict: Promise<Verdict>;
   decide: (v: Verdict) => void;
   decided: boolean;
-  /** Resolves when the chain read begins (or the upload ends): the wait for a verdict is counted from then, not from the queue (F4r1-L1). */
-  started: Promise<void>;
-  start: () => void;
   /** Deletes waiting on the verdict now; past MAX_HELD_DELETES the rest are told to retry (F4r1-L2). */
   waiters: number;
-  /** Reads the chain for the verdict now, so a delete does not wait behind other owners' uploads. Once. */
-  probe: () => Promise<void>;
-  reading?: boolean;
 }
 type Verdict = "owner" | "other" | "error";
 const inflightUploads = new WeakMap<ApiDeps, Map<string, Inflight>>();
 const inflightKey = (account: PublicKey, owner: PublicKey) => `${account.toBase58()}:${owner.toBase58()}`;
+
+/** Uploads reading the chain at once, waiting to, and per client address. The read is cheap, and comes before a place in the proof queue. */
+export const CHAIN_READS = 4;
+export const CHAIN_WAITING = 32;
+export const CHAIN_READS_PER_IP = 2;
+export const DEFAULT_CHAIN_TIMEOUT_MS = 10_000;
+interface Gate { active: number; waiting: (() => void)[]; byIp: Map<string, number> }
+const gates = new WeakMap<ApiDeps, Gate>();
+/** A place for one chain read, or undefined when there is none to give. `done` frees it, whether or not it was ever reached. */
+function chainPlace(d: ApiDeps, ip: string | undefined): { ready: Promise<void>; done: () => void } | undefined {
+  let g = gates.get(d);
+  if (!g) gates.set(d, (g = { active: 0, waiting: [], byIp: new Map() }));
+  const key = ip === undefined ? undefined : ipKey(ip);
+  if (key !== undefined && (g.byIp.get(key) ?? 0) >= CHAIN_READS_PER_IP) return undefined;
+  if (g.active >= CHAIN_READS && g.waiting.length >= CHAIN_WAITING) return undefined;
+  if (key !== undefined) g.byIp.set(key, (g.byIp.get(key) ?? 0) + 1);
+  let held = false, over = false, go!: () => void;
+  const ready = new Promise<void>((resolve) => { go = () => { held = true; g.active++; resolve(); }; });
+  if (g.active < CHAIN_READS) go();
+  else g.waiting.push(go);
+  const done = () => {
+    if (over) return;
+    over = true;
+    if (key !== undefined) { const n = g.byIp.get(key)! - 1; if (n) g.byIp.set(key, n); else g.byIp.delete(key); }
+    if (held) { g.active--; g.waiting.shift()?.(); }
+    else g.waiting.splice(g.waiting.indexOf(go), 1);
+  };
+  return { ready, done };
+}
 
 export type Refusal = { ok: false; status: number; error: string };
 export type UploadResult = { ok: true; stored: StoredLadder; replaced: boolean } | Refusal;
@@ -412,11 +439,15 @@ function judge(d: ApiDeps, flight: Inflight, l: { account: PublicKey; owner: Pub
   flight.decide("owner");
 }
 
-/** What `startUpload` hands back once the cheap checks pass: run it (queued if need be) to do the chain and proof checks. */
+/** Runs the proof checks, at once or in a queue; `urgent` ones go first. */
+export type Schedule = (job: () => Promise<UploadResult>, urgent: boolean) => Promise<UploadResult>;
+const atOnce: Schedule = (job) => job();
+
+/** What `startUpload` hands back once the cheap checks pass: run it to do the chain checks and then, through `schedule`, the proofs. */
 export interface PendingUpload {
-  run: (credit?: string) => Promise<UploadResult>;
+  run: (credit?: string, schedule?: Schedule) => Promise<UploadResult>;
   cancel: () => void;
-  /** The owner has no usable ladder: checked ahead of owners who have one. */
+  /** The account has no usable ladder: its proofs are checked ahead of replacements. */
   urgent: boolean;
 }
 
@@ -446,7 +477,7 @@ export function startUpload(bytes: Uint8Array, issued: number, signatureB64: str
   const hash = ladderHash(bytes);
   if (!signedBy(l.owner, uploadMessage(l, hash, issued), signatureB64)) return refuse(401, "signature");
   // The program may not be the one this build knows: nothing can be judged, and the owner is asked to try again.
-  if (d.live && !d.live.ok) return refuse(503, "retry");
+  if (d.live?.halted) return refuse(503, "retry");
   // 4. Rate and caps. Only the owner's own signed uploads spend the owner's budget, replacements included.
   const existing = d.store.get(l.account);
   if (existing && !existing.ladder.owner.equals(l.owner)) return refuse(409, "owner");
@@ -459,44 +490,33 @@ export function startUpload(bytes: Uint8Array, issued: number, signatureB64: str
   const who = l.owner.toBase58();
   if (busy.has(who)) return refuse(429, "queued");
   // A full queue turns the upload away before it takes an owner slot or token.
-  const urgent = !d.store.all().some((s) => s.ladder.owner.equals(l.owner) && !s.spent);
+  const urgent = !existing || !!existing.spent || !!existing.dead;
   if (queueFull?.(urgent)) return refuse(503, "busy");
-  if (!allow(d, "owner", who, cfg.maxUploadsPerOwner ?? DEFAULT_UPLOADS_PER_OWNER)) return refuse(429, "rate");
-  // Budgets count the proofs to be checked; the same ladder again has none.
-  if (existing?.hash !== hash) {
-    const proofs = l.depth * l.proofs[0].length;
-    if (ip !== undefined && !charge(d, "ip", ipKey(ip), proofs, cfg.maxProofsPerIp ?? DEFAULT_PROOFS_PER_IP)) return refuse(429, "rate");
-    if (!charge(d, "owner", who, proofs, cfg.maxProofsPerOwner ?? DEFAULT_PROOFS_PER_OWNER)) return refuse(429, "rate");
-  }
+  const place = chainPlace(d, ip);
+  if (!place) return refuse(503, "busy");
+  const refused = (r: Refusal) => { place.done(); return r; };
+  if (!allow(d, "owner", who, cfg.maxUploadsPerOwner ?? DEFAULT_UPLOADS_PER_OWNER)) return refused(refuse(429, "rate"));
   const capped = capsRefusal(l, existing, d, bytes.length);
-  if (capped) return capped;
+  if (capped) return refused(capped);
   busy.add(who);
   let flights = inflightUploads.get(d);
   if (!flights) inflightUploads.set(d, (flights = new Map()));
   const flightKey = inflightKey(l.account, l.owner);
   let decide!: (v: Verdict) => void;
   const verdict = new Promise<Verdict>((r) => { decide = r; });
-  let start!: () => void;
-  const started = new Promise<void>((r) => { start = r; });
-  const probe = async () => {
-    if (flight.reading || flight.decided) return;
-    flight.reading = true;
-    flight.start();
-    try {
-      judge(d, flight, l, (await d.chain.load(l.account, l.market)).account);
-    } catch {
-      flight.decide("error");
-    }
-  };
-  const flight: Inflight = { issued, verdict, decided: false, decide: (v) => { if (!flight.decided) { flight.decided = true; decide(v); } }, started, start, waiters: 0, probe };
+  const flight: Inflight = { issued, verdict, decided: false, decide: (v) => { if (!flight.decided) { flight.decided = true; decide(v); } }, waiters: 0 };
   flights.set(flightKey, flight);
   let released = false;
-  const release = () => { if (!released) { released = true; flight.start(); flight.decide("error"); busy!.delete(who); if (flights!.get(flightKey) === flight) flights!.delete(flightKey); } };
+  const release = () => { if (!released) { released = true; place.done(); flight.decide("error"); busy!.delete(who); if (flights!.get(flightKey) === flight) flights!.delete(flightKey); } };
   return {
     cancel: release,
     urgent,
-    run: async (creditHeader = credit) => {
-      try { return await finishUpload(bytes, l, hash, issued, d, flight, creditHeader); } finally { release(); }
+    run: async (creditHeader = credit, schedule = atOnce) => {
+      const upload: Upload = { bytes, l, hash, issued, d, flight, ip, credit: creditHeader };
+      try {
+        const checked = await checkChain(upload, place);
+        return "ok" in checked ? checked : await schedule(() => checkProofs(upload, checked), urgent);
+      } finally { release(); }
     },
   };
 }
@@ -508,14 +528,14 @@ export function capsRefusal(l: LadderHeader, existing: StoredLadder | undefined,
   if (cfg.pool && !sameKey && d.store.countByKey(l.watchtower) >= cfg.pool.maxPerKey) return refuse(429, "key-cap");
   const ownerCap = cfg.maxPerOwner ?? DEFAULT_MAX_PER_OWNER, totalCap = cfg.maxTotal ?? DEFAULT_MAX_TOTAL;
   if (d.store.countByOwner(l.owner) + (existing ? 0 : 1) > ownerCap) return refuse(429, "cap");
-  if (d.store.size() + (existing ? 0 : 1) > totalCap) return refuse(429, "cap");
+  if (d.store.countLive() + (existing ? 0 : 1) > totalCap) return refuse(429, "cap");
   if (d.store.storedBytes() - (existing?.size ?? 0) + size > (cfg.maxStoredBytes ?? DEFAULT_MAX_STORED_BYTES)) return refuse(429, "cap");
   return undefined;
 }
 
 /**
  * For a delete just accepted by `checkDelete` with no ladder held: the signer's own upload of the account, if it is still waiting on the
- * chain read (or in the queue before it), else undefined. Its verdict resolves "owner" once the delete is on disk, "other" when the signer
+ * chain read, else undefined. Its verdict resolves "owner" once the delete is on disk, "other" when the signer
  * does not own the account (nothing is written, as for any stranger), "error" when the read failed. Same wait for the owner and a stranger.
  */
 export function heldDelete(d: ApiDeps, account: PublicKey, owner: PublicKey, issued: number): Inflight | undefined {
@@ -525,22 +545,17 @@ export function heldDelete(d: ApiDeps, account: PublicKey, owner: PublicKey, iss
 
 /** Most deletes that wait on one upload; the rest are answered 503 at once. One signed delete can be sent any number of times. */
 export const MAX_HELD_DELETES = 4;
-/** Longest (ms) a delete waits for its upload to reach the chain read, which may be queued behind others, before 503. */
-export const DEFAULT_DELETE_QUEUE_MS = 30_000;
 
-/** Waits for `f`'s verdict: up to `queueMs` for the chain read to begin, then up to `holdMs` for it to end. "error" means answer 503. */
-async function awaitVerdict(f: Inflight, holdMs: number, queueMs: number): Promise<Verdict> {
+/** Waits up to `holdMs` for `f`'s verdict. "error" means answer 503. */
+async function awaitVerdict(f: Inflight, holdMs: number): Promise<Verdict> {
   if (f.waiters >= MAX_HELD_DELETES) return "error";
   f.waiters++;
-  const timers: NodeJS.Timeout[] = [];
-  const limit = (ms: number) => new Promise<"limit">((resolve) => { timers.push(setTimeout(() => resolve("limit"), ms)); });
   try {
-    if ((await Promise.race([f.started.then(() => "go" as const), limit(queueMs)])) === "limit") return "error";
-    const v = await Promise.race([f.verdict, limit(holdMs)]);
-    return v === "limit" ? "error" : v;
+    return await within(holdMs, f.verdict);
+  } catch {
+    return "error";
   } finally {
     f.waiters--;
-    for (const t of timers) clearTimeout(t);
   }
 }
 
@@ -574,24 +589,30 @@ function settle(l: Ladder, issued: number, d: ApiDeps, flight: Inflight, size: n
   return { ok: true, existing };
 }
 
-/** Checks 5 to 10: the chain as it is now, then every proof. Stores the ladder only when all pass. Run one at a time. */
-async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, issued: number, d: ApiDeps, flight: Inflight, credit?: string): Promise<UploadResult> {
+interface Upload { bytes: Uint8Array; l: Ladder; hash: string; issued: number; d: ApiDeps; flight: Inflight; ip?: string; credit?: string }
+
+/**
+ * Checks 5 to 9: the chain as it is now. Answers the upload when it is refused, or is the held ladder again; otherwise hands back the
+ * account, whose values the proofs are checked against.
+ */
+async function checkChain({ bytes, l, hash, issued, d, flight, ip, credit }: Upload, place: { ready: Promise<void>; done: () => void }): Promise<UploadResult | { a: ChainAccount; slot: number }> {
   const cfg = d.config;
   const first = d.store.get(l.account);
   if (first && !first.ladder.owner.equals(l.owner)) return refuse(409, "owner");
-  // Checked again here: the owner may have deleted the ladder while this upload waited in the queue.
+  await place.ready;
+  // The owner may have deleted the ladder while this upload waited for its read.
   if (!first && !uploadAfterDelete(issued, d.store.tombstone(l.account), l.owner)) return refuse(409, "deleted");
   const capped = capsRefusal(l, first, d, bytes.length);
   if (capped) return capped;
   // 5 to 9. Against the chain as it is now.
   let s: ChainState;
-  flight.reading = true;
-  flight.start();
   try {
-    s = await d.chain.load(l.account, l.market);
+    s = await within(cfg.chainTimeoutMs ?? DEFAULT_CHAIN_TIMEOUT_MS, d.chain.load(l.account, l.market));
   } catch {
     flight.decide("error");
     return refuse(503, "chain");
+  } finally {
+    place.done();
   }
   const a = s.account;
   // The chain has answered, so a delete waiting on it can be settled: made durable if the signer owns the account, else left alone.
@@ -600,8 +621,8 @@ async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, issued: 
   if (a.status !== "Open") return refuse(409, "closed");
   if (!a.owner.equals(l.owner) || !a.market.equals(l.market)) return refuse(409, "owner");
   // Nothing can ever refresh it: said before any proof is checked or any credit spent, and only once the program has been read again.
-  if (proofOutdated(a, cfg.proof)) return d.live && (await d.live.check(true)).status !== "match" ? refuse(503, "retry") : refuse(409, "outdated");
-  if (d.live && !d.live.ok) return refuse(503, "retry");
+  if (proofOutdated(a, cfg.proof)) return d.live && (await d.live.check()).status !== "match" ? refuse(503, "retry") : refuse(409, "outdated");
+  if (d.live?.halted) return refuse(503, "retry");
   if (!sameBytes(a.commitment, l.commitment)) return refuse(409, "commitment");
   if (a.paramsVersion !== l.paramsVersion) return refuse(409, "params");
   if (!s.entry || !s.entry.refresher.equals(l.watchtower) || !sameBytes(s.entry.commitment, a.commitment)) return refuse(409, "entry");
@@ -631,6 +652,18 @@ async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, issued: 
     const held = again.existing, at = Math.max(held.issued, issued);
     return { ok: true, stored: at > held.issued ? d.store.put(bytes, at, Math.max(held.slot, s.slot ?? 0)) : held, replaced: true };
   }
+  // The budgets count the proofs to be checked; a made-up account or a stale ladder has cost none.
+  const proofs = l.depth * l.proofs[0].length;
+  if (ip !== undefined && !charge(d, "ip", ipKey(ip), proofs, cfg.maxProofsPerIp ?? DEFAULT_PROOFS_PER_IP)) return refuse(429, "rate");
+  if (!charge(d, "owner", l.owner.toBase58(), proofs, cfg.maxProofsPerOwner ?? DEFAULT_PROOFS_PER_OWNER)) return refuse(429, "rate");
+  return { a, slot: s.slot ?? 0 };
+}
+
+/** Check 10 and the store. Run one at a time. */
+async function checkProofs({ bytes, l, hash, issued, d, flight, credit }: Upload, { a, slot }: { a: ChainAccount; slot: number }): Promise<UploadResult> {
+  // Deleted, or out of room, while it waited: said before the work.
+  const still = settle(l, issued, d, flight, bytes.length);
+  if (!still.ok) return still;
   // 10. Every proof, with public inputs from the chain, the header and the grid, in a random order. One bad proof refuses the whole ladder.
   const ranges = ladderRanges(l.anchor, l.widthBps, l.stepBps, l.bandBps);
   for (const k of shuffled(l.depth * ranges.length)) {
@@ -659,7 +692,7 @@ async function finishUpload(bytes: Uint8Array, l: Ladder, hash: string, issued: 
   const existing = last.existing;
   // The upload time kept with the ladder only moves forward, so a delete must be signed after every upload it would undo (O-3).
   const at = Math.max(existing?.issued ?? 0, issued);
-  const stored = d.store.put(bytes, at, s.slot ?? 0);
+  const stored = d.store.put(bytes, at, slot);
   d.refreshLog?.add(existing ? "replace" : "upload", l.account, l.watchtower, { owner: l.owner });
   return { ok: true, stored, replaced: existing !== undefined };
 }
@@ -736,11 +769,21 @@ function parseKey(s: string): PublicKey | undefined {
   }
 }
 
-/** Runs uploads one at a time: urgent ones first, each kind in the order it came (an owner has at most one). */
+/** Runs uploads one at a time: urgent ones first, but every third goes to the others while any wait; each kind in the order it came. */
 class UploadQueue {
   private readonly urgent: (() => Promise<void>)[] = [];
   private readonly others: (() => Promise<void>)[] = [];
   private running = false;
+  /** Urgent jobs run while another kind waited. */
+  private passed = 0;
+  private next(): (() => Promise<void>) | undefined {
+    if (this.others.length && (this.passed >= 2 || !this.urgent.length)) {
+      this.passed = 0;
+      return this.others.shift();
+    }
+    if (this.others.length) this.passed++;
+    return this.urgent.shift();
+  }
   full(urgent: boolean): boolean {
     return this.running && (urgent ? this.urgent : this.others).length >= MAX_QUEUED_UPLOADS;
   }
@@ -753,7 +796,7 @@ class UploadQueue {
   private async drain(): Promise<void> {
     if (this.running) return;
     this.running = true;
-    for (let next; (next = this.urgent.shift() ?? this.others.shift()); ) await next();
+    for (let next; (next = this.next()); ) await next();
     this.running = false;
   }
 }
@@ -884,7 +927,7 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
   const tokenSlot = (ip: string) => (d.state ? d.state.keyFor("token", ip) : ip);
   const tokenFailureCap = d.config.maxTokenFailuresPerIp ?? DEFAULT_TOKEN_FAILURES_PER_IP;
   const readOwner = (account: PublicKey): { owner: PublicKey; key: PublicKey } | undefined => {
-    const stored = d.store.get(account);
+    const stored = d.store.get(account) ?? d.store.aside(account);
     if (stored) return { owner: stored.ladder.owner, key: stored.ladder.watchtower };
     const h = d.refreshLog?.holder(account.toBase58());
     return h ? { owner: new PublicKey(h.owner), key: new PublicKey(h.key) } : undefined;
@@ -1042,11 +1085,11 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
         const body = await readBody(req);
         if (body === null) return send(res, 413, { error: "too-large" });
         // Everything cheap runs here, before the queue, so junk and over-limit requests never take one of its slots.
-        // A full queue is checked inside, before the owner's slot and token are spent; nothing awaits between that check and the run.
+        // A full queue is turned away inside, before the owner's slot and token are spent, and again once the chain has been read.
         const credit = header(req, "ringside-credit");
         const p = startUpload(body, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d, clientIp(req), (urgent) => queue.full(urgent), credit);
         if (!("run" in p)) return send(res, p.status, { error: p.error }, p.error === "retry" ? { "retry-after": "30" } : undefined);
-        const r = await queue.run(() => p.run(), p.urgent);
+        const r = await p.run(undefined, (job, urgent) => (queue.full(urgent) ? Promise.resolve(refuse(503, "busy")) : queue.run(job, urgent)));
         if (!r.ok) return send(res, r.status, { error: r.error }, r.error === "retry" ? { "retry-after": "30" } : undefined);
         const l = r.stored.ladder;
         return send(res, r.replaced ? 200 : 201, { ladder: r.stored.hash, firstSeq: l.firstSeq.toString(), depth: l.depth });
@@ -1059,7 +1102,10 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
           const who = authorize(req, account);
           if (typeof who !== "string") return send(res, who.status, { error: who.error });
           const s = d.store.get(account);
-          if (!s) return send(res, 404, { error: "none" });
+          if (!s) {
+            const a = d.store.aside(account);
+            return send(res, 404, a ? { error: "set-aside", reason: a.reason, at: a.at } : { error: "none" });
+          }
           return send(res, 200, { ladder: s.hash, firstSeq: s.ladder.firstSeq.toString(), depth: s.ladder.depth });
         }
         const claimed = parseKey(header(req, "x-ringside-owner") ?? "");
@@ -1069,8 +1115,7 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
         // The signer's own upload of this account is waiting on the chain read: the answer waits too, so a 204 means the delete is durable.
         const hold = !r.deleted && claimed ? heldDelete(d, account, claimed, parseIssued(header(req, "x-ringside-issued"))) : undefined;
         if (hold) {
-          void hold.probe();
-          const v = await awaitVerdict(hold, d.config.deleteHoldMs ?? DEFAULT_DELETE_HOLD_MS, d.config.deleteQueueMs ?? DEFAULT_DELETE_QUEUE_MS);
+          const v = await awaitVerdict(hold, d.config.deleteHoldMs ?? DEFAULT_DELETE_HOLD_MS);
           if (v === "error") return send(res, 503, { error: "retry" }, { "retry-after": "5" });
         }
         return send(res, 204);

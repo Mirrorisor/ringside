@@ -85,7 +85,7 @@ export type AlertReason =
   | "ahead" // a refresh is due but the ladder starts at a later seq than the account's
   | "outOfBand"; // a refresh is due but no range of the ladder fits the mark
 
-export type SkipReason = "pendingClose" | "notDue" | "noMark" | "backoff" | "market";
+export type SkipReason = "pendingClose" | "notDue" | "noMark" | "backoff" | "market" | "error";
 
 export interface RefreshAction {
   kind: "refresh";
@@ -232,7 +232,14 @@ export function planOne(w: Watched, watchtower: PublicKey, now: number, blocked?
  * Drops and alerts come every pass while their cause holds; the loop sends each to the trader once per ladder hash and reason.
  */
 export function planWatch(p: WatchPlanInput): WatchAction[] {
-  const actions = p.watched.map((w) => planOne(w, p.watchtower, p.now, p.blocked, p.pool, p.proof));
+  const actions = p.watched.map((w): WatchAction => {
+    // One ladder that cannot be planned is left out of this pass, and only that one.
+    try {
+      return planOne(w, p.watchtower, p.now, p.blocked, p.pool, p.proof);
+    } catch {
+      return { kind: "skip", account: w.ladder.account, hash: w.hash, reason: "error" };
+    }
+  });
   const order = (x: WatchAction): number => (x.kind === "refresh" ? 0 : x.kind === "drop" ? 1 : x.kind === "alert" ? 2 : 3);
   return actions.sort((x, y) => order(x) - order(y) || (x.kind === "refresh" && y.kind === "refresh" ? x.urgency - y.urgency : 0));
 }
