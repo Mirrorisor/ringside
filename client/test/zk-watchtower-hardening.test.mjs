@@ -1249,7 +1249,8 @@ test("F4r1-L2: at most a few deletes wait on one upload; the rest are told to re
   }
 });
 
-test("F4r1-L1: the wait limit counts from the chain read, not from the queue: a queued owner's delete is not timed out by the queue", async () => {
+// The wait used to include the queue. A delete now reads the chain for itself, so it waits for nobody else's upload at all.
+test("F4r1-L1: a queued owner's delete is not timed out by the queue: it is answered while the queue is still busy", async () => {
   const dir = tmp();
   try {
     const g = gated();
@@ -1263,11 +1264,10 @@ test("F4r1-L1: the wait limit counts from the chain read, not from the queue: a 
       const post = s.post(upload(ladder(), NOW - 5)); // the owner's, queued behind it
       await sleep(50);
       const del1 = httpDelete(s, NOW);
-      await sleep(500);
-      assert.equal(await settledWithin(del1, 1), false, "still waiting after 3 hold limits, because its own chain read has not begun");
-      g.release();
+      assert.equal(await settledWithin(del1, 500), true, "answered while the other upload is still on the chain");
       assert.equal((await del1).status, 204);
       assert.equal(new LadderDir(dir).tombstone(ACCOUNT)?.issued, NOW);
+      g.release();
       await slow;
       assert.equal((await post).status, 409);
     } finally {

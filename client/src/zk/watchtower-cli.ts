@@ -11,7 +11,8 @@
  * /run/zk/watchtower.json), or ZK_WATCHTOWER_KEYPAIRS (comma separated paths) for a key pool with ZK_WATCHTOWER_MAX_PER_KEY positions per
  * key (default 100; each new position is given a random key with room, GET /v1/info); ZK_WATCHTOWER_DATA (ladders, default /data/zk-watchtower); ZK_WATCHTOWER_VKEY (the refresh key, default the image's
  * /app/zk/refresh_vkey.json, with open_vkey.json and settle_vkey.json beside it; the three must match the IDL's KEYS_FINGERPRINT); ZK_WATCHTOWER_CLUSTER (default devnet); ZK_WATCHTOWER_MAX_PER_OWNER / ZK_WATCHTOWER_MAX_TOTAL (20 / 2000);
- * ZK_WATCHTOWER_MAX_SENDS (refreshes per pass, 20); ZK_WATCHTOWER_HEALTH_PORT (GET /health, default 8794); ZK_WATCHTOWER_WEBHOOK, else
+ * ZK_WATCHTOWER_MAX_SENDS (refreshes per pass, 20); ZK_WATCHTOWER_CONCURRENCY (in flight at once, 8); ZK_WATCHTOWER_PRIORITY_FEE
+ * (micro-lamports per compute unit, 10,000, capped at 1,000,000); ZK_WATCHTOWER_MAX_STORED_MB (ladders on disk, 256); ZK_WATCHTOWER_HEALTH_PORT (GET /health, default 8794); ZK_WATCHTOWER_WEBHOOK, else
  * ALERT_WEBHOOK_URL (operator alerts).
  * ZK_WATCHTOWER_OPERATOR_TOKEN (optional, at least 32 characters or the service refuses to start) is the bearer token for the full GET /v1/log and
  * GET /v1/ladder/:account; the public gets hourly counts only. ZK_WATCHTOWER_TRUSTED_PROXY (the Caddy service name or IP) is the one peer whose
@@ -30,10 +31,11 @@ import { loadKeeperKeypair } from "./keeper.js";
 import type { LadderCluster } from "./ladder.js";
 import { zkProgram } from "./program.js";
 import { proofOfIdl } from "./proofid.js";
-import { saveApiState, trustedProxyFromEnv, watchtowerHandler } from "./watchtower-api.js";
+import { DEFAULT_MAX_STORED_BYTES, capsRefusal, saveApiState, trustedProxyFromEnv, watchtowerHandler } from "./watchtower-api.js";
 import { ApiStateFile } from "./watchtower-state.js";
-import { authorityClash, readWatched, refreshSender, uploadChain } from "./watchtower-chain.js";
-import { operatorConditions, runWatchPass, type TraderNotice } from "./watchtower-service.js";
+import { authorityClash, computeUnitPrice, readWatched, refreshSender, uploadChain } from "./watchtower-chain.js";
+import { LiveProof } from "./watchtower-live.js";
+import { DEFAULT_CONCURRENCY, operatorConditions, runWatchPass, type TraderNotice } from "./watchtower-service.js";
 import { LadderDir } from "./watchtower-store.js";
 import { DEFAULT_MAX_PER_KEY, KeyPool } from "./watchtower-keys.js";
 import { RefreshLog } from "./watchtower-log.js";
@@ -89,6 +91,10 @@ async function main() {
   const maxTotal = int("ZK_WATCHTOWER_MAX_TOTAL", 2000);
   const maxPerKey = int("ZK_WATCHTOWER_MAX_PER_KEY", DEFAULT_MAX_PER_KEY, 1);
 
+  const concurrency = int("ZK_WATCHTOWER_CONCURRENCY", DEFAULT_CONCURRENCY, 1, 64);
+  const maxStoredBytes = int("ZK_WATCHTOWER_MAX_STORED_MB", DEFAULT_MAX_STORED_BYTES / 1048576, 1, 100_000) * 1048576;
+  const priorityFee = computeUnitPrice(process.env.ZK_WATCHTOWER_PRIORITY_FEE);
+
   const signers = keyPaths.map((p) => loadKeeperKeypair(p));
   const signer = signers[0];
   const pool = signers.length > 1 ? new KeyPool(signers.map((k) => k.publicKey), maxPerKey) : undefined;
@@ -107,8 +113,13 @@ async function main() {
   const monitor = new Monitor(process.env.ZK_WATCHTOWER_WEBHOOK?.trim() || process.env.ALERT_WEBHOOK_URL, fetch, "ringside watchtower");
   monitor.serve(healthPort, Math.max(60_000, interval * 6_000));
   const proxy = await trustedProxyFromEnv(process.env.ZK_WATCHTOWER_TRUSTED_PROXY, 60_000, log); // Caddy only; unset = socket address only
+  // What the program on chain accepts, against the IDL. Looked at again every pass; until it matches, nothing is sent, set aside or taken.
+  const live = new LiveProof(conn, programId, proof);
+  const found = await live.check();
+  if (found.status !== "match") log(`halted until the program matches this build: ${found.why}`);
   apiDeps = {
-    config: { cluster, programId, proof, watchtower: signer.publicKey, pool, maxPerOwner, maxTotal, operatorToken: process.env.ZK_WATCHTOWER_OPERATOR_TOKEN?.trim() || undefined },
+    live,
+    config: { cluster, programId, proof, watchtower: signer.publicKey, pool, maxPerOwner, maxTotal, maxStoredBytes, operatorToken: process.env.ZK_WATCHTOWER_OPERATOR_TOKEN?.trim() || undefined },
     trustProxy: proxy.trust, warn: log,
     store, refreshLog, chain: uploadChain(conn, program), verify: refreshVerifier(vkey), now: () => Math.floor(Date.now() / 1000),
     // Read marks and rate limits survive a restart (api-state.json in the data folder).
@@ -121,13 +132,15 @@ async function main() {
   const backoff = new RefreshBackoff();
   const told = new Set<string>();
   const events = new Map<string, { at: number; message: string }>();
-  const send = refreshSender(conn, program, signers);
+  const send = refreshSender(conn, program, signers, { priorityFee });
+  const caps = apiDeps;
   // Trader notices go out by web push in a later PR; until then they are logged with short ids.
   const notify = (n: TraderNotice) => { if (n.reason !== "refreshed") log(`notice ${n.reason}: ${n.account.toBase58().slice(0, 6)}`); };
   for (;;) {
     try {
       const r = await runWatchPass({
-        store, watchtower: signer.publicKey, proof, pool, refreshLog, backoff, notify, log, maxSends,
+        store, watchtower: signer.publicKey, proof, pool, refreshLog, backoff, notify, log, maxSends, concurrency, live,
+        room: (ladder, size) => !capsRefusal(ladder, undefined, caps, size),
         read: async (wanted) => {
           const read = await readWatched(conn, program, wanted);
           const clash = signers.flatMap((k) => authorityClash(read.states.values(), k.publicKey));
@@ -140,7 +153,8 @@ async function main() {
         },
         send,
       }, told);
-      if (r.refreshed || r.failed || r.dropped) log(`pass: ${r.covered} covered, ${r.refreshed} refreshed, ${r.failed} failed, ${r.dropped} dropped`);
+      if (r.halted) log(`halted: ${r.halted}`);
+      if (r.refreshed || r.failed || r.dropped || r.restored || r.unconfirmed) log(`pass: ${r.covered} covered, ${r.refreshed} refreshed, ${r.failed} failed, ${r.unconfirmed} unconfirmed, ${r.dropped} set aside, ${r.restored} restored`);
       // The lowest balance across the keys raises the low-SOL alert: any key that runs dry stops its positions' refreshes.
       const balances = await Promise.all(signers.map((k) => conn.getBalance(k.publicKey, "confirmed")));
       const balance = BigInt(Math.min(...balances));

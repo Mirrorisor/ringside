@@ -219,10 +219,10 @@ services:
     security_opt: ["no-new-privileges:true"]
     mem_limit: 512m
     pids_limit: 128
-    # Healthy while the node process (PID 1) is running. Not an HTTP check: when ZK_WATCHTOWER is not 1 it idles on purpose without
-    # listening. While it runs, GET /health on 8794 says whether passes are finishing.
+    # With ZK_WATCHTOWER=1, healthy while GET /health says passes are finishing. Otherwise it idles on purpose without listening, and
+    # healthy means the node process (PID 1) is running.
     healthcheck:
-      test: ["CMD", "node", "-e", "process.exit(require('fs').readFileSync('/proc/1/cmdline','utf8').includes('watchtower-cli')?0:1)"]
+      test: ["CMD", "node", "-e", "if(process.env.ZK_WATCHTOWER==='1'){fetch('http://127.0.0.1:'+(process.env.ZK_WATCHTOWER_HEALTH_PORT||8794)+'/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))}else{process.exit(require('fs').readFileSync('/proc/1/cmdline','utf8').includes('watchtower-cli')?0:1)}"]
       interval: 30s
       timeout: 5s
       start_period: 30s

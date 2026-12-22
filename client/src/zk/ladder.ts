@@ -25,10 +25,13 @@ const CLUSTERS: readonly LadderCluster[] = ["devnet", "mainnet", "localnet"];
 export const BAND_BUCKETS_BPS = [1000, 2000, 3000] as const;
 export type BandBps = (typeof BAND_BUCKETS_BPS)[number];
 
-/** Decision 3 sets 10; the format allows up to 20 so the depth can change without a new version. */
+/**
+ * Decision 3 sets the depth at 10. The limits are what the builder makes and no more, since every proof costs the watchtower a check and a
+ * place on disk: 10 seqs, and 48 ranges (the narrowest listed width, 15%, at the widest band).
+ */
 export const DEFAULT_DEPTH = 10;
-export const MAX_DEPTH = 20;
-export const MAX_RANGES = 64;
+export const MAX_DEPTH = DEFAULT_DEPTH;
+export const MAX_RANGES = 48;
 /** a (48) || b (96) || c (48): the compressed BLS12-381 points `encodeProof` makes and the program verifies. */
 const A_BYTES = 48, B_BYTES = 96, C_BYTES = 48;
 export const PROOF_BYTES = A_BYTES + B_BYTES + C_BYTES;
@@ -74,6 +77,9 @@ export interface Ladder {
   /** `proofs[s][r]`: the proof for seq `firstSeq + s` and range `r` of `ladderRanges(...)`, lowest centre first. */
   proofs: ProofBytes[][];
 }
+
+/** A ladder without its proofs: what the watchtower keeps in memory. */
+export type LadderHeader = Omit<Ladder, "proofs">;
 
 export class LadderError extends Error {
   constructor(public readonly code: string, message: string) {
@@ -274,7 +280,7 @@ export function ladderHash(encoded: Uint8Array): string {
 export function proofFor(l: Ladder, seq: bigint, range: number): ProofBytes | undefined {
   const s = seq - l.firstSeq;
   if (s < 0n || s >= BigInt(l.depth)) return undefined;
-  return l.proofs[Number(s)][range];
+  return l.proofs[Number(s)]?.[range];
 }
 
 // ---- messages the owner's wallet signs (docs/watchtower.md "Upload and delete") ----

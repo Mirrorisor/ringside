@@ -3,7 +3,7 @@
  * market, in batched `getMultipleAccountsInfo` calls. Turns anchor-decoded accounts into the planner's and the upload checks' views.
  * Reads only; nothing here signs.
  */
-import { PublicKey, Transaction, sendAndConfirmTransaction, type Connection, type Keypair } from "@solana/web3.js";
+import { ComputeBudgetProgram, PublicKey, Transaction, type Connection, type Keypair } from "@solana/web3.js";
 import { marketView, withPythMarks, type ZkMarketView, type ZkStatus } from "./keeper.js";
 import { refreshDelegatedIx, refresherPda, type ZkProgram } from "./program.js";
 import { PYTH_MAX_AGE_SECS } from "./pythmark.js";
@@ -33,6 +33,8 @@ export interface WatchedMarket extends WatchMarket {
 export interface WatchedState extends ChainState {
   account?: WatchedAccount;
   market?: WatchedMarket;
+  /** The context slot of the read that returned the account and its entry. */
+  slot?: number;
 }
 
 /** Anchor-decoded `ZkAccount` -> the views the planner and the upload checks use. */
@@ -54,14 +56,14 @@ export function watchedEntry(raw: any): WatchEntry {
 
 /**
  * The mark a refresh would land at, or undefined when the program would refuse it: an authority mark older than the market's
- * `max_mark_age_slots`, a Pyth price that is missing, refused or older than 120 s, or a perps-priced market (not served, as in the keeper).
+ * `max_mark_age_slots`, a Pyth price that is missing, refused, published more than 120 s ago or posted more than `max_mark_age_slots` ago,
+ * or a perps-priced market (not served, as in the keeper).
  */
 export function usableMark(v: ZkMarketView, slot: number, now: number): bigint | undefined {
   const mark = v.markQ64 ?? 0n;
   if (mark <= 0n) return undefined;
   if (v.priceSource?.kind === "pyth") {
     if (v.pythStatus !== "ok" || v.markTs === undefined || now - v.markTs > PYTH_MAX_AGE_SECS) return undefined;
-    return mark;
   }
   if (v.priceSource?.kind === "perps") return undefined;
   const at = v.markSlot ?? 0;
@@ -78,14 +80,22 @@ export function watchedMarket(address: PublicKey, raw: any, view: ZkMarketView, 
 }
 
 const BATCH = 100;
+type Conn = Pick<Connection, "getMultipleAccountsInfo" | "getSlot" | "getBlockTime"> & Partial<Pick<Connection, "getMultipleAccountsInfoAndContext">>;
 
-async function infos(conn: Pick<Connection, "getMultipleAccountsInfo">, keys: PublicKey[]) {
+/** The accounts at `keys`, and the oldest context slot among the batches when the connection reports it. */
+async function infos(conn: Conn, keys: PublicKey[]) {
   const out: ({ owner: PublicKey; data: Uint8Array } | null)[] = [];
-  for (let i = 0; i < keys.length; i += BATCH) out.push(...(await conn.getMultipleAccountsInfo(keys.slice(i, i + BATCH), "confirmed")));
-  return out;
+  let slot: number | undefined;
+  for (let i = 0; i < keys.length; i += BATCH) {
+    const batch = keys.slice(i, i + BATCH);
+    if (conn.getMultipleAccountsInfoAndContext) {
+      const r = await conn.getMultipleAccountsInfoAndContext(batch, "confirmed");
+      slot = Math.min(slot ?? r.context.slot, r.context.slot);
+      out.push(...r.value);
+    } else out.push(...(await conn.getMultipleAccountsInfo(batch, "confirmed")));
+  }
+  return Object.assign(out, { slot });
 }
-
-type Conn = Pick<Connection, "getMultipleAccountsInfo" | "getSlot" | "getBlockTime">;
 
 /**
  * Reads every position in `wanted` (account and market keys), its refresher entry and its market, plus the slot and time read after
@@ -126,6 +136,7 @@ export async function readWatched(conn: Conn, program: ZkProgram, wanted: readon
   const states = new Map<string, WatchedState>();
   wanted.forEach((w, i) => {
     const s: WatchedState = { entry: null, market: markets.get(w.market.toBase58()) };
+    if (acctInfos.slot !== undefined && entryInfos.slot !== undefined) s.slot = Math.min(acctInfos.slot, entryInfos.slot);
     const ai = acctInfos[i];
     if (ai && ai.owner.equals(pid)) {
       try { s.account = watchedAccount(w.account, coder.decode(accountName(program, "zkaccount"), ai.data)); } catch { /* not an account */ }
@@ -159,14 +170,55 @@ export async function refreshInstructions(program: ZkProgram, refresher: PublicK
   });
 }
 
-/** Sends one planned refresh, signed only by the watchtower key the position delegated to, and waits for it to confirm. */
-export function refreshSender(conn: Connection, program: ZkProgram, signers: Keypair | readonly Keypair[]) {
+/** Micro-lamports per compute unit: the default, and the most the setting may ask for (400,000 units at the cap is 0.0004 SOL). */
+export const DEFAULT_PRIORITY_FEE = 10_000;
+export const MAX_PRIORITY_FEE = 1_000_000;
+/** The compute unit price from the setting's text: unset is the default, more than the cap is the cap. */
+export function computeUnitPrice(setting: string | undefined): number {
+  const raw = setting?.trim();
+  if (!raw) return DEFAULT_PRIORITY_FEE;
+  if (!/^[0-9]{1,15}$/.test(raw)) throw new Error("bad ZK_WATCHTOWER_PRIORITY_FEE (micro-lamports per compute unit)");
+  return Math.min(Number(raw), MAX_PRIORITY_FEE);
+}
+
+/** How long one send waits for confirmation (ms) before the next pass's read is left to say whether it landed. */
+export const CONFIRM_MS = 5_000;
+/** A transaction that was sent and not confirmed in time. It may still land. */
+export class Unconfirmed extends Error {}
+
+const errorName = (program: { idl?: unknown }, err: unknown): string => {
+  const code = /"Custom":\s*(\d+)/.exec(JSON.stringify(err))?.[1];
+  const known = ((program.idl as { errors?: { name: string; code: number }[] } | undefined)?.errors ?? []).find((x) => String(x.code) === code);
+  return known ? `Error Code: ${known.name}` : JSON.stringify(err);
+};
+
+/** Waits up to `ms` for `signature`: resolves with it once confirmed, throws the program's error, or `Unconfirmed`. */
+export async function confirmFor(conn: Pick<Connection, "getSignatureStatuses">, signature: string, program: { idl?: unknown }, ms = CONFIRM_MS): Promise<string> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const status = (await conn.getSignatureStatuses([signature])).value[0];
+    if (status?.err) throw new Error(`transaction failed: ${errorName(program, status.err)}`);
+    if (status?.confirmationStatus === "confirmed" || status?.confirmationStatus === "finalized") return signature;
+    if (Date.now() >= end) throw new Unconfirmed("not confirmed in time");
+    await new Promise((r) => setTimeout(r, Math.min(400, ms)));
+  }
+}
+
+/** Sends one planned refresh, signed only by the watchtower key the position delegated to, and waits a few seconds for it to confirm. */
+export function refreshSender(conn: Connection, program: ZkProgram, signers: Keypair | readonly Keypair[], o: { priorityFee?: number; confirmMs?: number } = {}) {
   const byKey = new Map((Array.isArray(signers) ? signers : [signers as Keypair]).map((k) => [k.publicKey.toBase58(), k]));
   return async (a: RefreshAction, s: WatchedState): Promise<string> => {
     const signer = byKey.get(a.refresher.toBase58());
     if (!signer) throw new Error("no keypair for the position's watchtower key");
-    const tx = new Transaction().add(...(await refreshInstructions(program, signer.publicKey, a, s)));
-    return sendAndConfirmTransaction(conn, tx, [signer], { commitment: "confirmed" });
+    const tx = new Transaction();
+    const price = o.priorityFee ?? DEFAULT_PRIORITY_FEE;
+    if (price > 0) tx.add(ComputeBudgetProgram.setComputeUnitPrice({ microLamports: price }));
+    tx.add(...(await refreshInstructions(program, signer.publicKey, a, s)));
+    tx.feePayer = signer.publicKey;
+    tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
+    tx.sign(signer);
+    const signature = await conn.sendRawTransaction(tx.serialize(), { preflightCommitment: "confirmed" });
+    return confirmFor(conn, signature, program, o.confirmMs);
   };
 }
 
