@@ -6,7 +6,7 @@ import {
   openingCapTokens, openingLimitBps, quoteCross, quoteCrossSteps, stepTotals,
 } from "../dist/openingquote.js";
 import { readFileSync } from "node:fs";
-import { DEFAULT_WINDOW_SLOTS, LAUNCH_CAP_BPS, LIMIT_OPTIONS, WINDOW_OPTIONS, countdown, launchWindow, limitText, multipleText, openingPanel, openingWindows, priceText, solText, tokenText } from "../dist/openingview.js";
+import { SELL_PAUSE_NOTE, sellPauseText, DEFAULT_WINDOW_SLOTS, LAUNCH_CAP_BPS, LIMIT_OPTIONS, WINDOW_OPTIONS, countdown, launchWindow, limitText, multipleText, openingPanel, openingWindows, priceText, solText, tokenText } from "../dist/openingview.js";
 
 const SOL = 1_000_000_000n;
 const curve = (over = {}) => ({
@@ -15,10 +15,10 @@ const curve = (over = {}) => ({
   batchGrossLamports: 0n, batchDepositors: 0n, batchTokensOut: 0n, batchSpentLamports: 0n, ...over,
 });
 
-test("the launch form offers 1, 2 and 5 minutes, defaulting to 2, with the 40% cap", () => {
+test("the launch form offers 1, 2 and 5 minutes, defaulting to 2, with the 25% cap", () => {
   assert.deepEqual(WINDOW_OPTIONS.map((o) => o.slots), [150, 300, 750]);
   assert.equal(DEFAULT_WINDOW_SLOTS, 300);
-  assert.equal(LAUNCH_CAP_BPS, 4_000);
+  assert.equal(LAUNCH_CAP_BPS, 2_500);
 });
 
 test("the countdown rounds slots up to whole seconds", () => {
@@ -32,7 +32,7 @@ test("a launch without a window shows no panel", () => {
   assert.deepEqual(openingPanel(curve({ openingStatus: OPENING_NONE, windowEndSlot: 0n }), 5n, null, 0n), { phase: "none" });
 });
 
-test("an empty window shows the countdown and a worst case about 1.44x the launch price (the 1.43x of the plan plus 1% fees)", () => {
+test("an empty window shows the countdown and a worst case about 1.24x the launch price (1.23x at a 25% cap, plus 1% fees)", () => {
   const p = openingPanel(curve(), 1_000n, null, 0n);
   assert.equal(p.phase, "window");
   assert.equal(p.slotsLeft, 300n);
@@ -40,7 +40,7 @@ test("an empty window shows the countdown and a worst case about 1.44x the launc
   assert.equal(p.lamportsPerMillion, 0n);
   assert.equal(p.preview, null);
   const m = Number(p.worstLamportsPerMillion) / Number(p.launchLamportsPerMillion);
-  assert.ok(m > 1.435 && m < 1.445, `worst case ${m}x`);
+  assert.ok(m > 1.235 && m < 1.245, `worst case ${m}x`);
 });
 
 test("a typed deposit previews what it would get if the window closed now", () => {
@@ -78,7 +78,7 @@ test("after the cross the wallet sees its tokens and refund until it claims", ()
   const p = openingPanel(c, 2_000n, { lamports: 3n * SOL, claimed: false }, 0n);
   assert.equal(p.phase, "crossed");
   assert.deepEqual(p.mine, { deposit: 3n * SOL, ...claimAmounts(3n * SOL, gross, fees.grossIn, out) });
-  assert.ok(p.mine.refund > 0n, "a 20 SOL batch overfills the 40% cap");
+  assert.ok(p.mine.refund > 0n, "a 20 SOL batch overfills the 25% cap");
   assert.equal(openingPanel(c, 2_000n, null, 0n).mine, null);
   assert.equal(openingPanel(c, 2_000n, { lamports: 3n * SOL, claimed: true }, 0n).mine, null);
 });
@@ -162,7 +162,7 @@ test("no limit choice is offered that no batch at the page's cap can reach", () 
   const reachable = (step) => openingLimitBps(step) * (c.virtualTokens - cap) < c.virtualTokens * 10_000n;
   const expected = [...Array(OPENING_NO_LIMIT_STEP).keys()].filter(reachable).reverse();
   assert.deepEqual(LIMIT_OPTIONS.slice(1).map((o) => o.step), expected);
-  assert.equal(LIMIT_OPTIONS[1].label, "Up to 1.42x the launch price");
+  assert.equal(LIMIT_OPTIONS[1].label, "Up to 1.225x the launch price");
   const html = read("app/index.html");
   assert.match(html, /id="oLimit"[\s\S]*No limit[^<]*fills first[\s\S]*id="oMarket"/);
 });
@@ -185,4 +185,22 @@ test("the page claims both ways, after graduation too, and recreates a closed to
   assert.match(main, /\$\("oClaimDev"\)\.addEventListener\("click", claimOpenDev\)/);
   assert.match(main, /devDepositLamports: bn\(c\.devDepositLamports\)/);
   assert.match(read("app/index.html"), /id="oClaimDev"[\s\S]*id="oMarket"/);
+});
+
+// ---- the sell pause after a cross ----
+test("after the cross the panel counts down to selling", () => {
+  const c = curve({ openingStatus: OPENING_CROSSED, openedSlot: 2_000n, batchGrossLamports: SOL, batchTokensOut: 1n, batchSpentLamports: SOL });
+  const at = (slot) => openingPanel(c, slot, null, 0n).sellSlotsLeft;
+  assert.deepEqual([at(2_000n), at(2_010n), at(2_299n), at(2_300n), at(9_000n)], [300n, 290n, 1n, 0n, 0n]);
+  assert.equal(sellPauseText(300n), "Selling opens in 2:00");
+  assert.equal(sellPauseText(1n), "Selling opens in 0:01");
+  assert.match(SELL_PAUSE_NOTE, /about 2 minutes after/);
+});
+
+test("the page says it before a deposit, holds the sell button and words a refused sell the same way", () => {
+  const main = read("app/main.ts");
+  assert.match(main, /p\.phase === "window"\)[\s\S]{0,600}SELL_PAUSE_NOTE/);
+  assert.match(main, /p\.phase === "crossed" && p\.sellSlotsLeft > 0n/);
+  assert.match(main, /SellingPaused[\s\S]{0,200}sellPauseText\(|sellPauseText\([\s\S]{0,200}SellingPaused/);
+  assert.match(main, /openedSlot: bn\(c\.openedSlot\)/);
 });

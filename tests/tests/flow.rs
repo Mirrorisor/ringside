@@ -1504,13 +1504,13 @@ fn launch_err(e: launch::LaunchError) -> u32 {
 #[tokio::test]
 #[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn windowed_launch_takes_deposits_then_crosses() {
-    let mut l = launch_with(300, 4_000, SOL).await.unwrap();
+    let mut l = launch_with(300, 2_500, SOL).await.unwrap();
     let (curve, mint, global) = (l.curve, l.mint, l.global);
     let trader = l.trader.insecure_clone();
     let c: launch::Curve = l.env.get(curve).await;
     assert_eq!(c.opening_status, launch::OPENING_WINDOW);
     assert_eq!(c.window_end_slot, c.created_slot + 300);
-    assert_eq!(c.batch_cap_tokens, 320_000_000 * launch::ONE_TOKEN, "40% of the curve supply");
+    assert_eq!(c.batch_cap_tokens, 200_000_000 * launch::ONE_TOKEN, "25% of the curve supply");
     // The dev buy waits in the batch like any other deposit: nothing bought, nothing locked yet.
     assert_eq!((c.dev_deposit_lamports, c.batch_gross_lamports, c.batch_depositors), (SOL, SOL, 1));
     assert_eq!((c.real_sol, c.dev_locked_tokens, c.virtual_sol), (0, 0, launch::INITIAL_VIRTUAL_SOL));
@@ -1579,7 +1579,7 @@ async fn windowed_launch_takes_deposits_then_crosses() {
 #[tokio::test]
 #[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn first_buy_after_the_window_crosses_inline() {
-    let mut l = launch_with(150, 4_000, 0).await.unwrap();
+    let mut l = launch_with(150, 2_500, 0).await.unwrap();
     let (curve, mint, global) = (l.curve, l.mint, l.global);
     let trader = l.trader.insecure_clone();
     let depositor = Keypair::new();
@@ -1619,7 +1619,7 @@ async fn cross_stops_at_the_cap_and_keeps_the_rest_for_refunds() {
 #[tokio::test]
 #[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn empty_window_crosses_to_an_open_curve() {
-    let mut l = launch_with(150, 4_000, 0).await.unwrap();
+    let mut l = launch_with(150, 2_500, 0).await.unwrap();
     let (curve, global) = (l.curve, l.global);
     let before: launch::Curve = l.env.get(curve).await;
     l.env.warp(151).await;
@@ -1717,12 +1717,57 @@ async fn opening_batch_lifecycle_pays_every_depositor_pro_rata() {
     assert_eq!(l.env.lamports(curve).await, rent + d.real_sol + d.creator_fees_owed + d.creator_fees_locked + (unspent - refunds));
 }
 
+/// H2: a curve that opened through a window takes no sells until `SELL_PAUSE_SLOTS` after the
+/// cross. A sell cannot be what crosses; buys and claims stay open.
+#[tokio::test]
+#[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
+async fn selling_waits_out_the_pause_after_the_cross() {
+    let mut l = launch_with(150, 2_500, 0).await.unwrap();
+    let (curve, mint, global) = (l.curve, l.mint, l.global);
+    let (trader, other) = (l.trader.insecure_clone(), Keypair::new());
+    l.env.fund(other.pubkey(), 10 * SOL).await;
+    for who in [&trader, &other] {
+        l.env.send(&[deposit_open_ix(who.pubkey(), global, mint, 2 * SOL)], &[who]).await.unwrap();
+    }
+    let (fee, insurance) = (l.env.fee_recipient, l.env.insurance);
+    let keeper = l.env.ctx.payer.pubkey();
+    let ata = get_associated_token_address(&trader.pubkey(), &mint);
+    let claim = |who: Pubkey| claim_open_ix(keeper, global, mint, who, get_associated_token_address(&who, &mint), fee, insurance);
+    let paused = launch_err(launch::LaunchError::SellingPaused);
+
+    // Window over, not crossed: a sell does not cross.
+    l.env.warp(151).await;
+    let e = l.env.send(&[(l.sell_ix)(1)], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), paused);
+    // Nor can a claim and a sell of what it delivers go in one transaction.
+    l.env.warp(1).await;
+    let e = l.env.send(&[claim(trader.pubkey()), (l.sell_ix)(launch::ONE_TOKEN)], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), paused);
+    let c: launch::Curve = l.env.get(curve).await;
+    assert_eq!(c.opening_status, launch::OPENING_WINDOW, "nothing happened");
+
+    l.env.warp(1).await;
+    l.env.send(&[claim(trader.pubkey())], &[]).await.unwrap();
+    let opened = l.env.get::<launch::Curve>(curve).await.opened_slot;
+    l.env.send(&[(l.buy_ix)(SOL)], &[&trader]).await.expect("buys stay open");
+    l.env.send(&[claim(other.pubkey())], &[]).await.expect("claims stay open");
+    let held = l.env.token_balance(ata).await;
+    assert!(held > 0);
+
+    l.env.ctx.warp_to_slot(opened + launch::SELL_PAUSE_SLOTS - 1).unwrap();
+    let e = l.env.send(&[(l.sell_ix)(held)], &[&trader]).await.unwrap_err();
+    assert_eq!(custom_error(e), paused, "the last paused slot");
+    l.env.ctx.warp_to_slot(opened + launch::SELL_PAUSE_SLOTS).unwrap();
+    l.env.send(&[(l.sell_ix)(held)], &[&trader]).await.expect("selling is open");
+    assert_eq!(l.env.token_balance(ata).await, 0);
+}
+
 /// M3: a pause stops every path that would cross a batch, the claims included. Once a
 /// batch has crossed, its claims keep working in a pause.
 #[tokio::test]
 #[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn a_pause_refuses_every_cross_and_leaves_claims_of_a_crossed_batch() {
-    let mut l = launch_with(150, 4_000, SOL / 2).await.unwrap();
+    let mut l = launch_with(150, 2_500, SOL / 2).await.unwrap();
     let (curve, mint, global) = (l.curve, l.mint, l.global);
     let (creator, a, b) = (l.creator.pubkey(), l.trader.insecure_clone(), Keypair::new());
     l.env.fund(b.pubkey(), 10 * SOL).await;
@@ -1764,7 +1809,7 @@ async fn a_pause_refuses_every_cross_and_leaves_claims_of_a_crossed_batch() {
 #[tokio::test]
 #[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn creator_cannot_deposit_into_own_opening_batch() {
-    let mut l = launch_with(150, 4_000, SOL / 2).await.unwrap();
+    let mut l = launch_with(150, 2_500, SOL / 2).await.unwrap();
     let (curve, mint, global) = (l.curve, l.mint, l.global);
     let creator = l.creator.insecure_clone();
     l.env.fund(creator.pubkey(), 150 * SOL).await;
@@ -1789,7 +1834,7 @@ async fn creator_cannot_deposit_into_own_opening_batch() {
 #[tokio::test]
 #[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
 async fn limit_prices_fill_from_the_top_and_hold_the_average_under_the_limit() {
-    let mut l = launch_with(150, 4_000, SOL).await.unwrap();
+    let mut l = launch_with(150, 2_500, SOL).await.unwrap();
     let (curve, mint, global) = (l.curve, l.mint, l.global);
     let (fee_recipient, insurance) = (l.env.fee_recipient, l.env.insurance);
     let keeper = l.env.ctx.payer.pubkey();
@@ -1885,12 +1930,14 @@ async fn curve_without_window_refuses_deposits() {
 async fn opening_window_arguments_are_checked() {
     use launch::LaunchError as E;
     for (window, cap, dev, want) in [
-        (200, 4_000, 0, E::BadOpeningWindow),
+        (200, 2_500, 0, E::BadOpeningWindow),
+        (300, 2_501, 0, E::BadOpeningCap),
+        (300, 4_000, 0, E::BadOpeningCap),
         (300, 4_001, 0, E::BadOpeningCap),
         (300, 999, 0, E::BadOpeningCap),
-        (0, 4_000, 0, E::BadOpeningCap),
+        (0, 2_500, 0, E::BadOpeningCap),
         // About 66M tokens on the fresh mainnet curve: over the 5% dev limit, window or not.
-        (300, 4_000, 2 * SOL, E::DevBuyTooLarge),
+        (300, 2_500, 2 * SOL, E::DevBuyTooLarge),
     ] {
         let want = launch_err(want);
         match launch_with(window, cap, dev).await {
@@ -2808,40 +2855,61 @@ async fn n2_young_curve_anchors_at_the_launch_price() {
     assert_eq!(m.band_anchor_q64, launch::initial_price_q64(), "anchored at the launch price");
 }
 
-/// Opening batch: a market waits for the cross, then anchors at the post-cross spot. Not the
-/// launch price (a big batch would put the first TWAP above the band and refuse opens) and
-/// not a spot pumped by a buy bundled with the create.
+/// Opening batch: a market waits for the cross and then for the sell pause, and anchors at the
+/// post-cross spot. Not the launch price (a big batch would put the first TWAP above the band and
+/// refuse opens) and not a spot pumped during the pause. Nothing can sell during the pause, so the
+/// price history since the cross holds only the cross price and buys above it.
 #[tokio::test]
 #[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
-async fn market_waits_for_the_cross_and_anchors_at_the_post_cross_spot() {
-    let mut l = launch_with(150, 4_000, 0).await.unwrap();
-    let trader = l.trader.insecure_clone();
-    let (mint, global, curve) = (l.mint, l.global, l.curve);
-    l.env.send(&[deposit_open_ix(trader.pubkey(), global, mint, 8 * SOL)], &[&trader]).await.unwrap();
-    let keeper = Keypair::new();
-    l.env.fund(keeper.pubkey(), 5 * SOL).await;
-    let (market, _) = Pubkey::find_program_address(&[perps::SEED_MARKET, mint.as_ref()], &perps::ID);
-    let (registry, _) = Pubkey::find_program_address(&[perps::SEED_REGISTRY], &perps::ID);
+async fn market_waits_for_the_cross_and_the_pause_and_anchors_at_the_post_cross_spot() {
+    for bought_in_pause in [0, 20 * SOL] {
+        let mut l = launch_with(150, 2_500, 0).await.unwrap();
+        let trader = l.trader.insecure_clone();
+        let (mint, global, curve) = (l.mint, l.global, l.curve);
+        l.env.send(&[deposit_open_ix(trader.pubkey(), global, mint, 8 * SOL)], &[&trader]).await.unwrap();
+        let keeper = Keypair::new();
+        l.env.fund(keeper.pubkey(), 5 * SOL).await;
+        let (market, _) = Pubkey::find_program_address(&[perps::SEED_MARKET, mint.as_ref()], &perps::ID);
+        let (registry, _) = Pubkey::find_program_address(&[perps::SEED_REGISTRY], &perps::ID);
+        let create = create_market_ix(keeper.pubkey(), curve, market, registry);
+        let not_ready = perps::PerpsError::OpeningNotCrossed as u32 + 6000;
 
-    // In the window, and after it but before anyone crossed: refused.
-    let e = l.env.send(&[create_market_ix(keeper.pubkey(), curve, market, registry)], &[&keeper]).await.unwrap_err();
-    assert_eq!(custom_error(e), perps::PerpsError::OpeningNotCrossed as u32 + 6000);
-    l.env.warp(151).await;
-    let e = l.env.send(&[create_market_ix(keeper.pubkey(), curve, market, registry)], &[&keeper]).await.unwrap_err();
-    assert_eq!(custom_error(e), perps::PerpsError::OpeningNotCrossed as u32 + 6000);
+        // In the window, and after it but before anyone crossed: refused.
+        let e = l.env.send(&[create.clone()], &[&keeper]).await.unwrap_err();
+        assert_eq!(custom_error(e), not_ready);
+        l.env.warp(151).await;
+        let e = l.env.send(&[create.clone()], &[&keeper]).await.unwrap_err();
+        assert_eq!(custom_error(e), not_ready);
 
-    // Cross, pump and create in one transaction.
-    let (fee_recipient, insurance) = (l.env.fee_recipient, l.env.insurance);
-    let cross = cross_open_ix(global, curve, fee_recipient, insurance);
-    let buy = (l.buy_ix)(20 * SOL);
-    let create = create_market_ix(keeper.pubkey(), curve, market, registry);
-    l.env.send(&[cross, buy, create], &[&trader, &keeper]).await.unwrap();
-    let c: launch::Curve = l.env.get(curve).await;
-    let m: perps::Market = l.env.get(market).await;
-    let p0 = launch::initial_price_q64();
-    assert!(c.cross_price_q64() > p0 * 3 / 2, "an 8 SOL batch lifts the price about 1.6x");
-    assert!(c.last_price_q64 > c.cross_price_q64() * 2, "spot was pumped after the cross");
-    assert_eq!(m.band_anchor_q64, c.cross_price_q64(), "anchored at the post-cross spot");
+        // Crossed, and refused until selling opens.
+        let (fee_recipient, insurance) = (l.env.fee_recipient, l.env.insurance);
+        let e = l.env.send(&[cross_open_ix(global, curve, fee_recipient, insurance), create.clone()], &[&keeper]).await.unwrap_err();
+        assert_eq!(custom_error(e), not_ready);
+        l.env.warp(1).await;
+        l.env.send(&[cross_open_ix(global, curve, fee_recipient, insurance)], &[]).await.unwrap();
+        let opened = l.env.get::<launch::Curve>(curve).await.opened_slot;
+        if bought_in_pause > 0 {
+            l.env.send(&[(l.buy_ix)(bought_in_pause)], &[&trader]).await.unwrap();
+        }
+        l.env.ctx.warp_to_slot(opened + launch::SELL_PAUSE_SLOTS - 1).unwrap();
+        let e = l.env.send(&[create.clone()], &[&keeper]).await.unwrap_err();
+        assert_eq!(custom_error(e), not_ready);
+        let at = opened + launch::SELL_PAUSE_SLOTS;
+        l.env.ctx.warp_to_slot(at).unwrap();
+        l.env.send(&[create], &[&keeper]).await.unwrap();
+
+        let c: launch::Curve = l.env.get(curve).await;
+        let m: perps::Market = l.env.get(market).await;
+        assert!(c.cross_price_q64() > launch::initial_price_q64() * 4 / 3, "an 8 SOL batch lifts the price about 1.5x");
+        assert_eq!(m.band_anchor_q64, c.cross_price_q64(), "anchored at the post-cross spot");
+        let twap = c.twap_q64(at, perps::TWAP_WINDOW_SLOTS);
+        if bought_in_pause == 0 {
+            assert_eq!(twap, c.cross_price_q64(), "a quiet pause: the first mark is the cross price, inside the band");
+        } else {
+            assert!(c.last_price_q64 > m.band_anchor_q64 * 2, "pumped during the pause");
+            assert!(twap > m.band_anchor_q64 * 115 / 100, "so the mark starts clamped and opens wait for the anchor");
+        }
+    }
 }
 
 #[tokio::test]

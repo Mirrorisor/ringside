@@ -16,8 +16,9 @@ import { createPaperUi } from "./paper/ui";
 import { probePaper } from "./paper/api";
 import launchIdl from "../../target/idl/ringside_launch.json";
 import { feeView, type FeeInput } from "../src/creatorfees";
-import { OPENING_CROSSED, OPENING_NO_LIMIT_STEP, OPENING_WINDOW } from "../src/openingquote";
+import { OPENING_CROSSED, OPENING_NO_LIMIT_STEP, OPENING_WINDOW, SELL_PAUSE_SLOTS } from "../src/openingquote";
 import {
+  SELL_PAUSE_NOTE, sellPauseText,
   LIMIT_OPTIONS, MIN_DEPOSIT_LAMPORTS, countdown, launchWindow, limitText, multipleText, openingPanel, openingWindows, priceText, solText, tokenText,
   type MyDeposit, type OpeningCurve, type OpeningPanel,
 } from "../src/openingview";
@@ -380,6 +381,7 @@ function openingCurve(c: any): OpeningCurve {
     batchSpentLamports: bn(c.batchSpentLamports),
     batchStepLamports: Array.isArray(c.batchStepLamports) ? c.batchStepLamports.map(bn) : undefined,
     devDepositLamports: bn(c.devDepositLamports),
+    openedSlot: bn(c.openedSlot),
   };
 }
 const inWindow = (c: any) => OPENING && Number(c?.openingStatus ?? 0) === OPENING_WINDOW;
@@ -592,14 +594,17 @@ function renderOpening() {
   // Shown after graduation too: a deposit or the creator's share can still be waiting to be claimed.
   const p: OpeningPanel = OPENING && c ? openingPanel(openingCurve(c), st.slot, st.myDeposit, typedLamports(), pickedLimitStep(), creatorWallet) : { phase: "none" };
   // A launch with a window opens its perp market only after the cross (the perps program refuses it before).
-  const needsMarket = OPENING && PERPS && !!c && !c.migrated && !st.market && Number(c.openingStatus ?? 0) === OPENING_CROSSED;
+  const sellPause = p.phase === "crossed" && p.sellSlotsLeft > 0n && !c.migrated ? sellPauseText(p.sellSlotsLeft) : "";
+  // The perps program opens a market once selling does.
+  const needsMarket = OPENING && PERPS && !!c && !c.migrated && !st.market && Number(c.openingStatus ?? 0) === OPENING_CROSSED && !sellPause;
   const card = $("openCard") as HTMLElement;
-  card.hidden = p.phase === "none" || (p.phase === "crossed" && !p.mine && !p.dev && !needsMarket);
-  for (const id of ["buy", "sell"]) {
-    const b = $(id) as HTMLButtonElement;
-    b.disabled = p.phase === "window";
-    b.title = p.phase === "window" ? "Trading opens when the opening window closes: deposit instead" : "";
-  }
+  card.hidden = p.phase === "none" || (p.phase === "crossed" && !p.mine && !p.dev && !needsMarket && !sellPause);
+  const buy = $("buy") as HTMLButtonElement, sell = $("sell") as HTMLButtonElement;
+  buy.disabled = p.phase === "window";
+  buy.title = p.phase === "window" ? "Trading opens when the opening window closes: deposit instead" : "";
+  sell.disabled = p.phase === "window" || p.phase === "due" || !!sellPause;
+  sell.title = sellPause || (p.phase === "window" || p.phase === "due" ? SELL_PAUSE_NOTE : "");
+  sell.textContent = sellPause || "Sell all";
   if (card.hidden) return;
   const row = (k: string, v: string) => `<div><span>${esc(k)}</span><span>${esc(v)}</span></div>`;
   // The program refuses deposits from the creator's wallet (the dev buy is its deposit), so don't offer the box.
@@ -612,7 +617,7 @@ function renderOpening() {
   if (p.phase === "window") {
     const vsLaunch = (x: bigint) => `${priceText(x)} (${multipleText(x, p.launchLamportsPerMillion)} the launch price)`;
     $("oHead").textContent = `Opening batch · closes in about ${p.countdown}`;
-    $("oNote").textContent = "Trading opens when the window closes. Every deposit buys at the same average price, never above the worst case below; whatever doesn't fill comes back as SOL." + (creatorWallet ? " This is the creator's wallet: its dev buy is its deposit, and it can't add more." : "");
+    $("oNote").textContent = "Trading opens when the window closes. Every deposit buys at the same average price, never above the worst case below; whatever doesn't fill comes back as SOL. " + SELL_PAUSE_NOTE + (creatorWallet ? " This is the creator's wallet: its dev buy is its deposit, and it can't add more." : "");
     setHtml($("oRows"), [
       row("Deposited so far", `${solText(p.total)} from ${p.depositors} wallet${p.depositors === 1n ? "" : "s"}`),
       row("Average price if it closed now", p.lamportsPerMillion > 0n ? vsLaunch(p.lamportsPerMillion) : "–"),
@@ -633,14 +638,14 @@ function renderOpening() {
     ].join("") : "");
   } else if (p.phase === "due") {
     $("oHead").textContent = "Opening batch · window closed";
-    $("oNote").textContent = "The batch crosses on the next trade, or anyone can cross it now.";
+    $("oNote").textContent = "The batch crosses on the next buy or claim, or anyone can cross it now. " + SELL_PAUSE_NOTE;
     setHtml($("oRows"), [
       row("Deposited", `${solText(p.total)} from ${p.depositors} wallet${p.depositors === 1n ? "" : "s"}`),
       ...(p.mine > 0n ? [row("Your deposit", solText(p.mine))] : []),
     ].join(""));
   } else if (p.phase === "crossed") {
     $("oHead").textContent = "Opening batch · crossed";
-    $("oNote").textContent = p.mine || p.dev ? "Your share is ready. The keeper pays claims too, so it may arrive by itself." : "";
+    $("oNote").textContent = [sellPause && `${sellPause}.`, p.mine || p.dev ? "Your share is ready. The keeper pays claims too, so it may arrive by itself." : ""].filter(Boolean).join(" ");
     setHtml($("oRows"), [
       row("Batch average price", p.lamportsPerMillion > 0n ? priceText(p.lamportsPerMillion) : "–"),
       ...(p.mine ? [row("Your tokens", `${tokenText(p.mine.tokens)} ${c.symbol}`), row("Your refund", solText(p.mine.refund))] : []),
@@ -821,7 +826,9 @@ async function guarded(label: string, fn: () => Promise<void>) {
   try { await fn(); } catch (e) {
     const msg = (e as Error).message ?? String(e);
     const code = /Error Code: (\w+)/.exec(msg)?.[1];
-    log(`${label} failed: ${code ?? msg.slice(0, 160)}`);
+    const opened = st.curve ? bn(st.curve.openedSlot) : 0n;
+    const why = code === "SellingPaused" ? sellPauseText(opened + SELL_PAUSE_SLOTS > st.slot ? opened + SELL_PAUSE_SLOTS - st.slot : 0n) : code ?? msg.slice(0, 160);
+    log(`${label} failed: ${why}`);
     console.error(e);
   } finally {
     st.busy = false;

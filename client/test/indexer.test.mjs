@@ -1143,15 +1143,15 @@ const OPEN = {
   windowSlots: 300,
   slot: RS.slot + 40,
   keeper: "FNfcdQpedmKNsSaXZpdYNDCFwTqCWUYHnRXCwoGJA8DY",
-  claims: { sniper: 177_777_777_777_777, bundler: 118_518_518_518_518, dev: 23_703_703_703_703 },
-  refunds: { sniper: 30_761_279, bundler: 20_507_519, dev: 4_101_503 },
+  claims: { sniper: 111_111_111_111_111, bundler: 74_074_074_074_074, dev: 14_814_814_814_814 },
+  refunds: { sniper: 85_719_675, bundler: 57_146_450, dev: 11_429_290 },
 };
 
 test("Ringside opening batch: a windowed create is a launch with its window; the dev buy is a deposit", () => {
   const [create] = rsFixture("opening");
   const ix = create.instructions.find((i) => i.programId === RINGSIDE_LAUNCH_PROGRAM);
   assert.deepEqual(decodeRingsideLaunchInstruction(ix.data).ix, {
-    kind: "create_token", name: "Ringside Test", symbol: "RTEST", uri: "https://example.invalid/rtest.json", devBuyLamports: 20_000_000n, windowSlots: 300n, capBps: 4000,
+    kind: "create_token", name: "Ringside Test", symbol: "RTEST", uri: "https://example.invalid/rtest.json", devBuyLamports: 20_000_000n, windowSlots: 300n, capBps: 2500,
   });
   const p = parseTransaction(create);
   assert.deepEqual(p.launches, [{ mint: OPEN.mint, creator: RS.creator, slot: OPEN.slot, timestamp: create.timestamp, signature: create.signature, windowSlots: OPEN.windowSlots }]);

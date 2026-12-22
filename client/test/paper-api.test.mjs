@@ -644,11 +644,29 @@ test("a market young since the cross anchors at the batch price, not the launch 
   try {
     const u = await w.login();
     const price = crossPrice(320_000_000_000_000n);
-    Object.assign(w.fake.tokens.get(w.mint), { createdSlot: w.fake.slot - 5_000n, opening: { crossed: true, openedSlot: w.fake.slot - 10n, batchTokensOut: 320_000_000_000_000n }, curveTwapQ64: price * 3n });
+    Object.assign(w.fake.tokens.get(w.mint), { createdSlot: w.fake.slot - 5_000n, opening: { crossed: true, openedSlot: w.fake.slot - 400n, batchTokensOut: 320_000_000_000_000n }, curveTwapQ64: price * 3n });
     w.fake.price(w.mint, price); w.fake.tokens.get(w.mint).curveTwapQ64 = price * 3n;
     await w.cache.refresh([w.mint]);
     const r = await w.order(u, { ...long("100", "150"), referencePriceQ64: price.toString() });
     assert.equal(r.status, 200, JSON.stringify(r.json));
     assert.equal(BigInt(new PaperStore(w.store).getMarket(w.mint).bandAnchorQ64), price);
+  } finally { w.close(); }
+});
+
+test("no paper market opens until selling does: 300 slots after the cross", async () => {
+  const w = await setup();
+  try {
+    const u = await w.login();
+    const price = crossPrice(200_000_000_000_000n);
+    w.fake.tokens.get(w.mint).opening = { crossed: true, openedSlot: w.fake.slot - 299n, batchTokensOut: 200_000_000_000_000n };
+    w.fake.price(w.mint, price);
+    await w.cache.refresh([w.mint]);
+    const order = () => w.order(u, { ...long("100", "150"), referencePriceQ64: price.toString() });
+    const early = await order();
+    assert.equal(early.status, 409); assert.equal(code(early), "opening_window");
+    w.advance(10_000, 1n);
+    await w.cache.refresh([w.mint]);
+    const r = await order();
+    assert.equal(r.status, 200, JSON.stringify(r.json));
   } finally { w.close(); }
 });

@@ -10,6 +10,7 @@ import type { ResolveResult } from "./resolve.js";
 import { VENUE_LABEL } from "./poolbase.js";
 import { HL_SOLANA_MINTS, hlDisplayName, type TokenInfoService } from "./tokeninfo.js";
 import { PriceHistory, fraction, DAY_MS, MINUTE_MS, type Candle } from "./history.js";
+import { SELL_PAUSE_SLOTS } from "../openingquote.js";
 import { initialPriceQ64, crossPriceQ64, type CachedQuote, type DelistNotice, type PriceCache, type SolUsd } from "./prices.js";
 import { CLOSING, type AccountRow, type DelistedRow, type LeaderRow, type LimitOrderRow, type PaperStore, type PositionRow, type TradeKind, type TradeRow, type TradeTrigger } from "./store.js";
 import { DEFAULT_SEASON_DAYS, defaultSeasonConfig, listSeasons, resolveSeason, seasonIndexAt, seasonWindow, type SeasonConfig } from "./seasons.js";
@@ -225,8 +226,8 @@ export class PaperService {
     const clock = this.clock(q.slot);
     if (!m) {
       if (!create) return null;
-      // The perps program opens no market on a batch that has not crossed.
-      if (t.opening && !t.opening.crossed) throw err(409, "opening_window", "This token's opening batch has not crossed yet; there is no market until it has.");
+      // The perps program opens no market on a batch that has not crossed, nor until selling opens after it.
+      if (t.opening && (!t.opening.crossed || clock.slot < t.opening.openedSlot + SELL_PAUSE_SLOTS)) throw err(409, "opening_window", "There is no market on this token until selling opens, about 2 minutes after its opening batch crosses.");
       if (t.complete && !t.migrated) throw err(409, "curve_complete", "This token's curve sold out and has not migrated yet; there is no market to open.");
       m = t.external || t.hl ? this.externalMarket(t, q.slot) : E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: this.curveAnchor(t, clock) });
     }

@@ -66,11 +66,14 @@ pub const OPENING_CROSSED: u8 = 2;
 pub const OPENING_WINDOW_CHOICES: [u64; 3] = [150, 300, 750];
 /// Default the launch page offers (decided 11 Dec 2026).
 pub const DEFAULT_OPENING_WINDOW_SLOTS: u64 = 300;
-/// Bounds on the batch cap, as a share of `CURVE_SUPPLY`. 40% (decided) keeps a
-/// depositor's worst-case average price at about 1.43x the launch price.
+/// Bounds on the batch cap, as a share of `CURVE_SUPPLY`. 25% (decided) keeps a
+/// depositor's worst-case average price at about 1.23x the launch price before fees, and
+/// the price right after the cross at about 1.23x that average.
 pub const MIN_OPENING_CAP_BPS: u16 = 1_000;
-pub const MAX_OPENING_CAP_BPS: u16 = 4_000;
-pub const DEFAULT_OPENING_CAP_BPS: u16 = 4_000;
+pub const MAX_OPENING_CAP_BPS: u16 = 2_500;
+pub const DEFAULT_OPENING_CAP_BPS: u16 = 2_500;
+/// Slots after the cross during which the curve takes no sells: about 2 minutes.
+pub const SELL_PAUSE_SLOTS: u64 = 300;
 /// Smallest single deposit. Each deposit pays its own account rent, so this
 /// only stops dust spam. The devnet curve is 60x smaller.
 #[cfg(not(feature = "devnet"))]
@@ -87,8 +90,8 @@ pub const SEED_OPENING_DEPOSIT: &[u8] = b"open_dep";
 pub const OPENING_LIMIT_STEPS: usize = 32;
 /// Grid spacing: 1.5% of the launch price per step, so step 0 is 1.015x and step 31 is 1.48x.
 pub const OPENING_LIMIT_STEP_BPS: u64 = 150;
-/// The top step, 1.48x the launch price. No batch can reach it (the 40% cap holds the
-/// average to about 1.43x), so a deposit at this step has no limit in effect: plain
+/// The top step, 1.48x the launch price. No batch can reach it (the 25% cap holds the
+/// average to about 1.23x), so a deposit at this step has no limit in effect: plain
 /// `deposit_open` and the dev buy book here.
 pub const OPENING_NO_LIMIT_STEP: u8 = (OPENING_LIMIT_STEPS - 1) as u8;
 
@@ -540,15 +543,9 @@ pub mod ringside_launch {
         let global = &ctx.accounts.global;
         let curve = &mut ctx.accounts.curve;
         require!(!curve.complete, LaunchError::CurveComplete);
-        let mut cross_fees = (0, 0);
-        if curve.opening_status == OPENING_WINDOW {
-            require!(clock.slot >= curve.window_end_slot, LaunchError::OpeningWindowOpen);
-            cross_fees = run_cross(
-                curve,
-                global,
-                clock.slot,
-            )?;
-        }
+        // A sell never crosses a batch: the pause starts at the cross, so it could not go through.
+        require!(curve.opening_status != OPENING_WINDOW || clock.slot >= curve.window_end_slot, LaunchError::OpeningWindowOpen);
+        require!(!curve.sells_paused(clock.slot), LaunchError::SellingPaused);
         require!(tokens_in > 0, LaunchError::ZeroAmount);
 
         let gross = curve.quote_sell_gross(tokens_in)?;
@@ -586,12 +583,6 @@ pub mod ringside_launch {
         ctx.accounts.trader.to_account_info().add_lamports(net_out)?;
         ctx.accounts.fee_recipient.to_account_info().add_lamports(protocol)?;
         ctx.accounts.insurance_recipient.to_account_info().add_lamports(insurance)?;
-        pay_cross_fees(
-            &curve_ai,
-            &ctx.accounts.fee_recipient.to_account_info(),
-            &ctx.accounts.insurance_recipient.to_account_info(),
-            cross_fees,
-        )?;
 
         emit!(TradeEvent {
             mint: curve.mint,
@@ -841,7 +832,8 @@ pub mod ringside_launch {
     pub fn migrate(ctx: Context<Migrate>) -> Result<()> {
         let curve = load_curve(&ctx.accounts.curve)?;
         require!(curve.mint == ctx.accounts.mint.key(), LaunchError::MigrationFailed);
-        require!(curve.complete && !curve.migrated, LaunchError::NotReadyToMigrate);
+        // A pool would be a way round the sell pause, so a curve that sells out during it waits.
+        require!(curve.complete && !curve.migrated && !curve.sells_paused, LaunchError::NotReadyToMigrate);
         let mint = curve.mint;
         check_reserve(&ctx.accounts.amm_config)?;
         let (fee, pool_sol) = graduation_split(ctx.accounts.global.graduation_fee_lamports, curve.real_sol)?;
@@ -1445,6 +1437,17 @@ impl Curve {
         (x << 64) / y
     }
 
+    /// Whether the curve takes no sells at `slot`: a launch with a window, from its creation
+    /// until `SELL_PAUSE_SLOTS` after its cross. Never a curve without a window, which
+    /// includes every curve from before the opening batch.
+    pub fn sells_paused(&self, slot: u64) -> bool {
+        match self.opening_status {
+            OPENING_NONE => false,
+            OPENING_WINDOW => true,
+            _ => slot < self.opened_slot.saturating_add(SELL_PAUSE_SLOTS),
+        }
+    }
+
     /// Slot the curve opened for trading: its cross, or its creation for a curve
     /// without a window (resized curves from before the window read `opened_slot` 0).
     pub fn trading_opened_slot(&self) -> u64 {
@@ -1789,6 +1792,7 @@ struct CurveForMigration {
     real_sol: u64,
     virtual_sol: u64,
     virtual_tokens: u64,
+    sells_paused: bool,
 }
 
 /// System transfer of `lamports` from a signer. Its own frame keeps the CPI's
@@ -1812,6 +1816,7 @@ fn load_curve(info: &UncheckedAccount) -> Result<CurveForMigration> {
         real_sol: c.real_sol,
         virtual_sol: c.virtual_sol,
         virtual_tokens: c.virtual_tokens,
+        sells_paused: c.sells_paused(Clock::get()?.slot),
     })
 }
 
@@ -2231,7 +2236,7 @@ pub enum LaunchError {
     MathOverflow,
     #[msg("Dev tokens are still locked")]
     StillLocked,
-    #[msg("Curve is not complete or already migrated")]
+    #[msg("Curve is not complete, is already migrated, or selling has not opened yet")]
     NotReadyToMigrate,
     #[msg("Not enough SOL raised to create the pool")]
     NotEnoughToMigrate,
@@ -2251,7 +2256,7 @@ pub enum LaunchError {
     PoolReserveTooSmall,
     #[msg("The opening window must be 150, 300 or 750 slots (about 1, 2 or 5 minutes)")]
     BadOpeningWindow,
-    #[msg("The opening batch cap must be 10% to 40% of the curve supply, or 0 with no window")]
+    #[msg("The opening batch cap must be 10% to 25% of the curve supply, or 0 with no window")]
     BadOpeningCap,
     #[msg("The launch is in its opening window: deposit instead of trading")]
     OpeningWindowOpen,
@@ -2271,6 +2276,8 @@ pub enum LaunchError {
     CreatorCannotDeposit,
     #[msg("Opening windows are not enabled in this build: launch with window_slots = 0")]
     OpeningNotEnabled,
+    #[msg("Selling opens about 2 minutes after the opening batch crosses")]
+    SellingPaused,
 }
 
 #[cfg(test)]
@@ -2453,18 +2460,18 @@ mod tests {
 
     #[test]
     fn opening_cap_is_a_share_of_curve_supply_and_stays_below_it() {
-        assert_eq!(opening_cap_tokens(4_000), 320_000_000 * ONE_TOKEN);
+        assert_eq!(opening_cap_tokens(2_500), 200_000_000 * ONE_TOKEN);
         assert_eq!(opening_cap_tokens(2_500), 200_000_000 * ONE_TOKEN);
         assert_eq!(opening_cap_tokens(1_000), 80_000_000 * ONE_TOKEN);
         // The cross can never sell out the curve: the largest cap is under the supply.
         assert!(opening_cap_tokens(MAX_OPENING_CAP_BPS) < CURVE_SUPPLY);
     }
 
-    /// The plan's cap table (mainnet curve): 40% costs about 12.9 SOL gross, the batch pays
-    /// about 1.43x the launch price on average before fees, and spot ends about 2.03x.
+    /// The cap table (mainnet curve): 25% costs about 6.94 SOL gross, the batch pays about
+    /// 1.23x the launch price on average before fees, and spot ends about 1.51x.
     #[cfg(not(feature = "devnet"))]
     #[test]
-    fn forty_percent_cap_matches_the_plan() {
+    fn the_cap_costs_what_was_decided() {
         let g = global();
         let c = fresh_curve();
         let cap = opening_cap_tokens(DEFAULT_OPENING_CAP_BPS);
@@ -2472,12 +2479,12 @@ mod tests {
         let (x, y) = (c.virtual_sol as u128, c.virtual_tokens as u128);
         let net = ceil_div(c.k(), y - cap as u128) - x;
         let gross = net as f64 / 0.99;
-        assert!((gross / 1e9 - 12.88).abs() < 0.01, "gross {}", gross / 1e9);
+        assert!((gross / 1e9 - 6.94).abs() < 0.01, "gross {}", gross / 1e9);
         let p0 = x as f64 / y as f64;
         let avg = net as f64 / cap as f64;
         let spot_after = (x + net) as f64 / (y - cap as u128) as f64;
-        assert!((avg / p0 - 1.425).abs() < 0.005, "average {}", avg / p0);
-        assert!((spot_after / p0 - 2.031).abs() < 0.005, "spot {}", spot_after / p0);
+        assert!((avg / p0 - 1.229).abs() < 0.005, "average {}", avg / p0);
+        assert!((spot_after / p0 - 1.511).abs() < 0.005, "spot {}", spot_after / p0);
         // Geometric mean: spot / average == average / launch.
         assert!(((spot_after / avg) / (avg / p0) - 1.0).abs() < 1e-6);
     }
@@ -2576,7 +2583,7 @@ mod tests {
     fn cross_below_the_cap_is_one_buy_of_the_whole_batch() {
         let g = global();
         for gross in [1u64, 10_000_000, 1_000_000_000, 5_000_000_000] {
-            let c = windowed(gross, 4_000);
+            let c = windowed(gross, 2_500);
             let (out, fees) = c.quote_cross(&g).unwrap();
             let (buy_out, buy_fees) = c.quote_buy(gross, &g).unwrap();
             assert_eq!(out, buy_out);
@@ -2588,7 +2595,7 @@ mod tests {
     #[test]
     fn cross_above_the_cap_buys_exactly_the_cap_and_spends_less() {
         let g = global();
-        for (gross, cap_bps) in [(13_000_000_000u64, 4_000u16), (50_000_000_000, 4_000), (400_000_000_000, 4_000), (3_000_000_000, 1_000), (7_000_000_000, 2_500)] {
+        for (gross, cap_bps) in [(13_000_000_000u64, 2_500u16), (50_000_000_000, 2_500), (400_000_000_000, 2_500), (3_000_000_000, 1_000), (7_000_000_000, 2_500)] {
             let c = windowed(gross, cap_bps);
             let cap = opening_cap_tokens(cap_bps);
             let (out, fees) = c.quote_cross(&g).unwrap();
@@ -2602,15 +2609,15 @@ mod tests {
             after.apply_cross(out, &fees, 400).unwrap();
             assert_eq!(after.virtual_tokens, INITIAL_VIRTUAL_TOKENS - cap, "the cap binds exactly");
         }
-        // The plan's 40% row: about 12.88 SOL spent.
-        let (_, fees) = windowed(50_000_000_000, 4_000).quote_cross(&g).unwrap();
-        assert!((fees.gross_in as f64 / 1e9 - 12.88).abs() < 0.01, "spent {}", fees.gross_in);
+        // The 25% row: about 6.94 SOL spent.
+        let (_, fees) = windowed(50_000_000_000, 2_500).quote_cross(&g).unwrap();
+        assert!((fees.gross_in as f64 / 1e9 - 6.94).abs() < 0.01, "spent {}", fees.gross_in);
     }
 
     #[test]
     fn cross_opens_trading_and_restarts_price_history() {
         let g = global();
-        let mut c = windowed(2_000_000_000, 4_000);
+        let mut c = windowed(2_000_000_000, 2_500);
         c.batch_depositors = 3;
         // Some history from the window: an observation and an accumulator that would
         // otherwise average the launch price into the TWAP.
@@ -2646,7 +2653,7 @@ mod tests {
             &[500_000_000_000, 1_000_000_000],
         ];
         for (n, deps) in cases.iter().enumerate() {
-            for cap_bps in [1_000u16, 4_000] {
+            for cap_bps in [1_000u16, 2_500] {
                 let gross: u64 = deps.iter().sum();
                 let mut c = windowed(gross, cap_bps);
                 c.batch_depositors = deps.len() as u64;
@@ -2670,7 +2677,7 @@ mod tests {
             }
         }
         // A claim never takes more than the whole batch.
-        let mut c = windowed(1_000_000_000, 4_000);
+        let mut c = windowed(1_000_000_000, 2_500);
         let (out, fees) = c.quote_cross(&g).unwrap();
         c.apply_cross(out, &fees, 400).unwrap();
         assert!(claim_amounts(1_000_000_001, &c).is_err());
@@ -2684,7 +2691,7 @@ mod tests {
         let (alone, _) = fresh_curve().quote_buy(dev, &g).unwrap();
         assert!(alone <= MAX_DEV_BUY_TOKENS);
         for others in [0u64, 10_000_000, 5_000_000_000, 100_000_000_000] {
-            let mut c = windowed(dev + others, 4_000);
+            let mut c = windowed(dev + others, 2_500);
             let (out, fees) = c.quote_cross(&g).unwrap();
             c.apply_cross(out, &fees, 400).unwrap();
             let (t, _) = claim_amounts(dev, &c).unwrap();
@@ -2695,7 +2702,7 @@ mod tests {
     #[test]
     fn cross_price_is_the_spot_right_after_the_cross() {
         let g = global();
-        for (gross, cap_bps) in [(1u64, 4_000u16), (500_000_000, 4_000), (2_000_000_000, 4_000), (50_000_000_000, 4_000), (5_000_000_000, 1_000)] {
+        for (gross, cap_bps) in [(1u64, 2_500u16), (500_000_000, 2_500), (2_000_000_000, 2_500), (50_000_000_000, 2_500), (5_000_000_000, 1_000)] {
             let mut c = windowed(gross, cap_bps);
             assert_eq!(c.cross_price_q64(), initial_price_q64(), "before the cross");
             let (out, fees) = c.quote_cross(&g).unwrap();
@@ -2711,7 +2718,7 @@ mod tests {
             assert_eq!(c.cross_price_q64(), before);
             assert!(c.last_price_q64 > before);
         }
-        let mut c = windowed(0, 4_000);
+        let mut c = windowed(0, 2_500);
         let (out, fees) = c.quote_cross(&g).unwrap();
         c.apply_cross(out, &fees, 400).unwrap();
         assert_eq!(c.cross_price_q64(), initial_price_q64(), "an empty batch leaves the launch price");
@@ -2724,7 +2731,7 @@ mod tests {
         c.created_slot = 77;
         assert_eq!(c.trading_opened_slot(), 77, "opened_slot 0 on a resized curve");
         let g = global();
-        let mut w = windowed(1_000_000_000, 4_000);
+        let mut w = windowed(1_000_000_000, 2_500);
         w.created_slot = 5;
         let (out, fees) = w.quote_cross(&g).unwrap();
         w.apply_cross(out, &fees, 305).unwrap();
@@ -2732,9 +2739,29 @@ mod tests {
     }
 
     #[test]
+    fn sells_pause_only_for_a_curve_that_opened_through_a_window() {
+        // No window, which is also every curve from before the batch: never, whatever the slot
+        // fields hold.
+        let mut c = fresh_curve();
+        for (created, opened) in [(0, 0), (1_000, 0), (1_000, 1_000)] {
+            (c.created_slot, c.opened_slot) = (created, opened);
+            for slot in [0, 1, 1_000, u64::MAX] {
+                assert!(!c.sells_paused(slot), "created {created}, opened {opened}, slot {slot}");
+            }
+        }
+        let g = global();
+        let mut w = windowed(1_000_000_000, MAX_OPENING_CAP_BPS);
+        assert!(w.sells_paused(u64::MAX), "not crossed yet");
+        let (out, fees) = w.quote_cross(&g).unwrap();
+        w.apply_cross(out, &fees, 305).unwrap();
+        assert!(w.sells_paused(305) && w.sells_paused(305 + SELL_PAUSE_SLOTS - 1));
+        assert!(!w.sells_paused(305 + SELL_PAUSE_SLOTS));
+    }
+
+    #[test]
     fn empty_cross_only_opens_trading() {
         let g = global();
-        let mut c = windowed(0, 4_000);
+        let mut c = windowed(0, 2_500);
         let (out, fees) = c.quote_cross(&g).unwrap();
         assert_eq!((out, fees.gross_in, fees.net_in, fees.protocol, fees.creator, fees.insurance), (0, 0, 0, 0, 0, 0));
         c.apply_cross(out, &fees, 305).unwrap();
@@ -2822,7 +2849,7 @@ mod tests {
             assert_eq!(opening_limit_bps(s) - opening_limit_bps(s - 1), OPENING_LIMIT_STEP_BPS);
         }
         // The highest average any batch can pay is the price of the largest cap: on
-        // x * y = k that is y0 / (y0 - cap) times the launch price, about 1.4265x for 40%.
+        // x * y = k that is y0 / (y0 - cap) times the launch price, about 1.229x for 25%.
         let worst = (INITIAL_VIRTUAL_TOKENS as u128) * BPS as u128 / (INITIAL_VIRTUAL_TOKENS - opening_cap_tokens(MAX_OPENING_CAP_BPS)) as u128;
         assert!(worst < opening_limit_bps(OPENING_NO_LIMIT_STEP) as u128, "worst {worst} bps");
         let c = windowed(1_000 * 1_000_000_000, MAX_OPENING_CAP_BPS);
@@ -2877,7 +2904,7 @@ mod tests {
     fn steps_fill_from_the_top_the_marginal_one_pro_rata() {
         let g = global();
         let sol = 1_000_000_000u64;
-        // 1 SOL no limit, 3 SOL at 1.06x, 1 SOL at 1.015x, 40% cap (12.9 SOL) far away.
+        // 1 SOL no limit, 3 SOL at 1.06x, 1 SOL at 1.015x, 25% cap (6.9 SOL) far away.
         let mut c = with_steps(&[(OPENING_NO_LIMIT_STEP, sol), (3, 3 * sol), (0, sol)], MAX_OPENING_CAP_BPS);
         let budget = c.cross_budget(&g);
         assert_eq!(budget, c.limit_gross(3, &g), "the 1.06x limit binds");

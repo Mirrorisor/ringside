@@ -3219,7 +3219,7 @@
     {
       "code": 6011,
       "name": "NotReadyToMigrate",
-      "msg": "Curve is not complete or already migrated"
+      "msg": "Curve is not complete, is already migrated, or selling has not opened yet"
     },
     {
       "code": 6012,
@@ -3269,7 +3269,7 @@
     {
       "code": 6021,
       "name": "BadOpeningCap",
-      "msg": "The opening batch cap must be 10% to 40% of the curve supply, or 0 with no window"
+      "msg": "The opening batch cap must be 10% to 25% of the curve supply, or 0 with no window"
     },
     {
       "code": 6022,
@@ -3315,6 +3315,11 @@
       "code": 6030,
       "name": "OpeningNotEnabled",
       "msg": "Opening windows are not enabled in this build: launch with window_slots = 0"
+    },
+    {
+      "code": 6031,
+      "name": "SellingPaused",
+      "msg": "Selling opens about 2 minutes after the opening batch crosses"
     }
   ],
   "types": [

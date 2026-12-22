@@ -465,8 +465,9 @@ pub mod ringside_perps {
         let curve = &ctx.accounts.curve;
         require!(!curve.complete, PerpsError::CurveGraduated);
         // A market made during the opening window would anchor at a launch price the
-        // cross is about to leave. It waits for the cross (the first trade or the keeper).
-        require!(curve.opening_status != ringside_launch::OPENING_WINDOW, PerpsError::OpeningNotCrossed);
+        // cross is about to leave, and one made before selling opens would let a short
+        // stand in for a sell. It waits for the cross and the pause after it.
+        require!(!curve.sells_paused(clock.slot), PerpsError::OpeningNotCrossed);
         let reg = &mut ctx.accounts.registry;
         if reg.max_live_tier0 == 0 {
             reg.max_live_tier0 = DEFAULT_MAX_LIVE_TIER0;
@@ -3125,7 +3126,7 @@ pub enum PerpsError {
     #[msg("The position has an open order; fill or cancel it first")]
     OrderPending,
     /// Appended (opening batch): codes of the variants above are unchanged.
-    #[msg("The launch is still in its opening window: wait for the cross")]
+    #[msg("The launch's opening batch has not crossed, or selling has not opened yet: wait")]
     OpeningNotCrossed,
 }
 

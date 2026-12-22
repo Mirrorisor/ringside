@@ -5,7 +5,7 @@
  */
 import {
   MAX_DEV_BUY_TOKENS, ONE_TOKEN, OPENING_CROSSED, OPENING_LIMIT_STEPS, OPENING_NO_LIMIT_STEP, PRICE_UNITS, OPENING_WINDOW, claimAmounts, claimAmountsAt,
-  openingCapTokens, openingLimitBps, previewDeposit, stepTotals, worstLamportsPerMillion, type DepositPreview, type Reserves,
+  SELL_PAUSE_SLOTS, openingCapTokens, openingLimitBps, previewDeposit, stepTotals, worstLamportsPerMillion, type DepositPreview, type Reserves,
 } from "./openingquote.js";
 
 /** Roughly 400 ms a slot; countdowns are estimates. */
@@ -17,8 +17,8 @@ export const WINDOW_OPTIONS = [
   { slots: 750, label: "5 minutes" },
 ] as const;
 export const DEFAULT_WINDOW_SLOTS = 300;
-/** The cap the launch page sets: 40% of the curve supply, the cap decided on 11 Dec 2026. */
-export const LAUNCH_CAP_BPS = 4_000;
+/** The cap the launch page sets: 25% of the curve supply, the most the program takes. */
+export const LAUNCH_CAP_BPS = 2_500;
 /** Opening windows are devnet-only until the outside audit: a mainnet build of the launch program refuses one. */
 export const openingWindows = (network: string): boolean => network === "devnet" || network === "local";
 /** The window arguments the launch form sends with `create_token` (`picked` 0 means the default). */
@@ -65,6 +65,8 @@ export interface OpeningCurve extends Reserves {
   batchStepLamports?: readonly bigint[];
   /** The creator's dev buy still to be claimed (0 once it is). */
   devDepositLamports?: bigint;
+  /** Slot of the cross (0 before it). */
+  openedSlot?: bigint;
 }
 
 /** The wallet's deposit account; a claimed deposit's account is closed, so `null` after a claim. */
@@ -106,6 +108,8 @@ export type OpeningPanel =
       mine: { deposit: bigint; tokens: bigint; refund: bigint } | null;
       /** The creator's unclaimed dev share, when this is the creator's wallet. */
       dev: { deposit: bigint; tokens: bigint; refund: bigint } | null;
+      /** Slots until the curve takes sells (0 once it does). */
+      sellSlotsLeft: bigint;
     };
 
 const ceilDiv = (a: bigint, b: bigint) => (a + b - 1n) / b;
@@ -131,13 +135,14 @@ export function openingPanel(c: OpeningCurve, slot: bigint, mine: MyDeposit | nu
     const share = deposited > 0n && c.batchGrossLamports > 0n && deposited <= totals[myStep]
       ? { deposit: deposited, ...claimAmountsAt(deposited, myStep, totals, c.batchSpentLamports, out) }
       : null;
+    const opens = (c.openedSlot ?? 0n) + SELL_PAUSE_SLOTS;
     const devDeposit = creator ? c.devDepositLamports ?? 0n : 0n;
     let dev = null;
     if (devDeposit > 0n && c.batchGrossLamports > 0n) {
       const got = claimAmounts(devDeposit, c.batchGrossLamports, c.batchSpentLamports, out);
       dev = { deposit: devDeposit, tokens: got.tokens < MAX_DEV_BUY_TOKENS ? got.tokens : MAX_DEV_BUY_TOKENS, refund: got.refund };
     }
-    return { phase: "crossed", tokensOut: out, lamportsPerMillion: out === 0n ? 0n : ceilDiv(c.batchSpentLamports * PRICE_UNITS, out), mine: share, dev };
+    return { phase: "crossed", tokensOut: out, lamportsPerMillion: out === 0n ? 0n : ceilDiv(c.batchSpentLamports * PRICE_UNITS, out), mine: share, dev, sellSlotsLeft: slot < opens ? opens - slot : 0n };
   }
   if (c.openingStatus !== OPENING_WINDOW) return { phase: "none" };
   if (slot >= c.windowEndSlot) return { phase: "due", total: c.batchGrossLamports, depositors: c.batchDepositors, mine: deposited };
@@ -163,6 +168,11 @@ export function openingPanel(c: OpeningCurve, slot: bigint, mine: MyDeposit | nu
     preview,
   };
 }
+
+/** What a holder reads while selling is paused (the sell button, the card and a refused sell). */
+export const sellPauseText = (slotsLeft: bigint): string => `Selling opens in ${countdown(slotsLeft)}`;
+/** Said before anyone deposits. */
+export const SELL_PAUSE_NOTE = "Selling stays closed for about 2 minutes after the batch crosses; buying and claims stay open.";
 
 /** Lamports as SOL with up to 4 decimals. */
 export function solText(lamports: bigint): string {

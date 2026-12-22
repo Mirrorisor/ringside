@@ -11,7 +11,12 @@ export const OPENING_CROSSED = 2;
 /** Window lengths `create_token` accepts, in slots (about 1, 2 and 5 minutes). */
 export const OPENING_WINDOW_CHOICES = [150n, 300n, 750n] as const;
 export const MIN_CAP_BPS = 1_000;
-export const MAX_CAP_BPS = 4_000;
+export const MAX_CAP_BPS = 2_500;
+/** Slots after the cross during which the curve takes no sells: about 2 minutes. */
+export const SELL_PAUSE_SLOTS = 300n;
+/** Mirrors `Curve::sells_paused`: never without a window; else until `SELL_PAUSE_SLOTS` after the cross. */
+export const sellsPaused = (openingStatus: number, openedSlot: bigint, slot: bigint): boolean =>
+  openingStatus === OPENING_WINDOW || (openingStatus === OPENING_CROSSED && slot < openedSlot + SELL_PAUSE_SLOTS);
 export const BPS = 10_000n;
 export const ONE_TOKEN = 1_000_000n;
 export const CURVE_SUPPLY = 800_000_000n * ONE_TOKEN;
@@ -21,7 +26,7 @@ export const MAX_DEV_BUY_TOKENS = 50_000_000n * ONE_TOKEN;
 /** Limit price steps a deposit picks from: step i allows a batch average of `openingLimitBps(i)` / 10_000 times the launch price. */
 export const OPENING_LIMIT_STEPS = 32;
 export const OPENING_LIMIT_STEP_BPS = 150n;
-/** 1.48x, above anything the 40% cap lets a batch pay: no limit in effect. Plain `deposit_open` and the dev buy book here. */
+/** 1.48x, above anything the 25% cap lets a batch pay: no limit in effect. Plain `deposit_open` and the dev buy book here. */
 export const OPENING_NO_LIMIT_STEP = OPENING_LIMIT_STEPS - 1;
 /** Highest batch average curve price for a limit step, in bps of the launch price: 10_150 (1.015x) to 14_800 (1.48x). */
 export const openingLimitBps = (step: number) => BPS + OPENING_LIMIT_STEP_BPS * BigInt(step + 1);

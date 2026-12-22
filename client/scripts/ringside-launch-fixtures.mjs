@@ -399,14 +399,14 @@ expect.bundle = { mint: LD.mint, devTokens: curveD.devTokens, creatorBuy: { gros
 write("bundle", [bundle.build()]);
 
 // ---- an opening batch: windowed create with a dev deposit, two deposits, the claims, a market buy ----
-// Launch E opens with a 300-slot window and the 40% cap. The creator's dev buy and two buyers' deposits
+// Launch E opens with a 300-slot window and the 25% cap. The creator's dev buy and two buyers' deposits
 // all land in the creation slot (three wallets, one slot: a bundle if the batch counted). The first
 // claim after the window crosses the batch (one buy for the lot at one price; the cap binds, so part
 // of the SOL comes back); every claim pays its tokens out of the curve vault by a token transfer and
 // its refund and the deposit account's rent by direct lamport edits. A market buy follows the cross.
 const LE = launchAccounts("E");
 const WINDOW = 300n;
-const CAP_BPS = 4000;
+const CAP_BPS = 2500;
 const DEPOSITS = { dev: 20_000_000n, sniper: 150_000_000n, bundler: 100_000_000n };
 const RENT_DEPOSIT = 1_336_320n; // illustrative
 const deposit = (owner) => key(`E:deposit:${owner}`);
@@ -431,7 +431,7 @@ depositOpen(depSniper, LE, A.sniper, DEPOSITS.sniper);
 const depBundler = new Tx({ label: "deposit-bundler", slot: SLOT + 40, timestamp: TS + 16, feePayer: A.bundler });
 depositOpen(depBundler, LE, A.bundler, DEPOSITS.bundler);
 
-// The cross: one buy of the whole batch, its fill held to the cap (40% of the curve supply).
+// The cross: one buy of the whole batch, its fill held to the cap (25% of the curve supply).
 const batchGross = DEPOSITS.dev + DEPOSITS.sniper + DEPOSITS.bundler;
 const capTokens = (CURVE_SUPPLY * BigInt(CAP_BPS)) / BPS;
 const qCross = quoteBuy({ ...curveE, realTokens: capTokens }, batchGross);

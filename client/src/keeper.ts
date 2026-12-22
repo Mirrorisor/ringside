@@ -56,7 +56,7 @@ import { detectCluster } from "./cluster.js";
 import { CREATOR_FEE_FORFEIT_SECONDS, LAUNCH_PROGRAM, type CurveState, decodeCurve, decodeFeeRecipient, CPMM_PROGRAM, canonicalPoolAddress, graduateMarketIx, launchPoolAddress, marketPoolAddress, migrateIx, priceAccounts, retireMarketIx } from "./graduation.js";
 import { installLogRedaction } from "./logredact.js";
 import { keeperSteps, perpsEnabled, type KeeperStep } from "./modes.js";
-import { OPENING_DEPOSIT_LEN, decodeOpening, decodeOpeningDeposit } from "./opening.js";
+import { OPENING_DEPOSIT_LEN, OPENING_NONE, decodeOpening, decodeOpeningDeposit, sellsPaused } from "./opening.js";
 import { OpeningCrank, type OpeningIO } from "./openingcrank.js";
 
 export const PERPS_PROGRAM = address(programIdsFromEnv().perps);
@@ -688,7 +688,13 @@ export class Keeper {
 
   private async graduate() {
     const decoded = await this.launchCurves();
-    for (const c of decoded.filter((c) => c.complete && !c.migrated)) {
+    let due = decoded.filter((c) => c.complete && !c.migrated);
+    // A curve that sold out during the sell pause after its cross migrates once the pause is over.
+    if (due.some((c) => c.openingStatus !== OPENING_NONE)) {
+      const slot = await this.rpc.getSlot({ commitment: "confirmed" }).send();
+      due = due.filter((c) => !sellsPaused(c.openingStatus, c.openedSlot, slot));
+    }
+    for (const c of due) {
       await this.tracked(`migrate:${c.mint}`, async () => {
         const [global] = await getProgramDerivedAddress({ programAddress: LAUNCH_PROGRAM, seeds: [new TextEncoder().encode("global")] });
         const g = await this.rpc.getAccountInfo(global, { encoding: "base64" }).send();

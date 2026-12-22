@@ -328,7 +328,7 @@ async fn sold_out_curve_graduates_into_a_raydium_pool_with_lp_burned() {
 /// migration doesn't touch, are still claimed in full afterwards.
 #[tokio::test]
 async fn batched_launch_graduates_and_leftover_claims_still_pay() {
-    let mut f = Fx::new_with(150, 4_000, 0).await;
+    let mut f = Fx::new_with(150, 2_500, 0).await;
     let depositors: Vec<(Keypair, u64)> = vec![(Keypair::new(), SOL / 10), (Keypair::new(), 3 * SOL / 10), (Keypair::new(), SOL / 2)];
     for (k, lamports) in &depositors {
         f.fund(k.pubkey(), SOL).await;
@@ -346,10 +346,12 @@ async fn batched_launch_graduates_and_leftover_claims_still_pay() {
     f.try_send(&[f.claim_ix(first)], &[]).await.expect("first claim crosses");
     let crossed = f.curve_state().await;
     assert_eq!(crossed.opening_status, launch::OPENING_CROSSED);
-    assert_eq!(crossed.batch_tokens_out, launch::opening_cap_tokens(4_000), "the 40% cap binds on the devnet curve");
+    assert_eq!(crossed.batch_tokens_out, launch::opening_cap_tokens(2_500), "the 25% cap binds on the devnet curve");
     assert!(crossed.batch_spent_lamports < gross);
 
-    // The market opens after the cross; the curve sells out and migrates.
+    // The market opens once selling does; the curve sells out and migrates.
+    let slot = f.ctx.banks_client.get_root_slot().await.unwrap();
+    f.ctx.warp_to_slot(slot + launch::SELL_PAUSE_SLOTS).unwrap();
     f.create_market().await;
     let done = f.sell_out().await;
     let ours = PoolKeys::new(launch::launch_pool_address(&f.mint), f.mint);
@@ -375,4 +377,25 @@ async fn batched_launch_graduates_and_leftover_claims_still_pay() {
     assert!(dust < 3, "only rounding dust stays in the vault: {dust}");
     let m = f.curve_state().await;
     assert!(m.migrated && m.real_sol == 0);
+}
+
+/// H2: a curve that sells out during the sell pause migrates only once the pause is over, so the
+/// pool is no way round it.
+#[tokio::test]
+async fn a_curve_that_sells_out_during_the_sell_pause_waits_to_migrate() {
+    let mut f = Fx::new_with(150, 2_500, 0).await;
+    let k = Keypair::new();
+    f.fund(k.pubkey(), SOL).await;
+    f.deposit(&k, SOL / 2).await;
+    let slot = f.ctx.banks_client.get_root_slot().await.unwrap();
+    f.ctx.warp_to_slot(slot + 200).unwrap();
+    f.try_send(&[f.claim_ix(k.pubkey())], &[]).await.unwrap();
+    let opened = f.curve_state().await.opened_slot;
+    let done = f.sell_out().await;
+    assert!(done.complete);
+    let ours = PoolKeys::new(launch::launch_pool_address(&f.mint), f.mint);
+    let e = f.migrate(&ours).await.expect_err("sold out during the pause");
+    assert!(format!("{e:?}").contains(&format!("Custom({})", launch::LaunchError::NotReadyToMigrate as u32 + 6000)), "{e:?}");
+    f.ctx.warp_to_slot(opened + launch::SELL_PAUSE_SLOTS).unwrap();
+    f.migrate(&ours).await.expect("migrate once selling is open");
 }

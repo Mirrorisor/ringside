@@ -3697,7 +3697,7 @@
     {
       "code": 6044,
       "name": "OpeningNotCrossed",
-      "msg": "The launch is still in its opening window: wait for the cross"
+      "msg": "The launch's opening batch has not crossed, or selling has not opened yet: wait"
     }
   ],
   "types": [

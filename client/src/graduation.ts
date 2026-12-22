@@ -168,6 +168,8 @@ export interface CurveState {
   openingStatus: number;
   /** Slot the opening window closes (0 when there is none). */
   windowEndSlot: bigint;
+  /** Slot of the cross (0 before it and with no window). */
+  openedSlot: bigint;
 }
 
 /**
@@ -200,7 +202,8 @@ export function decodeCurve(key: Address, d: Uint8Array): CurveState {
   const hasOpening = statusAt + 1 <= d.byteLength;
   const windowEndSlot = hasOpening ? v.getBigUint64(windowAt, true) : 0n;
   const openingStatus = hasOpening ? d[statusAt] : 0;
-  return { key, mint, virtualSol, virtualTokens, realSol, complete: d[o] !== 0, migrated: d[o + 1] !== 0, createdTs, creatorFeesLocked, openingStatus, windowEndSlot };
+  const openedSlot = hasOpening ? v.getBigUint64(windowAt + 8 * 6, true) : 0n;
+  return { key, mint, virtualSol, virtualTokens, realSol, complete: d[o] !== 0, migrated: d[o + 1] !== 0, createdTs, creatorFeesLocked, openingStatus, windowEndSlot, openedSlot };
 }
 
 /** Global: disc | authority | fee_recipient | … */
