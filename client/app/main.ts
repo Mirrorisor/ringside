@@ -596,9 +596,11 @@ function renderOpening() {
   // A launch with a window opens its perp market only after the cross (the perps program refuses it before).
   const sellPause = p.phase === "crossed" && p.sellSlotsLeft > 0n && !c.migrated ? sellPauseText(p.sellSlotsLeft) : "";
   // The perps program opens a market once selling does.
-  const needsMarket = OPENING && PERPS && !!c && !c.migrated && !st.market && Number(c.openingStatus ?? 0) === OPENING_CROSSED && !sellPause;
+  const needsMarket = OPENING && PERPS && !!c && !c.complete && !c.migrated && !st.market && Number(c.openingStatus ?? 0) === OPENING_CROSSED && !sellPause;
+  // It never does for a curve that is already sold out.
+  const soldOutNoMarket = OPENING && PERPS && !!c && c.complete && !st.market && Number(c.openingStatus ?? 0) === OPENING_CROSSED;
   const card = $("openCard") as HTMLElement;
-  card.hidden = p.phase === "none" || (p.phase === "crossed" && !p.mine && !p.dev && !needsMarket && !sellPause);
+  card.hidden = p.phase === "none" || (p.phase === "crossed" && !p.mine && !p.dev && !needsMarket && !soldOutNoMarket && !sellPause);
   const buy = $("buy") as HTMLButtonElement, sell = $("sell") as HTMLButtonElement;
   buy.disabled = p.phase === "window";
   buy.title = p.phase === "window" ? "Trading opens when the opening window closes: deposit instead" : "";
@@ -613,6 +615,7 @@ function renderOpening() {
   ($("oClaim") as HTMLButtonElement).hidden = !(p.phase === "crossed" && p.mine);
   ($("oClaimDev") as HTMLButtonElement).hidden = !(p.phase === "crossed" && p.dev);
   ($("oMarket") as HTMLButtonElement).hidden = !(p.phase === "crossed" && needsMarket);
+  ($("oNoMarket") as HTMLElement).hidden = !(p.phase === "crossed" && soldOutNoMarket);
   for (const id of ["oDeposit", "oCross", "oClaim", "oClaimDev", "oMarket"]) ($(id) as HTMLButtonElement).disabled = st.busy;
   if (p.phase === "window") {
     const vsLaunch = (x: bigint) => `${priceText(x)} (${multipleText(x, p.launchLamportsPerMillion)} the launch price)`;

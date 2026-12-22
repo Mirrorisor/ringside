@@ -4,7 +4,7 @@
  * tests share it.
  */
 import {
-  MAX_DEV_BUY_TOKENS, ONE_TOKEN, OPENING_CROSSED, OPENING_LIMIT_STEPS, OPENING_NO_LIMIT_STEP, PRICE_UNITS, OPENING_WINDOW, claimAmounts, claimAmountsAt,
+  MAX_DEV_BUY_TOKENS, ONE_TOKEN, OPENING_CROSSED, OPENING_LIMIT_STEPS, OPENING_NO_LIMIT_STEP, PRICE_UNITS, OPENING_WINDOW, claimAmountsAt,
   SELL_PAUSE_SLOTS, openingCapTokens, openingLimitBps, previewDeposit, stepTotals, worstLamportsPerMillion, type DepositPreview, type Reserves,
 } from "./openingquote.js";
 
@@ -138,8 +138,9 @@ export function openingPanel(c: OpeningCurve, slot: bigint, mine: MyDeposit | nu
     const opens = (c.openedSlot ?? 0n) + SELL_PAUSE_SLOTS;
     const devDeposit = creator ? c.devDepositLamports ?? 0n : 0n;
     let dev = null;
-    if (devDeposit > 0n && c.batchGrossLamports > 0n) {
-      const got = claimAmounts(devDeposit, c.batchGrossLamports, c.batchSpentLamports, out);
+    // The dev buy has no limit price: it shares as the top step does.
+    if (devDeposit > 0n && devDeposit <= totals[OPENING_NO_LIMIT_STEP]) {
+      const got = claimAmountsAt(devDeposit, OPENING_NO_LIMIT_STEP, totals, c.batchSpentLamports, out);
       dev = { deposit: devDeposit, tokens: got.tokens < MAX_DEV_BUY_TOKENS ? got.tokens : MAX_DEV_BUY_TOKENS, refund: got.refund };
     }
     return { phase: "crossed", tokensOut: out, lamportsPerMillion: out === 0n ? 0n : ceilDiv(c.batchSpentLamports * PRICE_UNITS, out), mine: share, dev, sellSlotsLeft: slot < opens ? opens - slot : 0n };

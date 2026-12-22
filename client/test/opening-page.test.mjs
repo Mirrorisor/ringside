@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   CURVE_SUPPLY, ONE_TOKEN, OPENING_CROSSED, OPENING_LIMIT_STEPS, OPENING_NONE, OPENING_NO_LIMIT_STEP, OPENING_WINDOW, claimAmounts, claimAmountsAt, crossMarginal,
-  openingCapTokens, openingLimitBps, quoteCross, quoteCrossSteps, stepTotals,
+  MAX_DEV_BUY_TOKENS, openingCapTokens, openingLimitBps, quoteCross, quoteCrossSteps, stepTotals,
 } from "../dist/openingquote.js";
 import { readFileSync } from "node:fs";
 import { SELL_PAUSE_NOTE, sellPauseText, DEFAULT_WINDOW_SLOTS, LAUNCH_CAP_BPS, LIMIT_OPTIONS, WINDOW_OPTIONS, countdown, launchWindow, limitText, multipleText, openingPanel, openingWindows, priceText, solText, tokenText } from "../dist/openingview.js";
@@ -203,4 +203,27 @@ test("the page says it before a deposit, holds the sell button and words a refus
   assert.match(main, /p\.phase === "crossed" && p\.sellSlotsLeft > 0n/);
   assert.match(main, /SellingPaused[\s\S]{0,200}sellPauseText\(|sellPauseText\([\s\S]{0,200}SellingPaused/);
   assert.match(main, /openedSlot: bn\(c\.openedSlot\)/);
+});
+
+test("with limit prices in play the creator's share is what the program pays: the no-limit step's", () => {
+  // 1 SOL from the creator (no limit) and 9 SOL at the lowest limit: only the creator fills.
+  const steps = Array(OPENING_LIMIT_STEPS).fill(0n);
+  steps[0] = 9n * SOL;
+  steps[OPENING_NO_LIMIT_STEP] = SOL;
+  const x = quoteCrossSteps(curve(), steps, curve().batchCapTokens);
+  const c = curve({ openingStatus: OPENING_CROSSED, batchGrossLamports: 10n * SOL, batchTokensOut: x.out, batchSpentLamports: x.fees.grossIn, devDepositLamports: SOL, batchStepLamports: steps });
+  const want = claimAmountsAt(SOL, OPENING_NO_LIMIT_STEP, stepTotals(10n * SOL, steps), x.fees.grossIn, x.out);
+  assert.notDeepEqual(want, claimAmounts(SOL, 10n * SOL, x.fees.grossIn, x.out), "the case tells the two apart");
+  const got = openingPanel(c, 2_000n, null, 0n, undefined, true).dev;
+  assert.deepEqual(got, { deposit: SOL, tokens: want.tokens < MAX_DEV_BUY_TOKENS ? want.tokens : MAX_DEV_BUY_TOKENS, refund: want.refund });
+});
+
+test("a sold-out curve is not offered a perps market, and the card says why", () => {
+  const main = read("app/main.ts");
+  assert.match(main, /const needsMarket = [^;]*!c\.complete/);
+  assert.match(main, /const soldOutNoMarket = [^;]*c\.complete[^;]*!st\.market/);
+  assert.match(main, /card\.hidden = [^;]*!soldOutNoMarket/);
+  assert.match(main, /\$\("oNoMarket"\)[\s\S]{0,120}soldOutNoMarket/);
+  assert.match(read("app/index.html"), /id="oNoMarket" hidden>[^<]*sold out[^<]*no perp market/i);
+  assert.match(read("../README.md"), /sells out before selling opens gets no perps market/i);
 });

@@ -461,6 +461,7 @@ html.paper-only{color-scheme:dark;--bg:#0b0d10;--panel:#12161b;--ink:#eef1f4;--s
       <button class="primary" id="oClaim" style="width:100%;margin-top:12px" hidden>Claim my tokens and refund</button>
       <button class="primary" id="oClaimDev" style="width:100%;margin-top:12px" hidden>Claim the creator's share and refund</button>
       <button data-perps class="primary" id="oMarket" style="width:100%;margin-top:12px" hidden>Open the perp market</button>
+      <p data-perps class="muted" style="margin:12px 0 0" id="oNoMarket" hidden>This curve is sold out, so there is no perp market for this coin to open.</p>
     </div>
     <div class="card">
       <div data-perps data-launch class="seg" id="modeSeg" role="group" aria-label="Order type"><button id="mPerp" data-mode="perp" aria-pressed="true">Perp</button><button id="mSpot" data-mode="spot" aria-pressed="false">Spot</button><button data-paper data-mode="paper" id="mPaper" aria-pressed="false">Paper perp</button></div>
