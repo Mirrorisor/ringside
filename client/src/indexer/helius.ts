@@ -17,8 +17,8 @@
  * below, including the trader attribution rules, is shared.
  */
 import { programIdsFromEnv } from "../programids.js";
-import { LAMPORTS_PER_SOL, SOL_MINT, USDC_MINT } from "./types.js";
-import type { Graduation, HeliusEnhancedTransaction, HeliusInstruction, HeliusParsedEvent, HeliusParsedInstruction, HeliusSwapEvent, Launch, LaunchTradeKind, ParsedTx, Quote, SolTransfer, Trade } from "./types.js";
+import { LAMPORTS_PER_SOL, RINGSIDE_LAUNCH_BATCH_SOURCE, SOL_MINT, USDC_MINT } from "./types.js";
+import type { CurveMint, EmptyClaim, Graduation, HeliusEnhancedTransaction, HeliusInstruction, HeliusParsedEvent, HeliusParsedInstruction, HeliusSwapEvent, Launch, LaunchTradeKind, ParsedTx, Quote, SolTransfer, Trade } from "./types.js";
 
 export const RINGSIDE_LAUNCH_PROGRAM = programIdsFromEnv().launch;
 
@@ -38,7 +38,7 @@ export interface ProgramParser {
    * it decodes nothing. Trades it returns replace the generic swap parse for
    * this transaction (the program decoder is authoritative).
    */
-  parse(tx: HeliusEnhancedTransaction): { trades?: Trade[]; launches?: Launch[]; graduations?: Graduation[] } | null;
+  parse(tx: HeliusEnhancedTransaction): { trades?: Trade[]; launches?: Launch[]; graduations?: Graduation[]; curves?: CurveMint[]; emptyClaims?: EmptyClaim[] } | null;
 }
 
 /**
@@ -78,20 +78,41 @@ export interface ProgramParser {
  *    `kind: "dev_buy"` and attributed to the creator.
  *  - migrate: a `Graduation` (mint, Raydium pool) from the instruction's accounts.
  *
+ * Opening batch (a launch created with `window_slots > 0`): nobody trades during the window; buyers
+ * deposit SOL, one cross buys for the whole batch at one price, and each deposit then claims its
+ * tokens and the SOL the cross didn't spend. Those show up as two trades per buyer, both with
+ * `source: RINGSIDE_LAUNCH_BATCH_SOURCE` so the risk flags can tell the batch from the open market:
+ *  - `deposit_open` and `deposit_open_limit` (and a windowed `create_token`'s dev buy, which is booked
+ *    as a deposit): a buy
+ *    with the SOL and no tokens yet, `kind: "deposit"`. SOL is EXACT: the argument is moved in full.
+ *  - `claim_open` / `claim_open_dev`: a buy with the tokens, `kind: "batch"`, attributed to the
+ *    depositor (or the creator) whoever sent it. Tokens are EXACT, from the token transfer out of the
+ *    curve vault. Its SOL is NEGATIVE: the refund the claim paid back (`claimRefund`), so the deposit
+ *    and the claim together cost what was really spent. When the refund cannot be told apart from
+ *    other movements the SOL is 0 and the trade is not exact: the cost stays the gross deposit.
+ *  - a claim with no tokens (nothing filled: the whole deposit comes back) makes no token transfer,
+ *    so nothing in it names the coin: it is handed on as an `EmptyClaim` for the store to match by
+ *    curve. `ParsedTx.curves` carries the curve of each windowed create and deposit for that.
+ *  - `cross_open` moves no tokens to anyone and decodes to nothing.
+ * The program's `OpeningClaimed` event is only in the logs, which the webhook payloads do not carry.
+ *
  * The trades table keys on (signature, wallet, mint), so one wallet's trades of one mint in one
  * transaction are merged into one trade (summed, or netted for a buy and a sell); a round trip
  * that cannot be expressed as one trade is dropped. Malformed or unknown data never throws: it is
  * skipped, and a transaction with nothing decoded returns null.
  */
 export const RINGSIDE_LAUNCH_SOURCE = "RINGSIDE_LAUNCH";
+export { RINGSIDE_LAUNCH_BATCH_SOURCE };
 /** `DECIMALS` in programs/ringside_launch/src/lib.rs: every Ringside launch mint has 6. */
 export const RINGSIDE_TOKEN_DECIMALS = 6;
 
 /**
  * Instruction layouts copied from target/idl/ringside_launch.json (the test suite checks them
  * against the IDL). Arguments: create_token(args: CreateTokenArgs { name: string, symbol: string,
- * uri: string, dev_buy_lamports: u64 }), buy(sol_in: u64, min_tokens_out: u64),
- * sell(tokens_in: u64, min_sol_out: u64), migrate().
+ * uri: string, dev_buy_lamports: u64, window_slots: u64, cap_bps: u16 }), buy(sol_in: u64,
+ * min_tokens_out: u64), sell(tokens_in: u64, min_sol_out: u64), migrate(), deposit_open(lamports: u64),
+ * deposit_open_limit(lamports: u64, limit_step: u8), cross_open(), claim_open(), claim_open_dev(). A create_token from before the opening batch ends
+ * after dev_buy_lamports; it reads as having no window.
  */
 export const RINGSIDE_LAUNCH_IX = {
   create_token: {
@@ -110,16 +131,41 @@ export const RINGSIDE_LAUNCH_IX = {
     discriminator: [155, 234, 231, 146, 236, 158, 162, 30],
     accounts: ["payer", "global", "curve", "mint", "wsol_mint", "curve_token_vault", "fee_recipient", "pool_creator", "creator_token", "creator_wsol", "cpmm_program", "amm_config", "cpmm_authority", "pool_state", "lp_mint", "creator_lp_token", "token_0_vault", "token_1_vault", "create_pool_fee", "observation_state", "token_program", "associated_token_program", "system_program", "rent"],
   },
+  deposit_open: {
+    discriminator: [118, 120, 19, 252, 170, 126, 182, 49],
+    accounts: ["buyer", "global", "mint", "curve", "deposit", "buyer_token_account", "token_program", "associated_token_program", "system_program"],
+  },
+  deposit_open_limit: {
+    discriminator: [48, 173, 140, 217, 226, 85, 97, 87],
+    accounts: ["buyer", "global", "mint", "curve", "deposit", "buyer_token_account", "token_program", "associated_token_program", "system_program"],
+  },
+  cross_open: {
+    discriminator: [5, 85, 204, 96, 243, 15, 220, 0],
+    accounts: ["global", "curve", "fee_recipient", "insurance_recipient"],
+  },
+  claim_open: {
+    discriminator: [207, 147, 136, 115, 100, 238, 249, 95],
+    accounts: ["caller", "global", "curve", "deposit", "buyer", "curve_token_vault", "buyer_token_account", "fee_recipient", "insurance_recipient", "token_program"],
+  },
+  claim_open_dev: {
+    discriminator: [172, 169, 75, 91, 56, 202, 198, 234],
+    accounts: ["caller", "global", "curve", "creator", "curve_token_vault", "dev_lock_vault", "fee_recipient", "insurance_recipient", "token_program"],
+  },
 } as const;
 
 type LaunchIxName = keyof typeof RINGSIDE_LAUNCH_IX;
 
 /** A decoded launch-program instruction. u64 arguments stay bigint. */
 export type RingsideLaunchIx =
-  | { kind: "create_token"; name: string; symbol: string; uri: string; devBuyLamports: bigint }
+  | { kind: "create_token"; name: string; symbol: string; uri: string; devBuyLamports: bigint; windowSlots: bigint; capBps: number }
   | { kind: "buy"; solIn: bigint; minTokensOut: bigint }
   | { kind: "sell"; tokensIn: bigint; minSolOut: bigint }
-  | { kind: "migrate" };
+  | { kind: "migrate" }
+  /** `deposit_open`, or `deposit_open_limit` with its `limitStep` (the same accounts). */
+  | { kind: "deposit_open"; lamports: bigint; limitStep?: number }
+  | { kind: "cross_open" }
+  | { kind: "claim_open" }
+  | { kind: "claim_open_dev" };
 
 const SYSTEM_PROGRAM = "11111111111111111111111111111111";
 const TOKEN_PROGRAMS = new Set(["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"]);
@@ -169,6 +215,10 @@ function readU64(b: Uint8Array, o: number): bigint | null {
   if (o < 0 || o + 8 > b.length) return null;
   return new DataView(b.buffer, b.byteOffset, b.byteLength).getBigUint64(o, true);
 }
+function readU16(b: Uint8Array, o: number): number | null {
+  if (o < 0 || o + 2 > b.length) return null;
+  return new DataView(b.buffer, b.byteOffset, b.byteLength).getUint16(o, true);
+}
 function readU32(b: Uint8Array, o: number): number | null {
   if (o < 0 || o + 4 > b.length) return null;
   return new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(o, true);
@@ -191,8 +241,25 @@ export function decodeRingsideLaunchData(b: Uint8Array): RingsideLaunchIx | null
     const uri = symbol && readString(b, symbol[1]);
     const devBuyLamports = uri && readU64(b, uri[1]);
     if (!name || !symbol || !uri || devBuyLamports === null || devBuyLamports === undefined) return null;
-    return { kind: "create_token", name: name[0], symbol: symbol[0], uri: uri[0], devBuyLamports };
+    // The opening-window arguments; absent on a create_token from before the opening batch.
+    const at = uri[1] + 8;
+    const windowSlots = at === b.length ? 0n : readU64(b, at);
+    const capBps = at === b.length ? 0 : readU16(b, at + 8);
+    if (windowSlots === null || capBps === null) return null;
+    return { kind: "create_token", name: name[0], symbol: symbol[0], uri: uri[0], devBuyLamports, windowSlots, capBps };
   }
+  if (hasDiscriminator(b, RINGSIDE_LAUNCH_IX.deposit_open.discriminator)) {
+    const lamports = readU64(b, 8);
+    return lamports === null ? null : { kind: "deposit_open", lamports };
+  }
+  if (hasDiscriminator(b, RINGSIDE_LAUNCH_IX.deposit_open_limit.discriminator)) {
+    const lamports = readU64(b, 8);
+    if (lamports === null || b.length < 17) return null;
+    return { kind: "deposit_open", lamports, limitStep: b[16] };
+  }
+  if (hasDiscriminator(b, RINGSIDE_LAUNCH_IX.cross_open.discriminator)) return { kind: "cross_open" };
+  if (hasDiscriminator(b, RINGSIDE_LAUNCH_IX.claim_open.discriminator)) return { kind: "claim_open" };
+  if (hasDiscriminator(b, RINGSIDE_LAUNCH_IX.claim_open_dev.discriminator)) return { kind: "claim_open_dev" };
   if (hasDiscriminator(b, RINGSIDE_LAUNCH_IX.buy.discriminator)) {
     const solIn = readU64(b, 8);
     const minTokensOut = readU64(b, 16);
@@ -358,10 +425,106 @@ function curveSellPayout(tx: HeliusEnhancedTransaction, wallet: string, curve: s
   return Number.isSafeInteger(n) ? n : undefined;
 }
 
-/** One decoded trade before per-wallet merging; signed: tokens > 0 on a buy, sol < 0 on a buy. */
+const MEMO_PROGRAM = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+const COMPUTE_BUDGET_PROGRAM = "ComputeBudget111111111111111111111111111111";
+const ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+
+/**
+ * The SOL a claim paid back to its depositor, in lamports. The program moves it by a direct lamport
+ * edit, so it is read from the depositor's balance change, less the closed deposit account's rent
+ * and every other movement this decoder can see (the fee, system transfers and account funding).
+ * Undefined unless that accounts for all of it: the wallet is named by no other launch instruction,
+ * no program outside a short list runs, and the result is something the curve can have paid.
+ */
+function claimRefund(tx: HeliusEnhancedTransaction, programId: string, enc: DataEncoding, sites: readonly { site: LaunchSite }[],
+  claim: { wallet: string; curve: string; deposit?: string; recipients: readonly (string | undefined)[] }): number | undefined {
+  const { wallet, curve, deposit } = claim;
+  if (sites.filter((s) => Array.isArray(s.site.ix.accounts) && s.site.ix.accounts.includes(wallet)).length !== 1) return undefined;
+  if (wallet === curve || claim.recipients.includes(wallet)) return undefined;
+  const allowed = new Set([programId, SYSTEM_PROGRAM, COMPUTE_BUDGET_PROGRAM, ASSOCIATED_TOKEN_PROGRAM, MEMO_PROGRAM]);
+  if (!(tx.instructions ?? []).every((ix) => isIx(ix) && allowed.has(ix.programId as string))) return undefined;
+  const change = (account: string) => {
+    const n = (tx.accountData ?? []).find((a) => a && a.account === account)?.nativeBalanceChange;
+    return typeof n === "number" ? n : undefined;
+  };
+  const own = change(wallet), paidOut = change(curve), closed = deposit === undefined ? 0 : change(deposit);
+  if (own === undefined || paidOut === undefined || closed === undefined || closed > 0) return undefined;
+  let n = own + closed;
+  if (typeof tx.feePayer !== "string") return undefined;
+  if (tx.feePayer === wallet) {
+    if (typeof tx.fee !== "number") return undefined;
+    n += tx.fee;
+  }
+  for (const ix of allInstructions(tx)) {
+    const m = systemMove(ix, enc);
+    if (m) n += (m.from === wallet ? Number(m.lamports) : 0) - (m.to === wallet ? Number(m.lamports) : 0);
+    else if (ix.programId === SYSTEM_PROGRAM && Array.isArray(ix.accounts) && ix.accounts.includes(wallet)) return undefined;
+  }
+  return Number.isSafeInteger(n) && n >= 0 && n <= -paidOut ? n : undefined;
+}
+
+/** One decoded trade before per-wallet merging; signed: tokens > 0 on a buy, sol < 0 on a buy (a claim's refund is sol > 0). */
 interface LaunchFill { wallet: string; mint: string; kind: LaunchTradeKind; tokens: number; sol: number; exact: boolean }
 
-/** Merges fills per (wallet, mint), the trades table's key within a transaction. */
+/**
+ * The tokens a claim moved from the curve vault to `to` and their mint: from the claim's CPI and the
+ * transaction's transfer summaries (which carry the mint), else the destination's balance change.
+ */
+function claimedTokens(tx: HeliusEnhancedTransaction, site: LaunchSite, enc: DataEncoding, vault: string, to: string): { mint: string; tokens: number } | undefined {
+  let raw: bigint | undefined;
+  for (const c of site.cpis) {
+    const m = tokenMove(c, enc);
+    if (m && m.source === vault && m.destination === to) { raw = m.amount; break; }
+  }
+  for (const t of tx.tokenTransfers ?? []) {
+    if (t && t.fromTokenAccount === vault && t.toTokenAccount === to && isAddress(t.mint) && num(t.tokenAmount) > 0) {
+      return { mint: t.mint, tokens: raw !== undefined ? rawToTokens(raw) : num(t.tokenAmount) };
+    }
+  }
+  for (const a of tx.accountData ?? []) for (const c of (a && a.tokenBalanceChanges) || []) {
+    if (c && c.tokenAccount === to && isAddress(c.mint) && num(c.rawTokenAmount?.tokenAmount) > 0) {
+      return { mint: c.mint, tokens: raw !== undefined ? rawToTokens(raw) : rawToUi(c.rawTokenAmount) };
+    }
+  }
+  return undefined;
+}
+
+/** Whether anything shows tokens leaving `vault` for `to` in a claim. */
+function movedFrom(tx: HeliusEnhancedTransaction, site: LaunchSite, enc: DataEncoding, vault: string, to: string): boolean {
+  return site.cpis.some((c) => tokenMove(c, enc)?.source === vault)
+    || (tx.tokenTransfers ?? []).some((t) => t && t.fromTokenAccount === vault && t.toTokenAccount === to)
+    || (tx.accountData ?? []).some((a) => ((a && a.tokenBalanceChanges) || []).some((c) => c && c.tokenAccount === to && num(c.rawTokenAmount?.tokenAmount) > 0));
+}
+
+/**
+ * Opening-batch trades. A deposit (SOL, no tokens) and a claim (tokens, and a refund of unspent SOL
+ * as a negative cost) cannot be netted into one trade like the rest, so each (wallet, mint) of them
+ * becomes its own trade, summed. It stays apart from a curve trade of the same wallet and mint in the
+ * same transaction: the trades table tells them apart by `source`.
+ */
+function batchTrades(batch: LaunchFill[], base: { signature: string; slot: number; timestamp: number }): Trade[] {
+  const groups = new Map<string, LaunchFill[]>();
+  for (const f of batch) {
+    const k = `${f.wallet}|${f.mint}`;
+    const g = groups.get(k);
+    if (g) g.push(f);
+    else groups.set(k, [f]);
+  }
+  const out: Trade[] = [];
+  for (const g of groups.values()) {
+    const tokens = g.reduce((s, f) => s + f.tokens, 0);
+    const sol = g.reduce((s, f) => s - f.sol, 0);
+    if (!(tokens > DUST) && !(sol > DUST)) continue;
+    const kinds = new Set(g.map((f) => f.kind));
+    out.push({
+      ...base, wallet: g[0].wallet, mint: g[0].mint, side: "buy", tokenAmount: tokens, quote: "SOL", quoteAmount: sol,
+      source: RINGSIDE_LAUNCH_BATCH_SOURCE, ...(kinds.size === 1 ? { kind: g[0].kind } : {}), exact: g.every((f) => f.exact),
+    });
+  }
+  return out;
+}
+
+/** Merges curve fills per (wallet, mint): one row of them in the trades table per transaction. */
 function mergeFills(fills: LaunchFill[], base: { signature: string; slot: number; timestamp: number }): Trade[] {
   const groups = new Map<string, LaunchFill[]>();
   for (const f of fills) {
@@ -393,8 +556,8 @@ function mergeFills(fills: LaunchFill[], base: { signature: string; slot: number
   return out;
 }
 
-/** Decodes the Ringside launch program's create / buy / sell / migrate instructions in `tx`. */
-export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: string = RINGSIDE_LAUNCH_PROGRAM): { trades: Trade[]; launches: Launch[]; graduations: Graduation[] } | null {
+/** Decodes the Ringside launch program's create / buy / sell / migrate and opening-batch instructions in `tx`. */
+export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: string = RINGSIDE_LAUNCH_PROGRAM): { trades: Trade[]; launches: Launch[]; graduations: Graduation[]; curves: CurveMint[]; emptyClaims: EmptyClaim[] } | null {
   if (!isValidTx(tx) || tx.transactionError != null) return null;
   const base = { signature: tx.signature, slot: tx.slot!, timestamp: tx.timestamp! };
   const sites: { site: LaunchSite; dec: DecodedLaunchIx }[] = [];
@@ -432,15 +595,25 @@ export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: st
 
   const launches: Launch[] = [];
   const graduations: Graduation[] = [];
+  const curves: CurveMint[] = [];
+  const emptyClaims: EmptyClaim[] = [];
   const fills: LaunchFill[] = [];
+  const batch: LaunchFill[] = [];
   for (const { site, dec } of sites) {
     const { ix, encoding: enc } = dec;
     if (ix.kind === "create_token") {
       const creator = accountOf(site.ix, "create_token", "creator");
       const mint = accountOf(site.ix, "create_token", "mint");
       if (!creator || !mint || creator === mint) continue;
-      launches.push({ mint, creator, ...base });
+      launches.push({ mint, creator, ...base, ...(ix.windowSlots > 0n ? { windowSlots: Number(ix.windowSlots) } : {}) });
+      const curve = accountOf(site.ix, "create_token", "curve");
+      if (ix.windowSlots > 0n && curve) curves.push({ curve, mint });
       if (ix.devBuyLamports === 0n) continue;
+      if (ix.windowSlots > 0n) {
+        // With a window the dev buy is booked as a deposit; its tokens come with claim_open_dev.
+        batch.push({ wallet: creator, mint, kind: "deposit", tokens: 0, sol: -lamportsToSol(ix.devBuyLamports), exact: true });
+        continue;
+      }
       const vault = accountOf(site.ix, "create_token", "curve_token_vault");
       const lock = accountOf(site.ix, "create_token", "dev_lock_vault");
       const tokens = vault && lock ? tokenTransferAmount(tx, site, enc, mint, vault, lock, creates === 1) : undefined;
@@ -470,13 +643,40 @@ export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: st
         const sol = ok ? lamportsToSol(received!) : lamportsToSol(ix.minSolOut);
         fills.push({ wallet: trader, mint, kind: "sell", tokens: -rawToTokens(ix.tokensIn), sol, exact: ok });
       }
-    } else {
+    } else if (ix.kind === "migrate") {
       const mint = accountOf(site.ix, "migrate", "mint");
       const pool = accountOf(site.ix, "migrate", "pool_state");
       if (mint && pool) graduations.push({ mint, pool, ...base, source: RINGSIDE_LAUNCH_SOURCE });
+    } else if (ix.kind === "deposit_open") {
+      const buyer = accountOf(site.ix, "deposit_open", "buyer");
+      const mint = accountOf(site.ix, "deposit_open", "mint");
+      const curve = accountOf(site.ix, "deposit_open", "curve");
+      if (mint && curve) curves.push({ curve, mint });
+      if (buyer && mint) batch.push({ wallet: buyer, mint, kind: "deposit", tokens: 0, sol: -lamportsToSol(ix.lamports), exact: true });
+    } else if (ix.kind === "claim_open" || ix.kind === "claim_open_dev") {
+      // The mint is not among a claim's accounts: it is the curve vault's mint, read from the transfer.
+      const dev = ix.kind === "claim_open_dev";
+      const wallet = dev ? accountOf(site.ix, "claim_open_dev", "creator") : accountOf(site.ix, "claim_open", "buyer");
+      const vault = dev ? accountOf(site.ix, "claim_open_dev", "curve_token_vault") : accountOf(site.ix, "claim_open", "curve_token_vault");
+      const to = dev ? accountOf(site.ix, "claim_open_dev", "dev_lock_vault") : accountOf(site.ix, "claim_open", "buyer_token_account");
+      const got = wallet && vault && to ? claimedTokens(tx, site, enc, vault, to) : undefined;
+      const curve = dev ? accountOf(site.ix, "claim_open_dev", "curve") : accountOf(site.ix, "claim_open", "curve");
+      if (!wallet || !vault || !to || !curve) continue;
+      const recipients = dev
+        ? [accountOf(site.ix, "claim_open_dev", "fee_recipient"), accountOf(site.ix, "claim_open_dev", "insurance_recipient")]
+        : [accountOf(site.ix, "claim_open", "fee_recipient"), accountOf(site.ix, "claim_open", "insurance_recipient")];
+      const deposit = dev ? undefined : accountOf(site.ix, "claim_open", "deposit");
+      const refund = dev || deposit ? claimRefund(tx, programId, enc, sites, { wallet, curve, deposit, recipients }) : undefined;
+      if (!got) {
+        // No token left the vault at all: a claim with no tokens. (A transfer that cannot be read is skipped.)
+        if (!movedFrom(tx, site, enc, vault, to)) emptyClaims.push({ wallet, curve, ...(refund !== undefined ? { refund: lamportsToSol(refund) } : {}), ...base });
+        continue;
+      }
+      batch.push({ wallet, mint: got.mint, kind: "batch", tokens: got.tokens, sol: lamportsToSol(refund ?? 0), exact: refund !== undefined });
     }
   }
-  return { trades: mergeFills(fills, base), launches, graduations };
+  // Batch rows first: a claim is applied before a sell of what it delivered in the same transaction.
+  return { trades: [...batchTrades(batch, base), ...mergeFills(fills, base)], launches, graduations, curves, emptyClaims };
 }
 
 /**
@@ -872,6 +1072,8 @@ export function parseNormalizedTransaction(tx: HeliusEnhancedTransaction | null,
     if (!r) continue;
     for (const l of r.launches ?? []) if (isAddress(l.mint) && isAddress(l.creator)) out.launches.push(l);
     for (const g of r.graduations ?? []) if (isAddress(g.mint) && isAddress(g.pool)) (out.graduations ??= []).push(g);
+    for (const c of r.curves ?? []) if (isAddress(c.curve) && isAddress(c.mint)) (out.curves ??= []).push(c);
+    for (const c of r.emptyClaims ?? []) if (isAddress(c.wallet) && isAddress(c.curve)) (out.emptyClaims ??= []).push(c);
     if (r.trades) {
       programTrades ??= [];
       for (const t of r.trades) programTrades.push(t);

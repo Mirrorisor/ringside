@@ -26,11 +26,27 @@ This code is public and **unaudited**. Treat it as a reference for review, not s
 | Graduation: curve sells out → keeper migrates to a Raydium CPMM pool at the curve's final price, LP burned → perp market moves to Tier 1 and prices from the pool | `graduation-devnet.ts`, plus buy/sell on Raydium and a perp round trip on a graduated token in the app |
 | SOL/USD from Pyth (sponsored feed, or the keeper's own verified update) | `graduation-devnet.ts` step 2 |
 
+## How a launch opens
+
+A token can open with an **opening batch** instead of a first-come race on the curve.
+
+**Opening windows are devnet-only for now**, until an outside audit. A launch program built without the `devnet` feature refuses `create_token` with a window, and the app offers none on mainnet: there every launch opens at once.
+
+1. **Window.** The creator picks a window when launching: 150, 300 or 750 slots (about 1, 2 or 5 minutes; the app's default is 2 minutes). The program also allows no window, which is the old instant opening. During the window nobody can buy or sell on the curve. Anyone can deposit SOL (`deposit_open`, at least 0.01 SOL on mainnet), and the creator's dev buy is a deposit too, at the same price as everyone.
+2. **Cross.** Once the window has ended, anyone can cross the batch (`cross_open`; the keeper does it, and the first claim does it if nobody has). The whole batch is one buy on the curve at one price, with the normal fees. Its fill is capped at 25% of the curve supply (the program accepts a cap of 10% to 25%), so the batch alone can't sell the curve out. When the cap binds, the SOL it didn't spend goes back to the depositors pro rata. With the 25% cap the batch's average price, fees included, is at most about 1.24 times the launch price, and the price right after the cross at most about 1.51 times.
+3. **Claims.** Each deposit claims its share of the tokens and of the unspent SOL (`claim_open`, permissionless, both floored). The tokens can only go to the depositor's own token account and the SOL and the deposit account's rent only to the depositor. The creator's share goes into the dev lock and stays locked for 7 days from the claim (`claim_open_dev`). That last claim fails if the creator's wallet is empty and the refund is under the rent minimum of an empty account (about 0.0009 SOL); sending the wallet a little SOL clears it.
+4. **Limit prices.** A deposit can name the highest average price it will pay (`deposit_open_limit`), from 32 steps of 1.5% between 1.015 and 1.48 times the launch price (the app offers those a batch can reach, up to 1.225x); a plain deposit has no limit. The cross fills the highest limits first and stops where the batch's average curve price (before fees) would pass the limit of the next deposits in line: those fill in part, pro rata, and the ones below get all their SOL back. Every deposit that fills pays the same average price. A wallet's later deposits keep the limit of its first. The 25% cap still applies on top, and it cuts the lowest limits that fill first.
+5. **Market.** The curve opens for ordinary buys at the cross. **Selling opens 300 slots (about 2 minutes) later**; claims stay open meanwhile. A sell during the pause is refused, and a sell never crosses a batch. The pause gives claims time to be paid (they are paid one at a time) and, with the 25% cap, reduces the edge of whoever sells first, without removing it: the price after the cross is above the batch average, and the first to sell after the pause gets the better price. A curve that sells out during the pause migrates once it is over. A coin that sells out before selling opens gets no perps market: none can be made before the pause is over, or for a curve that is sold out. The perps program refuses a new market or an increase order on a token until selling has opened. A market created within 750 slots of the cross starts its price band at the price right after the cross. Heavy buying during the pause can leave the average price outside the 15% band, so new perps positions wait for the band to catch up. If much of the batch is sold at once, the average price can sit outside the 15% band for a while, and new perps positions are refused until the band has caught up (it moves at most 15% per 750 slots).
+
+**Pause.** While the launch program is paused nothing crosses a batch: `cross_open`, buys, sells and both claim instructions refuse, and no new deposit is taken. Deposits already made wait in the curve until it is unpaused. Claims of a batch that had already crossed keep working.
+
+What this protects against, and what it doesn't, is in [docs/token-safety.md](docs/token-safety.md#the-opening-batch-on-ringside-launches).
+
 ## Layout
 
 | Path | What it is |
 | --- | --- |
-| `programs/ringside_launch` | Token creation, 800M-token constant-product bonding curve, TWAP accumulator, 7-day dev-buy lock, permissionless `migrate` into Raydium CPMM |
+| `programs/ringside_launch` | Token creation, opening batch (deposit window, one cross price, pro-rata claims), 800M-token constant-product bonding curve, TWAP accumulator, 7-day dev-buy lock, permissionless `migrate` into Raydium CPMM |
 | `programs/ringside_perps` | USDC vault, per-token markets, two-step orders, funding, liquidation, risk budget, ADL, `graduate_market` (pool TWAP pricing), `refresh_sol_price` (Pyth) |
 | `client/src/keeper.ts` | Fills orders, liquidates, cranks funding and the band, runs ADL, refreshes Pyth, migrates sold-out curves and graduates their markets, forfeits non-graduated creator fees after 30 days |
 | `client/src/relayer.ts` | Fee relayer: co-signs for trading accounts after policy checks and a simulated spend cap |
@@ -45,7 +61,8 @@ This code is public and **unaudited**. Treat it as a reference for review, not s
 
 ```sh
 cargo test -p ringside_perps -p ringside_launch     # unit tests, incl. Pyth parsing on live account bytes and pool TWAP
-(cd tests && cargo test)                           # end-to-end perps flow
+(cd tests && cargo test)                           # end-to-end perps flow (launch built as for mainnet)
+(cd tests && cargo test --test flow --features opening-tests)   # the same, with opening windows
 (cd tests-graduation && cargo test)                # migrate into real Raydium CPMM, graduate_market, pool dump vs band
 (cd client && npm i && npm test)                   # relayer policy, server and address tests (16)
 python3 sim/replay.py sim/data/launch-data.json    # risk replay on real launch data, ~10 s
@@ -71,7 +88,7 @@ The fetcher is tested against hand-written fixtures of GeckoTerminal's documente
 ## Devnet
 
 - `bash scripts/devnet.sh` — first-time setup: toolchain, wallet, build, deploy, smoke test.
-- `bash scripts/upgrade.sh` — rebuilds with the devnet feature, **refuses to deploy if any function overflows the 4 KB SBF stack frame**, upgrades only programs that changed, restarts the keeper and relayer, and runs the graduation and Pyth test.
+- `bash scripts/upgrade.sh` — rebuilds with the devnet feature, **refuses to deploy if any function overflows the 4 KB SBF stack frame**, upgrades only programs that changed, restarts the keeper and relayer, and runs the graduation and Pyth test. It upgrades the launch program, resizes every curve, and only then upgrades perps. Do not deploy a zk build from this tree before the curves are resized (`zk-upgrade.sh` and `devnet.sh` check).
 - `bash scripts/services.sh` / `scripts/app.sh` — keeper and relayer, then the web app on :5173. `services.sh start|stop|status indexer|social|sponsor` manages the backend services (see Services).
 - On Windows, run these in WSL (Ubuntu) from a copy in the Linux home; the `.bat` launchers in Documents do that.
 
@@ -151,6 +168,8 @@ The backend for the social trading app lives in `client/src`. Build once with `c
 Receives Helius webhooks, stores trades, SOL transfers and launches in SQLite, and serves the feed, wallet stats, token risk flags and leaderboard. Payloads in Helius's enhanced-transaction format and in the newer parsed-events format are both parsed. Sponsor, relayer and fee wallets (`INDEXER_SPONSOR_ADDRESSES`) are never taken as the trader.
 
 Run: `HELIUS_WEBHOOK_SECRET=... node dist/indexer/main.js`. Routes: `POST /webhooks/helius`, `GET /feed`, `/wallet/:addr`, `/token/:mint/flags`, `/leaderboard`, `/health`.
+
+Opening batches: a deposit is stored as a buy with SOL and no tokens, and its claim as a buy with tokens, both with `source` `RINGSIDE_LAUNCH_BATCH` (a creator's windowed dev buy is a deposit too). The claim's `quoteAmount` is negative: the SOL it refunded, so cost basis and volume count what was really spent (never below zero). A claim that delivered no tokens is recorded as the whole deposit coming back; its coin is found from the curve, once the deposit is indexed. When the refund of a claim cannot be told apart from other balance changes in the transaction, that wallet's batch rows for the coin are left out of volume, cost and realised PnL (trade counts still include them; curve trades count as usual). The program's `OpeningClaimed` event is in the logs only, which the webhook payloads do not carry. A batch row is kept apart from a curve trade of the same coin in the same transaction (the trades table is keyed by `source` too; an older database is converted on start). A batch buy counts as two trades in trade counts. Launches keep their window (`launches.window_slots`, added to an older database on start). `/token/:mint/flags` leaves the batch out of snipers and bundles, gives `openingWindowSlots`, and for a windowed launch starts the snipe clock at the first open-market trade, because the market only opens at the cross.
 
 | Variable | Default | Required | Purpose |
 | --- | --- | --- | --- |

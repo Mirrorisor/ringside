@@ -350,7 +350,7 @@ function sandbox({ nodeExit, silent = false } = {}) {
   } else {
     mkdirSync(join(dir, "client/node_modules"), { recursive: true });
     stub(bin, "npm", "exit 0");
-    stub(bin, "node", `case "$*" in *zk-cutover-check*) echo "node $*" >> ${log}; ${nodeExit === 0 && !silent ? "echo READY: stub;" : ""} exit ${nodeExit};; -p*) echo 22;; esac`);
+    stub(bin, "node", `case "$*" in *zk-cutover-check*) echo "node $*" >> ${log}; ${nodeExit === 0 && !silent ? "echo READY: stub;" : ""} exit ${nodeExit};; *zk-curve-size-check*) echo "READY: stub";; -p*) echo 22;; esac`);
   }
   const env = { PATH: `${bin}:${process.env.PATH}`, HOME: dir };
   return { dir, bin, log, env, calls: () => (existsSync(log) ? readFileSync(log, "utf8") : "") };

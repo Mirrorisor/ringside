@@ -190,6 +190,12 @@ pub struct Fx {
 
 impl Fx {
     pub async fn new() -> Fx {
+        Fx::new_with(0, 0, 0).await
+    }
+
+    /// A launch with an opening window (`window_slots` 0 for none). With a window the perps
+    /// market waits for the cross, so it isn't created here.
+    pub async fn new_with(window_slots: u64, cap_bps: u16, dev_buy_lamports: u64) -> Fx {
         let authority = Keypair::new();
         let fee_recipient = Pubkey::new_unique();
         let mut ctx = program_test(&authority, fee_recipient).start_with_context().await;
@@ -219,7 +225,7 @@ impl Fx {
                 fee_recipient, insurance_recipient: fee_recipient, metadata: launch::metaplex::metadata_address(&m), token_metadata_program: launch::metaplex::PROGRAM, token_program: spl_token::ID,
                 associated_token_program: spl_associated_token_account::ID, system_program: system_program::ID,
             }.to_account_metas(None),
-            data: launch::instruction::CreateToken { args: launch::CreateTokenArgs { name: "Grad".into(), symbol: "GRAD".into(), uri: String::new(), dev_buy_lamports: 0 } }.data(),
+            data: launch::instruction::CreateToken { args: launch::CreateTokenArgs { name: "Grad".into(), symbol: "GRAD".into(), uri: String::new(), dev_buy_lamports, window_slots, cap_bps } }.data(),
         }], &[&creator, &mint]).await;
 
         let usdc = Keypair::new();
@@ -233,23 +239,64 @@ impl Fx {
         let (market, _) = Pubkey::find_program_address(&[perps::SEED_MARKET, m.as_ref()], &perps::ID);
         let (registry, _) = Pubkey::find_program_address(&[perps::SEED_REGISTRY], &perps::ID);
         let (retired, _) = Pubkey::find_program_address(&[perps::SEED_RETIRED, market.as_ref()], &perps::ID);
-        send(&mut ctx, &[
-            Instruction {
-                program_id: perps::ID,
-                accounts: perps::accounts::InitializeVault { authority: authority.pubkey(), vault: perps_vault, usdc_mint: usdc.pubkey(), program_data: program_data_of(perps::ID), vault_usdc, token_program: spl_token::ID, system_program: system_program::ID }.to_account_metas(None),
-                data: perps::instruction::InitializeVault { price_authority: authority.pubkey() }.data(),
-            },
-            Instruction {
+        let mut ixs = vec![Instruction {
+            program_id: perps::ID,
+            accounts: perps::accounts::InitializeVault { authority: authority.pubkey(), vault: perps_vault, usdc_mint: usdc.pubkey(), program_data: program_data_of(perps::ID), vault_usdc, token_program: spl_token::ID, system_program: system_program::ID }.to_account_metas(None),
+            data: perps::instruction::InitializeVault { price_authority: authority.pubkey() }.data(),
+        }];
+        if window_slots == 0 {
+            ixs.push(Instruction {
                 program_id: perps::ID,
                 accounts: perps::accounts::CreateMarket { payer, curve, market, registry, system_program: system_program::ID }.to_account_metas(None),
                 data: perps::instruction::CreateMarket {}.data(),
-            },
-        ], &[&authority]).await;
+            });
+        }
+        send(&mut ctx, &ixs, &[&authority]).await;
         let (pool_creator, _) = Pubkey::find_program_address(&[launch::SEED_POOL_CREATOR, m.as_ref()], &launch::ID);
         Fx { ctx, authority, fee_recipient, global, mint: m, curve, curve_vault, creator, perps_vault, market, registry, retired, pool_creator }
     }
 
     pub fn payer(&self) -> Pubkey { self.ctx.payer.pubkey() }
+
+    /// `buyer` deposits into the opening batch.
+    pub async fn deposit(&mut self, buyer: &Keypair, lamports: u64) {
+        let b = buyer.pubkey();
+        let (deposit, _) = Pubkey::find_program_address(&[launch::SEED_OPENING_DEPOSIT, self.mint.as_ref(), b.as_ref()], &launch::ID);
+        send(&mut self.ctx, &[Instruction {
+            program_id: launch::ID,
+            accounts: launch::accounts::DepositOpen {
+                buyer: b, global: self.global, mint: self.mint, curve: self.curve, deposit,
+                buyer_token_account: get_associated_token_address(&b, &self.mint),
+                token_program: spl_token::ID, associated_token_program: spl_associated_token_account::ID, system_program: system_program::ID,
+            }.to_account_metas(None),
+            data: launch::instruction::DepositOpen { lamports }.data(),
+        }], &[buyer]).await;
+    }
+
+    /// A keeper pushes `buyer`'s claim from the opening batch.
+    pub fn claim_ix(&self, buyer: Pubkey) -> Instruction {
+        let (deposit, _) = Pubkey::find_program_address(&[launch::SEED_OPENING_DEPOSIT, self.mint.as_ref(), buyer.as_ref()], &launch::ID);
+        Instruction {
+            program_id: launch::ID,
+            accounts: launch::accounts::ClaimOpen {
+                caller: self.payer(), global: self.global, curve: self.curve, deposit, buyer,
+                curve_token_vault: self.curve_vault, buyer_token_account: get_associated_token_address(&buyer, &self.mint),
+                fee_recipient: self.fee_recipient, insurance_recipient: self.fee_recipient, token_program: spl_token::ID,
+            }.to_account_metas(None),
+            data: launch::instruction::ClaimOpen {}.data(),
+        }
+    }
+
+    /// The perps market for the token (after the cross, for a windowed launch).
+    pub async fn create_market(&mut self) {
+        let payer = self.payer();
+        let ix = Instruction {
+            program_id: perps::ID,
+            accounts: perps::accounts::CreateMarket { payer, curve: self.curve, market: self.market, registry: self.registry, system_program: system_program::ID }.to_account_metas(None),
+            data: perps::instruction::CreateMarket {}.data(),
+        };
+        send(&mut self.ctx, &[ix], &[]).await;
+    }
 
     pub async fn fund(&mut self, to: Pubkey, lamports: u64) {
         let payer = self.payer();

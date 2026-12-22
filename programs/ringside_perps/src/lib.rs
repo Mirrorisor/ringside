@@ -464,6 +464,10 @@ pub mod ringside_perps {
         let clock = Clock::get()?;
         let curve = &ctx.accounts.curve;
         require!(!curve.complete, PerpsError::CurveGraduated);
+        // A market made during the opening window would anchor at a launch price the
+        // cross is about to leave, and one made before selling opens would let a short
+        // stand in for a sell. It waits for the cross and the pause after it.
+        require!(!curve.sells_paused(clock.slot), PerpsError::OpeningNotCrossed);
         let reg = &mut ctx.accounts.registry;
         if reg.max_live_tier0 == 0 {
             reg.max_live_tier0 = DEFAULT_MAX_LIVE_TIER0;
@@ -482,15 +486,7 @@ pub mod ringside_perps {
         m.oi_cap_override = 0;
         m.funding_index = 0;
         m.last_funding_ts = clock.unix_timestamp;
-        // The curve's TWAP, not its instantaneous price: whoever calls first can't
-        // pump, create and sell back to park the band anchor far from fair value.
-        // A curve younger than one window has no real history (in its creation slot
-        // the "TWAP" is the live price): anchor at its launch price instead.
-        m.band_anchor_q64 = if clock.slot.saturating_sub(curve.created_slot) < TWAP_WINDOW_SLOTS {
-            ringside_launch::initial_price_q64()
-        } else {
-            curve.twap_q64(clock.slot, TWAP_WINDOW_SLOTS)
-        };
+        m.band_anchor_q64 = band_anchor_at_create(curve, clock.slot);
         m.band_anchor_slot = clock.slot;
         m.trader_net_pnl = 0;
         m.insurance = 0;
@@ -614,6 +610,12 @@ pub mod ringside_perps {
             return Ok(());
         }
 
+        // A market exists only for a curve without a window or after its cross, so this
+        // is a guard, not a path: no increase fills at a launch price nobody can trade at.
+        require!(
+            order.kind != ORDER_INCREASE || ctx.accounts.curve.opening_status != ringside_launch::OPENING_WINDOW,
+            PerpsError::OpeningNotCrossed
+        );
         let market = &mut ctx.accounts.market;
         let view = price_view(market, &ctx.accounts.curve, ctx.remaining_accounts, clock.slot, clock.unix_timestamp)?;
         accrue_funding(market, &ctx.accounts.vault, view.sol_reserve, clock.unix_timestamp)?;
@@ -1310,6 +1312,21 @@ pub fn vol_params(level: u8) -> VolParams {
         1 => VolParams { cap_bps: 6_000, max_leverage: 5, fee_surcharge_bps: 10 },
         2 => VolParams { cap_bps: 3_500, max_leverage: 3, fee_surcharge_bps: 30 },
         _ => VolParams { cap_bps: 1_500, max_leverage: 2, fee_surcharge_bps: 75 },
+    }
+}
+
+/// A new market's band anchor. The curve's TWAP, not its instantaneous price: whoever
+/// calls first can't pump, create and sell back to park the anchor far from fair value.
+/// A curve that has traded for less than one window has no real history (in its
+/// opening slot the "TWAP" is the live price): anchor at the price it opened at, the
+/// post-cross spot for a launch with an opening window and the launch price without.
+/// Anchoring a big batch at the launch price instead would put the first TWAP above
+/// the band and refuse opens, as after a snipe.
+pub fn band_anchor_at_create(curve: &Curve, slot: u64) -> u128 {
+    if slot.saturating_sub(curve.trading_opened_slot()) < TWAP_WINDOW_SLOTS {
+        curve.cross_price_q64()
+    } else {
+        curve.twap_q64(slot, TWAP_WINDOW_SLOTS)
     }
 }
 
@@ -3108,6 +3125,9 @@ pub enum PerpsError {
     WrongRentPayer,
     #[msg("The position has an open order; fill or cancel it first")]
     OrderPending,
+    /// Appended (opening batch): codes of the variants above are unchanged.
+    #[msg("The launch's opening batch has not crossed, or selling has not opened yet: wait")]
+    OpeningNotCrossed,
 }
 
 /// Off-chain test hooks: thin public wrappers over the program's private pure helpers so the
@@ -3150,6 +3170,8 @@ mod tests {
             virtual_sol: 1, virtual_tokens: 1, real_sol: 0, real_tokens: 0, creator_fees_owed: 0, dev_locked_tokens: 0, dev_unlock_ts: 0,
             complete: true, migrated: true, created_slot: 0, created_ts: 0, price_cumulative: 0, last_price_q64: 0, last_slot: 0,
             observations: [Observation::default(); OBSERVATIONS], obs_index: 0, obs_count: 1, bump: 0, creator_fees_locked: 0,
+            window_end_slot: 0, batch_cap_tokens: 0, batch_gross_lamports: 0, batch_depositors: 0, batch_tokens_out: 0,
+            batch_spent_lamports: 0, opened_slot: 0, dev_deposit_lamports: 0, opening_status: ringside_launch::OPENING_NONE, batch_step_lamports: [0; 32],
         };
         let k = (ringside_launch::INITIAL_VIRTUAL_SOL as u128) * (ringside_launch::INITIAL_VIRTUAL_TOKENS as u128);
         c.virtual_tokens = ringside_launch::INITIAL_VIRTUAL_TOKENS - ringside_launch::CURVE_SUPPLY;
@@ -3802,6 +3824,8 @@ mod oracle_tests {
             virtual_sol: 1, virtual_tokens: 1, real_sol: 0, real_tokens: 0, creator_fees_owed: 0, dev_locked_tokens: 0, dev_unlock_ts: 0,
             complete: false, migrated: false, created_slot: 0, created_ts: 0, price_cumulative: 0, last_price_q64: 0, last_slot: 0,
             observations: [Observation::default(); OBSERVATIONS], obs_index: 0, obs_count: 1, bump: 0, creator_fees_locked: 0,
+            window_end_slot: 0, batch_cap_tokens: 0, batch_gross_lamports: 0, batch_depositors: 0, batch_tokens_out: 0,
+            batch_spent_lamports: 0, opened_slot: 0, dev_deposit_lamports: 0, opening_status: ringside_launch::OPENING_NONE, batch_step_lamports: [0; 32],
         };
         // No window started: not quiet, and a crank starts it.
         assert!(!volume_window_quiet(&m, &c, 10 * RETIRE_IDLE_SLOTS));
@@ -3834,8 +3858,14 @@ mod layout_fixture {
     use super::*;
     use anchor_lang::AccountSerialize;
 
-    /// Prints serialized accounts so the TypeScript keeper's decoders can be
-    /// checked against the real layout (client/test/layout.mjs).
+    /// Checks that the accounts in client/test/fixtures/layout.txt, which client/test/layout.mjs
+    /// decodes, are what the program serializes, and prints them.
+    fn check(name: &str, bytes: &[u8]) {
+        let line = format!("{name} {}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        println!("{line}");
+        assert!(include_str!("../../../client/test/fixtures/layout.txt").lines().any(|l| l == line), "update client/test/fixtures/layout.txt: {name}");
+    }
+
     #[test]
     fn print_fixtures() {
         let k = |b: u8| Pubkey::new_from_array([b; 32]);
@@ -3845,22 +3875,22 @@ mod layout_fixture {
             funding_index: -13, last_funding_ts: 14, band_anchor_q64: 15u128 << 64, band_anchor_slot: 16, trader_net_pnl: -17,
             insurance: 18, creator_fees: 19, reduce_only: true, adl_mode: true, bump: 254, creator_fees_locked: 20, pool: k(21), grad_price_q64: (22u128 << 64) + 1, vol_snap_slot: 23, vol_snap_fees: 24, open_positions: 25, units_long: 26, units_short: 27, upnl_snap: 28, upnl_slot: 29, oi_counted: true, vol_ref_q64: 30, vol_ref_slot: 31, vol_prev_q64: 32, checkpoint_epoch: 33,
         }.try_serialize(&mut out).unwrap();
-        println!("MARKET {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        check("MARKET", &out);
         let mut out = Vec::new();
         Vault {
             authority: k(1), price_authority: k(2), usdc_mint: k(3), total_shares: 4, trader_collateral: 5, reserved: 6, protocol_fees: 7, sol_usd_e6: 8, sol_usd_ts: 9,
             tier0_cap_bps: 10, skew_cap_bps: 11, paused: false, bump: 255, net_oi_total: 12, unrealised_profit: 13, oi_markets: 14,
             checkpoint_epoch_slot: 15, checkpoint_count: 16, upnl_checked_slot: 17, lp_needed_sweep: 18, lp_needed_checked: 19, lp_needed_epoch: 20,
         }.try_serialize(&mut out).unwrap();
-        println!("VAULT {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        check("VAULT", &out);
         let mut out = Vec::new();
         Position { owner: k(4), market: k(5), side: 1, collateral: 6, size_usd: 7, entry_price_q64: (8u128 << 64) + 3, funding_snapshot: -9, opened_slot: 10, bump: 255 }
             .try_serialize(&mut out).unwrap();
-        println!("POSITION {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        check("POSITION", &out);
         let mut out = Vec::new();
         OrderRequest { owner: k(6), market: k(7), side: 0, kind: 1, collateral: 2, size_usd: 3, acceptable_price_q64: 4, request_slot: 12345, bump: 1, rent_payer: k(8) }
             .try_serialize(&mut out).unwrap();
-        println!("ORDER {}", out.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        check("ORDER", &out);
     }
     /// `client/scripts/resize-accounts.ts` hard-codes this size to find accounts that
     /// predate the `pool` field. Update both together.

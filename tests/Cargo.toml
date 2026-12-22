@@ -8,6 +8,10 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[features]
+# Opening windows are devnet-only: this opens them in the launch program the tests build.
+opening-tests = ["ringside_launch/opening-tests"]
+
 [dev-dependencies]
 ringside_launch = { path = "../programs/ringside_launch", features = ["no-entrypoint"] }
 ringside_perps = { path = "../programs/ringside_perps", features = ["no-entrypoint"] }

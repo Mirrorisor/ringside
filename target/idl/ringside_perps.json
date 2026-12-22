@@ -3693,6 +3693,11 @@
       "code": 6043,
       "name": "OrderPending",
       "msg": "The position has an open order; fill or cancel it first"
+    },
+    {
+      "code": 6044,
+      "name": "OpeningNotCrossed",
+      "msg": "The launch's opening batch has not crossed, or selling has not opened yet: wait"
     }
   ],
   "types": [
@@ -3884,6 +3889,83 @@
               "curves created before this field existed need `resize_curve`."
             ],
             "type": "u64"
+          },
+          {
+            "name": "window_end_slot",
+            "docs": [
+              "First slot after the window; 0 when the curve has no window."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "batch_cap_tokens",
+            "docs": [
+              "Most tokens the cross may buy (`cap_bps` of `CURVE_SUPPLY`)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "batch_gross_lamports",
+            "docs": [
+              "SOL deposited into the batch, the dev deposit included. Held in the",
+              "curve account, not in `real_sol`."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "batch_depositors",
+            "docs": [
+              "Deposit records in the batch (each `OpeningDeposit`, plus the dev deposit)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "batch_tokens_out",
+            "docs": [
+              "Tokens the cross bought (set by the cross, PR 4)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "batch_spent_lamports",
+            "docs": [
+              "Gross SOL the cross spent, fees included (set by the cross, PR 4)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "opened_slot",
+            "docs": [
+              "Slot the curve opened for trading: the cross slot, or the creation slot",
+              "for a launch without a window. 0 on curves created before this field."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "dev_deposit_lamports",
+            "docs": [
+              "The creator's dev buy, booked as a deposit when the launch has a window."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "opening_status",
+            "docs": [
+              "`OPENING_NONE`, `OPENING_WINDOW` or `OPENING_CROSSED`."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "batch_step_lamports",
+            "docs": [
+              "Deposited SOL per limit step (index = step, `OPENING_NO_LIMIT_STEP` at the top)."
+            ],
+            "type": {
+              "array": [
+                "u64",
+                32
+              ]
+            }
           }
         ]
       }

@@ -19,7 +19,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { bundles, holderBalances, insiders, snipers, topHolderConcentration } from "./flags.js";
 import { DEFAULT_CREATOR_COINS, MAX_CREATOR_COINS } from "./creators.js";
-import { DEFAULT_PARSERS, isAddress, normalizeTransaction, parseNormalizedTransaction, type ProgramParser } from "./helius.js";
+import { DEFAULT_PARSERS, isAddress, normalizeTransaction, parseNormalizedTransaction, RINGSIDE_LAUNCH_BATCH_SOURCE, type ProgramParser } from "./helius.js";
 import type { SignerQueue } from "./signers.js";
 import { isIP } from "node:net";
 import { isMetric, isWindow, walletStats, WINDOWS } from "./stats.js";
@@ -228,14 +228,20 @@ export function createIndexerServer(opts: IndexerOptions): Server {
     const launch = store.launch(mint);
     const creator = launch?.creator;
     const creatorStats = creator ? store.creatorStats(creator, now()) : null;
+    const market = trades.filter((t) => t.source !== RINGSIDE_LAUNCH_BATCH_SOURCE);
     return {
       mint,
       trades: trades.length,
       creator: creator ?? null,
+      openingWindowSlots: launch?.windowSlots ?? null,
       creatorStats,
       flags: creatorStats?.serialRugger ? ["serial_rugger"] : [],
-      snipers: snipers(trades, launch?.slot, creator),
-      bundles: bundles(trades),
+      // An opening batch is one price for everyone who deposited in the window, so being early in it
+      // is not sniping and depositing in the same slot is not bundling: both flags look only at the
+      // open market. With a window the market opens at the cross, which is not indexed, so the snipe
+      // clock starts at the first open-market trade.
+      snipers: snipers(market, launch?.windowSlots ? undefined : launch?.slot, creator),
+      bundles: bundles(market),
       insiders: creator ? insiders(creator, trades, store.transfersToBuyers(creator, mint)) : null,
       concentration: topHolderConcentration(holderBalances(trades)),
     };
@@ -276,7 +282,7 @@ export function createIndexerServer(opts: IndexerOptions): Server {
     let m = /^\/wallet\/([^/]+)$/.exec(path);
     if (m) {
       if (!isAddress(m[1])) throw new HttpError(400, "invalid wallet address");
-      return send(res, 200, walletStats(m[1], store.walletTrades(m[1]), now()));
+      return send(res, 200, walletStats(m[1], store.walletTrades(m[1]), now(), new Set(store.unknownRefunds(m[1]))));
     }
     m = /^\/creator\/([^/]+)$/.exec(path);
     if (m) {

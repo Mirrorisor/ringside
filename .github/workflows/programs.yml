@@ -32,6 +32,9 @@ jobs:
       - run: cargo test -p ringside_zk_perps --features devnet
       - run: cargo test
         working-directory: tests
+      # The run above builds the launch program as for mainnet, which refuses opening windows. Again with them open.
+      - run: cargo test --test flow --features opening-tests
+        working-directory: tests
       - run: cargo test
         working-directory: tests-graduation
       # Invariant/fuzz suite (plaintext port of the handlers; the F1-F3 repros run un-ignored).
