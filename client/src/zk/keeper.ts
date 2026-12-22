@@ -26,8 +26,10 @@ import type { Connection, TransactionInstruction } from "@solana/web3.js";
 import { getAccount, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import {
   crankFundingIx, fillCloseIx, fillOpenIx, forfeitIx, markOutOfRangeIx, observeInRangeIx, refundOutdatedIx, repayInsuranceIx, resolveStuckOpenIx, setMarkIx, sweepIx,
-  vaultPda, marketPda, accountPda, marketExtPda,
+  vaultPda, marketPda, accountPda, marketExtPda, currentProofVersion,
 } from "./program.js";
+
+export { currentProofVersion };
 import {
   authorityTarget, authorityCloseTarget, authorityInRangeSince, extView, pythInRangeEvidence, pythTarget, pythUsableQ64, requestTime, closeRequestedByProgram, closeReliefApplies, windowEnd, STUCK_OPEN_SLOTS, HERMES_LAG_SECS,
   type EvidenceScan, type ExtView, type GraceClock, type HermesHistory, type HermesUpdate, type PostAndRun,
@@ -469,13 +471,6 @@ export function withPythMarks(markets: Map<number, ZkMarketView>, infos: Map<str
   }
   return out;
 }
-/** The proof version the program opens positions under: the IDL's PROOF_VERSION constant (undefined for an IDL older than it). */
-export function currentProofVersion(program: Pick<ZkProgram, "idl">): number | undefined {
-  // Anchor's client camel-cases the names in the IDL it is given.
-  const c = ((program.idl as { constants?: { name: string; value: string }[] }).constants ?? []).find((x) => x.name.replace(/_/g, "").toLowerCase() === "proofversion");
-  return c === undefined ? undefined : Number(c.value);
-}
-
 /** Anchor-decoded `ZkAccount` -> view (commitment and memo are deliberately not carried). `proofVersion`: `currentProofVersion`. */
 export function accountView(address: PublicKey, raw: any, proofVersion?: number): ZkAccountView {
   return {

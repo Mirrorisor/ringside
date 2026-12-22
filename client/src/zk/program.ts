@@ -30,6 +30,13 @@ export function zkProgram(provider: AnchorProvider | ConstructorParameters<typeo
   return new anchor.Program(withProgramAddress(idl as Idl, programId.toBase58()), provider);
 }
 
+/** The proof version the program opens positions under: the IDL's PROOF_VERSION constant (undefined for an IDL older than it). */
+export function currentProofVersion(program: Pick<ZkProgram, "idl">): number | undefined {
+  // Anchor's client camel-cases the names in the IDL it is given.
+  const c = ((program.idl as { constants?: { name: string; value: string }[] }).constants ?? []).find((x) => x.name.replace(/_/g, "").toLowerCase() === "proofversion");
+  return c === undefined ? undefined : Number(c.value);
+}
+
 export interface ProofBytes { a: Uint8Array; b: Uint8Array; c: Uint8Array }
 const arr = (u: Uint8Array) => Array.from(u);
 const proofArg = (p: ProofBytes) => ({ a: arr(p.a), b: arr(p.b), c: arr(p.c) });

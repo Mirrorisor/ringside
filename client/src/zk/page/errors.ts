@@ -32,9 +32,15 @@ export function proofRefusedCodes(idl: { errors?: { code: number; name: string }
   return (idl.errors ?? []).filter((e) => e.name === "BadProof").map((e) => e.code);
 }
 
+/** Anchor custom error number of ProofOutdated: an action on a position that an upgrade has since retired. */
+export function outdatedCodes(idl: { errors?: { code: number; name: string }[] }): number[] {
+  return (idl.errors ?? []).filter((e) => e.name === "ProofOutdated").map((e) => e.code);
+}
+
 /** What to show for a failed action: plain copy for a moved or unavailable price or a refused proof, otherwise the message unchanged. */
-export const friendlyError = (message: string, codes: number[], unavailableCodes: number[] = [], refusedCodes: number[] = []): string =>
-  isPriceMoved(message, codes) ? COPY.priceMoved
+export const friendlyError = (message: string, codes: number[], unavailableCodes: number[] = [], refusedCodes: number[] = [], retiredCodes: number[] = []): string =>
+  /\bProofOutdated\b/.test(message) || hasCode(message, retiredCodes) ? COPY.proofOutdated
+    : isPriceMoved(message, codes) ? COPY.priceMoved
     : isPriceUnavailable(message, unavailableCodes) ? COPY.priceUnavailable
     : /\bBadProof\b/.test(message) || hasCode(message, refusedCodes) ? COPY.proofRefused
     : message;

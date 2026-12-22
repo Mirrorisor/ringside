@@ -44,10 +44,14 @@ export interface ChainAccount {
 export interface MemoPlain { side: number; N: bigint; tierIndex: number; widthBps: number }
 /** `memo` is null when this sign-in's key cannot open it (another sign-in's position). */
 /** `preUpgrade`: the memo opens with this sign-in, but the commitment is the one the previous proof system made (legacy.ts). */
-export interface ScanEntry { chain: ChainAccount; memo: MemoPlain | null; preUpgrade?: boolean; /** The market this account belongs to. Omitted: the selected market. */ marketId?: number }
+/** `outdated`: opened under another proof version than the program's; only a refund (or, once Done, a reclaim) is left, and no memo is needed. */
+export interface ScanEntry { chain: ChainAccount; memo: MemoPlain | null; outdated?: boolean; preUpgrade?: boolean; /** The market this account belongs to. Omitted: the selected market. */ marketId?: number }
 
 /** One entry of the market picker (from GET /social/zk/markets, or the single configured market). */
 export interface MarketEntry { id: number; coin: string; address?: string; /** Found by scanning the wallet's accounts, not in the list from the service: kept across list reloads. */ discovered?: boolean }
+
+/** A position of an earlier proof version: what the chain says of it, nothing from its memo. */
+export interface Outdated { account: string; accountId: bigint; marketId: number; chain: ChainAccount }
 
 export interface MarketView {
   markQ64: bigint;
@@ -125,6 +129,8 @@ export interface State {
   positions: Position[];
   /** This sign-in's positions from before the proof upgrade. Kept apart so that nothing which proves or publishes ever picks one up. */
   preUpgrade: Position[];
+  /** This wallet's positions of an earlier proof version. Kept apart for the same reason. */
+  outdated: Outdated[];
   /** Accounts of this wallet that this sign-in can't open (an earlier sign-in's, or another's). */
   notYours: string[];
   /** Those of `notYours` that are Done: closing one needs only the owner wallet's signature. */
@@ -174,7 +180,7 @@ export type Event =
 export function initialState(cfg: { ok: boolean; missing?: string[]; markets?: MarketEntry[] }): State {
   const markets = cfg.markets ?? [];
   return {
-    step: cfg.ok ? "disconnected" : "unconfigured", missing: cfg.missing ?? [], address: null, positions: [], preUpgrade: [], notYours: [], reclaimable: [], confirm: null,
+    step: cfg.ok ? "disconnected" : "unconfigured", missing: cfg.missing ?? [], address: null, positions: [], preUpgrade: [], outdated: [], notYours: [], reclaimable: [], confirm: null,
     markets, marketId: markets[0]?.id ?? 0, views: {}, market: null, slot: 0n, now: 0, form: { side: 0, tierIndex: 0, leverage: 2, widthIndex: 0 }, busy: null, error: null,
   };
 }
@@ -245,7 +251,12 @@ function absorb(s: State, entries: ScanEntry[]): State {
   const byId = new Map<string, ScanEntry>();
   const notYours = new Set<string>();
   const reclaimable = new Map<string, State["reclaimable"][number]>();
+  const outdated = new Map<string, Outdated>();
   for (const e of entries) {
+    if (e.outdated) {
+      outdated.set(e.chain.account, toOutdated(e, s.marketId));
+      continue;
+    }
     if (!e.memo) {
       notYours.add(e.chain.account);
       if (e.chain.status === "done") reclaimable.set(e.chain.account, { account: e.chain.account, marketId: e.marketId ?? s.marketId });
@@ -254,9 +265,10 @@ function absorb(s: State, entries: ScanEntry[]): State {
     byId.set(e.chain.account, e);
   }
   const listed = (preUpgrade: boolean) => [...byId.values()].filter((e) => !!e.preUpgrade === preUpgrade).map((e) => toPosition(e, s.marketId)).sort(byPosition);
-  return { ...s, positions: listed(false), preUpgrade: listed(true), notYours: [...notYours], reclaimable: [...reclaimable.values()] };
+  return { ...s, positions: listed(false), preUpgrade: listed(true), outdated: [...outdated.values()].sort(byPosition), notYours: [...notYours], reclaimable: [...reclaimable.values()] };
 }
-const byPosition = (a: Position, b: Position) => a.marketId - b.marketId || (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0);
+const toOutdated = (e: ScanEntry, selected: number): Outdated => ({ marketId: e.marketId ?? selected, account: e.chain.account, accountId: e.chain.accountId, chain: e.chain });
+const byPosition = (a: Pick<Position, "marketId" | "accountId">, b: Pick<Position, "marketId" | "accountId">) => a.marketId - b.marketId || (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0);
 const toPosition = (e: ScanEntry, selected: number): Position => ({
   marketId: e.marketId ?? selected, account: e.chain.account, accountId: e.chain.accountId, side: e.memo!.side, N: e.memo!.N, tierIndex: e.memo!.tierIndex, widthBps: e.memo!.widthBps, chain: e.chain,
 });
@@ -269,7 +281,7 @@ export function reduce(s: State, e: Event): State {
     case "connecting": return { ...s, step: "connecting", error: null };
     case "connected": return { ...s, step: "needs-signin", address: e.address, error: null };
     case "signing": return { ...s, step: "signing", error: null };
-    case "unstable-wallet": return { ...s, step: "unstable-wallet", error: COPY.unstableWallet, busy: null, positions: [], preUpgrade: [], notYours: [], reclaimable: [], confirm: null };
+    case "unstable-wallet": return { ...s, step: "unstable-wallet", error: COPY.unstableWallet, busy: null, positions: [], preUpgrade: [], outdated: [], notYours: [], reclaimable: [], confirm: null };
     case "ask-confirm": return s.busy ? s : { ...s, confirm: { kind: e.kind, account: e.account }, error: null };
     case "cancel-confirm": return { ...s, confirm: null };
     case "keys-ready": return { ...s, step: "scanning", error: null };
@@ -277,7 +289,8 @@ export function reduce(s: State, e: Event): State {
     case "account-updated": {
       const id = e.entry.chain.account;
       const without = (list: Position[]) => list.filter((p) => p.account !== id);
-      const next = { ...s, positions: without(s.positions), preUpgrade: without(s.preUpgrade), reclaimable: s.reclaimable.filter((r) => r.account !== id) };
+      const next = { ...s, positions: without(s.positions), preUpgrade: without(s.preUpgrade), outdated: s.outdated.filter((p) => p.account !== id), reclaimable: s.reclaimable.filter((r) => r.account !== id) };
+      if (e.entry.outdated) return { ...next, outdated: [...next.outdated, toOutdated(e.entry, s.marketId)].sort(byPosition) };
       if (!e.entry.memo) {
         const done = e.entry.chain.status === "done" ? [{ account: id, marketId: e.entry.marketId ?? s.marketId }] : [];
         return { ...next, notYours: [...new Set([...s.notYours, id])], reclaimable: [...next.reclaimable, ...done] };
@@ -287,7 +300,7 @@ export function reduce(s: State, e: Event): State {
     }
     case "account-gone": {
       const without = (list: Position[]) => list.filter((p) => p.account !== e.account);
-      return { ...s, positions: without(s.positions), preUpgrade: without(s.preUpgrade), notYours: s.notYours.filter((a) => a !== e.account), reclaimable: s.reclaimable.filter((r) => r.account !== e.account) };
+      return { ...s, positions: without(s.positions), preUpgrade: without(s.preUpgrade), outdated: s.outdated.filter((p) => p.account !== e.account), notYours: s.notYours.filter((a) => a !== e.account), reclaimable: s.reclaimable.filter((r) => r.account !== e.account) };
     }
     case "add-markets": {
       const fresh = e.markets.filter((m) => !s.markets.some((x) => x.id === m.id)).map((m) => ({ ...m, discovered: true as const }));
@@ -443,6 +456,25 @@ export function preUpgradeView(s: State, p: Position): PreUpgradeView {
     advice: COPY.preUpgradeAdvice[c.status],
     canReclaim: c.status === "done" && !s.busy,
   };
+}
+
+export interface OutdatedView {
+  position: Outdated;
+  /** What `refund_outdated` pays for its status (the program's `end_outdated`), and the recorded late-claim penalty taken off it. */
+  refund: bigint;
+  penalty: bigint;
+  canRefund: boolean;
+  /** Closing a Done account needs no proof. */
+  canReclaim: boolean;
+}
+
+export function outdatedView(s: State, p: Outdated): OutdatedView {
+  const c = p.chain;
+  const tier = c.collateral + c.openFeePaid;
+  const raw = (tier * BigInt(c.forfeitPenaltyBps)) / 10_000n;
+  const penalty = c.status !== "forfeited" ? 0n : raw < c.collateral ? raw : c.collateral;
+  const refund = c.status === "done" ? 0n : c.status === "pendingOpen" ? tier : c.collateral - penalty;
+  return { position: p, refund, penalty, canRefund: c.status !== "done" && !s.busy, canReclaim: c.status === "done" && !s.busy };
 }
 
 // Funding index at close is on chain for a closed account; for a live estimate the market's current index stands in.

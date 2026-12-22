@@ -1,6 +1,6 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
-import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openOffered, openPreview, positionsByMarket, positionView, preUpgradeView, type PositionView, type PreUpgradeView, type State } from "./state";
+import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openOffered, openPreview, positionsByMarket, positionView, preUpgradeView, outdatedView, type OutdatedView, type PositionView, type PreUpgradeView, type State } from "./state";
 import { isMemecoinMarket, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedFingerprint, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
 
@@ -34,6 +34,8 @@ export interface Handlers {
   refresh(account: string): void;
   settle(account: string): void;
   reclaim(account: string): void;
+  /** A position of an earlier proof version: its collateral back to this wallet. */
+  refundOutdated(account: string): void;
   /** ZKP-04: withdraws the claim balance of a market to the wallet's USDC account. */
   withdrawClaim(marketId: number): void;
   /** Only from a pending open's "Fill it now" button: the one way the page asks the wallet to fill. */
@@ -192,7 +194,7 @@ export function mount(root: HTMLElement) {
     keys.set("pos-confirm", ck);
     const views = s.positions.map((p) => positionView(s, p));
     const claims = claimRows(s);
-    const pkey = JSON.stringify([claims.map((c) => [c.marketId, c.amount.toString()]), s.selfFillFinal, s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, s.reclaimable, s.preUpgrade.map((x) => [x.account, x.chain.status, x.chain.outOfRangeSince.toString()]), soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer, g.fingerprint]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
+    const pkey = JSON.stringify([claims.map((c) => [c.marketId, c.amount.toString()]), s.selfFillFinal, s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, s.reclaimable, s.outdated.map((x) => [x.account, x.chain.status]), s.preUpgrade.map((x) => [x.account, x.chain.status, x.chain.outOfRangeSince.toString()]), soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer, g.fingerprint]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
     paint("positions", pkey, () => {
       if (s.step !== "ready") return [];
       const out: Node[] = [h("h2", null, "Your positions")];
@@ -200,9 +202,11 @@ export function mount(root: HTMLElement) {
         h("header", null, h("h3", null, `${c.coin}: ${refundWaitingText(fmtUsdc(c.amount))}`)),
         h("p", { class: "muted" }, REFUND_WAITING_NOTE),
         h("button", { class: "primary", disabled: !!s.busy, onclick: () => hd.withdrawClaim(c.marketId) }, "Withdraw")));
+      if (s.outdated.length) out.push(h("section", { class: "card", role: "alert" }, h("h3", null, COPY.outdatedTitle), h("p", null, COPY.outdatedBody)),
+        ...s.outdated.map((x) => outdatedCard(outdatedView(s, x), hd, s.markets.find((m) => m.id === x.marketId)?.coin ?? `Market ${x.marketId}`)));
       if (s.preUpgrade.length) out.push(h("section", { class: "card", role: "alert" }, h("h3", null, COPY.preUpgradeTitle), h("p", null, COPY.preUpgradeBody)),
         ...s.preUpgrade.map((x) => preUpgradeCard(preUpgradeView(s, x), hd, s.markets.find((m) => m.id === x.marketId)?.coin ?? `Market ${x.marketId}`)));
-      if (!views.length && !s.preUpgrade.length && !s.notYours.length) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, "No positions on this wallet yet.")));
+      if (!views.length && !s.preUpgrade.length && !s.outdated.length && !s.notYours.length) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, "No positions on this wallet yet.")));
       const byAccount = new Map(views.map((v) => [v.position.account, v]));
       const groups = positionsByMarket(s);
       for (const g of groups) {
@@ -309,6 +313,19 @@ function card(s: State, v: PositionView, hd: Handlers, soc: SocialView, coin: st
     }
   }
   return h("section", { class: "card pos" }, ...kids);
+}
+
+/** A position of an earlier proof version: what comes back, and the one button. */
+function outdatedCard(v: OutdatedView, hd: Handlers, coin: string): HTMLElement {
+  const p = v.position, c = p.chain;
+  return h("section", { class: "card pos" },
+    h("header", null, h("h3", null, `${coin} · ${shortAddr(p.account)}`), h("span", { class: "pill" }, c.status === "done" ? statusLabel(c.status) : "Refund only")),
+    h("div", { class: "rows" },
+      c.status === "done" ? null : row("You get back", `${fmtUsdc(v.refund)} USDC`),
+      v.penalty ? row("Late-claim penalty already recorded", `-${fmtUsdc(v.penalty)} USDC`, "down") : null),
+    h("div", { class: "actions" }, c.status === "done"
+      ? h("button", { disabled: !v.canReclaim, onclick: () => hd.reclaim(p.account) }, "Done: reclaim rent")
+      : h("button", { class: "primary", disabled: !v.canRefund, onclick: () => hd.refundOutdated(p.account) }, COPY.outdatedRefund)));
 }
 
 /** A position from before the proof upgrade: what it is, where it stands, its deadline and what to do. Reclaim is the only action. */

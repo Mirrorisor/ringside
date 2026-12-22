@@ -9,14 +9,15 @@ import { Connection, PublicKey, Transaction, TransactionMessage, VersionedTransa
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import {
   signInMessageV2, viewKeyFingerprint, deriveKeys, newOpening, positionOpening, openMemo, sealShare, openShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, fillOpenIx, withdrawClaimIx, claimPda, type ZkProgram, type ProverFiles, type Circuit,
+  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, fillOpenIx, withdrawClaimIx, claimPda, currentProofVersion, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
 import { SELF_FILL_FINAL_ERRORS, initialState, marketIdsToRead, marketListed, openOffered, openPreview, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
-import { friendlyError, priceErrorCodes, priceUnavailableCodes, proofRefusedCodes } from "../../src/zk/page/errors";
+import { refundOutdatedPosition } from "../../src/zk/page/outdated";
+import { friendlyError, outdatedCodes, priceErrorCodes, priceUnavailableCodes, proofRefusedCodes } from "../../src/zk/page/errors";
 import { classifyOpening, legacyMasterSecret, type Opening } from "../../src/zk/legacy";
 import { fetchProvingFile } from "../../src/zk/page/provingfiles";
 import { createSocialApi, createViewKeyPublisher, initialSocial, parseShareTarget, reduceSocial, type ReceivedShare, type SocialEvent, type SocialState } from "../../src/zk/page/social";
@@ -222,6 +223,8 @@ async function scan(): Promise<ScanEntry[]> {
       const late = await lateOpenFromHistory(chainSetup().connection, publicKey);
       if (late !== null) chain.lateOpenEvent = late;
     }
+    // Another proof version: no proof for it can verify, so it is only refunded. Sorted out before the memo, which a refund does not need.
+    if (Number(account.proofVersion) !== currentProofVersion(p)) { out.push({ chain, memo: null, outdated: true, marketId }); continue; }
     let memo = openMemo(keys!.memoKey, publicKey, Uint8Array.from(account.memo));
     let preUpgrade = false;
     if (memo) {
@@ -260,7 +263,8 @@ async function poll() {
 const PRICE_CODES = priceErrorCodes(idl as unknown as { errors?: { code: number; name: string }[] });
 const UNAVAILABLE_CODES = priceUnavailableCodes(idl as unknown as { errors?: { code: number; name: string }[] });
 const REFUSED_CODES = proofRefusedCodes(idl as unknown as { errors?: { code: number; name: string }[] });
-const msg = (e: unknown) => friendlyError(String((e as Error)?.message ?? e).split("\n")[0].slice(0, 240), PRICE_CODES, UNAVAILABLE_CODES, REFUSED_CODES);
+const OUTDATED_CODES = outdatedCodes(idl as unknown as { errors?: { code: number; name: string }[] });
+const msg = (e: unknown) => friendlyError(String((e as Error)?.message ?? e).split("\n")[0].slice(0, 240), PRICE_CODES, UNAVAILABLE_CODES, REFUSED_CODES, OUTDATED_CODES);
 const ownerUsdc = (mint: PublicKey) => getAssociatedTokenAddressSync(mint, external!.owner);
 const fmaxFor = (maxRate: bigint, lifetime: bigint, slackSecs = 0n) => (maxRate * lifetime) / 3600n + (maxRate * slackSecs) / 3600n;
 
@@ -464,8 +468,31 @@ async function doWithdrawClaim(marketId: number) {
   await readClaims();
 }
 
+/** Takes back the collateral of a position of an earlier proof version. Only from its button's click; simulated before the wallet is asked. */
+async function doRefundOutdated(account: string) {
+  const pos = state.outdated.find((p) => p.account === account);
+  if (!pos || !external) return;
+  await run("Refunding your position", async () => {
+    const { program: p, connection: conn } = chainSetup();
+    const owner = external!.owner;
+    const pk = new PublicKey(account);
+    await refundOutdatedPosition({
+      program: p, owner, marketId: pos.marketId, account: pk,
+      fetchAccount: () => (p.account as any).zkAccount.fetch(pk),
+      fetchMarket: () => (p.account as any).zkMarket.fetch(marketKey(pos.marketId)),
+      simulate: async (ixs) => {
+        const bh = await conn.getLatestBlockhash("confirmed");
+        const tx = new VersionedTransaction(new TransactionMessage({ payerKey: owner, recentBlockhash: bh.blockhash, instructions: ixs }).compileToV0Message());
+        return (await conn.simulateTransaction(tx, { sigVerify: false, commitment: "confirmed" })).value;
+      },
+      send,
+    });
+  });
+  await readClaims();
+}
+
 async function doReclaim(account: string) {
-  const marketId = [...state.positions, ...state.preUpgrade, ...state.reclaimable].find((p) => p.account === account)?.marketId;
+  const marketId = [...state.positions, ...state.preUpgrade, ...state.outdated, ...state.reclaimable].find((p) => p.account === account)?.marketId;
   if (marketId === undefined) return;
   await run("Reclaiming rent", async () => {
     const { program: p } = chainSetup();
@@ -720,6 +747,7 @@ const handlers = {
   /** Settle and collect has no penalty and goes straight to the wallet; a late claim of a forfeited position is only called from its confirm button. */
   settle: (a: string) => void doSettle(a),
   reclaim: (a: string) => void doReclaim(a),
+  refundOutdated: (a: string) => void doRefundOutdated(a),
   /** Only from a pending open's "Fill it now" button. */
   fillNow: (a: string) => void doSelfFill(a),
   withdrawClaim: (id: number) => void doWithdrawClaim(id),
