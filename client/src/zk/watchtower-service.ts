@@ -45,6 +45,8 @@ export interface ServiceDeps {
   concurrency?: number;
   /** Longest (ms) one send may take before the pass stops waiting for it. */
   sendTimeoutMs?: number;
+  /** Longest (ms) a send that has not returned keeps its position from being sent again. */
+  inFlightMaxMs?: number;
   /** The program on chain against this build's IDL (`LiveProof`). Without a match nothing is sent or set aside. */
   live?: { check(force?: boolean): Promise<LiveStatus> };
   /** Whether a set-aside ladder still fits the caps. */
@@ -79,6 +81,8 @@ const short = (k: PublicKey): string => k.toBase58().slice(0, 6);
 export const DEFAULT_MAX_SENDS = 20;
 export const DEFAULT_CONCURRENCY = 8;
 export const DEFAULT_SEND_TIMEOUT_MS = 8_000;
+/** Shorter than any grace: a hung request must not keep a position from its refresh. */
+export const DEFAULT_IN_FLIGHT_MAX_MS = 30_000;
 /** A drop reason must hold on this many reads, this many slots apart from first to last, before the ladder is set aside. */
 export const DROP_PASSES = 3;
 export const DROP_SLOTS = 150;
@@ -86,12 +90,13 @@ export const DROP_SLOTS = 150;
 /** What one pass leaves for the next, per store. */
 interface Memory {
   drops: Map<string, { reason: DropReason; hash: string; reads: number; first: number; last: number }>;
-  inFlight: Set<string>;
+  /** Position -> when a send that has not returned stops counting (ms). */
+  inFlight: Map<string, number>;
 }
 const memories = new WeakMap<LadderStore, Memory>();
 function memoryOf(store: LadderStore): Memory {
   let m = memories.get(store);
-  if (!m) memories.set(store, (m = { drops: new Map(), inFlight: new Set() }));
+  if (!m) memories.set(store, (m = { drops: new Map(), inFlight: new Map() }));
   return m;
 }
 
@@ -191,14 +196,16 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
   }
 
   // Due refreshes, most urgent first, a few side by side; one in flight per position, also across passes.
-  const idle = due.filter((a) => !memory.inFlight.has(a.account.toBase58()));
+  const idle = due.filter((a) => !((memory.inFlight.get(a.account.toBase58()) ?? 0) > Date.now()));
   const queue = idle.slice(0, d.maxSends ?? DEFAULT_MAX_SENDS);
   res.deferred = idle.length - queue.length;
   const one = async (a: RefreshAction) => {
     const k = a.account.toBase58();
-    memory.inFlight.add(k);
+    const until = Date.now() + (d.inFlightMaxMs ?? DEFAULT_IN_FLIGHT_MAX_MS);
+    memory.inFlight.set(k, until);
     const sending = Promise.resolve().then(() => d.send(a, stateOf(a.account)));
-    void sending.finally(() => memory.inFlight.delete(k)).catch(() => {});
+    // A later send of the same position has its own mark, which an old one returning late leaves alone.
+    void sending.finally(() => { if (memory.inFlight.get(k) === until) memory.inFlight.delete(k); }).catch(() => {});
     let timer: NodeJS.Timeout | undefined;
     try {
       const sig = await Promise.race([

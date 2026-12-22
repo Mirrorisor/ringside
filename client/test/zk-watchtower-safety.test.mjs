@@ -546,6 +546,20 @@ test("M-5: sends run side by side, at most 8, most urgent first, and one stuck s
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("M-5: a send that never returns does not hold its position for good", async () => {
+  const { dir, store } = storedDir([ACCOUNT]);
+  try {
+    let sends = 0;
+    const w = passer(store, { sendTimeoutMs: 20, inFlightMaxMs: 80, send: async () => { sends++; await new Promise(() => {}); } });
+    await w.pass();
+    await w.pass();
+    assert.equal(sends, 1, "held while it may still be running");
+    await new Promise((r) => setTimeout(r, 100));
+    await w.pass();
+    assert.equal(sends, 2, "sent again: the program takes one refresh per seq, so a late first one costs nothing");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("M-5: an unconfirmed send is resent only after a fresh read still shows the same seq", async () => {
   const { dir, store } = storedDir([ACCOUNT]);
   try {
