@@ -1,6 +1,6 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
-import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openPreview, positionsByMarket, positionView, type PositionView, type State } from "./state";
+import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openPreview, positionsByMarket, positionView, preUpgradeView, type PositionView, type PreUpgradeView, type State } from "./state";
 import { isMemecoinMarket, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedFingerprint, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
 
@@ -22,8 +22,6 @@ export interface Handlers {
   connect(): void;
   disconnect(): void;
   signIn(): void;
-  /** Only ever called from the recover button's own click: the one place the older (v1) unlock text is signed. */
-  recoverV1(): void;
   /** Only from the "Set up private viewing" button: the one place a declined view-key signature is asked for again. */
   setupViewing(): void;
   form(patch: Partial<State["form"]>): void;
@@ -108,7 +106,7 @@ export function mount(root: HTMLElement) {
         h("p", { class: "muted" }, COPY.admin)),
     ]);
 
-    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${walletLabel}|${marketsLoaded(s)}|${s.v1}`, () => {
+    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${walletLabel}|${marketsLoaded(s)}`, () => {
       const out: Node[] = [];
       if (s.step === "unconfigured") out.push(h("section", { class: "card" }, h("h2", null, "Not configured"), h("p", null, COPY.notConfigured), s.missing.length ? h("p", { class: "muted" }, `Missing: ${s.missing.join(", ")}`) : null));
       else if (s.step === "disconnected" || s.step === "connecting") out.push(h("section", { class: "card" }, h("h2", null, "Connect"), h("p", null, "Connect a Solana wallet on devnet to see or open private positions."), walletLabel ? h("p", { class: "muted" }, walletLabel) : null));
@@ -116,9 +114,6 @@ export function mount(root: HTMLElement) {
         h("button", { class: "primary", onclick: hd.signIn, disabled: s.step === "signing" || !marketsLoaded(s) }, s.step === "signing" ? "Waiting for your wallet…" : !marketsLoaded(s) ? "Loading markets…" : "Sign in")));
       else if (s.step === "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("h2", null, "This wallet can't hold private positions"), h("p", { class: "err" }, COPY.unstableWallet)));
       else if (s.step === "scanning") out.push(h("section", { class: "card" }, h("p", null, "Looking for your positions on chain…")));
-      // The older (v1) unlock is its own button with its own warning: nothing signs it except this click.
-      if (s.step === "ready" && !s.v1) out.push(h("section", { class: "card", "aria-labelledby": "v1-h" }, h("h2", { id: "v1-h" }, COPY.recoverV1Title), h("p", { role: "note" }, h("b", null, `${COPY.recoverV1Warning}. `), COPY.recoverV1Body),
-        h("button", { disabled: !!s.busy, onclick: hd.recoverV1 }, COPY.recoverV1Button)));
       if (s.busy) out.push(h("section", { class: "card", role: "status" }, h("p", null, h("b", null, s.busy))));
       if (s.error && s.step !== "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("p", { class: "err" }, s.error)));
       return out;
@@ -196,7 +191,7 @@ export function mount(root: HTMLElement) {
     keys.set("pos-confirm", ck);
     const views = s.positions.map((p) => positionView(s, p));
     const claims = claimRows(s);
-    const pkey = JSON.stringify([claims.map((c) => [c.marketId, c.amount.toString()]), s.selfFillFinal, s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer, g.fingerprint]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
+    const pkey = JSON.stringify([claims.map((c) => [c.marketId, c.amount.toString()]), s.selfFillFinal, s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, s.preUpgrade.map((x) => [x.account, x.chain.status, x.chain.outOfRangeSince.toString()]), soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer, g.fingerprint]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
     paint("positions", pkey, () => {
       if (s.step !== "ready") return [];
       const out: Node[] = [h("h2", null, "Your positions")];
@@ -204,7 +199,9 @@ export function mount(root: HTMLElement) {
         h("header", null, h("h3", null, `${c.coin}: ${refundWaitingText(fmtUsdc(c.amount))}`)),
         h("p", { class: "muted" }, REFUND_WAITING_NOTE),
         h("button", { class: "primary", disabled: !!s.busy, onclick: () => hd.withdrawClaim(c.marketId) }, "Withdraw")));
-      if (!views.length) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, "No positions on this wallet yet.")));
+      if (s.preUpgrade.length) out.push(h("section", { class: "card", role: "alert" }, h("h3", null, COPY.preUpgradeTitle), h("p", null, COPY.preUpgradeBody)),
+        ...s.preUpgrade.map((x) => preUpgradeCard(preUpgradeView(s, x), hd, s.markets.find((m) => m.id === x.marketId)?.coin ?? `Market ${x.marketId}`)));
+      if (!views.length && !s.preUpgrade.length) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, "No positions on this wallet yet.")));
       const byAccount = new Map(views.map((v) => [v.position.account, v]));
       const groups = positionsByMarket(s);
       for (const g of groups) {
@@ -309,6 +306,20 @@ function card(s: State, v: PositionView, hd: Handlers, soc: SocialView, coin: st
     }
   }
   return h("section", { class: "card pos" }, ...kids);
+}
+
+/** A position from before the proof upgrade: what it is, where it stands, its deadline and what to do. Reclaim is the only action. */
+function preUpgradeCard(v: PreUpgradeView, hd: Handlers, coin: string): HTMLElement {
+  const p = v.position, c = p.chain;
+  return h("section", { class: "card pos" },
+    h("header", null, h("h3", null, `${p.side === 0 ? "Long" : "Short"} ${coin} · ${shortAddr(p.account)}`), h("span", { class: "pill" }, COPY.preUpgradeStatus[c.status])),
+    h("div", { class: "rows" },
+      row("Collateral", `${fmtUsdc(c.collateral)} USDC`),
+      row("Size (private)", `${fmtUsdc(p.N)} USDC`),
+      v.graceSecs !== null ? row("Grace left", graceText(v.graceSecs)) : null,
+      v.secsLeft !== null ? row(v.deadlineLabel, durationText(v.secsLeft)) : null),
+    h("p", null, v.advice),
+    v.canReclaim ? h("div", { class: "actions" }, h("button", { onclick: () => hd.reclaim(p.account) }, "Done: reclaim rent")) : null);
 }
 
 const signed = (v: string): string => { const n = BigInt(v); return `${n >= 0n ? "+" : "-"}${fmtUsdc(n < 0n ? -n : n)} USDC`; };

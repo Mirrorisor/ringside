@@ -963,75 +963,15 @@ test("Pyth page: StaleMark and BadPriceAccount become plain copy; a moved price 
   assert.equal(isPriceUnavailable('{"Custom":60060}', un), false);
 });
 
-// ---- OC-03: v1 positions are recovered only on request, and kept apart from v2 ----
-test("OC-03: positions keep the key set that opened their memo; v1 recovery is a flag that sign-in resets", () => {
-  const chain = (id) => ({ account: `A${id}`, accountId: BigInt(id), status: "open", collateral: 1n, openFeePaid: 0n, entryQ64: 1n, lo: 1n, hi: 2n, rangeExpiry: 9, outOfRangeSince: 0n, graceSlots: 1n, closeMarkQ64: 0n, closedTs: 0, closeFee: 0n, fundingSnapshot: 0n, closeIndex: 0n, maxPayoutMult: 1, forfeitPenaltyBps: 0, claimWindowSecs: 1, settleWindowSecs: 1 });
-  const memo = { side: 0, N: 5n, tierIndex: 0, widthBps: 1000 };
-  let s = initialState({ ok: true, markets: [{ id: 1, coin: "SOL" }] });
-  s = reduce(s, { type: "connected", address: "W" });
-  assert.equal(s.v1, false);
-  s = reduce(s, { type: "keys-ready" });
-  s = reduce(s, { type: "scanned", entries: [{ chain: chain(1), memo, marketId: 1 }, { chain: chain(2), memo: null, marketId: 1 }] });
-  assert.deepEqual(s.positions.map((p) => [p.account, p.keySet]), [["A1", "v2"]], "an entry without a key set is v2; the v1 one is not yours until recovered");
-  assert.deepEqual(s.notYours, ["A2"]);
-  s = reduce(s, { type: "v1-keys" });
-  assert.equal(s.v1, true);
-  s = reduce(s, { type: "scanned", entries: [{ chain: chain(1), memo, marketId: 1, keySet: "v2" }, { chain: chain(2), memo: { ...memo, side: 1 }, marketId: 1, keySet: "v1" }] });
-  assert.deepEqual(s.positions.map((p) => [p.account, p.keySet]), [["A1", "v2"], ["A2", "v1"]]);
-  assert.deepEqual(s.notYours, []);
-  // A fresh sign-in (or a disconnect) starts again with v2 only: v1 is never carried over.
-  assert.equal(reduce(s, { type: "keys-ready" }).v1, false);
-  assert.equal(reduce(s, { type: "disconnect" }).v1, false);
-});
-
-test("OC-03: the page signs the v1 text only inside recoverV1, which only the recover button's click reaches", () => {
-  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
-  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
-  const fn = (name) => { const a = main.indexOf(`async function ${name}(`); assert.ok(a >= 0, name); return main.slice(a, main.indexOf("\n}\n", a)); };
-  // The v1 text is built in exactly one place, and it is recoverV1.
-  const uses = [...main.matchAll(/signInMessageV1\(/g)].map((m) => m.index);
-  assert.equal(uses.length, 1, "one call site");
-  const rec = fn("recoverV1");
-  assert.ok(main.indexOf(rec) <= uses[0] && uses[0] < main.indexOf(rec) + rec.length, "inside recoverV1");
-  assert.ok(!/\bsignInMessage\(/.test(main), "the unversioned name is not used by the page");
-  // recoverV1 is called from nowhere but the handler table, and the handler only from the button's onclick.
-  assert.equal([...main.matchAll(/\brecoverV1\(/g)].length, 2, "its definition and the handler entry");
-  assert.match(main, /recoverV1: \(\) => void recoverV1\(\)/);
-  assert.equal([...view.matchAll(/hd\.recoverV1/g)].length, 1);
-  assert.match(view, /h\("button", \{ disabled: !!s\.busy, onclick: hd\.recoverV1 \}, COPY\.recoverV1Button\)/);
-  // Sign-in, connect, scan and poll never reach it; sign-in signs the v2 text with this page's own host and the connected wallet.
-  for (const name of ["signIn", "connect", "scan", "poll", "syncSharing"]) assert.ok(!fn(name).includes("recoverV1") && !fn(name).includes("signInMessageV1"), name);
-  assert.match(fn("signIn"), /signInMessageV2\(programId, CLUSTER, siteDomain\.domain, external\.account\.address\)/);
-  // Nothing else in the page names the v1 text: not the social client, the faucet or the view.
-  for (const f of ["../src/zk/page/social.ts", "../src/zk/page/faucet.ts", "../app/private/view.ts", "../app/private/state.ts"]) {
-    assert.ok(!/signInMessageV1|signInMessage\b/.test(readFileSync(new URL(f, import.meta.url), "utf8")), f);
+// ---- OC-03: the page never signs the older unlock text (the v1 recovery card went with the proof upgrade) ----
+test("OC-03: no page code names the v1 unlock text or offers v1 recovery", () => {
+  for (const f of ["../app/private/main.ts", "../app/private/view.ts", "../app/private/state.ts", "../src/zk/page/state.ts", "../src/zk/page/copy.ts", "../src/zk/page/social.ts", "../src/zk/page/faucet.ts"]) {
+    let src;
+    try { src = readFileSync(new URL(f, import.meta.url), "utf8"); } catch { continue; }
+    assert.doesNotMatch(src, /signInMessageV1|signInMessage\b|recoverV1|keysV1/, f);
   }
-  // recoverV1 itself does nothing before the click's own checks, asks twice (determinism) and keeps the keys in memory only.
-  assert.ok(rec.includes("sameSignature(") && rec.includes("keysV1 = await deriveKeys("));
-  assert.ok(!rec.includes("localStorage") && !rec.includes("sessionStorage"));
-});
-
-test("OC-03: every action on a position uses the key set that decrypted it; a new open always uses v2", () => {
   const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
-  const fn = (name) => { const a = main.indexOf(`async function ${name}(`); assert.ok(a >= 0, name); return main.slice(a, main.indexOf("\n}\n", a)); };
-  for (const name of ["doRefresh", "doSettle", "doReveal", "doProveThesis"]) assert.match(fn(name), /keysFor\(pos\.keySet\)/, name);
-  assert.match(fn("postThesis"), /keysFor\(pos\.keySet\)/);
-  const open = fn("doOpen");
-  assert.ok(open.includes("keys!.masterSecret") && open.includes("keys!.memoKey") && !open.includes("keysV1") && !open.includes("keysFor("), "new opens: v2 keys only");
-  const scan = fn("scan");
-  assert.ok(scan.indexOf("openMemo(keys!.memoKey") > 0 && scan.indexOf("if (!memo && keysV1)") > scan.indexOf("openMemo(keys!.memoKey"), "v2 first, v1 only once recovered");
-  assert.match(scan, /out\.push\(\{ chain, memo, marketId, keySet \}\)/);
-  // close and reclaim need no secret: they do not touch either key set.
-  assert.ok(!fn("doClose").includes("keys") && !fn("doReclaim").includes("keys"));
-});
-
-test("OC-03: the recover button has its own label and the warning, and appears only on the ready step before recovery", () => {
-  assert.equal(COPY.recoverV1Button, "Recover positions opened before 16 Dec");
-  assert.equal(COPY.recoverV1Warning, "Only do this on app.ringsideperps.com");
-  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
-  assert.match(view, /if \(s\.step === "ready" && !s\.v1\) out\.push\(.*COPY\.recoverV1Title.*COPY\.recoverV1Warning.*COPY\.recoverV1Body[\s\S]*?COPY\.recoverV1Button/);
-  // The ordinary sign-in copy does not mention the old text, and the sign-in button is a different handler.
-  assert.match(view, /onclick: hd\.signIn,/);
+  assert.match(main, /signInMessageV2\(programId, CLUSTER, siteDomain\.domain/);
 });
 
 // ---- OC-07 self-fill, late opens and ZKP-04 claim rows ----------------------------------------------------------------------------

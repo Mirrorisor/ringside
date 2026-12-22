@@ -1,6 +1,7 @@
 import { defineConfig, loadEnv, type Plugin } from "vite";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
+import { provingHashes } from "./scripts/zk-proving-hashes.mjs";
 
 // Helius key stays on this machine: the dev server adds it to proxied requests,
 // so the browser only ever talks to /helius on this page's own address.
@@ -37,7 +38,10 @@ const pilotEntry = (): Plugin => ({
   name: "ringside-private-pilot-entry",
   apply: "build",
   configResolved(c) { outDir = resolve(c.root, c.build.outDir); },
-  closeBundle() { if (!pilotOn() && outDir) rmSync(resolve(outDir, "zk"), { recursive: true, force: true }); },
+  closeBundle() {
+    if (!pilotOn() && outDir) rmSync(resolve(outDir, "zk"), { recursive: true, force: true });
+    if (pilotOn() && Object.keys(provingHashes(resolve(__dirname, "app/public/zk"))).length < 6) console.warn("pilot build without the six proving files: the page will refuse to prove (run `npm run zk:artifacts`, then build again)");
+  },
 });
 const inputs = (): Record<string, string> => ({ main: resolve(__dirname, "app/index.html"), ...(pilotOn() ? { private: resolve(__dirname, "app/private.html") } : {}) });
 
@@ -66,7 +70,11 @@ export default defineConfig({
       "/helius": { target: "https://devnet.helius-rpc.com", changeOrigin: true, secure: true, ws: true, rewrite: withKey },
     },
   },
-  define: { "process.env": {}, global: "globalThis" },
+  define: {
+    "process.env": {}, global: "globalThis",
+    // The pilot page refuses proving files other than the ones present here at build time (run `npm run zk:artifacts` first).
+    __ZK_PROVING_HASHES__: JSON.stringify(pilotOn() ? provingHashes(resolve(__dirname, "app/public/zk")) : {}),
+  },
   build: { outDir: "../dist-app", emptyOutDir: true, target: "es2022", rollupOptions: { input: inputs() } },
   optimizeDeps: { esbuildOptions: { target: "es2022" } },
 });

@@ -43,9 +43,8 @@ export interface ChainAccount {
 }
 export interface MemoPlain { side: number; N: bigint; tierIndex: number; widthBps: number }
 /** `memo` is null when this sign-in's key cannot open it (another sign-in's position). */
-/** Which unlock a position's memo opened under: the domain-bound v2 text (every new open), or the old fixed v1 text (recovered on request, OC-03). */
-export type KeySet = "v1" | "v2";
-export interface ScanEntry { chain: ChainAccount; memo: MemoPlain | null; /** The key set that opened the memo. Omitted: v2. */ keySet?: KeySet; /** The market this account belongs to. Omitted: the selected market. */ marketId?: number }
+/** `preUpgrade`: the memo opens with this sign-in, but the commitment is the one the previous proof system made (legacy.ts). */
+export interface ScanEntry { chain: ChainAccount; memo: MemoPlain | null; preUpgrade?: boolean; /** The market this account belongs to. Omitted: the selected market. */ marketId?: number }
 
 /** One entry of the market picker (from GET /social/zk/markets, or the single configured market). */
 export interface MarketEntry { id: number; coin: string; address?: string; /** Found by scanning the wallet's accounts, not in the list from the service: kept across list reloads. */ discovered?: boolean }
@@ -86,8 +85,6 @@ export interface Position {
   widthBps: number;
   /** The market this position is in. */
   marketId: number;
-  /** The key set that decrypts this position's memo; every action on it (refresh, settle, share, thesis) derives from that set. */
-  keySet: KeySet;
   chain: ChainAccount;
 }
 
@@ -126,8 +123,8 @@ export interface State {
   missing: string[];
   address: string | null;
   positions: Position[];
-  /** True once the user chose to recover positions opened under the v1 unlock text (the page then also holds the v1 keys). Never set by sign-in. */
-  v1: boolean;
+  /** This sign-in's positions from before the proof upgrade. Kept apart so that nothing which proves or publishes ever picks one up. */
+  preUpgrade: Position[];
   notYours: string[];
   /** The open confirmation (close, late claim), or null. Nothing is sent until its confirm button is pressed. */
   confirm: Confirm | null;
@@ -153,7 +150,6 @@ export type Event =
   | { type: "connected"; address: string }
   | { type: "signing" }
   | { type: "keys-ready" }
-  | { type: "v1-keys" }
   | { type: "unstable-wallet" }
   | { type: "ask-confirm"; kind: ConfirmKind; account: string }
   | { type: "cancel-confirm" }
@@ -175,7 +171,7 @@ export type Event =
 export function initialState(cfg: { ok: boolean; missing?: string[]; markets?: MarketEntry[] }): State {
   const markets = cfg.markets ?? [];
   return {
-    step: cfg.ok ? "disconnected" : "unconfigured", missing: cfg.missing ?? [], address: null, positions: [], v1: false, notYours: [], confirm: null,
+    step: cfg.ok ? "disconnected" : "unconfigured", missing: cfg.missing ?? [], address: null, positions: [], preUpgrade: [], notYours: [], confirm: null,
     markets, marketId: markets[0]?.id ?? 0, views: {}, market: null, slot: 0n, now: 0, form: { side: 0, tierIndex: 0, leverage: 2, widthIndex: 0 }, busy: null, error: null,
   };
 }
@@ -240,18 +236,18 @@ export function socialCoin(s: Pick<State, "markets" | "marketId">): string | nul
 }
 
 function absorb(s: State, entries: ScanEntry[]): State {
-  const byId = new Map<string, Position>();
+  const byId = new Map<string, ScanEntry>();
   const notYours = new Set<string>();
   for (const e of entries) {
     if (!e.memo) { notYours.add(e.chain.account); continue; }
-    byId.set(e.chain.account, toPosition(e, s.marketId));
+    byId.set(e.chain.account, e);
   }
-  const positions = [...byId.values()].sort(byPosition);
-  return { ...s, positions, notYours: [...notYours] };
+  const listed = (preUpgrade: boolean) => [...byId.values()].filter((e) => !!e.preUpgrade === preUpgrade).map((e) => toPosition(e, s.marketId)).sort(byPosition);
+  return { ...s, positions: listed(false), preUpgrade: listed(true), notYours: [...notYours] };
 }
 const byPosition = (a: Position, b: Position) => a.marketId - b.marketId || (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0);
 const toPosition = (e: ScanEntry, selected: number): Position => ({
-  marketId: e.marketId ?? selected, keySet: e.keySet ?? "v2", account: e.chain.account, accountId: e.chain.accountId, side: e.memo!.side, N: e.memo!.N, tierIndex: e.memo!.tierIndex, widthBps: e.memo!.widthBps, chain: e.chain,
+  marketId: e.marketId ?? selected, account: e.chain.account, accountId: e.chain.accountId, side: e.memo!.side, N: e.memo!.N, tierIndex: e.memo!.tierIndex, widthBps: e.memo!.widthBps, chain: e.chain,
 });
 
 export function reduce(s: State, e: Event): State {
@@ -262,19 +258,23 @@ export function reduce(s: State, e: Event): State {
     case "connecting": return { ...s, step: "connecting", error: null };
     case "connected": return { ...s, step: "needs-signin", address: e.address, error: null };
     case "signing": return { ...s, step: "signing", error: null };
-    case "unstable-wallet": return { ...s, step: "unstable-wallet", error: COPY.unstableWallet, busy: null, positions: [], notYours: [], confirm: null };
+    case "unstable-wallet": return { ...s, step: "unstable-wallet", error: COPY.unstableWallet, busy: null, positions: [], preUpgrade: [], notYours: [], confirm: null };
     case "ask-confirm": return s.busy ? s : { ...s, confirm: { kind: e.kind, account: e.account }, error: null };
     case "cancel-confirm": return { ...s, confirm: null };
-    case "v1-keys": return { ...s, v1: true, error: null };
-    case "keys-ready": return { ...s, step: "scanning", v1: false, error: null };
+    case "keys-ready": return { ...s, step: "scanning", error: null };
     case "scanned": return { ...absorb(s, e.entries), step: "ready" };
     case "account-updated": {
-      const rest = s.positions.filter((p) => p.account !== e.entry.chain.account);
-      if (!e.entry.memo) return { ...s, positions: rest, notYours: [...new Set([...s.notYours, e.entry.chain.account])] };
-      const positions = [...rest, toPosition(e.entry, s.marketId)].sort(byPosition);
-      return { ...s, positions };
+      const id = e.entry.chain.account;
+      const without = (list: Position[]) => list.filter((p) => p.account !== id);
+      const next = { ...s, positions: without(s.positions), preUpgrade: without(s.preUpgrade) };
+      if (!e.entry.memo) return { ...next, notYours: [...new Set([...s.notYours, id])] };
+      const key = e.entry.preUpgrade ? "preUpgrade" : "positions";
+      return { ...next, [key]: [...next[key], toPosition(e.entry, s.marketId)].sort(byPosition) };
     }
-    case "account-gone": return { ...s, positions: s.positions.filter((p) => p.account !== e.account), notYours: s.notYours.filter((a) => a !== e.account) };
+    case "account-gone": {
+      const without = (list: Position[]) => list.filter((p) => p.account !== e.account);
+      return { ...s, positions: without(s.positions), preUpgrade: without(s.preUpgrade), notYours: s.notYours.filter((a) => a !== e.account) };
+    }
     case "add-markets": {
       const fresh = e.markets.filter((m) => !s.markets.some((x) => x.id === m.id)).map((m) => ({ ...m, discovered: true as const }));
       return fresh.length ? { ...s, markets: [...s.markets, ...fresh] } : s;
@@ -402,6 +402,31 @@ export function positionView(s: State, p: Position): PositionView {
     estPayout: est,
     canClose: live && !s.busy,
     canSettle: settling && !s.busy,
+    canReclaim: c.status === "done" && !s.busy,
+  };
+}
+
+export interface PreUpgradeView {
+  position: Position;
+  /** Seconds to the deadline of its status (range expiry, settle or claim window), or null when nothing is running out. */
+  secsLeft: number | null;
+  deadlineLabel: string;
+  graceSecs: number | null;
+  advice: string;
+  /** Closing a Done account needs no proof. Nothing else is offered. */
+  canReclaim: boolean;
+}
+
+export function preUpgradeView(s: State, p: Position): PreUpgradeView {
+  const c = p.chain;
+  const live = c.status === "open" || c.status === "pendingClose";
+  const window = c.status === "closed" ? c.settleWindowSecs : c.status === "forfeited" ? c.claimWindowSecs : null;
+  return {
+    position: p,
+    secsLeft: live ? c.rangeExpiry - s.now : window === null ? null : c.closedTs + window - s.now,
+    deadlineLabel: live ? "Range expires in" : c.status === "forfeited" ? "Claim window ends in" : "Settle window ends in",
+    graceSecs: live ? graceSecondsLeft(c, s.slot) : null,
+    advice: COPY.preUpgradeAdvice[c.status],
     canReclaim: c.status === "done" && !s.busy,
   };
 }

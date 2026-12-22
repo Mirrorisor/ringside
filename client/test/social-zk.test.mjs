@@ -1310,7 +1310,7 @@ test("I1: the page publishes only through the once-per-sign-in publisher; the re
   assert.match(view, /COPY\.viewingButton/);
   assert.equal(COPY.viewingButton, "Set up private viewing");
   // A new sign-in and a disconnect reset the publisher.
-  assert.ok(main.slice(main.indexOf("async function signIn("), main.indexOf("async function recoverV1")).includes("viewKeys.reset()"));
+  assert.ok(main.slice(main.indexOf("async function signIn("), main.indexOf("function selectMarket(")).includes("viewKeys.reset()"));
   assert.ok(main.slice(main.indexOf("function disconnect()")).split("\n}\n")[0].includes("viewKeys.reset()"));
 });
 
@@ -1338,7 +1338,7 @@ test("M6: the pinned domain is used when set; another host is refused; dev falls
   assert.match(main, /signInMessageV2\(programId, CLUSTER, siteDomain\.domain, external\.account\.address\)/);
   assert.ok(!/location\.host,\s*external/.test(main));
   const fn = (name) => { const a = main.indexOf(`async function ${name}(`); return main.slice(a, main.indexOf("\n}\n", a)); };
-  for (const name of ["signIn", "recoverV1"]) {
+  for (const name of ["signIn"]) {
     const b = fn(name);
     assert.ok(b.indexOf("!siteDomain.ok") > 0 && b.indexOf("!siteDomain.ok") < b.indexOf("signMessage") || (b.indexOf("!siteDomain.ok") > 0 && b.indexOf("!siteDomain.ok") < b.indexOf("dispatch({ type: \"signing\" })")), name);
   }
@@ -1347,12 +1347,6 @@ test("M6: the pinned domain is used when set; another host is refused; dev falls
   const docs = readFileSync(new URL("../../docs/zk-devnet.md", import.meta.url), "utf8");
   assert.equal([...docs.matchAll(/VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_RINGSIDE_DOMAIN=app\.ringsideperps\.com/g)].length, 2, "both build commands pin it");
   assert.match(docs, /must never change while any position is open/);
-});
-
-test("M5: a new sign-in starts with no v1 keys", () => {
-  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
-  const b = main.slice(main.indexOf("async function signIn("), main.indexOf("async function recoverV1"));
-  assert.ok(b.indexOf("keysV1 = null") > 0 && b.indexOf("keysV1 = null") < b.indexOf("signMessage"));
 });
 
 test("M7: view-key signatures are verified with zip215 off (strict RFC 8032 encodings)", () => {
