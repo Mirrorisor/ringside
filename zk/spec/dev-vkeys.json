@@ -1,0 +1,8 @@
+{
+  "note": "sha256 of the key bytes of every development (single-contributor) verifying key. Never remove an entry.",
+  "sha256": [
+    "806ae969a08b36925488468496622ec02edd6caf5c0385519d260f08498aff4d",
+    "8a6caafe313c499693b67fa1d7381c3193220d5ae9812ddcedd1a503bf0896c0",
+    "bce3e1b92e69376434adaa0138363ef0e377062846d6a93c46bb269c194f014d"
+  ]
+}
