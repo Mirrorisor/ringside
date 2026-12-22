@@ -29,7 +29,7 @@
  *      `Ringside reveal v1\naccount: <account>\nowner: <owner>\nposition: public`, built HERE from the request's account and the session wallet,
  *      so a signature made for another account, another owner or another wallet fails;
  *   2. the on-chain `ZkAccount.owner` must equal that wallet;
- *   3. Poseidon4(posSecret, side, N, salt) must equal the on-chain commitment.
+ *   3. `commitment(posSecret, side, N, salt)` (src/zk/commit.ts) must equal the on-chain commitment.
  * Thesis proofs (src/zk/thesisseal.ts): a sealed thesis shows only that the author held a live position in that market when posting. The side is
  * proved later, only once the position has closed (when it follows from the public settle anyway): the seal's hash must match, and the opening
  * must match the commitment the account held at posting. The opening is checked and dropped, as in a reveal.

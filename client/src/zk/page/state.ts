@@ -99,7 +99,7 @@ export interface Confirm { kind: ConfirmKind; account: string }
 
 /**
  * A fresh random u64 account id (never highest+1, never an id from before: a reused id would reuse the account address and so the position
- * secret and salt). `getRandomValues` is injectable for tests. Zero is skipped. The caller checks the PDA is free and retries.
+ * secret). `getRandomValues` is injectable for tests. Zero is skipped. The caller checks the PDA is free and retries.
  */
 export function randomAccountId(fill: (b: Uint8Array) => Uint8Array = (b) => crypto.getRandomValues(b)): bigint {
   for (;;) {

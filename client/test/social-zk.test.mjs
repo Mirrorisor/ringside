@@ -1,5 +1,7 @@
 // ZK social features: PnL toggle, verified public positions (reveal), thesis posts. Loopback only, fake chain, no network.
 // Run: npx tsc --outDir dist && node --test test/social-zk.test.mjs
+import { newOpening } from "../dist/zk/opening.js";
+import { poseidonBls12381 } from "../dist/zk/poseidon-ref.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
@@ -1444,5 +1446,37 @@ test("a public position of a market that is no longer listed is left out, also w
     s.store.database.prepare("UPDATE zk_positions SET market = ?").run("MarketOfAnOlderProgram");
     s.chain.delete(u.account);
     assert.deepEqual((await s.call("GET", "/zk/public")).json.positions, []);
+  } finally { s.close(); }
+});
+
+// ---- the commitment of a new opening -----------------------------------------------------------------------------------------------
+test("social-zk: reveal and thesis accept the new opening and refuse the old formula", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login();
+    const keys = await deriveKeys(new Uint8Array(64).fill(3));
+    const plain = { side: 1, N, tierIndex: 0, widthBps: 1500 };
+    const account = newAccount();
+    const o = await newOpening(keys, new PublicKey(account), plain);
+    const view = { owner: u.wallet, market: "MarketKey1", coin: "SOL", entryQ64: 100n * Q, collateral: 99_000_000n, tierIndex: 0, status: "open", closeMarkQ64: 0n, markQ64: 110n * Q };
+    const reveal = () => s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(account, u, { posSecret: o.posSecret, side: 1, N, salt: o.salt }) });
+    const nonce = thesisNonce(keys.memoKey, account);
+    const prove = (id) => s.call("POST", "/zk/thesis/prove", { token: u.token, body: { id, side: 1, nonce, posSecret: String(o.posSecret), N: String(N), salt: String(o.salt) } });
+    // The untagged commitment the previous client would have made from the same numbers.
+    const old = poseidonBls12381(0n, [o.posSecret, 1n, N, o.salt]);
+    s.chain.set(account, { ...view, commitment: be32(old) });
+    assert.equal(code(await reveal()), "opening_mismatch");
+    let r = await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "SOL", text: "short", sealed: { account, hash: sealHash(account, 1, nonce) } } });
+    assert.equal(r.status, 200, r.text);
+    s.chain.set(account, { ...view, commitment: be32(old), status: "closed", closeMarkQ64: 90n * Q });
+    assert.equal(code(await prove(r.json.id)), "opening_mismatch");
+    // The new opening is accepted by both.
+    s.chain.set(account, { ...view, commitment: be32(o.commitment) });
+    r = await s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "SOL", text: "short", sealed: { account, hash: sealHash(account, 1, nonce) } } });
+    assert.equal(r.status, 200, r.text);
+    s.chain.set(account, { ...view, commitment: be32(o.commitment), status: "closed", closeMarkQ64: 90n * Q });
+    assert.equal((await prove(r.json.id)).status, 200);
+    s.chain.set(account, { ...view, commitment: be32(o.commitment) });
+    assert.equal((await reveal()).status, 200);
   } finally { s.close(); }
 });

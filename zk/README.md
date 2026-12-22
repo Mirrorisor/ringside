@@ -39,39 +39,65 @@ shielded note.
 ### The position commitment (CIR-4)
 
 The commitment is `Poseidon(posSecret, side, N, salt)` in the domain `ringside/zk/commit/v1`
-(`circuits/lib/common.circom`; see Poseidon domains below). The client derives
-`posSecret = Poseidon(masterSecret, accountHi, accountLo)` and `salt = Poseidon(posSecret, 1)`
-(`positionSecrets` in `client/src/zk/keys.ts`), so the salt adds no randomness beyond `posSecret`, and the commitment's
-hiding rests on `posSecret` alone. `N` comes from a small set (the collateral is public and leverage is in tenths), so
-anyone who learns one account's `posSecret` can recover that account's side and size from its on-chain commitment by
-trying the possible values. The commitment itself does not include the collateral, the account key or `seq`; proofs are
-still bound to one account, owner and market because the program puts the account PDA and the owner key into every
-proof's public inputs.
+(`circuits/lib/common.circom`; see Poseidon domains below). The client (`client/src/zk/keys.ts`, `opening.ts`) derives:
 
-Making a position public sends its opening, `posSecret` included, to the social server (`POST /zk/reveal`), and so does
-proving a thesis side after close (`POST /zk/thesis/prove`). The server checks the opening against the commitment and
-stores only the public side, size and entry. After a reveal, side and size are public anyway, but `posSecret` is the
-value the commitment's hiding depends on, so it should be treated as exposed to the server from then on.
+- `posSecret = Poseidon(masterSecret, accountHi, accountLo)` in the domain `ringside/zk/possecret/v1`;
+- `salt = HKDF-SHA256(ikm = memoKey, salt = "ringside-zk-salt v1", info = account || nonce, 31 bytes)`, where `nonce` is
+  the first 24 bytes of the position memo: random at every open and stored on chain in the clear. The salt is stored
+  nowhere, and nothing in it comes from `posSecret`.
+
+`N` comes from a small set (the collateral is public and leverage is in tenths), so the salt is what keeps someone who
+has a position secret from trying every side and size against the commitment. What it does and does not do:
+
+- Hidden while open, from someone holding only the position secret or only the master secret.
+- Not hidden from anyone given the full opening: a delegate that proves for you, a self-hosted watchtower file, or the
+  server that checks a reveal.
+- Not hidden after settle. The payout is public and pins side and leverage in almost every case (CIR-2).
+- Entry, range, collateral tier and timing are public throughout.
+
+It does not help if the memo key, the unlock signature or a keyring root leaks: each of those opens the memo itself,
+which holds the side and size.
+
+The commitment itself does not include the collateral, the account key or `seq`; proofs are still bound to one account,
+owner and market because the program puts the account PDA and the owner key into every proof's public inputs.
+
+Making a position public sends its opening, `posSecret` and `salt` included, to the social server
+(`POST /zk/reveal`), and so does proving a thesis side after close (`POST /zk/thesis/prove`). The server checks the
+opening against the commitment and stores only the public side, size and entry.
+
+Commitments made by clients from before the domain tags and this salt are not the ones this client computes, so it
+cannot make proofs for those positions.
+
+#### A lost or unreadable memo
+
+The program writes the memo in the same instruction as the commitment and never changes it, so a bad memo can only come
+from the client that sent it. Before a wallet is asked to sign, `newOpening` seals the memo, reads it back and builds the
+commitment from what it read; it throws on any mismatch. A client that opens positions should use it.
+
+- The memo does not decrypt but its nonce is intact: `recoverOpening` (`client/src/zk/opening.ts`, a library function;
+  the page has no button for it) rebuilds `posSecret` and `salt` from the sign-in and tries a list of sides and sizes
+  against the commitment. The page's sizes are the collateral times a leverage in tenths, capped at the market's maximum
+  notional. A size chosen off that grid needs that client's own list; searching all sizes is not practical.
+- The nonce bytes are wrong too: the salt cannot be rebuilt. The owner can close the position but cannot settle it, and
+  the escrow is swept to the LP after the settle window.
 
 ### The client's open check and the circuit's domain (CIR-3)
 
-`openOk` in `spec/math.mjs` applies the open circuit's domain checks as well as its size and health inequalities, and
-returns false outside them (`test/spec.test.mjs` compares it with the circuit on both sides of each limit). `openOk` and
-`openLeverageCap` in `client/src/zk/math.ts` apply the inequalities, but not the domain checks: `side` in {0, 1}; `1 <= N < 2^48`; `C < 2^48`;
-`maxNotional < 2^48`; `maxLev < 2^7` and at most 100; `1 <= E, m < 2^96`; `Fmax < 2^80`; `maintBps < 2^14`
-(`circuits/open.circom`, `HealthAt` in `circuits/lib/common.circom`). They also treat any side other than 0 as short.
-Inside the domain the client and the circuit agree. Outside it the client can accept an open that the circuit cannot
-prove, never the reverse, so the effect is a failed or misleading open in the page, not an accepted invalid proof. A
-fractional `maxLev` makes `openOk` throw. Market parameters are validated on chain (`validate_params`) and prices are
-bounded below `2^96`, which keeps real opens inside the domain, except that the band check (`band_near`) does not refuse
-a band edge of 0 for a very small mark.
+`openOk` in `spec/math.mjs` and in `client/src/zk/math.ts` apply the open circuit's domain checks as well as its size and
+health inequalities, and return false outside them: `side` in {0, 1}; `1 <= N < 2^48`; `C < 2^48`; `maxNotional < 2^48`;
+an integer `maxLev` at most 100; `1 <= E, m < 2^96`; `Fmax < 2^80`; `maintBps < 2^14` (`circuits/open.circom`, `HealthAt`
+in `circuits/lib/common.circom`). `test/spec.test.mjs` compares the spec with the circuit on both sides of each limit, and
+`client/test/zk-math.test.mjs` compares the client with the spec. So `openLeverageCap` offers no leverage where the circuit
+could not prove it, for example when a very small mark gives a band edge of 0, which the program's `band_near` does not
+refuse.
 
 ### Post-quantum limits (CIR-6)
 
 Groth16 proofs on BLS12-381 rest on elliptic-curve pairings. A large quantum computer running Shor's
 algorithm could recover the setup secrets from the public proving and verifying keys and forge proofs, so the proofs
 are not post-quantum sound. Groth16 is zero-knowledge, so recorded proofs do not reveal the hidden side and size, even
-later. Commitment hiding rests on Poseidon and `posSecret`, which Shor's algorithm does not affect.
+later. Commitment hiding rests on Poseidon and
+the salt, which comes from the memo key through HKDF-SHA256; Shor's algorithm affects neither.
 
 Shared positions are sealed to the viewer's X25519 view key (`client/src/zk/share.ts`). A share box that is recorded
 today could be opened later, once such a computer exists (harvest now, decrypt later). The planned direction is a
@@ -219,8 +245,9 @@ An owner can let one other wallet, for example a keeper, keep a position's range
 
 The delegate can only move the range: it cannot request a close, settle, or move money. To make refresh proofs it
 needs the position's opening (`posSecret`, side, size, salt), which the owner hands over off chain; that tells the
-delegate the side and size. A new position later opened at the same address does not inherit an old delegate,
-because the entry is pinned to the commitment it was set for.
+delegate the side and size. A new position later opened at the same address does not inherit an old delegate:
+the entry is pinned to the commitment it was set for, and every open has a fresh salt, so a new one differs even
+with the same side and size.
 
 ## Keyring
 

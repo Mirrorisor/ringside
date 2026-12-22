@@ -150,3 +150,28 @@ test("accruedFundingIndex mirrors the program's accrue_funding (rate capped, flo
   assert.equal(accruedFundingIndex(1_000n, 100, 0n, 10_000n, 10_000), 1_000n, "funding off");
   assert.equal(accruedFundingIndex(1_000n, 100, 3_600n, 10_000n, 50), 1_000n, "before the last accrual: unchanged");
 });
+
+// ---- CIR-3: the client's openOk refuses what is outside the circuit's domain, as the spec's does ---------------------------------
+test("openOk agrees with zk/spec/math.mjs on both sides of every domain limit", () => {
+  const Q = 1n << 64n;
+  const p = { side: 0n, N: 1000n, C: 1000n, bandLo: Q, bandHi: Q, lo: Q, hi: Q, Fmax: 0n, maintBps: 1000n, maxLev: 5n, maxNotional: 1_000_000n };
+  const big = { ...p, C: 1n << 40n, N: 1n << 40n, maxNotional: (1n << 48n) - 1n };
+  const top = (1n << 96n) - 1n;
+  const cases = [
+    [{}, true], [{ side: 1n }, true], [{ side: 2n }, false], [{ side: -1n }, false],
+    [{ N: 1n }, true], [{ N: 0n }, false],
+    [{ ...big, N: (1n << 48n) - 1n, C: (1n << 48n) - 1n }, true], [{ ...big, N: 1n << 48n, C: 1n << 48n }, false],
+    [{ ...big, C: 1n << 48n }, false], [{ maxNotional: (1n << 48n) - 1n }, true], [{ maxNotional: 1n << 48n }, false],
+    [{ Fmax: -1n }, false], [{ Fmax: 1n << 80n }, false],
+    [{ maintBps: (1n << 14n) - 1n }, false], [{ maintBps: 1n << 14n }, false], [{ maintBps: -1n }, false],
+    [{ maxLev: 100n }, true], [{ maxLev: 101n }, false], [{ maxLev: -1n }, false], [{ maxLev: 2.5 }, false], [{ maxLev: 5 }, true],
+    [{ bandLo: 0n }, false], [{ bandHi: 0n }, false], [{ lo: 0n }, false], [{ hi: 0n }, false],
+    [{ bandLo: top, bandHi: top, lo: top, hi: top }, true], [{ bandHi: 1n << 96n }, false], [{ hi: 1n << 96n }, false],
+  ];
+  for (const [o, want] of cases) {
+    const x = { ...p, ...o };
+    const show = JSON.stringify(o, (_, v) => (typeof v === "bigint" ? String(v) : v));
+    assert.equal(specOpenOk(x), want, `spec ${show}`);
+    assert.equal(portOpenOk(x), want, `client ${show}`);
+  }
+});

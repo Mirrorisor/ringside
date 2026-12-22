@@ -8,7 +8,7 @@ import { TOKEN_PROGRAM_ID, getAccount } from "@solana/spl-token";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { BN } from "../dist/perps/anchor.js";
 import {
-  signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openMemo, openWitness, refreshWitness, settleWitness,
+  signInMessage, deriveKeys, newOpening, positionOpening, commitment, openMemo, openWitness, refreshWitness, settleWitness,
   prove, terminateProver, needsRefresh, payout, rangeAround, zkProgram, marketPda, accountPda, vaultPda,
   requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, setMarkIx, initMarketExtIx,
 } from "../dist/zk/index.js";
@@ -156,8 +156,8 @@ async function run(url, programId, admin) {
   const { masterSecret, memoKey } = await deriveKeys(signature);
   const accountId = 1n;
   const account = accountPda(programId, market, trader.publicKey, accountId);
-  const { posSecret, salt } = await positionSecrets(masterSecret, account);
   const side = 0, N = 187_654_321n, tierIndex = 0, widthBps = 1500;
+  const { memo, posSecret, salt, commitment: cm } = await newOpening({ masterSecret, memoKey }, account, { side, N, tierIndex, widthBps });
   const secrets = [["masterSecret", masterSecret, 32], ["posSecret", posSecret, 32], ["salt", salt, 32], ["N", N, 8]];
   assert.deepEqual(scan(secrets), [], "nothing has leaked before the secrets are used");
   // the scanner must catch a planted leak (guards against a vacuous pass)
@@ -177,8 +177,6 @@ async function run(url, programId, admin) {
   const fmax = (big(m.maxRatePerHour) * big(m.rangeLifetimeSecs)) / 3600n;
   const base = { posSecret, salt, side, N, C, account, owner: trader.publicKey, seq: 0n, paramsVersion: BigInt(m.paramsVersion) };
   const openW = await openWitness({ ...base, bandLo: band.lo, bandHi: band.hi, lo: range0.lo, hi: range0.hi, Fmax: fmax, maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: big(m.maxNotional) });
-  const cm = await commitment(posSecret, side, N, salt);
-  const memo = sealMemo(memoKey, account, { side, N, tierIndex, widthBps });
   const openProof = await prove("open", openW, files("open"));
   // control: the on-chain verifier really checks (a corrupted proof is rejected, atomically)
   const bad = { ...openProof, c: Uint8Array.from(openProof.c, (v, i) => (i === 31 ? v ^ 1 : v)) };
@@ -224,7 +222,7 @@ async function run(url, programId, admin) {
   const plain = openMemo(dev2.memoKey, mine[0].publicKey, Uint8Array.from(onchain.memo));
   assert.ok(plain, "memo decrypts on the second device");
   assert.deepEqual({ side: plain.side, N: plain.N, tierIndex: plain.tierIndex, widthBps: plain.widthBps }, { side, N, tierIndex, widthBps });
-  const sec2 = await positionSecrets(dev2.masterSecret, mine[0].publicKey);
+  const sec2 = await positionOpening(dev2, mine[0].publicKey, Uint8Array.from(onchain.memo));
   const cm2 = await commitment(sec2.posSecret, plain.side, plain.N, sec2.salt);
   assert.deepEqual(Array.from(be32(cm2)), Array.from(onchain.commitment), "recomputed commitment equals the on-chain one");
   const strangerSig = ed25519.sign(msg, stranger.secretKey.slice(0, 32));

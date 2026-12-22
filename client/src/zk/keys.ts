@@ -1,4 +1,5 @@
 import { PublicKey } from "@solana/web3.js";
+import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { FIELD_P, bytesToBigBE, poseidon } from "./field.js";
 
@@ -69,9 +70,15 @@ export function splitKey(key: PublicKey): [bigint, bigint] {
   return [bytesToBigBE(b.slice(0, 16)), bytesToBigBE(b.slice(16))];
 }
 
-export async function positionSecrets(masterSecret: bigint, account: PublicKey): Promise<{ posSecret: bigint; salt: bigint }> {
-  const [hi, lo] = splitKey(account);
-  const posSecret = await poseidon([masterSecret, hi, lo]);
-  const salt = await poseidon([posSecret, 1n]);
-  return { posSecret, salt };
+/** The position's secret, the circuits' `ownerSecret`. Its salt does not come from it: see opening.ts. Never log or transmit it. */
+export async function positionSecret(masterSecret: bigint, account: PublicKey): Promise<bigint> {
+  return poseidon("ringside/zk/possecret/v1", [masterSecret, ...splitKey(account)]);
+}
+
+/**
+ * The key for one position's sealed-exits backup (32 bytes). It comes from the memo key, not the position secret, which
+ * a refresh delegate, a watchtower file or a reveal hands out. Never log or transmit it.
+ */
+export function exitsBackupKey(memoKey: Uint8Array, account: PublicKey): Uint8Array {
+  return hkdf(sha256, memoKey, enc.encode("ringside-exits-backup-key v1"), account.toBytes(), 32);
 }
