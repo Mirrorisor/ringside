@@ -69,6 +69,8 @@ const PYTH_EVERY_MS = 30_000;
 const GRADUATION_SCAN_EVERY_MS = 20_000;
 /** Opening batches: how often the keeper looks for windows to cross and claims to push. */
 const OPENING_SCAN_EVERY_MS = 10_000;
+/** Byte of `paused` in the launch program's Global account. */
+const GLOBAL_PAUSED_OFFSET = 8 + 4 * 32 + 2 * 8 + 3 * 2;
 const RETIRE_SCAN_EVERY_MS = 3_600_000;
 const MONITOR_EVERY_MS = 30_000;
 const COMPOUND_EVERY_MS = 3_600_000;
@@ -669,19 +671,26 @@ export class Keeper {
         const [global] = await getProgramDerivedAddress({ programAddress: LAUNCH_PROGRAM, seeds: [new TextEncoder().encode("global")] });
         const g = await this.rpc.getAccountInfo(global, { encoding: "base64" }).send();
         const gd = new Uint8Array(Buffer.from(g.value!.data[0], "base64"));
-        return { fee: decodeFeeRecipient(gd), insurance: getAddressDecoder().decode(gd.subarray(8 + 64, 8 + 96)) };
+        // Global: ..., three u16 fee rates, paused, bump.
+        return { fee: decodeFeeRecipient(gd), insurance: getAddressDecoder().decode(gd.subarray(8 + 64, 8 + 96)), paused: gd[GLOBAL_PAUSED_OFFSET] !== 0 };
       },
-      missingAccounts: async (accounts) => {
-        const missing = new Set<Address>();
+      tokenOwners: async (accounts) => {
+        const owners: (Address | null)[] = [];
         for (let i = 0; i < accounts.length; i += 100) {
-          const chunk = accounts.slice(i, i + 100);
-          const { value } = await this.rpc.getMultipleAccounts(chunk, { encoding: "base64", dataSlice: { offset: 0, length: 0 } }).send();
-          value.forEach((a, j) => { if (a === null) missing.add(chunk[j]); });
+          // A token account's owner field follows its mint.
+          const { value } = await this.rpc.getMultipleAccounts(accounts.slice(i, i + 100), { encoding: "base64", dataSlice: { offset: 32, length: 32 } }).send();
+          for (const a of value) {
+            const d = a && a.owner === TOKEN_PROGRAM ? Buffer.from(a.data[0], "base64") : null;
+            owners.push(d?.length === 32 ? getAddressDecoder().decode(d) : null);
+          }
         }
-        return missing;
+        return owners;
       },
       send: (ixs, computeUnits) => this.sendIxs(ixs, computeUnits),
-      planned: (work) => clearGone(this.crankFailures, "cross:", new Set(work.cross.map((c) => c.mint as string))),
+      planned: (work) => {
+        clearGone(this.crankFailures, "cross:", new Set(work.cross.map((c) => c.mint as string)));
+        clearGone(this.crankFailures, "devclaim:", new Set(work.devClaims.map((c) => c.mint as string)));
+      },
       result: (key, ok, message) => recordAttempt(this.crankFailures, key, ok, message),
     };
   }
