@@ -200,7 +200,7 @@ async fn a_proposal_on_one_market_cannot_be_accepted_on_another() {
 const NOT_MARKET_AUTHORITY: &[&str] = &[
     "accept_market_authority", "clear_refresher", "close_account", "close_keyring", "crank_funding", "fill_close", "fill_open", "forfeit",
     "init_keyring", "init_market", "mark_out_of_range", "observe_in_range", "put_keyring_envelope", "refresh", "refresh_delegated",
-    "rekey_keyring", "remove_keyring_envelope", "repay_insurance", "request_close", "request_open", "set_keyring_secrets", "set_refresher",
+    "refund_outdated", "rekey_keyring", "remove_keyring_envelope", "repay_insurance", "request_close", "request_open", "set_keyring_secrets", "set_refresher",
     "settle", "sweep_unclaimed", "withdraw_claim",
 ];
 
