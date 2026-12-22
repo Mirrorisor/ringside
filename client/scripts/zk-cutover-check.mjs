@@ -1,9 +1,12 @@
-// Read-only preflight for moving a deployed ZK perps program to BLS12-381 proofs (docs/zk-bls12381-cutover.md).
-//   node scripts/zk-cutover-check.mjs --rpc <url> --program <programId> [--idl <path>] [--skip-local]
-// Checks, and exits 1 if any fails:
-//   on chain: SIMD-0388 (BLS12-381 syscalls) is active; every ZkAccount of the program is Done (counts per status).
+// Read-only preflight for upgrading a deployed ZK perps program (docs/zk-bls12381-cutover.md). The deploy scripts run it as their gate
+// (scripts/zk-gate.sh), and stop on a non-zero exit.
+//   node scripts/zk-cutover-check.mjs --rpc <url> --program <programId> [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new]
+// Checks, and exits 1 if any fails (also when the RPC cannot be read):
+//   on chain: there is a program at the id; SIMD-0388 (BLS12-381 syscalls) is active; every ZkAccount is Done (counts per status).
 //   locally:  zk/spec/curve.json says bls12381; each zk/build/*_final.zkey gives the verifying key in zk/spec/vkeys; and
 //             programs/ringside_zk_perps/src/vk.rs is what scripts/export-vk.mjs writes from those keys.
+// --strand-accounts overrides ONLY the accounts that are not Done, and prints how many would be stranded. Every other check still applies.
+// --allow-new passes when the program is not deployed yet (a first deploy has nothing to drain).
 // It signs and sends nothing, takes no keypair, and prints only public account counts.
 // Run after `npm run build` (reads dist/).
 import { existsSync, readFileSync } from "node:fs";
@@ -17,28 +20,33 @@ import { SIMD_0388_FEATURE, featureState, cutoverReadiness, STATUSES } from "../
 const root = new URL("../../", import.meta.url);
 const p = (rel) => fileURLToPath(new URL(rel, root));
 
+const SWITCHES = ["skip-local", "strand-accounts", "allow-new"];
+const VALUES = ["rpc", "program", "idl"];
 function parse(argv) {
   const o = {};
   for (let i = 0; i < argv.length; i++) {
     if (!argv[i].startsWith("--")) throw new Error(`unexpected argument ${argv[i]}`);
-    if (argv[i] === "--skip-local") { o["skip-local"] = true; continue; }
+    const k = argv[i].slice(2);
+    if (SWITCHES.includes(k)) { o[k] = true; continue; }
+    if (!VALUES.includes(k)) throw new Error(`unknown flag ${argv[i]}`);
     const v = argv[++i]; if (v === undefined) throw new Error(`${argv[i - 1]} needs a value`);
-    o[argv[i - 1].slice(2)] = v;
+    o[k] = v;
   }
   return o;
 }
 
+/** Null when there is no program at the id. Any failed read throws. */
 async function onChain(rpc, programId, idlPath) {
   const conn = new Connection(rpc, "confirmed");
+  if (!(await conn.getAccountInfo(programId))) return null;
   const feature = featureState(await conn.getAccountInfo(SIMD_0388_FEATURE));
   const idl = JSON.parse(readFileSync(idlPath, "utf8"));
   const program = zkProgram({ connection: conn }, programId, idl);
   const disc = idl.accounts.find((x) => x.name.toLowerCase() === "zkaccount")?.discriminator;
   if (!disc) throw new Error("IDL has no ZkAccount");
-  const name = idl.accounts.find((x) => x.name.toLowerCase() === "zkaccount").name;
   const rows = await conn.getProgramAccounts(programId, { filters: [{ memcmp: { offset: 0, bytes: utils.bytes.bs58.encode(Uint8Array.from(disc)) } }] });
   const statuses = rows.map((r) => {
-    const raw = program.coder.accounts.decode(name, r.account.data);
+    const raw = program.coder.accounts.decode("zkAccount", r.account.data);
     return Object.keys(raw.status)[0].replace(/^./, (c) => c.toUpperCase());
   });
   return cutoverReadiness(feature, statuses);
@@ -62,21 +70,34 @@ async function local() {
   return problems;
 }
 
-async function main() {
-  const o = parse(process.argv.slice(2));
-  if (!o.rpc || !o.program) throw new Error("usage: --rpc <url> --program <programId> [--idl <path>] [--skip-local]");
-  const r = await onChain(o.rpc, new PublicKey(o.program), o.idl ?? p("target/idl/ringside_zk_perps.json"));
-  console.log("ZkAccounts by status: " + STATUSES.map((s) => `${s} ${r.counts[s]}`).join(", "));
-  const problems = [...r.reasons];
-  if (!o["skip-local"]) problems.push(...(await local()));
-  if (problems.length) {
-    for (const x of problems) console.log(`NOT READY: ${x}`);
-    process.exitCode = 1;
-  } else {
-    console.log("READY: SIMD-0388 is active, every account is Done, and the local keys, vkeys and vk.rs agree.");
+/** The whole check. Returns the exit code; only a bad command line throws. `local` is injectable for tests. */
+export async function run(argv, { local: localCheck = local, log = console.log } = {}) {
+  const o = parse(argv);
+  if (!o.rpc || !o.program) throw new Error("usage: --rpc <url> --program <programId> [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new]");
+  const programId = new PublicKey(o.program);
+  let r, localProblems;
+  try {
+    r = await onChain(o.rpc, programId, o.idl ?? p("target/idl/ringside_zk_perps.json"));
+    if (r === null) {
+      if (o["allow-new"]) { log(`${programId.toBase58()} is not deployed on this cluster: a first deploy, nothing to drain.`); return 0; }
+      log(`NOT READY: there is no program at ${programId.toBase58()} on this cluster (wrong --program or --rpc?)`);
+      return 1;
+    }
+    log("ZkAccounts by status: " + STATUSES.map((s) => `${s} ${r.counts[s]}`).join(", "));
+    localProblems = o["skip-local"] ? [] : await localCheck();
+  } catch (e) {
+    log(`NOT READY: the check could not complete: ${String(e?.message ?? e).replace(/api-key=[A-Za-z0-9-]+/g, "api-key=<redacted>")}`);
+    return 1;
   }
+  const override = o["strand-accounts"] && r.blocking > 0;
+  const problems = [...r.reasons.filter((x) => !(override && x === r.blockingReason)), ...localProblems];
+  for (const x of problems) log(`NOT READY: ${x}`);
+  if (problems.length) return 1;
+  if (override) log(`OVERRIDE (--strand-accounts): ${r.blocking} account(s) would be stranded by an upgrade that changes the proof system or keys. They could not be settled afterwards.`);
+  else log(`READY: SIMD-0388 is active and every account is Done${o["skip-local"] ? " (local keys not checked)" : ", and the local keys, vkeys and vk.rs agree"}.`);
+  return 0;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  main().catch((e) => { console.error(e.message ?? e); process.exitCode = 1; });
+  run(process.argv.slice(2)).then((code) => { process.exitCode = code; }, (e) => { console.error(e.message ?? e); process.exitCode = 1; });
 }

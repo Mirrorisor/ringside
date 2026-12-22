@@ -23,6 +23,17 @@ export function finalMarkRefusal(o: { usd: number; currentMarkQ64: bigint; markS
 }
 
 /**
+ * LP capital the program lets the authority withdraw: all of it above the larger of the payout reserve and the open-interest bound. Once that is
+ * gone, any new open fails one of the two checks, which is how opens are blocked on a build with no pause (docs/zk-bls12381-cutover.md).
+ */
+export function lpWithdrawable(m: { lpCapital: bigint; liablePayoutTotal: bigint; liableTierTotal: bigint; maxLev: number; oiInsuranceMultBps: bigint }): bigint {
+  const mult = m.oiInsuranceMultBps;
+  const oi = m.liableTierTotal === 0n ? 0n : (m.liableTierTotal * BigInt(m.maxLev) * 10_000n + mult - 1n) / mult;
+  const floor = oi > m.liablePayoutTotal ? oi : m.liablePayoutTotal;
+  return m.lpCapital > floor ? m.lpCapital - floor : 0n;
+}
+
+/**
  * Reads a keypair file (a JSON array of secret-key bytes) for the admin scripts. A file that cannot be read at all (missing, no permission, a directory)
  * is "cannot read <flag> file"; one that can be read but is not a keypair is "<flag> file is not a JSON byte array". Neither message, nor anything
  * attached to the error, carries the path's error text or any of the file's contents. `read` is injectable for tests.
