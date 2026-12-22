@@ -1717,6 +1717,48 @@ async fn opening_batch_lifecycle_pays_every_depositor_pro_rata() {
     assert_eq!(l.env.lamports(curve).await, rent + d.real_sol + d.creator_fees_owed + d.creator_fees_locked + (unspent - refunds));
 }
 
+/// M3: a pause stops every path that would cross a batch, the claims included. Once a
+/// batch has crossed, its claims keep working in a pause.
+#[tokio::test]
+#[cfg_attr(not(feature = "opening-tests"), ignore = "opens a window: run with --features opening-tests")]
+async fn a_pause_refuses_every_cross_and_leaves_claims_of_a_crossed_batch() {
+    let mut l = launch_with(150, 4_000, SOL / 2).await.unwrap();
+    let (curve, mint, global) = (l.curve, l.mint, l.global);
+    let (creator, a, b) = (l.creator.pubkey(), l.trader.insecure_clone(), Keypair::new());
+    l.env.fund(b.pubkey(), 10 * SOL).await;
+    let authority = l.env.authority.insecure_clone();
+    let pause = |paused: bool| Instruction {
+        program_id: launch::ID,
+        accounts: launch::accounts::AdminOnly { authority: authority.pubkey(), global }.to_account_metas(None),
+        data: launch::instruction::SetPaused { paused }.data(),
+    };
+    for who in [&a, &b] {
+        l.env.send(&[deposit_open_ix(who.pubkey(), global, mint, SOL)], &[who]).await.unwrap();
+    }
+    let (fee, insurance) = (l.env.fee_recipient, l.env.insurance);
+    let keeper = l.env.ctx.payer.pubkey();
+    let claim = |who: &Keypair| claim_open_ix(keeper, global, mint, who.pubkey(), get_associated_token_address(&who.pubkey(), &mint), fee, insurance);
+    l.env.warp(151).await;
+    l.env.send(&[pause(true)], &[&authority]).await.unwrap();
+
+    let paused = launch_err(launch::LaunchError::Paused);
+    for ix in [cross_open_ix(global, curve, fee, insurance), claim(&a), claim_open_dev_ix(keeper, global, mint, creator, fee, insurance)] {
+        l.env.warp(1).await;
+        let e = l.env.send(&[ix], &[]).await.unwrap_err();
+        assert_eq!(custom_error(e), paused);
+    }
+    let c: launch::Curve = l.env.get(curve).await;
+    assert_eq!(c.opening_status, launch::OPENING_WINDOW, "nothing crossed");
+
+    l.env.send(&[pause(false)], &[&authority]).await.unwrap();
+    l.env.warp(1).await;
+    l.env.send(&[cross_open_ix(global, curve, fee, insurance)], &[]).await.unwrap();
+    l.env.warp(1).await;
+    l.env.send(&[pause(true)], &[&authority]).await.unwrap();
+    l.env.send(&[claim(&a)], &[]).await.unwrap();
+    l.env.send(&[claim_open_dev_ix(keeper, global, mint, creator, fee, insurance)], &[]).await.unwrap();
+}
+
 /// F-L2: the creator can't deposit into their own opening batch, so the dev buy is the only
 /// way in for the creator's wallet and stays under the 5% cap and the 7-day lock.
 #[tokio::test]

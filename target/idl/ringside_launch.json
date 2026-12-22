@@ -358,6 +358,10 @@
     },
     {
       "name": "claim_creator_fees",
+      "docs": [
+        "Pays the creator `creator_fees_owed` (the early 20%) at any time, plus",
+        "`creator_fees_locked` once the curve has graduated."
+      ],
       "discriminator": [
         0,
         23,
@@ -1231,8 +1235,6 @@
     {
       "name": "cross_open",
       "docs": [
-        "Pays the creator `creator_fees_owed` (the early 20%) at any time, plus",
-        "`creator_fees_locked` once the curve has graduated.",
         "Crosses a launch's opening batch once its window is over: the whole batch",
         "buys from the curve in one step, up to the cap, at one average price. Anyone",
         "can call it (the keeper does); the first buy or sell after the window does the",

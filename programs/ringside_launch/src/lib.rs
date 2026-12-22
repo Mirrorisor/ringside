@@ -624,8 +624,6 @@ pub mod ringside_launch {
         book_deposit(ctx, lamports, limit_step)
     }
 
-    /// Pays the creator `creator_fees_owed` (the early 20%) at any time, plus
-    /// `creator_fees_locked` once the curve has graduated.
     /// Crosses a launch's opening batch once its window is over: the whole batch
     /// buys from the curve in one step, up to the cap, at one average price. Anyone
     /// can call it (the keeper does); the first buy or sell after the window does the
@@ -735,6 +733,8 @@ pub mod ringside_launch {
         Ok(())
     }
 
+    /// Pays the creator `creator_fees_owed` (the early 20%) at any time, plus
+    /// `creator_fees_locked` once the curve has graduated.
     pub fn claim_creator_fees(ctx: Context<ClaimCreatorFees>) -> Result<()> {
         let curve = &mut ctx.accounts.curve;
         let mut amount = curve.creator_fees_owed;
@@ -1029,6 +1029,8 @@ fn cross_if_due<'info>(curve: &mut Account<'info, Curve>, global: &Global, slot:
     let mut fees = (0, 0);
     if curve.opening_status == OPENING_WINDOW {
         require!(slot >= curve.window_end_slot, LaunchError::OpeningWindowOpen);
+        // A pause stops every cross; claims of a batch that already crossed go on.
+        require!(!global.paused, LaunchError::Paused);
         fees = run_cross(curve, global, slot)?;
     }
     require!(curve.opening_status == OPENING_CROSSED, LaunchError::NoOpeningWindow);
@@ -1789,7 +1791,6 @@ struct CurveForMigration {
     virtual_tokens: u64,
 }
 
-#[inline(never)]
 /// System transfer of `lamports` from a signer. Its own frame keeps the CPI's
 /// stack use out of `create_token`, which is close to the SBF limit.
 #[inline(never)]
@@ -1800,6 +1801,7 @@ fn send_lamports<'info>(system: &AccountInfo<'info>, from: &AccountInfo<'info>, 
     )
 }
 
+#[inline(never)]
 fn load_curve(info: &UncheckedAccount) -> Result<CurveForMigration> {
     let data = info.try_borrow_data()?;
     let c = Box::new(Curve::try_deserialize(&mut &data[..])?);
