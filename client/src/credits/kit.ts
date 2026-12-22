@@ -21,6 +21,8 @@ import {
   compileTransaction,
   createTransactionMessage,
   getAddressEncoder,
+  getCompiledTransactionMessageDecoder,
+  getTransactionDecoder,
   getBase64EncodedWireTransaction,
   getProgramDerivedAddress,
   partiallySignTransaction,
@@ -145,6 +147,46 @@ export interface BuyOptions {
   /** Signs the x402 payment for the quote (usually buildExactPayment with the spend wallet). */
   pay: (req: PaymentRequirements) => Promise<PaymentPayload>;
   fetchImpl?: typeof fetch;
+  /**
+   * The buyer's own look at the chain for a saved payment (rpcPaymentOutcome). A saved purchase is dropped only when this answers
+   * "never": whatever the issuer says, it holds the signed payment. Without it, a refused purchase stays saved.
+   */
+  paymentOutcome?: (payment: PaymentPayload, startedAt: number) => Promise<PaymentOutcome>;
+}
+
+export type PaymentOutcome = "never" | "landed" | "unknown";
+
+/** A payment younger than this may still land. */
+const SETTLE_AFTER_MS = 5 * 60_000;
+const SIGNATURE_PAGE = 1_000;
+
+/** What the chain says about a saved payment: "never" only if it is old, its blockhash has expired and no successful transaction carries its nonce. */
+export function rpcPaymentOutcome(rpc: unknown, opts: { now?: () => number } = {}): (payment: PaymentPayload, startedAt: number) => Promise<PaymentOutcome> {
+  const r = rpc as {
+    isBlockhashValid(h: string, c: unknown): { send(): Promise<{ value: boolean }> };
+    getSignaturesForAddress(a: Address, c: unknown): { send(): Promise<ReadonlyArray<{ err: unknown; memo: string | null; blockTime: bigint | number | null }>> };
+  };
+  return async (payment, startedAt) => {
+    try {
+      if ((opts.now ?? Date.now)() - startedAt < SETTLE_AFTER_MS) return "unknown";
+      const nonce = payment.accepted?.extra?.nonce;
+      const tx = getTransactionDecoder().decode(Buffer.from(String(payment.payload?.transaction ?? ""), "base64"));
+      const msg = getCompiledTransactionMessageDecoder().decode(tx.messageBytes) as unknown as {
+        lifetimeToken: string; staticAccounts: Address[]; instructions: { programAddressIndex: number; accountIndices?: number[] }[];
+      };
+      const source = msg.instructions.filter((i) => msg.staticAccounts[i.programAddressIndex] === TOKEN_PROGRAM).map((i) => msg.staticAccounts[i.accountIndices![0]])[0];
+      if (typeof nonce !== "string" || !source) return "unknown";
+      if ((await r.isBlockhashValid(msg.lifetimeToken, { commitment: "finalized" }).send()).value !== false) return "unknown";
+      const list = await r.getSignaturesForAddress(source, { commitment: "finalized", limit: SIGNATURE_PAGE }).send();
+      if (list.some((e) => e.err === null && e.memo?.includes(nonce))) return "landed";
+      // A full page that does not reach back past the purchase's start may have left the payment out.
+      const oldest = list[list.length - 1]?.blockTime;
+      if (list.length >= SIGNATURE_PAGE && !(oldest != null && Number(oldest) * 1000 < startedAt - SETTLE_AFTER_MS)) return "unknown";
+      return "never";
+    } catch {
+      return "unknown";
+    }
+  };
 }
 
 /** A saved purchase older than this that is still unresolved no longer blocks a new purchase from its issuer. */
@@ -253,7 +295,7 @@ export class CreditWallet {
       let firstError: unknown;
       for (const p of waiting) {
         try {
-          got += await this.complete(p, f);
+          got += await this.complete(p, o, f);
         } catch (e) {
           firstError ??= e;
         }
@@ -303,7 +345,7 @@ export class CreditWallet {
     };
     (this.data.pendingBuys ??= []).push(rec);
     this.save();
-    return this.complete(rec, f);
+    return this.complete(rec, o, f);
   }
 
   /**
@@ -336,10 +378,10 @@ export class CreditWallet {
 
   /**
    * Finishes a pending purchase by sending its stored payment again. The issuer answers with the same
-   * signatures once the payment lands. The purchase is dropped only on proof that the payment failed or
-   * never landed (or a refusal before any payment); anything else leaves it for the next call.
+   * signatures once the payment lands. The purchase is dropped only when the issuer refuses it for good and the
+   * buyer's own check of the chain says the payment can never land; anything else leaves it for the next call.
    */
-  private async complete(rec: PendingBuy, f: typeof fetch): Promise<number> {
+  private async complete(rec: PendingBuy, o: BuyOptions, f: typeof fetch): Promise<number> {
     const id = payIdOf(rec.payment);
     const done = () => {
       this.data.pendingBuys = (this.data.pendingBuys ?? []).filter((p) => payIdOf(p.payment) !== id);
@@ -358,10 +400,11 @@ export class CreditWallet {
     }
     const out = (await paid.json().catch(() => ({}))) as { month?: string; keyId?: string; blindSignatures?: string[]; error?: string; message?: string };
     if (paid.status !== 200) {
-      // Forget a purchase only on chain-backed proof that the payment will never land, or on a refusal that
-      // happens before any payment is taken. quote_invalid, key_rotated and the like say nothing about
-      // whether a payment landed, so the purchase stays: the issuer serves a claimed payment regardless.
-      const definite = ["transaction_failed", "transaction_dropped", "bad_blinded", "bad_bundle"].includes(out.error ?? "");
+      // Forget a purchase only when the refusal is final and the chain, read by this side, shows the payment can never land:
+      // the issuer holds the signed payment, so its word alone could make the buyer give up credits it then collects for.
+      // quote_invalid, key_rotated and the like say nothing about whether a payment landed: the purchase stays.
+      const refused = ["transaction_failed", "transaction_dropped", "bad_blinded", "bad_bundle"].includes(out.error ?? "");
+      const definite = refused && (await o.paymentOutcome?.(rec.payment, rec.startedAt).catch(() => "unknown" as const)) === "never";
       if (definite) done();
       const age = Math.round((this.now() - rec.startedAt) / 60_000);
       throw new Error(`buy refused: ${out.error ?? paid.status} ${out.message ?? ""}${definite ? "" : ` (a purchase started ${age} min ago is saved and will be retried on every buy; after 10 min a new purchase from this issuer can go ahead alongside it; abandonPurchases({ issuerUrl }) clears it only once it is 8 days old)`}`.trim());

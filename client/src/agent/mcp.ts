@@ -26,7 +26,8 @@ export interface Rpc { jsonrpc: "2.0"; id?: number | string | null; method?: str
  * `price(credits)` is what they cost in USDC base units (6 decimals); the confirmation shows it, and a buy without one is refused.
  * `buy(credits, maxPrice, limit)` must sign its payment under `limit` (buildExactPayment takes it), an allowance of `maxPrice` already
  * taken from the kit's daily spending limit. It must not charge more than `maxPrice` (the amount the user was shown): when the real charge would be higher it
- * throws a `BuyFailedError` and pays nothing. It must throw a `BuyFailedError` only when it is certain nothing was paid; any other error
+ * throws a `BuyFailedError` and pays nothing. It must throw a `BuyFailedError` only when it is certain nothing was paid (with a
+ * CreditWallet: only when `pendingPurchases()` shows the wallet no longer holds the purchase); any other error
  * (a timeout, an unconfirmed transaction) counts as possibly paid and keeps the daily budget spent. It resolves with the credits it really bought (it sells whole bundles, so this can be more than asked); the daily budget counts the larger of that and the request.
  */
 export interface CreditsPort { count(): number; buy?(credits: number, maxPrice: bigint, limit: SpendLimit): Promise<number>; price?(credits: number): bigint }

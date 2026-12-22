@@ -14,7 +14,7 @@ import { KeyStore, creditMessage, encodeCredit, keyIdOf, monthOf, nextMonth, pre
 import { CreditVerifier } from "../dist/credits/spend.js";
 import { PinnedKeys, pinEntry } from "../dist/credits/pinned.js";
 import { Issuer, createIssuerServer, KEY_LIST_PATH } from "../dist/credits/issuer.js";
-import { CreditWallet, buildExactPayment, associatedTokenAddress } from "../dist/credits/kit.js";
+import { CreditWallet, buildExactPayment, associatedTokenAddress, rpcPaymentOutcome } from "../dist/credits/kit.js";
 import { spendCredits } from "../dist/zk/watchtower-api.js";
 import { Facilitator, X402_NETWORKS, DEVNET_USDC } from "../dist/facilitator.js";
 import { MemorySpent, MemoryBudget, MemoryPending } from "../dist/budget.js";
@@ -614,7 +614,7 @@ test("OC-10 I5: a purchase whose payment is proven dropped is forgotten, so a ne
     const f = async (url, init) => (reject && init?.headers?.["payment-signature"]
       ? new Response(JSON.stringify({ error: "transaction_dropped", message: "never landed" }), { status: 402 })
       : fetch(url, init));
-    await assert.rejects(w.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 50_000n, pay: m.pay, fetchImpl: f }), /transaction_dropped/);
+    await assert.rejects(w.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 50_000n, pay: m.pay, fetchImpl: f, paymentOutcome: async () => "never" }), /transaction_dropped/);
     assert.equal(w.pendingPurchases(), 0);
     reject = false;
     assert.equal(await w.buy({ issuerUrl: m.url, bundle: 3, maxPrice: 50_000n, pay: m.pay, fetchImpl: f }), 3);
@@ -666,7 +666,9 @@ async function world({ status = { v: null }, settlerWrap, issuerOpts = {}, final
   let payments = 0;
   const pay = (req) => { payments++; return buildExactPayment(req, agent, { blockhash: "EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k", lastValidBlockHeight: 100n }, { limit: { reserve: () => () => {} } }); };
   const wallet = new CreditWallet(join(tmp(), "w.json"), "devnet", { now: () => clock.t, pinned });
-  const buy = () => wallet.buy({ issuerUrl: url, bundle: 3, maxPrice: 50_000n, pay });
+  // The kit's own check of the chain agrees that the payment can never land (AG-L7); tests of that check pass their own.
+  const paymentOutcome = async () => "never";
+  const buy = () => wallet.buy({ issuerUrl: url, bundle: 3, maxPrice: 50_000n, pay, paymentOutcome });
   return { issuer, keys, config, url, server, pay, wallet, buy, clock, status, chain, payments: () => payments, pinned };
 }
 
@@ -708,7 +710,7 @@ test("OC-10 I-A: the kit keeps a purchase on key_rotated and quote_invalid, and 
     await assert.rejects(w.buy(), /unconfirmed/);
     for (const [error, keeps] of [["key_rotated", true], ["quote_invalid", true], ["nonce_spent", true], ["invalid_payment", true], ["transaction_dropped", false]]) {
       const f = async (url, init) => (init?.headers?.["payment-signature"] ? new Response(JSON.stringify({ error, message: "x" }), { status: 402 }) : fetch(url, init));
-      await assert.rejects(w.wallet.buy({ issuerUrl: w.url, bundle: 3, maxPrice: 50_000n, pay: w.pay, fetchImpl: f }), new RegExp(error));
+      await assert.rejects(w.wallet.buy({ issuerUrl: w.url, bundle: 3, maxPrice: 50_000n, pay: w.pay, fetchImpl: f, paymentOutcome: async () => "never" }), new RegExp(error));
       assert.equal(w.wallet.pendingPurchases(), keeps ? 1 : 0, error);
     }
   } finally { w.server.close(); }
@@ -1002,4 +1004,49 @@ test("the watchtower's paid plans take these credits through the same verifier, 
   } finally {
     m.server.close();
   }
+});
+
+// --- AG-L7: the issuer's word is not proof that a payment can never land ---
+test("AG-L7: a saved purchase is dropped only when the kit itself finds the payment can never land", async () => {
+  const w = await world();
+  try {
+    await assert.rejects(w.wallet.buy({ issuerUrl: w.url, bundle: 3, maxPrice: 50_000n, pay: w.pay }), /unconfirmed/);
+    for (const error of ["transaction_dropped", "transaction_failed", "bad_blinded", "bad_bundle"]) {
+      const f = async (url, init) => (init?.headers?.["payment-signature"] ? new Response(JSON.stringify({ error, message: "x" }), { status: 402 }) : fetch(url, init));
+      for (const paymentOutcome of [undefined, async () => "unknown", async () => "landed", async () => { throw new Error("rpc down"); }]) {
+        await assert.rejects(w.wallet.buy({ issuerUrl: w.url, bundle: 3, maxPrice: 50_000n, pay: w.pay, fetchImpl: f, paymentOutcome }), /saved/);
+        assert.equal(w.wallet.pendingPurchases(), 1, error);
+      }
+    }
+  } finally { w.server.close(); }
+});
+
+test("AG-L7: the RPC check says never only for an old payment with an expired blockhash and no success on chain", async () => {
+  const agent = await generateKeyPairSigner();
+  const [treasury, feePayer] = await Promise.all([1, 2].map(async () => (await generateKeyPairSigner()).address));
+  const nonce = "n".repeat(43);
+  const req = { scheme: "exact", network: X402_NETWORKS.devnet, amount: "30000", asset: DEVNET_USDC, payTo: treasury, extra: { feePayer, nonce } };
+  const payment = await buildExactPayment(req, agent, { blockhash: "EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k", lastValidBlockHeight: 100n }, { limit: { reserve: () => () => {} } });
+  const ata = await associatedTokenAddress(agent.address, DEVNET_USDC);
+  const chain = { valid: false, list: [], asked: [] };
+  const rpc = {
+    isBlockhashValid: (h) => ({ send: async () => { chain.asked.push(h); return { value: chain.valid }; } }),
+    getSignaturesForAddress: (a) => ({ send: async () => { chain.asked.push(a); return chain.list; } }),
+  };
+  const now = 10_000_000_000;
+  const outcome = rpcPaymentOutcome(rpc, { now: () => now });
+  const old = now - 6 * 60_000, entry = (over) => ({ signature: "S", err: null, memo: `[43] ${nonce}`, blockTime: BigInt(Math.floor(old / 1000)), ...over });
+  assert.equal(await outcome(payment, old), "never");
+  assert.deepEqual(chain.asked, ["EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k", ata]);
+  assert.equal(await outcome(payment, now - 60_000), "unknown", "too young");
+  chain.valid = true;
+  assert.equal(await outcome(payment, old), "unknown");
+  chain.valid = false;
+  chain.list = [entry({})];
+  assert.equal(await outcome(payment, old), "landed");
+  chain.list = [entry({ err: { InstructionError: [] } }), entry({ memo: "[43] " + "m".repeat(43) })];
+  assert.equal(await outcome(payment, old), "never", "a failed one moved nothing");
+  chain.list = Array.from({ length: 1000 }, () => entry({ memo: null, blockTime: BigInt(Math.floor(now / 1000)) }));
+  assert.equal(await outcome(payment, old), "unknown", "the history read does not reach back far enough");
+  assert.equal(await outcome({ accepted: req, payload: { transaction: "junk" } }, old), "unknown");
 });

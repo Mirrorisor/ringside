@@ -233,7 +233,10 @@ issuer learns the paying wallet and the bundle size, never the tokens.
 
 *Unresolved purchases.* The kit saves each purchase (mode 600 wallet file) before paying. If the payment ends `unconfirmed` or the answer
 is lost, the purchase is retried with the same payment on every `buy`, and its credits arrive once it lands. It is forgotten only when the
-payment is proven failed or dropped. Once a saved purchase has waited 10 minutes, a new purchase from the same issuer goes ahead beside it
+issuer refuses it for good and the buyer's own look at the chain (`paymentOutcome`, for which `rpcPaymentOutcome` is provided) finds
+that it can never land: over 5 minutes old, blockhash expired, and no successful transaction with its nonce in the token account's
+history. Without that check the purchase stays saved. Code that wires `buy_credits` to the wallet must throw `BuyFailedError` (which
+gives the daily limits back) only when the wallet no longer holds the purchase. Once a saved purchase has waited 10 minutes, a new purchase from the same issuer goes ahead beside it
 on a new quote (one carried purchase per issuer; with two unresolved, `buy` pays nothing new). `abandonPurchases({ issuerUrl })` clears
 purchases older than 8 days, when nothing can be collected any more; `force` is for an operator who has checked the payment on chain.
 
