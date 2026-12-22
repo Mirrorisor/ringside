@@ -618,3 +618,37 @@ test("caps scale with the paper balance: $10,000 -> x20, $500 or less -> x1; cap
   assert.equal(Number(rb.room.long.maxSizeUsd), Number(ra.room.long.maxSizeUsd) * 20);
   a.close(); b.close();
 });
+
+// ---- coins with an opening window ----------------------------------------------------------------
+/** What `ringside_launch::Curve::cross_price_q64` gives on devnet for a batch that bought `out`. */
+const crossPrice = (out) => {
+  const vs = 500_000_000n, vt = 1_073_000_000_000_000n, y = vt - out, x = (vs * vt + y - 1n) / y;
+  return (x << 64n) / y;
+};
+
+test("no paper market opens on a coin whose batch has not crossed", async () => {
+  const w = await setup();
+  try {
+    const u = await w.login();
+    w.fake.tokens.get(w.mint).opening = { crossed: false };
+    await w.cache.refresh([w.mint]);
+    const r = await w.order(u, long("100", "150"));
+    assert.equal(r.status, 409); assert.equal(code(r), "opening_window");
+    assert.equal(new PaperStore(w.store).getMarket(w.mint), null);
+    assert.equal((await w.call("GET", `/paper/markets/${w.mint}`, { token: u.token })).status, 200, "the coin is still listed and readable");
+  } finally { w.close(); }
+});
+
+test("a market young since the cross anchors at the batch price, not the launch price", async () => {
+  const w = await setup();
+  try {
+    const u = await w.login();
+    const price = crossPrice(320_000_000_000_000n);
+    Object.assign(w.fake.tokens.get(w.mint), { createdSlot: w.fake.slot - 5_000n, opening: { crossed: true, openedSlot: w.fake.slot - 10n, batchTokensOut: 320_000_000_000_000n }, curveTwapQ64: price * 3n });
+    w.fake.price(w.mint, price); w.fake.tokens.get(w.mint).curveTwapQ64 = price * 3n;
+    await w.cache.refresh([w.mint]);
+    const r = await w.order(u, { ...long("100", "150"), referencePriceQ64: price.toString() });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    assert.equal(BigInt(new PaperStore(w.store).getMarket(w.mint).bandAnchorQ64), price);
+  } finally { w.close(); }
+});
