@@ -739,7 +739,7 @@ pub fn current_mark(market: &ZkMarket, rem: &[AccountInfo], slot: u64, now: i64)
             let ai = rem.first().ok_or(ZkError::BadPriceAccount)?;
             // Pinned to the push-oracle account: anyone can post a verified update to an account of their own,
             // older ones included, which would let a caller pick among recent prices.
-            require_keys_eq!(ai.key(), pyth::feed_account(0, &feed_id), ZkError::BadPriceAccount);
+            require_keys_eq!(ai.key(), pinned_feed_account(&feed_id), ZkError::BadPriceAccount);
             require_keys_eq!(*ai.owner, pyth::RECEIVER, ZkError::BadPriceAccount);
             let u = pyth::read_price(&ai.try_borrow_data()?, &feed_id, now).map_err(|f| match f {
                 pyth::PriceFault::Stale => error!(ZkError::StaleMark),
@@ -775,6 +775,19 @@ pub const PYTH_TARGET_MAX_SECS: i64 = 60;
 /// OC-07: slots after the open window before the authority may refund a pending open whose fill price can no longer be shown on chain
 /// (`resolve_stuck_open`; about one day).
 pub const STUCK_OPEN_SLOTS: u64 = 216_000;
+
+/// `pyth::feed_account(0, &pyth::SOL_USD_FEED_ID)`, worked out ahead of time. Finding a pinned account's address searches for its bump at run
+/// time, about 1,500 compute units a try, and SOL/USD's takes four tries: about 6,000 units on every instruction that reads its price.
+pub const SOL_USD_PINNED_FEED: Pubkey = pubkey!("7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE");
+
+/// The account a Pyth market pins its price to: the push oracle's shard-0 account for `feed_id` (SOL/USD's from the constant above).
+pub fn pinned_feed_account(feed_id: &[u8; 32]) -> Pubkey {
+    if *feed_id == pyth::SOL_USD_FEED_ID {
+        SOL_USD_PINNED_FEED
+    } else {
+        pyth::feed_account(0, feed_id)
+    }
+}
 
 /// A Full-verified Pyth PriceUpdateV2 as stored, with no age or confidence check (`parse_pyth_update`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -980,9 +993,12 @@ pub fn resolve_open_target(m: &ZkMarket, ext: &ZkMarketExt, a: &ZkAccount, rem: 
         PriceSource::Pyth(feed_id) => {
             let ai = rem.first().ok_or(ZkError::BadPriceAccount)?;
             let u = parse_pyth_update(ai, &feed_id)?;
-            let pinned = ai.key() == pyth::feed_account(0, &feed_id);
             let deadline = earliest.saturating_add(m.max_mark_age_slots.saturating_mul(4));
-            pyth_open_target(&u, pinned, request_time(a), slot >= deadline)
+            let (t_req, deadline_passed) = (request_time(a), slot >= deadline);
+            // Whether `ai` is the pinned account matters only for an update not newer than the request once the stale deadline has passed
+            // (see `pyth_open_target`), so the address is only worked out then.
+            let pinned = deadline_passed && u.publish_time <= t_req && ai.key() == pinned_feed_account(&feed_id);
+            pyth_open_target(&u, pinned, t_req, deadline_passed)
         }
         PriceSource::PerpsMarket(_) => err!(ZkError::PriceSourceDisabled),
     }
@@ -1048,7 +1064,7 @@ pub fn no_usable_price(e: &Error, market: &ZkMarket, rem: &[AccountInfo]) -> boo
     }
     let PriceSource::Pyth(feed_id) = market.price_source else { return false };
     (is(ZkError::BadPriceAccount) || is(ZkError::BadMark))
-        && rem.first().is_some_and(|ai| ai.key() == pyth::feed_account(0, &feed_id) && *ai.owner == pyth::RECEIVER)
+        && rem.first().is_some_and(|ai| ai.key() == pinned_feed_account(&feed_id) && *ai.owner == pyth::RECEIVER)
 }
 
 /// OC-04: bounds the move of an authority-posted mark. The first mark (`old_mark == 0`) is free (the caller has
@@ -1930,6 +1946,60 @@ mod tests {
         // The feed never moved: only the pinned account past the stale deadline proves it.
         assert_eq!(target_code(pyth_open_target(&upd(1_000, 999, 1), true, t, false)), Err(zk_err(ZkError::PriceNotNewer)));
         assert_eq!(target_code(pyth_open_target(&upd(1_000, 999, 1), true, t, true)), Ok(OpenTarget::Refund));
+    }
+
+    #[test]
+    fn sol_usd_pinned_feed_is_the_push_oracle_account() {
+        assert_eq!(SOL_USD_PINNED_FEED, pyth::feed_account(0, &pyth::SOL_USD_FEED_ID));
+        assert_eq!(pinned_feed_account(&pyth::SOL_USD_FEED_ID), SOL_USD_PINNED_FEED);
+        assert_eq!(pinned_feed_account(&FEED), pyth::feed_account(0, &FEED), "other feeds are derived");
+        // current_mark on a SOL/USD market takes that account and no other.
+        let mut m = market(PriceSource::Pyth(pyth::SOL_USD_FEED_ID));
+        m.max_mark_age_slots = 150;
+        let good = pyth_update(pyth::SOL_USD_FEED_ID, 100_000_000, -8, PUBLISHED, 2000);
+        let ok = with_pyth(SOL_USD_PINNED_FEED, pyth::RECEIVER, good.clone(), |rem| current_mark(&m, rem, 2010, PUBLISHED + 10));
+        assert_eq!(ok.unwrap().publish_ts, Some(PUBLISHED));
+        for key in [pyth::feed_account(1, &pyth::SOL_USD_FEED_ID), Pubkey::new_unique()] {
+            match with_pyth(key, pyth::RECEIVER, good.clone(), |rem| current_mark(&m, rem, 2010, PUBLISHED + 10)) {
+                Err(Error::AnchorError(a)) => assert_eq!(a.error_code_number, ERROR_CODE_OFFSET + ZkError::BadPriceAccount as u32),
+                other => panic!("expected BadPriceAccount, got {other:?}"),
+            }
+        }
+    }
+
+    /// The dead-source refund still needs the pinned account once the address is only worked out on that path.
+    #[test]
+    fn resolve_open_target_refunds_a_dead_source_only_from_the_pinned_account() {
+        for feed in [pyth::SOL_USD_FEED_ID, FEED] {
+            let mut m = market(PriceSource::Pyth(feed));
+            m.max_mark_age_slots = 150;
+            m.fill_delay_slots = 10;
+            m.open_window_slots = 300;
+            let mut a = ZkAccount::try_deserialize(&mut &{
+                let mut d = ZkAccount::DISCRIMINATOR.to_vec();
+                d.extend(vec![0u8; ZkAccount::INIT_SPACE]);
+                d
+            }[..])
+            .unwrap_or_else(|_| panic!("zeroed account"));
+            a.request_slot = 100;
+            a.closed_ts = PUBLISHED;
+            let deadline = 100 + 10 + 4 * 150;
+            // Published at the request's own second: not newer than the request.
+            let stale = pyth_update(feed, 100_000_000, -8, PUBLISHED, 90);
+            let at = |key: Pubkey, slot: u64| target_code(with_pyth(key, pyth::RECEIVER, stale.clone(), |rem| resolve_open_target(&m, &ext(), &a, rem, slot)));
+            let pinned = pinned_feed_account(&feed);
+            assert_eq!(at(pinned, deadline), Ok(OpenTarget::Refund), "pinned, past the deadline");
+            assert_eq!(at(pinned, deadline - 1), Err(zk_err(ZkError::PriceNotNewer)), "pinned, before the deadline");
+            assert_eq!(at(Pubkey::new_unique(), deadline), Err(zk_err(ZkError::PriceNotNewer)), "another account never proves it");
+            assert_eq!(at(pyth::feed_account(1, &feed), deadline + 1_000), Err(zk_err(ZkError::PriceNotNewer)), "nor another shard");
+            // The next update after the request fills from any account, before or after the deadline.
+            let mut next = pyth_update(feed, 100_000_000, -8, PUBLISHED + 1, 90);
+            next[101..109].copy_from_slice(&PUBLISHED.to_le_bytes());
+            for (key, slot) in [(Pubkey::new_unique(), 110), (pinned, deadline + 5)] {
+                let r = target_code(with_pyth(key, pyth::RECEIVER, next.clone(), |rem| resolve_open_target(&m, &ext(), &a, rem, slot)));
+                assert_eq!(r, Ok(OpenTarget::Price(1u128 << 64, PUBLISHED + 1)));
+            }
+        }
     }
 
     #[test]
