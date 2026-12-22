@@ -124,6 +124,27 @@ test("reveal with a matching opening is accepted and listed", async () => {
   } finally { s.close(); }
 });
 
+test("an outdated position shows no PnL it will never be paid; a finished one keeps what it was paid", async () => {
+  const s = await setup();
+  try {
+    const u = await s.login();
+    const account = await s.putAccount(u);
+    assert.equal((await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(account, u) })).status, 200);
+    let t = 0;
+    const row = async (status) => {
+      Object.assign(s.chain.get(account), { status, outdated: true, closeMarkQ64: 110n * Q });
+      s.setNow(Date.UTC(2026, 11, 20) + (t += 60_000)); // past the view cache
+      return (await s.call("GET", "/zk/public")).json.positions[0];
+    };
+    for (const status of ["pendingOpen", "open", "pendingClose", "closed", "forfeited"]) {
+      const p = await row(status);
+      assert.deepEqual([p.status, p.livePnl, p.closedPnl], [status, undefined, undefined], status);
+    }
+    const done = await row("done"); // the owner's setting decides, as before
+    assert.deepEqual([done.status, done.pnlHidden], ["done", true]);
+  } finally { s.close(); }
+});
+
 test("a short position's live PnL has the opposite sign", async () => {
   const s = await setup();
   try {
@@ -505,6 +526,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { zkChainReader } from "../dist/social/zkchain.js";
+import { proofOfIdl } from "../dist/zk/proofid.js";
 const require = createRequire(import.meta.url);
 const anchorPkg = require("@coral-xyz/anchor");
 
@@ -542,6 +564,10 @@ test("zkChainReader decodes a ZkAccount and its market, and refuses accounts the
   assert.equal(v.entryQ64, 100n * Q);
   assert.equal(v.markQ64, 105n * Q);
   assert.equal(Buffer.from(v.commitment).toString("hex"), be32(cm).reduce((s, b) => s + b.toString(16).padStart(2, "0"), ""));
+  assert.equal(v.outdated, true, "an account with no proof version is not one the program's proofs open");
+  const proof = proofOfIdl(idl);
+  data.set(acctKey.toBase58(), { owner: programId, data: await coder.encode("ZkAccount", { ...acct, proof_version: proof.version, keys_fingerprint: [...Buffer.from(proof.fingerprint, "hex")] }) });
+  assert.equal((await read(acctKey.toBase58())).outdated, false);
   assert.equal(await read(foreignKey.toBase58()), null, "owned by another program");
   assert.equal(await read(Keypair.generate().publicKey.toBase58()), null, "missing");
 });

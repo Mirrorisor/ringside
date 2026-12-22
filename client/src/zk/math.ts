@@ -85,6 +85,7 @@ const below = (x: bigint, bits: number): boolean => x >= 0n && x < 1n << BigInt(
  * x both range edges (mark). False, never a throw, outside the domain.
  */
 export function openOk(p: OpenCheck): boolean {
+  if ([p.side, p.maintBps].some((x) => typeof x !== "bigint" && !Number.isInteger(x))) return false;
   const side = BigInt(p.side), maintBps = BigInt(p.maintBps);
   if (side !== 0n && side !== 1n) return false;
   if (typeof p.maxLev !== "bigint" && !Number.isInteger(p.maxLev)) return false;

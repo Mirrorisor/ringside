@@ -72,14 +72,18 @@ cannot make proofs for those positions.
 
 The program writes the memo in the same instruction as the commitment and never changes it, so a bad memo can only come
 from the client that sent it. Before a wallet is asked to sign, `newOpening` seals the memo, reads it back and builds the
-commitment from what it read; it throws on any mismatch. A client that opens positions should use it.
+commitment from what it read. It throws if the memo does not read back as written, or if the master secret and memo key
+come from two different `deriveKeys` results. It cannot see keys mixed after being copied or loaded from elsewhere, a
+memo changed after it returns, or an account address that does not belong to the program and market. A client that opens
+positions should use it.
 
 - The memo does not decrypt but its nonce is intact: `recoverOpening` (`client/src/zk/opening.ts`, a library function;
   the page has no button for it) rebuilds `posSecret` and `salt` from the sign-in and tries a list of sides and sizes
   against the commitment. The page's sizes are the collateral times a leverage in tenths, capped at the market's maximum
   notional. A size chosen off that grid needs that client's own list; searching all sizes is not practical.
-- The nonce bytes are wrong too: the salt cannot be rebuilt. The owner can close the position but cannot settle it, and
-  the escrow is swept to the LP after the settle window.
+- The nonce bytes are wrong too: the salt cannot be rebuilt. The owner can close the position (the page offers this for
+  an open position of the wallet whose memo it cannot open) but cannot settle it, and the escrow is swept to the LP
+  after the settle window.
 
 ### The client's open check and the circuit's domain (CIR-3)
 
@@ -194,7 +198,9 @@ Whenever keys change (a circuit change, new development keys or the ceremony's),
 `node scripts/new-proof-version.mjs "<what changed>"` before `node scripts/export-vk.mjs`. When the public-input encoding
 changes under the same keys, add `--same-keys`; without it, keys that already have a version are refused. Number keys on
 `main` only. After the program is upgraded, positions whose version or fingerprint differs cannot be refreshed or settled: `refund_outdated` returns their collateral,
-with no profit or loss. Drain before upgrading.
+with no profit or loss (a profit fixed but not settled is not paid). The open fee comes back only for a request that was
+never filled, and a forfeited position loses its recorded late-claim penalty. Drain before upgrading. The page and keeper
+compare each position with the constants in the IDL, so regenerate and commit it with every new version.
 
 ## Regenerating keys and fixtures
 

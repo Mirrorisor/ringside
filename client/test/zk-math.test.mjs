@@ -175,3 +175,10 @@ test("openOk agrees with zk/spec/math.mjs on both sides of every domain limit", 
     assert.equal(portOpenOk(x), want, `client ${show}`);
   }
 });
+
+test("openOk answers false, never throws, for a side or margin that is not a whole number", () => {
+  const Q = 1n << 64n;
+  const p = { side: 0, N: 1000n, C: 1000n, bandLo: Q, bandHi: Q, lo: Q, hi: Q, Fmax: 0n, maintBps: 1000, maxLev: 5, maxNotional: 1_000_000n };
+  assert.equal(portOpenOk(p), true);
+  for (const o of [{ side: 0.5 }, { maintBps: 2.5 }, { side: NaN }, { maintBps: NaN }]) assert.equal(portOpenOk({ ...p, ...o }), false, String(Object.keys(o)));
+});

@@ -8,6 +8,7 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import { anchor, type Idl } from "../perps/anchor.js";
 import { withProgramAddress } from "../programids.js";
 import type { FetchZkAccount, FetchZkMarket, ZkStatus } from "./zk.js";
+import { proofOfIdl, proofOutdated } from "../zk/proofid.js";
 
 export interface ZkChainOptions { rpcUrl: string; programId: string; idl: Idl | object; connection?: Connection }
 
@@ -40,6 +41,7 @@ export function zkChainReader(o: ZkChainOptions): FetchZkAccount {
       owner: (field(a, "owner") as PublicKey).toBase58(), market: market.toBase58(),
       commitment: Uint8Array.from(field(a, "commitment") as number[]),
       entryQ64: big(field(a, "entryQ64")), collateral: big(field(a, "collateral")), tierIndex: field(a, "tierIndex") as number,
+      outdated: proofOutdated({ proofVersion: a.proof_version ?? a.proofVersion, keysFingerprint: a.keys_fingerprint ?? a.keysFingerprint } as never, proofOfIdl(o.idl)),
       status: lowerFirst(Object.keys(field(a, "status") as object)[0]) as ZkStatus, closeMarkQ64: big(field(a, "closeMarkQ64")), markQ64: big(field(m, "markQ64")),
     };
   };
