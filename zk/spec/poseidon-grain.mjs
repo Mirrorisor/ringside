@@ -47,7 +47,9 @@ function takeInt(gen, n) {
 /**
  * Round constants (rejection-sampled below p) and a Cauchy MDS matrix, in the reference order.
  * The reference script also loops while its three MDS security algorithms reject a matrix; this port
- * takes the first matrix and test/poseidon.test.mjs checks the published sets and our own (see mdsChecks).
+ * takes the first matrix, and those algorithms are not ported or tested here (see zk/README.md).
+ * test/poseidon.test.mjs checks the published constants and test vectors, that each matrix is invertible, and that
+ * the recorded result of minpolyCondition below (a sufficient condition only) is reproduced.
  */
 export function grainParams({ p, t, RF, RP }) {
   const n = p.toString(2).length;

@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -17,4 +16,3 @@ export function run(bin, args, opts = {}) {
   return execFileSync(bin, args, { stdio: ['ignore', 'inherit', 'inherit'], cwd: zkRoot, ...opts });
 }
 export const rd = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
-export const tmpEntropy = () => os.hostname() + Date.now() + Math.random();
