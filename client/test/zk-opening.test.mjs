@@ -7,9 +7,11 @@ import { Keypair, PublicKey } from "@solana/web3.js";
 import * as snarkjs from "snarkjs";
 import * as client from "../dist/zk/index.js";
 import {
-  FIELD_P, deriveKeys, positionSecret, commitSalt, positionOpening, newOpening, recoverOpening, commitment, sealMemo, openMemo,
+  FIELD_P, deriveKeys, positionSecret, commitSalt, positionOpening, newOpening, recoverOpening, commitment, openMemo,
   openWitness, refreshWitness, settleWitness, prove, terminateProver, rangeAround, payout,
 } from "../dist/zk/index.js";
+import { sealMemo } from "../dist/zk/memo.js";
+import * as zkIndex from "../dist/zk/index.js";
 import { exitsBackupKey } from "../dist/zk/keys.js";
 import { poseidonBls12381 } from "../dist/zk/poseidon-ref.js";
 
@@ -187,4 +189,16 @@ test("open, refresh and settle of a new opening verify against the committed vke
   const M = (E * 11n) / 10n;
   const P = payout({ side: plain.side, N: plain.N, C, E, M, Iclose: 0n, Isnap: 0n, maxPayoutMult: 10n });
   await check("settle", await settleWitness({ ...base, ...again, seq: 2n, E, M, Isnap: 0n, Iclose: 0n, P, maxPayoutMult: 10n, dest }));
+});
+
+test("key sets of two sign-ins do not mix, and sets put together elsewhere still work", async () => {
+  const a = await deriveKeys(new Uint8Array(64).fill(21)), b = await deriveKeys(new Uint8Array(64).fill(22));
+  const account = Keypair.generate().publicKey, plain = { side: 0, N: 100_000_000n, tierIndex: 0, widthBps: 1500 };
+  for (const mixed of [{ masterSecret: a.masterSecret, memoKey: b.memoKey }, { masterSecret: b.masterSecret, memoKey: a.memoKey }]) {
+    await assert.rejects(newOpening(mixed, account, plain), /two different sign-ins/);
+  }
+  await newOpening(a, account, plain);
+  await newOpening({ masterSecret: a.masterSecret, memoKey: a.memoKey }, account, plain);
+  await newOpening({ masterSecret: a.masterSecret, memoKey: Uint8Array.from(b.memoKey) }, account, plain); // a copy carries no tag: keyring sets
+  assert.equal("sealMemo" in zkIndex, false, "a new position's memo is sealed by newOpening");
 });

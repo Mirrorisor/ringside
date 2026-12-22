@@ -5,7 +5,7 @@ export { signInMessage, signInMessageV1, signInMessageV2, RINGSIDE_DOMAIN, deriv
 export { commitSalt, positionOpening, newOpening, recoverOpening } from "./opening.js";
 export type { OpeningKeys } from "./opening.js";
 export { commitment } from "./commit.js";
-export { sealMemo, openMemo, MEMO_LEN } from "./memo.js";
+export { openMemo, MEMO_LEN } from "./memo.js";
 export { viewKeyMessage, verifyViewKey, viewKeyFingerprint } from "./viewkeymsg.js";
 export { sealShare, openShare, viewPublicKey, SHARE_BOX_LEN, VIEW_KEY_LEN } from "./share.js";
 export type { MemoPlain } from "./memo.js";

@@ -8,7 +8,7 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { commitment } from "./commit.js";
 import { bytesToBigBE } from "./field.js";
-import { positionSecret } from "./keys.js";
+import { positionSecret, sameKeySet } from "./keys.js";
 import { MEMO_LEN, MEMO_NONCE_LEN, openMemo, sealMemo, type MemoPlain } from "./memo.js";
 
 const SALT_LABEL = new TextEncoder().encode("ringside-zk-salt v1");
@@ -36,11 +36,12 @@ export async function positionOpening(keys: OpeningKeys, account: PublicKey, mem
 /**
  * Everything a new position needs: the memo to store, the opening and the commitment. The memo is sealed first and then
  * reopened, and this throws unless it reads back as `plain`, so a bad memo stops the open before anything is proved or
- * signed. `seal` is for tests.
+ * signed. Keys of two different `deriveKeys` results are refused too. `seal` is for tests.
  */
 export async function newOpening(
   keys: OpeningKeys, account: PublicKey, plain: MemoPlain, { seal = sealMemo }: { seal?: typeof sealMemo } = {},
 ): Promise<{ memo: Uint8Array; posSecret: bigint; salt: bigint; commitment: bigint }> {
+  if (!sameKeySet(keys.masterSecret, keys.memoKey)) throw new Error("The keys come from two different sign-ins. Nothing was sent; sign in again.");
   const memo = seal(keys.memoKey, account, plain);
   const back = openMemo(keys.memoKey, account, memo);
   if (!back || back.side !== plain.side || back.N !== plain.N || back.tierIndex !== plain.tierIndex || back.widthBps !== plain.widthBps) {

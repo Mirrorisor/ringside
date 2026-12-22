@@ -55,13 +55,17 @@ export const masterSeed = (signature: Uint8Array): bigint => bytesToBigBE(tagged
 
 /** Never log or transmit the result. */
 /** `viewSecret` is the X25519 secret of the wallet's view key (see share.ts): positions shared with this wallet are sealed to its public half. */
+/** The master secret each derived memo key belongs to, so that halves of two sign-ins are not put together. A copy of a key carries no tag. */
+const derivedWith = new WeakMap<Uint8Array, bigint>();
+/** False only for a memo key `deriveKeys` made together with another master secret. */
+export const sameKeySet = (masterSecret: bigint, memoKey: Uint8Array): boolean => (derivedWith.get(memoKey) ?? masterSecret) === masterSecret;
+
 export async function deriveKeys(signature: Uint8Array): Promise<{ masterSecret: bigint; memoKey: Uint8Array; viewSecret: Uint8Array }> {
   const seed = sha256(signature);
-  return {
-    masterSecret: masterSeed(signature) % FIELD_P,
-    memoKey: tagged("ringside-zk-memo", seed),
-    viewSecret: tagged("ringside-zk-view", seed),
-  };
+  const masterSecret = masterSeed(signature) % FIELD_P;
+  const memoKey = tagged("ringside-zk-memo", seed);
+  derivedWith.set(memoKey, masterSecret);
+  return { masterSecret, memoKey, viewSecret: tagged("ringside-zk-view", seed) };
 }
 
 /** Same encoding as zk/spec/encode.mjs: big-endian 128-bit halves (hi = first 16 bytes). */

@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import {
-  signInMessage, signInMessageV1, signInMessageV2, RINGSIDE_DOMAIN, deriveKeys, positionSecret, commitment, splitKey, sealMemo, openMemo, FIELD_P,
+  signInMessage, signInMessageV1, signInMessageV2, RINGSIDE_DOMAIN, deriveKeys, positionSecret, commitment, splitKey, openMemo, FIELD_P,
 } from "../dist/zk/index.js";
+import { sealMemo } from "../dist/zk/memo.js";
 import { splitKey as refSplit } from "../../zk/spec/encode.mjs";
 import { poseidon as poseidonRef } from "../../zk/spec/poseidon.mjs";
 import { poseidon } from "../dist/zk/field.js";
