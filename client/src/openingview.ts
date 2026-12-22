@@ -4,8 +4,8 @@
  * tests share it.
  */
 import {
-  ONE_TOKEN, OPENING_CROSSED, OPENING_LIMIT_STEPS, OPENING_NO_LIMIT_STEP, PRICE_UNITS, OPENING_WINDOW, claimAmountsAt, openingLimitBps, previewDeposit,
-  stepTotals, worstLamportsPerMillion, type DepositPreview, type Reserves,
+  MAX_DEV_BUY_TOKENS, ONE_TOKEN, OPENING_CROSSED, OPENING_LIMIT_STEPS, OPENING_NO_LIMIT_STEP, PRICE_UNITS, OPENING_WINDOW, claimAmounts, claimAmountsAt,
+  openingCapTokens, openingLimitBps, previewDeposit, stepTotals, worstLamportsPerMillion, type DepositPreview, type Reserves,
 } from "./openingquote.js";
 
 /** Roughly 400 ms a slot; countdowns are estimates. */
@@ -27,15 +27,21 @@ export const launchWindow = (network: string, picked: number): { windowSlots: nu
 /** Smallest deposit the program takes (`MIN_OPENING_DEPOSIT_LAMPORTS`), mainnet and devnet builds. */
 export const MIN_DEPOSIT_LAMPORTS = { mainnet: 10_000_000n, devnet: 1_000_000n } as const;
 
+/** Virtual token reserves of a fresh curve (the same in every build). */
+const LAUNCH_VIRTUAL_TOKENS = 1_073_000_000n * ONE_TOKEN;
+/** Whether a batch at the page's cap can average above the step's limit, so that the limit can matter. */
+const reachable = (step: number) => openingLimitBps(step) * (LAUNCH_VIRTUAL_TOKENS - openingCapTokens(LAUNCH_CAP_BPS)) < LAUNCH_VIRTUAL_TOKENS * 10_000n;
+
 /**
- * The limit prices the deposit form offers, highest first: "No limit" (the top step, which no batch
- * reaches), then every step down to 1.015x the launch price. A limit is the highest batch average price the
+ * The limit prices the deposit form offers, highest first: "No limit" (the top step), then every step
+ * down to 1.015x the launch price that a batch can reach. A limit is the highest batch average price the
  * deposit pays; if the batch would pass it, the deposit fills only in part or not at all, and the rest
- * comes back as SOL.
+ * comes back as SOL. The program also takes higher steps: no batch reaches them, so they would pay the
+ * same as no limit and still fill after it.
  */
 export const LIMIT_OPTIONS: readonly { step: number; label: string }[] = [
   { step: OPENING_NO_LIMIT_STEP, label: "No limit" },
-  ...Array.from({ length: OPENING_NO_LIMIT_STEP }, (_, i) => OPENING_NO_LIMIT_STEP - 1 - i).map((step) => ({
+  ...Array.from({ length: OPENING_NO_LIMIT_STEP }, (_, i) => OPENING_NO_LIMIT_STEP - 1 - i).filter(reachable).map((step) => ({
     step,
     label: `Up to ${limitText(step)} the launch price`,
   })),
@@ -57,6 +63,8 @@ export interface OpeningCurve extends Reserves {
   batchSpentLamports: bigint;
   /** SOL per limit step (index = step); missing or all zeros on a curve from before limit prices. */
   batchStepLamports?: readonly bigint[];
+  /** The creator's dev buy still to be claimed (0 once it is). */
+  devDepositLamports?: bigint;
 }
 
 /** The wallet's deposit account; a claimed deposit's account is closed, so `null` after a claim. */
@@ -96,6 +104,8 @@ export type OpeningPanel =
       tokensOut: bigint;
       /** The wallet's unclaimed share, or null when it has none (never deposited, or already claimed). */
       mine: { deposit: bigint; tokens: bigint; refund: bigint } | null;
+      /** The creator's unclaimed dev share, when this is the creator's wallet. */
+      dev: { deposit: bigint; tokens: bigint; refund: bigint } | null;
     };
 
 const ceilDiv = (a: bigint, b: bigint) => (a + b - 1n) / b;
@@ -112,7 +122,7 @@ const validStep = (s: number | undefined) => (s !== undefined && Number.isIntege
  * The panel for `c` at `slot`. `typed` is the deposit being typed in, in lamports (0 for none), and
  * `pickedStep` the limit step picked in the form (no limit by default).
  */
-export function openingPanel(c: OpeningCurve, slot: bigint, mine: MyDeposit | null, typed: bigint, pickedStep: number = OPENING_NO_LIMIT_STEP): OpeningPanel {
+export function openingPanel(c: OpeningCurve, slot: bigint, mine: MyDeposit | null, typed: bigint, pickedStep: number = OPENING_NO_LIMIT_STEP, creator = false): OpeningPanel {
   const deposited = mine && !mine.claimed ? mine.lamports : 0n;
   const myStep = validStep(mine?.limitStep);
   if (c.openingStatus === OPENING_CROSSED) {
@@ -121,7 +131,13 @@ export function openingPanel(c: OpeningCurve, slot: bigint, mine: MyDeposit | nu
     const share = deposited > 0n && c.batchGrossLamports > 0n && deposited <= totals[myStep]
       ? { deposit: deposited, ...claimAmountsAt(deposited, myStep, totals, c.batchSpentLamports, out) }
       : null;
-    return { phase: "crossed", tokensOut: out, lamportsPerMillion: out === 0n ? 0n : ceilDiv(c.batchSpentLamports * PRICE_UNITS, out), mine: share };
+    const devDeposit = creator ? c.devDepositLamports ?? 0n : 0n;
+    let dev = null;
+    if (devDeposit > 0n && c.batchGrossLamports > 0n) {
+      const got = claimAmounts(devDeposit, c.batchGrossLamports, c.batchSpentLamports, out);
+      dev = { deposit: devDeposit, tokens: got.tokens < MAX_DEV_BUY_TOKENS ? got.tokens : MAX_DEV_BUY_TOKENS, refund: got.refund };
+    }
+    return { phase: "crossed", tokensOut: out, lamportsPerMillion: out === 0n ? 0n : ceilDiv(c.batchSpentLamports * PRICE_UNITS, out), mine: share, dev };
   }
   if (c.openingStatus !== OPENING_WINDOW) return { phase: "none" };
   if (slot >= c.windowEndSlot) return { phase: "due", total: c.batchGrossLamports, depositors: c.batchDepositors, mine: deposited };

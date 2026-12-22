@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   CURVE_SUPPLY, ONE_TOKEN, OPENING_CROSSED, OPENING_LIMIT_STEPS, OPENING_NONE, OPENING_NO_LIMIT_STEP, OPENING_WINDOW, claimAmounts, claimAmountsAt, crossMarginal,
-  openingCapTokens, quoteCross, quoteCrossSteps, stepTotals,
+  openingCapTokens, openingLimitBps, quoteCross, quoteCrossSteps, stepTotals,
 } from "../dist/openingquote.js";
 import { readFileSync } from "node:fs";
 import { DEFAULT_WINDOW_SLOTS, LAUNCH_CAP_BPS, LIMIT_OPTIONS, WINDOW_OPTIONS, countdown, launchWindow, limitText, multipleText, openingPanel, openingWindows, priceText, solText, tokenText } from "../dist/openingview.js";
@@ -91,7 +91,6 @@ test("numbers read like the rest of the page", () => {
 });
 
 test("the limit choices run from no limit down to 1.015x, and a deposited wallet keeps its own", () => {
-  assert.equal(LIMIT_OPTIONS.length, OPENING_LIMIT_STEPS);
   assert.deepEqual(LIMIT_OPTIONS[0], { step: OPENING_NO_LIMIT_STEP, label: "No limit" });
   assert.deepEqual(LIMIT_OPTIONS.at(-1), { step: 0, label: "Up to 1.015x the launch price" });
   assert.equal(limitText(3), "1.06x");
@@ -153,5 +152,37 @@ test("the page wires the network gate into the form, the card and the list", () 
   assert.match(main, /launchWindow\(NETWORK, /);
   assert.match(main, /\[data-opening\]/);
   assert.match(main, /const inWindow = \(c: any\) => OPENING && /);
-  assert.match(main, /OPENING && c && !c\.migrated \? openingPanel\(/);
+  assert.match(main, /openingPanel\(/);
+});
+
+test("no limit choice is offered that no batch at the page's cap can reach", () => {
+  // The most a batch can average: a buy of the whole cap, fees apart.
+  const c = curve();
+  const cap = openingCapTokens(LAUNCH_CAP_BPS);
+  const reachable = (step) => openingLimitBps(step) * (c.virtualTokens - cap) < c.virtualTokens * 10_000n;
+  const expected = [...Array(OPENING_NO_LIMIT_STEP).keys()].filter(reachable).reverse();
+  assert.deepEqual(LIMIT_OPTIONS.slice(1).map((o) => o.step), expected);
+  assert.equal(LIMIT_OPTIONS[1].label, "Up to 1.42x the launch price");
+  const html = read("app/index.html");
+  assert.match(html, /id="oLimit"[\s\S]*No limit[^<]*fills first[\s\S]*id="oMarket"/);
+});
+
+test("the creator sees the dev share to claim after the cross, until it is claimed", () => {
+  const gross = 20n * SOL;
+  const { out, fees } = quoteCross(curve(), gross, curve().batchCapTokens);
+  const c = curve({ openingStatus: OPENING_CROSSED, batchGrossLamports: gross, batchTokensOut: out, batchSpentLamports: fees.grossIn, devDepositLamports: SOL });
+  const p = openingPanel(c, 2_000n, null, 0n, undefined, true);
+  assert.deepEqual(p.dev, { deposit: SOL, ...claimAmounts(SOL, gross, fees.grossIn, out) });
+  assert.equal(openingPanel(c, 2_000n, null, 0n).dev, null, "nobody else's to claim from this page");
+  assert.equal(openingPanel({ ...c, devDepositLamports: 0n }, 2_000n, null, 0n, undefined, true).dev, null);
+});
+
+test("the page claims both ways, after graduation too, and recreates a closed token account first", () => {
+  const main = read("app/main.ts");
+  assert.match(main, /OPENING && c \? openingPanel\(/, "a graduated coin keeps its card");
+  assert.match(main, /\.claimOpen\(\)[\s\S]{0,800}\.preInstructions\(\[createAssociatedTokenAccountIdempotentInstruction\(/);
+  assert.match(main, /\.claimOpenDev\(\)/);
+  assert.match(main, /\$\("oClaimDev"\)\.addEventListener\("click", claimOpenDev\)/);
+  assert.match(main, /devDepositLamports: bn\(c\.devDepositLamports\)/);
+  assert.match(read("app/index.html"), /id="oClaimDev"[\s\S]*id="oMarket"/);
 });

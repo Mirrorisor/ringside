@@ -379,6 +379,7 @@ function openingCurve(c: any): OpeningCurve {
     batchGrossLamports: bn(c.batchGrossLamports), batchDepositors: bn(c.batchDepositors), batchTokensOut: bn(c.batchTokensOut),
     batchSpentLamports: bn(c.batchSpentLamports),
     batchStepLamports: Array.isArray(c.batchStepLamports) ? c.batchStepLamports.map(bn) : undefined,
+    devDepositLamports: bn(c.devDepositLamports),
   };
 }
 const inWindow = (c: any) => OPENING && Number(c?.openingStatus ?? 0) === OPENING_WINDOW;
@@ -587,11 +588,13 @@ function render() {
 /** The opening batch card: deposits and a countdown during the window, then the cross, then this wallet's claim. */
 function renderOpening() {
   const c = st.curve;
-  const p: OpeningPanel = OPENING && c && !c.migrated ? openingPanel(openingCurve(c), st.slot, st.myDeposit, typedLamports(), pickedLimitStep()) : { phase: "none" };
+  const creatorWallet = !!c && !!wallet.publicKey && c.creator.equals(wallet.publicKey);
+  // Shown after graduation too: a deposit or the creator's share can still be waiting to be claimed.
+  const p: OpeningPanel = OPENING && c ? openingPanel(openingCurve(c), st.slot, st.myDeposit, typedLamports(), pickedLimitStep(), creatorWallet) : { phase: "none" };
   // A launch with a window opens its perp market only after the cross (the perps program refuses it before).
-  const needsMarket = OPENING && PERPS && !!c && !st.market && Number(c.openingStatus ?? 0) === OPENING_CROSSED;
+  const needsMarket = OPENING && PERPS && !!c && !c.migrated && !st.market && Number(c.openingStatus ?? 0) === OPENING_CROSSED;
   const card = $("openCard") as HTMLElement;
-  card.hidden = p.phase === "none" || (p.phase === "crossed" && !p.mine && !needsMarket);
+  card.hidden = p.phase === "none" || (p.phase === "crossed" && !p.mine && !p.dev && !needsMarket);
   for (const id of ["buy", "sell"]) {
     const b = $(id) as HTMLButtonElement;
     b.disabled = p.phase === "window";
@@ -600,12 +603,12 @@ function renderOpening() {
   if (card.hidden) return;
   const row = (k: string, v: string) => `<div><span>${esc(k)}</span><span>${esc(v)}</span></div>`;
   // The program refuses deposits from the creator's wallet (the dev buy is its deposit), so don't offer the box.
-  const creatorWallet = !!c && !!wallet.publicKey && c.creator.equals(wallet.publicKey);
   ($("oDepositBox") as HTMLElement).hidden = p.phase !== "window" || creatorWallet;
   ($("oCross") as HTMLButtonElement).hidden = p.phase !== "due";
   ($("oClaim") as HTMLButtonElement).hidden = !(p.phase === "crossed" && p.mine);
+  ($("oClaimDev") as HTMLButtonElement).hidden = !(p.phase === "crossed" && p.dev);
   ($("oMarket") as HTMLButtonElement).hidden = !(p.phase === "crossed" && needsMarket);
-  for (const id of ["oDeposit", "oCross", "oClaim", "oMarket"]) ($(id) as HTMLButtonElement).disabled = st.busy;
+  for (const id of ["oDeposit", "oCross", "oClaim", "oClaimDev", "oMarket"]) ($(id) as HTMLButtonElement).disabled = st.busy;
   if (p.phase === "window") {
     const vsLaunch = (x: bigint) => `${priceText(x)} (${multipleText(x, p.launchLamportsPerMillion)} the launch price)`;
     $("oHead").textContent = `Opening batch · closes in about ${p.countdown}`;
@@ -619,6 +622,8 @@ function renderOpening() {
     const sel = $("oLimit") as HTMLSelectElement;
     sel.disabled = p.limitLocked;
     sel.title = p.limitLocked ? "Your later deposits keep the limit of your first" : "";
+    // A deposit made outside this page can sit on a step the form doesn't offer.
+    if (!sel.querySelector(`option[value="${p.limitStep}"]`)) sel.add(new Option(`Up to ${limitText(p.limitStep)} the launch price`, String(p.limitStep)));
     if (sel.value !== String(p.limitStep)) sel.value = String(p.limitStep);
     const v = p.preview;
     setHtml($("oPreview"), v ? [
@@ -635,10 +640,11 @@ function renderOpening() {
     ].join(""));
   } else if (p.phase === "crossed") {
     $("oHead").textContent = "Opening batch · crossed";
-    $("oNote").textContent = p.mine ? "Your share is ready. The keeper pays claims too, so it may arrive by itself." : "";
+    $("oNote").textContent = p.mine || p.dev ? "Your share is ready. The keeper pays claims too, so it may arrive by itself." : "";
     setHtml($("oRows"), [
       row("Batch average price", p.lamportsPerMillion > 0n ? priceText(p.lamportsPerMillion) : "–"),
       ...(p.mine ? [row("Your tokens", `${tokenText(p.mine.tokens)} ${c.symbol}`), row("Your refund", solText(p.mine.refund))] : []),
+      ...(p.dev ? [row("Creator's share, locked 7 days from the claim", `${tokenText(p.dev.tokens)} ${c.symbol}`), row("Creator's refund", solText(p.dev.refund))] : []),
     ].join(""));
   }
 }
@@ -1020,8 +1026,27 @@ async function claimOpen() {
         buyerTokenAccount: getAssociatedTokenAddressSync(mint, wallet.publicKey),
         feeRecipient: st.global.feeRecipient, insuranceRecipient: st.global.insuranceRecipient, tokenProgram: TOKEN_PROGRAM_ID,
       })
+      // The claim pays into the wallet's token account, which may have been closed since the deposit.
+      .preInstructions([createAssociatedTokenAccountIdempotentInstruction(wallet.publicKey, getAssociatedTokenAddressSync(mint, wallet.publicKey), wallet.publicKey, mint)])
       .rpc();
     log("Claimed your opening batch tokens and refund", sig);
+  });
+}
+
+/** Moves the creator's batch share into the dev lock and refunds the unspent part of the dev buy. */
+async function claimOpenDev() {
+  const mint = st.selected;
+  if (!mint) return;
+  await guarded("Claim", async () => {
+    const curve = pda([enc("curve"), mint.toBuffer()], launch.programId);
+    const sig = await launch.methods.claimOpenDev()
+      .accountsPartial({
+        caller: wallet.publicKey, global: GLOBAL, curve, creator: wallet.publicKey,
+        curveTokenVault: getAssociatedTokenAddressSync(mint, curve, true), devLockVault: pda([enc("dev_lock"), mint.toBuffer()], launch.programId),
+        feeRecipient: st.global.feeRecipient, insuranceRecipient: st.global.insuranceRecipient, tokenProgram: TOKEN_PROGRAM_ID,
+      })
+      .rpc();
+    log("Claimed the creator's opening batch share into the dev lock", sig);
   });
 }
 
@@ -1150,6 +1175,7 @@ setHtml($("oLimit"), LIMIT_OPTIONS.map((o) => `<option value="${o.step}">${esc(o
 $("oLimit").addEventListener("change", renderOpening);
 $("oCross").addEventListener("click", crossOpen);
 $("oClaim").addEventListener("click", claimOpen);
+$("oClaimDev").addEventListener("click", claimOpenDev);
 $("oMarket").addEventListener("click", openMarket);
 $("oIn").addEventListener("input", () => render());
 if (PERPS) $("open").addEventListener("click", openPosition);
