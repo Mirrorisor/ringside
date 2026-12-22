@@ -4,7 +4,7 @@ import { PublicKey } from "@solana/web3.js";
 import { ladderCentres, maxStepBps } from "../dist/zk/ladder.js";
 import { rangeAround } from "../dist/zk/math.js";
 import { RefreshBackoff, fmaxFor } from "../dist/zk/watchtower.js";
-import { EVENT_ALERT_MS, operatorConditions, runWatchPass } from "../dist/zk/watchtower-service.js";
+import { DROP_PASSES, EVENT_ALERT_MS, operatorConditions, runWatchPass } from "../dist/zk/watchtower-service.js";
 import { authorityClash, refreshInstructions } from "../dist/zk/watchtower-chain.js";
 import { RefreshLog } from "../dist/zk/watchtower-log.js";
 
@@ -46,6 +46,7 @@ class FakeStore {
   get(a) { return this.rows.get(a.toBase58()); }
   put() { throw new Error("not used"); }
   delete(a) { return this.rows.delete(a.toBase58()); }
+  setAside(a) { return this.rows.delete(a.toBase58()); }
   countByOwner() { return this.rows.size; }
   size() { return this.rows.size; }
   all() { return [...this.rows.values()]; }
@@ -57,14 +58,22 @@ function setup(positions, opts = {}) {
   const states = new Map(positions.map((p) => [p.address.toBase58(), p.state]));
   const sent = [], notices = [], logs = [];
   const backoff = new RefreshBackoff();
+  let slot = 1;
   const deps = {
     store, watchtower: WT, backoff, maxSends: opts.maxSends,
-    read: async (wanted) => { opts.onRead?.(wanted); return { slot: 1, now: opts.now ?? NOW, states }; },
+    read: async (wanted) => { opts.onRead?.(wanted); slot += 100; return { slot, now: opts.now ?? NOW, states }; },
     send: async (a, s) => { if (opts.fail?.(a)) throw new Error("blockhash not found\nmore"); sent.push({ a, s }); },
     notify: (n) => { notices.push(n); },
     log: (m) => logs.push(m),
   };
   return { deps, store, sent, notices, logs, backoff };
+}
+
+/** A drop needs DROP_PASSES reads, DROP_SLOTS apart from first to last; the last pass's result comes back. */
+async function passes(deps, told = new Set()) {
+  let r;
+  for (let i = 0; i < DROP_PASSES; i++) r = await runWatchPass(deps, told);
+  return r;
 }
 
 const due = (address, extra = {}) => ({ address, state: { account: chainAccount(address, { rangeExpiry: NOW + 600, ...extra }), entry: entry(), market: market() } });
@@ -113,8 +122,7 @@ test("caps the sends per pass and counts the rest as waiting", async () => {
 test("drops the ladder of a forfeited position, reports the forfeit, and tells the trader once", async () => {
   const gone = key(10);
   const t = setup([{ address: gone, state: { account: chainAccount(gone, { status: "Forfeited" }), entry: entry(), market: market() } }]);
-  const told = new Set();
-  const r = await runWatchPass(t.deps, told);
+  const r = await passes(t.deps);
   assert.equal(r.dropped, 1);
   assert.deepEqual(r.forfeited.map(String), [gone.toBase58()]);
   assert.equal(t.store.get(gone), undefined);
@@ -126,15 +134,20 @@ test("a drop leaves a ladder that was replaced since the pass read it", async ()
   const a = key(10);
   const t = setup([{ address: a, state: { account: chainAccount(a, { status: "Closed" }), entry: entry(), market: market() } }]);
   const newer = { ladder: ladder(a), hash: "newer", bytes: new Uint8Array() };
-  t.deps.read = async () => { t.store.rows.set(a.toBase58(), newer); return { slot: 1, now: NOW, states: new Map([[a.toBase58(), { account: chainAccount(a, { status: "Closed" }), entry: entry(), market: market() }]]) }; };
-  await runWatchPass(t.deps, new Set());
+  let reads = 0;
+  t.deps.read = async () => {
+    // Replaced during the read that would have confirmed the drop.
+    if (++reads === DROP_PASSES) t.store.rows.set(a.toBase58(), newer);
+    return { slot: reads * 100, now: NOW, states: new Map([[a.toBase58(), { account: chainAccount(a, { status: "Closed" }), entry: entry(), market: market() }]]) };
+  };
+  await passes(t.deps);
   assert.equal(t.store.get(a)?.hash, "newer");
 });
 
 test("a lowered max rate drops the market's ladders and names the market once", async () => {
   const low = market({ maxRatePerHour: MAX_RATE / 2n });
   const t = setup([key(10), key(11)].map((a) => ({ address: a, state: { account: chainAccount(a), entry: entry(), market: low } })));
-  const r = await runWatchPass(t.deps, new Set());
+  const r = await passes(t.deps);
   assert.equal(r.dropped, 2);
   assert.deepEqual(r.fmaxChanged.map(String), [MARKET.toBase58()]);
 });
@@ -203,7 +216,7 @@ test("with a key pool: a refresh names the position's own key, sends are logged 
   for (const { a } of t.sent) assert.ok(a.refresher.equals(WT));
   assert.deepEqual(log.page().lines.map((x) => [x.kind, x.key === WT.toBase58(), x.signature?.startsWith("sig-")]), [["refresh", true, true], ["refresh", true, true]]);
   t.deps.pool = { has: (k) => k.equals(key(99)) };
-  const r2 = await runWatchPass(t.deps, new Set());
+  const r2 = await passes(t.deps);
   assert.equal(r2.dropped, 2);
   assert.deepEqual(log.page(2).lines.map((x) => [x.kind, x.reason]), [["drop", "entry"], ["drop", "entry"]]);
 });

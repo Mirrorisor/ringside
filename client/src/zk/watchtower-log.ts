@@ -10,10 +10,10 @@
  * holds no owner wallet, no IP address, no proof and no ladder hash. Lines are kept in memory, newest last, up to `max`; the file copy is
  * appended for the operator and is not served.
  */
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import type { PublicKey } from "@solana/web3.js";
 
-export type LogKind = "upload" | "replace" | "delete" | "refresh" | "refresh-failed" | "drop";
+export type LogKind = "upload" | "replace" | "delete" | "refresh" | "refresh-failed" | "drop" | "restore";
 
 export interface LogLine {
   /** Sequence number of the line, from 1, so a reader can page with `since`. */
@@ -30,6 +30,9 @@ export interface LogLine {
 }
 
 export const DEFAULT_LOG_LINES = 5000;
+/** The file copy is rotated at this size or age, keeping one earlier file. */
+export const DEFAULT_LOG_FILE_BYTES = 5 * 1024 * 1024;
+export const DEFAULT_LOG_FILE_SECS = 30 * 86_400;
 export const MAX_LOG_PAGE = 500;
 
 export class RefreshLog {
@@ -37,7 +40,34 @@ export class RefreshLog {
   private next = 1;
   /** Who owns an account and which key covers it, for as long as one of its lines is kept. Never served in a line. */
   private holders = new Map<string, { owner: string; key: string }>();
-  constructor(private readonly o: { max?: number; file?: string; now?: () => number } = {}) {}
+  /** The size of the file copy and the time of its first line. */
+  private written = 0;
+  private since: number | undefined;
+  constructor(private readonly o: { max?: number; file?: string; now?: () => number; maxFileBytes?: number; maxFileSecs?: number } = {}) {
+    if (!o.file) return;
+    try {
+      this.written = statSync(o.file).size;
+      const first = JSON.parse(readFileSync(o.file, "utf8").split("\n", 1)[0]) as { at?: unknown };
+      if (typeof first.at === "number") this.since = first.at;
+    } catch { /* no file yet, or one that does not read: it rotates by size */ }
+  }
+
+  private append(line: LogLine): void {
+    const file = this.o.file!;
+    const text = JSON.stringify(line) + "\n";
+    const period = this.o.maxFileSecs ?? DEFAULT_LOG_FILE_SECS;
+    const old = this.since !== undefined && line.at - this.since >= period;
+    if (this.written > 0 && (old || this.written + text.length > (this.o.maxFileBytes ?? DEFAULT_LOG_FILE_BYTES))) {
+      // A file that began two periods ago or more is not worth keeping as the earlier one.
+      if (this.since !== undefined && line.at - this.since >= 2 * period) { unlinkSync(file); try { unlinkSync(`${file}.1`); } catch { /* none */ } }
+      else renameSync(file, `${file}.1`);
+      this.written = 0;
+      this.since = undefined;
+    }
+    appendFileSync(file, text, { mode: 0o600 });
+    this.written += text.length;
+    this.since ??= line.at;
+  }
 
   add(kind: LogKind, account: PublicKey, key: PublicKey, extra: { seq?: bigint; range?: number; signature?: string; reason?: string; owner?: PublicKey } = {}): LogLine {
     const line: LogLine = {
@@ -55,7 +85,7 @@ export class RefreshLog {
       const left = new Set(this.lines.map((l) => l.account));
       for (const g of gone) if (!left.has(g.account)) this.holders.delete(g.account);
     }
-    if (this.o.file) { try { appendFileSync(this.o.file, JSON.stringify(line) + "\n", { mode: 0o600 }); } catch { /* the file copy never stops a pass */ } }
+    if (this.o.file) { try { this.append(line); } catch { /* the file copy never stops a pass */ } }
     return line;
   }
 

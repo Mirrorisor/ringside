@@ -35,6 +35,7 @@ export function coverBand(p: { side: bigint; N: bigint; C: bigint; E: bigint; an
   for (const bandBps of [...BAND_BUCKETS_BPS].sort((a, b) => b - a)) {
     let ranges: { lo: bigint; hi: bigint }[];
     try { ranges = ladderRanges(p.anchor, p.widthBps, stepBps, bandBps); } catch { continue; }
+    if (!ranges.length) continue; // a grid the format cannot hold
     if (ranges.every((r) => refreshProvable({ side: p.side, N: p.N, C: p.C, E: p.E, lo: r.lo, hi: r.hi, dI: p.dI, Fmax: p.Fmax, maintBps: p.maintBps }))) return bandBps;
   }
   return undefined;

@@ -4,7 +4,7 @@ import http from "node:http";
 import { readFileSync } from "node:fs";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { decodeLadder, ladderRanges, maxStepBps } from "../dist/zk/ladder.js";
+import { MAX_DEPTH, decodeLadder, ladderRanges, maxStepBps } from "../dist/zk/ladder.js";
 import { BuildError, buildLadder, chooseBand, healthyAt, refreshProvable, signedUpload, uploadLadder } from "../dist/zk/ladder-builder.js";
 import { MemoryLadderStore } from "../dist/zk/watchtower-store.js";
 import { commitment } from "../dist/zk/commit.js";
@@ -50,6 +50,9 @@ function chain(over = {}) {
     },
   };
 }
+
+/** `buildLadder` on a device that takes this ladder's bucket as the position's first (zk-watchtower-safety has the bucket rules). */
+const build = (p, c, o) => buildLadder(p, c, { confirmUnknownBucket: () => true, ...o });
 
 /** The upload checks' view of the same chain state. */
 function chainLoad() {
@@ -110,7 +113,7 @@ test("picks the widest band whose every range is provable, and none for a positi
 test("builds depth x ranges proofs, one per (seq, range), with the band's Fmax and the projected index", async () => {
   const p = fakeProver();
   const progress = [];
-  const l = await buildLadder(pos(), chain(), { prove: p.prove, depth: 3, now: NOW, onProgress: (x) => progress.push(x) });
+  const l = await build(pos(), chain(), { prove: p.prove, depth: 3, now: NOW, onProgress: (x) => progress.push(x) });
   const n = ladderRanges(l.anchor, l.widthBps, l.stepBps, l.bandBps).length;
   assert.equal(p.made.length, 3 * n);
   assert.deepEqual(progress.at(-1), { done: 3 * n, total: 3 * n });
@@ -128,7 +131,7 @@ test("builds depth x ranges proofs, one per (seq, range), with the band's Fmax a
   assert.equal(w.commitment, cm.toString());
   // With funding accruing, the proofs are made at the index the program would reach now.
   const q = fakeProver();
-  const funded = await buildLadder(pos(), chain({ market: { ratePerHour: 3600n, fundingIndex: 50n, lastFundingTs: NOW - 10 } }), { prove: q.prove, depth: 1, now: NOW });
+  const funded = await build(pos(), chain({ market: { ratePerHour: 3600n, fundingIndex: 50n, lastFundingTs: NOW - 10 } }), { prove: q.prove, depth: 1, now: NOW });
   assert.equal(funded.iProof, 60n);
   assert.ok(q.made.every((x) => x.Inow === "60"));
 });
@@ -136,7 +139,7 @@ test("builds depth x ranges proofs, one per (seq, range), with the band's Fmax a
 test("the upload checks accept what the builder makes: every public input the watchtower rebuilds matches the witness", async () => {
   // zk-watchtower-api.test.mjs shows the rebuilt inputs verify the program's real refresh proof; here they must equal what was proved.
   const p = fakeProver();
-  const l = await buildLadder(pos(), chain(), { prove: p.prove, depth: 2, now: NOW });
+  const l = await build(pos(), chain(), { prove: p.prove, depth: 2, now: NOW });
   let checked = 0;
   const verify = async (proof, pub) => { checked++; return JSON.stringify(refreshSignals(pub)) === JSON.stringify(p.signals(proof)); };
   const up = await signedUpload(l, async (m) => ed25519.sign(m, ownerKp.secretKey.subarray(0, 32)), NOW);
@@ -149,8 +152,8 @@ test("the upload checks accept what the builder makes: every public input the wa
   // against that size's commitment and then labelled with the chain's.
   const q = fakeProver();
   const other = Uint8Array.from(Buffer.from((await commitment(OPENING.posSecret, 0n, N2 - 1n, OPENING.salt)).toString(16).padStart(64, "0"), "hex"));
-  await assert.rejects(buildLadder(pos({ N: N2 - 1n }), chain(), { prove: q.prove, depth: 1, now: NOW }), (e) => e.code === "opening");
-  const wrong = await buildLadder(pos({ N: N2 - 1n }), chain({ account: { commitment: other } }), { prove: q.prove, depth: 1, now: NOW });
+  await assert.rejects(build(pos({ N: N2 - 1n }), chain(), { prove: q.prove, depth: 1, now: NOW }), (e) => e.code === "opening");
+  const wrong = await build(pos({ N: N2 - 1n }), chain({ account: { commitment: other } }), { prove: q.prove, depth: 1, now: NOW });
   wrong.commitment = Uint8Array.from(COMMITMENT);
   const up2 = await signedUpload(wrong, async (m) => ed25519.sign(m, ownerKp.secretKey.subarray(0, 32)), NOW);
   const r2 = await checkUpload(up2.bytes, NOW, up2.headers["x-ringside-signature"], { ...d, store: new MemoryLadderStore(), verify: async (proof, pub) => JSON.stringify(refreshSignals(pub)) === JSON.stringify(q.signals(proof)) });
@@ -159,7 +162,7 @@ test("the upload checks accept what the builder makes: every public input the wa
 
 test("uploads over HTTP: 201 for a new ladder, 200 for its replacement, and the refusal code otherwise", async () => {
   const p = fakeProver();
-  const l = await buildLadder(pos(), chain(), { prove: p.prove, depth: 1, now: NOW });
+  const l = await build(pos(), chain(), { prove: p.prove, depth: 1, now: NOW });
   const handler = watchtowerHandler({
     config: { cluster: "devnet", programId: PROGRAM, watchtower: WT }, store: new MemoryLadderStore(), now: () => NOW,
     verify: async (proof, pub) => JSON.stringify(refreshSignals(pub)) === JSON.stringify(p.signals(proof)),
@@ -182,13 +185,13 @@ test("uploads over HTTP: 201 for a new ladder, 200 for its replacement, and the 
 
 test("refuses a closed position, a bad depth and a band-less position, and stops when aborted", async () => {
   const p = fakeProver();
-  await assert.rejects(buildLadder(pos(), chain({ account: { status: "PendingClose" } }), { prove: p.prove, now: NOW }), (e) => e instanceof BuildError && e.code === "status");
-  await assert.rejects(buildLadder(pos(), chain(), { prove: p.prove, now: NOW, depth: 0 }), (e) => e.code === "depth");
-  await assert.rejects(buildLadder(pos(), chain(), { prove: p.prove, now: NOW, depth: 21 }), (e) => e.code === "depth");
-  await assert.rejects(buildLadder(pos({ N: BigInt(I.N) }), chain(), { prove: p.prove, now: NOW }), (e) => e.code === "band");
+  await assert.rejects(build(pos(), chain({ account: { status: "PendingClose" } }), { prove: p.prove, now: NOW }), (e) => e instanceof BuildError && e.code === "status");
+  await assert.rejects(build(pos(), chain(), { prove: p.prove, now: NOW, depth: 0 }), (e) => e.code === "depth");
+  await assert.rejects(build(pos(), chain(), { prove: p.prove, now: NOW, depth: MAX_DEPTH + 1 }), (e) => e.code === "depth");
+  await assert.rejects(build(pos({ N: BigInt(I.N) }), chain(), { prove: p.prove, now: NOW }), (e) => e.code === "band");
   assert.equal(p.made.length, 0, "nothing proved for a refused build");
   const ac = new AbortController();
   const q = fakeProver();
-  await assert.rejects(buildLadder(pos(), chain(), { prove: async (w) => { if (q.made.length === 4) ac.abort(); return q.prove(w); }, now: NOW, signal: ac.signal }), (e) => e.code === "aborted");
+  await assert.rejects(build(pos(), chain(), { prove: async (w) => { if (q.made.length === 4) ac.abort(); return q.prove(w); }, now: NOW, signal: ac.signal }), (e) => e.code === "aborted");
   assert.equal(q.made.length, 5);
 });

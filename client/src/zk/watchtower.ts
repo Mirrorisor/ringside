@@ -6,7 +6,7 @@
  * that touches funds, and it holds no position secret: a ladder is proofs and public values only.
  */
 import type { PublicKey } from "@solana/web3.js";
-import { ladderRanges, proofFor, type Ladder } from "./ladder.js";
+import { ladderRanges, proofFor, type Ladder, type LadderHeader } from "./ladder.js";
 import { rangeOnGrid } from "./math.js";
 import { proofOutdated, type ProofId } from "./proofid.js";
 import type { ProofBytes } from "./program.js";
@@ -56,7 +56,9 @@ export interface WatchEntry {
 }
 
 export interface Watched {
-  ladder: Ladder;
+  ladder: LadderHeader & { proofs?: Ladder["proofs"] };
+  /** Reads one proof where the ladder is held without them (the store). */
+  proofAt?: (seq: bigint, range: number) => ProofBytes | undefined;
   /** `ladderHash` of the stored bytes. */
   hash: string;
   /** Undefined when the account does not exist (closed and reclaimed). */
@@ -205,14 +207,22 @@ export function planOne(w: Watched, watchtower: PublicKey, now: number, blocked?
   // 6. The row for the account's seq, and the range that fits the mark.
   const range = pickRange(l, m.mark);
   if (range < 0) return { kind: "alert", ...base, reason: "outOfBand" };
-  const proof = proofFor(l, a.seq, range);
-  if (!proof) return { kind: "alert", ...base, reason: "ahead" };
+  if (a.seq < l.firstSeq) return { kind: "alert", ...base, reason: "ahead" };
+  // Read from disk when the action is sent, not for every due position of a pass.
+  let read: ProofBytes | undefined;
+  const seq = a.seq;
+  const proofNow = (): ProofBytes => {
+    read ??= w.proofAt ? w.proofAt(seq, range) : l.proofs && proofFor(l as Ladder, seq, range);
+    if (!read) throw new Error("the proof could not be read from the stored ladder");
+    return read;
+  };
 
   // 7. Back off after failed sends; a BadRange just means the mark moved, and the next pass picks again.
   if (blocked?.(l.account, now)) return { kind: "skip", ...base, reason: "backoff" };
   const { lo, hi } = ladderRanges(l.anchor, l.widthBps, l.stepBps, l.bandBps)[range];
   return {
-    kind: "refresh", ...base, refresher: l.watchtower, market: l.market, seq: a.seq, range, lo, hi, iProof: l.iProof, proof,
+    kind: "refresh", ...base, refresher: l.watchtower, market: l.market, seq: a.seq, range, lo, hi, iProof: l.iProof,
+    get proof() { return proofNow(); },
     remaining: m.priceAccounts, urgency: a.outOfRangeSince !== 0 ? 0 : Math.max(0, a.rangeExpiry - now),
   };
 }
@@ -233,6 +243,17 @@ export const BACKOFF_SECS = [5, 15, 30] as const;
 /** Per-account backoff after failed sends. A success clears it. */
 export class RefreshBackoff {
   private readonly state = new Map<string, { failures: number; until: number }>();
+  private readonly waiting = new Map<string, number>();
+
+  /** A send that was not confirmed in time: no backoff, since the next read says whether it landed, but several in a row are reported. */
+  noConfirmation(account: PublicKey): void {
+    const k = account.toBase58();
+    this.waiting.set(k, (this.waiting.get(k) ?? 0) + 1);
+  }
+
+  unconfirmed(account: PublicKey): number {
+    return this.waiting.get(account.toBase58()) ?? 0;
+  }
 
   failed(account: PublicKey, now: number): void {
     const k = account.toBase58();
@@ -242,6 +263,7 @@ export class RefreshBackoff {
 
   succeeded(account: PublicKey): void {
     this.state.delete(account.toBase58());
+    this.waiting.delete(account.toBase58());
   }
 
   failures(account: PublicKey): number {

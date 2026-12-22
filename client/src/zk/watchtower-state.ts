@@ -20,6 +20,8 @@ import { fsyncDir } from "./watchtower-store.js";
 export interface Window {
   start: number;
   n: number;
+  /** Proofs charged in this window. */
+  proofs?: number;
 }
 
 export interface SavedLimiters {
@@ -68,7 +70,7 @@ function windows(v: unknown): [string, Window][] | undefined {
   const out: [string, Window][] = [];
   for (const e of v) {
     if (!Array.isArray(e) || typeof e[0] !== "string" || !e[1] || !isTime(e[1].start) || !isTime(e[1].n)) return undefined;
-    out.push([e[0], { start: e[1].start, n: e[1].n }]);
+    out.push([e[0], { start: e[1].start, n: e[1].n, ...(isTime(e[1].proofs) ? { proofs: e[1].proofs } : {}) }]);
   }
   return out;
 }

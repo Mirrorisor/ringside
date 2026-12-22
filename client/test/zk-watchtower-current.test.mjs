@@ -121,13 +121,18 @@ test("outdated: a pass sends nothing, tells the owner and the operator, and logs
   const store = new MemoryLadderStore();
   store.put(encodeLadder(ladder()), NOW);
   const notices = [], sent = [], refreshLog = new RefreshLog({ now: () => NOW });
-  const r = await runWatchPass({
+  const deps = {
     store, watchtower: WT, proof: PROOF, backoff: new RefreshBackoff(), refreshLog,
-    read: async () => ({ slot: 1, now: NOW, states: new Map([[ACCOUNT.toBase58(), state(older())]]) }),
+    read: async () => ({ slot: (slot += 100), now: NOW, states: new Map([[ACCOUNT.toBase58(), state(older())]]) }),
     send: async (a) => { sent.push(a); }, notify: (n) => { notices.push(n); },
-  }, new Set());
+  };
+  // A drop needs three reads, 150 slots from first to last; the ladder is then set aside.
+  let slot = 0, r;
+  const told = new Set();
+  for (let i = 0; i < 3; i++) r = await runWatchPass(deps, told);
   assert.equal(sent.length, 0);
   assert.equal(store.size(), 0);
+  assert.equal(store.aside(ACCOUNT).reason, "outdated");
   assert.deepEqual(notices.map((n) => n.reason), ["outdated"]);
   assert.deepEqual(refreshLog.page().lines.map((l) => [l.kind, l.reason]), [["drop", "outdated"]]);
   assert.equal(r.outdated.length, 1);
@@ -192,7 +197,7 @@ function build(over = {}, proveFn) {
   return buildLadder(
     { keys, side: 0, N, C, E, Isnap: 0n, account: ACCOUNT, owner: OWNER },
     { cluster: "devnet", programId: PROGRAM, watchtower: WT, proof: PROOF, market: market(), account: account(over.account) },
-    { prove: proveFn, depth: 1, now: NOW },
+    { prove: proveFn, depth: 1, now: NOW, confirmUnknownBucket: () => true },
   );
 }
 

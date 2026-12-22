@@ -9,13 +9,13 @@ import { refreshWitness, type Position, type Witness } from "./inputs.js";
 import { positionOpening, type OpeningKeys } from "./opening.js";
 import { proofOutdated, type ProofId } from "./proofid.js";
 import {
-  DEFAULT_DEPTH, LADDER_KIND_SEQ, LADDER_VERSION, MAX_DEPTH, encodeLadder, ladderHash, ladderRanges, maxStepBps, uploadMessage,
+  BAND_BUCKETS_BPS, DEFAULT_DEPTH, LADDER_KIND_SEQ, LADDER_VERSION, MAX_DEPTH, encodeLadder, ladderHash, ladderRanges, maxStepBps, uploadMessage,
   type BandBps, type Ladder, type LadderCluster,
 } from "./ladder.js";
 import type { ProofBytes } from "./program.js";
 import { projectedIndex, refreshFmax, type WatchAccount, type WatchMarket } from "./watchtower.js";
 
-import { coverBand } from "./ladder-cover.js";
+import { coverBand, refreshProvable } from "./ladder-cover.js";
 
 export { coverBand, healthyAt, refreshProvable } from "./ladder-cover.js";
 
@@ -55,20 +55,44 @@ export interface BandChoice {
   ranges: { lo: bigint; hi: bigint }[];
 }
 
+/** Where the owner's device keeps each position's first bucket. */
+export interface BucketMemory {
+  get(position: string): BandBps | undefined;
+  set(position: string, bandBps: BandBps): void;
+}
+
+/** A `BucketMemory` over `localStorage` or anything like it. */
+export function storedBuckets(storage: { getItem(k: string): string | null; setItem(k: string, v: string): void }): BucketMemory {
+  const name = (position: string) => `ringside.watchtower.bucket.${position}`;
+  return {
+    get: (position) => {
+      const v = Number(storage.getItem(name(position)));
+      return (BAND_BUCKETS_BPS as readonly number[]).includes(v) ? (v as BandBps) : undefined;
+    },
+    set: (position, bandBps) => storage.setItem(name(position), String(bandBps)),
+  };
+}
+
+const hexOf = (b: Uint8Array): string => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+
 /**
  * Section 5: the widest band bucket in which every range of the grid is provable, or undefined when none is (the position is too close
  * to liquidation to cover). Provability does not depend on seq, so one check per bucket covers every row.
  */
-export function chooseBand(pos: BuildPosition, chain: BuildChain, now: number, widthBps = currentWidth(chain.account)): BandChoice | undefined {
+export function chooseBand(pos: BuildPosition, chain: BuildChain, now: number, widthBps = currentWidth(chain.account), fixed?: BandBps): BandChoice | undefined {
   const anchor = chain.market.mark;
   if (anchor === undefined || anchor <= 0n) return undefined;
   if (!chain.account.rangeWidthsBps.includes(widthBps)) return undefined;
   const stepBps = maxStepBps(widthBps);
   const iProof = projectedIndex(chain.market, now);
   const fmax = refreshFmax(chain.market, chain.account);
-  const bandBps = coverBand({
-    side: BigInt(pos.side), N: pos.N, C: pos.C, E: pos.E, anchor, widthBps, dI: iProof - pos.Isnap, Fmax: fmax, maintBps: BigInt(chain.account.maintBps),
-  });
+  const health = { side: BigInt(pos.side), N: pos.N, C: pos.C, E: pos.E, dI: iProof - pos.Isnap, Fmax: fmax, maintBps: BigInt(chain.account.maintBps) };
+  let bandBps = fixed;
+  if (bandBps === undefined) bandBps = coverBand({ ...health, anchor, widthBps });
+  else {
+    const all = ladderRanges(anchor, widthBps, stepBps, bandBps);
+    if (!all.length || !all.every((r) => refreshProvable({ ...health, lo: r.lo, hi: r.hi }))) return undefined;
+  }
   if (bandBps === undefined) return undefined;
   return { widthBps, stepBps, bandBps, anchor, iProof, fmax, ranges: ladderRanges(anchor, widthBps, stepBps, bandBps) };
 }
@@ -89,12 +113,18 @@ export interface BuildOptions {
   depth?: number;
   widthBps?: number;
   now: number;
+  /** The first bucket of each position, kept on this device. */
+  buckets?: BucketMemory;
+  /** The owner's own earlier ladder for this position, kept on their side. Never one the watchtower hands back. */
+  previous?: Pick<Ladder, "account" | "commitment" | "bandBps">;
+  /** Asked when no first bucket is known here, before anything is proved: true to take this ladder's bucket as the first. */
+  confirmUnknownBucket?: (warning: string) => boolean | Promise<boolean>;
   onProgress?: (p: BuildProgress) => void;
   signal?: AbortSignal;
 }
 
 export class BuildError extends Error {
-  constructor(readonly code: "band" | "depth" | "aborted" | "status" | "outdated" | "opening", message: string) { super(message); }
+  constructor(readonly code: "band" | "depth" | "aborted" | "status" | "outdated" | "opening" | "bucket" | "bucket-unknown", message: string) { super(message); }
 }
 
 /** Builds a whole ladder for the account's current seq onward. Throws `BuildError("band")` when no bucket is provable. */
@@ -103,9 +133,20 @@ export async function buildLadder(pos: BuildPosition, chain: BuildChain, o: Buil
   if (!Number.isInteger(depth) || depth < 1 || depth > MAX_DEPTH) throw new BuildError("depth", `depth must be 1 to ${MAX_DEPTH}`);
   if (chain.account.status !== "Open") throw new BuildError("status", "only an open position can be covered");
   if (proofOutdated(chain.account, chain.proof)) throw new BuildError("outdated", "opened under other proofs than the program accepts: it can only be refunded");
-  const band = chooseBand(pos, chain, o.now, o.widthBps);
-  if (!band) throw new BuildError("band", "too close to liquidation to cover: no band is provable");
   const a = chain.account;
+  // A position keeps its first ladder's bucket: ladders with different buckets would tell the watchtower the side and size (section 5).
+  const position = `${a.address.toBase58()}:${hexOf(a.commitment)}`;
+  const own = o.previous && o.previous.account.equals(a.address) && hexOf(o.previous.commitment) === hexOf(a.commitment) ? o.previous.bandBps : undefined;
+  const first = o.buckets?.get(position) ?? own;
+  const band = chooseBand(pos, chain, o.now, o.widthBps, first);
+  if (!band && first !== undefined) {
+    throw new BuildError("bucket", `this position's first ladder covered ±${first / 100}% and it cannot be covered that far now. No ladder was built: a different band would tell the watchtower about the position. Refresh it yourself, lower its leverage or close it.`);
+  }
+  if (!band) throw new BuildError("band", "too close to liquidation to cover: no band is provable");
+  if (first === undefined) {
+    const warning = `No first ladder is known on this device for this position. If it had one with a band other than ±${band.bandBps / 100}%, uploading this one tells the watchtower about your side and size. Continue only if this is the first ladder, or pass the earlier one.`;
+    if (!(await o.confirmUnknownBucket?.(warning))) throw new BuildError("bucket-unknown", warning);
+  }
   const { posSecret, salt } = await positionOpening(pos.keys, a.address, a.memo);
   // A wrong opening would fail only after every proof had been made and uploaded.
   const want = (await commitment(posSecret, BigInt(pos.side), pos.N, salt)).toString(16).padStart(64, "0");
@@ -130,6 +171,7 @@ export async function buildLadder(pos: BuildPosition, chain: BuildChain, o: Buil
     }
     proofs.push(row);
   }
+  o.buckets?.set(position, band.bandBps);
   return {
     version: LADDER_VERSION, kind: LADDER_KIND_SEQ, cluster: chain.cluster, programId: chain.programId, market: chain.market.address,
     account: a.address, owner: a.owner, watchtower: chain.watchtower, commitment: Uint8Array.from(a.commitment), paramsVersion: a.paramsVersion,
