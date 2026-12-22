@@ -990,3 +990,16 @@ test("F5r2-L3: one payer holds at most one proof slot, so a payer with many open
   assert.deepEqual(got, ["transaction_dropped", "transaction_dropped", "unconfirmed"], "the second record of one payer waited; the other payer's proof ran");
   assert.equal(outs[2].errorReason, "transaction_dropped");
 });
+
+test("a spend record that fails once after the send is retried, and the payment still settles", async () => {
+  for (const broken of [1, 2]) {
+    const inner = new MemoryBudget();
+    let fails = broken, recorded = 0;
+    const budget = { daySalt: (d) => inner.daySalt(d), countLastHour: (k) => inner.countLastHour(k), spentToday: (k) => inner.spentToday(k),
+      record: async (keys, v) => { if (fails-- > 0) throw new Error("redis command timed out"); recorded++; return inner.record(keys, v); } };
+    const s = await setup({}, { budget });
+    const out = await s.f.settle(s.payment(await s.good()), s.req());
+    assert.equal(out.success, true, `${broken} failed writes`);
+    assert.equal(recorded, broken === 1 ? 1 : 0);
+  }
+});

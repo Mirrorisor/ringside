@@ -45,7 +45,7 @@ import {
   type KeyPairSigner,
   type Transaction,
 } from "@solana/kit";
-import { FileBudget, lockStateFile, MemoryBudget, FilePending, MemoryPending, MemorySpent, FileSpent, RedisBudget, RedisPending, RedisSpent, RespClient, type BudgetStore, type PendingStore, type SpentStore } from "./budget.js";
+import { FileBudget, lockStateFile, MemoryBudget, FilePending, MemoryPending, MemorySpent, FileSpent, RedisBudget, RedisPending, RedisSpent, RespClient, recordWithRetry, type BudgetStore, type PendingStore, type SpentStore } from "./budget.js";
 import { DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH, detectCluster } from "./cluster.js";
 import { SPONSOR_PROGRAMS, feePayerVerdict, loadKeypairFile, type SponsorRpc } from "./sponsor.js";
 import { bigintJson, decodeWire, quoteAndSimulate, refuse, rpcRetry, type Ix, type Refusal } from "./txpolicy.js";
@@ -448,10 +448,10 @@ export class Facilitator {
         signature = await rpcRetry(() => this.rpc.sendTransaction(r.wire as never, { encoding: "base64", preflightCommitment: "confirmed" }).send());
       } catch (e) {
         // It may have reached a leader: count the fee, keep the nonce burned.
-        await this.budget.record(["global"], r.fee);
+        await recordWithRetry(this.budget, ["global"], r.fee);
         return fail("send_failed", "Could not send the payment. Retry settle with the same quote to check again.", r.payer, getSignatureFromTransaction(r.signed));
       }
-      await this.budget.record(["global"], r.fee);
+      await recordWithRetry(this.budget, ["global"], r.fee);
       signature = signature ?? getSignatureFromTransaction(r.signed);
       if (signature !== rec.signature) {
         rec.signature = signature;
