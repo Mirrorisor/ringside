@@ -543,6 +543,9 @@ export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: st
     }
   }
   const unique = (kind: "buy" | "sell", w: string) => counts.get(`${kind === "buy" ? "pay" : "sell"}|${w}`) === 1;
+  // A claim refunds from the curve account, so beside one the curve's balance change is not a sell's payout.
+  const claimedCurves = new Set(sites.flatMap(({ site, dec }) =>
+    dec.ix.kind === "claim_open" || dec.ix.kind === "claim_open_dev" ? [accountOf(site.ix, dec.ix.kind, "curve")] : []));
 
   const launches: Launch[] = [];
   const graduations: Graduation[] = [];
@@ -585,7 +588,7 @@ export function parseRingsideLaunch(tx: HeliusEnhancedTransaction, programId: st
         const sol = paid !== undefined ? lamportsToSol(paid) : lamportsToSol(ix.solIn);
         fills.push({ wallet: trader, mint, kind: "buy", tokens, sol: -sol, exact: paid !== undefined && got !== undefined });
       } else {
-        const received = one ? curveSellPayout(tx, trader, curve, [accountOf(site.ix, "sell", "fee_recipient"), accountOf(site.ix, "sell", "insurance_recipient")], enc) : undefined;
+        const received = one && !claimedCurves.has(curve) ? curveSellPayout(tx, trader, curve, [accountOf(site.ix, "sell", "fee_recipient"), accountOf(site.ix, "sell", "insurance_recipient")], enc) : undefined;
         const ok = received !== undefined && received > 0 && BigInt(received) >= ix.minSolOut;
         const sol = ok ? lamportsToSol(received!) : lamportsToSol(ix.minSolOut);
         fills.push({ wallet: trader, mint, kind: "sell", tokens: -rawToTokens(ix.tokensIn), sol, exact: ok });

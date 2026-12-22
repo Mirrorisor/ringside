@@ -1209,6 +1209,32 @@ test("Ringside opening batch: claims are the tokens each depositor got, to the d
   assert.deepEqual([m.wallet, m.kind, m.source], [RS.whale, "buy", RINGSIDE_LAUNCH_SOURCE]);
 });
 
+test("Ringside sell beside a claim on the same curve: the claim's refund leaves the curve too, so proceeds are inexact", () => {
+  const [part] = rsFixture("sell");
+  const curve = "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj";
+  const payout = 130_407_296, minSolOut = 129_103_223, refund = 40_000_000;
+  const claimsTx = rsFixture("opening")[3];
+  const claims = claimsTx.instructions.filter((i) => ["claim_open", "claim_open_dev"].includes(decodeRingsideLaunchInstruction(i.data)?.ix.kind));
+  assert.deepEqual([...new Set(claims.map((i) => decodeRingsideLaunchInstruction(i.data).ix.kind))].sort(), ["claim_open", "claim_open_dev"]);
+  for (const claim of claims) {
+    const tx = structuredClone(part);
+    const ix = structuredClone(claim);
+    ix.accounts[2] = curve; // the curve's position in both claim instructions
+    tx.instructions.unshift(ix);
+    tx.accountData.find((x) => x.account === curve).nativeBalanceChange -= refund;
+    tx.accountData.find((x) => x.account === RS.sniper).nativeBalanceChange += refund;
+    const t = parseTransaction(tx).trades.find((x) => x.wallet === RS.sniper && x.side === "sell");
+    assert.equal(t.exact, false);
+    close(t.quoteAmount, lamports(minSolOut), "min_sol_out, not the payout plus the refund");
+    // A claim on another curve leaves the sell's attribution alone.
+    const other = structuredClone(part);
+    other.instructions.unshift(structuredClone(claim));
+    const u = parseTransaction(other).trades.find((x) => x.wallet === RS.sniper && x.side === "sell");
+    assert.equal(u.exact, true);
+    close(u.quoteAmount, lamports(payout));
+  }
+});
+
 test("Ringside opening batch: cost basis is the deposit, prices skip the batch, flags look at the market only", async () => {
   const s = await startServer();
   try {
