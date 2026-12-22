@@ -320,6 +320,8 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
     const shows = new Map<string, boolean>();
     const showPnl = (w: string) => { if (!shows.has(w)) shows.set(w, store.getZkShowPnl(w)); return shows.get(w)!; };
     const positions = rows.flatMap((r, i) => {
+      // A row of a market that is no longer listed (one of an older program, say) is left out even when its account cannot be found.
+      if (!markets.has(r.market)) return [];
       const v = views[i];
       // A row is only shown while the chain still holds the position it was verified against: an account closed and reopened (same address, new
       // commitment) or a market no longer listed is dropped, so an old public position is never attached to a new one.

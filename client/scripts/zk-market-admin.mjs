@@ -14,22 +14,34 @@
 //   node scripts/zk-market-admin.mjs cancel-sweep  ...same flags without --amount
 //   node scripts/zk-market-admin.mjs execute-sweep ...same flags without --amount (after the delay, within its window; moves min(amount, cap))
 //   node scripts/zk-market-admin.mjs repay         --rpc <url> --program <id> --keypair <any payer> --market-id N --address <market address>  (permissionless)
+// Blocking new opens while a market drains (--idl must be the IDL of the build that is DEPLOYED):
+//   node scripts/zk-market-admin.mjs block-opens   --rpc <url> --program <id> --keypair <authority> --market-id N --address <market address> [--idl <path>]
+//     One set_params with every parameter as read and every tier at 2^48 - 1: all new opens are refused for as long as it stands. Prints the old tiers.
+//   node scripts/zk-market-admin.mjs restore-tiers ...same flags --tiers <a>,<b>,<c> (USDC base units, as block-opens printed them; only on a blocked market)
+//     Both only print the change unless --yes is given.
+// LP capital:
+//   node scripts/zk-market-admin.mjs lp-withdraw   --rpc <url> --program <id> --keypair <authority> --market-id N --address <market address> [--amount <USDC base units>] [--idl <path>]
+//     Without --amount: everything the program allows (above the payout reserve and the open-interest bound), so every new open is refused.
+//   node scripts/zk-market-admin.mjs lp-deposit    ...same flags, --amount required
+//     Both use the authority's associated token account for the market's mint.
 // Run after `npm run build` (reads dist/). The keypair is the market authority; it is read once, never printed, and refused if it is inside the repository.
 import { readFileSync, existsSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
-import { zkProgram, marketPda, marketExtPda, setMarkIx, initMarketExtIx, proposeInsuranceSweepIx, cancelInsuranceSweepIx, executeInsuranceSweepIx, repayInsuranceIx } from "../dist/zk/program.js";
+import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from "@solana/spl-token";
+import { BN } from "../dist/perps/anchor.js";
+import { zkProgram, marketPda, marketExtPda, setMarkIx, initMarketExtIx, proposeInsuranceSweepIx, cancelInsuranceSweepIx, executeInsuranceSweepIx, repayInsuranceIx, lpWithdrawIx, vaultPda } from "../dist/zk/program.js";
 import { usdToMarkQ64 } from "../dist/zk/sources.js";
 import { anchorParams, paramsFromAccount } from "../dist/zk/anchor-params.js";
 import { MARK_FULL_STEP_SLOTS, planMarkSteps } from "../dist/zk/keeper.js";
-import { finalMarkRefusal, markUsd, readKeypairFile } from "../dist/zk/admin-guards.js";
+import { finalMarkRefusal, markUsd, readKeypairFile, lpWithdrawable, paramsWithTiers, opensBlockedBy, BLOCKING_TIER } from "../dist/zk/admin-guards.js";
 import { validateParams } from "../dist/zk/pilot-params.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const USAGE = "usage: zk-market-admin.mjs final-mark|close-opens|init-ext|propose-sweep|cancel-sweep|execute-sweep|repay --rpc <url> --program <id> --keypair <path> (--market-id N --address <market address> | --all for init-ext) [--usd X] [--amount N] [--force] [--idl <path>]";
-const COMMANDS = ["final-mark", "close-opens", "init-ext", "propose-sweep", "cancel-sweep", "execute-sweep", "repay"];
+const USAGE = "usage: zk-market-admin.mjs final-mark|close-opens|init-ext|propose-sweep|cancel-sweep|execute-sweep|repay|lp-withdraw|lp-deposit|block-opens|restore-tiers --rpc <url> --program <id> --keypair <path> (--market-id N --address <market address> | --all for init-ext) [--usd X] [--amount N] [--tiers a,b,c] [--yes] [--force] [--idl <path>]";
+const COMMANDS = ["final-mark", "close-opens", "init-ext", "propose-sweep", "cancel-sweep", "execute-sweep", "repay", "lp-withdraw", "lp-deposit", "block-opens", "restore-tiers"];
 const usdc = (v) => `${(Number(BigInt(v.toString())) / 1e6).toFixed(6)} USDC`;
 const MIN_OPEN_WINDOW_SLOTS = 1n; // validate_params: open_window_slots >= 1
 function parse(argv) {
@@ -38,6 +50,7 @@ function parse(argv) {
     if (!argv[i].startsWith("--")) throw new Error(`unexpected argument ${argv[i]}`);
     if (argv[i] === "--force") { o.force = true; continue; }
     if (argv[i] === "--all") { o.all = true; continue; }
+    if (argv[i] === "--yes") { o.yes = true; continue; }
     const v = argv[++i]; if (v === undefined) throw new Error(`${argv[i - 1]} needs a value`);
     o[argv[i - 1].slice(2)] = v;
   }
@@ -70,6 +83,36 @@ async function main() {
   try { m = await program.account.zkMarket.fetch(market); } catch { throw new Error(`could not read market ${marketId} (${market.toBase58()}) from chain: nothing sent`); }
   if (cmd === "repay") return sendIxs(conn, signer, await repayInsuranceIx(program, { marketId }), `repay_insurance: market ${marketId}`, () => extSummary(program, market));
   if (!m.authority.equals(signer.publicKey)) throw new Error(`market ${marketId} has another authority (${m.authority.toBase58()}): nothing sent`);
+  if (cmd === "lp-withdraw" || cmd === "lp-deposit") {
+    if (f.amount !== undefined && (!/^\d+$/.test(f.amount) || BigInt(f.amount) <= 0n)) throw new Error("--amount is a positive integer (USDC base units, 6 decimals)");
+    const big = (x) => BigInt(x.toString());
+    const tokens = getAssociatedTokenAddressSync(m.usdcMint, signer.publicKey);
+    const after = async () => `LP capital now ${usdc((await program.account.zkMarket.fetch(market)).lpCapital)}`;
+    if (cmd === "lp-deposit") {
+      const ix = await program.methods.lpDeposit(new BN(need("amount"))).accountsPartial({ depositor: signer.publicKey, market, vault: vaultPda(programId, market), depositorUsdc: tokens, tokenProgram: TOKEN_PROGRAM_ID }).instruction();
+      return sendIxs(conn, signer, [ix], `lp_deposit: market ${marketId} ${usdc(f.amount)}`, after);
+    }
+    const amount = f.amount !== undefined ? BigInt(f.amount)
+      : lpWithdrawable({ lpCapital: big(m.lpCapital), liablePayoutTotal: big(m.liablePayoutTotal), liableTierTotal: big(m.liableTierTotal), maxLev: m.maxLev, oiInsuranceMultBps: big(m.oiInsuranceMultBps) });
+    console.log(`market ${marketId}: LP capital ${usdc(m.lpCapital)}, liable accounts ${m.liableAccounts}`);
+    if (amount === 0n) { console.log("nothing to withdraw: new opens are already refused"); return; }
+    return sendIxs(conn, signer, await lpWithdrawIx(program, { marketId, authority: signer.publicKey, destination: tokens, amount }), `lp_withdraw: market ${marketId} ${usdc(amount)}`, after);
+  }
+  if (cmd === "block-opens" || cmd === "restore-tiers") {
+    const current = m.tiers.map((t) => BigInt(t.toString()));
+    const list = cmd === "restore-tiers" ? need("tiers").split(",") : null;
+    if (list && (list.length !== 3 || !list.every((t) => /^\d+$/.test(t)))) throw new Error("--tiers is three integers (USDC base units), comma separated: nothing sent");
+    const tiers = list ? list.map(BigInt) : [BLOCKING_TIER, BLOCKING_TIER, BLOCKING_TIER];
+    if (!list && !opensBlockedBy(tiers, { lpCapital: BigInt(m.lpCapital.toString()), maxLev: m.maxLev, oiInsuranceMultBps: BigInt(m.oiInsuranceMultBps.toString()) }))
+      throw new Error(`market ${marketId} has so much LP capital that even the largest tier would open: withdraw some first. Nothing sent`);
+    if (tiers.every((t, i) => t === current[i])) { console.log(`market ${marketId}: tiers are already ${tiers.join(",")}`); return; }
+    if (list && !current.every((t) => t === BLOCKING_TIER)) throw new Error(`market ${marketId} is not blocked (tiers ${current.join(",")}): nothing sent`);
+    console.log(`market ${marketId}: tiers ${current.join(",")} -> ${tiers.join(",")}`);
+    if (!list) console.log(`to restore: restore-tiers --market-id ${marketId} --address ${market.toBase58()} --tiers ${current.join(",")}`);
+    if (!f.yes) { console.log(`nothing sent: run again with --yes to make this change`); return; }
+    const ix = await program.methods.setParams(paramsWithTiers(idl, m, tiers)).accountsPartial({ authority: signer.publicKey, market }).instruction();
+    return sendIxs(conn, signer, [ix], `set_params: market ${marketId}`, async () => `tiers now ${(await program.account.zkMarket.fetch(market)).tiers.join(",")}`);
+  }
   if (cmd === "init-ext") {
     if (await conn.getAccountInfo(marketExtPda(programId, market), "confirmed")) { console.log(`market ${marketId}: extension already exists`); return; }
     return sendIxs(conn, signer, await initMarketExtIx(program, { marketId, authority: signer.publicKey }), `init_market_ext: market ${marketId}`);
