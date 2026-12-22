@@ -235,7 +235,7 @@ on-chain entry.
 | --- | --- | --- |
 | `POST /v1/ladder` | the encoded ladder (`application/octet-stream`, at most `MAX_UPLOAD_BYTES`) with headers `x-ringside-issued` (unix seconds) and `x-ringside-signature` (base64 of the 64-byte ed25519 signature, as the faucet takes it) | `201` (`200` when it replaces one) `{"ladder": hash, "firstSeq", "depth"}` or `4xx {"error": code}` |
 | `DELETE /v1/ladder/:account` | none; `x-ringside-issued`, `x-ringside-owner` (the owner wallet, base58), `x-ringside-watchtower` (the key the message names; needed only when you are deleting something that is no longer held, and only a key of ours counts) and `x-ringside-signature` over the delete message; at most as many per address as uploads | `204` for a good signature by the named owner, whether or not a ladder was stored; `401` for a bad, stale or missing signature or owner, and for a held ladder that belongs to someone else (the same answer for every case, so the API does not say which positions it covers) |
-| `GET /v1/ladder/:account` | the owner's `x-ringside-issued` and `x-ringside-signature` over the log-read message (each read of an account must be signed later than the last one accepted for it, shared with the log read; signatures must be canonical base64), or the operator bearer token | `{"ladder": hash, "firstSeq", "depth"}` or 404 (for the operator or owner); `401` for anyone else, whether or not a ladder is held. No band, so the API does not publish the bucket |
+| `GET /v1/ladder/:account` | the owner's `x-ringside-issued` and `x-ringside-signature` over the log-read message (each read of an account must be signed later than the last one accepted for it, shared with the log read; signatures must be canonical base64), or the operator bearer token | `{"ladder": hash, "firstSeq", "depth"}` or 404 (for the operator or owner): `none`, or `set-aside` with `reason` and `at` when the ladder is held aside (section 10); `401` for anyone else, whether or not a ladder is held. No band, so the API does not publish the bucket |
 | `GET /v1/info` | none | `{"cluster", "program", "watchtower", "version": 2, "maxBytes"}`, which the page checks before it builds |
 | `GET /health` | none | the `monitor.ts` health answer |
 
@@ -245,10 +245,11 @@ Checks on upload, in this order, cheapest first, so junk never costs a proof ver
 2. `cluster`, `programId` and `watchtower` equal the server's own.
 3. `issued` is fresh, then the owner's signature over the rebuilt upload message verifies.
 4. Caps: at most one ladder per account (a new upload replaces the old one), at most 20 positions per owner, at most 2,000 positions in
-   total on devnet, and at most 256 MB of ladders stored (`ZK_WATCHTOWER_MAX_STORED_MB`). Over a cap answers `429`. In a 10 minute window
+   total on devnet (ladders the chain currently reads as dead do not count towards these three), and at most 256 MB of ladders stored (`ZK_WATCHTOWER_MAX_STORED_MB`). Over a cap answers `429`. In a 10 minute window
    an owner may send 10 uploads and have 4,800 proofs checked, and a client address 30 uploads and 9,600 proofs; the same ladder sent
-   again costs no proofs. An owner with 20 of the largest ladders therefore needs more than one window.
-5. On chain: the account exists, is `Open`, its owner and market match the header, it was opened under the proofs the program accepts
+   again costs no proofs, and proofs are counted only once the upload has passed the chain checks. An owner with 20 of the largest ladders therefore needs more than one window.
+5. On chain, read before the upload takes a place in the proof queue (4 reads at once, 32 waiting, 2 per client address; a read that
+   takes over 10 s is `503 chain`): the account exists, is `Open`, its owner and market match the header, it was opened under the proofs the program accepts
    (otherwise `outdated`, before any proof is checked or any credit spent), and its commitment and `params_version` match.
 6. The `ZkRefresher` entry for the account exists, names this watchtower and holds the same commitment.
 7. `widthBps` is one of the account's `range_widths_bps`.
@@ -267,24 +268,25 @@ removes the file at once, and a delete for a position with no ladder answers `20
 covers. A delete signed before the held ladder's upload time also answers `204` and deletes nothing, so a replayed delete cannot remove a
 ladder uploaded after it; a retried delete is still `204`. A client whose clock ran fast when it uploaded may see its delete ignored for
 up to a minute: retry it then, or `clear_refresher` on chain, which is enough on its own. An owner's delete is also kept after the ladder is gone, as `<account>.deleted` (the delete's signed time and the owner), so an upload signed at or before that delete is refused with `409 deleted` and cannot put the ladder back, across restarts too. A delete signed while the same owner's own upload of the account is being checked refuses that upload too; it is written to disk (once
-per upload, and only after the chain has shown the signer owns the account) before the 204, so deletes from anyone else never write. Such
-a delete does not wait in the upload queue: if the upload has not read the chain yet, the delete reads it itself. At most 4 deletes wait
-on one upload, and past `deleteHoldMs` (10 s), on a failed read or beyond those 4 the answer is `503` with `Retry-After`. After a timeout
-the upload stays refused; after a failed read the upload ends with its own `503`, and the owner's retry is answered like any delete. A
-later upload by the owner stores the ladder and clears the kept delete. A ladder set aside by the scan loop is not kept this way, and an
-owner's delete removes the set-aside copy too. Kept deletes are forgotten once no message signed before them is fresh.
+per upload, and only after the chain has shown the signer owns the account) before the 204, so deletes from anyone else never write. A
+`204` for a delete means it is on disk, or nothing of an upload signed before it is stored or can still be stored. While the upload's
+chain read is pending the delete waits for it: at most 4 deletes wait on one upload, and past `deleteHoldMs` (10 s), on a failed read or
+beyond those 4 the answer is `503` with `Retry-After`, and the owner retries. As with any delete of an account that holds nothing, one
+answered when no upload was in flight is not kept: the same signed upload sent afterwards, within its 10 minutes, is taken. A later
+upload by the owner stores the ladder and clears a kept delete. A ladder set aside by the scan loop is not kept this way, and an owner's
+delete removes the set-aside copy too. Kept deletes are forgotten once no message signed before them is fresh.
 
-Uploads are checked one at a time and at most one per owner is pending. There are two queues of 8, and the first holds owners who have no
-usable ladder, so they are checked before owners who are replacing or adding one; a full queue answers `503 busy`. A new key or a made-up
-account can enter the first queue; it fails at the chain read and is bounded by the address limits.
+Proofs are checked one ladder at a time and at most one upload per owner is pending. There are two queues of 8: the first holds uploads
+for a position with no usable ladder, the second replacements, and every third job comes from the second while it waits. A full queue
+answers `503 busy`. An upload for an account that does not exist fails at the chain read and never enters either.
 
-While the program on chain does not match this build, or cannot be read (section 10), uploads answer `503 retry` with `Retry-After`: the
-watchtower cannot judge a position then, and does not tell the owner theirs is outdated.
+While the program on chain does not match this build (section 10), uploads answer `503 retry` with `Retry-After`. While it cannot be
+read, uploads are taken, but a position that looks outdated is answered `retry`, never `outdated`.
 
 Error codes are short strings the page maps to words: the decoder's codes, then `cluster`, `program`, `watchtower`, `stale`,
 `signature`, `cap`, `account`, `closed`, `owner`, `outdated` (opened under other proofs than the program accepts; it can only be
 refunded, on the pilot page), `commitment`, `params`, `entry`, `width`, `seq`, `index`, `fmax`, `proof`, `chain`
-(the RPC could not be read, `503`), `busy`, `deleted`, `changed` (paid plans: the same ladder sent again, whose held copy was removed by an older delete while its credits were being spent; send it again) and `retry` (try again later: the program could not be matched, or a delete could not wait for its upload's chain read; `503` with `Retry-After`). Statuses: `400` format, `401` signature or time, `409` chain state, `413` size, `422`
+(the RPC could not be read in time, `503`), `busy`, `deleted`, `changed` (paid plans: the same ladder sent again, whose held copy was removed by an older delete while its credits were being spent; send it again) and `retry` (try again later: the program does not match or could not be read, or a delete could not wait for its upload's chain read; `503` with `Retry-After`). Statuses: `400` format, `401` signature or time, `409` chain state, `413` size, `422`
 proof, `429` cap.
 
 ## 9. Planner (W PR2)
@@ -293,7 +295,8 @@ A pure function, `planWatch({ watchtower, now, watched }) -> actions`, so it is 
 the keeper's, plus the fields a refresh binds (seq, commitment, params_version, widths, funding index, max rate). For each stored ladder,
 in this order, the first rule that applies decides:
 
-"Drop" below means **set aside**, and only after the loop has confirmed it (section 10).
+"Drop" below is acted on only after the loop has confirmed it, and means removing the ladder for a finished position and setting it
+aside otherwise (section 10).
 
 1. **Drop** the ladder when the account is gone or not `Open` or `PendingClose`; it was opened under other proofs than the program
    accepts (`outdated`: nothing is ever sent for it); its owner, market, commitment or `params_version` differs from the ladder's; the refresher entry is gone, names another key or holds another commitment; or the ladder's width is not
@@ -340,17 +343,24 @@ The owner's own refresh uses up one seq. The ladder then continues from the next
   three verifying keys do not have that fingerprint (computed as `zk/scripts/vk-common.mjs` does). `ZK_WATCHTOWER_VKEY` names the
   refresh key; the open and settle keys are read from the same folder. Rebuild the
   image with every program upgrade: a watchtower built before one no longer matches the program and halts.
-- **The program on chain is read, not assumed** (`watchtower-live.ts`). At start and then on every pass the service checks the program
-  data account of `ZK_PROGRAM_ID` (its owner, the program's link to it and the deploy slot), and reads the whole program again when the
-  slot moved or once a minute. The proof marker found there must equal the IDL's. While it differs or cannot be read, nothing is sent,
-  no ladder is set aside or restored, uploads answer `503 retry`, and the operator is alerted (`program-proof`). Stored ladders stay.
-  It is read again, without waiting for the minute, before any position is treated as `outdated`.
-- **A ladder is set aside, not deleted.** A drop reason must hold on 3 reads with at least 150 slots from first to last, each at a
-  context slot no older than the one the upload was checked at. When two or more covered positions, and more than half of them, read as
-  missing at once, the loop takes it for an RPC fault: nothing is set aside on that read and the operator is alerted (`rpc-fault`). A
-  set-aside ladder is kept for 7 days (at most 200 and 32 MB) and put back by the loop when the position reads healthy again and the
-  caps still have room. When the set-aside space is full, further ladders stay where they are, unused, and nothing is evicted. An
-  owner's delete removes a set-aside copy too, and a newer upload replaces it.
+- **The program on chain is read, not assumed** (`watchtower-live.ts`). On every pass the service reads the header of the program data
+  account of `ZK_PROGRAM_ID` and the proof marker in it; the whole program is read only at start and after a new deploy (a new slot in
+  the header). The marker must equal the IDL's.
+  - **It differs:** nothing is sent, dropped or restored, uploads answer `503 retry`, `/health` turns 503, and the operator is alerted
+    (`program-proof`). Stored ladders stay. A later failed read does not clear this.
+  - **It cannot be read:** refreshes are still sent (the program refuses a wrong proof itself), but nothing is dropped or restored and no
+    position is called `outdated`. The same alert is raised.
+- **Finished positions are removed.** When the position is read with the ladder's own owner and commitment as `Closed`, `Forfeited` or
+  `Done`, it can never open again, and its ladder is deleted.
+- **Everything else is set aside, not deleted.** Any other drop reason could come from a bad read. It must hold, like the one above, on
+  3 reads with at least 150 slots from first to last, each at a context slot no older than the one the upload was checked at. A
+  set-aside ladder is put back when its own position reads healthy again and the caps have room. It is kept for 7 days at most: 20 per
+  owner and 200 (32 MB) in all, the oldest going first when more are needed. An owner's delete removes it, and a newer upload replaces it.
+- **RPC faults.** When two or more positions go missing between two reads, and they are more than half of those not already missing, the
+  loop takes it for a fault: nothing is set aside while it lasts and the operator is alerted (`rpc-fault`). Restores and the removal of
+  finished positions go on.
+- **One ladder never stops the pass.** Refreshes are sent before anything is dropped or restored. A step that fails for one ladder (a
+  full disk, a file that is gone) is logged, raises `pass-errors`, and is tried again; a missing file counts as already gone.
 - **The page.** The pilot page mentions the watchtower (the warning of section 5) only when it is built with `VITE_ZK_WATCHTOWER=1`.
   Unset, which is the default, the page is unchanged. Set it only once a watchtower is running for that deployment.
 - **Container.** Read-only root, no added capabilities, `no-new-privileges`, uid 1000, 512 MB and 128 processes, no published port. With
@@ -369,11 +379,12 @@ The owner's own refresh uses up one seq. The ladder then continues from the next
      (10,000; capped at 1,000,000; 0 turns it off). `ZK_WATCHTOWER_CONCURRENCY` (8) are in flight at once, one per position. The pass
      waits a few seconds for each confirmation; a send that never returns stops holding its position after 30 s. A failure backs that
      position off for 5, 15, then 30 s.
-  4. Set aside dead ladders (above), only the one the pass read: an upload that replaced it meanwhile stays. Restore those that are
-     healthy again.
+  4. Remove or set aside dead ladders (above), only the one the pass read: an upload that replaced it meanwhile stays. Restore those
+     that are healthy again.
+  A chain read that takes over 30 s is given up; the pass fails and the next one starts.
   5. Tell the trader once per ladder and reason. Until W PR6 these notices are only logged, with short ids.
 - **Operator alerts** through `client/src/monitor.ts`, to `ZK_WATCHTOWER_WEBHOOK` (or `ALERT_WEBHOOK_URL`): the program not matching
-  (`program-proof`); a suspected RPC fault (`rpc-fault`); a position's refresh failing or staying unconfirmed 3 times in a row; any forfeit of a watched position and any market whose max rate change dropped its ladders (each stays raised for an
+  (`program-proof`); a suspected RPC fault (`rpc-fault`); ladder steps failing (`pass-errors`); a position's refresh failing or staying unconfirmed 3 times in a row; any forfeit of a watched position and any market whose max rate change dropped its ladders (each stays raised for an
   hour); the key under 0.2 SOL; due refreshes left waiting by the per-pass cap. `/health` answers 503 once no pass has finished for
   60 s (or 6 intervals).
 - **Not yet alerted:** a refresh that lands later than 30 s, a `params_version` change (its ladders are still dropped), RPC lag. These
@@ -396,7 +407,7 @@ The owner's own refresh uses up one seq. The ladder then continues from the next
 4. Check it: `docker compose exec zk-watchtower node -e "fetch('http://localhost:8794/health').then(r=>r.text()).then(console.log)"`.
 5. **A low-SOL alert:** top the key up. Refreshes fail without fees, and each failure backs off.
 6. **A refresh keeps failing:** read the log line for that position's short id. A refused proof usually means the position moved on
-   (its ladder is set aside after a few reads); an RPC error clears by itself.
+   (its ladder is removed or set aside after a few reads); an RPC error clears by itself.
 7. **A forfeit alert:** check whether the watchtower was down or backed off at that time (`docker compose logs zk-watchtower`). Tell the
    trader they can claim within 7 days.
 8. **It exits with code 2:** its key is a market's authority. Make a new key (step 1); never reuse the keeper's.
@@ -405,10 +416,13 @@ The owner's own refresh uses up one seq. The ladder then continues from the next
     hand. To remove the container: `docker compose --profile watchtower down zk-watchtower`.
 11. **An `outdated` alert:** expected once after a program upgrade, for positions opened before it; their owners refund them on the pilot
     page.
-12. **A `program-proof` alert:** nothing is refreshed while it is raised. If the program was upgraded, rebuild the image from the same
-    version and run step 3; stored ladders stay. If it was not, check `ZK_RPC_URL` and `ZK_PROGRAM_ID`.
-13. **An `rpc-fault` alert:** check the RPC endpoint and that it serves the right cluster. Nothing is set aside while it is raised. If
-    the positions really are gone, their ladders stay until the owners delete them or other positions outnumber them.
+12. **A `program-proof` alert:** if the message says halted, nothing is refreshed: rebuild the image from the program's version and run
+    step 3 (stored ladders stay), or check `ZK_RPC_URL` and `ZK_PROGRAM_ID`. If it says the program could not be read, refreshes go on;
+    check the RPC endpoint and its limits.
+13. **An `rpc-fault` alert:** check the RPC endpoint and that it serves the right cluster. If the positions really are gone, their
+    ladders stay on disk, unused and outside the position caps, until enough other positions are covered to outnumber them, their owners
+    delete them, or you delete their files.
+14. **A `pass-errors` alert:** check free space on the data volume, then the log for the short ids.
 
 ### Key pool and public log (attack review, stage 3)
 
