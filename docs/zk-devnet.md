@@ -82,7 +82,7 @@ Only a `--features devnet` build can use the Authority price source (`set_mark`)
 
 ### 3. DEV proving keys (rule, Ruling R1)
 
-The `zk/build/*_final.zkey` files must be the ones that produced `programs/ringside_zk_perps/src/vk.rs`. **Never rerun `npm run setup:dev` in `zk/` without regenerating `vk.rs` and redeploying the program**, or every proof fails on chain. Check before deploying (uses the same zkeys and the `.so` you just built, at the id it declares; needs the local validator tooling):
+The `zk/build/*_final.zkey` files must be the ones that produced `programs/ringside_zk_perps/src/vk.rs`. **Never rerun `npm run setup:dev` in `zk/` without regenerating `vk.rs` and redeploying the program**, or every proof fails on chain. New keys also need a new proof version before `vk.rs` can be exported (`node scripts/new-proof-version.mjs "<what changed>"`, then `node scripts/export-vk.mjs`). Check before deploying (uses the same zkeys and the `.so` you just built, at the id it declares; needs the local validator tooling):
 
 ```bash
 cd client && ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int

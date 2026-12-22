@@ -115,7 +115,10 @@ keeps refreshing it has no such limit, so chase those owners. If waiting is not 
 `docs/zk-devnet.md` step 1 (path B: `$ID` is the new one), so that the program tested here is the program deployed:
 
 ```bash
-cd zk && npm ci && npm run setup:dev     # BLS12-381 DEV keys into zk/build, writes zk/spec/vkeys and vk.rs
+cd zk && npm ci
+npm run setup:dev                         # BLS12-381 DEV keys into zk/build and zk/spec/vkeys; fails at its last step, export-vk, as new keys have no version yet
+node scripts/new-proof-version.mjs "<what changed>"   # then export-vk writes vk.rs; commit zk/spec/proof-versions.json with it
+node scripts/export-vk.mjs
 npm run fixtures                          # tests/fixtures/zk, bound to the dev program id
 cd .. && ( . scripts/sbf-common.sh && require_sbf_toolchain && sbf_build -p ringside_zk_perps -- --features devnet && require_sbpfv3 target/deploy/ringside_zk_perps.so )
 cd client && ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int   # proves on a local validator (4.3.0 or later), at $ID, with these keys

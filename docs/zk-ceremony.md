@@ -127,8 +127,15 @@ with the round's verifying keys in `zk/spec/vkeys/`, before the export runs.
 carries them (`vkeyHash` in `zk/scripts/vk-common.mjs`), not of the JSON file.
 
 ```
-cd zk && node scripts/export-vk.mjs --ceremony <folder with the phase 1 file and the final zkeys>
+cd zk && node scripts/new-proof-version.mjs "ceremony round <N> keys"
+node scripts/export-vk.mjs --ceremony <folder with the phase 1 file and the final zkeys>
 ```
+
+The first command comes before every export of changed keys: it appends an entry to `zk/spec/proof-versions.json` for
+the keys now in `zk/spec/vkeys`, and `export-vk.mjs` refuses keys that the last entry does not name. The entry's number
+is `PROOF_VERSION` in `vk.rs`, which every position records when it is opened. After an upgrade to the new keys, a
+position with an earlier number cannot be refreshed or settled: its owner gets the collateral back
+(`refund_outdated`), so drain first. Commit `proof-versions.json` with `vk.rs`. The list is append-only.
 
 The export writes `VK_IS_DEV = false` only if all of this holds:
 
@@ -158,7 +165,7 @@ public verifier and to review of the manifest and transcript.
 
 ## Landing the keys
 
-- The export above writes `vk.rs`; the final zkey hashes are in the committed manifest. A non-devnet build of the
+- The export above writes `vk.rs` with the new proof version; the final zkey hashes are in the committed manifest. A non-devnet build of the
   program refuses DEV keys.
 - To build: the page loads prover files named by their hash and checks the hash before proving, so a browser cannot
   keep a stale file after keys change.

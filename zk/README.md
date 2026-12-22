@@ -123,7 +123,7 @@ cd zk && npm ci && npm test
 `npm test` compiles the circuits itself (circom2 wasm via a shim) and checks the spec, the committed fixtures
 and verifying keys. It does not need the dev zkeys, so a fresh checkout is enough. It also rebuilds the circuits and
 compares them with `spec/build-hashes.json`, and runs `scripts/check-vk.mjs`, which ties each committed vkey to its
-circuit's hash. After an intended circuit change, `npm run setup:dev` updates the hashes and the keys together.
+circuit's hash. After an intended circuit change, follow [Regenerating keys and fixtures](#regenerating-keys-and-fixtures).
 
 ## The proof curve
 
@@ -185,6 +185,16 @@ subspace passes the single S-box and returns to itself within that many rounds. 
 matrices are the reference script's own (they give its test vectors), but an outside review of these parameters is
 still wanted before mainnet.
 
+## Proof versions
+
+Every set of verifying keys has a number in `spec/proof-versions.json` (append-only, with a sha256 of the three keys).
+`vk.rs` carries the last one as `PROOF_VERSION`, each position records it when it is opened, and `export-vk.mjs` and
+`check-vk.mjs` refuse keys that the last entry does not name. Whenever keys change (a circuit change, new development
+keys or the ceremony's), or the public-input encoding changes under the same keys, run
+`node scripts/new-proof-version.mjs "<what changed>"` before `node scripts/export-vk.mjs`. After the program is upgraded,
+positions opened under an earlier version cannot be refreshed or settled: `refund_outdated` returns their collateral,
+with no profit or loss. Drain before upgrading.
+
 ## Regenerating keys and fixtures
 
 Needed only when a circuit, the public-input layout, the test parameters or the dev keys change.
@@ -192,8 +202,10 @@ Needed only when a circuit, the public-input layout, the test parameters or the 
 ```
 cd zk
 npm run setup:dev      # DEV keys only (VK_IS_DEV = true): records the circuit hashes, local setup into zk/build/,
-                       # writes spec/vkeys/*, spec/dev-vkeys.json and spec/vkey-provenance.json, then
-                       # scripts/export-vk.mjs rewrites programs/ringside_zk_perps/src/vk.rs
+                       # writes spec/vkeys/*, spec/dev-vkeys.json and spec/vkey-provenance.json. With new keys its
+                       # last step, export-vk, refuses and the command fails; that is expected. Go on:
+node scripts/new-proof-version.mjs "what changed"   # appends the new keys to spec/proof-versions.json
+node scripts/export-vk.mjs                          # rewrites programs/ringside_zk_perps/src/vk.rs
 npm run params         # only if the test parameters change: rewrites spec/test-params.json
                        # (needs the gitignored dev keypair target/deploy/ringside_zk_perps-keypair.json)
 npm run fixtures       # rewrites tests/fixtures/zk/*.json (open, refresh, settle proofs)
