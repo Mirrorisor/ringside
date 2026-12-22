@@ -120,6 +120,13 @@ function memoryOf(store: LadderStore): Memory {
   return m;
 }
 
+/** The chain says this ladder's own position (same owner and commitment) is over: no later read can say otherwise. */
+function finished(st: WatchedState, l: LadderHeader): boolean {
+  const a = st.account;
+  return !!a && FINAL.includes(a.status) && a.owner.equals(l.owner)
+    && a.commitment.length === l.commitment.length && a.commitment.every((x, i) => x === l.commitment[i]);
+}
+
 /** Counts a read that gives `a`; true once it has held long enough to act on. */
 function confirmed(m: Memory, a: DropAction, slot: number): boolean {
   const k = a.account.toBase58();
@@ -198,28 +205,22 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
     try { await d.notify?.({ account, owner: owners.get(hash)!, hash, reason }); } catch { /* a notice never stops the pass */ }
   };
   const refreshed = async (account: PublicKey, s: Sent, signature: string | undefined) => {
-    memory.sent.delete(account.toBase58());
-    d.backoff.succeeded(account);
     d.refreshLog?.add("refresh", account, s.refresher, { seq: s.seq, range: s.range, signature });
     res.refreshed++;
     log(`refreshed ${short(account)} seq ${s.seq} range ${s.range}`);
     await tell(account, s.hash, "refreshed", false);
   };
 
-  // A refresh that was not confirmed in time, on a position whose seq has moved since: was it ours?
-  for (const [k, s] of memory.sent) {
+  // Refreshes not confirmed in time, on positions whose seq has moved since. Whether they were ours is asked after this pass's sends.
+  const late: [PublicKey, Sent][] = [];
+  for (const [k, sent] of memory.sent) {
     const held = stored.find((x) => x.ladder.account.toBase58() === k);
-    if (!held) { memory.sent.delete(k); continue; }
     const account = states.get(k)?.account;
-    if (!account || account.seq <= s.seq) continue;
-    try {
-      let signature: string | undefined;
-      for (const sig of s.signatures) if (!d.landed || (await within(DEFAULT_SEND_TIMEOUT_MS, d.landed(sig)))) signature = sig;
-      if (signature) await refreshed(held.ladder.account, s, signature);
-      else { memory.sent.delete(k); d.backoff.succeeded(held.ladder.account); }
-    } catch {
-      // asked again on the next pass
-    }
+    if (held && (!account || account.seq <= sent.seq)) continue;
+    memory.sent.delete(k);
+    if (!held) continue;
+    d.backoff.succeeded(held.ladder.account);
+    late.push([held.ladder.account, sent]);
   }
 
   const due: RefreshAction[] = [];
@@ -240,6 +241,8 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
   const idle = due.filter((a) => !((memory.inFlight.get(a.account.toBase58()) ?? 0) > Date.now()));
   const queue = idle.slice(0, d.maxSends ?? DEFAULT_MAX_SENDS);
   res.deferred = idle.length - queue.length;
+  /** A send of ours has confirmed: nothing is waiting on this position any more. */
+  const done = (account: PublicKey) => { memory.sent.delete(account.toBase58()); d.backoff.succeeded(account); };
   const one = async (a: RefreshAction) => {
     const k = a.account.toBase58();
     const until = Date.now() + (d.inFlightMaxMs ?? DEFAULT_IN_FLIGHT_MAX_MS);
@@ -255,6 +258,7 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
         sending,
         new Promise<never>((_, reject) => { timer = setTimeout(() => { stopped = true; reject(new Unconfirmed("not confirmed in time")); }, d.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS); }),
       ]);
+      done(a.account);
       await refreshed(a.account, mine, sig || undefined);
     } catch (e) {
       if (e instanceof Unconfirmed) {
@@ -264,7 +268,11 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
         res.unconfirmed!++;
         log(`refresh not confirmed yet ${short(a.account)} seq ${a.seq}`);
         // A send that answers after the pass stopped waiting has confirmed.
-        if (stopped) void sending.then((sig) => (memory.sent.get(k) === mine ? refreshed(a.account, mine, sig || undefined) : undefined)).catch(() => {});
+        if (stopped) void sending.then((sig) => {
+          if (memory.sent.get(k) !== mine) return;
+          done(a.account);
+          return refreshed(a.account, mine, sig || undefined);
+        }).catch(() => {});
         return;
       }
       // A mark that went stale under the transaction is no fault of the position: the next fresh mark is tried at once.
@@ -281,6 +289,17 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
     while (next < queue.length) await one(queue[next++]);
   }));
 
+  for (const [account, sent] of late) {
+    try {
+      let signature: string | undefined;
+      for (const sig of sent.signatures) if (!d.landed || (await within(DEFAULT_SEND_TIMEOUT_MS, d.landed(sig)))) signature = sig;
+      if (signature) await refreshed(account, sent, signature);
+    } catch {
+      // asked again on the next pass, unless a newer send has taken its place
+      if (!memory.sent.has(account.toBase58())) memory.sent.set(account.toBase58(), sent);
+    }
+  }
+
   // Dead ladders. A finished position's goes for good; a reason a bad read could produce only sets it aside.
   for (const a of judge ? drops : []) {
     const held = d.store.get(a.account);
@@ -288,8 +307,7 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
     const slot = st.slot ?? read.slot;
     // Only the ladder this pass looked at, on a read no older than its upload's.
     if (held?.hash !== a.hash || slot < held.slot) continue;
-    const final = !!st.account && FINAL.includes(st.account.status) && st.account.owner.equals(held.ladder.owner)
-      && st.account.commitment.length === held.ladder.commitment.length && st.account.commitment.every((x, i) => x === held.ladder.commitment[i]);
+    const final = finished(st, held.ladder);
     if (!final && res.rpcFault) { memory.drops.delete(a.account.toBase58()); continue; }
     if (!confirmed(memory, a, slot)) continue;
     const forfeited = a.reason === "closed" && st.account?.status === "Forfeited";
@@ -312,7 +330,13 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
     if (!states.has(account.toBase58()) || d.store.get(account)) continue;
     step("restore", account, () => {
       const st = stateOf(account);
-      if (!st.market || (st.slot ?? read.slot) < s.slot) return;
+      const slot = st.slot ?? read.slot;
+      if (slot < s.slot) return;
+      if (finished(st, s.ladder)) {
+        if (confirmed(memory, { kind: "drop", account, hash: s.hash, reason: "closed" }, slot)) d.store.delete(account);
+        return;
+      }
+      if (!st.market) return;
       const a = planOne({ ladder: s.ladder, hash: s.hash, account: st.account, entry: st.entry, market: st.market, proofAt: () => undefined }, d.watchtower, now, undefined, d.pool, d.proof);
       if (a.kind === "drop" || !uploadAfterDelete(s.issued, d.store.tombstone(account), s.ladder.owner) || d.room?.(s.ladder, s.size) === false) return;
       if (!d.store.restore(account)) return;

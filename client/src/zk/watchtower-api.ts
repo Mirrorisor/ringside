@@ -439,9 +439,12 @@ function judge(d: ApiDeps, flight: Inflight, l: { account: PublicKey; owner: Pub
   flight.decide("owner");
 }
 
-/** Runs the proof checks, at once or in a queue; `urgent` ones go first. */
-export type Schedule = (job: () => Promise<UploadResult>, urgent: boolean) => Promise<UploadResult>;
-const atOnce: Schedule = (job) => job();
+/** Where the proof checks run: at once, or in a queue that may be full. `urgent` ones go first. */
+export interface Schedule {
+  full: (urgent: boolean) => boolean;
+  run: (job: () => Promise<UploadResult>, urgent: boolean) => Promise<UploadResult>;
+}
+const atOnce: Schedule = { full: () => false, run: (job) => job() };
 
 /** What `startUpload` hands back once the cheap checks pass: run it to do the chain checks and then, through `schedule`, the proofs. */
 export interface PendingUpload {
@@ -515,7 +518,11 @@ export function startUpload(bytes: Uint8Array, issued: number, signatureB64: str
       const upload: Upload = { bytes, l, hash, issued, d, flight, ip, credit: creditHeader };
       try {
         const checked = await checkChain(upload, place);
-        return "ok" in checked ? checked : await schedule(() => checkProofs(upload, checked), urgent);
+        if ("ok" in checked) return checked;
+        // Charged only for proofs that will be checked; nothing is awaited between the look at the queue and taking a place in it.
+        if (schedule.full(urgent)) return refuse(503, "busy");
+        const unpaid = chargeProofs(upload);
+        return unpaid ?? (await schedule.run(() => checkProofs(upload, checked), urgent));
       } finally { release(); }
     },
   };
@@ -595,7 +602,7 @@ interface Upload { bytes: Uint8Array; l: Ladder; hash: string; issued: number; d
  * Checks 5 to 9: the chain as it is now. Answers the upload when it is refused, or is the held ladder again; otherwise hands back the
  * account, whose values the proofs are checked against.
  */
-async function checkChain({ bytes, l, hash, issued, d, flight, ip, credit }: Upload, place: { ready: Promise<void>; done: () => void }): Promise<UploadResult | { a: ChainAccount; slot: number }> {
+async function checkChain({ bytes, l, hash, issued, d, flight, credit }: Upload, place: { ready: Promise<void>; done: () => void }): Promise<UploadResult | { a: ChainAccount; slot: number }> {
   const cfg = d.config;
   const first = d.store.get(l.account);
   if (first && !first.ladder.owner.equals(l.owner)) return refuse(409, "owner");
@@ -652,11 +659,15 @@ async function checkChain({ bytes, l, hash, issued, d, flight, ip, credit }: Upl
     const held = again.existing, at = Math.max(held.issued, issued);
     return { ok: true, stored: at > held.issued ? d.store.put(bytes, at, Math.max(held.slot, s.slot ?? 0)) : held, replaced: true };
   }
-  // The budgets count the proofs to be checked; a made-up account or a stale ladder has cost none.
-  const proofs = l.depth * l.proofs[0].length;
+  return { a, slot: s.slot ?? 0 };
+}
+
+/** The budgets count the proofs to be checked; a made-up account or a stale ladder has cost none. */
+function chargeProofs({ l, d, ip }: Upload): Refusal | undefined {
+  const cfg = d.config, proofs = l.depth * l.proofs[0].length;
   if (ip !== undefined && !charge(d, "ip", ipKey(ip), proofs, cfg.maxProofsPerIp ?? DEFAULT_PROOFS_PER_IP)) return refuse(429, "rate");
   if (!charge(d, "owner", l.owner.toBase58(), proofs, cfg.maxProofsPerOwner ?? DEFAULT_PROOFS_PER_OWNER)) return refuse(429, "rate");
-  return { a, slot: s.slot ?? 0 };
+  return undefined;
 }
 
 /** Check 10 and the store. Run one at a time. */
@@ -1089,7 +1100,7 @@ export function watchtowerHandler(d: ApiDeps): (req: http.IncomingMessage, res: 
         const credit = header(req, "ringside-credit");
         const p = startUpload(body, parseIssued(header(req, "x-ringside-issued")), header(req, "x-ringside-signature"), d, clientIp(req), (urgent) => queue.full(urgent), credit);
         if (!("run" in p)) return send(res, p.status, { error: p.error }, p.error === "retry" ? { "retry-after": "30" } : undefined);
-        const r = await p.run(undefined, (job, urgent) => (queue.full(urgent) ? Promise.resolve(refuse(503, "busy")) : queue.run(job, urgent)));
+        const r = await p.run(undefined, { full: (urgent) => queue.full(urgent), run: (job, urgent) => queue.run(job, urgent) });
         if (!r.ok) return send(res, r.status, { error: r.error }, r.error === "retry" ? { "retry-after": "30" } : undefined);
         const l = r.stored.ladder;
         return send(res, r.replaced ? 200 : 201, { ladder: r.stored.hash, firstSeq: l.firstSeq.toString(), depth: l.depth });

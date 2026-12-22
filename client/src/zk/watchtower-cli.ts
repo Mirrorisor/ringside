@@ -165,7 +165,8 @@ async function main() {
       // A balance that cannot be read holds back no other alert.
       const balance = await within(10_000, Promise.all(signers.map((k) => conn.getBalance(k.publicKey, "confirmed"))))
         .then((balances) => BigInt(Math.min(...balances)), () => undefined);
-      await monitor.update(operatorConditions(r, { balanceLamports: balance, backoff, covered: store.all().map((s) => s.ladder.account), nowMs: Date.now(), events }));
+      // Not waited for: a slow webhook must not delay the next pass.
+      void monitor.update(operatorConditions(r, { balanceLamports: balance, backoff, covered: store.all().map((s) => s.ladder.account), nowMs: Date.now(), events })).catch(() => {});
       // A halted pass refreshed nothing: /health says so.
       if (!r.halted) monitor.tickSucceeded();
     } catch (e) {

@@ -1077,3 +1077,50 @@ test("R3-L4: storage that throws does not lose a finished ladder", async () => {
   const l = await build(p, Q64, { buckets, confirmUnknownBucket: () => true });
   assert.equal(l.depth, 1);
 });
+
+// ---- found on the last read of the pass, the delete and the caps -------------------------------------------------------------------------
+
+test("R4: asking whether a late refresh landed never delays the sends", async () => {
+  const { dir, store } = storedDir([ACCOUNT]);
+  try {
+    let sends = 0, answer;
+    const w = passer(store, {
+      send: async () => { if (sends++ === 0) throw new chainMod.Unconfirmed("not confirmed in time", "first"); return "second"; },
+      landed: () => new Promise((r) => { answer = r; }),
+    });
+    await w.pass();
+    w.state = (a) => healthy(a, { seq: 2n }); // moved, and due again
+    const pass = w.pass();
+    await settle();
+    assert.equal(sends, 2, "sent while the question is still open");
+    answer(true);
+    await pass;
+    assert.deepEqual(w.deps.refreshLog.page(0, 100).lines.map((l) => l.signature).sort(), ["first", "second"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R4: the loop does not wait for the alert webhook", () => {
+  assert.match(readFileSync(root("client/src/zk/watchtower-cli.ts"), "utf8"), /void monitor\.update\(/);
+});
+
+test("R4: a proof queue that filled during the chain read costs no proof budget", async () => {
+  const d = deps({ config: { maxProofsPerOwner: 2 * 11 } });
+  const u = upload(ladder());
+  const p = api.startUpload(u.enc, u.issued, u.sig, d);
+  assert.deepEqual(await p.run(undefined, { full: () => true, run: (job) => job() }), { ok: false, status: 503, error: "busy" });
+  assert.equal((await put(d, u)).ok, true);
+});
+
+test("R4: a set-aside copy of a position that then finishes is deleted", async () => {
+  const { dir, store } = storedDir([ACCOUNT]);
+  try {
+    store.setAside(ACCOUNT, "entry", NOW);
+    const w = passer(store);
+    w.state = (a) => healthy(a, { status: "Done" });
+    await w.pass();
+    assert.ok(store.aside(ACCOUNT), "not on one read");
+    await w.passes(3);
+    assert.equal(store.aside(ACCOUNT), undefined);
+    assert.deepEqual(files(dir), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
