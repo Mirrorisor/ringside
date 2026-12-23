@@ -345,7 +345,9 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
       return { ...base, status: v.status, pnlHidden: !show, ...(show && v.closeMarkQ64 > 0n ? { closedPnl: quantoPnl(r.side, N, E, v.closeMarkQ64).toString() } : {}) };
     }
     // Only theses about a listed market: one posted before a market was delisted is hidden, as its positions are.
-    const theses = store.listZkTheses(coin, FEED_THESES).filter((t) => listedCoins.has(t.coin.toUpperCase()));
+    const thesisRows = store.listZkTheses(coin, FEED_THESES);
+    const complete = rows.length < FEED_POSITIONS && thesisRows.length < FEED_THESES;
+    const theses = thesisRows.filter((t) => listedCoins.has(t.coin.toUpperCase()));
     const cited = new Map<string, ZkAccountView | null | undefined>();
     const accts = [...new Set(theses.map((t) => t.account).filter((a): a is string => !!a))];
     for (let i = 0; i < accts.length; i += FETCH_BATCH) {
@@ -360,7 +362,7 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
       const v = cited.get(t.account);
       return v && commitment !== null && hexOf(v.commitment) === commitment ? t : { ...t, account: null };
     });
-    return { positions, theses: out };
+    return { positions, theses: out, complete };
   }
 
   async function viewKey(ctx: ZkRouteCtx) {

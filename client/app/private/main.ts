@@ -9,7 +9,7 @@ import { Connection, PublicKey, SendTransactionError, Transaction, TransactionMe
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import {
   signInMessageV2, viewKeyFingerprint, deriveKeys, newOpening, positionOpening, sealShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  findKeySet, legacySeed, openShareAny, payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
+  findKeySet, legacySeed, openShareAny, payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, settleAndCloseIx, closeAccountIx, parsePriorityFee, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
@@ -43,6 +43,7 @@ import {
 } from "../../src/zk/index";
 import { initialKeyringPanel, passkeyGate, passkeySetupsOn, reduceKeyring, walletSignInAllowed, KEYRING_COPY, type KeyringEvent, type KeyringPanel } from "../../src/zk/page/keyring";
 import { listWaysIn, idFromHex, reduceManage, initialManage, MANAGE_COPY, type ManageEvent, type ManagePanel, type WayIn } from "../../src/zk/page/manage";
+import { sendSettle, settleCloseDecision, sharedAccounts } from "../../src/zk/page/settleclose";
 
 // CR-14: build-time cluster (VITE_ZK_CLUSTER), devnet unless the build sets mainnet.
 // @ts-ignore Vite replaces this literal expression at build time
@@ -63,6 +64,9 @@ try { if (cfg.programId) programId = new PublicKey(cfg.programId); } catch { mis
 // @ts-ignore Vite replaces this literal expression at build time
 let expectedAuthority = ((import.meta.env.VITE_ZK_AUTHORITY ?? "") as string).trim();
 try { if (expectedAuthority) expectedAuthority = new PublicKey(expectedAuthority).toBase58(); } catch { missing.push("VITE_ZK_AUTHORITY"); }
+// Optional priority fee for proof transactions, in micro-lamports per compute unit (src/zk/program.ts). Unset on devnet.
+// @ts-ignore Vite replaces this literal expression at build time
+const priorityMicroLamports = parsePriorityFee(import.meta.env.VITE_ZK_PRIORITY_FEE as string | undefined);
 // Social service (public positions, theses). Same-origin /social by default; VITE_ZK_SOCIAL overrides; "off" disables the social sections.
 // @ts-ignore Vite replaces this literal expression at build time
 const socialCfg = ((import.meta.env.VITE_ZK_SOCIAL ?? "") as string).trim();
@@ -454,7 +458,7 @@ async function doOpen() {
     if (!bandNear(m2.view.bandBps, band.lo, band.hi, m2.view.markQ64) || !rangeOnGrid(m2.view.rangeWidthsBps, range.lo, range.hi, m2.view.markQ64))
       throw new Error(COPY.priceMoved);
     dispatch({ type: "busy", label: "Sending to the chain" });
-    await send(await requestOpenIx(p, { marketId, owner, accountId, ownerUsdc: usdc, commitment: be32(opening.commitment), tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo: opening.memo, remaining: priceRemaining(m.source) }), allowed);
+    await send(await requestOpenIx(p, { marketId, owner, accountId, ownerUsdc: usdc, commitment: be32(opening.commitment), tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo: opening.memo, remaining: priceRemaining(m.source), priceKind: m.view.priceKind, priorityMicroLamports }), allowed);
   });
 }
 const COPY_PROVING = COPY.proving;
@@ -487,7 +491,7 @@ async function doRefresh(account: string, manual: boolean) {
     dispatch({ type: "busy", label: COPY_PROVING });
     const proof = await prove("refresh", w, await files("refresh"));
     dispatch({ type: "busy", label: "Sending to the chain" });
-    await send(await refreshIx(p, { marketId, owner, accountId: big(a.accountId), lo: range.lo, hi: range.hi, iProof, proof, remaining: priceRemaining(m.source) }));
+    await send(await refreshIx(p, { marketId, owner, accountId: big(a.accountId), lo: range.lo, hi: range.hi, iProof, proof, remaining: priceRemaining(m.source), priceKind: m.view.priceKind, priorityMicroLamports }));
   });
 }
 function autoRefresh() {
@@ -522,6 +526,7 @@ async function doSettle(account: string) {
   await run("Preparing your settlement", async () => {
     const { program: p } = chainSetup();
     const owner = external!.owner;
+    const same = sameSession();
     const pk = new PublicKey(account);
     const marketId = pos.marketId;
     const a = await (p.account as any).zkAccount.fetch(pk);
@@ -540,8 +545,31 @@ async function doSettle(account: string) {
     const proof = await prove("settle", w, await files("settle"));
     dispatch({ type: "busy", label: "Sending to the chain" });
     const ata = createAssociatedTokenAccountIdempotentInstruction(owner, dest, owner, mint);
-    await send([ata, ...(await settleIx(p, { marketId, owner, accountId: big(a.accountId), dest, p: P, proof }))]);
+    const args = { marketId, owner, accountId: big(a.accountId), dest, p: P, proof, priceKind: m.view.priceKind, priorityMicroLamports };
+    // Settle and reclaim the rent in one transaction, unless something on the social service may still read this account (src/zk/page/settleclose.ts).
+    const { close } = settleCloseDecision(account, { socialOn: socialBase !== "", feed: await feedFor(marketId), revealed: social.revealed, given: await sharedAccounts(socialBase ? socialApi : null) });
+    const done = await sendSettle({
+      close, send,
+      still: () => { if (!same()) throw new Error("The connected wallet changed, so nothing was sent. Try again."); },
+      alone: async () => [ata, ...(await settleIx(p, args))],
+      combined: async () => [ata, ...(await settleAndCloseIx(p, args))],
+      simulate: (ixs) => simulate(owner, ixs),
+    });
+    if (done === "closed") { forgetOpening(account); keyFor.delete(account); }
   });
+}
+/** The social feed of a market's coin, read now; null when the social service is off, the coin is unknown or the read fails. */
+async function feedFor(marketId: number) {
+  const coin = state.markets.find((m) => m.id === marketId)?.coin;
+  if (!socialBase || !coin || coin.startsWith("#")) return null;
+  try { return await socialApi.feed(coin); } catch { return null; }
+}
+/** Simulates what the wallet would be asked to sign. */
+async function simulate(payer: PublicKey, ixs: TransactionInstruction[]) {
+  const { connection: conn } = chainSetup();
+  const bh = await conn.getLatestBlockhash("confirmed");
+  const tx = new VersionedTransaction(new TransactionMessage({ payerKey: payer, recentBlockhash: bh.blockhash, instructions: ixs }).compileToV0Message());
+  return (await conn.simulateTransaction(tx, { sigVerify: false, commitment: "confirmed" })).value;
 }
 
 // ---- OC-07 self-fill and ZKP-04 claims --------------------------------------------------------------------------------------------

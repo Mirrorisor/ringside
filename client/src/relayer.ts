@@ -50,6 +50,8 @@
  *   - the separate sponsor service (sponsor.ts) still writes matching
  *     timestamps for client and user. Known, out of scope here;
  *   - the relayer logs signatures and refusal codes, not IPs.
+ *
+ * v1 transactions (SIMD-0385) are refused unless RELAYER_ACCEPT_V1=1; set it only where the cluster is known to take them.
  */
 import { createHmac, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -116,11 +118,16 @@ export type { Accepted, Refusal };
 
 type Decoded = { ok: true; tx: Transaction; feePayer: Address; instructions: Ix[]; signers: Address[] };
 
-/** Decode and run the static checks. Exported for tests. */
-export function inspect(wireBase64: string, relayer: Address, sponsoredMints: readonly Address[] = DEFAULT_SPONSORED_MINTS, minRingsWithdrawal = DEFAULT_RINGS_MIN_SPONSORED_WITHDRAWAL): Decoded | Refusal {
-  const d = decodeWire(wireBase64, relayer);
+/** Decode and run the static checks. Exported for tests. `v1` set: v1 transactions are accepted, within that fee cap. */
+export function inspect(wireBase64: string, relayer: Address, sponsoredMints: readonly Address[] = DEFAULT_SPONSORED_MINTS, minRingsWithdrawal = DEFAULT_RINGS_MIN_SPONSORED_WITHDRAWAL, v1?: { maxFeeLamports: bigint }): Decoded | Refusal {
+  const d = decodeWire(wireBase64, relayer, { acceptV1: !!v1 });
   if (!d.ok) return d;
   const { tx, feePayer, instructions } = d;
+  // A v1 message states its flat fee, so it is capped here too, before any RPC call (the quoted fee is checked again after).
+  if (d.v1) {
+    const fee = d.v1.priorityFeeLamports + 5_000n * BigInt(d.signerSlots.length);
+    if (fee > v1!.maxFeeLamports) return refuse(403, "fee_too_high", `Network fee ${fee} is over the ${v1!.maxFeeLamports} lamport cap.`, { details: { fee, cap: v1!.maxFeeLamports } });
+  }
   for (const [i, ix] of instructions.entries()) {
     const relayerAt = ix.accounts.flatMap((a, j) => (a.address === relayer ? [j] : []));
     const verdict = checkInstruction(ix, relayerAt, instructions, sponsoredMints, minRingsWithdrawal);
@@ -305,6 +312,8 @@ export interface RelayerOptions {
   sponsoredMints?: readonly Address[];
   /** Smallest Rings withdrawal whose recipient ATA is created (base units). Default 5 USDC. */
   ringsMinWithdrawal?: bigint;
+  /** Sponsor v1 transactions (SIMD-0385) too. Off until the cluster is known to take them. */
+  acceptV1?: boolean;
   /** Optional second layer for client keys: HMAC(HMAC(secret, day salt), ip). At least 32 characters. */
   ipSecret?: string;
 }
@@ -352,7 +361,7 @@ export class Relayer {
 
   async sponsor(wireBase64: string, client: string): Promise<Accepted | Refusal> {
     const L = this.limits;
-    const d = inspect(wireBase64, this.signer.address, this.opts.sponsoredMints ?? DEFAULT_SPONSORED_MINTS, this.opts.ringsMinWithdrawal ?? DEFAULT_RINGS_MIN_SPONSORED_WITHDRAWAL);
+    const d = inspect(wireBase64, this.signer.address, this.opts.sponsoredMints ?? DEFAULT_SPONSORED_MINTS, this.opts.ringsMinWithdrawal ?? DEFAULT_RINGS_MIN_SPONSORED_WITHDRAWAL, this.opts.acceptV1 ? this.limits : undefined);
     if (!d.ok) return d;
     const { tx, signers } = d;
 
@@ -515,6 +524,8 @@ async function main() {
     screen: SCREENING_URL ? httpScreen(SCREENING_URL, SCREENING_KEY) : undefined,
     sponsoredMints,
     ipSecret: RELAYER_IP_SECRET || undefined,
+    // Also sponsor v1 transactions; only where the cluster is known to take them.
+    acceptV1: process.env.RELAYER_ACCEPT_V1 === "1",
     ringsMinWithdrawal: RINGS_MIN_SPONSORED_WITHDRAWAL ? BigInt(RINGS_MIN_SPONSORED_WITHDRAWAL) : undefined,
   });
   console.log(`[relayer] limits in ${REDIS_URL ? "Redis (shared)" : "memory (single instance)"}; fee recovery ${FEE_RECOVERY_TREASURY ? `${FEE_RECOVERY_MIN ?? "10000"} to ${FEE_RECOVERY_TREASURY}` : "off"}; screening ${SCREENING_URL ? "on" : "off"}`);
