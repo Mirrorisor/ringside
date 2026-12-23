@@ -17,7 +17,7 @@ With keeper batching on, a batch that certainly did not land is sent action by a
 | Switch | Where | Effect |
 | --- | --- | --- |
 | `VITE_ZK_PRIORITY_FEE` | page build | priority fee in micro-lamports per compute unit |
-| `ZK_KEEPER_BATCH=1` | keeper (`zk.env`) | due fills (Authority markets) share legacy transactions, at most 8, and so do sweeps |
+| `ZK_KEEPER_BATCH=1` | keeper (`zk.env`) | due fills (Authority markets) share legacy transactions, at most 8; sweeps share their own, never with fills |
 | `ZK_KEEPER_V1=1` | keeper (`zk.env`), with batching on | shared transactions go as v1, at most 12 actions |
 | `SPONSOR_ACCEPT_V1=1` | sponsor | also sponsors v1 transactions, under the same caps |
 | `RELAYER_ACCEPT_V1=1` | relayer | also relays v1 transactions, under the same caps |

@@ -134,3 +134,15 @@ test("batching is off unless asked for, by the caller and by the environment", a
   assert.equal(keeperBatchOn({ ZK_KEEPER_BATCH: "true" }), false);
   assert.equal(keeperBatchOn({ ZK_KEEPER_BATCH: "1" }), true);
 });
+
+test("CH-L-4: a sweep never shares a transaction with a fill, which has a deadline", async () => {
+  const swept = [done(), done()];
+  const accounts = [pending(), swept[0], pending(), swept[1], pending()];
+  const bad = new Set([id(swept[0])]);
+  const r = await pass(accounts, { bad });
+  const sweeps = swept.map(id);
+  for (const s of r.sent) assert.ok(s.names.every((x) => sweeps.includes(x)) || !s.names.some((x) => sweeps.includes(x)), "mixed batch");
+  const fills = accounts.filter((a) => !swept.includes(a)).map(id);
+  assert.deepEqual(r.sent.filter((s) => s.names.some((x) => fills.includes(x))).map((s) => s.names.length), [3], "a bad sweep costs the fills nothing");
+  assert.equal(r.res.sent, 4);
+});

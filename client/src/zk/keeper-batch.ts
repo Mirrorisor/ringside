@@ -4,6 +4,7 @@
  * Rules:
  *  - Only fills and sweeps are batched, and only when building them fetches nothing (a Pyth fill may first have to post its price). Liquidation
  *    work (observe, defend, forfeit), cranks, refunds and anything about an outdated position always goes alone, in plan order.
+ *  - Sweeps never share a transaction with fills, which have a deadline.
  *  - Nothing waits: a batch is made of what this pass already has to send.
  *  - A batch is all or nothing on chain. When it certainly did not land, each of its actions is sent alone, behind the jobs not tried yet, and stays
  *    alone until it succeeds, so one bad action cannot take the others down again. When the outcome is unknown, nothing is sent again: the next

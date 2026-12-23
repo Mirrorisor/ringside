@@ -798,7 +798,10 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
         jobs[at] = null;
       } catch (e) { fail(a, e); jobs[at] = null; }
     }
-    for (const group of packItems(items, v1On() ? (g) => fitsV1(signer.publicKey, g) : fitsLegacy)) jobs[group[0].at] = group.map((x) => x.a);
+    // Fills have a deadline, so no sweep shares their transaction: one that fails would make them wait.
+    for (const kind of [items.filter((x) => x.a.kind !== "sweep"), items.filter((x) => x.a.kind === "sweep")]) {
+      for (const group of packItems(kind, v1On() ? (g) => fitsV1(signer.publicKey, g) : fitsLegacy)) jobs[group[0].at] = group.map((x) => x.a);
+    }
   }
 
   // A few in flight at once: each send waits for confirmation, and one at a time a pass of 20 could take long enough that pending opens near the
