@@ -157,12 +157,18 @@ export async function fillCloseIx(program: ZkProgram, p: Acct): Promise<Transact
     .remainingAccounts(rest(p.remaining)).instruction()];
 }
 
-export async function settleIx(program: ZkProgram, p: Acct & { dest: PublicKey; p: bigint; proof: ProofBytes }): Promise<TransactionInstruction[]> {
+type SettleArgs = Acct & { dest: PublicKey; p: bigint; proof: ProofBytes };
+export async function settleIx(program: ZkProgram, p: SettleArgs): Promise<TransactionInstruction[]> {
   const c = ctx(program, p);
   const ix = await program.methods.settle(q(p.p), proofArg(p.proof))
     .accountsPartial({ owner: p.owner, market: c.market, account: c.account, vault: c.vault, dest: p.dest, tokenProgram: TOKEN_PROGRAM_ID })
     .remainingAccounts(rest(p.remaining)).instruction();
   return [budget(), ix];
+}
+
+/** settle, then close_account, in one transaction: the rent comes back with no second signature. All or nothing. */
+export async function settleAndCloseIx(program: ZkProgram, p: SettleArgs): Promise<TransactionInstruction[]> {
+  return [...(await settleIx(program, p)), ...(await closeAccountIx(program, p))];
 }
 
 export async function markOutOfRangeIx(program: ZkProgram, p: Acct): Promise<TransactionInstruction[]> {

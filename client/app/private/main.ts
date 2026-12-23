@@ -9,7 +9,7 @@ import { Connection, PublicKey, Transaction, TransactionMessage, VersionedTransa
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import {
   signInMessageV2, viewKeyFingerprint, deriveKeys, newOpening, positionOpening, openMemo, sealShare, openShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
+  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, settleAndCloseIx, closeAccountIx, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
@@ -30,6 +30,7 @@ import { lateOpenFromHistory, forgetLateOpen } from "../../src/zk/page/lateopen"
 import { isLateOpen } from "../../src/zk/page/state";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
+import { sendSettle, settleCloseDecision } from "../../src/zk/page/settleclose";
 
 // CR-14: build-time cluster (VITE_ZK_CLUSTER), devnet unless the build sets mainnet.
 // @ts-ignore Vite replaces this literal expression at build time
@@ -417,8 +418,30 @@ async function doSettle(account: string) {
     const proof = await prove("settle", w, await files("settle"));
     dispatch({ type: "busy", label: "Sending to the chain" });
     const ata = createAssociatedTokenAccountIdempotentInstruction(owner, dest, owner, mint);
-    await send([ata, ...(await settleIx(p, { marketId, owner, accountId: big(a.accountId), dest, p: P, proof }))]);
+    const args = { marketId, owner, accountId: big(a.accountId), dest, p: P, proof };
+    // Settle and reclaim the rent in one transaction, unless something on the social feed still reads this account (src/zk/page/settleclose.ts).
+    const { close } = settleCloseDecision(account, { socialOn: socialBase !== "", feed: await feedFor(marketId), revealed: social.revealed });
+    const done = await sendSettle({
+      close, send,
+      alone: async () => [ata, ...(await settleIx(p, args))],
+      combined: async () => [ata, ...(await settleAndCloseIx(p, args))],
+      simulate: (ixs) => simulate(owner, ixs),
+    });
+    if (done === "closed") openings.delete(account);
   });
+}
+/** The social feed of a market's coin, read now; null when the social service is off, the coin is unknown or the read fails. */
+async function feedFor(marketId: number) {
+  const coin = state.markets.find((m) => m.id === marketId)?.coin;
+  if (!socialBase || !coin || coin.startsWith("#")) return null;
+  try { return await socialApi.feed(coin); } catch { return null; }
+}
+/** Simulates what the wallet would be asked to sign. */
+async function simulate(payer: PublicKey, ixs: TransactionInstruction[]) {
+  const { connection: conn } = chainSetup();
+  const bh = await conn.getLatestBlockhash("confirmed");
+  const tx = new VersionedTransaction(new TransactionMessage({ payerKey: payer, recentBlockhash: bh.blockhash, instructions: ixs }).compileToV0Message());
+  return (await conn.simulateTransaction(tx, { sigVerify: false, commitment: "confirmed" })).value;
 }
 
 // ---- OC-07 self-fill and ZKP-04 claims --------------------------------------------------------------------------------------------

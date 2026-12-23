@@ -17,7 +17,12 @@ export interface FeedThesis {
 }
 /** What `proveThesis` sends: the seal's side and nonce, and the position's opening (checked against the chain and dropped by the server). */
 export interface ThesisProof { id: number; side: 0 | 1; nonce: string; posSecret: bigint; N: bigint; salt: bigint }
-export interface Feed { positions: FeedPosition[]; theses: FeedThesis[] }
+export interface Feed {
+  positions: FeedPosition[];
+  theses: FeedThesis[];
+  /** True when neither list reached the server's limit, so what is not listed does not exist. */
+  complete?: boolean;
+}
 
 export class SocialError extends Error {
   constructor(public status: number, public code: string, message: string) { super(message); }
