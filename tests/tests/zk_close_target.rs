@@ -598,3 +598,206 @@ async fn pyth_close_revert_is_not_available_before_the_fill_delay() {
     fails_with(fill_close_with(&mut env, bad).await, ZkError::FillTooEarly);
     assert_eq!(env.account(1).await.status, Status::PendingClose);
 }
+
+// ---- Sessions (A-M2 on a session-opened position): a session's close request is the owner's close request ----
+
+struct Sess {
+    key: solana_sdk::signature::Keypair,
+    session: Pubkey,
+    created: u64,
+}
+
+/// The owner grants a session on this market (tier cap TIER, 2 opens, 2,500 USDC float) to a new, funded key.
+async fn grant_session(env: &mut Env) -> Sess {
+    use anchor_lang::{AccountDeserialize, InstructionData, ToAccountMetas};
+    let key = solana_sdk::signature::Keypair::new();
+    let payer = env.ctx.payer.pubkey();
+    env.send(&[solana_sdk::system_instruction::transfer(&payer, &key.pubkey(), 10 * SOL)], &[]).await.unwrap();
+    let o = env.owner.insecure_clone();
+    let session = Pubkey::find_program_address(&[b"zksess", o.pubkey().as_ref(), key.pubkey().as_ref()], &zk::ID).0;
+    let float_account = Pubkey::find_program_address(&[b"zksessfloat", session.as_ref()], &zk::ID).0;
+    let expiry_slot = env.slot().await + 10_000;
+    let ix = Instruction {
+        program_id: zk::ID,
+        accounts: zk::accounts::CreateSession {
+            owner: o.pubkey(),
+            session,
+            mint: mint_key(),
+            float_account,
+            owner_usdc: env.owner_usdc,
+            token_program: spl_token::ID,
+            system_program: solana_sdk::system_program::ID,
+        }
+        .to_account_metas(None),
+        data: zk::instruction::CreateSession {
+            session_key: key.pubkey(),
+            markets: vec![env.market],
+            max_tier_index: TIER,
+            max_opens: 2,
+            expiry_slot,
+            float: 2_500 * USDC,
+            manage_all: false,
+        }
+        .data(),
+    };
+    env.send(&[ix], &[&o]).await.unwrap();
+    let acc = env.ctx.banks_client.get_account(session).await.unwrap().unwrap();
+    let created = zk::ZkSession::try_deserialize(&mut acc.data.as_slice()).unwrap().created_slot;
+    Sess { key, session, created }
+}
+
+/// `request_open_session` for account 1, priced from the pinned feed account.
+async fn session_request(env: &mut Env, s: &Sess) {
+    use anchor_lang::{InstructionData, ToAccountMetas};
+    let f = open_fixture("open_long_ok");
+    let float_account = Pubkey::find_program_address(&[b"zksessfloat", s.session.as_ref()], &zk::ID).0;
+    let ix = Instruction {
+        program_id: zk::ID,
+        accounts: zk::accounts::RequestOpenSession {
+            session_key: s.key.pubkey(),
+            session: s.session,
+            market: env.market,
+            account: env.account_key(1),
+            ext: env.ext_key(),
+            vault: env.vault,
+            float_account,
+            token_program: spl_token::ID,
+            system_program: solana_sdk::system_program::ID,
+        }
+        .to_account_metas(None),
+        data: zk::instruction::RequestOpenSession {
+            account_id: 1,
+            commitment: f.commitment,
+            tier_index: TIER,
+            band_lo: f.band_lo,
+            band_hi: f.band_hi,
+            lo: f.lo,
+            hi: f.hi,
+            proof: f.proof,
+            memo: [0u8; 64],
+            session_created_slot: s.created,
+        }
+        .data(),
+    };
+    let ix = priced(ix, feed_key());
+    env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), ix], &[&s.key]).await.unwrap();
+}
+
+/// `request_close_session` for account 1, priced from the pinned feed account.
+async fn session_close(env: &mut Env, s: &Sess) -> Result<(), solana_program_test::BanksClientError> {
+    use anchor_lang::{InstructionData, ToAccountMetas};
+    let ix = Instruction {
+        program_id: zk::ID,
+        accounts: zk::accounts::SessionPosition { session_key: s.key.pubkey(), session: s.session, market: env.market, account: env.account_key(1) }
+            .to_account_metas(None),
+        data: zk::instruction::RequestCloseSession { session_created_slot: s.created }.data(),
+    };
+    env.send(&[priced(ix, feed_key())], &[&s.key]).await
+}
+
+/// The opener tail (session PDA, created slot) of account 1, read raw.
+async fn opener_of_1(env: &mut Env) -> Option<(Pubkey, u64)> {
+    let a = env.ctx.banks_client.get_account(env.account_key(1)).await.unwrap().unwrap();
+    zk::read_opener(&a.data)
+}
+
+/// As `pyth_open_and_request_close`, but the session opens account 1 and asks to close it.
+async fn session_pyth_open_and_request_close(env: &mut Env) -> Sess {
+    env.init_pyth_market().await;
+    let s = grant_session(env).await;
+    env.inject(feed_key(), chained(T0, T0 - 1)).await;
+    session_request(env, &s).await;
+    assert_eq!(opener_of_1(env).await, Some((s.session, s.created)));
+    env.step(10, T0 + 4).await;
+    env.inject(feed_key(), chained(T0 + 1, T0)).await;
+    env.fill_with(feed_key()).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Open);
+    env.step(1, T0 + 10).await;
+    env.inject(feed_key(), chained(T0 + 10, T0 + 9)).await;
+    session_close(env, &s).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.close_mark_q64), (Status::PendingClose, (T0 + 10) as u128), "P0 from the pinned feed, as for the owner");
+    assert!(!a.close_requested_by_program(), "a session's request is the owner's request, not the program's");
+    s
+}
+
+#[tokio::test]
+async fn session_pyth_close_at_an_unusable_target_reverts_to_open_and_the_session_can_close_again() {
+    for bad in unusable_targets(T0 + 11, T0 + 10) {
+        let mut env = setup().await;
+        let s = session_pyth_open_and_request_close(&mut env).await;
+        let before = env.account(1).await;
+        env.step(10, T0 + 20).await;
+        let hist = Pubkey::new_unique();
+        env.inject(hist, bad).await;
+        fill_close_with(&mut env, hist).await.unwrap();
+        let a = env.account(1).await;
+        assert_eq!((a.status, a.close_mark_q64), (Status::Open, 0), "back to Open, as an owner's close is");
+        assert_eq!((a.collateral, a.entry_q64, a.lo, a.hi), (before.collateral, before.entry_q64, before.lo, before.hi));
+        assert_eq!(opener_of_1(&mut env).await, Some((s.session, s.created)), "the revert keeps the opener tail");
+        env.assert_conserved().await;
+        // The session asks again, and the next target closes it.
+        env.step(1, T0 + 30).await;
+        env.inject(feed_key(), chained(T0 + 30, T0 + 29)).await;
+        session_close(&mut env, &s).await.unwrap();
+        assert_eq!(env.account(1).await.status, Status::PendingClose);
+        env.step(10, T0 + 40).await;
+        let next = Pubkey::new_unique();
+        env.inject(next, raw_update(FEED, 100_200_000, 100_000, T0 + 31, T0 + 30, true)).await;
+        fill_close_with(&mut env, next).await.unwrap();
+        let a = env.account(1).await;
+        assert_eq!((a.status, a.close_mark_q64), (Status::Closed, zk::pyth_q64(100_200_000, -8).unwrap()));
+        assert_eq!(opener_of_1(&mut env).await, Some((s.session, s.created)));
+        env.assert_conserved().await;
+    }
+}
+
+#[tokio::test]
+async fn session_pyth_unusable_target_with_an_unobserved_range_break_keeps_the_relief() {
+    let mut env = setup().await;
+    session_pyth_open_and_request_close(&mut env).await;
+    let request_slot = env.account(1).await.request_slot;
+    env.step(10, T0 + 20).await;
+    let lo = env.account(1).await.lo;
+    let out = ((lo * 100_000_000) >> 64) as i64 - 1_000;
+    env.inject(feed_key(), raw_update(FEED, out, 100_000, T0 + 20, T0 + 12, true)).await;
+    let bad = Pubkey::new_unique();
+    env.inject(bad, raw_update(FEED, 100_000_000, 3_000_000, T0 + 11, T0 + 10, true)).await;
+    fill_close_with(&mut env, bad).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::PendingClose, "not reverted while the ZKP-02 relief applies");
+    assert!(a.out_of_range_since > request_slot);
+    let f = forfeit_after_grace(&mut env, out, T0 + 20, T0 + 20).await;
+    assert_eq!((f.status, f.forfeit_penalty_bps), (Status::Forfeited, 0), "the relief is kept, as for the owner");
+    env.assert_conserved().await;
+}
+
+/// The late path's flag (bit 127 of close_mark_q64) and the session's opener tail (bytes 435..475) are different bytes: a
+/// session-opened request filled late carries the flag, keeps its tail, and its close is never reverted.
+#[tokio::test]
+async fn session_late_path_sets_the_flag_and_keeps_the_opener_tail() {
+    let mut env = setup().await;
+    env.init_pyth_market().await;
+    let s = grant_session(&mut env).await;
+    env.inject(feed_key(), chained(T0, T0 - 1)).await;
+    session_request(&mut env, &s).await;
+    let window_end = env.account(1).await.request_slot + 10 + 300;
+    let now = env.slot().await;
+    env.step(window_end + 1 - now, T0 + 200).await;
+    let hist = Pubkey::new_unique();
+    env.inject(hist, raw_update(FEED, 100_000_000, 100_000, T0 + 1, T0, true)).await;
+    env.fill_with(hist).await.unwrap();
+    let a = env.account(1).await;
+    assert!(a.status == Status::PendingClose && a.close_requested_by_program());
+    assert_eq!(opener_of_1(&mut env).await, Some((s.session, s.created)), "the flag does not touch the tail");
+    let raw = env.ctx.banks_client.get_account(env.account_key(1)).await.unwrap().unwrap().data;
+    assert_eq!(raw.len(), zk::OPENER_TAIL_AT + zk::OPENER_TAIL_LEN);
+    env.step(11, T0 + 210).await;
+    env.inject(feed_key(), raw_update(FEED, 100_000_000, 100_000, T0 + 205, T0 + 201, true)).await;
+    let bad = Pubkey::new_unique();
+    env.inject(bad, raw_update(FEED, 100_000_000, 3_000_000, T0 + 201, T0 + 1, true)).await;
+    fill_close_with(&mut env, bad).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::PendingClose, "never reverted");
+    assert_eq!(opener_of_1(&mut env).await, Some((s.session, s.created)));
+    env.assert_conserved().await;
+}
