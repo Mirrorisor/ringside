@@ -259,7 +259,7 @@ function files(c: Circuit): Promise<ProverFiles> {
 }
 // Proofs are made in a Web Worker so the page does not freeze (src/zk/page/proving.ts). The worker's code is inside this bundle: it
 // takes the page's CSP and is always from the same build.
-const prover = createPageProver({ spawn: typeof Worker === "undefined" ? null : () => new ProverWorker() as unknown as WorkerLike, files: (c) => files(c) as Promise<{ wasm: Uint8Array; zkey: Uint8Array }>, inThread: prove });
+const prover = createPageProver({ spawn: typeof Worker === "undefined" ? null : () => new ProverWorker() as unknown as WorkerLike, files: (c) => files(c) as Promise<{ wasm: Uint8Array; zkey: Uint8Array }>, inThread: prove, resetInThread: () => void terminateProver() });
 
 // ---- chain reads ----------------------------------------------------------------------------------------------------------------
 const big = (x: { toString(): string }) => BigInt(x.toString());
@@ -406,6 +406,7 @@ async function doOpen() {
   const marketId = state.marketId; // the market picked when the button was pressed, whatever the picker shows later
   if (!openOffered(state, !!socialBase)) return;
   await run("Preparing your position", async () => {
+    const job = prover.session();
     const { program: p, connection: conn } = chainSetup();
     const owner = external!.owner;
     const used = signedIn();
@@ -455,7 +456,7 @@ async function doOpen() {
       bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.raw.maintBps), maxLev: BigInt(m.raw.maxLev), maxNotional: big(m.raw.maxNotional),
     });
     dispatch({ type: "busy", label: COPY_PROVING });
-    const proof = await prover.prove("open", w);
+    const proof = await job.prove("open", w);
     // The band and range were built around the mark we read. The program accepts them after a small move (band_near, range_on_grid);
     // if the price moved further while proving, it would refuse. Say so before asking the wallet.
     const m2 = priced(await readMarket(marketId));
@@ -473,6 +474,7 @@ async function doRefresh(account: string, manual: boolean) {
   if (!pos) return;
   if (!manual) tried.set(account, Date.now());
   await run("Refreshing your range", async () => {
+    const job = prover.session();
     const { program: p } = chainSetup();
     const owner = external!.owner;
     const pk = new PublicKey(account);
@@ -493,7 +495,7 @@ async function doRefresh(account: string, manual: boolean) {
       E: big(a.entryQ64), Isnap: big(a.fundingSnapshot), Inow: iProof, Fmax: fmax, lo: range.lo, hi: range.hi, maintBps: BigInt(a.maintBps),
     });
     dispatch({ type: "busy", label: COPY_PROVING });
-    const proof = await prover.prove("refresh", w);
+    const proof = await job.prove("refresh", w);
     dispatch({ type: "busy", label: "Sending to the chain" });
     await send(await refreshIx(p, { marketId, owner, accountId: big(a.accountId), lo: range.lo, hi: range.hi, iProof, proof, remaining: priceRemaining(m.source) }));
   });
@@ -528,6 +530,7 @@ async function doSettle(account: string) {
   const pos = state.positions.find((p) => p.account === account);
   if (!pos) return;
   await run("Preparing your settlement", async () => {
+    const job = prover.session();
     const { program: p } = chainSetup();
     const owner = external!.owner;
     const pk = new PublicKey(account);
@@ -545,7 +548,7 @@ async function doSettle(account: string) {
       E: big(a.entryQ64), M: big(a.closeMarkQ64), Isnap: big(a.fundingSnapshot), Iclose: big(a.closeIndex), P, maxPayoutMult: BigInt(a.maxPayoutMult), dest,
     });
     dispatch({ type: "busy", label: COPY_PROVING });
-    const proof = await prover.prove("settle", w);
+    const proof = await job.prove("settle", w);
     dispatch({ type: "busy", label: "Sending to the chain" });
     const ata = createAssociatedTokenAccountIdempotentInstruction(owner, dest, owner, mint);
     await send([ata, ...(await settleIx(p, { marketId, owner, accountId: big(a.accountId), dest, p: P, proof }))]);
