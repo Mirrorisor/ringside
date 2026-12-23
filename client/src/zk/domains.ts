@@ -6,6 +6,8 @@ export const DOMAINS = {
   "ringside/zk/nullifier/v1": { arity: 2, value: 0x72696e67736964652f7a6b2f6e756c6c69666965722f7631n },
   "ringside/zk/approvedleaf/v1": { arity: 1, value: 0x72696e67736964652f7a6b2f617070726f7665646c6561662f7631n },
   "ringside/zk/approvednode/v1": { arity: 2, value: 0x72696e67736964652f7a6b2f617070726f7665646e6f64652f7631n },
+  "ringside/zk/exitleaf/v1": { arity: 4, value: 0x72696e67736964652f7a6b2f657869746c6561662f7631n },
+  "ringside/zk/exitcommit/v1": { arity: 2, value: 0x72696e67736964652f7a6b2f65786974636f6d6d69742f7631n },
 } as const;
 
 export type DomainName = keyof typeof DOMAINS;

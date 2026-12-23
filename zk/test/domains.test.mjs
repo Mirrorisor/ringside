@@ -20,6 +20,9 @@ const FROZEN = [
   ['ringside/zk/nullifier/v1', 2, 'reserved', 0x72696e67736964652f7a6b2f6e756c6c69666965722f7631n],
   ['ringside/zk/approvedleaf/v1', 1, 'reserved', 0x72696e67736964652f7a6b2f617070726f7665646c6561662f7631n],
   ['ringside/zk/approvednode/v1', 2, 'reserved', 0x72696e67736964652f7a6b2f617070726f7665646e6f64652f7631n],
+  // SHA-256 tags (sealed exits): the name's bytes prefix the preimage; no circuit uses them.
+  ['ringside/zk/exitleaf/v1', 4, 'reserved', 0x72696e67736964652f7a6b2f657869746c6561662f7631n],
+  ['ringside/zk/exitcommit/v1', 2, 'reserved', 0x72696e67736964652f7a6b2f65786974636f6d6d69742f7631n],
 ];
 
 test('registry holds the frozen names, arities and values', () => {
@@ -92,4 +95,12 @@ test('every production PoseidonRef takes a registry constant of its own arity', 
     }
   }
   assert.equal(uses, 1, 'Commit is the only hash in the circuits');
+});
+
+test('a sha256 tag is marked as one and stays out of the circuits', () => {
+  const sha = DOMAINS.filter((d) => d.hash === 'sha256').map((d) => d.name);
+  assert.deepEqual(sha, ['ringside/zk/exitleaf/v1', 'ringside/zk/exitcommit/v1']);
+  const circom = fs.readFileSync(path.join(root, 'circuits/lib/domains.circom'), 'utf8');
+  for (const name of sha) assert.ok(!circom.includes(name), name);
+  assert.throws(() => checkRegistry([{ name: 'ringside/zk/a/v1', arity: 2, status: 'used', hash: 'md5' }]), /hash/);
 });
