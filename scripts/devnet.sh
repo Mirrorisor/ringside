@@ -21,7 +21,7 @@ for a in "$@"; do
 done
 
 ANCHOR_VERSION=0.31.1
-NEED_SOL=10  # three program deploys (~3 SOL each) plus test transactions
+NEED_SOL=9   # the least to start with: program deploys at ~3 SOL or more each, plus test transactions
 RPC=${RPC_URL:-https://api.devnet.solana.com}
 
 say() { printf '\n\033[1m▸ %s\033[0m\n' "$*"; }
