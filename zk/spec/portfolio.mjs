@@ -61,6 +61,8 @@ function domainOk({ C, legs, Fmax, maintBps, maxLev, maxNotional }) {
   if (typeof maxLev !== 'bigint' && !Number.isInteger(maxLev)) return false;
   if (BigInt(maxLev) < 0n || BigInt(maxLev) > 100n) return false;
   if (!below(C, 48) || !below(maxNotional, 48) || !below(Fmax, 80) || !below(maintBps, 14)) return false;
+  // The one-corner argument needs a maintenance margin below 100% (as the program does) and ends in order.
+  if (maintBps >= BPS || legs.some((l) => l.lo > l.hi || l.bandLo > l.bandHi)) return false;
   return legs.every((l) => (l.side === 0n || l.side === 1n) && below(l.N, 48) && below(l.legTier, 48) &&
     [l.bandLo, l.bandHi, l.lo, l.hi].every((x) => x >= 1n && below(x, 96)));
 }

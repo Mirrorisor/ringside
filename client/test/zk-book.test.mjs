@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { decodeZkTx, inferSideSize, ixDiscriminator, rpcCloseState, zkBookSettings, zkIxTable, ZkBook } from "../dist/indexer/zk-book.js";
+import { decodeZkTx, gatedCloseState, inferSideSize, ixDiscriminator, rpcCloseState, zkBookSettings, zkIxTable, ZkBook } from "../dist/indexer/zk-book.js";
 import { createIndexerServer } from "../dist/indexer/server.js";
 import { SqliteStore } from "../dist/indexer/store.js";
 import { anchor } from "../dist/perps/anchor.js";
@@ -406,4 +406,181 @@ test("server: /zk/skew answers 503 while the cluster is not confirmed as devnet"
   try {
     for (const path of ["/zk/skew", `/zk/skew/${addr()}`]) assert.equal((await fetch(`http://127.0.0.1:${server.address().port}${path}`)).status, 503, path);
   } finally { server.close(); }
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Failed account reads, restarts and bad input.
+
+const PUBLISHABLE = DAY + 2 * 86_400;
+const until = async (what, fn) => { for (let i = 0; i < 200; i++) { if (fn()) return; await new Promise((r) => setTimeout(r, 10)); } assert.fail(what); };
+
+/** A book whose reads of the accounts in `failing` throw, as an RPC does when it limits or drops a request. */
+function flakyBook(o = {}) {
+  const states = new Map(), failing = new Set(), clock = { t: PUBLISHABLE };
+  const closeState = async (a) => { if (failing.has(a)) throw new Error("429 Too Many Requests"); return states.get(a) ?? null; };
+  const book = new ZkBook({ k: 10, closeState, now: () => clock.t, retryMs: 10, ...o });
+  return { book, states, failing, clock, closeState };
+}
+
+test("a failed account read keeps the settle and holds the whole day until it is read", async () => {
+  const { book, states, failing } = flakyBook();
+  const market = addr();
+  const events = positions(states, market, 7, 7, settledAt(DAY));
+  failing.add(events[0].account);
+  book.add(events);
+  await book.idle();
+  assert.deepEqual(book.skew(market), [], "13 of 14 are known, and the day must not be published without the other");
+  await new Promise((r) => setTimeout(r, 80));
+  assert.deepEqual(book.skew(market), [], "still failing");
+  failing.clear();
+  await until("published after the retry", () => book.skew(market).length === 1);
+  assert.equal(book.skew(market)[0].settled, 14);
+});
+
+test("a settle still unread at a restart is read afterwards, and the day waits for it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zkbook-"));
+  try {
+    const file = join(dir, "book.json");
+    const first = flakyBook({ file, retryMs: 600_000 });
+    const market = addr();
+    const events = positions(first.states, market, 6, 6, settledAt(DAY));
+    first.failing.add(events[0].account);
+    first.book.add(events);
+    await first.book.idle();
+    first.book.stop();
+    let fail = true;
+    const again = new ZkBook({ k: 10, file, retryMs: 10, now: () => PUBLISHABLE, closeState: async (a) => { if (fail) throw new Error("down"); return first.states.get(a) ?? null; } });
+    await again.idle();
+    assert.deepEqual(again.skew(market), []);
+    fail = false;
+    await until("published after the restart", () => again.skew(market).length === 1);
+    assert.equal(again.skew(market)[0].settled, 12);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a settle that a failed read lost for good leaves its day unpublished, also after a restart", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zkbook-"));
+  try {
+    const file = join(dir, "book.json");
+    const { book, states, failing } = flakyBook({ file });
+    const market = addr();
+    const events = positions(states, market, 7, 7, settledAt(DAY));
+    failing.add(events[0].account);
+    book.add(events);
+    await book.idle();
+    states.delete(events[0].account); // the owner closed the account before it could be read
+    failing.clear();
+    await new Promise((r) => setTimeout(r, 80));
+    await book.idle();
+    assert.deepEqual(book.skew(market), []);
+    assert.deepEqual(new ZkBook({ k: 10, file, closeState: async () => null, now: () => PUBLISHABLE }).skew(market), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a retried read does not take the state of a later position in the same account", async () => {
+  const { book, states, failing } = flakyBook();
+  const market = addr();
+  const events = positions(states, market, 7, 7, settledAt(DAY));
+  const { account } = events[0];
+  failing.add(account);
+  book.add(events);
+  await book.idle();
+  book.add([{ kind: "request_open", signature: "reuse", ts: settledAt(DAY, 13), market, account }]);
+  failing.clear();
+  await new Promise((r) => setTimeout(r, 80));
+  await book.idle();
+  assert.deepEqual(book.skew(market), []);
+});
+
+test("a read that never answers times out and does not stall the queue", async () => {
+  const states = new Map();
+  let hang = true;
+  const book = new ZkBook({ k: 10, readTimeoutMs: 20, retryMs: 10, now: () => PUBLISHABLE, closeState: (a) => (hang ? new Promise(() => {}) : Promise.resolve(states.get(a) ?? null)) });
+  const market = addr();
+  book.add(positions(states, market, 5, 5, settledAt(DAY)));
+  setTimeout(() => { hang = false; }, 30);
+  await until("published once reads answer", () => book.skew(market).length === 1);
+});
+
+test("gatedCloseState: no read while the cluster is not confirmed as devnet", async () => {
+  let ok = false, reads = 0;
+  const read = gatedCloseState(async () => { reads++; return null; }, () => ok);
+  await assert.rejects(read(addr()), /devnet/);
+  assert.equal(reads, 0);
+  ok = true;
+  assert.equal(await read(addr()), null);
+  assert.equal(reads, 1);
+});
+
+test("inferSideSize: a range too wide to say the size is unknown", () => {
+  const E = Q * 100_000n;
+  const st = { C: 999_000_000n, E, M: E + E / 100_000_000n, Iclose: 0n, Isnap: 0n, maxPayoutMult: 10n };
+  for (const N of [1_000_000n, 4_000_000_000n]) {
+    const got = inferSideSize(payout({ side: 0n, N, ...st }), st);
+    assert.equal(got.side, null, `${N}: ${got.nLo}..${got.nHi}`);
+  }
+});
+
+test("a bad timestamp is skipped, and the book never fails the webhook", async () => {
+  const market = addr();
+  for (const timestamp of ["x", 1e18, -5]) assert.deepEqual(decodeZkTx({ signature: "s", timestamp, instructions: [ixFor("fill_open", market, addr())] }, PROGRAM, table), [], String(timestamp));
+  const broken = { add: () => { throw new Error("disk full"); } };
+  const server = createIndexerServer({ store: new SqliteStore(":memory:"), webhookSecret: "s3cret", rateLimit: false, zkBook: { book: broken, programId: PROGRAM, table } });
+  server.listen(0);
+  await new Promise((r) => server.once("listening", r));
+  try {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/webhooks/helius`, { method: "POST", headers: { authorization: "s3cret", "content-type": "application/json" }, body: JSON.stringify([{ signature: "a".repeat(88), timestamp: 1_765_000_000, instructions: [ixFor("fill_open", market, addr())] }]) });
+    assert.equal(r.status, 200);
+  } finally { server.close(); }
+});
+
+test("a book file that cannot be read stops the start; only a missing one is empty", () => {
+  const dir = mkdtempSync(join(tmpdir(), "zkbook-"));
+  try {
+    assert.throws(() => new ZkBook({ file: dir, closeState: async () => null }), /EISDIR/);
+    assert.deepEqual(new ZkBook({ file: join(dir, "none.json"), closeState: async () => null }).markets(), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("events are kept across a restart without waiting for a settle", () => {
+  const dir = mkdtempSync(join(tmpdir(), "zkbook-"));
+  try {
+    const file = join(dir, "book.json"), market = addr();
+    new ZkBook({ file, closeState: async () => null }).add([{ kind: "fill_open", signature: "o", ts: DAY, market, account: addr() }]);
+    assert.deepEqual(new ZkBook({ file, closeState: async () => null }).activity(market).map((d) => d.opens), [1]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a restart before a settle was read, with the account gone, leaves the day unpublished", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zkbook-"));
+  try {
+    const file = join(dir, "book.json"), states = new Map(), market = addr();
+    const events = positions(states, market, 7, 7, settledAt(DAY));
+    const first = new ZkBook({ k: 10, file, closeState: () => new Promise(() => {}), readTimeoutMs: 1 });
+    first.add(events); // the process goes away with every settle still unread
+    states.delete(events[0].account); // and one account is closed before the next one can read it
+    const again = new ZkBook({ k: 10, file, now: () => PUBLISHABLE, closeState: async (a) => states.get(a) ?? null });
+    await again.idle();
+    assert.deepEqual(again.skew(market), []);
+    first.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a failed read at the close fill is remembered across a restart", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zkbook-"));
+  try {
+    const file = join(dir, "book.json");
+    const first = flakyBook({ file });
+    const market = addr();
+    const events = positions(first.states, market, 7, 7, settledAt(DAY));
+    const { account } = events[0];
+    first.failing.add(account);
+    first.book.add([{ kind: "fill_close", signature: "close", ts: settledAt(DAY), market, account }]);
+    await first.book.idle();
+    first.states.delete(account);
+    const again = new ZkBook({ k: 10, file, now: () => PUBLISHABLE, closeState: async (a) => first.states.get(a) ?? null });
+    again.add(events);
+    await again.idle();
+    assert.deepEqual(again.skew(market), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -215,7 +215,11 @@ export function createIndexerServer(opts: IndexerOptions): Server {
     let zkEvents = 0;
     for (const tx of payload) {
       const norm = normalizeTransaction(tx);
-      if (opts.zkBook && norm) zkEvents += opts.zkBook.book.add(decodeZkTx(norm, opts.zkBook.programId, opts.zkBook.table));
+      if (opts.zkBook && norm) {
+        // The book is an extra: it never fails the ingest.
+        try { zkEvents += opts.zkBook.book.add(decodeZkTx(norm, opts.zkBook.programId, opts.zkBook.table)); }
+        catch (e) { console.error(`[zk-book] ${String((e as Error).message).split("\n")[0]}`); }
+      }
       const parsed = parseNormalizedTransaction(norm, parsers, parseOpts);
       if (parsed) { batch.push(parsed); normalised.push(norm!); }
       else skipped++;

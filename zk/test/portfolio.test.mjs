@@ -146,3 +146,12 @@ test('one leg: inputs outside the open circuit\'s domain are refused, as by open
     assert.equal(got, label === 'unchanged', label);
   }
 });
+
+test('a maintenance margin of 100% or more, or ends out of order, are refused', () => {
+  const C = 999_000_000n;
+  const l = { side: 0n, N: 1_000_000n, legTier: C, bandLo: band.bandLo, bandHi: band.bandHi, lo: ranges[0].lo, hi: ranges[0].hi };
+  assert.equal(portfolioOpenOk({ ...base, C, legs: [l] }), true);
+  assert.equal(portfolioOpenOk({ ...base, maintBps: 10_000n, C, legs: [l] }), false);
+  assert.equal(portfolioOpenOk({ ...base, C, legs: [{ ...l, lo: l.hi, hi: l.lo }] }), false);
+  assert.equal(portfolioOpenOk({ ...base, C, legs: [{ ...l, bandLo: l.bandHi, bandHi: l.bandLo }] }), false);
+});

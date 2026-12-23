@@ -5,7 +5,10 @@
  * notional of each settled position from public fields only, and publishes realised skew per market per UTC
  * day: only once the day is over, only with at least `k` positions of known side (decision 6: k = 10) of which
  * at least three tenths of `k` (3 at k = 10) are on each side, and never changed after that. So no published
- * figure, and no difference between two answers, is made of only one or two positions.
+ * A day is held back while any of its settles is unread.
+ *
+ * These rules limit what this service publishes. They are not privacy: every figure here can be worked out from the
+ * chain, one settled position at a time, and `activity` gives live counts of any size.
  *
  * Why this reveals nothing new: `settle` publishes the payout `p`, and the account already holds the collateral,
  * entry, close mark and both funding indexes in the clear. The settle circuit fixes
@@ -22,6 +25,7 @@ import { isAddress } from "./helius.js";
 import type { HeliusEnhancedTransaction, HeliusInstruction } from "./types.js";
 
 const F = 10n ** 12n; // FUNDING_SCALE
+const MAX_LEV_LIMIT = 100n; // the program's (state.rs): no position is larger than this times its collateral
 const bs58 = anchor.utils.bytes.bs58;
 
 /** The instructions the book follows, by Anchor name. */
@@ -76,6 +80,7 @@ function flatten(ixs: unknown, out: HeliusInstruction[] = [], depth = 0): Helius
 export function decodeZkTx(tx: HeliusEnhancedTransaction, programId: string, table: ReturnType<typeof zkIxTable>): ZkEvent[] {
   if (tx.transactionError) return [];
   const ts = Number(tx.timestamp ?? 0);
+  if (!Number.isSafeInteger(ts) || ts < 0 || ts >= 1e11) return []; // no UTC day to count it in
   const out: ZkEvent[] = [];
   for (const ix of flatten(tx.instructions)) {
     if (ix.programId !== programId || typeof ix.data !== "string") continue;
@@ -151,6 +156,9 @@ export function inferSideSize(p: bigint, st: CloseState): SideSize {
     if (nLo <= nHi) fits.push({ side, nLo, nHi });
   }
   if (fits.length !== 1) return none(false);
+  // On a nearly flat close one payout step spans a lot of notional: a range that wide says nothing about the size.
+  const { nLo, nHi } = fits[0];
+  if ((nHi - nLo) * 100n > nHi + nLo || nLo > st.C * MAX_LEV_LIMIT) return none(false);
   return { ...fits[0], clamped: false };
 }
 
@@ -189,6 +197,9 @@ export interface ZkBookOptions {
   closeState: (account: string) => Promise<CloseState | null>;
   /** JSON file the book survives restarts in. */
   file?: string;
+  /** First wait before unread settles are read again; it doubles up to RETRY_MAX_MS. */
+  retryMs?: number;
+  readTimeoutMs?: number;
 }
 
 const dayOf = (ts: number) => new Date(ts * 1000).toISOString().slice(0, 10);
@@ -198,6 +209,26 @@ const dayEnd = (day: string) => Date.parse(`${day}T00:00:00Z`) / 1000 + 86_400;
 export const PUBLISH_DELAY_SECS = 3_600;
 /** The smallest k the service accepts. */
 export const MIN_SKEW_K = 10;
+const RETRY_MS = 30_000;
+const RETRY_MAX_MS = 600_000;
+const READ_TIMEOUT_MS = 10_000;
+
+/** A settle whose side and size are still to be read. */
+interface Pending {
+  ev: ZkEvent;
+  /** A read for it has failed, so finding the account gone would mean it was lost here. */
+  failed: boolean;
+  /** The account has been asked to hold another position since: its state is no longer this settle's. */
+  reused: boolean;
+}
+
+/** `read`, refused while `ok` says the cluster is not the one the book is for: a refused read is retried like a failed one. */
+export function gatedCloseState(read: ZkBookOptions["closeState"], ok: () => boolean): ZkBookOptions["closeState"] {
+  return async (account) => {
+    if (!ok()) throw new Error("the RPC is not confirmed as devnet: not read");
+    return read(account);
+  };
+}
 
 /**
  * In-memory book with optional JSON persistence. The close state is fetched when the close fills (fill_close or
@@ -208,7 +239,11 @@ export class ZkBook {
   readonly k: number;
   private seen = new Set<string>(); // signature|account|kind
   private closes = new Map<string, CloseState>();
-  private pendingSettles: ZkEvent[] = [];
+  private pending = new Map<string, Pending>(); // signature|account
+  private lost = new Set<string>(); // market|day with a settle that can no longer be read: never published
+  private failedCloses = new Set<string>(); // accounts whose state could not be read at the close fill
+  private retryTimer: NodeJS.Timeout | undefined;
+  private retries = 0;
   private settled: Settled[] = [];
   private counts = new Map<string, DayCounts>(); // market|day
   private published = new Map<string, SkewDay>(); // market|day, frozen at first publication
@@ -217,6 +252,7 @@ export class ZkBook {
   constructor(private o: ZkBookOptions) {
     this.k = o.k ?? 10;
     if (o.file) this.load(o.file);
+    for (const key of this.pending.keys()) this.enqueue(() => this.resolve(key));
   }
 
   /** Takes decoded events; resolution of settles runs in the background, in order. Returns how many were new. */
@@ -237,41 +273,95 @@ export class ZkBook {
       this.counts.set(ck, c);
       // The account is done, or (after `close_account`) about to hold another position: a cached close is stale.
       if (ev.kind === "fill_open" || ev.kind === "sweep_unclaimed" || ev.refund) this.enqueue(async () => { this.closes.delete(ev.account); });
+      if (ev.kind === "request_open") for (const p of this.pending.values()) if (p.ev.account === ev.account) p.reused = true;
       if (ev.kind === "fill_close" || ev.kind === "forfeit") this.enqueue(() => this.cacheClose(ev.account));
-      if (ev.kind === "settle") { this.pendingSettles.push(ev); this.enqueue(() => this.resolveSettles()); }
+      if (ev.kind === "settle") {
+        const id = `${ev.signature}|${ev.account}`;
+        this.pending.set(id, { ev, failed: false, reused: false });
+        this.enqueue(() => this.resolve(id));
+      }
     }
+    // Saved before the webhook is answered, unread settles included.
+    if (this.o.file && fresh) this.save(this.o.file);
     return fresh;
   }
 
   /** Resolves once everything queued so far is done. */
   idle(): Promise<void> { return this.chain; }
 
+  /** Stops retrying. */
+  stop() {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+  }
+
   private enqueue(job: () => Promise<void>) {
     this.chain = this.chain.then(job).catch((e) => console.warn(`[zk-book] ${String(e?.message ?? e).split("\n")[0]}`));
   }
 
-  private async cacheClose(account: string) {
-    const st = await this.o.closeState(account);
-    if (st && st.M > 0n) this.closes.set(account, st);
+  private async read(account: string): Promise<CloseState | null> {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("account read timed out")), this.o.readTimeoutMs ?? READ_TIMEOUT_MS); });
+    try {
+      return await Promise.race([this.o.closeState(account), late]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  private async resolveSettles() {
-    const todo = this.pendingSettles.splice(0);
-    for (const ev of todo) {
-      let st = this.closes.get(ev.account) ?? null;
-      if (!st) st = await this.o.closeState(ev.account);
-      if (!st || st.M === 0n) { // gone before we saw its close: count it, side unknown
-        this.settled.push({ market: ev.market, account: ev.account, signature: ev.signature, ts: ev.ts, p: String(ev.p), side: null, n: "0", clamped: false });
-        continue;
+  private async cacheClose(account: string) {
+    try {
+      const st = await this.read(account);
+      if (st && st.M > 0n) this.closes.set(account, st);
+      this.failedCloses.delete(account);
+    } catch (e) {
+      this.failedCloses.add(account); // its settle reads again
+      if (this.o.file) this.save(this.o.file);
+      throw e;
+    }
+  }
+
+  private async resolve(id: string) {
+    const p = this.pending.get(id);
+    if (!p) return;
+    const { ev } = p;
+    let st = this.closes.get(ev.account) ?? null;
+    const failedBefore = p.failed || this.failedCloses.has(ev.account);
+    if (!st && !p.reused) {
+      try {
+        st = await this.read(ev.account);
+      } catch (e) {
+        p.failed = true;
+        this.retryLater();
+        if (this.o.file) this.save(this.o.file);
+        throw e;
       }
+    }
+    this.pending.delete(id);
+    this.failedCloses.delete(ev.account);
+    this.retries = 0;
+    const row = { market: ev.market, account: ev.account, signature: ev.signature, ts: ev.ts, p: String(ev.p) };
+    if (!st || st.M === 0n) {
+      // Gone before its close was seen: counted, side unknown. If a failed read is why, the day is incomplete.
+      if (failedBefore) this.lost.add(`${ev.market}|${dayOf(ev.ts)}`);
+      this.settled.push({ ...row, side: null, n: "0", clamped: false });
+    } else {
       const r = inferSideSize(ev.p!, st);
       this.closes.delete(ev.account);
-      this.settled.push({
-        market: ev.market, account: ev.account, signature: ev.signature, ts: ev.ts, p: String(ev.p),
-        side: r.side, n: String(r.side ? (r.nLo + r.nHi) / 2n : 0n), clamped: r.clamped,
-      });
+      this.settled.push({ ...row, side: r.side, n: String(r.side ? (r.nLo + r.nHi) / 2n : 0n), clamped: r.clamped });
     }
-    if (this.o.file && todo.length) this.save(this.o.file);
+    if (this.o.file) this.save(this.o.file);
+  }
+
+  private retryLater() {
+    if (this.retryTimer) return;
+    const wait = Math.min((this.o.retryMs ?? RETRY_MS) * 2 ** this.retries, RETRY_MAX_MS);
+    this.retries++;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      for (const [id, p] of this.pending) if (p.failed) this.enqueue(() => this.resolve(id));
+    }, wait);
+    this.retryTimer.unref();
   }
 
   /**
@@ -283,10 +373,11 @@ export class ZkBook {
     const now = (this.o.now ?? (() => Date.now() / 1000))();
     const minSide = Math.floor((this.k * 3) / 10);
     const days = new Map<string, { longs: number; shorts: number; unknown: number; long: bigint; short: bigint }>();
+    const incomplete = new Set([...this.lost, ...[...this.pending.values()].map((p) => `${p.ev.market}|${dayOf(p.ev.ts)}`)]);
     for (const s of this.settled) {
       if (s.market !== market) continue;
       const d = dayOf(s.ts);
-      if (this.published.has(`${market}|${d}`) || now < dayEnd(d) + PUBLISH_DELAY_SECS) continue;
+      if (this.published.has(`${market}|${d}`) || incomplete.has(`${market}|${d}`) || now < dayEnd(d) + PUBLISH_DELAY_SECS) continue;
       const row = days.get(d) ?? { longs: 0, shorts: 0, unknown: 0, long: 0n, short: 0n };
       if (s.side === "long") { row.longs++; row.long += BigInt(s.n); }
       else if (s.side === "short") { row.shorts++; row.short += BigInt(s.n); }
@@ -322,7 +413,8 @@ export class ZkBook {
   }
 
   private save(file: string) {
-    const body = JSON.stringify({ v: 1, seen: [...this.seen], settled: this.settled, counts: [...this.counts], published: [...this.published] });
+    const body = JSON.stringify({ v: 1, seen: [...this.seen], settled: this.settled, counts: [...this.counts], published: [...this.published],
+      pending: [...this.pending.values()].map((p) => ({ ...p, ev: { ...p.ev, p: String(p.ev.p) } })), lost: [...this.lost], failedCloses: [...this.failedCloses] });
     // It lists a side and size per settled position: for the owner of the service only.
     rmSync(`${file}.tmp`, { force: true });
     writeFileSync(`${file}.tmp`, body, { mode: 0o600, flag: "wx" });
@@ -331,13 +423,22 @@ export class ZkBook {
 
   private load(file: string) {
     let raw: string;
-    try { raw = readFileSync(file, "utf8"); } catch { return; }
+    try { raw = readFileSync(file, "utf8"); } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw e; // starting empty would forget what was published
+    }
     const d = JSON.parse(raw);
     if (d.v !== 1) throw new Error(`zk book file ${file}: unknown version`);
     this.seen = new Set(d.seen);
     this.settled = d.settled;
     this.counts = new Map(d.counts);
     this.published = new Map(d.published ?? []);
+    this.lost = new Set(d.lost ?? []);
+    this.failedCloses = new Set(d.failedCloses ?? []);
+    // A settle still unread when the file was written was interrupted: it counts as a failed read.
+    for (const p of (d.pending ?? []) as (Pending & { ev: { p: string } })[]) {
+      this.pending.set(`${p.ev.signature}|${p.ev.account}`, { ...p, failed: true, ev: { ...p.ev, p: BigInt(p.ev.p) } });
+    }
   }
 }
 

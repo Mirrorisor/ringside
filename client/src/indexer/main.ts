@@ -24,7 +24,7 @@ import { HttpSettler } from "../credits/issuer.js";
 import { DEVNET_USDC, storeChoiceProblem } from "../facilitator.js";
 import { isAddress } from "./helius.js";
 import { createIndexerServer, DEFAULT_RATE_LIMIT, DEFAULT_REQUEST_TIMEOUT_MS, type IndexerOptions } from "./server.js";
-import { rpcCloseState, ZkBook, zkBookSettings, zkIxTable } from "./zk-book.js";
+import { gatedCloseState, rpcCloseState, ZkBook, zkBookSettings, zkIxTable } from "./zk-book.js";
 import { DEFAULT_SIGNER_MIN_INTERVAL_MS, DEFAULT_SIGNER_QUEUE_MAX, RpcSignerPort, SignerQueue } from "./signers.js";
 import { SqliteStore } from "./store.js";
 import { readFileSync } from "node:fs";
@@ -136,7 +136,7 @@ let zkBook: IndexerOptions["zkBook"];
 if (bookSettings) {
   const { programId, rpcUrl, file, k } = bookSettings;
   const idl = JSON.parse(readFileSync(bookSettings.idlPath, "utf8"));
-  zkBook = { programId, table: zkIxTable(idl), book: new ZkBook({ k, file, closeState: rpcCloseState({ rpcUrl, programId, idl }) }) };
+  zkBook = { programId, table: zkIxTable(idl), book: new ZkBook({ k, file, closeState: gatedCloseState(rpcCloseState({ rpcUrl, programId, idl }), () => gate!.ok()) }) };
 }
 const server = createIndexerServer({
   store,
