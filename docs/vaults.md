@@ -204,9 +204,8 @@ The floor exit pays out less than the exit is worth, so it never hurts the holde
 
 **Rule for the depositor mark.** Each deposit blends the depositor's `hwm_per_share_q64` into the share-weighted
 average of the old mark (on the shares held) and the price (on the new shares); with no shares held the mark
-restarts at the price. That is safe only if the performance fee is charged at the deposit price *before* the
-blend, which leaves price <= mark. Charge it after, or let a blend happen at any other point, and a deposit and
-withdrawal in one transaction pulls the mark up to the price and wipes out the fee owed on the old shares. The
+restarts at the price. The performance fee must be charged at the deposit price *before* the blend, which
+leaves price <= mark, and a blend happens at no other point. The
 order in `flip_epoch` above (fee, then withdrawals, then deposits) keeps to this, and so must instant deposits
 and any share transfer. PR5 carries the test `pr5_round_trip_cannot_lower_the_fee_owed` (a placeholder, ignored,
 in `tests/tests/vaults.rs`). A blend below the old mark also nets the old shares' loss against the new shares'
