@@ -589,3 +589,15 @@ test("an open that did land is counted from the chain, not twice", async () => {
   await k.open(q); // 99 on chain + 99 reserved would be over 200 if counted twice
   assert.equal(c.sent.length, 2);
 });
+
+test("the question names the price, and a price that moved past the market's band since is refused", async () => {
+  for (const [to, refused] of [[102n * Q, true], [98n * Q, true], [100n * Q + Q / 2n, false]]) {
+    const { c, state } = moving(), asked = [];
+    const approve = async (what) => { asked.push(what); state.raw = { ...state.raw, markQ64: to }; return true; };
+    const k = kit(c, { guard: roomy });
+    if (refused) await assert.rejects(k.open(q, approve), /price moved/);
+    else await k.open(q, approve);
+    assert.match(asked[0], /price near 100\b/);
+    assert.equal(c.sent.length, refused ? 0 : 1);
+  }
+});

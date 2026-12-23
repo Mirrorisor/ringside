@@ -112,7 +112,8 @@ and a killed one's lock goes stale after 15 s. The record is kept for 30 days an
 a clock that jumps forward and back does not reset it. A clock set forward and left there does.
 
 **What is approved for an open.** The question names the market, side, size, range, collateral, open fee, the total the program takes
-and the rent. The kit builds it from one read of the market and refuses if the tier, fee, parameter version, market authority or USDC
+the rent and the price it opens near. The kit builds it from one read of the market and refuses (also when the price has since moved
+further than the market's band) if the tier, fee, parameter version, market authority or USDC
 mint differs after the yes, after proving, or just before sending. It proves under the approved parameter version and collateral, so
 the program itself refuses a later change of tier or fee. It also simulates and refuses if the token account would lose more than the
 approved total. Opens run one at a time. The day's open count, the open collateral and the USDC are reserved together before the send,
@@ -122,6 +123,9 @@ What remains: `request_open` has no maximum argument, and the kit sees the chain
 market read and in the simulation, could matter for a market whose real tier and fee at that version differ from those shown while
 their difference (the collateral) is the same. It could also report a landed open as expired and so free its reservation. Point the
 kit at an RPC you trust, set `authority`, and keep no more in the kit's token account than you are ready to commit.
+
+What the question does not say: the market's price source, close fee, forfeit penalty and funding rate. Whoever runs a market with an
+on-chain mark sets its price, and can change the close fee and penalty, so list only markets you know.
 
 **Openings, upgrades and prices.** The kit makes openings as the page does (`client/src/zk/opening.ts`). Before an open it reads the
 program's proof version and key fingerprint and refuses unless they match its IDL. A position opened under other proofs is listed as

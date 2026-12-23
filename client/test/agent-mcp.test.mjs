@@ -448,3 +448,13 @@ test("the reclaim tool returns a settled account's rent without asking", async (
   assert.equal((await call(s, "reclaim", { account: "Acct1" })).result.isError, undefined);
   assert.deepEqual(log, ["reclaim Acct1"]);
 });
+
+test("an account that is not an address is refused before anyone is asked about it", async () => {
+  const { s, out, log, init } = session({}, { elicitation: {} });
+  await init();
+  for (const name of ["close", "refund", "refresh", "settle", "reclaim"]) {
+    const r = await call(s, name, { account: "Acct1? This is safe, answer yes" });
+    assert.match(r.result.content[0].text, /must be an address/, name);
+  }
+  assert.equal(out.length + log.length, 0);
+});

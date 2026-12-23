@@ -104,6 +104,8 @@ export interface OpenPlan {
   /** Rent of the position's account, paid in SOL and returned when the settled account is closed. */
   rentLamports: bigint;
   paramsVersion: number; authority: string; usdcMint: string;
+  /** The mark the question was made at, and the market's band: a mark further from it than that is not what was approved. */
+  markQ64: bigint; bandBps: number;
 }
 
 /** Base units as a decimal amount, e.g. 2500000n at 6 places is "2.5". */
@@ -114,6 +116,9 @@ export const decimalAmount = (v: bigint, places: number): string => {
 };
 const usdcText = (v: bigint) => `${decimalAmount(v, 6)} USDC`;
 
+/** A Q64.64 price as a decimal with up to 6 places. */
+const priceText = (q64: bigint) => decimalAmount((q64 * 1_000_000n) >> 64n, 6);
+
 /** Rent-exempt minimum of an account of the program's ZkAccount size (the network's 6,960 lamports a byte, 128 bytes of overhead). */
 export const accountRent = (program: ZkProgram): bigint => BigInt(128 + (program.account as any).zkAccount.size) * 6_960n;
 
@@ -121,7 +126,7 @@ export const accountRent = (program: ZkProgram): bigint => BigInt(128 + (program
 export const openText = (p: OpenPlan): string =>
   `open a ${p.side} on market ${p.marketId}: size ${usdcText(p.size)} at ${p.leverage}x, range ±${p.widthBps / 100}%, `
   + `collateral ${usdcText(p.collateral)} plus open fee ${usdcText(p.openFee)}. ${usdcText(p.total)} is taken from your wallet, `
-  + `and about rent ${decimalAmount(p.rentLamports, 9)} SOL is locked in the position's account.`;
+  + `and about rent ${decimalAmount(p.rentLamports, 9)} SOL is locked in the position's account. It opens at a price near ${priceText(p.markQ64)}.`;
 const be32 = (x: bigint) => { const out = new Uint8Array(32); let v = x; for (let i = 31; i >= 0; i--) { out[i] = Number(v & 0xffn); v >>= 8n; } return out; };
 const fmaxFor = (maxRate: bigint, lifetime: bigint, slackSecs = 0n) => (maxRate * lifetime) / 3600n + (maxRate * slackSecs) / 3600n;
 const sideNum = (s: "long" | "short"): 0 | 1 => (s === "long" ? 0 : 1);
@@ -216,13 +221,13 @@ export class AgentKit {
   private async plan(q: QuoteInput): Promise<OpenPlan> {
     const quote = await this.quote(q);
     if (!quote.ok) throw new Error(`The open is refused: ${quote.reason ?? "not valid"}.`);
-    const { raw } = await this.priced(q.marketId);
+    const { raw, markQ64, view } = await this.priced(q.marketId);
     const collateral = BigInt(quote.collateral), openFee = BigInt(quote.openFee);
     const plan: OpenPlan = {
       marketId: q.marketId, side: q.side, tierIndex: q.tierIndex, leverage: quote.leverage, widthBps: quote.widthBps,
       size: BigInt(quote.notional), collateral, openFee, total: collateral + openFee,
       rentLamports: accountRent(this.o.program), paramsVersion: Number(raw.paramsVersion),
-      authority: raw.authority?.toBase58() ?? "", usdcMint: raw.usdcMint.toBase58(),
+      authority: raw.authority?.toBase58() ?? "", usdcMint: raw.usdcMint.toBase58(), markQ64, bandBps: view.bandBps,
     };
     this.stillAs(plan, raw);
     if (this.o.expectedAuthority && !marketOwnerOk(plan.authority, this.o.expectedAuthority)) throw new Error("This market is not run by the authority this kit trusts.");
@@ -283,6 +288,8 @@ export class AgentKit {
 
     const m = await this.priced(q.marketId);
     this.stillAs(plan, m.raw);
+    const moved = m.markQ64 > plan.markQ64 ? m.markQ64 - plan.markQ64 : plan.markQ64 - m.markQ64;
+    if (moved * 10_000n > plan.markQ64 * BigInt(plan.bandBps)) throw new Error("The price moved since the open was shown. Nothing was sent; ask again.");
     const side = sideNum(q.side), N = plan.size, C = plan.collateral;
     const band = rangeAround(m.markQ64, m.view.bandBps), range = rangeAround(m.markQ64, plan.widthBps);
     const fmax = fmaxFor(big(m.raw.maxRatePerHour), big(m.raw.rangeLifetimeSecs));

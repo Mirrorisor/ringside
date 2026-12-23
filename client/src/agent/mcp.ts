@@ -90,7 +90,8 @@ function quoteArgs(a: Json): QuoteInput {
   if (a.side !== "long" && a.side !== "short") throw new Error("side must be long or short.");
   return { marketId: n("marketId"), side: a.side, tierIndex: n("tierIndex"), leverage: n("leverage"), widthIndex: n("widthIndex") };
 }
-const accountArg = (a: Json) => { if (typeof a.account !== "string" || a.account.length > 64) throw new Error("account must be an address."); return a.account as string; };
+/** Base58 only: this text goes into questions put to the user, so it must not be able to carry words of its own. */
+const accountArg = (a: Json) => { if (typeof a.account !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{1,44}$/.test(a.account)) throw new Error("account must be an address."); return a.account; };
 
 export class McpServer {
   private nextId = 1;
