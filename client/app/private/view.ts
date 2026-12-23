@@ -1,6 +1,6 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
-import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openOffered, openPreview, positionsByMarket, positionView, watchtowerWarning, preUpgradeView, outdatedView, type OutdatedView, type PositionView, type PreUpgradeView, type State } from "./state";
+import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openOffered, openPreview, positionsByMarket, positionView, watchtowerWarning, preUpgradeView, outdatedView, SESSIONS_UNREAD_COPY, type OutdatedView, type PositionView, type PreUpgradeView, type State } from "./state";
 import { isMemecoinMarket, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedFingerprint, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
 import { KEYRING_COPY, walletSignInAllowed, type KeyringPanel } from "../../src/zk/page/keyring";
@@ -156,7 +156,7 @@ export function mount(root: HTMLElement, watchtowerConfigured = false) {
     paint("keyring", JSON.stringify([kr.panel, kr.code, kr.manage ?? null, s.step, marketsLoaded(s)]), () => keyringCard(kr, hd, s.step === "needs-signin" && marketsLoaded(s)), false);
 
     const signInShown = walletSignInAllowed(kr.panel);
-    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${walletLabel}|${marketsLoaded(s)}|${signInShown}`, () => {
+    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${s.sessionsUnread}|${walletLabel}|${marketsLoaded(s)}|${signInShown}`, () => {
       const out: Node[] = [];
       if (s.step === "unconfigured") out.push(h("section", { class: "card" }, h("h2", null, "Not configured"), h("p", null, COPY.notConfigured), s.missing.length ? h("p", { class: "muted" }, `Missing: ${s.missing.join(", ")}`) : null));
       else if (s.step === "disconnected" || s.step === "connecting") out.push(h("section", { class: "card" }, h("h2", null, "Connect"), h("p", null, "Connect a Solana wallet on devnet to see or open private positions."), walletLabel ? h("p", { class: "muted" }, walletLabel) : null));
@@ -165,6 +165,7 @@ export function mount(root: HTMLElement, watchtowerConfigured = false) {
       else if (s.step === "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("h2", null, "This wallet can't hold private positions"), h("p", { class: "err" }, COPY.unstableWallet)));
       else if (s.step === "scanning") out.push(h("section", { class: "card" }, h("p", null, "Looking for your positions on chain…")));
       if (s.busy) out.push(h("section", { class: "card", role: "status" }, h("p", null, h("b", null, s.busy))));
+      if (s.step === "ready" && s.sessionsUnread) out.push(h("section", { class: "card", role: "status" }, h("p", null, SESSIONS_UNREAD_COPY)));
       if (s.error && s.step !== "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("p", { class: "err" }, s.error)));
       return out;
     });

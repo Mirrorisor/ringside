@@ -9,7 +9,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { commitment } from "./commit.js";
 import { bytesToBigBE } from "./field.js";
 import { memoKeyVersionOf, positionSecret, sameKeySet } from "./keys.js";
-import { deriveSessionKeys } from "./sessionkeys.js";
+import { deriveSessionKeys, type SessionOpener } from "./sessionkeys.js";
 import { MEMO_KEY_V1, MEMO_LEN, MEMO_NONCE_LEN, openMemo, sealMemo, type MemoKeyVersion, type MemoPlain } from "./memo.js";
 
 const SALT_LABEL = new TextEncoder().encode("ringside-zk-salt v1");
@@ -66,7 +66,7 @@ const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "
  */
 export async function recoverOpening(
   keys: OpeningKeys, account: PublicKey, nonce: Uint8Array, stored: Uint8Array, candidates: Iterable<{ side: number; N: bigint }>,
-  { session }: { session?: PublicKey | null } = {},
+  { session }: { session?: SessionOpener | null } = {},
 ): Promise<{ side: number; N: bigint; posSecret: bigint; salt: bigint } | null> {
   const all = [...candidates], want = hex(stored);
   for (const k of session ? [deriveSessionKeys(keys.masterSecret, session), keys] : [keys]) {

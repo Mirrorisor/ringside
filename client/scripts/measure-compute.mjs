@@ -481,7 +481,7 @@ async function run(net) {
     const created = bn(big((await sProg.account.zkSession.fetch(session)).createdSlot));
     const accountId = 77n;
     const account = accountPda(programId, market, owner.publicKey, accountId);
-    const p = { t: owner, usdc: ownerUsdc, account, keys: deriveSessionKeys(pos[2].keys.masterSecret, session), side: 0, N: 50_000_000n, tierIndex: 0, widthBps: 1500 };
+    const p = { t: owner, usdc: ownerUsdc, account, keys: deriveSessionKeys(pos[2].keys.masterSecret, { session, createdSlot: big(created) }), side: 0, N: 50_000_000n, tierIndex: 0, widthBps: 1500 };
     const managed = { sessionKey: sessionKey.publicKey, session, market, account };
 
     await setMark(Number(big(m.markQ64)) / 2 ** 64);

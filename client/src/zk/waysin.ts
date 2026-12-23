@@ -29,7 +29,7 @@ import {
 import { createPasskey, getPasskeyPrf, iosWithPrfBug, type CredentialsLike } from "./passkey.js";
 import { sameBytes, newPasskeyUser, typeBack, randomTypeBackGroup, SetupError } from "./setup.js";
 import type { ZkKeys } from "./keys.js";
-import { sessionKeySets } from "./sessionkeys.js";
+import { sessionKeySets, type SessionOpener } from "./sessionkeys.js";
 import type { PublicKey } from "@solana/web3.js";
 import { walletKeyMessage, isSiwsDomain } from "./siws.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
@@ -312,7 +312,7 @@ function unchangedSince(k: KeyringData, u: Unlocked): void {
  */
 export function countOpenedByPrevious(
   keySets: { keys: ZkKeys; memo: MemoKey }[],
-  accounts: { account: Parameters<typeof openMemo>[1]; status: string; memo: Uint8Array; session?: PublicKey | null }[],
+  accounts: { account: Parameters<typeof openMemo>[1]; status: string; memo: Uint8Array; session?: SessionOpener | null }[],
 ): number {
   const previous = keySets.slice(1);
   return accounts.filter((a) => a.status !== "done" && [...(a.session ? sessionKeySets(previous, a.session) : []), ...previous]

@@ -9,7 +9,7 @@ import { Connection, PublicKey, SendTransactionError, Transaction, TransactionMe
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import {
   signInMessageV2, viewKeyFingerprint, deriveKeys, newOpening, positionOpening, sealShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  findKeySet, sessionKeySets, sessionOpeners, liveSessions, SESSION_LIVE_COPY, legacySeed, openShareAny, payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, settleAndCloseIx, closeAccountIx, parsePriorityFee, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
+  findKeySet, sessionKeySets, sessionOpeners, openersOrLast, type SessionOpener, liveSessions, SESSION_LIVE_COPY, legacySeed, openShareAny, payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, settleAndCloseIx, closeAccountIx, parsePriorityFee, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
@@ -144,6 +144,7 @@ let keySets: { keys: KeyMaterial; memo: MemoKey }[] = [];
 const keyFor = new Map<string, number>();
 // A position a session opened has keys of its own, derived from one of those sets and the session's address (sessionkeys.ts).
 const sessionKeysFor = new Map<string, KeyMaterial>();
+let lastOpeners = new Map<string, SessionOpener>(); // kept for a scan whose lookup fails
 /** The keys of the set that opened this position (the current set for anything not scanned yet). */
 const keysOf = (account: string | PublicKey): KeyMaterial => sessionKeysFor.get(String(account)) ?? keySets[keyFor.get(typeof account === "string" ? account : account.toBase58()) ?? 0]?.keys ?? signedIn();
 // Migration only: the legacy seed of this wallet's sign-in, held in memory from a wallet sign-in until it is sealed into a keyring or the wallet disconnects.
@@ -310,12 +311,13 @@ const openings = new Map<string, Opening>(); // "set:account" -> what its commit
 const forgetOpening = (account: string) => { for (const k of [...openings.keys()]) if (k.endsWith(`:${account}`)) openings.delete(k); };
 const refundChecks = newRefundChecks(); // account -> the program's answer about a refund
 /** Recover this wallet's positions from the chain alone: every account the wallet owns in this program (one scan, all markets), memo opened with the memo key. */
-async function scan(): Promise<ScanEntry[]> {
+async function scan(): Promise<{ entries: ScanEntry[]; sessionsUnread: boolean }> {
   const { program: p } = chainSetup();
   const ids = new Map<string, number>(state.markets.map((m) => [marketKey(m.id).toBase58(), m.id] as const));
   const all = await (p.account as any).zkAccount.all([{ memcmp: { offset: 8 + 32, bytes: external!.owner.toBase58() } }]);
   const out: ScanEntry[] = [];
-  const openers = await sessionOpeners(chainSetup().connection, programId!, external!.owner);
+  const { openers, unread } = await openersOrLast(() => sessionOpeners(chainSetup().connection, programId!, external!.owner), lastOpeners);
+  lastOpeners = openers;
   for (const { publicKey, account } of all as { publicKey: PublicKey; account: any }[]) {
     const mk = (account.market as PublicKey).toBase58();
     let marketId = ids.get(mk);
@@ -366,7 +368,7 @@ async function scan(): Promise<ScanEntry[]> {
     if (found) keyFor.set(k, found.index); else keyFor.delete(k);
     out.push({ chain, memo: found?.plain ?? null, preUpgrade: !!found && preUpgrade, marketId, oldKey: (found?.index ?? 0) > 0 });
   }
-  return out;
+  return { entries: out, sessionsUnread: unread };
 }
 
 /** Reads every listed market (the selected one last, so its slot and time are the ones shown); a market that is not on chain is skipped unless it is the selected one. */
@@ -383,7 +385,7 @@ async function poll() {
   if (!external || !keys || state.step === "signing" || state.step === "needs-signin") return;
   try {
     await readMarkets();
-    dispatch({ type: "scanned", entries: await scan() });
+    dispatch({ type: "scanned", ...await scan() });
     void autoRefresh();
     void readClaims();
   } catch (e) { if (state.step === "scanning") dispatch({ type: "error", message: msg(e) }); }
@@ -564,7 +566,7 @@ async function doSettle(account: string) {
       combined: async () => [ata, ...(await settleAndCloseIx(p, args))],
       simulate: (ixs) => simulate(owner, ixs),
     });
-    if (done === "closed") { forgetOpening(account); keyFor.delete(account); }
+    if (done === "closed") { forgetOpening(account); keyFor.delete(account); sessionKeysFor.delete(account); }
   });
 }
 /** The social feed of a market's coin, read now; null when the social service is off, the coin is unknown or the read fails. */
@@ -923,7 +925,7 @@ async function signIn(old = false) {
     if (passkeysOn && keyringPanel.mode === "choose" && !keyringPanel.canSetUp) { dropLegacy(); legacy = legacySeed(signature as Uint8Array); kdispatch({ type: "legacy-ready" }); }
     dispatch({ type: "keys-ready" });
     await readMarkets();
-    dispatch({ type: "scanned", entries: await scan() });
+    dispatch({ type: "scanned", ...await scan() });
   } catch (e) { if (!same()) return; keys = null; dispatch({ type: "connected", address: external.account.address }); dispatch({ type: "error", message: msg(e) }); }
 }
 
@@ -1004,10 +1006,12 @@ async function sessionIsLive(): Promise<boolean> {
 /** The wallet-changed-under-a-set-up cases, on the chain as read now. Null when the keyring may be written. */
 async function setupBlocker(draft: SetupDraft): Promise<string | null> {
   if (await readKeyring()) return "This wallet now has a passkey keyring, set up elsewhere. Nothing was saved: unlock that one.";
+  // Sessions first, accounts second: once none is live, no open can land between the two reads.
+  const live = !draft.legacy && await sessionIsLive();
   // Positions opened with wallet sign-in since this set-up began: without the sign-in key sealed in, they would be stranded.
   if (!draft.legacy && (await accountsOf(external!.owner)).length > 0) return "This wallet now has positions opened with wallet sign-in. Nothing was saved: sign in with your wallet first, then move to a passkey.";
   // A trading session made with wallet sign-in keys can open later: without the sign-in key sealed in, those would be stranded too.
-  if (!draft.legacy && await sessionIsLive()) return SESSION_LIVE_COPY;
+  if (live) return SESSION_LIVE_COPY;
   return null;
 }
 class SetupBlocked extends Error {}
@@ -1043,7 +1047,7 @@ async function setupDone(draft: SetupDraft, r: SetupResult, same: () => boolean)
   dispatch({ type: "keys-ready" });
   keyringChanged();
   await readMarkets();
-  dispatch({ type: "scanned", entries: await scan() });
+  dispatch({ type: "scanned", ...await scan() });
 }
 
 /** Seals the keyring, has the wallet sign init_keyring, then opens positions with the new keys. */
@@ -1283,10 +1287,11 @@ async function manageDropOld() {
   mdispatch({ type: "busy", label: MANAGE_COPY.signing });
   try {
     await freshKeyring(same);
+    // A live session may still open with keys derived from the previous key. Checked before the accounts are read: once
+    // none is live, no open can land after that read.
+    if (await sessionIsLive()) throw new Error(SESSION_LIVE_COPY);
     // Decided from every account of this wallet as read now, not from the lists on screen.
     const mine = await (chainSetup().program.account as any).zkAccount.all([{ memcmp: { offset: 8 + 32, bytes: external!.owner.toBase58() } }]); // eslint-disable-line @typescript-eslint/no-explicit-any
-    // A live session may still open with keys derived from the previous key.
-    if (await sessionIsLive()) throw new Error(SESSION_LIVE_COPY);
     const openers = await sessionOpeners(chainSetup().connection, programId!, external!.owner);
     if (!same()) return;
     const out = dropPrevious(kctx(), keyringData!, unlocked!, countOpenedByPrevious(keySets, mine.map(({ publicKey, account }: any) => // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -1334,7 +1339,7 @@ async function useUnlocked(u: Unlocked) {
   dispatch({ type: "keys-ready" });
   try {
     await readMarkets();
-    dispatch({ type: "scanned", entries: await scan() });
+    dispatch({ type: "scanned", ...await scan() });
   } catch (e) { dispatch({ type: "error", message: msg(e) }); }
 }
 
