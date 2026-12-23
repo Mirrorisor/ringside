@@ -7,6 +7,7 @@ import {
   AccountRole,
   decompileTransactionMessage,
   getCompiledTransactionMessageDecoder,
+  getCompiledTransactionMessageEncoder,
   getTransactionDecoder,
   getTransactionSize,
   type Address,
@@ -54,7 +55,41 @@ export type Decoded = {
   instructions: Ix[];
   /** Addresses with a signature slot, fee payer included. */
   signerSlots: Address[];
+  /** Set for v1 only: the limits its message carries. */
+  v1?: V1Config;
 };
+
+/** The limits a v1 transaction (SIMD-0385) carries in its message. */
+export type V1Config = { computeUnitLimit: number; loadedAccountsDataSizeLimit: number; priorityFeeLamports: bigint };
+
+const COMPUTE_BUDGET = "ComputeBudget111111111111111111111111111111";
+/** Config mask bits read here: priority fee (0 and 1), compute units (2), loaded data (3). Heap (4) and anything newer are refused. */
+const V1_CONFIG_BITS = 0b1111;
+
+/**
+ * The checks only a v1 message needs. The bytes that get signed must be exactly what was read (the decoder skips trailing bytes), and both
+ * limits must be set (unset, they budget zero) with no compute budget instruction beside them (v1 takes its limits from the message alone).
+ */
+function readV1(
+  compiled: unknown,
+  messageBytes: ArrayLike<number>,
+  message: { config?: { computeUnitLimit?: number; loadedAccountsDataSizeLimit?: number; priorityFeeLamports?: bigint } },
+  instructions: Ix[],
+): V1Config | Refusal {
+  const m = compiled as { configMask: number; staticAccounts: Address[]; numInstructions: number };
+  if (m.configMask >>> 0 > V1_CONFIG_BITS) return refuse(400, "v1_config", "Only the compute unit limit, loaded account data limit and priority fee may be set.");
+  const again = getCompiledTransactionMessageEncoder().encode(compiled as never);
+  if (!Buffer.from(again as Uint8Array).equals(Buffer.from(messageBytes as Uint8Array))) return refuse(400, "malformed", "Could not decode the transaction.");
+  if (m.staticAccounts.length > 64 || new Set(m.staticAccounts).size !== m.staticAccounts.length || m.numInstructions > 64) {
+    return refuse(400, "malformed", "Could not decode the transaction.");
+  }
+  if (instructions.some((ix) => !ix.programAddress || ix.accounts.some((a) => !a.address))) return refuse(400, "malformed", "Could not decode the transaction.");
+  const i = instructions.findIndex((ix) => ix.programAddress === COMPUTE_BUDGET);
+  if (i >= 0) return refuse(400, "compute_budget_in_v1", `Instruction ${i}: a v1 transaction sets its limits in the message, not with compute budget instructions`, { instruction: i });
+  const { computeUnitLimit: cu, loadedAccountsDataSizeLimit: bytes, priorityFeeLamports: fee } = message.config ?? {};
+  if (!cu || !bytes || cu > 1_400_000 || bytes > 64 * 1024 * 1024) return refuse(400, "v1_limits", "A v1 transaction must set its compute unit limit and loaded account data limit.");
+  return { computeUnitLimit: cu, loadedAccountsDataSizeLimit: bytes, priorityFeeLamports: fee ?? 0n };
+}
 
 /** The lookup-table addresses a wire transaction references (empty for legacy / static v0). */
 export function lookupTablesOf(wireBase64: string): Address[] {
@@ -72,19 +107,24 @@ export function lookupTablesOf(wireBase64: string): Address[] {
  * Decodes a base64 wire transaction and checks the fee payer and size.
  * Lookup tables are refused unless their contents are given in `lookups`.
  * Instruction account roles come from the message header, so the fee payer
- * shows as WRITABLE_SIGNER wherever it appears.
+ * shows as WRITABLE_SIGNER wherever it appears. Legacy and v0 only, unless
+ * `acceptV1` is set.
  */
 export function decodeWire(
   wireBase64: string,
   expectedFeePayer: Address,
-  opts: { lookups?: Record<Address, Address[]>; feePayerName?: string } = {},
+  opts: { lookups?: Record<Address, Address[]>; feePayerName?: string; acceptV1?: boolean } = {},
 ): Decoded | Refusal {
   const who = opts.feePayerName ?? "relayer";
   let tx: Transaction;
   let message: ReturnType<typeof decompileTransactionMessage>;
+  let compiled: ReturnType<ReturnType<typeof getCompiledTransactionMessageDecoder>["decode"]>;
   try {
     tx = getTransactionDecoder().decode(Buffer.from(wireBase64, "base64"));
-    const compiled = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+    compiled = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+    if (compiled.version !== "legacy" && compiled.version !== 0 && !(compiled.version === 1 && opts.acceptV1)) {
+      return refuse(400, "unsupported_version", "Only legacy and v0 transactions are accepted.");
+    }
     const hasLookups = compiled.version === 0 && (compiled.addressTableLookups?.length ?? 0) > 0;
     if (hasLookups && !opts.lookups) return refuse(400, "lookup_tables", "Address lookup tables are not accepted.");
     message = decompileTransactionMessage(compiled as never, hasLookups ? { addressesByLookupTableAddress: opts.lookups } : undefined);
@@ -102,7 +142,18 @@ export function decodeWire(
     data: new Uint8Array(ix.data ?? []),
   }));
   if (instructions.length === 0) return refuse(400, "empty", "No instructions.");
-  return { ok: true, tx, feePayer: message.feePayer.address, instructions, signerSlots: Object.keys(tx.signatures) as Address[] };
+  let v1: V1Config | undefined;
+  if (compiled.version === 1) {
+    let read: V1Config | Refusal;
+    try {
+      read = readV1(compiled, tx.messageBytes, message as never, instructions);
+    } catch (e) {
+      return refuse(400, "malformed", "Could not decode the transaction.", { internal: String((e as Error)?.message ?? e) });
+    }
+    if ("ok" in read) return read;
+    v1 = read;
+  }
+  return { ok: true, tx, feePayer: message.feePayer.address, instructions, signerSlots: Object.keys(tx.signatures) as Address[], ...(v1 ? { v1 } : {}) };
 }
 
 /**
