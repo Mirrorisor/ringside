@@ -5,12 +5,12 @@
 // so the instruction builders come with it; this file is the hashing, the opening, local storage and backup.
 // Nothing on the page uses it yet. Exit prices and salts are secrets: they are stored only encrypted.
 import { PublicKey } from "@solana/web3.js";
-import type { DomainName } from "./domains.js";
+import type { Sha256DomainName } from "./domains.js";
 import { exitsBackupKey } from "./keys.js";
 
 /** The SHA-256 tags, registered in zk/spec/domains.json. */
-export const EXIT_LEAF_DOMAIN = "ringside/zk/exitleaf/v1" satisfies DomainName;
-export const EXIT_COMMIT_DOMAIN = "ringside/zk/exitcommit/v1" satisfies DomainName;
+export const EXIT_LEAF_DOMAIN = "ringside/zk/exitleaf/v1" satisfies Sha256DomainName;
+export const EXIT_COMMIT_DOMAIN = "ringside/zk/exitcommit/v1" satisfies Sha256DomainName;
 const LEAF_TAG = new TextEncoder().encode(EXIT_LEAF_DOMAIN);
 const COMMIT_TAG = new TextEncoder().encode(EXIT_COMMIT_DOMAIN);
 export const EXIT_DOWN = 0;

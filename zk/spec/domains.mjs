@@ -23,8 +23,11 @@ export function checkRegistry(list) {
   }
 }
 
-export const DOMAINS = JSON.parse(fs.readFileSync(new URL('./domains.json', import.meta.url), 'utf8'));
-checkRegistry(DOMAINS);
+const REGISTRY = JSON.parse(fs.readFileSync(new URL('./domains.json', import.meta.url), 'utf8'));
+checkRegistry(REGISTRY);
+/** The Poseidon tags, and the SHA-256 ones: one registry, so no name serves both. */
+export const DOMAINS = REGISTRY.filter((d) => !d.hash);
+export const SHA256_DOMAINS = REGISTRY.filter((d) => d.hash === 'sha256');
 
 export const domainValue = (name) => BigInt('0x' + Buffer.from(name, 'ascii').toString('hex'));
 
