@@ -68,6 +68,15 @@
 		rewrite /private /private.html
 		header >Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' {$ZK_CONNECT_SRC:https://api.devnet.solana.com wss://api.devnet.solana.com}; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
 		header Cache-Control "no-cache"
+		# Proving keys are not a type Caddy compresses by itself. The page keeps them in Cache Storage, so this only speeds up the first download.
+		@zkfiles path /zk/*
+		encode @zkfiles {
+			zstd
+			gzip
+			match {
+				header Content-Type application/*
+			}
+		}
 		file_server
 	}
 
@@ -79,6 +88,15 @@
 		rewrite / /private.html
 		header >Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' {$ZK_CONNECT_SRC:https://api.devnet.solana.com wss://api.devnet.solana.com}; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
 		header Cache-Control "no-cache"
+		# Proving keys are not a type Caddy compresses by itself. The page keeps them in Cache Storage, so this only speeds up the first download.
+		@zkfiles path /zk/*
+		encode @zkfiles {
+			zstd
+			gzip
+			match {
+				header Content-Type application/*
+			}
+		}
 		file_server
 	}
 	handle /zk-pilot-old/* {

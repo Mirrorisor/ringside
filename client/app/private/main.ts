@@ -19,7 +19,7 @@ import { COPY } from "../../src/zk/page/copy";
 import { refundChecks as newRefundChecks, refundOutdatedPosition } from "../../src/zk/page/outdated";
 import { friendlyError, outdatedCodes, priceErrorCodes, priceUnavailableCodes, proofRefusedCodes } from "../../src/zk/page/errors";
 import { classifyOpening, legacyMasterSecret, type Opening } from "../../src/zk/legacy";
-import { fetchProvingFile } from "../../src/zk/page/provingfiles";
+import { cacheStorageFiles, fetchProvingFile, prefetchProving, pruneProvingCache } from "../../src/zk/page/provingfiles";
 import { createPageProver } from "../../src/zk/page/proving";
 import type { WorkerLike } from "../../src/zk/prover-worker-core";
 import ProverWorker from "../../src/zk/prover-worker?worker&inline";
@@ -141,16 +141,18 @@ async function send(ixs: TransactionInstruction[]): Promise<string> {
   return sig;
 }
 
-// ---- proving files (fetched once, kept as bytes in memory) --------------------------------------------------------------------
-const fileCache = new Map<Circuit, ProverFiles>();
+// ---- proving files (kept in Cache Storage, held as bytes in memory, hashed on every load) -----------------------------------
+const fileCache = new Map<Circuit, Promise<ProverFiles>>(); // the promise: a proof asked for during the prefetch waits for it
+const provingCache = cacheStorageFiles(typeof caches === "undefined" ? undefined : caches, location.href);
 // SHA-256 of each proving file this build was made with (vite.config.ts).
 declare const __ZK_PROVING_HASHES__: Record<string, string>;
-async function files(c: Circuit): Promise<ProverFiles> {
+function files(c: Circuit): Promise<ProverFiles> {
   const hit = fileCache.get(c);
   if (hit) return hit;
-  const get = (n: string) => fetchProvingFile(n, __ZK_PROVING_HASHES__, (url, init) => fetch(url, init));
-  const f = { wasm: await get(`${c}.wasm`), zkey: await get(`${c}_final.zkey`) };
+  const get = (n: string) => fetchProvingFile(n, __ZK_PROVING_HASHES__, (url, init) => fetch(url, init), provingCache);
+  const f = (async () => ({ wasm: await get(`${c}.wasm`), zkey: await get(`${c}_final.zkey`) }))();
   fileCache.set(c, f);
+  f.catch(() => { if (fileCache.get(c) === f) fileCache.delete(c); });
   return f;
 }
 // Proofs are made in a Web Worker so the page does not freeze (src/zk/page/proving.ts). The worker's code is inside this bundle: it
@@ -801,6 +803,7 @@ async function loadMarketList(first: boolean) {
   if (!complete && socialBase) setTimeout(() => void loadMarketList(false), 60_000);
 }
 if (configured) void loadMarketList(true);
+if (configured) void pruneProvingCache(__ZK_PROVING_HASHES__, provingCache).then(() => prefetchProving(files, (navigator as { connection?: { saveData?: boolean } }).connection));
 void refreshFaucet();
 setInterval(() => void refreshFaucet(), 60_000);
 setInterval(() => void poll(), POLL_MS);
