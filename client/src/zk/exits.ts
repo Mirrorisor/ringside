@@ -22,6 +22,8 @@ const U128_MAX = (1n << 128n) - 1n;
 export interface Exits {
   /** Position account, 32 bytes. */
   account: Uint8Array;
+  /** Counts this position's changes of exits, from 1, so that an old copy can be told from the current one. Not part of exit_commit. */
+  version: bigint;
   /** Down exit price as the program's Q64.64 mark (u128). */
   downQ64: bigint;
   /** Up exit price, Q64.64. */
@@ -68,9 +70,9 @@ export async function exitCommit(e: Exits): Promise<Uint8Array> {
 }
 
 /** Fresh exits with new random salts. Changing exits always means new salts, so old openings stop working. */
-export function newExits(account: Uint8Array, downQ64: bigint, upQ64: bigint): Exits {
+export function newExits(account: Uint8Array, downQ64: bigint, upQ64: bigint, previousVersion = 0n): Exits {
   const salt = () => globalThis.crypto.getRandomValues(new Uint8Array(32));
-  return { account: Uint8Array.from(account), downQ64, upQ64, saltDown: salt(), saltUp: salt() };
+  return { account: Uint8Array.from(account), version: previousVersion + 1n, downQ64, upQ64, saltDown: salt(), saltUp: salt() };
 }
 
 /** The two openings a watchtower holds. Never send these anywhere but the chosen watchtower. */
@@ -98,7 +100,9 @@ export function exitCrossed(dir: ExitDir, priceQ64: bigint, markQ64: bigint): bo
 /** Keeps exits inside the watchtower band [lo, hi]; beyond it the refresh ladder runs out before an exit fires. */
 export function clampExits(downQ64: bigint, upQ64: bigint, loQ64: bigint, hiQ64: bigint): { downQ64: bigint; upQ64: bigint } {
   const c = (v: bigint) => (v < loQ64 ? loQ64 : v > hiQ64 ? hiQ64 : v);
-  return { downQ64: c(downQ64), upQ64: c(upQ64) };
+  const out = { downQ64: c(downQ64), upQ64: c(upQ64) };
+  if (out.downQ64 >= out.upQ64) throw new Error("Both exits are on the same side of the watchtower band, so they cannot both be kept inside it.");
+  return out;
 }
 
 // ---- storage and backup ----
@@ -109,29 +113,53 @@ const unhex = (s: string) => {
   return Uint8Array.from(s.match(/../g) ?? [], (h) => parseInt(h, 16));
 };
 
-interface ExitsJson { v: 1; account: string; down: string; up: string; saltDown: string; saltUp: string; }
-export function exitsToJson(e: Exits): string {
-  const j: ExitsJson = { v: 1, account: hex(e.account), down: e.downQ64.toString(), up: e.upQ64.toString(), saltDown: hex(e.saltDown), saltUp: hex(e.saltUp) };
-  return JSON.stringify(j);
-}
-export function exitsFromJson(s: string): Exits {
-  const j = JSON.parse(s) as ExitsJson;
-  if (j.v !== 1) throw new Error("Unknown exits format.");
-  const e = { account: unhex(j.account), downQ64: BigInt(j.down), upQ64: BigInt(j.up), saltDown: unhex(j.saltDown), saltUp: unhex(j.saltUp) };
+// One fixed-length record, so the length of a backup says nothing: format (1) || account (32) || version (u64 LE) || D (u128 LE) || U (u128 LE) || salts (32 + 32).
+const FORMAT = 1;
+const RECORD = 1 + 32 + 8 + 16 + 16 + 32 + 32;
+const leToBig = (b: Uint8Array) => b.reduceRight((v, x) => (v << 8n) | BigInt(x), 0n);
+
+function toRecord(e: Exits): Uint8Array {
   need32(e.account, "The account"); need32(e.saltDown, "The salt"); need32(e.saltUp, "The salt");
-  return e;
+  if (e.version < 1n || e.version >= 1n << 64n) throw new Error("The exits version is out of range.");
+  return concat(Uint8Array.of(FORMAT), e.account, u128le(e.version).subarray(0, 8), u128le(e.downQ64), u128le(e.upQ64), e.saltDown, e.saltUp);
 }
+function fromRecord(r: Uint8Array): Exits {
+  if (r.length !== RECORD || r[0] !== FORMAT) throw new Error("Unknown exits format.");
+  return {
+    account: r.slice(1, 33), version: leToBig(r.subarray(33, 41)), downQ64: leToBig(r.subarray(41, 57)), upQ64: leToBig(r.subarray(57, 73)),
+    saltDown: r.slice(73, 105), saltUp: r.slice(105, 137),
+  };
+}
+
+/** What the caller already knows about a position's exits. */
+export interface KnownExits {
+  /** The highest version this client has seen. */
+  minVersion?: bigint;
+  /** `exit_commit` as read from the chain. */
+  commit?: Uint8Array;
+}
+/** Only "ok" carries exits. "older": below `minVersion`. "mismatch": not the exits behind the chain's `exit_commit`. */
+export type OpenedExits =
+  | { status: "ok"; exits: Exits }
+  | { status: "none" }
+  | { status: "cannot-open" }
+  | { status: "older" | "mismatch"; version: bigint };
 
 export interface KeyValue { getItem(k: string): string | null; setItem(k: string, v: string): void; removeItem(k: string): void; }
 const storeKey = (account: Uint8Array) => `ringside-exits-v1:${hex(account)}`;
-/** Keeps a position's exits on this device, in the backup's encrypted form. */
+
+/** Keeps a position's exits on this device, in the backup's encrypted form. Refuses to replace newer exits, or an entry it cannot open. */
 export async function saveExits(kv: KeyValue, e: Exits, memoKey: Uint8Array): Promise<void> {
+  const had = await loadExits(kv, e.account, memoKey);
+  if (had.status === "cannot-open") throw new Error("Exits are already saved for this position and cannot be opened with this key, so they are not replaced.");
+  if (had.status === "ok" && (had.exits.version > e.version || (had.exits.version === e.version && hex(toRecord(had.exits)) !== hex(toRecord(e))))) {
+    throw new Error("The saved exits for this position are as new or newer, so they are not replaced.");
+  }
   kv.setItem(storeKey(e.account), await encryptExitsBackup(e, memoKey));
 }
-export async function loadExits(kv: KeyValue, account: Uint8Array, memoKey: Uint8Array): Promise<Exits | null> {
+export async function loadExits(kv: KeyValue, account: Uint8Array, memoKey: Uint8Array, known: KnownExits = {}): Promise<OpenedExits> {
   const s = kv.getItem(storeKey(account));
-  if (!s) return null;
-  try { return await decryptExitsBackup(s, memoKey, account); } catch { return null; }
+  return s === null ? { status: "none" } : openExitsBackup(s, memoKey, account, known);
 }
 export function forgetExits(kv: KeyValue, account: Uint8Array): void { kv.removeItem(storeKey(account)); }
 
@@ -144,19 +172,26 @@ const backupKey = async (memoKey: Uint8Array, account: Uint8Array, use: "encrypt
 
 /** Encrypts exits (AES-256-GCM) under `exitsBackupKey` of the memo key and the position (keys.ts). */
 export async function encryptExitsBackup(e: Exits, memoKey: Uint8Array): Promise<string> {
+  const record = toRecord(e);
   const key = await backupKey(memoKey, e.account, "encrypt");
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: backupAad(e.account) as BufferSource }, key, new TextEncoder().encode(exitsToJson(e))));
+  const ct = new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: backupAad(e.account) as BufferSource }, key, record as BufferSource));
   return JSON.stringify({ v: 1, iv: hex(iv), ct: hex(ct) });
 }
 
-export async function decryptExitsBackup(blob: string, memoKey: Uint8Array, account: Uint8Array): Promise<Exits> {
+/** The only way to read a backup: the version and account are inside the authenticated encryption, and are checked against what the caller knows. */
+export async function openExitsBackup(blob: string, memoKey: Uint8Array, account: Uint8Array, known: KnownExits = {}): Promise<OpenedExits> {
   const key = await backupKey(memoKey, account, "decrypt");
-  const j = JSON.parse(blob) as { v: number; iv: string; ct: string };
-  if (j.v !== 1) throw new Error("Unknown backup format.");
-  let pt: ArrayBuffer;
+  let exits: Exits;
   try {
-    pt = await globalThis.crypto.subtle.decrypt({ name: "AES-GCM", iv: unhex(j.iv) as BufferSource, additionalData: backupAad(account) as BufferSource }, key, unhex(j.ct) as BufferSource);
-  } catch { throw new Error("The exits backup could not be opened with this key."); }
-  return exitsFromJson(new TextDecoder().decode(pt));
+    const j = JSON.parse(blob) as { v: number; iv: string; ct: string };
+    if (j.v !== 1) throw new Error("Unknown backup format.");
+    const pt = await globalThis.crypto.subtle.decrypt({ name: "AES-GCM", iv: unhex(j.iv) as BufferSource, additionalData: backupAad(account) as BufferSource }, key, unhex(j.ct) as BufferSource);
+    exits = fromRecord(new Uint8Array(pt));
+    if (hex(exits.account) !== hex(account)) throw new Error("Another position's exits.");
+  } catch { return { status: "cannot-open" }; }
+  const { version } = exits;
+  if (known.minVersion !== undefined && version < known.minVersion) return { status: "older", version };
+  if (known.commit && hex(await exitCommit(exits)) !== hex(known.commit)) return { status: "mismatch", version };
+  return { status: "ok", exits };
 }

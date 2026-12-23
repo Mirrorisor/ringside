@@ -43,6 +43,8 @@ export interface BatchOptions extends Omit<BuildOptions, "prove" | "now" | "onPr
   /** `createPageProver` (page/proving.ts) on the page: one worker proves every row. */
   prover: { warm?(circuit: Circuit): Promise<void>; prove(circuit: Circuit, witness: Witness): Promise<ProofBytes> };
   store: KeyValue;
+  /** Checks a saved proof against its row's public inputs before it is used again (`signalsVerifier`, watchtower-verify.ts). */
+  verifySaved: (proof: ProofBytes, publicSignals: string[]) => Promise<boolean>;
   /** Unix seconds. */
   now: () => number;
   wakeLock?: RequestWakeLock;
@@ -84,6 +86,8 @@ function resumable(plan: Plan | null, now: number, market: WatchMarket, widths: 
   try {
     const mark = BigInt(plan.mark), age = now - plan.at;
     const moved = market.mark > mark ? market.mark - mark : mark - market.mark;
+    // A changed funding cap makes a ladder the watchtower refuses.
+    if (BigInt(plan.maxRatePerHour) !== BigInt(market.maxRatePerHour)) return undefined;
     if (age < 0 || age > RESUME_SECS || moved * 10_000n > mark * BigInt(maxStepBps(Math.min(...widths)))) return undefined;
     return { at: plan.at, market: { ...market, mark, ratePerHour: BigInt(plan.ratePerHour), maxRatePerHour: BigInt(plan.maxRatePerHour), fundingIndex: BigInt(plan.fundingIndex), lastFundingTs: plan.lastFundingTs } };
   } catch { return undefined; }
@@ -111,18 +115,27 @@ export async function buildLadderBatch(pos: BuildPosition, readChain: () => Prom
 
   let resumed = 0, warmed = false;
   const prove = async (w: Witness): Promise<ProofBytes> => {
-    const k = `${id}:p:${digest(REFRESH_PUBLIC.map((n) => w[n]))}`;
+    const signals = REFRESH_PUBLIC.map((n) => String(w[n]));
+    const k = `${id}:p:${digest(signals)}`;
     const kept = savedProof(o.store, k);
-    if (kept) { resumed++; return kept; }
+    if (kept && (await o.verifySaved(kept, signals))) { resumed++; return kept; }
     if (!warmed) { await o.prover.warm?.("refresh"); warmed = true; }
     const p = await o.prover.prove("refresh", w);
     write(o.store, k, { a: hex(p.a), b: hex(p.b), c: hex(p.c) });
     return p;
   };
 
-  // A wake lock is dropped when the tab is hidden; take it again when the tab comes back.
-  let lock: WakeLockLike | null = (await o.wakeLock?.()) ?? null;
-  const onVisible = () => { if (globalThis.document?.visibilityState === "visible") void o.wakeLock?.().then((l) => { lock = l; }); };
+  // A wake lock is dropped when the tab is hidden; take it again when the tab comes back. One that arrives after the batch is let go.
+  let lock: WakeLockLike | null = (await o.wakeLock?.()) ?? null, finished = false;
+  const release = (l: WakeLockLike | null) => l?.release().catch(() => {});
+  const onVisible = () => {
+    if (globalThis.document?.visibilityState !== "visible") return;
+    void o.wakeLock?.().then((l) => {
+      if (finished) return release(l);
+      void release(lock);
+      lock = l;
+    }, () => undefined);
+  };
   globalThis.document?.addEventListener?.("visibilitychange", onVisible);
   try {
     const ladder = await buildLadder(pos, { ...chain, market: plan.market }, { ...o, now: plan.at, prove, onProgress: (p) => o.onProgress?.({ ...p, resumed }) });
@@ -133,6 +146,7 @@ export async function buildLadderBatch(pos: BuildPosition, readChain: () => Prom
     throw e;
   } finally {
     globalThis.document?.removeEventListener?.("visibilitychange", onVisible);
-    await lock?.release().catch(() => {});
+    finished = true;
+    await release(lock);
   }
 }

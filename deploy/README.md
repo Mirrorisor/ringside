@@ -60,6 +60,14 @@ Start it (the first build takes several minutes):
 docker compose up -d --build
 ```
 
+**Before the site is reloaded with a changed `deploy/Caddyfile`, `caddy validate` must pass on the server** (a file Caddy rejects takes the whole site down). The file is inside the image, so build first, validate, and only then start:
+
+```bash
+cd /opt/ringside/ringside/deploy
+docker compose build caddy && docker compose run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+docker compose up -d caddy
+```
+
 ## 4. Check that it works
 
 ```bash

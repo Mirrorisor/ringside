@@ -59,11 +59,12 @@ never stored. The position secret, side and size are never part of an upload.
 - Watched positions default to exits at the watchtower band edges. A trader who sets only a stop keeps the other
   exit at the band edge, which hides the side.
 - Unwatched positions get exits that never fire (D = 0, U = 2^128 - 1).
-- Exits are clamped inside the watchtower band, because beyond it the refresh ladder runs out first.
+- Exits are clamped inside the watchtower band, because beyond it the refresh ladder runs out first. If both lie
+  on the same side of the band, clamping would make them equal, and `clampExits` refuses with an error that says so.
 
 ## Local storage and backup
 
-Exit prices and salts are secrets, so they are stored only encrypted: AES-256-GCM over their JSON with
+Exit prices and salts are secrets, so they are stored only encrypted: AES-256-GCM under
 `exitsBackupKey(memoKey, account)` (`client/src/zk/keys.ts`), with the account also in the authenticated data.
 The client's local copy under `ringside-exits-v1:<account hex>` and a backup have the same form. The key comes from the memo
 key, not from the position secret, which a refresh delegate, a watchtower file or a reveal hands out. Signing in
@@ -71,14 +72,46 @@ or unlocking again gives the same memo key, so a backup can be opened on another
 that opened the position: after a move to a passkey, older positions still use the wallet sign-in keys. Salts
 cannot be worked out again without a backup.
 
+The encrypted record always has the same length, 137 bytes, so a backup's length says nothing about the prices:
+
+```
+format 0x01 || account (32) || version u64 LE || D u128 LE || U u128 LE || salt_down (32) || salt_up (32)
+```
+
+There are always two exits; "no exit" on a side is 0 (down) or 2^128 - 1 (up). `version` starts at 1 and goes up by
+one each time the exits change. It is not part of `exit_commit`.
+
+### Telling an old copy from the current one
+
+A backup host, a second device or a stale local copy can hand back an earlier backup, which still decrypts.
+`openExitsBackup` (and `loadExits`) therefore take what the caller already knows, the highest version it has seen
+and the on-chain `exit_commit`, and answer one of: `ok` (with the exits), `none` (nothing saved), `cannot-open`
+(wrong key, wrong position or damaged), `older` (below the known version) or `mismatch` (not what the chain holds).
+Only `ok` carries exits. Before using exits, a page must pass the `exit_commit` it reads from the chain, and it must
+not treat `cannot-open` as "no exits". `saveExits` refuses to replace newer exits or an entry it cannot open.
+
+A client with no local memory of the position, on a new device or after its storage was cleared, cannot tell by
+itself that a backup is the current one: it has no version to compare with. Only the chain's `exit_commit` can tell
+it, and that exists from PR 1 on. It also cannot tell "nothing was ever saved" from "the saved copy was removed".
+
+The local storage key holds the position account address in clear, so anyone who can read this browser's storage
+learns that the device holds exits for that position. This is accepted: a key derived from the memo key would make
+a wrong key look the same as nothing saved.
+
 ## What leaks, and to whom
 
 | Who | Learns | Does not learn |
 | --- | --- | --- |
 | Anyone reading the chain, before an exit fires | that the position has an exits account (every page position has one) | either price, which exit is the stop, side, size |
 | Anyone, when an exit fires | the fired exit's direction and price, and the time | the other exit, ever; side and size until settle, as today |
+| Anyone, when a `fire_exit` transaction fails | the same direction, price and salt, although that exit is still live | the other exit |
+| Anyone, when exits are changed | that the owner changed them, and when (a transaction signed by the owner) | the new or old prices |
 | The watchtower holding the openings | both exit prices, plus the band bucket it already knows | side, size, the secret, which exit is the stop |
 | The keeper filling the close | nothing new: the fill is the same as for `request_close` | anything about the exits |
+
+A failed `fire_exit` (for example because the mark moved back before it landed) is still on the chain with its
+arguments. So a watchtower must simulate the transaction first and send it only when the simulation succeeds, and
+after a fire that fails anyway the owner should replace the exits (new salts, and new prices if wanted).
 
 One soft hint remains: when one exit sits much closer to the price than the other, the closer one is more often
 the stop, which hints at the side. A later option splits holders so each learns a single price.

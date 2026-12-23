@@ -12,7 +12,7 @@ import { deriveKeys } from "../dist/zk/keys.js";
 import { buildLadder, signedUpload } from "../dist/zk/ladder-builder.js";
 import { checkUpload } from "../dist/zk/watchtower-api.js";
 import { MemoryLadderStore } from "../dist/zk/watchtower-store.js";
-import { refreshVerifier } from "../dist/zk/watchtower-verify.js";
+import { refreshVerifier, signalsVerifier } from "../dist/zk/watchtower-verify.js";
 import { createPageProver } from "../dist/zk/page/proving.js";
 import { prove, terminateProver } from "../dist/zk/prove.js";
 import { buildLadderBatch, REFRESH_PUBLIC } from "../dist/zk/ladder-batch.js";
@@ -74,7 +74,7 @@ function prover({ failAt = Infinity } = {}) {
     },
   };
 }
-const opts = (over = {}) => ({ depth: 2, confirmUnknownBucket: () => true, now: () => NOW, store: kv(), ...over });
+const opts = (over = {}) => ({ depth: 2, confirmUnknownBucket: () => true, now: () => NOW, store: kv(), verifySaved: async () => true, ...over });
 
 test("a batch makes the same ladder as the builder, warming the prover once", async () => {
   const p = prover(), progress = [];
@@ -105,6 +105,7 @@ test("saved proofs are not used when they are old, the price has left them, or t
     ["old", {}, NOW + 3600],
     ["price", { market: { mark: ANCHOR + ANCHOR / 5n } }, NOW],
     ["seq", { account: { seq: 2n } }, NOW],
+    ["funding cap", { market: { maxRatePerHour: 50_000_000n } }, NOW],
   ]) {
     const store = kv();
     await assert.rejects(buildLadderBatch(pos(), async () => chain(), opts({ store, prover: prover({ failAt: 3 }) })), /tab closed/);
@@ -156,6 +157,38 @@ test("a damaged saved proof is proved again, and storage that refuses writes doe
   assert.ok((await buildLadderBatch(pos(), async () => chain(), opts({ store: full, prover: prover() }))).ladder);
 });
 
+test("a saved proof that does not verify for its row is proved again", async () => {
+  const store = kv();
+  await buildLadderBatch(pos(), async () => chain(), opts({ store, prover: prover() }));
+  const [k] = [...store.m.keys()].filter((x) => x.includes(":p:"));
+  const forged = { a: "07".repeat(48), b: "07".repeat(96), c: "07".repeat(48) };
+  store.setItem(k, JSON.stringify(forged));
+  const p = prover(), checked = [];
+  const verifySaved = async (proof, signals) => { checked.push(signals); return proof.a[0] !== 7; };
+  const { ladder, resumed } = await buildLadderBatch(pos(), async () => chain(), opts({ store, prover: p, verifySaved }));
+  assert.equal(p.made.length, 1);
+  assert.equal(resumed, ladder.proofs.flat().length - 1);
+  assert.ok(checked.every((s) => s.length === REFRESH_PUBLIC.length && s.every((x) => /^\d+$/.test(x))));
+  assert.ok(!JSON.stringify([...store.m.values()]).includes(forged.a));
+});
+
+test("a wake lock that arrives after the batch, or is replaced, is released", async () => {
+  const listeners = new Set();
+  globalThis.document = { visibilityState: "visible", addEventListener: (_, f) => listeners.add(f), removeEventListener: (_, f) => listeners.delete(f) };
+  try {
+    let held = 0, asked = 0, late;
+    const lock = () => { held++; return { release: async () => { held--; } }; };
+    const wakeLock = () => (++asked === 3 ? new Promise((r) => { late = () => r(lock()); }) : Promise.resolve(lock()));
+    let shown = 0;
+    const onProgress = () => { if (shown < 2) { shown++; for (const f of listeners) f(); } };
+    await buildLadderBatch(pos(), async () => chain(), opts({ prover: prover(), wakeLock, onProgress }));
+    assert.equal(asked, 3);
+    late();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(held, 0);
+  } finally { delete globalThis.document; }
+});
+
 test("the screen is kept awake while proving and released afterwards, also on failure", async () => {
   let held = 0, asked = 0;
   const wakeLock = async () => { asked++; held++; return { release: async () => { held--; } }; };
@@ -178,15 +211,17 @@ test("a resumed batch of real proofs passes the watchtower's upload checks", { s
   const real = { wasm: new Uint8Array(readFileSync(new URL("refresh_js/refresh.wasm", build))), zkey: new Uint8Array(readFileSync(new URL("refresh_final.zkey", build))) };
   let made = 0;
   const page = createPageProver({ spawn: null, files: async () => real, inThread: (c, w, f) => { made++; return prove(c, w, f); } });
+  const vkey = JSON.parse(readFileSync(new URL("../../zk/spec/vkeys/refresh_vkey.json", import.meta.url)));
+  const verifySaved = signalsVerifier(vkey);
   const stop = new AbortController(), store = kv();
-  await assert.rejects(buildLadderBatch(pos(), async () => chain(), opts({ store, depth: 1, prover: page, signal: stop.signal, onProgress: (p) => { if (p.done === 2) stop.abort(); } })), (e) => e.code === "aborted");
-  const { ladder, resumed } = await buildLadderBatch(pos(), async () => chain(), opts({ store, depth: 1, prover: page }));
+  await assert.rejects(buildLadderBatch(pos(), async () => chain(), opts({ store, depth: 1, prover: page, verifySaved, signal: stop.signal, onProgress: (p) => { if (p.done === 2) stop.abort(); } })), (e) => e.code === "aborted");
+  const { ladder, resumed } = await buildLadderBatch(pos(), async () => chain(), opts({ store, depth: 1, prover: page, verifySaved }));
   assert.equal(resumed, 2);
   assert.equal(made, ladder.proofs[0].length);
   const up = await signedUpload(ladder, async (m) => ed25519.sign(m, ownerKp.secretKey.subarray(0, 32)), NOW);
   const r = await checkUpload(up.bytes, NOW, up.headers["x-ringside-signature"], {
     config: { cluster: "devnet", programId: PROGRAM, watchtower: WT }, store: new MemoryLadderStore(), now: () => NOW,
-    verify: refreshVerifier(JSON.parse(readFileSync(new URL("../../zk/spec/vkeys/refresh_vkey.json", import.meta.url)))),
+    verify: refreshVerifier(vkey),
     chain: { load: async () => ({ account: { ...chain().account, collateral: BigInt(I.C), entryQ64: BigInt(I.E), fundingSnapshot: 0n }, entry: { refresher: WT, commitment: COMMITMENT }, market: chain().market }) },
   });
   assert.equal(r.ok, true, r.error);

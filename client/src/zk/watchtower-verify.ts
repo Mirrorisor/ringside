@@ -72,6 +72,17 @@ export function snarkProof(p: ProofBytes): { pi_a: string[]; pi_b: string[][]; p
 
 export type RefreshVerifier = (proof: ProofBytes, pub: RefreshPublic) => Promise<boolean>;
 
+/** Checks a proof against public signals already in the circuit's order (a batch re-checking its own saved proofs). */
+export function signalsVerifier(vkey: unknown): (proof: ProofBytes, signals: string[]) => Promise<boolean> {
+  return async (proof, signals) => {
+    try {
+      return await snarkjs.groth16.verify(vkey as object, signals, snarkProof(proof));
+    } catch {
+      return false;
+    }
+  };
+}
+
 /**
  * A verifier for the refresh circuit's key (zk/spec/vkeys/refresh_vkey.json, the key the program embeds). Throws for a key that cannot be
  * that one (another curve, another number of public inputs); the verifier itself never throws: false on any error.

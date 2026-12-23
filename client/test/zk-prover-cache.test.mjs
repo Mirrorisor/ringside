@@ -110,8 +110,38 @@ test("prefetch asks for every circuit, keeps quiet about failures, and waits whe
 test("the private page passes the cache to every fetch, prefetches only when configured, and the pilot's files are compressed", () => {
   const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
   assert.match(main, /fetchProvingFile\(n, __ZK_PROVING_HASHES__, \(url, init\) => fetch\(url, init\), provingCache\)/);
-  assert.match(main, /if \(configured\) void pruneProvingCache\(__ZK_PROVING_HASHES__, provingCache\)\.then\(\(\) => prefetchProving\(files, /);
+  assert.match(main, /if \(configured\) void pruneProvingCache\(__ZK_PROVING_HASHES__, provingCache\);/);
   const caddy = readFileSync(new URL("../../deploy/Caddyfile", import.meta.url), "utf8");
   const pilot = [...caddy.matchAll(/encode @zkfiles \{\s*zstd\s*gzip\s*match \{\s*header Content-Type application\/\*/g)];
   assert.equal(pilot.length, 2, "both the pilot and the previous pilot");
+});
+
+test("nothing is downloaded when the page opens: the prefetch starts once a wallet has connected", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.equal(main.match(/prefetchProving\(files, /g)?.length, 1);
+  const connect = main.slice(main.indexOf("async function connect()"), main.indexOf("const watched = new WeakSet"));
+  assert.match(connect, /dispatch\(\{ type: "connected", address: account\.address \}\);[\s\S]*void prefetchProving\(files, \(navigator as \{ connection\?: \{ saveData\?: boolean \} \}\)\.connection\)/);
+});
+
+test("a cache that never answers is skipped, so it cannot hold up a proof", { timeout: 5000 }, async () => {
+  const wasm = enc("w"), hashes = { "open.wasm": sha(wasm) };
+  const never = () => new Promise(() => {});
+  for (const open of [never, async () => ({ match: never, put: never, delete: never, keys: never })]) {
+    const files = cacheStorageFiles({ open }, BASE, 40);
+    assert.deepEqual(await fetchProvingFile("open.wasm", hashes, server({ "open.wasm": wasm }).fetcher, files), wasm);
+    await pruneProvingCache(hashes, files);
+  }
+});
+
+test("a download that never finishes fails after its limit and says so", { timeout: 5000 }, async () => {
+  const hashes = { "open.wasm": sha(enc("w")) };
+  const never = () => new Promise(() => {});
+  for (const fetcher of [never, async () => ({ ok: true, arrayBuffer: never })])
+    await assert.rejects(fetchProvingFile("open.wasm", hashes, fetcher, undefined, 40), /taking too long to download/);
+});
+
+test("the proving key files are served with a type the compression rule matches", () => {
+  const caddy = readFileSync(new URL("../../deploy/Caddyfile", import.meta.url), "utf8");
+  assert.equal(caddy.match(/@zkkey path \/zk\/\*\.zkey/g)?.length, 2, "both the pilot and the previous pilot");
+  assert.equal(caddy.match(/header @zkkey Content-Type application\/octet-stream/g)?.length, 2);
 });

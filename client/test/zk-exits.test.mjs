@@ -2,9 +2,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import crypto from "node:crypto";
 import {
   exitLeaf, exitCommit, exitOpenings, commitFromOpening, exitCrossed, clampExits, newExits,
-  saveExits, loadExits, forgetExits, encryptExitsBackup, decryptExitsBackup, leafPreimage, EXIT_DOWN, EXIT_UP, EXIT_LEAF_DOMAIN, EXIT_COMMIT_DOMAIN,
+  saveExits, loadExits, forgetExits, encryptExitsBackup, openExitsBackup, leafPreimage, EXIT_DOWN, EXIT_UP, EXIT_LEAF_DOMAIN, EXIT_COMMIT_DOMAIN,
 } from "../dist/zk/exits.js";
 import { PublicKey } from "@solana/web3.js";
 import { exitsBackupKey } from "../dist/zk/keys.js";
@@ -15,7 +16,7 @@ const registry = JSON.parse(readFileSync(new URL("../../zk/spec/domains.json", i
 const memoKey = new Uint8Array(32).fill(7);
 const unhex = (s) => Uint8Array.from(Buffer.from(s, "hex"));
 const hex = (b) => Buffer.from(b).toString("hex");
-const fromVec = (v) => ({ account: unhex(v.account), downQ64: BigInt(v.down_q64), upQ64: BigInt(v.up_q64), saltDown: unhex(v.salt_down), saltUp: unhex(v.salt_up) });
+const fromVec = (v) => ({ account: unhex(v.account), version: 1n, downQ64: BigInt(v.down_q64), upQ64: BigInt(v.up_q64), saltDown: unhex(v.salt_down), saltUp: unhex(v.salt_up) });
 const Q = 1n << 64n;
 
 test("leaves and exit_commit match the shared vectors", async () => {
@@ -84,22 +85,80 @@ test("local storage holds only the encrypted form, and forget removes it", async
   const all = [...s.m].flat().join();
   for (const plain of [vectors[1].salt_down, vectors[1].salt_up, vectors[1].down_q64, vectors[1].up_q64]) assert.ok(!all.includes(plain));
   const back = await loadExits(s, e.account, memoKey);
-  assert.equal(back.downQ64, e.downQ64); assert.equal(hex(back.saltUp), hex(e.saltUp));
-  assert.equal(await loadExits(s, e.account, new Uint8Array(32).fill(8)), null);
+  assert.equal(back.status, "ok");
+  assert.equal(back.exits.downQ64, e.downQ64); assert.equal(back.exits.version, 1n); assert.equal(hex(back.exits.saltUp), hex(e.saltUp));
   forgetExits(s, e.account);
-  assert.equal(await loadExits(s, e.account, memoKey), null);
+  assert.deepEqual(await loadExits(s, e.account, memoKey), { status: "none" });
 });
 
-test("the backup key is exitsBackupKey(memo key, account): one position's backup does not open as another's", async () => {
-  const e = fromVec(vectors[1]);
+test("a backup opens with the same key and position only", async () => {
+  const e = fromVec(vectors[0]);
   const blob = await encryptExitsBackup(e, memoKey);
-  assert.ok(!blob.includes(vectors[1].salt_down) && !blob.includes(vectors[1].down_q64));
-  const { iv, ct } = JSON.parse(blob);
-  const key = await crypto.subtle.importKey("raw", exitsBackupKey(memoKey, new PublicKey(e.account)), "AES-GCM", false, ["decrypt"]);
-  const aad = Buffer.concat([Buffer.from("ringside-exits-backup-v1"), Buffer.from(e.account)]);
-  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unhex(iv), additionalData: aad }, key, unhex(ct));
-  assert.equal(JSON.parse(new TextDecoder().decode(pt)).saltUp, vectors[1].salt_up);
-  assert.equal(hex(await exitCommit(await decryptExitsBackup(blob, memoKey, e.account))), vectors[1].exit_commit);
-  await assert.rejects(decryptExitsBackup(blob, new Uint8Array(32).fill(8), e.account), /could not be opened/);
-  await assert.rejects(decryptExitsBackup(blob, memoKey, fromVec(vectors[0]).account), /could not be opened/);
+  assert.equal((await openExitsBackup(blob, memoKey, e.account)).exits.upQ64, e.upQ64);
+  assert.deepEqual(await openExitsBackup(blob, new Uint8Array(32).fill(8), e.account), { status: "cannot-open" });
+  assert.deepEqual(await openExitsBackup(blob, memoKey, new Uint8Array(32).fill(9)), { status: "cannot-open" });
+  for (const bad of ["", "{", "{}", '{"v":9}', '{"v":1,"iv":"zz","ct":""}'])
+    assert.deepEqual(await openExitsBackup(bad, memoKey, e.account), { status: "cannot-open" }, bad);
+});
+
+test("the key is the exits backup key of that position", async () => {
+  const e = fromVec(vectors[0]);
+  const { iv, ct } = JSON.parse(await encryptExitsBackup(e, memoKey));
+  const key = crypto.createDecipheriv("aes-256-gcm", exitsBackupKey(memoKey, new PublicKey(e.account)), unhex(iv));
+  const all = unhex(ct);
+  key.setAAD(Buffer.concat([Buffer.from("ringside-exits-backup-v1"), e.account]));
+  key.setAuthTag(all.subarray(all.length - 16));
+  assert.ok(Buffer.concat([key.update(all.subarray(0, all.length - 16)), key.final()]).includes(Buffer.from(e.saltDown)));
+});
+
+test("every backup has the same length, whatever the prices, the version or the exits set", async () => {
+  const a = new Uint8Array(32).fill(4), MAX = (1n << 128n) - 1n;
+  const shapes = [[0n, MAX], [0n, 110n * Q], [90n * Q, MAX], [150n * Q, 220n * Q], [90_000n * Q, 120_000n * Q], [1n, 2n], [MAX - 1n, MAX]];
+  const sizes = new Set();
+  for (const [d, u] of shapes)
+    for (const previous of [0n, 10n ** 18n]) {
+      const blob = await encryptExitsBackup(newExits(a, d, u, previous), memoKey);
+      sizes.add(`${blob.length}/${JSON.parse(blob).ct.length}`);
+    }
+  assert.equal(sizes.size, 1, [...sizes].join(" "));
+});
+
+test("an older backup, or one the chain does not match, is reported as such and gives no exits", async () => {
+  const a = new Uint8Array(32).fill(4);
+  const first = newExits(a, 90n * Q, 110n * Q), second = newExits(a, 95n * Q, 110n * Q, first.version);
+  assert.equal(first.version, 1n); assert.equal(second.version, 2n);
+  const old = await encryptExitsBackup(first, memoKey), now = await encryptExitsBackup(second, memoKey);
+  assert.deepEqual(await openExitsBackup(old, memoKey, a, { minVersion: 2n }), { status: "older", version: 1n });
+  assert.equal((await openExitsBackup(now, memoKey, a, { minVersion: 2n })).status, "ok");
+  const commit = await exitCommit(second);
+  assert.deepEqual(await openExitsBackup(old, memoKey, a, { commit }), { status: "mismatch", version: 1n });
+  assert.equal((await openExitsBackup(now, memoKey, a, { commit })).status, "ok");
+});
+
+test("saving never replaces newer exits, or an entry that cannot be opened", async () => {
+  const s = kv(), a = new Uint8Array(32).fill(4);
+  const first = newExits(a, 90n * Q, 110n * Q), second = newExits(a, 95n * Q, 110n * Q, first.version);
+  await saveExits(s, second, memoKey);
+  await assert.rejects(saveExits(s, first, memoKey), /newer/);
+  await assert.rejects(saveExits(s, newExits(a, 1n, 2n, first.version), memoKey), /newer/);
+  await saveExits(s, second, memoKey); // the same exits again
+  const kept = [...s.m.values()][0];
+  await assert.rejects(saveExits(s, newExits(a, 1n, 2n, 5n), new Uint8Array(32).fill(8)), /cannot be opened/);
+  assert.equal([...s.m.values()][0], kept);
+  assert.deepEqual(await loadExits(s, a, memoKey, { minVersion: 3n }), { status: "older", version: 2n });
+});
+
+test("clamping that would leave no gap between the exits is refused with its own message", () => {
+  assert.throws(() => clampExits(50n, 60n, 80n, 120n), /same side of the watchtower band/);
+  assert.throws(() => clampExits(130n, 140n, 80n, 120n), /same side of the watchtower band/);
+});
+
+test("the shared vectors agree with a second implementation that does not use exits.ts", () => {
+  const le = (v) => { const b = Buffer.alloc(16); b.writeBigUInt64LE(BigInt.asUintN(64, BigInt(v))); b.writeBigUInt64LE(BigInt(v) >> 64n, 8); return b; };
+  const sha = (...p) => crypto.createHash("sha256").update(Buffer.concat(p)).digest("hex");
+  for (const v of vectors) {
+    const leaf = (dir, price, salt) => sha(Buffer.from("ringside/zk/exitleaf/v1"), unhex(v.account), Buffer.from([dir]), le(price), unhex(salt));
+    const d = leaf(0, v.down_q64, v.salt_down), u = leaf(1, v.up_q64, v.salt_up);
+    assert.deepEqual([d, u, sha(Buffer.from("ringside/zk/exitcommit/v1"), unhex(d), unhex(u))], [v.leaf_down, v.leaf_up, v.exit_commit], v.name);
+  }
 });

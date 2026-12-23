@@ -843,6 +843,7 @@ async function connect() {
     watchAccounts(w);
     walletLabel = w.name;
     dispatch({ type: "connected", address: account.address });
+    void prefetchProving(files, (navigator as { connection?: { saveData?: boolean } }).connection); // not before: a visitor who never connects downloads nothing
     if (!siteDomain.ok) dispatch({ type: "error", message: RINGSIDE_DOMAIN_ERROR });
     void checkKeyring();
   } catch (e) { dispatch({ type: "disconnect" }); dispatch({ type: "error", message: msg(e) }); }
@@ -1420,7 +1421,7 @@ async function loadMarketList(first: boolean) {
   if (!complete && socialBase) setTimeout(() => void loadMarketList(false), 60_000);
 }
 if (configured) void loadMarketList(true);
-if (configured) void pruneProvingCache(__ZK_PROVING_HASHES__, provingCache).then(() => prefetchProving(files, (navigator as { connection?: { saveData?: boolean } }).connection));
+if (configured) void pruneProvingCache(__ZK_PROVING_HASHES__, provingCache);
 void refreshFaucet();
 setInterval(() => void refreshFaucet(), 60_000);
 setInterval(() => void poll(), POLL_MS);
