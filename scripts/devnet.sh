@@ -87,9 +87,10 @@ say "Building (SBF, SBPFv3)"
 # Every program with the devnet feature: devnet program ids and constants, and opening windows allowed.
 # The zk program has dev verifying keys, so it only builds with --features devnet (CIR-1). `anchor deploy` below
 # also deploys it, so it is built here, with the feature, rather than left out (a stale .so must never be deployed).
+# The same goes for the vault program, which is devnet only: without the feature it refuses to create a vault.
 require_sbf_toolchain
-sbf_build -p ringside_launch -- --features devnet && sbf_build -p ringside_perps -- --features devnet && sbf_build -p ringside_zk_perps -- --features devnet
-require_sbpfv3 target/deploy/ringside_launch.so target/deploy/ringside_perps.so target/deploy/ringside_zk_perps.so
+sbf_build -p ringside_launch -- --features devnet && sbf_build -p ringside_perps -- --features devnet && sbf_build -p ringside_zk_perps -- --features devnet && sbf_build -p ringside_vaults -- --features devnet
+require_sbpfv3 target/deploy/ringside_launch.so target/deploy/ringside_perps.so target/deploy/ringside_zk_perps.so target/deploy/ringside_vaults.so
 say "Running unit and integration tests"
 cargo test --quiet --workspace --exclude ringside_zk_perps
 cargo test --quiet -p ringside_zk_perps --features devnet   # the zk program needs the feature (CIR-1)

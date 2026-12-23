@@ -16,6 +16,7 @@ LAUNCH_ONLY=${LAUNCH_ONLY:-0}
 case "$LAUNCH_ONLY" in 1|true|yes) PROGRAMS=(ringside_launch); MODE="launch-only";; *) PROGRAMS=(ringside_launch ringside_perps); MODE="full";; esac
 echo "▸ Release mode: $MODE (${PROGRAMS[*]})"
 
+# ringside_vaults is devnet only (docs/vaults.md): it is never built, checked or deployed here.
 echo "▸ Building for mainnet (no devnet feature, SBPFv3)"
 require_sbf_toolchain
 (sbf_build -p ringside_launch && sbf_build -p ringside_perps) > /tmp/ringside-mainnet-build.log 2>&1 || { tail -30 /tmp/ringside-mainnet-build.log; exit 1; }

@@ -48,6 +48,7 @@ What this protects against, and what it doesn't, is in [docs/token-safety.md](do
 | --- | --- |
 | `programs/ringside_launch` | Token creation, opening batch (deposit window, one cross price, pro-rata claims), 800M-token constant-product bonding curve, TWAP accumulator, 7-day dev-buy lock, permissionless `migrate` into Raydium CPMM |
 | `programs/ringside_perps` | USDC vault, per-token markets, two-step orders, funding, liquidation, risk budget, ADL, `graduate_market` (pool TWAP pricing), `refresh_sol_price` (Pyth) |
+| `programs/ringside_vaults` | Mandate vaults (devnet only, not deployed): pooled mock USDC behind one manager, public mandate, manager stake rule; SDK and `verify-vault` in `client/src/vaults` ([docs/vaults.md](docs/vaults.md)) |
 | `client/src/keeper.ts` | Fills orders, liquidates, cranks funding and the band, runs ADL, refreshes Pyth, migrates sold-out curves and graduates their markets, forfeits non-graduated creator fees after 30 days |
 | `client/src/relayer.ts` | Fee relayer: co-signs for trading accounts after policy checks and a simulated spend cap |
 | `client/src/rings.ts` | Rings rails: shield in, fund a trading account, shield out, shielded payouts. Linkable today; funding is disabled as a private path (see Privacy) |
@@ -63,6 +64,8 @@ What this protects against, and what it doesn't, is in [docs/token-safety.md](do
 cargo test -p ringside_perps -p ringside_launch     # unit tests, incl. Pyth parsing on live account bytes and pool TWAP
 (cd tests && cargo test)                           # end-to-end perps flow (launch built as for mainnet)
 (cd tests && cargo test --test flow --features opening-tests)   # the same, with opening windows
+cargo test -p ringside_vaults                      # vault unit tests
+(cd tests && cargo test --test vaults --features vault-tests)   # vault program tests (vaults are devnet only)
 (cd tests-graduation && cargo test)                # migrate into real Raydium CPMM, graduate_market, pool dump vs band
 (cd client && npm i && npm test)                   # relayer policy, server and address tests (16)
 python3 sim/replay.py sim/data/launch-data.json    # risk replay on real launch data, ~10 s

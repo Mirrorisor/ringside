@@ -1363,6 +1363,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ringside_vaults"
+version = "0.1.0"
+dependencies = [
+ "anchor-lang",
+ "anchor-spl",
+]
+
+[[package]]
 name = "ringside_zk_perps"
 version = "0.1.0"
 dependencies = [
