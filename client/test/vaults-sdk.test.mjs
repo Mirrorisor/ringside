@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { PublicKey } from "@solana/web3.js";
+import { TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import {
   VAULTS_PROGRAM_ID, acceptAuthorityIx, assetsFor, configAddress, decodeConfig, initializeConfigIx, pendingAuthorityAddress, proposeAuthorityIx, setPausedIx, createVaultIx, decodeDepositor, decodeVault, depositIx, depositorAddress, discriminator, encodeVault, isTightenedBy,
-  lowerFeesIx, mandateProblem, newVaultMaster, pricePerShareQ64, sharesFor, stakeRuleHolds, tightenMandateIx, vaultAddress, vaultAuthority,
+  lowerFeesIx, mandateProblem, MIN_MANAGER_SHARES, depositFromChain, quoteDeposit, setDepositsClosedIx, newVaultMaster, pricePerShareQ64, sharesFor, stakeRuleHolds, tightenMandateIx, vaultAddress, vaultAuthority,
   vaultPositionSecret, vaultUsdc, withdrawIx,
 } from "../dist/vaults/sdk.js";
 import { positionSecret } from "../dist/zk/keys.js";
@@ -38,14 +39,15 @@ test("vaults sdk: instruction data is the anchor discriminator and borsh in the 
   assert.equal(c.data.readBigUInt64LE(c.data.length - 8), 100_000_000n);
   assert.deepEqual(c.keys.map((k) => [k.isSigner, k.isWritable]), [[true, true], [false, true], [false, false], [false, false], [false, true], [false, true], [false, true], [false, false], [false, false], [false, false]]);
   assert.ok(c.keys[9].pubkey.equals(configAddress()), "create_vault reads the config last");
-  const d = depositIx({ wallet: WALLET, vault: vaultAddress(MANAGER, 7n), walletUsdc: USDC, amount: 5n });
+  const d = depositIx({ wallet: WALLET, vault: vaultAddress(MANAGER, 7n), walletUsdc: USDC, amount: 5n, minShares: 4n });
   assert.equal(d.data.readBigUInt64LE(8), 5n);
+  assert.equal(d.data.readBigUInt64LE(16), 4n, "the minimum shares follow the amount");
   assert.ok(d.keys[3].pubkey.equals(depositorAddress(vaultAddress(MANAGER, 7n), WALLET)));
   assert.ok(d.keys[7].pubkey.equals(configAddress()) && !d.keys[7].isWritable, "deposit reads the config last");
   const w = withdrawIx({ wallet: WALLET, vault: vaultAddress(MANAGER, 7n), walletUsdc: USDC, shares: 9n });
   assert.equal(w.keys[0].isWritable, false, "withdraw's wallet only signs");
   assert.equal(lowerFeesIx({ manager: MANAGER, vault: key(9), next: { mgmtFeeBpsPerYear: 50, perfFeeBps: 500 } }).data.length, 12);
-  assert.throws(() => depositIx({ wallet: WALLET, vault: key(9), walletUsdc: USDC, amount: 0n }));
+  assert.throws(() => depositIx({ wallet: WALLET, vault: key(9), walletUsdc: USDC, amount: 0n, minShares: 1n }));
   assert.throws(() => createVaultIx({ manager: MANAGER, vaultId: 7n, usdcMint: MINT, managerUsdc: USDC, mandate: mandate(), fees, stake: 99_999_999n }), /stake/);
 });
 
@@ -91,10 +93,10 @@ test("vaults sdk: vault and depositor accounts decode, and other data is refused
   const v = {
     manager: MANAGER, vaultId: 7n, usdcMint: MINT, usdc: USDC, mandate: mandate(), fees, totalShares: 123n, managerShares: 45n, openPositions: 2,
     hwmPerShareQ64: (3n << 64n) + 5n, day: 20_000n, dayStartFloor: 99n, dayReopens: 1, epoch: 4, epochStartTs: 1_800_000_000n, status: "Settling",
-    createdTs: 1_700_000_000n, bump: 255, authorityBump: 254, usdcBump: 253, version: 1,
+    createdTs: 1_700_000_000n, bump: 255, authorityBump: 254, usdcBump: 253, version: 1, depositsClosed: true,
   };
   const data = encodeVault(v);
-  assert.equal(data.length, 8 + 488 + 1 + 128, "8 + Vault::INIT_SPACE");
+  assert.equal(data.length, 8 + 488 + 1 + 1 + 127, "8 + Vault::INIT_SPACE");
   assert.deepEqual(decodeVault(data), v);
   assert.throws(() => decodeVault(data.subarray(1)), /not a Vault/);
   const dep = Buffer.concat([discriminator("account", "Depositor"), key(9).toBuffer(), WALLET.toBuffer(), Buffer.alloc(8 + 16 + 8 + 8 + 1), Buffer.from([1]), Buffer.alloc(32)]);
@@ -146,7 +148,8 @@ test("vaults sdk: every builder matches the committed IDL (discriminator, signer
     propose_authority: proposeAuthorityIx({ authority: MANAGER, newAuthority: WALLET, payer: USDC }),
     accept_authority: acceptAuthorityIx({ newAuthority: WALLET }),
     create_vault: createVaultIx({ manager: MANAGER, vaultId: 7n, usdcMint: MINT, managerUsdc: USDC, mandate: m, fees, stake: 100_000_000n }),
-    deposit: depositIx({ wallet: WALLET, vault, walletUsdc: USDC, amount: 1n }),
+    deposit: depositIx({ wallet: WALLET, vault, walletUsdc: USDC, amount: 1n, minShares: 1n }),
+    set_deposits_closed: setDepositsClosedIx({ manager: MANAGER, vault, closed: true }),
     withdraw: withdrawIx({ wallet: WALLET, vault, walletUsdc: USDC, shares: 1n }),
     tighten_mandate: tightenMandateIx({ manager: MANAGER, vault, next: m }),
     lower_fees: lowerFeesIx({ manager: MANAGER, vault, next: fees }),
@@ -168,4 +171,47 @@ test("vaults are devnet only: no mainnet program entry and no mainnet build or d
   const commands = read("scripts/mainnet.sh").split("\n").filter((l) => !l.trimStart().startsWith("#")).join("\n");
   assert.ok(!commands.includes("ringside_vaults"), "scripts/mainnet.sh names it in a command");
   assert.ok(!/^\s*anchor (build|deploy)(?!.* -p )/m.test(commands) && !/sbf_build(?! -p )/.test(commands), "scripts/mainnet.sh builds or deploys every program");
+});
+
+test("vaults sdk: a number out of range is refused, never wrapped or cut", () => {
+  const dep = (over) => () => depositIx({ wallet: WALLET, vault: key(9), walletUsdc: USDC, amount: 5n, minShares: 1n, ...over });
+  assert.throws(dep({ amount: (1n << 64n) + 5n }), /out of range/);
+  assert.throws(dep({ minShares: 1n << 64n }), /out of range/);
+  assert.throws(dep({ minShares: 0n }), /minimum shares/);
+  assert.throws(() => withdrawIx({ wallet: WALLET, vault: key(9), walletUsdc: USDC, shares: (1n << 64n) + 1n }), /out of range/);
+  const create = (m, f = fees) => () => createVaultIx({ manager: MANAGER, vaultId: 7n, usdcMint: MINT, managerUsdc: USDC, mandate: mandate(m), fees: f, stake: 100_000_000n });
+  assert.throws(create({ dailyLossBps: 0.5 }), /out of range/);
+  assert.throws(create({ maxLevBps: 2 ** 32 + 20_000 }), /out of range/);
+  assert.throws(create({ maxHoldSecs: 1n << 63n, minHoldSecs: 0n }), /out of range/);
+  assert.throws(create({}, { mgmtFeeBpsPerYear: -1, perfFeeBps: 0 }), /out of range/);
+  assert.throws(() => vaultAddress(MANAGER, -1n), /out of range/);
+  assert.doesNotThrow(dep({ amount: (1n << 64n) - 1n }));
+});
+
+test("vaults sdk: a deposit's minimum shares come from the quote, less a small tolerance", () => {
+  const total = 100_000_000_000n, assets = 100_000_000n;
+  assert.deepEqual(quoteDeposit({ totalShares: total, assets, amount: 100_000_000n }), { shares: 100_000_000_000n, minShares: 99_500_000_000n });
+  assert.equal(quoteDeposit({ totalShares: total, assets, amount: 100_000_000n, toleranceBps: 0 }).minShares, 100_000_000_000n);
+  assert.throws(() => quoteDeposit({ totalShares: total, assets, amount: 100_000_000n, toleranceBps: 10_000 }), /tolerance/);
+  // A price so high that rounding takes a large part of the deposit is refused before anything is signed.
+  assert.throws(() => quoteDeposit({ totalShares: 1_000n, assets: 200_000_000_000n, amount: 200_000_000n }), /rounding/);
+  assert.throws(() => quoteDeposit({ totalShares: 1_000n, assets: 200_000_000_000n, amount: 1n }), /no share/);
+});
+
+test("vaults sdk: depositFromChain quotes from a fresh read of the vault and its USDC", async () => {
+  const vault = vaultAddress(MANAGER, 7n);
+  const state = {
+    manager: MANAGER, vaultId: 7n, usdcMint: MINT, usdc: vaultUsdc(vault), mandate: mandate(), fees, totalShares: 100_000_000_000n, managerShares: MIN_MANAGER_SHARES, openPositions: 0,
+    hwmPerShareQ64: 0n, day: 0n, dayStartFloor: 0n, dayReopens: 0, epoch: 0, epochStartTs: 0n, status: "Active", createdTs: 0n, bump: 255, authorityBump: 255, usdcBump: 255, version: 1, depositsClosed: false,
+  };
+  const token = Buffer.alloc(165); token.writeBigUInt64LE(200_000_000n, 64);
+  const asked = [];
+  const connection = { getMultipleAccountsInfo: async (keys, commitment) => { asked.push([keys.map(String), commitment]); return [{ owner: VAULTS_PROGRAM_ID, data: Buffer.from(encodeVault(state)) }, { owner: TOKEN_PROGRAM_ID, data: token }]; } };
+  const q = await depositFromChain(connection, { wallet: WALLET, vault, walletUsdc: USDC, amount: 100_000_000n });
+  assert.deepEqual(asked, [[[vault.toBase58(), vaultUsdc(vault).toBase58()], "confirmed"]]);
+  assert.equal(q.shares, sharesFor(100_000_000_000n, 200_000_000n, 100_000_000n));
+  assert.equal(q.instruction.data.readBigUInt64LE(16), q.minShares);
+  assert.ok(q.minShares < q.shares && q.minShares >= (q.shares * 995n) / 1000n);
+  const missing = { getMultipleAccountsInfo: async () => [null, null] };
+  await assert.rejects(depositFromChain(missing, { wallet: WALLET, vault, walletUsdc: USDC, amount: 1n }), /no vault/);
 });

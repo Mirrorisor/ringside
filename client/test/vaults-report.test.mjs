@@ -19,11 +19,11 @@ const mandate = { markets: [M1], maxTierIndex: 1, maxPositions: 4, maxPositionsP
 const vault = (over = {}) => ({
   manager: MANAGER, vaultId: 7n, usdcMint: MINT, usdc: vaultUsdc(VAULT), mandate, fees: { mgmtFeeBpsPerYear: 100, perfFeeBps: 1_000 }, totalShares: 200_000_000_000n,
   managerShares: 100_000_000_000n, openPositions: 0, hwmPerShareQ64: 0n, day: 0n, dayStartFloor: 0n, dayReopens: 0, epoch: 1, epochStartTs: 0n, status: "Active",
-  createdTs: 0n, bump: 255, authorityBump: 255, usdcBump: 255, version: 1, ...over,
+  createdTs: 0n, bump: 255, authorityBump: 255, usdcBump: 255, version: 1, depositsClosed: false, ...over,
 });
-function tokenAccount(mint, owner, amount) {
+function tokenAccount(mint, owner, amount, over = {}) {
   const b = Buffer.alloc(AccountLayout.span);
-  AccountLayout.encode({ mint, owner, amount, delegateOption: 0, delegate: PublicKey.default, state: 1, isNativeOption: 0, isNative: 0n, delegatedAmount: 0n, closeAuthorityOption: 0, closeAuthority: PublicKey.default }, b);
+  AccountLayout.encode({ mint, owner, amount, delegateOption: 0, delegate: PublicKey.default, state: 1, isNativeOption: 0, isNative: 0n, delegatedAmount: 0n, closeAuthorityOption: 0, closeAuthority: PublicKey.default, ...over }, b);
   return b;
 }
 
@@ -41,7 +41,7 @@ test("vault events: decoded from the vault program's own log lines only", () => 
     `Program data: ${dep}`, `Program ${PID} success`,
     `Program ${other} invoke [1]`, `Program data: ${dep}`, `Program ${other} success`,
   ];
-  assert.deepEqual(parseVaultLogs(logs).map((e) => e.kind), ["VaultCreated", "Deposited"], "a forged event from another program is ignored");
+  assert.deepEqual(parseVaultLogs(logs, null).events.map((e) => e.kind), ["VaultCreated", "Deposited"], "a forged event from another program is ignored");
   const fees = ev("FeesLowered", VAULT.toBuffer(), Buffer.from([50, 0, 0xf4, 0x01]));
   assert.deepEqual([decodeVaultEvent(fees).mgmtFeeBpsPerYear, decodeVaultEvent(fees).perfFeeBps], [50, 500]);
 });
@@ -93,7 +93,7 @@ test("vault events: a failed transaction has none, since nothing it logged took 
     `Program ${PID} invoke [1]`, `Program data: ${dep}`, `Program ${PID} success`,
     `Program ${other} invoke [1]`, `Program ${other} failed: custom program error: 0x1`,
   ];
-  assert.deepEqual(parseVaultLogs(logs), []);
+  assert.deepEqual(parseVaultLogs(logs, { InstructionError: [1, { Custom: 1 }] }), { known: true, events: [] });
 });
 
 test("verify-vault: the vault must hold the mint the program's config names", () => {
@@ -110,4 +110,82 @@ test("mandate report: says what this version of the program does not do yet", ()
   assert.ok(r.includes("Trading period 7 days. Deposits and withdrawals happen at once while no position is open."));
   assert.ok(!r.some((l) => /queue/.test(l)), "there is no queue yet");
   assert.equal(r.at(-1), "Not live yet: the program opens no positions, applies none of the trading limits above and charges no fees.");
+});
+
+const depositLog = ev("Deposited", VAULT.toBuffer(), WALLET.toBuffer(), u64(777_000_000n), u64(1n));
+const ran = [`Program ${PID} invoke [1]`, `Program data: ${depositLog}`, `Program ${PID} success`];
+const NOISY = key(40).toBase58();
+
+test("vault events: the transaction's error decides, whatever the log lines say", () => {
+  // Every instruction logged success and the transaction still failed (rent check).
+  assert.deepEqual(parseVaultLogs(ran, { InsufficientFundsForRent: { account_index: 1 } }), { known: true, events: [] });
+  // The failure line was cut off.
+  const cut = [...ran, `Program ${NOISY} invoke [1]`, "Program log: x", "Log truncated"];
+  assert.deepEqual(parseVaultLogs(cut, { InstructionError: [1, "Custom"] }), { known: true, events: [] });
+  // No error field or no logs at all: nothing can be said.
+  assert.equal(parseVaultLogs(ran, undefined).known, false);
+  assert.equal(parseVaultLogs(null, null).known, false);
+});
+
+test("vault events: truncated logs of a successful transaction are unknown, not empty or partial", () => {
+  const hidden = [`Program ${NOISY} invoke [1]`, "Program log: x", "Log truncated"];
+  const partial = [...ran, ...hidden];
+  for (const logs of [hidden, partial]) {
+    const r = parseVaultLogs(logs, null);
+    assert.equal(r.known, false);
+    assert.equal(r.events, undefined);
+    assert.match(r.reason, /truncated/);
+  }
+  // A program's own message saying the same is not the runtime's marker.
+  assert.equal(parseVaultLogs([...ran, "Program log: Log truncated"], null).events.length, 1);
+});
+
+test("vault ledger: an unknown transaction marks the vaults it names as incomplete", () => {
+  const l = new VaultLedger();
+  l.apply({ kind: "VaultCreated", vault: VAULT, manager: MANAGER, vaultId: 7n, stake: 100n, shares: 100n });
+  l.applyTransaction(parseVaultLogs(ran, null), [VAULT, VAULTS_PROGRAM_ID]);
+  assert.deepEqual([l.get(VAULT).deposited, l.get(VAULT).incomplete, l.unknownTransactions], [777_000_100n, false, 0]);
+  const unknown = parseVaultLogs(["Log truncated"], null);
+  l.applyTransaction(unknown, [VAULT]);
+  assert.deepEqual([l.get(VAULT).incomplete, l.unknownTransactions], [false, 0], "the vault program was not in it");
+  l.applyTransaction(unknown, [VAULT, VAULTS_PROGRAM_ID]);
+  assert.deepEqual([l.get(VAULT).deposited, l.get(VAULT).incomplete, l.unknownTransactions], [777_000_100n, true, 1]);
+});
+
+const sound = (over = {}, token = {}) => ({
+  vault: VAULT, vaultInfo: { owner: VAULTS_PROGRAM_ID, data: encodeVault(vault(over)) },
+  usdcInfo: { owner: TOKEN_PROGRAM_ID, data: tokenAccount(MINT, vaultAuthority(VAULT), 200_000_000n, token) },
+  configInfo: { owner: VAULTS_PROGRAM_ID, data: configData(MINT) },
+});
+
+test("verify-vault: a frozen, delegated or closable USDC account, an unknown version and impossible shares are problems", () => {
+  const has = (i, p) => { const r = verifyVault(i); assert.ok(!r.ok && r.problems.includes(p), `${p}: ${r.problems}`); };
+  has(sound({}, { state: 2 }), "the vault's USDC account is frozen");
+  has(sound({}, { delegateOption: 1, delegate: WALLET, delegatedAmount: 1n }), "the vault's USDC account has a delegate");
+  has(sound({}, { closeAuthorityOption: 1, closeAuthority: WALLET }), "the vault's USDC account has a close authority");
+  has(sound({ version: 2 }), "unknown vault account version 2");
+  has(sound({ managerShares: 200_000_000_001n }), "the manager's shares are more than all shares");
+  const cfg = sound(); cfg.configInfo.data = Buffer.from(cfg.configInfo.data); cfg.configInfo.data[8 + 66] = 2;
+  has(cfg, "unknown config account version 2");
+});
+
+test("verify-vault: says which program it checked, and prints pause, winding down and closed deposits", () => {
+  const plain = verifyVault(sound());
+  assert.deepEqual([plain.ok, plain.notices, plain.programId.toBase58()], [true, [], PID]);
+  const stopped = sound({ status: "WindingDown", depositsClosed: true, managerShares: 50_000_000_000n });
+  stopped.configInfo.data = Buffer.from(stopped.configInfo.data); stopped.configInfo.data[8 + 64] = 1;
+  assert.deepEqual(verifyVault(stopped).notices, [
+    "the program is paused: no new vaults or deposits; withdrawals work",
+    "the vault is winding down",
+    "the manager has closed the vault to new deposits",
+    "the manager holds less than the minimum stake: others cannot deposit",
+  ]);
+  const other = key(50);
+  const addr = vaultAddress(MANAGER, 7n, other);
+  const r = verifyVault({
+    vault: addr, programId: other, vaultInfo: { owner: other, data: encodeVault(vault({ usdc: vaultUsdc(addr, other) })) },
+    usdcInfo: { owner: TOKEN_PROGRAM_ID, data: tokenAccount(MINT, vaultAuthority(addr, other), 1n) }, configInfo: { owner: other, data: configData(MINT) },
+  });
+  assert.deepEqual([r.ok, r.programId.toBase58()], [true, other.toBase58()]);
+  assert.ok(r.notices.includes(`NOT the Ringside vault program (${PID})`));
 });
