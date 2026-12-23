@@ -19,7 +19,10 @@ import { COPY } from "../../src/zk/page/copy";
 import { refundChecks as newRefundChecks, refundOutdatedPosition } from "../../src/zk/page/outdated";
 import { friendlyError, outdatedCodes, priceErrorCodes, priceUnavailableCodes, proofRefusedCodes } from "../../src/zk/page/errors";
 import { classifyOpening, legacyMasterFromSeed, legacyMasterSecret, type Opening } from "../../src/zk/legacy";
-import { fetchProvingFile } from "../../src/zk/page/provingfiles";
+import { cacheStorageFiles, fetchProvingFile, prefetchProving, pruneProvingCache } from "../../src/zk/page/provingfiles";
+import { createPageProver } from "../../src/zk/page/proving";
+import type { WorkerLike } from "../../src/zk/prover-worker-core";
+import ProverWorker from "../../src/zk/prover-worker?worker&inline";
 import { createSocialApi, createViewKeyPublisher, initialSocial, parseShareTarget, reduceSocial, type ReceivedShare, type SocialEvent, type SocialState } from "../../src/zk/page/social";
 import { resolveDomain } from "../../src/zk/page/domain";
 import { resolveCluster } from "../../src/zk/page/cluster";
@@ -244,18 +247,23 @@ async function send(ixs: TransactionInstruction[], check?: () => Promise<void>):
 /** What became of a change to the keyring whose transaction threw. */
 const outcomeOf = (p: Pending): Promise<Outcome> => resolveChange({ ...p, read: readKeyring, height: () => chainSetup().connection.getBlockHeight("confirmed") });
 
-// ---- proving files (fetched once, kept as bytes in memory) --------------------------------------------------------------------
-const fileCache = new Map<Circuit, ProverFiles>();
+// ---- proving files (kept in Cache Storage, held as bytes in memory, hashed on every load) -----------------------------------
+const fileCache = new Map<Circuit, Promise<ProverFiles>>(); // the promise: a proof asked for during the prefetch waits for it
+const provingCache = cacheStorageFiles(typeof caches === "undefined" ? undefined : caches, location.href);
 // SHA-256 of each proving file this build was made with (vite.config.ts).
 declare const __ZK_PROVING_HASHES__: Record<string, string>;
-async function files(c: Circuit): Promise<ProverFiles> {
+function files(c: Circuit): Promise<ProverFiles> {
   const hit = fileCache.get(c);
   if (hit) return hit;
-  const get = (n: string) => fetchProvingFile(n, __ZK_PROVING_HASHES__, (url, init) => fetch(url, init));
-  const f = { wasm: await get(`${c}.wasm`), zkey: await get(`${c}_final.zkey`) };
+  const get = (n: string) => fetchProvingFile(n, __ZK_PROVING_HASHES__, (url, init) => fetch(url, init), provingCache);
+  const f = (async () => ({ wasm: await get(`${c}.wasm`), zkey: await get(`${c}_final.zkey`) }))();
   fileCache.set(c, f);
+  f.catch(() => { if (fileCache.get(c) === f) fileCache.delete(c); });
   return f;
 }
+// Proofs are made in a Web Worker so the page does not freeze (src/zk/page/proving.ts). The worker's code is inside this bundle: it
+// takes the page's CSP and is always from the same build.
+const prover = createPageProver({ spawn: typeof Worker === "undefined" ? null : () => new ProverWorker() as unknown as WorkerLike, files: (c) => files(c) as Promise<{ wasm: Uint8Array; zkey: Uint8Array }>, inThread: prove, resetInThread: () => void terminateProver() });
 
 // ---- chain reads ----------------------------------------------------------------------------------------------------------------
 const big = (x: { toString(): string }) => BigInt(x.toString());
@@ -402,6 +410,7 @@ async function doOpen() {
   const marketId = state.marketId; // the market picked when the button was pressed, whatever the picker shows later
   if (!openOffered(state, !!socialBase)) return;
   await run("Preparing your position", async () => {
+    const job = prover.session();
     const { program: p, connection: conn } = chainSetup();
     const owner = external!.owner;
     const used = signedIn();
@@ -451,7 +460,7 @@ async function doOpen() {
       bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.raw.maintBps), maxLev: BigInt(m.raw.maxLev), maxNotional: big(m.raw.maxNotional),
     });
     dispatch({ type: "busy", label: COPY_PROVING });
-    const proof = await prove("open", w, await files("open"));
+    const proof = await job.prove("open", w);
     // The band and range were built around the mark we read. The program accepts them after a small move (band_near, range_on_grid);
     // if the price moved further while proving, it would refuse. Say so before asking the wallet.
     const m2 = priced(await readMarket(marketId));
@@ -469,6 +478,7 @@ async function doRefresh(account: string, manual: boolean) {
   if (!pos) return;
   if (!manual) tried.set(account, Date.now());
   await run("Refreshing your range", async () => {
+    const job = prover.session();
     const { program: p } = chainSetup();
     const owner = external!.owner;
     const pk = new PublicKey(account);
@@ -489,7 +499,7 @@ async function doRefresh(account: string, manual: boolean) {
       E: big(a.entryQ64), Isnap: big(a.fundingSnapshot), Inow: iProof, Fmax: fmax, lo: range.lo, hi: range.hi, maintBps: BigInt(a.maintBps),
     });
     dispatch({ type: "busy", label: COPY_PROVING });
-    const proof = await prove("refresh", w, await files("refresh"));
+    const proof = await job.prove("refresh", w);
     dispatch({ type: "busy", label: "Sending to the chain" });
     await send(await refreshIx(p, { marketId, owner, accountId: big(a.accountId), lo: range.lo, hi: range.hi, iProof, proof, remaining: priceRemaining(m.source), priceKind: m.view.priceKind, priorityMicroLamports }));
   });
@@ -524,6 +534,7 @@ async function doSettle(account: string) {
   const pos = state.positions.find((p) => p.account === account);
   if (!pos) return;
   await run("Preparing your settlement", async () => {
+    const job = prover.session();
     const { program: p } = chainSetup();
     const owner = external!.owner;
     const same = sameSession();
@@ -542,7 +553,7 @@ async function doSettle(account: string) {
       E: big(a.entryQ64), M: big(a.closeMarkQ64), Isnap: big(a.fundingSnapshot), Iclose: big(a.closeIndex), P, maxPayoutMult: BigInt(a.maxPayoutMult), dest,
     });
     dispatch({ type: "busy", label: COPY_PROVING });
-    const proof = await prove("settle", w, await files("settle"));
+    const proof = await job.prove("settle", w);
     dispatch({ type: "busy", label: "Sending to the chain" });
     const ata = createAssociatedTokenAccountIdempotentInstruction(owner, dest, owner, mint);
     const args = { marketId, owner, accountId: big(a.accountId), dest, p: P, proof, priceKind: m.view.priceKind, priorityMicroLamports };
@@ -860,6 +871,7 @@ async function connect() {
     watchAccounts(w);
     walletLabel = w.name;
     dispatch({ type: "connected", address: account.address });
+    void prefetchProving(files, (navigator as { connection?: { saveData?: boolean } }).connection); // not before: a visitor who never connects downloads nothing
     if (!siteDomain.ok) dispatch({ type: "error", message: RINGSIDE_DOMAIN_ERROR });
     void checkKeyring();
   } catch (e) { dispatch({ type: "disconnect" }); dispatch({ type: "error", message: msg(e) }); }
@@ -1359,6 +1371,7 @@ function disconnect() {
   external = null; keys = null; program = null; connection = null; walletLabel = ""; viewKeys.reset();
   openings.clear(); refundChecks.clear(); fileCache.clear(); tried.clear();
   socialApi.signOut(); social = reduceSocial(social, { type: "reset" });
+  prover.reset();
   void terminateProver();
   dispatch({ type: "disconnect" });
 }
@@ -1436,6 +1449,7 @@ async function loadMarketList(first: boolean) {
   if (!complete && socialBase) setTimeout(() => void loadMarketList(false), 60_000);
 }
 if (configured) void loadMarketList(true);
+if (configured) void pruneProvingCache(__ZK_PROVING_HASHES__, provingCache);
 void refreshFaucet();
 setInterval(() => void refreshFaucet(), 60_000);
 setInterval(() => void poll(), POLL_MS);

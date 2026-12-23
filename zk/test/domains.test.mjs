@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DOMAINS, checkRegistry, domainValue, lookupDomain } from '../spec/domains.mjs';
+import { DOMAINS, SHA256_DOMAINS, checkRegistry, domainValue, lookupDomain } from '../spec/domains.mjs';
 import { poseidon } from '../spec/poseidon.mjs';
 import { hash, loadParams } from '../spec/poseidon-ref.mjs';
 import { CURVES } from '../spec/curve.mjs';
@@ -92,4 +92,18 @@ test('every production PoseidonRef takes a registry constant of its own arity', 
     }
   }
   assert.equal(uses, 1, 'Commit is the only hash in the circuits');
+});
+
+// SHA-256 tags (sealed exits): the name's ASCII bytes start the preimage. They share the registry, and so the name space,
+// with the Poseidon tags, but are not Poseidon tags.
+test('sha256 tags are frozen, listed apart, and unusable as Poseidon tags', () => {
+  assert.deepEqual(SHA256_DOMAINS.map((d) => [d.name, d.arity, d.status]),
+    [['ringside/zk/exitleaf/v1', 4, 'reserved'], ['ringside/zk/exitcommit/v1', 2, 'reserved']]);
+  checkRegistry([...DOMAINS, ...SHA256_DOMAINS]);
+  const circom = fs.readFileSync(path.join(root, 'circuits/lib/domains.circom'), 'utf8');
+  for (const { name, arity } of SHA256_DOMAINS) {
+    assert.ok(!DOMAINS.some((d) => d.name === name) && !circom.includes(name), name);
+    assert.throws(() => lookupDomain(name, arity), /unknown domain/, name);
+  }
+  assert.throws(() => checkRegistry([{ name: 'ringside/zk/a/v1', arity: 2, status: 'used', hash: 'md5' }]), /hash/);
 });
