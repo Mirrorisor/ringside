@@ -27,10 +27,9 @@ The x402 facilitator refuses v1 and has no switch.
 In the code but called by nothing: batched delegated refreshes (`client/src/zk/refresh-batch.ts`) and the page's v1 format choice
 (`client/src/zk/page/txversion.ts`).
 
-## Before turning v1 on
+## Required before v1 goes live
 
 1. Confirm SIMD-0385 is active on the cluster: `solana feature status txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL -u devnet`.
-2. These read blocks or transactions with `maxSupportedTransactionVersion: 0`, which fails on a v1 transaction: the facilitator's `getBlock`,
-   `client/src/indexer/signers.ts` and `client/src/copy/confirm.ts`. The facilitator's reads whole blocks, so anyone's v1 transaction affects it
-   once v1 is live, whatever these switches say.
-3. Send one v1 keeper batch on devnet and check its logs are not cut off.
+2. Move these readers to `maxSupportedTransactionVersion: 1` (CH-L-5: they read version 0 only): the facilitator's two `getBlock` calls,
+   `client/src/indexer/signers.ts` and `client/src/copy/confirm.ts`.
+3. Send a full v1 keeper batch on devnet and check that its logs are complete. Lower the limit of 12 actions if they are cut off.
