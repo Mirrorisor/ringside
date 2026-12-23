@@ -377,8 +377,8 @@ export class AgentKit {
   /**
    * Sends a transaction that protects or ends a position: close, settle, refund, reclaim, refresh. The kit's own limit and record never
    * refuse one that is needed: it is counted when it can be and warned about. Past the limit, or with a record that cannot be read or written, only a runaway
-   * loop is held, per position: 30 s after a failure; a minute after a success; and ten minutes for a refresh that is not needed yet
-   * (price in range and over an hour left).
+   * loop is held, per position: 30 s after a failure; for a refresh also a minute after a success, and ten minutes if it is not needed yet
+   * (price in range and over an hour left). A close or a settle has no wait after a success: the next step must be free to follow.
    */
   private async exit(use: "exit" | "refresh", account: string, ixs: TransactionInstruction[], needed = false): Promise<Sent> {
     const id = `${use}:${account}`, now = (this.o.now ?? Date.now)();
