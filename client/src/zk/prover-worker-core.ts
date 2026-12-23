@@ -63,6 +63,7 @@ export class WorkerProver {
   private next = 1;
   private pending = new Map<number, { resolve: (r: ProverReply) => void; reject: (e: Error) => void }>();
   private loaded = new Set<Circuit>();
+  private closed = false;
 
   /** `startTimeoutMs` bounds the wait for a worker to take its files: a worker that never answers would hang the proof. */
   constructor(private spawn: () => WorkerLike, private getFiles: (c: Circuit) => Promise<{ wasm: Uint8Array; zkey: Uint8Array }>, private startTimeoutMs = 30_000) {}
@@ -91,6 +92,7 @@ export class WorkerProver {
   }
 
   private call(msg: Omit<ProverRequest, "id">, transfer: Transferable[] = []): Promise<ProverReply> {
+    if (this.closed) return Promise.reject(new Error("The proving worker was closed."));
     const w = this.start();
     const id = this.next++;
     return new Promise((resolve, reject) => {
@@ -106,6 +108,7 @@ export class WorkerProver {
     const f = await this.getFiles(circuit);
     // Copies, so transferring them does not empty the caller's cached bytes.
     const wasm = f.wasm.slice(), zkey = f.zkey.slice();
+    if (this.closed) throw new Error("The proving worker was closed.");
     const timer = setTimeout(() => this.reset(new WorkerUnavailableError("The proving worker did not answer.")), this.startTimeoutMs);
     const r = await this.call({ type: "load", circuit, wasm, zkey } as Omit<ProverRequest, "id">, [wasm.buffer, zkey.buffer]).finally(() => clearTimeout(timer));
     if (!r.ok) throw new Error(r.error);
@@ -120,5 +123,6 @@ export class WorkerProver {
     return r.proof;
   }
 
-  terminate(): void { this.reset(new Error("The proving worker was closed.")); }
+  /** Stops for good: nothing still on its way here starts another worker. */
+  terminate(): void { this.closed = true; this.reset(new Error("The proving worker was closed.")); }
 }

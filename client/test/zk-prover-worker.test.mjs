@@ -194,3 +194,16 @@ test("the private page proves through the worker, stops it on disconnect, and th
   assert.match(main, /prover-worker\?worker&inline/, "inline: the worker takes the page's CSP and cannot be from another build");
   assert.match(/function disconnect\(\) \{[\s\S]*?\n\}/.exec(main)[0], /prover\.reset\(\)/);
 });
+
+test("reset while the files are still loading starts no worker afterwards", async () => {
+  const log = [];
+  let spawned = 0, give;
+  const p = createPageProver({ spawn: () => { spawned++; return goodWorker(); }, files: () => new Promise((r) => { give = r; }), inThread: inThread(log) });
+  const pending = p.prove("open", {});
+  await new Promise((r) => setTimeout(r, 5));
+  p.reset();
+  give(await files());
+  await assert.rejects(pending, /closed/);
+  assert.equal(spawned, 0);
+  assert.deepEqual(log, []);
+});
