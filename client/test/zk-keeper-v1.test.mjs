@@ -67,7 +67,7 @@ async function pass(accounts, o = {}) {
     ratePerHour: 0n, lastFundingTs: 1_000_000, markQ64: 100n * Q, markSlot: 9_990 };
   const scan = { slot: 10_000, now: 1_000_100, markets: new Map([[1, market]]), accounts: new Map([[1, accounts]]), exts: new Map([[1, ext]]), missing: [] };
   const memory = o.memory ?? new KeeperMemory();
-  const res = (await runPass(conn, program, scan, signer, { log: (m) => logs.push(m), maxActions: 60, memory, batch: o.batch, v1: o.off ? undefined : { rpcUrl: "http://rpc", fetch, pollMs: 0 } })).get(1);
+  const res = (await runPass(conn, program, scan, signer, { log: (m) => logs.push(m), maxActions: 60, memory, batch: "batch" in o ? o.batch : true, v1: o.off ? undefined : { rpcUrl: "http://rpc", fetch, pollMs: 0 } })).get(1);
   return { res, legacy, v1, landed, logs, memory };
 }
 const once = (landed, n) => { assert.equal(landed.length, n); assert.equal(new Set(landed).size, n, "nothing lands twice"); };

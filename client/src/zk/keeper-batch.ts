@@ -20,8 +20,8 @@ import type { SendV1Options, V1Limits } from "./v1.js";
 /** Most actions in one transaction. Keeps every event inside the 10 KB of logs a transaction records, which the page reads fills from. */
 export const MAX_ACTIONS_PER_TX = 8;
 
-/** Batching is on unless ZK_KEEPER_BATCH=0. */
-export const keeperBatchOn = (env: Record<string, string | undefined>): boolean => env.ZK_KEEPER_BATCH !== "0";
+/** Batching is off unless ZK_KEEPER_BATCH=1. */
+export const keeperBatchOn = (env: Record<string, string | undefined>): boolean => env.ZK_KEEPER_BATCH === "1";
 
 export function batchable(a: Action, market: Pick<ZkMarketView, "priceSource">, account: Pick<ZkAccountView, "outdated"> | undefined): boolean {
   if (!account || account.outdated) return false;

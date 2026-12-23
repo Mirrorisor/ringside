@@ -515,7 +515,7 @@ export interface RunOptions {
   resolveStuck?: boolean;
   /** Kept across passes: repay throttle and Pyth defender scan cursors. */
   memory?: KeeperMemory;
-  /** Due fills and sweeps share transactions (keeper-batch.ts). On unless false. */
+  /** Due fills and sweeps share transactions (keeper-batch.ts). Only when true. */
   batch?: boolean;
   /** Set: those shared transactions are sent as v1 through this RPC (keeper-batch.ts). Off unless set. */
   v1?: KeeperV1;
@@ -788,7 +788,7 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
   // A batch is chosen by building its actions once to measure them. They are built again when the job runs, so that batches and single actions
   // go out in the order they start.
   const jobs: (Action[] | null)[] = planned.map((a) => [a]);
-  if (opts.batch !== false) {
+  if (opts.batch === true) {
     const items: { a: Action; ixs: TransactionInstruction[]; at: number }[] = [];
     for (const [at, a] of planned.entries()) {
       if (solo.has(soloKey(a)) || !batchable(a, mv, byKey.get(a.account?.toBase58() ?? ""))) continue;

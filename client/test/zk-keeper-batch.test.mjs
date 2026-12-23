@@ -50,7 +50,7 @@ async function pass(accounts, o = {}) {
     ratePerHour: 0n, lastFundingTs: 1_000_000, markQ64: 100n * Q, markSlot: 9_990, ...o.market,
   };
   const scan = { slot: 10_000, now: 1_000_100, markets: new Map([[1, market]]), accounts: new Map([[1, accounts]]), exts: new Map([[1, ext]]), missing: [] };
-  const res = (await runPass(conn, program, scan, signer, { log: (m) => logs.push(m), maxActions: 60, batch: o.batch, memory: o.memory, backoff: o.backoff, pyth: o.pyth })).get(1);
+  const res = (await runPass(conn, program, scan, signer, { log: (m) => logs.push(m), maxActions: 60, batch: "batch" in o ? o.batch : true, memory: o.memory, backoff: o.backoff, pyth: o.pyth })).get(1);
   return { res, sent, landed, logs };
 }
 const count = (xs) => xs.reduce((m, x) => m.set(x, (m.get(x) ?? 0) + 1), new Map());
@@ -124,9 +124,13 @@ test("only kinds that need nothing fetched are batched", () => {
   assert.equal(batchable({ kind: "sweep", account: a.address }, pyth, a), true);
 });
 
-test("batching can be switched off", async () => {
-  const r = await pass(Array.from({ length: 5 }, pending), { batch: false });
-  assert.deepEqual(r.sent.map((s) => s.names.length), [1, 1, 1, 1, 1]);
-  assert.equal(keeperBatchOn({}), true);
+test("batching is off unless asked for, by the caller and by the environment", async () => {
+  for (const batch of [false, undefined]) {
+    const r = await pass(Array.from({ length: 5 }, pending), { batch });
+    assert.deepEqual(r.sent.map((s) => s.names.length), [1, 1, 1, 1, 1], `batch: ${batch}`);
+  }
+  assert.equal(keeperBatchOn({}), false);
   assert.equal(keeperBatchOn({ ZK_KEEPER_BATCH: "0" }), false);
+  assert.equal(keeperBatchOn({ ZK_KEEPER_BATCH: "true" }), false);
+  assert.equal(keeperBatchOn({ ZK_KEEPER_BATCH: "1" }), true);
 });

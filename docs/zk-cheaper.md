@@ -8,15 +8,16 @@ Compute figures are from a local validator (`docs/measurements/`). Nothing here 
   feed may be incomplete, the page settles alone as before.
 - **Measured compute limits** on proof transactions, on Authority and Pyth markets; others keep 400,000. They change no fee unless a priority
   fee is set.
-- **Keeper batches**: due fills (Authority markets) and sweeps share legacy transactions, at most 8 actions. A batch that certainly did not land
-  is sent action by action; one with an unknown outcome is not sent again. `ZK_KEEPER_BATCH=0` turns this off.
 
 ## Off until switched on
+
+With keeper batching on, a batch that certainly did not land is sent action by action; one with an unknown outcome is not sent again in that pass.
 
 | Switch | Where | Effect |
 | --- | --- | --- |
 | `VITE_ZK_PRIORITY_FEE` | page build | priority fee in micro-lamports per compute unit |
-| `ZK_KEEPER_V1=1` | keeper (`zk.env`) | shared transactions go as v1, at most 12 actions |
+| `ZK_KEEPER_BATCH=1` | keeper (`zk.env`) | due fills (Authority markets) share legacy transactions, at most 8, and so do sweeps |
+| `ZK_KEEPER_V1=1` | keeper (`zk.env`), with batching on | shared transactions go as v1, at most 12 actions |
 | `SPONSOR_ACCEPT_V1=1` | sponsor | also sponsors v1 transactions, under the same caps |
 | `RELAYER_ACCEPT_V1=1` | relayer | also relays v1 transactions, under the same caps |
 

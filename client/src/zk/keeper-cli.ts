@@ -9,8 +9,8 @@
  * waiting for a newer price, since fills and forfeits take a price at most 30 s old.
  * The tester faucet is NOT served here: it runs as its own process (faucet-cli.ts, compose service `zk-faucet`), so the public faucet endpoint
  * never shares a process with this key, the market authority. `--faucet` / ZK_FAUCET=1 are accepted and only logged (an older zk.env keeps working).
- * Due fills and sweeps share transactions (keeper-batch.ts); ZK_KEEPER_BATCH=0 sends every action on its own.
- * ZK_KEEPER_V1=1 sends the shared ones as v1 transactions (more actions each); off by default, and only for a cluster known to take them.
+ * Every action is sent on its own. ZK_KEEPER_BATCH=1 lets due fills and sweeps share transactions (keeper-batch.ts).
+ * With that on, ZK_KEEPER_V1=1 sends the shared ones as v1 transactions (more actions each); off by default, and only for a cluster known to take them.
  * Logs actions with short account ids only. The keypair is read once and never printed.
  * `--pyth-cleanup`: closes receiver accounts (posted Pyth updates and their VAAs) this key left open, then exits. With PYTH_API_KEY set the
  * keeper also does this at startup and hourly, so an interrupted post never keeps its rent.
