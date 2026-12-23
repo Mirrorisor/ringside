@@ -34,7 +34,8 @@ import {
   type EvidenceScan, type ExtView, type GraceClock, type HermesHistory, type HermesUpdate, type PostAndRun,
 } from "./filltarget.js";
 import type { ZkProgram } from "./program.js";
-import { MAX_ACTIONS_PER_TX, batchable, definitelyNotLanded, drainQueue, legacyTxSize, packItems } from "./keeper-batch.js";
+import { MAX_ACTIONS_PER_TX, batchable, definitelyNotLanded, drainQueue, fitsV1, legacyTxSize, packItems, v1LimitsOf, type KeeperV1 } from "./keeper-batch.js";
+import { V1Refused, sendV1 } from "./v1.js";
 import { proofOfIdl, proofOutdated, type ProofId } from "./proofid.js";
 import { usdToMarkQ64, parseSources, paperUsd, hlMids as fetchHlMids, fetchPaperMarkets, maxDeviationBps } from "./sources.js";
 import type { CheckSource, MarketSource, PaperRow } from "./sources.js";
@@ -516,6 +517,8 @@ export interface RunOptions {
   memory?: KeeperMemory;
   /** Due fills and sweeps share transactions (keeper-batch.ts). On unless false. */
   batch?: boolean;
+  /** Set: those shared transactions are sent as v1 through this RPC (keeper-batch.ts). Off unless set. */
+  v1?: KeeperV1;
 }
 
 /**
@@ -532,6 +535,8 @@ export class KeeperMemory {
   readonly unusableClose = new Set<string>();
   /** `market:account` whose action failed in a shared transaction: sent alone until it succeeds (keeper-batch.ts). */
   readonly solo = new Set<string>();
+  /** The cluster refused a v1 transaction: legacy from then on. */
+  v1Off = false;
   /** Keeps only this market's entries for clocks still running and opens still pending. */
   prune(marketId: number, views: ZkAccountView[]): void {
     const live = new Set(views.filter((v) => (v.status === "Open" || v.status === "PendingClose") && v.outOfRangeSince !== 0).map((v) => scanKey(marketId, v)));
@@ -776,6 +781,10 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
   };
   const send = (ixs: TransactionInstruction[]) => sendAndConfirmTransaction(conn, new Transaction().add(...ixs), [signer], { commitment: "confirmed" });
 
+  let v1Off = mem?.v1Off ?? false;
+  const v1On = () => !!opts.v1 && !v1Off && !mem?.v1Off;
+  const fitsLegacy = (g: readonly { ixs: TransactionInstruction[] }[]) => g.length <= MAX_ACTIONS_PER_TX && legacyTxSize(signer.publicKey, g.flatMap((x) => x.ixs)) <= MAX_TX_BYTES;
+
   // A batch is chosen by building its actions once to measure them. They are built again when the job runs, so that batches and single actions
   // go out in the order they start.
   const jobs: (Action[] | null)[] = planned.map((a) => [a]);
@@ -789,8 +798,7 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
         jobs[at] = null;
       } catch (e) { fail(a, e); jobs[at] = null; }
     }
-    const fits = (g: readonly { ixs: TransactionInstruction[] }[]) => g.length <= MAX_ACTIONS_PER_TX && legacyTxSize(signer.publicKey, g.flatMap((x) => x.ixs)) <= MAX_TX_BYTES;
-    for (const group of packItems(items, fits)) jobs[group[0].at] = group.map((x) => x.a);
+    for (const group of packItems(items, v1On() ? (g) => fitsV1(signer.publicKey, g) : fitsLegacy)) jobs[group[0].at] = group.map((x) => x.a);
   }
 
   // A few in flight at once: each send waits for confirmation, and one at a time a pass of 20 could take long enough that pending opens near the
@@ -798,16 +806,32 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
   const queue = jobs.filter((j): j is Action[] => j !== null);
   await drainQueue(queue, opts.concurrency ?? SEND_CONCURRENCY, async (job) => {
     try {
-      const built: TransactionInstruction[] = [];
+      const items: { a: Action; ixs: TransactionInstruction[] }[] = [];
       let sentByBuild = false;
       for (const a of job) {
         const ixs = await buildOf(a);
         if (ixs === "sent") sentByBuild = true; // only an action that is alone posts for itself
-        else built.push(...ixs);
+        else items.push({ a, ixs });
       }
-      if (!sentByBuild) await send(built);
+      const built = items.flatMap((x) => x.ixs);
+      if (!sentByBuild) {
+        if (job.length > 1 && v1On()) await sendV1(opts.v1!.rpcUrl, built, [signer], v1LimitsOf(items), opts.v1);
+        else if (job.length > 1 && !fitsLegacy(items)) {
+          // Packed for v1, which has since been refused: the same actions again, as legacy transactions.
+          for (const group of packItems(items, fitsLegacy)) queue.push(group.map((x) => x.a));
+          return;
+        } else await send(built);
+      }
       for (const a of job) done(a);
     } catch (e) {
+      if (e instanceof V1Refused) {
+        // Nothing was or will be applied, and no action was at fault: legacy from here on.
+        v1Off = true;
+        if (mem) mem.v1Off = true;
+        log(`${tagM}${e.message.split("\n")[0]}; sending legacy from now on`);
+        queue.push(job);
+        return;
+      }
       if (job.length === 1 || !definitelyNotLanded(e)) { for (const a of job) fail(a, e); return; }
       log(`${tagM}batch of ${job.length} failed, sending each alone`);
       for (const a of job) { solo.add(soloKey(a)); queue.push([a]); }
@@ -951,7 +975,7 @@ export class KeeperUsdcAccounts {
 }
 
 /** `sources`: the configured price sources; a market configured as Pyth-priced is skipped unless the market on chain uses that very feed. */
-export interface PassOptions { log?: (m: string) => void; maxActions?: number; backoff?: KeeperBackoff; sources?: Map<number, MarketSource>; pyth?: RunOptions["pyth"]; resolveStuck?: boolean; memory?: KeeperMemory; batch?: boolean }
+export interface PassOptions { log?: (m: string) => void; maxActions?: number; backoff?: KeeperBackoff; sources?: Map<number, MarketSource>; pyth?: RunOptions["pyth"]; resolveStuck?: boolean; memory?: KeeperMemory; batch?: boolean; v1?: KeeperV1 }
 
 /** Why a configured source does not fit the market on chain, or null. Only a pyth entry is checked (the mark-bot checks the others). */
 export function sourceMismatch(src: MarketSource | undefined, m: ZkMarketView): string | null {
@@ -980,7 +1004,7 @@ export async function runPass(conn: Connection, program: ZkProgram, scan: ZkScan
       else warned.delete(`py${id}`);
     }
     const keeperUsdc = getAssociatedTokenAddressSync(mv.usdcMint, signer.publicKey);
-    try { out.set(id, await executeMarket(conn, program, mv, scan.accounts.get(id) ?? [], scan.slot, scan.now, signer, keeperUsdc, { keeperUsdc, log: opts.log, maxActions: opts.maxActions, backoff: opts.backoff, pyth: opts.pyth, resolveStuck: opts.resolveStuck, memory: opts.memory, batch: opts.batch }, scan.exts?.get(id))); }
+    try { out.set(id, await executeMarket(conn, program, mv, scan.accounts.get(id) ?? [], scan.slot, scan.now, signer, keeperUsdc, { keeperUsdc, log: opts.log, maxActions: opts.maxActions, backoff: opts.backoff, pyth: opts.pyth, resolveStuck: opts.resolveStuck, memory: opts.memory, batch: opts.batch, v1: opts.v1 }, scan.exts?.get(id))); }
     catch (e) { opts.log?.(`market ${id}: pass error (${e instanceof Error ? e.message.split("\n")[0] : "error"})`); }
   }
   for (const id of scan.missing) once(`miss${id}`, `market ${id}: not found on chain, skipped`);

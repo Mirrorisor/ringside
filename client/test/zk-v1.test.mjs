@@ -73,6 +73,7 @@ test("a cluster that does not take the transaction is told apart: nothing was, o
     { sendTransaction: { error: { code: -32602, message: "failed to deserialize" } } },
     { sendTransaction: { error: { code: -32015, message: "Transaction version (1) is not supported" } } },
     { sendTransaction: { error: { code: -32002, message: "simulation failed", data: { err: "UnsupportedVersion" } } } },
+    { sendTransaction: { error: { code: -32002, message: "simulation failed", data: { err: "SanitizeFailure" } } } },
     { getSignatureStatuses: status(null), getBlockHeight: { result: 101 } }, // accepted, then dropped until it expired
   ]) await assert.rejects(send(rpc(a)), (e) => e instanceof V1Refused, JSON.stringify(a));
 });

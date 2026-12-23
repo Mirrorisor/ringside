@@ -8,10 +8,14 @@
  *  - A batch is all or nothing on chain. When it certainly did not land, each of its actions is sent alone, behind the jobs not tried yet, and stays
  *    alone until it succeeds, so one bad action cannot take the others down again. When the outcome is unknown, nothing is sent again: the next
  *    pass reads the chain and decides.
+ *  - With ZK_KEEPER_V1=1 a group of two or more goes as one v1 transaction (v1.ts), which holds more. An action alone always goes legacy. Once the
+ *    cluster refuses v1, the keeper stays on legacy until it restarts.
  */
-import { SendTransactionError, Transaction, TransactionExpiredBlockheightExceededError } from "@solana/web3.js";
-import type { PublicKey, TransactionInstruction } from "@solana/web3.js";
+import { PublicKey, SendTransactionError, Transaction, TransactionExpiredBlockheightExceededError } from "@solana/web3.js";
+import type { TransactionInstruction } from "@solana/web3.js";
 import type { Action, ZkAccountView, ZkMarketView } from "./keeper.js";
+import { V1Failed, V1_DEFAULT_LOADED_BYTES, V1_MAX_ACCOUNTS, V1_MAX_BYTES, V1_MAX_CU, v1AccountCount, v1SizeBound } from "./v1.js";
+import type { SendV1Options, V1Limits } from "./v1.js";
 
 /** Most actions in one transaction. Keeps every event inside the 10 KB of logs a transaction records, which the page reads fills from. */
 export const MAX_ACTIONS_PER_TX = 8;
@@ -43,9 +47,33 @@ export function legacyTxSize(payer: PublicKey, ixs: TransactionInstruction[]): n
   try { return tx.serialize({ requireAllSignatures: false, verifySignatures: false }).length; } catch { return Infinity; }
 }
 
+/** Most actions in one v1 transaction: there the 10 KB of logs is what limits, well before its 4,096 bytes. */
+export const V1_MAX_ACTIONS_PER_TX = 12;
+
+export type KeeperV1 = SendV1Options & { rpcUrl: string };
+/** v1 is off unless ZK_KEEPER_V1=1. Turn it on only where the cluster has SIMD-0385. */
+export const keeperV1Options = (env: Record<string, string | undefined>, rpcUrl: string): KeeperV1 | undefined => (env.ZK_KEEPER_V1 === "1" ? { rpcUrl } : undefined);
+
+/** Compute per batched action, with room over the local measurements (fill_open at most 33,605, fill_close 14,804). Sweep was not measured. */
+const V1_ACTION_CU: Partial<Record<Action["kind"], number>> = { fillOpen: 45_000, fillClose: 20_000, sweep: 200_000 };
+/** An account a fill creates on the way (associated token program). */
+const ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+
+/** The limits for one v1 transaction carrying these actions. No priority fee. */
+export function v1LimitsOf(group: readonly { a: Action; ixs: TransactionInstruction[] }[]): V1Limits {
+  const cu = group.reduce((s, x) => s + (V1_ACTION_CU[x.a.kind] ?? 200_000) + 40_000 * x.ixs.filter((i) => i.programId.toBase58() === ATA_PROGRAM).length, 0);
+  return { computeUnitLimit: cu, loadedAccountsDataSizeLimit: V1_DEFAULT_LOADED_BYTES };
+}
+
+/** Whether these actions fit one v1 transaction. */
+export function fitsV1(payer: PublicKey, group: readonly { a: Action; ixs: TransactionInstruction[] }[]): boolean {
+  const ixs = group.flatMap((x) => x.ixs);
+  return group.length <= V1_MAX_ACTIONS_PER_TX && v1AccountCount(payer, ixs) <= V1_MAX_ACCOUNTS && v1SizeBound(payer, ixs) <= V1_MAX_BYTES && v1LimitsOf(group).computeUnitLimit <= V1_MAX_CU;
+}
+
 /** True only when a failed send cannot have taken effect: refused before it was sent, failed on chain, or its blockhash expired. */
 export function definitelyNotLanded(e: unknown): boolean {
-  return e instanceof SendTransactionError || e instanceof TransactionExpiredBlockheightExceededError;
+  return e instanceof SendTransactionError || e instanceof TransactionExpiredBlockheightExceededError || e instanceof V1Failed;
 }
 
 /** Runs the queue with at most `limit` jobs in flight, in order. `run` may append to the queue, and must not throw. */

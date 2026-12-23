@@ -98,6 +98,9 @@ export class V1Failed extends Error {
   constructor(message: string, readonly logs: string[] = []) { super(message); }
 }
 
+/** Preflight errors that are about the transaction's format, not about what it does. */
+const FORMAT_ERRORS = ["UnsupportedVersion", "SanitizeFailure"];
+
 export interface SendV1Options { fetch?: typeof fetch; pollMs?: number }
 interface RpcError { code?: number; message?: string; data?: { err?: unknown; logs?: string[] | null } }
 
@@ -114,7 +117,7 @@ export async function sendV1(rpcUrl: string, ixs: TransactionInstruction[], sign
   const b64 = await buildV1(ixs, signers, bh, limits);
   // An error answer to sendTransaction means it was not submitted. -32002 is the preflight simulation failing; anything else refuses the request.
   const sig = await rpc<string>("sendTransaction", [b64, { encoding: "base64", preflightCommitment: "confirmed" }], (e) =>
-    e.code === -32002 && e.data?.err !== "UnsupportedVersion"
+    e.code === -32002 && !FORMAT_ERRORS.includes(e.data?.err as string)
       ? new V1Failed(`v1 transaction failed: ${JSON.stringify(e.data?.err ?? e.message)}`, e.data?.logs ?? [])
       : new V1Refused(`v1 transaction refused: ${e.message ?? e.code}`));
   const status = async () => (await rpc<{ value: ({ err: unknown; confirmationStatus?: string } | null)[] }>("getSignatureStatuses", [[sig]])).value[0];
