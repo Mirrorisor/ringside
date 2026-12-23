@@ -326,7 +326,7 @@ impl Env {
                 config: config(),
             }
             .to_account_metas(None),
-            data: rv::instruction::Deposit { amount }.data(),
+            data: rv::instruction::Deposit { amount, min_shares: 0 }.data(),
         }
     }
 
@@ -812,4 +812,148 @@ async fn another_vaults_usdc_and_another_wallets_shares_cannot_be_substituted() 
         meta.pubkey = alices;
     }
     assert_eq!(custom_err(env.send(&[ix], &[&bob]).await.unwrap_err()), seeds);
+}
+
+// ---- Minimum shares, the stake minimum, closing to deposits, the payout account and the peak price ----
+
+#[cfg(feature = "vault-tests")]
+impl Env {
+    fn deposit_min_ix(&self, who: &User, amount: u64, min_shares: u64) -> Instruction {
+        let mut ix = self.deposit_ix(who, amount);
+        ix.data = rv::instruction::Deposit { amount, min_shares }.data();
+        ix
+    }
+    async fn shares_of(&mut self, wallet: Pubkey) -> u64 {
+        self.try_depositor(&wallet).await.map(|d| d.shares).unwrap_or(0)
+    }
+}
+
+/// VA-R2: the depositor names the fewest shares they accept.
+#[cfg(feature = "vault-tests")]
+#[tokio::test]
+async fn a_deposit_below_the_minimum_shares_is_refused() {
+    let mut env = Env::new().await;
+    env.create(1_000 * USDC).await;
+    let v = env.vault_state().await;
+    let quoted = rv::shares_for(v.total_shares, 1_000 * USDC, 200 * USDC).unwrap();
+    // The price moves between the quote and the deposit.
+    env.donate(100 * USDC).await;
+    let alice = env.alice.key.insecure_clone();
+    let ix = env.deposit_min_ix(&env.alice, 200 * USDC, quoted);
+    assert_eq!(custom_err(env.send(&[ix], &[&alice]).await.unwrap_err()), code(VaultError::TooFewShares));
+    let now = rv::shares_for(v.total_shares, 1_100 * USDC, 200 * USDC).unwrap();
+    let ix = env.deposit_min_ix(&env.alice, 200 * USDC, now + 1);
+    assert_eq!(custom_err(env.send(&[ix], &[&alice]).await.unwrap_err()), code(VaultError::TooFewShares));
+    let ix = env.deposit_min_ix(&env.alice, 200 * USDC, now);
+    env.send(&[ix], &[&alice]).await.unwrap();
+    assert_eq!(env.shares_of(alice.pubkey()).await, now);
+}
+
+/// VA-R3: below the shares that the minimum stake bought at the start, no outside deposit; every exit stays open.
+#[cfg(feature = "vault-tests")]
+#[tokio::test]
+async fn the_minimum_stake_keeps_applying_in_shares_and_never_blocks_an_exit() {
+    let mut env = Env::new().await;
+    env.create(200 * USDC).await;
+    env.deposit(1, 1_000 * USDC).await.unwrap();
+    env.withdraw(1, 1_000).await.unwrap();
+    let alice = env.alice.key.pubkey();
+    let manager = env.manager.key.pubkey();
+    let a = env.shares_of(alice).await;
+    env.withdraw(1, a).await.unwrap();
+    // Alone, the manager goes down to one share less than the minimum.
+    let m = env.shares_of(manager).await;
+    env.withdraw(0, m - rv::MIN_MANAGER_SHARES + 1).await.unwrap();
+    // A donation makes those shares worth far more than 100 USDC; the minimum is counted in shares, so it does not help.
+    env.donate(1_000 * USDC).await;
+    assert_eq!(custom_err(env.deposit(1, 100 * USDC).await.unwrap_err()), code(VaultError::StakeTooLow));
+    // The manager can restore it, and then others can come in.
+    env.deposit(0, 5 * USDC).await.unwrap();
+    assert!(env.shares_of(manager).await >= rv::MIN_MANAGER_SHARES - 1);
+    env.deposit(0, 5 * USDC).await.unwrap();
+    env.deposit(1, 100 * USDC).await.unwrap();
+    // With Alice in, the manager drops below the minimum (still above 5%): no deposit, and Alice still leaves.
+    let m = env.shares_of(manager).await;
+    env.withdraw(0, m - rv::MIN_MANAGER_SHARES / 2).await.unwrap();
+    assert_eq!(custom_err(env.deposit(1, USDC).await.unwrap_err()), code(VaultError::StakeTooLow));
+    // Exits never depend on it.
+    let a = env.shares_of(alice).await;
+    env.withdraw(1, a).await.unwrap();
+    let m = env.shares_of(manager).await;
+    env.withdraw(0, m).await.unwrap();
+}
+
+#[test]
+fn the_minimum_manager_shares_are_what_the_minimum_stake_buys_at_creation() {
+    assert_eq!(Some(rv::MIN_MANAGER_SHARES), rv::shares_for(0, 0, rv::MIN_MANAGER_STAKE));
+}
+
+/// VA-R5: the manager can close a vault to outside deposits. Exits are unaffected.
+#[cfg(feature = "vault-tests")]
+#[tokio::test]
+async fn the_manager_can_close_the_vault_to_new_deposits() {
+    let mut env = Env::new().await;
+    env.create(100 * USDC).await;
+    env.deposit(1, 500 * USDC).await.unwrap();
+    let m = env.manager.key.insecure_clone();
+    let stranger = env.bob.key.insecure_clone();
+    let ix = env.manager_ix(stranger.pubkey(), rv::instruction::SetDepositsClosed { closed: true }.data());
+    assert_eq!(custom_err(env.send(&[ix], &[&stranger]).await.unwrap_err()), code(VaultError::Unauthorized));
+    let ix = env.manager_ix(m.pubkey(), rv::instruction::SetDepositsClosed { closed: true }.data());
+    env.send(&[ix], &[&m]).await.unwrap();
+    assert_eq!(custom_err(env.deposit(2, 100 * USDC).await.unwrap_err()), code(VaultError::DepositsClosed));
+    assert_eq!(custom_err(env.deposit(1, 100 * USDC).await.unwrap_err()), code(VaultError::DepositsClosed));
+    env.deposit(0, 100 * USDC).await.unwrap();
+    let a = env.shares_of(env.alice.key.pubkey()).await;
+    env.withdraw(1, a).await.unwrap();
+    let ix = env.manager_ix(m.pubkey(), rv::instruction::SetDepositsClosed { closed: false }.data());
+    env.send(&[ix], &[&m]).await.unwrap();
+    env.deposit(2, 100 * USDC).await.unwrap();
+}
+
+/// VA-R9: the vault's own USDC account is not a payout account.
+#[cfg(feature = "vault-tests")]
+#[tokio::test]
+async fn a_withdrawal_cannot_pay_into_the_vaults_own_account() {
+    let mut env = Env::new().await;
+    env.create(100 * USDC).await;
+    env.deposit(1, 500 * USDC).await.unwrap();
+    let alice = env.alice.key.insecure_clone();
+    let shares = env.shares_of(alice.pubkey()).await;
+    let (mine, vaults) = (env.alice.usdc, env.vault_usdc());
+    let mut ix = env.withdraw_ix(&env.alice, shares);
+    for meta in ix.accounts.iter_mut().filter(|a| a.pubkey == mine) {
+        meta.pubkey = vaults;
+    }
+    assert_eq!(custom_err(env.send(&[ix], &[&alice]).await.unwrap_err()), code(VaultError::PayoutToVault));
+    assert_eq!(env.shares_of(alice.pubkey()).await, shares);
+    env.withdraw(1, shares).await.unwrap();
+}
+
+/// An emptied vault starts its peak price again; one that is winding down stays wound down.
+#[cfg(feature = "vault-tests")]
+#[tokio::test]
+async fn an_emptied_vault_restarts_its_peak_price_and_a_winding_down_one_is_not_revived() {
+    let mut env = Env::new().await;
+    env.create(100 * USDC).await;
+    env.donate(1_000 * USDC).await;
+    env.deposit(0, 100 * USDC).await.unwrap();
+    let peak = env.vault_state().await.hwm_per_share_q64;
+    // A trading loss, then everybody leaves.
+    env.patch_usdc_out(1_199 * USDC).await;
+    let m = env.shares_of(env.manager.key.pubkey()).await;
+    env.withdraw(0, m).await.unwrap();
+    env.deposit(0, 300 * USDC).await.unwrap();
+    let v = env.vault_state().await;
+    let assets = env.usdc_balance(env.vault_usdc()).await;
+    assert_eq!(v.hwm_per_share_q64, rv::price_per_share_q64(v.total_shares, assets));
+    assert!(v.hwm_per_share_q64 < peak);
+
+    let m = env.shares_of(env.manager.key.pubkey()).await;
+    env.withdraw(0, m).await.unwrap();
+    env.patch_vault(|v| v.status = VaultStatus::WindingDown).await;
+    let before = env.vault_state().await;
+    assert_eq!(custom_err(env.deposit(0, 300 * USDC).await.unwrap_err()), code(VaultError::WindingDown));
+    let after = env.vault_state().await;
+    assert_eq!((after.status, after.hwm_per_share_q64), (VaultStatus::WindingDown, before.hwm_per_share_q64));
 }
