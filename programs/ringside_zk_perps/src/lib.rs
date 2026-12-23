@@ -927,6 +927,7 @@ pub mod ringside_zk_perps {
         markets: Vec<Pubkey>,
         max_tier_index: u8,
         max_opens: u16,
+        max_per_open: u64,
         expiry_slot: u64,
         float: u64,
         manage_all: bool,
@@ -934,12 +935,17 @@ pub mod ringside_zk_perps {
         check_sessions_enabled(SESSIONS_ENABLED)?;
         let slot = Clock::get()?.slot;
         let owner = ctx.accounts.owner.key();
-        check_session_terms(&owner, &session_key, &markets, max_opens, expiry_slot, float, slot)?;
+        check_session_terms(&owner, &session_key, &markets, max_opens, expiry_slot, float, max_per_open, slot)?;
         let s = &mut ctx.accounts.session;
         s.owner = owner;
         s.session_key = session_key;
         s.mint = ctx.accounts.mint.key();
-        s.markets = markets;
+        s.version = SESSION_VERSION;
+        s.market_count = markets.len() as u8;
+        s.markets = [Pubkey::default(); SESSION_MAX_MARKETS];
+        s.markets[..markets.len()].copy_from_slice(&markets);
+        s.max_per_open = max_per_open;
+        s.reserved = [0; 32];
         s.max_tier_index = max_tier_index;
         s.max_opens = max_opens;
         s.opens = 0;
@@ -961,42 +967,75 @@ pub mod ringside_zk_perps {
         )
     }
 
-    /// The owner or the session key, at any time (expired or not): returns what is left of the float to
-    /// `owner_usdc`, and the rent of the float account and the session to the owner. Positions the session
-    /// opened stay the owner's.
+    /// Owner only: ends a session at once, without moving money (so it works even if the float account is frozen). The
+    /// key can open and manage nothing afterwards. `revoke_session` returns the float and rent whenever that can be done.
+    pub fn disable_session(ctx: Context<DisableSession>) -> Result<()> {
+        let info = ctx.accounts.session.to_account_info();
+        let s = load_session_head(&info)?;
+        require_keys_eq!(ctx.accounts.owner.key(), s.owner, anchor_lang::error::ErrorCode::ConstraintHasOne);
+        let mut data = info.try_borrow_mut_data()?;
+        let expiry = data
+            .get_mut(SESSION_EXPIRY_AT..SESSION_EXPIRY_AT + 8)
+            .ok_or(anchor_lang::error::ErrorCode::AccountDidNotDeserialize)?;
+        expiry.fill(0);
+        Ok(())
+    }
+
+    /// The owner or the session key, at any time (expired, disabled or not): returns what is left of the float to
+    /// `owner_usdc`, and the rent of the float account and the session to the owner. The session key may name only the
+    /// owner's associated token account. Positions the session opened stay the owner's. Only the session's leading
+    /// fields are read (`SessionHead`).
     pub fn revoke_session(ctx: Context<RevokeSession>, session_created_slot: u64) -> Result<()> {
-        let s = &ctx.accounts.session;
+        use anchor_lang::error::ErrorCode;
+        let info = ctx.accounts.session.to_account_info();
+        let s = load_session_head(&info)?;
         let signer = ctx.accounts.signer.key();
         require!(signer == s.owner || signer == s.session_key, ZkError::Unauthorized);
-        s.check_created(session_created_slot)?;
+        require_keys_eq!(ctx.accounts.owner.key(), s.owner, ErrorCode::ConstraintHasOne);
+        require!(s.created_slot == session_created_slot, ZkError::SessionStale);
         // A re-created session is always in a strictly later slot, so `created_slot` tells grants apart.
         require!(Clock::get()?.slot > s.created_slot, ZkError::SessionTooNew);
+        let float = &ctx.accounts.float_account;
+        let float_address =
+            Pubkey::create_program_address(&[ZK_SESSION_FLOAT_SEED, info.key.as_ref(), &[s.float_bump]], &crate::ID)
+                .map_err(|_| ErrorCode::ConstraintSeeds)?;
+        require_keys_eq!(float.key(), float_address, ErrorCode::ConstraintSeeds);
+        let to = &ctx.accounts.owner_usdc;
+        require_keys_eq!(to.owner, s.owner, ErrorCode::ConstraintTokenOwner);
+        require_keys_eq!(to.mint, float.mint, ErrorCode::ConstraintTokenMint);
+        if signer != s.owner {
+            let usual = anchor_spl::associated_token::get_associated_token_address(&s.owner, &float.mint);
+            require_keys_eq!(to.key(), usual, ZkError::SessionWrongDest);
+        }
         let bump = [s.bump];
         let seeds: &[&[u8]] = &[ZK_SESSION_SEED, s.owner.as_ref(), s.session_key.as_ref(), &bump];
-        let left = ctx.accounts.float_account.amount;
-        if left > 0 {
+        if float.amount > 0 {
             token::transfer(
                 CpiContext::new_with_signer(
                     ctx.accounts.token_program.to_account_info(),
-                    Transfer {
-                        from: ctx.accounts.float_account.to_account_info(),
-                        to: ctx.accounts.owner_usdc.to_account_info(),
-                        authority: ctx.accounts.session.to_account_info(),
-                    },
+                    Transfer { from: float.to_account_info(), to: to.to_account_info(), authority: info.clone() },
                     &[seeds],
                 ),
-                left,
+                float.amount,
             )?;
         }
         token::close_account(CpiContext::new_with_signer(
             ctx.accounts.token_program.to_account_info(),
             CloseTokenAccount {
-                account: ctx.accounts.float_account.to_account_info(),
+                account: float.to_account_info(),
                 destination: ctx.accounts.owner.to_account_info(),
-                authority: ctx.accounts.session.to_account_info(),
+                authority: info.clone(),
             },
             &[seeds],
-        ))
+        ))?;
+        // Close the session: rent to the owner, after the token calls.
+        let owner = ctx.accounts.owner.to_account_info();
+        let rent = info.lamports();
+        **owner.try_borrow_mut_lamports()? = owner.lamports().checked_add(rent).ok_or(ZkError::Overflow)?;
+        **info.try_borrow_mut_lamports()? = 0;
+        info.assign(&anchor_lang::system_program::ID);
+        info.resize(0)?;
+        Ok(())
     }
 
     /// The session key only: `request_open` for the session's owner, inside the session's terms, paid from
@@ -1025,7 +1064,7 @@ pub mod ringside_zk_perps {
         let tier = *ctx.accounts.market.tiers.get(tier_index as usize).ok_or(ZkError::BadTier)?;
         require!(ctx.accounts.float_account.amount >= tier, ZkError::SessionFloatTooLow);
         let s = &mut ctx.accounts.session;
-        s.take_open(&market_key, tier_index, slot)?;
+        s.take_open(&market_key, tier_index, tier, slot)?;
         let owner = s.owner;
         let session_key = s.session_key;
         let session_bump = s.bump;
@@ -1077,6 +1116,9 @@ pub mod ringside_zk_perps {
     /// launch market a stale anchor fails with `StaleAnchor`.
     pub fn request_close_session(ctx: Context<SessionPosition>, session_created_slot: u64) -> Result<()> {
         check_session_action(&ctx.accounts.session, &ctx.accounts.account, session_created_slot)?;
+        // A close request needs no proof, so the key alone could make it: only for what this session opened, `manage_all` or not.
+        let opener = read_opener(&ctx.accounts.account.to_account_info().try_borrow_data()?);
+        ctx.accounts.session.check_opener(&ctx.accounts.session.key(), opener)?;
         do_request_close(&ctx.accounts.market, &mut ctx.accounts.account, ctx.remaining_accounts)
     }
 
@@ -1545,6 +1587,21 @@ pub struct OpenTerms {
 
 /// What every session action on an existing position checks: the session is live and current, and the position
 /// is one it may manage.
+/// The leading fields of a session account of this program, checked to be at the address they derive.
+fn load_session_head(info: &AccountInfo) -> Result<SessionHead> {
+    use anchor_lang::error::ErrorCode;
+    require!(*info.owner != anchor_lang::system_program::ID, ErrorCode::AccountNotInitialized);
+    require_keys_eq!(*info.owner, crate::ID, ErrorCode::AccountOwnedByWrongProgram);
+    let head = SessionHead::read(&info.try_borrow_data()?)?;
+    let address = Pubkey::create_program_address(
+        &[ZK_SESSION_SEED, head.owner.as_ref(), head.session_key.as_ref(), &[head.bump]],
+        &crate::ID,
+    )
+    .map_err(|_| ErrorCode::ConstraintSeeds)?;
+    require_keys_eq!(*info.key, address, ErrorCode::ConstraintSeeds);
+    Ok(head)
+}
+
 fn check_session_action(session: &Account<ZkSession>, account: &Account<ZkAccount>, created_slot: u64) -> Result<()> {
     session.check_live(Clock::get()?.slot)?;
     session.check_created(created_slot)?;
@@ -2055,21 +2112,27 @@ pub struct CreateSession<'info> {
 }
 
 #[derive(Accounts)]
+pub struct DisableSession<'info> {
+    pub owner: Signer<'info>,
+    /// CHECK: read and written by position (`SessionHead`).
+    #[account(mut)]
+    pub session: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
 pub struct RevokeSession<'info> {
     /// The owner or the session key.
     pub signer: Signer<'info>,
-    /// CHECK: receives the rent; must be the session's owner (checked by `has_one`).
+    /// CHECK: receives the rent; must be the session's owner (checked in the handler).
     #[account(mut)]
     pub owner: UncheckedAccount<'info>,
-    #[account(
-        mut, close = owner, has_one = owner,
-        seeds = [ZK_SESSION_SEED, session.owner.as_ref(), session.session_key.as_ref()], bump = session.bump
-    )]
-    pub session: Box<Account<'info, ZkSession>>,
-    #[account(mut, seeds = [ZK_SESSION_FLOAT_SEED, session.key().as_ref()], bump = session.float_bump)]
+    /// CHECK: read by position and checked in the handler (`load_session_head`), then closed.
+    #[account(mut)]
+    pub session: UncheckedAccount<'info>,
+    #[account(mut)]
     pub float_account: Box<Account<'info, TokenAccount>>,
     /// Where the rest of the float goes: a token account of the float's mint owned by the session's owner.
-    #[account(mut, token::mint = session.mint, token::authority = session.owner)]
+    #[account(mut)]
     pub owner_usdc: Box<Account<'info, TokenAccount>>,
     pub token_program: Program<'info, Token>,
 }
@@ -2081,7 +2144,7 @@ pub struct RequestOpenSession<'info> {
     #[account(mut)]
     pub session_key: Signer<'info>,
     #[account(
-        mut, has_one = session_key,
+        mut, has_one = session_key, constraint = session.version == SESSION_VERSION @ ZkError::SessionUnknownVersion,
         seeds = [ZK_SESSION_SEED, session.owner.as_ref(), session_key.key().as_ref()], bump = session.bump
     )]
     pub session: Box<Account<'info, ZkSession>>,
@@ -2108,7 +2171,7 @@ pub struct RequestOpenSession<'info> {
 pub struct SessionPosition<'info> {
     pub session_key: Signer<'info>,
     #[account(
-        has_one = session_key,
+        has_one = session_key, constraint = session.version == SESSION_VERSION @ ZkError::SessionUnknownVersion,
         seeds = [ZK_SESSION_SEED, session.owner.as_ref(), session_key.key().as_ref()], bump = session.bump
     )]
     pub session: Box<Account<'info, ZkSession>>,
@@ -2125,7 +2188,7 @@ pub struct SessionPosition<'info> {
 pub struct SettleSession<'info> {
     pub session_key: Signer<'info>,
     #[account(
-        has_one = session_key,
+        has_one = session_key, constraint = session.version == SESSION_VERSION @ ZkError::SessionUnknownVersion,
         seeds = [ZK_SESSION_SEED, session.owner.as_ref(), session_key.key().as_ref()], bump = session.bump
     )]
     pub session: Box<Account<'info, ZkSession>>,

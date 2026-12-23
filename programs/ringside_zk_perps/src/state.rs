@@ -499,6 +499,10 @@ pub enum ZkError {
     SessionTooNew,
     #[msg("sessions are not enabled in this build")]
     SessionsDisabled,
+    #[msg("this session may not take that much for one open")]
+    SessionAmountTooHigh,
+    #[msg("this session was written by a newer program version")]
+    SessionUnknownVersion,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every

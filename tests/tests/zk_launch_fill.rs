@@ -504,8 +504,9 @@ async fn crank_then_close_passes_with_the_oldest_anchor_a_crank_leaves() {
 
 // ---- S-H1: a session's close request on a launch market follows the same anchor rule as the owner's ----
 
-/// The owner grants a session (this market, tier cap TIER, manage_all) to a new key; returns the key and the session's creation slot.
-async fn manage_all_session(env: &mut Env) -> (solana_sdk::signature::Keypair, u64) {
+/// The owner grants a session (this market, tier cap TIER) to a new key and account 1 is marked as opened by it (the opener tail),
+/// so the session may ask to close it. Returns the key and the session's creation slot.
+async fn session_holding_account_1(env: &mut Env) -> (solana_sdk::signature::Keypair, u64) {
     use anchor_lang::{AccountDeserialize, InstructionData, ToAccountMetas};
     let key = solana_sdk::signature::Keypair::new();
     let o = env.owner.insecure_clone();
@@ -529,15 +530,23 @@ async fn manage_all_session(env: &mut Env) -> (solana_sdk::signature::Keypair, u
             markets: vec![env.market],
             max_tier_index: TIER,
             max_opens: 1,
+            max_per_open: 100_000 * USDC,
             expiry_slot,
             float: USDC,
-            manage_all: true,
+            manage_all: false,
         }
         .data(),
     };
     env.send(&[ix], &[&o]).await.unwrap();
     let acc = env.ctx.banks_client.get_account(session).await.unwrap().unwrap();
     let created = zk::ZkSession::try_deserialize(&mut acc.data.as_slice()).unwrap().created_slot;
+    let at = env.account_key(1);
+    let mut a = env.ctx.banks_client.get_account(at).await.unwrap().unwrap();
+    a.data.resize(zk::OPENER_TAIL_AT + zk::OPENER_TAIL_LEN, 0);
+    a.data[zk::OPENER_TAIL_AT..zk::OPENER_TAIL_AT + 32].copy_from_slice(session.as_ref());
+    a.data[zk::OPENER_TAIL_AT + 32..].copy_from_slice(&created.to_le_bytes());
+    a.lamports += SOL / 100;
+    env.ctx.set_account(&at, &a.into());
     (key, created)
 }
 
@@ -556,7 +565,7 @@ fn request_close_session_ix(env: &Env, key: Pubkey, created: u64) -> Instruction
 async fn sh1_a_stale_anchor_refuses_the_session_close_request() {
     let mut env = setup().await;
     let l = open_launch_position(&mut env).await;
-    let (key, created) = manage_all_session(&mut env).await;
+    let (key, created) = session_holding_account_1(&mut env).await;
     env.step(1).await;
     let anchor = env.account(1).await.lo - 1;
     env.launch_at_aged(&l, anchor, anchor, anchor * 9_500 / 10_000, STALE).await;
@@ -577,7 +586,7 @@ async fn sh1_a_stale_anchor_refuses_the_session_close_request() {
 async fn sh1_crank_then_session_close_starts_the_clock_at_the_request() {
     let mut env = setup().await;
     let l = open_launch_position(&mut env).await;
-    let (key, created) = manage_all_session(&mut env).await;
+    let (key, created) = session_holding_account_1(&mut env).await;
     env.step(1).await;
     // The crank (the anchor rolled to the current window, below lo) and then the session's request.
     let anchor = env.account(1).await.lo - 1;

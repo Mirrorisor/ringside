@@ -499,6 +499,10 @@
           "type": "u16"
         },
         {
+          "name": "max_per_open",
+          "type": "u64"
+        },
+        {
           "name": "expiry_slot",
           "type": "u64"
         },
@@ -511,6 +515,34 @@
           "type": "bool"
         }
       ]
+    },
+    {
+      "name": "disable_session",
+      "docs": [
+        "Owner only: ends a session at once, without moving money (so it works even if the float account is frozen). The",
+        "key can open and manage nothing afterwards. `revoke_session` returns the float and rent whenever that can be done."
+      ],
+      "discriminator": [
+        210,
+        42,
+        171,
+        167,
+        69,
+        61,
+        17,
+        143
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "signer": true
+        },
+        {
+          "name": "session",
+          "writable": true
+        }
+      ],
+      "args": []
     },
     {
       "name": "execute_insurance_sweep",
@@ -3710,9 +3742,10 @@
     {
       "name": "revoke_session",
       "docs": [
-        "The owner or the session key, at any time (expired or not): returns what is left of the float to",
-        "`owner_usdc`, and the rent of the float account and the session to the owner. Positions the session",
-        "opened stay the owner's."
+        "The owner or the session key, at any time (expired, disabled or not): returns what is left of the float to",
+        "`owner_usdc`, and the rent of the float account and the session to the owner. The session key may name only the",
+        "owner's associated token account. Positions the session opened stay the owner's. Only the session's leading",
+        "fields are read (`SessionHead`)."
       ],
       "discriminator": [
         86,
@@ -3734,67 +3767,15 @@
         },
         {
           "name": "owner",
-          "writable": true,
-          "relations": [
-            "session"
-          ]
+          "writable": true
         },
         {
           "name": "session",
-          "writable": true,
-          "pda": {
-            "seeds": [
-              {
-                "kind": "const",
-                "value": [
-                  122,
-                  107,
-                  115,
-                  101,
-                  115,
-                  115
-                ]
-              },
-              {
-                "kind": "account",
-                "path": "session.owner",
-                "account": "ZkSession"
-              },
-              {
-                "kind": "account",
-                "path": "session.session_key",
-                "account": "ZkSession"
-              }
-            ]
-          }
+          "writable": true
         },
         {
           "name": "float_account",
-          "writable": true,
-          "pda": {
-            "seeds": [
-              {
-                "kind": "const",
-                "value": [
-                  122,
-                  107,
-                  115,
-                  101,
-                  115,
-                  115,
-                  102,
-                  108,
-                  111,
-                  97,
-                  116
-                ]
-              },
-              {
-                "kind": "account",
-                "path": "session"
-              }
-            ]
-          }
+          "writable": true
         },
         {
           "name": "owner_usdc",
@@ -5304,6 +5285,16 @@
       "code": 6071,
       "name": "SessionsDisabled",
       "msg": "sessions are not enabled in this build"
+    },
+    {
+      "code": 6072,
+      "name": "SessionAmountTooHigh",
+      "msg": "this session may not take that much for one open"
+    },
+    {
+      "code": 6073,
+      "name": "SessionUnknownVersion",
+      "msg": "this session was written by a newer program version"
     }
   ],
   "types": [
@@ -6423,9 +6414,25 @@
     },
     {
       "name": "ZkSession",
+      "docs": [
+        "Every field is at a fixed offset (pinned by a test). Revoke and disable read only the leading fields, by position",
+        "(`SessionHead`), so those must never move."
+      ],
       "type": {
         "kind": "struct",
         "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "float_bump",
+            "type": "u8"
+          },
           {
             "name": "owner",
             "type": "pubkey"
@@ -6442,10 +6449,18 @@
             "type": "pubkey"
           },
           {
-            "name": "markets",
-            "type": {
-              "vec": "pubkey"
-            }
+            "name": "created_slot",
+            "docs": [
+              "The slot `create_session` ran in; session instructions must name it (see the module docs)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "expiry_slot",
+            "docs": [
+              "The first slot at which the session no longer works. `disable_session` sets it to 0."
+            ],
+            "type": "u64"
           },
           {
             "name": "max_tier_index",
@@ -6463,33 +6478,43 @@
             "type": "u16"
           },
           {
-            "name": "expiry_slot",
-            "docs": [
-              "The first slot at which the session no longer works."
-            ],
-            "type": "u64"
-          },
-          {
-            "name": "bump",
-            "type": "u8"
-          },
-          {
-            "name": "float_bump",
-            "type": "u8"
-          },
-          {
             "name": "manage_all",
             "docs": [
-              "The owner opted in to the key acting on positions it did not open (default false)."
+              "The owner opted in to the key refreshing and settling positions it did not open (default false)."
             ],
             "type": "bool"
           },
           {
-            "name": "created_slot",
+            "name": "max_per_open",
             "docs": [
-              "The slot `create_session` ran in; session instructions must name it (see the module docs)."
+              "The most one open may take from the float, open fee included."
             ],
             "type": "u64"
+          },
+          {
+            "name": "market_count",
+            "type": "u8"
+          },
+          {
+            "name": "markets",
+            "docs": [
+              "The first `market_count` entries are the listed markets; the rest are zero."
+            ],
+            "type": {
+              "array": [
+                "pubkey",
+                4
+              ]
+            }
+          },
+          {
+            "name": "reserved",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
           }
         ]
       }

@@ -5,15 +5,18 @@
 //! session key alone can, until `expiry_slot`:
 //!
 //! - open positions for the owner (`request_open_session`), on the listed markets only, at tier indexes up to
-//!   `max_tier_index`, at most `max_opens` times, paid from the float only. The session key pays the new
-//!   account's rent; `close_account` still returns it to the owner, like any other account.
-//! - refresh, ask to close and settle the owner's positions that this session opened (`refresh_session`,
-//!   `request_close_session`, `settle_session`), on the listed markets at tiers up to `max_tier_index`. Only an
-//!   owner who set `manage_all` at `create_session` lets the key act on positions the owner opened directly or
-//!   another session opened (still inside the listed markets and the tier cap). A settlement pays only into the
-//!   owner's associated token account for the market's mint.
-//! - every instruction that acts on a session names the slot the session was created in, so a request signed
-//!   (for example with a durable nonce) before the session was revoked and re-created cannot land afterwards.
+//!   `max_tier_index`, taking at most `max_per_open` from the float each time (open fee included), at most
+//!   `max_opens` times. The session key pays the new account's rent; `close_account` still returns it to the owner.
+//! - refresh and settle the owner's positions that this session opened (`refresh_session`, `settle_session`), on
+//!   the listed markets at tiers up to `max_tier_index`. An owner who set `manage_all` extends these two to
+//!   positions the session did not open; both need a proof, so the key can use it only if it was also given the
+//!   opening. A settlement pays only into the owner's associated token account for the market's mint.
+//! - ask to close positions this session opened (`request_close_session`). A close request needs no proof, so
+//!   `manage_all` does not extend to it.
+//!
+//! Every instruction that acts on a session, except `disable_session`, names the slot the session was created in, so
+//! a request signed (for example with a durable nonce) before the session was revoked and re-created cannot land
+//! afterwards.
 //!
 //! Every position it opens belongs to the owner (`account.owner == session.owner`), so fills, refunds,
 //! forfeits and settlements behave exactly as for a position the owner opened, and refunds go to the owner.
@@ -21,25 +24,18 @@
 //! those instructions take the owner as a signer, and the session key is never the owner.
 //!
 //! Which session opened a position is recorded in a 40-byte tail after the `ZkAccount` fields (the session PDA,
-//! then its `created_slot`), written only on accounts `request_open_session` creates. The `ZkAccount` layout is
-//! unchanged, so accounts that exist before an upgrade stay readable; they have no tail and count as opened by
-//! no session. A session of a later grant of the same key (another `created_slot`) never matches an earlier tail.
+//! then its `created_slot`), written only on accounts `request_open_session` creates. The client derives the keys
+//! those positions are opened with from the owner's secret and the session PDA, so the owner can open them again.
+//! A session of a later grant of the same key (another `created_slot`) never matches an earlier tail.
 //!
-//! Upgrade note: sessions created by an older build have no `manage_all` or `created_slot` fields. Those with up to
-//! 3 markets still load under this build, with `manage_all` off and `created_slot` 0, and can be used and revoked
-//! (naming slot 0). A session with 4 markets does not load, and its float and rent could not be recovered, so any
-//! cluster holding old-layout sessions must revoke the 4-market ones before upgrading. Devnet runs main, which has
-//! no session code, so none exist there today.
+//! Ending a session: `disable_session` (owner only) stops the key at once and moves nothing. `revoke_session` (owner
+//! or session key, not in the creation slot, which is what makes `created_slot` unique per grant) returns the float
+//! and rent to the owner and closes the session; signed by the session key it pays only the owner's associated
+//! account. Both read only the leading fields (`SessionHead`), so a later layout that keeps them can still be ended.
 //!
-//! `revoke_session` refuses the slot the session was created in, so a leaked key can act for that one slot before
-//! the owner can revoke it; the rule is what makes `created_slot` unique per grant.
-//!
-//! `revoke_session` (owner or session key) returns whatever is left of the float and all rent to the owner.
-//! An expired session can do nothing but be revoked. A leaked session key can spend the float on positions
-//! that then lose or are forfeited, and can ask to close or refresh the positions it may manage. A position
-//! asked to close can no longer be refreshed, and if the owner does not settle it in time it is swept to the LP,
-//! so the exposure of a `manage_all` session is the owner's positions inside its listed markets and tier cap,
-//! not only the float. Without `manage_all` it is the positions the session itself opened.
+//! An expired or disabled session can do nothing but be revoked. A leaked session key can spend the whole float
+//! on positions only it can open, so the owner cannot settle them and they end up with the pool or forfeited, and it
+//! can ask to close the positions its grant opened; one not settled in time is swept to the LP.
 
 use anchor_lang::prelude::*;
 
@@ -53,27 +49,68 @@ pub const SESSION_MAX_MARKETS: usize = 4;
 /// The longest a session may last: about 7 days of 400 ms slots.
 pub const SESSION_MAX_SLOTS: u64 = 1_512_000;
 
+/// The session layout this build writes. A later layout takes the next number and uses `reserved`, or grows after it.
+pub const SESSION_VERSION: u8 = 1;
+
+/// Every field is at a fixed offset (pinned by a test). Revoke and disable read only the leading fields, by position
+/// (`SessionHead`), so those must never move.
 #[account]
 #[derive(InitSpace)]
 pub struct ZkSession {
+    pub version: u8,
+    pub bump: u8,
+    pub float_bump: u8,
     pub owner: Pubkey,
     pub session_key: Pubkey,
     /// The float's mint; only markets of this mint can be opened on.
     pub mint: Pubkey,
-    #[max_len(4)]
-    pub markets: Vec<Pubkey>,
+    /// The slot `create_session` ran in; session instructions must name it (see the module docs).
+    pub created_slot: u64,
+    /// The first slot at which the session no longer works. `disable_session` sets it to 0.
+    pub expiry_slot: u64,
     /// Highest tier index a session open may use.
     pub max_tier_index: u8,
     pub max_opens: u16,
     pub opens: u16,
-    /// The first slot at which the session no longer works.
-    pub expiry_slot: u64,
+    /// The owner opted in to the key refreshing and settling positions it did not open (default false).
+    pub manage_all: bool,
+    /// The most one open may take from the float, open fee included.
+    pub max_per_open: u64,
+    pub market_count: u8,
+    /// The first `market_count` entries are the listed markets; the rest are zero.
+    pub markets: [Pubkey; SESSION_MAX_MARKETS],
+    pub reserved: [u8; 32],
+}
+
+/// Where `expiry_slot` sits in the account data (after the discriminator).
+pub const SESSION_EXPIRY_AT: usize = 115;
+/// The leading bytes of a session that `SessionHead` reads: everything before `expiry_slot`.
+pub const SESSION_HEAD_LEN: usize = SESSION_EXPIRY_AT;
+
+/// The leading fields of a session account, read by position, so that revoke and disable depend on nothing after them.
+pub struct SessionHead {
     pub bump: u8,
     pub float_bump: u8,
-    /// The owner opted in to the key acting on positions it did not open (default false).
-    pub manage_all: bool,
-    /// The slot `create_session` ran in; session instructions must name it (see the module docs).
+    pub owner: Pubkey,
+    pub session_key: Pubkey,
     pub created_slot: u64,
+}
+
+impl SessionHead {
+    /// Reads a session of any version this build knows. The caller checks the account's program owner.
+    pub fn read(data: &[u8]) -> Result<Self> {
+        require!(data.len() >= SESSION_HEAD_LEN, anchor_lang::error::ErrorCode::AccountDidNotDeserialize);
+        require!(&data[..8] == ZkSession::DISCRIMINATOR, anchor_lang::error::ErrorCode::AccountDiscriminatorMismatch);
+        require!((1..=SESSION_VERSION).contains(&data[8]), ZkError::SessionUnknownVersion);
+        let key = |at: usize| Pubkey::new_from_array(data[at..at + 32].try_into().unwrap());
+        Ok(Self {
+            bump: data[9],
+            float_bump: data[10],
+            owner: key(11),
+            session_key: key(43),
+            created_slot: u64::from_le_bytes(data[107..115].try_into().unwrap()),
+        })
+    }
 }
 
 /// Where the opener tail starts: right after the discriminator and the `ZkAccount` fields.
@@ -111,6 +148,7 @@ pub fn check_session_terms(
     max_opens: u16,
     expiry_slot: u64,
     float: u64,
+    max_per_open: u64,
     now_slot: u64,
 ) -> Result<()> {
     require!(*session_key != *owner && *session_key != Pubkey::default(), ZkError::SessionBadKey);
@@ -119,7 +157,7 @@ pub fn check_session_terms(
         require!(*m != Pubkey::default(), ZkError::SessionBadTerms);
         require!(!markets[..i].contains(m), ZkError::SessionBadTerms);
     }
-    require!(max_opens > 0 && float > 0, ZkError::SessionBadTerms);
+    require!(max_opens > 0 && float > 0 && max_per_open > 0, ZkError::SessionBadTerms);
     require!(
         expiry_slot > now_slot && expiry_slot - now_slot <= SESSION_MAX_SLOTS,
         ZkError::SessionBadExpiry
@@ -128,6 +166,11 @@ pub fn check_session_terms(
 }
 
 impl ZkSession {
+    /// The markets this session may act on.
+    pub fn listed(&self) -> &[Pubkey] {
+        &self.markets[..(self.market_count as usize).min(SESSION_MAX_MARKETS)]
+    }
+
     pub fn check_live(&self, slot: u64) -> Result<()> {
         require!(slot < self.expiry_slot, ZkError::SessionExpired);
         Ok(())
@@ -139,20 +182,30 @@ impl ZkSession {
         Ok(())
     }
 
+    /// Whether this grant of the session (the PDA `me`) opened the position with this opener tail.
+    pub fn check_opener(&self, me: &Pubkey, opener: Option<Opener>) -> Result<()> {
+        require!(opener == Some((*me, self.created_slot)), ZkError::SessionNotOpener);
+        Ok(())
+    }
+
     /// Checks that this session (the PDA `me`) may act on `a`: the position is inside the listed markets and
-    /// the tier cap, and the session opened it unless the owner allowed `manage_all`.
+    /// the tier cap, and the session opened it unless the owner allowed `manage_all`. Asking to close needs
+    /// `check_opener` as well.
     pub fn check_manage(&self, me: &Pubkey, a: &crate::ZkAccount, opener: Option<Opener>) -> Result<()> {
-        require!(self.markets.contains(&a.market), ZkError::SessionMarketNotListed);
+        require!(self.listed().contains(&a.market), ZkError::SessionMarketNotListed);
         require!(a.tier_index <= self.max_tier_index, ZkError::SessionTierTooHigh);
-        require!(self.manage_all || opener == Some((*me, self.created_slot)), ZkError::SessionNotOpener);
+        if !self.manage_all {
+            self.check_opener(me, opener)?;
+        }
         Ok(())
     }
 
     /// Checks one open against the terms and counts it.
-    pub fn take_open(&mut self, market: &Pubkey, tier_index: u8, slot: u64) -> Result<()> {
+    pub fn take_open(&mut self, market: &Pubkey, tier_index: u8, amount: u64, slot: u64) -> Result<()> {
         self.check_live(slot)?;
-        require!(self.markets.contains(market), ZkError::SessionMarketNotListed);
+        require!(self.listed().contains(market), ZkError::SessionMarketNotListed);
         require!(tier_index <= self.max_tier_index, ZkError::SessionTierTooHigh);
+        require!(amount <= self.max_per_open, ZkError::SessionAmountTooHigh);
         require!(self.opens < self.max_opens, ZkError::SessionOpensUsed);
         self.opens += 1;
         Ok(())
@@ -188,12 +241,22 @@ mod tests {
         anchor_lang::error::ERROR_CODE_OFFSET + e as u32
     }
 
+    fn layout_sample() -> Vec<u8> {
+        let mut data = Vec::new();
+        session().try_serialize(&mut data).unwrap();
+        data
+    }
+
     fn session() -> ZkSession {
         ZkSession {
+            version: SESSION_VERSION,
             owner: k(1),
             session_key: k(2),
             mint: k(3),
-            markets: vec![k(10), k(11)],
+            max_per_open: 500,
+            market_count: 2,
+            markets: [k(10), k(11), Pubkey::default(), Pubkey::default()],
+            reserved: [0; 32],
             max_tier_index: 1,
             max_opens: 2,
             opens: 0,
@@ -214,46 +277,75 @@ mod tests {
         assert_eq!(OPENER_TAIL_AT + OPENER_TAIL_LEN, 491);
     }
 
+    /// Offsets are part of the deployed format: revoke and disable read the fields up to `expiry_slot` by position.
+    #[test]
+    fn zk_session_layout_is_pinned() {
+        assert_eq!(ZkSession::INIT_SPACE, 290);
+        assert_eq!((SESSION_VERSION, SESSION_EXPIRY_AT, SESSION_HEAD_LEN), (1, 115, 115));
+        let head = SessionHead::read(&layout_sample()[..SESSION_HEAD_LEN]).unwrap();
+        assert_eq!((head.bump, head.float_bump, head.owner, head.session_key, head.created_slot), (255, 254, k(1), k(2), 7));
+        let data = layout_sample();
+        assert_eq!(data.len(), 298);
+        assert_eq!(&data[..8], ZkSession::DISCRIMINATOR);
+        assert_eq!((data[8], data[9], data[10]), (1, 255, 254), "version, bump, float_bump");
+        assert_eq!(data[11..43], [1; 32], "owner");
+        assert_eq!(data[43..75], [2; 32], "session_key");
+        assert_eq!(data[75..107], [3; 32], "mint");
+        assert_eq!(data[107..115], 7u64.to_le_bytes(), "created_slot");
+        assert_eq!(data[115..123], 100u64.to_le_bytes(), "expiry_slot");
+        assert_eq!(data[123], 1, "max_tier_index");
+        assert_eq!(data[124..128], [2, 0, 0, 0], "max_opens, opens");
+        assert_eq!(data[128], 0, "manage_all");
+        assert_eq!(data[129..137], 500u64.to_le_bytes(), "max_per_open");
+        assert_eq!(data[137], 2, "market_count");
+        assert_eq!(data[138..170], [10; 32]);
+        assert_eq!(data[170..202], [11; 32]);
+        assert_eq!(data[202..266], [0; 64]);
+        assert_eq!(data[266..298], [0; 32], "reserved");
+    }
+
     #[test]
     fn terms_accept_a_normal_session() {
-        check_session_terms(&k(1), &k(2), &[k(10)], 1, 101, 1, 100).unwrap();
-        check_session_terms(&k(1), &k(2), &[k(10), k(11), k(12), k(13)], 5, 100 + SESSION_MAX_SLOTS, 7, 100).unwrap();
+        check_session_terms(&k(1), &k(2), &[k(10)], 1, 101, 1, 1, 100).unwrap();
+        check_session_terms(&k(1), &k(2), &[k(10), k(11), k(12), k(13)], 5, 100 + SESSION_MAX_SLOTS, 7, 1, 100).unwrap();
     }
 
     #[test]
     fn terms_refuse_bad_keys() {
-        assert_eq!(code(check_session_terms(&k(1), &k(1), &[k(10)], 1, 101, 1, 100)), err(ZkError::SessionBadKey));
-        assert_eq!(code(check_session_terms(&k(1), &Pubkey::default(), &[k(10)], 1, 101, 1, 100)), err(ZkError::SessionBadKey));
+        assert_eq!(code(check_session_terms(&k(1), &k(1), &[k(10)], 1, 101, 1, 1, 100)), err(ZkError::SessionBadKey));
+        assert_eq!(code(check_session_terms(&k(1), &Pubkey::default(), &[k(10)], 1, 101, 1, 1, 100)), err(ZkError::SessionBadKey));
     }
 
     #[test]
     fn terms_refuse_bad_markets_and_caps() {
         let bad = err(ZkError::SessionBadTerms);
-        assert_eq!(code(check_session_terms(&k(1), &k(2), &[], 1, 101, 1, 100)), bad);
-        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10), k(11), k(12), k(13), k(14)], 1, 101, 1, 100)), bad);
-        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10), k(10)], 1, 101, 1, 100)), bad);
-        assert_eq!(code(check_session_terms(&k(1), &k(2), &[Pubkey::default()], 1, 101, 1, 100)), bad);
-        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10)], 0, 101, 1, 100)), bad);
-        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10)], 1, 101, 0, 100)), bad);
+        assert_eq!(code(check_session_terms(&k(1), &k(2), &[], 1, 101, 1, 1, 100)), bad);
+        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10), k(11), k(12), k(13), k(14)], 1, 101, 1, 1, 100)), bad);
+        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10), k(10)], 1, 101, 1, 1, 100)), bad);
+        assert_eq!(code(check_session_terms(&k(1), &k(2), &[Pubkey::default()], 1, 101, 1, 1, 100)), bad);
+        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10)], 0, 101, 1, 1, 100)), bad);
+        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10)], 1, 101, 0, 1, 100)), bad);
+        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10)], 1, 101, 1, 0, 100)), bad);
     }
 
     #[test]
     fn terms_refuse_bad_expiry() {
         let bad = err(ZkError::SessionBadExpiry);
-        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10)], 1, 100, 1, 100)), bad);
-        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10)], 1, 99, 1, 100)), bad);
-        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10)], 1, 101 + SESSION_MAX_SLOTS, 1, 100)), bad);
+        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10)], 1, 100, 1, 1, 100)), bad);
+        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10)], 1, 99, 1, 1, 100)), bad);
+        assert_eq!(code(check_session_terms(&k(1), &k(2), &[k(10)], 1, 101 + SESSION_MAX_SLOTS, 1, 1, 100)), bad);
     }
 
     #[test]
     fn opens_respect_every_cap() {
         let mut s = session();
-        assert_eq!(code(s.take_open(&k(12), 0, 5)), err(ZkError::SessionMarketNotListed));
-        assert_eq!(code(s.take_open(&k(10), 2, 5)), err(ZkError::SessionTierTooHigh));
+        assert_eq!(code(s.take_open(&k(12), 0, 500, 5)), err(ZkError::SessionMarketNotListed));
+        assert_eq!(code(s.take_open(&k(10), 2, 500, 5)), err(ZkError::SessionTierTooHigh));
+        assert_eq!(code(s.take_open(&k(10), 1, 501, 5)), err(ZkError::SessionAmountTooHigh));
         assert_eq!(s.opens, 0);
-        s.take_open(&k(10), 1, 5).unwrap();
-        s.take_open(&k(11), 0, 5).unwrap();
-        assert_eq!(code(s.take_open(&k(10), 0, 5)), err(ZkError::SessionOpensUsed));
+        s.take_open(&k(10), 1, 500, 5).unwrap();
+        s.take_open(&k(11), 0, 500, 5).unwrap();
+        assert_eq!(code(s.take_open(&k(10), 0, 500, 5)), err(ZkError::SessionOpensUsed));
         assert_eq!(s.opens, 2);
     }
 
@@ -262,7 +354,7 @@ mod tests {
         let mut s = session();
         s.check_live(99).unwrap();
         assert_eq!(code(s.check_live(100)), err(ZkError::SessionExpired));
-        assert_eq!(code(s.take_open(&k(10), 0, 100)), err(ZkError::SessionExpired));
+        assert_eq!(code(s.take_open(&k(10), 0, 500, 100)), err(ZkError::SessionExpired));
         assert_eq!(s.opens, 0);
     }
 

@@ -203,7 +203,7 @@ const NOT_MARKET_AUTHORITY: &[&str] = &[
     "refund_outdated", "rekey_keyring", "remove_keyring_envelope", "repay_insurance", "request_close", "request_open", "set_keyring_secrets", "set_refresher",
     "settle", "sweep_unclaimed", "withdraw_claim",
     // Sessions: the position's owner or their session key.
-    "create_session", "refresh_session", "request_close_session", "request_open_session", "revoke_session", "settle_session",
+    "create_session", "disable_session", "refresh_session", "request_close_session", "request_open_session", "revoke_session", "settle_session",
 ];
 
 #[tokio::test]

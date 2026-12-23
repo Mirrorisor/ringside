@@ -634,6 +634,7 @@ async fn grant_session(env: &mut Env) -> Sess {
             markets: vec![env.market],
             max_tier_index: TIER,
             max_opens: 2,
+            max_per_open: 100_000 * USDC,
             expiry_slot,
             float: 2_500 * USDC,
             manage_all: false,
