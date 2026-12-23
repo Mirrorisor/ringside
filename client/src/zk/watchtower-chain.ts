@@ -28,6 +28,8 @@ export interface WatchedMarket extends WatchMarket {
   id: number;
   /** The market's mark authority: the watchtower refuses to run with this key (section 10). */
   authority?: PublicKey;
+  /** The price source ("authority", "pyth", "perps"): it decides the refresh's compute limit. */
+  priceKind?: string;
 }
 
 export interface WatchedState extends ChainState {
@@ -75,7 +77,7 @@ export function usableMark(v: ZkMarketView, slot: number, now: number): bigint |
 export function watchedMarket(address: PublicKey, raw: any, view: ZkMarketView, slot: number, now: number, priceAccounts?: PublicKey[]): WatchedMarket {
   return {
     address, id: view.id, mark: usableMark(view, slot, now), ratePerHour: b(raw.ratePerHour), maxRatePerHour: b(raw.maxRatePerHour),
-    fundingIndex: b(raw.fundingIndex), lastFundingTs: n(raw.lastFundingTs), priceAccounts, authority: view.authority,
+    fundingIndex: b(raw.fundingIndex), lastFundingTs: n(raw.lastFundingTs), priceAccounts, authority: view.authority, priceKind: view.priceSource?.kind,
   };
 }
 
@@ -166,7 +168,7 @@ export async function refreshInstructions(program: ZkProgram, refresher: PublicK
   if (!s.account.address.equals(a.account)) throw new Error("read is for another account");
   return refreshDelegatedIx(program, {
     marketId: s.market.id, owner: s.account.owner, accountId: s.account.accountId, refresher,
-    lo: a.lo, hi: a.hi, iProof: a.iProof, proof: a.proof, remaining: a.remaining,
+    lo: a.lo, hi: a.hi, iProof: a.iProof, proof: a.proof, remaining: a.remaining, priceKind: s.market.priceKind,
   });
 }
 

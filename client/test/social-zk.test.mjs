@@ -1506,3 +1506,13 @@ test("social-zk: reveal and thesis accept the new opening and refuse the old for
     assert.equal((await reveal()).status, 200);
   } finally { s.close(); }
 });
+
+test("the feed says whether it is complete, so the page never treats a cut-off list as the whole one", async () => {
+  const s = await setup();
+  try {
+    const u = await s.publicUser();
+    assert.equal((await s.call("GET", "/zk/public?market=SOL")).json.complete, true);
+    for (let i = 0; i < 50; i++) s.store.addZkThesis({ wallet: u.wallet, coin: "SOL", text: `t${i}`, target: null, invalidation: null, account: null, createdAt: s.t, commitment: null, sealedAccount: null, sealedCommitment: null, sealedHash: null });
+    assert.equal((await s.call("GET", "/zk/public?market=SOL")).json.complete, false);
+  } finally { s.close(); }
+});

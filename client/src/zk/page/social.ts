@@ -17,7 +17,12 @@ export interface FeedThesis {
 }
 /** What `proveThesis` sends: the seal's side and nonce, and the position's opening (checked against the chain and dropped by the server). */
 export interface ThesisProof { id: number; side: 0 | 1; nonce: string; posSecret: bigint; N: bigint; salt: bigint }
-export interface Feed { positions: FeedPosition[]; theses: FeedThesis[] }
+export interface Feed {
+  positions: FeedPosition[];
+  theses: FeedThesis[];
+  /** True when neither list reached the server's limit, so what is not listed does not exist. */
+  complete?: boolean;
+}
 
 export class SocialError extends Error {
   constructor(public status: number, public code: string, message: string) { super(message); }
@@ -143,7 +148,8 @@ export function createSocialApi(o: SocialApiOptions) {
     /** Stores a box already sealed on this device for `viewer` (src/zk/share.ts). */
     async share(account: string, viewer: string, box: Uint8Array): Promise<void> { await call("POST", "/zk/share", { account, viewer, box: b64(box) }); },
     async unshare(account: string): Promise<boolean> { return ((await call("POST", "/zk/unshare", { account })) as { removed: boolean }).removed; },
-    async shares(): Promise<{ received: ReceivedShareBox[]; given: GivenShare[] }> {
+    /** `givenComplete` is false when the list of who this wallet shares with was missing or had a row that could not be read. */
+    async shares(): Promise<{ received: ReceivedShareBox[]; given: GivenShare[]; givenComplete: boolean }> {
       const r = (await call("GET", "/zk/shares")) as { received?: unknown[]; given?: unknown[] };
       const received = (r?.received ?? []).flatMap((x) => {
         const o = x as Record<string, unknown>;
@@ -155,7 +161,7 @@ export function createSocialApi(o: SocialApiOptions) {
         const o = x as Record<string, unknown>;
         return typeof o.account === "string" && typeof o.viewer === "string" ? [{ account: o.account, viewer: o.viewer, sharedAt: Number(o.sharedAt) || 0 }] : [];
       });
-      return { received, given };
+      return { received, given, givenComplete: Array.isArray(r?.given) && given.length === r.given.length };
     },
   };
 }
