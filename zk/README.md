@@ -21,6 +21,8 @@ your entry, or see your size while the trade is live.
 | Side, size, leverage while open | owner only, plus the one wallet the owner chose to share it with, if any (off chain; see `client/src/zk/share.ts`) |
 | A refresh delegate's wallet (`ZkRefresher` entry), if the owner set one | everyone |
 | Side, size, leverage while open, if the owner hands the opening to a refresh delegate | owner and that delegate |
+| That a wallet has a keyring, and how many ways in of each kind (passkey, recovery code, wallet signature); a passkey envelope shows only a hash of its credential id | everyone |
+| Side, size, leverage while open, for anyone who gets one way in: a synced passkey, the recovery code, or the wallet's signature over the site's sign-in text. Moving funds still needs the owner wallet | owner and that person |
 
 Not post-quantum: Groth16 rests on elliptic-curve pairings.
 
@@ -290,6 +292,20 @@ envelope. `version` counts changes. It starts at the creating slot times 2^20, n
 starts past any version an old tab read. Every call except `init_keyring` (put, remove, set, rekey and close) takes the
 `version` the client read and fails with `KeyringStale` otherwise, so a tab working from an old copy cannot overwrite
 newer state.
+
+The wallet-signature envelope is optional. Its key comes from the wallet's signature over a fixed Sign In With Solana
+text that names the site's host, the wallet, the program and the cluster, with no nonce or time
+(`client/src/zk/siws.ts`), so the same signature opens it at every unlock. Adding it needs two identical signatures that
+verify for the owner, so a wallet that signs differently each time is refused; unlocking needs one. It is the weaker
+way in: a wallet that checks SIWS domains (Phantom does) won't sign the text for another site, but on one that doesn't,
+a look-alike site can ask for the same signature. Moving the site to another host also stops it opening (the passkey and
+the recovery code still do). The page marks it as weaker and offers to remove it once a passkey works, which makes the
+wallet passkey-only.
+
+Replacing the recovery code or removing a way in does not lock out anyone who already has the old one: every envelope
+wraps the same keyring key, and old envelopes stay in chain history. They can still read the wallet's positions,
+including ones opened later. The page has no flow that replaces the keys, so a user who thinks they leaked should close
+their open positions and set up new keys with a new wallet.
 
 ## v1 simplifications (to revisit in Plan 3)
 

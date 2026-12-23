@@ -1,6 +1,7 @@
 import { defineConfig, loadEnv, type Plugin } from "vite";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { addSri } from "./src/zk/page/sri";
 import { provingHashes } from "./scripts/zk-proving-hashes.mjs";
 import { provingProblems } from "./scripts/zk-proving-check.mjs";
 import { idlProblem } from "./src/zk/proofid";
@@ -42,6 +43,9 @@ const pilotEntry = (): Plugin => ({
   configResolved(c) { outDir = resolve(c.root, c.build.outDir); },
   closeBundle() {
     if (!pilotOn() && outDir) rmSync(resolve(outDir, "zk"), { recursive: true, force: true });
+    // Page hardening (passkey plan): the pilot page's own scripts and styles carry subresource integrity; another origin's script fails the build.
+    const page = resolve(outDir, "private.html");
+    if (pilotOn() && outDir && existsSync(page)) writeFileSync(page, addSri(readFileSync(page, "utf8"), (u) => readFileSync(resolve(outDir, u.replace(/^\.?\//, "")))));
   },
   // A pilot page without its proving files can never prove, and tells each user to reload: fail the build. CI builds the entry without keys.
   // Nor one whose files are not those of zk/spec/vkeys: the program would refuse every proof. VITE_ZK_ALLOW_NO_PROVING excuses neither a wrong file.
