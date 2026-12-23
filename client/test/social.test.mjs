@@ -450,7 +450,9 @@ test("L4: stream caps (global and per IP) and close at token expiry", async () =
     assert.equal((await third.json()).error.code, "too_many_streams");
   } finally { for (const c of ctrls) c.abort(); s.close(); }
 
-  const s2 = await setup({ server: { sessionTtlSeconds: 1 } });
+  // Expiry is checked in whole seconds (exp = floor(iat) + ttl), so a 1 s token minted late in a second is already expired a
+  // moment later. 2 s leaves at least a full second to open the stream.
+  const s2 = await setup({ server: { sessionTtlSeconds: 2 } });
   try {
     const u = await s2.login();
     const r = await fetch(`http://127.0.0.1:${s2.server.address().port}/notifications/stream`, { headers: { authorization: `Bearer ${u.token}` } });

@@ -83,7 +83,7 @@ export function mountSocial(root: HTMLElement, tabs: HTMLElement, env: Env, onTa
     return h("div", { class: "row" },
       h("div", null,
         h("div", null, walletLink(t.wallet), " ", h("b", { class: buy ? "up" : "down" }, buy ? "bought" : "sold"), " ", mintLink(t.mint)),
-        h("div", { class: "muted" }, `${fmt(t.tokenAmount, 0)} tokens for ${fmt(t.quoteAmount, 3)} ${t.quote} · ${ago(t.timestamp)}`)));
+        h("div", { class: "muted" }, `${fmt(t.tokenAmount, 0)} tokens ${t.quoteAmount < 0 ? `claimed, ${fmt(-t.quoteAmount, 3)} ${t.quote} refunded` : `for ${fmt(t.quoteAmount, 3)} ${t.quote}`} · ${ago(t.timestamp)}`)));
   }
   async function feedView(box: HTMLElement, live: () => boolean) {
     box.append(heading("Feed"));

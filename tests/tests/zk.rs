@@ -93,6 +93,93 @@ async fn set_params_bumps_version_and_validates() {
     assert_eq!(env.market().await.params_version, 2);
 }
 
+// OC-04: set_mark is bounded by constants (1% per slot since the last mark, at most 20% per update).
+#[tokio::test]
+async fn oc04_set_mark_first_mark_is_free_then_moves_are_bounded_by_slots_and_a_cap() {
+    let mut env = setup().await;
+    env.init_market().await;
+    assert_eq!(env.market().await.mark_q64, 0);
+    // the first mark: anything in range
+    env.try_set_mark(TEST_MARK_Q64 * 1000).await.unwrap();
+    env.try_set_mark(TEST_MARK_Q64).await.expect_err("-99.9% in one go is refused");
+    env.force_mark(TEST_MARK_Q64).await;
+    let m0 = env.market().await;
+    assert_eq!(m0.mark_q64, TEST_MARK_Q64);
+    let bad = |e| assert_eq!(custom_err(e), code(ZkError::MarkMoveTooLarge));
+    // 5% after about one slot: refused, in both directions; 1% passes
+    env.warp(1).await;
+    bad(env.try_set_mark(TEST_MARK_Q64 / 100 * 105).await.unwrap_err());
+    bad(env.try_set_mark(TEST_MARK_Q64 / 100 * 95).await.unwrap_err());
+    assert_eq!(env.market().await.mark_q64, TEST_MARK_Q64, "a refused mark leaves the market untouched");
+    env.try_set_mark(TEST_MARK_Q64 / 100 * 101).await.unwrap();
+    // after 25 slots a 20% move (up or down, from the stored mark) passes and 21% does not
+    let base = env.market().await.mark_q64;
+    env.warp(25).await;
+    bad(env.try_set_mark(base * 121 / 100).await.unwrap_err());
+    bad(env.try_set_mark(base * 79 / 100).await.unwrap_err());
+    env.try_set_mark(base * 120 / 100).await.unwrap();
+    let base = env.market().await.mark_q64;
+    env.warp(25).await;
+    bad(env.try_set_mark(base * 79 / 100).await.unwrap_err());
+    env.try_set_mark((base * 80).div_ceil(100)).await.unwrap();
+    // the range check still applies
+    env.warp(25).await;
+    let e = env.try_set_mark(0).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::BadMark));
+}
+
+// OC-04: every set_mark stamps the slot, so a second change in the same slot (one transaction, many instructions) must be refused.
+#[tokio::test]
+async fn oc04_two_set_marks_in_one_transaction_cannot_chain_moves() {
+    let mut env = setup().await;
+    env.init_market().await;
+    env.try_set_mark(TEST_MARK_Q64).await.unwrap();
+    env.warp(30).await;
+    let a = env.authority.insecure_clone();
+    let one = |env: &Env, m: u128| env.authority_ix(a.pubkey(), zk::instruction::SetMark { mark_q64: m }.data());
+    // +1% then +1% again, in one transaction, in one slot: the first is fine alone, the second is a change in the same slot
+    let m1 = TEST_MARK_Q64 / 100 * 101;
+    let m2 = m1 / 100 * 101;
+    let (i1, i2) = (one(&env, m1), one(&env, m2));
+    let e = env.send(&[i1, i2], &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::MarkMoveTooLarge));
+    assert_eq!(env.market().await.mark_q64, TEST_MARK_Q64, "the whole transaction rolled back");
+    // 35 chained +1% moves are refused the same way
+    let ixs: Vec<_> = (1..=35u32).map(|k| one(&env, TEST_MARK_Q64 + TEST_MARK_Q64 / 100 * k as u128)).collect();
+    let e = env.send(&ixs, &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::MarkMoveTooLarge));
+    // an unchanged value in the same slot is accepted (it only refreshes the slot), a change is not
+    let (i1, i2) = (one(&env, m1), one(&env, m1));
+    env.send(&[i1, i2], &[&a]).await.unwrap();
+    let (i3, i4) = (one(&env, m1), one(&env, m1 + 1));
+    let e = env.send(&[i3, i4], &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::MarkMoveTooLarge));
+}
+
+// ZKP-01: new PerpsMarket-priced markets stay refused on every build; lifting it needs the preconditions in validate_params.
+#[tokio::test]
+async fn zkp01_init_market_refuses_a_perps_market_price_source() {
+    let mut env = setup().await;
+    let mut p = test_params();
+    p.price_source = zk::PriceSource::PerpsMarket(Pubkey::new_unique());
+    p.max_mark_age_slots = 750;
+    let a = env.authority.insecure_clone();
+    let ix = env.init_ix_with(TEST_MARKET_ID, p, a.pubkey(), a.pubkey());
+    let e = env.send(&[ix], &[&a]).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PriceSourceDisabled));
+}
+
+#[tokio::test]
+async fn zkp01_set_params_refuses_a_perps_market_price_source() {
+    let mut env = setup().await;
+    env.init_market().await;
+    let mut p = test_params();
+    p.price_source = zk::PriceSource::PerpsMarket(Pubkey::new_unique());
+    p.max_mark_age_slots = 750;
+    let e = set_params(&mut env, p).await.unwrap_err();
+    assert_eq!(custom_err(e), code(ZkError::PriceSourceDisabled));
+}
+
 #[tokio::test]
 async fn verify_accepts_open_long_ok_and_rejects_it_with_one_public_input_changed() {
     let mut env = setup().await;
@@ -113,7 +200,7 @@ async fn verify_accepts_open_long_ok_and_rejects_it_with_one_public_input_change
         }
         // a different circuit's key refuses it too (wrong length), and a tampered proof fails
         let mut bad_proof = proof;
-        bad_proof.c[63] ^= 1;
+        bad_proof.c[47] ^= 1;
         env.warp(1).await;
         let ix = env.check_proof_ix(kind, bad_proof, inputs.clone());
         let e = env.send(&[ix], &[]).await.unwrap_err();
@@ -174,6 +261,7 @@ async fn lp_withdraw_below_reserve_fails() {
 /// Build first: `cargo build-sbf --manifest-path programs/ringside_zk_perps/Cargo.toml --features test-hooks --sbf-out-dir /tmp/zk-sbf-test`
 /// (or set `ZK_SBF_DIR`). Skipped when the .so is missing.
 #[tokio::test]
+#[ignore = "solana-program-test 2.3 has no BLS12-381 syscalls; scripts/check-zk-compute.sh measures compute on a 4.3.0 validator"]
 async fn verify_cu_on_sbf() {
     let dir = std::env::var("ZK_SBF_DIR").unwrap_or_else(|_| "/tmp/zk-sbf-test".into());
     if !std::path::Path::new(&dir).join("ringside_zk_perps.so").exists() {
@@ -435,23 +523,31 @@ async fn open_proof_cannot_be_replayed_onto_another_account_or_twice() {
 }
 
 #[tokio::test]
-async fn fill_refund_goes_only_to_the_owners_token_account() {
+async fn a_filler_cannot_route_a_refund_to_the_claim_account() {
     let mut env = setup().await;
     env.ready().await;
     let f = open_fixture("open_long_ok");
     env.request(1, &f, TIER).await.unwrap();
     env.warp(10).await;
     env.set_mark(TEST_MARK_Q64 / 100 * 102).await;
-    // a keeper redirecting the refund to their own token account is refused by the authority constraint
+    // M4: a filler naming any account other than the owner's (here a token account of someone else, then nothing at all) used to
+    // send the refund to the owner's claim account. It is refused; the claim account is only for an unusable associated token account.
     let thief = Pubkey::new_unique();
     env.ctx.set_account(&thief, &packed_token(Pubkey::new_unique(), 0).into());
-    let mut ix = env.fill_ix(1);
-    ix.accounts[3].pubkey = thief;
-    let e = env.send(&[ix], &[]).await.unwrap_err();
-    assert!(matches!(e.unwrap(), TransactionError::InstructionError(_, InstructionError::Custom(_))));
+    for to in [thief, Pubkey::new_unique()] {
+        let mut ix = env.fill_ix(1);
+        env.redirect_owner_usdc(&mut ix, to);
+        let e = env.send(&[ix], &[]).await.unwrap_err();
+        assert_eq!(custom_err(e), code(ZkError::RefundAccountNotOwners));
+    }
     assert_eq!(env.account(1).await.status, Status::PendingOpen);
+    assert_eq!(env.token_balance(thief).await, 0);
+    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, None, "no claim account was made");
+    // With the owner's account the refund lands there.
     env.fill(1).await.unwrap();
-    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::Done);
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC, "the whole tier, back in the owner's own account");
 }
 
 #[tokio::test]
@@ -465,28 +561,29 @@ async fn keeper_fill_opens_without_the_owners_token_account() {
     env.warp(10).await;
     env.set_mark(TEST_MARK_Q64).await;
     let mut ix = env.fill_ix(1);
-    ix.accounts[3].pubkey = Pubkey::new_unique(); // nothing there
+    env.redirect_owner_usdc(&mut ix, Pubkey::new_unique()); // nothing there
     env.send(&[ix], &[]).await.unwrap();
     let a = env.account(1).await;
     assert_eq!((a.status, a.entry_q64), (Status::Open, TEST_MARK_Q64));
 }
 
 #[tokio::test]
-async fn fill_refund_needs_the_owners_token_account() {
-    // A refund still goes only to a token account of the owner: with none there the refund waits.
+async fn fill_refund_without_the_owners_token_account_goes_to_the_claim_account() {
+    // ZKP-04: this used to wait (the refund needed the owner's token account). Now it lands in the owner's claim account.
     let mut env = setup().await;
     env.ready().await;
     let f = open_fixture("open_long_ok");
     env.request(1, &f, TIER).await.unwrap();
     env.warp(10).await;
     env.set_mark(TEST_MARK_Q64 / 100 * 102).await;
-    let mut ix = env.fill_ix(1);
-    ix.accounts[3].pubkey = Pubkey::new_unique();
-    let e = env.send(&[ix], &[]).await.unwrap_err();
-    assert_eq!(custom_err(e), anchor_lang::error::ErrorCode::AccountOwnedByWrongProgram as u32);
-    assert_eq!(env.account(1).await.status, Status::PendingOpen);
+    // The owner closed their associated token account (same lamports, no longer a token account).
+    let key = env.owner_usdc;
+    let lamports = env.ctx.banks_client.get_account(key).await.unwrap().unwrap().lamports;
+    env.ctx.set_account(&key, &solana_sdk::account::Account { lamports, owner: solana_sdk::system_program::ID, ..Default::default() }.into());
     env.fill(1).await.unwrap();
-    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC);
+    let a = env.account(1).await;
+    assert_eq!(a.status, Status::Done);
+    assert_eq!(env.claim_balance(&env.owner.pubkey()).await, Some(a.collateral + a.open_fee_paid));
 }
 
 #[tokio::test]
@@ -505,22 +602,22 @@ async fn refund_never_touches_insurance() {
 }
 
 #[tokio::test]
-async fn stale_price_past_the_deadline_refunds_before_it_fill_fails() {
+async fn no_mark_after_the_request_waits_then_refunds_in_full_after_the_window() {
     let mut env = setup().await;
     env.ready().await;
     let f = open_fixture("open_long_ok");
     env.request(1, &f, TIER).await.unwrap();
     let a = env.account(1).await;
-    // deadline = request_slot + fill_delay (10) + 4 * max_mark_age (150)
-    let deadline = a.request_slot + 10 + 4 * 150;
-    env.ctx.warp_to_slot(a.request_slot + 200).unwrap(); // mark is stale (> 150 old), deadline far
+    // OC-07: the fill price is the first mark after the request. None yet: retry until the window ends, then the whole tier comes back.
+    let window_end = a.request_slot + 10 + 300;
+    env.ctx.warp_to_slot(a.request_slot + 200).unwrap();
     let e = env.fill(1).await.unwrap_err();
-    assert_eq!(custom_err(e), code(ZkError::StaleMark));
-    env.ctx.warp_to_slot(deadline - 5).unwrap();
+    assert_eq!(custom_err(e), code(ZkError::PriceNotNewer));
+    env.ctx.warp_to_slot(window_end).unwrap();
     let e = env.fill(1).await.unwrap_err();
-    assert_eq!(custom_err(e), code(ZkError::StaleMark));
+    assert_eq!(custom_err(e), code(ZkError::PriceNotNewer));
     assert_eq!(env.account(1).await.status, Status::PendingOpen);
-    env.ctx.warp_to_slot(deadline + 5).unwrap();
+    env.ctx.warp_to_slot(window_end + 1).unwrap();
     env.fill(1).await.unwrap();
     let m = env.market().await;
     assert_eq!(env.account(1).await.status, Status::Done);
@@ -647,10 +744,10 @@ async fn close_is_two_step_fill_close_records_mark_and_index_and_drops_oi() {
     let e = env.fill_close(1).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::FillTooEarly));
 
-    // a dead price source blocks the fill until a fresh mark is posted
+    // no mark posted after the request: the close waits for one (the close price is the first mark after the request)
     env.warp(160).await;
     let e = env.fill_close(1).await.unwrap_err();
-    assert_eq!(custom_err(e), code(ZkError::StaleMark));
+    assert_eq!(custom_err(e), code(ZkError::PriceNotNewer));
     assert_eq!(env.account(1).await.status, Status::PendingClose);
 
     env.set_mark(TEST_MARK_Q64 * 11_000 / 10_000).await;
@@ -1007,6 +1104,150 @@ async fn late_claim_pays_p_minus_close_fee_minus_penalty() {
 }
 
 #[tokio::test]
+async fn forfeited_pending_close_claims_without_penalty_in_the_settle_window() {
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_win");
+    env.open_for_refresh().await;
+    // The owner asks to close; only afterwards does the range expire and the clock start.
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    env.warp(1).await;
+    env.advance_clock(86_400 + 1).await;
+    env.set_mark(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.observe_until(since + 300, TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.forfeit(1).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.forfeit_penalty_bps), (Status::Forfeited, 0));
+    assert_eq!(a.claim_window_secs, env.market().await.settle_window_secs);
+    env.warp(1).await;
+    env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
+    assert_eq!(env.token_balance(env.owner_usdc).await, 9_000 * USDC + p - 500_000, "close fee only, no penalty");
+    assert_eq!(env.market().await.insurance, 500_000);
+}
+
+/// Honest closer: asked to close while in range and unexpired. The waived forfeit keeps the owner's claim open through the settle window.
+#[tokio::test]
+async fn waived_forfeit_stores_the_longer_window_and_sweep_waits_for_it() {
+    let mut env = setup().await;
+    let (p, proof) = settle_fixture("settle_win");
+    env.open_for_refresh().await;
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    env.warp(1).await;
+    env.advance_clock(86_400 + 1).await;
+    let hi = TEST_MARK_Q64 * 11_000 / 10_000;
+    env.set_mark(hi).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.observe_until(since + 300, hi).await;
+    env.forfeit(1).await.unwrap();
+    let (a, m0) = (env.account(1).await, env.market().await);
+    assert_eq!((a.forfeit_penalty_bps, a.claim_window_secs), (0, m0.settle_window_secs));
+    assert!(m0.settle_window_secs > m0.claim_window_secs);
+    // Past the ordinary claim window but inside the settle window: nobody can sweep, and the owner can still settle.
+    let sl = env.slot().await;
+    env.at(sl + 1, hi).await;
+    env.set_ts(a.closed_ts + m0.claim_window_secs + 1).await;
+    assert_eq!(custom_err(env.sweep(1).await.unwrap_err()), code(ZkError::ClaimWindowOpen));
+    env.warp(1).await;
+    env.set_ts(a.closed_ts + m0.claim_window_secs + 2).await;
+    env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
+    assert_eq!(env.account(1).await.status, Status::Done);
+}
+
+/// The range expired while the owner asked to close: the mark was fresh, so the request itself starts the clock and the exit is late.
+#[tokio::test]
+async fn a_close_requested_after_the_range_expired_pays_the_penalty() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    env.advance_clock(86_400 + 1).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    assert_ne!(env.account(1).await.out_of_range_since, 0, "the request started the clock");
+    env.warp(1).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.observe_until(since + 300, TEST_MARK_Q64).await;
+    env.forfeit(1).await.unwrap();
+    let (a, m) = (env.account(1).await, env.market().await);
+    assert_eq!(a.status, Status::Forfeited);
+    assert_eq!((a.forfeit_penalty_bps, a.claim_window_secs), (m.forfeit_penalty_bps, m.claim_window_secs));
+}
+
+/// Same, but the price was stale at the request (so the request could not read the range): the expiry alone denies the waiver.
+#[tokio::test]
+async fn a_close_requested_after_expiry_on_a_stale_price_still_pays_the_penalty() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    env.warp(200).await; // the mark is now older than max_mark_age_slots
+    env.advance_clock(86_400 + 1).await;
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    assert_eq!(env.account(1).await.out_of_range_since, 0, "nothing could be observed");
+    env.warp(1).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.observe_until(since + 300, TEST_MARK_Q64).await;
+    env.forfeit(1).await.unwrap();
+    let (a, m) = (env.account(1).await, env.market().await);
+    assert_eq!((a.status, a.forfeit_penalty_bps, a.claim_window_secs), (Status::Forfeited, m.forfeit_penalty_bps, m.claim_window_secs));
+}
+
+/// A clock left running but gone stale (nobody observed for longer than the freshness bound) is restarted by the request, exactly as
+/// `mark_out_of_range` would: the close was asked for while the position was out of range, so the exit is late.
+#[tokio::test]
+async fn a_close_requested_over_a_gap_in_observation_is_late_and_pays_the_penalty() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    let lo = env.account(1).await.lo;
+    env.set_mark(lo - 1).await;
+    env.mark_oor(1).await.unwrap();
+    let s0 = env.account(1).await.out_of_range_since;
+    // Observation lapses for longer than max_mark_age_slots; the mark stays out of range.
+    env.at(s0 + 200, lo - 1).await;
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    let a = env.account(1).await;
+    assert!(a.out_of_range_since > s0 && a.out_of_range_since == a.request_slot, "the request restarted the clock");
+    env.warp(1).await;
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.observe_until(since + 300, lo - 1).await;
+    env.forfeit(1).await.unwrap();
+    let (a, m) = (env.account(1).await, env.market().await);
+    assert_eq!((a.status, a.forfeit_penalty_bps, a.claim_window_secs), (Status::Forfeited, m.forfeit_penalty_bps, m.claim_window_secs));
+}
+
+/// The price came back into range unobserved and an honest closer asks to close then: the request resets the stale clock (as an
+/// observation would), so a later exit from range starts a new clock after the request and the closer gets the waiver.
+#[tokio::test]
+async fn a_close_requested_during_an_unobserved_return_to_range_gets_the_waiver() {
+    let mut env = setup().await;
+    env.open_for_refresh().await;
+    let lo = env.account(1).await.lo;
+    env.set_mark(lo - 1).await;
+    env.mark_oor(1).await.unwrap();
+    assert_ne!(env.account(1).await.out_of_range_since, 0);
+    env.warp(20).await;
+    env.set_mark(TEST_MARK_Q64).await; // back in range, unobserved
+    let o = env.owner.insecure_clone();
+    env.request_close(1, &o).await.unwrap();
+    assert_eq!(env.account(1).await.out_of_range_since, 0, "the request saw it in range and reset the clock");
+    env.warp(20).await;
+    env.set_mark(lo - 1).await; // out of range again, after the request
+    env.mark_oor(1).await.unwrap();
+    let since = env.account(1).await.out_of_range_since;
+    env.observe_until(since + 300, lo - 1).await;
+    env.forfeit(1).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.forfeit_penalty_bps), (Status::Forfeited, 0));
+}
+
+#[tokio::test]
 async fn late_claim_penalty_is_bounded_by_the_payout() {
     let mut env = setup().await;
     let (p, proof) = settle_fixture("settle_loss_zero");
@@ -1277,8 +1518,7 @@ async fn i2_price_source_is_immutable_and_the_funding_budget_cannot_be_raised_un
     let mut env = setup().await;
     env.open_for_refresh().await;
     let mut p = test_params();
-    p.price_source = zk::PriceSource::PerpsMarket(Pubkey::new_unique());
-    p.max_mark_age_slots = 750;
+    p.price_source = zk::PriceSource::Pyth([7u8; 32]);
     let e = set_params(&mut env, p).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::PriceSourceImmutable));
     // raising max_rate_per_hour (the proofs budgeted the old Fmax) is refused while a position is open
@@ -1465,20 +1705,20 @@ async fn refresh_i_proof_must_not_be_ahead_of_the_index_and_must_be_the_one_prov
 }
 
 #[tokio::test]
-async fn pending_open_after_the_window_refunds_the_collateral_and_the_fee_goes_to_insurance() {
+async fn pending_open_whose_first_mark_is_after_the_window_refunds_the_full_tier() {
     let mut env = setup().await;
     env.ready().await;
     let f = open_fixture("open_long_ok");
     env.request(1, &f, TIER).await.unwrap();
     let a = env.account(1).await;
     let window_end = a.request_slot + 10 + 300;
-    // one slot past the window, with a fresh in-band price: no longer fillable
+    // The first mark after the request is one slot past the window, so no fill price came in time (OC-07): the whole tier comes back.
     env.at(window_end + 1, TEST_MARK_Q64).await;
     env.fill(1).await.unwrap();
     let (a, m) = (env.account(1).await, env.market().await);
     assert_eq!(a.status, Status::Done);
-    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC - USDC, "collateral back, open fee kept");
-    assert_eq!((m.insurance, m.liable_accounts, m.open_accounts, m.liable_tier_total), (USDC, 0, 0, 0));
+    assert_eq!(env.token_balance(env.owner_usdc).await, 10_000 * USDC, "collateral and open fee back");
+    assert_eq!((m.insurance, m.liable_accounts, m.open_accounts, m.liable_tier_total), (0, 0, 0, 0));
 }
 
 #[tokio::test]

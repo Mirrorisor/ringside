@@ -1,12 +1,16 @@
 // Indexer: Helius webhook ingest, sqlite store, wallet stats, token flags, read API.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { normalizeTransaction as normTx, parseSwap, parseTransaction, parseNormalizedTransaction, needsSignerLookup, inferPumpLaunch, ringsideLaunchParser, RINGSIDE_LAUNCH_PROGRAM } from "../dist/indexer/helius.js";
 import { SqliteStore, WASH_MIN_FUNDING_LAMPORTS } from "../dist/indexer/store.js";
 import { SignerQueue, RpcSignerPort } from "../dist/indexer/signers.js";
 import { DEAD_PRICE_DROP, SERIAL_RUGGER_MIN_LAUNCHES, SERIAL_RUGGER_MIN_DEAD_RATE, DEAD_WINDOW_SECONDS } from "../dist/indexer/creators.js";
-import { walletStats } from "../dist/indexer/stats.js";
+import { walletStats, windowStats } from "../dist/indexer/stats.js";
 import { bundles, holderBalances, insiders, snipers, topHolderConcentration, SNIPER_MAX_SLOTS, BUNDLE_MIN_WALLETS, INSIDER_MIN_FUNDING_LAMPORTS, TOP_HOLDERS } from "../dist/indexer/flags.js";
 import { createIndexerServer, secretMatches, MAX_FEED_LIMIT, LEADERBOARD_MIN_TRADES, LEADERBOARD_MIN_VOLUME_SOL, RateLimiter, clientKey } from "../dist/indexer/server.js";
 
@@ -21,7 +25,7 @@ const SECRET = "test-secret-not-real-0123456789";
 const NOW = 1763990100;
 const close = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-9, `${msg ?? ""} expected ${b}, got ${a}`);
 
-/** Test stand-in for the TODO Ringside decoder: reports the launch. */
+/** Test stand-in for a program decoder: reports the launch. */
 const fakeRingside = {
   programId: RINGSIDE_LAUNCH_PROGRAM,
   parse: (tx) => ({ launches: [{ mint: tx.instructions[0].accounts[1], creator: tx.feePayer, slot: tx.slot, timestamp: tx.timestamp, signature: tx.signature }] }),
@@ -85,9 +89,9 @@ test("rejects malformed transactions and non-trades", () => {
   assert.deepEqual(p.transfers.map((t) => [t.from, t.to, t.lamports]), [[CREATOR, ALICE, 500_000_000]]);
 });
 
-test("Ringside hook: called only for transactions touching the program; stub decodes nothing", () => {
+test("Ringside hook: called only for transactions touching the program; data that is no launch instruction decodes to nothing", () => {
   const launch = fixture("launch")[0];
-  assert.equal(ringsideLaunchParser.parse(launch), null);
+  assert.equal(ringsideLaunchParser.parse(launch), null, "a 12-byte non-Anchor payload is not a launch instruction");
   assert.equal(parseTransaction(launch).launches.length, 0);
   assert.deepEqual(parseTransaction(launch, [fakeRingside]).launches.map((l) => [l.mint, l.creator]), [[MINT, CREATOR]]);
   let calls = 0;
@@ -375,10 +379,6 @@ test("M4/M5: leaderboard over 60k trades / 12k wallets is ranked in SQL from inc
 });
 
 test("M5: aggregates are exact when trades arrive out of order, and rebuild on upgrade", async () => {
-  const { mkdtempSync, rmSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { DatabaseSync } = await import("node:sqlite");
   const dir = mkdtempSync(join(tmpdir(), "idx-"));
   const path = join(dir, "i.db");
   try {
@@ -857,5 +857,690 @@ test("token flags: no serial_rugger below the launch threshold, null stats witho
     assert.deepEqual([fa.flags, fa.creatorStats.launched, fa.creatorStats.serialRugger], [[], 1, false]);
     const fb = (await s.get(`/token/${b}/flags`)).body;
     assert.deepEqual([fb.creatorStats, fb.flags], [null, []]);
+  } finally { s.stop(); }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Ringside launch program decoder (ringsideLaunchParser).
+//
+// The ringside-launch-*.json fixtures are CONSTRUCTED, not recorded: devnet RPC was not reachable
+// when they were made. client/scripts/ringside-launch-fixtures.mjs builds them from
+// target/idl/ringside_launch.json (discriminators, Borsh args, account order) and the program's
+// curve and fee math, with its own encoder. Swap them for recorded devnet transactions when
+// available; the expected numbers below then come from the recorded TradeEvent logs.
+// ---------------------------------------------------------------------------------------------
+import { RINGSIDE_LAUNCH_IX, RINGSIDE_LAUNCH_SOURCE, RINGSIDE_LAUNCH_BATCH_SOURCE, RINGSIDE_TOKEN_DECIMALS, parseRingsideLaunch, decodeRingsideLaunchInstruction, base58Decode } from "../dist/indexer/helius.js";
+
+const rsFixture = (name) => fixture(`ringside-launch-${name}`).txs;
+const RS = {
+  creator: "8ZiWodPxkfS9TmuQkJ6y3bMi7sscJPsMHCgn2m2Ak7Tk",
+  sniper: "4KB3KuUNz4Sjv4ahizdgXuLqstSS674bKpCGTTEdhGuZ",
+  bundler: "98Myr7b983VDAzV7ehd5GTLKt4CmerGrststL8P4jwfZ",
+  whale: "E11S5xPtiWNRNMDSBa6LxxWNMTWB1YbRiQfVM6sDKWtW",
+  mintA: "A4Xkgd7ZGVGow7cWWXKvEGRVEEJvU1MmWzPcqZWaWxTa", // plain create, sniped and sold
+  mintB: "2Dz3eNj3oQ5x43sJvPzqYAVFYCmBTzkuHXpjf2AVm7HW", // create with a dev buy
+  mintC: "8s9UDHin9rtSowCAo4bF8vhtFidsikXNTFzJXoDGCsuP", // last buy, then migrate
+  mintD: "HMyXFXn2yqxErgB5xBeQXveT3q1f5wX1PUQsuTCXT5MX", // bundled launch
+  poolC: "6i8GC5MDTMB66SgrUQ4L8trdGcRxD9qYz8BbPWWYJ1Q1",
+  slot: 431_000_000,
+};
+const tokens = (raw) => raw / 10 ** 6;
+const lamports = (l) => l / 1e9;
+
+test("Ringside decoder: layouts match target/idl/ringside_launch.json and the program's DECIMALS", () => {
+  const idl = JSON.parse(readFileSync(new URL("../../target/idl/ringside_launch.json", import.meta.url), "utf8"));
+  for (const name of ["create_token", "buy", "sell", "migrate", "deposit_open", "deposit_open_limit", "cross_open", "claim_open", "claim_open_dev"]) {
+    const ix = idl.instructions.find((i) => i.name === name);
+    assert.deepEqual([...RINGSIDE_LAUNCH_IX[name].discriminator], ix.discriminator, `${name} discriminator`);
+    assert.deepEqual([...RINGSIDE_LAUNCH_IX[name].accounts], ix.accounts.map((a) => a.name), `${name} accounts`);
+  }
+  const args = (n) => idl.instructions.find((i) => i.name === n).args.map((a) => [a.name, a.type]);
+  assert.deepEqual(args("buy"), [["sol_in", "u64"], ["min_tokens_out", "u64"]]);
+  assert.deepEqual(args("sell"), [["tokens_in", "u64"], ["min_sol_out", "u64"]]);
+  assert.deepEqual(args("migrate"), []);
+  assert.deepEqual(args("deposit_open"), [["lamports", "u64"]]);
+  assert.deepEqual(args("deposit_open_limit"), [["lamports", "u64"], ["limit_step", "u8"]]);
+  for (const n of ["cross_open", "claim_open", "claim_open_dev"]) assert.deepEqual(args(n), [], n);
+  assert.deepEqual(args("create_token"), [["args", { defined: { name: "CreateTokenArgs" } }]]);
+  const cta = idl.types.find((t) => t.name === "CreateTokenArgs").type.fields.map((f) => [f.name, f.type]);
+  assert.deepEqual(cta, [["name", "string"], ["symbol", "string"], ["uri", "string"], ["dev_buy_lamports", "u64"], ["window_slots", "u64"], ["cap_bps", "u16"]]);
+  const lib = readFileSync(new URL("../../programs/ringside_launch/src/lib.rs", import.meta.url), "utf8");
+  assert.equal(Number(/pub const DECIMALS: u8 = (\d+);/.exec(lib)[1]), RINGSIDE_TOKEN_DECIMALS);
+  assert.equal(RINGSIDE_LAUNCH_PROGRAM, "AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH", "tests run with the devnet ids");
+});
+
+test("Ringside decoder: base58 and argument decoding", () => {
+  assert.deepEqual([...base58Decode("1112")], [0, 0, 0, 1]);
+  assert.deepEqual([...base58Decode("")], []);
+  assert.equal(base58Decode("0OIl"), null);
+  assert.equal(base58Decode(42), null);
+  const create = rsFixture("create")[1].instructions[2];
+  const d = decodeRingsideLaunchInstruction(create.data);
+  // A create_token from before the opening batch: the arguments end at dev_buy_lamports, so no window.
+  assert.deepEqual(d, { encoding: "base58", ix: { kind: "create_token", name: "Ringside Test", symbol: "RTEST", uri: "https://example.invalid/rtest.json", devBuyLamports: 20_000_000n, windowSlots: 0n, capBps: 0 } });
+  const buyIx = rsFixture("buy")[1].instructions[0];
+  assert.deepEqual(decodeRingsideLaunchInstruction(buyIx.data).ix, { kind: "buy", solIn: 1_000_000_000n, minTokensOut: 2_475_000_000_000n });
+  // The same bytes as base64 (parsed-events rawData, if Helius sends it that way) decode the same.
+  const b64 = Buffer.from(base58Decode(buyIx.data)).toString("base64");
+  assert.deepEqual(decodeRingsideLaunchInstruction(b64), { encoding: "base64", ix: { kind: "buy", solIn: 1_000_000_000n, minTokensOut: 2_475_000_000_000n } });
+});
+
+test("Ringside create_token: a launch; a dev buy is a locked, exact trade at the arg's SOL", () => {
+  const [plain, dev] = rsFixture("create");
+  const p = parseTransaction(plain);
+  assert.deepEqual(p.launches, [{ mint: RS.mintA, creator: RS.creator, slot: RS.slot, timestamp: 1_797_100_000, signature: plain.signature }]);
+  assert.deepEqual(p.trades, []);
+  assert.equal(p.graduations, undefined, "no graduations key without a graduation");
+
+  const q = parseTransaction(dev);
+  assert.deepEqual(q.launches.map((l) => [l.mint, l.creator, l.slot]), [[RS.mintB, RS.creator, RS.slot + 10]]);
+  assert.equal(q.trades.length, 1);
+  const t = q.trades[0];
+  assert.deepEqual(
+    { ...t, tokenAmount: undefined },
+    { signature: dev.signature, slot: RS.slot + 10, timestamp: 1_797_100_004, wallet: RS.creator, mint: RS.mintB, side: "buy", tokenAmount: undefined, quote: "SOL", quoteAmount: 0.02, source: RINGSIDE_LAUNCH_SOURCE, kind: "dev_buy", exact: true },
+  );
+  close(t.tokenAmount, tokens(40_872_258_560_984));
+  // The creator also paid the launch fee and rent to the same accounts: none of it is in the trade.
+  const paid = dev.nativeTransfers.filter((n) => n.fromUserAccount === RS.creator).reduce((s, n) => s + n.amount, 0);
+  assert.ok(lamports(paid) > 0.02 + 0.02, "transfers include the launch fee and rent");
+});
+
+test("Ringside buy: exact SOL from the buy's own transfers (ATA rent excluded), the sol_in arg is only a ceiling", () => {
+  const [snipe, last] = rsFixture("buy");
+  const [t] = parseTransaction(snipe).trades;
+  assert.deepEqual([t.wallet, t.mint, t.side, t.slot, t.kind, t.exact, t.source], [RS.sniper, RS.mintA, "buy", RS.slot, "buy", true, RINGSIDE_LAUNCH_SOURCE]);
+  close(t.quoteAmount, 0.3);
+  close(t.tokenAmount, tokens(399_850_690_087_829));
+  const [u] = parseTransaction(last).trades;
+  assert.deepEqual([u.wallet, u.mint, u.exact], [RS.whale, RS.mintC, true]);
+  close(u.quoteAmount, lamports(18_013_177), "the last buy is charged only what the remaining tokens cost");
+  close(u.tokenAmount, 2_500_000);
+  assert.ok(u.quoteAmount < 1, "below sol_in (1 SOL)");
+});
+
+test("Ringside buy: called through another program (CPI) and without inner instructions", () => {
+  const snipe = rsFixture("buy")[0];
+  const expectTrade = parseTransaction(snipe).trades[0];
+  // A router wraps the buy: its CPIs follow it in the router's flat inner list, then the router's own.
+  const routed = structuredClone(snipe);
+  const ix = routed.instructions.find((i) => i.programId === RINGSIDE_LAUNCH_PROGRAM);
+  const router = { programId: BOB, accounts: [RS.sniper], data: "3Bxs4h24hBtQy9rw", innerInstructions: [{ ...ix, innerInstructions: undefined }, ...ix.innerInstructions, { programId: "11111111111111111111111111111111", accounts: [RS.sniper, ix.accounts[3]], data: "3Bxs4h24hBtQy9rw" }] };
+  routed.instructions = routed.instructions.map((i) => (i === ix ? router : i));
+  const r = parseTransaction(routed).trades;
+  assert.equal(r.length, 1);
+  close(r[0].quoteAmount, expectTrade.quoteAmount, "the router's later transfer to the curve is not the buy's");
+  close(r[0].tokenAmount, expectTrade.tokenAmount);
+
+  // No inner instructions: the trader's only buy, so the transfer summaries are pinned on it, still exact.
+  const flat = structuredClone(snipe);
+  for (const i of flat.instructions) i.innerInstructions = [];
+  const [f] = parseTransaction(flat).trades;
+  assert.equal(f.exact, true);
+  close(f.quoteAmount, 0.3);
+  close(f.tokenAmount, expectTrade.tokenAmount);
+
+  // Nothing but the instruction: the args, as bounds, flagged inexact.
+  const bare = { ...flat, nativeTransfers: [], tokenTransfers: [], accountData: [] };
+  const [b] = parseTransaction(bare).trades;
+  assert.equal(b.exact, false);
+  close(b.quoteAmount, 0.3, "sol_in");
+  close(b.tokenAmount, tokens(395_852_183_186_950), "min_tokens_out");
+});
+
+test("Ringside sell: tokens from the arg, SOL from the curve's payout (net of fee and insurance, rent refund excluded)", () => {
+  const [part, rest] = rsFixture("sell");
+  const [a] = parseTransaction(part).trades;
+  assert.deepEqual([a.wallet, a.mint, a.side, a.kind, a.exact], [RS.sniper, RS.mintA, "sell", "sell", true]);
+  close(a.tokenAmount, tokens(133_283_563_362_609));
+  close(a.quoteAmount, lamports(130_407_296));
+  const [b] = parseTransaction(rest).trades;
+  assert.equal(b.exact, true);
+  close(b.tokenAmount, tokens(266_567_126_725_220));
+  close(b.quoteAmount, lamports(163_622_706), "the closed token account's rent refund is not sale proceeds");
+  // Without balance changes: min_sol_out, flagged inexact.
+  const [c] = parseTransaction({ ...part, accountData: [] }).trades;
+  assert.deepEqual([c.exact, c.side], [false, "sell"]);
+  close(c.quoteAmount, lamports(129_103_223));
+  // Proceeds below min_sol_out are impossible on chain: the curve attribution is rejected.
+  const off = structuredClone(part);
+  off.accountData.find((x) => x.account === "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj").nativeBalanceChange = -1000;
+  assert.equal(parseTransaction(off).trades[0].exact, false);
+});
+
+// B-M1: lamports reaching the seller from other programs in the same transaction are not proceeds.
+const SYSTEM = "11111111111111111111111111111111";
+const STAKE = "Stake11111111111111111111111111111111111111";
+const EXTRA = 1_000_000_000_000; // 1,000 SOL moved to the seller by something other than the curve
+const withExtraInflow = (tx, source, ix) => {
+  const t = structuredClone(tx);
+  t.accountData.find((x) => x.account === RS.sniper).nativeBalanceChange += EXTRA;
+  const row = t.accountData.find((x) => x.account === source);
+  if (row) row.nativeBalanceChange -= EXTRA;
+  else t.accountData.push({ account: source, nativeBalanceChange: -EXTRA, tokenBalanceChanges: [] });
+  if (ix) t.instructions.push(ix);
+  return t;
+};
+const NONCE = "GkVRwWDXwgbbSJgSbZWhmZqJhnmA9WQ4Y7mWjJ1u9X3q";
+const STAKE_ACC = "8opHzTAnfzRpPEx21XtnrVTX28YQuCpAjcn1PczScKh";
+const le64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
+const b58 = (buf) => { // minimal base58 encoder for the test data
+  const A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  let n = BigInt("0x" + (buf.toString("hex") || "0")), out = "";
+  while (n > 0n) { out = A[Number(n % 58n)] + out; n /= 58n; }
+  for (const x of buf) { if (x === 0) out = "1" + out; else break; }
+  return out;
+};
+const bundledSells = () => {
+  const [part] = rsFixture("sell");
+  const expected = lamports(130_407_296); // the curve's payout to the seller, net of its fee and insurance cuts
+  const nonce = { programId: SYSTEM, accounts: [NONCE, RS.sniper, "SysvarRecentB1ockHashes11111111111111111111", "SysvarRent111111111111111111111111111111111", RS.sniper], data: b58(Buffer.concat([Buffer.from([5, 0, 0, 0]), le64(EXTRA)])), innerInstructions: [] };
+  const stake = { programId: STAKE, accounts: [STAKE_ACC, RS.sniper, "SysvarC1ock11111111111111111111111111111111", "SysvarStakeHistory1111111111111111111111111", RS.sniper], data: b58(Buffer.concat([Buffer.from([4, 0, 0, 0]), le64(EXTRA)])), innerInstructions: [] };
+  return {
+    expected,
+    nonce: withExtraInflow(part, NONCE, nonce),
+    stake: withExtraInflow(part, STAKE_ACC, stake),
+    close: withExtraInflow(part, "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zDtBMwk", null), // Anchor `close = owner`: a direct lamport edit, no instruction
+  };
+};
+for (const kind of ["nonce", "stake", "close"]) {
+  test(`Ringside sell bundled with a ${kind} withdraw/close that pays the seller: proceeds are only the curve payout (B-M1)`, () => {
+    const b = bundledSells();
+    const [t] = parseTransaction(b[kind]).trades;
+    assert.equal(t.side, "sell");
+    assert.ok(t.quoteAmount < 1, `recorded ${t.quoteAmount} SOL`);
+    if (t.exact) close(t.quoteAmount, b.expected, "exact proceeds are the curve payout");
+    else assert.ok(t.quoteAmount <= b.expected + 1e-9, "inexact falls back to a bound");
+  });
+}
+
+test("Ringside sell: proceeds come from the curve's payout; a tampered curve or fee leg is inexact (B-M1)", () => {
+  const [part, rest] = rsFixture("sell");
+  for (const [tx, want] of [[part, 130_407_296], [rest, 163_622_706]]) {
+    const [t] = parseTransaction(tx).trades;
+    assert.equal(t.exact, true);
+    close(t.quoteAmount, lamports(want));
+  }
+  // Curve leg missing from the balance changes: cannot attribute, so inexact (min_sol_out).
+  const noCurve = structuredClone(part);
+  noCurve.accountData = noCurve.accountData.filter((x) => x.account !== "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj");
+  assert.equal(parseTransaction(noCurve).trades[0].exact, false);
+  // A System transfer into the curve in the same transaction muddies its balance change: inexact.
+  const muddy = structuredClone(part);
+  muddy.instructions.push({ programId: SYSTEM, accounts: [BOB, "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj"], data: b58(Buffer.concat([Buffer.from([2, 0, 0, 0]), le64(5)])), innerInstructions: [] });
+  assert.equal(parseTransaction(muddy).trades[0].exact, false);
+});
+
+// Another launch instruction on the same curve can move its lamports too: the curve's balance change is then not one sell's payout.
+const SELL_CURVE = "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj";
+const launchDisc = (name) => createHash("sha256").update(`global:${name}`).digest().subarray(0, 8);
+const addPayout = (tx, wallet, lamportsOut) => {
+  tx.accountData.find((x) => x.account === SELL_CURVE).nativeBalanceChange -= lamportsOut;
+  const row = tx.accountData.find((x) => x.account === wallet);
+  if (row) row.nativeBalanceChange += lamportsOut;
+  else tx.accountData.push({ account: wallet, nativeBalanceChange: lamportsOut, tokenBalanceChanges: [] });
+};
+
+test("Ringside sell: two wallets selling on one curve in one transaction are both inexact", () => {
+  const [part] = rsFixture("sell");
+  const tx = structuredClone(part);
+  const first = tx.instructions.find((i) => i.programId === RINGSIDE_LAUNCH_PROGRAM);
+  const second = structuredClone(first);
+  second.accounts = second.accounts.map((a) => (a === RS.sniper ? BOB : a));
+  tx.instructions.push(second);
+  addPayout(tx, BOB, 130_407_296);
+  const trades = parseTransaction(tx).trades;
+  assert.deepEqual(trades.map((t) => t.wallet).sort(), [RS.sniper, BOB].sort());
+  for (const t of trades) {
+    assert.equal(t.exact, false, t.wallet);
+    close(t.quoteAmount, lamports(129_103_223), "min_sol_out, not both payouts");
+  }
+});
+
+test("Ringside sell beside a creator fee claim on the same curve is inexact", () => {
+  const [part] = rsFixture("sell");
+  const claim = (curve) => ({ programId: RINGSIDE_LAUNCH_PROGRAM, accounts: [BOB, curve], data: b58(launchDisc("claim_creator_fees")), innerInstructions: [] });
+  const tx = structuredClone(part);
+  tx.instructions.push(claim(SELL_CURVE));
+  addPayout(tx, BOB, 40_000_000);
+  const [t] = parseTransaction(tx).trades;
+  assert.equal(t.exact, false);
+  close(t.quoteAmount, lamports(129_103_223), "min_sol_out, not the payout plus the claimed fees");
+  // A claim on another curve leaves the sell's attribution alone.
+  const other = structuredClone(part);
+  other.instructions.push(claim(BOB));
+  const [u] = parseTransaction(other).trades;
+  assert.equal(u.exact, true);
+  close(u.quoteAmount, lamports(130_407_296));
+});
+
+test("Ringside migrate: a graduation with the Raydium pool; no trades", () => {
+  const [m] = rsFixture("migrate");
+  const p = parseTransaction(m);
+  assert.deepEqual(p.graduations, [{ mint: RS.mintC, pool: RS.poolC, slot: 431_009_100, timestamp: 1_797_103_640, signature: m.signature, source: RINGSIDE_LAUNCH_SOURCE }]);
+  assert.deepEqual([p.trades, p.launches], [[], []]);
+});
+
+test("Ringside bundle: one wallet's trades in one transaction merge; other wallets stay separate", () => {
+  const [tx] = rsFixture("bundle");
+  const p = parseTransaction(tx);
+  assert.deepEqual(p.launches.map((l) => [l.mint, l.creator]), [[RS.mintD, RS.creator]]);
+  const byWallet = Object.fromEntries(p.trades.map((t) => [t.wallet, t]));
+  assert.equal(p.trades.length, 2);
+  const c = byWallet[RS.creator];
+  assert.deepEqual([c.side, c.kind, c.exact], ["buy", undefined, true], "dev buy + buy: one row, kind unset");
+  close(c.quoteAmount, 0.07);
+  close(c.tokenAmount, tokens(40_872_258_560_984 + 89_742_355_877_799));
+  const b = byWallet[RS.bundler];
+  assert.deepEqual([b.kind, b.exact, b.slot], ["buy", true, RS.slot + 20]);
+  close(b.quoteAmount, 0.07);
+  close(b.tokenAmount, tokens(102_266_375_226_107));
+});
+
+test("Ringside: failed, unknown, malformed and other-program transactions decode to nothing and never throw", () => {
+  const [failed] = rsFixture("failed");
+  assert.equal(parseTransaction(failed), null);
+  assert.equal(ringsideLaunchParser.parse(failed), null);
+  for (const tx of rsFixture("unknown")) {
+    assert.equal(ringsideLaunchParser.parse(tx), null, tx.signature);
+    const p = parseTransaction(tx);
+    assert.deepEqual([p.trades, p.launches, p.graduations], [[], [], undefined]);
+  }
+  // The same buy under another program id (e.g. the mainnet program while indexing devnet).
+  const snipe = rsFixture("buy")[0];
+  assert.equal(parseRingsideLaunch(snipe, "93SNU1SHESDHoMkHqyd24wy7NMnRSxJvvpvHWj3UEf7w"), null);
+  // Truncated or corrupted data and accounts, chopped at every length: never throws.
+  const ix = snipe.instructions.find((i) => i.programId === RINGSIDE_LAUNCH_PROGRAM);
+  for (let n = 0; n <= ix.data.length; n++) {
+    const tx = structuredClone(snipe);
+    const j = tx.instructions.find((i) => i.programId === RINGSIDE_LAUNCH_PROGRAM);
+    j.data = ix.data.slice(0, n);
+    j.accounts = j.accounts.slice(0, n % 12);
+    for (const inner of j.innerInstructions) inner.data = inner.data.slice(0, n % 20);
+    assert.doesNotThrow(() => parseTransaction(tx));
+  }
+  for (const bad of [{ ...snipe, instructions: [null, 5, { programId: RINGSIDE_LAUNCH_PROGRAM }] }, { ...snipe, instructions: "x" }, { ...snipe, accountData: [null], nativeTransfers: [null] }]) {
+    assert.doesNotThrow(() => parseTransaction(bad));
+  }
+});
+
+test("Ringside end to end: webhook ingest, launch slot and snipers in the creation slot", async () => {
+  const s = await startServer();
+  try {
+    for (const f of ["create", "buy", "sell", "migrate", "failed", "unknown", "bundle"]) assert.equal((await s.post(rsFixture(f))).status, 200, f);
+    const launch = s.store.launch(RS.mintA);
+    assert.deepEqual([launch.creator, launch.slot], [RS.creator, RS.slot]);
+    const trades = s.store.mintTrades(RS.mintA);
+    assert.deepEqual(trades.map((t) => [t.wallet, t.side, t.slot]), [[RS.sniper, "buy", RS.slot], [RS.sniper, "sell", RS.slot + 150], [RS.sniper, "sell", RS.slot + 300]]);
+    assert.deepEqual(snipers(trades, launch.slot, launch.creator).map((x) => [x.wallet, x.slotsAfterStart]), [[RS.sniper, 0]]);
+    const d = s.store.launch(RS.mintD);
+    const dt = s.store.mintTrades(RS.mintD);
+    assert.equal(dt.length, 2);
+    assert.deepEqual(snipers(dt, d.slot, d.creator).map((x) => x.wallet), [RS.bundler], "the creator's own buys are not snipes");
+    assert.equal(s.store.mintTrades(RS.mintB).length, 1, "the dev buy is stored");
+  } finally { s.stop(); }
+});
+
+// ---- opening batch (client/scripts/ringside-launch-fixtures.mjs, launch E) ----------------------
+const OPEN = {
+  mint: "CoesgV4jRPXG6B5CcP6jaccgZVD6nRzgPfTTpVdZB582",
+  windowSlots: 300,
+  slot: RS.slot + 40,
+  keeper: "FNfcdQpedmKNsSaXZpdYNDCFwTqCWUYHnRXCwoGJA8DY",
+  claims: { sniper: 111_111_111_111_111, bundler: 74_074_074_074_074, dev: 14_814_814_814_814 },
+  refunds: { sniper: 85_719_675, bundler: 57_146_450, dev: 11_429_290 },
+};
+
+test("Ringside opening batch: a windowed create is a launch with its window; the dev buy is a deposit", () => {
+  const [create] = rsFixture("opening");
+  const ix = create.instructions.find((i) => i.programId === RINGSIDE_LAUNCH_PROGRAM);
+  assert.deepEqual(decodeRingsideLaunchInstruction(ix.data).ix, {
+    kind: "create_token", name: "Ringside Test", symbol: "RTEST", uri: "https://example.invalid/rtest.json", devBuyLamports: 20_000_000n, windowSlots: 300n, capBps: 2500,
+  });
+  const p = parseTransaction(create);
+  assert.deepEqual(p.launches, [{ mint: OPEN.mint, creator: RS.creator, slot: OPEN.slot, timestamp: create.timestamp, signature: create.signature, windowSlots: OPEN.windowSlots }]);
+  assert.deepEqual(p.trades, [{
+    signature: create.signature, slot: OPEN.slot, timestamp: create.timestamp, wallet: RS.creator, mint: OPEN.mint, side: "buy", tokenAmount: 0,
+    quote: "SOL", quoteAmount: 0.02, source: RINGSIDE_LAUNCH_BATCH_SOURCE, kind: "deposit", exact: true,
+  }], "SOL in, no tokens yet, and not the locked dev buy of a launch without a window");
+});
+
+test("Ringside opening batch: a deposit is the SOL it moves (not the deposit account's rent or the ATA)", () => {
+  const [, sniper, bundler] = rsFixture("opening");
+  const [a] = parseTransaction(sniper).trades;
+  assert.deepEqual([a.wallet, a.mint, a.side, a.tokenAmount, a.kind, a.exact, a.source], [RS.sniper, OPEN.mint, "buy", 0, "deposit", true, RINGSIDE_LAUNCH_BATCH_SOURCE]);
+  close(a.quoteAmount, 0.15);
+  const [b] = parseTransaction(bundler).trades;
+  assert.deepEqual([b.wallet, b.kind], [RS.bundler, "deposit"]);
+  close(b.quoteAmount, 0.1);
+});
+
+test("Ringside opening batch: a deposit with a limit price reads the same as a plain one", () => {
+  const [, sniper] = rsFixture("opening");
+  const tx = structuredClone(sniper);
+  const ix = tx.instructions.find((i) => i.programId === RINGSIDE_LAUNCH_PROGRAM);
+  const plain = decodeRingsideLaunchInstruction(ix.data).ix;
+  const data = Buffer.alloc(17);
+  Buffer.from(RINGSIDE_LAUNCH_IX.deposit_open_limit.discriminator).copy(data, 0);
+  data.writeBigUInt64LE(plain.lamports, 8);
+  data[16] = 5;
+  ix.data = data.toString("base64");
+  assert.deepEqual(decodeRingsideLaunchInstruction(ix.data).ix, { kind: "deposit_open", lamports: plain.lamports, limitStep: 5 });
+  assert.deepEqual(parseTransaction(tx).trades, parseTransaction(sniper).trades);
+  assert.equal(decodeRingsideLaunchInstruction(data.subarray(0, 16).toString("base64")), null, "no limit step: malformed");
+});
+
+test("Ringside opening batch: claims are the tokens each depositor got, to the depositor whoever sent them", () => {
+  const claims = rsFixture("opening")[3];
+  assert.equal(claims.feePayer, OPEN.keeper);
+  const p = parseTransaction(claims);
+  assert.deepEqual(p.launches, []);
+  const by = Object.fromEntries(p.trades.map((t) => [t.wallet, t]));
+  assert.deepEqual(Object.keys(by).sort(), [RS.creator, RS.sniper, RS.bundler].sort(), "the keeper that sent the claims is nobody's buyer");
+  for (const [wallet, raw] of [[RS.sniper, OPEN.claims.sniper], [RS.bundler, OPEN.claims.bundler], [RS.creator, OPEN.claims.dev]]) {
+    const t = by[wallet];
+    assert.deepEqual([t.mint, t.side, t.kind, t.exact, t.source], [OPEN.mint, "buy", "batch", true, RINGSIDE_LAUNCH_BATCH_SOURCE], wallet);
+    close(t.tokenAmount, tokens(raw), wallet);
+    close(t.quoteAmount, -lamports(OPEN.refunds[wallet === RS.sniper ? "sniper" : wallet === RS.bundler ? "bundler" : "dev"]), "the refund comes off the cost");
+  }
+  // The tokens come from the claim's own transfer, not from a summary that could be another's.
+  // Without the transfer summaries (which carry the mint) the mint comes from the balance changes.
+  const noSummaries = parseTransaction({ ...claims, tokenTransfers: [] }).trades;
+  assert.equal(noSummaries.length, 3);
+  close(noSummaries.find((t) => t.wallet === RS.sniper).tokenAmount, tokens(OPEN.claims.sniper));
+  assert.ok(noSummaries.every((t) => t.mint === OPEN.mint));
+  // The market opens after the cross: an ordinary curve buy.
+  const [m] = parseTransaction(rsFixture("opening")[4]).trades;
+  assert.deepEqual([m.wallet, m.kind, m.source], [RS.whale, "buy", RINGSIDE_LAUNCH_SOURCE]);
+});
+
+test("Ringside sell beside a claim on the same curve: the claim's refund leaves the curve too, so proceeds are inexact", () => {
+  const [part] = rsFixture("sell");
+  const curve = "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj";
+  const payout = 130_407_296, minSolOut = 129_103_223, refund = 40_000_000;
+  const claimsTx = rsFixture("opening")[3];
+  const claims = claimsTx.instructions.filter((i) => ["claim_open", "claim_open_dev"].includes(decodeRingsideLaunchInstruction(i.data)?.ix.kind));
+  assert.deepEqual([...new Set(claims.map((i) => decodeRingsideLaunchInstruction(i.data).ix.kind))].sort(), ["claim_open", "claim_open_dev"]);
+  for (const claim of claims) {
+    const tx = structuredClone(part);
+    const ix = structuredClone(claim);
+    ix.accounts[2] = curve; // the curve's position in both claim instructions
+    tx.instructions.unshift(ix);
+    tx.accountData.find((x) => x.account === curve).nativeBalanceChange -= refund;
+    tx.accountData.find((x) => x.account === RS.sniper).nativeBalanceChange += refund;
+    const t = parseTransaction(tx).trades.find((x) => x.wallet === RS.sniper && x.side === "sell");
+    assert.equal(t.exact, false);
+    close(t.quoteAmount, lamports(minSolOut), "min_sol_out, not the payout plus the refund");
+    // A claim on another curve leaves the sell's attribution alone.
+    const other = structuredClone(part);
+    other.instructions.unshift(structuredClone(claim));
+    const u = parseTransaction(other).trades.find((x) => x.wallet === RS.sniper && x.side === "sell");
+    assert.equal(u.exact, true);
+    close(u.quoteAmount, lamports(payout));
+  }
+});
+
+test("Ringside opening batch: cost basis is the deposit less the refund, prices skip the batch, flags look at the market only", async () => {
+  const s = await startServer();
+  try {
+    assert.equal((await s.post(rsFixture("opening"))).status, 200);
+    const launch = s.store.launch(OPEN.mint);
+    assert.deepEqual([launch.creator, launch.slot, launch.windowSlots], [RS.creator, OPEN.slot, OPEN.windowSlots]);
+    const trades = s.store.mintTrades(OPEN.mint);
+    assert.equal(trades.length, 7, "3 deposits, 3 claims, 1 market buy");
+
+    // The sniper: deposit 0.15 SOL, then the claim, which takes the refund back off the cost.
+    const w = await s.get(`/wallet/${RS.sniper}`);
+    assert.equal(w.status, 200);
+    const [pos] = w.body.openPositions;
+    assert.equal(pos.mint, OPEN.mint);
+    close(pos.tokenAmount, tokens(OPEN.claims.sniper));
+    const paid = 0.15 - lamports(OPEN.refunds.sniper);
+    close(pos.costBasis, paid);
+    for (const w_ of Object.values(w.body.windows)) if (w_.trades === 2) close(w_.volume.SOL, paid);
+
+    // Three wallets put SOL into the batch in the creation slot, and the first buyers got the batch
+    // price: neither is a bundle or a snipe. The market opens at the cross, so the first market buy
+    // starts the snipe clock.
+    const f = await s.get(`/token/${OPEN.mint}/flags`);
+    assert.equal(f.status, 200);
+    assert.equal(f.body.openingWindowSlots, OPEN.windowSlots);
+    assert.deepEqual(f.body.bundles, []);
+    assert.deepEqual(f.body.snipers.map((x) => x.wallet), [RS.whale]);
+    // Without the batch filter the same trades are flagged twice: the deposits' slot and the claims'.
+    assert.deepEqual(bundles(trades).map((b) => b.slot), [OPEN.slot, OPEN.slot + OPEN.windowSlots]);
+    // The holders include the batch.
+    assert.ok(f.body.concentration.topHolders.some((h) => h.wallet === RS.sniper));
+  } finally { s.stop(); }
+});
+
+test("Ringside opening batch: a claim's zero SOL never sets a price", () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const raw = rsFixture("opening");
+    const now = raw[4].timestamp + 60;
+    store.ingestMany(raw.slice(0, 4).map((t) => parseTransaction(t)));
+    const [coin] = store.creatorCoins(RS.creator, now, 10);
+    assert.equal(coin.mint, OPEN.mint);
+    assert.deepEqual([coin.peakPrice, coin.lastPrice], [null, null], "deposits and claims alone carry no price");
+    store.ingestMany([parseTransaction(raw[4])]);
+    const [after] = store.creatorCoins(RS.creator, now, 10);
+    assert.ok(after.lastPrice > 0, "the first market buy sets it");
+  } finally { store.close(); }
+});
+
+test("Ringside opening batch: a launches table from an older indexer gains window_slots", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rs-launches-"));
+  const path = join(dir, "old.db");
+  try {
+    const old = new DatabaseSync(path);
+    old.exec("CREATE TABLE launches (mint TEXT PRIMARY KEY, creator TEXT NOT NULL, slot INTEGER NOT NULL, timestamp INTEGER NOT NULL, signature TEXT NOT NULL) WITHOUT ROWID");
+    old.exec(`INSERT INTO launches VALUES ('${RS.mintA}', '${RS.creator}', ${RS.slot}, 1797100000, 'sig')`);
+    old.close();
+    // Read-only before the indexer has upgraded it: still readable, as launches without a window.
+    const ro = new SqliteStore(path, { readOnly: true });
+    assert.equal(ro.launch(RS.mintA).windowSlots, undefined);
+    ro.close();
+    const store = new SqliteStore(path);
+    assert.equal(store.launch(RS.mintA).windowSlots, undefined, "an old row has no window");
+    store.ingestMany([parseTransaction(rsFixture("opening")[0])]);
+    assert.equal(store.launch(OPEN.mint).windowSlots, OPEN.windowSlots);
+    store.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- the refund of an opening claim, and batch rows apart from curve trades -------------------------
+const claimsOf = (t) => Object.fromEntries(t.trades.filter((x) => x.kind === "batch").map((x) => [x.wallet, x]));
+const acctChange = (tx, account, d) => { const a = tx.accountData.find((x) => x.account === account); if (a) a.nativeBalanceChange += d; else tx.accountData.push({ account, nativeBalanceChange: d, tokenBalanceChanges: [] }); };
+const systemTransfer = (from, to, amount) => {
+  const d = Buffer.alloc(12); d.writeUInt32LE(2, 0); d.writeBigUInt64LE(BigInt(amount), 4);
+  return { programId: "11111111111111111111111111111111", accounts: [from, to], data: b58(d), innerInstructions: [] };
+};
+
+test("Opening claim refund: what else moved the buyer's SOL is taken out of the balance change", () => {
+  const base = rsFixture("opening")[3];
+  // The buyer sends the claim themselves (pays the fee) and funds an account in the same transaction.
+  const self = structuredClone(base);
+  self.feePayer = RS.sniper;
+  acctChange(self, RS.sniper, -self.fee - 2_039_280);
+  acctChange(self, OPEN.keeper, self.fee);
+  self.instructions.unshift(systemTransfer(RS.sniper, RS.whale, 2_039_280));
+  close(claimsOf(parseTransaction(self))[RS.sniper].quoteAmount, -lamports(OPEN.refunds.sniper), "fee and rent are not the refund");
+  // Someone sends the buyer SOL beside the claim.
+  const gift = structuredClone(base);
+  gift.instructions.push(systemTransfer(RS.whale, RS.sniper, 5_000_000));
+  acctChange(gift, RS.sniper, 5_000_000);
+  close(claimsOf(parseTransaction(gift))[RS.sniper].quoteAmount, -lamports(OPEN.refunds.sniper), "a transfer in is not the refund");
+});
+
+test("Opening claim refund: when it cannot be told apart, the cost stays gross and the claim is not exact", () => {
+  const base = rsFixture("opening")[3];
+  const other = structuredClone(base);
+  other.instructions.push({ programId: RS.whale, accounts: [RS.sniper], data: "", innerInstructions: [] });
+  const t = claimsOf(parseTransaction(other))[RS.sniper];
+  assert.deepEqual([Math.abs(t.quoteAmount), t.exact], [0, false], "a program that can move lamports unseen");
+  const none = structuredClone(base);
+  none.accountData = none.accountData.filter((a) => a.account !== RS.sniper);
+  const u = claimsOf(parseTransaction(none))[RS.sniper];
+  assert.deepEqual([Math.abs(u.quoteAmount), u.exact], [0, false], "no balance change to read");
+  const big = structuredClone(base);
+  acctChange(big, RS.sniper, 10_000_000_000);
+  const v = claimsOf(parseTransaction(big))[RS.sniper];
+  assert.deepEqual([Math.abs(v.quoteAmount), v.exact], [0, false], "more than the curve paid out");
+});
+
+test("Opening claim refund: stats, windows and leaderboard count what was paid, in either arrival order", () => {
+  const raw = rsFixture("opening").map((t) => parseTransaction(t));
+  const paid = 0.15 - lamports(OPEN.refunds.sniper);
+  const lb = (s) => s.leaderboard({ sinceTimestamp: 0, by: "volume", limit: 10, minVolumeSol: 0, minTrades: 1 }).find((r) => r.wallet === RS.sniper);
+  for (const order of [[1, 3], [3, 1]]) {
+    const store = new SqliteStore(":memory:");
+    try {
+      for (const i of order) store.ingest(raw[i]);
+      close(lb(store).volume.SOL, paid);
+      close(walletStats(RS.sniper, store.walletTrades(RS.sniper), raw[3].timestamp).openPositions[0].costBasis, paid);
+      store.rebuildAggregates();
+      close(lb(store).volume.SOL, paid);
+    } finally { store.close(); }
+  }
+  // A window holding the claim but not the deposit never shows a negative volume.
+  const since = raw[3].timestamp;
+  assert.equal(windowStats(raw[3].trades.filter((t) => t.wallet === RS.sniper), [], since).volume.SOL, 0);
+  const store = new SqliteStore(":memory:");
+  try {
+    store.ingest(raw[3]);
+    assert.equal(lb(store).volume.SOL, 0);
+    assert.equal(walletStats(RS.sniper, store.walletTrades(RS.sniper), since).openPositions[0].costBasis, 0, "no deposit indexed: cost 0, not below");
+  } finally { store.close(); }
+});
+
+/** A claim and a sell of what it delivered, in one transaction. */
+function claimAndSell() {
+  const sell = parseTransaction(rsFixture("sell")[0]).trades[0];
+  return { sell, batch: { ...sell, side: "buy", tokenAmount: sell.tokenAmount * 2, quoteAmount: -0.01, source: RINGSIDE_LAUNCH_BATCH_SOURCE, kind: "batch" } };
+}
+
+test("Opening claim beside a sell: two rows, the claim applied first", () => {
+  const tx = structuredClone(rsFixture("sell")[0]);
+  const curve = "3ZY95dh1eGqwjGWLtsrEdcrsUt7CW1pC8oybxQvvHwPj";
+  const claim = structuredClone(rsFixture("opening")[3].instructions.find((i) => decodeRingsideLaunchInstruction(i.data)?.ix.kind === "claim_open" && i.accounts[4] === RS.sniper));
+  const [sell] = parseTransaction(tx).trades;
+  claim.accounts[2] = curve;
+  claim.innerInstructions[0].accounts = claim.innerInstructions[0].accounts.slice();
+  tx.instructions.unshift(claim);
+  const [vault, ata] = [claim.accounts[5], claim.accounts[6]];
+  tx.tokenTransfers.push({ fromTokenAccount: vault, toTokenAccount: ata, mint: sell.mint, tokenAmount: 1000 });
+  const rows = parseTransaction(tx).trades.filter((t) => t.wallet === RS.sniper);
+  assert.deepEqual(rows.map((t) => [t.side, t.source]), [["buy", RINGSIDE_LAUNCH_BATCH_SOURCE], ["sell", RINGSIDE_LAUNCH_SOURCE]]);
+});
+
+test("Opening claim beside a sell: the store keeps both, and a database keyed the old way is upgraded", async () => {
+  const { sell, batch } = claimAndSell();
+  const dir = mkdtempSync(join(tmpdir(), "ringside-idx-"));
+  const path = join(dir, "i.db");
+  try {
+    new SqliteStore(path).close();
+    const old = new DatabaseSync(path);
+    old.exec(`DROP TABLE trades; CREATE TABLE trades (signature TEXT NOT NULL, wallet TEXT NOT NULL, mint TEXT NOT NULL, side TEXT NOT NULL CHECK (side IN ('buy','sell')),
+      token_amount REAL NOT NULL, quote TEXT NOT NULL CHECK (quote IN ('SOL','USDC')), quote_amount REAL NOT NULL, slot INTEGER NOT NULL, timestamp INTEGER NOT NULL,
+      source TEXT NOT NULL, PRIMARY KEY (signature, wallet, mint))`);
+    old.prepare("INSERT INTO trades VALUES (?, ?, ?, 'buy', 5, 'SOL', 1, 1, 1, 'x')").run("old", batch.wallet, batch.mint);
+    old.close();
+    const store = new SqliteStore(path);
+    try {
+      assert.equal(store.walletTrades(batch.wallet).length, 1, "the old row survives");
+      assert.equal(store.addTrades([batch, sell]), 2);
+      assert.equal(store.walletTrades(batch.wallet).length, 3);
+      assert.deepEqual(store.walletTrades(batch.wallet).filter((t) => t.signature === sell.signature).map((t) => t.side), ["buy", "sell"]);
+      assert.equal(store.addTrades([batch, sell]), 0, "still idempotent");
+      const [pos] = walletStats(batch.wallet, [sell, batch], sell.timestamp).openPositions;
+      close(pos.tokenAmount, sell.tokenAmount, "the claim is applied before the sell whatever the input order");
+    } finally { store.close(); }
+    const again = new SqliteStore(path);
+    assert.equal(again.walletTrades(batch.wallet).length, 3);
+    again.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- claims with no tokens, and claims whose refund cannot be read ----
+const [SNIPER_DEPOSIT, FULL] = [0.15, 150_000_000];
+/** The claims transaction with the sniper's claim delivering nothing: the whole deposit comes back. */
+function emptyClaim() {
+  const tx = structuredClone(rsFixture("opening")[3]);
+  const claim = tx.instructions.find((i) => decodeRingsideLaunchInstruction(i.data)?.ix.kind === "claim_open" && i.accounts[4] === RS.sniper);
+  const ata = claim.accounts[6];
+  claim.innerInstructions = [];
+  tx.tokenTransfers = tx.tokenTransfers.filter((t) => t.toTokenAccount !== ata);
+  for (const a of tx.accountData) a.tokenBalanceChanges = (a.tokenBalanceChanges ?? []).filter((c) => c.tokenAccount !== ata);
+  const more = FULL - OPEN.refunds.sniper;
+  acctChange(tx, RS.sniper, more);
+  acctChange(tx, claim.accounts[2], -more);
+  return { tx, curve: claim.accounts[2] };
+}
+const withAnotherProgram = (tx) => { const t = structuredClone(tx); t.instructions.push({ programId: RS.whale, accounts: [RS.sniper], data: "", innerInstructions: [] }); return t; };
+const rankedVolume = (s, wallet) => s.leaderboard({ sinceTimestamp: 0, by: "volume", limit: 10, minVolumeSol: 0, minTrades: 1 }).find((r) => r.wallet === wallet);
+const statsOf = (s, wallet, now) => walletStats(wallet, s.walletTrades(wallet), now, new Set(s.unknownRefunds(wallet)));
+
+test("Opening claim with no tokens: recorded as the whole deposit coming back", () => {
+  const [, deposit] = rsFixture("opening");
+  const { tx, curve } = emptyClaim();
+  assert.deepEqual(parseTransaction(deposit).curves, [{ curve, mint: OPEN.mint }]);
+  const p = parseTransaction(tx);
+  assert.equal(p.trades.filter((t) => t.wallet === RS.sniper).length, 0, "the decoder does not know the coin of a claim without a transfer");
+  assert.deepEqual(p.emptyClaims.map((c) => [c.wallet, c.curve, Math.round(c.refund * 1e9)]), [[RS.sniper, curve, FULL]]);
+  for (const claim of [tx, withAnotherProgram(tx)]) for (const order of [[deposit, claim], [claim, deposit]]) {
+    const store = new SqliteStore(":memory:");
+    try {
+      for (const t of order) store.ingest(parseTransaction(t));
+      const rows = store.walletTrades(RS.sniper);
+      assert.deepEqual(rows.map((t) => [t.mint, t.tokenAmount, t.source]), Array(2).fill([OPEN.mint, 0, RINGSIDE_LAUNCH_BATCH_SOURCE]));
+      close(rows.reduce((s, t) => s + t.quoteAmount, 0), 0);
+      assert.equal(rankedVolume(store, RS.sniper).volume.SOL, 0);
+      const w = statsOf(store, RS.sniper, claim.timestamp);
+      assert.equal(w.windows["30d"].volume.SOL, 0);
+      assert.deepEqual(w.openPositions, []);
+      store.rebuildAggregates();
+      assert.equal(rankedVolume(store, RS.sniper).volume.SOL, 0);
+      assert.equal(store.ingest(parseTransaction(claim)), false);
+      assert.equal(store.walletTrades(RS.sniper).length, 2);
+    } finally { store.close(); }
+  }
+});
+
+test("Opening claim whose refund cannot be read: that wallet's batch rows for the coin are left out of volume and PnL", () => {
+  const [, deposit] = rsFixture("opening");
+  const claim = withAnotherProgram(rsFixture("opening")[3]);
+  const sale = { ...parseTransaction(rsFixture("sell")[0]).trades[0], signature: "later", wallet: RS.sniper, mint: OPEN.mint, tokenAmount: 50, quoteAmount: 1, timestamp: claim.timestamp + 10, slot: claim.slot + 10 };
+  const bought = { ...sale, signature: "curve", side: "buy", quoteAmount: 0.4, timestamp: claim.timestamp + 5, slot: claim.slot + 5 };
+  for (const order of [[deposit, claim], [claim, deposit]]) {
+    const store = new SqliteStore(":memory:");
+    try {
+      for (const t of order) store.ingest(parseTransaction(t));
+      assert.deepEqual(store.unknownRefunds(RS.sniper), [OPEN.mint]);
+      assert.equal(rankedVolume(store, RS.sniper).volume.SOL, 0, "not the gross deposit");
+      assert.equal(statsOf(store, RS.sniper, claim.timestamp).windows["30d"].volume.SOL, 0);
+      // Curve trades of the same coin still count, against their own cost.
+      store.addTrades([bought, sale]);
+      for (const again of [false, true]) {
+        if (again) store.rebuildAggregates();
+        close(rankedVolume(store, RS.sniper).volume.SOL, 1.4);
+        close(rankedVolume(store, RS.sniper).realisedPnl.SOL, 0.6);
+        const w = statsOf(store, RS.sniper, sale.timestamp);
+        close(w.windows["30d"].volume.SOL, 1.4);
+        close(w.windows["30d"].realisedPnl.SOL, 0.6);
+      }
+      // Only wallets that claimed in it.
+      assert.deepEqual(store.unknownRefunds(RS.whale), []);
+    } finally { store.close(); }
+  }
+});
+
+test("Opening claim whose refund cannot be read: the wallet endpoint leaves it out too", async () => {
+  const s = await startServer(undefined);
+  try {
+    s.store.ingest(parseTransaction(rsFixture("opening")[1]));
+    s.store.ingest(parseTransaction(withAnotherProgram(rsFixture("opening")[3])));
+    const w = await s.get(`/wallet/${RS.sniper}`);
+    assert.equal(w.body.windows["30d"].volume.SOL, 0);
   } finally { s.stop(); }
 });

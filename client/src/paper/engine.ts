@@ -194,9 +194,12 @@ export function createMarket(a: { mint: string; curve: string; creator: string; 
     insurance: 0n, creatorFees: 0n, creatorFeesLocked: 0n, gradPriceQ64: 0n, reduceOnly: false, adlMode: false, ledger: newLedger(),
   };
 }
-/** `create_market`'s anchor choice. */
-export const marketAnchor = (clock: Clock, curveCreatedSlot: bigint, curveTwapQ64: bigint, initialPriceQ64: bigint): bigint =>
-  (clock.slot > curveCreatedSlot ? clock.slot - curveCreatedSlot : 0n) < TWAP_WINDOW_SLOTS ? initialPriceQ64 : curveTwapQ64;
+/**
+ * `create_market`'s anchor choice (`band_anchor_at_create`): for a curve that has traded for less than one
+ * window, the price it opened at (the launch price, or the price right after the cross of an opening batch).
+ */
+export const marketAnchor = (clock: Clock, tradingOpenedSlot: bigint, curveTwapQ64: bigint, openPriceQ64: bigint): bigint =>
+  (clock.slot > tradingOpenedSlot ? clock.slot - tradingOpenedSlot : 0n) < TWAP_WINDOW_SLOTS ? openPriceQ64 : curveTwapQ64;
 
 /**
  * `graduate_market`: tier 1, priced at the curve's final price until the pool has history; the band restarts there.

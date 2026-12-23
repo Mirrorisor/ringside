@@ -2,7 +2,7 @@
 // Run: npx tsc --outDir dist && node --test test/sponsor.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, chmodSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, writeFileSync, chmodSync, readFileSync, existsSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID } from "@solana/spl-token";
@@ -448,8 +448,11 @@ test("H2: daily budget persists across restarts in the state file, and a second 
   assert.equal(await b.spentToday("global"), 123_456n);
   assert.equal(await b.countLastHour("u:x"), 1);
   b.close();
-  // A lock left by a dead process is taken over.
+  // A lock left by a dead process is taken over once its heartbeat is stale (P-M3: a PID proves nothing, a heartbeat does).
   writeFileSync(file + ".lock", "999999999");
+  assert.throws(() => new FileBudget(file), /holds/, "fresh: still refused");
+  const old = (Date.now() - 60_000) / 1000;
+  utimesSync(file + ".lock", old, old);
   const c = new FileBudget(file);
   assert.equal(await c.spentToday("global"), 123_456n);
   c.close();

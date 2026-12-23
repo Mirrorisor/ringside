@@ -18,6 +18,9 @@
  * does not matter, and the instructions are built by hand because the IDL is stale until
  * `anchor build` regenerates it.
  *
+ * `--curves-only` resizes the launch curves and nothing else: upgrade.sh runs that between the launch
+ * and the perps upgrade, before the perps program has to read a curve.
+ *
  * Env: ANCHOR_PROVIDER_URL, ANCHOR_WALLET. Exits 1 if any account could not be resized.
  */
 import { createHash } from "node:crypto";
@@ -31,8 +34,8 @@ import { clusterOf } from "../src/cluster.js";
 /** Set in main() from the RPC's genesis hash (NETWORK may name the cluster when the RPC cannot be identified). */
 let LAUNCH!: PublicKey;
 let PERPS!: PublicKey;
-/** 8 + INIT_SPACE (Curve with creator_fees_locked, Market with pool, grad_price_q64, vol_snap_slot, vol_snap_fees, open_positions, units_*, upnl_snap; Vault with net_oi_total, unrealised_profit, oi_markets, checkpoint_epoch_slot, checkpoint_count, upnl_checked_slot, lp_needed_sweep, lp_needed_checked, lp_needed_epoch; Market also upnl_slot, oi_counted, vol_ref_q64, vol_ref_slot, vol_prev_q64, checkpoint_epoch). Rust unit tests pin these numbers: keep them in step. */
-const CURVE_LEN = 1219;
+/** 8 + INIT_SPACE (Curve with creator_fees_locked, the opening-window fields and the limit-price steps, Market with pool, grad_price_q64, vol_snap_slot, vol_snap_fees, open_positions, units_*, upnl_snap; Vault with net_oi_total, unrealised_profit, oi_markets, checkpoint_epoch_slot, checkpoint_count, upnl_checked_slot, lp_needed_sweep, lp_needed_checked, lp_needed_epoch; Market also upnl_slot, oi_counted, vol_ref_q64, vol_ref_slot, vol_prev_q64, checkpoint_epoch). Rust unit tests pin these numbers: keep them in step. */
+const CURVE_LEN = 1540;
 const MARKET_LEN = 393;
 const VAULT_LEN = 222;
 const WITHDRAWAL_LEN = 81;
@@ -101,8 +104,13 @@ async function main() {
   PERPS = new PublicKey(ids.perps);
   console.log(`network ${network}${detected === "unknown" ? " (from NETWORK; RPC cluster not identified)" : ""}`);
   console.log(`payer ${payer.publicKey.toBase58()}`);
-  const left =
-    (await resizeAll("curves", LAUNCH, "Curve", "resize_curve", CURVE_LEN)) +
+  const curvesLeft = await resizeAll("curves", LAUNCH, "Curve", "resize_curve", CURVE_LEN);
+  if (process.argv.includes("--curves-only")) {
+    if (curvesLeft > 0) throw new Error(`${curvesLeft} curve(s) are still the old size; re-run, or check the launch program is upgraded`);
+    console.log("All curves are at the current size.");
+    return;
+  }
+  const left = curvesLeft +
     (await resizeAll("vault", PERPS, "Vault", "resize_vault", VAULT_LEN)) +
     (await resizeAll("markets", PERPS, "Market", "resize_market", MARKET_LEN)) +
     (await resizeAll("withdrawal requests", PERPS, "WithdrawalRequest", "resize_withdrawal", WITHDRAWAL_LEN));

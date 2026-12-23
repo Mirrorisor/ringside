@@ -3,8 +3,9 @@
 #   web     Caddy with the static paper-only app baked in (TLS, security headers, /social/* reverse proxy)
 # Node 22: the backend uses node:sqlite, which is built in from 22.13 (CI uses 22 too).
 
+# Node is pinned the same way as Caddy below (multi-arch index digest of node:22-bookworm-slim). Bump deliberately: check the new digest, then rebuild.
 # ---- build: compile the backend and the web app --------------------------------------------------------------------
-FROM node:22-bookworm-slim AS build
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
 # A 1 GB droplet builds slowly but fits with the swapfile that setup.sh adds.
 ENV NODE_OPTIONS=--max-old-space-size=1024
 WORKDIR /repo/client
@@ -19,13 +20,13 @@ RUN npx tsc --outDir dist \
  && test -f /repo/client/dist-app/index.html
 
 # ---- production dependencies only -----------------------------------------------------------------------------------
-FROM node:22-bookworm-slim AS prod-deps
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS prod-deps
 WORKDIR /app
 COPY client/package.json client/package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
 # ---- social: the backend ---------------------------------------------------------------------------------------------
-FROM node:22-bookworm-slim AS social
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS social
 ENV NODE_ENV=production \
     SOCIAL_HOST=0.0.0.0 \
     SOCIAL_PORT=8791 \
@@ -47,13 +48,19 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.SOCIAL_PORT||8791)+'/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 CMD ["node", "dist/social/main.js"]
 
-# ---- zk-keeper: the devnet ZK pilot keeper + mark-bot, and the tester faucet (optional; docker compose --profile zk, see docs/zk-devnet.md) ---------
-# Same compiled client (and program IDL) as `social`. Not built unless the zk profile is enabled. One image, two services: `zk-keeper` runs keeper-cli
-# (no listener) and `zk-faucet` runs faucet-cli (8792 on the compose network, never published), each with only its own key mounted. No database.
+# ---- zk-keeper: the devnet ZK pilot keeper + mark-bot, and the tester faucet (optional; docker compose --profile zk or watchtower, see docs/zk-devnet.md) ---------
+# Same compiled client (and program IDL) as `social`. Not built unless the zk or watchtower profile is enabled. One image, three services: `zk-keeper` runs keeper-cli
+# (no listener), `zk-faucet` runs faucet-cli (8792 on the compose network, never published) and `zk-watchtower` runs watchtower-cli (8793 and
+# /health on 8794, compose network only), each with only its own key mounted. No database.
 FROM social AS zk-keeper
-# The faucet's claims log lives on a named volume (uid 1000 must own the mount point; the root filesystem is read-only at runtime).
+# The faucet's claims log and the watchtower's ladders live on named volumes (uid 1000 must own the mount points; the root filesystem is
+# read-only at runtime). The watchtower checks every uploaded refresh proof against the refresh circuit's verifying key, copied in here
+# with the other two: at start it refuses keys that are not the ones the IDL's KEYS_FINGERPRINT names.
 USER root
-RUN mkdir -p /data/zk-faucet && chown node:node /data/zk-faucet
+RUN mkdir -p /data/zk-faucet /data/zk-watchtower && chown node:node /data/zk-faucet /data/zk-watchtower
+COPY zk/spec/vkeys/open_vkey.json /app/zk/open_vkey.json
+COPY zk/spec/vkeys/refresh_vkey.json /app/zk/refresh_vkey.json
+COPY zk/spec/vkeys/settle_vkey.json /app/zk/settle_vkey.json
 USER node
 HEALTHCHECK NONE
 CMD ["node", "dist/zk/keeper-cli.js"]

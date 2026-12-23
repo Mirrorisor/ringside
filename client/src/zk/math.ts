@@ -78,9 +78,21 @@ export interface OpenCheck {
   side: bigint | number; N: bigint; C: bigint; bandLo: bigint; bandHi: bigint; lo: bigint; hi: bigint; Fmax: bigint; maintBps: bigint | number; maxLev: bigint | number; maxNotional: bigint;
 }
 
-/** What the open circuit enforces (zk/spec/math.mjs `openOk`, open.circom): size limits, then health at both band edges (entry) x both range edges (mark). */
+const below = (x: bigint, bits: number): boolean => x >= 0n && x < 1n << BigInt(bits);
+
+/**
+ * What the open circuit enforces (zk/spec/math.mjs `openOk`, open.circom): its domain, the size limits, then health at both band edges (entry)
+ * x both range edges (mark). False, never a throw, outside the domain.
+ */
 export function openOk(p: OpenCheck): boolean {
-  const side = BigInt(p.side), maintBps = BigInt(p.maintBps), maxLev = BigInt(p.maxLev);
+  if ([p.side, p.maintBps].some((x) => typeof x !== "bigint" && !Number.isInteger(x))) return false;
+  const side = BigInt(p.side), maintBps = BigInt(p.maintBps);
+  if (side !== 0n && side !== 1n) return false;
+  if (typeof p.maxLev !== "bigint" && !Number.isInteger(p.maxLev)) return false;
+  const maxLev = BigInt(p.maxLev);
+  if (maxLev < 0n || maxLev > 100n) return false;
+  if (!below(p.N, 48) || !below(p.C, 48) || !below(p.maxNotional, 48) || !below(p.Fmax, 80) || !below(maintBps, 14)) return false;
+  if (![p.bandLo, p.bandHi, p.lo, p.hi].every((x) => x >= 1n && below(x, 96))) return false;
   if (p.N < 1n || p.N > p.C * maxLev || p.N > p.maxNotional) return false;
   for (const E of [p.bandLo, p.bandHi]) for (const m of [p.lo, p.hi]) if (!healthyAt(side, p.N, p.C, E, m, p.Fmax, maintBps)) return false;
   return true;

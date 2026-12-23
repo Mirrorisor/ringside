@@ -116,6 +116,9 @@ export type Side = "buy" | "sell";
 export type Quote = "SOL" | "USDC";
 
 /** One wallet's swap of one token against SOL or USDC. Amounts are UI units. */
+/** `source` of opening-batch deposits and claims: risk flags leave them out of snipes and bundles. */
+export const RINGSIDE_LAUNCH_BATCH_SOURCE = "RINGSIDE_LAUNCH_BATCH";
+
 export interface Trade {
   signature: string;
   wallet: string;
@@ -123,21 +126,60 @@ export interface Trade {
   side: Side;
   tokenAmount: number;
   quote: Quote;
-  /** SOL (not lamports) or USDC spent on a buy / received on a sell. */
+  /** SOL (not lamports) or USDC spent on a buy / received on a sell. Negative on an opening claim: its refund. */
   quoteAmount: number;
   slot: number;
   timestamp: number; // unix seconds
   source: string; // Helius `source` label or a program id
+  /**
+   * Set only by the Ringside launch decoder: which instruction the trade came from. A `dev_buy` is
+   * the creator's buy inside `create_token`, whose tokens sit locked in `dev_lock` for 7 days.
+   * Left unset when one wallet's trades of one mint in one transaction mix kinds (they are merged).
+   */
+  kind?: LaunchTradeKind;
+  /**
+   * Set only by the Ringside launch decoder: false when an amount is an instruction argument used as
+   * a bound (`sol_in` is a ceiling, `min_tokens_out` / `min_sol_out` are floors) because the actual
+   * fill could not be read from the transaction.
+   */
+  exact?: boolean;
 }
+
+/**
+ * The Ringside launch-program instruction behind a decoded trade. `deposit` and `batch` are the two
+ * halves of an opening-batch buy: the SOL paid in (no tokens yet) and the tokens claimed (no SOL).
+ */
+export type LaunchTradeKind = "dev_buy" | "buy" | "sell" | "deposit" | "batch";
 
 /** A plain SOL transfer (used for insider funding). */
 export interface SolTransfer { signature: string; from: string; to: string; lamports: number; slot: number; timestamp: number }
 
 /** A token launch, e.g. decoded from the Ringside launch program. */
-export interface Launch { mint: string; creator: string; slot: number; timestamp: number; signature: string }
+export interface Launch {
+  mint: string; creator: string; slot: number; timestamp: number; signature: string;
+  /** Slots of the opening batch (no curve trading until it crosses); absent for a launch without one. */
+  windowSlots?: number;
+}
 
-/** What one transaction contributes to the index. */
-export interface ParsedTx { signature: string; slot: number; timestamp: number; trades: Trade[]; transfers: SolTransfer[]; launches: Launch[] }
+/** A bonding curve moving to its AMM pool, e.g. the Ringside launch program's `migrate`. */
+export interface Graduation { mint: string; pool: string; slot: number; timestamp: number; signature: string; source: string }
+
+/**
+ * What one transaction contributes to the index. `graduations` is present only when the
+ * transaction graduated a curve (so records without one keep their old shape).
+ */
+export interface ParsedTx {
+  signature: string; slot: number; timestamp: number; trades: Trade[]; transfers: SolTransfer[]; launches: Launch[]; graduations?: Graduation[];
+  /** Curves of opening batches and their coins: a claim names only the curve. */
+  curves?: CurveMint[];
+  emptyClaims?: EmptyClaim[];
+}
+export interface CurveMint { curve: string; mint: string }
+/**
+ * An opening claim that delivered no tokens, so the whole deposit came back and nothing in it names the
+ * coin: the store finds that from the curve. `refund` in SOL, when the transaction shows it.
+ */
+export interface EmptyClaim { wallet: string; curve: string; refund?: number; signature: string; slot: number; timestamp: number }
 
 export const SOL_MINT = "So11111111111111111111111111111111111111112";
 export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
