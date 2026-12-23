@@ -1,15 +1,20 @@
-import { buildPoseidon } from "circomlibjs";
+import { ZK_CURVE } from "./curve.js";
+import { DOMAINS, type DomainName } from "./domains.js";
+import { poseidonBls12381 } from "./poseidon-ref.js";
 
-/** BN254 scalar field order. */
-export const FIELD_P = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
+/** Scalar field order of the proof curve (curve.ts): every secret, commitment and Poseidon value is below it. */
+export const FIELD_P = ZK_CURVE.r;
 
-let poseidonP: ReturnType<typeof buildPoseidon> | null = null;
-
-/** Poseidon (circomlib parameters; arity = inputs.length, 2..4 used). */
-export async function poseidon(inputs: bigint[]): Promise<bigint> {
-  poseidonP ??= buildPoseidon();
-  const p = await poseidonP;
-  return p.F.toObject(p(inputs));
+/**
+ * Poseidon for the purpose `name`, as zk/spec/poseidon.mjs and the circuits compute it: the reference parameters in
+ * poseidon-bls12381.ts over BLS12-381's scalar field, tagged with the name's domain (domains.ts). The registry fixes
+ * how many inputs each purpose takes.
+ */
+export async function poseidon(name: DomainName, inputs: bigint[]): Promise<bigint> {
+  if (!Object.hasOwn(DOMAINS, name)) throw new Error(`poseidon: unknown domain ${name}`);
+  const { arity, value } = DOMAINS[name];
+  if (inputs.length !== arity) throw new Error(`poseidon: ${name} takes ${arity} inputs, not ${inputs.length}`);
+  return poseidonBls12381(value, inputs);
 }
 
 export function bytesToBigBE(b: Uint8Array): bigint {

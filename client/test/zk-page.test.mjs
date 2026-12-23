@@ -1,8 +1,15 @@
 import test from "node:test";
+import { Keypair } from "@solana/web3.js";
+import { deriveKeys } from "../dist/zk/keys.js";
+import { newOpening, positionOpening } from "../dist/zk/opening.js";
+import { openMemo } from "../dist/zk/memo.js";
+import { commitment } from "../dist/zk/commit.js";
+import { openWitness } from "../dist/zk/inputs.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   initialState, reduce, randomAccountId, sameSignature, openPreview, positionView, rangeBar, graceSecondsLeft, lateClaim, SLOT_SECS,
+  selfFillDue, selfFillTargets, selfFillOffer, isLateOpen, claimRows, SELF_FILL_AFTER_SLOTS, STUCK_OPEN_SLOTS, SELF_FILL_FINAL_ERRORS,
 } from "../dist/zk/page/state.js";
 import { COPY, REQUIRED_STATEMENTS, statusLabel, graceText, shortAddr, fmtUsdc } from "../dist/zk/page/copy.js";
 
@@ -65,11 +72,13 @@ test("a position is recovered from its chain account and decrypted memo", () => 
   assert.equal("nextAccountId" in s, false, "no highest+1 counter: ids are random");
 });
 
-test("a memo that does not open is reported as not yours, without a crash", () => {
+test("a memo that does not open is reported as one this sign-in cannot open, without a crash", () => {
   const s = ready([{ chain: chain({ account: "Foreign1", accountId: 7n }), memo: null }, { chain: chain(), memo: memo() }]);
   assert.deepEqual(s.notYours, ["Foreign1"]);
   assert.equal(s.positions.length, 1);
-  assert.match(COPY.notYours, /not yours/i);
+  assert.match(COPY.notYours, /this sign-in can't open/i);
+  assert.match(COPY.notYours, /earlier sign-in or to someone else/i);
+  assert.doesNotMatch(COPY.notYours, /not yours/i, "it may well be the owner's, from the older unlock");
   assert.equal(s.error, null);
 });
 
@@ -606,9 +615,11 @@ test("T6 fix: the market list is called incomplete (and so asked again) after a 
   const part = await loadMarketsInfo("https://x", fb, resp([a, { id: null, coin: "WIF", available: false }]));
   assert.equal(part.complete, false);
   assert.deepEqual(part.markets.map((m) => m.id), [1]);
-  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => { throw new Error("down"); }), { markets: fb, complete: false, fromService: false });
+  // with a social service, the build's fallback market is read for existing positions but is not one the service lists
+  const off = fb.map((m) => ({ ...m, discovered: true }));
+  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => { throw new Error("down"); }), { markets: off, complete: false, fromService: false });
   assert.deepEqual(await loadMarketsInfo("", fb, resp([a])), { markets: fb, complete: false, fromService: false });
-  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => ({ status: 404, json: async () => ({}) })), { markets: fb, complete: false, fromService: false });
+  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => ({ status: 404, json: async () => ({}) })), { markets: off, complete: false, fromService: false });
 });
 
 test("market owner: with VITE_ZK_AUTHORITY set, only that authority's markets take new positions", () => {
@@ -648,7 +659,7 @@ test("item 2: a /zk/markets entry whose address is not the market PDA of its id 
   assert.equal(info.complete, false, "a dropped entry keeps the list incomplete, so it is asked again");
   assert.equal(info.fromService, true);
   const allBad = await loadMarketsInfo("https://x", fb, async () => ({ status: 200, json: async () => ({ markets: [{ id: 4, coin: "WIF", address: "PDA5", available: true }] }) }), guard);
-  assert.deepEqual(allBad, { markets: fb, complete: false, fromService: false });
+  assert.deepEqual(allBad, { markets: fb.map((m) => ({ ...m, discovered: true })), complete: false, fromService: false });
 });
 
 test("item 3: memecoin is decided from the market's chain params, the label is only a fallback while they load", () => {
@@ -849,10 +860,12 @@ test("merge: the privacy line sits with the memecoin note, which is decided from
 });
 
 // ---- Pyth-priced markets on the page ------------------------------------------------------------------------------------------------
-import { pagePriceSource, priceRemaining, priceAccounts as pagePriceAccounts, pageMark } from "../dist/zk/page/price.js";
+import { pagePriceSource, priceRemaining, marketPriceRemaining, closePriceAccess, perpsCrankIx, priceAccounts as pagePriceAccounts, pageMark } from "../dist/zk/page/price.js";
 import { pythFeedAccount as feedAccountOf, pythQ64 as q64Of, PYTH_RECEIVER as RECEIVER } from "../dist/zk/pythmark.js";
 import { priceUnavailableCodes, isPriceUnavailable } from "../dist/zk/page/errors.js";
 import { PublicKey as PK } from "@solana/web3.js";
+import { createHash } from "node:crypto";
+const PublicKey = PK;
 
 const PAGE_SOL_FEED = Buffer.from("ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d", "hex");
 /** A PriceUpdateV2 as the Pyth receiver lays it out: $150.00000000 with a 1% confidence interval by default. */
@@ -870,6 +883,35 @@ function pageUpdate({ feed = PAGE_SOL_FEED, price = 15_000_000_000n, conf = 150_
   return d;
 }
 const pyMarket = { priceSource: { pyth: [[...PAGE_SOL_FEED]] } };
+
+test("Pyth page: request_close takes the same price accounts as request_open and refresh (one helper for all three)", () => {
+  assert.deepEqual(marketPriceRemaining(pyMarket).map(String), priceRemaining(pagePriceSource(pyMarket)).map(String));
+  assert.equal(marketPriceRemaining(pyMarket).length, 1);
+  assert.deepEqual(marketPriceRemaining({ priceSource: { authority: {} } }), []);
+});
+
+test("launch market close: the request is passed the perps market and the perps crank goes in front of it", async () => {
+  const perpsProgram = PK.unique(); const perps = PK.unique(); const curve = PK.unique();
+  const data = new Uint8Array(400); data.set(curve.toBytes(), 40); // tier 0 at offset 104
+  const raw = { priceSource: { perpsMarket: [perps] } };
+  assert.deepEqual(marketPriceRemaining(raw).map(String), [perps.toBase58()]);
+  const got = await closePriceAccess(raw, perpsProgram, async (k) => (k.equals(perps) ? data : null));
+  assert.deepEqual(got.remaining.map(String), [perps.toBase58()]);
+  assert.equal(got.pre.length, 1);
+  const ix = got.pre[0];
+  assert.ok(ix.programId.equals(perpsProgram));
+  assert.deepEqual(ix.keys.map((k) => [k.pubkey.toBase58(), k.isWritable]), [
+    [PublicKey.findProgramAddressSync([Buffer.from("vault")], perpsProgram)[0].toBase58(), true], [perps.toBase58(), true], [curve.toBase58(), false],
+  ]);
+  assert.equal(Buffer.from(ix.data).toString("hex"), createHash("sha256").update("global:crank_funding").digest().subarray(0, 8).toString("hex"));
+  // Pyth and authority markets need no crank.
+  assert.deepEqual((await closePriceAccess(pyMarket, perpsProgram, async () => null)).pre, []);
+  assert.deepEqual((await closePriceAccess({ priceSource: { authority: {} } }, perpsProgram, async () => null)).remaining, []);
+  // A graduated launch market (tier 1+) needs pool accounts the page does not have: refused in words, not sent.
+  const grad = new Uint8Array(data); grad[104] = 1;
+  assert.throws(() => perpsCrankIx(perpsProgram, perps, grad), /pool/);
+  await assert.rejects(closePriceAccess(raw, perpsProgram, async () => null));
+});
 
 test("Pyth page: the source of a decoded market names the feed account; other markets keep their own mark and pass no account", () => {
   const s = pagePriceSource(pyMarket);
@@ -929,4 +971,161 @@ test("Pyth page: StaleMark and BadPriceAccount become plain copy; a moved price 
   assert.equal(friendlyError("custom program error: 0x177b", moved, un), COPY.priceMoved);
   assert.equal(friendlyError("insufficient funds", moved, un), "insufficient funds");
   assert.equal(isPriceUnavailable('{"Custom":60060}', un), false);
+});
+
+// ---- OC-03: the page never signs the older unlock text (the v1 recovery card went with the proof upgrade) ----
+test("OC-03: no page code names the v1 unlock text or offers v1 recovery", () => {
+  for (const f of ["../app/private/main.ts", "../app/private/view.ts", "../app/private/state.ts", "../src/zk/page/state.ts", "../src/zk/page/copy.ts", "../src/zk/page/social.ts", "../src/zk/page/faucet.ts"]) {
+    let src;
+    try { src = readFileSync(new URL(f, import.meta.url), "utf8"); } catch { continue; }
+    assert.doesNotMatch(src, /signInMessageV1|signInMessage\b|recoverV1|keysV1/, f);
+  }
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.match(main, /signInMessageV2\(programId, CLUSTER, siteDomain\.domain/);
+});
+
+// ---- OC-07 self-fill, late opens and ZKP-04 claim rows ----------------------------------------------------------------------------
+const pendingAt = (slot, o = {}) => {
+  let s = reduce(initialState({ ok: true }), { type: "connected", address: "Trader1" });
+  s = reduce(s, { type: "keys-ready" });
+  s = reduce(s, { type: "market", market: { ...market, fillDelaySlots: 2, openWindowSlots: 100, priceKind: "authority", ...o }, slot, now: 10_000 });
+  return reduce(s, { type: "scanned", entries: [{ chain: chain({ status: "pendingOpen", requestSlot: 1_000n }), memo: memo() }] });
+};
+
+test("the page offers 'Fill it now' 30 slots after the earliest fill slot, only while the open is pending", () => {
+  assert.equal(SELF_FILL_AFTER_SLOTS, 30n);
+  assert.deepEqual(selfFillTargets(pendingAt(1_031)), [], "one slot early: the keeper still has time");
+  assert.deepEqual(selfFillTargets(pendingAt(1_032)), [{ account: "AcctA", marketId: 0 }]);
+  const filled = reduce(pendingAt(1_032), { type: "scanned", entries: [{ chain: chain({ status: "open", requestSlot: 1_000n }), memo: memo() }] });
+  assert.deepEqual(selfFillTargets(filled), [], "an open position is never filled again");
+  assert.equal(selfFillDue(chain({ status: "pendingOpen", requestSlot: 1_000n }), {}, 5_000n), false, "no fill delay read yet: wait");
+});
+
+test("no fill offer on a Pyth market, for a request in the stuck range, or after a final answer", () => {
+  assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: "pyth" })), [], "Pyth fills need a posted update: the keeper does them");
+  assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: undefined })), [], "unknown source: no offer");
+  const end = 1_000 + 2 + 100;
+  assert.equal(selfFillTargets(pendingAt(end + Number(STUCK_OPEN_SLOTS))).length, 1, "a late fill or a refund is still the fill's own path");
+  assert.deepEqual(selfFillTargets(pendingAt(end + Number(STUCK_OPEN_SLOTS) + 1)), [], "the authority's resolve_stuck_open range");
+  const s = reduce(pendingAt(1_032), { type: "self-fill-final", account: "AcctA" });
+  assert.equal(selfFillOffer(s, s.positions[0]), false);
+  assert.deepEqual(SELF_FILL_FINAL_ERRORS, ["MarkHistoryWrapped", "NotFillTarget", "WrongStatus"]);
+});
+
+test("the page never fills on its own: only the button does, after a simulation, while busy", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const poll = main.slice(main.indexOf("async function poll"), main.indexOf("\n}\n", main.indexOf("async function poll")));
+  assert.ok(poll.length > 0 && !/selfFill|fillOpenIx/i.test(poll), "nothing in the poll loop fills");
+  const fill = main.slice(main.indexOf("async function doSelfFill"), main.indexOf("\n}\n", main.indexOf("async function doSelfFill")));
+  assert.match(fill, /await run\(/, "runs as a busy action");
+  assert.ok(fill.indexOf("simulateTransaction") > 0 && fill.indexOf("simulateTransaction") < fill.indexOf("await send("), "simulated before the wallet is asked");
+  assert.match(fill, /self-fill-final/);
+  assert.match(main, /fillNow: \(a: string\) => void doSelfFill\(a\)/);
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  assert.match(view, /selfFillOffer\(s, p\)[\s\S]{0,400}hd\.fillNow/);
+});
+
+test("a late open is labelled from its own close request", () => {
+  const view = { rangeLifetimeSecs: 86_400 };
+  assert.equal(isLateOpen(chain({ status: "pendingClose", closedTs: 5_000, rangeExpiry: 91_400 }), view), true);
+  assert.equal(isLateOpen(chain({ status: "pendingClose", closedTs: 5_000, rangeExpiry: 90_000 }), view), false, "an ordinary close");
+  assert.equal(isLateOpen(chain({ status: "open", closedTs: 0, rangeExpiry: 86_400 }), view), false);
+  // The position's own range lifetime decides it (a position opened before a parameter change keeps its old one).
+  assert.equal(isLateOpen(chain({ status: "pendingClose", closedTs: 5_000, rangeExpiry: 8_600, rangeLifetimeSecs: 3_600 }), view), true);
+  assert.equal(isLateOpen(chain({ status: "pendingClose", closedTs: 5_000, rangeExpiry: 91_400, rangeLifetimeSecs: 3_600 }), view), false);
+});
+
+test("a claim balance shows a withdraw row per market, and a withdrawn claim drops it", () => {
+  let s = reduce(initialState({ ok: true, markets: [{ id: 0, coin: "SOL" }, { id: 3, coin: "BTC" }] }), { type: "connected", address: "Trader1" });
+  s = reduce(s, { type: "claims", claims: { 3: 2_500_000n, 0: 0n } });
+  assert.deepEqual(claimRows(s), [{ marketId: 3, coin: "BTC", amount: 2_500_000n }], "an empty claim account shows nothing");
+  s = reduce(s, { type: "claims", claims: { 3: 0n } });
+  assert.deepEqual(claimRows(s), []);
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  assert.match(view, /withdrawClaim\(/, "the row's button withdraws the claim");
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.match(main, /createAssociatedTokenAccountIdempotentInstruction\(external!\.owner, dest/, "the withdraw creates the wallet's USDC account first");
+});
+
+// ---- Same-second late-open label ---------------------------------------------------------------------------------------------------
+test("an ordinary close requested in the same second as the fill is not labelled a late open when the event or seq says so", async () => {
+  const { openOutcomeInLogs } = await import("../dist/zk/page/lateopen.js");
+  const { PublicKey } = await import("@solana/web3.js");
+  const view = { rangeLifetimeSecs: 86_400 };
+  const sameSecond = { status: "pendingClose", closedTs: 5_000, rangeExpiry: 91_400 };
+  assert.equal(isLateOpen(chain(sameSecond), view), true, "timing alone cannot tell them apart");
+  assert.equal(isLateOpen(chain({ ...sameSecond, lateOpenEvent: false }), view), false, "the event says it opened in its window");
+  assert.equal(isLateOpen(chain({ ...sameSecond, lateOpenEvent: true }), view), true, "the event says late open");
+  assert.equal(isLateOpen(chain({ ...sameSecond, seq: 3n }), view), false, "a refreshed position is never a late open");
+  assert.equal(isLateOpen(chain({ ...sameSecond, seq: 1n }), view), true);
+  assert.equal(isLateOpen(chain({ status: "open", closedTs: 5_000, rangeExpiry: 91_400, lateOpenEvent: true }), view), false, "only while PendingClose");
+
+  const acct = PublicKey.unique();
+  const ev = (outcome, who = acct) => "Program data: " + Buffer.concat([Buffer.from([234, 72, 63, 207, 97, 11, 56, 245]), who.toBuffer(), Buffer.from([outcome]), Buffer.alloc(16)]).toString("base64");
+  assert.equal(openOutcomeInLogs(["Program log: Instruction: FillOpen", ev(1)], acct), "late");
+  assert.equal(openOutcomeInLogs([ev(0)], acct), "open");
+  assert.equal(openOutcomeInLogs([ev(2)], acct), "refund");
+  assert.equal(openOutcomeInLogs([ev(1, PublicKey.unique())], acct), null, "another account's event");
+  assert.equal(openOutcomeInLogs(["Program data: AAAA", "Program log: x"], acct), null);
+  assert.equal(openOutcomeInLogs(null, acct), null);
+});
+
+import { openOffered } from "../dist/zk/page/state.js";
+test("no open form on a market the social service does not list; a page without the service offers it", () => {
+  const s = (markets, marketId = 1) => ({ markets, marketId });
+  assert.equal(openOffered(s([{ id: 1, coin: "SOL" }]), true), true);
+  assert.equal(openOffered(s([{ id: 1, coin: "SOL", discovered: true }]), true), false, "ZK_MARKETS emptied: the fallback market");
+  assert.equal(openOffered(s([{ id: 2, coin: "BTC" }, { id: 1, coin: "#1", discovered: true }]), true), false, "a delisted market found on chain");
+  assert.equal(openOffered(s([{ id: 1, coin: "SOL", discovered: true }]), false), true, "no social service: the build's market");
+  assert.equal(openOffered(s([{ id: 1, coin: "SOL" }]), false), true);
+});
+
+// ---- before the service has answered ----
+import { startMarkets } from "../dist/zk/page/markets.js";
+
+test("with a social service the build's market is not offered before the list arrives, and a list request that hangs gives up", async () => {
+  const fallback = [{ id: 1, coin: "SOL" }];
+  assert.equal(openOffered(initialState({ ok: true, markets: startMarkets("https://x/social", fallback) }), true), false);
+  assert.equal(openOffered(initialState({ ok: true, markets: startMarkets("", fallback) }), false), true);
+  const asked = [];
+  await loadMarketsInfo("https://x/social", fallback, async (url, init) => { asked.push(init?.signal); return { status: 500, json: async () => null }; });
+  assert.ok(asked[0] instanceof AbortSignal, "the request carries a timeout");
+});
+
+// ---- the opening of a new position ----------------------------------------------------------------------------------------------
+test("zk-page: open seals the memo before proving", async () => {
+  const src = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("async function doOpen("), src.indexOf("const COPY_PROVING"));
+  const at = (s) => { const i = body.indexOf(s); assert.ok(i > 0, `doOpen: ${s}`); return i; };
+  assert.ok(at("newOpening(") < at("openWitness(") && at("openWitness(") < at('prove("open"') && at('prove("open"') < at("send(await requestOpenIx("));
+  assert.match(body, /commitment: be32\(opening\.commitment\)/);
+  assert.match(body, /memo: opening\.memo/);
+  assert.ok(!src.includes("sealMemo"), "the memo is sealed only inside newOpening");
+  assert.ok(!src.includes("positionSecrets"), "no position secret and salt derived apart from a memo");
+  // What doOpen does with those values: the witness commitment is the one sent, and the sent memo rebuilds it.
+  const keys = await deriveKeys(new Uint8Array(64).fill(4));
+  const account = Keypair.generate().publicKey, owner = Keypair.generate().publicKey;
+  const plain = { side: 1, N: 250_000_000n, tierIndex: 1, widthBps: 1500 };
+  const opening = await newOpening(keys, account, plain);
+  const w = await openWitness({ posSecret: opening.posSecret, salt: opening.salt, side: plain.side, N: plain.N, C: 99_000_000n, account, owner,
+    seq: 0n, paramsVersion: 1n, bandLo: 1n, bandHi: 1n, lo: 1n, hi: 1n, Fmax: 0n, maintBps: 1000n, maxLev: 5n, maxNotional: 1_000_000_000n });
+  assert.equal(w.commitment, opening.commitment.toString());
+  const memo = openMemo(keys.memoKey, account, opening.memo);
+  const back = await positionOpening(keys, account, opening.memo);
+  assert.equal(await commitment(back.posSecret, memo.side, memo.N, back.salt), opening.commitment);
+});
+
+test("zk-page: refresh, settle, reveal and prove-thesis take the opening from the account's own memo", () => {
+  const src = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  for (const name of ["doRefresh", "doSettle"]) {
+    const a = src.indexOf(`async function ${name}(`), body = src.slice(a, src.indexOf("\n}\n", a));
+    assert.match(body, /positionOpening\(unlocked\(\), pk, Uint8Array\.from\(a\.memo\)\)/, name);
+  }
+  for (const name of ["doReveal", "doProveThesis"]) {
+    const a = src.indexOf(`async function ${name}(`), body = src.slice(a, src.indexOf("\n}\n", a));
+    assert.match(body, /await openingOf\(account\)/, name);
+  }
+  const a = src.indexOf("async function openingOf(");
+  assert.ok(a > 0);
+  assert.match(src.slice(a, src.indexOf("\n}\n", a)), /zkAccount\.fetch\(pk\)[\s\S]*positionOpening\(unlocked\(\), pk, Uint8Array\.from\(a\.memo\)\)/);
 });

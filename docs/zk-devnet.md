@@ -2,6 +2,8 @@
 
 A devnet-only pilot of private positions (`programs/ringside_zk_perps`, client in `client/src/zk` and `client/app/private`). Eight markets (Part 3): SOL, BTC and ETH, whose marks are Hyperliquid mid prices, and five memecoins, whose marks are the paper app's TWAP of mainnet pools; every mark is posted by Ringside's bot (authority-set). Nothing here touches mainnet, the paper app's defaults, or real money.
 
+Proofs are BLS12-381 from the BLS12-381 switch on. **To upgrade an already deployed pilot, drain it first: follow `docs/zk-bls12381-cutover.md`.** Accounts that are not `Done` cannot be settled after the switch.
+
 **Hard rules**
 
 - Never put a seed phrase or private key in a doc, a command line, a chat, git, or a Docker image. Keypairs are files outside the repo; commands only ever name their paths.
@@ -71,17 +73,19 @@ Put `$ID` in these places in the repo (`git checkout -b zk-devnet-deploy` first)
 
 ```bash
 cd <repo>
-anchor build -p ringside_zk_perps -- --features devnet
+( . scripts/sbf-common.sh && require_sbf_toolchain && sbf_build -p ringside_zk_perps -- --features devnet && require_sbpfv3 target/deploy/ringside_zk_perps.so )
 ```
+
+Do not use a plain `anchor build` here: it produces an SBPFv0 binary, which devnet refuses to deploy or upgrade (SIMD-0500). `sbf_build` (from `scripts/sbf-common.sh`) is `anchor build --no-idl` with `--arch v3 --tools-version v1.57` passed to `cargo build-sbf`, and `require_sbpfv3` stops unless the ELF reports SBPFv3 (`e_flags` 3). Run it in the parentheses (a subshell) so a failed check does not close your terminal. It needs a Solana CLI whose `cargo-build-sbf` has `--arch` (Agave 2.3.13 or later); the check says so if it does not.
 
 Only a `--features devnet` build can use the Authority price source (`set_mark`); a mainnet build refuses it in `validate_params`.
 
 ### 3. DEV proving keys (rule, Ruling R1)
 
-The `zk/build/*_final.zkey` files must be the ones that produced `programs/ringside_zk_perps/src/vk.rs`. **Never rerun `npm run setup:dev` in `zk/` without regenerating `vk.rs` and redeploying the program**, or every proof fails on chain. Check before deploying (uses the same zkeys and the `.so` you just built; needs the local validator tooling and the .so at the dev id, so run it on the unmodified branch if you changed `declare_id!`):
+The `zk/build/*_final.zkey` files must be the ones that produced `programs/ringside_zk_perps/src/vk.rs`. They are not in git: copy the kept files (the folder `circuit-freeze-v1`, proof version 1) into `zk/build/` after `sha256sum -c SHA256SUMS` in that folder. **Do not run `npm run setup:dev` to get them**: it makes new random keys, and every proof made with those fails on chain. Check before deploying (uses the same zkeys and the `.so` you just built, at the id it declares; needs the local validator tooling):
 
 ```bash
-cd client && npm run test:zk-int
+cd client && ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int
 cd .. && sha256sum zk/build/open_final.zkey zk/build/refresh_final.zkey zk/build/settle_final.zkey > ~/zk-devnet/zkeys.sha256
 ```
 
@@ -93,13 +97,21 @@ Keep `zkeys.sha256`; after copying to the droplet (step 8) compare with `sha256s
 # Every command names the cluster itself (--url devnet): do NOT run `solana config set --url devnet`, which would change the global CLI config that
 # your other (mainnet) scripts also read.
 solana airdrop 5 ~/zk-devnet/deploy-wallet.json --url devnet   # or use a devnet faucet; repeat if rate limited
+# Checks that this build, vk.rs and the local keys match. Deploy only on READY.
+(cd client && npm run build && node scripts/zk-cutover-check.mjs --rpc https://api.devnet.solana.com --program "$ID" --so ../target/deploy/ringside_zk_perps.so --allow-new) && \
 solana program deploy target/deploy/ringside_zk_perps.so \
   --program-id ~/zk-devnet/program-keypair.json \
   --keypair ~/zk-devnet/deploy-wallet.json --url devnet
 solana program show "$ID" --url devnet
 ```
 
-`--keypair` is the devnet deploy wallet created above, never a mainnet key. Upgrades later: the same command (the deploy wallet is the upgrade authority).
+`--keypair` is the devnet deploy wallet created above, never a mainnet key. **The command above is for the first deploy only.** To upgrade a deployed program (the deploy wallet is the upgrade authority), use the script. When the verifying keys change (or it cannot tell), it refuses while any account is not `Done` or the chain cannot be read; when they do not, it says so and goes ahead (`docs/zk-bls12381-cutover.md`):
+
+```bash
+bash scripts/zk-upgrade.sh --program "$ID" --keypair ~/zk-devnet/deploy-wallet.json
+```
+
+**Resize the launch curves first.** A zk build from this tree reads a launch curve at its current size only, so it must not be deployed while any curve is still the old size. `bash scripts/upgrade.sh` upgrades the launch program and resizes them; `zk-upgrade.sh` and `devnet.sh` check this and refuse to deploy otherwise (`client/scripts/zk-curve-size-check.mjs`).
 
 ### 5. Devnet USDC-like mint
 
@@ -127,7 +139,7 @@ node scripts/zk-devnet-init.mjs --rpc https://api.devnet.solana.com --program $I
 
 Flags: `--rpc`, `--program`, `--keypair` (authority; refused if inside the repo), `--admin-keypair` (the program's upgrade authority, here the deploy wallet; it only co-signs `init_market`; default `--keypair`; refused if inside the repo), `--mint`, `--lp-amount` (whole USDC, default 1,000,000), optional `--idl`. It creates market 1 with the parameters above, deposits the LP seed, and prints the market address, vault and the parameters read back from chain. It is idempotent: an existing market is not re-initialised (a market with no LP yet only gets the deposit). It prints no secrets.
 
-Only the program's upgrade authority can create a market: `init_market` must be co-signed by the key the program's ProgramData names, so nobody else can take a market id between your deploy and this step. The script checks this before sending and stops with "only the program's upgrade authority ... may create a market" if `--admin-keypair` is not that key. Programs deployed before this check existed must be upgraded first (the same `solana program deploy` command as step 4, with a fresh build) before any new market is created.
+Only the program's upgrade authority can create a market: `init_market` must be co-signed by the key the program's ProgramData names, so nobody else can take a market id between your deploy and this step. The script checks this before sending and stops with "only the program's upgrade authority ... may create a market" if `--admin-keypair` is not that key. Programs deployed before this check existed must be upgraded first (the "Upgrade" section below) before any new market is created.
 
 **If market 1 already exists and is not yours** (possible only on a program deployed before that check), the script refuses with "exists with another authority" or "another mint". Do not use it. Pick another id and use it everywhere: add `--market-id 2` here, set `ZK_MARKET=2` in `zk.env` (step 7) and `VITE_ZK_MARKET=2` in step 8. The script prints the market address and the matching `ZK_MARKETS` line; keep them for "Turning on the social ZK routes".
 
@@ -146,12 +158,51 @@ ssh root@<droplet> 'chown 1000:1000 /opt/ringside/zk-keeper.json && chmod 400 /o
 ```
 ZK_RPC_URL=https://api.devnet.solana.com      # treat as a secret if it carries an API key (the page's copy of it is public: step 8)
 ZK_PROGRAM_ID=<ID>
-ZK_MARKET_SOURCES=1:hl:SOL    # id:hl:COIN (SOL, BTC, ETH) or id:paper:<mint>, comma separated; e.g. 1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<mint>
+ZK_MARKET_SOURCES=1:hl:SOL    # id:hl:COIN (SOL, BTC, ETH) or id:paper:<mint>, comma separated; e.g. 1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<mint>. A check source goes after a `|`: 1:hl:SOL|pyth:<feedId> (see "Two-source agreement" below)
 #ZK_PAPER_URL=http://social:8791   # default; the paper service on the compose network (needed only for paper: sources)
 #ZK_INTERVAL_SECS=10               # default
 ```
 
 The keeper serves every market id in `ZK_MARKET_SOURCES` with **one `getProgramAccounts` scan per pass** (grouped by market) and posts all due marks in **one batched `set_mark` transaction** (split if it would exceed the transaction size). Marks are `round(usd x 2^64)` for every market; a paper (memecoin) market's USD price comes from the paper service's `markQ64` and the Hyperliquid SOL mid, and is posted only while the paper quote is under 30 s old. If the paper service is down or a mint is missing, only that market's mark is skipped. A market whose authority is not the keeper key, or whose price source is not Authority, is excluded and logged once. An older `zk.env` with only `ZK_MARKET=1` still works (it runs `--market 1 --mark-bot`, the same as `ZK_MARKET_SOURCES=1:hl:SOL`). Flags for running by hand: `--sources <list>` (or env `ZK_MARKET_SOURCES`), `--interval 10`.
+
+#### Two-source agreement (audit OC-04)
+
+On the pilot the keeper key is the mark authority, so one bad or manipulated price source must not be able to move a market's mark. Each `hl` or `paper` entry may therefore name a **check source**, and the mark-bot posts that market only while the two prices agree.
+
+Syntax: `id:kind:value|kind:value[~bps]`.
+
+- Primary kinds are the existing ones (`hl`, `paper`). Check kinds are `pyth` (a Pyth feed id, `0x` and 64 hex digits, read from Hermes) and `jup` (a mint, read from Jupiter Price V3).
+- `pyth` checks need `PYTH_API_KEY` (and optionally `HERMES_URL`), `jup` checks need `JUPITER_API_KEY`. Put both in **`deploy/zk-keeper.env`**, which only the zk-keeper service reads (zk-faucet and caddy also load `zk.env`, so keys left there reach those containers too, the public faucet's and the proxy's). The file is optional; to migrate a droplet that has the key in `zk.env`: `cd /opt/ringside/ringside/deploy && grep -E '^(PYTH_API_KEY|JUPITER_API_KEY|HERMES_URL)=' zk.env >> zk-keeper.env && sed -i -E '/^(PYTH_API_KEY|JUPITER_API_KEY|HERMES_URL)=/d' zk.env && chmod 600 zk-keeper.env`, then `docker compose --profile zk up -d zk-keeper zk-faucet`. The keeper refuses to start if a configured check kind has no key.
+- `fixed:` entries (wind-downs) and `pyth:` primaries take no check source: they are operator-set or read on chain.
+- The two agree when `|primary / check - 1|` is at most the market's maximum deviation: **2%** for an `hl` primary, **5%** for a `paper` primary. Override it per entry with a `~bps` suffix of whole basis points, 1 to 1000 (hl/pyth) / 2000 (paper), for example `1:hl:SOL|pyth:<feedId>~300` (3%). `~bps` without a check source is an error. There is no env var for it.
+- A check is `pyth` or `jup` only. `hl` is not a check kind (it is the same venue as an `hl` primary, and a memecoin compared with a major is never meaningful), and neither is `paper` (a paper USD price is the paper quote times the Hyperliquid SOL mid). So `1:hl:SOL|hl:BTC` and `4:paper:<mint>|hl:SOL` are rejected. A `jup` check on a `paper` primary must be a different source from the paper quote only where Jupiter routes through other pools.
+- Examples: `1:hl:SOL|pyth:0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d`, `4:paper:<mint>|jup:<mint>`.
+
+Recommended pairs for the 8 pilot markets:
+
+| Market | Primary | Check |
+|--------|---------|-------|
+| 1 SOL | `hl:SOL` | `pyth:0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d` (SOL/USD, the feed the repo already uses) |
+| 2 BTC | `hl:BTC` | `pyth:0xe62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43` (BTC/USD) |
+| 3 ETH | `hl:ETH` | `pyth:0xff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace` (ETH/USD) |
+| 4 to 8 memecoins | `paper:<mint>` | `jup:<mint>` (Jupiter's price for the same mint; independent of the paper engine's quote only where Jupiter routes through other pools than the paper engine reads) |
+
+```
+ZK_MARKET_SOURCES=1:hl:SOL|pyth:0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d,2:hl:BTC|pyth:0xe62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43,3:hl:ETH|pyth:0xff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace,4:paper:<M1>|jup:<M1>,5:paper:<M2>|jup:<M2>,...
+```
+
+and in `deploy/zk-keeper.env` (keeper only):
+
+```
+PYTH_API_KEY=<key>
+JUPITER_API_KEY=<key>
+```
+
+On a thin coin whose only liquidity is the pool the paper engine already reads, `jup` is not independent of it and is a weaker check than SOL, BTC or ETH have. The on-chain move bound (1% per slot, 20% per update) still limits what any single post can do.
+
+**On disagreement the keeper fails closed.** If the check source is missing, errors, is stale (a Pyth publish older than 30 s or one whose confidence interval is over 2% of its price, the program's own rule; a paper quote 30 s or older), or its price differs from the primary by more than the maximum deviation, that market is not posted this tick. Other markets are unaffected. The heartbeat does not re-post the old value while the sources disagree, so the market's mark on chain simply stops moving. Once it is older than the market's `max_mark_age_slots`, the program refuses to use it: `fill_open` and `fill_close` error (a pending open is refunded in full after its stale deadline, four mark-ages past the earliest fill slot) and `forfeit` errors, because each reads the mark through the freshness check. A frozen mark therefore pauses fills and forfeits for that market, which is the safe direction: nobody can be filled or forfeited at a price the second source does not back. Posting resumes by itself when the sources agree again. After a freeze the on-chain move bound still applies: the bot posts intermediate values, stepping from the old mark toward the agreed target (up to 20% per update), until it reaches it.
+
+The keeper logs one line per market when its state changes (disagree, check source unavailable, agree again), carrying only the two prices and the deviation, not every tick. The mark-bot's `agreement()` (and the `agreement` field of each tick's result) holds each checked market's current state; the keeper has no HTTP status endpoint, so the log lines are what an operator sees.
 
 Then:
 
@@ -163,7 +214,7 @@ docker compose logs -f zk-keeper      # expect: "keeper up: N markets [...] + ma
 
 The keypair is mounted read-only at `/run/zk/keeper.json`; it is never in git or in the image. The container has no ports, a read-only root, and logs only short account ids. The mark-bot reads Hyperliquid mids in one request (`ZK_HL_API_URL` overrides the endpoint; https only). `deploy/update.sh` does not touch the keeper (add `--profile zk` yourself when you want it rebuilt).
 
-**Tester faucet (off unless `ZK_FAUCET=1`, but its key file must exist on every Part 3 start: see P3.5).** Set `ZK_FAUCET=1` in `zk.env` to serve `/zk-faucet/claim` and `/zk-faucet/status` from the `zk-faucet` container, its own service next to the keeper, so the public faucet never shares a process with the authority key (port 8792 on the compose network only; Caddy proxies `/zk-faucet/*`, and answers 502 there while the `zk` profile is off). It pays 1,000 test USDC + 0.05 SOL per wallet per UTC day (2 per IP, 50 per day overall) after a wallet-signed claim: the signature is base64 of the ed25519 signature over `Ringside devnet faucet v1\nwallet: <base58>\nday: <YYYY-MM-DD UTC>`. It needs its own funded keypair, a different key from the authority, copied the same way and **before** the first start (otherwise Docker creates a directory there, and the faucet logs why it cannot start and waits; the keeper is not affected). The faucet refuses a key that is any listed market's authority:
+**Tester faucet (off unless `ZK_FAUCET=1`, but its key file must exist on every Part 3 start: see P3.5).** Set `ZK_FAUCET=1` in `zk.env` to serve `/zk-faucet/claim` and `/zk-faucet/status` from the `zk-faucet` container, its own service next to the keeper, so the public faucet never shares a process with the authority key (port 8792 on the compose network only; Caddy proxies `/zk-faucet/*`, and answers 502 there while the `zk` profile is off; the faucet reads the client address from `X-Forwarded-For` only when the TCP peer is Caddy, set by `FAUCET_TRUSTED_PROXY: caddy` in the compose file, and ignores the header from any other container; it stores only an HMAC of the address under a random salt that is replaced every UTC day, never the address itself; accepted residual risk: anyone who can read the claims file during the current UTC day can reverse that day's hashes by trying addresses, since the day's salt sits in the same file). It pays 1,000 test USDC + 0.05 SOL per wallet per UTC day (2 per IP, 50 per day overall) after a wallet-signed claim: the signature is base64 of the ed25519 signature over `Ringside devnet faucet v1\nwallet: <base58>\nday: <YYYY-MM-DD UTC>`. It needs its own funded keypair, a different key from the authority, copied the same way and **before** the first start (otherwise Docker creates a directory there, and the faucet logs why it cannot start and waits; the keeper is not affected). The faucet refuses a key that is any listed market's authority:
 
 ```bash
 scp ~/zk-devnet/faucet.json root@<droplet>:/opt/ringside/zk-faucet.json
@@ -174,17 +225,21 @@ Fund its wallet with devnet SOL and test USDC in the markets' mint (its own toke
 
 ### 8. Build and serve the page at `/private`
 
-The page is built only with `VITE_ZK_PILOT=1`; without it `private.html` is not an entry and no zk or proving files are in the output (the default and the paper-only production build are unchanged). Build on the laptop, where `zk/build` exists:
+Run `zk:artifacts` before `vite build`, and copy both outputs together: the page records a hash of each proving file when it is built, and asks the user to reload rather than use any other file. The page is built only with `VITE_ZK_PILOT=1`, and that build fails if the six proving files are not there (`VITE_ZK_ALLOW_NO_PROVING=1` builds a page that cannot prove, for tests); without `VITE_ZK_PILOT` `private.html` is not an entry and no zk or proving files are in the output (the default and the paper-only production build are unchanged). Build on the laptop, where `zk/build` exists:
 
 ```bash
 cd client
 npm run zk:artifacts       # copies wasm + zkeys from zk/build to app/public/zk (the DEV keys of step 3)
-VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet \
+VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_RINGSIDE_DOMAIN=app.ringsideperps.com \
 VITE_ZK_PROGRAM_ID=$ID VITE_ZK_RPC=https://api.devnet.solana.com VITE_ZK_MARKET=1 VITE_ZK_AUTHORITY=<AUTHORITY_PUBKEY> npx vite build
 rsync -a dist-app/private.html dist-app/zk dist-app/assets root@<droplet>:/opt/ringside/zk-pilot/
 ```
 
 The `VITE_*` values are inlined into the built files under `assets/` at build time, so the copy on the droplet carries whatever the laptop's shell and `client/.env` had when you built: check them first (`VITE_ZK_PROGRAM_ID`, `VITE_ZK_RPC`, `VITE_ZK_MARKET`, `VITE_ZK_AUTHORITY`, and that `VITE_ZK_SOCIAL` is what you want), and rebuild if you change one. `VITE_ZK_AUTHORITY` is the pilot authority's public key (`solana-keygen pubkey ~/zk-devnet/authority.json`): with it set, the page opens new positions only on markets that key runs, and shows "not run by Ringside's key" on any other (existing positions there can still be refreshed, closed and settled). It is optional, but leave it out only for a local test. `VITE_ZK_RPC` is public (it is in the browser bundle): use the public devnet RPC or a key restricted to your domain. If it is not `api.devnet.solana.com`, set `ZK_CONNECT_SRC` in `zk.env` to its https and wss origins and `docker compose up -d caddy`. Then compare the zkeys: `sha256sum /opt/ringside/zk-pilot/zk/*_final.zkey` against `zkeys.sha256`.
+
+The page offers new positions only on markets the social service lists (`/social/zk/markets`): an emptied `ZK_MARKETS`, or a service that is down, leaves existing positions manageable and shows no open form. **If the social ZK routes are not turned on, build with `VITE_ZK_SOCIAL=off`**, or no open form shows.
+
+`VITE_RINGSIDE_DOMAIN` pins the website name that the unlock message and the view-key message carry (wallets show it and warn when it does not match the page). **It must never change while any position is open:** the position keys come from a signature over that text, so a different domain gives different keys and locks you out of those positions. Set it to the production host, and make sure it equals the social service's `SOCIAL_DOMAIN`, and that `ZK_CLUSTER` there (default `devnet`; only `devnet` or `mainnet` are accepted) matches the page's cluster. Without it the page falls back to its own host, for local development only. If the page is served from a host other than the pinned one, it shows a warning and signs nothing.
 
 Caddy serves `/private` from `/opt/ringside/zk-pilot` (mounted at `/srv/zk-pilot`) only when `private.html` exists there; nothing needs a restart, and until then every path answers exactly as before. The page gets its own CSP (WebAssembly, workers, the RPC origin).
 
@@ -259,7 +314,7 @@ spl-token mint <MINT> 5000000 <AUTHORITY_USDC_ACCOUNT> --mint-authority ~/zk-dev
 
 `<AUTHORITY_USDC_ACCOUNT>` is the authority's token account for `<MINT>`: `spl-token address --token <MINT> --owner <AUTHORITY_PUBKEY> --verbose --url devnet` prints it as "Associated token address" (without the recipient argument, `spl-token mint` pays the default keypair's account, not necessarily the authority's).
 
-**[laptop]** if the program was deployed before `init_market` checked for the upgrade authority, upgrade it first with a fresh devnet build (steps 2 and 4: the same `solana program deploy` command; the deploy wallet is the upgrade authority). Then build once and create BTC and ETH (major tier, defaults: LP 1,000,000 each); every run needs `--admin-keypair ~/zk-devnet/deploy-wallet.json`:
+**[laptop]** if the program was deployed before `init_market` checked for the upgrade authority, upgrade it first (the "Upgrade" section below). Then build once and create BTC and ETH (major tier, defaults: LP 1,000,000 each); every run needs `--admin-keypair ~/zk-devnet/deploy-wallet.json`:
 
 ```bash
 cd ~/ringside-zk/client && npm ci && npm run build
@@ -344,7 +399,7 @@ If the authority is low on devnet SOL: `solana airdrop 2 ~/zk-devnet/authority.j
 **[droplet]** edit `/opt/ringside/ringside/deploy/zk.env` (the keeper; never `deploy/.env`):
 
 ```
-ZK_MARKET_SOURCES=1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<M1>,5:paper:<M2>,6:paper:<M3>,7:paper:<M4>,8:paper:<M5>
+ZK_MARKET_SOURCES=1:hl:SOL|pyth:0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d,2:hl:BTC|pyth:0xe62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43,3:hl:ETH|pyth:0xff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace,4:paper:<M1>|jup:<M1>,5:paper:<M2>|jup:<M2>,6:paper:<M3>|jup:<M3>,7:paper:<M4>|jup:<M4>,8:paper:<M5>|jup:<M5>
 ZK_FAUCET=1
 ```
 
@@ -358,7 +413,8 @@ Every variable Part 3 added or changed:
 
 | Variable | File | Meaning |
 |----------|------|---------|
-| `ZK_MARKET_SOURCES` | `zk.env` | `id:hl:COIN` (Hyperliquid SOL, BTC or ETH), `id:paper:<mint>`, or `id:fixed:<usd>` (a held price, for winding a market down; e.g. `4:fixed:0.0031`), comma separated; the keeper serves exactly these ids. If unset, the old `ZK_MARKET=1` form still runs market 1 with the SOL mark |
+| `ZK_MARKET_SOURCES` | `zk.env` | `id:hl:COIN` (Hyperliquid SOL, BTC or ETH), `id:paper:<mint>`, or `id:fixed:<usd>` (a held price, for winding a market down; e.g. `4:fixed:0.0031`), comma separated; an `hl` or `paper` entry may add a check source, `id:hl:BTC|pyth:<feedId>` or `id:paper:<mint>|jup:<mint>[~bps]` (the keeper posts only while they agree; see Two-source agreement); the keeper serves exactly these ids. If unset, the old `ZK_MARKET=1` form still runs market 1 with the SOL mark |
+| `PYTH_API_KEY`, `JUPITER_API_KEY` | `zk-keeper.env` | needed by `pyth:` and `jup:` check sources respectively; the keeper refuses to start without the key a configured check kind needs |
 | `ZK_INTERVAL_SECS` | `zk.env` | seconds between keeper passes (one program scan each); the default changed from 5 to 10 (compose file and `keeper-cli --interval`). An older `zk.env` that sets it keeps its own value |
 | `ZK_PAPER_URL` | `zk.env` | the paper service as the keeper reaches it; default `http://social:8791` (leave unset). Also the default for `zk-pick-coins-cli` |
 | `ZK_MARKETS` | `zk-social.env` | `<market address>:<COIN>` list for the social `/zk/markets` route and the page's market list |
@@ -366,6 +422,7 @@ Every variable Part 3 added or changed:
 | `ZK_FAUCET_MINT` | `zk.env` | optional; the faucet's test-USDC mint, default the markets' mint |
 | `ZK_FAUCET_KEYPAIR`, `ZK_FAUCET_CLAIMS`, `ZK_FAUCET_PORT` | `zk.env` | optional; defaults `/run/zk/faucet.json`, `/data/zk-faucet/claims.json`, `8792`. The compose file mounts the key and the claims volume at those paths: leave them alone |
 | `VITE_ZK_FAUCET` | laptop, at page build time | where the page's faucet card talks to; default `<origin>/zk-faucet` (what Caddy proxies); `off` hides the card |
+| `VITE_ZK_WATCHTOWER` | laptop, at page build time | `1` makes the page warn before an open the watchtower could not cover (docs/watchtower.md); unset (default), the page says nothing about it |
 | `VITE_ZK_AUTHORITY` | laptop, at page build time | the pilot authority's public key; the page opens new positions only on markets it runs (unset: no check) |
 
 ### P3.7 Rebuild the keeper and the page
@@ -385,7 +442,7 @@ cd /opt/ringside/ringside/deploy && docker compose up -d --build social
 **[laptop]** build the page, as in step 8 (the `VITE_*` values are baked in; add `VITE_ZK_FAUCET=off` only if you want no faucet card; the page reads its market list from `/social/zk/markets`, and `VITE_ZK_MARKET=1` is only the fallback):
 
 ```bash
-cd ~/ringside-zk/client && npm run zk:artifacts && VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_ZK_PROGRAM_ID=<ID> VITE_ZK_RPC=https://api.devnet.solana.com VITE_ZK_MARKET=1 VITE_ZK_AUTHORITY=<AUTHORITY_PUBKEY> npx vite build
+cd ~/ringside-zk/client && npm run zk:artifacts && VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_RINGSIDE_DOMAIN=app.ringsideperps.com VITE_ZK_PROGRAM_ID=<ID> VITE_ZK_RPC=https://api.devnet.solana.com VITE_ZK_MARKET=1 VITE_ZK_AUTHORITY=<AUTHORITY_PUBKEY> npx vite build
 ```
 
 **[laptop]** copy it to the droplet:
@@ -429,7 +486,7 @@ If a memecoin's price source dies (no fresh price for about 24 h, delisted pool,
 
 Two optional tools, **[laptop]**, both through `client/scripts/zk-market-admin.mjs` with the authority key. Each needs `--market-id` AND `--address <market address>` (it must equal the market of that id: every market shares one authority, so a mistyped id would otherwise hit a live market), prints the id, address and current mark, and sends nothing if the read fails.
 
-- `final-mark` posts ONE `set_mark` at `<USD>`. It is only a one-off correction: use it when the keeper is stopped (or its feed is dead and you are not holding a price) and you need to push one mark, for example to let a single `fill_close` through or to fix a bad mark. It does not replace the held price of step 2. It refuses a price more than 50% away from the current mark, and refuses while the current mark is still fresh (something is posting it), unless you add `--force`.
+- `final-mark` posts `set_mark` at `<USD>`. The program bounds every `set_mark` (at most 1% of the stored mark per slot since the previous one, and at most 20% per update; no change at all in the slot of the previous one), so a price within 20% of the current mark is one post, and `--force` toward a farther price walks there in several bounded posts, waiting 20 slots (about 8 s) between them. It is only a one-off correction: use it when the keeper is stopped (or its feed is dead and you are not holding a price) and you need to push one mark, for example to let a single `fill_close` through or to fix a bad mark. It does not replace the held price of step 2. It refuses a price more than 20% away from the current mark (more than one `set_mark` may move), and refuses while the current mark is still fresh (something is posting it), unless you add `--force`. The keeper's mark-bot steps toward a far price the same way, so after a long outage the on-chain mark catches up over several ticks.
 
 ```bash
 cd ~/ringside-zk/client && node scripts/zk-market-admin.mjs final-mark --rpc https://api.devnet.solana.com --program <ID> --keypair ~/zk-devnet/authority.json --market-id <MARKET_ID> --address <MARKET_ADDRESS> --usd <USD>
@@ -445,21 +502,64 @@ Both are covered by the local end-to-end test below.
 
 ### Local end-to-end test (Part 3)
 
-**[laptop]** the multi-market, faucet and market-admin end-to-end test runs on a local validator and needs the v0 (`sbpf-solana-solana`) build of the devnet-feature program, which the local 2.3 validator can load (`target/deploy` is not touched):
+**[laptop]** the multi-market, faucet and market-admin end-to-end test runs on a local validator. It needs a `solana-test-validator` 4.3.0 or later on `PATH` (older runtimes lack the BLS12-381 syscalls, so no proof can verify) and the devnet-feature SBPFv3 build of step 2:
 
 ```bash
-cd ~/ringside-zk/client && ZK_LOCALNET_SO=<path to the v0 build .so> npm run test:zk-int-multi
+cd ~/ringside-zk/client && npm run test:zk-int-multi
 ```
+
+## Upgrade: deterministic fills, claims and insurance (market extension)
+
+**Drain first: follow `docs/zk-bls12381-cutover.md`.** The build that adds the per-market extension account (`ZkMarketExt`: the mark ring, insurance and sweep state) is also the build that switches to BLS12-381 proofs. Accounts that are not `Done` cannot be settled after the switch. There is one order, given in full with its commands in that runbook:
+
+1. Block new opens on chain, before announcing anything: `zk-market-admin.mjs block-opens` for every market, with the deployed build's IDL.
+2. Announce a deadline and delist the markets; keep the old page and keeper up.
+3. Wait until every account is `Done`.
+4. Copy the kept proving files and build the SBPFv3 program, page, keeper and social images from one commit (`require_sbpfv3` must pass).
+5. Take the page down, stop the keeper, run `zk-cutover-check.mjs`.
+6. Upgrade with `scripts/zk-upgrade.sh`.
+7. Straight away, `zk-market-admin.mjs init-ext --all`.
+8. Start the new keeper, social service and page together, then `zk-market-admin.mjs restore-tiers`.
+9. Open, refresh, close and settle the smallest tier.
+
+If waiting for the drain is not acceptable, deploy to a fresh program id instead (path B there).
+
+**The new keeper's settings.** In `deploy/zk-keeper.env`:
+- `PYTH_API_KEY` is required when any market is Pyth-priced: the keeper refuses to start without it, because Pyth fills, the in-range defence and forfeits all need Hermes' history. Without Hermes the keeper fills, defends and forfeits nothing on a Pyth market.
+- `ZK_RESOLVE_STUCK=1` is recommended for the pilot (the keeper holds the authority key). It lets the keeper end a request whose fill price can no longer be shown on chain, about a day after its window. On Authority markets `resolve_stuck_open` works only once the mark ring wrapped past the request (or the request predates the extension) and returns the collateral, with the open fee going to insurance; before that, `fill_open` ends the request. On Pyth markets it returns the whole tier. Requests that `fill_open` refunds still get the whole tier back.
+- Watch the log for `alert` lines: a pending open still unfilled a minute past its window (repeated hourly), or a Pyth forfeit the keeper held back because Hermes could not be checked.
+
+**Posted Pyth accounts.** The keeper closes every Pyth update account it posts, also when the transaction that used it fails, and with `PYTH_API_KEY` set it closes any left over (for example after a crash) at startup and every hour. To do it by hand, without running a pass:
+```bash
+cd /opt/ringside/ringside/deploy && docker compose --profile zk run --rm zk-keeper sh -c 'exec node dist/zk/keeper-cli.js --rpc "$ZK_RPC_URL" --program "$ZK_PROGRAM_ID" --keypair /run/zk/keeper.json --pyth-cleanup'
+```
+It closes only receiver accounts whose write authority is the keeper key, logs each, and exits.
+
+After the upgrade:
+- An old page fails closed on `request_open` rather than misbehaving.
+- Running grace clocks get `NotInRange` from `observe_in_range` until they restart, and the forfeit ring check starts with an empty ring, so a clock started before the extension resets rather than forfeits.
+- Existing insurance stays where it is; it can be swept only through `propose-sweep` and `execute-sweep` after the delay (1 hour on the devnet build), within the window that follows. `repay` is a permissionless crank that the keeper also runs.
+- Claim accounts appear only when a refund cannot go to the owner's USDC account.
+- **Rollback:** only before anyone opens a position on the new build (`docs/zk-bls12381-cutover.md`, "Rollback"). The old binary reads the same layouts and ignores extension and claim accounts, but claim balances can only be withdrawn by a build that has `withdraw_claim`, so keep one.
+- `scripts/zk-devnet-init.mjs` now creates the extension of a market it initialises (or finds without one), and the local end-to-end test creates it too.
 
 ## Known limitations of the pilot
 
 - **The pilot shares the app's origin.** The page (snarkjs, circomlibjs and Anchor in its bundle) runs on the paper app's origin (`https://<app domain>/private`), so a compromised pilot dependency could read the paper app's browser storage and session on that origin. Acceptable for a short devnet pilot; a separate subdomain would remove the exposure and is the better setup before anything bigger. Caddy sends the pilot its own stricter CSP on its paths only.
 - **The sign-in message is static.** Your private keys come from your wallet's signature over one fixed message (no domain in it, no rotation counter), so anyone who tricks you into signing that exact text on another site gets the keys for every position of that wallet on this program, past and future, and there is no way to rotate them. The wallet shows the requesting site, so check it. **Use a fresh wallet for the pilot**, never a wallet that holds anything else.
 - **Wallets that sign differently each time cannot be used.** The page asks the wallet to sign twice at sign-in and refuses to enable private trading if the two signatures differ (some threshold and embedded wallets do this), because the keys would change at every sign-in. Use Phantom, Backpack or Solflare.
+- **An upgrade that changes the proof system ends open positions at their collateral.** After it, the program accepts no proof for a position opened before it. Such a position can only be refunded: its owner gets the collateral back, with no profit and no loss (a request that was never filled gets its open fee back too, and a forfeited position still pays its recorded penalty). A profit that was not settled before the upgrade is not paid. The operator, who is also the LP in this pilot, chooses the date. The rule is that new opens are blocked and the date is announced first, and that the upgrade waits until every position is closed. **Close and settle before the announced date.** If you have a position that can only be refunded, take the refund at once: waiting gains nothing.
 - Public positions are permanent, and once public anyone can compute the PnL, including after close. The "Show PnL" toggle only controls whether Ringside displays it.
 - **Memecoin marks are movable and admin-controlled (Part 3).** A memecoin market's mark is the paper app's TWAP of mainnet pool prices, posted on chain by Ringside's bot with the authority key, so the admin controls it and it is not an oracle. Anyone willing to spend real money in a thin mainnet pool can move the underlying price, and with it the mark (up to 15% per TWAP window, more if sustained). Paper-app trades do not move it. On devnet only test USDC is at stake; this is not acceptable for real money.
 - **The faucet makes Sybil wallets cheap (Part 3).** Any number of fresh wallets can claim, one claim each per day. The caps (2 per IP per day, with an IPv6 address counted by its /64, and 50 claims per day overall) bound the damage, not prevent it.
 - **The faucet stores who claimed (Part 3).** For 7 days it keeps each claimant's wallet address, IP key (the IPv4 address or IPv6 /64) and day in the `zk-faucet-data` volume. Positions on chain were already linked to the wallet that opened them; side and size stay private.
+- **The page is whatever the operator uploaded (OC-16).** Caddy serves `/private` and the pilot files from `/opt/ringside/zk-pilot`, which the operator fills by hand (step 8). Nothing lets a visitor check that the served JavaScript is the reviewed build: the scripts carry no integrity attribute, no reproducible-build hash of the page is published, and there is no signed release. The pilot's CSP allows `connect-src 'self'`, so code served from this origin can send data back to it, including keys held in the page. Pilot users trust the operator to serve the reviewed build. The zkey comparison in step 8 checks the proving keys, not the page code. Publishing build hashes, or offering a pinned or locally built copy, would let users check.
+
+## Before mainnet
+
+- **The upgrade authority must be a multisig with a delay longer than the settle window.** An upgrade can cancel unsettled profit (see the limitations above), so traders need time to close and settle after an upgrade is proposed and before it can land.
+- **Traders must be able to post the Pyth fill themselves, or the keeper and the LP must be separate parties.** Today only the operator's keeper posts the Pyth update that fills a request or a close (Hermes needs a key the page does not hold, and the page's content security policy blocks it). Until that changes, whoever runs the keeper decides when a request is filled. After the stuck period (`STUCK_OPEN_SLOTS`) the authority can still choose between a late fill at the original price and the full-tier refund of `resolve_stuck_open`; the refund removes only the fee bonus of holding a request back, not that choice. Either let the page post Pyth updates (for example through a same-origin Hermes proxy) so any trader can fill their own request, or keep the keeper and the LP capital with different parties. The keeper already reports pending opens left unfilled past their window.
+- On Authority markets (devnet only) the authority also controls when the mark ring wraps, so the backstop there trusts the authority as the mark setter is trusted.
 
 ## Stop and rollback
 
@@ -477,7 +577,7 @@ These lines are the page's own text (`client/src/zk/page/copy.ts`), word for wor
 - This is a devnet pilot. Nothing here is real money, and it may be reset at any time.
 - The proving keys are DEV keys from a single-contributor setup. Do not trust them with anything of value.
 - What is public: your collateral tier, the entry and exit times, your price range, and your settled PnL on chain.
-- What stays private: your side and size, while you do not make the position public. Proofs are made on this device only.
+- What stays private: your side and size, while the position is open and you do not make it public. Settling it reveals them too, unless the payout is 0 or reaches its cap. Proofs are made on this device only.
 - If you make a position public, its side, size and entry become public permanently, and anyone can then work out its PnL, including after it closes.
 - Ringside's capital is the LP: you trade against it, not against other traders.
 - The admin controls the devnet price. It is set by a bot (Hyperliquid mid prices for SOL, BTC and ETH; see the memecoin note for memecoins) and is not an oracle.

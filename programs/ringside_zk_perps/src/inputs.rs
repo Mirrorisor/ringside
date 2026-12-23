@@ -2,6 +2,9 @@
 //! (never from the caller), in exactly the order of the circuits' `component main {public [...]}`.
 //! Integers are 32-byte big-endian field elements; 32-byte keys are split into two 128-bit halves
 //! (big-endian, high half first), as `zk/spec/encode.mjs` `splitKey`.
+//!
+//! Changing what is encoded here, or its order, retires every open position's proofs even under the same verifying keys. The key
+//! fingerprint cannot show that, so it needs a new proof version: `zk/scripts/new-proof-version.mjs --same-keys "<what changed>"`.
 
 use anchor_lang::prelude::Pubkey;
 

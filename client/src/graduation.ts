@@ -164,6 +164,12 @@ export interface CurveState {
   createdTs: bigint;
   /** The locked 80% of creator fees (lamports). 0 for an account too short to hold it. */
   creatorFeesLocked: bigint;
+  /** Opening window state: 0 none, 1 window open, 2 crossed. 0 for an account too short to hold it. */
+  openingStatus: number;
+  /** Slot the opening window closes (0 when there is none). */
+  windowEndSlot: bigint;
+  /** Slot of the cross (0 before it and with no window). */
+  openedSlot: bigint;
 }
 
 /**
@@ -175,7 +181,9 @@ export const CREATOR_FEE_FORFEIT_SECONDS = 30n * 24n * 3600n;
 /**
  * Curve: disc | mint | creator | name | symbol | uri (borsh strings) | virtual_sol | virtual_tokens | real_sol | real_tokens |
  * fees_owed | dev_locked | dev_unlock_ts | complete | migrated | created_slot | created_ts | price_cumulative u128 |
- * last_price u128 | last_slot | observations 32 x (u64 + u128) | obs_index | obs_count | bump | creator_fees_locked.
+ * last_price u128 | last_slot | observations 32 x (u64 + u128) | obs_index | obs_count | bump | creator_fees_locked |
+ * window_end_slot | batch_cap_tokens | batch_gross_lamports | batch_depositors | batch_tokens_out | batch_spent_lamports |
+ * opened_slot | dev_deposit_lamports | opening_status u8.
  */
 export function decodeCurve(key: Address, d: Uint8Array): CurveState {
   const v = new DataView(d.buffer, d.byteOffset, d.byteLength);
@@ -189,7 +197,13 @@ export function decodeCurve(key: Address, d: Uint8Array): CurveState {
   const lockedAt = o + 2 + 8 + 8 + 16 + 16 + 8 + 32 * 24 + 3;
   // An account too short to hold the field (not yet resized) reads as 0.
   const creatorFeesLocked = lockedAt + 8 <= d.byteLength ? v.getBigUint64(lockedAt, true) : 0n;
-  return { key, mint, virtualSol, virtualTokens, realSol, complete: d[o] !== 0, migrated: d[o + 1] !== 0, createdTs, creatorFeesLocked };
+  // The opening-window fields follow; an account from before them reads as "no window".
+  const windowAt = lockedAt + 8, statusAt = windowAt + 8 * 8;
+  const hasOpening = statusAt + 1 <= d.byteLength;
+  const windowEndSlot = hasOpening ? v.getBigUint64(windowAt, true) : 0n;
+  const openingStatus = hasOpening ? d[statusAt] : 0;
+  const openedSlot = hasOpening ? v.getBigUint64(windowAt + 8 * 6, true) : 0n;
+  return { key, mint, virtualSol, virtualTokens, realSol, complete: d[o] !== 0, migrated: d[o + 1] !== 0, createdTs, creatorFeesLocked, openingStatus, windowEndSlot, openedSlot };
 }
 
 /** Global: disc | authority | fee_recipient | … */

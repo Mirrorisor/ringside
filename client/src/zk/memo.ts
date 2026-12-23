@@ -5,7 +5,9 @@ import { randomBytes } from "@noble/hashes/utils.js";
 export interface MemoPlain { side: number; N: bigint; tierIndex: number; widthBps: number }
 
 export const MEMO_LEN = 64;
-const NONCE = 24;
+/** The memo starts with its random nonce, in the clear; the commitment salt is derived from it (opening.ts). */
+export const MEMO_NONCE_LEN = 24;
+const NONCE = MEMO_NONCE_LEN;
 
 /** 24-byte nonce || ciphertext(24-byte plaintext) || 16-byte tag; AAD = account pubkey. */
 export function sealMemo(memoKey: Uint8Array, account: PublicKey, plain: MemoPlain): Uint8Array {

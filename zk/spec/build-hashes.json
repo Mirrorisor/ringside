@@ -1,0 +1,22 @@
+{
+  "curve": "bls12381",
+  "tools": {
+    "circom2": "0.2.23",
+    "circomlib": "2.0.5",
+    "snarkjs": "0.7.6"
+  },
+  "circuits": {
+    "open": {
+      "r1cs": "028cc5b9bce81d3b3cf5135b8b97394b34441299adc100956c65d9bcdd2e274c",
+      "wasm": "da598449213cc19311afd5138eff4537c10d846e308e7d110515255346175028"
+    },
+    "refresh": {
+      "r1cs": "d27750e745ee1cda8b1ddfabae096ac4122a679116358ad0cd7d4240a0b95c4c",
+      "wasm": "7c29f14fbc7d16d1c8e73546c113aa1da71b5949aa062758995cedd6f7b23f2b"
+    },
+    "settle": {
+      "r1cs": "18fbfc8f76c5463f654bbd56e60a6127bf6b6011a27c667514254b49b6e74a79",
+      "wasm": "a45c4e690b462c2c379941a2787a11fa717ab51bf912293f692205d617e2093d"
+    }
+  }
+}
