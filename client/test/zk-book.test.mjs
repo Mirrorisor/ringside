@@ -2,14 +2,17 @@
 // daily realised skew once k positions settled, and the /zk/skew routes.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { createServer } from "node:http";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { decodeZkTx, inferSideSize, ixDiscriminator, zkIxTable, ZkBook } from "../dist/indexer/zk-book.js";
+import { decodeZkTx, inferSideSize, ixDiscriminator, rpcCloseState, zkBookSettings, zkIxTable, ZkBook } from "../dist/indexer/zk-book.js";
 import { createIndexerServer } from "../dist/indexer/server.js";
 import { SqliteStore } from "../dist/indexer/store.js";
 import { anchor } from "../dist/perps/anchor.js";
+import { DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH } from "../dist/cluster.js";
 
 const idl = JSON.parse(readFileSync(new URL("../../target/idl/ringside_zk_perps.json", import.meta.url)));
 const table = zkIxTable(idl);
@@ -42,7 +45,7 @@ test("discriminators match Anchor's sha256('global:<name>') and the IDL", () => 
     if (!ix.discriminator) continue;
     assert.equal(ixDiscriminator(ix.name), Buffer.from(ix.discriminator).toString("hex"), ix.name);
   }
-  assert.equal(table.size, 7);
+  assert.equal(table.size, 9);
 });
 
 test("decodeZkTx: finds followed instructions, inner ones too, reads settle's p, skips failed and foreign", () => {
@@ -199,4 +202,208 @@ test("server: webhook feeds the book and /zk/skew serves it; off unless configur
     assert.equal((await fetch(`${base}/zk/skew/not-an-address`)).status, 400);
     assert.equal((await fetch(`http://127.0.0.1:${plain.address().port}/zk/skew/${market}`)).status, 404);
   } finally { server.close(); plain.close(); }
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// On top of main: refunds and reverted closes, what may be published, and how the service is switched on.
+
+const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const DAY = Date.UTC(2026, 11, 10) / 1000;
+const settledAt = (day, h = 12) => day + h * 3600;
+
+/** `long` longs and `short` shorts of 1,000 USDC each, settled at `ts`, as events; their close states go into `states`. */
+function positions(states, market, long, short, ts) {
+  const out = [];
+  for (const [side, count, M] of [[0n, long, Q * 110n], [1n, short, Q * 90n]]) {
+    for (let i = 0; i < count; i++) {
+      const account = addr();
+      const st = { C: 1_000_000_000n, E: Q * 100n, M, Iclose: 0n, Isnap: 0n, maxPayoutMult: 10n };
+      states.set(account, st);
+      out.push({ kind: "settle", signature: `s-${account}`, ts, market, account, p: payout({ side, N: 1_000_000_000n, ...st }) });
+    }
+  }
+  return out;
+}
+
+function clockedBook(o) {
+  const states = new Map(), clock = { t: DAY };
+  const book = new ZkBook({ closeState: async (a) => states.get(a) ?? null, now: () => clock.t, ...o });
+  return { book, states, clock };
+}
+
+test("decodeZkTx: a fill_open that pays out of the vault is a refund, and the refund instructions are followed", async () => {
+  const market = addr(), account = addr();
+  const opened = ixFor("fill_open", market, account);
+  const refunded = { ...ixFor("fill_open", market, addr()), innerInstructions: [{ programId: TOKEN_PROGRAM, accounts: [], data: "" }] };
+  const events = decodeZkTx({ signature: "r1", timestamp: DAY, instructions: [opened, refunded, ixFor("refund_outdated", market, addr()), ixFor("resolve_stuck_open", market, addr())] }, PROGRAM, table);
+  assert.deepEqual(events.map((e) => [e.kind, !!e.refund]), [["fill_open", false], ["fill_open", true], ["refund_outdated", true], ["resolve_stuck_open", true]]);
+  const { book } = closedBook(1);
+  book.add(events);
+  await book.idle();
+  assert.deepEqual(book.activity(market), [{ day: "2026-12-10", opens: 1, closes: 0, forfeits: 0, settles: 0, refunds: 3 }]);
+});
+
+test("rpcCloseState: only a closed, forfeited or settled account has a close mark", async () => {
+  const coder = new anchor.BorshAccountsCoder(idl);
+  const BN = anchor.BN;
+  const fields = idl.types.find((t) => t.name === "ZkAccount").type.fields;
+  const zero = (type) => {
+    if (type === "pubkey") return new anchor.web3.PublicKey(new Uint8Array(32));
+    if (type === "u8" || type === "u16" || type === "u32") return 0;
+    if (type.array) return Array(type.array[1]).fill(0);
+    if (type.defined) return { Open: {} };
+    return new BN(0);
+  };
+  const accounts = new Map();
+  const put = async (status, mark, owner = PROGRAM) => {
+    const rec = Object.fromEntries(fields.map((f) => [f.name, zero(f.type)]));
+    Object.assign(rec, { status: { [status]: {} }, collateral: new BN(5), entry_q64: new BN(7), close_mark_q64: new BN(mark), close_index: new BN(3), funding_snapshot: new BN(2), max_payout_mult: 10 });
+    const key = addr();
+    accounts.set(key, { owner, data: [(await coder.encode("ZkAccount", rec)).toString("base64"), "base64"], lamports: 1, executable: false, rentEpoch: 0 });
+    return key;
+  };
+  const rpc = createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      const { id, params } = JSON.parse(body);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id, result: { context: { slot: 1 }, value: accounts.get(params[0]) ?? null } }));
+    });
+  });
+  await new Promise((r) => rpc.listen(0, "127.0.0.1", r));
+  try {
+    const read = rpcCloseState({ rpcUrl: `http://127.0.0.1:${rpc.address().port}`, programId: PROGRAM, idl });
+    for (const status of ["Closed", "Forfeited", "Done"]) {
+      assert.deepEqual(await read(await put(status, 9)), { C: 5n, E: 7n, M: 9n, Iclose: 3n, Isnap: 2n, maxPayoutMult: 10n }, status);
+    }
+    // While a close is pending, close_mark_q64 holds the request time, not a mark.
+    for (const status of ["PendingOpen", "Open", "PendingClose"]) assert.equal(await read(await put(status, 1_765_000_000)), null, status);
+    assert.equal(await read(await put("Done", 0)), null, "a refunded account has no close mark");
+    assert.equal(await read(await put("Closed", 9, addr())), null, "another program's account");
+  } finally { rpc.close(); }
+});
+
+test("skew: a day is published only once it is over, and never changes after that", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zkbook-"));
+  try {
+    const file = join(dir, "book.json");
+    const { book, states, clock } = clockedBook({ k: 10, file });
+    const market = addr();
+    clock.t = settledAt(DAY, 13);
+    book.add(positions(states, market, 6, 6, settledAt(DAY)));
+    await book.idle();
+    assert.deepEqual(book.skew(market), [], "the day is still running");
+    clock.t = DAY + 86_400 + 60;
+    assert.deepEqual(book.skew(market), [], "just after midnight late events may still arrive");
+    clock.t = DAY + 86_400 + 3_600;
+    const first = book.skew(market);
+    assert.equal(first.length, 1);
+    assert.equal(first[0].settled, 12);
+    // A later arrival for a published day would be the difference between two answers, so it is left out.
+    book.add(positions(states, market, 1, 0, settledAt(DAY, 23)));
+    await book.idle();
+    assert.deepEqual(book.skew(market), first);
+    const again = new ZkBook({ k: 10, file, closeState: async () => null, now: () => clock.t });
+    assert.deepEqual(again.skew(market), first);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("skew: at k = 10 a day with fewer than 3 positions on either side is withheld", async () => {
+  for (const [long, short, published] of [[9, 1, false], [8, 2, false], [2, 8, false], [10, 0, false], [0, 10, false], [7, 3, true], [3, 7, true]]) {
+    const { book, states, clock } = clockedBook({ k: 10 });
+    const market = addr();
+    book.add(positions(states, market, long, short, settledAt(DAY)));
+    await book.idle();
+    clock.t = DAY + 2 * 86_400;
+    assert.equal(book.skew(market).length, published ? 1 : 0, `${long} long, ${short} short`);
+  }
+});
+
+test("the book file is readable by its owner only", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zkbook-"));
+  try {
+    const file = join(dir, "book.json");
+    const { book, states } = clockedBook({ k: 10, file });
+    book.add(positions(states, addr(), 1, 0, settledAt(DAY)));
+    await book.idle();
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("zkBookSettings: off unless INDEXER_ZK_BOOK=1, and then it needs the RPC, the IDL, a file and k of at least 10", () => {
+  const all = { INDEXER_ZK_BOOK: "1", INDEXER_ZK_PROGRAM_ID: PROGRAM, INDEXER_ZK_IDL: "/idl.json", INDEXER_RPC_URL: "http://rpc", INDEXER_ZK_BOOK_FILE: "/book.json" };
+  assert.deepEqual(zkBookSettings(all), { programId: PROGRAM, idlPath: "/idl.json", rpcUrl: "http://rpc", file: "/book.json", k: 10 });
+  assert.equal(zkBookSettings({ ...all, INDEXER_ZK_SKEW_K: "25" }).k, 25);
+  assert.equal(zkBookSettings({}), null);
+  // The agent read API uses the same three variables: they alone must not switch the book on.
+  assert.equal(zkBookSettings({ ...all, INDEXER_ZK_BOOK: undefined }), null);
+  assert.equal(zkBookSettings({ ...all, INDEXER_ZK_BOOK: "true" }), null);
+  for (const name of ["INDEXER_ZK_PROGRAM_ID", "INDEXER_ZK_IDL", "INDEXER_RPC_URL", "INDEXER_ZK_BOOK_FILE"]) {
+    assert.throws(() => zkBookSettings({ ...all, [name]: "" }), new RegExp(name), name);
+  }
+  for (const k of ["9", "1", "0", "-1", "ten"]) assert.throws(() => zkBookSettings({ ...all, INDEXER_ZK_SKEW_K: k }), /INDEXER_ZK_SKEW_K/, k);
+});
+
+/** A node that answers the genesis hash. */
+async function node(genesis) {
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(body).id, result: genesis }));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return { server, url: `http://127.0.0.1:${server.address().port}` };
+}
+
+/** Starts the indexer and resolves once it listens (with its port) or exits. */
+function indexer(env) {
+  return new Promise((resolve) => {
+    const port = 20_000 + Math.floor(Math.random() * 20_000);
+    const p = spawn(process.execPath, [new URL("../dist/indexer/main.js", import.meta.url).pathname], { env: { PATH: process.env.PATH, INDEXER_PORT: String(port), HELIUS_WEBHOOK_SECRET: "s".repeat(16), ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    const done = (up) => { clearTimeout(timer); resolve({ up, port, out, kill: () => p.kill("SIGKILL") }); };
+    const timer = setTimeout(() => done(false), 20_000);
+    const read = (d) => { out += d; if (/listening on/.test(out)) done(true); };
+    p.stdout.on("data", read);
+    p.stderr.on("data", read);
+    p.on("exit", () => done(false));
+  });
+}
+
+test("indexer service: the agent read API's settings alone do not serve /zk/skew; INDEXER_ZK_BOOK=1 does, on devnet only", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zkbook-"));
+  const devnet = await node(DEVNET_GENESIS_HASH), mainnet = await node(MAINNET_GENESIS_HASH);
+  const base = { INDEXER_ZK_PROGRAM_ID: PROGRAM, INDEXER_ZK_IDL: new URL("../../target/idl/ringside_zk_perps.json", import.meta.url).pathname, INDEXER_RPC_URL: devnet.url };
+  const status = async (s) => (await fetch(`http://127.0.0.1:${s.port}/zk/skew`)).status;
+  const running = [];
+  try {
+    for (const [extra, want] of [[{}, 404], [{ INDEXER_ZK_BOOK: "1", INDEXER_ZK_BOOK_FILE: join(dir, "book.json") }, 200]]) {
+      const s = await indexer({ ...base, INDEXER_DB: join(dir, `${want}.db`), ...extra });
+      running.push(s);
+      assert.ok(s.up, s.out);
+      assert.equal(await status(s), want);
+    }
+    const s = await indexer({ ...base, INDEXER_RPC_URL: mainnet.url, INDEXER_DB: join(dir, "m.db"), INDEXER_ZK_BOOK: "1", INDEXER_ZK_BOOK_FILE: join(dir, "m.json") });
+    running.push(s);
+    assert.equal(s.up, false);
+    assert.match(s.out, /devnet only/);
+  } finally {
+    for (const s of running) s.kill();
+    devnet.server.close(); mainnet.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("server: /zk/skew answers 503 while the cluster is not confirmed as devnet", async () => {
+  const { book } = closedBook(10);
+  const server = createIndexerServer({ store: new SqliteStore(":memory:"), webhookSecret: "s3cret", rateLimit: false, agentEnabled: () => false, zkBook: { book, programId: PROGRAM, table } });
+  server.listen(0);
+  await new Promise((r) => server.once("listening", r));
+  try {
+    for (const path of ["/zk/skew", `/zk/skew/${addr()}`]) assert.equal((await fetch(`http://127.0.0.1:${server.address().port}${path}`)).status, 503, path);
+  } finally { server.close(); }
 });

@@ -11,6 +11,10 @@
  *   INDEXER_SIGNER_QUEUE_MAX      pending lookups kept at most (default 1000; the oldest are dropped, counted in /health)
  *   INDEXER_SIGNER_MIN_INTERVAL_MS  gap between RPC lookups (default 100)
  *   INDEXER_TRUST_PROXY=1         key clients by the last X-Forwarded-For entry (behind one trusted proxy)
+ *   INDEXER_ZK_BOOK=1             private book: /zk/skew (off by default, devnet only). Needs INDEXER_RPC_URL and:
+ *     INDEXER_ZK_PROGRAM_ID, INDEXER_ZK_IDL   the private perps program and its IDL (these also switch on the agent read API)
+ *     INDEXER_ZK_BOOK_FILE        JSON file the book is kept in
+ *     INDEXER_ZK_SKEW_K           positions a day needs before its skew is published (default and minimum 10)
  */
 import { devnetGate, type DevnetGate } from "../devnet-gate.js";
 import { FilePending, RedisPending, RespClient, lockStateFile } from "../budget.js";
@@ -20,7 +24,7 @@ import { HttpSettler } from "../credits/issuer.js";
 import { DEVNET_USDC, storeChoiceProblem } from "../facilitator.js";
 import { isAddress } from "./helius.js";
 import { createIndexerServer, DEFAULT_RATE_LIMIT, DEFAULT_REQUEST_TIMEOUT_MS, type IndexerOptions } from "./server.js";
-import { rpcCloseState, ZkBook, zkIxTable } from "./zk-book.js";
+import { rpcCloseState, ZkBook, zkBookSettings, zkIxTable } from "./zk-book.js";
 import { DEFAULT_SIGNER_MIN_INTERVAL_MS, DEFAULT_SIGNER_QUEUE_MAX, RpcSignerPort, SignerQueue } from "./signers.js";
 import { SqliteStore } from "./store.js";
 import { readFileSync } from "node:fs";
@@ -125,22 +129,14 @@ if (process.env.INDEXER_PAID_READS === "1") {
 const hostedMcp = agentMarkets && process.env.INDEXER_HOSTED_MCP === "1"
   ? new HostedMcp({ markets: agentMarkets, programId: zkProgramId, cluster: "devnet", idl: JSON.parse(readFileSync(process.env.INDEXER_ZK_IDL!, "utf8")), paidReads })
   : undefined;
-// Private book (risk total plan, R PR1): set INDEXER_ZK_PROGRAM_ID and INDEXER_ZK_IDL (and INDEXER_RPC_URL for settles).
+// Private book (risk total plan, R PR1): on when INDEXER_ZK_BOOK=1. It needs the agent read API's three settings, so it is under
+// the same devnet gate, plus a file of its own.
+const bookSettings = zkBookSettings(process.env);
 let zkBook: IndexerOptions["zkBook"];
-if (zkProgramId) {
-  const idlPath = process.env.INDEXER_ZK_IDL ?? "";
-  if (!idlPath) throw new Error("INDEXER_ZK_IDL is required with INDEXER_ZK_PROGRAM_ID");
-  if (!rpcUrl) throw new Error("INDEXER_RPC_URL is required with INDEXER_ZK_PROGRAM_ID (settles read the closed account)");
-  const idl = JSON.parse(readFileSync(idlPath, "utf8"));
-  zkBook = {
-    programId: zkProgramId,
-    table: zkIxTable(idl),
-    book: new ZkBook({
-      k: intEnv("INDEXER_ZK_SKEW_K", 10),
-      file: process.env.INDEXER_ZK_BOOK_FILE || undefined,
-      closeState: rpcCloseState({ rpcUrl, programId: zkProgramId, idl }),
-    }),
-  };
+if (bookSettings) {
+  const { programId, rpcUrl, file, k } = bookSettings;
+  const idl = JSON.parse(readFileSync(bookSettings.idlPath, "utf8"));
+  zkBook = { programId, table: zkIxTable(idl), book: new ZkBook({ k, file, closeState: rpcCloseState({ rpcUrl, programId, idl }) }) };
 }
 const server = createIndexerServer({
   store,

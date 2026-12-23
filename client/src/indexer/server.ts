@@ -9,7 +9,7 @@
  *   GET  /creator/:wallet?limit=20   launch history: coins launched / dead within 24h / graduated, recent coins
  *   GET  /leaderboard?window=7d&by=pnl&limit=50
  *   GET  /health
- *   GET  /zk/skew, /zk/skew/:market   private book: daily realised skew once k positions settled (when enabled)
+ *   GET  /zk/skew, /zk/skew/:market   private book: realised skew of finished UTC days (off by default, devnet only)
  *
  * Read endpoints are rate limited per client IP (in memory, fixed window;
  * IPv6 clients are keyed by their /64) and /leaderboard and /token flags
@@ -296,7 +296,7 @@ export function createIndexerServer(opts: IndexerOptions): Server {
       if (req.method !== "POST") throw new HttpError(405, "method not allowed");
       return webhook(req, res);
     }
-    const agentPath = (path === HOSTED_MCP_PATH && !!opts.hostedMcp) || (!!opts.agentMarkets && (path === AGENT_PATHS.llms || path === AGENT_PATHS.openapi || path === AGENT_PATHS.markets || /^\/agent\/markets\/\d{1,10}$/.test(path)));
+    const agentPath = (path === HOSTED_MCP_PATH && !!opts.hostedMcp) || (!!opts.zkBook && (path === "/zk/skew" || path.startsWith("/zk/skew/"))) || (!!opts.agentMarkets && (path === AGENT_PATHS.llms || path === AGENT_PATHS.openapi || path === AGENT_PATHS.markets || /^\/agent\/markets\/\d{1,10}$/.test(path)));
     if (agentPath && opts.agentEnabled && !opts.agentEnabled()) return send(res, 503, { error: "agent_api_unavailable", message: "The agent API is off for now." });
     if (path === HOSTED_MCP_PATH && opts.hostedMcp) {
       if (req.method !== "POST") throw new HttpError(405, "method not allowed");

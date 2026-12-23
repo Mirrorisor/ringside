@@ -1,9 +1,11 @@
 /**
  * Private book indexer for ringside_zk_perps (risk total plan, R PR1).
  *
- * Decodes the program's opens, closes, forfeits and settles from Helius transactions, works out the side and
+ * Decodes the program's opens, closes, forfeits, refunds and settles from Helius transactions, works out the side and
  * notional of each settled position from public fields only, and publishes realised skew per market per UTC
- * day once at least `k` positions with a known side settled that day (decision 6: k = 10).
+ * day: only once the day is over, only with at least `k` positions of known side (decision 6: k = 10) of which
+ * at least three tenths of `k` (3 at k = 10) are on each side, and never changed after that. So no published
+ * figure, and no difference between two answers, is made of only one or two positions.
  *
  * Why this reveals nothing new: `settle` publishes the payout `p`, and the account already holds the collateral,
  * entry, close mark and both funding indexes in the clear. The settle circuit fixes
@@ -14,7 +16,7 @@
  * The side × size of a still-open position is never computed here: nothing about it is public.
  */
 import { createHash } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { anchor, type Idl } from "../perps/anchor.js";
 import { isAddress } from "./helius.js";
 import type { HeliusEnhancedTransaction, HeliusInstruction } from "./types.js";
@@ -23,7 +25,7 @@ const F = 10n ** 12n; // FUNDING_SCALE
 const bs58 = anchor.utils.bytes.bs58;
 
 /** The instructions the book follows, by Anchor name. */
-export const ZK_BOOK_IXS = ["request_open", "fill_open", "request_close", "fill_close", "forfeit", "settle", "sweep_unclaimed"] as const;
+export const ZK_BOOK_IXS = ["request_open", "fill_open", "request_close", "fill_close", "forfeit", "settle", "sweep_unclaimed", "resolve_stuck_open", "refund_outdated"] as const;
 export type ZkBookIx = (typeof ZK_BOOK_IXS)[number];
 
 export interface ZkEvent {
@@ -34,7 +36,12 @@ export interface ZkEvent {
   account: string;
   /** settle only: the payout the proof states, USDC base units. */
   p?: bigint;
+  /** The instruction returned a position's money without a payout: a refused or outdated position. */
+  refund?: boolean;
 }
+
+/** SPL Token. A `fill_open` that opens a position moves no tokens; one that refunds it pays from the vault. */
+const TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 
 interface IdlLike { instructions: { name: string; accounts: { name: string }[] }[] }
 
@@ -85,6 +92,7 @@ export function decodeZkTx(tx: HeliusEnhancedTransaction, programId: string, tab
       if (data.length < 16) continue;
       ev.p = Buffer.from(data).readBigUInt64LE(8);
     }
+    if (hit.name === "resolve_stuck_open" || hit.name === "refund_outdated" || (hit.name === "fill_open" && flatten(ix.innerInstructions).some((i) => i.programId === TOKEN_PROGRAM_ID))) ev.refund = true;
     out.push(ev);
   }
   return out;
@@ -159,7 +167,8 @@ export interface Settled {
   clamped: boolean;
 }
 
-export interface DayCounts { opens: number; closes: number; forfeits: number; settles: number }
+/** Successful instruction calls of a day. `refunds` is absent while there are none. */
+export interface DayCounts { opens: number; closes: number; forfeits: number; settles: number; refunds?: number }
 
 export interface SkewDay {
   day: string; // YYYY-MM-DD, UTC, by settle time
@@ -174,6 +183,8 @@ export interface SkewDay {
 export interface ZkBookOptions {
   /** Days with fewer settled positions of known side are not published (decision 6). */
   k?: number;
+  /** Unix seconds. */
+  now?: () => number;
   /** Fetches the public close fields of an account; null when it is gone or not a ZkAccount. */
   closeState: (account: string) => Promise<CloseState | null>;
   /** JSON file the book survives restarts in. */
@@ -181,6 +192,12 @@ export interface ZkBookOptions {
 }
 
 const dayOf = (ts: number) => new Date(ts * 1000).toISOString().slice(0, 10);
+const dayEnd = (day: string) => Date.parse(`${day}T00:00:00Z`) / 1000 + 86_400;
+
+/** How long after a UTC day ends its skew is first published: time for late webhooks and account reads. */
+export const PUBLISH_DELAY_SECS = 3_600;
+/** The smallest k the service accepts. */
+export const MIN_SKEW_K = 10;
 
 /**
  * In-memory book with optional JSON persistence. The close state is fetched when the close fills (fill_close or
@@ -194,6 +211,7 @@ export class ZkBook {
   private pendingSettles: ZkEvent[] = [];
   private settled: Settled[] = [];
   private counts = new Map<string, DayCounts>(); // market|day
+  private published = new Map<string, SkewDay>(); // market|day, frozen at first publication
   private chain: Promise<void> = Promise.resolve();
 
   constructor(private o: ZkBookOptions) {
@@ -211,11 +229,14 @@ export class ZkBook {
       fresh++;
       const ck = `${ev.market}|${dayOf(ev.ts)}`;
       const c = this.counts.get(ck) ?? { opens: 0, closes: 0, forfeits: 0, settles: 0 };
-      if (ev.kind === "fill_open") c.opens++;
+      if (ev.refund) c.refunds = (c.refunds ?? 0) + 1;
+      else if (ev.kind === "fill_open") c.opens++;
       else if (ev.kind === "fill_close") c.closes++;
       else if (ev.kind === "forfeit") c.forfeits++;
       else if (ev.kind === "settle") c.settles++;
       this.counts.set(ck, c);
+      // The account is done, or (after `close_account`) about to hold another position: a cached close is stale.
+      if (ev.kind === "fill_open" || ev.kind === "sweep_unclaimed" || ev.refund) this.enqueue(async () => { this.closes.delete(ev.account); });
       if (ev.kind === "fill_close" || ev.kind === "forfeit") this.enqueue(() => this.cacheClose(ev.account));
       if (ev.kind === "settle") { this.pendingSettles.push(ev); this.enqueue(() => this.resolveSettles()); }
     }
@@ -253,25 +274,37 @@ export class ZkBook {
     if (this.o.file && todo.length) this.save(this.o.file);
   }
 
-  /** Daily realised skew for one market, oldest first, only days with at least k known sides. */
+  /**
+   * Daily realised skew for one market, oldest first. A day is published once it is over (plus PUBLISH_DELAY_SECS)
+   * with at least k known sides, at least floor(3k/10) of them on each side. What is published is kept as it was:
+   * a position that arrives later is left out, since it would be the difference between two answers.
+   */
   skew(market: string): SkewDay[] {
-    const days = new Map<string, { settled: number; unknown: number; long: bigint; short: bigint }>();
+    const now = (this.o.now ?? (() => Date.now() / 1000))();
+    const minSide = Math.floor((this.k * 3) / 10);
+    const days = new Map<string, { longs: number; shorts: number; unknown: number; long: bigint; short: bigint }>();
     for (const s of this.settled) {
       if (s.market !== market) continue;
       const d = dayOf(s.ts);
-      const row = days.get(d) ?? { settled: 0, unknown: 0, long: 0n, short: 0n };
-      if (s.side === "long") { row.settled++; row.long += BigInt(s.n); }
-      else if (s.side === "short") { row.settled++; row.short += BigInt(s.n); }
+      if (this.published.has(`${market}|${d}`) || now < dayEnd(d) + PUBLISH_DELAY_SECS) continue;
+      const row = days.get(d) ?? { longs: 0, shorts: 0, unknown: 0, long: 0n, short: 0n };
+      if (s.side === "long") { row.longs++; row.long += BigInt(s.n); }
+      else if (s.side === "short") { row.shorts++; row.short += BigInt(s.n); }
       else row.unknown++;
       days.set(d, row);
     }
-    return [...days.entries()].filter(([, r]) => r.settled >= this.k).sort(([a], [b]) => (a < b ? -1 : 1)).map(([day, r]) => {
+    let fresh = false;
+    for (const [day, r] of days) {
+      if (r.longs + r.shorts < this.k || r.longs < minSide || r.shorts < minSide) continue;
       const gross = r.long + r.short;
-      return {
-        day, settled: r.settled, unknown: r.unknown, long: String(r.long), short: String(r.short), net: String(r.long - r.short),
+      this.published.set(`${market}|${day}`, {
+        day, settled: r.longs + r.shorts, unknown: r.unknown, long: String(r.long), short: String(r.short), net: String(r.long - r.short),
         netShare: gross > 0n ? Number(((r.long - r.short) * 1_000_000n) / gross) / 1_000_000 : 0,
-      };
-    });
+      });
+      fresh = true;
+    }
+    if (fresh && this.o.file) this.save(this.o.file);
+    return [...this.published].filter(([key]) => key.startsWith(`${market}|`)).map(([, row]) => row).sort((a, b) => (a.day < b.day ? -1 : 1));
   }
 
   /** Opens, closes, forfeits and settles per UTC day for one market (counts are public on chain anyway). */
@@ -289,8 +322,10 @@ export class ZkBook {
   }
 
   private save(file: string) {
-    const body = JSON.stringify({ v: 1, seen: [...this.seen], settled: this.settled, counts: [...this.counts] });
-    writeFileSync(`${file}.tmp`, body);
+    const body = JSON.stringify({ v: 1, seen: [...this.seen], settled: this.settled, counts: [...this.counts], published: [...this.published] });
+    // It lists a side and size per settled position: for the owner of the service only.
+    rmSync(`${file}.tmp`, { force: true });
+    writeFileSync(`${file}.tmp`, body, { mode: 0o600, flag: "wx" });
     renameSync(`${file}.tmp`, file);
   }
 
@@ -302,10 +337,31 @@ export class ZkBook {
     this.seen = new Set(d.seen);
     this.settled = d.settled;
     this.counts = new Map(d.counts);
+    this.published = new Map(d.published ?? []);
   }
 }
 
-/** Reads `CloseState` from an RPC with the program's IDL. Accounts not owned by the program read as null. */
+/**
+ * The book's settings from the environment, or null when it is off. It is on only with INDEXER_ZK_BOOK=1: the agent read API
+ * uses the same program, IDL and RPC variables, and they alone must not switch it on.
+ */
+export function zkBookSettings(env: Record<string, string | undefined>): { programId: string; idlPath: string; rpcUrl: string; file: string; k: number } | null {
+  if (env.INDEXER_ZK_BOOK !== "1") return null;
+  const need = (name: string) => {
+    const v = env[name];
+    if (!v) throw new Error(`INDEXER_ZK_BOOK=1 needs ${name}`);
+    return v;
+  };
+  const k = env.INDEXER_ZK_SKEW_K || String(MIN_SKEW_K);
+  if (!/^\d{1,6}$/.test(k) || Number(k) < MIN_SKEW_K) throw new Error(`INDEXER_ZK_SKEW_K must be an integer of at least ${MIN_SKEW_K}`);
+  // Without a file a restart forgets what was published, and a day could then be published again with other figures.
+  return { programId: need("INDEXER_ZK_PROGRAM_ID"), idlPath: need("INDEXER_ZK_IDL"), rpcUrl: need("INDEXER_RPC_URL"), file: need("INDEXER_ZK_BOOK_FILE"), k: Number(k) };
+}
+
+/**
+ * Reads `CloseState` from an RPC with the program's IDL. Null for an account the program does not own, and for one with no
+ * close mark: only a closed, forfeited or settled account has one (a pending close holds the request time in that field).
+ */
 export function rpcCloseState(o: { rpcUrl: string; programId: string; idl: object }): (account: string) => Promise<CloseState | null> {
   const { Connection, PublicKey } = anchor.web3;
   const conn = new Connection(o.rpcUrl, { commitment: "confirmed" });
@@ -322,6 +378,8 @@ export function rpcCloseState(o: { rpcUrl: string; programId: string; idl: objec
     if (!info || !info.owner.equals(programId)) return null;
     let a: Record<string, unknown>;
     try { a = coder.decode("ZkAccount", info.data) as Record<string, unknown>; } catch { return null; }
+    const status = Object.keys((a.status ?? {}) as object)[0]?.toLowerCase();
+    if (!["closed", "forfeited", "done"].includes(status ?? "") || get(a, "close_mark_q64") === 0n) return null;
     return {
       C: get(a, "collateral"), E: get(a, "entry_q64"), M: get(a, "close_mark_q64"),
       Iclose: get(a, "close_index"), Isnap: get(a, "funding_snapshot"), maxPayoutMult: get(a, "max_payout_mult"),
