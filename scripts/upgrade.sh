@@ -89,6 +89,7 @@ solana program close --buffers --url "$RPC" 2>/dev/null | grep -i "closed\|recla
 
 # Refuse a target/deploy keypair that isn't the real program (a fresh clone's anchor
 # build makes random ones; deploying with them would create a new, useless program).
+# Launch and perps only. ringside_vaults (devnet only) is first deployed by devnet.sh and is not upgraded here.
 for p in ringside_perps ringside_launch; do
   want=$(sed -n '/^\[programs.devnet\]/,/^\[/p' Anchor.toml | awk -F'"' -v p="$p" '$0 ~ "^"p" " {print $2}')
   have=$(solana address -k target/deploy/$p-keypair.json 2>/dev/null || echo missing)

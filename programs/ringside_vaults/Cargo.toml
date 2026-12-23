@@ -1,0 +1,25 @@
+[package]
+name = "ringside_vaults"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.84"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "ringside_vaults"
+
+[features]
+default = []
+cpi = ["no-entrypoint"]
+no-entrypoint = []
+no-idl = []
+devnet = []
+# Lets the native program tests (tests/) create vaults in a build without `devnet`. The crate refuses to build for
+# SBF with it unless `devnet` is on too: it is never a way to enable vaults in a deployed build.
+vault-tests = []
+no-log-ix-name = []
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+
+[dependencies]
+anchor-lang = { version = "=0.31.1", features = ["init-if-needed"] }
+anchor-spl = "=0.31.1"

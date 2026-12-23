@@ -3707,6 +3707,7 @@ dependencies = [
  "bincode",
  "ringside_launch",
  "ringside_perps",
+ "ringside_vaults",
  "ringside_zk_perps",
  "serde_json",
  "solana-program-test",
@@ -3714,6 +3715,14 @@ dependencies = [
  "spl-associated-token-account",
  "spl-token",
  "tokio",
+]
+
+[[package]]
+name = "ringside_vaults"
+version = "0.1.0"
+dependencies = [
+ "anchor-lang",
+ "anchor-spl",
 ]
 
 [[package]]

@@ -11,11 +11,14 @@ path = "src/lib.rs"
 [features]
 # Opening windows are devnet-only: this opens them in the launch program the tests build.
 opening-tests = ["ringside_launch/opening-tests"]
+# Vaults are devnet-only: this lets the program the tests build create them.
+vault-tests = ["ringside_vaults/vault-tests"]
 
 [dev-dependencies]
 ringside_launch = { path = "../programs/ringside_launch", features = ["no-entrypoint"] }
 ringside_perps = { path = "../programs/ringside_perps", features = ["no-entrypoint"] }
 ringside_zk_perps = { path = "../programs/ringside_zk_perps", features = ["no-entrypoint", "devnet", "test-hooks"] }
+ringside_vaults = { path = "../programs/ringside_vaults", features = ["no-entrypoint"] }
 anchor-lang = "0.31.1"
 anchor-spl = "0.31.1"
 solana-program-test = "2.3"
