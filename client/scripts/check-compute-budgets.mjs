@@ -1,10 +1,12 @@
-// Checks a measure-compute.mjs result against the compute budgets the client sends: proof-verifying actions run under a
-// 400,000-unit limit (client/src/zk/program.ts), every other action under the 200,000 default. Only the rows sent one per
+// Checks a measure-compute.mjs result against the compute budgets the client sends: every action against the 400,000 ceiling of a
+// proof action or the 200,000 default, and proof-verifying actions also against the measured limits of client/src/zk/program.ts
+// (needs `npm run build`). Only the rows sent one per
 // transaction count; batches set their own limit. Exits non-zero on any row over its budget or on a result with no rows.
 //
 //   node scripts/check-compute-budgets.mjs ../docs/measurements/zk-compute-local.json
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { ATA_CREATE_CU, ZK_CU_LIMITS } from "../dist/zk/program.js";
 
 export const PROOF_BUDGET = 400_000;
 export const DEFAULT_BUDGET = 200_000;
@@ -19,11 +21,28 @@ export function overBudget(result) {
     .filter((r) => !(r.cu <= r.budget));
 }
 
+/** The client's own limit per proof action (src/zk/program.ts). The page creates the payout token account in front of a settle. */
+const CLIENT = {
+  request_open: [ZK_CU_LIMITS.requestOpen, 0],
+  refresh: [ZK_CU_LIMITS.refresh, 0],
+  refresh_delegated: [ZK_CU_LIMITS.refreshDelegated, 0],
+  settle: [ZK_CU_LIMITS.settle, ATA_CREATE_CU],
+  "settle + close_account": [ZK_CU_LIMITS.settleAndClose, ATA_CREATE_CU],
+};
+
+/** The single-action proof rows that would not fit the limit the client sends, as { action, how, cu, budget }. */
+export function overClientLimits(result) {
+  return (result.rows ?? [])
+    .filter((r) => r.actions === 1 && CLIENT[r.action])
+    .map((r) => ({ action: r.action, how: r.how, cu: r.cu, budget: CLIENT[r.action][0] - CLIENT[r.action][1] }))
+    .filter((r) => !(r.cu <= r.budget));
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const file = process.argv[2];
   if (!file) throw new Error("usage: check-compute-budgets.mjs <measurement.json>");
   const result = JSON.parse(readFileSync(file, "utf8"));
-  const bad = overBudget(result);
+  const bad = [...overBudget(result), ...overClientLimits(result)];
   for (const r of result.rows.filter((x) => x.actions === 1)) console.info(`${r.action} [${r.how}]: ${r.cu} CU`);
   if (bad.length) {
     for (const r of bad) console.error(`over budget: ${r.action} [${r.how}] used ${r.cu} of ${r.budget}`);

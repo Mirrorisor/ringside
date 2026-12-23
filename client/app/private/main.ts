@@ -9,7 +9,7 @@ import { Connection, PublicKey, Transaction, TransactionMessage, VersionedTransa
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import {
   signInMessageV2, viewKeyFingerprint, deriveKeys, newOpening, positionOpening, openMemo, sealShare, openShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, settleAndCloseIx, closeAccountIx, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
+  payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, settleAndCloseIx, closeAccountIx, parsePriorityFee, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
@@ -51,6 +51,9 @@ try { if (cfg.programId) programId = new PublicKey(cfg.programId); } catch { mis
 // @ts-ignore Vite replaces this literal expression at build time
 let expectedAuthority = ((import.meta.env.VITE_ZK_AUTHORITY ?? "") as string).trim();
 try { if (expectedAuthority) expectedAuthority = new PublicKey(expectedAuthority).toBase58(); } catch { missing.push("VITE_ZK_AUTHORITY"); }
+// Optional priority fee for proof transactions, in micro-lamports per compute unit (src/zk/program.ts). Unset on devnet.
+// @ts-ignore Vite replaces this literal expression at build time
+const priorityMicroLamports = parsePriorityFee(import.meta.env.VITE_ZK_PRIORITY_FEE as string | undefined);
 // Social service (public positions, theses). Same-origin /social by default; VITE_ZK_SOCIAL overrides; "off" disables the social sections.
 // @ts-ignore Vite replaces this literal expression at build time
 const socialCfg = ((import.meta.env.VITE_ZK_SOCIAL ?? "") as string).trim();
@@ -332,7 +335,7 @@ async function doOpen() {
     if (!bandNear(m2.view.bandBps, band.lo, band.hi, m2.view.markQ64) || !rangeOnGrid(m2.view.rangeWidthsBps, range.lo, range.hi, m2.view.markQ64))
       throw new Error(COPY.priceMoved);
     dispatch({ type: "busy", label: "Sending to the chain" });
-    await send(await requestOpenIx(p, { marketId, owner, accountId, ownerUsdc: usdc, commitment: be32(opening.commitment), tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo: opening.memo, remaining: priceRemaining(m.source) }));
+    await send(await requestOpenIx(p, { marketId, owner, accountId, ownerUsdc: usdc, commitment: be32(opening.commitment), tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo: opening.memo, remaining: priceRemaining(m.source), priceKind: m.view.priceKind, priorityMicroLamports }));
   });
 }
 const COPY_PROVING = COPY.proving;
@@ -365,7 +368,7 @@ async function doRefresh(account: string, manual: boolean) {
     dispatch({ type: "busy", label: COPY_PROVING });
     const proof = await prove("refresh", w, await files("refresh"));
     dispatch({ type: "busy", label: "Sending to the chain" });
-    await send(await refreshIx(p, { marketId, owner, accountId: big(a.accountId), lo: range.lo, hi: range.hi, iProof, proof, remaining: priceRemaining(m.source) }));
+    await send(await refreshIx(p, { marketId, owner, accountId: big(a.accountId), lo: range.lo, hi: range.hi, iProof, proof, remaining: priceRemaining(m.source), priceKind: m.view.priceKind, priorityMicroLamports }));
   });
 }
 function autoRefresh() {
@@ -418,7 +421,7 @@ async function doSettle(account: string) {
     const proof = await prove("settle", w, await files("settle"));
     dispatch({ type: "busy", label: "Sending to the chain" });
     const ata = createAssociatedTokenAccountIdempotentInstruction(owner, dest, owner, mint);
-    const args = { marketId, owner, accountId: big(a.accountId), dest, p: P, proof };
+    const args = { marketId, owner, accountId: big(a.accountId), dest, p: P, proof, priceKind: m.view.priceKind, priorityMicroLamports };
     // Settle and reclaim the rent in one transaction, unless something on the social feed still reads this account (src/zk/page/settleclose.ts).
     const { close } = settleCloseDecision(account, { socialOn: socialBase !== "", feed: await feedFor(marketId), revealed: social.revealed });
     const done = await sendSettle({
