@@ -773,7 +773,7 @@ async fn session_pyth_unusable_target_with_an_unobserved_range_break_keeps_the_r
     env.assert_conserved().await;
 }
 
-/// The late path's flag (bit 127 of close_mark_q64) and the session's opener tail (bytes 435..475) are different bytes: a
+/// The late path's flag (bit 127 of close_mark_q64) and the session's opener tail (bytes 451..491) are different bytes: a
 /// session-opened request filled late carries the flag, keeps its tail, and its close is never reverted.
 #[tokio::test]
 async fn session_late_path_sets_the_flag_and_keeps_the_opener_tail() {
