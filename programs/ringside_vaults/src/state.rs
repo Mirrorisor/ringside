@@ -35,6 +35,9 @@ pub const MAX_PERF_FEE_BPS: u16 = 2_000;
 pub const MANAGER_STAKE_BPS: u64 = 500;
 /// Smallest stake a manager can create a vault with, micro-USDC (100 USDC).
 pub const MIN_MANAGER_STAKE: u64 = 100_000_000;
+/// The shares `MIN_MANAGER_STAKE` buys at creation. Others may deposit only while the manager holds at least these:
+/// counted in shares, so a donation cannot meet it and a trading loss does not break it. No exit depends on it.
+pub const MIN_MANAGER_SHARES: u64 = MIN_MANAGER_STAKE * VIRTUAL_SHARES as u64;
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Debug, Default, PartialEq, Eq, InitSpace)]
 pub struct Mandate {
@@ -210,8 +213,10 @@ pub struct Vault {
     pub usdc_bump: u8,
     /// Layout version (`ACCOUNT_VERSION`).
     pub version: u8,
+    /// Set by the manager: no deposit from anyone else. Withdrawals keep working.
+    pub deposits_closed: bool,
     /// Zeroed; room for later fields without a resize.
-    pub _reserved: [u8; 128],
+    pub _reserved: [u8; 127],
 }
 
 impl Vault {
@@ -277,6 +282,12 @@ pub enum VaultError {
     NotUpgradeAuthority,
     #[msg("not the proposed authority")]
     NotPendingAuthority,
+    #[msg("fewer shares than the minimum asked for")]
+    TooFewShares,
+    #[msg("the manager has closed the vault to new deposits")]
+    DepositsClosed,
+    #[msg("the vault's own account cannot receive a withdrawal")]
+    PayoutToVault,
 }
 
 /// Shares minted for `amount` micro-USDC when the vault holds `assets` and `total_shares` (rounds down: the
