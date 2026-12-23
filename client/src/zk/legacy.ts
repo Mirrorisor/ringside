@@ -7,11 +7,13 @@ import { PublicKey } from "@solana/web3.js";
 import { buildPoseidon } from "circomlibjs";
 import { commitment } from "./commit.js";
 import { ZK_CURVES } from "./curve.js";
-import { masterSeed, splitKey } from "./keys.js";
+import { masterOfSeed, masterSeed, splitKey } from "./keys.js";
 import { positionOpening, type OpeningKeys } from "./opening.js";
 
 /** The master secret the pre-upgrade page derived from this unlock signature. Never log or transmit it. */
 export const legacyMasterSecret = (signature: Uint8Array): bigint => masterSeed(signature) % ZK_CURVES.bn254.r;
+/** The same from the stored seed of that sign-in (keys.ts `legacySeed`), which is what a passkey keyring carries. */
+export const legacyMasterFromSeed = (seed: Uint8Array): bigint => masterOfSeed(seed) % ZK_CURVES.bn254.r;
 
 let bn254: ReturnType<typeof buildPoseidon> | null = null;
 export async function legacyCommitment(master: bigint, account: PublicKey, side: number, N: bigint): Promise<bigint> {
@@ -28,9 +30,10 @@ const same = (x: bigint, stored: Uint8Array) => x.toString(16).padStart(64, "0")
 
 /** Which sign-in and proof system made the on-chain `stored` commitment of a position whose memo bytes `bytes` read `memo`. */
 export async function classifyOpening(
-  keys: OpeningKeys & { legacyMasterSecret: bigint }, account: PublicKey, memo: { side: number; N: bigint }, bytes: Uint8Array, stored: Uint8Array,
+  keys: OpeningKeys & { legacyMasterSecret?: bigint }, account: PublicKey, memo: { side: number; N: bigint }, bytes: Uint8Array, stored: Uint8Array,
 ): Promise<Opening> {
   const { posSecret, salt } = await positionOpening(keys, account, bytes);
   if (same(await commitment(posSecret, memo.side, memo.N, salt), stored)) return "current";
+  if (keys.legacyMasterSecret === undefined) return "foreign"; // keys that never existed under the previous proof system
   return same(await legacyCommitment(keys.legacyMasterSecret, account, memo.side, memo.N), stored) ? "preUpgrade" : "foreign";
 }

@@ -67,8 +67,9 @@ Exit prices and salts are secrets, so they are stored only encrypted: AES-256-GC
 `exitsBackupKey(memoKey, account)` (`client/src/zk/keys.ts`), with the account also in the authenticated data.
 The client's local copy under `ringside-exits-v1:<account hex>` and a backup have the same form. The key comes from the memo
 key, not from the position secret, which a refresh delegate, a watchtower file or a reveal hands out. Signing in
-again gives the same memo key, so a backup can be opened on another device; salts cannot be worked out again
-without a backup.
+or unlocking again gives the same memo key, so a backup can be opened on another device. It must be the key set
+that opened the position: after a move to a passkey, older positions still use the wallet sign-in keys. Salts
+cannot be worked out again without a backup.
 
 ## What leaks, and to whom
 

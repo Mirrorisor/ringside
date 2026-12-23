@@ -8,8 +8,8 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { commitment } from "./commit.js";
 import { bytesToBigBE } from "./field.js";
-import { positionSecret, sameKeySet } from "./keys.js";
-import { MEMO_LEN, MEMO_NONCE_LEN, openMemo, sealMemo, type MemoPlain } from "./memo.js";
+import { memoKeyVersionOf, positionSecret, sameKeySet } from "./keys.js";
+import { MEMO_KEY_V1, MEMO_LEN, MEMO_NONCE_LEN, openMemo, sealMemo, type MemoKeyVersion, type MemoPlain } from "./memo.js";
 
 const SALT_LABEL = new TextEncoder().encode("ringside-zk-salt v1");
 
@@ -36,14 +36,18 @@ export async function positionOpening(keys: OpeningKeys, account: PublicKey, mem
 /**
  * Everything a new position needs: the memo to store, the opening and the commitment. The memo is sealed first and then
  * reopened, and this throws unless it reads back as `plain`, so a bad memo stops the open before anything is proved or
- * signed. Keys of two different `deriveKeys` results are refused too. `seal` is for tests.
+ * signed. Keys of two different derivations are refused too, as is a `keyVersion` the memo key was not derived for (left out,
+ * the key's own version is used). `seal` is for tests.
  */
 export async function newOpening(
-  keys: OpeningKeys, account: PublicKey, plain: MemoPlain, { seal = sealMemo }: { seal?: typeof sealMemo } = {},
+  keys: OpeningKeys, account: PublicKey, plain: MemoPlain, { seal = sealMemo, keyVersion }: { seal?: typeof sealMemo; keyVersion?: MemoKeyVersion } = {},
 ): Promise<{ memo: Uint8Array; posSecret: bigint; salt: bigint; commitment: bigint }> {
   if (!sameKeySet(keys.masterSecret, keys.memoKey)) throw new Error("The keys come from two different sign-ins. Nothing was sent; sign in again.");
-  const memo = seal(keys.memoKey, account, plain);
-  const back = openMemo(keys.memoKey, account, memo);
+  const own = memoKeyVersionOf(keys.memoKey);
+  if (keyVersion !== undefined && own !== undefined && keyVersion !== own) throw new Error("The memo key version does not match these keys. Nothing was sent; sign in again.");
+  const version = keyVersion ?? own ?? MEMO_KEY_V1;
+  const memo = seal(keys.memoKey, account, plain, version);
+  const back = openMemo(keys.memoKey, account, memo, version);
   if (!back || back.side !== plain.side || back.N !== plain.N || back.tierIndex !== plain.tierIndex || back.widthBps !== plain.widthBps) {
     throw new Error("The position memo did not read back as written. Nothing was sent; try again.");
   }

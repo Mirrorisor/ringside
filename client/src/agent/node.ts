@@ -67,7 +67,10 @@ export function parseGuard(g: unknown): GuardLimits {
   };
 }
 
-/** Signs the page's own sign-in message with the kit's key, so the kit finds the same positions the page would. */
+/**
+ * Keys from the kit key's signature over the older sign-in message (no domain). They are NOT the page's keys, so the page
+ * can't open the kit's positions, and the kit makes no keyring and asks for no recovery code. Give an agent its own wallet.
+ */
 export async function kitKeys(kp: Keypair, programId: PublicKey, cluster: KitSecrets["cluster"]) {
   const msg = signInMessage(programId, cluster === "mainnet" ? "mainnet" : "devnet");
   return deriveKeys(ed25519.sign(msg, kp.secretKey.slice(0, 32)));

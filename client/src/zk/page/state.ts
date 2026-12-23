@@ -50,7 +50,10 @@ export interface MemoPlain { side: number; N: bigint; tierIndex: number; widthBp
  * `outdated`: its proof version or keys differ from this page's IDL, so the page makes no proof for it and needs no memo. `refundCheck` is
  * the program's answer to a simulated refund: only "confirmed" means it is outdated.
  */
-export interface ScanEntry { chain: ChainAccount; memo: MemoPlain | null; outdated?: boolean; refundCheck?: RefundCheck; preUpgrade?: boolean; /** The market this account belongs to. Omitted: the selected market. */ marketId?: number }
+export interface ScanEntry {
+  chain: ChainAccount; memo: MemoPlain | null; outdated?: boolean; refundCheck?: RefundCheck; preUpgrade?: boolean; /** The market this account belongs to. Omitted: the selected market. */ marketId?: number;
+  /** Opened with the key from wallet sign-in (or a previous key) that a passkey keyring still carries. */ oldKey?: boolean;
+}
 
 /** One entry of the market picker (from GET /social/zk/markets, or the single configured market). */
 export interface MarketEntry { id: number; coin: string; address?: string; /** Found by scanning the wallet's accounts, not in the list from the service: kept across list reloads. */ discovered?: boolean }
@@ -97,6 +100,8 @@ export interface Position {
   /** The market this position is in. */
   marketId: number;
   chain: ChainAccount;
+  /** Opened with the old (wallet sign-in) key that the passkey keyring still carries. */
+  oldKey?: boolean;
 }
 
 /** `leverage` moves in steps of 0.1 and never exceeds `leverageCap` for the chosen side, width and market. */
@@ -282,6 +287,7 @@ const toOutdated = (e: ScanEntry, selected: number): Outdated => ({ marketId: e.
 const byPosition = (a: Pick<Position, "marketId" | "accountId">, b: Pick<Position, "marketId" | "accountId">) => a.marketId - b.marketId || (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0);
 const toPosition = (e: ScanEntry, selected: number): Position => ({
   marketId: e.marketId ?? selected, account: e.chain.account, accountId: e.chain.accountId, side: e.memo!.side, N: e.memo!.N, tierIndex: e.memo!.tierIndex, widthBps: e.memo!.widthBps, chain: e.chain,
+  ...(e.oldKey ? { oldKey: true } : {}),
 });
 
 export function reduce(s: State, e: Event): State {
