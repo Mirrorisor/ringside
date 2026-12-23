@@ -20,6 +20,9 @@ import { refundChecks as newRefundChecks, refundOutdatedPosition } from "../../s
 import { friendlyError, outdatedCodes, priceErrorCodes, priceUnavailableCodes, proofRefusedCodes } from "../../src/zk/page/errors";
 import { classifyOpening, legacyMasterSecret, type Opening } from "../../src/zk/legacy";
 import { fetchProvingFile } from "../../src/zk/page/provingfiles";
+import { createPageProver } from "../../src/zk/page/proving";
+import type { WorkerLike } from "../../src/zk/prover-worker-core";
+import ProverWorker from "../../src/zk/prover-worker?worker&inline";
 import { createSocialApi, createViewKeyPublisher, initialSocial, parseShareTarget, reduceSocial, type ReceivedShare, type SocialEvent, type SocialState } from "../../src/zk/page/social";
 import { resolveDomain } from "../../src/zk/page/domain";
 import { resolveCluster } from "../../src/zk/page/cluster";
@@ -150,6 +153,10 @@ async function files(c: Circuit): Promise<ProverFiles> {
   fileCache.set(c, f);
   return f;
 }
+// Proofs are made in a Web Worker so the page does not freeze (src/zk/page/proving.ts). The worker's code is inside this bundle: it
+// takes the page's CSP and is always from the same build.
+const prover = createPageProver({ spawn: typeof Worker === "undefined" ? null : () => new ProverWorker() as unknown as WorkerLike, files: (c) => files(c) as Promise<{ wasm: Uint8Array; zkey: Uint8Array }>, inThread: prove });
+const proveOnDevice = prover.prove;
 
 // ---- chain reads ----------------------------------------------------------------------------------------------------------------
 const big = (x: { toString(): string }) => BigInt(x.toString());
@@ -324,7 +331,7 @@ async function doOpen() {
       bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.raw.maintBps), maxLev: BigInt(m.raw.maxLev), maxNotional: big(m.raw.maxNotional),
     });
     dispatch({ type: "busy", label: COPY_PROVING });
-    const proof = await prove("open", w, await files("open"));
+    const proof = await proveOnDevice("open", w);
     // The band and range were built around the mark we read. The program accepts them after a small move (band_near, range_on_grid);
     // if the price moved further while proving, it would refuse. Say so before asking the wallet.
     const m2 = priced(await readMarket(marketId));
@@ -362,7 +369,7 @@ async function doRefresh(account: string, manual: boolean) {
       E: big(a.entryQ64), Isnap: big(a.fundingSnapshot), Inow: iProof, Fmax: fmax, lo: range.lo, hi: range.hi, maintBps: BigInt(a.maintBps),
     });
     dispatch({ type: "busy", label: COPY_PROVING });
-    const proof = await prove("refresh", w, await files("refresh"));
+    const proof = await proveOnDevice("refresh", w);
     dispatch({ type: "busy", label: "Sending to the chain" });
     await send(await refreshIx(p, { marketId, owner, accountId: big(a.accountId), lo: range.lo, hi: range.hi, iProof, proof, remaining: priceRemaining(m.source) }));
   });
@@ -414,7 +421,7 @@ async function doSettle(account: string) {
       E: big(a.entryQ64), M: big(a.closeMarkQ64), Isnap: big(a.fundingSnapshot), Iclose: big(a.closeIndex), P, maxPayoutMult: BigInt(a.maxPayoutMult), dest,
     });
     dispatch({ type: "busy", label: COPY_PROVING });
-    const proof = await prove("settle", w, await files("settle"));
+    const proof = await proveOnDevice("settle", w);
     dispatch({ type: "busy", label: "Sending to the chain" });
     const ata = createAssociatedTokenAccountIdempotentInstruction(owner, dest, owner, mint);
     await send([ata, ...(await settleIx(p, { marketId, owner, accountId: big(a.accountId), dest, p: P, proof }))]);
@@ -742,6 +749,7 @@ function disconnect() {
   external = null; keys = null; program = null; connection = null; walletLabel = ""; viewKeys.reset();
   openings.clear(); refundChecks.clear(); fileCache.clear(); tried.clear();
   socialApi.signOut(); social = reduceSocial(social, { type: "reset" });
+  prover.reset();
   void terminateProver();
   dispatch({ type: "disconnect" });
 }
