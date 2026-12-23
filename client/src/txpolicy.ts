@@ -83,7 +83,6 @@ function readV1(
   if (m.staticAccounts.length > 64 || new Set(m.staticAccounts).size !== m.staticAccounts.length || m.numInstructions > 64) {
     return refuse(400, "malformed", "Could not decode the transaction.");
   }
-  if (instructions.some((ix) => !ix.programAddress || ix.accounts.some((a) => !a.address))) return refuse(400, "malformed", "Could not decode the transaction.");
   const i = instructions.findIndex((ix) => ix.programAddress === COMPUTE_BUDGET);
   if (i >= 0) return refuse(400, "compute_budget_in_v1", `Instruction ${i}: a v1 transaction sets its limits in the message, not with compute budget instructions`, { instruction: i });
   const { computeUnitLimit: cu, loadedAccountsDataSizeLimit: bytes, priorityFeeLamports: fee } = message.config ?? {};
@@ -119,6 +118,7 @@ export function decodeWire(
   let tx: Transaction;
   let message: ReturnType<typeof decompileTransactionMessage>;
   let compiled: ReturnType<ReturnType<typeof getCompiledTransactionMessageDecoder>["decode"]>;
+  let instructions: Ix[];
   try {
     tx = getTransactionDecoder().decode(Buffer.from(wireBase64, "base64"));
     compiled = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
@@ -128,6 +128,17 @@ export function decodeWire(
     const hasLookups = compiled.version === 0 && (compiled.addressTableLookups?.length ?? 0) > 0;
     if (hasLookups && !opts.lookups) return refuse(400, "lookup_tables", "Address lookup tables are not accepted.");
     message = decompileTransactionMessage(compiled as never, hasLookups ? { addressesByLookupTableAddress: opts.lookups } : undefined);
+    // An index past the account list comes out as undefined: refused here, like anything else that does not decode.
+    type AnyIx = { programAddress: Address; accounts?: readonly { address: Address; role: AccountRole }[]; data?: Uint8Array | ArrayLike<number> };
+    instructions = (message.instructions as readonly AnyIx[]).map((ix) => {
+      if (!ix.programAddress) throw new Error("instruction program index out of range");
+      return {
+        programAddress: ix.programAddress,
+        accounts: (ix.accounts ?? []).map((a) => ({ address: a.address, role: a.role })),
+        data: new Uint8Array(ix.data ?? []),
+      };
+    });
+    if (instructions.some((ix) => ix.accounts.some((a) => !a.address))) throw new Error("instruction account index out of range");
   } catch (e) {
     // The decoder's text describes our internals; log it, don't return it.
     return refuse(400, "malformed", "Could not decode the transaction.", { internal: String((e as Error)?.message ?? e) });
@@ -135,12 +146,6 @@ export function decodeWire(
   if (getTransactionSize(tx) > 4096) return refuse(400, "too_large", "Transaction is over 4,096 bytes.");
   if (message.feePayer.address !== expectedFeePayer) return refuse(400, "fee_payer", `The ${who} must be the fee payer.`);
 
-  type AnyIx = { programAddress: Address; accounts?: readonly { address: Address; role: AccountRole }[]; data?: Uint8Array | ArrayLike<number> };
-  const instructions = (message.instructions as readonly AnyIx[]).map((ix) => ({
-    programAddress: ix.programAddress,
-    accounts: (ix.accounts ?? []).map((a) => ({ address: a.address, role: a.role })),
-    data: new Uint8Array(ix.data ?? []),
-  }));
   if (instructions.length === 0) return refuse(400, "empty", "No instructions.");
   let v1: V1Config | undefined;
   if (compiled.version === 1) {

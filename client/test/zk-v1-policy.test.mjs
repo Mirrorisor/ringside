@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   AccountRole, appendTransactionMessageInstructions, compileTransaction, createTransactionMessage, generateKeyPairSigner,
-  getBase64EncodedWireTransaction, partiallySignTransaction, pipe, setTransactionMessageConfig, setTransactionMessageFeePayer,
+  getBase64EncodedWireTransaction, getCompiledTransactionMessageDecoder, getCompiledTransactionMessageEncoder, getTransactionDecoder, getTransactionEncoder, partiallySignTransaction, pipe, setTransactionMessageConfig, setTransactionMessageFeePayer,
   setTransactionMessageLifetimeUsingBlockhash,
 } from "@solana/kit";
 import { createHash } from "node:crypto";
@@ -146,4 +146,34 @@ test("switched on: the relayer applies its instruction rules and fee cap to v1",
   assert.equal((await relayer.sponsor(await order(LIMITS, [transfer]), "c")).code, "program");
   const out = await relayer.sponsor(await order({ ...LIMITS, priorityFeeLamports: 1_000n }), "c");
   assert.equal(out.ok, true, out.code);
+});
+
+/** The same transaction with one account or program index of its first instruction pointing past the account list. */
+function outOfRange(wire, what) {
+  const tx = getTransactionDecoder().decode(Buffer.from(wire, "base64"));
+  const m = structuredClone(getCompiledTransactionMessageDecoder().decode(tx.messageBytes));
+  if (m.version === 1) {
+    if (what === "account") m.instructionPayloads[0].instructionAccountIndices[0] = 200;
+    else m.instructionHeaders[0].programAccountIndex = 200;
+  } else if (what === "account") m.instructions[0].accountIndices[0] = 200;
+  else m.instructions[0].programAddressIndex = 200;
+  const messageBytes = getCompiledTransactionMessageEncoder().encode(m);
+  return Buffer.from(getTransactionEncoder().encode({ messageBytes, signatures: tx.signatures })).toString("base64");
+}
+
+test("CH-L-1: an index past the account list is a refusal from the decoder, the sponsor and the relayer", async () => {
+  for (const version of ["legacy", 0, 1]) for (const what of ["account", "program"]) {
+    const s = await setup();
+    const config = version === 1 ? LIMITS : undefined;
+    const label = `${version} ${what}`;
+    const buy = outOfRange(await build({ version, feePayer: s.F, instructions: [await pumpBuy(s.U)], signers: [s.user], config }), what);
+    assert.equal(decodeWire(buy, s.F, { acceptV1: true }).code, "malformed", label);
+    const sponsored = await sponsorOf(s, ON).sponsor(buy, "c");
+    assert.equal(sponsored.code, "malformed", label);
+    assert.equal(sponsored.status, 400, label);
+    const order = outOfRange(await build({ version, feePayer: s.F, instructions: [await requestOrder(s.U, s.F)], signers: [s.user], config }), what);
+    const relayed = await new Relayer(s.rpc, s.fee, { acceptV1: true }).sponsor(order, "c");
+    assert.equal(relayed.code, "malformed", label);
+    assert.equal(s.rpc.calls.sent, 0);
+  }
 });
