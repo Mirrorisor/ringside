@@ -1,12 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { ApprovedTree } from "../dist/operator/tree.js";
+import { ApprovedTree, poseidonTreeHash } from "../dist/operator/tree.js";
+import { DEVNET_GENESIS_HASH } from "../dist/cluster.js";
 import { canonicalList, checkList, listHash, parseList, treeFromList } from "../dist/operator/listfile.js";
 import { ListOperator } from "../dist/operator/service.js";
-import { poseidon } from "../dist/zk/field.js";
 
-const h2 = async (a, b) => BigInt("0x" + createHash("sha256").update(`${a},${b}`).digest("hex").slice(0, 60));
+const sha = (s) => BigInt("0x" + createHash("sha256").update(s).digest("hex").slice(0, 60));
+const h2 = { leaf: async (a) => sha(`leaf:${a}`), node: async (a, b) => sha(`${a},${b}`) };
 const config = { cluster: "devnet", pool: "Pool1111", setId: 0, windowSecs: 300, minBatch: 2 };
 
 function harness(over = {}) {
@@ -17,6 +18,10 @@ function harness(over = {}) {
     publish: async (bytes, hash) => { published.push({ bytes, hash }); },
     postRoot: over.postRoot ?? (async (root, hash) => { posts.push({ root, hash }); return "sig"; }),
     audit: (r) => log.push(r), now: () => t,
+    env: { CLEAN_FUNDS_OPERATOR: "1" }, genesisHash: async () => DEVNET_GENESIS_HASH,
+    signer: { signMessage: async () => new Uint8Array(64) },
+    onChainListHash: async () => posts.at(-1)?.hash ?? null,
+    save: async () => {},
   };
   return { deps, log, posts, published, advance: (s) => { t += s; } };
 }
@@ -24,13 +29,13 @@ const dep = (i, label = BigInt(1000 + i)) => ({ depositIndex: BigInt(i), wallet:
 
 async function verifyPath(tree, leaf, value, hash) {
   const { siblings, bits } = tree.path(leaf);
-  let cur = value;
-  for (let l = 0; l < siblings.length; l++) cur = bits[l] ? await hash(siblings[l], cur) : await hash(cur, siblings[l]);
+  let cur = value === 0n ? 0n : await hash.leaf(value);
+  for (let l = 0; l < siblings.length; l++) cur = bits[l] ? await hash.node(siblings[l], cur) : await hash.node(cur, siblings[l]);
   return cur === tree.root();
 }
 
 test("approved tree: depth 20, paths check against the root, a removal zeroes a leaf, with the real Poseidon too", async () => {
-  for (const hash of [h2, (a, b) => poseidon([a, b])]) {
+  for (const hash of [h2, poseidonTreeHash]) {
     const t = await ApprovedTree.create(hash);
     const empty = t.root();
     assert.equal(await t.append(11n), 0);

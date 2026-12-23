@@ -43,6 +43,8 @@ As in `docs/payouts.md` section 5:
 label = Poseidon(DOM_LABEL, pool_lo, pool_hi, deposit_index)
 ```
 
+`DOM_LABEL` is a domain of its own in `zk/spec/domains.json`, registered when the circuit lands.
+
 `deposit_index` is a u64 counter on the pool, starting at 0 and only growing. The program sets it, passes the label to the deposit
 proof as a public input, and emits:
 
@@ -60,7 +62,9 @@ Rules the transact circuit enforces (with the payouts rules):
 ## 4. Approved-set tree
 
 - Binary Poseidon tree over the BLS12-381 scalar field, depth **20** (about a million approvals).
-- Leaf `i` is the label of the `i`-th approval, in approval order. An empty leaf is 0.
+- Leaf `i` is for the `i`-th approval, in approval order. It holds `Poseidon_leaf(label)`; an empty leaf is 0.
+- An inner node is `Poseidon_node(left, right)`. Leaves and nodes have domains of their own in `zk/spec/domains.json`
+  (`ringside/zk/approvedleaf/v1`, `ringside/zk/approvednode/v1`; reserved until a circuit uses them).
 - **A removal sets that label's leaf to 0.** Leaf indexes never move, so a device updates its path from the list without rebuilding
   the tree. Re-approving a removed label appends a new leaf.
 - The root is computed by the operator off chain and posted with the hash of the list file it came from. The program cannot check the
@@ -123,7 +127,7 @@ plan's open question 3: transact fits with the root whichever size fallback payo
 | --- | --- |
 | Label in the note commitment (payouts section 5) | A few hundred constraints |
 | Same-label rule across inputs and outputs; deposit outputs take the public label | Under a hundred |
-| One Merkle inclusion of the shared label against the public approved root, depth 20 (one check covers both inputs, since they share a label) | About 20 Poseidon hashes |
+| One Merkle inclusion of the shared label against the public approved root, depth 20 (one check covers both inputs, since they share a label) | 21 Poseidon hashes (the leaf and 20 nodes) |
 | The mode decides whether the inclusion is enforced (`mode ∈ {transact, ticket}`) | A few |
 | Funding and payout tickets carry the label inside `tag_commit`, so a payout note inherits the funding note's label | A few hundred |
 
@@ -181,13 +185,15 @@ Published for every root, pinned to IPFS and Arweave. Its SHA-256 is `list_hash`
   "root": "<hex>",
   "generatedAt": "2026-12-14T00:00:00Z",
   "entries": [
-    { "leaf": 0, "depositIndex": 0, "label": "<hex>", "approvedAt": "…", "removedAt": null, "reason": null }
+    { "leaf": 0, "depositIndex": "0", "label": "<hex>", "approvedAt": "…", "removedAt": null, "reason": null }
   ]
 }
 ```
 
 Canonical form for the hash: UTF-8, keys in the order shown, no spaces, entries sorted by `leaf`. A removed entry keeps its line with
-`removedAt` and a `reason`; its leaf is 0 in the tree.
+`removedAt` and a `reason`; its leaf is 0 in the tree. There is one encoding per list and a reader refuses any other: unknown or
+repeated keys, gaps in the leaves, a label on two lines that are not a removal marked `REAPPROVED` and its new leaf, one deposit
+with two labels, a label of 0 or outside the field.
 
 **Reason codes** (decision 7: short codes only, never a story):
 
@@ -258,7 +264,7 @@ Open, not decided here:
 
 `client/src/operator/`: `tree.ts` (the depth-20 approved-set tree, hash injected so it matches the transact circuit's Poseidon once
 payouts U PR6 fixes it), `listfile.ts` (canonical list bytes, `list_hash`, strict parsing, rebuilding and checking a posted root) and
-`service.ts` (`ListOperator`: deposits, waiting window, vendor screen, batches, removals, re-approvals, list, root posting, audit log,
+`statement.ts` (the signed statement), `store.ts` (the state file) and `service.ts` (`ListOperator`: deposits, waiting window, vendor screen, batches, removals, re-approvals, list, root posting, audit log,
 snapshot and restore; `httpVendorScreen` for the vendor). A vendor error leaves a deposit waiting; it is never approved or refused on a
 fault. The list is published before its root is posted, and a failed post is retried on the next interval. Feeding `Deposited` events
 from the indexer and the real `post_root` call come with the pool (payouts plan) and C PRs 1 to 4, after the outside audit.
@@ -266,6 +272,19 @@ from the indexer and the real `post_root` call come with the pool (payouts plan)
 ## 15. Publishing the list and the postman key (C PR6)
 
 Code: `client/src/operator/publish.ts`, `client/src/operator/keystore.ts`. Tests: `client/test/operator-publish.test.mjs`.
+
+**Switching it on.** The operator is off unless `CLEAN_FUNDS_OPERATOR=1`, and it is devnet only: the declared cluster and the RPC's
+genesis hash must both say devnet, checked at start and before every publication. No service entry point starts it yet.
+
+**Signed statement.** With each list the operator publishes a statement signed with the postman key: format version, cluster, pool,
+set, a sequence number that only grows, `list_hash`, root and `expiresAt` (a day by default, renewed at half that without posting a
+new root). The signed bytes start with `0xff ringside/clean-funds/list/v1`, which no transaction message starts with. A reader takes
+the signer from the chain's `postman`, refuses another network, pool or set, an expired statement, and a sequence lower than one it
+has acted on (`verifyStatement`). The expiry is the statement's: the root on chain does not expire (decision 5).
+
+**State and going back.** `fileStore` writes the operator's state whole, readable by its owner only, and never over a state with a
+higher sequence. The state is saved before anything is published, and nothing is published when the chain's `list_hash` is one the
+state does not know, so an old copy of the state cannot bring back a removed label. Run one operator per set.
 
 **Publishing.** Before a new approved-set root is posted, the canonical list file is put on every configured publisher and each copy is read back and checked against `list_hash` (`publishList`). If a publisher named as required fails, nothing is posted and the operator retries on its next step, so the chain never points at a root whose list nobody can fetch.
 
@@ -275,14 +294,14 @@ Code: `client/src/operator/publish.ts`, `client/src/operator/keystore.ts`. Tests
 **Postman key.** The key that signs `post_root` is held behind the `PostmanKey` interface, so a hardware or cloud key can replace it later without touching the service. `fileKey(path, cluster)` is the only implementation here, and it refuses to load when:
 
 - the cluster is not devnet (mainnet needs a non-file key, chosen at the key ceremony after the outside audit);
-- the file sits inside the repository;
+- the file sits inside a git repository (symlinks are followed);
 - the file can be read by group or others (use `chmod 600`).
 
 **Runbook (devnet).**
 
 1. `solana-keygen new -o ~/.ringside/postman.json && chmod 600 ~/.ringside/postman.json`
-2. Run a Kubo node and set the operator's IPFS API address.
-3. Start the operator with the devnet cluster. Each step publishes the list, checks every copy, then posts the root.
+2. Run a Kubo node and set the operator's IPFS API address. Keep the API off the public network.
+3. Start the operator with `CLEAN_FUNDS_OPERATOR=1` and the devnet cluster. Each step publishes the list, checks every copy, then posts the root.
 4. If a step logs a publish failure, the root is not posted; fix the node and the next step retries.
 
 Real `post_root` wiring waits for the ApprovedSet program change (C PRs 1 to 4), which is held until after the outside audit.

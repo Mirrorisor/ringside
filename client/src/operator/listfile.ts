@@ -3,7 +3,8 @@
  * the tree from it, so anyone can check a posted root.
  */
 import { createHash } from "node:crypto";
-import { ApprovedTree, type Hash2 } from "./tree.js";
+import { FIELD_P } from "../zk/field.js";
+import { APPROVED_DEPTH, ApprovedTree, type TreeHash } from "./tree.js";
 
 export const REASON_CODES = ["SANCTIONS", "STOLEN_FUNDS", "HIGH_RISK", "LEGAL_ORDER", "OPERATOR_ERROR", "REAPPROVED"] as const;
 export type ReasonCode = (typeof REASON_CODES)[number];
@@ -24,30 +25,51 @@ export function canonicalList(f: ListFile): Uint8Array {
 
 export const listHash = (bytes: Uint8Array) => new Uint8Array(createHash("sha256").update(bytes).digest());
 
-/** Parses a published list strictly: unknown keys, reason codes or duplicate leaves are refused. */
+const HEX32 = /^[0-9a-f]{64}$/;
+const DECIMAL = /^(0|[1-9][0-9]{0,19})$/;
+export const isTime = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(v) && !Number.isNaN(Date.parse(v));
+const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+/**
+ * Parses a published list strictly. There is one byte encoding per list (`canonicalList`), so unknown or repeated keys, spaces
+ * and other orders are refused. Leaves run 0, 1, 2, …; a label belongs to one deposit and has at most one line that is not
+ * marked REAPPROVED, its last.
+ */
 export function parseList(bytes: Uint8Array): ListFile {
   const f = JSON.parse(new TextDecoder().decode(bytes)) as ListFile;
-  if (f?.version !== 1 || !Array.isArray(f.entries) || !/^[0-9a-f]{64}$/.test(f.root)) throw new Error("not a version 1 list file");
-  const seen = new Set<number>();
-  for (const e of f.entries) {
-    if (!Number.isInteger(e.leaf) || e.leaf < 0 || seen.has(e.leaf)) throw new Error("bad or repeated leaf");
-    seen.add(e.leaf);
-    if (!/^[0-9a-f]{64}$/.test(e.label) || !/^[0-9]{1,20}$/.test(e.depositIndex)) throw new Error("bad entry");
+  if (f?.version !== 1 || !Array.isArray(f.entries) || !HEX32.test(f.root)) throw new Error("not a version 1 list file");
+  if (f.cluster !== "devnet" && f.cluster !== "mainnet") throw new Error("unknown network");
+  if (typeof f.pool !== "string" || !f.pool || !Number.isInteger(f.setId) || f.setId < 0 || f.setId > 255 || !isTime(f.generatedAt)) throw new Error("bad header");
+  if (!sameBytes(canonicalList(f), bytes)) throw new Error("not the canonical encoding");
+  const labels = new Map<string, ListEntry>(); // the latest line of each label
+  const deposits = new Map<string, string>();
+  f.entries.forEach((e, i) => {
+    if (e.leaf !== i || i >= 2 ** APPROVED_DEPTH) throw new Error("leaves must run 0, 1, 2, …");
+    if (!HEX32.test(e.label) || !DECIMAL.test(e.depositIndex) || BigInt(e.depositIndex) >= 1n << 64n) throw new Error("bad entry");
+    const label = BigInt(`0x${e.label}`);
+    if (label === 0n || label >= FIELD_P) throw new Error("label outside the field");
     if (e.reason !== null && !REASON_CODES.includes(e.reason)) throw new Error("unknown reason code");
     if ((e.removedAt === null) !== (e.reason === null)) throw new Error("a removal needs a time and a reason");
-  }
+    if (!isTime(e.approvedAt) || (e.removedAt !== null && !isTime(e.removedAt))) throw new Error("bad time");
+    const before = labels.get(e.label);
+    if (before && (before.reason !== "REAPPROVED" || before.depositIndex !== e.depositIndex)) throw new Error("a label is listed twice");
+    if (!before && deposits.has(e.depositIndex)) throw new Error("a deposit has two labels");
+    labels.set(e.label, e);
+    deposits.set(e.depositIndex, e.label);
+  });
+  if ([...labels.values()].some((e) => e.reason === "REAPPROVED")) throw new Error("a re-approval without its new line");
   return f;
 }
 
 /** Rebuilds the tree a list describes: approved entries at their leaf, removed ones as 0. */
-export async function treeFromList(f: ListFile, hash: Hash2): Promise<ApprovedTree> {
+export async function treeFromList(f: ListFile, hash: TreeHash): Promise<ApprovedTree> {
   const t = await ApprovedTree.create(hash);
   for (const e of [...f.entries].sort((a, b) => a.leaf - b.leaf)) await t.set(e.leaf, e.removedAt === null ? BigInt(`0x${e.label}`) : 0n);
   return t;
 }
 
 /** True when the list's bytes hash to `onChainHash` and its entries rebuild `root` (both as posted on chain). */
-export async function checkList(bytes: Uint8Array, onChainHash: Uint8Array, onChainRoot: bigint, hash: Hash2): Promise<{ ok: boolean; problem?: string }> {
+export async function checkList(bytes: Uint8Array, onChainHash: Uint8Array, onChainRoot: bigint, hash: TreeHash): Promise<{ ok: boolean; problem?: string }> {
   const h = listHash(bytes);
   if (h.length !== onChainHash.length || !h.every((x, i) => x === onChainHash[i])) return { ok: false, problem: "hash" };
   let f: ListFile;

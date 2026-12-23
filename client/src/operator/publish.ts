@@ -12,19 +12,23 @@ const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every(
 
 /** A kubo (go-ipfs) node's HTTP API: `add` with pinning and CID v1, read back through `cat`. The API must not be public. */
 export function kuboPublisher(apiUrl: string, fetchImpl: typeof fetch = fetch): Publisher {
+  const u = URL.canParse(apiUrl) ? new URL(apiUrl) : null;
+  if (!u || !["http:", "https:"].includes(u.protocol) || u.username || u.password || u.search || u.hash) throw new Error("bad IPFS API address: a plain http(s) URL, with no user, query or fragment");
   const base = apiUrl.replace(/\/$/, "");
+  const cid = /^b[a-z2-7]{20,}$/;
   return {
     name: "ipfs",
     async put(bytes) {
       const form = new FormData();
       form.append("file", new Blob([Buffer.from(bytes)], { type: "application/json" }), "approved-list.json");
-      const r = await fetchImpl(`${base}/api/v0/add?pin=true&cid-version=1&hash=sha2-256`, { method: "POST", body: form, signal: AbortSignal.timeout(30_000) });
+      const r = await fetchImpl(`${base}/api/v0/add?pin=true&cid-version=1&hash=sha2-256`, { method: "POST", body: form, redirect: "error", signal: AbortSignal.timeout(30_000) });
       const body = (await r.json()) as { Hash?: string };
-      if (!r.ok || typeof body.Hash !== "string" || !/^b[a-z2-7]{20,}$/.test(body.Hash)) throw new Error("ipfs add failed");
+      if (!r.ok || typeof body.Hash !== "string" || !cid.test(body.Hash)) throw new Error("ipfs add failed");
       return { where: "ipfs", ref: body.Hash };
     },
     async get(ref) {
-      const r = await fetchImpl(`${base}/api/v0/cat?arg=${encodeURIComponent(ref)}`, { method: "POST", signal: AbortSignal.timeout(30_000) });
+      if (!cid.test(ref)) throw new Error("ipfs cat failed");
+      const r = await fetchImpl(`${base}/api/v0/cat?arg=${encodeURIComponent(ref)}`, { method: "POST", redirect: "error", signal: AbortSignal.timeout(30_000) });
       if (!r.ok) throw new Error("ipfs cat failed");
       return new Uint8Array(await r.arrayBuffer());
     },
@@ -50,6 +54,6 @@ export async function publishList(bytes: Uint8Array, hash: Uint8Array, publisher
     }
   }
   const missing = required.filter((n) => failed.includes(n) || !publishers.some((p) => p.name === n));
-  if (missing.length) throw new Error(`publishing failed: ${missing.join(", ")}`);
+  if (missing.length || !done.length) throw new Error(`publishing failed: ${missing.join(", ") || "no copy was made"}`);
   return done;
 }
