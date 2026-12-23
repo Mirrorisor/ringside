@@ -243,6 +243,8 @@ The page offers new positions only on markets the social service lists (`/social
 
 Caddy serves `/private` from `/opt/ringside/zk-pilot` (mounted at `/srv/zk-pilot`) only when `private.html` exists there; nothing needs a restart, and until then every path answers exactly as before. The page gets its own CSP (WebAssembly, workers, the RPC origin).
 
+**Before the site is reloaded with a changed `deploy/Caddyfile`, `caddy validate` must pass on the server** (the commands are in `deploy/README.md`, above "Check that it works"). Then check that a proving key is sent compressed: `curl -sI -H 'Accept-Encoding: gzip' https://<app domain>/zk/open_final.zkey` shows `Content-Encoding: gzip`.
+
 ### 9. Verify
 
 - `https://<app domain>/private` shows the banner "This is a devnet pilot...". Open the browser console and check for Content-Security-Policy violations (the CSP is untested against a real build until this step; if wasm or the RPC is blocked, fix `deploy/Caddyfile` or `ZK_CONNECT_SRC`).

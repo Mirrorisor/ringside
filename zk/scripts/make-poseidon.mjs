@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CURVES } from '../spec/curve.mjs';
-import { DOMAINS, domainValue } from '../spec/domains.mjs';
+import { DOMAINS, SHA256_DOMAINS, domainValue } from '../spec/domains.mjs';
 import { grainParams, roundNumbers, roundUpToMultiple, minpolyCondition } from '../spec/poseidon-grain.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -123,6 +123,13 @@ ${rows.join('\n')}
 } as const;
 
 export type DomainName = keyof typeof DOMAINS;
+
+// SHA-256 tags: the name's ASCII bytes start the preimage.
+export const SHA256_DOMAINS = {
+${SHA256_DOMAINS.map((d) => `  "${d.name}": { arity: ${d.arity} },`).join('\n')}
+} as const;
+
+export type Sha256DomainName = keyof typeof SHA256_DOMAINS;
 `;
 }
 

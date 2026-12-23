@@ -9,3 +9,11 @@ export const DOMAINS = {
 } as const;
 
 export type DomainName = keyof typeof DOMAINS;
+
+// SHA-256 tags: the name's ASCII bytes start the preimage.
+export const SHA256_DOMAINS = {
+  "ringside/zk/exitleaf/v1": { arity: 4 },
+  "ringside/zk/exitcommit/v1": { arity: 2 },
+} as const;
+
+export type Sha256DomainName = keyof typeof SHA256_DOMAINS;
