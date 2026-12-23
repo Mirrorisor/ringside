@@ -54,8 +54,9 @@ export type KeeperV1 = SendV1Options & { rpcUrl: string };
 /** v1 is off unless ZK_KEEPER_V1=1. Turn it on only where the cluster has SIMD-0385. */
 export const keeperV1Options = (env: Record<string, string | undefined>, rpcUrl: string): KeeperV1 | undefined => (env.ZK_KEEPER_V1 === "1" ? { rpcUrl } : undefined);
 
-/** Compute per batched action, with room over the local measurements (fill_open at most 33,605, fill_close 14,804). Sweep was not measured. */
-const V1_ACTION_CU: Partial<Record<Action["kind"], number>> = { fillOpen: 45_000, fillClose: 20_000, sweep: 200_000 };
+/** Compute per batched action, with room over the local measurements (at most 42,448 for a fill_open that creates a claim account, whose address
+ * search varies by owner; 14,804 for fill_close). Sweep was not measured. */
+const V1_ACTION_CU: Partial<Record<Action["kind"], number>> = { fillOpen: 80_000, fillClose: 20_000, sweep: 200_000 };
 /** An account a fill creates on the way (associated token program). */
 const ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 

@@ -37,17 +37,18 @@ const proofArg = (p: ProofBytes) => ({ a: arr(p.a), b: arr(p.b), c: arr(p.c) });
 const q = (n: bigint | number) => new BN(n.toString());
 
 /**
- * Compute limits per proof transaction: the largest whole-transaction use in docs/measurements (local validator, Authority and Pyth markets)
- * plus 15%, rounded up to 1,000. CI holds a fresh measurement to these (scripts/check-compute-budgets.mjs). A settle also gets room for the
+ * Compute limits per proof transaction: the largest whole-transaction use in any committed file of docs/measurements (local validator,
+ * Authority and Pyth markets) plus 15%, rounded up to 1,000. All files count: the search for the vault address costs 1,500 units a miss and
+ * differs by program id and market, so one run is not the maximum. CI holds a fresh measurement to these (scripts/check-compute-budgets.mjs). A settle also gets room for the
  * payout token account the page creates in front of it (13,500 to 24,000 units on a local validator).
  */
 export const ATA_CREATE_CU = 40_000;
 export const ZK_CU_LIMITS = {
-  requestOpen: 219_000,
+  requestOpen: 227_000,
   refresh: 187_000,
   refreshDelegated: 189_000,
-  settle: 200_000 + ATA_CREATE_CU,
-  settleAndClose: 203_000 + ATA_CREATE_CU,
+  settle: 210_000 + ATA_CREATE_CU,
+  settleAndClose: 214_000 + ATA_CREATE_CU,
 } as const;
 export type ZkCuKind = keyof typeof ZK_CU_LIMITS;
 /** The limit for a market whose price source was not measured (a launch market reads the perps market), or was not said. */

@@ -4,6 +4,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ComputeBudgetProgram, Keypair, PublicKey } from "@solana/web3.js";
 import { ZK_CU_LIMITS, FULL_CU_LIMIT, ATA_CREATE_CU, MAX_PRIORITY_MICROLAMPORTS, computeBudgetIxs, parsePriorityFee, zkProgram, requestOpenIx, refreshIx, refreshDelegatedIx, settleIx, settleAndCloseIx } from "../dist/zk/program.js";
+import { MAX_REFRESHES_PER_BATCH } from "../dist/zk/refresh-batch.js";
+import { v1LimitsOf, V1_MAX_ACTIONS_PER_TX } from "../dist/zk/keeper-batch.js";
 import { overClientLimits } from "../scripts/check-compute-budgets.mjs";
 import { refreshInstructions } from "../dist/zk/watchtower-chain.js";
 
@@ -11,17 +13,18 @@ const limitOf = (ix) => { assert.ok(ix.programId.equals(ComputeBudgetProgram.pro
 const priceOf = (ix) => { assert.ok(ix.programId.equals(ComputeBudgetProgram.programId)); assert.equal(ix.data[0], 3); return Number(ix.data.readBigUInt64LE(1)); };
 
 const dir = new URL("../../docs/measurements/", import.meta.url);
-const latest = readdirSync(dir).filter((f) => /^zk-compute-bls12381-local-.*\.json$/.test(f)).sort().at(-1);
-const rows = JSON.parse(readFileSync(new URL(latest, dir))).rows.filter((r) => r.actions === 1);
+// Every committed measurement: the vault address search costs a different amount for each program id, so no single run holds the maximum.
+const files = readdirSync(dir).filter((f) => /^zk-compute-bls12381-local-.*\.json$/.test(f));
+const rows = files.flatMap((f) => JSON.parse(readFileSync(new URL(f, dir))).rows.filter((r) => r.actions === 1));
 const maxOf = (action) => Math.max(...rows.filter((r) => r.action === action).map((r) => r.cu));
 const ACTIONS = { requestOpen: "request_open", refresh: "refresh", refreshDelegated: "refresh_delegated", settle: "settle", settleAndClose: "settle + close_account" };
 /** The page sends the payout token account's create in front of a settle. */
 const extra = (k) => (k.startsWith("settle") ? ATA_CREATE_CU : 0);
 
-test("limits are the latest measured maximum plus 15%, plus room for the payout account on a settle", () => {
+test("CH-L-2: limits are the largest measured use in any committed file plus 15%, plus room for the payout account on a settle", () => {
   for (const [k, action] of Object.entries(ACTIONS)) {
     const want = Math.ceil((maxOf(action) * 1.15) / 1000) * 1000 + extra(k);
-    assert.ok(ZK_CU_LIMITS[k] >= want && ZK_CU_LIMITS[k] <= want + 5_000, `${k}: ${ZK_CU_LIMITS[k]} for ${want} (${latest})`);
+    assert.ok(ZK_CU_LIMITS[k] >= want && ZK_CU_LIMITS[k] <= want + 5_000, `${k}: ${ZK_CU_LIMITS[k]} for ${want}`);
     assert.ok(ZK_CU_LIMITS[k] < FULL_CU_LIMIT);
   }
   assert.ok(ATA_CREATE_CU > 24_018, "above the most an idempotent ATA create used locally");
@@ -85,4 +88,16 @@ test("the CI check holds every measured proof row to the limit the client sends"
   const bad = overClientLimits({ rows: [row("refresh", ZK_CU_LIMITS.refresh + 1), row("settle", ZK_CU_LIMITS.settle - ATA_CREATE_CU + 1)] });
   assert.deepEqual(bad.map((r) => r.action), ["refresh", "settle"]);
   assert.equal(overClientLimits({ rows: [{ action: "refresh", how: "x", actions: 1 }] }).length, 1);
+});
+
+test("CH-L-2: no transaction is given more than the 1,400,000 the cluster allows, and a full v1 batch of any kind fits", () => {
+  for (const k of Object.keys(ACTIONS)) assert.ok(ZK_CU_LIMITS[k] <= 1_400_000, k);
+  assert.ok(FULL_CU_LIMIT <= 1_400_000);
+  assert.ok(MAX_REFRESHES_PER_BATCH * ZK_CU_LIMITS.refreshDelegated <= 1_400_000);
+  for (const [kind, action] of [["fillOpen", "fill_open"], ["fillClose", "fill_close"]]) {
+    const one = v1LimitsOf([{ a: { kind }, ixs: [] }]).computeUnitLimit;
+    assert.ok(one >= maxOf(action) * 1.15, `${kind}: ${one} for ${maxOf(action)}`);
+    assert.ok(one * V1_MAX_ACTIONS_PER_TX <= 1_400_000, kind);
+  }
+  assert.ok(v1LimitsOf([{ a: { kind: "fillOpen" }, ixs: [] }]).computeUnitLimit >= 80_000);
 });
