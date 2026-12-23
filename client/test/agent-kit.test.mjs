@@ -428,6 +428,229 @@ test("a damaged secrets file is refused without quoting any of it", () => {
   assert.throws(() => loadSecrets(f, "/nowhere"), (e) => /not valid JSON/.test(e.message) && !/23|134|\[/.test(e.message));
 });
 
+// ---- limits do not come back after a whole position cycle (AG2-H1) ------------------------------------------------------------------
+
+/** A position account of this key at `pk`, as the chain would hold it. */
+async function positionAt(pk) {
+  const op = await newOpening(keys, pk, { side: 0, N: 198_000_000n, tierIndex: 0, widthBps: 1500 });
+  const [, template] = await ourAccount();
+  return { ...template, commitment: [...Buffer.from(op.commitment.toString(16).padStart(64, "0"), "hex")], memo: op.memo };
+}
+const accountIndex = idl.instructions.find((i) => i.name === "request_open").accounts.findIndex((a) => a.name === "account");
+
+/** A chain that keeps the accounts opens create. Every blockhash is already expired when asked. `how.timeout`: the send lands but throws. */
+function living(how = {}) {
+  const accounts = new Map();
+  const c = fakeChain(accounts);
+  c.expired = async () => true;
+  c.opens = [];
+  c.send = async (ixs, built) => {
+    built?.({ lastValid: 500 });
+    c.sent.push(ixs);
+    const open = ixs.find((ix) => ix.programId.equals(programId) && ix.keys.length === 8);
+    if (built && open) {
+      const pk = open.keys[accountIndex].pubkey;
+      accounts.set(pk.toBase58(), await positionAt(pk));
+      c.opens.push(pk.toBase58());
+      if (how.timeout) throw new Error("confirmation timed out");
+    }
+    return `sig${c.sent.length}`;
+  };
+  c.accounts = accounts;
+  return c;
+}
+const oneADay = { ...roomy, maxOpensPerDay: 1, maxUsdcPerDay: 100_000_000n };
+
+/** Close, fill, settle, mark done and reclaim, as the kit's own tools do it. */
+async function finish(k, c, account) {
+  await k.close(account);
+  c.accounts.get(account).status = { closed: {} };
+  await k.settle(account);
+  c.accounts.get(account).status = { done: {} };
+  await k.reclaim(account);
+  c.accounts.delete(account);
+}
+
+for (const timeout of [false, true]) {
+  test(`open, close, settle, reclaim gives no limit back, over several tries and a restart (${timeout ? "the open's result unknown" : "normal send"})`, async () => {
+    const how = { timeout }, c = living(how);
+    const ledgerFile = join(mkdtempSync(join(tmpdir(), "kit-cycle-")), "spend-guard.json");
+    let k = kit(c, { guard: oneADay, ledgerFile });
+    if (timeout) await assert.rejects(k.open(q), /timed out/);
+    else await k.open(q);
+    await finish(k, c, c.opens[0]);
+    for (let i = 0; i < 3; i++) await assert.rejects(k.open(q), /limit/);
+    k.release();
+    k = kit(c, { guard: oneADay, ledgerFile });
+    await assert.rejects(k.open(q), /limit/);
+    assert.equal(c.opens.length, 1);
+    assert.equal(k.guard.spentToday(), 100_000_000n);
+    k.release();
+  });
+}
+
+test("a position seen only by refund or reclaim is counted as landed", async () => {
+  const c = living({ timeout: true });
+  const k = kit(c, { guard: oneADay });
+  await assert.rejects(k.open(q), /timed out/);
+  c.accounts.get(c.opens[0]).status = { done: {} };
+  await k.reclaim(c.opens[0]);
+  c.accounts.clear();
+  await assert.rejects(k.open(q), /limit/);
+});
+
+test("an RPC that lags behind a sent open, list and account both, gives nothing back", async () => {
+  const c = living();
+  c.owned = async () => [];
+  c.account = async () => null;
+  const k = kit(c, { guard: oneADay });
+  await k.open(q);
+  await assert.rejects(k.open(q), /limit/);
+  assert.equal(c.opens.length, 1);
+});
+
+test("an open that fails before anything is built gives its reservation back (AG2-L1)", async () => {
+  const c = fakeChain();
+  let fail = true;
+  const send = c.send;
+  c.send = async (ixs, built) => { if (fail) throw new Error("the cluster could not be read"); built?.({ lastValid: 500 }); return send(ixs); };
+  const k = kit(c, { guard: oneADay });
+  await assert.rejects(k.open(q), /could not be read/);
+  assert.equal(k.guard.spentToday(), 0n);
+  fail = false;
+  await k.open(q);
+});
+
+// ---- an exit is never held back by the kit's own records (AG2-M1) -------------------------------------------------------------------
+
+const DAY = 86_400_000;
+/** A chain holding one position of this key, and a kit on a spending file with a settable clock. */
+async function holdingWith(status = { open: {} }, o = {}) {
+  const [key, a] = await ourAccount(status);
+  const c = fakeChain(new Map([[key, a]]));
+  const clock = { t: 100 * DAY }, warned = [];
+  const ledgerFile = join(mkdtempSync(join(tmpdir(), "kit-exit-")), "spend-guard.json");
+  const k = kit(c, { guard: roomy, ledgerFile, now: () => clock.t, warn: (w) => warned.push(w), ...o });
+  return { k, c, key, a, clock, warned, ledgerFile };
+}
+const broken = {
+  "a damaged record": (h) => writeFileSync(h.ledgerFile, "{not json"),
+  "a record from the future": (h) => writeFileSync(h.ledgerFile, JSON.stringify({ v: 2, opens: [], spends: [], sol: [[h.clock.t + DAY, "5000"]] })),
+  "a record that cannot be written": (h) => { h.k.guard.lock = { assertHeld() { throw new Error("disk full"); } }; },
+};
+
+test("a loop of failing exits is held when the record cannot be written, so none is counted", async () => {
+  const h = await holdingWith({ open: {} }, { guard: roomy });
+  broken["a record that cannot be written"](h);
+  h.c.send = async () => { throw new Error("rpc down"); };
+  await assert.rejects(h.k.close(h.key), /rpc down/);
+  await assert.rejects(h.k.close(h.key), /30 s/);
+  h.clock.t += 30_000;
+  await assert.rejects(h.k.close(h.key), /rpc down/);
+});
+
+for (const [name, damage] of Object.entries(broken)) {
+  test(`close, settle and refresh still go with ${name}, with a warning; opens do not`, async () => {
+    for (const [op, status] of [["close", { open: {} }], ["refresh", { open: {} }], ["settle", { closed: {} }], ["reclaim", { done: {} }]]) {
+      const h = await holdingWith(status, { guard: roomy });
+      damage(h);
+      await h.k[op](h.key);
+      assert.equal(h.c.sent.length, 1, op);
+      assert.ok(h.warned.length > 0, `${op} warns`);
+      await assert.rejects(h.k.open(q), /record|limit|disk full/);
+      assert.equal(h.c.sent.length, 1);
+      h.k.release();
+    }
+  });
+}
+
+test("a refused open names the damaged record", async () => {
+  const h = await holdingWith();
+  writeFileSync(h.ledgerFile, "{not json");
+  await assert.rejects(h.k.open(q), (e) => /cannot be read/.test(e.message) && e.message.includes("spend-guard.json"));
+  h.k.release();
+});
+
+test("refund still goes with a damaged record or the allowance spent", async () => {
+  for (const [name, damage] of [["spent", () => {}], ...Object.entries(broken)]) {
+    const h = await holdingWith({ open: {} }, { guard: { ...roomy, maxLamportsPerDay: 0n } });
+    Object.assign(h.a, oldProofs);
+    damage(h);
+    await h.k.refund(h.key);
+    assert.equal(h.c.sent.length, 1, name);
+    assert.ok(h.warned.length > 0, name);
+    h.k.release();
+  }
+});
+
+test("with the allowance spent, a failing exit is held for 30 seconds per position and then tried again", async () => {
+  const h = await holdingWith({ open: {} }, { guard: { ...roomy, maxLamportsPerDay: 0n } });
+  const send = h.c.send;
+  let down = true, tries = 0;
+  h.c.send = async (ixs) => { tries++; if (down) throw new Error("rpc down"); return send(ixs); };
+  await assert.rejects(h.k.close(h.key), /rpc down/);
+  await assert.rejects(h.k.close(h.key), /30 s/);
+  assert.equal(tries, 1);
+  h.clock.t += 30_000;
+  down = false;
+  await h.k.close(h.key);
+  h.k.release();
+});
+
+test("with the allowance spent, a needed refresh goes and a redundant one waits", async () => {
+  const h = await holdingWith({ open: {} }, { guard: { ...roomy, maxLamportsPerDay: 0n } });
+  const sent = () => h.c.sent.length;
+  await h.k.refresh(h.key);
+  await assert.rejects(h.k.refresh(h.key), /SOL/);
+  h.clock.t += 600_000;
+  await h.k.refresh(h.key);
+  assert.equal(sent(), 2);
+  for (const needed of [() => { h.a.hi = 99n * Q; }, () => { h.a.hi = 115n * Q; h.a.rangeExpiry = 10_000 + 3_000; }]) {
+    needed();
+    await assert.rejects(h.k.refresh(h.key), /SOL/, "not within a minute of the last one");
+    h.clock.t += 60_000;
+    await h.k.refresh(h.key);
+  }
+  assert.equal(sent(), 4);
+  h.k.release();
+});
+
+test("a failing send inside the allowance can be retried at once", async () => {
+  const h = await holdingWith();
+  h.c.send = async () => { throw new Error("rpc down"); };
+  await assert.rejects(h.k.close(h.key), /rpc down/);
+  await assert.rejects(h.k.close(h.key), /rpc down/);
+  h.k.release();
+});
+
+// ---- the user is told when refreshes run low or are refused ------------------------------------------------------------------------
+
+test("refreshes running low or refused say so, with the time left in range, in the result and on stderr", async () => {
+  // 200,000 lamports are kept back for exits: this leaves three refreshes.
+  const h = await holdingWith({ open: {} }, { guard: { ...roomy, maxLamportsPerDay: 215_000n } });
+  h.a.rangeExpiry = 10_000 + 7_500;
+  const first = await h.k.refresh(h.key);
+  assert.match(first.warning, /2 refreshes left/);
+  assert.match(first.warning, /in range/);
+  assert.match(h.warned.at(-1), /2 refreshes left/);
+  await h.k.refresh(h.key);
+  await h.k.refresh(h.key);
+  await assert.rejects(h.k.refresh(h.key), (e) => /SOL/.test(e.message) && /2 h 5 min left/.test(e.message) && e.message.length <= 300 && !e.message.includes("\n"));
+  assert.match(h.warned.at(-1), /2 h 5 min left/);
+  h.c.send = async () => { throw new Error("rpc down"); };
+  h.clock.t += 600_000;
+  h.a.hi = 99n * Q;
+  await assert.rejects(h.k.refresh(h.key), /rpc down.*outside its range/);
+  h.k.release();
+});
+
+test("plenty of refreshes left gives no warning", async () => {
+  const h = await holdingWith();
+  assert.equal((await h.k.refresh(h.key)).warning, undefined);
+  assert.equal(h.warned.length, 0);
+  h.k.release();
+});
+
 // ---- real proofs ----------------------------------------------------------------------------------------------------------------------
 
 const build = new URL("../../zk/build/", import.meta.url).pathname;

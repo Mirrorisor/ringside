@@ -26,7 +26,7 @@ import { initialState, reduce, openPreview, randomAccountId, type MarketView } f
 import { refundOutdatedPosition } from "../zk/page/outdated.js";
 import { marketOwnerOk } from "../zk/page/markets.js";
 import type { LiveStatus } from "../zk/watchtower-live.js";
-import { SpendGuard, type GuardLimits, type SolUse } from "./limit.js";
+import { SpendGuard, type GuardLimits } from "./limit.js";
 import { lockStateFile, type StateLock } from "../budget.js";
 export { SpendGuard, type GuardLimits, type SpendLimit } from "./limit.js";
 
@@ -46,7 +46,10 @@ export interface ChainPort {
   marketIdOf(market: PublicKey): Promise<number | null>;
   /** Every ZkAccount the owner holds in this program. */
   owned(owner: PublicKey): Promise<{ publicKey: PublicKey; account: any }[]>;
-  /** Signs with the kit's signer, sends and confirms. Returns the signature. `built` hears the blockhash's last valid height before the send. */
+  /**
+   * Signs with the kit's signer, sends and confirms. Returns the signature. `built` must hear the blockhash's last valid height before
+   * anything is sent: a failure without it is taken to mean nothing was sent.
+   */
   send(ixs: TransactionInstruction[], built?: (tx: { lastValid: number }) => void): Promise<string>;
   /** Simulates the instructions: whether they would fail, and what they would take from this token account. */
   spendOf(ixs: TransactionInstruction[], tokenAccount: PublicKey): Promise<{ err: unknown; spent: bigint }>;
@@ -74,6 +77,8 @@ export interface KitOptions {
   guard: GuardLimits;
   /** Where the guard keeps the last 24 hours of opens and spending. Unset: memory only, so a restart forgets them. */
   ledgerFile?: string;
+  /** Where warnings for the user go. Default: stderr. */
+  warn?: (line: string) => void;
   /** The only market ids this kit opens on. Unset: any market of the program. */
   marketIds?: number[];
   /** The key that runs the markets this kit opens on (the page's VITE_ZK_AUTHORITY). Unset: any market of the program. */
@@ -96,6 +101,14 @@ export interface PositionInfo {
 const big = (x: { toString(): string }) => BigInt(x.toString());
 /** The network fee of a transaction with one signature, which is what the kit sends. */
 const TX_FEE = 5_000n;
+/** Waits between exits of one position once the SOL limit is used up (see `exit`), and when a refresh is needed. */
+const RETRY_AFTER_MS = 30_000, AGAIN_AFTER_MS = 60_000, REDUNDANT_AFTER_MS = 600_000;
+const NEEDED_SECS = 3_600;
+/** From this many refreshes left in the day's SOL limit, each one says so. */
+const REFRESHES_LOW = 20n;
+export interface Sent { signature: string; warning?: string }
+const firstLine = (e: unknown) => (e instanceof Error ? e.message : String(e)).split("\n")[0];
+const timeLeft = (secs: number) => (secs <= 0 ? "no time left" : `${Math.floor(secs / 3600)} h ${Math.floor((secs % 3600) / 60)} min left`);
 
 export interface OpenPlan {
   marketId: number; side: "long" | "short"; tierIndex: number; leverage: number; widthBps: number;
@@ -263,7 +276,10 @@ export class AgentKit {
     const listed = await this.positions();
     for (const p of this.guard.pendingOpens()) {
       if (listed.some((x) => x.account === p.account)) this.guard.seenOpen(p.account);
-      else if (gone.includes(p.account) && !(await this.o.chain.account(new PublicKey(p.account)))) this.guard.droppedOpen(p.account);
+      else if (gone.includes(p.account)) {
+        if (await this.o.chain.account(new PublicKey(p.account))) this.guard.seenOpen(p.account);
+        else this.guard.droppedOpen(p.account);
+      }
     }
     const onChain = listed.filter((p) => p.status === "open" || p.status === "pendingOpen" || p.status === "pendingClose").reduce((s, p) => s + BigInt(p.collateral), 0n);
     return this.guard.pendingOpens().reduce((s, p) => s + p.collateral, onChain);
@@ -316,7 +332,16 @@ export class AgentKit {
     // Reserved before the send. A send that fails or times out keeps it until the chain shows the outcome (openCollateral).
     const id = account.toBase58();
     this.guard.reserveOpen({ account: id, collateral: C, spend: plan.total, lamports }, await this.openCollateral());
-    const signature = await this.o.chain.send(ixs, ({ lastValid }) => this.guard.sentOpen(id, lastValid));
+    let built = false, signature: string;
+    try {
+      signature = await this.o.chain.send(ixs, ({ lastValid }) => { built = true; this.guard.sentOpen(id, lastValid); });
+    } catch (e) {
+      // Nothing was built, so nothing can have been sent.
+      if (!built) this.guard.droppedOpen(id);
+      throw e;
+    }
+    // It is on chain: from here on its absence is not proof that it never was.
+    try { this.guard.sentOpen(id, null); } catch (e) { this.warn(`The open was sent, but the record could not be updated: ${firstLine(e)}`); }
     return { account: id, signature };
   }
 
@@ -329,6 +354,7 @@ export class AgentKit {
     const a = await this.o.chain.account(pk);
     if (!a) throw new Error("No such position.");
     if (!(a.owner as PublicKey).equals(this.o.owner)) throw new Error("This position belongs to another key.");
+    this.landed(account);
     const memo = openMemo(this.o.keys.memoKey, pk, Uint8Array.from(a.memo));
     if (!memo) throw new Error("This key cannot open this position's memo.");
     const marketId = await this.marketId(a.market as PublicKey);
@@ -337,72 +363,133 @@ export class AgentKit {
     return { pk, a, memo, marketId };
   }
 
-  /** Sends with the transaction's fee counted against the daily SOL limit. */
-  private submit(use: SolUse, ixs: TransactionInstruction[]): Promise<string> {
-    this.guard.reserveSol(use, TX_FEE);
-    return this.o.chain.send(ixs);
+  private tries = new Map<string, { ok?: number; failed?: number; busy?: boolean }>();
+
+  private warn(line: string): void {
+    (this.o.warn ?? ((l: string) => process.stderr.write(`ringside-agent: ${l}\n`)))(line);
+  }
+
+  /** The chain shows this position, so its open landed. A record that cannot be written stops nothing here. */
+  private landed(account: string): void {
+    try { this.guard.seenOpen(account); } catch (e) { this.warn(`The record could not be updated: ${firstLine(e)}`); }
+  }
+
+  /**
+   * Sends a transaction that protects or ends a position: close, settle, refund, reclaim, refresh. The kit's own limit and record never
+   * refuse one that is needed: it is counted when it can be and warned about. Past the limit, or with a record that cannot be read or written, only a runaway
+   * loop is held, per position: 30 s after a failure; a minute after a success; and ten minutes for a refresh that is not needed yet
+   * (price in range and over an hour left).
+   */
+  private async exit(use: "exit" | "refresh", account: string, ixs: TransactionInstruction[], needed = false): Promise<Sent> {
+    const id = `${use}:${account}`, now = (this.o.now ?? Date.now)();
+    const t = this.tries.get(id) ?? {};
+    this.tries.set(id, t);
+    const over = this.guard.overSol(use, TX_FEE) ?? this.guard.unwritable();
+    if (over) {
+      if (t.busy) throw new Error(`This is already being sent. ${over}`);
+      if (t.failed !== undefined && now - t.failed < RETRY_AFTER_MS) throw new Error(`The last try failed: wait 30 s before the next. ${over}`);
+      if (use === "refresh" && t.ok !== undefined && now - t.ok < (needed ? AGAIN_AFTER_MS : REDUNDANT_AFTER_MS))
+        throw new Error(`Refused: this position was refreshed ${needed ? "under a minute" : "under 10 minutes"} ago. ${over}`);
+      this.warn(`${over} Sent anyway, to protect or end position ${account}.`);
+    }
+    let uncounted: string | undefined;
+    try { this.guard.countSol(TX_FEE); }
+    catch (e) { uncounted = `This transaction could not be counted: ${firstLine(e)}`; this.warn(uncounted); }
+    t.busy = true;
+    try {
+      const signature = await this.o.chain.send(ixs);
+      t.ok = now; t.failed = undefined;
+      const warning = over ?? uncounted;
+      return warning ? { signature, warning } : { signature };
+    } catch (e) {
+      t.failed = now;
+      throw e;
+    } finally {
+      t.busy = false;
+    }
   }
 
   /** Closes this key's settled position account, which returns its rent. Moves no USDC, so it asks nothing. */
-  async reclaim(account: string): Promise<{ signature: string }> {
+  async reclaim(account: string): Promise<Sent> {
     const pk = new PublicKey(account);
     const a = await this.o.chain.account(pk);
     if (!a) throw new Error("No such position.");
     if (!(a.owner as PublicKey).equals(this.o.owner)) throw new Error("This position belongs to another key.");
+    this.landed(account);
     const marketId = await this.marketId(a.market as PublicKey);
     if (marketId === null) throw new Error("This position's market is not a market of this program.");
     if (Object.keys(a.status)[0] !== "done") throw new Error("This position is not settled yet.");
-    return { signature: await this.submit("exit", await closeAccountIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId) })) };
+    return this.exit("exit", account, await closeAccountIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId) }));
   }
 
   /** Takes back the collateral of a position opened under other proofs than the program's (refund_outdated). Needs no proof or memo. */
-  async refund(account: string): Promise<{ signature: string }> {
+  async refund(account: string): Promise<Sent> {
     const pk = new PublicKey(account);
     const a = await this.o.chain.account(pk);
     if (!a) throw new Error("No such position.");
     const marketId = await this.marketId(a.market as PublicKey);
     if (marketId === null) throw new Error("This position's market is not a market of this program.");
+    if ((a.owner as PublicKey).equals(this.o.owner)) this.landed(account);
     if (!this.outdated(a)) throw new Error("This position is not outdated: close and settle it instead.");
     await this.ask(`Take back the collateral of outdated position ${account} on market ${marketId}.`);
-    let signature = "";
+    let sent: Sent = { signature: "" };
     await refundOutdatedPosition({
       program: this.o.program, owner: this.o.owner, marketId, account: pk,
       fetchAccount: () => this.o.chain.account(pk),
       fetchMarket: async () => (await this.o.chain.market(marketId)).raw,
       simulate: (ixs) => this.o.chain.simulate(ixs),
-      send: async (ixs) => { signature = await this.submit("exit", ixs); },
+      send: async (ixs) => { sent = await this.exit("exit", account, ixs); },
     });
-    return { signature };
+    return sent;
   }
 
   /** New range around the current mark, same width as at open; proves and sends refresh. */
-  async refresh(account: string): Promise<{ signature: string }> {
+  async refresh(account: string): Promise<Sent> {
     const { pk, a, memo, marketId } = await this.mine(account);
     if (Object.keys(a.status)[0] !== "open") throw new Error("This position is no longer open.");
-    const m = await this.priced(marketId);
-    const range = rangeAround(m.markQ64, memo.widthBps);
-    const iProof = accruedFundingIndex(big(m.raw.fundingIndex), Number(m.raw.lastFundingTs), big(m.raw.ratePerHour), big(m.raw.maxRatePerHour), m.now - 10);
-    const fmax = fmaxFor(big(m.raw.maxRatePerHour), big(a.rangeLifetimeSecs), big(a.refreshSlackSecs));
-    const { posSecret, salt } = await positionOpening(this.o.keys, pk, Uint8Array.from(a.memo));
-    const w = await refreshWitness({
-      posSecret, salt, side: memo.side, N: memo.N, C: big(a.collateral), account: pk, owner: this.o.owner, seq: big(a.seq), paramsVersion: BigInt(a.paramsVersion),
-      E: big(a.entryQ64), Isnap: big(a.fundingSnapshot), Inow: iProof, Fmax: fmax, lo: range.lo, hi: range.hi, maintBps: BigInt(a.maintBps),
-    });
-    const proof = await this.o.prover.prove("refresh", w);
-    return { signature: await this.submit("refresh", await refreshIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), lo: range.lo, hi: range.hi, iProof, proof, remaining: m.remaining })) };
+    let cover = `Time left in range: ${timeLeft(Number(a.rangeExpiry) - Math.floor((this.o.now ?? Date.now)() / 1000))}.`;
+    try {
+      const m = await this.priced(marketId);
+      const secs = Number(a.rangeExpiry) - m.now;
+      const outside = m.markQ64 < big(a.lo) || m.markQ64 > big(a.hi);
+      cover = `The price is ${outside ? "outside its range" : "in range"}, ${timeLeft(secs)}.`;
+      const needed = outside || secs <= NEEDED_SECS;
+      const fresh = `The position is in range. The new range lasts ${timeLeft(Number(a.rangeLifetimeSecs)).replace(" left", "")}.`;
+      const range = rangeAround(m.markQ64, memo.widthBps);
+      const iProof = accruedFundingIndex(big(m.raw.fundingIndex), Number(m.raw.lastFundingTs), big(m.raw.ratePerHour), big(m.raw.maxRatePerHour), m.now - 10);
+      const fmax = fmaxFor(big(m.raw.maxRatePerHour), big(a.rangeLifetimeSecs), big(a.refreshSlackSecs));
+      const { posSecret, salt } = await positionOpening(this.o.keys, pk, Uint8Array.from(a.memo));
+      const w = await refreshWitness({
+        posSecret, salt, side: memo.side, N: memo.N, C: big(a.collateral), account: pk, owner: this.o.owner, seq: big(a.seq), paramsVersion: BigInt(a.paramsVersion),
+        E: big(a.entryQ64), Isnap: big(a.fundingSnapshot), Inow: iProof, Fmax: fmax, lo: range.lo, hi: range.hi, maintBps: BigInt(a.maintBps),
+      });
+      const proof = await this.o.prover.prove("refresh", w);
+      const ixs = await refreshIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), lo: range.lo, hi: range.hi, iProof, proof, remaining: m.remaining });
+      const sent = await this.exit("refresh", account, ixs, needed);
+      const left = this.guard.solLeft("refresh");
+      const count = left === null || left < 0n ? 0n : left / TX_FEE;
+      if (count > REFRESHES_LOW || sent.warning) return sent.warning ? { ...sent, warning: `${sent.warning} ${fresh}` } : sent;
+      const warning = `${count} refreshes left in today's SOL limit. ${fresh}`;
+      this.warn(`Position ${account}: ${warning}`);
+      return { ...sent, warning };
+    } catch (e) {
+      const message = `${firstLine(e).slice(0, 200)} ${cover}`;
+      this.warn(`Refresh of ${account} not done: ${message}`);
+      throw new Error(message);
+    }
   }
 
-  async close(account: string): Promise<{ signature: string }> {
+  async close(account: string): Promise<Sent> {
     const { a, marketId } = await this.mine(account);
     if (Object.keys(a.status)[0] !== "open") throw new Error("Only an open position can be closed.");
     await this.ask(`Close position ${account} on market ${marketId}.`);
     // The program reads the market's price at the request, so it needs the price accounts as they are now.
     const { remaining, pre } = await this.o.chain.closeAccess((await this.o.chain.market(marketId)).raw);
-    return { signature: await this.submit("exit", [...pre, ...(await requestCloseIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), remaining }))]) };
+    return this.exit("exit", account, [...pre, ...(await requestCloseIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), remaining }))]);
   }
 
   /** Proves the payout and settles once the close has filled (or after a forfeit). */
-  async settle(account: string): Promise<{ signature: string; payout: string }> {
+  async settle(account: string): Promise<Sent & { payout: string }> {
     const { pk, a, memo, marketId } = await this.mine(account);
     const st = Object.keys(a.status)[0];
     if (st !== "closed" && st !== "forfeited") throw new Error("This position is not ready to settle yet.");
@@ -417,7 +504,7 @@ export class AgentKit {
     });
     const proof = await this.o.prover.prove("settle", w);
     const ata = createAssociatedTokenAccountIdempotentInstruction(this.o.owner, dest, this.o.owner, mint);
-    const signature = await this.submit("exit", [ata, ...(await settleIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), dest, p: P, proof }))]);
-    return { signature, payout: P.toString() };
+    const sent = await this.exit("exit", account, [ata, ...(await settleIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), dest, p: P, proof }))]);
+    return { ...sent, payout: P.toString() };
   }
 }

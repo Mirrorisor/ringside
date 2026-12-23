@@ -6,6 +6,9 @@
  * cannot be understood counts as the whole budget spent. The guard does not lock the file itself: AgentKit takes the lock and hands it in.
  * Entries are kept for 30 days though only the last 24 hours count, and a ledger with an entry from the future is refused, so a clock
  * that jumps forward and back does not erase the record. SOL (network fees and account rent) has its own daily limit.
+ *
+ * The limits hold back what spends: opens and purchases. Closing, settling and refunding, and keeping a position in its range, are counted
+ * here but never refused for the record's sake (kit.ts, `exit`).
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -77,6 +80,9 @@ export class SpendGuard implements SpendLimit {
   }
 
   private get maxPerDay(): bigint { return this.limits.maxUsdcPerDay ?? this.limits.maxOpenCollateral; }
+  private get maxSol(): bigint { return this.limits.maxLamportsPerDay ?? DEFAULT_MAX_LAMPORTS_PER_DAY; }
+  /** Said after a refusal whose real cause is the record itself. */
+  private get damaged(): string { return `The spending record cannot be read or is dated in the future: ${this.file ?? "(in memory)"}`; }
 
   /** The stored record, or undefined when the ledger file cannot be understood or holds an entry from the future. */
   private read(): Ledger | undefined {
@@ -138,23 +144,35 @@ export class SpendGuard implements SpendLimit {
   overDaily(amount: bigint): string | null {
     const l = this.read();
     const spent = l ? this.total(l.spends) : this.maxPerDay;
-    return l && amount >= 0n && spent + amount <= this.maxPerDay ? null
+    if (!l) return `The kit's daily spending limit counts as used up. ${this.damaged}`;
+    return amount >= 0n && spent + amount <= this.maxPerDay ? null
       : `The kit's daily spending limit of ${this.maxPerDay} USDC base units would be passed (${spent} spent in the last 24 hours).`;
   }
 
-  /** Why a transaction costing `lamports` cannot be sent now, or null. */
+  /** Why a transaction costing `lamports` is over the SOL limit, or null. */
   overSol(use: SolUse, lamports: bigint): string | null {
-    const l = this.read();
-    const max = this.limits.maxLamportsPerDay ?? DEFAULT_MAX_LAMPORTS_PER_DAY;
-    return l && this.total(l.sol) + lamports <= max - SOL_KEPT_BACK[use] ? null
-      : `The kit's daily SOL limit for fees and rent (${max} lamports) would be passed.`;
+    const left = this.solLeft(use);
+    if (left === null) return `The kit's daily SOL limit counts as used up. ${this.damaged}`;
+    return lamports <= left ? null : `The kit's daily SOL limit for fees and rent (${this.maxSol} lamports) is used up.`;
   }
 
-  /** Counts a transaction's SOL before it is sent. It stays counted: a send that fails may still have cost its fee. */
-  reserveSol(use: SolUse, lamports: bigint): void {
-    const why = this.overSol(use, lamports);
-    if (why) throw new Error(why);
-    const l = this.read()!;
+  /** Lamports this use may still spend today, or null when the record cannot be read. */
+  solLeft(use: SolUse): bigint | null {
+    const l = this.read();
+    return l ? this.maxSol - SOL_KEPT_BACK[use] - this.total(l.sol) : null;
+  }
+
+  /** Why nothing can be counted although the record reads, or null. */
+  unwritable(): string | null {
+    const l = this.read();
+    if (!l) return null;
+    try { this.write(l); return null; } catch (e) { return `The spending record cannot be written: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`; }
+  }
+
+  /** Records a transaction's SOL, over the limit or not. Throws when the record cannot be read or written, and leaves it as it is. */
+  countSol(lamports: bigint): void {
+    const l = this.read();
+    if (!l) throw new Error(this.damaged);
     this.write({ ...l, sol: [...l.sol, { at: this.now(), amount: lamports }] });
   }
 
@@ -176,7 +194,8 @@ export class SpendGuard implements SpendLimit {
     if (collateral > this.limits.maxCollateralPerOpen) return "This open is above the kit's per-open limit.";
     if (openCollateral + collateral > this.limits.maxOpenCollateral) return "This open would take the kit above its limit for collateral open at once.";
     const l = this.read();
-    if (!l || this.today(l.opens).length >= this.limits.maxOpensPerDay) return "The kit has reached its limit of opens for the last 24 hours.";
+    if (!l) return `The kit has reached its limit of opens: it cannot tell how many were made. ${this.damaged}`;
+    if (this.today(l.opens).length >= this.limits.maxOpensPerDay) return "The kit has reached its limit of opens for the last 24 hours.";
     return null;
   }
 
@@ -209,8 +228,11 @@ export class SpendGuard implements SpendLimit {
     this.write(l);
   }
 
-  /** The last block height the open's transaction is valid at, so that its absence can later be proven. */
-  sentOpen(account: string, lastValid: number): void {
+  /**
+   * The last block height the open's transaction is valid at, so that its absence can later be proven. Null once the send has succeeded:
+   * the account may be gone again (settled and closed) by the time anyone looks, so its absence then proves nothing.
+   */
+  sentOpen(account: string, lastValid: number | null): void {
     this.change(account, (l, i) => { l.opens[i].lastValid = lastValid; });
   }
 
