@@ -190,7 +190,7 @@ test("a real open proof through the worker protocol verifies against the committ
 test("the private page proves through the worker, stops it on disconnect, and the worker is made inline", () => {
   const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
   assert.ok(!/await prove\(/.test(main), "no proof is made directly on the page");
-  assert.equal(main.match(/await proveOnDevice\(/g)?.length, 3);
+  assert.equal(main.match(/await prover\.prove\(/g)?.length, 3);
   assert.match(main, /prover-worker\?worker&inline/, "inline: the worker takes the page's CSP and cannot be from another build");
   assert.match(/function disconnect\(\) \{[\s\S]*?\n\}/.exec(main)[0], /prover\.reset\(\)/);
 });
