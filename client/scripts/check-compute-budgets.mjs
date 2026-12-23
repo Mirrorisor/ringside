@@ -8,7 +8,13 @@ import { fileURLToPath } from "node:url";
 
 export const PROOF_BUDGET = 400_000;
 export const DEFAULT_BUDGET = 200_000;
-export const PROOF_ACTIONS = new Set(["request_open", "refresh", "refresh_delegated", "settle", "settle + close_account"]);
+export const PROOF_ACTIONS = new Set(["request_open", "refresh", "refresh_delegated", "settle", "settle + close_account",
+  "request_open_session", "refresh_session", "settle_session"]);
+/** Rows a measurement must hold, so that an action cannot drop out of the check unnoticed. */
+export const REQUIRED_ACTIONS = ["create_session", "request_open_session", "refresh_session", "request_close_session", "settle_session", "disable_session", "revoke_session"];
+
+/** The required actions `result` has no single-action row for. */
+export const missingRows = (result) => REQUIRED_ACTIONS.filter((a) => !(result.rows ?? []).some((r) => r.action === a && r.actions === 1));
 
 /** The rows of `result` that are over their budget, as { action, how, cu, budget }. */
 export function overBudget(result) {
@@ -25,7 +31,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const result = JSON.parse(readFileSync(file, "utf8"));
   const bad = overBudget(result);
   for (const r of result.rows.filter((x) => x.actions === 1)) console.info(`${r.action} [${r.how}]: ${r.cu} CU`);
-  if (bad.length) {
+  const missing = missingRows(result);
+  if (missing.length) console.error(`not measured: ${missing.join(", ")}`);
+  if (bad.length || missing.length) {
     for (const r of bad) console.error(`over budget: ${r.action} [${r.how}] used ${r.cu} of ${r.budget}`);
     process.exit(1);
   }

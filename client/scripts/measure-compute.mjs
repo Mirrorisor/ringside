@@ -30,6 +30,7 @@ import {
   prove, terminateProver, payout, rangeAround, zkProgram, marketPda, accountPda, vaultPda,
   requestOpenIx, fillOpenIx, refreshIx, setRefresherIx, refreshDelegatedIx, requestCloseIx, fillCloseIx, settleIx,
   markOutOfRangeIx, forfeitIx, closeAccountIx, crankFundingIx, setMarkIx, initMarketExtIx, lpWithdrawIx, marketExtPda, claimPda,
+  sessionAddress, deriveSessionKeys,
 } from "../dist/zk/index.js";
 import { usdToMarkQ64, chunkIxsBySize, planMarkSteps } from "../dist/zk/keeper.js";
 import { PYTH_RECEIVER, pythFeedAccount, pythQ64 } from "../dist/zk/pythmark.js";
@@ -309,9 +310,9 @@ async function run(net) {
   await setMark(101);
   m = await getMarket();
   const mark1 = big(m.markQ64);
-  const refreshProof = async (p) => {
+  const refreshProof = async (p, mark = mark1) => {
     const a = await getAcct(p.account);
-    const range = rangeAround(mark1, p.widthBps);
+    const range = rangeAround(mark, p.widthBps);
     const iProof = big(m.fundingIndex);
     const slack = (big(m.maxRatePerHour) * big(a.refreshSlackSecs)) / 3600n;
     const Fmax = (big(m.maxRatePerHour) * big(a.rangeLifetimeSecs)) / 3600n + slack;
@@ -457,6 +458,68 @@ async function run(net) {
     const a = await getAcct(p.account);
     if (!a.status.done) throw new Error(`expected a refund (Done), got ${JSON.stringify(a.status)}`);
     if (!(await conn.getAccountInfo(claimPda(programId, market, p.t.publicKey)))) throw new Error("the refund did not create the claim account");
+  }
+
+  // ---- trading sessions ---------------------------------------------------------------------------------------------------------
+  // One grant, one position: opened, refreshed, closed and settled by the session key, then the grant disabled and revoked. No
+  // client builds these instructions, so they are built here. The session key pays the rent of the position it opens.
+  {
+    step("session: create, open, refresh, close, settle, disable, revoke");
+    const owner = traders[2];
+    const ownerUsdc = atas.get(owner.publicKey.toBase58());
+    const sessionKey = await fundedKeypair(conn, 2);
+    const session = sessionAddress(programId, owner.publicKey, sessionKey.publicKey);
+    const floatAccount = PublicKey.findProgramAddressSync([Buffer.from("zksessfloat"), session.toBuffer()], programId)[0];
+    const budget = budgetIx(400_000);
+    const send = async (builder, signer, ixs = []) => sendLegacy([...ixs, await builder.instruction()], [signer]);
+    m = await getMarket();
+    const expiry = (await conn.getSlot("confirmed")) + 100_000;
+    record("create_session", "as sent today (owner)", 1, await send(progFor(owner).methods
+      .createSession(sessionKey.publicKey, [market], 0, 2, bn(big(m.tiers[0])), bn(expiry), bn(big(m.tiers[0])), false)
+      .accountsPartial({ owner: owner.publicKey, session, mint, floatAccount, ownerUsdc, tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId }), owner));
+    const sProg = progFor(sessionKey);
+    const created = bn(big((await sProg.account.zkSession.fetch(session)).createdSlot));
+    const accountId = 77n;
+    const account = accountPda(programId, market, owner.publicKey, accountId);
+    const p = { t: owner, usdc: ownerUsdc, account, keys: deriveSessionKeys(pos[2].keys.masterSecret, session), side: 0, N: 50_000_000n, tierIndex: 0, widthBps: 1500 };
+    const managed = { sessionKey: sessionKey.publicKey, session, market, account };
+
+    await setMark(Number(big(m.markQ64)) / 2 ** 64);
+    m = await getMarket();
+    const markNow = big(m.markQ64);
+    const band = rangeAround(markNow, m.bandBps), range = rangeAround(markNow, p.widthBps);
+    const C = big(m.tiers[p.tierIndex]) - big(m.openFee);
+    await reopen(p);
+    const w = await openWitness({ ...baseW(p), C, seq: 0n, paramsVersion: BigInt(m.paramsVersion), bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: big(m.maxNotional) });
+    const openProof = await prove("open", w, files("open"));
+    const arr3 = (pr) => ({ a: Array.from(pr.a), b: Array.from(pr.b), c: Array.from(pr.c) });
+    record("request_open_session", "as sent today (session key, 400k budget)", 1, await send(sProg.methods
+      .requestOpenSession(bn(accountId), Array.from(be32(p.commitment)), p.tierIndex, bn(band.lo), bn(band.hi), bn(range.lo), bn(range.hi), arr3(openProof), Array.from(p.memo), created)
+      .accountsPartial({ ...managed, ext: marketExtPda(programId, market), vault: vaultPda(programId, market), floatAccount, tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId }), sessionKey, [budget]));
+    const fillAfterDelay = async (build) => {
+      await waitSlot(Number((await getAcct(account)).requestSlot) + Number(params.fillDelaySlots) + 1);
+      await setMark(Number(big((await getMarket()).markQ64)) / 2 ** 64);
+      await sendLegacy(await build(), [keeper]);
+    };
+    await fillAfterDelay(() => fillOpenIx(keeperProg, { marketId: MID, owner: owner.publicKey, accountId, filler: keeper.publicKey, usdcMint: mint, ownerUsdc }));
+    if (!(await getAcct(account)).status.open) throw new Error("the session's position did not open");
+
+    m = await getMarket();
+    const r = await refreshProof(p, big(m.markQ64));
+    record("refresh_session", "as sent today (session key, 400k budget)", 1, await send(sProg.methods
+      .refreshSession(bn(r.lo), bn(r.hi), bn(r.iProof), arr3(r.proof), created).accountsPartial(managed), sessionKey, [budget]));
+    record("request_close_session", "as sent today (session key)", 1, await send(sProg.methods
+      .requestCloseSession(created).accountsPartial(managed), sessionKey));
+    await fillAfterDelay(() => fillCloseIx(keeperProg, { marketId: MID, owner: owner.publicKey, accountId }));
+    const s = await settleArgs({ ...p, accountId });
+    record("settle_session", "as sent today (session key, 400k budget)", 1, await send(sProg.methods
+      .settleSession(bn(s.p), arr3(s.proof), created)
+      .accountsPartial({ ...managed, vault: vaultPda(programId, market), dest: ownerUsdc, tokenProgram: TOKEN_PROGRAM_ID }), sessionKey, [budget]));
+
+    record("disable_session", "as sent today (owner)", 1, await send(progFor(owner).methods
+      .disableSession().accountsPartial({ owner: owner.publicKey, session }), owner));
+    record("revoke_session", "as sent today (owner)", 1, await send(progFor(owner).methods
+      .revokeSession(created).accountsPartial({ signer: owner.publicKey, owner: owner.publicKey, session, floatAccount, ownerUsdc, tokenProgram: TOKEN_PROGRAM_ID }), owner));
   }
 
   // ---- a Pyth-priced market: request_open, fill_open in the window and after it (the late path), fill_close, out of range, forfeit -----
