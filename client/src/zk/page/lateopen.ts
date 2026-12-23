@@ -41,7 +41,7 @@ export async function lateOpenFromHistory(conn: Connection, account: PublicKey, 
     const sigs = await conn.getSignaturesForAddress(account, { limit: maxSignatures }, "confirmed");
     for (const s of sigs) {
       if (s.err) continue;
-      const tx = await conn.getTransaction(s.signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
+      const tx = await conn.getTransaction(s.signature, { commitment: "confirmed", maxSupportedTransactionVersion: 1 });
       const outcome = openOutcomeInLogs(tx?.meta?.logMessages, account);
       if (outcome === "late" || outcome === "open") {
         known.set(key, outcome === "late");
