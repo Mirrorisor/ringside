@@ -9,6 +9,7 @@
  * waiting for a newer price, since fills and forfeits take a price at most 30 s old.
  * The tester faucet is NOT served here: it runs as its own process (faucet-cli.ts, compose service `zk-faucet`), so the public faucet endpoint
  * never shares a process with this key, the market authority. `--faucet` / ZK_FAUCET=1 are accepted and only logged (an older zk.env keeps working).
+ * Due fills and sweeps share transactions (keeper-batch.ts); ZK_KEEPER_BATCH=0 sends every action on its own.
  * Logs actions with short account ids only. The keypair is read once and never printed.
  * `--pyth-cleanup`: closes receiver accounts (posted Pyth updates and their VAAs) this key left open, then exits. With PYTH_API_KEY set the
  * keeper also does this at startup and hourly, so an interrupted post never keeps its rent.
@@ -21,6 +22,7 @@ import { Connection, Keypair, PublicKey, Transaction, sendAndConfirmTransaction 
 import { createAssociatedTokenAccountIdempotentInstruction } from "@solana/spl-token";
 import { zkProgram } from "./program.js";
 import { KeeperBackoff, KeeperMemory, KeeperUsdcAccounts, loadKeeperKeypair, MultiMarkBot, PythFeedPusher, defaultFeeds, fetchMarkets, afterMarksPosted, chainClock, pythKeyProblem, checkKeyProblem, resolveSources, runPass, scanZk, sendMarks } from "./keeper.js";
+import { keeperBatchOn } from "./keeper-batch.js";
 import { closeLeftoverPythAccounts, hermesFeedPoster, hermesHistory, historicalPoster } from "./pythpush.js";
 
 function parse(argv: string[]) {
@@ -109,7 +111,7 @@ async function main() {
         // The marks (or Pyth updates) just posted, for the plan (one getMultipleAccountsInfo, no second scan), with a slot read after them.
         scan = await afterMarksPosted(scan, () => fetchMarkets(conn, program, marketIds), () => chainClock(conn));
       }
-      const rs = await runPass(conn, program, scan, signer, { log, backoff, sources, pyth, memory, resolveStuck }, warned);
+      const rs = await runPass(conn, program, scan, signer, { log, backoff, sources, pyth, memory, resolveStuck, batch: keeperBatchOn(process.env) }, warned);
       let sent = 0, noops = 0, failed = 0, planned = 0;
       for (const r of rs.values()) { sent += r.sent; noops += r.noops; failed += r.failed; planned += r.planned.length; }
       if (planned) log(`pass: ${sent} sent, ${noops} noop, ${failed} failed`);
