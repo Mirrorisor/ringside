@@ -12,6 +12,8 @@ export const PYTH_RECEIVER = new PublicKey("rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5p
 export const PYTH_PUSH_ORACLE = new PublicKey("pythWSnswVUd12oZpeFP8e9CVaEqJg25g1Vtc2biRsT");
 /** `ringside_perps::pyth::MAX_AGE_SECONDS`: a price published longer ago than this is stale. */
 export const PYTH_MAX_AGE_SECS = 120;
+/** `ringside_zk_perps::PYTH_FILL_MAX_AGE_SECS`: fills (open and close) and forfeits take only a price published at most this long ago. */
+export const PYTH_FILL_MAX_AGE_SECS = 30;
 /** A price published more than this after the chain's time is refused too (clock drift allowance). */
 export const PYTH_MAX_FUTURE_SECS = 5;
 /** `ringside_perps::pyth::MAX_CONF_BPS`: the confidence interval may be at most 2% of the price. */

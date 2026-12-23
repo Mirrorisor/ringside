@@ -129,6 +129,7 @@ test("startup refuses a short secret, a wildcard CORS origin and a bad domain", 
   assert.throws(() => createSocialServer({ store, secret: "short", domain: DOMAIN }), /32 bytes/);
   assert.throws(() => createSocialServer({ store, secret: SECRET, domain: DOMAIN, corsOrigins: ["*"] }), /never \*/);
   assert.throws(() => createSocialServer({ store, secret: SECRET, domain: "" }), /SOCIAL_DOMAIN/);
+  for (const d of ["user@host.com", "host?x", "host#x", "host\\x"]) assert.throws(() => createSocialServer({ store, secret: SECRET, domain: d }), /SOCIAL_DOMAIN/);
   store.close();
 });
 
@@ -449,7 +450,9 @@ test("L4: stream caps (global and per IP) and close at token expiry", async () =
     assert.equal((await third.json()).error.code, "too_many_streams");
   } finally { for (const c of ctrls) c.abort(); s.close(); }
 
-  const s2 = await setup({ server: { sessionTtlSeconds: 1 } });
+  // Expiry is checked in whole seconds (exp = floor(iat) + ttl), so a 1 s token minted late in a second is already expired a
+  // moment later. 2 s leaves at least a full second to open the stream.
+  const s2 = await setup({ server: { sessionTtlSeconds: 2 } });
   try {
     const u = await s2.login();
     const r = await fetch(`http://127.0.0.1:${s2.server.address().port}/notifications/stream`, { headers: { authorization: `Bearer ${u.token}` } });
@@ -530,4 +533,16 @@ test("allowCopy is never stored without public", () => {
   assert.equal(s.getProfile("W1").allowCopy, false);
   assert.equal(s.isCopyable("W1"), false);
   s.close();
+});
+
+test("SOCIAL_DOMAIN is normalised like a browser's location.host (case, default port)", async () => {
+  const store = new SocialStore(":memory:", 500);
+  const server = createSocialServer({ store, secret: SECRET, domain: "App.Ringside.Test:443", ipRateLimit: false, authRateLimit: false, userRateLimit: false });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const u = newUser();
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/auth/nonce`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ wallet: u.wallet }) });
+    assert.match((await r.json()).message, /^app\.ringside\.test wants you to sign in/);
+  } finally { server.closeAllConnections(); server.close(); store.close(); }
+  assert.throws(() => createSocialServer({ store, secret: SECRET, domain: "a b" }), /SOCIAL_DOMAIN/);
 });

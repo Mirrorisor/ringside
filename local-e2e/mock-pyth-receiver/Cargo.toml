@@ -1,0 +1,11 @@
+[package]
+name = "mock_pyth_receiver"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# No dependencies, so it builds offline and with any platform-tools release.
+[lib]
+crate-type = ["cdylib"]
+
+[workspace]

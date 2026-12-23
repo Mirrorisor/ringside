@@ -247,3 +247,13 @@ test("PriceCache: full list refresh every 30 s for the first 10 min after start,
   t += 60_000; await c.refresh(); assert.equal(discovers, 3, "after the window: back to fullRefreshMs");
   t += 240_000; await c.refresh(); assert.equal(discovers, 4);
 });
+
+test("decodeCurveFull reads the opening state, and an account from before it as none", () => {
+  const before = decodeCurveFull("k", curveBytes());
+  assert.equal(before.opening, undefined);
+  const tail = (status, opened, out) => Buffer.concat([u64(300), u64(1), u64(2), u64(3), u64(out), u64(5), u64(opened), u64(0), Buffer.from([status])]);
+  const of = (...a) => decodeCurveFull("k", new Uint8Array(Buffer.concat([Buffer.from(curveBytes()), tail(...a)]))).opening;
+  assert.equal(of(0, 0, 0), undefined, "launched without a window");
+  assert.deepEqual(of(1, 0, 0), { crossed: false });
+  assert.deepEqual(of(2, 1_234n, 9n), { crossed: true, openedSlot: 1_234n, batchTokensOut: 9n });
+});

@@ -14,8 +14,9 @@ import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey, SystemProgram } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getAccount, getAssociatedTokenAddressSync, getMint } from "@solana/spl-token";
 import { BN } from "../dist/perps/anchor.js";
-import { zkProgram, marketPda, vaultPda } from "../dist/zk/program.js";
+import { zkProgram, marketPda, vaultPda, marketExtPda, initMarketExtIx } from "../dist/zk/program.js";
 import { anchorParams } from "../dist/zk/anchor-params.js";
+import { readKeypairFile } from "../dist/zk/admin-guards.js";
 import { TIER_PARAMS, TIER_LP_USDC, PILOT_MARKET_ID, mergeParams, validateParams, zkMarketsEntry, paramsFileOverrides, resolveTier } from "../dist/zk/pilot-params.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -58,7 +59,7 @@ async function main() {
   const root = repoRoot(process.cwd()) ?? repoRoot(here);
   const readKeypair = (path, flag) => {
     if (root && (path === root || path.startsWith(root + sep))) throw new Error(`refusing a ${flag} path inside the repository; keep keys outside it`);
-    try { return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(path, "utf8")))); } catch { throw new Error(`${flag} file is not a JSON byte array`); }
+    return readKeypairFile(path, flag);
   };
   const signer = readKeypair(kpPath, "--keypair");
   const admin = f["admin-keypair"] ? readKeypair(resolve(f["admin-keypair"]), "--admin-keypair") : signer;
@@ -90,6 +91,12 @@ async function main() {
     const sig = await program.methods.initMarket(marketId, anchorParams(P)).accountsPartial(accounts).signers(signers).rpc();
     console.log(`init_market ok (${sig.slice(0, 8)}...)`);
     existing = await program.account.zkMarket.fetch(market);
+  }
+
+  // The market extension (mark ring, insurance and sweep state): every price, open, fill and forfeit needs it.
+  if (!(await conn.getAccountInfo(marketExtPda(program.programId, market)))) {
+    const sig = await program.methods.initMarketExt().accountsPartial({ authority: signer.publicKey, market, ext: marketExtPda(program.programId, market) }).signers([signer]).rpc();
+    console.log(`init_market_ext ok (${sig.slice(0, 8)}...)`);
   }
 
   if (existing.lpCapital.isZero() && lpUsdc > 0n) {

@@ -5,7 +5,9 @@ import { randomBytes } from "@noble/hashes/utils.js";
 export interface MemoPlain { side: number; N: bigint; tierIndex: number; widthBps: number }
 
 export const MEMO_LEN = 64;
-const NONCE = 24;
+/** The memo starts with its random nonce, in the clear; the commitment salt is derived from it (opening.ts). */
+export const MEMO_NONCE_LEN = 24;
+const NONCE = MEMO_NONCE_LEN;
 
 /**
  * Plaintext byte 12 says which keys sealed the memo: 0 = v1 keys (today's signature-derived keys, and every memo already on chain),

@@ -2,7 +2,8 @@
  * Pure state for the pilot page's passkey card (passkey plan PRs 6 and 7 on the page). No DOM, no network, no secrets:
  * the recovery code shown at set-up is passed to the view separately, never kept here.
  *
- * The card is on where the passkey domain (ringsideperps.com, or VITE_ZK_PASSKEY_RP_ID; "off" turns it off) covers the page's host. With
+ * The card is off unless the build names the passkey domain (VITE_ZK_PASSKEY_RP_ID, ringsideperps.com in production) and it covers
+ * the page's host, on devnet only (passkeyGate). With
  * it on, after the wallet connects the page reads the wallet's keyring account:
  * - a keyring exists: the card offers its ways in (passkey, then a wallet signature over the SIWS text if the keyring has
  *   one, then recovery code) and the old wallet sign-in is hidden,
@@ -11,7 +12,7 @@
  * - no keyring but positions opened with wallet sign-in: wallet sign-in first; once signed in, the card offers to move to a
  *   passkey (plan PR 8), which seals the sign-in seed beside the new key so those positions keep opening.
  */
-import { initialSetupState, setupReducer, type SetupAction, type SetupState } from "../setup.js";
+import { checkPasskeySite, initialSetupState, setupReducer, type SetupAction, type SetupState } from "../setup.js";
 import type { EnvelopeKind } from "../keyring.js";
 
 export type KeyringPanel =
@@ -90,3 +91,9 @@ export const KEYRING_COPY = {
   cancel: "Cancel",
   typeBackLabel: "Four characters",
 } as const;
+
+/** Whether the pilot page offers passkeys at all, and the passkey domain it asks for. */
+export function passkeyGate(o: { setting: string | undefined; hostname: string; cluster: "devnet" | "mainnet"; siteOk: boolean; configured: boolean }): { on: boolean; rpId: string } {
+  const site = checkPasskeySite(o.setting, o.hostname);
+  return site.ok && o.configured && o.siteOk && o.cluster === "devnet" ? { on: true, rpId: site.rpId } : { on: false, rpId: "" };
+}

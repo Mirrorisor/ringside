@@ -14,6 +14,9 @@
  *     market to the pool's price,
  *   - forfeits the locked creator fees of curves that have not graduated 30 days
  *     after launch (FORFEIT_CRANK=0 turns this off).
+ *   - crosses opening batches whose window is over and pushes their claims, a few
+ *     to a transaction, in a loop of its own with capped sends, backoff and capped rent (see
+ *     openingcrank.ts; OPENING_CRANK=0 turns this off).
  *
  * Liquidation and ADL eligibility is decided by the program, so the keeper
  * simulates each candidate and sends only what would succeed.
@@ -53,6 +56,8 @@ import { detectCluster } from "./cluster.js";
 import { CREATOR_FEE_FORFEIT_SECONDS, LAUNCH_PROGRAM, type CurveState, decodeCurve, decodeFeeRecipient, CPMM_PROGRAM, canonicalPoolAddress, graduateMarketIx, launchPoolAddress, marketPoolAddress, migrateIx, priceAccounts, retireMarketIx } from "./graduation.js";
 import { installLogRedaction } from "./logredact.js";
 import { keeperSteps, perpsEnabled, type KeeperStep } from "./modes.js";
+import { OPENING_DEPOSIT_LEN, OPENING_NONE, decodeOpening, decodeOpeningDeposit, sellsPaused } from "./opening.js";
+import { OpeningCrank, type OpeningIO } from "./openingcrank.js";
 
 export const PERPS_PROGRAM = address(programIdsFromEnv().perps);
 export const TOKEN_PROGRAM = address("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -62,6 +67,10 @@ const CRANK_EVERY_MS = 60_000;
 const LIQ_SCAN_EVERY_MS = 15_000;
 const PYTH_EVERY_MS = 30_000;
 const GRADUATION_SCAN_EVERY_MS = 20_000;
+/** Opening batches: how often the keeper looks for windows to cross and claims to push. */
+const OPENING_SCAN_EVERY_MS = 10_000;
+/** Byte of `paused` in the launch program's Global account. */
+const GLOBAL_PAUSED_OFFSET = 8 + 4 * 32 + 2 * 8 + 3 * 2;
 const RETIRE_SCAN_EVERY_MS = 3_600_000;
 const MONITOR_EVERY_MS = 30_000;
 const COMPOUND_EVERY_MS = 3_600_000;
@@ -626,9 +635,75 @@ export class Keeper {
     }
   }
 
+  /** The permissionless opening-batch crank over this keeper's RPC and signer (see openingcrank.ts). */
+  openingCrank() {
+    return new OpeningCrank(this.openingIO(), this.signer.address);
+  }
+
+  /**
+   * Runs `crank` in a loop of its own, a pass `everyMs` after the last one ended, so nothing it does
+   * delays a tick. Returns the function that stops it.
+   */
+  startOpeningLoop(crank: OpeningCrank, everyMs = OPENING_SCAN_EVERY_MS): () => void {
+    let timer: ReturnType<typeof setTimeout> | undefined, stopped = false;
+    const run = async () => {
+      await crank.pass().catch((e) => console.warn(`[keeper] opening: ${(e as Error).message}`));
+      if (!stopped) timer = setTimeout(run, everyMs);
+    };
+    void run();
+    return () => { stopped = true; clearTimeout(timer); };
+  }
+
+  private openingIO(): OpeningIO {
+    const raw = async (filters: object[]) =>
+      (await this.rpc.getProgramAccounts(LAUNCH_PROGRAM, { encoding: "base64", filters } as never).send()) as unknown as { pubkey: Address; account: { data: [string, string] } }[];
+    const data = (a: { account: { data: [string, string] } }) => new Uint8Array(Buffer.from(a.account.data[0], "base64"));
+    return {
+      scan: async () => ({
+        curves: (await raw([{ memcmp: { offset: 0n, bytes: base58(disc("account", "Curve")), encoding: "base58" } }])).map((a) => decodeOpening(a.pubkey, data(a))),
+        deposits: (await raw([
+          { dataSize: BigInt(OPENING_DEPOSIT_LEN) },
+          { memcmp: { offset: 0n, bytes: base58(disc("account", "OpeningDeposit")), encoding: "base58" } },
+        ])).map((a) => decodeOpeningDeposit(a.pubkey, data(a))),
+        slot: await this.rpc.getSlot({ commitment: "confirmed" }).send(),
+      }),
+      recipients: async () => {
+        const [global] = await getProgramDerivedAddress({ programAddress: LAUNCH_PROGRAM, seeds: [new TextEncoder().encode("global")] });
+        const g = await this.rpc.getAccountInfo(global, { encoding: "base64" }).send();
+        const gd = new Uint8Array(Buffer.from(g.value!.data[0], "base64"));
+        // Global: ..., three u16 fee rates, paused, bump.
+        return { fee: decodeFeeRecipient(gd), insurance: getAddressDecoder().decode(gd.subarray(8 + 64, 8 + 96)), paused: gd[GLOBAL_PAUSED_OFFSET] !== 0 };
+      },
+      tokenOwners: async (accounts) => {
+        const owners: (Address | null)[] = [];
+        for (let i = 0; i < accounts.length; i += 100) {
+          // A token account's owner field follows its mint.
+          const { value } = await this.rpc.getMultipleAccounts(accounts.slice(i, i + 100), { encoding: "base64", dataSlice: { offset: 32, length: 32 } }).send();
+          for (const a of value) {
+            const d = a && a.owner === TOKEN_PROGRAM ? Buffer.from(a.data[0], "base64") : null;
+            owners.push(d?.length === 32 ? getAddressDecoder().decode(d) : null);
+          }
+        }
+        return owners;
+      },
+      send: (ixs, computeUnits) => this.sendIxs(ixs, computeUnits),
+      planned: (work) => {
+        clearGone(this.crankFailures, "cross:", new Set(work.cross.map((c) => c.mint as string)));
+        clearGone(this.crankFailures, "devclaim:", new Set(work.devClaims.map((c) => c.mint as string)));
+      },
+      result: (key, ok, message) => recordAttempt(this.crankFailures, key, ok, message),
+    };
+  }
+
   private async graduate() {
     const decoded = await this.launchCurves();
-    for (const c of decoded.filter((c) => c.complete && !c.migrated)) {
+    let due = decoded.filter((c) => c.complete && !c.migrated);
+    // A curve that sold out during the sell pause after its cross migrates once the pause is over.
+    if (due.some((c) => c.openingStatus !== OPENING_NONE)) {
+      const slot = await this.rpc.getSlot({ commitment: "confirmed" }).send();
+      due = due.filter((c) => !sellsPaused(c.openingStatus, c.openedSlot, slot));
+    }
+    for (const c of due) {
       await this.tracked(`migrate:${c.mint}`, async () => {
         const [global] = await getProgramDerivedAddress({ programAddress: LAUNCH_PROGRAM, seeds: [new TextEncoder().encode("global")] });
         const g = await this.rpc.getAccountInfo(global, { encoding: "base64" }).send();
@@ -656,13 +731,13 @@ export class Keeper {
     }
   }
 
-  private async build(ix: Instruction, computeUnits?: number) {
+  private async build(ix: Instruction | Instruction[], computeUnits?: number) {
     const { value: blockhash } = await this.rpc.getLatestBlockhash().send();
     const msg = pipe(
       createTransactionMessage({ version: 0 }),
       (m) => setTransactionMessageFeePayerSigner(this.signer, m),
       (m) => setTransactionMessageLifetimeUsingBlockhash(blockhash, m),
-      (m) => appendTransactionMessageInstructions(computeUnits ? [computeUnitLimit(computeUnits), ix] : [ix], m),
+      (m) => appendTransactionMessageInstructions([...(computeUnits ? [computeUnitLimit(computeUnits)] : []), ...(Array.isArray(ix) ? ix : [ix])], m),
     );
     return signTransactionMessageWithSigners(msg);
   }
@@ -679,6 +754,11 @@ export class Keeper {
       .send();
     if (sim.value.err === null) return { ok: true, reason: "" };
     return { ok: false, reason: simulationReason(sim.value.logs ?? [], sim.value.err) };
+  }
+
+  private async sendIxs(ixs: Instruction[], computeUnits?: number) {
+    const tx = await this.build(ixs, computeUnits);
+    await this.send(tx as Parameters<typeof this.send>[0], { commitment: "confirmed" });
   }
 
   private async sendIx(ix: Instruction, computeUnits?: number) {
@@ -825,7 +905,7 @@ async function main() {
   }
   const mode = perpsEnabled(process.env.PERPS_ENABLED, perpsExists);
   const keeper = new Keeper(rpc, ws, signerKp, address(usdc ?? "11111111111111111111111111111111"));
-  keeper.steps = keeperSteps({ perps: mode.enabled, compoundEnv: process.env.COMPOUND_PROTOCOL_FEES, forfeitEnv: process.env.FORFEIT_CRANK });
+  keeper.steps = keeperSteps({ perps: mode.enabled, compoundEnv: process.env.COMPOUND_PROTOCOL_FEES, forfeitEnv: process.env.FORFEIT_CRANK, openingEnv: process.env.OPENING_CRANK });
   await keeper.init();
   if (!mode.enabled) {
     console.log(`[keeper] perps cranks are OFF (${mode.reason}): only migrate and the creator-fee forfeit crank run`);
@@ -843,6 +923,7 @@ async function main() {
     console.log(`[keeper] health on :${process.env.KEEPER_HEALTH_PORT}/health`);
   }
   console.log(`[keeper] alerts ${process.env.ALERT_WEBHOOK_URL ? "to webhook" : "to this log only (set ALERT_WEBHOOK_URL)"}`);
+  if (keeper.steps.has("opening")) keeper.startOpeningLoop(keeper.openingCrank());
   for (;;) {
     try {
       await keeper.tick();

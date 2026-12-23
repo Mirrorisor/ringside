@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCopyEngine } from "../dist/copy/engine.js";
+import { indexerFlagsPort } from "../dist/copy/flagsport.js";
 import { CopyStore } from "../dist/copy/store.js";
 import { confirmIntent, confirmPending } from "../dist/copy/confirm.js";
 import { buildIntent, compileUnsigned, BuildError } from "../dist/copy/build.js";
@@ -847,4 +848,15 @@ test("leader delay: 0 releases at once; the option is capped at an hour", async 
   const big = mk(86_400);
   const [b] = await big.engine.onLeaderTrade(trade());
   assert.equal(b.createdAt, T0 + 3_600_000, "at most 3600 s");
+});
+
+test("risk flags for copying leave the opening batch out: its deposits share a slot by design", async () => {
+  const row = (wallet, source) => ({ signature: `s-${wallet}`, wallet, mint: MINT, side: "buy", tokenAmount: 1000, quote: "SOL", quoteAmount: 1, slot: 100, timestamp: 1_000, source });
+  const flags = async (source) => {
+    const trades = [LEADER, ALICE, BOB].map((w) => row(w, source));
+    const port = indexerFlagsPort({ mintTrades: () => trades, launch: () => ({ mint: MINT, creator: MINT2, slot: 100, timestamp: 1_000, signature: "l" }), transfersToBuyers: () => [] });
+    return (await port.tokenFacts(MINT, 2_000)).flags.filter((f) => f === "sniper" || f === "bundle");
+  };
+  assert.deepEqual(await flags("RINGSIDE_LAUNCH_BATCH"), []);
+  assert.deepEqual(await flags("RINGSIDE_LAUNCH"), ["sniper", "bundle"]);
 });

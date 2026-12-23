@@ -12,6 +12,8 @@ path = "src/lib.rs"
 [dependencies]
 ringside_perps = { path = "../programs/ringside_perps", features = ["no-entrypoint", "fuzz-hooks"] }
 ringside_launch = { path = "../programs/ringside_launch", features = ["cpi"] }
+# The zk program's pure functions and account layouts (tests/zk_props.rs). `devnet`: a non-devnet build refuses its dev verifying keys.
+ringside_zk_perps = { path = "../programs/ringside_zk_perps", features = ["no-entrypoint", "devnet"] }
 anchor-lang = "=0.31.1"
 num-bigint = "0.4"
 num-integer = "0.1"

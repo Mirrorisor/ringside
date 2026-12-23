@@ -78,9 +78,21 @@ export interface OpenCheck {
   side: bigint | number; N: bigint; C: bigint; bandLo: bigint; bandHi: bigint; lo: bigint; hi: bigint; Fmax: bigint; maintBps: bigint | number; maxLev: bigint | number; maxNotional: bigint;
 }
 
-/** What the open circuit enforces (zk/spec/math.mjs `openOk`, open.circom): size limits, then health at both band edges (entry) x both range edges (mark). */
+const below = (x: bigint, bits: number): boolean => x >= 0n && x < 1n << BigInt(bits);
+
+/**
+ * What the open circuit enforces (zk/spec/math.mjs `openOk`, open.circom): its domain, the size limits, then health at both band edges (entry)
+ * x both range edges (mark). False, never a throw, outside the domain.
+ */
 export function openOk(p: OpenCheck): boolean {
-  const side = BigInt(p.side), maintBps = BigInt(p.maintBps), maxLev = BigInt(p.maxLev);
+  if ([p.side, p.maintBps].some((x) => typeof x !== "bigint" && !Number.isInteger(x))) return false;
+  const side = BigInt(p.side), maintBps = BigInt(p.maintBps);
+  if (side !== 0n && side !== 1n) return false;
+  if (typeof p.maxLev !== "bigint" && !Number.isInteger(p.maxLev)) return false;
+  const maxLev = BigInt(p.maxLev);
+  if (maxLev < 0n || maxLev > 100n) return false;
+  if (!below(p.N, 48) || !below(p.C, 48) || !below(p.maxNotional, 48) || !below(p.Fmax, 80) || !below(maintBps, 14)) return false;
+  if (![p.bandLo, p.bandHi, p.lo, p.hi].every((x) => x >= 1n && below(x, 96))) return false;
   if (p.N < 1n || p.N > p.C * maxLev || p.N > p.maxNotional) return false;
   for (const E of [p.bandLo, p.bandHi]) for (const m of [p.lo, p.hi]) if (!healthyAt(side, p.N, p.C, E, m, p.Fmax, maintBps)) return false;
   return true;
@@ -106,4 +118,17 @@ export function openLeverageCap(a: { side: 0 | 1; mark: bigint; bandBps: number;
     if (openOk({ side: a.side, N, C: a.C, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: a.Fmax, maintBps: a.maintBps, maxLev: a.maxLev, maxNotional: a.maxNotional })) return k / 10;
   }
   return 0;
+}
+
+/**
+ * The program's `accrue_funding`: the funding index a transaction at chain time `now` will see. A refresh proves against `i_proof`, which the
+ * program accepts only if it is at most the accrued index and within `refresh_slack` of it, so the stored index (which only moves when someone
+ * cranks or trades) can be too old once funding is on. Same rounding and zero-step rule as the program, so the result never exceeds what the
+ * program computes at `now` or later.
+ */
+export function accruedFundingIndex(index: bigint, lastFundingTs: number | bigint, ratePerHour: bigint, maxRatePerHour: bigint, now: number | bigint): bigint {
+  const dt = BigInt(now) - BigInt(lastFundingTs);
+  if (dt <= 0n) return index;
+  const rate = ratePerHour < maxRatePerHour ? ratePerHour : maxRatePerHour;
+  return index + (rate * dt) / 3600n;
 }

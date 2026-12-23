@@ -10,7 +10,8 @@ import type { ResolveResult } from "./resolve.js";
 import { VENUE_LABEL } from "./poolbase.js";
 import { HL_SOLANA_MINTS, hlDisplayName, type TokenInfoService } from "./tokeninfo.js";
 import { PriceHistory, fraction, DAY_MS, MINUTE_MS, type Candle } from "./history.js";
-import { initialPriceQ64, type CachedQuote, type DelistNotice, type PriceCache, type SolUsd } from "./prices.js";
+import { SELL_PAUSE_SLOTS } from "../openingquote.js";
+import { initialPriceQ64, crossPriceQ64, type CachedQuote, type DelistNotice, type PriceCache, type SolUsd } from "./prices.js";
 import { CLOSING, type AccountRow, type DelistedRow, type LeaderRow, type LimitOrderRow, type PaperStore, type PositionRow, type TradeKind, type TradeRow, type TradeTrigger } from "./store.js";
 import { DEFAULT_SEASON_DAYS, defaultSeasonConfig, listSeasons, resolveSeason, seasonIndexAt, seasonWindow, type SeasonConfig } from "./seasons.js";
 import { limitCrossed, triggerHit, triggerProblem, type TriggerKind } from "./triggers.js";
@@ -213,6 +214,11 @@ export class PaperService {
     if (t.hl?.delisted) m.reduceOnly = true;
     return m;
   }
+  /** The band anchor of a new market on a curve: its opening is the cross for a launch with a window. */
+  private curveAnchor(t: CachedQuote["quote"], clock: Clock): bigint {
+    const crossed = t.opening?.crossed ? t.opening : null;
+    return E.marketAnchor(clock, crossed?.openedSlot ?? t.createdSlot, t.curveTwapQ64, crossed ? crossPriceQ64(crossed.batchTokensOut, this.network) : initialPriceQ64(this.network));
+  }
   /** A market row for a quoted token, creating it as `create_market` would (and graduating it once its curve migrated). */
   private market(q: CachedQuote, create: boolean): Market | null {
     const t = q.quote;
@@ -220,8 +226,10 @@ export class PaperService {
     const clock = this.clock(q.slot);
     if (!m) {
       if (!create) return null;
+      // The perps program opens no market on a batch that has not crossed, nor until selling opens after it.
+      if (t.opening && (!t.opening.crossed || clock.slot < t.opening.openedSlot + SELL_PAUSE_SLOTS)) throw err(409, "opening_window", "There is no market on this token until selling opens, about 2 minutes after its opening batch crosses.");
       if (t.complete && !t.migrated) throw err(409, "curve_complete", "This token's curve sold out and has not migrated yet; there is no market to open.");
-      m = t.external || t.hl ? this.externalMarket(t, q.slot) : E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) });
+      m = t.external || t.hl ? this.externalMarket(t, q.slot) : E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: this.curveAnchor(t, clock) });
     }
     if (m.tier === 0 && t.migrated) E.graduateMarket(m, t.virtualSol, t.virtualTokens, clock);
     if (t.hl?.delisted) m.reduceOnly = true; // Hyperliquid delisted the coin: this market only reduces from now on
@@ -335,7 +343,7 @@ export class PaperService {
   private priceMarket(q: CachedQuote, m: Market | null): Market {
     const t = q.quote, clock = this.clock(q.slot);
     const tier = m?.tier ?? (t.hl ? E.TIER_MAJORS : t.migrated || t.external ? 1 : 0);
-    const mm = m ?? (t.external || t.hl ? this.externalMarket(t, q.slot) : E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: E.marketAnchor(clock, t.createdSlot, t.curveTwapQ64, initialPriceQ64(this.network)) }));
+    const mm = m ?? (t.external || t.hl ? this.externalMarket(t, q.slot) : E.createMarket({ mint: t.mint, curve: t.curve, creator: t.creator, clock, anchorQ64: this.curveAnchor(t, clock) }));
     mm.tier = tier;
     if (t.hl?.delisted) mm.reduceOnly = true;
     if (!m && t.migrated) { mm.gradPriceQ64 = (t.virtualSol << 64n) / (t.virtualTokens || 1n); mm.bandAnchorQ64 = mm.gradPriceQ64; }

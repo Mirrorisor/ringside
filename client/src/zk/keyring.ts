@@ -2,7 +2,7 @@
  * Passkey-bound keys (v2): the keys library behind the keyring.
  *
  * Today every private key comes from one wallet signature over a fixed text (keys.ts, v1). In v2 the browser makes a random 32-byte root
- * secret R once per wallet, program and cluster. The circuits, positionSecrets() and the commitment do not change.
+ * secret R once per wallet, program and cluster. The circuits, positionSecret(), the salt (opening.ts) and the commitment do not change.
  *
  * v2 keys from R (HKDF-SHA256, salt = "ringside-zk-v2"):
  *   masterSecret = OS2IP(HKDF(R, "ringside-zk-v2/master", 64 bytes)) mod p   (64 bytes, so the reduction has no useful bias)
@@ -46,7 +46,8 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 import { FIELD_P, bytesToBigBE } from "./field.js";
-import { deriveKeysFromSeed, type ZkKeys } from "./keys.js";
+import { bindKeys, deriveKeysFromSeed, type ZkKeys } from "./keys.js";
+import { MEMO_KEY_V2 } from "./memo.js";
 
 export type EnvelopeKind = "passkey" | "recovery" | "wallet";
 export type Cluster = "devnet" | "mainnet";
@@ -121,11 +122,11 @@ export function newKeyringSalt(): Uint8Array {
 export function deriveKeysV2(root: Uint8Array): ZkKeys {
   expectLen(root, ROOT_LEN, "root secret");
   if (isZero(root)) throw new Error("root secret is all zero");
-  return {
+  return bindKeys({
     masterSecret: bytesToBigBE(v2(root, "master", 64)) % FIELD_P,
     memoKey: v2(root, "memo", 32),
     viewSecret: v2(root, "view", 32),
-  };
+  }, MEMO_KEY_V2);
 }
 
 /** The value to pass as WebAuthn `prf.eval.first`, for creating and for using a passkey. */

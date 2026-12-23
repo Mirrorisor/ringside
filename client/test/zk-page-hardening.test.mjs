@@ -45,3 +45,17 @@ test("the pilot page's source loads no third-party script, and its CSP allows sc
   const scriptSrc = /script-src ([^;]+);/.exec(csp)?.[1].trim().split(/\s+/);
   assert.deepEqual(scriptSrc, ["'self'", "'wasm-unsafe-eval'"]);
 });
+
+test("passkeys are off unless the build names a passkey domain that covers the host, and devnet only", async () => {
+  const { passkeyGate } = await import("../dist/zk/page/keyring.js");
+  const on = { setting: "ringsideperps.com", hostname: "app.ringsideperps.com", cluster: "devnet", siteOk: true, configured: true };
+  assert.deepEqual(passkeyGate(on), { on: true, rpId: "ringsideperps.com" });
+  for (const setting of [undefined, "", "  ", "off"]) assert.equal(passkeyGate({ ...on, setting }).on, false, `setting ${setting}`);
+  assert.equal(passkeyGate({ ...on, hostname: "example.com" }).on, false);
+  assert.equal(passkeyGate({ ...on, cluster: "mainnet" }).on, false);
+  assert.equal(passkeyGate({ ...on, siteOk: false }).on, false, "nothing is asked of the wallet or a passkey on another host");
+  assert.equal(passkeyGate({ ...on, configured: false }).on, false);
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.match(main, /passkeyGate\(\{ setting: \(import\.meta\.env\.VITE_ZK_PASSKEY_RP_ID[^}]*cluster: CLUSTER, siteOk: siteDomain\.ok, configured \}\)/);
+  assert.ok(!main.includes("RINGSIDE_PASSKEY_RP_ID, location.hostname"), "no default that switches the card on");
+});

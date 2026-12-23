@@ -30,10 +30,18 @@ services:
       SOCIAL_TRUST_PROXY: "1"
       # The sign-in message names this domain; it must be the domain people visit.
       SOCIAL_DOMAIN: ${SOCIAL_DOMAIN:-${APP_DOMAIN}}
-    volumes:
-      - ringside-data:/data
     expose:
       - "8791"
+    # Read-only root. /tmp is a small volume rather than a tmpfs because the nightly backup (backup.sh) writes its copy to
+    # /tmp/ringside-backup.db inside this container and copies it out with `docker compose cp`, which does not see files on a tmpfs.
+    read_only: true
+    volumes:
+      - ringside-data:/data
+      - social-tmp:/tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 256
     restart: unless-stopped
     logging: *logging
 
@@ -62,8 +70,26 @@ services:
       # ZK devnet pilot page (optional, docs/zk-devnet.md): private.html + zk/ + assets/ built on the founder's laptop and copied here. Absent or empty
       # (the default) changes nothing: Caddy only serves /private when /opt/ringside/zk-pilot/private.html exists.
       - /opt/ringside/zk-pilot:/srv/zk-pilot:ro
+      # The previous pilot build at /private-old/, only while positions on an older program drain (docs/zk-bls12381-cutover.md, path B).
+      - /opt/ringside/zk-pilot-old:/srv/zk-pilot-old:ro
     depends_on:
       - social
+    read_only: true
+    tmpfs:
+      - /tmp
+    # Caddy runs as root in its image and binds ports 80/443, which needs NET_BIND_SERVICE once every other capability is dropped.
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 128
+    # Caddy's local admin endpoint (127.0.0.1:2019) answers once the configuration is loaded. curl is in the Caddy image.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
     restart: unless-stopped
     logging: *logging
 
@@ -78,8 +104,12 @@ services:
       dockerfile: deploy/Dockerfile
       target: zk-keeper
     image: ringside-zk-keeper:local
+    # zk.env is shared with zk-faucet; zk-keeper.env holds the keeper-only keys (PYTH_API_KEY, JUPITER_API_KEY) and is read by this service ONLY.
+    # It is optional: without it the keeper starts as before (keys left in zk.env still work, they are just also visible to zk-faucet).
     env_file:
       - path: zk.env
+        required: false
+      - path: zk-keeper.env
         required: false
     # One pass every ZK_INTERVAL_SECS (default 10): ONE program scan for every market, then fills/forfeits/sweeps, and one batched set_mark transaction.
     # ZK_MARKET_SOURCES (e.g. 1:hl:SOL,2:hl:BTC,3:hl:ETH,4:paper:<mint>,5:pyth:<feed id>) lists the markets and their price sources. An older zk.env that only has
@@ -93,6 +123,15 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 128
+    # The keeper has no listener: healthy while its node process (PID 1 after the shell execs it) is running. The image has no curl/ps, so node reads /proc.
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.exit(require('fs').readFileSync('/proc/1/cmdline','utf8').includes('keeper-cli')?0:1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     restart: unless-stopped
     logging: *logging
 
@@ -110,6 +149,12 @@ services:
     env_file:
       - path: zk.env
         required: false
+    # Only Caddy may set X-Forwarded-For: the faucet trusts that header from the peer(s) named here (the compose service name is resolved at start-up and
+    # every minute) and uses the socket address from anyone else, so another container on the network cannot spoof client IPs. Unset = socket address only.
+    environment:
+      FAUCET_TRUSTED_PROXY: caddy
+    depends_on:
+      - caddy
     # It reads the market list (ZK_MARKET_SOURCES, or ZK_MARKET) only to find the USDC mint (unless ZK_FAUCET_MINT is set) and to check market authorities.
     command:
       - sh
@@ -124,11 +169,71 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    mem_limit: 192m
+    pids_limit: 128
+    # Healthy while the faucet's node process (PID 1) is running. Not an HTTP check: when ZK_FAUCET is not 1, or while it waits to start, the faucet
+    # idles on purpose without listening, and that is not a failure.
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.exit(require('fs').readFileSync('/proc/1/cmdline','utf8').includes('faucet-cli')?0:1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+    logging: *logging
+
+  # ZK watchtower (docs/watchtower.md; ZK_WATCHTOWER=1 in zk.env, otherwise it logs "watchtower off" and idles without reading its key). Its OWN
+  # service and its OWN fee-paying key: it only ever signs `refresh_delegated`, and it stops if its key is any watched market's authority.
+  # It has its OWN profile, so a host running the `zk` profile never starts it: `docker compose --profile watchtower up -d zk-watchtower`. Listens on 8793 (uploads) and 8794 (/health) on the compose network only:
+  # no ports: here, and no public route yet (the pilot page's Caddy route comes with the page change).
+  zk-watchtower:
+    profiles: ["watchtower"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: zk-keeper
+    image: ringside-zk-keeper:local
+    env_file:
+      - path: zk.env
+        required: false
+    environment:
+      # The one peer whose x-forwarded-for the upload rate limits believe (Caddy, once the public route exists). Resolved at start and every 60 s.
+      ZK_WATCHTOWER_TRUSTED_PROXY: caddy
+    command:
+      - sh
+      - -c
+      - 'test -n "$$ZK_RPC_URL" && test -n "$$ZK_PROGRAM_ID" || { echo "set ZK_RPC_URL and ZK_PROGRAM_ID in deploy/zk.env" >&2; exit 2; }; exec node dist/zk/watchtower-cli.js --rpc "$$ZK_RPC_URL" --program "$$ZK_PROGRAM_ID"'
+    volumes:
+      # The watchtower's keypair, read-only, in THIS service only. Create /opt/ringside/zk-watchtower.json on the host first (a NEW key, never the
+      # keeper's: chown 1000:1000, chmod 400) and fund it with devnet SOL for fees. If it is missing, compose refuses to create the container
+      # (create_host_path: false) instead of making a directory there. Ladders are kept on a named volume.
+      - type: bind
+        source: /opt/ringside/zk-watchtower.json
+        target: /run/zk/watchtower.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - zk-watchtower-data:/data/zk-watchtower
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 128
+    # With ZK_WATCHTOWER=1, healthy while GET /health says passes are finishing. Otherwise it idles on purpose without listening, and
+    # healthy means the node process (PID 1) is running.
+    healthcheck:
+      test: ["CMD", "node", "-e", "if(process.env.ZK_WATCHTOWER==='1'){fetch('http://127.0.0.1:'+(process.env.ZK_WATCHTOWER_HEALTH_PORT||8794)+'/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))}else{process.exit(require('fs').readFileSync('/proc/1/cmdline','utf8').includes('watchtower-cli')?0:1)}"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     restart: unless-stopped
     logging: *logging
 
 volumes:
   ringside-data:
+  social-tmp:
   caddy_data:
   caddy_config:
   zk-faucet-data:
+  zk-watchtower-data:

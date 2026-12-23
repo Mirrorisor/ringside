@@ -10,17 +10,18 @@ import {
 
 // Known-answer vectors, computed independently of this code (Python: hashlib, cryptography's HKDF and ChaCha20-Poly1305, and an
 // HChaCha20 checked against the XChaCha20 draft's test vector). If one of these changes, every keyring already on chain stops opening.
+// Master secrets are reduced into the BLS12-381 scalar field (the circuits' curve), computed independently of the client.
 const V = {
   "v1": {
     "signature": "01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3ba",
     "seed": "66bd4633ed6f71c4ecfa4763bf7ba1c8ec7612de9aa6c0578a7b675207c71e0b",
-    "master": "10629810421295782091242876056216554123218175980839797545191410890243162725395",
+    "master": "1970420989848142056287947038545138462624352281144228409984160563456198532116",
     "memo": "13a736c9e94ed2de108b24dd0f92c695fc44ef3c1e3e664b54734b4668d2988c",
     "view": "7729323a2abd99848174678a5b2e32dae372bb73532fd5c083ec56652fafcbe1"
   },
   "v2": {
     "root": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-    "master": "10413618201967108952151321464784238864185529997652071247300168458460552222106",
+    "master": "39540402746196013758804034958037403994529564218698518845581007191143003899345",
     "memo": "9af7be574fd5daae48c2c4710661827712563881102a01ad9a442e44a1ca5a7d",
     "view": "1618b73333c21fe9aca47ab3f6397f34f0ea6bdea523106ad9e2a70ad8c26db3"
   },

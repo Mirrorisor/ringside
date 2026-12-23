@@ -2,6 +2,9 @@ import { defineConfig, loadEnv, type Plugin } from "vite";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { addSri } from "./src/zk/page/sri";
+import { provingHashes } from "./scripts/zk-proving-hashes.mjs";
+import { provingProblems } from "./scripts/zk-proving-check.mjs";
+import { idlProblem } from "./src/zk/proofid";
 
 // Helius key stays on this machine: the dev server adds it to proxied requests,
 // so the browser only ever talks to /helius on this page's own address.
@@ -44,6 +47,22 @@ const pilotEntry = (): Plugin => ({
     const page = resolve(outDir, "private.html");
     if (pilotOn() && outDir && existsSync(page)) writeFileSync(page, addSri(readFileSync(page, "utf8"), (u) => readFileSync(resolve(outDir, u.replace(/^\.?\//, "")))));
   },
+  // A pilot page without its proving files can never prove, and tells each user to reload: fail the build. CI builds the entry without keys.
+  // Nor one whose files are not those of zk/spec/vkeys: the program would refuse every proof. VITE_ZK_ALLOW_NO_PROVING excuses neither a wrong file.
+  async buildStart() {
+    if (!pilotOn()) return;
+    // The page tells positions apart by the IDL's proof version and key fingerprint, so they must be the program's (vk.rs).
+    const read = (f: string) => readFileSync(resolve(__dirname, "..", f), "utf8");
+    const stale = idlProblem(JSON.parse(read("target/idl/ringside_zk_perps.json")), read("programs/ringside_zk_perps/src/vk.rs"));
+    if (stale) this.error(stale);
+    const dir = resolve(__dirname, "app/public/zk");
+    const wrong = await provingProblems(dir, { specDir: resolve(__dirname, "../zk/spec"), requireAll: false });
+    if (wrong.length) this.error(`wrong proving files (run \`npm run zk:artifacts\` after the keys are set up):\n  ${wrong.join("\n  ")}`);
+    if (Object.keys(provingHashes(dir)).length === 6) return;
+    const why = "pilot build without the six proving files (run `npm run zk:artifacts`, then build again)";
+    if (!flagOn("VITE_ZK_ALLOW_NO_PROVING")) this.error(`${why}; VITE_ZK_ALLOW_NO_PROVING=1 builds it anyway`);
+    this.warn(`${why}: the page will refuse to prove`);
+  },
 });
 const inputs = (): Record<string, string> => ({ main: resolve(__dirname, "app/index.html"), ...(pilotOn() ? { private: resolve(__dirname, "app/private.html") } : {}) });
 
@@ -72,7 +91,11 @@ export default defineConfig({
       "/helius": { target: "https://devnet.helius-rpc.com", changeOrigin: true, secure: true, ws: true, rewrite: withKey },
     },
   },
-  define: { "process.env": {}, global: "globalThis" },
+  define: {
+    "process.env": {}, global: "globalThis",
+    // The pilot page refuses proving files other than the ones present here at build time (run `npm run zk:artifacts` first).
+    __ZK_PROVING_HASHES__: JSON.stringify(pilotOn() ? provingHashes(resolve(__dirname, "app/public/zk")) : {}),
+  },
   build: { outDir: "../dist-app", emptyOutDir: true, target: "es2022", rollupOptions: { input: inputs() } },
   optimizeDeps: { esbuildOptions: { target: "es2022" } },
 });
