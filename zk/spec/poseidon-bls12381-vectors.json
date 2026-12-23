@@ -168,6 +168,82 @@
   "out": "0x218ea5be906862ac31403a2528932b783b3caebe7c7391766edbb1c972ebdc20"
  },
  {
+  "name": "ringside/zk/approvedleaf/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646c6561662f7631",
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x23bc0915805bc55a0fdd7d24cff8d3207f6ed21ed2b6f870b388bf40feaafebc"
+ },
+ {
+  "name": "ringside/zk/approvedleaf/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646c6561662f7631",
+  "inputs": [
+   "0x0",
+   "0x1"
+  ],
+  "out": "0x537579344f3cda709415bde6dc53c496055a7a07557e1941889bce13487057fc"
+ },
+ {
+  "name": "ringside/zk/approvedleaf/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646c6561662f7631",
+  "inputs": [
+   "0x0",
+   "0x1",
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x3f259538c119a62887bcdc2f14076cfd08583097aab759e6065a3afc5c6771fa"
+ },
+ {
+  "name": "ringside/zk/approvedleaf/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646c6561662f7631",
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000",
+   "0x0",
+   "0x1",
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x29fab26a65642d6cc32f3f8fdb7b00762dd28331a12e37331bf4e05895e47697"
+ },
+ {
+  "name": "ringside/zk/approvednode/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646e6f64652f7631",
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x1b7a4a1bb56f9133196d4c0246ca7b46d6c2c16f4e975e57aeba1dd4b070bab8"
+ },
+ {
+  "name": "ringside/zk/approvednode/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646e6f64652f7631",
+  "inputs": [
+   "0x0",
+   "0x1"
+  ],
+  "out": "0x3df9195852636f0cb213f8b1a242129a4add5fb086a41ee68ca78c9cc7c2bb65"
+ },
+ {
+  "name": "ringside/zk/approvednode/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646e6f64652f7631",
+  "inputs": [
+   "0x0",
+   "0x1",
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x233a4b0950ed042009f3b782b8e4e0b4be5cc61f12d2bd600549cd597fda59c9"
+ },
+ {
+  "name": "ringside/zk/approvednode/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646e6f64652f7631",
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000",
+   "0x0",
+   "0x1",
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x40e7d802e7919ec57e9d5aa384d6645512034e120b2859585ed596498e6e2615"
+ },
+ {
   "name": "ringside/zk/possecret/v1",
   "domain": "0x72696e67736964652f7a6b2f706f737365637265742f7631",
   "inputs": [

@@ -18,6 +18,8 @@ const FROZEN = [
   ['ringside/zk/possecret/v1', 3, 'used', 0x72696e67736964652f7a6b2f706f737365637265742f7631n],
   ['ringside/zk/commit/v1', 4, 'used', 0x72696e67736964652f7a6b2f636f6d6d69742f7631n],
   ['ringside/zk/nullifier/v1', 2, 'reserved', 0x72696e67736964652f7a6b2f6e756c6c69666965722f7631n],
+  ['ringside/zk/approvedleaf/v1', 1, 'reserved', 0x72696e67736964652f7a6b2f617070726f7665646c6561662f7631n],
+  ['ringside/zk/approvednode/v1', 2, 'reserved', 0x72696e67736964652f7a6b2f617070726f7665646e6f64652f7631n],
 ];
 
 test('registry holds the frozen names, arities and values', () => {
