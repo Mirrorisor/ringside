@@ -25,7 +25,7 @@ import { createHash, createHmac, createPublicKey, randomBytes, timingSafeEqual }
 import { join } from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { address, createSolanaRpc, type Address } from "@solana/kit";
-import { detectCluster } from "../cluster.js";
+import { devnetGate } from "../devnet-gate.js";
 import { FileAttempts, FilePending, MemoryAttempts, RedisAttempts, MemoryPending, RedisPending, RespClient, lockStateFile, type AttemptSlot, type AttemptStore, type PendingStore } from "../budget.js";
 import { DEVNET_USDC, X402_NETWORKS, storeChoiceProblem, type PaymentPayload, type PaymentRequirements, type SettleResponse, type VerifyResponse } from "../facilitator.js";
 import { clientIp } from "../txpolicy.js";
@@ -260,14 +260,15 @@ export class Issuer {
 
   /** POST /credits/buy, transport-free. `payment` is the decoded PAYMENT-SIGNATURE header, if any. */
   async buy(body: unknown, payment: PaymentPayload | undefined, ctx: BuyContext = {}): Promise<BuyResult> {
-    const ip = this.attemptKey(ipBucket(ctx.ip ?? "unknown"));
-    const prefix = this.attemptKey("prefix:" + ipOverflowBucket(ctx.ip ?? "unknown"));
-    const wide = this.attemptKey("wide:" + ipWideBucket(ctx.ip ?? "unknown"));
+    let ip = "";
     // The slot is taken in one atomic step of the store, so concurrent attempts cannot all pass the check.
     let slot: AttemptSlot | null;
     let counted = true;
     try {
-      slot = await this.reserveUnpaid(ip, prefix, wide);
+      const salt = await this.salt();
+      const key = (bucket: string) => createHmac("sha256", salt).update("ringside-credit-unpaid-v2").update(bucket).digest("hex").slice(0, 32);
+      ip = key(ipBucket(ctx.ip ?? "unknown"));
+      slot = await this.reserveUnpaid(ip, key("prefix:" + ipOverflowBucket(ctx.ip ?? "unknown")), key("wide:" + ipWideBucket(ctx.ip ?? "unknown")), key("last-resort"));
     } catch {
       // The counter store cannot be read: the attempt is refused unless it is a rightful retry of a claimed payment.
       slot = null;
@@ -316,12 +317,19 @@ export class Issuer {
     return createHash("sha256").update(b.keyId).update(Buffer.concat((b.blinded as string[]).map((x) => Buffer.from(x, "base64")))).digest("hex") === c.batch;
   }
 
-  /** The counter key for an address bucket: a keyed hash, so no stored counter names an address. */
-  private attemptKey(bucket: string) {
-    return createHmac("sha256", this.config.quoteSecret).update("ringside-credit-unpaid-v1").update(bucket).digest("hex").slice(0, 32);
+  private ownSalt?: { day: number; salt: Uint8Array };
+  /**
+   * Today's salt for the counter keys, which are keyed hashes so no stored counter names an address. It comes from the attempt store
+   * (shared by everything that shares the counters) and is gone with the day, unlike any configured secret.
+   */
+  private async salt(): Promise<Uint8Array> {
+    const day = Math.floor(this.now() / 86_400_000);
+    if (this.unpaid.daySalt) return this.unpaid.daySalt(day);
+    if (this.ownSalt?.day !== day) this.ownSalt = { day, salt: randomBytes(32) };
+    return this.ownSalt.salt;
   }
 
-  private reserveUnpaid(ip: string, prefix: string, wide: string): Promise<AttemptSlot | null> {
+  private reserveUnpaid(ip: string, prefix: string, wide: string, lastResort: string): Promise<AttemptSlot | null> {
     const max = this.opts.unpaid?.max ?? UNPAID_MAX;
     const maxKeys = this.opts.maxTracked ?? MAX_TRACKED;
     // A full table counts a new address under its /48 (IPv6) or /24 (IPv4) and under the /32 or /16 around that, each with its own
@@ -332,7 +340,7 @@ export class Issuer {
       tiers: [
         { key: prefix, max: max * OVERFLOW_PREFIX_FACTOR, maxKeys: maxKeys * 4 },
         { key: wide, max: max * OVERFLOW_WIDE_FACTOR, maxKeys: maxKeys * 4 },
-        { key: this.attemptKey("last-resort"), max: max * OVERFLOW_LAST_RESORT_FACTOR, lastResort: true },
+        { key: lastResort, max: max * OVERFLOW_LAST_RESORT_FACTOR, lastResort: true },
       ],
     });
   }
@@ -481,7 +489,10 @@ function readPaymentHeader(req: IncomingMessage): PaymentPayload | undefined | n
   }
 }
 
-export function createIssuerServer(issuer: Issuer, opts: { trustProxy?: boolean } = {}) {
+/** The default port: 8790 is the facilitator's, 8791 the social service's, 8792 the faucet's, 8793 copy trading's. */
+export const DEFAULT_ISSUER_PORT = 8794;
+
+export function createIssuerServer(issuer: Issuer, opts: { trustProxy?: boolean; enabled?: () => boolean } = {}) {
   const hops = opts.trustProxy ? 1 : 0;
   const send = (res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
@@ -494,6 +505,7 @@ export function createIssuerServer(issuer: Issuer, opts: { trustProxy?: boolean 
         return res.end(JSON.stringify(issuer.keyList()));
       }
       if (req.method === "POST" && req.url === BUY_PATH) {
+        if (opts.enabled && !opts.enabled()) return send(res, 503, { error: "unavailable", message: "Sales are off for now. A saved purchase can be retried later." });
         const payment = readPaymentHeader(req);
         if (payment === null) return send(res, 400, { error: "bad_payment_header", message: "PAYMENT-SIGNATURE must be base64 JSON." });
         let size = 0;
@@ -525,7 +537,7 @@ export function createIssuerServer(issuer: Issuer, opts: { trustProxy?: boolean 
 
 const USAGE = `Set RPC_URL (devnet), ISSUER_KEY_DIR (private, mode 700), ISSUER_QUOTE_SECRET (>= 32 bytes), ISSUER_TREASURY,
 ISSUER_FACILITATOR_URL, ISSUER_FACILITATOR_TOKEN, ISSUER_FEE_PAYER (the facilitator's), ISSUER_PUBLIC_URL.
-Optional: ISSUER_REDIS_URL (shared claims and unpaid-attempt counts; needed for more than one instance) or ISSUER_SINGLE_INSTANCE=1 (files beside the keys, for exactly one process), ISSUER_PORT (default 8791), ISSUER_TRUST_PROXY=1 (one trusted proxy, for the per-IP cap), ISSUER_USDC_MINT (default Circle devnet USDC). Devnet only until the outside audit.`;
+Optional: ISSUER_REDIS_URL (shared claims and unpaid-attempt counts; needed for more than one instance) or ISSUER_SINGLE_INSTANCE=1 (files beside the keys, for exactly one process), ISSUER_PORT (default 8794), ISSUER_TRUST_PROXY=1 (one trusted proxy, for the per-IP cap), ISSUER_USDC_MINT (default Circle devnet USDC). Devnet only until the outside audit.`;
 
 async function main() {
   installLogRedaction();
@@ -535,9 +547,9 @@ async function main() {
     console.error(USAGE);
     process.exit(1);
   }
-  const cluster = await detectCluster(() => createSolanaRpc(env.RPC_URL!).getGenesisHash().send());
-  if (cluster !== "devnet") {
-    console.error(`[issuer] This RPC is ${cluster}. The credit issuer runs on devnet only until the legal view and the outside audit.`);
+  const gate = await devnetGate(() => createSolanaRpc(env.RPC_URL!).getGenesisHash().send());
+  if (!gate.ok()) {
+    console.error(`[issuer] This RPC is ${gate.first}. The credit issuer runs on devnet only until the legal view and the outside audit.`);
     process.exit(1);
   }
   const storeProblem = storeChoiceProblem("ISSUER", env.ISSUER_REDIS_URL, env.ISSUER_SINGLE_INSTANCE);
@@ -574,8 +586,8 @@ async function main() {
     new HttpSettler(env.ISSUER_FACILITATOR_URL!, env.ISSUER_FACILITATOR_TOKEN!),
     { store, attempts },
   );
-  const port = Number(env.ISSUER_PORT ?? 8791);
-  createIssuerServer(issuer, { trustProxy: /^(1|true)$/i.test(env.ISSUER_TRUST_PROXY ?? "") }).listen(port, () => console.log(`[issuer] devnet, ${Object.keys(DEFAULT_BUNDLES).join("/")}-credit bundles, listening on :${port}`));
+  const port = Number(env.ISSUER_PORT ?? DEFAULT_ISSUER_PORT);
+  createIssuerServer(issuer, { trustProxy: /^(1|true)$/i.test(env.ISSUER_TRUST_PROXY ?? ""), enabled: () => gate.ok() }).listen(port, () => console.log(`[issuer] devnet, ${Object.keys(DEFAULT_BUNDLES).join("/")}-credit bundles, listening on :${port}`));
 }
 
 if (process.argv[1]?.endsWith("issuer.js") || process.argv[1]?.endsWith("issuer.ts")) void main();

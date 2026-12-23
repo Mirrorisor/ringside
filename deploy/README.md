@@ -225,8 +225,9 @@ TradingView's license requires its logo / attribution to stay visible. Lightweig
 
 The x402 facilitator, the credit issuer and the indexer's read API, hosted MCP and paid reads are not part of this droplet's compose
 file, so nothing here starts them. They run on devnet only until the outside audit: each one asks its RPC for the genesis hash and does
-not start on mainnet (the indexer checks only when its agent read API is configured). `docs/agents.md`, section 8, lists what turns each
-one on. If one is ever added to the compose file, give it the same limits and hardening as the other services. When you run them:
+not start on mainnet (the indexer checks only when its agent read API is configured). They ask again every minute and stop serving if
+the answer changes; an RPC that cannot be read at start keeps only the indexer's agent features off. `docs/agents.md`, section 8, lists
+what turns each one on, and section 12 what is still to do before switching one on. If one is ever added to the compose file, give it the same limits and hardening as the other services. When you run them:
 
 - **Facilitator RPC:** `RPC_URL` must be one pinned devnet node that you control, **never a load-balanced URL** such as
   `api.devnet.solana.com` or a provider pool, run with `--enable-rpc-transaction-history` and keeping ledger for at least the
@@ -237,6 +238,8 @@ one on. If one is ever added to the compose file, give it the same limits and ha
   Without Redis, a service starts only with `FACILITATOR_SINGLE_INSTANCE=1`, `ISSUER_SINGLE_INSTANCE=1` or `INDEXER_SINGLE_INSTANCE=1`,
   which keeps state in files for exactly one process; a lock file with a heartbeat refuses a second process on the same state (and a fresh lock from another host), and goes stale 15 s after its holder dies. File stores need local, non-shared storage. The issuer keeps its
   unpaid-attempt counts in the same store.
+- **Ports:** facilitator 8790, credit issuer 8794 (`FACILITATOR_PORT`, `ISSUER_PORT`). Both listen on all interfaces: keep them off
+  the public network and reach the issuer through your proxy.
 
 ## Notes
 

@@ -12,7 +12,7 @@
  *   INDEXER_SIGNER_MIN_INTERVAL_MS  gap between RPC lookups (default 100)
  *   INDEXER_TRUST_PROXY=1         key clients by the last X-Forwarded-For entry (behind one trusted proxy)
  */
-import { detectCluster } from "../cluster.js";
+import { devnetGate, type DevnetGate } from "../devnet-gate.js";
 import { FilePending, RedisPending, RespClient, lockStateFile } from "../budget.js";
 import { DEVNET_READ_PRICE, PaidReads } from "./agent-paid.js";
 import { HostedMcp } from "./agent-mcp.js";
@@ -24,9 +24,9 @@ import { DEFAULT_SIGNER_MIN_INTERVAL_MS, DEFAULT_SIGNER_QUEUE_MAX, RpcSignerPort
 import { SqliteStore } from "./store.js";
 import { readFileSync } from "node:fs";
 import { Connection, PublicKey } from "@solana/web3.js";
-import { scanningSource, type AgentMarketSource } from "./agent-api.js";
+import { scanningSource, agentMark, type AgentMarketSource } from "./agent-api.js";
 import { zkProgram } from "../zk/program.js";
-import { pagePriceSource, pageMark, priceRemaining } from "../zk/page/price.js";
+import { pagePriceSource, priceRemaining } from "../zk/page/price.js";
 import { installLogRedaction } from "../logredact.js";
 installLogRedaction(); // before anything can log
 
@@ -71,12 +71,14 @@ if (!agentApiOn && (process.env.INDEXER_HOSTED_MCP === "1" || process.env.INDEXE
   throw new Error("INDEXER_HOSTED_MCP and INDEXER_PAID_READS need the agent read API: set INDEXER_ZK_PROGRAM_ID, INDEXER_ZK_IDL and INDEXER_RPC_URL.");
 }
 // The read API, and the hosted MCP and paid reads built on it, are devnet only until the outside audit: the RPC itself decides.
+// Another cluster stops the start. An RPC that cannot be read keeps only these features off, and it is asked again from time to time.
+let gate: DevnetGate | undefined;
 if (agentApiOn) {
   const declared = process.env.INDEXER_CLUSTER;
-  const actual = await detectCluster(() => new Connection(rpcUrl, "confirmed").getGenesisHash());
-  if ((declared && declared !== "devnet") || actual !== "devnet") {
-    throw new Error(`The agent read API is devnet only: the RPC is ${actual}${declared ? `, INDEXER_CLUSTER is ${declared}` : ""}.`);
-  }
+  if (declared && declared !== "devnet") throw new Error(`The agent read API is devnet only: INDEXER_CLUSTER is ${declared}.`);
+  gate = await devnetGate(() => new Connection(rpcUrl, "confirmed").getGenesisHash());
+  if (gate.first === "mainnet" || gate.first === "unknown") throw new Error(`The agent read API is devnet only: the RPC is ${gate.first}.`);
+  if (!gate.ok()) console.warn("[indexer] the RPC's cluster could not be read: the agent read API, hosted MCP and paid reads are off until it answers devnet. Everything else runs.");
 }
 if (agentApiOn) {
   const conn = new Connection(rpcUrl, "confirmed");
@@ -90,8 +92,7 @@ if (agentApiOn) {
       const src = pagePriceSource(raw);
       const rem = priceRemaining(src);
       const [feeds, slot] = await Promise.all([rem.length ? conn.getMultipleAccountsInfo(rem, "confirmed") : Promise.resolve([]), conn.getSlot("confirmed")]);
-      const mk = pageMark(src, BigInt(raw.markQ64.toString()), feeds[0] as never, Math.floor(Date.now() / 1000));
-      return { markQ64: mk.ok ? mk.markQ64 : null, slot };
+      return agentMark(raw, feeds[0], slot, Math.floor(Date.now() / 1000));
     },
     intEnv("INDEXER_AGENT_TTL_MS", 5_000),
   );
@@ -128,6 +129,7 @@ const server = createIndexerServer({
   agentMarkets,
   paidReads,
   hostedMcp,
+  agentEnabled: gate ? () => gate!.ok() : undefined,
   publicUrl: process.env.INDEXER_PUBLIC_URL,
   signerQueue,
   webhookSecret: secret,

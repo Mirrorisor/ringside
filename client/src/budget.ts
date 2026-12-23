@@ -637,6 +637,8 @@ export interface AttemptOverflow {
 export interface AttemptStore {
   reserve(key: string, max: number, windowMs: number, now: number, overflow?: AttemptOverflow): Promise<AttemptSlot | null>;
   release(key: string, slot: AttemptSlot): Promise<void>;
+  /** The random salt of UTC day `day` for the keys counted here, shared by everything that shares the store and gone soon after. */
+  daySalt?(day: number): Promise<Uint8Array>;
 }
 
 type Windows = Map<string, AttemptSlot[]>;
@@ -670,6 +672,12 @@ function tiersOf(o: AttemptOverflow, max: number): AttemptTier[] {
 export class MemoryAttempts implements AttemptStore {
   protected tabs: Windows[] = [new Map()];
   readonly stats: AttemptStats = { visited: 0, scans: 0, bytesWritten: 0, appends: 0, compactions: 0 };
+
+  protected salt?: { day: number; value: Uint8Array };
+  async daySalt(day: number): Promise<Uint8Array> {
+    if (this.salt?.day !== day) this.salt = { day, value: randomBytes(32) };
+    return this.salt.value;
+  }
 
   protected get m(): Windows {
     return this.tabs[0];
@@ -780,6 +788,8 @@ export class FileAttempts extends MemoryAttempts {
   private baseLines = 0;
   private compactEvery: number;
   private lock?: StateLock;
+  /** The oldest attempt that may still have a line in the file. */
+  private oldest = Infinity;
   constructor(private path: string, opts: { compactEvery?: number; lock?: StateLock } = {}) {
     super();
     this.lock = opts.lock;
@@ -812,9 +822,12 @@ export class FileAttempts extends MemoryAttempts {
         dirty = true;
         continue;
       }
-      const o = r as { op?: string; id?: string; t?: number; b?: unknown; k?: unknown; ov?: unknown };
-      if (o && o.op === "r" && typeof o.id === "string" && typeof o.t === "number" && buckets(o)) {
+      const o = r as { op?: string; id?: string; t?: number; b?: unknown; k?: unknown; ov?: unknown; d?: unknown; v?: unknown };
+      if (o && o.op === "s" && typeof o.d === "number" && typeof o.v === "string") {
+        this.salt = { day: o.d, value: new Uint8Array(Buffer.from(o.v, "base64")) };
+      } else if (o && o.op === "r" && typeof o.id === "string" && typeof o.t === "number" && buckets(o)) {
         const b = buckets(o)!;
+        this.oldest = Math.min(this.oldest, o.t);
         for (const [i, k] of b) {
           const w = this.tab(i);
           const xs = w.get(k) ?? [];
@@ -860,6 +873,8 @@ export class FileAttempts extends MemoryAttempts {
     const seen = new Map<string, AttemptSlot>();
     for (const w of this.tabs) for (const xs of w.values()) for (const x of xs) if (!seen.has(x.id)) seen.set(x.id, x);
     const lines = [...seen.values()].map((x) => JSON.stringify({ op: "r", id: x.id, t: x.t, b: x.b }));
+    this.oldest = Math.min(Infinity, ...[...seen.values()].map((x) => x.t));
+    if (this.salt) lines.unshift(this.saltLine());
     const body = lines.length ? lines.join("\n") + "\n" : "";
     const tmp = this.path + "." + process.pid + ".tmp";
     writeFileSync(tmp, body, { mode: 0o600 });
@@ -870,7 +885,19 @@ export class FileAttempts extends MemoryAttempts {
     this.linesSince = 0;
   }
   private maybeRewrite() {
-    if (this.windowMs && this.linesSince >= Math.max(this.compactEvery, this.baseLines)) this.rewrite();
+    if (!this.windowMs) return;
+    // By size, or once a line is two windows old, so a quiet service does not keep expired attempts and their times.
+    if (this.linesSince >= Math.max(this.compactEvery, this.baseLines) || this.oldest < this.lastNow - 2 * this.windowMs) this.rewrite();
+  }
+  private saltLine() {
+    return JSON.stringify({ op: "s", d: this.salt!.day, v: Buffer.from(this.salt!.value).toString("base64") });
+  }
+  async daySalt(day: number): Promise<Uint8Array> {
+    if (this.salt?.day !== day) {
+      this.salt = { day, value: randomBytes(32) };
+      this.rewrite(); // the old salt leaves the file, and the new one is kept across a restart
+    }
+    return this.salt.value;
   }
   async reserve(key: string, max: number, windowMs: number, now: number, overflow?: AttemptOverflow) {
     this.windowMs = Math.max(this.windowMs, windowMs);
@@ -880,6 +907,7 @@ export class FileAttempts extends MemoryAttempts {
     if (!slot) return null;
     try {
       this.append({ op: "r", id: slot.id, t: slot.t, b: slot.b });
+      this.oldest = Math.min(this.oldest, slot.t);
     } catch (e) {
       this.drop(slot); // never report an attempt that was not saved
       throw e;
@@ -969,6 +997,13 @@ const RELEASE_LUA = [
 /** Shared attempt counters in Redis. Not for Redis Cluster: the script's keys are in different hash slots. */
 export class RedisAttempts implements AttemptStore {
   constructor(private redis: RedisLike, private prefix = "ringside:attempts:") {}
+  async daySalt(day: number) {
+    const k = `${this.prefix}salt:${day}`;
+    await this.redis.call("SET", k, randomBytes(32).toString("base64"), "NX", "PX", SALT_TTL_MS);
+    const v = await this.redis.call("GET", k);
+    if (typeof v !== "string") throw new Error("Redis returned no salt");
+    return new Uint8Array(Buffer.from(v, "base64"));
+  }
   private idx(i: number) {
     return this.prefix + "~idx:" + i;
   }

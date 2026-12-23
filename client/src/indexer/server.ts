@@ -73,6 +73,8 @@ export interface IndexerOptions {
   agentMarkets?: AgentMarketSource;
   /** Public base URL used in llms.txt and the OpenAPI file. */
   publicUrl?: string;
+  /** False while the agent features must stay off (the RPC is not confirmed as devnet): their paths answer 503. Unset: on. */
+  agentEnabled?: () => boolean;
   /** Paid agent reads over the free limit (agent access PR 5). Without it, over the limit is a plain 429. */
   paidReads?: PaidReads;
   /** Hosted read MCP at POST /mcp (agent access PR 8), under the same per-IP limit. */
@@ -287,6 +289,8 @@ export function createIndexerServer(opts: IndexerOptions): Server {
       if (req.method !== "POST") throw new HttpError(405, "method not allowed");
       return webhook(req, res);
     }
+    const agentPath = (path === HOSTED_MCP_PATH && !!opts.hostedMcp) || (!!opts.agentMarkets && (path === AGENT_PATHS.llms || path === AGENT_PATHS.openapi || path === AGENT_PATHS.markets || /^\/agent\/markets\/\d{1,10}$/.test(path)));
+    if (agentPath && opts.agentEnabled && !opts.agentEnabled()) return send(res, 503, { error: "agent_api_unavailable", message: "The agent API is off for now." });
     if (path === HOSTED_MCP_PATH && opts.hostedMcp) {
       if (req.method !== "POST") throw new HttpError(405, "method not allowed");
       const wait = rl?.take(ipOf(req)) ?? 0;

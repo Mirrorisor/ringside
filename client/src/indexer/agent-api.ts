@@ -6,6 +6,8 @@
  * indexer's per-IP limit; above it, market calls can be paid per call (agent-paid.ts, agent access PR 5).
  */
 
+import { pagePriceSource, pageMark } from "../zk/page/price.js";
+
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 const Q64 = 1n << 64n;
@@ -19,7 +21,8 @@ export function q64ToDecimal(v: bigint): string {
 export interface AgentMarket {
   id: number;
   address: string;
-  mark: { q64: string; price: string; slot: number } | null;
+  /** `slot`: when the price was set (an on-chain mark) or read (a feed). `stale`: an on-chain mark older than the market allows. */
+  mark: { q64: string; price: string; slot: number; stale?: true } | null;
   band: { bps: number; lo: string; hi: string } | null;
   funding: { index: string; ratePerHour: string; maxRatePerHour: string; lastTs: number };
   openInterest: { tiersLocked: string; maxNotionalBound: string };
@@ -28,7 +31,7 @@ export interface AgentMarket {
 }
 
 /** The public summary of one market. `markQ64` is null when its price cannot be read now (Pyth stale or missing). */
-export function summarizeMarket(address: string, raw: any, markQ64: bigint | null, markSlot = 0): AgentMarket {
+export function summarizeMarket(address: string, raw: any, markQ64: bigint | null, markSlot = 0, stale = false): AgentMarket {
   const bandBps = Number(raw.bandBps);
   const band = markQ64 === null ? null : {
     bps: bandBps,
@@ -38,7 +41,7 @@ export function summarizeMarket(address: string, raw: any, markQ64: bigint | nul
   const tiersLocked = big(raw.liableTierTotal ?? 0);
   return {
     id: Number(raw.id), address,
-    mark: markQ64 === null ? null : { q64: markQ64.toString(), price: q64ToDecimal(markQ64), slot: markSlot },
+    mark: markQ64 === null ? null : { q64: markQ64.toString(), price: q64ToDecimal(markQ64), slot: markSlot, ...(stale ? { stale: true as const } : {}) },
     band,
     funding: { index: big(raw.fundingIndex).toString(), ratePerHour: big(raw.ratePerHour).toString(), maxRatePerHour: big(raw.maxRatePerHour).toString(), lastTs: Number(raw.lastFundingTs) },
     openInterest: { tiersLocked: tiersLocked.toString(), maxNotionalBound: (tiersLocked * BigInt(raw.maxLev)).toString() },
@@ -53,13 +56,28 @@ export function summarizeMarket(address: string, raw: any, markQ64: bigint | nul
 
 export interface AgentMarketSource { markets(): Promise<AgentMarket[]> }
 
+export interface Mark { markQ64: bigint | null; slot: number; stale?: true }
+
+/**
+ * One market's price for the read API, read as the page reads it (`pageMark`). A market priced by a feed is read now. Any other
+ * market's mark is the one on its account, so it carries the slot it was set at.
+ */
+export function agentMark(raw: any, feed: unknown, slot: number, nowSecs: number): Mark {
+  const src = pagePriceSource(raw);
+  const mk = pageMark(src, big(raw.markQ64), feed as never, nowSecs);
+  const markQ64 = mk.ok ? mk.markQ64 : null;
+  if (src.kind === "pyth") return { markQ64, slot };
+  const setAt = Number(raw.markSlot);
+  return { markQ64, slot: setAt, ...(slot - setAt > Number(raw.maxMarkAgeSlots) ? { stale: true as const } : {}) };
+}
+
 /**
  * Scans every market of the program, at most once per `ttlMs`. `mark` prices one market (for a Pyth market,
  * the page's own `pageMark` reading of its feed); it may return null.
  */
 export function scanningSource(
   scan: () => Promise<{ address: string; raw: any }[]>,
-  mark: (raw: any) => Promise<{ markQ64: bigint | null; slot: number }>,
+  mark: (raw: any) => Promise<Mark>,
   ttlMs = 5_000, now: () => number = Date.now,
 ): AgentMarketSource {
   let at = -Infinity, last: Promise<AgentMarket[]> | null = null;
@@ -71,7 +89,7 @@ export function scanningSource(
         const all = await scan();
         const out = await Promise.all(all.map(async ({ address, raw }) => {
           const m = await mark(raw).catch(() => ({ markQ64: null, slot: 0 }));
-          return summarizeMarket(address, raw, m.markQ64, m.slot);
+          return summarizeMarket(address, raw, m.markQ64, m.slot, (m as Mark).stale);
         }));
         return out.sort((a, b) => a.id - b.id);
       })();
@@ -100,7 +118,7 @@ export function openApi(baseUrl = ""): object {
           description: "Prices are Q64.64 fixed point (q64) with a 6-place decimal copy. USDC amounts are base units (6 decimals).",
           properties: {
             id: { type: "integer" }, address: { type: "string" },
-            mark: { type: ["object", "null"], properties: { q64: { type: "string" }, price: { type: "string" }, slot: { type: "integer" } } },
+            mark: { type: ["object", "null"], properties: { q64: { type: "string" }, price: { type: "string" }, slot: { type: "integer", description: "When the price was set (on-chain mark) or read (feed)" }, stale: { type: "boolean", description: "Present and true when an on-chain mark is older than the market allows" } } },
             band: { type: ["object", "null"], properties: { bps: { type: "integer" }, lo: { type: "string" }, hi: { type: "string" } } },
             funding: { type: "object" }, openInterest: { type: "object" }, counts: { type: "object" }, params: { type: "object" },
           },

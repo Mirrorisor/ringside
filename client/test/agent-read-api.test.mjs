@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { SqliteStore } from "../dist/indexer/store.js";
 import { createIndexerServer } from "../dist/indexer/server.js";
-import { summarizeMarket, scanningSource, q64ToDecimal, openApi, llmsTxt } from "../dist/indexer/agent-api.js";
+import { summarizeMarket, scanningSource, q64ToDecimal, openApi, llmsTxt, agentMark } from "../dist/indexer/agent-api.js";
 
 const Q = 1n << 64n;
 const raw = (id, o = {}) => ({
@@ -58,4 +58,15 @@ test("without a market source the agent routes are not there", async () => {
   try { assert.equal((await fetch(`http://127.0.0.1:${server.address().port}/agent/markets`)).status, 404); } finally { server.close(); }
   assert.ok(openApi().paths["/agent/markets"]);
   assert.match(llmsTxt(), /No call here names or returns a position/);
+});
+
+test("AG-L14: an on-chain mark carries the slot it was set at, and says when it is too old", async () => {
+  const set = raw(1, { markSlot: 1_000, maxMarkAgeSlots: 50 });
+  const at = (slot) => agentMark(set, null, slot, 0);
+  assert.deepEqual(at(1_050), { markQ64: set.markQ64, slot: 1_000 });
+  assert.deepEqual(at(1_051), { markQ64: set.markQ64, slot: 1_000, stale: true });
+  assert.equal(summarizeMarket("A", set, set.markQ64, 1_000, true).mark.stale, true);
+  assert.equal("stale" in summarizeMarket("A", set, set.markQ64, 1_000).mark, false);
+  const src = scanningSource(async () => [{ address: "A", raw: set }], async (r) => agentMark(r, null, 2_000, 0));
+  assert.deepEqual((await src.markets())[0].mark, { q64: set.markQ64.toString(), price: "100.000000", slot: 1_000, stale: true });
 });

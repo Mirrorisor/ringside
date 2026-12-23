@@ -46,7 +46,8 @@ import {
   type Transaction,
 } from "@solana/kit";
 import { FileBudget, lockStateFile, MemoryBudget, FilePending, MemoryPending, MemorySpent, FileSpent, RedisBudget, RedisPending, RedisSpent, RespClient, recordWithRetry, type BudgetStore, type PendingStore, type SpentStore } from "./budget.js";
-import { DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH, detectCluster } from "./cluster.js";
+import { DEVNET_GENESIS_HASH, MAINNET_GENESIS_HASH } from "./cluster.js";
+import { devnetGate } from "./devnet-gate.js";
 import { SPONSOR_PROGRAMS, feePayerVerdict, loadKeypairFile, type SponsorRpc } from "./sponsor.js";
 import { bigintJson, decodeWire, quoteAndSimulate, refuse, rpcRetry, type Ix, type Refusal } from "./txpolicy.js";
 import { installLogRedaction } from "./logredact.js";
@@ -998,9 +999,9 @@ async function main() {
     console.error(USAGE);
     process.exit(1);
   }
-  const cluster = await detectCluster(() => createSolanaRpc(RPC_URL).getGenesisHash().send());
-  if (cluster !== "devnet") {
-    console.error(`[facilitator] This RPC is ${cluster}. The facilitator runs on devnet only until the legal view and the outside audit.`);
+  const gate = await devnetGate(() => createSolanaRpc(RPC_URL).getGenesisHash().send());
+  if (!gate.ok()) {
+    console.error(`[facilitator] This RPC is ${gate.first}. The facilitator runs on devnet only until the legal view and the outside audit.`);
     process.exit(1);
   }
   const anon = truthy(env.FACILITATOR_ALLOW_ANON) && !env.FACILITATOR_TOKEN;
@@ -1061,7 +1062,7 @@ async function main() {
     spent,
     pending,
     budget,
-    disabled: () => truthy(process.env.FACILITATOR_DISABLED),
+    disabled: () => truthy(process.env.FACILITATOR_DISABLED) || !gate.ok(),
     ...(historyWindowMs !== undefined ? { historyWindowMs } : {}),
     ...(rpcCheck.identity ? { pinnedIdentity: rpcCheck.identity } : {}),
     minBlockSignatures: 1,

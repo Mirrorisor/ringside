@@ -138,7 +138,7 @@ test("Redis: two issuer instances share one unpaid-attempt count, kept across a 
     assert.equal((await b.buy(f.body(), undefined, { ip: "5.5.5.5" })).status, 402);
     assert.equal((await a.buy(f.body(), undefined, { ip: "5.5.5.5" })).status, 402);
     assert.equal((await b.buy(f.body(), undefined, { ip: "5.5.5.5" })).status, 429, "the fourth attempt across both instances");
-    const keys = (await r.client().call("KEYS", "ringside:issuer-unpaid:*")).filter((k) => !String(k).includes("~idx:"));
+    const keys = (await r.client().call("KEYS", "ringside:issuer-unpaid:*")).filter((k) => !String(k).includes("~idx:") && !String(k).includes(":salt:")); // buckets only, not the tables or the day's salt
     assert.equal(keys.length, 1);
     assert.ok(!String(keys[0]).includes("5.5.5.5"), "no address in the Redis key");
     const [c, d] = [mkRedis(), mkRedis()];
@@ -795,4 +795,53 @@ test("F5r1-L5: a corrupt pending file is an error, never an empty store that the
   await assert.rejects(pend.put("a", "b", 60), /pending/i);
   assert.equal(readFileSync(path, "utf8"), "{not json", "the file was left alone");
   assert.equal(await new FilePending(join(tmp(), "none.json")).get("x"), null, "a missing file is just empty");
+});
+
+// --- AG-L13: the unpaid counters are keyed by the store's daily salt, and old lines go ---
+import { createHmac } from "node:crypto";
+
+const DAY_MS = 86_400_000;
+/** Records the keys an issuer counts under. */
+const recording = (inner, keys) => ({ daySalt: (d) => inner.daySalt(d), reserve: (k, ...a) => { keys.push(k); return inner.reserve(k, ...a); }, release: (k, s) => inner.release(k, s) });
+
+async function keysOn(f, store, t) {
+  const keys = [];
+  await f.mk({ attempts: recording(store, keys), now: () => t }).buy(f.body(), undefined, { ip: "9.9.9.9" });
+  return keys;
+}
+
+test("AG-L13: the counter key is the same for a store's day, new the next day, and not derivable from the quote secret", async () => {
+  const f = await issuerFixture();
+  const store = new FileAttempts(join(f.dir, "unpaid.json"));
+  const t = 100 * DAY_MS + 1_000;
+  const [today] = await keysOn(f, store, t);
+  assert.deepEqual(await keysOn(f, store, t + 5_000), [today]);
+  assert.deepEqual(await keysOn(f, new FileAttempts(join(f.dir, "unpaid.json")), t + 6_000), [today], "kept across a restart");
+  assert.notEqual(today, createHmac("sha256", SECRET).update("ringside-credit-unpaid-v1").update("9.9.9.9").digest("hex").slice(0, 32));
+  assert.notEqual((await keysOn(f, new MemoryAttempts(), t))[0], today, "another store has another salt");
+  const salt = Buffer.from(await store.daySalt(100)).toString("base64");
+  const [tomorrow] = await keysOn(f, store, t + DAY_MS);
+  assert.notEqual(tomorrow, today);
+  assert.ok(!readFileSync(join(f.dir, "unpaid.json"), "utf8").includes(salt), "yesterday's salt is gone from the file");
+});
+
+test("AG-L13: expired lines leave the attempt log without waiting for a thousand more", async () => {
+  const path = join(tmp(), "a.json");
+  const store = new FileAttempts(path);
+  await store.reserve("old-key", 5, 1_000, 10_000);
+  await store.reserve("new-key", 5, 1_000, 11_000);
+  assert.match(readFileSync(path, "utf8"), /old-key/);
+  await store.reserve("newer-key", 5, 1_000, 13_000);
+  assert.doesNotMatch(readFileSync(path, "utf8"), /old-key|new-key"/);
+});
+
+test("Redis: the attempt store's day salt is shared and expires", { skip: !haveRedis && "redis-server not installed" }, async () => {
+  const r = await startRedis();
+  try {
+    const a = new RedisAttempts(r.client(), "t:"), b = new RedisAttempts(r.client(), "t:");
+    assert.deepEqual(await a.daySalt(5), await b.daySalt(5));
+    assert.notDeepEqual(await a.daySalt(6), await a.daySalt(5));
+    const ttl = Number(await r.client().call("PTTL", "t:salt:5"));
+    assert.ok(ttl > 0 && ttl <= 26 * 3_600_000);
+  } finally { r.stop(); }
 });

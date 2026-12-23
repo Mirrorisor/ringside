@@ -190,7 +190,8 @@ pause) and resumed writes nothing and exits. A pause between that check and the 
 non-shared storage, and clocks within a few seconds of each other if the state directory is shared at all (it should not be).
 
 **Unpaid-attempt cap.** The issuer's per-address cap on unpaid attempts (20 per 10 minutes) is counted in the same store: Redis when
-`ISSUER_REDIS_URL` is set, else `unpaid.json` beside the keys. Addresses are stored only as keyed hashes. The table tracks up to
+`ISSUER_REDIS_URL` is set, else `unpaid.json` beside the keys. Addresses are stored only as hashes keyed by a random salt that the store
+makes for each day and drops afterwards; in file mode expired lines are dropped once they are two windows old. The table tracks up to
 `MAX_TRACKED` (10,000) addresses. When it is full, an attempt from an address that is not tracked yet is counted under its IPv6 /48 (IPv4 /24)
 bucket (cap 5 x) and under the /32 (IPv4 /16) bucket around it (cap 25 x), each bucket table bounded at 4 x `MAX_TRACKED`, so a flood from one prefix, or from
 one large allocation, fills only its own buckets and cannot take the whole prefix table. Only when both tables are full does a large last-resort bucket
@@ -261,9 +262,16 @@ The spent store is shared Redis: a burn is `SET key 1 NX EX <seconds to the key'
 
 **Off by default, devnet only.** The indexer serves the read API only when `INDEXER_ZK_PROGRAM_ID`, `INDEXER_ZK_IDL` and
 `INDEXER_RPC_URL` are all set; the hosted MCP also needs `INDEXER_HOSTED_MCP=1` and paid reads `INDEXER_PAID_READS=1` (either one
-without the read API stops the start). With the read API on, the indexer asks the RPC for its genesis hash and does not start unless it
-is devnet, or if `INDEXER_CLUSTER` names another cluster. The facilitator and the credit issuer are separate processes that do not start
-on anything but devnet. None of them is in `deploy/docker-compose.yml`.
+without the read API stops the start). With the read API on, the indexer asks the RPC for its genesis hash at start and does not start
+if it names another cluster, or if `INDEXER_CLUSTER` does. If the RPC cannot be read, the indexer starts with these features off (503)
+and everything else running, and turns them on once it answers devnet. It asks again every minute (`RINGSIDE_GENESIS_RECHECK_MS`):
+another cluster turns them off at once, three failed reads in a row too. The facilitator and the credit issuer are separate processes
+that do not start on anything but devnet, and stop settling and selling (`/verify` and `/settle` answer disabled, `/credits/buy` 503)
+when a later check says the same. The issuer listens on 8794 unless `ISSUER_PORT` says otherwise. None of them is in
+`deploy/docker-compose.yml`.
+
+A market's `mark.slot` is the slot its price was set (an on-chain mark) or read (a feed); an on-chain mark older than the market's
+`max_mark_age_slots` carries `stale: true`.
 
 The read API and the hosted MCP serve market accounts only: no trade, wallet, leaderboard or position data.
 
@@ -322,6 +330,15 @@ Open, not decided here:
 5. **x402 over MCP with Solana payments** has no published example; A PR8 must prove it works with `@x402/mcp` 2.34.0 before the hosted
    MCP takes payments.
 6. **MPP sessions** could replace credits for metered public data if they reach Solana; not for position-linked services.
+
+**Before a service is switched on** (devnet), still to do, none of it built:
+
+- Serve the agent read API from its own indexer process, apart from the live feed.
+- Use Redis for every store; file mode is for one process and for trying things out.
+- Give the facilitator one pinned node of your own, keep little SOL in its fee payer, and alert on `daily_budget`.
+- Give each service its own memory limit and the hardening the compose services have.
+- Credits: pin the month's key and ship that release before the month starts, and decide the minimum wait between buying a credit and
+  spending it (0 today, so timing can join a purchase to a first spend).
 
 ## 13. Corrections to the plan
 
