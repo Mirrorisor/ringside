@@ -5,6 +5,9 @@
 //! virtual offset as the public perps LP, `create_vault` with a mandate and the manager's stake, deposits and
 //! withdrawals at flat points, and tighten-only mandates and lower-only fees. Positions (V PR3), the public
 //! mandate checks (V PR4) and epochs, fees and the floor exit (V PR5) build on it.
+//!
+//! A config, created by the upgrade authority, names the one mock USDC mint, can pause new vaults and deposits
+//! (never withdrawals) and hands its authority over in two steps. Devnet only: see `VAULTS_ENABLED`.
 
 use anchor_lang::prelude::*;
 use anchor_spl::token::{self, Mint, Token, TokenAccount, Transfer};
