@@ -98,8 +98,14 @@ Size: 8 (discriminator) + 1 + 1 + 32 + 32 + 32 × 40 + 1 + 32 + 4 + 8 + 8 + 1 = 
 | --- | --- | --- |
 | `init_approved_set(set_id, postman)` | admin | Creates the account with root = the empty tree's root |
 | `set_postman(postman)` | admin | Replaces the postman key |
-| `post_root(root, list_hash, approved_count)` | postman | Pushes the old root into `history` with `replaced_at = now`, sets the new one, emits `RootPosted` |
+| `post_root(root, list_hash, approved_count, previous_list_hash)` | postman | Refuses unless `previous_list_hash` equals the account's `list_hash`; pushes the old root into `history` with `replaced_at = now`, sets the new one, emits `RootPosted` |
 | `set_root_lifetime(secs)` | admin | Only within **5 minutes to 24 hours**, so it can be neither zero nor forever |
+
+**`post_root` must name what it replaces.** A transaction that was sent and seemed to fail can still land later, after a newer list
+was posted, and would then bring back a label removed in between. The program therefore has to compare `previous_list_hash` with the
+stored `list_hash` (all zeros before the first post) and refuse a mismatch; a sequence number stored in the account and required to
+grow would serve as well, at the cost of a new field. This has to be in the program's design before it is written: the operator
+cannot enforce it from outside. It already passes the previous hash to its `postRoot`.
 
 Neither the admin nor the postman can move funds, pause the way home or see which label a spend used.
 
@@ -155,11 +161,18 @@ seen → waiting (window) → screening → approved → (removed)
 **Batches.** A deposit joins the next batch once its window has passed and the vendor answered clean. A batch below the minimum waits
 for the next interval, so one label is never approved alone.
 
+**Blocking and screening again.** The operator can block a deposit at any time before its approval is published (`remove` with a
+reason code): a waiting or ready deposit is refused and never gets a leaf. A deposit screened in an earlier step is screened again
+before it is approved, and an approval whose publication failed is screened again before the next try. If the vendor cannot answer,
+the deposit waits; for an approval not yet published the whole publication waits, and blocking that deposit lets it go on.
+
 **Vendor interface.** The relayer's `httpScreen` shape, with one optional field:
 
 ```
 POST { addresses: [wallet] }  →  { allowed: boolean, reason?: ReasonCode }
 ```
+
+The vendor's address is https (plain http only on the same machine, for tests).
 
 The vendor sees only the depositing wallet, which is public anyway. The contract should bar it from keeping more than the answer.
 
@@ -193,7 +206,7 @@ Published for every root, pinned to IPFS and Arweave. Its SHA-256 is `list_hash`
 Canonical form for the hash: UTF-8, keys in the order shown, no spaces, entries sorted by `leaf`. A removed entry keeps its line with
 `removedAt` and a `reason`; its leaf is 0 in the tree. There is one encoding per list and a reader refuses any other: unknown or
 repeated keys, gaps in the leaves, a label on two lines that are not a removal marked `REAPPROVED` and its new leaf, one deposit
-with two labels, a label of 0 or outside the field.
+with two labels, a label of 0 or outside the field, a field of another type, a time that does not exist.
 
 **Reason codes** (decision 7: short codes only, never a story):
 
@@ -279,19 +292,25 @@ genesis hash must both say devnet, checked at start and before every publication
 **Signed statement.** With each list the operator publishes a statement signed with the postman key: format version, cluster, pool,
 set, a sequence number that only grows, `list_hash`, root and `expiresAt` (a day by default, renewed at half that without posting a
 new root). The signed bytes start with `0xff ringside/clean-funds/list/v1`, which no transaction message starts with. A reader takes
-the signer from the chain's `postman`, refuses another network, pool or set, an expired statement, and a sequence lower than one it
-has acted on (`verifyStatement`). The expiry is the statement's: the root on chain does not expire (decision 5).
+the signer from the chain's `postman`, refuses another network, pool or set, a sequence lower than one it has acted on, and a list
+hash other than the one the chain holds, which the reader has to pass (`verifyStatement`). A sequence is never behind the clock.
+
+**An expired statement.** The expiry is the statement's: the root on chain does not expire (decision 5). When a statement has expired
+and everything else holds, its list hash matching the chain's, a device accepts the list, warns that it may be out of date, and never
+blocks the way home. `verifyStatement` reports `expired` last, with the statement, so that case can be told apart.
 
 **State and going back.** `fileStore` writes the operator's state whole, readable by its owner only, and never over a state with a
-higher sequence. The state is saved before anything is published, and nothing is published when the chain's `list_hash` is one the
-state does not know, so an old copy of the state cannot bring back a removed label. Run one operator per set.
+higher revision (raised on every save) or sequence. The state is saved before anything is published, and nothing is published when
+the chain's `list_hash` is one the state does not know, so an old copy of the state cannot undo a removal that has been posted. A
+removal not yet posted exists only in the state: an old file copied back by hand loses it. A state names its network, pool and set
+and is not restored into another. Run one operator per set; nothing enforces that yet.
 
 **Publishing.** Before a new approved-set root is posted, the canonical list file is put on every configured publisher and each copy is read back and checked against `list_hash` (`publishList`). If a publisher named as required fails, nothing is posted and the operator retries on its next step, so the chain never points at a root whose list nobody can fetch.
 
 - `kuboPublisher(apiUrl)` adds the file to a local IPFS (Kubo) node with pinning and CID v1, and reads it back with `cat`.
 - Arweave is only an interface for now. An Arweave upload needs a funded wallet, which costs money and is the owner's decision, so no Arweave publisher ships in this PR.
 
-**Postman key.** The key that signs `post_root` is held behind the `PostmanKey` interface, so a hardware or cloud key can replace it later without touching the service. `fileKey(path, cluster)` is the only implementation here, and it refuses to load when:
+**Postman key.** The postman key is held behind the `PostmanKey` interface, so a hardware or cloud key can replace it later without touching the service. It signs list statements only. Signing `post_root` comes with that instruction, as one transaction the operator builds itself (one instruction, fixed program, pool and set, the postman paying); no caller's object is ever handed the key. `fileKey(path, cluster)` is the only implementation here, and it refuses to load when:
 
 - the cluster is not devnet (mainnet needs a non-file key, chosen at the key ceremony after the outside audit);
 - the file sits inside a git repository (symlinks are followed);

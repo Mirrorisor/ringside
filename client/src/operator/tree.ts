@@ -42,14 +42,14 @@ export class ApprovedTree {
     if (!Number.isInteger(i) || i < 0 || i >= 2 ** this.depth) throw new Error("leaf out of range");
     if (value < 0n || value >= FIELD_P) throw new Error("label outside the field");
     const leaf = value === 0n ? 0n : await this.hash.leaf(value);
-    if (i >= this.size) this.size = i + 1;
-    this.levels[0].set(i, leaf);
-    let idx = i;
-    for (let l = 0; l < this.depth; l++) {
-      const left = this.node(l, idx & ~1), right = this.node(l, idx | 1);
-      idx >>= 1;
-      this.levels[l + 1].set(idx, await this.hash.node(left, right));
+    // Every hash is worked out before anything changes, so a fault leaves the tree as it was.
+    const path = [leaf];
+    for (let l = 0, idx = i; l < this.depth; l++, idx >>= 1) {
+      const sibling = this.node(l, idx ^ 1);
+      path.push(idx & 1 ? await this.hash.node(sibling, path[l]) : await this.hash.node(path[l], sibling));
     }
+    path.forEach((v, l) => this.levels[l].set(i >> l, v));
+    if (i >= this.size) this.size = i + 1;
   }
 
   /** Appends a leaf and returns its index. */

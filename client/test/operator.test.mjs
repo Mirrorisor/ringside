@@ -142,8 +142,8 @@ test("list file: canonical bytes, strict parsing and the on-chain checks", async
 test("vendor over HTTP: a usable answer passes through, anything else throws so the deposit waits", async () => {
   const { httpVendorScreen } = await import("../dist/operator/service.js");
   const fake = (status, body) => async (url, init) => { assert.deepEqual(JSON.parse(init.body), { addresses: ["W1"] }); return new Response(JSON.stringify(body), { status }); };
-  assert.deepEqual(await httpVendorScreen("http://v", "k", fake(200, { allowed: false, reason: "SANCTIONS" }))("W1"), { allowed: false, reason: "SANCTIONS" });
-  assert.deepEqual(await httpVendorScreen("http://v", "k", fake(200, { allowed: true, reason: "made-up" }))("W1"), { allowed: true });
-  await assert.rejects(httpVendorScreen("http://v", "k", fake(500, { allowed: true }))("W1"));
-  await assert.rejects(httpVendorScreen("http://v", "k", fake(200, { ok: 1 }))("W1"));
+  assert.deepEqual(await httpVendorScreen("https://v", "k", fake(200, { allowed: false, reason: "SANCTIONS" }))("W1"), { allowed: false, reason: "SANCTIONS" });
+  assert.deepEqual(await httpVendorScreen("https://v", "k", fake(200, { allowed: true, reason: "made-up" }))("W1"), { allowed: true });
+  await assert.rejects(httpVendorScreen("https://v", "k", fake(500, { allowed: true }))("W1"));
+  await assert.rejects(httpVendorScreen("https://v", "k", fake(200, { ok: 1 }))("W1"));
 });

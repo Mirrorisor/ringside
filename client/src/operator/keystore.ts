@@ -1,5 +1,6 @@
 /**
- * The postman key (docs/clean-funds.md, section 15; C PR6): the only key that can post a root. On mainnet it lives in a cloud key
+ * The postman key (docs/clean-funds.md, section 15; C PR6): the only key that can post a root. It signs list statements and
+ * nothing else here: signing `post_root` comes with that instruction, as a transaction built by the operator. On mainnet it lives in a cloud key
  * store that signs without exporting it (decided in section 7); this module defines the interface the operator signs through, and a
  * devnet file key with the same checks the keeper uses: outside the repository and readable by its owner only.
  */
@@ -7,13 +8,11 @@ import { createPrivateKey, sign } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { existsSync } from "node:fs";
-import { Keypair, type PublicKey, type Transaction, type VersionedTransaction } from "@solana/web3.js";
+import { Keypair, type PublicKey } from "@solana/web3.js";
 import { STATEMENT_PREFIX } from "./statement.js";
 
 export interface PostmanKey {
   publicKey: PublicKey;
-  /** Signs a transaction. It does not look inside: the caller passes a `post_root` transaction and nothing else. */
-  signTransaction<T extends Transaction | VersionedTransaction>(tx: T): Promise<T>;
   /** Signs a list statement (statement.ts); any other message is refused. */
   signMessage(message: Uint8Array): Promise<Uint8Array>;
 }
@@ -46,11 +45,6 @@ export function fileKey(path: string, cluster: string): PostmanKey {
   const kp = readKeypair(p);
   return {
     publicKey: kp.publicKey,
-    async signTransaction(tx) {
-      if ("version" in tx) tx.sign([kp]);
-      else tx.partialSign(kp);
-      return tx;
-    },
     async signMessage(message) {
       if (message.length <= STATEMENT_PREFIX.length || !STATEMENT_PREFIX.every((x, i) => message[i] === x)) throw new Error("only a list statement is signed");
       const key = createPrivateKey({ key: Buffer.concat([ED25519_PKCS8, Buffer.from(kp.secretKey.subarray(0, 32))]), format: "der", type: "pkcs8" });

@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { Keypair } from "@solana/web3.js";
 import { ApprovedTree, poseidonTreeHash } from "../dist/operator/tree.js";
 import { canonicalList, listHash, parseList } from "../dist/operator/listfile.js";
-import { ListOperator } from "../dist/operator/service.js";
+import { httpVendorScreen, ListOperator } from "../dist/operator/service.js";
 import { kuboPublisher, publishList } from "../dist/operator/publish.js";
 import { fileKey } from "../dist/operator/keystore.js";
 import { signStatement, statementBytes, verifyStatement } from "../dist/operator/statement.js";
@@ -184,7 +184,7 @@ test("operator: each publication carries a signed statement, renewed before it e
   assert.equal(h.published.length, 2);
   assert.equal(h.posts.length, 1);
   assert.deepEqual(h.published[1].bytes, h.published[0].bytes, "the same list, whose hash is on chain");
-  const second = verifyStatement(h.published[1].statement, { ...want, now: h.clock.t, minSequence: first.statement.sequence + 1 });
+  const second = verifyStatement(h.published[1].statement, { ...want, now: h.clock.t, minSequence: first.statement.sequence + 1, listHash: h.published[0].hash });
   assert.equal(second.ok, true, second.problem);
 });
 
@@ -193,7 +193,7 @@ test("statement: binds version, network, pool, set, sequence, list, root and exp
   const key = fileKey(path, "devnet");
   const s = { version: 1, cluster: "devnet", pool: "Pool1111", setId: 0, sequence: 5, listHash: "ab".repeat(32), root: "cd".repeat(32), expiresAt: "2027-01-01T00:00:00Z" };
   const bytes = await signStatement(s, key);
-  const want = { signer: kp.publicKey, cluster: "devnet", pool: "Pool1111", setId: 0, now: Date.parse("2026-12-31T00:00:00Z") / 1000 };
+  const want = { signer: kp.publicKey, cluster: "devnet", pool: "Pool1111", setId: 0, now: Date.parse("2026-12-31T00:00:00Z") / 1000, listHash: Buffer.from(s.listHash, "hex") };
   assert.deepEqual(verifyStatement(bytes, want).statement, s);
   const problem = (b, w = {}) => verifyStatement(b, { ...want, ...w }).problem;
   assert.equal(problem(bytes, { cluster: "mainnet" }), "cluster");
@@ -287,4 +287,178 @@ test("state file: written whole, owner only, and never replaced by an older one"
     chmodSync(path, 0o600);
     assert.deepEqual(readdirSync(dir), ["state.json"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Types, blocking and screening again, signing, and the smaller gaps.
+
+const enc = (s) => new TextEncoder().encode(s);
+const wallets = (answers) => async (w) => { const a = answers[w]; if (a === "down") throw new Error("vendor down"); return a ?? { allowed: true }; };
+
+async function listed(n = 2) {
+  const h = harness();
+  const op = await ListOperator.create(h.deps);
+  for (let i = 0; i < n; i++) op.see(dep(i));
+  await op.step();
+  return { h, op, bytes: h.published.at(-1).bytes };
+}
+
+test("list file: every field has one type", async () => {
+  const { bytes } = await listed();
+  const good = JSON.parse(new TextDecoder().decode(bytes));
+  const cases = {
+    root: (c) => { c.root = [c.root]; }, pool: (c) => { c.pool = ["Pool1111"]; }, setId: (c) => { c.setId = "0"; }, generatedAt: (c) => { c.generatedAt = [c.generatedAt]; },
+    label: (c) => { c.entries[1].label = [c.entries[0].label]; }, depositIndex: (c) => { c.entries[1].depositIndex = 1; },
+    leaf: (c) => { c.entries[0].leaf = "0"; }, approvedAt: (c) => { c.entries[0].approvedAt = [c.entries[0].approvedAt]; },
+    "30 February": (c) => { c.entries[0].approvedAt = "2027-02-30T00:00:00Z"; },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const bad = structuredClone(good);
+    change(bad);
+    assert.throws(() => parseList(enc(JSON.stringify(bad))), Error, name);
+  }
+});
+
+test("statement: typed fields, the chain's hash is required, and expiry is reported only when all else holds", async () => {
+  const { kp, path } = keyFile();
+  const key = fileKey(path, "devnet");
+  const s = { version: 1, cluster: "devnet", pool: "Pool1111", setId: 0, sequence: 5, listHash: "ab".repeat(32), root: "cd".repeat(32), expiresAt: "2027-01-01T00:00:00Z" };
+  const want = { signer: kp.publicKey, cluster: "devnet", pool: "Pool1111", setId: 0, now: Date.parse("2028-01-01T00:00:00Z") / 1000, listHash: Buffer.from(s.listHash, "hex") };
+  for (const change of [{ listHash: [s.listHash] }, { root: [s.root] }, { setId: "0" }, { pool: ["Pool1111"] }]) {
+    assert.equal(verifyStatement(await signStatement({ ...s, ...change }, key), want).problem, "format", Object.keys(change)[0]);
+  }
+  const bytes = await signStatement(s, key);
+  assert.equal(verifyStatement(bytes, { ...want, listHash: undefined, now: 0 }).problem, "list hash");
+  assert.equal(verifyStatement(bytes, { ...want, listHash: new Uint8Array(32) }).problem, "list hash");
+  const late = verifyStatement(bytes, want);
+  assert.equal(late.problem, "expired");
+  assert.deepEqual(late.statement, s, "a device can warn and carry on");
+});
+
+test("operator: a waiting or ready deposit can be blocked", async () => {
+  const h = harness({ config: { cluster: "devnet", pool: "Pool1111", setId: 0, windowSecs: 300, minBatch: 2 } });
+  const op = await ListOperator.create(h.deps);
+  op.see(dep(0));
+  h.clock.t += 300;
+  await op.step();
+  assert.equal(op.state(0n), "ready");
+  op.see(dep(1));
+  await op.remove(1000n, "STOLEN_FUNDS");
+  await op.remove(1001n, "LEGAL_ORDER");
+  assert.deepEqual([op.state(0n), op.state(1n)], ["refused", "refused"]);
+  assert.equal((await ListOperator.restore(h.deps, h.saved.at(-1))).state(1n), "refused");
+  h.clock.t += 300;
+  assert.equal((await op.step()).approved, 0);
+  await assert.rejects(op.remove(1001n, "LEGAL_ORDER"), /not an approved/);
+});
+
+test("operator: a block that arrives while a step is screening keeps the deposit out", async () => {
+  let release, entered;
+  const screening = new Promise((r) => { entered = r; });
+  const h = harness({ screen: async () => { entered(); await new Promise((r) => { release = r; }); return { allowed: true }; } });
+  const op = await ListOperator.create(h.deps);
+  op.see(dep(0));
+  const stepping = op.step();
+  await screening;
+  const blocking = op.remove(1000n, "STOLEN_FUNDS");
+  release();
+  await Promise.all([stepping, blocking]);
+  assert.equal(op.state(0n), "refused");
+  assert.equal(h.published.length, 0);
+});
+
+test("operator: a deposit screened earlier is screened again before it is approved", async () => {
+  const answers = {};
+  const h = harness({ screen: wallets(answers), config: { cluster: "devnet", pool: "Pool1111", setId: 0, windowSecs: 0, minBatch: 3 } });
+  const op = await ListOperator.create(h.deps);
+  op.see(dep(0));
+  op.see(dep(1));
+  await op.step();
+  answers.Wallet0 = { allowed: false, reason: "STOLEN_FUNDS" };
+  answers.Wallet1 = "down";
+  for (const i of [2, 3, 4]) op.see(dep(i));
+  assert.equal((await op.step()).approved, 3);
+  assert.deepEqual([0n, 1n, 2n].map((i) => op.state(i)), ["refused", "ready", "approved"]);
+});
+
+test("operator: an approval not yet published is screened again, and waits while the vendor cannot answer", async () => {
+  const answers = {};
+  let fail = true;
+  const h = harness({ screen: wallets(answers) });
+  const publish = h.deps.publish;
+  h.deps.publish = async (...a) => { if (fail) throw new Error("down"); await publish(...a); };
+  const op = await ListOperator.create(h.deps);
+  op.see(dep(0));
+  op.see(dep(1));
+  await assert.rejects(op.step(), /down/);
+  fail = false;
+  answers.Wallet0 = "down";
+  assert.equal((await op.step()).posted, false);
+  assert.equal(h.published.length, 0);
+  answers.Wallet0 = { allowed: false, reason: "SANCTIONS" };
+  assert.equal((await op.step()).posted, true);
+  assert.deepEqual(parseList(h.published[0].bytes).entries.map((e) => e.reason), ["SANCTIONS", null]);
+});
+
+test("operator: post_root is given the hash it replaces, and a retried list is not listed again", async () => {
+  const seen = [];
+  let fail = false;
+  const h = harness();
+  const post = h.deps.postRoot;
+  h.deps.postRoot = async (root, hash, previous) => { seen.push(previous); if (fail) throw new Error("rpc"); return post(root, hash); };
+  const op = await ListOperator.create(h.deps);
+  op.see(dep(0));
+  await op.step();
+  op.see(dep(1));
+  fail = true;
+  for (let i = 0; i < 3; i++) { h.clock.t += 60; await assert.rejects(op.step(), /rpc/); }
+  assert.equal(JSON.parse(op.snapshot()).pending.length, 1);
+  fail = false;
+  await op.step();
+  assert.equal(seen[0], null);
+  assert.deepEqual(seen.at(-1), h.posts[0].hash);
+});
+
+test("state: an earlier copy is refused though nothing was published since, and sequences are not reused", async () => {
+  const dir = tmp();
+  try {
+    const store = fileStore(join(dir, "state.json"));
+    const h = harness();
+    h.deps.save = async (s) => { h.saved.push(s); await store.save(s); };
+    const op = await ListOperator.create(h.deps);
+    op.see(dep(0));
+    await op.step();
+    const before = h.saved.at(-1);
+    await op.remove(1000n, "STOLEN_FUNDS");
+    await assert.rejects(store.save(before), /older/);
+    h.clock.t += 13 * 3_600;
+    await op.step();
+    const seq = JSON.parse(h.saved.at(-1)).sequence;
+    const old = await ListOperator.restore({ ...h.deps, save: async () => {} }, before);
+    h.clock.t += 13 * 3_600;
+    old.see(dep(1));
+    await assert.rejects(old.step(), /older/); // the chain moved on
+    assert.ok(seq >= h.clock.t - 13 * 3_600, "a sequence never falls behind the clock, so an old copy does not reach a used one");
+    await assert.rejects(ListOperator.restore({ ...h.deps, config: { ...h.deps.config, pool: "Other" } }, before), /another pool/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("tree: a failed hash leaves the tree as it was", async () => {
+  let fail = false;
+  const t = await ApprovedTree.create({ leaf: hash.leaf, node: async (a, b) => { if (fail) throw new Error("fault"); return hash.node(a, b); } });
+  await t.append(5n);
+  const root = t.root();
+  fail = true;
+  await assert.rejects(t.append(6n), /fault/);
+  assert.deepEqual([t.size, t.root(), t.leaf(1)], [1, root, 0n]);
+});
+
+test("key: there is no transaction signing", async () => {
+  const key = fileKey(keyFile().path, "devnet");
+  assert.deepEqual(Object.keys(key).sort(), ["publicKey", "signMessage"]);
+});
+
+test("vendor: plain http only on this machine", () => {
+  for (const url of ["http://vendor.example/check", "ftp://x", "nonsense"]) assert.throws(() => httpVendorScreen(url, "key"), /vendor address/, url);
+  for (const url of ["https://vendor.example/check", "http://127.0.0.1:9/x", "http://localhost/x"]) assert.equal(typeof httpVendorScreen(url, "key"), "function");
 });

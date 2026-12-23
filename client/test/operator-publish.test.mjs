@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Keypair, Transaction, SystemProgram } from "@solana/web3.js";
+import { Keypair } from "@solana/web3.js";
+import { createPublicKey, verify } from "node:crypto";
+import { STATEMENT_PREFIX } from "../dist/operator/statement.js";
 import { listHash } from "../dist/operator/listfile.js";
 import { kuboPublisher, publishList } from "../dist/operator/publish.js";
 import { fileKey } from "../dist/operator/keystore.js";
@@ -40,7 +42,7 @@ test("publish: the kubo publisher adds with pinning and CID v1, and reads back w
   await assert.rejects(kuboPublisher("http://x", async () => new Response(JSON.stringify({}), { status: 500 })).put(bytes), /ipfs add/);
 });
 
-test("postman key: devnet file key only, outside the repo, owner-only, and it signs", async () => {
+test("postman key: devnet file key only, outside the repo, owner-only, and it signs statements", async () => {
   const dir = mkdtempSync(join(tmpdir(), "postman-"));
   const kp = Keypair.generate();
   const path = join(dir, "postman.json");
@@ -51,8 +53,8 @@ test("postman key: devnet file key only, outside the repo, owner-only, and it si
   assert.throws(() => fileKey(path, "mainnet"), /devnet only/);
   const k = fileKey(path, "devnet");
   assert.ok(k.publicKey.equals(kp.publicKey));
-  const tx = new Transaction({ feePayer: kp.publicKey, recentBlockhash: "11111111111111111111111111111111" }).add(SystemProgram.transfer({ fromPubkey: kp.publicKey, toPubkey: kp.publicKey, lamports: 1 }));
-  await k.signTransaction(tx);
-  assert.ok(tx.verifySignatures());
+  const message = Uint8Array.from([...STATEMENT_PREFIX, 1, 2, 3]);
+  const pub = createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), kp.publicKey.toBuffer()]), format: "der", type: "spki" });
+  assert.ok(verify(null, message, pub, await k.signMessage(message)));
   assert.throws(() => fileKey(new URL("../package.json", import.meta.url).pathname, "devnet"), /inside the repository/);
 });

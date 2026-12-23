@@ -27,7 +27,10 @@ export const listHash = (bytes: Uint8Array) => new Uint8Array(createHash("sha256
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const DECIMAL = /^(0|[1-9][0-9]{0,19})$/;
-export const isTime = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(v) && !Number.isNaN(Date.parse(v));
+/** A real UTC time to the second: 30 February is not one. */
+export const isTime = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(v) && !Number.isNaN(Date.parse(v)) && new Date(v).toISOString() === v.replace("Z", ".000Z");
+/** A string that matches: a pattern alone would also accept an array holding one. */
+export const is = (pattern: RegExp, v: unknown): v is string => typeof v === "string" && pattern.test(v);
 const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 /**
@@ -37,7 +40,7 @@ const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.e
  */
 export function parseList(bytes: Uint8Array): ListFile {
   const f = JSON.parse(new TextDecoder().decode(bytes)) as ListFile;
-  if (f?.version !== 1 || !Array.isArray(f.entries) || !HEX32.test(f.root)) throw new Error("not a version 1 list file");
+  if (f?.version !== 1 || !Array.isArray(f.entries) || !is(HEX32, f.root)) throw new Error("not a version 1 list file");
   if (f.cluster !== "devnet" && f.cluster !== "mainnet") throw new Error("unknown network");
   if (typeof f.pool !== "string" || !f.pool || !Number.isInteger(f.setId) || f.setId < 0 || f.setId > 255 || !isTime(f.generatedAt)) throw new Error("bad header");
   if (!sameBytes(canonicalList(f), bytes)) throw new Error("not the canonical encoding");
@@ -45,9 +48,10 @@ export function parseList(bytes: Uint8Array): ListFile {
   const deposits = new Map<string, string>();
   f.entries.forEach((e, i) => {
     if (e.leaf !== i || i >= 2 ** APPROVED_DEPTH) throw new Error("leaves must run 0, 1, 2, …");
-    if (!HEX32.test(e.label) || !DECIMAL.test(e.depositIndex) || BigInt(e.depositIndex) >= 1n << 64n) throw new Error("bad entry");
+    if (!is(HEX32, e.label) || !is(DECIMAL, e.depositIndex) || BigInt(e.depositIndex) >= 1n << 64n) throw new Error("bad entry");
     const label = BigInt(`0x${e.label}`);
     if (label === 0n || label >= FIELD_P) throw new Error("label outside the field");
+    if (typeof e.leaf !== "number" || (e.reason !== null && typeof e.reason !== "string")) throw new Error("bad entry");
     if (e.reason !== null && !REASON_CODES.includes(e.reason)) throw new Error("unknown reason code");
     if ((e.removedAt === null) !== (e.reason === null)) throw new Error("a removal needs a time and a reason");
     if (!isTime(e.approvedAt) || (e.removedAt !== null && !isTime(e.removedAt))) throw new Error("bad time");
