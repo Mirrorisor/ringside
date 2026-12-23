@@ -315,21 +315,24 @@ such a client needs.
 A `ZkSession` starts with a version byte (1) and ends with 32 reserved bytes; a test in `programs/ringside_zk_perps`
 pins its size and offsets. Revoke and disable read only the leading fields (version, bumps, owner, session key, mint,
 creation slot), at fixed offsets, and accept every version the program knows, so a later layout cannot strand a float.
-Open, refresh, close and settle accept the current version only.
+Open, refresh, close and settle accept the current version only. A build does not revoke or disable a session of a
+version newer than its own (SE2-I2).
 
 ### Session keys for openings
 
-A session never gets the owner's general keys. Each grant has a key set of its own, derived from the owner's master secret
-and the session's address:
+A session never gets the owner's general keys. Each grant has a key set of its own, derived from the owner's master secret,
+the session's address and the slot the session was created in:
 
-- `sessionMaster = HKDF-SHA256(ikm = masterSecret (32 bytes, big-endian), salt = "ringside-zk-session v1", info = session PDA, 32 bytes)`;
+- `sessionMaster = HKDF-SHA256(ikm = masterSecret (32 bytes, big-endian), salt = "ringside-zk-session v1", info = session PDA || created_slot (8 bytes, little endian), 32 bytes)`;
 - the session's master secret, memo key and view secret are `HKDF-SHA256(ikm = sessionMaster, salt =
   "ringside-zk-session v1", info = "master" | "memo" | "view")` (64 bytes reduced into the field, 32 and 32).
 
 `ringside-zk-session v1` is an HKDF label reserved for this use. The session's holder gets that set only: it opens and
-reads nothing else of the owner's. The session key itself is random and new for every grant. A position a session opened
-carries the session's PDA in its tail, so the owner can derive the set again, also after a revoke, and refresh, close and
-settle it alone. This holds only for openings made with these keys; the program cannot check that they were.
+reads nothing else of the owner's. The session key itself is random and new for every grant. A session re-created at the
+same address has another slot and so another set (finding SE2-L2). A position a session opened carries the session's PDA
+and `created_slot` in its tail, so the owner can derive the set again from the position alone, also after a revoke, and
+refresh, close and settle it. The keys exist once `create_session` has landed: reading `created_slot` at "confirmed" is
+enough, because an open must name the slot the program holds, and that is the slot the position stores. This holds only for openings made with these keys; the program cannot check that they were.
 While a session is live, the page does not drop a previous key or finish a key set-up that could leave those positions
 unreadable.
 
@@ -354,6 +357,7 @@ Assume that whoever takes the session key also has its key set.
 - **Positions the session already opened** can be closed at a bad moment. One that is not settled within the settle
   window (30 days with test parameters) loses its whole value, up to 10 times its collateral.
 - **The owner's other positions** cannot be closed with the key, `manage_all` or not.
+- With `manage_all`, a key holder who also has another position's opening can refresh it, choosing its range (SE2-I1).
 
 To stop a key: `disable_session` or `revoke_session`, then refresh, close or settle the session's positions with the
 owner wallet. After a session ends, nothing refreshes those positions unless the owner does.

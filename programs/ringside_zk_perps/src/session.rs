@@ -25,7 +25,8 @@
 //!
 //! Which session opened a position is recorded in a 40-byte tail after the `ZkAccount` fields (the session PDA,
 //! then its `created_slot`), written only on accounts `request_open_session` creates. The client derives the keys
-//! those positions are opened with from the owner's secret and the session PDA, so the owner can open them again.
+//! those positions are opened with from the owner's secret, the session PDA and `created_slot`, so the owner can
+//! open them again.
 //! A session of a later grant of the same key (another `created_slot`) never matches an earlier tail.
 //!
 //! Ending a session: `disable_session` (owner only) stops the key at once and moves nothing. `revoke_session` (owner

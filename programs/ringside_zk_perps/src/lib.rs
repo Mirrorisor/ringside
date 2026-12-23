@@ -1585,8 +1585,6 @@ pub struct OpenTerms {
     pub memo: [u8; 64],
 }
 
-/// What every session action on an existing position checks: the session is live and current, and the position
-/// is one it may manage.
 /// The leading fields of a session account of this program, checked to be at the address they derive.
 fn load_session_head(info: &AccountInfo) -> Result<SessionHead> {
     use anchor_lang::error::ErrorCode;
@@ -1602,6 +1600,8 @@ fn load_session_head(info: &AccountInfo) -> Result<SessionHead> {
     Ok(head)
 }
 
+/// What every session action on an existing position checks: the session is live and current, and the position
+/// is one it may manage.
 fn check_session_action(session: &Account<ZkSession>, account: &Account<ZkAccount>, created_slot: u64) -> Result<()> {
     session.check_live(Clock::get()?.slot)?;
     session.check_created(created_slot)?;
