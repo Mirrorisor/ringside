@@ -38,7 +38,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
-from private_book import BAND, FMAX, MAINT, MAX_LEV, OPEN_FEE, VOLS, WIDTHS, load_candles  # noqa: E402
+from private_book import BAND, FMAX, MAINT, MAX_LEV, OPEN_FEE, VOLS, WIDTHS  # noqa: E402
 
 MARKETS = ("SOL", "BTC", "ETH")
 CORR = np.array([[1.00, 0.70, 0.75], [0.70, 1.00, 0.80], [0.75, 0.80, 1.00]])
@@ -80,6 +80,15 @@ def round_up(c: float, tiers) -> float | None:
 
 
 # --- paths ----------------------------------------------------------------------------------------
+
+def joined_candles(path: str, hours: int) -> np.ndarray:
+    """The last `hours` hours that all markets have, joined on timestamp: one row per hour, one column per market."""
+    with open(path) as f:
+        data = json.load(f)
+    series = [{int(row[0]): float(row[-1]) for row in data[m]} for m in MARKETS]
+    ts = sorted(set.intersection(*(set(s) for s in series)))[-hours:]
+    return np.array([[s[t] for s in series] for t in ts])
+
 
 def correlated_paths(rng: np.random.Generator, hours: int) -> np.ndarray:
     L = np.linalg.cholesky(CORR)
@@ -214,9 +223,7 @@ def main(argv=None) -> int:
     for s in range(a.seeds):
         rng = np.random.default_rng(1000 + s)
         if a.candles:
-            c = load_candles(a.candles)
-            n = min(len(c[m]) for m in MARKETS)
-            paths = np.stack([c[m][:n] for m in MARKETS], axis=1)
+            paths = joined_candles(a.candles, a.days * 24 + LOOKBACK_H)
             source = f"candles {a.candles}"
         else:
             paths = correlated_paths(rng, a.days * 24 + LOOKBACK_H)

@@ -300,8 +300,9 @@ def run(path: np.ndarray, stream: list[list[tuple]], rule: str, g: float, rng: n
 def summarize(rows: list[dict]) -> dict:
     keys = ("capacity", "stress_share", "max_total_over_lp", "refused", "opened", "over_bound", "forfeits",
             "shortfall", "shortfall_usd", "lp_pnl")
-    return {k: float(np.mean([r[k] for r in rows])) for k in keys} | {"worst_stress_share": max(r["stress_share"] for r in rows),
-                                                                       "any_shortfall": any(r["shortfall"] for r in rows)}
+    out = {k: float(np.mean([r[k] for r in rows])) for k in keys}
+    return out | {"lp_loss_share": -out["lp_pnl"] / LP0, "worst_stress_share": max(r["stress_share"] for r in rows),
+                  "seeds_over_line": sum(r["stress_share"] >= 0.01 for r in rows), "any_shortfall": any(r["shortfall"] for r in rows)}
 
 
 def main(argv=None) -> int:
@@ -309,6 +310,7 @@ def main(argv=None) -> int:
     ap.add_argument("--candles")
     ap.add_argument("--days", type=int, default=365)
     ap.add_argument("--seeds", type=int, default=4)
+    ap.add_argument("--first-seed", type=int, default=0)
     ap.add_argument("--g", type=float, default=G_PYTH)
     ap.add_argument("--out", default="sim/results-private-book.json")
     a = ap.parse_args(argv)
@@ -316,11 +318,11 @@ def main(argv=None) -> int:
 
     hours = a.days * 24
     real = load_candles(a.candles) if a.candles else None
-    out = {"source": "candles:" + a.candles if real else "synthetic", "days": a.days, "seeds": a.seeds, "g": a.g,
+    out = {"source": "candles:" + a.candles if real else "synthetic", "days": a.days, "seeds": a.seeds, "first_seed": a.first_seed, "g": a.g,
            "gate_a_line": {"stress_share_below": 0.01, "shortfall": False}, "markets": {}}
     for sym in (real or VOLS):
         per_rule = {r: [] for r in RULES}
-        for seed in range(a.seeds):
+        for seed in range(a.first_seed, a.first_seed + a.seeds):
             rng = np.random.default_rng(1000 + seed)
             path = real[sym][-hours:] if real else synthetic_path(rng, hours, VOLS[sym])
             stream = traders(np.random.default_rng(2000 + seed), len(path))
@@ -332,12 +334,12 @@ def main(argv=None) -> int:
     json.dump(out, open(a.out, "w"), indent=1)
 
     print(f"source: {out['source']}, {a.days} days, {a.seeds} seeds, g = {a.g:.0%}")
-    print(f"{'market':6} {'rule':8} {'capacity':>9} {'refused':>8} {'stress':>8} {'worst':>7} {'>bound':>7} {'shortfall':>9} {'LP P&L':>10}")
+    print(f"{'market':6} {'rule':8} {'capacity':>9} {'refused':>8} {'stress':>8} {'worst':>7} {'>bound':>7} {'shortfall':>9} {'LP P&L':>10} {'LP loss':>8} {'over 1%':>7}")
     for sym, m in out["markets"].items():
         for r in RULES:
             s = m[r]
             print(f"{sym:6} {r:8} {s['capacity']:9.3f} {s['refused']:8.0f} {s['stress_share']:8.2%} {s['worst_stress_share']:7.2%} "
-                  f"{s['over_bound']:7.1f} {s['shortfall']:9.1f} {s['lp_pnl']:10.0f}")
+                  f"{s['over_bound']:7.1f} {s['shortfall']:9.1f} {s['lp_pnl']:10.0f} {s['lp_loss_share']:8.0%} {s['seeds_over_line']:7}")
         print(f"{sym:6} gate A (range rule, under 1% of hours stressed and no shortfall): {'pass' if m['gate_a'] else 'FAIL'}")
     return 0
 

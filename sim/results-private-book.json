@@ -2,6 +2,7 @@
  "source": "synthetic",
  "days": 365,
  "seeds": 4,
+ "first_seed": 0,
  "g": 0.05,
  "gate_a_line": {
   "stress_share_below": 0.01,
@@ -20,7 +21,9 @@
     "shortfall": 0.0,
     "shortfall_usd": 0.0,
     "lp_pnl": -241940.0394674664,
+    "lp_loss_share": 0.24194003946746642,
     "worst_stress_share": 0.0,
+    "seeds_over_line": 0,
     "any_shortfall": false
    },
    "range": {
@@ -34,7 +37,9 @@
     "shortfall": 0.0,
     "shortfall_usd": 0.0,
     "lp_pnl": -779479.5636849662,
+    "lp_loss_share": 0.7794795636849662,
     "worst_stress_share": 0.019292237442922376,
+    "seeds_over_line": 4,
     "any_shortfall": false
    },
    "netting": {
@@ -48,7 +53,9 @@
     "shortfall": 0.0,
     "shortfall_usd": 0.0,
     "lp_pnl": -896024.9398561788,
+    "lp_loss_share": 0.8960249398561788,
     "worst_stress_share": 0.03881278538812785,
+    "seeds_over_line": 4,
     "any_shortfall": false
    },
    "perfect": {
@@ -62,7 +69,9 @@
     "shortfall": 0.0,
     "shortfall_usd": 0.0,
     "lp_pnl": -911788.0724257831,
+    "lp_loss_share": 0.9117880724257832,
     "worst_stress_share": 0.0069634703196347035,
+    "seeds_over_line": 0,
     "any_shortfall": false
    },
    "gate_a": false
@@ -79,7 +88,9 @@
     "shortfall": 0.0,
     "shortfall_usd": 0.0,
     "lp_pnl": -121106.8484948048,
+    "lp_loss_share": 0.1211068484948048,
     "worst_stress_share": 0.0,
+    "seeds_over_line": 0,
     "any_shortfall": false
    },
    "range": {
@@ -93,7 +104,9 @@
     "shortfall": 0.0,
     "shortfall_usd": 0.0,
     "lp_pnl": -516069.4483402378,
+    "lp_loss_share": 0.5160694483402378,
     "worst_stress_share": 0.003767123287671233,
+    "seeds_over_line": 0,
     "any_shortfall": false
    },
    "netting": {
@@ -107,7 +120,9 @@
     "shortfall": 0.0,
     "shortfall_usd": 0.0,
     "lp_pnl": -665446.9478083563,
+    "lp_loss_share": 0.6654469478083562,
     "worst_stress_share": 0.01141552511415525,
+    "seeds_over_line": 3,
     "any_shortfall": false
    },
    "perfect": {
@@ -121,7 +136,9 @@
     "shortfall": 0.0,
     "shortfall_usd": 0.0,
     "lp_pnl": -701088.5505300967,
+    "lp_loss_share": 0.7010885505300968,
     "worst_stress_share": 0.0009132420091324201,
+    "seeds_over_line": 0,
     "any_shortfall": false
    },
    "gate_a": true
@@ -138,7 +155,9 @@
     "shortfall": 0.0,
     "shortfall_usd": 0.0,
     "lp_pnl": -168636.26880606043,
+    "lp_loss_share": 0.16863626880606042,
     "worst_stress_share": 0.0,
+    "seeds_over_line": 0,
     "any_shortfall": false
    },
    "range": {
@@ -152,7 +171,9 @@
     "shortfall": 0.0,
     "shortfall_usd": 0.0,
     "lp_pnl": -648866.3246049342,
+    "lp_loss_share": 0.6488663246049342,
     "worst_stress_share": 0.0091324200913242,
+    "seeds_over_line": 0,
     "any_shortfall": false
    },
    "netting": {
@@ -166,7 +187,9 @@
     "shortfall": 0.0,
     "shortfall_usd": 0.0,
     "lp_pnl": -784227.7097101565,
+    "lp_loss_share": 0.7842277097101565,
     "worst_stress_share": 0.021917808219178082,
+    "seeds_over_line": 4,
     "any_shortfall": false
    },
    "perfect": {
@@ -180,7 +203,9 @@
     "shortfall": 0.0,
     "shortfall_usd": 0.0,
     "lp_pnl": -810689.8597100945,
+    "lp_loss_share": 0.8106898597100946,
     "worst_stress_share": 0.002397260273972603,
+    "seeds_over_line": 0,
     "any_shortfall": false
    },
    "gate_a": true
