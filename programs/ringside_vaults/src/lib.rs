@@ -16,12 +16,19 @@ pub use state::*;
 // Placeholder program id: run `anchor keys sync` with the real program keypair before the first deploy.
 declare_id!("FwsZUsZt6vTCPVwj8bYFCkfEpYjTP5mWjAq86GAi5A3J");
 
+/// Vaults are devnet-only until the outside audit: a build without `devnet` refuses `create_vault`, so no vault
+/// can exist there. `vault-tests` allows it for the native program tests.
+pub const VAULTS_ENABLED: bool = cfg!(any(feature = "devnet", feature = "vault-tests"));
+#[cfg(all(target_os = "solana", feature = "vault-tests", not(feature = "devnet")))]
+compile_error!("vault-tests is for native tests: a deployed build without devnet must refuse to create a vault");
+
 #[program]
 pub mod ringside_vaults {
     use super::*;
 
     /// Creates a vault with its mandate and fee terms, and takes the manager's stake as the first deposit.
     pub fn create_vault(ctx: Context<CreateVault>, vault_id: u64, mandate: Mandate, fees: FeeTerms, stake: u64) -> Result<()> {
+        require!(VAULTS_ENABLED, VaultError::NotEnabled);
         require!(mandate.validate(), VaultError::BadMandate);
         require!(fees.validate(), VaultError::BadFees);
         require!(stake >= MIN_MANAGER_STAKE, VaultError::StakeTooLow);
@@ -59,12 +66,14 @@ pub mod ringside_vaults {
         v.bump = ctx.bumps.vault;
         v.authority_bump = ctx.bumps.vault_authority;
         v.usdc_bump = ctx.bumps.vault_usdc;
+        v.version = ACCOUNT_VERSION;
         let d = &mut ctx.accounts.manager_depositor;
         d.vault = v.key();
         d.wallet = v.manager;
         d.shares = shares;
         d.hwm_per_share_q64 = v.hwm_per_share_q64;
         d.bump = ctx.bumps.manager_depositor;
+        d.version = ACCOUNT_VERSION;
         emit!(VaultCreated { vault: v.key(), manager: v.manager, vault_id, stake, shares });
         Ok(())
     }
@@ -102,6 +111,7 @@ pub mod ringside_vaults {
             d.vault = v.key();
             d.wallet = wallet;
             d.bump = ctx.bumps.depositor;
+            d.version = ACCOUNT_VERSION;
         }
         // F-V1: every deposit moves the depositor's mark to the share-weighted average of the old mark (on the
         // shares held) and the current price (on the new shares); with no shares held it restarts at the price.

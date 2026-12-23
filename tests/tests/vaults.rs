@@ -1,5 +1,8 @@
 //! Mandate vaults skeleton (V PR2): create, deposit and withdraw at flat points, the manager stake rule, and
 //! tighten-only mandates and lower-only fees, on a local bank with the program running natively.
+//!
+//! Vaults are devnet-only, so run the full set with `cargo test --test vaults --features vault-tests`. Without the
+//! feature the program is built as for mainnet and only the refusal to create a vault is checked.
 
 use anchor_lang::{AccountDeserialize, AccountSerialize, InstructionData, ToAccountMetas};
 use ringside_vaults as rv;
@@ -293,6 +296,18 @@ impl Env {
     }
 }
 
+/// Devnet only: a build without `devnet` (and without `vault-tests`) refuses to create a vault.
+#[cfg(not(feature = "vault-tests"))]
+#[tokio::test]
+async fn a_build_without_devnet_refuses_to_create_a_vault() {
+    let mut env = Env::new().await;
+    let m = env.manager.key.insecure_clone();
+    let ix = env.create_ix(mandate(), FEES, 100 * USDC);
+    assert_eq!(custom_err(env.send(&[ix], &[&m]).await.unwrap_err()), code(VaultError::NotEnabled));
+    assert!(env.try_vault_state().await.is_none(), "no vault account was left behind");
+}
+
+#[cfg(feature = "vault-tests")]
 #[tokio::test]
 async fn create_vault_takes_the_stake_and_owns_its_usdc_through_the_authority() {
     let mut env = Env::new().await;
@@ -314,6 +329,7 @@ async fn create_vault_takes_the_stake_and_owns_its_usdc_through_the_authority() 
     assert!(env.ctx.banks_client.get_account(env.authority()).await.unwrap().is_none());
 }
 
+#[cfg(feature = "vault-tests")]
 #[tokio::test]
 async fn create_vault_refuses_a_small_stake_a_bad_mandate_and_high_fees() {
     let mut env = Env::new().await;
@@ -328,6 +344,7 @@ async fn create_vault_refuses_a_small_stake_a_bad_mandate_and_high_fees() {
     assert_eq!(custom_err(env.send(&[ix], &[&m]).await.unwrap_err()), code(VaultError::BadFees));
 }
 
+#[cfg(feature = "vault-tests")]
 #[tokio::test]
 async fn deposits_and_withdrawals_at_a_flat_point_pay_the_exact_share_price() {
     let mut env = Env::new().await;
@@ -358,6 +375,7 @@ async fn deposits_and_withdrawals_at_a_flat_point_pay_the_exact_share_price() {
 
 /// F-V1: a depositor who leaves entirely and comes back at a higher share price restarts their
 /// mark at that price, so they never owe a performance fee on gains made while they held nothing.
+#[cfg(feature = "vault-tests")]
 #[tokio::test]
 async fn a_depositor_who_exits_and_re_enters_higher_restarts_their_mark() {
     let mut env = Env::new().await;
@@ -383,6 +401,7 @@ async fn a_depositor_who_exits_and_re_enters_higher_restarts_their_mark() {
 }
 
 /// F-V1: topping up moves the mark to the share-weighted average of the old mark and the new price.
+#[cfg(feature = "vault-tests")]
 #[tokio::test]
 async fn a_top_up_moves_the_mark_to_the_share_weighted_average() {
     let mut env = Env::new().await;
@@ -419,12 +438,14 @@ async fn a_top_up_moves_the_mark_to_the_share_weighted_average() {
 /// Placeholder for V PR5, which adds the performance fee: with a depositor in profit, a deposit followed by a
 /// withdrawal of the same shares must not lower the fee owed. That holds only if the fee is charged at the
 /// deposit price before the mark is blended (see `weighted_hwm_q64`).
+#[cfg(feature = "vault-tests")]
 #[tokio::test]
 #[ignore = "V PR5: needs the performance fee"]
 async fn pr5_round_trip_cannot_lower_the_fee_owed() {
     unimplemented!("charge the fee, then deposit and withdraw in one transaction, and compare the fee owed");
 }
 
+#[cfg(feature = "vault-tests")]
 #[tokio::test]
 async fn nothing_moves_in_or_out_while_positions_are_open() {
     let mut env = Env::new().await;
@@ -437,6 +458,7 @@ async fn nothing_moves_in_or_out_while_positions_are_open() {
     env.withdraw(1, 1).await.unwrap();
 }
 
+#[cfg(feature = "vault-tests")]
 #[tokio::test]
 async fn a_winding_down_vault_takes_no_deposits_but_lets_everyone_out() {
     let mut env = Env::new().await;
@@ -451,6 +473,7 @@ async fn a_winding_down_vault_takes_no_deposits_but_lets_everyone_out() {
     assert_eq!(env.vault_state().await.total_shares, 0);
 }
 
+#[cfg(feature = "vault-tests")]
 #[tokio::test]
 async fn the_manager_keeps_five_percent_while_others_are_in() {
     let mut env = Env::new().await;
@@ -472,6 +495,7 @@ async fn the_manager_keeps_five_percent_while_others_are_in() {
     env.withdraw(0, s).await.unwrap();
 }
 
+#[cfg(feature = "vault-tests")]
 #[tokio::test]
 async fn a_donation_before_the_first_outside_deposit_does_not_take_it() {
     let mut env = Env::new().await;
@@ -489,6 +513,7 @@ async fn a_donation_before_the_first_outside_deposit_does_not_take_it() {
     assert!(back >= 1_000 * USDC - 10, "alice got back {back}");
 }
 
+#[cfg(feature = "vault-tests")]
 #[tokio::test]
 async fn only_the_manager_tightens_and_nobody_loosens_or_raises_fees() {
     let mut env = Env::new().await;
@@ -514,4 +539,19 @@ async fn only_the_manager_tightens_and_nobody_loosens_or_raises_fees() {
     assert_eq!(env.vault_state().await.fees, lower);
     let ix = env.manager_ix(m.pubkey(), rv::instruction::LowerFees { next: FEES }.data());
     assert_eq!(custom_err(env.send(&[ix], &[&m]).await.unwrap_err()), code(VaultError::RaisesFee));
+}
+
+#[cfg(feature = "vault-tests")]
+#[tokio::test]
+async fn vault_and_depositor_accounts_carry_a_version_byte_and_spare_bytes() {
+    let mut env = Env::new().await;
+    env.create(100 * USDC).await;
+    env.deposit(1, 100 * USDC).await.unwrap();
+    // 8 discriminator + the fields, then one version byte and zeroed room for later fields.
+    for (key, fields, spare) in [(env.vault(), 488, 128), (env.depositor(&env.alice.key.pubkey()), 105, 32)] {
+        let data = env.ctx.banks_client.get_account(key).await.unwrap().unwrap().data;
+        assert_eq!(data.len(), 8 + fields + 1 + spare);
+        assert_eq!(data[8 + fields], 1, "version");
+        assert!(data[8 + fields + 1..].iter().all(|b| *b == 0));
+    }
 }

@@ -13,6 +13,8 @@ pub const VIRTUAL_SHARES: u128 = 1_000;
 pub const VIRTUAL_ASSETS: u128 = 1;
 
 pub const BPS: u64 = 10_000;
+/// Written to every account at creation.
+pub const ACCOUNT_VERSION: u8 = 1;
 pub const MAX_MARKETS: usize = 8;
 /// The pilot has three tiers (100, 1,000 and 10,000 USDC).
 pub const MAX_TIER_INDEX: u8 = 2;
@@ -179,6 +181,10 @@ pub struct Vault {
     pub bump: u8,
     pub authority_bump: u8,
     pub usdc_bump: u8,
+    /// Layout version (`ACCOUNT_VERSION`).
+    pub version: u8,
+    /// Zeroed; room for later fields without a resize.
+    pub _reserved: [u8; 128],
 }
 
 impl Vault {
@@ -200,6 +206,10 @@ pub struct Depositor {
     /// Shares queued for the next flat point (V PR5).
     pub pending_withdraw_shares: u64,
     pub bump: u8,
+    /// Layout version (`ACCOUNT_VERSION`).
+    pub version: u8,
+    /// Zeroed; room for later fields without a resize.
+    pub _reserved: [u8; 32],
 }
 
 #[error_code]
@@ -232,6 +242,8 @@ pub enum VaultError {
     InsufficientShares,
     #[msg("deposit too small to mint a share")]
     DustDeposit,
+    #[msg("vaults can only be created on devnet builds")]
+    NotEnabled,
 }
 
 /// Shares minted for `amount` micro-USDC when the vault holds `assets` and `total_shares` (rounds down: the

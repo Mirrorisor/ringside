@@ -1,6 +1,8 @@
 # Mandate vaults: design note (V PR0)
 
-Status: design for devnet, mock USDC only. Nothing here is on any cluster yet. Mainnet waits for the outside
+Status: design for devnet, mock USDC only. A build without the `devnet` feature refuses `create_vault`
+(`vault-tests` allows it for the native tests only and does not build for SBF without `devnet`). Nothing here is on
+any cluster yet. Mainnet waits for the outside
 audit and a legal view on pooled funds (decision 8).
 
 A mandate vault pools depositors' USDC behind one manager (a person or an AI agent). The manager trades
@@ -252,7 +254,7 @@ Phases 2 to 5 (clients, keys, side check, research) are in the plan and are not 
 `client/src/vaults/sdk.ts`: vault, authority, USDC and depositor addresses; instruction builders for `create_vault`, `deposit`,
 `withdraw`, `tighten_mandate` and `lower_fees` (anchor discriminator plus borsh, no IDL file needed); `Vault` and `Depositor`
 readers; the program's mandate, fee, tightening, share and stake-rule checks for previews; and the vault master secret, with
-position secrets made by the same Poseidon formula as a trader's own. Still to come, after the outside audit: the vault authority as
+position secrets made by the same Poseidon formula as a trader's own (the commitment salt is fresh per open). Still to come, after the outside audit: the vault authority as
 a position owner in `ringside_zk_perps` (needs V PR1 and V PR3), and wrapping the master secret to trader keys and the guardian
 (V PR9 and V PR10).
 

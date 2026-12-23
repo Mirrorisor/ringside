@@ -14,7 +14,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { PublicKey, SystemProgram, TransactionInstruction, type AccountMeta } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import { FIELD_P, bytesToBigBE } from "../zk/field.js";
-import { positionSecrets } from "../zk/keys.js";
+import { positionSecret } from "../zk/keys.js";
 
 export const VAULTS_PROGRAM_ID = new PublicKey("FwsZUsZt6vTCPVwj8bYFCkfEpYjTP5mWjAq86GAi5A3J");
 export const MAX_MARKETS = 8;
@@ -55,10 +55,10 @@ export type VaultStatus = "Active" | "Settling" | "WindingDown";
 export interface VaultAccount {
   manager: PublicKey; vaultId: bigint; usdcMint: PublicKey; usdc: PublicKey; mandate: Mandate; fees: FeeTerms;
   totalShares: bigint; managerShares: bigint; openPositions: number; hwmPerShareQ64: bigint; day: bigint; dayStartFloor: bigint;
-  dayReopens: number; epoch: number; epochStartTs: bigint; status: VaultStatus; createdTs: bigint; bump: number; authorityBump: number; usdcBump: number;
+  dayReopens: number; epoch: number; epochStartTs: bigint; status: VaultStatus; createdTs: bigint; bump: number; authorityBump: number; usdcBump: number; version: number;
 }
 export interface DepositorAccount {
-  vault: PublicKey; wallet: PublicKey; shares: bigint; hwmPerShareQ64: bigint; pendingDeposit: bigint; pendingWithdrawShares: bigint; bump: number;
+  vault: PublicKey; wallet: PublicKey; shares: bigint; hwmPerShareQ64: bigint; pendingDeposit: bigint; pendingWithdrawShares: bigint; bump: number; version: number;
 }
 
 // ---------- Addresses ----------
@@ -231,14 +231,14 @@ export function decodeVault(data: Uint8Array): VaultAccount {
   if (!status) throw new Error("unknown vault status");
   return {
     manager, vaultId, usdcMint, usdc, mandate, fees, totalShares, managerShares, openPositions, hwmPerShareQ64, day, dayStartFloor, dayReopens,
-    epoch, epochStartTs, status, createdTs, bump: r.u8(), authorityBump: r.u8(), usdcBump: r.u8(),
+    epoch, epochStartTs, status, createdTs, bump: r.u8(), authorityBump: r.u8(), usdcBump: r.u8(), version: r.u8(),
   };
 }
 
 export function decodeDepositor(data: Uint8Array): DepositorAccount {
   checkDisc(data, "Depositor");
   const r = new R(data.subarray(8));
-  return { vault: r.key(), wallet: r.key(), shares: r.u64(), hwmPerShareQ64: r.u128(), pendingDeposit: r.u64(), pendingWithdrawShares: r.u64(), bump: r.u8() };
+  return { vault: r.key(), wallet: r.key(), shares: r.u64(), hwmPerShareQ64: r.u128(), pendingDeposit: r.u64(), pendingWithdrawShares: r.u64(), bump: r.u8(), version: r.u8() };
 }
 
 /** Writes a Vault account's data as the program lays it out (tests and local previews). */
@@ -248,8 +248,9 @@ export function encodeVault(v: VaultAccount): Uint8Array {
   writeFees(w, v.fees);
   w.u64(v.totalShares).u64(v.managerShares).u16(v.openPositions).u64(BigInt.asUintN(64, v.hwmPerShareQ64)).u64(v.hwmPerShareQ64 >> 64n)
     .u64(v.day).u64(v.dayStartFloor).u16(v.dayReopens).u32(v.epoch).u64(v.epochStartTs).u8(STATUS.indexOf(v.status)).u64(v.createdTs)
-    .u8(v.bump).u8(v.authorityBump).u8(v.usdcBump);
-  return Uint8Array.from([...discriminator("account", "Vault"), ...w.bytes()]);
+    .u8(v.bump).u8(v.authorityBump).u8(v.usdcBump).u8(v.version);
+  // The zeroed spare bytes (`Vault::_reserved`).
+  return Uint8Array.from([...discriminator("account", "Vault"), ...w.bytes(), ...new Uint8Array(128)]);
 }
 
 // ---------- Proving secret ----------
@@ -261,5 +262,8 @@ export function newVaultMaster(random: (n: number) => Uint8Array = (n) => crypto
   return s;
 }
 
-/** A vault position's secrets: Poseidon(vaultMaster, accountHi, accountLo), the same formula as a trader's own positions. */
-export const vaultPositionSecrets = (vaultMaster: bigint, account: PublicKey) => positionSecrets(vaultMaster, account);
+/**
+ * A vault position's secret, by the same formula as a trader's own positions (`positionSecret`). The commitment salt
+ * is not derived from it: each open draws a fresh one (zk/opening.ts).
+ */
+export const vaultPositionSecret = (vaultMaster: bigint, account: PublicKey) => positionSecret(vaultMaster, account);

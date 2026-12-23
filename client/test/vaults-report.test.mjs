@@ -18,7 +18,7 @@ const mandate = { markets: [M1], maxTierIndex: 1, maxPositions: 4, maxPositionsP
 const vault = (over = {}) => ({
   manager: MANAGER, vaultId: 7n, usdcMint: MINT, usdc: vaultUsdc(VAULT), mandate, fees: { mgmtFeeBpsPerYear: 100, perfFeeBps: 1_000 }, totalShares: 200_000_000_000n,
   managerShares: 100_000_000_000n, openPositions: 0, hwmPerShareQ64: 0n, day: 0n, dayStartFloor: 0n, dayReopens: 0, epoch: 1, epochStartTs: 0n, status: "Active",
-  createdTs: 0n, bump: 255, authorityBump: 255, usdcBump: 255, ...over,
+  createdTs: 0n, bump: 255, authorityBump: 255, usdcBump: 255, version: 1, ...over,
 });
 function tokenAccount(mint, owner, amount) {
   const b = Buffer.alloc(AccountLayout.span);

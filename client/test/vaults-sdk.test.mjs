@@ -5,9 +5,9 @@ import { PublicKey } from "@solana/web3.js";
 import {
   VAULTS_PROGRAM_ID, assetsFor, createVaultIx, decodeDepositor, decodeVault, depositIx, depositorAddress, discriminator, encodeVault, isTightenedBy,
   lowerFeesIx, mandateProblem, newVaultMaster, pricePerShareQ64, sharesFor, stakeRuleHolds, tightenMandateIx, vaultAddress, vaultAuthority,
-  vaultPositionSecrets, vaultUsdc, withdrawIx,
+  vaultPositionSecret, vaultUsdc, withdrawIx,
 } from "../dist/vaults/sdk.js";
-import { positionSecrets } from "../dist/zk/keys.js";
+import { positionSecret } from "../dist/zk/keys.js";
 
 const key = (n) => new PublicKey(Uint8Array.from({ length: 32 }, (_, i) => (i * 13 + n) & 0xff));
 const MANAGER = key(1), MINT = key(2), M1 = key(3), M2 = key(4), WALLET = key(5), USDC = key(6);
@@ -88,16 +88,17 @@ test("vaults sdk: vault and depositor accounts decode, and other data is refused
   const v = {
     manager: MANAGER, vaultId: 7n, usdcMint: MINT, usdc: USDC, mandate: mandate(), fees, totalShares: 123n, managerShares: 45n, openPositions: 2,
     hwmPerShareQ64: (3n << 64n) + 5n, day: 20_000n, dayStartFloor: 99n, dayReopens: 1, epoch: 4, epochStartTs: 1_800_000_000n, status: "Settling",
-    createdTs: 1_700_000_000n, bump: 255, authorityBump: 254, usdcBump: 253,
+    createdTs: 1_700_000_000n, bump: 255, authorityBump: 254, usdcBump: 253, version: 1,
   };
   const data = encodeVault(v);
-  assert.equal(data.length, 8 + 488, "8 + Vault::INIT_SPACE");
+  assert.equal(data.length, 8 + 488 + 1 + 128, "8 + Vault::INIT_SPACE");
   assert.deepEqual(decodeVault(data), v);
   assert.throws(() => decodeVault(data.subarray(1)), /not a Vault/);
-  const dep = Buffer.concat([discriminator("account", "Depositor"), key(9).toBuffer(), WALLET.toBuffer(), Buffer.alloc(8 + 16 + 8 + 8 + 1)]);
+  const dep = Buffer.concat([discriminator("account", "Depositor"), key(9).toBuffer(), WALLET.toBuffer(), Buffer.alloc(8 + 16 + 8 + 8 + 1), Buffer.from([1]), Buffer.alloc(32)]);
   dep.writeBigUInt64LE(77n, 8 + 64);
   const d = decodeDepositor(dep);
   assert.equal(d.shares, 77n);
+  assert.equal(d.version, 1);
   assert.ok(d.wallet.equals(WALLET));
 });
 
@@ -106,5 +107,5 @@ test("vaults sdk: the master secret is a field element and position secrets use 
   assert.ok(s > 0n && s < 1n << 248n);
   assert.notEqual(newVaultMaster(), s);
   const acct = key(11);
-  assert.deepEqual(await vaultPositionSecrets(s, acct), await positionSecrets(s, acct));
+  assert.equal(await vaultPositionSecret(s, acct), await positionSecret(s, acct));
 });
