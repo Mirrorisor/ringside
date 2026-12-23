@@ -92,3 +92,19 @@ test("the combined instructions are the settle's followed by the ordinary close"
   assert.deepEqual(both.at(-2).data, alone.at(-1).data);
   assert.deepEqual(both.at(-1), close);
 });
+
+test("nothing is signed if the wallet changed while the settlement was being prepared", async () => {
+  for (const close of [true, false]) {
+    let same = true, sent = 0;
+    const d = {
+      close,
+      alone: async () => { same = false; return ["settle"]; },
+      combined: async () => ["settle", "close"],
+      simulate: async () => { same = false; return { err: null }; },
+      send: async () => { sent++; },
+      still: () => { if (!same) throw new Error("wallet changed"); },
+    };
+    await assert.rejects(sendSettle(d), /wallet changed/);
+    assert.equal(sent, 0, `close=${close}`);
+  }
+});

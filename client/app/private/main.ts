@@ -526,6 +526,7 @@ async function doSettle(account: string) {
   await run("Preparing your settlement", async () => {
     const { program: p } = chainSetup();
     const owner = external!.owner;
+    const same = sameSession();
     const pk = new PublicKey(account);
     const marketId = pos.marketId;
     const a = await (p.account as any).zkAccount.fetch(pk);
@@ -549,6 +550,7 @@ async function doSettle(account: string) {
     const { close } = settleCloseDecision(account, { socialOn: socialBase !== "", feed: await feedFor(marketId), revealed: social.revealed });
     const done = await sendSettle({
       close, send,
+      still: () => { if (!same()) throw new Error("The connected wallet changed, so nothing was sent. Try again."); },
       alone: async () => [ata, ...(await settleIx(p, args))],
       combined: async () => [ata, ...(await settleAndCloseIx(p, args))],
       simulate: (ixs) => simulate(owner, ixs),

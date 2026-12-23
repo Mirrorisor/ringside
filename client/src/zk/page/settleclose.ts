@@ -44,6 +44,8 @@ export interface SettleSend<T> {
   simulate: (ixs: T) => Promise<{ err: unknown }>;
   /** Asks the wallet and sends. */
   send: (ixs: T) => Promise<unknown>;
+  /** Called right before `send`, after everything this waits on: throws once the wallet is no longer the one the settlement was built for. */
+  still?: () => void;
 }
 
 /**
@@ -55,8 +57,10 @@ export async function sendSettle<T>(d: SettleSend<T>): Promise<"closed" | "settl
     const both = await d.combined();
     let ok = false;
     try { ok = !(await d.simulate(both)).err; } catch { /* cannot be checked: settle alone */ }
-    if (ok) { await d.send(both); return "closed"; }
+    if (ok) { d.still?.(); await d.send(both); return "closed"; }
   }
-  await d.send(await d.alone());
+  const only = await d.alone();
+  d.still?.();
+  await d.send(only);
   return "settled";
 }
