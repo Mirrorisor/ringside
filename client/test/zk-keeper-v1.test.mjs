@@ -149,3 +149,13 @@ test("the page can read the history of an account whose fill was a v1 transactio
   await lateOpenFromHistory(conn, Keypair.generate().publicKey);
   assert.deepEqual(asked, [1]);
 });
+
+test("CH-L-3: after an unknown v1 outcome those fills go alone, as legacy, on the next pass; v1 stays on", async () => {
+  const accounts = fills(4);
+  const first = await pass(accounts, { v1Send: () => "drop" });
+  assert.ok(!first.memory.v1Off);
+  const next = await pass(accounts, { v1Send: () => "drop", memory: first.memory });
+  assert.equal(next.v1.length, 0);
+  assert.deepEqual(next.legacy.map((s) => s.names.length), [1, 1, 1, 1]);
+  assert.equal(next.res.sent, 4);
+});

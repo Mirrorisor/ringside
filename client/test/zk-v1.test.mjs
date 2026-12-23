@@ -74,12 +74,29 @@ test("a cluster that does not take the transaction is told apart: nothing was, o
     { sendTransaction: { error: { code: -32015, message: "Transaction version (1) is not supported" } } },
     { sendTransaction: { error: { code: -32002, message: "simulation failed", data: { err: "UnsupportedVersion" } } } },
     { sendTransaction: { error: { code: -32002, message: "simulation failed", data: { err: "SanitizeFailure" } } } },
-    { getSignatureStatuses: status(null), getBlockHeight: { result: 101 } }, // accepted, then dropped until it expired
   ]) await assert.rejects(send(rpc(a)), (e) => e instanceof V1Refused, JSON.stringify(a));
 });
 
 test("a lost connection leaves the outcome unknown: neither refused nor failed", async () => {
   const r = rpc({ getSignatureStatuses: () => { throw new Error("fetch failed"); } });
   await assert.rejects(send(r), (e) => !(e instanceof V1Refused) && !(e instanceof V1Failed));
+  assert.equal(sends(r).length, 1);
+});
+
+const neither = (e) => !(e instanceof V1Refused) && !(e instanceof V1Failed);
+
+test("CH-L-3: a passing RPC refusal is not a refusal of v1: the outcome is left unknown", async () => {
+  for (const code of [-32005, -32603, 429]) await assert.rejects(send(rpc({ sendTransaction: { error: { code, message: "busy" } } })), neither, String(code));
+});
+
+test("CH-L-3: one expiry is a failed send, not a refusal of v1", async () => {
+  await assert.rejects(send(rpc({ getSignatureStatuses: status(null), getBlockHeight: { result: 101 } })), (e) => e instanceof V1Failed && /expired/.test(e.message));
+});
+
+test("CH-L-3: a status that never gets past processed ends at a deadline, as unknown", async () => {
+  const r = rpc({ getSignatureStatuses: status({ err: null, confirmationStatus: "processed" }), getBlockHeight: { result: 101 } });
+  const run = sendV1("http://rpc", [ix()], [signer], limits, { ...r.o, pollMs: 1, timeoutMs: 40 });
+  const stuck = new Promise((_, no) => setTimeout(() => no(new V1Failed("still waiting")), 2_000).unref());
+  await assert.rejects(Promise.race([run, stuck]), neither);
   assert.equal(sends(r).length, 1);
 });

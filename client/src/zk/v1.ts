@@ -5,8 +5,8 @@
  * Whether devnet and mainnet have v1 on is not established (feature txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL), so every user of this is off
  * unless switched on, and falls back to legacy.
  *  - Both limits are ALWAYS set. A v1 message that leaves them unset budgets zero compute and zero loaded bytes, so it fails every time.
- *  - A send ends one of three ways, so the caller never sends the same actions twice: V1Refused (the cluster did not take the format, or the
- *    transaction expired unused), V1Failed (it failed; nothing was applied), or any other error (unknown: do not resend).
+ *  - A send ends one of three ways, so the caller never sends the same actions twice: V1Refused (the cluster does not take the format),
+ *    V1Failed (it failed or expired unused; nothing was applied), or any other error (unknown: do not resend).
  */
 import {
   address, appendTransactionMessageInstructions, compileTransaction, createKeyPairFromBytes, createTransactionMessage,
@@ -101,7 +101,10 @@ export class V1Failed extends Error {
 /** Preflight errors that are about the transaction's format, not about what it does. */
 const FORMAT_ERRORS = ["UnsupportedVersion", "SanitizeFailure"];
 
-export interface SendV1Options { fetch?: typeof fetch; pollMs?: number }
+/** RPC codes that are about the request or the transaction's format: invalid params and unsupported transaction version. */
+const FORMAT_CODES = [-32602, -32015];
+
+export interface SendV1Options { fetch?: typeof fetch; pollMs?: number; /** Longest wait for confirmation (default 90 s). */ timeoutMs?: number }
 interface RpcError { code?: number; message?: string; data?: { err?: unknown; logs?: string[] | null } }
 
 /** Sends a v1 transaction and waits until it is confirmed or its blockhash expires. Returns the signature. */
@@ -115,18 +118,22 @@ export async function sendV1(rpcUrl: string, ixs: TransactionInstruction[], sign
   };
   const bh = (await rpc<{ value: V1Blockhash }>("getLatestBlockhash", [{ commitment: "confirmed" }])).value;
   const b64 = await buildV1(ixs, signers, bh, limits);
-  // An error answer to sendTransaction means it was not submitted. -32002 is the preflight simulation failing; anything else refuses the request.
-  const sig = await rpc<string>("sendTransaction", [b64, { encoding: "base64", preflightCommitment: "confirmed" }], (e) =>
-    e.code === -32002 && !FORMAT_ERRORS.includes(e.data?.err as string)
-      ? new V1Failed(`v1 transaction failed: ${JSON.stringify(e.data?.err ?? e.message)}`, e.data?.logs ?? [])
-      : new V1Refused(`v1 transaction refused: ${e.message ?? e.code}`));
+  // -32002 is the preflight simulation failing. Only a format error says the cluster does not take v1; anything else (node behind, rate limit,
+  // internal error) may pass, and says nothing about v1: left as an unknown outcome.
+  const sig = await rpc<string>("sendTransaction", [b64, { encoding: "base64", preflightCommitment: "confirmed" }], (e) => {
+    if (FORMAT_CODES.includes(e.code!) || FORMAT_ERRORS.includes(e.data?.err as string)) return new V1Refused(`v1 transaction refused: ${e.message ?? e.code}`);
+    if (e.code === -32002) return new V1Failed(`v1 transaction failed: ${JSON.stringify(e.data?.err ?? e.message)}`, e.data?.logs ?? []);
+    return new Error(`sendTransaction: ${e.message ?? e.code}`);
+  });
   const status = async () => (await rpc<{ value: ({ err: unknown; confirmationStatus?: string } | null)[] }>("getSignatureStatuses", [[sig]])).value[0];
+  const deadline = Date.now() + (o.timeoutMs ?? 90_000);
   for (let expired = false; ;) {
     const st = await status();
     if (st?.err) throw new V1Failed(`v1 transaction failed: ${JSON.stringify(st.err)}`);
     if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return sig;
     // Past its last valid block and still unknown on one more look: it can never land.
-    if (expired && !st) throw new V1Refused("v1 transaction expired before it was confirmed");
+    if (expired && !st) throw new V1Failed("v1 transaction expired before it was confirmed");
+    if (Date.now() > deadline) throw new Error("v1 transaction was not confirmed in time; whether it landed is unknown");
     expired = (await rpc<number>("getBlockHeight", [{ commitment: "confirmed" }])) > bh.lastValidBlockHeight;
     await new Promise((r) => setTimeout(r, o.pollMs ?? 500));
   }

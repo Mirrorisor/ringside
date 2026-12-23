@@ -835,7 +835,12 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
         queue.push(job);
         return;
       }
-      if (job.length === 1 || !definitelyNotLanded(e)) { for (const a of job) fail(a, e); return; }
+      if (job.length === 1 || !definitelyNotLanded(e)) {
+        // An unknown v1 outcome is not resent now; on later passes these go alone, as legacy, so an unrecognised refusal cannot stall them.
+        if (job.length > 1 && v1On()) for (const a of job) solo.add(soloKey(a));
+        for (const a of job) fail(a, e);
+        return;
+      }
       log(`${tagM}batch of ${job.length} failed, sending each alone`);
       for (const a of job) { solo.add(soloKey(a)); queue.push([a]); }
     }
