@@ -140,7 +140,7 @@ test("the page: the refund runs only from its button, under the busy flag, and t
   assert.match(probe, /simulateTransaction\(/);
   assert.match(probe, /const owner = external!\.owner/);
   const scan = main.slice(main.indexOf("async function scan("), main.indexOf("async function readMarkets("));
-  assert.ok(scan.indexOf("proofOutdated(") > 0 && scan.indexOf("outdated: true") < scan.indexOf("openMemo("), "no memo is needed to refund");
+  assert.ok(scan.indexOf("proofOutdated(") > 0 && scan.indexOf("outdated: true") < scan.indexOf("findKeySet("), "no memo is needed to refund");
   const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
   assert.match(view, /disabled: !v\.canRefund, onclick: \(\) => hd\.refundOutdated\(p\.account\)/);
   assert.match(scan, /refundChecks\.get\(/, "the program is asked before a refund is offered, through the cache");

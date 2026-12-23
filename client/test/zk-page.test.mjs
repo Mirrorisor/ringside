@@ -1119,7 +1119,7 @@ test("zk-page: refresh, settle, reveal and prove-thesis take the opening from th
   const src = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
   for (const name of ["doRefresh", "doSettle"]) {
     const a = src.indexOf(`async function ${name}(`), body = src.slice(a, src.indexOf("\n}\n", a));
-    assert.match(body, /positionOpening\(unlocked\(\), pk, Uint8Array\.from\(a\.memo\)\)/, name);
+    assert.match(body, /positionOpening\(keysOf\(pk\), pk, Uint8Array\.from\(a\.memo\)\)/, name);
   }
   for (const name of ["doReveal", "doProveThesis"]) {
     const a = src.indexOf(`async function ${name}(`), body = src.slice(a, src.indexOf("\n}\n", a));
@@ -1127,5 +1127,8 @@ test("zk-page: refresh, settle, reveal and prove-thesis take the opening from th
   }
   const a = src.indexOf("async function openingOf(");
   assert.ok(a > 0);
-  assert.match(src.slice(a, src.indexOf("\n}\n", a)), /zkAccount\.fetch\(pk\)[\s\S]*positionOpening\(unlocked\(\), pk, Uint8Array\.from\(a\.memo\)\)/);
+  // keysOf picks the key set that opened the account, and refuses when nobody is signed in.
+  assert.match(src, /const keysOf = [^\n]*keySets\[keyFor\.get\([^\n]*\?\.keys \?\? signedIn\(\);/);
+  assert.match(src, /const signedIn = \(\): KeyMaterial => \{ if \(!keys\) throw new Error\("Sign in again/);
+  assert.match(src.slice(a, src.indexOf("\n}\n", a)), /zkAccount\.fetch\(pk\)[\s\S]*positionOpening\(keysOf\(pk\), pk, Uint8Array\.from\(a\.memo\)\)/);
 });
