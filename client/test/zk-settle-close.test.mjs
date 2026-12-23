@@ -3,7 +3,11 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Keypair, PublicKey } from "@solana/web3.js";
-import { settleCloseDecision, sendSettle } from "../dist/zk/page/settleclose.js";
+import { settleCloseDecision, sendSettle, sharedAccounts } from "../dist/zk/page/settleclose.js";
+import { createSocialApi } from "../dist/zk/page/social.js";
+import { buildMessage, newNonce } from "../dist/social/siws.js";
+const WALLET = "Wallet1111111111111111111111111111111111111";
+const signInText = buildMessage({ domain: "d.example", wallet: WALLET, nonce: newNonce(), issuedAt: Date.UTC(2026, 11, 11), expiresAt: Date.UTC(2026, 11, 11, 0, 5) });
 import { zkProgram, settleIx, settleAndCloseIx, closeAccountIx } from "../dist/zk/program.js";
 
 const A = "Acct1111111111111111111111111111111111111111";
@@ -11,10 +15,44 @@ const B = "Acct2222222222222222222222222222222222222222";
 const feed = (over = {}) => ({ positions: [], theses: [], complete: true, ...over });
 const pos = (account) => ({ account });
 const thesis = (over) => ({ id: 1, account: null, ...over });
-const decide = (x) => settleCloseDecision(A, { socialOn: true, feed: feed(), revealed: [], ...x });
+const decide = (x) => settleCloseDecision(A, { socialOn: true, feed: feed(), revealed: [], given: [], ...x });
 
-test("without the social service nothing reads the account after close, so it closes", () => {
-  assert.deepEqual(decide({ socialOn: false, feed: null }), { close: true });
+test("without the social service the page cannot tell whether a position was shared, so the account is kept", () => {
+  assert.deepEqual(decide({ socialOn: false, feed: null, given: null }), { close: false, reason: "shares-unknown" });
+});
+
+test("a position shared privately keeps its account", () => {
+  assert.deepEqual(decide({ given: [B, A] }), { close: false, reason: "shared" });
+  assert.deepEqual(decide({ given: [B] }), { close: true });
+});
+
+test("an unknown share list keeps the account", () => {
+  assert.deepEqual(decide({ given: null }), { close: false, reason: "shares-unknown" });
+});
+
+test("the share list is known only from a signed-in, complete and successful read", async () => {
+  const api = (over = {}) => ({ signedIn: true, shares: async () => ({ given: [{ account: B }], givenComplete: true }), ...over });
+  assert.deepEqual(await sharedAccounts(api()), [B]);
+  assert.equal(await sharedAccounts(null), null, "no social service");
+  let asked = 0;
+  assert.equal(await sharedAccounts(api({ signedIn: false, shares: async () => { asked++; } })), null, "signed out");
+  assert.equal(asked, 0);
+  assert.equal(await sharedAccounts(api({ shares: async () => { throw new Error("unreachable"); } })), null);
+  assert.equal(await sharedAccounts(api({ shares: async () => ({ given: [], givenComplete: false }) })), null);
+});
+
+test("the social client says whether it read the whole share list", async () => {
+  const answer = async (body) => {
+    const fetch = async (url) => ({ status: 200, json: async () => (String(url).endsWith("/auth/nonce") ? { message: signInText } : String(url).endsWith("/auth/verify") ? { token: "t" } : body) });
+    const api = createSocialApi({ base: "http://s", domain: "d.example", fetch, sign: async () => new Uint8Array(64) });
+    await api.signIn(WALLET);
+    return (await api.shares()).givenComplete;
+  };
+  const row = { account: A, viewer: B, sharedAt: 1 };
+  assert.equal(await answer({ received: [], given: [row] }), true);
+  assert.equal(await answer({ received: [], given: [] }), true);
+  assert.equal(await answer({ received: [] }), false);
+  assert.equal(await answer({ received: [], given: [row, { viewer: B }] }), false);
 });
 
 test("a complete feed that shows nothing about the account closes it", () => {

@@ -4,8 +4,9 @@ Compute figures are from a local validator (`docs/measurements/`). Nothing here 
 
 ## On without a switch
 
-- **Settle and reclaim rent in one transaction** (page): one signature. If the combined transaction does not simulate cleanly, or the public
-  feed may be incomplete, the page settles alone as before.
+- **Settle and reclaim rent in one transaction** (page): one signature. Only when the combined transaction simulates cleanly, the public feed
+  is complete and shows nothing for the account, and the page, signed in to the social service, reads that the account is not shared privately.
+  Otherwise the page settles alone and keeps "reclaim rent". A share made from another device after that read is not seen.
 - **Measured compute limits** on proof transactions, on Authority and Pyth markets; others keep 400,000. They change no fee unless a priority
   fee is set.
 

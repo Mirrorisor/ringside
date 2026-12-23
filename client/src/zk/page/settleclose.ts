@@ -6,8 +6,10 @@
  *
  * Closing removes the account, and the social features read it after a position closes: a public position's closed PnL on the feed, and a
  * sealed thesis, which can only be proved while the account holds its commitment. Both are lost for good with the account, so the page only
- * closes when the feed it read is complete and shows neither. Otherwise it settles alone and keeps the "reclaim rent" button. A box shared
- * with another wallet stops being handed out after close, as it does after "reclaim rent", so sharing alone does not keep the account.
+ * closes when the feed it read is complete and shows neither. A position shared privately with another wallet is handed to that wallet only while
+ * the account exists, so the page also closes only when it can read the whole list of its own shares and the account is not on it. That list
+ * lives on the social service and needs a social sign-in: without one, or with the service off or unreachable, the account is kept. Whenever in
+ * doubt it settles alone and keeps the "reclaim rent" button, so closing is the owner's choice.
  */
 import type { Feed } from "./social.js";
 
@@ -18,20 +20,36 @@ export interface SettleCloseInputs {
   feed: Feed | null;
   /** Accounts made public in this session (before the feed catches up). */
   revealed: readonly string[];
+  /** Accounts this wallet shares privately (`sharedAccounts`), or null when that cannot be told. */
+  given: readonly string[] | null;
+}
+
+/**
+ * The accounts this wallet shares privately, read now; null when that cannot be told: no social service, not signed in to it (no sign-in is
+ * asked for just to settle), a failed read or an incomplete list.
+ */
+export async function sharedAccounts(api: { readonly signedIn: boolean; shares(): Promise<{ given: { account: string }[]; givenComplete: boolean }> } | null): Promise<string[] | null> {
+  if (!api?.signedIn) return null;
+  try {
+    const r = await api.shares();
+    return r.givenComplete ? r.given.map((g) => g.account) : null;
+  } catch { return null; }
 }
 
 export type SettleCloseDecision =
   | { close: true }
-  | { close: false; reason: "feed-unknown" | "feed-partial" | "public" | "thesis" };
+  | { close: false; reason: "feed-unknown" | "feed-partial" | "public" | "thesis" | "shared" | "shares-unknown" };
 
 /** Whether `account` may be settled and closed in one transaction. */
 export function settleCloseDecision(account: string, x: SettleCloseInputs): SettleCloseDecision {
-  if (!x.socialOn) return { close: true };
+  if (!x.socialOn) return { close: false, reason: "shares-unknown" };
   if (x.revealed.includes(account)) return { close: false, reason: "public" };
   if (x.feed === null) return { close: false, reason: "feed-unknown" };
   if (x.feed.positions.some((p) => p.account === account)) return { close: false, reason: "public" };
   if (x.feed.theses.some((t) => t.account === account || t.sealed?.account === account)) return { close: false, reason: "thesis" };
   if (x.feed.complete !== true) return { close: false, reason: "feed-partial" };
+  if (x.given === null) return { close: false, reason: "shares-unknown" };
+  if (x.given.includes(account)) return { close: false, reason: "shared" };
   return { close: true };
 }
 

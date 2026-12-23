@@ -43,7 +43,7 @@ import {
 } from "../../src/zk/index";
 import { initialKeyringPanel, passkeyGate, passkeySetupsOn, reduceKeyring, walletSignInAllowed, KEYRING_COPY, type KeyringEvent, type KeyringPanel } from "../../src/zk/page/keyring";
 import { listWaysIn, idFromHex, reduceManage, initialManage, MANAGE_COPY, type ManageEvent, type ManagePanel, type WayIn } from "../../src/zk/page/manage";
-import { sendSettle, settleCloseDecision } from "../../src/zk/page/settleclose";
+import { sendSettle, settleCloseDecision, sharedAccounts } from "../../src/zk/page/settleclose";
 
 // CR-14: build-time cluster (VITE_ZK_CLUSTER), devnet unless the build sets mainnet.
 // @ts-ignore Vite replaces this literal expression at build time
@@ -546,8 +546,8 @@ async function doSettle(account: string) {
     dispatch({ type: "busy", label: "Sending to the chain" });
     const ata = createAssociatedTokenAccountIdempotentInstruction(owner, dest, owner, mint);
     const args = { marketId, owner, accountId: big(a.accountId), dest, p: P, proof, priceKind: m.view.priceKind, priorityMicroLamports };
-    // Settle and reclaim the rent in one transaction, unless something on the social feed still reads this account (src/zk/page/settleclose.ts).
-    const { close } = settleCloseDecision(account, { socialOn: socialBase !== "", feed: await feedFor(marketId), revealed: social.revealed });
+    // Settle and reclaim the rent in one transaction, unless something on the social service may still read this account (src/zk/page/settleclose.ts).
+    const { close } = settleCloseDecision(account, { socialOn: socialBase !== "", feed: await feedFor(marketId), revealed: social.revealed, given: await sharedAccounts(socialBase ? socialApi : null) });
     const done = await sendSettle({
       close, send,
       still: () => { if (!same()) throw new Error("The connected wallet changed, so nothing was sent. Try again."); },
