@@ -11,7 +11,7 @@
  * guardian (V PR9 and V PR10).
  */
 import { sha256 } from "@noble/hashes/sha2.js";
-import { PublicKey, SystemProgram, TransactionInstruction, type AccountMeta } from "@solana/web3.js";
+import { PublicKey, SystemProgram, TransactionInstruction, type AccountMeta, type Connection } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import { FIELD_P, bytesToBigBE } from "../zk/field.js";
 import { positionSecret } from "../zk/keys.js";
@@ -23,13 +23,26 @@ export const VIRTUAL_ASSETS = 1n;
 export const BPS = 10_000n;
 export const MANAGER_STAKE_BPS = 500n;
 export const MIN_MANAGER_STAKE = 100_000_000n;
+/** The shares the minimum stake buys at creation; others deposit only while the manager holds at least these. */
+export const MIN_MANAGER_SHARES = MIN_MANAGER_STAKE * VIRTUAL_SHARES;
+/** How far below the quoted shares a deposit may land, in basis points. */
+export const DEFAULT_SLIPPAGE_BPS = 50;
 export const LIMITS = {
   maxTierIndex: 2, maxPositions: 32, minDrawdownBps: 100, maxDrawdownBps: 5_000, minEpochSecs: 3_600, maxEpochSecs: 30 * 86_400,
   maxMgmtFeeBps: 200, maxPerfFeeBps: 2_000,
 } as const;
 
 const enc = new TextEncoder();
-const u64le = (n: bigint) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, n, true); return b; };
+// A number that does not fit its field is refused: cut or wrapped, it would be a different instruction.
+const uint = (v: number, bytes: number) => {
+  if (!Number.isInteger(v) || v < 0 || v >= 256 ** bytes) throw new RangeError(`${v} is out of range for u${bytes * 8}`);
+  return v;
+};
+const wide = (v: bigint, min: bigint, max: bigint, type: string) => {
+  if (typeof v !== "bigint" || v < min || v > max) throw new RangeError(`${v} is out of range for ${type}`);
+  return v;
+};
+const u64le = (n: bigint) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, wide(n, 0n, (1n << 64n) - 1n, "u64"), true); return b; };
 
 export interface Mandate {
   /** Allowed markets, at most 8. Unused slots are filled with the default key on encode. */
@@ -55,7 +68,7 @@ export type VaultStatus = "Active" | "Settling" | "WindingDown";
 export interface VaultAccount {
   manager: PublicKey; vaultId: bigint; usdcMint: PublicKey; usdc: PublicKey; mandate: Mandate; fees: FeeTerms;
   totalShares: bigint; managerShares: bigint; openPositions: number; hwmPerShareQ64: bigint; day: bigint; dayStartFloor: bigint;
-  dayReopens: number; epoch: number; epochStartTs: bigint; status: VaultStatus; createdTs: bigint; bump: number; authorityBump: number; usdcBump: number; version: number;
+  dayReopens: number; epoch: number; epochStartTs: bigint; status: VaultStatus; createdTs: bigint; bump: number; authorityBump: number; usdcBump: number; version: number; depositsClosed: boolean;
 }
 export interface ConfigAccount { authority: PublicKey; usdcMint: PublicKey; paused: boolean; bump: number; version: number }
 export interface DepositorAccount {
@@ -80,10 +93,12 @@ export const depositorAddress = (vault: PublicKey, wallet: PublicKey, programId 
 
 class W {
   private parts: number[] = [];
-  u8(v: number) { this.parts.push(v & 0xff); return this; }
-  u16(v: number) { this.parts.push(v & 0xff, (v >> 8) & 0xff); return this; }
-  u32(v: number) { for (let i = 0; i < 4; i++) this.parts.push((v >>> (8 * i)) & 0xff); return this; }
-  u64(v: bigint) { this.parts.push(...u64le(BigInt.asUintN(64, v))); return this; }
+  u8(v: number) { this.parts.push(uint(v, 1)); return this; }
+  u16(v: number) { uint(v, 2); this.parts.push(v & 0xff, v >> 8); return this; }
+  u32(v: number) { uint(v, 4); for (let i = 0; i < 4; i++) this.parts.push((v >>> (8 * i)) & 0xff); return this; }
+  u64(v: bigint) { this.parts.push(...u64le(v)); return this; }
+  i64(v: bigint) { return this.u64(BigInt.asUintN(64, wide(v, -(1n << 63n), (1n << 63n) - 1n, "i64"))); }
+  u128(v: bigint) { wide(v, 0n, (1n << 128n) - 1n, "u128"); return this.u64(BigInt.asUintN(64, v)).u64(v >> 64n); }
   key(k: PublicKey) { this.parts.push(...k.toBytes()); return this; }
   bytes() { return Uint8Array.from(this.parts); }
 }
@@ -107,7 +122,7 @@ function writeMandate(w: W, m: Mandate) {
   if (m.markets.length > MAX_MARKETS) throw new Error(`a mandate lists at most ${MAX_MARKETS} markets`);
   for (let i = 0; i < MAX_MARKETS; i++) w.key(m.markets[i] ?? PublicKey.default);
   w.u8(m.maxTierIndex).u8(m.maxPositions).u8(m.maxPositionsPerMarket).u32(m.maxLevBps).u64(m.maxNotional).u8(m.allowedSides)
-    .u16(m.maxDrawdownBps).u16(m.dailyLossBps).u16(m.maxDailyReopens).u64(m.maxHoldSecs).u64(m.minHoldSecs).u16(m.maxMarketShareBps).u64(m.epochSecs);
+    .u16(m.maxDrawdownBps).u16(m.dailyLossBps).u16(m.maxDailyReopens).i64(m.maxHoldSecs).i64(m.minHoldSecs).u16(m.maxMarketShareBps).i64(m.epochSecs);
 }
 function readMandate(r: R): Mandate {
   const markets: PublicKey[] = [];
@@ -182,13 +197,45 @@ export function createVaultIx(p: { manager: PublicKey; vaultId: bigint; usdcMint
   ], w.bytes(), pid);
 }
 
-export function depositIx(p: { wallet: PublicKey; vault: PublicKey; walletUsdc: PublicKey; amount: bigint; programId?: PublicKey }) {
+/** `minShares`: the program refuses the deposit if it would mint fewer. Take it from `depositFromChain` or `quoteDeposit`. */
+export function depositIx(p: { wallet: PublicKey; vault: PublicKey; walletUsdc: PublicKey; amount: bigint; minShares: bigint; programId?: PublicKey }) {
   if (p.amount <= 0n) throw new Error("amount must be above zero");
+  if (!(p.minShares > 0n)) throw new Error("minimum shares must be above zero");
   const pid = p.programId ?? VAULTS_PROGRAM_ID;
   return ix("deposit", [
     m(p.wallet, true, true), m(p.vault, false, true), m(vaultUsdc(p.vault, pid), false, true), m(depositorAddress(p.vault, p.wallet, pid), false, true),
     m(p.walletUsdc, false, true), m(TOKEN_PROGRAM_ID), m(SystemProgram.programId), m(configAddress(pid)),
-  ], new W().u64(p.amount).bytes(), pid);
+  ], new W().u64(p.amount).u64(p.minShares).bytes(), pid);
+}
+
+/**
+ * The shares a deposit would mint now, and the fewest to accept. Refuses a deposit whose shares would be worth less
+ * than the amount, by more than the tolerance, as soon as they were minted (rounding against a very high price).
+ */
+export function quoteDeposit(p: { totalShares: bigint; assets: bigint; amount: bigint; toleranceBps?: number }) {
+  const tol = p.toleranceBps ?? DEFAULT_SLIPPAGE_BPS;
+  if (!Number.isInteger(tol) || tol < 0 || tol >= Number(BPS)) throw new Error("tolerance out of range");
+  const keep = BPS - BigInt(tol);
+  const shares = sharesFor(p.totalShares, p.assets, p.amount);
+  if (shares === 0n) throw new Error("this deposit would mint no share");
+  // One micro-USDC of slack: paying out rounds down.
+  const worth = assetsFor(p.totalShares + shares, p.assets + p.amount, shares) + 1n;
+  if (worth * BPS < p.amount * keep) throw new Error("rounding would take too much of this deposit at this share price");
+  return { shares, minShares: (shares * keep + BPS - 1n) / BPS };
+}
+
+/** Reads the vault and its USDC now and builds a deposit with the minimum shares from that read. */
+export async function depositFromChain(
+  connection: Pick<Connection, "getMultipleAccountsInfo">,
+  p: { wallet: PublicKey; vault: PublicKey; walletUsdc: PublicKey; amount: bigint; toleranceBps?: number; programId?: PublicKey },
+) {
+  const pid = p.programId ?? VAULTS_PROGRAM_ID;
+  const [vaultInfo, usdcInfo] = await connection.getMultipleAccountsInfo([p.vault, vaultUsdc(p.vault, pid)], "confirmed");
+  if (!vaultInfo?.owner.equals(pid) || !usdcInfo) throw new Error("no vault at this address");
+  const { totalShares } = decodeVault(vaultInfo.data);
+  const assets = new DataView(usdcInfo.data.buffer, usdcInfo.data.byteOffset).getBigUint64(64, true);
+  const quote = quoteDeposit({ totalShares, assets, amount: p.amount, toleranceBps: p.toleranceBps });
+  return { ...quote, instruction: depositIx({ wallet: p.wallet, vault: p.vault, walletUsdc: p.walletUsdc, amount: p.amount, minShares: quote.minShares, programId: pid }) };
 }
 
 export function withdrawIx(p: { wallet: PublicKey; vault: PublicKey; walletUsdc: PublicKey; shares: bigint; programId?: PublicKey }) {
@@ -206,6 +253,10 @@ export function tightenMandateIx(p: { manager: PublicKey; vault: PublicKey; next
   const w = new W();
   writeMandate(w, p.next);
   return ix("tighten_mandate", [m(p.manager, true), m(p.vault, false, true)], w.bytes(), p.programId ?? VAULTS_PROGRAM_ID);
+}
+
+export function setDepositsClosedIx(p: { manager: PublicKey; vault: PublicKey; closed: boolean; programId?: PublicKey }) {
+  return ix("set_deposits_closed", [m(p.manager, true), m(p.vault, false, true)], new W().u8(p.closed ? 1 : 0).bytes(), p.programId ?? VAULTS_PROGRAM_ID);
 }
 
 export function lowerFeesIx(p: { manager: PublicKey; vault: PublicKey; next: FeeTerms; programId?: PublicKey }) {
@@ -262,7 +313,7 @@ export function decodeVault(data: Uint8Array): VaultAccount {
   if (!status) throw new Error("unknown vault status");
   return {
     manager, vaultId, usdcMint, usdc, mandate, fees, totalShares, managerShares, openPositions, hwmPerShareQ64, day, dayStartFloor, dayReopens,
-    epoch, epochStartTs, status, createdTs, bump: r.u8(), authorityBump: r.u8(), usdcBump: r.u8(), version: r.u8(),
+    epoch, epochStartTs, status, createdTs, bump: r.u8(), authorityBump: r.u8(), usdcBump: r.u8(), version: r.u8(), depositsClosed: r.u8() !== 0,
   };
 }
 
@@ -283,11 +334,11 @@ export function encodeVault(v: VaultAccount): Uint8Array {
   const w = new W().key(v.manager).u64(v.vaultId).key(v.usdcMint).key(v.usdc);
   writeMandate(w, v.mandate);
   writeFees(w, v.fees);
-  w.u64(v.totalShares).u64(v.managerShares).u16(v.openPositions).u64(BigInt.asUintN(64, v.hwmPerShareQ64)).u64(v.hwmPerShareQ64 >> 64n)
-    .u64(v.day).u64(v.dayStartFloor).u16(v.dayReopens).u32(v.epoch).u64(v.epochStartTs).u8(STATUS.indexOf(v.status)).u64(v.createdTs)
-    .u8(v.bump).u8(v.authorityBump).u8(v.usdcBump).u8(v.version);
+  w.u64(v.totalShares).u64(v.managerShares).u16(v.openPositions).u128(v.hwmPerShareQ64)
+    .i64(v.day).u64(v.dayStartFloor).u16(v.dayReopens).u32(v.epoch).i64(v.epochStartTs).u8(STATUS.indexOf(v.status)).i64(v.createdTs)
+    .u8(v.bump).u8(v.authorityBump).u8(v.usdcBump).u8(v.version).u8(v.depositsClosed ? 1 : 0);
   // The zeroed spare bytes (`Vault::_reserved`).
-  return Uint8Array.from([...discriminator("account", "Vault"), ...w.bytes(), ...new Uint8Array(128)]);
+  return Uint8Array.from([...discriminator("account", "Vault"), ...w.bytes(), ...new Uint8Array(127)]);
 }
 
 // ---------- Proving secret ----------
