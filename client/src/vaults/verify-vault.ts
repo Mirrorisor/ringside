@@ -4,7 +4,7 @@
  * Exits 0 when every check passes, 1 otherwise. Reads only; needs no key.
  */
 import { Connection, PublicKey } from "@solana/web3.js";
-import { VAULTS_PROGRAM_ID, vaultUsdc } from "./sdk.js";
+import { VAULTS_PROGRAM_ID, configAddress, vaultUsdc } from "./sdk.js";
 import { verifyVault } from "./report.js";
 
 async function main() {
@@ -15,8 +15,8 @@ async function main() {
   const programId = arg("program") ? new PublicKey(arg("program")!) : VAULTS_PROGRAM_ID;
   const vault = new PublicKey(vaultArg);
   const conn = new Connection(rpc, "confirmed");
-  const [vaultInfo, usdcInfo] = await conn.getMultipleAccountsInfo([vault, vaultUsdc(vault, programId)], "confirmed");
-  const r = verifyVault({ vault, vaultInfo, usdcInfo, programId });
+  const [vaultInfo, usdcInfo, configInfo] = await conn.getMultipleAccountsInfo([vault, vaultUsdc(vault, programId), configAddress(programId)], "confirmed");
+  const r = verifyVault({ vault, vaultInfo, usdcInfo, configInfo, programId });
   for (const l of r.report ?? []) console.log(l);
   if (r.ok) console.log("All checks pass.");
   else for (const p of r.problems) console.log(`Problem: ${p}`);

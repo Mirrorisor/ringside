@@ -96,8 +96,41 @@ struct User {
     usdc: Pubkey,
 }
 
+/// The ProgramData address of `program_id` (the upgradeable loader's PDA of the program id).
+fn program_data_of(program_id: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[program_id.as_ref()], &solana_sdk::bpf_loader_upgradeable::id()).0
+}
+
+/// A ProgramData account as the upgradeable loader keeps it for a deployed program.
+fn program_data_account(authority: Pubkey) -> Account {
+    use solana_sdk::bpf_loader_upgradeable::{self, UpgradeableLoaderState};
+    let mut data = bincode::serialize(&UpgradeableLoaderState::ProgramData { slot: 0, upgrade_authority_address: Some(authority) }).unwrap();
+    data.resize(UpgradeableLoaderState::size_of_programdata_metadata(), 0);
+    Account { lamports: SOL, data, owner: bpf_loader_upgradeable::id(), executable: false, rent_epoch: 0 }
+}
+
+fn config() -> Pubkey {
+    Pubkey::find_program_address(&[rv::CONFIG_SEED], &rv::ID).0
+}
+fn pending_authority() -> Pubkey {
+    Pubkey::find_program_address(&[rv::PENDING_AUTHORITY_SEED], &rv::ID).0
+}
+
+/// A second mock token, and one with 9 decimals.
+fn other_mint() -> Pubkey {
+    Keypair::new_from_array([6u8; 32]).pubkey()
+}
+fn nine_decimal_mint() -> Pubkey {
+    Keypair::new_from_array([7u8; 32]).pubkey()
+}
+fn token_2022_mint() -> Pubkey {
+    Keypair::new_from_array([8u8; 32]).pubkey()
+}
+
 struct Env {
     ctx: ProgramTestContext,
+    /// The program's upgrade authority.
+    admin: Keypair,
     manager: User,
     alice: User,
     bob: User,
@@ -105,11 +138,28 @@ struct Env {
 }
 
 impl Env {
+    /// A bank with the program deployed and its config initialized for the mock USDC mint.
     async fn new() -> Env {
+        let mut env = Env::uninitialized().await;
+        let admin = env.admin.insecure_clone();
+        let ix = env.init_config_ix(admin.pubkey(), mint_key());
+        env.send(&[ix], &[&admin]).await.unwrap();
+        env
+    }
+
+    async fn uninitialized() -> Env {
         let mut pt = ProgramTest::default();
         pt.prefer_bpf(false);
         pt.add_program("ringside_vaults", rv::ID, processor!(vaults_entry));
         pt.add_account(mint_key(), packed_mint());
+        pt.add_account(other_mint(), packed_mint());
+        let mut nine = packed_mint();
+        nine.data[44] = 9;
+        pt.add_account(nine_decimal_mint(), nine);
+        pt.add_account(token_2022_mint(), Account { owner: anchor_spl::token_2022::ID, ..packed_mint() });
+        let admin = Keypair::new_from_array([14u8; 32]);
+        pt.add_account(admin.pubkey(), Account { lamports: 100 * SOL, owner: system_program::ID, ..Account::default() });
+        pt.add_account(program_data_of(&rv::ID), program_data_account(admin.pubkey()));
         let mut users = Vec::new();
         for seed in [11u8, 12, 13] {
             let key = Keypair::new_from_array([seed; 32]);
@@ -122,7 +172,7 @@ impl Env {
         let bob = users.pop().unwrap();
         let alice = users.pop().unwrap();
         let manager = users.pop().unwrap();
-        Env { ctx, manager, alice, bob, vault_id: 1 }
+        Env { ctx, admin, manager, alice, bob, vault_id: 1 }
     }
 
     fn vault(&self) -> Pubkey {
@@ -197,10 +247,62 @@ impl Env {
                 manager_usdc: self.manager.usdc,
                 token_program: spl_token::ID,
                 system_program: system_program::ID,
+                config: config(),
             }
             .to_account_metas(None),
             data: rv::instruction::CreateVault { vault_id: self.vault_id, mandate, fees, stake }.data(),
         }
+    }
+
+    fn init_config_ix(&self, authority: Pubkey, mint: Pubkey) -> Instruction {
+        Instruction {
+            program_id: rv::ID,
+            accounts: rv::accounts::InitializeConfig {
+                authority,
+                config: config(),
+                usdc_mint: mint,
+                program_data: program_data_of(&rv::ID),
+                system_program: system_program::ID,
+            }
+            .to_account_metas(None),
+            data: rv::instruction::InitializeConfig {}.data(),
+        }
+    }
+
+    fn set_paused_ix(&self, authority: Pubkey, paused: bool) -> Instruction {
+        Instruction {
+            program_id: rv::ID,
+            accounts: rv::accounts::AdminOnly { authority, config: config() }.to_account_metas(None),
+            data: rv::instruction::SetPaused { paused }.data(),
+        }
+    }
+
+    fn propose_ix(&self, authority: Pubkey, new_authority: Pubkey) -> Instruction {
+        Instruction {
+            program_id: rv::ID,
+            accounts: rv::accounts::ProposeAuthority {
+                authority,
+                config: config(),
+                pending: pending_authority(),
+                system_program: system_program::ID,
+                payer: self.ctx.payer.pubkey(),
+            }
+            .to_account_metas(None),
+            data: rv::instruction::ProposeAuthority { new_authority }.data(),
+        }
+    }
+
+    fn accept_ix(&self, new_authority: Pubkey) -> Instruction {
+        Instruction {
+            program_id: rv::ID,
+            accounts: rv::accounts::AcceptAuthority { new_authority, config: config(), pending: pending_authority() }.to_account_metas(None),
+            data: rv::instruction::AcceptAuthority {}.data(),
+        }
+    }
+
+    async fn config_state(&mut self) -> rv::Config {
+        let acc = self.ctx.banks_client.get_account(config()).await.unwrap().expect("config exists");
+        rv::Config::try_deserialize(&mut acc.data.as_slice()).unwrap()
     }
 
     async fn create(&mut self, stake: u64) {
@@ -221,6 +323,7 @@ impl Env {
                 wallet_usdc: who.usdc,
                 token_program: spl_token::ID,
                 system_program: system_program::ID,
+                config: config(),
             }
             .to_account_metas(None),
             data: rv::instruction::Deposit { amount }.data(),
@@ -554,4 +657,159 @@ async fn vault_and_depositor_accounts_carry_a_version_byte_and_spare_bytes() {
         assert_eq!(data[8 + fields], 1, "version");
         assert!(data[8 + fields + 1..].iter().all(|b| *b == 0));
     }
+}
+
+// ---- Config: the upgrade authority, the mint, pause and handover ----
+
+#[tokio::test]
+async fn only_the_upgrade_authority_initializes_the_config_and_only_once() {
+    let mut env = Env::uninitialized().await;
+    let admin = env.admin.insecure_clone();
+    let stranger = env.alice.key.insecure_clone();
+    let ix = env.init_config_ix(stranger.pubkey(), mint_key());
+    assert_eq!(custom_err(env.send(&[ix], &[&stranger]).await.unwrap_err()), code(VaultError::NotUpgradeAuthority));
+    let ix = env.init_config_ix(admin.pubkey(), mint_key());
+    env.send(&[ix], &[&admin]).await.unwrap();
+    let c = env.config_state().await;
+    assert_eq!((c.authority, c.usdc_mint, c.paused, c.version), (admin.pubkey(), mint_key(), false, 1));
+    let acc = env.ctx.banks_client.get_account(config()).await.unwrap().unwrap();
+    assert_eq!(acc.data.len(), 8 + 32 + 32 + 1 + 1 + 1 + 64);
+    let ix = env.init_config_ix(admin.pubkey(), other_mint());
+    assert!(env.send(&[ix], &[&admin]).await.is_err(), "a second initialize must fail");
+    assert_eq!(env.config_state().await.usdc_mint, mint_key());
+}
+
+#[tokio::test]
+async fn the_config_mint_must_be_a_six_decimal_spl_token_mint() {
+    let mut env = Env::uninitialized().await;
+    let admin = env.admin.insecure_clone();
+    let ix = env.init_config_ix(admin.pubkey(), nine_decimal_mint());
+    assert_eq!(custom_err(env.send(&[ix], &[&admin]).await.unwrap_err()), code(VaultError::WrongMint));
+    // A Token-2022 mint is refused by the account type, so no extension can reach a vault.
+    let ix = env.init_config_ix(admin.pubkey(), token_2022_mint());
+    let wrong_owner = anchor_lang::error::ErrorCode::AccountOwnedByWrongProgram as u32;
+    assert_eq!(custom_err(env.send(&[ix], &[&admin]).await.unwrap_err()), wrong_owner);
+}
+
+#[cfg(feature = "vault-tests")]
+#[tokio::test]
+async fn a_vault_takes_only_the_configured_mint_and_the_spl_token_program() {
+    let mut env = Env::new().await;
+    let m = env.manager.key.insecure_clone();
+    // The manager's own account for another mint: everything else in the instruction is consistent with it.
+    let other_usdc = Pubkey::new_unique();
+    env.ctx.set_account(&other_usdc, &packed_token(other_mint(), m.pubkey(), 1_000 * USDC).into());
+    let mut ix = env.create_ix(mandate(), FEES, 100 * USDC);
+    for meta in ix.accounts.iter_mut() {
+        if meta.pubkey == mint_key() {
+            meta.pubkey = other_mint();
+        } else if meta.pubkey == env.manager.usdc {
+            meta.pubkey = other_usdc;
+        }
+    }
+    assert_eq!(custom_err(env.send(&[ix], &[&m]).await.unwrap_err()), code(VaultError::WrongMint));
+    assert!(env.try_vault_state().await.is_none());
+
+    let mut ix = env.create_ix(mandate(), FEES, 100 * USDC);
+    for meta in ix.accounts.iter_mut().filter(|a| a.pubkey == spl_token::ID) {
+        meta.pubkey = anchor_spl::token_2022::ID;
+    }
+    let wrong_program = anchor_lang::error::ErrorCode::InvalidProgramId as u32;
+    assert_eq!(custom_err(env.send(&[ix], &[&m]).await.unwrap_err()), wrong_program);
+}
+
+#[cfg(feature = "vault-tests")]
+#[tokio::test]
+async fn a_pause_stops_new_money_and_never_stops_a_withdrawal() {
+    let mut env = Env::new().await;
+    env.create(1_000 * USDC).await;
+    env.deposit(1, 1_000 * USDC).await.unwrap();
+    let admin = env.admin.insecure_clone();
+    let stranger = env.alice.key.insecure_clone();
+    let ix = env.set_paused_ix(stranger.pubkey(), true);
+    assert_eq!(custom_err(env.send(&[ix], &[&stranger]).await.unwrap_err()), code(VaultError::Unauthorized));
+    let ix = env.set_paused_ix(admin.pubkey(), true);
+    env.send(&[ix], &[&admin]).await.unwrap();
+
+    assert_eq!(custom_err(env.deposit(1, 100 * USDC).await.unwrap_err()), code(VaultError::Paused));
+    assert_eq!(custom_err(env.deposit(0, 100 * USDC).await.unwrap_err()), code(VaultError::Paused));
+    env.vault_id = 2;
+    let m = env.manager.key.insecure_clone();
+    let ix = env.create_ix(mandate(), FEES, 100 * USDC);
+    assert_eq!(custom_err(env.send(&[ix], &[&m]).await.unwrap_err()), code(VaultError::Paused));
+    env.vault_id = 1;
+
+    let s = env.try_depositor(&env.alice.key.pubkey()).await.unwrap().shares;
+    env.withdraw(1, s).await.unwrap();
+    let ix = env.set_paused_ix(admin.pubkey(), false);
+    env.send(&[ix], &[&admin]).await.unwrap();
+    env.deposit(1, 100 * USDC).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_authority_is_handed_over_in_two_steps() {
+    let mut env = Env::new().await;
+    let admin = env.admin.insecure_clone();
+    let next = env.alice.key.insecure_clone();
+    let other = env.bob.key.insecure_clone();
+    let ix = env.propose_ix(other.pubkey(), other.pubkey());
+    assert_eq!(custom_err(env.send(&[ix], &[&other]).await.unwrap_err()), code(VaultError::Unauthorized));
+    let ix = env.propose_ix(admin.pubkey(), next.pubkey());
+    env.send(&[ix], &[&admin]).await.unwrap();
+    assert_eq!(env.config_state().await.authority, admin.pubkey(), "proposing changes nothing yet");
+    let ix = env.accept_ix(other.pubkey());
+    assert_eq!(custom_err(env.send(&[ix], &[&other]).await.unwrap_err()), code(VaultError::NotPendingAuthority));
+    let ix = env.accept_ix(next.pubkey());
+    env.send(&[ix], &[&next]).await.unwrap();
+    assert_eq!(env.config_state().await.authority, next.pubkey());
+    assert!(env.ctx.banks_client.get_account(pending_authority()).await.unwrap().is_none(), "the proposal is closed");
+    let ix = env.set_paused_ix(admin.pubkey(), true);
+    assert_eq!(custom_err(env.send(&[ix], &[&admin]).await.unwrap_err()), code(VaultError::Unauthorized));
+    let ix = env.set_paused_ix(next.pubkey(), true);
+    env.send(&[ix], &[&next]).await.unwrap();
+    assert!(env.config_state().await.paused);
+}
+
+// ---- Dust and account substitution ----
+
+#[cfg(feature = "vault-tests")]
+#[tokio::test]
+async fn a_deposit_that_would_mint_no_shares_is_refused() {
+    let mut env = Env::new().await;
+    env.create(100 * USDC).await;
+    // A donation large enough that one micro-USDC buys less than a share.
+    env.donate(200_000 * USDC).await;
+    assert_eq!(custom_err(env.deposit(0, 1).await.unwrap_err()), code(VaultError::DustDeposit));
+}
+
+#[cfg(feature = "vault-tests")]
+#[tokio::test]
+async fn another_vaults_usdc_and_another_wallets_shares_cannot_be_substituted() {
+    let mut env = Env::new().await;
+    env.create(1_000 * USDC).await;
+    env.deposit(1, 1_000 * USDC).await.unwrap();
+    let (first_usdc, first_vault) = (env.vault_usdc(), env.vault());
+    env.vault_id = 2;
+    env.create(1_000 * USDC).await;
+    let second_usdc = env.vault_usdc();
+    env.vault_id = 1;
+    assert_eq!(env.vault(), first_vault);
+    let seeds = anchor_lang::error::ErrorCode::ConstraintSeeds as u32;
+
+    // The first vault's shares redeemed against the second vault's money.
+    let alice = env.alice.key.insecure_clone();
+    let mut ix = env.withdraw_ix(&env.alice, 1_000);
+    for meta in ix.accounts.iter_mut().filter(|a| a.pubkey == first_usdc) {
+        meta.pubkey = second_usdc;
+    }
+    assert_eq!(custom_err(env.send(&[ix], &[&alice]).await.unwrap_err()), seeds);
+
+    // Bob redeeming Alice's depositor account.
+    let bob = env.bob.key.insecure_clone();
+    let (alices, bobs) = (env.depositor(&alice.pubkey()), env.depositor(&bob.pubkey()));
+    let mut ix = env.withdraw_ix(&env.bob, 1_000);
+    for meta in ix.accounts.iter_mut().filter(|a| a.pubkey == bobs) {
+        meta.pubkey = alices;
+    }
+    assert_eq!(custom_err(env.send(&[ix], &[&bob]).await.unwrap_err()), seeds);
 }

@@ -96,6 +96,7 @@ jobs:
       # The zk program is excluded from the mainnet build: its verifying keys are dev keys (CIR-1), so
       # it only builds with the devnet feature. Its IDL is generated with that feature (the instruction
       # list does not depend on it).
+      # The vault program is devnet only too: it is built by the devnet step below, never for mainnet.
       # CR-02: programs are built as SBPFv3. Anchor 0.31.1 emits SBPFv0 by default and its IDL step rejects --arch,
       # so the programs build with --no-idl and --arch v3, and the IDLs are generated separately.
       - name: anchor build (mainnet, SBPFv3)
@@ -105,7 +106,8 @@ jobs:
           { sbf_build -p ringside_launch && sbf_build -p ringside_perps \
             && anchor idl build -p ringside_launch -o target/idl/ringside_launch.json \
             && anchor idl build -p ringside_perps -o target/idl/ringside_perps.json \
-            && anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet; } 2>&1 | tee build-mainnet.log
+            && anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet \
+            && anchor idl build -p ringside_vaults -o target/idl/ringside_vaults.json -- --features devnet; } 2>&1 | tee build-mainnet.log
       - name: anchor build (devnet feature, programs only, SBPFv3)
         run: |
           set -o pipefail

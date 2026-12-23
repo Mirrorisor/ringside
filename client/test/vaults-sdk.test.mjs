@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { PublicKey } from "@solana/web3.js";
 import {
-  VAULTS_PROGRAM_ID, assetsFor, createVaultIx, decodeDepositor, decodeVault, depositIx, depositorAddress, discriminator, encodeVault, isTightenedBy,
+  VAULTS_PROGRAM_ID, acceptAuthorityIx, assetsFor, configAddress, decodeConfig, initializeConfigIx, pendingAuthorityAddress, proposeAuthorityIx, setPausedIx, createVaultIx, decodeDepositor, decodeVault, depositIx, depositorAddress, discriminator, encodeVault, isTightenedBy,
   lowerFeesIx, mandateProblem, newVaultMaster, pricePerShareQ64, sharesFor, stakeRuleHolds, tightenMandateIx, vaultAddress, vaultAuthority,
   vaultPositionSecret, vaultUsdc, withdrawIx,
 } from "../dist/vaults/sdk.js";
@@ -35,10 +36,12 @@ test("vaults sdk: instruction data is the anchor discriminator and borsh in the 
   assert.ok(new PublicKey(c.data.subarray(16, 48)).equals(M1));
   assert.ok(new PublicKey(c.data.subarray(16 + 64, 16 + 96)).equals(PublicKey.default), "unused market slots are the default key");
   assert.equal(c.data.readBigUInt64LE(c.data.length - 8), 100_000_000n);
-  assert.deepEqual(c.keys.map((k) => [k.isSigner, k.isWritable]), [[true, true], [false, true], [false, false], [false, false], [false, true], [false, true], [false, true], [false, false], [false, false]]);
+  assert.deepEqual(c.keys.map((k) => [k.isSigner, k.isWritable]), [[true, true], [false, true], [false, false], [false, false], [false, true], [false, true], [false, true], [false, false], [false, false], [false, false]]);
+  assert.ok(c.keys[9].pubkey.equals(configAddress()), "create_vault reads the config last");
   const d = depositIx({ wallet: WALLET, vault: vaultAddress(MANAGER, 7n), walletUsdc: USDC, amount: 5n });
   assert.equal(d.data.readBigUInt64LE(8), 5n);
   assert.ok(d.keys[3].pubkey.equals(depositorAddress(vaultAddress(MANAGER, 7n), WALLET)));
+  assert.ok(d.keys[7].pubkey.equals(configAddress()) && !d.keys[7].isWritable, "deposit reads the config last");
   const w = withdrawIx({ wallet: WALLET, vault: vaultAddress(MANAGER, 7n), walletUsdc: USDC, shares: 9n });
   assert.equal(w.keys[0].isWritable, false, "withdraw's wallet only signs");
   assert.equal(lowerFeesIx({ manager: MANAGER, vault: key(9), next: { mgmtFeeBpsPerYear: 50, perfFeeBps: 500 } }).data.length, 12);
@@ -108,4 +111,61 @@ test("vaults sdk: the master secret is a field element and position secrets use 
   assert.notEqual(newVaultMaster(), s);
   const acct = key(11);
   assert.equal(await vaultPositionSecret(s, acct), await positionSecret(s, acct));
+});
+
+test("vaults sdk: config instructions and account follow the program's accounts", () => {
+  const LOADER = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
+  assert.ok(configAddress().equals(PublicKey.findProgramAddressSync([Buffer.from("config")], VAULTS_PROGRAM_ID)[0]));
+  assert.ok(pendingAuthorityAddress().equals(PublicKey.findProgramAddressSync([Buffer.from("pending_authority")], VAULTS_PROGRAM_ID)[0]));
+  const flags = (ix) => ix.keys.map((k) => [k.isSigner, k.isWritable]);
+  const init = initializeConfigIx({ authority: MANAGER, usdcMint: MINT });
+  assert.deepEqual(flags(init), [[true, true], [false, true], [false, false], [false, false], [false, false]]);
+  assert.ok(init.keys[3].pubkey.equals(PublicKey.findProgramAddressSync([VAULTS_PROGRAM_ID.toBuffer()], LOADER)[0]), "the program's ProgramData");
+  assert.deepEqual(Buffer.from(init.data), createHash("sha256").update("global:initialize_config").digest().subarray(0, 8));
+  const pause = setPausedIx({ authority: MANAGER, paused: true });
+  assert.deepEqual(flags(pause), [[true, false], [false, true]]);
+  assert.deepEqual([pause.data.length, pause.data[8]], [9, 1]);
+  const propose = proposeAuthorityIx({ authority: MANAGER, newAuthority: WALLET, payer: USDC });
+  assert.deepEqual(flags(propose), [[true, false], [false, false], [false, true], [false, false], [true, true]]);
+  assert.ok(new PublicKey(propose.data.subarray(8)).equals(WALLET));
+  assert.deepEqual(flags(acceptAuthorityIx({ newAuthority: WALLET })), [[true, true], [false, true], [false, true]]);
+  const data = Buffer.concat([discriminator("account", "Config"), MANAGER.toBuffer(), MINT.toBuffer(), Buffer.from([1, 254, 1]), Buffer.alloc(64)]);
+  const c = decodeConfig(data);
+  assert.ok(c.authority.equals(MANAGER) && c.usdcMint.equals(MINT));
+  assert.deepEqual([c.paused, c.bump, c.version], [true, 254, 1]);
+  assert.throws(() => decodeConfig(data.subarray(1)), /not a Config/);
+});
+
+test("vaults sdk: every builder matches the committed IDL (discriminator, signer and writable flags)", () => {
+  const idl = JSON.parse(readFileSync(new URL("../../target/idl/ringside_vaults.json", import.meta.url), "utf8"));
+  assert.equal(idl.address, VAULTS_PROGRAM_ID.toBase58());
+  const vault = vaultAddress(MANAGER, 7n), m = mandate();
+  const built = {
+    initialize_config: initializeConfigIx({ authority: MANAGER, usdcMint: MINT }),
+    set_paused: setPausedIx({ authority: MANAGER, paused: false }),
+    propose_authority: proposeAuthorityIx({ authority: MANAGER, newAuthority: WALLET, payer: USDC }),
+    accept_authority: acceptAuthorityIx({ newAuthority: WALLET }),
+    create_vault: createVaultIx({ manager: MANAGER, vaultId: 7n, usdcMint: MINT, managerUsdc: USDC, mandate: m, fees, stake: 100_000_000n }),
+    deposit: depositIx({ wallet: WALLET, vault, walletUsdc: USDC, amount: 1n }),
+    withdraw: withdrawIx({ wallet: WALLET, vault, walletUsdc: USDC, shares: 1n }),
+    tighten_mandate: tightenMandateIx({ manager: MANAGER, vault, next: m }),
+    lower_fees: lowerFeesIx({ manager: MANAGER, vault, next: fees }),
+  };
+  assert.deepEqual(Object.keys(built).sort(), idl.instructions.map((i) => i.name).sort(), "a builder for every instruction");
+  for (const i of idl.instructions) {
+    const ix = built[i.name];
+    assert.deepEqual([...ix.data.subarray(0, 8)], i.discriminator, i.name);
+    assert.deepEqual(ix.keys.map((k) => [k.isSigner, k.isWritable]), i.accounts.map((a) => [!!a.signer, !!a.writable]), i.name);
+  }
+});
+
+test("vaults are devnet only: no mainnet program entry and no mainnet build or deploy of it", () => {
+  const read = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), "utf8");
+  const toml = read("Anchor.toml");
+  const section = (n) => toml.split(`[programs.${n}]`)[1].split(/^\[/m)[0];
+  assert.ok(section("devnet").includes(`ringside_vaults = "${VAULTS_PROGRAM_ID.toBase58()}"`));
+  assert.ok(!section("mainnet").includes("ringside_vaults"));
+  const commands = read("scripts/mainnet.sh").split("\n").filter((l) => !l.trimStart().startsWith("#")).join("\n");
+  assert.ok(!commands.includes("ringside_vaults"), "scripts/mainnet.sh names it in a command");
+  assert.ok(!/^\s*anchor (build|deploy)(?!.* -p )/m.test(commands) && !/sbf_build(?! -p )/.test(commands), "scripts/mainnet.sh builds or deploys every program");
 });

@@ -59,13 +59,27 @@ phase 4 (`MandateCheck`) the circuit can prove the side directly and the cap bec
 
 All seeds are byte strings followed by keys or little-endian integers.
 
+### `Config` — `["config"]`
+
+One per program, created once by `initialize_config`, which only the program's upgrade authority may call.
+
+| Field | Type | Notes |
+|---|---|---|
+| `authority` | Pubkey | may pause; handed over in two steps (`propose_authority`, `accept_authority`) |
+| `usdc_mint` | Pubkey | the one mint every vault holds: a six-decimal SPL Token mint (mock USDC). No setter |
+| `paused` | bool | while set, no new vault and no deposit. Withdrawals are never paused |
+| `bump`, `version` | u8 | |
+| `_reserved` | [u8; 64] | zeroed, for later fields |
+
+Token-2022 mints and the Token-2022 program are refused by the account types.
+
 ### `Vault` — `["vault", manager, vault_id u64]`
 
 | Field | Type | Notes |
 |---|---|---|
 | `manager` | Pubkey | the manager's root key (passkey keyring in the client) |
 | `vault_id` | u64 | lets one manager run several vaults |
-| `usdc_mint` | Pubkey | fixed at creation |
+| `usdc_mint` | Pubkey | the config's mint |
 | `usdc` | Pubkey | the vault's USDC token account, owned by the vault authority |
 | `mandate` | `Mandate` | below; fixed at creation, tighten only |
 | `fees` | `FeeTerms` | below; lower only |
@@ -81,6 +95,8 @@ All seeds are byte strings followed by keys or little-endian integers.
 | `status` | u8 | 0 Active, 1 Settling (opens stopped, waiting to be flat), 2 WindingDown (budget used: no more opens, ever) |
 | `created_ts` | i64 | |
 | `bump`, `authority_bump`, `usdc_bump` | u8 | |
+| `version` | u8 | layout version, 1 |
+| `_reserved` | [u8; 128] | zeroed, for later fields |
 
 ### Vault authority — `["vault_auth", vault]`
 
@@ -131,7 +147,8 @@ Both can only go down (decision 5).
 | `hwm_per_share_q64` | u128 | own high-water mark for the performance fee |
 | `pending_deposit` | u64 | USDC queued for the next flat point (V PR5) |
 | `pending_withdraw_shares` | u64 | shares queued for the next flat point (V PR5) |
-| `bump` | u8 | |
+| `bump`, `version` | u8 | |
+| `_reserved` | [u8; 32] | zeroed, for later fields |
 
 ### `VaultPosition` — `["vpos", vault, zk_account]` (V PR3)
 
@@ -216,14 +233,15 @@ stays open meanwhile, and the guardian (V PR10) can settle.
 
 ## Events
 
-`VaultCreated`, `Deposited`, `Withdrawn`, `MandateTightened`, `FeesLowered`, `VaultOpened`, `VaultClosed`,
+`PausedSet`, `AuthorityProposed`, `AuthorityAccepted`, `VaultCreated`, `Deposited`, `Withdrawn`, `MandateTightened`, `FeesLowered`, `VaultOpened`, `VaultClosed`,
 `PositionSynced`, `EpochFlipped`, `WindDownStarted`, `FloorExit`. The indexer's mandate report (V PR8) is built
 from these and from `ZkAccount` state alone.
 
 ## Errors (first set)
 
 `BadMandate`, `BadFees`, `NotFlat`, `ZeroAmount`, `MathOverflow`, `Unauthorized`, `WrongMint`,
-`LoosensMandate`, `RaisesFee`, `StakeTooLow`, `ManagerStakeRule`, `WindingDown`, `InsufficientShares`.
+`LoosensMandate`, `RaisesFee`, `StakeTooLow`, `ManagerStakeRule`, `WindingDown`, `InsufficientShares`,
+`DustDeposit`, `NotEnabled`, `Paused`, `NotUpgradeAuthority`, `NotPendingAuthority`. Codes are append-only.
 
 ## PR order
 
@@ -252,7 +270,7 @@ Phases 2 to 5 (clients, keys, side check, research) are in the plan and are not 
 ## Client SDK (V PR6)
 
 `client/src/vaults/sdk.ts`: vault, authority, USDC and depositor addresses; instruction builders for `create_vault`, `deposit`,
-`withdraw`, `tighten_mandate` and `lower_fees` (anchor discriminator plus borsh, no IDL file needed); `Vault` and `Depositor`
+`withdraw`, `tighten_mandate`, `lower_fees` and the config instructions (anchor discriminator plus borsh, no IDL file needed); `Config`, `Vault` and `Depositor`
 readers; the program's mandate, fee, tightening, share and stake-rule checks for previews; and the vault master secret, with
 position secrets made by the same Poseidon formula as a trader's own (the commitment salt is fresh per open). Still to come, after the outside audit: the vault authority as
 a position owner in `ringside_zk_perps` (needs V PR1 and V PR3), and wrapping the master secret to trader keys and the guardian
@@ -264,5 +282,5 @@ a position owner in `ringside_zk_perps` (needs V PR1 and V PR3), and wrapping th
 is the innermost running program count, so another program can't forge one), a running per-vault ledger for the indexer, a mandate
 report with one plain line per rule, and the checks behind `verify-vault`. `node dist/vaults/verify-vault.js --rpc <url> --vault
 <address>` reads only public data and checks that the account is the vault program's, sits at the address its manager and id give,
-keeps its USDC in its own account controlled by the vault authority, and that the mandate, fees and 5% stake rule hold. Storing the
+holds the mint the config names, keeps its USDC in its own account controlled by the vault authority, and that the mandate, fees and 5% stake rule hold. Storing the
 ledger in the indexer's database and serving it to the vault page comes with V PR7.

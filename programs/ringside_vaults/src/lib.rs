@@ -26,9 +26,45 @@ compile_error!("vault-tests is for native tests: a deployed build without devnet
 pub mod ringside_vaults {
     use super::*;
 
+    /// Creates the config, once: the upgrade authority becomes the program's authority and names the mock USDC mint.
+    pub fn initialize_config(ctx: Context<InitializeConfig>) -> Result<()> {
+        let c = &mut ctx.accounts.config;
+        c.authority = ctx.accounts.authority.key();
+        c.usdc_mint = ctx.accounts.usdc_mint.key();
+        c.paused = false;
+        c.bump = ctx.bumps.config;
+        c.version = ACCOUNT_VERSION;
+        Ok(())
+    }
+
+    /// Stops or resumes new vaults and deposits. Withdrawals are never paused.
+    pub fn set_paused(ctx: Context<AdminOnly>, paused: bool) -> Result<()> {
+        ctx.accounts.config.paused = paused;
+        emit!(PausedSet { paused });
+        Ok(())
+    }
+
+    /// Authority handover, step 1: the current authority names its successor. Nothing changes until step 2.
+    pub fn propose_authority(ctx: Context<ProposeAuthority>, new_authority: Pubkey) -> Result<()> {
+        let p = &mut ctx.accounts.pending;
+        p.new_authority = new_authority;
+        p.bump = ctx.bumps.pending;
+        emit!(AuthorityProposed { new_authority });
+        Ok(())
+    }
+
+    /// Step 2: the successor signs to accept, so a typo can't hand the program to a key nobody holds.
+    pub fn accept_authority(ctx: Context<AcceptAuthority>) -> Result<()> {
+        require_keys_eq!(ctx.accounts.pending.new_authority, ctx.accounts.new_authority.key(), VaultError::NotPendingAuthority);
+        ctx.accounts.config.authority = ctx.accounts.new_authority.key();
+        emit!(AuthorityAccepted { authority: ctx.accounts.new_authority.key() });
+        Ok(())
+    }
+
     /// Creates a vault with its mandate and fee terms, and takes the manager's stake as the first deposit.
     pub fn create_vault(ctx: Context<CreateVault>, vault_id: u64, mandate: Mandate, fees: FeeTerms, stake: u64) -> Result<()> {
         require!(VAULTS_ENABLED, VaultError::NotEnabled);
+        require!(!ctx.accounts.config.paused, VaultError::Paused);
         require!(mandate.validate(), VaultError::BadMandate);
         require!(fees.validate(), VaultError::BadFees);
         require!(stake >= MIN_MANAGER_STAKE, VaultError::StakeTooLow);
@@ -82,6 +118,7 @@ pub mod ringside_vaults {
     /// the vault winds down, and when it would leave the manager under 5% of shares.
     pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
         require!(amount > 0, VaultError::ZeroAmount);
+        require!(!ctx.accounts.config.paused, VaultError::Paused);
         let v = &mut ctx.accounts.vault;
         require!(v.status == VaultStatus::Active, VaultError::WindingDown);
         require!(v.is_flat(), VaultError::NotFlat);
@@ -191,6 +228,55 @@ fn mark_high_water(v: &mut Vault, assets: u64) {
 }
 
 #[derive(Accounts)]
+pub struct InitializeConfig<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(init, payer = authority, space = 8 + Config::INIT_SPACE, seeds = [CONFIG_SEED], bump)]
+    pub config: Account<'info, Config>,
+    /// Every vault's money. Six decimals, as the micro-USDC constants assume; Token-2022 mints fail the account type.
+    #[account(constraint = usdc_mint.decimals == USDC_DECIMALS @ VaultError::WrongMint)]
+    pub usdc_mint: Account<'info, Mint>,
+    /// This program's ProgramData account, which names the upgrade authority. Only that authority may initialize:
+    /// whoever calls first names the mint and becomes the authority.
+    #[account(
+        seeds = [crate::ID.as_ref()], bump, seeds::program = anchor_lang::solana_program::bpf_loader_upgradeable::ID,
+        constraint = program_data.upgrade_authority_address == Some(authority.key()) @ VaultError::NotUpgradeAuthority
+    )]
+    pub program_data: Account<'info, ProgramData>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct AdminOnly<'info> {
+    pub authority: Signer<'info>,
+    #[account(mut, seeds = [CONFIG_SEED], bump = config.bump, has_one = authority @ VaultError::Unauthorized)]
+    pub config: Account<'info, Config>,
+}
+
+#[derive(Accounts)]
+pub struct ProposeAuthority<'info> {
+    pub authority: Signer<'info>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump, has_one = authority @ VaultError::Unauthorized)]
+    pub config: Account<'info, Config>,
+    #[account(init_if_needed, payer = payer, space = 8 + PendingAuthority::INIT_SPACE, seeds = [PENDING_AUTHORITY_SEED], bump)]
+    pub pending: Account<'info, PendingAuthority>,
+    pub system_program: Program<'info, System>,
+    /// Pays rent for `pending`; grants no power. Separate so an authority that can sign but can't pay can hand on.
+    #[account(mut)]
+    pub payer: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct AcceptAuthority<'info> {
+    #[account(mut)]
+    pub new_authority: Signer<'info>,
+    #[account(mut, seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Account<'info, Config>,
+    #[account(mut, seeds = [PENDING_AUTHORITY_SEED], bump = pending.bump, close = new_authority)]
+    pub pending: Account<'info, PendingAuthority>,
+}
+
+#[derive(Accounts)]
 #[instruction(vault_id: u64)]
 pub struct CreateVault<'info> {
     #[account(mut)]
@@ -203,6 +289,7 @@ pub struct CreateVault<'info> {
     /// CHECK: data-less program address; it owns the vault's USDC and (V PR3) its private positions.
     #[account(seeds = [VAULT_AUTH_SEED, vault.key().as_ref()], bump)]
     pub vault_authority: UncheckedAccount<'info>,
+    #[account(address = config.usdc_mint @ VaultError::WrongMint)]
     pub usdc_mint: Account<'info, Mint>,
     #[account(
         init, payer = manager, seeds = [VAULT_USDC_SEED, vault.key().as_ref()], bump,
@@ -218,6 +305,8 @@ pub struct CreateVault<'info> {
     pub manager_usdc: Account<'info, TokenAccount>,
     pub token_program: Program<'info, Token>,
     pub system_program: Program<'info, System>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
 }
 
 #[derive(Accounts)]
@@ -237,6 +326,8 @@ pub struct Deposit<'info> {
     pub wallet_usdc: Account<'info, TokenAccount>,
     pub token_program: Program<'info, Token>,
     pub system_program: Program<'info, System>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
 }
 
 #[derive(Accounts)]
@@ -267,6 +358,21 @@ pub struct ManagerOnly<'info> {
         has_one = manager @ VaultError::Unauthorized
     )]
     pub vault: Box<Account<'info, Vault>>,
+}
+
+#[event]
+pub struct PausedSet {
+    pub paused: bool,
+}
+
+#[event]
+pub struct AuthorityProposed {
+    pub new_authority: Pubkey,
+}
+
+#[event]
+pub struct AuthorityAccepted {
+    pub authority: Pubkey,
 }
 
 #[event]

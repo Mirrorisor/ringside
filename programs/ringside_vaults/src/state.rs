@@ -2,6 +2,8 @@
 
 use anchor_lang::prelude::*;
 
+pub const CONFIG_SEED: &[u8] = b"config";
+pub const PENDING_AUTHORITY_SEED: &[u8] = b"pending_authority";
 pub const VAULT_SEED: &[u8] = b"vault";
 pub const VAULT_AUTH_SEED: &[u8] = b"vault_auth";
 pub const VAULT_USDC_SEED: &[u8] = b"vault_usdc";
@@ -15,6 +17,8 @@ pub const VIRTUAL_ASSETS: u128 = 1;
 pub const BPS: u64 = 10_000;
 /// Written to every account at creation.
 pub const ACCOUNT_VERSION: u8 = 1;
+/// The mint's decimals: every amount here is micro-USDC.
+pub const USDC_DECIMALS: u8 = 6;
 pub const MAX_MARKETS: usize = 8;
 /// The pilot has three tiers (100, 1,000 and 10,000 USDC).
 pub const MAX_TIER_INDEX: u8 = 2;
@@ -154,6 +158,29 @@ pub enum VaultStatus {
     WindingDown,
 }
 
+/// The program's one config, created by the upgrade authority: who may pause, and the mock USDC every vault holds.
+#[account]
+#[derive(InitSpace)]
+pub struct Config {
+    pub authority: Pubkey,
+    pub usdc_mint: Pubkey,
+    /// While set, no new vault and no deposit; withdrawals keep working.
+    pub paused: bool,
+    pub bump: u8,
+    /// Layout version (`ACCOUNT_VERSION`).
+    pub version: u8,
+    /// Zeroed; room for later fields without a resize.
+    pub _reserved: [u8; 64],
+}
+
+/// A proposed authority handover, waiting for the successor to accept.
+#[account]
+#[derive(InitSpace)]
+pub struct PendingAuthority {
+    pub new_authority: Pubkey,
+    pub bump: u8,
+}
+
 #[account]
 #[derive(InitSpace)]
 pub struct Vault {
@@ -244,6 +271,12 @@ pub enum VaultError {
     DustDeposit,
     #[msg("vaults can only be created on devnet builds")]
     NotEnabled,
+    #[msg("the program is paused")]
+    Paused,
+    #[msg("only the program's upgrade authority may initialize it")]
+    NotUpgradeAuthority,
+    #[msg("not the proposed authority")]
+    NotPendingAuthority,
 }
 
 /// Shares minted for `amount` micro-USDC when the vault holds `assets` and `total_shares` (rounds down: the

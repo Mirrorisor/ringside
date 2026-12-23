@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
 import { AccountLayout, TOKEN_PROGRAM_ID } from "@solana/spl-token";
-import { VAULTS_PROGRAM_ID, encodeVault, vaultAddress, vaultAuthority, vaultUsdc } from "../dist/vaults/sdk.js";
+import { VAULTS_PROGRAM_ID, discriminator, encodeVault, vaultAddress, vaultAuthority, vaultUsdc } from "../dist/vaults/sdk.js";
 import { VaultLedger, decodeVaultEvent, mandateReport, parseVaultLogs, verifyVault } from "../dist/vaults/report.js";
 
 const key = (n) => new PublicKey(Uint8Array.from({ length: 32 }, (_, i) => (i * 13 + n) & 0xff));
@@ -13,6 +13,7 @@ const disc = (n) => createHash("sha256").update(`event:${n}`).digest().subarray(
 const u64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(n); return b; };
 const ev = (name, ...parts) => Buffer.concat([disc(name), ...parts]).toString("base64");
 const PID = VAULTS_PROGRAM_ID.toBase58();
+const configData = (mint) => Buffer.concat([discriminator("account", "Config"), key(20).toBuffer(), mint.toBuffer(), Buffer.from([0, 255, 1]), Buffer.alloc(64)]);
 const mandate = { markets: [M1], maxTierIndex: 1, maxPositions: 4, maxPositionsPerMarket: 2, maxLevBps: 30_000, maxNotional: 5_000_000_000n, allowedSides: 1,
   maxDrawdownBps: 2_000, dailyLossBps: 0, maxDailyReopens: 65535, maxHoldSecs: 7n * 86_400n, minHoldSecs: 0n, maxMarketShareBps: 1_000, epochSecs: 7n * 86_400n };
 const vault = (over = {}) => ({
@@ -70,7 +71,8 @@ test("mandate report: one plain line per rule", () => {
 });
 
 test("verify-vault: passes a sound vault and names each problem otherwise", () => {
-  const good = { vault: VAULT, vaultInfo: { owner: VAULTS_PROGRAM_ID, data: encodeVault(vault()) }, usdcInfo: { owner: TOKEN_PROGRAM_ID, data: tokenAccount(MINT, vaultAuthority(VAULT), 200_000_000n) } };
+  const good = { vault: VAULT, vaultInfo: { owner: VAULTS_PROGRAM_ID, data: encodeVault(vault()) }, usdcInfo: { owner: TOKEN_PROGRAM_ID, data: tokenAccount(MINT, vaultAuthority(VAULT), 200_000_000n) },
+    configInfo: { owner: VAULTS_PROGRAM_ID, data: configData(MINT) } };
   const r = verifyVault(good);
   assert.deepEqual(r.problems, []);
   assert.equal(r.assets, 200_000_000n);
@@ -82,4 +84,30 @@ test("verify-vault: passes a sound vault and names each problem otherwise", () =
   assert.ok(verifyVault({ ...good, usdcInfo: { owner: TOKEN_PROGRAM_ID, data: tokenAccount(MINT, WALLET, 1n) } }).problems.includes("the vault's USDC account is not controlled by the vault authority"));
   assert.ok(verifyVault({ ...good, usdcInfo: { owner: TOKEN_PROGRAM_ID, data: tokenAccount(key(9), vaultAuthority(VAULT), 1n) } }).problems.includes("the vault's USDC account holds another mint"));
   assert.ok(verifyVault({ ...good, vaultInfo: { owner: VAULTS_PROGRAM_ID, data: encodeVault(vault({ mandate: { ...mandate, maxDrawdownBps: 9_000 } })) } }).problems.includes("mandate: drawdown out of range"));
+});
+
+test("vault events: a failed transaction has none, since nothing it logged took effect", () => {
+  const dep = ev("Deposited", VAULT.toBuffer(), WALLET.toBuffer(), u64(5_000_000n), u64(5_000_000_000n));
+  const other = key(40).toBase58();
+  const logs = [
+    `Program ${PID} invoke [1]`, `Program data: ${dep}`, `Program ${PID} success`,
+    `Program ${other} invoke [1]`, `Program ${other} failed: custom program error: 0x1`,
+  ];
+  assert.deepEqual(parseVaultLogs(logs), []);
+});
+
+test("verify-vault: the vault must hold the mint the program's config names", () => {
+  const good = { vault: VAULT, vaultInfo: { owner: VAULTS_PROGRAM_ID, data: encodeVault(vault()) }, usdcInfo: { owner: TOKEN_PROGRAM_ID, data: tokenAccount(MINT, vaultAuthority(VAULT), 1_000n) },
+    configInfo: { owner: VAULTS_PROGRAM_ID, data: configData(MINT) } };
+  assert.deepEqual(verifyVault(good).problems, []);
+  assert.ok(verifyVault({ ...good, configInfo: { owner: VAULTS_PROGRAM_ID, data: configData(key(9)) } }).problems.includes("the vault's mint is not the program's USDC mint"));
+  assert.ok(verifyVault({ ...good, configInfo: null }).problems.includes("the program's config is missing or unreadable"));
+  assert.ok(verifyVault({ ...good, configInfo: { ...good.configInfo, owner: key(30) } }).problems.includes("the program's config is missing or unreadable"));
+});
+
+test("mandate report: says what this version of the program does not do yet", () => {
+  const r = mandateReport(vault(), 200_000_000n);
+  assert.ok(r.includes("Trading period 7 days. Deposits and withdrawals happen at once while no position is open."));
+  assert.ok(!r.some((l) => /queue/.test(l)), "there is no queue yet");
+  assert.equal(r.at(-1), "Not live yet: the program opens no positions, applies none of the trading limits above and charges no fees.");
 });

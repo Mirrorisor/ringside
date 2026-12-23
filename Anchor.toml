@@ -15,6 +15,8 @@ ringside_vaults = "FwsZUsZt6vTCPVwj8bYFCkfEpYjTP5mWjAq86GAi5A3J"
 ringside_launch = "AfZWCTaDQEC9CVTwXkH7pFtDXs4RtLWCK5godexWQDVH"
 ringside_perps = "DsZ69w3q25nRmAzJCRBMLbwZWN6NyVbYipTWsCAUsg1F"
 ringside_zk_perps = "ELWP3hF8aae8fkdDrA8bzG22U6bK27WoAfYa2orEV2pF"
+# Placeholder id (no deployment yet). Vaults are devnet only, so there is no mainnet entry.
+ringside_vaults = "FwsZUsZt6vTCPVwj8bYFCkfEpYjTP5mWjAq86GAi5A3J"
 
 [programs.mainnet]
 ringside_launch = "93SNU1SHESDHoMkHqyd24wy7NMnRSxJvvpvHWj3UEf7w"

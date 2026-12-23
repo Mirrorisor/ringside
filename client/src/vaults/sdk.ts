@@ -57,12 +57,16 @@ export interface VaultAccount {
   totalShares: bigint; managerShares: bigint; openPositions: number; hwmPerShareQ64: bigint; day: bigint; dayStartFloor: bigint;
   dayReopens: number; epoch: number; epochStartTs: bigint; status: VaultStatus; createdTs: bigint; bump: number; authorityBump: number; usdcBump: number; version: number;
 }
+export interface ConfigAccount { authority: PublicKey; usdcMint: PublicKey; paused: boolean; bump: number; version: number }
 export interface DepositorAccount {
   vault: PublicKey; wallet: PublicKey; shares: bigint; hwmPerShareQ64: bigint; pendingDeposit: bigint; pendingWithdrawShares: bigint; bump: number; version: number;
 }
 
 // ---------- Addresses ----------
 
+const LOADER = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
+export const configAddress = (programId = VAULTS_PROGRAM_ID) => PublicKey.findProgramAddressSync([enc.encode("config")], programId)[0];
+export const pendingAuthorityAddress = (programId = VAULTS_PROGRAM_ID) => PublicKey.findProgramAddressSync([enc.encode("pending_authority")], programId)[0];
 export const vaultAddress = (manager: PublicKey, vaultId: bigint, programId = VAULTS_PROGRAM_ID) =>
   PublicKey.findProgramAddressSync([enc.encode("vault"), manager.toBytes(), u64le(vaultId)], programId)[0];
 export const vaultAuthority = (vault: PublicKey, programId = VAULTS_PROGRAM_ID) =>
@@ -174,7 +178,7 @@ export function createVaultIx(p: { manager: PublicKey; vaultId: bigint; usdcMint
   w.u64(p.stake);
   return ix("create_vault", [
     m(p.manager, true, true), m(vault, false, true), m(vaultAuthority(vault, pid)), m(p.usdcMint), m(vaultUsdc(vault, pid), false, true),
-    m(depositorAddress(vault, p.manager, pid), false, true), m(p.managerUsdc, false, true), m(TOKEN_PROGRAM_ID), m(SystemProgram.programId),
+    m(depositorAddress(vault, p.manager, pid), false, true), m(p.managerUsdc, false, true), m(TOKEN_PROGRAM_ID), m(SystemProgram.programId), m(configAddress(pid)),
   ], w.bytes(), pid);
 }
 
@@ -183,7 +187,7 @@ export function depositIx(p: { wallet: PublicKey; vault: PublicKey; walletUsdc: 
   const pid = p.programId ?? VAULTS_PROGRAM_ID;
   return ix("deposit", [
     m(p.wallet, true, true), m(p.vault, false, true), m(vaultUsdc(p.vault, pid), false, true), m(depositorAddress(p.vault, p.wallet, pid), false, true),
-    m(p.walletUsdc, false, true), m(TOKEN_PROGRAM_ID), m(SystemProgram.programId),
+    m(p.walletUsdc, false, true), m(TOKEN_PROGRAM_ID), m(SystemProgram.programId), m(configAddress(pid)),
   ], new W().u64(p.amount).bytes(), pid);
 }
 
@@ -212,6 +216,33 @@ export function lowerFeesIx(p: { manager: PublicKey; vault: PublicKey; next: Fee
   return ix("lower_fees", [m(p.manager, true), m(p.vault, false, true)], w.bytes(), p.programId ?? VAULTS_PROGRAM_ID);
 }
 
+// ---------- Config: the upgrade authority creates it; its authority pauses and hands over in two steps ----------
+
+export function initializeConfigIx(p: { authority: PublicKey; usdcMint: PublicKey; programId?: PublicKey }) {
+  const pid = p.programId ?? VAULTS_PROGRAM_ID;
+  const programData = PublicKey.findProgramAddressSync([pid.toBytes()], LOADER)[0];
+  return ix("initialize_config", [
+    m(p.authority, true, true), m(configAddress(pid), false, true), m(p.usdcMint), m(programData), m(SystemProgram.programId),
+  ], new Uint8Array(), pid);
+}
+
+export function setPausedIx(p: { authority: PublicKey; paused: boolean; programId?: PublicKey }) {
+  const pid = p.programId ?? VAULTS_PROGRAM_ID;
+  return ix("set_paused", [m(p.authority, true), m(configAddress(pid), false, true)], new W().u8(p.paused ? 1 : 0).bytes(), pid);
+}
+
+export function proposeAuthorityIx(p: { authority: PublicKey; newAuthority: PublicKey; payer: PublicKey; programId?: PublicKey }) {
+  const pid = p.programId ?? VAULTS_PROGRAM_ID;
+  return ix("propose_authority", [
+    m(p.authority, true), m(configAddress(pid)), m(pendingAuthorityAddress(pid), false, true), m(SystemProgram.programId), m(p.payer, true, true),
+  ], new W().key(p.newAuthority).bytes(), pid);
+}
+
+export function acceptAuthorityIx(p: { newAuthority: PublicKey; programId?: PublicKey }) {
+  const pid = p.programId ?? VAULTS_PROGRAM_ID;
+  return ix("accept_authority", [m(p.newAuthority, true, true), m(configAddress(pid), false, true), m(pendingAuthorityAddress(pid), false, true)], new Uint8Array(), pid);
+}
+
 // ---------- Accounts ----------
 
 const STATUS: VaultStatus[] = ["Active", "Settling", "WindingDown"];
@@ -233,6 +264,12 @@ export function decodeVault(data: Uint8Array): VaultAccount {
     manager, vaultId, usdcMint, usdc, mandate, fees, totalShares, managerShares, openPositions, hwmPerShareQ64, day, dayStartFloor, dayReopens,
     epoch, epochStartTs, status, createdTs, bump: r.u8(), authorityBump: r.u8(), usdcBump: r.u8(), version: r.u8(),
   };
+}
+
+export function decodeConfig(data: Uint8Array): ConfigAccount {
+  checkDisc(data, "Config");
+  const r = new R(data.subarray(8));
+  return { authority: r.key(), usdcMint: r.key(), paused: r.u8() !== 0, bump: r.u8(), version: r.u8() };
 }
 
 export function decodeDepositor(data: Uint8Array): DepositorAccount {

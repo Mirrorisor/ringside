@@ -7,7 +7,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { PublicKey } from "@solana/web3.js";
 import { AccountLayout, TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import {
-  VAULTS_PROGRAM_ID, assetsFor, decodeVault, feesProblem, mandateProblem, pricePerShareQ64, stakeRuleHolds, vaultAddress, vaultAuthority, vaultUsdc,
+  VAULTS_PROGRAM_ID, assetsFor, decodeConfig, decodeVault, feesProblem, mandateProblem, pricePerShareQ64, stakeRuleHolds, vaultAddress, vaultAuthority, vaultUsdc,
   type VaultAccount,
 } from "./sdk.js";
 
@@ -39,9 +39,11 @@ export function decodeVaultEvent(b64: string): VaultEvent | undefined {
 
 /**
  * The vault program's events in one transaction's logs. Only "Program data:" lines emitted while the vault
- * program is the innermost running program count, so another program cannot forge a vault event.
+ * program is the innermost running program count, so another program cannot forge a vault event. A failed
+ * transaction gives none: its logs stay, but nothing it did took effect.
  */
 export function parseVaultLogs(logs: readonly string[], programId: PublicKey = VAULTS_PROGRAM_ID): VaultEvent[] {
+  if (logs.some((l) => /^Program \w+ failed/.test(l))) return [];
   const pid = programId.toBase58();
   const stack: string[] = [];
   const out: VaultEvent[] = [];
@@ -110,8 +112,10 @@ export function mandateReport(v: VaultAccount, assets: bigint): string[] {
     m.maxDailyReopens === 0xffff ? "No limit on reopening after a close." : `At most ${m.maxDailyReopens} reopen${m.maxDailyReopens === 1 ? "" : "s"} a day after a close.`,
     m.maxHoldSecs ? `Positions close after ${days(m.maxHoldSecs)} at most.` : "No maximum holding time.",
     m.minHoldSecs ? `Positions are held at least ${days(m.minHoldSecs)}.` : "No minimum holding time.",
-    `Trading period ${days(m.epochSecs)}; deposits and withdrawals queue for the next flat point.`,
+    `Trading period ${days(m.epochSecs)}. Deposits and withdrawals happen at once while no position is open.`,
     `Fees: ${pct(v.fees.mgmtFeeBpsPerYear)} a year management, ${pct(v.fees.perfFeeBps)} of gains above each depositor's high-water mark. Fees can only go down and the mandate can only tighten.`,
+    // Remove with V PR3 to PR5, which add positions, the mandate checks and the fees.
+    "Not live yet: the program opens no positions, applies none of the trading limits above and charges no fees.",
   ];
   return lines;
 }
@@ -120,12 +124,14 @@ export interface VerifyInput {
   vault: PublicKey;
   vaultInfo: { owner: PublicKey; data: Uint8Array } | null;
   usdcInfo: { owner: PublicKey; data: Uint8Array } | null;
+  /** The program's config account (`configAddress`), which names the one mint vaults hold. */
+  configInfo: { owner: PublicKey; data: Uint8Array } | null;
   programId?: PublicKey;
   tokenProgram?: PublicKey;
 }
 export interface VerifyResult { ok: boolean; problems: string[]; vault?: VaultAccount; assets?: bigint; pricePerShareQ64?: bigint; report?: string[] }
 
-/** The checks behind verify-vault: the account is the program's, at its own address, with its own USDC account, and every rule holds. */
+/** The checks behind verify-vault: the account is the program's, at its own address, with its own account of the program's mint, and every rule holds. */
 export function verifyVault(i: VerifyInput): VerifyResult {
   const pid = i.programId ?? VAULTS_PROGRAM_ID;
   const tokenProgram = i.tokenProgram ?? TOKEN_PROGRAM_ID;
@@ -140,6 +146,12 @@ export function verifyVault(i: VerifyInput): VerifyResult {
   if (mp) problems.push(`mandate: ${mp}`);
   const fp = feesProblem(v.fees);
   if (fp) problems.push(`fees: ${fp}`);
+  let mint: PublicKey | undefined;
+  if (i.configInfo?.owner.equals(pid)) {
+    try { mint = decodeConfig(i.configInfo.data).usdcMint; } catch { /* reported below */ }
+  }
+  if (!mint) problems.push("the program's config is missing or unreadable");
+  else if (!mint.equals(v.usdcMint)) problems.push("the vault's mint is not the program's USDC mint");
   if (!stakeRuleHolds(v.totalShares, v.managerShares)) problems.push("manager holds less than 5% of shares");
   let assets: bigint | undefined;
   if (!i.usdcInfo) problems.push("the vault's USDC account is missing");
