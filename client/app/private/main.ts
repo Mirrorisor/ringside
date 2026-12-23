@@ -9,7 +9,7 @@ import { Connection, PublicKey, SendTransactionError, Transaction, TransactionMe
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import {
   signInMessageV2, viewKeyFingerprint, deriveKeys, newOpening, positionOpening, sealShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  findKeySet, legacySeed, openShareAny, payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
+  findKeySet, sessionKeySets, sessionOpeners, liveSessions, SESSION_LIVE_COPY, legacySeed, openShareAny, payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
@@ -138,8 +138,10 @@ let memoVersion: MemoKeyVersion = MEMO_KEY_V1;
 // wallet sign-in key, which still opens, refreshes and settles the positions opened before. `keyFor` is which set opened each account.
 let keySets: { keys: KeyMaterial; memo: MemoKey }[] = [];
 const keyFor = new Map<string, number>();
+// A position a session opened has keys of its own, derived from one of those sets and the session's address (sessionkeys.ts).
+const sessionKeysFor = new Map<string, KeyMaterial>();
 /** The keys of the set that opened this position (the current set for anything not scanned yet). */
-const keysOf = (account: string | PublicKey): KeyMaterial => keySets[keyFor.get(typeof account === "string" ? account : account.toBase58()) ?? 0]?.keys ?? signedIn();
+const keysOf = (account: string | PublicKey): KeyMaterial => sessionKeysFor.get(String(account)) ?? keySets[keyFor.get(typeof account === "string" ? account : account.toBase58()) ?? 0]?.keys ?? signedIn();
 // Migration only: the legacy seed of this wallet's sign-in, held in memory from a wallet sign-in until it is sealed into a keyring or the wallet disconnects.
 let legacy: Uint8Array | null = null;
 const dropLegacy = () => { legacy?.fill(0); legacy = null; };
@@ -309,6 +311,7 @@ async function scan(): Promise<ScanEntry[]> {
   const ids = new Map<string, number>(state.markets.map((m) => [marketKey(m.id).toBase58(), m.id] as const));
   const all = await (p.account as any).zkAccount.all([{ memcmp: { offset: 8 + 32, bytes: external!.owner.toBase58() } }]);
   const out: ScanEntry[] = [];
+  const openers = await sessionOpeners(chainSetup().connection, programId!, external!.owner);
   for (const { publicKey, account } of all as { publicKey: PublicKey; account: any }[]) {
     const mk = (account.market as PublicKey).toBase58();
     let marketId = ids.get(mk);
@@ -343,13 +346,19 @@ async function scan(): Promise<ScanEntry[]> {
     let preUpgrade = false;
     // The first key set whose memo key opens the memo and whose keys made the on-chain commitment; a memo that decrypts but
     // matches neither commitment is not a position these keys made.
-    const found = await findKeySet(keySets, publicKey, bytes, async (ks, memo) => {
-      const ck = `${keySets.findIndex((x) => x.keys === ks)}:${k}`;
+    const among = (sets: typeof keySets, tag: string) => findKeySet(sets, publicKey, bytes, async (ks, memo) => {
+      const ck = `${tag}${sets.findIndex((x) => x.keys === ks)}:${k}`;
       if (!openings.has(ck)) openings.set(ck, await classifyOpening(ks, publicKey, memo, bytes, Uint8Array.from(account.commitment)));
       const o = openings.get(ck)!;
       preUpgrade = o === "preUpgrade";
       return o !== "foreign";
     });
+    // For an account a session opened, the keys that session was given come first.
+    const session = openers.get(k);
+    const own = session ? sessionKeySets(keySets, session) : [];
+    const bySession = session ? await among(own, "s") : null;
+    const found = bySession ?? await among(keySets, "");
+    if (bySession) sessionKeysFor.set(k, own[bySession.index].keys); else sessionKeysFor.delete(k);
     if (found) keyFor.set(k, found.index); else keyFor.delete(k);
     out.push({ chain, memo: found?.plain ?? null, preUpgrade: !!found && preUpgrade, marketId, oldKey: (found?.index ?? 0) > 0 });
   }
@@ -636,7 +645,7 @@ async function doReclaim(account: string) {
     const { program: p } = chainSetup();
     const a = await (p.account as any).zkAccount.fetch(new PublicKey(account));
     await send(await closeAccountIx(p, { marketId, owner: external!.owner, accountId: big(a.accountId) }));
-    forgetOpening(account); keyFor.delete(account);
+    forgetOpening(account); keyFor.delete(account); sessionKeysFor.delete(account);
   });
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
@@ -881,7 +890,7 @@ async function signIn(old = false) {
     keysFor = { owner: external.owner.toBase58(), secrets: null };
     memoVersion = MEMO_KEY_V1;
     keySets = [{ keys, memo: { memoKey: keys.memoKey, keyVersion: MEMO_KEY_V1 } }];
-    keyFor.clear(); openings.clear();
+    keyFor.clear(); sessionKeysFor.clear(); openings.clear();
     // A wallet that already has positions can now move to a passkey: keep the seed (memory only) to seal beside the new key.
     if (passkeysOn && keyringPanel.mode === "choose" && !keyringPanel.canSetUp) { dropLegacy(); legacy = legacySeed(signature as Uint8Array); kdispatch({ type: "legacy-ready" }); }
     dispatch({ type: "keys-ready" });
@@ -958,11 +967,19 @@ async function setupLanded(r: SetupResult): Promise<boolean> {
   } catch { return false; }
 }
 
+/** Whether a trading session of this wallet can still open. */
+async function sessionIsLive(): Promise<boolean> {
+  const { connection } = chainSetup();
+  return (await liveSessions(connection, programId!, external!.owner, await connection.getSlot("confirmed"))).length > 0;
+}
+
 /** The wallet-changed-under-a-set-up cases, on the chain as read now. Null when the keyring may be written. */
 async function setupBlocker(draft: SetupDraft): Promise<string | null> {
   if (await readKeyring()) return "This wallet now has a passkey keyring, set up elsewhere. Nothing was saved: unlock that one.";
   // Positions opened with wallet sign-in since this set-up began: without the sign-in key sealed in, they would be stranded.
   if (!draft.legacy && (await accountsOf(external!.owner)).length > 0) return "This wallet now has positions opened with wallet sign-in. Nothing was saved: sign in with your wallet first, then move to a passkey.";
+  // A trading session made with wallet sign-in keys can open later: without the sign-in key sealed in, those would be stranded too.
+  if (!draft.legacy && await sessionIsLive()) return SESSION_LIVE_COPY;
   return null;
 }
 class SetupBlocked extends Error {}
@@ -971,7 +988,7 @@ class SetupBlocked extends Error {}
 async function abandonSetup(message: string) {
   if (setupDraft) wipeSetup(setupDraft);
   setupDraft = null; setupResult = null; pendingSetup = null;
-  if (keys) { keys = null; keysFor = null; keySets = []; keyFor.clear(); openings.clear(); }
+  if (keys) { keys = null; keysFor = null; keySets = []; keyFor.clear(); sessionKeysFor.clear(); openings.clear(); }
   keyringPanel = initialKeyringPanel;
   dispatch({ type: "connected", address: external!.account.address });
   dispatch({ type: "error", message });
@@ -1240,9 +1257,12 @@ async function manageDropOld() {
     await freshKeyring(same);
     // Decided from every account of this wallet as read now, not from the lists on screen.
     const mine = await (chainSetup().program.account as any).zkAccount.all([{ memcmp: { offset: 8 + 32, bytes: external!.owner.toBase58() } }]); // eslint-disable-line @typescript-eslint/no-explicit-any
+    // A live session may still open with keys derived from the previous key.
+    if (await sessionIsLive()) throw new Error(SESSION_LIVE_COPY);
+    const openers = await sessionOpeners(chainSetup().connection, programId!, external!.owner);
     if (!same()) return;
     const out = dropPrevious(kctx(), keyringData!, unlocked!, countOpenedByPrevious(keySets, mine.map(({ publicKey, account }: any) => // eslint-disable-line @typescript-eslint/no-explicit-any
-      ({ account: publicKey, status: Object.keys(account.status)[0], memo: Uint8Array.from(account.memo) }))));
+      ({ account: publicKey, status: Object.keys(account.status)[0], memo: Uint8Array.from(account.memo), session: openers.get(publicKey.toBase58()) }))));
     await sendChange(await setKeyringSecretsIx(chainSetup().program, { owner: external!.owner, expectedVersion: out.expectedVersion, secrets: out.secrets }),
       out.expectedVersion, (now) => sameBytes(now.secrets, out.secrets), MANAGE_COPY.unsure);
     if (!same()) return;
@@ -1271,7 +1291,7 @@ function adoptKeySets(sets: { keys: ZkKeys; memo: MemoKey }[], seed: Uint8Array 
   keySets = sets.map((x) => (seed && x.memo.keyVersion === MEMO_KEY_V1 ? { ...x, keys: Object.assign(x.keys, { legacyMasterSecret: legacyMasterFromSeed(seed) }) } : x));
   keys = keySets[0].keys;
   memoVersion = keySets[0].memo.keyVersion;
-  keyFor.clear(); openings.clear();
+  keyFor.clear(); sessionKeysFor.clear(); openings.clear();
   // The view key is now the new key's: publish it again.
   viewKeys.reset(); sdispatch({ type: "viewing", status: "unknown", error: null });
 }
@@ -1326,7 +1346,7 @@ function disconnect() {
   if (unlocked) lock(unlocked);
   if (setupDraft) wipeSetup(setupDraft);
   unlocked = null; setupDraft = null; setupResult = null; keyringData = null; memoVersion = MEMO_KEY_V1; keyringPanel = initialKeyringPanel;
-  dropLegacy(); keySets = []; keyFor.clear(); wipeNewCode(); manage = initialManage;
+  dropLegacy(); keySets = []; keyFor.clear(); sessionKeysFor.clear(); wipeNewCode(); manage = initialManage;
   session++; keysFor = null; pendingSetup = null;
   external = null; keys = null; program = null; connection = null; walletLabel = ""; viewKeys.reset();
   openings.clear(); refundChecks.clear(); fileCache.clear(); tried.clear();

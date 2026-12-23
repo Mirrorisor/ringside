@@ -29,6 +29,8 @@ import {
 import { createPasskey, getPasskeyPrf, iosWithPrfBug, type CredentialsLike } from "./passkey.js";
 import { sameBytes, newPasskeyUser, typeBack, randomTypeBackGroup, SetupError } from "./setup.js";
 import type { ZkKeys } from "./keys.js";
+import { sessionKeySets } from "./sessionkeys.js";
+import type { PublicKey } from "@solana/web3.js";
 import { walletKeyMessage, isSiwsDomain } from "./siws.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { MEMO_KEY_V1, MEMO_KEY_V2, openMemo, type MemoKey, type MemoPlain } from "./memo.js";
@@ -305,12 +307,16 @@ function unchangedSince(k: KeyringData, u: Unlocked): void {
 /**
  * How many of these accounts (the wallet's own, all of them, read from the chain) still need the previous key: the ones not
  * done whose memo opens with it. The page's lists are not enough to decide, since a scan leaves out markets it could not read
- * and sorts some positions away without opening their memos.
+ * and sorts some positions away without opening their memos. `session` is the opener of an account a session opened: its
+ * memo opens with the keys derived for that session, so those of the previous key count too.
  */
 export function countOpenedByPrevious(
-  keySets: { memo: MemoKey }[], accounts: { account: Parameters<typeof openMemo>[1]; status: string; memo: Uint8Array }[],
+  keySets: { keys: ZkKeys; memo: MemoKey }[],
+  accounts: { account: Parameters<typeof openMemo>[1]; status: string; memo: Uint8Array; session?: PublicKey | null }[],
 ): number {
-  return accounts.filter((a) => a.status !== "done" && keySets.slice(1).some((s) => openMemo(s.memo.memoKey, a.account, a.memo, s.memo.keyVersion))).length;
+  const previous = keySets.slice(1);
+  return accounts.filter((a) => a.status !== "done" && [...(a.session ? sessionKeySets(previous, a.session) : []), ...previous]
+    .some((s) => openMemo(s.memo.memoKey, a.account, a.memo, s.memo.keyVersion))).length;
 }
 
 /**
