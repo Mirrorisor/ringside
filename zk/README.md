@@ -344,6 +344,11 @@ a look-alike site can ask for the same signature. Moving the site to another hos
 the recovery code still do). The page marks it as weaker and offers to remove it once a passkey works, which makes the
 wallet passkey-only.
 
+Replacing the recovery code or removing a way in does not lock out anyone who already has the old one: every envelope
+wraps the same keyring key, and old envelopes stay in chain history. They can still read the wallet's positions,
+including ones opened later. The page has no flow that replaces the keys, so a user who thinks they leaked should close
+their open positions and set up new keys with a new wallet.
+
 ## v1 simplifications (to revisit in Plan 3)
 
 1. **Fills use the stored TWAP mark only** (the perps `band_anchor_q64`). The spec's "worst of mark and spot"

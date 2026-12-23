@@ -5,6 +5,7 @@
  * it, and (plan PR 9) adding a wallet signature as a way in, marked as the weaker one, with the offer to remove it again
  * so the wallet is passkey-only. No DOM, no network, no secrets: a new recovery code is passed to the view separately while it is shown.
  */
+import { KEYRING_COPY } from "./keyring.js";
 import { parseEnvelope, type EnvelopeKind } from "../keyring.js";
 import { lastUseKey } from "../waysin.js";
 
@@ -91,19 +92,19 @@ export const MANAGE_COPY = {
   replaced: "That passkey was already here; it has been updated.",
   newCode: "Make a new recovery code",
   newCodeTitle: "Your new recovery code",
-  newCodeBody: "Write it down or save it in your password manager. Once it is saved on chain, your old code stops working.",
+  newCodeBody: "Write it down or save it in your password manager. Once it is saved on chain, this page takes it instead of your old code. That does not lock out anyone who already has the old code: they can still read your positions.",
   newCodeSaved: "I've saved it",
   newCodeCheck: "Type the {group} group of four characters from your new code.",
   newCodeSave: "Sign and save",
-  codeReplaced: "New recovery code saved. The old one no longer works.",
+  codeReplaced: "New recovery code saved. This page no longer takes the old one, but anyone who already has it can still read your positions.",
   remove: "Remove",
-  removeAsk: "Remove this way in? Your wallet will ask you to sign.",
+  removeAsk: "Remove this way in? It does not lock out anyone who already has it. Your wallet will ask you to sign.",
   removeLastPasskey: "This is your last passkey. You'll need your recovery code to unlock until you add another.",
   removeConfirm: "Yes, remove it",
-  removed: "Removed.",
+  removed: "Removed from your keyring. Anyone who already had it can still read your positions.",
   cancel: "Cancel",
   dropOld: "Remove the old key",
-  dropOldBody: "No position uses the key from wallet sign-in any more. Removing it from your keyring means a wallet signature can no longer open your positions.",
+  dropOldBody: "No position uses the key from wallet sign-in any more, so you can take it out of your keyring. That does not lock out anyone who already has your sign-in signature: they can still read positions opened with it. Shares and theses sealed with the old key can no longer be opened or proven from this keyring.",
   droppedOld: "The old key is removed.",
   signing: "Waiting for your wallet…",
   addWallet: "Add a wallet signature",
@@ -113,5 +114,12 @@ export const MANAGE_COPY = {
   walletReplaced: "Wallet signature updated.",
   weak: "Weaker: a look-alike site could ask your wallet for this signature",
   passkeyOnly: "Make it passkey-only",
-  passkeyOnlyBody: "Your passkey and recovery code are enough. Removing the wallet signature means a look-alike site can't unlock your positions through your wallet.",
+  passkeyOnlyBody: "Your passkey and recovery code are enough. Removing the wallet signature stops this page taking it. It does not lock out a site that already got your signature: it can still read your positions.",
+  leaked: KEYRING_COPY.leaked,
+  notAdded: "Your other ways in are unchanged.",
+  orphanPasskey: "The new passkey was made on your device but not added to this wallet, so you can delete it in your passkey manager. Your other ways in are unchanged.",
+  unsure: "We can't tell yet whether this was saved: the network didn't confirm it. Check again in a minute.",
+  unsureCode: "We can't tell yet whether your new code was saved: the network didn't confirm it. Keep the new code and your old one. Try again in a minute.",
+  unsurePasskey: "We can't tell yet whether the new passkey was added: the network didn't confirm it. Keep it, and reload in a minute to check.",
+  codeNotSaved: "The new code was not saved. Your old code is still the one this page takes.",
 } as const;

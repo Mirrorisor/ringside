@@ -19,8 +19,8 @@
  * with `result.keys` and memo key version `MEMO_KEY_V2`.
  *
  * The passkey domain (RP ID) is Ringside's root domain, `RINGSIDE_PASSKEY_RP_ID` (ringsideperps.com; the app is on
- * app.ringsideperps.com), so a passkey keeps working on any Ringside subdomain. A build may name another domain for
- * a local test, or "off". `checkPasskeySite` refuses a missing value, "off", or one that does not cover the page's host.
+ * app.ringsideperps.com), so a passkey keeps working on any Ringside subdomain. A build switches passkeys on by naming
+ * that domain (or "localhost" for a local test); any other value leaves them off (page/keyring.ts `passkeyGate`).
  */
 import {
   newRoot, newKeyringKey, newKeyringSalt, keysFromPayload, migrationPayload, passkeyPrfInput, passkeyEnvelopeId, deriveKek, sealEnvelope,
@@ -55,6 +55,9 @@ export class SetupError extends Error {
  * Ringside's passkey domain (RP ID): the root domain, so app.ringsideperps.com and any other Ringside subdomain can use
  * the same passkeys. Every page served on this domain or a subdomain of it can ask a user's passkey for its PRF output,
  * so only Ringside's own code may be served there.
+ *
+ * NEVER CHANGE this value once anyone has enrolled a passkey: a passkey belongs to the RP ID it was made for, so every
+ * enrolled passkey would stop working.
  */
 export const RINGSIDE_PASSKEY_RP_ID = "ringsideperps.com";
 
@@ -152,6 +155,17 @@ export interface EnrollParams {
 export const shortAddress = (owner: KeyringContext["owner"]) => { const s = owner.toBase58(); return `${s.slice(0, 4)}…${s.slice(-4)}`; };
 
 /**
+ * The WebAuthn user of one new passkey. An authenticator keeps one discoverable passkey per (RP ID, user.id) and
+ * replaces it when the same id is used again, so every passkey gets its own random id, never the wallet address. The
+ * name tells a wallet's passkeys apart in the passkey manager: cluster, wallet, date and a few characters of the id.
+ */
+export function newPasskeyUser(ctx: KeyringContext, now: number = Date.now()): { userId: Uint8Array; userName: string } {
+  const userId = globalThis.crypto.getRandomValues(new Uint8Array(32));
+  const tag = Array.from(userId.slice(0, 3), (b) => b.toString(16).padStart(2, "0")).join("");
+  return { userId, userName: `${ctx.cluster} ${shortAddress(ctx.owner)} ${new Date(now).toISOString().slice(0, 10)} #${tag}` };
+}
+
+/**
  * Makes the wallet's passkey and runs the unlock test: a second get() for that passkey only must give the same
  * PRF output. Throws a PasskeyError (passkey.ts) or a SetupError. The user sees two or three passkey prompts.
  */
@@ -159,7 +173,7 @@ export async function enrollPasskey(d: SetupDraft, p: EnrollParams): Promise<voi
   if (p.userAgent && iosWithPrfBug(p.userAgent)) throw new SetupError("old-ios");
   const prfInput = setupPrfInput(d);
   const made = await createPasskey({
-    rpId: p.rpId, rpName: p.rpName ?? "Ringside", userId: d.ctx.owner.toBytes(), userName: shortAddress(d.ctx.owner),
+    rpId: p.rpId, rpName: p.rpName ?? "Ringside", ...newPasskeyUser(d.ctx),
     prfInput, credentials: p.credentials,
   });
   const again = await getPasskeyPrf({ rpId: p.rpId, prfInput, allow: [made.rawId], credentials: p.credentials });
