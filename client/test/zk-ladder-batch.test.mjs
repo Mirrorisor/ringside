@@ -2,13 +2,19 @@
 // resume from saved proofs. The position setup is that of zk-ladder-builder.test.mjs.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { commitment } from "../dist/zk/commit.js";
 import { sealMemo } from "../dist/zk/memo.js";
 import { positionOpening } from "../dist/zk/opening.js";
 import { deriveKeys } from "../dist/zk/keys.js";
-import { buildLadder } from "../dist/zk/ladder-builder.js";
+import { buildLadder, signedUpload } from "../dist/zk/ladder-builder.js";
+import { checkUpload } from "../dist/zk/watchtower-api.js";
+import { MemoryLadderStore } from "../dist/zk/watchtower-store.js";
+import { refreshVerifier } from "../dist/zk/watchtower-verify.js";
+import { createPageProver } from "../dist/zk/page/proving.js";
+import { prove, terminateProver } from "../dist/zk/prove.js";
 import { buildLadderBatch, REFRESH_PUBLIC } from "../dist/zk/ladder-batch.js";
 
 const fx = JSON.parse(readFileSync(new URL("../../tests/fixtures/zk/refresh_ok.json", import.meta.url)));
@@ -163,4 +169,26 @@ test("saved proofs are looked up by exactly the refresh circuit's public inputs"
   const src = readFileSync(new URL("../../zk/circuits/refresh.circom", import.meta.url), "utf8");
   const list = /component main \{public \[([^\]]*)\]/.exec(src)[1].split(",").map((x) => x.trim());
   assert.deepEqual([...REFRESH_PUBLIC], list);
+});
+
+const build = new URL("../../zk/build/", import.meta.url);
+const noKeys = !existsSync(new URL("refresh_final.zkey", build)) && "zk/build (DEV proving keys) not present";
+
+test("a resumed batch of real proofs passes the watchtower's upload checks", { skip: noKeys }, async () => {
+  const real = { wasm: new Uint8Array(readFileSync(new URL("refresh_js/refresh.wasm", build))), zkey: new Uint8Array(readFileSync(new URL("refresh_final.zkey", build))) };
+  let made = 0;
+  const page = createPageProver({ spawn: null, files: async () => real, inThread: (c, w, f) => { made++; return prove(c, w, f); } });
+  const stop = new AbortController(), store = kv();
+  await assert.rejects(buildLadderBatch(pos(), async () => chain(), opts({ store, depth: 1, prover: page, signal: stop.signal, onProgress: (p) => { if (p.done === 2) stop.abort(); } })), (e) => e.code === "aborted");
+  const { ladder, resumed } = await buildLadderBatch(pos(), async () => chain(), opts({ store, depth: 1, prover: page }));
+  assert.equal(resumed, 2);
+  assert.equal(made, ladder.proofs[0].length);
+  const up = await signedUpload(ladder, async (m) => ed25519.sign(m, ownerKp.secretKey.subarray(0, 32)), NOW);
+  const r = await checkUpload(up.bytes, NOW, up.headers["x-ringside-signature"], {
+    config: { cluster: "devnet", programId: PROGRAM, watchtower: WT }, store: new MemoryLadderStore(), now: () => NOW,
+    verify: refreshVerifier(JSON.parse(readFileSync(new URL("../../zk/spec/vkeys/refresh_vkey.json", import.meta.url)))),
+    chain: { load: async () => ({ account: { ...chain().account, collateral: BigInt(I.C), entryQ64: BigInt(I.E), fundingSnapshot: 0n }, entry: { refresher: WT, commitment: COMMITMENT }, market: chain().market }) },
+  });
+  assert.equal(r.ok, true, r.error);
+  await terminateProver();
 });
