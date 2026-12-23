@@ -1035,7 +1035,13 @@ test("AG-L7: the RPC check says never only for an old payment with an expired bl
   };
   const now = 10_000_000_000;
   const outcome = rpcPaymentOutcome(rpc, { now: () => now });
-  const old = now - 6 * 60_000, entry = (over) => ({ signature: "S", err: null, memo: `[43] ${nonce}`, blockTime: BigInt(Math.floor(old / 1000)), ...over });
+  const old = now - 6 * 60_000, funded = { signature: "F", err: null, memo: null, blockTime: BigInt(Math.floor(old / 1000) - 60) }, entry = (over) => ({ signature: "S", err: null, memo: `[43] ${nonce}`, blockTime: BigInt(Math.floor(old / 1000)), ...over });
+  chain.list = [];
+  assert.equal(await outcome(payment, old), "unknown", "a node with no history proves nothing");
+  chain.list = [entry({ memo: null })];
+  assert.equal(await outcome(payment, old), "unknown", "nor one whose history begins after the purchase");
+  chain.asked.length = 0;
+  chain.list = [funded];
   assert.equal(await outcome(payment, old), "never");
   assert.deepEqual(chain.asked, ["EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k", ata]);
   assert.equal(await outcome(payment, now - 60_000), "unknown", "too young");
@@ -1044,7 +1050,7 @@ test("AG-L7: the RPC check says never only for an old payment with an expired bl
   chain.valid = false;
   chain.list = [entry({})];
   assert.equal(await outcome(payment, old), "landed");
-  chain.list = [entry({ err: { InstructionError: [] } }), entry({ memo: "[43] " + "m".repeat(43) })];
+  chain.list = [entry({ err: { InstructionError: [] } }), entry({ memo: "[43] " + "m".repeat(43) }), funded];
   assert.equal(await outcome(payment, old), "never", "a failed one moved nothing");
   chain.list = Array.from({ length: 1000 }, () => entry({ memo: null, blockTime: BigInt(Math.floor(now / 1000)) }));
   assert.equal(await outcome(payment, old), "unknown", "the history read does not reach back far enough");

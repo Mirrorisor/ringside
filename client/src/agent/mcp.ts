@@ -39,6 +39,8 @@ export interface McpOptions {
   kit: AgentKit;
   marketIds: number[];
   credits?: CreditsPort;
+  /** A question nobody answers counts as a no after this long (default ten minutes), so it cannot hold later opens for good. */
+  askTimeoutMs?: number;
   /** True by default. When true, open and close need the user's yes through the client. */
   confirmEachTrade?: boolean;
   /** Credits buy_credits may buy per UTC day; on by default (1000). */
@@ -106,7 +108,9 @@ export class McpServer {
     if (!this.canAsk) throw new Error("This MCP client cannot ask the user to confirm. Use a client with elicitation" + (always ? " to buy credits." : ", or turn off confirm-each-trade in the kit's secrets file."));
     const id = this.nextId++;
     const reply = await new Promise<Rpc>((res) => {
-      this.pending.set(id, res);
+      const timer = setTimeout(() => { this.pending.delete(id); res({ jsonrpc: "2.0", id }); }, this.o.askTimeoutMs ?? 600_000);
+      timer.unref?.();
+      this.pending.set(id, (r) => { clearTimeout(timer); res(r); });
       this.write({
         jsonrpc: "2.0", id, method: "elicitation/create",
         params: { message, requestedSchema: { type: "object", properties: { confirm: { type: "boolean", title } }, required: ["confirm"] } },

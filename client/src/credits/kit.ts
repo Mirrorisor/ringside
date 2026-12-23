@@ -159,6 +159,7 @@ export type PaymentOutcome = "never" | "landed" | "unknown";
 /** A payment younger than this may still land. */
 const SETTLE_AFTER_MS = 5 * 60_000;
 const SIGNATURE_PAGE = 1_000;
+const HISTORY_MARGIN_MS = 60_000;
 
 /** What the chain says about a saved payment: "never" only if it is old, its blockhash has expired and no successful transaction carries its nonce. */
 export function rpcPaymentOutcome(rpc: unknown, opts: { now?: () => number } = {}): (payment: PaymentPayload, startedAt: number) => Promise<PaymentOutcome> {
@@ -179,9 +180,10 @@ export function rpcPaymentOutcome(rpc: unknown, opts: { now?: () => number } = {
       if ((await r.isBlockhashValid(msg.lifetimeToken, { commitment: "finalized" }).send()).value !== false) return "unknown";
       const list = await r.getSignaturesForAddress(source, { commitment: "finalized", limit: SIGNATURE_PAGE }).send();
       if (list.some((e) => e.err === null && e.memo?.includes(nonce))) return "landed";
-      // A full page that does not reach back past the purchase's start may have left the payment out.
+      // An absence means something only where the history read reaches back before the purchase: a node that keeps none, or a page
+      // too short to get there, may simply not show the payment. The token account was funded before it paid, so a full history does.
       const oldest = list[list.length - 1]?.blockTime;
-      if (list.length >= SIGNATURE_PAGE && !(oldest != null && Number(oldest) * 1000 < startedAt - SETTLE_AFTER_MS)) return "unknown";
+      if (oldest == null || Number(oldest) * 1000 > startedAt - HISTORY_MARGIN_MS) return "unknown";
       return "never";
     } catch {
       return "unknown";

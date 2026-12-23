@@ -70,3 +70,12 @@ test("AG-L14: an on-chain mark carries the slot it was set at, and says when it 
   const src = scanningSource(async () => [{ address: "A", raw: set }], async (r) => agentMark(r, null, 2_000, 0));
   assert.deepEqual((await src.markets())[0].mark, { q64: set.markQ64.toString(), price: "100.000000", slot: 1_000, stale: true });
 });
+
+test("AG2-L5: a source that is failing is read once per ttl, not once per caller", async () => {
+  let scans = 0, t = 0, down = true;
+  const src = scanningSource(async () => { scans++; if (down) throw new Error("rpc down"); return []; }, async () => ({ markQ64: null, slot: 0 }), 5_000, () => t);
+  for (let i = 0; i < 5; i++) await assert.rejects(src.markets(), /rpc down/);
+  assert.equal(scans, 1);
+  down = false; t = 5_000;
+  assert.deepEqual(await src.markets(), []);
+});

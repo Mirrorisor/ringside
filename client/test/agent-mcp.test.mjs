@@ -458,3 +458,14 @@ test("an account that is not an address is refused before anyone is asked about 
   }
   assert.equal(out.length + log.length, 0);
 });
+
+test("a question nobody answers is taken as a no after a while (AG2-L2)", async () => {
+  const { s, log, init } = session({ askTimeoutMs: 20 }, { elicitation: {} });
+  await init();
+  // A real server is kept alive by its input; here the deadline below does that, and fails the test if no answer is ever given up on.
+  let deadline;
+  const r = await Promise.race([call(s, "open", q), new Promise((_, no) => { deadline = setTimeout(() => no(new Error("still waiting")), 2000); })]);
+  clearTimeout(deadline);
+  assert.match(r.result.content[0].text, /did not allow/);
+  assert.deepEqual(log, []);
+});

@@ -845,3 +845,10 @@ test("Redis: the attempt store's day salt is shared and expires", { skip: !haveR
     assert.ok(ttl > 0 && ttl <= 26 * 3_600_000);
   } finally { r.stop(); }
 });
+
+test("AG2-L4: a large attempt log with a torn last line still loads", () => {
+  const path = join(tmp(), "big.json");
+  const lines = Array.from({ length: 200_000 }, (_, i) => JSON.stringify({ op: "r", id: "i" + i, t: 1_000 + i, b: [[0, "k" + (i % 50)]] }));
+  writeFileSync(path, lines.join("\n") + '\n{"op":"r"');
+  assert.doesNotThrow(() => new FileAttempts(path));
+});

@@ -93,7 +93,8 @@ export function scanningSource(
         }));
         return out.sort((a, b) => a.id - b.id);
       })();
-      last.catch(() => { last = null; });
+      // A failure is kept for the ttl too, so callers cannot make a failing source be read once each.
+      last.catch(() => {});
       return last;
     },
   };

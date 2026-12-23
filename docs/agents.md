@@ -91,7 +91,11 @@ ready to commit. The limits below are kept on this machine by the kit itself; wh
 
 **Guards.** A local spending guard mirrors the on-chain caps (session float, mandate limits) and refuses before sending. An optional
 confirm-each-trade mode asks the user before every `open`, `close` and `refund`; it is on by default for a new kit. `buy_credits` always
-asks.
+asks. A question left unanswered for ten minutes counts as a no.
+
+**With confirmation off, or a client that accepts every question, the limits below are all that holds the agent back.** And a model that
+has shell access or can read files as the kit's user can read the secrets file and use the key without the kit, past every limit here.
+Run the kit where the model cannot reach that file.
 
 **One spending limit.** `guard.maxUsdcPerDay` (USDC base units, any rolling 24 hours; unset means the same as `maxOpenCollateral`)
 covers every way the kit spends: the collateral and fee of an `open`, a `buy_credits` purchase, and every x402 payment the kit signs,
@@ -99,11 +103,18 @@ paid reads included (`buildExactPayment` takes the limit and signs nothing witho
 is reserved before anything is sent. It is given back only when nothing was certainly paid; a send or a payment that may have gone
 through stays counted. A purchase finished later from a saved payment may be counted twice. `buy_credits` also has its own daily limit
 in credits (`maxCreditsPerDay`, default 1,000). Both are kept in the data folder (`spend-guard.json`, `buy-guard.json`; default: the
-secrets file's folder), and a file that cannot be read counts as the whole budget spent.
+secrets file's folder), and a file that cannot be read counts as the whole budget spent for opens and purchases.
 
 **SOL.** `guard.maxLamportsPerDay` (default 50,000,000, that is 0.05 SOL) counts each transaction's fee before it is sent and each
 open's account rent (about 0.004 SOL). Opens stop 1,000,000 lamports short of it and refreshes 200,000 short, so closing and settling
 still fit. Rent returned by `reclaim` is not credited back. Creating the key's USDC account again, after closing it, is not counted.
+
+**Exits are never refused by the kit's own limit or record.** `close`, `settle`, `refund`, `reclaim`, and the `refresh` of a position,
+are sent even when the SOL limit is used up, or the record is damaged, dated in the future or cannot be written. They are counted when
+they can be, and the result and stderr carry a warning; so SOL spent on them can pass `maxLamportsPerDay`. Past the limit, or with a
+record that cannot be read or written, a runaway loop is held per position (in the running process): 30 s after a failed try, one minute between refreshes,
+and ten minutes for a refresh that is not yet needed (price in range and over an hour left). From 20 refreshes left in the day, each
+refresh says how many remain; a refused or failed refresh says how long the position stays in range.
 
 **The kit's settings are checked at start.** `markets` must list at least one market id, and the kit quotes and opens on no other.
 `guard` needs `maxCollateralPerOpen`, `maxOpensPerDay` and `maxOpenCollateral`; a missing, malformed or unknown field stops the kit.
@@ -240,7 +251,7 @@ issuer learns the paying wallet and the bundle size, never the tokens.
 is lost, the purchase is retried with the same payment on every `buy`, and its credits arrive once it lands. It is forgotten only when the
 issuer refuses it for good and the buyer's own look at the chain (`paymentOutcome`, for which `rpcPaymentOutcome` is provided) finds
 that it can never land: over 5 minutes old, blockhash expired, and no successful transaction with its nonce in the token account's
-history. Without that check the purchase stays saved. Code that wires `buy_credits` to the wallet must throw `BuyFailedError` (which
+history, read back to before the purchase (a node that shows nothing that old, or nothing at all, proves no absence). Without that check the purchase stays saved. Code that wires `buy_credits` to the wallet must throw `BuyFailedError` (which
 gives the daily limits back) only when the wallet no longer holds the purchase. Once a saved purchase has waited 10 minutes, a new purchase from the same issuer goes ahead beside it
 on a new quote (one carried purchase per issuer; with two unresolved, `buy` pays nothing new). `abandonPurchases({ issuerUrl })` clears
 purchases older than 8 days, when nothing can be collected any more; `force` is for an operator who has checked the payment on chain.

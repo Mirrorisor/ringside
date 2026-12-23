@@ -873,7 +873,9 @@ export class FileAttempts extends MemoryAttempts {
     const seen = new Map<string, AttemptSlot>();
     for (const w of this.tabs) for (const xs of w.values()) for (const x of xs) if (!seen.has(x.id)) seen.set(x.id, x);
     const lines = [...seen.values()].map((x) => JSON.stringify({ op: "r", id: x.id, t: x.t, b: x.b }));
-    this.oldest = Math.min(Infinity, ...[...seen.values()].map((x) => x.t));
+    // A loop, not Math.min(...all): a large log has more entries than a call can take as arguments.
+    this.oldest = Infinity;
+    for (const x of seen.values()) if (x.t < this.oldest) this.oldest = x.t;
     if (this.salt) lines.unshift(this.saltLine());
     const body = lines.length ? lines.join("\n") + "\n" : "";
     const tmp = this.path + "." + process.pid + ".tmp";
