@@ -269,7 +269,9 @@
       "name": "deposit",
       "docs": [
         "Deposits at a flat point, at the exact share price. Refused while positions are open (decision 2), once",
-        "the vault winds down, and when it would leave the manager under 5% of shares."
+        "the vault winds down, when it would mint fewer than `min_shares`, and when it would leave the manager under",
+        "5% of shares. Anyone but the manager is also refused while the vault is closed to deposits or the manager",
+        "holds fewer than `MIN_MANAGER_SHARES`."
       ],
       "discriminator": [
         242,
@@ -401,6 +403,10 @@
       "args": [
         {
           "name": "amount",
+          "type": "u64"
+        },
+        {
+          "name": "min_shares",
           "type": "u64"
         }
       ]
@@ -694,6 +700,65 @@
         {
           "name": "new_authority",
           "type": "pubkey"
+        }
+      ]
+    },
+    {
+      "name": "set_deposits_closed",
+      "docs": [
+        "Closes the vault to deposits from anyone but the manager, or opens it again."
+      ],
+      "discriminator": [
+        153,
+        102,
+        168,
+        91,
+        67,
+        71,
+        43,
+        202
+      ],
+      "accounts": [
+        {
+          "name": "manager",
+          "signer": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault.manager",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "vault.vault_id",
+                "account": "Vault"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "closed",
+          "type": "bool"
         }
       ]
     },
@@ -1055,6 +1120,19 @@
       ]
     },
     {
+      "name": "DepositsClosedSet",
+      "discriminator": [
+        10,
+        149,
+        89,
+        214,
+        177,
+        255,
+        232,
+        206
+      ]
+    },
+    {
       "name": "FeesLowered",
       "discriminator": [
         74,
@@ -1210,6 +1288,21 @@
       "code": 6017,
       "name": "NotPendingAuthority",
       "msg": "not the proposed authority"
+    },
+    {
+      "code": 6018,
+      "name": "TooFewShares",
+      "msg": "fewer shares than the minimum asked for"
+    },
+    {
+      "code": 6019,
+      "name": "DepositsClosed",
+      "msg": "the manager has closed the vault to new deposits"
+    },
+    {
+      "code": 6020,
+      "name": "PayoutToVault",
+      "msg": "the vault's own account cannot receive a withdrawal"
     }
   ],
   "types": [
@@ -1370,6 +1463,22 @@
                 32
               ]
             }
+          }
+        ]
+      }
+    },
+    {
+      "name": "DepositsClosedSet",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "closed",
+            "type": "bool"
           }
         ]
       }
@@ -1660,6 +1769,13 @@
             "type": "u8"
           },
           {
+            "name": "deposits_closed",
+            "docs": [
+              "Set by the manager: no deposit from anyone else. Withdrawals keep working."
+            ],
+            "type": "bool"
+          },
+          {
             "name": "_reserved",
             "docs": [
               "Zeroed; room for later fields without a resize."
@@ -1667,7 +1783,7 @@
             "type": {
               "array": [
                 "u8",
-                128
+                127
               ]
             }
           }

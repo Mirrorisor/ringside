@@ -118,18 +118,29 @@ pub mod ringside_vaults {
     }
 
     /// Deposits at a flat point, at the exact share price. Refused while positions are open (decision 2), once
-    /// the vault winds down, and when it would leave the manager under 5% of shares.
-    pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
+    /// the vault winds down, when it would mint fewer than `min_shares`, and when it would leave the manager under
+    /// 5% of shares. Anyone but the manager is also refused while the vault is closed to deposits or the manager
+    /// holds fewer than `MIN_MANAGER_SHARES`.
+    pub fn deposit(ctx: Context<Deposit>, amount: u64, min_shares: u64) -> Result<()> {
         require!(amount > 0, VaultError::ZeroAmount);
         require!(!ctx.accounts.config.paused, VaultError::Paused);
         let v = &mut ctx.accounts.vault;
         require!(v.status == VaultStatus::Active, VaultError::WindingDown);
         require!(v.is_flat(), VaultError::NotFlat);
         let assets = ctx.accounts.vault_usdc.amount;
-        mark_high_water(v, assets);
+        // An emptied vault has nobody left to measure an old peak against: it starts again below, at the new price.
+        let empty = v.total_shares == 0;
+        if !empty {
+            mark_high_water(v, assets);
+        }
         let shares = shares_for(v.total_shares, assets, amount).ok_or(VaultError::MathOverflow)?;
         require!(shares > 0, VaultError::DustDeposit);
+        require!(shares >= min_shares, VaultError::TooFewShares);
         let wallet = ctx.accounts.wallet.key();
+        if wallet != v.manager {
+            require!(!v.deposits_closed, VaultError::DepositsClosed);
+            require!(v.manager_shares >= MIN_MANAGER_SHARES, VaultError::StakeTooLow);
+        }
         let total = v.total_shares.checked_add(shares).ok_or(VaultError::MathOverflow)?;
         let manager_shares = if wallet == v.manager { v.manager_shares.checked_add(shares).ok_or(VaultError::MathOverflow)? } else { v.manager_shares };
         require!(stake_rule_holds(total, manager_shares), VaultError::ManagerStakeRule);
@@ -158,6 +169,9 @@ pub mod ringside_vaults {
         let price = price_per_share_q64(v.total_shares, assets.saturating_add(amount));
         d.hwm_per_share_q64 = weighted_hwm_q64(d.hwm_per_share_q64, d.shares, price, shares).ok_or(VaultError::MathOverflow)?;
         d.shares = d.shares.checked_add(shares).ok_or(VaultError::MathOverflow)?;
+        if empty {
+            v.hwm_per_share_q64 = price;
+        }
         emit!(Deposited { vault: v.key(), wallet, amount, shares });
         Ok(())
     }
@@ -197,6 +211,14 @@ pub mod ringside_vaults {
             )?;
         }
         emit!(Withdrawn { vault: vault_key, wallet, amount, shares });
+        Ok(())
+    }
+
+    /// Closes the vault to deposits from anyone but the manager, or opens it again.
+    pub fn set_deposits_closed(ctx: Context<ManagerOnly>, closed: bool) -> Result<()> {
+        let v = &mut ctx.accounts.vault;
+        v.deposits_closed = closed;
+        emit!(DepositsClosedSet { vault: v.key(), closed });
         Ok(())
     }
 
@@ -348,7 +370,10 @@ pub struct Withdraw<'info> {
         has_one = wallet, has_one = vault
     )]
     pub depositor: Account<'info, Depositor>,
-    #[account(mut, token::mint = vault.usdc_mint)]
+    #[account(
+        mut, token::mint = vault.usdc_mint,
+        constraint = wallet_usdc.key() != vault_usdc.key() @ VaultError::PayoutToVault
+    )]
     pub wallet_usdc: Account<'info, TokenAccount>,
     pub token_program: Program<'info, Token>,
 }
@@ -406,6 +431,12 @@ pub struct Withdrawn {
 #[event]
 pub struct MandateTightened {
     pub vault: Pubkey,
+}
+
+#[event]
+pub struct DepositsClosedSet {
+    pub vault: Pubkey,
+    pub closed: bool,
 }
 
 #[event]

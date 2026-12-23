@@ -17,8 +17,10 @@ async function main() {
   const conn = new Connection(rpc, "confirmed");
   const [vaultInfo, usdcInfo, configInfo] = await conn.getMultipleAccountsInfo([vault, vaultUsdc(vault, programId), configAddress(programId)], "confirmed");
   const r = verifyVault({ vault, vaultInfo, usdcInfo, configInfo, programId });
+  console.log(`Program: ${programId.toBase58()}`);
   for (const l of r.report ?? []) console.log(l);
-  if (r.ok) console.log("All checks pass.");
+  for (const n of r.notices ?? []) console.log(`Note: ${n}`);
+  if (r.ok) console.log(programId.equals(VAULTS_PROGRAM_ID) ? "All checks pass." : "All checks pass, but NOT against the Ringside vault program.");
   else for (const p of r.problems) console.log(`Problem: ${p}`);
   process.exit(r.ok ? 0 : 1);
 }

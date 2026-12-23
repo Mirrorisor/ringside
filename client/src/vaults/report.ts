@@ -7,9 +7,12 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { PublicKey } from "@solana/web3.js";
 import { AccountLayout, TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import {
-  VAULTS_PROGRAM_ID, assetsFor, decodeConfig, decodeVault, feesProblem, mandateProblem, pricePerShareQ64, stakeRuleHolds, vaultAddress, vaultAuthority, vaultUsdc,
-  type VaultAccount,
+  MIN_MANAGER_SHARES, VAULTS_PROGRAM_ID, assetsFor, decodeConfig, decodeVault, feesProblem, mandateProblem, pricePerShareQ64, stakeRuleHolds, vaultAddress, vaultAuthority, vaultUsdc,
+  type ConfigAccount, type VaultAccount,
 } from "./sdk.js";
+
+/** The one account layout this client reads (`ACCOUNT_VERSION` in the program). */
+const ACCOUNT_VERSION = 1;
 
 export type VaultEvent =
   | { kind: "VaultCreated"; vault: PublicKey; manager: PublicKey; vaultId: bigint; stake: bigint; shares: bigint }
@@ -37,13 +40,24 @@ export function decodeVaultEvent(b64: string): VaultEvent | undefined {
   }
 }
 
+/** A transaction's vault events, or why they cannot be known from it. */
+export type ParsedVaultLogs =
+  | { known: true; events: VaultEvent[] }
+  | { known: false; reason: string; events?: undefined; programId: PublicKey };
+
 /**
- * The vault program's events in one transaction's logs. Only "Program data:" lines emitted while the vault
- * program is the innermost running program count, so another program cannot forge a vault event. A failed
- * transaction gives none: its logs stay, but nothing it did took effect.
+ * The vault program's events in one transaction. `err` is the transaction's own `meta.err` and decides whether it
+ * took effect: a failed one has no events, whatever its logs say. Truncated or missing logs make a successful one
+ * unknown, since events may be cut off; rebuild from the vault and depositor accounts. Only "Program data:" lines
+ * emitted while the vault program is the innermost running program count, so another program cannot forge one.
  */
-export function parseVaultLogs(logs: readonly string[], programId: PublicKey = VAULTS_PROGRAM_ID): VaultEvent[] {
-  if (logs.some((l) => /^Program \w+ failed/.test(l))) return [];
+export function parseVaultLogs(logs: readonly string[] | null | undefined, err: unknown, programId: PublicKey = VAULTS_PROGRAM_ID): ParsedVaultLogs {
+  const unknown = (reason: string): ParsedVaultLogs => ({ known: false, reason, programId });
+  if (err === undefined) return unknown("the transaction's error field is missing");
+  if (err !== null) return { known: true, events: [] };
+  if (!logs) return unknown("the transaction has no logs");
+  // The runtime's own marker. A program's message is prefixed "Program log: ", so it cannot pass for it.
+  if (logs.includes("Log truncated")) return unknown("the logs are truncated");
   const pid = programId.toBase58();
   const stack: string[] = [];
   const out: VaultEvent[] = [];
@@ -56,20 +70,33 @@ export function parseVaultLogs(logs: readonly string[], programId: PublicKey = V
       if (e) out.push(e);
     }
   }
-  return out;
+  return { known: true, events: out };
 }
 
-export interface VaultTotals { manager: string; vaultId: string; depositors: number; deposited: bigint; withdrawn: bigint; tightenings: number; feeCuts: number }
+/** `incomplete`: a transaction naming this vault could not be read, so these totals may miss something. */
+export interface VaultTotals { manager: string; vaultId: string; depositors: number; deposited: bigint; withdrawn: bigint; tightenings: number; feeCuts: number; incomplete: boolean }
 
 /** A running per-vault ledger built from events, for the indexer's vault list. Counts wallets with a non-zero share balance. */
 export class VaultLedger {
   private vaults = new Map<string, VaultTotals>();
   private shares = new Map<string, bigint>();
+  /** Transactions with the vault program in them whose events could not be read. */
+  unknownTransactions = 0;
+  /** One transaction's parsed logs, with all its account keys (program ids included). */
+  applyTransaction(parsed: ParsedVaultLogs, accounts: readonly PublicKey[]) {
+    if (parsed.known) return parsed.events.forEach((e) => this.apply(e));
+    if (!accounts.some((a) => a.equals(parsed.programId))) return;
+    this.unknownTransactions++;
+    for (const a of accounts) {
+      const t = this.vaults.get(a.toBase58());
+      if (t) t.incomplete = true;
+    }
+  }
   apply(e: VaultEvent) {
     const k = e.vault.toBase58();
     let t = this.vaults.get(k);
     if (e.kind === "VaultCreated") {
-      t = { manager: e.manager.toBase58(), vaultId: e.vaultId.toString(), depositors: 0, deposited: 0n, withdrawn: 0n, tightenings: 0, feeCuts: 0 };
+      t = { manager: e.manager.toBase58(), vaultId: e.vaultId.toString(), depositors: 0, deposited: 0n, withdrawn: 0n, tightenings: 0, feeCuts: 0, incomplete: false };
       this.vaults.set(k, t);
       this.move(k, t, e.manager, e.shares);
       t.deposited += e.stake;
@@ -129,29 +156,40 @@ export interface VerifyInput {
   programId?: PublicKey;
   tokenProgram?: PublicKey;
 }
-export interface VerifyResult { ok: boolean; problems: string[]; vault?: VaultAccount; assets?: bigint; pricePerShareQ64?: bigint; report?: string[] }
+export interface VerifyResult { ok: boolean; problems: string[]; notices?: string[]; programId?: PublicKey; vault?: VaultAccount; assets?: bigint; pricePerShareQ64?: bigint; report?: string[] }
 
 /** The checks behind verify-vault: the account is the program's, at its own address, with its own account of the program's mint, and every rule holds. */
 export function verifyVault(i: VerifyInput): VerifyResult {
   const pid = i.programId ?? VAULTS_PROGRAM_ID;
   const tokenProgram = i.tokenProgram ?? TOKEN_PROGRAM_ID;
   const problems: string[] = [];
+  const notices: string[] = [];
+  if (!pid.equals(VAULTS_PROGRAM_ID)) notices.push(`NOT the Ringside vault program (${VAULTS_PROGRAM_ID.toBase58()})`);
   if (!i.vaultInfo) return { ok: false, problems: ["no account at this address"] };
   if (!i.vaultInfo.owner.equals(pid)) return { ok: false, problems: ["not owned by the vault program"] };
   let v: VaultAccount;
   try { v = decodeVault(i.vaultInfo.data); } catch { return { ok: false, problems: ["not a vault account"] }; }
   if (!vaultAddress(v.manager, v.vaultId, pid).equals(i.vault)) problems.push("address does not match the manager and vault id");
   if (!vaultUsdc(i.vault, pid).equals(v.usdc)) problems.push("USDC account is not the vault's own");
+  if (v.version !== ACCOUNT_VERSION) problems.push(`unknown vault account version ${v.version}`);
+  if (v.managerShares > v.totalShares) problems.push("the manager's shares are more than all shares");
   const mp = mandateProblem(v.mandate);
   if (mp) problems.push(`mandate: ${mp}`);
   const fp = feesProblem(v.fees);
   if (fp) problems.push(`fees: ${fp}`);
-  let mint: PublicKey | undefined;
+  let config: ConfigAccount | undefined;
   if (i.configInfo?.owner.equals(pid)) {
-    try { mint = decodeConfig(i.configInfo.data).usdcMint; } catch { /* reported below */ }
+    try { config = decodeConfig(i.configInfo.data); } catch { /* reported below */ }
   }
-  if (!mint) problems.push("the program's config is missing or unreadable");
-  else if (!mint.equals(v.usdcMint)) problems.push("the vault's mint is not the program's USDC mint");
+  if (!config) problems.push("the program's config is missing or unreadable");
+  else {
+    if (config.version !== ACCOUNT_VERSION) problems.push(`unknown config account version ${config.version}`);
+    if (!config.usdcMint.equals(v.usdcMint)) problems.push("the vault's mint is not the program's USDC mint");
+    if (config.paused) notices.push("the program is paused: no new vaults or deposits; withdrawals work");
+  }
+  if (v.status === "WindingDown") notices.push("the vault is winding down");
+  if (v.depositsClosed) notices.push("the manager has closed the vault to new deposits");
+  if (v.managerShares < MIN_MANAGER_SHARES) notices.push("the manager holds less than the minimum stake: others cannot deposit");
   if (!stakeRuleHolds(v.totalShares, v.managerShares)) problems.push("manager holds less than 5% of shares");
   let assets: bigint | undefined;
   if (!i.usdcInfo) problems.push("the vault's USDC account is missing");
@@ -160,10 +198,14 @@ export function verifyVault(i: VerifyInput): VerifyResult {
     const t = AccountLayout.decode(i.usdcInfo.data);
     if (!t.mint.equals(v.usdcMint)) problems.push("the vault's USDC account holds another mint");
     if (!t.owner.equals(vaultAuthority(i.vault, pid))) problems.push("the vault's USDC account is not controlled by the vault authority");
+    // Token account state 2 is frozen: every withdrawal would fail.
+    if (t.state === 2) problems.push("the vault's USDC account is frozen");
+    if (t.delegateOption) problems.push("the vault's USDC account has a delegate");
+    if (t.closeAuthorityOption) problems.push("the vault's USDC account has a close authority");
     assets = t.amount;
   }
   return {
-    ok: problems.length === 0, problems, vault: v, assets,
+    ok: problems.length === 0, problems, notices, programId: pid, vault: v, assets,
     pricePerShareQ64: assets === undefined ? undefined : pricePerShareQ64(v.totalShares, assets),
     report: assets === undefined ? undefined : mandateReport(v, assets),
   };

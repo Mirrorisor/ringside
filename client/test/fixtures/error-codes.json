@@ -144,6 +144,9 @@
   "6014": "NotEnabled",
   "6015": "Paused",
   "6016": "NotUpgradeAuthority",
-  "6017": "NotPendingAuthority"
+  "6017": "NotPendingAuthority",
+  "6018": "TooFewShares",
+  "6019": "DepositsClosed",
+  "6020": "PayoutToVault"
  }
 }
