@@ -127,8 +127,10 @@ async fn a_wallet_that_is_not_the_delegate_cannot_refresh() {
     let stranger = Keypair::new();
     let err = refresh_as(&mut env, &stranger).await.unwrap_err();
     assert_eq!(custom_err(err), NOT_INITIALIZED);
-    // A delegate, but someone else signs.
+    // A delegate, but someone else signs. The refresh below is byte-for-byte the one refused above; a new slot gives it a new
+    // blockhash so the bank runs it instead of returning the cached result for the same signature.
     set(&mut env, Keypair::new().pubkey()).await.unwrap();
+    env.warp(1).await;
     let err = refresh_as(&mut env, &stranger).await.unwrap_err();
     assert_eq!(custom_err(err), HAS_ONE);
     assert_eq!(env.account(1).await.seq, 1);
@@ -224,4 +226,33 @@ async fn a_delegate_cannot_be_set_once_the_position_is_closing() {
     env.request_close(1, &o).await.unwrap();
     let err = set(&mut env, Keypair::new().pubkey()).await.unwrap_err();
     assert_eq!(custom_err(err), code(ZkError::WrongStatus));
+}
+
+/// A position reopened at the same address with the same side and size still gets a new commitment (its salt is fresh), so a delegate
+/// set for the earlier one cannot refresh it.
+#[tokio::test]
+async fn reopened_account_does_not_match_an_old_delegate() {
+    let mut env = setup().await;
+    ready_to_refresh(&mut env).await;
+    let keeper = Keypair::new();
+    set(&mut env, keeper.pubkey()).await.unwrap();
+    // The first position ends and its account is closed; the delegate entry stays behind.
+    let o = env.owner.insecure_clone();
+    env.make_outdated(1).await;
+    env.refund_outdated(1, &o).await.unwrap();
+    let ix = env.close_account_ix(1, o.pubkey());
+    env.send(&[ix], &[&o]).await.unwrap();
+    env.warp(1).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    env.request(1, &open_fixture("open_long_ok"), TIER).await.unwrap();
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    env.fill(1).await.unwrap();
+    // The fixtures hold one opening, so what a fresh salt changes is written in.
+    env.force_account(1, |a| a.commitment[31] ^= 1).await;
+    env.warp(1).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    let err = refresh_as(&mut env, &keeper).await.unwrap_err();
+    assert_eq!(custom_err(err), code(ZkError::RefresherStale));
+    assert_eq!(env.account(1).await.seq, 1);
 }

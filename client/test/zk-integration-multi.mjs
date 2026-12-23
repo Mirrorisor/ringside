@@ -14,7 +14,7 @@ import { Connection, Keypair, PublicKey, Transaction, sendAndConfirmTransaction 
 import { getAccount, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import {
-  signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openWitness, settleWitness, prove, terminateProver, payout, rangeAround,
+  signInMessage, deriveKeys, newOpening, openWitness, settleWitness, prove, terminateProver, payout, rangeAround,
   zkProgram, marketPda, accountPda, setMarkIx, requestOpenIx, requestCloseIx, settleIx, closeAccountIx,
 } from "../dist/zk/index.js";
 import { maxLeverage, openLeverageCap, openOk } from "../dist/zk/math.js";
@@ -301,7 +301,6 @@ async function run(url, programId, tmp, stubs, upgradeAuthority) {
   const { masterSecret, memoKey } = await deriveKeys(signature);
   const accountId = 1n;
   const account = accountPda(programId, market, trader.publicKey, accountId);
-  const { posSecret, salt } = await positionSecrets(masterSecret, account);
   const side = 1, tierIndex = 0, widthBps = 2500; // memecoin, 25% range, SHORT: the old entry = mark bound said 2.6x, the circuit accepts 2.4x
   let m = await authProg.account.zkMarket.fetch(market);
   const tier = big(m.tiers[tierIndex]);
@@ -313,6 +312,7 @@ async function run(url, programId, tmp, stubs, upgradeAuthority) {
   assert.equal(maxLeverage(widthBps, "short", m.maintBps, m.maxLev), 2.6, "the old optimistic bound (entry = mark) would have offered 2.6x");
   const tenths = (L) => BigInt(Math.round(L * 10));
   const N = (C * tenths(cap)) / 10n;
+  const { memo, posSecret, salt, commitment: cm } = await newOpening({ masterSecret, memoKey }, account, { side, N, tierIndex, widthBps });
   assert.equal(N * 10n, C * tenths(cap), "N = C x L exactly");
   for (const [label, kp] of [["faucet", faucetKp], ["authority", authority]]) {
     keyBytes.push([`${label} secretKey`, kp.secretKey], [`${label} secretKey[0..32]`, kp.secretKey.slice(0, 32)]);
@@ -362,8 +362,6 @@ async function run(url, programId, tmp, stubs, upgradeAuthority) {
   step(`${over}x is refused (client check and prover); ${cap}x proceeds`);
 
   const openW = await openWitness({ ...base, ...openArgs });
-  const cm = await commitment(posSecret, side, N, salt);
-  const memo = sealMemo(memoKey, account, { side, N, tierIndex, widthBps });
   const openProof = await prove("open", openW, files("open"));
   await send(await requestOpenIx(traderProg, {
     marketId: MID, owner: trader.publicKey, accountId, ownerUsdc: traderUsdc, commitment: be32(cm), tierIndex,
@@ -436,11 +434,11 @@ async function run(url, programId, tmp, stubs, upgradeAuthority) {
   const solBefore = big((await authProg.account.zkMarket.fetch(solPda)).markQ64);
   const freshMark = await markNow();
   await send(await setMarkIx(authProg, { marketId: MEME_ID, authority: authority.publicKey, markQ64: freshMark }), [authority]); // make the mark fresh right now
-  const fresh = admin("final-mark", "--usd", String(finalUsd));
+  const fresh = admin("final-mark", "--usd", "0.0036"); // inside one update's 20% bound, so only freshness stops it
   assert.notEqual(fresh.status, 0, "a fresh mark is not overwritten without --force");
   assert.match(fresh.stderr, /fresh/);
   const typoUsd = admin("final-mark", "--usd", "0.0001");
-  assert.match(typoUsd.stderr, /more than 50% away/);
+  assert.match(typoUsd.stderr, /more than 20% away/);
   assert.equal(big((await authProg.account.zkMarket.fetch(solPda)).markQ64), solBefore, "the other market's mark never moved");
   const badKey = path.join(tmp, "notakey.json"); writeFileSync(badKey, "super-secret-contents", { mode: 0o600 });
   const bk = spawnSync(process.execPath, [path.join(here, "../scripts/zk-market-admin.mjs"), "close-opens", "--rpc", url, "--program", programId.toBase58(), "--keypair", badKey, "--market-id", String(MEME_ID), "--address", memePda.toBase58()], { encoding: "utf8", cwd: tmp });
@@ -448,7 +446,7 @@ async function run(url, programId, tmp, stubs, upgradeAuthority) {
   assert.ok(!bk.stderr.includes("super-secret") && !bk.stdout.includes("super-secret"), "the key file's contents are never quoted");
   const gone = spawnSync(process.execPath, [path.join(here, "../scripts/zk-market-admin.mjs"), "close-opens", "--rpc", url, "--program", programId.toBase58(), "--keypair", path.join(tmp, "missing.json"), "--market-id", String(MEME_ID), "--address", memePda.toBase58()], { encoding: "utf8", cwd: tmp });
   assert.match(gone.stderr, /cannot read --keypair file/, "a missing key file is not called a bad JSON array");
-  const fm = admin("final-mark", "--usd", String(finalUsd), "--force");
+  const fm = admin("final-mark", "--usd", String(finalUsd), "--force"); // ~26% below the mark: walked in two bounded set_marks
   assert.equal(fm.status, 0, `final-mark failed: ${(fm.stderr || "").split("\n")[0]}`);
   const afterMark = await authProg.account.zkMarket.fetch(memePda);
   assert.equal(big(afterMark.markQ64), usdToMarkQ64(finalUsd), "on-chain mark is the final price");

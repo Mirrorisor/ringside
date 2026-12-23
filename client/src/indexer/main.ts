@@ -12,10 +12,21 @@
  *   INDEXER_SIGNER_MIN_INTERVAL_MS  gap between RPC lookups (default 100)
  *   INDEXER_TRUST_PROXY=1         key clients by the last X-Forwarded-For entry (behind one trusted proxy)
  */
+import { devnetGate, type DevnetGate } from "../devnet-gate.js";
+import { FilePending, RedisPending, RespClient, lockStateFile } from "../budget.js";
+import { DEVNET_READ_PRICE, PaidReads } from "./agent-paid.js";
+import { HostedMcp } from "./agent-mcp.js";
+import { HttpSettler } from "../credits/issuer.js";
+import { DEVNET_USDC, storeChoiceProblem } from "../facilitator.js";
 import { isAddress } from "./helius.js";
 import { createIndexerServer, DEFAULT_RATE_LIMIT, DEFAULT_REQUEST_TIMEOUT_MS } from "./server.js";
 import { DEFAULT_SIGNER_MIN_INTERVAL_MS, DEFAULT_SIGNER_QUEUE_MAX, RpcSignerPort, SignerQueue } from "./signers.js";
 import { SqliteStore } from "./store.js";
+import { readFileSync } from "node:fs";
+import { Connection, PublicKey } from "@solana/web3.js";
+import { scanningSource, agentMark, type AgentMarketSource } from "./agent-api.js";
+import { zkProgram } from "../zk/program.js";
+import { pagePriceSource, priceRemaining } from "../zk/page/price.js";
 import { installLogRedaction } from "../logredact.js";
 installLogRedaction(); // before anything can log
 
@@ -52,8 +63,74 @@ const signerQueue = rpcUrl
       parse: { sponsors: new Set(sponsorAddresses) },
     })
   : undefined;
+// Agent read API (agent access PR 3): on when INDEXER_ZK_PROGRAM_ID, INDEXER_ZK_IDL and INDEXER_RPC_URL are set.
+let agentMarkets: AgentMarketSource | undefined;
+const zkProgramId = process.env.INDEXER_ZK_PROGRAM_ID ?? "";
+const agentApiOn = !!(zkProgramId && rpcUrl && process.env.INDEXER_ZK_IDL);
+if (!agentApiOn && (process.env.INDEXER_HOSTED_MCP === "1" || process.env.INDEXER_PAID_READS === "1")) {
+  throw new Error("INDEXER_HOSTED_MCP and INDEXER_PAID_READS need the agent read API: set INDEXER_ZK_PROGRAM_ID, INDEXER_ZK_IDL and INDEXER_RPC_URL.");
+}
+// The read API, and the hosted MCP and paid reads built on it, are devnet only until the outside audit: the RPC itself decides.
+// Another cluster stops the start. An RPC that cannot be read keeps only these features off, and it is asked again from time to time.
+let gate: DevnetGate | undefined;
+if (agentApiOn) {
+  const declared = process.env.INDEXER_CLUSTER;
+  if (declared && declared !== "devnet") throw new Error(`The agent read API is devnet only: INDEXER_CLUSTER is ${declared}.`);
+  gate = await devnetGate(() => new Connection(rpcUrl, "confirmed").getGenesisHash());
+  if (gate.first === "mainnet" || gate.first === "unknown") throw new Error(`The agent read API is devnet only: the RPC is ${gate.first}.`);
+  if (!gate.ok()) console.warn("[indexer] the RPC's cluster could not be read: the agent read API, hosted MCP and paid reads are off until it answers devnet. Everything else runs.");
+}
+if (agentApiOn) {
+  const conn = new Connection(rpcUrl, "confirmed");
+  const pid = new PublicKey(zkProgramId);
+  const ro = new PublicKey(new Uint8Array(32));
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const program: any = zkProgram({ connection: conn, publicKey: ro, wallet: { publicKey: ro } } as never, pid, JSON.parse(readFileSync(process.env.INDEXER_ZK_IDL!, "utf8")));
+  agentMarkets = scanningSource(
+    async () => (await program.account.zkMarket.all()).map((m: { publicKey: PublicKey; account: unknown }) => ({ address: m.publicKey.toBase58(), raw: m.account })),
+    async (raw) => {
+      const src = pagePriceSource(raw);
+      const rem = priceRemaining(src);
+      const [feeds, slot] = await Promise.all([rem.length ? conn.getMultipleAccountsInfo(rem, "confirmed") : Promise.resolve([]), conn.getSlot("confirmed")]);
+      return agentMark(raw, feeds[0], slot, Math.floor(Date.now() / 1000));
+    },
+    intEnv("INDEXER_AGENT_TTL_MS", 5_000),
+  );
+}
+// Paid agent reads over the free limit (agent access PR 5): devnet only, on when INDEXER_PAID_READS=1.
+let paidReads: PaidReads | undefined;
+if (process.env.INDEXER_PAID_READS === "1") {
+  const need = ["INDEXER_FACILITATOR_URL", "INDEXER_FACILITATOR_TOKEN", "INDEXER_TREASURY", "INDEXER_FEE_PAYER", "INDEXER_QUOTE_SECRET", "INDEXER_PUBLIC_URL"];
+  const missing = need.filter((k) => !process.env[k]);
+  if (missing.length || !agentMarkets) throw new Error(`INDEXER_PAID_READS=1 needs the agent read API and ${missing.join(", ") || "nothing else"}.`);
+  const storeProblem = storeChoiceProblem("INDEXER", process.env.INDEXER_REDIS_URL, process.env.INDEXER_SINGLE_INSTANCE);
+  if (storeProblem) throw new Error(storeProblem);
+  const claimsLock = process.env.INDEXER_REDIS_URL ? undefined : lockStateFile(`${dbPath}.paid-claims.json`);
+  paidReads = new PaidReads({
+    cluster: "devnet",
+    price: BigInt(process.env.INDEXER_READ_PRICE ?? DEVNET_READ_PRICE.toString()),
+    usdcMint: process.env.INDEXER_USDC_MINT ?? DEVNET_USDC,
+    treasury: process.env.INDEXER_TREASURY!,
+    feePayer: process.env.INDEXER_FEE_PAYER!,
+    quoteSecret: process.env.INDEXER_QUOTE_SECRET!,
+    quoteTtlSeconds: intEnv("INDEXER_QUOTE_TTL_SECS", 120),
+    publicUrl: process.env.INDEXER_PUBLIC_URL!,
+  }, new HttpSettler(process.env.INDEXER_FACILITATOR_URL!, process.env.INDEXER_FACILITATOR_TOKEN!), {
+    store: process.env.INDEXER_REDIS_URL ? new RedisPending(new RespClient(process.env.INDEXER_REDIS_URL), "ringside:indexer-paid:") : new FilePending(`${dbPath}.paid-claims.json`, claimsLock),
+  });
+  if (!process.env.INDEXER_REDIS_URL) console.warn("[indexer] INDEXER_SINGLE_INSTANCE=1 and no INDEXER_REDIS_URL: paid-read claims are kept in a file beside the database (they survive a restart), but the file store is safe for one process only: two indexer processes on one file can each serve a paid read for one payment. Run one process, or set INDEXER_REDIS_URL (devnet only).");
+}
+// Hosted read MCP (agent access PR 8): on with the agent read API when INDEXER_HOSTED_MCP=1.
+const hostedMcp = agentMarkets && process.env.INDEXER_HOSTED_MCP === "1"
+  ? new HostedMcp({ markets: agentMarkets, programId: zkProgramId, cluster: "devnet", idl: JSON.parse(readFileSync(process.env.INDEXER_ZK_IDL!, "utf8")), paidReads })
+  : undefined;
 const server = createIndexerServer({
   store,
+  agentMarkets,
+  paidReads,
+  hostedMcp,
+  agentEnabled: gate ? () => gate!.ok() : undefined,
+  publicUrl: process.env.INDEXER_PUBLIC_URL,
   signerQueue,
   webhookSecret: secret,
   sponsorAddresses,

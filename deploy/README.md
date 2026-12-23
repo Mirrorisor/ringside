@@ -66,7 +66,15 @@ docker compose up -d --build
 docker compose ps
 ```
 
-Both `social` and `caddy` should be `running`, and `social` should become `healthy` within about a minute.
+Both `social` and `caddy` should be `running`, and both should become `healthy` within about a minute (with `--profile zk`, `zk-keeper` and `zk-faucet` too).
+
+### Container limits and hardening
+
+Every service runs with a read-only root filesystem, with all Linux capabilities dropped (Caddy keeps only `NET_BIND_SERVICE`, which it needs to bind ports 80 and 443) and with `no-new-privileges`. `social` and `caddy` get a writable `/tmp` (`social` uses a small `social-tmp` volume, because the nightly backup copies its file out of `/tmp` and `docker compose cp` does not see files on a tmpfs). Each service also has a memory and process limit sized for the 1 GB droplet: `social` 512 MB / 256 processes, `caddy` 128 MB / 128, `zk-keeper` 256 MB / 128, `zk-faucet` 192 MB / 128. These are ceilings, not reservations. If a container is killed for exceeding its memory limit (`docker inspect <container>` shows `OOMKilled: true`), raise its `mem_limit` in `docker-compose.yml`.
+
+Healthchecks: `social` calls its `/health` endpoint, `caddy` calls its local admin endpoint, and `zk-keeper` and `zk-faucet` are healthy while their node process is running (the faucet idles on purpose, without listening, when `ZK_FAUCET` is not `1`). `docker compose ps` shows the health of each container.
+
+The Node base image in `Dockerfile` is pinned by digest, like Caddy. CI also runs `npm audit` for `client/` and `zk/` and fails only on a critical advisory.
 
 ```bash
 curl -s https://app.ringsideperps.com/social/health
@@ -112,6 +120,8 @@ age-keygen -y backup-age.key | ssh root@<droplet> 'cat > /opt/ringside/backup-ag
 
 The server needs `age` 1.3 or later in its PATH (Ubuntu 24.04's package is 1.1, which is too old for `age1pq1` recipients: use the release binary from
 github.com/FiloSottile/age, checking its sha256). From then on every backup is `social-*.db.gz.age`, and no plaintext copy stays on disk.
+
+**Encryption is required.** With no recipients file `backup.sh` refuses to write anything and exits non-zero (the nightly cron then logs the reason in `/var/log/ringside-backup.log`), so set the recipient up before the first backup runs. Plaintext backups are possible only with an explicit `BACKUP_REQUIRE_ENCRYPTION=0` (for example `BACKUP_REQUIRE_ENCRYPTION=0 bash backup.sh`, or in the cron line).
 
 Run one now and list them:
 
@@ -210,6 +220,26 @@ What Advanced Charts itself needs under this policy has not been tested, because
 
 ### Attribution
 TradingView's license requires its logo / attribution to stay visible. Lightweight Charts shows it in the chart's corner (`attributionLogo` is on; do not turn it off), and the Advanced Charts widget is created without disabling any logo feature. Do not hide either with CSS.
+
+## 9. Agent payment services (devnet only)
+
+The x402 facilitator, the credit issuer and the indexer's read API, hosted MCP and paid reads are not part of this droplet's compose
+file, so nothing here starts them. They run on devnet only until the outside audit: each one asks its RPC for the genesis hash and does
+not start on mainnet (the indexer checks only when its agent read API is configured). They ask again every minute and stop serving if
+the answer changes; an RPC that cannot be read at start keeps only the indexer's agent features off. `docs/agents.md`, section 8, lists
+what turns each one on, and section 12 what is still to do before switching one on. If one is ever added to the compose file, give it the same limits and hardening as the other services. When you run them:
+
+- **Facilitator RPC:** `RPC_URL` must be one pinned devnet node that you control, **never a load-balanced URL** such as
+  `api.devnet.solana.com` or a provider pool, run with `--enable-rpc-transaction-history` and keeping ledger for at least the
+  facilitator's history window (1 day by default). At startup the facilitator checks this: it refuses a known pool host, a URL that
+  answers with more than one node identity, a node without transaction history, and a node whose ledger is shorter than the history
+  window. Every drop proof re-checks the node's identity and ledger too. Mainnet needs an operator-run node. See `docs/agents.md`, section 5.
+- **Stores:** set `FACILITATOR_REDIS_URL`, `ISSUER_REDIS_URL` and `INDEXER_REDIS_URL` so several instances of a service share one store.
+  Without Redis, a service starts only with `FACILITATOR_SINGLE_INSTANCE=1`, `ISSUER_SINGLE_INSTANCE=1` or `INDEXER_SINGLE_INSTANCE=1`,
+  which keeps state in files for exactly one process; a lock file with a heartbeat refuses a second process on the same state (and a fresh lock from another host), and goes stale 15 s after its holder dies. File stores need local, non-shared storage. The issuer keeps its
+  unpaid-attempt counts in the same store.
+- **Ports:** facilitator 8790, credit issuer 8794 (`FACILITATOR_PORT`, `ISSUER_PORT`). Both listen on all interfaces: keep them off
+  the public network and reach the issuer through your proxy.
 
 ## Notes
 

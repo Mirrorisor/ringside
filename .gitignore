@@ -1,3 +1,8 @@
+# CR-01: private design and review notes are never committed
+design.md
+FINDINGS.md
+REVIEW-RESPONSE.md
+
 # Build output
 target/*
 # Anchor IDLs are committed so CI can run the client tests without building programs
@@ -55,4 +60,5 @@ zk/node_modules/
 client/app/public/zk/
 # ZK pilot settings (RPC URLs can carry keys); only the .example files are tracked
 deploy/zk.env
+deploy/zk-keeper.env
 deploy/zk-social.env

@@ -3,16 +3,16 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
-import { Connection, Keypair, SystemProgram, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
+import { Connection, Keypair, PublicKey, SystemProgram, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getAccount } from "@solana/spl-token";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { BN } from "../dist/perps/anchor.js";
 import {
-  signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openMemo, openWitness, refreshWitness, settleWitness,
+  signInMessage, deriveKeys, newOpening, positionOpening, commitment, openMemo, openWitness, refreshWitness, settleWitness,
   prove, terminateProver, needsRefresh, payout, rangeAround, zkProgram, marketPda, accountPda, vaultPda,
-  requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, setMarkIx,
+  requestOpenIx, refreshIx, requestCloseIx, settleIx, closeAccountIx, setMarkIx, initMarketExtIx,
 } from "../dist/zk/index.js";
-import { runOnce, usdToMarkQ64, scanZk, runPass, sendMarks } from "../dist/zk/keeper.js";
+import { runOnce, usdToMarkQ64, scanZk, runPass, sendMarks, planMarkSteps } from "../dist/zk/keeper.js";
 import { startLocalnet, fundedKeypair, setupUsdc, IDL } from "../scripts/zk-localnet.mjs";
 
 const idl = JSON.parse(readFileSync(IDL, "utf8"));
@@ -113,7 +113,19 @@ async function run(url, programId, admin) {
   const MID = 1;
   const market = marketPda(programId, MID);
   const authProg = progFor(authority), traderProg = progFor(trader), keeperProg = progFor(keeper);
-  const setMark = async (usd) => send(await setMarkIx(authProg, { marketId: MID, authority: authority.publicKey, markQ64: usdToMarkQ64(usd) }), [authority]);
+  // OC-04: set_mark moves at most 1% per slot elapsed (20% per update). Step towards the target, waiting out the slots each step needs.
+  const setMark = async (usd) => {
+    for (let i = 0; i < 20; i++) {
+      const m = await authProg.account.zkMarket.fetch(market);
+      const cur = BigInt(m.markQ64.toString()), target = usdToMarkQ64(usd);
+      const next = cur === 0n ? target : planMarkSteps(cur, target)[0];
+      if (next === undefined) return;
+      if (cur !== 0n) { const diff = next > cur ? next - cur : cur - next; const need = Number((diff * 10_000n + cur * 100n - 1n) / (cur * 100n)); await waitSlot(Number(m.markSlot.toString()) + Math.max(1, need)); }
+      await send(await setMarkIx(authProg, { marketId: MID, authority: authority.publicKey, markQ64: next }), [authority]);
+      if (next === target) return;
+    }
+    throw new Error("setMark: target not reached");
+  };
   const waitSlot = async (target) => { while ((await conn.getSlot("confirmed")) < target) await sleep(150); };
   const getMarket = async () => authProg.account.zkMarket.fetch(market);
   const getAcct = async (a) => traderProg.account.zkAccount.fetch(a);
@@ -133,6 +145,7 @@ async function run(url, programId, admin) {
   await authProg.methods.initMarket(MID, params).accountsPartial({
     authority: authority.publicKey, admin: admin.publicKey, programData, market, usdcMint: mint, vault: vaultPda(programId, market), tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
   }).signers([authority, admin]).rpc();
+  await send(await initMarketExtIx(authProg, { marketId: MID, authority: authority.publicKey }), [authority]);
   await authProg.methods.lpDeposit(bn(100_000_000_000)).accountsPartial({
     depositor: authority.publicKey, market, vault: vaultPda(programId, market), depositorUsdc: atas.get(authority.publicKey.toBase58()), tokenProgram: TOKEN_PROGRAM_ID,
   }).signers([authority]).rpc();
@@ -143,8 +156,8 @@ async function run(url, programId, admin) {
   const { masterSecret, memoKey } = await deriveKeys(signature);
   const accountId = 1n;
   const account = accountPda(programId, market, trader.publicKey, accountId);
-  const { posSecret, salt } = await positionSecrets(masterSecret, account);
   const side = 0, N = 187_654_321n, tierIndex = 0, widthBps = 1500;
+  const { memo, posSecret, salt, commitment: cm } = await newOpening({ masterSecret, memoKey }, account, { side, N, tierIndex, widthBps });
   const secrets = [["masterSecret", masterSecret, 32], ["posSecret", posSecret, 32], ["salt", salt, 32], ["N", N, 8]];
   assert.deepEqual(scan(secrets), [], "nothing has leaked before the secrets are used");
   // the scanner must catch a planted leak (guards against a vacuous pass)
@@ -164,8 +177,6 @@ async function run(url, programId, admin) {
   const fmax = (big(m.maxRatePerHour) * big(m.rangeLifetimeSecs)) / 3600n;
   const base = { posSecret, salt, side, N, C, account, owner: trader.publicKey, seq: 0n, paramsVersion: BigInt(m.paramsVersion) };
   const openW = await openWitness({ ...base, bandLo: band.lo, bandHi: band.hi, lo: range0.lo, hi: range0.hi, Fmax: fmax, maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: big(m.maxNotional) });
-  const cm = await commitment(posSecret, side, N, salt);
-  const memo = sealMemo(memoKey, account, { side, N, tierIndex, widthBps });
   const openProof = await prove("open", openW, files("open"));
   // control: the on-chain verifier really checks (a corrupted proof is rejected, atomically)
   const bad = { ...openProof, c: Uint8Array.from(openProof.c, (v, i) => (i === 31 ? v ^ 1 : v)) };
@@ -211,7 +222,7 @@ async function run(url, programId, admin) {
   const plain = openMemo(dev2.memoKey, mine[0].publicKey, Uint8Array.from(onchain.memo));
   assert.ok(plain, "memo decrypts on the second device");
   assert.deepEqual({ side: plain.side, N: plain.N, tierIndex: plain.tierIndex, widthBps: plain.widthBps }, { side, N, tierIndex, widthBps });
-  const sec2 = await positionSecrets(dev2.masterSecret, mine[0].publicKey);
+  const sec2 = await positionOpening(dev2, mine[0].publicKey, Uint8Array.from(onchain.memo));
   const cm2 = await commitment(sec2.posSecret, plain.side, plain.N, sec2.salt);
   assert.deepEqual(Array.from(be32(cm2)), Array.from(onchain.commitment), "recomputed commitment equals the on-chain one");
   const strangerSig = ed25519.sign(msg, stranger.secretKey.slice(0, 32));
