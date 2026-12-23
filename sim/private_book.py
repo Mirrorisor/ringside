@@ -28,8 +28,8 @@ shortfall, which the owner should confirm or change.
 Price paths: hourly closes. `--candles FILE` replays real candles, JSON {"SOL": [[ts, close], ...],
 ...}; `sim/fetch_pyth_candles.py` writes that file from Pyth Benchmarks. Without it the script uses
 synthetic paths (fat-tailed returns with trending regimes, annual vols SOL 85%, BTC 50%, ETH 65%),
-clearly labelled in the output. Launch (TWAP) markets are left out: they keep tier x 10 until the
-launch fill rule is live (spec section 7).
+clearly labelled in the output. Launch (TWAP) markets are left out: none can be created on the
+private program today, and the spec keeps them at tier x 10 (spec section 7).
 
 All amounts are in USDC. Floats are fine here; the integer reference is zk/spec/riskbound.mjs and
 `self_check` holds this file to the spec's worked numbers.

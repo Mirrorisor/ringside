@@ -2,6 +2,8 @@
 
 Status: first run, 14 Dec 2026, on **synthetic** price paths. Gate A needs a rerun on real Pyth candles before it is decided.
 
+Rerun on 23 Dec 2026 with the same output: the pilot parameters are unchanged.
+
 Script: `sim/private_book.py`; results: `sim/results-private-book.json`. It holds itself to the spec's worked numbers
 (`docs/risk-total.md` section 5) before it runs.
 
@@ -40,5 +42,7 @@ Capacity is average open collateral per LP dollar. Stress is the share of hours 
   The Pyth host was not reachable from the session that built this, so the fetcher is untested.
 - **Traders are harsh**: 65% follow the last day's trend at 50% to 100% of their Nmax, and 10% never refresh. With no fees or funding
   in the model, the LP loses money in every rule, which shrinks LP capital and pushes stress up. Fees and funding would lower stress.
-- Launch (TWAP) markets are left out: they keep tier × 10 until the launch fill rule is live (spec section 7).
+- Launch (TWAP) markets are left out: none can be created on the private program today, and the risk total spec keeps them at
+  tier × 10 (spec section 7).
+- The insurance that the program now lends against the payout reserve, and refunds of refused or outdated positions, are not modelled.
 - One-hour steps: a forfeit waits one hourly close out of range, longer than the pilot's grace of 300 slots.

@@ -54,8 +54,20 @@ function capsOk({ legs, maxLev, maxNotional }) {
   return legs.every((l) => l.N >= 1n && l.N <= l.legTier * maxLev && l.N <= maxNotional);
 }
 
-// The portfolio open check: caps per leg, then one inequality at each leg's worst corner.
+const below = (x, bits) => x >= 0n && x < 1n << BigInt(bits);
+
+// The domain openOk (math.mjs) checks first, taken per leg.
+function domainOk({ C, legs, Fmax, maintBps, maxLev, maxNotional }) {
+  if (typeof maxLev !== 'bigint' && !Number.isInteger(maxLev)) return false;
+  if (BigInt(maxLev) < 0n || BigInt(maxLev) > 100n) return false;
+  if (!below(C, 48) || !below(maxNotional, 48) || !below(Fmax, 80) || !below(maintBps, 14)) return false;
+  return legs.every((l) => (l.side === 0n || l.side === 1n) && below(l.N, 48) && below(l.legTier, 48) &&
+    [l.bandLo, l.bandHi, l.lo, l.hi].every((x) => x >= 1n && below(x, 96)));
+}
+
+// The portfolio open check: the domain, caps per leg, then one inequality at each leg's worst corner.
 export function portfolioOpenOk({ C, legs, Fmax, maintBps, maxLev, maxNotional }) {
+  if (!domainOk({ C, legs, Fmax, maintBps, maxLev, maxNotional })) return false;
   if (!capsOk({ legs, maxLev, maxNotional })) return false;
   const at = legs.map((l) => ({ side: l.side, N: l.N, ...worstCorner(l) }));
   return portfolioHealthyAt({ C, legs: at, fund: Fmax, maintBps });

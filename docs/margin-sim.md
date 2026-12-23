@@ -1,7 +1,7 @@
 # Private portfolio margin: simulation results (margin PR 1)
 
 Status: draft. Run 14 Dec 2026 with `python3 sim/portfolio_margin.py` (365 days, 4 seeds, about 70,000 portfolios), output in
-`sim/results-portfolio-margin.json`. **Synthetic correlated paths**, not real candles: rerun with `--candles` from
+`sim/results-portfolio-margin.json`; rerun on 23 Dec 2026 with the same output, the pilot parameters being unchanged. **Synthetic correlated paths**, not real candles: rerun with `--candles` from
 `sim/fetch_pyth_candles.py` before the numbers are used for a decision.
 
 ## Result

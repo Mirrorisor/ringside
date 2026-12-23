@@ -1,8 +1,9 @@
 # Private portfolio margin spec (margin PR 0)
 
 Status: draft, for review. Written 14 Dec 2026, stacked on the risk total spec (`docs/risk-total.md`) and its simulation
-(`docs/risk-sim.md`). No program or circuit change ships from this PR. The circuit work (portfolio open, refresh, settle) and the
-program work are held until after the outside audit and until the BLS12-381 lane and the phone bench land.
+(`docs/risk-sim.md`), and brought up to the single-position program on 23 Dec 2026. No program or circuit change ships from this
+PR. The circuit work (portfolio open, refresh, settle) and the program work are held until after the outside audit and until the
+phone bench lands. The circuits are on BLS12-381 (`docs/zk-bls12381.md`).
 
 Today each private position is its own account with its own collateral. A trader long SOL and short ETH posts two tiers. This spec
 lets one hidden account hold **up to four legs in different markets against one collateral**, checked by one margin inequality in
@@ -18,15 +19,19 @@ The maths is code: `zk/spec/portfolio.mjs`, tested in `zk/test/portfolio.test.mj
   range `[lo, hi]` and range expiry, funding snapshot, close mark and close index once closed.
 - **Escrow**: one program-wide token account holds portfolio collateral. Per-market LP vaults never hold a portfolio's collateral,
   they only receive losses and pay capped gains at settle.
-- **Commitment**: one Poseidon hash over `[ownerSecret, salt, side_1, N_1, …, side_4, N_4]`, unused legs as `(0, 0)`. Nine inputs.
+- **Commitment**: a Poseidon commitment to `[ownerSecret, salt, side_1, N_1, …, side_4, N_4]`, unused legs as `(0, 0)`. It takes
+  its own tagged domain in `zk/spec/domains.json`, never the single position's and never an untagged hash. Nine inputs is more than
+  the registry and the Poseidon instances take today (four), so the exact construction is open until margin PR 2.
+- **Proof version**: like `ZkAccount`, the account records the proof version and the verifying keys' fingerprint, and a portfolio
+  opened under other keys is ended by a refund, as `refund_outdated` does.
 - **Collateral tiers**: 1,000 and 10,000 USDC (the 100 USDC tier stays single-position only). Each leg names a **leg tier** from its
   market's tier list; the leg tier sets that leg's caps and its reserve in its market, exactly as a single position of that tier.
 
 ## 2. Leg rules
 
 - One to four legs, **no two in the same market**.
-- Only markets with a Pyth or Authority mark can be legs. TWAP markets stay single-position, because their wider margin g (15%)
-  and manipulation exposure do not net. The portfolio's market list is public.
+- Only markets with a Pyth or Authority mark can be legs. TWAP-priced markets (none can be created today) would stay
+  single-position, because their wider margin g (15%) and manipulation exposure do not net. The portfolio's market list is public.
 - Per leg: `1 ≤ N ≤ legTier × maxLev` and `N ≤ maxNotional`, the same caps as today with the leg tier as the base.
 - The sum of leg tiers may exceed the collateral; the margin inequality is what binds.
 
@@ -106,7 +111,8 @@ quotient form is smaller because the sum runs over quotients, not over the raw p
 
 ## 8. Size and cost estimates (to be measured in margin PR 2)
 
-- Today's open circuit is 6,071 constraints. A four-leg portfolio open is estimated at **8,000 to 12,000**: one corner per leg instead
+- Today's open circuit is 5,559 constraints on BLS12-381 (`docs/zk-bls12381.md`). A four-leg portfolio open is estimated at
+  **8,000 to 12,000** (estimate of 14 Dec, not redone): one corner per leg instead
   of four, plus four multiply-back checks and range checks on the quotients, plus a nine-input Poseidon.
 - Public inputs: about 38 (per leg: market, band ends, range ends, leg tier, funding snapshot; plus commitment, collateral, slot), or
   about 22 if range ends are packed two to a field element.
@@ -130,5 +136,5 @@ quotient form is smaller because the sum runs over quotients, not over the raw p
 | --- | --- | --- |
 | 0 | this spec and `zk/spec/portfolio.mjs` with tests | this PR |
 | 1 | risk simulation: collateral needed and LP shortfall in grace, separate tiers vs additive vs scenario rule, SOL/BTC/ETH | next |
-| 2 | prototype portfolio open for 2, 3 and 4 legs on BLS12-381: constraints, phone proving time, devnet verify cost | held: needs the BLS12-381 Poseidon and the phone bench |
+| 2 | prototype portfolio open for 2, 3 and 4 legs on BLS12-381: constraints, phone proving time, devnet verify cost | held: needs the phone bench and a commitment construction |
 | 3+ | circuits, program, client | after the audit |

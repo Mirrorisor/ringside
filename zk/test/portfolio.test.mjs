@@ -129,3 +129,20 @@ test('field: every value the circuit compares fits BLS12-381\'s scalar field wit
   assert.ok(b.checkBits + 1n < 255n, `multiply-back check needs ${b.checkBits} bits`);
   assert.ok(b.sumBits + 1n < 255n);
 });
+
+test('one leg: inputs outside the open circuit\'s domain are refused, as by openOk', () => {
+  const C = 999_000_000n;
+  const l = { side: 0n, N: 1_000_000_000n, legTier: C, bandLo: band.bandLo, bandHi: band.bandHi, lo: ranges[0].lo, hi: ranges[0].hi };
+  const cases = [
+    {}, { side: 2n }, { lo: 0n }, { hi: 1n << 96n }, { bandLo: 0n }, { bandHi: 1n << 96n }, { N: 1n << 48n },
+    { C: 1n << 48n }, { maxLev: 101n }, { maxLev: -1n }, { maxNotional: 1n << 48n }, { Fmax: 1n << 80n }, { Fmax: -1n }, { maintBps: 1n << 14n },
+  ];
+  for (const change of cases) {
+    const p = { ...base, C, ...l, ...change };
+    const leg = { side: p.side, N: p.N, legTier: p.C, bandLo: p.bandLo, bandHi: p.bandHi, lo: p.lo, hi: p.hi };
+    const got = portfolioOpenOk({ Fmax: p.Fmax, maintBps: p.maintBps, maxLev: p.maxLev, maxNotional: p.maxNotional, C: p.C, legs: [leg] });
+    const label = Object.keys(change).join() || 'unchanged';
+    assert.equal(got, openOk(p), label);
+    assert.equal(got, label === 'unchanged', label);
+  }
+});
