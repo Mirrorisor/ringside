@@ -64,8 +64,11 @@ test("a full set-up: passkey, type-back, sealed keyring that opens both ways to 
 
   // The passkey is made for this wallet with this keyring's PRF input, then tested once with get() for that passkey only.
   const pk = auth.calls.create[0].publicKey;
-  assert.deepEqual(new Uint8Array(pk.user.id), owner.toBytes());
-  assert.equal(pk.user.name, shortAddress(owner));
+  // A random id per passkey (the same id would replace the wallet's earlier passkey), and a name that still says which wallet.
+  assert.equal(new Uint8Array(pk.user.id).length, 32);
+  assert.notDeepEqual(new Uint8Array(pk.user.id), owner.toBytes());
+  assert.match(pk.user.name, /^devnet \S+ \d{4}-\d{2}-\d{2} #[0-9a-f]{6}$/);
+  assert.ok(pk.user.name.includes(shortAddress(owner)));
   assert.deepEqual(new Uint8Array(pk.extensions.prf.eval.first), setupPrfInput(d));
   assert.equal(auth.calls.get.length, 1);
   assert.deepEqual(auth.calls.get[0].publicKey.allowCredentials.map((a) => new Uint8Array(a.id)), [RAW]);

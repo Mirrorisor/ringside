@@ -27,6 +27,8 @@ export interface Handlers {
   connect(): void;
   disconnect(): void;
   signIn(): void;
+  /** Only from a keyring card's link: wallet sign-in to manage positions opened before the move. */
+  signInOld(): void;
   /** Only from the "Set up private viewing" button: the one place a declined view-key signature is asked for again. */
   setupViewing(): void;
   form(patch: Partial<State["form"]>): void;
@@ -151,7 +153,7 @@ export function mount(root: HTMLElement, watchtowerConfigured = false) {
         h("p", { class: "muted" }, COPY.admin)),
     ]);
 
-    paint("keyring", JSON.stringify([kr.panel, kr.code, kr.manage ?? null, s.step]), () => keyringCard(kr, hd), false);
+    paint("keyring", JSON.stringify([kr.panel, kr.code, kr.manage ?? null, s.step, marketsLoaded(s)]), () => keyringCard(kr, hd, s.step === "needs-signin" && marketsLoaded(s)), false);
 
     const signInShown = walletSignInAllowed(kr.panel);
     paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${walletLabel}|${marketsLoaded(s)}|${signInShown}`, () => {
@@ -545,7 +547,7 @@ function socialSections(root: HTMLElement, s: State, hd: Handlers, soc: SocialVi
 }
 
 /** The passkey card: set-up for a new wallet, unlock for a wallet with a keyring. Nothing when the feature is off. */
-function keyringCard(kr: KeyringView, hd: Handlers): Node[] {
+function keyringCard(kr: KeyringView, hd: Handlers, canSignIn: boolean): Node[] {
   const p = kr.panel;
   const k = hd.keyring;
   const err = (e: string | null) => (e ? h("p", { class: "err", role: "alert" }, e) : null);
@@ -553,6 +555,7 @@ function keyringCard(kr: KeyringView, hd: Handlers): Node[] {
   if (p.mode === "off") return [];
   if (p.mode === "checking") return card(h("p", { class: "muted" }, KEYRING_COPY.checking));
   if (p.mode === "choose") {
+    if (p.paused) return card(h("h2", null, "Passkey"), h("p", { class: "muted" }, KEYRING_COPY.paused));
     if (p.canSetUp) return card(h("h2", null, "Passkey"), h("p", null, KEYRING_COPY.offer), h("button", { onclick: k.setup }, KEYRING_COPY.offerButton));
     if (p.canMove) return card(h("h2", null, "Passkey"), h("p", null, KEYRING_COPY.moveOffer), h("button", { onclick: k.move }, KEYRING_COPY.moveButton));
     return card(h("h2", null, "Passkey"), h("p", { class: "muted" }, KEYRING_COPY.hasPositions));
@@ -566,12 +569,14 @@ function keyringCard(kr: KeyringView, hd: Handlers): Node[] {
           h("label", null, KEYRING_COPY.codeLabel, " ", codeInput = h("input", { autocomplete: "off", spellcheck: "false", autocapitalize: "characters", disabled: p.busy !== null }) as HTMLInputElement),
           " ", h("button", { type: "submit", disabled: p.busy !== null }, p.busy === "code" ? "Unlocking…" : KEYRING_COPY.codeButton))
       : p.order.includes("recovery") ? h("button", { class: "link", onclick: k.openCode, disabled: p.busy !== null }, KEYRING_COPY.codeLink) : null;
-    return card(h("h2", null, KEYRING_COPY.unlockTitle), h("p", null, KEYRING_COPY.unlockBody),
+    return card(h("h2", null, KEYRING_COPY.unlockTitle), h("p", null, p.noPasskeys ? KEYRING_COPY.passkeysOff : KEYRING_COPY.unlockBody),
       p.order.includes("passkey") ? h("button", { class: "primary", onclick: k.unlockPasskey, disabled: p.busy !== null }, p.busy === "passkey" ? "Waiting for your passkey…" : KEYRING_COPY.passkeyButton) : null,
       p.order.includes("wallet") ? h("div", null,
         h("button", { class: p.order.includes("passkey") ? "" : "primary", onclick: k.unlockWallet, disabled: p.busy !== null }, p.busy === "wallet" ? "Waiting for your wallet…" : KEYRING_COPY.walletButton),
         " ", h("span", { class: "muted" }, KEYRING_COPY.walletNote)) : null,
-      code, err(p.error));
+      code, err(p.error),
+      canSignIn ? h("button", { class: "link", onclick: hd.signInOld, disabled: p.busy !== null }, KEYRING_COPY.oldSignIn) : null,
+      h("p", { class: "muted" }, KEYRING_COPY.leaked));
   }
   // set-up
   const st = p.setup;
@@ -642,6 +647,7 @@ function manageCard(m: NonNullable<KeyringView["manage"]>, hd: Handlers): Node[]
       h("button", { onclick: k.manageAddPasskey, disabled: p.busy !== null || p.confirm !== null }, MANAGE_COPY.addPasskey), " ",
       h("button", { onclick: k.manageNewCode, disabled: p.busy !== null || p.confirm !== null }, MANAGE_COPY.newCode)),
     m.passkeyOnly ? h("p", { class: "muted" }, MANAGE_COPY.passkeyOnlyBody) : null,
+    h("p", { class: "muted" }, MANAGE_COPY.leaked),
     m.canAddWallet ? h("div", null, h("p", { class: "muted" }, MANAGE_COPY.addWalletBody),
       h("button", { onclick: k.manageAddWallet, disabled: p.busy !== null || p.confirm !== null }, MANAGE_COPY.addWallet)) : null,
     m.canDropOld ? h("div", null, h("p", { class: "muted" }, MANAGE_COPY.dropOldBody),

@@ -11,8 +11,10 @@
  * - a new passkey is enrolled only after unlocking, gets the same unlock test as at set-up, and takes the slot of an
  *   envelope with the same credential id if there is one (the program replaces it), so the cap of 6 is checked only
  *   for a genuinely new passkey;
- * - a new recovery code replaces the old one (one recovery envelope, zero id), so the old code stops working; it
- *   counts only after the type-back check, as at set-up;
+ * - a new recovery code replaces the old one (one recovery envelope, zero id), so the page stops taking the old code.
+ *   That locks nobody out: the keyring key is unchanged and old envelopes stay in chain history, so whoever has the old
+ *   code (or any removed way in) can still read. The same holds for removing a way in. It counts only after the
+ *   type-back check, as at set-up;
  * - removing a way in is refused when the keyring would drop below one recovery code plus one other way in
  *   (`hasEnoughWaysIn`); the program itself only refuses removing the last envelope;
  * - when each way in was last used is kept on this device only (`LastUse`), never on chain.
@@ -25,7 +27,7 @@ import {
   type EnvelopeKind, type KeyringContext, type KeyringPayload,
 } from "./keyring.js";
 import { createPasskey, getPasskeyPrf, iosWithPrfBug, type CredentialsLike } from "./passkey.js";
-import { sameBytes, shortAddress, typeBack, randomTypeBackGroup, SetupError } from "./setup.js";
+import { sameBytes, newPasskeyUser, typeBack, randomTypeBackGroup, SetupError } from "./setup.js";
 import type { ZkKeys } from "./keys.js";
 import { walletKeyMessage, isSiwsDomain } from "./siws.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
@@ -138,7 +140,7 @@ export async function addPasskey(
 ): Promise<{ envelope: Uint8Array; replaces: boolean }> {
   if (p.userAgent && iosWithPrfBug(p.userAgent)) throw new SetupError("old-ios");
   const prfInput = passkeyPrfInput(k.salt);
-  const made = await createPasskey({ rpId: p.rpId, rpName: p.rpName ?? "Ringside", userId: ctx.owner.toBytes(), userName: shortAddress(ctx.owner), prfInput, credentials: p.credentials });
+  const made = await createPasskey({ rpId: p.rpId, rpName: p.rpName ?? "Ringside", ...newPasskeyUser(ctx), prfInput, credentials: p.credentials });
   try {
     const again = await getPasskeyPrf({ rpId: p.rpId, prfInput, allow: [made.rawId], credentials: p.credentials });
     const same = sameBytes(made.prfOutput, again.prfOutput);
@@ -239,8 +241,8 @@ export function confirmNewRecoveryCode(d: NewCodeDraft, typed: string): ReturnTy
 }
 
 /**
- * The envelope for a confirmed replacement code. putKeyringEnvelopeIx puts it in the recovery slot, so the old code
- * stops working once the transaction lands. Zeroes the draft's secret.
+ * The envelope for a confirmed replacement code. putKeyringEnvelopeIx puts it in the recovery slot, so the keyring
+ * takes the new code from then on (the old envelope stays readable in chain history). Zeroes the draft's secret.
  */
 export function newRecoveryEnvelope(ctx: KeyringContext, k: KeyringData, u: Unlocked, d: NewCodeDraft): Uint8Array {
   if (!d.confirmed) throw new SetupError("not-ready");
