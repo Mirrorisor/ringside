@@ -104,6 +104,7 @@ export const MANAGE_COPY = {
   removed: "Removed from your keyring. Anyone who already had it can still read your positions.",
   cancel: "Cancel",
   dropOld: "Remove the old key",
+  dropUnknown: "One of your positions can't be opened with any key held here, so it may still need the old one. Nothing was changed: close or reclaim that position first.",
   dropOldBody: "No position uses the key from wallet sign-in any more, so you can take it out of your keyring. That does not lock out anyone who already has your sign-in signature: they can still read positions opened with it. Shares and theses sealed with the old key can no longer be opened or proven from this keyring.",
   droppedOld: "The old key is removed.",
   signing: "Waiting for your wallet…",

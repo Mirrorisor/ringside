@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { Keypair } from "@solana/web3.js";
 import { startSetup, confirmRecoveryCode, enrollPasskey, finishSetup, wipeSetup, setupPrfInput } from "../dist/zk/setup.js";
-import { unlockWithRecoveryCode, unlockWithPasskey, dropPrevious, changeKey, findKeySet, lock } from "../dist/zk/waysin.js";
+import { unlockWithRecoveryCode, unlockWithPasskey, dropPrevious, changeKey, findKeySet, lock, countUnopened } from "../dist/zk/waysin.js";
 import { readFileSync } from "node:fs";
 import { openSecrets } from "../dist/zk/keyring.js";
 import { deriveKeysFromSeed, legacySeed } from "../dist/zk/keys.js";
@@ -149,6 +149,10 @@ test("the old key is kept while any unfinished account opens with it, whatever l
   // Open, pending, closed and forfeited accounts all still need their key, listed by the page or not.
   assert.equal(countOpenedByPrevious(r.keySets, ["pendingOpen", "open", "pendingClose", "closed", "forfeited"].map(onOld)), 5);
   assert.equal(countOpenedByPrevious(r.keySets.slice(0, 1), [onOld("open")]), 0, "no previous key, nothing to keep");
+  // A live account that no known key opens can't be said not to need the previous one.
+  const unknown = (status) => ({ account: acct(), status, memo: new Uint8Array(64) });
+  assert.equal(countUnopened(r.keySets, [onNew("open"), onOld("open"), unknown("done")]), 0);
+  assert.equal(countUnopened(r.keySets, [onNew("open"), unknown("open"), unknown("closed")]), 2);
   const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
   const drop = main.slice(main.indexOf("async function manageDropOld("), main.indexOf("function manageCancel("));
   assert.match(drop, /zkAccount\.all\([\s\S]*?dropPrevious\(kctx\(\), keyringData!, unlocked!, countOpenedByPrevious\(keySets,/);
