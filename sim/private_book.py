@@ -195,7 +195,11 @@ def netting_total(pos: list[dict], P: float, g: float, range_total: float) -> fl
     return min(c + worst, range_total)
 
 
-def run(path: np.ndarray, stream: list[list[tuple]], rule: str, g: float, rng: np.random.Generator) -> dict:
+def run(path: np.ndarray, stream: list[list[tuple]], rule: str, g: float, rng: np.random.Generator,
+        fill: float = 1.0, funding: float = 0.0, day: int = 24) -> dict:
+    """One rule on one path. The optional arguments are for sim/private_book_real.py; the defaults are the plain test.
+    fill: new opens stop once this share of LP capital is reserved. funding: share of notional each side pays the vault per
+    step. day: steps in 24 hours."""
     hours = len(path)
     lp = LP0
     pos: list[dict] = []
@@ -217,7 +221,10 @@ def run(path: np.ndarray, stream: list[list[tuple]], rule: str, g: float, rng: n
 
     def settle(p, M, forfeit):
         nonlocal lp
-        pay = payout(p["side"], p["N"], p["C"], p["E"], M, p["tier"] * MAX_PAYOUT_MULT)
+        cap = p["tier"] * MAX_PAYOUT_MULT
+        pay = payout(p["side"], p["N"], p["C"], p["E"], M, cap)
+        if funding:
+            pay = max(0.0, min(cap, p["C"] + p["side"] * p["N"] * (M - p["E"]) / p["E"] - p["N"] * funding * (t - p["opened"])))
         if pay > p["bound"] + 1e-6:
             stats["over_bound"] += 1
         owed = pay - p["C"]            # LP pays the gain beyond the collateral it already holds
@@ -232,7 +239,7 @@ def run(path: np.ndarray, stream: list[list[tuple]], rule: str, g: float, rng: n
 
     for t in range(hours):
         P = float(path[t])
-        trend = 1 if t >= 24 and path[t] >= path[t - 24] else -1
+        trend = 1 if t >= day and path[t] >= path[t - day] else -1
         # existing positions: out of range, refresh, close
         keep = []
         for p in pos:
@@ -277,10 +284,10 @@ def run(path: np.ndarray, stream: list[list[tuple]], rule: str, g: float, rng: n
             E = P * (1 + BAND * (2 * u - 1))      # fill somewhere in the band
             bound_req = max(live_bound(nl, ns, C, tier, bl, lo, hi, g), live_bound(nl, ns, C, tier, bh, lo, hi, g))
             p = dict(side=side, N=N, C=C, E=E, lo=lo, hi=hi, w=w, tier=tier, nl=nl, ns=ns, lazy=lazy,
-                     refreshed=t, oor=0, close_at=t + hold, bound=live_bound(nl, ns, C, tier, E, lo, hi, g))
+                     refreshed=t, opened=t, oor=0, close_at=t + hold, bound=live_bound(nl, ns, C, tier, E, lo, hi, g))
             add = tier * MAX_PAYOUT_MULT if rule == "today" else bound_req
             # every rule checks at request; netting and perfect against their own total plus the new bound
-            if total + add > lp:
+            if total + add > fill * lp:
                 stats["refused"] += 1
                 continue
             pos.append(p)

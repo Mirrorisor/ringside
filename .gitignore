@@ -36,6 +36,8 @@ devnet-deployment.json
 
 # Raw third-party market data (GeckoTerminal); fetch it with the collector script
 sim/data/launch-data.json
+# Raw third-party market data (Binance candles); rebuild it with sim/binance_candles.py
+sim/data/binance-*.json
 
 # Python
 __pycache__/

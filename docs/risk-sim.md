@@ -10,6 +10,10 @@ number of seeds over the line.
 Script: `sim/private_book.py`; results: `sim/results-private-book.json`. It holds itself to the spec's worked numbers
 (`docs/risk-total.md` section 5) before it runs.
 
+**24 Dec 2026: run on real prices** (Binance, 2022 to 2026), see the last section. As written, the range rule passes on BTC and ETH on hourly
+closes and fails on SOL; on 15-minute closes ETH fails too. It passes on all three, at both steps, when new opens stop at 95% of LP
+capital. The choice is still the owner's.
+
 ## What it compares
 
 Four reserve rules on the same price paths and the same stream of would-be traders. Each rule admits its own book: an open goes in
@@ -66,3 +70,55 @@ synthetic paths; LP loss is the mean share of the 1,000,000 USDC starting vault 
   tier × 10 (spec section 7).
 - The insurance that the program now lends against the payout reserve, and refunds of refused or outdated positions, are not modelled.
 - One-hour steps: a forfeit waits one hourly close out of range, longer than the pilot's grace of 300 slots.
+
+## Real prices (24 Dec 2026)
+
+Scripts: `sim/binance_candles.py` (prices) and `sim/private_book_real.py` (runs); results: `sim/results-private-book-real.json`.
+Hourly Binance closes against USDT from 1 Jan 2022 to 23 Dec 2026, one missing hour filled with the last close. Each calendar year,
+and the last 365 days, is its own run with a fresh 1,000,000 USDC vault per market. The stored synthetic results reproduce exactly
+with the same code.
+
+**Range rule, hours in stress, worst of four seeds** (a seed changes the simulated traders, not the prices):
+
+| Market | 2022 | 2023 | 2024 | 2025 | Last 365 days | Under 1% |
+| --- | --- | --- | --- | --- | --- | --- |
+| SOL | 1.46% | 2.05% | 0.98% | 0.92% | 0.49% | FAIL |
+| BTC | 0.37% | 0.33% | 0.25% | 0.11% | 0.24% | pass |
+| ETH | 0.78% | 0.26% | 0.43% | 0.61% | 0.41% | pass |
+
+**All four rules**, worst stress over the five periods. No run of any rule had a shortfall.
+
+| Rule | SOL | BTC | ETH | Capacity |
+| --- | --- | --- | --- | --- |
+| today | 0% | 0% | 0% | 0.10 |
+| range | 2.05% | 0.37% | 0.78% | 0.51 to 0.52 |
+| netting | 4.26% | 1.10% | 1.59% | 0.87 to 0.88 |
+| perfect | 1.47% | 0.18% | 0.32% | 0.89 to 0.91 |
+
+**LP capital over the period**, mean of four seeds, range rule / today's rule. The model pays LPs no fees or funding:
+
+| Period | SOL | BTC | ETH |
+| --- | --- | --- | --- |
+| 2022 | +7% / +2% | +3% / +1% | -2% / -1% |
+| 2023 | -46% / -11% | -21% / -4% | -10% / -1% |
+| 2024 | -1% / -2% | -11% / -3% | -16% / -3% |
+| 2025 | +10% / +3% | +2% / +1% | +3% / +2% |
+| Last 365 days | -2% / +1% | -4% / +1% | 0% / +1% |
+
+### Checks outside the spec
+
+- **Stopping opens early.** With new opens stopped at 95% of LP capital, the worst stress is 0.14% on SOL, 0.00% on BTC and 0.05% on
+  ETH, and capacity is still about 4.9 times today's. At 90% SOL is at 0.06% and capacity about 4.7 times. It does not cut LP losses:
+  SOL in 2023 still loses 43%.
+- **The step length matters.** On 15-minute closes (2025 and the last 365 days only) the worst stress rises to 1.72% on SOL, 0.86% on
+  BTC and 1.51% on ETH, so ETH fails too. With the 95% stop it is 0.06% on SOL and 0.00% on the others. The gate A line needs a stated step.
+- **Trader behaviour** moves LP results, hardly stress: SOL in 2023 averages 1.8% of hours with no trend following and 2.2% with 90%,
+  and the vault loses 42% and 54% (two seeds each).
+- **Funding** at the program's ceiling (0.01% of notional an hour) leaves the vault ahead in every market and period, assuming traders
+  keep coming at that price. SOL still fails on stress.
+
+### What it does not cover
+
+Traders and positions are still simulated, and the vault is always full. Moves inside a step are invisible, and an hourly step is
+longer than the pilot's grace of 300 slots. LP deposits and withdrawals, the claims queue, insurance loans, the bound fee and the
+share cap are not modelled. The candles are a community copy of Binance's public data, not Pyth, and USDT is not exactly USD.

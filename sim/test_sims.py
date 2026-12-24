@@ -6,8 +6,11 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import binance_candles  # noqa: E402
+import numpy as np  # noqa: E402
 import portfolio_margin  # noqa: E402
 import private_book  # noqa: E402
+import private_book_real  # noqa: E402
 
 
 class Candles(unittest.TestCase):
@@ -32,6 +35,28 @@ class LpLoss(unittest.TestCase):
         got = private_book.summarize([row | {"stress_share": 0.02, "lp_pnl": -600_000.0}, row | {"stress_share": 0.005, "lp_pnl": -400_000.0}])
         self.assertAlmostEqual(got["lp_loss_share"], 0.5)
         self.assertEqual(got["seeds_over_line"], 1)
+
+
+class RealPrices(unittest.TestCase):
+    def test_a_missing_candle_repeats_the_last_close(self):
+        rows, filled = binance_candles.fill_gaps({0: 10.0, 3600: 11.0, 10800: 13.0}, 0, 10800, 3600)
+        self.assertEqual(rows, [[3600, 10.0], [7200, 11.0], [10800, 11.0], [14400, 13.0]])
+        self.assertEqual(filled, [7200])
+
+    def test_a_year_holds_the_closes_of_its_own_hours(self):
+        start = 1672531200  # 1 Jan 2023 00:00 UTC, the close of the last hour of 2022
+        rows = np.array([[start + 3600 * i, float(i)] for i in range(-2, 3)])
+        self.assertEqual(private_book_real.closes(rows, "2022", 1).tolist(), [-2.0, -1.0, 0.0])
+        self.assertEqual(private_book_real.closes(rows, "2023", 1).tolist(), [1.0, 2.0])
+
+    def test_opens_stop_at_the_fill_share(self):
+        path = np.full(48, 100.0)
+        peak = {}
+        for fill in (1.0, 0.5):
+            stream = private_book.traders(np.random.default_rng(0), len(path))
+            peak[fill] = private_book.run(path, stream, "range", 0.05, np.random.default_rng(1), fill=fill)["max_total_over_lp"]
+        self.assertGreater(peak[1.0], 0.9)
+        self.assertLess(peak[0.5], 0.55)
 
 
 if __name__ == "__main__":
