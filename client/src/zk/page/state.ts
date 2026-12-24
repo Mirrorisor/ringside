@@ -554,6 +554,18 @@ export function selfFillDue(c: ChainAccount, view: Pick<MarketView, "fillDelaySl
   return slot >= c.requestSlot + BigInt(view.fillDelaySlots) + SELF_FILL_AFTER_SLOTS;
 }
 
+/** The Hermes proxy serves publish times up to this old (hermes-proxy.ts MAX_AGE_SECS). */
+export const PYTH_HISTORY_MAX_SECS = 30 * 86_400;
+/** The offer stops this long before, so that a click near the edge is still served. */
+const PYTH_HISTORY_MARGIN_SECS = 3_600;
+
+/** A due pending close on a Pyth market whose price is further back than the proxy serves: the page says why instead of offering it. */
+export function selfFillTooOld(s: State, p: { account: string; marketId: number; chain: ChainAccount }): boolean {
+  const view = s.views[p.marketId] ?? (p.marketId === s.marketId ? s.market : null);
+  return s.pythFills === true && view?.priceKind === "pyth" && p.chain.status === "pendingClose" && selfFillDue(p.chain, view, s.slot)
+    && s.now - p.chain.closedTs > PYTH_HISTORY_MAX_SECS - PYTH_HISTORY_MARGIN_SECS;
+}
+
 /**
  * Whether the page shows "Fill it now". The wallet is only ever asked after that click, and only after a simulation passed. Offered when the
  * request is due and still pending and not already answered with a final error: a pending open not yet in the authority's stuck range, on an
@@ -565,7 +577,7 @@ export function selfFillOffer(s: State, p: { account: string; marketId: number; 
   const pyth = s.pythFills === true && view?.priceKind === "pyth";
   if (!view || (view.priceKind !== "authority" && !pyth) || !selfFillDue(p.chain, view, s.slot)) return false;
   if ((s.selfFillFinal ?? []).includes(p.account)) return false;
-  if (p.chain.status === "pendingClose") return pyth;
+  if (p.chain.status === "pendingClose") return pyth && !selfFillTooOld(s, p);
   if (view.openWindowSlots === undefined || p.chain.requestSlot === undefined) return false;
   const end = p.chain.requestSlot + BigInt(view.fillDelaySlots ?? 0) + BigInt(view.openWindowSlots);
   return s.slot <= end + STUCK_OPEN_SLOTS;

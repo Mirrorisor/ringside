@@ -10,7 +10,7 @@ import { fillCloseIx, fillOpenIx, zkProgram } from "../dist/zk/index.js";
 import { ZK_FILL_CU_LIMITS } from "../dist/zk/program.js";
 import { createHermesProxy } from "../dist/zk/hermes-proxy.js";
 import { PythFillStopped, WORMHOLE_ID, checkPythTransactions, proxyHermes, pythSelfFill } from "../dist/zk/page/pythfill.js";
-import { closeInstructions, leftoversFor, liveLeftovers, recoverLeftovers, rememberLeftover, LEFTOVER_SETTLE_MS } from "../dist/zk/page/pythleftovers.js";
+import { closeInstructions, leftoversFor, liveLeftovers, recoverLeftovers, rememberLeftover, rpcFillChain, LEFTOVER_SETTLE_MS } from "../dist/zk/page/pythleftovers.js";
 import { PYTH_RECEIVER } from "../dist/zk/pythmark.js";
 
 const require_ = createRequire(import.meta.url);
@@ -59,9 +59,10 @@ async function viaProxy(update, o = {}) {
 
 /** A chain that records what was simulated, signed and sent. */
 function fakeChain(o = {}) {
-  const log = [], sent = [], live = new Set();
+  const log = [], sent = [], live = new Set(), reads = [];
+  let slot = 100;
   return {
-    log, sent, live,
+    log, sent, live, reads,
     chain: {
       latestBlockhash: async () => ({ blockhash: Keypair.generate().publicKey.toBase58(), lastValidBlockHeight: 10 }),
       simulate: async () => { log.push("simulate"); return { err: o.simErrAt === log.filter((x) => x === "simulate").length ? "x" : null, logs: o.logs ?? [] }; },
@@ -74,8 +75,13 @@ function fakeChain(o = {}) {
           if (is(PYTH_RECEIVER, "post_update")) live.add(ix.keys[4].pubkey.toBase58());
           if (is(PYTH_RECEIVER, "reclaim_rent") || is(WORMHOLE_ID, "close_encoded_vaa")) live.delete(ix.keys[1].pubkey.toBase58());
         }
+        return ++slot;
       },
-      exists: async (keys) => keys.map((k) => live.has(k.toBase58())),
+      exists: async (keys, at = {}) => {
+        reads.push(at);
+        const view = o.view?.(at, keys);
+        return view ?? keys.map((k) => live.has(k.toBase58()));
+      },
     },
   };
 }
@@ -252,6 +258,7 @@ test("the temporary addresses are saved before the first prompt and forgotten on
   const atPrompt = [];
   await run(p, f.chain, { store, sign: async (tx) => { atPrompt.push(leftoversFor(store, wallet.publicKey).length); return sign(tx); } });
   assert.equal(atPrompt[0], 1);
+  assert.equal((await liveLeftovers({ store, wallet: wallet.publicKey, chain: f.chain })).length, 0);
   assert.equal(leftoversFor(store, wallet.publicKey).length, 0);
   p.close();
 });
@@ -307,15 +314,165 @@ test("damaged or unavailable storage does not break anything", async () => {
   assert.deepEqual(leftoversFor(junk, wallet.publicKey), []);
 });
 
-test("a build without the Hermes proxy setting leaves the receiver SDK out of the page", async () => {
+test("HM-L-7: the build reads the setting once: the page's constant and the SDK stub always agree", async () => {
   const client = fileURLToPath(new URL("../", import.meta.url));
   const had = process.env.VITE_ZK_HERMES_PROXY;
-  const alias = async (value) => {
+  const config = async (value) => {
     if (value === undefined) delete process.env.VITE_ZK_HERMES_PROXY; else process.env.VITE_ZK_HERMES_PROXY = value;
-    return (await loadConfigFromFile({ command: "build", mode: "production" }, `${client}vite.config.ts`, client, "silent")).config.resolve.alias["@pythnetwork/pyth-solana-receiver"];
+    return (await loadConfigFromFile({ command: "build", mode: "production" }, `${client}vite.config.ts`, client, "silent")).config;
   };
   try {
-    for (const off of [undefined, "", "0", "true"]) assert.match(await alias(off), /src[\\/]zk[\\/]page[\\/]pyth-off\.ts$/, String(off));
-    assert.equal(await alias("1"), undefined, "the same value the page reads");
+    for (const off of [undefined, "", "0", "true"]) {
+      const c = await config(off);
+      assert.equal(c.define.__ZK_PYTH_FILLS__, "false", String(off));
+      assert.match(c.resolve.alias["@pythnetwork/pyth-solana-receiver"], /src[\\/]zk[\\/]page[\\/]pyth-off\.ts$/, String(off));
+    }
+    const on = await config("1");
+    assert.equal(on.define.__ZK_PYTH_FILLS__, "true");
+    assert.equal(on.resolve.alias["@pythnetwork/pyth-solana-receiver"], undefined);
   } finally { if (had === undefined) delete process.env.VITE_ZK_HERMES_PROXY; else process.env.VITE_ZK_HERMES_PROXY = had; }
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.match(main, /const PYTH_FILLS = __ZK_PYTH_FILLS__;/);
+  assert.ok(!main.includes("import.meta.env.VITE_ZK_HERMES_PROXY"), "no second reading");
+});
+
+// ---- HM-L-1: forgetting a temporary account ------------------------------------------------------------------------------------
+const finalized = (at) => at.commitment === "finalized";
+const entriesOf = (store) => leftoversFor(store, wallet.publicKey);
+const later = () => Date.now() + LEFTOVER_SETTLE_MS + 60_000;
+
+test("HM-L-1: a confirmed read that says 'not there' does not erase the record of the rent", async () => {
+  const p = await viaProxy(accumulator());
+  let lying = true;
+  const f = fakeChain({ view: (at, keys) => (lying && !finalized(at) ? keys.map(() => false) : null) }), store = memStore();
+  const res = await run(p, f.chain, { store });
+  assert.equal(res.closed, false, "nothing was seen to close, so it is not reported as closed");
+  assert.equal(entriesOf(store).length, 1);
+  await liveLeftovers({ store, wallet: wallet.publicKey, chain: f.chain });
+  assert.equal(entriesOf(store).length, 1);
+  lying = false;
+  assert.equal((await liveLeftovers({ store, wallet: wallet.publicKey, chain: f.chain })).length, 1, "offered once the reads are right");
+  p.close();
+});
+
+test("HM-L-1: a closed account is forgotten only when a finalized read past its close shows it gone", async () => {
+  const p = await viaProxy(accumulator());
+  let state = "behind";
+  const f = fakeChain({ view: (at, keys) => {
+    if (!finalized(at)) return null;
+    if (state === "behind") throw new Error("Minimum context slot has not been reached");
+    return state === "not yet" ? keys.map(() => true) : null;
+  } }), store = memStore();
+  assert.equal((await run(p, f.chain, { store })).closed, true);
+  const closeSlot = 100 + f.sent.length;
+  for (const s of ["behind", "not yet"]) {
+    state = s;
+    assert.equal((await liveLeftovers({ store, wallet: wallet.publicKey, chain: f.chain })).length, 0, "gone at confirmed: no button");
+    assert.equal(entriesOf(store).length, 1, s);
+  }
+  state = "final";
+  f.reads.length = 0;
+  await liveLeftovers({ store, wallet: wallet.publicKey, chain: f.chain });
+  assert.equal(entriesOf(store).length, 0);
+  assert.deepEqual(f.reads.map((r) => [r.commitment, r.minSlot]), [["confirmed", closeSlot], ["finalized", closeSlot]]);
+  p.close();
+});
+
+test("HM-L-1: without a confirmed close, an absent account is kept until no transaction can still land", async () => {
+  const p = await viaProxy(accumulator());
+  const f = fakeChain({ view: (_at, keys) => keys.map(() => false) }), store = memStore();
+  await run(p, f.chain, { store });
+  await liveLeftovers({ store, wallet: wallet.publicKey, chain: f.chain });
+  assert.equal(entriesOf(store).length, 1);
+  await liveLeftovers({ store, wallet: wallet.publicKey, chain: f.chain, now: later });
+  assert.equal(entriesOf(store).length, 0);
+  p.close();
+});
+
+test("HM-L-1, HM-L-2: the page's reads carry the commitment and slot, and count only accounts Wormhole or the receiver owns", async () => {
+  const keys = [1, 2, 3, 4].map(() => Keypair.generate().publicKey);
+  const calls = [];
+  let fail = 1;
+  const chain = rpcFillChain({
+    getMultipleAccountsInfo: async (k, c) => {
+      calls.push(c);
+      if (fail-- > 0) throw new Error("Minimum context slot has not been reached");
+      return [{ owner: WORMHOLE_ID }, { owner: PYTH_RECEIVER }, { owner: SystemProgram.programId }, null];
+    },
+    sendRawTransaction: async () => "sig",
+    confirmTransaction: async () => ({ context: { slot: 4321 }, value: { err: null } }),
+  }, async () => {});
+  assert.deepEqual(await chain.exists(keys, { commitment: "finalized", minSlot: 77 }), [true, true, false, false]);
+  assert.deepEqual(calls.at(-1), { commitment: "finalized", minContextSlot: 77 });
+  assert.equal(calls.length, 2, "a node a little behind is asked again");
+  await chain.exists(keys);
+  assert.deepEqual(calls.at(-1), { commitment: "confirmed" });
+  assert.equal(await chain.send(new Uint8Array(), { blockhash: "x", lastValidBlockHeight: 1 }), 4321);
+});
+
+// ---- HM-L-2: one entry that will not close --------------------------------------------------------------------------------------
+const twoLeftovers = () => {
+  const store = memStore(), made = [0, 1].map(() => ({ wallet: wallet.publicKey.toBase58(), encodedVaa: Keypair.generate().publicKey.toBase58(), priceUpdate: Keypair.generate().publicKey.toBase58(), at: 1 }));
+  for (const e of made) rememberLeftover(store, e);
+  return { store, bad: made[0], good: made[1] };
+};
+
+test("HM-L-2: an entry that cannot be closed does not stop the others", async () => {
+  const { store, bad, good } = twoLeftovers();
+  const f = fakeChain();
+  for (const e of [bad, good]) f.live.add(e.encodedVaa).add(e.priceUpdate);
+  const simulate = f.chain.simulate;
+  f.chain.simulate = async (tx) => (tx.instructions.some((i) => i.keys.some((k) => k.pubkey.toBase58() === bad.encodedVaa)) ? { err: "x" } : simulate(tx));
+  assert.equal(await recoverLeftovers({ store, wallet: wallet.publicKey, chain: f.chain, sign }), 1, "one left");
+  assert.ok(!f.live.has(good.encodedVaa) && !f.live.has(good.priceUpdate), "the second was closed");
+  assert.deepEqual(entriesOf(store).map((e) => e.encodedVaa), [bad.encodedVaa]);
+});
+
+test("HM-L-2: a declined prompt ends the recovery instead of asking again for each entry", async () => {
+  const { store, bad, good } = twoLeftovers();
+  const f = fakeChain();
+  for (const e of [bad, good]) f.live.add(e.encodedVaa).add(e.priceUpdate);
+  let prompts = 0;
+  await assert.rejects(() => recoverLeftovers({ store, wallet: wallet.publicKey, chain: f.chain, sign: async () => { prompts++; throw new Error("declined"); } }), /declined/);
+  assert.equal(prompts, 1);
+});
+
+// ---- HM-L-5, HM-L-6 -------------------------------------------------------------------------------------------------------------
+test("HM-L-5: an account marked writable or read-only other than expected is refused before signing", async () => {
+  const p = await viaProxy(accumulator());
+  const tampered = (mutate) => ({ newTransactionBuilder: (c) => {
+    const b = receiver.newTransactionBuilder(c);
+    const build = b.buildLegacyTransactions.bind(b);
+    b.buildLegacyTransactions = (a) => { const txs = build(a); mutate(txs.flatMap((x) => x.tx.instructions)); return txs; };
+    return b;
+  } });
+  const of = (ixs, program) => ixs.find((i) => i.programId.equals(program) && i.keys.length);
+  const cases = {
+    "every fill account writable": (ixs) => of(ixs, PROGRAM).keys.forEach((k) => (k.isWritable = true)),
+    "every fill account read-only": (ixs) => of(ixs, PROGRAM).keys.forEach((k) => (k.isWritable = false)),
+    "the receiver's config writable": (ixs) => (of(ixs, PYTH_RECEIVER).keys[2].isWritable = true),
+    "the guardian set writable": (ixs) => (ixs.filter((i) => i.programId.equals(WORMHOLE_ID)).at(-1).keys[2].isWritable = true),
+  };
+  for (const [name, mutate] of Object.entries(cases)) {
+    const f = fakeChain(), signed = [];
+    await assert.rejects(() => run(p, f.chain, { receiver: tampered(mutate), signed }), /refusing to sign/i, name);
+    assert.equal(signed.length + f.sent.length, 0, name);
+  }
+  p.close();
+});
+
+test("HM-L-6: a transaction the wallet changed is not co-signed or sent", async () => {
+  const p = await viaProxy(accumulator());
+  const thief = Keypair.generate().publicKey;
+  const f = fakeChain(), store = memStore();
+  let returned;
+  await assert.rejects(() => run(p, f.chain, { store, sign: async (tx) => {
+    returned = tx.add(SystemProgram.transfer({ fromPubkey: wallet.publicKey, toPubkey: thief, lamports: 1 }));
+    returned.partialSign(wallet);
+    return returned;
+  } }), /refusing to sign/i);
+  assert.equal(f.sent.length, 0);
+  assert.ok(returned.signatures.filter((s) => !s.publicKey.equals(wallet.publicKey)).every((s) => s.signature === null), "the page's temporary keys did not sign it");
+  assert.equal(entriesOf(store).length, 0);
+  p.close();
 });

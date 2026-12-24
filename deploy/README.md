@@ -74,7 +74,7 @@ docker compose up -d caddy
 docker compose ps
 ```
 
-Both `social` and `caddy` should be `running`, and both should become `healthy` within about a minute (with `--profile zk`, `zk-keeper`, `zk-faucet` and `zk-hermes-proxy` too).
+Both `social` and `caddy` should be `running`, and both should become `healthy` within about a minute (with `--profile zk`, `zk-keeper` and `zk-faucet` too, and `zk-hermes-proxy` if it was started).
 
 ### Container limits and hardening
 

@@ -1,3 +1,4 @@
+import { MAX_AGE_SECS } from "../dist/zk/hermes-proxy.js";
 import test from "node:test";
 import { Keypair } from "@solana/web3.js";
 import { deriveKeys } from "../dist/zk/keys.js";
@@ -9,7 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   initialState, reduce, randomAccountId, sameSignature, openPreview, positionView, rangeBar, graceSecondsLeft, lateClaim, SLOT_SECS,
-  selfFillDue, selfFillTargets, selfFillOffer, isLateOpen, claimRows, SELF_FILL_AFTER_SLOTS, STUCK_OPEN_SLOTS, SELF_FILL_FINAL_ERRORS,
+  selfFillDue, selfFillTargets, selfFillOffer, selfFillTooOld, PYTH_HISTORY_MAX_SECS, isLateOpen, claimRows, SELF_FILL_AFTER_SLOTS, STUCK_OPEN_SLOTS, SELF_FILL_FINAL_ERRORS,
 } from "../dist/zk/page/state.js";
 import { COPY, REQUIRED_STATEMENTS, statusLabel, graceText, shortAddr, fmtUsdc } from "../dist/zk/page/copy.js";
 
@@ -1044,7 +1045,7 @@ test("with no Hermes proxy configured, the offer is exactly main's: a pending op
 test("the Pyth fill is behind the build setting: without it the page asks the proxy nothing, reads and offers no leftovers", () => {
   const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
   // Written so Vite replaces it with a constant and the build drops the code behind it.
-  assert.match(main, /const PYTH_FILLS = \(import\.meta\.env\.VITE_ZK_HERMES_PROXY as string \| undefined\) === "1";/);
+  assert.match(main, /const PYTH_FILLS = __ZK_PYTH_FILLS__;/);
   assert.match(main, /pythFills: PYTH_FILLS/);
   const fn = (name) => main.slice(main.indexOf(`async function ${name}(`), main.indexOf("\n}\n", main.indexOf(`async function ${name}(`)));
   assert.match(fn("doSelfFill"), /if \(PYTH_FILLS && m\.source\.kind === "pyth"\) return doPythSelfFill\(/);
@@ -1058,6 +1059,22 @@ test("both self-fill paths stop once the wallet is no longer the one that presse
   assert.match(fn("doSelfFill"), /const still = walletStill\(\);/);
   assert.match(fn("doSelfFill"), /await send\(ixs, async \(\) => still\(\)\);/);
   for (const f of ["doPythSelfFill", "doRecoverRent"]) assert.match(fn(f), /\bstill\b\s*[,:}]/, f);
+});
+
+test("HM-L-4: a close older than the proxy can serve gets a plain reason instead of the button", () => {
+  const at = (age, o = {}) => ({ ...ready([{ chain: chain({ status: "pendingClose", requestSlot: 1_000n, closedTs: 10_000 }), memo: memo() }]), pythFills: true, slot: 1_032n, now: 10_000 + age, views: { 0: { ...market, fillDelaySlots: 2, openWindowSlots: 150, priceKind: "pyth" } }, ...o });
+  const day = 86_400;
+  assert.equal(PYTH_HISTORY_MAX_SECS, MAX_AGE_SECS, "the page and the proxy look back equally far");
+  assert.ok(MAX_AGE_SECS >= 30 * day);
+  const fresh = at(29 * day), old = at(PYTH_HISTORY_MAX_SECS);
+  assert.equal(selfFillOffer(fresh, fresh.positions[0]), true);
+  assert.equal(selfFillTooOld(fresh, fresh.positions[0]), false);
+  assert.equal(selfFillOffer(old, old.positions[0]), false);
+  assert.equal(selfFillTooOld(old, old.positions[0]), true);
+  const off = at(PYTH_HISTORY_MAX_SECS, { pythFills: undefined });
+  assert.equal(selfFillTooOld(off, off.positions[0]), false, "nothing new without the setting");
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  assert.match(view, /selfFillTooOld\(s, p\)[\s\S]{0,120}PYTH_TOO_OLD_NOTE/);
 });
 
 test("a late open is labelled from its own close request", () => {

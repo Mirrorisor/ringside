@@ -267,11 +267,13 @@ The social image carries the program IDL (`/target/idl/ringside_zk_perps.json`),
 
 On a Pyth-priced market a request is filled by posting the one historical Pyth update that follows it. Hermes, which keeps that history, needs `PYTH_API_KEY`, so the page asks this site's `/hermes/*` and the `zk-hermes-proxy` service adds the key. The key never reaches the browser. It is all off unless the page is built with `VITE_ZK_HERMES_PROXY=1`. The page then offers "Fill it now" on a pending open or close that nobody has filled: the trader's wallet posts the update (Wormhole proof, Pyth receiver), fills, and closes the two temporary accounts. The keeper still posts and fills as before; if the proxy is down, the page says the keeper will fill. Defending running grace clocks, and forfeiting, remain the keeper's job. If the clean-up does not happen (tab closed, prompt declined, a late transaction), the page notes the two public addresses in that browser's storage and offers "Recover temporary rent" on the next visit.
 
-The proxy serves one Hermes endpoint (the price update at a time, no older than 2 days) for the configured feeds only, and bounds reply size and time. Limits per minute: 12 requests per client (an IPv6 /64 is one client), 60 upstream requests per IPv6 /48 or IPv4 /24, and 600 upstream requests in all; refused and cached requests use none of the last two, and past half of the 600 a client that already had 3 is held back. Past updates are kept for 30 seconds. It serves only requests that come through Caddy.
+The proxy serves one Hermes endpoint (the price update at a time, no older than 30 days) for the configured feeds only, passes on only the signed update, and bounds reply size and time (3 s upstream). Limits per minute: 12 requests per client (an IPv6 /64 is one client), 60 upstream requests per IPv6 /48 or IPv4 /24, and 600 upstream requests in all; past half of the 600, an IPv6 /32 or IPv4 /24 that already had 3 is held back. Refused and cached requests use none of the upstream counts. At most 16 requests wait on Hermes at once: 2 per client, 4 per /48 or /24, and the last 4 only for a /32 or /24 with none. These keep a few networks from taking everything, not many. Past updates are kept for 30 seconds. It serves only requests that come through Caddy.
+
+It is not part of the `zk` profile: it starts only when named with its own profile, `zk-hermes`.
 
 It reads `zk-hermes.env` only. Without `ZK_HERMES_FEEDS` there it serves the pilot's SOL, BTC and ETH feeds; for a Pyth-priced market on another feed, set `ZK_HERMES_FEEDS` (every feed to serve) and restart the proxy.
 
-**[droplet]** create its env file (a Hermes key of its own keeps the page's traffic off the keeper's quota; the command prompts for the key, so it stays out of the shell history):
+**[droplet]** create its env file. **The key must be one of its own, not the keeper's:** anyone can use up the page's quota, and the keeper needs its own to keep filling and defending. (The command prompts for the key, so it stays out of the shell history.)
 
 ```bash
 cd /opt/ringside/ringside/deploy && read -rsp 'Hermes API key: ' K && echo && (umask 077 && printf 'PYTH_API_KEY=%s\n' "$K" > zk-hermes.env); unset K
@@ -280,11 +282,11 @@ cd /opt/ringside/ringside/deploy && read -rsp 'Hermes API key: ' K && echo && (u
 Then build and start it. `caddy` is rebuilt too, because the `/hermes/*` route is baked into its image:
 
 ```bash
-cd /opt/ringside/ringside/deploy && docker compose --profile zk up -d --build zk-hermes-proxy caddy
+cd /opt/ringside/ringside/deploy && docker compose --profile zk-hermes up -d --build zk-hermes-proxy caddy
 docker compose logs zk-hermes-proxy      # expect: "hermes proxy up on :8794: 3 feed(s)"
 ```
 
-The page calls `/hermes` on its own origin, so the pilot CSP and `ZK_CONNECT_SRC` stay as they are. **[laptop]** add `VITE_ZK_HERMES_PROXY=1` to the page build, then build and copy it as in step 8. To turn the feature off, build the page without it and copy it again; a browser that still has temporary rent to recover gets the button back only in a build that has the setting.
+The page calls `/hermes` on its own origin, so the pilot CSP and `ZK_CONNECT_SRC` stay as they are. **[laptop]** add `VITE_ZK_HERMES_PROXY=1` to the page build, then build and copy it as in step 8. To turn the feature off, run `docker compose stop zk-hermes-proxy`, build the page without the setting and copy it again; a browser that still has temporary rent to recover gets the button back only in a build that has the setting.
 
 Each fill transaction carries its own compute limit: for the signature check 25,000 units per signature in the update plus 40,000, 60,000 for the receiver's post, and for the fill the largest measured use plus 15%.
 
@@ -450,7 +452,7 @@ Every variable Part 3 added or changed:
 | `ZK_FAUCET_KEYPAIR`, `ZK_FAUCET_CLAIMS`, `ZK_FAUCET_PORT` | `zk.env` | optional; defaults `/run/zk/faucet.json`, `/data/zk-faucet/claims.json`, `8792`. The compose file mounts the key and the claims volume at those paths: leave them alone |
 | `VITE_ZK_FAUCET` | laptop, at page build time | where the page's faucet card talks to; default `<origin>/zk-faucet` (what Caddy proxies); `off` hides the card |
 | `VITE_ZK_WATCHTOWER` | laptop, at page build time | `1` makes the page warn before an open the watchtower could not cover (docs/watchtower.md); unset (default), the page says nothing about it |
-| `VITE_ZK_HERMES_PROXY` | laptop, at page build time | `1` offers "Fill it now" on Pyth markets through this site's `/hermes` proxy (see "Hermes proxy"); unset (default) or any other value, the page offers no Pyth fill and asks the proxy nothing |
+| `VITE_ZK_HERMES_PROXY` | laptop, at page build time (shell or `client/.env`) | `1` offers "Fill it now" on Pyth markets through this site's `/hermes` proxy (see "Hermes proxy"); unset (default) or any other value, the page offers no Pyth fill and asks the proxy nothing |
 | `VITE_ZK_PASSKEY_RP_ID` | laptop, at page build time | `app.ringsideperps.com` (the one passkey domain, a constant in `client/src/zk/setup.ts`; it can never change once anyone has enrolled) or `localhost` for a local test. Unset, `off` (default) or any other value: passkeys are off. They are also off on a host outside that domain, on another host than `VITE_RINGSIDE_DOMAIN`, and on mainnet. With passkeys off a wallet that has a keyring still sees it, can unlock with its recovery code or wallet signature, and opens nothing |
 | `VITE_ZK_PASSKEY_SETUP` | laptop, at page build time | `off` stops new set-ups and moves; unlocking and managing keyrings keep working. Use this, not switching passkeys off, to hold back passkeys once anyone has a keyring: a build with passkeys off cannot settle a position that only a passkey opens. An agent kit key (`client/src/agent`) has its own keys and no recovery code: give an agent its own wallet |
 | `VITE_ZK_AUTHORITY` | laptop, at page build time | the pilot authority's public key; the page opens new positions only on markets it runs (unset: no check) |

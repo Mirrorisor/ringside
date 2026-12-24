@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { allowedFeeds, createHermesProxy, hermesUpstream } from "../dist/zk/hermes-proxy.js";
+import { allowedFeeds, createHermesProxy, hermesUpstream, MAX_AGE_SECS } from "../dist/zk/hermes-proxy.js";
 
 const KEY = "test-key-7f3a9c-not-real";
 const SOL = "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d";
@@ -57,7 +57,7 @@ test("everything outside the allowlist is refused without asking Hermes", async 
     "/hermes/v2/price_feeds", `/hermes/v2/updates/price/stream?ids[]=${SOL}`, "/hermes/", `/hermes/v2/updates/price/latest?ids[]=${SOL}`, "/hermes/v2/updates/price/latest/../../price_feeds",
     `/hermes/v2/updates/price/abc?ids[]=${SOL}`, `/hermes/v2/updates/price/-1?ids[]=${SOL}`, `/v2/updates/price/latest?ids[]=${SOL}`,
     `/hermes/v2/updates/price/${past}`, `${fixed()}&extra=1`, `${fixed()}&ids=${SOL}`, at(past, SOL, "&encoding=hex"),
-    at(NOW / 1000 + 3600), at(NOW / 1000 - 2 * 86_400 - 1), at(0),
+    at(NOW / 1000 + 3600), at(NOW / 1000 - MAX_AGE_SECS - 1), at(0),
   ];
   for (const path of refused) {
     const r = await p.get(path);
@@ -235,4 +235,81 @@ test("without a key the service is up and refuses; /health answers", async () =>
   assert.equal((await p.get(fresh())).status, 503);
   assert.equal(p.calls.length, 0);
   await p.close();
+});
+
+// ---- HM-L-3: a few networks cannot take the whole budget or every slot -----------------------------------------------------------
+test("HM-L-3: ten networks at full rate leave room for the next one", async () => {
+  for (const [addr, other] of [[(n, i) => `2001:db8:${n}:${i.toString(16)}::1`, "2001:db9::1"], [(n, i) => `10.${n}.0.${i % 250}`, "192.0.2.1"]]) {
+    const p = await start({ opts: { trustProxy: () => true } });
+    const from = via(p);
+    for (let n = 1; n <= 10; n++) for (let i = 0; i < 100; i++) await from(addr(n, i));
+    assert.ok(p.calls.length <= 330, `half the budget and a few each: ${p.calls.length}`);
+    assert.equal(await from(other), 200);
+    await p.close();
+  }
+});
+
+/** An upstream that answers only when released. */
+function stalled() {
+  const waiting = [];
+  return { upstream: () => new Promise((res) => waiting.push(() => res(upstreamOk()))), release: () => waiting.splice(0).forEach((f) => f()) };
+}
+const tick = () => new Promise((r) => setTimeout(r, 60));
+
+test("HM-L-3: in-flight slots are capped per client and per network, and the last ones are kept for others", async () => {
+  const h = stalled();
+  const p = await start({ upstream: h.upstream, opts: { trustProxy: () => true } });
+  const held = [];
+  const ask = (ip) => { const r = p.get(fresh(), { "x-forwarded-for": ip }); held.push(r); return r; };
+  const served = async (ips) => { const before = p.calls.length; for (const ip of ips) { ask(ip); await tick(); } return p.calls.length - before; };
+  assert.equal(await served(Array(5).fill("10.0.1.1")), 2, "one client");
+  assert.equal(await served(["10.0.1.2", "10.0.1.2", "10.0.1.3"]), 2, "one /24");
+  assert.equal(await served([1, 2, 3, 4, 5].map((i) => `10.0.2.${i}`)), 4);
+  assert.equal(await served([1, 2, 3, 4, 5].map((i) => `10.0.3.${i}`)), 4);
+  assert.equal(await served(["10.0.1.9", "10.0.2.9"]), 0, "the last four are for networks holding none");
+  assert.equal(await served(["10.0.4.1", "10.0.4.2", "10.0.5.1", "10.0.6.1", "10.0.7.1", "10.0.8.1"]), 4);
+  h.release();
+  await Promise.all(held);
+  assert.equal(await served(["10.0.1.1"]), 1, "slots come back");
+  h.release();
+  await held.at(-1);
+  await p.close();
+});
+
+test("HM-L-3: many /48s of one IPv6 /32 count together for the kept share", async () => {
+  const h = stalled();
+  const p = await start({ upstream: h.upstream, opts: { trustProxy: () => true } });
+  const held = [];
+  for (let net = 1; net <= 10; net++) for (let i = 0; i < 2; i++) { held.push(p.get(fresh(), { "x-forwarded-for": `2001:db8:${net}:${i}::1` })); await tick(); }
+  assert.equal(p.calls.length, 12, "the /32 cannot take the kept slots");
+  held.push(p.get(fresh(), { "x-forwarded-for": "192.0.2.1" })); await tick();
+  assert.equal(p.calls.length, 13);
+  h.release();
+  await Promise.all(held);
+  await p.close();
+});
+
+test("HM-L-3: a stalled Hermes holds a slot for a few seconds at most", { timeout: 20_000 }, async () => {
+  const p = await start({ upstream: (_u, init) => new Promise((_res, rej) => init.signal.addEventListener("abort", () => rej(init.signal.reason))) });
+  const t0 = Date.now();
+  assert.equal((await p.get(fresh())).status, 504);
+  assert.ok(Date.now() - t0 < 3_800, `${Date.now() - t0} ms`);
+  await p.close();
+});
+
+test("only the signed update is passed on: nothing else Hermes says reaches the browser", async () => {
+  const reply = (body) => () => new Response(body, { status: 200, headers: { "content-type": "application/json" } });
+  const escaped = [...KEY].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+  for (const extra of [`"note":"${escaped}"`, `"note":"${Buffer.from(KEY).toString("base64")}"`]) {
+    const p = await start({ upstream: reply(`{"binary":{"encoding":"base64","data":["AAAA"]},"parsed":[{}],${extra}}`) });
+    const r = await p.get(at(past));
+    assert.equal(r.status, 200);
+    assert.deepEqual(JSON.parse(r.body), { binary: { encoding: "base64", data: ["AAAA"] } });
+    await p.close();
+  }
+  for (const data of [`["${Buffer.from(KEY).toString("base64")}"]`, `["not base64!"]`, "[]", `"AAAA"`]) {
+    const p = await start({ upstream: reply(`{"binary":{"data":${data}}}`) });
+    assert.equal((await p.get(at(past))).status, 502, data);
+    await p.close();
+  }
 });

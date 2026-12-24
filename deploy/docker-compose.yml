@@ -234,9 +234,10 @@ services:
 
   # Same-origin Hermes proxy for the /private page (Caddy `/hermes/*`), so traders can post the Pyth update that fills their own request. It holds
   # PYTH_API_KEY (deploy/zk-hermes.env, this service only) and nothing else: no zk.env, no keypair, no volume. It serves only the configured Pyth
-  # feeds: ZK_HERMES_FEEDS in that file, or else the pilot's SOL, BTC and ETH. Start: `docker compose --profile zk up -d zk-hermes-proxy`.
+  # feeds: ZK_HERMES_FEEDS in that file, or else the pilot's SOL, BTC and ETH. It has its OWN
+  # profile, so a host running the `zk` profile never starts it: `docker compose --profile zk-hermes up -d zk-hermes-proxy`.
   zk-hermes-proxy:
-    profiles: ["zk"]
+    profiles: ["zk-hermes"]
     build:
       context: ..
       dockerfile: deploy/Dockerfile

@@ -157,5 +157,6 @@ export function durationText(secs: number): string {
   return `${Math.floor(secs / 86_400)}d ${Math.floor((secs % 86_400) / 3600)}h`;
 }
 /** Shown when this browser noted price accounts of this wallet that are still open. */
+export const PYTH_TOO_OLD_NOTE = "This close has waited about 30 days, further back than this page can look up its price. The keeper can still fill it.";
 export const PYTH_LEFTOVER_NOTE = "An earlier fill left temporary price accounts open. Closing them returns their rent to your wallet.";
 export const PYTH_LEFTOVER_BUTTON = "Recover temporary rent";

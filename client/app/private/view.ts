@@ -1,6 +1,6 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
-import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, PYTH_SELF_FILL_NOTE, PYTH_LEFTOVER_NOTE, PYTH_LEFTOVER_BUTTON, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
-import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openOffered, openPreview, positionsByMarket, positionView, watchtowerWarning, preUpgradeView, outdatedView, SESSIONS_UNREAD_COPY, type OutdatedView, type PositionView, type PreUpgradeView, type State } from "./state";
+import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, PYTH_SELF_FILL_NOTE, PYTH_LEFTOVER_NOTE, PYTH_LEFTOVER_BUTTON, PYTH_TOO_OLD_NOTE, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
+import { claimRows, selfFillOffer, selfFillTooOld, lateClaim, leverageCap, marketListed, marketsLoaded, openOffered, openPreview, positionsByMarket, positionView, watchtowerWarning, preUpgradeView, outdatedView, SESSIONS_UNREAD_COPY, type OutdatedView, type PositionView, type PreUpgradeView, type State } from "./state";
 import { isMemecoinMarket, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedFingerprint, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
 import { KEYRING_COPY, walletSignInAllowed, type KeyringPanel } from "../../src/zk/page/keyring";
@@ -334,7 +334,8 @@ function card(s: State, v: PositionView, hd: Handlers, soc: SocialView, coin: st
     kids.push(h("p", { class: "muted" }, SELF_FILL_NOTE));
     if ((s.views[p.marketId] ?? s.market)?.priceKind === "pyth") kids.push(h("p", { class: "muted" }, PYTH_SELF_FILL_NOTE));
     acts.push(h("button", { disabled: !!s.busy, onclick: () => hd.fillNow(p.account) }, SELF_FILL_BUTTON));
-  } else if (c.status === "pendingOpen" || c.status === "pendingClose") acts.push(h("span", { class: "muted" }, "Waiting for the keeper to fill. This takes a few seconds."));
+  } else if (selfFillTooOld(s, p)) acts.push(h("span", { class: "muted" }, PYTH_TOO_OLD_NOTE));
+  else if (c.status === "pendingOpen" || c.status === "pendingClose") acts.push(h("span", { class: "muted" }, "Waiting for the keeper to fill. This takes a few seconds."));
   if (v.canSettle && v.forfeited && asking !== "claim-late") acts.push(h("button", { class: "primary", onclick: () => hd.askConfirm("claim-late", p.account) }, "Claim late (penalty applies)…"));
   else if (v.canSettle && !v.forfeited) acts.push(h("button", { class: "primary", onclick: () => hd.settle(p.account) }, "Settle and collect"));
   if (v.canReclaim) acts.push(h("button", { onclick: () => hd.reclaim(p.account) }, "Done: reclaim rent"));

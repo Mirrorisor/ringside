@@ -34,7 +34,7 @@ import { isLateOpen } from "../../src/zk/page/state";
 import { PythSolanaReceiver } from "@pythnetwork/pyth-solana-receiver";
 import { requestTime } from "../../src/zk/filltarget";
 import { proxyHermes, pythSelfFill, type FillChain, type ReceiverLike } from "../../src/zk/page/pythfill";
-import { liveLeftovers, recoverLeftovers } from "../../src/zk/page/pythleftovers";
+import { liveLeftovers, recoverLeftovers, rpcFillChain } from "../../src/zk/page/pythleftovers";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
 import { openGate, OPEN_GATE_COPY } from "../../src/zk/page/opengate";
@@ -102,8 +102,9 @@ const configured = missing.length === 0 && programId !== null;
 
 // Pyth self-fill: off unless the build says this site serves the Hermes proxy at /hermes (compose service zk-hermes-proxy). Without it the page
 // offers no Pyth fill and reads nothing for one.
-// @ts-ignore Vite replaces this literal expression at build time
-const PYTH_FILLS = (import.meta.env.VITE_ZK_HERMES_PROXY as string | undefined) === "1";
+// VITE_ZK_HERMES_PROXY=1, read once in vite.config.ts, which also leaves the receiver SDK out of the build without it.
+declare const __ZK_PYTH_FILLS__: boolean;
+const PYTH_FILLS = __ZK_PYTH_FILLS__;
 let state: State = initialState({ ok: configured, missing: [...new Set(missing)], markets: startMarkets(socialBase, fallback), pythFills: PYTH_FILLS });
 /** The coin the social service knows the selected market by, or null (a market only found on chain): no feed or thesis call is made for it. */
 const currentCoin = (): string | null => socialCoin(state);
@@ -667,18 +668,7 @@ async function doPythSelfFill(marketId: number, raw: any, source: Extract<PagePr
   if (!done.closed) throw new Error(COPY.pythRentLeft);
 }
 
-function fillChain(): FillChain {
-  const { connection: conn } = chainSetup();
-  return {
-    latestBlockhash: () => conn.getLatestBlockhash("confirmed"),
-    simulate: async (tx) => (await conn.simulateTransaction(new VersionedTransaction(tx.compileMessage()), { sigVerify: false, commitment: "confirmed" })).value,
-    send: async (bytes, bh) => {
-      const sig = await conn.sendRawTransaction(bytes, { skipPreflight: false });
-      if ((await conn.confirmTransaction({ signature: sig, ...bh }, "confirmed")).value.err) throw new Error("The transaction failed on chain.");
-    },
-    exists: async (keys) => (await conn.getMultipleAccountsInfo(keys, "confirmed")).map((i) => i !== null),
-  };
-}
+const fillChain = (): FillChain => rpcFillChain(chainSetup().connection);
 
 /** How many of this wallet's earlier Pyth fills left accounts open (noted in this browser; only public addresses). Asks the wallet nothing. */
 async function readLeftovers() {

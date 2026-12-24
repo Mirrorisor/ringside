@@ -11,7 +11,7 @@ import { bindToBinary } from "../pythbind.js";
 import { PYTH_RECEIVER } from "../pythmark.js";
 import { ZK_FILL_CU_LIMITS } from "../program.js";
 import { checkPythClose, checkPythTransactions, PythFillStopped, WORMHOLE_ID, type PythPlan } from "./pythcheck.js";
-import { closeLive, CU_PRICE, forgetLeftover, rememberLeftover, submitChecked, type FillChain, type LeftoverStore } from "./pythleftovers.js";
+import { closeLive, CU_PRICE, forgetLeftover, rememberLeftover, submitChecked, updateLeftover, type FillChain, type LeftoverStore } from "./pythleftovers.js";
 import { COPY } from "./copy.js";
 
 export { checkPythClose, checkPythTransactions, PythFillStopped, WORMHOLE_ID, type FillChain };
@@ -121,20 +121,25 @@ export async function pythSelfFill(o: PythSelfFill): Promise<{ closed: boolean }
   const left = { wallet: o.wallet.toBase58(), encodedVaa: encodedVaa.toBase58(), priceUpdate: priceUpdate!.toBase58(), at: Date.now() };
   if (o.store) rememberLeftover(o.store, left);
 
-  let closed = false, unsure = false;
+  let closed = false, sent = false, slot: number | undefined;
+  const seen = (at: number) => { slot = at; if (o.store) updateLeftover(o.store, left.encodedVaa, { slot: at }); };
   try {
     for (let i = 0; i < built.length; i++) {
-      // Checked as a whole set each time, with the bytes about to be signed in their place.
-      let sending = false;
-      try { await submitChecked(o, built[i].tx, built[i].signers, () => checkPythTransactions(built.map((b) => b.tx), plan), () => { sending = true; }); }
-      catch (e) { unsure = sending; throw e; } // a send that failed may still land
+      // Checked as a whole set each time, with the transaction about to be signed or sent in its place.
+      const check = (tx: Transaction) => checkPythTransactions(built.map((b, j) => (j === i ? tx : b.tx)), plan);
+      seen(await submitChecked(o, built[i].tx, built[i].signers, check, () => { sent = true; }));
     }
   } finally {
     try {
-      await closeLive(o, encodedVaa, priceUpdate!);
-      closed = !(await o.chain.exists([encodedVaa, priceUpdate!])).some(Boolean);
+      const done = await closeLive(o, encodedVaa, priceUpdate!, slot);
+      if (done) {
+        seen(done.slot);
+        if (done.both && o.store) updateLeftover(o.store, left.encodedVaa, { closed: true });
+        closed = !(await o.chain.exists([encodedVaa, priceUpdate!], { minSlot: done.slot })).some(Boolean);
+      }
     } catch { /* still there, or unknown: the entry stays for the next visit */ }
-    if (closed && !unsure && o.store) forgetLeftover(o.store, left.encodedVaa);
+    // Nothing was sent, so nothing can exist or land. Otherwise the entry goes only once a finalized read shows both gone (liveLeftovers).
+    if (!sent && o.store) forgetLeftover(o.store, left.encodedVaa);
   }
   return { closed };
 }

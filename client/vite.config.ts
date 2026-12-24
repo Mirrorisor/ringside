@@ -52,7 +52,7 @@ function toolPage() {
 const benchOn = () => toolPage()?.name === "bench";
 const spikeOn = () => toolPage()?.name === "passkey-spike";
 const provingOn = () => pilotOn() || benchOn();
-// The pilot page's Pyth fill (app/private/main.ts reads the same value): without the Hermes proxy the receiver SDK is replaced by a stub.
+// The pilot page's Pyth fill, from the shell or client/.env*. This one reading sets the page's constant and, without the proxy, stubs the SDK.
 const hermesProxyOn = () => (process.env.VITE_ZK_HERMES_PROXY ?? loadEnv(process.env.NODE_ENV ?? "production", process.cwd(), "VITE_").VITE_ZK_HERMES_PROXY) === "1";
 let outDir = "";
 const pilotEntry = (): Plugin => ({
@@ -134,6 +134,7 @@ export default defineConfig({
     "process.env": {}, global: "globalThis",
     // The pilot page refuses proving files other than the ones present here at build time (run `npm run zk:artifacts` first).
     __ZK_PROVING_HASHES__: JSON.stringify(provingOn() ? provingHashes(resolve(__dirname, "app/public/zk")) : {}),
+    __ZK_PYTH_FILLS__: JSON.stringify(hermesProxyOn()),
   },
   build: { outDir: toolPage()?.outDir ?? "../dist-app", copyPublicDir: !toolPage(), emptyOutDir: true, target: "es2022", rollupOptions: { input: inputs() } },
   optimizeDeps: { esbuildOptions: { target: "es2022" } },

@@ -152,7 +152,7 @@ test("OC-17b: backup.sh refuses to write a plaintext backup unless BACKUP_REQUIR
 test("the Hermes proxy service: hardened, never published, and the only new holder of a Hermes key file", () => {
   const compose = read("deploy/docker-compose.yml");
   const svc = compose.slice(compose.indexOf("  zk-hermes-proxy:"), compose.indexOf("volumes:\n  ringside-data"));
-  for (const need of [/profiles: \["zk"\]/, /target: zk-keeper/, /read_only: true/, /cap_drop: \[ALL\]/, /no-new-privileges:true/, /mem_limit: /, /pids_limit: /, /healthcheck:/, /HERMES_TRUSTED_PROXY: caddy/, /path: zk-hermes\.env\n\s+required: false/])
+  for (const need of [/profiles: \["zk-hermes"\]/, /target: zk-keeper/, /read_only: true/, /cap_drop: \[ALL\]/, /no-new-privileges:true/, /mem_limit: /, /pids_limit: /, /healthcheck:/, /HERMES_TRUSTED_PROXY: caddy/, /path: zk-hermes\.env\n\s+required: false/])
     assert.match(svc, need);
   assert.ok(!/^\s+(ports|volumes):/m.test(svc), "no published port, no mounted key");
   assert.ok(!/zk-keeper\.env/.test(svc));
