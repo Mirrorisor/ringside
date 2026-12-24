@@ -520,7 +520,8 @@
       "name": "disable_session",
       "docs": [
         "Owner only: ends a session at once, without moving money (so it works even if the float account is frozen). The",
-        "key can open and manage nothing afterwards. `revoke_session` returns the float and rent whenever that can be done."
+        "key can open and manage nothing afterwards. `revoke_session` returns the float and rent whenever that can be done.",
+        "`session_created_slot` is the slot the session was created in; this works in that slot too."
       ],
       "discriminator": [
         210,
@@ -542,7 +543,12 @@
           "writable": true
         }
       ],
-      "args": []
+      "args": [
+        {
+          "name": "session_created_slot",
+          "type": "u64"
+        }
+      ]
     },
     {
       "name": "execute_insurance_sweep",
@@ -5953,6 +5959,28 @@
             }
           },
           {
+            "name": "opener_session",
+            "docs": [
+              "The session that opened this position (its PDA), or the default key for one the owner opened."
+            ],
+            "type": "pubkey"
+          },
+          {
+            "name": "opener_created_slot",
+            "docs": [
+              "The slot that session was created in; 0 for one the owner opened."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "created_slot",
+            "docs": [
+              "The slot this account was created in: set by the open request and never changed after. An account address used again",
+              "after `close_account` gets a later one."
+            ],
+            "type": "u64"
+          },
+          {
             "name": "_reserved",
             "docs": [
               "Zeroed; room for later fields without a resize."
@@ -5960,7 +5988,7 @@
             "type": {
               "array": [
                 "u8",
-                7
+                71
               ]
             }
           }
@@ -6237,7 +6265,7 @@
       "name": "ZkMarketExt",
       "docs": [
         "Per-market extension (`[\"zkmktext\", market]`), created by `init_market_ext`. A separate account because `ZkMarket`",
-        "has no spare bytes and is live on devnet at its current size. 8 + 1672 bytes."
+        "has no spare bytes. 8 + 1736 bytes."
       ],
       "type": {
         "kind": "struct",
@@ -6327,7 +6355,7 @@
             "type": {
               "array": [
                 "u8",
-                22
+                86
               ]
             }
           }
@@ -6444,7 +6472,7 @@
           {
             "name": "mint",
             "docs": [
-              "The float's mint; only markets of this mint can be opened on."
+              "The float's mint; the session acts only on markets of this mint."
             ],
             "type": "pubkey"
           },
@@ -6512,7 +6540,7 @@
             "type": {
               "array": [
                 "u8",
-                32
+                64
               ]
             }
           }
