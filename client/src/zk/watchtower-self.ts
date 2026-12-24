@@ -138,7 +138,7 @@ export function planSelf(o: Opening, s: WatchedState | undefined, keys: readonly
   if (!a.market.equals(o.market)) return { kind: "alert", ...base, reason: "wrongMarket" };
   const e = s!.entry;
   const same = (x: Uint8Array, y: Uint8Array) => x.length === y.length && x.every((v, i) => v === y[i]);
-  if (!e || !keys.some((k) => k.equals(e.refresher)) || !same(e.commitment, a.commitment)) return { kind: "alert", ...base, reason: "notDelegated" };
+  if (!e || !keys.some((k) => k.equals(e.refresher)) || !same(e.commitment, a.commitment) || e.accountCreatedSlot !== a.createdSlot) return { kind: "alert", ...base, reason: "notDelegated" };
   const m = s!.market;
   if (!m) return { kind: "skip", ...base, reason: "market" };
   if (m.mark === undefined || m.mark <= 0n) return { kind: "skip", ...base, reason: "noMark" };
