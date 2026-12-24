@@ -267,6 +267,40 @@ test("the directory store survives a restart, replaces atomically and sets aside
   }
 });
 
+test("an upload is stored with the account's creation slot, and the same bytes are checked again for a later account", async () => {
+  const account = { createdSlot: 77n };
+  const d = deps({ chain: { account } });
+  const l = ladder();
+  assert.equal((await run(l, d)).ok, true);
+  assert.equal(d.store.get(ACCOUNT).life, 77n);
+  const checked = d.calls.length;
+  assert.equal((await run(l, d, upload(l, NOW + 1))).ok, true);
+  assert.equal(d.calls.length, checked, "the same account: its proofs were checked when stored");
+  account.createdSlot = 78n;
+  assert.equal((await run(l, d, upload(l, NOW + 2))).ok, true);
+  assert.equal(d.calls.length, 2 * checked);
+  assert.equal(d.store.get(ACCOUNT).life, 78n);
+});
+
+test("the directory store keeps the creation slot across restarts, set aside or not", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wt-life-"));
+  try {
+    new LadderDir(dir).put(encodeLadder(ladder()), NOW, 500, 123_456_789n);
+    const t = new LadderDir(dir);
+    assert.deepEqual([t.get(ACCOUNT).issued, t.get(ACCOUNT).slot, t.get(ACCOUNT).life], [NOW, 500, 123_456_789n]);
+    assert.equal(t.setAside(ACCOUNT, "gone", NOW), true);
+    const u = new LadderDir(dir);
+    assert.equal(u.aside(ACCOUNT).life, 123_456_789n);
+    assert.equal(u.restore(ACCOUNT).life, 123_456_789n);
+    assert.equal(new LadderDir(dir).get(ACCOUNT).life, 123_456_789n);
+    // No slot known: the creation slot is still kept.
+    new LadderDir(dir).put(encodeLadder(ladder()), NOW, 0, 9n);
+    assert.deepEqual([new LadderDir(dir).get(ACCOUNT).slot, new LadderDir(dir).get(ACCOUNT).life], [0, 9n]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("signature and header parsing never throw", () => {
   assert.equal(signedBy(ACCOUNT, new Uint8Array(1), "%%%"), false);
   assert.equal(signedBy(ACCOUNT, new Uint8Array(1), "A".repeat(200)), false);

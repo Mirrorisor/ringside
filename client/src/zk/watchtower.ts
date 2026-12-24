@@ -35,6 +35,8 @@ export interface WatchAccount {
   /** The proof version and key fingerprint the position was opened under. */
   proofVersion?: number;
   keysFingerprint?: ArrayLike<number>;
+  /** The slot the account was created in: an address used again after a close is another account. */
+  createdSlot?: bigint;
   seq: bigint;
   commitment: Uint8Array;
   paramsVersion: number;
@@ -56,6 +58,8 @@ export interface WatchEntry {
 }
 
 export interface Watched {
+  /** The creation slot of the account the ladder was stored for; undefined when it was not recorded. */
+  life?: bigint;
   ladder: LadderHeader & { proofs?: Ladder["proofs"] };
   /** Reads one proof where the ladder is held without them (the store). */
   proofAt?: (seq: bigint, range: number) => ProofBytes | undefined;
@@ -73,7 +77,7 @@ export type DropReason =
   | "closed" // not Open and not PendingClose: closed, forfeited, settled
   | "outdated" // opened under other proofs than the program accepts: the program refuses every refresh of it
   | "owner" // the account's owner or market differs from the ladder's
-  | "commitment" // the position's commitment changed (a new position under the same account)
+  | "commitment" // the position's commitment or creation slot differs (a new position under the same account)
   | "params" // the position's params_version differs from the ladder's
   | "entry" // the refresher entry is gone, names another key, or holds another commitment
   | "width" // the ladder's width is not one of the position's
@@ -180,7 +184,7 @@ export function planOne(w: Watched, watchtower: PublicKey, now: number, blocked?
   if (a.status !== "Open" && a.status !== "PendingClose") return drop("closed");
   if (proofOutdated(a, accepted)) return drop("outdated");
   if (!a.owner.equals(l.owner) || !a.market.equals(l.market)) return drop("owner");
-  if (!sameBytes(a.commitment, l.commitment)) return drop("commitment");
+  if (!sameBytes(a.commitment, l.commitment) || (w.life !== undefined && a.createdSlot !== w.life)) return drop("commitment");
   if (a.paramsVersion !== l.paramsVersion) return drop("params");
   const ours = pool ? pool.has(l.watchtower) : l.watchtower.equals(watchtower);
   if (!ours || !w.entry || !w.entry.refresher.equals(l.watchtower) || !sameBytes(w.entry.commitment, a.commitment)) return drop("entry");

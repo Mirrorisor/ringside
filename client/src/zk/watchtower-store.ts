@@ -23,6 +23,8 @@ export interface StoredLadder {
   issued: number;
   /** The context slot of the upload's chain read: an older read says nothing against this ladder. 0 when unknown. */
   slot: number;
+  /** The creation slot of the account the upload was checked against; undefined when it was not recorded. */
+  life?: bigint;
   /** Set by the pass while no row of the ladder can be used (memory only). */
   spent?: boolean;
   /** Set by the pass while the chain says the ladder is dead (memory only): it then counts against no position cap. */
@@ -70,8 +72,8 @@ export interface LadderStore {
   get(account: PublicKey): StoredLadder | undefined;
   /** The proof for `seq` and range index of the account's ladder, read now and checked against the ladder's hash. */
   proof(account: PublicKey, seq: bigint, range: number): ProofBytes | undefined;
-  /** Stores (or replaces) the account's ladder, with the upload's signed time and read slot. A set-aside copy goes. */
-  put(bytes: Uint8Array, issued?: number, slot?: number): StoredLadder;
+  /** Stores (or replaces) the account's ladder, with the upload's signed time, read slot and the account's creation slot. A set-aside copy goes. */
+  put(bytes: Uint8Array, issued?: number, slot?: number, life?: bigint): StoredLadder;
   /** Removes the account's ladder and any set-aside copy, for the owner's delete; true when there was one. */
   delete(account: PublicKey): boolean;
   /**
@@ -106,11 +108,11 @@ export interface LadderStore {
 }
 
 const EXT = ".rswl";
-/** The upload time sits beside the ladder in `<account>.rswl.issued`, as decimal unix seconds. */
+/** The upload time sits beside the ladder in `<account>.rswl.issued`, as decimal unix seconds, then the read slot and the account's creation slot. */
 const ISSUED = ".issued";
 /** A delete is kept in `<account>.deleted`, as "<delete issued> <owner>", until no signed message from before it is fresh. */
 const DELETED = ".deleted";
-/** A set-aside ladder is `<account>.aside`, with when, why, its upload time and slot in `<account>.aside.meta`. */
+/** A set-aside ladder is `<account>.aside`, with when, why, its upload time and slots in `<account>.aside.meta`. */
 const ASIDE = ".aside";
 const ASIDE_META = ".aside.meta";
 
@@ -128,10 +130,13 @@ function parseTombstone(text: string): Tombstone | undefined {
   }
 }
 
-function entry(bytes: Uint8Array, issued = 0, slot = 0): StoredLadder {
+function entry(bytes: Uint8Array, issued = 0, slot = 0, life?: bigint): StoredLadder {
   const { proofs: _, ...ladder } = decodeLadder(bytes);
-  return { ladder, hash: ladderHash(bytes), size: bytes.length, issued, slot };
+  return { ladder, hash: ladderHash(bytes), size: bytes.length, issued, slot, ...(life === undefined ? {} : { life }) };
 }
+
+/** The text of the `.issued` file beside a ladder. */
+const issuedText = (e: StoredLadder): string => (e.life === undefined ? (e.slot ? `${e.issued} ${e.slot}` : String(e.issued)) : `${e.issued} ${e.slot} ${e.life}`);
 
 /** The delete covers a ladder uploaded at `issued` by that owner: it was signed at or after the upload. */
 const covers = (t: Tombstone | undefined, e: StoredLadder): boolean => !!t && t.owner.equals(e.ladder.owner) && t.issued >= e.issued && e.issued > 0;
@@ -218,8 +223,8 @@ export class MemoryLadderStore implements LadderStore {
     this.rows.set(account, e);
     this.blobs.set(account, bytes);
   }
-  put(bytes: Uint8Array, issued = 0, slot = 0): StoredLadder {
-    const e = entry(bytes, issued, slot);
+  put(bytes: Uint8Array, issued = 0, slot = 0, life?: bigint): StoredLadder {
+    const e = entry(bytes, issued, slot, life);
     const k = e.ladder.account.toBase58();
     this.add(k, e, Uint8Array.from(bytes));
     this.dropAside(k);
@@ -354,8 +359,8 @@ export class LadderDir extends MemoryLadderStore {
         const k = e.ladder.account.toBase58();
         if (`${k}${EXT}` !== name) throw new Error("file name does not match its account");
         try {
-          const t = /^([0-9]{1,12})(?: ([0-9]{1,15}))?$/.exec(readFileSync(`${path}${ISSUED}`, "utf8"));
-          if (t) { e.issued = Number(t[1]); e.slot = Number(t[2] ?? 0); }
+          const t = /^([0-9]{1,12})(?: ([0-9]{1,15})(?: ([0-9]{1,20}))?)?$/.exec(readFileSync(`${path}${ISSUED}`, "utf8"));
+          if (t) { e.issued = Number(t[1]); e.slot = Number(t[2] ?? 0); if (t[3]) e.life = BigInt(t[3]); }
         } catch {
           // no time recorded: 0, so any fresh delete applies
         }
@@ -372,8 +377,9 @@ export class LadderDir extends MemoryLadderStore {
       if (!name.endsWith(ASIDE)) continue;
       const k = name.slice(0, -ASIDE.length);
       try {
-        const m = JSON.parse(readFileSync(join(dir, k + ASIDE_META), "utf8")) as { at: number; reason: string; issued: number; slot: number };
-        const e = entry(new Uint8Array(readFileSync(join(dir, name))), Number(m.issued) || 0, Number(m.slot) || 0);
+        const m = JSON.parse(readFileSync(join(dir, k + ASIDE_META), "utf8")) as { at: number; reason: string; issued: number; slot: number; life?: string };
+        const life = typeof m.life === "string" && /^[0-9]{1,20}$/.test(m.life) ? BigInt(m.life) : undefined;
+        const e = entry(new Uint8Array(readFileSync(join(dir, name))), Number(m.issued) || 0, Number(m.slot) || 0, life);
         if (e.ladder.account.toBase58() !== k || this.rows.has(k) || covers(this.gone.get(k), e)) this.unlink(k, ASIDE, ASIDE_META);
         else this.asides.set(k, { ...e, at: Number(m.at) || 0, reason: String(m.reason) });
       } catch {
@@ -395,11 +401,11 @@ export class LadderDir extends MemoryLadderStore {
     }
   }
 
-  override put(bytes: Uint8Array, issued = 0, slot = 0): StoredLadder {
-    const e = entry(bytes, issued, slot);
+  override put(bytes: Uint8Array, issued = 0, slot = 0, life?: bigint): StoredLadder {
+    const e = entry(bytes, issued, slot, life);
     const k = e.ladder.account.toBase58();
     // The time first: a crash between the two writes leaves the old ladder with the newer time, which only makes old deletes stricter.
-    writeAtomic(this.dir, `${k}${EXT}${ISSUED}`, Buffer.from(slot ? `${e.issued} ${slot}` : String(e.issued)));
+    writeAtomic(this.dir, `${k}${EXT}${ISSUED}`, Buffer.from(issuedText(e)));
     writeAtomic(this.dir, `${k}${EXT}`, bytes);
     this.rows.set(k, e);
     this.dropAside(k);
@@ -437,7 +443,7 @@ export class LadderDir extends MemoryLadderStore {
   }
 
   protected override moveAside(account: string, e: AsideLadder): boolean {
-    writeAtomic(this.dir, account + ASIDE_META, Buffer.from(JSON.stringify({ at: e.at, reason: e.reason, issued: e.issued, slot: e.slot })));
+    writeAtomic(this.dir, account + ASIDE_META, Buffer.from(JSON.stringify({ at: e.at, reason: e.reason, issued: e.issued, slot: e.slot, life: e.life?.toString() })));
     try {
       renameSync(join(this.dir, account + EXT), join(this.dir, account + ASIDE));
     } catch (err) {
@@ -451,7 +457,7 @@ export class LadderDir extends MemoryLadderStore {
   }
 
   protected override moveBack(account: string, e: StoredLadder): boolean {
-    writeAtomic(this.dir, `${account}${EXT}${ISSUED}`, Buffer.from(e.slot ? `${e.issued} ${e.slot}` : String(e.issued)));
+    writeAtomic(this.dir, `${account}${EXT}${ISSUED}`, Buffer.from(issuedText(e)));
     try {
       renameSync(join(this.dir, account + ASIDE), join(this.dir, account + EXT));
     } catch (err) {

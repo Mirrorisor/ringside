@@ -234,3 +234,10 @@ test("the planner only ever plans a refresh: no forfeit, observation, close or t
   }
   assert.deepEqual([...kinds].sort().filter((k) => !["alert", "drop", "refresh", "skip"].includes(k)), []);
 });
+
+test("a ladder stored for one creation slot is not used for an account created in another", () => {
+  const at = (createdSlot) => { const w = watched(); return plan({ ...w, life: 100n, account: { ...w.account, createdSlot } }); };
+  assert.notEqual(at(100n).kind, "drop");
+  assert.deepEqual([at(101n).kind, at(101n).reason], ["drop", "commitment"]);
+});
+

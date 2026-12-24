@@ -111,19 +111,21 @@ interface Memory {
   missing: Set<string>;
   /** Position -> a refresh sent and not yet known to have landed. */
   sent: Map<string, Sent>;
+  /** Position -> the creation slot of the account its stored ladder was for. */
+  lives: Map<string, bigint>;
 }
 interface Sent { hash: string; seq: bigint; range: number; refresher: PublicKey; signatures: string[] }
 const memories = new WeakMap<LadderStore, Memory>();
 function memoryOf(store: LadderStore): Memory {
   let m = memories.get(store);
-  if (!m) memories.set(store, (m = { drops: new Map(), inFlight: new Map(), missing: new Set(), sent: new Map() }));
+  if (!m) memories.set(store, (m = { drops: new Map(), inFlight: new Map(), missing: new Set(), sent: new Map(), lives: new Map() }));
   return m;
 }
 
 /** The chain says this ladder's own position (same owner and commitment) is over: no later read can say otherwise. */
-function finished(st: WatchedState, l: LadderHeader): boolean {
+function finished(st: WatchedState, l: LadderHeader, life?: bigint): boolean {
   const a = st.account;
-  return !!a && FINAL.includes(a.status) && a.owner.equals(l.owner)
+  return !!a && FINAL.includes(a.status) && a.owner.equals(l.owner) && (life === undefined || a.createdSlot === life)
     && a.commitment.length === l.commitment.length && a.commitment.every((x, i) => x === l.commitment[i]);
 }
 
@@ -147,6 +149,16 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
   const log = d.log ?? (() => {});
   const memory = memoryOf(d.store);
   let stored = d.store.all();
+  // A ladder for a later account at an address starts with nothing remembered about the earlier one.
+  for (const s of stored) {
+    if (s.life === undefined) continue;
+    const k = s.ladder.account.toBase58(), was = memory.lives.get(k);
+    if (was !== undefined && was !== s.life) {
+      d.backoff.succeeded(s.ladder.account);
+      for (const kept of [memory.drops, memory.inFlight, memory.sent]) kept.delete(k);
+    }
+    memory.lives.set(k, s.life);
+  }
   const res: PassResult = { now: 0, covered: stored.length, refreshed: 0, failed: 0, dropped: 0, forfeited: [], outdated: [], fmaxChanged: [], deferred: 0, unconfirmed: 0, restored: 0, errors: 0 };
   const step = <T>(what: string, account: PublicKey, work: () => T): T | undefined => {
     try {
@@ -184,7 +196,7 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
   const stateOf = (account: PublicKey): WatchedState => states.get(account.toBase58()) ?? { entry: null };
   const watched: Watched[] = stored.filter((s) => states.has(s.ladder.account.toBase58())).map((s) => {
     const st = stateOf(s.ladder.account);
-    return { ladder: s.ladder, hash: s.hash, account: st.account, entry: st.entry, market: st.market, proofAt: (seq, range) => d.store.proof(s.ladder.account, seq, range) };
+    return { ladder: s.ladder, hash: s.hash, life: s.life, account: st.account, entry: st.entry, market: st.market, proofAt: (seq, range) => d.store.proof(s.ladder.account, seq, range) };
   });
   const actions = planWatch({ watchtower: d.watchtower, pool: d.pool, proof: d.proof, now, watched, blocked: d.backoff.blocked });
   res.errors! += actions.filter((a) => a.kind === "skip" && a.reason === "error").length;
@@ -307,7 +319,7 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
     const slot = st.slot ?? read.slot;
     // Only the ladder this pass looked at, on a read no older than its upload's.
     if (held?.hash !== a.hash || slot < held.slot) continue;
-    const final = finished(st, held.ladder);
+    const final = finished(st, held.ladder, held.life);
     if (!final && res.rpcFault) { memory.drops.delete(a.account.toBase58()); continue; }
     if (!confirmed(memory, a, slot)) continue;
     const forfeited = a.reason === "closed" && st.account?.status === "Forfeited";
@@ -332,12 +344,12 @@ export async function runWatchPass(d: ServiceDeps, told: Set<string>): Promise<P
       const st = stateOf(account);
       const slot = st.slot ?? read.slot;
       if (slot < s.slot) return;
-      if (finished(st, s.ladder)) {
+      if (finished(st, s.ladder, s.life)) {
         if (confirmed(memory, { kind: "drop", account, hash: s.hash, reason: "closed" }, slot)) d.store.delete(account);
         return;
       }
       if (!st.market) return;
-      const a = planOne({ ladder: s.ladder, hash: s.hash, account: st.account, entry: st.entry, market: st.market, proofAt: () => undefined }, d.watchtower, now, undefined, d.pool, d.proof);
+      const a = planOne({ ladder: s.ladder, hash: s.hash, life: s.life, account: st.account, entry: st.entry, market: st.market, proofAt: () => undefined }, d.watchtower, now, undefined, d.pool, d.proof);
       if (a.kind === "drop" || !uploadAfterDelete(s.issued, d.store.tombstone(account), s.ladder.owner) || d.room?.(s.ladder, s.size) === false) return;
       if (!d.store.restore(account)) return;
       res.restored!++;
