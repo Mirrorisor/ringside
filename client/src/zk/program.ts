@@ -46,7 +46,7 @@ export const ATA_CREATE_CU = 40_000;
 export const ZK_CU_LIMITS = {
   requestOpen: 227_000,
   refresh: 187_000,
-  refreshDelegated: 189_000,
+  refreshDelegated: 190_000,
   settle: 210_000 + ATA_CREATE_CU,
   settleAndClose: 214_000 + ATA_CREATE_CU,
 } as const;
