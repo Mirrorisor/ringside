@@ -17,13 +17,15 @@ import {
 } from "./keyring.js";
 import { getPasskeyPrf, type CredentialsLike } from "./passkey.js";
 import { sameBytes, SetupError } from "./setup.js";
-import { addWalletWayIn, startNewRecoveryCode, unchangedSince, UnlockError, type KeyringData, type NewCodeDraft, type SignMessage, type Unlocked } from "./waysin.js";
+import { addWalletWayIn, provenPasskey, startNewRecoveryCode, unchangedSince, UnlockError, type KeyringData, type NewCodeDraft, type SignMessage, type Unlocked } from "./waysin.js";
 
 /** A rekey being put together. Memory only; wipe it when it is saved or dropped. */
 export interface RekeyDraft {
   /** The keyring version this replaces: rekey_keyring refuses any other. */
   expectedVersion: bigint;
   salt: Uint8Array;
+  /** The salt of the keyring being replaced: a different one on chain means the keys were replaced. */
+  replacedSalt: Uint8Array;
   keyringKey: Uint8Array;
   /** The new root, with the old one as the previous secret. */
   payload: KeyringPayload;
@@ -50,7 +52,7 @@ export function startRekey(ctx: KeyringContext, k: KeyringData, u: Unlocked, opt
   const payload = rotatePayload({ root: u.payload.root.slice(), prev: null }, newRoot());
   const keyringKey = newKeyringKey();
   return {
-    expectedVersion: k.version, salt: newKeyringSalt(), keyringKey, payload, secrets: sealSecrets(ctx, keyringKey, payload), code: startNewRecoveryCode(opts),
+    expectedVersion: k.version, salt: newKeyringSalt(), replacedSalt: k.salt.slice(), keyringKey, payload, secrets: sealSecrets(ctx, keyringKey, payload), code: startNewRecoveryCode(opts),
     had: { passkeys: k.envelopes.flatMap((e) => { const x = parseEnvelope(e); return x?.kind === "passkey" ? [hex(x.id)] : []; }), wallet: waysIn(k.envelopes).wallet > 0 },
     passkeys: new Map(), wallet: null,
   };
@@ -59,19 +61,26 @@ export function startRekey(ctx: KeyringContext, k: KeyringData, u: Unlocked, opt
 /** Throws unless `envelope` opens the draft's new secret box with `kek` and gives back the new and the previous root. */
 function openTest(ctx: KeyringContext, d: RekeyDraft, envelope: Uint8Array, kek: Uint8Array, rawId?: Uint8Array): void {
   const r = unlock(ctx, { envelopes: [envelope], secrets: d.secrets }, parseEnvelope(envelope)!.kind, kek, rawId);
-  if (!r?.payload.prev || !sameBytes(r.payload.root, d.payload.root) || !sameBytes(r.payload.prev.secret, d.payload.prev!.secret)) throw new UnlockError("damaged");
+  const ok = !!r?.payload.prev && sameBytes(r.payload.root, d.payload.root) && sameBytes(r.payload.prev.secret, d.payload.prev!.secret);
+  // The copies this test made.
+  r?.keyringKey.fill(0); r?.payload.root.fill(0); r?.payload.prev?.secret.fill(0);
+  if (!ok) throw new UnlockError("damaged");
 }
 
 /**
- * One tap: the user picks a passkey, which answers for the new salt. It must be one of the old keyring's and not already
- * done. Throws a PasskeyError or UnlockError("not-in-keyring" | "already-kept" | "damaged").
+ * Two prompts, as when a passkey is added (provenPasskey): the user picks one, which answers for the new salt, and it is
+ * asked again. It must be one of the old keyring's and not already done. Throws a PasskeyError, SetupError("old-ios" |
+ * "passkey-changed") or UnlockError("not-in-keyring" | "already-kept" | "damaged").
  */
-export async function rekeyPasskey(ctx: KeyringContext, d: RekeyDraft, p: { rpId: string; credentials?: CredentialsLike }): Promise<void> {
-  const prf = await getPasskeyPrf({ rpId: p.rpId, prfInput: passkeyPrfInput(d.salt), credentials: p.credentials });
-  try {
-    const id = passkeyEnvelopeId(prf.rawId), name = hex(id);
+export async function rekeyPasskey(ctx: KeyringContext, d: RekeyDraft, p: { rpId: string; userAgent?: string; credentials?: CredentialsLike }): Promise<void> {
+  const prfInput = passkeyPrfInput(d.salt);
+  const prf = await provenPasskey({ ...p, prfInput }, () => getPasskeyPrf({ rpId: p.rpId, prfInput, credentials: p.credentials }), (rawId) => {
+    const name = hex(passkeyEnvelopeId(rawId));
     if (!d.had.passkeys.includes(name)) throw new UnlockError("not-in-keyring");
     if (d.passkeys.has(name)) throw new UnlockError("already-kept");
+  });
+  try {
+    const id = passkeyEnvelopeId(prf.rawId), name = hex(id);
     const kek = deriveKek("passkey", prf.prfOutput, d.salt);
     const envelope = sealEnvelope(ctx, "passkey", kek, d.keyringKey, { id });
     openTest(ctx, d, envelope, kek, prf.rawId);

@@ -233,8 +233,13 @@ test("the card walks ways in, then the new code, then the type-back; busy blocks
 test("the copy says what replacing the keys does not fix", () => {
   assert.match(MANAGE_COPY.rekeyLimits, /can still read/i);
   assert.match(MANAGE_COPY.rekeyLimits, /wallet itself is compromised/i);
-  assert.match(MANAGE_COPY.rekeyWalletWarn, /same every time/i);
-  assert.match(MANAGE_COPY.rekeyWalletWarn, /open your new keys/i);
+  assert.match(MANAGE_COPY.rekeyWalletWarn, /signature from before won't open/i);
+  assert.match(MANAGE_COPY.rekeyWalletWarn, /look-alike site/i);
+  assert.match(MANAGE_COPY.rekeyUnsure, /one of the two codes unlocks/i);
+  assert.doesNotMatch(MANAGE_COPY.rekeyUnsure, /either your passkey/i);
+  assert.match(MANAGE_COPY.rekeyDone, /viewing key/i);
+  assert.match(MANAGE_COPY.rekeyHasPrevious, /close and settle/i);
+  assert.match(MANAGE_COPY.rekeyHasPrevious, /don't open new positions/i);
   assert.match(MANAGE_COPY.rekeyDone, /can still read/i);
   assert.match(MANAGE_COPY.rekeyUnsure, /keep the new code and your old one/i);
   assert.match(MANAGE_COPY.dropOldBodyRotated, /does not lock out/i);
@@ -258,15 +263,16 @@ test("the page's rekey guard: an unresolved change, then live sessions, then the
   assert.match(between("async function manageRekey(", "\n}"), /rekeyGuard\(/);
   const save = between("async function manageRekeySave(", "\n}");
   assert.match(save, /rekeyGuard\(/);
-  assert.match(save, /send\(await rekeyKeyringIx\([\s\S]*expectedVersion: s\.expectedVersion[\s\S]*, check\)/);
+  assert.match(save, /await rekeyKeyringIx\([\s\S]*expectedVersion: s\.expectedVersion/);
+  assert.match(save, /await send\(ixs, check\)/);
   assert.match(between("async function sendChange(", "\n}"), /pendingChange = /);
 });
 
 test("the page never discards a new code whose save may have landed", () => {
   const cancel = between("async function manageCancelRekey(", "\n}");
   before(cancel, "outcomeOf(pendingRekey)", 'out === "unknown"');
-  assert.ok(cancel.lastIndexOf("MANAGE_COPY.rekeyNotSaved") > cancel.indexOf('out === "unknown"'), "said only after the chain was asked");
-  assert.match(cancel, /if \(!pendingRekey\)/);
+  before(cancel, 'out === "unknown"', "rekeyNotLanded(");
+  assert.doesNotMatch(cancel, /rekeyNotSaved|wipeRekeyDraft/, "nothing is said or discarded before the chain was asked");
   assert.match(between("function disconnect()", "\n}"), /wipeRekeyDraft\(\)/);
 });
 
@@ -276,4 +282,106 @@ test("a scan that was running when the keys changed is run again, not shown", ()
   before(scan, "const generation = keyGeneration", "findKeySet(");
   assert.match(scan, /const ck = `\$\{generation\}:/);
   before(scan, "if (generation !== keyGeneration) return scan();", "sessionKeysFor.set(");
+});
+
+// ---- review fixes ----
+import { addPasskey as add } from "../dist/zk/waysin.js";
+import { createViewKeyPublisher } from "../dist/zk/page/social.js";
+
+/** An authenticator whose answer differs every time it is asked. */
+function forgetful(pick) {
+  let n = 0;
+  const real = authenticator({ pick, makes: RAW_C });
+  const wrap = (f) => async (o) => { const c = await f(o); const first = new Uint8Array(32).fill(++n); return { ...c, getClientExtensionResults: () => ({ prf: { enabled: true, results: { first: buf(first) } } }) }; };
+  return { create: wrap(real.create), get: wrap(real.get), calls: real.calls, state: real.state };
+}
+
+test("a rekey asks of a passkey what adding one does: a second answer equal to the first, and an iOS that can be trusted", async () => {
+  const w = await setUp();
+  const d = startRekey(ctx, w.k, w.u);
+  assert.equal(code(await err(() => add(ctx, w.k, w.u, { rpId: RP, credentials: forgetful() }))), "passkey-changed");
+  assert.equal(code(await err(() => rekeyPasskey(ctx, d, { rpId: RP, credentials: forgetful(RAW_A) }))), "passkey-changed");
+  assert.equal(rekeyProgress(d).passkeys.done, 0);
+  const auth = authenticator({ pick: RAW_A });
+  const ios = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) Mobile/15E148";
+  assert.equal(code(await err(() => rekeyPasskey(ctx, d, { rpId: RP, userAgent: ios, credentials: auth }))), "old-ios");
+  assert.equal(auth.calls.get.length, 0, "refused before any prompt");
+  await rekeyPasskey(ctx, d, { rpId: RP, credentials: auth });
+  assert.equal(auth.calls.get.length, 2);
+  assert.equal(auth.calls.get[0].publicKey.allowCredentials.length, 0);
+  assert.deepEqual(new Uint8Array(auth.calls.get[1].publicKey.allowCredentials[0].id), RAW_A, "the second read names the passkey of the first");
+  assert.match(readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8"), /rekeyPasskey\(kctx\(\), d, \{ rpId, userAgent: navigator\.userAgent \}\)/);
+});
+
+test("after a rekey an old wallet signature opens nothing, also once the wallet way in is added again", async () => {
+  const { k, sealed } = await full({ withWallet: true, keepWallet: false });
+  const old = await signMessage(walletKeyMessage(ctx, DOMAIN, k.salt));
+  const next = landed(sealed), u = unlockWithRecoveryCode(ctx, next, sealed.code);
+  next.envelopes = [...next.envelopes, (await addWalletWayIn(ctx, next, u, { domain: DOMAIN, signMessage })).envelope];
+  assert.equal(code(await err(() => unlockWithWallet(ctx, next, { domain: DOMAIN, signMessage: async () => old }))), "wallet-bad-signature");
+});
+
+test("the rekey instruction is built before anything counts as sent", () => {
+  const save = between("async function manageRekeySave(", "\n}");
+  before(save, "await rekeyKeyringIx(", "sending = true");
+  before(save, "sending = true", "await send(");
+});
+
+test("another device's rekey is told on leaving, and locks this tab", () => {
+  const left = between("async function rekeyNotLanded(", "\n}");
+  before(left, "readKeyring()", "lockKeyring(MANAGE_COPY.rekeyByOther)");
+  before(left, "lockKeyring(MANAGE_COPY.rekeyByOther)", "MANAGE_COPY.rekeyNotSaved");
+  assert.match(between("async function manageCancelRekey(", "\n}"), /rekeyNotLanded\(/);
+});
+
+test("a settled position doesn't hide the removal of the previous key, and the removal waits out earlier opens", () => {
+  assert.match(main, /const oldKeyCount = \(\) => state\.positions\.filter\(\(p\) => p\.oldKey && p\.chain\.status !== "done"\)/);
+  const drop = between("async function manageDropOld(", "function manageCancel(");
+  before(drop, "await sinceLastKeyringChange(", "zkAccount.all(");
+  const wait = between("async function sinceLastKeyringChange(", "\n}");
+  assert.match(wait, /getSignaturesForAddress\(/);
+  assert.match(wait, /blockHeight[\s\S]*\+ 150/);
+  assert.match(drop, /minContextSlot|pinnedAt\(/);
+});
+
+test("after the keys land, a session that appeared meanwhile is told", () => {
+  assert.match(between("async function rekeyDone(", "\n}"), /sessionIsLive\(\)/);
+});
+
+test("a stale scan is not returned, and a listed position without its key yet is refused", () => {
+  const scan = between("async function scan(", "async function readMarkets(");
+  assert.equal(scan.match(/if \(generation !== keyGeneration\) return scan\(\);/g).length, 2);
+  assert.match(between("function matched(", "\n}"), /Still reading your positions/);
+  assert.match(main, /const keysOf = [^\n]*sessionKeysFor\.get\(matched\(account\)\)/);
+});
+
+test("a sent and unconfirmed rekey is mentioned when the wallet goes", () => {
+  assert.match(between("function disconnect()", "\n}"), /MANAGE_COPY\.rekeyLeft/);
+  assert.match(MANAGE_COPY.rekeyLeft, /keep the new code and your old one/i);
+});
+
+test("a view key prompt answered after the keys changed does not leave the old key counted as ready", async () => {
+  const ctxV = { domain: "a.example", programId: "p", cluster: "devnet", wallet: "w" };
+  const oldKey = new Uint8Array(32).fill(1), newKey = new Uint8Array(32).fill(2);
+  let held = null, release;
+  const gate = new Promise((r) => (release = r));
+  const p = createViewKeyPublisher({
+    viewKeyOf: async () => (held ? { key: held, fingerprint: "f" } : null),
+    publishViewKey: async (k) => { if (k[0] === 1) await gate; held = k.slice(); },
+  });
+  const first = p.ensure(oldKey, ctxV);
+  p.reset();
+  assert.equal(await p.ensure(newKey, ctxV), "ready");
+  release(); await first;
+  assert.notEqual(p.status, "ready", "the old key was posted last");
+  assert.equal(await p.ensure(newKey, ctxV), "ready");
+  assert.deepEqual(held, newKey);
+});
+
+test("the version of a keyring seen on this device is remembered, and an older one is warned about", () => {
+  const f = between("function olderThanSeen(", "\n}");
+  assert.match(f, /try \{/);
+  assert.match(f, /version/);
+  assert.doesNotMatch(f, /secrets|envelopes|salt/);
+  assert.match(between("async function checkKeyring(", "\n}"), /olderThanSeen\(k\)/);
 });

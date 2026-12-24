@@ -58,19 +58,24 @@ async function unlockedKeyring() {
 }
 const err = async (p) => { try { await p; } catch (e) { return e; } assert.fail("expected an error"); };
 
-test("the SIWS text names the site, the wallet, the program and the cluster, with no nonce or time", () => {
-  const t = walletKeyText(ctx, SITE);
+const SALT = new Uint8Array(32).fill(7);
+
+test("the SIWS text names the site, the wallet, the program, the cluster and the keyring's salt, with no time", () => {
+  const t = walletKeyText(ctx, SITE, SALT);
   const lines = t.split("\n");
   assert.equal(lines[0], `${SITE} wants you to sign in with your Solana account:`);
   assert.equal(lines[1], owner.toBase58());
   assert.equal(lines[2], "");
   assert.ok(lines[3].includes(ctx.program.toBase58()) && lines[3].includes(`Only sign this on ${SITE}.`));
-  assert.deepEqual(lines.slice(5), [`URI: https://${SITE}`, "Version: 1", "Chain ID: devnet"]);
-  assert.ok(!/Nonce|Issued At|Expiration/.test(t), "fixed text: the same signature at every unlock");
-  assert.equal(walletKeyText(ctx, SITE), t);
-  assert.deepEqual(walletKeyMessage(ctx, SITE), new TextEncoder().encode(t));
-  assert.notEqual(walletKeyText(ctx, "other.example"), t);
-  assert.notEqual(walletKeyText({ ...ctx, cluster: "mainnet" }, SITE), t);
+  // Known answer: Python hashlib, sha256(b"ringside-zk-v2/siws-nonce" + bytes([7]) * 32).hexdigest()[:32].
+  assert.deepEqual(lines.slice(5), [`URI: https://${SITE}`, "Version: 1", "Chain ID: devnet", "Nonce: 52214d2d4280ddbf40a395aabf720ff9"]);
+  assert.ok(!/Issued At|Expiration/.test(t), "the same signature at every unlock of one keyring");
+  assert.equal(walletKeyText(ctx, SITE, SALT), t);
+  assert.deepEqual(walletKeyMessage(ctx, SITE, SALT), new TextEncoder().encode(t));
+  assert.notEqual(walletKeyText(ctx, SITE, new Uint8Array(32).fill(8)), t, "a new salt is a new text");
+  assert.notEqual(walletKeyText(ctx, "other.example", SALT), t);
+  assert.notEqual(walletKeyText({ ...ctx, cluster: "mainnet" }, SITE, SALT), t);
+  assert.throws(() => walletKeyText(ctx, SITE), "no salt, no text: there is no fallback to the old layout");
 });
 
 test("only a plain host (and port) can go in the text", () => {
@@ -78,7 +83,7 @@ test("only a plain host (and port) can go in the text", () => {
   for (const bad of ["", "Pilot.ringside.example", "https://x.example", "x.example/path", "x.example\nURI: https://evil", "x .example", "-x.example", "x.example:0", "x.example:70000", "x..example"]) {
     assert.ok(!isSiwsDomain(bad), JSON.stringify(bad));
   }
-  assert.throws(() => walletKeyText(ctx, "x.example\nVersion: 2"));
+  assert.throws(() => walletKeyText(ctx, "x.example\nVersion: 2", SALT));
 });
 
 test("adding the wallet way in: two matching signatures, then one signature unlocks to the same keys", async () => {
@@ -87,7 +92,7 @@ test("adding the wallet way in: two matching signatures, then one signature unlo
   const { envelope, replaces } = await addWalletWayIn(ctx, k, u, { domain: SITE, signMessage: w.signMessage });
   assert.equal(replaces, false);
   assert.equal(w.asked.length, 2);
-  assert.equal(w.asked[0], walletKeyText(ctx, SITE));
+  assert.equal(w.asked[0], walletKeyText(ctx, SITE, k.salt));
   const e = parseEnvelope(envelope);
   assert.equal(e.kind, "wallet");
   assert.deepEqual(e.id, new Uint8Array(32));
@@ -121,7 +126,7 @@ test("signatures that don't verify for the owner are refused", async () => {
     assert.equal(e.code, "wallet-bad-signature");
   }
   // Signed over another site's text: verifies for the owner but not over this text.
-  const e = await err(addWalletWayIn(ctx, k, u, { domain: SITE, signMessage: async () => ed25519.sign(walletKeyMessage(ctx, "evil.example"), seed) }));
+  const e = await err(addWalletWayIn(ctx, k, u, { domain: SITE, signMessage: async () => ed25519.sign(walletKeyMessage(ctx, "evil.example", k.salt), seed) }));
   assert.equal(e.code, "wallet-bad-signature");
 });
 

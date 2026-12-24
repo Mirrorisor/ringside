@@ -26,7 +26,7 @@ import {
   keysFromPayload, rotatePayload, newRoot, newRecoveryCode, parseRecoveryCode, MAX_ENVELOPES,
   type EnvelopeKind, type KeyringContext, type KeyringPayload,
 } from "./keyring.js";
-import { createPasskey, getPasskeyPrf, iosWithPrfBug, type CredentialsLike } from "./passkey.js";
+import { createPasskey, getPasskeyPrf, iosWithPrfBug, type CredentialsLike, type PasskeyPrf } from "./passkey.js";
 import { sameBytes, newPasskeyUser, typeBack, randomTypeBackGroup, SetupError } from "./setup.js";
 import type { ZkKeys } from "./keys.js";
 import { sessionKeySets, type SessionOpener } from "./sessionkeys.js";
@@ -136,20 +136,39 @@ export function unlockWithRecoveryCode(ctx: KeyringContext, k: KeyringData, type
 }
 
 /**
+ * What every sealing of a passkey asks of it, for a new way in and for a rekey: not an iOS whose PRF can't be trusted, and
+ * a second answer equal to the first. `first` makes or picks the passkey; `accept` may refuse it before the second prompt.
+ * Returns the first answer; the caller zeroes its prfOutput.
+ */
+export async function provenPasskey(
+  p: { rpId: string; prfInput: Uint8Array; userAgent?: string; credentials?: CredentialsLike },
+  first: () => Promise<PasskeyPrf>, accept?: (rawId: Uint8Array) => void,
+): Promise<PasskeyPrf> {
+  if (p.userAgent && iosWithPrfBug(p.userAgent)) throw new SetupError("old-ios");
+  const one = await first();
+  try {
+    accept?.(one.rawId);
+    const again = await getPasskeyPrf({ rpId: p.rpId, prfInput: p.prfInput, allow: [one.rawId], credentials: p.credentials });
+    const same = sameBytes(one.rawId, again.rawId) && sameBytes(one.prfOutput, again.prfOutput);
+    again.prfOutput.fill(0);
+    if (!same) throw new SetupError("passkey-changed");
+    return one;
+  } catch (e) {
+    one.prfOutput.fill(0);
+    throw e;
+  }
+}
+
+/**
  * Enrolls another passkey on an unlocked keyring (for example a Windows Hello PC that doesn't sync). Same unlock test
  * as at set-up. Returns the envelope for putKeyringEnvelopeIx and whether it replaces an existing one.
  */
 export async function addPasskey(
   ctx: KeyringContext, k: KeyringData, u: Unlocked, p: { rpId: string; rpName?: string; userAgent?: string; credentials?: CredentialsLike },
 ): Promise<{ envelope: Uint8Array; replaces: boolean }> {
-  if (p.userAgent && iosWithPrfBug(p.userAgent)) throw new SetupError("old-ios");
   const prfInput = passkeyPrfInput(k.salt);
-  const made = await createPasskey({ rpId: p.rpId, rpName: p.rpName ?? "Ringside", ...newPasskeyUser(ctx), prfInput, credentials: p.credentials });
+  const made = await provenPasskey({ ...p, prfInput }, () => createPasskey({ rpId: p.rpId, rpName: p.rpName ?? "Ringside", ...newPasskeyUser(ctx), prfInput, credentials: p.credentials }));
   try {
-    const again = await getPasskeyPrf({ rpId: p.rpId, prfInput, allow: [made.rawId], credentials: p.credentials });
-    const same = sameBytes(made.prfOutput, again.prfOutput);
-    again.prfOutput.fill(0);
-    if (!same) throw new SetupError("passkey-changed");
     const id = passkeyEnvelopeId(made.rawId);
     const replaces = k.envelopes.some((e) => { const x = parseEnvelope(e); return x?.kind === "passkey" && sameBytes(x.id, id); });
     if (!replaces && k.envelopes.length >= MAX_ENVELOPES) throw new UnlockError("keyring-full");
@@ -164,9 +183,9 @@ export async function addPasskey(
 export type SignMessage = (message: Uint8Array) => Promise<Uint8Array>;
 
 /** The SIWS text for this keyring, refusing an address that can't go in one. */
-function walletText(ctx: KeyringContext, domain: string): Uint8Array {
+function walletText(ctx: KeyringContext, domain: string, salt: Uint8Array): Uint8Array {
   if (!isSiwsDomain(domain)) throw new UnlockError("wallet-site");
-  return walletKeyMessage(ctx, domain);
+  return walletKeyMessage(ctx, domain, salt);
 }
 
 /** A copy of the signature once it is 64 bytes and verifies against the owner's address over `message`. */
@@ -185,7 +204,7 @@ function checkedSignature(ctx: KeyringContext, message: Uint8Array, sig: Uint8Ar
 export async function addWalletWayIn(
   ctx: KeyringContext, k: KeyringData, u: Pick<Unlocked, "keyringKey" | "payload">, p: { domain: string; signMessage: SignMessage },
 ): Promise<{ envelope: Uint8Array; replaces: boolean }> {
-  const message = walletText(ctx, p.domain);
+  const message = walletText(ctx, p.domain, k.salt);
   const replaces = waysIn(k.envelopes).wallet > 0;
   if (!replaces && k.envelopes.length >= MAX_ENVELOPES) throw new UnlockError("keyring-full");
   const first = checkedSignature(ctx, message, await p.signMessage(message));
@@ -208,7 +227,7 @@ export async function addWalletWayIn(
 
 /** Unlocks with one wallet signature over the SIWS text. Throws UnlockError("wallet-none" | "wallet-bad-signature" | "wallet-wrong"). */
 export async function unlockWithWallet(ctx: KeyringContext, k: KeyringData, p: { domain: string; signMessage: SignMessage }): Promise<Unlocked> {
-  const message = walletText(ctx, p.domain);
+  const message = walletText(ctx, p.domain, k.salt);
   if (waysIn(k.envelopes).wallet === 0) throw new UnlockError("wallet-none");
   const sig = checkedSignature(ctx, message, await p.signMessage(message));
   try {

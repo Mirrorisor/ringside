@@ -20,6 +20,11 @@ export const sendFate = (e: unknown): Fate =>
 
 export type Outcome = "landed" | "not-landed" | "unknown";
 
+/**
+ * "not-landed" lets the page tell the user that a new code is not in use, so one read or an RPC error never gives it. It
+ * takes a transaction that was never broadcast, or a blockhash that has expired at finalized together with a keyring,
+ * read at a finalized slot no older than that, which doesn't show the change and is not behind the one it was made for.
+ */
 export async function resolveChange<K extends { version: bigint }>(o: {
   fate: Fate;
   /** The keyring version the transaction expected (it can't apply once the version moved), or null for a new keyring. */
@@ -27,15 +32,16 @@ export async function resolveChange<K extends { version: bigint }>(o: {
   /** Whether the keyring as read shows the change. */
   applied: (k: K) => boolean;
   read: () => Promise<K | null>;
-  height: () => Promise<number>;
+  /** The finalized block height, and the keyring read at finalized at a slot not before the one that height was read at. */
+  final: () => Promise<{ height: number; k: K | null }>;
 }): Promise<Outcome> {
-  // The height before the account: if the blockhash had expired by then, a read after it is final.
-  let expired = false;
-  try { expired = (await o.height()) > o.fate.lastValidBlockHeight; } catch { /* not known: treated as still valid */ }
-  let k: K | null;
-  try { k = await o.read(); } catch { return o.fate.mayLand ? "unknown" : "not-landed"; }
-  if (k && o.applied(k)) return "landed";
-  if (!o.fate.mayLand || expired) return "not-landed";
-  // Another keyring is there, or the version the transaction expects is gone: it can never apply.
-  return k && (o.expectedVersion === null || k.version !== o.expectedVersion) ? "not-landed" : "unknown";
+  try { const k = await o.read(); if (k && o.applied(k)) return "landed"; } catch { /* the finalized read decides */ }
+  if (!o.fate.mayLand) return "not-landed";
+  try {
+    const { height, k } = await o.final();
+    if (k && o.applied(k)) return "landed";
+    if (!(height > o.fate.lastValidBlockHeight)) return "unknown";
+    if (o.expectedVersion === null) return "not-landed";
+    return k && k.version >= o.expectedVersion ? "not-landed" : "unknown";
+  } catch { return "unknown"; }
 }

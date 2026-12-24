@@ -177,12 +177,20 @@ export function createViewKeyPublisher(api: Pick<SocialApi, "viewKeyOf" | "publi
   let error: string | null = null;
   let inflight: Promise<"unknown" | "ready" | "failed"> | null = null;
   let gen = 0;
+  let late = 0; // publishes of an earlier sign-in's key that finished after a reset: the service may hold that key again
   async function run(mine: Uint8Array, ctx: ViewKeyContext, g: number): Promise<"unknown" | "ready" | "failed"> {
-    let st: "ready" | "failed", err: string | null = null;
+    let st: "ready" | "failed", err: string | null = null, sent = false;
+    const lateBefore = late;
     try {
       // A signed key the service already holds for this wallet, equal to ours, needs no new signature.
       const held = await api.viewKeyOf(ctx.wallet, ctx).catch(() => null);
-      if (!held || held.key.length !== mine.length || held.key.some((b, i) => b !== mine[i])) await api.publishViewKey(mine, ctx);
+      const is = (h: { key: Uint8Array } | null) => !!h && h.key.length === mine.length && h.key.every((b, i) => b === mine[i]);
+      if (!is(held)) {
+        await api.publishViewKey(mine, ctx);
+        sent = true;
+        // After the keys changed in this tab, "ready" is said only of what the service is seen to hold.
+        if (g > 0 && !is(await api.viewKeyOf(ctx.wallet, ctx))) throw new Error("the service holds another key");
+      }
       st = "ready";
     } catch (e) {
       st = "failed";
@@ -193,6 +201,9 @@ export function createViewKeyPublisher(api: Pick<SocialApi, "viewKeyOf" | "publi
         : "Private viewing could not be set up (the signature was declined or the service did not answer). Use the button to try again.";
     }
     if (g === gen) { status = st; error = err; inflight = null; } // a reset while waiting leaves the new sign-in's state alone
+    else if (sent) late++;
+    // A late publish may have replaced the current key: what was checked no longer stands, so look again at the next call.
+    if ((g === gen ? late !== lateBefore : sent) && status === "ready") { status = "unknown"; attempted = false; }
     return g === gen ? status : "unknown";
   }
   return {
