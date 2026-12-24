@@ -6,6 +6,7 @@ import { isPublic, myPublic, parseThesisForm, sharedFingerprint, sharedWith, typ
 import { KEYRING_COPY, walletSignInAllowed, type KeyringPanel } from "../../src/zk/page/keyring";
 import { GROUP_WORDS, SETUP_COPY } from "../../src/zk/setup";
 import { KIND_LABEL, MANAGE_COPY, lastUsedText, type ManagePanel, type WayIn } from "../../src/zk/page/manage";
+import type { RekeyProgress } from "../../src/zk/rekey";
 import type { EnvelopeKind } from "../../src/zk/keyring";
 
 type Child = Node | string | null | false | undefined;
@@ -97,6 +98,14 @@ export interface Handlers {
     manageRemove(): void;
     manageCancel(): void;
     manageDropOld(): void;
+    manageRekey(): void;
+    /** One tap of a passkey to keep, or the wallet's two signatures. */
+    manageRekeyPasskey(): void;
+    manageRekeyWallet(): void;
+    manageRekeyDropWallet(): void;
+    manageRekeyNext(): void;
+    manageBackToWays(): void;
+    manageRekeySave(text: string): void;
   };
 }
 
@@ -105,7 +114,7 @@ export interface KeyringView {
   panel: KeyringPanel;
   code: string | null;
   /** Present once the keyring is open in this tab. `code` is a new recovery code, only while it is shown. */
-  manage?: { panel: ManagePanel; ways: WayIn[]; canDropOld: boolean; canAddWallet: boolean; passkeyOnly: boolean; code: string | null } | null;
+  manage?: { panel: ManagePanel; ways: WayIn[]; canDropOld: boolean; rotated: boolean; canAddWallet: boolean; canKeepWallet: boolean; passkeyOnly: boolean; code: string | null; rekey: RekeyProgress | null } | null;
 }
 
 /** What the social sections need beyond the page state. `enabled` is false when no social service is configured. */
@@ -274,7 +283,7 @@ export function mount(root: HTMLElement, watchtowerConfigured = false) {
         ...s.preUpgrade.map((x) => preUpgradeCard(preUpgradeView(s, x), hd, s.markets.find((m) => m.id === x.marketId)?.coin ?? `Market ${x.marketId}`)));
       if (!views.length && !s.preUpgrade.length && !s.outdated.length && !s.notYours.length) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, "No positions on this wallet yet.")));
       // After a move to a passkey: positions still on the wallet sign-in key are safe to keep, but better closed and reopened.
-      if (views.some((v) => v.position.oldKey && v.position.chain.status === "open")) out.push(h("section", { class: "card", role: "note" }, h("p", { class: "muted" }, KEYRING_COPY.oldKeyBanner)));
+      if (views.some((v) => v.position.oldKey && v.position.chain.status === "open")) out.push(h("section", { class: "card", role: "note" }, h("p", { class: "muted" }, kr.manage?.rotated ? KEYRING_COPY.oldKeyBannerRotated : KEYRING_COPY.oldKeyBanner)));
       const byAccount = new Map(views.map((v) => [v.position.account, v]));
       const groups = positionsByMarket(s);
       for (const g of groups) {
@@ -640,6 +649,7 @@ function manageCard(m: NonNullable<KeyringView["manage"]>, hd: Handlers): Node[]
       p.busy ? null : h("button", { class: "link", onclick: k.manageBackToCode }, "Show the code again"),
       p.busy ? null : h("button", { class: "link", onclick: k.manageCancel }, MANAGE_COPY.cancel))];
   }
+  if (p.view === "rekey") return rekeyCard(m, hd);
   const now = Date.now();
   const rows = m.ways.map((w) => {
     const asking = p.confirm && p.confirm.kind === w.kind && p.confirm.idHex === w.idHex;
@@ -662,7 +672,44 @@ function manageCard(m: NonNullable<KeyringView["manage"]>, hd: Handlers): Node[]
     h("p", { class: "muted" }, MANAGE_COPY.leaked),
     m.canAddWallet ? h("div", null, h("p", { class: "muted" }, MANAGE_COPY.addWalletBody),
       h("button", { onclick: k.manageAddWallet, disabled: p.busy !== null || p.confirm !== null }, MANAGE_COPY.addWallet)) : null,
-    m.canDropOld ? h("div", null, h("p", { class: "muted" }, MANAGE_COPY.dropOldBody),
+    m.canDropOld ? h("div", null, h("p", { class: "muted" }, m.rotated ? MANAGE_COPY.dropOldBodyRotated : MANAGE_COPY.dropOldBody),
       h("button", { onclick: k.manageDropOld, disabled: p.busy !== null || p.confirm !== null }, MANAGE_COPY.dropOld)) : null,
+    h("div", null, h("p", { class: "muted" }, MANAGE_COPY.rekeyOffer), h("p", { class: "muted" }, MANAGE_COPY.rekeyLimits),
+      h("button", { onclick: k.manageRekey, disabled: p.busy !== null || p.confirm !== null }, MANAGE_COPY.rekeyTitle)),
     busy, err, p.notice ? h("p", { role: "status" }, p.notice) : null)];
+}
+
+/** Replacing the keys: the ways in to keep, the new code, then the type-back that saves it. */
+function rekeyCard(m: NonNullable<KeyringView["manage"]>, hd: Handlers): Node[] {
+  const k = hd.keyring;
+  const p = m.panel;
+  const r = m.rekey;
+  if (p.view !== "rekey" || !r) return [];
+  const off = p.busy !== null;
+  const err = p.error ? h("p", { class: "err", role: "alert" }, p.error) : null;
+  const busy = p.busy ? h("p", { role: "status" }, h("b", null, p.busy)) : null;
+  const cancel = off ? null : h("button", { class: "link", onclick: k.manageCancel }, MANAGE_COPY.cancel);
+  const card = (...kids: Child[]) => [h("section", { class: "card" }, h("h2", null, MANAGE_COPY.rekeyTitle), ...kids)];
+  if (p.step === "ways") {
+    return card(h("p", null, MANAGE_COPY.rekeyWaysBody), h("p", { class: "muted" }, MANAGE_COPY.rekeyLimits),
+      r.passkeys.total ? h("div", null, h("p", null, MANAGE_COPY.rekeyPasskeys.replace("{done}", String(r.passkeys.done)).replace("{total}", String(r.passkeys.total))),
+        r.passkeys.done < r.passkeys.total ? h("button", { onclick: k.manageRekeyPasskey, disabled: off }, MANAGE_COPY.rekeyTap) : null) : null,
+      r.wallet === "offer" ? h("div", null, h("p", { class: "muted" }, MANAGE_COPY.rekeyWalletWarn), m.canKeepWallet ? h("button", { onclick: k.manageRekeyWallet, disabled: off }, MANAGE_COPY.rekeyWallet) : null) : null,
+      r.wallet === "kept" ? h("p", null, MANAGE_COPY.rekeyWalletKept, " ", h("button", { class: "link", onclick: k.manageRekeyDropWallet, disabled: off }, MANAGE_COPY.rekeyWalletDrop)) : null,
+      h("div", null, h("button", { class: "primary", onclick: k.manageRekeyNext, disabled: off || !r.enough }, MANAGE_COPY.rekeyNext)),
+      busy, err, cancel);
+  }
+  if (p.step === "show") {
+    return card(h("p", null, MANAGE_COPY.rekeyCodeBody),
+      h("pre", { class: "code", "aria-label": "New recovery code" }, m.code ?? ""),
+      h("button", { class: "primary", onclick: k.manageCodeSaved }, MANAGE_COPY.newCodeSaved), err,
+      p.sealed ? null : h("button", { class: "link", onclick: k.manageBackToWays }, "Back"), cancel);
+  }
+  let input: HTMLInputElement | null = null;
+  return card(h("p", null, MANAGE_COPY.newCodeCheck.replace("{group}", GROUP_WORDS[p.typeBackGroup])),
+    h("form", { onsubmit: (e: Event) => { e.preventDefault(); if (input) k.manageRekeySave(input.value); } },
+      h("label", null, KEYRING_COPY.typeBackLabel, " ", input = h("input", { autocomplete: "off", spellcheck: "false", autocapitalize: "characters", maxlength: "4", size: "6", disabled: off }) as HTMLInputElement),
+      " ", h("button", { type: "submit", class: "primary", disabled: off }, MANAGE_COPY.rekeySave)),
+    busy, err,
+    off ? null : h("button", { class: "link", onclick: k.manageBackToCode }, "Show the code again"), cancel);
 }

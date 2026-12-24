@@ -11,7 +11,7 @@ The private page now has passkeys and the wallet way in (`client/src/zk/passkey.
 1. **PRF on each passkey manager.** Does a passkey made for app.ringsideperps.com give a 32-byte WebAuthn PRF output, with user verification? At registration, or only on a later unlock (Chrome and Edge on Windows before 147)?
 2. **Stable and separate outputs.** Does the same input give the same output on every unlock, and on every device a synced passkey reaches? Do two inputs give two outputs?
 3. **Wallets and Sign In With Solana** (the plan's open questions, noted in `siws.ts`):
-   - Does Phantom sign a SIWS text with **no nonce and no issued-at time**? If not, the wallet way in needs the plain v1-style text and stays weaker.
+   - Does Phantom sign a SIWS text with **a fixed nonce and no issued-at time**? (The nonce is derived from the keyring's salt; the check page derives its own from a constant that is no keyring's salt.) If not, the wallet way in needs the plain v1-style text and stays weaker.
    - Do **Backpack and Solflare** refuse a SIWS text naming another site, as Phantom does (error -32000)?
    - Does each wallet give the **same signature twice**? MPC wallets don't, so they get no wallet way in.
 
@@ -94,7 +94,7 @@ The device list is the plan's manual test matrix.
 
 ## Results: wallets
 
-| Date | Wallet | Device | Signs nonce-free SIWS | Same signature twice | Refuses another site's text | Notes |
+| Date | Wallet | Device | Signs the fixed-nonce SIWS | Same signature twice | Refuses another site's text | Notes |
 |---|---|---|---|---|---|---|
 | | Phantom | | waiting for a run | | | |
 | | Backpack | | waiting for a run | | | |
@@ -103,7 +103,7 @@ The device list is the plan's manual test matrix.
 
 ## What the results change
 
-- **Phantom refuses the nonce-free text.** The wallet way in can't use SIWS. It falls back to the plain text and is labelled weaker still, or is dropped.
+- **Phantom refuses the text without an issued-at time.** The wallet way in can't use SIWS. It falls back to the plain text and is labelled weaker still, or is dropped.
 - **Backpack or Solflare signs another site's text.** On those wallets the wallet way in is as exposed as the old sign-in. The page already marks it weaker and offers passkey-only; its copy should name the wallets.
 - **A provider is `unstable`.** Refuse it by name in the set-up flow, as missing PRF is already refused.
 - **Windows shows `works-after-get`.** Expected; `createPasskey`'s extra get() covers it.

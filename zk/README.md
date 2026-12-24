@@ -394,14 +394,37 @@ starts past any version an old tab read. Every call except `init_keyring` (put, 
 `version` the client read and fails with `KeyringStale` otherwise, so a tab working from an old copy cannot overwrite
 newer state.
 
+"Replace my keys" on the pilot page (`client/src/zk/rekey.ts`) is what uses `rekey_keyring`: a new root, keyring key,
+salt and recovery code, with the old root carried as the previous secret so that positions opened before (a session's
+too) keep refreshing, closing and settling. The new salt changes every key-encryption key, so each passkey to keep is
+tapped and a kept wallet signature asked for again; a way in that isn't kept is left out. It is refused while a
+previous secret is still held, while a trading session is live, and while an earlier change sent from the tab is
+unresolved. A wallet with a previous secret removes it first ("Remove the old key", once no position uses it).
+
+Each passkey is asked twice and must answer the same, as when one is added.
+
+"It did not land" is said, and a new code discarded, only for a transaction that was never broadcast, or once its
+blockhash has expired at finalized and a keyring read at a finalized slot past that doesn't show it
+(`client/src/zk/page/outcome.ts`); an error from the RPC is not enough. The previous secret can't be removed until 150
+blocks after this device first saw the keyring's current version at finalized, so that an open signed before that change
+has landed or expired (`client/src/zk/page/seen.ts`; no RPC history is needed).
+
+It does not take anything back: whoever had the old keys can still read positions opened under them, and the old
+keyring stays in chain history. The wallet way in is left out unless asked for; kept, the wallet signs the new text.
+It doesn't help if the owner wallet itself is compromised. With six envelopes the transaction is 992 bytes of 1232
+(1044 with a priority fee added by the wallet) and uses about 5,000 compute units.
+
 Passkeys belong to the RP ID `app.ringsideperps.com` (`RINGSIDE_PASSKEY_RP_ID` in `client/src/zk/setup.ts`), which can
 never change once anyone has enrolled. Only app.ringsideperps.com and hosts under it can use them; the root site and its
 other subdomains can't. Any page on those hosts can ask a passkey for the secret that opens its envelope, so only
 Ringside's own code may be served there.
 
 The wallet-signature envelope is optional. Its key comes from the wallet's signature over a fixed Sign In With Solana
-text that names the site's host, the wallet, the program and the cluster, with no nonce or time
-(`client/src/zk/siws.ts`), so the same signature opens it at every unlock. Adding it needs two identical signatures that
+text that names the site's host, the wallet, the program and the cluster, with no time and with a `Nonce:` line derived
+from the keyring's salt: the first 16 bytes, in hex, of SHA-256("ringside-zk-v2/siws-nonce" || salt)
+(`client/src/zk/siws.ts`). The same signature opens it at every unlock of one keyring; a rekey changes the salt, so a
+signature made before opens nothing made after. The nonce is public: it is no defence against a site that gets the
+wallet to sign the current text. Adding it needs two identical signatures that
 verify for the owner, so a wallet that signs differently each time is refused; unlocking needs one. It is the weaker
 way in: a wallet that checks SIWS domains (Phantom does) won't sign the text for another site, but on one that doesn't,
 a look-alike site can ask for the same signature. Moving the site to another host also stops it opening (the passkey and

@@ -13,6 +13,7 @@ import {
   VERDICT_COPY, cleanupNote, siwsText, lookalikeDomain, signAttempt, walletSign, walletVerdict, buildReport, deviceRow, walletRows,
 } from "../dist/zk/passkey-spike.js";
 import { walletKeyText } from "../dist/zk/siws.js";
+import { SIWS_SPIKE_SALT } from "../dist/zk/passkey-spike.js";
 import { signInMessageV2 } from "../dist/zk/keys.js";
 
 const bytes = (n, fill) => new Uint8Array(n).fill(fill);
@@ -119,7 +120,7 @@ test("iOS version and capability flag are recorded", async () => {
 
 test("the wallet text has the wallet way in's layout and can never be the text that derives a key", () => {
   const owner = Keypair.generate().publicKey, program = Keypair.generate().publicKey;
-  const real = walletKeyText({ owner, program, cluster: "devnet" }, "app.ringsideperps.com").split("\n");
+  const real = walletKeyText({ owner, program, cluster: "devnet" }, "app.ringsideperps.com", SIWS_SPIKE_SALT).split("\n");
   const spike = siwsText("app.ringsideperps.com", owner.toBase58()).split("\n");
   assert.equal(spike.length, real.length);
   assert.deepEqual(spike.filter((l, i) => l !== real[i]), ["Ringside passkey test: checks how this wallet signs. This signature unlocks nothing."]);

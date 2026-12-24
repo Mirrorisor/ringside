@@ -1032,7 +1032,7 @@ test("what the page remembers per account is kept per creation slot", () => {
   const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
   assert.match(main, /createdSlot: big\(a\.createdSlot\)/, "the scan reads it");
   assert.match(main, /openings\.set\(ck, /);
-  assert.match(main, /const ck = `\$\{tag\}[^`]*\$\{life\}`;/);
+  assert.match(main, /const ck = `\$\{generation\}:\$\{tag\}[^`]*\$\{life\}`;/);
   assert.match(main, /refundChecks\.get\(chain\.account, refundProbe\(marketId, publicKey\), chain\.createdSlot\)/);
   assert.match(main, /lateOpenFromHistory\(chainSetup\(\)\.connection, publicKey, chain\.createdSlot\)/);
   assert.match(main, /tried\.set\(lifeKey\(pos\.chain\), /);
