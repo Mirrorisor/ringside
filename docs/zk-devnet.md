@@ -604,7 +604,7 @@ After the upgrade:
 
 - Stop the faucet: `docker compose --profile zk stop zk-faucet` (`/zk-faucet/*` answers 502 until it is started again; the keeper is not affected).
 - Stop the keeper and mark-bot: `docker compose --profile zk stop zk-keeper` (marks go stale after ~60 s; opens and closes stop being filled; nothing is lost, positions stay on chain).
-- Remove the page: `rm -rf /opt/ringside/zk-pilot/*`. `/private` goes back to the paper app's fallback immediately.
+- Remove the page by moving it aside, so that its proving files are kept: `d=$(mktemp -d /opt/ringside/zk-pilot-retired-$(date +%Y%m%d-%H%M%S)-XXXX) && find /opt/ringside/zk-pilot -mindepth 1 -maxdepth 1 -exec mv -t "$d" {} +`. `/private` goes back to the paper app's fallback immediately.
 - Remove the services entirely: `docker compose --profile zk down zk-keeper zk-faucet`, delete `/opt/ringside/zk-keeper.json`, `/opt/ringside/zk-faucet.json`, `deploy/zk.env` and `deploy/zk-social.env`.
 - On chain: stop the keeper first, then let owners close/settle (or `set_params` to adjust), or abandon the market and make a new one with another id. when the pilot is over, `solana program close "$ID" --recipient ~/zk-devnet/deploy-wallet.json --keypair ~/zk-devnet/deploy-wallet.json --url devnet` closes the program and returns the deploy rent to the deploy wallet (the keypair is the upgrade authority; closing is permanent for that program id).
 - The default production site is untouched throughout: if anything misbehaves, stopping the two items above returns the droplet to its previous state.

@@ -17,12 +17,12 @@ const lines = [...section.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1].t
 /** Which block is which step: each text names exactly one line of the runbook. `r` is that step's rollback. */
 const STEPS = {
   "0": "solana-keygen new --no-bip39-passphrase --silent -o ~/zk-devnet/new-program.json; } && ID=",
-  "1": "git checkout -B zk-restart", "2": "zk-restart-markets.mjs save", "3": "sbf_build", "4": "npm run test:zk-int", "5": "npx vite build",
+  "1": "git checkout -B zk-restart", "2": "zk-restart-markets.mjs save", "3": "sbf_build", "4": "npm run test:zk-int", "5": "VITE_ZK_OLD_PAGE=1", "21b": "VITE_ZK_OLD_PAGE= ",
   "6": "solana rent 928469", "7": "scp ~/zk-devnet/cutover.env", "8": "bash backup.sh", "9": "zk-restart-markets.mjs block", "9r": "zk-restart-markets.mjs restore",
   "10": "--name zk-keeper-old", "10r": "up -d --no-build --no-deps zk-keeper &&", "11": "kept copy complete", "12": "git merge --ff-only",
   "12r": "git checkout --detach", "13": "caddy validate", "14": "proving files served as kept", "14r": "up -d --no-build --no-deps caddy",
   "15": "solana program deploy", "16a": "spl-token mint", "16b": "zk-restart-markets.mjs create", "17": "up -d --no-deps social zk-keeper zk-faucet",
-  "17r": "up -d --no-build --no-deps social zk-keeper zk-faucet", "18": "rsync -a dist-app/zk", "20": "cd $REPO/client && node scripts/zk-cutover-check.mjs",
+  "17r": "up -d --no-build --no-deps social zk-keeper zk-faucet", "18": "rsync -a dist-app/zk", "20": "old-program-done; echo",
   "21": "old page moved to",
 };
 const found = Object.fromEntries(Object.entries(STEPS).map(([k, needle]) => [k, lines.filter((l) => l.includes(needle))]));
@@ -84,7 +84,18 @@ if (name === "solana-keygen") {
 }
 if (name === "solana") {
   if (args[0] === "address") { out(read(flag("-k")) ?? die("no key file")); process.exit(0); }
-  if (args[0] === "program" && args[1] === "show") { if (!existsSync(join(S, "program-" + args[2]))) die("Unable to find the account " + args[2]); out("Data Length: 928424"); process.exit(0); }
+  if (args[0] === "account") {
+    if (failing) die("Error: AccountNotFound: pubkey=" + args[1] + ": error sending request for url (" + flag("--url") + ")");
+    if (!existsSync(join(S, "program-" + args[1]))) die("Error: AccountNotFound: pubkey=" + args[1]);
+    out("Public Key: " + args[1]); process.exit(0);
+  }
+  if (args[0] === "program" && args[1] === "show") {
+    if (!args.includes("--keypair")) die("Error: Dynamic program error: No default signer found");
+    const at = join(S, "program-" + args[2]);
+    if (read(at) === "closed") die("Error: Program " + args[2] + " has been closed");
+    if (!existsSync(at)) die("Unable to find the account " + args[2]);
+    out("Data Length: 928424"); process.exit(0);
+  }
   if (args[0] === "program" && args[1] === "deploy") {
     if (!existsSync(flag("--buffer"))) die("no buffer key");
     const id = read(flag("--program-id"));
@@ -124,6 +135,7 @@ if (name === "node") {
       if (!readFileSync(flag("--so"), "utf8").includes(id)) { out("NOT READY: the build does not hold the program id"); process.exit(1); }
       out("READY: first deploy"); process.exit(0);
     }
+    if (existsSync(join(S, "drained"))) { out("READY: every account is Done."); process.exit(0); }
     out("NOT READY: 3 account(s) still need a proof"); process.exit(1);
   }
   if (script === "zk-restart-markets.mjs") {
@@ -154,6 +166,8 @@ if (name === "docker") {
   const programId = () => /^ZK_PROGRAM_ID=(.*)$/m.exec(read("zk.env") ?? "")?.[1];
   const start = (n, svc, state = "running") => put(box(n), state + " " + (read(image(IMAGE[svc])) ?? die("No such image")) + " " + programId());
   if (failing) die("docker: the daemon stopped answering");
+  if (args[0] === "image" && args[1] === "inspect" && args[2] === "-f" && args[3] === "{{.Id}}") { out("sha256:" + (read(image(args[4])) ?? die("No such image: " + args[4]))); process.exit(0); }
+  if (args[0] === "inspect" && args[1] === "-f" && args[2] === "{{.State.Running}}") { out(String((read(box(args[3])) ?? die("No such object: " + args[3])).startsWith("running"))); process.exit(0); }
   if (args[0] === "image" && args[1] === "inspect") process.exit(args.slice(2).every((n) => existsSync(image(n))) ? 0 : 1);
   if (args[0] === "tag") { put(image(args[2]), read(image(args[1])) ?? die("No such image: " + args[1])); process.exit(0); }
   if (args[0] === "inspect") process.exit(existsSync(box(args[1])) ? 0 : 1);
@@ -261,10 +275,11 @@ function paste(key, { fail = "" } = {}) {
   });
   const text = `${r.stdout}${r.stderr}`;
   assert.doesNotMatch(text, /event not found|syntax error|unexpected call|command not found/, `step ${key}: ${text}`);
-  return { ok: /__rc=0$/m.test(text), text };
+  return { ok: /__rc=0$/m.test(text), text, out: r.stdout };
 }
-const passes = (key, opts) => { const r = paste(key, opts); assert.ok(r.ok, `step ${key} should pass:\n${r.text}`); return r.text; };
-const stops = (key, opts) => { const r = paste(key, opts); assert.ok(!r.ok, `step ${key} should stop:\n${r.text}`); return r.text; };
+const passes = (key, opts) => { const r = paste(key, opts); assert.ok(r.ok, `step ${key} should pass:\n${r.text}`); return r.out; };
+/** A line that fails or refuses says STOP. */
+const stops = (key, opts) => { const r = paste(key, opts); assert.ok(!r.ok, `step ${key} should stop:\n${r.text}`); assert.match(r.out, /STOP/, `step ${key}:\n${r.text}`); return r.out; };
 const twice = (key) => { passes(key); return passes(key); };
 
 const files = (dir) => (existsSync(dir) ? readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => join(e.parentPath, e.name).slice(dir.length + 1)).sort() : []);
@@ -275,12 +290,21 @@ const env = (f) => read(join(DEPLOY, f));
 const box = (n) => read(join(STATE, "docker/containers", n));
 const programId = () => read(join(DEVNET, "new-program.json"));
 const served = () => read(join(OPT, "zk-pilot/private.html"));
+/** Everything on the droplet and in its Docker: what a refusal must leave as it was. */
+const droplet = () => [Object.fromEntries(Object.entries(snapshot(OPT)).filter(([f]) => !f.includes(".git/"))), snapshot(join(STATE, "docker"))];
+const refuses = (key, why) => { const before = droplet(); assert.match(stops(key), why, `step ${key}`); assert.deepEqual(droplet(), before, `step ${key} changed something while refusing`); };
 
 test("every line of the founder steps is a step this test runs, one line each, with nothing to fill in", () => {
   for (const [k, hits] of Object.entries(found)) assert.equal(hits.length, 1, `step ${k}`);
   assert.equal(new Set(Object.values(found).map((h) => h[0])).size, lines.length, "a line in the runbook that no step here names");
   assert.equal(lines.length, Object.keys(STEPS).length);
   for (const l of lines) assert.ok(!l.includes("\n") && !/<[A-Za-z_0-9 ]+>/.test(l), l);
+  for (const l of lines) assert.match(l, /STOP: [^"]*did not finish[^"]*"; false; \}$|STOP and ask|run this again later/, "every line says what to do when it fails");
+});
+
+test("no runbook deletes the served pilot page: it is moved aside", () => {
+  const devnet = readFileSync(new URL("../../docs/zk-devnet.md", import.meta.url), "utf8");
+  for (const d of [doc, devnet]) assert.doesNotMatch(d, /rm -rf \/opt\/ringside\/zk-pilot/);
 });
 
 test("the founder steps run as written, twice each, and after stopping halfway", { timeout: 600_000 }, () => {
@@ -289,14 +313,22 @@ test("the founder steps run as written, twice each, and after stopping halfway",
   assert.match(spawnSync("bash", ["--noprofile", "--norc", "-i"], { input: 'echo "a!(b"\n', encoding: "utf8", env: { PATH: "/usr/bin:/bin", HISTFILE: "/dev/null" } }).stderr, /event not found/);
 
   // ---- 0: the key is made once and never replaced
-  passes("0");
+  const settingsFile = join(DEVNET, "cutover.env");
+  assert.match(stops("0", { fail: "solana account" }), /devnet did not answer/);
   const id = programId();
+  for (const [state, why] of [["closed", /new-program-closed-\$\(date \+%s\)\.json/], ["deployed", /deployed at this address before this restart/]]) {
+    put(join(STATE, `program-${id}`), state);
+    assert.match(stops("0"), why);
+    assert.ok(!existsSync(settingsFile), "no settings are written for an address that is taken");
+    rmSync(join(STATE, `program-${id}`));
+  }
+  passes("0");
   passes("0");
   assert.equal(programId(), id);
   assert.match(read(join(DEVNET, "cutover.env")), new RegExp(`^export ID=${id}$`, "m"));
 
   // ---- 1 and 2: the old program's check is expected to fail; nothing is lost by pasting again
-  for (let i = 0; i < 2; i++) assert.match(stops("1"), /still need a proof/);
+  for (let i = 0; i < 2; i++) assert.match(stops("1"), /3 account\(s\) still need a proof[\s\S]*go on to step 2/);
   assert.match(read(join(DEVNET, "cutover.env")), /^export REL=[0-9a-f]{40}$/m);
   twice("2");
 
@@ -352,10 +384,17 @@ test("the founder steps run as written, twice each, and after stopping halfway",
   // ---- 12: stops without the release commit, then builds the release
   const settings = read(join(OPT, "cutover.env"));
   put(join(OPT, "cutover.env"), settings.replace(/^export REL=.*\n/gm, ""));
-  assert.match(stops("12"), /run steps 1 and 7 again/);
+  assert.match(stops("12"), /STOP: there is no release commit here\. Run steps 1 and 7 again/);
   put(join(OPT, "cutover.env"), settings);
   twice("12");
   assert.equal(read(join(STATE, "docker/images/ringside-zk-keeper:local")), "release-1");
+  // step 10 stopped at `compose run`, then step 12, then step 10 again: the old keeper must still be the old image
+  rmSync(join(STATE, "docker/containers/zk-keeper-old"));
+  stops("10", { fail: "compose --profile zk run" });
+  twice("12");
+  passes("10");
+  assert.equal(box("zk-keeper-old"), `running deployed ${OLD}`);
+  twice("12");
   stops("12r", { fail: "tag ringside-social" });
   twice("12r");
   for (const n of ["social", "web", "zk-keeper"]) assert.equal(read(join(STATE, `docker/images/ringside-${n}:local`)), "deployed");
@@ -376,6 +415,14 @@ test("the founder steps run as written, twice each, and after stopping halfway",
   stops("15", { fail: "program deploy" });
   passes("15");
   assert.match(stops("15"), /already on this cluster/);
+  // step 0 is still safe after the deploy, and notices a program closed since
+  const kept = read(settingsFile);
+  passes("0");
+  assert.equal(programId(), id);
+  put(join(STATE, `program-${id}`), "closed");
+  assert.match(stops("0"), /is closed/);
+  put(join(STATE, `program-${id}`), "deployed");
+  put(settingsFile, kept);
   assert.equal(read(join(STATE, "deploys")), `${id}\n`);
   assert.match(stops("6"), /already on this cluster/);
 
@@ -402,6 +449,17 @@ test("the founder steps run as written, twice each, and after stopping halfway",
   put(join(OPT, "zk-pilot-old/zk/open_final.zkey"), "old open_final.zkey");
   stops("18");
   assert.equal(served(), "OLD PAGE", "the page is not copied over the old one before the switch");
+  const keeperOld = box("zk-keeper-old"), image = (n) => join(STATE, `docker/images/ringside-${n}`);
+  rmSync(join(STATE, "docker/containers/zk-keeper-old"));
+  refuses("17", /zk-keeper-old, is not running/);
+  put(join(STATE, "docker/containers/zk-keeper-old"), keeperOld.replace(/^running/, "stopped"));
+  refuses("17", /zk-keeper-old, is not running/);
+  put(join(STATE, "docker/containers/zk-keeper-old"), keeperOld);
+  // the rollback of step 10 after step 12 leaves the old images on :local
+  passes("10r");
+  passes("10");
+  refuses("17", /release images are not built/);
+  passes("12");
   stops("17", { fail: "mv -t" });
   assert.ok(oldCopies().length >= 1);
   stops("17", { fail: "up -d" });
@@ -415,8 +473,13 @@ test("the founder steps run as written, twice each, and after stopping halfway",
   assert.match(stops("10"), /zk\.env does not name the old program/);
   twice("18");
   assert.equal(served(), `NEW PAGE ${id}`);
+  for (const f of ["zk.env", "zk-social.env"]) put(join(DEPLOY, f), `${env(f)}ADDED_LATER=1\n`);
   passes("17");
   assert.equal(served(), `NEW PAGE ${id}`, "pasting step 17 again leaves the new page in place");
+  for (const f of ["zk.env", "zk-social.env"]) assert.match(env(f), /^ADDED_LATER=1$/m, `${f} keeps what was added after the switch`);
+  assert.match(env("zk.env"), new RegExp(`^ZK_PROGRAM_ID=${id}$`, "m"));
+  // the earlier rollbacks are refused once the switch is made
+  for (const k of ["10r", "12r", "14r"]) refuses(k, /the switch has been made\. Use the rollback of steps 17 and 18/);
 
   // ---- the rollback of 17 and 18, stopped halfway, then twice
   stops("17r", { fail: "cp -a" });
@@ -430,20 +493,39 @@ test("the founder steps run as written, twice each, and after stopping halfway",
   assert.equal(box("zk-keeper"), `running deployed ${OLD}`);
   assert.equal(box("zk-keeper-old"), null);
   twice("9r");
-  // and forward again
-  twice("9");
-  twice("10");
-  twice("12");
-  twice("17");
-  twice("18");
+  // and forward again, in exactly the order the text gives
+  const [, order] = /if you opened the old markets run step 9 first; then run steps ([0-9a-z, ]+ and [0-9a-z]+), in\s+that order/.exec(section);
+  assert.deepEqual(order.split(/, | and /), ["10", "12", "17", "18"]);
+  passes("9");
+  for (const k of order.split(/, | and /)) passes(k);
+  assert.equal(box("zk-keeper-old"), `running deployed ${OLD}`, "the old program still has its keeper");
+  assert.equal(box("zk-keeper"), `running release-1 ${id}`);
   assert.equal(served(), `NEW PAGE ${id}`);
 
-  assert.match(stops("20"), /still need a proof/);
+  // ---- 20 and 21: nothing is retired before step 20 says READY
+  refuses("21", /step 20 has not said READY/);
+  assert.match(stops("20"), /still need a proof[\s\S]*Do not run step 21/);
+  refuses("21", /step 20 has not said READY/);
+  put(join(STATE, "drained"), "1");
+  twice("20");
+  twice("9r");
+  refuses("21", /step 20 has not said READY/);
+  twice("9");
+  passes("20");
+  rmSync(join(STATE, "drained"));
+  stops("20");
+  refuses("21", /step 20 has not said READY/);
+  put(join(STATE, "drained"), "1");
+  passes("20");
 
-  // ---- 21: retired by moving, so the old page still exists
+  // ---- 21: retired by moving, so the old page still exists; then the new page loses its link
   stops("21", { fail: "mv -t" });
   twice("21");
   assert.equal(box("zk-keeper-old"), null);
   assert.deepEqual(files(join(OPT, "zk-pilot-old")), []);
   assert.ok(oldCopies().length >= 1, "a whole copy of the old page is still on the server");
+  twice("21b");
+  assert.equal(JSON.parse(read(join(STATE, "page-env.json"))).VITE_ZK_OLD_PAGE, "");
+  twice("18");
+  assert.equal(served(), `NEW PAGE ${id}`);
 });
