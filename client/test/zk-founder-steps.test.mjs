@@ -302,6 +302,21 @@ test("every line of the founder steps is a step this test runs, one line each, w
   for (const l of lines) assert.match(l, /STOP: [^"]*did not finish[^"]*"; false; \}$|STOP and ask|run this again later/, "every line says what to do when it fails");
 });
 
+// Whether a `!` is expanded differs between bash releases (5.3 leaves `!(` alone, 5.2 does not), so running the lines is not enough.
+test("outside single quotes, a `!` in a line is only ever followed by a space or `=`, so no bash takes it for history expansion", () => {
+  for (const l of lines) {
+    let quote = "";
+    for (let i = 0; i < l.length; i++) {
+      const c = l[i];
+      if (quote === "'") { if (c === "'") quote = ""; continue; }
+      if (c === "\\") { i++; continue; }
+      if (c === '"') quote = quote ? "" : '"';
+      else if (c === "'" && !quote) quote = "'";
+      else if (c === "!") assert.match(l[i + 1] ?? " ", /[ =]/, `${l.slice(Math.max(0, i - 30), i + 30)}`);
+    }
+  }
+});
+
 test("no runbook deletes the served pilot page: it is moved aside", () => {
   const devnet = readFileSync(new URL("../../docs/zk-devnet.md", import.meta.url), "utf8");
   for (const d of [doc, devnet]) assert.doesNotMatch(d, /rm -rf \/opt\/ringside\/zk-pilot/);
@@ -310,7 +325,7 @@ test("no runbook deletes the served pilot page: it is moved aside", () => {
 test("the founder steps run as written, twice each, and after stopping halfway", { timeout: 600_000 }, () => {
   setUp();
   // the shell the lines are pasted into expands `!` as a founder's terminal does
-  assert.match(spawnSync("bash", ["--noprofile", "--norc", "-i"], { input: 'echo "a!(b"\n', encoding: "utf8", env: { PATH: "/usr/bin:/bin", HISTFILE: "/dev/null" } }).stderr, /event not found/);
+  assert.match(spawnSync("bash", ["--noprofile", "--norc", "-i"], { input: 'echo "!no-such-event"\n', encoding: "utf8", env: { PATH: "/usr/bin:/bin", HISTFILE: "/dev/null" } }).stderr, /event not found/);
 
   // ---- 0: the key is made once and never replaced
   const settingsFile = join(DEVNET, "cutover.env");
