@@ -18,7 +18,7 @@ range rule should not ship as written: on minute prices SOL, BTC and ETH all fai
   of this page pointed to.
 - **SOL stays on today's rule for real money** until LPs earn something that covers a rally. No setting here fixes that loss.
 
-These are recommendations from a simulation. The choice is still the owner's, and the spec (`docs/risk-total.md`) is unchanged.
+The spec (`docs/risk-total.md`, sections 4 and 7) now carries these settings. It is still a draft, and nothing in the program has changed.
 
 ## What it compares
 
@@ -166,7 +166,7 @@ at the recommended share, and LPs pulling out 5% of the vault an hour whenever t
 | Withdrawals | Hours in stress, mean per crash and market | Longest spell |
 | --- | --- | --- |
 | None | 0 to 0.1 | under 10 minutes |
-| Until the vault is fully reserved, as the spec has it | 7.5 to 65 | 17 hours |
+| Until the vault is fully reserved, as the spec had it before | 7.5 to 65 | 17 hours |
 | Stopped at the same share as opens | 0 to 0.1 | under 10 minutes |
 
 ### What no setting fixes: LP losses in a crowded SOL rally
