@@ -42,8 +42,8 @@ function authenticator({ atCreate = A, enabled = true, of = (i) => (hex(i) === h
 }
 
 async function run(auth, { unlocks = ["a", "a", "b"] } = {}) {
-  const steps = [await spikeSetUp({ rpId: "ringsideperps.com", credentials: auth })];
-  for (const input of unlocks) steps.push(await spikeUnlock({ rpId: "ringsideperps.com", input, credentials: auth }));
+  const steps = [await spikeSetUp({ rpId: "app.ringsideperps.com", credentials: auth })];
+  for (const input of unlocks) steps.push(await spikeUnlock({ rpId: "app.ringsideperps.com", input, credentials: auth }));
   return steps;
 }
 
@@ -53,9 +53,11 @@ test("the PRF inputs are fixed spike-only constants, distinct and 32 bytes", () 
 });
 
 test("the passkey domain is the page's own setting, with the pilot page's rules", () => {
-  const on = { rpSetting: "ringsideperps.com", domainSetting: "app.ringsideperps.com", host: "app.ringsideperps.com", hostname: "app.ringsideperps.com" };
-  assert.deepEqual(spikeSite(on), { on: true, rpId: "ringsideperps.com" });
+  const on = { rpSetting: "app.ringsideperps.com", domainSetting: "app.ringsideperps.com", host: "app.ringsideperps.com", hostname: "app.ringsideperps.com" };
+  assert.deepEqual(spikeSite(on), { on: true, rpId: "app.ringsideperps.com" });
   for (const rpSetting of [undefined, "", "off", "example.com"]) assert.equal(spikeSite({ ...on, rpSetting }).on, false, String(rpSetting));
+  assert.equal(spikeSite({ ...on, rpSetting: "ringsideperps.com" }).on, false, "the root domain is not the passkey domain");
+  for (const host of ["ringsideperps.com", "www.ringsideperps.com", "app.ringsidperps.com"]) assert.equal(spikeSite({ ...on, domainSetting: "", host, hostname: host }).on, false, host);
   assert.equal(spikeSite({ ...on, host: "evil.example", hostname: "evil.example" }).on, false);
   assert.equal(spikeSite({ ...on, host: "other.ringsideperps.com", hostname: "other.ringsideperps.com" }).on, false, "not the pinned domain");
   assert.deepEqual(spikeSite({ rpSetting: "localhost", domainSetting: "", host: "localhost:5173", hostname: "localhost" }), { on: true, rpId: "localhost" });
@@ -70,7 +72,7 @@ test("set-up and unlock go through passkey.ts, with the spike's inputs only", as
   assert.equal(prfVerdict(steps), "works");
   const inputs = auth.calls.map(([, p]) => hex(new Uint8Array(p.extensions.prf.eval.first)));
   assert.deepEqual(inputs, [SPIKE_PRF_INPUT_A, SPIKE_PRF_INPUT_A, SPIKE_PRF_INPUT_A, SPIKE_PRF_INPUT_B].map(hex));
-  assert.equal(auth.calls[0][1].rp.id, "ringsideperps.com");
+  assert.equal(auth.calls[0][1].rp.id, "app.ringsideperps.com");
   assert.equal(auth.calls[0][1].authenticatorSelection.userVerification, "required");
   assert.match(auth.calls[0][1].user.name, /^ringside-test-/);
   assert.ok(!JSON.stringify(steps).includes(hex(A)), "the raw PRF output never appears");
@@ -191,7 +193,7 @@ test("the report rows carry verdicts and fingerprints only, and escape what the 
   const steps = await run(watched);
   const s = signAttempt(bytes(64, 5));
   const r = buildReport({
-    at: "2026-12-24T04:00:00.000Z", host: "app.ringsideperps.com", rpId: "ringsideperps.com", deviceLabel: "iPhone | 15\n", provider: "Apple Passwords",
+    at: "2026-12-24T04:00:00.000Z", host: "app.ringsideperps.com", rpId: "app.ringsideperps.com", deviceLabel: "iPhone | 15\n", provider: "Apple Passwords",
     device: { userAgent: "UA", ios: "18.5", iosPrfBug: false, platform: "iPhone", prfCapability: null, platformAuthenticator: true },
     steps, observed, wallets: [{ wallet: "Phantom", own: [s, s], lookalike: signAttempt(undefined, { code: -32000 }) }],
   });

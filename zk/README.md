@@ -386,6 +386,11 @@ starts past any version an old tab read. Every call except `init_keyring` (put, 
 `version` the client read and fails with `KeyringStale` otherwise, so a tab working from an old copy cannot overwrite
 newer state.
 
+Passkeys belong to the RP ID `app.ringsideperps.com` (`RINGSIDE_PASSKEY_RP_ID` in `client/src/zk/setup.ts`), which can
+never change once anyone has enrolled. Only app.ringsideperps.com and hosts under it can use them; the root site and its
+other subdomains can't. Any page on those hosts can ask a passkey for the secret that opens its envelope, so only
+Ringside's own code may be served there.
+
 The wallet-signature envelope is optional. Its key comes from the wallet's signature over a fixed Sign In With Solana
 text that names the site's host, the wallet, the program and the cluster, with no nonce or time
 (`client/src/zk/siws.ts`), so the same signature opens it at every unlock. Adding it needs two identical signatures that

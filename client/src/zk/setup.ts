@@ -18,8 +18,8 @@
  * abandoned. The page sends `initKeyringIx(program, { owner, ...result.onChain })` and then opens new positions
  * with `result.keys` and memo key version `MEMO_KEY_V2`.
  *
- * The passkey domain (RP ID) is Ringside's root domain, `RINGSIDE_PASSKEY_RP_ID` (ringsideperps.com; the app is on
- * app.ringsideperps.com), so a passkey keeps working on any Ringside subdomain. A build switches passkeys on by naming
+ * The passkey domain (RP ID) is the app's own host, `RINGSIDE_PASSKEY_RP_ID` (app.ringsideperps.com), so a passkey
+ * works there and on hosts under it, not on the root domain or its other subdomains. A build switches passkeys on by naming
  * that domain (or "localhost" for a local test); any other value leaves them off (page/keyring.ts `passkeyGate`).
  */
 import {
@@ -52,14 +52,14 @@ export class SetupError extends Error {
 }
 
 /**
- * Ringside's passkey domain (RP ID): the root domain, so app.ringsideperps.com and any other Ringside subdomain can use
- * the same passkeys. Every page served on this domain or a subdomain of it can ask a user's passkey for its PRF output,
- * so only Ringside's own code may be served there.
+ * Ringside's passkey domain (RP ID): the app's host. Only a page on app.ringsideperps.com or a host under it can use these
+ * passkeys; the root site (ringsideperps.com) and its other subdomains can't. Every page on those hosts can ask a user's
+ * passkey for its PRF output, the paper app on the same origin included, so only Ringside's own code may be served there.
  *
  * NEVER CHANGE this value once anyone has enrolled a passkey: a passkey belongs to the RP ID it was made for, so every
  * enrolled passkey would stop working.
  */
-export const RINGSIDE_PASSKEY_RP_ID = "ringsideperps.com";
+export const RINGSIDE_PASSKEY_RP_ID = "app.ringsideperps.com";
 
 /** The passkey domain setting, checked against the page's host. "off" switches passkeys off. */
 export function checkPasskeySite(rpId: string | null | undefined, hostname: string): { ok: true; rpId: string } | { ok: false; code: "site-not-set" | "wrong-host" } {

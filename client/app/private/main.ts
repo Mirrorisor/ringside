@@ -155,8 +155,8 @@ let legacy: Uint8Array | null = null;
 const dropLegacy = () => { legacy?.fill(0); legacy = null; };
 
 // ---- passkey keys -------------------------------------------------------------------------------------------------------------
-// Off unless the build names the passkey domain (VITE_ZK_PASSKEY_RP_ID; Ringside's is its root domain, ringsideperps.com) and the
-// page is served from that domain or a subdomain of it, on devnet, on the host this build signs for.
+// Off unless the build names the passkey domain (VITE_ZK_PASSKEY_RP_ID; Ringside's is the app's host, app.ringsideperps.com) and the
+// page is served from that host or one under it, on devnet, on the host this build signs for.
 // @ts-ignore Vite replaces this literal expression at build time
 const passkeySite = passkeyGate({ setting: (import.meta.env.VITE_ZK_PASSKEY_RP_ID ?? "") as string, hostname: location.hostname, cluster: CLUSTER, siteOk: siteDomain.ok, configured });
 const passkeysOn = passkeySite.on;
