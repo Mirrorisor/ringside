@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!-- The page fetches only its own proving files. The script and worker rules are the pilot page's. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src data:; connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Ringside · proving bench</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f4f5f1,#0f1d1a);--panel:light-dark(#ffffff,#162824);--ink:light-dark(#10201d,#e9efe9);
+--soft:light-dark(#5d6b66,#9fb0aa);--line:light-dark(#dfe4df,#26403a);--ring:light-dark(#2f55e8,#7f9bff);--bad:light-dark(#c8402f,#ff7b69)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+h1{font-size:22px;margin:0}h2{font-size:17px;margin:0}
+main{max-width:760px;margin:0 auto;padding:16px max(3vw,16px) 56px;display:grid;gap:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;display:grid;gap:10px}
+button,input,select{font:inherit;color:inherit}
+button{min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--panel);padding:0 16px;font-weight:600;cursor:pointer}
+button.primary{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--ring);outline-offset:2px}
+input[type=text],select{width:100%;min-height:44px;font-size:16px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:0 12px}
+label{display:block;font-size:13px;color:var(--soft)}
+.row{display:flex;flex-wrap:wrap;gap:10px}
+.muted{color:var(--soft);font-size:13px;margin:0}
+.err{color:var(--bad)}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+pre{margin:0;white-space:pre-wrap;word-break:break-all;font-size:12px;max-height:240px;overflow:auto}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script type="module" src="./bench/main.ts"></script>
+</body>
+</html>
