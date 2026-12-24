@@ -214,3 +214,34 @@ test("the runbook states what the deployed page really shows while opens are blo
   assert.doesNotMatch(d, /open attempt fails with the open-interest message/);
   assert.match(d, /"Simulation failed\."/);
 });
+
+// ---- path B: the old program's markets, saved once and used for the block, the new markets and the way back ---------------------------------
+const chainMarket = async (over = {}) => {
+  const { anchorParams } = await import("../dist/zk/anchor-params.js");
+  const { MEMECOIN_PARAMS } = await import("../dist/zk/pilot-params.js");
+  return { id: 4, ...anchorParams({ ...MEMECOIN_PARAMS, maxMarkAgeSlots: 175n }), ...over };
+};
+
+test("path B: a saved market recreates the old market's own parameters", async () => {
+  const { paramsFile } = await import("../scripts/zk-restart-markets.mjs");
+  const { MAJOR_PARAMS, mergeParams, paramsFileOverrides } = await import("../dist/zk/pilot-params.js");
+  const { paramsFromAccount } = await import("../dist/zk/anchor-params.js");
+  const m = await chainMarket();
+  const file = JSON.parse(JSON.stringify(paramsFile(m)));
+  assert.deepEqual(mergeParams(MAJOR_PARAMS, paramsFileOverrides(file)), paramsFromAccount(m));
+});
+
+test("path B: markets already blocked are not saved, so the blocked tiers never become the tiers to restore or to copy", async () => {
+  const { paramsFile } = await import("../scripts/zk-restart-markets.mjs");
+  const { BLOCKING_TIER } = await import("../dist/zk/admin-guards.js");
+  const { BN } = await import("../dist/perps/anchor.js");
+  const m = await chainMarket({ tiers: [0, 1, 2].map(() => new BN(BLOCKING_TIER.toString())) });
+  assert.throws(() => paramsFile(m), /blocked/);
+});
+
+test("path B: every market needs a label from ZK_MARKETS, and a label names its tier", async () => {
+  const { labelled } = await import("../scripts/zk-restart-markets.mjs");
+  const rows = [{ id: 2, address: "B" }, { id: 1, address: "A" }];
+  assert.deepEqual(labelled(rows, "A:SOL,B:WIF").map((r) => [r.id, r.label, r.tier]), [[1, "SOL", "major"], [2, "WIF", "memecoin"]]);
+  assert.throws(() => labelled(rows, "A:SOL"), /market 2 .*no label/);
+});
