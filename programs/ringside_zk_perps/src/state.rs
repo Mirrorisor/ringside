@@ -166,8 +166,15 @@ pub struct ZkAccount {
     /// The fingerprint of the verifying keys (`vk::KEYS_FINGERPRINT`) this position was opened under. Two key sets that were given the
     /// same version number still differ here.
     pub keys_fingerprint: [u8; 8],
+    /// The session that opened this position (its PDA), or the default key for one the owner opened.
+    pub opener_session: Pubkey,
+    /// The slot that session was created in; 0 for one the owner opened.
+    pub opener_created_slot: u64,
+    /// The slot this account was created in: set by the open request and never changed after. An account address used again
+    /// after `close_account` gets a later one.
+    pub created_slot: u64,
     /// Zeroed; room for later fields without a resize.
-    pub _reserved: [u8; 7],
+    pub _reserved: [u8; 71],
 }
 
 /// One authority mark posting in `ZkMarketExt::marks`.
@@ -559,6 +566,11 @@ pub fn payout_within_cap(p: u64, collateral: u64, max_payout_mult: u16) -> bool 
 }
 
 impl ZkAccount {
+    /// The session that opened this position and the slot that session was created in; `None` for one the owner opened.
+    pub fn opener(&self) -> Option<(Pubkey, u64)> {
+        (self.opener_session != Pubkey::default()).then_some((self.opener_session, self.opener_created_slot))
+    }
+
     /// What this account can at most be paid: its tier (collateral plus open fee) times its own cap multiple.
     pub fn max_liability(&self) -> u128 {
         (self.collateral as u128 + self.open_fee_paid as u128) * (self.max_payout_mult as u128)
@@ -1695,12 +1707,11 @@ mod tests {
         assert_eq!(ZkMarket::INIT_SPACE, 385);
     }
 
-    /// `ZkAccount` is 8 + 443 bytes: the 427 of the first devnet program id, unmoved, then the proof version, the key fingerprint and 7
-    /// reserved bytes.
-    /// The sessions opener tail starts right after it (byte 451), so it must not grow again.
+    /// `ZkAccount` is 8 + 555 bytes: the position's fields, the proof version and key fingerprint, the opener, the account's creation
+    /// slot and 71 reserved bytes.
     #[test]
     fn zk_account_layout_is_pinned() {
-        assert_eq!(ZkAccount::INIT_SPACE, 443);
+        assert_eq!(ZkAccount::INIT_SPACE, 555);
         let mut a = zero_account();
         a.market = Pubkey::new_from_array([1; 32]);
         a.owner = Pubkey::new_from_array([2; 32]);
@@ -1715,10 +1726,13 @@ mod tests {
         a.bump = 10;
         a.proof_version = 11;
         a.keys_fingerprint = [13; 8];
-        a._reserved = [12; 7];
+        a.opener_session = Pubkey::new_from_array([14; 32]);
+        a.opener_created_slot = u64::from_le_bytes([15; 8]);
+        a.created_slot = u64::from_le_bytes([16; 8]);
+        a._reserved = [12; 71];
         let mut raw = Vec::new();
         a.try_serialize(&mut raw).unwrap();
-        assert_eq!(raw.len(), 451);
+        assert_eq!(raw.len(), 563);
         let at = |from: usize, n: usize, v: u8| assert!(raw[from..from + n].iter().all(|b| *b == v), "bytes {from}..{}", from + n);
         at(8, 32, 1);
         at(40, 32, 2);
@@ -1733,7 +1747,10 @@ mod tests {
         at(434, 1, 10);
         at(435, 1, 11);
         at(436, 8, 13);
-        at(444, 7, 12);
+        at(444, 32, 14);
+        at(476, 8, 15);
+        at(484, 8, 16);
+        at(492, 71, 12);
     }
 
     #[test]

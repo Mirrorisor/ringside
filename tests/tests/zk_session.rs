@@ -136,10 +136,9 @@ async fn create(env: &mut Env, t: &Terms) -> Result<Keypair, BanksClientError> {
     Ok(key)
 }
 
-/// The opener tail of account `id`, read from its raw data.
+/// The session that opened account `id` (its PDA and creation slot), if a session did.
 async fn opener(env: &mut Env, id: u64) -> Option<(Pubkey, u64)> {
-    let a = env.ctx.banks_client.get_account(env.account_key(id)).await.unwrap().unwrap();
-    zk::read_opener(&a.data)
+    env.account(id).await.opener()
 }
 
 async fn account_len(env: &mut Env, id: u64) -> usize {
@@ -623,6 +622,34 @@ async fn a_session_acts_only_on_markets_of_its_mint() {
     assert_eq!(env.account(1).await.status, Status::Closed);
 }
 
+#[tokio::test]
+async fn a_reused_account_address_carries_its_own_opener() {
+    let mut env = setup().await;
+    let key = session_open_filled(&mut env).await;
+    let o = env.owner.insecure_clone();
+    let session = session_key_of(&o.pubkey(), &key.pubkey());
+    let created = created_slot(&mut env, &o.pubkey(), &key.pubkey()).await;
+    let first = env.account(1).await;
+    assert_eq!(first.opener(), Some((session, created)));
+    assert_eq!(first.created_slot, first.request_slot, "the account's own creation slot");
+    env.request_close(1, &o).await.unwrap();
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.fill_close(1).await.unwrap();
+    let dest = env.owner_usdc;
+    settle(&mut env, &key, dest).await.unwrap();
+    // The owner closes it and opens the same account number again: no opener, and another creation slot.
+    env.set_mark(TEST_MARK_Q64).await;
+    let close = env.close_account_ix(1, o.pubkey());
+    let f = open_fixture("open_long_ok");
+    let request = env.request_ix(1, &f, TIER);
+    env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), close, request], &[&o]).await.unwrap();
+    let next = env.account(1).await;
+    assert_eq!(next.opener(), None);
+    assert_eq!((next.opener_session, next.opener_created_slot), (Pubkey::default(), 0));
+    assert!(next.created_slot > first.created_slot);
+}
+
 // ---- attack: a leaked session key ----
 
 #[tokio::test]
@@ -784,10 +811,10 @@ async fn oc19_a_request_signed_before_revoke_and_recreate_is_refused() {
 // ---- fix round 1 ----
 
 #[tokio::test]
-async fn c1_owner_opened_accounts_keep_the_old_size_and_run_the_whole_lifecycle() {
+async fn c1_owner_opened_accounts_have_no_opener_through_the_whole_lifecycle() {
     let mut env = setup().await;
     env.closed_at(TEST_MARK_Q64 * 11_000 / 10_000).await;
-    // An account the owner opened is exactly the pre-upgrade size, with no opener.
+    // An account the owner opened has no opener, and is the same size as any other.
     assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE);
     assert_eq!(opener(&mut env, 1).await, None);
     let o = env.owner.insecure_clone();
@@ -808,7 +835,7 @@ async fn c1_a_session_opened_account_keeps_its_opener_through_the_whole_lifecycl
     let session = session_key_of(&env.owner.pubkey(), &key.pubkey());
     let created = created_slot(&mut env, &opk, &key.pubkey()).await;
     let want = Some((session, created));
-    assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE + 40);
+    assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE);
     assert_eq!(opener(&mut env, 1).await, want, "after open and fill");
     let o = env.owner.pubkey();
     request_close(&mut env, &key, o).await.unwrap();
@@ -821,7 +848,7 @@ async fn c1_a_session_opened_account_keeps_its_opener_through_the_whole_lifecycl
     settle(&mut env, &key, dest).await.unwrap();
     assert_eq!(env.account(1).await.status, Status::Done);
     assert_eq!(opener(&mut env, 1).await, want, "after settle");
-    assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE + 40);
+    assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE);
     // The owner closes it and the rent comes back.
     let ow = env.owner.insecure_clone();
     let ix = env.close_account_ix(1, ow.pubkey());
@@ -1416,17 +1443,17 @@ async fn resolve_stuck_open_refunds_a_session_opened_request_to_the_owner() {
     assert_eq!(float(&mut env, &key).await, float_before, "not to the float");
 }
 
-// ---- the proof system a session-opened account belongs to (the opener tail sits after `ZkAccount`) ----
+// ---- the proof system a session-opened account belongs to ----
 
-/// 8 + `ZkAccount` + the opener tail.
-const SESSION_ACCOUNT_LEN: usize = 8 + ZkAccount::INIT_SPACE + 40;
+/// 8 + `ZkAccount`: the same whoever opened it.
+const SESSION_ACCOUNT_LEN: usize = 8 + ZkAccount::INIT_SPACE;
 
 #[tokio::test]
 async fn a_session_open_carries_the_current_proof_version() {
     let mut env = setup().await;
     let key = session_open_filled(&mut env).await;
     let a = env.account(1).await;
-    assert_eq!((a.proof_version, a.keys_fingerprint, a._reserved), (zk::PROOF_VERSION, zk::KEYS_FINGERPRINT, [0u8; 7]));
+    assert_eq!((a.proof_version, a.keys_fingerprint, a._reserved), (zk::PROOF_VERSION, zk::KEYS_FINGERPRINT, [0u8; 71]));
     assert_eq!(account_len(&mut env, 1).await, SESSION_ACCOUNT_LEN);
     assert!(opener(&mut env, 1).await.is_some());
     env.advance_clock(600).await;
@@ -1457,7 +1484,7 @@ async fn a_session_cannot_move_an_outdated_position() {
     assert_eq!(env.account(1).await.status, Status::Closed);
 }
 
-/// `refund_outdated` on account 1: the escrow goes to the owner, the session float gets nothing, and the tail stays.
+/// `refund_outdated` on account 1: the escrow goes to the owner, the session float gets nothing, and the opener stays.
 async fn refunds_the_owner_not_the_float(env: &mut Env, key: &Keypair, caller: &Keypair, want: u64) {
     let tail = opener(env, 1).await;
     assert!(tail.is_some());

@@ -170,16 +170,17 @@ async fn new_positions_carry_the_current_proof_version() {
     assert_ne!(PROOF_VERSION, 0, "0 is never a version");
     let key = env.account_key(1);
     let data = env.ctx.banks_client.get_account(key).await.unwrap().unwrap().data;
-    assert_eq!(data.len(), 451);
+    assert_eq!(data.len(), 563);
     assert_eq!(data[435], PROOF_VERSION);
     assert_eq!(data[436..444], KEYS_FINGERPRINT);
-    assert_eq!(data[444..451], [0u8; 7]);
+    assert_eq!(data[444..484], [0u8; 40], "no opener");
+    assert_eq!(data[492..563], [0u8; 71]);
     // The fill keeps it.
     env.warp(10).await;
     env.set_mark(TEST_MARK_Q64).await;
     env.fill(1).await.unwrap();
     let a = env.account(1).await;
-    assert_eq!((a.status, a.proof_version, a.keys_fingerprint, a._reserved), (Status::Open, PROOF_VERSION, KEYS_FINGERPRINT, [0u8; 7]));
+    assert_eq!((a.status, a.proof_version, a.keys_fingerprint, a._reserved), (Status::Open, PROOF_VERSION, KEYS_FINGERPRINT, [0u8; 71]));
 }
 
 /// Every instruction of the refusal table, on an outdated account in every status: `ProofOutdated`, with nothing changed. The

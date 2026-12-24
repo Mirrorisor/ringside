@@ -306,13 +306,15 @@ such a client needs.
 - Every session instruction except `create_session` also names `session_created_slot`, the slot its
   session was created in, so a request signed before a session was revoked and re-created at the same address cannot land
   on the new one.
-- Which session opened a position is kept in a 40-byte tail after the `ZkAccount` fields (session PDA, then its
-  `created_slot`), only on accounts a session opens: bytes 451 to 491, after a `ZkAccount` of 451 bytes. The `ZkAccount`
-  layout is unchanged, so accounts from before an upgrade stay readable.
+- Which session opened a position is kept in the account: `opener_session` (the session PDA, bytes 444 to 476) and
+  `opener_created_slot` (that session's `created_slot`, 476 to 484). Both are zero on a position the owner opened.
+- Every `ZkAccount` is 563 bytes. `created_slot` (bytes 484 to 492) is the slot the account was created in: the open
+  request sets it and nothing changes it. An `account_id` used again after `close_account` gets a later one, so it tells
+  the uses of one address apart. 71 reserved bytes follow.
 
 ### Session account layout
 
-A `ZkSession` starts with a version byte (1) and ends with 32 reserved bytes; a test in `programs/ringside_zk_perps`
+A `ZkSession` starts with a version byte (1) and ends with 64 reserved bytes; a test in `programs/ringside_zk_perps`
 pins its size and offsets. Revoke and disable read only the leading fields (version, bumps, owner, session key, mint,
 creation slot), at fixed offsets, and accept every version the program knows, so a later layout cannot strand a float.
 Open, refresh, close and settle accept the current version only. A build does not revoke or disable a session of a

@@ -504,7 +504,7 @@ async fn crank_then_close_passes_with_the_oldest_anchor_a_crank_leaves() {
 
 // ---- S-H1: a session's close request on a launch market follows the same anchor rule as the owner's ----
 
-/// The owner grants a session (this market, tier cap TIER) to a new key and account 1 is marked as opened by it (the opener tail),
+/// The owner grants a session (this market, tier cap TIER) to a new key and account 1 is marked as opened by it (the opener fields),
 /// so the session may ask to close it. Returns the key and the session's creation slot.
 async fn session_holding_account_1(env: &mut Env) -> (solana_sdk::signature::Keypair, u64) {
     use anchor_lang::{AccountDeserialize, InstructionData, ToAccountMetas};
@@ -540,13 +540,7 @@ async fn session_holding_account_1(env: &mut Env) -> (solana_sdk::signature::Key
     env.send(&[ix], &[&o]).await.unwrap();
     let acc = env.ctx.banks_client.get_account(session).await.unwrap().unwrap();
     let created = zk::ZkSession::try_deserialize(&mut acc.data.as_slice()).unwrap().created_slot;
-    let at = env.account_key(1);
-    let mut a = env.ctx.banks_client.get_account(at).await.unwrap().unwrap();
-    a.data.resize(zk::OPENER_TAIL_AT + zk::OPENER_TAIL_LEN, 0);
-    a.data[zk::OPENER_TAIL_AT..zk::OPENER_TAIL_AT + 32].copy_from_slice(session.as_ref());
-    a.data[zk::OPENER_TAIL_AT + 32..].copy_from_slice(&created.to_le_bytes());
-    a.lamports += SOL / 100;
-    env.ctx.set_account(&at, &a.into());
+    env.force_account(1, |a| (a.opener_session, a.opener_created_slot) = (session, created)).await;
     (key, created)
 }
 

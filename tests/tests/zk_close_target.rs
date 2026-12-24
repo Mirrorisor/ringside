@@ -696,10 +696,9 @@ async fn session_close(env: &mut Env, s: &Sess) -> Result<(), solana_program_tes
     env.send(&[priced(ix, feed_key())], &[&s.key]).await
 }
 
-/// The opener tail (session PDA, created slot) of account 1, read raw.
+/// The opener (session PDA, created slot) of account 1.
 async fn opener_of_1(env: &mut Env) -> Option<(Pubkey, u64)> {
-    let a = env.ctx.banks_client.get_account(env.account_key(1)).await.unwrap().unwrap();
-    zk::read_opener(&a.data)
+    env.account(1).await.opener()
 }
 
 /// As `pyth_open_and_request_close`, but the session opens account 1 and asks to close it.
@@ -735,7 +734,7 @@ async fn session_pyth_close_at_an_unusable_target_reverts_to_open_and_the_sessio
         let a = env.account(1).await;
         assert_eq!((a.status, a.close_mark_q64), (Status::Open, 0), "back to Open, as an owner's close is");
         assert_eq!((a.collateral, a.entry_q64, a.lo, a.hi), (before.collateral, before.entry_q64, before.lo, before.hi));
-        assert_eq!(opener_of_1(&mut env).await, Some((s.session, s.created)), "the revert keeps the opener tail");
+        assert_eq!(opener_of_1(&mut env).await, Some((s.session, s.created)), "the revert keeps the opener");
         env.assert_conserved().await;
         // The session asks again, and the next target closes it.
         env.step(1, T0 + 30).await;
@@ -773,10 +772,10 @@ async fn session_pyth_unusable_target_with_an_unobserved_range_break_keeps_the_r
     env.assert_conserved().await;
 }
 
-/// The late path's flag (bit 127 of close_mark_q64) and the session's opener tail (bytes 451..491) are different bytes: a
-/// session-opened request filled late carries the flag, keeps its tail, and its close is never reverted.
+/// The late path's flag (bit 127 of close_mark_q64) and the session's opener are different fields: a session-opened request
+/// filled late carries the flag, keeps its opener, and its close is never reverted.
 #[tokio::test]
-async fn session_late_path_sets_the_flag_and_keeps_the_opener_tail() {
+async fn session_late_path_sets_the_flag_and_keeps_the_opener() {
     let mut env = setup().await;
     env.init_pyth_market().await;
     let s = grant_session(&mut env).await;
@@ -790,9 +789,9 @@ async fn session_late_path_sets_the_flag_and_keeps_the_opener_tail() {
     env.fill_with(hist).await.unwrap();
     let a = env.account(1).await;
     assert!(a.status == Status::PendingClose && a.close_requested_by_program());
-    assert_eq!(opener_of_1(&mut env).await, Some((s.session, s.created)), "the flag does not touch the tail");
+    assert_eq!(opener_of_1(&mut env).await, Some((s.session, s.created)), "the flag does not touch the opener");
     let raw = env.ctx.banks_client.get_account(env.account_key(1)).await.unwrap().unwrap().data;
-    assert_eq!(raw.len(), zk::OPENER_TAIL_AT + zk::OPENER_TAIL_LEN);
+    assert_eq!(raw.len(), 8 + <zk::ZkAccount as anchor_lang::Space>::INIT_SPACE);
     env.step(11, T0 + 210).await;
     env.inject(feed_key(), raw_update(FEED, 100_000_000, 100_000, T0 + 205, T0 + 201, true)).await;
     let bad = Pubkey::new_unique();

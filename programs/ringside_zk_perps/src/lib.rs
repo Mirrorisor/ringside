@@ -945,7 +945,7 @@ pub mod ringside_zk_perps {
         s.markets = [Pubkey::default(); SESSION_MAX_MARKETS];
         s.markets[..markets.len()].copy_from_slice(&markets);
         s.max_per_open = max_per_open;
-        s.reserved = [0; 32];
+        s.reserved = [0; 64];
         s.max_tier_index = max_tier_index;
         s.max_opens = max_opens;
         s.opens = 0;
@@ -1075,14 +1075,8 @@ pub mod ringside_zk_perps {
         let acc = &mut *ctx.accounts;
         let paid = do_request_open(&mut acc.market, &mut acc.ext, &mut acc.account, owner, bump, ctx.remaining_accounts, &terms, &proof)?;
         require!(paid == tier, ZkError::BadTier);
-        {
-            // Record the opener in the tail (the account was created with room for it, zero-filled).
-            let ai = ctx.accounts.account.to_account_info();
-            let mut data = ai.try_borrow_mut_data()?;
-            let at = OPENER_TAIL_AT;
-            data[at..at + 32].copy_from_slice(ctx.accounts.session.key().as_ref());
-            data[at + 32..at + OPENER_TAIL_LEN].copy_from_slice(&ctx.accounts.session.created_slot.to_le_bytes());
-        }
+        ctx.accounts.account.opener_session = ctx.accounts.session.key();
+        ctx.accounts.account.opener_created_slot = ctx.accounts.session.created_slot;
         let sb = [session_bump];
         let seeds: &[&[u8]] = &[ZK_SESSION_SEED, owner.as_ref(), session_key.as_ref(), &sb];
         token::transfer(
@@ -1119,8 +1113,7 @@ pub mod ringside_zk_perps {
     pub fn request_close_session(ctx: Context<SessionPosition>, session_created_slot: u64) -> Result<()> {
         check_session_action(&ctx.accounts.session, &ctx.accounts.market, &ctx.accounts.account, session_created_slot)?;
         // A close request needs no proof, so the key alone could make it: only for what this session opened, `manage_all` or not.
-        let opener = read_opener(&ctx.accounts.account.to_account_info().try_borrow_data()?);
-        ctx.accounts.session.check_opener(&ctx.accounts.session.key(), opener)?;
+        ctx.accounts.session.check_opener(&ctx.accounts.session.key(), &ctx.accounts.account)?;
         do_request_close(&ctx.accounts.market, &mut ctx.accounts.account, ctx.remaining_accounts)
     }
 
@@ -1608,9 +1601,7 @@ fn check_session_action(session: &Account<ZkSession>, market: &ZkMarket, account
     session.check_live(Clock::get()?.slot)?;
     session.check_created(created_slot)?;
     require!(market.usdc_mint == session.mint, ZkError::SessionWrongMint);
-    let ai = account.to_account_info();
-    let opener = read_opener(&ai.try_borrow_data()?);
-    session.check_manage(&session.key(), account, opener)
+    session.check_manage(&session.key(), account)
 }
 
 /// The body of `request_open` and `request_open_session` (one copy, so the two cannot drift): checks the request against the market
@@ -1716,7 +1707,9 @@ fn do_request_open(
     a.closed_ts = clock.unix_timestamp;
     a.bump = bump;
     (a.proof_version, a.keys_fingerprint) = current_proof();
-    a._reserved = [0; 7];
+    (a.opener_session, a.opener_created_slot) = (Pubkey::default(), 0);
+    a.created_slot = clock.slot;
+    a._reserved = [0; 71];
     Ok(tier)
 }
 
@@ -2154,7 +2147,7 @@ pub struct RequestOpenSession<'info> {
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
     pub market: Box<Account<'info, ZkMarket>>,
     #[account(
-        init, payer = session_key, space = OPENER_TAIL_AT + OPENER_TAIL_LEN,
+        init, payer = session_key, space = 8 + ZkAccount::INIT_SPACE,
         seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), session.owner.as_ref(), &account_id.to_le_bytes()], bump
     )]
     pub account: Box<Account<'info, ZkAccount>>,
