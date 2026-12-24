@@ -153,9 +153,9 @@ export interface State {
   /** Accounts of this wallet that this sign-in can't open (an earlier sign-in's, or another's). */
   notYours: string[];
   /** Those of `notYours` that are Done: closing one needs only the owner wallet's signature. */
-  reclaimable: { account: string; marketId: number }[];
+  reclaimable: { account: string; marketId: number; createdSlot?: bigint }[];
   /** Those of `notYours` that are open: a close request needs only the owner wallet's signature. */
-  closable: { account: string; marketId: number }[];
+  closable: { account: string; marketId: number; createdSlot?: bigint }[];
   /** The open confirmation (close, late claim), or null. Nothing is sent until its confirm button is pressed. */
   confirm: Confirm | null;
   /** The market picker's entries and the selected id. Positions of every market stay in `positions`. */
@@ -284,14 +284,22 @@ function absorb(s: State, entries: ScanEntry[]): State {
     }
     if (!e.memo) {
       notYours.add(e.chain.account);
-      if (e.chain.status === "done") reclaimable.set(e.chain.account, { account: e.chain.account, marketId: e.marketId ?? s.marketId });
-      if (e.chain.status === "open") closable.set(e.chain.account, { account: e.chain.account, marketId: e.marketId ?? s.marketId });
+      if (e.chain.status === "done") reclaimable.set(e.chain.account, listedEntry(e, s.marketId));
+      if (e.chain.status === "open") closable.set(e.chain.account, listedEntry(e, s.marketId));
       continue;
     }
     byId.set(e.chain.account, e);
   }
   const listed = (preUpgrade: boolean) => [...byId.values()].filter((e) => !!e.preUpgrade === preUpgrade).map((e) => toPosition(e, s.marketId)).sort(byPosition);
   return { ...s, positions: listed(false), preUpgrade: listed(true), outdated: [...outdated.values()].sort(byPosition), notYours: [...notYours], reclaimable: [...reclaimable.values()], closable: [...closable.values()] };
+}
+/** A position listed by what the chain says alone. */
+const listedEntry = (e: ScanEntry, selected: number): State["closable"][number] =>
+  ({ account: e.chain.account, marketId: e.marketId ?? selected, ...(e.chain.createdSlot === undefined ? {} : { createdSlot: e.chain.createdSlot }) });
+/** The creation slot of the account as the page listed it: what a close or a reclaim of it names. */
+export function listedLife(s: State, account: string): bigint | undefined {
+  const position = [...s.positions, ...s.preUpgrade, ...s.outdated].find((p) => p.account === account);
+  return position ? position.chain.createdSlot : [...s.closable, ...s.reclaimable].find((p) => p.account === account)?.createdSlot;
 }
 const toOutdated = (e: ScanEntry, selected: number): Outdated => ({ marketId: e.marketId ?? selected, account: e.chain.account, accountId: e.chain.accountId, chain: e.chain, check: e.refundCheck ?? "unknown" });
 const byPosition = (a: Pick<Position, "marketId" | "accountId">, b: Pick<Position, "marketId" | "accountId">) => a.marketId - b.marketId || (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0);
@@ -319,8 +327,8 @@ export function reduce(s: State, e: Event): State {
       const next = { ...s, positions: without(s.positions), preUpgrade: without(s.preUpgrade), outdated: s.outdated.filter((p) => p.account !== id), reclaimable: s.reclaimable.filter((r) => r.account !== id), closable: s.closable.filter((r) => r.account !== id) };
       if (e.entry.outdated) return { ...next, outdated: [...next.outdated, toOutdated(e.entry, s.marketId)].sort(byPosition) };
       if (!e.entry.memo) {
-        const done = e.entry.chain.status === "done" ? [{ account: id, marketId: e.entry.marketId ?? s.marketId }] : [];
-        const open = e.entry.chain.status === "open" ? [{ account: id, marketId: e.entry.marketId ?? s.marketId }] : [];
+        const done = e.entry.chain.status === "done" ? [listedEntry(e.entry, s.marketId)] : [];
+        const open = e.entry.chain.status === "open" ? [listedEntry(e.entry, s.marketId)] : [];
         return { ...next, notYours: [...new Set([...s.notYours, id])], reclaimable: [...next.reclaimable, ...done], closable: [...next.closable, ...open] };
       }
       const key = e.entry.preUpgrade ? "preUpgrade" : "positions";

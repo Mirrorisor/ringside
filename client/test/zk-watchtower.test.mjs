@@ -38,7 +38,7 @@ function ladder(over = {}) {
 function account(over = {}) {
   const { lo, hi } = rangeAround(usd(150), 1500);
   return {
-    address: key(3), owner: key(4), market: key(2), status: "Open", seq: 40n, commitment: Uint8Array.from(commitment), paramsVersion: 3,
+    address: key(3), owner: key(4), market: key(2), status: "Open", seq: 40n, createdSlot: 500n, commitment: Uint8Array.from(commitment), paramsVersion: 3,
     rangeWidthsBps: [1500, 2500, 4000], lo, hi, rangeExpiry: NOW + 20 * 3600, outOfRangeSince: 0,
     rangeLifetimeSecs: LIFETIME, refreshSlackSecs: SLACK_SECS, ...over,
   };
@@ -52,7 +52,7 @@ function watched(over = {}) {
   return {
     ladder: over.ladder ?? ladder(), hash: "h1",
     account: "account" in over ? over.account : account(),
-    entry: "entry" in over ? over.entry : { refresher: WT, commitment: Uint8Array.from(commitment) },
+    entry: "entry" in over ? over.entry : { refresher: WT, commitment: Uint8Array.from(commitment), accountCreatedSlot: 500n },
     market: "market" in over ? over.market : market(),
   };
 }
@@ -115,8 +115,10 @@ test("drops a ladder whose position, entry or parameters no longer match", () =>
     [{ account: account({ ...due, market: key(8) }) }, "owner"],
     [{ account: account({ ...due, rangeWidthsBps: [2500, 4000] }) }, "width"],
     [{ account: account(due), entry: null }, "entry"],
-    [{ account: account(due), entry: { refresher: key(8), commitment } }, "entry"],
-    [{ account: account(due), entry: { refresher: WT, commitment: other } }, "entry"],
+    [{ account: account(due), entry: { refresher: key(8), commitment, accountCreatedSlot: 500n } }, "entry"],
+    [{ account: account(due), entry: { refresher: WT, commitment: other, accountCreatedSlot: 500n } }, "entry"],
+    // set for the account that held this address before
+    [{ account: account(due), entry: { refresher: WT, commitment, accountCreatedSlot: 499n } }, "entry"],
   ];
   for (const [over, reason] of cases) {
     const act = plan(watched(over));
@@ -236,7 +238,7 @@ test("the planner only ever plans a refresh: no forfeit, observation, close or t
 });
 
 test("a ladder stored for one creation slot is not used for an account created in another", () => {
-  const at = (createdSlot) => { const w = watched(); return plan({ ...w, life: 100n, account: { ...w.account, createdSlot } }); };
+  const at = (createdSlot) => { const w = watched(); return plan({ ...w, life: 100n, account: { ...w.account, createdSlot }, entry: { ...w.entry, accountCreatedSlot: createdSlot } }); };
   assert.notEqual(at(100n).kind, "drop");
   assert.deepEqual([at(101n).kind, at(101n).reason], ["drop", "commitment"]);
 });

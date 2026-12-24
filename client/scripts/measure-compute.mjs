@@ -255,6 +255,8 @@ async function run(net) {
     pos.push({ t, prog: progFor(t), usdc: atas.get(t.publicKey.toBase58()), accountId, account, keys: { masterSecret, memoKey }, side: pos.length % 2, N: 50_000_000n + BigInt(pos.length) * 1_000_003n, tierIndex: 0, widthBps: 1500 });
   }
   const acct = (p) => ({ marketId: MID, owner: p.t.publicKey, accountId: p.accountId });
+  // With the account's creation slot, for the instructions that carry no proof.
+  const named = async (p) => ({ ...acct(p), accountCreatedSlot: BigInt((await getAcct(p.account)).createdSlot.toString()) });
   // A new memo, salt and commitment for each open; refresh and settle use the ones of the position's latest open.
   const reopen = async (p) => Object.assign(p, await newOpening(p.keys, p.account, { side: p.side, N: p.N, tierIndex: p.tierIndex, widthBps: p.widthBps }));
   const baseW = (p) => ({ posSecret: p.posSecret, salt: p.salt, side: p.side, N: p.N, account: p.account, owner: p.t.publicKey });
@@ -321,7 +323,7 @@ async function run(net) {
   };
   record("refresh", "as sent today (owner, 400k budget)", 1, await sendLegacy(await refreshIx(pos[0].prog, { ...acct(pos[0]), ...(await refreshProof(pos[0])) }), [pos[0].t]));
   const delegated = pos.slice(1, 1 + 1 + 2 + 7); // 1 single, 2 legacy batch, 7 v1 batch
-  for (const p of delegated) record("set_refresher", "as sent today (owner)", 1, await sendLegacy(await setRefresherIx(p.prog, { ...acct(p), refresher: refresher.publicKey }), [p.t]));
+  for (const p of delegated) record("set_refresher", "as sent today (owner)", 1, await sendLegacy(await setRefresherIx(p.prog, { ...(await named(p)), refresher: refresher.publicKey }), [p.t]));
   const delIxs = async (p) => refreshDelegatedIx(refProg, { ...acct(p), refresher: refresher.publicKey, ...(await refreshProof(p)) });
   record("refresh_delegated", "as sent today (watchtower, 400k budget)", 1, await sendLegacy(await delIxs(delegated[0]), [refresher]));
   {
@@ -343,7 +345,7 @@ async function run(net) {
   await setMark(101);
   lastRequestSlot = 0;
   for (const p of closing) {
-    record("request_close", "as sent today (owner)", 1, await sendLegacy(await requestCloseIx(p.prog, acct(p)), [p.t]));
+    record("request_close", "as sent today (owner)", 1, await sendLegacy(await requestCloseIx(p.prog, await named(p)), [p.t]));
     lastRequestSlot = Math.max(lastRequestSlot, Number((await getAcct(p.account)).requestSlot));
   }
   await waitSlot(lastRequestSlot + 6);
@@ -366,9 +368,9 @@ async function run(net) {
     return { ...acct(p), dest: p.usdc, p: P, proof: await prove("settle", w, files("settle")) };
   };
   record("settle", "as sent today (owner, 400k budget)", 1, await sendLegacy(await settleIx(pos[0].prog, await settleArgs(pos[0])), [pos[0].t]));
-  record("close_account", "as sent today (owner, Reclaim button)", 1, await sendLegacy(await closeAccountIx(pos[0].prog, acct(pos[0])), [pos[0].t]));
+  record("close_account", "as sent today (owner, Reclaim button)", 1, await sendLegacy(await closeAccountIx(pos[0].prog, await named(pos[0])), [pos[0].t]));
   {
-    const ixs = [...(await settleIx(pos[1].prog, await settleArgs(pos[1]))), ...(await closeAccountIx(pos[1].prog, acct(pos[1])))];
+    const ixs = [...(await settleIx(pos[1].prog, await settleArgs(pos[1]))), ...(await closeAccountIx(pos[1].prog, await named(pos[1])))];
     record("settle + close_account", "one legacy transaction (owner, 400k budget, PR 1)", 1, await sendLegacy(ixs, [pos[1].t]));
     if (await conn.getAccountInfo(pos[1].account)) throw new Error("settle + close_account left the account open");
   }
@@ -509,7 +511,7 @@ async function run(net) {
     record("refresh_session", "as sent today (session key, 400k budget)", 1, await send(sProg.methods
       .refreshSession(bn(r.lo), bn(r.hi), bn(r.iProof), arr3(r.proof), created).accountsPartial(managed), sessionKey, [budget]));
     record("request_close_session", "as sent today (session key)", 1, await send(sProg.methods
-      .requestCloseSession(created).accountsPartial(managed), sessionKey));
+      .requestCloseSession(created, (await getAcct(account)).createdSlot).accountsPartial(managed), sessionKey));
     await fillAfterDelay(() => fillCloseIx(keeperProg, { marketId: MID, owner: owner.publicKey, accountId }));
     const s = await settleArgs({ ...p, accountId });
     record("settle_session", "as sent today (session key, 400k budget)", 1, await send(sProg.methods

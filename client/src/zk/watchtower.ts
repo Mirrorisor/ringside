@@ -55,6 +55,8 @@ export interface WatchAccount {
 export interface WatchEntry {
   refresher: PublicKey;
   commitment: Uint8Array;
+  /** The creation slot of the account the delegate was set for. */
+  accountCreatedSlot: bigint;
 }
 
 export interface Watched {
@@ -187,7 +189,7 @@ export function planOne(w: Watched, watchtower: PublicKey, now: number, blocked?
   if (!sameBytes(a.commitment, l.commitment) || (w.life !== undefined && a.createdSlot !== w.life)) return drop("commitment");
   if (a.paramsVersion !== l.paramsVersion) return drop("params");
   const ours = pool ? pool.has(l.watchtower) : l.watchtower.equals(watchtower);
-  if (!ours || !w.entry || !w.entry.refresher.equals(l.watchtower) || !sameBytes(w.entry.commitment, a.commitment)) return drop("entry");
+  if (!ours || !w.entry || !w.entry.refresher.equals(l.watchtower) || !sameBytes(w.entry.commitment, a.commitment) || w.entry.accountCreatedSlot !== a.createdSlot) return drop("entry");
   if (!a.rangeWidthsBps.includes(l.widthBps)) return drop("width");
 
   // 2. A pending close cannot be refreshed (do_refresh requires Open); the keeper fills it.

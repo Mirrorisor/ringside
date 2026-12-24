@@ -78,7 +78,7 @@ async function passes(deps, told = new Set()) {
   return r;
 }
 
-const due = (address, extra = {}) => ({ address, state: { account: chainAccount(address, { rangeExpiry: NOW + 600, ...extra }), entry: entry(), market: market() } });
+const due = (address, extra = {}) => ({ address, state: { account: chainAccount(address, { rangeExpiry: NOW + 600, ...extra }), entry: { ...entry(), accountCreatedSlot: extra.createdSlot }, market: market() } });
 const quiet = (address) => ({ address, state: { account: chainAccount(address), entry: entry(), market: market() } });
 
 test("a pass reads every covered position once and sends each due refresh with the state it read", async () => {

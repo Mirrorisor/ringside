@@ -53,7 +53,7 @@ export function watchedAccount(address: PublicKey, raw: any): WatchedAccount {
 
 /** Anchor-decoded `ZkRefresher` -> the entry the planner checks. */
 export function watchedEntry(raw: any): WatchEntry {
-  return { refresher: raw.refresher, commitment: Uint8Array.from(raw.commitment as number[]) };
+  return { refresher: raw.refresher, commitment: Uint8Array.from(raw.commitment as number[]), accountCreatedSlot: b(raw.accountCreatedSlot ?? raw.account_created_slot) };
 }
 
 /**

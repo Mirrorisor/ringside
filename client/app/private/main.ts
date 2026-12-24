@@ -30,7 +30,7 @@ import { endpointGuard, fallbackMarkets, listUpdate, loadMarketsInfo, marketOwne
 import { pageMark, pagePriceSource, priceAccounts, priceRemaining, closePriceAccess, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
 import { programIds } from "../../src/programids";
 import { lateOpenFromHistory, forgetLateOpen } from "../../src/zk/page/lateopen";
-import { isLateOpen, lifeKey } from "../../src/zk/page/state";
+import { isLateOpen, lifeKey, listedLife } from "../../src/zk/page/state";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
 import { openGate, OPEN_GATE_COPY } from "../../src/zk/page/opengate";
@@ -528,7 +528,8 @@ function autoRefresh() {
 async function doClose(account: string) {
   // The close needs no proof or memo: also offered for a position this page or this sign-in cannot otherwise manage.
   const marketId = [...state.positions, ...state.outdated, ...state.closable].find((p) => p.account === account)?.marketId;
-  if (marketId === undefined) return;
+  const life = listedLife(state, account);
+  if (marketId === undefined || life === undefined) return;
   await run("Requesting close", async () => {
     const { program: p } = chainSetup();
     const a = await (p.account as any).zkAccount.fetch(new PublicKey(account));
@@ -537,7 +538,7 @@ async function doClose(account: string) {
     const raw = await (p.account as any).zkMarket.fetch(marketKey(marketId));
     const { connection: conn } = chainSetup();
     const { remaining, pre } = await closePriceAccess(raw, new PublicKey(programIds(CLUSTER).perps), async (k) => (await conn.getAccountInfo(k, "confirmed"))?.data ?? null);
-    await send([...pre, ...(await requestCloseIx(p, { marketId, owner: external!.owner, accountId: big(a.accountId), remaining }))]);
+    await send([...pre, ...(await requestCloseIx(p, { marketId, owner: external!.owner, accountId: big(a.accountId), accountCreatedSlot: life, remaining }))]);
   });
 }
 
@@ -567,7 +568,7 @@ async function doSettle(account: string) {
     const proof = await job.prove("settle", w);
     dispatch({ type: "busy", label: "Sending to the chain" });
     const ata = createAssociatedTokenAccountIdempotentInstruction(owner, dest, owner, mint);
-    const args = { marketId, owner, accountId: big(a.accountId), dest, p: P, proof, priceKind: m.view.priceKind, priorityMicroLamports };
+    const args = { marketId, owner, accountId: big(a.accountId), accountCreatedSlot: big(a.createdSlot), dest, p: P, proof, priceKind: m.view.priceKind, priorityMicroLamports };
     // Settle and reclaim the rent in one transaction, unless something on the social service may still read this account (src/zk/page/settleclose.ts).
     const { close } = settleCloseDecision(account, { socialOn: socialBase !== "", feed: await feedFor(marketId), revealed: social.revealed, given: await sharedAccounts(socialBase ? socialApi : null) });
     const done = await sendSettle({
@@ -681,11 +682,12 @@ async function doRefundOutdated(account: string) {
 
 async function doReclaim(account: string) {
   const marketId = [...state.positions, ...state.preUpgrade, ...state.outdated, ...state.reclaimable].find((p) => p.account === account)?.marketId;
-  if (marketId === undefined) return;
+  const life = listedLife(state, account);
+  if (marketId === undefined || life === undefined) return;
   await run("Reclaiming rent", async () => {
     const { program: p } = chainSetup();
     const a = await (p.account as any).zkAccount.fetch(new PublicKey(account));
-    await send(await closeAccountIx(p, { marketId, owner: external!.owner, accountId: big(a.accountId) }));
+    await send(await closeAccountIx(p, { marketId, owner: external!.owner, accountId: big(a.accountId), accountCreatedSlot: life }));
     forgetOpening(account); keyFor.delete(account); sessionKeysFor.delete(account);
   });
 }

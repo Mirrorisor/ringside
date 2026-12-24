@@ -634,7 +634,7 @@ async function checkChain({ bytes, l, hash, issued, d, flight, credit }: Upload,
   if (d.live?.halted) return refuse(503, "retry");
   if (!sameBytes(a.commitment, l.commitment)) return refuse(409, "commitment");
   if (a.paramsVersion !== l.paramsVersion) return refuse(409, "params");
-  if (!s.entry || !s.entry.refresher.equals(l.watchtower) || !sameBytes(s.entry.commitment, a.commitment)) return refuse(409, "entry");
+  if (!s.entry || !s.entry.refresher.equals(l.watchtower) || !sameBytes(s.entry.commitment, a.commitment) || s.entry.accountCreatedSlot !== a.createdSlot) return refuse(409, "entry");
   if (!a.rangeWidthsBps.includes(l.widthBps)) return refuse(409, "width");
   // The row for the account's seq must be in the ladder: not used up, and not starting at a seq the account has not reached.
   if (a.seq < l.firstSeq || a.seq >= l.firstSeq + BigInt(l.depth)) return refuse(409, "seq");

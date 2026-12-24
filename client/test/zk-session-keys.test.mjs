@@ -147,7 +147,7 @@ async function ownerRecovers(keySets, chain) {
     posSecret: got.posSecret, salt: got.salt, side: got.side, N: got.N, C, E, Isnap: 0n, Inow: 0n, Fmax: 0n,
     lo: (E * 9n) / 10n, hi: (E * 11n) / 10n, maintBps: 500n, account: chain.account, owner, seq: 1n, paramsVersion: 1n,
   }));
-  const close = await requestCloseIx(program, { owner, marketId: MARKET_ID, accountId: chain.accountId, remaining: [] });
+  const close = await requestCloseIx(program, { owner, marketId: MARKET_ID, accountId: chain.accountId, accountCreatedSlot: 1n, remaining: [] });
   assert.ok(close[0].keys.some((k) => k.pubkey.equals(owner) && k.isSigner));
   assert.ok(close[0].keys.some((k) => k.pubkey.equals(chain.account)));
   assert.ok(!close[0].keys.some((k) => k.pubkey.equals(chain.grant.sessionKey.publicKey)));
