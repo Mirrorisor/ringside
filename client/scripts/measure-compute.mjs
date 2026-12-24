@@ -517,7 +517,7 @@ async function run(net) {
       .accountsPartial({ ...managed, vault: vaultPda(programId, market), dest: ownerUsdc, tokenProgram: TOKEN_PROGRAM_ID }), sessionKey, [budget]));
 
     record("disable_session", "as sent today (owner)", 1, await send(progFor(owner).methods
-      .disableSession().accountsPartial({ owner: owner.publicKey, session }), owner));
+      .disableSession(created).accountsPartial({ owner: owner.publicKey, session }), owner));
     record("revoke_session", "as sent today (owner)", 1, await send(progFor(owner).methods
       .revokeSession(created).accountsPartial({ signer: owner.publicKey, owner: owner.publicKey, session, floatAccount, ownerUsdc, tokenProgram: TOKEN_PROGRAM_ID }), owner));
   }

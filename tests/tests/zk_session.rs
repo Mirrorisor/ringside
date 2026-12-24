@@ -1520,17 +1520,17 @@ async fn a_fill_of_an_outdated_session_request_refunds_the_owner() {
 
 // ---- disable, the per-open cap, revoke by the session key, and the versioned layout ----
 
-fn disable_ix(signer: Pubkey, owner: Pubkey, key: Pubkey) -> Instruction {
+fn disable_ix(signer: Pubkey, owner: Pubkey, key: Pubkey, created: u64) -> Instruction {
     Instruction {
         program_id: zk::ID,
         accounts: zk::accounts::DisableSession { owner: signer, session: session_key_of(&owner, &key) }.to_account_metas(None),
-        data: zk::instruction::DisableSession {}.data(),
+        data: zk::instruction::DisableSession { session_created_slot: created }.data(),
     }
 }
 
 async fn disable(env: &mut Env, key: &Keypair) {
     let o = env.owner.insecure_clone();
-    let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey());
+    let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey(), read_created(env, key).await);
     env.send(&[ix], &[&o]).await.unwrap();
 }
 
@@ -1562,7 +1562,7 @@ async fn the_owner_disables_a_session_without_moving_money_and_revokes_later() {
     let ix = revoke_now(&mut env, o.pubkey(), o.pubkey(), key.pubkey(), None).await;
     assert!(env.send(&[ix], &[&o]).await.is_err());
     // Nobody but the owner disables.
-    let ix = disable_ix(key.pubkey(), o.pubkey(), key.pubkey());
+    let ix = disable_ix(key.pubkey(), o.pubkey(), key.pubkey(), read_created(&mut env, &key).await);
     assert_eq!(custom_err(env.send(&[ix], &[&key]).await.unwrap_err()), HAS_ONE);
     let held = float(&mut env, &key).await;
     env.warp(1).await;
@@ -1583,6 +1583,34 @@ async fn the_owner_disables_a_session_without_moving_money_and_revokes_later() {
     let ix = revoke_now(&mut env, o.pubkey(), o.pubkey(), key.pubkey(), None).await;
     env.send(&[ix], &[&o]).await.unwrap();
     assert_eq!(env.token_balance(env.owner_usdc).await, before + held);
+}
+
+#[tokio::test]
+async fn disable_names_the_slot_the_session_was_created_in() {
+    let mut env = setup().await;
+    env.ready().await;
+    let t = terms(&env);
+    let key = create(&mut env, &t).await.unwrap();
+    let o = env.owner.insecure_clone();
+    let first = read_created(&mut env, &key).await;
+    // In the creation slot: another slot is refused, the session's own works.
+    assert_eq!(env.slot().await, first);
+    let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey(), first + 1);
+    assert_eq!(custom_err(env.send(&[ix], &[&o]).await.unwrap_err()), code(ZkError::SessionStale));
+    let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey(), first);
+    env.send(&[ix], &[&o]).await.unwrap();
+    assert_eq!(session(&mut env, &key).await.unwrap().expiry_slot, 0);
+    // A disable naming the first grant does not apply to the second one at the same address.
+    env.warp(1).await;
+    let ix = revoke_now(&mut env, o.pubkey(), o.pubkey(), key.pubkey(), None).await;
+    env.send(&[ix], &[&o]).await.unwrap();
+    env.warp(2).await;
+    let expiry = env.slot().await + t.slots;
+    let ix = create_ix(o.pubkey(), env.owner_usdc, mint_key(), key.pubkey(), &t, expiry);
+    env.send(&[ix], &[&o]).await.unwrap();
+    let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey(), first);
+    assert_eq!(custom_err(env.send(&[ix], &[&o]).await.unwrap_err()), code(ZkError::SessionStale));
+    assert_eq!(session(&mut env, &key).await.unwrap().expiry_slot, expiry);
 }
 
 #[tokio::test]
@@ -1691,6 +1719,6 @@ async fn a_session_of_an_unknown_version_is_refused() {
     let o = env.owner.insecure_clone();
     let ix = revoke_now(&mut env, o.pubkey(), o.pubkey(), key.pubkey(), None).await;
     assert_eq!(custom_err(env.send(&[ix], &[&o]).await.unwrap_err()), unknown);
-    let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey());
+    let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey(), read_created(&mut env, &key).await);
     assert_eq!(custom_err(env.send(&[ix], &[&o]).await.unwrap_err()), unknown);
 }

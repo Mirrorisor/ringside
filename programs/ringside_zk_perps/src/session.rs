@@ -16,7 +16,7 @@
 //!
 //! Opening, refreshing, asking to close and settling all need a market of the float's mint.
 //!
-//! Every instruction that acts on a session, except `disable_session`, names the slot the session was created in, so
+//! Every instruction that acts on a session, except `create_session`, names the slot the session was created in, so
 //! a request signed (for example with a durable nonce) before the session was revoked and re-created cannot land
 //! afterwards.
 //!

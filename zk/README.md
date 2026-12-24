@@ -303,7 +303,7 @@ such a client needs.
 - `revoke_session(session_created_slot)` (owner or session key signs, expired, disabled or not, not in the creation slot)
   returns the rest of the float to a token account the owner owns, and all rent to the owner. When the session key signs,
   that account must be the owner's associated token account.
-- Every session instruction except `create_session` and `disable_session` also names `session_created_slot`, the slot its
+- Every session instruction except `create_session` also names `session_created_slot`, the slot its
   session was created in, so a request signed before a session was revoked and re-created at the same address cannot land
   on the new one.
 - Which session opened a position is kept in a 40-byte tail after the `ZkAccount` fields (session PDA, then its

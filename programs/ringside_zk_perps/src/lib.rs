@@ -969,10 +969,12 @@ pub mod ringside_zk_perps {
 
     /// Owner only: ends a session at once, without moving money (so it works even if the float account is frozen). The
     /// key can open and manage nothing afterwards. `revoke_session` returns the float and rent whenever that can be done.
-    pub fn disable_session(ctx: Context<DisableSession>) -> Result<()> {
+    /// `session_created_slot` is the slot the session was created in; this works in that slot too.
+    pub fn disable_session(ctx: Context<DisableSession>, session_created_slot: u64) -> Result<()> {
         let info = ctx.accounts.session.to_account_info();
         let s = load_session_head(&info)?;
         require_keys_eq!(ctx.accounts.owner.key(), s.owner, anchor_lang::error::ErrorCode::ConstraintHasOne);
+        require!(s.created_slot == session_created_slot, ZkError::SessionStale);
         let mut data = info.try_borrow_mut_data()?;
         let expiry = data
             .get_mut(SESSION_EXPIRY_AT..SESSION_EXPIRY_AT + 8)
