@@ -9,7 +9,7 @@ import { Connection, PublicKey, SendTransactionError, Transaction, TransactionMe
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import {
   signInMessageV2, viewKeyFingerprint, deriveKeys, newOpening, positionOpening, sealShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  findKeySet, sessionKeySets, sessionOpeners, openersOrLast, openerFor, type AccountOpener, liveSessions, SESSION_LIVE_COPY, legacySeed, openShareAny, payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, settleAndCloseIx, closeAccountIx, parsePriorityFee, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
+  findKeySet, sessionKeySets, sessionOpeners, openersOrLast, openerFor, openerOf, type AccountOpener, liveSessions, SESSION_LIVE_COPY, legacySeed, openShareAny, payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, settleAndCloseIx, closeAccountIx, parsePriorityFee, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
@@ -1306,10 +1306,9 @@ async function manageDropOld() {
     if (await sessionIsLive()) throw new Error(SESSION_LIVE_COPY);
     // Decided from every account of this wallet as read now, not from the lists on screen.
     const mine = await (chainSetup().program.account as any).zkAccount.all([{ memcmp: { offset: 8 + 32, bytes: external!.owner.toBase58() } }]); // eslint-disable-line @typescript-eslint/no-explicit-any
-    const openers = await sessionOpeners(chainSetup().connection, programId!, external!.owner);
     if (!same()) return;
     const out = dropPrevious(kctx(), keyringData!, unlocked!, countOpenedByPrevious(keySets, mine.map(({ publicKey, account }: any) => // eslint-disable-line @typescript-eslint/no-explicit-any
-      ({ account: publicKey, status: Object.keys(account.status)[0], memo: Uint8Array.from(account.memo), session: openerFor(openers, publicKey.toBase58(), account.createdSlot) }))));
+      ({ account: publicKey, status: Object.keys(account.status)[0], memo: Uint8Array.from(account.memo), session: openerOf(account) }))));
     await sendChange(await setKeyringSecretsIx(chainSetup().program, { owner: external!.owner, expectedVersion: out.expectedVersion, secrets: out.secrets }),
       out.expectedVersion, (now) => sameBytes(now.secrets, out.secrets), MANAGE_COPY.unsure);
     if (!same()) return;

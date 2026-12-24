@@ -122,6 +122,11 @@ function openerAt(d: Uint8Array, at: number): SessionOpener | null {
 /** The grant that opened this account, from its raw data; null for one the owner opened. */
 export const readOpener = (data: Uint8Array): SessionOpener | null => (data.length < ACCOUNT.len ? null : openerAt(data, ACCOUNT.openerAt));
 
+/** The same from a decoded `ZkAccount`, so one read gives the account and who opened it. */
+export function openerOf(account: { openerSession: PublicKey; openerCreatedSlot: { toString(): string } }): SessionOpener | null {
+  return account.openerSession.equals(PublicKey.default) ? null : { session: account.openerSession, createdSlot: BigInt(account.openerCreatedSlot.toString()) };
+}
+
 /** The owner's accounts that a session opened: account address -> the grant, with the account's creation slot. */
 export async function sessionOpeners(connection: Connection, programId: PublicKey, owner: PublicKey): Promise<Map<string, AccountOpener>> {
   const found = await connection.getProgramAccounts(programId, {

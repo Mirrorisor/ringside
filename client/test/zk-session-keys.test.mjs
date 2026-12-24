@@ -21,7 +21,7 @@ import { initialState, reduce, SESSIONS_UNREAD_COPY } from "../dist/zk/page/stat
 import { zkProgram, requestCloseIx, accountPda, marketPda } from "../dist/zk/program.js";
 import { terminateProver } from "../dist/zk/prove.js";
 import {
-  SESSION_KEYS_LABEL, deriveSessionKeys, sessionAddress, newSessionGrant, sessionGrantKeys, sessionKeySets, readOpener, sessionOpeners, openersOrLast,
+  SESSION_KEYS_LABEL, deriveSessionKeys, sessionAddress, newSessionGrant, sessionGrantKeys, sessionKeySets, readOpener, openerOf, sessionOpeners, openersOrLast,
   liveSessions, openerFor,
 } from "../dist/zk/sessionkeys.js";
 
@@ -303,6 +303,12 @@ test("the opener is read from its fields; a zero opener is the owner's own", () 
   assert.equal(readOpener(positionData(owner, opener).subarray(0, 491)), null, "too short to be this layout");
 });
 
+test("a decoded account names its own opener; a zero opener is the owner's own", () => {
+  const n = (x) => ({ toString: () => String(x) });
+  assert.deepEqual(openerOf({ openerSession: opener.session, openerCreatedSlot: n(opener.createdSlot) }), opener);
+  assert.equal(openerOf({ openerSession: PublicKey.default, openerCreatedSlot: n(0) }), null);
+});
+
 test("the offsets the client reads are the IDL's", async () => {
   const coder = program.coder.accounts;
   const bytes = await coder.encode("zkAccount", {
@@ -399,7 +405,9 @@ test("the page's scan tries the session's keys for an account a session opened",
 });
 
 test("the page keeps the previous key, and seals the sign-in key, while a trading session is live", () => {
-  assert.match(between("async function manageDropOld(", "function manageCancel("), /session: openerFor\(openers, publicKey\.toBase58\(\), account\.createdSlot\)/);
+  // The opener comes from the account decoded for the decision, not from a second read.
+  assert.match(between("async function manageDropOld(", "function manageCancel("), /session: openerOf\(account\)/);
+  assert.doesNotMatch(between("async function manageDropOld(", "function manageCancel("), /sessionOpeners\(/);
   assert.match(between("async function manageDropOld(", "function manageCancel("), /sessionIsLive\(\)/);
   assert.match(between("async function setupBlocker(", "class SetupBlocked"), /sessionIsLive\(\)/);
   assert.match(between("async function sessionIsLive(", "\n}"), /liveSessions\(/);
@@ -409,7 +417,6 @@ test("both guards check for a live session before they read the accounts", () =>
   const before = (body, a, b) => assert.ok(body.indexOf(a) >= 0 && body.indexOf(b) >= 0 && body.indexOf(a) < body.indexOf(b), `${a} comes before ${b}`);
   const drop = between("async function manageDropOld(", "function manageCancel(");
   before(drop, "sessionIsLive()", "zkAccount.all(");
-  before(drop, "sessionIsLive()", "sessionOpeners(");
   before(between("async function setupBlocker(", "class SetupBlocked"), "sessionIsLive()", "accountsOf(");
 });
 
