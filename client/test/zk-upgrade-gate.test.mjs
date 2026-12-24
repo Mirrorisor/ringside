@@ -150,6 +150,14 @@ async function check(rpcOpts, flags = [], local = async () => []) {
   } finally { await rpc.close(); }
 }
 
+test("accounts of an older layout are reported with the way to read them (--idl), not as a bare decoding error", async () => {
+  // The deployed pilot's accounts are shorter than this checkout's (runbook path B counts them after the move).
+  const r = await check({ statuses: ["open"], tweak: (a) => ({ data: a.data.subarray(0, a.data.length - 16) }) }, ["--skip-local"]);
+  assert.equal(r.code, 1);
+  assert.match(r.text, /NOT READY: the check could not complete: zkAccount [1-9A-HJ-NP-Za-km-z]{32,44} \(\d+ bytes\) cannot be decoded with this IDL/);
+  assert.match(r.text, /--idl <the deployed build's IDL>/);
+});
+
 test("gate: passes only with every account Done", async () => {
   const ok = await check({ statuses: ["done", "done"] });
   assert.equal(ok.code, 0, ok.text);

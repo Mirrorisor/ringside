@@ -105,7 +105,11 @@ async function accountsOf(conn, program, idl, name, at = []) {
   const sizes = name === "zkAccount" && sessions ? [size, size + OPENER_TAIL] : [size];
   const misfits = [];
   const out = rows.map((r) => {
-    const a = program.coder.accounts.decode(name, r.account.data);
+    let a;
+    try { a = program.coder.accounts.decode(name, r.account.data); } catch (e) {
+      throw new Error(`${name} ${r.pubkey.toBase58()} (${r.account.data.length} bytes) cannot be decoded with this IDL, which expects ${size} (${e.message}). `
+        + "If the program is an older build (the previous pilot after a path B move), pass --idl <the deployed build's IDL> (docs/zk-bls12381-cutover.md, path A step 1).");
+    }
     if (!sizes.includes(r.account.data.length)) misfits.push(`${name} ${r.pubkey.toBase58()} is ${r.account.data.length} bytes, not ${sizes.join(" or ")}`);
     else if (!derive(name, a, program.programId).equals(r.pubkey)) misfits.push(`${name} ${r.pubkey.toBase58()} is not at the address its fields derive`);
     return { key: r.pubkey, ...a };
