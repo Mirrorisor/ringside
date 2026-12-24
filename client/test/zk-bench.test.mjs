@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { loadConfigFromFile } from "vite";
-import { BENCH_CIRCUITS, BENCH_FIXTURE, benchCircuit, benchWitness, inProcessWorker, median, reportTable } from "../dist/zk/bench.js";
+import { BENCH_CIRCUITS, BENCH_FIXTURE, benchCircuit, benchLadder, benchWitness, inProcessWorker, median, reportTable, startMemorySampler } from "../dist/zk/bench.js";
+import { LADDER_RUNGS, WARM_TARGET_S, checkTargets, targetLines } from "../dist/zk/bench-targets.js";
 import { createPageProver } from "../dist/zk/page/proving.js";
 import { terminateProver } from "../dist/zk/prove.js";
 
@@ -51,6 +52,49 @@ test("the report table names the device and where proofs ran", () => {
   });
   assert.match(t, /Test phone, UA; 8 cores, proofs made in the worker/);
   assert.match(t, /\| open \| 1\.50 \| 0\.50 \| 0\.02 \| 2\.0 \+ 4\.5 \| n\/a \|/);
+});
+
+test("a ladder proves back to back without a reset, and reports the first and last ten", async () => {
+  let n = 0;
+  const prover = { reset: async () => assert.fail("a ladder runs on a warm prover"), prove: async () => { n++; return fakeProof; } };
+  const seen = [];
+  const l = await benchLadder({}, {}, prover, { count: 25, verify: async () => true, onProgress: (done) => seen.push(done) });
+  assert.deepEqual([n, l.count, l.circuit, seen.length, seen.at(-1)], [25, 25, "refresh", 25, 25]);
+  assert.ok(l.totalMs >= 0 && l.medianMs >= 0 && l.firstTenMedianMs >= 0 && l.lastTenMedianMs >= 0);
+  await assert.rejects(benchLadder({}, {}, prover, { count: 0 }), /at least 1/);
+  await assert.rejects(benchLadder({}, {}, prover, { count: 1, verify: async () => false }), /did not verify/);
+});
+
+const base = { version: 1, startedAt: "x", warmRuns: 1, device: { runtime: "node", agent: "a", cores: 4, singleThread: false, provedOn: "worker" }, circuits: [] };
+
+test("targets: warm proofs against each phone class", () => {
+  const circuits = [["open", 400], ["refresh", 150], ["settle", 900]].map(([circuit, ms]) => ({ circuit, warmMedianMs: ms }));
+  const r = { ...base, circuits };
+  assert.deepEqual(checkTargets(r, "mid").map((c) => [c.what, c.pass]), [["open warm", false], ["refresh warm", true], ["settle warm", false]]);
+  assert.deepEqual(checkTargets(r, "budget").map((c) => c.pass), [true, true, true]);
+  assert.equal(WARM_TARGET_S.mid.open, 0.3);
+  assert.equal(targetLines(r, "mid")[0], "- open warm: 0.40 s against under 0.30 s (mid phones): misses it");
+});
+
+test("targets: a full ladder is judged on its time, another length projected from its slower end", () => {
+  const full = checkTargets({ ...base, ladder: { circuit: "refresh", count: LADDER_RUNGS, totalMs: 39_000, medianMs: 100, firstTenMedianMs: 100, lastTenMedianMs: 200 } }, "mid");
+  assert.deepEqual([full[0].what, full[0].measuredS, full[0].pass], ["280-proof ladder", 39, true]);
+  const short = checkTargets({ ...base, ladder: { circuit: "refresh", count: 20, totalMs: 2_000, medianMs: 100, firstTenMedianMs: 90, lastTenMedianMs: 150 } }, "mid");
+  assert.deepEqual([short[0].what, short[0].measuredS, short[0].pass], ["280-proof ladder (projected from 20)", 42, false]); // 0.15 s times 280
+});
+
+test("ladder and memory lines in the report table", () => {
+  const t = reportTable({ ...base, ladder: { circuit: "refresh", count: 280, totalMs: 63_500, medianMs: 220, firstTenMedianMs: 240, lastTenMedianMs: 240 }, peakMemoryMb: 355.6 });
+  assert.match(t, /Ladder: 280 refresh proofs in 63\.5 s, median 0\.22 s each \(first ten 0\.24 s, last ten 0\.24 s\)\./);
+  assert.match(t, /Peak memory: 356 MB \(Node resident set\)\./);
+});
+
+test("memory sampler keeps the peak", async () => {
+  const values = [5_000_000, 9_000_000, 7_000_000];
+  let i = 0;
+  const m = startMemorySampler(() => values[Math.min(i++, values.length - 1)], 1);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(m.stop(), 9);
 });
 
 /** vite.config.ts as a build would read it with these flags set. */

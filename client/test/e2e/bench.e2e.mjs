@@ -39,7 +39,7 @@ test("the bench page proves every circuit in the worker and reports it", { skip,
   page.on("pageerror", (e) => errors.push(String(e)));
   page.on("console", (m) => { if (m.type() === "error" || m.type() === "warning") errors.push(m.text()); });
   page.on("request", (r) => { const u = new URL(r.url()); if (u.protocol.startsWith("http") && u.host !== `127.0.0.1:${port}`) external.push(r.url()); });
-  await page.goto(`http://127.0.0.1:${port}/bench.html?runs=3&label=e2e`);
+  await page.goto(`http://127.0.0.1:${port}/bench.html?runs=3&label=e2e&ladder=20&class=budget`);
   await page.getByRole("button", { name: "Run the bench" }).click();
   await page.getByText("Done.").or(page.getByText("The bench stopped")).waitFor({ timeout: 200_000 });
   assert.equal(await page.getByText("The bench stopped").count(), 0, await page.locator("main").innerText());
@@ -54,6 +54,11 @@ test("the bench page proves every circuit in the worker and reports it", { skip,
     assert.equal(c.warmMs.length, 3, c.circuit);
     assert.ok(c.coldMs > 0 && c.warmMedianMs > 0 && c.loadMs > 0 && c.zkeyBytes > 0, c.circuit);
   }
+  assert.equal(report.ladder.count, 20);
+  assert.ok(report.ladder.totalMs > 0 && report.ladder.medianMs > 0);
+  const checks = await page.locator("li").allInnerTexts();
+  assert.equal(checks.length, 4, "one target line per circuit, plus the ladder");
+  assert.ok(checks.every((l) => /(meets|misses) it$/.test(l)), checks.join("\n"));
   console.info(await page.locator("pre").first().innerText());
   assert.deepEqual(errors, [], "console errors (a CSP violation shows here)");
   assert.deepEqual(external, [], "the page talks to nothing but its own origin");

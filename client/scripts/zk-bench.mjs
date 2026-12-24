@@ -2,6 +2,7 @@
 // prover code, with the worker in-process.
 //   npm run zk:bench                       three warm runs per circuit, table on stdout
 //   npm run zk:bench -- --runs 10 --json out.json --single-thread --label "laptop"
+//   npm run zk:bench -- --ladder 280 --class budget      also time a 280-proof refresh ladder, and check the budget-phone targets
 // Needs the proving files that match vk.rs in zk/build (docs/zk-devnet.md step 3). Exits 1 if any proof fails to verify.
 // measure-prover.mjs is the shorter measurement behind docs/measurements (warm fullProve only).
 import fs from "node:fs";
@@ -9,7 +10,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as snarkjs from "snarkjs";
-import { BENCH_CIRCUITS, BENCH_FIXTURE, benchCircuit, benchWitness, inProcessWorker, reportTable } from "../dist/zk/bench.js";
+import { BENCH_CIRCUITS, BENCH_FIXTURE, benchCircuit, benchLadder, benchWitness, inProcessWorker, reportTable, startMemorySampler } from "../dist/zk/bench.js";
+import { PHONE_CLASSES, targetLines } from "../dist/zk/bench-targets.js";
 import { createPageProver } from "../dist/zk/page/proving.js";
 import { terminateProver } from "../dist/zk/prove.js";
 
@@ -20,7 +22,11 @@ const warmRuns = Number(arg("--runs") ?? 3);
 const singleThread = args.includes("--single-thread");
 const build = path.resolve(arg("--build") ?? path.join(root, "zk/build"));
 const out = arg("--json");
+const ladder = Number(arg("--ladder") ?? 0);
+const cls = arg("--class") ?? "mid";
 if (!Number.isInteger(warmRuns) || warmRuns < 1) { console.error("zk-bench: --runs must be a whole number, 1 or more"); process.exit(2); }
+if (!Number.isInteger(ladder) || ladder < 0) { console.error("zk-bench: --ladder must be a whole number of proofs"); process.exit(2); }
+if (!PHONE_CLASSES.includes(cls)) { console.error(`zk-bench: --class must be one of ${PHONE_CLASSES.join(", ")}`); process.exit(2); }
 
 const files = (c) => ({ wasm: path.join(build, `${c}_js/${c}.wasm`), zkey: path.join(build, `${c}_final.zkey`) });
 const missing = BENCH_CIRCUITS.flatMap((c) => Object.values(files(c))).filter((p) => !fs.existsSync(p));
@@ -51,6 +57,7 @@ const device = {
 };
 const report = { version: 1, startedAt: new Date().toISOString(), device, warmRuns, circuits: [] };
 let failed = false;
+const memory = startMemorySampler(() => process.memoryUsage().rss);
 for (const c of BENCH_CIRCUITS) {
   try {
     report.circuits.push(await benchCircuit(c, await benchWitness(json(`tests/fixtures/zk/${BENCH_FIXTURE[c]}.json`)), json(`zk/spec/vkeys/${c}_vkey.json`), prover, {
@@ -62,7 +69,19 @@ for (const c of BENCH_CIRCUITS) {
     console.error(`zk-bench: ${c} failed: ${e instanceof Error ? e.message : e}`);
   }
 }
+if (ladder > 0 && !failed) {
+  try {
+    report.ladder = await benchLadder(await benchWitness(json(`tests/fixtures/zk/${BENCH_FIXTURE.refresh}.json`)), json("zk/spec/vkeys/refresh_vkey.json"), prover, {
+      count: ladder, onProgress: (done) => { if (done % 20 === 0 || done === ladder) console.error(`zk-bench: ladder ${done} of ${ladder}`); },
+    });
+  } catch (e) {
+    failed = true;
+    console.error(`zk-bench: ladder failed: ${e instanceof Error ? e.message : e}`);
+  }
+}
+report.peakMemoryMb = memory.stop();
 await terminateProver();
 console.log(reportTable(report));
+console.log(`\nTargets for ${cls} phones (this machine is not a phone; see docs/zk-proving-bench.md):\n${targetLines(report, cls).join("\n")}`);
 if (out) fs.writeFileSync(out, JSON.stringify(report, null, 2) + "\n");
 process.exit(failed ? 1 : 0); // snarkjs keeps its wasm worker threads alive

@@ -91,12 +91,26 @@ export interface DeviceInfo {
   /** Free text the person running it adds, e.g. the phone model. */
   label?: string;
 }
+/** A watchtower-style ladder: many refresh proofs back to back on one warm prover (phone proving plan PR 1). */
+export interface LadderBench {
+  circuit: "refresh";
+  count: number;
+  /** Sum of the proving times. */
+  totalMs: number;
+  medianMs: number;
+  /** Median of the first and last ten proofs: a phone that heats up slows down, which one proof never shows. */
+  firstTenMedianMs: number;
+  lastTenMedianMs: number;
+}
 export interface BenchReport {
   version: 1;
   startedAt: string;
   device: DeviceInfo;
   warmRuns: number;
   circuits: CircuitBench[];
+  ladder?: LadderBench;
+  /** Node only: the highest resident set size seen while proving. A page cannot measure the memory of the worker that proves. */
+  peakMemoryMb?: number;
 }
 
 export const median = (xs: number[]): number => {
@@ -145,6 +159,33 @@ export async function benchCircuit(circuit: Circuit, witness: Witness, vkey: unk
   };
 }
 
+/**
+ * count refresh proofs back to back, as a watchtower ladder is built (ladder-builder.ts). Every input is the same fixture: a real ladder
+ * varies the price range per rung, which changes no constraint. Each proof is checked too, outside the timed part.
+ */
+export async function benchLadder(
+  witness: Witness, vkey: unknown, prover: BenchProver, opts: { count: number; verify?: typeof verifyProof; onProgress?: (done: number) => void },
+): Promise<LadderBench> {
+  if (!(opts.count >= 1)) throw new Error("ladder count must be at least 1");
+  const times: number[] = [];
+  for (let i = 0; i < opts.count; i++) {
+    times.push((await timeProof("refresh", witness, vkey, prover, opts.verify)).proveMs);
+    opts.onProgress?.(i + 1);
+  }
+  return {
+    circuit: "refresh", count: opts.count, totalMs: times.reduce((a, b) => a + b, 0), medianMs: median(times),
+    firstTenMedianMs: median(times.slice(0, 10)), lastTenMedianMs: median(times.slice(-10)),
+  };
+}
+
+/** Samples memory every intervalMs until stopped; returns the peak in MB. */
+export function startMemorySampler(readBytes: () => number, intervalMs = 50): { stop: () => number } {
+  let peak = readBytes();
+  const take = () => { peak = Math.max(peak, readBytes()); };
+  const timer = setInterval(take, intervalMs);
+  return { stop: () => { clearInterval(timer); take(); return peak / 1_000_000; } };
+}
+
 const s = (ms: number): string => (ms / 1000).toFixed(ms < 10_000 ? 2 : 1);
 const mb = (b: number): string => (b / 1_000_000).toFixed(1);
 
@@ -155,5 +196,11 @@ export function reportTable(r: BenchReport): string {
   const rows = r.circuits.map((c) => `| ${c.circuit} | ${s(c.coldMs)} | ${s(c.warmMedianMs)} | ${s(c.verifyMs)} | ${mb(c.wasmBytes)} + ${mb(c.zkeyBytes)} | ${c.loadMs == null ? "n/a" : s(c.loadMs)} |`);
   const d = r.device;
   const dev = `${d.label ? `${d.label}, ` : ""}${d.agent}; ${d.cores} cores${d.deviceMemoryGb ? `, ${d.deviceMemoryGb} GB` : ""}${d.singleThread ? ", one prover thread" : ""}, proofs made ${d.provedOn === "worker" ? "in the worker" : "on the page thread (no worker)"}`;
-  return [`${dev}. Warm figures are the median of ${r.warmRuns} run${r.warmRuns === 1 ? "" : "s"}. Run ${r.startedAt}.`, "", head, rule, ...rows].join("\n");
+  const extra: string[] = [];
+  if (r.ladder) {
+    const l = r.ladder;
+    extra.push("", `Ladder: ${l.count} refresh proofs in ${s(l.totalMs)} s, median ${s(l.medianMs)} s each (first ten ${s(l.firstTenMedianMs)} s, last ten ${s(l.lastTenMedianMs)} s).`);
+  }
+  if (r.peakMemoryMb != null) extra.push("", `Peak memory: ${Math.round(r.peakMemoryMb)} MB (Node resident set).`);
+  return [`${dev}. Warm figures are the median of ${r.warmRuns} run${r.warmRuns === 1 ? "" : "s"}. Run ${r.startedAt}.`, "", head, rule, ...rows, ...extra].join("\n");
 }
