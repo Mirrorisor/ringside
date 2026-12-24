@@ -13,7 +13,7 @@ import {
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
-import { SELF_FILL_FINAL_ERRORS, initialState, marketIdsToRead, marketListed, openOffered, openPreview, openRefusal, programLayout, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
+import { SELF_FILL_FINAL_ERRORS, initialState, marketIdsToRead, marketListed, openOffered, openPreview, openRefusal, marketLayout, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
 import { refundChecks as newRefundChecks, refundOutdatedPosition } from "../../src/zk/page/outdated";
@@ -399,15 +399,17 @@ async function programConfirmed(marketId: number = state.marketId): Promise<bool
   const listed = marketIdsToRead(state);
   const ids = listed.filter((id) => !confirmed.has(id));
   if (!state.programMismatch && ids.length) {
-    let datas: (Uint8Array | null)[] = ids.map(() => null);
-    let size = 0;
+    let datas: (Uint8Array | null)[] = [];
+    let size = 0, marketSize = 0;
     try {
       const { connection: conn, program: p } = chainSetup();
       size = p.coder.accounts.size("zkMarketExt");
-      datas = (await conn.getMultipleAccountsInfo(ids.map((id) => marketExtPda(p.programId, marketKey(id))), "confirmed")).map((i) => i?.data ?? null);
+      marketSize = p.coder.accounts.size("zkMarket");
+      const at = [...ids.map((id) => marketKey(id)), ...ids.map((id) => marketExtPda(p.programId, marketKey(id)))];
+      datas = (await conn.getMultipleAccountsInfo(at, "confirmed")).map((i) => i?.data ?? null);
     } catch { /* unconfirmed: read again next time */ }
     ids.forEach((id, i) => {
-      const found = programLayout(datas[i], size);
+      const found = marketLayout(datas[i] ?? null, marketSize, datas[ids.length + i] ?? null, size);
       if (found === "mismatch") { dispatch({ type: "program-mismatch" }); return; }
       if (found === "ok") confirmed.add(id);
       dispatch({ type: "layout", marketId: id, ok: found === "ok" });
