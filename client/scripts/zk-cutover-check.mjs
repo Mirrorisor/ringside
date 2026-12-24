@@ -13,6 +13,7 @@
 // build, both carry the same proof marker (the proof version and key fingerprint, programs/ringside_zk_perps/src/proof.rs), which vk.rs and the
 // IDL name too, and every account has the length and the address the new build's IDL expects. The local key check is skipped when the keys match. Anything missing or unreadable requires the drain.
 // --strand-accounts overrides ONLY the accounts that are not Done, and prints how many would be stranded. Every other check still applies.
+// A build given with --so must hold the --program id, for a first deploy and for an upgrade.
 // --allow-new is for a first deploy (nothing to drain): no account at the id and none at its program data address. It still needs --so, a ZK perps
 // build holding every verifying key of vk.rs, and the local key check.
 // --no-markets-yet passes a deployed program that has no market and no ZkAccount (deployed, not yet set up). It is refused if a market exists.
@@ -196,6 +197,13 @@ function sameKeys(data, soPath, idl) {
 
 const redact = (e) => String(e?.message ?? e).replace(/api-key=[A-Za-z0-9-]+/g, "api-key=<redacted>");
 
+/** A program built for another id rejects every instruction sent to this one, so the id's 32 bytes must be in the build (declare_id). */
+function idProblems(soPath, programId) {
+  let elf;
+  try { elf = readFileSync(soPath); } catch (e) { return [`${soPath} cannot be read: ${redact(e)}`]; }
+  return elf.includes(programId.toBuffer()) ? [] : [`${soPath} does not hold the program id ${programId.toBase58()} (set declare_id! to it and build again)`];
+}
+
 /** Whether the build about to be deployed for the first time is a ZK perps build holding every verifying key of vk.rs. */
 function buildProblems(soPath) {
   if (!soPath) return ["a first deploy needs --so <the build to be deployed>"];
@@ -240,7 +248,8 @@ export async function run(argv, { local: localCheck = local, log = console.log }
         log(`NOT READY: there is no program at ${programId.toBase58()} on this cluster (wrong --program or --rpc?)`);
         return 1;
       }
-      const problems = [...buildProblems(o.so), ...(o["skip-local"] ? [] : await localCheck())];
+      const build = buildProblems(o.so);
+      const problems = [...build, ...(build.length ? [] : idProblems(o.so, programId)), ...(o["skip-local"] ? [] : await localCheck())];
       for (const x of problems) log(`NOT READY: ${x}`);
       if (problems.length) return 1;
       log(`READY: ${programId.toBase58()} is not deployed on this cluster: a first deploy, nothing to drain. ${o.so} holds vk.rs's keys${o["skip-local"] ? " (local keys not checked)" : ", and the local keys, vkeys and vk.rs agree"}.`);
@@ -259,7 +268,7 @@ export async function run(argv, { local: localCheck = local, log = console.log }
   else if (drain) log(`Drain required: the keys are unchanged, but the account layout does not fit the new build (${r.misfits.length} account(s), e.g. ${r.misfits[0]}).`);
   else log(`KEYS UNCHANGED: every verifying key of all three circuits in vk.rs is in the deployed program and in ${o.so}, both carry the proof marker ${keys.proof}, and every account fits the new build's layout. No drain is needed.`);
   const override = drain && o["strand-accounts"] && r.blocking > 0;
-  const problems = [...r.unusable.map((x) => `${x}: the new build cannot use it, and a drain does not change that`), ...r.countProblems, ...r.reasons.filter((x) => !((!drain || override) && x === r.blockingReason)), ...localProblems];
+  const problems = [...r.unusable.map((x) => `${x}: the new build cannot use it, and a drain does not change that`), ...r.countProblems, ...(o.so ? idProblems(o.so, programId) : []), ...r.reasons.filter((x) => !((!drain || override) && x === r.blockingReason)), ...localProblems];
   for (const x of problems) log(`NOT READY: ${x}`);
   if (problems.length) return 1;
   const note = r.markets ? "" : " The program has no market yet.";

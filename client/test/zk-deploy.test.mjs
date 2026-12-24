@@ -252,6 +252,14 @@ test("path B: markets already blocked are not saved, so the blocked tiers never 
   assert.throws(() => paramsFile(m), /blocked/);
 });
 
+test("path B: parameters a new market would be refused for stop the save, before anything is blocked", async () => {
+  const { paramsFile } = await import("../scripts/zk-restart-markets.mjs");
+  const { BN } = await import("../dist/perps/anchor.js");
+  const m = await chainMarket();
+  const reward = new BN(m.openFee.toString()).addn(1);
+  assert.throws(() => paramsFile({ ...m, keeperReward: reward }), /keeperReward must not exceed openFee/);
+});
+
 test("path B: every market needs a label from ZK_MARKETS, and a label names its tier", async () => {
   const { labelled } = await import("../scripts/zk-restart-markets.mjs");
   const rows = [{ id: 2, address: "B" }, { id: 1, address: "A" }];

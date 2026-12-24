@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 // Positions opened before the proof upgrade, and proving files that do not match the page's build.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -163,6 +164,26 @@ test("the page shows the state with status and deadline, and Reclaim only when D
   assert.equal(done.buttons.length, 1);
   done.buttons[0].on.click();
   assert.deepEqual(reclaimed, ["OldA"]);
+});
+
+test("the link to the old page is drawn only by a build that asks for it, before anything needs a wallet", async () => {
+  globalThis.Node = El;
+  globalThis.document = { createElement: (t) => new El(t), getElementById: () => null, activeElement: null };
+  const { tsImport } = await import("tsx/esm/api");
+  const { mount } = await tsImport("../app/private/view.ts", import.meta.url);
+  const hd = new Proxy({}, { get: () => () => {} });
+  const soc = { enabled: false, coin: null, state: { confirm: null, shareAsk: null, revealed: [], busy: null, given: [], feed: null, session: "none", received: [] } };
+  const links = (...options) => {
+    const root = new El("div");
+    mount(root, ...options)({ ...ready([]), step: "disconnected", address: null }, hd, "", soc, { enabled: false, remaining: null, busy: false, notice: null, error: null });
+    return root.all().filter((e) => e.tag === "a").map((e) => [e.attrs.href, e.textContent]);
+  };
+  assert.deepEqual(links(), []);
+  assert.deepEqual(links(false, false), []);
+  assert.deepEqual(links(false, true), [["/private-old/", "Opened a position before the restart? Use the old page"]]);
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.match(main, /const oldPageLink = \(\(import\.meta\.env\.VITE_ZK_OLD_PAGE \?\? ""\) as string\)\.trim\(\) === "1";/, "off unless the build says so");
+  assert.match(main, /mount\(document\.getElementById\("app"\)!, watchtowerConfigured, oldPageLink\)/);
 });
 
 test("a position this sign-in can't open is not called someone else's, and a finished one can be reclaimed", async () => {

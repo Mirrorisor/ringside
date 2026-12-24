@@ -15,15 +15,17 @@ import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import { paramsFromAccount } from "../dist/zk/anchor-params.js";
 import { BLOCKING_TIER } from "../dist/zk/admin-guards.js";
-import { TIER_LP_USDC, resolveTier, MAJOR_COINS } from "../dist/zk/pilot-params.js";
+import { TIER_LP_USDC, resolveTier, validateParams, MAJOR_COINS } from "../dist/zk/pilot-params.js";
 import { zkProgram, marketPda } from "../dist/zk/program.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-/** A --params-file object with every parameter of the chain account. Refuses a market whose opens are already blocked. */
+/** A --params-file object with every parameter of the chain account. Refuses a market whose opens are already blocked, and parameters `create` would be refused for. */
 export function paramsFile(account) {
-  const { priceSource, ...p } = paramsFromAccount(account);
+  const params = paramsFromAccount(account);
+  const { priceSource, ...p } = params;
   if (p.tiers.every((t) => t === BLOCKING_TIER)) throw new Error("opens are already blocked, so its own tiers can't be read: use the file saved before the block");
+  validateParams(params);
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === "bigint" ? v.toString() : k === "tiers" ? v.map(String) : v]));
 }
 

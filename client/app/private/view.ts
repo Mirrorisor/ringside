@@ -1,5 +1,5 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
-import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, PYTH_LEFTOVER_NOTE, PYTH_LEFTOVER_BUTTON, PYTH_TOO_OLD_NOTE, PYTH_SELF_FILL_NOTE, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
+import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, PYTH_LEFTOVER_NOTE, PYTH_LEFTOVER_BUTTON, PYTH_TOO_OLD_NOTE, PYTH_SELF_FILL_NOTE, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE, OLD_PAGE_LINK } from "./copy";
 import { claimRows, selfFillOffer, selfFillTooOld, lateClaim, leverageCap, marketListed, marketsLoaded, openOffered, openPreview, openRefusal, positionsByMarket, positionView, watchtowerWarning, preUpgradeView, outdatedView, SESSIONS_UNREAD_COPY, type OutdatedView, type PositionView, type PreUpgradeView, type State } from "./state";
 import { isMemecoinMarket, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedFingerprint, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
@@ -131,7 +131,7 @@ const usd = (q: bigint): string => {
 const row = (k: string, v: string, cls = "") => h("div", null, h("span", { class: "muted" }, k), h("span", { class: cls }, v));
 const section = (id: string, root: HTMLElement) => root.querySelector<HTMLElement>(`#${id}`) ?? root.appendChild(h("div", { id }));
 
-export function mount(root: HTMLElement, watchtowerConfigured = false) {
+export function mount(root: HTMLElement, watchtowerConfigured = false, oldPageLink = false) {
   const keys = new Map<string, string>();
   const paint = (id: string, key: string, build: () => Node[], skip = false) => {
     const box = section(id, root);
@@ -163,6 +163,8 @@ export function mount(root: HTMLElement, watchtowerConfigured = false) {
         h("p", { class: "muted" }, COPY.lp),
         h("p", { class: "muted" }, COPY.admin)),
     ]);
+
+    if (oldPageLink) paint("old-page", "o", () => [h("p", { class: "muted" }, h("a", { href: "/private-old/" }, OLD_PAGE_LINK))]);
 
     paint("keyring", JSON.stringify([kr.panel, kr.code, kr.manage ?? null, s.step, marketsLoaded(s)]), () => keyringCard(kr, hd, s.step === "needs-signin" && marketsLoaded(s)), false);
 
@@ -253,7 +255,8 @@ export function mount(root: HTMLElement, watchtowerConfigured = false) {
     // Positions: skip the rebuild while a button in this region has focus, so a tap is never lost to a poll.
     const posBox = section("positions", root);
     const active = document.activeElement;
-    // The user's own tap (a confirmation opening or closing, an action starting or ending): rebuild even though the tapped button still has focus.
+    // A confirmation opening or closing, or an action starting or ending (the page's own automatic refresh counts too, since it sets `busy`): rebuild
+    // even though a button here still has focus. A keyboard user's focus can be lost then.
     const ck = JSON.stringify([s.confirm, soc.state.confirm, soc.state.shareAsk, s.busy, soc.state.busy]);
     const ownTap = keys.get("pos-confirm") !== ck;
     keys.set("pos-confirm", ck);

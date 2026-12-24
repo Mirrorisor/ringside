@@ -113,7 +113,10 @@ const currentCoin = (): string | null => socialCoin(state);
 // Off unless the build names a watchtower: without one the page says nothing about it (docs/watchtower.md section 10).
 // @ts-ignore Vite replaces this literal expression at build time
 const watchtowerConfigured = ((import.meta.env.VITE_ZK_WATCHTOWER ?? "") as string).trim() === "1";
-const render = mount(document.getElementById("app")!, watchtowerConfigured);
+// A link to the page of the program used before a restart, served at /private-old/ (docs/zk-bls12381-cutover.md). Off unless the build asks for it.
+// @ts-ignore Vite replaces this literal expression at build time
+const oldPageLink = ((import.meta.env.VITE_ZK_OLD_PAGE ?? "") as string).trim() === "1";
+const render = mount(document.getElementById("app")!, watchtowerConfigured, oldPageLink);
 let walletLabel = "";
 let social: SocialState = initialSocial();
 // A scan can end after the tab locked: with no keys its result would list every position as not openable.
