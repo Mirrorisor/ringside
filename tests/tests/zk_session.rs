@@ -1387,8 +1387,8 @@ async fn a_session_opened_request_filled_after_its_window_opens_late_and_keeps_i
     let t = terms(&env);
     let key = create(&mut env, &t).await.unwrap();
     open(&mut env, &key, 1, TIER).await.unwrap();
-    let tail = opener(&mut env, 1).await;
-    assert!(tail.is_some());
+    let opened_by = opener(&mut env, 1).await;
+    assert!(opened_by.is_some());
     let r = env.account(1).await.request_slot;
     let p = zk::testing::test_params();
     let window_end = r + p.fill_delay_slots + p.open_window_slots;
@@ -1397,7 +1397,7 @@ async fn a_session_opened_request_filled_after_its_window_opens_late_and_keeps_i
     env.fill(1).await.unwrap();
     let a = env.account(1).await;
     assert_eq!((a.status, a.entry_q64), (Status::PendingClose, TEST_MARK_Q64), "OC-07 late path: opened at the fill price, close requested");
-    assert_eq!(opener(&mut env, 1).await, tail, "the opener tail survives the fill");
+    assert_eq!(opener(&mut env, 1).await, opened_by, "the opener survives the fill");
     // The close fills (permissionless), and the session that opened it still manages it: settle_session passes the session's scope and
     // reaches the cap and then the proof, while another session of the owner's is refused as not the opener.
     to_slot(&mut env, window_end + 5 + p.fill_delay_slots).await;
@@ -1486,8 +1486,8 @@ async fn a_session_cannot_move_an_outdated_position() {
 
 /// `refund_outdated` on account 1: the escrow goes to the owner, the session float gets nothing, and the opener stays.
 async fn refunds_the_owner_not_the_float(env: &mut Env, key: &Keypair, caller: &Keypair, want: u64) {
-    let tail = opener(env, 1).await;
-    assert!(tail.is_some());
+    let opened_by = opener(env, 1).await;
+    assert!(opened_by.is_some());
     let owner0 = env.token_balance(env.owner_usdc).await;
     let float0 = float(env, key).await;
     env.refund_outdated(1, caller).await.unwrap();
@@ -1495,7 +1495,7 @@ async fn refunds_the_owner_not_the_float(env: &mut Env, key: &Keypair, caller: &
     assert_eq!(float(env, key).await, float0);
     assert_eq!(env.account(1).await.status, Status::Done);
     assert_eq!(account_len(env, 1).await, SESSION_ACCOUNT_LEN);
-    assert_eq!(opener(env, 1).await, tail);
+    assert_eq!(opener(env, 1).await, opened_by);
     env.assert_ledger().await;
     let o = env.owner.insecure_clone();
     let ix = env.close_account_ix(1, o.pubkey());

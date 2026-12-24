@@ -332,7 +332,7 @@ the session's address and the slot the session was created in:
 `ringside-zk-session v1` is an HKDF label reserved for this use. The session's holder gets that set only: it opens and
 reads nothing else of the owner's. The session key itself is random and new for every grant. A session re-created at the
 same address has another slot and so another set (finding SE2-L2). A position a session opened carries the session's PDA
-and `created_slot` in its tail, so the owner can derive the set again from the position alone, also after a revoke, and
+and `created_slot` (`opener_session`, `opener_created_slot`), so the owner can derive the set again from the position alone, also after a revoke, and
 refresh, close and settle it. The keys exist once `create_session` has landed: reading `created_slot` at "confirmed" is
 enough, because an open must name the slot the program holds, and that is the slot the position stores. This holds only for openings made with these keys; the program cannot check that they were.
 While a session is live, the page does not drop a previous key or finish a key set-up that could leave those positions
