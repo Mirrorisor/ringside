@@ -14,20 +14,21 @@
 //! - ask to close positions this session opened (`request_close_session`). A close request needs no proof, so
 //!   `manage_all` does not extend to it.
 //!
-//! Every instruction that acts on a session, except `disable_session`, names the slot the session was created in, so
-//! a request signed (for example with a durable nonce) before the session was revoked and re-created cannot land
-//! afterwards.
+//! Opening, refreshing, asking to close and settling all need a market of the float's mint.
+//!
+//! Every instruction that acts on a session, except `create_session`, names the slot the session was created in, and
+//! applies to that session only.
 //!
 //! Every position it opens belongs to the owner (`account.owner == session.owner`), so fills, refunds,
 //! forfeits and settlements behave exactly as for a position the owner opened, and refunds go to the owner.
 //! The session key can never withdraw LP capital, close accounts, set a refresh delegate or touch the keyring:
 //! those instructions take the owner as a signer, and the session key is never the owner.
 //!
-//! Which session opened a position is recorded in a 40-byte tail after the `ZkAccount` fields (the session PDA,
-//! then its `created_slot`), written only on accounts `request_open_session` creates. The client derives the keys
-//! those positions are opened with from the owner's secret, the session PDA and `created_slot`, so the owner can
-//! open them again.
-//! A session of a later grant of the same key (another `created_slot`) never matches an earlier tail.
+//! Which session opened a position is recorded in the account (`opener_session`, the session PDA, and
+//! `opener_created_slot`, that session's `created_slot`), written by `request_open_session` and zero on a position the
+//! owner opened. The client derives the keys those positions are opened with from the owner's secret, the session PDA
+//! and `created_slot`, so the owner can open them again.
+//! A session of a later grant of the same key (another `created_slot`) never matches an earlier opener.
 //!
 //! Ending a session: `disable_session` (owner only) stops the key at once and moves nothing. `revoke_session` (owner
 //! or session key, not in the creation slot, which is what makes `created_slot` unique per grant) returns the float
@@ -63,7 +64,7 @@ pub struct ZkSession {
     pub float_bump: u8,
     pub owner: Pubkey,
     pub session_key: Pubkey,
-    /// The float's mint; only markets of this mint can be opened on.
+    /// The float's mint; the session acts only on markets of this mint.
     pub mint: Pubkey,
     /// The slot `create_session` ran in; session instructions must name it (see the module docs).
     pub created_slot: u64,
@@ -80,7 +81,7 @@ pub struct ZkSession {
     pub market_count: u8,
     /// The first `market_count` entries are the listed markets; the rest are zero.
     pub markets: [Pubkey; SESSION_MAX_MARKETS],
-    pub reserved: [u8; 32],
+    pub reserved: [u8; 64],
 }
 
 /// Where `expiry_slot` sits in the account data (after the discriminator).
@@ -112,33 +113,6 @@ impl SessionHead {
             created_slot: u64::from_le_bytes(data[107..115].try_into().unwrap()),
         })
     }
-}
-
-/// Where the opener tail starts: right after the discriminator and the `ZkAccount` fields.
-///
-/// This is fixed at 451 for good. Live accounts are exactly this long and are read as `ZkAccount` with Borsh, which
-/// ignores trailing bytes but fails on missing ones, so adding a field to `ZkAccount` would make every live account
-/// unreadable and would misplace every tail. A future layout change needs a migration instead (or uses the struct's
-/// reserved bytes).
-pub const OPENER_TAIL_AT: usize = 451;
-const _: () = assert!(OPENER_TAIL_AT == 8 + <crate::ZkAccount as anchor_lang::Space>::INIT_SPACE);
-
-/// Bytes after a `ZkAccount`'s fields on an account a session opened: session PDA (32) then its `created_slot` (8).
-pub const OPENER_TAIL_LEN: usize = 40;
-
-/// Who opened a position: the session PDA and the slot that session was created in.
-pub type Opener = (Pubkey, u64);
-
-/// Reads the opener tail from an account's raw data (with its 8-byte discriminator). Accounts without the tail
-/// (owner-opened, or created before the tail existed) have no opener.
-pub fn read_opener(data: &[u8]) -> Option<Opener> {
-    let at = OPENER_TAIL_AT;
-    let tail = data.get(at..at + OPENER_TAIL_LEN)?;
-    let key = Pubkey::new_from_array(tail[..32].try_into().ok()?);
-    if key == Pubkey::default() {
-        return None;
-    }
-    Some((key, u64::from_le_bytes(tail[32..].try_into().ok()?)))
 }
 
 /// Checks the terms the owner asks for in `create_session`.
@@ -183,20 +157,20 @@ impl ZkSession {
         Ok(())
     }
 
-    /// Whether this grant of the session (the PDA `me`) opened the position with this opener tail.
-    pub fn check_opener(&self, me: &Pubkey, opener: Option<Opener>) -> Result<()> {
-        require!(opener == Some((*me, self.created_slot)), ZkError::SessionNotOpener);
+    /// Whether this grant of the session (the PDA `me`) opened the position `a`.
+    pub fn check_opener(&self, me: &Pubkey, a: &crate::ZkAccount) -> Result<()> {
+        require!(a.opener() == Some((*me, self.created_slot)), ZkError::SessionNotOpener);
         Ok(())
     }
 
     /// Checks that this session (the PDA `me`) may act on `a`: the position is inside the listed markets and
     /// the tier cap, and the session opened it unless the owner allowed `manage_all`. Asking to close needs
     /// `check_opener` as well.
-    pub fn check_manage(&self, me: &Pubkey, a: &crate::ZkAccount, opener: Option<Opener>) -> Result<()> {
+    pub fn check_manage(&self, me: &Pubkey, a: &crate::ZkAccount) -> Result<()> {
         require!(self.listed().contains(&a.market), ZkError::SessionMarketNotListed);
         require!(a.tier_index <= self.max_tier_index, ZkError::SessionTierTooHigh);
         if !self.manage_all {
-            self.check_opener(me, opener)?;
+            self.check_opener(me, a)?;
         }
         Ok(())
     }
@@ -257,7 +231,7 @@ mod tests {
             max_per_open: 500,
             market_count: 2,
             markets: [k(10), k(11), Pubkey::default(), Pubkey::default()],
-            reserved: [0; 32],
+            reserved: [0; 64],
             max_tier_index: 1,
             max_opens: 2,
             opens: 0,
@@ -269,24 +243,15 @@ mod tests {
         }
     }
 
-    /// `ZkAccount`s are 8 + 443 = 451 bytes, and the opener tail sits right after them, at 451..491. Any change to
-    /// `ZkAccount`'s size breaks this on purpose: it would make every live account unreadable (see `OPENER_TAIL_AT`).
-    #[test]
-    fn zk_account_layout_is_pinned_to_the_live_devnet_size() {
-        assert_eq!(<crate::ZkAccount as anchor_lang::Space>::INIT_SPACE, 443);
-        assert_eq!(OPENER_TAIL_AT, 451);
-        assert_eq!(OPENER_TAIL_AT + OPENER_TAIL_LEN, 491);
-    }
-
     /// Offsets are part of the deployed format: revoke and disable read the fields up to `expiry_slot` by position.
     #[test]
     fn zk_session_layout_is_pinned() {
-        assert_eq!(ZkSession::INIT_SPACE, 290);
+        assert_eq!(ZkSession::INIT_SPACE, 322);
         assert_eq!((SESSION_VERSION, SESSION_EXPIRY_AT, SESSION_HEAD_LEN), (1, 115, 115));
         let head = SessionHead::read(&layout_sample()[..SESSION_HEAD_LEN]).unwrap();
         assert_eq!((head.bump, head.float_bump, head.owner, head.session_key, head.created_slot), (255, 254, k(1), k(2), 7));
         let data = layout_sample();
-        assert_eq!(data.len(), 298);
+        assert_eq!(data.len(), 330);
         assert_eq!(&data[..8], ZkSession::DISCRIMINATOR);
         assert_eq!((data[8], data[9], data[10]), (1, 255, 254), "version, bump, float_bump");
         assert_eq!(data[11..43], [1; 32], "owner");
@@ -302,7 +267,7 @@ mod tests {
         assert_eq!(data[138..170], [10; 32]);
         assert_eq!(data[170..202], [11; 32]);
         assert_eq!(data[202..266], [0; 64]);
-        assert_eq!(data[266..298], [0; 32], "reserved");
+        assert_eq!(data[266..330], [0; 64], "reserved");
     }
 
     #[test]

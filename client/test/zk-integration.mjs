@@ -257,7 +257,7 @@ async function run(url, programId, admin) {
   // ---- close ------------------------------------------------------------------------------------------------------------------------
   step("request_close, set_mark 113.2, keeper fills the close");
   await setMark(112);
-  await send(await requestCloseIx(traderProg, { marketId: MID, owner: trader.publicKey, accountId }), [trader]);
+  await send(await requestCloseIx(traderProg, { marketId: MID, owner: trader.publicKey, accountId, accountCreatedSlot: BigInt((await traderProg.account.zkAccount.fetch(account)).createdSlot.toString()) }), [trader]);
   a = await getAcct(account);
   await setMark(113.2);
   await waitSlot(Number(a.requestSlot) + 5 + 2);
@@ -283,7 +283,7 @@ async function run(url, programId, admin) {
   assert.deepEqual(Object.keys(a.status), ["done"]);
 
   step("close_account");
-  await send(await closeAccountIx(traderProg, { marketId: MID, owner: trader.publicKey, accountId }), [trader]);
+  await send(await closeAccountIx(traderProg, { marketId: MID, owner: trader.publicKey, accountId, accountCreatedSlot: BigInt((await traderProg.account.zkAccount.fetch(account)).createdSlot.toString()) }), [trader]);
   assert.equal(await traderProg.account.zkAccount.fetchNullable(account), null);
 
   // ---- Review Focus 1: nothing secret left the device ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Keypair, PublicKey, SendTransactionError, ComputeBudgetProgram } from "@solana/web3.js";
-import { runPass, KeeperBackoff, KeeperMemory, MAX_TX_BYTES } from "../dist/zk/keeper.js";
+import { runPass, accountView, KeeperBackoff, KeeperMemory, MAX_TX_BYTES } from "../dist/zk/keeper.js";
 import { batchable, MAX_ACTIONS_PER_TX, keeperBatchOn } from "../dist/zk/keeper-batch.js";
 import { zkProgram, accountPda, marketPda } from "../dist/zk/program.js";
 
@@ -145,4 +145,25 @@ test("CH-L-4: a sweep never shares a transaction with a fill, which has a deadli
   const fills = accounts.filter((a) => !swept.includes(a)).map(id);
   assert.deepEqual(r.sent.filter((s) => s.names.some((x) => fills.includes(x))).map((s) => s.names.length), [3], "a bad sweep costs the fills nothing");
   assert.equal(r.res.sent, 4);
+});
+
+test("what the keeper remembers of an account is not carried to a later account at the same address", async () => {
+  const memory = new KeeperMemory(), backoff = new KeeperBackoff();
+  const first = { ...pending(), createdSlot: 9_000 };
+  const bad = new Set([id(first)]);
+  for (let i = 0; i < 3; i++) { backoff.beginPass(); assert.equal((await pass([first], { bad, memory, backoff })).res.failed, 1); }
+  backoff.beginPass();
+  assert.equal((await pass([first], { bad, memory, backoff })).sent.length, 0, "the same account stays backed off");
+  memory.alerted.set(`1:${id(first)}`, 1_000_100);
+  memory.solo.add(`1:${id(first)}`);
+  backoff.beginPass();
+  const later = await pass([{ ...first, createdSlot: 9_800 }], { memory, backoff });
+  assert.equal(later.res.sent, 1, "the later account is tried at once");
+  assert.ok(!memory.alerted.has(`1:${id(first)}`) && !memory.solo.has(`1:${id(first)}`));
+});
+
+test("an account view carries the slot the account was created in", () => {
+  const big = (x) => ({ toString: () => String(x) });
+  const raw = { accountId: big(1), status: { open: {} }, requestSlot: big(1), graceSlots: big(1), outOfRangeSince: big(0), oorPriceSlot: big(0), rangeExpiry: big(0), lo: big(0), hi: big(0), closedTs: big(0), claimWindowSecs: 0, settleWindowSecs: 0, createdSlot: big(77), proofVersion: 0, keysFingerprint: [0, 0, 0, 0, 0, 0, 0, 0] };
+  assert.equal(accountView(key(), raw).createdSlot, 77);
 });

@@ -208,7 +208,7 @@ The comment said 349/365; the code reads the token 0 halves at 341/357 (349/365 
 **Still disabled (ZKP-01).** `validate_params` still refuses a `PerpsMarket` source with `PriceSourceDisabled`, so `init_market` cannot create a launch market (and `set_params` cannot change a market's source at all). Only the `request_open` refusal was lifted. Before a reviewed program upgrade lifts the creation refusal:
 - a launch keeper must observe every launch position at least once per `max_mark_age_slots` (otherwise a gap restarts the out-of-range clock after a late close request, which then gets the penalty waiver) and crank before it fills;
 - `max_mark_age_slots` must be capped at `TWAP_WINDOW_SLOTS` (750) for launch markets, or `current_mark` must refuse an anchor a crank would roll, because `forfeit` and `mark_out_of_range` still read a fresh but unrolled anchor;
-- `keeper_reward <= open_fee + close_fee` must be enforced or on the deploy checklist;
+- `keeper_reward <= open_fee + close_fee` must be enforced or on the deploy checklist (the program now enforces `keeper_reward <= open_fee`, and a forfeit pays at most the fee the position paid);
 - the page must be able to close graduated (Tier 1) launch markets;
 - the target cluster must be checked for existing `PerpsMarket` markets, since `request_open` no longer refuses them.
 

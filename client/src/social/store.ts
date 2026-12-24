@@ -21,10 +21,10 @@ export type FollowResult = "ok" | "limit" | "self";
 export interface StoredNotification { seq: number; intent: CopyIntent }
 
 /** A publicly revealed ZK position: public fields only (the opening's secret and salt are verified, then dropped). Bigints are decimal strings. */
-export interface ZkPosition { account: string; owner: string; market: string; coin: string; side: number; N: string; entryQ64: string; tier: number; revealedAt: number; /** The on-chain commitment (64 hex) this opening was verified against. A reopened account has a different one. */ commitment: string }
+export interface ZkPosition { account: string; owner: string; market: string; coin: string; side: number; N: string; entryQ64: string; tier: number; revealedAt: number; /** What this opening was verified against, as src/social/zk.ts writes it: the on-chain commitment and the account's creation slot. */ commitment: string }
 export interface ZkThesis {
   id: number; wallet: string; coin: string; text: string; target: number | null; invalidation: number | null; account: string | null; createdAt: number;
-  /** Commitment of the cited position when the thesis was posted (null with no citation). */ commitment: string | null;
+  /** Commitment and creation slot of the cited position when the thesis was posted (null with no citation). */ commitment: string | null;
   /** A private position sealed to this thesis (src/zk/thesisseal.ts): its account, its commitment at posting and the side hash. Null when none. */
   sealedAccount?: string | null; sealedCommitment?: string | null; sealedHash?: string | null;
   /** The side proved after the sealed position closed (0 long, 1 short), and when. Null until proved. */
@@ -39,7 +39,7 @@ const zkThesis = (r: ThesisRow): ZkThesis => ({
   sealedAccount: r.sealed_account ?? null, sealedCommitment: r.sealed_commitment ?? null, sealedHash: r.sealed_hash ?? null, provedSide: r.proved_side ?? null, provedAt: r.proved_at ?? null,
 });
 /** A position sealed to one viewer's view key (src/zk/share.ts). `box` is base64; the server cannot open it. */
-export interface ZkShare { account: string; owner: string; viewer: string; market: string; coin: string; /** On-chain commitment (64 hex) when shared: a reopened account drops the share. */ commitment: string; box: string; sharedAt: number }
+export interface ZkShare { account: string; owner: string; viewer: string; market: string; coin: string; /** On-chain commitment and creation slot when shared: a share applies to that account only. */ commitment: string; box: string; sharedAt: number }
 interface ZkRow { account: string; owner: string; market: string; coin: string; side: number; n: string; entry_q64: string; tier: number; revealed_at: number; commitment: string }
 const zkPos = (r: ZkRow): ZkPosition => ({ account: r.account, owner: r.owner, market: r.market, coin: r.coin, side: r.side, N: r.n, entryQ64: r.entry_q64, tier: r.tier, revealedAt: r.revealed_at, commitment: r.commitment });
 
@@ -281,8 +281,8 @@ export class SocialStore implements SocialPort, RevocationPort {
     this.db.prepare("INSERT INTO zk_prefs (wallet, show_pnl) VALUES (?, ?) ON CONFLICT (wallet) DO UPDATE SET show_pnl = excluded.show_pnl").run(wallet, on ? 1 : 0);
   }
 
-  /** Stores a revealed position. Never the secret or the salt. Keyed by (account, commitment): the first reveal of an opening stands, and a reopened
-   *  account (same address, new commitment) is a different row. There is no delete. */
+  /** Stores a revealed position. Never the secret or the salt. Keyed by account and `commitment` (the on-chain commitment and the account's
+   *  creation slot): the first reveal of an opening stands, and each use of an address has its own row. There is no delete. */
   addZkPosition(p: ZkPosition): void {
     this.db.prepare("INSERT OR IGNORE INTO zk_positions (account, owner, market, coin, side, n, entry_q64, tier, revealed_at, commitment) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
       .run(p.account, p.owner, p.market, p.coin, p.side, p.N, p.entryQ64, p.tier, p.revealedAt, p.commitment);

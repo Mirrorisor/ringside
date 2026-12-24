@@ -167,7 +167,8 @@
     {
       "name": "clear_refresher",
       "docs": [
-        "Owner only: removes the delegate and returns the rent. Works after the position is closed too."
+        "Owner only: removes the delegate and returns the rent. Works after the position is closed too, so it does not load the position:",
+        "`account_created_slot` is checked against the one the entry recorded."
       ],
       "discriminator": [
         118,
@@ -218,7 +219,12 @@
           }
         }
       ],
-      "args": []
+      "args": [
+        {
+          "name": "account_created_slot",
+          "type": "u64"
+        }
+      ]
     },
     {
       "name": "close_account",
@@ -278,7 +284,12 @@
           }
         }
       ],
-      "args": []
+      "args": [
+        {
+          "name": "account_created_slot",
+          "type": "u64"
+        }
+      ]
     },
     {
       "name": "close_keyring",
@@ -520,7 +531,8 @@
       "name": "disable_session",
       "docs": [
         "Owner only: ends a session at once, without moving money (so it works even if the float account is frozen). The",
-        "key can open and manage nothing afterwards. `revoke_session` returns the float and rent whenever that can be done."
+        "key can open and manage nothing afterwards. `revoke_session` returns the float and rent whenever that can be done.",
+        "`session_created_slot` is the slot the session was created in; this works in that slot too."
       ],
       "discriminator": [
         210,
@@ -542,7 +554,12 @@
           "writable": true
         }
       ],
-      "args": []
+      "args": [
+        {
+          "name": "session_created_slot",
+          "type": "u64"
+        }
+      ]
     },
     {
       "name": "execute_insurance_sweep",
@@ -951,7 +968,7 @@
         "Same bookkeeping as `fill_close` at the current mark, priced at the mark alone for every status (the launch fill rule does not",
         "apply); the owner keeps the right to claim (with the penalty) until the claim window ends. A `PendingClose` position whose close",
         "was requested while it was still in range and unexpired is forfeited with no penalty and the settle window instead.",
-        "The keeper is paid `keeper_reward` (or what insurance holds)."
+        "The keeper is paid `keeper_reward`, up to the open fee the position paid and to what insurance holds."
       ],
       "discriminator": [
         80,
@@ -2960,7 +2977,12 @@
           }
         }
       ],
-      "args": []
+      "args": [
+        {
+          "name": "account_created_slot",
+          "type": "u64"
+        }
+      ]
     },
     {
       "name": "request_close_session",
@@ -3080,6 +3102,10 @@
       "args": [
         {
           "name": "session_created_slot",
+          "type": "u64"
+        },
+        {
+          "name": "account_created_slot",
           "type": "u64"
         }
       ]
@@ -4221,6 +4247,10 @@
         {
           "name": "refresher",
           "type": "pubkey"
+        },
+        {
+          "name": "account_created_slot",
+          "type": "u64"
         }
       ]
     },
@@ -5295,6 +5325,11 @@
       "code": 6073,
       "name": "SessionUnknownVersion",
       "msg": "this session was written by a newer program version"
+    },
+    {
+      "code": 6074,
+      "name": "AccountStale",
+      "msg": "the instruction names another creation slot than this account's; read the account again"
     }
   ],
   "types": [
@@ -5953,6 +5988,28 @@
             }
           },
           {
+            "name": "opener_session",
+            "docs": [
+              "The session that opened this position (its PDA), or the default key for one the owner opened."
+            ],
+            "type": "pubkey"
+          },
+          {
+            "name": "opener_created_slot",
+            "docs": [
+              "The slot that session was created in; 0 for one the owner opened."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "created_slot",
+            "docs": [
+              "The slot this account was created in: set by the open request and never changed after. An account address used again",
+              "after `close_account` gets a later one."
+            ],
+            "type": "u64"
+          },
+          {
             "name": "_reserved",
             "docs": [
               "Zeroed; room for later fields without a resize."
@@ -5960,7 +6017,7 @@
             "type": {
               "array": [
                 "u8",
-                7
+                71
               ]
             }
           }
@@ -6018,6 +6075,18 @@
           {
             "name": "bump",
             "type": "u8"
+          },
+          {
+            "name": "_reserved",
+            "docs": [
+              "Zeroed; room for later fields without a resize. It follows `bump`, so its offset moves with the number of envelopes."
+            ],
+            "type": {
+              "array": [
+                "u8",
+                64
+              ]
+            }
           }
         ]
       }
@@ -6229,6 +6298,18 @@
           {
             "name": "bump",
             "type": "u8"
+          },
+          {
+            "name": "_reserved",
+            "docs": [
+              "Zeroed; room for later fields without a resize."
+            ],
+            "type": {
+              "array": [
+                "u8",
+                64
+              ]
+            }
           }
         ]
       }
@@ -6236,8 +6317,8 @@
     {
       "name": "ZkMarketExt",
       "docs": [
-        "Per-market extension (`[\"zkmktext\", market]`), created by `init_market_ext`. A separate account because `ZkMarket`",
-        "has no spare bytes and is live on devnet at its current size. 8 + 1672 bytes."
+        "Per-market extension (`[\"zkmktext\", market]`), created by `init_market_ext`: the fields that only the instructions which load it",
+        "need. 8 + 1736 bytes."
       ],
       "type": {
         "kind": "struct",
@@ -6298,16 +6379,14 @@
           {
             "name": "sweep_floor_reward",
             "docs": [
-              "The keeper reward when the pending sweep was proposed; its floor counts at least this reward (M3). 0 on extensions created",
-              "before this field (taken from `_reserved`, which was zero)."
+              "The keeper reward when the pending sweep was proposed; its floor counts at least this reward (M3)."
             ],
             "type": "u64"
           },
           {
             "name": "pending_authority",
             "docs": [
-              "CR-04: the proposed next market authority (two-step handover), or the default key when none is proposed. Taken from",
-              "the start of the old reserved bytes (zero), so extensions created before this field read \"no proposal\". Account bytes 1625..1657."
+              "CR-04: the proposed next market authority (two-step handover), or the default key when none is proposed. Account bytes 1625..1657."
             ],
             "type": "pubkey"
           },
@@ -6315,7 +6394,7 @@
             "name": "paused",
             "docs": [
               "CR-05: while set, request_open is refused; every other instruction (fills, refunds, refresh, close, settle, forfeit)",
-              "keeps working so traders can always leave. Taken from the old reserved bytes (zero = not paused). Account byte 1657."
+              "keeps working so traders can always leave. Account byte 1657."
             ],
             "type": "bool"
           },
@@ -6327,7 +6406,7 @@
             "type": {
               "array": [
                 "u8",
-                22
+                86
               ]
             }
           }
@@ -6378,8 +6457,8 @@
         "A refresh delegate for one position (`[\"zkrefresher\", account]`). The delegate may call",
         "`refresh_delegated`, which moves the range only, and nothing else: it cannot request a close, settle or",
         "move money. It still needs the position's opening to make the proof, which the owner hands over off chain.",
-        "`commitment` pins the delegation to the position it was set for, so a new position opened later at the",
-        "same address (same `account_id`) does not inherit it."
+        "`commitment` and `account_created_slot` pin the delegation to the position it was set for: a position",
+        "opened later at the same address (same `account_id`) has its own."
       ],
       "type": {
         "kind": "struct",
@@ -6408,6 +6487,25 @@
           {
             "name": "bump",
             "type": "u8"
+          },
+          {
+            "name": "account_created_slot",
+            "docs": [
+              "The position account's `created_slot` when the delegate was set: the delegation applies to that account only."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "_reserved",
+            "docs": [
+              "Zeroed; room for later fields without a resize."
+            ],
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
           }
         ]
       }
@@ -6444,7 +6542,7 @@
           {
             "name": "mint",
             "docs": [
-              "The float's mint; only markets of this mint can be opened on."
+              "The float's mint; the session acts only on markets of this mint."
             ],
             "type": "pubkey"
           },
@@ -6512,7 +6610,7 @@
             "type": {
               "array": [
                 "u8",
-                32
+                64
               ]
             }
           }

@@ -69,6 +69,8 @@ export interface ZkAccountView {
   entryQ64: bigint;
   collateral: bigint;
   tierIndex: number;
+  /** The slot this account was created in (`created_slot`): an address used again holds an account with a later one. */
+  createdSlot: bigint;
   status: ZkStatus;
   /** Its proof version or keys differ from the IDL's: it cannot be settled, only refunded without PnL. */
   outdated?: boolean;
@@ -140,6 +142,12 @@ const onlyKeys = (b: Record<string, unknown>, keys: string[], code: string) => {
   for (const k of Object.keys(b)) if (!keys.includes(k)) throw bad(code, "Unexpected field in the request.");
 };
 const hexOf = (c: Uint8Array | number[] | string): string => (typeof c === "string" ? c.replace(/^0x/i, "").toLowerCase().padStart(64, "0") : Buffer.from(c).toString("hex"));
+
+/**
+ * What a stored row is matched against: the commitment the account holds and the slot the account was created in. Rows keep it in their
+ * `commitment` columns, so a row applies to one life of one address. It stays on the server.
+ */
+const openingKey = (v: ZkAccountView): string => `${hexOf(v.commitment)}:${v.createdSlot}`;
 
 export interface ZkRouteCtx {
   req: IncomingMessage;
@@ -224,8 +232,9 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
     const cmHex = cm.toString(16).padStart(64, "0");
     if (cmHex !== hexOf(v.commitment)) throw bad("opening_mismatch", "That opening does not match the position on chain.");
 
-    store.addZkPosition({ account, owner: v.owner, market: v.market, coin, side, N: N.toString(), entryQ64: v.entryQ64.toString(), tier: v.tierIndex, revealedAt: now(), commitment: cmHex });
-    ctx.send(200, { ok: true, position: publicPosition(store.getZkPosition(account, cmHex)!) });
+    const key = openingKey(v);
+    store.addZkPosition({ account, owner: v.owner, market: v.market, coin, side, N: N.toString(), entryQ64: v.entryQ64.toString(), tier: v.tierIndex, revealedAt: now(), commitment: key });
+    ctx.send(200, { ok: true, position: publicPosition(store.getZkPosition(account, key)!) });
   }
 
   async function thesis(ctx: ZkRouteCtx) {
@@ -248,7 +257,7 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
       if (!isWallet(b.account)) throw bad("invalid_thesis", "Invalid account.");
       // The row must match what is on chain NOW: an account that was closed and reopened is no longer the position that was made public.
       const v = await viewOf(b.account);
-      const pos = v ? store.getZkPosition(b.account, hexOf(v.commitment)) : null;
+      const pos = v ? store.getZkPosition(b.account, openingKey(v)) : null;
       if (!pos || pos.owner !== ctx.me) throw bad("account_not_public", "You can only cite a position of yours that you have made public.");
       if (pos.coin !== coin) throw bad("coin_mismatch", "The thesis market must match the position's market.");
       account = pos.account; commitment = pos.commitment;
@@ -266,7 +275,7 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
       const vcoin = markets.get(v.market);
       if (vcoin === undefined || vcoin.toUpperCase() !== coin) throw bad("coin_mismatch", "The thesis market must match the position's market.");
       if (v.status !== "open" || v.entryQ64 <= 0n) throw bad("not_open", "Only an open position can back a thesis.");
-      sealed = { account: sb.account, commitment: hexOf(v.commitment), hash: sb.hash };
+      sealed = { account: sb.account, commitment: openingKey(v), hash: sb.hash };
     }
     // Spam limits: a thesis needs a public position behind it, and a wallet posts at most THESES_PER_DAY a day.
     // A thesis backed by a live sealed position has an on-chain position behind it too, without making anything public.
@@ -292,13 +301,13 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
     if (sealHash(t.sealedAccount, side, b.nonce) !== t.sealedHash) throw bad("seal_mismatch", "That side does not match the sealed thesis.");
     // 2. The same position is still on chain, and it has closed: the side is only shown once the trade is over.
     const v = await readChain(t.sealedAccount);
-    if (!v || hexOf(v.commitment) !== t.sealedCommitment) throw new HttpError(409, "position_gone", "The sealed position is no longer on chain, so the thesis cannot be proved.");
+    if (!v || openingKey(v) !== t.sealedCommitment) throw new HttpError(409, "position_gone", "The sealed position is no longer on chain, so the thesis cannot be proved.");
     if (v.status !== "closed" && v.status !== "forfeited" && v.status !== "done") throw new HttpError(409, "still_open", "The side is only shown after the position closes.");
     // 3. The side is the position's real side: the opening matches the commitment it held at posting.
     const { commitment } = await import("../zk/commit.js");
     let cm: bigint;
     try { cm = await commitment(posSecret, side, N, salt); } catch { throw new HttpError(500, "internal_error", "Internal error."); }
-    if (cm.toString(16).padStart(64, "0") !== t.sealedCommitment) throw bad("opening_mismatch", "That opening does not match the sealed position.");
+    if (cm.toString(16).padStart(64, "0") !== hexOf(v.commitment)) throw bad("opening_mismatch", "That opening does not match the sealed position.");
     if (!store.setZkThesisProved(t.id, side, now())) throw new HttpError(409, "already_proved", "That thesis is already proved.");
     ctx.send(200, { ok: true, side });
   }
@@ -327,7 +336,7 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
       const v = views[i];
       // A row is only shown while the chain still holds the position it was verified against: an account closed and reopened (same address, new
       // commitment) or a market no longer listed is dropped, so an old public position is never attached to a new one.
-      if (v && (hexOf(v.commitment) !== r.commitment || !markets.has(v.market))) return [];
+      if (v && (openingKey(v) !== r.commitment || !markets.has(v.market))) return [];
       return [feedRow(r, v)];
     });
     function feedRow(r: ZkPosition, v: ZkAccountView | null | undefined) {
@@ -360,7 +369,7 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
       const t = { ...rest, sealed };
       if (!t.account) return t;
       const v = cited.get(t.account);
-      return v && commitment !== null && hexOf(v.commitment) === commitment ? t : { ...t, account: null };
+      return v && commitment !== null && openingKey(v) === commitment ? t : { ...t, account: null };
     });
     return { positions, theses: out, complete };
   }
@@ -401,7 +410,7 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
     if (v.owner !== ctx.me) throw new HttpError(403, "not_owner", "This wallet does not own that position.");
     const existing = store.listZkShares("owner", ctx.me, MAX_SHARES_PER_OWNER + 1).some((x) => x.account === account);
     if (!existing && store.countZkSharesByOwner(ctx.me) >= MAX_SHARES_PER_OWNER) throw new HttpError(429, "share_limit", `You can share up to ${MAX_SHARES_PER_OWNER} positions at once. Stop sharing one first.`);
-    store.putZkShare({ account, owner: ctx.me, viewer, market: v.market, coin, commitment: hexOf(v.commitment), box, sharedAt: now() });
+    store.putZkShare({ account, owner: ctx.me, viewer, market: v.market, coin, commitment: openingKey(v), box, sharedAt: now() });
     ctx.send(200, { ok: true });
   }
 
@@ -421,7 +430,7 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
     for (let i = 0; i < received.length; i += FETCH_BATCH) {
       const chunk = received.slice(i, i + FETCH_BATCH);
       const views = await Promise.all(chunk.map((r) => viewOf(r.account).catch(() => undefined)));
-      chunk.forEach((r, j) => { const v = views[j]; if (v && hexOf(v.commitment) === r.commitment && v.owner === r.owner && markets.has(v.market)) live.push(r); });
+      chunk.forEach((r, j) => { const v = views[j]; if (v && openingKey(v) === r.commitment && v.owner === r.owner && markets.has(v.market)) live.push(r); });
     }
     ctx.send(200, {
       received: live.map((r) => ({ account: r.account, owner: r.owner, market: r.market, coin: r.coin, box: r.box, sharedAt: r.sharedAt })),

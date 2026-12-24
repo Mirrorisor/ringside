@@ -27,7 +27,7 @@ fn entry_key(account: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[b"zkrefresher", account.as_ref()], &zk::ID).0
 }
 
-fn set_ix(env: &Env, id: u64, signer: Pubkey, refresher: Pubkey) -> Instruction {
+fn set_ix(env: &Env, id: u64, signer: Pubkey, refresher: Pubkey, account_created_slot: u64) -> Instruction {
     let account = env.account_key(id);
     Instruction {
         program_id: zk::ID,
@@ -38,15 +38,15 @@ fn set_ix(env: &Env, id: u64, signer: Pubkey, refresher: Pubkey) -> Instruction 
             system_program: system_program::ID,
         }
         .to_account_metas(None),
-        data: zk::instruction::SetRefresher { refresher }.data(),
+        data: zk::instruction::SetRefresher { refresher, account_created_slot }.data(),
     }
 }
 
-fn clear_ix(env: &Env, id: u64, signer: Pubkey) -> Instruction {
+fn clear_ix(env: &Env, id: u64, signer: Pubkey, account_created_slot: u64) -> Instruction {
     Instruction {
         program_id: zk::ID,
         accounts: zk::accounts::ClearRefresher { owner: signer, refresher_entry: entry_key(&env.account_key(id)) }.to_account_metas(None),
-        data: zk::instruction::ClearRefresher {}.data(),
+        data: zk::instruction::ClearRefresher { account_created_slot }.data(),
     }
 }
 
@@ -62,7 +62,8 @@ fn delegated_ix(env: &Env, id: u64, signer: Pubkey, lo: u128, hi: u128, i_proof:
 
 async fn set(env: &mut Env, refresher: Pubkey) -> Result<(), BanksClientError> {
     let o = env.owner.insecure_clone();
-    let ix = set_ix(env, 1, o.pubkey(), refresher);
+    let life = env.life(1).await;
+    let ix = set_ix(env, 1, o.pubkey(), refresher, life);
     env.send(&[ix], &[&o]).await
 }
 
@@ -147,7 +148,8 @@ async fn only_the_owner_sets_a_delegate_and_not_to_themselves() {
     // A stranger names themselves as the delegate of the owner's position.
     let thief = Keypair::new();
     env.ctx.set_account(&thief.pubkey(), &AccountSharedData::from(Account { lamports: 10_000_000_000, owner: system_program::ID, ..Account::default() }));
-    let ix = set_ix(&env, 1, thief.pubkey(), thief.pubkey());
+    let life = env.life(1).await;
+    let ix = set_ix(&env, 1, thief.pubkey(), thief.pubkey(), life);
     let err = env.send(&[ix], &[&thief]).await.unwrap_err();
     assert!([HAS_ONE, SEEDS].contains(&custom_err(err)), "refused by the owner or seeds check");
     assert!(entry(&mut env).await.is_none());
@@ -175,11 +177,12 @@ async fn clear_ends_the_delegation_and_returns_the_rent() {
 
     // A stranger cannot clear it.
     let stranger = Keypair::new();
-    let ix = clear_ix(&env, 1, stranger.pubkey());
+    let life = env.life(1).await;
+    let ix = clear_ix(&env, 1, stranger.pubkey(), life);
     let err = env.send(&[ix], &[&stranger]).await.unwrap_err();
     assert_eq!(custom_err(err), HAS_ONE);
 
-    let ix = clear_ix(&env, 1, o.pubkey());
+    let ix = clear_ix(&env, 1, o.pubkey(), life);
     env.send(&[ix], &[&o]).await.unwrap();
     assert!(entry(&mut env).await.is_none());
     assert!(env.ctx.banks_client.get_balance(o.pubkey()).await.unwrap() > before, "rent back to the owner");
@@ -197,7 +200,8 @@ async fn a_delegate_set_for_an_earlier_position_at_the_same_address_is_refused()
     let account = env.account_key(1);
     let key = entry_key(&account);
     let (_, bump) = Pubkey::find_program_address(&[b"zkrefresher", account.as_ref()], &zk::ID);
-    let stale = ZkRefresher { account, owner: env.owner.pubkey(), refresher: keeper.pubkey(), commitment: [7u8; 32], bump };
+    let account_created_slot = env.life(1).await;
+    let stale = ZkRefresher { account, owner: env.owner.pubkey(), refresher: keeper.pubkey(), commitment: [7u8; 32], bump, account_created_slot, _reserved: [0; 32] };
     let mut data = Vec::new();
     stale.try_serialize(&mut data).unwrap();
     env.ctx.set_account(&key, &AccountSharedData::from(Account { lamports: 10_000_000_000, data, owner: zk::ID, ..Account::default() }));
@@ -240,7 +244,8 @@ async fn reopened_account_does_not_match_an_old_delegate() {
     let o = env.owner.insecure_clone();
     env.make_outdated(1).await;
     env.refund_outdated(1, &o).await.unwrap();
-    let ix = env.close_account_ix(1, o.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, o.pubkey(), life);
     env.send(&[ix], &[&o]).await.unwrap();
     env.warp(1).await;
     env.set_mark(TEST_MARK_Q64).await;
@@ -255,4 +260,16 @@ async fn reopened_account_does_not_match_an_old_delegate() {
     let err = refresh_as(&mut env, &keeper).await.unwrap_err();
     assert_eq!(custom_err(err), code(ZkError::RefresherStale));
     assert_eq!(env.account(1).await.seq, 1);
+}
+
+/// The same opening in an account created at a later slot: the delegate set for the earlier one cannot refresh it.
+#[tokio::test]
+async fn a_delegate_applies_to_the_account_it_was_set_for_even_with_the_same_commitment() {
+    let mut env = setup().await;
+    ready_to_refresh(&mut env).await;
+    let keeper = Keypair::new();
+    set(&mut env, keeper.pubkey()).await.unwrap();
+    env.force_account(1, |a| a.created_slot += 1).await;
+    let err = refresh_as(&mut env, &keeper).await.unwrap_err();
+    assert_eq!(custom_err(err), code(ZkError::RefresherStale));
 }

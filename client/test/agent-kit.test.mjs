@@ -32,6 +32,7 @@ const keys = await deriveKeys(new Uint8Array(64).fill(3));
 const proof = { a: new Uint8Array(64), b: new Uint8Array(128), c: new Uint8Array(64), publicSignals: [] };
 const guard = { maxCollateralPerOpen: 200_000_000n, maxOpensPerDay: 2, maxOpenCollateral: 300_000_000n };
 
+const slotNamed = (ix) => { const d = program.coder.instruction.decode(ix.data).data; return String(d.account_created_slot ?? d.accountCreatedSlot); };
 function fakeChain(accounts = new Map()) {
   const sent = [];
   return {
@@ -99,7 +100,7 @@ async function ourAccount(status = { open: {} }) {
   const op = await newOpening(keys, pk, { side: 0, N, tierIndex: 0, widthBps: 1500 });
   const be = Buffer.from(op.commitment.toString(16).padStart(64, "0"), "hex");
   return [pk.toBase58(), {
-    market, owner, accountId: 7n, commitment: [...be], memo: op.memo, status,
+    market, owner, accountId: 7n, createdSlot: 321n, commitment: [...be], memo: op.memo, status,
     collateral: 99_000_000n, lo: 85n * Q, hi: 115n * Q, rangeExpiry: 90_000, entryQ64: 100n * Q, fundingSnapshot: 0n, closeIndex: 0n, closeMarkQ64: 110n * Q,
     seq: 1n, paramsVersion: 1, maintBps: 1000, rangeLifetimeSecs: 86_400n, refreshSlackSecs: 0n, maxPayoutMult: 10,
   }];
@@ -118,6 +119,7 @@ test("close asks first and refuses a position of another key; settle waits for t
   const c = fakeChain(new Map([[k, a]]));
   await assert.rejects(kit(c).settle(k), /not ready to settle/);
   const r = await kit(c, { confirm: async () => true }).close(k);
+  assert.equal(slotNamed(c.sent[0].at(-1)), "321", "the close names the account read");
   assert.equal(r.signature, "sig1");
   const other = new Map([[k, { ...a, owner: Keypair.generate().publicKey }]]);
   await assert.rejects(kit(fakeChain(other)).close(k), /another key/);
@@ -384,7 +386,7 @@ test("a clock that jumps forward and back does not erase what was spent", () => 
 });
 
 test("the daily SOL limit covers opens with their rent, and refreshes, and keeps enough back to close", async () => {
-  const rent = 4_029_840n;
+  const rent = 4_809_360n;
   const two = fakeChain();
   const k = kit(two, { guard: { ...roomy, maxLamportsPerDay: rent + 5_000n + 1_000_000n } });
   await k.open(q);
@@ -403,7 +405,7 @@ test("the daily SOL limit covers opens with their rent, and refreshes, and keeps
 
 test("an open that is proven never to have landed gives its SOL back", async () => {
   const c = timingOut();
-  const k = kit(c, { guard: { ...roomy, maxLamportsPerDay: 4_034_840n + 1_000_000n } });
+  const k = kit(c, { guard: { ...roomy, maxLamportsPerDay: 4_814_360n + 1_000_000n } });
   await assert.rejects(k.open(q), /timed out/);
   c.expired = async () => true;
   await assert.rejects(k.open(q), /timed out/);
@@ -416,6 +418,7 @@ test("reclaim closes a settled account of this key and nothing else", async () =
   await kit(c).reclaim(key);
   assert.equal(c.sent.length, 1);
   assert.equal(c.sent[0][0].programId.equals(programId), true);
+  assert.equal(slotNamed(c.sent[0][0]), "321");
   const [k2, open] = await ourAccount();
   await assert.rejects(kit(fakeChain(new Map([[k2, open]]))).reclaim(k2), /not settled/);
   const [k3, theirs] = await ourAccount({ done: {} });
@@ -825,9 +828,8 @@ test("the question names the price, and a price that moved past the market's ban
   }
 });
 
-test("the rent of a session-opened account includes its 40-byte opener tail", async () => {
+test("the rent of a position account is the same whoever opens it: 128 bytes of overhead plus the account", async () => {
   const { accountRent } = await import("../dist/agent/kit.js");
-  const program = { account: { zkAccount: { size: 451 } } };
-  assert.equal(accountRent(program), 579n * 6_960n);
-  assert.equal(accountRent(program, { sessionOpened: true }) - accountRent(program), 278_400n);
+  const program = { account: { zkAccount: { size: 563 } } };
+  assert.equal(accountRent(program), 691n * 6_960n);
 });

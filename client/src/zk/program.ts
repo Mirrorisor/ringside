@@ -46,7 +46,7 @@ export const ATA_CREATE_CU = 40_000;
 export const ZK_CU_LIMITS = {
   requestOpen: 227_000,
   refresh: 187_000,
-  refreshDelegated: 189_000,
+  refreshDelegated: 190_000,
   settle: 210_000 + ATA_CREATE_CU,
   settleAndClose: 214_000 + ATA_CREATE_CU,
 } as const;
@@ -169,18 +169,25 @@ export async function refreshIx(program: ZkProgram, p: Acct & { lo: bigint; hi: 
   return [...computeBudgetIxs("refresh", p), ix];
 }
 
+/** `accountCreatedSlot`: the `createdSlot` of the account as the caller read it. The program refuses another, so what is signed applies to that account only. */
+type Named = { accountCreatedSlot: bigint };
+const named = (p: Named) => {
+  if (p.accountCreatedSlot === undefined) throw new Error("the account's creation slot (createdSlot) is needed");
+  return q(p.accountCreatedSlot);
+};
+
 /** Owner only: lets `refresher` move this position's range (and nothing else). */
-export async function setRefresherIx(program: ZkProgram, p: Acct & { refresher: PublicKey }): Promise<TransactionInstruction[]> {
+export async function setRefresherIx(program: ZkProgram, p: Acct & Named & { refresher: PublicKey }): Promise<TransactionInstruction[]> {
   const c = ctx(program, p);
-  return [await program.methods.setRefresher(p.refresher)
+  return [await program.methods.setRefresher(p.refresher, named(p))
     .accountsPartial({ owner: p.owner, account: c.account, refresherEntry: refresherPda(program.programId, c.account!) })
     .instruction()];
 }
 
-/** Owner only: removes the refresh delegate and returns its rent. */
-export async function clearRefresherIx(program: ZkProgram, p: Acct): Promise<TransactionInstruction[]> {
+/** Owner only: removes the refresh delegate and returns its rent. `accountCreatedSlot` is the one the entry recorded (`accountCreatedSlot`). */
+export async function clearRefresherIx(program: ZkProgram, p: Acct & Named): Promise<TransactionInstruction[]> {
   const c = ctx(program, p);
-  return [await program.methods.clearRefresher()
+  return [await program.methods.clearRefresher(named(p))
     .accountsPartial({ owner: p.owner, refresherEntry: refresherPda(program.programId, c.account!) })
     .instruction()];
 }
@@ -194,9 +201,9 @@ export async function refreshDelegatedIx(program: ZkProgram, p: Acct & { refresh
   return [...computeBudgetIxs("refreshDelegated", p), ix];
 }
 
-export async function requestCloseIx(program: ZkProgram, p: Acct): Promise<TransactionInstruction[]> {
+export async function requestCloseIx(program: ZkProgram, p: Acct & Named): Promise<TransactionInstruction[]> {
   const c = ctx(program, p);
-  return [await program.methods.requestClose()
+  return [await program.methods.requestClose(named(p))
     .accountsPartial({ owner: p.owner, market: c.market, account: c.account })
     .remainingAccounts(rest(p.remaining)).instruction()];
 }
@@ -220,7 +227,7 @@ export async function settleIx(program: ZkProgram, p: SettleArgs): Promise<Trans
 }
 
 /** settle, then close_account, in one transaction: the rent comes back with no second signature. All or nothing. */
-export async function settleAndCloseIx(program: ZkProgram, p: SettleArgs): Promise<TransactionInstruction[]> {
+export async function settleAndCloseIx(program: ZkProgram, p: SettleArgs & Named): Promise<TransactionInstruction[]> {
   return [...computeBudgetIxs("settleAndClose", p), await settleOnly(program, p), ...(await closeAccountIx(program, p))];
 }
 
@@ -252,9 +259,9 @@ export async function sweepIx(program: ZkProgram, p: Acct): Promise<TransactionI
   return [await program.methods.sweepUnclaimed().accountsPartial({ market: c.market, account: c.account }).instruction()];
 }
 
-export async function closeAccountIx(program: ZkProgram, p: Acct): Promise<TransactionInstruction[]> {
+export async function closeAccountIx(program: ZkProgram, p: Acct & Named): Promise<TransactionInstruction[]> {
   const c = ctx(program, p);
-  return [await program.methods.closeAccount().accountsPartial({ owner: p.owner, account: c.account }).instruction()];
+  return [await program.methods.closeAccount(named(p)).accountsPartial({ owner: p.owner, account: c.account }).instruction()];
 }
 
 export async function crankFundingIx(program: ZkProgram, p: Base): Promise<TransactionInstruction[]> {
@@ -320,8 +327,8 @@ export const KEYRING_ACCOUNT_SALT_LEN = 32;
 export const KEYRING_ACCOUNT_SECRETS_LEN = 106;
 export const KEYRING_ACCOUNT_ENVELOPE_LEN = 105;
 export const KEYRING_ACCOUNT_MAX_ENVELOPES = 6;
-/** Discriminator + owner + version + salt + secrets + vec length + six envelopes + bump. */
-export const KEYRING_ACCOUNT_SPACE = 8 + 32 + 8 + 32 + 106 + 4 + 6 * 105 + 1;
+/** Discriminator + owner + version + salt + secrets + vec length + six envelopes + bump + 64 reserved bytes. */
+export const KEYRING_ACCOUNT_SPACE = 8 + 32 + 8 + 32 + 106 + 4 + 6 * 105 + 1 + 64;
 
 /** A keyring account as stored. `envelopes` and `secrets` go straight into keyring.ts's `unlock()`. */
 export interface KeyringAccount {

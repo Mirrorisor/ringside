@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import {
   initialState, reduce, randomAccountId, sameSignature, openPreview, positionView, rangeBar, graceSecondsLeft, lateClaim, SLOT_SECS,
   selfFillDue, selfFillTargets, selfFillOffer, selfFillTooOld, PYTH_HISTORY_MAX_SECS, isLateOpen, claimRows, SELF_FILL_AFTER_SLOTS, STUCK_OPEN_SLOTS, SELF_FILL_FINAL_ERRORS,
+  programLayout, openRefusal,
 } from "../dist/zk/page/state.js";
 import { COPY, REQUIRED_STATEMENTS, statusLabel, graceText, shortAddr, fmtUsdc } from "../dist/zk/page/copy.js";
 
@@ -1019,6 +1020,25 @@ test("the fill offer on a Pyth market; none for a request in the stuck range, or
   assert.deepEqual(SELF_FILL_FINAL_ERRORS, ["MarkHistoryWrapped", "NotFillTarget", "WrongStatus"]);
 });
 
+test("a final answer to 'Fill it now' applies to that use of the account address only", () => {
+  const at = (s, createdSlot) => reduce(s, { type: "scanned", entries: [{ chain: chain({ status: "pendingOpen", requestSlot: 1_000n, createdSlot }), memo: memo() }] });
+  const s = reduce(at(pendingAt(1_032), 1_000n), { type: "self-fill-final", account: "AcctA" });
+  assert.deepEqual(selfFillTargets(s), []);
+  assert.deepEqual(selfFillTargets(at(s, 1_000n)), []);
+  assert.equal(selfFillTargets(at(s, 1_001n)).length, 1, "created in another slot: another account");
+});
+
+test("what the page remembers per account is kept per creation slot", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.match(main, /createdSlot: big\(a\.createdSlot\)/, "the scan reads it");
+  assert.match(main, /openings\.set\(ck, /);
+  assert.match(main, /const ck = `\$\{tag\}[^`]*\$\{life\}`;/);
+  assert.match(main, /refundChecks\.get\(chain\.account, refundProbe\(marketId, publicKey\), chain\.createdSlot\)/);
+  assert.match(main, /lateOpenFromHistory\(chainSetup\(\)\.connection, publicKey, chain\.createdSlot\)/);
+  assert.match(main, /tried\.set\(lifeKey\(pos\.chain\), /);
+  assert.match(main, /tried\.get\(lifeKey\(p\.chain\)\)/);
+});
+
 test("the page never fills on its own: only the button does, after a simulation, while busy", () => {
   const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
   const poll = main.slice(main.indexOf("async function poll"), main.indexOf("\n}\n", main.indexOf("async function poll")));
@@ -1075,6 +1095,34 @@ test("HM-L-4: a close older than the proxy can serve gets a plain reason instead
   assert.equal(selfFillTooOld(off, off.positions[0]), false, "nothing new without the setting");
   const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
   assert.match(view, /selfFillTooOld\(s, p\)[\s\S]{0,120}PYTH_TOO_OLD_NOTE/);
+});
+
+test("under a page and program mismatch a Pyth fill is offered only where it is a way out", () => {
+  const mismatch = (s) => reduce(s, { type: "program-mismatch" });
+  const open = (slot, priceKind) => mismatch({ ...plainPendingAt(slot, { priceKind }), pythFills: true });
+  const end = 1_000 + 2 + 100; // request, fill delay, open window
+  assert.deepEqual(selfFillTargets(open(1_032, "pyth")), [], "inside the window the fill would open a position");
+  assert.deepEqual(selfFillTargets(open(end, "pyth")), [], "the last slot that opens");
+  assert.equal(selfFillTargets(open(end + 1, "pyth")).length, 1, "past it: a refund, or an open that is closing at once");
+  const closing = mismatch({ ...ready([{ chain: chain({ status: "pendingClose", requestSlot: 1_000n }), memo: memo() }]), pythFills: true, slot: 1_032n, views: { 0: { ...market, fillDelaySlots: 2, openWindowSlots: 150, priceKind: "pyth" } } });
+  assert.equal(selfFillTargets(closing).length, 1, "a pending close leads to its settle");
+  assert.equal(selfFillTargets(open(1_032, "authority")).length, 1, "the Authority fill is as main has it");
+});
+
+test("a disconnect keeps the build's fill setting and the mismatch", () => {
+  const s = reduce(reduce(initialState({ ok: true, pythFills: true }), { type: "program-mismatch" }), { type: "disconnect" });
+  assert.deepEqual([s.pythFills, s.programMismatch], [true, true]);
+});
+
+test("no fill starts for an account created in another slot than the one listed, and leftovers do not wait for the reads", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const fn = (head) => main.slice(main.indexOf(head), main.indexOf("\n}\n", main.indexOf(head)));
+  const fill = fn("async function doSelfFill(");
+  const check = fill.indexOf("big(a.createdSlot) !== pos.chain.createdSlot) throw new Error(COPY.selfFillChanged)");
+  assert.ok(check > fill.indexOf(".zkAccount.fetch(") && check < fill.indexOf("doPythSelfFill(") && check < fill.indexOf("fillOpenIx("), "checked on the account just read, before either fill");
+  assert.match(fill, /m\.source\.kind === "pyth" && !selfFillOffer\(state, pos\)\) return;/);
+  const poll = fn("async function poll(");
+  assert.ok(poll.indexOf("readLeftovers()") > 0 && poll.indexOf("readLeftovers()") < poll.indexOf("try {"));
 });
 
 test("a late open is labelled from its own close request", () => {
@@ -1183,4 +1231,74 @@ test("zk-page: refresh, settle, reveal and prove-thesis take the opening from th
   assert.match(src, /const keysOf = [^\n]*keySets\[keyFor\.get\([^\n]*\?\.keys \?\? signedIn\(\);/);
   assert.match(src, /const signedIn = \(\): KeyMaterial => \{ if \(!keys\) throw new Error\("Sign in again/);
   assert.match(src.slice(a, src.indexOf("\n}\n", a)), /zkAccount\.fetch\(pk\)[\s\S]*positionOpening\(keysOf\(pk\), pk, Uint8Array\.from\(a\.memo\)\)/);
+});
+
+test("only a market extension that exists with another size is a mismatch; one that is not there is unconfirmed", () => {
+  assert.equal(programLayout(new Uint8Array(1744), 1744), "ok");
+  for (const data of [new Uint8Array(1680), new Uint8Array(1745)]) assert.equal(programLayout(data, 1744), "mismatch", String(data.length));
+  // No account, or one that only holds lamports: nothing to judge.
+  for (const data of [null, new Uint8Array(0)]) assert.equal(programLayout(data, 1744), "missing");
+});
+
+const openPosition = (account) => ({ chain: { account, accountId: "7", status: "open", createdSlot: "3" }, memo: null, marketId: 0 });
+
+test("an unconfirmed market refuses opens on that market only, until it is read", () => {
+  let s = reduce(ready([openPosition("A")]), { type: "layout", marketId: 0, ok: false });
+  s = { ...s, markets: [{ id: 0, coin: "A", address: "a" }, { id: 1, coin: "B", address: "b" }] };
+  assert.equal(openRefusal(s), COPY.openUnconfirmed);
+  assert.deepEqual([s.step, s.closable.length], ["ready", 1]);
+  assert.equal(openRefusal(reduce(s, { type: "select-market", id: 1 })), null);
+  assert.equal(openRefusal(reduce(s, { type: "layout", marketId: 0, ok: true })), null);
+});
+
+test("a page and program that do not match refuse opens and keep every way out", () => {
+  const before = reduce(ready([openPosition("A")]), { type: "scanned", entries: [openPosition("A")] });
+  let s = reduce(before, { type: "program-mismatch" });
+  assert.equal(openRefusal(s), COPY.programMismatch);
+  assert.deepEqual([s.step, s.closable, s.reclaimable, s.positions], [before.step, before.closable, before.reclaimable, before.positions]);
+  assert.equal(reduce(s, { type: "scanned", entries: [] }).closable.length, 0, "scans still land");
+  assert.equal(reduce(s, { type: "ask-confirm", kind: "close", account: "A" }).confirm?.account, "A");
+  // It stays for the life of the page.
+  s = reduce(reduce(s, { type: "disconnect" }), { type: "layout", marketId: 0, ok: true });
+  assert.equal(openRefusal(s), COPY.programMismatch);
+  assert.match(COPY.programMismatch, /do not match/);
+});
+
+test("the layout check comes before every decode and keyring write, and never takes an exit away", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const between = (a, b) => main.slice(main.indexOf(a), main.indexOf(b, main.indexOf(a)));
+  const fn = (head) => between(head, "\n}\n");
+  const first = (body, a, b) => assert.ok(body.indexOf(a) >= 0 && body.indexOf(a) < body.indexOf(b), `${a} comes before ${b}`);
+  assert.match(main, /size\("zkMarketExt"\)/, "the size comes from the IDL");
+  first(fn("async function poll("), "programConfirmed(", "readMarkets(");
+  first(fn("async function loadPositions("), "programConfirmed(", "readMarkets(");
+  assert.match(fn("async function loadPositions("), /readMarkets\(\)\.catch\([\s\S]*await scan\(\)/, "a market that can't be read does not stop the scan");
+  assert.match(fn("async function poll("), /readMarkets\(\)\.catch\([\s\S]*await scan\(\)/);
+  assert.match(between("async function doOpen(", "const used = signedIn()"), /await programConfirmed\(marketId\)/);
+  first(fn("async function signIn("), "programConfirmed(", "signMessage(");
+  first(fn("async function checkKeyring("), "programConfirmed(", "readKeyring(");
+  first(fn("async function unlockWith("), "programConfirmed(", "open(keyringData)");
+  first(fn("async function setupBegin("), "layoutRefused(", "startSetup(");
+  first(fn("async function setupSave("), "layoutRefused(", "initKeyringIx(");
+  first(fn("async function freshKeyring("), "layoutRefused(", "readKeyring(");
+  for (const head of ["async function signIn(", "async function useUnlocked(", "async function setupDone("]) assert.match(fn(head), /await loadPositions\(\)/, head);
+  for (const exit of ["async function doClose(", "async function doSettle(", "async function doReclaim("]) assert.doesNotMatch(fn(exit), /programConfirmed|layoutRefused|programMismatch/, exit);
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  assert.match(view, /s\.programMismatch\) out\.push\([^\n]*COPY\.programMismatch/);
+  assert.match(view, /openRefusal\(s\)/);
+  assert.doesNotMatch(view, /programMismatch \? \[\]/, "no card is hidden for it");
+});
+
+test("a failed scan is shown, whatever the page was doing, until a scan succeeds", () => {
+  let s = reduce(ready([]), { type: "scan-failed", message: "node is behind" });
+  assert.deepEqual([s.step, s.scanError], ["ready", "node is behind"]);
+  s = reduce(s, { type: "busy", label: "x" });
+  s = reduce(s, { type: "idle" });
+  assert.equal(s.scanError, "node is behind");
+  s = reduce(s, { type: "scanned", entries: [] });
+  assert.equal(s.scanError, null);
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.match(main.slice(main.indexOf("async function poll("), main.indexOf("// ---- actions")), /catch \(e\) \{ dispatch\(\{ type: "scan-failed", message: readError\(e\) \}\); \}/);
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  assert.match(view, /s\.scanError\) out\.push/);
 });

@@ -8,6 +8,9 @@ import type { RefundCheck } from "./outdated.js";
 export type Status = "pendingOpen" | "open" | "pendingClose" | "closed" | "forfeited" | "done";
 export const SLOT_SECS = 0.4;
 
+/** The key for anything the page remembers about one account: its address and the slot it was created in. */
+export const lifeKey = (c: { account: string; createdSlot?: bigint }): string => `${c.account}:${c.createdSlot ?? ""}`;
+
 /** The on-chain ZkAccount fields the page uses (bigint for u64/u128, number for unix seconds). */
 export interface ChainAccount {
   account: string;
@@ -33,6 +36,8 @@ export interface ChainAccount {
   settleWindowSecs: number;
   /** The request's slot (open or close request; a late open sets it to the fill's slot). */
   requestSlot?: bigint;
+  /** The slot the account was created in: an address used again after a close is another account. */
+  createdSlot?: bigint;
   /** The range lifetime the position opened under (0 before its fill). */
   rangeLifetimeSecs?: number;
   /** Refresh proofs accepted so far plus one (1 from the open; a late open is never refreshed). */
@@ -148,9 +153,9 @@ export interface State {
   /** Accounts of this wallet that this sign-in can't open (an earlier sign-in's, or another's). */
   notYours: string[];
   /** Those of `notYours` that are Done: closing one needs only the owner wallet's signature. */
-  reclaimable: { account: string; marketId: number }[];
+  reclaimable: { account: string; marketId: number; createdSlot?: bigint }[];
   /** Those of `notYours` that are open: a close request needs only the owner wallet's signature. */
-  closable: { account: string; marketId: number }[];
+  closable: { account: string; marketId: number; createdSlot?: bigint }[];
   /** The open confirmation (close, late claim), or null. Nothing is sent until its confirm button is pressed. */
   confirm: Confirm | null;
   /** The market picker's entries and the selected id. Positions of every market stay in `positions`. */
@@ -164,6 +169,12 @@ export interface State {
   form: Form;
   busy: string | null;
   error: string | null;
+  /** Why the last scan of the wallet's accounts failed; null once one succeeds. */
+  scanError?: string | null;
+  /** The program's accounts are not the layout of this page's IDL: nothing is opened or set up until the page is reloaded. */
+  programMismatch?: boolean;
+  /** Markets whose extension could not be read: nothing is opened on them until it is. */
+  unconfirmed?: number[];
   /** ZKP-04: refunds waiting in this wallet's claim account, by market id (only markets read so far; 0 or absent = none). */
   claims?: Record<number, bigint>;
   /** Pyth self-fills of this wallet whose temporary accounts are still open (pythleftovers.ts). */
@@ -180,6 +191,9 @@ export type Event =
   | { type: "signing" }
   | { type: "keys-ready" }
   | { type: "unstable-wallet" }
+  | { type: "program-mismatch" }
+  | { type: "layout"; marketId: number; ok: boolean }
+  | { type: "scan-failed"; message: string }
   | { type: "ask-confirm"; kind: ConfirmKind; account: string }
   | { type: "cancel-confirm" }
   | { type: "scanned"; entries: ScanEntry[]; sessionsUnread?: boolean }
@@ -260,6 +274,14 @@ export function marketIdsToRead(s: Pick<State, "markets" | "marketId">): number[
 /** Whether the page offers to open on the selected market. With a social service, only on a market it lists; a build without one offers its own market. */
 export const openOffered = (s: Pick<State, "markets" | "marketId">, social: boolean): boolean => !social || marketListed(s, s.marketId);
 
+/** An account read from the program against the size the page's IDL gives it (`size`, discriminator included). */
+export const programLayout = (data: Uint8Array | null, size: number): "ok" | "mismatch" | "missing" =>
+  !data?.length ? "missing" : data.length === size ? "ok" : "mismatch";
+
+/** Why nothing can be opened on the picked market just now, or null. */
+export const openRefusal = (s: Pick<State, "marketId" | "programMismatch" | "unconfirmed">): string | null =>
+  s.programMismatch ? COPY.programMismatch : s.unconfirmed?.includes(s.marketId) ? COPY.openUnconfirmed : null;
+
 /** True when the service lists this market (it is in the page's list and was not only discovered on chain): only then may a position there be made public. */
 export const marketListed = (s: Pick<State, "markets">, marketId: number): boolean => s.markets.some((m) => m.id === marketId && !m.discovered);
 
@@ -285,14 +307,22 @@ function absorb(s: State, entries: ScanEntry[]): State {
     }
     if (!e.memo) {
       notYours.add(e.chain.account);
-      if (e.chain.status === "done") reclaimable.set(e.chain.account, { account: e.chain.account, marketId: e.marketId ?? s.marketId });
-      if (e.chain.status === "open") closable.set(e.chain.account, { account: e.chain.account, marketId: e.marketId ?? s.marketId });
+      if (e.chain.status === "done") reclaimable.set(e.chain.account, listedEntry(e, s.marketId));
+      if (e.chain.status === "open") closable.set(e.chain.account, listedEntry(e, s.marketId));
       continue;
     }
     byId.set(e.chain.account, e);
   }
   const listed = (preUpgrade: boolean) => [...byId.values()].filter((e) => !!e.preUpgrade === preUpgrade).map((e) => toPosition(e, s.marketId)).sort(byPosition);
   return { ...s, positions: listed(false), preUpgrade: listed(true), outdated: [...outdated.values()].sort(byPosition), notYours: [...notYours], reclaimable: [...reclaimable.values()], closable: [...closable.values()] };
+}
+/** A position listed by what the chain says alone. */
+const listedEntry = (e: ScanEntry, selected: number): State["closable"][number] =>
+  ({ account: e.chain.account, marketId: e.marketId ?? selected, ...(e.chain.createdSlot === undefined ? {} : { createdSlot: e.chain.createdSlot }) });
+/** The creation slot of the account as the page listed it: what a close or a reclaim of it names. */
+export function listedLife(s: State, account: string): bigint | undefined {
+  const position = [...s.positions, ...s.preUpgrade, ...s.outdated].find((p) => p.account === account);
+  return position ? position.chain.createdSlot : [...s.closable, ...s.reclaimable].find((p) => p.account === account)?.createdSlot;
 }
 const toOutdated = (e: ScanEntry, selected: number): Outdated => ({ marketId: e.marketId ?? selected, account: e.chain.account, accountId: e.chain.accountId, chain: e.chain, check: e.refundCheck ?? "unknown" });
 const byPosition = (a: Pick<Position, "marketId" | "accountId">, b: Pick<Position, "marketId" | "accountId">) => a.marketId - b.marketId || (a.accountId < b.accountId ? -1 : a.accountId > b.accountId ? 1 : 0);
@@ -309,19 +339,25 @@ export function reduce(s: State, e: Event): State {
     case "connecting": return { ...s, step: "connecting", error: null };
     case "connected": return { ...s, step: "needs-signin", address: e.address, error: null };
     case "signing": return { ...s, step: "signing", error: null };
+    case "program-mismatch": return { ...s, programMismatch: true };
+    case "layout": {
+      const rest = (s.unconfirmed ?? []).filter((id) => id !== e.marketId);
+      return { ...s, unconfirmed: e.ok ? rest : [...rest, e.marketId] };
+    }
     case "unstable-wallet": return { ...s, step: "unstable-wallet", error: COPY.unstableWallet, busy: null, positions: [], preUpgrade: [], outdated: [], notYours: [], reclaimable: [], closable: [], confirm: null };
     case "ask-confirm": return s.busy ? s : { ...s, confirm: { kind: e.kind, account: e.account }, error: null };
     case "cancel-confirm": return { ...s, confirm: null };
     case "keys-ready": return { ...s, step: "scanning", error: null };
-    case "scanned": return { ...absorb(s, e.entries), step: "ready", sessionsUnread: !!e.sessionsUnread };
+    case "scan-failed": return { ...s, scanError: e.message };
+    case "scanned": return { ...absorb(s, e.entries), scanError: null, step: "ready", sessionsUnread: !!e.sessionsUnread };
     case "account-updated": {
       const id = e.entry.chain.account;
       const without = (list: Position[]) => list.filter((p) => p.account !== id);
       const next = { ...s, positions: without(s.positions), preUpgrade: without(s.preUpgrade), outdated: s.outdated.filter((p) => p.account !== id), reclaimable: s.reclaimable.filter((r) => r.account !== id), closable: s.closable.filter((r) => r.account !== id) };
       if (e.entry.outdated) return { ...next, outdated: [...next.outdated, toOutdated(e.entry, s.marketId)].sort(byPosition) };
       if (!e.entry.memo) {
-        const done = e.entry.chain.status === "done" ? [{ account: id, marketId: e.entry.marketId ?? s.marketId }] : [];
-        const open = e.entry.chain.status === "open" ? [{ account: id, marketId: e.entry.marketId ?? s.marketId }] : [];
+        const done = e.entry.chain.status === "done" ? [listedEntry(e.entry, s.marketId)] : [];
+        const open = e.entry.chain.status === "open" ? [listedEntry(e.entry, s.marketId)] : [];
         return { ...next, notYours: [...new Set([...s.notYours, id])], reclaimable: [...next.reclaimable, ...done], closable: [...next.closable, ...open] };
       }
       const key = e.entry.preUpgrade ? "preUpgrade" : "positions";
@@ -359,8 +395,11 @@ export function reduce(s: State, e: Event): State {
     case "error": return { ...s, busy: null, error: e.message };
     case "claims": return { ...s, claims: e.claims };
     case "pyth-leftovers": return { ...s, pythLeftovers: e.count };
-    case "self-fill-final": return { ...s, selfFillFinal: [...new Set([...(s.selfFillFinal ?? []), e.account])] };
-    case "disconnect": return { ...initialState({ ok: true, markets: s.markets, pythFills: s.pythFills }), marketId: s.marketId, views: s.views, form: s.form, market: s.market, slot: s.slot, now: s.now };
+    case "self-fill-final": {
+      const p = s.positions.find((x) => x.account === e.account);
+      return p ? { ...s, selfFillFinal: [...new Set([...(s.selfFillFinal ?? []), lifeKey(p.chain)])] } : s;
+    }
+    case "disconnect": return { ...initialState({ ok: true, markets: s.markets, pythFills: s.pythFills }), marketId: s.marketId, views: s.views, form: s.form, market: s.market, slot: s.slot, now: s.now, programMismatch: s.programMismatch };
   }
 }
 
@@ -576,11 +615,19 @@ export function selfFillOffer(s: State, p: { account: string; marketId: number; 
   const view = s.views[p.marketId] ?? (p.marketId === s.marketId ? s.market : null);
   const pyth = s.pythFills === true && view?.priceKind === "pyth";
   if (!view || (view.priceKind !== "authority" && !pyth) || !selfFillDue(p.chain, view, s.slot)) return false;
-  if ((s.selfFillFinal ?? []).includes(p.account)) return false;
+  if ((s.selfFillFinal ?? []).includes(lifeKey(p.chain))) return false;
+  // Under a mismatch nothing is opened, so a Pyth fill is offered only as a way out: of a pending close, or of an open past its window (it is
+  // refunded, or closes at once). The Authority fill is offered as before.
+  if (s.programMismatch && pyth && p.chain.status === "pendingOpen" && !pastOpenWindow(s, p.chain, view)) return false;
   if (p.chain.status === "pendingClose") return pyth && !selfFillTooOld(s, p);
   if (view.openWindowSlots === undefined || p.chain.requestSlot === undefined) return false;
   const end = p.chain.requestSlot + BigInt(view.fillDelaySlots ?? 0) + BigInt(view.openWindowSlots);
   return s.slot <= end + STUCK_OPEN_SLOTS;
+}
+
+/** Whether a fill sent now would be after the last slot that opens at the requested price. */
+function pastOpenWindow(s: State, c: ChainAccount, view: Pick<MarketView, "fillDelaySlots" | "openWindowSlots">): boolean {
+  return c.requestSlot !== undefined && view.openWindowSlots !== undefined && s.slot > c.requestSlot + BigInt(view.fillDelaySlots ?? 0) + BigInt(view.openWindowSlots);
 }
 
 /** The owner's pending requests the page offers to fill now. */

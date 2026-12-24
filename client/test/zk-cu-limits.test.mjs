@@ -68,7 +68,7 @@ test("every proof builder passes the price kind and priority fee through", async
     refresh: await refreshIx(program, { ...base, ...o, ...range }),
     refreshDelegated: await refreshDelegatedIx(program, { ...base, ...o, ...range, refresher: key() }),
     settle: await settleIx(program, { ...base, ...o, dest: key(), p: 1n }),
-    settleAndClose: await settleAndCloseIx(program, { ...base, ...o, dest: key(), p: 1n }),
+    settleAndClose: await settleAndCloseIx(program, { ...base, ...o, dest: key(), p: 1n, accountCreatedSlot: 3n }),
   };
   for (const [k, ixs] of Object.entries(built)) {
     assert.equal(limitOf(ixs[0]), ZK_CU_LIMITS[k], k);

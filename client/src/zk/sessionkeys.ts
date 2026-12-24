@@ -2,7 +2,7 @@
  * Keys for trading sessions. A session is given its own key set, derived from the owner's master secret, the session's
  * address and the slot the session was created in, and nothing else of the owner's: it opens and reads the positions opened with it and no others. The owner
  * derives the same keys again at any time, also after the session is revoked, because every account a session opened
- * stores the session's address and `created_slot` after its fields.
+ * stores the session's address and `created_slot` in its fields.
  *
  *   sessionMaster = HKDF-SHA256(ikm = masterSecret (32 bytes), salt = "ringside-zk-session v1", info = session address || created_slot (8 bytes, little endian), 32)
  *   masterSecret  = HKDF(sessionMaster, same salt, "master", 64) mod p
@@ -13,6 +13,9 @@
  * key, and once `create_session` has landed `sessionGrantKeys` reads `created_slot` and derives the keys. The session
  * client opens with `newOpening` under those keys and names that same `created_slot` in the open, so that the owner can
  * recover what it opened.
+ *
+ * `sessionGrantKeys` also takes the session key it was granted for, and refuses a session that is not that key's, or that
+ * is expired or disabled.
  *
  * "confirmed" is enough for that read: the program refuses an open whose `created_slot` is not the session's, and stores
  * the one it checked in the account. If the slot read is rolled back, keys derived from it cannot open anything.
@@ -29,10 +32,12 @@ import { OPEN_GATE_COPY, type OpenGate } from "./page/opengate.js";
 export const SESSION_KEYS_LABEL = "ringside-zk-session v1";
 const LABEL = new TextEncoder().encode(SESSION_KEYS_LABEL);
 
-/** Account layout: the opener tail of a session-opened `ZkAccount`, and the leading fields of a `ZkSession`. */
-const ACCOUNT_LEN = 451, SESSION_ACCOUNT_LEN = ACCOUNT_LEN + 40, ACCOUNT_OWNER_AT = 40;
-const SESSION = { version: 1, versionAt: 8, ownerAt: 11, createdSlotAt: 107, expiryAt: 115, maxOpensAt: 124, opensAt: 126 };
-const SESSION_DISCRIMINATOR = sha256(new TextEncoder().encode("account:ZkSession")).slice(0, 8);
+/** Account layout: a `ZkAccount`'s owner, opener and creation slot, and the leading fields of a `ZkSession`. */
+const ACCOUNT = { len: 563, ownerAt: 40, openerAt: 444, openerSlotAt: 476, createdSlotAt: 484 };
+const SESSION = { version: 1, versionAt: 8, ownerAt: 11, sessionKeyAt: 43, createdSlotAt: 107, expiryAt: 115, maxOpensAt: 124, opensAt: 126, minLen: 128 };
+const discriminator = (name: string) => sha256(new TextEncoder().encode(`account:${name}`)).slice(0, 8);
+const ACCOUNT_DISCRIMINATOR = discriminator("ZkAccount");
+const SESSION_DISCRIMINATOR = discriminator("ZkSession");
 
 export const SESSION_LIVE_COPY = "A trading session is still live for this wallet. Disable or revoke it first. Nothing was changed.";
 
@@ -76,17 +81,24 @@ export function newSessionGrant(o: { programId: PublicKey; owner: PublicKey; gat
 
 /**
  * Step two, after `create_session`: the grant's key set, and the `created_slot` it was derived from. The session's holder
- * gets both, and names that slot in every instruction.
+ * gets both, and names that slot in every instruction. `session` must be the address of (`owner`, `sessionKey`), its
+ * account must name `sessionKey`, and it must not be expired or disabled at the current slot.
  */
-export async function sessionGrantKeys(o: { connection: Connection; programId: PublicKey; owner: PublicKey; masterSecret: bigint; session: PublicKey; gate: OpenGate }): Promise<{ keys: ZkKeys; createdSlot: bigint }> {
+export async function sessionGrantKeys(o: { connection: Connection; programId: PublicKey; owner: PublicKey; masterSecret: bigint; session: PublicKey; sessionKey: PublicKey; gate: OpenGate }): Promise<{ keys: ZkKeys; createdSlot: bigint }> {
   if (!o.gate.ok) throw new Error(OPEN_GATE_COPY[o.gate.reason]);
+  const unreadable = () => new Error("No trading session of this wallet that this version can read is at that address.");
+  if (!sessionAddress(o.programId, o.owner, o.sessionKey).equals(o.session)) throw unreadable();
   const info = await o.connection.getAccountInfo(o.session, "confirmed");
   const d = info?.data;
-  if (!info || !d || !info.owner.equals(o.programId) || d.length < SESSION.expiryAt
+  if (!info || !d || !info.owner.equals(o.programId) || d.length < SESSION.minLen
     || !SESSION_DISCRIMINATOR.every((b, i) => d[i] === b) || d[SESSION.versionAt] !== SESSION.version
-    || !new PublicKey(d.subarray(SESSION.ownerAt, SESSION.ownerAt + 32)).equals(o.owner)) {
-    throw new Error("No trading session of this wallet that this version can read is at that address.");
+    || !new PublicKey(d.subarray(SESSION.ownerAt, SESSION.ownerAt + 32)).equals(o.owner)
+    || !new PublicKey(d.subarray(SESSION.sessionKeyAt, SESSION.sessionKeyAt + 32)).equals(o.sessionKey)) {
+    throw unreadable();
   }
+  const slot = await o.connection.getSlot("confirmed").catch(() => undefined);
+  if (slot === undefined || !Number.isSafeInteger(slot)) throw new Error("Could not read the current slot, so the trading session could not be checked. Nothing was done.");
+  if (BigInt(slot) >= readU64(d, SESSION.expiryAt)) throw new Error("That trading session has expired or was disabled.");
   const createdSlot = readU64(d, SESSION.createdSlotAt);
   return { keys: deriveSessionKeys(o.masterSecret, { session: o.session, createdSlot }), createdSlot };
 }
@@ -99,28 +111,46 @@ export function sessionKeySets<T extends { keys: ZkKeys }>(sets: T[], opener: Se
   });
 }
 
+/** An opener, and the creation slot of the account it was read from: an address used again is another account. */
+export interface AccountOpener extends SessionOpener { accountSlot: bigint }
+
 function openerAt(d: Uint8Array, at: number): SessionOpener | null {
   const key = d.slice(at, at + 32);
   return key.some((b) => b !== 0) ? { session: new PublicKey(key), createdSlot: readU64(d, at + 32) } : null;
 }
 
-/** The grant that opened this account, from its raw data, or null. */
-export const readOpener = (data: Uint8Array): SessionOpener | null => (data.length < SESSION_ACCOUNT_LEN ? null : openerAt(data, ACCOUNT_LEN));
+/** The grant that opened this account, from its raw data; null for one the owner opened. */
+export const readOpener = (data: Uint8Array): SessionOpener | null => (data.length < ACCOUNT.len ? null : openerAt(data, ACCOUNT.openerAt));
 
-/** The owner's accounts that a session opened: account address -> the grant. */
-export async function sessionOpeners(connection: Connection, programId: PublicKey, owner: PublicKey): Promise<Map<string, SessionOpener>> {
+/** The same from a decoded `ZkAccount`, so one read gives the account and who opened it. */
+export function openerOf(account: { openerSession: PublicKey; openerCreatedSlot: { toString(): string } }): SessionOpener | null {
+  return account.openerSession.equals(PublicKey.default) ? null : { session: account.openerSession, createdSlot: BigInt(account.openerCreatedSlot.toString()) };
+}
+
+/** The owner's accounts that a session opened: account address -> the grant, with the account's creation slot. */
+export async function sessionOpeners(connection: Connection, programId: PublicKey, owner: PublicKey): Promise<Map<string, AccountOpener>> {
   const found = await connection.getProgramAccounts(programId, {
-    filters: [{ dataSize: SESSION_ACCOUNT_LEN }, { memcmp: { offset: ACCOUNT_OWNER_AT, bytes: owner.toBase58() } }],
-    dataSlice: { offset: ACCOUNT_LEN, length: 40 },
+    filters: [
+      { memcmp: { offset: 0, bytes: utils.bytes.bs58.encode(ACCOUNT_DISCRIMINATOR) } },
+      { memcmp: { offset: ACCOUNT.ownerAt, bytes: owner.toBase58() } },
+    ],
+    dataSlice: { offset: ACCOUNT.openerAt, length: ACCOUNT.createdSlotAt + 8 - ACCOUNT.openerAt },
   });
   return new Map(found.flatMap(({ pubkey, account }) => {
     const opener = openerAt(account.data, 0);
-    return opener ? [[pubkey.toBase58(), opener] as const] : [];
+    const accountSlot = opener && readU64(account.data, ACCOUNT.createdSlotAt - ACCOUNT.openerAt);
+    return opener ? [[pubkey.toBase58(), { ...opener, accountSlot: accountSlot! }] as const] : [];
   }));
 }
 
+/** The opener read for this account, only if it was read from the account created in `createdSlot`. */
+export function openerFor(openers: Map<string, AccountOpener>, account: string, createdSlot: bigint | { toString(): string }): SessionOpener | null {
+  const found = openers.get(account);
+  return found && found.accountSlot === BigInt(createdSlot.toString()) ? { session: found.session, createdSlot: found.createdSlot } : null;
+}
+
 /** `read`, or what was read last when it fails: a lookup of session openers must not take the other positions with it. */
-export async function openersOrLast(read: () => Promise<Map<string, SessionOpener>>, last: Map<string, SessionOpener>): Promise<{ openers: Map<string, SessionOpener>; unread: boolean }> {
+export async function openersOrLast<T extends SessionOpener>(read: () => Promise<Map<string, T>>, last: Map<string, T>): Promise<{ openers: Map<string, T>; unread: boolean }> {
   try { return { openers: await read(), unread: false }; } catch { return { openers: last, unread: true }; }
 }
 
@@ -134,6 +164,7 @@ export async function liveSessions(connection: Connection, programId: PublicKey,
   });
   return found.filter(({ account }) => {
     const d = account.data;
+    if (d.length < SESSION.minLen) return false;
     if (d[SESSION.versionAt] !== SESSION.version) return true;
     const view = new DataView(d.buffer, d.byteOffset, d.byteLength);
     return view.getBigUint64(SESSION.expiryAt, true) > BigInt(slot) && view.getUint16(SESSION.opensAt, true) < view.getUint16(SESSION.maxOpensAt, true);

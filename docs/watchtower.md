@@ -31,7 +31,7 @@ All checked in `programs/ringside_zk_perps/src/lib.rs` and `state.rs` at `09fb43
 - Proofs are Groth16 over BLS12-381, 192 bytes compressed (`-A` 48, `B` 96, `C` 48). The commitment is Poseidon in its own tagged domain,
   and its salt is derived from the memo key, the account and the memo's nonce (`client/src/zk/opening.ts`).
 - Every position stores the proof version and key fingerprint it was opened under. `do_refresh` first requires both to be the program's
-  (`require_current_proof`); a position opened under others can only be refunded (`refund_outdated`). `ZkAccount` is 451 bytes; an account a session key opened is 491 (a 40-byte opener tail follows).
+  (`require_current_proof`); a position opened under others can only be refunded (`refund_outdated`). Every `ZkAccount` is 563 bytes, whoever opened it.
 - `refresh_delegated` takes the refresher, the market, the position and the `ZkRefresher` entry, plus the price account. It takes no
   `ZkMarketExt`. It costs about 164,000 compute units (`docs/zk-bls12381.md`); the client asks for 400,000.
 
@@ -47,7 +47,8 @@ All checked in `programs/ringside_zk_perps/src/lib.rs` and `state.rs` at `09fb43
 - The proof's public inputs are `commitment, C, E, Isnap, Inow, Fmax, lo, hi, maint_bps, account, owner, seq, params_version`. Every one
   except `lo, hi, Inow` is read from chain, and `seq` is incremented after each refresh. Nothing binds the time or the mark, so a proof
   made today lands next week if its range fits the mark then.
-- `refresh_delegated` requires `has_one = refresher` and `entry.commitment == account.commitment`. `clear_refresher` closes the entry and
+- `refresh_delegated` requires `has_one = refresher` and `entry.commitment == account.commitment` and
+  `entry.account_created_slot == account.created_slot`. `clear_refresher` closes the entry and
   returns the rent.
 - `set_params` cannot raise `max_rate_per_hour` while positions are open, but it can lower it. Lowering it changes `Fmax`, so every
   ladder proof stops verifying.
@@ -251,7 +252,7 @@ Checks on upload, in this order, cheapest first, so junk never costs a proof ver
 5. On chain, read before the upload takes a place in the proof queue (4 reads at once, 32 waiting, 2 per client address; a read that
    takes over 10 s is `503 chain`): the account exists, is `Open`, its owner and market match the header, it was opened under the proofs the program accepts
    (otherwise `outdated`, before any proof is checked or any credit spent), and its commitment and `params_version` match.
-6. The `ZkRefresher` entry for the account exists, names this watchtower and holds the same commitment.
+6. The `ZkRefresher` entry for the account exists, names this watchtower and holds the same commitment and creation slot.
 7. `widthBps` is one of the account's `range_widths_bps`.
 8. The row for the account's seq is in the ladder: `firstSeq <= account.seq < firstSeq + depth`. A ladder built before the owner's
    own last refresh is still taken with the rows it has left; one that starts at a seq the account has not reached is refused.
@@ -262,7 +263,8 @@ Checks on upload, in this order, cheapest first, so junk never costs a proof ver
     row). One bad proof refuses the whole ladder.
 
 The store is a directory on the machine's data volume with one file per position, named by its account, holding the encoded ladder as
-signed, and beside it the upload's signed `issued` time (it only moves forward). Writes are atomic (temp file, fsync, rename). It keeps
+signed, and beside it the upload's signed `issued` time (it only moves forward), the slot the upload was taken at and the account's creation slot
+(`created_slot`): a stored ladder applies to the account with that creation slot only. Writes are atomic (temp file, fsync, rename). It keeps
 no IP address, signature or other request metadata. A file that no longer decodes at start-up is renamed aside, not served. A delete
 removes the file at once, and a delete for a position with no ladder answers `204` too, so the API does not say which positions it
 covers. A delete signed before the held ladder's upload time also answers `204` and deletes nothing, so a replayed delete cannot remove a
