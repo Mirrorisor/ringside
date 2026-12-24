@@ -110,8 +110,8 @@ cd client && node scripts/zk-market-admin.mjs block-opens --rpc "$RPC" --program
 Without `--yes` it only prints the change. Run it once for **every** market of the program, listed or not, and write down the tiers it
 prints for each (step 8 puts them back). The check (above) says which markets still take new opens: go on when it says they are all
 blocked.
-It moves no money. While it stands, the deployed page shows the tiers as 281,474,976.710655 USDC (in the open form and the public
-feed), and an open attempt fails with the open-interest message.
+It moves no money. While it stands, the deployed page shows the tiers as 281,474,976.71 USDC, and an open attempt fails with
+"Simulation failed." (seen with the page of `zk-devnet-deploy-v6` on a local validator).
 
 ### 2. Announce a deadline and delist
 
@@ -275,7 +275,7 @@ position of the old one cannot be made public or shared, and the public feed lea
 
    ```bash
    cd /opt/ringside/ringside/deploy
-   docker tag ringside-zk-keeper:local ringside-zk-keeper:old
+   docker image inspect ringside-zk-keeper:old >/dev/null 2>&1 || docker tag ringside-zk-keeper:local ringside-zk-keeper:old
    docker compose --profile zk stop zk-keeper
    docker run -d --name zk-keeper-old --restart unless-stopped --network ringside_default \
      --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 256m --pids-limit 128 \
@@ -292,7 +292,7 @@ position of the old one cannot be made public or shared, and the public feed lea
 
    ```bash
    mkdir -p /opt/ringside/zk-pilot-old
-   cp -a /opt/ringside/zk-pilot/. /opt/ringside/zk-pilot-old/
+   [ -e /opt/ringside/zk-pilot-old/private.html ] || cp -a /opt/ringside/zk-pilot/. /opt/ringside/zk-pilot-old/
    # get the release commit here, then:
    cd /opt/ringside/ringside/deploy && docker compose up -d --build --no-deps caddy
    sha256sum /opt/ringside/zk-pilot/zk/*_final.zkey /opt/ringside/zk-pilot-old/zk/*_final.zkey   # the two sets must be equal now
@@ -304,7 +304,7 @@ position of the old one cannot be made public or shared, and the public feed lea
    **positions opened before the switch are at `https://app.ringsideperps.com/private-old/`** (same wallet, same sign-in). Its open form
    still shows, and every open there is refused.
 4. **[laptop]** create a new program keypair and use its address as the new `$ID`:
-   `solana-keygen new --no-bip39-passphrase -o ~/zk-devnet/new-program.json`, then `ID=$(solana address -k ~/zk-devnet/new-program.json)`.
+   `solana-keygen new --no-bip39-passphrase --silent -o ~/zk-devnet/new-program.json`, then `ID=$(solana address -k ~/zk-devnet/new-program.json)`.
 5. Change the program id in **every** one of these places:
 
    | Where | What |
@@ -319,19 +319,45 @@ position of the old one cannot be made public or shared, and the public feed lea
    `client/src/programids.ts` does not list the ZK program, and the client replaces the address inside the IDL with the one it is
    given. `zk/spec/test-params.json`, `tests/fixtures/zk` and `[programs.localnet]` are for tests only: leave them.
 6. Build and test as in path A step 4 (`test:zk-int` runs at the new `$ID`, before anything is deployed). Then check the build and the
-   keys, and deploy for the first time only on READY (the `&&` stops the deploy otherwise):
+   keys, and deploy for the first time only on READY (the `&&` stops the deploy otherwise).
+
+   The deploy writes the program into a buffer account first. Name that account's key file, so that a deploy that stops halfway
+   can be run again as it is, and so that the CLI does not print a seed phrase for a buffer key of its own:
 
    ```bash
+   [ -f ~/zk-devnet/buffer.json ] || solana-keygen new --no-bip39-passphrase --silent -o ~/zk-devnet/buffer.json
    cd client && node scripts/zk-cutover-check.mjs --rpc "$RPC" --program "$ID" --so ../target/deploy/ringside_zk_perps.so --allow-new && cd .. && \
    solana program deploy target/deploy/ringside_zk_perps.so --program-id ~/zk-devnet/new-program.json \
-     --keypair ~/zk-devnet/deploy-wallet.json --url devnet
+     --buffer ~/zk-devnet/buffer.json --keypair ~/zk-devnet/deploy-wallet.json --url devnet
    ```
 
 7. **[laptop]** set up the markets and LP again (`docs/zk-devnet.md` step 6 and P3.3; the mint can be reused). This also creates each
    market's extension. Keep the same market ids, or update `ZK_MARKET_SOURCES` and `VITE_ZK_MARKET` to match.
 8. Start the new keeper, faucet, social service and page together (path A step 8, without `restore-tiers`), then verify (step 9).
-9. **[droplet]** once every old account is `Done` (`node scripts/zk-cutover-check.mjs --rpc "$RPC" --program <OLD_ID> --skip-local` prints
-   the counts): `docker rm -f zk-keeper-old` and `rm -rf /opt/ringside/zk-pilot-old/*`.
+9. **[laptop]** watch the old program's counts. The new checkout cannot read the old accounts by itself, so pass the old build's IDL
+   (the file of path A step 1):
+
+   ```bash
+   cd client && npm run build && node scripts/zk-cutover-check.mjs --rpc "$RPC" --program <OLD_ID> --skip-local --idl ~/zk-devnet/live-idl.json
+   ```
+
+   **[droplet]** once every old account is `Done`: `docker rm -f zk-keeper-old` and `rm -rf /opt/ringside/zk-pilot-old/*`.
+
+### If a step fails
+
+The old program and its accounts are never written by steps 2 to 8, so going back means running the old services again.
+
+- **Step 1.** Run it again for the markets that did not print `set_params: ... ok`. To give up on the move, `restore-tiers` each market
+  with the tiers step 1 printed (`--idl ~/zk-devnet/live-idl.json`).
+- **Steps 2 and 3** (droplet). Both can be run again: the kept image and the kept page are not overwritten. To go back:
+  `docker rm -f zk-keeper-old`, then `docker tag ringside-zk-keeper:old ringside-zk-keeper:local` and
+  `docker compose --profile zk up -d --no-build zk-keeper` (not tried: no Docker where this was rehearsed).
+- **Step 6, the deploy stops halfway.** The rent sits in the buffer account. Run the same command again and it carries on. Or give up and
+  take the SOL back: `solana program close --buffers --keypair ~/zk-devnet/deploy-wallet.json --url devnet` (it closes every buffer of that wallet).
+- **After the deploy, before anyone opens.** Nothing has to be undone on chain: leave the old page and keeper running. To recover the
+  rent, `solana program close <ID> --bypass-warning --keypair ~/zk-devnet/deploy-wallet.json --url devnet`. That is permanent: the address can never
+  be used again ("use a new Program Id"), so a retry needs a new program key and a new build.
+- **After a position is open on the new program,** do not close it. Fix forward with `scripts/zk-upgrade.sh`, under its drain check.
 
 ## Mainnet
 

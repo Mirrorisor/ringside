@@ -97,10 +97,13 @@ Keep `zkeys.sha256`; after copying to the droplet (step 8) compare with `sha256s
 # Every command names the cluster itself (--url devnet): do NOT run `solana config set --url devnet`, which would change the global CLI config that
 # your other (mainnet) scripts also read.
 solana airdrop 5 ~/zk-devnet/deploy-wallet.json --url devnet   # or use a devnet faucet; repeat if rate limited
+# A named buffer: a deploy that stops halfway can be run again as it is, and no seed phrase is printed.
+[ -f ~/zk-devnet/buffer.json ] || solana-keygen new --no-bip39-passphrase --silent -o ~/zk-devnet/buffer.json
 # Checks that this build, vk.rs and the local keys match. Deploy only on READY.
 (cd client && npm run build && node scripts/zk-cutover-check.mjs --rpc https://api.devnet.solana.com --program "$ID" --so ../target/deploy/ringside_zk_perps.so --allow-new) && \
 solana program deploy target/deploy/ringside_zk_perps.so \
   --program-id ~/zk-devnet/program-keypair.json \
+  --buffer ~/zk-devnet/buffer.json \
   --keypair ~/zk-devnet/deploy-wallet.json --url devnet
 solana program show "$ID" --url devnet
 ```

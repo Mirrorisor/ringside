@@ -179,3 +179,38 @@ test("the runbooks: the local validator test runs against the new id before the 
   assert.match(read("zk-devnet.md"), /ZK_LOCALNET_PROGRAM_ID=\$ID npm run test:zk-int/);
   assert.match(readFileSync(new URL("../scripts/zk-localnet.mjs", import.meta.url), "utf8"), /ZK_LOCALNET_PROGRAM_ID/);
 });
+
+// Found by rehearsing path B on a local validator (the deployed branch's program beside the new one).
+const pathB = () => { const d = readFileSync(new URL("../../docs/zk-bls12381-cutover.md", import.meta.url), "utf8"); return d.slice(d.indexOf("## Path B"), d.indexOf("## Mainnet")); };
+
+test("path B: the old program's accounts are counted with the old build's IDL, from client/", () => {
+  assert.match(pathB(), /cd client && npm run build && node scripts\/zk-cutover-check\.mjs --rpc "\$RPC" --program <OLD_ID> --skip-local --idl ~\/zk-devnet\/live-idl\.json/);
+});
+
+test("path B: running the droplet steps again cannot overwrite the kept old page or keeper image", () => {
+  const b = pathB();
+  assert.match(b, /docker image inspect ringside-zk-keeper:old >\/dev\/null 2>&1 \|\| docker tag ringside-zk-keeper:local ringside-zk-keeper:old/);
+  assert.match(b, /\[ -e \/opt\/ringside\/zk-pilot-old\/private\.html \] \|\| cp -a \/opt\/ringside\/zk-pilot\/\. \/opt\/ringside\/zk-pilot-old\//);
+});
+
+test("first deploys go through a named buffer and no seed phrase is printed", () => {
+  for (const f of ["zk-bls12381-cutover.md", "zk-devnet.md"]) {
+    const d = readFileSync(new URL(`../../docs/${f}`, import.meta.url), "utf8");
+    const deploys = [...d.matchAll(/solana program deploy target\/deploy\/ringside_zk_perps\.so[^`]*?\n *```/g)].map((m) => m[0]);
+    assert.ok(deploys.length, f);
+    for (const cmd of deploys) assert.match(cmd, /--buffer ~\/zk-devnet\/buffer\.json/, f);
+    assert.match(d, /solana-keygen new --no-bip39-passphrase --silent -o ~\/zk-devnet\/buffer\.json/, f);
+  }
+  assert.match(pathB(), /solana-keygen new --no-bip39-passphrase --silent -o ~\/zk-devnet\/new-program\.json/);
+});
+
+test("path B says what to do when a step fails halfway", () => {
+  const b = pathB();
+  for (const s of ["### If a step fails", "solana program close --buffers", "use a new Program Id", "restore-tiers"]) assert.ok(b.includes(s), s);
+});
+
+test("the runbook states what the deployed page really shows while opens are blocked", () => {
+  const d = readFileSync(new URL("../../docs/zk-bls12381-cutover.md", import.meta.url), "utf8");
+  assert.doesNotMatch(d, /open attempt fails with the open-interest message/);
+  assert.match(d, /"Simulation failed\."/);
+});
