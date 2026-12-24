@@ -1012,22 +1012,34 @@ async fn forfeit_one_slot_before_grace_fails_and_at_grace_succeeds() {
     assert_eq!(custom_err(e), code(ZkError::WrongStatus));
 }
 
-#[tokio::test]
-async fn keeper_reward_is_capped_by_what_insurance_holds() {
+/// Forfeits account 1 under a 5 USDC open fee and keeper reward, with `insurance` in the market. The position was requested under the
+/// 1 USDC fee. Returns what the keeper was paid and what insurance holds after.
+async fn forfeit_under_a_larger_reward(insurance: u64) -> (u64, u64) {
     let mut env = setup().await;
     let since = env.open_and_out_of_range().await;
+    assert_eq!(env.account(1).await.open_fee_paid, USDC);
     let a = env.authority.insecure_clone();
     let mut np = test_params();
-    // The position paid the 1 USDC open fee it was requested under, so that is all insurance holds.
     (np.open_fee, np.keeper_reward) = (5 * USDC, 5 * USDC);
     let ix = env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: np }.data());
     env.send(&[ix], &[&a]).await.unwrap();
+    // Moved between insurance and LP capital, so the vault still holds exactly what the market counts.
+    env.force_market(|m| (m.lp_capital, m.insurance) = (m.lp_capital + m.insurance - insurance, insurance)).await;
     let lo = env.account(1).await.lo;
     env.observe_until(since + 300, lo - 1).await;
     let keeper0 = env.token_balance(env.authority_usdc).await;
     env.forfeit(1).await.unwrap();
-    assert_eq!(env.market().await.insurance, 0);
-    assert_eq!(env.token_balance(env.authority_usdc).await, keeper0 + USDC);
+    (env.token_balance(env.authority_usdc).await - keeper0, env.market().await.insurance)
+}
+
+#[tokio::test]
+async fn keeper_reward_is_capped_by_what_insurance_holds() {
+    assert_eq!(forfeit_under_a_larger_reward(USDC / 4).await, (USDC / 4, 0));
+}
+
+#[tokio::test]
+async fn keeper_reward_is_capped_by_the_open_fee_the_position_paid() {
+    assert_eq!(forfeit_under_a_larger_reward(10 * USDC).await, (USDC, 9 * USDC));
 }
 
 #[tokio::test]

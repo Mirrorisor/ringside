@@ -732,7 +732,7 @@ pub mod ringside_zk_perps {
     /// Same bookkeeping as `fill_close` at the current mark, priced at the mark alone for every status (the launch fill rule does not
     /// apply); the owner keeps the right to claim (with the penalty) until the claim window ends. A `PendingClose` position whose close
     /// was requested while it was still in range and unexpired is forfeited with no penalty and the settle window instead.
-    /// The keeper is paid `keeper_reward` (or what insurance holds).
+    /// The keeper is paid `keeper_reward`, up to the open fee the position paid and to what insurance holds.
     pub fn forfeit(ctx: Context<Forfeit>) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
@@ -772,7 +772,7 @@ pub mod ringside_zk_perps {
         a.status = Status::Forfeited;
         m.open_accounts = m.open_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
         emit_private_ok(m.key(), m);
-        let reward = m.keeper_reward.min(m.insurance);
+        let reward = m.keeper_reward.min(a.open_fee_paid).min(m.insurance);
         m.insurance -= reward;
         if reward == 0 {
             return Ok(());
