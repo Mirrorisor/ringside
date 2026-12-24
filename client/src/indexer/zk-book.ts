@@ -36,6 +36,7 @@ export interface ZkEvent {
   kind: ZkBookIx;
   signature: string;
   ts: number; // unix seconds
+  slot?: number;
   market: string;
   account: string;
   /** settle only: the payout the proof states, USDC base units. */
@@ -89,6 +90,7 @@ export function decodeZkTx(tx: HeliusEnhancedTransaction, programId: string, tab
   if (tx.transactionError) return [];
   const ts = Number(tx.timestamp ?? 0);
   if (!Number.isSafeInteger(ts) || ts < 0 || ts >= 1e11) return []; // no UTC day to count it in
+  const slot = Number.isSafeInteger(tx.slot) ? tx.slot : undefined;
   const out: ZkEvent[] = [];
   for (const ix of flatten(tx.instructions)) {
     if (ix.programId !== programId || typeof ix.data !== "string") continue;
@@ -100,7 +102,7 @@ export function decodeZkTx(tx: HeliusEnhancedTransaction, programId: string, tab
     const accts = Array.isArray(ix.accounts) ? ix.accounts : [];
     const market = accts[hit.market], account = accts[hit.account];
     if (!isAddress(market) || !isAddress(account)) continue;
-    const ev: ZkEvent = { kind: hit.name, signature: tx.signature, ts, market, account };
+    const ev: ZkEvent = { kind: hit.name, signature: tx.signature, ts, ...(slot === undefined ? {} : { slot }), market, account };
     if (hit.name === "settle") {
       if (data.length < 16) continue;
       ev.p = Buffer.from(data).readBigUInt64LE(8);
@@ -119,6 +121,8 @@ export interface CloseState {
   Iclose: bigint; // close_index
   Isnap: bigint; // funding_snapshot
   maxPayoutMult: bigint;
+  /** The slot the account was created in: a state belongs to events after that slot, and to none before it. */
+  life?: bigint;
 }
 
 export interface SideSize {
@@ -281,7 +285,14 @@ export class ZkBook {
       this.counts.set(ck, c);
       // The account is done, or (after `close_account`) about to hold another position: a cached close is stale.
       if (ev.kind === "fill_open" || ev.kind === "sweep_unclaimed" || ev.refund) this.enqueue(async () => { this.closes.delete(ev.account); });
-      if (ev.kind === "request_open") for (const p of this.pending.values()) if (p.ev.account === ev.account) p.reused = true;
+      if (ev.kind === "request_open") {
+        for (const p of this.pending.values()) if (p.ev.account === ev.account) p.reused = true;
+        // A close cached from an account created before this request is not the new account's.
+        if (ev.slot !== undefined) this.enqueue(async () => {
+          const life = this.closes.get(ev.account)?.life;
+          if (life !== undefined && life < BigInt(ev.slot!)) this.closes.delete(ev.account);
+        });
+      }
       if (ev.kind === "fill_close" || ev.kind === "forfeit") this.enqueue(() => this.cacheClose(ev.account));
       if (ev.kind === "settle") {
         const id = `${ev.signature}|${ev.account}`;
@@ -348,6 +359,8 @@ export class ZkBook {
     this.pending.delete(id);
     this.failedCloses.delete(ev.account);
     this.retries = 0;
+    // Read from an account created in this settle's slot or later: it is a later one at the address, and stays cached for its own settle.
+    if (st?.life !== undefined && ev.slot !== undefined && st.life >= BigInt(ev.slot)) st = null;
     const row = { market: ev.market, account: ev.account, signature: ev.signature, ts: ev.ts, p: String(ev.p) };
     if (!st || st.M === 0n) {
       // Gone before its close was seen: counted, side unknown. If a failed read is why, the day is incomplete.
@@ -491,7 +504,7 @@ export function rpcCloseState(o: { rpcUrl: string; programId: string; idl: objec
     if (!["closed", "forfeited", "done"].includes(status ?? "") || get(a, "close_mark_q64") === 0n) return null;
     return {
       C: get(a, "collateral"), E: get(a, "entry_q64"), M: get(a, "close_mark_q64"),
-      Iclose: get(a, "close_index"), Isnap: get(a, "funding_snapshot"), maxPayoutMult: get(a, "max_payout_mult"),
+      Iclose: get(a, "close_index"), Isnap: get(a, "funding_snapshot"), maxPayoutMult: get(a, "max_payout_mult"), life: get(a, "created_slot"),
     };
   };
 }

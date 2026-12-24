@@ -11,8 +11,7 @@
 // The drain (every account Done) and the local key check are needed only when the proofs change. With --so (the build about to be deployed; the
 // deploy scripts pass it), the drain is not asked for when every verifying key of vk.rs is in the deployed program's data account AND in that
 // build, both carry the same proof marker (the proof version and key fingerprint, programs/ringside_zk_perps/src/proof.rs), which vk.rs and the
-// IDL name too, and every account has the length and the address the new build's IDL expects (a ZkAccount may carry the 40-byte session opener tail
-// only if that IDL has sessions). The local key check is skipped when the keys match. Anything missing or unreadable requires the drain.
+// IDL name too, and every account has the length and the address the new build's IDL expects. The local key check is skipped when the keys match. Anything missing or unreadable requires the drain.
 // --strand-accounts overrides ONLY the accounts that are not Done, and prints how many would be stranded. Every other check still applies.
 // --allow-new is for a first deploy (nothing to drain): no account at the id and none at its program data address. It still needs --so, a ZK perps
 // build holding every verifying key of vk.rs, and the local key check.
@@ -74,7 +73,6 @@ const SEEDS = {
   zkMarket: (a) => [Buffer.from("zkmarket"), new BN(a.id).toArrayLike(Buffer, "le", 4)],
   zkMarketExt: (a) => [Buffer.from("zkmktext"), a.market.toBuffer()],
 };
-const OPENER_TAIL = 40;
 /** Market ids read at their own addresses, whatever the listing says. */
 const PROBED_IDS = Array.from({ length: 64 }, (_, i) => i + 1);
 const derive = (name, a, programId) => PublicKey.findProgramAddressSync(SEEDS[name](a), programId)[0];
@@ -101,8 +99,6 @@ async function accountsOf(conn, program, idl, name, at = []) {
   });
   const rows = [...byAddress.values()];
   const size = program.coder.accounts.size(name);
-  const sessions = idl.instructions.some((i) => i.name === "request_open_session");
-  const sizes = name === "zkAccount" && sessions ? [size, size + OPENER_TAIL] : [size];
   const misfits = [];
   const out = rows.map((r) => {
     let a;
@@ -110,7 +106,7 @@ async function accountsOf(conn, program, idl, name, at = []) {
       throw new Error(`${name} ${r.pubkey.toBase58()} (${r.account.data.length} bytes) cannot be decoded with this IDL, which expects ${size} (${e.message}). `
         + "If the program is an older build (the previous pilot after a path B move), pass --idl <the deployed build's IDL> (docs/zk-bls12381-cutover.md, path A step 1).");
     }
-    if (!sizes.includes(r.account.data.length)) misfits.push(`${name} ${r.pubkey.toBase58()} is ${r.account.data.length} bytes, not ${sizes.join(" or ")}`);
+    if (r.account.data.length !== size) misfits.push(`${name} ${r.pubkey.toBase58()} is ${r.account.data.length} bytes, not ${size}`);
     else if (!derive(name, a, program.programId).equals(r.pubkey)) misfits.push(`${name} ${r.pubkey.toBase58()} is not at the address its fields derive`);
     return { key: r.pubkey, ...a };
   });

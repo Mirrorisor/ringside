@@ -9,7 +9,7 @@ import { zkProgram, marketPda, accountPda, vaultPda, claimPda } from "../dist/zk
 import * as proofid from "../dist/zk/proofid.js";
 import { proofOfIdl, proofOfVkRs } from "../dist/zk/proofid.js";
 import * as outdatedMod from "../dist/zk/page/outdated.js";
-import { initialState, reduce, outdatedView } from "../dist/zk/page/state.js";
+import { initialState, reduce, outdatedView, listedLife } from "../dist/zk/page/state.js";
 import { refundOutdatedPosition } from "../dist/zk/page/outdated.js";
 import { COPY } from "../dist/zk/page/copy.js";
 import { friendlyError, outdatedCodes } from "../dist/zk/page/errors.js";
@@ -224,6 +224,15 @@ test("the check is asked once per account, and again after a while only if it di
   assert.equal(calls, 5);
 });
 
+test("an answer kept for an account address is not used for a later account at it", async () => {
+  let calls = 0, answer = "confirmed";
+  const checks = outdatedMod.refundChecks({ check: async () => { calls++; return answer; } });
+  assert.equal(await checks.get("A", {}, 5n), "confirmed");
+  answer = "current";
+  assert.deepEqual([await checks.get("A", {}, 5n), calls], ["confirmed", 1]);
+  assert.deepEqual([await checks.get("A", {}, 9n), calls], ["current", 2]);
+});
+
 test("an unconfirmed position offers no refund, only the close that needs no proof", () => {
   for (const check of ["current", "unknown", "noSol"]) {
     const s = ready([old({}, null, check)]);
@@ -261,6 +270,11 @@ test("an open position this sign-in cannot open can still be closed", () => {
   assert.deepEqual(s.closable, []);
   assert.match(COPY.notYours, /damaged/);
   assert.match(COPY.notYoursClose, /only this wallet's signature/);
+  // A close or a reclaim names the creation slot of the account the page listed, not of whatever is at the address by then.
+  const listed = ready([e({ createdSlot: 40n }), e({ account: "D", accountId: 3n, status: "done", createdSlot: 41n }), old({ account: "OutB", accountId: 2n, createdSlot: 42n })]);
+  assert.deepEqual(["OutA", "D", "OutB", "none"].map((a) => listedLife(listed, a)), [40n, 41n, 42n, undefined]);
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  for (const call of ["requestCloseIx(", "closeAccountIx("]) assert.match(main, new RegExp(`${call.replace("(", "\\(")}[^\n]*accountCreatedSlot: life`), call);
   assert.match(COPY.notYoursCloseWarning, /collected/);
 });
 

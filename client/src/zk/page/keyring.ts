@@ -2,7 +2,7 @@
  * Pure state for the pilot page's passkey card (passkey plan PRs 6 and 7 on the page). No DOM, no network, no secrets:
  * the recovery code shown at set-up is passed to the view separately, never kept here.
  *
- * The card is off unless the build names the passkey domain (VITE_ZK_PASSKEY_RP_ID, ringsideperps.com in production) and it covers
+ * The card is off unless the build names the passkey domain (VITE_ZK_PASSKEY_RP_ID, app.ringsideperps.com in production) and it covers
  * the page's host, on devnet only (passkeyGate). With
  * it on, after the wallet connects the page reads the wallet's keyring account:
  * - a keyring exists: the card offers its ways in (passkey, then a wallet signature over the SIWS text if the keyring has

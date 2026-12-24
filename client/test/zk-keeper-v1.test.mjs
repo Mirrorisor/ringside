@@ -150,6 +150,18 @@ test("the page can read the history of an account whose fill was a v1 transactio
   assert.deepEqual(asked, [1]);
 });
 
+test("the late-open answer of an account is read from its own transactions only, not an earlier account's at the address", async () => {
+  const account = Keypair.generate().publicKey;
+  const line = Buffer.concat([Buffer.from([234, 72, 63, 207, 97, 11, 56, 245]), account.toBuffer(), Buffer.from([1]), Buffer.alloc(16)]).toString("base64");
+  const conn = {
+    getSignaturesForAddress: async () => [{ signature: "s", slot: 90, err: null }],
+    getTransaction: async () => ({ meta: { logMessages: [`Program data: ${line}`] } }),
+  };
+  assert.equal(await lateOpenFromHistory(conn, account, 100n), null, "older than this account");
+  assert.equal(await lateOpenFromHistory(conn, account, 80n), true);
+  assert.equal(await lateOpenFromHistory(conn, account, 100n), null, "the answer kept for slot 80 is not this account's");
+});
+
 test("CH-L-3: after an unknown v1 outcome those fills go alone, as legacy, on the next pass; v1 stays on", async () => {
   const accounts = fills(4);
   const first = await pass(accounts, { v1Send: () => "drop" });

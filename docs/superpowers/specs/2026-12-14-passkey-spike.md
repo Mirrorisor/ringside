@@ -2,13 +2,13 @@
 
 Status: page built, **not yet run on real devices**. Every row in the results tables is waiting for a run.
 
-The passkey-bound keys plan starts with a spike: a throwaway page on the chosen passkey domain, run on real phones, computers and wallets, with the results written here. The domain was decided on 14 Dec 2026: the passkey's RP ID is **ringsideperps.com**, and the app runs on **app.ringsideperps.com**. A passkey made for the root domain works on every subdomain.
+The passkey-bound keys plan starts with a spike: a throwaway page on the chosen passkey domain, run on real phones, computers and wallets, with the results written here. The passkey's RP ID is **app.ringsideperps.com**, the host the app runs on (decided on 24 Dec 2026, before anyone had enrolled; the 14 Dec choice had been the root domain). A passkey made for it works on that host and hosts under it, not on ringsideperps.com or its other subdomains.
 
 The private page now has passkeys and the wallet way in (`client/src/zk/passkey.ts`, `siws.ts`), off unless a build names the passkey domain. Tests with fakes cannot show how real passkey managers and wallets behave. That is what this page is for. It calls the same `createPasskey` and `getPasskeyPrf` as the private page, reads the same two build settings (`VITE_ZK_PASSKEY_RP_ID`, `VITE_RINGSIDE_DOMAIN`) under the same rule, and lays its wallet text out with `walletKeyText`.
 
 ## What the page answers
 
-1. **PRF on each passkey manager.** Does a passkey made for ringsideperps.com give a 32-byte WebAuthn PRF output, with user verification? At registration, or only on a later unlock (Chrome and Edge on Windows before 147)?
+1. **PRF on each passkey manager.** Does a passkey made for app.ringsideperps.com give a 32-byte WebAuthn PRF output, with user verification? At registration, or only on a later unlock (Chrome and Edge on Windows before 147)?
 2. **Stable and separate outputs.** Does the same input give the same output on every unlock, and on every device a synced passkey reaches? Do two inputs give two outputs?
 3. **Wallets and Sign In With Solana** (the plan's open questions, noted in `siws.ts`):
    - Does Phantom sign a SIWS text with **no nonce and no issued-at time**? If not, the wallet way in needs the plain v1-style text and stays weaker.
@@ -31,7 +31,7 @@ On the computer:
 
 ```sh
 cd client
-VITE_PASSKEY_SPIKE=1 VITE_ZK_PASSKEY_RP_ID=ringsideperps.com VITE_RINGSIDE_DOMAIN=app.ringsideperps.com npx vite build
+VITE_PASSKEY_SPIKE=1 VITE_ZK_PASSKEY_RP_ID=app.ringsideperps.com VITE_RINGSIDE_DOMAIN=app.ringsideperps.com npx vite build
 rsync -a dist-spike/ root@<droplet>:/opt/ringside/passkey-spike/
 ```
 
@@ -48,7 +48,7 @@ Then open **https://app.ringsideperps.com/passkey-spike**. Caddy serves it only 
 
 As soon as the runs are done, take the page down with `rm -rf /opt/ringside/passkey-spike/*`.
 
-To try it on a laptop first, build with `VITE_ZK_PASSKEY_RP_ID=localhost` (leave `VITE_RINGSIDE_DOMAIN` unset) and serve the output under `/passkey-spike/` on http://localhost, or run `npm run test:e2e:tools`. Results from localhost don't count: the RP ID must be ringsideperps.com.
+To try it on a laptop first, build with `VITE_ZK_PASSKEY_RP_ID=localhost` (leave `VITE_RINGSIDE_DOMAIN` unset) and serve the output under `/passkey-spike/` on http://localhost, or run `npm run test:e2e:tools`. Results from localhost don't count: the RP ID must be app.ringsideperps.com.
 
 ## How to run it on one device
 

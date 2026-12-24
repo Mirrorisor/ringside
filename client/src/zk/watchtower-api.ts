@@ -634,7 +634,7 @@ async function checkChain({ bytes, l, hash, issued, d, flight, credit }: Upload,
   if (d.live?.halted) return refuse(503, "retry");
   if (!sameBytes(a.commitment, l.commitment)) return refuse(409, "commitment");
   if (a.paramsVersion !== l.paramsVersion) return refuse(409, "params");
-  if (!s.entry || !s.entry.refresher.equals(l.watchtower) || !sameBytes(s.entry.commitment, a.commitment)) return refuse(409, "entry");
+  if (!s.entry || !s.entry.refresher.equals(l.watchtower) || !sameBytes(s.entry.commitment, a.commitment) || s.entry.accountCreatedSlot !== a.createdSlot) return refuse(409, "entry");
   if (!a.rangeWidthsBps.includes(l.widthBps)) return refuse(409, "width");
   // The row for the account's seq must be in the ladder: not used up, and not starting at a seq the account has not reached.
   if (a.seq < l.firstSeq || a.seq >= l.firstSeq + BigInt(l.depth)) return refuse(409, "seq");
@@ -646,7 +646,9 @@ async function checkChain({ bytes, l, hash, issued, d, flight, credit }: Upload,
   const now = settle(l, issued, d, flight, bytes.length);
   if (!now.ok) return now;
   // The same ladder again, and the chain still agrees with it: its proofs were checked when it was stored.
-  if (now.existing && now.existing.hash === hash) {
+  // For a later account at the same address, the proofs are checked afresh against its values.
+  const sameAccount = (e: { hash: string; life?: bigint }) => e.hash === hash && (e.life === undefined || e.life === a.createdSlot);
+  if (now.existing && sameAccount(now.existing)) {
     // Paid plans: an upload of the same ladder again is an upload too, and spends its credits. A delete that came while the chain was
     // read costs nothing (the look above); one that comes during the payment is caught by the look below, and the credits are gone.
     if (d.credits) {
@@ -657,9 +659,9 @@ async function checkChain({ bytes, l, hash, issued, d, flight, credit }: Upload,
     if (!again.ok) return again;
     // The held ladder went during the payment, by a delete signed before this upload (a delete signed at or after it was refused above as
     // "deleted"). Its proofs were never checked here, so it is not stored; the owner sends it again (F4-L4).
-    if (!again.existing || again.existing.hash !== hash) return refuse(409, "changed");
+    if (!again.existing || !sameAccount(again.existing)) return refuse(409, "changed");
     const held = again.existing, at = Math.max(held.issued, issued);
-    return { ok: true, stored: at > held.issued ? d.store.put(bytes, at, Math.max(held.slot, s.slot ?? 0)) : held, replaced: true };
+    return { ok: true, stored: at > held.issued ? d.store.put(bytes, at, Math.max(held.slot, s.slot ?? 0), a.createdSlot) : held, replaced: true };
   }
   return { a, slot: s.slot ?? 0 };
 }
@@ -705,7 +707,7 @@ async function checkProofs({ bytes, l, hash, issued, d, flight, credit }: Upload
   const existing = last.existing;
   // The upload time kept with the ladder only moves forward, so a delete must be signed after every upload it would undo (O-3).
   const at = Math.max(existing?.issued ?? 0, issued);
-  const stored = d.store.put(bytes, at, slot);
+  const stored = d.store.put(bytes, at, slot, a.createdSlot);
   d.refreshLog?.add(existing ? "replace" : "upload", l.account, l.watchtower, { owner: l.owner });
   return { ok: true, stored, replaced: existing !== undefined };
 }

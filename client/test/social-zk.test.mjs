@@ -78,7 +78,7 @@ async function setup(opts = {}) {
     const cm = await commitment(o.posSecret ?? POS_SECRET, o.side ?? 0, o.N ?? N, o.salt ?? SALT);
     chain.set(account, {
       owner: owner.wallet, market: "MarketKey1", coin: "SOL", commitment: be32(cm), entryQ64: 100n * Q, collateral: 99_000_000n, tierIndex: 0,
-      status: "open", closeMarkQ64: 0n, markQ64: 110n * Q, ...o.view,
+      status: "open", closeMarkQ64: 0n, markQ64: 110n * Q, createdSlot: 40n, ...o.view,
     });
     return account;
   };
@@ -561,6 +561,7 @@ test("zkChainReader decodes a ZkAccount and its market, and refuses accounts the
   assert.equal(v.market, marketKey.toBase58());
   assert.equal(v.status, "open");
   assert.equal(v.tierIndex, 2);
+  assert.equal(v.createdSlot, 0n);
   assert.equal(v.entryQ64, 100n * Q);
   assert.equal(v.markQ64, 105n * Q);
   assert.equal(Buffer.from(v.commitment).toString("hex"), be32(cm).reduce((s, b) => s + b.toString(16).padStart(2, "0"), ""));
@@ -1033,6 +1034,53 @@ test("sharing: the owner seals for one wallet with a view key, only that wallet 
     // Nothing about the position is in the database in the clear.
     const rows = JSON.stringify([...s.store.database.prepare("SELECT * FROM zk_viewkeys").all()]);
     assert.ok(!rows.includes(b64(vs)), "only the public half of a view key is stored");
+  } finally { s.close(); }
+});
+
+test("what was made public, cited, sealed or shared belongs to one life of an account, even with the same opening", async () => {
+  const s = await setup();
+  try {
+    const u = await s.publicUser(), viewer = await s.login();
+    const vs = await viewKeysFor(12);
+    await s.call("POST", "/zk/viewkey", { token: viewer.token, body: vkBody(viewer, viewPublicKey(vs)) });
+    const box = sealShare(pkOf(u.account), pkOf(viewer.wallet), viewPublicKey(vs), { side: 0, N, tierIndex: 0, widthBps: 1000 });
+    assert.equal((await s.call("POST", "/zk/share", { token: u.token, body: { account: u.account, viewer: viewer.wallet, box: b64(box) } })).status, 200);
+    const post = (body) => s.call("POST", "/zk/thesis", { token: u.token, body: { coin: "SOL", text: "long", ...body } });
+    assert.equal((await post({ account: u.account })).status, 200);
+    const nonce = thesisNonce(new Uint8Array(32).fill(6), u.account);
+    const sealed = await post({ sealed: { account: u.account, hash: sealHash(u.account, 0, nonce) } });
+    assert.equal(sealed.status, 200, sealed.text);
+
+    // What the server matches rows by (the commitment and the creation slot) is in nothing it sends.
+    const commitmentHex = Buffer.from(s.chain.get(u.account).commitment).toString("hex");
+    const sent = [
+      (await s.call("GET", "/zk/public?market=SOL")).json,
+      (await s.call("GET", "/zk/shares", { token: viewer.token })).json,
+      (await s.call("GET", "/zk/shares", { token: u.token })).json,
+    ];
+    assert.deepEqual([sent[0].positions.length, sent[0].theses.length, sent[1].received.length, sent[2].given.length], [1, 2, 1, 1], "there is something to look at");
+    for (const body of sent) {
+      assert.ok(!JSON.stringify(body).includes(commitmentHex), "no commitment");
+      assert.ok(!JSON.stringify(body).includes(":40"), "no creation slot key");
+      assert.doesNotMatch(JSON.stringify(body), /"(commitment|sealedCommitment|sealedHash)"/);
+    }
+
+    // The same address and the same commitment in an account created at a later slot.
+    s.chain.set(u.account, { ...s.chain.get(u.account), createdSlot: 90n, entryQ64: 120n * Q, status: "done" });
+    s.setNow(s.t + 10_000); // past the 5 s view cache
+    let feed = (await s.call("GET", "/zk/public?market=SOL")).json;
+    assert.deepEqual(feed.positions, [], "the earlier life's row is not shown");
+    assert.ok(feed.theses.every((t) => t.account === null), "nor cited");
+    assert.deepEqual((await s.call("GET", "/zk/shares", { token: viewer.token })).json.received, []);
+    assert.equal(code(await post({ account: u.account })), "account_not_public");
+    const prove = await s.call("POST", "/zk/thesis/prove", { token: u.token, body: { id: sealed.json.id, side: 0, nonce, posSecret: String(POS_SECRET), N: String(N), salt: String(SALT) } });
+    assert.equal(code(prove), "position_gone");
+
+    // Made public again, the new life has its own row with its own entry.
+    s.chain.set(u.account, { ...s.chain.get(u.account), status: "open" });
+    assert.equal((await s.call("POST", "/zk/reveal", { token: u.token, body: s.revealBody(u.account, u) })).status, 200);
+    feed = (await s.call("GET", "/zk/public?market=SOL")).json;
+    assert.deepEqual(feed.positions.map((p) => p.entryQ64), [String(120n * Q)]);
   } finally { s.close(); }
 });
 

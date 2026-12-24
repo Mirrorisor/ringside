@@ -33,7 +33,7 @@ all three circuits, byte for byte as this checkout's `vk.rs` holds them, there a
 build's **proof marker**: the proof version and the fingerprint of the keys, in one marked block of the binary
 (`programs/ringside_zk_perps/src/proof.rs`), which new positions are stamped with. If all keys are in both, both markers and those of
 `vk.rs` and the IDL say the same, and every account has the length and the address the new build's IDL expects, it prints `KEYS UNCHANGED`, needs no drain and no local
-`zk/build` keys, and passes. (An account may carry the 40-byte session opener tail only if the new IDL has sessions.) If a key is
+`zk/build` keys, and passes. If a key is
 missing from either, the version or the fingerprint differs, a marker is missing or contradicted, an account does not fit, or anything
 cannot be read, it requires the drain. So a new version for the same keys is seen too. **Unchanged keys and a fitting layout do
 not show that the rest of an upgrade is compatible:** two fields of equal size swapped, or a change to how the program builds a proof's
@@ -50,7 +50,7 @@ overrides nothing else. Know what it costs before using it:
   pays the first and collects nothing on the second. With every account `Done` before the upgrade this is worth nothing, which is why
   the drain is the rule and new opens are blocked first.
 - **Accounts whose size the new build does not read cannot be refunded either.** That includes every account of the program that is on
-  devnet now (435 bytes; this build reads 451). Only the old build can end those, so for them use path B.
+  devnet now (435 bytes; this build reads 563). Only the old build can end those, so for them use path B.
 
 ## Values used below
 

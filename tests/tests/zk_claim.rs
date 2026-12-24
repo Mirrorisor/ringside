@@ -185,7 +185,8 @@ async fn claim_rent_is_paid_by_the_filler_once() {
     assert_eq!(env.claim_balance(&owner.pubkey()).await, Some(tier1));
 
     // Second refund to the same owner: same claim account, no rent.
-    let ix = env.close_account_ix(1, owner.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, owner.pubkey(), life);
     env.send(&[ix], &[&owner]).await.unwrap();
     env.warp(1).await;
     env.set_mark(TEST_MARK_Q64).await;

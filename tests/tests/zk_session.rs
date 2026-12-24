@@ -136,10 +136,9 @@ async fn create(env: &mut Env, t: &Terms) -> Result<Keypair, BanksClientError> {
     Ok(key)
 }
 
-/// The opener tail of account `id`, read from its raw data.
+/// The session that opened account `id` (its PDA and creation slot), if a session did.
 async fn opener(env: &mut Env, id: u64) -> Option<(Pubkey, u64)> {
-    let a = env.ctx.banks_client.get_account(env.account_key(id)).await.unwrap().unwrap();
-    zk::read_opener(&a.data)
+    env.account(id).await.opener()
 }
 
 async fn account_len(env: &mut Env, id: u64) -> usize {
@@ -219,10 +218,11 @@ async fn request_close(env: &mut Env, key: &Keypair, session_owner: Pubkey) -> R
     // A session that does not exist has no creation slot to name; any value reaches the account check.
     let acc = env.ctx.banks_client.get_account(session_key_of(&session_owner, &key.pubkey())).await.unwrap();
     let created = acc.map(|a| ZkSession::try_deserialize(&mut a.data.as_slice()).unwrap().created_slot).unwrap_or(0);
+    let account_created_slot = env.life(1).await;
     let ix = Instruction {
         program_id: zk::ID,
         accounts: position_accounts(env, key.pubkey(), session_owner, 1),
-        data: zk::instruction::RequestCloseSession { session_created_slot: created }.data(),
+        data: zk::instruction::RequestCloseSession { session_created_slot: created, account_created_slot }.data(),
     };
     env.send(&[ix], &[key]).await
 }
@@ -525,20 +525,23 @@ async fn the_session_key_cannot_use_owner_only_instructions() {
     let k = key.pubkey();
 
     // The plain owner instructions take the owner as signer; the session key is refused by them all.
-    let ix = env.request_close_ix(1, k);
+    let life = env.life(1).await;
+    let ix = env.request_close_ix(1, k, life);
     assert!([HAS_ONE, SEEDS].contains(&custom_err(env.send(&[ix], &[&key]).await.unwrap_err())));
     let f = refresh_fixture();
     let ix = env.refresh_ix(1, k, f.lo, f.hi, f.i_now, f.proof);
     assert!([HAS_ONE, SEEDS].contains(&custom_err(env.send(&[ix], &[&key]).await.unwrap_err())));
-    let ix = env.close_account_ix(1, k);
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, k, life);
     assert!([HAS_ONE, SEEDS].contains(&custom_err(env.send(&[ix], &[&key]).await.unwrap_err())));
     let account = env.account_key(1);
     let entry = Pubkey::find_program_address(&[b"zkrefresher", account.as_ref()], &zk::ID).0;
+    let account_created_slot = env.life(1).await;
     let ix = Instruction {
         program_id: zk::ID,
         accounts: zk::accounts::SetRefresher { owner: k, account, refresher_entry: entry, system_program: system_program::ID }
             .to_account_metas(None),
-        data: zk::instruction::SetRefresher { refresher: k }.data(),
+        data: zk::instruction::SetRefresher { refresher: k, account_created_slot }.data(),
     };
     assert!([HAS_ONE, SEEDS].contains(&custom_err(env.send(&[ix], &[&key]).await.unwrap_err())));
     // LP capital is the authority's only.
@@ -591,6 +594,65 @@ async fn a_session_of_another_mint_cannot_open() {
     let ix = create_ix(o.pubkey(), theirs, other_mint, key.pubkey(), &terms(&env), expiry);
     env.send(&[ix], &[&o]).await.unwrap();
     assert_eq!(custom_err(open(&mut env, &key, 1, TIER).await.unwrap_err()), code(ZkError::SessionWrongMint));
+}
+
+// ---- the session's mint ----
+
+/// Rewrites the mint the stored session of `key` names.
+async fn set_session_mint(env: &mut Env, key: &Keypair, mint: Pubkey) {
+    let at = session_key_of(&env.owner.pubkey(), &key.pubkey());
+    let mut acc = env.ctx.banks_client.get_account(at).await.unwrap().unwrap();
+    acc.data[75..107].copy_from_slice(mint.as_ref());
+    env.ctx.set_account(&at, &acc.into());
+}
+
+#[tokio::test]
+async fn a_session_acts_only_on_markets_of_its_mint() {
+    let mut env = setup().await;
+    let key = session_open_filled(&mut env).await;
+    let o = env.owner.pubkey();
+    set_session_mint(&mut env, &key, Pubkey::new_unique()).await;
+    env.advance_clock(600).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    assert_eq!(custom_err(refresh(&mut env, &key).await.unwrap_err()), code(ZkError::SessionWrongMint));
+    assert_eq!(custom_err(request_close(&mut env, &key, o).await.unwrap_err()), code(ZkError::SessionWrongMint));
+    assert_eq!((env.account(1).await.status, env.account(1).await.seq), (Status::Open, 1));
+
+    let mut env = setup().await;
+    let key = closed_by_session(&mut env).await;
+    let dest = env.owner_usdc;
+    set_session_mint(&mut env, &key, Pubkey::new_unique()).await;
+    assert_eq!(custom_err(settle(&mut env, &key, dest).await.unwrap_err()), code(ZkError::SessionWrongMint));
+    assert_eq!(env.account(1).await.status, Status::Closed);
+}
+
+#[tokio::test]
+async fn a_reused_account_address_carries_its_own_opener() {
+    let mut env = setup().await;
+    let key = session_open_filled(&mut env).await;
+    let o = env.owner.insecure_clone();
+    let session = session_key_of(&o.pubkey(), &key.pubkey());
+    let created = created_slot(&mut env, &o.pubkey(), &key.pubkey()).await;
+    let first = env.account(1).await;
+    assert_eq!(first.opener(), Some((session, created)));
+    assert_eq!(first.created_slot, first.request_slot, "the account's own creation slot");
+    env.request_close(1, &o).await.unwrap();
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64 * 11_000 / 10_000).await;
+    env.fill_close(1).await.unwrap();
+    let dest = env.owner_usdc;
+    settle(&mut env, &key, dest).await.unwrap();
+    // The owner closes it and opens the same account number again: no opener, and another creation slot.
+    env.set_mark(TEST_MARK_Q64).await;
+    let life = env.life(1).await;
+    let close = env.close_account_ix(1, o.pubkey(), life);
+    let f = open_fixture("open_long_ok");
+    let request = env.request_ix(1, &f, TIER);
+    env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), close, request], &[&o]).await.unwrap();
+    let next = env.account(1).await;
+    assert_eq!(next.opener(), None);
+    assert_eq!((next.opener_session, next.opener_created_slot), (Pubkey::default(), 0));
+    assert!(next.created_slot > first.created_slot);
 }
 
 // ---- attack: a leaked session key ----
@@ -754,10 +816,10 @@ async fn oc19_a_request_signed_before_revoke_and_recreate_is_refused() {
 // ---- fix round 1 ----
 
 #[tokio::test]
-async fn c1_owner_opened_accounts_keep_the_old_size_and_run_the_whole_lifecycle() {
+async fn c1_owner_opened_accounts_have_no_opener_through_the_whole_lifecycle() {
     let mut env = setup().await;
     env.closed_at(TEST_MARK_Q64 * 11_000 / 10_000).await;
-    // An account the owner opened is exactly the pre-upgrade size, with no opener.
+    // An account the owner opened has no opener, and is the same size as any other.
     assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE);
     assert_eq!(opener(&mut env, 1).await, None);
     let o = env.owner.insecure_clone();
@@ -765,7 +827,8 @@ async fn c1_owner_opened_accounts_keep_the_old_size_and_run_the_whole_lifecycle(
     let dest = env.owner_usdc;
     env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), env.settle_ix(1, o.pubkey(), dest, p, proof)], &[&o]).await.unwrap();
     assert_eq!(env.account(1).await.status, Status::Done);
-    let ix = env.close_account_ix(1, o.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, o.pubkey(), life);
     env.send(&[ix], &[&o]).await.unwrap();
     assert!(env.ctx.banks_client.get_account(env.account_key(1)).await.unwrap().is_none());
 }
@@ -778,7 +841,7 @@ async fn c1_a_session_opened_account_keeps_its_opener_through_the_whole_lifecycl
     let session = session_key_of(&env.owner.pubkey(), &key.pubkey());
     let created = created_slot(&mut env, &opk, &key.pubkey()).await;
     let want = Some((session, created));
-    assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE + 40);
+    assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE);
     assert_eq!(opener(&mut env, 1).await, want, "after open and fill");
     let o = env.owner.pubkey();
     request_close(&mut env, &key, o).await.unwrap();
@@ -791,10 +854,11 @@ async fn c1_a_session_opened_account_keeps_its_opener_through_the_whole_lifecycl
     settle(&mut env, &key, dest).await.unwrap();
     assert_eq!(env.account(1).await.status, Status::Done);
     assert_eq!(opener(&mut env, 1).await, want, "after settle");
-    assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE + 40);
+    assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE);
     // The owner closes it and the rent comes back.
     let ow = env.owner.insecure_clone();
-    let ix = env.close_account_ix(1, ow.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, ow.pubkey(), life);
     env.send(&[ix], &[&ow]).await.unwrap();
     assert!(env.ctx.banks_client.get_account(env.account_key(1)).await.unwrap().is_none());
 }
@@ -1330,8 +1394,8 @@ async fn a_session_opened_request_filled_after_its_window_opens_late_and_keeps_i
     let t = terms(&env);
     let key = create(&mut env, &t).await.unwrap();
     open(&mut env, &key, 1, TIER).await.unwrap();
-    let tail = opener(&mut env, 1).await;
-    assert!(tail.is_some());
+    let opened_by = opener(&mut env, 1).await;
+    assert!(opened_by.is_some());
     let r = env.account(1).await.request_slot;
     let p = zk::testing::test_params();
     let window_end = r + p.fill_delay_slots + p.open_window_slots;
@@ -1340,7 +1404,7 @@ async fn a_session_opened_request_filled_after_its_window_opens_late_and_keeps_i
     env.fill(1).await.unwrap();
     let a = env.account(1).await;
     assert_eq!((a.status, a.entry_q64), (Status::PendingClose, TEST_MARK_Q64), "OC-07 late path: opened at the fill price, close requested");
-    assert_eq!(opener(&mut env, 1).await, tail, "the opener tail survives the fill");
+    assert_eq!(opener(&mut env, 1).await, opened_by, "the opener survives the fill");
     // The close fills (permissionless), and the session that opened it still manages it: settle_session passes the session's scope and
     // reaches the cap and then the proof, while another session of the owner's is refused as not the opener.
     to_slot(&mut env, window_end + 5 + p.fill_delay_slots).await;
@@ -1386,17 +1450,17 @@ async fn resolve_stuck_open_refunds_a_session_opened_request_to_the_owner() {
     assert_eq!(float(&mut env, &key).await, float_before, "not to the float");
 }
 
-// ---- the proof system a session-opened account belongs to (the opener tail sits after `ZkAccount`) ----
+// ---- the proof system a session-opened account belongs to ----
 
-/// 8 + `ZkAccount` + the opener tail.
-const SESSION_ACCOUNT_LEN: usize = 8 + ZkAccount::INIT_SPACE + 40;
+/// 8 + `ZkAccount`: the same whoever opened it.
+const SESSION_ACCOUNT_LEN: usize = 8 + ZkAccount::INIT_SPACE;
 
 #[tokio::test]
 async fn a_session_open_carries_the_current_proof_version() {
     let mut env = setup().await;
     let key = session_open_filled(&mut env).await;
     let a = env.account(1).await;
-    assert_eq!((a.proof_version, a.keys_fingerprint, a._reserved), (zk::PROOF_VERSION, zk::KEYS_FINGERPRINT, [0u8; 7]));
+    assert_eq!((a.proof_version, a.keys_fingerprint, a._reserved), (zk::PROOF_VERSION, zk::KEYS_FINGERPRINT, [0u8; 71]));
     assert_eq!(account_len(&mut env, 1).await, SESSION_ACCOUNT_LEN);
     assert!(opener(&mut env, 1).await.is_some());
     env.advance_clock(600).await;
@@ -1427,10 +1491,10 @@ async fn a_session_cannot_move_an_outdated_position() {
     assert_eq!(env.account(1).await.status, Status::Closed);
 }
 
-/// `refund_outdated` on account 1: the escrow goes to the owner, the session float gets nothing, and the tail stays.
+/// `refund_outdated` on account 1: the escrow goes to the owner, the session float gets nothing, and the opener stays.
 async fn refunds_the_owner_not_the_float(env: &mut Env, key: &Keypair, caller: &Keypair, want: u64) {
-    let tail = opener(env, 1).await;
-    assert!(tail.is_some());
+    let opened_by = opener(env, 1).await;
+    assert!(opened_by.is_some());
     let owner0 = env.token_balance(env.owner_usdc).await;
     let float0 = float(env, key).await;
     env.refund_outdated(1, caller).await.unwrap();
@@ -1438,10 +1502,11 @@ async fn refunds_the_owner_not_the_float(env: &mut Env, key: &Keypair, caller: &
     assert_eq!(float(env, key).await, float0);
     assert_eq!(env.account(1).await.status, Status::Done);
     assert_eq!(account_len(env, 1).await, SESSION_ACCOUNT_LEN);
-    assert_eq!(opener(env, 1).await, tail);
+    assert_eq!(opener(env, 1).await, opened_by);
     env.assert_ledger().await;
     let o = env.owner.insecure_clone();
-    let ix = env.close_account_ix(1, o.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, o.pubkey(), life);
     env.send(&[ix], &[&o]).await.unwrap();
     assert!(env.ctx.banks_client.get_account(env.account_key(1)).await.unwrap().is_none());
 }
@@ -1490,17 +1555,17 @@ async fn a_fill_of_an_outdated_session_request_refunds_the_owner() {
 
 // ---- disable, the per-open cap, revoke by the session key, and the versioned layout ----
 
-fn disable_ix(signer: Pubkey, owner: Pubkey, key: Pubkey) -> Instruction {
+fn disable_ix(signer: Pubkey, owner: Pubkey, key: Pubkey, created: u64) -> Instruction {
     Instruction {
         program_id: zk::ID,
         accounts: zk::accounts::DisableSession { owner: signer, session: session_key_of(&owner, &key) }.to_account_metas(None),
-        data: zk::instruction::DisableSession {}.data(),
+        data: zk::instruction::DisableSession { session_created_slot: created }.data(),
     }
 }
 
 async fn disable(env: &mut Env, key: &Keypair) {
     let o = env.owner.insecure_clone();
-    let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey());
+    let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey(), read_created(env, key).await);
     env.send(&[ix], &[&o]).await.unwrap();
 }
 
@@ -1532,7 +1597,7 @@ async fn the_owner_disables_a_session_without_moving_money_and_revokes_later() {
     let ix = revoke_now(&mut env, o.pubkey(), o.pubkey(), key.pubkey(), None).await;
     assert!(env.send(&[ix], &[&o]).await.is_err());
     // Nobody but the owner disables.
-    let ix = disable_ix(key.pubkey(), o.pubkey(), key.pubkey());
+    let ix = disable_ix(key.pubkey(), o.pubkey(), key.pubkey(), read_created(&mut env, &key).await);
     assert_eq!(custom_err(env.send(&[ix], &[&key]).await.unwrap_err()), HAS_ONE);
     let held = float(&mut env, &key).await;
     env.warp(1).await;
@@ -1553,6 +1618,34 @@ async fn the_owner_disables_a_session_without_moving_money_and_revokes_later() {
     let ix = revoke_now(&mut env, o.pubkey(), o.pubkey(), key.pubkey(), None).await;
     env.send(&[ix], &[&o]).await.unwrap();
     assert_eq!(env.token_balance(env.owner_usdc).await, before + held);
+}
+
+#[tokio::test]
+async fn disable_names_the_slot_the_session_was_created_in() {
+    let mut env = setup().await;
+    env.ready().await;
+    let t = terms(&env);
+    let key = create(&mut env, &t).await.unwrap();
+    let o = env.owner.insecure_clone();
+    let first = read_created(&mut env, &key).await;
+    // In the creation slot: another slot is refused, the session's own works.
+    assert_eq!(env.slot().await, first);
+    let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey(), first + 1);
+    assert_eq!(custom_err(env.send(&[ix], &[&o]).await.unwrap_err()), code(ZkError::SessionStale));
+    let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey(), first);
+    env.send(&[ix], &[&o]).await.unwrap();
+    assert_eq!(session(&mut env, &key).await.unwrap().expiry_slot, 0);
+    // A disable names one grant: here the second one at the same address has its own creation slot.
+    env.warp(1).await;
+    let ix = revoke_now(&mut env, o.pubkey(), o.pubkey(), key.pubkey(), None).await;
+    env.send(&[ix], &[&o]).await.unwrap();
+    env.warp(2).await;
+    let expiry = env.slot().await + t.slots;
+    let ix = create_ix(o.pubkey(), env.owner_usdc, mint_key(), key.pubkey(), &t, expiry);
+    env.send(&[ix], &[&o]).await.unwrap();
+    let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey(), first);
+    assert_eq!(custom_err(env.send(&[ix], &[&o]).await.unwrap_err()), code(ZkError::SessionStale));
+    assert_eq!(session(&mut env, &key).await.unwrap().expiry_slot, expiry);
 }
 
 #[tokio::test]
@@ -1661,6 +1754,33 @@ async fn a_session_of_an_unknown_version_is_refused() {
     let o = env.owner.insecure_clone();
     let ix = revoke_now(&mut env, o.pubkey(), o.pubkey(), key.pubkey(), None).await;
     assert_eq!(custom_err(env.send(&[ix], &[&o]).await.unwrap_err()), unknown);
-    let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey());
+    let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey(), read_created(&mut env, &key).await);
     assert_eq!(custom_err(env.send(&[ix], &[&o]).await.unwrap_err()), unknown);
+}
+
+/// A session's close request names the position's creation slot as well as the session's.
+#[tokio::test]
+async fn a_session_close_request_names_the_account_it_is_for() {
+    let mut env = setup().await;
+    env.ready().await;
+    let t = terms(&env);
+    let key = create(&mut env, &t).await.unwrap();
+    open(&mut env, &key, 1, TIER).await.unwrap();
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    env.fill(1).await.unwrap();
+    let o = env.owner.pubkey();
+    let session = env.ctx.banks_client.get_account(session_key_of(&o, &key.pubkey())).await.unwrap().unwrap();
+    let created = ZkSession::try_deserialize(&mut session.data.as_slice()).unwrap().created_slot;
+    let life = env.life(1).await;
+    for (named, expected) in [(life + 1, Some(code(ZkError::AccountStale))), (life, None)] {
+        let ix = Instruction {
+            program_id: zk::ID,
+            accounts: position_accounts(&env, key.pubkey(), o, 1),
+            data: zk::instruction::RequestCloseSession { session_created_slot: created, account_created_slot: named }.data(),
+        };
+        let got = env.send(&[ix], &[&key]).await.err().map(custom_err);
+        assert_eq!(got, expected);
+    }
+    assert_eq!(env.account(1).await.status, Status::PendingClose);
 }

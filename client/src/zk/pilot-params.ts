@@ -37,7 +37,7 @@ export const PILOT_PARAMS = {
   maxPayoutMult: 10,
   /** Collateral tiers 100 / 1,000 / 10,000 USDC. */
   tiers: [100_000_000n, 1_000_000_000n, 10_000_000_000n],
-  /** Fees (USDC): open 1, close 0.5, keeper reward 1. All below the smallest tier. */
+  /** Fees (USDC): open 1, close 0.5, keeper reward 1. Fees are below the smallest tier; the keeper reward is at most the open fee. */
   openFee: 1_000_000n,
   closeFee: 500_000n,
   keeperReward: 1_000_000n,
@@ -144,7 +144,8 @@ export function validateParams(p: MarketParams): void {
   if (!(p.maxLev >= 1 && p.maxLev <= MAX_LEV_LIMIT)) fail(`maxLev must be in [1, ${MAX_LEV_LIMIT}]`);
   if (!(p.maxNotional >= 1n && p.maxNotional < amt)) fail("maxNotional must be in [1, 2^48)");
   if (!(p.maxPayoutMult >= 1)) fail("maxPayoutMult must be >= 1");
-  if (!(p.openFee < minTier && p.closeFee < minTier && p.keeperReward < minTier)) fail("fees and keeperReward must be below the smallest tier");
+  if (!(p.openFee < minTier && p.closeFee < minTier)) fail("fees must be below the smallest tier");
+  if (!(p.keeperReward <= p.openFee)) fail("keeperReward must not exceed openFee");
   if (!(p.forfeitPenaltyBps <= 10_000)) fail("forfeitPenaltyBps must be <= 10000");
   if (!(p.ratePerHour <= p.maxRatePerHour)) fail("ratePerHour exceeds maxRatePerHour");
   if (!(p.rangeLifetimeSecs > 0n && p.claimWindowSecs > 0n && p.settleWindowSecs > 0n)) fail("rangeLifetimeSecs, claimWindowSecs, settleWindowSecs must be > 0");

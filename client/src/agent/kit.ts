@@ -132,9 +132,9 @@ const usdcText = (v: bigint) => `${decimalAmount(v, 6)} USDC`;
 /** A Q64.64 price as a decimal with up to 6 places. */
 const priceText = (q64: bigint) => decimalAmount((q64 * 1_000_000n) >> 64n, 6);
 
-/** Rent-exempt minimum of a position account (the network's 6,960 lamports a byte, 128 bytes of overhead). One a session opens is 40 bytes longer. */
-export const accountRent = (program: ZkProgram, { sessionOpened = false } = {}): bigint =>
-  BigInt(128 + (program.account as any).zkAccount.size + (sessionOpened ? 40 : 0)) * 6_960n;
+/** Rent-exempt minimum of a position account (the network's 6,960 lamports a byte, 128 bytes of overhead), whoever opens it. */
+export const accountRent = (program: ZkProgram): bigint =>
+  BigInt(128 + (program.account as any).zkAccount.size) * 6_960n;
 
 /** The question put to the user, in full: what is opened, what is taken, what rent is locked. */
 export const openText = (p: OpenPlan): string =>
@@ -420,7 +420,7 @@ export class AgentKit {
     const marketId = await this.marketId(a.market as PublicKey);
     if (marketId === null) throw new Error("This position's market is not a market of this program.");
     if (Object.keys(a.status)[0] !== "done") throw new Error("This position is not settled yet.");
-    return this.exit("exit", account, await closeAccountIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId) }));
+    return this.exit("exit", account, await closeAccountIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), accountCreatedSlot: big(a.createdSlot) }));
   }
 
   /** Takes back the collateral of a position opened under other proofs than the program's (refund_outdated). Needs no proof or memo. */
@@ -486,7 +486,7 @@ export class AgentKit {
     await this.ask(`Close position ${account} on market ${marketId}.`);
     // The program reads the market's price at the request, so it needs the price accounts as they are now.
     const { remaining, pre } = await this.o.chain.closeAccess((await this.o.chain.market(marketId)).raw);
-    return this.exit("exit", account, [...pre, ...(await requestCloseIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), remaining }))]);
+    return this.exit("exit", account, [...pre, ...(await requestCloseIx(this.o.program, { marketId, owner: this.o.owner, accountId: big(a.accountId), accountCreatedSlot: big(a.createdSlot), remaining }))]);
   }
 
   /** Proves the payout and settles once the close has filled (or after a forfeit). */

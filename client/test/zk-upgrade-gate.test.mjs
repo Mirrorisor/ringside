@@ -493,11 +493,8 @@ test("--allow-new: a null program account is not a first deploy while its progra
 const longer = (n) => (a) => ({ data: Buffer.concat([a.data, Buffer.alloc(n)]) });
 test("unchanged keys do not excuse accounts the new build cannot read", async () => {
   const so = soFile(program()), base = { statuses: ["open"], elf: program() };
-  // 40 bytes is the session opener tail, so that case is a build without sessions.
-  const noSessions = join(tmp("idl-"), "idl.json");
-  writeFileSync(noSessions, JSON.stringify({ ...idl, instructions: idl.instructions.filter((i) => i.name !== "request_open_session") }));
   const cases = [
-    ["40 bytes longer", { tweak: longer(40) }, ["--idl", noSessions]],
+    ["40 bytes longer", { tweak: longer(40) }],
     ["one byte longer", { tweak: longer(1) }],
     ["not at the address its fields derive", { tweak: () => ({ pubkey: Keypair.generate().publicKey }) }],
   ];
@@ -510,14 +507,16 @@ test("unchanged keys do not excuse accounts the new build cannot read", async ()
   assert.equal(drained.code, 0, "drained accounts satisfy the drain: " + drained.text);
 });
 
-test("the 40-byte session opener tail is allowed only when the new build has sessions", async () => {
+test("an account of a build with sessions is exactly the IDL's length too", async () => {
   const withSessions = structuredClone(idl);
-  withSessions.instructions.push({ name: "request_open_session", discriminator: [1, 2, 3, 4, 5, 6, 7, 8], accounts: [], args: [] });
+  if (!withSessions.instructions.some((i) => i.name === "request_open_session")) {
+    withSessions.instructions.push({ name: "request_open_session", discriminator: [1, 2, 3, 4, 5, 6, 7, 8], accounts: [], args: [] });
+  }
   const file = join(tmp("idl-"), "idl.json");
   writeFileSync(file, JSON.stringify(withSessions));
   const flags = ["--so", soFile(program()), "--idl", file], base = { statuses: ["open"], elf: program() };
-  assert.equal((await check({ ...base, tweak: longer(40) }, flags, notNeeded)).code, 0);
-  assert.equal((await check({ ...base, tweak: longer(41) }, flags, notNeeded)).code, 1);
+  assert.equal((await check(base, flags, notNeeded)).code, 0);
+  assert.equal((await check({ ...base, tweak: longer(40) }, flags, notNeeded)).code, 1);
 });
 
 // ---- markets are read at their own addresses, not only from the listing ----

@@ -261,16 +261,23 @@ so any change to those requires regenerating them.
 
 An owner can let one other wallet, for example a keeper, keep a position's range fresh while the owner is offline:
 
-- `set_refresher(refresher)` (owner signs) creates `["zkrefresher", account]` holding the delegate and the position's commitment.
+- `set_refresher(refresher, account_created_slot)` (owner signs) creates `["zkrefresher", account]` holding the delegate, the
+  position's commitment and the account's `created_slot`, then 32 reserved bytes (177 bytes in all).
 - `refresh_delegated(lo, hi, i_proof, proof)` (delegate signs) runs exactly what `refresh` runs. The proof still binds the
   owner, account, `seq` and terms, so it is the same proof the owner would send.
-- `clear_refresher()` (owner signs) closes the entry and returns its rent, also after the position is closed.
+- `clear_refresher(account_created_slot)` (owner signs) closes the entry and returns its rent, also after the position is
+  closed. The value is checked against the entry's own.
 
 The delegate can only move the range: it cannot request a close, settle, or move money. To make refresh proofs it
 needs the position's opening (`posSecret`, side, size, salt), which the owner hands over off chain; that tells the
-delegate the side and size. A new position later opened at the same address does not inherit an old delegate:
-the entry is pinned to the commitment it was set for, and every open has a fresh salt, so a new one differs even
-with the same side and size.
+delegate the side and size. An entry applies to the position it was set for: `refresh_delegated` requires its
+commitment and its `created_slot` to be the account's.
+
+## Instructions that name the account
+
+`request_close`, `request_close_session`, `close_account`, `set_refresher` and `clear_refresher` carry no proof. Each takes
+`account_created_slot`, the `created_slot` of the account the signer read, and applies to that account only
+(`AccountStale` otherwise). `request_close_session` takes it beside `session_created_slot`.
 
 ## Session keys
 
@@ -293,7 +300,7 @@ such a client needs.
   like `request_open`, and both call one shared body, so the pause, the funding-limit check and the reserve top-up apply.
 - `refresh_session`, `request_close_session` and `settle_session` (session key signs) run exactly what `refresh`,
   `request_close` and `settle` run, on the owner's positions that this session opened, inside its listed markets and
-  tier cap. `manage_all` (off unless the owner sets it) extends refresh and settle to the owner's other positions in the
+  tier cap, on a market of the float's mint (`SessionWrongMint`). `manage_all` (off unless the owner sets it) extends refresh and settle to the owner's other positions in the
   same markets and tiers; both need a proof that only someone holding the position's opening can make. It never extends
   `request_close_session`, which needs no proof. A settlement pays only into the owner's associated token account, and the
   proof binds that account. `request_close_session` takes the market's price account as a remaining account, as
@@ -303,16 +310,17 @@ such a client needs.
 - `revoke_session(session_created_slot)` (owner or session key signs, expired, disabled or not, not in the creation slot)
   returns the rest of the float to a token account the owner owns, and all rent to the owner. When the session key signs,
   that account must be the owner's associated token account.
-- Every session instruction except `create_session` and `disable_session` also names `session_created_slot`, the slot its
-  session was created in, so a request signed before a session was revoked and re-created at the same address cannot land
-  on the new one.
-- Which session opened a position is kept in a 40-byte tail after the `ZkAccount` fields (session PDA, then its
-  `created_slot`), only on accounts a session opens: bytes 451 to 491, after a `ZkAccount` of 451 bytes. The `ZkAccount`
-  layout is unchanged, so accounts from before an upgrade stay readable.
+- Every session instruction except `create_session` also names `session_created_slot`, the slot its
+  session was created in, and applies to that session only.
+- Which session opened a position is kept in the account: `opener_session` (the session PDA, bytes 444 to 476) and
+  `opener_created_slot` (that session's `created_slot`, 476 to 484). Both are zero on a position the owner opened.
+- Every `ZkAccount` is 563 bytes. `created_slot` (bytes 484 to 492) is the slot the account was created in: the open
+  request sets it and nothing changes it. An `account_id` used again after `close_account` gets a later one, so it tells
+  the uses of one address apart. 71 reserved bytes follow.
 
 ### Session account layout
 
-A `ZkSession` starts with a version byte (1) and ends with 32 reserved bytes; a test in `programs/ringside_zk_perps`
+A `ZkSession` starts with a version byte (1) and ends with 64 reserved bytes; a test in `programs/ringside_zk_perps`
 pins its size and offsets. Revoke and disable read only the leading fields (version, bumps, owner, session key, mint,
 creation slot), at fixed offsets, and accept every version the program knows, so a later layout cannot strand a float.
 Open, refresh, close and settle accept the current version only. A build does not revoke or disable a session of a
@@ -330,7 +338,7 @@ the session's address and the slot the session was created in:
 `ringside-zk-session v1` is an HKDF label reserved for this use. The session's holder gets that set only: it opens and
 reads nothing else of the owner's. The session key itself is random and new for every grant. A session re-created at the
 same address has another slot and so another set (finding SE2-L2). A position a session opened carries the session's PDA
-and `created_slot` in its tail, so the owner can derive the set again from the position alone, also after a revoke, and
+and `created_slot` (`opener_session`, `opener_created_slot`), so the owner can derive the set again from the position alone, also after a revoke, and
 refresh, close and settle it. The keys exist once `create_session` has landed: reading `created_slot` at "confirmed" is
 enough, because an open must name the slot the program holds, and that is the slot the position stores. This holds only for openings made with these keys; the program cannot check that they were.
 While a session is live, the page does not drop a previous key or finish a key set-up that could leave those positions
@@ -350,7 +358,7 @@ Assume that whoever takes the session key also has its key set.
   run out, then let them be forfeited. In a test run, a float of 800 USDC and eight opens of 100 ended with the owner
   800 down, 792 of it in the LP and 8 with the key's holder.
 - **What the holder gains** is the keeper reward for forfeiting positions they opened themselves: with test parameters 1
-  USDC per 100 USDC tier, so about 1% of the float at most, less about 0.0043 SOL of account rent each, which goes to the
+  USDC per 100 USDC tier, so about 1% of the float at most, less about 0.0048 SOL of account rent each, which goes to the
   owner. The owner's float pays the open fee. The holder also gets any SOL the session key holds.
 - **The owner may be unable to settle a position the holder opened:** the holder can use a commitment that only they can
   open.
@@ -385,6 +393,11 @@ envelope. `version` counts changes. It starts at the creating slot times 2^20, n
 starts past any version an old tab read. Every call except `init_keyring` (put, remove, set, rekey and close) takes the
 `version` the client read and fails with `KeyringStale` otherwise, so a tab working from an old copy cannot overwrite
 newer state.
+
+Passkeys belong to the RP ID `app.ringsideperps.com` (`RINGSIDE_PASSKEY_RP_ID` in `client/src/zk/setup.ts`), which can
+never change once anyone has enrolled. Only app.ringsideperps.com and hosts under it can use them; the root site and its
+other subdomains can't. Any page on those hosts can ask a passkey for the secret that opens its envelope, so only
+Ringside's own code may be served there.
 
 The wallet-signature envelope is optional. Its key comes from the wallet's signature over a fixed Sign In With Solana
 text that names the site's host, the wallet, the program and the cluster, with no nonce or time

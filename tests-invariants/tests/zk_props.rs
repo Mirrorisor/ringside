@@ -290,7 +290,7 @@ proptest! {
         e.sweep_floor_reward = reward;
         e.marks[MARK_RING_LEN - 1] = MarkEntry { slot, q64: q };
         let raw = serialized(&e);
-        prop_assert_eq!(raw.len(), 8 + 1672);
+        prop_assert_eq!(raw.len(), 8 + 1736);
         prop_assert_eq!(&raw[1625..1657], &key[..]);
         prop_assert_eq!(raw[1657], paused as u8);
         prop_assert!(raw[1658..].iter().all(|b| *b == 0), "reserved bytes stay zero");
@@ -298,18 +298,24 @@ proptest! {
         prop_assert_eq!(serialized(&back), raw);
     }
 
-    /// ZkAccount and ZkMarket keep the sizes the client and keeper decode (8 + 443 and 8 + 385) for any field values. The proof
-    /// version is byte 435, right after the fields the first devnet program id had, then the key fingerprint; the last 7 bytes stay zero.
+    /// ZkAccount and ZkMarket keep the sizes the client and keeper decode (8 + 555 and 8 + 449) for any field values. The proof
+    /// version is byte 435, right after the fields the first devnet program id had, then the key fingerprint, the opener and the creation slot; the
+    /// last 71 bytes stay zero.
     #[test]
-    fn account_and_market_sizes_are_fixed(c in any::<u64>(), lo in any::<u128>(), hi in any::<u128>(), idx in any::<u128>(), seq in any::<u64>(), version in prop_oneof![Just(PROOF_VERSION), any::<u8>()], keys in prop_oneof![Just(KEYS_FINGERPRINT), any::<[u8; 8]>()]) {
+    fn account_and_market_sizes_are_fixed(c in any::<u64>(), lo in any::<u128>(), hi in any::<u128>(), idx in any::<u128>(), seq in any::<u64>(), version in prop_oneof![Just(PROOF_VERSION), any::<u8>()], keys in prop_oneof![Just(KEYS_FINGERPRINT), any::<[u8; 8]>()], session in any::<[u8; 32]>(), slot in any::<u64>(), born in any::<u64>()) {
         let mut a: ZkAccount = zeroed();
         (a.collateral, a.lo, a.hi, a.close_index, a.seq) = (c, lo, hi, idx, seq);
         (a.proof_version, a.keys_fingerprint) = (version, keys);
+        (a.opener_created_slot, a.created_slot) = (slot, born);
+        a.opener_session = anchor_lang::prelude::Pubkey::new_from_array(session);
         let raw = serialized(&a);
-        prop_assert_eq!(raw.len(), 8 + 443);
+        prop_assert_eq!(raw.len(), 8 + 555);
         prop_assert_eq!(raw[435], version);
         prop_assert_eq!(&raw[436..444], &keys[..]);
-        prop_assert!(raw[444..].iter().all(|b| *b == 0), "reserved bytes stay zero");
+        prop_assert_eq!(&raw[444..476], &session[..]);
+        prop_assert_eq!(&raw[476..484], &slot.to_le_bytes()[..]);
+        prop_assert_eq!(&raw[484..492], &born.to_le_bytes()[..]);
+        prop_assert!(raw[492..].iter().all(|b| *b == 0), "reserved bytes stay zero");
         let current = version == PROOF_VERSION && keys == KEYS_FINGERPRINT;
         prop_assert_eq!(a.proof_outdated(), !current);
         prop_assert_eq!(a.require_current_proof().is_err(), !current);
@@ -317,7 +323,7 @@ proptest! {
         let mut m: ZkMarket = zeroed();
         (m.funding_index, m.mark_q64, m.mark_slot) = (idx, hi, seq);
         let raw = serialized(&m);
-        prop_assert_eq!(raw.len(), 8 + 385);
+        prop_assert_eq!(raw.len(), 8 + 449);
         prop_assert_eq!(serialized(&ZkMarket::try_deserialize(&mut &raw[..]).unwrap()), raw);
     }
 }
