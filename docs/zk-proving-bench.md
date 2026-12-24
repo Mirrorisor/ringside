@@ -32,9 +32,9 @@ The bench page is `client/app/bench.html`. It is built only with `VITE_ZK_BENCH=
    ```
 
 3. On the phone, on the same Wi-Fi, open `http://<computer's LAN address>:4173/bench.html`. Type the phone model and browser in the label box, pick 5 warm runs, and pick the phone's class and a 280-proof ladder, then tap **Run the bench**. Keep the tab in front, plugged in, until it says Done (several minutes with the full ladder).
-4. Tap **Copy table** and paste it under the phone's heading in Results below. **Copy report (JSON)** gives every single run.
+4. Tap **Copy table** (or select the table below the buttons) and paste it under the phone's heading in Results below. **Copy report (JSON)** gives every single run.
 
-`?runs=5&ladder=280&class=budget&label=Pixel%207` in the address presets the form. A plain `http://` address is enough for the bench; the screen wake lock needs HTTPS, so keep the screen on by hand.
+`?runs=5&ladder=280&class=budget&label=Pixel%207` in the address presets the form. A plain `http://` address is enough to run the bench, but the browser then blocks the Copy buttons and the screen wake lock: select the table by hand, and keep the screen on yourself.
 
 ## Run it in Node
 
