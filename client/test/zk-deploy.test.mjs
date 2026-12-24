@@ -245,3 +245,19 @@ test("path B: every market needs a label from ZK_MARKETS, and a label names its 
   assert.deepEqual(labelled(rows, "A:SOL,B:WIF").map((r) => [r.id, r.label, r.tier]), [[1, "SOL", "major"], [2, "WIF", "memecoin"]]);
   assert.throws(() => labelled(rows, "A:SOL"), /market 2 .*no label/);
 });
+
+test("the founder steps are one line each, ask for the new program's address only, and validate the web server before starting it", () => {
+  const d = readFileSync(new URL("../../docs/zk-bls12381-cutover.md", import.meta.url), "utf8");
+  const s = d.slice(d.indexOf("### Founder steps, one line each"), d.indexOf("## Mainnet"));
+  const blocks = [...s.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1].trimEnd());
+  assert.ok(blocks.length >= 20);
+  for (const b of blocks) assert.ok(!b.includes("\n"), b.slice(0, 80));
+  assert.deepEqual([...new Set(blocks.join("\n").match(/<[A-Z_0-9]+>/g))], ["<NEW_PROGRAM_ADDRESS>"]);
+  const at = (needle) => blocks.findIndex((b) => b.includes(needle));
+  assert.equal(at("zk-cutover-check.mjs"), 1, "the read-only check of the old program comes first, after the settings");
+  assert.ok(at("zk-restart-markets.mjs save") < at("zk-restart-markets.mjs block"), "the markets are saved before they are blocked");
+  assert.ok(at("cp -a /opt/ringside/zk-pilot/.") > 0 && at("cp -a /opt/ringside/zk-pilot/.") < at("rsync -a dist-app"), "the old page is kept before the new one is copied");
+  assert.ok(at("caddy validate") > 0 && at("caddy validate") < at("up -d --no-deps caddy"));
+  assert.match(s, /reload the page/);
+  for (const [, script] of blocks.join("\n").matchAll(/(?:node |scripts\/)([a-z-]+\.mjs)/g)) assert.ok(existsSync(new URL(`../scripts/${script}`, import.meta.url)), script);
+});

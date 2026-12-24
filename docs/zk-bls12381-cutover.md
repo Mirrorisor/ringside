@@ -359,6 +359,191 @@ The old program and its accounts are never written by steps 2 to 8, so going bac
   be used again ("use a new Program Id"), so a retry needs a new program key and a new build.
 - **After a position is open on the new program,** do not close it. Fix forward with `scripts/zk-upgrade.sh`, under its drain check.
 
+### Founder steps, one line each
+
+Path B above, as single lines to paste, in order. Where they differ from the text above, follow these. Fill in **one** thing, the new
+program's address, in step 0. No line holds a key or a seed phrase: keys are files, named by path. ⚠ marks a step that changes what is
+live or spends SOL: get the founder's go-ahead first. Rehearsed on a local validator only; the **[droplet]** Docker and Caddy lines have
+never been run.
+
+**Before you start** (laptop): the release on `main` must hold these steps and `client/scripts/zk-restart-markets.mjs`. Agave 4.3.0 or
+later (`solana`, `solana-test-validator`, `spl-token`), `cargo-build-sbf` with `--arch`, `anchor`
+0.31.1, node 22, `ssh` to the droplet; in `~/zk-devnet/` the files `deploy-wallet.json`, `authority.json`, `new-program.json` (the new
+program's key) and the folder `circuit-freeze-v1` (the kept proving files).
+
+**SOL.** Deploy wallet: the first deploy costs **6.468847 SOL** (program data 6.46303512, program account 0.00114144, the rest fees;
+928,424 bytes, measured on a local validator). Hold **7 SOL**. Authority: **0.01916 SOL per market** to create (0.154 SOL for eight),
+plus about 0.02 SOL a day for each running keeper's marks. Hold **1 SOL**. A later upgrade needs about 6.47 SOL again for its buffer,
+which comes back.
+
+**0. [laptop]** write the settings file. Replace `<NEW_PROGRAM_ADDRESS>`, nothing else. Prints the same address twice. Instant.
+
+```bash
+printf '%s\n' 'export ID=<NEW_PROGRAM_ADDRESS>' 'export OLD=5W81v1LjznaK8m4cbxLVeFUgzF1w8hjRwze2fzPpPbUM' 'export RPC=https://api.devnet.solana.com' 'export HOST=root@app.ringsideperps.com' 'export REPO=$HOME/ringside-zk' 'export KEYS=$HOME/zk-devnet/circuit-freeze-v1' > ~/zk-devnet/cutover.env && . ~/zk-devnet/cutover.env && echo $ID && solana address -k ~/zk-devnet/new-program.json
+```
+
+#### Read-only and local (safe to stop after any of these)
+
+**1. [laptop]** check the real old program on devnet (read only). About 3 minutes. Prints `N market(s). ZkAccounts by status: ...`, which
+markets take new opens, and, while any account is not `Done`, `NOT READY: ... still need a proof`. That last line and a failing exit are
+expected here. Stop if it prints `cannot be decoded`, `no program`, or a count error.
+
+```bash
+. ~/zk-devnet/cutover.env && cd $REPO && git fetch origin && git checkout -B zk-restart origin/main && echo "export REL=$(git rev-parse HEAD)" >> ~/zk-devnet/cutover.env && git show origin/zk-devnet-deploy-v6:target/idl/ringside_zk_perps.json > ~/zk-devnet/live-idl.json && cd client && npm ci && npm run build && node scripts/zk-cutover-check.mjs --rpc $RPC --program $OLD --skip-local --idl ~/zk-devnet/live-idl.json
+```
+
+**2. [laptop]** save the old markets and their parameters (read only; it must be done before step 9). 1 minute. One `market ...` line
+each, the mint, and the LP seed the new markets need. If it says a market has no label, that market is not in the droplet's
+`ZK_MARKETS`: stop.
+
+```bash
+. ~/zk-devnet/cutover.env && cd $REPO/client && node scripts/zk-restart-markets.mjs save --rpc $RPC --program $OLD --idl ~/zk-devnet/live-idl.json --labels "$(ssh $HOST "sed -n 's/^ZK_MARKETS=//p' /opt/ringside/ringside/deploy/zk-social.env")" --out ~/zk-devnet/old-markets.json
+```
+
+**3. [laptop]** set the new id, build, and check the proving files. About 5 minutes. Ends with `928424` and a hash (the hash depends on
+the id, so there is none to compare with). Stop on any other size unless the release has changed the program.
+
+```bash
+. ~/zk-devnet/cutover.env && cd $REPO && sed -i "s/^declare_id!(\"[A-Za-z0-9]*\");/declare_id!(\"$ID\");/" programs/ringside_zk_perps/src/lib.rs && sed -i "/^\[programs.devnet\]/,/^\[programs.mainnet\]/ s/^ringside_zk_perps = \".*\"/ringside_zk_perps = \"$ID\"/" Anchor.toml && grep -q "$ID" programs/ringside_zk_perps/src/lib.rs && (cd $KEYS && sha256sum --quiet -c SHA256SUMS) && mkdir -p zk/build && cp -R $KEYS/. zk/build/ && (cd zk && npm ci && npm run check-vk) && (. scripts/sbf-common.sh && require_sbf_toolchain && sbf_build -p ringside_zk_perps -- --features devnet && require_sbpfv3 target/deploy/ringside_zk_perps.so) && git commit -qam "devnet: new private program id" && stat -c %s target/deploy/ringside_zk_perps.so && sha256sum target/deploy/ringside_zk_perps.so
+```
+
+**4. [laptop]** real proofs against this build on a local validator. 1 minute. Prints `[zk-int] PASS`.
+
+```bash
+. ~/zk-devnet/cutover.env && cd $REPO/client && ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int
+```
+
+**5. [laptop]** build the new page. 1 minute. Prints `✓ built`. Check `client/.env` holds no other `VITE_ZK_*` value. If the droplet's
+`zk.env` sets `ZK_CONNECT_SRC`, put that RPC in `RPC` in step 0 instead.
+
+```bash
+. ~/zk-devnet/cutover.env && cd $REPO/client && npm run zk:artifacts && VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_RINGSIDE_DOMAIN=app.ringsideperps.com VITE_ZK_PROGRAM_ID=$ID VITE_ZK_RPC=$RPC VITE_ZK_MARKET=1 VITE_ZK_AUTHORITY=$(solana-keygen pubkey ~/zk-devnet/authority.json) npx vite build
+```
+
+**6. [laptop]** the gates for a first deploy, and the price of it (read only). 1 minute. Two `READY:` lines, the rent for 928469 bytes
+(6.46303512 SOL; if devnet says otherwise, fund for what it says), and both balances. To add devnet SOL:
+`solana airdrop 2 ~/zk-devnet/deploy-wallet.json --url devnet` (rate limited) or a devnet faucet.
+
+```bash
+. ~/zk-devnet/cutover.env && cd $REPO && node client/scripts/zk-cutover-check.mjs --rpc $RPC --program $ID --so target/deploy/ringside_zk_perps.so --allow-new && node client/scripts/zk-curve-size-check.mjs --rpc $RPC && solana rent 928469 --url devnet && solana balance -k ~/zk-devnet/deploy-wallet.json --url devnet && solana balance -k ~/zk-devnet/authority.json --url devnet
+```
+
+**7. [laptop]** copy the settings to the droplet (no key in them). Instant.
+
+```bash
+. ~/zk-devnet/cutover.env && scp ~/zk-devnet/cutover.env $HOST:/opt/ringside/cutover.env
+```
+
+**8. [droplet]** note what is running (read only). 1 minute. The checked out commit and the running containers. Do not run
+`deploy/update.sh` from here until step 20.
+
+```bash
+cd /opt/ringside/ringside && git status -sb | head -5 && git log --oneline -1 && cd deploy && docker compose --profile zk ps
+```
+
+#### The switch (go-ahead needed)
+
+**9. ⚠ [laptop]** block new opens on the old program, for good. 1 minute. `set_params: market N ok` for each. Testers now see
+"Simulation failed." on an open. Rollback: the same line with `restore` in place of `block`. Safe to stop after it.
+
+```bash
+. ~/zk-devnet/cutover.env && cd $REPO/client && node scripts/zk-restart-markets.mjs block --rpc $RPC --program $OLD --idl ~/zk-devnet/live-idl.json --keypair ~/zk-devnet/authority.json --from ~/zk-devnet/old-markets.json
+```
+
+**10. ⚠ [droplet]** keep the running images, and move the old keeper into its own container with today's image and settings. 2 minutes.
+The last lines are its log: `keeper up: ...`. Rollback: `docker rm -f zk-keeper-old && docker compose --profile zk up -d --no-build zk-keeper`.
+Safe to stop after it.
+
+```bash
+cd /opt/ringside/ringside/deploy && for i in zk-keeper social web; do docker image inspect ringside-$i:old >/dev/null 2>&1 || docker tag ringside-$i:local ringside-$i:old; done && docker compose --profile zk run -d --no-deps --name zk-keeper-old zk-keeper && docker update --restart unless-stopped zk-keeper-old && docker compose --profile zk stop zk-keeper && sleep 30 && docker logs --tail 20 zk-keeper-old
+```
+
+**11. [droplet]** keep the old page with its proving files, **before** anything new is copied. Instant. Lists `private.html zk assets`.
+Changes nothing live.
+
+```bash
+[ -e /opt/ringside/zk-pilot-old/private.html ] || { mkdir -p /opt/ringside/zk-pilot-old && cp -a /opt/ringside/zk-pilot/. /opt/ringside/zk-pilot-old/; }; ls /opt/ringside/zk-pilot-old
+```
+
+**12. [droplet]** get the release code and build the images, without starting any. Several minutes. Nothing live changes. If the merge
+refuses, stop. Rollback: `git checkout --detach $(cat /opt/ringside/pre-cutover.commit)`.
+
+```bash
+. /opt/ringside/cutover.env && cd /opt/ringside/ringside && { [ -s /opt/ringside/pre-cutover.commit ] || git rev-parse HEAD > /opt/ringside/pre-cutover.commit; } && git fetch origin && git checkout main && git merge --ff-only $REL && cd deploy && docker compose --profile zk build social zk-keeper zk-faucet caddy
+```
+
+**13. [droplet]** validate the web server's config. Under a minute. Must print `Valid configuration`. **If it does not, stop: do not
+start or reload the web server.** A file Caddy rejects takes the whole site down.
+
+```bash
+cd /opt/ringside/ringside/deploy && docker compose run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+```
+
+**14. ⚠ [droplet]** start the new web server: it adds `/private-old/`, and it serves the release's build of the main app too. 1 minute,
+with a few seconds of downtime. Two `HTTP/2 200` lines. Open `https://app.ringsideperps.com/private-old/` with a wallet that has a
+position and see it listed. Rollback: `docker tag ringside-web:old ringside-web:local && docker compose up -d --no-build --no-deps caddy`.
+
+```bash
+cd /opt/ringside/ringside/deploy && docker compose up -d --no-deps caddy && sleep 10 && curl -sI https://app.ringsideperps.com/private-old/ | head -1 && curl -sI https://app.ringsideperps.com/private-old/zk/open_final.zkey | head -1
+```
+
+**15. ⚠ [laptop]** deploy the new program. Spends the SOL above. Time on devnet not measured; allow 10 minutes. Ends with
+`Program Id:` and your address, and `Data Length: 928424`. If it stops halfway, run the same line again. To give up: see "If a step
+fails". Safe to stop after it: nothing uses the program yet.
+
+```bash
+. ~/zk-devnet/cutover.env && cd $REPO && { [ -f ~/zk-devnet/buffer.json ] || solana-keygen new --no-bip39-passphrase --silent -o ~/zk-devnet/buffer.json; } && solana program deploy target/deploy/ringside_zk_perps.so --program-id ~/zk-devnet/new-program.json --buffer ~/zk-devnet/buffer.json --keypair ~/zk-devnet/deploy-wallet.json --url devnet && solana program show $ID --url devnet
+```
+
+**16. ⚠ [laptop]** mint the LP seed (test USDC) and create the same markets with the same parameters. 3 minutes. Ends with a
+`ZK_MARKETS=...` line. The second line can be run again; the first mints again each time (test tokens).
+
+```bash
+. ~/zk-devnet/cutover.env && MINT=$(node -p "require('$HOME/zk-devnet/old-markets.json').markets[0].mint") && LP=$(node -p "require('$HOME/zk-devnet/old-markets.json').markets.reduce((n,m)=>n+(m.tier==='major'?1000000:300000),0)") && ATA=$(spl-token address --token $MINT --owner $(solana-keygen pubkey ~/zk-devnet/authority.json) --verbose --url devnet | awk '/[Aa]ssociated/{print $NF}') && spl-token mint $MINT $LP $ATA --mint-authority ~/zk-devnet/authority.json --fee-payer ~/zk-devnet/authority.json --url devnet
+```
+
+```bash
+. ~/zk-devnet/cutover.env && cd $REPO/client && node scripts/zk-restart-markets.mjs create --rpc $RPC --program $ID --keypair ~/zk-devnet/authority.json --admin-keypair ~/zk-devnet/deploy-wallet.json --from ~/zk-devnet/old-markets.json --out ~/zk-devnet/new-markets.env && scp ~/zk-devnet/new-markets.env $HOST:/opt/ringside/new-markets.env
+```
+
+**17. ⚠ [droplet]** point the services at the new program, take the old page off `/private`, and start them. 2 minutes. Prints the new
+id and markets, then the logs: `keeper up: ...`. `/private` is down until step 18, so have step 18 ready.
+
+```bash
+. /opt/ringside/cutover.env && cd /opt/ringside/ringside/deploy && for f in zk.env zk-social.env; do [ -e /opt/ringside/$f.pre-cutover ] || cp $f /opt/ringside/$f.pre-cutover; done && sed -i "s/^ZK_PROGRAM_ID=.*/ZK_PROGRAM_ID=$ID/" zk.env zk-social.env && sed -i "s/^ZK_MARKETS=.*/$(cat /opt/ringside/new-markets.env)/" zk-social.env && grep -E "^ZK_(PROGRAM_ID|MARKETS)=" zk.env zk-social.env && rm -rf /opt/ringside/zk-pilot/* && docker compose --profile zk up -d social zk-keeper zk-faucet && sleep 30 && docker compose --profile zk logs --tail 10 zk-keeper social
+```
+
+**18. ⚠ [laptop]** put the new page at `/private`. 2 minutes. Then open it, check there is no "don't match" notice, and open, refresh,
+close and settle the smallest position.
+
+```bash
+. ~/zk-devnet/cutover.env && cd $REPO/client && rsync -a dist-app/private.html dist-app/zk dist-app/assets $HOST:/opt/ringside/zk-pilot/
+```
+
+Rollback of steps 17 and 18, while nobody has a position on the new program:
+
+```bash
+cd /opt/ringside/ringside/deploy && cp /opt/ringside/zk.env.pre-cutover zk.env && cp /opt/ringside/zk-social.env.pre-cutover zk-social.env && rm -rf /opt/ringside/zk-pilot/* && cp -a /opt/ringside/zk-pilot-old/. /opt/ringside/zk-pilot/ && docker rm -f zk-keeper-old && docker tag ringside-zk-keeper:old ringside-zk-keeper:local && docker tag ringside-social:old ringside-social:local && docker compose --profile zk up -d --no-build social zk-keeper zk-faucet
+```
+
+**19.** Tell testers: *positions opened before the switch are at `https://app.ringsideperps.com/private-old/` (same wallet, same
+sign-in). After "Settle and collect" there, reload the page: the card can keep showing its old state although it went through.*
+
+**20. [laptop]** watch the old program until every account is `Done` (read only; any time).
+
+```bash
+. ~/zk-devnet/cutover.env && cd $REPO/client && node scripts/zk-cutover-check.mjs --rpc $RPC --program $OLD --skip-local --idl ~/zk-devnet/live-idl.json
+```
+
+**21. ⚠ [droplet]** only then, retire the old keeper and page. Instant.
+
+```bash
+docker rm -f zk-keeper-old && rm -rf /opt/ringside/zk-pilot-old/*
+```
+
+**A later page-only change** (the program unchanged): on the laptop bring the release into the `zk-restart` branch
+(`git fetch origin && git merge origin/main`), then run steps 5 and 18 again.
+
 ## Mainnet
 
 Not covered here. Mainnet needs the multi-party ceremony (which must now be run on BLS12-381), SIMD-0388 active on mainnet-beta, and
