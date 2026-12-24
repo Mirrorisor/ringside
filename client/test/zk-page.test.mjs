@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import {
   initialState, reduce, randomAccountId, sameSignature, openPreview, positionView, rangeBar, graceSecondsLeft, lateClaim, SLOT_SECS,
   selfFillDue, selfFillTargets, selfFillOffer, isLateOpen, claimRows, SELF_FILL_AFTER_SLOTS, STUCK_OPEN_SLOTS, SELF_FILL_FINAL_ERRORS,
+  programLayoutMatches,
 } from "../dist/zk/page/state.js";
 import { COPY, REQUIRED_STATEMENTS, statusLabel, graceText, shortAddr, fmtUsdc } from "../dist/zk/page/copy.js";
 
@@ -1150,4 +1151,40 @@ test("zk-page: refresh, settle, reveal and prove-thesis take the opening from th
   assert.match(src, /const keysOf = [^\n]*keySets\[keyFor\.get\([^\n]*\?\.keys \?\? signedIn\(\);/);
   assert.match(src, /const signedIn = \(\): KeyMaterial => \{ if \(!keys\) throw new Error\("Sign in again/);
   assert.match(src.slice(a, src.indexOf("\n}\n", a)), /zkAccount\.fetch\(pk\)[\s\S]*positionOpening\(keysOf\(pk\), pk, Uint8Array\.from\(a\.memo\)\)/);
+});
+
+test("the page requires the market extension to be the size its IDL says", () => {
+  assert.equal(programLayoutMatches(new Uint8Array(1744), 1744), true);
+  for (const data of [new Uint8Array(1680), new Uint8Array(1745), new Uint8Array(0), null]) assert.equal(programLayoutMatches(data, 1744), false, String(data?.length));
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const between = (a, b) => main.slice(main.indexOf(a), main.indexOf(b, main.indexOf(a)));
+  assert.match(main, /size\("zkMarketExt"\)/, "the size comes from the IDL");
+  const poll = between("async function poll(", "\n}");
+  assert.ok(poll.indexOf("programConfirmed(") >= 0 && poll.indexOf("programConfirmed(") < poll.indexOf("readMarkets("), "checked before anything is decoded");
+  assert.match(between("async function doOpen(", "const used = signedIn()"), /await programConfirmed\(/, "and before an open");
+});
+
+test("a page and program that do not match offer nothing, and stay that way", () => {
+  let s = ready([]);
+  s = reduce(s, { type: "program-mismatch" });
+  assert.equal(s.step, "program-mismatch");
+  assert.deepEqual([s.positions, s.closable, s.reclaimable, s.outdated, s.busy, s.confirm], [[], [], [], [], null, null]);
+  for (const e of [{ type: "scanned", entries: [] }, { type: "keys-ready" }, { type: "connected", address: "T" }, { type: "disconnect" }, { type: "error", message: "x" }]) assert.equal(reduce(s, e).step, "program-mismatch", e.type);
+  assert.match(COPY.programMismatch, /do not match/);
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  assert.match(view, /s\.step === "program-mismatch"\) out\.push\([^\n]*COPY\.programMismatch/);
+});
+
+test("a failed scan is shown, whatever the page was doing, until a scan succeeds", () => {
+  let s = reduce(ready([]), { type: "scan-failed", message: "node is behind" });
+  assert.deepEqual([s.step, s.scanError], ["ready", "node is behind"]);
+  s = reduce(s, { type: "busy", label: "x" });
+  s = reduce(s, { type: "idle" });
+  assert.equal(s.scanError, "node is behind");
+  s = reduce(s, { type: "scanned", entries: [] });
+  assert.equal(s.scanError, null);
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.match(main.slice(main.indexOf("async function poll("), main.indexOf("// ---- actions")), /catch \(e\) \{ dispatch\(\{ type: "scan-failed", message: msg\(e\) \}\); \}/);
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  assert.match(view, /s\.scanError\) out\.push/);
 });

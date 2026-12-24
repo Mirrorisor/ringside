@@ -153,18 +153,20 @@ export function mount(root: HTMLElement, watchtowerConfigured = false) {
         h("p", { class: "muted" }, COPY.admin)),
     ]);
 
-    paint("keyring", JSON.stringify([kr.panel, kr.code, kr.manage ?? null, s.step, marketsLoaded(s)]), () => keyringCard(kr, hd, s.step === "needs-signin" && marketsLoaded(s)), false);
+    paint("keyring", JSON.stringify([kr.panel, kr.code, kr.manage ?? null, s.step, marketsLoaded(s)]), () => (s.step === "program-mismatch" ? [] : keyringCard(kr, hd, s.step === "needs-signin" && marketsLoaded(s))), false);
 
     const signInShown = walletSignInAllowed(kr.panel);
-    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.busy}|${s.sessionsUnread}|${walletLabel}|${marketsLoaded(s)}|${signInShown}`, () => {
+    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.scanError}|${s.busy}|${s.sessionsUnread}|${walletLabel}|${marketsLoaded(s)}|${signInShown}`, () => {
       const out: Node[] = [];
       if (s.step === "unconfigured") out.push(h("section", { class: "card" }, h("h2", null, "Not configured"), h("p", null, COPY.notConfigured), s.missing.length ? h("p", { class: "muted" }, `Missing: ${s.missing.join(", ")}`) : null));
       else if (s.step === "disconnected" || s.step === "connecting") out.push(h("section", { class: "card" }, h("h2", null, "Connect"), h("p", null, "Connect a Solana wallet on devnet to see or open private positions."), walletLabel ? h("p", { class: "muted" }, walletLabel) : null));
       else if ((s.step === "needs-signin" || s.step === "signing") && signInShown) out.push(h("section", { class: "card" }, h("h2", null, "Unlock your positions"), h("p", null, COPY.signIn), h("p", { class: "muted" }, COPY.keysMemory),
         h("button", { class: "primary", onclick: hd.signIn, disabled: s.step === "signing" || !marketsLoaded(s) }, s.step === "signing" ? "Waiting for your wallet…" : !marketsLoaded(s) ? "Loading markets…" : "Sign in")));
       else if (s.step === "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("h2", null, "This wallet can't hold private positions"), h("p", { class: "err" }, COPY.unstableWallet)));
+      else if (s.step === "program-mismatch") out.push(h("section", { class: "card", role: "alert" }, h("h2", null, "This page and the program don't match"), h("p", { class: "err" }, COPY.programMismatch)));
       else if (s.step === "scanning") out.push(h("section", { class: "card" }, h("p", null, "Looking for your positions on chain…")));
       if (s.busy) out.push(h("section", { class: "card", role: "status" }, h("p", null, h("b", null, s.busy))));
+      if (s.scanError) out.push(h("section", { class: "card", role: "alert" }, h("p", { class: "err" }, `Your positions could not be read just now, so what is shown may be out of date: ${s.scanError}`)));
       if (s.step === "ready" && s.sessionsUnread) out.push(h("section", { class: "card", role: "status" }, h("p", null, SESSIONS_UNREAD_COPY)));
       if (s.error && s.step !== "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("p", { class: "err" }, s.error)));
       return out;

@@ -247,6 +247,7 @@ Caddy serves `/private` from `/opt/ringside/zk-pilot` (mounted at `/srv/zk-pilot
 
 ### 9. Verify
 
+- The page and the program are the same build. The market extension on chain must have the size the page's IDL gives it, 1744 bytes: `solana account <ext address> -u devnet` shows `Length: 1744 (0x6d0) bytes` (the address is `["zkmktext", market]` of the program in `VITE_ZK_PROGRAM_ID`). The page reads this once per load and before an open; if it differs, or there is no such account, it says that the page and the program don't match and offers no action.
 - `https://<app domain>/private` shows the banner "This is a devnet pilot...". Open the browser console and check for Content-Security-Policy violations (the CSP is untested against a real build until this step; if wasm or the RPC is blocked, fix `deploy/Caddyfile` or `ZK_CONNECT_SRC`).
 - Connect a devnet wallet and give it test USDC: `spl-token create-account $MINT --owner <wallet address> --fee-payer $AUTH --url devnet`, then `spl-token mint $MINT 1000 <the token account it printed> --mint-authority $AUTH --fee-payer $AUTH --url devnet`. Sign in and open the smallest tier. A fill takes up to ~20 s (it needs a mark newer than the request).
 - `docker compose logs zk-keeper` shows `fillOpen`.

@@ -78,6 +78,7 @@ export const COPY = {
   shareNoViewKey: "That wallet has not set up private viewing yet. Ask its owner to open this page and unlock their private positions once, then share again.",
   sharedWithYou: "Shared with you",
   sharedWithYouNote: "Positions other wallets chose to show you. Only you can read them, and only on this device after you unlock your private positions.",
+  programMismatch: "This page and the program do not match, so nothing can be read or sent from here. Reload the page; if this stays, it has to be updated.",
   unstableWallet: "This wallet signs differently each time, so it can't hold private positions. Use a standard wallet such as Phantom, Backpack or Solflare.",
   priceMoved: "The price moved while you were confirming. Try again.",
   priceUnavailable: "This market's price feed has no fresh price right now, so the page cannot price a trade. Try again in a minute.",

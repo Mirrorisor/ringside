@@ -9,11 +9,11 @@ import { Connection, PublicKey, SendTransactionError, Transaction, TransactionMe
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import {
   signInMessageV2, viewKeyFingerprint, deriveKeys, newOpening, positionOpening, sealShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  findKeySet, sessionKeySets, sessionOpeners, openersOrLast, openerFor, openerOf, type AccountOpener, liveSessions, SESSION_LIVE_COPY, legacySeed, openShareAny, payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, settleAndCloseIx, closeAccountIx, parsePriorityFee, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
+  findKeySet, sessionKeySets, sessionOpeners, openersOrLast, openerFor, openerOf, type AccountOpener, liveSessions, SESSION_LIVE_COPY, legacySeed, openShareAny, payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, marketExtPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, settleAndCloseIx, closeAccountIx, parsePriorityFee, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
-import { SELF_FILL_FINAL_ERRORS, initialState, marketIdsToRead, marketListed, openOffered, openPreview, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
+import { SELF_FILL_FINAL_ERRORS, initialState, marketIdsToRead, marketListed, openOffered, openPreview, programLayoutMatches, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
 import { refundChecks as newRefundChecks, refundOutdatedPosition } from "../../src/zk/page/outdated";
@@ -389,14 +389,28 @@ async function readMarkets() {
   if (last.status === "rejected") throw last.reason;
 }
 
+let layoutConfirmed = false;
+/**
+ * Asked once per page load, before anything is decoded or opened: the selected market's extension must have the size this page's IDL
+ * gives it. False dispatches the mismatch, which is final for this page. A failed read throws and is asked again next time.
+ */
+async function programConfirmed(): Promise<boolean> {
+  if (layoutConfirmed || !marketIdsToRead(state).length) return true;
+  const { connection: conn, program: p } = chainSetup();
+  const ext = await conn.getAccountInfo(marketExtPda(p.programId, marketKey(state.marketId)), "confirmed");
+  if (!programLayoutMatches(ext?.data ?? null, p.coder.accounts.size("zkMarketExt"))) { dispatch({ type: "program-mismatch" }); return false; }
+  return (layoutConfirmed = true);
+}
+
 async function poll() {
-  if (!external || !keys || state.step === "signing" || state.step === "needs-signin") return;
+  if (!external || !keys || state.step === "signing" || state.step === "needs-signin" || state.step === "program-mismatch") return;
   try {
+    if (!await programConfirmed()) return;
     await readMarkets();
     dispatch({ type: "scanned", ...await scan() });
     void autoRefresh();
     void readClaims();
-  } catch (e) { if (state.step === "scanning") dispatch({ type: "error", message: msg(e) }); }
+  } catch (e) { dispatch({ type: "scan-failed", message: msg(e) }); }
 }
 
 // ---- actions --------------------------------------------------------------------------------------------------------------------
@@ -424,6 +438,7 @@ async function doOpen() {
     const job = prover.session();
     const { program: p, connection: conn } = chainSetup();
     const owner = external!.owner;
+    if (!await programConfirmed()) return;
     const used = signedIn();
     const same = sameSession();
     /** The open rule (opengate.ts), on the chain as read now. */
