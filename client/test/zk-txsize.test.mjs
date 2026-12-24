@@ -117,6 +117,11 @@ test("the counter's model of today's request_open and settle is the client's own
   assert.equal(signedLen(owner, plain), 811);
 });
 
+test("ticket mode carries the key that may spend the funding ticket", () => {
+  const data = (kind) => poolTxShape(kind, { sealedOutputs: 1 }).instructions.at(-1).data;
+  assert.equal(data("fund-ticket") - data("mint-payout"), 32);
+});
+
 test("transact data size follows the spec's field list", () => {
   assert.equal(transactDataBytes({ sealedOutputs: 2 }), 8 + 192 + 32 + 32 + 64 + 64 + 8 + 1 + 32 + 2 * 112);
   assert.equal(transactDataBytes({ sealedOutputs: 0, approvedRoot: false }), 8 + 192 + 32 + 32 + 64 + 64 + 8 + 1);

@@ -158,7 +158,9 @@ export const POOL_TX_ACCOUNTS: Record<PoolTx, { signers: string[]; accounts: str
 function dataBytes(kind: PoolTx, o: PoolOptions): number {
   switch (kind) {
     case "deposit": case "transact": case "withdraw": case "fund-ticket": case "mint-payout":
-      return transactDataBytes(kind === "fund-ticket" || kind === "mint-payout" ? { ...o, sealedOutputs: Math.min(o.sealedOutputs ?? 2, 1) as 0 | 1 } : o);
+      // Ticket mode also carries the fresh owner key the ticket is for (spec section 7).
+      return transactDataBytes(kind === "fund-ticket" || kind === "mint-payout" ? { ...o, sealedOutputs: Math.min(o.sealedOutputs ?? 2, 1) as 0 | 1 } : o)
+        + (kind === "fund-ticket" ? FIELD : 0);
     case "open-from-ticket": return openFromTicketDataBytes(o);
     case "settle-to-pool": return settleDataBytes();
     case "request-open-today": return requestOpenDataBytes();

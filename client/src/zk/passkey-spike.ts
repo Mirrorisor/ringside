@@ -160,7 +160,7 @@ function done(step: SpikeStep["step"], r: PasskeyPrf, atCreate?: boolean): Spike
 function refused(step: SpikeStep["step"], e: unknown): SpikeStep {
   const err = passkeyErrorFrom(e);
   const d = err.detail as { name?: unknown } | undefined;
-  return { step, ok: false, code: err.code, error: typeof d?.name === "string" ? d.name : err.name };
+  return { step, ok: false, code: err.code, error: errorName(d?.name ?? err.name) };
 }
 
 /** Makes a test passkey as the private page makes one (createPasskey), with input A. `made` gets its raw id. */
@@ -193,6 +193,11 @@ export async function spikeUnlock(p: { rpId: string; input: "a" | "b"; allow?: U
 }
 
 // ---- the verdict ------------------------------------------------------------------------------------------------------
+
+/** What the page says about the test passkeys it leaves behind. `made` counts this visit's create() calls that returned a passkey. */
+export function cleanupNote(made: number): string {
+  return `This visit made ${made} test passkey${made === 1 ? "" : "s"}. When you're done, delete every passkey named ringside-test-<time> in your passkey manager, including any from earlier visits.`;
+}
 
 export type PrfVerdict = "works" | "works-after-get" | "no-prf" | "no-uv" | "unstable" | "incomplete" | "failed";
 
@@ -245,21 +250,26 @@ export function lookalikeDomain(host: string): string {
   return port ? `${out}:${port}` : out;
 }
 
+/**
+ * The report is pasted into a repo doc, so of an error it keeps only a name and a code, and only short plain tokens: never the message,
+ * which may name the wallet's address. A base58 address is 32 characters or more, so it passes neither.
+ */
+const errorName = (n: unknown): string => (typeof n === "string" && /^[A-Za-z][A-Za-z0-9_]{0,30}$/.test(n) ? n : "Error");
+const errorCode = (c: unknown): string | null => {
+  const s = typeof c === "number" || typeof c === "string" ? String(c) : "";
+  return /^-?[A-Za-z0-9_]{1,30}$/.test(s) ? s : null;
+};
+
 /** One signMessage attempt: a signature fingerprint, or why there is none. */
-export type SignAttempt = { ok: true; signature: string; length: number } | { ok: false; name: string; code: string | null; message: string };
+export type SignAttempt = { ok: true; signature: string; length: number } | { ok: false; name: string; code: string | null };
 
 export function signAttempt(result: unknown, error?: unknown): SignAttempt {
   if (error !== undefined) {
-    const o = (error && typeof error === "object" ? error : {}) as { name?: unknown; code?: unknown; message?: unknown };
-    return {
-      ok: false,
-      name: typeof o.name === "string" ? o.name : "Error",
-      code: typeof o.code === "number" || typeof o.code === "string" ? String(o.code) : null,
-      message: (typeof o.message === "string" ? o.message : String(error)).slice(0, 200),
-    };
+    const o = (error && typeof error === "object" ? error : {}) as { name?: unknown; code?: unknown };
+    return { ok: false, name: errorName(o.name), code: errorCode(o.code) };
   }
   const sig = toBytes(result);
-  if (!sig || sig.length === 0) return { ok: false, name: "BadResult", code: null, message: "no signature came back" };
+  if (!sig || sig.length === 0) return { ok: false, name: "BadResult", code: null };
   return { ok: true, signature: fingerprint(sig), length: sig.length };
 }
 
@@ -270,7 +280,8 @@ export async function walletSign(sign: (message: Uint8Array) => Promise<unknown>
   const sig = toBytes(result);
   let good = false;
   try { good = !!sig && sig.length === 64 && ed25519.verify(sig, message, publicKey); } catch { good = false; }
-  if (!good) return { ok: false, name: "BadSignature", code: null, message: "the signature does not verify over the text that was asked for" };
+  // BadSignature: the signature does not verify over the text that was asked for.
+  if (!good) return { ok: false, name: "BadSignature", code: null };
   return signAttempt(sig);
 }
 

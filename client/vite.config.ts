@@ -108,8 +108,9 @@ export default defineConfig({
     // app/ is linked to the Windows Documents copy; poll so edits there reload the page.
     watch: { usePolling: true, interval: 1000 },
     port: 5173, host: true, strictPort: true, fs: { allow: ["..", "../.."] },
-    // Same-origin routes to the local services, so the browser only ever talks to this page's address.
-    proxy: {
+    // Same-origin routes to the local services, so the browser only ever talks to this page's address. None for a tool page: it calls
+    // nothing, and its preview is opened from a phone, so the network must reach only the page (the Helius route adds this machine's key).
+    proxy: toolPage() ? {} : {
       "/relayer": { target: "http://127.0.0.1:8787", rewrite: (p) => p.replace(/^\/relayer/, "") },
       "/faucet": { target: "http://127.0.0.1:8788", rewrite: (p) => p.replace(/^\/faucet/, "") },
       "/indexer": { target: "http://127.0.0.1:8790", rewrite: (p) => p.replace(/^\/indexer/, "") },
@@ -121,6 +122,8 @@ export default defineConfig({
       "/helius": { target: "https://devnet.helius-rpc.com", changeOrigin: true, secure: true, ws: true, rewrite: withKey },
     },
   },
+  // vite preview forwards server.proxy unless it has its own.
+  preview: toolPage() ? { proxy: {} } : undefined,
   define: {
     "process.env": {}, global: "globalThis",
     // The pilot page refuses proving files other than the ones present here at build time (run `npm run zk:artifacts` first).

@@ -27,9 +27,10 @@ The bench page is `client/app/bench.html`. It is built only with `VITE_ZK_BENCH=
 
    ```sh
    cd client && npm ci && npm run zk:artifacts
-   VITE_ZK_BENCH=1 npx vite build
-   VITE_ZK_BENCH=1 npx vite preview --host --port 4173
+   VITE_ZK_BENCH=1 npx vite build && VITE_ZK_BENCH=1 npx vite preview --host --port 4173
    ```
+
+   Keep `VITE_ZK_BENCH=1` on the preview too. With it the preview serves only the built bench; without it the preview would serve the app's build folder and forward the app's local-service routes to anyone on the network. Stop it (Ctrl+C) when you are done.
 
 3. On the phone, on the same Wi-Fi, open `http://<computer's LAN address>:4173/bench.html`. Type the phone model and browser in the label box, pick 5 warm runs, and pick the phone's class and a 280-proof ladder, then tap **Run the bench**. Keep the tab in front, plugged in, until it says Done (several minutes with the full ladder).
 4. Tap **Copy table** (or select the table below the buttons) and paste it under the phone's heading in Results below. **Copy report (JSON)** gives every single run.

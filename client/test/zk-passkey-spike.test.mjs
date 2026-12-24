@@ -10,7 +10,7 @@ import { Keypair, PublicKey } from "@solana/web3.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import {
   SPIKE_PRF_INPUT_A, SPIKE_PRF_INPUT_B, fingerprint, spikeSite, iosVersion, readDevice, observe, spikeSetUp, spikeUnlock, prfVerdict,
-  VERDICT_COPY, siwsText, lookalikeDomain, signAttempt, walletSign, walletVerdict, buildReport, deviceRow, walletRows,
+  VERDICT_COPY, cleanupNote, siwsText, lookalikeDomain, signAttempt, walletSign, walletVerdict, buildReport, deviceRow, walletRows,
 } from "../dist/zk/passkey-spike.js";
 import { walletKeyText } from "../dist/zk/siws.js";
 import { signInMessageV2 } from "../dist/zk/keys.js";
@@ -141,6 +141,37 @@ test("a signature counts only if it verifies over the exact text", async () => {
   assert.deepEqual([other.ok, other.name], [false, "BadSignature"]);
   const refused = await walletSign(async () => { throw Object.assign(new Error("domain mismatch"), { code: -32000 }); }, message, pk);
   assert.deepEqual([refused.ok, refused.code], [false, "-32000"]);
+});
+
+test("a failed attempt reports only the error's name and code, never the wallet's words", async () => {
+  const address = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+  const said = `user ${address} rejected`;
+  const a = signAttempt(undefined, { name: "UserRejected", code: 4001, message: said });
+  assert.deepEqual(a, { ok: false, name: "UserRejected", code: "4001" });
+  assert.deepEqual(signAttempt(undefined, said), { ok: false, name: "Error", code: null });
+  assert.deepEqual(signAttempt(undefined, { name: said, code: address }), { ok: false, name: "Error", code: null });
+  const step = await spikeSetUp({ rpId: "localhost", credentials: { create: async () => { throw { name: said, message: said }; }, get: async () => null } });
+  assert.ok(!JSON.stringify([a, step]).includes(address));
+});
+
+test("the page says to delete every test passkey, and how many this visit made", () => {
+  for (const n of [0, 1, 3]) assert.match(cleanupNote(n), /delete every passkey named ringside-test/i);
+  assert.match(cleanupNote(1), /made 1 test passkey\b/);
+  assert.match(cleanupNote(3), /made 3 test passkeys\b/);
+  assert.match(read("client/app/passkey-spike/main.ts"), /cleanupNote\(observed\.filter\(\(o\) => o\.call === "create"\)\.length\)/);
+  const doc = read("docs/superpowers/specs/2026-12-14-passkey-spike.md");
+  assert.match(doc, /delete every passkey named `ringside-test/i);
+});
+
+test("the documented server commands never restart Caddy when validation fails", () => {
+  const doc = read("docs/superpowers/specs/2026-12-14-passkey-spike.md");
+  const blocks = [...doc.matchAll(/```sh\n([\s\S]*?)```/g)].map((m) => m[1]).filter((b) => b.includes("up -d caddy"));
+  assert.equal(blocks.length, 1);
+  // Joined into one command line: no newline or `;` that would carry on past a failure.
+  const commands = blocks[0].replace(/&&\s*\\?\n\s*/g, "&& ").trim().split("\n");
+  assert.equal(commands.length, 1, blocks[0]);
+  assert.ok(!/;|\|\|/.test(commands[0]));
+  assert.match(commands[0], /caddy validate [^&]*&& docker compose up -d caddy$/);
 });
 
 test("wallet verdicts", () => {

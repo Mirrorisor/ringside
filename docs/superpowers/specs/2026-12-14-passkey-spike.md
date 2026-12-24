@@ -22,7 +22,7 @@ The private page now has passkeys and the wallet way in (`client/src/zk/passkey.
 - **No transaction.** The page only asks a wallet to connect and to sign that message.
 - **Fingerprints only.** Every PRF output, signature and credential id is reduced to an 8-byte fingerprint before the page shows or reports it.
 - **No network, no storage.** Its content security policy has `connect-src 'none'`, its own script only, with subresource integrity on that script. It keeps nothing on the device. You copy the report by hand.
-- **Test passkeys.** The passkey it makes is named `ringside-test-<time>`, under "Ringside passkey test". Delete it from the passkey manager afterwards.
+- **Test passkeys.** Every tap of "Make a test passkey" leaves one more, named `ringside-test-<time>` under "Ringside passkey test", also when the provider then turns out to have no PRF. The page counts those made in the visit. Afterwards delete every passkey named `ringside-test-<time>` from the passkey manager: until then the private page's unlock prompt for this domain may list them (they open nothing there).
 - **Separate build.** The page is built only with `VITE_PASSKEY_SPIKE=1`, alone, into `client/dist-spike`. No other build includes it.
 
 ## Build and put it on the server
@@ -35,17 +35,18 @@ VITE_PASSKEY_SPIKE=1 VITE_ZK_PASSKEY_RP_ID=ringsideperps.com VITE_RINGSIDE_DOMAI
 rsync -a dist-spike/ root@<droplet>:/opt/ringside/passkey-spike/
 ```
 
-On the droplet, the first time only (the route is in `deploy/Caddyfile`, which is inside the image, and the mount in `deploy/docker-compose.yml`). `caddy validate` must pass before Caddy is restarted:
+On the droplet, the first time only (the route is in `deploy/Caddyfile`, which is inside the image, and the mount in `deploy/docker-compose.yml`). `caddy validate` must pass before Caddy is restarted, so the commands are joined: a failed one stops the rest.
 
 ```sh
-cd /opt/ringside/ringside/deploy && git pull --ff-only
-docker compose build caddy && docker compose run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+cd /opt/ringside/ringside/deploy && git pull --ff-only && \
+docker compose build caddy && \
+docker compose run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && \
 docker compose up -d caddy
 ```
 
 Then open **https://app.ringsideperps.com/passkey-spike**. Caddy serves it only while `/opt/ringside/passkey-spike/passkey-spike.html` exists; until then every path answers as before.
 
-When the results are in, remove the page with `rm -rf /opt/ringside/passkey-spike/*`.
+As soon as the runs are done, take the page down with `rm -rf /opt/ringside/passkey-spike/*`.
 
 To try it on a laptop first, build with `VITE_ZK_PASSKEY_RP_ID=localhost` (leave `VITE_RINGSIDE_DOMAIN` unset) and serve the output under `/passkey-spike/` on http://localhost, or run `npm run test:e2e:tools`. Results from localhost don't count: the RP ID must be ringsideperps.com.
 
@@ -58,7 +59,7 @@ To try it on a laptop first, build with `VITE_ZK_PASSKEY_RP_ID=localhost` (leave
 5. On a second device signed in to the same passkey manager (synced passkeys), press **Unlock with any passkey** and pick the same test passkey. Its fingerprint should match the first device's.
 6. Optional: **Check** each wallet the browser has. It asks for three signatures.
 7. **Copy report** and paste its device row (and wallet rows) into the tables below. Keep the full JSON if a result looks odd.
-8. Delete the test passkey from the passkey manager.
+8. Delete every passkey named `ringside-test-<time>` from the passkey manager, including any from earlier visits (on each manager you tried).
 
 ### Reading the verdict
 

@@ -128,6 +128,7 @@ test("a passkey with PRF: set-up and two unlocks give a stable 32-byte output", 
   await makeAndUnlock();
   const v = await verdict();
   assert.ok(v === "works" || v === "works-after-get", `verdict ${v}`);
+  await s.page.getByText(/made 1 test passkey\b.*delete every passkey named ringside-test/i).waitFor({ timeout: TMO });
   const r = await report();
   assert.match(r, /Device row:\n\| \d{4}-\d\d-\d\d \| \? \| \? \| works/);
   const json = JSON.parse(r.slice(r.indexOf("{")));

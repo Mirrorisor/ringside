@@ -99,7 +99,7 @@ test("memory sampler keeps the peak", async () => {
 
 /** vite.config.ts as a build would read it with these flags set. */
 async function config(flags) {
-  const names = ["VITE_ZK_BENCH", "VITE_ZK_PILOT", "VITE_PAPER_ONLY"];
+  const names = ["VITE_ZK_BENCH", "VITE_PASSKEY_SPIKE", "VITE_ZK_PILOT", "VITE_PAPER_ONLY"];
   const before = names.map((n) => process.env[n]);
   for (const n of names) process.env[n] = flags[n] ?? "";
   try {
@@ -118,6 +118,15 @@ test("the bench page is built only with VITE_ZK_BENCH, alone and apart from the 
   assert.equal(bench.build.outDir, "../dist-bench");
   assert.equal(bench.build.copyPublicDir, false);
   await assert.rejects(config({ VITE_ZK_BENCH: "1", VITE_ZK_PILOT: "1" }), /alone/);
+});
+
+test("a tool page's dev server and preview forward nothing to local services", async () => {
+  // vite preview takes server.proxy unless preview.proxy is set, and listens on the network: a phone's Wi-Fi must reach only the page.
+  assert.ok(Object.keys((await config({})).server.proxy).includes("/helius"), "the app's own dev server keeps its routes");
+  for (const flags of [{ VITE_ZK_BENCH: "1" }, { VITE_PASSKEY_SPIKE: "1" }]) {
+    const c = await config(flags);
+    assert.deepEqual([c.server.proxy, c.preview.proxy], [{}, {}], Object.keys(flags)[0]);
+  }
 });
 
 test("the bench page has no wallet, key derivation, storage or other origin", () => {

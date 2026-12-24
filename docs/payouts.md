@@ -2,7 +2,7 @@
 
 > **Proposal. Nothing implements this.** No program, circuit, relayer or page does any of what is described below, and none of it is scheduled by this document. The only code is the transaction size counter (section 9), which nothing else imports.
 
-Status: draft, for review. Written 14 Dec 2026 against main `6b7ec33`; facts re-checked 24 Dec 2026 against main `ddca687`. Phase 1 needs one small program change (the rent payer); phase 2 adds the private balance to `ringside_zk_perps`. Nothing here is on mainnet before its own ceremony, a second outside audit and a legal view (decision 7).
+Status: draft, for review. Written 14 Dec 2026 against main `6b7ec33`; facts re-checked 24 Dec 2026 against main `ddca687`. Section 14 lists what has to be settled before any of it is built. Phase 1 needs one small program change (the rent payer); phase 2 adds the private balance to `ringside_zk_perps`. Nothing here is on mainnet before its own ceremony, a second outside audit and a legal view (decision 7).
 
 Today every private position is owned by, funded from and paid to the trader's connected wallet, so anyone can list a wallet's
 positions and read each settled payout. This spec fixes the formats for the two pieces that cut that link: a **fresh owner key per
@@ -54,7 +54,7 @@ Checked in `programs/ringside_zk_perps/src` and `client/src` at `ddca687`.
 | --- | --- | --- |
 | Position owner | Your wallet | A fresh key per position |
 | Funding of a position | Your wallet's USDC | The pool (tier public, fixed tier sizes) |
-| Payout amount `p` | Public, tied to your wallet | Public, tied to no wallet |
+| Payout amount `p` | Public, tied to your wallet | Public, with no wallet named on chain (amounts and timing can still link: section 14) |
 | Where the payout goes | Your wallet | A note in the pool |
 | Your deposits and withdrawals | None | Public amounts, your wallet |
 | Network fees and rent | Your wallet | The relayer |
@@ -124,8 +124,11 @@ A ticket moves a hidden tag between the pool and one position without a note.
 
 | Ticket | PDA | Holds | Made by | Spent by |
 | --- | --- | --- | --- | --- |
-| Funding | `["zkfund", pool, nullifier0]` | `amount` (a tier), `tag_commit` | `transact` in ticket mode | `request_open_from_ticket` |
+| Funding | `["zkfund", pool, nullifier0]` | `amount` (a tier), `tag_commit`, `owner` (the fresh key it is for) | `transact` in ticket mode | `request_open_from_ticket` |
 | Payout | `["zkpay", account]` | `amount` (the payout), `tag_commit` | `settle` on a pool-funded account | `transact` in mint mode |
+
+A funding ticket names the one key that may spend it. The ticket-mode proof takes that fresh owner key as a public input, the program
+stores it in the ticket, and `request_open_from_ticket` requires the signing owner to be that key.
 
 `tag_commit = H[ringside/zk/tickettag/v1](h, l, r)` with a fresh `r`. The position account stores the funding ticket's `tag_commit` at open, and
 the payout ticket copies it at settle. The mint proof opens it to the `h` and `l` of the new note without showing either.
@@ -138,8 +141,8 @@ A failed fill would refund the full tier to the pool as a payout ticket, never t
 | `deposit` (transact, deposit mode) | depositing wallet | proof, note root, new root, 2 nullifiers, 2 output commitments, amount i64, mode u8, approved root, sealed outputs |
 | `transact` (split or merge) | relayer | the same fields, amount 0 |
 | `withdraw` (transact, home mode) | relayer | the same fields, amount negative; the recipient is the home wallet's USDC account |
-| `transact` ticket mode | relayer | the same fields; the second output is a funding ticket |
-| `request_open_from_ticket` | relayer (rent), fresh key (owner) | today's `request_open` fields plus `tag_commit` and the hidden label copy |
+| `transact` ticket mode | relayer | the same fields plus the fresh owner key; the second output is a funding ticket |
+| `request_open_from_ticket` | relayer (rent), fresh key (owner) | today's `request_open` fields plus `tag_commit` and the hidden label copy; the owner signer must be the ticket's `owner` |
 | `settle` to pool | relayer (rent), fresh key (owner) | unchanged (`p`, proof); `dest` is the pool vault and a payout ticket is created |
 | `transact` mint mode | relayer | the same fields as `transact`; spends a payout ticket instead of two notes |
 
@@ -156,7 +159,7 @@ memos today. The pool has its own token account (`["zkpoolvault", pool]`) and it
 | `deposit` | 1177 | 1027 | 953 |
 | `transact` | 1078 | 990 | 854 |
 | `withdraw` | 1177 | 1027 | 953 |
-| `fund-ticket` | 999 | 911 | 887 |
+| `fund-ticket` | 1031 | 943 | 919 |
 | `open-from-ticket` | 1050 | 869 | 1050 |
 | `settle-to-pool` | 759 | 640 | 759 |
 | `mint-payout` | 999 | 911 | 887 |
@@ -214,3 +217,19 @@ Open, not decided here:
 
 - The plan's PR 0 asked whether a transact fits 1,232 bytes. With the compressed BLS12-381 proofs the program now takes, every transaction here does (section 9), so no size fallback is needed for them.
 - The plan's "tree updates proven in the circuit" brings an insert race the plan does not mention (section 6, open question 3).
+
+## 14. To settle before this is built
+
+Requirements this spec does not yet state or meet. Each needs a written answer before the circuit (U PR6) or the pool program (U PR7) is written.
+
+1. **Spend rules.** Section 5's rules must say that the circuit proves `pk = H(sk)` for each input, and that the nullifier is computed from the same `sk`, commitment and leaf index as the Merkle path, so that a note has exactly one nullifier.
+2. **Nullifier encoding.** The program accepts nullifier bytes only below the field order, so that one field value has one nullifier account.
+3. **Insert position.** The next leaf index and the frontier are bound to program state, so that inserts only append. The spend root (any of the last 64) and the insert's old root (the current one) are named as separate public inputs; a separate old root adds 32 bytes to each transact (section 9).
+4. **Public inputs.** One list per mode of everything the proof binds: pool, mode, amount and sign, recipient, ticket, roots, commitments and a hash of the sealed outputs, so that the sealed outputs delivered are the ones the sender made.
+5. **Pause.** While `paused`, open positions and payout tickets still need a way out: today's rule stops settle-to-pool and mint along with everything except `withdraw`.
+6. **Mint mode.** It spends a payout ticket instead of two notes, yet lists two nullifiers. Say whether they are dummies, and that the ticket closes in the same transaction.
+7. **Owner limits and privacy.** Section 11 has the program refuse an open by home tag, but the home tag is hidden at open. This needs a proof or a different rule.
+8. **Amounts.** Besides timing (section 3), amounts can link: an unusual payout followed by a withdrawal of the same amount, or few users in one tier. The page's wording must not promise more than that.
+9. **Key scan.** Looking up 20 or more derived keys over one connection shows the RPC provider that they belong together, and the relayer can see the same through connections. Decide how the scan and the relayed calls avoid this.
+10. **Deriving `sk`.** Reduce 64 bytes of HKDF output mod r, not 32, as `keyring.ts` does for the master secret.
+11. **Recovery.** Withdrawals go to the home wallet but need `sk`, so losing the root loses the balance. Decide on recovery before launch.

@@ -5,7 +5,7 @@
 import "../polyfills";
 import {
   spikeSite, readDevice, observe, spikeSetUp, spikeUnlock, prfVerdict, VERDICT_COPY, siwsText, lookalikeDomain, signAttempt, walletSign,
-  walletVerdict, buildReport, deviceRow, walletRows,
+  walletVerdict, buildReport, deviceRow, walletRows, cleanupNote,
   type Observation, type SpikeStep, type WalletRun, type DeviceInfo,
 } from "../../src/zk/passkey-spike";
 import type { CredentialsLike } from "../../src/zk/passkey";
@@ -142,7 +142,8 @@ function paint() {
   const errors = steps.flatMap((s) => (s.ok ? [] : [s]));
   cards.push(el("div", { className: "card", id: "passkey" }, [
     el("h2", { textContent: "1. Passkey" }),
-    el("p", { className: "muted", textContent: "Make a test passkey, unlock with it twice, then once with the second input. Each step asks for your face, fingerprint or PIN. You can delete the test passkey from your passkey manager afterwards: it's named ringside-test." }),
+    el("p", { className: "muted", textContent: "Make a test passkey, unlock with it twice, then once with the second input. Each step asks for your face, fingerprint or PIN." }),
+    el("p", { id: "cleanup", className: "muted", textContent: cleanupNote(observed.filter((o) => o.call === "create").length) }),
     el("div", { className: "row" }, [
       el("button", { id: "make", className: madeOne ? "" : "primary", textContent: "Make a test passkey", disabled: busy || !site.on, onclick: () => void makePasskey() }),
       el("button", { id: "unlock", className: madeOne ? "primary" : "", textContent: `Unlock with it${getCount ? ` (${getCount} done)` : ""}`, disabled: busy || !site.on, onclick: () => void unlock("a") }),
