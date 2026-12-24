@@ -7,10 +7,16 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import binance_candles  # noqa: E402
+import minute_prices  # noqa: E402
 import numpy as np  # noqa: E402
 import portfolio_margin  # noqa: E402
 import private_book  # noqa: E402
 import private_book_real  # noqa: E402
+
+try:
+    import private_book_minute as minute_book
+except ImportError:             # it needs numba
+    minute_book = None
 
 
 class Candles(unittest.TestCase):
@@ -57,6 +63,52 @@ class RealPrices(unittest.TestCase):
             peak[fill] = private_book.run(path, stream, "range", 0.05, np.random.default_rng(1), fill=fill)["max_total_over_lp"]
         self.assertGreater(peak[1.0], 0.9)
         self.assertLess(peak[0.5], 0.55)
+
+
+class MinutePrices(unittest.TestCase):
+    def test_a_missing_minute_is_flat_at_the_last_close(self):
+        got, missing = minute_prices.fill_gaps({10: (1.0, 3.0, 0.5, 2.0), 12: (4.0, 5.0, 4.0, 5.0)}, 10, 13)
+        self.assertEqual(got.tolist(), [[1.0, 3.0, 0.5, 2.0], [2.0, 2.0, 2.0, 2.0], [4.0, 5.0, 4.0, 5.0]])
+        self.assertEqual(missing, 1)
+
+
+@unittest.skipUnless(minute_book, "needs numba")
+class MinuteBook(unittest.TestCase):
+    def setUp(self):
+        self.path = private_book.synthetic_path(np.random.default_rng(5), 60 * 24, 0.85)
+
+    def book(self, path, seed=0, **options):
+        stream = minute_book.traders(np.random.default_rng(seed), len(path), 1, 0.65)
+        return minute_book.run(path, path, path, stream, np.random.default_rng(seed + 1), per_hour=1, grace=1, prompt=True, **options)
+
+    def test_hourly_steps_give_the_figures_of_the_original(self):
+        hourly = private_book.traders(np.random.default_rng(3), len(self.path))
+        cols = [np.array(c) for c in zip(*(row for hour in hourly for row in hour))]
+        start = np.concatenate([[0], np.cumsum([len(hour) for hour in hourly])]).astype(np.int64)
+        stream = (start, *cols[:3], *(c.astype(np.int64) for c in cols[3:6]), cols[6])
+        for rule in ("today", "range"):
+            for fill in (1.0, 0.9):
+                a = private_book.run(self.path, hourly, rule, 0.05, np.random.default_rng(4), fill=fill, funding=1e-5)
+                b = minute_book.run(self.path, self.path, self.path, stream, np.random.default_rng(4), per_hour=1, grace=1, prompt=True,
+                                    rule=rule, fill=fill, funding=1e-5 * 365 * 24)
+                for k in ("opened", "refused", "over_bound", "shortfall", "forfeits", "settled"):
+                    self.assertEqual(a[k], b[k], (rule, fill, k))
+                for k in ("final_lp", "capacity"):
+                    self.assertAlmostEqual(a[k] / b[k], 1.0, places=9)
+                self.assertAlmostEqual(a["max_total_over_lp"], b["peak"], places=9)
+
+    def test_withdrawals_stop_at_their_line(self):
+        flat = np.full(24 * 20, 100.0)      # nothing moves, so only the withdrawals can fill the vault
+        full, stopped = (self.book(flat, fill=0.8, leave=0.05, leave_to=line) for line in (1.0, 0.8))
+        self.assertAlmostEqual(full["peak"], 1.0, places=6)
+        self.assertLess(stopped["peak"], 0.81)
+        self.assertGreater(full["left"], stopped["left"])
+
+    def test_a_crowd_takes_the_side_it_is_given(self):
+        rising = 100.0 * np.exp(np.linspace(0, 0.5, 24 * 20))
+        longs, shorts = (self.book(rising, crowd=side)["vault_change"] for side in (1, -1))
+        self.assertLess(longs, 0)
+        self.assertGreater(shorts, 0)
 
 
 if __name__ == "__main__":

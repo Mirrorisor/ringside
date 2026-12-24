@@ -38,6 +38,7 @@ devnet-deployment.json
 sim/data/launch-data.json
 # Raw third-party market data (Binance candles); rebuild it with sim/binance_candles.py
 sim/data/binance-*.json
+sim/data/binance-1m-*.npz
 
 # Python
 __pycache__/
