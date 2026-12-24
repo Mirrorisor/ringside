@@ -22,6 +22,7 @@ RPC=http://127.0.0.1:8899
 PAGE=http://localhost:8443
 PORTS="8899 8900 8901 8443 8898 8791 8792"
 K=$WORK/keys L=$WORK/logs
+B=$WORK/built # what a full run built, for PAGES_ONLY
 
 say() { printf '\n== %s (%ss since start)\n' "$*" "$SECONDS"; }
 die() { echo "STOP: $*" >&2; exit 1; }
@@ -59,6 +60,12 @@ for port in $PORTS; do listening "$port" && die "port $port is in use; stop what
 [ "$(free_gb)" -ge 3 ] || die "less than 3 GB free in /tmp"
 [ -f "$KEYS/SHA256SUMS" ] || die "no kept proving files at KEYS=$KEYS"
 (cd "$KEYS" && sha256sum --quiet -c SHA256SUMS) || die "the kept proving files do not match SHA256SUMS"
+program_trees() { git -C "$REPO" rev-parse "$1:programs"; }
+if [ -n "${PAGES_ONLY:-}" ]; then
+  [ -f "$B/trees" ] || die "PAGES_ONLY needs a full run in this WORK first"
+  [ "$(program_trees "$NEW_REF")" = "$(cat "$B/trees")" ] || die "the programs changed since the full run; run it again without PAGES_ONLY"
+  OLD_SO=$B/old.so NEW_SO=$B/new.so NEW_PROGRAM_KEYPAIR=$B/new-program.json SKIP_IDL=1 SKIP_TESTS=1
+fi
 rm -rf "${WORK:?}/site" "${WORK:?}/ledger"
 rm -f "${WORK:?}"/*.db* "${WORK:?}/faucet-claims.json"
 mkdir -p "$L" "$WORK/site/srv" "$WORK/site/zk-pilot" && mkdir -p -m 700 "$K"
@@ -110,17 +117,24 @@ mkdir -p "$N/zk/build" && cp -R "$KEYS"/. "$N/zk/build/"
 (cd "$N/client" && npm run --silent build)
 
 say "new program: SBPFv3, devnet feature"
-if [ -z "${NEW_SO:-}" ]; then
+# A target dir shared with other work gets its own zk build back afterwards (copies only; nothing is removed from it).
+# The sources are touched first: cargo would otherwise take another tree's newer output for this one's.
+sbf_zk() { # <tree> <log> : builds the zk program of <tree> into <tree>/target/deploy
   mkdir -p "$WORK/kept"
-  # A target dir shared with other work gets its own zk build back afterwards (copies only; nothing is removed from it).
   flock "$CARGO_LOCK" bash -c '
     set -e
     out=$CARGO_TARGET_DIR/deploy
     for f in ringside_zk_perps.so ringside_zk_perps-keypair.json; do [ -f "$out/$f" ] && cp -p "$out/$f" "'"$WORK"'/kept/$f"; done
     restore() { for f in ringside_zk_perps.so ringside_zk_perps-keypair.json; do if [ -f "'"$WORK"'/kept/$f" ]; then cp -p "'"$WORK"'/kept/$f" "$out/$f"; fi; done; }
     trap restore EXIT
-    cd "'"$N"'" && . scripts/sbf-common.sh && require_sbf_toolchain && sbf_build -p ringside_zk_perps -- --features devnet
-    mkdir -p target/deploy && cp "$out/ringside_zk_perps.so" target/deploy/' >"$L/new-build.log" 2>&1
+    cd "'"$1"'" && find programs -name "*.rs" -exec touch {} + && . scripts/sbf-common.sh && require_sbf_toolchain && sbf_build -p ringside_zk_perps -- --features devnet
+    mkdir -p target/deploy && cp "$out/ringside_zk_perps.so" target/deploy/' >"$2" 2>&1
+}
+idl_zk() { # <tree> <out.json> <log> : anchor 0.31.1 wants nightly for the IDL; RUSTC_BOOTSTRAP lets an installed stable one do it.
+  (cd "$1" && flock "$CARGO_LOCK" bash -c 'find programs -name "*.rs" -exec touch {} + && RUSTC_BOOTSTRAP=1 RUSTUP_TOOLCHAIN='"${IDL_TOOLCHAIN:-stable}"' anchor idl build -p ringside_zk_perps -o "'"$2"'" -- --features devnet') >"$3" 2>&1
+}
+if [ -z "${NEW_SO:-}" ]; then
+  sbf_zk "$N" "$L/new-build.log" || die "the build failed, see $L/new-build.log"
 else
   mkdir -p "$N/target/deploy" && cp "$NEW_SO" "$N/target/deploy/ringside_zk_perps.so"
 fi
@@ -137,8 +151,7 @@ EOF
 
 if [ -z "${SKIP_IDL:-}" ]; then
   say "IDL check"
-  # anchor 0.31.1 wants a nightly toolchain for the IDL; RUSTC_BOOTSTRAP lets an installed stable one do it.
-  (cd "$N" && RUSTC_BOOTSTRAP=1 RUSTUP_TOOLCHAIN=${IDL_TOOLCHAIN:-stable} flock "$CARGO_LOCK" anchor idl build -p ringside_zk_perps -o "$WORK/built-idl.json" -- --features devnet) >"$L/idl-build.log" 2>&1
+  idl_zk "$N" "$WORK/built-idl.json" "$L/idl-build.log" || die "the IDL build failed, see $L/idl-build.log"
   python3 - "$WORK/built-idl.json" "$N/target/idl/ringside_zk_perps.json" <<'EOF' || die "the committed IDL is stale"
 import json, sys
 A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -171,10 +184,26 @@ if [ -z "${SKIP_TESTS:-}" ]; then
   grep PASS "$L/zk-int.log" | tail -1 | cut -c1-60
   (cd "$N/client" && ZK_LOCALNET_PROGRAM_ID=$NEW_ID npm run --silent test:zk-int-multi) >"$L/zk-int-multi.log" 2>&1 || die "test:zk-int-multi failed"
   grep PASS "$L/zk-int-multi.log" | tail -1 | cut -c1-60
-  say "Pyth-priced market (local receiver stand-in)"
+  say "compute of every action, on Authority-priced and Pyth-priced markets (local receiver stand-in)"
   flock "$CARGO_LOCK" cargo-build-sbf --arch v3 --tools-version v1.57 --manifest-path "$N/local-e2e/mock-pyth-receiver/Cargo.toml" --sbf-out-dir "$WORK/mock-pyth" >"$L/mock-pyth.log" 2>&1
-  (cd "$N/client" && ZK_LOCALNET_PROGRAM_ID=$NEW_ID node scripts/measure-compute.mjs --mock-pyth "$WORK/mock-pyth/mock_pyth_receiver.so" --out "$L/measure.json") >"$L/measure.log" 2>&1 || die "the Pyth run failed, see $L/measure.log"
-  grep -c 'Pyth' "$L/measure.log" | sed 's/^/Pyth rows measured: /'
+  (cd "$N/client" && ZK_LOCALNET_PROGRAM_ID=$NEW_ID node scripts/measure-compute.mjs --mock-pyth "$WORK/mock-pyth/mock_pyth_receiver.so" --out "$L/measure.json") >"$L/measure.log" 2>&1 || die "the compute measurement failed, see $L/measure.log"
+  (cd "$N/client" && node scripts/check-compute-budgets.mjs "$L/measure.json") >"$L/budgets.log" 2>&1 || die "over a compute budget, see $L/budgets.log"
+  tail -1 "$L/budgets.log"
+  (cd "$N/client" && node scripts/zk-vk-in-binary.mjs "$SO" 2>&1 | quiet | tail -1)
+fi
+
+# A second build of the new program at the next proof version (same keys), for the refund of outdated positions.
+X=$WORK/outdated
+if [ -z "${PAGES_ONLY:-}" ]; then
+  say "second build at the next proof version (for refund_outdated)"
+  mkdir -p "$X" && (cd "$N" && tar -c --exclude=node_modules --exclude=target/deploy --exclude=zk/build --exclude=client/dist --exclude=client/dist-app .) | tar -x -C "$X"
+  ln -sfn "$N/zk/node_modules" "$X/zk/node_modules" && ln -sfn "$N/client/node_modules" "$X/client/node_modules" && ln -sfn "$N/zk/build" "$X/zk/build"
+  (cd "$X/zk" && node scripts/new-proof-version.mjs --same-keys "restart rehearsal" && node scripts/export-vk.mjs) >"$L/outdated-vk.log" 2>&1 || die "no second proof version, see $L/outdated-vk.log"
+  idl_zk "$X" "$X/target/idl/ringside_zk_perps.json" "$L/outdated-idl.log" || die "the IDL build failed, see $L/outdated-idl.log"
+  sbf_zk "$X" "$L/outdated-build.log" || die "the build failed, see $L/outdated-build.log"
+  mkdir -p "$B" && cp "$SO" "$B/new.so" && cp "$OLD_SO" "$B/old.so" && cp "$K/new-program.json" "$B/new-program.json"
+  cp "$X/target/deploy/ringside_zk_perps.so" "$B/outdated.so" && cp "$X/target/idl/ringside_zk_perps.json" "$B/outdated-idl.json"
+  program_trees "$NEW_REF" >"$B/trees"
 fi
 
 # ---- the local cluster: the old program at its real address, then the new one deployed beside it --------------------------------
@@ -238,6 +267,18 @@ ui() { # <path> <trader> <steps>
   cat "$L/ui.log" >>"$L/ui-all.log"
   echo "  $2 $1: ok"
 }
+# HOLD=<point> stops there with every service up, until $WORK/continue exists (to look around by hand).
+hold() { [ "${HOLD:-}" = "$1" ] || return 0; echo "holding at $1; touch $WORK/continue"; while [ ! -e "$WORK/continue" ]; do sleep 5; done; rm -f "$WORK/continue"; }
+# Serve another build at /private, and put the current one back.
+put_page() { rm -rf "${WORK:?}/site/zk-pilot/private.html" "${WORK:?}/site/zk-pilot/zk" "${WORK:?}/site/zk-pilot/assets"; cp -R "$1/private.html" "$1/zk" "$1/assets" "$WORK/site/zk-pilot/"; }
+save_page() { mkdir -p "$1" && cp -R "$2/private.html" "$2/zk" "$2/assets" "$1/"; }
+# A page that does not match its program may never reach "Your positions": sign in, wait, and keep the whole text.
+look() { # <path> <trader> <log name>
+  price
+  node "$HERE/ui.mjs" "$PAGE$1" "$K/$2.json" "goto; connect; sleep:8; click:Sign in; sleep:25; page" >"$L/$3.log" 2>&1 || { sed -n '1,60p' "$L/$3.log" >&2; die "could not look at $1 as $2"; }
+}
+shows() { grep -qaE "$2" "$L/$1.log" || die "$1: expected: $2"; }
+hides() { if grep -aE "$2" "$L/$1.log" | grep -v '^console' >/dev/null; then die "$1: must not show: $2"; fi; }
 counts() { (cd "$N/client" && node scripts/zk-cutover-check.mjs --rpc $RPC --program $OLD_ID --skip-local --idl "$WORK/live-idl.json" 2>&1 | quiet | grep -E 'by status' || true); }
 OPEN="click:Open long; waitfor:Refresh range"
 CLOSE="click:Close…; click:Yes, close it"
