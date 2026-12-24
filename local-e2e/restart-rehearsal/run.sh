@@ -149,6 +149,25 @@ for c in sys.argv[2]:
 sys.exit(0 if n.to_bytes(32, "big") in open(sys.argv[1], "rb").read() else 1)
 EOF
 
+# The target dir may be shared, so say exactly which binary the run goes on with: its hash, size and the id built into it.
+record() { # <label> <.so>
+  python3 - "$2" "$NEW_ID" "$N/target/idl/ringside_zk_perps.json" "$OLD_ID" <<'EOF' || die "$1: not a build of this run's program id"
+import hashlib, json, sys
+A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+def raw(s):
+    n = 0
+    for c in s:
+        n = n * 58 + A.index(c)
+    return n.to_bytes(32, "big")
+so, new, idl, old = sys.argv[1:]
+b = open(so, "rb").read()
+others = [json.load(open(idl))["address"], old]
+print(f"sha256 {hashlib.sha256(b).hexdigest()}, {len(b)} bytes, declares the run's throwaway id and neither the repository's nor the old one")
+sys.exit(0 if raw(new) in b and not any(raw(o) in b for o in others) else 1)
+EOF
+}
+record "new program" "$SO"
+
 if [ -z "${SKIP_IDL:-}" ]; then
   say "IDL check"
   idl_zk "$N" "$WORK/built-idl.json" "$L/idl-build.log" || die "the IDL build failed, see $L/idl-build.log"
@@ -202,7 +221,9 @@ if [ -z "${PAGES_ONLY:-}" ]; then
   idl_zk "$X" "$X/target/idl/ringside_zk_perps.json" "$L/outdated-idl.log" || die "the IDL build failed, see $L/outdated-idl.log"
   sbf_zk "$X" "$L/outdated-build.log" || die "the build failed, see $L/outdated-build.log"
   mkdir -p "$B" && cp "$SO" "$B/new.so" && cp "$OLD_SO" "$B/old.so" && cp "$K/new-program.json" "$B/new-program.json"
+  record "second proof version" "$X/target/deploy/ringside_zk_perps.so"
   cp "$X/target/deploy/ringside_zk_perps.so" "$B/outdated.so" && cp "$X/target/idl/ringside_zk_perps.json" "$B/outdated-idl.json"
+  cp "$X/programs/ringside_zk_perps/src/vk.rs" "$B/outdated-vk.rs"
   program_trees "$NEW_REF" >"$B/trees"
 fi
 
@@ -240,7 +261,7 @@ markets() { # <client dir> <program id> : prints "<address1> <address2>"
 read -r OLD_M1 OLD_M2 <<<"$(markets "$WORK/old/client" $OLD_ID)"
 
 page_env() { echo "VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_RINGSIDE_DOMAIN=localhost:8443 VITE_ZK_RPC=$RPC VITE_ZK_MARKET=1 VITE_ZK_AUTHORITY=$AUTH_PUB VITE_ZK_PROGRAM_ID=$1"; }
-build_page() { (cd "$1" && npm run --silent zk:artifacts >/dev/null && env $(page_env "$2") npx vite build) >"$L/page-build.log" 2>&1; }
+build_page() { (cd "$1" && npm run --silent zk:artifacts >/dev/null && env $(page_env "$2") npx vite build) >"$L/page-build.log" 2>&1 || die "the page build in $1 failed, see $L/page-build.log"; }
 build_page "$WORK/old/client" $OLD_ID
 cp -R "$WORK/old/client/dist-app/." "$WORK/site/zk-pilot/"
 cp "$WORK/old/client/dist-app/index.html" "$WORK/site/srv/"
@@ -295,12 +316,11 @@ price; sleep 5; stop old-keeper
 ui /private carol "$CLOSE; waitfor:Closing"
 ui /private eve "click:Open long; waitfor:Opening"
 
-say "path B step 1: block opens on the old markets (new tool, old IDL)"
-n=1
-for m in $OLD_M1 $OLD_M2; do
-  (cd "$N/client" && node scripts/zk-market-admin.mjs block-opens --rpc $RPC --program $OLD_ID --keypair "$K/authority.json" --market-id $n --address "$m" --idl "$WORK/live-idl.json" --yes) 2>&1 | quiet | grep set_params | cut -c1-40
-  n=$((n + 1))
-done
+say "path B step 1: save the old markets, block their opens, try the way back (new tool, old IDL)"
+restart() { (cd "$N/client" && node scripts/zk-restart-markets.mjs "$@" 2>&1) | quiet; }
+old_flags="--rpc $RPC --program $OLD_ID --idl $WORK/live-idl.json"
+restart save $old_flags --labels "$OLD_M1:SOL,$OLD_M2:MEME" --out "$WORK/old-markets.json"
+for c in block restore block; do restart $c $old_flags --keypair "$K/authority.json" --from "$WORK/old-markets.json" | grep set_params | cut -c1-40; done
 keeper old-keeper "$WORK/old/client" $OLD_ID
 sleep 15
 counts
@@ -311,6 +331,8 @@ save_page "$WORK/pages/new-on-old" "$N/client/dist-app"
 save_page "$WORK/pages/old" "$WORK/site/zk-pilot"
 put_page "$WORK/pages/new-on-old"
 look /private alice mm-new-on-old
+shows mm-new-on-old "This page and the program don.t match"
+hides mm-new-on-old "Open long|Open short|No positions on this wallet|beyond buffer"
 hold mismatch1
 put_page "$WORK/pages/old"
 
@@ -332,8 +354,10 @@ echo "deploy wallet paid $cost_deploy SOL in $((SECONDS - t))s (the buffer's ren
 
 say "markets, extensions and LP"
 before_d=$(balance deploy-wallet); before_a=$(balance authority)
-read -r NEW_M1 NEW_M2 <<<"$(markets "$N/client" "$NEW_ID")"
-(cd "$N/client" && node scripts/zk-market-admin.mjs init-ext --rpc $RPC --program "$NEW_ID" --keypair "$K/authority.json" --all 2>&1 | quiet | tail -2 | mask)
+restart create --rpc $RPC --program "$NEW_ID" --keypair "$K/authority.json" --admin-keypair "$K/deploy-wallet.json" --from "$WORK/old-markets.json" --out "$WORK/new-markets.env" >"$L/new-markets.log"
+NEW_MARKETS=$(sed -n 's/^ZK_MARKETS=//p' "$WORK/new-markets.env")
+NEW_M1=${NEW_MARKETS%%:*} NEW_M2=${NEW_MARKETS#*,} && NEW_M2=${NEW_M2%%:*}
+echo "$(grep -c 'init_market ok' "$L/new-markets.log") markets created with the old markets' parameters"
 echo "init: deploy wallet paid $(spent "$before_d" deploy-wallet) SOL, authority paid $(spent "$before_a" authority) SOL (2 markets)"
 
 say "switch: old page kept at /private-old/, new page at /private, new services"
@@ -368,6 +392,9 @@ build_page "$WORK/old/client" "$NEW_ID"
 save_page "$WORK/pages/old-on-new" "$WORK/old/client/dist-app"
 put_page "$WORK/pages/old-on-new"
 look /private pia mm-old-on-new
+# The old page cannot open a position the new page made: it must say so and offer nothing on it.
+shows mm-old-on-new "1 not yours"
+hides mm-old-on-new "Settle and collect|Close…|Closed: settle|Refresh range|Reclaim rent"
 hold mismatch2
 put_page "$WORK/pages/new"
 
@@ -383,7 +410,7 @@ say "refund_outdated: the new program is upgraded to the next proof version unde
 P=$WORK/outdated-page
 mkdir -p "$P" && (cd "$N" && tar -c --exclude=node_modules --exclude=target/deploy --exclude=zk/build --exclude=client/dist --exclude=client/dist-app .) | tar -x -C "$P"
 ln -sfn "$N/client/node_modules" "$P/client/node_modules" && ln -sfn "$N/zk/node_modules" "$P/zk/node_modules" && ln -sfn "$N/zk/build" "$P/zk/build"
-cp "$B/outdated-idl.json" "$P/target/idl/ringside_zk_perps.json"
+cp "$B/outdated-idl.json" "$P/target/idl/ringside_zk_perps.json" && cp "$B/outdated-vk.rs" "$P/programs/ringside_zk_perps/src/vk.rs"
 solana program deploy "$B/outdated.so" --program-id "$K/new-program.json" --buffer "$K/upgrade-buffer.json" --keypair "$K/deploy-wallet.json" --url $RPC >"$L/upgrade.log" 2>&1 || die "the upgrade failed, see $L/upgrade.log"
 build_page "$P/client" "$NEW_ID"
 save_page "$WORK/pages/outdated" "$P/client/dist-app"
