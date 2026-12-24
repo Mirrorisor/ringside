@@ -178,7 +178,7 @@ pub struct MarkEntry {
 }
 
 /// Per-market extension (`["zkmktext", market]`), created by `init_market_ext`. A separate account because `ZkMarket`
-/// has no spare bytes and is live on devnet at its current size. 8 + 1672 bytes.
+/// has no spare bytes. 8 + 1736 bytes.
 #[account]
 #[derive(InitSpace)]
 pub struct ZkMarketExt {
@@ -204,7 +204,7 @@ pub struct ZkMarketExt {
     /// keeps working so traders can always leave. Taken from the old reserved bytes (zero = not paused). Account byte 1657.
     pub paused: bool,
     /// Zeroed; room for later fields without a resize.
-    pub _reserved: [u8; 22],
+    pub _reserved: [u8; 86],
 }
 
 impl ZkMarketExt {
@@ -1793,27 +1793,29 @@ mod tests {
     #[test]
     fn zk_market_ext_layout() {
         assert_eq!(MarkEntry::INIT_SPACE, 24);
-        // market 32 + init_slot 8 + ins_lent 8 + sweep_amount 8 + sweep_eta 8 + mark_seq 8 + 64 x 24 + bump 1 + reserved 63
-        assert_eq!(ZkMarketExt::INIT_SPACE, 32 + 8 + 8 + 8 + 8 + 8 + MARK_RING_LEN * 24 + 1 + 8 + 32 + 1 + 22);
-        assert_eq!(ZkMarketExt::INIT_SPACE, 1672);
+        // market 32 + init_slot 8 + ins_lent 8 + sweep_amount 8 + sweep_eta 8 + mark_seq 8 + 64 x 24 + bump 1 + sweep_floor_reward 8 +
+        // pending_authority 32 + paused 1 + reserved 86
+        assert_eq!(ZkMarketExt::INIT_SPACE, 32 + 8 + 8 + 8 + 8 + 8 + MARK_RING_LEN * 24 + 1 + 8 + 32 + 1 + 86);
+        assert_eq!(ZkMarketExt::INIT_SPACE, 1736);
     }
 
-    /// CR-04 / CR-05: pending_authority and paused sit in the old reserved bytes (zero on older extensions), at fixed offsets,
-    /// and the extension keeps its size.
+    /// CR-04 / CR-05: pending_authority, paused and the reserved bytes are at fixed offsets.
     #[test]
     fn ext_handover_and_pause_fields_sit_in_the_old_reserved_bytes() {
         let d = ZkMarketExt::DISCRIMINATOR.to_vec();
         let mut raw = d.clone();
         raw.extend(vec![0u8; ZkMarketExt::INIT_SPACE]);
         let e = ZkMarketExt::try_deserialize(&mut &raw[..]).unwrap();
-        assert_eq!((e.pending_authority, e.paused, e._reserved), (Pubkey::default(), false, [0u8; 22]));
+        assert_eq!((e.pending_authority, e.paused, e._reserved), (Pubkey::default(), false, [0u8; 86]));
         let key = Pubkey::new_from_array([7u8; 32]);
         let mut raw = d;
         raw.extend(vec![0u8; ZkMarketExt::INIT_SPACE]);
         raw[1625..1657].copy_from_slice(key.as_ref());
         raw[1657] = 1;
+        assert_eq!(raw.len(), 1744);
+        raw[1658..1744].fill(9);
         let e = ZkMarketExt::try_deserialize(&mut &raw[..]).unwrap();
-        assert_eq!((e.pending_authority, e.paused), (key, true));
+        assert_eq!((e.pending_authority, e.paused, e._reserved), (key, true, [9u8; 86]));
         let mut out = Vec::new();
         e.try_serialize(&mut out).unwrap();
         assert_eq!(out, raw);

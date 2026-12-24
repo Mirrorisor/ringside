@@ -76,7 +76,7 @@ pub mod ringside_zk_perps {
         e.sweep_floor_reward = 0;
         e.pending_authority = Pubkey::default();
         e.paused = false;
-        e._reserved = [0u8; 22];
+        e._reserved = [0u8; 86];
         Ok(())
     }
 

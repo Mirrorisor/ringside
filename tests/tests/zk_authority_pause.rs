@@ -81,7 +81,7 @@ async fn handover_proposes_overwrites_cancels_and_accepts() {
     env.send(&[ix], &[&a]).await.unwrap();
     let ext_before = env.ext_key();
     let acc = env.ctx.banks_client.get_account(ext_before).await.unwrap().unwrap();
-    assert_eq!(acc.data.len(), 8 + 1672, "extension size unchanged");
+    assert_eq!(acc.data.len(), 8 + 1736, "extension size unchanged");
     let ix = env.accept_ix(c.pubkey());
     env.send(&[ix], &[&c]).await.unwrap();
     assert_eq!(env.market().await.authority, c.pubkey());
