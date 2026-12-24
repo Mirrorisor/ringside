@@ -66,7 +66,7 @@ if [ -n "${PAGES_ONLY:-}" ]; then
   [ "$(program_trees "$NEW_REF")" = "$(cat "$B/trees")" ] || die "the programs changed since the full run; run it again without PAGES_ONLY"
   OLD_SO=$B/old.so NEW_SO=$B/new.so NEW_PROGRAM_KEYPAIR=$B/new-program.json SKIP_IDL=1 SKIP_TESTS=1
 fi
-rm -rf "${WORK:?}/site" "${WORK:?}/ledger"
+rm -rf "${WORK:?}/site" "${WORK:?}/ledger" "${WORK:?}/pages" "${WORK:?}/continue"
 rm -f "${WORK:?}"/*.db* "${WORK:?}/faucet-claims.json"
 mkdir -p "$L" "$WORK/site/srv" "$WORK/site/zk-pilot" && mkdir -p -m 700 "$K"
 trap cleanup EXIT
@@ -75,8 +75,8 @@ trap 'exit 130' INT TERM
 # ---- throwaway keys (never printed: --silent) ---------------------------------------------------------------------------------
 keygen() { [ -f "$K/$1.json" ] || solana-keygen new --no-bip39-passphrase --silent -o "$K/$1.json" >/dev/null; }
 pub() { solana-keygen pubkey "$K/$1.json"; }
-TRADERS="alice bob carol eve nina omar"
-for n in deploy-wallet authority faucet new-program buffer $TRADERS; do keygen "$n"; done
+TRADERS="alice bob carol eve nina omar pia"
+for n in deploy-wallet authority faucet new-program buffer upgrade-buffer $TRADERS; do keygen "$n"; done
 [ -n "${NEW_PROGRAM_KEYPAIR:-}" ] && cp "$NEW_PROGRAM_KEYPAIR" "$K/new-program.json"
 NEW_ID=$(pub new-program)
 
@@ -305,6 +305,15 @@ keeper old-keeper "$WORK/old/client" $OLD_ID
 sleep 15
 counts
 
+say "mismatch 1: the new page set to the OLD program"
+build_page "$N/client" $OLD_ID
+save_page "$WORK/pages/new-on-old" "$N/client/dist-app"
+save_page "$WORK/pages/old" "$WORK/site/zk-pilot"
+put_page "$WORK/pages/new-on-old"
+look /private alice mm-new-on-old
+hold mismatch1
+put_page "$WORK/pages/old"
+
 # ---- first deploy of the new program ------------------------------------------------------------------------------------------
 say "gates before the first deploy"
 (cd "$N/client" && node scripts/zk-cutover-check.mjs --rpc $RPC --program "$NEW_ID" --so "$SO" --allow-new 2>&1 | quiet | mask)
@@ -351,6 +360,17 @@ keeper new-keeper "$N/client" "$NEW_ID"
 ui /private omar "waitfor:reclaim rent; dump"
 grep -a 'positions:' "$L/ui.log" | cut -c1-120
 
+say "mismatch 2: the old page set to the NEW program"
+mint_to pia 5000
+ui /private pia "$OPEN"
+save_page "$WORK/pages/new" "$WORK/site/zk-pilot"
+build_page "$WORK/old/client" "$NEW_ID"
+save_page "$WORK/pages/old-on-new" "$WORK/old/client/dist-app"
+put_page "$WORK/pages/old-on-new"
+look /private pia mm-old-on-new
+hold mismatch2
+put_page "$WORK/pages/new"
+
 say "old positions at /private-old/ (the social service now lists only the new markets)"
 ui /private-old/ alice "$CLOSE; waitfor:Settle and collect; $SETTLE_OLD"
 grep -a 'proving files requested' "$L/ui.log" | cut -c1-300
@@ -358,5 +378,21 @@ grep -a 'proving files requested' "$L/ui.log" | grep -q ' /private-old/zk/' && !
 ui /private-old/ bob "$SETTLE_OLD"
 ui /private-old/ carol "$SETTLE_OLD"
 counts
+
+say "refund_outdated: the new program is upgraded to the next proof version under an open position"
+P=$WORK/outdated-page
+mkdir -p "$P" && (cd "$N" && tar -c --exclude=node_modules --exclude=target/deploy --exclude=zk/build --exclude=client/dist --exclude=client/dist-app .) | tar -x -C "$P"
+ln -sfn "$N/client/node_modules" "$P/client/node_modules" && ln -sfn "$N/zk/node_modules" "$P/zk/node_modules" && ln -sfn "$N/zk/build" "$P/zk/build"
+cp "$B/outdated-idl.json" "$P/target/idl/ringside_zk_perps.json"
+solana program deploy "$B/outdated.so" --program-id "$K/new-program.json" --buffer "$K/upgrade-buffer.json" --keypair "$K/deploy-wallet.json" --url $RPC >"$L/upgrade.log" 2>&1 || die "the upgrade failed, see $L/upgrade.log"
+build_page "$P/client" "$NEW_ID"
+save_page "$WORK/pages/outdated" "$P/client/dist-app"
+put_page "$WORK/pages/outdated"
+usdc() { spl-token balance "$MINT" --owner "$(pub "$1")" --url $RPC; }
+had=$(usdc pia)
+ui /private pia "waitfor:Refund to this wallet; dump; click:Refund to this wallet; gone:Refund to this wallet; sleep:8; dump"
+grep -a 'positions:' "$L/ui.log" | cut -c1-400
+echo "pia's USDC before the refund $had, after $(usdc pia)"
+python3 -c "import sys; sys.exit(0 if float(sys.argv[2]) > float(sys.argv[1]) else 1)" "$had" "$(usdc pia)" || die "no collateral came back"
 
 say "rehearsal finished"
