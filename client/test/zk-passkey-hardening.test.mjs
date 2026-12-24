@@ -145,7 +145,7 @@ test("a lost reply is resolved from the chain: landed, not landed, or not known 
 test("one read never says a change did not land", async () => {
   assert.equal(await ask(k(9n), at(50, k(9n))), "unknown", "a moved version before expiry");
   assert.equal(await ask(k(6n), at(101, k(6n))), "unknown", "a node that is behind");
-  assert.equal(await ask(k(7n), at(101, async () => null)), "unknown", "no keyring where one must be");
+  assert.equal(await ask(k(7n), at(101, async () => null)), "not-landed", "closed: the change needs the account");
   assert.equal(await ask(down, down), "unknown");
   assert.equal(await ask(k(7n), down), "unknown");
   assert.equal(await ask(k(9n), at(101, k(9n))), "not-landed", "expired and moved past: it never can");

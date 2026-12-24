@@ -398,7 +398,8 @@ Each passkey is asked twice and must answer the same, as when one is added.
 "It did not land" is said, and a new code discarded, only for a transaction that was never broadcast, or once its
 blockhash has expired at finalized and a keyring read at a finalized slot past that doesn't show it
 (`client/src/zk/page/outcome.ts`); an error from the RPC is not enough. The previous secret can't be removed until 150
-blocks after the keyring's last transaction, so that an open signed before it has landed or expired.
+blocks after this device first saw the keyring's current version at finalized, so that an open signed before that change
+has landed or expired (`client/src/zk/page/seen.ts`; no RPC history is needed).
 
 It does not take anything back: whoever had the old keys can still read positions opened under them, and the old
 keyring stays in chain history. The wallet way in is left out unless asked for; kept, the wallet signs the new text.

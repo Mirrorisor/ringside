@@ -340,8 +340,8 @@ test("the page keeps the previous key, and seals the sign-in key, while a tradin
 test("both guards check for a live session before they read the accounts", () => {
   const before = (body, a, b) => assert.ok(body.indexOf(a) >= 0 && body.indexOf(b) >= 0 && body.indexOf(a) < body.indexOf(b), `${a} comes before ${b}`);
   const drop = between("async function manageDropOld(", "function manageCancel(");
-  before(drop, "sessionIsLive()", "zkAccount.all(");
-  before(drop, "sessionIsLive()", "sessionOpeners(");
+  before(drop, "sessionIsLive(at.connection)", "zkAccount.all(");
+  before(drop, "sessionIsLive(at.connection)", "sessionOpeners(");
   before(between("async function setupBlocker(", "class SetupBlocked"), "sessionIsLive()", "accountsOf(");
 });
 

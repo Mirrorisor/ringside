@@ -159,7 +159,8 @@ export const MANAGE_COPY = {
   rekeyNotSavedUnread: "Your keys were not replaced by this tab, and the new code is not in use. The chain couldn't be read to look for changes made elsewhere, so keep every code you have.",
   rekeyLeft: "A replacement of your keys may have been sent and isn't confirmed. Keep the new code and your old one until you have unlocked again.",
   rekeySessionLive: "A trading session is live that may have been made while your keys were being replaced, with keys from before. Disable or revoke it.",
-  dropOldWait: "Your keyring changed a moment ago, and an open sent just before could still arrive. Try again in about two minutes. Nothing was changed.",
+  dropOldWait: "An open sent just before your keyring last changed could still arrive. This device waits about two minutes from when it first sees a change. Try again shortly. Nothing was changed.",
+  noSol: "Your wallet doesn't have enough SOL for the network fee and account rent. Add some SOL and try again.",
   rekeyPending: "An earlier change to your keyring isn't confirmed yet, so your keys weren't touched. Try again in a minute.",
   dropOldBodyRotated: "No position uses your previous key any more, so you can take it out of your keyring. That does not lock out anyone who already has it: they can still read positions opened with it. Shares and theses sealed with the old key can no longer be opened or proven from this keyring.",
 } as const;

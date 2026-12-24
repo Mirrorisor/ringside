@@ -337,10 +337,8 @@ test("another device's rekey is told on leaving, and locks this tab", () => {
 test("a settled position doesn't hide the removal of the previous key, and the removal waits out earlier opens", () => {
   assert.match(main, /const oldKeyCount = \(\) => state\.positions\.filter\(\(p\) => p\.oldKey && p\.chain\.status !== "done"\)/);
   const drop = between("async function manageDropOld(", "function manageCancel(");
-  before(drop, "await sinceLastKeyringChange(", "zkAccount.all(");
-  const wait = between("async function sinceLastKeyringChange(", "\n}");
-  assert.match(wait, /getSignaturesForAddress\(/);
-  assert.match(wait, /blockHeight[\s\S]*\+ 150/);
+  before(drop, "await waitOutEarlierOpens(", "zkAccount.all(");
+  assert.match(between("async function waitOutEarlierOpens(", "\n}"), /blockHeight[\s\S]*\+ 150/);
   assert.match(drop, /minContextSlot|pinnedAt\(/);
 });
 
@@ -384,4 +382,87 @@ test("the version of a keyring seen on this device is remembered, and an older o
   assert.match(f, /version/);
   assert.doesNotMatch(f, /secrets|envelopes|salt/);
   assert.match(between("async function checkKeyring(", "\n}"), /olderThanSeen\(k\)/);
+});
+
+// ---- second review ----
+import { resolveChange, lacksSol } from "../dist/zk/page/outcome.js";
+import { firstSeenHeight } from "../dist/zk/page/seen.js";
+
+test("a refusal for lack of SOL is recognised in the node's replies", () => {
+  assert.equal(lacksSol({ message: "Simulation failed. \nMessage: x. ", transactionMessage: "Transaction simulation failed: Attempt to debit an account but found no record of a prior credit." }), true);
+  assert.equal(lacksSol({ message: "Simulation failed.", transactionLogs: ["Transfer: insufficient lamports 10, need 20"] }), true);
+  assert.equal(lacksSol(new Error("Transaction simulation failed: InsufficientFundsForRent")), true);
+  assert.equal(lacksSol(new Error("User rejected the request")), false);
+  assert.equal(lacksSol(undefined), false);
+});
+
+test("every change that may not have been saved says why, and the whole message is shown", () => {
+  for (const [from, to] of [["async function setupSave(", "\n}"], ["async function sendChange(", "\n}"], ["async function manageSaveCode(", "\n}"], ["async function manageRekeySave(", "\n}"]]) {
+    assert.match(between(from, to), /new Told\([^\n]*sendWhy\(e\)/, from);
+  }
+  assert.match(main, /const keyMsg = [^\n]*instanceof Told/, "not cut to one short line");
+  assert.match(between("const sendWhy = ", ";\n"), /lacksSol\(e\) \? MANAGE_COPY\.noSol/);
+  assert.match(MANAGE_COPY.noSol, /enough SOL/);
+});
+
+test("the wait before a removal starts when a version is first seen, and nothing but a new version restarts it", async () => {
+  const stored = new Map(), store = { getItem: (n) => stored.get(n) ?? null, setItem: (n, v) => stored.set(n, v) };
+  let version = 7n, now = 500, asked = [];
+  const see = (o = {}) => firstSeenHeight({
+    name: "k", version, memory: new Map(), store,
+    read: async () => ({ version, slot: 42 }), height: async (slot) => { asked.push(slot); return now; }, ...o,
+  });
+  assert.equal(await see(), 500);
+  assert.deepEqual(asked, [42], "a height no older than the keyring that was read");
+  now = 900;
+  assert.equal(await see(), 500, "seen before: the wait is not prolonged");
+  version = 8n;
+  assert.equal(await see(), 900, "a new version starts again");
+  version = 9n;
+  assert.equal(await see({ read: async () => ({ version: 8n, slot: 1 }) }), null, "not recorded until the finalized keyring shows it");
+  assert.equal(await see({ read: async () => null }), null);
+  assert.equal(await see(), 900);
+});
+
+test("broken or missing storage does no harm: the tab remembers", async () => {
+  const boom = () => { throw new Error("blocked"); };
+  for (const store of [null, { getItem: boom, setItem: boom }, { getItem: () => "{", setItem: boom }]) {
+    const memory = new Map();
+    let now = 100;
+    const see = () => firstSeenHeight({ name: "k", version: 1n, memory, store, read: async () => ({ version: 1n, slot: 1 }), height: async () => now });
+    assert.equal(await see(), 100);
+    now = 400;
+    assert.equal(await see(), 100);
+  }
+});
+
+test("a removal asks the RPC for no history, and reads sessions as recently as the accounts", () => {
+  assert.doesNotMatch(main, /getSignaturesForAddress\(keyringPda|\.getBlock\(/);
+  assert.match(between("async function waitOutEarlierOpens(", "\n}"), /firstSeen\(/);
+  assert.match(between("async function manageDropOld(", "function manageCancel("), /sessionIsLive\(at\.connection\)/);
+  for (const from of ["async function checkKeyring(", "async function freshKeyring(", "async function changed(", "async function rekeyDone("]) {
+    assert.match(between(from, "\n}"), /firstSeen\(|olderThanSeen\(/, from);
+  }
+  assert.match(between("function olderThanSeen(", "\n}"), /firstSeen\(k\.version\)/);
+});
+
+test("a failure before the wallet is asked is a plain failure: nothing is kept as possibly sent", () => {
+  const save = between("async function setupSave(", "\n}");
+  before(save, "await initKeyringIx(", "sending = true");
+  before(save, "sending = true", "await send(");
+  before(save, "if (sending)", "outcomeOf(pending)");
+  const codeSave = between("async function manageSaveCode(", "\n}");
+  before(codeSave, "await putKeyringEnvelopeIx(", "await send(ixs)");
+  before(codeSave, "await putKeyringEnvelopeIx(", "try { await send(");
+});
+
+test("a closed keyring settles a pending change once its blockhash has expired", async () => {
+  const gone = async () => null;
+  const ask = (height) => resolveChange({ fate: { mayLand: true, lastValidBlockHeight: 100 }, expectedVersion: 7n, applied: () => false, read: gone, final: async () => ({ height, k: null }) });
+  assert.equal(await ask(101), "not-landed");
+  assert.equal(await ask(100), "unknown");
+});
+
+test("a scan that ends with no keys held is dropped", () => {
+  assert.match(between("const dispatch = ", "\n"), /"scanned" && !keys\) return/);
 });

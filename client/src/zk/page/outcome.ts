@@ -23,7 +23,8 @@ export type Outcome = "landed" | "not-landed" | "unknown";
 /**
  * "not-landed" lets the page tell the user that a new code is not in use, so one read or an RPC error never gives it. It
  * takes a transaction that was never broadcast, or a blockhash that has expired at finalized together with a keyring,
- * read at a finalized slot no older than that, which doesn't show the change and is not behind the one it was made for.
+ * read at a finalized slot no older than that, which doesn't show the change and is not behind the one it was made for (or
+ * is gone).
  */
 export async function resolveChange<K extends { version: bigint }>(o: {
   fate: Fate;
@@ -42,6 +43,14 @@ export async function resolveChange<K extends { version: bigint }>(o: {
     if (k && o.applied(k)) return "landed";
     if (!(height > o.fate.lastValidBlockHeight)) return "unknown";
     if (o.expectedVersion === null) return "not-landed";
-    return k && k.version >= o.expectedVersion ? "not-landed" : "unknown";
+    // No keyring at all: it was closed, and the change needs the account.
+    return !k || k.version >= o.expectedVersion ? "not-landed" : "unknown";
   } catch { return "unknown"; }
+}
+
+/** Whether the node's reply says the wallet can't pay: the fee, or the rent of a new account. */
+export function lacksSol(e: unknown): boolean {
+  const x = e as { message?: unknown; transactionMessage?: unknown; transactionLogs?: unknown } | null | undefined;
+  const said = [x?.message, x?.transactionMessage, ...(Array.isArray(x?.transactionLogs) ? x.transactionLogs : [])].join("\n");
+  return /no record of a prior credit|insufficient (lamports|funds)|InsufficientFundsFor(Fee|Rent)/i.test(said);
 }

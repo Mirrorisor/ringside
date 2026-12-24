@@ -34,7 +34,8 @@ import { isLateOpen } from "../../src/zk/page/state";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
 import { openGate, OPEN_GATE_COPY } from "../../src/zk/page/opengate";
-import { markFate, resolveChange, sendFate, type Fate, type Outcome } from "../../src/zk/page/outcome";
+import { lacksSol, markFate, resolveChange, sendFate, type Fate, type Outcome } from "../../src/zk/page/outcome";
+import { firstSeenHeight, type Seen } from "../../src/zk/page/seen";
 // Passkey keys (passkey plan PRs 6 to 9): set-up, unlock (passkey, wallet signature over the site's SIWS text, recovery code), managing ways in and the card's pure state.
 import {
   keyringPda, decodeKeyring, initKeyringIx, startSetup, sameBytes, enrollPasskey, confirmRecoveryCode, finishSetup, wipeSetup, unlockOrder,
@@ -106,7 +107,8 @@ const watchtowerConfigured = ((import.meta.env.VITE_ZK_WATCHTOWER ?? "") as stri
 const render = mount(document.getElementById("app")!, watchtowerConfigured);
 let walletLabel = "";
 let social: SocialState = initialSocial();
-const dispatch = (e: PageEvent) => { state = reduce(state, e); paint(); };
+// A scan can end after the tab locked: with no keys its result would list every position as not openable.
+const dispatch = (e: PageEvent) => { if (e.type === "scanned" && !keys) return; state = reduce(state, e); paint(); };
 const sdispatch = (e: SocialEvent) => { social = reduceSocial(social, e); paint(); };
 let faucet: FaucetView = { enabled: faucetBase !== "", remaining: null, busy: false, notice: null, error: null };
 const paint = () => render(state, handlers, walletLabel, { enabled: socialBase !== "" && configured, state: social, coin: currentCoin() }, faucet, keyringView());
@@ -978,7 +980,11 @@ async function signIn(old = false) {
 // ---- passkey keys: check, set-up, unlock -------------------------------------------------------------------------------------
 const kctx = () => ({ program: programId!, cluster: CLUSTER, owner: external!.owner });
 const storage = (): StorageLike | null => { try { return window.localStorage; } catch { return null; } };
-const keyMsg = (e: unknown) => (e instanceof PasskeyError || e instanceof SetupError || e instanceof UnlockError ? e.message : msg(e));
+/** A message of this page's own, shown whole (msg() keeps one short line). */
+class Told extends Error {}
+const keyMsg = (e: unknown) => (e instanceof PasskeyError || e instanceof SetupError || e instanceof UnlockError || e instanceof Told ? e.message : msg(e));
+/** Why a keyring transaction failed: web3's own message starts with a line that says nothing, so take the node's. */
+const sendWhy = (e: unknown) => (lacksSol(e) ? MANAGE_COPY.noSol : keyMsg((e as { transactionMessage?: string } | null)?.transactionMessage ?? e));
 
 /** This wallet's position accounts, read now. */
 const accountsOf = async (owner: PublicKey): Promise<unknown[]> => (chainSetup().program.account as any).zkAccount.all([{ memcmp: { offset: 8 + 32, bytes: owner.toBase58() } }]); // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -1045,8 +1051,7 @@ async function setupLanded(r: SetupResult): Promise<boolean> {
 }
 
 /** Whether a trading session of this wallet can still open. */
-async function sessionIsLive(): Promise<boolean> {
-  const { connection } = chainSetup();
+async function sessionIsLive(connection: Connection = chainSetup().connection): Promise<boolean> {
   return (await liveSessions(connection, programId!, external!.owner, await connection.getSlot("confirmed"))).length > 0;
 }
 
@@ -1114,21 +1119,29 @@ async function setupSave() {
     }
     const check = async () => { const why = await setupBlocker(draft); if (why) throw new SetupBlocked(why); };
     const applied = (k: KeyringAccount) => sameBytes(k.secrets, r.onChain.secrets);
+    let sending = false;
     try {
       await check();
       if (!current()) return;
-      await send(await initKeyringIx(chainSetup().program, { owner: external.owner, ...r.onChain }), check);
+      const ixs = await initKeyringIx(chainSetup().program, { owner: external.owner, ...r.onChain });
+      if (!current()) return;
+      sending = true;
+      await send(ixs, check);
     } catch (e) {
       if (!current()) return;
       if (e instanceof SetupBlocked && !pendingSetup) { await abandonSetup(e.message); return; }
-      const pending: Pending = { fate: sendFate(e), expectedVersion: null, applied };
-      const out = await outcomeOf(pending);
-      if (!current()) return;
+      // A failure before the wallet was asked sent nothing.
+      let out: Outcome = "not-landed";
+      if (sending) {
+        const pending: Pending = { fate: sendFate(e), expectedVersion: null, applied };
+        out = await outcomeOf(pending);
+        if (!current()) return;
+        if (out === "unknown") pendingSetup = pending;
+      }
       if (out !== "landed") {
         // A send from before stays pending until it is known to be dead.
-        if (out === "unknown") pendingSetup = pending;
-        if (pendingSetup) throw new Error("We can't tell yet whether your keyring was saved: the network didn't confirm it. Keep your recovery code and this tab, and press Sign and save again in a minute.");
-        throw new Error(`Nothing was saved to your wallet, and this passkey is not a way in until it is. ${keyMsg(e)}`);
+        if (pendingSetup) throw new Told(`We can't tell yet whether your keyring was saved: the network didn't confirm it. Keep your recovery code and this tab, and press Sign and save again in a minute. (${sendWhy(e)})`);
+        throw new Told(`Nothing was saved to your wallet, and this passkey is not a way in until it is. ${sendWhy(e)}`);
       }
     }
     if (current()) await setupDone(draft, r, same);
@@ -1160,8 +1173,23 @@ async function readKeyring(owner: PublicKey = external!.owner, at: { commitment:
   return k;
 }
 
+const seenHeights = new Map<string, Seen>();
+/** The finalized height at which this device first saw the keyring at `version`, recorded now if there is none. */
+function firstSeen(version: bigint): Promise<number | null> {
+  const { connection: conn } = chainSetup(), owner = external!.owner;
+  return firstSeenHeight({
+    name: `ringside:zk:keyring-seen:${CLUSTER}:${programId!.toBase58()}:${owner.toBase58()}`, version, memory: seenHeights, store: storage(),
+    read: async () => {
+      const { context, value } = await conn.getAccountInfoAndContext(keyringPda(programId!, owner), "finalized");
+      return value && value.owner.equals(programId!) ? { version: decodeKeyring(new Uint8Array(value.data), keyringDisc).version, slot: context.slot } : null;
+    },
+    height: async (minContextSlot) => (await conn.getEpochInfo({ commitment: "finalized", minContextSlot })).blockHeight,
+  });
+}
+
 /** The highest keyring version this device has seen for the wallet (a number, nothing secret): a lower one is an older copy. */
 function olderThanSeen(k: KeyringAccount): boolean {
+  void firstSeen(k.version).catch(() => {}); // starts the wait before a removal; asked again there if this fails
   try {
     const store = storage(), name = `ringside:zk:keyring-version:${CLUSTER}:${programId!.toBase58()}:${k.owner.toBase58()}`;
     const seen = BigInt(store?.getItem(name) ?? "0");
@@ -1200,7 +1228,7 @@ async function freshKeyring(same: () => boolean): Promise<KeyringAccount> {
 /** After a change landed: read it back and tell other tabs. */
 async function changed(same: () => boolean) {
   keyringChanged();
-  try { const k = await readKeyring(); if (same() && k) keyringData = k; } catch { /* the next step reads it again */ }
+  try { const k = await readKeyring(); if (same() && k) { keyringData = k; olderThanSeen(k); } } catch { /* the next step reads it again */ }
 }
 
 /**
@@ -1214,7 +1242,7 @@ async function sendChange(ixs: TransactionInstruction[], expectedVersion: bigint
     const out = await outcomeOf(pending);
     if (out === "landed") return;
     if (out === "unknown") pendingChange = pending;
-    throw out === "unknown" ? new Error(unsure) : e;
+    throw new Told(out === "unknown" ? `${unsure} (${sendWhy(e)})` : sendWhy(e));
   }
 }
 const holds = (envelope: Uint8Array) => (k: KeyringAccount) => k.envelopes.some((x) => sameBytes(x, envelope));
@@ -1237,7 +1265,7 @@ async function manageAddPasskey() {
   } catch (e) {
     if (!same()) return;
     const why = keyMsg(e);
-    mdispatch({ type: "failed", message: why === MANAGE_COPY.unsurePasskey ? why : `Passkey not added. ${why} ${made ? MANAGE_COPY.orphanPasskey : MANAGE_COPY.notAdded}` });
+    mdispatch({ type: "failed", message: why.startsWith(MANAGE_COPY.unsurePasskey) ? why : `Passkey not added. ${why} ${made ? MANAGE_COPY.orphanPasskey : MANAGE_COPY.notAdded}` });
   }
 }
 
@@ -1290,13 +1318,14 @@ async function manageSaveCode(typed: string) {
       if (before === "not-landed") pendingCode = null;
     }
     const k = await freshKeyring(same);
-    try { await send(await putKeyringEnvelopeIx(chainSetup().program, { owner: external!.owner, expectedVersion: k.version, envelope })); }
+    const ixs = await putKeyringEnvelopeIx(chainSetup().program, { owner: external!.owner, expectedVersion: k.version, envelope });
+    try { await send(ixs); }
     catch (e) {
       const pending: Pending = { fate: sendFate(e), expectedVersion: k.version, applied: holds(envelope) };
       const out = await outcomeOf(pending);
       if (out !== "landed") {
         if (out === "unknown") pendingCode = pending;
-        throw pendingCode ? new Error(MANAGE_COPY.unsureCode) : e;
+        throw new Told(pendingCode ? `${MANAGE_COPY.unsureCode} (${sendWhy(e)})` : sendWhy(e));
       }
     }
     if (same()) await newCodeSaved(same);
@@ -1342,16 +1371,13 @@ async function manageRemove() {
 }
 
 /**
- * Refuses while an open signed before the keyring's last change could still land: its blockhash is at most as new as the
- * block of that change, so it has expired 150 blocks later. Returns the finalized slot the accounts must be read at or after.
+ * Refuses while an open signed before the keyring's last change could still land: it has expired 150 blocks past the height
+ * this device first saw that version at. Returns the finalized slot the accounts and sessions must be read at or after.
  */
-async function sinceLastKeyringChange(): Promise<number> {
-  const { connection: conn } = chainSetup();
-  const [last] = await conn.getSignaturesForAddress(keyringPda(programId!, external!.owner), { limit: 1 }, "confirmed");
-  const block = last && (await conn.getBlock(last.slot, { commitment: "confirmed", transactionDetails: "none", rewards: false, maxSupportedTransactionVersion: 0 }));
-  const { blockHeight, absoluteSlot } = await conn.getEpochInfo("finalized");
-  const then = (block as { blockHeight?: number } | null | undefined)?.blockHeight;
-  if (then === undefined || blockHeight === undefined || !(blockHeight > then + 150)) throw new Error(MANAGE_COPY.dropOldWait);
+async function waitOutEarlierOpens(version: bigint): Promise<number> {
+  const seen = await firstSeen(version);
+  const { blockHeight, absoluteSlot } = await chainSetup().connection.getEpochInfo("finalized");
+  if (seen === null || blockHeight === undefined || !(blockHeight > seen + 150)) throw new Error(MANAGE_COPY.dropOldWait);
   return absoluteSlot;
 }
 /** The chain read at `minContextSlot` or later: for the reads that decide whether the previous key is still needed. */
@@ -1369,11 +1395,10 @@ async function manageDropOld() {
   const same = sameSession();
   mdispatch({ type: "busy", label: MANAGE_COPY.signing });
   try {
-    await freshKeyring(same);
-    const at = pinnedAt(await sinceLastKeyringChange());
+    const at = pinnedAt(await waitOutEarlierOpens((await freshKeyring(same)).version));
     // A live session may still open with keys derived from the previous key. Checked before the accounts are read: once
     // none is live, no open can land after that read.
-    if (await sessionIsLive()) throw new Error(SESSION_LIVE_COPY);
+    if (await sessionIsLive(at.connection)) throw new Error(SESSION_LIVE_COPY);
     // Decided from every account of this wallet as read now, not from the lists on screen.
     const mine = await (at.program.account as any).zkAccount.all([{ memcmp: { offset: 8 + 32, bytes: external!.owner.toBase58() } }]); // eslint-disable-line @typescript-eslint/no-explicit-any
     const openers = await sessionOpeners(at.connection, programId!, external!.owner);
@@ -1525,12 +1550,12 @@ async function manageRekeySave(typed: string) {
         const out = await outcomeOf(pendingRekey);
         if (!current()) return;
         if (out === "landed") { await rekeyDone(s, same); return; }
-        if (out === "unknown") throw new Error(`${MANAGE_COPY.rekeyUnsure} (${keyMsg(e)})`);
+        if (out === "unknown") throw new Told(`${MANAGE_COPY.rekeyUnsure} (${sendWhy(e)})`);
         pendingRekey = null;
       }
       rekeySent = false;
       if (e instanceof UnlockError && e.code === "keyring-changed") { await rekeyNotLanded(draft, true, same); return; }
-      throw e;
+      throw sending ? new Told(sendWhy(e)) : e;
     }
     if (current()) await rekeyDone(s, same);
   } catch (e) { if (current()) mdispatch({ type: "failed", message: keyMsg(e) }); }
