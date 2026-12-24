@@ -265,7 +265,7 @@ test("an open position this sign-in cannot open can still be closed", () => {
 });
 
 // ---- what the page draws ----------------------------------------------------------------------------------------------------------
-async function drawPositions(state) {
+async function drawPositions(state, ...later) {
   const { build } = await import("esbuild");
   // Bundled beside dist/ so that the packages the sources import resolve as they do for the rest of the tests.
   const file = new URL("../dist/_test-view.mjs", import.meta.url);
@@ -273,13 +273,14 @@ async function drawPositions(state) {
   const { mount } = await import(file.href);
   class El {
     constructor(tag) { this.tag = tag; this.kids = []; this.attrs = {}; this.on = {}; this.style = {}; }
+    get tagName() { return this.tag.toUpperCase(); }
     setAttribute(k, v) { this.attrs[k] = v; }
     addEventListener(k, f) { this.on[k] = f; }
     append(...c) { this.kids.push(...c); }
     appendChild(c) { this.kids.push(c); return c; }
     replaceChildren(...c) { this.kids = c; }
     querySelector(q) { return this.kids.find((k) => k.attrs?.id === q.slice(1) || k.id === q.slice(1)) ?? null; }
-    contains() { return false; }
+    contains(e) { return this.kids.includes(e) || this.kids.some((k) => typeof k !== "string" && k.contains(e)); }
     get textContent() { return this.kids.map((k) => (typeof k === "string" ? k : k.textContent)).join(" "); }
     all(tag) { return [...(this.tag === tag ? [this] : []), ...this.kids.flatMap((k) => (typeof k === "string" ? [] : k.all(tag)))]; }
   }
@@ -288,8 +289,16 @@ async function drawPositions(state) {
   const root = new El("main");
   const calls = [];
   const hd = new Proxy({}, { get: (_, name) => (...args) => calls.push([name, ...args]) });
-  try { mount(root)(state, hd, "", { enabled: false, state: initialSocial(), coin: null }, { enabled: false }); }
-  finally { delete globalThis.Node; delete globalThis.document; }
+  try {
+    const render = mount(root);
+    const draw = (s) => render(s, hd, "", { enabled: false, state: initialSocial(), coin: null }, { enabled: false });
+    draw(state);
+    // Each later state is drawn with focus still on the first positions button, as it is after a tap.
+    for (const s of later) {
+      globalThis.document.activeElement = root.kids.find((k) => k.id === "positions" || k.attrs.id === "positions").all("button")[0];
+      draw(s);
+    }
+  } finally { delete globalThis.Node; delete globalThis.document; }
   const box = root.kids.find((k) => k.id === "positions" || k.attrs.id === "positions");
   const buttons = box.all("button");
   return { text: box.textContent, labels: buttons.map((b) => b.textContent), click: (label) => { buttons.find((b) => b.textContent.startsWith(label)).on.click(); return calls; } };
@@ -319,4 +328,17 @@ test("the page draws a close button, behind a confirmation, for an open position
   const asked = await drawPositions(reduce(s, { type: "ask-confirm", kind: "close", account: "OutA" }));
   assert.ok(asked.text.includes(COPY.notYoursCloseWarning));
   assert.deepEqual(asked.click(COPY.closeConfirmYes), [["close", "OutA"]]);
+});
+
+test("the page redraws the positions after the user's own action, though the tapped button keeps focus", async () => {
+  const before = ready([old()]);
+  const busy = reduce(before, { type: "busy", label: "x" });
+  const after = { ...ready([old({ status: "done" })]), busy: null };
+  const v = await drawPositions(before, busy, after);
+  assert.ok(!v.labels.includes(COPY.outdatedRefund), v.labels.join(", "));
+});
+
+test("the page leaves the positions alone on a poll while one of their buttons has focus", async () => {
+  const v = await drawPositions(ready([old()]), ready([old({ status: "done" })]));
+  assert.deepEqual(v.labels, [COPY.outdatedRefund]);
 });

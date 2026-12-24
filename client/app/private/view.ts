@@ -238,9 +238,9 @@ export function mount(root: HTMLElement, watchtowerConfigured = false) {
     // Positions: skip the rebuild while a button in this region has focus, so a tap is never lost to a poll.
     const posBox = section("positions", root);
     const active = document.activeElement;
-    // Opening or closing a confirmation is the user's own tap: rebuild even though the tapped button still has focus.
-    const ck = JSON.stringify([s.confirm, soc.state.confirm, soc.state.shareAsk]);
-    const confirmChanged = keys.get("pos-confirm") !== ck;
+    // The user's own tap (a confirmation opening or closing, an action starting or ending): rebuild even though the tapped button still has focus.
+    const ck = JSON.stringify([s.confirm, soc.state.confirm, soc.state.shareAsk, s.busy, soc.state.busy]);
+    const ownTap = keys.get("pos-confirm") !== ck;
     keys.set("pos-confirm", ck);
     const views = s.positions.map((p) => positionView(s, p));
     const claims = claimRows(s);
@@ -279,7 +279,7 @@ export function mount(root: HTMLElement, watchtowerConfigured = false) {
         s.reclaimable.length ? h("p", { class: "muted" }, COPY.notYoursReclaim) : null,
         s.reclaimable.length ? h("div", { class: "actions" }, ...s.reclaimable.map((r) => h("button", { disabled: !!s.busy, onclick: () => hd.reclaim(r.account) }, `Reclaim rent · ${shortAddr(r.account)}`))) : null));
       return out;
-    }, !confirmChanged && !!(active && posBox.contains(active) && active.tagName === "BUTTON"));
+    }, !ownTap && !!(active && posBox.contains(active) && active.tagName === "BUTTON"));
 
     socialSections(root, s, hd, soc, keys);
   };
