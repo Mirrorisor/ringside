@@ -257,7 +257,7 @@ test("rpcCloseState: only a closed, forfeited or settled account has a close mar
   const accounts = new Map();
   const put = async (status, mark, owner = PROGRAM) => {
     const rec = Object.fromEntries(fields.map((f) => [f.name, zero(f.type)]));
-    Object.assign(rec, { status: { [status]: {} }, collateral: new BN(5), entry_q64: new BN(7), close_mark_q64: new BN(mark), close_index: new BN(3), funding_snapshot: new BN(2), max_payout_mult: 10 });
+    Object.assign(rec, { status: { [status]: {} }, collateral: new BN(5), entry_q64: new BN(7), close_mark_q64: new BN(mark), close_index: new BN(3), funding_snapshot: new BN(2), max_payout_mult: 10, created_slot: new BN(41) });
     const key = addr();
     accounts.set(key, { owner, data: [(await coder.encode("ZkAccount", rec)).toString("base64"), "base64"], lamports: 1, executable: false, rentEpoch: 0 });
     return key;
@@ -275,7 +275,7 @@ test("rpcCloseState: only a closed, forfeited or settled account has a close mar
   try {
     const read = rpcCloseState({ rpcUrl: `http://127.0.0.1:${rpc.address().port}`, programId: PROGRAM, idl });
     for (const status of ["Closed", "Forfeited", "Done"]) {
-      assert.deepEqual(await read(await put(status, 9)), { C: 5n, E: 7n, M: 9n, Iclose: 3n, Isnap: 2n, maxPayoutMult: 10n }, status);
+      assert.deepEqual(await read(await put(status, 9)), { C: 5n, E: 7n, M: 9n, Iclose: 3n, Isnap: 2n, maxPayoutMult: 10n, life: 41n }, status);
     }
     // While a close is pending, close_mark_q64 holds the request time, not a mark.
     for (const status of ["PendingOpen", "Open", "PendingClose"]) assert.equal(await read(await put(status, 1_765_000_000)), null, status);
@@ -621,3 +621,47 @@ test("an IDL without sessions is still followed", () => {
   assert.equal(zkIxTable(plainIdl).size, 9);
   assert.equal(table.size, 12);
 });
+
+// ---- an account address used again ----
+
+/** A close that the payout pins to a long, with the account's creation slot. */
+function known(life) {
+  const st = { C: 1_000_000_000n, E: Q * 100n, M: Q * 110n, Iclose: 10n, Isnap: 0n, maxPayoutMult: 10n, life };
+  return { st, p: payout({ side: 0n, N: 2_000_000_000n, ...st }) };
+}
+
+test("decodeZkTx keeps the transaction's slot", () => {
+  const [ev] = decodeZkTx({ signature: "s", slot: 77, timestamp: 1, instructions: [ixFor("fill_close", addr(), addr())] }, PROGRAM, table);
+  assert.equal(ev.slot, 77);
+});
+
+test("ZkBook: a settle is read only from an account created before it", async () => {
+  for (const [life, side] of [[199n, "long"], [200n, null], [300n, null]]) {
+    const { st, p } = known(life);
+    const dir = mkdtempSync(join(tmpdir(), "zkbook-life-"));
+    const file = join(dir, "book.json");
+    const book = new ZkBook({ k: 3, file, closeState: async () => st });
+    book.add([{ kind: "settle", signature: "s", ts: 1, slot: 200, market: addr(), account: addr(), p }]);
+    await book.idle();
+    assert.equal(JSON.parse(readFileSync(file, "utf8")).settled[0].side, side, `created in ${life}`);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ZkBook: a cached close goes when a later account is requested at the address", async () => {
+  const { st, p } = known(100n);
+  const market = addr(), account = addr();
+  let gone = false;
+  const dir = mkdtempSync(join(tmpdir(), "zkbook-life-"));
+  const file = join(dir, "book.json");
+  const book = new ZkBook({ k: 3, file, closeState: async () => (gone ? null : st) });
+  book.add([{ kind: "fill_close", signature: "c", ts: 1, slot: 110, market, account }]);
+  await book.idle();
+  gone = true;
+  book.add([{ kind: "request_open", signature: "o", ts: 2, slot: 150, market, account }]);
+  book.add([{ kind: "settle", signature: "s", ts: 3, slot: 200, market, account, p }]);
+  await book.idle();
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).settled[0].side, null);
+  rmSync(dir, { recursive: true, force: true });
+});
+
