@@ -352,7 +352,7 @@ Assume that whoever takes the session key also has its key set.
   run out, then let them be forfeited. In a test run, a float of 800 USDC and eight opens of 100 ended with the owner
   800 down, 792 of it in the LP and 8 with the key's holder.
 - **What the holder gains** is the keeper reward for forfeiting positions they opened themselves: with test parameters 1
-  USDC per 100 USDC tier, so about 1% of the float at most, less about 0.0043 SOL of account rent each, which goes to the
+  USDC per 100 USDC tier, so about 1% of the float at most, less about 0.0048 SOL of account rent each, which goes to the
   owner. The owner's float pays the open fee. The holder also gets any SOL the session key holds.
 - **The owner may be unable to settle a position the holder opened:** the holder can use a commitment that only they can
   open.

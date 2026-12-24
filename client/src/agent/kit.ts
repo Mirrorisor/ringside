@@ -132,9 +132,9 @@ const usdcText = (v: bigint) => `${decimalAmount(v, 6)} USDC`;
 /** A Q64.64 price as a decimal with up to 6 places. */
 const priceText = (q64: bigint) => decimalAmount((q64 * 1_000_000n) >> 64n, 6);
 
-/** Rent-exempt minimum of a position account (the network's 6,960 lamports a byte, 128 bytes of overhead). One a session opens is 40 bytes longer. */
-export const accountRent = (program: ZkProgram, { sessionOpened = false } = {}): bigint =>
-  BigInt(128 + (program.account as any).zkAccount.size + (sessionOpened ? 40 : 0)) * 6_960n;
+/** Rent-exempt minimum of a position account (the network's 6,960 lamports a byte, 128 bytes of overhead), whoever opens it. */
+export const accountRent = (program: ZkProgram): bigint =>
+  BigInt(128 + (program.account as any).zkAccount.size) * 6_960n;
 
 /** The question put to the user, in full: what is opened, what is taken, what rent is locked. */
 export const openText = (p: OpenPlan): string =>

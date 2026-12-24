@@ -384,7 +384,7 @@ test("a clock that jumps forward and back does not erase what was spent", () => 
 });
 
 test("the daily SOL limit covers opens with their rent, and refreshes, and keeps enough back to close", async () => {
-  const rent = 4_029_840n;
+  const rent = 4_809_360n;
   const two = fakeChain();
   const k = kit(two, { guard: { ...roomy, maxLamportsPerDay: rent + 5_000n + 1_000_000n } });
   await k.open(q);
@@ -403,7 +403,7 @@ test("the daily SOL limit covers opens with their rent, and refreshes, and keeps
 
 test("an open that is proven never to have landed gives its SOL back", async () => {
   const c = timingOut();
-  const k = kit(c, { guard: { ...roomy, maxLamportsPerDay: 4_034_840n + 1_000_000n } });
+  const k = kit(c, { guard: { ...roomy, maxLamportsPerDay: 4_814_360n + 1_000_000n } });
   await assert.rejects(k.open(q), /timed out/);
   c.expired = async () => true;
   await assert.rejects(k.open(q), /timed out/);
@@ -825,9 +825,8 @@ test("the question names the price, and a price that moved past the market's ban
   }
 });
 
-test("the rent of a session-opened account includes its 40-byte opener tail", async () => {
+test("the rent of a position account is the same whoever opens it: 128 bytes of overhead plus the account", async () => {
   const { accountRent } = await import("../dist/agent/kit.js");
-  const program = { account: { zkAccount: { size: 451 } } };
-  assert.equal(accountRent(program), 579n * 6_960n);
-  assert.equal(accountRent(program, { sessionOpened: true }) - accountRent(program), 278_400n);
+  const program = { account: { zkAccount: { size: 563 } } };
+  assert.equal(accountRent(program), 691n * 6_960n);
 });
