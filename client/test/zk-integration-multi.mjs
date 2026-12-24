@@ -387,7 +387,7 @@ async function run(url, programId, tmp, stubs, upgradeAuthority) {
 
   // ---- close and settle -----------------------------------------------------------------------------------------------------------------------
   step("request_close; memecoin -1%; keeper fills the close");
-  await send(await requestCloseIx(traderProg, { marketId: MID, owner: trader.publicKey, accountId }), [trader]);
+  await send(await requestCloseIx(traderProg, { marketId: MID, owner: trader.publicKey, accountId, accountCreatedSlot: BigInt((await traderProg.account.zkAccount.fetch(account)).createdSlot.toString()) }), [trader]);
   a = await traderProg.account.zkAccount.fetch(account);
   state.memeUsd = memeUsd0 * 0.99; // a short: the price falls 1%
   await waitSlot(Number(a.requestSlot) + Number(m.fillDelaySlots) + 2);
@@ -413,7 +413,7 @@ async function run(url, programId, tmp, stubs, upgradeAuthority) {
   assert.equal(after - before, P - fee, "payout received");
   a = await traderProg.account.zkAccount.fetch(account);
   assert.deepEqual(Object.keys(a.status), ["done"]);
-  await send(await closeAccountIx(traderProg, { marketId: MID, owner: trader.publicKey, accountId }), [trader]);
+  await send(await closeAccountIx(traderProg, { marketId: MID, owner: trader.publicKey, accountId, accountCreatedSlot: BigInt((await traderProg.account.zkAccount.fetch(account)).createdSlot.toString()) }), [trader]);
   assert.equal(await traderProg.account.zkAccount.fetchNullable(account), null);
 
   // ---- wind-down of the dead memecoin market with scripts/zk-market-admin.mjs --------------------------------------------------------------

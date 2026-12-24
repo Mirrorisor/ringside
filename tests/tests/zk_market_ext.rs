@@ -28,9 +28,9 @@ async fn init_market_ext_creates_an_empty_ring_stamped_with_the_slot() {
     assert_eq!(e.init_slot, slot);
     assert_eq!((e.mark_seq, e.ins_lent, e.sweep_amount, e.sweep_eta), (0, 0, 0, 0));
     assert!(e.marks.iter().all(|m| m.slot == 0 && m.q64 == 0));
-    assert_eq!((e.sweep_floor_reward, e.pending_authority, e.paused, e._reserved), (0, Pubkey::default(), false, [0u8; 22]));
+    assert_eq!((e.sweep_floor_reward, e.pending_authority, e.paused, e._reserved), (0, Pubkey::default(), false, [0u8; 86]));
     let acc = env.ctx.banks_client.get_account(env.ext_key()).await.unwrap().unwrap();
-    assert_eq!(acc.data.len(), 8 + 1672);
+    assert_eq!(acc.data.len(), 8 + 1736);
     assert_eq!(acc.owner, zk::ID);
 }
 

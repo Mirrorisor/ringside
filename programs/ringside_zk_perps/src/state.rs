@@ -32,7 +32,7 @@ pub enum PriceSource {
     Authority,
     /// Mark = Pyth's price for this feed id, in its quote currency (USD for the crypto feeds), Q64. Read
     /// from the feed's sponsored push-oracle account (shard 0), which only ever moves to newer prices.
-    /// Same size as `PerpsMarket`, so it fits markets created before it existed.
+    /// Same size as `PerpsMarket`.
     Pyth([u8; 32]),
 }
 
@@ -82,8 +82,8 @@ pub const ZK_REFRESHER_SEED: &[u8] = b"zkrefresher";
 /// A refresh delegate for one position (`["zkrefresher", account]`). The delegate may call
 /// `refresh_delegated`, which moves the range only, and nothing else: it cannot request a close, settle or
 /// move money. It still needs the position's opening to make the proof, which the owner hands over off chain.
-/// `commitment` pins the delegation to the position it was set for, so a new position opened later at the
-/// same address (same `account_id`) does not inherit it.
+/// `commitment` and `account_created_slot` pin the delegation to the position it was set for: a position
+/// opened later at the same address (same `account_id`) has its own.
 #[account]
 #[derive(InitSpace)]
 pub struct ZkRefresher {
@@ -92,6 +92,10 @@ pub struct ZkRefresher {
     pub refresher: Pubkey,
     pub commitment: [u8; 32],
     pub bump: u8,
+    /// The position account's `created_slot` when the delegate was set: the delegation applies to that account only.
+    pub account_created_slot: u64,
+    /// Zeroed; room for later fields without a resize.
+    pub _reserved: [u8; 32],
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug, InitSpace)]
@@ -166,8 +170,15 @@ pub struct ZkAccount {
     /// The fingerprint of the verifying keys (`vk::KEYS_FINGERPRINT`) this position was opened under. Two key sets that were given the
     /// same version number still differ here.
     pub keys_fingerprint: [u8; 8],
+    /// The session that opened this position (its PDA), or the default key for one the owner opened.
+    pub opener_session: Pubkey,
+    /// The slot that session was created in; 0 for one the owner opened.
+    pub opener_created_slot: u64,
+    /// The slot this account was created in: set by the open request and never changed after. An account address used again
+    /// after `close_account` gets a later one.
+    pub created_slot: u64,
     /// Zeroed; room for later fields without a resize.
-    pub _reserved: [u8; 7],
+    pub _reserved: [u8; 71],
 }
 
 /// One authority mark posting in `ZkMarketExt::marks`.
@@ -177,8 +188,8 @@ pub struct MarkEntry {
     pub q64: u128,
 }
 
-/// Per-market extension (`["zkmktext", market]`), created by `init_market_ext`. A separate account because `ZkMarket`
-/// has no spare bytes and is live on devnet at its current size. 8 + 1672 bytes.
+/// Per-market extension (`["zkmktext", market]`), created by `init_market_ext`: the fields that only the instructions which load it
+/// need. 8 + 1736 bytes.
 #[account]
 #[derive(InitSpace)]
 pub struct ZkMarketExt {
@@ -194,17 +205,15 @@ pub struct ZkMarketExt {
     pub mark_seq: u64,
     pub marks: [MarkEntry; MARK_RING_LEN],
     pub bump: u8,
-    /// The keeper reward when the pending sweep was proposed; its floor counts at least this reward (M3). 0 on extensions created
-    /// before this field (taken from `_reserved`, which was zero).
+    /// The keeper reward when the pending sweep was proposed; its floor counts at least this reward (M3).
     pub sweep_floor_reward: u64,
-    /// CR-04: the proposed next market authority (two-step handover), or the default key when none is proposed. Taken from
-    /// the start of the old reserved bytes (zero), so extensions created before this field read "no proposal". Account bytes 1625..1657.
+    /// CR-04: the proposed next market authority (two-step handover), or the default key when none is proposed. Account bytes 1625..1657.
     pub pending_authority: Pubkey,
     /// CR-05: while set, request_open is refused; every other instruction (fills, refunds, refresh, close, settle, forfeit)
-    /// keeps working so traders can always leave. Taken from the old reserved bytes (zero = not paused). Account byte 1657.
+    /// keeps working so traders can always leave. Account byte 1657.
     pub paused: bool,
     /// Zeroed; room for later fields without a resize.
-    pub _reserved: [u8; 22],
+    pub _reserved: [u8; 86],
 }
 
 impl ZkMarketExt {
@@ -279,6 +288,8 @@ pub struct ZkMarket {
     /// While false only the authority may move LP capital.
     pub public_lp: bool,
     pub bump: u8,
+    /// Zeroed; room for later fields without a resize.
+    pub _reserved: [u8; 64],
 }
 
 impl ZkMarket {
@@ -503,6 +514,8 @@ pub enum ZkError {
     SessionAmountTooHigh,
     #[msg("this session was written by a newer program version")]
     SessionUnknownVersion,
+    #[msg("the instruction names another creation slot than this account's; read the account again")]
+    AccountStale,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -559,6 +572,11 @@ pub fn payout_within_cap(p: u64, collateral: u64, max_payout_mult: u16) -> bool 
 }
 
 impl ZkAccount {
+    /// The session that opened this position and the slot that session was created in; `None` for one the owner opened.
+    pub fn opener(&self) -> Option<(Pubkey, u64)> {
+        (self.opener_session != Pubkey::default()).then_some((self.opener_session, self.opener_created_slot))
+    }
+
     /// What this account can at most be paid: its tier (collateral plus open fee) times its own cap multiple.
     pub fn max_liability(&self) -> u128 {
         (self.collateral as u128 + self.open_fee_paid as u128) * (self.max_payout_mult as u128)
@@ -1138,7 +1156,7 @@ pub fn validate_params(p: &MarketParams) -> Result<()> {
     require!(p.max_lev >= 1 && p.max_lev <= MAX_LEV_LIMIT, ZkError::BadParams);
     require!(p.max_notional >= 1 && p.max_notional < amt, ZkError::BadParams);
     require!(p.max_payout_mult >= 1, ZkError::BadParams);
-    require!(p.open_fee < min_tier && p.close_fee < min_tier && p.keeper_reward < min_tier, ZkError::BadParams);
+    require!(p.open_fee < min_tier && p.close_fee < min_tier && p.keeper_reward <= p.open_fee, ZkError::BadParams);
     require!(p.forfeit_penalty_bps <= 10_000, ZkError::BadParams);
     require!(p.rate_per_hour <= p.max_rate_per_hour, ZkError::BadParams);
     require!(p.range_lifetime_secs > 0 && p.claim_window_secs > 0 && p.settle_window_secs > 0, ZkError::BadParams);
@@ -1348,7 +1366,7 @@ mod tests {
         validate_params(&p).unwrap();
         p.price_source = PriceSource::Pyth([0u8; 32]);
         assert!(validate_params(&p).is_err());
-        // Markets created before this variant existed need no resizing.
+        // Every variant has the same size.
         assert_eq!(PriceSource::INIT_SPACE, 1 + 32);
         let key = Pubkey::new_unique();
         let old = PriceSource::PerpsMarket(key).try_to_vec().unwrap();
@@ -1432,6 +1450,18 @@ mod tests {
             let (lo, hi) = band(a, b);
             let near = a.abs_diff(mark) * 20_000 <= mark * b;
             assert_eq!(band_near(b as u16, lo, hi, mark), near, "anchor {a}");
+        }
+    }
+
+    #[test]
+    fn keeper_reward_is_at_most_the_open_fee() {
+        let mut p = crate::testing::test_params();
+        for open_fee in [0, p.open_fee] {
+            p.open_fee = open_fee;
+            p.keeper_reward = open_fee;
+            validate_params(&p).unwrap();
+            p.keeper_reward = open_fee + 1;
+            assert_eq!(validate_params(&p).unwrap_err(), error!(ZkError::BadParams));
         }
     }
 
@@ -1677,18 +1707,24 @@ mod tests {
         assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), bad, "graduated market without its pool");
     }
 
-    /// `ZkMarket` is 8 + 385 bytes with no spare field.
+    /// `ZkMarket` is 8 + 449 bytes: its fields, then 64 reserved bytes from account byte 393.
     #[test]
-    fn zk_market_layout_is_pinned_to_the_live_devnet_size() {
-        assert_eq!(ZkMarket::INIT_SPACE, 385);
+    fn zk_market_layout_is_pinned() {
+        assert_eq!(ZkMarket::INIT_SPACE, 449);
+        let mut m: ZkMarket = AccountDeserialize::try_deserialize_unchecked(&mut &[&[0u8; 8][..], &[0u8; 449]].concat()[..]).unwrap();
+        (m.bump, m._reserved) = (1, [2; 64]);
+        let mut raw = Vec::new();
+        m.try_serialize(&mut raw).unwrap();
+        assert_eq!(raw.len(), 457);
+        assert_eq!(raw[392], 1, "the bump keeps its byte");
+        assert!(raw[393..].iter().all(|b| *b == 2));
     }
 
-    /// `ZkAccount` is 8 + 443 bytes: the 427 of the first devnet program id, unmoved, then the proof version, the key fingerprint and 7
-    /// reserved bytes.
-    /// The sessions opener tail starts right after it (byte 451), so it must not grow again.
+    /// `ZkAccount` is 8 + 555 bytes: the position's fields, the proof version and key fingerprint, the opener, the account's creation
+    /// slot and 71 reserved bytes.
     #[test]
     fn zk_account_layout_is_pinned() {
-        assert_eq!(ZkAccount::INIT_SPACE, 443);
+        assert_eq!(ZkAccount::INIT_SPACE, 555);
         let mut a = zero_account();
         a.market = Pubkey::new_from_array([1; 32]);
         a.owner = Pubkey::new_from_array([2; 32]);
@@ -1703,10 +1739,13 @@ mod tests {
         a.bump = 10;
         a.proof_version = 11;
         a.keys_fingerprint = [13; 8];
-        a._reserved = [12; 7];
+        a.opener_session = Pubkey::new_from_array([14; 32]);
+        a.opener_created_slot = u64::from_le_bytes([15; 8]);
+        a.created_slot = u64::from_le_bytes([16; 8]);
+        a._reserved = [12; 71];
         let mut raw = Vec::new();
         a.try_serialize(&mut raw).unwrap();
-        assert_eq!(raw.len(), 451);
+        assert_eq!(raw.len(), 563);
         let at = |from: usize, n: usize, v: u8| assert!(raw[from..from + n].iter().all(|b| *b == v), "bytes {from}..{}", from + n);
         at(8, 32, 1);
         at(40, 32, 2);
@@ -1721,7 +1760,10 @@ mod tests {
         at(434, 1, 10);
         at(435, 1, 11);
         at(436, 8, 13);
-        at(444, 7, 12);
+        at(444, 32, 14);
+        at(476, 8, 15);
+        at(484, 8, 16);
+        at(492, 71, 12);
     }
 
     #[test]
@@ -1781,27 +1823,29 @@ mod tests {
     #[test]
     fn zk_market_ext_layout() {
         assert_eq!(MarkEntry::INIT_SPACE, 24);
-        // market 32 + init_slot 8 + ins_lent 8 + sweep_amount 8 + sweep_eta 8 + mark_seq 8 + 64 x 24 + bump 1 + reserved 63
-        assert_eq!(ZkMarketExt::INIT_SPACE, 32 + 8 + 8 + 8 + 8 + 8 + MARK_RING_LEN * 24 + 1 + 8 + 32 + 1 + 22);
-        assert_eq!(ZkMarketExt::INIT_SPACE, 1672);
+        // market 32 + init_slot 8 + ins_lent 8 + sweep_amount 8 + sweep_eta 8 + mark_seq 8 + 64 x 24 + bump 1 + sweep_floor_reward 8 +
+        // pending_authority 32 + paused 1 + reserved 86
+        assert_eq!(ZkMarketExt::INIT_SPACE, 32 + 8 + 8 + 8 + 8 + 8 + MARK_RING_LEN * 24 + 1 + 8 + 32 + 1 + 86);
+        assert_eq!(ZkMarketExt::INIT_SPACE, 1736);
     }
 
-    /// CR-04 / CR-05: pending_authority and paused sit in the old reserved bytes (zero on older extensions), at fixed offsets,
-    /// and the extension keeps its size.
+    /// CR-04 / CR-05: pending_authority, paused and the reserved bytes are at fixed offsets.
     #[test]
-    fn ext_handover_and_pause_fields_sit_in_the_old_reserved_bytes() {
+    fn ext_handover_pause_and_reserved_bytes_are_at_fixed_offsets() {
         let d = ZkMarketExt::DISCRIMINATOR.to_vec();
         let mut raw = d.clone();
         raw.extend(vec![0u8; ZkMarketExt::INIT_SPACE]);
         let e = ZkMarketExt::try_deserialize(&mut &raw[..]).unwrap();
-        assert_eq!((e.pending_authority, e.paused, e._reserved), (Pubkey::default(), false, [0u8; 22]));
+        assert_eq!((e.pending_authority, e.paused, e._reserved), (Pubkey::default(), false, [0u8; 86]));
         let key = Pubkey::new_from_array([7u8; 32]);
         let mut raw = d;
         raw.extend(vec![0u8; ZkMarketExt::INIT_SPACE]);
         raw[1625..1657].copy_from_slice(key.as_ref());
         raw[1657] = 1;
+        assert_eq!(raw.len(), 1744);
+        raw[1658..1744].fill(9);
         let e = ZkMarketExt::try_deserialize(&mut &raw[..]).unwrap();
-        assert_eq!((e.pending_authority, e.paused), (key, true));
+        assert_eq!((e.pending_authority, e.paused, e._reserved), (key, true, [9u8; 86]));
         let mut out = Vec::new();
         e.try_serialize(&mut out).unwrap();
         assert_eq!(out, raw);

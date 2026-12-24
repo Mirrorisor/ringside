@@ -61,7 +61,7 @@ const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "
 /**
  * For a position whose memo no longer decrypts but whose 24 nonce bytes are intact: rebuilds the position secret and salt
  * from the keys and tries each candidate side and size against the on-chain commitment (32 bytes). null if none matches,
- * as with a wrong key, account or nonce. For an account a session opened, pass its `session` (the opener tail): the keys
+ * as with a wrong key, account or nonce. For an account a session opened, pass its `session` (the account's opener fields): the keys
  * that session was given from these are tried first.
  */
 export async function recoverOpening(

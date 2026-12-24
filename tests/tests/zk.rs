@@ -1012,21 +1012,34 @@ async fn forfeit_one_slot_before_grace_fails_and_at_grace_succeeds() {
     assert_eq!(custom_err(e), code(ZkError::WrongStatus));
 }
 
-#[tokio::test]
-async fn keeper_reward_is_capped_by_what_insurance_holds() {
+/// Forfeits account 1 under a 5 USDC open fee and keeper reward, with `insurance` in the market. The position was requested under the
+/// 1 USDC fee. Returns what the keeper was paid and what insurance holds after.
+async fn forfeit_under_a_larger_reward(insurance: u64) -> (u64, u64) {
     let mut env = setup().await;
     let since = env.open_and_out_of_range().await;
+    assert_eq!(env.account(1).await.open_fee_paid, USDC);
     let a = env.authority.insecure_clone();
     let mut np = test_params();
-    np.keeper_reward = 5 * USDC; // insurance only holds the 1 USDC open fee
+    (np.open_fee, np.keeper_reward) = (5 * USDC, 5 * USDC);
     let ix = env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: np }.data());
     env.send(&[ix], &[&a]).await.unwrap();
+    // Moved between insurance and LP capital, so the vault still holds exactly what the market counts.
+    env.force_market(|m| (m.lp_capital, m.insurance) = (m.lp_capital + m.insurance - insurance, insurance)).await;
     let lo = env.account(1).await.lo;
     env.observe_until(since + 300, lo - 1).await;
     let keeper0 = env.token_balance(env.authority_usdc).await;
     env.forfeit(1).await.unwrap();
-    assert_eq!(env.market().await.insurance, 0);
-    assert_eq!(env.token_balance(env.authority_usdc).await, keeper0 + USDC);
+    (env.token_balance(env.authority_usdc).await - keeper0, env.market().await.insurance)
+}
+
+#[tokio::test]
+async fn keeper_reward_is_capped_by_what_insurance_holds() {
+    assert_eq!(forfeit_under_a_larger_reward(USDC / 4).await, (USDC / 4, 0));
+}
+
+#[tokio::test]
+async fn keeper_reward_is_capped_by_the_open_fee_the_position_paid() {
+    assert_eq!(forfeit_under_a_larger_reward(10 * USDC).await, (USDC, 9 * USDC));
 }
 
 #[tokio::test]
@@ -1546,7 +1559,7 @@ async fn i2_a_params_change_starts_no_grace_clock_and_the_position_cannot_be_for
     env.mark_oor(1).await.unwrap();
     assert_eq!(env.account(1).await.out_of_range_since, 0, "in range under the proven params");
     let mut p = test_params();
-    p.keeper_reward = 2 * USDC;
+    (p.open_fee, p.keeper_reward) = (2 * USDC, 2 * USDC);
     set_params(&mut env, p).await.unwrap();
     env.warp(1).await;
     env.set_mark(TEST_MARK_Q64).await;
@@ -1765,18 +1778,21 @@ async fn close_account_returns_the_rent_of_a_done_account_to_the_owner_only() {
     env.closed_at(TEST_MARK_Q64 * 11_000 / 10_000).await;
     let o = env.owner.insecure_clone();
     // not Done yet
-    let ix = env.close_account_ix(1, o.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, o.pubkey(), life);
     let e = env.send(&[ix], &[&o]).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::WrongStatus));
     env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
     // another wallet cannot close it
     let thief = Keypair::new();
-    let ix = env.close_account_ix(1, thief.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, thief.pubkey(), life);
     assert!(env.send(&[ix], &[&thief]).await.is_err());
     let key = env.account_key(1);
     let rent = env.ctx.banks_client.get_account(key).await.unwrap().unwrap().lamports;
     let before = env.ctx.banks_client.get_balance(o.pubkey()).await.unwrap();
-    let ix = env.close_account_ix(1, o.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, o.pubkey(), life);
     env.send(&[ix], &[&o]).await.unwrap();
     assert!(env.ctx.banks_client.get_account(key).await.unwrap().is_none(), "account gone");
     let after = env.ctx.banks_client.get_balance(o.pubkey()).await.unwrap();

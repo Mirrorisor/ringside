@@ -199,7 +199,8 @@ async fn pyth_market_opens_and_closes_only_at_prices_published_after_the_request
 
     // Close: request at T0 + 10, then the same rule for the close price.
     env.step(1, T0 + 10).await;
-    env.send(&[priced(env.request_close_ix(1, o.pubkey()), feed_key())], &[&o]).await.unwrap();
+    let life = env.life(1).await;
+    env.send(&[priced(env.request_close_ix(1, o.pubkey(), life), feed_key())], &[&o]).await.unwrap();
     assert_eq!(env.account(1).await.closed_ts, T0 + 10);
     env.step(10, T0 + 14).await;
     env.post(T0 + 9).await;
@@ -296,7 +297,8 @@ async fn pyth_request_stores_the_publish_time_it_saw() {
     env.step(1, T0 + 10).await;
     env.inject(feed_key(), chained(T0 + 8, T0 + 1)).await;
     let o = env.owner.insecure_clone();
-    env.send(&[priced(env.request_close_ix(1, o.pubkey()), feed_key())], &[&o]).await.unwrap();
+    let life = env.life(1).await;
+    env.send(&[priced(env.request_close_ix(1, o.pubkey(), life), feed_key())], &[&o]).await.unwrap();
     let a = env.account(1).await;
     assert_eq!((a.status, a.close_mark_q64), (Status::PendingClose, (T0 + 8) as u128));
 
@@ -310,7 +312,8 @@ async fn pyth_request_stores_the_publish_time_it_saw() {
     env.fill_with(feed_key()).await.unwrap();
     env.step(1, T0 + 500).await;
     let o = env.owner.insecure_clone();
-    env.send(&[priced(env.request_close_ix(1, o.pubkey()), feed_key())], &[&o]).await.unwrap();
+    let life = env.life(1).await;
+    env.send(&[priced(env.request_close_ix(1, o.pubkey(), life), feed_key())], &[&o]).await.unwrap();
     let a = env.account(1).await;
     assert_eq!((a.status, a.close_mark_q64), (Status::PendingClose, 0));
 }
@@ -379,7 +382,8 @@ async fn zkp06_clock_lag_cannot_fill_at_a_price_published_before_the_request() {
     env.step(1, p0 + 45).await;
     env.inject(feed_key(), chained(p0 + 50, p0 + 49)).await;
     let o = env.owner.insecure_clone();
-    env.send(&[priced(env.request_close_ix(1, o.pubkey()), feed_key())], &[&o]).await.unwrap();
+    let life = env.life(1).await;
+    env.send(&[priced(env.request_close_ix(1, o.pubkey(), life), feed_key())], &[&o]).await.unwrap();
     env.step(10, p0 + 52).await;
     env.inject(feed_key(), chained(p0 + 48, p0 + 47)).await;
     fails_with(env.send(&[priced(env.fill_close_ix(1), feed_key())], &[]).await, ZkError::PriceNotNewer);
