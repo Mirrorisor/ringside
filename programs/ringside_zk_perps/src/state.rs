@@ -468,6 +468,41 @@ pub enum ZkError {
     ProofOutdated,
     #[msg("this position was opened under the current proof version: it has nothing to refund here")]
     ProofNotOutdated,
+    /// Appended (sessions): the session errors follow every earlier code, so none of those moves.
+    #[msg("a session key must be a real key other than the owner")]
+    SessionBadKey,
+    #[msg("session terms out of range: 1 to 4 distinct markets, at least one open and a float above zero")]
+    SessionBadTerms,
+    #[msg("a session must end after the current slot and within about 7 days")]
+    SessionBadExpiry,
+    #[msg("this session has expired")]
+    SessionExpired,
+    #[msg("this session may not open on that market")]
+    SessionMarketNotListed,
+    #[msg("this session may not open at that tier")]
+    SessionTierTooHigh,
+    #[msg("this session has used all its opens")]
+    SessionOpensUsed,
+    #[msg("the position does not belong to this session's owner")]
+    SessionWrongOwner,
+    #[msg("the market's mint is not the session float's mint")]
+    SessionWrongMint,
+    #[msg("the session float cannot pay this tier")]
+    SessionFloatTooLow,
+    #[msg("this session did not open the position and may not manage all of the owner's positions")]
+    SessionNotOpener,
+    #[msg("a session settles only into the owner's associated token account")]
+    SessionWrongDest,
+    #[msg("the session was re-created since this request was signed")]
+    SessionStale,
+    #[msg("a session cannot be revoked in the slot it was created in")]
+    SessionTooNew,
+    #[msg("sessions are not enabled in this build")]
+    SessionsDisabled,
+    #[msg("this session may not take that much for one open")]
+    SessionAmountTooHigh,
+    #[msg("this session was written by a newer program version")]
+    SessionUnknownVersion,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every

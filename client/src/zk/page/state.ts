@@ -135,6 +135,8 @@ export function sameSignature(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 export interface State {
+  /** The last scan could not look up session openers. */
+  sessionsUnread?: boolean;
   step: Step;
   missing: string[];
   address: string | null;
@@ -176,7 +178,7 @@ export type Event =
   | { type: "unstable-wallet" }
   | { type: "ask-confirm"; kind: ConfirmKind; account: string }
   | { type: "cancel-confirm" }
-  | { type: "scanned"; entries: ScanEntry[] }
+  | { type: "scanned"; entries: ScanEntry[]; sessionsUnread?: boolean }
   | { type: "account-updated"; entry: ScanEntry }
   | { type: "account-gone"; account: string }
   | { type: "markets"; markets: MarketEntry[] }
@@ -190,6 +192,9 @@ export type Event =
   | { type: "claims"; claims: Record<number, bigint> }
   | { type: "self-fill-final"; account: string }
   | { type: "disconnect" };
+
+/** Shown when the lookup of which positions a trading session opened failed. */
+export const SESSIONS_UNREAD_COPY = "Trading session positions could not be checked just now. Positions a session opened may be missing or unreadable until the next refresh.";
 
 export function initialState(cfg: { ok: boolean; missing?: string[]; markets?: MarketEntry[] }): State {
   const markets = cfg.markets ?? [];
@@ -302,7 +307,7 @@ export function reduce(s: State, e: Event): State {
     case "ask-confirm": return s.busy ? s : { ...s, confirm: { kind: e.kind, account: e.account }, error: null };
     case "cancel-confirm": return { ...s, confirm: null };
     case "keys-ready": return { ...s, step: "scanning", error: null };
-    case "scanned": return { ...absorb(s, e.entries), step: "ready" };
+    case "scanned": return { ...absorb(s, e.entries), step: "ready", sessionsUnread: !!e.sessionsUnread };
     case "account-updated": {
       const id = e.entry.chain.account;
       const without = (list: Position[]) => list.filter((p) => p.account !== id);

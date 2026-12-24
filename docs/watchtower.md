@@ -31,7 +31,7 @@ All checked in `programs/ringside_zk_perps/src/lib.rs` and `state.rs` at `09fb43
 - Proofs are Groth16 over BLS12-381, 192 bytes compressed (`-A` 48, `B` 96, `C` 48). The commitment is Poseidon in its own tagged domain,
   and its salt is derived from the memo key, the account and the memo's nonce (`client/src/zk/opening.ts`).
 - Every position stores the proof version and key fingerprint it was opened under. `do_refresh` first requires both to be the program's
-  (`require_current_proof`); a position opened under others can only be refunded (`refund_outdated`). `ZkAccount` is 451 bytes.
+  (`require_current_proof`); a position opened under others can only be refunded (`refund_outdated`). `ZkAccount` is 451 bytes; an account a session key opened is 491 (a 40-byte opener tail follows).
 - `refresh_delegated` takes the refresher, the market, the position and the `ZkRefresher` entry, plus the price account. It takes no
   `ZkMarketExt`. It costs about 164,000 compute units (`docs/zk-bls12381.md`); the client asks for 400,000.
 

@@ -824,3 +824,10 @@ test("the question names the price, and a price that moved past the market's ban
     assert.equal(c.sent.length, refused ? 0 : 1);
   }
 });
+
+test("the rent of a session-opened account includes its 40-byte opener tail", async () => {
+  const { accountRent } = await import("../dist/agent/kit.js");
+  const program = { account: { zkAccount: { size: 451 } } };
+  assert.equal(accountRent(program), 579n * 6_960n);
+  assert.equal(accountRent(program, { sessionOpened: true }) - accountRent(program), 278_400n);
+});
