@@ -264,6 +264,33 @@ The public feed, the "Show PnL" toggle and theses are served by the main `social
 
 The social image carries the program IDL (`/target/idl/ringside_zk_perps.json`), so no extra file is needed.
 
+### Hermes proxy (traders post Pyth fills)
+
+On a Pyth-priced market a request is filled by posting the one historical Pyth update that follows it. Hermes, which keeps that history, needs `PYTH_API_KEY`, so the page asks this site's `/hermes/*` and the `zk-hermes-proxy` service adds the key. The key never reaches the browser. It is all off unless the page is built with `VITE_ZK_HERMES_PROXY=1`. The page then offers "Fill it now" on a pending open or close that nobody has filled: the trader's wallet posts the update (Wormhole proof, Pyth receiver), fills, and closes the two temporary accounts. The keeper still posts and fills as before; if the proxy is down, the page says the keeper will fill. Defending running grace clocks, and forfeiting, remain the keeper's job. If the page and the program do not match, this fill is offered only as a way out: for a pending close, or for an open past its window (which is refunded, or closes at once). If the clean-up does not happen (tab closed, prompt declined, a late transaction), the page notes the two public addresses in that browser's storage and offers "Recover temporary rent" on the next visit.
+
+The proxy serves one Hermes endpoint (the price update at a time, no older than 30 days) for the configured feeds only, passes on only the signed update, and bounds reply size and time (3 s upstream). Limits per minute: 12 requests per client (an IPv6 /64 is one client), 60 upstream requests per IPv6 /48 or IPv4 /24, and 600 upstream requests in all; past half of the 600, an IPv6 /32 or IPv4 /24 that already had 3 is held back. Refused and cached requests use none of the upstream counts. At most 16 requests wait on Hermes at once: 2 per client, 4 per /48 or /24, and the last 4 only for a /32 or /24 with none. These keep a few networks from taking everything, not many. Past updates are kept for 30 seconds. It serves only requests that come through Caddy.
+
+It is not part of the `zk` profile: it starts only when named with its own profile, `zk-hermes`.
+
+It reads `zk-hermes.env` only. Without `ZK_HERMES_FEEDS` there it serves the pilot's SOL, BTC and ETH feeds; for a Pyth-priced market on another feed, set `ZK_HERMES_FEEDS` (every feed to serve) and restart the proxy.
+
+**[droplet]** create its env file. **The key must be one of its own, not the keeper's:** the page's quota is shared by its visitors, and the keeper needs its own to keep filling and defending. (The command prompts for the key, so it stays out of the shell history.)
+
+```bash
+cd /opt/ringside/ringside/deploy && read -rsp 'Hermes API key: ' K && echo && (umask 077 && printf 'PYTH_API_KEY=%s\n' "$K" > zk-hermes.env); unset K
+```
+
+Then build and start it. `caddy` is rebuilt too, because the `/hermes/*` route is baked into its image:
+
+```bash
+cd /opt/ringside/ringside/deploy && docker compose --profile zk-hermes up -d --build zk-hermes-proxy caddy
+docker compose logs zk-hermes-proxy      # expect: "hermes proxy up on :8794: 3 feed(s)"
+```
+
+The page calls `/hermes` on its own origin, so the pilot CSP and `ZK_CONNECT_SRC` stay as they are. **[laptop]** add `VITE_ZK_HERMES_PROXY=1` to the page build, then build and copy it as in step 8. To turn the feature off, run `docker compose stop zk-hermes-proxy`, build the page without the setting and copy it again; a browser that still has temporary rent to recover gets the button back only in a build that has the setting.
+
+Each fill transaction carries its own compute limit: for the signature check 25,000 units per signature in the update plus 40,000, 60,000 for the receiver's post, and for the fill the largest measured use plus 15%.
+
 ## Part 3: more coins and the faucet
 
 Part 3 adds markets 2 to 8 (BTC and ETH from Hyperliquid, five memecoins from the paper service) and a tester faucet. Markets 2-3 use the `major` tier (the SOL pilot's parameters) and markets 4-8 the `memecoin` tier (max_lev 3, band 2%, 10% maintenance, widths 15/25/40% with the page's caps long 3.0x / 2.9x / 2.1x and short 3.0x / 2.4x / 1.7x, tiers 50 / 100 / 1,000 USDC, close fee 0.25, max notional 3,000 USDC). Everything is devnet. Each command below is ONE line (paste it whole) and says which machine it runs on: **[laptop]** is WSL on the founder's Windows laptop (user `glyde`, repo `~/ringside-zk`, devnet keys only in `~/zk-devnet/`); **[droplet]** is the server (`/opt/ringside`). Placeholders in `<ANGLE BRACKETS>` are yours to fill; nothing here contains a key. `<ID>` is the pilot program id (the one printed by `solana address -k ~/zk-devnet/program-keypair.json`) and `<MINT>` is the test-USDC mint of step 5; use the same two values as for market 1.
@@ -426,6 +453,7 @@ Every variable Part 3 added or changed:
 | `ZK_FAUCET_KEYPAIR`, `ZK_FAUCET_CLAIMS`, `ZK_FAUCET_PORT` | `zk.env` | optional; defaults `/run/zk/faucet.json`, `/data/zk-faucet/claims.json`, `8792`. The compose file mounts the key and the claims volume at those paths: leave them alone |
 | `VITE_ZK_FAUCET` | laptop, at page build time | where the page's faucet card talks to; default `<origin>/zk-faucet` (what Caddy proxies); `off` hides the card |
 | `VITE_ZK_WATCHTOWER` | laptop, at page build time | `1` makes the page warn before an open the watchtower could not cover (docs/watchtower.md); unset (default), the page says nothing about it |
+| `VITE_ZK_HERMES_PROXY` | laptop, at page build time (shell or `client/.env`) | `1` offers "Fill it now" on Pyth markets through this site's `/hermes` proxy (see "Hermes proxy"); unset (default) or any other value, the page offers no Pyth fill and asks the proxy nothing |
 | `VITE_ZK_PASSKEY_RP_ID` | laptop, at page build time | `app.ringsideperps.com` (the one passkey domain, a constant in `client/src/zk/setup.ts`; it can never change once anyone has enrolled) or `localhost` for a local test. Unset, `off` (default) or any other value: passkeys are off. They are also off on a host outside that domain, on another host than `VITE_RINGSIDE_DOMAIN`, and on mainnet. With passkeys off a wallet that has a keyring still sees it, can unlock with its recovery code or wallet signature, and opens nothing |
 | `VITE_ZK_PASSKEY_SETUP` | laptop, at page build time | `off` stops new set-ups and moves; unlocking and managing keyrings keep working. Use this, not switching passkeys off, to hold back passkeys once anyone has a keyring: a build with passkeys off cannot settle a position that only a passkey opens. An agent kit key (`client/src/agent`) has its own keys and no recovery code: give an agent its own wallet |
 | `VITE_ZK_AUTHORITY` | laptop, at page build time | the pilot authority's public key; the page opens new positions only on markets it runs (unset: no check) |
@@ -565,7 +593,7 @@ After the upgrade:
 ## Before mainnet
 
 - **The upgrade authority must be a multisig with a delay longer than the settle window.** An upgrade can cancel unsettled profit (see the limitations above), so traders need time to close and settle after an upgrade is proposed and before it can land.
-- **Traders must be able to post the Pyth fill themselves, or the keeper and the LP must be separate parties.** Today only the operator's keeper posts the Pyth update that fills a request or a close (Hermes needs a key the page does not hold, and the page's content security policy blocks it). Until that changes, whoever runs the keeper decides when a request is filled. After the stuck period (`STUCK_OPEN_SLOTS`) the authority can still choose between a late fill at the original price and the full-tier refund of `resolve_stuck_open`; the refund removes only the fee bonus of holding a request back, not that choice. Either let the page post Pyth updates (for example through a same-origin Hermes proxy) so any trader can fill their own request, or keep the keeper and the LP capital with different parties. The keeper already reports pending opens left unfilled past their window.
+- **Partly addressed: traders must be able to post the Pyth fill themselves, or the keeper and the LP must be separate parties.** The page can now post the update that fills a trader's own pending open or close, so a fill does not need the keeper. Every such fill still goes through the operator's Hermes proxy, which uses the operator's key, serves the feeds the operator lists and applies the operator's limits, and the page can reach no other source, so the operator can still delay or withhold a fill. Before mainnet, give traders a source the operator does not control (for example their own Hermes endpoint or key, or a command-line path), or keep the keeper, the proxy and the LP capital with different parties. After the stuck period (`STUCK_OPEN_SLOTS`) the authority can still choose between a late fill at the original price and the full-tier refund of `resolve_stuck_open`; the refund removes only the fee bonus of holding a request back, not that choice. The keeper reports pending opens left unfilled past their window.
 - On Authority markets (devnet only) the authority also controls when the mark ring wraps, so the backstop there trusts the authority as the mark setter is trusted.
 
 ## Stop and rollback

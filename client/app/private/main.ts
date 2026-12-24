@@ -9,7 +9,7 @@ import { Connection, PublicKey, Transaction, TransactionMessage, VersionedTransa
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import {
   signInMessageV2, viewKeyFingerprint, deriveKeys, newOpening, positionOpening, sealShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  findKeySet, sessionKeySets, sessionOpeners, openersOrLast, openerFor, openerOf, type AccountOpener, liveSessions, SESSION_LIVE_COPY, legacySeed, openShareAny, payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, marketExtPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, settleAndCloseIx, closeAccountIx, parsePriorityFee, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
+  findKeySet, sessionKeySets, sessionOpeners, openersOrLast, openerFor, openerOf, type AccountOpener, liveSessions, SESSION_LIVE_COPY, legacySeed, openShareAny, payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, marketExtPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, settleAndCloseIx, closeAccountIx, parsePriorityFee, fillOpenIx, fillCloseIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
@@ -30,7 +30,11 @@ import { endpointGuard, fallbackMarkets, listUpdate, loadMarketsInfo, marketOwne
 import { pageMark, pagePriceSource, priceAccounts, priceRemaining, closePriceAccess, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
 import { programIds } from "../../src/programids";
 import { lateOpenFromHistory, forgetLateOpen } from "../../src/zk/page/lateopen";
-import { isLateOpen, lifeKey, listedLife } from "../../src/zk/page/state";
+import { isLateOpen, lifeKey, listedLife, selfFillOffer } from "../../src/zk/page/state";
+import { PythSolanaReceiver } from "@pythnetwork/pyth-solana-receiver";
+import { requestTime } from "../../src/zk/filltarget";
+import { proxyHermes, pythSelfFill, type FillChain, type ReceiverLike } from "../../src/zk/page/pythfill";
+import { liveLeftovers, recoverLeftovers, rpcFillChain } from "../../src/zk/page/pythleftovers";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
 import { openGate, OPEN_GATE_COPY } from "../../src/zk/page/opengate";
@@ -98,7 +102,12 @@ const RINGSIDE_DOMAIN_ERROR = `This page is served from ${location.host}, not ${
 if (!clusterSetting.ok) missing.push("VITE_ZK_CLUSTER");
 const configured = missing.length === 0 && programId !== null;
 
-let state: State = initialState({ ok: configured, missing: [...new Set(missing)], markets: startMarkets(socialBase, fallback) });
+// Pyth self-fill: off unless the build says this site serves the Hermes proxy at /hermes (compose service zk-hermes-proxy). Without it the page
+// offers no Pyth fill and reads nothing for one.
+// VITE_ZK_HERMES_PROXY=1, read once in vite.config.ts, which also leaves the receiver SDK out of the build without it.
+declare const __ZK_PYTH_FILLS__: boolean;
+const PYTH_FILLS = __ZK_PYTH_FILLS__;
+let state: State = initialState({ ok: configured, missing: [...new Set(missing)], markets: startMarkets(socialBase, fallback), pythFills: PYTH_FILLS });
 /** The coin the social service knows the selected market by, or null (a market only found on chain): no feed or thesis call is made for it. */
 const currentCoin = (): string | null => socialCoin(state);
 // Off unless the build names a watchtower: without one the page says nothing about it (docs/watchtower.md section 10).
@@ -130,6 +139,11 @@ let session = 0;
 function sameSession(): () => boolean {
   const s = session, address = external?.account.address;
   return () => session === s && external !== null && external.account.address === address && !walletSwitched();
+}
+/** `sameSession` as a guard: throws once the wallet is no longer the one connected when this was called. */
+function walletStill(): () => void {
+  const same = sameSession();
+  return () => { if (!same()) throw new Error(COPY.fillWalletChanged); };
 }
 /** True once the wallet no longer lists the connected account (the user switched accounts inside the wallet). */
 function walletSwitched(): boolean {
@@ -478,6 +492,7 @@ async function loadPositions() {
 
 async function poll() {
   if (!external || !keys || state.step === "signing" || state.step === "needs-signin") return;
+  void readLeftovers(); // the rent of an earlier fill does not wait for the reads below to work
   try {
     await programConfirmed();
     let failed: unknown;
@@ -688,18 +703,23 @@ async function simulate(payer: PublicKey, ixs: TransactionInstruction[]) {
 
 // ---- OC-07 self-fill and ZKP-04 claims --------------------------------------------------------------------------------------------
 /**
- * "Fill it now" (OC-07): fills this wallet's own pending open on an Authority market, only from the button's click. The fill is simulated
- * first and the wallet is asked to sign only if it would succeed; a final answer (the price can no longer be shown, or the request is already
- * resolved) stops the offer. The outcome is fixed by the mark history, so this only saves waiting; the wallet pays the fee and any
- * claim-account rent.
+ * "Fill it now" (OC-07): fills this wallet's own pending request, only from the button's click. On a Pyth market see `doPythSelfFill`; on an
+ * Authority market (a pending open) the fill is simulated first and the wallet is asked to sign only if it would succeed; a final answer (the
+ * price can no longer be shown, or the request is already resolved) stops the offer. The outcome is fixed by the mark history, so this only
+ * saves waiting; the wallet pays the fee and any claim-account rent.
  */
 async function doSelfFill(account: string) {
   const pos = state.positions.find((p) => p.account === account);
   if (!pos) return;
   await run("Filling your request", async () => {
+    const still = walletStill();
     const { program: p, connection: conn } = chainSetup();
     const m = await readMarket(pos.marketId);
     const a = await (p.account as any).zkAccount.fetch(new PublicKey(account));
+    // The address can hold another account than the one listed: that one was not offered a fill.
+    if (big(a.createdSlot) !== pos.chain.createdSlot) throw new Error(COPY.selfFillChanged);
+    if (PYTH_FILLS && m.source.kind === "pyth" && !selfFillOffer(state, pos)) return;
+    if (PYTH_FILLS && m.source.kind === "pyth") return doPythSelfFill(pos.marketId, m.raw, m.source, a, still);
     if (Object.keys(a.status)[0] !== "pendingOpen") return;
     const ixs = await fillOpenIx(p, { marketId: pos.marketId, owner: external!.owner, accountId: big(a.accountId), filler: external!.owner, usdcMint: m.raw.usdcMint, ownerUsdc: ownerUsdc(m.raw.usdcMint), remaining: priceRemaining(m.source) });
     const bh = await conn.getLatestBlockhash("confirmed");
@@ -710,7 +730,60 @@ async function doSelfFill(account: string) {
       if (final) { dispatch({ type: "self-fill-final", account }); throw new Error(COPY.selfFillFinal); }
       throw new Error(COPY.selfFillNotYet);
     }
-    await send(ixs);
+    await send(ixs, async () => still());
+  });
+}
+
+/**
+ * A Pyth market: the fill price is one historical Pyth update, fetched through this site's Hermes proxy, posted and used by this wallet
+ * (src/zk/page/pythfill.ts, the keeper's fill-target rule). The accounts the post creates are closed afterwards.
+ */
+async function doPythSelfFill(marketId: number, raw: any, source: Extract<PagePriceSource, { kind: "pyth" }>, a: any, still: () => void) {
+  still(); // the account was read for the wallet that pressed the button
+  const { connection: conn, program: p } = chainSetup();
+  const status = Object.keys(a.status)[0];
+  if (status !== "pendingOpen" && status !== "pendingClose") return;
+  const kind = status === "pendingOpen" ? ("open" as const) : ("close" as const);
+  const owner = external!.owner;
+  const acct = { marketId, owner, accountId: big(a.accountId) };
+  const receiver = new PythSolanaReceiver({
+    connection: conn,
+    wallet: { publicKey: owner, signTransaction: signTx, signAllTransactions: async (txs: Transaction[]) => { const out: Transaction[] = []; for (const t of txs) out.push(await signTx(t)); return out; } } as never,
+  });
+  const done = await pythSelfFill({
+    kind, hermes: proxyHermes(`${location.origin}/hermes`), feedHex: Buffer.from(source.feedId).toString("hex"),
+    tReq: requestTime({ closeMarkQ64: big(a.closeMarkQ64), closedTs: Number(a.closedTs) }),
+    receiver: receiver as unknown as ReceiverLike, wallet: owner, zkProgramId: programId!, sign: signTx,
+    chain: fillChain(), still, store: window.localStorage,
+    consumer: async (priceUpdate) => (kind === "open"
+      ? await fillOpenIx(p, { ...acct, remaining: [priceUpdate], filler: owner, usdcMint: raw.usdcMint, ownerUsdc: getAssociatedTokenAddressSync(raw.usdcMint, owner) })
+      : await fillCloseIx(p, { ...acct, remaining: [priceUpdate, source.account] }))[0],
+  });
+  await readLeftovers();
+  if (!done.closed) throw new Error(COPY.pythRentLeft);
+}
+
+const fillChain = (): FillChain => rpcFillChain(chainSetup().connection);
+
+/** How many of this wallet's earlier Pyth fills left accounts open (noted in this browser; only public addresses). Asks the wallet nothing. */
+async function readLeftovers() {
+  if (!PYTH_FILLS || !external) return;
+  const same = sameSession(), wallet = external.owner;
+  try {
+    const count = (await liveLeftovers({ store: window.localStorage, wallet, chain: fillChain() })).length;
+    if (same() && count !== (state.pythLeftovers ?? 0)) dispatch({ type: "pyth-leftovers", count });
+  } catch { /* asked again on the next poll */ }
+}
+
+/** Only from the "Recover temporary rent" button: closes those accounts, rent back to this wallet. */
+async function doRecoverRent() {
+  if (!PYTH_FILLS || !external) return;
+  const still = walletStill(), wallet = external.owner;
+  await run("Recovering temporary rent", async () => {
+    const left = await recoverLeftovers({ store: window.localStorage, wallet, chain: fillChain(), sign: signTx, still });
+    still();
+    dispatch({ type: "pyth-leftovers", count: left });
+    if (left) throw new Error(COPY.pythRentStillLeft);
   });
 }
 
@@ -1778,9 +1851,11 @@ const handlers = {
   settle: (a: string) => void doSettle(a),
   reclaim: (a: string) => void doReclaim(a),
   refundOutdated: (a: string) => void doRefundOutdated(a),
-  /** Only from a pending open's "Fill it now" button. */
+  /** Only from a pending request's "Fill it now" button. */
   fillNow: (a: string) => void doSelfFill(a),
   withdrawClaim: (id: number) => void doWithdrawClaim(id),
+  /** Only from the "Recover temporary rent" button. */
+  recoverRent: () => void doRecoverRent(),
   socialSignIn: () => void socialSignIn(),
   setShowPnl: (on: boolean) => void setShowPnl(on),
   askReveal: (a: string) => sdispatch({ type: "ask-reveal", account: a }),
