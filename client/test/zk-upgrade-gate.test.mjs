@@ -714,15 +714,37 @@ test("restore-tiers only puts tiers back on a blocked market", { timeout: 60_000
 });
 
 // ---- path B: owners on the old program keep a page ----
+const PILOT_CSP = `header >Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' {$ZK_CONNECT_SRC:https://api.devnet.solana.com wss://api.devnet.solana.com}; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"`;
+/** Each pilot block sets exactly one policy, the expected one, and no `header >` policy appears anywhere but there and on the passkey spike. */
+function checkPilotPolicies(caddy) {
+  for (const [name, start] of [["/private", /\n\thandle @zkpilot \{/], ["/private-old/", /\n\thandle_path \/private-old\/\* \{/]]) {
+    const block = new RegExp(`${start.source}[\\s\\S]*?\\n\\t\\}`).exec(caddy)?.[0] ?? "";
+    const lines = block.split("\n").filter((l) => !l.trim().startsWith("#") && /content-security-policy/i.test(l)).map((l) => l.trim());
+    assert.deepEqual(lines, [PILOT_CSP], `the policy of ${name}`);
+  }
+  assert.equal(caddy.split("\n").filter((l) => l.includes("header >Content-Security-Policy")).length, 3, "the two pilot pages and the passkey spike");
+}
+
+test("the pilot policy check refuses a second, looser policy in either block, or anywhere else", () => {
+  const c = readFileSync(join(root, "deploy/Caddyfile"), "utf8");
+  checkPilotPolicies(c);
+  const loose = `header >Content-Security-Policy "default-src *; script-src * 'unsafe-inline'"`;
+  for (const after of ["\n\thandle @zkpilot {", "\n\thandle_path /private-old/* {", "\n\thandle /social/* {"]) {
+    for (const line of [loose, loose.replace("header >", "header ")]) {
+      if (after.includes("social") && !line.includes("header >")) continue;
+      assert.ok(c.includes(after), after);
+      assert.throws(() => checkPilotPolicies(c.replace(after, `${after}\n\t\t${line}`)), assert.AssertionError, `${line} after ${after.trim()}`);
+    }
+  }
+});
+
 test("the old pilot build is served at /private-old/ with its own proving files, and the runbook keeps it", () => {
   const c = readFileSync(join(root, "deploy/Caddyfile"), "utf8");
   assert.match(c, /redir \/private-old \/private-old\/ 308/, "without the slash the page's ./zk/ would be the new keys");
   const block = /handle_path \/private-old\/\* \{[\s\S]*?\n\t\}/.exec(c)?.[0] ?? "";
   assert.match(block, /root \* \/srv\/zk-pilot-old/);
   assert.match(block, /rewrite \/ \/private\.html/);
-  const csp = c.split("\n").filter((l) => l.includes("header >Content-Security-Policy"));
-  assert.equal(csp.length, 2);
-  assert.equal(csp[0].trim(), csp[1].trim(), "the same policy for both pages");
+  checkPilotPolicies(c);
   assert.match(c, /handle \/zk-pilot-old\/\* \{\s*respond 404\s*\}/);
   assert.match(c, /try_files \{path\} \/zk-pilot\{path\} \/zk-pilot-old\{path\}\n/, "the old page's hashed chunks");
   assert.match(readFileSync(join(root, "deploy/docker-compose.yml"), "utf8"), /\/opt\/ringside\/zk-pilot-old:\/srv\/zk-pilot-old:ro/);
