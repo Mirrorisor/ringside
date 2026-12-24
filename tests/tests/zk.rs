@@ -1018,7 +1018,8 @@ async fn keeper_reward_is_capped_by_what_insurance_holds() {
     let since = env.open_and_out_of_range().await;
     let a = env.authority.insecure_clone();
     let mut np = test_params();
-    np.keeper_reward = 5 * USDC; // insurance only holds the 1 USDC open fee
+    // The position paid the 1 USDC open fee it was requested under, so that is all insurance holds.
+    (np.open_fee, np.keeper_reward) = (5 * USDC, 5 * USDC);
     let ix = env.authority_ix(a.pubkey(), zk::instruction::SetParams { params: np }.data());
     env.send(&[ix], &[&a]).await.unwrap();
     let lo = env.account(1).await.lo;
@@ -1546,7 +1547,7 @@ async fn i2_a_params_change_starts_no_grace_clock_and_the_position_cannot_be_for
     env.mark_oor(1).await.unwrap();
     assert_eq!(env.account(1).await.out_of_range_since, 0, "in range under the proven params");
     let mut p = test_params();
-    p.keeper_reward = 2 * USDC;
+    (p.open_fee, p.keeper_reward) = (2 * USDC, 2 * USDC);
     set_params(&mut env, p).await.unwrap();
     env.warp(1).await;
     env.set_mark(TEST_MARK_Q64).await;

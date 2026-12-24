@@ -40,7 +40,7 @@ Defined in `client/src/zk/pilot-params.ts` (one source for the init script and t
 | tiers | 100 / 1,000 / 10,000 USDC | collateral tiers (public) |
 | max_notional | 50,000 USDC | top tier x 5x |
 | max_payout_mult | 10 | a position is paid at most 10x its tier |
-| open / close fee, keeper reward | 1 / 0.5 / 1 USDC | all below the smallest tier |
+| open / close fee, keeper reward | 1 / 0.5 / 1 USDC | fees below the smallest tier; keeper reward at most the open fee |
 | forfeit_penalty_bps | 1000 | 10% |
 | min_private_positions | 5 | threshold for the program's "private enough" event |
 | oi_insurance_mult_bps | 50,000 | OI cap: sum(tiers) x 5 <= LP x 5. The payout reserve (sum(tiers) x 10 <= LP) binds first, so LP capital L supports L/10 of aggregate collateral |

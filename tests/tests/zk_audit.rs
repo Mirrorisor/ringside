@@ -129,7 +129,7 @@ async fn m1_unrelated_param_change_no_longer_forfeits_a_healthy_in_range_positio
     env.open_for_refresh().await;
     let win = TEST_MARK_Q64 * 11_000 / 10_000; // inside the position's range [0.85, 1.15], position in profit
     let mut np = test_params();
-    np.keeper_reward = 2 * USDC;
+    (np.open_fee, np.keeper_reward) = (2 * USDC, 2 * USDC);
     set_params(&mut env, np).await.unwrap();
     env.warp(1).await;
     env.set_mark(win).await;

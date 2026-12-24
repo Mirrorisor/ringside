@@ -1138,7 +1138,7 @@ pub fn validate_params(p: &MarketParams) -> Result<()> {
     require!(p.max_lev >= 1 && p.max_lev <= MAX_LEV_LIMIT, ZkError::BadParams);
     require!(p.max_notional >= 1 && p.max_notional < amt, ZkError::BadParams);
     require!(p.max_payout_mult >= 1, ZkError::BadParams);
-    require!(p.open_fee < min_tier && p.close_fee < min_tier && p.keeper_reward < min_tier, ZkError::BadParams);
+    require!(p.open_fee < min_tier && p.close_fee < min_tier && p.keeper_reward <= p.open_fee, ZkError::BadParams);
     require!(p.forfeit_penalty_bps <= 10_000, ZkError::BadParams);
     require!(p.rate_per_hour <= p.max_rate_per_hour, ZkError::BadParams);
     require!(p.range_lifetime_secs > 0 && p.claim_window_secs > 0 && p.settle_window_secs > 0, ZkError::BadParams);
@@ -1432,6 +1432,18 @@ mod tests {
             let (lo, hi) = band(a, b);
             let near = a.abs_diff(mark) * 20_000 <= mark * b;
             assert_eq!(band_near(b as u16, lo, hi, mark), near, "anchor {a}");
+        }
+    }
+
+    #[test]
+    fn keeper_reward_is_at_most_the_open_fee() {
+        let mut p = crate::testing::test_params();
+        for open_fee in [0, p.open_fee] {
+            p.open_fee = open_fee;
+            p.keeper_reward = open_fee;
+            validate_params(&p).unwrap();
+            p.keeper_reward = open_fee + 1;
+            assert_eq!(validate_params(&p).unwrap_err(), error!(ZkError::BadParams));
         }
     }
 

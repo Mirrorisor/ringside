@@ -50,6 +50,8 @@ test("validateParams rejects what validate_params rejects", () => {
   bad({ tiers: [1n << 48n, 1n, 2n] }, /tier/i);
   bad({ openFee: 50_000_000n }, /fee/i); // = min tier
   bad({ keeperReward: 60_000_000n }, /fee|reward/i);
+  bad({ keeperReward: MEMECOIN_PARAMS.openFee + 1n }, /keeperReward/);
+  validateParams(mergeParams(MEMECOIN_PARAMS, { openFee: 0n, keeperReward: 0n }));
   bad({ forfeitPenaltyBps: 10_001 }, /forfeit/i);
   bad({ ratePerHour: 100_000_001n }, /rate/i);
   bad({ rangeLifetimeSecs: 0n }, /lifetime|secs/i);
