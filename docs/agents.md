@@ -106,7 +106,7 @@ in credits (`maxCreditsPerDay`, default 1,000). Both are kept in the data folder
 secrets file's folder), and a file that cannot be read counts as the whole budget spent for opens and purchases.
 
 **SOL.** `guard.maxLamportsPerDay` (default 50,000,000, that is 0.05 SOL) counts each transaction's fee before it is sent and each
-open's account rent (about 0.004 SOL). Opens stop 1,000,000 lamports short of it and refreshes 200,000 short, so closing and settling
+open's account rent (about 0.0048 SOL). Opens stop 1,000,000 lamports short of it and refreshes 200,000 short, so closing and settling
 still fit. Rent returned by `reclaim` is not credited back. Creating the key's USDC account again, after closing it, is not counted.
 
 **Exits are never refused by the kit's own limit or record.** `close`, `settle`, `refund`, `reclaim`, and the `refresh` of a position,

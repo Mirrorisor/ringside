@@ -1051,13 +1051,26 @@ test("what was made public, cited, sealed or shared belongs to one life of an ac
     const sealed = await post({ sealed: { account: u.account, hash: sealHash(u.account, 0, nonce) } });
     assert.equal(sealed.status, 200, sealed.text);
 
+    // What the server matches rows by (the commitment and the creation slot) is in nothing it sends.
+    const commitmentHex = Buffer.from(s.chain.get(u.account).commitment).toString("hex");
+    const sent = [
+      (await s.call("GET", "/zk/public?market=SOL")).json,
+      (await s.call("GET", "/zk/shares", { token: viewer.token })).json,
+      (await s.call("GET", "/zk/shares", { token: u.token })).json,
+    ];
+    assert.deepEqual([sent[0].positions.length, sent[0].theses.length, sent[1].received.length, sent[2].given.length], [1, 2, 1, 1], "there is something to look at");
+    for (const body of sent) {
+      assert.ok(!JSON.stringify(body).includes(commitmentHex), "no commitment");
+      assert.ok(!JSON.stringify(body).includes(":40"), "no creation slot key");
+      assert.doesNotMatch(JSON.stringify(body), /"(commitment|sealedCommitment|sealedHash)"/);
+    }
+
     // The same address and the same commitment in an account created at a later slot.
     s.chain.set(u.account, { ...s.chain.get(u.account), createdSlot: 90n, entryQ64: 120n * Q, status: "done" });
     s.setNow(s.t + 10_000); // past the 5 s view cache
     let feed = (await s.call("GET", "/zk/public?market=SOL")).json;
     assert.deepEqual(feed.positions, [], "the earlier life's row is not shown");
     assert.ok(feed.theses.every((t) => t.account === null), "nor cited");
-    assert.ok(!JSON.stringify(feed).includes("Life"), "the server's matching key stays on the server");
     assert.deepEqual((await s.call("GET", "/zk/shares", { token: viewer.token })).json.received, []);
     assert.equal(code(await post({ account: u.account })), "account_not_public");
     const prove = await s.call("POST", "/zk/thesis/prove", { token: u.token, body: { id: sealed.json.id, side: 0, nonce, posSecret: String(POS_SECRET), N: String(N), salt: String(SALT) } });

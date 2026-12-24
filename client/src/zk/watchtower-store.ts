@@ -404,7 +404,8 @@ export class LadderDir extends MemoryLadderStore {
   override put(bytes: Uint8Array, issued = 0, slot = 0, life?: bigint): StoredLadder {
     const e = entry(bytes, issued, slot, life);
     const k = e.ladder.account.toBase58();
-    // The time first: a crash between the two writes leaves the old ladder with the newer time, which only makes old deletes stricter.
+    // The time and creation slot first: a crash between the two writes leaves the old ladder with the newer ones. The newer time only makes
+    // old deletes stricter, and the pass still checks the ladder's commitment and the delegate entry against the account.
     writeAtomic(this.dir, `${k}${EXT}${ISSUED}`, Buffer.from(issuedText(e)));
     writeAtomic(this.dir, `${k}${EXT}`, bytes);
     this.rows.set(k, e);

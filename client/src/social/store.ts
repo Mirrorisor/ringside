@@ -281,8 +281,8 @@ export class SocialStore implements SocialPort, RevocationPort {
     this.db.prepare("INSERT INTO zk_prefs (wallet, show_pnl) VALUES (?, ?) ON CONFLICT (wallet) DO UPDATE SET show_pnl = excluded.show_pnl").run(wallet, on ? 1 : 0);
   }
 
-  /** Stores a revealed position. Never the secret or the salt. Keyed by (account, commitment): the first reveal of an opening stands, and a reopened
-   *  account (same address, new commitment) is a different row. There is no delete. */
+  /** Stores a revealed position. Never the secret or the salt. Keyed by account and `commitment` (the on-chain commitment and the account's
+   *  creation slot): the first reveal of an opening stands, and each use of an address has its own row. There is no delete. */
   addZkPosition(p: ZkPosition): void {
     this.db.prepare("INSERT OR IGNORE INTO zk_positions (account, owner, market, coin, side, n, entry_q64, tier, revealed_at, commitment) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
       .run(p.account, p.owner, p.market, p.coin, p.side, p.N, p.entryQ64, p.tier, p.revealedAt, p.commitment);
